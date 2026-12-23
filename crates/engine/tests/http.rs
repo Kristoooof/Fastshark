@@ -2,6 +2,7 @@
 
 use fastshark_engine::cache::Cache;
 use fastshark_engine::dom::Document;
+use fastshark_engine::script::{self, Input, Output, Script, Setup};
 use fastshark_engine::{Engine, Error, Navigation, Page, Url, page};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -157,4 +158,127 @@ fn downloading() {
         assert!(matches!(load(&e, bad), Err(Error::Failed(_))), "{bad}");
     }
     std::fs::remove_dir_all(dir).expect("cleanup");
+}
+
+/// What the scripts of a page write to the console until it says `finished`.
+fn console(e: &Arc<Engine>, page: Arc<Page>) -> (Vec<String>, Script) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = Mutex::new(tx);
+    let setup = Setup {
+        viewport: fastshark_engine::Viewport { width: 800.0, height: 600.0 },
+        scale: 1.0,
+        visible: true,
+        url: page.url.clone(),
+        referrer: None,
+        history: 1,
+        storage: Default::default(),
+        verify: true,
+    };
+    let sink = move |o| drop(tx.lock().expect("sink").send(o));
+    let script = script::start(e.clone(), page, setup, Arc::new(sink)).expect("thread");
+    script.send(Input::Settled);
+    let mut out = Vec::new();
+    while let Ok(o) = rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        match o {
+            Output::Log { text, .. } if text == "finished" => return (out, script),
+            Output::Log { text, .. } => out.push(text),
+            Output::Navigate { to, .. } => out.push(format!("goes to {} {:?}", to.url.path(), to.post.is_some())),
+            _ => {}
+        }
+    }
+    panic!("never finished: {}", out.join("\n"));
+}
+
+#[test]
+fn scripts_and_requests() {
+    let (other, seen) = serve(|r| {
+        let line = r.line.clone();
+        match line.split(' ').nth(1).unwrap_or_default() {
+            "/open" => "200 OK\nAccess-Control-Allow-Origin: *\nX-Secret: 1\nX-Shown: 2\nAccess-Control-Expose-Headers: X-Shown\n\nopen".into(),
+            "/closed" => "200 OK\n\nprivate".into(),
+            "/ask" if line.starts_with("OPTIONS") => format!(
+                "204 No Content\nAccess-Control-Allow-Origin: {}\nAccess-Control-Allow-Methods: PUT\nAccess-Control-Allow-Headers: x-a",
+                r.header("origin")
+            ),
+            "/ask" => format!("200 OK\nAccess-Control-Allow-Origin: {}\n\n{} {}", r.header("origin"), r.header("x-a"), r.body),
+            "/refuse" => "403 No\n\n".into(),
+            _ => "404 No\n\n".into(),
+        }
+    });
+    let html = format!(
+        "<!doctype html><script src=/one.js></script><script defer src=/defer.js></script><script type=module>
+         import {{ x, up }} from './m.js'; import * as all from '/m.js'; up(); console.log('module', x, all.x, import.meta.url.length > 9);
+         const lazy = await import('./n.js'); console.log('lazy', lazy.default);
+         const get = async (u, o) => {{ try {{ const r = await fetch(u, o); return [r.status, r.type, await r.text()].join(' '); }} catch (e) {{ return e.name; }} }};
+         console.log('own', await get('/data'));
+         console.log('posted', await get('/echo', {{ method: 'POST', body: new URLSearchParams({{ a: 'ű' }}) }}));
+         console.log('json', (await (await fetch('/json')).json()).a);
+         const o = await fetch('{other}open'); console.log('open', o.type, o.headers.get('x-secret'), o.headers.get('x-shown'));
+         console.log('closed', await get('{other}closed'));
+         console.log('blind', await get('{other}closed', {{ mode: 'no-cors' }}));
+         console.log('asked', await get('{other}ask', {{ method: 'PUT', headers: {{ 'X-A': 'b' }}, body: 'c' }}));
+         console.log('refused', await get('{other}refuse', {{ method: 'DELETE' }}));
+         const x1 = new XMLHttpRequest(); x1.open('GET', '/data'); x1.onload = () => {{
+           console.log('xhr', x1.status, x1.responseText, x1.getResponseHeader('content-type'));
+           console.log('cookie', document.cookie); document.cookie = 'mine=1'; document.cookie = 'hidden=changed'; console.log('cookie', document.cookie);
+           location.href = '/next'; console.log('finished'); }}; x1.send();
+         </script><script>console.log('inline', window.one, document.readyState)</script><script src=/missing.js></script>
+         <script>addEventListener('DOMContentLoaded', () => console.log('content'))</script>"
+    );
+    let (url, log) = serve(move |r| {
+        let js = |s: &str| format!("200 OK\nContent-Type: text/javascript\nCache-Control: max-age=60\n\n{s}");
+        match r.line.split(' ').nth(1).unwrap_or_default() {
+            "/" => format!(
+                "200 OK\nContent-Type: text/html\nSet-Cookie: hidden=1; HttpOnly\nSet-Cookie: shown=1\n\n{html}"
+            ),
+            "/one.js" => js("window.one = 1; console.log('one')"),
+            "/defer.js" => js("console.log('defer', document.readyState)"),
+            "/m.js" => js("export let x = 1; export const up = () => x++; console.log('m')"),
+            "/n.js" => js("export default 'n'"),
+            "/data" => "200 OK\nContent-Type: text/plain\n\ndata".into(),
+            "/json" => "200 OK\nContent-Type: application/json\n\n{\"a\": 5}".into(),
+            "/echo" => format!("200 OK\n\n{} {}", r.header("content-type"), r.body),
+            _ => "404 Not Found\n\n".into(),
+        }
+    });
+    let e = Arc::new(Engine::new(0));
+    let (out, _open) = console(&e, open(&e, url.clone()));
+    let want = [
+        "one",
+        "inline 1 loading",
+        "A szkript nem töltődött be:",
+        "defer interactive",
+        "m",
+        "module 2 2 true",
+        "lazy n",
+        "content",
+        "own 200 basic data",
+        "posted 200 basic application/x-www-form-urlencoded;charset=UTF-8 a=%C5%B1",
+        "json 5",
+        "open cors null 2",
+        "closed TypeError",
+        "blind 0 opaque ",
+        "asked 200 cors b c",
+        "refused TypeError",
+        "xhr 200 data text/plain",
+        "cookie shown=1",
+        "cookie shown=1; mine=1",
+        "goes to /next false",
+    ];
+    let mut got: Vec<&str> =
+        out.iter().map(|l| if l.starts_with("A szkript nem") { "A szkript nem töltődött be:" } else { l }).collect();
+    // The page is complete while the module still waits for others.
+    if let (Some(a), Some(b)) = (got.iter().position(|l| *l == "content"), got.iter().position(|l| *l == "lazy n")) {
+        got.swap(a.min(b), a.min(b));
+        got.sort_by_key(|l| want.iter().position(|w| w == l).unwrap_or(99));
+    }
+    assert_eq!(got, want);
+    // The other site never got the request it did not allow.
+    let seen = seen.lock().expect("log").clone();
+    assert!(!seen.iter().any(|l| l.starts_with("DELETE")), "{seen:?}");
+    // A second tab runs the same code without asking for it again.
+    let scripts = || log.lock().expect("log").iter().filter(|l| l.contains(".js")).count();
+    let before = scripts();
+    let _second = console(&e, open(&e, url));
+    assert_eq!(scripts(), before);
 }

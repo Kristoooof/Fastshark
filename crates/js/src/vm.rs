@@ -111,11 +111,13 @@ pub struct Limits {
     pub native: usize,
     /// Longest time without a pause.
     pub time: Duration,
+    /// Bytes, roughly.
+    pub memory: usize,
 }
 
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { frames: 10_000, stack: 1 << 20, native: 600, time: Duration::from_secs(10) }
+        Limits { frames: 10_000, stack: 1 << 20, native: 600, time: Duration::from_secs(10), memory: 2 << 30 }
     }
 }
 
@@ -935,12 +937,17 @@ impl Vm {
         if self.heap.is_due() {
             self.collect(&[]);
         }
-        self.ticks += 1;
-        if self.ticks & 0xFFF == 0
-            && (self.deadline.is_some_and(|d| Instant::now() > d)
-                || self.interrupt.as_ref().is_some_and(|i| i.load(Ordering::Relaxed)))
-        {
-            self.terminated = true;
+        self.breathe()
+    }
+
+    /// Built-in functions with long loops call this in each round, so they can
+    /// be stopped like everything else.
+    pub fn breathe(&mut self) -> Res<()> {
+        self.ticks = self.ticks.wrapping_add(1);
+        if self.ticks & 0xFFF == 0 {
+            let over = self.deadline.is_some_and(|d| Instant::now() > d);
+            let asked = self.interrupt.as_ref().is_some_and(|i| i.load(Ordering::Relaxed));
+            self.terminated |= over || asked || self.heap.in_use() > self.limits.memory;
         }
         if self.terminated { Err(self.range_error("Script ran for too long")) } else { Ok(()) }
     }

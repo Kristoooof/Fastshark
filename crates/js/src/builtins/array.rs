@@ -155,6 +155,7 @@ fn from(vm: &mut Vm, c: Call) -> Res {
         let o = vm.to_object(&source)?;
         let n = vm.length(o)?;
         for i in 0..n {
+            vm.breathe()?;
             let v = vm.get_index(o, i)?;
             add(vm, v, i)?;
         }
@@ -232,6 +233,7 @@ fn concat(vm: &mut Vm, c: Call) -> Res {
                 }
                 let n = vm.length(x)?;
                 for i in 0..n {
+                    vm.breathe()?;
                     let key = vm.index_key(i);
                     let v = if vm.has(x, key)? { vm.get(x, key)? } else { Value::Empty };
                     out.push(v);
@@ -255,6 +257,7 @@ fn copy_within(vm: &mut Vm, c: Call) -> Res {
     let count = end.saturating_sub(from).min(n - to);
     let mut moved = Vec::with_capacity(count);
     for i in 0..count {
+        vm.breathe()?;
         let key = vm.index_key(from + i);
         moved.push(if vm.has(o, key)? { Some(vm.get(o, key)?) } else { None });
     }
@@ -274,6 +277,7 @@ fn each(vm: &mut Vm, c: Call, mut f: impl FnMut(&mut Vm, usize, Value, Value) ->
     let n = vm.length(o)?;
     let (callback, this) = (vm.callback(c, 0)?, vm.arg(c, 1));
     for i in 0..n {
+        vm.breathe()?;
         let quick = match vm.heap.kind(o) {
             Kind::Array(items) => items.get(i).filter(|v| !v.is_empty()).cloned(),
             _ => None,
@@ -365,6 +369,7 @@ fn search(vm: &mut Vm, c: Call, backwards: bool, index: bool) -> Res {
     let n = vm.length(o)?;
     let (f, this) = (vm.callback(c, 0)?, vm.arg(c, 1));
     for i in 0..n {
+        vm.breathe()?;
         let i = if backwards { n - 1 - i } else { i };
         let v = vm.get_index(o, i)?;
         if vm.call(&f, this.clone(), &[v.clone(), Value::from(i), Value::Obj(o)])?.truthy() {
@@ -380,6 +385,7 @@ fn reduce(vm: &mut Vm, c: Call, backwards: bool) -> Res {
     let f = vm.callback(c, 0)?;
     let mut total = (c.argc > 1).then(|| vm.arg(c, 1));
     for i in 0..n {
+        vm.breathe()?;
         let i = if backwards { n - 1 - i } else { i };
         let key = vm.index_key(i);
         if !vm.has(o, key)? {
@@ -408,6 +414,7 @@ fn fill(vm: &mut Vm, c: Call) -> Res {
         return Ok(Value::Obj(o));
     }
     for i in a..b {
+        vm.breathe()?;
         let key = vm.index_key(i);
         vm.put(o, key, v.clone())?;
     }
@@ -464,6 +471,7 @@ fn includes(vm: &mut Vm, c: Call) -> Res {
         return Ok(Value::Bool(items.iter().skip(from).any(hit)));
     }
     for i in from..n {
+        vm.breathe()?;
         if vm.get_index(o, i)?.same_value_zero(&v) {
             return Ok(Value::Bool(true));
         }
@@ -481,6 +489,7 @@ fn index_of(vm: &mut Vm, c: Call) -> Res {
         return Ok(found.map_or(Value::Num(-1.0), |i| Value::from(i + from)));
     }
     for i in from..n {
+        vm.breathe()?;
         let key = vm.index_key(i);
         if vm.has(o, key)? && vm.get(o, key)?.strict_eq(&v) {
             return Ok(Value::from(i));
@@ -500,6 +509,7 @@ fn last_index_of(vm: &mut Vm, c: Call) -> Res {
         n
     };
     for i in (0..end).rev() {
+        vm.breathe()?;
         let key = vm.index_key(i);
         if vm.has(o, key)? && vm.get(o, key)?.strict_eq(&v) {
             return Ok(Value::from(i));
@@ -518,6 +528,7 @@ pub fn join_items(vm: &mut Vm, o: Obj, separator: &Str, locale: bool) -> Res {
         let n = vm.length(o)?;
         let mut out = Str::default();
         for i in 0..n {
+            vm.breathe()?;
             if i > 0 {
                 out = vm.concat(&out, separator)?;
             }
@@ -623,6 +634,7 @@ fn replace(vm: &mut Vm, o: Obj, at: usize, count: usize, new: Vec<Value>) -> Res
     }
     let mut all = Vec::with_capacity(n);
     for i in 0..n {
+        vm.breathe()?;
         let key = vm.index_key(i);
         all.push(if vm.has(o, key)? { vm.get(o, key)? } else { Value::Empty });
     }
@@ -637,6 +649,7 @@ fn replace(vm: &mut Vm, o: Obj, at: usize, count: usize, new: Vec<Value>) -> Res
         }
     }
     for i in (all.len()..n).rev() {
+        vm.breathe()?;
         let key = vm.index_key(i);
         if !vm.delete(o, key)? {
             return Err(vm.type_error("Cannot delete property of a sealed array"));
@@ -699,6 +712,7 @@ fn slice(vm: &mut Vm, c: Call) -> Res {
         _ => {
             let mut out = Vec::new();
             for i in a..b {
+                vm.breathe()?;
                 let key = vm.index_key(i);
                 out.push(if vm.has(o, key)? { vm.get(o, key)? } else { Value::Empty });
             }
@@ -719,6 +733,7 @@ fn reverse(vm: &mut Vm, c: Call) -> Res {
     }
     let n = vm.length(o)?;
     for i in 0..n / 2 {
+        vm.breathe()?;
         let (a, b) = (vm.index_key(i), vm.index_key(n - 1 - i));
         let x = if vm.has(o, a)? { Some(vm.get(o, a)?) } else { None };
         let y = if vm.has(o, b)? { Some(vm.get(o, b)?) } else { None };
@@ -829,6 +844,7 @@ fn sort(vm: &mut Vm, c: Call) -> Res {
         vm.put(o, key, v)?;
     }
     for i in count..n {
+        vm.breathe()?;
         let key = vm.index_key(i);
         vm.delete(o, key)?;
     }

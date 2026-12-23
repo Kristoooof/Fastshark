@@ -125,3 +125,39 @@ fn partial_layout() {
     );
     assert_eq!(out, ["true"]);
 }
+
+/// Scripts that want to break something only break themselves.
+#[test]
+fn hostile() {
+    let out = console(
+        r#"<!doctype html><body><script>
+        const deep = document.createElement('div'); let d = deep;
+        for (let i = 0; i < 20000; i++) d = d.appendChild(document.createElement('b'));
+        d.textContent = 'x'; deep.cloneNode(true); deep.outerHTML; deep.querySelectorAll('b b').length;
+        console.log(deep.textContent);
+        </script><script>
+        const many = document.createElement('div'); many.innerHTML = '<i>'.repeat(5000); document.body.append(many); many.offsetHeight;
+        const big = '<p>' + 'x'.repeat(1e6); const p = document.createElement('p'); p.innerHTML = big; console.log(p.textContent.length);
+        const own = document.createElement('div'); let r = [];
+        for (const f of [() => own.appendChild(own), () => { const c = document.createElement('i'); own.append(c); c.append(own); },
+            () => document.append(document.createTextNode('x')), () => document.documentElement.remove(), () => document.body,
+            () => document.querySelector(':not('.repeat(2000)), () => 'x'.repeat(1e10),
+            () => Node.prototype.appendChild.call({}, own), () => Object.getOwnPropertyDescriptor(Node.prototype, 'firstChild').get.call(window),
+            () => localStorage.setItem('k', 'x'.repeat(1e7)), () => history.pushState(null, '', 'https://other.com/'),
+            () => { own.addEventListener('e', function f() { own.dispatchEvent(new Event('e')); }); own.dispatchEvent(new Event('e')); }])
+            try { r.push(String(f())); } catch (e) { r.push(e.name); }
+        console.log(r.join());
+        </script><script>
+        document.write('<body><p id=back>back'); console.log(document.body === null || document.querySelector('#back') === null);
+        for (let i = 0; i < 300; i++) setTimeout(() => { throw i }, 0);
+        const o = new MutationObserver(() => { document.head && document.head.append('x'); }); o.observe(document, { childList: true, subtree: true });
+        new Function('for(;;);').constructor; Object.prototype.get = 5; Array.prototype.push = null; window.dispatchEvent = 1; Event = null; Promise = 3;
+        setTimeout(() => console.log('finished'), 50);
+        </script>"#,
+    );
+    let out: Vec<_> = out.into_iter().filter(|l| !l.starts_with("Uncaught")).collect();
+    assert_eq!(out[0], "x");
+    assert_eq!(out[1], "1000000");
+    let names = "HierarchyRequestError,HierarchyRequestError,HierarchyRequestError,undefined,null,SyntaxError,RangeError,TypeError,TypeError,QuotaExceededError,SecurityError";
+    assert!(out[2].starts_with(names), "{}", out[2]);
+}

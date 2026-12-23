@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="hu">
+<meta charset="utf-8">
+<title>Interaktív próba</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; margin: 24px; max-width: 900px }
+  section { border: 1px solid #ccd; border-radius: 8px; padding: 12px 16px; margin: 0 0 14px }
+  h2 { font-size: 17px; margin: 0 0 8px }
+  button { padding: 4px 12px }
+  .kesz { text-decoration: line-through; color: #888 }
+  .lapok button[aria-selected=true] { font-weight: bold; border-bottom: 3px solid #06c }
+  #menu { position: relative; display: inline-block }
+  #menu ul { position: absolute; left: 0; top: 34px; margin: 0; padding: 6px 0; list-style: none; background: #fff; border: 1px solid #aaa; width: 160px; z-index: 2 }
+  #menu li { padding: 2px 12px } #menu li:hover { background: #def }
+  #ablak { position: fixed; inset: 0; background: #0007 }
+  #ablak div { background: #fff; width: 300px; margin: 120px auto; padding: 20px }
+  .hiba { color: #c00 }
+  [hidden] { display: none !important }
+</style>
+<section><h2>Számláló</h2><button id="minusz">−</button> <b id="szam">0</b> <button id="plusz">+</button></section>
+<section><h2>Teendők</h2>
+  <form id="uj"><input id="szoveg" placeholder="Új teendő"> <button>Hozzáad</button> <span id="marad"></span></form>
+  <ul id="lista"></ul></section>
+<section class="lapok"><h2>Lapok</h2><button data-lap="a" aria-selected="true">Első</button><button data-lap="b">Második</button>
+  <p id="lap-a">Az első lap tartalma.</p><p id="lap-b" hidden>A második lap tartalma.</p></section>
+<section><h2>Menü és ablak</h2><span id="menu"><button id="nyit">Menü ▾</button><ul hidden><li>Másolás<li>Beillesztés</ul></span>
+  <button id="ablakot">Ablak</button> <button id="kerdes">Kérdés</button> <span id="valasz"></span></section>
+<section><h2>Szűrő</h2><input id="szuro" placeholder="Gyümölcs"><p id="talalat"></p></section>
+<div id="ablak" hidden><div>Ez egy saját ablak.<br><button id="bezar">Bezár</button></div></div>
+<script>
+  const $ = id => document.getElementById(id);
+  let n = +localStorage.getItem('szam') || 0;
+  const mutat = () => { $('szam').textContent = n; localStorage.setItem('szam', n); };
+  $('plusz').onclick = () => { n++; mutat(); }; $('minusz').addEventListener('click', () => { n--; mutat(); }); mutat();
+
+  const teendok = [{ mit: 'Tejet venni', kesz: true }, { mit: 'Böngészőt írni', kesz: false }];
+  const rajzol = () => {
+    $('lista').replaceChildren(...teendok.map((t, i) => {
+      const li = document.createElement('li');
+      li.textContent = t.mit; li.className = t.kesz ? 'kesz' : ''; li.dataset.i = i;
+      return li;
+    }));
+    $('marad').textContent = `${teendok.filter(t => !t.kesz).length} van hátra`;
+  };
+  $('uj').addEventListener('submit', e => { e.preventDefault(); const mit = $('szoveg').value.trim(); if (mit) teendok.push({ mit, kesz: false }); $('szoveg').value = ''; rajzol(); });
+  $('lista').addEventListener('click', e => { const li = e.target.closest('li'); if (li) { const t = teendok[li.dataset.i]; t.kesz = !t.kesz; rajzol(); } });
+  rajzol();
+
+  for (const b of document.querySelectorAll('[data-lap]')) b.addEventListener('click', () => {
+    for (const x of document.querySelectorAll('[data-lap]')) { x.setAttribute('aria-selected', x === b); $('lap-' + x.dataset.lap).hidden = x !== b; }
+  });
+  const menu = document.querySelector('#menu ul');
+  $('nyit').addEventListener('click', e => { menu.hidden = !menu.hidden; e.stopPropagation(); });
+  document.addEventListener('click', () => { menu.hidden = true; });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') { menu.hidden = true; $('ablak').hidden = true; } });
+  $('ablakot').onclick = () => { $('ablak').hidden = false; }; $('bezar').onclick = () => { $('ablak').hidden = true; };
+  $('kerdes').onclick = () => { const v = prompt('Hogy hívnak?', 'Névtelen'); $('valasz').textContent = v === null ? 'Nem árulta el.' : `Szia, ${v}!`; };
+
+  const gyumolcsok = ['alma', 'barack', 'cseresznye', 'dinnye', 'eper', 'füge', 'körte', 'meggy', 'szilva', 'szőlő'];
+  $('szuro').addEventListener('input', () => { $('talalat').textContent = gyumolcsok.filter(g => g.includes($('szuro').value.toLowerCase())).join(', ') || 'Nincs találat.'; });
+  $('szuro').dispatchEvent(new Event('input'));
+</script>

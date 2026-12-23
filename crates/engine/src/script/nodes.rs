@@ -316,7 +316,8 @@ pub fn clear(vm: &mut Vm, id: NodeId) {
 pub fn insert(vm: &mut Vm, parent: NodeId, child: NodeId, before: Option<NodeId>) -> Res<()> {
     let doc = world(vm).doc();
     let takes = doc.is_element(parent) || parent == Document::ROOT || doc.is_fragment(parent);
-    if !takes || doc.is_inside(parent, child) || child == Document::ROOT {
+    let misplaced = parent == Document::ROOT && doc.text(child).is_some();
+    if !takes || misplaced || doc.is_inside(parent, child) || child == Document::ROOT {
         return Err(exception(vm, "HierarchyRequestError", "The new child element contains the parent."));
     }
     if before.is_some_and(|b| doc.parent(b) != Some(parent)) {

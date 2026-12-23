@@ -704,8 +704,14 @@ fn garbage_is_collected() {
 fn endless_scripts_stop() {
     let mut vm = Vm::new();
     vm.limits.time = std::time::Duration::from_millis(200);
-    for src in ["for (;;);", "for (;;) try { for (;;); } catch {}", "(function f() { try { f() } finally { f() } })()"]
-    {
+    let all = [
+        "for (;;);",
+        "for (;;) try { for (;;); } catch {}",
+        "(function f() { try { f() } finally { f() } })()",
+        "new Array(4e9).fill(0)",
+        "Array.prototype.indexOf.call({ length: 2 ** 53 - 1 }, 1)",
+    ];
+    for src in all {
         let r = vm.enter(|vm| vm.run_script("test", src));
         assert!(r.is_err(), "{src}");
     }

@@ -201,6 +201,8 @@ pub struct Heap {
     /// Bytes allocated since the last collection, roughly.
     pub debt: usize,
     limit: usize,
+    /// What was alive after the last collection.
+    live: usize,
 }
 
 const MIN_LIMIT: usize = 4 << 20;
@@ -220,6 +222,7 @@ impl Heap {
             generation: 0,
             debt: 0,
             limit: MIN_LIMIT,
+            live: 0,
         }
     }
 
@@ -652,6 +655,11 @@ impl Heap {
 
     // ---- Collecting ----
 
+    /// Roughly how many bytes a page uses.
+    pub fn in_use(&self) -> usize {
+        self.live + self.debt
+    }
+
     pub fn is_due(&self) -> bool {
         self.debt > self.limit
     }
@@ -804,5 +812,6 @@ impl Heap {
         self.generation = self.generation.wrapping_add(1);
         self.debt = 0;
         self.limit = live.max(MIN_LIMIT);
+        self.live = live;
     }
 }
