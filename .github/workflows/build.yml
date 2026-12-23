@@ -24,7 +24,7 @@ jobs:
       matrix:
         include:
           - { name: windows, os: windows-latest }
-          # The Apple silicon runners were out of capacity for hours. This one builds
+          # Two runs got no Apple silicon runner for lack of capacity. This one builds
           # the same universal program, but only its Intel half is run here.
           - { name: macos, os: macos-15-intel }
           # The older system keeps the program usable on older distributions.
