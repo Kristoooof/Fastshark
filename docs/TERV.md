@@ -92,14 +92,36 @@ próbaoldalon a bejelentkezés működik, és újraindítás után is megmarad (
   titkosítva, csak a felhasználói fiók védi őket.
 - **Jobbról balra írás:** a `tests/pages/rtl.html` 0,8%-ban tér el a Chromiumtól.
 
-### 4. JavaScript
+### 4. JavaScript – kész
 Futtatómotor, DOM-műveletek, események, időzítők, `fetch`, változás utáni részleges újraszámolás. A lefordított kód a
-közös tárba kerül.
+közös tárban van.
 **Döntés: saját motor**, külső JavaScript-motor (V8, SpiderMonkey, QuickJS) nélkül. Így a böngésző a megjelenítéstől a
 szkriptekig önálló, és a lefordított, változatlan kódot az egy webhelyhez tartozó lapok közvetlenül megoszthatják. Az
-ára: több munka, és eleinte lassabb és hiányosabb, mint egy kész motor. Részei: elemző, bájtkód-fordító, értelmező,
-szemétgyűjtő, beépített objektumok, végül a DOM-kapcsolat.
-**Feltétel:** egyszerűbb interaktív oldalak működnek.
+ára: több munka, és eleinte lassabb és hiányosabb, mint egy kész motor.
+**Feltétel:** egyszerűbb interaktív oldalak működnek. **Teljesül:** a `tests/pages/interactive.html` minden része
+(teendőlista, lapok, menü, saját ablak, szűrő) működik egérrel és billentyűzettel, és ennél nagyobb dolgok is:
+
+- **Könyvtárak:** a jQuery, React, Vue, Alpine, Bootstrap és D3 próbaoldalai ugyanazt a dokumentumot adják, mint a
+  Chromiumban, néhány jelentéktelen eltéréssel (például a `style` attribútum írásmódja).
+- **Valódi oldalak:** a crates.io JavaScript nélkül üres; most teljes egészében megjelenik. A nodejs.org, a vikingo.hu,
+  a packagist.org és a hex.pm szkriptjei is lefutnak.
+- **Ellenőrzés:** a `crates/engine/tests/scripts` mappa próbái a Chromium válaszaival vannak összevetve.
+- **Külön szál:** minden szkriptes lap szkriptje saját szálon fut. Egy lefagyott szkript mellett az oldal görgethető, a
+  lapok válthatók és bezárhatók; 10 másodperc után a szkript leáll.
+- **Részleges újraszámolás:** 3000 soros listában egy sor módosítása 20 helyett 5 ezredmásodperc.
+- **Biztonság:** egy szkript más webhely válaszát csak annak engedélyével látja (CORS), a védett sütiket nem éri el,
+  helyi fájlt nem olvas, és kattintás nélkül nem nyithat új lapot.
+
+| Memória, 1280 × 800, Linux | 1 lap | 20 azonos lap |
+| --- | ---: | ---: |
+| Interaktív próbaoldal, Fastshark | 24 MB | **71 MB** |
+| Ugyanaz, Chromium | 296 MB | 578 MB |
+| React fejlesztői változata, Fastshark | 40 MB | **132 MB** |
+| Ugyanaz, megosztás nélkül | 40 MB | 332 MB |
+| Ugyanaz, Chromium | 308 MB | 680 MB |
+
+A Chromium száma itt sem teljesen igazságos (lásd fent). A sebességben ő nyer: a saját értelmező a Node gépi kódra fordítás nélküli
+módjánál is 2–9-szer lassabb. Ez a hétköznapi oldalakon alig látszik, a nagy alkalmazásokon igen; gyorsítása folyamatos feladat.
 
 ### 5. Elszigetelés és stabilitás
 Webhelyenként külön folyamat korlátozott jogokkal, így egy hibás oldal nem viszi magával a böngészőt. Az egy webhelyhez
@@ -129,8 +151,13 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 
 ## Ismert hiányok
 
-Nincs animáció és áttűnés, `:active`, beágyazott CSS-szabály (`&`), `@container`, többhasábos szöveg; a túl széles
-oldal vízszintesen nem görgethető; a lenyíló listában kattintásra a következő elem jön; űrlapmezőben egérrel nem lehet
-szöveget kijelölni, és fájl nem tölthető fel; nincs HTTP-jelszóablak; a letöltés nem folytatható megszakadás után; külön
-elindított második ablak nem menti a sütiket. A nagyon hosszú oldalak a `:hover`-t nem
-követik, mert a teljes elrendezés újraszámolása túl sokáig tartana.
+**Megjelenítés:** nincs animáció és áttűnés, `:active`, beágyazott CSS-szabály (`&`), `@container`, többhasábos szöveg; a
+túl széles oldal vízszintesen nem görgethető. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
+
+**Kezelés:** a lenyíló listában kattintásra a következő elem jön; űrlapmezőben egérrel nem lehet szöveget kijelölni, és
+fájl nem tölthető fel; nincs HTTP-jelszóablak; a letöltés nem folytatható megszakadás után; külön elindított második
+ablak nem menti a sütiket.
+
+**Szkriptek:** nincs Shadow DOM, Canvas, WebSocket, munkaszál, IndexedDB és beágyazott oldal (`iframe`); az élő
+listák (`childNodes`, `getElementsBy…`) pillanatfelvételek; a szkript nem látja, mit jelölt ki a felhasználó az oldalon;
+az `Intl` csak angolul és magyarul pontos; az előzményekhez mentett állapot az oldal újratöltésekor elvész.

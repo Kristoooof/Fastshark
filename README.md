@@ -2,9 +2,10 @@
 
 Kis memóriaigényű böngésző saját, Rustban írt motorral. Nem Chromium-, WebKit- vagy Gecko-alapú.
 
-**Állapot: 3. lépés kész.** Modern CSS-t, webbetűket, SVG-t és képeket jelenít meg. Be lehet vele jelentkezni, letölteni,
-könyvjelzőt menteni, az oldalon keresni és szöveget másolni.
-JavaScript még nincs, ezért a YouTube-hoz hasonló webalkalmazások nem működnek. A teljes út: [docs/TERV.md](docs/TERV.md).
+**Állapot: 4. lépés kész.** Modern CSS-t, webbetűket, SVG-t és képeket jelenít meg, és **saját motorral futtat
+JavaScriptet** (nincs benne V8, SpiderMonkey vagy QuickJS). Be lehet vele jelentkezni, letölteni, könyvjelzőt menteni, az
+oldalon keresni és szöveget másolni. A közepes méretű webalkalmazások már működnek; a YouTube-hoz hasonló nagyokhoz még
+hiányzik a Shadow DOM, a rajzvászon (Canvas) és a videó. A teljes út: [docs/TERV.md](docs/TERV.md).
 
 ## Letöltés
 
@@ -45,7 +46,9 @@ fastshark --screenshot oldal.png --width 1280 --height 800 https://example.com
 fastshark --bench-tabs 20 https://example.com
 ```
 
-Az utóbbi a memóriát méri; az `--isolate` kapcsolóval a lapok nem osztoznak semmin, így látszik a különbség.
+A `--console` kiírja, amit az oldal szkriptjei üzennek, a `--no-js` szkriptek nélkül nyitja meg az oldalt.
+
+A `--bench-tabs` a memóriát méri; az `--isolate` kapcsolóval a lapok nem osztoznak semmin, így látszik a különbség.
 
 ## Felépítés
 
@@ -58,4 +61,6 @@ Az utóbbi a memóriát méri; az `--isolate` kapcsolóval a lapok nem osztoznak
 | `crates/engine/src/net.rs`, `store.rs`, `page.rs` | hálózat, **közös webhelytár**, oldalbetöltés |
 | `crates/engine/src/cookies.rs`, `cache.rs`, `downloads.rs` | sütik, lemezes gyorsítótár, letöltések |
 | `crates/engine/src/select.rs`, `bidi.rs` | kijelölés és keresés, jobbról balra írás |
+| `crates/engine/src/script` | a szkriptek és az oldal kapcsolata: DOM, események, időzítők, `fetch`, tárolók |
+| `crates/js` | **JavaScript-motor**: elemző, bájtkód-fordító, értelmező, szemétgyűjtő, beépített objektumok, reguláris kifejezések |
 | `crates/shell` | ablak, lapok, címsor, képernyőkép, mérés |

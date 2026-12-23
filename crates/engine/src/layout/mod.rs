@@ -668,7 +668,7 @@ impl<'a> Ctx<'a> {
             return o.clone();
         }
         let kept_key = (b.node, b.style.display, key.1);
-        if let Some(o) = self.from_before(b, &kept_key) {
+        if let Some(o) = self.unchanged(b, &kept_key) {
             self.outs.borrow_mut().insert(key, o.clone());
             return o;
         }
@@ -693,7 +693,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// The result of the last layout, if nothing in the box has changed.
-    fn from_before(&self, b: &'a BoxNode, key: &KeptKey) -> Option<Out<'a>> {
+    fn unchanged(&self, b: &'a BoxNode, key: &KeptKey) -> Option<Out<'a>> {
         let (before, stale) = self.before?;
         let k = before.outs.get(key).filter(|k| b.own && k.marker == b.marker && !stale.contains(&b.node))?;
         let out = Out {

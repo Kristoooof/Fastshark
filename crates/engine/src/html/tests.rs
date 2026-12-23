@@ -111,7 +111,7 @@ fn fragments() {
         body("a<template><tr><td>1</td></tr></template><p>x"),
         "a<template><tr><td>1</td></tr></template><p>x</p>"
     );
-    assert_eq!(body("<noscript><p>no</p></noscript>x"), "<noscript><p>no</p></noscript>x");
+    assert_eq!(body("a<noscript><p>no</p></noscript>x"), "a<noscript><p>no</p></noscript>x");
     let doc = parse("<head><template><div>a</div></template><title>T</title></head><p>x");
     assert_eq!(doc.title().as_deref(), Some("T"));
     let c = parse("<p>a<!-- one --><!--><!---->b");
