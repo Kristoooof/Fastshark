@@ -533,6 +533,7 @@ fn adopt(vm: &mut Vm, c: Call) -> Res {
     let w = world(vm);
     w.adopted = all.join("\n");
     w.changed = true;
+    w.dirty.all = true;
     NOTHING
 }
 

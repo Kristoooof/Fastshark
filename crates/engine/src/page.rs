@@ -1,16 +1,18 @@
 //! Pages: everything loaded for one document, shared by all tabs showing it.
 
 use crate::css::property::Display;
+use crate::css::selector::Traits;
 use crate::css::sheet::FontFace;
 use crate::css::sheet::{MediaQuery, Stylesheet, Viewport};
 use crate::dom::{Document, NodeId};
 use crate::image::{ImageCache, ImageData};
 use crate::layout::Scrolls;
-use crate::layout::{Layout, Resources, image_source, layout};
+use crate::layout::{Kept, Layout, Resources, image_source, layout, layout_again};
 use crate::net::{Error, Kind, Net, Post, Request, Response};
 use crate::select::Text;
 use crate::state::State;
 use crate::store::{Fetched, Site, Store};
+use crate::style::StyleTree;
 use crate::text::{FontContext, FontData, FontSet, PageFonts, WebFont, face_distance};
 use crate::{STACK_SIZE, html, style};
 use encoding_rs::Encoding;
@@ -120,6 +122,11 @@ impl View {
     pub fn with_fonts<T>(&self, engine: &Engine, f: impl FnOnce(&PageFonts) -> T) -> T {
         let set = lock(&self.page.loaded).font_set.clone();
         f(&PageFonts { context: &engine.fonts, set: set.as_ref() })
+    }
+
+    /// Changes with every image or font that arrives.
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     /// Whether images or fonts arrived since this layout was made.
@@ -451,9 +458,34 @@ impl Page {
         })
     }
 
-    pub fn styles(&self, v: Viewport, state: &State) -> style::StyleTree {
-        let sheets: Vec<_> = self.sheets.iter().filter(|(_, q)| q.matches(v)).map(|(s, _)| s.clone()).collect();
-        style::compute(&self.doc, &sheets, v, state)
+    pub fn styles(&self, v: Viewport, state: &State) -> StyleTree {
+        style::compute(&self.doc, &self.active_sheets(v), v, state)
+    }
+
+    fn active_sheets(&self, v: Viewport) -> Vec<Arc<Stylesheet>> {
+        self.sheets.iter().filter(|(_, q)| q.matches(v)).map(|(s, _)| s.clone()).collect()
+    }
+
+    /// Styles after a change, with the elements that look different.
+    pub fn styles_again(
+        &self,
+        v: Viewport,
+        state: &State,
+        before: &StyleTree,
+        dirty: &style::Dirty,
+    ) -> (StyleTree, Vec<NodeId>) {
+        style::compute_again(&self.doc, &self.active_sheets(v), v, state, Some((before, dirty)))
+    }
+
+    /// What the selectors of the page look at.
+    pub fn traits(&self) -> Traits {
+        let mut all = Traits::default();
+        for (s, _) in &self.sheets {
+            all.siblings |= s.traits.siblings;
+            all.has |= s.traits.has;
+            all.attributes.extend(s.traits.attributes.iter().cloned());
+        }
+        all
     }
 
     /// The same page after a script changed it. Everything that is loaded
@@ -473,6 +505,11 @@ impl Page {
             layouts: Mutex::default(),
             site: self.site.clone(),
         }
+    }
+
+    /// Changes with every image or font that arrives.
+    pub fn version(&self) -> u64 {
+        lock(&self.loaded).version
     }
 
     pub fn parts(&self) -> Vec<(NodeId, u64, Sheets)> {
@@ -537,19 +574,26 @@ impl Page {
     }
 
     /// Lays the page out with styles that are known already.
-    pub fn arrange(
+    pub fn arrange(self: &Arc<Self>, engine: &Engine, v: Viewport, state: &Arc<State>, styles: &StyleTree) -> View {
+        self.arrange_again(engine, v, state, styles, None).0
+    }
+
+    /// The same, using what is left of the last layout.
+    pub fn arrange_again(
         self: &Arc<Self>,
         engine: &Engine,
         v: Viewport,
         state: &Arc<State>,
-        styles: &style::StyleTree,
-    ) -> View {
+        styles: &StyleTree,
+        before: Option<(&Kept, &HashSet<NodeId>)>,
+    ) -> (View, Kept) {
         let start = Instant::now();
         let (resources, version) = self.resources(state);
         let text = PageFonts { context: &engine.fonts, set: resources.fonts.as_ref() };
-        let l = Arc::new(layout(&self.doc, styles, &resources, v, &text));
+        let (l, kept) = layout_again(&self.doc, styles, &resources, v, &text, before);
         let missing = self.wanted(v, styles).into();
-        View { page: self.clone(), layout: l, state: state.clone(), cost: start.elapsed(), missing, version }
+        let (page, layout, state) = (self.clone(), Arc::new(l), state.clone());
+        (View { page, layout, state, cost: start.elapsed(), missing, version }, kept)
     }
 
     /// Shown when laying out the page fails.
@@ -569,7 +613,7 @@ impl Page {
     }
 
     /// Fonts the text of this page really uses, as `(address, rule)`.
-    fn wanted_fonts(&self, v: Viewport, styles: &style::StyleTree) -> Vec<(Wanted, Url)> {
+    fn wanted_fonts(&self, v: Viewport, styles: &StyleTree) -> Vec<(Wanted, Url)> {
         let faces: Vec<&FontFace> =
             self.sheets.iter().filter(|(_, q)| q.matches(v)).flat_map(|(s, _)| &s.fonts).collect();
         if faces.is_empty() {
@@ -609,7 +653,7 @@ impl Page {
     }
 
     /// What the visible parts of the page need and nobody has asked for yet.
-    fn wanted(&self, v: Viewport, styles: &style::StyleTree) -> Vec<(Wanted, Url)> {
+    fn wanted(&self, v: Viewport, styles: &StyleTree) -> Vec<(Wanted, Url)> {
         let mut wanted = self.wanted_fonts(v, styles);
         let mut seen: HashSet<&str> = HashSet::new();
         let mut image = |source: &str, seen: bool| {

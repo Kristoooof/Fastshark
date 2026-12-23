@@ -59,6 +59,7 @@ fn open(engine: &Arc<Engine>, url: &Url, o: &Options) -> Result<Opened, String> 
         referrer: None,
         history: 1,
         storage: Default::default(),
+        verify: false,
     };
     let script =
         script::start(engine.clone(), page.clone(), setup, Arc::new(sink)).ok_or("nem indul a szkript szála")?;

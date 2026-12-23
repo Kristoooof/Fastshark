@@ -32,6 +32,18 @@ impl State {
         doc.attr(id, name)
     }
 
+    /// Elements that differ between two states.
+    pub fn differences(&self, other: &State) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        if self.caret != other.caret {
+            out.extend(self.focus);
+        }
+        for (a, b) in [(self, other), (other, self)] {
+            out.extend(a.attrs.iter().filter(|(k, v)| b.attrs.get(*k) != Some(*v)).map(|(k, _)| k.0));
+        }
+        out
+    }
+
     /// Back to what the document says.
     pub fn unset(&mut self, id: NodeId, name: &'static str) {
         self.attrs.remove(&(id, name));

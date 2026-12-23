@@ -11,15 +11,16 @@ mod style;
 mod tests;
 
 use crate::css::selector::Selector;
+use crate::css::selector::Traits;
 use crate::css::sheet::{MediaQuery, Stylesheet, Viewport};
 use crate::dom::{Document, DomBuilder, NodeId};
-use crate::layout::{Area, Scrolls, image_source};
+use crate::layout::{Area, Kept, Scrolls, image_source};
 use crate::net::Fetched;
 use crate::page::{Engine, Navigation, Page, Sheets, View, Wanted, resolve};
 use crate::session::{Effect, Key, Modifiers, Session};
 use crate::state::{self, Control};
-use crate::style::StyleTree;
-use crate::{STACK_SIZE, time};
+use crate::style::{Dirty, StyleTree};
+use crate::{STACK_SIZE, State, time};
 use fastshark_js::heap::{HashMap as FastMap, Marker};
 use fastshark_js::object::Res;
 use fastshark_js::value::{Obj, Value};
@@ -171,6 +172,8 @@ pub struct Setup {
     pub history: usize,
     /// `sessionStorage` of the tab.
     pub storage: storage::Shared,
+    /// Checks every layout against one made from the start. For tests.
+    pub verify: bool,
 }
 
 /// Whether the page has anything to run.
@@ -221,6 +224,15 @@ struct Timer {
     depth: u32,
 }
 
+/// Styles of the last layout and what they were made for.
+struct Last {
+    styles: Arc<StyleTree>,
+    state: Arc<State>,
+    viewport: Viewport,
+    /// Images and fonts that were there.
+    version: u64,
+}
+
 /// One page as its scripts see it.
 pub(crate) struct World {
     engine: Arc<Engine>,
@@ -257,6 +269,14 @@ pub(crate) struct World {
     rules: HashMap<NodeId, String>,
     adopted: String,
     styles: Option<Arc<StyleTree>>,
+    /// What the last layout left, for doing only what is new.
+    last: Option<Last>,
+    /// What may look different since then.
+    dirty: Dirty,
+    /// Elements with other content or attributes since the last layout.
+    touched: HashSet<NodeId>,
+    kept: Kept,
+    traits: Traits,
     view: Option<View>,
     boxes: Option<HashMap<NodeId, Area>>,
     /// Number of layouts so far, and the one that watchers have seen.
@@ -264,6 +284,9 @@ pub(crate) struct World {
     watched: u64,
     /// The window has this layout already.
     shown: bool,
+    /// When to forget what is only kept to be quick.
+    quiet: Option<Instant>,
+    verify: bool,
 
     viewport: Viewport,
     scale: f32,
@@ -368,11 +391,18 @@ fn run(
         rules: HashMap::new(),
         adopted: String::new(),
         styles: None,
+        last: None,
+        dirty: Dirty::default(),
+        touched: HashSet::new(),
+        kept: Kept::default(),
+        traits: Traits::default(),
         view: None,
         boxes: None,
         laid: 0,
         watched: 0,
         shown: true,
+        quiet: None,
+        verify: setup.verify,
         viewport: setup.viewport,
         scale: setup.scale,
         visible: setup.visible,
@@ -401,6 +431,8 @@ fn run(
         storage: setup.storage,
     };
     vm.hold(Value::Obj(dollar));
+    let traits = w.page.traits();
+    let w = World { traits, ..w };
     vm.host = Some(Box::new(w));
     vm.trace_host = Some(trace);
     vm.collected = Some(collected);
@@ -561,6 +593,7 @@ impl World {
         if self.sheets_changed {
             self.sheets_changed = false;
             self.changed = true;
+            self.dirty.all = true;
             self.collect_sheets();
         }
         if !self.changed && self.page.url == self.url {
@@ -568,11 +601,15 @@ impl World {
         }
         self.changed = false;
         let base = self.base();
+        let new_sheets = self.dirty.all;
         let mut sheets: Sheets = self.parts.iter().flat_map(|p| p.sheets.iter().cloned()).collect();
         if !self.adopted.is_empty() {
             sheets.push((Arc::new(Stylesheet::parse(&self.adopted, Some(&base))), MediaQuery::parse("")));
         }
         self.page = Arc::new(self.page.changed(self.dom.doc.clone(), sheets, self.url.clone(), base));
+        if new_sheets {
+            self.traits = self.page.traits();
+        }
         (self.styles, self.view, self.boxes) = (None, None, None);
         self.shown = false;
     }
@@ -616,9 +653,76 @@ impl World {
         if let Some(s) = &self.styles {
             return s.clone();
         }
-        let s = Arc::new(self.page.styles(self.viewport, &self.session.state));
+        let state = self.session.state.clone();
+        let last = self.last.take().filter(|l| l.viewport == self.viewport && !self.dirty.all);
+        let s = match last {
+            Some(l) => {
+                for n in l.state.differences(&state) {
+                    self.attribute_changed(n, None);
+                }
+                // Those around the mouse and the focus change with them.
+                for (a, b) in [(l.state.hover, state.hover), (l.state.focus, state.focus)] {
+                    if a != b {
+                        let doc = self.dom.doc.clone();
+                        let up = |n: Option<NodeId>| std::iter::successors(n, |n| doc.parent(*n)).collect::<Vec<_>>();
+                        let (a, b) = (up(a), up(b));
+                        a.iter().filter(|n| !b.contains(n)).for_each(|n| self.attribute_changed(*n, None));
+                        b.iter().filter(|n| !a.contains(n)).for_each(|n| self.attribute_changed(*n, None));
+                    }
+                }
+                let (s, changed) = self.page.styles_again(self.viewport, &state, &l.styles, &self.dirty);
+                self.touched.extend(changed);
+                self.last = Some(Last { styles: l.styles, ..l });
+                s
+            }
+            None => {
+                self.kept = Kept::default();
+                self.page.styles(self.viewport, &state)
+            }
+        };
+        self.dirty = Dirty::default();
+        let s = Arc::new(s);
+        let version = self.last.as_ref().map_or(0, |l| l.version);
+        self.last = Some(Last { styles: s.clone(), state, viewport: self.viewport, version });
         self.styles = Some(s.clone());
         s
+    }
+
+    // ---- What a change affects ----
+
+    /// `None` stands for something that the user did.
+    fn attribute_changed(&mut self, id: NodeId, name: Option<&str>) {
+        self.touched.insert(id);
+        if let Some(n) = name {
+            let is_quiet = n.starts_with("data-") || n.starts_with("aria-") || n.starts_with("on");
+            let is_quiet =
+                is_quiet || matches!(n, "style" | "title" | "alt" | "src" | "srcset" | "value" | "placeholder");
+            if is_quiet && !self.traits.attributes.contains(n) {
+                if n == "style" {
+                    self.dirty.nodes.insert(id);
+                }
+                return;
+            }
+        }
+        self.dirty.all |= self.traits.has;
+        let around = self.doc().parent(id).filter(|_| self.traits.siblings);
+        self.dirty.trees.insert(around.unwrap_or(id));
+    }
+
+    /// Something was put into this node or taken out.
+    fn children_changed(&mut self, id: NodeId, new: &[NodeId]) {
+        self.touched.insert(id);
+        self.dirty.all |= self.traits.has;
+        self.dirty.trees.extend(new);
+        if self.traits.siblings {
+            self.dirty.trees.insert(id);
+        }
+    }
+
+    /// Forgets what is only kept to be quick. Costs nothing but time.
+    fn rest(&mut self) {
+        self.last = None;
+        self.kept = Kept::default();
     }
 
     fn view(&mut self) -> View {
@@ -629,13 +733,45 @@ impl World {
             return v.clone();
         }
         let styles = self.styles();
-        let v = self.page.arrange(&self.engine, self.viewport, &self.session.state, &styles);
+        let mut stale = HashSet::new();
+        let doc = &self.dom.doc;
+        for n in self.touched.drain().filter(|n| (n.0 as usize) < doc.len()) {
+            for up in std::iter::successors(Some(n), |n| doc.parent(*n)) {
+                if !stale.insert(up) {
+                    break;
+                }
+            }
+        }
+        let version = self.last.as_ref().map(|l| l.version);
+        let same = version == Some(self.page.version());
+        let before = (same && !self.kept.is_empty()).then_some((&self.kept, &stale));
+        let state = &self.session.state;
+        let (v, kept) = self.page.arrange_again(&self.engine, self.viewport, state, &styles, before);
+        self.kept = kept;
+        if let Some(l) = &mut self.last {
+            l.version = v.version();
+        }
+        self.quiet = None;
+        if self.verify {
+            self.compare(&v);
+        }
         self.boxes = None;
         self.shown = false;
         self.laid += 1;
         self.load(v.missing.to_vec());
         self.view = Some(v.clone());
         v
+    }
+
+    /// For tests: doing everything from the start must give the same.
+    fn compare(&self, v: &View) {
+        let styles = self.page.styles(self.viewport, &self.session.state);
+        let whole = self.page.arrange(&self.engine, self.viewport, &self.session.state, &styles);
+        let (a, b) = (v.layout.boxes(0.0, &self.scrolls), whole.layout.boxes(0.0, &self.scrolls));
+        assert_eq!(a.len(), b.len(), "number of boxes");
+        for (n, area) in &b {
+            assert_eq!(a.get(n), Some(area), "{n:?} {:?}", self.doc().tag(*n));
+        }
     }
 
     fn load(&mut self, wanted: Vec<(Wanted, Url)>) {
@@ -737,6 +873,9 @@ impl World {
         if let Some(t) = self.patience() {
             sooner(t);
         }
+        if let Some(t) = self.quiet {
+            sooner(t);
+        }
         at
     }
 
@@ -748,6 +887,8 @@ impl World {
 // ---- The event loop ----
 
 const FRAME: Duration = Duration::from_millis(16);
+/// A page that has not changed for this long gives back some memory.
+const REST_AFTER: Duration = Duration::from_secs(5);
 
 fn event_loop(vm: &mut Vm, messages: &Receiver<Msg>) {
     loop {
@@ -788,6 +929,15 @@ fn event_loop(vm: &mut Vm, messages: &Receiver<Msg>) {
         }
         load::proceed(vm);
         settle(vm);
+        let w = world(vm);
+        match w.quiet {
+            Some(t) if t <= Instant::now() => {
+                w.rest();
+                w.quiet = None;
+            }
+            None if w.last.is_some() => w.quiet = Some(Instant::now() + REST_AFTER),
+            _ => {}
+        }
     }
 }
 
@@ -955,6 +1105,7 @@ fn receive(vm: &mut Vm, m: Msg) {
             if let (Some(p), Some(s)) = (w.parts.iter_mut().find(|p| p.node == node && p.key == key), sheets) {
                 p.sheets = s;
                 w.changed = true;
+                w.dirty.all = true;
             }
             if world(vm).is_connected(node) {
                 vm.enter(|vm| {
@@ -1037,6 +1188,7 @@ fn input(vm: &mut Vm, i: Input) {
             } else {
                 // Nobody looks at the layout now.
                 (w.view, w.boxes, w.styles) = (None, None, None);
+                w.rest();
             }
             if listens(vm, "visibilitychange") {
                 vm.enter(|vm| {

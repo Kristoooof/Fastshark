@@ -490,7 +490,39 @@ struct Cascade<'a> {
     defaults: Arc<Vars>,
 }
 
+/// Elements whose style may be another one now.
+#[derive(Debug, Default)]
+pub struct Dirty {
+    /// Everything.
+    pub all: bool,
+    pub nodes: HashSet<NodeId>,
+    /// With everything inside.
+    pub trees: HashSet<NodeId>,
+}
+
+impl Dirty {
+    pub fn is_clean(&self) -> bool {
+        !self.all && self.nodes.is_empty() && self.trees.is_empty()
+    }
+}
+
 pub fn compute(doc: &Document, sheets: &[Arc<Stylesheet>], viewport: Viewport, state: &State) -> StyleTree {
+    compute_again(doc, sheets, viewport, state, None).0
+}
+
+/// Like `compute`, but takes over what a change cannot have affected. Also
+/// returns the elements that look different.
+pub fn compute_again(
+    doc: &Document,
+    sheets: &[Arc<Stylesheet>],
+    viewport: Viewport,
+    state: &State,
+    before: Option<(&StyleTree, &Dirty)>,
+) -> (StyleTree, Vec<NodeId>) {
+    let before = before.filter(|(_, d)| !d.all);
+    let mut changed = Vec::new();
+    // Elements inside of a dirty tree.
+    let mut forced: HashSet<NodeId> = HashSet::new();
     let registered = || sheets.iter().flat_map(|s| &s.registered);
     let private = registered().filter(|r| !r.inherits).map(|r| &*r.name).collect();
     let mut c = Cascade {
@@ -535,24 +567,47 @@ pub fn compute(doc: &Document, sheets: &[Arc<Stylesheet>], viewport: Viewport, s
             continue;
         }
         let is_root = doc.parent(id) == Some(Document::ROOT);
-        let style = c.element(id, &parent, is_root);
+        let old = before.and_then(|(t, _)| t.get(id));
+        let known = before.is_some_and(|(t, d)| {
+            let up = doc.parent(id).unwrap_or(Document::ROOT);
+            let is_forced = d.trees.contains(&id) || !forced.is_empty() && forced.contains(&up);
+            if is_forced {
+                forced.insert(id);
+            }
+            let same_parent = is_root || t.get(up).is_some_and(|p| Arc::ptr_eq(p, &parent));
+            !is_forced && !d.nodes.contains(&id) && same_parent
+        });
+        let known = old.filter(|_| known);
+        let style = known.cloned().unwrap_or_else(|| c.element(id, &parent, is_root));
+        let is_same = old.is_some_and(|o| Arc::ptr_eq(o, &style));
+        if before.is_some() && !is_same {
+            changed.push(id);
+        }
         if is_root {
             c.rem = style.font_size;
         }
         if style.display != Display::None {
             counters.visit(doc, id, doc.parent(id).unwrap_or(Document::ROOT), &style);
             for p in [Pseudo::Before, Pseudo::After] {
-                if let Some(s) = c.pseudo(id, p, &style) {
+                let s = match before.filter(|_| is_same) {
+                    Some((t, _)) => t.pseudo(id, p).cloned(),
+                    None => c.pseudo(id, p, &style),
+                };
+                if let Some(s) = s {
                     counters.visit(doc, id, id, &s);
-                    tree.generated.insert((id, p), counters.text(doc, id, &s).into());
+                    let text = counters.text(doc, id, &s);
+                    if before.is_some_and(|(t, _)| is_same && t.generated(id, p) != text) {
+                        changed.push(id);
+                    }
+                    tree.generated.insert((id, p), text.into());
                     tree.pseudo.insert((id, p), s);
                 }
             }
         }
         tree.styles[id.0 as usize] = Some(style);
     }
-    tree.unique = c.unique;
-    tree
+    tree.unique = c.unique + before.map_or(0, |(t, _)| t.unique);
+    (tree, changed)
 }
 
 /// CSS counters while walking the document in order.

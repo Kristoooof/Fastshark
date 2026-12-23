@@ -445,6 +445,7 @@ impl App {
             referrer,
             history: tab.history.len(),
             storage: tab.storage.clone(),
+            verify: false,
         };
         tab.script = script::start(self.engine.clone(), page.clone(), setup, Arc::new(sink));
         tab.complete = tab.script.is_none();

@@ -13,6 +13,8 @@ pub struct BoxNode {
     pub style: Arc<ComputedStyle>,
     pub kind: BoxKind,
     pub anonymous: bool,
+    /// Stands for the element itself, not for a part or something generated.
+    pub own: bool,
     /// Text of a list marker, including its trailing gap. Empty for bullets.
     pub marker: Option<String>,
     pub center_content: bool,
@@ -85,6 +87,7 @@ impl BoxNode {
             style: style.clone(),
             kind,
             anonymous: false,
+            own: false,
             marker: None,
             center_content: false,
             has_floats: false,
@@ -140,7 +143,8 @@ impl Builder<'_> {
 
     /// Box for an element whose outer display is already decided.
     fn element(&self, id: NodeId, style: &Arc<ComputedStyle>, display: Display) -> BoxNode {
-        if let Some(b) = self.special(id, style) {
+        if let Some(mut b) = self.special(id, style) {
+            b.own = true;
             return b;
         }
         let mut b = match display {
@@ -156,6 +160,7 @@ impl Builder<'_> {
             BoxKind::Inline(items) => items.iter().any(|i| matches!(i, Item::Float(_))),
             _ => false,
         };
+        b.own = true;
         b.center_content = self.doc.tag(id) == Some("button");
         if display == Display::ListItem && self.doc.tag(id) != Some("summary") {
             b.marker = self.marker(id, style);

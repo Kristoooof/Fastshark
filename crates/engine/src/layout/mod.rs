@@ -13,6 +13,7 @@ mod table;
 
 use crate::css::color::Color;
 use crate::css::effects;
+use crate::css::property::Display;
 use crate::css::property::{BorderStyle, Clear, Float, ListStyle, Position, Size};
 use crate::css::sheet::Viewport;
 use crate::css::values::Lp;
@@ -25,7 +26,7 @@ use crate::text::{FontSet, Shaped, TextBackend};
 use boxes::{BoxKind, BoxNode};
 use float::Floats;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Everything a page has loaded besides its styles.
@@ -435,6 +436,34 @@ struct Ctx<'a> {
     outs: RefCell<HashMap<SpaceKey, Out<'a>>>,
     intrinsic: RefCell<HashMap<usize, (f32, f32)>>,
     floats: RefCell<Floats>,
+    /// Results of the last layout, and which elements they are wrong for.
+    before: Option<(&'a Kept, &'a HashSet<NodeId>)>,
+    kept: RefCell<Kept>,
+}
+
+type KeptKey = (NodeId, Display, [u32; 5]);
+
+struct KeptOut {
+    marker: Option<String>,
+    frag: Arc<Fragment>,
+    top: Margin,
+    bottom: Margin,
+    through: bool,
+    baselines: (Option<f32>, Option<f32>),
+}
+
+/// Boxes of the last layout. What did not change is used again, so a small
+/// change in a long page is a small amount of work.
+#[derive(Default)]
+pub struct Kept {
+    outs: HashMap<KeptKey, KeptOut>,
+    intrinsic: HashMap<(NodeId, Display), (f32, f32)>,
+}
+
+impl Kept {
+    pub fn is_empty(&self) -> bool {
+        self.outs.is_empty()
+    }
 }
 
 /// Horizontal and vertical edges of a box.
@@ -487,9 +516,29 @@ pub fn layout(
     viewport: Viewport,
     text: &dyn TextBackend,
 ) -> Layout {
+    layout_again(doc, styles, resources, viewport, text, None).0
+}
+
+/// Lays out a changed page. `before` is what the last layout left, with all
+/// elements in which something is different now.
+pub fn layout_again(
+    doc: &Document,
+    styles: &StyleTree,
+    resources: &Resources,
+    viewport: Viewport,
+    text: &dyn TextBackend,
+    before: Option<(&Kept, &HashSet<NodeId>)>,
+) -> (Layout, Kept) {
     let builder = boxes::Builder { doc, styles, resources };
     let root = builder.root();
-    let ctx = Ctx { text, outs: RefCell::default(), intrinsic: RefCell::default(), floats: RefCell::default() };
+    let ctx = Ctx {
+        text,
+        outs: RefCell::default(),
+        intrinsic: RefCell::default(),
+        floats: RefCell::default(),
+        before,
+        kept: RefCell::default(),
+    };
     let mut out = ctx.layout(&root, Space::new(viewport.width, Some(viewport.height)));
     let offset = out.top.value();
     let mut children = vec![Child { x: 0.0, y: offset, frag: out.frag.clone() }];
@@ -526,7 +575,8 @@ pub fn layout(
         children,
     );
     let (width, height) = wrap.content;
-    Layout {
+    let kept = ctx.kept.take();
+    let layout = Layout {
         viewport,
         root: Arc::new(wrap),
         fixed,
@@ -536,7 +586,8 @@ pub fn layout(
         canvas,
         images: resources.images.clone(),
         fonts: resources.fonts.clone(),
-    }
+    };
+    (layout, kept)
 }
 
 fn relative_offset(s: &ComputedStyle, w: f32, h: Option<f32>) -> (f32, f32) {
@@ -616,13 +667,47 @@ impl<'a> Ctx<'a> {
         if let Some(o) = self.outs.borrow().get(&key) {
             return o.clone();
         }
+        let kept_key = (b.node, b.style.display, key.1);
+        if let Some(o) = self.from_before(b, &kept_key) {
+            self.outs.borrow_mut().insert(key, o.clone());
+            return o;
+        }
         let outer = root.then(|| self.floats.take());
         let out = self.layout_uncached(b, space);
         if let Some(f) = outer {
             self.floats.replace(f);
         }
+        if b.own && out.pending.is_empty() {
+            let kept = KeptOut {
+                marker: b.marker.clone(),
+                frag: out.frag.clone(),
+                top: out.top,
+                bottom: out.bottom,
+                through: out.through,
+                baselines: (out.first_baseline, out.last_baseline),
+            };
+            self.kept.borrow_mut().outs.insert(kept_key, kept);
+        }
         self.outs.borrow_mut().insert(key, out.clone());
         out
+    }
+
+    /// The result of the last layout, if nothing in the box has changed.
+    fn from_before(&self, b: &'a BoxNode, key: &KeptKey) -> Option<Out<'a>> {
+        let (before, stale) = self.before?;
+        let k = before.outs.get(key).filter(|k| b.own && k.marker == b.marker && !stale.contains(&b.node))?;
+        let out = Out {
+            frag: k.frag.clone(),
+            top: k.top,
+            bottom: k.bottom,
+            through: k.through,
+            first_baseline: k.baselines.0,
+            last_baseline: k.baselines.1,
+            pending: Vec::new(),
+        };
+        let again = KeptOut { marker: b.marker.clone(), frag: k.frag.clone(), ..*k };
+        self.kept.borrow_mut().outs.insert(*key, again);
+        Some(out)
     }
 
     fn layout_uncached(&self, b: &'a BoxNode, space: Space) -> Out<'a> {
@@ -872,7 +957,13 @@ impl<'a> Ctx<'a> {
         if let Some(v) = self.intrinsic.borrow().get(&key) {
             return *v;
         }
-        let v = self.intrinsic_uncached(b);
+        let kept_key = (b.node, b.style.display);
+        let before = self.before.filter(|(_, stale)| b.own && b.marker.is_none() && !stale.contains(&b.node));
+        let v = before.and_then(|(k, _)| k.intrinsic.get(&kept_key).copied());
+        let v = v.unwrap_or_else(|| self.intrinsic_uncached(b));
+        if b.own {
+            self.kept.borrow_mut().intrinsic.insert(kept_key, v);
+        }
         self.intrinsic.borrow_mut().insert(key, v);
         v
     }

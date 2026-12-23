@@ -269,6 +269,7 @@ pub fn remove(vm: &mut Vm, id: NodeId) {
     w.dom.detach(id);
     if connected {
         w.changed = true;
+        w.children_changed(parent, &[]);
         let mut custom = Vec::new();
         let mut sheets = false;
         let mut focus = false;
@@ -343,6 +344,7 @@ pub fn insert(vm: &mut Vm, parent: NodeId, child: NodeId, before: Option<NodeId>
     records(vm, parent, &all, &[], (previous, before));
     if connected {
         world(vm).changed = true;
+        world(vm).children_changed(parent, &all);
         now_connected(vm, &all)?;
     }
     Ok(())
@@ -385,6 +387,9 @@ pub fn set_attr(vm: &mut Vm, id: NodeId, name: &str, value: Option<&str>) {
         None => w.dom.remove_attr(id, name),
     }
     w.touch(id);
+    if w.changed {
+        w.attribute_changed(id, Some(name));
+    }
     let tag = w.doc().tag(id).unwrap_or_default().to_string();
     if let Some(event) = name.strip_prefix("on") {
         w.inline.insert(event.into());
@@ -441,6 +446,9 @@ fn set_text(vm: &mut Vm, id: NodeId, text: &str) {
     }
     w.dom.set_text(id, text);
     w.touch(id);
+    if let Some(p) = w.doc().parent(id).filter(|_| w.changed) {
+        w.children_changed(p, &[]);
+    }
     if let Some(p) = w.doc().parent(id).filter(|p| w.dom.doc.tag(*p) == Some("style")) {
         style_changed(vm, p);
     }

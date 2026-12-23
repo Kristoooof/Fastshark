@@ -13,7 +13,7 @@ use std::sync::Arc;
 macro_rules! keywords {
     ($(#[$m:meta])* $name:ident { $($var:ident = $first:literal $(| $kw:literal)*),+ $(,)? }) => {
         $(#[$m])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum $name { $($var),+ }
         impl $name {
             pub fn parse(s: &str) -> Option<Self> {

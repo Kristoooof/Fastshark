@@ -2,7 +2,7 @@
 
 use super::background::{Image, Part};
 use super::property::{Declaration, Property, parse_declaration};
-use super::selector::{Key, Selector, parse_list};
+use super::selector::{Key, Selector, Traits, parse_list};
 use super::syntax::{Cv, parse_values, scan_until, split_commas, strip_comments, words};
 use super::values::{Calc, UnitContext, length};
 use std::collections::HashMap;
@@ -41,6 +41,7 @@ pub struct Stylesheet {
     pub fonts: Vec<FontFace>,
     /// Registered custom properties.
     pub registered: Vec<Registered>,
+    pub traits: Traits,
 }
 
 /// An `@property` rule.
@@ -552,6 +553,7 @@ impl Stylesheet {
         for (r, rule) in self.rules.iter().enumerate() {
             for (i, sel) in rule.selectors.iter().enumerate() {
                 let entry = (r as u32, i as u16);
+                sel.traits(&mut self.traits);
                 if sel.is_dynamic() {
                     self.dynamic.push(entry);
                 }

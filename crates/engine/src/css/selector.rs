@@ -3,6 +3,7 @@
 use super::syntax::{is_name_char, scan_until};
 use crate::dom::{Document, NodeId};
 use crate::state::State;
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Combinator {
@@ -66,6 +67,17 @@ enum Simple {
     FocusWithin,
     /// Valid, but needs state the engine does not have.
     Never,
+}
+
+/// What the selectors of a sheet look at, for finding out what a change of
+/// the page may affect.
+#[derive(Clone, Debug, Default)]
+pub struct Traits {
+    /// Neighbours, or the position among them.
+    pub siblings: bool,
+    /// Whatever is inside, by `:has()`.
+    pub has: bool,
+    pub attributes: HashSet<Box<str>>,
 }
 
 #[derive(Clone, Debug)]
@@ -463,6 +475,23 @@ impl Selector {
             simple.iter().any(Simple::is_dynamic)
                 && simple.iter().filter(|s| !s.is_dynamic()).all(|s| s.matches(doc, node, &state))
         })
+    }
+
+    /// Notes what else than the element and those around it matters.
+    pub fn traits(&self, t: &mut Traits) {
+        t.siblings |= self.parts.iter().any(|(c, _)| matches!(c, Combinator::NextSibling | Combinator::LaterSibling));
+        for s in self.parts.iter().flat_map(|(_, s)| s) {
+            match s {
+                Simple::Attr { name, .. } => drop(t.attributes.insert(name.clone())),
+                Simple::Nth { .. } | Simple::Empty => t.siblings = true,
+                Simple::Not(l) | Simple::Is(l) => l.iter().for_each(|s| s.traits(t)),
+                Simple::Has(l) => {
+                    t.has = true;
+                    l.iter().for_each(|(_, s)| s.traits(t));
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn is_dynamic(&self) -> bool {
