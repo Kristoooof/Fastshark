@@ -7,9 +7,10 @@ audio:not([controls]), [hidden], dialog:not([open]), input[type=hidden] { displa
 body { margin: 8px }
 p, blockquote, figure, dl, ul, ol, menu, pre, listing, xmp { margin: 1em 0 }
 blockquote, figure { margin-left: 40px; margin-right: 40px }
-dd { margin-left: 40px }
+dd { margin-inline-start: 40px }
 :is(ul, ol, menu, dl) :is(ul, ol, menu, dl) { margin-top: 0; margin-bottom: 0 }
-ul, ol, menu { padding-left: 40px }
+ul, ol, menu { padding-inline-start: 40px }
+bdo { unicode-bidi: bidi-override }
 ul, menu { list-style-type: disc }
 ol { list-style-type: decimal }
 :is(ul, ol, menu) ul { list-style-type: circle }

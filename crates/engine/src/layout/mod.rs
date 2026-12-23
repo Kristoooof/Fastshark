@@ -623,7 +623,12 @@ impl<'a> Ctx<'a> {
         let baseline = |v: Option<f32>| v.map(|v| v + dy);
         let (first, last) = (baseline(inner.first_baseline), baseline(inner.last_baseline));
         if let Some(m) = &b.marker {
-            inner.children.push(self.marker(b, m, dx, dy, first));
+            let mut c = self.marker(b, m, dx, dy, first);
+            if b.style.rtl {
+                // On the other side of the contents.
+                c.x = 2.0 * dx + cw - c.x - c.frag.w;
+            }
+            inner.children.push(c);
         }
         // Positioned boxes adopt the out-of-flow descendants.
         let mut pending = std::mem::take(&mut inner.pending);
@@ -868,9 +873,21 @@ impl<'a> Ctx<'a> {
             let top = baseline - (m.ascent * 0.36 + size / 2.0).round();
             return Child { x: x - 3.0 * size, y: top, frag: Arc::new(frag) };
         }
-        let shaped = self.text.shape(text, &b.style);
-        let w = shaped.width;
-        let kind = FragmentKind::Text { words: Box::new([(0.0, shaped)]), baseline: m.ascent };
+        // In right-to-left lists the number comes first from the right.
+        let parts = match text.strip_suffix(".\u{A0}").filter(|_| b.style.rtl) {
+            Some(number) => vec!["\u{A0}", ".", number],
+            None => vec![text],
+        };
+        let mut w = 0.0;
+        let mut words = Vec::new();
+        for part in parts {
+            let shaped = self.text.shape(part, &b.style);
+            let width = shaped.width;
+            words.push((w, shaped));
+            w += width;
+        }
+        words.reverse(); // reading order, for copying
+        let kind = FragmentKind::Text { words: words.into(), baseline: m.ascent };
         let frag = Fragment::new(b.node, &Arc::new(style), w, m.ascent + m.descent, kind, Vec::new());
         Child { x: x - w, y: baseline - m.ascent, frag: Arc::new(frag) }
     }

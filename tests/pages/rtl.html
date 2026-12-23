@@ -1,0 +1,21 @@
+<!doctype html><html lang=he dir=rtl><meta charset=utf-8><title>Jobbról balra</title>
+<style>
+ body{font:18px/1.6 'DejaVu Sans',sans-serif;margin:20px;max-width:760px}
+ .row{display:flex;gap:10px}.row>*{border:1px solid #888;padding:4px 12px}.row>:first-child{margin-inline-end:30px}
+ .grid{display:grid;grid-template-columns:100px 1fr 60px;gap:8px;margin:10px 0}.grid>*{background:#cde}
+ table{border-collapse:collapse}td,th{border:1px solid #999;padding:3px 10px}
+ .side{border-inline-start:6px solid #08a;padding-inline-start:12px;width:300px}
+ mark{padding:0 6px;border-left:3px solid red}
+ .l{direction:ltr}
+</style>
+<h1>שלום עולם!</h1>
+<p>זהו טקסט בעברית עם English words באמצע, מספרים כמו 123.45 ו-(סוגריים) וגם <a href=#>קישור ארוך</a>, <b>מודגש</b> ו<mark>מסומן</mark>. הטקסט ארוך מספיק כדי להישבר לכמה שורות, וכך אפשר לבדוק את הסדר.</p>
+<p lang=ar>هذا نص باللغة العربية مع كلمة Chrome وأرقام ١٢٣ و 456، (بين قوسين).</p>
+<ul><li>ראשון<li>שני<ol><li>אחד<li>שתיים</ol></ul>
+<div class=row><span>אחד</span><span>שתיים</span><span style="margin-inline-start:auto">שלוש</span></div>
+<div class=grid><i>א</i><i>ב</i><i>ג</i><i style="justify-self:start">ד</i></div>
+<table><tr><th>שם<th>גיל<tr><td>דנה<td>31</table>
+<p class=side>גבול בצד ההתחלה</p>
+<p style="text-align:left">שמאל</p><p style="text-align:justify;width:320px">שורה מיושרת לשני הצדדים עם כמה מילים נוספות כדי שתישבר לשתי שורות לפחות.</p>
+<div class=l dir=ltr><p>English text with <span dir=rtl>עברית (בפנים) 12</span> inside, then שלום עולם, and <mark>שלום</mark>.</p>
+<p dir=auto>עברית אוטומטית, abc.</p><p><bdo dir=rtl>reversed</bdo> normal</p></div>

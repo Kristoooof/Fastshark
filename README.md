@@ -2,8 +2,8 @@
 
 Kis memóriaigényű böngésző saját, Rustban írt motorral. Nem Chromium-, WebKit- vagy Gecko-alapú.
 
-**Állapot: 2. lépés kész.** Modern CSS-t, webbetűket, SVG-t és képeket jelenít meg, űrlapokkal, lapokkal és
-előzményekkel.
+**Állapot: 3. lépés kész.** Modern CSS-t, webbetűket, SVG-t és képeket jelenít meg. Be lehet vele jelentkezni, letölteni,
+könyvjelzőt menteni, az oldalon keresni és szöveget másolni.
 JavaScript még nincs, ezért a YouTube-hoz hasonló webalkalmazások nem működnek. A teljes út: [docs/TERV.md](docs/TERV.md).
 
 ## Letöltés
@@ -55,5 +55,7 @@ Az utóbbi a memóriát méri; az `--isolate` kapcsolóval a lapok nem osztoznak
 | `crates/engine/src/css`, `style.rs` | CSS-elemző, szelektorok, kaszkád |
 | `crates/engine/src/layout` | elrendezés: blokk, sor, float, flex, rács, táblázat, pozicionálás |
 | `crates/engine/src/text.rs`, `image.rs`, `paint.rs` | betűk, képek, szoftveres rajzoló (`effects.rs`: szűrők, `svg.rs`: ikonok) |
-| `crates/engine/src/net.rs`, `store.rs`, `page.rs` | letöltés, **közös webhelytár**, oldalbetöltés |
+| `crates/engine/src/net.rs`, `store.rs`, `page.rs` | hálózat, **közös webhelytár**, oldalbetöltés |
+| `crates/engine/src/cookies.rs`, `cache.rs`, `downloads.rs` | sütik, lemezes gyorsítótár, letöltések |
+| `crates/engine/src/select.rs`, `bidi.rs` | kijelölés és keresés, jobbról balra írás |
 | `crates/shell` | ablak, lapok, címsor, képernyőkép, mérés |

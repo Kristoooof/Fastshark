@@ -104,6 +104,18 @@ impl Downloads {
         self.list.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    /// Ends whatever is still running and gives it a moment to clean up.
+    pub fn stop(&self) {
+        let list = self.list();
+        list.iter().for_each(|d| d.cancel.store(true, Ordering::Relaxed));
+        for _ in 0..50 {
+            if list.iter().all(|d| d.result().is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// Saves `body` in the background and returns at once.
     pub fn start(
         &self,

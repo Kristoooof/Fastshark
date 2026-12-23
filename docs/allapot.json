@@ -1,6 +1,6 @@
 {
   "most": 3,
-  "dolog": "Könyvjelzők, letöltések, keresés és kijelölés az ablakban",
+  "dolog": "Utolsó ellenőrzések és a Windows-változat próbája",
   "lepesek": [
     {
       "nev": "Alap",
@@ -15,7 +15,7 @@
     {
       "nev": "Használható böngésző",
       "suly": 10,
-      "kesz": 45
+      "kesz": 92
     },
     {
       "nev": "JavaScript",

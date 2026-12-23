@@ -33,6 +33,8 @@ pub struct ComputedStyle {
     pub italic: bool,
     pub line_height: LineHeight,
     pub letter_spacing: f32,
+    /// Text runs from right to left.
+    pub rtl: bool,
     pub text_align: TextAlign,
     pub text_indent: Lp,
     pub text_transform: TextTransform,
@@ -53,6 +55,7 @@ pub struct ComputedStyle {
 
     // Reset on every element.
     pub display: Display,
+    pub bidi: Bidi,
     pub position: Position,
     pub border_box: bool,
     pub clip: bool,
@@ -132,6 +135,7 @@ impl ComputedStyle {
                 italic: false,
                 line_height: LineHeight::Normal,
                 letter_spacing: 0.0,
+                rtl: false,
                 text_align: TextAlign::Start,
                 text_indent: Lp::ZERO,
                 text_transform: TextTransform::None,
@@ -147,6 +151,7 @@ impl ComputedStyle {
                 vars: Arc::default(),
                 svg: None,
                 display: Display::Inline,
+                bidi: Bidi::Normal,
                 position: Position::Static,
                 border_box: false,
                 clip: false,
@@ -220,6 +225,7 @@ impl ComputedStyle {
             italic: self.italic,
             line_height: self.line_height.clone(),
             letter_spacing: self.letter_spacing,
+            rtl: self.rtl,
             text_align: self.text_align,
             text_indent: self.text_indent.clone(),
             text_transform: self.text_transform,
@@ -275,6 +281,7 @@ impl ComputedStyle {
             "font-style" => copy!(italic),
             "line-height" => copy!(line_height),
             "letter-spacing" => copy!(letter_spacing),
+            "direction" => copy!(rtl),
             "text-align" => copy!(text_align),
             "text-indent" => copy!(text_indent),
             "text-transform" => copy!(text_transform),
@@ -755,12 +762,12 @@ impl<'a> Cascade<'a> {
         }
         let mut u =
             UnitContext { em: parent.font_size, rem: self.rem, vw: self.viewport.width, vh: self.viewport.height };
-        props.iter().filter(|p| p.is_font_size()).for_each(|p| p.apply(&mut s, parent, &u));
+        props.iter().filter(|p| p.comes_first()).for_each(|p| p.apply(&mut s, parent, &u));
         if s.default_size && s.is_monospace() != parent.is_monospace() {
             s.font_size *= if s.is_monospace() { MONOSPACE_SCALE } else { 1.0 / MONOSPACE_SCALE };
         }
         u.em = s.font_size;
-        props.iter().filter(|p| !p.is_font_size()).for_each(|p| p.apply(&mut s, parent, &u));
+        props.iter().filter(|p| !p.comes_first()).for_each(|p| p.apply(&mut s, parent, &u));
         // `-webkit-line-clamp` comes with the flexbox of 2009, used as a block.
         if s.line_clamp.is_some() && matches!(s.display, Display::Flex | Display::InlineFlex) {
             s.display = Display::FlowRoot;
@@ -871,6 +878,13 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<Property> {
         if bare_hex { format!("#{v}") } else { v.to_string() }
     };
     let is_cell = matches!(tag, "td" | "th");
+    let dir = doc.attr(id, "dir").map(str::to_ascii_lowercase).or_else(|| (tag == "bdi").then(|| "auto".to_string()));
+    if let Some(d @ ("rtl" | "ltr" | "auto")) = dir.as_deref() {
+        let text = || doc.descendants(id).filter_map(|n| doc.text(n)).flat_map(str::chars);
+        let rtl = d == "rtl" || d == "auto" && crate::bidi::starts_rtl(text());
+        css("direction", if rtl { "rtl" } else { "ltr" });
+        css("unicode-bidi", if tag == "bdo" { "bidi-override" } else { "isolate" });
+    }
     for (name, value) in doc.attrs(id) {
         match name {
             "width" | "height"

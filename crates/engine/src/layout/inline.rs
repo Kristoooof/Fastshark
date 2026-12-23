@@ -2,7 +2,7 @@
 
 use super::boxes::{BoxNode, Item};
 use super::{Child, Ctx, Edges, Fragment, FragmentKind, Inner, Out, Pending, Space, relative_offset};
-use crate::css::property::{Clear, Float, LineHeight, TextAlign, TextTransform, VerticalAlign, WhiteSpace};
+use crate::css::property::{Bidi, Clear, Float, LineHeight, TextAlign, TextTransform, VerticalAlign, WhiteSpace};
 use crate::dom::NodeId;
 use crate::style::ComputedStyle;
 use crate::text::{Metrics, Shaped};
@@ -30,6 +30,8 @@ struct Token<'a> {
     style: &'a Arc<ComputedStyle>,
     /// A line may end in front of this token.
     break_before: bool,
+    /// Bidirectional embedding level: odd runs from right to left.
+    level: u8,
 }
 
 fn wraps(s: &ComputedStyle) -> bool {
@@ -129,6 +131,112 @@ fn break_count(tokens: &[Token], width: f32, indent: f32) -> usize {
     lines
 }
 
+/// Levels of a paragraph that contains right-to-left text.
+struct Levels {
+    /// Of every byte of the text below.
+    of: Vec<u8>,
+    /// Where the text of each item starts.
+    starts: Vec<usize>,
+}
+
+/// Invisible marks that stand for the element's direction.
+fn isolation(s: &ComputedStyle) -> (&'static str, &'static str) {
+    match (s.bidi, s.rtl) {
+        (Bidi::Normal, _) => ("", ""),
+        (Bidi::Isolate, false) => ("\u{2066}", "\u{2069}"),
+        (Bidi::Isolate, true) => ("\u{2067}", "\u{2069}"),
+        (Bidi::Override, false) => ("\u{202D}", "\u{202C}"),
+        (Bidi::Override, true) => ("\u{202E}", "\u{202C}"),
+    }
+}
+
+/// `None` in the usual case: everything runs from left to right.
+fn levels(b: &BoxNode, items: &[Item]) -> Option<Levels> {
+    let needed = b.style.rtl
+        || items.iter().any(|i| match i {
+            Item::Text { text, .. } => crate::bidi::has_rtl(text),
+            Item::Open { style, .. } => style.rtl,
+            _ => false,
+        });
+    if !needed {
+        return None;
+    }
+    let mut all = String::new();
+    let mut starts = Vec::with_capacity(items.len());
+    if b.style.bidi == Bidi::Override {
+        all.push_str(isolation(&b.style).0);
+    }
+    for i in items {
+        starts.push(all.len());
+        match i {
+            Item::Text { text, style, .. } => {
+                let newlines = matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine);
+                let text = transform(text, style.text_transform);
+                all.push_str(&if newlines { text } else { text.replace(['\n', '\r'], " ") });
+            }
+            Item::Open { style, .. } => all.push_str(isolation(style).0),
+            Item::Close { style } => all.push_str(isolation(style).1),
+            Item::Atomic(_) => all.push('\u{FFFC}'),
+            Item::Break(_) => all.push('\n'),
+            Item::OutOfFlow(_) | Item::Float(_) => {}
+        }
+    }
+    let of = crate::bidi::levels(&all, b.style.rtl);
+    Some(Levels { of, starts })
+}
+
+/// Parts of a word that run in one direction. Punctuation between
+/// right-to-left letters is separate, because each mark moves on its own.
+fn pieces<'t>(text: &'t str, levels: Option<&[u8]>) -> Vec<(&'t str, u8)> {
+    let Some(levels) = levels else { return vec![(text, 0)] };
+    let mut out: Vec<(&str, u8)> = Vec::new();
+    let (mut start, mut last) = (0, None);
+    for (i, c) in text.char_indices() {
+        let level = levels.get(i).copied().unwrap_or(0);
+        let kind = (level, level % 2 == 0 || crate::bidi::is_letter(c));
+        if let Some((l, joined)) = last
+            && ((l, joined) != kind || !joined)
+        {
+            out.push((&text[start..i], l));
+            start = i;
+        }
+        last = Some(kind);
+    }
+    out.extend(last.map(|(l, _)| (&text[start..], l)));
+    out
+}
+
+/// Elements around uniform text belong to it, those around mixed text to the
+/// surrounding direction. Swaps the edges where the end is on the left.
+fn edge_levels(tokens: &mut [Token], base: u8, width: f32) {
+    let mut open: Vec<(usize, Option<u8>)> = Vec::new();
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            Kind::Open(_) => open.push((i, None)),
+            Kind::Close => {
+                let Some((start, level)) = open.pop() else { continue };
+                let level = level.unwrap_or(base);
+                (tokens[start].level, tokens[i].level) = (level, level);
+                if level % 2 == 1 {
+                    let e = Edges::new(tokens[i].style, width);
+                    tokens[start].width = e.margin[1] + e.border[1] + e.padding[1];
+                    tokens[i].width = e.margin[3] + e.left();
+                }
+                if let Some((_, outer)) = open.last_mut() {
+                    *outer = Some(outer.map_or(level, |o| o.min(level)));
+                }
+            }
+            Kind::Word(_) | Kind::Space { .. } | Kind::Atomic(..) => {
+                let level = tokens[i].level;
+                if let Some((_, outer)) = open.last_mut() {
+                    *outer = Some(outer.map_or(level, |o| o.min(level)));
+                }
+            }
+            _ => tokens[i].level = base,
+        }
+    }
+}
+
 impl<'a> Ctx<'a> {
     fn tokenize(
         &self,
@@ -144,7 +252,12 @@ impl<'a> Ctx<'a> {
         let mut opportunity = false;
         // Whether the innermost open element allows breaks around inline blocks.
         let mut wrapping = vec![wraps(&b.style)];
-        for item in items {
+        let levels = levels(b, items);
+        let base = u8::from(b.style.rtl);
+        for (index, item) in items.iter().enumerate() {
+            // Levels of the bytes from the start of this item.
+            let levels = levels.as_ref().map(|l| &l.of[l.starts[index].min(l.of.len())..]);
+            let level_at = |i: usize| levels.map_or(0, |l| l.get(i).copied().unwrap_or(base));
             match item {
                 Item::Text { text, node, style } => {
                     let text = transform(text, style.text_transform);
@@ -152,16 +265,17 @@ impl<'a> Ctx<'a> {
                     let newlines = preserve || style.white_space == WhiteSpace::PreLine;
                     let wrap = wraps(style);
                     let space = self.text.shape(" ", style);
-                    let mut push = |kind, width, break_before| {
-                        out.push(Token { kind, width, node: *node, style, break_before });
+                    let mut push = |kind, width, break_before, level| {
+                        out.push(Token { kind, width, node: *node, style, break_before, level });
                     };
                     let is_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C');
                     // Fonts may tighten the space after a word, as in "1.2, 1.3".
                     let mut kerned: Option<f32> = None;
                     let mut rest = text.as_str();
                     while let Some(c) = rest.chars().next() {
+                        let at = text.len() - rest.len();
                         if c == '\n' && newlines {
-                            push(Kind::Break(Clear::None), 0.0, false);
+                            push(Kind::Break(Clear::None), 0.0, false, base);
                             (after_space, opportunity) = (true, false);
                             rest = &rest[1..];
                         } else if is_space(c) {
@@ -169,7 +283,7 @@ impl<'a> Ctx<'a> {
                                 let n = if c == '\t' { 8 } else { 1 };
                                 for _ in 0..n {
                                     let kind = Kind::Space { shaped: space.clone(), preserved: true };
-                                    push(kind, space.width, false);
+                                    push(kind, space.width, false, level_at(at));
                                 }
                                 rest = &rest[1..];
                                 after_space = false;
@@ -179,30 +293,38 @@ impl<'a> Ctx<'a> {
                                 rest = &rest[end..];
                                 if !after_space {
                                     let width = kerned.take().unwrap_or(space.width);
-                                    push(Kind::Space { shaped: space.clone(), preserved: false }, width, false);
+                                    let kind = Kind::Space { shaped: space.clone(), preserved: false };
+                                    push(kind, width, false, level_at(at));
                                 }
                                 after_space = true;
                             }
                             opportunity |= wrap;
                         } else {
                             let end = rest.find(is_space).unwrap_or(rest.len());
-                            for (i, seg) in segments(&rest[..end]).into_iter().enumerate() {
-                                let seg = seg.trim_matches('\u{200B}');
+                            let mut next = at;
+                            for (i, whole) in segments(&rest[..end]).into_iter().enumerate() {
+                                let seg = whole.trim_matches('\u{200B}');
+                                let seg_at = next + (whole.len() - whole.trim_start_matches('\u{200B}').len());
+                                next += whole.len();
                                 let brk = opportunity || i > 0 && wrap;
                                 opportunity = false;
                                 if seg.is_empty() {
                                     opportunity = wrap;
                                     continue;
                                 }
-                                let shaped = self.text.shape(seg, style);
-                                if shaped.width > width && style.break_word && wrap && !measure {
-                                    let mut buf = [0; 4];
-                                    for (n, c) in seg.chars().enumerate() {
-                                        let g = self.text.shape(c.encode_utf8(&mut buf), style);
-                                        push(Kind::Word(g.clone()), g.width, brk || n > 0);
+                                let parts = pieces(seg, levels.map(|l| &l[seg_at.min(l.len())..]));
+                                for (part, (seg, level)) in parts.into_iter().enumerate() {
+                                    let brk = brk && part == 0;
+                                    let shaped = self.shape_piece(seg, style, level);
+                                    if shaped.width > width && style.break_word && wrap && !measure {
+                                        let mut buf = [0; 4];
+                                        for (n, c) in seg.chars().enumerate() {
+                                            let g = self.text.shape(c.encode_utf8(&mut buf), style);
+                                            push(Kind::Word(g.clone()), g.width, brk || n > 0, level);
+                                        }
+                                    } else {
+                                        push(Kind::Word(shaped.clone()), shaped.width, brk, level);
                                     }
-                                } else {
-                                    push(Kind::Word(shaped.clone()), shaped.width, brk);
                                 }
                             }
                             if rest[..end].ends_with('\u{200B}') {
@@ -231,6 +353,7 @@ impl<'a> Ctx<'a> {
                         node: *node,
                         style,
                         break_before: opportunity,
+                        level: 0,
                     });
                     // The break happens in front of the opening edge.
                     opportunity = false;
@@ -239,7 +362,14 @@ impl<'a> Ctx<'a> {
                 Item::Close { style } => {
                     let e = Edges::new(style, width);
                     let w = e.margin[1] + e.border[1] + e.padding[1];
-                    out.push(Token { kind: Kind::Close, width: w, node: NodeId(0), style, break_before: false });
+                    out.push(Token {
+                        kind: Kind::Close,
+                        width: w,
+                        node: NodeId(0),
+                        style,
+                        break_before: false,
+                        level: 0,
+                    });
                     wrapping.pop();
                 }
                 Item::Atomic(b) => {
@@ -252,7 +382,14 @@ impl<'a> Ctx<'a> {
                         let w = o.frag.w + Edges::new(style, width).margin_h();
                         (Some(o), w)
                     };
-                    out.push(Token { kind: Kind::Atomic(o, b), width: w, node: b.node, style, break_before: wrap });
+                    out.push(Token {
+                        kind: Kind::Atomic(o, b),
+                        width: w,
+                        node: b.node,
+                        style,
+                        break_before: wrap,
+                        level: level_at(0),
+                    });
                     after_space = false;
                     opportunity = wrap;
                 }
@@ -262,6 +399,7 @@ impl<'a> Ctx<'a> {
                     node: b.node,
                     style: &b.style,
                     break_before: false,
+                    level: base,
                 }),
                 Item::Float(b) => out.push(Token {
                     kind: Kind::Float(b),
@@ -269,6 +407,7 @@ impl<'a> Ctx<'a> {
                     node: b.node,
                     style: &b.style,
                     break_before: false,
+                    level: base,
                 }),
                 Item::Break(clear) => {
                     let style = ComputedStyle::initial();
@@ -278,12 +417,29 @@ impl<'a> Ctx<'a> {
                         node: NodeId(0),
                         style,
                         break_before: false,
+                        level: 0,
                     });
                     (after_space, opportunity) = (true, false);
                 }
             }
         }
+        if levels.is_some() {
+            edge_levels(&mut out, base, width);
+        }
         out
+    }
+
+    /// Single marks in right-to-left text show their mirror image.
+    fn shape_piece(&self, text: &str, style: &ComputedStyle, level: u8) -> Arc<Shaped> {
+        let mut chars = text.chars();
+        if level % 2 == 1
+            && let (Some(c), None) = (chars.next(), chars.next())
+            && crate::bidi::mirror(c) != c
+        {
+            let s = self.text.shape(crate::bidi::mirror(c).encode_utf8(&mut [0; 4]), style);
+            return Arc::new(Shaped { text: text.into(), glyphs: s.glyphs.clone(), ..*s });
+        }
+        self.text.shape(text, style)
     }
 
     pub(super) fn inline_intrinsic(&self, b: &'a BoxNode, items: &'a [Item]) -> (f32, f32) {
@@ -517,6 +673,8 @@ struct Span<'a> {
     slot: usize,
     starts_here: bool,
     shift: f32,
+    /// Right edge, where it does not follow from the order of the text.
+    end: f32,
 }
 
 /// Text collected until the style changes.
@@ -578,13 +736,16 @@ impl<'a> LineBuilder<'_, 'a> {
         // A line without any content takes no room.
         let empty = first.is_none() && edges == 0.0;
         let used: f32 = tokens.iter().enumerate().filter(|(i, t)| visible(*i, t)).map(|(_, t)| t.width).sum();
-        let free = (self.width - used - indent).max(0.0);
+        let room = self.width - used - indent;
+        let free = room.max(0.0);
+        let rtl = self.b.style.rtl;
         let align = self.b.style.text_align;
         let mut stretch = 0.0;
         let mut x = self.left
-            + indent
+            + if rtl { 0.0 } else { indent }
             + match align {
                 TextAlign::Center | TextAlign::BlockCenter => free / 2.0,
+                TextAlign::End if rtl => 0.0,
                 TextAlign::Right | TextAlign::End => free,
                 TextAlign::Justify if !last => {
                     let gaps = tokens
@@ -595,10 +756,30 @@ impl<'a> LineBuilder<'_, 'a> {
                     if gaps > 0 {
                         stretch = free / gaps as f32;
                     }
-                    0.0
+                    if rtl && gaps == 0 { room } else { 0.0 }
                 }
+                // Too much text sticks out on the left.
+                TextAlign::Start | TextAlign::Justify if rtl => room,
                 _ => 0.0,
             };
+        // Where each piece goes when the order on the screen is a different one.
+        let line_start = x;
+        let places = tokens.iter().any(|t| t.level > 0).then(|| {
+            let shown: Vec<usize> = (0..tokens.len()).filter(|i| visible(*i, &tokens[*i])).collect();
+            let mut levels: Vec<u8> = shown.iter().map(|i| tokens[*i].level).collect();
+            let is_space = |i: &usize| matches!(tokens[*i].kind, Kind::Space { .. } | Kind::Break(_));
+            let trailing = shown.iter().rev().take_while(|i| is_space(i)).count();
+            let solid = levels.len() - trailing;
+            levels[solid..].fill(u8::from(rtl));
+            let mut places = vec![0.0; tokens.len()];
+            let mut x = line_start;
+            for i in crate::bidi::reorder(&levels) {
+                let t = &tokens[shown[i]];
+                places[shown[i]] = x;
+                x += t.width + if matches!(t.kind, Kind::Space { .. }) { stretch } else { 0.0 };
+            }
+            places
+        });
 
         // The strut: every line is at least as tall as the block's own font.
         let block = &self.b.style;
@@ -613,7 +794,8 @@ impl<'a> LineBuilder<'_, 'a> {
         for (node, style) in std::mem::take(&mut self.open) {
             let parent = spans.last().map_or(block, |s| s.style);
             let shift = spans.last().map_or(0.0, |s| s.shift) + self.shift(style, parent);
-            spans.push(Span { node, style, x, slot: placed.len(), starts_here: false, shift });
+            let (x, end) = if places.is_some() { (f32::INFINITY, f32::NEG_INFINITY) } else { (x, x) };
+            spans.push(Span { node, style, x, slot: placed.len(), starts_here: false, shift, end });
             placed.push(None);
         }
         let mut end_of_text = None;
@@ -625,23 +807,38 @@ impl<'a> LineBuilder<'_, 'a> {
                 continue;
             }
             let shift = spans.last().map_or(0.0, |s| s.shift);
+            if let Some(p) = &places {
+                x = p[i];
+                if !matches!(t.kind, Kind::Close | Kind::OutOfFlow(_) | Kind::Break(_)) {
+                    let end = x + t.width;
+                    spans.iter_mut().for_each(|s| (s.x, s.end) = (s.x.min(x), s.end.max(end)));
+                }
+            }
             match &t.kind {
                 Kind::Word(s) | Kind::Space { shaped: s, .. } => {
+                    let is_space = matches!(t.kind, Kind::Space { .. });
+                    let advance = t.width + if is_space { stretch } else { 0.0 };
                     let same = run.as_ref().is_some_and(|r| r.node == t.node && Arc::ptr_eq(r.style, t.style));
-                    if !same {
+                    // In right-to-left text the next word is the one to the left.
+                    let before = places.is_some() && run.as_ref().is_some_and(|r| (x + advance - r.x).abs() < 0.01);
+                    let after = places.is_none() || run.as_ref().is_some_and(|r| (x - r.end).abs() < 0.01);
+                    if !same || !before && !after {
                         self.flush(&mut run, &mut placed);
                         run = Some(Run { node: t.node, style: t.style, x, shift, words: Vec::new(), end: x });
                         let (a, d) = extent(t.style, &self.ctx.text.metrics(t.style));
                         above = above.max(a - shift);
                         below = below.max(d + shift);
                     }
-                    let is_space = matches!(t.kind, Kind::Space { .. });
                     if let Some(r) = &mut run {
+                        if same && before && !after {
+                            r.words.iter_mut().for_each(|w| w.0 += r.x - x);
+                            r.x = x;
+                        }
                         if !is_space {
                             r.words.push((x - r.x, s.clone()));
                         }
-                        x += t.width + if is_space { stretch } else { 0.0 };
-                        r.end = x;
+                        x += advance;
+                        r.end = r.end.max(x);
                     }
                 }
                 Kind::Atomic(Some(o), _) => {
@@ -692,7 +889,8 @@ impl<'a> LineBuilder<'_, 'a> {
                     let parent = spans.last().map_or(block, |s| s.style);
                     let shift = shift + self.shift(t.style, parent);
                     let e = Edges::new(t.style, self.full);
-                    let sx = x + e.margin[3];
+                    let sx = if t.level % 2 == 1 { x } else { x + e.margin[3] };
+                    let end = if t.level % 2 == 1 { x + t.width - e.margin[1] } else { x + t.width };
                     spans.push(Span {
                         node: *node,
                         style: t.style,
@@ -700,6 +898,7 @@ impl<'a> LineBuilder<'_, 'a> {
                         slot: placed.len(),
                         starts_here: true,
                         shift,
+                        end,
                     });
                     placed.push(None);
                     x += t.width;
@@ -712,8 +911,20 @@ impl<'a> LineBuilder<'_, 'a> {
                 Kind::Close => {
                     self.flush(&mut run, &mut placed);
                     let e = Edges::new(t.style, self.full);
-                    if let Some(s) = spans.pop() {
-                        self.span_box(&s, x + e.border[1] + e.padding[1], true, &mut placed);
+                    if let Some(mut s) = spans.pop() {
+                        let end = if places.is_none() {
+                            x + e.border[1] + e.padding[1]
+                        } else if t.level % 2 == 1 {
+                            s.x = s.x.min(x + e.margin[3]);
+                            s.end
+                        } else {
+                            s.end.max(x + e.border[1] + e.padding[1])
+                        };
+                        self.span_box(&s, end, true, &mut placed);
+                        if places.is_some() {
+                            let end = x + t.width;
+                            spans.iter_mut().for_each(|o| (o.x, o.end) = (o.x.min(x), o.end.max(end)));
+                        }
                     }
                     x += t.width;
                 }
@@ -725,13 +936,17 @@ impl<'a> LineBuilder<'_, 'a> {
         }
         self.flush(&mut run, &mut placed);
         if let Some(e) = ellipsis {
-            let x = end_of_text.unwrap_or(x);
+            let x = match places {
+                Some(_) if rtl => line_start - e.width,
+                Some(_) => line_start + used,
+                None => end_of_text.unwrap_or(x),
+            };
             let end = x + e.width;
             run = Some(Run { node: self.b.node, style: &self.b.style, x, shift: 0.0, words: vec![(0.0, e)], end });
             self.flush(&mut run, &mut placed);
         }
         for s in spans.iter().rev() {
-            self.span_box(s, x, false, &mut placed);
+            self.span_box(s, if places.is_some() { s.end } else { x }, false, &mut placed);
         }
         self.open = spans.iter().map(|s| (s.node, s.style)).collect();
 
@@ -782,11 +997,12 @@ impl<'a> LineBuilder<'_, 'a> {
         if !(s.starts_here && ends_here) {
             // Broken over several lines: no border on the cut sides.
             let mut cut = ComputedStyle::clone(&style);
+            let (start, end) = if s.style.rtl { (1, 3) } else { (3, 1) };
             if !s.starts_here {
-                cut.border_width[3] = 0.0;
+                cut.border_width[start] = 0.0;
             }
             if !ends_here {
-                cut.border_width[1] = 0.0;
+                cut.border_width[end] = 0.0;
             }
             style = Arc::new(cut);
         }

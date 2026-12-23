@@ -252,6 +252,7 @@ impl<'a> Ctx<'a> {
                 out.pending.iter_mut().for_each(|p| p.y += dy);
             }
             let (x, y) = (xs[s.column], ys[s.row]);
+            let x = if b.style.rtl { width - x - out.frag.w } else { x };
             r.first_baseline = r.first_baseline.or(out.first_baseline.map(|v| v + y));
             r.pending.extend(out.pending.iter().map(|p| Pending { x: p.x + x, y: p.y + y, ..*p }));
             r.children.push(Child { x, y, frag: out.frag });

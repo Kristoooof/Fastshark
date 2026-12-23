@@ -63,7 +63,16 @@ impl<'a> Ctx<'a> {
     ) -> Inner<'a> {
         let s = &b.style;
         let row = is_row(s.flex_direction);
+        let mirrored = s.rtl;
         let reverse = matches!(s.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse);
+        // Rows start where text starts.
+        let reverse = reverse != (row && mirrored);
+        // Columns stack their lines from there.
+        let (c_start, c_end) = match (row, mirrored) {
+            (true, _) => (0, 2),
+            (false, false) => (3, 1),
+            (false, true) => (1, 3),
+        };
         let row_gap = s.row_gap.resolve(height.unwrap_or(0.0));
         let column_gap = s.column_gap.resolve(width);
         let (main_gap, cross_gap) = if row { (column_gap, row_gap) } else { (row_gap, column_gap) };
@@ -166,7 +175,12 @@ impl<'a> Ctx<'a> {
             let used: f32 = line.iter().map(|i| outer(i, i.size)).sum::<f32>() + gaps;
             let available = main_size.unwrap_or(used.max(if row { 0.0 } else { min_height }));
             let mut free = available - used;
-            let (m_start, m_end) = if row { (3, 1) } else { (0, 2) };
+            let (m_start, m_end) = match (row, reverse) {
+                (true, false) => (3, 1),
+                (true, true) => (1, 3),
+                (false, false) => (0, 2),
+                (false, true) => (2, 0),
+            };
             let autos = line
                 .iter()
                 .map(|i| {
@@ -199,7 +213,6 @@ impl<'a> Ctx<'a> {
                 }
                 let Some(out) = i.out.take() else { continue };
                 let free_cross = size - i.cross - margins;
-                let (c_start, c_end) = if row { (0, 2) } else { (3, 1) };
                 let lead = i.e.margin[c_start];
                 let c = cross
                     + match (auto(c_start), auto(c_end)) {
@@ -220,6 +233,7 @@ impl<'a> Ctx<'a> {
                 pos += i.e.margin[m_start] + if auto(m_start) { auto_margin } else { 0.0 };
                 let m = if reverse { available - pos - i.size } else { pos };
                 pos += i.size + i.e.margin[m_end] + if auto(m_end) { auto_margin } else { 0.0 } + main_gap + extra;
+                let c = if !row && mirrored { width - c - i.cross } else { c };
                 let (x, y) = if row { (m, c) } else { (c, m) };
                 let (dx, dy) = relative_offset(&i.b.style, width, height);
                 r.first_baseline = r.first_baseline.or(out.first_baseline.map(|v| v + y));
@@ -251,6 +265,7 @@ impl<'a> Ctx<'a> {
             } else {
                 (at(align, width, w), at(s.justify_content, h, ih))
             };
+            let x = if mirrored { width - x - w - e.margin_h() } else { x };
             r.pending.push(Pending { b: i, x, y });
         }
         r

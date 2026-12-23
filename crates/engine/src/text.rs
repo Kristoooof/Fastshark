@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
-use swash::shape::ShapeContext;
+use swash::shape::{Direction, ShapeContext};
 use swash::text::Codepoint;
 use swash::zeno::{Angle, Format, Transform, Vector};
 use swash::{CacheKey, FontRef};
@@ -623,12 +623,45 @@ impl Inner {
     fn shape(&mut self, source: &Arc<str>, spec: u32, style: &ComputedStyle) -> Shaped {
         let text: &str = source;
         let faces = self.spec_list[spec as usize].faces.clone();
-        let (bold, italic, size) = (style.font_weight >= 600, style.italic, style.font_size);
+        let size = style.font_size;
         let mut glyphs = Vec::with_capacity(text.len());
-        let mut x = 0.0;
         if faces.is_empty() || size <= 0.0 {
             return Shaped { text: source.clone(), glyphs: Box::default(), width: 0.0, size };
         }
+        let mut width = 0.0;
+        if crate::bidi::has_rtl(text) {
+            for (range, rtl) in crate::bidi::visual_runs(text) {
+                let part = self.shape_run(&text[range], &faces, style, rtl, width, &mut glyphs);
+                width += part;
+            }
+        } else {
+            width = self.shape_run(text, &faces, style, false, 0.0, &mut glyphs);
+        }
+        Shaped { text: source.clone(), glyphs: glyphs.into(), width, size }
+    }
+
+    /// Glyphs of text in one direction, starting at `x`. Returns its width.
+    fn shape_run(
+        &mut self,
+        text: &str,
+        faces: &Arc<[u16]>,
+        style: &ComputedStyle,
+        rtl: bool,
+        x: f32,
+        glyphs: &mut Vec<Glyph>,
+    ) -> f32 {
+        let (bold, italic, size) = (style.font_weight >= 600, style.italic, style.font_size);
+        let clean: String;
+        let text = if text.contains(crate::bidi::is_control) || rtl {
+            let c = text.chars().filter(|c| !crate::bidi::is_control(*c));
+            clean = c.map(|c| if rtl { crate::bidi::mirror(c) } else { c }).collect();
+            &clean
+        } else {
+            text
+        };
+        let from = glyphs.len();
+        let start_x = x;
+        let mut x = 0.0;
         // Split into runs of one font; marks and joiners stay with their base.
         let mut runs: Vec<(u16, usize)> = Vec::new();
         for (i, c) in text.char_indices() {
@@ -637,7 +670,7 @@ impl Inner {
             if attached && !runs.is_empty() {
                 continue;
             }
-            let f = self.face_for(c, &faces, bold, italic);
+            let f = self.face_for(c, faces, bold, italic);
             if runs.last().is_none_or(|r| r.0 != f) {
                 runs.push((f, i));
             }
@@ -656,18 +689,33 @@ impl Inner {
                     )
                 })
                 .unwrap_or(swash::text::Script::Latin);
-            let mut shaper =
-                self.shape.builder(face.font()).script(script).size(size).variations(face.variations()).build();
+            let direction = if rtl { Direction::RightToLeft } else { Direction::LeftToRight };
+            let mut shaper = self
+                .shape
+                .builder(face.font())
+                .script(script)
+                .direction(direction)
+                .size(size)
+                .variations(face.variations())
+                .build();
             shaper.add_str(run);
             shaper.shape_with(|cluster| {
+                let first = x;
                 for g in cluster.glyphs {
                     glyphs.push(Glyph { id: g.id, font: *f, x: x + g.x, y: g.y });
                     x += g.advance;
                 }
                 x += style.letter_spacing;
+                if rtl {
+                    // Clusters come in reading order: count from the right.
+                    let n = glyphs.len() - cluster.glyphs.len();
+                    glyphs[n..].iter_mut().for_each(|g| g.x -= first + x);
+                }
             });
         }
-        Shaped { text: source.clone(), glyphs: glyphs.into(), width: x, size }
+        // Each is now its offset from the right edge.
+        glyphs[from..].iter_mut().for_each(|g| g.x += start_x + if rtl { x } else { 0.0 });
+        x
     }
 
     fn glyph(&mut self, font: u16, glyph: u16, size: f32, sub: u8) -> Option<Arc<GlyphImage>> {

@@ -49,7 +49,7 @@ ami itt még hiányzik. A Fastshark száma nőni fog; a cél, hogy a különbsé
 
 **Saját:** HTML- és CSS-elemző, stílusszámítás, elrendezés, rajzolás, közös tár, felület.
 
-**Kész könyvtár:** titkosítás (rustls), HTTP (ureq), ablak (winit), betűk alakítása (swash) és kicsomagolása (wuff),
+**Kész könyvtár:** titkosítás (rustls, aws-lc), HTTP/1.1 és HTTP/2 (reqwest), írásirány (unicode-bidi), ablak (winit), betűk alakítása (swash) és kicsomagolása (wuff),
 képformátumok (image), SVG-rajzolás (resvg), nyilvános végződések listája (psl). Ezek egyike sem böngészőmotor. A titkosítást sajátként megírni veszélyes volna.
 
 ## Lépések
@@ -78,10 +78,19 @@ fejlécek, belső görgetés, `:hover`, gépelés űrlapmezőbe és a kereső je
 Az első képernyőt mérjük (1100 × 900). Az a képpont számít eltérőnek, amelynek a fényessége több mint 48 egységgel
 (a 255-ből) más. A lista szándékosan JavaScript nélkül is működő oldalakból áll.
 
-### 3. Használható böngésző
+### 3. Használható böngésző – kész
 Sütik (webhelyenként elválasztva), POST-űrlapok, lemezes gyorsítótár, HTTP/2, letöltés, könyvjelzők, keresés az oldalon,
 szövegkijelölés, jobbról balra írás.
-**Feltétel:** be lehet jelentkezni egy JavaScript nélküli oldalra, és a napi olvasás kényelmes.
+**Feltétel:** be lehet jelentkezni egy JavaScript nélküli oldalra, és a napi olvasás kényelmes. **Teljesül:** egy
+próbaoldalon a bejelentkezés működik, és újraindítás után is megmarad (automata teszt: `crates/engine/tests/http.rs`).
+
+- **Sütik:** minden süti ahhoz a webhelyhez tartozik, amelyik a címsorban van. Egy beágyazott szolgáltatás a másik
+  webhelyen nem látja, amit itt beállított, így nem tudja követni a felhasználót.
+- **Űrlapok:** az elküldött űrlap válasza sosem osztott. A „vissza” nem küldi el újra, a frissítés előtte kérdez.
+- **Gyorsítótár:** legfeljebb 250 MB, ez is webhelyenként elválasztva.
+- **Adatok helye:** Windowson `%LOCALAPPDATA%\Fastshark`, máshová a `--profile` kapcsolóval tehető. A sütik nincsenek
+  titkosítva, csak a felhasználói fiók védi őket.
+- **Jobbról balra írás:** a `tests/pages/rtl.html` 0,8%-ban tér el a Chromiumtól.
 
 ### 4. JavaScript
 Futtatómotor, DOM-műveletek, események, időzítők, `fetch`, változás utáni részleges újraszámolás. A lefordított kód a
@@ -118,7 +127,8 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 
 ## Ismert hiányok
 
-Nincs animáció és áttűnés, `:active`, beágyazott CSS-szabály (`&`), `@container`, többhasábos szöveg, jobbról balra írás;
-a szöveg nem jelölhető ki; a túl széles oldal vízszintesen nem görgethető; a POST-űrlapok nem küldhetők el; a lenyíló
-listában kattintásra a következő elem jön; nincs süti és lemezes gyorsítótár. A nagyon hosszú oldalak a `:hover`-t nem
+Nincs animáció és áttűnés, `:active`, beágyazott CSS-szabály (`&`), `@container`, többhasábos szöveg; a túl széles
+oldal vízszintesen nem görgethető; a lenyíló listában kattintásra a következő elem jön; űrlapmezőben egérrel nem lehet
+szöveget kijelölni, és fájl nem tölthető fel; nincs HTTP-jelszóablak; a letöltés nem folytatható megszakadás után; külön
+elindított második ablak nem menti a sütiket. A nagyon hosszú oldalak a `:hover`-t nem
 követik, mert a teljes elrendezés újraszámolása túl sokáig tartana.

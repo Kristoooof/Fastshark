@@ -23,7 +23,8 @@ impl<'a> Ctx<'a> {
         for c in children {
             if c.style.is_out_of_flow() {
                 let y = if at_top && collapse_top { y } else { y + gap.value() };
-                r.pending.push(Pending { b: c, x: 0.0, y });
+                let x = if parent.style.rtl { self.static_right(c, width, height) } else { 0.0 };
+                r.pending.push(Pending { b: c, x, y });
                 continue;
             }
             let e = Edges::new(&c.style, width);
@@ -88,11 +89,16 @@ impl<'a> Ctx<'a> {
             let free = room - out.frag.w - e.margin_h();
             let auto = |i: usize| c.style.margin[i].is_auto();
             let mut x = shift + e.margin[3];
-            if free > 0.0 {
+            // Where text starts on the right, so do boxes that are too narrow or wide.
+            let rtl = parent.style.rtl;
+            if free > 0.0 || rtl {
                 x += match (auto(3), auto(1)) {
+                    (true, true) if free < 0.0 => free,
                     (true, true) => free / 2.0,
                     (true, false) => free,
                     (false, false) if parent.style.text_align == TextAlign::BlockCenter && !c.anonymous => free / 2.0,
+                    (false, false) if rtl => free,
+                    (false, true) if rtl && free < 0.0 => free,
                     _ => 0.0,
                 };
             }
@@ -128,5 +134,24 @@ impl<'a> Ctx<'a> {
         }
         r.height = y.max(0.0);
         r
+    }
+
+    /// Where an absolutely positioned box without `left` and `right` starts
+    /// when its place is at the right edge.
+    fn static_right(&self, b: &'a BoxNode, width: f32, height: Option<f32>) -> f32 {
+        let s = &b.style;
+        if s.inset[1].resolve(Some(width)).is_some() || s.inset[3].resolve(Some(width)).is_some() {
+            return 0.0; // not needed
+        }
+        width - self.outer_width(b, width, height)
+    }
+
+    fn outer_width(&self, b: &'a BoxNode, width: f32, height: Option<f32>) -> f32 {
+        let e = Edges::new(&b.style, width);
+        let w = match b.kind {
+            BoxKind::Image { .. } => self.layout(b, Space { shrink: true, ..Space::new(width, height) }).frag.w,
+            _ => self.specified_width(b, width, &e).unwrap_or_else(|| self.fit_content(b, width, &e)),
+        };
+        w + e.margin_h()
     }
 }

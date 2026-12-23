@@ -160,6 +160,7 @@ pub fn run(engine: Engine, profile: Profile, urls: Vec<Url>, exit_after: Option<
     app.show_address();
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     app.profile.save(&app.engine);
+    app.engine.net.downloads.stop();
     app.failure.map_or(Ok(()), Err)
 }
 
@@ -1028,6 +1029,10 @@ impl App {
         self.find.as_mut().map(|f| &mut f.field).filter(|f| f.focused)
     }
 
+    fn bar_is_idle(&self) -> bool {
+        !self.address.focused && !self.find.as_ref().is_some_and(|f| f.field.focused)
+    }
+
     fn find_edited(&mut self) {
         if !self.address.focused && self.bar().is_some() {
             self.find_changed();
@@ -1078,11 +1083,18 @@ impl App {
                 }
                 "c" | "x" => {
                     let cut = c.eq_ignore_ascii_case("x");
+                    let t = &self.tabs[self.active];
+                    let secret = self.bar_is_idle()
+                        && t.page.as_ref().zip(t.field.as_ref()).is_some_and(|(p, f)| {
+                            p.doc.attr(f.node, "type").is_some_and(|t| t.eq_ignore_ascii_case("password"))
+                        });
                     let edited = match self.bar() {
                         Some(f) => Some(f),
                         None => self.tab().field.as_mut().map(|f| &mut f.text),
                     };
                     let text = match edited {
+                        // Passwords stay in their field.
+                        Some(_) if secret => None,
                         Some(f) if f.all_selected => {
                             let text = f.text.clone();
                             if cut {

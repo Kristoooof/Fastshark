@@ -511,6 +511,8 @@ impl<'a> Ctx<'a> {
             let (y, h) = area(&ys, &heights, p.row, p.rows);
             let e = Edges::new(&i.style, w);
             let auto = |n: usize| i.style.margin[n].is_auto();
+            // Columns are counted from where text starts.
+            let x = if s.rtl { width - x - w } else { x };
             let mut space = space_in(i, w, Some(h));
             if stretches(align(i))
                 && i.style.height.is_auto()
@@ -533,7 +535,12 @@ impl<'a> Ctx<'a> {
                 },
             };
             let (dx, dy) = relative_offset(&i.style, w, Some(h));
-            let cx = x + e.margin[3] + at(w - out.frag.w - e.margin_h(), justify(i), auto(3), auto(1)) + dx;
+            let across = match justify(i) {
+                Align::Center => Align::Center,
+                a if s.rtl != (a == Align::End) => Align::End,
+                _ => Align::Start,
+            };
+            let cx = x + e.margin[3] + at(w - out.frag.w - e.margin_h(), across, auto(3), auto(1)) + dx;
             let cy = y + e.margin[0] + at(h - out.frag.h - e.margin_v(), align(i), auto(0), auto(2)) + dy;
             r.first_baseline = r.first_baseline.or(out.first_baseline.map(|v| v + cy));
             r.pending.extend(out.pending.iter().map(|q| Pending { x: q.x + cx, y: q.y + cy, ..*q }));

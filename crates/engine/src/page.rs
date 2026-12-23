@@ -272,7 +272,8 @@ fn resolve(base: &Url, page: &Url, href: &str) -> Option<Url> {
     Some(u)
 }
 
-fn refresh(doc: &Document, base: &Url) -> Option<(f32, Url)> {
+/// The page's own address decides what it may open, not its `<base>`.
+fn refresh(doc: &Document, page: &Url, base: &Url) -> Option<(f32, Url)> {
     let is_refresh = |n: &NodeId| {
         doc.tag(*n) == Some("meta") && doc.attr(*n, "http-equiv").is_some_and(|v| v.eq_ignore_ascii_case("refresh"))
     };
@@ -280,7 +281,7 @@ fn refresh(doc: &Document, base: &Url) -> Option<(f32, Url)> {
     let content = doc.attr(meta, "content")?;
     let Some((delay, rest)) = content.split_once([';', ',']) else {
         // Without an address the page itself is loaded again.
-        return Some((content.trim().parse::<f32>().ok()?.max(1.0), base.clone()));
+        return Some((content.trim().parse::<f32>().ok()?.max(1.0), page.clone()));
     };
     let rest = rest.trim();
     let target = match rest.get(..3) {
@@ -288,7 +289,7 @@ fn refresh(doc: &Document, base: &Url) -> Option<(f32, Url)> {
         _ => rest,
     };
     let url = base.join(target.trim_matches(['"', '\''])).ok()?;
-    let allowed = matches!(url.scheme(), "http" | "https") || url.scheme() == base.scheme();
+    let allowed = matches!(url.scheme(), "http" | "https") || url.scheme() == page.scheme();
     allowed.then_some((delay.trim().parse::<f32>().ok()?.max(0.0), url))
 }
 
@@ -326,7 +327,7 @@ fn build(engine: &Engine, url: Url, source: &str, encoding: &'static Encoding, s
     let sheets = parallel(&sources, |(s, q)| load_sheet(engine, &site, &url, &base, s, q, 0)).concat();
     Page {
         posted: false,
-        refresh: refresh(&doc, &base).map(|(s, u)| (s.min(86_400.0), u)),
+        refresh: refresh(&doc, &url, &base).map(|(s, u)| (s.min(86_400.0), u)),
         encoding,
         title: doc.title().unwrap_or_default(),
         doc,
@@ -634,7 +635,7 @@ mod tests {
     fn refreshing() {
         let base = Url::parse("https://a.com/x").expect("url");
         let get = |c: &str| {
-            refresh(&html::parse(&format!("<meta http-equiv=Refresh content=\"{c}\">")), &base)
+            refresh(&html::parse(&format!("<meta http-equiv=Refresh content=\"{c}\">")), &base, &base)
                 .map(|(s, u)| (s, u.to_string()))
         };
         assert_eq!(get("0; url='/y'"), Some((0.0, "https://a.com/y".into())));
@@ -643,6 +644,10 @@ mod tests {
         assert_eq!(get("NaN"), Some((1.0, "https://a.com/x".into())));
         assert_eq!(get("0;url=javascript:x"), None);
         assert_eq!(get("0;url=file:///etc/passwd"), None);
+        // A `<base>` must not open the way to the browser's own pages.
+        let e = Engine::new(0);
+        let trick = "<base href='fastshark://data'><meta http-equiv=refresh content='0;url=?all=cookies'>";
+        assert!(from_html(&e, &base, trick).refresh.is_none());
     }
 
     #[test]

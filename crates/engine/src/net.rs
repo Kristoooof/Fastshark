@@ -130,6 +130,9 @@ impl Net {
     pub fn get(&self, r: &Request) -> Result<Response, Error> {
         let answer = match r.url.scheme() {
             "http" | "https" => self.http(r)?,
+            "file" if r.referrer.is_some_and(|f| f.scheme() != "file") => {
+                return Err("webes oldal nem olvashat helyi fájlt".to_string().into());
+            }
             "file" => file(r.url)?,
             "data" => data(r.url).ok_or_else(|| "hibás data: cím".to_string())?,
             s => return Err(format!("nem támogatott protokoll: {s}").into()),

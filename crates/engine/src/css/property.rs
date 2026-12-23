@@ -45,6 +45,7 @@ keywords!(Display {
 });
 keywords!(Position { Static = "static", Relative = "relative", Absolute = "absolute", Fixed = "fixed", Sticky = "sticky" | "-webkit-sticky" });
 keywords!(BorderStyle { None = "none" | "hidden", Solid = "solid", Dashed = "dashed", Dotted = "dotted", Double = "double", Inset = "inset" | "groove", Outset = "outset" | "ridge" });
+keywords!(Bidi { Normal = "normal" | "embed" | "plaintext", Isolate = "isolate", Override = "bidi-override" | "isolate-override" });
 keywords!(TextAlign { Start = "start", End = "end", Left = "left", Right = "right", Center = "center", /* `<center>`: also moves block children. */ BlockCenter = "-webkit-center", Justify = "justify" });
 keywords!(TextTransform { None = "none", Upper = "uppercase", Lower = "lowercase", Capitalize = "capitalize" });
 keywords!(WhiteSpace { Normal = "normal" | "wrap", NoWrap = "nowrap", Pre = "pre", PreWrap = "pre-wrap" | "break-spaces", PreLine = "pre-line" });
@@ -270,6 +271,11 @@ pub enum Property {
     Italic(bool),
     LineHeight(LineHeightValue),
     LetterSpacing(Calc),
+    Rtl(bool),
+    Bidi(Bidi),
+    /// A property of the left or right side, meant for the start or end of a
+    /// line and so for the other side where text runs from right to left.
+    Flow(Box<Property>),
     TextAlign(TextAlign),
     TextIndent(Calc),
     Underline(bool, bool),
@@ -446,6 +452,14 @@ pub fn parse_declaration(name: &str, value: &str) -> Vec<Property> {
     }
     if parse_into(name, &v, &mut out).is_none() {
         out.clear();
+    }
+    let corner = name.starts_with("border-") && name.ends_with("-radius") && !name.contains("left");
+    if name.contains("inline") || corner && (name.contains("start") || name.contains("end")) {
+        for p in &mut out {
+            if p.has_side() {
+                *p = Property::Flow(Box::new(p.clone()));
+            }
+        }
     }
     out
 }
@@ -802,6 +816,12 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         "font-style" => Property::Italic(matches!(k?, "italic" | "oblique")),
         "line-height" => Property::LineHeight(line_height(one?)?),
         "letter-spacing" => Property::LetterSpacing(gap(one?)?),
+        "direction" => Property::Rtl(match k? {
+            "rtl" => true,
+            "ltr" => false,
+            _ => return None,
+        }),
+        "unicode-bidi" => Property::Bidi(Bidi::parse(k?)?),
         "text-align" => Property::TextAlign(TextAlign::parse(k?)?),
         "text-indent" => Property::TextIndent(length(first)?),
         "text-decoration" | "text-decoration-line" | "-webkit-text-decoration" => {
@@ -1009,14 +1029,37 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
 
 impl Property {
     /// Properties other declarations of the same element depend on.
-    pub fn is_font_size(&self) -> bool {
+    pub fn comes_first(&self) -> bool {
         matches!(
             self,
             Property::FontSize(_)
                 | Property::FontSizeKeyword(_)
                 | Property::FontFamily(_)
-                | Property::Wide("font-size" | "font-family", _)
+                | Property::Rtl(_)
+                | Property::Wide("font-size" | "font-family" | "direction", _)
         )
+    }
+
+    fn has_side(&self) -> bool {
+        use Property::{BorderColor, BorderStyle, BorderWidth, Inset, Margin, Padding, Radius};
+        matches!(
+            self,
+            Inset(..) | Margin(..) | Padding(..) | BorderWidth(..) | BorderStyle(..) | BorderColor(..) | Radius(..)
+        )
+    }
+
+    /// The same for the right side instead of the left, and vice versa.
+    fn other_side(&self) -> Property {
+        let mut p = self.clone();
+        match &mut p {
+            Property::Inset(i, _) | Property::Margin(i, _) => *i = (4 - *i) % 4,
+            Property::Padding(i, _) | Property::BorderWidth(i, _) => *i = (4 - *i) % 4,
+            Property::BorderStyle(i, _) => *i = (4 - *i) % 4,
+            Property::BorderColor(i, _) => *i = (4 - *i) % 4,
+            Property::Radius(i, _) => *i ^= 1,
+            _ => {}
+        }
+        p
     }
 
     pub fn apply(&self, s: &mut ComputedStyle, parent: &ComputedStyle, u: &UnitContext) {
@@ -1106,6 +1149,10 @@ impl Property {
                 }
             }
             Property::LetterSpacing(v) => s.letter_spacing = v.compute(u).resolve(s.font_size),
+            Property::Rtl(v) => s.rtl = *v,
+            Property::Bidi(v) => s.bidi = *v,
+            Property::Flow(p) if s.rtl => p.other_side().apply(s, parent, u),
+            Property::Flow(p) => p.apply(s, parent, u),
             Property::TextAlign(v) => s.text_align = *v,
             Property::TextIndent(v) => s.text_indent = len(v),
             Property::Underline(under, through) => {

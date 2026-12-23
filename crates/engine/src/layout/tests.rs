@@ -136,6 +136,39 @@ fn text_alignment() {
     assert_eq!(lines("<p style='line-height:30px'>a"), "0,10:1");
 }
 
+/// Words in reading order with their distance from the left.
+fn words(src: &str) -> String {
+    let (_, l) = run(src);
+    let text = crate::select::Text::new(&l, (0.0, 0.0), &Default::default());
+    text.words.iter().map(|w| format!("{}:{}", w.x, w.text())).collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn right_to_left() {
+    // Each letter is 10px wide, the box 200px; words come from the right.
+    assert_eq!(words("<p dir=rtl>אב גדה"), "180:אב 140:גדה");
+    assert_eq!(words("<p dir=rtl>אב xyz ג"), "180:אב 140:xyz 120:ג");
+    // Punctuation stands at the left end, or the right one in an English line.
+    assert_eq!(words("<p dir=rtl>אב!"), "180:אב 170:!");
+    assert_eq!(words("<p>אב!"), "0:אב 20:!");
+    assert_eq!(words("<p>a אב גד b"), "0:a 50:אב 20:גד 80:b");
+    assert_eq!(words("<p dir=rtl style='text-align:left'>אב"), "0:אב");
+    assert_eq!(words("<p dir=rtl style='text-align:center'>אב"), "90:אב");
+    assert_eq!(words("<p dir=auto>1 אב (x)"), "190:1 160:אב 140:( 130:x 120:)");
+    // The start is on the right, for edges as well.
+    let b = "background:red;padding-inline-start:5px;margin-inline-end:7px";
+    assert_eq!(boxes(&format!("<p dir=rtl>א<b id=b style='{b}'>בג</b>ד")), "b:165,0,25,10");
+    assert_eq!(boxes(&format!("<p>א<b id=b style='{b}'>x</b>ד")), "b:10,0,15,10");
+    assert_eq!(boxes("<div dir=rtl><p id=p style='width:50px;margin-right:10px'>"), "p:140,0,50,0");
+    let kids = "<i id=a style='width:20px;margin-inline-start:5px'></i><i id=b style='width:30px'></i>";
+    assert_eq!(boxes(&format!("<div dir=rtl style='display:flex'>{kids}")), "a:175,0,20,0 b:145,0,30,0");
+    let row = "display:flex;flex-direction:row-reverse";
+    assert_eq!(boxes(&format!("<div dir=rtl style='{row}'>{kids}")), "a:0,0,20,0 b:25,0,30,0");
+    let grid = "display:grid;grid-template-columns:50px 1fr";
+    assert_eq!(boxes(&format!("<div dir=rtl style='{grid}'><i id=a></i><i id=b></i>")), "a:150,0,50,0 b:0,0,150,0");
+    assert_eq!(words("<ol dir=rtl><li>א"), "150:א 180:1 170:. 160:\u{A0}");
+}
+
 #[test]
 fn inline_blocks_and_nested_blocks() {
     assert_eq!(
@@ -278,10 +311,11 @@ fn deep_nesting_is_fast_and_safe() {
 /// Damages a real page in thousands of ways; nothing may panic or hang.
 #[test]
 fn damaged_pages_do_not_panic() {
-    let pages: [Vec<char>; 3] = [
+    let pages: [Vec<char>; 4] = [
         include_str!("../../../../tests/pages/basics.html"),
         include_str!("../../../../tests/pages/effects.html"),
         include_str!("../../../../tests/pages/forms.html"),
+        include_str!("../../../../tests/pages/rtl.html"),
     ]
     .map(|p| p.chars().collect());
     let extra = [
@@ -311,6 +345,11 @@ fn damaged_pages_do_not_panic() {
         "display:inline-flex;",
         "var(--gap)",
         "ű",
+        "ש(",
+        "\u{202E}",
+        "\u{2069}",
+        " dir=rtl",
+        "direction:rtl;unicode-bidi:bidi-override;",
         "\0",
         "<svg viewBox='0 0 0 0'>",
         "float:left;",

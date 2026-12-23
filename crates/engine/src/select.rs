@@ -18,6 +18,16 @@ pub struct Word {
     gap: &'static str,
 }
 
+impl Word {
+    pub fn text(&self) -> &str {
+        &self.shaped.text
+    }
+
+    fn is_rtl(&self) -> bool {
+        self.shaped.text.chars().any(|c| crate::bidi::is_rtl(c) && !crate::bidi::is_control(c))
+    }
+}
+
 /// A place between two characters: word number and byte offset in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Place {
@@ -48,9 +58,10 @@ impl Walk<'_> {
                     None => "",
                     Some(p) => {
                         let same_line = (p.y + p.h / 2.0 - (at.1 + f.h / 2.0)).abs() < (p.h.min(f.h) / 2.0).max(1.0);
-                        let end = p.x + p.shaped.width;
+                        // To the right of the last word, or to the left of it.
+                        let apart = (x - p.x - p.shaped.width).abs().min((p.x - x - shaped.width).abs());
                         match (same_line, self.block == block) {
-                            (true, true) if (x - end).abs() < p.style.font_size * 0.12 => "",
+                            (true, true) if apart < p.style.font_size * 0.12 => "",
                             (true, true) => " ",
                             (true, false) => "\t",
                             (false, true) => " ",
@@ -113,6 +124,11 @@ impl Text {
     fn x(&self, p: Place, fonts: &PageFonts) -> f32 {
         let w = &self.words[p.word];
         let text = &w.shaped.text;
+        if w.is_rtl() {
+            let before = text.get(..p.offset).unwrap_or(text);
+            let before = if before.is_empty() { 0.0 } else { fonts.shape(before, &w.style).width };
+            return w.x + w.shaped.width - before;
+        }
         match p.offset {
             0 => w.x,
             o if o >= text.len() => w.x + w.shaped.width,
@@ -161,11 +177,18 @@ impl Text {
     pub fn rects(&self, from: Place, to: Place, fonts: &PageFonts) -> Vec<[f32; 4]> {
         let mut out: Vec<[f32; 4]> = Vec::new();
         for (i, w) in self.words.iter().enumerate().take(to.word + 1).skip(from.word) {
-            let a = if i == from.word { self.x(from, fonts) } else { w.x };
-            let b = if i == to.word { self.x(to, fonts) } else { w.x + w.shaped.width };
+            let start = if i == from.word { from.offset } else { 0 };
+            let end = if i == to.word { to.offset } else { w.shaped.text.len() };
+            let (a, b) =
+                (self.x(Place { word: i, offset: start }, fonts), self.x(Place { word: i, offset: end }, fonts));
+            let (a, b) = (a.min(b), a.max(b));
             // Spaces between the words of a line are part of the selection.
-            if let Some(last) = out.last_mut().filter(|l| w.gap != "\n" && l[1] == w.y && a >= l[0] + l[2] - 1.0) {
-                last[2] = b - last[0];
+            let limit = w.style.font_size * 1.5;
+            let near = |l: &[f32; 4]| (a - l[0] - l[2]).abs() < limit || (l[0] - b).abs() < limit;
+            if let Some(last) = out.last_mut().filter(|l| i > from.word && w.gap != "\n" && l[1] == w.y && near(l)) {
+                let right = b.max(last[0] + last[2]);
+                last[0] = last[0].min(a);
+                last[2] = right - last[0];
                 last[3] = last[3].max(w.h);
             } else if b > a {
                 out.push([a, w.y, b - a, w.h]);

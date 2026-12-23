@@ -3,6 +3,7 @@
 //! The crate has no window and no global state besides caches, so it runs the
 //! same way in the browser shell, in tests and headless.
 
+pub mod bidi;
 pub mod cache;
 pub mod cookies;
 pub mod css;

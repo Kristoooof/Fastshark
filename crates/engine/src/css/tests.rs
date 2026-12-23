@@ -47,7 +47,10 @@ fn shorthands() {
     assert_eq!(parse_declaration("flex", "none")[..2], [Property::Grow(0.0), Property::Shrink(0.0)]);
     assert!(parse_declaration("width", "10").is_empty());
     assert_eq!(parse_declaration("border-top-left-radius", "4px"), [Property::Radius(0, Calc::Px(4.0))]);
-    assert_eq!(parse_declaration("border-inline-start-width", "2px"), [Property::BorderWidth(3, Calc::Px(2.0))]);
+    assert_eq!(
+        parse_declaration("border-inline-start-width", "2px"),
+        [Property::Flow(Box::new(Property::BorderWidth(3, Calc::Px(2.0))))]
+    );
     assert_eq!(parse_declaration("border-block", "1px solid red").len(), 6);
 }
 
