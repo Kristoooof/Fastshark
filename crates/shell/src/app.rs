@@ -1,11 +1,12 @@
 //! The window: events in, pixels out. Sleeps whenever nothing happens.
 
-use crate::chrome::{self, Address, Chrome, Hit, State};
+use crate::chrome::{self, Chrome, Hit, TextField};
 use crate::internal;
-use crate::tab::Tab;
+use crate::tab::{Field, Tab};
 use fastshark_engine::dom::NodeId;
 use fastshark_engine::paint::{Canvas, Painter};
-use fastshark_engine::{Engine, Page, STACK_SIZE, Url, View, Viewport, page};
+use fastshark_engine::state::{self, Control};
+use fastshark_engine::{Engine, Page, STACK_SIZE, State, Url, View, Viewport, page};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -40,12 +41,15 @@ struct App {
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
-    address: Address,
+    address: TextField,
     modifiers: ModifiersState,
     mouse: PhysicalPosition<f64>,
     hover: Hit,
     /// Link under the mouse.
     link: Option<(NodeId, Url)>,
+    /// Form control under the mouse.
+    control: Option<(NodeId, Control)>,
+    cursor: CursorIcon,
     /// The scroll bar is held.
     dragging: bool,
     zoom: f32,
@@ -78,11 +82,13 @@ pub fn run(engine: Engine, urls: Vec<Url>, exit_after: Option<f32>) -> Result<()
         tabs: Vec::new(),
         active: 0,
         next_id: 0,
-        address: Address::default(),
+        address: TextField::default(),
         modifiers: ModifiersState::empty(),
         mouse: PhysicalPosition::new(-1.0, -1.0),
         hover: Hit::Nothing,
         link: None,
+        control: None,
+        cursor: CursorIcon::Default,
         dragging: false,
         zoom: 1.0,
         clipboard: None,
@@ -231,9 +237,9 @@ impl App {
             let result = result.unwrap_or_else(|_| Err("Belső hiba történt az oldal feldolgozása közben.".into()));
             let page = result.unwrap_or_else(|why| page::error_page(&engine, &url, &why));
             // Lay it out here already, so the window never waits for it.
-            let view = Some(page.view(&engine, viewport));
+            let view = Some(page.view(&engine, viewport, &Default::default()));
             let _ = proxy.send_event(Event::Loaded { tab: id, load, page: page.clone(), view });
-            load_resources(&engine, &page, viewport, &proxy);
+            load_resources(&engine, &page, viewport, &Default::default(), &proxy);
         };
         let spawned = std::thread::Builder::new().name("load".into()).stack_size(STACK_SIZE).spawn(work);
         if spawned.is_err() {
@@ -254,6 +260,9 @@ impl App {
         let (url, fresh) = (entry.url.clone(), entry.scroll == 0.0);
         tab.page = Some(page);
         tab.view = view;
+        tab.scrolls.clear();
+        tab.state = Default::default();
+        tab.field = None;
         if index == self.active {
             self.link = None;
             if !self.address.focused || url.as_str() != internal::START {
@@ -285,13 +294,19 @@ impl App {
         let viewport = self.viewport();
         let engine = self.engine.clone();
         let tab = self.tab();
-        let current = tab.view.as_ref().is_some_and(|v| v.layout.viewport == viewport && !v.is_outdated());
+        let current = tab
+            .view
+            .as_ref()
+            .is_some_and(|v| v.layout.viewport == viewport && !v.is_outdated() && v.state == tab.state);
         if !current && let Some(p) = &tab.page {
             let resized = tab.view.as_ref().is_some_and(|v| v.layout.viewport != viewport);
-            tab.view = Some(p.view(&engine, viewport));
+            tab.view = Some(p.view(&engine, viewport, &tab.state));
             tab.scroll = tab.scroll.min(tab.max_scroll(viewport.height));
+            let missing = tab.view.as_ref().is_some_and(|v| v.missing);
             if resized {
                 self.images_due = Some(Instant::now() + Duration::from_millis(300));
+            } else if missing {
+                self.images_due = Some(Instant::now());
             }
         }
     }
@@ -305,6 +320,29 @@ impl App {
             self.update_hover();
             self.redraw();
         }
+    }
+
+    /// Scrolls the box under the mouse. Returns false if there is none that
+    /// can move in this direction.
+    fn scroll_inner(&mut self, dy: f32) -> bool {
+        let Some(chrome) = self.chrome().filter(|_| self.hover == Hit::Page) else { return false };
+        let k = self.page_scale();
+        let at = (self.mouse.x as f32 / k, (self.mouse.y as f32 - chrome.page_area().y0 as f32) / k);
+        let sideways = self.modifiers.shift_key();
+        let t = self.tab();
+        let Some(v) = &t.view else { return false };
+        for (node, (max_x, max_y)) in v.layout.hit(at.0, at.1, t.scroll, &t.scrolls).scrollers {
+            let (x, y) = t.scrolls.get(&node).copied().unwrap_or_default();
+            // Boxes that only overflow sideways also follow a plain wheel with Shift.
+            let new = if sideways { ((x + dy).clamp(0.0, max_x), y) } else { (x, (y + dy).clamp(0.0, max_y)) };
+            if new != (x, y) {
+                t.scrolls.insert(node, new);
+                self.update_hover();
+                self.redraw();
+                return true;
+            }
+        }
+        false
     }
 
     fn scroll_by(&mut self, dy: f32) {
@@ -321,24 +359,41 @@ impl App {
         let (x, y) = (self.mouse.x as i32, self.mouse.y as i32);
         let hit = if x < 0 || y < 0 { Hit::Nothing } else { chrome.hit(x, y, self.tabs.len(), self.scroll_state()) };
         let mut link = None;
+        let mut node = None;
+        let mut control = None;
         if hit == Hit::Page {
             let k = self.page_scale();
             let t = &self.tabs[self.active];
             if let Some(v) = &t.view {
                 let py = (y - chrome.page_area().y0) as f32 / k;
-                if let Some(n) = v.layout.hit(x as f32 / k, py, t.scroll, &t.scrolls).node {
-                    link = v.page.link(n).map(|u| (n, u));
-                }
+                node = v.layout.hit(x as f32 / k, py, t.scroll, &t.scrolls).node;
+                link = node.and_then(|n| v.page.link(n).map(|u| (n, u)));
+                control = node.and_then(|n| state::control_at(&v.page.doc, n));
+            }
+        }
+        // `:hover` rules only cost something where they change the page.
+        let t = self.tab();
+        if let Some(v) = &t.view
+            && t.state.hover != node
+            && v.cost < Duration::from_millis(60)
+            && v.page.reacts_to(t.state.hover, node)
+        {
+            Arc::make_mut(&mut t.state).hover = node;
+            self.redraw();
+        }
+        self.control = control;
+        let shape = match (hit, &link, control) {
+            (Hit::Address, ..) | (Hit::Page, None, Some((_, Control::Text { .. }))) => CursorIcon::Text,
+            (Hit::Page, Some(_), _) | (Hit::Page, _, Some(_)) => CursorIcon::Pointer,
+            _ => CursorIcon::Default,
+        };
+        if shape != self.cursor {
+            self.cursor = shape;
+            if let Some((w, _)) = &self.window {
+                w.set_cursor(shape);
             }
         }
         if hit != self.hover || link != self.link {
-            if let Some((w, _)) = &self.window {
-                w.set_cursor(match hit {
-                    Hit::Address => CursorIcon::Text,
-                    Hit::Page if link.is_some() => CursorIcon::Pointer,
-                    _ => CursorIcon::Default,
-                });
-            }
             self.hover = hit;
             self.link = link;
             self.redraw();
@@ -355,7 +410,7 @@ impl App {
         let scroll = self.scroll_state();
         let titles: Vec<_> = self.tabs.iter().map(|t| (t.title(), t.loading.is_some())).collect();
         let tab = &self.tabs[self.active];
-        let state = State {
+        let state = chrome::State {
             tabs: &titles,
             active: self.active,
             address: &self.address,
@@ -415,6 +470,13 @@ impl App {
             }
             (MouseButton::Left | MouseButton::Middle, Hit::Page) => {
                 self.address.focused = false;
+                if button == MouseButton::Left
+                    && let Some((node, control)) = self.control.filter(|_| self.link.is_none())
+                {
+                    self.operate(node, control);
+                } else {
+                    self.focus_field(None);
+                }
                 if let Some((node, url)) = self.link.clone() {
                     let blank = self.tab().page.as_ref().is_some_and(|p| {
                         p.doc.closest(node, "a").and_then(|a| p.doc.attr(a, "target")) == Some("_blank")
@@ -437,6 +499,117 @@ impl App {
             }
             (MouseButton::Left, Hit::ScrollBar) => self.dragging = true,
             _ => {}
+        }
+        self.redraw();
+    }
+
+    // ---- Forms ----
+
+    fn focus_field(&mut self, node: Option<NodeId>) {
+        let t = self.tab();
+        let Some(page) = t.page.clone() else { return };
+        if node == t.state.focus {
+            return;
+        }
+        t.field = node.and_then(|n| {
+            let (_, Control::Text { multiline }) = state::control_at(&page.doc, n)? else { return None };
+            let mut text = TextField { multiline, ..Default::default() };
+            text.insert(&t.state.value(&page.doc, n));
+            Some(Field { node: n, multiline, text })
+        });
+        let state = Arc::make_mut(&mut t.state);
+        state.focus = node;
+        state.caret = t.field.as_ref().map_or(0, |f| f.text.cursor);
+        self.redraw();
+    }
+
+    fn operate(&mut self, node: NodeId, control: Control) {
+        match control {
+            Control::Text { .. } => self.focus_field(Some(node)),
+            Control::Submit => self.submit(node),
+            c => {
+                self.focus_field(if c == Control::Select { Some(node) } else { None });
+                let t = self.tab();
+                if let Some(p) = &t.page {
+                    Arc::make_mut(&mut t.state).toggle(&p.doc, node, c);
+                }
+                self.redraw();
+            }
+        }
+    }
+
+    fn submit(&mut self, node: NodeId) {
+        let t = self.tab();
+        let Some(page) = t.page.clone() else { return };
+        match page.submit(&t.state, node) {
+            Some(Ok(url)) => self.follow(url, false),
+            Some(Err(why)) => {
+                let (viewport, engine) = (self.viewport(), self.engine.clone());
+                let error = page::error_page(&engine, &page.url, &why);
+                self.tab().push(page.url.clone());
+                let t = self.tab();
+                t.view = Some(error.view(&engine, viewport, &Default::default()));
+                (t.page, t.state, t.field, t.scroll) = (Some(error), Default::default(), None, 0.0);
+                self.redraw();
+            }
+            None => {}
+        }
+    }
+
+    /// Keys for the focused form field. Returns whether the key was used.
+    fn field_key(&mut self, e: &KeyEvent) -> bool {
+        let shift = self.modifiers.shift_key();
+        let t = self.tab();
+        let Some(page) = t.page.clone() else { return false };
+        if e.logical_key == Key::Named(NamedKey::Tab) {
+            let next = state::next_field(&page.doc, t.state.focus, shift);
+            self.focus_field(next);
+            return true;
+        }
+        let Some(focus) = t.state.focus else { return false };
+        let Some(f) = &mut t.field else {
+            // A focused <select>.
+            let step = match &e.logical_key {
+                Key::Named(NamedKey::ArrowDown) => 1,
+                Key::Named(NamedKey::ArrowUp) => -1,
+                _ => return false,
+            };
+            Arc::make_mut(&mut t.state).select_next(&page.doc, focus, step);
+            self.redraw();
+            return true;
+        };
+        match &e.logical_key {
+            Key::Named(NamedKey::Enter) if !f.multiline => {
+                self.submit(focus);
+                return true;
+            }
+            Key::Named(NamedKey::Enter) => f.text.insert("\n"),
+            Key::Named(NamedKey::Escape) => {
+                self.focus_field(None);
+                return true;
+            }
+            Key::Named(NamedKey::Backspace) => f.text.delete(false),
+            Key::Named(NamedKey::Delete) => f.text.delete(true),
+            Key::Named(NamedKey::ArrowLeft) => f.text.step(false),
+            Key::Named(NamedKey::ArrowRight) => f.text.step(true),
+            Key::Named(NamedKey::Home) => (f.text.cursor, f.text.all_selected) = (0, false),
+            Key::Named(NamedKey::End) => (f.text.cursor, f.text.all_selected) = (f.text.text.len(), false),
+            _ => match &e.text {
+                Some(text) => f.text.insert(text),
+                None => return false,
+            },
+        }
+        self.field_changed();
+        true
+    }
+
+    /// Copies the edited text into the page.
+    fn field_changed(&mut self) {
+        let t = self.tab();
+        if let Some(f) = &t.field {
+            let state = Arc::make_mut(&mut t.state);
+            state.set(f.node, "value", Some(f.text.text.clone()));
+            state.caret = f.text.cursor;
         }
         self.redraw();
     }
@@ -486,6 +659,18 @@ impl App {
                 "v" if self.address.focused => {
                     if let Some(t) = self.clipboard().and_then(|c| c.get_text().ok()) {
                         self.address.insert(&t);
+                    }
+                }
+                "v" if self.tab().field.is_some() => {
+                    let text = self.clipboard().and_then(|c| c.get_text().ok());
+                    if let (Some(text), Some(f)) = (text, &mut self.tab().field) {
+                        f.text.insert(&text);
+                    }
+                    self.field_changed();
+                }
+                "a" if self.tab().field.is_some() && !self.address.focused => {
+                    if let Some(f) = &mut self.tab().field {
+                        f.text.focus();
                     }
                 }
                 "c" | "x" if self.address.focused && self.address.all_selected => {
@@ -554,6 +739,9 @@ impl App {
             self.redraw();
             return;
         }
+        if self.field_key(e) {
+            return;
+        }
         let page = self.viewport().height * 0.9;
         match &e.logical_key {
             Key::Named(NamedKey::ArrowDown) => self.scroll_by(60.0),
@@ -590,10 +778,10 @@ fn url_has_fragment(u: &Url) -> bool {
 }
 
 /// Loads the page's images, reporting at most ten times a second.
-fn load_resources(engine: &Engine, page: &Page, viewport: Viewport, proxy: &EventLoopProxy<Event>) {
-    let state = Mutex::new((Instant::now(), proxy.clone()));
-    let new = page.load_resources(engine, viewport, || {
-        if let Ok(mut s) = state.lock()
+fn load_resources(engine: &Engine, page: &Page, viewport: Viewport, state: &State, proxy: &EventLoopProxy<Event>) {
+    let last = Mutex::new((Instant::now(), proxy.clone()));
+    let new = page.load_resources(engine, viewport, state, || {
+        if let Ok(mut s) = last.lock()
             && s.0.elapsed() > Duration::from_millis(100)
         {
             s.0 = Instant::now();
@@ -650,7 +838,8 @@ impl ApplicationHandler<Event> for App {
             self.images_due = None;
             if let Some(page) = self.tab().page.clone() {
                 let (engine, proxy, viewport) = (self.engine.clone(), self.proxy.clone(), self.viewport());
-                std::thread::spawn(move || load_resources(&engine, &page, viewport, &proxy));
+                let state = self.tab().state.clone();
+                std::thread::spawn(move || load_resources(&engine, &page, viewport, &state, &proxy));
             }
         }
         let next = [self.hibernate(), self.images_due, self.exit_at].into_iter().flatten().min();
@@ -698,7 +887,7 @@ impl ApplicationHandler<Event> for App {
                 };
                 if self.command() {
                     self.set_zoom(self.zoom * if dy > 0.0 { 1.1 } else { 1.0 / 1.1 });
-                } else {
+                } else if !self.scroll_inner(-dy) {
                     self.scroll_by(-dy);
                 }
             }

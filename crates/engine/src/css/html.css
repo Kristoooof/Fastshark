@@ -64,9 +64,12 @@ button:disabled, input:disabled, select:disabled, textarea:disabled { color: #80
 input:is([type=checkbox], [type=radio]) { width: 13px; height: 13px; border: 1px solid #767676; border-radius: 2px;
   margin: 3px 3px 3px 4px; padding: 0; box-sizing: border-box }
 input[type=radio] { border-radius: 50% }
-input:is([type=checkbox], [type=radio]):checked { background: #0075ff; border-color: #0075ff }
+input[type=checkbox]:checked { border-color: #0075ff; background: #0075ff center / contain
+  url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 13 13'%3E%3Cpath d='M3 6.8l2.4 2.4L10 4.2' fill='none' stroke='%23fff' stroke-width='1.8'/%3E%3C/svg%3E") }
+input[type=radio]:checked { border-color: #0075ff; background: radial-gradient(circle, #0075ff 3.3px, #fff 3.9px) }
 input[type=image] { padding: 0; border: none; background: none }
 iframe { border: 2px inset #808080 }
 img, svg, video, canvas, iframe, object, embed { display: inline-block }
 details:not([open])::details-content { content-visibility: hidden }
-summary { display: list-item; list-style-type: disc }
+summary { display: list-item }
+input:focus, textarea:focus, select:focus { box-shadow: 0 0 0 2px #0075ff }

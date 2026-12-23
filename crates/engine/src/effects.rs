@@ -11,15 +11,18 @@ pub fn blur_channel(data: &mut Vec<u8>, w: usize, h: usize, sigma: f32) {
         return;
     }
     let mut other = vec![0u8; data.len()];
-    for _ in 0..3 {
+    // Boxes of an even size sit half a pixel off, in turns to either side.
+    let boxes = if size % 2 == 0 { [(size, 0), (size, 1), (size + 1, 0)] } else { [(size, 0); 3] };
+    for (size, shift) in boxes {
         // Each pass also transposes, so rows are always the fast direction.
-        box_pass(data, &mut other, w, h, size);
-        box_pass(&other, data, h, w, size);
+        box_pass(data, &mut other, w, h, size, shift);
+        box_pass(&other, data, h, w, size, shift);
     }
 }
 
-fn box_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, size: usize) {
-    let (left, right) = (size / 2, size - size / 2);
+fn box_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, size: usize, shift: usize) {
+    let left = size / 2 - shift;
+    let right = size - left;
     let scale = (1u32 << 16) / size as u32;
     for (y, row) in src.chunks_exact(w).enumerate().take(h) {
         let mut sum: u32 = row.iter().take(right).map(|v| *v as u32).sum();

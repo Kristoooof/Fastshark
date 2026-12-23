@@ -10,6 +10,7 @@ use crate::css::sheet::{Stylesheet, Viewport, parse_declarations};
 use crate::css::syntax::scan_until;
 use crate::css::values::{Lp, UnitContext};
 use crate::dom::{Document, NodeId};
+use crate::state::State;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
@@ -453,6 +454,7 @@ struct Cascade<'a> {
     doc: &'a Document,
     sheets: &'a [Arc<Stylesheet>],
     viewport: Viewport,
+    state: &'a State,
     rem: f32,
     /// Elements with the same parent style and rules share their style.
     shared: HashMap<(usize, Vec<Match>), Arc<ComputedStyle>>,
@@ -462,13 +464,14 @@ struct Cascade<'a> {
     defaults: Arc<Vars>,
 }
 
-pub fn compute(doc: &Document, sheets: &[Arc<Stylesheet>], viewport: Viewport) -> StyleTree {
+pub fn compute(doc: &Document, sheets: &[Arc<Stylesheet>], viewport: Viewport, state: &State) -> StyleTree {
     let registered = || sheets.iter().flat_map(|s| &s.registered);
     let private = registered().filter(|r| !r.inherits).map(|r| &*r.name).collect();
     let mut c = Cascade {
         doc,
         sheets,
         viewport,
+        state,
         rem: 16.0,
         shared: HashMap::new(),
         unique: 0,
@@ -582,7 +585,7 @@ impl<'a> Cascade<'a> {
             sheet.candidates(tag, eid, class, |r, s| {
                 let rule = &sheet.rules[r as usize];
                 let sel = &rule.selectors[s as usize];
-                if sel.pseudo == pseudo && sheet.applies(rule, self.viewport) && sel.matches(self.doc, id) {
+                if sel.pseudo == pseudo && sheet.applies(rule, self.viewport) && sel.matches(self.doc, id, self.state) {
                     out.push(Match { layer: rule.layer, specificity: sel.specificity, sheet: index, rule: r });
                 }
             });
@@ -937,7 +940,7 @@ mod tests {
 
     fn styled(html_src: &str, css: &str) -> (Document, StyleTree) {
         let doc = html::parse(html_src);
-        let t = compute(&doc, &[Arc::new(Stylesheet::parse(css, None))], V);
+        let t = compute(&doc, &[Arc::new(Stylesheet::parse(css, None))], V, &State::default());
         (doc, t)
     }
 

@@ -12,6 +12,7 @@ pub mod layout;
 pub mod net;
 pub mod page;
 pub mod paint;
+pub mod state;
 pub mod store;
 pub mod style;
 pub mod svg;
@@ -19,6 +20,7 @@ pub mod text;
 
 pub use css::sheet::Viewport;
 pub use page::{Engine, Page, View};
+pub use state::State;
 pub use url::Url;
 
 /// Stack for threads that parse or lay out pages. Markup may nest 512 levels

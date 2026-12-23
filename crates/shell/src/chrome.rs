@@ -57,16 +57,17 @@ pub const DARK: Theme = Theme {
     line: Color(0xFF33_4149),
 };
 
-/// Text being edited in the address bar.
+/// Text being edited in the address bar or in a form.
 #[derive(Default)]
-pub struct Address {
+pub struct TextField {
     pub text: String,
     pub cursor: usize,
     pub focused: bool,
     pub all_selected: bool,
+    pub multiline: bool,
 }
 
-impl Address {
+impl TextField {
     pub fn focus(&mut self) {
         self.focused = true;
         self.all_selected = !self.text.is_empty();
@@ -74,7 +75,7 @@ impl Address {
     }
 
     pub fn set(&mut self, text: &str) {
-        *self = Address { text: text.to_string(), cursor: text.len(), ..Default::default() };
+        *self = TextField { text: text.to_string(), cursor: text.len(), ..Default::default() };
     }
 
     pub fn insert(&mut self, s: &str) {
@@ -82,7 +83,7 @@ impl Address {
             self.text.clear();
             self.cursor = 0;
         }
-        let s: String = s.chars().filter(|c| !c.is_control()).collect();
+        let s: String = s.chars().filter(|c| !c.is_control() || *c == '\n' && self.multiline).collect();
         self.text.insert_str(self.cursor, &s);
         self.cursor += s.len();
     }
@@ -119,7 +120,7 @@ impl Address {
 pub struct State<'a> {
     pub tabs: &'a [(String, bool)],
     pub active: usize,
-    pub address: &'a Address,
+    pub address: &'a TextField,
     pub can_back: bool,
     pub can_forward: bool,
     pub loading: bool,
@@ -395,7 +396,7 @@ mod tests {
 
     #[test]
     fn editing() {
-        let mut a = Address::default();
+        let mut a = TextField::default();
         a.set("abc");
         a.focus();
         a.insert("ű\n");

@@ -36,6 +36,8 @@ pub struct Stylesheet {
     layers: Vec<String>,
     index: Index,
     source_len: usize,
+    /// Selectors with `:hover` or `:focus`, as `(rule, selector)`.
+    dynamic: Vec<(u32, u16)>,
     pub fonts: Vec<FontFace>,
     /// Registered custom properties.
     pub registered: Vec<Registered>,
@@ -545,6 +547,9 @@ impl Stylesheet {
         for (r, rule) in self.rules.iter().enumerate() {
             for (i, sel) in rule.selectors.iter().enumerate() {
                 let entry = (r as u32, i as u16);
+                if sel.is_dynamic() {
+                    self.dynamic.push(entry);
+                }
                 match sel.key() {
                     Key::Id(k) => self.index.id.entry(k.into()).or_default().push(entry),
                     Key::Class(k) => self.index.class.entry(k.into()).or_default().push(entry),
@@ -553,6 +558,10 @@ impl Stylesheet {
                 }
             }
         }
+    }
+
+    pub fn dynamic_selectors(&self) -> impl Iterator<Item = &Selector> {
+        self.dynamic.iter().map(|(r, s)| &self.rules[*r as usize].selectors[*s as usize])
     }
 
     pub fn applies(&self, rule: &Rule, v: Viewport) -> bool {

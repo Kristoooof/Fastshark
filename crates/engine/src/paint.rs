@@ -521,7 +521,7 @@ impl Pass<'_> {
                             .collect(),
                         opaque: false,
                     };
-                    pixels::blur(&mut under, shadow.blur * k);
+                    pixels::blur(&mut under, shadow.blur * k / 2.0);
                     let (sx, sy) = ((shadow.x * k).round() as i32, (shadow.y * k).round() as i32);
                     let top = layer;
                     layer = self::layer(area, |c| {
@@ -569,7 +569,7 @@ impl Pass<'_> {
             return;
         }
         let rect = self.rect(f, x, y);
-        let inner = if f.style.clip && f.is_box() { clip.intersect(rect) } else { clip };
+        let inner = if f.style.clip && f.is_box() { clip.intersect(self.padding_rect(f, rect)) } else { clip };
         let pass = self.inside(f, rect);
         for c in &f.children {
             let (cx, cy) = f.place(c, (x, y), self.scale, pass.port, self.scrolls);
@@ -587,6 +587,12 @@ impl Pass<'_> {
                 pass.collect(&c.frag, cx, cy, opacity, inner, out, false);
             }
         }
+    }
+
+    /// Clipped contents stay inside the border.
+    fn padding_rect(&self, f: &Fragment, r: Rect) -> Rect {
+        let b = f.style.borders().map(|w| (w * self.scale).round() as i32);
+        Rect { x0: r.x0 + b[3], y0: r.y0 + b[0], x1: r.x1 - b[1], y1: r.y1 - b[2] }
     }
 
     /// Settings for the children of `f`.
@@ -630,7 +636,7 @@ impl Pass<'_> {
         let old = canvas.clip;
         let rect = self.rect(f, x, y);
         if f.style.clip && is_box {
-            canvas.push_clip(rect);
+            canvas.push_clip(self.padding_rect(f, rect));
         }
         let pass = self.inside(f, rect);
         // Floats lie above the backgrounds of the blocks around them.

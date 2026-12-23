@@ -7,13 +7,14 @@ use crate::dom::{Document, NodeId};
 use crate::image::{ImageCache, ImageData};
 use crate::layout::{Layout, Resources, layout};
 use crate::net::{Kind, Net, Response};
+use crate::state::State;
 use crate::store::{Fetched, Site, Store};
 use crate::text::{FontContext, FontData, FontSet, PageFonts, WebFont, face_distance};
 use crate::{STACK_SIZE, html, style};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -77,11 +78,20 @@ enum Wanted {
     Sprite(Arc<str>),
 }
 
+fn backgrounds(s: &style::ComputedStyle) -> impl Iterator<Item = &Arc<str>> {
+    [&s.layers, &s.mask].into_iter().flatten().flat_map(|l| l.urls())
+}
+
 /// What a tab shows.
 #[derive(Clone)]
 pub struct View {
     pub page: Arc<Page>,
     pub layout: Arc<Layout>,
+    pub state: Arc<State>,
+    /// Time the layout took; slow pages do not follow every mouse move.
+    pub cost: Duration,
+    /// The user's actions made images necessary that are not loaded yet.
+    pub missing: bool,
     version: u64,
 }
 
@@ -308,6 +318,24 @@ fn load_sheet(
 }
 
 impl Page {
+    /// Whether moving the mouse or the focus between these elements can change
+    /// how the page looks.
+    pub fn reacts_to(&self, a: Option<NodeId>, b: Option<NodeId>) -> bool {
+        let chain = |n: Option<NodeId>| std::iter::successors(n, |n| self.doc.parent_element(*n));
+        let changed: Vec<NodeId> = chain(a)
+            .filter(|n| !chain(b).any(|m| m == *n))
+            .chain(chain(b).filter(|n| !chain(a).any(|m| m == *n)))
+            .filter(|n| self.doc.is_element(*n))
+            .collect();
+        let mut selectors = self.sheets.iter().flat_map(|(s, _)| s.dynamic_selectors());
+        !changed.is_empty() && selectors.any(|s| changed.iter().any(|n| s.reacts_to(&self.doc, *n)))
+    }
+
+    /// Where submitting the form around `id` leads.
+    pub fn submit(&self, state: &State, id: NodeId) -> Option<Result<Url, String>> {
+        state.submit(&self.doc, &self.base, id)
+    }
+
     /// Address a link points to.
     pub fn link(&self, node: NodeId) -> Option<Url> {
         let a = self.doc.closest(node, "a")?;
@@ -322,13 +350,16 @@ impl Page {
         })
     }
 
-    fn styles(&self, v: Viewport) -> style::StyleTree {
+    fn styles(&self, v: Viewport, state: &State) -> style::StyleTree {
         let sheets: Vec<_> = self.sheets.iter().filter(|(_, q)| q.matches(v)).map(|(s, _)| s.clone()).collect();
-        style::compute(&self.doc, &sheets, v)
+        style::compute(&self.doc, &sheets, v, state)
     }
 
     /// The layout for a viewport; tabs of the same size get the same one.
-    pub fn view(self: &Arc<Self>, engine: &Engine, v: Viewport) -> View {
+    /// A page the user has touched is private to the tab.
+    pub fn view(self: &Arc<Self>, engine: &Engine, v: Viewport, state: &Arc<State>) -> View {
+        let start = Instant::now();
+        let private = !state.is_default();
         let (resources, version) = {
             let l = lock(&self.loaded);
             let r = Resources {
@@ -337,6 +368,7 @@ impl Page {
                 fonts: l.font_set.clone(),
                 vectors: Some(&self.site.vectors),
                 sprites: l.sprites.clone(),
+                state: state.clone(),
             };
             (r, l.version)
         };
@@ -344,23 +376,44 @@ impl Page {
         let key = key ^ version.rotate_left(48);
         let mut layouts = lock(&self.layouts);
         layouts.retain(|(_, l)| l.strong_count() > 0);
-        if let Some(l) = layouts.iter().find(|(k, _)| *k == key).and_then(|(_, l)| l.upgrade()) {
-            return View { page: self.clone(), layout: l, version };
+        if !private && let Some(l) = layouts.iter().find(|(k, _)| *k == key).and_then(|(_, l)| l.upgrade()) {
+            return View {
+                page: self.clone(),
+                layout: l,
+                state: state.clone(),
+                cost: Duration::ZERO,
+                missing: false,
+                version,
+            };
         }
         // On its own thread: deep markup needs more stack than the UI thread
         // may have, and a bug in here must not take the browser down.
         let text = PageFonts { context: &engine.fonts, set: resources.fonts.as_ref() };
         let result = std::thread::scope(|s| {
-            let work = || layout(&self.doc, &self.styles(v), &resources, v, &text);
+            let work = || {
+                let styles = self.styles(v, state);
+                let missing = private && {
+                    let known = lock(&self.loaded);
+                    let is_new = |u: &Arc<str>| !known.requested.contains(&Wanted::Background(u.clone()));
+                    styles.iter().any(|(_, s)| backgrounds(s).any(is_new))
+                };
+                (layout(&self.doc, &styles, &resources, v, &text), missing)
+            };
             let thread = std::thread::Builder::new().name("layout".into()).stack_size(STACK_SIZE).spawn_scoped(s, work);
             thread.ok().and_then(|t| t.join().ok())
         });
-        let l = Arc::new(result.unwrap_or_else(|| {
+        let (l, missing) = result.unwrap_or_else(|| {
             let doc = html::parse("<p>Az oldal elrendezése közben hiba történt.");
-            layout(&doc, &style::compute(&doc, &[], v), &Resources::default(), v, &engine.fonts)
-        }));
-        layouts.push((key, Arc::downgrade(&l)));
-        View { page: self.clone(), layout: l, version }
+            (
+                layout(&doc, &style::compute(&doc, &[], v, &State::default()), &Resources::default(), v, &engine.fonts),
+                false,
+            )
+        });
+        let l = Arc::new(l);
+        if !private {
+            layouts.push((key, Arc::downgrade(&l)));
+        }
+        View { page: self.clone(), layout: l, state: state.clone(), cost: start.elapsed(), missing, version }
     }
 
     /// Fonts the text of this page really uses, as `(address, rule)`.
@@ -405,8 +458,8 @@ impl Page {
 
     /// Downloads the images and fonts that are visible at this viewport size.
     /// Returns whether anything new arrived. `progress` runs after each one.
-    pub fn load_resources(&self, engine: &Engine, v: Viewport, progress: impl Fn() + Sync) -> bool {
-        let styles = self.styles(v);
+    pub fn load_resources(&self, engine: &Engine, v: Viewport, state: &State, progress: impl Fn() + Sync) -> bool {
+        let styles = self.styles(v, state);
         let mut wanted = self.wanted_fonts(v, &styles);
         for (n, s) in styles.iter().filter(|(_, s)| s.display != Display::None) {
             if self.doc.tag(n) == Some("img") {
@@ -432,7 +485,7 @@ impl Page {
                     wanted.push((Wanted::Sprite(file.into()), u));
                 }
             }
-            for u in [&s.layers, &s.mask].into_iter().flatten().flat_map(|l| l.urls()) {
+            for u in backgrounds(s) {
                 if let Some(full) = resolve(&self.base, &self.url, u) {
                     wanted.push((Wanted::Background(u.clone()), full));
                 }
@@ -534,7 +587,7 @@ mod tests {
         let v = Viewport { width: 300.0, height: 200.0 };
         let (a, b) = (load(&e, &url).expect("a"), load(&e, &url).expect("b"));
         assert!(Arc::ptr_eq(&a, &b));
-        let (va, vb) = (a.view(&e, v), b.view(&e, v));
+        let (va, vb) = (a.view(&e, v, &Arc::default()), b.view(&e, v, &Arc::default()));
         assert!(Arc::ptr_eq(&va.layout, &vb.layout));
         std::fs::write(&file, "<p>changed").expect("write");
         assert!(!Arc::ptr_eq(&a, &load(&e, &url).expect("c")));

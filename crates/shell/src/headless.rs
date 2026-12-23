@@ -24,8 +24,8 @@ impl Options {
 
 fn open(engine: &Engine, url: &Url, o: &Options) -> Result<View, String> {
     let page = internal::open(engine, url)?;
-    page.load_resources(engine, o.viewport(), || {});
-    Ok(page.view(engine, o.viewport()))
+    page.load_resources(engine, o.viewport(), &Default::default(), || {});
+    Ok(page.view(engine, o.viewport(), &Default::default()))
 }
 
 fn paint(engine: &Engine, view: &View, o: &Options, buffer: &mut [u32], w: u32, h: u32) {

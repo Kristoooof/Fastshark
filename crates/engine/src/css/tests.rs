@@ -5,6 +5,7 @@ use super::sheet::*;
 use super::syntax::parse_values;
 use super::values::*;
 use crate::html;
+use crate::state::State;
 
 fn color(s: &str) -> u32 {
     color::parse(&parse_values(s)[0]).expect("valid").expect("not currentcolor").0
@@ -58,7 +59,9 @@ fn selectors() {
     let hits = |s: &str| {
         let l = parse_list(s).unwrap_or_else(|| panic!("{s} does not parse"));
         doc.descendants(crate::dom::Document::ROOT)
-            .filter(|n| doc.is_element(*n) && l.iter().any(|s| s.pseudo.is_none() && s.matches(&doc, *n)))
+            .filter(|n| {
+                doc.is_element(*n) && l.iter().any(|s| s.pseudo.is_none() && s.matches(&doc, *n, &State::default()))
+            })
             .map(|n| doc.text_content(n))
             .collect::<Vec<_>>()
             .join("|")
@@ -77,6 +80,12 @@ fn selectors() {
     assert_eq!(hits("div:has(> span)"), "1234");
     assert_eq!(hits("a:link"), "l");
     assert_eq!(hits("p:hover"), "");
+    let p = doc.find("p").expect("p");
+    let mut state = State::default();
+    state.hover = doc.first_child(p);
+    let one = |s: &str| parse_list(s).expect("valid").remove(0);
+    assert!(one("div:hover > p:hover").matches(&doc, p, &state) && !one("p.z:hover").matches(&doc, p, &state));
+    assert!(one("p:hover b").reacts_to(&doc, p) && !one("a:hover").reacts_to(&doc, p) && !one("p").is_dynamic());
     assert!(parse_list("p >").is_none());
     assert!(parse_list("p, , a").is_none());
     assert!(parse_list("a, ::no-such-thing").is_none());

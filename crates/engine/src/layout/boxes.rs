@@ -18,6 +18,8 @@ pub struct BoxNode {
     pub center_content: bool,
     /// Holds floats that reach out of this box into its surroundings.
     pub has_floats: bool,
+    /// Text in front of the cursor, in the focused field.
+    pub caret: Option<String>,
 }
 
 pub enum BoxKind {
@@ -86,6 +88,7 @@ impl BoxNode {
             marker: None,
             center_content: false,
             has_floats: false,
+            caret: None,
         }
     }
 
@@ -154,7 +157,7 @@ impl Builder<'_> {
             _ => false,
         };
         b.center_content = self.doc.tag(id) == Some("button");
-        if display == Display::ListItem {
+        if display == Display::ListItem && self.doc.tag(id) != Some("summary") {
             b.marker = self.marker(id, style);
         }
         b
@@ -162,6 +165,8 @@ impl Builder<'_> {
 
     /// Replaced elements and form controls.
     fn special(&self, id: NodeId, style: &Arc<ComputedStyle>) -> Option<BoxNode> {
+        let state = &*self.resources.state;
+        let focused = state.focus == Some(id);
         let sized = |w: f32, h: f32| BoxNode::new(id, style, BoxKind::Image { data: None, natural: (w, h) });
         let label = |text: &str, placeholder: bool| {
             let mut s = style.child();
@@ -223,25 +228,33 @@ impl Builder<'_> {
             }
             "video" | "canvas" | "iframe" | "object" | "embed" => sized(300.0, 150.0),
             "input" => match self.doc.attr(id, "type").unwrap_or("text").to_ascii_lowercase().as_str() {
-                "checkbox" | "radio" => sized(13.0, 13.0),
+                // Marked as a control: its lower edge sits on the baseline.
+                "checkbox" | "radio" => BoxNode { center_content: true, ..sized(13.0, 13.0) },
                 "image" => sized(0.0, 0.0),
                 "submit" => label(self.doc.attr(id, "value").unwrap_or("Submit"), false),
                 "reset" => label(self.doc.attr(id, "value").unwrap_or("Reset"), false),
                 "button" => label(self.doc.attr(id, "value").unwrap_or(" "), false),
                 kind => {
-                    let value = self.doc.attr(id, "value").filter(|v| !v.is_empty());
-                    let b = match value {
-                        Some(v) if kind == "password" => label(&"•".repeat(v.chars().count()), false),
-                        Some(v) => label(v, false),
+                    let mut value = state.value(self.doc, id);
+                    let mut before = value.get(..state.caret).unwrap_or(&value).to_string();
+                    if kind == "password" {
+                        value = "•".repeat(value.chars().count());
+                        before = "•".repeat(before.chars().count());
+                    }
+                    let mut b = if value.is_empty() {
                         // The no-break space keeps empty fields one line tall.
-                        None => label(self.doc.attr(id, "placeholder").unwrap_or("\u{A0}"), true),
+                        label(self.doc.attr(id, "placeholder").unwrap_or("\u{A0}"), true)
+                    } else {
+                        label(&value, false)
                     };
+                    b.caret = focused.then_some(before);
                     let columns = self.number(id, "size").unwrap_or(20.0).clamp(1.0, 500.0);
                     clip(with_width(b, columns * style.font_size * 0.6625))
                 }
             },
             "textarea" => {
-                let text = self.doc.text_content(id);
+                let text = state.value(self.doc, id);
+                let before = text.get(..state.caret).unwrap_or(&text).to_string();
                 let b = match text.as_str() {
                     "" => label(self.doc.attr(id, "placeholder").unwrap_or("\u{A0}"), true),
                     t => label(t, false),
@@ -249,6 +262,7 @@ impl Builder<'_> {
                 let (cols, rows) = (self.number(id, "cols").unwrap_or(20.0), self.number(id, "rows").unwrap_or(2.0));
                 let mut b = with_width(b, cols * style.font_size * 0.6 + 15.0);
                 b.center_content = false;
+                b.caret = focused.then_some(before);
                 if b.style.height.is_auto() {
                     let mut s = ComputedStyle::clone(&b.style);
                     s.min_height =
@@ -258,13 +272,7 @@ impl Builder<'_> {
                 clip(b)
             }
             "select" => {
-                let option = |n: &NodeId| self.doc.tag(*n) == Some("option");
-                let selected = self
-                    .doc
-                    .descendants(id)
-                    .filter(option)
-                    .find(|n| self.doc.attr(*n, "selected").is_some())
-                    .or_else(|| self.doc.descendants(id).find(option));
+                let selected = state.selected(self.doc, id);
                 let text = selected.map(|n| self.doc.text_content(n)).unwrap_or_default();
                 label(&format!("{} ▾", text.trim()), false)
             }
@@ -296,6 +304,16 @@ impl Builder<'_> {
 
     fn flow(&self, id: NodeId, style: &Arc<ComputedStyle>) -> BoxKind {
         let mut out = Vec::new();
+        if style.display == Display::ListItem
+            && self.doc.tag(id) == Some("summary")
+            && style.list_style != ListStyle::None
+        {
+            let open = self.doc.parent(id).is_some_and(|d| self.resources.state.attr(self.doc, d, "open").is_some());
+            let mut small = style.child();
+            small.font_size *= 0.75;
+            let text = if open { "▼\u{A0}" } else { "▶\u{A0}" }.to_string();
+            out.push(Piece::Inline(Item::Text { text, node: id, style: Arc::new(small) }));
+        }
         self.content(id, style, &mut Vec::new(), &mut out);
         self.wrap(id, style, out)
     }

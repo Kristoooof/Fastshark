@@ -18,6 +18,7 @@ use crate::css::sheet::Viewport;
 use crate::css::values::Lp;
 use crate::dom::{Document, NodeId};
 use crate::image::ImageData;
+use crate::state::State;
 use crate::style::{ComputedStyle, StyleTree};
 use crate::svg::Vectors;
 use crate::text::{FontSet, Shaped, TextBackend};
@@ -38,6 +39,7 @@ pub struct Resources<'a> {
     pub vectors: Option<&'a Vectors>,
     /// Icon collections used by `<use href="file.svg#icon">`.
     pub sprites: Arc<HashMap<Arc<str>, Arc<Document>>>,
+    pub state: Arc<State>,
 }
 
 #[derive(Debug)]
@@ -98,12 +100,7 @@ impl Fragment {
             if !style.clip || is_text {
                 ink = [ink[0].min(c.x + i[0]), ink[1].min(c.y + i[1]), ink[2].max(c.x + i[2]), ink[3].max(c.y + i[3])];
             }
-            // Transformed boxes are scrolled to where they appear.
-            let end = match c.frag.style.matrix(c.frag.w, c.frag.h).filter(|_| c.frag.is_box()) {
-                Some(_) => (i[2], i[3]),
-                None if c.frag.style.clip => (c.frag.w, c.frag.h),
-                None => c.frag.content,
-            };
+            let end = c.frag.end();
             content = (content.0.max(c.x + end.0), content.1.max(c.y + end.1));
         }
         Fragment { node, style: style.clone(), w, h, kind, children, ink, content }
@@ -125,8 +122,28 @@ impl Fragment {
         [fold(f32::min, xs), fold(f32::min, ys), fold(f32::max, xs), fold(f32::max, ys)]
     }
 
+    /// Right and bottom end as seen from the parent.
+    fn end(&self) -> (f32, f32) {
+        // Transformed boxes are scrolled to where they appear.
+        match self.style.matrix(self.w, self.h).filter(|_| self.is_box()) {
+            Some(_) => {
+                let i = self.outer_ink();
+                (i[2], i[3])
+            }
+            None if self.style.clip => (self.w, self.h),
+            None => self.content,
+        }
+    }
+
     pub fn scroll_range(&self) -> (f32, f32) {
-        ((self.content.0 - self.w).max(0.0), (self.content.1 - self.h).max(0.0))
+        let (b, p) = (self.style.borders(), &self.style.padding);
+        let (mut x, mut y) = (0.0f32, 0.0f32);
+        for c in &self.children {
+            let e = c.frag.end();
+            (x, y) = (x.max(c.x + e.0), y.max(c.y + e.1));
+        }
+        let room = (self.w - b[1], self.h - b[2] - p[2].resolve(self.w));
+        ((x - room.0).max(0.0), (y - room.1).max(0.0))
     }
 
     /// Where child `c` appears when this box is at `(x, y)`: scrolling and
@@ -572,6 +589,22 @@ impl<'a> Ctx<'a> {
             inner.first_baseline = inner.first_baseline.map(|v| v + dy);
             inner.last_baseline = inner.last_baseline.map(|v| v + dy);
         }
+        if let Some(before) = &b.caret {
+            let line = before.rsplit('\n').next().unwrap_or_default();
+            let x = self.text.shape(line, s).width;
+            let m = self.text.metrics(s);
+            let row = before.matches('\n').count() as f32;
+            let label = inner.children.first().map_or((0.0, 0.0), |c| (c.x, c.y));
+            // Long text slides to the left to keep the cursor in view.
+            let slide = (x - cw + 2.0).max(0.0);
+            inner.children.iter_mut().for_each(|c| c.x -= slide);
+            let mut style = ComputedStyle::initial().child();
+            style.background = Some(s.color);
+            let h = m.ascent + m.descent;
+            let line_h = if row > 0.0 { inner.height / (before.matches('\n').count() + 1) as f32 } else { h };
+            let bar = Fragment::new(b.node, &Arc::new(style), 1.0, h, FragmentKind::Box, Vec::new());
+            inner.children.push(Child { x: x - slide, y: label.1 + row * line_h.max(h), frag: Arc::new(bar) });
+        }
         let (dx, dy) = (e.left(), e.top());
         for c in &mut inner.children {
             c.x += dx;
@@ -668,7 +701,7 @@ impl<'a> Ctx<'a> {
             bottom: Margin::new(e.margin[2]),
             through: false,
             first_baseline: None,
-            last_baseline: None,
+            last_baseline: b.center_content.then_some(ch + e.vertical()),
             pending: Vec::new(),
         }
     }

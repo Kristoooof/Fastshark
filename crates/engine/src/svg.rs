@@ -344,7 +344,7 @@ mod tests {
     fn convert(src: &str, css: &str) -> String {
         let doc = html::parse(src);
         let v = Viewport { width: 100.0, height: 100.0 };
-        let styles = style::compute(&doc, &[Arc::new(Stylesheet::parse(css, None))], v);
+        let styles = style::compute(&doc, &[Arc::new(Stylesheet::parse(css, None))], v, &Default::default());
         let sprite = Arc::new(html::parse("<svg><symbol id=far><path d='M7 7'/></symbol></svg>"));
         let resources = Resources { sprites: Arc::new([("s.svg".into(), sprite)].into()), ..Default::default() };
         serialize(&doc, &styles, &resources, doc.find("svg").expect("svg"), (24.0, 24.0))

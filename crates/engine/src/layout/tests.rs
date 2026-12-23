@@ -21,7 +21,7 @@ fn run(src: &str) -> (Document, Layout) {
     let own = doc.descendants(Document::ROOT).filter(|n| doc.tag(*n) == Some("style"));
     let css = own.map(|n| doc.text_content(n)).fold(css.to_string(), |a, b| a + &b);
     let v = Viewport { width: 200.0, height: 100.0 };
-    let styles = style::compute(&doc, &[Arc::new(Stylesheet::parse(&css, None))], v);
+    let styles = style::compute(&doc, &[Arc::new(Stylesheet::parse(&css, None))], v, &Default::default());
     let l = layout(&doc, &styles, &Resources::default(), v, &Mono);
     (doc, l)
 }

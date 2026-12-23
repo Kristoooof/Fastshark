@@ -2,6 +2,7 @@
 
 use super::syntax::{is_name_char, scan_until};
 use crate::dom::{Document, NodeId};
+use crate::state::State;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Combinator {
@@ -58,7 +59,10 @@ enum Simple {
     Link,
     Checked,
     Disabled(bool),
-    /// Valid, but needs state the engine does not have (`:hover`, `:focus`).
+    Hover,
+    Focus,
+    FocusWithin,
+    /// Valid, but needs state the engine does not have.
     Never,
 }
 
@@ -348,6 +352,9 @@ impl<'a> Parser<'a> {
                 *spec += TAG;
                 return Some(());
             }
+            "hover" => Simple::Hover,
+            "focus" | "focus-visible" => Simple::Focus,
+            "focus-within" => Simple::FocusWithin,
             "root" | "host" => Simple::Root,
             "scope" => Simple::Root,
             "empty" => Simple::Empty,
@@ -396,11 +403,9 @@ impl<'a> Parser<'a> {
                 out.push(Simple::Has(inner));
                 return Some(());
             }
-            "hover" | "active" | "focus" | "focus-within" | "focus-visible" | "target" | "visited"
-            | "indeterminate" | "invalid" | "user-invalid" | "autofill" | "-webkit-autofill" | "fullscreen"
-            | "modal" | "popover-open" | "placeholder-shown" | "open" | "default" | "playing" | "paused" => {
-                Simple::Never
-            }
+            "active" | "target" | "visited" | "indeterminate" | "invalid" | "user-invalid" | "autofill"
+            | "-webkit-autofill" | "fullscreen" | "modal" | "popover-open" | "placeholder-shown" | "open"
+            | "default" | "playing" | "paused" => Simple::Never,
             "required" => {
                 Simple::Attr { name: "required".into(), op: AttrOp::Exists, value: "".into(), ignore_case: false }
             }
@@ -449,17 +454,30 @@ impl Selector {
         best
     }
 
-    pub fn matches(&self, doc: &Document, node: NodeId) -> bool {
-        self.matches_from(doc, node, 0, None)
+    /// Whether hovering or focusing `node` could change what this matches.
+    pub fn reacts_to(&self, doc: &Document, node: NodeId) -> bool {
+        self.parts.iter().any(|(_, simple)| {
+            let state = State::default();
+            simple.iter().any(Simple::is_dynamic)
+                && simple.iter().filter(|s| !s.is_dynamic()).all(|s| s.matches(doc, node, &state))
+        })
+    }
+
+    pub fn is_dynamic(&self) -> bool {
+        self.parts.iter().any(|(_, s)| s.iter().any(Simple::is_dynamic))
+    }
+
+    pub fn matches(&self, doc: &Document, node: NodeId, state: &State) -> bool {
+        self.matches_from(doc, node, 0, None, state)
     }
 
     /// `limit` stops ancestor walks, used for `:has()` arguments.
-    fn matches_from(&self, doc: &Document, node: NodeId, i: usize, limit: Option<NodeId>) -> bool {
-        if !self.parts[i].1.iter().all(|s| s.matches(doc, node)) {
+    fn matches_from(&self, doc: &Document, node: NodeId, i: usize, limit: Option<NodeId>, state: &State) -> bool {
+        if !self.parts[i].1.iter().all(|s| s.matches(doc, node, state)) {
             return false;
         }
         let Some((comb, _)) = self.parts.get(i + 1) else { return true };
-        let next = |n: NodeId| self.matches_from(doc, n, i + 1, limit);
+        let next = |n: NodeId| self.matches_from(doc, n, i + 1, limit, state);
         match comb {
             Combinator::Child => doc.parent_element(node).filter(|p| Some(*p) != limit).is_some_and(next),
             Combinator::NextSibling => doc.prev_element(node).is_some_and(next),
@@ -473,18 +491,32 @@ impl Selector {
     }
 }
 
+/// Whether `inner` is `node` or lies inside it.
+fn contains(doc: &Document, node: NodeId, inner: Option<NodeId>) -> bool {
+    std::iter::successors(inner, |n| doc.parent(*n)).any(|n| n == node)
+}
+
 pub fn has_class(classes: &str, class: &str) -> bool {
     classes.split_ascii_whitespace().any(|c| c == class)
 }
 
 impl Simple {
-    fn matches(&self, doc: &Document, node: NodeId) -> bool {
+    fn is_dynamic(&self) -> bool {
+        match self {
+            Simple::Hover | Simple::Focus | Simple::FocusWithin => true,
+            Simple::Not(l) | Simple::Is(l) => l.iter().any(Selector::is_dynamic),
+            Simple::Has(l) => l.iter().any(|(_, s)| s.is_dynamic()),
+            _ => false,
+        }
+    }
+
+    fn matches(&self, doc: &Document, node: NodeId, state: &State) -> bool {
         match self {
             Simple::Tag(t) => doc.tag(node) == Some(t),
             Simple::Id(id) => doc.attr(node, "id") == Some(id),
             Simple::Class(c) => doc.attr(node, "class").is_some_and(|v| has_class(v, c)),
             Simple::Attr { name, op, value, ignore_case } => {
-                let Some(v) = doc.attr(node, name) else { return false };
+                let Some(v) = state.attr(doc, node, name) else { return false };
                 if *ignore_case {
                     op.test(&v.to_ascii_lowercase(), &value.to_ascii_lowercase())
                 } else {
@@ -500,29 +532,33 @@ impl Simple {
                 let d = index - b;
                 if *a == 0 { d == 0 } else { d % a == 0 && d / a >= 0 }
             }
-            Simple::Not(l) => !l.iter().any(|s| s.matches(doc, node)),
-            Simple::Is(l) => l.iter().any(|s| s.matches(doc, node)),
+            Simple::Not(l) => !l.iter().any(|s| s.matches(doc, node, state)),
+            Simple::Is(l) => l.iter().any(|s| s.matches(doc, node, state)),
             Simple::Has(l) => l.iter().any(|(comb, s)| match comb {
                 Combinator::Descendant => {
-                    doc.descendants(node).any(|n| doc.is_element(n) && s.matches_from(doc, n, 0, Some(node)))
+                    doc.descendants(node).any(|n| doc.is_element(n) && s.matches_from(doc, n, 0, Some(node), state))
                 }
                 Combinator::Child => {
-                    doc.children(node).any(|n| doc.is_element(n) && s.matches_from(doc, n, 0, Some(node)))
+                    doc.children(node).any(|n| doc.is_element(n) && s.matches_from(doc, n, 0, Some(node), state))
                 }
-                Combinator::NextSibling => doc.next_element(node).is_some_and(|n| s.matches(doc, n)),
-                Combinator::LaterSibling => {
-                    std::iter::successors(doc.next_element(node), |n| doc.next_element(*n)).any(|n| s.matches(doc, n))
-                }
+                Combinator::NextSibling => doc.next_element(node).is_some_and(|n| s.matches(doc, n, state)),
+                Combinator::LaterSibling => std::iter::successors(doc.next_element(node), |n| doc.next_element(*n))
+                    .any(|n| s.matches(doc, n, state)),
             }),
             Simple::Root => doc.parent(node) == Some(Document::ROOT),
             Simple::Empty => doc.children(node).all(|c| doc.text(c).is_some_and(str::is_empty)),
             Simple::Link => matches!(doc.tag(node), Some("a" | "area")) && doc.attr(node, "href").is_some(),
-            Simple::Checked => doc.attr(node, "checked").is_some() || doc.attr(node, "selected").is_some(),
+            Simple::Checked => {
+                state.attr(doc, node, "checked").is_some() || state.attr(doc, node, "selected").is_some()
+            }
             Simple::Disabled(want) => {
                 let control =
                     matches!(doc.tag(node), Some("button" | "input" | "select" | "textarea" | "option" | "fieldset"));
                 control && doc.attr(node, "disabled").is_some() == *want
             }
+            Simple::Hover => contains(doc, node, state.hover),
+            Simple::Focus => state.focus == Some(node),
+            Simple::FocusWithin => contains(doc, node, state.focus),
             Simple::Never => false,
         }
     }
