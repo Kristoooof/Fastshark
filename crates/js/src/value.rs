@@ -26,7 +26,13 @@ pub enum Value {
     Empty,
     /// What a property with functions holds: getter and setter.
     Accessor(Option<Obj>, Option<Obj>),
+    /// Where a variable lives that an inner function uses. Never visible either.
+    Cell(CellId),
 }
+
+/// A variable shared by several functions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CellId(pub u32);
 
 impl Value {
     pub fn is_undefined(&self) -> bool {
@@ -62,7 +68,7 @@ impl Value {
             Value::Num(n) => *n != 0.0 && !n.is_nan(),
             Value::Str(s) => !s.is_empty(),
             Value::BigInt(b) => !b.is_zero(),
-            Value::Sym(_) | Value::Obj(_) | Value::Accessor(..) => true,
+            Value::Sym(_) | Value::Obj(_) | Value::Accessor(..) | Value::Cell(_) => true,
         }
     }
 

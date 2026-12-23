@@ -1,0 +1,2540 @@
+//! Syntax tree to code.
+//!
+//! Whether an inner function uses a variable is known only after the whole
+//! function has been compiled. Until then every access is written as if it
+//! was private, and `finish` corrects the instructions for shared ones.
+
+use crate::SyntaxError;
+use crate::ast::*;
+use crate::code::*;
+use crate::parser::bound_names;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+type Result<X> = std::result::Result<X, SyntaxError>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindingKind {
+    Var,
+    Let,
+    Const,
+    /// The name of a function expression: assignments have no effect.
+    Own,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Binding {
+    slot: u32,
+    kind: BindingKind,
+    /// The declaration has been passed in the source.
+    ready: bool,
+}
+
+#[derive(Default)]
+struct Scope {
+    names: HashMap<Name, Binding>,
+    /// In a `switch` a declaration may be jumped over.
+    uncertain: bool,
+}
+
+/// What `break`, `continue` and `return` have to leave.
+enum Control {
+    Loop {
+        labels: Vec<Name>,
+        breaks: Vec<usize>,
+        continues: Vec<usize>,
+        is_loop: bool,
+        depth: u32,
+    },
+    Finally {
+        entries: Vec<usize>,
+        exits: Vec<Exit>,
+    },
+    Iterator {
+        is_async: bool,
+    },
+    /// A value on the stack that nobody needs any more.
+    Value,
+}
+
+#[derive(Clone)]
+enum Exit {
+    Return,
+    /// `true` for `continue`.
+    Jump(Option<Name>, bool),
+}
+
+struct CaptureInfo {
+    capture: Capture,
+    kind: BindingKind,
+    ready: bool,
+}
+
+struct Function_ {
+    code: Code,
+    scopes: Vec<Scope>,
+    control: Vec<Control>,
+    captured: Vec<bool>,
+    captures: HashMap<Name, u32>,
+    capture_info: Vec<CaptureInfo>,
+    depth: u32,
+}
+
+struct Compiler {
+    functions: Vec<Function_>,
+    source: Arc<Source>,
+    /// Where the value of the last expression statement of a script goes.
+    result: Option<u32>,
+    /// Modules keep their variables to themselves.
+    is_module: bool,
+}
+
+enum Place {
+    Local(u32, Binding),
+    Up(u32, BindingKind, bool),
+    Global,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bind {
+    Assign,
+    Declare(VarKind),
+}
+
+pub fn compile(p: &Program, source: Arc<Source>) -> Result<Arc<Code>> {
+    let mut c = Compiler { functions: Vec::new(), source, result: None, is_module: p.module };
+    let end = c.source.text.len() as u32;
+    let mut code = new_code("".into(), FunctionKind::Normal, p.strict, c.source.clone(), (0, end));
+    code.is_async = p.module;
+    c.begin(code);
+    c.emit(Op::Prologue);
+    if p.module {
+        c.f().code.module = Some(Box::default());
+    } else {
+        c.result = Some(c.slot("%result"));
+    }
+    c.program(p)?;
+    match c.result {
+        Some(r) => {
+            c.emit(Op::GetLocal(r));
+            c.emit(Op::Return);
+        }
+        None => c.emit(Op::ReturnUndefined),
+    }
+    Ok(Arc::new(c.finish()))
+}
+
+/// A single function without surroundings, as `new Function` makes.
+pub fn compile_function(f: &Function, source: Arc<Source>) -> Result<Arc<Code>> {
+    let mut c = Compiler { functions: Vec::new(), source, result: None, is_module: false };
+    let range = f.source;
+    c.begin(new_code("".into(), FunctionKind::Normal, false, c.source.clone(), range));
+    c.emit(Op::Prologue);
+    c.function(f, None)?;
+    c.emit(Op::Return);
+    Ok(Arc::new(c.finish()))
+}
+
+fn new_code(name: Name, kind: FunctionKind, strict: bool, source: Arc<Source>, range: (u32, u32)) -> Code {
+    Code {
+        name,
+        kind,
+        is_async: false,
+        is_generator: false,
+        strict,
+        ops: Vec::new(),
+        consts: Vec::new(),
+        names: Vec::new(),
+        children: Vec::new(),
+        handlers: Vec::new(),
+        exits: Vec::new(),
+        templates: Vec::new(),
+        regexes: Vec::new(),
+        locals: 0,
+        params: 0,
+        length: 0,
+        rest: None,
+        captures: Vec::new(),
+        capture_names: Vec::new(),
+        local_names: Vec::new(),
+        boxed: Vec::new(),
+        specials: Vec::new(),
+        positions: Vec::new(),
+        source,
+        range,
+        global_vars: Vec::new(),
+        global_lexicals: Vec::new(),
+        module: None,
+    }
+}
+
+/// How an instruction changes the number of values on the stack when it does
+/// not jump.
+fn effect(op: Op) -> i32 {
+    use Op::*;
+    match op {
+        Const(_)
+        | Int(_)
+        | Undefined
+        | Null
+        | True
+        | False
+        | Special(_)
+        | Dup
+        | GetLocal(_)
+        | GetLocalCheck(_)
+        | GetCell(_)
+        | GetCellCheck(_)
+        | GetUp(_)
+        | GetUpCheck(_)
+        | GetGlobal(_)
+        | GetGlobalOrUndefined(_)
+        | GetMethod(_)
+        | NewPrivate(_)
+        | NewObject
+        | Template(_)
+        | Regex(_)
+        | Closure(_)
+        | Class(..)
+        | GetIterator
+        | GetAsyncIterator
+        | IterNext(_)
+        | IterStep
+        | IterRest
+        | IterCall
+        | AsyncIterClose
+        | ForInNext(_)
+        | Yield
+        | ImportMeta => 1,
+        Dup2 => 2,
+        Pop | Nip | SetLocal(_) | SetLocalCheck(_) | SetCell(_) | SetCellCheck(_) | SetUp(_) | SetUpCheck(_)
+        | BindThisLocal(_) | BindThisCell(_) | BindThisUp(_) | SetGlobal(_) | InitGlobal(_) | SetProp(_) | GetIndex
+        | Delete | GetPrivate | HasPrivate | Append | AppendAll | DefineProp(_) | SetProto | CopyProps | Add | Sub
+        | Mul | Div | Rem | Exp | BitAnd | BitOr | BitXor | Shl | Shr | UShr | Eq | Ne | StrictEq | StrictNe | Lt
+        | Le | Gt | Ge | In | Instanceof | JumpIfFalse(_) | JumpIfTrue(_) | AndJump(_) | OrJump(_) | NullishJump(_)
+        | JumpIfDefined(_) | InitFields | Return | Throw | SetFields | NewSpread | Resume(_) => -1,
+        SetIndex | GetSuper | SetPrivate | AddPrivate | AddPrivateMethod(_) | DefineIndex | DefineMethod(..)
+        | CallSpread | SuperCallSpread | IterClose | IterCloseUnder | IterCloseQuiet | EndFinally(_) => -2,
+        SetSuper => -3,
+        NewArray(n) | Concat(n) => 1 - n as i32,
+        Call(n) | SuperCall(n) => -(n as i32) - 1,
+        New(n) => -(n as i32),
+        _ => 0,
+    }
+}
+
+fn unary(op: Unary) -> Op {
+    match op {
+        Unary::Minus => Op::Neg,
+        Unary::Plus => Op::ToNumber,
+        Unary::Not => Op::Not,
+        Unary::BitNot => Op::BitNot,
+        Unary::Typeof => Op::Typeof,
+        Unary::Void | Unary::Delete => Op::Nop,
+    }
+}
+
+fn binary(op: Binary) -> Op {
+    match op {
+        Binary::Add => Op::Add,
+        Binary::Sub => Op::Sub,
+        Binary::Mul => Op::Mul,
+        Binary::Div => Op::Div,
+        Binary::Rem => Op::Rem,
+        Binary::Exp => Op::Exp,
+        Binary::BitAnd => Op::BitAnd,
+        Binary::BitOr => Op::BitOr,
+        Binary::BitXor => Op::BitXor,
+        Binary::Shl => Op::Shl,
+        Binary::Shr => Op::Shr,
+        Binary::UShr => Op::UShr,
+        Binary::Eq => Op::Eq,
+        Binary::Ne => Op::Ne,
+        Binary::StrictEq => Op::StrictEq,
+        Binary::StrictNe => Op::StrictNe,
+        Binary::Lt => Op::Lt,
+        Binary::Le => Op::Le,
+        Binary::Gt => Op::Gt,
+        Binary::Ge => Op::Ge,
+        Binary::In => Op::In,
+        Binary::Instanceof => Op::Instanceof,
+    }
+}
+
+fn special_name(s: Special) -> &'static str {
+    match s {
+        Special::This => "%this",
+        Special::Function => "%function",
+        Special::NewTarget => "%target",
+        Special::Home => "%home",
+        Special::Arguments => "arguments",
+    }
+}
+
+/// Names that `var` declares in these statements, however deep.
+fn var_names(body: &[Stmt], out: &mut Vec<Name>) {
+    for s in body {
+        var_names_of(s, out);
+    }
+}
+
+fn var_names_of(s: &Stmt, out: &mut Vec<Name>) {
+    match &s.kind {
+        StmtKind::Var(VarKind::Var, d) => d.iter().for_each(|(p, _)| bound_names(p, out)),
+        StmtKind::If(_, a, b) => {
+            var_names_of(a, out);
+            b.iter().for_each(|b| var_names_of(b, out));
+        }
+        StmtKind::For { init, body, .. } => {
+            init.iter().for_each(|i| var_names_of(i, out));
+            var_names_of(body, out);
+        }
+        StmtKind::ForEach { head, body, .. } => {
+            if let ForHead::Declare(VarKind::Var, p) = head {
+                bound_names(p, out);
+            }
+            var_names_of(body, out);
+        }
+        StmtKind::While(_, b) | StmtKind::DoWhile(b, _) | StmtKind::Labeled(_, b) => var_names_of(b, out),
+        StmtKind::Block(b) => var_names(b, out),
+        StmtKind::Switch(_, cases) => cases.iter().for_each(|c| var_names(&c.1, out)),
+        StmtKind::Try(t) => {
+            var_names(&t.block, out);
+            t.handler.iter().for_each(|h| var_names(&h.1, out));
+            t.finalizer.iter().for_each(|f| var_names(f, out));
+        }
+        StmtKind::ExportDeclaration(d) => var_names_of(d, out),
+        _ => {}
+    }
+}
+
+/// Functions declared inside of blocks, which old scripts expect to see in
+/// the whole function.
+fn block_functions(body: &[Stmt], top: bool, out: &mut Vec<Name>) {
+    for s in body {
+        match &s.kind {
+            StmtKind::Function(f) if !top && !f.is_async && !f.is_generator => out.extend(f.name.clone()),
+            StmtKind::Block(b) => block_functions(b, false, out),
+            StmtKind::If(_, a, b) => {
+                block_functions(std::slice::from_ref(a), false, out);
+                b.iter().for_each(|b| block_functions(std::slice::from_ref(b), false, out));
+            }
+            StmtKind::For { body, .. }
+            | StmtKind::ForEach { body, .. }
+            | StmtKind::While(_, body)
+            | StmtKind::DoWhile(body, _)
+            | StmtKind::Labeled(_, body) => block_functions(std::slice::from_ref(body), false, out),
+            StmtKind::Switch(_, cases) => cases.iter().for_each(|c| block_functions(&c.1, false, out)),
+            StmtKind::Try(t) => {
+                block_functions(&t.block, false, out);
+                t.handler.iter().for_each(|h| block_functions(&h.1, false, out));
+                t.finalizer.iter().for_each(|f| block_functions(f, false, out));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The declaration behind `export`.
+fn declaration(s: &Stmt) -> &Stmt {
+    if let StmtKind::ExportDeclaration(d) = &s.kind { d } else { s }
+}
+
+impl Compiler {
+    // ---- Functions being compiled ----
+
+    fn f(&mut self) -> &mut Function_ {
+        self.functions.last_mut().expect("inside a function")
+    }
+
+    fn begin(&mut self, code: Code) {
+        self.functions.push(Function_ {
+            code,
+            // The first one is for `this`, `arguments` and the own name.
+            scopes: vec![Scope::default(), Scope::default()],
+            control: Vec::new(),
+            captured: Vec::new(),
+            captures: HashMap::new(),
+            capture_info: Vec::new(),
+            depth: 0,
+        });
+    }
+
+    fn finish(&mut self) -> Code {
+        let Function_ { mut code, captured, capture_info, .. } = self.functions.pop().expect("inside a function");
+        code.locals = captured.len() as u32;
+        code.captures = capture_info.iter().map(|c| c.capture).collect();
+        let shared = |s: u32| captured[s as usize];
+        let mut declared = vec![false; captured.len()];
+        for op in &mut code.ops {
+            *op = match *op {
+                Op::GetLocal(s) if shared(s) => Op::GetCell(s),
+                Op::SetLocal(s) if shared(s) => Op::SetCell(s),
+                Op::GetLocalCheck(s) if shared(s) => Op::GetCellCheck(s),
+                Op::SetLocalCheck(s) if shared(s) => Op::SetCellCheck(s),
+                Op::BindThisLocal(s) if shared(s) => Op::BindThisCell(s),
+                Op::Declare(s) if shared(s) => {
+                    declared[s as usize] = true;
+                    Op::DeclareCell(s)
+                }
+                Op::CopyCell(s) if !shared(s) => Op::Nop,
+                op => op,
+            };
+        }
+        // Variables without a declaration instruction exist from the start.
+        code.boxed = (0..captured.len() as u32).filter(|s| shared(*s) && !declared[*s as usize]).collect();
+        code
+    }
+
+    fn slot(&mut self, name: &str) -> u32 {
+        let f = self.f();
+        f.captured.push(false);
+        f.code.local_names.push(name.into());
+        f.captured.len() as u32 - 1
+    }
+
+    // ---- Instructions ----
+
+    fn emit(&mut self, op: Op) {
+        let f = self.f();
+        f.code.ops.push(op);
+        f.depth = f.depth.saturating_add_signed(effect(op));
+    }
+
+    fn here(&mut self) -> usize {
+        self.f().code.ops.len()
+    }
+
+    fn depth(&mut self) -> u32 {
+        self.f().depth
+    }
+
+    fn set_depth(&mut self, d: u32) {
+        self.f().depth = d;
+    }
+
+    /// Emits a jump whose target is filled in by `land`.
+    fn jump(&mut self, op: Op) -> usize {
+        self.emit(op);
+        self.here() - 1
+    }
+
+    fn land(&mut self, at: usize) {
+        let here = self.here();
+        self.set_target(at, here);
+    }
+
+    fn set_target(&mut self, at: usize, target: usize) {
+        let t = target as u32;
+        let op = &mut self.f().code.ops[at];
+        *op = match *op {
+            Op::Jump(_) => Op::Jump(t),
+            Op::JumpIfFalse(_) => Op::JumpIfFalse(t),
+            Op::JumpIfTrue(_) => Op::JumpIfTrue(t),
+            Op::AndJump(_) => Op::AndJump(t),
+            Op::OrJump(_) => Op::OrJump(t),
+            Op::NullishJump(_) => Op::NullishJump(t),
+            Op::JumpIfNullish(_) => Op::JumpIfNullish(t),
+            Op::JumpIfNoFunction(_) => Op::JumpIfNoFunction(t),
+            Op::JumpIfDefined(_) => Op::JumpIfDefined(t),
+            Op::IterNext(_) => Op::IterNext(t),
+            Op::IterResult(_) => Op::IterResult(t),
+            Op::ForInNext(_) => Op::ForInNext(t),
+            Op::Resume(_) => Op::Resume(t),
+            Op::DelegateResult(_) => Op::DelegateResult(t),
+            op => op,
+        };
+    }
+
+    fn at(&mut self, pos: u32) {
+        let here = self.here() as u32;
+        let p = &mut self.f().code.positions;
+        match p.last_mut() {
+            Some(l) if l.0 == here => l.1 = pos,
+            Some(l) if l.1 == pos => {}
+            _ => p.push((here, pos)),
+        }
+    }
+
+    fn name(&mut self, n: &Name) -> u32 {
+        let names = &mut self.f().code.names;
+        names.push(n.clone());
+        names.len() as u32 - 1
+    }
+
+    fn constant(&mut self, c: Const) {
+        if let Const::Num(n) = c
+            && n == f64::from(n as i32)
+            && (n != 0.0 || n.is_sign_positive())
+        {
+            return self.emit(Op::Int(n as i32));
+        }
+        let consts = &mut self.f().code.consts;
+        // Looking further back would take too long in large tables of data.
+        let from = consts.len().saturating_sub(64);
+        let i = match consts[from..].iter().position(|x| *x == c) {
+            Some(i) => from + i,
+            None => {
+                consts.push(c);
+                consts.len() - 1
+            }
+        };
+        self.emit(Op::Const(i as u32));
+    }
+
+    fn string(&mut self, s: &Name) {
+        self.constant(Const::Str(s.clone()));
+    }
+
+    fn units(&mut self, u: &Units) {
+        match String::from_utf16(u) {
+            Ok(s) => self.constant(Const::Str(s.into())),
+            Err(_) => self.constant(Const::Units(u.clone())),
+        }
+    }
+
+    fn fail<X>(&self, pos: u32, message: impl Into<String>) -> Result<X> {
+        Err(SyntaxError { message: message.into(), pos })
+    }
+
+    // ---- Variables ----
+
+    fn declare(&mut self, name: &Name, kind: BindingKind, pos: u32) -> Result<u32> {
+        let scope = self.f().scopes.last().expect("a scope");
+        if let Some(b) = scope.names.get(name) {
+            if b.kind == BindingKind::Var && kind == BindingKind::Var {
+                return Ok(b.slot);
+            }
+            return self.fail(pos, format!("'{name}' has already been declared"));
+        }
+        let slot = self.slot(name);
+        let ready = matches!(kind, BindingKind::Var | BindingKind::Own);
+        self.f().scopes.last_mut().expect("a scope").names.insert(name.clone(), Binding { slot, kind, ready });
+        Ok(slot)
+    }
+
+    fn make_ready(&mut self, name: &Name) {
+        if let Some(s) = self.f().scopes.iter_mut().rev().find(|s| s.names.contains_key(name))
+            && !s.uncertain
+            && let Some(b) = s.names.get_mut(name)
+        {
+            b.ready = true;
+        }
+    }
+
+    /// Finds a variable from function number `f`, which is asked on behalf of
+    /// an inner one if `inner` is set.
+    fn find(&mut self, f: usize, name: &Name, inner: bool) -> Place {
+        let function = &mut self.functions[f];
+        if let Some(b) = function.scopes.iter().rev().find_map(|s| s.names.get(name)).copied() {
+            if inner {
+                function.captured[b.slot as usize] = true;
+            }
+            return Place::Local(b.slot, b);
+        }
+        if let Some(i) = function.captures.get(name) {
+            let c = &function.capture_info[*i as usize];
+            return Place::Up(*i, c.kind, c.ready);
+        }
+        // Every ordinary function has its own `this` and `arguments`.
+        if !function.code.is_arrow() {
+            let all = [Special::This, Special::Function, Special::NewTarget, Special::Home, Special::Arguments];
+            let special = all.into_iter().find(|s| special_name(*s) == &**name);
+            if let Some(s) = special.filter(|s| f > 0 || *s != Special::Arguments) {
+                let slot = function.captured.len() as u32;
+                function.captured.push(inner);
+                function.code.local_names.push(name.clone());
+                function.code.specials.push((s, slot));
+                let b = Binding { slot, kind: BindingKind::Var, ready: true };
+                function.scopes[0].names.insert(name.clone(), b);
+                return Place::Local(slot, b);
+            }
+        }
+        if f == 0 {
+            return Place::Global;
+        }
+        let (capture, kind, ready) = match self.find(f - 1, name, true) {
+            Place::Global => return Place::Global,
+            Place::Local(s, b) => (Capture::Local(s), b.kind, b.ready),
+            Place::Up(i, kind, ready) => (Capture::Up(i), kind, ready),
+        };
+        let function = &mut self.functions[f];
+        let i = function.capture_info.len() as u32;
+        function.capture_info.push(CaptureInfo { capture, kind, ready });
+        function.code.capture_names.push(name.clone());
+        function.captures.insert(name.clone(), i);
+        Place::Up(i, kind, ready)
+    }
+
+    fn lookup(&mut self, name: &Name) -> Place {
+        self.find(self.functions.len() - 1, name, false)
+    }
+
+    fn get_variable(&mut self, name: &Name, pos: u32) {
+        match self.lookup(name) {
+            Place::Local(s, b) if b.ready => self.emit(Op::GetLocal(s)),
+            Place::Local(s, _) => {
+                self.at(pos);
+                self.emit(Op::GetLocalCheck(s));
+            }
+            Place::Up(i, _, true) => self.emit(Op::GetUp(i)),
+            Place::Up(i, ..) => {
+                self.at(pos);
+                self.emit(Op::GetUpCheck(i));
+            }
+            Place::Global if &**name == "undefined" => self.emit(Op::Undefined),
+            Place::Global => {
+                self.at(pos);
+                let n = self.name(name);
+                self.emit(Op::GetGlobal(n));
+            }
+        }
+    }
+
+    /// Takes the value from the stack.
+    fn set_variable(&mut self, name: &Name, pos: u32) {
+        let place = self.lookup(name);
+        let kind = match &place {
+            Place::Local(_, b) => b.kind,
+            Place::Up(_, k, _) => *k,
+            Place::Global => BindingKind::Var,
+        };
+        if kind == BindingKind::Const || kind == BindingKind::Own && self.f().code.strict {
+            self.at(pos);
+            let n = self.name(name);
+            self.emit(Op::ThrowConst(n));
+        }
+        match place {
+            _ if kind == BindingKind::Own => self.emit(Op::Pop),
+            Place::Local(s, b) if b.ready => self.emit(Op::SetLocal(s)),
+            Place::Local(s, _) => {
+                self.at(pos);
+                self.emit(Op::SetLocalCheck(s));
+            }
+            Place::Up(i, _, true) => self.emit(Op::SetUp(i)),
+            Place::Up(i, ..) => {
+                self.at(pos);
+                self.emit(Op::SetUpCheck(i));
+            }
+            Place::Global => {
+                self.at(pos);
+                let n = self.name(name);
+                self.emit(Op::SetGlobal(n));
+            }
+        }
+    }
+
+    /// Gives a declared variable its first value.
+    fn init_variable(&mut self, name: &Name, kind: VarKind, pos: u32) {
+        if kind == VarKind::Var {
+            return self.set_variable(name, pos);
+        }
+        match self.lookup(name) {
+            Place::Local(s, _) => {
+                self.emit(Op::SetLocal(s));
+                self.make_ready(name);
+            }
+            _ => {
+                let n = self.name(name);
+                self.emit(Op::InitGlobal(n));
+            }
+        }
+    }
+
+    /// Loads `this`, the running function and the like.
+    fn special(&mut self, s: Special) {
+        let f = self.f();
+        let own = !f.code.is_arrow();
+        let is_derived = f.code.kind == FunctionKind::DerivedConstructor;
+        if own && s != Special::Arguments && !(s == Special::This && is_derived) {
+            return self.emit(Op::Special(s));
+        }
+        self.get_variable(&special_name(s).into(), 0);
+    }
+
+    // ---- Scopes ----
+
+    /// Declares `let`, `const`, classes and functions of a block, and defines
+    /// the functions.
+    fn enter(&mut self, body: &[Stmt], uncertain: bool) -> Result<()> {
+        self.f().scopes.push(Scope { uncertain, ..Default::default() });
+        self.declare_lexical(body)?;
+        self.hoist_functions(body, true)
+    }
+
+    fn leave(&mut self) {
+        self.f().scopes.pop();
+    }
+
+    fn declare_lexical(&mut self, body: &[Stmt]) -> Result<()> {
+        for s in body {
+            let s = declaration(s);
+            let (kind, names) = match &s.kind {
+                StmtKind::Var(k @ (VarKind::Let | VarKind::Const), d) => {
+                    let mut names = Vec::new();
+                    d.iter().for_each(|(p, _)| bound_names(p, &mut names));
+                    (if *k == VarKind::Let { BindingKind::Let } else { BindingKind::Const }, names)
+                }
+                StmtKind::Class(c) => (BindingKind::Let, c.name.iter().cloned().collect()),
+                _ => continue,
+            };
+            for n in names {
+                let slot = self.declare(&n, kind, s.pos)?;
+                self.start_lexical(slot);
+            }
+        }
+        Ok(())
+    }
+
+    /// The variable exists, without a value. Those of modules are there
+    /// before the module runs, because others may already refer to them.
+    fn start_lexical(&mut self, slot: u32) {
+        if self.is_module && self.functions.len() == 1 && self.f().scopes.len() == 2 {
+            self.info().lexicals.push(slot);
+        } else {
+            self.emit(Op::Declare(slot));
+        }
+    }
+
+    fn hoist_functions(&mut self, body: &[Stmt], in_block: bool) -> Result<()> {
+        let functions = || {
+            body.iter().filter_map(|s| match &declaration(s).kind {
+                StmtKind::Function(f) | StmtKind::ExportDefault(Expr::Function(f)) if f.name.is_some() => {
+                    Some((s.pos, f))
+                }
+                _ => None,
+            })
+        };
+        if in_block {
+            for (pos, f) in functions() {
+                let Some(name) = &f.name else { continue };
+                let known = self.f().scopes.last().is_some_and(|s| s.names.contains_key(name));
+                if !known || self.f().code.strict {
+                    let slot = self.declare(name, BindingKind::Let, pos)?;
+                    self.emit(Op::Declare(slot));
+                    self.make_ready(name);
+                }
+            }
+        }
+        for (pos, f) in functions() {
+            let Some(name) = &f.name else { continue };
+            self.function(f, None)?;
+            match self.lookup(name) {
+                Place::Local(s, _) => self.emit(Op::SetLocal(s)),
+                _ => self.set_variable(name, pos),
+            }
+        }
+        Ok(())
+    }
+
+    fn program(&mut self, p: &Program) -> Result<()> {
+        let mut vars = Vec::new();
+        var_names(&p.body, &mut vars);
+        if !p.strict {
+            block_functions(&p.body, true, &mut vars);
+        }
+        for s in &p.body {
+            if let StmtKind::Function(f) | StmtKind::ExportDefault(Expr::Function(f)) = &declaration(s).kind {
+                vars.extend(f.name.clone());
+            }
+        }
+        if p.module {
+            self.module_names(&p.body)?;
+            for v in &vars {
+                self.declare(v, BindingKind::Var, 0)?;
+            }
+            self.declare_lexical(&p.body)?;
+            // Everything exported can be reached from other modules.
+            self.module_exports(&p.body)?;
+        } else {
+            let mut seen = std::collections::HashSet::new();
+            vars.retain(|v| seen.insert(v.clone()));
+            for s in &p.body {
+                let (kind, names) = match &s.kind {
+                    StmtKind::Var(k @ (VarKind::Let | VarKind::Const), d) => {
+                        let mut names = Vec::new();
+                        d.iter().for_each(|(p, _)| bound_names(p, &mut names));
+                        (*k, names)
+                    }
+                    StmtKind::Class(c) => (VarKind::Let, c.name.iter().cloned().collect()),
+                    _ => continue,
+                };
+                for n in names {
+                    if !seen.insert(n.clone()) {
+                        return self.fail(s.pos, format!("'{n}' has already been declared"));
+                    }
+                    self.f().code.global_lexicals.push((n, kind == VarKind::Const));
+                }
+            }
+            self.f().code.global_vars = vars;
+        }
+        self.hoist_functions(&p.body, false)?;
+        self.statements(&p.body)
+    }
+
+    fn statements(&mut self, body: &[Stmt]) -> Result<()> {
+        body.iter().try_for_each(|s| self.statement(s, &mut Vec::new()))
+    }
+
+    fn block(&mut self, body: &[Stmt]) -> Result<()> {
+        self.enter(body, false)?;
+        self.statements(body)?;
+        self.leave();
+        Ok(())
+    }
+
+    // ---- Modules ----
+
+    fn info(&mut self) -> &mut ModuleInfo {
+        self.functions[0].code.module.get_or_insert_default()
+    }
+
+    fn request(&mut self, source: &Name) {
+        let r = &mut self.info().requests;
+        if !r.contains(source) {
+            r.push(source.clone());
+        }
+    }
+
+    fn module_names(&mut self, body: &[Stmt]) -> Result<()> {
+        for s in body {
+            match &s.kind {
+                StmtKind::Import(names, source) => {
+                    self.request(source);
+                    for (imported, local) in names {
+                        let slot = self.declare(local, BindingKind::Const, s.pos)?;
+                        // The variable of the other module takes its place.
+                        self.f().captured[slot as usize] = true;
+                        self.info().imports.push((source.clone(), imported.clone(), slot));
+                    }
+                }
+                StmtKind::ExportNames(names, Some(source)) => {
+                    self.request(source);
+                    for (local, exported) in names {
+                        self.info().indirect.push((exported.clone(), source.clone(), Some(local.clone())));
+                    }
+                }
+                StmtKind::ExportAll(name, source) => {
+                    self.request(source);
+                    match name {
+                        Some(n) => self.info().indirect.push((n.clone(), source.clone(), None)),
+                        None => self.info().stars.push(source.clone()),
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn export(&mut self, exported: Name, slot: u32, pos: u32) -> Result<()> {
+        if self.info().exports.iter().any(|e| e.0 == exported) {
+            return self.fail(pos, format!("'{exported}' is exported twice"));
+        }
+        self.f().captured[slot as usize] = true;
+        self.info().exports.push((exported, slot));
+        Ok(())
+    }
+
+    fn module_exports(&mut self, body: &[Stmt]) -> Result<()> {
+        for s in body {
+            let mut names = Vec::new();
+            match &s.kind {
+                StmtKind::ExportNames(list, None) => names.extend(list.iter().cloned()),
+                StmtKind::ExportDeclaration(d) => match &d.kind {
+                    StmtKind::Var(_, d) => {
+                        let mut bound = Vec::new();
+                        d.iter().for_each(|(p, _)| bound_names(p, &mut bound));
+                        names.extend(bound.into_iter().map(|n| (n.clone(), n)));
+                    }
+                    StmtKind::Function(f) => names.extend(f.name.iter().map(|n| (n.clone(), n.clone()))),
+                    StmtKind::Class(c) => names.extend(c.name.iter().map(|n| (n.clone(), n.clone()))),
+                    StmtKind::ExportDefault(Expr::Function(f)) => {
+                        names.extend(f.name.iter().map(|n| (n.clone(), "default".into())));
+                    }
+                    _ => {}
+                },
+                StmtKind::ExportDefault(_) => {
+                    let name: Name = "%default".into();
+                    let slot = self.declare(&name, BindingKind::Let, s.pos)?;
+                    self.start_lexical(slot);
+                    names.push((name, "default".into()));
+                }
+                _ => {}
+            }
+            for (local, exported) in names {
+                match self.lookup(&local) {
+                    Place::Local(slot, _) => self.export(exported, slot, s.pos)?,
+                    _ => return self.fail(s.pos, format!("'{local}' is not defined")),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ---- Statements ----
+
+    fn statement(&mut self, s: &Stmt, labels: &mut Vec<Name>) -> Result<()> {
+        match &s.kind {
+            StmtKind::Empty | StmtKind::Import(..) | StmtKind::ExportNames(..) | StmtKind::ExportAll(..) => {}
+            StmtKind::Expr(e) => match (self.result, self.functions.len()) {
+                (Some(r), 1) => {
+                    self.expr(e)?;
+                    self.emit(Op::SetLocal(r));
+                }
+                _ => self.effect_only(e)?,
+            },
+            StmtKind::Var(kind, d) => {
+                for (target, value) in d {
+                    match (value, target) {
+                        (Some(v), Pattern::Name(n, _)) => self.named(v, n)?,
+                        (Some(v), _) => self.expr(v)?,
+                        (None, _) if *kind == VarKind::Var => continue,
+                        (None, _) => self.emit(Op::Undefined),
+                    }
+                    self.bind(target, Bind::Declare(*kind))?;
+                }
+            }
+            StmtKind::Function(f) => {
+                // Already defined at the start of its block. Old scripts see
+                // it in the whole function from here on.
+                let strict = self.f().code.strict;
+                if let Some(n) = &f.name
+                    && !strict
+                    && self.f().scopes.len() > 2
+                    && let Place::Local(slot, b) = self.lookup(n)
+                    && b.kind == BindingKind::Let
+                {
+                    let outer = self.f().scopes.iter().find_map(|s| s.names.get(n)).copied();
+                    let is_global = self.functions.len() == 1 && !self.is_module;
+                    if let Some(o) = outer.filter(|o| o.slot != slot && o.kind == BindingKind::Var) {
+                        self.emit(Op::GetLocal(slot));
+                        self.emit(Op::SetLocal(o.slot));
+                    } else if is_global {
+                        self.emit(Op::GetLocal(slot));
+                        let n = self.name(n);
+                        self.emit(Op::SetGlobal(n));
+                    }
+                }
+            }
+            StmtKind::Class(c) => {
+                self.class(c, None)?;
+                if let Some(n) = &c.name {
+                    self.init_variable(n, VarKind::Let, s.pos);
+                }
+            }
+            StmtKind::Return(v) => {
+                match v {
+                    Some(v) => {
+                        self.expr(v)?;
+                        let c = &self.f().code;
+                        if c.is_async && c.is_generator {
+                            self.emit(Op::Await);
+                        }
+                    }
+                    None => self.emit(Op::Undefined),
+                }
+                self.at(s.pos);
+                self.exit(Exit::Return, s.pos)?;
+            }
+            StmtKind::If(test, yes, no) => {
+                let skip = self.condition(test)?;
+                self.statement(yes, &mut Vec::new())?;
+                match no {
+                    Some(no) => {
+                        let end = self.jump(Op::Jump(0));
+                        skip.iter().for_each(|j| self.land(*j));
+                        self.statement(no, &mut Vec::new())?;
+                        self.land(end);
+                    }
+                    None => skip.iter().for_each(|j| self.land(*j)),
+                }
+            }
+            StmtKind::For { init, test, update, body } => self.for_loop(init, test, update, body, labels)?,
+            StmtKind::ForEach { kind, head, object, body } => {
+                self.for_each(*kind, head, object, body, labels, s.pos)?;
+            }
+            StmtKind::While(test, body) => {
+                let start = self.here();
+                let skip = self.condition(test)?;
+                self.begin_loop(labels, true);
+                self.statement(body, &mut Vec::new())?;
+                self.end_loop(start);
+                self.emit(Op::Loop(start as u32));
+                skip.iter().for_each(|j| self.land(*j));
+                self.end_breaks();
+            }
+            StmtKind::DoWhile(body, test) => {
+                let start = self.here();
+                self.begin_loop(labels, true);
+                self.statement(body, &mut Vec::new())?;
+                let here = self.here();
+                self.end_loop(here);
+                let skip = self.condition(test)?;
+                self.emit(Op::Loop(start as u32));
+                skip.iter().for_each(|j| self.land(*j));
+                self.end_breaks();
+            }
+            StmtKind::Break(l) => self.exit(Exit::Jump(l.clone(), false), s.pos)?,
+            StmtKind::Continue(l) => self.exit(Exit::Jump(l.clone(), true), s.pos)?,
+            StmtKind::Throw(e) => {
+                self.expr(e)?;
+                self.at(s.pos);
+                self.emit(Op::Throw);
+            }
+            StmtKind::Try(t) => self.try_statement(t)?,
+            StmtKind::Switch(value, cases) => self.switch(value, cases, labels)?,
+            StmtKind::Labeled(name, body) => {
+                labels.push(name.clone());
+                let is_loop = matches!(
+                    body.kind,
+                    StmtKind::For { .. }
+                        | StmtKind::ForEach { .. }
+                        | StmtKind::While(..)
+                        | StmtKind::DoWhile(..)
+                        | StmtKind::Labeled(..)
+                );
+                if is_loop {
+                    return self.statement(body, labels);
+                }
+                self.begin_loop(labels, false);
+                self.statement(body, &mut Vec::new())?;
+                self.end_breaks();
+            }
+            StmtKind::Block(b) => self.block(b)?,
+            StmtKind::ExportDeclaration(d) => {
+                if !matches!(d.kind, StmtKind::ExportDefault(_)) {
+                    self.statement(d, labels)?;
+                }
+            }
+            StmtKind::ExportDefault(e) => {
+                let name: Name = "default".into();
+                self.named(e, &name)?;
+                if let Expr::Class(c) = e
+                    && let Some(n) = &c.name
+                    && let Place::Local(..) = self.lookup(n)
+                {
+                    self.emit(Op::Dup);
+                    self.init_variable(n, VarKind::Let, s.pos);
+                }
+                self.init_variable(&"%default".into(), VarKind::Let, s.pos);
+            }
+        }
+        Ok(())
+    }
+
+    /// Jumps to the returned places if `test` is not true.
+    fn condition(&mut self, test: &Expr) -> Result<Vec<usize>> {
+        match test {
+            Expr::Logical(Logical::And, a, b) => {
+                let mut out = self.condition(a)?;
+                out.extend(self.condition(b)?);
+                Ok(out)
+            }
+            Expr::Unary(Unary::Not, e) if !matches!(**e, Expr::Logical(..)) => {
+                self.expr(e)?;
+                Ok(vec![self.jump(Op::JumpIfTrue(0))])
+            }
+            Expr::Logical(Logical::Or, a, b) => {
+                let no = self.condition(a)?;
+                let yes = self.jump(Op::Jump(0));
+                no.iter().for_each(|j| self.land(*j));
+                let out = self.condition(b)?;
+                self.land(yes);
+                Ok(out)
+            }
+            e => {
+                self.expr(e)?;
+                Ok(vec![self.jump(Op::JumpIfFalse(0))])
+            }
+        }
+    }
+
+    fn begin_loop(&mut self, labels: &mut Vec<Name>, is_loop: bool) {
+        let depth = self.depth();
+        let labels = std::mem::take(labels);
+        self.f().control.push(Control::Loop { labels, breaks: Vec::new(), continues: Vec::new(), is_loop, depth });
+    }
+
+    /// `continue` goes to `target`.
+    fn end_loop(&mut self, target: usize) {
+        if let Some(Control::Loop { continues, .. }) = self.f().control.last_mut() {
+            for c in std::mem::take(continues) {
+                self.set_target(c, target);
+            }
+        }
+    }
+
+    /// `break` goes here.
+    fn end_breaks(&mut self) {
+        if let Some(Control::Loop { breaks, depth, .. }) = self.f().control.pop() {
+            breaks.into_iter().for_each(|b| self.land(b));
+            self.set_depth(depth);
+        }
+    }
+
+    fn for_loop(
+        &mut self,
+        init: &Option<Box<Stmt>>,
+        test: &Option<Expr>,
+        update: &Option<Expr>,
+        body: &Stmt,
+        labels: &mut Vec<Name>,
+    ) -> Result<()> {
+        let head = init.as_deref();
+        self.enter(head.map_or(&[], std::slice::from_ref), false)?;
+        let own: Vec<u32> =
+            self.f().scopes.last().map(|s| s.names.values().map(|b| b.slot).collect()).unwrap_or_default();
+        if let Some(i) = head {
+            match &i.kind {
+                StmtKind::Expr(e) => self.effect_only(e)?,
+                _ => self.statement(i, &mut Vec::new())?,
+            }
+        }
+        let start = self.here();
+        let skip = match test {
+            Some(t) => self.condition(t)?,
+            None => Vec::new(),
+        };
+        self.begin_loop(labels, true);
+        self.statement(body, &mut Vec::new())?;
+        let here = self.here();
+        self.end_loop(here);
+        own.iter().for_each(|s| self.emit(Op::CopyCell(*s)));
+        if let Some(u) = update {
+            self.effect_only(u)?;
+        }
+        self.emit(Op::Loop(start as u32));
+        skip.iter().for_each(|j| self.land(*j));
+        self.end_breaks();
+        self.leave();
+        Ok(())
+    }
+
+    fn for_each(
+        &mut self,
+        kind: Each,
+        head: &ForHead,
+        object: &Expr,
+        body: &Stmt,
+        labels: &mut Vec<Name>,
+        pos: u32,
+    ) -> Result<()> {
+        // The names already exist, without values, while `object` is computed.
+        let mut names = Vec::new();
+        let mut declared = None;
+        if let ForHead::Declare(k @ (VarKind::Let | VarKind::Const), p) = head {
+            bound_names(p, &mut names);
+            declared = Some(if *k == VarKind::Let { BindingKind::Let } else { BindingKind::Const });
+        }
+        self.f().scopes.push(Scope::default());
+        let mut slots = Vec::new();
+        if let Some(k) = declared {
+            for n in &names {
+                let s = self.declare(n, k, pos)?;
+                self.emit(Op::Declare(s));
+                slots.push(s);
+            }
+        }
+        let base = self.depth();
+        self.expr(object)?;
+        self.at(pos);
+        let is_async = kind == Each::AwaitOf;
+        // `break` leaves the iterator to `exit`, so the outer end counts.
+        self.set_depth(base);
+        self.begin_loop(labels, true);
+        self.set_depth(base + 1);
+        self.emit(match kind {
+            Each::In => Op::ForInStart,
+            Each::Of => Op::GetIterator,
+            Each::AwaitOf => Op::GetAsyncIterator,
+        });
+        let depth = self.depth();
+        self.f().control.push(if kind == Each::In { Control::Value } else { Control::Iterator { is_async } });
+        // `continue` keeps the iterator.
+        let mut inner = Vec::new();
+        if let Some(Control::Loop { labels, .. }) = self.control_from_top(1) {
+            inner = labels.clone();
+        }
+        self.begin_loop(&mut inner, true);
+        let start = self.here();
+        self.at(pos);
+        let done = match kind {
+            Each::In => self.jump(Op::ForInNext(0)),
+            Each::Of => self.jump(Op::IterNext(0)),
+            Each::AwaitOf => {
+                self.emit(Op::IterCall);
+                self.emit(Op::Await);
+                self.jump(Op::IterResult(0))
+            }
+        };
+        let body_start = self.here();
+        slots.iter().for_each(|s| self.emit(Op::Declare(*s)));
+        match head {
+            ForHead::Declare(k, p) => self.bind(p, Bind::Declare(*k))?,
+            ForHead::Assign(p) => self.bind(p, Bind::Assign)?,
+        }
+        self.statement(body, &mut Vec::new())?;
+        let body_end = self.here();
+        self.end_loop(start);
+        self.emit(Op::Loop(start as u32));
+        // A `break` of the inner loop closes the iterator first.
+        self.move_breaks_out();
+        if kind != Each::In {
+            // Errors in the body close the iterator as well.
+            self.set_depth(depth + 1);
+            let target = self.here() as u32;
+            if is_async {
+                // iterator next error
+                self.emit(Op::Rot3);
+                self.emit(Op::AsyncIterClose);
+                self.emit(Op::Pop);
+                self.emit(Op::Pop);
+                self.emit(Op::Pop);
+            } else {
+                self.emit(Op::IterCloseQuiet);
+            }
+            self.emit(Op::Throw);
+            let handler = Handler { start: body_start as u32, end: body_end as u32, target, depth };
+            self.f().code.handlers.push(handler);
+        }
+        self.f().control.pop();
+        self.land(done);
+        self.set_depth(depth);
+        self.emit(Op::Pop);
+        if kind != Each::In {
+            self.emit(Op::Pop);
+        }
+        self.end_breaks();
+        self.leave();
+        Ok(())
+    }
+
+    fn control_from_top(&mut self, i: usize) -> Option<&mut Control> {
+        self.f().control.iter_mut().rev().nth(i)
+    }
+
+    /// Ends the inner of the two loops that `for_each` uses. Nothing breaks
+    /// out of it, because `exit` always takes the outer one.
+    fn move_breaks_out(&mut self) {
+        self.f().control.pop();
+    }
+
+    fn switch(&mut self, value: &Expr, cases: &[(Option<Expr>, Vec<Stmt>)], labels: &mut Vec<Name>) -> Result<()> {
+        self.begin_loop(labels, false);
+        if let Some(Control::Loop { labels, .. }) = self.f().control.last_mut() {
+            // `break` without a name means this one.
+            labels.push("%switch".into());
+        }
+        self.expr(value)?;
+        self.f().control.push(Control::Value);
+        let all: Vec<Stmt> = cases.iter().flat_map(|c| c.1.iter()).filter(|s| is_declaration(s)).cloned().collect();
+        self.enter(&all, true)?;
+        let mut starts = Vec::new();
+        for (test, _) in cases {
+            if let Some(t) = test {
+                self.emit(Op::Dup);
+                self.expr(t)?;
+                self.emit(Op::StrictEq);
+                starts.push(self.jump(Op::JumpIfTrue(0)));
+            } else {
+                starts.push(usize::MAX);
+            }
+        }
+        let otherwise = self.jump(Op::Jump(0));
+        let mut has_default = false;
+        for ((test, body), start) in cases.iter().zip(starts) {
+            if test.is_none() {
+                self.land(otherwise);
+                has_default = true;
+            } else {
+                self.land(start);
+            }
+            self.statements(body)?;
+        }
+        if !has_default {
+            self.land(otherwise);
+        }
+        self.leave();
+        self.f().control.pop();
+        self.emit(Op::Pop);
+        self.end_breaks();
+        Ok(())
+    }
+
+    fn try_statement(&mut self, t: &Try) -> Result<()> {
+        let depth = self.depth();
+        if t.finalizer.is_some() {
+            self.f().control.push(Control::Finally { entries: Vec::new(), exits: Vec::new() });
+        }
+        let start = self.here();
+        self.block(&t.block)?;
+        let end = self.here();
+        let mut skip = None;
+        if let Some((param, body)) = &t.handler {
+            skip = Some(self.jump(Op::Jump(0)));
+            self.set_depth(depth + 1);
+            self.add_handler(start, end, depth);
+            self.f().scopes.push(Scope::default());
+            match param {
+                Some(p) => {
+                    let mut names = Vec::new();
+                    bound_names(p, &mut names);
+                    for n in &names {
+                        let s = self.declare(n, BindingKind::Let, 0)?;
+                        self.emit(Op::Declare(s));
+                    }
+                    self.bind(p, Bind::Declare(VarKind::Let))?;
+                }
+                None => self.emit(Op::Pop),
+            }
+            self.block(body)?;
+            self.leave();
+        }
+        if let Some(s) = skip {
+            self.land(s);
+        }
+        let Some(finalizer) = &t.finalizer else { return Ok(()) };
+        // Ways in: normally, by an error, or on the way out of the statement.
+        self.emit(Op::Undefined);
+        self.emit(Op::Int(0));
+        let normal = self.jump(Op::Jump(0));
+        let end = self.here() - 3;
+        self.set_depth(depth + 1);
+        self.add_handler(start, end, depth);
+        self.emit(Op::Int(-1));
+        let Some(Control::Finally { entries, exits }) = self.f().control.pop() else { return Ok(()) };
+        self.land(normal);
+        entries.into_iter().for_each(|e| self.land(e));
+        self.set_depth(depth + 2);
+        self.f().control.push(Control::Value);
+        self.f().control.push(Control::Value);
+        self.block(finalizer)?;
+        self.f().control.pop();
+        self.f().control.pop();
+        let table = self.f().code.exits.len();
+        self.f().code.exits.push(Vec::new());
+        self.emit(Op::EndFinally(table as u32));
+        if exits.is_empty() {
+            return Ok(());
+        }
+        let done = self.jump(Op::Jump(0));
+        for e in exits {
+            let here = self.here() as u32;
+            self.f().code.exits[table].push(here);
+            self.set_depth(depth + 1);
+            if !matches!(e, Exit::Return) {
+                self.emit(Op::Pop);
+            }
+            self.exit(e, 0)?;
+        }
+        self.land(done);
+        self.set_depth(depth);
+        Ok(())
+    }
+
+    fn add_handler(&mut self, start: usize, end: usize, depth: u32) {
+        let target = self.here() as u32;
+        self.f().code.handlers.push(Handler { start: start as u32, end: end as u32, target, depth });
+    }
+
+    /// Leaves everything between here and the target of a `break`, `continue`
+    /// or `return`. The value to return is on the stack.
+    fn exit(&mut self, exit: Exit, pos: u32) -> Result<()> {
+        let depth = self.depth();
+        let keeps = matches!(exit, Exit::Return);
+        let mut i = self.f().control.len();
+        while i > 0 {
+            i -= 1;
+            match &mut self.f().control[i] {
+                Control::Value => self.emit(if keeps { Op::Nip } else { Op::Pop }),
+                Control::Iterator { is_async: false } => {
+                    self.emit(if keeps { Op::IterCloseUnder } else { Op::IterClose });
+                }
+                Control::Iterator { is_async: true } => {
+                    if keeps {
+                        self.emit(Op::Rot3);
+                    }
+                    self.emit(Op::AsyncIterClose);
+                    self.emit(Op::Await);
+                    self.emit(Op::Pop);
+                    self.emit(Op::Pop);
+                    self.emit(Op::Pop);
+                }
+                Control::Finally { exits, .. } => {
+                    exits.push(exit);
+                    let k = exits.len() as i32;
+                    if !keeps {
+                        self.emit(Op::Undefined);
+                    }
+                    self.emit(Op::Int(k));
+                    let j = self.jump(Op::Jump(0));
+                    if let Control::Finally { entries, .. } = &mut self.f().control[i] {
+                        entries.push(j);
+                    }
+                    self.set_depth(depth - u32::from(keeps));
+                    return Ok(());
+                }
+                Control::Loop { labels, is_loop, .. } => {
+                    let Exit::Jump(label, is_continue) = &exit else { continue };
+                    let hit = match label {
+                        Some(l) => labels.contains(l) && (!is_continue || *is_loop),
+                        None => *is_loop || !is_continue && labels.iter().any(|l| &**l == "%switch"),
+                    };
+                    if !hit {
+                        continue;
+                    }
+                    // The inner loop of a `for … of` only serves `continue`.
+                    if !is_continue && i > 0 && self.is_inner_loop(i) {
+                        continue;
+                    }
+                    let is_continue = *is_continue;
+                    let j = self.jump(Op::Jump(0));
+                    if let Control::Loop { breaks, continues, .. } = &mut self.f().control[i] {
+                        if is_continue { continues.push(j) } else { breaks.push(j) }
+                    }
+                    self.set_depth(depth);
+                    return Ok(());
+                }
+            }
+        }
+        if !keeps {
+            return self.fail(pos, "nothing to leave here");
+        }
+        self.emit(Op::Return);
+        self.set_depth(depth.saturating_sub(1));
+        Ok(())
+    }
+
+    fn is_inner_loop(&mut self, i: usize) -> bool {
+        let c = &self.f().control;
+        i >= 2
+            && matches!(c[i - 1], Control::Iterator { .. } | Control::Value)
+            && matches!((&c[i], &c[i - 2]), (Control::Loop { depth: a, .. }, Control::Loop { depth: b, is_loop: true, .. })
+                if *a > *b)
+    }
+
+    // ---- Patterns ----
+
+    /// Puts the value on the stack into the variables or properties of `p`.
+    fn bind(&mut self, p: &Pattern, how: Bind) -> Result<()> {
+        match p {
+            Pattern::Name(n, pos) => match how {
+                Bind::Assign => self.set_variable(n, *pos),
+                Bind::Declare(k) => self.init_variable(n, k, *pos),
+            },
+            Pattern::Member(e) => {
+                let Expr::Member { object, key, pos, .. } = e else { return Ok(()) };
+                self.member_base(object, key)?;
+                self.store_under(object, key, *pos)?;
+                self.emit(Op::Pop);
+            }
+            Pattern::Object(props, rest) => {
+                self.emit(Op::RequireObject);
+                let count = props.len() as u32;
+                for (key, e) in props {
+                    // With a rest, the keys stay below the object for later.
+                    self.emit(Op::Dup);
+                    match (key, rest) {
+                        (Key::Named(n), None) => {
+                            let n = self.name(n);
+                            self.emit(Op::GetProp(n));
+                        }
+                        _ => {
+                            self.key(key)?;
+                            if rest.is_some() {
+                                // object object key → key object value
+                                self.emit(Op::ToKey);
+                                self.emit(Op::Dup);
+                                self.emit(Op::Rot4);
+                            }
+                            self.emit(Op::GetIndex);
+                        }
+                    }
+                    self.element(e, how)?;
+                }
+                match rest {
+                    Some(r) => {
+                        // key… object → object key…
+                        self.emit(Op::NewArray(count + 1));
+                        self.emit(Op::CopyRest);
+                        self.bind(r, how)?;
+                    }
+                    None => self.emit(Op::Pop),
+                }
+            }
+            Pattern::Array(items, rest) => {
+                self.emit(Op::GetIterator);
+                let depth = self.depth();
+                let start = self.here();
+                self.f().control.push(Control::Iterator { is_async: false });
+                for i in items {
+                    self.emit(Op::IterStep);
+                    match i {
+                        Some(e) => self.element(e, how)?,
+                        None => self.emit(Op::Pop),
+                    }
+                }
+                if let Some(r) = rest {
+                    self.emit(Op::IterRest);
+                    self.bind(r, how)?;
+                }
+                self.f().control.pop();
+                let end = self.here();
+                self.emit(Op::IterClose);
+                let skip = self.jump(Op::Jump(0));
+                self.set_depth(depth + 1);
+                self.add_handler(start, end, depth);
+                self.emit(Op::IterCloseQuiet);
+                self.emit(Op::Throw);
+                self.land(skip);
+                self.set_depth(depth - 2);
+            }
+        }
+        Ok(())
+    }
+
+    /// Like `bind`, with a value for `undefined`.
+    fn element(&mut self, e: &Element, how: Bind) -> Result<()> {
+        if let Some(d) = &e.default {
+            let skip = self.jump(Op::JumpIfDefined(0));
+            match &e.target {
+                Pattern::Name(n, _) => self.named(d, n)?,
+                _ => self.expr(d)?,
+            }
+            self.land(skip);
+        }
+        self.bind(&e.target, how)
+    }
+
+    /// Loads what is needed to reach a property besides its fixed name.
+    fn member_base(&mut self, object: &Expr, key: &Key) -> Result<()> {
+        if matches!(object, Expr::Super) {
+            self.special(Special::This);
+            self.special(Special::Home);
+            return self.key(key);
+        }
+        self.expr(object)?;
+        match key {
+            Key::Named(_) => Ok(()),
+            k => self.key(k),
+        }
+    }
+
+    /// `base v → v`, storing the value in the property.
+    fn store(&mut self, object: &Expr, key: &Key, pos: u32) {
+        self.at(pos);
+        let op = match key {
+            _ if matches!(object, Expr::Super) => Op::SetSuper,
+            Key::Private(_) => Op::SetPrivate,
+            Key::Named(n) => Op::SetProp(self.name(n)),
+            _ => Op::SetIndex,
+        };
+        self.emit(op);
+    }
+
+    /// `v base → v`
+    fn store_under(&mut self, object: &Expr, key: &Key, pos: u32) -> Result<()> {
+        // Bring the value to the top.
+        let size = match (object, key) {
+            (Expr::Super, _) => 3,
+            (_, Key::Named(_)) => 1,
+            _ => 2,
+        };
+        match size {
+            1 => self.emit(Op::Swap),
+            2 => {
+                self.emit(Op::Rot3);
+                self.emit(Op::Rot3);
+            }
+            _ => {
+                self.emit(Op::Rot4);
+                self.emit(Op::Rot4);
+                self.emit(Op::Rot4);
+            }
+        }
+        self.store(object, key, pos);
+        Ok(())
+    }
+
+    /// `base → v`
+    fn load(&mut self, object: &Expr, key: &Key, pos: u32) {
+        self.at(pos);
+        let op = match key {
+            _ if matches!(object, Expr::Super) => Op::GetSuper,
+            Key::Private(_) => Op::GetPrivate,
+            Key::Named(n) => Op::GetProp(self.name(n)),
+            _ => Op::GetIndex,
+        };
+        self.emit(op);
+    }
+
+    fn key(&mut self, key: &Key) -> Result<()> {
+        match key {
+            Key::Named(n) => self.string(n),
+            Key::Units(u) => self.units(u),
+            Key::Num(n) => self.constant(Const::Num(*n)),
+            Key::Computed(e) => self.expr(e)?,
+            Key::Private(n) => self.private(n)?,
+        }
+        Ok(())
+    }
+
+    fn private(&mut self, n: &Name) -> Result<()> {
+        let name: Name = format!("#{n}").into();
+        if matches!(self.lookup(&name), Place::Global) {
+            return self.fail(0, format!("#{n} is not defined in this class"));
+        }
+        self.get_variable(&name, 0);
+        Ok(())
+    }
+
+    // ---- Expressions ----
+
+    /// Compiles `e`; an anonymous function or class gets the name `n`.
+    fn named(&mut self, e: &Expr, n: &Name) -> Result<()> {
+        match e {
+            Expr::Function(f) if f.name.is_none() => self.function(f, Some(n)),
+            Expr::Class(c) if c.name.is_none() => self.class(c, Some(n)),
+            e => self.expr(e),
+        }
+    }
+
+    /// Nobody needs the value.
+    fn effect_only(&mut self, e: &Expr) -> Result<()> {
+        match e {
+            Expr::Update { target, delta, pos, .. } => self.update(true, *delta, target, *pos, false),
+            Expr::Assign(AssignOp::Plain, target, value, _) => {
+                if let Pattern::Name(n, _) = &**target {
+                    self.named(value, n)?;
+                    return self.bind(target, Bind::Assign);
+                }
+                self.expr(e)?;
+                self.emit(Op::Pop);
+                Ok(())
+            }
+            e => {
+                self.expr(e)?;
+                self.emit(Op::Pop);
+                Ok(())
+            }
+        }
+    }
+
+    fn expr(&mut self, e: &Expr) -> Result<()> {
+        match e {
+            Expr::Undefined => self.emit(Op::Undefined),
+            Expr::Null => self.emit(Op::Null),
+            Expr::Bool(b) => self.emit(if *b { Op::True } else { Op::False }),
+            Expr::Num(n) => self.constant(Const::Num(*n)),
+            Expr::Str(u) => self.units(u),
+            Expr::BigInt(n) => self.constant(Const::BigInt(n.clone())),
+            Expr::Regex(body, flags) => {
+                let r = &mut self.f().code.regexes;
+                r.push((body.clone(), flags.clone()));
+                let i = r.len() as u32 - 1;
+                self.emit(Op::Regex(i));
+            }
+            Expr::This => self.special(Special::This),
+            Expr::NewTarget => self.special(Special::NewTarget),
+            Expr::ImportMeta => self.emit(Op::ImportMeta),
+            Expr::Super | Expr::Spread(_) | Expr::ArrowParams(_) => return self.fail(0, "unexpected expression"),
+            Expr::Ident(n, pos) => self.get_variable(n, *pos),
+            Expr::Template(quasis, values) => {
+                let mut count = 0;
+                for (i, q) in quasis.iter().enumerate() {
+                    if let Some(u) = q.0.as_ref().filter(|u| !u.is_empty()) {
+                        self.units(u);
+                        count += 1;
+                    }
+                    if let Some(v) = values.get(i) {
+                        self.expr(v)?;
+                        count += 1;
+                    }
+                }
+                self.emit(Op::Concat(count));
+            }
+            Expr::Tagged(tag, quasis, values) => {
+                self.callee(tag, &mut Vec::new())?;
+                let t = &mut self.f().code.templates;
+                t.push(quasis.clone());
+                let i = t.len() as u32 - 1;
+                self.emit(Op::Template(i));
+                values.iter().try_for_each(|v| self.expr(v))?;
+                self.emit(Op::Call(values.len() as u32 + 1));
+            }
+            Expr::Array(items) => self.array(items)?,
+            Expr::Object(props) => self.object(props)?,
+            Expr::Function(f) => self.function(f, None)?,
+            Expr::Class(c) => self.class(c, None)?,
+            Expr::Unary(op, e) => self.unary_expr(*op, e)?,
+            Expr::Update { prefix, delta, target, pos } => self.update(*prefix, *delta, target, *pos, true)?,
+            Expr::Binary(op, a, b, pos) => {
+                self.expr(a)?;
+                self.expr(b)?;
+                self.at(*pos);
+                self.emit(binary(*op));
+            }
+            Expr::Logical(op, a, b) => {
+                self.expr(a)?;
+                let skip = self.logical_jump(*op);
+                self.expr(b)?;
+                self.land(skip);
+            }
+            Expr::Assign(op, target, value, pos) => self.assign(*op, target, value, *pos)?,
+            Expr::Cond(test, a, b) => {
+                let no = self.condition(test)?;
+                let depth = self.depth();
+                self.expr(a)?;
+                let end = self.jump(Op::Jump(0));
+                no.iter().for_each(|j| self.land(*j));
+                self.set_depth(depth);
+                self.expr(b)?;
+                self.land(end);
+            }
+            Expr::Call { .. } | Expr::Member { .. } => self.chain_part(e, &mut Vec::new())?,
+            Expr::Chain(e) => self.chain(e, false)?,
+            Expr::New(callee, args, pos) => {
+                self.expr(callee)?;
+                if self.spread_args(args)? {
+                    self.at(*pos);
+                    self.emit(Op::NewSpread);
+                } else {
+                    self.at(*pos);
+                    self.emit(Op::New(args.len() as u32));
+                }
+            }
+            Expr::PrivateIn(n, e) => {
+                self.expr(e)?;
+                self.private(n)?;
+                self.emit(Op::HasPrivate);
+            }
+            Expr::Sequence(all) => {
+                for (i, e) in all.iter().enumerate() {
+                    if i + 1 < all.len() { self.effect_only(e)? } else { self.expr(e)? }
+                }
+            }
+            Expr::Yield(v, delegate) => self.yield_expr(v.as_deref(), *delegate)?,
+            Expr::Await(e) => {
+                self.expr(e)?;
+                self.emit(Op::Await);
+            }
+            Expr::Import(e) => {
+                self.expr(e)?;
+                self.emit(Op::Import);
+            }
+        }
+        Ok(())
+    }
+
+    fn logical_jump(&mut self, op: Logical) -> usize {
+        self.jump(match op {
+            Logical::And => Op::AndJump(0),
+            Logical::Or => Op::OrJump(0),
+            Logical::Nullish => Op::NullishJump(0),
+        })
+    }
+
+    fn unary_expr(&mut self, op: Unary, e: &Expr) -> Result<()> {
+        match (op, e) {
+            (Unary::Typeof, Expr::Ident(n, _)) if matches!(self.lookup(n), Place::Global) => {
+                let n = self.name(n);
+                self.emit(Op::GetGlobalOrUndefined(n));
+                self.emit(Op::Typeof);
+            }
+            (Unary::Void, e) => {
+                self.effect_only(e)?;
+                self.emit(Op::Undefined);
+            }
+            (Unary::Delete, Expr::Chain(c)) => self.chain(c, true)?,
+            (Unary::Delete, Expr::Member { object, key, pos, .. }) => {
+                if matches!(**object, Expr::Super) || matches!(key, Key::Private(_)) {
+                    return self.fail(*pos, "this cannot be deleted");
+                }
+                self.expr(object)?;
+                self.key(key)?;
+                self.at(*pos);
+                self.emit(Op::Delete);
+            }
+            (Unary::Delete, e) => {
+                // Variables stay; everything else is gone anyway.
+                let is_variable = matches!(e, Expr::Ident(..));
+                if !is_variable {
+                    self.effect_only(e)?;
+                }
+                self.emit(if is_variable { Op::False } else { Op::True });
+            }
+            (op, e) => {
+                self.expr(e)?;
+                self.emit(unary(op));
+            }
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, prefix: bool, delta: f64, target: &Pattern, pos: u32, needed: bool) -> Result<()> {
+        let step = Op::Step(delta as i8);
+        match target {
+            Pattern::Name(n, at) => {
+                self.get_variable(n, *at);
+                self.emit(Op::ToNumeric);
+                if needed && !prefix {
+                    self.emit(Op::Dup);
+                }
+                self.emit(step);
+                if needed && prefix {
+                    self.emit(Op::Dup);
+                }
+                self.set_variable(n, *at);
+            }
+            Pattern::Member(Expr::Member { object, key, .. }) => {
+                self.member_base(object, key)?;
+                let size = self.duplicate_base(object, key);
+                self.load(object, key, pos);
+                self.emit(Op::ToNumeric);
+                if needed && !prefix {
+                    // base old → old base old
+                    self.emit(Op::Dup);
+                    match size {
+                        1 => self.emit(Op::Rot3),
+                        2 => self.emit(Op::Rot4),
+                        _ => {
+                            // Rare enough to compute it back from the result.
+                            self.emit(Op::Pop);
+                            self.emit(step);
+                            self.store(object, key, pos);
+                            self.emit(Op::Step(-delta as i8));
+                            return Ok(());
+                        }
+                    }
+                }
+                self.emit(step);
+                self.store(object, key, pos);
+                if !needed || !prefix {
+                    self.emit(Op::Pop);
+                }
+            }
+            _ => return self.fail(pos, "this cannot be assigned"),
+        }
+        Ok(())
+    }
+
+    /// Copies what `member_base` loaded. Returns how many values that are.
+    fn duplicate_base(&mut self, object: &Expr, key: &Key) -> u32 {
+        match (object, key) {
+            (Expr::Super, _) => {
+                // this home key → this home key this home key
+                self.emit(Op::ToKey);
+                let slot = self.slot("%key");
+                self.emit(Op::Dup);
+                self.emit(Op::SetLocal(slot));
+                self.special(Special::This);
+                self.special(Special::Home);
+                self.emit(Op::GetLocal(slot));
+                3
+            }
+            (_, Key::Named(_)) => {
+                self.emit(Op::Dup);
+                1
+            }
+            _ => {
+                if matches!(key, Key::Computed(_)) {
+                    self.emit(Op::ToKey);
+                }
+                self.emit(Op::Dup2);
+                2
+            }
+        }
+    }
+
+    fn assign(&mut self, op: AssignOp, target: &Pattern, value: &Expr, pos: u32) -> Result<()> {
+        match (op, target) {
+            (AssignOp::Plain, Pattern::Name(n, _)) => {
+                self.named(value, n)?;
+                self.emit(Op::Dup);
+                self.bind(target, Bind::Assign)
+            }
+            (AssignOp::Plain, Pattern::Member(Expr::Member { object, key, pos, .. })) => {
+                self.member_base(object, key)?;
+                self.expr(value)?;
+                self.store(object, key, *pos);
+                Ok(())
+            }
+            (AssignOp::Plain, _) => {
+                self.expr(value)?;
+                self.emit(Op::Dup);
+                self.bind(target, Bind::Assign)
+            }
+            (AssignOp::Binary(b), Pattern::Name(n, at)) => {
+                self.get_variable(n, *at);
+                self.expr(value)?;
+                self.at(pos);
+                self.emit(binary(b));
+                self.emit(Op::Dup);
+                self.set_variable(n, *at);
+                Ok(())
+            }
+            (AssignOp::Binary(b), Pattern::Member(Expr::Member { object, key, pos: at, .. })) => {
+                self.member_base(object, key)?;
+                self.duplicate_base(object, key);
+                self.load(object, key, *at);
+                self.expr(value)?;
+                self.at(pos);
+                self.emit(binary(b));
+                self.store(object, key, *at);
+                Ok(())
+            }
+            (AssignOp::Logical(l), Pattern::Name(n, at)) => {
+                self.get_variable(n, *at);
+                let skip = self.logical_jump(l);
+                self.named(value, n)?;
+                self.emit(Op::Dup);
+                self.set_variable(n, *at);
+                self.land(skip);
+                Ok(())
+            }
+            (AssignOp::Logical(l), Pattern::Member(Expr::Member { object, key, pos: at, .. })) => {
+                self.member_base(object, key)?;
+                let size = self.duplicate_base(object, key);
+                self.load(object, key, *at);
+                let skip = self.logical_jump(l);
+                let depth = self.depth();
+                self.expr(value)?;
+                self.store(object, key, *at);
+                let end = self.jump(Op::Jump(0));
+                self.land(skip);
+                // base v → v
+                self.set_depth(depth + 1);
+                (0..size).for_each(|_| self.emit(Op::Nip));
+                self.land(end);
+                Ok(())
+            }
+            _ => self.fail(pos, "this cannot be assigned"),
+        }
+    }
+
+    // ---- Calls and members ----
+
+    /// An expression with `?.` in it. All of it is skipped when one of them
+    /// meets nothing.
+    fn chain(&mut self, e: &Expr, delete: bool) -> Result<()> {
+        let mut skips = Vec::new();
+        let depth = self.depth();
+        match e {
+            Expr::Member { object, key, optional, pos } if delete => {
+                self.chain_part(object, &mut skips)?;
+                if *optional {
+                    skips.push(self.jump(Op::JumpIfNullish(0)));
+                }
+                self.key(key)?;
+                self.at(*pos);
+                self.emit(Op::Delete);
+            }
+            e => self.chain_part(e, &mut skips)?,
+        }
+        let end = self.jump(Op::Jump(0));
+        skips.into_iter().for_each(|s| self.land(s));
+        self.set_depth(depth);
+        self.emit(if delete { Op::True } else { Op::Undefined });
+        self.land(end);
+        Ok(())
+    }
+
+    fn chain_part(&mut self, e: &Expr, skips: &mut Vec<usize>) -> Result<()> {
+        match e {
+            Expr::Member { object, key, optional, pos } => {
+                if matches!(**object, Expr::Super) {
+                    self.member_base(object, key)?;
+                } else {
+                    self.chain_part(object, skips)?;
+                    if *optional {
+                        skips.push(self.jump(Op::JumpIfNullish(0)));
+                    }
+                    if !matches!(key, Key::Named(_)) {
+                        self.key(key)?;
+                    }
+                }
+                self.load(object, key, *pos);
+                Ok(())
+            }
+            Expr::Call { callee, args, optional, pos } => {
+                if matches!(**callee, Expr::Super) {
+                    return self.super_call(args, *pos);
+                }
+                self.callee(callee, skips)?;
+                if *optional {
+                    skips.push(self.jump(Op::JumpIfNoFunction(0)));
+                }
+                let spread = self.spread_args(args)?;
+                self.at(*pos);
+                self.emit(if spread { Op::CallSpread } else { Op::Call(args.len() as u32) });
+                Ok(())
+            }
+            e => self.expr(e),
+        }
+    }
+
+    /// Loads a function and the `this` it is called with.
+    fn callee(&mut self, e: &Expr, skips: &mut Vec<usize>) -> Result<()> {
+        let Expr::Member { object, key, optional, pos } = e else {
+            match e {
+                // `(a?.b)()` still calls with `a`.
+                Expr::Chain(inner) if matches!(**inner, Expr::Member { .. }) => {
+                    let mut own = Vec::new();
+                    let depth = self.depth();
+                    self.callee(inner, &mut own)?;
+                    let end = self.jump(Op::Jump(0));
+                    own.into_iter().for_each(|s| self.land(s));
+                    self.set_depth(depth);
+                    self.emit(Op::Undefined);
+                    self.emit(Op::Undefined);
+                    self.land(end);
+                }
+                e => {
+                    self.chain_part(e, skips)?;
+                    self.emit(Op::Undefined);
+                }
+            }
+            return Ok(());
+        };
+        if matches!(**object, Expr::Super) {
+            self.member_base(object, key)?;
+            self.load(object, key, *pos);
+            self.special(Special::This);
+            return Ok(());
+        }
+        self.chain_part(object, skips)?;
+        if *optional {
+            skips.push(self.jump(Op::JumpIfNullish(0)));
+        }
+        match key {
+            Key::Named(n) => {
+                self.at(*pos);
+                let n = self.name(n);
+                self.emit(Op::GetMethod(n));
+            }
+            Key::Private(_) => {
+                self.emit(Op::Dup);
+                self.key(key)?;
+                self.at(*pos);
+                self.emit(Op::GetPrivate);
+                self.emit(Op::Swap);
+            }
+            k => {
+                self.key(k)?;
+                self.at(*pos);
+                self.emit(Op::GetIndexMethod);
+            }
+        }
+        Ok(())
+    }
+
+    /// Loads arguments; with `...` as one array, which the result tells.
+    fn spread_args(&mut self, args: &[Expr]) -> Result<bool> {
+        if !args.iter().any(|a| matches!(a, Expr::Spread(_))) {
+            args.iter().try_for_each(|a| self.expr(a))?;
+            return Ok(false);
+        }
+        self.emit(Op::NewArray(0));
+        for a in args {
+            match a {
+                Expr::Spread(e) => {
+                    self.expr(e)?;
+                    self.emit(Op::AppendAll);
+                }
+                e => {
+                    self.expr(e)?;
+                    self.emit(Op::Append);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn super_call(&mut self, args: &[Expr], pos: u32) -> Result<()> {
+        self.special(Special::Function);
+        self.special(Special::NewTarget);
+        let spread = self.spread_args(args)?;
+        self.at(pos);
+        self.emit(if spread { Op::SuperCallSpread } else { Op::SuperCall(args.len() as u32) });
+        self.emit(Op::Dup);
+        match self.lookup(&special_name(Special::This).into()) {
+            Place::Local(s, _) => self.emit(Op::BindThisLocal(s)),
+            Place::Up(i, ..) => self.emit(Op::BindThisUp(i)),
+            Place::Global => return self.fail(pos, "super outside of a class"),
+        }
+        self.special(Special::Function);
+        self.emit(Op::InitFields);
+        Ok(())
+    }
+
+    fn array(&mut self, items: &[Option<Expr>]) -> Result<()> {
+        let simple = items.iter().take_while(|i| matches!(i, Some(e) if !matches!(e, Expr::Spread(_)))).count();
+        // Long lists are built in parts, or the stack would grow with them.
+        let first = simple.min(256);
+        items[..first].iter().flatten().try_for_each(|e| self.expr(e))?;
+        self.emit(Op::NewArray(first as u32));
+        for i in &items[first..] {
+            match i {
+                None => self.emit(Op::AppendHole),
+                Some(Expr::Spread(e)) => {
+                    self.expr(e)?;
+                    self.emit(Op::AppendAll);
+                }
+                Some(e) => {
+                    self.expr(e)?;
+                    self.emit(Op::Append);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn object(&mut self, props: &[Prop]) -> Result<()> {
+        self.emit(Op::NewObject);
+        for p in props {
+            match p {
+                Prop::Init(Key::Named(n), v) if &**n == "__proto__" => {
+                    self.expr(v)?;
+                    self.emit(Op::SetProto);
+                }
+                Prop::Init(Key::Named(n), v) => {
+                    self.named(v, n)?;
+                    let n = self.name(n);
+                    self.emit(Op::DefineProp(n));
+                }
+                Prop::Init(k, v) => {
+                    self.key(k)?;
+                    self.emit(Op::ToKey);
+                    self.expr(v)?;
+                    if is_anonymous(v) {
+                        self.emit(Op::NameFunction(METHOD));
+                    }
+                    self.emit(Op::DefineIndex);
+                }
+                Prop::Shorthand(n) => {
+                    self.get_variable(n, 0);
+                    let n = self.name(n);
+                    self.emit(Op::DefineProp(n));
+                }
+                Prop::Spread(e) => {
+                    self.expr(e)?;
+                    self.emit(Op::CopyProps);
+                }
+                Prop::Method(k, f) => self.method(k, f, METHOD, true)?,
+                Prop::Getter(k, f) => self.method(k, f, GETTER, true)?,
+                Prop::Setter(k, f) => self.method(k, f, SETTER, true)?,
+                Prop::CoverInit(..) => return self.fail(0, "unexpected ="),
+            }
+        }
+        Ok(())
+    }
+
+    /// `o → o`
+    fn method(&mut self, k: &Key, f: &Function, kind: u8, enumerable: bool) -> Result<()> {
+        self.key(k)?;
+        self.emit(Op::ToKey);
+        self.function(f, None)?;
+        self.emit(Op::NameFunction(kind));
+        self.emit(Op::DefineMethod(kind, enumerable));
+        Ok(())
+    }
+
+    // ---- Functions ----
+
+    fn function(&mut self, f: &Function, name: Option<&Name>) -> Result<()> {
+        // The name of an expression is visible inside of it.
+        let own = f.name.as_ref().filter(|_| f.kind == FunctionKind::Normal);
+        let code = self.function_code(f, name, own)?;
+        self.closure(code);
+        Ok(())
+    }
+
+    fn closure(&mut self, code: Code) {
+        let children = &mut self.f().code.children;
+        children.push(Arc::new(code));
+        let i = children.len() as u32 - 1;
+        self.emit(Op::Closure(i));
+    }
+
+    fn function_code(&mut self, f: &Function, name: Option<&Name>, own: Option<&Name>) -> Result<Code> {
+        let name = f.name.as_ref().or(name).cloned().unwrap_or_else(|| "".into());
+        let mut code = new_code(name, f.kind, f.strict, self.source.clone(), f.source);
+        (code.is_async, code.is_generator) = (f.is_async, f.is_generator);
+        code.length = f.params.iter().take_while(|p| p.default.is_none()).count() as u32;
+        code.params = f.params.len() as u32;
+        self.begin(code);
+        self.emit(Op::Prologue);
+        // Parameters take the first places.
+        for p in &f.params {
+            match &p.target {
+                Pattern::Name(n, _) => {
+                    let slot = self.slot(n);
+                    let b = Binding { slot, kind: BindingKind::Var, ready: true };
+                    self.f().scopes[1].names.insert(n.clone(), b);
+                }
+                _ => drop(self.slot("")),
+            }
+        }
+        if f.kind == FunctionKind::DerivedConstructor {
+            // `this` is missing until `super()` has returned.
+            let this: Name = special_name(Special::This).into();
+            let slot = self.slot("this");
+            let b = Binding { slot, kind: BindingKind::Let, ready: false };
+            self.f().scopes[0].names.insert(this, b);
+            self.emit(Op::Declare(slot));
+        }
+        if let Some(n) = own {
+            let slot = self.slot(n);
+            let b = Binding { slot, kind: BindingKind::Own, ready: true };
+            self.f().scopes[0].names.insert(n.clone(), b);
+            self.f().code.specials.push((Special::Function, slot));
+        }
+        let mut names = Vec::new();
+        for p in f.params.iter().map(|p| &p.target).chain(&f.rest) {
+            if !matches!(p, Pattern::Name(..)) || f.rest.as_ref() == Some(p) {
+                bound_names(p, &mut names);
+            }
+        }
+        for n in &names {
+            if self.f().scopes[1].names.contains_key(n) {
+                return self.fail(f.source.0, format!("parameter '{n}' is named twice"));
+            }
+            self.declare(n, BindingKind::Var, f.source.0)?;
+        }
+        for (i, p) in f.params.iter().enumerate() {
+            if p.default.is_none() && matches!(p.target, Pattern::Name(..)) {
+                continue;
+            }
+            self.emit(Op::GetLocal(i as u32));
+            self.element(p, Bind::Declare(VarKind::Var))?;
+        }
+        if let Some(r) = &f.rest {
+            let slot = self.slot("%rest");
+            self.f().code.rest = Some(slot);
+            self.emit(Op::GetLocal(slot));
+            self.bind(r, Bind::Declare(VarKind::Var))?;
+        }
+        if f.is_generator {
+            self.emit(Op::InitialYield);
+        }
+        let mut vars = Vec::new();
+        var_names(&f.body, &mut vars);
+        for s in &f.body {
+            if let StmtKind::Function(f) = &s.kind {
+                vars.extend(f.name.clone());
+            }
+        }
+        for v in &vars {
+            // `var arguments` means the usual object.
+            if &**v == "arguments" && f.kind != FunctionKind::Arrow {
+                continue;
+            }
+            self.declare(v, BindingKind::Var, f.source.0)?;
+        }
+        // Lexical names may hide the name of the function, but not parameters.
+        self.declare_lexical(&f.body)?;
+        if !f.strict {
+            let mut extra = Vec::new();
+            block_functions(&f.body, true, &mut extra);
+            for n in extra {
+                if !self.f().scopes[1].names.contains_key(&n) {
+                    self.declare(&n, BindingKind::Var, 0)?;
+                }
+            }
+        }
+        self.hoist_functions(&f.body, false)?;
+        self.statements(&f.body)?;
+        self.emit(Op::ReturnUndefined);
+        Ok(self.finish())
+    }
+
+    fn yield_expr(&mut self, v: Option<&Expr>, delegate: bool) -> Result<()> {
+        let is_async = self.f().code.is_async;
+        match v {
+            Some(v) => self.expr(v)?,
+            None => self.emit(Op::Undefined),
+        }
+        if !delegate {
+            if is_async {
+                self.emit(Op::Await);
+            }
+            self.emit(Op::Yield);
+            return self.resume(is_async);
+        }
+        self.emit(if is_async { Op::GetAsyncIterator } else { Op::GetIterator });
+        self.emit(Op::Undefined);
+        self.emit(Op::Int(0));
+        // iterator next received mode
+        let depth = self.depth();
+        let start = self.here();
+        self.emit(Op::DelegateCall);
+        if is_async {
+            // iterator next result mode → iterator next mode result
+            self.emit(Op::Swap);
+            self.emit(Op::Await);
+            self.emit(Op::Swap);
+        }
+        let more = self.jump(Op::DelegateResult(0));
+        // iterator next value ended-by-return
+        let returned = self.jump(Op::JumpIfTrue(0));
+        self.set_depth(depth - 1);
+        self.emit(Op::Nip);
+        self.emit(Op::Nip);
+        let end = self.jump(Op::Jump(0));
+        self.land(returned);
+        self.set_depth(depth - 1);
+        self.emit(Op::Nip);
+        self.emit(Op::Nip);
+        self.exit(Exit::Return, 0)?;
+        self.land(more);
+        self.set_depth(depth - 1);
+        self.emit(Op::Yield);
+        self.emit(Op::Loop(start as u32));
+        self.land(end);
+        self.set_depth(depth - 3);
+        Ok(())
+    }
+
+    /// `v mode → v`, or returns if the generator was told to.
+    fn resume(&mut self, is_async: bool) -> Result<()> {
+        let go = self.jump(Op::Resume(0));
+        let depth = self.depth();
+        if is_async {
+            self.emit(Op::Await);
+        }
+        self.exit(Exit::Return, 0)?;
+        self.set_depth(depth);
+        self.land(go);
+        Ok(())
+    }
+
+    // ---- Classes ----
+
+    fn class(&mut self, c: &Class, name: Option<&Name>) -> Result<()> {
+        let strict = std::mem::replace(&mut self.f().code.strict, true);
+        self.f().scopes.push(Scope::default());
+        if let Some(n) = &c.name {
+            let slot = self.declare(n, BindingKind::Const, c.source.0)?;
+            self.emit(Op::Declare(slot));
+        }
+        // `#names` are variables that hold a secret key.
+        for m in &c.members {
+            let Key::Private(n) = &m.key else { continue };
+            let hidden: Name = format!("#{n}").into();
+            if self.f().scopes.last().is_some_and(|s| s.names.contains_key(&hidden)) {
+                if matches!(m.kind, MemberKind::Getter(_) | MemberKind::Setter(_)) {
+                    continue;
+                }
+                return self.fail(c.source.0, format!("#{n} has already been declared"));
+            }
+            let slot = self.declare(&hidden, BindingKind::Const, c.source.0)?;
+            self.emit(Op::Declare(slot));
+            let i = self.name(n);
+            self.emit(Op::NewPrivate(i));
+            self.init_variable(&hidden, VarKind::Const, 0);
+        }
+        let parent = c.parent.is_some();
+        match &c.parent {
+            Some(p) => self.expr(p)?,
+            None => self.emit(Op::Undefined),
+        }
+        let empty;
+        let constructor = match &c.constructor {
+            Some(f) => f,
+            None => {
+                empty = default_constructor(parent, c.source);
+                &empty
+            }
+        };
+        let class_name = c.name.as_ref().or(name);
+        let mut code = self.function_code(constructor, class_name, None)?;
+        code.range = c.source;
+        let children = &mut self.f().code.children;
+        children.push(Arc::new(code));
+        let i = children.len() as u32 - 1;
+        self.emit(Op::Class(i, parent));
+
+        // constructor prototype
+        let mut fields: Vec<(Key, &MemberKind)> = Vec::new();
+        let mut statics: Vec<(Key, &MemberKind)> = Vec::new();
+        for m in &c.members {
+            let (f, kind) = match &m.kind {
+                MemberKind::Method(f) => (f, METHOD),
+                MemberKind::Getter(f) => (f, GETTER),
+                MemberKind::Setter(f) => (f, SETTER),
+                MemberKind::Field(_) | MemberKind::Block(_) => {
+                    let mut key = m.key.clone();
+                    if let Key::Computed(e) = &key {
+                        // Computed once, when the class is made.
+                        let hidden: Name = format!("%field{}", fields.len() + statics.len()).into();
+                        self.expr(e)?;
+                        self.emit(Op::ToKey);
+                        let slot = self.declare(&hidden, BindingKind::Let, 0)?;
+                        self.emit(Op::Declare(slot));
+                        self.init_variable(&hidden, VarKind::Let, 0);
+                        key = Key::Computed(Box::new(Expr::Ident(hidden, 0)));
+                    }
+                    if m.is_static { &mut statics } else { &mut fields }.push((key, &m.kind));
+                    continue;
+                }
+            };
+            if matches!(m.key, Key::Private(_)) {
+                if m.is_static { &mut statics } else { &mut fields }.push((m.key.clone(), &m.kind));
+                continue;
+            }
+            if m.is_static {
+                self.emit(Op::Swap);
+            }
+            self.method(&m.key, f, kind, false)?;
+            if m.is_static {
+                self.emit(Op::Swap);
+            }
+        }
+        if !fields.is_empty() {
+            let code = self.fields(&fields, c.source)?;
+            self.closure(code);
+            self.emit(Op::SetFields);
+        }
+        self.emit(Op::Pop);
+        if let Some(n) = &c.name {
+            self.emit(Op::Dup);
+            self.init_variable(n, VarKind::Const, 0);
+        }
+        if !statics.is_empty() {
+            // The static part runs like a method of the class itself.
+            self.emit(Op::Dup);
+            let hidden: Name = "%static".into();
+            self.string(&hidden);
+            let code = self.fields(&statics, c.source)?;
+            self.closure(code);
+            // class class name f: define it as a method for `super`, then call.
+            let slot = self.slot("%init");
+            self.emit(Op::Dup);
+            self.emit(Op::SetLocal(slot));
+            self.emit(Op::DefineMethod(METHOD, false));
+            self.string(&hidden);
+            self.emit(Op::Delete);
+            self.emit(Op::Pop);
+            self.emit(Op::Dup);
+            self.emit(Op::GetLocal(slot));
+            self.emit(Op::Swap);
+            self.emit(Op::Call(0));
+            self.emit(Op::Pop);
+        }
+        self.leave();
+        self.f().code.strict = strict;
+        Ok(())
+    }
+
+    /// A function that adds the fields and private methods to `this`.
+    fn fields(&mut self, members: &[(Key, &MemberKind)], source: (u32, u32)) -> Result<Code> {
+        let code = new_code("".into(), FunctionKind::Method, true, self.source.clone(), source);
+        self.begin(code);
+        self.emit(Op::Prologue);
+        // Private methods exist before the first field is computed.
+        for (key, kind) in members {
+            let (f, kind) = match kind {
+                MemberKind::Method(f) => (f, METHOD),
+                MemberKind::Getter(f) => (f, GETTER),
+                MemberKind::Setter(f) => (f, SETTER),
+                _ => continue,
+            };
+            self.emit(Op::Special(Special::This));
+            self.key(key)?;
+            self.function(f, None)?;
+            self.emit(Op::NameFunction(kind));
+            self.emit(Op::AddPrivateMethod(kind));
+            self.emit(Op::Pop);
+        }
+        for (key, kind) in members {
+            match kind {
+                MemberKind::Field(value) => {
+                    self.emit(Op::Special(Special::This));
+                    self.key(key)?;
+                    match (value, key) {
+                        (Some(v), Key::Named(n)) => self.named(v, n)?,
+                        (Some(v), _) => {
+                            self.expr(v)?;
+                            if is_anonymous(v) {
+                                self.emit(Op::NameFunction(METHOD));
+                            }
+                        }
+                        (None, _) => self.emit(Op::Undefined),
+                    }
+                    self.emit(if matches!(key, Key::Private(_)) { Op::AddPrivate } else { Op::DefineIndex });
+                    self.emit(Op::Pop);
+                }
+                MemberKind::Block(body) => {
+                    // Its variables are its own.
+                    let f = Function {
+                        name: None,
+                        kind: FunctionKind::Method,
+                        is_async: false,
+                        is_generator: false,
+                        strict: true,
+                        params: Vec::new(),
+                        rest: None,
+                        body: body.clone(),
+                        source,
+                    };
+                    self.emit(Op::Special(Special::This));
+                    self.string(&"%block".into());
+                    self.function(&f, None)?;
+                    let slot = self.slot("%init");
+                    self.emit(Op::Dup);
+                    self.emit(Op::SetLocal(slot));
+                    self.emit(Op::DefineMethod(METHOD, false));
+                    self.string(&"%block".into());
+                    self.emit(Op::Delete);
+                    self.emit(Op::Pop);
+                    self.emit(Op::GetLocal(slot));
+                    self.emit(Op::Special(Special::This));
+                    self.emit(Op::Call(0));
+                    self.emit(Op::Pop);
+                }
+                _ => {}
+            }
+        }
+        self.emit(Op::ReturnUndefined);
+        Ok(self.finish())
+    }
+}
+
+fn is_declaration(s: &Stmt) -> bool {
+    matches!(s.kind, StmtKind::Var(VarKind::Let | VarKind::Const, _) | StmtKind::Class(_) | StmtKind::Function(_))
+}
+
+fn is_anonymous(e: &Expr) -> bool {
+    match e {
+        Expr::Function(f) => f.name.is_none(),
+        Expr::Class(c) => c.name.is_none(),
+        _ => false,
+    }
+}
+
+/// `constructor(...args) { super(...args) }`, or an empty one.
+fn default_constructor(derived: bool, source: (u32, u32)) -> Function {
+    let args: Name = "args".into();
+    let mut body = Vec::new();
+    if derived {
+        let call = Expr::Call {
+            callee: Box::new(Expr::Super),
+            args: vec![Expr::Spread(Box::new(Expr::Ident(args.clone(), source.0)))],
+            optional: false,
+            pos: source.0,
+        };
+        body.push(Stmt { pos: source.0, kind: StmtKind::Expr(call) });
+    }
+    Function {
+        name: None,
+        kind: if derived { FunctionKind::DerivedConstructor } else { FunctionKind::Constructor },
+        is_async: false,
+        is_generator: false,
+        strict: true,
+        params: Vec::new(),
+        rest: derived.then(|| Pattern::Name(args, source.0)),
+        body,
+        source,
+    }
+}

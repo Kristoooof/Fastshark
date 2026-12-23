@@ -1,0 +1,675 @@
+//! Objects and their properties, and the garbage collector.
+//!
+//! Objects live in an arena and refer to each other by number. Collecting
+//! marks everything reachable from the roots and frees the rest. A mistake in
+//! the engine can thus at worst confuse a page, never corrupt memory.
+
+use crate::object::Kind;
+use crate::value::{AtomKind, Atoms, CellId, Key, Obj, Str, Value};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// What may be done with a property.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Flags(u8);
+
+impl Flags {
+    pub const WRITABLE: Flags = Flags(1);
+    pub const ENUMERABLE: Flags = Flags(2);
+    pub const CONFIGURABLE: Flags = Flags(4);
+    /// Of ordinary assignments.
+    pub const ALL: Flags = Flags(7);
+    /// Of built-in methods.
+    pub const HIDDEN: Flags = Flags(5);
+    pub const NONE: Flags = Flags(0);
+
+    pub fn has(self, f: Flags) -> bool {
+        self.0 & f.0 == f.0
+    }
+
+    pub fn set(self, f: Flags, on: bool) -> Flags {
+        if on { Flags(self.0 | f.0) } else { Flags(self.0 & !f.0) }
+    }
+}
+
+/// Names in the order they were added. A shape uses the first `len` of them,
+/// so shapes that extend each other share one table.
+#[derive(Default)]
+struct Table {
+    keys: Vec<(Key, Flags)>,
+    /// Only for tables that are slow to search.
+    index: HashMap<Key, u32>,
+}
+
+const LINEAR: usize = 8;
+
+impl Table {
+    fn find(&self, key: Key, len: usize) -> Option<usize> {
+        if self.index.is_empty() {
+            return self.keys[..len].iter().position(|k| k.0 == key);
+        }
+        self.index.get(&key).map(|i| *i as usize).filter(|i| *i < len)
+    }
+
+    fn push(&mut self, key: Key, flags: Flags) {
+        self.keys.push((key, flags));
+        if self.keys.len() > LINEAR {
+            if self.index.is_empty() {
+                self.index = self.keys.iter().enumerate().map(|(i, k)| (k.0, i as u32)).collect();
+            } else {
+                self.index.insert(key, self.keys.len() as u32 - 1);
+            }
+        }
+    }
+}
+
+/// The layout of all objects that got the same properties in the same order.
+struct Shape {
+    proto: Option<Obj>,
+    table: Rc<RefCell<Table>>,
+    len: u32,
+    parent: u32,
+    next: HashMap<(Key, Flags), u32>,
+    marked: bool,
+}
+
+/// Objects used like a map, with many or with deleted properties.
+#[derive(Default)]
+pub struct Dictionary {
+    index: HashMap<Key, u32>,
+    entries: Vec<Option<(Key, Flags, Value)>>,
+    proto: Option<Obj>,
+}
+
+/// Marks an object with a dictionary; such objects are never cached.
+pub const NO_SHAPE: u32 = u32::MAX;
+const MAX_SHAPED: usize = 256;
+
+pub struct Object {
+    pub shape: u32,
+    /// Values in the order of the shape.
+    pub slots: Vec<Value>,
+    dictionary: Option<Box<Dictionary>>,
+    pub kind: Kind,
+    pub extensible: bool,
+    /// Elements of arrays: cannot be deleted, and cannot be changed.
+    pub sealed: bool,
+    pub frozen: bool,
+    /// Other objects inherit from it, so changes affect cached lookups.
+    is_proto: bool,
+    /// The name, length and prototype of a function that nobody asked for yet.
+    pub lazy: bool,
+    marked: bool,
+}
+
+struct Cell {
+    value: Value,
+    marked: bool,
+}
+
+/// A found property.
+#[derive(Clone, Debug)]
+pub struct Slot {
+    pub value: Value,
+    pub flags: Flags,
+}
+
+/// Collects what is still in use.
+#[derive(Default)]
+pub struct Marker {
+    objects: Vec<Obj>,
+    cells: Vec<CellId>,
+    keys: Vec<Key>,
+}
+
+impl Marker {
+    pub fn value(&mut self, v: &Value) {
+        match v {
+            Value::Obj(o) => self.objects.push(*o),
+            Value::Cell(c) => self.cells.push(*c),
+            Value::Sym(k) => self.keys.push(*k),
+            Value::Accessor(g, s) => self.objects.extend(g.iter().chain(s)),
+            _ => {}
+        }
+    }
+    pub fn object(&mut self, o: Obj) {
+        self.objects.push(o);
+    }
+    pub fn cell(&mut self, c: CellId) {
+        self.cells.push(c);
+    }
+    pub fn key(&mut self, k: Key) {
+        self.keys.push(k);
+    }
+    pub fn values<'a>(&mut self, v: impl IntoIterator<Item = &'a Value>) {
+        v.into_iter().for_each(|v| self.value(v));
+    }
+}
+
+pub struct Heap {
+    objects: Vec<Option<Object>>,
+    free: Vec<u32>,
+    cells: Vec<Option<Cell>>,
+    free_cells: Vec<u32>,
+    shapes: Vec<Option<Shape>>,
+    free_shapes: Vec<u32>,
+    /// The empty shape for every prototype.
+    roots: HashMap<Option<Obj>, u32>,
+    pub atoms: Atoms,
+    /// Changes whenever an inherited property might be found elsewhere.
+    pub epoch: u32,
+    /// Number of collections; shapes get new numbers afterwards.
+    pub generation: u32,
+    /// Bytes allocated since the last collection, roughly.
+    pub debt: usize,
+    limit: usize,
+}
+
+const MIN_LIMIT: usize = 4 << 20;
+
+impl Heap {
+    pub fn new(atoms: Atoms) -> Heap {
+        Heap {
+            objects: Vec::new(),
+            free: Vec::new(),
+            cells: Vec::new(),
+            free_cells: Vec::new(),
+            shapes: Vec::new(),
+            free_shapes: Vec::new(),
+            roots: HashMap::new(),
+            atoms,
+            epoch: 0,
+            generation: 0,
+            debt: 0,
+            limit: MIN_LIMIT,
+        }
+    }
+
+    // ---- Objects ----
+
+    pub fn get(&self, o: Obj) -> &Object {
+        self.objects[o.0 as usize].as_ref().expect("object is alive")
+    }
+
+    pub fn get_mut(&mut self, o: Obj) -> &mut Object {
+        self.objects[o.0 as usize].as_mut().expect("object is alive")
+    }
+
+    pub fn kind(&self, o: Obj) -> &Kind {
+        &self.get(o).kind
+    }
+
+    pub fn kind_mut(&mut self, o: Obj) -> &mut Kind {
+        &mut self.get_mut(o).kind
+    }
+
+    pub fn alloc(&mut self, proto: Option<Obj>, kind: Kind) -> Obj {
+        let shape = self.root_shape(proto);
+        self.debt += size_of::<Object>() + kind.size();
+        let object = Some(Object {
+            shape,
+            slots: Vec::new(),
+            dictionary: None,
+            kind,
+            extensible: true,
+            sealed: false,
+            frozen: false,
+            is_proto: false,
+            lazy: false,
+            marked: false,
+        });
+        match self.free.pop() {
+            Some(i) => {
+                self.objects[i as usize] = object;
+                Obj(i)
+            }
+            None => {
+                self.objects.push(object);
+                Obj(self.objects.len() as u32 - 1)
+            }
+        }
+    }
+
+    pub fn object_count(&self) -> usize {
+        self.objects.len() - self.free.len()
+    }
+
+    // ---- Shared variables ----
+
+    pub fn new_cell(&mut self, value: Value) -> CellId {
+        self.debt += size_of::<Cell>();
+        let cell = Some(Cell { value, marked: false });
+        match self.free_cells.pop() {
+            Some(i) => {
+                self.cells[i as usize] = cell;
+                CellId(i)
+            }
+            None => {
+                self.cells.push(cell);
+                CellId(self.cells.len() as u32 - 1)
+            }
+        }
+    }
+
+    pub fn cell(&self, c: CellId) -> &Value {
+        &self.cells[c.0 as usize].as_ref().expect("cell is alive").value
+    }
+
+    pub fn set_cell(&mut self, c: CellId, v: Value) {
+        self.cells[c.0 as usize].as_mut().expect("cell is alive").value = v;
+    }
+
+    // ---- Shapes ----
+
+    fn shape(&self, id: u32) -> &Shape {
+        self.shapes[id as usize].as_ref().expect("shape is alive")
+    }
+
+    fn shape_mut(&mut self, id: u32) -> &mut Shape {
+        self.shapes[id as usize].as_mut().expect("shape is alive")
+    }
+
+    fn add_shape(&mut self, s: Shape) -> u32 {
+        self.debt += size_of::<Shape>();
+        match self.free_shapes.pop() {
+            Some(i) => {
+                self.shapes[i as usize] = Some(s);
+                i
+            }
+            None => {
+                self.shapes.push(Some(s));
+                self.shapes.len() as u32 - 1
+            }
+        }
+    }
+
+    pub fn root_shape(&mut self, proto: Option<Obj>) -> u32 {
+        if let Some(s) = self.roots.get(&proto) {
+            return *s;
+        }
+        if let Some(p) = proto {
+            self.get_mut(p).is_proto = true;
+        }
+        let s = self.add_shape(Shape {
+            proto,
+            table: Rc::default(),
+            len: 0,
+            parent: NO_SHAPE,
+            next: HashMap::new(),
+            marked: false,
+        });
+        self.roots.insert(proto, s);
+        s
+    }
+
+    /// The shape with one more property.
+    fn extend(&mut self, id: u32, key: Key, flags: Flags) -> u32 {
+        let s = self.shape(id);
+        if let Some(n) = s.next.get(&(key, flags)) {
+            return *n;
+        }
+        let (proto, len) = (s.proto, s.len as usize);
+        let table = if s.table.borrow().keys.len() == len {
+            s.table.clone()
+        } else {
+            // Somebody else already continued differently from here.
+            let mut t = Table::default();
+            s.table.borrow().keys[..len].iter().for_each(|(k, f)| t.push(*k, *f));
+            Rc::new(RefCell::new(t))
+        };
+        table.borrow_mut().push(key, flags);
+        let new = Shape { proto, table, len: len as u32 + 1, parent: id, next: HashMap::new(), marked: false };
+        let new = self.add_shape(new);
+        self.shape_mut(id).next.insert((key, flags), new);
+        new
+    }
+
+    /// Where objects of a shape keep a property.
+    pub fn slot_in_shape(&self, shape: u32, key: Key) -> Option<(usize, Flags)> {
+        let s = self.shape(shape);
+        let t = s.table.borrow();
+        t.find(key, s.len as usize).map(|i| (i, t.keys[i].1))
+    }
+
+    pub fn proto(&self, o: Obj) -> Option<Obj> {
+        let o = self.get(o);
+        match &o.dictionary {
+            Some(d) => d.proto,
+            None => self.shape(o.shape).proto,
+        }
+    }
+
+    pub fn set_proto(&mut self, o: Obj, proto: Option<Obj>) {
+        if self.proto(o) == proto {
+            return;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if let Some(p) = proto {
+            self.get_mut(p).is_proto = true;
+        }
+        if let Some(d) = &mut self.get_mut(o).dictionary {
+            d.proto = proto;
+            return;
+        }
+        let keys = self.shaped_keys(o);
+        let mut shape = self.root_shape(proto);
+        for (k, f) in keys {
+            shape = self.extend(shape, k, f);
+        }
+        self.get_mut(o).shape = shape;
+    }
+
+    fn shaped_keys(&self, o: Obj) -> Vec<(Key, Flags)> {
+        let s = self.shape(self.get(o).shape);
+        s.table.borrow().keys[..s.len as usize].to_vec()
+    }
+
+    fn make_dictionary(&mut self, o: Obj) {
+        if self.get(o).dictionary.is_some() {
+            return;
+        }
+        let proto = self.proto(o);
+        let keys = self.shaped_keys(o);
+        let object = self.get_mut(o);
+        let slots = std::mem::take(&mut object.slots);
+        let entries: Vec<_> = keys.into_iter().zip(slots).map(|((k, f), v)| Some((k, f, v))).collect();
+        let index = entries.iter().flatten().enumerate().map(|(i, e)| (e.0, i as u32)).collect();
+        object.dictionary = Some(Box::new(Dictionary { index, entries, proto }));
+        object.shape = NO_SHAPE;
+        self.changed(o);
+    }
+
+    fn changed(&mut self, o: Obj) {
+        if self.get(o).is_proto {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+    }
+
+    // ---- Named properties, without the special cases of arrays and others ----
+
+    pub fn find(&self, o: Obj, key: Key) -> Option<Slot> {
+        let object = self.get(o);
+        if let Some(d) = &object.dictionary {
+            let i = *d.index.get(&key)? as usize;
+            return d.entries[i].as_ref().map(|(_, flags, value)| Slot { value: value.clone(), flags: *flags });
+        }
+        let (i, flags) = self.slot_in_shape(object.shape, key)?;
+        Some(Slot { value: object.slots[i].clone(), flags })
+    }
+
+    pub fn has(&self, o: Obj, key: Key) -> bool {
+        let object = self.get(o);
+        match &object.dictionary {
+            Some(d) => d.index.contains_key(&key),
+            None => self.slot_in_shape(object.shape, key).is_some(),
+        }
+    }
+
+    /// Changes the value of an existing property. Returns false if there is none.
+    pub fn store(&mut self, o: Obj, key: Key, value: Value) -> bool {
+        let shape = self.get(o).shape;
+        if shape != NO_SHAPE {
+            let Some((i, _)) = self.slot_in_shape(shape, key) else { return false };
+            self.get_mut(o).slots[i] = value;
+            return true;
+        }
+        let Some(d) = &mut self.get_mut(o).dictionary else { return false };
+        let Some(e) = d.index.get(&key).and_then(|i| d.entries[*i as usize].as_mut()) else { return false };
+        e.2 = value;
+        true
+    }
+
+    /// Creates or replaces a property.
+    pub fn put(&mut self, o: Obj, key: Key, value: Value, flags: Flags) {
+        let object = self.get(o);
+        if object.dictionary.is_none() {
+            match self.slot_in_shape(object.shape, key) {
+                Some((i, f)) if f == flags => {
+                    let was_accessor = matches!(object.slots[i], Value::Accessor(..));
+                    if was_accessor || matches!(value, Value::Accessor(..)) {
+                        self.changed(o);
+                    }
+                    self.get_mut(o).slots[i] = value;
+                    return;
+                }
+                Some((i, _)) => {
+                    // The same names with other flags: a different shape.
+                    let (proto, mut keys) = (self.proto(o), self.shaped_keys(o));
+                    keys[i].1 = flags;
+                    let mut shape = self.root_shape(proto);
+                    for (k, f) in keys {
+                        shape = self.extend(shape, k, f);
+                    }
+                    self.changed(o);
+                    let object = self.get_mut(o);
+                    object.shape = shape;
+                    object.slots[i] = value;
+                    return;
+                }
+                None if object.slots.len() < MAX_SHAPED => {
+                    let shape = self.extend(object.shape, key, flags);
+                    self.changed(o);
+                    self.debt += size_of::<Value>();
+                    let object = self.get_mut(o);
+                    object.shape = shape;
+                    object.slots.push(value);
+                    return;
+                }
+                None => self.make_dictionary(o),
+            }
+        }
+        self.changed(o);
+        self.debt += 48;
+        let Some(d) = &mut self.get_mut(o).dictionary else { return };
+        match d.index.get(&key) {
+            Some(i) => d.entries[*i as usize] = Some((key, flags, value)),
+            None => {
+                d.index.insert(key, d.entries.len() as u32);
+                d.entries.push(Some((key, flags, value)));
+            }
+        }
+    }
+
+    pub fn remove(&mut self, o: Obj, key: Key) {
+        if !self.has(o, key) {
+            return;
+        }
+        self.make_dictionary(o);
+        self.changed(o);
+        let Some(d) = &mut self.get_mut(o).dictionary else { return };
+        if let Some(i) = d.index.remove(&key) {
+            d.entries[i as usize] = None;
+        }
+        if d.entries.len() > 32 && d.index.len() * 2 < d.entries.len() {
+            d.entries.retain(Option::is_some);
+            d.index = d.entries.iter().flatten().enumerate().map(|(i, e)| (e.0, i as u32)).collect();
+        }
+    }
+
+    /// Numbers first, then names, then symbols, as the standard demands.
+    pub fn keys(&self, o: Obj) -> Vec<(Key, Flags)> {
+        let mut all = match &self.get(o).dictionary {
+            Some(d) => d.entries.iter().flatten().map(|e| (e.0, e.1)).collect(),
+            None => self.shaped_keys(o),
+        };
+        all.retain(|(k, _)| self.atoms.kind(*k) != AtomKind::Private);
+        let rank = |k: Key| match k.as_index() {
+            Some(i) => (0, i),
+            None if self.atoms.kind(k) == AtomKind::Symbol => (2, 0),
+            None => (1, 0),
+        };
+        if !all.is_sorted_by_key(|(k, _)| rank(*k)) {
+            all.sort_by_key(|(k, _)| rank(*k));
+        }
+        all
+    }
+
+    /// Changes the flags of all own properties, for `Object.freeze` and `seal`.
+    pub fn restrict(&mut self, o: Obj, freeze: bool) {
+        for (k, f) in self.keys(o) {
+            let Some(s) = self.find(o, k) else { continue };
+            let mut flags = f.set(Flags::CONFIGURABLE, false);
+            if freeze && !matches!(s.value, Value::Accessor(..)) {
+                flags = flags.set(Flags::WRITABLE, false);
+            }
+            self.put(o, k, s.value, flags);
+        }
+        let object = self.get_mut(o);
+        object.extensible = false;
+        object.sealed = true;
+        object.frozen |= freeze;
+    }
+
+    pub fn key(&mut self, name: &str) -> Key {
+        self.atoms.key(&Str::new(name))
+    }
+
+    // ---- Collecting ----
+
+    pub fn is_due(&self) -> bool {
+        self.debt > self.limit
+    }
+
+    /// Frees everything that cannot be reached from what `m` already holds.
+    pub fn collect(&mut self, mut m: Marker) {
+        // Entries of weak maps live only as long as their keys.
+        let mut weak: Vec<Obj> = Vec::new();
+        loop {
+            self.trace(&mut m, &mut weak);
+            for w in &weak {
+                if let Some(Some(o)) = self.objects.get(w.0 as usize)
+                    && let Kind::WeakMap(map) = &o.kind
+                {
+                    let alive = |k: &Obj| self.objects[k.0 as usize].as_ref().is_some_and(|k| k.marked);
+                    map.iter().filter(|(k, _)| alive(k)).for_each(|(_, v)| {
+                        let new = match v {
+                            Value::Obj(v) => !alive(v),
+                            Value::Undefined | Value::Null | Value::Bool(_) | Value::Num(_) | Value::Str(_) => false,
+                            _ => false,
+                        };
+                        if new {
+                            m.value(v);
+                        }
+                    });
+                }
+            }
+            if m.objects.is_empty() && m.cells.is_empty() {
+                break;
+            }
+        }
+        self.sweep(&weak);
+    }
+
+    fn trace(&mut self, m: &mut Marker, weak: &mut Vec<Obj>) {
+        loop {
+            if let Some(o) = m.objects.pop() {
+                let Some(Some(object)) = self.objects.get_mut(o.0 as usize) else { continue };
+                if std::mem::replace(&mut object.marked, true) {
+                    continue;
+                }
+                m.values(&object.slots);
+                object.kind.trace(m);
+                if matches!(object.kind, Kind::WeakMap(_) | Kind::WeakSet(_) | Kind::WeakRef(_)) {
+                    weak.push(o);
+                }
+                if let Some(d) = &object.dictionary {
+                    m.objects.extend(d.proto);
+                    d.entries.iter().flatten().for_each(|(k, _, v)| {
+                        self.atoms.mark(*k);
+                        m.value(v);
+                    });
+                    continue;
+                }
+                let mut shape = object.shape;
+                while shape != NO_SHAPE {
+                    let Some(Some(s)) = self.shapes.get_mut(shape as usize) else { break };
+                    if std::mem::replace(&mut s.marked, true) {
+                        break;
+                    }
+                    m.objects.extend(s.proto);
+                    // Parents hold a shorter part of the same names.
+                    if let Some((k, _)) = s.table.borrow().keys[..s.len as usize].last() {
+                        self.atoms.mark(*k);
+                    }
+                    shape = s.parent;
+                }
+            } else if let Some(c) = m.cells.pop() {
+                let Some(Some(cell)) = self.cells.get_mut(c.0 as usize) else { continue };
+                if !std::mem::replace(&mut cell.marked, true) {
+                    m.value(&cell.value);
+                }
+            } else {
+                m.keys.drain(..).for_each(|k| self.atoms.mark(k));
+                return;
+            }
+        }
+    }
+
+    fn sweep(&mut self, weak: &[Obj]) {
+        for w in weak {
+            let Some(mut kind) = self.objects[w.0 as usize].as_mut().map(|o| std::mem::take(&mut o.kind)) else {
+                continue;
+            };
+            let alive = |k: &Obj| self.objects[k.0 as usize].as_ref().is_some_and(|k| k.marked);
+            match &mut kind {
+                Kind::WeakMap(m) => m.retain(|k, _| alive(k)),
+                Kind::WeakSet(s) => s.retain(alive),
+                Kind::WeakRef(r) => *r = r.filter(alive),
+                _ => {}
+            }
+            self.get_mut(*w).kind = kind;
+        }
+        let mut live = 0;
+        for (i, slot) in self.objects.iter_mut().enumerate() {
+            let Some(o) = slot else { continue };
+            if std::mem::replace(&mut o.marked, false) {
+                live += size_of::<Object>() + o.kind.size() + o.slots.capacity() * size_of::<Value>();
+            } else {
+                *slot = None;
+                self.free.push(i as u32);
+            }
+        }
+        for (i, slot) in self.cells.iter_mut().enumerate() {
+            let Some(c) = slot else { continue };
+            if !std::mem::replace(&mut c.marked, false) {
+                *slot = None;
+                self.free_cells.push(i as u32);
+            }
+        }
+        let dead: Vec<u32> = (0..self.shapes.len() as u32)
+            .filter(|i| self.shapes[*i as usize].as_ref().is_some_and(|s| !s.marked))
+            .collect();
+        for i in dead {
+            self.shapes[i as usize] = None;
+            self.free_shapes.push(i);
+        }
+        let shapes = &self.shapes;
+        let alive = |i: &u32| shapes[*i as usize].is_some();
+        self.roots.retain(|_, s| alive(s));
+        let stale: Vec<(u32, (Key, Flags))> = shapes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| Some((i as u32, s.as_ref()?)))
+            .flat_map(|(i, s)| s.next.iter().filter(|(_, n)| !alive(n)).map(move |(k, _)| (i, *k)))
+            .collect();
+        for (i, k) in stale {
+            self.shape_mut(i).next.remove(&k);
+        }
+        for s in self.shapes.iter_mut().flatten() {
+            s.marked = false;
+            // Names only dead shapes used may be gone.
+            let (mut t, len) = (s.table.borrow_mut(), s.len as usize);
+            if Rc::strong_count(&s.table) == 1 && t.keys.len() > len {
+                for (k, _) in t.keys.split_off(len) {
+                    t.index.remove(&k);
+                }
+            }
+        }
+        self.atoms.sweep();
+        // Numbers of freed shapes are used again: nothing cached is valid.
+        self.generation = self.generation.wrapping_add(1);
+        self.debt = 0;
+        self.limit = live.max(MIN_LIMIT);
+    }
+}

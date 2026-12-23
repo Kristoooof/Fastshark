@@ -5,6 +5,8 @@
 
 pub mod ast;
 pub mod bigint;
+pub mod code;
+pub mod compiler;
 pub mod lexer;
 pub mod parser;
 pub mod value;
