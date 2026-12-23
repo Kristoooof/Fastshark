@@ -780,7 +780,7 @@ impl Compiler {
         }
         for (pos, f) in functions() {
             let Some(name) = &f.name else { continue };
-            self.function(f, None)?;
+            self.declared_function(f)?;
             match self.lookup(name) {
                 Place::Local(s, _) => self.emit(Op::SetLocal(s)),
                 _ => self.set_variable(name, pos),
@@ -2238,6 +2238,14 @@ impl Compiler {
         // The name of an expression is visible inside of it.
         let own = f.name.as_ref().filter(|_| f.kind == FunctionKind::Normal);
         let code = self.function_code(f, name, own)?;
+        self.closure(code);
+        Ok(())
+    }
+
+    /// The name of a declaration belongs to the scope around it, where it may
+    /// be given another value.
+    fn declared_function(&mut self, f: &Function) -> Result<()> {
+        let code = self.function_code(f, None, None)?;
         self.closure(code);
         Ok(())
     }

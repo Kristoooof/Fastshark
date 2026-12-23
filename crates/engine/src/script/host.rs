@@ -1540,6 +1540,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("referrer", text_value(w.referrer.as_ref().map_or("", |r| r.as_str()))),
         ("secure", Value::Bool(matches!(w.url.scheme(), "https" | "file") || w.url.host_str() == Some("localhost"))),
         ("origin", num(started.as_millis() as f64)),
+        ("zone", text_value(&iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into()))),
         ("agent", text_value(&crate::net::user_agent())),
         (
             "platform",

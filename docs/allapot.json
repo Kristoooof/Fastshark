@@ -1,6 +1,6 @@
 {
   "most": 4,
-  "dolog": "JavaScript: a szkriptek elérik az oldalt, jön az ablak bekötése",
+  "dolog": "JavaScript: valódi oldalak működnek; sebesség és memória",
   "lepesek": [
     {
       "nev": "Alap",
@@ -20,7 +20,7 @@
     {
       "nev": "JavaScript",
       "suly": 25,
-      "kesz": 70
+      "kesz": 82
     },
     {
       "nev": "Elszigetelés és stabilitás",

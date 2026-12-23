@@ -693,6 +693,7 @@ dependencies = [
  "encoding_rs",
  "fastshark-js",
  "fontdb",
+ "iana-time-zone",
  "image",
  "psl",
  "reqwest",

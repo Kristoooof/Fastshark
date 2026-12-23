@@ -81,3 +81,7 @@ fn layout() {
 fn web() {
     compare("web");
 }
+#[test]
+fn intl() {
+    compare("intl");
+}

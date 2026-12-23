@@ -787,7 +787,7 @@ element('HTMLProgressElement', 'progress', '', class extends HTMLElement { get v
 element('HTMLMeterElement', 'meter', 'low high optimum min', class extends HTMLElement { get value() { return +this.getAttribute('value') || 0; } set value(v) { this.setAttribute('value', v); } get max() { return +this.getAttribute('max') || 1; } set max(v) { this.setAttribute('max', v); } });
 element('HTMLPictureElement', 'picture'); element('HTMLMapElement', 'map', 'name'); element('HTMLObjectElement', 'object', 'data:u type name width height'); element('HTMLEmbedElement', 'embed', 'src:u type width height'); element('HTMLParamElement', 'param', 'name value'); element('HTMLSlotElement', 'slot', 'name', class extends HTMLElement { assignedNodes() { return []; } assignedElements() { return []; } }); element('HTMLFontElement', 'font', 'color face size'); element('HTMLMarqueeElement', 'marquee');
 const Unknown = element('HTMLUnknownElement', '');
-for (const n of 'Path:path Circle:circle Rect:rect Line:line Polygon:polygon Polyline:polyline Ellipse:ellipse G:g Defs:defs Use:use Text:text TSpan:tspan Image:image Symbol:symbol LinearGradient:lineargradient RadialGradient:radialgradient Stop:stop ClipPath:clippath Mask:mask Pattern:pattern Filter:filter ForeignObject:foreignobject'.split(' ')) { const [a, b] = n.split(':'); element(`SVG${a}Element`, 'svg:' + b, '', null, SVGGraphicsElement); }
+for (const n of 'Path:path Circle:circle Rect:rect Line:line Polygon:polygon Polyline:polyline Ellipse:ellipse G:g Defs:defs Use:use Text:text TSpan:tspan Image:image Symbol:symbol LinearGradient:lineargradient RadialGradient:radialgradient Stop:stop ClipPath:clippath Mask:mask Pattern:pattern Filter:filter ForeignObject:foreignobject A:a View:view Marker:marker TextPath:textpath Title:title Desc:desc Style:style Script:script Animate:animate AnimateTransform:animatetransform Metadata:metadata'.split(' ')) { const [a, b] = n.split(':'); element(`SVG${a}Element`, 'svg:' + b, '', null, SVGGraphicsElement); }
 tags['svg:svg'] = SVGSVGElement.prototype;
 Object.assign(tags, { '*': HTMLElement.prototype, '?': Unknown.prototype, 'svg:*': SVGElement.prototype, 'math:*': MathMLElement.prototype, '#text': Text.prototype, '#comment': Comment.prototype, '#fragment': DocumentFragment.prototype });
 
@@ -1607,6 +1607,67 @@ define('console', {
   time(l = 'default') { timers[l] = now(); }, timeLog(l = 'default') { $.log('log', `${l}: ${(now() - timers[l]).toFixed(2)} ms`); }, timeEnd(l = 'default') { if (l in timers) { this.timeLog(l); delete timers[l]; } },
   clear() {}, profile() {}, profileEnd() {}, timeStamp() {}, createTask: () => ({ run: f => f() }),
 });
+
+// ---- Languages ----
+
+// Only as much as pages commonly use; numbers and dates come from the engine.
+const { toLocaleString: showNumber } = Number.prototype, { toLocaleString: showDate, toLocaleDateString: showDay } = Date.prototype;
+const localeOf = l => { const v = l === undefined || l === null ? languages[0] : Array.isArray(l) ? l.length ? String(l[0]) : languages[0] : String(l); if (!/^[a-z]{2,8}([-_][\da-z]{1,8})*$/i.test(v)) throw new RangeError(`Incorrect locale information provided`); return v.replace(/_/g, '-'); };
+const DATE_PARTS = ['weekday', 'era', 'year', 'month', 'day', 'dayPeriod', 'hour', 'minute', 'second'];
+const intl = (name, methods, defaults = () => ({})) => {
+  const c = { [name]: function (locale, options) {
+    const o = Object.create(c.prototype);
+    hidden(o, S, { locale: localeOf(locale), options: { ...defaults(options || {}), ...options } });
+    for (const k of ['format', 'compare']) if (k in methods) hidden(o, k, methods[k].bind(o));
+    return o;
+  } }[name];
+  for (const k in methods) if (k !== 'format' && k !== 'compare') hidden(c.prototype, k, methods[k]);
+  hidden(c.prototype, 'constructor', c);
+  if (!methods.resolvedOptions) hidden(c.prototype, 'resolvedOptions', function () { return { locale: this[S].locale, ...this[S].options }; });
+  hidden(c, 'supportedLocalesOf', l => l === undefined ? [] : [].concat(l).map(localeOf));
+  Object.defineProperty(c.prototype, Symbol.toStringTag, { value: 'Intl.' + name });
+  return c;
+};
+const isHungarian = o => /^hu\b/i.test(o[S].locale);
+const UNITS = { second: 'másodperc', minute: 'perc', hour: 'óra', day: 'nap', week: 'hét', month: 'hónap', quarter: 'negyedév', year: 'év' };
+const PAST = { second: 'másodperccel', minute: 'perccel', hour: 'órával', day: 'nappal', week: 'héttel', month: 'hónappal', quarter: 'negyedévvel', year: 'évvel' };
+const FUTURE = { second: 'másodperc múlva', minute: 'perc múlva', hour: 'óra múlva', day: 'nap múlva', week: 'hét múlva', month: 'hónap múlva', quarter: 'negyedév múlva', year: 'év múlva' };
+const joined = (list, o, hu) => { const l = [...list].map(String), last = o.type === 'disjunction' ? hu ? 'vagy' : 'or' : hu ? 'és' : 'and'; return l.length < 2 ? l.join('') : l.length === 2 ? `${l[0]} ${last} ${l[1]}` : `${l.slice(0, -1).join(', ')}${hu ? '' : ','} ${last} ${l[l.length - 1]}`; };
+const dateText = (o, d) => { const { options, locale } = o[S], v = d === undefined ? new Date() : new Date(d); if (isNaN(v)) throw new RangeError('Invalid time value'); const any = Object.keys(options).some(k => DATE_PARTS.includes(k) || /Style$/.test(k)); return any ? showDate.call(v, locale, options) : showDay.call(v, locale, options); };
+const Intl = {
+  NumberFormat: intl('NumberFormat', {
+    format(n) { return showNumber.call(typeof n === 'bigint' ? Number(n) : +n, this[S].locale, this[S].options); },
+    formatToParts(n) { return (this.format(n).match(/\d+|[^\d]/gu) || []).reduce((l, t) => { const seen = l.some(p => p.type === 'decimal'); l.push({ type: /\d/.test(t) ? seen ? 'fraction' : 'integer' : t === '-' ? 'minusSign' : t === '%' ? 'percentSign' : /[.,]/.test(t) ? 'decimal' : /\s/.test(t) ? 'group' : 'currency', value: t }); return l; }, []); },
+  }, () => ({ style: 'decimal', numberingSystem: 'latn' })),
+  DateTimeFormat: intl('DateTimeFormat', {
+    format(d) { return dateText(this, d); },
+    formatToParts(d) {
+      const { options, locale } = this[S], v = d === undefined ? new Date() : new Date(d), text = dateText(this, d), names = {};
+      const zone = options.timeZone ? { timeZone: options.timeZone } : {};
+      const wanted = DATE_PARTS.filter(k => options[k]);
+      for (const k of wanted.length ? wanted : ['year', 'month', 'day']) names[k] = showDate.call(v, locale, { ...zone, [k]: options[k] || 'numeric', ...(k === 'hour' ? { hour12: options.hour12 } : {}) }).replace(/[^\p{L}\d]+$/u, '').replace(/\s?[AP]M$/, '');
+      return (text.match(/[\p{L}\d]+|[^\p{L}\d]+/gu) || []).map(value => { const k = Object.keys(names).find(k => names[k] === value || +names[k] === +value); if (k) delete names[k]; return { type: k || (/^[AP]M$/.test(value) ? 'dayPeriod' : 'literal'), value }; });
+    },
+    formatRange(a, b) { return `${dateText(this, a)} – ${dateText(this, b)}`; },
+    resolvedOptions() { return { locale: this[S].locale, calendar: 'gregory', numberingSystem: 'latn', timeZone: $.zone, ...this[S].options }; },
+  }),
+  Collator: intl('Collator', { compare(a, b) { a = String(a); b = String(b); if (this[S].options.numeric) { const x = a.split(/(\d+)/), y = b.split(/(\d+)/); for (let i = 0; i < Math.min(x.length, y.length); i++) { const d = i % 2 ? x[i] - y[i] : x[i].localeCompare(y[i]); if (d) return d < 0 ? -1 : 1; } return Math.sign(x.length - y.length); } return this[S].options.sensitivity === 'base' ? a.toLowerCase().localeCompare(b.toLowerCase()) : a.localeCompare(b); } }, () => ({ usage: 'sort', sensitivity: 'variant' })),
+  PluralRules: intl('PluralRules', { select(n) { if (this[S].options.type === 'ordinal') { if (isHungarian(this)) return n === 1 || n === 5 ? 'one' : 'other'; const a = n % 10, b = n % 100; return a === 1 && b !== 11 ? 'one' : a === 2 && b !== 12 ? 'two' : a === 3 && b !== 13 ? 'few' : 'other'; } return Math.abs(n) === 1 ? 'one' : 'other'; } }, () => ({ type: 'cardinal' })),
+  RelativeTimeFormat: intl('RelativeTimeFormat', { format(n, unit) {
+    unit = String(unit).replace(/s$/, ''); const past = n < 0 || Object.is(n, -0), v = showNumber.call(Math.abs(n), this[S].locale), hu = isHungarian(this);
+    if (!(unit in UNITS)) throw new RangeError(`Invalid unit argument for format() '${unit}'`);
+    if (this[S].options.numeric === 'auto') { const near = (hu ? { day: ['tegnap', 'ma', 'holnap'], year: ['előző év', 'ez az év', 'következő év'], month: ['előző hónap', 'ez a hónap', 'következő hónap'], week: ['múlt hét', 'ez a hét', 'következő hét'], second: [, 'most'] } : { day: ['yesterday', 'today', 'tomorrow'], year: ['last year', 'this year', 'next year'], month: ['last month', 'this month', 'next month'], week: ['last week', 'this week', 'next week'], second: [, 'now'] })[unit]; if (near && near[n + 1]) return near[n + 1]; }
+    return hu ? past ? `${v} ${PAST[unit]} ezelőtt` : `${v} ${FUTURE[unit]}` : past ? `${v} ${unit}${Math.abs(n) === 1 ? '' : 's'} ago` : `in ${v} ${unit}${Math.abs(n) === 1 ? '' : 's'}`;
+  }, formatToParts(n, unit) { return [{ type: 'literal', value: this.format(n, unit) }]; } }, () => ({ style: 'long', numeric: 'always' })),
+  ListFormat: intl('ListFormat', { format(l) { return joined(l, this[S].options, isHungarian(this)); } }, () => ({ type: 'conjunction', style: 'long' })),
+  DisplayNames: intl('DisplayNames', { of(code) { return String(code); } }),
+  Segmenter: intl('Segmenter', { segment(text) { const word = this[S].options.granularity === 'word', re = word ? /[\p{L}\p{N}_']+|\s+|./gsu : /\r\n|\P{M}(?:\p{M}|\u200d\P{M}|[\ufe0f\u{1f3fb}-\u{1f3ff}])*|./gsu, l = [...String(text).matchAll(re)].map(m => ({ segment: m[0], index: m.index, input: text, ...(word ? { isWordLike: /[\p{L}\p{N}]/u.test(m[0]) } : {}) })); return { [Symbol.iterator]: () => l.values(), containing: i => l.find(s => i >= s.index && i < s.index + s.segment.length) }; } }, () => ({ granularity: 'grapheme' })),
+  Locale: class Locale { constructor(t) { const v = localeOf(t).split('-'); this.baseName = v.join('-'); this.language = v[0].toLowerCase(); this.region = v.find((x, i) => i && /^([A-Z]{2}|\d{3})$/i.test(x)); this.script = v.find((x, i) => i && /^[A-Z]{4}$/i.test(x)); } maximize() { return this; } minimize() { return this; } toString() { return this.baseName; } },
+  getCanonicalLocales: l => l === undefined ? [] : [].concat(l).map(localeOf),
+  supportedValuesOf: () => [],
+};
+Object.defineProperty(Intl, Symbol.toStringTag, { value: 'Intl', configurable: true });
+define('Intl', Intl);
 
 // ---- What Rust calls ----
 

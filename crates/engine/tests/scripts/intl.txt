@@ -1,0 +1,10 @@
+number = ["1,234,567.891","1 234 567,891","-$5.00","2.3","26%"]
+parts = [{"type":"minusSign","value":"-"},{"type":"integer","value":"1"},{"type":"decimal","value":"."},{"type":"fraction","value":"5"}]
+dates = ["2/9/2024","2024. 02. 09.","February 9, 2024","2024. február 9.","03:04 PM"]
+date parts = [{"type":"month","value":"2"},{"type":"literal","value":"/"},{"type":"day","value":"9"},{"type":"literal","value":"/"},{"type":"year","value":"2024"}]
+plural = ["one","other","one","two","other"]
+relative = ["yesterday","in 3 hours","2 weeks ago","3 nappal ezelőtt","2 óra múlva"]
+list = ["a, b, and c","a vagy b"]
+collator = [["a1","a2","a10"],["a","á","b","c","z"]]
+segments = 4
+misc = [["en-US"],"string","hu","[object Intl]",true]

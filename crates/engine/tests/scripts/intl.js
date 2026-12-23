@@ -1,0 +1,10 @@
+check('number', () => [new Intl.NumberFormat('en-US').format(1234567.891), new Intl.NumberFormat('hu-HU').format(1234567.891), new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(-5), new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 }).format(2.25), new Intl.NumberFormat('en-US', { style: 'percent' }).format(0.256)]);
+check('parts', () => new Intl.NumberFormat('en-US').formatToParts(-1.5));
+check('dates', () => { const d = new Date(Date.UTC(2024, 1, 9, 15, 4)); const f = (l, o) => new Intl.DateTimeFormat(l, { timeZone: 'UTC', ...o }).format(d); return [f('en-US'), f('hu-HU'), f('en-US', { year: 'numeric', month: 'long', day: 'numeric' }), f('hu-HU', { year: 'numeric', month: 'long', day: 'numeric' }), f('en-US', { hour: '2-digit', minute: '2-digit' })]; });
+check('date parts', () => new Intl.DateTimeFormat('en-US', { timeZone: 'UTC' }).formatToParts(new Date(Date.UTC(2024, 1, 9))));
+check('plural', () => { const p = new Intl.PluralRules('en'), o = new Intl.PluralRules('en', { type: 'ordinal' }); return [p.select(1), p.select(2), o.select(1), o.select(22), o.select(13)]; });
+check('relative', () => { const r = new Intl.RelativeTimeFormat('en', { numeric: 'auto' }), h = new Intl.RelativeTimeFormat('hu'); return [r.format(-1, 'day'), r.format(3, 'hours'), r.format(-2, 'week'), h.format(-3, 'day'), h.format(2, 'hour')]; });
+check('list', () => [new Intl.ListFormat('en').format(['a', 'b', 'c']), new Intl.ListFormat('hu', { type: 'disjunction' }).format(['a', 'b'])]);
+check('collator', () => [['a10', 'a2', 'a1'].sort(new Intl.Collator('en', { numeric: true }).compare), ['b', 'á', 'a', 'z', 'c'].sort(new Intl.Collator('hu').compare)]);
+check('segments', () => [...new Intl.Segmenter('en', { granularity: 'grapheme' }).segment('ae\u0301👨‍👩‍👧x')].map(s => s.segment).length);
+check('misc', () => [Intl.getCanonicalLocales('en-US'), typeof Intl.DateTimeFormat().resolvedOptions().timeZone, new Intl.Locale('hu-HU').language, Object.prototype.toString.call(Intl), new Intl.NumberFormat('en') instanceof Intl.NumberFormat]);
