@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="hu">
+<meta charset="utf-8">
+<title>Alap tesztoldal</title>
+<style>
+  :root { --brand: #00658a; --gap: 16px }
+  body { font: 16px/1.5 Arial, sans-serif; margin: 0; color: #222 }
+  header { display: flex; align-items: center; gap: var(--gap); padding: 12px 24px; background: var(--brand); color: #fff }
+  header a { color: inherit; text-decoration: none }
+  header nav { margin-left: auto; display: flex; gap: 20px }
+  main { max-width: 900px; margin: 24px auto; padding: 0 24px }
+  .cards { display: flex; flex-wrap: wrap; gap: var(--gap) }
+  .card { flex: 1 1 220px; border: 1px solid #ccc; border-radius: 8px; padding: 16px; box-sizing: border-box }
+  .card h3 { margin: 0 0 8px }
+  .badge { background: #ffd54a; border-radius: 10px; padding: 2px 8px; font-size: 12px }
+  .hero { background: linear-gradient(90deg, #00658a, #7fd1e8); height: 60px; border-radius: 12px; margin: 16px 0; position: relative }
+  .hero b { position: absolute; right: 16px; bottom: 8px; color: #fff }
+  table.data { border-collapse: collapse; width: 100% }
+  table.data td, table.data th { border: 1px solid #bbb; padding: 6px 10px; text-align: left }
+  blockquote { border-left: 4px solid var(--brand); margin: 16px 0; padding: 4px 16px; background: #eef6f9 }
+</style>
+<header><b>Fastshark</b> <span>teszt</span><nav><a href="#a">Kezdőlap</a><a href="#b">Árak</a><a href="#c">Kapcsolat</a></nav></header>
+<main>
+  <h1>Árvíztűrő tükörfúrógép</h1>
+  <p>Ez egy <b>félkövér</b>, egy <i>dőlt</i>, egy <a href="#">hivatkozás</a>, egy <code>kód()</code> és egy <span class="badge">jelvény</span> egy
+     hosszabb bekezdésben, amelynek több sorba kell törnie, hogy a sortörést és a sormagasságot is össze lehessen vetni.</p>
+  <div class="hero"><b>Átmenet</b></div>
+  <div class="cards">
+    <div class="card"><h3>Első</h3>Rövid szöveg.</div>
+    <div class="card"><h3>Második</h3>Ez egy kicsit hosszabb szöveg, amely két sorba törik.</div>
+    <div class="card"><h3>Harmadik</h3><button>Gomb</button> <input placeholder="Név"></div>
+  </div>
+  <ul><li>Egy</li><li>Kettő<ol><li>Beágyazott</li><li>Számozott</li></ol></li></ul>
+  <blockquote>Idézet, bal oldali szegéllyel.</blockquote>
+  <table class="data"><tr><th>Név<th>Mennyiség<th>Megjegyzés<tr><td>Cápa<td>3<td>Gyors<tr><td colspan=2>Összevont cella<td>H<sub>2</sub>O, x<sup>2</sup></table>
+  <pre>fn main() {
+    println!("szia");
+}</pre>
+</main>

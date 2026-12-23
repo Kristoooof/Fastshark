@@ -1,0 +1,459 @@
+//! Style sheets: rules, media queries, cascade layers and the rule index.
+
+use super::property::{Declaration, Property, parse_declaration};
+use super::selector::{Key, Selector, parse_list};
+use super::syntax::{Cv, parse_values, scan_until, split_commas, strip_comments, words};
+use super::values::{Calc, UnitContext, length};
+use std::collections::HashMap;
+
+#[derive(Debug)]
+pub struct Rule {
+    pub selectors: Vec<Selector>,
+    pub declarations: Vec<Declaration>,
+    /// Index into [`Stylesheet::media`].
+    media: Option<u32>,
+    /// Cascade layer; unlayered rules win and use `u16::MAX`.
+    pub layer: u16,
+    pub has_important: bool,
+}
+
+#[derive(Debug)]
+struct Media {
+    query: MediaQuery,
+    parent: Option<u32>,
+}
+
+/// Parsed sheet, shared by every tab that uses the same bytes.
+#[derive(Debug, Default)]
+pub struct Stylesheet {
+    pub rules: Vec<Rule>,
+    media: Vec<Media>,
+    /// `@import`ed URLs with their media query.
+    pub imports: Vec<(String, MediaQuery)>,
+    layers: Vec<String>,
+    index: Index,
+    source_len: usize,
+}
+
+/// `(rule, selector)` pairs by the key of the rightmost compound.
+#[derive(Debug, Default)]
+struct Index {
+    id: HashMap<Box<str>, Vec<(u32, u16)>>,
+    class: HashMap<Box<str>, Vec<(u32, u16)>>,
+    tag: HashMap<Box<str>, Vec<(u32, u16)>>,
+    any: Vec<(u32, u16)>,
+}
+
+/// The environment media queries are evaluated against.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport {
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum MediaQuery {
+    Const(bool),
+    MinWidth(f32),
+    MaxWidth(f32),
+    MinHeight(f32),
+    MaxHeight(f32),
+    Landscape(bool),
+    Not(Box<MediaQuery>),
+    All(Vec<MediaQuery>),
+    Any(Vec<MediaQuery>),
+}
+
+impl MediaQuery {
+    pub fn parse(src: &str) -> MediaQuery {
+        if src.trim().is_empty() {
+            return MediaQuery::Const(true);
+        }
+        let v = parse_values(src);
+        MediaQuery::Any(split_commas(&v).map(one_query).collect())
+    }
+
+    pub fn matches(&self, v: Viewport) -> bool {
+        match self {
+            MediaQuery::Const(b) => *b,
+            MediaQuery::MinWidth(w) => v.width >= *w,
+            MediaQuery::MaxWidth(w) => v.width <= *w,
+            MediaQuery::MinHeight(h) => v.height >= *h,
+            MediaQuery::MaxHeight(h) => v.height <= *h,
+            MediaQuery::Landscape(l) => (v.width >= v.height) == *l,
+            MediaQuery::Not(q) => !q.matches(v),
+            MediaQuery::All(q) => q.iter().all(|q| q.matches(v)),
+            MediaQuery::Any(q) => q.iter().any(|q| q.matches(v)),
+        }
+    }
+}
+
+fn media_length(v: &Cv) -> Option<f32> {
+    // Relative units in media queries refer to the initial font size.
+    let u = UnitContext { em: 16.0, rem: 16.0, vw: 0.0, vh: 0.0 };
+    length(v).map(|c: Calc| c.compute(&u).resolve(0.0))
+}
+
+fn one_query(v: &[Cv]) -> MediaQuery {
+    let w = words(v);
+    let mut all = Vec::new();
+    let mut any: Vec<MediaQuery> = Vec::new();
+    let (mut negate_all, mut negate_next) = (false, false);
+    for (i, c) in w.iter().enumerate() {
+        let q = match c {
+            Cv::Ident(k) => match k.to_ascii_lowercase().as_str() {
+                "and" | "only" => continue,
+                "or" => {
+                    any.push(MediaQuery::All(std::mem::take(&mut all)));
+                    continue;
+                }
+                "not" => {
+                    // `not screen and …` negates everything, `not (…)` one feature.
+                    if matches!(w.get(i + 1), Some(Cv::Ident(_))) {
+                        negate_all = true
+                    } else {
+                        negate_next = true
+                    }
+                    continue;
+                }
+                "all" | "screen" => MediaQuery::Const(true),
+                _ => MediaQuery::Const(false),
+            },
+            Cv::Paren(inner) => feature(inner),
+            _ => MediaQuery::Const(false),
+        };
+        all.push(if std::mem::take(&mut negate_next) { MediaQuery::Not(Box::new(q)) } else { q });
+    }
+    let mut q = MediaQuery::All(all);
+    if !any.is_empty() {
+        any.push(q);
+        q = MediaQuery::Any(any);
+    }
+    if negate_all { MediaQuery::Not(Box::new(q)) } else { q }
+}
+
+fn feature(v: &[Cv]) -> MediaQuery {
+    let w = words(v);
+    if w.iter().any(|c| matches!(c, Cv::Paren(_))) {
+        return one_query(v);
+    }
+    let Some(colon) = w.iter().position(|c| **c == Cv::Delim(':')) else {
+        if w.iter().any(|c| matches!(c, Cv::Delim('<' | '>' | '='))) {
+            return range(&w);
+        }
+        // Boolean context.
+        return MediaQuery::Const(matches!(
+            w.first().and_then(|c| c.ident()),
+            Some("color" | "width" | "height" | "hover" | "pointer" | "any-hover" | "any-pointer" | "scripting")
+        ));
+    };
+    let name = w.first().and_then(|c| c.ident()).unwrap_or_default().to_ascii_lowercase();
+    let Some(value) = w.get(colon + 1) else { return MediaQuery::Const(false) };
+    let len = |f: fn(f32) -> MediaQuery| media_length(value).map_or(MediaQuery::Const(false), f);
+    match name.as_str() {
+        "min-width" | "min-device-width" => len(MediaQuery::MinWidth),
+        "max-width" | "max-device-width" => len(MediaQuery::MaxWidth),
+        "min-height" => len(MediaQuery::MinHeight),
+        "max-height" => len(MediaQuery::MaxHeight),
+        "orientation" => MediaQuery::Landscape(value.is("landscape")),
+        "prefers-color-scheme" => MediaQuery::Const(value.is("light")),
+        "prefers-reduced-motion" => MediaQuery::Const(value.is("reduce")),
+        "prefers-contrast" | "prefers-reduced-transparency" => MediaQuery::Const(value.is("no-preference")),
+        "hover" | "any-hover" => MediaQuery::Const(value.is("hover")),
+        "pointer" | "any-pointer" => MediaQuery::Const(value.is("fine")),
+        // There is no script engine yet, so pages may show their fallback.
+        "scripting" => MediaQuery::Const(value.is("none")),
+        _ => MediaQuery::Const(false),
+    }
+}
+
+/// `(width >= 40em)` and `(400px <= width < 700px)`.
+fn range(w: &[&Cv]) -> MediaQuery {
+    let mut operands: Vec<&Cv> = Vec::new();
+    let mut ops: Vec<(bool, bool)> = Vec::new(); // (less, or_equal)
+    for c in w {
+        match c {
+            Cv::Delim('<') => ops.push((true, false)),
+            Cv::Delim('>') => ops.push((false, false)),
+            Cv::Delim('=') => {
+                if let Some(o) = ops.last_mut() {
+                    o.1 = true;
+                }
+            }
+            _ => operands.push(c),
+        }
+    }
+    let mut all = Vec::new();
+    for (i, (less, eq)) in ops.iter().enumerate() {
+        let (Some(a), Some(b)) = (operands.get(i), operands.get(i + 1)) else { return MediaQuery::Const(false) };
+        // Normalize to `feature OP value`.
+        let (name, value, less) = match (a.ident(), b.ident()) {
+            (Some(n), _) => (n, media_length(b), *less),
+            (_, Some(n)) => (n, media_length(a), !less),
+            _ => return MediaQuery::Const(false),
+        };
+        let Some(v) = value else { return MediaQuery::Const(false) };
+        let v = if *eq {
+            v
+        } else if less {
+            v - 0.01
+        } else {
+            v + 0.01
+        };
+        all.push(match (name, less) {
+            ("width", true) => MediaQuery::MaxWidth(v),
+            ("width", false) => MediaQuery::MinWidth(v),
+            ("height", true) => MediaQuery::MaxHeight(v),
+            ("height", false) => MediaQuery::MinHeight(v),
+            _ => MediaQuery::Const(false),
+        });
+    }
+    MediaQuery::All(all)
+}
+
+fn supports(v: &[Cv]) -> bool {
+    let w = words(v);
+    let mut result: Option<bool> = None;
+    let (mut op_or, mut negate) = (false, false);
+    for c in w {
+        let value = match c {
+            Cv::Ident(k) => {
+                match k.to_ascii_lowercase().as_str() {
+                    "not" => negate = true,
+                    "or" => op_or = true,
+                    "and" => op_or = false,
+                    _ => return false,
+                }
+                continue;
+            }
+            Cv::Paren(inner) => {
+                let iw = words(inner);
+                match (iw.first().and_then(|c| c.ident()), iw.get(1)) {
+                    (Some(name), Some(Cv::Delim(':'))) => supports_declaration(name, &iw[2..]),
+                    _ => supports(inner),
+                }
+            }
+            _ => false,
+        };
+        let value = value != std::mem::take(&mut negate);
+        result = Some(match result {
+            None => value,
+            Some(r) if op_or => r || value,
+            Some(r) => r && value,
+        });
+    }
+    result.unwrap_or(false)
+}
+
+fn supports_declaration(name: &str, value: &[&Cv]) -> bool {
+    if name.starts_with("--") {
+        return true;
+    }
+    // Pages use this to pick grid over their fallback; it is not there yet.
+    if value.iter().any(|c| c.is("grid") || c.is("subgrid")) {
+        return false;
+    }
+    let text = match value {
+        [Cv::Ident(k)] => k.clone(),
+        [Cv::Number(n)] => n.to_string(),
+        [Cv::Dim(n, u)] => format!("{n}{u}"),
+        [Cv::Percent(n)] => format!("{n}%"),
+        // Rarely anything but colour functions; an optimistic answer is best.
+        _ => return matches!(name, "color" | "background" | "background-color" | "width"),
+    };
+    !parse_declaration(name, &text).is_empty()
+}
+
+/// Parses the inside of `{ … }` or a `style` attribute.
+pub fn parse_declarations(src: &str) -> Vec<Declaration> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < src.len() {
+        let end = scan_until(src, pos, b";");
+        if let Some((name, value)) = src[pos..end].split_once(':') {
+            let name = name.trim();
+            let mut value = value.trim();
+            let mut important = false;
+            if let Some(i) = value.rfind('!')
+                && value[i + 1..].trim().eq_ignore_ascii_case("important")
+            {
+                important = true;
+                value = value[..i].trim_end();
+            }
+            let lower;
+            let name = if name.starts_with("--") {
+                name
+            } else {
+                lower = name.to_ascii_lowercase();
+                &lower
+            };
+            out.extend(parse_declaration(name, value).into_iter().map(|property| Declaration { property, important }));
+        }
+        pos = end + 1;
+    }
+    out.shrink_to_fit();
+    out
+}
+
+impl Stylesheet {
+    pub fn parse(src: &str) -> Stylesheet {
+        let src = strip_comments(src.trim_start_matches('\u{feff}'));
+        let mut s = Stylesheet { source_len: src.len(), ..Default::default() };
+        s.block(&src, None, None, "", 0);
+        s.rules.shrink_to_fit();
+        s.build_index();
+        s
+    }
+
+    fn layer(&mut self, name: &str) -> u16 {
+        let i = self.layers.iter().position(|l| l == name).unwrap_or_else(|| {
+            self.layers.push(name.to_string());
+            self.layers.len() - 1
+        });
+        i.min(u16::MAX as usize - 1) as u16
+    }
+
+    fn block(&mut self, src: &str, media: Option<u32>, layer: Option<u16>, layer_name: &str, depth: u32) {
+        if depth > 16 {
+            return;
+        }
+        let mut pos = 0;
+        while pos < src.len() {
+            let end = scan_until(src, pos, b"{;}");
+            let prelude = src[pos..end].trim();
+            // `<!--` and `-->` may wrap old inline sheets.
+            let prelude = prelude.trim_start_matches("<!--").trim_start_matches("-->").trim();
+            if src.as_bytes().get(end) != Some(&b'{') {
+                self.statement(prelude, media);
+                pos = end + 1;
+                continue;
+            }
+            let close = scan_until(src, end + 1, b"}");
+            let body = &src[end + 1..close];
+            pos = close + 1;
+            let Some(at) = prelude.strip_prefix('@') else {
+                self.style_rule(prelude, body, media, layer);
+                continue;
+            };
+            let split = at.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).unwrap_or(at.len());
+            let (name, args) = at.split_at(split);
+            match name.to_ascii_lowercase().as_str() {
+                "media" => {
+                    self.media.push(Media { query: MediaQuery::parse(args), parent: media });
+                    let id = self.media.len() as u32 - 1;
+                    self.block(body, Some(id), layer, layer_name, depth + 1);
+                }
+                "supports" => {
+                    if supports(&parse_values(args)) {
+                        self.block(body, media, layer, layer_name, depth + 1);
+                    }
+                }
+                "layer" => {
+                    let args = args.trim();
+                    let mut full = if args.is_empty() { format!("#{}", self.layers.len()) } else { args.to_string() };
+                    if !layer_name.is_empty() {
+                        full = format!("{layer_name}.{full}");
+                    }
+                    let id = self.layer(&full);
+                    self.block(body, media, Some(id), &full, depth + 1);
+                }
+                _ => {} // @font-face, @keyframes, @container… come later
+            }
+        }
+    }
+
+    fn statement(&mut self, s: &str, media: Option<u32>) {
+        if let Some(names) = s.strip_prefix("@layer") {
+            for n in names.split(',') {
+                self.layer(n.trim());
+            }
+        } else if let Some(rest) = s.strip_prefix("@import") {
+            let v = parse_values(rest);
+            let url = match v.first() {
+                Some(Cv::Url(u) | Cv::Str(u)) => u.clone(),
+                _ => return,
+            };
+            let tail = &rest[scan_until(rest.trim_start(), 1, b" ").min(rest.len())..];
+            let query = if tail.trim_start().starts_with(['(', 's', 'a', 'p', 'n', 'o']) {
+                MediaQuery::parse(tail)
+            } else {
+                MediaQuery::Const(true)
+            };
+            if media.is_none() {
+                self.imports.push((url, query));
+            }
+        }
+    }
+
+    fn style_rule(&mut self, prelude: &str, body: &str, media: Option<u32>, layer: Option<u16>) {
+        // Nested rules are not supported yet: keep the plain declarations.
+        let Some(selectors) = parse_list(prelude) else { return };
+        let declarations = parse_declarations(body);
+        if declarations.is_empty() {
+            return;
+        }
+        let has_important = declarations.iter().any(|d| d.important);
+        self.rules.push(Rule { selectors, declarations, media, layer: layer.unwrap_or(u16::MAX), has_important });
+    }
+
+    fn build_index(&mut self) {
+        for (r, rule) in self.rules.iter().enumerate() {
+            for (i, sel) in rule.selectors.iter().enumerate() {
+                let entry = (r as u32, i as u16);
+                match sel.key() {
+                    Key::Id(k) => self.index.id.entry(k.into()).or_default().push(entry),
+                    Key::Class(k) => self.index.class.entry(k.into()).or_default().push(entry),
+                    Key::Tag(k) => self.index.tag.entry(k.into()).or_default().push(entry),
+                    Key::Any => self.index.any.push(entry),
+                }
+            }
+        }
+    }
+
+    pub fn applies(&self, rule: &Rule, v: Viewport) -> bool {
+        let mut m = rule.media;
+        while let Some(i) = m {
+            let media = &self.media[i as usize];
+            if !media.query.matches(v) {
+                return false;
+            }
+            m = media.parent;
+        }
+        true
+    }
+
+    /// Calls `f` with every `(rule, selector)` that could match the element.
+    pub fn candidates(&self, tag: &str, id: Option<&str>, class: Option<&str>, mut f: impl FnMut(u32, u16)) {
+        let mut run = |v: Option<&Vec<(u32, u16)>>| v.into_iter().flatten().for_each(|(r, s)| f(*r, *s));
+        run(Some(&self.index.any));
+        run(self.index.tag.get(tag));
+        if let Some(id) = id {
+            run(self.index.id.get(id));
+        }
+        for c in class.unwrap_or_default().split_ascii_whitespace() {
+            run(self.index.class.get(c));
+        }
+    }
+
+    /// Rough heap size, for the memory page.
+    pub fn memory(&self) -> usize {
+        let rules: usize = self
+            .rules
+            .iter()
+            .map(|r| {
+                size_of::<Rule>()
+                    + r.declarations.len() * size_of::<Declaration>()
+                    + r.selectors.len() * (size_of::<Selector>() + 48)
+                    + r.declarations
+                        .iter()
+                        .map(|d| match &d.property {
+                            Property::Custom(a, b) => a.len() + b.len(),
+                            Property::Unresolved(a, b) => a.len() + b.len(),
+                            _ => 0,
+                        })
+                        .sum::<usize>()
+            })
+            .sum();
+        rules + self.source_len / 4
+    }
+}

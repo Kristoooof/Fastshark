@@ -1,0 +1,519 @@
+//! Fonts: discovery, fallback, shaping and glyph rasterization.
+//!
+//! Font files are memory mapped, so the pages are shared with every other
+//! program using them. Shaped words and glyph bitmaps are cached once per
+//! process and used by all tabs.
+
+use crate::style::ComputedStyle;
+use fontdb::{Database, Family, Query, Stretch, Style as FaceStyle, Weight};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::shape::ShapeContext;
+use swash::text::Codepoint;
+use swash::zeno::{Angle, Format, Transform, Vector};
+use swash::{CacheKey, FontRef};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Metrics {
+    pub ascent: f32,
+    pub descent: f32,
+    pub line_gap: f32,
+    pub x_height: f32,
+    pub underline_offset: f32,
+    pub underline_size: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glyph {
+    pub id: u16,
+    pub font: u16,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// A shaped piece of text without line break opportunities.
+#[derive(Debug, PartialEq)]
+pub struct Shaped {
+    pub glyphs: Box<[Glyph]>,
+    pub width: f32,
+    pub size: f32,
+}
+
+/// What layout needs from fonts; tests use a fake with fixed metrics.
+pub trait TextBackend {
+    fn shape(&self, text: &str, style: &ComputedStyle) -> Arc<Shaped>;
+    fn metrics(&self, style: &ComputedStyle) -> Metrics;
+}
+
+#[derive(Debug)]
+pub struct GlyphImage {
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+    /// One coverage byte per pixel, or RGBA when `color` is set.
+    pub data: Vec<u8>,
+    pub color: bool,
+}
+
+struct Face {
+    data: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    offset: u32,
+    key: CacheKey,
+    embolden: bool,
+    oblique: bool,
+    /// Value for the `wght` axis of variable fonts.
+    weight_axis: Option<f32>,
+}
+
+impl Face {
+    fn font(&self) -> FontRef<'_> {
+        FontRef { data: (*self.data).as_ref(), offset: self.offset, key: self.key }
+    }
+    fn variations(&self) -> impl Iterator<Item = (&'static str, f32)> {
+        self.weight_axis.map(|w| ("wght", w)).into_iter()
+    }
+}
+
+/// A font request: everything that influences shaping.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SpecKey {
+    families: Arc<str>,
+    size: u32,
+    weight: u16,
+    italic: bool,
+    spacing: u32,
+}
+
+struct Spec {
+    faces: Arc<[u16]>,
+    metrics: Metrics,
+}
+
+type FaceKey = (fontdb::ID, bool, bool, u16);
+type GlyphKey = (u16, u16, u32, u8);
+
+struct Inner {
+    db: Database,
+    /// Lower-case family name to the exact one.
+    names: HashMap<String, String>,
+    faces: Vec<Face>,
+    face_index: HashMap<FaceKey, u16>,
+    /// Font for characters the requested families lack.
+    fallback: HashMap<(char, bool, bool), Option<u16>>,
+    specs: HashMap<SpecKey, u32>,
+    spec_list: Vec<Spec>,
+    words: HashMap<u32, HashMap<Box<str>, Arc<Shaped>>>,
+    word_count: usize,
+    glyphs: HashMap<GlyphKey, Option<Arc<GlyphImage>>>,
+    glyph_bytes: usize,
+    shape: ShapeContext,
+    scale: ScaleContext,
+}
+
+const MAX_WORDS: usize = 30_000;
+const MAX_GLYPH_BYTES: usize = 8 << 20;
+
+pub struct FontContext(Mutex<Inner>);
+
+impl Default for FontContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Installed substitutes for well-known families, best match first.
+fn aliases(family: &str) -> &'static [&'static str] {
+    match family {
+        "serif" | "times" | "times new roman" | "ui-serif" => &[
+            "times new roman",
+            "times",
+            "liberation serif",
+            "tinos",
+            "nimbus roman",
+            "noto serif",
+            "dejavu serif",
+            "freeserif",
+        ],
+        "sans-serif" | "arial" | "helvetica" | "helvetica neue" | "-webkit-body" => {
+            if cfg!(target_os = "macos") {
+                &["helvetica", "helvetica neue", "arial"]
+            } else {
+                &["arial", "liberation sans", "arimo", "nimbus sans", "noto sans", "dejavu sans", "freesans"]
+            }
+        }
+        "monospace" | "ui-monospace" => {
+            if cfg!(target_os = "windows") {
+                &["consolas", "courier new"]
+            } else if cfg!(target_os = "macos") {
+                &["menlo", "courier"]
+            } else {
+                &["dejavu sans mono", "liberation mono", "noto sans mono", "cousine", "freemono"]
+            }
+        }
+        "courier new" | "courier" => &["courier new", "liberation mono", "cousine", "courier", "freemono"],
+        "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif" => {
+            if cfg!(target_os = "windows") {
+                &["segoe ui", "arial"]
+            } else if cfg!(target_os = "macos") {
+                &["helvetica neue", "helvetica"]
+            } else {
+                &["cantarell", "ubuntu", "noto sans", "liberation sans", "dejavu sans"]
+            }
+        }
+        "georgia" => &["georgia", "gelasio"],
+        "cambria" => &["cambria", "caladea"],
+        "calibri" => &["calibri", "carlito"],
+        "verdana" => &["verdana", "dejavu sans"],
+        "cursive" => &["comic sans ms", "apple chancery", "z003"],
+        "fantasy" => &["impact", "papyrus"],
+        _ => &[],
+    }
+}
+
+/// Tried before scanning every installed font for a missing character.
+const FALLBACK: &[&str] = &[
+    "noto sans",
+    "segoe ui",
+    "dejavu sans",
+    "liberation sans",
+    "noto color emoji",
+    "segoe ui emoji",
+    "apple color emoji",
+    "twemoji",
+    "noto emoji",
+    "segoe ui symbol",
+    "apple symbols",
+    "noto sans symbols",
+    "noto sans symbols2",
+    "noto sans cjk jp",
+    "noto sans cjk sc",
+    "microsoft yahei",
+    "pingfang sc",
+    "yu gothic",
+    "ms gothic",
+    "hiragino sans",
+    "malgun gothic",
+    "apple sd gothic neo",
+    "wenquanyi zen hei",
+    "ipagothic",
+    "noto sans arabic",
+    "noto sans hebrew",
+    "noto sans devanagari",
+    "nirmala ui",
+    "leelawadee ui",
+    "arial unicode ms",
+    "freesans",
+    "freeserif",
+];
+
+fn is_emoji(c: char) -> bool {
+    matches!(c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2B50 | 0x2B55 | 0x231A | 0x231B | 0x23E9..=0x23F3)
+}
+
+impl FontContext {
+    pub fn new() -> Self {
+        let mut db = Database::new();
+        db.load_system_fonts();
+        let mut names = HashMap::new();
+        for f in db.faces() {
+            for (n, _) in &f.families {
+                names.entry(n.to_lowercase()).or_insert_with(|| n.clone());
+            }
+        }
+        FontContext(Mutex::new(Inner {
+            db,
+            names,
+            faces: Vec::new(),
+            face_index: HashMap::new(),
+            fallback: HashMap::new(),
+            specs: HashMap::new(),
+            spec_list: Vec::new(),
+            words: HashMap::new(),
+            word_count: 0,
+            glyphs: HashMap::new(),
+            glyph_bytes: 0,
+            shape: ShapeContext::new(),
+            scale: ScaleContext::new(),
+        }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // The caches stay consistent even if a panic interrupted an insertion.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Bitmap of a glyph at `size` pixels, shifted right by `sub`/4 pixel.
+    pub fn glyph(&self, font: u16, glyph: u16, size: f32, sub: u8) -> Option<Arc<GlyphImage>> {
+        self.lock().glyph(font, glyph, size, sub)
+    }
+
+    /// `(cached words, glyph bitmaps, bitmap bytes)` for the memory page.
+    pub fn stats(&self) -> (usize, usize, usize) {
+        let i = self.lock();
+        (i.word_count, i.glyphs.len(), i.glyph_bytes)
+    }
+}
+
+impl TextBackend for FontContext {
+    fn shape(&self, text: &str, style: &ComputedStyle) -> Arc<Shaped> {
+        let mut i = self.lock();
+        let spec = i.spec(style);
+        if let Some(s) = i.words.get(&spec).and_then(|w| w.get(text)) {
+            return s.clone();
+        }
+        let shaped = Arc::new(i.shape(text, spec, style));
+        if i.word_count >= MAX_WORDS {
+            i.words.clear();
+            i.word_count = 0;
+        }
+        i.word_count += 1;
+        i.words.entry(spec).or_default().insert(text.into(), shaped.clone());
+        shaped
+    }
+
+    fn metrics(&self, style: &ComputedStyle) -> Metrics {
+        let mut i = self.lock();
+        let spec = i.spec(style);
+        i.spec_list[spec as usize].metrics
+    }
+}
+
+impl Inner {
+    fn face(&mut self, id: fontdb::ID, bold: bool, italic: bool, weight: u16) -> Option<u16> {
+        let key = (id, bold, italic, weight);
+        if let Some(i) = self.face_index.get(&key) {
+            return Some(*i);
+        }
+        let info = self.db.face(id)?;
+        let (real_weight, real_italic) = (info.weight.0, info.style != FaceStyle::Normal);
+        // SAFETY: the mapping is read-only. Like every program that maps system
+        // fonts, this relies on font files not being truncated in place.
+        let (data, index) = unsafe { self.db.make_shared_face_data(id)? };
+        let font = FontRef::from_index((*data).as_ref(), index as usize)?;
+        let weight_axis = font
+            .variations()
+            .find(|v| v.tag() == swash::tag_from_bytes(b"wght"))
+            .map(|v| (weight as f32).clamp(v.min_value(), v.max_value()));
+        let face = Face {
+            offset: font.offset,
+            key: font.key,
+            embolden: weight_axis.is_none() && bold && real_weight < 600,
+            oblique: italic && !real_italic,
+            weight_axis,
+            data,
+        };
+        let i = u16::try_from(self.faces.len()).ok()?;
+        self.faces.push(face);
+        self.face_index.insert(key, i);
+        Some(i)
+    }
+
+    fn find_family(&mut self, family: &str, bold: bool, italic: bool, weight: u16) -> Option<u16> {
+        let name = self.names.get(family)?;
+        let style = if italic { FaceStyle::Italic } else { FaceStyle::Normal };
+        let id = self.db.query(&Query {
+            families: &[Family::Name(name)],
+            weight: Weight(weight),
+            stretch: Stretch::Normal,
+            style,
+        })?;
+        self.face(id, bold, italic, weight)
+    }
+
+    fn spec(&mut self, s: &ComputedStyle) -> u32 {
+        let key = SpecKey {
+            families: s.font_family.clone(),
+            size: s.font_size.to_bits(),
+            weight: s.font_weight,
+            italic: s.italic,
+            spacing: s.letter_spacing.to_bits(),
+        };
+        if let Some(i) = self.specs.get(&key) {
+            return *i;
+        }
+        let bold = s.font_weight >= 600;
+        let mut faces: Vec<u16> = Vec::new();
+        for fam in s.font_family.split(',').chain(["serif", "sans-serif"]) {
+            let own = std::iter::once(fam).filter(|f| self.names.contains_key(*f)).collect::<Vec<_>>();
+            for name in own.iter().chain(aliases(fam)) {
+                if let Some(f) = self.find_family(name, bold, s.italic, s.font_weight) {
+                    if !faces.contains(&f) {
+                        faces.push(f);
+                    }
+                    break;
+                }
+            }
+        }
+        if faces.is_empty() {
+            // No known family at all: any font beats no text.
+            let ids: Vec<_> = self.db.faces().map(|f| f.id).collect();
+            faces.extend(ids.into_iter().find_map(|id| self.face(id, bold, s.italic, s.font_weight)));
+        }
+        let metrics = faces.first().map(|f| self.face_metrics(*f, s.font_size)).unwrap_or(Metrics {
+            ascent: s.font_size * 0.8,
+            descent: s.font_size * 0.2,
+            line_gap: 0.0,
+            x_height: s.font_size * 0.5,
+            underline_offset: 1.0,
+            underline_size: 1.0,
+        });
+        // Animated font sizes must not grow the tables forever.
+        if self.spec_list.len() > 4096 {
+            self.specs.clear();
+            self.spec_list.clear();
+            self.words.clear();
+            self.word_count = 0;
+        }
+        let i = self.spec_list.len() as u32;
+        self.spec_list.push(Spec { faces: faces.into(), metrics });
+        self.specs.insert(key, i);
+        i
+    }
+
+    fn face_metrics(&self, face: u16, size: f32) -> Metrics {
+        let m = self.faces[face as usize].font().metrics(&[]).scale(size);
+        Metrics {
+            // Rounded like in other browsers, so text rows land on whole pixels.
+            ascent: m.ascent.round(),
+            descent: m.descent.abs().round(),
+            line_gap: m.leading.max(0.0),
+            x_height: if m.x_height > 0.0 { m.x_height } else { size * 0.5 },
+            underline_offset: (-m.underline_offset).max(1.0),
+            underline_size: m.stroke_size.max(1.0),
+        }
+    }
+
+    fn has(&self, face: u16, c: char) -> bool {
+        self.faces[face as usize].font().charmap().map(c) != 0
+    }
+
+    fn face_for(&mut self, c: char, faces: &[u16], bold: bool, italic: bool) -> u16 {
+        let first = faces.first().copied().unwrap_or(0);
+        // Private use characters mean something only in the page's own font.
+        if c.is_whitespace() || c.is_control() || matches!(c, '\u{E000}'..='\u{F8FF}') {
+            return first;
+        }
+        if !is_emoji(c)
+            && let Some(f) = faces.iter().find(|f| self.has(**f, c))
+        {
+            return *f;
+        }
+        let key = (c, bold, italic);
+        if let Some(f) = self.fallback.get(&key) {
+            return f.unwrap_or(first);
+        }
+        let weight = if bold { 700 } else { 400 };
+        let emoji = FALLBACK.iter().filter(|f| f.contains("emoji"));
+        let others = FALLBACK.iter().filter(|f| !f.contains("emoji"));
+        let order: Vec<&&str> = if is_emoji(c) { emoji.chain(others).collect() } else { others.chain(emoji).collect() };
+        let mut found = None;
+        for name in order {
+            if let Some(f) = self.find_family(name, bold, italic, weight).filter(|f| self.has(*f, c)) {
+                found = Some(f);
+                break;
+            }
+        }
+        if found.is_none() {
+            // Look into the files directly; only a hit becomes a loaded face.
+            let hit = self.db.faces().map(|f| f.id).find(|id| {
+                self.db
+                    .with_face_data(*id, |data, index| {
+                        FontRef::from_index(data, index as usize).is_some_and(|f| f.charmap().map(c) != 0)
+                    })
+                    .unwrap_or(false)
+            });
+            found = hit.and_then(|id| self.face(id, bold, italic, weight));
+        }
+        self.fallback.insert(key, found);
+        found.unwrap_or(first)
+    }
+
+    fn shape(&mut self, text: &str, spec: u32, style: &ComputedStyle) -> Shaped {
+        let faces = self.spec_list[spec as usize].faces.clone();
+        let (bold, italic, size) = (style.font_weight >= 600, style.italic, style.font_size);
+        let mut glyphs = Vec::with_capacity(text.len());
+        let mut x = 0.0;
+        if faces.is_empty() || size <= 0.0 {
+            return Shaped { glyphs: Box::default(), width: 0.0, size };
+        }
+        // Split into runs of one font; marks and joiners stay with their base.
+        let mut runs: Vec<(u16, usize)> = Vec::new();
+        for (i, c) in text.char_indices() {
+            let attached =
+                matches!(c, '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{0300}'..='\u{036F}' | '\u{1F3FB}'..='\u{1F3FF}');
+            if attached && !runs.is_empty() {
+                continue;
+            }
+            let f = self.face_for(c, &faces, bold, italic);
+            if runs.last().is_none_or(|r| r.0 != f) {
+                runs.push((f, i));
+            }
+        }
+        for (n, (f, start)) in runs.iter().enumerate() {
+            let end = runs.get(n + 1).map_or(text.len(), |r| r.1);
+            let run = &text[*start..end];
+            let face = &self.faces[*f as usize];
+            let script = run
+                .chars()
+                .map(|c| c.script())
+                .find(|s| {
+                    !matches!(
+                        s,
+                        swash::text::Script::Common | swash::text::Script::Inherited | swash::text::Script::Unknown
+                    )
+                })
+                .unwrap_or(swash::text::Script::Latin);
+            let mut shaper =
+                self.shape.builder(face.font()).script(script).size(size).variations(face.variations()).build();
+            shaper.add_str(run);
+            shaper.shape_with(|cluster| {
+                for g in cluster.glyphs {
+                    glyphs.push(Glyph { id: g.id, font: *f, x: x + g.x, y: g.y });
+                    x += g.advance;
+                }
+                x += style.letter_spacing;
+            });
+        }
+        Shaped { glyphs: glyphs.into(), width: x, size }
+    }
+
+    fn glyph(&mut self, font: u16, glyph: u16, size: f32, sub: u8) -> Option<Arc<GlyphImage>> {
+        let key = (font, glyph, size.to_bits(), sub);
+        if let Some(g) = self.glyphs.get(&key) {
+            return g.clone();
+        }
+        let face = self.faces.get(font as usize)?;
+        // Glyphs beyond this size would be one-off multi-megabyte bitmaps.
+        let size = size.clamp(0.0, 1000.0);
+        let mut scaler = self.scale.builder(face.font()).size(size).hint(true).variations(face.variations()).build();
+        let mut render =
+            Render::new(&[Source::ColorOutline(0), Source::ColorBitmap(StrikeWith::BestFit), Source::Outline]);
+        render.format(Format::Alpha).offset(Vector::new(sub as f32 / 4.0, 0.0));
+        if face.embolden {
+            render.embolden(size / 36.0);
+        }
+        if face.oblique {
+            render.transform(Some(Transform::skew(Angle::from_degrees(14.0), Angle::ZERO)));
+        }
+        let image = render.render(&mut scaler, glyph).map(|i| {
+            Arc::new(GlyphImage {
+                left: i.placement.left,
+                top: i.placement.top,
+                width: i.placement.width,
+                height: i.placement.height,
+                color: i.content == swash::scale::image::Content::Color,
+                data: i.data,
+            })
+        });
+        let bytes = image.as_ref().map_or(0, |i| i.data.len());
+        if self.glyph_bytes + bytes > MAX_GLYPH_BYTES {
+            self.glyphs.clear();
+            self.glyph_bytes = 0;
+        }
+        self.glyph_bytes += bytes;
+        self.glyphs.insert(key, image.clone());
+        image
+    }
+}

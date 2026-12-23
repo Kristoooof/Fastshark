@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="hu">
+<title>Memória</title>
+<style>
+  body {{ font: 15px/1.5 system-ui, sans-serif; color: #1d2b33; max-width: 900px; margin: 40px auto; padding: 0 24px }}
+  h1 {{ font-size: 28px; margin: 0 0 4px }}
+  h2 {{ font-size: 18px; margin: 32px 0 8px }}
+  p {{ color: #54666f; margin: 0 0 16px }}
+  table {{ width: 100%; border-collapse: collapse }}
+  td, th {{ text-align: right; padding: 7px 8px; border-bottom: 1px solid #d8e0e4 }}
+  td:first-child, th:first-child {{ text-align: left; padding-left: 0 }}
+  th {{ font-weight: 600; color: #54666f }}
+</style>
+<h1>{rss}</h1>
+<p>Ennyi memóriát használ most az egész böngésző. A számok az oldal frissítésekor változnak.</p>
+<h2>Webhelyenként</h2>
+<table>
+  <tr><th>Webhely<th>Oldal<th>Tartalom<th>Stílus<th>Elrendezés<th>Kép
+  {rows}
+  <tr><th>Összesen<th><th>{docs}<th>{css}<th>{layouts}<th>{images}
+</table>
+<h2>Minden lap közösen használja</h2>
+<table>
+  <tr><td>Kicsomagolt képek ({bitmaps} db)<td>{bitmap_bytes}
+  <tr><td>Betűrajzok ({glyphs} db)<td>{glyph_bytes}
+  <tr><td>Megformált szavak<td>{words} db
+</table>
+<h2>Megosztás</h2>
+<table>
+  <tr><td>Letöltés nélkül kiszolgálva egy másik lap példányából<td>{hits}
+  <tr><td>Újra letöltve, de azonos tartalom miatt a meglévő példány maradt<td>{same}
+  <tr><td>Új tartalom<td>{misses}
+  <tr><td>Hálózati kérés<td>{requests}
+  <tr><td>Letöltött adat<td>{bytes}
+</table>

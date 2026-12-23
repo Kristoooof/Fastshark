@@ -1,0 +1,108 @@
+# Fastshark – terv
+
+## Cél
+
+Önálló böngészőmotor Rustban, amely sokkal kevesebb memóriával és processzoridővel jelenít meg oldalakat, mint a
+Chromium, stabil, és Windowson, macOS-en és Linuxon is fut.
+
+## Az alapötlet: közös webhelytár
+
+> „20 YouTube-oldal azonos adatai egy helyen vannak, és a lapok csak elkérik.”
+
+Az ötlet jó, ez a motor alapja. Egy dologra kell figyelni: **mi az, ami tényleg azonos**.
+
+| Megosztható | Nem osztható meg |
+| --- | --- |
+| stíluslapok (feldolgozva) | a futó JavaScript állapota (változók, objektumok) |
+| képek, betűk, ikonok | az, amit a szkript a lapon átírt |
+| szkriptek lefordított kódja | görgetés, űrlapok tartalma, videó pufferei |
+| maga az oldal és az elrendezése, amíg nem változik | |
+
+A mai webalkalmazásoknál a jobb oldali oszlop is nagy, ezért a megosztás önmagában nem elég. Ezt egészítik ki:
+
+1. **Azonosság tartalom alapján.** Ha egy lap újra letölt valamit, és a bájtok megegyeznek a már memóriában
+   lévővel, a meglévő példány marad. Az egyszerre induló azonos kérésekből egy letöltés lesz.
+2. **A lapok a tulajdonosok.** A tár csak gyenge hivatkozást tart: az utolsó lap bezárásakor azonnal felszabadul minden.
+3. **Webhelyenként elválasztva.** Két különböző webhely sosem osztozik. Különben egy oldal az időzítésből
+   megtudhatná, hol jártál korábban. Ugyanezért nem oszt meg a Chromium sem mindent mindenkivel.
+4. **A kép tömörítve marad.** Csak a látható képek vannak kibontva, a megjelenített méretben, összesen legfeljebb 64 MB-on.
+5. **A háttérlap alszik.** 30 másodperc után eldobja az elrendezését; visszaváltáskor újraszámoljuk.
+6. **Nincs felesleges másolat.** Az oldal közvetlenül az ablak pufferébe rajzolódik, rétegek és GPU-folyamat nélkül.
+   Ha nem történik semmi, a program alszik.
+
+### Mérés (1. lépés)
+
+Egy valódi, kb. 330 kB-os HTML-ű oldal helyi másolata, 1280 × 800, Linux:
+
+| | 1 lap | 20 azonos lap | 20 különböző lap, egy webhely |
+| --- | ---: | ---: | ---: |
+| Fastshark, közös tárral | 25 MB | **25 MB** | **79 MB** |
+| Fastshark, megosztás nélkül | 25 MB | 154 MB | 154 MB |
+| Chromium, JavaScript kikapcsolva | 357 MB | 1322 MB | nem mértük |
+
+A Chromium száma nem teljesen igazságos: abban benne van a JavaScript-motor, a videó, a homokozó és sok minden más,
+ami itt még hiányzik. A Fastshark száma nőni fog; a cél, hogy a különbség nagy része megmaradjon.
+
+## Mi saját, és mi nem
+
+**Saját:** HTML- és CSS-elemző, stílusszámítás, elrendezés, rajzolás, közös tár, felület.
+
+**Kész könyvtár:** titkosítás (rustls), HTTP (ureq), ablak (winit), betűk alakítása (swash), képformátumok (image),
+nyilvános végződések listája (psl). Ezek egyike sem böngészőmotor. A titkosítást sajátként megírni veszélyes volna.
+
+## Lépések
+
+Minden lépés végén használható program van. Akkor kész egy lépés, ha a feltétele teljesül, mindhárom rendszeren.
+
+### 1. Alap – kész
+HTML, CSS (változók, `calc()`, médialekérdezések, rétegek), blokk-, sor-, flex- és táblázatos elrendezés, képek,
+lapok, közös tár, képernyőkép- és mérőmód, automatikus build.
+
+### 2. Látvány
+Webbetűk (`@font-face`, WOFF2), SVG, grid, `float`, háttérképek, árnyék, `transform`, belső görgetés, `:hover`, gépelés
+űrlapmezőbe.
+**Feltétel:** 10 kiválasztott oldal képernyőképe JavaScript nélkül 3%-on belül egyezik a Chromiuméval. Ez most az
+egyszerű tesztoldalon teljesül (0,6%), három valódi oldalon 6–9% az eltérés, főleg a hiányzó webbetűk és ikonok miatt.
+
+### 3. Használható böngésző
+Sütik (webhelyenként elválasztva), űrlapküldés, lemezes gyorsítótár, HTTP/2, letöltés, könyvjelzők, keresés az oldalon,
+szövegkijelölés, jobbról balra írás.
+**Feltétel:** be lehet jelentkezni egy JavaScript nélküli oldalra, és a napi olvasás kényelmes.
+
+### 4. JavaScript
+Futtatómotor, DOM-műveletek, események, időzítők, `fetch`, változás utáni részleges újraszámolás. A lefordított kód a
+közös tárba kerül.
+**Nyitott döntés:** saját motor vagy beépített? Javaslat: a kicsi, önálló **QuickJS-ng** egy cserélhető felület mögött.
+Néhány száz kB-ból indul, kész és kipróbált. Egy saját motor önmagában akkora munka, mint az összes többi lépés.
+**Feltétel:** egyszerűbb interaktív oldalak működnek.
+
+### 5. Elszigetelés és stabilitás
+Webhelyenként külön folyamat korlátozott jogokkal, így egy hibás oldal nem viszi magával a böngészőt. Az egy webhelyhez
+tartozó lapok egy folyamatban vannak, tehát a közös tár megmarad.
+**Feltétel:** egy szándékosan összeomlasztott lap mellett a többi zavartalanul fut. **E nélkül a böngésző nem való
+banki vagy más érzékeny oldalakra.**
+
+### 6. Webalkalmazások
+Shadow DOM, egyedi elemek, Canvas, munkaszálak, IndexedDB, WebSocket, animációk.
+**Feltétel:** a YouTube kezdőlapja betöltődik és kereshető.
+
+### 7. Videó és hang
+Opus, AAC, VP9, AV1, H.264, lehetőleg az operációs rendszer hardveres dekóderével.
+**Feltétel:** egy YouTube-videó akadozás nélkül végigmegy.
+
+### Végig, minden lépésben
+A hivatalos tesztcsomagok (html5lib, Web Platform Tests) fokozatos bevonása, hibakereső bemenetek (fuzzing), és
+memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
+
+## Őszintén a korlátokról
+
+- A 2–3. lépés belátható munka. A 4–7. lépés nagy: a Servo nevű, szintén Rustban írt motor több mint tíz éve készül
+  csapattal, és még mindig nem teljes.
+- „Chromium-minőség” minden oldalon nem reális cél. Az igen, hogy a kiválasztott oldalak jól működjenek.
+- JIT-fordító nélkül a nehéz webalkalmazások lassabbak lesznek, mint Chrome-ban. Ez a kis memória ára.
+- A Netflix és társai másolásvédelme (Widevine) engedélyhez kötött; független böngésző ritkán kapja meg.
+
+## Az 1. lépés ismert hiányai
+
+Nincs webbetű, SVG, grid (a rácsok egymás alá kerülnek), `float`, háttérkép, animáció; az űrlapok látszanak, de nem
+kitölthetők; a szöveg nem jelölhető ki; a túl széles oldal vízszintesen nem görgethető; nincs süti és lemezes gyorsítótár.

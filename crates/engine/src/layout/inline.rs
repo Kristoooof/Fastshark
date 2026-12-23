@@ -1,0 +1,596 @@
+//! Inline formatting: white space, line breaking, alignment and baselines.
+
+use super::boxes::{BoxNode, Item};
+use super::{Child, Ctx, Edges, Fragment, FragmentKind, Inner, Out, Pending, Space, relative_offset};
+use crate::css::property::{LineHeight, TextAlign, TextTransform, VerticalAlign, WhiteSpace};
+use crate::dom::NodeId;
+use crate::style::ComputedStyle;
+use crate::text::{Metrics, Shaped};
+use std::sync::Arc;
+
+enum Kind<'a> {
+    Word(Arc<Shaped>),
+    /// Collapsible at line ends unless `preserved`.
+    Space {
+        shaped: Arc<Shaped>,
+        preserved: bool,
+    },
+    Atomic(Option<Out<'a>>, &'a BoxNode),
+    Open(NodeId),
+    Close,
+    Break,
+    OutOfFlow(&'a BoxNode),
+}
+
+struct Token<'a> {
+    kind: Kind<'a>,
+    width: f32,
+    node: NodeId,
+    style: &'a Arc<ComputedStyle>,
+    /// A line may end in front of this token.
+    break_before: bool,
+}
+
+fn wraps(s: &ComputedStyle) -> bool {
+    !matches!(s.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre)
+}
+
+/// Scripts written without spaces break between any two characters.
+fn is_ideographic(c: char) -> bool {
+    matches!(c as u32, 0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFF60 | 0x20000..=0x3FFFF)
+}
+
+/// Punctuation that must not start a line.
+fn no_line_start(c: char) -> bool {
+    matches!(c, '、' | '。' | '，' | '．' | '！' | '？' | '）' | '」' | '』' | '】' | '〉' | '》' | 'ー' | '：' | '；')
+}
+
+/// Splits a word at its inner break opportunities.
+fn segments(word: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut prev: Option<char> = None;
+    for (i, c) in word.char_indices() {
+        if let Some(p) = prev {
+            let hyphen = matches!(p, '-' | '\u{2010}' | '–' | '—' | '?')
+                && c.is_alphanumeric()
+                && i > start + p.len_utf8()
+                && !(p == '-' && c.is_ascii_digit());
+            let cjk = (is_ideographic(p) || is_ideographic(c))
+                && !no_line_start(c)
+                && !matches!(p, '（' | '「' | '『' | '【' | '〈' | '《');
+            if hyphen || cjk || p == '\u{200B}' {
+                out.push(&word[start..i]);
+                start = i;
+            }
+        }
+        prev = Some(c);
+    }
+    out.push(&word[start..]);
+    out
+}
+
+fn transform(text: &str, t: TextTransform) -> String {
+    match t {
+        TextTransform::None => text.to_string(),
+        TextTransform::Upper => text.to_uppercase(),
+        TextTransform::Lower => text.to_lowercase(),
+        TextTransform::Capitalize => {
+            let mut start = true;
+            let mut out = String::with_capacity(text.len());
+            for c in text.chars() {
+                if start && c.is_alphanumeric() {
+                    out.extend(c.to_uppercase());
+                } else {
+                    out.push(c);
+                }
+                start = !c.is_alphanumeric() && c != '\'' && c != '’';
+            }
+            out
+        }
+    }
+}
+
+/// Space above and below the baseline that an inline box claims in its line.
+fn extent(s: &ComputedStyle, m: &Metrics) -> (f32, f32) {
+    let content = m.ascent + m.descent;
+    let line = match s.line_height {
+        LineHeight::Normal => content + m.line_gap,
+        LineHeight::Factor(f) => f * s.font_size,
+        LineHeight::Px(p) => p,
+    };
+    let above = m.ascent + ((line - content) / 2.0).floor();
+    (above, line - above)
+}
+
+impl<'a> Ctx<'a> {
+    fn tokenize(
+        &self,
+        b: &'a BoxNode,
+        items: &'a [Item],
+        width: f32,
+        height: Option<f32>,
+        measure: bool,
+    ) -> Vec<Token<'a>> {
+        let mut out: Vec<Token<'a>> = Vec::new();
+        // Whether a collapsible space would follow another one (or a line start).
+        let mut after_space = true;
+        let mut opportunity = false;
+        // Whether the innermost open element allows breaks around inline blocks.
+        let mut wrapping = vec![wraps(&b.style)];
+        for item in items {
+            match item {
+                Item::Text { text, node, style } => {
+                    let text = transform(text, style.text_transform);
+                    let preserve = matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
+                    let newlines = preserve || style.white_space == WhiteSpace::PreLine;
+                    let wrap = wraps(style);
+                    let space = self.text.shape(" ", style);
+                    let mut push = |kind, width, break_before| {
+                        out.push(Token { kind, width, node: *node, style, break_before });
+                    };
+                    let is_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C');
+                    let mut rest = text.as_str();
+                    while let Some(c) = rest.chars().next() {
+                        if c == '\n' && newlines {
+                            push(Kind::Break, 0.0, false);
+                            (after_space, opportunity) = (true, false);
+                            rest = &rest[1..];
+                        } else if is_space(c) {
+                            if preserve {
+                                let n = if c == '\t' { 8 } else { 1 };
+                                for _ in 0..n {
+                                    let kind = Kind::Space { shaped: space.clone(), preserved: true };
+                                    push(kind, space.width, false);
+                                }
+                                rest = &rest[1..];
+                                after_space = false;
+                            } else {
+                                let end =
+                                    rest.find(|c: char| !is_space(c) || c == '\n' && newlines).unwrap_or(rest.len());
+                                rest = &rest[end..];
+                                if !after_space {
+                                    push(Kind::Space { shaped: space.clone(), preserved: false }, space.width, false);
+                                }
+                                after_space = true;
+                            }
+                            opportunity |= wrap;
+                        } else {
+                            let end = rest.find(is_space).unwrap_or(rest.len());
+                            for (i, seg) in segments(&rest[..end]).into_iter().enumerate() {
+                                let seg = seg.trim_matches('\u{200B}');
+                                let brk = opportunity || i > 0 && wrap;
+                                opportunity = false;
+                                if seg.is_empty() {
+                                    opportunity = wrap;
+                                    continue;
+                                }
+                                let shaped = self.text.shape(seg, style);
+                                if shaped.width > width && style.break_word && wrap && !measure {
+                                    let mut buf = [0; 4];
+                                    for (n, c) in seg.chars().enumerate() {
+                                        let g = self.text.shape(c.encode_utf8(&mut buf), style);
+                                        push(Kind::Word(g.clone()), g.width, brk || n > 0);
+                                    }
+                                } else {
+                                    push(Kind::Word(shaped.clone()), shaped.width, brk);
+                                }
+                            }
+                            if rest[..end].ends_with('\u{200B}') {
+                                opportunity = wrap;
+                            }
+                            after_space = false;
+                            rest = &rest[end..];
+                        }
+                    }
+                }
+                Item::Open { node, style } => {
+                    let e = Edges::new(style, width);
+                    let w = e.margin[3] + e.left();
+                    out.push(Token {
+                        kind: Kind::Open(*node),
+                        width: w,
+                        node: *node,
+                        style,
+                        break_before: opportunity,
+                    });
+                    // The break happens in front of the opening edge.
+                    opportunity = false;
+                    wrapping.push(wraps(style));
+                }
+                Item::Close { style } => {
+                    let e = Edges::new(style, width);
+                    let w = e.margin[1] + e.border[1] + e.padding[1];
+                    out.push(Token { kind: Kind::Close, width: w, node: NodeId(0), style, break_before: false });
+                    wrapping.pop();
+                }
+                Item::Atomic(b) => {
+                    let wrap = wrapping.last().copied().unwrap_or(true);
+                    let style = &b.style;
+                    let (o, w) = if measure {
+                        (None, 0.0)
+                    } else {
+                        let o = self.layout(b, Space { shrink: true, ..Space::new(width, height) });
+                        let w = o.frag.w + Edges::new(style, width).margin_h();
+                        (Some(o), w)
+                    };
+                    out.push(Token { kind: Kind::Atomic(o, b), width: w, node: b.node, style, break_before: wrap });
+                    after_space = false;
+                    opportunity = wrap;
+                }
+                Item::OutOfFlow(b) => out.push(Token {
+                    kind: Kind::OutOfFlow(b),
+                    width: 0.0,
+                    node: b.node,
+                    style: &b.style,
+                    break_before: false,
+                }),
+                Item::Break => {
+                    let style = ComputedStyle::initial();
+                    out.push(Token { kind: Kind::Break, width: 0.0, node: NodeId(0), style, break_before: false });
+                    (after_space, opportunity) = (true, false);
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn inline_intrinsic(&self, b: &'a BoxNode, items: &'a [Item]) -> (f32, f32) {
+        let (mut min, mut max) = (0.0f32, 0.0f32);
+        let (mut unit, mut line, mut trailing) = (0.0f32, 0.0f32, 0.0f32);
+        let can_wrap = wraps(&b.style);
+        for t in self.tokenize(b, items, f32::INFINITY, None, true) {
+            let (lo, hi) = match &t.kind {
+                Kind::Atomic(_, b) => self.intrinsic(b),
+                Kind::Break => {
+                    max = max.max(line - trailing);
+                    min = min.max(unit);
+                    (unit, line, trailing) = (0.0, 0.0, 0.0);
+                    continue;
+                }
+                // Percentages in edges have no base while measuring.
+                Kind::Open(_) => {
+                    let e = Edges::new(t.style, 0.0);
+                    let w = e.margin[3] + e.left();
+                    (w, w)
+                }
+                Kind::Close => {
+                    let e = Edges::new(t.style, 0.0);
+                    let w = e.margin[1] + e.border[1] + e.padding[1];
+                    (w, w)
+                }
+                _ => (t.width, t.width),
+            };
+            if t.break_before && can_wrap {
+                min = min.max(unit);
+                unit = 0.0;
+            }
+            if let Kind::Space { preserved, .. } = t.kind {
+                trailing = if preserved { 0.0 } else { hi };
+                line += hi;
+                if !wraps(t.style) {
+                    unit += lo;
+                }
+                continue;
+            }
+            unit += lo;
+            line += hi;
+            if hi > 0.0 {
+                trailing = 0.0;
+            }
+        }
+        max = max.max(line - trailing);
+        min = min.max(unit);
+        // Rounded up so that the text fits when laid out in exactly this width.
+        ((min * 64.0).ceil() / 64.0, (max * 64.0).ceil() / 64.0)
+    }
+
+    pub(super) fn inline(&self, b: &'a BoxNode, items: &'a [Item], width: f32, height: Option<f32>) -> Inner<'a> {
+        let tokens = self.tokenize(b, items, width, height, false);
+        let mut r = Inner::default();
+        let mut lines = LineBuilder { ctx: self, b, width, height, open: Vec::new(), y: 0.0, out: &mut r };
+        let indent = b.style.text_indent.resolve(width);
+        let (mut start, mut last_break, mut x) = (0, 0, indent);
+        let mut i = 0;
+        while i < tokens.len() {
+            let t = &tokens[i];
+            if t.break_before && i > start {
+                last_break = i;
+            }
+            let hangs = matches!(t.kind, Kind::Space { .. });
+            if x + t.width > width + 0.02 && !hangs && last_break > start {
+                lines.finish(&tokens[start..last_break], if start == 0 { indent } else { 0.0 }, false);
+                (start, i, x) = (last_break, last_break, 0.0);
+                continue;
+            }
+            x += t.width;
+            i += 1;
+            if matches!(t.kind, Kind::Break) {
+                lines.finish(&tokens[start..i], if start == 0 { indent } else { 0.0 }, true);
+                (start, last_break, x) = (i, i, 0.0);
+            }
+        }
+        if start < tokens.len() {
+            lines.finish(&tokens[start..], if start == 0 { indent } else { 0.0 }, true);
+        }
+        r.through = r.height == 0.0;
+        r
+    }
+}
+
+struct LineBuilder<'c, 'a> {
+    ctx: &'c Ctx<'a>,
+    b: &'a BoxNode,
+    width: f32,
+    height: Option<f32>,
+    /// Inline elements that continue from the previous line.
+    open: Vec<(NodeId, &'a Arc<ComputedStyle>)>,
+    y: f32,
+    out: &'c mut Inner<'a>,
+}
+
+/// An inline element while its line is being placed.
+struct Span<'a> {
+    node: NodeId,
+    style: &'a Arc<ComputedStyle>,
+    x: f32,
+    /// Where its box goes in paint order: below its contents.
+    slot: usize,
+    starts_here: bool,
+    shift: f32,
+}
+
+/// Text collected until the style changes.
+struct Run<'a> {
+    node: NodeId,
+    style: &'a Arc<ComputedStyle>,
+    x: f32,
+    shift: f32,
+    words: Vec<(f32, Arc<Shaped>)>,
+    end: f32,
+}
+
+impl<'a> LineBuilder<'_, 'a> {
+    /// Vertical offset of a box relative to its parent's baseline.
+    fn shift(&self, s: &ComputedStyle, parent: &ComputedStyle) -> f32 {
+        match s.vertical_align {
+            VerticalAlign::Sub => (parent.font_size / 5.0 + 1.0).floor(),
+            VerticalAlign::Super => -(parent.font_size / 3.0 + 1.0).floor(),
+            VerticalAlign::Shift(v) => -v,
+            _ => 0.0,
+        }
+    }
+
+    fn finish(&mut self, tokens: &[Token<'a>], indent: f32, last: bool) {
+        // Spaces at either end of a line disappear.
+        let solid = |t: &Token| match &t.kind {
+            Kind::Space { preserved, .. } => *preserved,
+            Kind::Word(_) | Kind::Atomic(..) | Kind::Break => true,
+            _ => false,
+        };
+        let first = tokens.iter().position(solid);
+        let last_solid = tokens.iter().rposition(|t| solid(t) && !matches!(t.kind, Kind::Break));
+        let visible = |i: usize, t: &Token| {
+            !matches!(t.kind, Kind::Space { preserved: false, .. })
+                || first.is_some_and(|f| i > f) && last_solid.is_some_and(|l| i < l)
+        };
+        let edges: f32 =
+            tokens.iter().filter(|t| matches!(t.kind, Kind::Open(_) | Kind::Close)).map(|t| t.width.abs()).sum();
+        // A line without any content takes no room.
+        let empty = first.is_none() && edges == 0.0;
+        let used: f32 = tokens.iter().enumerate().filter(|(i, t)| visible(*i, t)).map(|(_, t)| t.width).sum();
+        let free = (self.width - used - indent).max(0.0);
+        let align = self.b.style.text_align;
+        let mut stretch = 0.0;
+        let mut x = indent
+            + match align {
+                TextAlign::Center | TextAlign::BlockCenter => free / 2.0,
+                TextAlign::Right | TextAlign::End => free,
+                TextAlign::Justify if !last => {
+                    let gaps = tokens
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, t)| matches!(t.kind, Kind::Space { .. }) && visible(*i, t))
+                        .count();
+                    if gaps > 0 {
+                        stretch = free / gaps as f32;
+                    }
+                    0.0
+                }
+                _ => 0.0,
+            };
+
+        // The strut: every line is at least as tall as the block's own font.
+        let block = &self.b.style;
+        let base = self.ctx.text.metrics(block);
+        let (mut above, mut below) = if empty { (0.0, 0.0) } else { extent(block, &base) };
+        // Boxes aligned to the line edges only grow the finished line.
+        let mut edge_height = 0.0f32;
+
+        let mut placed: Vec<Option<(Child, Place)>> = Vec::new();
+        let mut spans: Vec<Span<'a>> = Vec::new();
+        let mut run: Option<Run<'a>> = None;
+        for (node, style) in std::mem::take(&mut self.open) {
+            let parent = spans.last().map_or(block, |s| s.style);
+            let shift = spans.last().map_or(0.0, |s| s.shift) + self.shift(style, parent);
+            spans.push(Span { node, style, x, slot: placed.len(), starts_here: false, shift });
+            placed.push(None);
+        }
+        for (i, t) in tokens.iter().enumerate() {
+            if !visible(i, t) {
+                continue;
+            }
+            let shift = spans.last().map_or(0.0, |s| s.shift);
+            match &t.kind {
+                Kind::Word(s) | Kind::Space { shaped: s, .. } => {
+                    let same = run.as_ref().is_some_and(|r| r.node == t.node && Arc::ptr_eq(r.style, t.style));
+                    if !same {
+                        self.flush(&mut run, &mut placed);
+                        run = Some(Run { node: t.node, style: t.style, x, shift, words: Vec::new(), end: x });
+                        let (a, d) = extent(t.style, &self.ctx.text.metrics(t.style));
+                        above = above.max(a - shift);
+                        below = below.max(d + shift);
+                    }
+                    let is_space = matches!(t.kind, Kind::Space { .. });
+                    if let Some(r) = &mut run {
+                        if !is_space {
+                            r.words.push((x - r.x, s.clone()));
+                        }
+                        x += t.width + if is_space { stretch } else { 0.0 };
+                        r.end = x;
+                    }
+                }
+                Kind::Atomic(Some(o), _) => {
+                    self.flush(&mut run, &mut placed);
+                    let e = Edges::new(t.style, self.width);
+                    let h = o.frag.h + e.margin_v();
+                    let parent = spans.last().map_or(block, |s| s.style);
+                    let ascent = match o
+                        .last_baseline
+                        .filter(|_| !t.style.clip || !matches!(o.frag.kind, FragmentKind::Box) || self.is_control(t))
+                    {
+                        Some(b) => b + e.margin[0],
+                        None => h,
+                    };
+                    let place = match t.style.vertical_align {
+                        VerticalAlign::Top => Place::Top,
+                        VerticalAlign::Bottom => Place::Bottom,
+                        VerticalAlign::Middle => {
+                            let m = self.ctx.text.metrics(parent);
+                            Place::Baseline(shift - m.x_height / 2.0 - h / 2.0)
+                        }
+                        _ => Place::Baseline(shift + self.shift(t.style, parent) - ascent),
+                    };
+                    match place {
+                        Place::Baseline(top) => {
+                            above = above.max(-top);
+                            below = below.max(top + h);
+                        }
+                        _ => edge_height = edge_height.max(h),
+                    }
+                    let place = match place {
+                        Place::Baseline(top) => Place::Baseline(top + e.margin[0]),
+                        p => p,
+                    };
+                    let (dx, dy) = relative_offset(t.style, self.width, self.height);
+                    let cx = x + e.margin[3] + dx;
+                    let c = Child {
+                        x: cx,
+                        y: dy + if matches!(place, Place::Top) { e.margin[0] } else { 0.0 },
+                        frag: o.frag.clone(),
+                    };
+                    let c = if matches!(place, Place::Bottom) { Child { y: dy - e.margin[2], ..c } } else { c };
+                    placed.push(Some((c, place)));
+                    x += t.width;
+                }
+                Kind::Open(node) => {
+                    self.flush(&mut run, &mut placed);
+                    let parent = spans.last().map_or(block, |s| s.style);
+                    let shift = shift + self.shift(t.style, parent);
+                    let e = Edges::new(t.style, self.width);
+                    let sx = x + e.margin[3];
+                    spans.push(Span {
+                        node: *node,
+                        style: t.style,
+                        x: sx,
+                        slot: placed.len(),
+                        starts_here: true,
+                        shift,
+                    });
+                    placed.push(None);
+                    x += t.width;
+                    if !empty {
+                        let (a, d) = extent(t.style, &self.ctx.text.metrics(t.style));
+                        above = above.max(a - shift);
+                        below = below.max(d + shift);
+                    }
+                }
+                Kind::Close => {
+                    self.flush(&mut run, &mut placed);
+                    let e = Edges::new(t.style, self.width);
+                    if let Some(s) = spans.pop() {
+                        self.span_box(&s, x + e.border[1] + e.padding[1], true, &mut placed);
+                    }
+                    x += t.width;
+                }
+                Kind::OutOfFlow(b) => {
+                    self.out.pending.push(Pending { b, x, y: self.y });
+                }
+                Kind::Break | Kind::Atomic(None, _) => {}
+            }
+        }
+        self.flush(&mut run, &mut placed);
+        for s in spans.iter().rev() {
+            self.span_box(s, x, false, &mut placed);
+        }
+        self.open = spans.iter().map(|s| (s.node, s.style)).collect();
+
+        let height = (above + below).max(edge_height);
+        for (mut c, place) in placed.into_iter().flatten() {
+            c.y += self.y
+                + match place {
+                    Place::Baseline(top) => above + top,
+                    Place::Top => 0.0,
+                    Place::Bottom => height - c.frag.h,
+                };
+            self.out.children.push(c);
+        }
+        if !empty {
+            let baseline = self.y + above;
+            self.out.first_baseline.get_or_insert(baseline);
+            self.out.last_baseline = Some(baseline);
+        }
+        self.y += height;
+        self.out.height = self.y;
+    }
+
+    /// Text fields clip their contents but still align to their text.
+    fn is_control(&self, t: &Token) -> bool {
+        matches!(&t.kind, Kind::Atomic(_, b) if b.center_content)
+    }
+
+    fn flush(&self, run: &mut Option<Run<'a>>, placed: &mut Vec<Option<(Child, Place)>>) {
+        let Some(r) = run.take() else { return };
+        let m = self.ctx.text.metrics(r.style);
+        let kind = FragmentKind::Text { words: r.words.into(), baseline: m.ascent };
+        let f = Fragment::new(r.node, r.style, r.end - r.x, m.ascent + m.descent, kind, Vec::new());
+        let c = Child { x: r.x, y: 0.0, frag: Arc::new(f) };
+        placed.push(Some((c, Place::Baseline(r.shift - m.ascent))));
+    }
+
+    /// Background and border of an inline element, if it has any.
+    fn span_box(&self, s: &Span<'a>, end: f32, ends_here: bool, placed: &mut [Option<(Child, Place)>]) {
+        let e = Edges::new(s.style, self.width);
+        let paints = s.style.background_color().alpha() > 0
+            || s.style.background_image.is_some()
+            || e.border.iter().any(|b| *b > 0.0);
+        if !paints || end <= s.x {
+            return;
+        }
+        let m = self.ctx.text.metrics(s.style);
+        let mut style = s.style.clone();
+        if !(s.starts_here && ends_here) {
+            // Broken over several lines: no border on the cut sides.
+            let mut cut = ComputedStyle::clone(&style);
+            if !s.starts_here {
+                cut.border_width[3] = 0.0;
+            }
+            if !ends_here {
+                cut.border_width[1] = 0.0;
+            }
+            style = Arc::new(cut);
+        }
+        let h = m.ascent + m.descent + e.vertical();
+        let f = Fragment::new(s.node, &style, end - s.x, h, FragmentKind::Box, Vec::new());
+        let top = s.shift - m.ascent - e.top();
+        placed[s.slot] = Some((Child { x: s.x, y: 0.0, frag: Arc::new(f) }, Place::Baseline(top)));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Place {
+    /// Offset of the top edge from the baseline.
+    Baseline(f32),
+    Top,
+    Bottom,
+}

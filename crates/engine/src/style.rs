@@ -1,0 +1,794 @@
+//! Computed styles and the cascade.
+
+use crate::css::color::Color;
+use crate::css::property::*;
+use crate::css::selector::Pseudo;
+use crate::css::sheet::{Stylesheet, Viewport, parse_declarations};
+use crate::css::syntax::scan_until;
+use crate::css::values::{Lp, UnitContext};
+use crate::dom::{Document, NodeId};
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+type Vars = HashMap<Box<str>, Arc<str>>;
+
+/// All computed values of one element. Identical siblings share one instance.
+#[derive(Clone, Debug)]
+pub struct ComputedStyle {
+    // Inherited.
+    pub color: Color,
+    pub font_family: Arc<str>,
+    pub font_size: f32,
+    /// The size derives from the browser default, not from an author length.
+    pub default_size: bool,
+    pub font_weight: u16,
+    pub italic: bool,
+    pub line_height: LineHeight,
+    pub letter_spacing: f32,
+    pub text_align: TextAlign,
+    pub text_indent: Lp,
+    pub text_transform: TextTransform,
+    pub white_space: WhiteSpace,
+    pub break_word: bool,
+    pub list_style: ListStyle,
+    pub hidden: bool,
+    pub border_collapse: bool,
+    pub border_spacing: f32,
+    /// Colours of the lines drawn by this element and its ancestors.
+    pub underline_color: Option<Color>,
+    pub strike_color: Option<Color>,
+    vars: Arc<Vars>,
+
+    // Reset on every element.
+    pub display: Display,
+    pub position: Position,
+    pub border_box: bool,
+    pub clip: bool,
+    pub opacity: f32,
+    pub z_index: Option<i32>,
+    pub width: Size,
+    pub height: Size,
+    pub min_width: Size,
+    pub min_height: Size,
+    pub max_width: Size,
+    pub max_height: Size,
+    pub aspect_ratio: Option<f32>,
+    pub margin: [Size; 4],
+    pub padding: [Lp; 4],
+    pub inset: [Size; 4],
+    pub border_width: [f32; 4],
+    pub border_style: [BorderStyle; 4],
+    pub border_color: [Option<Color>; 4],
+    pub radius: [Lp; 4],
+    /// `None` is `currentcolor`.
+    pub background: Option<Color>,
+    pub background_image: Option<Arc<Gradient>>,
+    pub underline: bool,
+    pub line_through: bool,
+    pub vertical_align: VerticalAlign,
+    pub flex_direction: FlexDirection,
+    pub flex_wrap: FlexWrap,
+    pub flex_grow: f32,
+    pub flex_shrink: f32,
+    pub flex_basis: Size,
+    pub order: i32,
+    pub justify_content: Align,
+    pub align_items: Align,
+    pub align_self: Align,
+    pub align_content: Align,
+    pub row_gap: Lp,
+    pub column_gap: Lp,
+    pub content: Option<Arc<str>>,
+}
+
+impl ComputedStyle {
+    pub fn initial() -> &'static Arc<ComputedStyle> {
+        static INITIAL: OnceLock<Arc<ComputedStyle>> = OnceLock::new();
+        INITIAL.get_or_init(|| {
+            Arc::new(ComputedStyle {
+                color: Color::BLACK,
+                font_family: "serif".into(),
+                font_size: 16.0,
+                default_size: true,
+                font_weight: 400,
+                italic: false,
+                line_height: LineHeight::Normal,
+                letter_spacing: 0.0,
+                text_align: TextAlign::Start,
+                text_indent: Lp::ZERO,
+                text_transform: TextTransform::None,
+                white_space: WhiteSpace::Normal,
+                break_word: false,
+                list_style: ListStyle::Disc,
+                hidden: false,
+                border_collapse: false,
+                border_spacing: 0.0,
+                underline_color: None,
+                strike_color: None,
+                vars: Arc::default(),
+                display: Display::Inline,
+                position: Position::Static,
+                border_box: false,
+                clip: false,
+                opacity: 1.0,
+                z_index: None,
+                width: Size::Auto,
+                height: Size::Auto,
+                min_width: Size::Auto,
+                min_height: Size::Auto,
+                max_width: Size::Auto,
+                max_height: Size::Auto,
+                aspect_ratio: None,
+                margin: [const { Size::Len(Lp::ZERO) }; 4],
+                padding: [Lp::ZERO; 4],
+                inset: [const { Size::Auto }; 4],
+                border_width: [3.0; 4],
+                border_style: [BorderStyle::None; 4],
+                border_color: [None; 4],
+                radius: [Lp::ZERO; 4],
+                background: Some(Color::TRANSPARENT),
+                background_image: None,
+                underline: false,
+                line_through: false,
+                vertical_align: VerticalAlign::Baseline,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::NoWrap,
+                flex_grow: 0.0,
+                flex_shrink: 1.0,
+                flex_basis: Size::Auto,
+                order: 0,
+                justify_content: Align::Normal,
+                align_items: Align::Normal,
+                align_self: Align::Auto,
+                align_content: Align::Normal,
+                row_gap: Lp::ZERO,
+                column_gap: Lp::ZERO,
+                content: None,
+            })
+        })
+    }
+
+    /// Inherited values from `self`, initial values for the rest.
+    pub fn child(&self) -> ComputedStyle {
+        ComputedStyle {
+            color: self.color,
+            font_family: self.font_family.clone(),
+            font_size: self.font_size,
+            default_size: self.default_size,
+            font_weight: self.font_weight,
+            italic: self.italic,
+            line_height: self.line_height.clone(),
+            letter_spacing: self.letter_spacing,
+            text_align: self.text_align,
+            text_indent: self.text_indent.clone(),
+            text_transform: self.text_transform,
+            white_space: self.white_space,
+            break_word: self.break_word,
+            list_style: self.list_style,
+            hidden: self.hidden,
+            border_collapse: self.border_collapse,
+            border_spacing: self.border_spacing,
+            underline_color: self.underline_color,
+            strike_color: self.strike_color,
+            vars: self.vars.clone(),
+            ..ComputedStyle::clone(Self::initial())
+        }
+    }
+
+    pub fn copy_from(&mut self, name: &str, wide: Wide, parent: &ComputedStyle) {
+        let inherited = matches!(
+            name,
+            "color"
+                | "font-family"
+                | "font-size"
+                | "font-weight"
+                | "font-style"
+                | "line-height"
+                | "letter-spacing"
+                | "text-align"
+                | "text-indent"
+                | "text-transform"
+                | "white-space"
+                | "overflow-wrap"
+                | "list-style-type"
+                | "visibility"
+                | "border-collapse"
+                | "border-spacing"
+        );
+        let src: &ComputedStyle = match wide {
+            Wide::Inherit => parent,
+            Wide::Unset if inherited => parent,
+            _ => Self::initial(),
+        };
+        macro_rules! copy {
+            ($($field:ident),+) => {{ $(self.$field = src.$field.clone();)+ }};
+        }
+        let side = |n: &str| ["top", "right", "bottom", "left"].iter().position(|s| *s == n);
+        match name {
+            "color" => copy!(color),
+            "font-family" => copy!(font_family),
+            "font-size" => copy!(font_size, default_size),
+            "font-weight" => copy!(font_weight),
+            "font-style" => copy!(italic),
+            "line-height" => copy!(line_height),
+            "letter-spacing" => copy!(letter_spacing),
+            "text-align" => copy!(text_align),
+            "text-indent" => copy!(text_indent),
+            "text-transform" => copy!(text_transform),
+            "white-space" => copy!(white_space),
+            "overflow-wrap" => copy!(break_word),
+            "list-style-type" => copy!(list_style),
+            "visibility" => copy!(hidden),
+            "border-collapse" => copy!(border_collapse),
+            "border-spacing" => copy!(border_spacing),
+            "display" => copy!(display),
+            "position" => copy!(position),
+            "box-sizing" => copy!(border_box),
+            "overflow-x" => copy!(clip),
+            "opacity" => copy!(opacity),
+            "z-index" => copy!(z_index),
+            "width" => copy!(width),
+            "height" => copy!(height),
+            "min-width" => copy!(min_width),
+            "min-height" => copy!(min_height),
+            "max-width" => copy!(max_width),
+            "max-height" => copy!(max_height),
+            "aspect-ratio" => copy!(aspect_ratio),
+            "border-width" => copy!(border_width),
+            "border-style" => copy!(border_style),
+            "border-color" => copy!(border_color),
+            "border-radius" => copy!(radius),
+            "background-color" => copy!(background),
+            "background-image" => copy!(background_image),
+            "text-decoration-line" => copy!(underline, line_through),
+            "vertical-align" => copy!(vertical_align),
+            "flex-direction" => copy!(flex_direction),
+            "flex-wrap" => copy!(flex_wrap),
+            "flex-grow" => copy!(flex_grow),
+            "flex-shrink" => copy!(flex_shrink),
+            "flex-basis" => copy!(flex_basis),
+            "order" => copy!(order),
+            "justify-content" => copy!(justify_content),
+            "align-items" => copy!(align_items),
+            "align-self" => copy!(align_self),
+            "align-content" => copy!(align_content),
+            "row-gap" => copy!(row_gap),
+            "column-gap" => copy!(column_gap),
+            "content" => copy!(content),
+            _ => {
+                if let Some(i) = name.strip_prefix("margin-").and_then(side) {
+                    self.margin[i] = src.margin[i].clone();
+                } else if let Some(i) = name.strip_prefix("padding-").and_then(side) {
+                    self.padding[i] = src.padding[i].clone();
+                } else if let Some(i) = side(name) {
+                    self.inset[i] = src.inset[i].clone();
+                }
+            }
+        }
+    }
+
+    /// Used border widths: zero without a style, whole pixels otherwise.
+    pub fn borders(&self) -> [f32; 4] {
+        std::array::from_fn(|i| match self.border_style[i] {
+            BorderStyle::None => 0.0,
+            _ if self.border_width[i] <= 0.0 => 0.0,
+            _ => self.border_width[i].floor().max(1.0),
+        })
+    }
+
+    /// The generic family alone; any fallback list turns the special size off.
+    pub fn is_monospace(&self) -> bool {
+        &*self.font_family == "monospace"
+    }
+
+    pub fn is_positioned(&self) -> bool {
+        self.position != Position::Static
+    }
+
+    pub fn is_out_of_flow(&self) -> bool {
+        matches!(self.position, Position::Absolute | Position::Fixed)
+    }
+
+    pub fn background_color(&self) -> Color {
+        self.background.unwrap_or(self.color)
+    }
+}
+
+/// Styles of a document for one viewport size.
+#[derive(Debug, Default)]
+pub struct StyleTree {
+    /// By node index. `None` for text and for everything inside `display: none`.
+    styles: Vec<Option<Arc<ComputedStyle>>>,
+    pseudo: HashMap<(NodeId, Pseudo), Arc<ComputedStyle>>,
+    /// Number of distinct style objects.
+    pub unique: usize,
+}
+
+impl StyleTree {
+    pub fn get(&self, id: NodeId) -> Option<&Arc<ComputedStyle>> {
+        self.styles.get(id.0 as usize)?.as_ref()
+    }
+    pub fn pseudo(&self, id: NodeId, p: Pseudo) -> Option<&Arc<ComputedStyle>> {
+        self.pseudo.get(&(id, p))
+    }
+    pub fn memory(&self) -> usize {
+        self.styles.capacity() * size_of::<Option<Arc<ComputedStyle>>>()
+            + self.unique * (size_of::<ComputedStyle>() + 16)
+    }
+}
+
+fn user_agent_sheet() -> &'static Stylesheet {
+    static SHEET: OnceLock<Stylesheet> = OnceLock::new();
+    SHEET.get_or_init(|| Stylesheet::parse(include_str!("css/html.css")))
+}
+
+/// One matched rule. Field order is cascade order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Match {
+    layer: u16,
+    specificity: u32,
+    sheet: u32,
+    rule: u32,
+}
+
+struct Matches {
+    ua: Vec<Match>,
+    author: Vec<Match>,
+}
+
+struct Cascade<'a> {
+    doc: &'a Document,
+    sheets: &'a [Arc<Stylesheet>],
+    viewport: Viewport,
+    rem: f32,
+    /// Elements with the same parent style and rules share their style.
+    shared: HashMap<(usize, Vec<Match>), Arc<ComputedStyle>>,
+    unique: usize,
+}
+
+pub fn compute(doc: &Document, sheets: &[Arc<Stylesheet>], viewport: Viewport) -> StyleTree {
+    let mut c = Cascade { doc, sheets, viewport, rem: 16.0, shared: HashMap::new(), unique: 0 };
+    let mut tree = StyleTree { styles: vec![None; doc.len()], ..Default::default() };
+    for id in doc.descendants(Document::ROOT) {
+        if !doc.is_element(id) {
+            continue;
+        }
+        let parent = match doc.parent(id) {
+            Some(Document::ROOT) | None => ComputedStyle::initial().clone(),
+            Some(p) => match tree.get(p) {
+                Some(s) if s.display != Display::None => s.clone(),
+                _ => continue,
+            },
+        };
+        let is_root = doc.parent(id) == Some(Document::ROOT);
+        let style = c.element(id, &parent, is_root);
+        if is_root {
+            c.rem = style.font_size;
+        }
+        if style.display != Display::None {
+            for p in [Pseudo::Before, Pseudo::After] {
+                if let Some(s) = c.pseudo(id, p, &style) {
+                    tree.pseudo.insert((id, p), s);
+                }
+            }
+        }
+        tree.styles[id.0 as usize] = Some(style);
+    }
+    tree.unique = c.unique;
+    tree
+}
+
+impl<'a> Cascade<'a> {
+    fn collect(&self, id: NodeId, pseudo: Option<Pseudo>) -> Matches {
+        let tag = self.doc.tag(id).unwrap_or_default();
+        let (eid, class) = (self.doc.attr(id, "id"), self.doc.attr(id, "class"));
+        let run = |sheet: &Stylesheet, index: u32, out: &mut Vec<Match>| {
+            sheet.candidates(tag, eid, class, |r, s| {
+                let rule = &sheet.rules[r as usize];
+                let sel = &rule.selectors[s as usize];
+                if sel.pseudo == pseudo && sheet.applies(rule, self.viewport) && sel.matches(self.doc, id) {
+                    out.push(Match { layer: rule.layer, specificity: sel.specificity, sheet: index, rule: r });
+                }
+            });
+        };
+        let mut m = Matches { ua: Vec::new(), author: Vec::new() };
+        run(user_agent_sheet(), 0, &mut m.ua);
+        for (i, s) in self.sheets.iter().enumerate() {
+            run(s, i as u32, &mut m.author);
+        }
+        for list in [&mut m.ua, &mut m.author] {
+            list.sort_unstable();
+            // Several selectors of one rule may match: the strongest counts.
+            let mut seen = Vec::with_capacity(list.len());
+            list.reverse();
+            list.retain(|m| {
+                let new = !seen.contains(&(m.sheet, m.rule));
+                seen.push((m.sheet, m.rule));
+                new
+            });
+            list.reverse();
+        }
+        m
+    }
+
+    fn element(&mut self, id: NodeId, parent: &Arc<ComputedStyle>, is_root: bool) -> Arc<ComputedStyle> {
+        let m = self.collect(id, None);
+        let hints = presentational_hints(self.doc, id);
+        let inline = self.doc.attr(id, "style").map(parse_declarations).unwrap_or_default();
+        let sharable = hints.is_empty() && inline.is_empty() && !is_root;
+        let quirk_table = self.doc.quirks && self.doc.tag(id) == Some("table");
+        let key = sharable.then(|| {
+            let mut all = m.ua.clone();
+            // Keep both lists apart so that rule numbers cannot be confused.
+            all.push(Match { layer: 0, specificity: u32::MAX, sheet: u32::MAX, rule: 0 });
+            all.extend(&m.author);
+            (Arc::as_ptr(parent) as usize, all)
+        });
+        if let Some(s) = key.as_ref().and_then(|k| self.shared.get(k)) {
+            return s.clone();
+        }
+        let mut base = parent.child();
+        if quirk_table {
+            let i = ComputedStyle::initial();
+            base.font_size = i.font_size;
+            base.default_size = true;
+            base.font_weight = i.font_weight;
+            base.italic = i.italic;
+            base.line_height = i.line_height.clone();
+            base.white_space = i.white_space;
+            base.text_align = i.text_align;
+        }
+        let mut s = self.cascade(base, &m, &hints, &inline, parent);
+        if is_root || s.is_out_of_flow() {
+            s.display = s.display.blockified();
+        }
+        let s = Arc::new(s);
+        self.unique += 1;
+        if let Some(k) = key {
+            self.shared.insert(k, s.clone());
+        }
+        s
+    }
+
+    fn pseudo(&mut self, id: NodeId, p: Pseudo, parent: &Arc<ComputedStyle>) -> Option<Arc<ComputedStyle>> {
+        let m = self.collect(id, Some(p));
+        if m.ua.is_empty() && m.author.is_empty() {
+            return None;
+        }
+        let mut s = self.cascade(parent.child(), &m, &[], &[], parent);
+        s.content.as_ref()?;
+        if s.is_out_of_flow() {
+            s.display = s.display.blockified();
+        }
+        self.unique += 1;
+        Some(Arc::new(s))
+    }
+
+    fn cascade(
+        &self,
+        mut s: ComputedStyle,
+        m: &Matches,
+        hints: &[Property],
+        inline: &[Declaration],
+        parent: &ComputedStyle,
+    ) -> ComputedStyle {
+        let ua = user_agent_sheet();
+        let mut order: Vec<&Property> = Vec::with_capacity(32);
+        let normal = |sheet: &'a Stylesheet, m: &Match, order: &mut Vec<&'a Property>| {
+            let r = &sheet.rules[m.rule as usize];
+            order.extend(r.declarations.iter().filter(|d| !d.important).map(|d| &d.property));
+        };
+        m.ua.iter().for_each(|m| normal(ua, m, &mut order));
+        let mut props: Vec<&Property> = order;
+        props.extend(hints);
+        let mut author = Vec::new();
+        m.author.iter().for_each(|m| normal(&self.sheets[m.sheet as usize], m, &mut author));
+        props.extend(author);
+        props.extend(inline.iter().filter(|d| !d.important).map(|d| &d.property));
+        // Important declarations win in the reverse order of layers.
+        let mut important: Vec<&Match> =
+            m.author.iter().filter(|m| self.sheets[m.sheet as usize].rules[m.rule as usize].has_important).collect();
+        important.sort_by_key(|m| (Reverse(m.layer), m.specificity, m.sheet, m.rule));
+        for m in important {
+            let r = &self.sheets[m.sheet as usize].rules[m.rule as usize];
+            props.extend(r.declarations.iter().filter(|d| d.important).map(|d| &d.property));
+        }
+        props.extend(inline.iter().filter(|d| d.important).map(|d| &d.property));
+
+        self.set_vars(&mut s, &props);
+        let resolved: Vec<Property>;
+        if props.iter().any(|p| matches!(p, Property::Unresolved(..))) {
+            resolved = props
+                .iter()
+                .flat_map(|p| match p {
+                    Property::Unresolved(name, value) => match substitute(value, &s.vars, 0) {
+                        Some(v) => parse_declaration(name, &v),
+                        None => Vec::new(),
+                    },
+                    p => vec![(*p).clone()],
+                })
+                .collect();
+            props = resolved.iter().collect();
+        }
+        let mut u =
+            UnitContext { em: parent.font_size, rem: self.rem, vw: self.viewport.width, vh: self.viewport.height };
+        props.iter().filter(|p| p.is_font_size()).for_each(|p| p.apply(&mut s, parent, &u));
+        if s.default_size && s.is_monospace() != parent.is_monospace() {
+            s.font_size *= if s.is_monospace() { MONOSPACE_SCALE } else { 1.0 / MONOSPACE_SCALE };
+        }
+        u.em = s.font_size;
+        props.iter().filter(|p| !p.is_font_size()).for_each(|p| p.apply(&mut s, parent, &u));
+        if s.underline {
+            s.underline_color = Some(s.color);
+        }
+        if s.line_through {
+            s.strike_color = Some(s.color);
+        }
+        // Lines are not drawn through atomic inline boxes or out of flow content.
+        if s.is_out_of_flow() || matches!(s.display, Display::InlineBlock | Display::InlineFlex | Display::InlineTable)
+        {
+            s.underline_color = s.underline.then_some(s.color);
+            s.strike_color = s.line_through.then_some(s.color);
+        }
+        s
+    }
+
+    fn set_vars(&self, s: &mut ComputedStyle, props: &[&Property]) {
+        let mut own: Vec<(&str, &Arc<str>)> = Vec::new();
+        for p in props {
+            if let Property::Custom(n, v) = p {
+                own.push((n, v));
+            }
+        }
+        if own.is_empty() {
+            return;
+        }
+        let mut vars: Vars = (*s.vars).clone();
+        let mut names = Vec::new();
+        for (n, v) in own {
+            match v.trim() {
+                "initial" => {
+                    vars.remove(n);
+                }
+                "inherit" | "unset" => {}
+                _ => {
+                    vars.insert(n.into(), v.clone());
+                    if v.contains("var(") {
+                        names.push(n);
+                    }
+                }
+            }
+        }
+        // References are resolved where the property is declared, so children
+        // inherit the final value.
+        let resolved: Vec<_> = names.iter().map(|n| (*n, vars.get(*n).and_then(|v| substitute(v, &vars, 0)))).collect();
+        for (n, v) in resolved {
+            match v {
+                Some(v) => vars.insert(n.into(), v.into()),
+                None => vars.remove(n),
+            };
+        }
+        s.vars = Arc::new(vars);
+    }
+}
+
+/// Replaces `var()` references. `None` when one is undefined without a
+/// fallback, cyclic, or the result explodes in size.
+fn substitute(value: &str, vars: &Vars, depth: u32) -> Option<String> {
+    if depth > 16 {
+        return None;
+    }
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(i) = rest.find("var(") {
+        out.push_str(&rest[..i]);
+        let start = i + 4;
+        let end = scan_until(rest, start, b")");
+        let inner = &rest[start..end];
+        let comma = scan_until(inner, 0, b",");
+        let name = inner[..comma].trim();
+        let replacement = match vars.get(name) {
+            Some(v) if v.contains("var(") => substitute(v, vars, depth + 1),
+            Some(v) => Some(v.to_string()),
+            None => None,
+        };
+        let replacement = match replacement {
+            Some(r) => r,
+            None => substitute(inner.get(comma + 1..)?.trim(), vars, depth + 1)?,
+        };
+        out.push_str(&replacement);
+        if out.len() > 1 << 16 {
+            return None;
+        }
+        rest = rest.get(end + 1..).unwrap_or("");
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Legacy attributes that map to CSS (`width`, `bgcolor`, `align`…).
+fn presentational_hints(doc: &Document, id: NodeId) -> Vec<Property> {
+    let mut out = Vec::new();
+    let tag = doc.tag(id).unwrap_or_default();
+    let mut css = |name: &str, value: &str| out.extend(parse_declaration(name, value));
+    // `width=50%` or `width=100`, tolerating a trailing unit.
+    let dimension = |v: &str| {
+        let v = v.trim();
+        let end = v.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(v.len());
+        let n: f32 = v[..end].parse().ok()?;
+        Some(format!("{n}{}", if v[end..].starts_with('%') { "%" } else { "px" }))
+    };
+    let color = |v: &str| {
+        let v = v.trim();
+        let bare_hex = v.len() == 6 && v.bytes().all(|b| b.is_ascii_hexdigit());
+        if bare_hex { format!("#{v}") } else { v.to_string() }
+    };
+    let is_cell = matches!(tag, "td" | "th");
+    for (name, value) in doc.attrs(id) {
+        match name {
+            "width" | "height"
+                if is_cell
+                    || matches!(
+                        tag,
+                        "img" | "table" | "svg" | "video" | "canvas" | "iframe" | "object" | "embed" | "hr" | "tr"
+                    ) =>
+            {
+                if let Some(v) = dimension(value) {
+                    css(name, &v);
+                }
+            }
+            "bgcolor" if is_cell || matches!(tag, "table" | "tr" | "body" | "tbody" | "thead") => {
+                css("background-color", &color(value));
+            }
+            "color" if tag == "font" => css("color", &color(value)),
+            "text" if tag == "body" => css("color", &color(value)),
+            "face" if tag == "font" => css("font-family", value),
+            "size" if tag == "font" => {
+                let n = match value.trim().as_bytes() {
+                    [b'+', d @ b'0'..=b'9'] => 3 + i32::from(d - b'0'),
+                    [b'-', d @ b'0'..=b'9'] => 3 - i32::from(d - b'0'),
+                    _ => value.trim().parse().unwrap_or(3),
+                };
+                const SIZES: [&str; 7] = ["10px", "13px", "16px", "18px", "24px", "32px", "48px"];
+                css("font-size", SIZES[(n - 1).clamp(0, 6) as usize]);
+            }
+            "align" => match value.to_ascii_lowercase().as_str() {
+                "center" | "middle" if tag == "table" => {
+                    css("margin-left", "auto");
+                    css("margin-right", "auto");
+                }
+                v @ ("center" | "left" | "right" | "justify") if !matches!(tag, "table" | "img") => {
+                    css("text-align", if v == "center" { "-webkit-center" } else { v });
+                }
+                _ => {}
+            },
+            "valign" if is_cell || matches!(tag, "tr" | "tbody" | "thead") => css("vertical-align", value),
+            "nowrap" if is_cell => css("white-space", "nowrap"),
+            "cellspacing" if tag == "table" => {
+                if let Some(v) = dimension(value) {
+                    css("border-spacing", &v);
+                }
+            }
+            "border" if matches!(tag, "table" | "img") => {
+                if let Some(v) = dimension(if value.is_empty() { "1" } else { value }) {
+                    css("border-width", &v);
+                    css("border-style", if tag == "table" { "outset" } else { "solid" });
+                }
+            }
+            "hspace" => {
+                if let Some(v) = dimension(value) {
+                    css("margin-inline", &v);
+                }
+            }
+            _ => {}
+        }
+    }
+    if is_cell && let Some(table) = doc.closest(id, "table") {
+        if let Some(v) = doc.attr(table, "cellpadding").and_then(dimension) {
+            css("padding", &v);
+        }
+        if doc.attr(table, "border").is_some_and(|b| b.trim() != "0") {
+            css("border", "1px inset #808080");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::html;
+
+    const V: Viewport = Viewport { width: 1000.0, height: 500.0 };
+
+    fn styled(html_src: &str, css: &str) -> (Document, StyleTree) {
+        let doc = html::parse(html_src);
+        let t = compute(&doc, &[Arc::new(Stylesheet::parse(css))], V);
+        (doc, t)
+    }
+
+    fn style<'a>((doc, t): &'a (Document, StyleTree), tag: &str) -> &'a ComputedStyle {
+        t.get(doc.find(tag).expect("element")).expect("styled")
+    }
+
+    #[test]
+    fn cascade_order() {
+        let s = styled(
+            "<p id=a class=b style='width:5px'>x</p>",
+            "#a{color:#010101} .b{color:#020202;width:9px;height:1px!important} p{height:3px;color:#030303}",
+        );
+        let p = style(&s, "p");
+        assert_eq!(p.color, Color(0xFF010101));
+        assert_eq!(p.width, Size::Len(Lp::px(5.0)));
+        assert_eq!(p.height, Size::Len(Lp::px(1.0)));
+        assert_eq!(p.display, Display::Block);
+    }
+
+    #[test]
+    fn layers_lose_to_unlayered_rules() {
+        let s = styled(
+            "<p>x",
+            "p{color:#010101} @layer a{body p{color:#020202}} @layer b{p{width:1px}} @layer a{p{width:2px}}",
+        );
+        assert_eq!(style(&s, "p").color, Color(0xFF010101));
+        assert_eq!(style(&s, "p").width, Size::Len(Lp::px(1.0)));
+    }
+
+    #[test]
+    fn inheritance_and_units() {
+        let s = styled(
+            "<div><p><b>x</b></p></div>",
+            "html{font-size:10px} div{font-size:2em;line-height:1.5;color:red} p{font-size:50%;width:3em;height:2rem;margin:inherit}",
+        );
+        let p = style(&s, "p");
+        assert_eq!(p.font_size, 10.0);
+        assert_eq!(p.width, Size::Len(Lp::px(30.0)));
+        assert_eq!(p.height, Size::Len(Lp::px(20.0)));
+        assert_eq!(p.margin[0], Size::Len(Lp::ZERO));
+        let b = style(&s, "b");
+        assert_eq!((b.font_weight, b.color.0), (700, 0xFFFF0000));
+        assert_eq!(b.line_height, LineHeight::Factor(1.5));
+    }
+
+    #[test]
+    fn custom_properties() {
+        let s = styled(
+            "<div><p>x</p></div>",
+            ":root{--a:10px;--b:calc(var(--a)*2);--c:var(--d);--d:var(--c)} div{--a:1px}
+             p{width:var(--b);height:var(--none, var(--a));color:var(--c);margin:var(--a) 3px}",
+        );
+        let p = style(&s, "p");
+        assert_eq!(p.width, Size::Len(Lp::px(20.0)));
+        assert_eq!(p.height, Size::Len(Lp::px(1.0)));
+        assert_eq!(p.color, Color::BLACK);
+        assert_eq!(p.margin[1], Size::Len(Lp::px(3.0)));
+    }
+
+    #[test]
+    fn monospace_default_size() {
+        let size = |src: &str, css: &str| style(&styled(src, css), "code").font_size;
+        assert_eq!(size("<code>x", ""), 13.0);
+        assert_eq!(size("<pre><code>x", ""), 13.0);
+        assert_eq!(size("<h1><code>x", ""), 26.0);
+        assert_eq!(size("<code>x", "body{font-size:16px}"), 16.0);
+        assert_eq!(size("<code>x", "code{font-family:monospace,monospace}"), 16.0);
+        assert_eq!(size("<pre><code>x", "code{font-family:serif}"), 16.0);
+    }
+
+    #[test]
+    fn siblings_share_their_style() {
+        let (doc, t) = styled(&"<p class=x>a</p>".repeat(1000), ".x{color:red}");
+        assert!(t.unique < 10, "{} styles", t.unique);
+        assert!(doc.len() > 2000);
+    }
+
+    #[test]
+    fn exponential_variables_are_stopped() {
+        let mut css = String::from(":root{--v0:aaaaaaaaaaaaaaaa;");
+        for i in 1..60 {
+            css += &format!("--v{i}:var(--v{0}) var(--v{0});", i - 1);
+        }
+        styled("<p>x", &(css + "} p{color:var(--v59)}"));
+    }
+}

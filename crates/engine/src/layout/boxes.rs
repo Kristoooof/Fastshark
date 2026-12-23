@@ -1,0 +1,533 @@
+//! Box tree construction: anonymous boxes, form controls, lists and tables.
+
+use super::Images;
+use crate::css::property::{Display, ListStyle, WhiteSpace};
+use crate::css::selector::Pseudo;
+use crate::dom::{Document, NodeId};
+use crate::image::ImageData;
+use crate::style::{ComputedStyle, StyleTree};
+use std::sync::Arc;
+
+pub struct BoxNode {
+    pub node: NodeId,
+    pub style: Arc<ComputedStyle>,
+    pub kind: BoxKind,
+    pub anonymous: bool,
+    /// Text of a list marker, including its trailing gap. Empty for bullets.
+    pub marker: Option<String>,
+    pub center_content: bool,
+}
+
+pub enum BoxKind {
+    Block(Vec<BoxNode>),
+    Inline(Vec<Item>),
+    Flex(Vec<BoxNode>),
+    Table(Table),
+    /// Replaced content; without data only the frame is painted.
+    Image {
+        data: Option<Arc<ImageData>>,
+        natural: (f32, f32),
+    },
+}
+
+pub enum Item {
+    Text { text: String, node: NodeId, style: Arc<ComputedStyle> },
+    Open { node: NodeId, style: Arc<ComputedStyle> },
+    Close { style: Arc<ComputedStyle> },
+    Atomic(BoxNode),
+    OutOfFlow(BoxNode),
+    Break,
+}
+
+pub struct Table {
+    pub captions: Vec<BoxNode>,
+    pub rows: Vec<Row>,
+}
+
+pub struct Row {
+    pub node: NodeId,
+    pub style: Arc<ComputedStyle>,
+    pub cells: Vec<Cell>,
+}
+
+pub struct Cell {
+    pub b: BoxNode,
+    pub colspan: usize,
+    pub rowspan: usize,
+}
+
+/// Result of walking an element's children.
+enum Piece {
+    Inline(Item),
+    Block(BoxNode),
+}
+
+impl BoxNode {
+    fn new(node: NodeId, style: &Arc<ComputedStyle>, kind: BoxKind) -> Self {
+        BoxNode { node, style: style.clone(), kind, anonymous: false, marker: None, center_content: false }
+    }
+
+    /// Margins do not collapse through these.
+    pub fn is_formatting_root(&self) -> bool {
+        let s = &self.style;
+        s.clip
+            || s.is_out_of_flow()
+            || self.center_content
+            || !matches!(s.display, Display::Block | Display::ListItem | Display::Grid)
+            || !matches!(self.kind, BoxKind::Block(_) | BoxKind::Inline(_))
+    }
+
+    pub fn marker_style(&self) -> ComputedStyle {
+        let mut s = self.style.child();
+        s.underline_color = None;
+        s.strike_color = None;
+        s
+    }
+}
+
+pub struct Builder<'a> {
+    pub doc: &'a Document,
+    pub styles: &'a StyleTree,
+    pub images: &'a Images,
+}
+
+fn is_blank(t: &str) -> bool {
+    t.bytes().all(|b| matches!(b, b' ' | b'\n' | b'\t' | b'\r' | 0x0C))
+}
+
+fn keeps_space(s: &ComputedStyle) -> bool {
+    matches!(s.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap)
+}
+
+impl Builder<'_> {
+    pub fn root(&self) -> BoxNode {
+        let html = self.doc.children(Document::ROOT).find(|c| self.doc.is_element(*c));
+        match html.and_then(|h| Some((h, self.styles.get(h)?))) {
+            Some((h, s)) if s.display != Display::None => self.element(h, s, s.display),
+            _ => BoxNode::new(Document::ROOT, ComputedStyle::initial(), BoxKind::Block(Vec::new())),
+        }
+    }
+
+    fn number(&self, id: NodeId, name: &str) -> Option<f32> {
+        self.doc.attr(id, name)?.trim().trim_end_matches("px").parse().ok().filter(|v: &f32| v.is_finite())
+    }
+
+    /// Box for an element whose outer display is already decided.
+    fn element(&self, id: NodeId, style: &Arc<ComputedStyle>, display: Display) -> BoxNode {
+        if let Some(b) = self.special(id, style) {
+            return b;
+        }
+        let mut b = match display {
+            Display::Flex | Display::InlineFlex => BoxNode::new(id, style, BoxKind::Flex(self.flex_items(id, style))),
+            Display::Table | Display::InlineTable => BoxNode::new(id, style, BoxKind::Table(self.table(id, style))),
+            _ => BoxNode::new(id, style, self.flow(id, style)),
+        };
+        b.center_content = self.doc.tag(id) == Some("button");
+        if display == Display::ListItem {
+            b.marker = self.marker(id, style);
+        }
+        b
+    }
+
+    /// Replaced elements and form controls.
+    fn special(&self, id: NodeId, style: &Arc<ComputedStyle>) -> Option<BoxNode> {
+        let sized = |w: f32, h: f32| BoxNode::new(id, style, BoxKind::Image { data: None, natural: (w, h) });
+        let label = |text: &str, placeholder: bool| {
+            let mut s = style.child();
+            if placeholder {
+                s.color = crate::css::color::Color(0xFF75_7575);
+            }
+            let item = Item::Text { text: text.to_string(), node: id, style: Arc::new(s) };
+            let mut b = BoxNode::new(id, style, BoxKind::Inline(vec![item]));
+            b.center_content = true;
+            b
+        };
+        let with_width = |mut b: BoxNode, w: f32| {
+            if b.style.width.is_auto() {
+                let mut s = ComputedStyle::clone(&b.style);
+                s.width = crate::css::property::Size::Len(crate::css::values::Lp::px(w));
+                s.border_box = false;
+                b.style = Arc::new(s);
+            }
+            b
+        };
+        Some(match self.doc.tag(id)? {
+            "img" => match self.images.get(&id) {
+                Some(i) => {
+                    let natural = (i.width as f32, i.height as f32);
+                    BoxNode::new(id, style, BoxKind::Image { data: Some(i.clone()), natural })
+                }
+                None => {
+                    // Not loaded (yet): keep the announced size, else show the text.
+                    let alt = self.doc.attr(id, "alt").unwrap_or_default();
+                    match (self.number(id, "width"), self.number(id, "height")) {
+                        (Some(w), Some(h)) => sized(w, h),
+                        _ if alt.is_empty() => sized(0.0, 0.0),
+                        _ => return Some(label(alt, false)),
+                    }
+                }
+            },
+            "svg" => {
+                let view: Vec<f32> = self
+                    .doc
+                    .attr(id, "viewbox")
+                    .unwrap_or_default()
+                    .split([' ', ','])
+                    .filter_map(|v| v.parse().ok())
+                    .collect();
+                let (vw, vh) = if let [_, _, w, h] = view[..] { (w, h) } else { (300.0, 150.0) };
+                let natural = match (self.number(id, "width"), self.number(id, "height")) {
+                    (Some(w), Some(h)) => (w, h),
+                    (Some(w), None) if vw > 0.0 => (w, w * vh / vw),
+                    (None, Some(h)) if vh > 0.0 => (h * vw / vh, h),
+                    _ => (vw, vh),
+                };
+                sized(natural.0, natural.1)
+            }
+            "video" | "canvas" | "iframe" | "object" | "embed" => sized(300.0, 150.0),
+            "input" => match self.doc.attr(id, "type").unwrap_or("text").to_ascii_lowercase().as_str() {
+                "checkbox" | "radio" => sized(13.0, 13.0),
+                "image" => sized(0.0, 0.0),
+                "submit" => label(self.doc.attr(id, "value").unwrap_or("Submit"), false),
+                "reset" => label(self.doc.attr(id, "value").unwrap_or("Reset"), false),
+                "button" => label(self.doc.attr(id, "value").unwrap_or(" "), false),
+                kind => {
+                    let value = self.doc.attr(id, "value").filter(|v| !v.is_empty());
+                    let b = match value {
+                        Some(v) if kind == "password" => label(&"•".repeat(v.chars().count()), false),
+                        Some(v) => label(v, false),
+                        // The no-break space keeps empty fields one line tall.
+                        None => label(self.doc.attr(id, "placeholder").unwrap_or("\u{A0}"), true),
+                    };
+                    let columns = self.number(id, "size").unwrap_or(20.0).clamp(1.0, 500.0);
+                    clip(with_width(b, columns * style.font_size * 0.6625))
+                }
+            },
+            "textarea" => {
+                let text = self.doc.text_content(id);
+                let b = match text.as_str() {
+                    "" => label(self.doc.attr(id, "placeholder").unwrap_or("\u{A0}"), true),
+                    t => label(t, false),
+                };
+                let (cols, rows) = (self.number(id, "cols").unwrap_or(20.0), self.number(id, "rows").unwrap_or(2.0));
+                let mut b = with_width(b, cols * style.font_size * 0.6 + 15.0);
+                b.center_content = false;
+                if b.style.height.is_auto() {
+                    let mut s = ComputedStyle::clone(&b.style);
+                    s.min_height =
+                        crate::css::property::Size::Len(crate::css::values::Lp::px(rows * s.font_size * 1.15));
+                    b.style = Arc::new(s);
+                }
+                clip(b)
+            }
+            "select" => {
+                let option = |n: &NodeId| self.doc.tag(*n) == Some("option");
+                let selected = self
+                    .doc
+                    .descendants(id)
+                    .filter(option)
+                    .find(|n| self.doc.attr(*n, "selected").is_some())
+                    .or_else(|| self.doc.descendants(id).find(option));
+                let text = selected.map(|n| self.doc.text_content(n)).unwrap_or_default();
+                label(&format!("{} ▾", text.trim()), false)
+            }
+            _ => return None,
+        })
+    }
+
+    fn marker(&self, id: NodeId, style: &ComputedStyle) -> Option<String> {
+        let index = || {
+            let list = self.doc.parent_element(id);
+            let start = list.and_then(|l| self.number(l, "start")).unwrap_or(1.0) as i32;
+            let mut n = start - 1;
+            let siblings = list.into_iter().flat_map(|l| self.doc.children(l));
+            for c in siblings.filter(|c| self.doc.tag(*c) == Some("li")) {
+                n = self.number(c, "value").map_or(n.saturating_add(1), |v| v as i32);
+                if c == id {
+                    break;
+                }
+            }
+            n
+        };
+        let alpha = |base: u8| {
+            let mut n = index().max(1) as u32;
+            let mut s = Vec::new();
+            while n > 0 {
+                n -= 1;
+                s.push(base + (n % 26) as u8);
+                n /= 26;
+            }
+            s.iter().rev().map(|b| *b as char).collect::<String>()
+        };
+        Some(match style.list_style {
+            ListStyle::None => return None,
+            // Drawn as shapes, see `Ctx::marker`.
+            ListStyle::Disc | ListStyle::Circle | ListStyle::Square => String::new(),
+            ListStyle::Decimal => format!("{}.\u{A0}", index()),
+            ListStyle::LowerAlpha => format!("{}.\u{A0}", alpha(b'a')),
+            ListStyle::UpperAlpha => format!("{}.\u{A0}", alpha(b'A')),
+            ListStyle::LowerRoman => format!("{}.\u{A0}", roman(index()).to_lowercase()),
+            ListStyle::UpperRoman => format!("{}.\u{A0}", roman(index())),
+        })
+    }
+
+    fn flow(&self, id: NodeId, style: &Arc<ComputedStyle>) -> BoxKind {
+        let mut out = Vec::new();
+        self.content(id, style, &mut Vec::new(), &mut out);
+        self.wrap(id, style, out)
+    }
+
+    fn pseudo(&self, id: NodeId, p: Pseudo, open: &[(NodeId, Arc<ComputedStyle>)], out: &mut Vec<Piece>) {
+        let Some(style) = self.styles.pseudo(id, p) else { return };
+        let text = style.content.as_deref().unwrap_or_default().to_string();
+        let item = Item::Text { text, node: id, style: style.clone() };
+        if style.display == Display::Inline {
+            out.push(Piece::Inline(Item::Open { node: id, style: style.clone() }));
+            out.push(Piece::Inline(item));
+            out.push(Piece::Inline(Item::Close { style: style.clone() }));
+        } else if style.display != Display::None {
+            let has_text = !matches!(&item, Item::Text { text, .. } if text.is_empty());
+            let kind = if has_text { BoxKind::Inline(vec![item]) } else { BoxKind::Block(Vec::new()) };
+            self.push_box(BoxNode::new(id, style, kind), open, out);
+        }
+    }
+
+    /// Children of `id`, flattened: blocks inside inline elements split them.
+    fn content(
+        &self,
+        id: NodeId,
+        style: &Arc<ComputedStyle>,
+        open: &mut Vec<(NodeId, Arc<ComputedStyle>)>,
+        out: &mut Vec<Piece>,
+    ) {
+        self.pseudo(id, Pseudo::Before, open, out);
+        for c in self.doc.children(id) {
+            if let Some(t) = self.doc.text(c) {
+                let text = t.to_string();
+                out.push(Piece::Inline(Item::Text { text, node: c, style: style.clone() }));
+                continue;
+            }
+            let Some(s) = self.styles.get(c) else { continue };
+            match s.display {
+                Display::None | Display::TableColumn => {}
+                Display::Contents => self.content(c, s, open, out),
+                _ if self.doc.tag(c) == Some("br") => out.push(Piece::Inline(Item::Break)),
+                _ if self.doc.tag(c) == Some("wbr") => {
+                    out.push(Piece::Inline(Item::Text { text: "\u{200B}".into(), node: c, style: s.clone() }));
+                }
+                Display::Inline if self.special(c, s).is_none() => {
+                    out.push(Piece::Inline(Item::Open { node: c, style: s.clone() }));
+                    open.push((c, s.clone()));
+                    self.content(c, s, open, out);
+                    open.pop();
+                    out.push(Piece::Inline(Item::Close { style: s.clone() }));
+                }
+                d => self.push_box(self.element(c, s, d), open, out),
+            }
+        }
+        self.pseudo(id, Pseudo::After, open, out);
+    }
+
+    fn push_box(&self, b: BoxNode, open: &[(NodeId, Arc<ComputedStyle>)], out: &mut Vec<Piece>) {
+        if b.style.is_out_of_flow() {
+            out.push(Piece::Inline(Item::OutOfFlow(b)));
+        } else if b.style.display.is_inline_level() {
+            out.push(Piece::Inline(Item::Atomic(b)));
+        } else {
+            // Close the surrounding inline boxes and reopen them afterwards.
+            for (_, s) in open.iter().rev() {
+                out.push(Piece::Inline(Item::Close { style: s.clone() }));
+            }
+            out.push(Piece::Block(b));
+            for (n, s) in open {
+                out.push(Piece::Inline(Item::Open { node: *n, style: s.clone() }));
+            }
+        }
+    }
+
+    fn anonymous(&self, node: NodeId, parent: &ComputedStyle, items: Vec<Item>) -> BoxNode {
+        let mut s = parent.child();
+        s.display = Display::Block;
+        BoxNode { anonymous: true, ..BoxNode::new(node, &Arc::new(s), BoxKind::Inline(items)) }
+    }
+
+    fn wrap(&self, id: NodeId, style: &Arc<ComputedStyle>, pieces: Vec<Piece>) -> BoxKind {
+        if !pieces.iter().any(|p| matches!(p, Piece::Block(_))) {
+            let items: Vec<Item> =
+                pieces.into_iter().filter_map(|p| if let Piece::Inline(i) = p { Some(i) } else { None }).collect();
+            if items.iter().any(has_content) || items.iter().any(|i| matches!(i, Item::OutOfFlow(_))) {
+                return BoxKind::Inline(items);
+            }
+            return BoxKind::Block(Vec::new());
+        }
+        let mut blocks = Vec::new();
+        let mut run: Vec<Item> = Vec::new();
+        let flush = |run: &mut Vec<Item>, blocks: &mut Vec<BoxNode>| {
+            let items = std::mem::take(run);
+            if items.iter().any(has_content) {
+                blocks.push(self.anonymous(id, style, items));
+            } else {
+                blocks
+                    .extend(items.into_iter().filter_map(|i| if let Item::OutOfFlow(b) = i { Some(b) } else { None }));
+            }
+        };
+        for p in pieces {
+            match p {
+                Piece::Inline(i) => run.push(i),
+                Piece::Block(b) => {
+                    flush(&mut run, &mut blocks);
+                    blocks.push(b);
+                }
+            }
+        }
+        flush(&mut run, &mut blocks);
+        BoxKind::Block(blocks)
+    }
+
+    fn flex_items(&self, id: NodeId, style: &Arc<ComputedStyle>) -> Vec<BoxNode> {
+        let mut items = Vec::new();
+        self.collect_flex_items(id, style, &mut items);
+        items.sort_by_key(|b| b.style.order);
+        items
+    }
+
+    fn collect_flex_items(&self, id: NodeId, style: &Arc<ComputedStyle>, items: &mut Vec<BoxNode>) {
+        let pseudo = |p: Pseudo, items: &mut Vec<BoxNode>| {
+            if let Some(s) = self.styles.pseudo(id, p).filter(|s| s.display != Display::None) {
+                let text = s.content.as_deref().unwrap_or_default().to_string();
+                let item = Item::Text { text, node: id, style: Arc::new(s.child()) };
+                items.push(BoxNode::new(id, &blockify(s), BoxKind::Inline(vec![item])));
+            }
+        };
+        pseudo(Pseudo::Before, items);
+        for c in self.doc.children(id) {
+            if let Some(t) = self.doc.text(c) {
+                if !is_blank(t) {
+                    let item = Item::Text { text: t.to_string(), node: c, style: style.clone() };
+                    items.push(self.anonymous(id, style, vec![item]));
+                }
+                continue;
+            }
+            let Some(s) = self.styles.get(c) else { continue };
+            match s.display {
+                Display::None | Display::TableColumn => {}
+                Display::Contents => self.collect_flex_items(c, s, items),
+                _ if self.doc.tag(c) == Some("br") => {}
+                d => {
+                    let mut b = self.element(c, s, d.blockified());
+                    b.style = blockify(&b.style);
+                    items.push(b);
+                }
+            }
+        }
+        pseudo(Pseudo::After, items);
+    }
+
+    fn table(&self, id: NodeId, style: &Arc<ComputedStyle>) -> Table {
+        let mut t = Table { captions: Vec::new(), rows: Vec::new() };
+        self.collect_rows(id, style, &mut t);
+        t
+    }
+
+    fn collect_rows(&self, id: NodeId, style: &Arc<ComputedStyle>, t: &mut Table) {
+        // Cells directly inside a table share one anonymous row.
+        let mut loose = false;
+        for c in self.doc.children(id) {
+            let Some(s) = self.styles.get(c) else { continue };
+            match s.display {
+                Display::None | Display::TableColumn => continue,
+                Display::TableRowGroup => self.collect_rows(c, s, t),
+                Display::TableCaption => t.captions.push(self.element(c, s, Display::Block)),
+                Display::TableRow => {
+                    let mut row = Row { node: c, style: s.clone(), cells: Vec::new() };
+                    self.collect_cells(c, &mut row);
+                    t.rows.push(row);
+                }
+                _ => {
+                    if !loose {
+                        let mut anon = style.child();
+                        anon.display = Display::TableRow;
+                        t.rows.push(Row { node: id, style: Arc::new(anon), cells: Vec::new() });
+                    }
+                    if let Some(r) = t.rows.last_mut() {
+                        r.cells.push(self.cell(c, s));
+                    }
+                    loose = true;
+                    continue;
+                }
+            }
+            loose = false;
+        }
+    }
+
+    fn collect_cells(&self, row: NodeId, out: &mut Row) {
+        for c in self.doc.children(row) {
+            if let Some(s) = self.styles.get(c)
+                && !matches!(s.display, Display::None | Display::TableColumn)
+            {
+                out.cells.push(self.cell(c, s));
+            }
+        }
+    }
+
+    fn cell(&self, id: NodeId, s: &Arc<ComputedStyle>) -> Cell {
+        let span = |name: &str, max: f32| self.number(id, name).unwrap_or(1.0).clamp(1.0, max) as usize;
+        let display = if s.display == Display::TableCell { Display::Block } else { s.display.blockified() };
+        Cell { b: self.element(id, s, display), colspan: span("colspan", 1000.0), rowspan: span("rowspan", 1000.0) }
+    }
+}
+
+fn blockify(s: &Arc<ComputedStyle>) -> Arc<ComputedStyle> {
+    let d = s.display.blockified();
+    if d == s.display {
+        return s.clone();
+    }
+    let mut s = ComputedStyle::clone(s);
+    s.display = d;
+    Arc::new(s)
+}
+
+fn clip(mut b: BoxNode) -> BoxNode {
+    let mut s = ComputedStyle::clone(&b.style);
+    s.clip = true;
+    b.style = Arc::new(s);
+    b
+}
+
+fn has_content(i: &Item) -> bool {
+    match i {
+        Item::Text { text, style, .. } => !is_blank(text) || keeps_space(style) && !text.is_empty(),
+        Item::Atomic(_) | Item::Break => true,
+        _ => false,
+    }
+}
+
+fn roman(n: i32) -> String {
+    if !(1..4000).contains(&n) {
+        return n.to_string();
+    }
+    const T: [(i32, &str); 13] = [
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    let mut n = n;
+    let mut s = String::new();
+    for (v, r) in T {
+        while n >= v {
+            s.push_str(r);
+            n -= v;
+        }
+    }
+    s
+}

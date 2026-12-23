@@ -1,0 +1,125 @@
+name: Build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows, os: windows-latest }
+          - { name: macos, os: macos-latest }
+          # The older system keeps the program usable on older distributions.
+          - { name: linux, os: ubuntu-22.04 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: ${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          if [ "${{ matrix.name }}" = macos ]; then rustup target add x86_64-apple-darwin aarch64-apple-darwin; fi
+      - name: Linux packages
+        if: matrix.name == 'linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-x11-0 xvfb fonts-liberation fonts-dejavu-core
+      - name: Format and lints
+        if: matrix.name == 'linux'
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked
+
+      - name: Build (Windows, Linux)
+        if: matrix.name != 'macos'
+        run: |
+          cargo build --release --locked
+          mkdir dist
+          cp target/release/fastshark${{ matrix.name == 'windows' && '.exe' || '' }} dist/
+          echo "BIN=dist/fastshark${{ matrix.name == 'windows' && '.exe' || '' }}" >> "$GITHUB_ENV"
+      - name: Build (macOS, universal)
+        if: matrix.name == 'macos'
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+          app=dist/Fastshark.app/Contents
+          mkdir -p "$app/MacOS"
+          lipo -create -output "$app/MacOS/fastshark" target/{aarch64,x86_64}-apple-darwin/release/fastshark
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          sed "s/@VERSION@/$version/" packaging/Info.plist > "$app/Info.plist"
+          codesign --force --sign - dist/Fastshark.app
+          echo "BIN=$app/MacOS/fastshark" >> "$GITHUB_ENV"
+
+      # The finished program itself is tried on every system.
+      - name: Render the test page
+        run: |
+          mkdir shots
+          "$BIN" --screenshot shots/basics.png --width 1100 --height 900 tests/pages/basics.html
+          "$BIN" --bench-tabs 20 tests/pages/basics.html
+          test -s shots/basics.png
+      - name: Open a window
+        timeout-minutes: 2
+        run: |
+          run=""
+          if [ "${{ matrix.name }}" = linux ]; then run="xvfb-run -a"; fi
+          $run "$BIN" --exit-after 5 tests/pages/basics.html
+
+      - name: Pack (macOS)
+        if: matrix.name == 'macos'
+        # Plain artifacts lose the executable bit.
+        run: cd dist && ditto -c -k --keepParent Fastshark.app Fastshark-macos.zip && rm -r Fastshark.app
+      - name: Pack (Linux)
+        if: matrix.name == 'linux'
+        run: tar -C dist -czf dist/fastshark-linux.tar.gz fastshark && rm dist/fastshark
+      - uses: actions/upload-artifact@v6
+        with:
+          name: fastshark-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: screenshot-${{ matrix.name }}
+          path: shots/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: fastshark-*
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes fastshark.exe Fastshark-macos.zip fastshark-linux.tar.gz
+        env:
+          GH_TOKEN: ${{ github.token }}
