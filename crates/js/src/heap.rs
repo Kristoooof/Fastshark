@@ -7,8 +7,33 @@
 use crate::object::Kind;
 use crate::value::{AtomKind, Atoms, CellId, Key, Obj, Str, Value};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
+
+/// A quick hash for keys and numbers, which nobody outside can choose.
+#[derive(Default, Clone, Copy)]
+pub struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|b| self.write_u32(u32::from(*b)));
+    }
+    fn write_u8(&mut self, v: u8) {
+        self.write_u32(u32::from(v));
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(v)).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.write_u32(v as u32);
+    }
+    fn finish(&self) -> u64 {
+        // The best bits are at the top, tables look at the bottom.
+        self.0 ^ self.0 >> 32
+    }
+}
+
+pub type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 /// What may be done with a property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -84,7 +109,7 @@ pub struct Dictionary {
 
 /// Marks an object with a dictionary; such objects are never cached.
 pub const NO_SHAPE: u32 = u32::MAX;
-const MAX_SHAPED: usize = 256;
+const MAX_SHAPED: usize = 512;
 
 pub struct Object {
     pub shape: u32,
@@ -177,7 +202,7 @@ impl Heap {
             free_cells: Vec::new(),
             shapes: Vec::new(),
             free_shapes: Vec::new(),
-            roots: HashMap::new(),
+            roots: HashMap::default(),
             atoms,
             epoch: 0,
             generation: 0,
@@ -296,7 +321,7 @@ impl Heap {
             table: Rc::default(),
             len: 0,
             parent: NO_SHAPE,
-            next: HashMap::new(),
+            next: HashMap::default(),
             marked: false,
         });
         self.roots.insert(proto, s);
@@ -319,7 +344,7 @@ impl Heap {
             Rc::new(RefCell::new(t))
         };
         table.borrow_mut().push(key, flags);
-        let new = Shape { proto, table, len: len as u32 + 1, parent: id, next: HashMap::new(), marked: false };
+        let new = Shape { proto, table, len: len as u32 + 1, parent: id, next: HashMap::default(), marked: false };
         let new = self.add_shape(new);
         self.shape_mut(id).next.insert((key, flags), new);
         new
@@ -365,7 +390,8 @@ impl Heap {
         s.table.borrow().keys[..s.len as usize].to_vec()
     }
 
-    fn make_dictionary(&mut self, o: Obj) {
+    /// The object gets a layout of its own, which also keeps it out of caches.
+    pub fn make_dictionary(&mut self, o: Obj) {
         if self.get(o).dictionary.is_some() {
             return;
         }
@@ -404,6 +430,18 @@ impl Heap {
             Some(d) => d.index.contains_key(&key),
             None => self.slot_in_shape(object.shape, key).is_some(),
         }
+    }
+
+    /// Adds a property the way a cached assignment did before.
+    pub fn add_cached(&mut self, o: Obj, shape: u32, value: Value) -> bool {
+        let object = self.get_mut(o);
+        if object.is_proto || !object.extensible {
+            return false;
+        }
+        object.shape = shape;
+        object.slots.push(value);
+        self.debt += size_of::<Value>();
+        true
     }
 
     /// Changes the value of an existing property. Returns false if there is none.
@@ -447,7 +485,7 @@ impl Heap {
                     object.slots[i] = value;
                     return;
                 }
-                None if object.slots.len() < MAX_SHAPED => {
+                None if object.slots.len() < MAX_SHAPED || matches!(object.kind, Kind::Global) => {
                     let shape = self.extend(object.shape, key, flags);
                     self.changed(o);
                     self.debt += size_of::<Value>();

@@ -157,6 +157,7 @@ fn new_code(name: Name, kind: FunctionKind, strict: bool, source: Arc<Source>, r
         captures: Vec::new(),
         capture_names: Vec::new(),
         local_names: Vec::new(),
+        wants_arguments: false,
         boxed: Vec::new(),
         specials: Vec::new(),
         positions: Vec::new(),
@@ -383,6 +384,8 @@ impl Compiler {
         }
         // Variables without a declaration instruction exist from the start.
         code.boxed = (0..captured.len() as u32).filter(|s| shared(*s) && !declared[*s as usize]).collect();
+        code.wants_arguments = code.specials.iter().any(|s| s.0 == Special::Arguments);
+        optimize(&mut code);
         code
     }
 
@@ -425,25 +428,9 @@ impl Compiler {
     }
 
     fn set_target(&mut self, at: usize, target: usize) {
-        let t = target as u32;
-        let op = &mut self.f().code.ops[at];
-        *op = match *op {
-            Op::Jump(_) => Op::Jump(t),
-            Op::JumpIfFalse(_) => Op::JumpIfFalse(t),
-            Op::JumpIfTrue(_) => Op::JumpIfTrue(t),
-            Op::AndJump(_) => Op::AndJump(t),
-            Op::OrJump(_) => Op::OrJump(t),
-            Op::NullishJump(_) => Op::NullishJump(t),
-            Op::JumpIfNullish(_) => Op::JumpIfNullish(t),
-            Op::JumpIfNoFunction(_) => Op::JumpIfNoFunction(t),
-            Op::JumpIfDefined(_) => Op::JumpIfDefined(t),
-            Op::IterNext(_) => Op::IterNext(t),
-            Op::IterResult(_) => Op::IterResult(t),
-            Op::ForInNext(_) => Op::ForInNext(t),
-            Op::Resume(_) => Op::Resume(t),
-            Op::DelegateResult(_) => Op::DelegateResult(t),
-            op => op,
-        };
+        if let Some(t) = self.f().code.ops[at].target() {
+            *t = target as u32;
+        }
     }
 
     fn at(&mut self, pos: u32) {
@@ -2533,7 +2520,7 @@ fn default_constructor(derived: bool, source: (u32, u32)) -> Function {
         is_generator: false,
         strict: true,
         params: Vec::new(),
-        rest: derived.then(|| Pattern::Name(args, source.0)),
+        rest: derived.then_some(Pattern::Name(args, source.0)),
         body,
         source,
     }

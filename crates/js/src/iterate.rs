@@ -1,0 +1,305 @@
+//! Loops over things: iterators, `for … in`, and delegating generators.
+
+use crate::object::*;
+use crate::realm::{Proto, k};
+use crate::value::{Obj, Value};
+use crate::vm::{Call, Vm};
+
+impl Vm {
+    /// The iterator of a value and its `next` function.
+    pub fn get_iterator(&mut self, v: &Value, is_async: bool) -> Res<(Value, Value)> {
+        let mut f = Value::Undefined;
+        if is_async && !v.is_nullish() {
+            f = self.get_v(v, k::ASYNC_ITERATOR)?;
+        }
+        let from_sync = is_async && f.is_nullish();
+        if f.is_nullish() {
+            f = if v.is_nullish() { Value::Undefined } else { self.get_v(v, k::ITERATOR)? };
+        }
+        if !self.is_callable(&f) {
+            let what = self.display(v);
+            return Err(self.type_error(&format!("{what} is not iterable")));
+        }
+        let i = self.call(&f, v.clone(), &[])?;
+        if !matches!(i, Value::Obj(_)) {
+            return Err(self.type_error("Result of the Symbol.iterator method is not an object"));
+        }
+        let next = self.get_v(&i, k::NEXT)?;
+        if from_sync {
+            return Ok(self.wait_for_values(i, next));
+        }
+        Ok((i, next))
+    }
+
+    /// `for await` over an ordinary iterator waits for every value.
+    fn wait_for_values(&mut self, i: Value, next: Value) -> (Value, Value) {
+        fn step(vm: &mut Vm, c: Call) -> Res {
+            let Kind::Native(n) = vm.heap.kind(c.callee) else { return Ok(Value::Undefined) };
+            let (i, f) = (n.data[0].clone(), n.data[1].clone());
+            let p = vm.new_promise();
+            let r = vm.call(&f, i, &[]).and_then(|r| {
+                let done = vm.get_v(&r, k::DONE)?.truthy();
+                let v = vm.get_v(&r, k::VALUE)?;
+                Ok((vm.to_promise(v)?, done))
+            });
+            match r {
+                Ok((v, done)) => {
+                    let wrap = vm.native_with(
+                        "",
+                        1,
+                        |vm, c| {
+                            let Kind::Native(n) = vm.heap.kind(c.callee) else { return Ok(Value::Undefined) };
+                            let done = n.data[0].truthy();
+                            let v = vm.arg(c, 0);
+                            Ok(vm.step_object(v, done))
+                        },
+                        vec![Value::Bool(done)],
+                    );
+                    let wrap = Some(wrap);
+                    let r = Reaction::Then {
+                        fulfilled: wrap,
+                        rejected: None,
+                        resolve: None,
+                        reject: None,
+                        promise: Some(p),
+                    };
+                    vm.react(v, r);
+                }
+                Err(e) => vm.reject_promise(p, e),
+            }
+            Ok(Value::Obj(p))
+        }
+        let o = self.plain_object();
+        let next = self.native_with("next", 0, step, vec![i.clone(), next]);
+        if let Ok(f) = self.get_v(&i, k::RETURN)
+            && self.is_callable(&f)
+        {
+            let f = self.native_with("return", 0, step, vec![i, f]);
+            self.define_hidden(o, k::RETURN, Value::Obj(f));
+        }
+        (Value::Obj(o), Value::Obj(next))
+    }
+
+    /// Shortcut for arrays: the outer `None` means there is none.
+    pub(crate) fn array_step(&mut self, n: usize) -> Option<Option<Value>> {
+        let (Value::Obj(i), Value::Obj(next)) = (&self.stack[n - 2], &self.stack[n - 1]) else { return None };
+        if Some(*next) != self.array_next {
+            return None;
+        }
+        self.quick_step(*i)
+    }
+
+    fn quick_step(&mut self, i: Obj) -> Option<Option<Value>> {
+        let Kind::Iter(it) = self.heap.kind(i) else { return None };
+        let (Some(o), at, IterKind::ArrayValues) = (it.object, it.next, it.kind) else { return None };
+        let Kind::Array(items) = self.heap.kind(o) else { return None };
+        let v = match items.get(at) {
+            Some(Value::Empty) => return None,
+            Some(v) => Some(v.clone()),
+            None if self.heap.get(o).shape != crate::heap::NO_SHAPE => None,
+            None => return None,
+        };
+        if let Kind::Iter(it) = self.heap.kind_mut(i) {
+            it.next += 1;
+            if v.is_none() {
+                it.object = None;
+            }
+        }
+        Some(v)
+    }
+
+    /// The next value, or `None` at the end.
+    pub fn iterator_step(&mut self, i: &Value, next: &Value) -> Res<Option<Value>> {
+        if let (Value::Obj(i), Value::Obj(n)) = (i, next)
+            && Some(*n) == self.array_next
+            && let Some(v) = self.quick_step(*i)
+        {
+            return Ok(v.map(|v| self.keep(v)));
+        }
+        let r = self.call(next, i.clone(), &[])?;
+        self.read_step(&r)
+    }
+
+    /// Reads `{value, done}`.
+    pub fn read_step(&mut self, r: &Value) -> Res<Option<Value>> {
+        if !matches!(r, Value::Obj(_)) {
+            let what = self.display(r);
+            return Err(self.type_error(&format!("Iterator result {what} is not an object")));
+        }
+        if self.get_v(r, k::DONE)?.truthy() { Ok(None) } else { self.get_v(r, k::VALUE).map(Some) }
+    }
+
+    pub fn close_iterator(&mut self, i: &Value) -> Res<()> {
+        let f = self.get_v(i, k::RETURN)?;
+        if f.is_nullish() {
+            return Ok(());
+        }
+        let r = self.call(&f, i.clone(), &[])?;
+        if matches!(r, Value::Obj(_)) {
+            Ok(())
+        } else {
+            Err(self.type_error("iterator.return() did not return an object"))
+        }
+    }
+
+    /// Calls `f` for every value until it returns false.
+    pub fn iterate(&mut self, v: &Value, mut f: impl FnMut(&mut Vm, Value) -> Res<bool>) -> Res<()> {
+        let (i, next) = self.get_iterator(v, false)?;
+        while let Some(v) = self.iterator_step(&i, &next)? {
+            match f(self, v) {
+                Ok(true) => {}
+                Ok(false) => return self.close_iterator(&i),
+                Err(e) => {
+                    let _ = self.close_iterator(&i);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn collect_items(&mut self, v: &Value) -> Res<Vec<Value>> {
+        // The list has to be known to the collector.
+        let a = self.new_array(Vec::new());
+        self.iterate(v, |vm, v| {
+            if let Kind::Array(items) = vm.heap.kind_mut(a) {
+                items.push(v);
+            }
+            Ok(true)
+        })?;
+        Ok(self.array_items(&Value::Obj(a)))
+    }
+
+    pub fn new_iterator(&mut self, object: Obj, kind: IterKind) -> Value {
+        let p = match kind {
+            IterKind::ArrayKeys | IterKind::ArrayValues | IterKind::ArrayEntries => Proto::ArrayIterator,
+            IterKind::MapKeys | IterKind::MapValues | IterKind::MapEntries => Proto::MapIterator,
+            IterKind::SetValues | IterKind::SetEntries => Proto::SetIterator,
+            IterKind::String => Proto::StringIterator,
+        };
+        Value::Obj(self.new_object(p, Kind::Iter(Box::new(Iter { object: Some(object), next: 0, kind }))))
+    }
+
+    /// `next()` of the built-in iterators.
+    pub fn iter_next(&mut self, i: Obj) -> Res<Option<Value>> {
+        let Kind::Iter(it) = self.heap.kind(i) else { return Err(self.type_error("not an iterator")) };
+        let (Some(o), at, kind) = (it.object, it.next, it.kind) else { return Ok(None) };
+        let mut next = at + 1;
+        let v = match kind {
+            IterKind::ArrayKeys | IterKind::ArrayValues | IterKind::ArrayEntries => {
+                let n = if let Kind::Typed(t) = self.heap.kind(o) { t.length } else { self.length(o)? };
+                if at >= n {
+                    None
+                } else {
+                    Some(match kind {
+                        IterKind::ArrayKeys => Value::from(at),
+                        IterKind::ArrayValues => self.get_index(o, at)?,
+                        _ => {
+                            let v = self.get_index(o, at)?;
+                            Value::Obj(self.new_array(vec![Value::from(at), v]))
+                        }
+                    })
+                }
+            }
+            IterKind::String => match self.heap.kind(o) {
+                Kind::Primitive(Value::Str(s)) if at < s.len() => {
+                    let n = s.code_point(at).1;
+                    next = at + n;
+                    Some(Value::Str(s.slice(at, next)))
+                }
+                _ => None,
+            },
+            _ => {
+                let (Kind::Map(t) | Kind::Set(t)) = self.heap.kind(o) else { return Ok(None) };
+                let found = (at..t.entries.len()).find_map(|i| Some((i, t.entries[i].clone()?)));
+                match found {
+                    None => None,
+                    Some((i, (key, v))) => {
+                        next = i + 1;
+                        Some(match kind {
+                            IterKind::MapKeys | IterKind::SetValues => key,
+                            IterKind::MapValues => v,
+                            IterKind::SetEntries => Value::Obj(self.new_array(vec![key.clone(), key])),
+                            _ => Value::Obj(self.new_array(vec![key, v])),
+                        })
+                    }
+                }
+            }
+        };
+        if let Kind::Iter(it) = self.heap.kind_mut(i) {
+            it.next = next;
+            if v.is_none() {
+                it.object = None;
+            }
+        }
+        Ok(v)
+    }
+
+    pub fn step_object(&mut self, v: Value, done: bool) -> Value {
+        let o = self.plain_object();
+        self.heap.put(o, k::VALUE, v, crate::heap::Flags::ALL);
+        self.heap.put(o, k::DONE, Value::Bool(done), crate::heap::Flags::ALL);
+        Value::Obj(o)
+    }
+
+    // ---- for … in ----
+
+    pub(crate) fn for_in(&mut self, v: &Value) -> Res {
+        let mut keys = Vec::new();
+        let object = if v.is_nullish() { self.plain_object() } else { self.to_object(v)? };
+        let mut seen = std::collections::HashSet::new();
+        let mut at = Some(object);
+        while let Some(o) = at {
+            let next = self.get_proto(o)?;
+            for key in self.own_keys(o)? {
+                if self.is_symbol(key) {
+                    continue;
+                }
+                // Hidden names also hide those of the prototypes.
+                let listed = self.get_own(o, key)?.is_some_and(|s| s.flags.has(crate::heap::Flags::ENUMERABLE));
+                if (next.is_none() && o == object || seen.insert(key)) && listed {
+                    keys.push(key);
+                }
+            }
+            at = next;
+        }
+        let proto = self.proto(Proto::Object);
+        Ok(Value::Obj(self.alloc(Some(proto), Kind::Names(Box::new(Names { object, keys, next: 0 })))))
+    }
+
+    pub(crate) fn for_in_next(&mut self, names: &Value) -> Res<Option<Value>> {
+        let Value::Obj(n) = names else { return Ok(None) };
+        loop {
+            let Kind::Names(state) = self.heap.kind_mut(*n) else { return Ok(None) };
+            let Some(key) = state.keys.get(state.next).copied() else { return Ok(None) };
+            state.next += 1;
+            let object = state.object;
+            // Deleted in the meantime?
+            if self.has(object, key)? {
+                return Ok(Some(self.key_value(key)));
+            }
+        }
+    }
+
+    // ---- yield* ----
+
+    /// Passes a request on to the inner iterator. `Empty` means that it has
+    /// no `return` method.
+    pub(crate) fn delegate(&mut self, i: &Value, next: &Value, v: &Value, mode: &Value) -> Res {
+        match mode {
+            Value::Num(1.0) => {
+                let f = self.get_v(i, k::THROW)?;
+                if f.is_nullish() {
+                    self.close_iterator(i)?;
+                    return Err(self.type_error("The iterator does not provide a 'throw' method"));
+                }
+                self.call(&f, i.clone(), std::slice::from_ref(v))
+            }
+            Value::Num(2.0) => {
+                let f = self.get_v(i, k::RETURN)?;
+                if f.is_nullish() { Ok(Value::Empty) } else { self.call(&f, i.clone(), std::slice::from_ref(v)) }
+            }
+            _ => self.call(next, i.clone(), std::slice::from_ref(v)),
+        }
+    }
+}

@@ -1,0 +1,997 @@
+//! Reading and writing properties, with everything that makes arrays,
+//! functions, proxies and others special.
+
+use crate::code::FunctionShape;
+use crate::heap::{Flags, NO_SHAPE, Slot};
+use crate::object::*;
+use crate::realm::{Proto, k};
+use crate::value::{AtomKind, Key, Obj, Str, Value};
+use crate::vm::{LEXICAL, Vm};
+
+/// What to change about a property. Missing parts stay as they are.
+#[derive(Clone, Debug, Default)]
+pub struct Descriptor {
+    pub value: Option<Value>,
+    pub get: Option<Option<Obj>>,
+    pub set: Option<Option<Obj>>,
+    pub writable: Option<bool>,
+    pub enumerable: Option<bool>,
+    pub configurable: Option<bool>,
+}
+
+impl Descriptor {
+    pub fn data(v: Value, f: Flags) -> Descriptor {
+        Descriptor {
+            value: Some(v),
+            writable: Some(f.has(Flags::WRITABLE)),
+            enumerable: Some(f.has(Flags::ENUMERABLE)),
+            configurable: Some(f.has(Flags::CONFIGURABLE)),
+            ..Default::default()
+        }
+    }
+
+    fn is_accessor(&self) -> bool {
+        self.get.is_some() || self.set.is_some()
+    }
+}
+
+/// The longest gap that is filled with holes instead of single properties.
+const MAX_GAP: usize = 1 << 20;
+
+impl Vm {
+    // ---- Own properties ----
+
+    /// Creates the properties of a function that most never need.
+    pub fn materialize(&mut self, o: Obj) {
+        if !std::mem::replace(&mut self.heap.get_mut(o).lazy, false) {
+            return;
+        }
+        let Kind::Function(c) = self.heap.kind(o) else { return };
+        let code = c.code.code.clone();
+        self.heap.put(o, k::LENGTH, Value::Num(f64::from(code.length)), Flags::CONFIGURABLE);
+        self.heap.put(o, k::NAME, Value::str(&code.name), Flags::CONFIGURABLE);
+        let shape = FunctionShape::of(&code);
+        if shape == FunctionShape::Plain {
+            return;
+        }
+        let parent = match shape {
+            FunctionShape::Generator => Proto::Generator,
+            FunctionShape::AsyncGenerator => Proto::AsyncGenerator,
+            _ => Proto::Object,
+        };
+        let parent = self.proto(parent);
+        let p = self.heap.alloc(Some(parent), Kind::Ordinary);
+        if shape == FunctionShape::Constructor {
+            self.heap.put(p, k::CONSTRUCTOR, Value::Obj(o), Flags::HIDDEN);
+        }
+        self.heap.put(o, k::PROTOTYPE, Value::Obj(p), Flags::WRITABLE);
+    }
+
+    fn element_flags(&self, o: Obj) -> Flags {
+        let o = self.heap.get(o);
+        Flags::ALL.set(Flags::CONFIGURABLE, !o.sealed).set(Flags::WRITABLE, !o.frozen)
+    }
+
+    /// The property itself, without looking at prototypes.
+    pub fn get_own(&mut self, o: Obj, key: Key) -> Res<Option<Slot>> {
+        let object = self.heap.get(o);
+        if object.lazy && matches!(key, k::LENGTH | k::NAME | k::PROTOTYPE) {
+            self.materialize(o);
+        }
+        match (&self.heap.get(o).kind, key.as_index()) {
+            (Kind::Array(items) | Kind::Arguments(items), Some(i)) => {
+                if let Some(v) = items.get(i as usize).filter(|v| !v.is_empty()) {
+                    return Ok(Some(Slot { value: v.clone(), flags: self.element_flags(o) }));
+                }
+            }
+            (Kind::Array(items), None) if key == k::LENGTH => {
+                let flags = Flags::NONE.set(Flags::WRITABLE, !self.heap.get(o).frozen);
+                return Ok(Some(Slot { value: Value::from(self.sparse_length(o).max(items.len())), flags }));
+            }
+            (Kind::Primitive(Value::Str(s)), Some(i)) if (i as usize) < s.len() => {
+                let i = i as usize;
+                return Ok(Some(Slot { value: Value::Str(s.slice(i, i + 1)), flags: Flags::ENUMERABLE }));
+            }
+            (Kind::Primitive(Value::Str(s)), None) if key == k::LENGTH => {
+                return Ok(Some(Slot { value: Value::from(s.len()), flags: Flags::NONE }));
+            }
+            (Kind::Typed(_), Some(i)) => {
+                let v = self.typed_get(o, i as usize);
+                return Ok(v.map(|value| Slot { value, flags: Flags::ALL }));
+            }
+            (Kind::Namespace(names), _) => {
+                if let Some((_, c)) = names.iter().find(|n| n.0 == key) {
+                    let value = self.heap.cell(*c).clone();
+                    if value.is_empty() {
+                        return Err(self.reference_error("Cannot access a module export before initialization"));
+                    }
+                    return Ok(Some(Slot { value, flags: Flags::ALL.set(Flags::CONFIGURABLE, false) }));
+                }
+            }
+            (Kind::Proxy(..), _) => return self.proxy_get_own(o, key),
+            (Kind::Host(HostClass { get: Some(get), .. }, _), _) => {
+                if let Some(value) = get(self, o, key)? {
+                    let value = self.keep(value);
+                    return Ok(Some(Slot { value, flags: Flags::ALL }));
+                }
+            }
+            _ => {}
+        }
+        Ok(self.heap.find(o, key))
+    }
+
+    /// Arrays with far more length than elements keep it here.
+    fn sparse_length(&self, o: Obj) -> usize {
+        if self.heap.get(o).shape != NO_SHAPE {
+            return 0;
+        }
+        match self.heap.find(o, k::SPARSE).map(|s| s.value) {
+            Some(Value::Num(n)) => n as usize,
+            _ => 0,
+        }
+    }
+
+    pub fn get_proto(&mut self, o: Obj) -> Res<Option<Obj>> {
+        if let Kind::Proxy(..) = self.heap.kind(o) {
+            return self.proxy_get_proto(o);
+        }
+        Ok(self.heap.proto(o))
+    }
+
+    /// Returns false when that is not possible.
+    pub fn set_proto(&mut self, o: Obj, proto: Option<Obj>) -> Res<bool> {
+        if let Kind::Proxy(..) = self.heap.kind(o) {
+            return self.proxy_set_proto(o, proto);
+        }
+        if self.heap.proto(o) == proto {
+            return Ok(true);
+        }
+        if !self.heap.get(o).extensible {
+            return Ok(false);
+        }
+        let mut at = proto;
+        while let Some(p) = at {
+            if p == o {
+                return Ok(false);
+            }
+            at = if let Kind::Proxy(..) = self.heap.kind(p) { None } else { self.heap.proto(p) };
+        }
+        self.heap.set_proto(o, proto);
+        Ok(true)
+    }
+
+    // ---- Reading ----
+
+    pub fn get(&mut self, o: Obj, key: Key) -> Res {
+        self.get_with(o, key, &Value::Obj(o))
+    }
+
+    /// `receiver` is the `this` of getters.
+    pub fn get_with(&mut self, o: Obj, key: Key, receiver: &Value) -> Res {
+        let mut at = Some(o);
+        while let Some(o) = at {
+            if let Kind::Proxy(..) = self.heap.kind(o) {
+                return self.proxy_get(o, key, receiver);
+            }
+            if let Some(s) = self.get_own(o, key)? {
+                return match s.value {
+                    Value::Accessor(Some(g), _) => self.call(&Value::Obj(g), receiver.clone(), &[]),
+                    Value::Accessor(None, _) => Ok(Value::Undefined),
+                    v => Ok(self.keep(v)),
+                };
+            }
+            if let (Kind::Typed(_), Some(_)) = (self.heap.kind(o), key.as_index()) {
+                return Ok(Value::Undefined);
+            }
+            at = self.heap.proto(o);
+        }
+        Ok(Value::Undefined)
+    }
+
+    /// Of any value; numbers, strings and so on have properties as well.
+    pub fn get_v(&mut self, v: &Value, key: Key) -> Res {
+        let proto = match v {
+            Value::Obj(o) => return self.get(*o, key),
+            Value::Str(s) => {
+                if key == k::LENGTH {
+                    return Ok(Value::from(s.len()));
+                }
+                if let Some(i) = key.as_index()
+                    && (i as usize) < s.len()
+                {
+                    return Ok(Value::Str(s.slice(i as usize, i as usize + 1)));
+                }
+                Proto::String
+            }
+            Value::Num(_) => Proto::Number,
+            Value::Bool(_) => Proto::Boolean,
+            Value::Sym(_) => Proto::Symbol,
+            Value::BigInt(_) => Proto::BigInt,
+            v => {
+                let (what, name) = (self.display(v), self.heap.atoms.text(key).to_text());
+                return Err(self.type_error(&format!("Cannot read properties of {what} (reading '{name}')")));
+            }
+        };
+        let p = self.proto(proto);
+        self.get_with(p, key, v)
+    }
+
+    pub fn get_index(&mut self, o: Obj, i: usize) -> Res {
+        if let Kind::Array(items) = self.heap.kind(o)
+            && let Some(v) = items.get(i).filter(|v| !v.is_empty())
+        {
+            let v = v.clone();
+            return Ok(self.keep(v));
+        }
+        let key = self.index_key(i);
+        self.get(o, key)
+    }
+
+    pub fn index_key(&mut self, i: usize) -> Key {
+        match u32::try_from(i).ok().and_then(Key::index) {
+            Some(key) => key,
+            None => self.heap.key(&crate::convert::number_to_string(i as f64)),
+        }
+    }
+
+    pub fn has(&mut self, o: Obj, key: Key) -> Res<bool> {
+        let mut at = Some(o);
+        while let Some(o) = at {
+            if let Kind::Proxy(..) = self.heap.kind(o) {
+                return self.proxy_has(o, key);
+            }
+            if self.get_own(o, key)?.is_some() {
+                return Ok(true);
+            }
+            at = self.heap.proto(o);
+        }
+        Ok(false)
+    }
+
+    // ---- Writing ----
+
+    /// An assignment. Returns false if it was refused.
+    pub fn set(&mut self, o: Obj, key: Key, v: Value) -> Res<bool> {
+        self.set_with(o, key, v, &Value::Obj(o))
+    }
+
+    /// Like an assignment in strict code.
+    pub fn put(&mut self, o: Obj, key: Key, v: Value) -> Res<()> {
+        self.assign(&Value::Obj(o), key, v, true)
+    }
+
+    pub fn assign(&mut self, o: &Value, key: Key, v: Value, strict: bool) -> Res<()> {
+        let done = match o {
+            Value::Obj(x) => self.set_with(*x, key, v, o)?,
+            v if v.is_nullish() => {
+                let (what, name) = (self.display(v), self.heap.atoms.text(key).to_text());
+                return Err(self.type_error(&format!("Cannot set properties of {what} (setting '{name}')")));
+            }
+            _ => {
+                let w = self.to_object(o)?;
+                self.set_with(w, key, v, o)?
+            }
+        };
+        if !done && strict {
+            let name = self.heap.atoms.text(key).to_text();
+            return Err(self.type_error(&format!("Cannot assign to read only property '{name}' of object")));
+        }
+        Ok(())
+    }
+
+    pub fn set_with(&mut self, o: Obj, key: Key, v: Value, receiver: &Value) -> Res<bool> {
+        let mut at = Some(o);
+        while let Some(holder) = at {
+            match self.heap.kind(holder) {
+                Kind::Proxy(..) => return self.proxy_set(holder, key, v, receiver),
+                Kind::Host(HostClass { set: Some(set), .. }, _) if *receiver == holder => {
+                    if set(self, holder, key, &v)? {
+                        return Ok(true);
+                    }
+                }
+                Kind::Typed(_) if key.as_index().is_some() && *receiver == holder => {
+                    self.typed_set(holder, key.as_index().unwrap_or(0) as usize, &v)?;
+                    return Ok(true);
+                }
+                _ => {}
+            }
+            // An element or a plain property of the object itself.
+            if let Some(s) = self.get_own(holder, key)? {
+                match s.value {
+                    Value::Accessor(_, Some(f)) => {
+                        self.call(&Value::Obj(f), receiver.clone(), &[v])?;
+                        return Ok(true);
+                    }
+                    Value::Accessor(..) => return Ok(false),
+                    _ if !s.flags.has(Flags::WRITABLE) => return Ok(false),
+                    _ if *receiver == holder => return self.store_own(holder, key, v),
+                    _ => break,
+                }
+            }
+            at = self.heap.proto(holder);
+        }
+        let Value::Obj(r) = receiver else { return Ok(false) };
+        if *r != o || matches!(self.heap.kind(*r), Kind::Proxy(..)) {
+            // Somebody else gets the property: `super.x = …` or `Reflect.set`.
+            if let Some(s) = self.get_own(*r, key)? {
+                if matches!(s.value, Value::Accessor(..)) || !s.flags.has(Flags::WRITABLE) {
+                    return Ok(false);
+                }
+                return self.define(*r, key, &Descriptor { value: Some(v), ..Default::default() });
+            }
+            return self.define(*r, key, &Descriptor::data(v, Flags::ALL));
+        }
+        self.add_own(*r, key, v, Flags::ALL)
+    }
+
+    /// Changes an existing, writable property.
+    fn store_own(&mut self, o: Obj, key: Key, v: Value) -> Res<bool> {
+        match (self.heap.kind_mut(o), key.as_index()) {
+            (Kind::Array(items) | Kind::Arguments(items), Some(i)) if (i as usize) < items.len() => {
+                items[i as usize] = v;
+                return Ok(true);
+            }
+            (Kind::Array(_), None) if key == k::LENGTH => return self.set_length(o, &v),
+            (Kind::Namespace(_), _) => return Ok(false),
+            _ => {}
+        }
+        self.heap.store(o, key, v);
+        Ok(true)
+    }
+
+    /// Creates a property that does not exist yet.
+    fn add_own(&mut self, o: Obj, key: Key, v: Value, flags: Flags) -> Res<bool> {
+        if !self.heap.get(o).extensible {
+            return Ok(false);
+        }
+        if let (Kind::Array(items) | Kind::Arguments(items), Some(i)) = (self.heap.kind_mut(o), key.as_index()) {
+            let i = i as usize;
+            if flags == Flags::ALL && i < items.len() + MAX_GAP {
+                self.heap.debt += size_of::<Value>();
+                let (Kind::Array(items) | Kind::Arguments(items)) = self.heap.kind_mut(o) else { return Ok(true) };
+                if i >= items.len() {
+                    items.resize(i, Value::Empty);
+                    items.push(v);
+                } else {
+                    items[i] = v;
+                }
+                return Ok(true);
+            }
+            let length = items.len().max(i + 1).max(self.sparse_length(o));
+            self.heap.make_dictionary(o);
+            self.heap.put(o, k::SPARSE, Value::from(length), Flags::NONE);
+        }
+        self.heap.put(o, key, v, flags);
+        if matches!(self.heap.kind(o), Kind::Array(_)) && key.as_index().is_none() && !self.is_symbol(key) {
+            // The highest indices of all are kept like names.
+            let n = self.heap.atoms.text(key).to_text().parse::<u32>().unwrap_or(0) as usize;
+            if n >= 1 << 31 && n < u32::MAX as usize && n >= self.length(o)? {
+                self.heap.make_dictionary(o);
+                self.heap.put(o, k::SPARSE, Value::from(n + 1), Flags::NONE);
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn length(&mut self, o: Obj) -> Res<usize> {
+        if let Kind::Array(items) = self.heap.kind(o) {
+            return Ok(items.len().max(self.sparse_length(o)));
+        }
+        let v = self.get(o, k::LENGTH)?;
+        self.to_length(&v)
+    }
+
+    /// `array.length = v`
+    fn set_length(&mut self, o: Obj, v: &Value) -> Res<bool> {
+        let n = self.to_number(v)?;
+        if !(0.0..=4294967295.0).contains(&n) || n.fract() != 0.0 {
+            return Err(self.range_error("Invalid array length"));
+        }
+        let n = n as usize;
+        if self.heap.get(o).frozen {
+            return Ok(false);
+        }
+        let had = self.length(o)?;
+        let sparse = self.sparse_length(o) > 0;
+        let Kind::Array(items) = self.heap.kind_mut(o) else { return Ok(true) };
+        if n <= items.len() {
+            items.truncate(n);
+            if sparse {
+                let gone: Vec<Key> = self.heap.keys(o).into_iter().map(|e| e.0).collect();
+                gone.into_iter().filter(|k| k.as_index().is_some()).for_each(|k| self.heap.remove(o, k));
+                self.heap.remove(o, k::SPARSE);
+            }
+            return Ok(true);
+        }
+        if n < items.len() + MAX_GAP && !sparse {
+            items.resize(n, Value::Empty);
+            self.heap.debt += n * size_of::<Value>();
+            return Ok(true);
+        }
+        if n < had {
+            for (key, _) in self.heap.keys(o) {
+                if key.as_index().is_some_and(|i| i as usize >= n) {
+                    self.heap.remove(o, key);
+                }
+            }
+        }
+        self.heap.make_dictionary(o);
+        self.heap.put(o, k::SPARSE, Value::from(n), Flags::NONE);
+        Ok(true)
+    }
+
+    /// `Object.defineProperty`. Returns false if it was refused.
+    pub fn define(&mut self, o: Obj, key: Key, d: &Descriptor) -> Res<bool> {
+        if let Kind::Proxy(..) = self.heap.kind(o) {
+            return self.proxy_define(o, key, d);
+        }
+        if let (Kind::Typed(_), Some(i)) = (self.heap.kind(o), key.as_index()) {
+            if let Some(v) = &d.value {
+                self.typed_set(o, i as usize, v)?;
+            }
+            return Ok(true);
+        }
+        let old = self.get_own(o, key)?;
+        let Some(old) = old else {
+            if !self.heap.get(o).extensible {
+                return Ok(false);
+            }
+            let flags = Flags::NONE
+                .set(Flags::WRITABLE, d.writable == Some(true))
+                .set(Flags::ENUMERABLE, d.enumerable == Some(true))
+                .set(Flags::CONFIGURABLE, d.configurable == Some(true));
+            let v = if d.is_accessor() {
+                Value::Accessor(d.get.flatten(), d.set.flatten())
+            } else {
+                d.value.clone().unwrap_or_default()
+            };
+            return self.add_own(o, key, v, flags);
+        };
+        let was_accessor = matches!(old.value, Value::Accessor(..));
+        if !old.flags.has(Flags::CONFIGURABLE) {
+            let same = |a: Option<bool>, f: Flags| a.is_none_or(|a| a == old.flags.has(f));
+            if d.configurable == Some(true) || !same(d.enumerable, Flags::ENUMERABLE) {
+                return Ok(false);
+            }
+            if d.is_accessor() {
+                let Value::Accessor(g, s) = old.value else { return Ok(false) };
+                return Ok(d.get.is_none_or(|x| x == g) && d.set.is_none_or(|x| x == s));
+            }
+            if was_accessor {
+                return Ok(d.value.is_none() && d.writable.is_none());
+            }
+            if !old.flags.has(Flags::WRITABLE) {
+                let same_value = d.value.as_ref().is_none_or(|v| v.same_value(&old.value));
+                return Ok(d.writable != Some(true) && same_value);
+            }
+        }
+        let mut flags = old.flags;
+        for (v, f) in [(d.enumerable, Flags::ENUMERABLE), (d.configurable, Flags::CONFIGURABLE)] {
+            flags = v.map_or(flags, |v| flags.set(f, v));
+        }
+        let value = if d.is_accessor() {
+            flags = flags.set(Flags::WRITABLE, false);
+            let (g, s) = if let Value::Accessor(g, s) = old.value { (g, s) } else { (None, None) };
+            Value::Accessor(d.get.unwrap_or(g), d.set.unwrap_or(s))
+        } else if d.value.is_some() || d.writable.is_some() {
+            flags = match d.writable {
+                Some(w) => flags.set(Flags::WRITABLE, w),
+                None if was_accessor => flags.set(Flags::WRITABLE, false),
+                None => flags,
+            };
+            d.value.clone().unwrap_or(if was_accessor { Value::Undefined } else { old.value })
+        } else {
+            old.value
+        };
+        match (self.heap.kind(o), key.as_index()) {
+            (Kind::Array(_), None) if key == k::LENGTH => {
+                let done = self.set_length(o, &value)?;
+                if !flags.has(Flags::WRITABLE) {
+                    self.heap.get_mut(o).extensible = false;
+                }
+                return Ok(done);
+            }
+            (Kind::Array(items) | Kind::Arguments(items), Some(i)) if (i as usize) < items.len() => {
+                if flags != self.element_flags(o) {
+                    // One special element: it becomes an ordinary property.
+                    return self.define_odd_element(o, i as usize, value, flags);
+                }
+                if let Kind::Array(items) | Kind::Arguments(items) = self.heap.kind_mut(o) {
+                    items[i as usize] = value;
+                }
+                return Ok(true);
+            }
+            _ => {}
+        }
+        self.heap.put(o, key, value, flags);
+        Ok(true)
+    }
+
+    /// Moves the elements from `i` on out of the list, so that they can have
+    /// flags or getters.
+    fn define_odd_element(&mut self, o: Obj, i: usize, value: Value, flags: Flags) -> Res<bool> {
+        let length = self.length(o)?;
+        let normal = self.element_flags(o);
+        let (Kind::Array(items) | Kind::Arguments(items)) = self.heap.kind_mut(o) else { return Ok(true) };
+        let moved = items.split_off(i);
+        self.heap.make_dictionary(o);
+        for (n, v) in moved.into_iter().enumerate() {
+            let Some(key) = Key::index((i + n) as u32) else { continue };
+            match n {
+                0 => self.heap.put(o, key, value.clone(), flags),
+                _ if v.is_empty() => {}
+                _ => self.heap.put(o, key, v, normal),
+            }
+        }
+        self.heap.put(o, k::SPARSE, Value::from(length), Flags::NONE);
+        Ok(true)
+    }
+
+    /// Creates a property without asking anybody.
+    pub fn define_hidden(&mut self, o: Obj, key: Key, v: Value) {
+        self.heap.put(o, key, v, Flags::HIDDEN);
+    }
+
+    pub fn delete(&mut self, o: Obj, key: Key) -> Res<bool> {
+        let hook = match self.heap.kind(o) {
+            Kind::Proxy(..) => return self.proxy_delete(o, key),
+            Kind::Host(c, _) => c.delete,
+            _ => None,
+        };
+        if let Some(delete) = hook
+            && delete(self, o, key)?
+        {
+            return Ok(true);
+        }
+        let Some(s) = self.get_own(o, key)? else { return Ok(true) };
+        if !s.flags.has(Flags::CONFIGURABLE) {
+            return Ok(false);
+        }
+        if let (Kind::Array(items) | Kind::Arguments(items), Some(i)) = (self.heap.kind_mut(o), key.as_index())
+            && let Some(v) = items.get_mut(i as usize)
+        {
+            *v = Value::Empty;
+            return Ok(true);
+        }
+        self.heap.remove(o, key);
+        Ok(true)
+    }
+
+    /// All own names and symbols, in the order of the standard.
+    pub fn own_keys(&mut self, o: Obj) -> Res<Vec<Key>> {
+        if self.heap.get(o).lazy {
+            self.materialize(o);
+        }
+        let mut out: Vec<Key> = Vec::new();
+        let indices = |n: usize| (0..n as u32).filter_map(Key::index);
+        match self.heap.kind(o) {
+            Kind::Array(items) | Kind::Arguments(items) => {
+                out.extend(indices(items.len()).zip(items).filter(|(_, v)| !v.is_empty()).map(|(k, _)| k));
+            }
+            Kind::Primitive(Value::Str(s)) => out.extend(indices(s.len())),
+            Kind::Typed(t) => out.extend(indices(t.length)),
+            Kind::Namespace(n) => out.extend(n.iter().map(|n| n.0)),
+            Kind::Proxy(..) => return self.proxy_own_keys(o),
+            Kind::Host(HostClass { keys: Some(keys), .. }, _) => out.extend(keys(self, o)),
+            _ => {}
+        }
+        let is_array = matches!(self.heap.kind(o), Kind::Array(_));
+        let has_length = is_array || matches!(self.heap.kind(o), Kind::Primitive(Value::Str(_)));
+        let named = self.heap.keys(o);
+        out.extend(named.iter().filter(|(k, _)| k.as_index().is_some()).map(|e| e.0));
+        if has_length {
+            out.push(k::LENGTH);
+        }
+        let rest = named.iter().filter(|(key, _)| key.as_index().is_none() && *key != k::SPARSE);
+        out.extend(rest.map(|e| e.0));
+        Ok(out)
+    }
+
+    pub fn is_symbol(&self, key: Key) -> bool {
+        self.heap.atoms.kind(key) == AtomKind::Symbol
+    }
+
+    /// Names, without symbols, of properties that loops see.
+    pub fn enumerable_names(&mut self, o: Obj) -> Res<Vec<Key>> {
+        let mut out = Vec::new();
+        for key in self.own_keys(o)? {
+            if !self.is_symbol(key) && self.get_own(o, key)?.is_some_and(|s| s.flags.has(Flags::ENUMERABLE)) {
+                out.push(key);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `{...source}`
+    pub fn copy_props(&mut self, to: Obj, source: &Value, skip: &[Key]) -> Res<()> {
+        if source.is_nullish() {
+            return Ok(());
+        }
+        let from = self.to_object(source)?;
+        for key in self.own_keys(from)? {
+            if skip.contains(&key) {
+                continue;
+            }
+            if self.get_own(from, key)?.is_some_and(|s| s.flags.has(Flags::ENUMERABLE)) {
+                let v = self.get(from, key)?;
+                self.define(to, key, &Descriptor::data(v, Flags::ALL))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The elements of a list the compiler made.
+    pub fn array_items(&self, v: &Value) -> Vec<Value> {
+        match v {
+            Value::Obj(o) => match self.heap.kind(*o) {
+                Kind::Array(items) => items.iter().map(|v| v.clone().or_undefined()).collect(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    /// Elements of anything like an array.
+    pub fn list(&mut self, v: &Value) -> Res<Vec<Value>> {
+        let Value::Obj(o) = v else { return Err(self.type_error("CreateListFromArrayLike called on non-object")) };
+        if let Kind::Array(_) = self.heap.kind(*o) {
+            return Ok(self.array_items(v));
+        }
+        let n = self.length(*o)?;
+        if n > 1 << 24 {
+            return Err(self.range_error("Invalid array length"));
+        }
+        (0..n).map(|i| self.get_index(*o, i)).collect()
+    }
+
+    pub fn new_arguments(&mut self, args: Vec<Value>, function: Obj, strict: bool) -> Value {
+        let n = args.len();
+        let proto = self.proto(Proto::Object);
+        let o = self.heap.alloc(Some(proto), Kind::Arguments(args));
+        self.heap.put(o, k::LENGTH, Value::from(n), Flags::HIDDEN);
+        if !strict {
+            self.heap.put(o, k::CALLEE, Value::Obj(function), Flags::HIDDEN);
+        }
+        let values = self.proto(Proto::Array);
+        if let Some(s) = self.heap.find(values, k::ITERATOR) {
+            self.heap.put(o, k::ITERATOR, s.value, Flags::HIDDEN);
+        }
+        Value::Obj(o)
+    }
+
+    // ---- Remembered places ----
+
+    /// Whether other objects of the same shape behave the same.
+    fn is_regular(&self, o: Obj, key: Key) -> bool {
+        match self.heap.kind(o) {
+            Kind::Proxy(..) | Kind::Namespace(_) | Kind::Primitive(Value::Str(_)) => false,
+            Kind::Host(c, _) => c.get.is_none() && c.set.is_none(),
+            Kind::Array(_) | Kind::Arguments(_) | Kind::Typed(_) => key != k::LENGTH && key.as_index().is_none(),
+            Kind::Function(_) => !matches!(key, k::LENGTH | k::NAME | k::PROTOTYPE) || !self.heap.get(o).lazy,
+            _ => true,
+        }
+    }
+
+    pub(crate) fn cached(&self, linked: &Linked, i: u32, v: &Value) -> Option<Value> {
+        let Value::Obj(o) = v else { return None };
+        let object = self.heap.get(*o);
+        let site = linked.sites[i as usize].get();
+        if object.shape != site.shape || site.generation != self.heap.generation {
+            // The length of arrays is asked for all the time.
+            if let Kind::Array(items) = &object.kind
+                && linked.keys[i as usize] == k::LENGTH
+                && object.shape != NO_SHAPE
+            {
+                return Some(Value::from(items.len()));
+            }
+            return None;
+        }
+        let holder = if site.holder == u32::MAX {
+            object
+        } else if site.epoch == self.heap.epoch {
+            self.heap.get(Obj(site.holder))
+        } else {
+            return None;
+        };
+        match &holder.slots[site.slot as usize] {
+            Value::Accessor(..) => None,
+            v => Some(v.clone()),
+        }
+    }
+
+    pub(crate) fn get_named(&mut self, linked: &Linked, i: u32, v: &Value) -> Res {
+        let key = linked.keys[i as usize];
+        if let Value::Obj(o) = v {
+            self.remember(linked, i, *o, key);
+        }
+        self.scoped(std::slice::from_ref(v), |vm| vm.get_v(v, key))
+    }
+
+    /// Notes where a property is found, if that holds for the whole shape.
+    fn remember(&mut self, linked: &Linked, i: u32, o: Obj, key: Key) {
+        let shape = self.heap.get(o).shape;
+        if shape == NO_SHAPE || !self.is_regular(o, key) || self.heap.get(o).lazy && key == k::PROTOTYPE {
+            return;
+        }
+        let mut site =
+            Site { shape, generation: self.heap.generation, epoch: self.heap.epoch, holder: u32::MAX, slot: 0 };
+        let mut at = o;
+        loop {
+            let s = self.heap.get(at).shape;
+            if s == NO_SHAPE || !self.is_regular(at, key) || at != o && self.heap.get(at).lazy {
+                return;
+            }
+            if let Some((slot, _)) = self.heap.slot_in_shape(s, key) {
+                site.slot = slot as u32;
+                linked.sites[i as usize].set(site);
+                return;
+            }
+            let Some(p) = self.heap.proto(at) else { return };
+            at = p;
+            site.holder = p.0;
+        }
+    }
+
+    /// `o v` are the last two of the first `n` values on the stack.
+    pub(crate) fn set_cached(&mut self, linked: &Linked, i: u32, n: usize) -> bool {
+        let Value::Obj(o) = self.stack[n - 2] else { return false };
+        let site = linked.sites[i as usize].get();
+        let object = self.heap.get(o);
+        if object.shape != site.shape || site.generation != self.heap.generation {
+            return false;
+        }
+        if site.holder == u32::MAX {
+            let slot = &mut self.heap.get_mut(o).slots[site.slot as usize];
+            if matches!(slot, Value::Accessor(..)) {
+                return false;
+            }
+            *slot = self.stack[n - 1].clone();
+            return true;
+        }
+        if site.epoch != self.heap.epoch || site.slot as usize != object.slots.len() {
+            return false;
+        }
+        let v = self.stack[n - 1].clone();
+        self.heap.add_cached(o, site.holder, v)
+    }
+
+    pub(crate) fn set_named(&mut self, linked: &Linked, i: u32, target: &Value, v: Value) -> Res<()> {
+        let key = linked.keys[i as usize];
+        let strict = linked.code.strict;
+        let before = match target {
+            Value::Obj(o) if self.is_regular(*o, key) && !self.heap.get(*o).lazy => Some((*o, self.heap.get(*o).shape)),
+            _ => None,
+        };
+        self.scoped(&[target.clone(), v.clone()], |vm| vm.assign(target, key, v, strict))?;
+        // Remember an own, writable property, or that one was added.
+        if let Some((o, shape)) = before.filter(|b| b.1 != NO_SHAPE) {
+            let after = self.heap.get(o).shape;
+            if after != NO_SHAPE
+                && let Some((slot, flags)) = self.heap.slot_in_shape(after, key)
+                && flags.has(Flags::WRITABLE)
+            {
+                let (generation, epoch) = (self.heap.generation, self.heap.epoch);
+                let added = after != shape;
+                if added && (slot + 1 != self.heap.get(o).slots.len() || self.heap.slot_in_shape(shape, key).is_some())
+                {
+                    return Ok(());
+                }
+                let holder = if added { after } else { u32::MAX };
+                linked.sites[i as usize].set(Site { shape, generation, epoch, holder, slot: slot as u32 });
+            }
+        }
+        Ok(())
+    }
+
+    /// A property of an object literal.
+    pub(crate) fn define_cached(&mut self, linked: &Linked, i: u32, o: Obj, v: Value) {
+        let site = linked.sites[i as usize].get();
+        let object = self.heap.get(o);
+        let (shape, count) = (object.shape, object.slots.len());
+        if shape == site.shape
+            && site.generation == self.heap.generation
+            && site.slot as usize == count
+            && self.heap.add_cached(o, site.holder, v.clone())
+        {
+            return;
+        }
+        let key = linked.keys[i as usize];
+        self.heap.put(o, key, v, Flags::ALL);
+        let object = self.heap.get(o);
+        if shape != NO_SHAPE && object.shape != NO_SHAPE && object.slots.len() == count + 1 {
+            let generation = self.heap.generation;
+            linked.sites[i as usize].set(Site {
+                shape,
+                generation,
+                epoch: 0,
+                holder: object.shape,
+                slot: count as u32,
+            });
+        }
+    }
+
+    pub(crate) fn get_global(&mut self, linked: &Linked, i: u32, must_exist: bool) -> Res {
+        let site = linked.sites[i as usize].get();
+        if site.shape == LEXICAL {
+            let v = self.heap.cell(crate::value::CellId(site.holder)).clone();
+            if !v.is_empty() {
+                return Ok(v);
+            }
+        } else if let Some(v) = self.cached(linked, i, &Value::Obj(self.global)) {
+            return Ok(v);
+        }
+        let key = linked.keys[i as usize];
+        if let Some((c, _)) = self.lexicals.get(&key).copied() {
+            linked.sites[i as usize].set(Site { shape: LEXICAL, holder: c.0, ..Site::EMPTY });
+            let v = self.heap.cell(c).clone();
+            if v.is_empty() {
+                let name = self.heap.atoms.text(key).to_text();
+                return Err(self.reference_error(&format!("Cannot access '{name}' before initialization")));
+            }
+            return Ok(v);
+        }
+        let global = self.global;
+        if must_exist && !self.scoped(&[], |vm| vm.has(global, key))? {
+            let name = self.heap.atoms.text(key).to_text();
+            return Err(self.reference_error(&format!("{name} is not defined")));
+        }
+        self.remember(linked, i, global, key);
+        self.scoped(&[], |vm| vm.get(global, key))
+    }
+
+    pub(crate) fn set_global(&mut self, linked: &Linked, i: u32, v: Value) -> Res<()> {
+        let key = linked.keys[i as usize];
+        if let Some((c, constant)) = self.lexicals.get(&key).copied() {
+            let name = |vm: &Vm| vm.heap.atoms.text(key).to_text();
+            if self.heap.cell(c).is_empty() {
+                let name = name(self);
+                return Err(self.reference_error(&format!("Cannot access '{name}' before initialization")));
+            }
+            if constant {
+                let name = name(self);
+                return Err(self.type_error(&format!("Assignment to constant variable '{name}'.")));
+            }
+            self.heap.set_cell(c, v);
+            return Ok(());
+        }
+        let (global, strict) = (self.global, linked.code.strict);
+        if self.heap.get(global).shape == linked.sites[i as usize].get().shape
+            && let Some(old) = self.cached(linked, i, &Value::Obj(global))
+        {
+            drop(old);
+            if self.heap.find(global, key).is_some_and(|s| s.flags.has(Flags::WRITABLE)) {
+                self.heap.store(global, key, v);
+                return Ok(());
+            }
+        }
+        self.scoped(std::slice::from_ref(&v), |vm| {
+            if strict && !vm.has(global, key)? {
+                let name = vm.heap.atoms.text(key).to_text();
+                return Err(vm.reference_error(&format!("{name} is not defined")));
+            }
+            vm.assign(&Value::Obj(global), key, v.clone(), strict)
+        })
+    }
+
+    // ---- Computed names ----
+
+    /// `o[key]` for the elements of lists and strings.
+    pub(crate) fn element(&self, o: &Value, key: &Value) -> Option<Value> {
+        let Value::Num(n) = key else { return None };
+        let i = *n as usize;
+        if i as f64 != *n {
+            return None;
+        }
+        match o {
+            Value::Obj(o) => match self.heap.kind(*o) {
+                Kind::Array(items) | Kind::Arguments(items) => items.get(i).filter(|v| !v.is_empty()).cloned(),
+                Kind::Typed(_) => self.typed_get(*o, i),
+                _ => None,
+            },
+            Value::Str(s) if i < s.len() => Some(Value::Str(s.slice(i, i + 1))),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn get_computed(&mut self, o: &Value, key: &Value) -> Res {
+        if o.is_nullish() {
+            let (what, name) = (self.display(o), self.display(key));
+            return Err(self.type_error(&format!("Cannot read properties of {what} (reading '{name}')")));
+        }
+        let key = self.to_key(key)?;
+        self.get_v(o, key)
+    }
+
+    /// `o[key] = v` for existing elements and the one after the last; the
+    /// three are on top of the stack.
+    pub(crate) fn set_element(&mut self, n: usize) -> bool {
+        let (Value::Obj(o), Value::Num(key)) = (&self.stack[n - 3], &self.stack[n - 2]) else { return false };
+        let (o, i) = (*o, *key as usize);
+        if i as f64 != *key {
+            return false;
+        }
+        let v = &self.stack[n - 1];
+        let object = self.heap.get(o);
+        if object.frozen {
+            return false;
+        }
+        match &object.kind {
+            Kind::Typed(_) => {
+                let Value::Num(_) = v else { return false };
+                let v = v.clone();
+                self.typed_store(o, i, &v)
+            }
+            Kind::Array(items) => {
+                let count = items.len();
+                if i > count || i < count && items[i].is_empty() || i == count && !object.extensible {
+                    return false;
+                }
+                // Somebody may have defined setters for numbers; nobody does.
+                let v = v.clone();
+                if i == count {
+                    if object.shape == NO_SHAPE {
+                        return false;
+                    }
+                    self.heap.debt += size_of::<Value>();
+                }
+                if let Kind::Array(items) = self.heap.kind_mut(o) {
+                    if i == count { items.push(v) } else { items[i] = v }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // ---- Private names ----
+
+    fn private_name(&self, key: &Value) -> (Key, String) {
+        match key {
+            Value::Sym(key) => (*key, self.heap.atoms.text(*key).to_text()),
+            _ => (k::NAME, String::new()),
+        }
+    }
+
+    pub(crate) fn get_private(&mut self, o: &Value, key: &Value) -> Res {
+        let (key, name) = self.private_name(key);
+        let found = o.as_obj().and_then(|o| self.heap.find(o, key));
+        match found.map(|s| s.value) {
+            Some(Value::Accessor(Some(g), _)) => self.call(&Value::Obj(g), o.clone(), &[]),
+            Some(Value::Accessor(None, _)) => Err(self.type_error(&format!("'#{name}' was defined without a getter"))),
+            Some(v) => Ok(v),
+            None => Err(self.type_error(&format!(
+                "Cannot read private member #{name} from an object whose class did not declare it"
+            ))),
+        }
+    }
+
+    pub(crate) fn set_private(&mut self, o: &Value, key: &Value, v: Value) -> Res<()> {
+        let (key, name) = self.private_name(key);
+        let Some((o, s)) = o.as_obj().and_then(|o| Some((o, self.heap.find(o, key)?))) else {
+            return Err(self.type_error(&format!(
+                "Cannot write private member #{name} to an object whose class did not declare it"
+            )));
+        };
+        match s.value {
+            Value::Accessor(_, Some(f)) => self.call(&Value::Obj(f), Value::Obj(o), &[v]).map(drop),
+            _ if s.flags.has(Flags::WRITABLE) => {
+                self.heap.store(o, key, v);
+                Ok(())
+            }
+            _ => Err(self.type_error(&format!("'#{name}' cannot be assigned"))),
+        }
+    }
+
+    pub fn name_of(&mut self, o: Obj) -> Str {
+        match self.get(o, k::NAME) {
+            Ok(Value::Str(s)) => s,
+            _ => Str::default(),
+        }
+    }
+}
+
+impl PartialEq<Obj> for Value {
+    fn eq(&self, o: &Obj) -> bool {
+        matches!(self, Value::Obj(x) if x == o)
+    }
+}

@@ -1,6 +1,6 @@
 {
   "most": 4,
-  "dolog": "JavaScript: a nyelvtan kész, jön a futtatómag",
+  "dolog": "JavaScript: a saját motor fut, jön az oldalakhoz kötés",
   "lepesek": [
     {
       "nev": "Alap",
@@ -20,7 +20,7 @@
     {
       "nev": "JavaScript",
       "suly": 25,
-      "kesz": 8
+      "kesz": 45
     },
     {
       "nev": "Elszigetelés és stabilitás",

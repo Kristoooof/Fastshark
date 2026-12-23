@@ -1,15 +1,28 @@
 //! Fastshark's own JavaScript engine.
 //!
 //! Source text becomes a syntax tree (`parser`), which is compiled into code
-//! that never changes afterwards, so all tabs of a site can share it.
+//! that never changes afterwards, so all tabs of a site can share it. `vm` runs it.
 
 pub mod ast;
 pub mod bigint;
+pub mod builtins;
 pub mod code;
 pub mod compiler;
+pub mod convert;
+pub mod heap;
+mod iterate;
 pub mod lexer;
+mod module;
+pub mod object;
 pub mod parser;
+mod promise;
+pub mod props;
+mod proxy;
+pub mod realm;
+pub mod regex;
+mod typed;
 pub mod value;
+pub mod vm;
 
 /// Why a script cannot run at all.
 #[derive(Clone, Debug, PartialEq, Eq)]

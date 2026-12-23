@@ -2,7 +2,7 @@
 //! so tabs can share it.
 
 use crate::ast::{FunctionKind, Name, Units};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Values an instruction can use without naming a variable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,6 +258,120 @@ pub enum Op {
     /// `v → promise of v`
     Import,
     ImportMeta,
+
+    // The rest are common sequences in one step, made by `optimize`.
+    GetLocals(u16, u16),
+    /// `i++` and `i--` of a variable whose value nobody needs.
+    StepUp(u32),
+    StepDown(u32),
+    /// Compares and jumps if that is not true.
+    UnlessLt(u32),
+    UnlessLe(u32),
+    UnlessGt(u32),
+    UnlessGe(u32),
+    UnlessEq(u32),
+    UnlessNe(u32),
+    /// A property of a variable.
+    GetLocalProp(u16, u16),
+    GetThisProp(u32),
+}
+
+impl Op {
+    /// Where the instruction may jump to.
+    pub fn target(&mut self) -> Option<&mut u32> {
+        match self {
+            Op::Jump(t)
+            | Op::Loop(t)
+            | Op::JumpIfFalse(t)
+            | Op::JumpIfTrue(t)
+            | Op::AndJump(t)
+            | Op::OrJump(t)
+            | Op::NullishJump(t)
+            | Op::JumpIfNullish(t)
+            | Op::JumpIfNoFunction(t)
+            | Op::JumpIfDefined(t)
+            | Op::IterNext(t)
+            | Op::IterResult(t)
+            | Op::ForInNext(t)
+            | Op::Resume(t)
+            | Op::DelegateResult(t)
+            | Op::UnlessLt(t)
+            | Op::UnlessLe(t)
+            | Op::UnlessGt(t)
+            | Op::UnlessGe(t)
+            | Op::UnlessEq(t)
+            | Op::UnlessNe(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+/// Joins common sequences of instructions and removes those without effect.
+pub fn optimize(code: &mut Code) {
+    let n = code.ops.len();
+    let mut entered = vec![false; n + 1];
+    code.ops.iter_mut().filter_map(Op::target).for_each(|t| entered[*t as usize] = true);
+    code.exits.iter().flatten().for_each(|t| entered[*t as usize] = true);
+    for h in &code.handlers {
+        [h.start, h.end, h.target].iter().for_each(|t| entered[*t as usize] = true);
+    }
+    let mut out: Vec<Op> = Vec::with_capacity(n);
+    let mut place = vec![0u32; n + 1];
+    let small = |v: u32| u16::try_from(v).ok();
+    let mut i = 0;
+    while i < n {
+        place[i] = out.len() as u32;
+        let at = |k: usize| code.ops.get(i + k).copied().filter(|_| k == 0 || !entered[i + k]);
+        let (op, used) = match (code.ops[i], at(1), at(2), at(3)) {
+            (Op::Nop, ..) => {
+                i += 1;
+                continue;
+            }
+            (Op::GetLocal(a), Some(Op::ToNumeric), Some(Op::Step(d)), Some(Op::SetLocal(b))) if a == b => {
+                (if d > 0 { Op::StepUp(a) } else { Op::StepDown(a) }, 4)
+            }
+            (Op::Dup, Some(Op::SetLocal(a)), Some(Op::Pop), _) => (Op::SetLocal(a), 3),
+            (Op::Dup, Some(Op::SetCell(a)), Some(Op::Pop), _) => (Op::SetCell(a), 3),
+            (Op::Dup, Some(Op::SetUp(a)), Some(Op::Pop), _) => (Op::SetUp(a), 3),
+            (Op::GetLocal(a), Some(Op::GetProp(p)), ..) if small(a).is_some() && small(p).is_some() => {
+                (Op::GetLocalProp(a as u16, p as u16), 2)
+            }
+            (Op::Special(Special::This), Some(Op::GetProp(p)), ..) => (Op::GetThisProp(p), 2),
+            (Op::GetLocal(a), Some(Op::GetLocal(b)), next, _)
+                if small(a).is_some()
+                    && small(b).is_some()
+                    && !matches!(next, Some(Op::GetProp(_) | Op::ToNumeric)) =>
+            {
+                (Op::GetLocals(a as u16, b as u16), 2)
+            }
+            (Op::Lt, Some(Op::JumpIfFalse(t)), ..) => (Op::UnlessLt(t), 2),
+            (Op::Le, Some(Op::JumpIfFalse(t)), ..) => (Op::UnlessLe(t), 2),
+            (Op::Gt, Some(Op::JumpIfFalse(t)), ..) => (Op::UnlessGt(t), 2),
+            (Op::Ge, Some(Op::JumpIfFalse(t)), ..) => (Op::UnlessGe(t), 2),
+            (Op::StrictEq, Some(Op::JumpIfFalse(t)), ..) => (Op::UnlessEq(t), 2),
+            (Op::StrictNe, Some(Op::JumpIfFalse(t)), ..) => (Op::UnlessNe(t), 2),
+            (op, ..) => (op, 1),
+        };
+        (1..used).for_each(|k| place[i + k] = out.len() as u32);
+        out.push(op);
+        i += used;
+    }
+    place[n] = out.len() as u32;
+    out.iter_mut().filter_map(Op::target).for_each(|t| *t = place[*t as usize]);
+    code.exits.iter_mut().flatten().for_each(|t| *t = place[*t as usize]);
+    for h in &mut code.handlers {
+        (h.start, h.end, h.target) = (place[h.start as usize], place[h.end as usize], place[h.target as usize]);
+    }
+    code.positions.iter_mut().for_each(|p| p.0 = place[p.0 as usize]);
+    code.positions.dedup_by(|b, a| {
+        let same = a.0 == b.0;
+        if same {
+            a.1 = b.1;
+        }
+        same
+    });
+    out.shrink_to_fit();
+    code.ops = out;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -289,15 +403,25 @@ pub struct Handler {
 pub struct Source {
     pub name: String,
     pub text: Arc<str>,
+    /// Where lines start, once somebody asked.
+    lines: OnceLock<Vec<u32>>,
 }
 
 impl Source {
+    pub fn new(name: &str, text: &str) -> Arc<Source> {
+        Arc::new(Source { name: name.into(), text: text.into(), lines: OnceLock::new() })
+    }
+
     /// Line and column, from 1.
     pub fn place(&self, pos: u32) -> (usize, usize) {
-        let before = self.text.get(..pos as usize).unwrap_or_default();
-        let line = before.matches('\n').count() + 1;
-        let column = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
-        (line, column)
+        let lines = self.lines.get_or_init(|| {
+            let ends = self.text.bytes().enumerate().filter(|b| b.1 == b'\n').map(|(i, _)| i as u32 + 1);
+            std::iter::once(0).chain(ends).collect()
+        });
+        let line = lines.partition_point(|l| *l <= pos);
+        let start = lines[line - 1] as usize;
+        let column = self.text.get(start..pos as usize).map_or(0, |t| t.chars().count());
+        (line, column + 1)
     }
 }
 
@@ -344,6 +468,8 @@ pub struct Code {
     pub captures: Vec<Capture>,
     pub capture_names: Vec<Name>,
     pub local_names: Vec<Name>,
+    /// Wants to see its arguments as an object.
+    pub wants_arguments: bool,
     /// Parameters and `var` variables used by inner functions.
     pub boxed: Vec<u32>,
     pub specials: Vec<(Special, u32)>,
@@ -356,6 +482,28 @@ pub struct Code {
     pub global_vars: Vec<Name>,
     pub global_lexicals: Vec<(Name, bool)>,
     pub module: Option<Box<ModuleInfo>>,
+}
+
+/// Which kind of `prototype` a function has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FunctionShape {
+    /// None: arrow functions, methods and `async` functions.
+    Plain,
+    Constructor,
+    Generator,
+    AsyncGenerator,
+}
+
+impl FunctionShape {
+    pub fn of(c: &Code) -> FunctionShape {
+        match (c.is_generator, c.is_async) {
+            (true, false) => FunctionShape::Generator,
+            (true, true) => FunctionShape::AsyncGenerator,
+            (false, true) => FunctionShape::Plain,
+            _ if c.kind == FunctionKind::Normal => FunctionShape::Constructor,
+            _ => FunctionShape::Plain,
+        }
+    }
 }
 
 impl Code {

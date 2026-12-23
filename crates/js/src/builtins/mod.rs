@@ -1,0 +1,200 @@
+//! Everything a page finds without loading it.
+
+use crate::heap::Flags;
+use crate::object::*;
+use crate::realm::{Proto, k};
+use crate::value::{Key, Obj, Str, Value};
+use crate::vm::{Call, Vm};
+
+mod array;
+mod basic;
+mod collections;
+mod date;
+mod function;
+mod iterator;
+mod json;
+mod number;
+mod object;
+mod promise;
+mod regexp;
+mod string;
+mod typed;
+
+pub fn install(vm: &mut Vm) {
+    vm.scoped(&[], |vm| {
+        // Who inherits from whom, where it is not `Object.prototype`.
+        let parents: &[(Proto, &[Proto])] = &[
+            (
+                Proto::Error,
+                &[
+                    Proto::TypeError,
+                    Proto::RangeError,
+                    Proto::SyntaxError,
+                    Proto::ReferenceError,
+                    Proto::EvalError,
+                    Proto::UriError,
+                    Proto::AggregateError,
+                ],
+            ),
+            (
+                Proto::Iterator,
+                &[
+                    Proto::ArrayIterator,
+                    Proto::MapIterator,
+                    Proto::SetIterator,
+                    Proto::StringIterator,
+                    Proto::RegExpStringIterator,
+                    Proto::Generator,
+                ],
+            ),
+            (Proto::AsyncIterator, &[Proto::AsyncGenerator]),
+            (Proto::Function, &[Proto::GeneratorFunction, Proto::AsyncGeneratorFunction, Proto::AsyncFunction]),
+            (
+                Proto::TypedArray,
+                &[
+                    Proto::I8,
+                    Proto::U8,
+                    Proto::U8Clamped,
+                    Proto::I16,
+                    Proto::U16,
+                    Proto::I32,
+                    Proto::U32,
+                    Proto::F32,
+                    Proto::F64,
+                    Proto::I64,
+                    Proto::U64,
+                ],
+            ),
+        ];
+        for (parent, children) in parents {
+            let parent = vm.proto(*parent);
+            children.iter().for_each(|c| {
+                let c = vm.proto(*c);
+                vm.heap.set_proto(c, Some(parent));
+            });
+        }
+        function::install(vm);
+        object::install(vm);
+        basic::install(vm);
+        array::install(vm);
+        iterator::install(vm);
+        collections::install(vm);
+        promise::install(vm);
+        string::install(vm);
+        regexp::install(vm);
+        number::install(vm);
+        json::install(vm);
+        date::install(vm);
+        typed::install(vm);
+        let global = Value::Obj(vm.global);
+        vm.set_global_value("globalThis", global);
+    });
+}
+
+impl Vm {
+    pub fn native(&mut self, name: &str, length: u32, f: Native) -> Obj {
+        self.native_with(name, length, f, Vec::new())
+    }
+
+    /// Adds a function to an object.
+    pub fn method(&mut self, o: Obj, name: &str, length: u32, f: Native) -> Obj {
+        let key = self.heap.key(name);
+        self.method_at(o, key, name, length, f)
+    }
+
+    pub fn method_at(&mut self, o: Obj, key: Key, name: &str, length: u32, f: Native) -> Obj {
+        let f = self.native(name, length, f);
+        self.heap.put(o, key, Value::Obj(f), Flags::HIDDEN);
+        f
+    }
+
+    pub fn methods(&mut self, o: Obj, all: &[(&str, u32, Native)]) {
+        for (name, length, f) in all {
+            self.method(o, name, *length, *f);
+        }
+    }
+
+    pub fn accessor(&mut self, o: Obj, key: Key, name: &str, get: Native, set: Option<Native>) {
+        let g = self.native(&format!("get {name}"), 0, get);
+        let s = set.map(|s| self.native(&format!("set {name}"), 1, s));
+        self.heap.put(o, key, Value::Accessor(Some(g), s), Flags::CONFIGURABLE);
+    }
+
+    pub fn getter(&mut self, o: Obj, name: &str, get: Native) {
+        let key = self.heap.key(name);
+        self.accessor(o, key, name, get, None);
+    }
+
+    /// A value that cannot be changed, like `Math.PI`.
+    pub fn constant(&mut self, o: Obj, name: &str, v: Value) {
+        let key = self.heap.key(name);
+        self.heap.put(o, key, v, Flags::NONE);
+    }
+
+    pub fn tag(&mut self, o: Obj, name: &str) {
+        self.heap.put(o, k::TO_STRING_TAG, Value::str(name), Flags::CONFIGURABLE);
+    }
+
+    pub fn set_global_value(&mut self, name: &str, v: Value) {
+        let key = self.heap.key(name);
+        let global = self.global;
+        self.heap.put(global, key, v, Flags::HIDDEN);
+    }
+
+    /// A constructor for objects with prototype `proto`.
+    pub fn constructor_for(&mut self, name: &str, length: u32, f: Native, proto: Obj) -> Obj {
+        let c = self.native(name, length, f);
+        if let Kind::Native(n) = self.heap.kind_mut(c) {
+            n.is_constructor = true;
+        }
+        self.heap.put(c, k::PROTOTYPE, Value::Obj(proto), Flags::NONE);
+        self.heap.put(proto, k::CONSTRUCTOR, Value::Obj(c), Flags::HIDDEN);
+        c
+    }
+
+    /// The same, as a global variable.
+    pub fn constructor(&mut self, name: &str, length: u32, f: Native, proto: Proto) -> Obj {
+        let p = self.proto(proto);
+        let c = self.constructor_for(name, length, f, p);
+        self.set_global_value(name, Value::Obj(c));
+        c
+    }
+
+    /// `this` as an object.
+    pub fn this_object(&mut self, c: Call) -> Res<Obj> {
+        let this = self.this(c);
+        if let Value::Obj(o) = this {
+            return Ok(o);
+        }
+        self.to_object(&this)
+    }
+
+    pub fn callback(&mut self, c: Call, i: usize) -> Res {
+        let f = self.arg(c, i);
+        if self.is_callable(&f) {
+            return Ok(f);
+        }
+        let what = self.display(&f);
+        Err(self.type_error(&format!("{what} is not a function")))
+    }
+
+    pub fn needs_new(&mut self, c: Call, name: &str) -> Res<()> {
+        if c.new_target.is_some() {
+            return Ok(());
+        }
+        Err(self.type_error(&format!("Class constructor {name} cannot be invoked without 'new'")))
+    }
+
+    pub fn wrong_this(&mut self, name: &str) -> Value {
+        self.type_error(&format!("{name} called on incompatible receiver"))
+    }
+
+    pub fn text(&mut self, s: impl Into<String>) -> Value {
+        Value::Str(Str::new(&s.into()))
+    }
+}
+
+/// For `Symbol.species`.
+pub(crate) fn return_this(vm: &mut Vm, c: Call) -> Res {
+    Ok(vm.this(c))
+}
