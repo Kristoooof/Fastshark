@@ -44,7 +44,6 @@ pub struct Token {
     pub quasi: Option<(Quasi, bool)>,
 }
 
-#[derive(Clone)]
 pub struct Lexer<'s> {
     src: &'s str,
     pos: usize,
@@ -164,6 +163,14 @@ impl<'s> Lexer<'s> {
             escaped: false,
             quasi: None,
         }
+    }
+
+    /// The token after the current one, without moving on.
+    pub fn peek_token(&mut self) -> Result<Token, SyntaxError> {
+        let pos = self.pos;
+        let t = self.next_token();
+        self.pos = pos;
+        t
     }
 
     pub fn next_token(&mut self) -> Result<Token, SyntaxError> {

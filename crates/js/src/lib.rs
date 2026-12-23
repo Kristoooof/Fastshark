@@ -4,8 +4,10 @@
 //! that never changes afterwards, so all tabs of a site can share it.
 
 pub mod ast;
+pub mod bigint;
 pub mod lexer;
 pub mod parser;
+pub mod value;
 
 /// Why a script cannot run at all.
 #[derive(Clone, Debug, PartialEq, Eq)]

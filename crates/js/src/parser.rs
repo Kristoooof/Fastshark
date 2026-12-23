@@ -259,8 +259,8 @@ impl Parser<'_> {
         if self.eat_word(w)? { Ok(()) } else { self.unexpected() }
     }
 
-    fn peek(&self) -> Result<Token> {
-        self.lexer.clone().next_token()
+    fn peek(&mut self) -> Result<Token> {
+        self.lexer.peek_token()
     }
 
     /// The end of a statement, which may be implied by a line end.
@@ -493,7 +493,7 @@ impl Parser<'_> {
     }
 
     /// `let` is an ordinary name unless something to declare follows.
-    fn starts_declaration(&self) -> Result<bool> {
+    fn starts_declaration(&mut self) -> Result<bool> {
         if &*self.tok.name == "const" {
             return Ok(true);
         }
@@ -502,7 +502,7 @@ impl Parser<'_> {
             || next.t == T::Name && (next.escaped || !matches!(&*next.name, "in" | "instanceof" | "of")))
     }
 
-    fn async_function(&self) -> Result<bool> {
+    fn async_function(&mut self) -> Result<bool> {
         let next = self.peek()?;
         Ok(next.t == T::Name && !next.escaped && !next.newline && &*next.name == "function")
     }
@@ -532,7 +532,8 @@ impl Parser<'_> {
         let pos = self.tok.start;
         let mut init = None;
         if !self.at(T::Semicolon) {
-            let kind = match &*self.tok.name {
+            let word = self.tok.name.clone();
+            let kind = match &*word {
                 _ if !self.at(T::Name) || self.tok.escaped => None,
                 "var" => Some(VarKind::Var),
                 "const" => Some(VarKind::Const),
@@ -1007,7 +1008,7 @@ impl Parser<'_> {
 
     /// Whether the current word stands in front of a property name, instead
     /// of being one itself.
-    fn is_modifier(&self, word: &str) -> Result<bool> {
+    fn is_modifier(&mut self, word: &str) -> Result<bool> {
         if !self.at_word(word) {
             return Ok(false);
         }
