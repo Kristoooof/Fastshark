@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="hu"><meta charset="utf-8"><title>Hatások</title>
+<style>
+  body { font: 16px/1.4 Arial, sans-serif; margin: 20px; color: #222 }
+  .g { display: grid; grid-template-columns: repeat(4, 1fr); gap: 30px }
+  .g > div { height: 90px; background: #7fd1e8; border-radius: 10px; padding: 8px; box-sizing: border-box }
+  .in { box-shadow: inset 0 0 12px 3px #00658a } .out { box-shadow: 0 8px 24px rgba(0,0,0,.35), 0 0 0 3px #fff, 0 0 0 5px #00658a }
+  .rot { transform: rotate(8deg) } .sc { transform: scale(.8) } .sk { transform: skewX(-12deg) translateY(6px) }
+  .bl { filter: blur(3px) } .gr { filter: grayscale(1) } .inv { filter: invert(1) hue-rotate(90deg) }
+  .ds { filter: drop-shadow(4px 6px 3px rgba(0,0,0,.5)) } .cp { clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%) }
+  .ci { clip-path: circle(40px) } .mk { -webkit-mask-image: linear-gradient(90deg, #000, transparent); mask-image: linear-gradient(90deg, #000, transparent) }
+  .t { font: bold 40px Arial; background: linear-gradient(90deg, #d33, #33d); -webkit-background-clip: text; background-clip: text; color: transparent; margin: 20px 0 }
+  .op { opacity: .4 } .rad { background: radial-gradient(circle at 30% 30%, #fff, #00658a) !important }
+  .con { background: conic-gradient(#d33, #dd3, #3d3, #33d, #d33) !important } .rep { background: repeating-linear-gradient(45deg, #ccc 0 8px, #fff 8px 16px) !important }
+  .fl { float: left; width: 120px; height: 70px; background: #ffd54a; margin: 0 12px 6px 0 }
+  .box { height: 60px; overflow: auto; border: 1px solid #999; width: 200px }
+</style>
+<div class="t">Színátmenetes szöveg</div>
+<div class="g">
+  <div class="in">belső árnyék</div><div class="out">külső árnyék</div><div class="rot">forgatás</div><div class="sc">kicsinyítés</div>
+  <div class="sk">ferdítés</div><div class="bl">elmosás</div><div class="gr">szürke</div><div class="inv">inverz</div>
+  <div class="ds">vetett árnyék</div><div class="cp"></div><div class="ci"></div><div class="mk">maszk</div>
+  <div class="op">áttetsző</div><div class="rad"></div><div class="con"></div><div class="rep"></div>
+</div>
+<p><span class="fl"></span>Ez a szöveg egy lebegő doboz mellett kezdődik, és amikor a doboz véget ér, a teljes szélességben folytatódik. A sorok így körbefolyják a sárga téglalapot, ahogy azt egy újságban is megszoktuk, majd visszatérnek a bal szélre, ha már van hozzá elég hely az oldalon.</p>
+<details><summary>Zárt részlet</summary><p>Ez nem látszik.</p></details>
+<details open><summary>Nyitott részlet</summary>Ez látszik.</details>

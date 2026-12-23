@@ -3,6 +3,7 @@
 
 use super::background;
 use super::color::{self, Color};
+use super::effects;
 use super::grid;
 use super::syntax::{Cv, parse_values, split_commas, trim, words};
 use super::values::{Calc, Lp, UnitContext, length, number};
@@ -229,7 +230,10 @@ pub enum Property {
     Display(Display),
     Position(Position),
     BorderBox(bool),
-    Clip(bool),
+    Clip {
+        clip: bool,
+        scroll: bool,
+    },
     Hidden(bool),
     Opacity(f32),
     ZIndex(Option<i32>),
@@ -293,6 +297,12 @@ pub enum Property {
         list: Arc<[(Box<str>, i32)]>,
     },
     Balance(bool),
+    Shadows(Arc<[effects::Shadow<Calc>]>),
+    Filters(Arc<[effects::Filter<Calc>]>),
+    Transform(effects::TransformPart),
+    ClipPath(Option<effects::Clip<Calc>>),
+    ClipText(bool),
+    HideContent(bool),
     Float(Float),
     Clear(Clear),
     GridTracks(GridList, grid::Tracks<Calc>),
@@ -352,7 +362,7 @@ const GROUPS: &[(&str, &[&str])] = &[
            "border-spacing", "color", "letter-spacing", "text-align", "text-indent", "text-transform", "white-space",
            "vertical-align", "overflow-wrap", "order", "justify-content", "align-items", "align-self",
            "align-content", "content", "mask-image", "object-fit",
-           "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
+           "box-shadow", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
 ];
 
 fn wide(name: &str, w: Wide, out: &mut Vec<Property>) {
@@ -651,7 +661,10 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         "display" => Property::Display(Display::parse(k?)?),
         "position" => Property::Position(Position::parse(k?)?),
         "box-sizing" => Property::BorderBox(k? == "border-box"),
-        "overflow" | "overflow-x" | "overflow-y" => Property::Clip(w.iter().any(|c| !c.is("visible"))),
+        "overflow" | "overflow-x" | "overflow-y" => {
+            let scroll = w.iter().any(|c| c.is("auto") || c.is("scroll") || c.is("overlay"));
+            Property::Clip { clip: w.iter().any(|c| !c.is("visible")), scroll }
+        }
         "visibility" => Property::Hidden(k? != "visible"),
         "opacity" => Property::Opacity(match one? {
             Cv::Percent(p) => p / 100.0,
@@ -736,6 +749,7 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         "background-color" => Property::Background(color::parse(one?)?),
         "background" => return background::shorthand(v, false, out),
         "mask" | "-webkit-mask" => return background::shorthand(v, true, out),
+        "background-clip" | "-webkit-background-clip" => Property::ClipText(w.iter().any(|c| c.is("text"))),
         n if n.starts_with("background-") => {
             Property::Layers { mask: false, part: background::longhand(&n["background-".len()..], v)? }
         }
@@ -820,6 +834,24 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             return Some(());
         }
         "order" => Property::Order(number(one?)? as i32),
+        "box-shadow" | "-webkit-box-shadow" => Property::Shadows(effects::shadows(v)?.into()),
+        "filter" | "-webkit-filter" => Property::Filters(effects::filters(&w)?.into()),
+        "transform" | "-webkit-transform" => Property::Transform(effects::TransformPart::List(effects::transform(&w)?)),
+        "translate" | "rotate" | "scale" => Property::Transform(effects::single(name, &w)?),
+        "transform-origin" | "-webkit-transform-origin" => {
+            let (x, y) = background::position(&w[..w.len().min(2)])?;
+            Property::Transform(effects::TransformPart::Origin(x, y))
+        }
+        "clip-path" | "-webkit-clip-path" => Property::ClipPath(effects::clip_path(&w)?),
+        // Only used for hiding text from everything but screen readers.
+        "clip" => match first {
+            Cv::Func(n, _) if n == "rect" => {
+                let half = || Calc::Pct(50.0);
+                Property::ClipPath(Some(effects::Clip::Inset([half(), half(), half(), half()], Calc::Px(0.0))))
+            }
+            _ => Property::ClipPath(None),
+        },
+        "content-visibility" => Property::HideContent(k? == "hidden"),
         "float" => Property::Float(Float::parse(k?)?),
         "clear" => Property::Clear(Clear::parse(k?)?),
         "grid-template-columns" => Property::GridTracks(GridList::Columns, grid::tracks(&w)?),
@@ -968,7 +1000,7 @@ impl Property {
             Property::Display(v) => s.display = *v,
             Property::Position(v) => s.position = *v,
             Property::BorderBox(v) => s.border_box = *v,
-            Property::Clip(v) => s.clip = *v,
+            Property::Clip { clip, scroll } => (s.clip, s.scroll) = (*clip, *scroll),
             Property::Hidden(v) => s.hidden = *v,
             Property::Opacity(v) => s.opacity = v.clamp(0.0, 1.0),
             Property::ZIndex(v) => s.z_index = *v,
@@ -1070,6 +1102,19 @@ impl Property {
             Property::Counters { increment: false, list } => s.counter_reset = Some(list.clone()),
             Property::Counters { increment: true, list } => s.counter_increment = Some(list.clone()),
             Property::Balance(v) => s.balance = *v,
+            Property::Shadows(v) => {
+                let visible = |s: &effects::Shadow| s.color.is_none_or(|c| c.alpha() > 0);
+                let v: Vec<_> = v.iter().map(|s| effects::compute_shadow(s, u)).filter(visible).collect();
+                s.shadows = (!v.is_empty()).then(|| v.into());
+            }
+            Property::Filters(v) => {
+                let v: Vec<_> = v.iter().map(|f| effects::compute_filter(f, u)).collect();
+                s.filter = (!v.is_empty()).then(|| v.into());
+            }
+            Property::Transform(part) => Arc::make_mut(s.transform.get_or_insert_default()).apply(part, u),
+            Property::ClipPath(v) => s.clip_path = v.as_ref().map(|c| Arc::new(c.compute(u))),
+            Property::ClipText(v) => s.clip_text = *v,
+            Property::HideContent(v) => s.hide_content = *v,
             Property::Float(v) => s.float = *v,
             Property::Clear(v) => s.clear = *v,
             Property::JustifyItems(v) => s.justify_items = *v,

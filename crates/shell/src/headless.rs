@@ -30,8 +30,15 @@ fn open(engine: &Engine, url: &Url, o: &Options) -> Result<View, String> {
 
 fn paint(engine: &Engine, view: &View, o: &Options, buffer: &mut [u32], w: u32, h: u32) {
     let mut canvas = Canvas::new(buffer, w, h);
-    let painter =
-        Painter { fonts: &engine.fonts, images: &engine.images, layout: &view.layout, scale: o.scale, hover: None };
+    let scrolls = Default::default();
+    let painter = Painter {
+        fonts: &engine.fonts,
+        images: &engine.images,
+        layout: &view.layout,
+        scale: o.scale,
+        hover: None,
+        scrolls: &scrolls,
+    };
     painter.page(&mut canvas, 0.0, Rect::new(0, 0, w as i32, h as i32));
 }
 

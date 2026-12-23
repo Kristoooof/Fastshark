@@ -15,6 +15,8 @@ pub enum Combinator {
 pub enum Pseudo {
     Before,
     After,
+    /// The part of `<details>` below the summary.
+    DetailsContent,
     /// Known to browsers but not rendered here. The selector stays valid, which
     /// matters for lists such as `*, ::before, ::backdrop { … }`.
     Other,
@@ -253,6 +255,7 @@ impl<'a> Parser<'a> {
         match self.name()?.to_ascii_lowercase().as_str() {
             "before" => Some(Pseudo::Before),
             "after" => Some(Pseudo::After),
+            "details-content" => Some(Pseudo::DetailsContent),
             "slotted"
             | "part"
             | "cue"
@@ -271,7 +274,6 @@ impl<'a> Parser<'a> {
             | "first-line"
             | "first-letter"
             | "file-selector-button"
-            | "details-content"
             | "view-transition"
             | "grammar-error"
             | "spelling-error" => Some(Pseudo::Other),

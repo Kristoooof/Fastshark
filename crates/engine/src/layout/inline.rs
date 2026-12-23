@@ -112,7 +112,7 @@ fn break_count(tokens: &[Token], width: f32, indent: f32) -> usize {
         if t.break_before && i > start {
             last_break = i;
         }
-        if x + t.width > width + 0.02 && !matches!(t.kind, Kind::Space { .. }) {
+        if x + t.width > width + 0.02 && t.width > 0.0 && !matches!(t.kind, Kind::Space { .. }) {
             lines += 1;
             if last_break > start {
                 (start, i, x) = (last_break, last_break, 0.0);
@@ -418,7 +418,8 @@ impl<'a> Ctx<'a> {
             if t.break_before && i > start {
                 last_break = i;
             }
-            let hangs = matches!(t.kind, Kind::Space { .. });
+            // Closing tags after a trailing space must not start a new line either.
+            let hangs = matches!(t.kind, Kind::Space { .. }) || t.width <= 0.0;
             let limit = lines.width.min(balanced) + 0.02;
             let end = if x + t.width > limit && !hangs && last_break > start && filled {
                 last_break

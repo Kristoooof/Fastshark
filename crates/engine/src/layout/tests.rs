@@ -107,6 +107,7 @@ fn text_wraps() {
     assert_eq!(lines("<p style='width:50px;white-space:nowrap'>aaaa bbbb"), "0,0:4+4");
     assert_eq!(lines("<p style='width:50px'>aa<br><br>bb"), "0,0:2 0,20:2");
     assert_eq!(lines("<pre style='margin:0'>a\n  b</pre>"), "0,0:1 0,10:1");
+    assert_eq!(lines("<p style='width:50px'><a> aa bb </a></p>"), "0,0:2+2");
     // No break where an element starts in the middle of a word.
     assert_eq!(lines("<p style='width:50px'>aa bb<b>bb</b>"), "0,0:2 0,10:2 20,10:2");
     assert_eq!(lines("<p style='width:60px'>aaa-bbb"), "0,0:4 0,10:3");

@@ -2,6 +2,7 @@
 
 use crate::css::background::Layers;
 use crate::css::color::Color;
+use crate::css::effects::{Clip, Filter, Matrix, Shadow, Transform};
 use crate::css::grid::Line;
 use crate::css::property::*;
 use crate::css::selector::Pseudo;
@@ -54,6 +55,15 @@ pub struct ComputedStyle {
     pub position: Position,
     pub border_box: bool,
     pub clip: bool,
+    /// The user may scroll the clipped content.
+    pub scroll: bool,
+    pub shadows: Option<Arc<[Shadow]>>,
+    pub filter: Option<Arc<[Filter]>>,
+    pub transform: Option<Arc<Transform>>,
+    pub clip_path: Option<Arc<Clip>>,
+    /// The background shows only through the text.
+    pub clip_text: bool,
+    pub hide_content: bool,
     pub opacity: f32,
     pub z_index: Option<i32>,
     pub width: Size,
@@ -136,6 +146,13 @@ impl ComputedStyle {
                 position: Position::Static,
                 border_box: false,
                 clip: false,
+                scroll: false,
+                shadows: None,
+                filter: None,
+                transform: None,
+                clip_path: None,
+                clip_text: false,
+                hide_content: false,
                 opacity: 1.0,
                 z_index: None,
                 width: Size::Auto,
@@ -264,7 +281,11 @@ impl ComputedStyle {
             "display" => copy!(display),
             "position" => copy!(position),
             "box-sizing" => copy!(border_box),
-            "overflow-x" => copy!(clip),
+            "overflow-x" => copy!(clip, scroll),
+            "box-shadow" => copy!(shadows),
+            "filter" => copy!(filter),
+            "transform" => copy!(transform),
+            "clip-path" => copy!(clip_path),
             "opacity" => copy!(opacity),
             "z-index" => copy!(z_index),
             "width" => copy!(width),
@@ -336,6 +357,31 @@ impl ComputedStyle {
 
     pub fn is_positioned(&self) -> bool {
         self.position != Position::Static
+    }
+
+    /// Whether absolutely positioned descendants refer to this box.
+    pub fn contains_absolute(&self) -> bool {
+        self.is_positioned() || self.contains_fixed()
+    }
+    pub fn contains_fixed(&self) -> bool {
+        self.transform.is_some() || self.filter.is_some()
+    }
+
+    /// How a box of this size is moved, relative to its own corner.
+    pub fn matrix(&self, w: f32, h: f32) -> Option<Matrix> {
+        self.transform.as_ref()?.matrix(w, h)
+    }
+
+    /// How far shadows and blurs reach out of the box.
+    pub fn glow(&self) -> f32 {
+        let reach = |s: &Shadow| s.x.abs().max(s.y.abs()) + s.blur * 1.5 + s.spread.max(0.0);
+        let shadows = self.shadows.iter().flat_map(|s| s.iter()).filter(|s| !s.inset).map(reach);
+        let filters = self.filter.iter().flat_map(|f| f.iter()).map(|f| match f {
+            Filter::Blur(s) => s * 3.0,
+            Filter::DropShadow(s) => reach(s) + s.blur * 1.5,
+            _ => 0.0,
+        });
+        shadows.fold(0.0, f32::max) + filters.sum::<f32>()
     }
 
     pub fn is_out_of_flow(&self) -> bool {
@@ -451,6 +497,14 @@ pub fn compute(doc: &Document, sheets: &[Arc<Stylesheet>], viewport: Viewport) -
                 _ => continue,
             },
         };
+        // Closed <details> only show their summary.
+        if let Some(p) = doc.parent(id)
+            && doc.tag(p) == Some("details")
+            && doc.tag(id) != Some("summary")
+            && c.pseudo(p, Pseudo::DetailsContent, &parent).is_some_and(|s| s.hide_content)
+        {
+            continue;
+        }
         let is_root = doc.parent(id) == Some(Document::ROOT);
         let style = c.element(id, &parent, is_root);
         if is_root {
@@ -598,7 +652,9 @@ impl<'a> Cascade<'a> {
             return None;
         }
         let mut s = self.cascade(parent.child(), &m, &[], &[], parent);
-        s.content.as_ref()?;
+        if p != Pseudo::DetailsContent {
+            s.content.as_ref()?;
+        }
         if s.is_out_of_flow() || s.float != Float::None {
             s.display = s.display.blockified();
         }

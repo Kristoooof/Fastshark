@@ -1,5 +1,6 @@
 //! One browser tab: history, scroll position and the page it shows.
 
+use fastshark_engine::layout::Scrolls;
 use fastshark_engine::{Page, Url, View};
 use std::sync::Arc;
 use std::time::Instant;
@@ -17,6 +18,8 @@ pub struct Tab {
     /// Dropped when the tab stays in the background; rebuilt in milliseconds.
     pub view: Option<View>,
     pub scroll: f32,
+    /// Scrolled boxes inside the page.
+    pub scrolls: Scrolls,
     /// Number of the load in progress; answers to older ones are ignored.
     pub loading: Option<u64>,
     pub hidden_since: Instant,
@@ -31,6 +34,7 @@ impl Tab {
             page: None,
             view: None,
             scroll: 0.0,
+            scrolls: Scrolls::new(),
             loading: None,
             hidden_since: Instant::now(),
         }

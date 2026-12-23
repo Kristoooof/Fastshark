@@ -325,8 +325,8 @@ impl App {
             let k = self.page_scale();
             let t = &self.tabs[self.active];
             if let Some(v) = &t.view {
-                let py = (y - chrome.page_area().y0) as f32 / k + t.scroll;
-                if let Some(n) = v.layout.hit(x as f32 / k, py, t.scroll) {
+                let py = (y - chrome.page_area().y0) as f32 / k;
+                if let Some(n) = v.layout.hit(x as f32 / k, py, t.scroll, &t.scrolls).node {
                     link = v.page.link(n).map(|u| (n, u));
                 }
             }
@@ -375,8 +375,14 @@ impl App {
         match &tab.view {
             Some(v) => {
                 let hover = self.link.as_ref().map(|(n, _)| *n);
-                let p =
-                    Painter { fonts: &self.engine.fonts, images: &self.engine.images, layout: &v.layout, scale, hover };
+                let p = Painter {
+                    fonts: &self.engine.fonts,
+                    images: &self.engine.images,
+                    layout: &v.layout,
+                    scale,
+                    hover,
+                    scrolls: &tab.scrolls,
+                };
                 p.page(&mut canvas, tab.scroll, area);
             }
             None => canvas.fill(area, fastshark_engine::css::color::Color::WHITE),

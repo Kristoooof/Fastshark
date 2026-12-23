@@ -238,6 +238,18 @@ fn range(w: &[&Cv]) -> MediaQuery {
     MediaQuery::All(all)
 }
 
+/// Replaces `selector(…)` tests by conditions with a known answer.
+fn selector_support(args: &str) -> String {
+    let mut out = args.to_string();
+    while let Some(i) = out.find("selector(") {
+        let start = i + "selector(".len();
+        let end = scan_until(&out, start, b")");
+        let known = parse_list(&out[start..end]).is_some();
+        out.replace_range(i..(end + 1).min(out.len()), if known { "(color:red)" } else { "(color:-)" });
+    }
+    out
+}
+
 fn supports(v: &[Cv]) -> bool {
     let w = words(v);
     let mut result: Option<bool> = None;
@@ -443,7 +455,7 @@ impl Stylesheet {
                     self.block(body, Some(id), layer, layer_name, depth + 1);
                 }
                 "supports" => {
-                    if supports(&parse_values(args)) {
+                    if supports(&parse_values(&selector_support(args))) {
                         self.block(body, media, layer, layer_name, depth + 1);
                     }
                 }

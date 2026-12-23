@@ -12,6 +12,7 @@ mod inline;
 mod table;
 
 use crate::css::color::Color;
+use crate::css::effects;
 use crate::css::property::{BorderStyle, Clear, Float, ListStyle, Position, Size};
 use crate::css::sheet::Viewport;
 use crate::css::values::Lp;
@@ -57,6 +58,19 @@ pub struct Fragment {
     pub children: Vec<Child>,
     /// Extent of everything painted, for culling: left, top, right, bottom.
     pub ink: [f32; 4],
+    /// Right and bottom end of the contents, for scrolling.
+    pub content: (f32, f32),
+}
+
+/// Scroll offsets of boxes inside the page.
+pub type Scrolls = HashMap<NodeId, (f32, f32)>;
+
+/// What is under a point of the page.
+#[derive(Debug, Default)]
+pub struct Hit {
+    pub node: Option<NodeId>,
+    /// Scrollable boxes from the inside out, with their scroll range.
+    pub scrollers: Vec<(NodeId, (f32, f32))>,
 }
 
 #[derive(Debug)]
@@ -75,14 +89,69 @@ pub enum FragmentKind {
 
 impl Fragment {
     fn new(node: NodeId, style: &Arc<ComputedStyle>, w: f32, h: f32, kind: FragmentKind, children: Vec<Child>) -> Self {
-        let mut ink = [0.0f32, 0.0, w, h];
-        if !style.clip || matches!(kind, FragmentKind::Text { .. }) {
-            for c in &children {
-                let i = c.frag.ink;
+        let glow = style.glow();
+        let mut ink = [-glow, -glow, w + glow, h + glow];
+        let mut content = (w, h);
+        let is_text = matches!(kind, FragmentKind::Text { .. });
+        for c in &children {
+            let i = c.frag.outer_ink();
+            if !style.clip || is_text {
                 ink = [ink[0].min(c.x + i[0]), ink[1].min(c.y + i[1]), ink[2].max(c.x + i[2]), ink[3].max(c.y + i[3])];
             }
+            // Transformed boxes are scrolled to where they appear.
+            let end = match c.frag.style.matrix(c.frag.w, c.frag.h).filter(|_| c.frag.is_box()) {
+                Some(_) => (i[2], i[3]),
+                None if c.frag.style.clip => (c.frag.w, c.frag.h),
+                None => c.frag.content,
+            };
+            content = (content.0.max(c.x + end.0), content.1.max(c.y + end.1));
         }
-        Fragment { node, style: style.clone(), w, h, kind, children, ink }
+        Fragment { node, style: style.clone(), w, h, kind, children, ink, content }
+    }
+
+    /// Text and anonymous boxes borrow the style of the element around them,
+    /// so effects must not be applied to them again.
+    pub fn is_box(&self) -> bool {
+        matches!(self.kind, FragmentKind::Box | FragmentKind::Image(..))
+    }
+
+    /// The painted extent after this box's own transform.
+    pub fn outer_ink(&self) -> [f32; 4] {
+        let i = self.ink;
+        let Some(m) = self.style.matrix(self.w, self.h).filter(|_| self.is_box()) else { return i };
+        let c = [(i[0], i[1]), (i[2], i[1]), (i[0], i[3]), (i[2], i[3])].map(|(x, y)| effects::map(m, x, y));
+        let fold = |f: fn(f32, f32) -> f32, v: [f32; 4]| v.into_iter().reduce(f).unwrap_or(0.0);
+        let (xs, ys) = (c.map(|p| p.0), c.map(|p| p.1));
+        [fold(f32::min, xs), fold(f32::min, ys), fold(f32::max, xs), fold(f32::max, ys)]
+    }
+
+    pub fn scroll_range(&self) -> (f32, f32) {
+        ((self.content.0 - self.w).max(0.0), (self.content.1 - self.h).max(0.0))
+    }
+
+    /// Where child `c` appears when this box is at `(x, y)`: scrolling and
+    /// `position: sticky` included. `k` is the scale of all coordinates and
+    /// `port` the vertical range of the surrounding scroll area.
+    pub fn place(&self, c: &Child, (x, y): (f32, f32), k: f32, port: (f32, f32), scrolls: &Scrolls) -> (f32, f32) {
+        let (sx, sy) = if self.style.scroll && self.is_box() {
+            scrolls.get(&self.node).copied().unwrap_or_default()
+        } else {
+            (0.0, 0.0)
+        };
+        let cx = x + (c.x - sx) * k;
+        let mut cy = y + (c.y - sy) * k;
+        let s = &c.frag.style;
+        if s.position == Position::Sticky && c.frag.is_box() {
+            // It never leaves its parent.
+            if let Some(top) = s.inset[0].resolve(None) {
+                let lowest = y + (self.h.max(self.content.1) - sy - c.frag.h) * k;
+                cy = cy.max((port.0 + top * k).min(lowest));
+            }
+            if let Some(bottom) = s.inset[2].resolve(None) {
+                cy = cy.min((port.1 - (bottom + c.frag.h) * k).max(y));
+            }
+        }
+        (cx, cy)
     }
 
     fn memory(&self) -> usize {
@@ -118,9 +187,15 @@ impl Layout {
         self.root.memory() + self.fixed.iter().map(|c| c.frag.memory()).sum::<usize>()
     }
 
-    /// The deepest node at a document position.
-    pub fn hit(&self, x: f32, y: f32, scroll: f32) -> Option<NodeId> {
-        self.fixed.iter().rev().find_map(|c| hit(&c.frag, x - c.x, y - scroll - c.y)).or_else(|| hit(&self.root, x, y))
+    /// What is at a position of the visible area.
+    pub fn hit(&self, x: f32, y: f32, scroll: f32, scrolls: &Scrolls) -> Hit {
+        let mut h = Hit::default();
+        let port = (0.0, self.viewport.height);
+        let fixed = self.fixed.iter().rev().any(|c| hit(&c.frag, (c.x, c.y), (x, y), port, scrolls, &mut h));
+        if !fixed {
+            hit(&self.root, (0.0, -scroll), (x, y), port, scrolls, &mut h);
+        }
+        h
     }
 
     /// Top of the box generated by `node`, for fragment navigation.
@@ -136,15 +211,38 @@ impl Layout {
     }
 }
 
-fn hit(f: &Fragment, x: f32, y: f32) -> Option<NodeId> {
-    if x < f.ink[0] || y < f.ink[1] || x >= f.ink[2] || y >= f.ink[3] {
-        return None;
+fn hit(f: &Fragment, at: (f32, f32), p: (f32, f32), port: (f32, f32), scrolls: &Scrolls, out: &mut Hit) -> bool {
+    let mut p = p;
+    if f.is_box()
+        && let Some(m) = f.style.matrix(f.w, f.h)
+    {
+        let Some(back) = effects::invert(m) else { return false };
+        let (x, y) = effects::map(back, p.0 - at.0, p.1 - at.1);
+        p = (at.0 + x, at.1 + y);
     }
-    if let Some(n) = f.children.iter().rev().find_map(|c| hit(&c.frag, x - c.x, y - c.y)) {
-        return Some(n);
+    let (x, y) = (p.0 - at.0, p.1 - at.1);
+    if x < f.ink[0] || y < f.ink[1] || x >= f.ink[2] || y >= f.ink[3] {
+        return false;
     }
     let inside = x >= 0.0 && y >= 0.0 && x < f.w && y < f.h;
-    (inside && !f.style.hidden && !matches!(f.kind, FragmentKind::Anonymous)).then_some(f.node)
+    if f.style.clip && f.is_box() && !inside {
+        return false;
+    }
+    let port = if f.style.scroll && f.is_box() { (at.1, at.1 + f.h) } else { port };
+    // Positioned children lie on top of the others.
+    let on_top = |c: &&Child| c.frag.is_box() && c.frag.style.is_positioned();
+    let mut order: Vec<&Child> = f.children.iter().rev().filter(on_top).collect();
+    order.sort_by_key(|c| std::cmp::Reverse(c.frag.style.z_index.unwrap_or(0)));
+    order.extend(f.children.iter().rev().filter(|c| !on_top(c)));
+    let mut found = order.into_iter().any(|c| hit(&c.frag, f.place(c, at, 1.0, port, scrolls), p, port, scrolls, out));
+    if !found && inside && !f.style.hidden && !matches!(f.kind, FragmentKind::Anonymous) {
+        out.node = Some(f.node);
+        found = true;
+    }
+    if found && f.style.scroll && f.is_box() {
+        out.scrollers.push((f.node, f.scroll_range()));
+    }
+    found
 }
 
 /// Collapsible margin: the largest positive and most negative part.
@@ -310,7 +408,7 @@ pub fn layout(
         FragmentKind::Anonymous,
         children,
     );
-    let (width, height) = (wrap.ink[2], wrap.ink[3]);
+    let (width, height) = wrap.content;
     Layout {
         viewport,
         root: Arc::new(wrap),
@@ -490,10 +588,10 @@ impl<'a> Ctx<'a> {
         }
         // Positioned boxes adopt the out-of-flow descendants.
         let mut pending = std::mem::take(&mut inner.pending);
-        if s.is_positioned() {
+        if s.contains_absolute() {
             let mut queue: Vec<Pending> = Vec::new();
             pending.retain(|p| {
-                let own = p.b.style.position == Position::Absolute;
+                let own = p.b.style.position == Position::Absolute || s.contains_fixed();
                 if own {
                     queue.push(*p);
                 }

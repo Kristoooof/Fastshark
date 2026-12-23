@@ -68,5 +68,5 @@ input:is([type=checkbox], [type=radio]):checked { background: #0075ff; border-co
 input[type=image] { padding: 0; border: none; background: none }
 iframe { border: 2px inset #808080 }
 img, svg, video, canvas, iframe, object, embed { display: inline-block }
-details:not([open]) > :not(summary) { display: none }
+details:not([open])::details-content { content-visibility: hidden }
 summary { display: list-item; list-style-type: disc }
