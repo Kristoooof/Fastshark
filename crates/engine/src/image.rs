@@ -168,7 +168,9 @@ fn draw_svg(bytes: &[u8], w: u32, h: u32) -> Option<Bitmap> {
     resvg::render(&tree, tiny_skia::Transform::from_row(sx, 0.0, 0.0, sy, offset.0, offset.1), &mut map.as_mut());
     let pixels = map
         .data()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| u32::from(p[3]) << 24 | u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]))
         .collect();
     Some(Bitmap { width: w, height: h, pixels, opaque: false })

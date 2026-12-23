@@ -18,6 +18,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Fixed, so that new lints cannot break the build out of the blue.
+  RUST: 1.97.0
 
 jobs:
   build:
@@ -46,8 +48,8 @@ jobs:
           restore-keys: ${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}-
       - name: Toolchain
         run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt
-          rustup default stable
+          rustup toolchain install "$RUST" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST"
           if [ "${{ matrix.name }}" = macos ]; then rustup target add x86_64-apple-darwin aarch64-apple-darwin; fi
       - name: Linux packages
         if: matrix.name == 'linux'
