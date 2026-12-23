@@ -1,0 +1,13 @@
+{
+  "most": 3,
+  "dolog": "Tervezés, a sütik alapjai",
+  "lepesek": [
+    { "nev": "Alap", "suly": 10, "kesz": 100 },
+    { "nev": "Látvány", "suly": 13, "kesz": 100 },
+    { "nev": "Használható böngésző", "suly": 10, "kesz": 2 },
+    { "nev": "JavaScript", "suly": 25, "kesz": 0 },
+    { "nev": "Elszigetelés és stabilitás", "suly": 10, "kesz": 0 },
+    { "nev": "Webalkalmazások", "suly": 20, "kesz": 0 },
+    { "nev": "Videó és hang", "suly": 12, "kesz": 0 }
+  ]
+}
