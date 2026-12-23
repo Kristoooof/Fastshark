@@ -1,7 +1,7 @@
 //! Box tree construction: anonymous boxes, form controls, lists and tables.
 
 use super::Resources;
-use crate::css::property::{Display, ListStyle, WhiteSpace};
+use crate::css::property::{Clear, Display, Float, ListStyle, WhiteSpace};
 use crate::css::selector::Pseudo;
 use crate::dom::{Document, NodeId};
 use crate::image::ImageData;
@@ -16,12 +16,15 @@ pub struct BoxNode {
     /// Text of a list marker, including its trailing gap. Empty for bullets.
     pub marker: Option<String>,
     pub center_content: bool,
+    /// Holds floats that reach out of this box into its surroundings.
+    pub has_floats: bool,
 }
 
 pub enum BoxKind {
     Block(Vec<BoxNode>),
     Inline(Vec<Item>),
     Flex(Vec<BoxNode>),
+    Grid(Vec<BoxNode>),
     Table(Table),
     /// Replaced content; without data only the frame is painted.
     Image {
@@ -31,12 +34,23 @@ pub enum BoxKind {
 }
 
 pub enum Item {
-    Text { text: String, node: NodeId, style: Arc<ComputedStyle> },
-    Open { node: NodeId, style: Arc<ComputedStyle> },
-    Close { style: Arc<ComputedStyle> },
+    Text {
+        text: String,
+        node: NodeId,
+        style: Arc<ComputedStyle>,
+    },
+    Open {
+        node: NodeId,
+        style: Arc<ComputedStyle>,
+    },
+    Close {
+        style: Arc<ComputedStyle>,
+    },
     Atomic(BoxNode),
     OutOfFlow(BoxNode),
-    Break,
+    Float(BoxNode),
+    /// Line break with its `clear` value.
+    Break(Clear),
 }
 
 pub struct Table {
@@ -64,7 +78,15 @@ enum Piece {
 
 impl BoxNode {
     fn new(node: NodeId, style: &Arc<ComputedStyle>, kind: BoxKind) -> Self {
-        BoxNode { node, style: style.clone(), kind, anonymous: false, marker: None, center_content: false }
+        BoxNode {
+            node,
+            style: style.clone(),
+            kind,
+            anonymous: false,
+            marker: None,
+            center_content: false,
+            has_floats: false,
+        }
     }
 
     /// Margins do not collapse through these.
@@ -73,7 +95,8 @@ impl BoxNode {
         s.clip
             || s.is_out_of_flow()
             || self.center_content
-            || !matches!(s.display, Display::Block | Display::ListItem | Display::Grid)
+            || s.float != Float::None
+            || !matches!(s.display, Display::Block | Display::ListItem)
             || !matches!(self.kind, BoxKind::Block(_) | BoxKind::Inline(_))
     }
 
@@ -119,8 +142,16 @@ impl Builder<'_> {
         }
         let mut b = match display {
             Display::Flex | Display::InlineFlex => BoxNode::new(id, style, BoxKind::Flex(self.flex_items(id, style))),
+            Display::Grid | Display::InlineGrid => BoxNode::new(id, style, BoxKind::Grid(self.flex_items(id, style))),
             Display::Table | Display::InlineTable => BoxNode::new(id, style, BoxKind::Table(self.table(id, style))),
             _ => BoxNode::new(id, style, self.flow(id, style)),
+        };
+        b.has_floats = match &b.kind {
+            BoxKind::Block(c) => {
+                c.iter().any(|c| c.style.float != Float::None || c.has_floats && !c.is_formatting_root())
+            }
+            BoxKind::Inline(items) => items.iter().any(|i| matches!(i, Item::Float(_))),
+            _ => false,
         };
         b.center_content = self.doc.tag(id) == Some("button");
         if display == Display::ListItem {
@@ -303,7 +334,7 @@ impl Builder<'_> {
             match s.display {
                 Display::None | Display::TableColumn => {}
                 Display::Contents => self.content(c, s, open, out),
-                _ if self.doc.tag(c) == Some("br") => out.push(Piece::Inline(Item::Break)),
+                _ if self.doc.tag(c) == Some("br") => out.push(Piece::Inline(Item::Break(s.clear))),
                 _ if self.doc.tag(c) == Some("wbr") => {
                     out.push(Piece::Inline(Item::Text { text: "\u{200B}".into(), node: c, style: s.clone() }));
                 }
@@ -323,6 +354,8 @@ impl Builder<'_> {
     fn push_box(&self, b: BoxNode, open: &[(NodeId, Arc<ComputedStyle>)], out: &mut Vec<Piece>) {
         if b.style.is_out_of_flow() {
             out.push(Piece::Inline(Item::OutOfFlow(b)));
+        } else if b.style.float != Float::None {
+            out.push(Piece::Inline(Item::Float(b)));
         } else if b.style.display.is_inline_level() {
             out.push(Piece::Inline(Item::Atomic(b)));
         } else {
@@ -340,14 +373,15 @@ impl Builder<'_> {
     fn anonymous(&self, node: NodeId, parent: &ComputedStyle, items: Vec<Item>) -> BoxNode {
         let mut s = parent.child();
         s.display = Display::Block;
-        BoxNode { anonymous: true, ..BoxNode::new(node, &Arc::new(s), BoxKind::Inline(items)) }
+        let has_floats = items.iter().any(|i| matches!(i, Item::Float(_)));
+        BoxNode { anonymous: true, has_floats, ..BoxNode::new(node, &Arc::new(s), BoxKind::Inline(items)) }
     }
 
     fn wrap(&self, id: NodeId, style: &Arc<ComputedStyle>, pieces: Vec<Piece>) -> BoxKind {
         if !pieces.iter().any(|p| matches!(p, Piece::Block(_))) {
             let items: Vec<Item> =
                 pieces.into_iter().filter_map(|p| if let Piece::Inline(i) = p { Some(i) } else { None }).collect();
-            if items.iter().any(has_content) || items.iter().any(|i| matches!(i, Item::OutOfFlow(_))) {
+            if items.iter().any(has_content) || items.iter().any(|i| matches!(i, Item::OutOfFlow(_) | Item::Float(_))) {
                 return BoxKind::Inline(items);
             }
             return BoxKind::Block(Vec::new());
@@ -359,8 +393,11 @@ impl Builder<'_> {
             if items.iter().any(has_content) {
                 blocks.push(self.anonymous(id, style, items));
             } else {
-                blocks
-                    .extend(items.into_iter().filter_map(|i| if let Item::OutOfFlow(b) = i { Some(b) } else { None }));
+                blocks.extend(
+                    items
+                        .into_iter()
+                        .filter_map(|i| if let Item::OutOfFlow(b) | Item::Float(b) = i { Some(b) } else { None }),
+                );
             }
         };
         for p in pieces {
@@ -489,7 +526,7 @@ fn clip(mut b: BoxNode) -> BoxNode {
 fn has_content(i: &Item) -> bool {
     match i {
         Item::Text { text, style, .. } => !is_blank(text) || keeps_space(style) && !text.is_empty(),
-        Item::Atomic(_) | Item::Break => true,
+        Item::Atomic(_) | Item::Break(_) => true,
         _ => false,
     }
 }

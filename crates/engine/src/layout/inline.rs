@@ -2,7 +2,7 @@
 
 use super::boxes::{BoxNode, Item};
 use super::{Child, Ctx, Edges, Fragment, FragmentKind, Inner, Out, Pending, Space, relative_offset};
-use crate::css::property::{LineHeight, TextAlign, TextTransform, VerticalAlign, WhiteSpace};
+use crate::css::property::{Clear, Float, LineHeight, TextAlign, TextTransform, VerticalAlign, WhiteSpace};
 use crate::dom::NodeId;
 use crate::style::ComputedStyle;
 use crate::text::{Metrics, Shaped};
@@ -18,8 +18,9 @@ enum Kind<'a> {
     Atomic(Option<Out<'a>>, &'a BoxNode),
     Open(NodeId),
     Close,
-    Break,
+    Break(Clear),
     OutOfFlow(&'a BoxNode),
+    Float(&'a BoxNode),
 }
 
 struct Token<'a> {
@@ -120,7 +121,7 @@ fn break_count(tokens: &[Token], width: f32, indent: f32) -> usize {
         }
         x += t.width;
         i += 1;
-        if matches!(t.kind, Kind::Break) && i < tokens.len() {
+        if matches!(t.kind, Kind::Break(_)) && i < tokens.len() {
             lines += 1;
             (start, last_break, x) = (i, i, 0.0);
         }
@@ -155,10 +156,12 @@ impl<'a> Ctx<'a> {
                         out.push(Token { kind, width, node: *node, style, break_before });
                     };
                     let is_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C');
+                    // Fonts may tighten the space after a word, as in "1.2, 1.3".
+                    let mut kerned: Option<f32> = None;
                     let mut rest = text.as_str();
                     while let Some(c) = rest.chars().next() {
                         if c == '\n' && newlines {
-                            push(Kind::Break, 0.0, false);
+                            push(Kind::Break(Clear::None), 0.0, false);
                             (after_space, opportunity) = (true, false);
                             rest = &rest[1..];
                         } else if is_space(c) {
@@ -175,7 +178,8 @@ impl<'a> Ctx<'a> {
                                     rest.find(|c: char| !is_space(c) || c == '\n' && newlines).unwrap_or(rest.len());
                                 rest = &rest[end..];
                                 if !after_space {
-                                    push(Kind::Space { shaped: space.clone(), preserved: false }, space.width, false);
+                                    let width = kerned.take().unwrap_or(space.width);
+                                    push(Kind::Space { shaped: space.clone(), preserved: false }, width, false);
                                 }
                                 after_space = true;
                             }
@@ -205,6 +209,15 @@ impl<'a> Ctx<'a> {
                                 opportunity = wrap;
                             }
                             after_space = false;
+                            if let Some(last) = rest[..end].chars().next_back().filter(|_| end < rest.len())
+                                && !last.is_alphanumeric()
+                            {
+                                let one = last.to_string();
+                                let pair = self.text.shape(&format!("{one} "), style).width;
+                                kerned = Some(pair - self.text.shape(&one, style).width);
+                            } else {
+                                kerned = None;
+                            }
                             rest = &rest[end..];
                         }
                     }
@@ -250,9 +263,22 @@ impl<'a> Ctx<'a> {
                     style: &b.style,
                     break_before: false,
                 }),
-                Item::Break => {
+                Item::Float(b) => out.push(Token {
+                    kind: Kind::Float(b),
+                    width: 0.0,
+                    node: b.node,
+                    style: &b.style,
+                    break_before: false,
+                }),
+                Item::Break(clear) => {
                     let style = ComputedStyle::initial();
-                    out.push(Token { kind: Kind::Break, width: 0.0, node: NodeId(0), style, break_before: false });
+                    out.push(Token {
+                        kind: Kind::Break(*clear),
+                        width: 0.0,
+                        node: NodeId(0),
+                        style,
+                        break_before: false,
+                    });
                     (after_space, opportunity) = (true, false);
                 }
             }
@@ -267,7 +293,12 @@ impl<'a> Ctx<'a> {
         for t in self.tokenize(b, items, f32::INFINITY, None, true) {
             let (lo, hi) = match &t.kind {
                 Kind::Atomic(_, b) => self.intrinsic(b),
-                Kind::Break => {
+                Kind::Float(b) => {
+                    let (lo, hi) = self.intrinsic(b);
+                    min = min.max(lo);
+                    (0.0, hi)
+                }
+                Kind::Break(_) => {
                     max = max.max(line - trailing);
                     min = min.max(unit);
                     (unit, line, trailing) = (0.0, 0.0, 0.0);
@@ -310,15 +341,21 @@ impl<'a> Ctx<'a> {
         ((min * 64.0).ceil() / 64.0, (max * 64.0).ceil() / 64.0)
     }
 
-    pub(super) fn inline(&self, b: &'a BoxNode, items: &'a [Item], width: f32, height: Option<f32>) -> Inner<'a> {
+    pub(super) fn inline(
+        &self,
+        b: &'a BoxNode,
+        items: &'a [Item],
+        width: f32,
+        height: Option<f32>,
+        (ox, oy): (f32, f32),
+    ) -> Inner<'a> {
         let tokens = self.tokenize(b, items, width, height, false);
         let mut r = Inner::default();
-        let mut lines = LineBuilder { ctx: self, b, width, height, open: Vec::new(), y: 0.0, out: &mut r };
         let indent = b.style.text_indent.resolve(width);
         // Balanced text breaks as if the box were just wide enough for the same
         // number of lines.
-        let mut limit = width;
-        if b.style.balance {
+        let mut balanced = f32::INFINITY;
+        if b.style.balance && self.floats.borrow().is_empty() {
             let lines = break_count(&tokens, width, indent);
             if (2..=6).contains(&lines) {
                 let (mut lo, mut hi) = (0.0, width);
@@ -326,31 +363,107 @@ impl<'a> Ctx<'a> {
                     let mid = (lo + hi) / 2.0;
                     if break_count(&tokens, mid, indent) > lines { lo = mid } else { hi = mid }
                 }
-                limit = hi;
+                balanced = hi;
             }
         }
+        let (above, below) = extent(&b.style, &self.text.metrics(&b.style));
+        let strut = above + below;
+        // Free range at a height, relative to this box.
+        let band = |y: f32| {
+            let floats = self.floats.borrow();
+            if floats.is_empty() {
+                return (0.0, width);
+            }
+            let (l, r) = floats.band(oy + y, strut, ox, ox + width);
+            (l - ox, (r - l).max(0.0))
+        };
+        let float = |f: &'a BoxNode, y: f32, r: &mut Inner<'a>| {
+            let e = Edges::new(&f.style, width);
+            let out = self.layout(f, Space { shrink: true, ..Space::new(width, height) });
+            let y = y.max(self.floats.borrow().bottom(f.style.clear) - oy);
+            let (w, h) = (out.frag.w + e.margin_h(), out.frag.h + e.margin_v());
+            let left = f.style.float == Float::Left;
+            let (fx, fy) = self.floats.borrow_mut().place(left, oy + y, w, h, ox, ox + width);
+            let (dx, dy) = relative_offset(&f.style, width, height);
+            let (x, y) = (fx - ox + e.margin[3] + dx, fy - oy + e.margin[0] + dy);
+            r.pending.extend(out.pending.iter().map(|p| Pending { x: p.x + x, y: p.y + y, ..*p }));
+            r.children.push(Child { x, y, frag: out.frag });
+        };
+        let mut lines =
+            LineBuilder { ctx: self, b, left: 0.0, width, full: width, height, open: Vec::new(), y: 0.0, out: &mut r };
+        (lines.left, lines.width) = band(0.0);
+        let mut deferred: Vec<&'a BoxNode> = Vec::new();
         let (mut start, mut last_break, mut x) = (0, 0, indent);
+        // Whether anything visible is on the current line, and floats already placed.
+        let mut filled = false;
+        let mut floats_done = 0;
         let mut i = 0;
         while i < tokens.len() {
             let t = &tokens[i];
+            if let Kind::Float(f) = t.kind {
+                i += 1;
+                if i <= floats_done {
+                    continue; // seen before the line was broken
+                }
+                floats_done = i;
+                let need = self.intrinsic(f).1.min(width);
+                if !filled || x + need <= lines.width {
+                    float(f, lines.y, lines.out);
+                    (lines.left, lines.width) = band(lines.y);
+                } else {
+                    deferred.push(f);
+                }
+                continue;
+            }
             if t.break_before && i > start {
                 last_break = i;
             }
             let hangs = matches!(t.kind, Kind::Space { .. });
-            if x + t.width > limit + 0.02 && !hangs && last_break > start {
-                lines.finish(&tokens[start..last_break], if start == 0 { indent } else { 0.0 }, false);
-                (start, i, x) = (last_break, last_break, 0.0);
-                continue;
+            let limit = lines.width.min(balanced) + 0.02;
+            let end = if x + t.width > limit && !hangs && last_break > start && filled {
+                last_break
+            } else if x + t.width > limit && !hangs && !filled && lines.width + 0.01 < width {
+                // The gap beside the floats is too narrow: go below them.
+                let next = self.floats.borrow().next_edge(oy + lines.y);
+                if let Some(n) = next {
+                    lines.y = n - oy;
+                    lines.out.height = lines.y;
+                    (lines.left, lines.width) = band(lines.y);
+                    continue;
+                }
+                0
+            } else {
+                0
+            };
+            let mut finish = None;
+            if end > 0 {
+                finish = Some((end, false));
+            } else {
+                x += t.width;
+                filled |= t.width > 0.0 && !hangs;
+                i += 1;
+                if matches!(t.kind, Kind::Break(_)) {
+                    finish = Some((i, true));
+                }
             }
-            x += t.width;
-            i += 1;
-            if matches!(t.kind, Kind::Break) {
-                lines.finish(&tokens[start..i], if start == 0 { indent } else { 0.0 }, true);
-                (start, last_break, x) = (i, i, 0.0);
+            if let Some((end, last)) = finish {
+                lines.finish(&tokens[start..end], if start == 0 { indent } else { 0.0 }, last);
+                if let Kind::Break(clear) = tokens[end - 1].kind {
+                    lines.y = lines.y.max(self.floats.borrow().bottom(clear) - oy);
+                    lines.out.height = lines.y;
+                }
+                for f in deferred.drain(..) {
+                    float(f, lines.y, lines.out);
+                }
+                (lines.left, lines.width) = band(lines.y);
+                (start, i, last_break, x, filled) = (end, end, end, 0.0, false);
             }
         }
         if start < tokens.len() {
             lines.finish(&tokens[start..], if start == 0 { indent } else { 0.0 }, true);
+        }
+        for f in deferred {
+            float(f, lines.y, lines.out);
         }
         r.through = r.height == 0.0;
         r
@@ -360,7 +473,11 @@ impl<'a> Ctx<'a> {
 struct LineBuilder<'c, 'a> {
     ctx: &'c Ctx<'a>,
     b: &'a BoxNode,
+    /// Range of the current line, narrowed by floats.
+    left: f32,
     width: f32,
+    /// Width of the whole box, for percentages.
+    full: f32,
     height: Option<f32>,
     /// Inline elements that continue from the previous line.
     open: Vec<(NodeId, &'a Arc<ComputedStyle>)>,
@@ -404,11 +521,11 @@ impl<'a> LineBuilder<'_, 'a> {
         // Spaces at either end of a line disappear.
         let solid = |t: &Token| match &t.kind {
             Kind::Space { preserved, .. } => *preserved,
-            Kind::Word(_) | Kind::Atomic(..) | Kind::Break => true,
+            Kind::Word(_) | Kind::Atomic(..) | Kind::Break(_) => true,
             _ => false,
         };
         let first = tokens.iter().position(solid);
-        let last_solid = tokens.iter().rposition(|t| solid(t) && !matches!(t.kind, Kind::Break));
+        let last_solid = tokens.iter().rposition(|t| solid(t) && !matches!(t.kind, Kind::Break(_)));
         let visible = |i: usize, t: &Token| {
             !matches!(t.kind, Kind::Space { preserved: false, .. })
                 || first.is_some_and(|f| i > f) && last_solid.is_some_and(|l| i < l)
@@ -421,7 +538,8 @@ impl<'a> LineBuilder<'_, 'a> {
         let free = (self.width - used - indent).max(0.0);
         let align = self.b.style.text_align;
         let mut stretch = 0.0;
-        let mut x = indent
+        let mut x = self.left
+            + indent
             + match align {
                 TextAlign::Center | TextAlign::BlockCenter => free / 2.0,
                 TextAlign::Right | TextAlign::End => free,
@@ -481,7 +599,7 @@ impl<'a> LineBuilder<'_, 'a> {
                 }
                 Kind::Atomic(Some(o), _) => {
                     self.flush(&mut run, &mut placed);
-                    let e = Edges::new(t.style, self.width);
+                    let e = Edges::new(t.style, self.full);
                     let h = o.frag.h + e.margin_v();
                     let parent = spans.last().map_or(block, |s| s.style);
                     let ascent = match o
@@ -511,7 +629,7 @@ impl<'a> LineBuilder<'_, 'a> {
                         Place::Baseline(top) => Place::Baseline(top + e.margin[0]),
                         p => p,
                     };
-                    let (dx, dy) = relative_offset(t.style, self.width, self.height);
+                    let (dx, dy) = relative_offset(t.style, self.full, self.height);
                     let cx = x + e.margin[3] + dx;
                     let c = Child {
                         x: cx,
@@ -526,7 +644,7 @@ impl<'a> LineBuilder<'_, 'a> {
                     self.flush(&mut run, &mut placed);
                     let parent = spans.last().map_or(block, |s| s.style);
                     let shift = shift + self.shift(t.style, parent);
-                    let e = Edges::new(t.style, self.width);
+                    let e = Edges::new(t.style, self.full);
                     let sx = x + e.margin[3];
                     spans.push(Span {
                         node: *node,
@@ -546,7 +664,7 @@ impl<'a> LineBuilder<'_, 'a> {
                 }
                 Kind::Close => {
                     self.flush(&mut run, &mut placed);
-                    let e = Edges::new(t.style, self.width);
+                    let e = Edges::new(t.style, self.full);
                     if let Some(s) = spans.pop() {
                         self.span_box(&s, x + e.border[1] + e.padding[1], true, &mut placed);
                     }
@@ -555,7 +673,7 @@ impl<'a> LineBuilder<'_, 'a> {
                 Kind::OutOfFlow(b) => {
                     self.out.pending.push(Pending { b, x, y: self.y });
                 }
-                Kind::Break | Kind::Atomic(None, _) => {}
+                Kind::Break(_) | Kind::Atomic(None, _) | Kind::Float(_) => {}
             }
         }
         self.flush(&mut run, &mut placed);
@@ -599,7 +717,7 @@ impl<'a> LineBuilder<'_, 'a> {
 
     /// Background and border of an inline element, if it has any.
     fn span_box(&self, s: &Span<'a>, end: f32, ends_here: bool, placed: &mut [Option<(Child, Place)>]) {
-        let e = Edges::new(s.style, self.width);
+        let e = Edges::new(s.style, self.full);
         let paints = s.style.background_color().alpha() > 0
             || s.style.layers.as_ref().is_some_and(|l| l.has_image())
             || e.border.iter().any(|b| *b > 0.0);

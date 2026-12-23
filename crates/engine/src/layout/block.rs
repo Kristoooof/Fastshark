@@ -1,8 +1,8 @@
 //! Block formatting: vertical stacking with collapsing margins.
 
-use super::boxes::BoxNode;
+use super::boxes::{BoxKind, BoxNode};
 use super::{Child, Ctx, Edges, Inner, Margin, Pending, Space, relative_offset};
-use crate::css::property::TextAlign;
+use crate::css::property::{Float, TextAlign};
 
 impl<'a> Ctx<'a> {
     /// `collapse_top`/`collapse_bottom`: the outer margins of the first and
@@ -13,8 +13,8 @@ impl<'a> Ctx<'a> {
         children: &'a [BoxNode],
         width: f32,
         height: Option<f32>,
-        collapse_top: bool,
-        collapse_bottom: bool,
+        (collapse_top, collapse_bottom): (bool, bool),
+        (ox, oy): (f32, f32),
     ) -> Inner<'a> {
         let mut r = Inner { through: true, ..Default::default() };
         let mut y = 0.0;
@@ -26,13 +26,68 @@ impl<'a> Ctx<'a> {
                 r.pending.push(Pending { b: c, x: 0.0, y });
                 continue;
             }
-            let out = self.layout(c, Space::new(width, height));
-            gap = gap.join(out.top);
-            let place = if at_top && collapse_top { y } else { y + gap.value() };
             let e = Edges::new(&c.style, width);
-            let free = width - out.frag.w - e.margin_h();
+            if c.style.float != Float::None {
+                let y = if at_top && collapse_top { y } else { y + gap.value() };
+                let y = y.max(self.floats.borrow().bottom(c.style.clear) - oy);
+                let out = self.layout(c, Space { shrink: true, ..Space::new(width, height) });
+                let (fx, fy) = self.floats.borrow_mut().place(
+                    c.style.float == Float::Left,
+                    oy + y,
+                    out.frag.w + e.margin_h(),
+                    out.frag.h + e.margin_v(),
+                    ox,
+                    ox + width,
+                );
+                let (dx, dy) = relative_offset(&c.style, width, height);
+                let (x, y) = (fx - ox + e.margin[3] + dx, fy - oy + e.margin[0] + dy);
+                r.pending.extend(out.pending.iter().map(|p| Pending { x: p.x + x, y: p.y + y, ..*p }));
+                r.children.push(Child { x, y, frag: out.frag });
+                r.through = false;
+                continue;
+            }
+            let mut space = Space::new(width, height);
+            // Where the box will start, as far as that is known beforehand.
+            let lead = gap.join(self.leading_margin(c, width));
+            let mut start = if at_top && collapse_top { y } else { y + lead.value() };
+            let cleared = self.floats.borrow().bottom(c.style.clear) - oy;
+            let is_cleared = cleared > start;
+            start = start.max(cleared);
+            let mut beside = None;
+            if c.is_formatting_root() && !self.floats.borrow().is_empty() {
+                // Such boxes do not flow around floats, they sit next to them.
+                let need = self.specified_width(c, width, &e).unwrap_or_else(|| self.intrinsic(c).0 - e.margin_h());
+                let floats = self.floats.borrow();
+                let (l, w) = loop {
+                    let (l, r) = floats.band(oy + start, 1.0, ox, ox + width);
+                    if r - l + 0.01 >= need + e.margin_h() || r - l + 0.01 >= width {
+                        break (l - ox, r - l);
+                    }
+                    match floats.next_edge(oy + start) {
+                        Some(n) => start = n - oy,
+                        None => break (l - ox, r - l),
+                    }
+                };
+                drop(floats);
+                if w + 0.01 < width {
+                    beside = Some((l, w));
+                    let table = matches!(c.kind, BoxKind::Table(_));
+                    if c.style.width.is_auto() && !table {
+                        space.forced_w = Some(self.clamp_width(c, w - e.margin_h(), width, &e));
+                    }
+                }
+            }
+            space.origin = (ox + e.margin[3], oy + start);
+            let out = self.layout(c, space);
+            gap = gap.join(out.top);
+            let mut place = if at_top && collapse_top { y } else { y + gap.value() };
+            if is_cleared || beside.is_some() {
+                place = place.max(start);
+            }
+            let (shift, room) = beside.unwrap_or((0.0, width));
+            let free = room - out.frag.w - e.margin_h();
             let auto = |i: usize| c.style.margin[i].is_auto();
-            let mut x = e.margin[3];
+            let mut x = shift + e.margin[3];
             if free > 0.0 {
                 x += match (auto(3), auto(1)) {
                     (true, true) => free / 2.0,
@@ -45,6 +100,11 @@ impl<'a> Ctx<'a> {
             r.pending.extend(out.pending.iter().map(|p| Pending { x: p.x + x + dx, y: p.y + place + dy, ..*p }));
             r.children.push(Child { x: x + dx, y: place + dy, frag: out.frag.clone() });
             if out.through {
+                if is_cleared {
+                    // An empty box below the floats: the clearfix idiom.
+                    (y, gap, at_top, r.through) = (place, out.bottom, false, false);
+                    continue;
+                }
                 gap = gap.join(out.bottom);
                 continue;
             }

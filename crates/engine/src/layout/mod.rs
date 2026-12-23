@@ -6,11 +6,13 @@
 mod block;
 mod boxes;
 mod flex;
+mod float;
+mod grid;
 mod inline;
 mod table;
 
 use crate::css::color::Color;
-use crate::css::property::{BorderStyle, ListStyle, Position, Size};
+use crate::css::property::{BorderStyle, Clear, Float, ListStyle, Position, Size};
 use crate::css::sheet::Viewport;
 use crate::css::values::Lp;
 use crate::dom::{Document, NodeId};
@@ -19,6 +21,7 @@ use crate::style::{ComputedStyle, StyleTree};
 use crate::svg::Vectors;
 use crate::text::{FontSet, Shaped, TextBackend};
 use boxes::{BoxKind, BoxNode};
+use float::Floats;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -175,11 +178,13 @@ struct Space {
     forced_h: Option<f32>,
     /// `width: auto` means shrink-to-fit instead of fill.
     shrink: bool,
+    /// Where the border box lies in the current formatting context.
+    origin: (f32, f32),
 }
 
 impl Space {
     fn new(width: f32, height: Option<f32>) -> Self {
-        Space { width, height, forced_w: None, forced_h: None, shrink: false }
+        Space { width, height, forced_w: None, forced_h: None, shrink: false, origin: (0.0, 0.0) }
     }
 }
 
@@ -224,6 +229,7 @@ struct Ctx<'a> {
     /// nested containers would take exponential time.
     outs: RefCell<HashMap<SpaceKey, Out<'a>>>,
     intrinsic: RefCell<HashMap<usize, (f32, f32)>>,
+    floats: RefCell<Floats>,
 }
 
 /// Horizontal and vertical edges of a box.
@@ -271,7 +277,7 @@ pub fn layout(
 ) -> Layout {
     let builder = boxes::Builder { doc, styles, resources };
     let root = builder.root();
-    let ctx = Ctx { text, outs: RefCell::default(), intrinsic: RefCell::default() };
+    let ctx = Ctx { text, outs: RefCell::default(), intrinsic: RefCell::default(), floats: RefCell::default() };
     let mut out = ctx.layout(&root, Space::new(viewport.width, Some(viewport.height)));
     let offset = out.top.value();
     let mut children = vec![Child { x: 0.0, y: offset, frag: out.frag.clone() }];
@@ -374,6 +380,12 @@ impl<'a> Ctx<'a> {
     }
 
     fn layout(&self, b: &'a BoxNode, space: Space) -> Out<'a> {
+        // Floats shape everything in their formatting context, so only boxes
+        // that are independent of them can be remembered.
+        let root = b.is_formatting_root() || space.forced_w.is_some() || space.forced_h.is_some();
+        if !root && (b.has_floats || !self.floats.borrow().is_empty()) {
+            return self.layout_uncached(b, space);
+        }
         let bits = |v: Option<f32>| v.map_or(u32::MAX, f32::to_bits);
         let key = (
             b as *const BoxNode as usize,
@@ -388,7 +400,11 @@ impl<'a> Ctx<'a> {
         if let Some(o) = self.outs.borrow().get(&key) {
             return o.clone();
         }
+        let outer = root.then(|| self.floats.take());
         let out = self.layout_uncached(b, space);
+        if let Some(f) = outer {
+            self.floats.replace(f);
+        }
         self.outs.borrow_mut().insert(key, out.clone());
         out
     }
@@ -425,18 +441,24 @@ impl<'a> Ctx<'a> {
         let ch = definite.map(|h| (self.clamp_height(s, h, space.height, &e) - e.vertical()).max(0.0));
         let min_h = (self.clamp_height(s, 0.0, space.height, &e) - e.vertical()).max(0.0);
 
+        let root = b.is_formatting_root() || space.forced_h.is_some() || space.forced_w.is_some();
+        let origin = if root { (0.0, 0.0) } else { (space.origin.0 + e.left(), space.origin.1 + e.top()) };
         let mut inner = match &b.kind {
             BoxKind::Block(children) => {
-                let root = b.is_formatting_root() || space.forced_h.is_some();
                 let top = !root && e.top() == 0.0;
                 let bottom = !root && e.border[2] + e.padding[2] == 0.0 && definite.is_none() && min_h == 0.0;
-                self.block_children(b, children, cw, ch, top, bottom)
+                self.block_children(b, children, cw, ch, (top, bottom), origin)
             }
-            BoxKind::Inline(items) => self.inline(b, items, cw, ch),
+            BoxKind::Inline(items) => self.inline(b, items, cw, ch, origin),
+            BoxKind::Grid(items) => self.grid(b, items, cw, ch, min_h),
             BoxKind::Flex(items) => self.flex(b, items, cw, ch, min_h),
             BoxKind::Table(t) => self.table(b, t, cw, ch),
             BoxKind::Image { .. } => Inner::default(),
         };
+        if root {
+            // Formatting contexts contain their floats.
+            inner.height = inner.height.max(self.floats.borrow().bottom(Clear::Both));
+        }
         let auto_h = inner.height + e.vertical();
         let h = match space.forced_h {
             Some(h) => h.max(e.vertical()),
@@ -654,13 +676,24 @@ impl<'a> Ctx<'a> {
     fn content_width(&self, b: &'a BoxNode) -> (f32, f32) {
         let s = &b.style;
         match &b.kind {
-            BoxKind::Block(children) => children
-                .iter()
-                .filter(|c| !c.style.is_out_of_flow())
-                .map(|c| self.intrinsic(c))
-                .fold((0.0f32, 0.0f32), |a, c| (a.0.max(c.0), a.1.max(c.1))),
+            BoxKind::Block(children) => {
+                let (mut min, mut max, mut floats) = (0.0f32, 0.0f32, 0.0f32);
+                for c in children.iter().filter(|c| !c.style.is_out_of_flow()) {
+                    let (lo, hi) = self.intrinsic(c);
+                    min = min.max(lo);
+                    // Floats like to sit side by side.
+                    if c.style.float == Float::None {
+                        floats = 0.0
+                    } else {
+                        floats += hi
+                    }
+                    max = max.max(hi).max(floats);
+                }
+                (min, max)
+            }
             BoxKind::Inline(items) => self.inline_intrinsic(b, items),
             BoxKind::Flex(items) => self.flex_intrinsic(b, items),
+            BoxKind::Grid(items) => self.grid_intrinsic(b, items),
             BoxKind::Table(t) => self.table_intrinsic(b, t),
             BoxKind::Image { natural, .. } => {
                 let w = match (s.height.resolve(None), natural) {

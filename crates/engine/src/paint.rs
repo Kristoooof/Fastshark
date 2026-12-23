@@ -5,7 +5,7 @@
 
 use crate::css::background::{self, Extent, Gradient, Layers, Shape};
 use crate::css::color::Color;
-use crate::css::property::{BorderStyle, ObjectFit, Position};
+use crate::css::property::{BorderStyle, Float, ObjectFit, Position};
 use crate::css::values::Lp;
 use crate::dom::NodeId;
 use crate::image::{Bitmap, ImageCache};
@@ -386,7 +386,11 @@ impl Painter<'_> {
         if f.style.clip && is_box {
             canvas.push_clip(self.rect(f, x, y));
         }
-        for Child { x: cx, y: cy, frag } in &f.children {
+        // Floats lie above the backgrounds of the blocks around them.
+        let is_float =
+            |c: &&Child| c.frag.style.float != Float::None && !matches!(c.frag.kind, FragmentKind::Text { .. });
+        let blocks = f.children.iter().filter(|c| !is_float(c));
+        for Child { x: cx, y: cy, frag } in blocks.chain(f.children.iter().filter(is_float)) {
             let raised =
                 Self::is_raised(&frag.style) && matches!(frag.kind, FragmentKind::Box | FragmentKind::Image(..));
             if !raised {

@@ -3,6 +3,7 @@
 
 use super::background;
 use super::color::{self, Color};
+use super::grid;
 use super::syntax::{Cv, parse_values, split_commas, trim, words};
 use super::values::{Calc, Lp, UnitContext, length, number};
 use crate::style::ComputedStyle;
@@ -24,8 +25,8 @@ macro_rules! keywords {
 keywords!(Display {
     None = "none",
     Contents = "contents",
-    Block = "block" | "flow-root",
-    // Grid containers stack their items until grid layout exists.
+    Block = "block",
+    FlowRoot = "flow-root",
     Grid = "grid",
     InlineGrid = "inline-grid",
     Inline = "inline" | "ruby",
@@ -61,6 +62,8 @@ keywords!(Align {
     SpaceEvenly = "space-evenly",
 });
 keywords!(ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down" });
+keywords!(Float { None = "none", Left = "left" | "inline-start", Right = "right" | "inline-end" });
+keywords!(Clear { None = "none", Left = "left" | "inline-start", Right = "right" | "inline-end", Both = "both" });
 keywords!(ListStyle { None = "none", Disc = "disc", Circle = "circle", Square = "square", Decimal = "decimal" | "decimal-leading-zero", LowerAlpha = "lower-alpha" | "lower-latin", UpperAlpha = "upper-alpha" | "upper-latin", LowerRoman = "lower-roman", UpperRoman = "upper-roman" });
 
 impl Display {
@@ -200,6 +203,26 @@ pub enum Wide {
 /// Browsers default to 13px for monospace text instead of 16px.
 pub const MONOSPACE_SCALE: f32 = 13.0 / 16.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridList {
+    Columns,
+    Rows,
+    AutoColumns,
+    AutoRows,
+}
+
+/// Properties of a grid container.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Grid {
+    pub columns: grid::Tracks,
+    pub rows: grid::Tracks,
+    pub auto_columns: grid::Tracks,
+    pub auto_rows: grid::Tracks,
+    pub areas: grid::Areas,
+    pub flow_column: bool,
+    pub dense: bool,
+}
+
 /// One longhand declaration.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Property {
@@ -270,6 +293,18 @@ pub enum Property {
         list: Arc<[(Box<str>, i32)]>,
     },
     Balance(bool),
+    Float(Float),
+    Clear(Clear),
+    GridTracks(GridList, grid::Tracks<Calc>),
+    GridAreas(grid::Areas),
+    GridFlow {
+        column: bool,
+        dense: bool,
+    },
+    /// Column start, column end, row start, row end.
+    GridLine(usize, grid::Line),
+    JustifyItems(Align),
+    JustifySelf(Align),
     Wide(&'static str, Wide),
     /// Custom property `--name: value`.
     Custom(Box<str>, Arc<str>),
@@ -316,7 +351,8 @@ const GROUPS: &[(&str, &[&str])] = &[
            "min-height", "max-width", "max-height", "aspect-ratio", "border-radius", "border-collapse",
            "border-spacing", "color", "letter-spacing", "text-align", "text-indent", "text-transform", "white-space",
            "vertical-align", "overflow-wrap", "order", "justify-content", "align-items", "align-self",
-           "align-content", "content", "mask-image", "object-fit"]),
+           "align-content", "content", "mask-image", "object-fit",
+           "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
 ];
 
 fn wide(name: &str, w: Wide, out: &mut Vec<Property>) {
@@ -784,6 +820,79 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             return Some(());
         }
         "order" => Property::Order(number(one?)? as i32),
+        "float" => Property::Float(Float::parse(k?)?),
+        "clear" => Property::Clear(Clear::parse(k?)?),
+        "grid-template-columns" => Property::GridTracks(GridList::Columns, grid::tracks(&w)?),
+        "grid-template-rows" => Property::GridTracks(GridList::Rows, grid::tracks(&w)?),
+        "grid-auto-columns" => Property::GridTracks(GridList::AutoColumns, grid::tracks(&w)?),
+        "grid-auto-rows" => Property::GridTracks(GridList::AutoRows, grid::tracks(&w)?),
+        "grid-template-areas" => Property::GridAreas(grid::areas(&w)),
+        "grid-auto-flow" => {
+            Property::GridFlow { column: w.iter().any(|c| c.is("column")), dense: w.iter().any(|c| c.is("dense")) }
+        }
+        "grid-template" | "grid" => {
+            let slash = w.iter().position(|c| **c == Cv::Slash).unwrap_or(w.len());
+            let (before, after) = (&w[..slash], w.get(slash + 1..).unwrap_or_default());
+            let flows = |w: &[&Cv]| w.iter().any(|c| c.is("auto-flow"));
+            let rest = |w: &[&Cv]| -> Option<grid::Tracks<Calc>> {
+                let v: Vec<&Cv> = w
+                    .iter()
+                    .copied()
+                    .filter(|c| !matches!(c, Cv::Str(_)) && !c.is("auto-flow") && !c.is("dense"))
+                    .collect();
+                grid::tracks(&v)
+            };
+            let rows = if flows(before) { GridList::AutoRows } else { GridList::Rows };
+            let columns = if flows(after) { GridList::AutoColumns } else { GridList::Columns };
+            out.push(Property::GridAreas(grid::areas(before)));
+            out.push(Property::GridTracks(rows, rest(before)?));
+            out.push(Property::GridTracks(columns, rest(after)?));
+            out.push(Property::GridFlow { column: flows(after), dense: w.iter().any(|c| c.is("dense")) });
+            return Some(());
+        }
+        "grid-column" | "grid-row" => {
+            let l = grid::lines(&w)?;
+            let base = if name == "grid-column" { 0 } else { 2 };
+            let start = l.first()?;
+            out.push(Property::GridLine(base, start.clone()));
+            out.push(Property::GridLine(base + 1, l.get(1).cloned().unwrap_or_else(|| grid::opposite(start))));
+            return Some(());
+        }
+        "grid-area" => {
+            // Row start / column start / row end / column end.
+            let l = grid::lines(&w)?;
+            let get = |i: usize, fallback: usize| {
+                l.get(i)
+                    .cloned()
+                    .or_else(|| l.get(fallback).map(grid::opposite))
+                    .unwrap_or_else(|| grid::opposite(&l[0]))
+            };
+            for (slot, i, fallback) in [(2, 0, 0), (0, 1, 0), (3, 2, 0), (1, 3, 1)] {
+                out.push(Property::GridLine(slot, get(i, fallback)));
+            }
+            return Some(());
+        }
+        "grid-column-start" => Property::GridLine(0, grid::line(&w)?),
+        "grid-column-end" => Property::GridLine(1, grid::line(&w)?),
+        "grid-row-start" => Property::GridLine(2, grid::line(&w)?),
+        "grid-row-end" => Property::GridLine(3, grid::line(&w)?),
+        "justify-items" => Property::JustifyItems(align(&w)?),
+        "justify-self" => Property::JustifySelf(align(&w)?),
+        "place-items" => {
+            out.push(Property::AlignItems(align(&w[..1])?));
+            out.push(Property::JustifyItems(align(&w)?));
+            return Some(());
+        }
+        "place-self" => {
+            out.push(Property::AlignSelf(align(&w[..1])?));
+            out.push(Property::JustifySelf(align(&w)?));
+            return Some(());
+        }
+        "place-content" => {
+            out.push(Property::AlignContent(align(&w[..1])?));
+            out.push(Property::JustifyContent(align(&w)?));
+            return Some(());
+        }
         "justify-content" => Property::JustifyContent(align(&w)?),
         "align-items" => Property::AlignItems(align(&w)?),
         "align-self" => Property::AlignSelf(align(&w)?),
@@ -961,6 +1070,30 @@ impl Property {
             Property::Counters { increment: false, list } => s.counter_reset = Some(list.clone()),
             Property::Counters { increment: true, list } => s.counter_increment = Some(list.clone()),
             Property::Balance(v) => s.balance = *v,
+            Property::Float(v) => s.float = *v,
+            Property::Clear(v) => s.clear = *v,
+            Property::JustifyItems(v) => s.justify_items = *v,
+            Property::JustifySelf(v) => s.justify_self = *v,
+            Property::GridLine(i, l) => {
+                let mut p = s.grid_place.as_deref().cloned().unwrap_or_default();
+                p[*i] = l.clone();
+                s.grid_place = Some(Arc::new(p));
+            }
+            Property::GridTracks(which, t) => {
+                let t = grid::compute(t, u);
+                let g = Arc::make_mut(s.grid.get_or_insert_default());
+                match which {
+                    GridList::Columns => g.columns = t,
+                    GridList::Rows => g.rows = t,
+                    GridList::AutoColumns => g.auto_columns = t,
+                    GridList::AutoRows => g.auto_rows = t,
+                }
+            }
+            Property::GridAreas(a) => Arc::make_mut(s.grid.get_or_insert_default()).areas = a.clone(),
+            Property::GridFlow { column, dense } => {
+                let g = Arc::make_mut(s.grid.get_or_insert_default());
+                (g.flow_column, g.dense) = (*column, *dense);
+            }
             Property::Wide(name, w) => s.copy_from(name, *w, parent),
             Property::Custom(..) | Property::Unresolved(..) => {}
         }

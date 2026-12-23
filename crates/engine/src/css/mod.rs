@@ -2,6 +2,7 @@
 
 pub mod background;
 pub mod color;
+pub mod grid;
 pub mod property;
 pub mod selector;
 pub mod sheet;

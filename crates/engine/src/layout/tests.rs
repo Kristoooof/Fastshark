@@ -245,6 +245,8 @@ fn deep_nesting_is_fast_and_safe() {
         "<div style='display:flex'>",
         "<div style='display:flex;flex-direction:column'>",
         "<b>",
+        "<div style='display:grid'>",
+        "<div style='float:left'>",
         "<table><td>",
     ] {
         let t = on_small_stack(open.repeat(2000) + "x");
@@ -285,6 +287,10 @@ fn damaged_pages_do_not_panic() {
         "ű",
         "\0",
         "<svg viewBox='0 0 0 0'>",
+        "float:left;",
+        "float:right;clear:both;",
+        "display:grid;grid-template-columns:repeat(auto-fit,minmax(10px,1fr)) 9px;",
+        "grid-area:3/-2/span 9/1;",
         "<input size=9e9>",
         "aspect-ratio:0/0;",
         "white-space:pre;",
@@ -326,4 +332,77 @@ fn damaged_pages_do_not_panic() {
     };
     let thread = std::thread::Builder::new().stack_size(crate::STACK_SIZE).spawn(work).expect("spawn");
     assert!(thread.join().is_ok());
+}
+
+#[test]
+fn grids() {
+    let grid = |css: &str, kids: &str| {
+        boxes(&format!("<style>i{{height:10px}}</style><div style='display:grid;{css}'>{kids}</div>"))
+    };
+    let three = "<i id=a></i><i id=b></i><i id=c></i>";
+    assert_eq!(grid("grid-template-columns:50px 1fr 2fr;gap:0 6px", three), "a:0,0,50,10 b:56,0,46,10 c:108,0,92,10");
+    assert_eq!(
+        grid("grid-template-columns:repeat(2,1fr);row-gap:5px", three),
+        "a:0,0,100,10 b:100,0,100,10 c:0,15,100,10"
+    );
+    assert_eq!(
+        grid("grid-template-columns:repeat(auto-fill,minmax(45px,1fr))", three),
+        "a:0,0,50,10 b:50,0,50,10 c:100,0,50,10"
+    );
+    assert_eq!(
+        grid("grid-template-columns:repeat(auto-fit,minmax(40px,1fr))", "<i id=a></i><i id=b></i>"),
+        "a:0,0,100,10 b:100,0,100,10"
+    );
+    assert_eq!(
+        grid(
+            "grid-template:&quot;h h&quot; &quot;n m&quot; / 40px 1fr",
+            "<i id=a style='grid-area:m'></i><i id=b style='grid-area:h'></i><i id=c style='grid-area:n'></i>"
+        ),
+        "a:40,10,160,10 b:0,0,200,10 c:0,10,40,10"
+    );
+    assert_eq!(
+        grid(
+            "grid-template-columns:repeat(4,1fr)",
+            "<i id=a style='grid-column:2/-1'></i><i id=b style='grid-column:span 2'></i>"
+        ),
+        "a:50,0,150,10 b:0,10,100,10"
+    );
+    assert_eq!(grid("place-items:center;height:50px", "<i id=a style='width:20px'></i>"), "a:90,20,20,10");
+    assert_eq!(
+        boxes("<div style='display:grid;grid-template-columns:auto 1fr'><b id=a>aaa</b><b id=b>b<br>b</b></div>"),
+        "a:0,0,30,20 b:30,0,170,20"
+    );
+}
+
+#[test]
+fn floats() {
+    // Text flows around, then below.
+    assert_eq!(
+        lines("<div style='width:80px'><b style='float:left;width:40px;height:15px'></b>aa bb cc dd</div>"),
+        "40,0:2 40,10:2 0,20:2+2"
+    );
+    assert_eq!(
+        boxes(
+            "<b id=a style='float:left;width:50px;height:10px'></b><b id=b style='float:right;width:60px;height:10px'></b><b id=c style='float:left;width:100px;height:5px'></b>"
+        ),
+        "a:0,0,50,10 b:140,0,60,10 c:0,10,100,5"
+    );
+    // Clearing, and containing floats.
+    assert_eq!(
+        boxes(
+            "<div id=o style='overflow:hidden'><b style='float:left;width:9px;height:30px'></b></div><div id=p><b style='float:left;width:9px;height:7px'></b></div><p id=q style='clear:both;height:1px'></p>"
+        ),
+        "o:0,0,200,30 p:0,30,200,0 q:0,37,200,1"
+    );
+    assert_eq!(
+        boxes(
+            "<style>#p::after{content:'';display:table;clear:both}</style><div id=p><b style='float:left;width:9px;height:7px'></b></div>"
+        ),
+        "p:0,0,200,7 p:0,7,200,0"
+    );
+    // A formatting context sits next to the float.
+    assert_eq!(
+        boxes("<b style='float:left;width:50px;height:30px'></b><div id=a style='overflow:hidden;height:5px'></div>"),
+        "a:50,0,150,5"
+    );
 }

@@ -23,7 +23,7 @@ fn is_row(d: FlexDirection) -> bool {
 }
 
 /// Offset before the first item and extra space between items.
-fn distribute(align: Align, free: f32, count: usize) -> (f32, f32) {
+pub(super) fn distribute(align: Align, free: f32, count: usize) -> (f32, f32) {
     let n = count as f32;
     match align {
         Align::End => (free, 0.0),

@@ -2,6 +2,7 @@
 
 use crate::css::background::Layers;
 use crate::css::color::Color;
+use crate::css::grid::Line;
 use crate::css::property::*;
 use crate::css::selector::Pseudo;
 use crate::css::sheet::{Stylesheet, Viewport, parse_declarations};
@@ -86,6 +87,13 @@ pub struct ComputedStyle {
     pub flex_shrink: f32,
     pub flex_basis: Size,
     pub order: i32,
+    pub float: Float,
+    pub clear: Clear,
+    pub grid: Option<Arc<Grid>>,
+    /// Column start, column end, row start, row end.
+    pub grid_place: Option<Arc<[Line; 4]>>,
+    pub justify_items: Align,
+    pub justify_self: Align,
     pub justify_content: Align,
     pub align_items: Align,
     pub align_self: Align,
@@ -159,6 +167,12 @@ impl ComputedStyle {
                 flex_shrink: 1.0,
                 flex_basis: Size::Auto,
                 order: 0,
+                float: Float::None,
+                clear: Clear::None,
+                grid: None,
+                grid_place: None,
+                justify_items: Align::Normal,
+                justify_self: Align::Auto,
                 justify_content: Align::Normal,
                 align_items: Align::Normal,
                 align_self: Align::Auto,
@@ -276,6 +290,12 @@ impl ComputedStyle {
             "flex-shrink" => copy!(flex_shrink),
             "flex-basis" => copy!(flex_basis),
             "order" => copy!(order),
+            "float" => copy!(float),
+            "clear" => copy!(clear),
+            "grid-template" => copy!(grid),
+            "grid-area" => copy!(grid_place),
+            "justify-items" => copy!(justify_items),
+            "justify-self" => copy!(justify_self),
             "justify-content" => copy!(justify_content),
             "align-items" => copy!(align_items),
             "align-self" => copy!(align_self),
@@ -561,7 +581,7 @@ impl<'a> Cascade<'a> {
             base.text_align = i.text_align;
         }
         let mut s = self.cascade(base, &m, &hints, &inline, parent);
-        if is_root || s.is_out_of_flow() {
+        if is_root || s.is_out_of_flow() || s.float != Float::None {
             s.display = s.display.blockified();
         }
         let s = Arc::new(s);
@@ -579,7 +599,7 @@ impl<'a> Cascade<'a> {
         }
         let mut s = self.cascade(parent.child(), &m, &[], &[], parent);
         s.content.as_ref()?;
-        if s.is_out_of_flow() {
+        if s.is_out_of_flow() || s.float != Float::None {
             s.display = s.display.blockified();
         }
         self.unique += 1;
@@ -802,6 +822,14 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<Property> {
                 const SIZES: [&str; 7] = ["10px", "13px", "16px", "18px", "24px", "32px", "48px"];
                 css("font-size", SIZES[(n - 1).clamp(0, 6) as usize]);
             }
+            "align" if tag == "img" || tag == "table" && !value.eq_ignore_ascii_case("center") => {
+                match value.to_ascii_lowercase().as_str() {
+                    v @ ("left" | "right") => css("float", v),
+                    v @ ("middle" | "top" | "bottom") if tag == "img" => css("vertical-align", v),
+                    _ => {}
+                }
+            }
+            "clear" if tag == "br" => css("clear", if value.eq_ignore_ascii_case("all") { "both" } else { value }),
             "align" => match value.to_ascii_lowercase().as_str() {
                 "center" | "middle" if tag == "table" => {
                     css("margin-left", "auto");

@@ -276,8 +276,7 @@ fn supports_declaration(name: &str, value: &[&Cv]) -> bool {
     if name.starts_with("--") {
         return true;
     }
-    // Pages use this to pick grid over their fallback; it is not there yet.
-    if value.iter().any(|c| c.is("grid") || c.is("subgrid")) {
+    if value.iter().any(|c| c.is("subgrid") || c.is("masonry")) {
         return false;
     }
     let text = match value {
