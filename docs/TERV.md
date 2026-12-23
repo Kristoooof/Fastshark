@@ -30,17 +30,17 @@ A mai webalkalmazásoknál a jobb oldali oszlop is nagy, ezért a megosztás ön
 6. **Nincs felesleges másolat.** Az oldal közvetlenül az ablak pufferébe rajzolódik, rétegek és GPU-folyamat nélkül.
    Ha nem történik semmi, a program alszik.
 
-### Mérés (2. lépés)
+### Mérés (3. lépés)
 
 Egy valódi, kb. 330 kB-os HTML-ű oldal helyi másolata webbetűkkel, 1280 × 800, Linux:
 
 | | 1 lap | 20 azonos lap | 20 különböző lap, egy webhely |
 | --- | ---: | ---: | ---: |
-| Fastshark, közös tárral | 33 MB | **33 MB** | **101 MB** |
-| Fastshark, megosztás nélkül | 33 MB | 208 MB | nem mértük |
+| Fastshark, közös tárral | 37 MB | **36 MB** | **104 MB** |
+| Fastshark, megosztás nélkül | 37 MB | 210 MB | nem mértük |
 | Chromium, JavaScript kikapcsolva | 357 MB | 1322 MB | nem mértük |
 
-Az 1. lépés óta egy lap 25-ről 33 MB-ra nőtt: ez a kicsomagolt webbetűk és az ikonok ára.
+Egy lap az 1. lépésben 25, a 2.-ban 33 MB volt: a növekedés a kicsomagolt webbetűk, az ikonok és a HTTP/2 ára.
 
 A Chromium száma nem teljesen igazságos: abban benne van a JavaScript-motor, a videó, a homokozó és sok minden más,
 ami itt még hiányzik. A Fastshark száma nőni fog; a cél, hogy a különbség nagy része megmaradjon.
