@@ -12,6 +12,8 @@ pub struct State {
     pub focus: Option<NodeId>,
     /// Byte position of the text cursor in the focused field.
     pub caret: usize,
+    /// What `:scope` means while a script searches.
+    pub scope: Option<NodeId>,
     /// Attributes that differ from the document; `None` means removed.
     attrs: HashMap<(NodeId, &'static str), Option<String>>,
 }
@@ -28,6 +30,19 @@ impl State {
             return v.as_deref();
         }
         doc.attr(id, name)
+    }
+
+    /// Back to what the document says.
+    pub fn unset(&mut self, id: NodeId, name: &'static str) {
+        self.attrs.remove(&(id, name));
+    }
+
+    /// The node is gone, and its number may be used again.
+    pub fn forget(&mut self, id: NodeId) {
+        self.attrs.retain(|(n, _), _| *n != id);
+        for f in [&mut self.hover, &mut self.focus] {
+            *f = f.filter(|n| *n != id);
+        }
     }
 
     pub fn set(&mut self, id: NodeId, name: &'static str, value: Option<String>) {
@@ -58,7 +73,7 @@ pub enum Control {
     Summary,
 }
 
-fn control(doc: &Document, id: NodeId) -> Option<Control> {
+pub fn control(doc: &Document, id: NodeId) -> Option<Control> {
     if doc.attr(id, "disabled").is_some() {
         return None;
     }
@@ -122,7 +137,7 @@ pub fn next_field(doc: &Document, from: Option<NodeId>, backwards: bool) -> Opti
     fields.get(i).copied()
 }
 
-fn form_of(doc: &Document, id: NodeId) -> Option<NodeId> {
+pub fn form_of(doc: &Document, id: NodeId) -> Option<NodeId> {
     match doc.attr(id, "form") {
         Some(name) => doc.descendants(Document::ROOT).find(|n| doc.attr(*n, "id") == Some(name)),
         None => doc.closest(id, "form"),

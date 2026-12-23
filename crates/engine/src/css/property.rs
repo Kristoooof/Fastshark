@@ -11,13 +11,16 @@ use crate::style::ComputedStyle;
 use std::sync::Arc;
 
 macro_rules! keywords {
-    ($(#[$m:meta])* $name:ident { $($var:ident = $($kw:literal)|+),+ $(,)? }) => {
+    ($(#[$m:meta])* $name:ident { $($var:ident = $first:literal $(| $kw:literal)*),+ $(,)? }) => {
         $(#[$m])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum $name { $($var),+ }
         impl $name {
             pub fn parse(s: &str) -> Option<Self> {
-                match s { $($($kw)|+ => Some(Self::$var),)+ _ => None }
+                match s { $($first $(| $kw)* => Some(Self::$var),)+ _ => None }
+            }
+            pub fn text(self) -> &'static str {
+                match self { $(Self::$var => $first),+ }
             }
         }
     };

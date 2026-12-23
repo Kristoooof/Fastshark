@@ -119,6 +119,13 @@ impl Transform {
     /// Matrix for a box of `w` × `h`, relative to its top left corner. `None`
     /// when nothing moves.
     pub fn matrix(&self, w: f32, h: f32) -> Option<Matrix> {
+        let m = self.own_matrix(w, h)?;
+        let (ox, oy) = (self.origin.0.resolve(w), self.origin.1.resolve(h));
+        Some(multiply(multiply([1.0, 0.0, 0.0, 1.0, ox, oy], m), [1.0, 0.0, 0.0, 1.0, -ox, -oy]))
+    }
+
+    /// The same relative to the origin of the transformation.
+    pub fn own_matrix(&self, w: f32, h: f32) -> Option<Matrix> {
         const ID: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         let mut m = ID;
         for o in [&self.translate, &self.rotate, &self.scale].into_iter().flatten().chain(&self.list) {
@@ -137,8 +144,7 @@ impl Transform {
         if m == ID || m.iter().any(|v| !v.is_finite()) {
             return None;
         }
-        let (ox, oy) = (self.origin.0.resolve(w), self.origin.1.resolve(h));
-        Some(multiply(multiply([1.0, 0.0, 0.0, 1.0, ox, oy], m), [1.0, 0.0, 0.0, 1.0, -ox, -oy]))
+        Some(m)
     }
 }
 

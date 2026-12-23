@@ -30,6 +30,8 @@ Kapcsolók:
   --scale N                képpontsűrűség (1)
   --profile MAPPA          a sütik, könyvjelzők és a gyorsítótár helye
   --isolate                méréskor a fülek nem osztoznak semmin
+  --console                kiírja, amit az oldal szkriptjei üzennek
+  --no-js                  szkriptek nélkül
   --exit-after MP          az ablak ennyi másodperc után bezárul (teszthez)
   --help, --version";
 
@@ -43,6 +45,8 @@ struct Args {
     scale: Option<f32>,
     profile: Option<PathBuf>,
     isolate: bool,
+    console: bool,
+    no_scripts: bool,
     exit_after: Option<f32>,
 }
 
@@ -71,6 +75,8 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--exit-after" => a.exit_after = Some(number(value()?)?),
             "--profile" => a.profile = Some(value()?.into()),
             "--isolate" => a.isolate = true,
+            "--console" => a.console = true,
+            "--no-js" => a.no_scripts = true,
             s if s.starts_with("--") => return Err(format!("ismeretlen kapcsoló: {s}")),
             _ => a.urls.push(arg),
         }
@@ -107,8 +113,11 @@ fn run() -> Result<(), String> {
         width: args.width.unwrap_or(1280.0),
         height: args.height.unwrap_or(800.0),
         scale: args.scale.unwrap_or(1.0),
+        console: args.console,
+        no_scripts: args.no_scripts,
     };
     if args.screenshot.is_some() || args.bench.is_some() {
+        let engine = std::sync::Arc::new(engine);
         if urls.is_empty() {
             return Err("hiányzik a megnyitandó cím".into());
         }

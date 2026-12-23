@@ -173,6 +173,9 @@ impl Vm {
             if let Kind::Proxy(..) = self.heap.kind(o) {
                 return self.proxy_get(o, key, receiver);
             }
+            if let Kind::Host(..) = self.heap.kind(o) {
+                self.receiver = receiver.clone();
+            }
             if let Some(s) = self.get_own(o, key)? {
                 return match s.value {
                     Value::Accessor(Some(g), _) => self.call(&Value::Obj(g), receiver.clone(), &[]),

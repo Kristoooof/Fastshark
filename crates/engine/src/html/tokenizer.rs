@@ -21,7 +21,7 @@ pub enum Token<'a> {
         raw: &'a str,
         decode: bool,
     },
-    Comment,
+    Comment(&'a str),
 }
 
 pub struct Tokenizer<'a> {
@@ -155,7 +155,9 @@ impl<'a> Tokenizer<'a> {
                 }
             };
             self.pos += 4 + len;
-            return Token::Comment;
+            let text = body[..len].trim_end_matches('>');
+            let text = text.strip_suffix("--").or_else(|| text.strip_suffix("--!")).unwrap_or(text);
+            return Token::Comment(if len < 3 { "" } else { text });
         }
         if let Some(body) = rest.strip_prefix("<![CDATA[") {
             let end = body.find("]]>");
@@ -173,7 +175,7 @@ impl<'a> Tokenizer<'a> {
                 || (decl.contains("html 4.01 transitional") && !decl.contains("http://"));
             return Token::Doctype { quirks };
         }
-        Token::Comment
+        Token::Comment("")
     }
 }
 
@@ -209,7 +211,7 @@ impl<'a> Iterator for Tokenizer<'a> {
                 Some(b'!') => return Some(self.markup_declaration()),
                 Some(b'?' | b'/') => {
                     self.pos = self.index_of(self.pos, ">").map_or(self.src.len(), |i| i + 1);
-                    return Some(Token::Comment);
+                    return Some(Token::Comment(""));
                 }
                 _ => {}
             }

@@ -6,7 +6,7 @@ use crate::css::sheet::{MediaQuery, Stylesheet, Viewport};
 use crate::dom::{Document, NodeId};
 use crate::image::{ImageCache, ImageData};
 use crate::layout::Scrolls;
-use crate::layout::{Layout, Resources, layout};
+use crate::layout::{Layout, Resources, image_source, layout};
 use crate::net::{Error, Kind, Net, Post, Request, Response};
 use crate::select::Text;
 use crate::state::State;
@@ -15,6 +15,7 @@ use crate::text::{FontContext, FontData, FontSet, PageFonts, WebFont, face_dista
 use crate::{STACK_SIZE, html, style};
 use encoding_rs::Encoding;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -30,6 +31,8 @@ pub struct Engine {
     pub images: Arc<ImageCache>,
     pub store: Store,
     pub net: Net,
+    /// `localStorage` of all sites.
+    pub storage: Arc<crate::script::storage::Storage>,
 }
 
 impl Engine {
@@ -40,25 +43,30 @@ impl Engine {
             images: ImageCache::new(image_budget),
             store: Store::default(),
             net: Net::default(),
+            storage: Arc::default(),
         }
     }
 }
 
-type Sheets = Vec<(Arc<Stylesheet>, MediaQuery)>;
+/// Stylesheets in order, with the condition they apply under.
+pub type Sheets = Vec<(Arc<Stylesheet>, MediaQuery)>;
 
 pub struct Page {
     pub url: Url,
     pub title: String,
-    pub doc: Document,
+    pub doc: Arc<Document>,
     /// The answer to a submitted form; asking again would submit it again.
     pub posted: bool,
     /// `<meta http-equiv=refresh>`: seconds to wait and where to go.
     pub refresh: Option<(f32, Url)>,
     /// Forms are sent in the encoding of the page.
-    encoding: &'static Encoding,
-    base: Url,
+    pub encoding: &'static Encoding,
+    pub base: Url,
     sheets: Sheets,
-    loaded: Mutex<Loaded>,
+    /// The same by the elements they come from, with [`SheetSource::key`].
+    parts: Vec<(NodeId, u64, Sheets)>,
+    /// Also in the hands of the versions that a script makes of the page.
+    loaded: Arc<Mutex<Loaded>>,
     /// Layouts in use by some tab, one per viewport size.
     layouts: Mutex<Vec<(u64, Weak<Layout>)>>,
     /// Keeps the shared store of this site alive.
@@ -67,8 +75,8 @@ pub struct Page {
 
 #[derive(Default)]
 struct Loaded {
-    images: Arc<HashMap<NodeId, Arc<ImageData>>>,
-    backgrounds: Arc<HashMap<Arc<str>, Arc<ImageData>>>,
+    images: Arc<HashMap<Arc<str>, Arc<ImageData>>>,
+    failed: HashSet<Arc<str>>,
     sprites: Arc<HashMap<Arc<str>, Arc<Document>>>,
     /// Font files by address, with the rule that asked for them.
     fonts: Vec<(FontFace, Arc<FontData>)>,
@@ -78,16 +86,15 @@ struct Loaded {
     version: u64,
 }
 
-/// A resource and where it is used.
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum Wanted {
-    Image(NodeId),
-    Background(Arc<str>),
+/// A resource, by its address as it is written in the page.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Wanted {
+    Image(Arc<str>),
     Font(String),
     Sprite(Arc<str>),
 }
 
-fn backgrounds(s: &style::ComputedStyle) -> impl Iterator<Item = &Arc<str>> {
+fn images_of(s: &style::ComputedStyle) -> impl Iterator<Item = &Arc<str>> {
     [&s.layers, &s.mask].into_iter().flatten().flat_map(|l| l.urls())
 }
 
@@ -99,8 +106,8 @@ pub struct View {
     pub state: Arc<State>,
     /// Time the layout took; slow pages do not follow every mouse move.
     pub cost: Duration,
-    /// The user's actions made images necessary that are not loaded yet.
-    pub missing: bool,
+    /// What became necessary by the actions of the user or a script.
+    pub missing: Arc<[(Wanted, Url)]>,
     version: u64,
 }
 
@@ -220,7 +227,7 @@ fn to_html(r: &Response, body: &[u8]) -> Result<(String, &'static Encoding), Err
 }
 
 /// Encoding by byte order mark, header, `<meta>`, and finally by content.
-fn decode(body: &[u8], content_type: &str) -> (String, &'static Encoding) {
+pub fn decode(body: &[u8], content_type: &str) -> (String, &'static Encoding) {
     let label = |s: &str| {
         let lower = s.to_ascii_lowercase();
         let rest = &s[lower.find("charset=")? + 8..];
@@ -260,7 +267,7 @@ fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R>
 }
 
 /// Subresource address: resolved, and never less secure than the page.
-fn resolve(base: &Url, page: &Url, href: &str) -> Option<Url> {
+pub fn resolve(base: &Url, page: &Url, href: &str) -> Option<Url> {
     let mut u = base.join(href.trim()).ok()?;
     if u.scheme() == "file" && page.scheme() != "file" {
         return None; // web pages must not look at local files
@@ -293,9 +300,47 @@ fn refresh(doc: &Document, page: &Url, base: &Url) -> Option<(f32, Url)> {
     allowed.then_some((delay.trim().parse::<f32>().ok()?.max(0.0), url))
 }
 
-enum SheetSource {
-    Inline(String),
-    Link(Url),
+/// A `<style>` or `<link>` element with its condition.
+pub enum SheetSource {
+    Inline(String, MediaQuery),
+    Link(Url, MediaQuery),
+}
+
+/// The stylesheet an element stands for. `rules` replace its own text.
+pub fn sheet_source(doc: &Document, n: NodeId, base: &Url, page: &Url, rules: Option<&String>) -> Option<SheetSource> {
+    let query = || MediaQuery::parse(doc.attr(n, "media").unwrap_or_default());
+    match doc.tag(n)? {
+        "style" => Some(SheetSource::Inline(rules.cloned().unwrap_or_else(|| doc.text_content(n)), query())),
+        "link" => {
+            let rel = doc.attr(n, "rel").unwrap_or_default().to_ascii_lowercase();
+            let has = |r: &str| rel.split_ascii_whitespace().any(|x| x == r);
+            if !has("stylesheet") || has("alternate") || doc.attr(n, "disabled").is_some() {
+                return None;
+            }
+            Some(SheetSource::Link(resolve(base, page, doc.attr(n, "href")?)?, query()))
+        }
+        _ => None,
+    }
+}
+
+impl SheetSource {
+    pub fn is_inline(&self) -> bool {
+        matches!(self, SheetSource::Inline(..))
+    }
+
+    /// Different for every other content.
+    pub fn key(&self) -> u64 {
+        let mut h = std::hash::DefaultHasher::new();
+        match self {
+            SheetSource::Inline(s, q) => (0, s.as_str(), format!("{q:?}")).hash(&mut h),
+            SheetSource::Link(u, q) => (1, u.as_str(), format!("{q:?}")).hash(&mut h),
+        }
+        h.finish()
+    }
+
+    pub fn load(&self, engine: &Engine, site: &Site, page: &Url, base: &Url) -> Sheets {
+        load_sheet(engine, site, page, base, self, 0)
+    }
 }
 
 fn build(engine: &Engine, url: Url, source: &str, encoding: &'static Encoding, site: Arc<Site>) -> Page {
@@ -305,36 +350,22 @@ fn build(engine: &Engine, url: Url, source: &str, encoding: &'static Encoding, s
         .find(|n| doc.tag(*n) == Some("base"))
         .and_then(|n| url.join(doc.attr(n, "href")?).ok())
         .unwrap_or_else(|| url.clone());
-    let mut sources = Vec::new();
-    for n in doc.descendants(Document::ROOT) {
-        let query = || MediaQuery::parse(doc.attr(n, "media").unwrap_or_default());
-        match doc.tag(n) {
-            Some("style") => sources.push((SheetSource::Inline(doc.text_content(n)), query())),
-            Some("link") => {
-                let rel = doc.attr(n, "rel").unwrap_or_default().to_ascii_lowercase();
-                let has = |r: &str| rel.split_ascii_whitespace().any(|x| x == r);
-                if has("stylesheet")
-                    && !has("alternate")
-                    && doc.attr(n, "disabled").is_none()
-                    && let Some(u) = doc.attr(n, "href").and_then(|h| resolve(&base, &url, h))
-                {
-                    sources.push((SheetSource::Link(u), query()));
-                }
-            }
-            _ => {}
-        }
-    }
-    let sheets = parallel(&sources, |(s, q)| load_sheet(engine, &site, &url, &base, s, q, 0)).concat();
+    let sources: Vec<(NodeId, SheetSource)> =
+        doc.descendants(Document::ROOT).filter_map(|n| Some((n, sheet_source(&doc, n, &base, &url, None)?))).collect();
+    let loaded = parallel(&sources, |(_, s)| s.load(engine, &site, &url, &base));
+    let sheets = loaded.concat();
+    let parts = sources.iter().zip(loaded).map(|((n, s), l)| (*n, s.key(), l)).collect();
     Page {
         posted: false,
         refresh: refresh(&doc, &url, &base).map(|(s, u)| (s.min(86_400.0), u)),
         encoding,
         title: doc.title().unwrap_or_default(),
-        doc,
+        doc: Arc::new(doc),
         url,
         base,
         sheets,
-        loaded: Mutex::default(),
+        parts,
+        loaded: Arc::default(),
         layouts: Mutex::default(),
         site,
     }
@@ -345,22 +376,15 @@ fn subresource<'a>(url: &'a Url, kind: Kind, page: &'a Url, site: &'a Site) -> R
 }
 
 /// The sheet preceded by everything it imports.
-fn load_sheet(
-    engine: &Engine,
-    site: &Site,
-    page: &Url,
-    base: &Url,
-    source: &SheetSource,
-    query: &MediaQuery,
-    depth: u32,
-) -> Sheets {
+fn load_sheet(engine: &Engine, site: &Site, page: &Url, base: &Url, source: &SheetSource, depth: u32) -> Sheets {
+    let (SheetSource::Inline(_, query) | SheetSource::Link(_, query)) = source;
     // Print styles are never needed, so do not even download them.
     if *query == MediaQuery::parse("print") {
         return Vec::new();
     }
     let (sheet, base) = match source {
-        SheetSource::Inline(css) => (Arc::new(Stylesheet::parse(css, Some(base))), base.clone()),
-        SheetSource::Link(u) => {
+        SheetSource::Inline(css, _) => (Arc::new(Stylesheet::parse(css, Some(base))), base.clone()),
+        SheetSource::Link(u, _) => {
             let fetch = || {
                 let r = engine.net.get(&subresource(u, Kind::Style, page, site))?;
                 if r.status >= 400 {
@@ -385,7 +409,7 @@ fn load_sheet(
         for (href, q) in &sheet.imports {
             if let Some(u) = resolve(&base, page, href) {
                 let q = MediaQuery::All(vec![query.clone(), q.clone()]);
-                out.extend(load_sheet(engine, site, page, &base, &SheetSource::Link(u), &q, depth + 1));
+                out.extend(load_sheet(engine, site, page, &base, &SheetSource::Link(u, q), depth + 1));
             }
         }
     }
@@ -427,28 +451,60 @@ impl Page {
         })
     }
 
-    fn styles(&self, v: Viewport, state: &State) -> style::StyleTree {
+    pub fn styles(&self, v: Viewport, state: &State) -> style::StyleTree {
         let sheets: Vec<_> = self.sheets.iter().filter(|(_, q)| q.matches(v)).map(|(s, _)| s.clone()).collect();
         style::compute(&self.doc, &sheets, v, state)
+    }
+
+    /// The same page after a script changed it. Everything that is loaded
+    /// already is used again.
+    pub fn changed(&self, doc: Arc<Document>, sheets: Sheets, url: Url, base: Url) -> Page {
+        Page {
+            url,
+            title: doc.title().unwrap_or_default(),
+            doc,
+            posted: self.posted,
+            refresh: None,
+            encoding: self.encoding,
+            base,
+            sheets,
+            parts: Vec::new(),
+            loaded: self.loaded.clone(),
+            layouts: Mutex::default(),
+            site: self.site.clone(),
+        }
+    }
+
+    pub fn parts(&self) -> Vec<(NodeId, u64, Sheets)> {
+        self.parts.clone()
+    }
+
+    pub fn image(&self, source: &str) -> Option<Arc<ImageData>> {
+        lock(&self.loaded).images.get(source).cloned()
+    }
+
+    pub fn image_failed(&self, source: &str) -> bool {
+        lock(&self.loaded).failed.contains(source)
+    }
+
+    /// Resources and a number that changes with every one that arrives.
+    fn resources(&self, state: &Arc<State>) -> (Resources<'_>, u64) {
+        let l = lock(&self.loaded);
+        let r = Resources {
+            images: l.images.clone(),
+            fonts: l.font_set.clone(),
+            vectors: Some(&self.site.vectors),
+            sprites: l.sprites.clone(),
+            state: state.clone(),
+        };
+        (r, l.version)
     }
 
     /// The layout for a viewport; tabs of the same size get the same one.
     /// A page the user has touched is private to the tab.
     pub fn view(self: &Arc<Self>, engine: &Engine, v: Viewport, state: &Arc<State>) -> View {
-        let start = Instant::now();
         let private = !state.is_default();
-        let (resources, version) = {
-            let l = lock(&self.loaded);
-            let r = Resources {
-                images: l.images.clone(),
-                backgrounds: l.backgrounds.clone(),
-                fonts: l.font_set.clone(),
-                vectors: Some(&self.site.vectors),
-                sprites: l.sprites.clone(),
-                state: state.clone(),
-            };
-            (r, l.version)
-        };
+        let version = lock(&self.loaded).version;
         let key = (v.width.to_bits() as u64) << 32 | v.height.to_bits() as u64;
         let key = key ^ version.rotate_left(48);
         let mut layouts = lock(&self.layouts);
@@ -459,38 +515,57 @@ impl Page {
                 layout: l,
                 state: state.clone(),
                 cost: Duration::ZERO,
-                missing: false,
+                missing: Arc::default(),
                 version,
             };
         }
         // On its own thread: deep markup needs more stack than the UI thread
         // may have, and a bug in here must not take the browser down.
-        let text = PageFonts { context: &engine.fonts, set: resources.fonts.as_ref() };
         let result = std::thread::scope(|s| {
             let work = || {
                 let styles = self.styles(v, state);
-                let missing = private && {
-                    let known = lock(&self.loaded);
-                    let is_new = |u: &Arc<str>| !known.requested.contains(&Wanted::Background(u.clone()));
-                    styles.iter().any(|(_, s)| backgrounds(s).any(is_new))
-                };
-                (layout(&self.doc, &styles, &resources, v, &text), missing)
+                self.arrange(engine, v, state, &styles)
             };
             let thread = std::thread::Builder::new().name("layout".into()).stack_size(STACK_SIZE).spawn_scoped(s, work);
             thread.ok().and_then(|t| t.join().ok())
         });
-        let (l, missing) = result.unwrap_or_else(|| {
-            let doc = html::parse("<p>Az oldal elrendezése közben hiba történt.");
-            (
-                layout(&doc, &style::compute(&doc, &[], v, &State::default()), &Resources::default(), v, &engine.fonts),
-                false,
-            )
-        });
-        let l = Arc::new(l);
-        if !private {
-            layouts.push((key, Arc::downgrade(&l)));
+        let view = result.unwrap_or_else(|| self.broken(engine, v, state));
+        if !private && view.version == version {
+            layouts.push((key, Arc::downgrade(&view.layout)));
         }
+        view
+    }
+
+    /// Lays the page out with styles that are known already.
+    pub fn arrange(
+        self: &Arc<Self>,
+        engine: &Engine,
+        v: Viewport,
+        state: &Arc<State>,
+        styles: &style::StyleTree,
+    ) -> View {
+        let start = Instant::now();
+        let (resources, version) = self.resources(state);
+        let text = PageFonts { context: &engine.fonts, set: resources.fonts.as_ref() };
+        let l = Arc::new(layout(&self.doc, styles, &resources, v, &text));
+        let missing = self.wanted(v, styles).into();
         View { page: self.clone(), layout: l, state: state.clone(), cost: start.elapsed(), missing, version }
+    }
+
+    /// Shown when laying out the page fails.
+    pub fn broken(self: &Arc<Self>, engine: &Engine, v: Viewport, state: &Arc<State>) -> View {
+        let doc = html::parse("<p>Az oldal elrendezése közben hiba történt.");
+        let styles = style::compute(&doc, &[], v, &State::default());
+        let l = Arc::new(layout(&doc, &styles, &Resources::default(), v, &engine.fonts));
+        let version = lock(&self.loaded).version;
+        View {
+            page: self.clone(),
+            layout: l,
+            state: state.clone(),
+            cost: Duration::ZERO,
+            missing: Arc::default(),
+            version,
+        }
     }
 
     /// Fonts the text of this page really uses, as `(address, rule)`.
@@ -533,41 +608,53 @@ impl Page {
         out
     }
 
-    /// Downloads the images and fonts that are visible at this viewport size.
-    /// Returns whether anything new arrived. `progress` runs after each one.
-    pub fn load_resources(&self, engine: &Engine, v: Viewport, state: &State, progress: impl Fn() + Sync) -> bool {
-        let styles = self.styles(v, state);
-        let mut wanted = self.wanted_fonts(v, &styles);
+    /// What the visible parts of the page need and nobody has asked for yet.
+    fn wanted(&self, v: Viewport, styles: &style::StyleTree) -> Vec<(Wanted, Url)> {
+        let mut wanted = self.wanted_fonts(v, styles);
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut image = |source: &str, seen: bool| {
+            if !seen && let Some(u) = resolve(&self.base, &self.url, source) {
+                wanted.push((Wanted::Image(source.into()), u));
+            }
+        };
+        let mut sprites = Vec::new();
         for (n, s) in styles.iter().filter(|(_, s)| s.display != Display::None) {
-            if self.doc.tag(n) == Some("img") {
-                let src = self.doc.attr(n, "src").filter(|s| !s.trim().is_empty());
-                // Without `src`, any candidate of `srcset` is better than nothing.
-                let src = src.or_else(|| self.doc.attr(n, "srcset")?.split_ascii_whitespace().next());
-                if let Some(u) = src.and_then(|s| resolve(&self.base, &self.url, s)) {
-                    wanted.push((Wanted::Image(n), u));
-                }
+            if self.doc.tag(n) == Some("img")
+                && let Some(src) = image_source(&self.doc, n)
+            {
+                image(src, !seen.insert(src));
             }
             // Parts of inline drawings that live in other files.
             if let Some(tag @ ("use" | "image")) = self.doc.tag(n)
                 && let Some(href) = self.doc.attr(n, "href").or_else(|| self.doc.attr(n, "xlink:href"))
             {
                 if tag == "image" {
-                    if let Some(u) = resolve(&self.base, &self.url, href) {
-                        wanted.push((Wanted::Background(href.into()), u));
-                    }
+                    image(href, !seen.insert(href));
                 } else if let Some((file, _)) = crate::svg::split_reference(href)
                     && !file.is_empty()
                     && let Some(u) = resolve(&self.base, &self.url, file)
                 {
-                    wanted.push((Wanted::Sprite(file.into()), u));
+                    sprites.push((Wanted::Sprite(file.into()), u));
                 }
             }
-            for u in backgrounds(s) {
-                if let Some(full) = resolve(&self.base, &self.url, u) {
-                    wanted.push((Wanted::Background(u.clone()), full));
-                }
+            for u in images_of(s) {
+                image(u, !seen.insert(u));
             }
         }
+        wanted.extend(sprites);
+        let loaded = lock(&self.loaded);
+        wanted.retain(|(w, _)| !loaded.requested.contains(w));
+        wanted
+    }
+
+    /// Downloads the images and fonts that are visible at this viewport size.
+    /// Returns whether anything new arrived. `progress` runs after each one.
+    pub fn load_resources(&self, engine: &Engine, v: Viewport, state: &State, progress: impl Fn() + Sync) -> bool {
+        let styles = self.styles(v, state);
+        self.load(engine, self.wanted(v, &styles), progress)
+    }
+
+    pub fn load(&self, engine: &Engine, mut wanted: Vec<(Wanted, Url)>, progress: impl Fn() + Sync) -> bool {
         {
             let mut loaded = lock(&self.loaded);
             wanted.retain(|(w, _)| loaded.requested.insert(w.clone()));
@@ -601,14 +688,13 @@ impl Page {
                 });
                 l.font_set = Some(FontSet::new(fonts.collect()));
                 l.version += 1;
-            } else {
+            } else if let Wanted::Image(source) = what {
                 let build = |body, ()| ImageData::new(body).ok_or_else(|| "ismeretlen képformátum".to_string().into());
-                let Ok(i) = self.site.images.get(url.as_str(), counters, fetch(Kind::Image), build) else { return };
+                let image = self.site.images.get(url.as_str(), counters, fetch(Kind::Image), build);
                 let mut l = lock(&self.loaded);
-                match what {
-                    Wanted::Image(n) => drop(Arc::make_mut(&mut l.images).insert(*n, i)),
-                    Wanted::Background(u) => drop(Arc::make_mut(&mut l.backgrounds).insert(u.clone(), i)),
-                    Wanted::Font(_) | Wanted::Sprite(_) => {}
+                match image {
+                    Ok(i) => drop(Arc::make_mut(&mut l.images).insert(source.clone(), i)),
+                    Err(_) => drop(l.failed.insert(source.clone())),
                 }
                 l.version += 1;
             }

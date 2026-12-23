@@ -13,6 +13,7 @@ use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// How a built-in function was called. Arguments stay on the stack.
@@ -150,6 +151,10 @@ pub struct Vm {
     pub terminated: bool,
     /// Data of the embedding program.
     pub host: Option<Box<dyn Any>>,
+    /// Tells what the embedding program holds on to, before collecting.
+    pub trace_host: Option<fn(&Vm, &mut Marker)>,
+    /// Runs after collecting, with objects gone that nobody used.
+    pub collected: Option<fn(&mut Vm)>,
     pub random: u64,
     /// The built-in `next` of arrays, which loops need not really call.
     pub array_next: Option<Obj>,
@@ -160,6 +165,11 @@ pub struct Vm {
     pub time_zone: fn(i64) -> i32,
     /// The language of the user, such as `hu-HU`.
     pub language: String,
+    /// Whose property is being read, for objects of the embedding program
+    /// that others inherit from.
+    pub receiver: Value,
+    /// Set from outside to stop whatever is running.
+    pub interrupt: Option<Arc<AtomicBool>>,
 }
 
 impl Vm {
@@ -198,12 +208,16 @@ impl Vm {
             ticks: 0,
             terminated: false,
             host: None,
+            trace_host: None,
+            collected: None,
             random: seed | 1,
             array_next: None,
             regexes: Default::default(),
             joining: Vec::new(),
             time_zone: |_| 0,
             language: "en-US".into(),
+            receiver: Value::Undefined,
+            interrupt: None,
         };
         crate::builtins::install(&mut vm);
         vm
@@ -445,6 +459,13 @@ impl Vm {
         r
     }
 
+    /// Time spent waiting for the user or the network does not count.
+    pub fn restart_clock(&mut self) {
+        if self.deadline.is_some() {
+            self.deadline = Some(Instant::now() + self.limits.time);
+        }
+    }
+
     /// Keeps a value alive until `release`.
     pub fn hold(&mut self, v: Value) -> usize {
         match self.held.iter().position(Option::is_none) {
@@ -505,7 +526,13 @@ impl Vm {
                 _ => {}
             }
         }
+        if let Some(f) = self.trace_host {
+            f(self, &mut m);
+        }
         self.heap.collect(m);
+        if let Some(f) = self.collected {
+            f(self);
+        }
     }
 
     // ---- Calling ----
@@ -894,7 +921,10 @@ impl Vm {
             self.collect(&[]);
         }
         self.ticks += 1;
-        if self.ticks & 0xFFF == 0 && self.deadline.is_some_and(|d| Instant::now() > d) {
+        if self.ticks & 0xFFF == 0
+            && (self.deadline.is_some_and(|d| Instant::now() > d)
+                || self.interrupt.as_ref().is_some_and(|i| i.load(Ordering::Relaxed)))
+        {
             self.terminated = true;
         }
         if self.terminated { Err(self.range_error("Script ran for too long")) } else { Ok(()) }

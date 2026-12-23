@@ -252,6 +252,11 @@ fn selector_support(args: &str) -> String {
     out
 }
 
+/// The condition of an `@supports` rule.
+pub fn supports_text(condition: &str) -> bool {
+    supports(&parse_values(condition))
+}
+
 fn supports(v: &[Cv]) -> bool {
     let w = words(v);
     let mut result: Option<bool> = None;

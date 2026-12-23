@@ -188,7 +188,7 @@ impl Builder<'_> {
             b
         };
         Some(match self.doc.tag(id)? {
-            "img" => match self.resources.images.get(&id) {
+            "img" => match super::image_source(self.doc, id).and_then(|s| self.resources.images.get(s)) {
                 Some(i) => {
                     let natural = (i.width as f32, i.height as f32);
                     BoxNode::new(id, style, BoxKind::Image { data: Some(i.clone()), natural })

@@ -55,6 +55,8 @@ enum Simple {
     Is(Vec<Selector>),
     Has(Vec<(Combinator, Selector)>),
     Root,
+    /// The element a script searches in, or else the root.
+    Scope,
     Empty,
     Link,
     Checked,
@@ -356,7 +358,7 @@ impl<'a> Parser<'a> {
             "focus" | "focus-visible" => Simple::Focus,
             "focus-within" => Simple::FocusWithin,
             "root" | "host" => Simple::Root,
-            "scope" => Simple::Root,
+            "scope" => Simple::Scope,
             "empty" => Simple::Empty,
             "link" | "any-link" | "-webkit-any-link" => Simple::Link,
             "checked" => Simple::Checked,
@@ -546,7 +548,11 @@ impl Simple {
                     .any(|n| s.matches(doc, n, state)),
             }),
             Simple::Root => doc.parent(node) == Some(Document::ROOT),
-            Simple::Empty => doc.children(node).all(|c| doc.text(c).is_some_and(str::is_empty)),
+            Simple::Scope => match state.scope {
+                Some(s) => s == node,
+                None => doc.parent(node) == Some(Document::ROOT),
+            },
+            Simple::Empty => doc.children(node).all(|c| doc.comment(c).is_some() || doc.text(c) == Some("")),
             Simple::Link => matches!(doc.tag(node), Some("a" | "area")) && doc.attr(node, "href").is_some(),
             Simple::Checked => {
                 state.attr(doc, node, "checked").is_some() || state.attr(doc, node, "selected").is_some()

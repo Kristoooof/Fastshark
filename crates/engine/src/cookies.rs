@@ -199,6 +199,27 @@ impl Jar {
 
     /// Value of the `Cookie` header, if there is anything to send.
     pub fn header(&self, url: &Url, from: Origin) -> Option<String> {
+        self.list(url, from, false)
+    }
+
+    /// What `document.cookie` shows.
+    pub fn for_scripts(&self, url: &Url, partition: &str) -> String {
+        let from = Origin { partition, cross_site: false, safe_navigation: false };
+        self.list(url, from, true).unwrap_or_default()
+    }
+
+    /// Cookies that a script sets, which may not touch those hidden from it.
+    pub fn set_by_script(&self, text: &str, url: &Url, partition: &str) {
+        let Some(c) = parse(text, url, partition).filter(|c| !c.http_only) else { return };
+        let hidden = |o: &Cookie| {
+            o.http_only && o.partition == c.partition && o.name == c.name && o.domain == c.domain && o.path == c.path
+        };
+        if !self.lock().iter().any(hidden) {
+            self.set(text, url, partition);
+        }
+    }
+
+    fn list(&self, url: &Url, from: Origin, for_script: bool) -> Option<String> {
         let host = url.host_str()?.to_ascii_lowercase();
         let (now, trustworthy) = (time::now(), is_trustworthy(url));
         let all = self.lock();
@@ -206,6 +227,7 @@ impl Jar {
             .iter()
             .filter(|c| {
                 c.partition == from.partition
+                    && !(for_script && c.http_only)
                     && (c.domain == host || !c.host_only && domain_matches(&host, &c.domain))
                     && path_matches(url.path(), &c.path)
                     && (trustworthy || !c.secure)

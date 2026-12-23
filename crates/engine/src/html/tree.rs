@@ -30,6 +30,8 @@ struct Builder {
     head: Option<NodeId>,
     body: Option<NodeId>,
     in_head: bool,
+    /// Where `innerHTML` goes; there only its content is parsed.
+    fragment: Option<(NodeId, String)>,
 }
 
 pub fn parse(src: &str) -> Document {
@@ -41,46 +43,116 @@ pub fn parse(src: &str) -> Document {
         head: None,
         body: None,
         in_head: false,
+        fragment: None,
     };
-    b.dom.doc.quirks = true;
-    let mut tokens = Tokenizer::new(src);
-    let mut text = String::new();
-    while let Some(token) = tokens.next() {
-        match token {
-            Token::Comment => {}
-            Token::Doctype { quirks } => {
-                if b.html.is_none() {
-                    b.dom.doc.quirks = quirks;
-                }
-            }
-            Token::Text { raw, decode } => {
-                text.clear();
-                if decode {
-                    decode_into(raw, false, &mut text);
-                } else {
-                    text.push_str(raw);
-                }
-                if text.contains(['\r', '\0']) {
-                    text = text.replace("\r\n", "\n").replace('\r', "\n").replace('\0', "");
-                }
-                b.text(&text);
-            }
-            Token::Start { name, attrs, self_closing } => {
-                b.start(&name, attrs, self_closing);
-                if b.in_foreign_content() && name != "title" {
-                    continue;
-                }
-                match name.as_str() {
-                    "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" => tokens.raw_text(&name, false),
-                    "title" | "textarea" if !self_closing => tokens.raw_text(&name, true),
-                    _ => {}
-                }
-            }
-            Token::End { name } => b.end(&name),
-        }
-    }
+    b.dom.edit().quirks = true;
+    b.read(src);
     b.ensure_body();
     b.dom.finish()
+}
+
+/// The content of an element with the tag `context`, as children of the
+/// returned node.
+pub fn parse_fragment(context: &str, src: &str) -> (Document, NodeId) {
+    // Pieces of tables are often built without the table around them.
+    let first = src.trim_start().get(1..).unwrap_or_default();
+    let first: String = first.chars().take_while(char::is_ascii_alphabetic).collect::<String>().to_ascii_lowercase();
+    let context = match context {
+        "table" | "tbody" | "thead" | "tfoot" | "tr" | "colgroup" | "select" | "svg" | "math" => context,
+        _ => match first.as_str() {
+            "tr" => "tbody",
+            "td" | "th" => "tr",
+            "col" => "colgroup",
+            "tbody" | "thead" | "tfoot" | "caption" | "colgroup" => "table",
+            _ => "template",
+        },
+    };
+    let mut dom = DomBuilder::new();
+    let html = dom.create_element("html", &[]);
+    let root = dom.create_element(context, &[]);
+    dom.insert(Document::ROOT, html, None);
+    dom.insert(html, root, None);
+    let mut b = Builder {
+        dom,
+        stack: Vec::new(),
+        formatting: Vec::new(),
+        html: Some(html),
+        head: Some(html),
+        body: Some(root),
+        in_head: false,
+        fragment: Some((root, context.to_string())),
+    };
+    b.keep_fragment();
+    b.read(src);
+    (b.dom.finish(), root)
+}
+
+impl Builder {
+    fn read(&mut self, src: &str) {
+        let b = self;
+        let mut tokens = Tokenizer::new(src);
+        let mut text = String::new();
+        while let Some(token) = tokens.next() {
+            match token {
+                Token::Comment(text) => b.comment(text),
+                Token::Doctype { quirks } => {
+                    if b.html.is_none() {
+                        b.dom.edit().quirks = quirks;
+                    }
+                }
+                Token::Text { raw, decode } => {
+                    text.clear();
+                    if decode {
+                        decode_into(raw, false, &mut text);
+                    } else {
+                        text.push_str(raw);
+                    }
+                    if text.contains(['\r', '\0']) {
+                        text = text.replace("\r\n", "\n").replace('\r', "\n").replace('\0', "");
+                    }
+                    b.text(&text);
+                }
+                Token::Start { name, attrs, self_closing } => {
+                    b.start(&name, attrs, self_closing);
+                    if b.in_foreign_content() && name != "title" {
+                        continue;
+                    }
+                    match name.as_str() {
+                        "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" => {
+                            tokens.raw_text(&name, false)
+                        }
+                        "title" | "textarea" if !self_closing => tokens.raw_text(&name, true),
+                        _ => {}
+                    }
+                }
+                Token::End { name } => b.end(&name),
+            }
+            b.keep_fragment();
+        }
+    }
+
+    /// End tags must not leave the place the fragment is for.
+    fn keep_fragment(&mut self) {
+        let (Some((root, tag)), Some(html)) = (&self.fragment, self.html) else { return };
+        if self.stack.get(1).is_none_or(|o| o.id != *root) {
+            self.stack = vec![Open { id: html, tag: "html".into() }, Open { id: *root, tag: tag.clone() }];
+        }
+    }
+
+    fn comment(&mut self, text: &str) {
+        if self.html.is_none() {
+            return;
+        }
+        let (parent, before) = self.insertion_point(false);
+        let id = self.dom.create_comment(text);
+        self.dom.insert(parent, id, before);
+    }
+
+    /// Inside of `<template>` everything may appear anywhere.
+    fn in_template(&self) -> bool {
+        let last = self.stack.iter().rev().find(|o| o.tag == "table" || o.tag == "template");
+        last.is_some_and(|o| o.tag == "template")
+    }
 }
 
 fn is_heading(t: &str) -> bool {
@@ -426,7 +498,7 @@ impl Builder {
             "frameset" => return,
             _ => {}
         }
-        if self.body.is_none() {
+        if self.body.is_none() && !self.in_template() {
             if is_metadata(tag) {
                 if !self.in_head {
                     self.enter_head();
@@ -524,6 +596,25 @@ impl Builder {
     fn table_start(&mut self, tag: &str, attrs: &[(String, String)]) -> bool {
         if !matches!(tag, "caption" | "colgroup" | "col" | "tbody" | "thead" | "tfoot" | "tr" | "td" | "th") {
             return false;
+        }
+        if self.in_template() || self.fragment.is_some() {
+            // Without the table around, missing parts are not added.
+            self.close_cell();
+            let last: &[&str] = match tag {
+                "tr" => &["tbody", "thead", "tfoot", "table", "template"],
+                "td" | "th" => &["tr", "template"],
+                "col" => &["colgroup", "table", "template"],
+                _ => &["table", "template"],
+            };
+            let found = self.stack.iter().rposition(|o| last.contains(&o.tag.as_str()));
+            if let Some(i) = found.filter(|i| self.stack[*i].tag != "table" || tag != "tr") {
+                self.stack.truncate(i + 1);
+                self.insert_element(tag, attrs, tag != "col", false);
+                if matches!(tag, "td" | "th" | "caption") {
+                    self.formatting.push(None);
+                }
+                return true;
+            }
         }
         if !self.stack.iter().any(|o| o.tag == "table") {
             return true; // stray table markup is ignored

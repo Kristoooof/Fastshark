@@ -3,6 +3,7 @@
 
 use fastshark_engine::css::color::Color;
 use fastshark_engine::paint::{Canvas, Rect};
+use fastshark_engine::session::TextField;
 use fastshark_engine::style::ComputedStyle;
 use fastshark_engine::text::{FontContext, TextBackend};
 use std::sync::Arc;
@@ -63,65 +64,6 @@ pub const DARK: Theme = Theme {
     accent: Color(0xFF3F_B8DE),
     line: Color(0xFF33_4149),
 };
-
-/// Text being edited in the address bar or in a form.
-#[derive(Default)]
-pub struct TextField {
-    pub text: String,
-    pub cursor: usize,
-    pub focused: bool,
-    pub all_selected: bool,
-    pub multiline: bool,
-}
-
-impl TextField {
-    pub fn focus(&mut self) {
-        self.focused = true;
-        self.all_selected = !self.text.is_empty();
-        self.cursor = self.text.len();
-    }
-
-    pub fn set(&mut self, text: &str) {
-        *self = TextField { text: text.to_string(), cursor: text.len(), ..Default::default() };
-    }
-
-    pub fn insert(&mut self, s: &str) {
-        if std::mem::take(&mut self.all_selected) {
-            self.text.clear();
-            self.cursor = 0;
-        }
-        let s: String = s.chars().filter(|c| !c.is_control() || *c == '\n' && self.multiline).collect();
-        self.text.insert_str(self.cursor, &s);
-        self.cursor += s.len();
-    }
-
-    pub fn step(&mut self, forward: bool) {
-        if std::mem::take(&mut self.all_selected) {
-            self.cursor = if forward { self.text.len() } else { 0 };
-            return;
-        }
-        self.cursor = self.neighbour(forward);
-    }
-
-    fn neighbour(&self, forward: bool) -> usize {
-        if forward {
-            self.cursor + self.text[self.cursor..].chars().next().map_or(0, char::len_utf8)
-        } else {
-            self.cursor - self.text[..self.cursor].chars().next_back().map_or(0, char::len_utf8)
-        }
-    }
-
-    pub fn delete(&mut self, forward: bool) {
-        if std::mem::take(&mut self.all_selected) {
-            self.text.clear();
-            self.cursor = 0;
-            return;
-        }
-        let other = self.neighbour(forward);
-        self.text.replace_range(self.cursor.min(other)..self.cursor.max(other), "");
-        self.cursor = self.cursor.min(other);
-    }
-}
 
 /// What the controls show right now.
 pub struct State<'a> {

@@ -1,6 +1,6 @@
 {
   "most": 4,
-  "dolog": "JavaScript: az oldalakhoz kötés (DOM, események)",
+  "dolog": "JavaScript: a szkriptek elérik az oldalt, jön az ablak bekötése",
   "lepesek": [
     {
       "nev": "Alap",
@@ -20,7 +20,7 @@
     {
       "nev": "JavaScript",
       "suly": 25,
-      "kesz": 50
+      "kesz": 70
     },
     {
       "nev": "Elszigetelés és stabilitás",

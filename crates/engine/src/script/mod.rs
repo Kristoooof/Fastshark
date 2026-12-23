@@ -1,0 +1,1417 @@
+//! Pages with scripts. Each one has a thread that owns its JavaScript, its
+//! copy of the document and the event loop. The window sends what the user
+//! does and gets back finished layouts, so a slow script never blocks it.
+
+mod host;
+mod load;
+mod nodes;
+pub mod storage;
+mod style;
+#[cfg(test)]
+mod tests;
+
+use crate::css::selector::Selector;
+use crate::css::sheet::{MediaQuery, Stylesheet, Viewport};
+use crate::dom::{Document, DomBuilder, NodeId};
+use crate::layout::{Area, Scrolls, image_source};
+use crate::net::Fetched;
+use crate::page::{Engine, Navigation, Page, Sheets, View, Wanted, resolve};
+use crate::session::{Effect, Key, Modifiers, Session};
+use crate::state::{self, Control};
+use crate::style::StyleTree;
+use crate::{STACK_SIZE, time};
+use fastshark_js::heap::{HashMap as FastMap, Marker};
+use fastshark_js::object::Res;
+use fastshark_js::value::{Obj, Value};
+use fastshark_js::vm::Vm;
+use nodes::{text_value, wrap};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use url::Url;
+
+/// What happens in the window.
+#[derive(Clone, Debug)]
+pub enum Input {
+    Viewport(Viewport, f32),
+    /// Only visible tabs are laid out, and hidden ones have slow timers.
+    Visible(bool),
+    Scroll(f32, Scrolls),
+    Mouse(Mouse),
+    Key(Key),
+    KeyUp(Key),
+    Paste(String),
+    /// A field was edited by a command of the browser, such as cutting.
+    Cut,
+    SelectAll,
+    /// The user went to another entry of the history that belongs to this page.
+    Went {
+        url: Url,
+        state: u64,
+    },
+    HistoryLength(usize),
+    /// Images or fonts arrived.
+    Resources,
+    /// Everything the page needed at first is there.
+    Settled,
+    /// Another tab of the site changed the storage.
+    Stored {
+        key: Option<String>,
+        old: Option<String>,
+        new: Option<String>,
+        url: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseKind {
+    Move,
+    Leave,
+    Down,
+    Up,
+    Wheel(i32, i32),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Mouse {
+    pub kind: MouseKind,
+    pub x: f32,
+    pub y: f32,
+    /// 0 is left, 1 middle, 2 right.
+    pub button: u8,
+    pub buttons: u8,
+    pub clicks: u32,
+    pub modifiers: Modifiers,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialogKind {
+    Alert,
+    Confirm,
+    Prompt,
+}
+
+/// What the page wants from the window.
+pub enum Output {
+    View(View),
+    Scroll(f32),
+    ScrollBox(NodeId, (f32, f32)),
+    Navigate {
+        to: Navigation,
+        replace: bool,
+        new_tab: bool,
+    },
+    Reload,
+    /// Another address for the same page.
+    Entry {
+        url: Url,
+        state: u64,
+        replace: bool,
+    },
+    Go(isize),
+    /// The page did not use this key; it may scroll.
+    Unused(Key),
+    Copy(String),
+    Message(String),
+    Close,
+    /// The answer goes to the sender; `None` is "cancel".
+    Dialog {
+        kind: DialogKind,
+        text: String,
+        value: String,
+        answer: Sender<Option<String>>,
+    },
+    Log {
+        level: String,
+        text: String,
+    },
+    /// The load event has fired.
+    Loaded,
+}
+
+type Sink = Arc<dyn Fn(Output) + Send + Sync>;
+
+/// The window's end of a page with scripts. Dropping it ends them.
+pub struct Script {
+    inbox: Sender<Msg>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Script {
+    pub fn send(&self, i: Input) {
+        let _ = self.inbox.send(Msg::Input(i));
+    }
+}
+
+impl Drop for Script {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.inbox.send(Msg::Stop);
+    }
+}
+
+pub struct Setup {
+    pub viewport: Viewport,
+    pub scale: f32,
+    pub visible: bool,
+    /// The address with its fragment.
+    pub url: Url,
+    pub referrer: Option<Url>,
+    pub history: usize,
+    /// `sessionStorage` of the tab.
+    pub storage: storage::Shared,
+}
+
+/// Whether the page has anything to run.
+pub fn is_needed(page: &Page) -> bool {
+    let doc = &page.doc;
+    doc.descendants(Document::ROOT)
+        .any(|n| doc.tag(n) == Some("script") || doc.attrs(n).any(|(k, _)| k.starts_with("on") && k.len() > 3))
+}
+
+pub fn start(engine: Arc<Engine>, page: Arc<Page>, setup: Setup, sink: Sink) -> Option<Script> {
+    let (inbox, messages) = channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, flag) = (inbox.clone(), stop.clone());
+    let work = move || {
+        let failed = sink.clone();
+        let run = std::panic::AssertUnwindSafe(|| run(engine, page, setup, sink, tx, &messages, flag));
+        if std::panic::catch_unwind(run).is_err() {
+            failed(Output::Log { level: "error".into(), text: "Belső hiba: az oldal szkriptjei leálltak.".into() });
+        }
+    };
+    let builder = std::thread::Builder::new().name("script".into()).stack_size(2 * STACK_SIZE);
+    builder.spawn(work).ok()?;
+    Some(Script { inbox, stop })
+}
+
+/// Everything that reaches the thread of a page.
+pub(crate) enum Msg {
+    Input(Input),
+    Stop,
+    Script { ticket: u64, result: load::Loaded },
+    Module { url: String, result: load::Loaded },
+    Sheet { node: NodeId, key: u64, sheets: Option<Sheets> },
+    Fetched { id: u64, result: Result<Fetched, String> },
+    Images,
+}
+
+/// A stylesheet with the element it comes from.
+struct Part {
+    node: NodeId,
+    key: u64,
+    sheets: Sheets,
+}
+
+struct Timer {
+    f: usize,
+    args: Vec<usize>,
+    repeat: Option<Duration>,
+    depth: u32,
+}
+
+/// One page as its scripts see it.
+pub(crate) struct World {
+    engine: Arc<Engine>,
+    /// As it was laid out last.
+    page: Arc<Page>,
+    sink: Sink,
+    inbox: Sender<Msg>,
+
+    dom: DomBuilder,
+    session: Session,
+    documents: HashSet<NodeId>,
+    /// Contents of `<template>` elements.
+    contents: HashMap<NodeId, NodeId>,
+    wrappers: FastMap<u32, Obj>,
+    protos: HashMap<Box<str>, Obj>,
+    lists: [Option<Obj>; 2],
+    style_proto: Option<Obj>,
+    /// Custom elements with their prototype and the attributes they watch.
+    customs: HashMap<String, (Obj, Vec<String>)>,
+    dollar: Obj,
+    ids: HashMap<String, NodeId>,
+    selectors: HashMap<String, Arc<Vec<Selector>>>,
+    observing: bool,
+    /// Events somebody ever asked for; nothing else needs to be sent.
+    listened: HashSet<String>,
+    /// Names after `on` that appear as attributes.
+    inline: HashSet<String>,
+
+    /// The page looks different now.
+    changed: bool,
+    sheets_changed: bool,
+    parts: Vec<Part>,
+    /// Rules that scripts put into `<style>` elements.
+    rules: HashMap<NodeId, String>,
+    adopted: String,
+    styles: Option<Arc<StyleTree>>,
+    view: Option<View>,
+    boxes: Option<HashMap<NodeId, Area>>,
+    /// Number of layouts so far, and the one that watchers have seen.
+    laid: u64,
+    watched: u64,
+    /// The window has this layout already.
+    shown: bool,
+
+    viewport: Viewport,
+    scale: f32,
+    visible: bool,
+    scroll: f32,
+    scrolls: Scrolls,
+    url: Url,
+    referrer: Option<Url>,
+    history: usize,
+    ready: load::Ready,
+    loader: load::Loader,
+
+    timers: HashMap<u64, Timer>,
+    due: BinaryHeap<Reverse<(Instant, u64)>>,
+    next_id: u64,
+    depth: u32,
+    tasks: VecDeque<usize>,
+    wants_frame: bool,
+    next_frame: Instant,
+    started: Instant,
+    requests: HashMap<u64, usize>,
+    /// Pictures whose `load` event was sent, with their address.
+    images: HashMap<NodeId, Arc<str>>,
+    loading_images: usize,
+    /// Pictures outside of the page, which scripts load ahead.
+    loose_images: Vec<NodeId>,
+
+    pressed: Option<NodeId>,
+    over: Option<NodeId>,
+    objects: HashMap<String, (String, Vec<u8>)>,
+    storage: storage::Shared,
+}
+
+fn world(vm: &mut Vm) -> &mut World {
+    vm.host.as_mut().and_then(|h| h.downcast_mut()).unwrap_or_else(|| unreachable!("the page is set up first"))
+}
+
+fn world_ref(vm: &Vm) -> Option<&World> {
+    vm.host.as_ref()?.downcast_ref()
+}
+
+/// Calls a function of the prelude.
+fn hook(vm: &mut Vm, name: &str, args: &[Value]) -> Res {
+    let dollar = world(vm).dollar;
+    let key = vm.heap.key(name);
+    let f = vm.get(dollar, key)?;
+    vm.call(&f, Value::Undefined, args)
+}
+
+/// The prelude is ours and the same for all pages, whatever their site is.
+fn prelude() -> Option<&'static Arc<fastshark_js::code::Code>> {
+    static CODE: OnceLock<Option<Arc<fastshark_js::code::Code>>> = OnceLock::new();
+    CODE.get_or_init(|| {
+        let source = fastshark_js::code::Source::new("fastshark", include_str!("prelude.js"));
+        let ast = fastshark_js::parser::parse(&source.text, false);
+        match ast.and_then(|p| fastshark_js::compiler::compile(&p, source.clone())) {
+            Ok(c) => Some(c),
+            Err(e) => unreachable!("prelude, line {}: {}", source.place(e.pos).0, e.message),
+        }
+    })
+    .as_ref()
+}
+
+fn run(
+    engine: Arc<Engine>,
+    page: Arc<Page>,
+    setup: Setup,
+    sink: Sink,
+    inbox: Sender<Msg>,
+    messages: &Receiver<Msg>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut vm = Vm::new();
+    vm.time_zone = time::zone_offset;
+    vm.language = engine.net.language.as_deref().and_then(|l| l.split([',', ';']).next()).unwrap_or("en-US").into();
+    vm.interrupt = Some(stop);
+    let dollar = vm.plain_object();
+    let w = World {
+        dom: DomBuilder::from(page.doc.clone()),
+        parts: page.parts().into_iter().map(|(node, key, sheets)| Part { node, key, sheets }).collect(),
+        page,
+        engine,
+        sink,
+        inbox,
+        session: Session::default(),
+        documents: HashSet::new(),
+        contents: HashMap::new(),
+        wrappers: FastMap::default(),
+        protos: HashMap::new(),
+        lists: [None; 2],
+        style_proto: None,
+        customs: HashMap::new(),
+        dollar,
+        ids: HashMap::new(),
+        selectors: HashMap::new(),
+        observing: false,
+        listened: HashSet::new(),
+        inline: HashSet::new(),
+        changed: false,
+        sheets_changed: false,
+        rules: HashMap::new(),
+        adopted: String::new(),
+        styles: None,
+        view: None,
+        boxes: None,
+        laid: 0,
+        watched: 0,
+        shown: true,
+        viewport: setup.viewport,
+        scale: setup.scale,
+        visible: setup.visible,
+        scroll: 0.0,
+        scrolls: Scrolls::new(),
+        url: setup.url,
+        referrer: setup.referrer,
+        history: setup.history,
+        ready: load::Ready::Loading,
+        loader: load::Loader::default(),
+        timers: HashMap::new(),
+        due: BinaryHeap::new(),
+        next_id: 0,
+        depth: 0,
+        tasks: VecDeque::new(),
+        wants_frame: false,
+        next_frame: Instant::now(),
+        started: Instant::now(),
+        requests: HashMap::new(),
+        images: HashMap::new(),
+        loading_images: 0,
+        loose_images: Vec::new(),
+        pressed: None,
+        over: None,
+        objects: HashMap::new(),
+        storage: setup.storage,
+    };
+    vm.hold(Value::Obj(dollar));
+    vm.host = Some(Box::new(w));
+    vm.trace_host = Some(trace);
+    vm.collected = Some(collected);
+    vm.importer = Some(load::import);
+    world(&mut vm).note(Document::ROOT, true);
+    let ok = vm.enter(|vm| {
+        host::install(vm, dollar)?;
+        let Some(code) = prelude() else { return Ok(Value::Undefined) };
+        let f = vm.run_code(code)?;
+        vm.call(&f, Value::Undefined, &[Value::Obj(dollar)])
+    });
+    if let Err(e) = ok {
+        let text = vm.display(&e);
+        (world(&mut vm).sink)(Output::Log { level: "error".into(), text: format!("prelude: {text}") });
+        return;
+    }
+    load::begin(&mut vm);
+    event_loop(&mut vm, messages);
+}
+
+/// Which node objects belong together: those of one tree live as long as any
+/// of them does, and those of the page as long as the page.
+fn trace(vm: &Vm, m: &mut Marker) {
+    let Some(w) = world_ref(vm) else { return };
+    m.object(w.dollar);
+    w.protos.values().for_each(|o| m.object(*o));
+    w.customs.values().for_each(|c| m.object(c.0));
+    w.lists.iter().chain([&w.style_proto]).flatten().for_each(|o| m.object(*o));
+    let mut groups: HashMap<NodeId, Vec<Obj>> = HashMap::new();
+    for (n, o) in &w.wrappers {
+        groups.entry(w.owner(NodeId(*n))).or_default().push(*o);
+    }
+    for (top, all) in groups {
+        if top == Document::ROOT { all.iter().for_each(|o| m.object(*o)) } else { m.group(all) }
+    }
+}
+
+/// Forgets trees that nobody can reach any more.
+fn collected(vm: &mut Vm) {
+    let Some(w) = world_ref(vm) else { return };
+    let dead: Vec<u32> = w.wrappers.iter().filter(|(_, o)| !vm.heap.is_live(**o)).map(|(n, _)| *n).collect();
+    let w = world(vm);
+    for n in &dead {
+        w.wrappers.remove(n);
+    }
+    let tops: HashSet<NodeId> = dead.iter().map(|n| w.owner(NodeId(*n))).filter(|t| *t != Document::ROOT).collect();
+    let alive: HashSet<NodeId> = w.wrappers.keys().map(|n| w.owner(NodeId(*n))).collect();
+    for t in tops.difference(&alive) {
+        w.free(*t);
+    }
+}
+
+impl World {
+    /// Top of the tree of a node. The content of a template goes with it.
+    fn owner(&self, id: NodeId) -> NodeId {
+        let mut top = self.doc().top(id);
+        for _ in 0..64 {
+            if top == Document::ROOT || !self.doc().is_fragment(top) {
+                break;
+            }
+            let Some((t, _)) = self.contents.iter().find(|(_, c)| **c == top) else { break };
+            top = self.doc().top(*t);
+        }
+        top
+    }
+
+    fn free(&mut self, top: NodeId) {
+        let all: Vec<NodeId> = std::iter::once(top).chain(self.doc().descendants(top)).collect();
+        for n in &all {
+            if let Some(c) = self.contents.remove(n) {
+                self.free(c);
+            }
+            Arc::make_mut(&mut self.session.state).forget(*n);
+            self.rules.remove(n);
+            self.images.remove(n);
+            self.documents.remove(n);
+            self.loader.started.remove(n);
+        }
+        self.loose_images.retain(|n| !all.contains(n));
+        self.pressed = self.pressed.filter(|n| !all.contains(n));
+        self.over = self.over.filter(|n| !all.contains(n));
+        self.dom.free(top);
+    }
+
+    /// Frees a removed tree at once if no script has seen anything of it.
+    fn free_unknown(&mut self, top: NodeId) {
+        let known = |n: NodeId| self.wrappers.contains_key(&n.0) || self.contents.contains_key(&n);
+        if !std::iter::once(top).chain(self.doc().descendants(top)).any(known) {
+            self.free(top);
+        }
+    }
+
+    /// Looks through new markup for what needs attention.
+    fn note(&mut self, root: NodeId, run: bool) {
+        let doc = self.dom.doc.clone();
+        for n in doc.descendants(root) {
+            for (k, _) in doc.attrs(n) {
+                if let Some(event) = k.strip_prefix("on") {
+                    self.inline.insert(event.into());
+                    self.listened.insert(event.into());
+                }
+            }
+            if !run && doc.tag(n) == Some("script") {
+                self.loader.started.insert(n);
+            }
+        }
+    }
+
+    fn content(&mut self, template: NodeId) -> NodeId {
+        if let Some(c) = self.contents.get(&template) {
+            return *c;
+        }
+        let f = self.dom.create_fragment();
+        let children: Vec<NodeId> = self.doc().children(template).collect();
+        children.into_iter().for_each(|c| self.dom.insert(f, c, None));
+        self.contents.insert(template, f);
+        f
+    }
+
+    /// Fields that belong to a form, in order.
+    fn controls(&self, form: NodeId) -> Vec<NodeId> {
+        let doc = self.doc();
+        let is_field = |n: &NodeId| {
+            matches!(doc.tag(*n), Some("input" | "select" | "textarea" | "button" | "fieldset" | "output" | "object"))
+                && doc.attr(*n, "type").is_none_or(|t| !t.eq_ignore_ascii_case("image"))
+        };
+        let top = doc.top(form);
+        doc.descendants(top).filter(is_field).filter(|n| state::form_of(doc, *n) == Some(form)).collect()
+    }
+
+    fn id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn base(&self) -> Url {
+        if !self.sheets_changed && !self.changed && self.page.url == self.url {
+            return self.page.base.clone();
+        }
+        let doc = self.doc();
+        doc.descendants(Document::ROOT)
+            .take(300)
+            .find(|n| doc.tag(*n) == Some("base"))
+            .and_then(|n| self.url.join(doc.attr(n, "href")?).ok())
+            .unwrap_or_else(|| self.url.clone())
+    }
+
+    // ---- What the page looks like ----
+
+    /// Brings `page` up to date with the document.
+    fn refresh_page(&mut self) {
+        if self.sheets_changed {
+            self.sheets_changed = false;
+            self.changed = true;
+            self.collect_sheets();
+        }
+        if !self.changed && self.page.url == self.url {
+            return;
+        }
+        self.changed = false;
+        let base = self.base();
+        let mut sheets: Sheets = self.parts.iter().flat_map(|p| p.sheets.iter().cloned()).collect();
+        if !self.adopted.is_empty() {
+            sheets.push((Arc::new(Stylesheet::parse(&self.adopted, Some(&base))), MediaQuery::parse("")));
+        }
+        self.page = Arc::new(self.page.changed(self.dom.doc.clone(), sheets, self.url.clone(), base));
+        (self.styles, self.view, self.boxes) = (None, None, None);
+        self.shown = false;
+    }
+
+    /// Finds the stylesheets of the document. Those from other files arrive later.
+    fn collect_sheets(&mut self) {
+        let (doc, base) = (self.dom.doc.clone(), self.base());
+        let mut old: Vec<Part> = std::mem::take(&mut self.parts);
+        for n in doc.descendants(Document::ROOT) {
+            let Some(source) = crate::page::sheet_source(&doc, n, &base, &self.url, self.rules.get(&n)) else {
+                continue;
+            };
+            let key = source.key();
+            let sheets = match old.iter_mut().find(|p| p.node == n && p.key == key) {
+                Some(p) => std::mem::take(&mut p.sheets),
+                None if source.is_inline() => source.load(&self.engine, &self.page.site, &self.url, &base),
+                None => {
+                    let (engine, site, url, base) =
+                        (self.engine.clone(), self.page.site.clone(), self.url.clone(), base.clone());
+                    self.loader.waiting += 1;
+                    self.background(move |tx| {
+                        let sheets = source.load(&engine, &site, &url, &base);
+                        let sheets = (!sheets.is_empty()).then_some(sheets);
+                        let _ = tx.send(Msg::Sheet { node: n, key, sheets });
+                    });
+                    Sheets::new()
+                }
+            };
+            self.parts.push(Part { node: n, key, sheets });
+        }
+    }
+
+    /// Runs something that takes long, usually because of the network.
+    fn background(&self, f: impl FnOnce(Sender<Msg>) + Send + 'static) {
+        let tx = self.inbox.clone();
+        let _ = std::thread::Builder::new().name("page".into()).stack_size(4 << 20).spawn(move || f(tx));
+    }
+
+    fn styles(&mut self) -> Arc<StyleTree> {
+        self.refresh_page();
+        if let Some(s) = &self.styles {
+            return s.clone();
+        }
+        let s = Arc::new(self.page.styles(self.viewport, &self.session.state));
+        self.styles = Some(s.clone());
+        s
+    }
+
+    fn view(&mut self) -> View {
+        self.refresh_page();
+        if let Some(v) = &self.view
+            && !v.is_outdated()
+        {
+            return v.clone();
+        }
+        let styles = self.styles();
+        let v = self.page.arrange(&self.engine, self.viewport, &self.session.state, &styles);
+        self.boxes = None;
+        self.shown = false;
+        self.laid += 1;
+        self.load(v.missing.to_vec());
+        self.view = Some(v.clone());
+        v
+    }
+
+    fn load(&mut self, wanted: Vec<(Wanted, Url)>) {
+        if wanted.is_empty() {
+            return;
+        }
+        let (page, engine) = (self.page.clone(), self.engine.clone());
+        self.loading_images += 1;
+        self.background(move |tx| {
+            page.load(&engine, wanted, || {});
+            let _ = tx.send(Msg::Images);
+        });
+    }
+
+    /// The user did something that may look different.
+    fn state_changed(&mut self) {
+        (self.styles, self.view, self.boxes) = (None, None, None);
+        self.shown = false;
+    }
+
+    /// Where an element is, if it is shown at all.
+    fn measure(&mut self, id: NodeId) -> Option<Area> {
+        if !self.is_connected(id) {
+            return None;
+        }
+        let v = self.view();
+        let (scroll, scrolls) = (self.scroll, &self.scrolls);
+        let boxes = self.boxes.get_or_insert_with(|| v.layout.boxes(scroll, scrolls));
+        if let Some(a) = boxes.get(&id) {
+            return Some(a.clone());
+        }
+        // An inline element without a background is only made of its content.
+        let styles = self.styles.as_ref()?;
+        styles.get(id).filter(|s| s.display != crate::css::property::Display::None)?;
+        let mut all = self.dom.doc.descendants(id).filter_map(|n| boxes.get(&n));
+        let first = all.next()?;
+        let mut a = Area { borders: [0.0; 4], padding: [0.0; 4], is_box: false, ..first.clone() };
+        all.for_each(|b| a.join(b.rect));
+        a.content = (a.w, a.h);
+        Some(a)
+    }
+
+    fn scroll_to(&mut self, y: f32) {
+        let max = (self.view().layout.height - self.viewport.height).max(0.0);
+        let y = y.clamp(0.0, max);
+        if y != self.scroll {
+            self.scroll = y;
+            self.boxes = None;
+            // The window must know the page is long enough.
+            self.show();
+            (self.sink)(Output::Scroll(y));
+            self.scrolled();
+        }
+    }
+
+    fn scrolled(&mut self) {
+        self.boxes = None;
+        self.wants_frame = true;
+        self.loader.scrolled = true;
+    }
+
+    fn show(&mut self) {
+        if self.visible {
+            let v = self.view();
+            if !std::mem::replace(&mut self.shown, true) {
+                (self.sink)(Output::View(v));
+            }
+        }
+    }
+
+    // ---- Pictures ----
+
+    fn image_changed(&mut self, id: NodeId) {
+        self.images.remove(&id);
+        if self.is_connected(id) && self.doc().attr(id, "loading").is_some_and(|l| l.eq_ignore_ascii_case("lazy")) {
+            return;
+        }
+        let Some(src) = image_source(self.doc(), id).map(str::to_string) else { return };
+        if !self.loose_images.contains(&id) {
+            self.loose_images.push(id);
+        }
+        if self.page.image(&src).is_some() || self.page.image_failed(&src) {
+            let _ = self.inbox.send(Msg::Images);
+            self.loading_images += 1;
+        } else if let Some(u) = resolve(&self.base(), &self.url, &src) {
+            self.load(vec![(Wanted::Image(src.into()), u)]);
+        }
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        let mut at = self.due.peek().map(|d| d.0.0);
+        let mut sooner = |t: Instant| at = Some(at.map_or(t, |a| a.min(t)));
+        if !self.tasks.is_empty() {
+            sooner(Instant::now());
+        }
+        if self.needs_frame() {
+            sooner(self.next_frame);
+        }
+        if let Some(t) = self.patience() {
+            sooner(t);
+        }
+        at
+    }
+
+    fn needs_frame(&self) -> bool {
+        self.visible && (self.wants_frame || self.changed || self.sheets_changed || !self.shown)
+    }
+}
+
+// ---- The event loop ----
+
+const FRAME: Duration = Duration::from_millis(16);
+
+fn event_loop(vm: &mut Vm, messages: &Receiver<Msg>) {
+    loop {
+        let wait = world(vm).next_due().map(|t| t.saturating_duration_since(Instant::now()));
+        let first = match wait {
+            Some(d) if d.is_zero() => messages.try_recv().ok(),
+            Some(d) => match messages.recv_timeout(d) {
+                Ok(m) => Some(m),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            },
+            None => match messages.recv() {
+                Ok(m) => Some(m),
+                Err(_) => return,
+            },
+        };
+        let mut batch: VecDeque<Msg> = first.into_iter().chain(messages.try_iter().take(200)).collect();
+        while let Some(m) = batch.pop_front() {
+            // Of many small movements only the last one counts.
+            let is_move = |m: &Msg| matches!(m, Msg::Input(Input::Mouse(Mouse { kind: MouseKind::Move, .. })));
+            let is_scroll = |m: &Msg| matches!(m, Msg::Input(Input::Scroll(..)));
+            if let Some(next) = batch.front()
+                && (is_move(&m) && is_move(next) || is_scroll(&m) && is_scroll(next))
+            {
+                continue;
+            }
+            if matches!(m, Msg::Stop) {
+                return;
+            }
+            receive(vm, m);
+            settle(vm);
+        }
+        run_tasks(vm);
+        run_timers(vm);
+        let w = world(vm);
+        if w.needs_frame() && w.next_frame <= Instant::now() {
+            frame(vm);
+        }
+        load::proceed(vm);
+        settle(vm);
+    }
+}
+
+/// Reports promises that failed without anybody caring.
+fn settle(vm: &mut Vm) {
+    if vm.rejected.is_empty() {
+        return;
+    }
+    vm.enter(|vm| {
+        for e in vm.take_rejected() {
+            let _ = hook(vm, "rejection", &[Value::Undefined, e]);
+        }
+    });
+}
+
+/// Calls back into a script; what it throws is reported, not returned.
+fn call_back(vm: &mut Vm, f: &Value, args: &[Value]) {
+    if let Err(e) = vm.call(f, Value::Undefined, args) {
+        report(vm, e);
+    }
+}
+
+fn report(vm: &mut Vm, e: Value) {
+    if vm.terminated {
+        let w = world(vm);
+        (w.sink)(Output::Log {
+            level: "error".into(), text: "Egy szkript túl sokáig futott, ezért leállt.".into()
+        });
+        return;
+    }
+    let _ = hook(vm, "error", &[e]);
+}
+
+fn run_tasks(vm: &mut Vm) {
+    let until = Instant::now() + Duration::from_millis(12);
+    while let Some(t) = world(vm).tasks.pop_front() {
+        let f = vm.held.get(t).cloned().flatten().unwrap_or(Value::Undefined);
+        vm.release(t);
+        vm.enter(|vm| call_back(vm, &f, &[]));
+        settle(vm);
+        if Instant::now() > until {
+            break;
+        }
+    }
+}
+
+fn run_timers(vm: &mut Vm) {
+    let now = Instant::now();
+    for _ in 0..100 {
+        let w = world(vm);
+        let Some(Reverse((at, id))) = w.due.peek().copied().filter(|d| d.0.0 <= now) else { return };
+        w.due.pop();
+        let Some(t) = w.timers.get(&id) else { continue };
+        let (f, args, repeat, depth) = (t.f, t.args.clone(), t.repeat, t.depth);
+        if let Some(every) = repeat {
+            let every = if w.visible { every } else { every.max(Duration::from_secs(1)) };
+            // Missed rounds are not made up for.
+            let next = (at + every).max(now + Duration::from_millis(1));
+            w.due.push(Reverse((next, id)));
+            if let Some(t) = w.timers.get_mut(&id) {
+                t.depth += 1;
+            }
+        }
+        w.depth = depth + 1;
+        let get = |vm: &Vm, i: usize| vm.held.get(i).cloned().flatten().unwrap_or(Value::Undefined);
+        let values: Vec<Value> = args.iter().map(|a| get(vm, *a)).collect();
+        let callback = get(vm, f);
+        if repeat.is_none() {
+            clear_timer(vm, id);
+        }
+        vm.enter(|vm| call_back(vm, &callback, &values));
+        world(vm).depth = 0;
+        settle(vm);
+    }
+}
+
+fn clear_timer(vm: &mut Vm, id: u64) {
+    if let Some(t) = world(vm).timers.remove(&id) {
+        vm.release(t.f);
+        t.args.into_iter().for_each(|a| vm.release(a));
+    }
+}
+
+/// Once per picture: animations, layout, and those who watch it.
+fn frame(vm: &mut Vm) {
+    let w = world(vm);
+    w.wants_frame = false;
+    w.next_frame = Instant::now() + FRAME;
+    let time = w.started.elapsed().as_secs_f64() * 1000.0;
+    let scrolled = std::mem::take(&mut w.loader.scrolled);
+    vm.enter(|vm| {
+        if scrolled && world(vm).listened.contains("scroll") {
+            let doc = wrap(vm, Document::ROOT);
+            fire(vm, &doc, "scroll", &[("bubbles", Value::Bool(true))]);
+        }
+        if let Err(e) = hook(vm, "runFrame", &[Value::Num(time)]) {
+            report(vm, e);
+        }
+        // Watchers may change the layout, which they then see again.
+        for _ in 0..4 {
+            let w = world(vm);
+            w.view();
+            if w.laid == w.watched && !scrolled && !w.loader.watch {
+                break;
+            }
+            w.watched = w.laid;
+            w.loader.watch = false;
+            if !hook(vm, "watchesLayout", &[]).is_ok_and(|v| v.truthy()) {
+                break;
+            }
+            let _ = hook(vm, "afterLayout", &[]);
+            if !world(vm).changed {
+                break;
+            }
+        }
+    });
+    let w = world(vm);
+    w.show();
+    let elapsed = w.next_frame.elapsed();
+    if elapsed > Duration::ZERO {
+        // A heavy page must leave room for the user's input.
+        w.next_frame = Instant::now() + elapsed.min(Duration::from_millis(100)) / 2;
+    }
+}
+
+// ---- Events ----
+
+/// Sends an event of the browser. Returns whether the default action may follow.
+fn fire(vm: &mut Vm, target: &Value, kind: &str, init: &[(&str, Value)]) -> bool {
+    let o = vm.plain_object();
+    for (k, v) in init {
+        nodes::put(vm, o, k, v.clone());
+    }
+    match hook(vm, "fire", &[target.clone(), text_value(kind), Value::Obj(o)]) {
+        Ok(v) => v.truthy(),
+        Err(e) => {
+            report(vm, e);
+            true
+        }
+    }
+}
+
+fn listens(vm: &mut Vm, kind: &str) -> bool {
+    world(vm).listened.contains(kind)
+}
+
+fn with_modifiers(m: Modifiers, init: &mut Vec<(&str, Value)>) {
+    for (k, on) in [("shiftKey", m.shift), ("ctrlKey", m.ctrl), ("altKey", m.alt), ("metaKey", m.meta)] {
+        if on {
+            init.push((k, Value::Bool(true)));
+        }
+    }
+}
+
+fn receive(vm: &mut Vm, m: Msg) {
+    match m {
+        Msg::Stop => {}
+        Msg::Input(i) => input(vm, i),
+        Msg::Script { ticket, result } => load::arrived(vm, ticket, result),
+        Msg::Module { url, result } => load::module_arrived(vm, url, result),
+        Msg::Sheet { node, key, sheets } => {
+            let w = world(vm);
+            w.loader.waiting -= 1;
+            let ok = sheets.is_some();
+            if let (Some(p), Some(s)) = (w.parts.iter_mut().find(|p| p.node == node && p.key == key), sheets) {
+                p.sheets = s;
+                w.changed = true;
+            }
+            if world(vm).is_connected(node) {
+                vm.enter(|vm| {
+                    let e = wrap(vm, node);
+                    fire(vm, &e, if ok { "load" } else { "error" }, &[]);
+                });
+            }
+        }
+        Msg::Fetched { id, result } => {
+            if let Some(f) = world(vm).requests.remove(&id) {
+                let callback = vm.held.get(f).cloned().flatten().unwrap_or(Value::Undefined);
+                vm.release(f);
+                vm.enter(|vm| {
+                    let args = host::answer(vm, result);
+                    call_back(vm, &callback, &args);
+                });
+            }
+        }
+        Msg::Images => {
+            world(vm).loading_images -= 1;
+            images_arrived(vm);
+        }
+    }
+}
+
+/// Sends `load` or `error` to the pictures that are ready now.
+fn images_arrived(vm: &mut Vm) {
+    let w = world(vm);
+    if w.view.as_ref().is_some_and(View::is_outdated) {
+        w.state_changed();
+    }
+    let doc = w.dom.doc.clone();
+    let all = doc.descendants(Document::ROOT).filter(|n| doc.tag(*n) == Some("img"));
+    let mut ready = Vec::new();
+    let loose = std::mem::take(&mut w.loose_images);
+    let mut seen = HashSet::new();
+    for n in all.chain(loose.iter().copied()).filter(|n| seen.insert(*n)) {
+        let Some(src) = image_source(&doc, n) else { continue };
+        if w.images.get(&n).is_some_and(|s| **s == *src) {
+            continue;
+        }
+        let ok = w.page.image(src).is_some();
+        if ok || w.page.image_failed(src) {
+            w.images.insert(n, src.into());
+            ready.push((n, ok));
+        }
+    }
+    let done = |n: &NodeId| !ready.iter().any(|r| r.0 == *n);
+    w.loose_images = loose.into_iter().filter(done).collect();
+    let wanted = listens(vm, "load") || listens(vm, "error");
+    if !wanted || ready.is_empty() {
+        return;
+    }
+    vm.enter(|vm| {
+        for (n, ok) in ready {
+            let e = wrap(vm, n);
+            fire(vm, &e, if ok { "load" } else { "error" }, &[]);
+        }
+    });
+}
+
+fn input(vm: &mut Vm, i: Input) {
+    match i {
+        Input::Viewport(v, scale) => {
+            let w = world(vm);
+            if w.viewport == v && w.scale == scale {
+                return;
+            }
+            (w.viewport, w.scale) = (v, scale);
+            w.state_changed();
+            vm.enter(|vm| hook(vm, "resized", &[]).map(drop)).unwrap_or_default();
+        }
+        Input::Visible(on) => {
+            let w = world(vm);
+            if std::mem::replace(&mut w.visible, on) == on {
+                return;
+            }
+            if on {
+                w.shown = false;
+            } else {
+                // Nobody looks at the layout now.
+                (w.view, w.boxes, w.styles) = (None, None, None);
+            }
+            if listens(vm, "visibilitychange") {
+                vm.enter(|vm| {
+                    let doc = wrap(vm, Document::ROOT);
+                    fire(vm, &doc, "visibilitychange", &[("bubbles", Value::Bool(true))]);
+                });
+            }
+        }
+        Input::Scroll(y, scrolls) => {
+            let w = world(vm);
+            let moved: Vec<NodeId> =
+                scrolls.iter().filter(|(n, s)| w.scrolls.get(n) != Some(s)).map(|(n, _)| *n).collect();
+            let page = w.scroll != y;
+            (w.scroll, w.scrolls) = (y, scrolls);
+            w.boxes = None;
+            if page {
+                w.scrolled();
+            }
+            if !moved.is_empty() {
+                w.scrolled();
+                vm.enter(|vm| {
+                    for n in moved {
+                        let e = wrap(vm, n);
+                        fire(vm, &e, "scroll", &[]);
+                    }
+                });
+            }
+        }
+        Input::Mouse(m) => vm.enter(|vm| mouse(vm, m)),
+        Input::Key(k) => vm.enter(|vm| key(vm, &k)),
+        Input::KeyUp(k) => {
+            if listens(vm, "keyup") {
+                vm.enter(|vm| {
+                    let t = focused(vm);
+                    let init = key_init(&k);
+                    fire(vm, &t, "keyup", &init);
+                });
+            }
+        }
+        Input::Paste(text) => vm.enter(|vm| {
+            let t = focused(vm);
+            let init =
+                [("bubbles", Value::Bool(true)), ("cancelable", Value::Bool(true)), ("pasted", text_value(&text))];
+            if listens(vm, "paste") && !fire(vm, &t, "paste", &init) {
+                return;
+            }
+            let w = world(vm);
+            if let Some(f) = &mut w.session.field {
+                f.text.insert(&text);
+                let node = f.node;
+                w.session.edited();
+                w.state_changed();
+                edited(vm, node, "insertFromPaste", Some(&text));
+            }
+        }),
+        Input::Cut => vm.enter(|vm| {
+            let w = world(vm);
+            let doc = w.dom.doc.clone();
+            if let Some(Some(text)) = w.session.copy(&doc, true) {
+                w.state_changed();
+                (w.sink)(Output::Copy(text));
+                if let Some(n) = w.session.state.focus {
+                    edited(vm, n, "deleteByCut", None);
+                }
+            }
+        }),
+        Input::SelectAll => {
+            if let Some(f) = &mut world(vm).session.field {
+                f.text.focus();
+            }
+        }
+        Input::Went { url, state } => {
+            let w = world(vm);
+            let old = std::mem::replace(&mut w.url, url).to_string();
+            vm.enter(|vm| {
+                if let Err(e) = hook(vm, "pop", &[Value::Num(state as f64), text_value(&old)]) {
+                    report(vm, e);
+                }
+            });
+        }
+        Input::HistoryLength(n) => world(vm).history = n,
+        Input::Resources => images_arrived(vm),
+        Input::Settled => {
+            world(vm).loader.settled = true;
+            images_arrived(vm);
+        }
+        Input::Stored { key, old, new, url } => {
+            if listens(vm, "storage") {
+                let text = |s: Option<String>| s.map_or(Value::Null, |s| text_value(&s));
+                let args = [Value::Bool(false), text(key), text(old), text(new), text_value(&url)];
+                vm.enter(|vm| hook(vm, "storageChanged", &args).map(drop)).unwrap_or_default();
+            }
+        }
+    }
+}
+
+/// The element with the focus, or else the body.
+fn focused(vm: &mut Vm) -> Value {
+    let w = world(vm);
+    let n = w.session.state.focus.filter(|n| w.is_connected(*n));
+    let n = n.or_else(|| w.doc().find("body")).unwrap_or(Document::ROOT);
+    wrap(vm, n)
+}
+
+fn is_focusable(doc: &Document, n: NodeId) -> bool {
+    let disabled = doc.attr(n, "disabled").is_some();
+    match doc.tag(n) {
+        Some("input") => !disabled && doc.attr(n, "type").is_none_or(|t| !t.eq_ignore_ascii_case("hidden")),
+        Some("select" | "textarea" | "button") => !disabled,
+        Some("a" | "area") => doc.attr(n, "href").is_some() || doc.attr(n, "tabindex").is_some(),
+        Some("summary") => true,
+        _ => doc.attr(n, "tabindex").is_some() || doc.attr(n, "contenteditable").is_some_and(|v| v != "false"),
+    }
+}
+
+/// Moves the focus and tells both sides.
+fn move_focus(vm: &mut Vm, to: Option<NodeId>) {
+    let w = world(vm);
+    let from = w.session.state.focus;
+    let doc = w.dom.doc.clone();
+    let to = to.filter(|n| is_focusable(&doc, *n) && w.is_connected(*n));
+    if !w.session.focus(&doc, to) {
+        return;
+    }
+    w.state_changed();
+    let args = [nodes::wrap_or_null(vm, from), nodes::wrap_or_null(vm, to)];
+    if let Err(e) = hook(vm, "focusMoved", &args) {
+        report(vm, e);
+    }
+}
+
+fn mouse_init(m: &Mouse, detail: u32) -> Vec<(&'static str, Value)> {
+    let num = |v: f32| Value::Num(f64::from(v));
+    let mut init = vec![
+        ("bubbles", Value::Bool(true)),
+        ("cancelable", Value::Bool(true)),
+        ("composed", Value::Bool(true)),
+        ("clientX", num(m.x)),
+        ("clientY", num(m.y)),
+        ("screenX", num(m.x)),
+        ("screenY", num(m.y + 80.0)),
+        ("button", Value::Num(f64::from(m.button))),
+        ("buttons", Value::Num(f64::from(m.buttons))),
+        ("detail", Value::Num(f64::from(detail))),
+        ("pointerId", Value::Num(1.0)),
+        ("pointerType", text_value("mouse")),
+        ("isPrimary", Value::Bool(true)),
+    ];
+    with_modifiers(m.modifiers, &mut init);
+    init
+}
+
+fn mouse(vm: &mut Vm, m: Mouse) {
+    let w = world(vm);
+    let v = w.view();
+    let doc = w.dom.doc.clone();
+    let hit = if m.kind == MouseKind::Leave { None } else { v.layout.hit(m.x, m.y, w.scroll, &w.scrolls).node };
+    let element = |n: NodeId| std::iter::successors(Some(n), |n| doc.parent(*n)).find(|n| doc.is_element(*n));
+    let target = hit.and_then(element).or_else(|| doc.children(Document::ROOT).find(|n| doc.is_element(*n)));
+    let target = target.filter(|_| m.kind != MouseKind::Leave);
+    if w.session.state.hover != hit
+        && v.cost < Duration::from_millis(60)
+        && v.page.reacts_to(w.session.state.hover, hit)
+    {
+        Arc::make_mut(&mut w.session.state).hover = hit;
+        w.state_changed();
+    }
+    if world(vm).over != target {
+        moved_over(vm, &m, target, &doc);
+    }
+    let Some(t) = target else { return };
+    let init = mouse_init(&m, m.clicks);
+    let still = |vm: &mut Vm| world(vm).is_connected(t);
+    match m.kind {
+        MouseKind::Leave => {}
+        MouseKind::Move => {
+            for kind in ["pointermove", "mousemove"] {
+                if listens(vm, kind) && still(vm) {
+                    let e = wrap(vm, t);
+                    fire(vm, &e, kind, &mouse_init(&m, 0));
+                }
+            }
+        }
+        MouseKind::Wheel(dx, dy) => {
+            if listens(vm, "wheel") {
+                let e = wrap(vm, t);
+                let mut init = init;
+                init.extend([("deltaX", Value::Num(f64::from(dx))), ("deltaY", Value::Num(f64::from(dy)))]);
+                fire(vm, &e, "wheel", &init);
+            }
+        }
+        MouseKind::Down => {
+            world(vm).pressed = Some(t);
+            let e = wrap(vm, t);
+            let mut allowed = true;
+            for kind in ["pointerdown", "mousedown"] {
+                if listens(vm, kind) && still(vm) {
+                    allowed &= fire(vm, &e, kind, &init) || kind == "pointerdown";
+                }
+            }
+            if allowed && m.button == 0 {
+                let doc = world(vm).dom.doc.clone();
+                let to = std::iter::successors(Some(t), |n| doc.parent(*n)).find(|n| is_focusable(&doc, *n));
+                // A label hands the focus on when it is clicked.
+                if to.is_some() || doc.closest(t, "label").is_none() {
+                    move_focus(vm, to);
+                }
+            }
+        }
+        MouseKind::Up => {
+            for kind in ["pointerup", "mouseup"] {
+                if listens(vm, kind) && still(vm) {
+                    let e = wrap(vm, t);
+                    fire(vm, &e, kind, &init);
+                }
+            }
+            let w = world(vm);
+            let Some(down) = w.pressed.take() else { return };
+            // Pressed and released over different elements means their common parent.
+            let common = std::iter::successors(Some(t), |n| w.dom.doc.parent(*n))
+                .find(|n| w.dom.doc.is_inside(down, *n) && w.dom.doc.is_element(*n));
+            let Some(on) = common else { return };
+            let e = wrap(vm, on);
+            match m.button {
+                0 => {
+                    fire(vm, &e, "click", &init);
+                    if m.clicks == 2 && listens(vm, "dblclick") {
+                        fire(vm, &e, "dblclick", &init);
+                    }
+                }
+                1 => {
+                    if fire(vm, &e, "auxclick", &init) {
+                        host::follow_link(vm, on, true);
+                    }
+                }
+                _ => {
+                    if listens(vm, "contextmenu") {
+                        fire(vm, &e, "contextmenu", &init);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn moved_over(vm: &mut Vm, m: &Mouse, target: Option<NodeId>, doc: &Document) {
+    let old = std::mem::replace(&mut world(vm).over, target);
+    let old = old.filter(|n| world(vm).is_connected(*n));
+    let chain = |n: Option<NodeId>| -> Vec<NodeId> {
+        std::iter::successors(n, |n| doc.parent(*n)).filter(|n| doc.is_element(*n)).collect()
+    };
+    let (from, to) = (chain(old), chain(target));
+    let send = |vm: &mut Vm, n: NodeId, kind: &str, other: Option<NodeId>, bubbles: bool| {
+        if listens(vm, kind) && world(vm).is_connected(n) {
+            let e = wrap(vm, n);
+            let mut init = mouse_init(m, 0);
+            init[0].1 = Value::Bool(bubbles);
+            init.push(("relatedTarget", nodes::wrap_or_null(vm, other)));
+            fire(vm, &e, kind, &init);
+        }
+    };
+    for (out, leave) in [("pointerout", "pointerleave"), ("mouseout", "mouseleave")] {
+        if let Some(o) = old {
+            send(vm, o, out, target, true);
+        }
+        for n in from.iter().filter(|n| !to.contains(n)) {
+            send(vm, *n, leave, target, false);
+        }
+    }
+    for (over, enter) in [("pointerover", "pointerenter"), ("mouseover", "mouseenter")] {
+        if let Some(t) = target {
+            send(vm, t, over, old, true);
+        }
+        for n in to.iter().rev().filter(|n| !from.contains(n)) {
+            send(vm, *n, enter, old, false);
+        }
+    }
+}
+
+fn key_init(k: &Key) -> Vec<(&'static str, Value)> {
+    let mut init = vec![
+        ("bubbles", Value::Bool(true)),
+        ("cancelable", Value::Bool(true)),
+        ("composed", Value::Bool(true)),
+        ("key", text_value(&k.key)),
+        ("code", text_value(&k.code)),
+        ("repeat", Value::Bool(k.repeat)),
+    ];
+    with_modifiers(k.modifiers, &mut init);
+    init
+}
+
+fn key(vm: &mut Vm, k: &Key) {
+    let target = focused(vm);
+    let init = key_init(k);
+    if listens(vm, "keydown") && !fire(vm, &target, "keydown", &init) {
+        return;
+    }
+    let types = k.text.is_some() || k.key == "Enter";
+    if types && listens(vm, "keypress") && !fire(vm, &target, "keypress", &init) {
+        return;
+    }
+    let w = world(vm);
+    let doc = w.dom.doc.clone();
+    let focus = w.session.state.focus;
+    // Buttons and links react to the keyboard as well.
+    if let Some(f) = focus.filter(|_| w.session.field.is_none()) {
+        let tag = doc.tag(f).unwrap_or_default();
+        let control = state::control_at(&doc, f).filter(|(n, _)| *n == f).map(|c| c.1);
+        let pressable = matches!(tag, "button" | "summary")
+            || matches!(control, Some(Control::Submit | Control::Reset))
+            || tag == "input" && k.key == " ";
+        if k.key == "Enter" && (tag == "a" || pressable) || k.key == " " && pressable {
+            let e = wrap(vm, f);
+            fire(vm, &e, "click", &[("bubbles", Value::Bool(true)), ("cancelable", Value::Bool(true))]);
+            return;
+        }
+    }
+    if k.key == "Tab" {
+        let next = next_focusable(&doc, focus, k.modifiers.shift);
+        return move_focus(vm, next);
+    }
+    if let Some(f) = focus
+        && world(vm).session.field.is_some()
+        && listens(vm, "beforeinput")
+        && (types || matches!(k.key.as_str(), "Backspace" | "Delete"))
+    {
+        let e = wrap(vm, f);
+        let data = k.text.as_deref().map_or(Value::Null, text_value);
+        let init = [
+            ("bubbles", Value::Bool(true)),
+            ("cancelable", Value::Bool(true)),
+            ("data", data),
+            ("inputType", text_value(input_type(k))),
+        ];
+        if !fire(vm, &e, "beforeinput", &init) {
+            return;
+        }
+    }
+    let w = world(vm);
+    let effect = w.session.key(&doc, k);
+    w.state_changed();
+    match effect {
+        Effect::None => (w.sink)(Output::Unused(k.clone())),
+        Effect::Done | Effect::Reset(_) => {}
+        Effect::Edited(n) => edited(vm, n, input_type(k), k.text.as_deref()),
+        Effect::Chosen(n) => {
+            let e = wrap(vm, n);
+            let _ = hook(vm, "chosen", &[e]);
+        }
+        Effect::Focus(n) => move_focus(vm, n),
+        Effect::Submit(n) => {
+            let e = wrap(vm, n);
+            if let Err(e) = hook(vm, "enter", &[e]) {
+                report(vm, e);
+            }
+        }
+    }
+}
+
+fn input_type(k: &Key) -> &'static str {
+    match k.key.as_str() {
+        "Backspace" => "deleteContentBackward",
+        "Delete" => "deleteContentForward",
+        "Enter" => "insertLineBreak",
+        _ => "insertText",
+    }
+}
+
+fn edited(vm: &mut Vm, n: NodeId, how: &str, data: Option<&str>) {
+    let e = wrap(vm, n);
+    let data = data.map_or(Value::Null, text_value);
+    fire(vm, &e, "input", &[("bubbles", Value::Bool(true)), ("data", data), ("inputType", text_value(how))]);
+}
+
+fn next_focusable(doc: &Document, from: Option<NodeId>, backwards: bool) -> Option<NodeId> {
+    let index = |n: NodeId| doc.attr(n, "tabindex").and_then(|t| t.trim().parse::<i32>().ok()).unwrap_or(0);
+    let mut all: Vec<NodeId> =
+        doc.descendants(Document::ROOT).filter(|n| is_focusable(doc, *n) && index(*n) >= 0).collect();
+    all.sort_by_key(|n| if index(*n) == 0 { i32::MAX } else { index(*n) });
+    if all.is_empty() {
+        return None;
+    }
+    let n = all.len();
+    let at = from.and_then(|f| all.iter().position(|x| *x == f));
+    all.get(match (at, backwards) {
+        (Some(i), false) => (i + 1) % n,
+        (Some(i), true) => (i + n - 1) % n,
+        (None, false) => 0,
+        (None, true) => n - 1,
+    })
+    .copied()
+}

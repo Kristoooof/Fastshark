@@ -8,7 +8,9 @@ publish.workspace = true
 [dependencies]
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 bytes = "1.12.2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 encoding_rs = "0.8.44"
+fastshark-js = { path = "../js" }
 fontdb = "0.24.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 psl = "2.1.283"

@@ -271,7 +271,7 @@ impl Writer<'_> {
                 match doc.tag(id) {
                     Some("image") => {
                         // The drawing is self-contained, so the pixels go in.
-                        let Some(data) = self.resources.backgrounds.get(v) else { continue };
+                        let Some(data) = self.resources.images.get(v) else { continue };
                         value = data.data_url();
                     }
                     _ => {

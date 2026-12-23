@@ -1,14 +1,15 @@
 //! The window: events in, pixels out. Sleeps whenever nothing happens.
 
-use crate::chrome::{self, Chrome, Hit, Overlays, TextField};
+use crate::chrome::{self, Chrome, Hit, Overlays};
 use crate::internal;
 use crate::profile::Profile;
-use crate::tab::{Field, Tab};
+use crate::tab::Tab;
 use fastshark_engine::css::color::Color;
 use fastshark_engine::dom::NodeId;
 use fastshark_engine::downloads::Download;
 use fastshark_engine::paint::{Canvas, Painter, Rect};
 use fastshark_engine::select::{Place, Text};
+use fastshark_engine::session::{self, Effect, Modifiers, TextField};
 use fastshark_engine::state::{self, Control};
 use fastshark_engine::{Engine, Error, Navigation, Page, STACK_SIZE, State, Url, View, Viewport, page};
 use std::num::NonZeroU32;
@@ -19,7 +20,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Theme, Window, WindowId};
 
 const SELECTION: Color = Color(0x552F_8FD8);
@@ -368,8 +369,7 @@ impl App {
         tab.page = Some(page);
         tab.view = view;
         tab.scrolls.clear();
-        tab.state = Default::default();
-        tab.field = None;
+        tab.session = Default::default();
         tab.selection = None;
         if index == self.active {
             self.link = None;
@@ -451,12 +451,12 @@ impl App {
         let current = tab
             .view
             .as_ref()
-            .is_some_and(|v| v.layout.viewport == viewport && !v.is_outdated() && v.state == tab.state);
+            .is_some_and(|v| v.layout.viewport == viewport && !v.is_outdated() && v.state == tab.session.state);
         if !current && let Some(p) = &tab.page {
             let resized = tab.view.as_ref().is_some_and(|v| v.layout.viewport != viewport);
-            tab.view = Some(p.view(&engine, viewport, &tab.state));
+            tab.view = Some(p.view(&engine, viewport, &tab.session.state));
             tab.scroll = tab.scroll.min(tab.max_scroll(viewport.height));
-            let missing = tab.view.as_ref().is_some_and(|v| v.missing);
+            let missing = tab.view.as_ref().is_some_and(|v| !v.missing.is_empty());
             if resized {
                 self.images_due = Some(Instant::now() + Duration::from_millis(300));
             } else if missing {
@@ -676,11 +676,11 @@ impl App {
         // `:hover` rules only cost something where they change the page.
         let t = self.tab();
         if let Some(v) = &t.view
-            && t.state.hover != node
+            && t.session.state.hover != node
             && v.cost < Duration::from_millis(60)
-            && v.page.reacts_to(t.state.hover, node)
+            && v.page.reacts_to(t.session.state.hover, node)
         {
-            Arc::make_mut(&mut t.state).hover = node;
+            Arc::make_mut(&mut t.session.state).hover = node;
             self.redraw();
         }
         self.control = control;
@@ -891,100 +891,35 @@ impl App {
 
     fn focus_field(&mut self, node: Option<NodeId>) {
         let t = self.tab();
-        let Some(page) = t.page.clone() else { return };
-        if node == t.state.focus {
-            return;
+        if let Some(page) = t.page.clone()
+            && t.session.focus(&page.doc, node)
+        {
+            self.redraw();
         }
-        t.field = node.and_then(|n| {
-            let (_, Control::Text { multiline }) = state::control_at(&page.doc, n)? else { return None };
-            let mut text = TextField { multiline, ..Default::default() };
-            text.insert(&t.state.value(&page.doc, n));
-            Some(Field { node: n, multiline, text })
-        });
-        let state = Arc::make_mut(&mut t.state);
-        state.focus = node;
-        state.caret = t.field.as_ref().map_or(0, |f| f.text.cursor);
-        self.redraw();
     }
 
     fn operate(&mut self, node: NodeId, control: Control) {
-        match control {
-            Control::Text { .. } => self.focus_field(Some(node)),
-            Control::Submit => self.submit(node),
-            c => {
-                self.focus_field(if c == Control::Select { Some(node) } else { None });
+        let t = self.tab();
+        let Some(page) = t.page.clone() else { return };
+        let effect = t.session.operate(&page.doc, node, control);
+        self.focus_field(if control == Control::Select { Some(node) } else { None });
+        self.follow_up(effect);
+    }
+
+    /// Returns whether the click or key was for a form.
+    fn follow_up(&mut self, effect: Effect) -> bool {
+        match effect {
+            Effect::None => return false,
+            Effect::Focus(node) => self.focus_field(node),
+            Effect::Submit(node) => {
                 let t = self.tab();
-                if let Some(p) = &t.page {
-                    Arc::make_mut(&mut t.state).toggle(&p.doc, node, c);
+                if let Some(to) = t.page.as_ref().and_then(|p| p.submit(&t.session.state, node)) {
+                    self.follow(to, false);
                 }
-                self.redraw();
             }
+            _ => self.redraw(),
         }
-    }
-
-    fn submit(&mut self, node: NodeId) {
-        let t = self.tab();
-        if let Some(to) = t.page.as_ref().and_then(|p| p.submit(&t.state, node)) {
-            self.follow(to, false);
-        }
-    }
-
-    /// Keys for the focused form field. Returns whether the key was used.
-    fn field_key(&mut self, e: &KeyEvent) -> bool {
-        let shift = self.modifiers.shift_key();
-        let t = self.tab();
-        let Some(page) = t.page.clone() else { return false };
-        if e.logical_key == Key::Named(NamedKey::Tab) {
-            let next = state::next_field(&page.doc, t.state.focus, shift);
-            self.focus_field(next);
-            return true;
-        }
-        let Some(focus) = t.state.focus else { return false };
-        let Some(f) = &mut t.field else {
-            // A focused <select>.
-            let step = match &e.logical_key {
-                Key::Named(NamedKey::ArrowDown) => 1,
-                Key::Named(NamedKey::ArrowUp) => -1,
-                _ => return false,
-            };
-            Arc::make_mut(&mut t.state).select_next(&page.doc, focus, step);
-            self.redraw();
-            return true;
-        };
-        match &e.logical_key {
-            Key::Named(NamedKey::Enter) if !f.multiline => {
-                self.submit(focus);
-                return true;
-            }
-            Key::Named(NamedKey::Enter) => f.text.insert("\n"),
-            Key::Named(NamedKey::Escape) => {
-                self.focus_field(None);
-                return true;
-            }
-            Key::Named(NamedKey::Backspace) => f.text.delete(false),
-            Key::Named(NamedKey::Delete) => f.text.delete(true),
-            Key::Named(NamedKey::ArrowLeft) => f.text.step(false),
-            Key::Named(NamedKey::ArrowRight) => f.text.step(true),
-            Key::Named(NamedKey::Home) => (f.text.cursor, f.text.all_selected) = (0, false),
-            Key::Named(NamedKey::End) => (f.text.cursor, f.text.all_selected) = (f.text.text.len(), false),
-            _ => match &e.text {
-                Some(text) => f.text.insert(text),
-                None => return false,
-            },
-        }
-        self.field_changed();
         true
-    }
-
-    /// Copies the edited text into the page.
-    fn field_changed(&mut self) {
-        let t = self.tab();
-        if let Some(f) = &t.field {
-            let state = Arc::make_mut(&mut t.state);
-            state.set(f.node, "value", Some(f.text.text.clone()));
-            state.caret = f.text.cursor;
-        }
-        self.redraw();
     }
 
     fn reload_or_stop(&mut self) {
@@ -1029,10 +964,6 @@ impl App {
         self.find.as_mut().map(|f| &mut f.field).filter(|f| f.focused)
     }
 
-    fn bar_is_idle(&self) -> bool {
-        !self.address.focused && !self.find.as_ref().is_some_and(|f| f.field.focused)
-    }
-
     fn find_edited(&mut self) {
         if !self.address.focused && self.bar().is_some() {
             self.find_changed();
@@ -1074,27 +1005,17 @@ impl App {
                     }
                     self.find_edited();
                 }
-                "v" if self.tab().field.is_some() => {
+                "v" if self.tab().session.field.is_some() => {
                     let text = self.clipboard().and_then(|c| c.get_text().ok());
-                    if let (Some(text), Some(f)) = (text, &mut self.tab().field) {
+                    let session = &mut self.tab().session;
+                    if let (Some(text), Some(f)) = (text, &mut session.field) {
                         f.text.insert(&text);
+                        session.edited();
                     }
-                    self.field_changed();
                 }
                 "c" | "x" => {
                     let cut = c.eq_ignore_ascii_case("x");
-                    let t = &self.tabs[self.active];
-                    let secret = self.bar_is_idle()
-                        && t.page.as_ref().zip(t.field.as_ref()).is_some_and(|(p, f)| {
-                            p.doc.attr(f.node, "type").is_some_and(|t| t.eq_ignore_ascii_case("password"))
-                        });
-                    let edited = match self.bar() {
-                        Some(f) => Some(f),
-                        None => self.tab().field.as_mut().map(|f| &mut f.text),
-                    };
-                    let text = match edited {
-                        // Passwords stay in their field.
-                        Some(_) if secret => None,
+                    let text = match self.bar() {
                         Some(f) if f.all_selected => {
                             let text = f.text.clone();
                             if cut {
@@ -1103,11 +1024,17 @@ impl App {
                             Some(text)
                         }
                         Some(_) => None,
-                        None => self.selected_text(),
+                        None => {
+                            let t = self.tab();
+                            let page = t.page.clone();
+                            match page.and_then(|p| t.session.copy(&p.doc, cut)) {
+                                Some(text) => text,
+                                None => self.selected_text(),
+                            }
+                        }
                     };
                     if cut {
                         self.find_edited();
-                        self.field_changed();
                     }
                     if let (Some(text), Some(b)) = (text, self.clipboard()) {
                         let _ = b.set_text(text);
@@ -1116,7 +1043,7 @@ impl App {
                 "a" => {
                     if let Some(f) = self.bar() {
                         f.focus();
-                    } else if let Some(f) = &mut self.tab().field {
+                    } else if let Some(f) = &mut self.tab().session.field {
                         f.text.focus();
                     } else if let Some((text, _)) = self.text() {
                         self.tab().selection = text.all();
@@ -1131,6 +1058,29 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    fn modifiers(&self) -> Modifiers {
+        let m = &self.modifiers;
+        Modifiers { shift: m.shift_key(), ctrl: m.control_key(), alt: m.alt_key(), meta: m.super_key() }
+    }
+
+    fn named_key(&self, e: &KeyEvent) -> session::Key {
+        let key = match &e.logical_key {
+            Key::Named(NamedKey::Space) => " ".into(),
+            // The names are the same in the standard for scripts.
+            Key::Named(NamedKey::Super) => "Meta".into(),
+            Key::Named(n) => format!("{n:?}"),
+            Key::Character(c) => c.to_string(),
+            Key::Dead(_) => "Dead".into(),
+            Key::Unidentified(_) => "Unidentified".into(),
+        };
+        let code = match e.physical_key {
+            PhysicalKey::Code(c) => format!("{c:?}"),
+            PhysicalKey::Unidentified(_) => String::new(),
+        };
+        let text = e.text.as_ref().map(|t| t.to_string()).filter(|t| !t.chars().all(char::is_control));
+        session::Key { key, code, text, repeat: e.repeat, modifiers: self.modifiers() }
     }
 
     fn key(&mut self, e: &KeyEvent, event_loop: &ActiveEventLoop) {
@@ -1186,8 +1136,13 @@ impl App {
             self.redraw();
             return;
         }
-        if self.field_key(e) {
-            return;
+        let k = self.named_key(e);
+        let t = self.tab();
+        if let Some(page) = t.page.clone() {
+            let effect = t.session.key(&page.doc, &k);
+            if self.follow_up(effect) {
+                return;
+            }
         }
         let page = self.viewport().height * 0.9;
         match &e.logical_key {
@@ -1307,7 +1262,7 @@ impl ApplicationHandler<Event> for App {
             self.images_due = None;
             if let Some(page) = self.tab().page.clone() {
                 let (engine, proxy, viewport) = (self.engine.clone(), self.proxy.clone(), self.viewport());
-                let state = self.tab().state.clone();
+                let state = self.tab().session.state.clone();
                 std::thread::spawn(move || load_resources(&engine, &page, viewport, &state, &proxy));
             }
         }

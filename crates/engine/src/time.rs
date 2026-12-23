@@ -1,10 +1,16 @@
-//! Dates in HTTP headers.
+//! Dates in HTTP headers, and the time zone of the computer.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Seconds since 1970.
 pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Minutes that local time is ahead of UTC at a moment.
+pub fn zone_offset(t: i64) -> i32 {
+    use chrono::{Local, Offset, TimeZone};
+    Local.timestamp_opt(t, 0).single().map_or(0, |d| d.offset().fix().local_minus_utc() / 60)
 }
 
 /// Days since 1970 of a calendar date.

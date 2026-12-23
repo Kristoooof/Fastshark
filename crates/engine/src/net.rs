@@ -120,6 +120,41 @@ pub enum Kind {
     Style,
     Image,
     Font,
+    Script,
+}
+
+/// When cookies go along with a request of a script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Credentials {
+    Omit,
+    SameOrigin,
+    Include,
+}
+
+/// A request made by a script.
+pub struct Fetch<'a> {
+    pub url: Url,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub credentials: Credentials,
+    /// Without it, the script may send to other sites but not see the answer.
+    pub cors: bool,
+    /// The page of the script.
+    pub page: &'a Url,
+    pub partition: &'a str,
+    pub reload: bool,
+}
+
+pub struct Fetched {
+    pub url: Url,
+    pub redirected: bool,
+    pub status: u16,
+    pub status_text: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// The script must not see anything of the answer.
+    pub opaque: bool,
 }
 
 impl Net {
@@ -238,6 +273,7 @@ impl Net {
         let accept = match r.kind {
             Kind::Document => "text/html,application/xhtml+xml;q=0.9,image/webp,*/*;q=0.8",
             Kind::Style => "text/css,*/*;q=0.1",
+            Kind::Script => "*/*",
             Kind::Font => "font/woff2,font/woff;q=0.9,*/*;q=0.5",
             Kind::Image => "image/webp,image/svg+xml,image/png,image/jpeg,image/gif;q=0.9,*/*;q=0.5",
         };
@@ -271,7 +307,284 @@ impl Net {
     }
 }
 
-fn start() -> Result<Transport, String> {
+/// Headers a script may not set, because servers rely on them.
+fn is_forbidden(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "accept-charset",
+        "accept-encoding",
+        "access-control-request-headers",
+        "access-control-request-method",
+        "connection",
+        "content-length",
+        "cookie",
+        "cookie2",
+        "date",
+        "dnt",
+        "expect",
+        "host",
+        "keep-alive",
+        "origin",
+        "referer",
+        "set-cookie",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "via",
+    ];
+    NAMES.contains(&name) || name.starts_with("proxy-") || name.starts_with("sec-")
+}
+
+/// Headers that need no permission from another site.
+fn is_simple(name: &str, value: &str) -> bool {
+    match name {
+        "accept" | "accept-language" | "content-language" => value.len() <= 128,
+        "content-type" => {
+            let mime = value.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+            matches!(mime.as_str(), "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain")
+        }
+        _ => false,
+    }
+}
+
+fn header_of(h: &HeaderMap, name: &str) -> String {
+    h.get(name).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).unwrap_or_default()
+}
+
+/// Whether the other site lets the page see its answer.
+fn allows(h: &HeaderMap, origin: &str, with_cookies: bool) -> bool {
+    let allowed = header_of(h, "access-control-allow-origin");
+    let allowed = allowed.trim();
+    if with_cookies {
+        return allowed == origin && header_of(h, "access-control-allow-credentials").trim() == "true";
+    }
+    allowed == "*" || allowed == origin
+}
+
+impl Net {
+    /// Requests of scripts, under the rules for talking to other sites.
+    pub fn fetch(&self, f: &Fetch) -> Result<Fetched, String> {
+        let mut url = f.url.clone();
+        url.set_fragment(None);
+        if url.scheme() == "data" {
+            let r = data(&url).ok_or("hibás data: cím")?;
+            return Ok(Fetched {
+                url,
+                redirected: false,
+                status: 200,
+                status_text: "OK".into(),
+                headers: vec![("content-type".into(), r.content_type)],
+                body: r.body,
+                opaque: false,
+            });
+        }
+        let mut origin = f.page.origin().ascii_serialization();
+        let (mut method, mut body) = (f.method.clone(), f.body.clone());
+        let mut headers: Vec<(String, String)> = f
+            .headers
+            .iter()
+            .map(|(n, v)| (n.to_ascii_lowercase(), v.clone()))
+            .filter(|(n, _)| !is_forbidden(n))
+            .collect();
+        // Once another site was involved, the answers of the own one need a permission too.
+        let mut left = false;
+        for hop in 0..20 {
+            if !matches!(url.scheme(), "http" | "https") {
+                return Err(format!("nem támogatott protokoll: {}", url.scheme()));
+            }
+            if f.page.scheme() == "https" && url.scheme() == "http" {
+                url.set_scheme("https").map_err(|()| "titkosítatlan cím")?;
+            }
+            let same = url.origin() == f.page.origin() && !left;
+            left |= !same;
+            let with_cookies = match f.credentials {
+                Credentials::Omit => false,
+                Credentials::SameOrigin => same,
+                Credentials::Include => true,
+            };
+            let simple =
+                matches!(method.as_str(), "GET" | "HEAD" | "POST") && headers.iter().all(|(n, v)| is_simple(n, v));
+            if !same && !simple {
+                if !f.cors {
+                    return Err("ehhez a másik webhely engedélye kellene".into());
+                }
+                self.ask_permission(&url, &origin, &method, &headers, with_cookies)?;
+            }
+            // Answers for other origins carry their permission in headers that the cache does not keep.
+            let cache = self.cache.as_ref().filter(|_| same && with_cookies && method == "GET" && headers.is_empty());
+            let cached = cache.and_then(|c| c.get(f.partition, url.as_str())).filter(|_| !f.reload);
+            let from_cache = |e: Entry, url: Url| Fetched {
+                url,
+                redirected: hop > 0,
+                status: 200,
+                status_text: "OK".into(),
+                headers: vec![
+                    ("content-type".into(), e.content_type),
+                    ("etag".into(), e.etag),
+                    ("last-modified".into(), e.last_modified),
+                ],
+                body: e.body,
+                opaque: false,
+            };
+            if let Some(e) = cached.as_ref().filter(|e| e.fresh_until > time::now()) {
+                return Ok(from_cache(e.clone(), url));
+            }
+            let mut all = HeaderMap::new();
+            let mut set = |name: &str, value: &str| {
+                if let (Ok(n), Ok(v)) =
+                    (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_bytes(value.as_bytes()))
+                    && !value.is_empty()
+                {
+                    all.insert(n, v);
+                }
+            };
+            set("accept", "*/*");
+            set("accept-language", self.language.as_deref().unwrap_or_default());
+            headers.iter().for_each(|(n, v)| set(n, v));
+            set("referer", &referer(f.page, &url).unwrap_or_default());
+            if !same || !matches!(method.as_str(), "GET" | "HEAD") {
+                set("origin", &origin);
+            }
+            if with_cookies {
+                let cross_site = partition(f.page) != partition(&url);
+                let from = Origin { partition: f.partition, cross_site, safe_navigation: false };
+                set("cookie", &self.cookies.header(&url, from).unwrap_or_default());
+            }
+            if let Some(e) = &cached {
+                set("if-none-match", &e.etag);
+                set("if-modified-since", &e.last_modified);
+            }
+            let t = self.transport()?;
+            let verb = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| "hibás metódus")?;
+            let mut request = t.client.request(verb, url.clone()).headers(all);
+            if let Some(b) = &body {
+                request = request.body(b.clone());
+            }
+            let res = t.runtime.block_on(async { request.send().await }).map_err(|e| explain(&e))?;
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            let status = res.status();
+            let head = res.headers().clone();
+            if with_cookies {
+                for c in head.get_all("set-cookie") {
+                    self.cookies.set(&String::from_utf8_lossy(c.as_bytes()), &url, f.partition);
+                }
+            }
+            if !same && f.cors && !allows(&head, &origin, with_cookies) {
+                return Err("a másik webhely nem engedi, hogy ez az oldal lássa a válaszát".into());
+            }
+            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) && head.contains_key("location") {
+                let next = url.join(header_of(&head, "location").trim()).map_err(|e| e.to_string())?;
+                if next.origin() != url.origin() {
+                    // The next site must not learn secrets meant for this one.
+                    headers.retain(|(n, _)| n != "authorization");
+                    if !same {
+                        origin = "null".into();
+                    }
+                }
+                let to_get =
+                    status == 303 && method != "HEAD" || matches!(status.as_u16(), 301 | 302) && method == "POST";
+                if to_get {
+                    (method, body) = ("GET".into(), None);
+                    headers.retain(|(n, _)| !n.starts_with("content-"));
+                }
+                url = next;
+                continue;
+            }
+            let handle = t.runtime.handle().clone();
+            let p = policy(
+                &header_of(&head, "cache-control"),
+                &header_of(&head, "expires"),
+                &header_of(&head, "vary"),
+                &header_of(&head, "last-modified"),
+            );
+            let fresh_until = time::now() + p.fresh.unwrap_or(0);
+            if let (304, Some(mut e), Some(cache)) = (status.as_u16(), cached, cache) {
+                e.fresh_until = fresh_until;
+                cache.put(f.partition, url.as_str(), &e);
+                return Ok(from_cache(e, url));
+            }
+            let body = read(Body { response: res, handle, rest: Default::default() })?;
+            self.bytes.fetch_add(body.len() as u64, Ordering::Relaxed);
+            if let Some(cache) = cache
+                && status == 200
+                && p.store
+            {
+                let e = Entry {
+                    fresh_until,
+                    etag: header_of(&head, "etag"),
+                    last_modified: header_of(&head, "last-modified"),
+                    content_type: header_of(&head, "content-type"),
+                    body: body.clone(),
+                };
+                if fresh_until > time::now() || !e.etag.is_empty() || !e.last_modified.is_empty() {
+                    cache.put(f.partition, url.as_str(), &e);
+                }
+            }
+            let exposed = header_of(&head, "access-control-expose-headers").to_ascii_lowercase();
+            let exposed: Vec<&str> = exposed.split(',').map(str::trim).collect();
+            let visible = |n: &str| {
+                let basic = ["cache-control", "content-language", "content-length", "content-type", "expires"];
+                let basic = basic.contains(&n) || matches!(n, "last-modified" | "pragma");
+                !n.starts_with("set-cookie")
+                    && (same || basic || exposed.contains(&n) || !with_cookies && exposed.contains(&"*"))
+            };
+            let opaque = !same && !f.cors;
+            return Ok(Fetched {
+                url,
+                redirected: hop > 0,
+                status: if opaque { 0 } else { status.as_u16() },
+                status_text: status.canonical_reason().unwrap_or_default().into(),
+                headers: head
+                    .iter()
+                    .filter(|(n, _)| !opaque && visible(n.as_str()))
+                    .map(|(n, v)| (n.to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
+                    .collect(),
+                body: if opaque { Vec::new() } else { body },
+                opaque,
+            });
+        }
+        Err("túl sok átirányítás".into())
+    }
+
+    /// Asks another site whether it wants to get such a request at all.
+    fn ask_permission(
+        &self,
+        url: &Url,
+        origin: &str,
+        method: &str,
+        headers: &[(String, String)],
+        with_cookies: bool,
+    ) -> Result<(), String> {
+        let mut names: Vec<&str> = headers.iter().filter(|(n, v)| !is_simple(n, v)).map(|(n, _)| n.as_str()).collect();
+        names.sort_unstable();
+        let mut all = HeaderMap::new();
+        let list = names.join(",");
+        let pairs =
+            [("origin", origin), ("access-control-request-method", method), ("access-control-request-headers", &list)];
+        for (n, v) in pairs {
+            if let Ok(v) = HeaderValue::from_str(v)
+                && !v.is_empty()
+            {
+                all.insert(n, v);
+            }
+        }
+        let t = self.transport()?;
+        let request = t.client.request(reqwest::Method::OPTIONS, url.clone()).headers(all);
+        let res = t.runtime.block_on(async { request.send().await }).map_err(|e| explain(&e))?;
+        let h = res.headers();
+        let lists = |name: &str, what: &str| {
+            let v = header_of(h, name).to_ascii_lowercase();
+            v.split(',').map(str::trim).any(|x| x == what.to_ascii_lowercase() || x == "*" && !with_cookies)
+        };
+        let ok = res.status().is_success()
+            && allows(h, origin, with_cookies)
+            && (matches!(method, "GET" | "HEAD" | "POST") || lists("access-control-allow-methods", method))
+            && names.iter().all(|n| lists("access-control-allow-headers", n));
+        if ok { Ok(()) } else { Err("a másik webhely nem engedélyezi ezt a kérést".into()) }
+    }
+}
+
+pub fn user_agent() -> String {
     let os = if cfg!(target_os = "windows") {
         "Windows NT 10.0; Win64; x64"
     } else if cfg!(target_os = "macos") {
@@ -279,6 +592,10 @@ fn start() -> Result<Transport, String> {
     } else {
         "X11; Linux x86_64"
     };
+    format!("Mozilla/5.0 ({os}) Fastshark/{}", env!("CARGO_PKG_VERSION"))
+}
+
+fn start() -> Result<Transport, String> {
     // Fails only if one is installed already, which is just as good.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -288,7 +605,7 @@ fn start() -> Result<Transport, String> {
         .build()
         .map_err(|e| e.to_string())?;
     let client = reqwest::Client::builder()
-        .user_agent(format!("Mozilla/5.0 ({os}) Fastshark/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(user_agent())
         // Redirects are followed here, because each step has its own cookies.
         .redirect(reqwest::redirect::Policy::none())
         .referer(false)

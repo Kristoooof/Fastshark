@@ -1,0 +1,636 @@
+//! `element.style` and `getComputedStyle`.
+
+use super::nodes::{arg_text, set_attr, text_value};
+use super::world;
+use crate::css::color::Color;
+use crate::css::property::{Display, LineHeight, Size, parse_declaration};
+use crate::css::syntax::scan_until;
+use crate::css::values::Lp;
+use crate::dom::NodeId;
+use crate::style::ComputedStyle;
+
+use fastshark_js::object::{HostClass, Kind, Native, Res};
+use fastshark_js::realm::Proto;
+use fastshark_js::value::{Key, Obj, Value};
+use fastshark_js::vm::{Call, Vm};
+use std::sync::Arc;
+
+/// Properties by the names of CSS. Those the engine does not show yet are here
+/// as well, because pages set them and read them back.
+const NAMES: &str = "align-content align-items align-self all animation animation-delay animation-direction \
+animation-duration animation-fill-mode animation-iteration-count animation-name animation-play-state \
+animation-timing-function appearance aspect-ratio backdrop-filter backface-visibility background \
+background-attachment background-blend-mode background-clip background-color background-image background-origin \
+background-position background-position-x background-position-y background-repeat background-size block-size border \
+border-block border-block-color border-block-end border-block-start border-block-style border-block-width \
+border-bottom border-bottom-color border-bottom-left-radius border-bottom-right-radius border-bottom-style \
+border-bottom-width border-collapse border-color border-image border-image-source border-inline border-inline-end \
+border-inline-end-color border-inline-end-width border-inline-start border-inline-start-color \
+border-inline-start-width border-left border-left-color border-left-style border-left-width border-radius \
+border-right border-right-color border-right-style border-right-width border-spacing border-style border-top \
+border-top-color border-top-left-radius border-top-right-radius border-top-style border-top-width border-width bottom \
+box-shadow box-sizing break-after break-before break-inside caption-side caret-color clear clip clip-path clip-rule \
+color color-scheme column-count column-fill column-gap column-rule column-span column-width columns contain \
+contain-intrinsic-size container container-name container-type content content-visibility counter-increment \
+counter-reset cursor direction display empty-cells fill fill-opacity fill-rule filter flex flex-basis flex-direction \
+flex-flow flex-grow flex-shrink flex-wrap float font font-family font-feature-settings font-kerning font-size \
+font-stretch font-style font-variant font-variant-numeric font-variation-settings font-weight gap grid grid-area \
+grid-auto-columns grid-auto-flow grid-auto-rows grid-column grid-column-end grid-column-gap grid-column-start \
+grid-gap grid-row grid-row-end grid-row-gap grid-row-start grid-template grid-template-areas grid-template-columns \
+grid-template-rows height hyphens image-rendering inline-size inset inset-block inset-block-end inset-block-start \
+inset-inline inset-inline-end inset-inline-start isolation justify-content justify-items justify-self left \
+letter-spacing line-break line-height list-style list-style-image list-style-position list-style-type margin \
+margin-block margin-block-end margin-block-start margin-bottom margin-inline margin-inline-end margin-inline-start \
+margin-left margin-right margin-top mask mask-image mask-position mask-repeat mask-size max-block-size max-height \
+max-inline-size max-width min-block-size min-height min-inline-size min-width mix-blend-mode object-fit \
+object-position offset opacity order orphans outline outline-color outline-offset outline-style outline-width \
+overflow overflow-anchor overflow-wrap overflow-x overflow-y overscroll-behavior overscroll-behavior-x \
+overscroll-behavior-y padding padding-block padding-block-end padding-block-start padding-bottom padding-inline \
+padding-inline-end padding-inline-start padding-left padding-right padding-top page-break-after page-break-before \
+page-break-inside paint-order perspective perspective-origin place-content place-items place-self pointer-events \
+position quotes resize right rotate row-gap scale scroll-behavior scroll-margin scroll-margin-top scroll-padding \
+scroll-padding-top scroll-snap-align scroll-snap-stop scroll-snap-type scrollbar-color scrollbar-gutter \
+scrollbar-width shape-outside src stroke stroke-dasharray stroke-dashoffset stroke-linecap stroke-linejoin \
+stroke-opacity stroke-width tab-size table-layout text-align text-align-last text-anchor text-decoration \
+text-decoration-color text-decoration-line text-decoration-skip-ink text-decoration-style text-decoration-thickness \
+text-emphasis text-indent text-justify text-orientation text-overflow text-rendering text-shadow text-size-adjust \
+text-transform text-underline-offset text-wrap top touch-action transform transform-box transform-origin \
+transform-style transition transition-delay transition-duration transition-property transition-timing-function \
+translate unicode-bidi user-select vertical-align view-transition-name visibility white-space widows width \
+will-change word-break word-spacing word-wrap writing-mode z-index zoom -webkit-appearance -webkit-box-orient \
+-webkit-box-shadow -webkit-font-smoothing -webkit-line-clamp -webkit-mask-image -webkit-tap-highlight-color \
+-webkit-text-fill-color -webkit-text-size-adjust -webkit-text-stroke -webkit-transform -webkit-transition \
+-webkit-user-select -webkit-overflow-scrolling -webkit-animation";
+
+fn is_property(name: &str) -> bool {
+    static ALL: std::sync::OnceLock<std::collections::HashSet<&str>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| NAMES.split_ascii_whitespace().collect()).contains(name)
+}
+
+/// `backgroundColor` and `background-color` are both fine.
+fn css_name(name: &str) -> Option<String> {
+    if name == "cssFloat" {
+        return Some("float".into());
+    }
+    let mut out = String::with_capacity(name.len() + 4);
+    if name.starts_with("webkit") {
+        out.push('-');
+    }
+    for c in name.chars() {
+        if c.is_ascii_uppercase() {
+            out.push('-');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    is_property(&out).then_some(out)
+}
+
+struct Entry {
+    name: String,
+    value: String,
+    important: bool,
+}
+
+/// The declarations of a `style` attribute as they are written.
+fn entries(text: &str) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    let mut pos = 0;
+    while pos < text.len() {
+        let end = scan_until(text, pos, b";");
+        if let Some((name, value)) = text[pos..end].split_once(':') {
+            let name = name.trim();
+            let name = if name.starts_with("--") { name.to_string() } else { name.to_ascii_lowercase() };
+            let value = value.trim();
+            let (value, important) = match value.rfind('!') {
+                Some(i) if value[i + 1..].trim().eq_ignore_ascii_case("important") => (value[..i].trim(), true),
+                _ => (value, false),
+            };
+            if !name.is_empty() {
+                out.retain(|e| e.name != name);
+                out.push(Entry { name, value: value.into(), important });
+            }
+        }
+        pos = end + 1;
+    }
+    out
+}
+
+fn text_of(all: &[Entry]) -> String {
+    let one = |e: &Entry| format!("{}: {}{};", e.name, e.value, if e.important { " !important" } else { "" });
+    all.iter().map(one).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a browser would accept the value.
+fn is_valid(name: &str, value: &str) -> bool {
+    if name.starts_with("--") || value.contains("var(") {
+        return true;
+    }
+    if matches!(value, "inherit" | "initial" | "unset" | "revert") {
+        return true;
+    }
+    let balanced = value.matches('(').count() == value.matches(')').count();
+    // For these the parser knows every value there is.
+    let known = matches!(
+        name,
+        "display"
+            | "position"
+            | "width"
+            | "height"
+            | "min-width"
+            | "min-height"
+            | "max-width"
+            | "max-height"
+            | "color"
+            | "background-color"
+            | "opacity"
+            | "z-index"
+            | "float"
+            | "clear"
+            | "visibility"
+            | "flex-direction"
+            | "flex-wrap"
+            | "top"
+            | "left"
+            | "right"
+            | "bottom"
+            | "margin-top"
+            | "margin-left"
+            | "margin-right"
+            | "margin-bottom"
+            | "padding-top"
+            | "padding-left"
+            | "padding-right"
+            | "padding-bottom"
+            | "text-align"
+            | "font-size"
+            | "box-sizing"
+            | "order"
+            | "flex-grow"
+            | "flex-shrink"
+    );
+    balanced && !value.contains([';', '{', '}']) && (!known || !parse_declaration(name, value).is_empty())
+}
+
+/// Longhands that a shorthand sets.
+fn is_part(long: &str, short: &str) -> bool {
+    long.strip_prefix(short).is_some_and(|r| r.starts_with('-'))
+        && matches!(
+            short,
+            "margin"
+                | "padding"
+                | "border"
+                | "background"
+                | "flex"
+                | "font"
+                | "transition"
+                | "animation"
+                | "overflow"
+                | "outline"
+                | "list-style"
+                | "text-decoration"
+                | "border-top"
+                | "border-left"
+                | "border-right"
+                | "border-bottom"
+                | "mask"
+                | "inset"
+        )
+}
+
+fn write(vm: &mut Vm, id: NodeId, name: &str, value: &str, important: bool) {
+    let old = world(vm).doc().attr(id, "style").unwrap_or_default().to_string();
+    let mut all = entries(&old);
+    let value = value.trim();
+    if value.is_empty() {
+        all.retain(|e| e.name != name && !is_part(&e.name, name));
+    } else if !is_valid(name, value) {
+        return;
+    } else {
+        all.retain(|e| !is_part(&e.name, name));
+        let new = Entry { name: name.into(), value: value.into(), important };
+        match all.iter().position(|e| e.name == name) {
+            // What comes later wins, so a shorthand after it would undo the change.
+            Some(i) if !all[i..].iter().any(|e| is_part(name, &e.name)) => all[i] = new,
+            i => {
+                i.map(|i| all.remove(i));
+                all.push(new);
+            }
+        }
+    }
+    let new = text_of(&all);
+    if new != old {
+        if new.is_empty() && old.is_empty() {
+            return;
+        }
+        set_attr(vm, id, "style", Some(&new));
+    }
+}
+
+fn read(text: &str, name: &str) -> String {
+    let all = entries(text);
+    if let Some(e) = all.iter().find(|e| e.name == name) {
+        return e.value.clone();
+    }
+    // Taken out of the shorthand around it.
+    let sides = ["top", "right", "bottom", "left"];
+    if let Some((short, side)) = name.rsplit_once('-')
+        && let Some(i) = sides.iter().position(|s| *s == side)
+        && let Some(e) = all.iter().find(|e| e.name == short && matches!(short, "margin" | "padding"))
+    {
+        let v: Vec<&str> = e.value.split_ascii_whitespace().collect();
+        let pick = [0, 1, 2, 3].map(|k: usize| v.get(k).or(v.get(k % 2)).or(v.first()).copied().unwrap_or_default());
+        return pick[i].into();
+    }
+    String::new()
+}
+
+pub static STYLE: HostClass =
+    HostClass { name: "CSSStyleDeclaration", get: Some(get), set: Some(set), delete: None, keys: None };
+pub static COMPUTED: HostClass =
+    HostClass { name: "CSSStyleDeclaration", get: Some(get), set: Some(refuse), delete: None, keys: Some(names) };
+
+fn names(vm: &mut Vm, _: Obj) -> Vec<Key> {
+    NAMES.split_ascii_whitespace().map(|n| vm.heap.key(n)).collect()
+}
+
+enum Of {
+    Inline(NodeId),
+    Computed(NodeId, bool),
+}
+
+fn target(vm: &Vm, v: &Value) -> Option<Of> {
+    match vm.heap.kind(v.as_obj()?) {
+        Kind::Host(c, id) if std::ptr::eq(*c, &STYLE) => Some(Of::Inline(NodeId(*id as u32))),
+        Kind::Host(c, id) if std::ptr::eq(*c, &COMPUTED) => Some(Of::Computed(NodeId((*id >> 1) as u32), id & 1 == 1)),
+        _ => None,
+    }
+}
+
+fn lookup(vm: &mut Vm, of: &Of, name: &str) -> String {
+    match of {
+        Of::Inline(id) => read(world(vm).doc().attr(*id, "style").unwrap_or_default(), name),
+        Of::Computed(id, before) => computed(vm, *id, *before, name),
+    }
+}
+
+fn get(vm: &mut Vm, o: Obj, key: Key) -> Res<Option<Value>> {
+    if vm.is_symbol(key) || key.as_index().is_some() {
+        return Ok(None);
+    }
+    let name = vm.key_value(key);
+    let Some(name) = css_name(&vm.display(&name)) else { return Ok(None) };
+    let Some(of) = target(vm, &Value::Obj(o)) else { return Ok(None) };
+    let s = lookup(vm, &of, &name);
+    Ok(Some(text_value(&s)))
+}
+
+fn set(vm: &mut Vm, o: Obj, key: Key, v: &Value) -> Res<bool> {
+    if vm.is_symbol(key) {
+        return Ok(false);
+    }
+    let name = vm.key_value(key);
+    let Some(name) = css_name(&vm.display(&name)) else { return Ok(false) };
+    let value = if matches!(v, Value::Null) { String::new() } else { vm.to_str(v)?.to_text() };
+    if let Some(Of::Inline(id)) = target(vm, &Value::Obj(o))
+        && !value.contains("!important")
+    {
+        write(vm, id, &name, &value, false);
+    }
+    Ok(true)
+}
+
+fn refuse(vm: &mut Vm, _: Obj, _: Key, _: &Value) -> Res<bool> {
+    Err(super::nodes::exception(
+        vm,
+        "NoModificationAllowedError",
+        "These styles are computed, and therefore read-only.",
+    ))
+}
+
+fn of(vm: &mut Vm, c: Call) -> Res<Of> {
+    let v = vm.this(c);
+    target(vm, &v).ok_or_else(|| vm.type_error("Illegal invocation"))
+}
+
+fn arg_property(vm: &mut Vm, c: Call) -> Res<String> {
+    let name = arg_text(vm, c, 0)?;
+    Ok(if name.starts_with("--") { name } else { name.to_ascii_lowercase() })
+}
+
+fn property_value(vm: &mut Vm, c: Call) -> Res {
+    let (of, name) = (of(vm, c)?, arg_property(vm, c)?);
+    let s = lookup(vm, &of, &name);
+    Ok(text_value(&s))
+}
+
+fn property_priority(vm: &mut Vm, c: Call) -> Res {
+    let (of, name) = (of(vm, c)?, arg_property(vm, c)?);
+    let Of::Inline(id) = of else { return Ok(text_value("")) };
+    let all = entries(world(vm).doc().attr(id, "style").unwrap_or_default());
+    Ok(text_value(if all.iter().any(|e| e.name == name && e.important) { "important" } else { "" }))
+}
+
+fn set_property(vm: &mut Vm, c: Call) -> Res {
+    let (of, name) = (of(vm, c)?, arg_property(vm, c)?);
+    let value = if vm.arg(c, 1).is_nullish() { String::new() } else { arg_text(vm, c, 1)? };
+    let important = !vm.arg(c, 2).is_nullish() && arg_text(vm, c, 2)?.eq_ignore_ascii_case("important");
+    if let Of::Inline(id) = of
+        && (name.starts_with("--") || is_property(&name))
+    {
+        write(vm, id, &name, &value, important);
+    }
+    Ok(Value::Undefined)
+}
+
+fn remove_property(vm: &mut Vm, c: Call) -> Res {
+    let old = property_value(vm, c)?;
+    if let (Of::Inline(id), name) = (of(vm, c)?, arg_property(vm, c)?) {
+        write(vm, id, &name, "", false);
+    }
+    Ok(old)
+}
+
+fn css_text(vm: &mut Vm, c: Call) -> Res {
+    let Of::Inline(id) = of(vm, c)? else { return Ok(text_value("")) };
+    let s = text_of(&entries(world(vm).doc().attr(id, "style").unwrap_or_default()));
+    Ok(text_value(&s))
+}
+
+fn set_css_text(vm: &mut Vm, c: Call) -> Res {
+    if let Of::Inline(id) = of(vm, c)? {
+        let s = arg_text(vm, c, 0)?;
+        set_attr(vm, id, "style", Some(&s));
+    }
+    Ok(Value::Undefined)
+}
+
+fn length_of(vm: &mut Vm, c: Call) -> Res {
+    let n = match of(vm, c)? {
+        Of::Inline(id) => entries(world(vm).doc().attr(id, "style").unwrap_or_default()).len(),
+        Of::Computed(..) => NAMES.split_ascii_whitespace().count(),
+    };
+    Ok(Value::Num(n as f64))
+}
+
+fn item(vm: &mut Vm, c: Call) -> Res {
+    let i = vm.arg(c, 0);
+    let i = vm.to_number(&i)? as usize;
+    let name = match of(vm, c)? {
+        Of::Inline(id) => entries(world(vm).doc().attr(id, "style").unwrap_or_default()).get(i).map(|e| e.name.clone()),
+        Of::Computed(..) => NAMES.split_ascii_whitespace().nth(i).map(str::to_string),
+    };
+    Ok(text_value(&name.unwrap_or_default()))
+}
+
+pub fn install(vm: &mut Vm) -> Value {
+    let illegal: Native = |vm, _| Err(vm.type_error("Illegal constructor"));
+    let proto = vm.new_object(Proto::Object, Kind::Ordinary);
+    let c = vm.constructor_for("CSSStyleDeclaration", 0, illegal, proto);
+    vm.methods(
+        proto,
+        &[
+            ("getPropertyValue", 1, property_value),
+            ("getPropertyPriority", 1, property_priority),
+            ("setProperty", 2, set_property),
+            ("removeProperty", 1, remove_property),
+            ("item", 1, item),
+        ],
+    );
+    for (name, get, set) in [("cssText", css_text as Native, Some(set_css_text as Native)), ("length", length_of, None)]
+    {
+        let key = vm.heap.key(name);
+        vm.accessor(proto, key, name, get, set);
+    }
+    vm.tag(proto, "CSSStyleDeclaration");
+    world(vm).style_proto = Some(proto);
+    Value::Obj(c)
+}
+
+// ---- Computed values as text ----
+
+fn number(n: f32) -> String {
+    let r = (f64::from(n) * 1e4).round() / 1e4;
+    if r == 0.0 { "0".into() } else { format!("{r}") }
+}
+
+fn px(n: f32) -> String {
+    number(n) + "px"
+}
+
+fn color(c: Color) -> String {
+    let v = c.0;
+    let (a, r, g, b) = (v >> 24, v >> 16 & 255, v >> 8 & 255, v & 255);
+    match a {
+        255 => format!("rgb({r}, {g}, {b})"),
+        a => format!("rgba({r}, {g}, {b}, {})", number((a as f32 / 255.0 * 1000.0).round() / 1000.0)),
+    }
+}
+
+fn lp(l: &Lp) -> String {
+    match l {
+        Lp::Linear { px: p, pct } if *pct == 0.0 => px(*p),
+        Lp::Linear { px: p, pct } if *p == 0.0 => number(*pct) + "%",
+        Lp::Linear { px: p, pct } => format!("calc({}% + {}px)", number(*pct), number(*p)),
+        other => px(other.resolve(0.0)),
+    }
+}
+
+fn size(s: &Size, none: &str) -> String {
+    match s {
+        Size::Auto => none.into(),
+        Size::Len(l) => lp(l),
+        Size::MinContent => "min-content".into(),
+        Size::MaxContent => "max-content".into(),
+        Size::FitContent => "fit-content".into(),
+    }
+}
+
+fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
+    if !world(vm).is_connected(id) {
+        return String::new();
+    }
+    let styles = world(vm).styles();
+    let s: Option<Arc<ComputedStyle>> =
+        if pseudo { styles.pseudo(id, crate::css::selector::Pseudo::Before).cloned() } else { styles.get(id).cloned() };
+    // Inside of something that is not shown there are no styles; the few that
+    // are asked for then come from the parent.
+    let hidden = s.is_none();
+    let s = s.unwrap_or_else(|| ComputedStyle::initial().clone());
+    if hidden && name == "display" {
+        return "block".into();
+    }
+    if name.starts_with("--") {
+        return s.variable(name).unwrap_or_default().trim().into();
+    }
+    let used = |vm: &mut Vm| world(vm).measure(id).map(|b| (b.w, b.h));
+    let side = |n: &str| ["top", "right", "bottom", "left"].iter().position(|s| *s == n);
+    let four = |v: [String; 4]| {
+        if v[1] != v[3] {
+            v.join(" ")
+        } else if v[0] != v[2] {
+            v[..3].join(" ")
+        } else if v[0] != v[1] {
+            v[..2].join(" ")
+        } else {
+            v[0].clone()
+        }
+    };
+    let edges = |s: &ComputedStyle| {
+        let b = s.borders();
+        let p = |i: usize| s.padding[i].resolve(0.0);
+        (b[1] + b[3] + p(1) + p(3), b[0] + b[2] + p(0) + p(2))
+    };
+    match name {
+        "display" => s.display.text().into(),
+        "position" => s.position.text().into(),
+        "float" => s.float.text().into(),
+        "clear" => s.clear.text().into(),
+        "visibility" => if s.hidden { "hidden" } else { "visible" }.into(),
+        "opacity" => number(s.opacity),
+        "z-index" => s.z_index.map_or("auto".into(), |z| z.to_string()),
+        "color" | "fill" | "stroke" | "caret-color" | "outline-color" => color(s.color),
+        "background-color" => color(s.background_color()),
+        "background-image" => {
+            let url = s.layers.iter().flat_map(|l| l.urls()).next();
+            url.map_or("none".into(), |u| format!("url(\"{u}\")"))
+        }
+        "font-size" => px(s.font_size),
+        "font-family" => s.font_family.to_string(),
+        "font-weight" => s.font_weight.to_string(),
+        "font-style" => if s.italic { "italic" } else { "normal" }.into(),
+        "line-height" => match &s.line_height {
+            LineHeight::Normal => "normal".into(),
+            LineHeight::Factor(f) => px(f * s.font_size),
+            LineHeight::Px(p) => px(*p),
+        },
+        "letter-spacing" => {
+            if s.letter_spacing == 0.0 {
+                "normal".into()
+            } else {
+                px(s.letter_spacing)
+            }
+        }
+        "text-align" => s.text_align.text().into(),
+        "text-transform" => s.text_transform.text().into(),
+        "text-indent" => lp(&s.text_indent),
+        "white-space" => s.white_space.text().into(),
+        "direction" => if s.rtl { "rtl" } else { "ltr" }.into(),
+        "text-decoration" | "text-decoration-line" => if s.underline {
+            "underline"
+        } else if s.line_through {
+            "line-through"
+        } else {
+            "none"
+        }
+        .into(),
+        "box-sizing" => if s.border_box { "border-box" } else { "content-box" }.into(),
+        "overflow" | "overflow-x" | "overflow-y" => if s.scroll {
+            "auto"
+        } else if s.clip {
+            "hidden"
+        } else {
+            "visible"
+        }
+        .into(),
+        "flex-direction" => s.flex_direction.text().into(),
+        "flex-wrap" => s.flex_wrap.text().into(),
+        "flex-grow" => number(s.flex_grow),
+        "flex-shrink" => number(s.flex_shrink),
+        "flex-basis" => size(&s.flex_basis, "auto"),
+        "order" => s.order.to_string(),
+        "align-items" => s.align_items.text().into(),
+        "align-self" => s.align_self.text().into(),
+        "align-content" => s.align_content.text().into(),
+        "justify-content" => s.justify_content.text().into(),
+        "justify-items" => s.justify_items.text().into(),
+        "justify-self" => s.justify_self.text().into(),
+        "row-gap" | "grid-row-gap" => lp(&s.row_gap),
+        "column-gap" | "grid-column-gap" => lp(&s.column_gap),
+        "gap" | "grid-gap" => format!("{} {}", lp(&s.row_gap), lp(&s.column_gap)),
+        "object-fit" => s.object_fit.text().into(),
+        "list-style-type" => s.list_style.text().into(),
+        "border-collapse" => if s.border_collapse { "collapse" } else { "separate" }.into(),
+        "transform" => {
+            let (w, h) = used(vm).unwrap_or_default();
+            s.transform
+                .as_ref()
+                .and_then(|t| t.own_matrix(w, h))
+                .map_or("none".into(), |m| format!("matrix({})", m.map(number).join(", ")))
+        }
+        "content" => {
+            if pseudo && !hidden { styles.generated(id, crate::css::selector::Pseudo::Before) } else { "normal" }.into()
+        }
+        "width" | "height" => {
+            let own = if name == "width" { &s.width } else { &s.height };
+            let shown = !matches!(s.display, Display::None | Display::Contents) && !hidden && !pseudo;
+            match used(vm).filter(|_| shown && (s.display != Display::Inline)) {
+                Some((w, h)) => {
+                    let (x, y) = if s.border_box { (0.0, 0.0) } else { edges(&s) };
+                    px(if name == "width" { w - x } else { h - y }.max(0.0))
+                }
+                None => size(own, "auto"),
+            }
+        }
+        "min-width" => size(&s.min_width, "auto"),
+        "min-height" => size(&s.min_height, "auto"),
+        "max-width" => size(&s.max_width, "none"),
+        "max-height" => size(&s.max_height, "none"),
+        "margin" => four([0, 1, 2, 3].map(|i| size(&s.margin[i], "0px"))),
+        "padding" => four([0, 1, 2, 3].map(|i| lp(&s.padding[i]))),
+        "border-width" => four(s.borders().map(px)),
+        "border-radius" => four([0, 1, 2, 3].map(|i| lp(&s.radius[i]))),
+        "border-top-left-radius" => lp(&s.radius[0]),
+        "border-top-right-radius" => lp(&s.radius[1]),
+        "border-bottom-right-radius" => lp(&s.radius[2]),
+        "border-bottom-left-radius" => lp(&s.radius[3]),
+        "cursor" | "table-layout" | "clip" => "auto".into(),
+        "pointer-events" | "user-select" | "-webkit-user-select" | "touch-action" => "auto".into(),
+        "animation-name" | "filter" | "box-shadow" | "clip-path" | "perspective" | "resize" | "will-change"
+        | "appearance" | "text-shadow" | "backdrop-filter" | "mask-image" => "none".into(),
+        "transition-duration" | "transition-delay" | "animation-duration" | "animation-delay" => "0s".into(),
+        "transition-property" => "all".into(),
+        "transition" => "all 0s ease 0s".into(),
+        "animation" => "none 0s ease 0s 1 normal none running".into(),
+        "unicode-bidi" | "font-variant" | "word-spacing" | "text-overflow" | "mix-blend-mode" => "normal".into(),
+        "vertical-align" => "baseline".into(),
+        _ => {
+            if let Some(i) = side(name) {
+                return size(&s.inset[i], "auto");
+            }
+            let mut parts = name.splitn(3, '-');
+            match (parts.next(), parts.next().and_then(side), parts.next()) {
+                (Some("margin"), Some(i), None) => size(&s.margin[i], "0px"),
+                (Some("padding"), Some(i), None) => lp(&s.padding[i]),
+                (Some("border"), Some(i), Some("width")) => px(s.borders()[i]),
+                (Some("border"), Some(i), Some("style")) => s.border_style[i].text().into(),
+                (Some("border"), Some(i), Some("color")) => color(s.border_color[i].unwrap_or(s.color)),
+                _ => String::new(),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        assert_eq!(css_name("backgroundColor").as_deref(), Some("background-color"));
+        assert_eq!(css_name("background-color").as_deref(), Some("background-color"));
+        assert_eq!(css_name("webkitTransform").as_deref(), Some("-webkit-transform"));
+        assert_eq!(css_name("cssFloat").as_deref(), Some("float"));
+        assert_eq!(css_name("getPropertyValue"), None);
+    }
+
+    #[test]
+    fn reading() {
+        let s = "margin: 1px 2px; COLOR: red !important; background: url(a;b.png)";
+        assert_eq!(read(s, "color"), "red");
+        assert_eq!(read(s, "margin-left"), "2px");
+        assert_eq!(read(s, "margin-bottom"), "1px");
+        assert_eq!(read(s, "background"), "url(a;b.png)");
+        assert_eq!(text_of(&entries(s)), "margin: 1px 2px; color: red !important; background: url(a;b.png);");
+        assert!(is_valid("width", "10px") && !is_valid("width", "10") && !is_valid("display", "blok"));
+    }
+}

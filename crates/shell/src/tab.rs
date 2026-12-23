@@ -1,10 +1,9 @@
 //! One browser tab: history, scroll position and the page it shows.
 
-use crate::chrome::TextField;
-use fastshark_engine::dom::NodeId;
 use fastshark_engine::layout::Scrolls;
 use fastshark_engine::select::Place;
-use fastshark_engine::{Navigation, Page, State, Url, View};
+use fastshark_engine::session::Session;
+use fastshark_engine::{Navigation, Page, Url, View};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -22,12 +21,6 @@ impl Entry {
     }
 }
 
-pub struct Field {
-    pub node: NodeId,
-    pub multiline: bool,
-    pub text: TextField,
-}
-
 pub struct Tab {
     pub id: u64,
     pub history: Vec<Entry>,
@@ -38,10 +31,7 @@ pub struct Tab {
     pub scroll: f32,
     /// Scrolled boxes inside the page.
     pub scrolls: Scrolls,
-    /// What the user changed in the page.
-    pub state: Arc<State>,
-    /// Editor of the focused form field.
-    pub field: Option<Field>,
+    pub session: Session,
     /// Number of the load in progress; answers to older ones are ignored.
     pub loading: Option<u64>,
     /// The page asked to go somewhere by itself.
@@ -61,8 +51,7 @@ impl Tab {
             view: None,
             scroll: 0.0,
             scrolls: Scrolls::new(),
-            state: Arc::default(),
-            field: None,
+            session: Session::default(),
             loading: None,
             refresh: None,
             selection: None,

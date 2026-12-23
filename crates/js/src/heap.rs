@@ -146,9 +146,19 @@ pub struct Marker {
     objects: Vec<Obj>,
     cells: Vec<CellId>,
     keys: Vec<Key>,
+    /// Objects of the embedding program that live and die together.
+    groups: Vec<Vec<Obj>>,
+    group_of: HashMap<Obj, usize>,
 }
 
 impl Marker {
+    /// If one of these is alive, all are.
+    pub fn group(&mut self, all: Vec<Obj>) {
+        let n = self.groups.len();
+        self.group_of.extend(all.iter().map(|o| (*o, n)));
+        self.groups.push(all);
+    }
+
     pub fn value(&mut self, v: &Value) {
         match v {
             Value::Obj(o) => self.objects.push(*o),
@@ -254,6 +264,10 @@ impl Heap {
                 Obj(self.objects.len() as u32 - 1)
             }
         }
+    }
+
+    pub fn is_live(&self, o: Obj) -> bool {
+        self.objects.get(o.0 as usize).is_some_and(Option::is_some)
     }
 
     pub fn object_count(&self) -> usize {
@@ -608,6 +622,11 @@ impl Heap {
                 }
                 m.values(&object.slots);
                 object.kind.trace(m);
+                if matches!(object.kind, Kind::Host(..))
+                    && let Some(g) = m.group_of.get(&o)
+                {
+                    m.objects.append(&mut m.groups[*g]);
+                }
                 if matches!(object.kind, Kind::WeakMap(_) | Kind::WeakSet(_) | Kind::WeakRef(_)) {
                     weak.push(o);
                 }

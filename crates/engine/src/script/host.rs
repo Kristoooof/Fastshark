@@ -1,0 +1,1548 @@
+//! What the prelude gets from Rust, under the name `$`.
+
+use super::nodes::{self, arg_text, node_of, text_value, wrap, wrap_or_null};
+use super::{DialogKind, Msg, Output, Timer, World, move_focus, style, world};
+use crate::css::sheet::{MediaQuery, supports_text};
+use crate::css::syntax::scan_until;
+use crate::dom::{Document, NodeId};
+use crate::layout::image_source;
+use crate::net::{Credentials, Fetch, Fetched};
+use crate::page::Navigation;
+use crate::state::{self, Control};
+
+use fastshark_js::object::{HostClass, Kind, Native, Res};
+use fastshark_js::realm::Proto;
+use fastshark_js::value::{Key, Obj, Str, Value};
+use fastshark_js::vm::{Call, Vm};
+use std::cmp::Reverse;
+use std::sync::Arc;
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
+use url::{Url, quirks};
+
+const NOTHING: Res = Ok(Value::Undefined);
+
+fn num(v: impl Into<f64>) -> Value {
+    Value::Num(v.into())
+}
+
+fn numbers(vm: &mut Vm, all: &[f32]) -> Value {
+    let items = all.iter().map(|v| num(*v)).collect();
+    Value::Obj(vm.new_array(items))
+}
+
+fn node(vm: &Vm, c: Call, i: usize) -> Option<NodeId> {
+    node_of(vm, &vm.arg(c, i))
+}
+
+/// The argument as an element. The prelude only passes nodes on, but a page can
+/// call a method of an element on anything.
+fn element(vm: &mut Vm, c: Call) -> Res<NodeId> {
+    node(vm, c, 0).ok_or_else(|| vm.type_error("Illegal invocation"))
+}
+
+fn number(vm: &mut Vm, c: Call, i: usize) -> Res<f64> {
+    let v = vm.arg(c, i);
+    vm.to_number(&v)
+}
+
+fn optional(vm: &mut Vm, c: Call, i: usize) -> Res<Option<f32>> {
+    if vm.arg(c, i).is_nullish() { Ok(None) } else { Ok(Some(number(vm, c, i)? as f32)) }
+}
+
+fn bytes_of(vm: &Vm, v: &Value) -> Option<Vec<u8>> {
+    let o = v.as_obj()?;
+    if let Kind::Buffer(b) = vm.heap.kind(o) {
+        return Some(b.clone());
+    }
+    let (buffer, element, offset, length) = vm.typed(o)?;
+    let Kind::Buffer(b) = vm.heap.kind(buffer) else { return None };
+    b.get(offset..offset + length * element.size()).map(<[u8]>::to_vec)
+}
+
+fn buffer(vm: &mut Vm, b: Vec<u8>) -> Value {
+    Value::Obj(vm.new_object(Proto::ArrayBuffer, Kind::Buffer(b)))
+}
+
+// ---- Addresses ----
+
+/// The parts of an address in the order the prelude knows.
+fn url_parts(vm: &mut Vm, u: &Url) -> Value {
+    let all = [
+        u.as_str().to_string(),
+        quirks::origin(u),
+        quirks::protocol(u).into(),
+        quirks::username(u).into(),
+        quirks::password(u).into(),
+        quirks::host(u).into(),
+        quirks::hostname(u).into(),
+        quirks::port(u).into(),
+        quirks::pathname(u).into(),
+        quirks::search(u).into(),
+        quirks::hash(u).into(),
+    ];
+    let items = all.iter().map(|s| text_value(s)).collect();
+    Value::Obj(vm.new_array(items))
+}
+
+fn url(vm: &mut Vm, c: Call) -> Res {
+    let text = arg_text(vm, c, 0)?;
+    let base = if vm.arg(c, 1).is_undefined() { None } else { Some(arg_text(vm, c, 1)?) };
+    let parsed = match base {
+        Some(b) => Url::parse(&b).and_then(|b| b.join(&text)),
+        None => Url::parse(&text),
+    };
+    Ok(match parsed {
+        Ok(u) => url_parts(vm, &u),
+        Err(_) => Value::Null,
+    })
+}
+
+fn set_url(vm: &mut Vm, c: Call) -> Res {
+    let (href, part, v) = (arg_text(vm, c, 0)?, arg_text(vm, c, 1)?, arg_text(vm, c, 2)?);
+    let Ok(mut u) = Url::parse(&href) else { return Ok(Value::Null) };
+    let ok = match part.as_str() {
+        "href" => Url::parse(&v).map(|n| u = n).is_ok(),
+        "protocol" => quirks::set_protocol(&mut u, &v).is_ok(),
+        "username" => quirks::set_username(&mut u, &v).is_ok(),
+        "password" => quirks::set_password(&mut u, &v).is_ok(),
+        "host" => quirks::set_host(&mut u, &v).is_ok(),
+        "hostname" => quirks::set_hostname(&mut u, &v).is_ok(),
+        "port" => quirks::set_port(&mut u, &v).is_ok(),
+        "pathname" => {
+            quirks::set_pathname(&mut u, &v);
+            true
+        }
+        "search" => {
+            quirks::set_search(&mut u, &v);
+            true
+        }
+        _ => {
+            quirks::set_hash(&mut u, &v);
+            true
+        }
+    };
+    Ok(if ok || part != "href" { text_value(u.as_str()) } else { Value::Null })
+}
+
+fn parse_query(vm: &mut Vm, c: Call) -> Res {
+    let text = arg_text(vm, c, 0)?;
+    let mut all = Vec::new();
+    for (k, v) in url::form_urlencoded::parse(text.as_bytes()) {
+        let pair = vm.new_array(vec![text_value(&k), text_value(&v)]);
+        all.push(Value::Obj(pair));
+    }
+    Ok(Value::Obj(vm.new_array(all)))
+}
+
+fn format_query(vm: &mut Vm, c: Call) -> Res {
+    let mut out = url::form_urlencoded::Serializer::new(String::new());
+    let v = vm.arg(c, 0);
+    for pair in vm.array_items(&v) {
+        if let [k, v, ..] = &vm.array_items(&pair)[..] {
+            out.append_pair(&vm.display(k), &vm.display(v));
+        }
+    }
+    Ok(text_value(&out.finish()))
+}
+
+fn address(vm: &mut Vm, _: Call) -> Res {
+    Ok(text_value(world(vm).url.as_str()))
+}
+
+/// Goes to an address, or only scrolls if it is a place in this page.
+fn go_to(vm: &mut Vm, url: Url, replace: bool, new_tab: bool) {
+    let w = world(vm);
+    let without = |u: &Url| u.as_str().split('#').next().unwrap_or_default().to_string();
+    if !new_tab && url.fragment().is_some() && without(&url) == without(&w.url) {
+        let old = std::mem::replace(&mut w.url, url.clone()).to_string();
+        if old != url.as_str() {
+            (w.sink)(Output::Entry { url: url.clone(), state: 0, replace });
+        }
+        let name = url.fragment().unwrap_or_default().to_string();
+        let decoded = String::from_utf8_lossy(&crate::net::percent_decode(&name)).into_owned();
+        w.refresh_page();
+        let target = w.page.anchor(&name).or_else(|| w.page.anchor(&decoded));
+        if let Some(a) = target.and_then(|n| w.measure(n)) {
+            let y = w.scroll + a.rect[1];
+            w.scroll_to(y);
+        } else if name.is_empty() || name == "top" {
+            w.scroll_to(0.0);
+        }
+        // Handlers hear about it a little later.
+        let hook = {
+            let (dollar, key) = (world(vm).dollar, vm.heap.key("hashChanged"));
+            vm.get(dollar, key)
+        };
+        if let Ok(f) = hook {
+            let call = vm.native_with("", 0, call_later, vec![f, text_value(&old)]);
+            let held = vm.hold(Value::Obj(call));
+            world(vm).tasks.push_back(held);
+        }
+        return;
+    }
+    let mut to: Navigation = url.into();
+    to.referrer = Some(w.url.clone());
+    (w.sink)(Output::Navigate { to, replace, new_tab });
+}
+
+fn call_later(vm: &mut Vm, c: Call) -> Res {
+    let data = match vm.heap.kind(c.callee) {
+        Kind::Native(n) => n.data.clone(),
+        _ => return NOTHING,
+    };
+    vm.call(&data[0], Value::Undefined, &data[1..])
+}
+
+fn navigate(vm: &mut Vm, c: Call) -> Res {
+    let u = arg_text(vm, c, 0)?;
+    let replace = vm.arg(c, 1).truthy();
+    if let Ok(u) = Url::parse(&u) {
+        go_to(vm, u, replace, false);
+    }
+    NOTHING
+}
+
+fn open_tab(vm: &mut Vm, c: Call) -> Res {
+    let u = arg_text(vm, c, 0)?;
+    if let Ok(u) = Url::parse(&u) {
+        go_to(vm, u, false, true);
+    }
+    NOTHING
+}
+
+fn follow(vm: &mut Vm, c: Call) -> Res {
+    let u = arg_text(vm, c, 0)?;
+    let new_tab = vm.arg(c, 1).truthy();
+    if let Ok(u) = Url::parse(&u) {
+        go_to(vm, u, false, new_tab);
+    }
+    NOTHING
+}
+
+/// The default action of the middle button.
+pub fn follow_link(vm: &mut Vm, n: NodeId, new_tab: bool) {
+    let w = world(vm);
+    let doc = w.doc();
+    let href = doc.closest(n, "a").and_then(|a| doc.attr(a, "href")).map(|h| h.trim().to_string());
+    if let Some(u) = href.and_then(|h| w.base().join(&h).ok()).filter(|u| u.scheme() != "javascript") {
+        go_to(vm, u, false, new_tab);
+    }
+}
+
+fn push_state(vm: &mut Vm, c: Call) -> Res {
+    let (u, state) = (arg_text(vm, c, 0)?, number(vm, c, 1)? as u64);
+    let replace = vm.arg(c, 2).truthy();
+    if let Ok(url) = Url::parse(&u) {
+        let w = world(vm);
+        w.url = url.clone();
+        if !replace {
+            w.history += 1;
+        }
+        (w.sink)(Output::Entry { url, state, replace });
+    }
+    NOTHING
+}
+
+fn submit(vm: &mut Vm, c: Call) -> Res {
+    let (Some(form), Some(by)) = (node(vm, c, 0), node(vm, c, 1)) else { return NOTHING };
+    let w = world(vm);
+    w.refresh_page();
+    let base = w.base();
+    let id = if w.is_connected(by) { by } else { form };
+    if let Some((url, post)) = w.session.state.submit(&w.dom.doc, &base, w.page.encoding, id) {
+        let new_tab = w.doc().attr(form, "target") == Some("_blank");
+        let to = Navigation { url, post: post.map(Arc::new), referrer: Some(w.url.clone()), reload: false };
+        (w.sink)(Output::Navigate { to, replace: false, new_tab });
+    }
+    NOTHING
+}
+
+// ---- Time ----
+
+fn timer(vm: &mut Vm, c: Call) -> Res {
+    let f = vm.arg(c, 0);
+    let ms = number(vm, c, 1)?;
+    let repeat = vm.arg(c, 2).truthy();
+    let args = vm.arg(c, 3);
+    let args = vm.array_items(&args);
+    let f = vm.hold(f);
+    let args = args.into_iter().map(|a| vm.hold(a)).collect();
+    let w = world(vm);
+    let mut wait = Duration::from_secs_f64((ms.clamp(0.0, 2_147_483_647.0)) / 1000.0);
+    // Timers that start each other must not keep the computer busy.
+    if w.depth > 5 || repeat {
+        wait = wait.max(Duration::from_millis(4));
+    }
+    if !w.visible {
+        wait = wait.max(Duration::from_secs(1));
+    }
+    let id = w.id();
+    w.timers.insert(id, Timer { f, args, repeat: repeat.then_some(wait), depth: w.depth });
+    w.due.push(Reverse((Instant::now() + wait, id)));
+    Ok(num(id as f64))
+}
+
+fn clear(vm: &mut Vm, c: Call) -> Res {
+    let id = number(vm, c, 0)?;
+    super::clear_timer(vm, id as u64);
+    NOTHING
+}
+
+fn task(vm: &mut Vm, c: Call) -> Res {
+    let f = vm.arg(c, 0);
+    let held = vm.hold(f);
+    world(vm).tasks.push_back(held);
+    NOTHING
+}
+
+fn frame(vm: &mut Vm, _: Call) -> Res {
+    let w = world(vm);
+    w.wants_frame = true;
+    w.loader.watch = true;
+    NOTHING
+}
+
+fn now(vm: &mut Vm, _: Call) -> Res {
+    // Coarse on purpose, as in other browsers.
+    let t = world(vm).started.elapsed().as_micros() as f64;
+    Ok(num((t / 100.0).floor() / 10.0))
+}
+
+fn jobs(vm: &mut Vm, _: Call) -> Res {
+    vm.run_jobs();
+    NOTHING
+}
+
+// ---- Nodes ----
+
+fn is_node(vm: &mut Vm, c: Call) -> Res {
+    Ok(Value::Bool(node(vm, c, 0).is_some()))
+}
+
+fn listens(vm: &mut Vm, c: Call) -> Res {
+    let kind = arg_text(vm, c, 0)?;
+    world(vm).listened.insert(kind);
+    NOTHING
+}
+
+fn is_for_window(kind: &str) -> bool {
+    matches!(
+        kind,
+        "load"
+            | "error"
+            | "blur"
+            | "focus"
+            | "resize"
+            | "scroll"
+            | "hashchange"
+            | "beforeunload"
+            | "unload"
+            | "popstate"
+            | "storage"
+            | "message"
+            | "online"
+            | "offline"
+            | "pagehide"
+            | "pageshow"
+    )
+}
+
+fn for_window(vm: &mut Vm, c: Call) -> Res {
+    let kind = arg_text(vm, c, 0)?;
+    Ok(Value::Bool(is_for_window(&kind)))
+}
+
+/// The text of an attribute like `onclick`.
+fn inline(vm: &mut Vm, c: Call) -> Res {
+    let v = vm.arg(c, 1);
+    let name = vm.to_str(&v)?;
+    let on = node(vm, c, 0);
+    let global = Value::Obj(vm.global);
+    let is_window = vm.arg(c, 0).strict_eq(&global);
+    let w = world(vm);
+    if w.inline.is_empty() {
+        return Ok(Value::Null);
+    }
+    let name = name.to_text();
+    let kind = &name[2..];
+    if !w.inline.contains(kind) {
+        return Ok(Value::Null);
+    }
+    let doc = w.doc();
+    let source = match on {
+        Some(n) if doc.tag(n) == Some("body") && is_for_window(kind) => None,
+        Some(n) => doc.attr(n, &name),
+        None if is_window && is_for_window(kind) => doc.find("body").and_then(|b| doc.attr(b, &name)),
+        None => None,
+    };
+    Ok(source.map_or(Value::Null, text_value))
+}
+
+fn lists(vm: &mut Vm, c: Call) -> Res {
+    let all = [vm.arg(c, 0).as_obj(), vm.arg(c, 1).as_obj()];
+    world(vm).lists = all;
+    NOTHING
+}
+
+fn create(vm: &mut Vm, c: Call) -> Res {
+    let tag = arg_text(vm, c, 0)?;
+    let id = nodes::create(vm, &tag);
+    Ok(wrap(vm, id))
+}
+
+fn custom(vm: &mut Vm, c: Call) -> Res {
+    let name = arg_text(vm, c, 0)?;
+    let list = vm.arg(c, 2);
+    let watched = vm.array_items(&list).iter().map(|v| vm.display(v).to_ascii_lowercase()).collect();
+    if let Some(p) = vm.arg(c, 1).as_obj() {
+        world(vm).customs.insert(name, (p, watched));
+    }
+    NOTHING
+}
+
+fn observe(vm: &mut Vm, c: Call) -> Res {
+    let on = vm.arg(c, 0).truthy();
+    world(vm).observing = on;
+    NOTHING
+}
+
+fn has_token(vm: &mut Vm, c: Call) -> Res {
+    let (id, name, token) = (element(vm, c)?, arg_text(vm, c, 1)?, arg_text(vm, c, 2)?);
+    let list = world(vm).doc().attr(id, &name).unwrap_or_default();
+    Ok(Value::Bool(crate::css::selector::has_class(list, &token)))
+}
+
+fn parse(vm: &mut Vm, c: Call) -> Res {
+    let (id, html) = (element(vm, c)?, arg_text(vm, c, 1)?);
+    let run = vm.arg(c, 2).truthy();
+    let f = nodes::parse(vm, id, &html, run);
+    Ok(wrap(vm, f))
+}
+
+fn new_document(vm: &mut Vm, c: Call) -> Res {
+    let html = arg_text(vm, c, 0)?;
+    let parsed = crate::html::parse(&html);
+    let w = world(vm);
+    let f = w.dom.create_fragment();
+    w.documents.insert(f);
+    w.dom.import(&parsed, Document::ROOT, f);
+    w.note(f, false);
+    Ok(wrap(vm, f))
+}
+
+fn serialize(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let mut s = String::new();
+    nodes::serialize(world(vm).doc(), id, true, &mut s);
+    Ok(text_value(&s))
+}
+
+fn content(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let f = world(vm).content(id);
+    Ok(wrap(vm, f))
+}
+
+fn controls(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let all = world(vm).controls(id);
+    let items = all.into_iter().map(|n| wrap(vm, n)).collect();
+    Ok(Value::Obj(vm.new_array(items)))
+}
+
+fn current(vm: &mut Vm, _: Call) -> Res {
+    let n = world(vm).loader.current;
+    Ok(wrap_or_null(vm, n))
+}
+
+fn from_parser(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    Ok(Value::Bool(world(vm).loader.started.contains(&id)))
+}
+
+fn ordered(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let on = vm.arg(c, 1).truthy();
+    let l = &mut world(vm).loader.ordered;
+    if on {
+        l.insert(id)
+    } else {
+        l.remove(&id)
+    };
+    NOTHING
+}
+
+fn write(vm: &mut Vm, c: Call) -> Res {
+    let html = arg_text(vm, c, 0)?;
+    super::load::write(vm, &html);
+    NOTHING
+}
+
+fn ready(vm: &mut Vm, _: Call) -> Res {
+    use super::load::Ready;
+    Ok(text_value(match world(vm).ready {
+        Ready::Loading => "loading",
+        Ready::Interactive => "interactive",
+        Ready::Complete => "complete",
+    }))
+}
+
+fn named(vm: &mut Vm, c: Call) -> Res {
+    if let Some(o) = vm.arg(c, 0).as_obj() {
+        nodes::slip_in(vm, o, &nodes::NAMED);
+    }
+    NOTHING
+}
+
+fn form_names(vm: &mut Vm, c: Call) -> Res {
+    if let Some(o) = vm.arg(c, 0).as_obj() {
+        nodes::slip_in(vm, o, &nodes::FORM);
+    }
+    NOTHING
+}
+
+// ---- Styles ----
+
+fn style_of(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let proto = world(vm).style_proto;
+    Ok(Value::Obj(vm.alloc(proto, Kind::Host(&style::STYLE, u64::from(id.0)))))
+}
+
+fn computed(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let pseudo = arg_text(vm, c, 1)?;
+    let before = pseudo.contains("before") || pseudo.contains("after");
+    let proto = world(vm).style_proto;
+    let which = u64::from(id.0) << 1 | u64::from(before);
+    Ok(Value::Obj(vm.alloc(proto, Kind::Host(&style::COMPUTED, which))))
+}
+
+fn sheet_text(vm: &mut Vm, c: Call) -> Res {
+    let (id, text) = (element(vm, c)?, arg_text(vm, c, 1)?);
+    let w = world(vm);
+    w.rules.insert(id, text);
+    w.sheets_changed = true;
+    NOTHING
+}
+
+fn adopt(vm: &mut Vm, c: Call) -> Res {
+    let v = vm.arg(c, 0);
+    let all: Vec<String> = vm.array_items(&v).iter().map(|v| vm.display(v)).collect();
+    let w = world(vm);
+    w.adopted = all.join("\n");
+    w.changed = true;
+    NOTHING
+}
+
+/// Cuts a sheet into its rules.
+fn split_rules(vm: &mut Vm, c: Call) -> Res {
+    let text = arg_text(vm, c, 0)?;
+    let text = crate::css::syntax::strip_comments(&text);
+    let (mut out, mut pos) = (Vec::new(), 0);
+    while pos < text.len() {
+        let end = scan_until(&text, pos, b"{;");
+        if end >= text.len() {
+            break;
+        }
+        let end = if text.as_bytes()[end] == b'{' { scan_until(&text, end + 1, b"}") } else { end };
+        let rule = text.get(pos..(end + 1).min(text.len())).unwrap_or_default().trim();
+        if !rule.is_empty() && rule != ";" {
+            out.push(text_value(rule));
+        }
+        pos = end + 1;
+    }
+    Ok(Value::Obj(vm.new_array(out)))
+}
+
+fn media(vm: &mut Vm, c: Call) -> Res {
+    let q = arg_text(vm, c, 0)?;
+    let v = world(vm).viewport;
+    Ok(Value::Bool(MediaQuery::parse(&q).matches(v)))
+}
+
+fn supports(vm: &mut Vm, c: Call) -> Res {
+    let q = arg_text(vm, c, 0)?;
+    let q = if q.trim_start().starts_with('(') || q.contains('(') && !q.contains(':') { q } else { format!("({q})") };
+    Ok(Value::Bool(supports_text(&q)))
+}
+
+// ---- Sizes and scrolling ----
+
+fn viewport(vm: &mut Vm, _: Call) -> Res {
+    let w = world(vm);
+    let all = [w.viewport.width.round(), w.viewport.height.round(), w.scale];
+    Ok(numbers(vm, &all))
+}
+
+fn bounds(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let [x0, y0, x1, y1] = world(vm).measure(id).map_or([0.0; 4], |a| a.rect);
+    Ok(numbers(vm, &[x0, y0, x1 - x0, y1 - y0]))
+}
+
+fn is_rendered(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    Ok(Value::Bool(world(vm).measure(id).is_some()))
+}
+
+/// The element that positions are relative to.
+fn offset_parent_of(w: &mut World, id: NodeId) -> Option<NodeId> {
+    let styles = w.styles();
+    let doc = w.doc();
+    styles.get(id).filter(|s| s.position != crate::css::property::Position::Fixed)?;
+    std::iter::successors(doc.parent_element(id), |n| doc.parent_element(*n)).find(|n| {
+        styles.get(*n).is_some_and(|s| s.contains_absolute())
+            || matches!(doc.tag(*n), Some("body" | "td" | "th" | "table"))
+    })
+}
+
+fn offset_parent(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let w = world(vm);
+    let p = w.measure(id).and_then(|_| offset_parent_of(w, id)).filter(|_| w.doc().tag(id) != Some("body"));
+    Ok(wrap_or_null(vm, p))
+}
+
+fn offsets(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let w = world(vm);
+    let Some(a) = w.measure(id) else { return Ok(numbers(vm, &[0.0; 4])) };
+    let origin = match offset_parent_of(w, id) {
+        Some(p) if w.doc().tag(p) != Some("body") || w.styles().get(p).is_some_and(|s| s.is_positioned()) => {
+            w.measure(p).map_or((0.0, 0.0), |b| (b.rect[0] + b.borders[3], b.rect[1] + b.borders[0]))
+        }
+        _ => (0.0, -w.scroll),
+    };
+    // Without transformations, in whole pixels.
+    let all = [a.rect[0] - origin.0, a.rect[1] - origin.1, a.w, a.h].map(f32::round);
+    Ok(numbers(vm, &all))
+}
+
+fn is_page(w: &World, id: NodeId) -> bool {
+    w.doc().tag(id) == Some("html") || w.doc().quirks && w.doc().tag(id) == Some("body")
+}
+
+fn client(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let w = world(vm);
+    let all = if is_page(w, id) {
+        let l = w.view().layout;
+        [0.0, 0.0, w.viewport.width, w.viewport.height, l.width.max(w.viewport.width), l.height]
+    } else {
+        match w.measure(id) {
+            Some(a) if a.is_box => {
+                let (x, y) = (a.w - a.borders[1] - a.borders[3], a.h - a.borders[0] - a.borders[2]);
+                [a.borders[3], a.borders[0], x, y, a.content.0.max(x), a.content.1.max(y)]
+            }
+            _ => [0.0; 6],
+        }
+    };
+    Ok(numbers(vm, &all.map(f32::round)))
+}
+
+/// Width and height of the content, of the box, and the padding before it.
+fn content_box(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let all = match world(vm).measure(id) {
+        Some(a) => {
+            let inside = |s: [f32; 4], x: usize, y: usize| s[x] + s[y];
+            let w = a.w - inside(a.borders, 1, 3) - inside(a.padding, 1, 3);
+            let h = a.h - inside(a.borders, 0, 2) - inside(a.padding, 0, 2);
+            [w.max(0.0), h.max(0.0), a.w, a.h, a.padding[3], a.padding[0]]
+        }
+        None => [0.0; 6],
+    };
+    Ok(numbers(vm, &all))
+}
+
+fn scrolled(vm: &mut Vm, c: Call) -> Res {
+    let id = node(vm, c, 0);
+    let w = world(vm);
+    let (x, y) = match id {
+        Some(n) if !is_page(w, n) => w.scrolls.get(&n).copied().unwrap_or_default(),
+        _ => (0.0, w.scroll),
+    };
+    Ok(numbers(vm, &[x, y]))
+}
+
+fn scroll_box(w: &mut World, n: NodeId, x: Option<f32>, y: Option<f32>) {
+    let Some(a) = w.measure(n).filter(|a| a.is_box) else { return };
+    let scrolls = w.styles().get(n).is_some_and(|s| s.scroll || s.clip);
+    if !scrolls {
+        return;
+    }
+    let room = (a.content.0 - (a.w - a.borders[1] - a.borders[3]), a.content.1 - (a.h - a.borders[0] - a.borders[2]));
+    let old = w.scrolls.get(&n).copied().unwrap_or_default();
+    let new = (x.unwrap_or(old.0).clamp(0.0, room.0.max(0.0)), y.unwrap_or(old.1).clamp(0.0, room.1.max(0.0)));
+    if new != old {
+        w.scrolls.insert(n, new);
+        w.show();
+        (w.sink)(Output::ScrollBox(n, new));
+        w.scrolled();
+    }
+}
+
+fn scroll_to(vm: &mut Vm, c: Call) -> Res {
+    let id = node(vm, c, 0);
+    let (x, y) = (optional(vm, c, 1)?, optional(vm, c, 2)?);
+    let w = world(vm);
+    match id {
+        Some(n) if !is_page(w, n) => scroll_box(w, n, x, y),
+        _ => {
+            if let Some(y) = y {
+                w.scroll_to(y);
+            }
+        }
+    }
+    NOTHING
+}
+
+fn into_view(w: &mut World, id: NodeId, place: f32, nearest: bool) {
+    // Boxes around it first, from the inside out.
+    let doc = w.dom.doc.clone();
+    for p in std::iter::successors(doc.parent_element(id), |n| doc.parent_element(*n)) {
+        if w.styles().get(p).is_some_and(|s| s.scroll)
+            && !is_page(w, p)
+            && let (Some(a), Some(b)) = (w.measure(id), w.measure(p))
+        {
+            let old = w.scrolls.get(&p).copied().unwrap_or_default().1;
+            let inside = a.rect[1] >= b.rect[1] && a.rect[3] <= b.rect[3];
+            if !(nearest && inside) {
+                let free = (b.rect[3] - b.rect[1]) - (a.rect[3] - a.rect[1]);
+                scroll_box(w, p, None, Some(old + a.rect[1] - b.rect[1] - free * place));
+            }
+        }
+    }
+    let Some(a) = w.measure(id) else { return };
+    let height = w.viewport.height;
+    if nearest && a.rect[1] >= 0.0 && a.rect[3] <= height {
+        return;
+    }
+    let place = if nearest && a.rect[3] > height { 1.0 } else { place };
+    let y = w.scroll + a.rect[1] - (height - (a.rect[3] - a.rect[1])) * place;
+    w.scroll_to(y);
+}
+
+fn scroll_into_view(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let place = number(vm, c, 1)? as f32;
+    let nearest = vm.arg(c, 2).truthy();
+    into_view(world(vm), id, place, nearest);
+    NOTHING
+}
+
+fn element_at(vm: &mut Vm, c: Call) -> Res {
+    let (x, y) = (number(vm, c, 0)? as f32, number(vm, c, 1)? as f32);
+    let w = world(vm);
+    if x < 0.0 || y < 0.0 || x > w.viewport.width || y > w.viewport.height {
+        return Ok(Value::Null);
+    }
+    let v = w.view();
+    let doc = w.doc();
+    let hit = v.layout.hit(x, y, w.scroll, &w.scrolls).node;
+    let found = std::iter::successors(hit, |n| doc.parent(*n)).find(|n| doc.is_element(*n));
+    let found = found.or_else(|| doc.find("html"));
+    Ok(wrap_or_null(vm, found))
+}
+
+/// The text as it is shown: without hidden parts, with the breaks between blocks.
+fn inner_text(vm: &mut Vm, c: Call) -> Res {
+    use crate::css::property::{Display, WhiteSpace};
+    let id = element(vm, c)?;
+    let w = world(vm);
+    if !w.is_connected(id) {
+        let s = w.doc().text_content(id);
+        return Ok(text_value(&s));
+    }
+    let styles = w.styles();
+    fn walk(doc: &Document, styles: &crate::style::StyleTree, n: NodeId, out: &mut String, keep: bool) {
+        for c in doc.children(n) {
+            if let Some(t) = doc.text(c) {
+                if keep {
+                    out.push_str(t);
+                    continue;
+                }
+                for ch in t.chars() {
+                    let space = matches!(ch, ' ' | '\n' | '\t' | '\r');
+                    if !space {
+                        out.push(ch);
+                    } else if !out.ends_with([' ', '\n']) && !out.is_empty() {
+                        out.push(' ');
+                    }
+                }
+                continue;
+            }
+            let Some(s) = styles.get(c).filter(|s| s.display != Display::None) else { continue };
+            if doc.tag(c) == Some("br") {
+                out.push('\n');
+                continue;
+            }
+            let block = !s.display.is_inline_level() && !matches!(s.display, Display::Contents | Display::TableCell);
+            let lines = if doc.tag(c) == Some("p") { 2 } else { 1 };
+            let end = |out: &mut String| {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                let there = out.chars().rev().take_while(|c| *c == '\n').count();
+                if !out.is_empty() {
+                    (there..lines).for_each(|_| out.push('\n'));
+                }
+            };
+            if block {
+                end(out);
+            }
+            walk(doc, styles, c, out, matches!(s.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap));
+            if block {
+                end(out);
+            } else if s.display == Display::TableCell && doc.next_element(c).is_some() {
+                out.push('\t');
+            }
+        }
+    }
+    let mut out = String::new();
+    let keep = styles.get(id).is_some_and(|s| matches!(s.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap));
+    walk(w.doc(), &styles, id, &mut out, keep);
+    Ok(text_value(if keep { &out } else { out.trim_matches([' ', '\n']) }))
+}
+
+// ---- Form fields ----
+
+fn value(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let w = world(vm);
+    let s = w.session.state.value(&w.dom.doc, id);
+    Ok(text_value(&s))
+}
+
+fn set_value(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let v = if matches!(vm.arg(c, 1), Value::Null) { None } else { Some(arg_text(vm, c, 1)?) };
+    let w = world(vm);
+    if v.as_deref() == Some(&w.session.state.value(&w.dom.doc, id)) && w.doc().tag(id) != Some("select") {
+        return NOTHING;
+    }
+    let state = Arc::make_mut(&mut w.session.state);
+    match &v {
+        Some(v) => state.set(id, "value", Some(v.clone())),
+        None => state.unset(id, "value"),
+    }
+    if let Some(f) = w.session.field.as_mut().filter(|f| f.node == id) {
+        f.text.set(v.as_deref().unwrap_or_default());
+        Arc::make_mut(&mut w.session.state).caret = f.text.cursor;
+    }
+    w.state_changed();
+    NOTHING
+}
+
+fn known_flag(name: &str) -> Option<&'static str> {
+    ["checked", "selected", "open"].into_iter().find(|n| *n == name)
+}
+
+fn flag(vm: &mut Vm, c: Call) -> Res {
+    let (id, name) = (element(vm, c)?, arg_text(vm, c, 1)?);
+    let w = world(vm);
+    Ok(Value::Bool(w.session.state.attr(&w.dom.doc, id, &name).is_some()))
+}
+
+fn set_flag(vm: &mut Vm, c: Call) -> Res {
+    let (id, name) = (element(vm, c)?, arg_text(vm, c, 1)?);
+    let on = vm.arg(c, 2).truthy();
+    if let Some(name) = known_flag(&name) {
+        let w = world(vm);
+        if w.session.state.attr(&w.dom.doc, id, name).is_some() != on {
+            Arc::make_mut(&mut w.session.state).set(id, name, on.then(String::new));
+            w.state_changed();
+        }
+    }
+    NOTHING
+}
+
+fn selected(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let w = world(vm);
+    let doc = &w.dom.doc;
+    // Nothing chosen on purpose.
+    if w.session.state.attr(doc, id, "value") == Some("") && doc.attr(id, "value").is_none() {
+        let any = doc.descendants(id).any(|n| w.session.state.attr(doc, n, "selected").is_some());
+        if !any {
+            return Ok(num(-1.0));
+        }
+    }
+    let chosen = w.session.state.selected(doc, id);
+    let mut options = doc.descendants(id).filter(|n| doc.tag(*n) == Some("option"));
+    let i = chosen.and_then(|s| options.position(|o| o == s));
+    Ok(num(i.map_or(-1.0, |i| i as f64)))
+}
+
+fn next_option(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let w = world(vm);
+    let doc = w.dom.doc.clone();
+    if state::control(&doc, id) != Some(Control::Select) {
+        return NOTHING;
+    }
+    Arc::make_mut(&mut w.session.state).select_next(&doc, id, 1);
+    w.state_changed();
+    let e = wrap(vm, id);
+    super::hook(vm, "chosen", &[e])
+}
+
+fn reset(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let w = world(vm);
+    let doc = w.dom.doc.clone();
+    Arc::make_mut(&mut w.session.state).toggle(&doc, id, Control::Reset);
+    w.state_changed();
+    NOTHING
+}
+
+fn units(s: &str, byte: usize) -> usize {
+    s.get(..byte).unwrap_or(s).encode_utf16().count()
+}
+
+fn byte_at(s: &str, unit: usize) -> usize {
+    let mut n = 0;
+    for (i, c) in s.char_indices() {
+        if n >= unit {
+            return i;
+        }
+        n += c.len_utf16();
+    }
+    s.len()
+}
+
+fn caret(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let end = vm.arg(c, 1).truthy();
+    let w = world(vm);
+    let at = match &w.session.field {
+        Some(f) if f.node == id && f.text.all_selected => {
+            if end {
+                units(&f.text.text, f.text.text.len())
+            } else {
+                0
+            }
+        }
+        Some(f) if f.node == id => units(&f.text.text, f.text.cursor),
+        _ => w.session.state.value(&w.dom.doc, id).encode_utf16().count(),
+    };
+    Ok(num(at as f64))
+}
+
+/// Partial selections are not shown yet; all or nothing is.
+fn set_caret(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let end = number(vm, c, 1)?.max(0.0) as usize;
+    let start = optional(vm, c, 2)?.map(|s| s.max(0.0) as usize);
+    let w = world(vm);
+    if let Some(f) = w.session.field.as_mut().filter(|f| f.node == id) {
+        f.text.cursor = byte_at(&f.text.text, end);
+        f.text.all_selected = start == Some(0) && f.text.cursor == f.text.text.len() && !f.text.text.is_empty();
+        Arc::make_mut(&mut w.session.state).caret = f.text.cursor;
+        w.state_changed();
+    }
+    NOTHING
+}
+
+fn focus(vm: &mut Vm, c: Call) -> Res {
+    let id = node(vm, c, 0);
+    let stay = vm.arg(c, 1).truthy();
+    move_focus(vm, id);
+    if let Some(n) = id.filter(|_| !stay) {
+        into_view(world(vm), n, 0.5, true);
+    }
+    NOTHING
+}
+
+fn focused(vm: &mut Vm, _: Call) -> Res {
+    let w = world(vm);
+    let n = w.session.state.focus.filter(|n| w.is_connected(*n));
+    Ok(wrap_or_null(vm, n))
+}
+
+/// `[complete, width, height]` of a picture.
+fn image(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let w = world(vm);
+    let Some(src) = image_source(w.doc(), id) else {
+        let items = vec![Value::Bool(true), num(0.0), num(0.0)];
+        return Ok(Value::Obj(vm.new_array(items)));
+    };
+    let (done, x, y) = match w.page.image(src) {
+        Some(i) => (true, i.width as f64, i.height as f64),
+        None => (w.page.image_failed(src), 0.0, 0.0),
+    };
+    let items = vec![Value::Bool(done), num(x), num(y)];
+    Ok(Value::Obj(vm.new_array(items)))
+}
+
+// ---- The window ----
+
+fn say(vm: &mut Vm, c: Call) -> Res {
+    let m = arg_text(vm, c, 0)?;
+    (world(vm).sink)(Output::Message(m));
+    NOTHING
+}
+
+fn copy(vm: &mut Vm, c: Call) -> Res {
+    let m = arg_text(vm, c, 0)?;
+    (world(vm).sink)(Output::Copy(m));
+    NOTHING
+}
+
+fn log(vm: &mut Vm, c: Call) -> Res {
+    let (level, text) = (arg_text(vm, c, 0)?, arg_text(vm, c, 1)?);
+    (world(vm).sink)(Output::Log { level, text });
+    NOTHING
+}
+
+fn reload(vm: &mut Vm, _: Call) -> Res {
+    (world(vm).sink)(Output::Reload);
+    NOTHING
+}
+
+fn close(vm: &mut Vm, _: Call) -> Res {
+    (world(vm).sink)(Output::Close);
+    NOTHING
+}
+
+fn go(vm: &mut Vm, c: Call) -> Res {
+    let n = number(vm, c, 0)?;
+    (world(vm).sink)(Output::Go(n as isize));
+    NOTHING
+}
+
+fn dialog(vm: &mut Vm, c: Call) -> Res {
+    let (kind, text, value) = (arg_text(vm, c, 0)?, arg_text(vm, c, 1)?, arg_text(vm, c, 2)?);
+    let kind = match kind.as_str() {
+        "alert" => DialogKind::Alert,
+        "confirm" => DialogKind::Confirm,
+        _ => DialogKind::Prompt,
+    };
+    let (answer, wait) = channel();
+    let w = world(vm);
+    // The page behind the question should be up to date.
+    w.show();
+    (w.sink)(Output::Dialog { kind, text, value, answer });
+    let result = wait.recv().ok().flatten();
+    vm.restart_clock();
+    Ok(result.map_or(Value::Null, |s| text_value(&s)))
+}
+
+fn visible(vm: &mut Vm, _: Call) -> Res {
+    Ok(Value::Bool(world(vm).visible))
+}
+
+fn history_length(vm: &mut Vm, _: Call) -> Res {
+    Ok(num(world(vm).history as f64))
+}
+
+fn cookie(vm: &mut Vm, _: Call) -> Res {
+    let w = world(vm);
+    let s = w.engine.net.cookies.for_scripts(&w.url, &w.page.site.partition);
+    Ok(text_value(&s))
+}
+
+fn set_cookie(vm: &mut Vm, c: Call) -> Res {
+    let s = arg_text(vm, c, 0)?;
+    let w = world(vm);
+    w.engine.net.cookies.set_by_script(&s, &w.url, &w.page.site.partition);
+    NOTHING
+}
+
+fn selected_text(_: &mut Vm, _: Call) -> Res {
+    Ok(text_value(""))
+}
+
+// ---- Requests ----
+
+fn read_request(vm: &mut Vm, c: Call) -> Res<(Url, impl FnOnce(&Url, &str) -> Job + Send + use<>)> {
+    let (address, method) = (arg_text(vm, c, 0)?, arg_text(vm, c, 1)?);
+    let Ok(url) = Url::parse(&address) else { return Err(vm.type_error("Invalid URL")) };
+    let v = vm.arg(c, 2);
+    let flat: Vec<String> = vm.array_items(&v).iter().map(|v| vm.display(v)).collect();
+    let headers = flat.chunks_exact(2).map(|p| (p[0].clone(), p[1].clone())).collect();
+    let v = vm.arg(c, 3);
+    let body = bytes_of(vm, &v);
+    let credentials = match arg_text(vm, c, 4)?.as_str() {
+        "omit" => Credentials::Omit,
+        "include" => Credentials::Include,
+        _ => Credentials::SameOrigin,
+    };
+    let (cors, reload, same_origin) = (vm.arg(c, 5).truthy(), vm.arg(c, 6).truthy(), vm.arg(c, 7).truthy());
+    let target = url.clone();
+    Ok((url, move |page: &Url, partition: &str| Job {
+        url: target,
+        method,
+        headers,
+        body,
+        credentials,
+        cors: cors || same_origin,
+        reload,
+        same_origin,
+        page: page.clone(),
+        partition: partition.into(),
+    }))
+}
+
+/// A request on its way to another thread.
+struct Job {
+    url: Url,
+    method: String,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
+    credentials: Credentials,
+    cors: bool,
+    reload: bool,
+    same_origin: bool,
+    page: Url,
+    partition: String,
+}
+
+impl Job {
+    fn run(self, engine: &crate::Engine) -> Result<Fetched, String> {
+        if self.same_origin && self.url.origin() != self.page.origin() {
+            return Err("másik webhely".into());
+        }
+        engine.net.fetch(&Fetch {
+            url: self.url,
+            method: self.method,
+            headers: self.headers,
+            body: self.body,
+            credentials: self.credentials,
+            cors: self.cors,
+            page: &self.page,
+            partition: &self.partition,
+            reload: self.reload,
+        })
+    }
+}
+
+/// Files that a script made itself.
+fn own_object(w: &World, url: &Url) -> Option<Fetched> {
+    let (kind, body) = w.objects.get(url.as_str())?;
+    Some(Fetched {
+        url: url.clone(),
+        redirected: false,
+        status: 200,
+        status_text: "OK".into(),
+        headers: vec![("content-type".into(), kind.clone())],
+        body: body.clone(),
+        opaque: false,
+    })
+}
+
+fn request(vm: &mut Vm, c: Call) -> Res {
+    let (url, job) = read_request(vm, c)?;
+    let f = vm.arg(c, 8);
+    let held = vm.hold(f);
+    let w = world(vm);
+    let id = w.id();
+    w.requests.insert(id, held);
+    if let Some(r) = own_object(w, &url) {
+        let _ = w.inbox.send(Msg::Fetched { id, result: Ok(r) });
+        return Ok(num(id as f64));
+    }
+    let job = job(&w.url, &w.page.site.partition);
+    let engine = w.engine.clone();
+    w.background(move |tx| {
+        let _ = tx.send(Msg::Fetched { id, result: job.run(&engine) });
+    });
+    Ok(num(id as f64))
+}
+
+fn cancel(vm: &mut Vm, c: Call) -> Res {
+    let id = number(vm, c, 0)? as u64;
+    if let Some(held) = world(vm).requests.remove(&id) {
+        vm.release(held);
+    }
+    NOTHING
+}
+
+fn request_now(vm: &mut Vm, c: Call) -> Res {
+    let (url, job) = read_request(vm, c)?;
+    let w = world(vm);
+    let result = match own_object(w, &url) {
+        Some(r) => Ok(r),
+        None => job(&w.url, &w.page.site.partition).run(&w.engine),
+    };
+    vm.restart_clock();
+    let all = answer(vm, result);
+    Ok(Value::Obj(vm.new_array(all)))
+}
+
+/// Arguments for the callback of a request.
+pub fn answer(vm: &mut Vm, r: Result<Fetched, String>) -> Vec<Value> {
+    match r {
+        Err(e) => vec![text_value(&e)],
+        Ok(r) => {
+            let headers = r.headers.iter().flat_map(|(k, v)| [text_value(k), text_value(v)]).collect();
+            let headers = Value::Obj(vm.new_array(headers));
+            vec![
+                Value::Null,
+                num(r.status),
+                text_value(&r.status_text),
+                text_value(r.url.as_str()),
+                Value::Bool(r.redirected),
+                headers,
+                buffer(vm, r.body),
+                Value::Bool(r.opaque),
+            ]
+        }
+    }
+}
+
+fn object_url(vm: &mut Vm, c: Call) -> Res {
+    let kind = arg_text(vm, c, 0)?;
+    let v = vm.arg(c, 1);
+    let bytes = bytes_of(vm, &v).unwrap_or_default();
+    let mut r = [0u8; 16];
+    let _ = aws_lc_rs::rand::fill(&mut r);
+    let w = world(vm);
+    let name: String = r.iter().map(|b| format!("{b:02x}")).collect();
+    let u = format!("blob:{}/{name}", w.url.origin().ascii_serialization());
+    w.objects.insert(u.clone(), (kind, bytes));
+    Ok(text_value(&u))
+}
+
+fn revoke(vm: &mut Vm, c: Call) -> Res {
+    let u = arg_text(vm, c, 0)?;
+    world(vm).objects.remove(&u);
+    NOTHING
+}
+
+// ---- Bytes ----
+
+fn encode(vm: &mut Vm, c: Call) -> Res {
+    let s = arg_text(vm, c, 0)?;
+    Ok(buffer(vm, s.into_bytes()))
+}
+
+fn encoding(vm: &mut Vm, c: Call) -> Res {
+    let s = arg_text(vm, c, 0)?;
+    let e = encoding_rs::Encoding::for_label(s.as_bytes());
+    Ok(e.map_or(Value::Null, |e| text_value(&e.name().to_ascii_lowercase())))
+}
+
+fn decode(vm: &mut Vm, c: Call) -> Res {
+    let v = vm.arg(c, 0);
+    let b = bytes_of(vm, &v).unwrap_or_default();
+    let label = arg_text(vm, c, 1)?;
+    let fatal = vm.arg(c, 2).truthy();
+    if label == "latin1" {
+        return Ok(Value::Str(Str::latin(b.into())));
+    }
+    let e = encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8);
+    let (text, _, broken) = e.decode(&b);
+    Ok(if broken && fatal { Value::Null } else { text_value(&text) })
+}
+
+/// How many of the bytes form complete characters.
+fn whole_text(vm: &mut Vm, c: Call) -> Res {
+    let v = vm.arg(c, 0);
+    let b = bytes_of(vm, &v).unwrap_or_default();
+    let n = match std::str::from_utf8(&b) {
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        _ => b.len(),
+    };
+    Ok(num(n as f64))
+}
+
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn to_base64(vm: &mut Vm, c: Call) -> Res {
+    let v = vm.arg(c, 0);
+    let b = bytes_of(vm, &v).unwrap_or_default();
+    let mut out = Vec::with_capacity(b.len().div_ceil(3) * 4);
+    for p in b.chunks(3) {
+        let n = u32::from(p[0]) << 16 | u32::from(*p.get(1).unwrap_or(&0)) << 8 | u32::from(*p.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            out.push(if i <= p.len() { BASE64[(n >> (18 - 6 * i) & 63) as usize] } else { b'=' });
+        }
+    }
+    Ok(Value::Str(Str::latin(out.into())))
+}
+
+fn from_base64(vm: &mut Vm, c: Call) -> Res {
+    let s = arg_text(vm, c, 0)?;
+    let s: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let end = s.iter().rposition(|b| *b != b'=').map_or(0, |i| i + 1);
+    let padding = s.len() - end;
+    if padding > 2 || padding > 0 && s.len() % 4 != 0 || end % 4 == 1 {
+        return Ok(Value::Null);
+    }
+    let (mut out, mut n, mut bits) = (Vec::with_capacity(end * 3 / 4), 0u32, 0);
+    for b in &s[..end] {
+        let Some(v) = BASE64.iter().position(|x| x == b) else { return Ok(Value::Null) };
+        n = n << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((n >> bits) as u8);
+        }
+    }
+    Ok(buffer(vm, out))
+}
+
+fn random(vm: &mut Vm, c: Call) -> Res {
+    let n = number(vm, c, 0)?.clamp(0.0, 65_536.0) as usize;
+    let mut b = vec![0u8; n];
+    if aws_lc_rs::rand::fill(&mut b).is_err() {
+        return Err(vm.type_error("no randomness available"));
+    }
+    let b = buffer(vm, b);
+    let global = vm.global;
+    let key = vm.heap.key("Uint8Array");
+    let class = vm.get(global, key)?;
+    vm.construct(&class, &[b], None)
+}
+
+fn digest(vm: &mut Vm, c: Call) -> Res {
+    use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, SHA256, SHA384, SHA512, digest};
+    let name = arg_text(vm, c, 0)?;
+    let v = vm.arg(c, 1);
+    let data = bytes_of(vm, &v).unwrap_or_default();
+    let kind = match name.as_str() {
+        "SHA-1" => &SHA1_FOR_LEGACY_USE_ONLY,
+        "SHA-256" => &SHA256,
+        "SHA-384" => &SHA384,
+        "SHA-512" => &SHA512,
+        _ => return Ok(Value::Null),
+    };
+    Ok(buffer(vm, digest(kind, &data).as_ref().to_vec()))
+}
+
+// ---- Storage ----
+
+static LOCAL: HostClass = HostClass {
+    name: "Storage",
+    get: Some(storage_get),
+    set: Some(storage_set),
+    delete: Some(storage_delete),
+    keys: Some(storage_keys),
+};
+
+fn new_storage(vm: &mut Vm, c: Call) -> Res {
+    let proto = vm.arg(c, 0).as_obj();
+    let session = vm.arg(c, 1).truthy();
+    Ok(Value::Obj(vm.alloc(proto, Kind::Host(&LOCAL, u64::from(session)))))
+}
+
+fn area(vm: &mut Vm, o: &Value) -> Option<(super::storage::Shared, String)> {
+    let session = match vm.heap.kind(o.as_obj()?) {
+        Kind::Host(c, s) if std::ptr::eq(*c, &LOCAL) => *s == 1,
+        _ => return None,
+    };
+    let w = world(vm);
+    let store = if session { w.storage.clone() } else { w.engine.storage.clone() };
+    let origin = match w.url.scheme() {
+        "file" => w.url.as_str().split(['#', '?']).next().unwrap_or_default().to_string(),
+        _ => w.url.origin().ascii_serialization(),
+    };
+    Some((store, origin))
+}
+
+fn key_text(vm: &Vm, key: Key) -> String {
+    vm.display(&vm.key_value(key))
+}
+
+fn storage_get(vm: &mut Vm, o: Obj, key: Key) -> Res<Option<Value>> {
+    if vm.is_symbol(key) {
+        return Ok(None);
+    }
+    let name = key_text(vm, key);
+    let found = area(vm, &Value::Obj(o)).and_then(|(s, origin)| s.get(&origin, &name));
+    Ok(found.map(|v| text_value(&v)))
+}
+
+fn storage_set(vm: &mut Vm, o: Obj, key: Key, v: &Value) -> Res<bool> {
+    if vm.is_symbol(key) {
+        return Ok(false);
+    }
+    let (name, v) = (key_text(vm, key), vm.to_str(v)?.to_text());
+    if !store(vm, &Value::Obj(o), &name, &v) {
+        return Err(nodes::exception(vm, "QuotaExceededError", "The quota has been exceeded."));
+    }
+    Ok(true)
+}
+
+fn store(vm: &mut Vm, o: &Value, name: &str, v: &str) -> bool {
+    area(vm, o).is_some_and(|(s, origin)| s.set(&origin, name, v))
+}
+
+fn storage_delete(vm: &mut Vm, o: Obj, key: Key) -> Res<bool> {
+    let name = key_text(vm, key);
+    if let Some((s, origin)) = area(vm, &Value::Obj(o)) {
+        s.remove(&origin, &name);
+    }
+    Ok(true)
+}
+
+fn storage_keys(vm: &mut Vm, o: Obj) -> Vec<Key> {
+    let all = area(vm, &Value::Obj(o)).map(|(s, origin)| s.keys(&origin)).unwrap_or_default();
+    all.iter().map(|k| vm.heap.key(k)).collect()
+}
+
+fn storage(vm: &mut Vm, c: Call) -> Res {
+    let (o, what) = (vm.arg(c, 0), arg_text(vm, c, 1)?);
+    let Some((s, origin)) = area(vm, &o) else { return Err(vm.type_error("Illegal invocation")) };
+    Ok(match what.as_str() {
+        "getItem" => {
+            let k = arg_text(vm, c, 2)?;
+            s.get(&origin, &k).map_or(Value::Null, |v| text_value(&v))
+        }
+        "setItem" => {
+            let (k, v) = (arg_text(vm, c, 2)?, arg_text(vm, c, 3)?);
+            if s.set(&origin, &k, &v) { Value::Undefined } else { Value::Bool(false) }
+        }
+        "removeItem" => {
+            let k = arg_text(vm, c, 2)?;
+            s.remove(&origin, &k);
+            Value::Undefined
+        }
+        "clear" => {
+            s.clear(&origin);
+            Value::Undefined
+        }
+        "key" => {
+            let i = number(vm, c, 2)?;
+            s.keys(&origin).get(i as usize).map_or(Value::Null, |k| text_value(k))
+        }
+        _ => num(s.keys(&origin).len() as f64),
+    })
+}
+
+pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
+    let all: &[(&str, u32, Native)] = &[
+        ("url", 2, url),
+        ("setUrl", 3, set_url),
+        ("parseQuery", 1, parse_query),
+        ("formatQuery", 1, format_query),
+        ("address", 0, address),
+        ("navigate", 2, navigate),
+        ("openTab", 1, open_tab),
+        ("follow", 3, follow),
+        ("pushState", 3, push_state),
+        ("submit", 2, submit),
+        ("timer", 4, timer),
+        ("clear", 1, clear),
+        ("task", 1, task),
+        ("frame", 0, frame),
+        ("now", 0, now),
+        ("jobs", 0, jobs),
+        ("isNode", 1, is_node),
+        ("listens", 1, listens),
+        ("forWindow", 1, for_window),
+        ("inline", 2, inline),
+        ("lists", 2, lists),
+        ("create", 1, create),
+        ("custom", 3, custom),
+        ("observe", 1, observe),
+        ("hasToken", 3, has_token),
+        ("parse", 3, parse),
+        ("newDocument", 1, new_document),
+        ("serialize", 1, serialize),
+        ("content", 1, content),
+        ("controls", 1, controls),
+        ("current", 0, current),
+        ("fromParser", 1, from_parser),
+        ("ordered", 2, ordered),
+        ("write", 1, write),
+        ("ready", 0, ready),
+        ("named", 1, named),
+        ("formNames", 1, form_names),
+        ("style", 1, style_of),
+        ("computed", 2, computed),
+        ("sheetText", 2, sheet_text),
+        ("adopt", 1, adopt),
+        ("splitRules", 1, split_rules),
+        ("media", 1, media),
+        ("supports", 1, supports),
+        ("viewport", 0, viewport),
+        ("box", 1, bounds),
+        ("isRendered", 1, is_rendered),
+        ("offsetParent", 1, offset_parent),
+        ("offsets", 1, offsets),
+        ("client", 1, client),
+        ("contentBox", 1, content_box),
+        ("scrolled", 1, scrolled),
+        ("scrollTo", 3, scroll_to),
+        ("scrollIntoView", 3, scroll_into_view),
+        ("elementAt", 2, element_at),
+        ("innerText", 1, inner_text),
+        ("value", 1, value),
+        ("setValue", 2, set_value),
+        ("flag", 2, flag),
+        ("setFlag", 3, set_flag),
+        ("selected", 1, selected),
+        ("nextOption", 1, next_option),
+        ("reset", 1, reset),
+        ("caret", 2, caret),
+        ("setCaret", 3, set_caret),
+        ("focus", 2, focus),
+        ("focused", 0, focused),
+        ("image", 1, image),
+        ("say", 1, say),
+        ("copy", 1, copy),
+        ("log", 2, log),
+        ("reload", 0, reload),
+        ("close", 0, close),
+        ("go", 1, go),
+        ("dialog", 3, dialog),
+        ("visible", 0, visible),
+        ("historyLength", 0, history_length),
+        ("cookie", 0, cookie),
+        ("setCookie", 1, set_cookie),
+        ("selectedText", 0, selected_text),
+        ("request", 9, request),
+        ("requestNow", 8, request_now),
+        ("cancel", 1, cancel),
+        ("objectUrl", 2, object_url),
+        ("revoke", 1, revoke),
+        ("encode", 1, encode),
+        ("encoding", 1, encoding),
+        ("decode", 3, decode),
+        ("wholeText", 1, whole_text),
+        ("toBase64", 1, to_base64),
+        ("fromBase64", 1, from_base64),
+        ("random", 1, random),
+        ("digest", 2, digest),
+        ("newStorage", 2, new_storage),
+        ("storage", 4, storage),
+        ("install", 5, nodes::install),
+    ];
+    vm.methods(o, all);
+    let w = world(vm);
+    let language = w.engine.net.language.clone().unwrap_or_else(|| "en-US".into());
+    let languages: Vec<Value> =
+        language.split(',').map(|l| text_value(l.split(';').next().unwrap_or_default().trim())).collect();
+    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let values = [
+        ("quirks", Value::Bool(w.doc().quirks)),
+        ("charset", text_value(w.page.encoding.name())),
+        ("referrer", text_value(w.referrer.as_ref().map_or("", |r| r.as_str()))),
+        ("secure", Value::Bool(matches!(w.url.scheme(), "https" | "file") || w.url.host_str() == Some("localhost"))),
+        ("origin", num(started.as_millis() as f64)),
+        ("agent", text_value(&crate::net::user_agent())),
+        (
+            "platform",
+            text_value(match () {
+                () if cfg!(target_os = "windows") => "Win32",
+                () if cfg!(target_os = "macos") => "MacIntel",
+                () => "Linux x86_64",
+            }),
+        ),
+    ];
+    for (k, v) in values {
+        nodes::put(vm, o, k, v);
+    }
+    let languages = Value::Obj(vm.new_array(languages));
+    nodes::put(vm, o, "languages", languages);
+    let document = wrap(vm, Document::ROOT);
+    nodes::put(vm, o, "document", document);
+    let class = style::install(vm);
+    nodes::put(vm, o, "CSSStyleDeclaration", class);
+    Ok(())
+}

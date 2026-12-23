@@ -363,6 +363,11 @@ impl ComputedStyle {
         substitute(value, &self.vars, 0)
     }
 
+    /// Value of a custom property.
+    pub fn variable(&self, name: &str) -> Option<&str> {
+        self.vars.get(name).map(|v| &**v)
+    }
+
     /// The generic family alone; any fallback list turns the special size off.
     pub fn is_monospace(&self) -> bool {
         &*self.font_family == "monospace"

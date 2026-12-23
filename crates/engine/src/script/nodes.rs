@@ -1,0 +1,1276 @@
+//! Nodes of the page as objects of JavaScript.
+
+use super::{World, hook, world};
+use crate::css::selector::{self, Selector};
+use crate::dom::{Document, NodeId};
+use crate::html;
+
+use fastshark_js::heap::Flags;
+use fastshark_js::object::{HostClass, Kind, Native, Res};
+use fastshark_js::value::{Key, Obj, Str, Value};
+use fastshark_js::vm::{Call, Vm};
+use std::sync::Arc;
+
+pub static NODE: HostClass = HostClass { name: "Node", get: None, set: None, delete: None, keys: None };
+
+pub fn node_of(vm: &Vm, v: &Value) -> Option<NodeId> {
+    match vm.heap.kind(v.as_obj()?) {
+        Kind::Host(c, id) if std::ptr::eq(*c, &NODE) => Some(NodeId(*id as u32)),
+        _ => None,
+    }
+}
+
+pub fn this(vm: &mut Vm, c: Call) -> Res<NodeId> {
+    let v = vm.this(c);
+    node_of(vm, &v).ok_or_else(|| vm.type_error("Illegal invocation"))
+}
+
+fn arg_node(vm: &mut Vm, c: Call, i: usize) -> Res<NodeId> {
+    let v = vm.arg(c, i);
+    node_of(vm, &v).ok_or_else(|| vm.type_error(&format!("parameter {} is not of type 'Node'.", i + 1)))
+}
+
+pub fn arg_text(vm: &mut Vm, c: Call, i: usize) -> Res<String> {
+    let v = vm.arg(c, i);
+    Ok(vm.to_str(&v)?.to_text())
+}
+
+pub fn text_value(s: &str) -> Value {
+    Value::Str(Str::new(s))
+}
+
+/// The object of a node; always the same one.
+pub fn wrap(vm: &mut Vm, id: NodeId) -> Value {
+    let w = world(vm);
+    if let Some(o) = w.wrappers.get(&id.0) {
+        return Value::Obj(*o);
+    }
+    let proto = w.proto_of(id);
+    let o = vm.alloc(proto, Kind::Host(&NODE, u64::from(id.0)));
+    world(vm).wrappers.insert(id.0, o);
+    Value::Obj(o)
+}
+
+pub fn wrap_or_null(vm: &mut Vm, id: Option<NodeId>) -> Value {
+    id.map_or(Value::Null, |n| wrap(vm, n))
+}
+
+/// A `NodeList`, or an `HTMLCollection`.
+pub fn list(vm: &mut Vm, nodes: &[NodeId], elements: bool) -> Value {
+    let items = nodes.iter().map(|n| wrap(vm, *n)).collect();
+    let proto = world(vm).lists[usize::from(elements)];
+    Value::Obj(vm.alloc(proto, Kind::Array(items)))
+}
+
+impl World {
+    pub fn doc(&self) -> &Document {
+        &self.dom.doc
+    }
+
+    /// Whether the node belongs to a drawing.
+    fn is_svg(&self, id: NodeId, tag: &str) -> bool {
+        let doc = self.doc();
+        let around = std::iter::successors(doc.parent(id), |n| doc.parent(*n))
+            .filter_map(|n| doc.tag(n))
+            .find(|t| matches!(*t, "svg" | "foreignobject"));
+        tag == "svg" || around == Some("svg") || !self.protos.contains_key(tag) && self.is_svg_tag(tag)
+    }
+
+    fn is_svg_tag(&self, tag: &str) -> bool {
+        self.protos.contains_key(&format!("svg:{tag}") as &str)
+            || matches!(tag, "animate" | "animatetransform" | "marker" | "desc" | "metadata" | "textpath" | "view")
+            || tag.starts_with("fe") && tag.len() > 4
+    }
+
+    fn proto_of(&self, id: NodeId) -> Option<Obj> {
+        let doc = self.doc();
+        let get = |n: &str| self.protos.get(n).copied();
+        if id == Document::ROOT || self.documents.contains(&id) {
+            return get("#document");
+        }
+        let Some(tag) = doc.tag(id) else {
+            return get(match () {
+                () if doc.text(id).is_some() => "#text",
+                () if doc.comment(id).is_some() => "#comment",
+                () => "#fragment",
+            });
+        };
+        if let Some(p) = self.customs.get(tag) {
+            return p.0.into();
+        }
+        if self.is_svg(id, tag) {
+            return get(&format!("svg:{tag}")).or_else(|| get("svg:*"));
+        }
+        let plain = matches!(
+            tag,
+            "abbr"
+                | "address"
+                | "article"
+                | "aside"
+                | "b"
+                | "bdi"
+                | "bdo"
+                | "cite"
+                | "code"
+                | "dd"
+                | "dfn"
+                | "dt"
+                | "em"
+                | "figcaption"
+                | "figure"
+                | "footer"
+                | "header"
+                | "hgroup"
+                | "i"
+                | "kbd"
+                | "main"
+                | "mark"
+                | "nav"
+                | "noscript"
+                | "rp"
+                | "rt"
+                | "ruby"
+                | "s"
+                | "samp"
+                | "search"
+                | "section"
+                | "small"
+                | "strong"
+                | "sub"
+                | "summary"
+                | "sup"
+                | "u"
+                | "var"
+                | "wbr"
+                | "center"
+                | "big"
+                | "tt"
+                | "strike"
+        );
+        let math = std::iter::successors(Some(id), |n| doc.parent(*n)).any(|n| doc.tag(n) == Some("math"));
+        get(tag).or_else(|| {
+            get(if math {
+                "math:*"
+            } else if plain || tag.contains('-') {
+                "*"
+            } else {
+                "?"
+            })
+        })
+    }
+
+    pub fn is_connected(&self, id: NodeId) -> bool {
+        self.doc().is_inside(id, Document::ROOT)
+    }
+
+    /// The page has to be laid out again if this node is part of it.
+    pub fn touch(&mut self, id: NodeId) {
+        if !self.changed && self.is_connected(id) {
+            self.changed = true;
+        }
+    }
+
+    /// Selectors are used again and again.
+    pub fn selector(&mut self, text: &str) -> Option<Arc<Vec<Selector>>> {
+        if let Some(s) = self.selectors.get(text) {
+            return Some(s.clone());
+        }
+        let parsed = Arc::new(selector::parse_list(text).filter(|l| !l.is_empty())?);
+        if self.selectors.len() > 500 {
+            self.selectors.clear();
+        }
+        self.selectors.insert(text.into(), parsed.clone());
+        Some(parsed)
+    }
+
+    /// Elements inside of `root` that match, in document order.
+    pub fn select(&mut self, root: NodeId, text: &str, first: bool) -> Option<Vec<NodeId>> {
+        // The two most frequent kinds need no selector at all.
+        let simple = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if let Some(id) = text.strip_prefix('#').filter(|s| simple(s) && !s.as_bytes()[0].is_ascii_digit())
+            && root == Document::ROOT
+            && first
+        {
+            return Some(self.by_id(id).into_iter().collect());
+        }
+        let list = self.selector(text)?;
+        let scoped;
+        let state = if text.contains(":scope") {
+            let mut s = crate::State::clone(&self.session.state);
+            s.scope = Some(root);
+            scoped = s;
+            &scoped
+        } else {
+            &self.session.state
+        };
+        let doc = self.doc();
+        let hit =
+            |n: &NodeId| doc.is_element(*n) && list.iter().any(|s| s.pseudo.is_none() && s.matches(doc, *n, state));
+        let all = doc.descendants(root).filter(hit);
+        Some(if first { all.take(1).collect() } else { all.collect() })
+    }
+
+    pub fn by_id(&mut self, id: &str) -> Option<NodeId> {
+        if id.is_empty() {
+            return None;
+        }
+        if let Some(n) = self.ids.get(id)
+            && (n.0 as usize) < self.doc().len()
+            && self.doc().attr(*n, "id") == Some(id)
+            && self.is_connected(*n)
+        {
+            return Some(*n);
+        }
+        let n = self.doc().by_id(id)?;
+        if self.ids.len() > 5000 {
+            self.ids.clear();
+        }
+        self.ids.insert(id.into(), n);
+        Some(n)
+    }
+}
+
+pub fn exception(vm: &mut Vm, name: &str, message: &str) -> Value {
+    let args = [text_value(name), text_value(message)];
+    hook(vm, "exception", &args).unwrap_or_else(|e| e)
+}
+
+// ---- Changing the tree ----
+
+pub fn records(
+    vm: &mut Vm,
+    target: NodeId,
+    added: &[NodeId],
+    removed: &[NodeId],
+    at: (Option<NodeId>, Option<NodeId>),
+) {
+    if !world(vm).observing {
+        return;
+    }
+    let args = [
+        text_value("childList"),
+        wrap(vm, target),
+        list(vm, added, false),
+        list(vm, removed, false),
+        wrap_or_null(vm, at.0),
+        wrap_or_null(vm, at.1),
+        Value::Null,
+        Value::Null,
+    ];
+    let _ = hook(vm, "mutated", &args);
+}
+
+/// Takes a node out of its place.
+pub fn remove(vm: &mut Vm, id: NodeId) {
+    let w = world(vm);
+    let Some(parent) = w.doc().parent(id) else { return };
+    let around = (w.doc().prev(id), w.doc().next(id));
+    let connected = w.is_connected(id);
+    w.dom.detach(id);
+    if connected {
+        w.changed = true;
+        let mut custom = Vec::new();
+        let mut sheets = false;
+        let mut focus = false;
+        for n in std::iter::once(id).chain(w.dom.doc.descendants(id)) {
+            let Some(tag) = w.dom.doc.tag(n) else { continue };
+            sheets |= matches!(tag, "style" | "link");
+            focus |= w.session.state.focus == Some(n);
+            if w.customs.contains_key(tag) {
+                custom.push(n);
+            }
+        }
+        w.sheets_changed |= sheets;
+        if focus {
+            let doc = w.dom.doc.clone();
+            w.session.focus(&doc, None);
+        }
+        for n in custom {
+            let e = wrap(vm, n);
+            let _ = hook(vm, "customConnected", &[e, Value::Bool(false)]);
+        }
+    }
+    records(vm, parent, &[], &[id], around);
+}
+
+/// Removes all children. Those no script knows about are gone for good.
+pub fn clear(vm: &mut Vm, id: NodeId) {
+    let children: Vec<NodeId> = world(vm).doc().children(id).collect();
+    if children.is_empty() {
+        return;
+    }
+    let observing = std::mem::take(&mut world(vm).observing);
+    for c in &children {
+        remove(vm, *c);
+    }
+    world(vm).observing = observing;
+    records(vm, id, &[], &children, (None, None));
+    let w = world(vm);
+    for c in children {
+        w.free_unknown(c);
+    }
+}
+
+/// Puts a node, or everything in a fragment, before `before`.
+pub fn insert(vm: &mut Vm, parent: NodeId, child: NodeId, before: Option<NodeId>) -> Res<()> {
+    let doc = world(vm).doc();
+    let takes = doc.is_element(parent) || parent == Document::ROOT || doc.is_fragment(parent);
+    if !takes || doc.is_inside(parent, child) || child == Document::ROOT {
+        return Err(exception(vm, "HierarchyRequestError", "The new child element contains the parent."));
+    }
+    if before.is_some_and(|b| doc.parent(b) != Some(parent)) {
+        let m = "The node before which the new node is to be inserted is not a child of this node.";
+        return Err(exception(vm, "NotFoundError", m));
+    }
+    let before = if before == Some(child) { doc.next(child) } else { before };
+    let all: Vec<NodeId> = if doc.is_fragment(child) { doc.children(child).collect() } else { vec![child] };
+    if all.is_empty() {
+        return Ok(());
+    }
+    if doc.is_fragment(child) {
+        all.iter().for_each(|n| world(vm).dom.detach(*n));
+        records(vm, child, &[], &all, (None, None));
+    } else if doc.parent(child).is_some() {
+        remove(vm, child);
+    }
+    let w = world(vm);
+    let previous = before.map_or_else(|| w.doc().last_child(parent), |b| w.doc().prev(b));
+    all.iter().for_each(|n| w.dom.insert(parent, *n, before));
+    let connected = w.is_connected(parent);
+    if w.doc().tag(parent) == Some("style") {
+        style_changed(vm, parent);
+    }
+    records(vm, parent, &all, &[], (previous, before));
+    if connected {
+        world(vm).changed = true;
+        now_connected(vm, &all)?;
+    }
+    Ok(())
+}
+
+fn now_connected(vm: &mut Vm, all: &[NodeId]) -> Res<()> {
+    let w = world(vm);
+    let (mut custom, mut scripts) = (Vec::new(), Vec::new());
+    for root in all {
+        for n in std::iter::once(*root).chain(w.dom.doc.descendants(*root)) {
+            match w.dom.doc.tag(n) {
+                Some("style" | "link" | "base") => w.sheets_changed = true,
+                Some("script") => scripts.push(n),
+                Some(t) if w.customs.contains_key(t) => custom.push(n),
+                _ => {}
+            }
+        }
+    }
+    for n in custom {
+        let e = wrap(vm, n);
+        hook(vm, "customConnected", &[e, Value::Bool(true)])?;
+    }
+    for n in scripts {
+        super::load::script_connected(vm, n);
+    }
+    Ok(())
+}
+
+pub fn set_attr(vm: &mut Vm, id: NodeId, name: &str, value: Option<&str>) {
+    let w = world(vm);
+    let old = w.doc().attr(id, name).map(str::to_string);
+    if old.as_deref() == value && !w.observing {
+        // Still the same, but a picture is asked for again.
+        if !(name == "src" && w.doc().tag(id) == Some("img")) {
+            return;
+        }
+    }
+    match value {
+        Some(v) => w.dom.set_attr(id, name, v),
+        None => w.dom.remove_attr(id, name),
+    }
+    w.touch(id);
+    let tag = w.doc().tag(id).unwrap_or_default().to_string();
+    if let Some(event) = name.strip_prefix("on") {
+        w.inline.insert(event.into());
+        w.listened.insert(event.into());
+    }
+    if tag == "link" || tag == "style" || tag == "base" {
+        w.sheets_changed = true;
+    }
+    if tag == "img" && matches!(name, "src" | "srcset") {
+        w.image_changed(id);
+    }
+    if tag == "script" && name == "src" && value.is_some() && w.is_connected(id) {
+        super::load::script_connected(vm, id);
+    }
+    let w = world(vm);
+    let watched = w.customs.get(&tag as &str).is_some_and(|c| c.1.iter().any(|a| a == name));
+    let old = old.map_or(Value::Null, |o| text_value(&o));
+    if w.observing {
+        let e = wrap(vm, id);
+        let args = [
+            text_value("attributes"),
+            e,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            text_value(name),
+            old.clone(),
+        ];
+        let _ = hook(vm, "mutated", &args);
+    }
+    if watched {
+        let e = wrap(vm, id);
+        let new = value.map_or(Value::Null, text_value);
+        let _ = hook(vm, "customAttribute", &[e, text_value(name), old, new]);
+    }
+}
+
+fn style_changed(vm: &mut Vm, id: NodeId) {
+    let w = world(vm);
+    w.sheets_changed = true;
+    w.rules.remove(&id);
+    if w.wrappers.contains_key(&id.0) {
+        let e = wrap(vm, id);
+        let _ = hook(vm, "sheetReset", &[e]);
+    }
+}
+
+fn set_text(vm: &mut Vm, id: NodeId, text: &str) {
+    let w = world(vm);
+    let old = w.doc().text(id).or_else(|| w.doc().comment(id)).unwrap_or_default().to_string();
+    if old == text && !w.observing {
+        return;
+    }
+    w.dom.set_text(id, text);
+    w.touch(id);
+    if let Some(p) = w.doc().parent(id).filter(|p| w.dom.doc.tag(*p) == Some("style")) {
+        style_changed(vm, p);
+    }
+    if world(vm).observing {
+        let e = wrap(vm, id);
+        let args = [
+            text_value("characterData"),
+            e,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            text_value(&old),
+        ];
+        let _ = hook(vm, "mutated", &args);
+    }
+}
+
+fn set_text_content(vm: &mut Vm, id: NodeId, text: &str) -> Res<()> {
+    let doc = world(vm).doc();
+    if doc.text(id).is_some() || doc.comment(id).is_some() {
+        set_text(vm, id, text);
+        return Ok(());
+    }
+    // Frameworks update a single text again and again.
+    if let Some(only) = doc.first_child(id).filter(|c| doc.next(*c).is_none() && doc.text(*c).is_some())
+        && !world(vm).observing
+        && !world(vm).wrappers.contains_key(&only.0)
+        && !text.is_empty()
+    {
+        set_text(vm, only, text);
+        return Ok(());
+    }
+    let t = (!text.is_empty()).then(|| world(vm).dom.create_text(text));
+    replace_all(vm, id, t)?;
+    if world(vm).doc().tag(id) == Some("style") {
+        style_changed(vm, id);
+    }
+    Ok(())
+}
+
+/// Puts one node in the place of all children, which counts as one change.
+fn replace_all(vm: &mut Vm, id: NodeId, new: Option<NodeId>) -> Res<()> {
+    if !world(vm).observing {
+        clear(vm, id);
+        return new.map_or(Ok(()), |n| insert(vm, id, n, None));
+    }
+    let old: Vec<NodeId> = world(vm).doc().children(id).collect();
+    world(vm).observing = false;
+    old.iter().for_each(|c| remove(vm, *c));
+    let result = new.map_or(Ok(()), |n| insert(vm, id, n, None));
+    world(vm).observing = true;
+    let added: Vec<NodeId> = world(vm).doc().children(id).collect();
+    if !old.is_empty() || !added.is_empty() {
+        records(vm, id, &added, &old, (None, None));
+    }
+    result
+}
+
+/// Markup as a fragment. Scripts in it do not run, unless `run`.
+pub fn parse(vm: &mut Vm, context: NodeId, src: &str, run: bool) -> NodeId {
+    let w = world(vm);
+    let doc = w.doc();
+    let tag = doc.tag(context).unwrap_or("template");
+    let foreign = std::iter::successors(Some(context), |n| doc.parent(*n))
+        .filter_map(|n| doc.tag(n))
+        .find(|t| matches!(*t, "svg" | "math" | "foreignobject"));
+    let context = match foreign {
+        Some(t @ ("svg" | "math")) => t.to_string(),
+        _ => tag.to_string(),
+    };
+    let (new, root) = html::parse_fragment(&context, src);
+    let to = w.dom.create_fragment();
+    w.dom.import(&new, root, to);
+    w.note(to, run);
+    to
+}
+
+/// Quotes what would otherwise be markup.
+fn quote(s: &str, in_attribute: bool, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '\u{a0}' => out.push_str("&nbsp;"),
+            '"' if in_attribute => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+}
+
+pub fn serialize(doc: &Document, id: NodeId, own: bool, out: &mut String) {
+    const VOID: &[&str] = &[
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+    ];
+    // Without recursion: markup may be nested deeply.
+    enum Step {
+        Node(NodeId),
+        End(NodeId),
+    }
+    let mut todo = vec![Step::Node(id)];
+    let push_children = |todo: &mut Vec<Step>, n: NodeId| {
+        let mut c = doc.last_child(n);
+        while let Some(x) = c {
+            todo.push(Step::Node(x));
+            c = doc.prev(x);
+        }
+    };
+    while let Some(s) = todo.pop() {
+        let n = match s {
+            Step::End(n) => {
+                out.push_str("</");
+                out.push_str(doc.tag(n).unwrap_or_default());
+                out.push('>');
+                continue;
+            }
+            Step::Node(n) => n,
+        };
+        if let Some(t) = doc.text(n) {
+            let raw = doc.parent(n).and_then(|p| doc.tag(p)).is_some_and(|t| {
+                matches!(t, "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext" | "noscript")
+            });
+            if raw { out.push_str(t) } else { quote(t, false, out) }
+        } else if let Some(t) = doc.comment(n) {
+            out.push_str("<!--");
+            out.push_str(t);
+            out.push_str("-->");
+        } else if let Some(tag) = doc.tag(n).filter(|_| own || n != id) {
+            out.push('<');
+            out.push_str(tag);
+            for (k, v) in doc.attrs(n) {
+                out.push(' ');
+                out.push_str(k);
+                out.push_str("=\"");
+                quote(v, true, out);
+                out.push('"');
+            }
+            out.push('>');
+            if !VOID.contains(&tag) {
+                todo.push(Step::End(n));
+                push_children(&mut todo, n);
+            }
+        } else {
+            push_children(&mut todo, n);
+        }
+    }
+}
+
+// ---- What the prototypes get ----
+
+macro_rules! walk {
+    ($($name:ident $step:expr;)*) => {
+        $(fn $name(vm: &mut Vm, c: Call) -> Res {
+            let id = this(vm, c)?;
+            let f: fn(&Document, NodeId) -> Option<NodeId> = $step;
+            let n = f(world(vm).doc(), id);
+            Ok(wrap_or_null(vm, n))
+        })*
+    };
+}
+walk! {
+    parent_node |d, n| d.parent(n);
+    parent_element |d, n| d.parent_element(n);
+    first_child |d, n| d.first_child(n);
+    last_child |d, n| d.last_child(n);
+    next_sibling |d, n| d.next(n);
+    previous_sibling |d, n| d.prev(n);
+    first_element |d, n| d.children(n).find(|c| d.is_element(*c));
+    last_element |d, n| d.children(n).filter(|c| d.is_element(*c)).last();
+    next_element |d, n| d.next_element(n);
+    previous_element |d, n| d.prev_element(n);
+    document_element |d, n| d.children(n).find(|c| d.is_element(*c));
+    head |d, n| part(d, n, &["head"]);
+    body |d, n| part(d, n, &["body", "frameset"]);
+}
+
+fn part(d: &Document, n: NodeId, tags: &[&str]) -> Option<NodeId> {
+    let html = d.children(n).find(|c| d.is_element(*c))?;
+    d.children(html).find(|c| d.tag(*c).is_some_and(|t| tags.contains(&t)))
+}
+
+fn node_type(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let w = world(vm);
+    let doc = w.doc();
+    Ok(Value::Num(match () {
+        () if doc.is_element(id) => 1.0,
+        () if doc.text(id).is_some() => 3.0,
+        () if doc.comment(id).is_some() => 8.0,
+        () if id == Document::ROOT || w.documents.contains(&id) => 9.0,
+        () => 11.0,
+    }))
+}
+
+fn node_name(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let w = world(vm);
+    let doc = w.doc();
+    let name = match doc.tag(id) {
+        Some(t) if w.is_svg(id, t) => t.to_string(),
+        Some(t) => t.to_ascii_uppercase(),
+        None if doc.text(id).is_some() => "#text".into(),
+        None if doc.comment(id).is_some() => "#comment".into(),
+        None if id == Document::ROOT || w.documents.contains(&id) => "#document".into(),
+        None => "#document-fragment".into(),
+    };
+    Ok(keyed(vm, &name))
+}
+
+/// Names that come up again and again are one string.
+fn keyed(vm: &mut Vm, s: &str) -> Value {
+    let key = vm.heap.key(s);
+    vm.key_value(key)
+}
+
+fn local_name(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let name = world(vm).doc().tag(id).unwrap_or_default().to_string();
+    Ok(keyed(vm, &name))
+}
+
+fn namespace(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let w = world(vm);
+    let tag = w.doc().tag(id).unwrap_or_default();
+    Ok(text_value(if w.is_svg(id, tag) { "http://www.w3.org/2000/svg" } else { "http://www.w3.org/1999/xhtml" }))
+}
+
+fn node_value(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let doc = world(vm).doc();
+    Ok(doc.text(id).or_else(|| doc.comment(id)).map_or(Value::Null, text_value))
+}
+
+fn set_node_value(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let text = or_empty(vm, c)?;
+    set_text(vm, id, &text);
+    Ok(Value::Undefined)
+}
+
+/// The argument as text, with `null` as nothing.
+fn or_empty(vm: &mut Vm, c: Call) -> Res<String> {
+    if matches!(vm.arg(c, 0), Value::Null) { Ok(String::new()) } else { arg_text(vm, c, 0) }
+}
+
+fn text_content(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let doc = world(vm).doc();
+    if id == Document::ROOT {
+        return Ok(Value::Null);
+    }
+    Ok(text_value(&match doc.text(id).or_else(|| doc.comment(id)) {
+        Some(t) => t.to_string(),
+        None => doc.text_content(id),
+    }))
+}
+
+fn set_text_content_of(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let text = or_empty(vm, c)?;
+    set_text_content(vm, id, &text)?;
+    Ok(Value::Undefined)
+}
+
+fn child_nodes(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let all: Vec<_> = world(vm).doc().children(id).collect();
+    Ok(list(vm, &all, false))
+}
+
+fn children(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let doc = world(vm).doc();
+    let all: Vec<_> = doc.children(id).filter(|n| doc.is_element(*n)).collect();
+    Ok(list(vm, &all, true))
+}
+
+fn child_count(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let doc = world(vm).doc();
+    Ok(Value::Num(doc.children(id).filter(|n| doc.is_element(*n)).count() as f64))
+}
+
+fn is_connected(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    Ok(Value::Bool(world(vm).is_connected(id)))
+}
+
+fn owner_document(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let w = world(vm);
+    let top = w.doc().top(id);
+    if id == Document::ROOT {
+        return Ok(Value::Null);
+    }
+    let owner = if w.documents.contains(&top) && top != id { top } else { Document::ROOT };
+    Ok(wrap(vm, owner))
+}
+
+fn has_child_nodes(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    Ok(Value::Bool(world(vm).doc().first_child(id).is_some()))
+}
+
+fn append_child(vm: &mut Vm, c: Call) -> Res {
+    let (id, child) = (this(vm, c)?, arg_node(vm, c, 0)?);
+    insert(vm, id, child, None)?;
+    Ok(vm.arg(c, 0))
+}
+
+fn insert_before(vm: &mut Vm, c: Call) -> Res {
+    let (id, child) = (this(vm, c)?, arg_node(vm, c, 0)?);
+    let before = if vm.arg(c, 1).is_nullish() { None } else { Some(arg_node(vm, c, 1)?) };
+    insert(vm, id, child, before)?;
+    Ok(vm.arg(c, 0))
+}
+
+fn remove_child(vm: &mut Vm, c: Call) -> Res {
+    let (id, child) = (this(vm, c)?, arg_node(vm, c, 0)?);
+    if world(vm).doc().parent(child) != Some(id) {
+        return Err(exception(vm, "NotFoundError", "The node to be removed is not a child of this node."));
+    }
+    remove(vm, child);
+    Ok(vm.arg(c, 0))
+}
+
+fn replace_child(vm: &mut Vm, c: Call) -> Res {
+    let (id, new, old) = (this(vm, c)?, arg_node(vm, c, 0)?, arg_node(vm, c, 1)?);
+    if world(vm).doc().parent(old) != Some(id) {
+        return Err(exception(vm, "NotFoundError", "The node to be replaced is not a child of this node."));
+    }
+    if new != old {
+        insert(vm, id, new, Some(old))?;
+        remove(vm, old);
+    }
+    Ok(vm.arg(c, 1))
+}
+
+fn clone_node(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let deep = vm.arg(c, 0).truthy();
+    let w = world(vm);
+    let copy = if deep { w.dom.clone_tree(id) } else { w.dom.clone_element(id) };
+    if w.documents.contains(&id) {
+        w.documents.insert(copy);
+    }
+    // What the user typed goes along.
+    if deep || w.doc().is_element(id) {
+        let from: Vec<NodeId> = std::iter::once(id).chain(w.doc().descendants(id)).collect();
+        let to: Vec<NodeId> = std::iter::once(copy).chain(w.doc().descendants(copy)).collect();
+        for (a, b) in from.into_iter().zip(to) {
+            if let Some(t) = w.contents.get(&a).copied() {
+                let t = w.dom.clone_tree(t);
+                w.contents.insert(b, t);
+            }
+            for name in ["value", "checked"] {
+                let state = &w.session.state;
+                let v = state.attr(&w.dom.doc, a, name).map(str::to_string);
+                if v.as_deref() != w.dom.doc.attr(a, name) {
+                    Arc::make_mut(&mut w.session.state).set(b, name, v);
+                }
+            }
+        }
+    }
+    let v = wrap(vm, copy);
+    created(vm, copy, &v);
+    Ok(v)
+}
+
+/// Custom elements hear about their birth.
+fn created(vm: &mut Vm, id: NodeId, v: &Value) {
+    let w = world(vm);
+    if !w.customs.is_empty() && w.doc().tag(id).is_some_and(|t| w.customs.contains_key(t)) {
+        let _ = hook(vm, "customCreated", std::slice::from_ref(v));
+    }
+}
+
+fn contains(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let v = vm.arg(c, 0);
+    let inside = node_of(vm, &v).is_some_and(|n| world(vm).doc().is_inside(n, id));
+    Ok(Value::Bool(inside))
+}
+
+fn compare_position(vm: &mut Vm, c: Call) -> Res {
+    let (a, b) = (this(vm, c)?, arg_node(vm, c, 0)?);
+    let doc = world(vm).doc();
+    Ok(Value::Num(match () {
+        () if a == b => 0.0,
+        () if doc.top(a) != doc.top(b) => 35.0,
+        () if doc.is_inside(b, a) => 20.0,
+        () if doc.is_inside(a, b) => 10.0,
+        () => {
+            let up = |n: NodeId| std::iter::successors(Some(n), |n| doc.parent(*n)).collect::<Vec<_>>();
+            let (pa, pb) = (up(a), up(b));
+            let common = pa.iter().rev().zip(pb.iter().rev()).take_while(|(x, y)| x == y).count();
+            let (x, y) = (pa[pa.len() - 1 - common], pb[pb.len() - 1 - common]);
+            let later = std::iter::successors(doc.next(x), |n| doc.next(*n)).any(|n| n == y);
+            if later { 4.0 } else { 2.0 }
+        }
+    }))
+}
+
+fn root_node(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let top = world(vm).doc().top(id);
+    Ok(wrap(vm, top))
+}
+
+fn normalize(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let doc = world(vm).doc();
+    let texts: Vec<NodeId> = doc.descendants(id).filter(|n| doc.text(*n).is_some()).collect();
+    for t in texts.into_iter().rev() {
+        let doc = world(vm).doc();
+        let own = doc.text(t).unwrap_or_default().to_string();
+        if own.is_empty() {
+            remove(vm, t);
+        } else if let Some(p) = doc.prev(t)
+            && let Some(before) = doc.text(p)
+        {
+            let joined = format!("{before}{own}");
+            set_text(vm, p, &joined);
+            remove(vm, t);
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+/// Names of attributes are the same in every notation.
+fn arg_name(vm: &mut Vm, c: Call) -> Res<String> {
+    Ok(arg_text(vm, c, 0)?.to_ascii_lowercase())
+}
+
+fn get_attribute(vm: &mut Vm, c: Call) -> Res {
+    let (id, name) = (this(vm, c)?, arg_name(vm, c)?);
+    Ok(world(vm).doc().attr(id, &name).map_or(Value::Null, text_value))
+}
+
+fn set_attribute(vm: &mut Vm, c: Call) -> Res {
+    let (id, name, value) = (this(vm, c)?, arg_name(vm, c)?, arg_text(vm, c, 1)?);
+    if name.is_empty() || name.contains(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/' | '=' | '\0')) {
+        return Err(exception(vm, "InvalidCharacterError", &format!("'{name}' is not a valid attribute name.")));
+    }
+    set_attr(vm, id, &name, Some(&value));
+    Ok(Value::Undefined)
+}
+
+fn remove_attribute(vm: &mut Vm, c: Call) -> Res {
+    let (id, name) = (this(vm, c)?, arg_name(vm, c)?);
+    if world(vm).doc().attr(id, &name).is_some() {
+        set_attr(vm, id, &name, None);
+    }
+    Ok(Value::Undefined)
+}
+
+fn has_attribute(vm: &mut Vm, c: Call) -> Res {
+    let (id, name) = (this(vm, c)?, arg_name(vm, c)?);
+    Ok(Value::Bool(world(vm).doc().attr(id, &name).is_some()))
+}
+
+fn attribute_names(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let names = world(vm).doc().attrs(id).map(|(n, _)| text_value(n)).collect();
+    Ok(Value::Obj(vm.new_array(names)))
+}
+
+macro_rules! reflected {
+    ($($get:ident $set:ident $name:literal;)*) => {
+        $(fn $get(vm: &mut Vm, c: Call) -> Res {
+            let id = this(vm, c)?;
+            Ok(text_value(world(vm).doc().attr(id, $name).unwrap_or_default()))
+        }
+        fn $set(vm: &mut Vm, c: Call) -> Res {
+            let (id, v) = (this(vm, c)?, arg_text(vm, c, 0)?);
+            set_attr(vm, id, $name, Some(&v));
+            Ok(Value::Undefined)
+        })*
+    };
+}
+reflected! {
+    get_id set_id "id";
+    get_class set_class "class";
+}
+
+fn bad_selector(vm: &mut Vm, s: &str) -> Value {
+    exception(vm, "SyntaxError", &format!("'{s}' is not a valid selector."))
+}
+
+fn query_selector(vm: &mut Vm, c: Call) -> Res {
+    let (id, s) = (this(vm, c)?, arg_text(vm, c, 0)?);
+    match world(vm).select(id, s.trim(), true) {
+        Some(l) => Ok(wrap_or_null(vm, l.first().copied())),
+        None => Err(bad_selector(vm, &s)),
+    }
+}
+
+fn query_selector_all(vm: &mut Vm, c: Call) -> Res {
+    let (id, s) = (this(vm, c)?, arg_text(vm, c, 0)?);
+    match world(vm).select(id, s.trim(), false) {
+        Some(l) => Ok(list(vm, &l, false)),
+        None => Err(bad_selector(vm, &s)),
+    }
+}
+
+fn matches(vm: &mut Vm, c: Call) -> Res {
+    let (id, s) = (this(vm, c)?, arg_text(vm, c, 0)?);
+    let w = world(vm);
+    let Some(l) = w.selector(s.trim()) else { return Err(bad_selector(vm, &s)) };
+    let state = &w.session.state;
+    Ok(Value::Bool(l.iter().any(|s| s.pseudo.is_none() && s.matches(w.doc(), id, state))))
+}
+
+fn closest(vm: &mut Vm, c: Call) -> Res {
+    let (id, s) = (this(vm, c)?, arg_text(vm, c, 0)?);
+    let w = world(vm);
+    let Some(l) = w.selector(s.trim()) else { return Err(bad_selector(vm, &s)) };
+    let (doc, state) = (w.doc(), &w.session.state);
+    let found = std::iter::successors(Some(id), |n| doc.parent_element(*n))
+        .find(|n| l.iter().any(|s| s.pseudo.is_none() && s.matches(doc, *n, state)));
+    Ok(wrap_or_null(vm, found))
+}
+
+fn by_tag(vm: &mut Vm, c: Call) -> Res {
+    let (id, tag) = (this(vm, c)?, arg_name(vm, c)?);
+    let doc = world(vm).doc();
+    let hit = |n: &NodeId| doc.tag(*n).is_some_and(|t| tag == "*" || t == tag);
+    let all: Vec<_> = doc.descendants(id).filter(hit).collect();
+    Ok(list(vm, &all, true))
+}
+
+fn by_class(vm: &mut Vm, c: Call) -> Res {
+    let (id, names) = (this(vm, c)?, arg_text(vm, c, 0)?);
+    let names: Vec<&str> = names.split_ascii_whitespace().collect();
+    let doc = world(vm).doc();
+    let has = |n: &NodeId| {
+        !names.is_empty() && doc.attr(*n, "class").is_some_and(|c| names.iter().all(|x| selector::has_class(c, x)))
+    };
+    let all: Vec<_> = doc.descendants(id).filter(has).collect();
+    Ok(list(vm, &all, true))
+}
+
+fn by_id(vm: &mut Vm, c: Call) -> Res {
+    let (id, name) = (this(vm, c)?, arg_text(vm, c, 0)?);
+    let w = world(vm);
+    let found = if id == Document::ROOT {
+        w.by_id(&name)
+    } else {
+        w.doc().descendants(id).find(|n| w.doc().attr(*n, "id") == Some(&name))
+    };
+    Ok(wrap_or_null(vm, found))
+}
+
+fn inner_html(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let w = world(vm);
+    let from = w.contents.get(&id).copied().unwrap_or(id);
+    let mut s = String::new();
+    serialize(w.doc(), from, false, &mut s);
+    Ok(text_value(&s))
+}
+
+fn set_inner_html(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let src = or_empty(vm, c)?;
+    let w = world(vm);
+    let tag = w.doc().tag(id).unwrap_or_default().to_string();
+    if matches!(tag.as_str(), "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript") {
+        return set_text_content(vm, id, &src).map(|()| Value::Undefined);
+    }
+    let to = if tag == "template" { w.content(id) } else { id };
+    let new = match () {
+        () if src.is_empty() => None,
+        () if src.contains(['<', '&']) => Some(parse(vm, id, &src, false)),
+        () => Some(world(vm).dom.create_text(&src)),
+    };
+    replace_all(vm, to, new)?;
+    Ok(Value::Undefined)
+}
+
+fn outer_html(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let mut s = String::new();
+    serialize(world(vm).doc(), id, true, &mut s);
+    Ok(text_value(&s))
+}
+
+fn set_outer_html(vm: &mut Vm, c: Call) -> Res {
+    let id = this(vm, c)?;
+    let src = or_empty(vm, c)?;
+    if let Some(p) = world(vm).doc().parent(id) {
+        let f = parse(vm, p, &src, false);
+        insert(vm, p, f, Some(id))?;
+        remove(vm, id);
+    }
+    Ok(Value::Undefined)
+}
+
+pub fn create(vm: &mut Vm, tag: &str) -> NodeId {
+    world(vm).dom.create_element(tag, &[])
+}
+
+fn create_element(vm: &mut Vm, c: Call) -> Res {
+    let tag = arg_name(vm, c)?;
+    make_element(vm, &tag)
+}
+
+fn create_element_ns(vm: &mut Vm, c: Call) -> Res {
+    let tag = arg_text(vm, c, 1)?.to_ascii_lowercase();
+    make_element(vm, tag.rsplit(':').next().unwrap_or_default())
+}
+
+fn make_element(vm: &mut Vm, tag: &str) -> Res {
+    if !tag.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == ':')
+        || tag.contains(|c: char| c.is_ascii_whitespace() || matches!(c, '<' | '>' | '/' | '='))
+    {
+        return Err(exception(
+            vm,
+            "InvalidCharacterError",
+            &format!("The tag name provided ('{tag}') is not a valid name."),
+        ));
+    }
+    let id = create(vm, tag);
+    let v = wrap(vm, id);
+    created(vm, id, &v);
+    Ok(v)
+}
+
+fn create_text(vm: &mut Vm, c: Call) -> Res {
+    let text = arg_text(vm, c, 0)?;
+    let id = world(vm).dom.create_text(&text);
+    Ok(wrap(vm, id))
+}
+
+fn create_comment(vm: &mut Vm, c: Call) -> Res {
+    let text = arg_text(vm, c, 0)?;
+    let id = world(vm).dom.create_comment(&text);
+    Ok(wrap(vm, id))
+}
+
+fn create_fragment(vm: &mut Vm, _: Call) -> Res {
+    let id = world(vm).dom.create_fragment();
+    Ok(wrap(vm, id))
+}
+
+fn base_uri(vm: &mut Vm, _: Call) -> Res {
+    let w = world(vm);
+    let s = w.base().to_string();
+    Ok(text_value(&s))
+}
+
+type Entry = (&'static str, Native, Option<Native>);
+
+/// Puts the fast parts on the prototypes that the prelude made.
+pub fn install(vm: &mut Vm, c: Call) -> Res {
+    let node: &[Entry] = &[
+        ("nodeType", node_type, None),
+        ("nodeName", node_name, None),
+        ("nodeValue", node_value, Some(set_node_value)),
+        ("textContent", text_content, Some(set_text_content_of)),
+        ("parentNode", parent_node, None),
+        ("parentElement", parent_element, None),
+        ("firstChild", first_child, None),
+        ("lastChild", last_child, None),
+        ("nextSibling", next_sibling, None),
+        ("previousSibling", previous_sibling, None),
+        ("childNodes", child_nodes, None),
+        ("isConnected", is_connected, None),
+        ("ownerDocument", owner_document, None),
+        ("baseURI", base_uri, None),
+    ];
+    let element: &[Entry] = &[
+        ("tagName", node_name, None),
+        ("localName", local_name, None),
+        ("namespaceURI", namespace, None),
+        ("id", get_id, Some(set_id)),
+        ("className", get_class, Some(set_class)),
+        ("innerHTML", inner_html, Some(set_inner_html)),
+        ("outerHTML", outer_html, Some(set_outer_html)),
+        ("nextElementSibling", next_element, None),
+        ("previousElementSibling", previous_element, None),
+    ];
+    let document: &[Entry] =
+        &[("documentElement", document_element, None), ("head", head, None), ("body", body, Some(set_body))];
+    let parent: &[Entry] = &[
+        ("children", children, None),
+        ("childElementCount", child_count, None),
+        ("firstElementChild", first_element, None),
+        ("lastElementChild", last_element, None),
+    ];
+    let node_methods: &[(&str, u32, Native)] = &[
+        ("hasChildNodes", 0, has_child_nodes),
+        ("appendChild", 1, append_child),
+        ("insertBefore", 2, insert_before),
+        ("removeChild", 1, remove_child),
+        ("replaceChild", 2, replace_child),
+        ("cloneNode", 0, clone_node),
+        ("contains", 1, contains),
+        ("compareDocumentPosition", 1, compare_position),
+        ("getRootNode", 0, root_node),
+        ("normalize", 0, normalize),
+    ];
+    let element_methods: &[(&str, u32, Native)] = &[
+        ("getAttribute", 1, get_attribute),
+        ("setAttribute", 2, set_attribute),
+        ("removeAttribute", 1, remove_attribute),
+        ("hasAttribute", 1, has_attribute),
+        ("getAttributeNames", 0, attribute_names),
+        ("matches", 1, matches),
+        ("closest", 1, closest),
+    ];
+    let parent_methods: &[(&str, u32, Native)] = &[
+        ("querySelector", 1, query_selector),
+        ("querySelectorAll", 1, query_selector_all),
+        ("getElementsByTagName", 1, by_tag),
+        ("getElementsByClassName", 1, by_class),
+    ];
+    let document_methods: &[(&str, u32, Native)] = &[
+        ("getElementById", 1, by_id),
+        ("createElement", 1, create_element),
+        ("createElementNS", 2, create_element_ns),
+        ("createTextNode", 1, create_text),
+        ("createComment", 1, create_comment),
+        ("createDocumentFragment", 0, create_fragment),
+    ];
+    let proto = |vm: &mut Vm, i: usize, entries: &[&[Entry]], methods: &[&[(&str, u32, Native)]]| {
+        let Value::Obj(o) = vm.arg(c, i) else { return };
+        for (name, get, set) in entries.iter().copied().flatten() {
+            let key = vm.heap.key(name);
+            vm.accessor(o, key, name, *get, *set);
+        }
+        methods.iter().for_each(|m| vm.methods(o, m));
+    };
+    proto(vm, 0, &[node], &[node_methods]);
+    proto(vm, 1, &[element, parent], &[element_methods, parent_methods]);
+    proto(vm, 2, &[document, parent], &[document_methods, parent_methods]);
+    proto(vm, 3, &[parent], &[parent_methods, &document_methods[..1]]);
+    if let Value::Obj(tags) = vm.arg(c, 4) {
+        for key in vm.enumerable_names(tags)? {
+            let name = vm.key_value(key);
+            let (name, v) = (vm.display(&name), vm.get(tags, key)?);
+            if let Some(o) = v.as_obj() {
+                world(vm).protos.insert(name.into(), o);
+            }
+        }
+    }
+    // The document is older than its class.
+    let document = wrap(vm, Document::ROOT);
+    let proto = world(vm).protos.get("#document").copied();
+    if let Value::Obj(o) = document {
+        vm.heap.set_proto(o, proto);
+    }
+    Ok(Value::Undefined)
+}
+
+fn set_body(vm: &mut Vm, c: Call) -> Res {
+    let (id, new) = (this(vm, c)?, arg_node(vm, c, 0)?);
+    let old = part(world(vm).doc(), id, &["body", "frameset"]);
+    if let Some(old) = old.filter(|o| *o != new)
+        && let Some(html) = world(vm).doc().parent(old)
+    {
+        insert(vm, html, new, Some(old))?;
+        remove(vm, old);
+    }
+    Ok(Value::Undefined)
+}
+
+/// `form.name` finds the field with that name.
+pub static FORM: HostClass = HostClass { name: "Form", get: Some(form_field), set: None, delete: None, keys: None };
+
+fn form_field(vm: &mut Vm, o: Obj, key: Key) -> Res<Option<Value>> {
+    if vm.is_symbol(key) || inherited(vm, o, key) {
+        return Ok(None);
+    }
+    let receiver = vm.receiver.clone();
+    let Some(form) = node_of(vm, &receiver) else { return Ok(None) };
+    let name = vm.key_value(key);
+    let name = vm.display(&name);
+    let w = world(vm);
+    let all: Vec<NodeId> = w.controls(form);
+    let doc = w.doc();
+    let named = |n: &NodeId| doc.attr(*n, "name") == Some(&name) || doc.attr(*n, "id") == Some(&name);
+    let found: Vec<NodeId> = if let Some(i) = key.as_index() {
+        all.get(i as usize).copied().into_iter().collect()
+    } else {
+        all.into_iter().filter(named).collect()
+    };
+    Ok(match found[..] {
+        [] => None,
+        [n] => Some(wrap(vm, n)),
+        _ => Some(list(vm, &found, false)),
+    })
+}
+
+/// Whether the prototypes above have it, which then goes first.
+fn inherited(vm: &Vm, o: Obj, key: Key) -> bool {
+    let mut at = vm.heap.proto(o);
+    while let Some(p) = at {
+        if vm.heap.has(p, key) {
+            return true;
+        }
+        at = vm.heap.proto(p);
+    }
+    false
+}
+
+/// Elements with an `id` are variables, unless there is one by that name.
+pub static NAMED: HostClass = HostClass { name: "Named", get: Some(named), set: None, delete: None, keys: None };
+
+fn named(vm: &mut Vm, o: Obj, key: Key) -> Res<Option<Value>> {
+    if vm.is_symbol(key) || key.as_index().is_some() || inherited(vm, o, key) {
+        return Ok(None);
+    }
+    let name = vm.key_value(key);
+    let name = vm.display(&name);
+    let found = world(vm).by_id(&name);
+    Ok(found.map(|n| wrap(vm, n)))
+}
+
+/// Puts an object with special properties between `o` and its prototype.
+pub fn slip_in(vm: &mut Vm, o: Obj, class: &'static HostClass) {
+    let above = vm.heap.proto(o);
+    let between = vm.alloc(above, Kind::Host(class, 0));
+    vm.heap.set_proto(o, Some(between));
+}
+
+pub fn put(vm: &mut Vm, o: Obj, name: &str, v: Value) {
+    let key = vm.heap.key(name);
+    vm.heap.put(o, key, v, Flags::ALL);
+}

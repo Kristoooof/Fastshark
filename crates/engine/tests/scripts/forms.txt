@@ -1,0 +1,18 @@
+values = ["start",true,"on","b",1,"area",3,"C","select-one","submit"]
+data = [["t","start"],["c","on"],["r","2"],["s","b"],["x","area"],["h","hid"]]
+set value = ["new","start","start"]
+attribute after value = ["new","attr"]
+checkbox = [false,true,true]
+checkbox prevented = true
+radio = [true,false]
+events = ["clickfalse","inputfalse","changefalse"]
+select = [0,true,false,"C",-1,"","b",1,4,"D"]
+form = [9,true,true,"1","get","file:///go",9,true,2]
+submit event = ["b",true,null,true]
+reset = ["attr",true,true,"b"]
+validity = [false,true,true,true,true,"bad"]
+textarea = ["a\nb","area",3]
+selection = [[2,2],0,5]
+number = ["5",5]
+disabled = 1
+params = "t=hello&c=on&r=2&s=b&x=a%0Ab&h=hid"

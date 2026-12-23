@@ -92,3 +92,29 @@ fn hostile_input_does_not_panic() {
     }
     assert!(depth <= 513, "depth {depth}");
 }
+
+#[test]
+fn fragments() {
+    let f = |context: &str, src: &str| {
+        let (doc, root) = super::parse_fragment(context, src);
+        let mut s = String::new();
+        dump(&doc, root, &mut s);
+        s
+    };
+    assert_eq!(f("div", "a<b>c</div></b>d<!--x-->"), "a<b>c</b>d");
+    assert_eq!(f("div", "<tr><td>1<td>2</tr><tr><td>3"), "<tr><td>1</td><td>2</td></tr><tr><td>3</td></tr>");
+    assert_eq!(f("tr", "<td>1</td></tr></table><td>2"), "<td>1</td><td>2</td>");
+    assert_eq!(f("table", "<tr><td>1"), "<tbody><tr><td>1</td></tr></tbody>");
+    assert_eq!(f("div", "<table><tr><td>1"), "<table><tbody><tr><td>1</td></tr></tbody></table>");
+    assert_eq!(f("svg", "<path d=m /><g></g>"), "<path></path><g></g>");
+    assert_eq!(
+        body("a<template><tr><td>1</td></tr></template><p>x"),
+        "a<template><tr><td>1</td></tr></template><p>x</p>"
+    );
+    assert_eq!(body("<noscript><p>no</p></noscript>x"), "<noscript><p>no</p></noscript>x");
+    let doc = parse("<head><template><div>a</div></template><title>T</title></head><p>x");
+    assert_eq!(doc.title().as_deref(), Some("T"));
+    let c = parse("<p>a<!-- one --><!--><!---->b");
+    let texts: Vec<_> = c.descendants(Document::ROOT).filter_map(|n| c.comment(n)).collect();
+    assert_eq!(texts, [" one ", "", ""]);
+}
