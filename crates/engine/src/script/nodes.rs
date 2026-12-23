@@ -534,7 +534,52 @@ fn quote(s: &str, in_attribute: bool, out: &mut String) {
     }
 }
 
-pub fn serialize(doc: &Document, id: NodeId, own: bool, out: &mut String) {
+/// The parser writes all names small, but in drawings some have capitals.
+fn drawing_name(name: &str) -> &str {
+    const NAMES: &[&str] = &[
+        "viewBox",
+        "preserveAspectRatio",
+        "gradientUnits",
+        "gradientTransform",
+        "patternUnits",
+        "patternTransform",
+        "patternContentUnits",
+        "clipPathUnits",
+        "maskUnits",
+        "maskContentUnits",
+        "markerWidth",
+        "markerHeight",
+        "markerUnits",
+        "refX",
+        "refY",
+        "stdDeviation",
+        "textLength",
+        "startOffset",
+        "pathLength",
+        "spreadMethod",
+        "linearGradient",
+        "radialGradient",
+        "clipPath",
+        "foreignObject",
+        "textPath",
+        "feGaussianBlur",
+        "feOffset",
+        "feBlend",
+        "feColorMatrix",
+        "feComposite",
+        "feFlood",
+        "feMerge",
+        "feMergeNode",
+        "feDropShadow",
+        "animateTransform",
+        "attributeName",
+        "repeatCount",
+    ];
+    NAMES.iter().find(|n| n.eq_ignore_ascii_case(name)).unwrap_or(&name)
+}
+
+pub fn serialize(w: &World, id: NodeId, own: bool, out: &mut String) {
+    let doc = w.doc();
     const VOID: &[&str] = &[
         "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
     ];
@@ -545,7 +590,7 @@ pub fn serialize(doc: &Document, id: NodeId, own: bool, out: &mut String) {
     }
     let mut todo = vec![Step::Node(id)];
     let push_children = |todo: &mut Vec<Step>, n: NodeId| {
-        let mut c = doc.last_child(n);
+        let mut c = doc.last_child(w.contents.get(&n).copied().unwrap_or(n));
         while let Some(x) = c {
             todo.push(Step::Node(x));
             c = doc.prev(x);
@@ -555,7 +600,8 @@ pub fn serialize(doc: &Document, id: NodeId, own: bool, out: &mut String) {
         let n = match s {
             Step::End(n) => {
                 out.push_str("</");
-                out.push_str(doc.tag(n).unwrap_or_default());
+                let tag = doc.tag(n).unwrap_or_default();
+                out.push_str(if w.is_svg(n, tag) { drawing_name(tag) } else { tag });
                 out.push('>');
                 continue;
             }
@@ -572,10 +618,11 @@ pub fn serialize(doc: &Document, id: NodeId, own: bool, out: &mut String) {
             out.push_str("-->");
         } else if let Some(tag) = doc.tag(n).filter(|_| own || n != id) {
             out.push('<');
-            out.push_str(tag);
+            let svg = w.is_svg(n, tag);
+            out.push_str(if svg { drawing_name(tag) } else { tag });
             for (k, v) in doc.attrs(n) {
                 out.push(' ');
-                out.push_str(k);
+                out.push_str(if svg { drawing_name(k) } else { k });
                 out.push_str("=\"");
                 quote(v, true, out);
                 out.push('"');
@@ -642,7 +689,7 @@ fn node_name(vm: &mut Vm, c: Call) -> Res {
     let w = world(vm);
     let doc = w.doc();
     let name = match doc.tag(id) {
-        Some(t) if w.is_svg(id, t) => t.to_string(),
+        Some(t) if w.is_svg(id, t) => drawing_name(t).to_string(),
         Some(t) => t.to_ascii_uppercase(),
         None if doc.text(id).is_some() => "#text".into(),
         None if doc.comment(id).is_some() => "#comment".into(),
@@ -999,10 +1046,8 @@ fn by_id(vm: &mut Vm, c: Call) -> Res {
 
 fn inner_html(vm: &mut Vm, c: Call) -> Res {
     let id = this(vm, c)?;
-    let w = world(vm);
-    let from = w.contents.get(&id).copied().unwrap_or(id);
     let mut s = String::new();
-    serialize(w.doc(), from, false, &mut s);
+    serialize(world(vm), id, false, &mut s);
     Ok(text_value(&s))
 }
 
@@ -1027,7 +1072,7 @@ fn set_inner_html(vm: &mut Vm, c: Call) -> Res {
 fn outer_html(vm: &mut Vm, c: Call) -> Res {
     let id = this(vm, c)?;
     let mut s = String::new();
-    serialize(world(vm).doc(), id, true, &mut s);
+    serialize(world(vm), id, true, &mut s);
     Ok(text_value(&s))
 }
 

@@ -1,10 +1,13 @@
 //! One browser tab: history, scroll position and the page it shows.
 
 use fastshark_engine::layout::Scrolls;
+use fastshark_engine::script::storage::Storage;
+use fastshark_engine::script::{DialogKind, Input, Script};
 use fastshark_engine::select::Place;
-use fastshark_engine::session::Session;
+use fastshark_engine::session::{Session, TextField};
 use fastshark_engine::{Navigation, Page, Url, View};
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 pub struct Entry {
@@ -13,11 +16,24 @@ pub struct Entry {
     /// The answer to a form is kept, because asking for it again would send
     /// the form again.
     pub answer: Option<Arc<Page>>,
+    /// Number of the load that brought the page. Entries of the same page
+    /// differ in their fragment, or in what a script put there.
+    pub document: u64,
+    /// Number of the state that a script saved with the entry.
+    pub state: u64,
+}
+
+/// A question of the page, waiting for the user.
+pub struct Dialog {
+    pub kind: DialogKind,
+    pub text: String,
+    pub field: TextField,
+    pub answer: Sender<Option<String>>,
 }
 
 impl Entry {
     fn new(to: Navigation) -> Entry {
-        Entry { to, scroll: 0.0, answer: None }
+        Entry { to, scroll: 0.0, answer: None, document: 0, state: 0 }
     }
 }
 
@@ -32,6 +48,17 @@ pub struct Tab {
     /// Scrolled boxes inside the page.
     pub scrolls: Scrolls,
     pub session: Session,
+    /// Runs the scripts of the page, if it has any.
+    pub script: Option<Script>,
+    /// Number of the load that brought the page.
+    pub document: u64,
+    /// The scripts have finished loading the page.
+    pub complete: bool,
+    pub dialog: Option<Dialog>,
+    /// `sessionStorage`.
+    pub storage: Arc<Storage>,
+    /// The user did something here; scripts may do more right after that.
+    pub touched: Option<Instant>,
     /// Number of the load in progress; answers to older ones are ignored.
     pub loading: Option<u64>,
     /// The page asked to go somewhere by itself.
@@ -52,6 +79,12 @@ impl Tab {
             scroll: 0.0,
             scrolls: Scrolls::new(),
             session: Session::default(),
+            script: None,
+            document: 0,
+            complete: true,
+            dialog: None,
+            storage: Default::default(),
+            touched: None,
             loading: None,
             refresh: None,
             selection: None,
@@ -87,6 +120,25 @@ impl Tab {
             self.history.remove(0);
             self.position -= 1;
         }
+    }
+
+    pub fn tell(&self, i: Input) {
+        if let Some(s) = &self.script {
+            s.send(i);
+        }
+    }
+
+    /// Another address for the page that is shown.
+    pub fn same_page(&mut self, to: Navigation, state: u64, replace: bool) {
+        let answer = self.history[self.position].answer.clone();
+        if replace {
+            self.history[self.position].to = to;
+        } else {
+            self.push(to);
+        }
+        let document = self.document;
+        let e = &mut self.history[self.position];
+        (e.answer, e.document, e.state) = (answer, document, state);
     }
 
     /// Takes back the last `push`. Returns false if it was the only entry.

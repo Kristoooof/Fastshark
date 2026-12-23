@@ -17,6 +17,8 @@ pub struct Options {
     /// Shows what scripts write to the console.
     pub console: bool,
     pub no_scripts: bool,
+    /// Milliseconds without a change after which the page counts as finished.
+    pub patience: u64,
 }
 
 impl Options {
@@ -66,7 +68,7 @@ fn open(engine: &Arc<Engine>, url: &Url, o: &Options) -> Result<Opened, String> 
     // Until the page is loaded and has been quiet for a moment.
     let (start, mut loaded) = (Instant::now(), false);
     loop {
-        let wait = Duration::from_millis(if loaded { 400 } else { 5000 });
+        let wait = Duration::from_millis(if loaded { o.patience } else { 5000 });
         if start.elapsed() > Duration::from_secs(20) {
             break;
         }

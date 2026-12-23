@@ -58,6 +58,7 @@ impl Profile {
         let lock = fs::File::options().write(true).create(true).truncate(false).open(dir.join("lock")).map_err(fail)?;
         let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_default();
         engine.net.cookies.load(&read("cookies.txt"));
+        engine.storage.load(&read("storage.txt"));
         engine.net.cache = Cache::new(dir.join("cache"));
         engine.net.downloads.dir = dirs::download_dir().or_else(|| Some(dirs::home_dir()?.join("Downloads")));
         let bookmarks = Mutex::new(parse_bookmarks(&read("bookmarks.txt")));
@@ -65,13 +66,16 @@ impl Profile {
         Ok(Profile { dir: Some(dir), lock, bookmarks })
     }
 
-    /// Writes the cookies if they changed.
+    /// Writes the cookies and what scripts stored, if they changed.
     pub fn save(&self, engine: &Engine) {
-        if let (Some(dir), Some(_)) = (&self.dir, &self.lock)
-            && let Some(text) = engine.net.cookies.to_save()
-            && let Err(e) = write(&dir.join("cookies.txt"), &text)
-        {
-            eprintln!("fastshark: a sütik mentése nem sikerült: {e}");
+        let (Some(dir), Some(_)) = (&self.dir, &self.lock) else { return };
+        let all = [("cookies.txt", engine.net.cookies.to_save()), ("storage.txt", engine.storage.to_save())];
+        for (name, text) in all {
+            if let Some(text) = text
+                && let Err(e) = write(&dir.join(name), &text)
+            {
+                eprintln!("fastshark: {name}: a mentés nem sikerült: {e}");
+            }
         }
     }
 

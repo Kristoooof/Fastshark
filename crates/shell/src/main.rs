@@ -32,6 +32,7 @@ Kapcsolók:
   --isolate                méréskor a fülek nem osztoznak semmin
   --console                kiírja, amit az oldal szkriptjei üzennek
   --no-js                  szkriptek nélkül
+  --wait MP                képernyőkép előtt ennyi nyugalmat vár a betöltés után (0,4)
   --exit-after MP          az ablak ennyi másodperc után bezárul (teszthez)
   --help, --version";
 
@@ -47,6 +48,7 @@ struct Args {
     isolate: bool,
     console: bool,
     no_scripts: bool,
+    wait: Option<f32>,
     exit_after: Option<f32>,
 }
 
@@ -76,6 +78,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--profile" => a.profile = Some(value()?.into()),
             "--isolate" => a.isolate = true,
             "--console" => a.console = true,
+            "--wait" => a.wait = Some(number(value()?)?),
             "--no-js" => a.no_scripts = true,
             s if s.starts_with("--") => return Err(format!("ismeretlen kapcsoló: {s}")),
             _ => a.urls.push(arg),
@@ -115,6 +118,7 @@ fn run() -> Result<(), String> {
         scale: args.scale.unwrap_or(1.0),
         console: args.console,
         no_scripts: args.no_scripts,
+        patience: (args.wait.unwrap_or(0.4) * 1000.0) as u64,
     };
     if args.screenshot.is_some() || args.bench.is_some() {
         let engine = std::sync::Arc::new(engine);

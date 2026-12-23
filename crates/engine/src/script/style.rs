@@ -201,6 +201,10 @@ fn write(vm: &mut Vm, id: NodeId, name: &str, value: &str, important: bool) {
     let old = world(vm).doc().attr(id, "style").unwrap_or_default().to_string();
     let mut all = entries(&old);
     let value = value.trim();
+    // Lengths always have a unit when they are read back.
+    let is_length = ["width", "height", "top", "left", "right", "bottom", "margin", "padding", "gap", "border-radius"];
+    let is_length = is_length.iter().any(|l| name == *l || name.starts_with(l) || name.ends_with(l));
+    let value = if value == "0" && is_length { "0px" } else { value };
     if value.is_empty() {
         all.retain(|e| e.name != name && !is_part(&e.name, name));
     } else if !is_valid(name, value) {

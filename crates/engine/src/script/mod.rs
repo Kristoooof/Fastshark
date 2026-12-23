@@ -44,8 +44,10 @@ pub enum Input {
     Key(Key),
     KeyUp(Key),
     Paste(String),
-    /// A field was edited by a command of the browser, such as cutting.
-    Cut,
+    /// Copies or cuts what is selected in the focused field.
+    Copy {
+        cut: bool,
+    },
     SelectAll,
     /// The user went to another entry of the history that belongs to this page.
     Went {
@@ -127,6 +129,12 @@ pub enum Output {
     Log {
         level: String,
         text: String,
+    },
+    /// The page changed its `localStorage`, which other tabs may want to know.
+    Stored {
+        key: Option<String>,
+        old: Option<String>,
+        new: Option<String>,
     },
     /// The load event has fired.
     Loaded,
@@ -496,6 +504,10 @@ impl World {
             }
             if !run && doc.tag(n) == Some("script") {
                 self.loader.started.insert(n);
+            }
+            // What is inside of a template is not part of the page.
+            if doc.tag(n) == Some("template") && doc.first_child(n).is_some() {
+                self.content(n);
             }
         }
     }
@@ -1077,13 +1089,13 @@ fn input(vm: &mut Vm, i: Input) {
                 edited(vm, node, "insertFromPaste", Some(&text));
             }
         }),
-        Input::Cut => vm.enter(|vm| {
+        Input::Copy { cut } => vm.enter(|vm| {
             let w = world(vm);
             let doc = w.dom.doc.clone();
-            if let Some(Some(text)) = w.session.copy(&doc, true) {
+            if let Some(Some(text)) = w.session.copy(&doc, cut) {
                 w.state_changed();
                 (w.sink)(Output::Copy(text));
-                if let Some(n) = w.session.state.focus {
+                if let Some(n) = w.session.state.focus.filter(|_| cut) {
                     edited(vm, n, "deleteByCut", None);
                 }
             }

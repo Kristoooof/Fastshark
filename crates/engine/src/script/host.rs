@@ -434,7 +434,7 @@ fn new_document(vm: &mut Vm, c: Call) -> Res {
 fn serialize(vm: &mut Vm, c: Call) -> Res {
     let id = element(vm, c)?;
     let mut s = String::new();
-    nodes::serialize(world(vm).doc(), id, true, &mut s);
+    nodes::serialize(world(vm), id, true, &mut s);
     Ok(text_value(&s))
 }
 
@@ -1270,7 +1270,7 @@ fn from_base64(vm: &mut Vm, c: Call) -> Res {
     let s: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     let end = s.iter().rposition(|b| *b != b'=').map_or(0, |i| i + 1);
     let padding = s.len() - end;
-    if padding > 2 || padding > 0 && s.len() % 4 != 0 || end % 4 == 1 {
+    if padding > 2 || padding > 0 && !s.len().is_multiple_of(4) || end % 4 == 1 {
         return Ok(Value::Null);
     }
     let (mut out, mut n, mut bits) = (Vec::with_capacity(end * 3 / 4), 0u32, 0);
@@ -1362,21 +1362,36 @@ fn storage_set(vm: &mut Vm, o: Obj, key: Key, v: &Value) -> Res<bool> {
         return Ok(false);
     }
     let (name, v) = (key_text(vm, key), vm.to_str(v)?.to_text());
-    if !store(vm, &Value::Obj(o), &name, &v) {
+    if !change(vm, &Value::Obj(o), Some(&name), Some(&v)) {
         return Err(nodes::exception(vm, "QuotaExceededError", "The quota has been exceeded."));
     }
     Ok(true)
 }
 
-fn store(vm: &mut Vm, o: &Value, name: &str, v: &str) -> bool {
-    area(vm, o).is_some_and(|(s, origin)| s.set(&origin, name, v))
+/// Writes or removes one entry, or all of them. Returns false without room.
+fn change(vm: &mut Vm, o: &Value, name: Option<&str>, v: Option<&str>) -> bool {
+    let Some((s, origin)) = area(vm, o) else { return false };
+    let old = name.and_then(|n| s.get(&origin, n));
+    match (name, v) {
+        (Some(n), Some(v)) => {
+            if !s.set(&origin, n, v) {
+                return false;
+            }
+        }
+        (Some(n), None) => s.remove(&origin, n),
+        (None, _) => s.clear(&origin),
+    }
+    let w = world(vm);
+    if old.as_deref() != v && Arc::ptr_eq(&s, &w.engine.storage) || name.is_none() {
+        let own = |t: &str| t.to_string();
+        (w.sink)(Output::Stored { key: name.map(own), old, new: v.map(own) });
+    }
+    true
 }
 
 fn storage_delete(vm: &mut Vm, o: Obj, key: Key) -> Res<bool> {
     let name = key_text(vm, key);
-    if let Some((s, origin)) = area(vm, &Value::Obj(o)) {
-        s.remove(&origin, &name);
-    }
+    change(vm, &Value::Obj(o), Some(&name), None);
     Ok(true)
 }
 
@@ -1395,15 +1410,15 @@ fn storage(vm: &mut Vm, c: Call) -> Res {
         }
         "setItem" => {
             let (k, v) = (arg_text(vm, c, 2)?, arg_text(vm, c, 3)?);
-            if s.set(&origin, &k, &v) { Value::Undefined } else { Value::Bool(false) }
+            if change(vm, &o, Some(&k), Some(&v)) { Value::Undefined } else { Value::Bool(false) }
         }
         "removeItem" => {
             let k = arg_text(vm, c, 2)?;
-            s.remove(&origin, &k);
+            change(vm, &o, Some(&k), None);
             Value::Undefined
         }
         "clear" => {
-            s.clear(&origin);
+            change(vm, &o, None, None);
             Value::Undefined
         }
         "key" => {

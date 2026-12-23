@@ -53,8 +53,14 @@ pub fn open(engine: &Engine, profile: &Profile, to: &Navigation) -> Result<Arc<P
         "data" => {
             for (k, v) in commands {
                 match (k.as_ref(), v.as_ref()) {
-                    ("site", s) => engine.net.cookies.clear(Some(s)),
-                    ("all", "cookies") => engine.net.cookies.clear(None),
+                    ("site", s) => {
+                        engine.net.cookies.clear(Some(s));
+                        engine.storage.clear_site(Some(s));
+                    }
+                    ("all", "cookies") => {
+                        engine.net.cookies.clear(None);
+                        engine.storage.clear_site(None);
+                    }
                     ("all", "cache") => engine.net.cache.iter().for_each(|c| c.clear()),
                     _ => {}
                 }

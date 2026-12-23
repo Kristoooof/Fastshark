@@ -3,11 +3,12 @@
 use crate::chrome::{self, Chrome, Hit, Overlays};
 use crate::internal;
 use crate::profile::Profile;
-use crate::tab::Tab;
+use crate::tab::{Dialog, Tab};
 use fastshark_engine::css::color::Color;
 use fastshark_engine::dom::NodeId;
 use fastshark_engine::downloads::Download;
 use fastshark_engine::paint::{Canvas, Painter, Rect};
+use fastshark_engine::script::{self, DialogKind, Input, Mouse, MouseKind, Output, Setup};
 use fastshark_engine::select::{Place, Text};
 use fastshark_engine::session::{self, Effect, Modifiers, TextField};
 use fastshark_engine::state::{self, Control};
@@ -45,6 +46,17 @@ enum Event {
     },
     /// Images arrived or were decoded.
     Changed,
+    /// Everything the page needs at first has arrived.
+    Settled {
+        tab: u64,
+        load: u64,
+    },
+    /// The scripts of a page want something.
+    Script {
+        tab: u64,
+        load: u64,
+        output: Box<Output>,
+    },
 }
 
 /// Searching in the page.
@@ -220,8 +232,14 @@ impl App {
     fn activate(&mut self, index: usize) {
         if let Some(t) = self.tabs.get_mut(self.active) {
             t.hidden_since = Instant::now();
+            if index != self.active {
+                t.tell(Input::Visible(false));
+            }
         }
         self.active = index.min(self.tabs.len() - 1);
+        let (viewport, scale) = (self.viewport(), self.page_scale());
+        self.tab().tell(Input::Viewport(viewport, scale));
+        self.tab().tell(Input::Visible(true));
         self.link = None;
         self.press = None;
         self.show_address();
@@ -237,6 +255,10 @@ impl App {
         if text.is_empty() {
             self.address.focus();
         }
+        self.show_title();
+    }
+
+    fn show_title(&self) {
         if let Some((w, _)) = &self.window {
             w.set_title(&format!("{} – Fastshark", self.tabs[self.active].title()));
         }
@@ -274,9 +296,8 @@ impl App {
             && same(&old, &url)
         {
             // Still the same page, even if a form led to it.
-            let answer = current.history[current.position].answer.clone();
-            current.push(to);
-            current.history[current.position].answer = answer;
+            current.same_page(to, 0, false);
+            current.tell(Input::Went { url: url.clone(), state: 0 });
             self.scroll_to_fragment(&url);
             self.show_address();
             return;
@@ -293,6 +314,16 @@ impl App {
         self.show_address();
         let load = self.next();
         let t = self.tab();
+        let e = &t.history[t.position];
+        if e.document != 0 && e.document == t.document && t.page.is_some() {
+            // Still the same page.
+            let (url, state, scroll) = (e.to.url.clone(), e.state, e.scroll);
+            t.loading = None;
+            t.tell(Input::Went { url, state });
+            self.scroll_to(scroll);
+            self.redraw();
+            return;
+        }
         match t.history[t.position].answer.clone() {
             // Going back must not send a form again.
             Some(page) => {
@@ -332,6 +363,7 @@ impl App {
             let view = Some(page.view(&engine, viewport, &Default::default()));
             let _ = proxy.send_event(Event::Loaded { tab: id, load, page: page.clone(), view });
             load_resources(&engine, &page, viewport, &Default::default(), &proxy);
+            let _ = proxy.send_event(Event::Settled { tab: id, load });
         };
         let spawned = std::thread::Builder::new().name("load".into()).stack_size(STACK_SIZE).spawn(work);
         if spawned.is_err() {
@@ -350,6 +382,8 @@ impl App {
         let tab = &mut self.tabs[index];
         tab.loading = None;
         let entry = &mut tab.history[tab.position];
+        (entry.document, entry.state) = (load, 0);
+        let referrer = entry.to.referrer.clone();
         let fragment = entry.to.url.fragment().map(str::to_string);
         entry.to.url = page.url.clone(); // redirects
         entry.to.url.set_fragment(fragment.as_deref());
@@ -366,11 +400,15 @@ impl App {
             // A page that sends the visitor to itself must not keep the computer busy.
             .map(|(s, u)| (if *u == page.url { s.max(1.0) } else { *s }, u))
             .map(|(s, u)| (Instant::now() + Duration::from_secs_f32(s), u.clone()));
-        tab.page = Some(page);
+        tab.page = Some(page.clone());
         tab.view = view;
+        // The scripts of the page before end here.
+        (tab.script, tab.dialog) = (None, None);
+        (tab.document, tab.complete) = (load, true);
         tab.scrolls.clear();
         tab.session = Default::default();
         tab.selection = None;
+        self.start_scripts(index, &page, &url, referrer);
         if index == self.active {
             self.link = None;
             self.press = None;
@@ -384,6 +422,162 @@ impl App {
             self.update_hover();
         }
         self.redraw();
+    }
+
+    fn start_scripts(&mut self, index: usize, page: &Arc<Page>, url: &Url, referrer: Option<Url>) {
+        if !script::is_needed(page) {
+            return;
+        }
+        let (viewport, scale) = (self.viewport(), self.page_scale());
+        let proxy = Mutex::new(self.proxy.clone());
+        let tab = &mut self.tabs[index];
+        let (id, load) = (tab.id, tab.document);
+        let sink = move |output| {
+            if let Ok(p) = proxy.lock() {
+                let _ = p.send_event(Event::Script { tab: id, load, output: Box::new(output) });
+            }
+        };
+        let setup = Setup {
+            viewport,
+            scale,
+            visible: index == self.active,
+            url: url.clone(),
+            referrer,
+            history: tab.history.len(),
+            storage: tab.storage.clone(),
+        };
+        tab.script = script::start(self.engine.clone(), page.clone(), setup, Arc::new(sink));
+        tab.complete = tab.script.is_none();
+    }
+
+    /// Does what the scripts of a page ask for.
+    fn output(&mut self, id: u64, load: u64, output: Output, event_loop: &ActiveEventLoop) {
+        let Some(index) = self.tabs.iter().position(|t| t.id == id && t.document == load) else { return };
+        let active = index == self.active;
+        let tab = &mut self.tabs[index];
+        // Right after a click or key the page may do more than on its own.
+        let asked = tab.touched.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+        match output {
+            Output::View(v) => {
+                let title = tab.title();
+                tab.page = Some(v.page.clone());
+                tab.session.state = v.state.clone();
+                tab.view = Some(v);
+                if active {
+                    let height = self.viewport().height;
+                    let t = self.tab();
+                    t.scroll = t.scroll.min(t.max_scroll(height));
+                    if t.title() != title {
+                        self.show_title();
+                    }
+                    self.update_hover();
+                    self.redraw();
+                } else if tab.title() != title {
+                    self.redraw();
+                }
+            }
+            Output::Scroll(y) => {
+                tab.scroll = y;
+                self.redraw();
+            }
+            Output::ScrollBox(node, to) => {
+                tab.scrolls.insert(node, to);
+                self.redraw();
+            }
+            Output::Navigate { to, replace, new_tab } => {
+                if new_tab && !asked {
+                    let host = to.url.host_str().unwrap_or_default().to_string();
+                    self.say("Felugró lap letiltva", &host);
+                    return;
+                }
+                // Until it is loaded, a page that leads elsewhere is no place to go back to.
+                let replace = replace || !tab.complete && !asked;
+                if !self.is_allowed(index, &to.url) {
+                    return;
+                }
+                if new_tab {
+                    self.open_tab(to, false);
+                } else {
+                    let tab = &mut self.tabs[index];
+                    if replace {
+                        let e = &mut tab.history[tab.position];
+                        (e.to, e.answer, e.document, e.scroll) = (to, None, 0, 0.0);
+                    } else {
+                        tab.push(to);
+                    }
+                    self.load(index, false);
+                    if active {
+                        self.show_address();
+                    }
+                }
+            }
+            Output::Reload => self.load(index, true),
+            Output::Entry { url, state, replace } => {
+                let to = Navigation { url, ..tab.history[tab.position].to.clone() };
+                tab.same_page(to, state, replace);
+                tab.tell(Input::HistoryLength(tab.history.len()));
+                if active && !self.address.focused {
+                    self.show_address();
+                }
+                self.redraw();
+            }
+            Output::Go(step) => {
+                if active {
+                    self.go(step);
+                }
+            }
+            Output::Unused(key) if active => self.page_key(&key.key),
+            Output::Copy(text) => {
+                if asked && let Some(b) = self.clipboard() {
+                    let _ = b.set_text(text);
+                }
+            }
+            Output::Message(text) => self.say("Az oldal üzeni", &text),
+            Output::Dialog { kind, text, value, answer } => {
+                let mut field = TextField::default();
+                field.set(&value);
+                field.focus();
+                tab.dialog = Some(Dialog { kind, text, field, answer });
+                self.redraw();
+            }
+            Output::Stored { key, old, new } => {
+                let Some(url) = tab.url().cloned() else { return };
+                for (i, t) in self.tabs.iter().enumerate() {
+                    if i != index && t.url().is_some_and(|u| u.origin() == url.origin()) {
+                        let (key, old, new) = (key.clone(), old.clone(), new.clone());
+                        t.tell(Input::Stored { key, old, new, url: url.to_string() });
+                    }
+                }
+            }
+            Output::Loaded => tab.complete = true,
+            // Only pages that a script opened may be closed by one; there are none.
+            Output::Close | Output::Unused(_) | Output::Log { .. } => {}
+        }
+        let _ = event_loop;
+    }
+
+    fn answer_dialog(&mut self, accept: bool) {
+        if let Some(d) = self.tab().dialog.take() {
+            let _ = d.answer.send(accept.then_some(d.field.text));
+            self.redraw();
+        }
+    }
+
+    /// Sends the mouse to the scripts of the page. Returns whether it has any.
+    fn page_mouse(&mut self, kind: MouseKind, button: u8) -> bool {
+        if self.tab().script.is_none() {
+            return false;
+        }
+        let (x, y) = self.page_point();
+        let (clicks, modifiers) = (self.clicks.2.max(1), self.modifiers());
+        let t = self.tab();
+        if matches!(kind, MouseKind::Down | MouseKind::Up) {
+            t.touched = Some(Instant::now());
+        }
+        let buttons = if kind == MouseKind::Down { [1, 4, 2][usize::from(button.min(2))] } else { 0 };
+        let buttons = if kind == MouseKind::Move && self.press.is_some() { 1 } else { buttons };
+        self.tab().tell(Input::Mouse(Mouse { kind, x, y, button, buttons, clicks, modifiers }));
+        true
     }
 
     /// The tab stays at the page it had.
@@ -445,9 +639,13 @@ impl App {
 
     /// Makes sure the active tab has a layout for the current window size.
     fn ensure_view(&mut self) {
-        let viewport = self.viewport();
+        let (viewport, scale) = (self.viewport(), self.page_scale());
         let engine = self.engine.clone();
         let tab = self.tab();
+        if tab.script.is_some() && tab.view.as_ref().is_some_and(|v| v.layout.viewport == viewport) {
+            return; // the scripts send a new one when anything changes
+        }
+        tab.tell(Input::Viewport(viewport, scale));
         let current = tab
             .view
             .as_ref()
@@ -457,6 +655,9 @@ impl App {
             tab.view = Some(p.view(&engine, viewport, &tab.session.state));
             tab.scroll = tab.scroll.min(tab.max_scroll(viewport.height));
             let missing = tab.view.as_ref().is_some_and(|v| !v.missing.is_empty());
+            if tab.script.is_some() {
+                return;
+            }
             if resized {
                 self.images_due = Some(Instant::now() + Duration::from_millis(300));
             } else if missing {
@@ -470,7 +671,9 @@ impl App {
         let max = self.tab().max_scroll(height);
         let y = y.clamp(0.0, max);
         if y != self.tab().scroll {
-            self.tab().scroll = y;
+            let t = self.tab();
+            t.scroll = y;
+            t.tell(Input::Scroll(y, t.scrolls.clone()));
             self.update_hover();
             self.redraw();
         }
@@ -491,6 +694,7 @@ impl App {
             let new = if sideways { ((x + dy).clamp(0.0, max_x), y) } else { (x, (y + dy).clamp(0.0, max_y)) };
             if new != (x, y) {
                 t.scrolls.insert(node, new);
+                t.tell(Input::Scroll(t.scroll, t.scrolls.clone()));
                 self.update_hover();
                 self.redraw();
                 return true;
@@ -504,7 +708,8 @@ impl App {
     }
 
     fn overlays(&self) -> Overlays {
-        Overlays { find: self.find.is_some(), notice: self.notice.is_some() }
+        let dialog = self.tabs[self.active].dialog.as_ref().map(|d| d.kind != DialogKind::Alert);
+        Overlays { find: self.find.is_some(), notice: self.notice.is_some(), dialog }
     }
 
     fn scroll_state(&self) -> (f32, f32, f32) {
@@ -572,11 +777,13 @@ impl App {
     fn release(&mut self) {
         self.dragging = false;
         let Some(p) = self.press.take() else { return };
+        let scripted = self.page_mouse(MouseKind::Up, 0);
         let t = self.tab();
         if t.selection.is_some_and(|(a, b)| a == b) {
             t.selection = None;
         }
-        if let Some((node, url)) = p.link.filter(|_| !p.dragged) {
+        // Scripts decide themselves whether a link is followed.
+        if let Some((node, url)) = p.link.filter(|_| !p.dragged && !scripted) {
             self.click_link(node, url, false);
         }
     }
@@ -676,6 +883,7 @@ impl App {
         // `:hover` rules only cost something where they change the page.
         let t = self.tab();
         if let Some(v) = &t.view
+            && t.script.is_none()
             && t.session.state.hover != node
             && v.cost < Duration::from_millis(60)
             && v.page.reacts_to(t.session.state.hover, node)
@@ -766,6 +974,18 @@ impl App {
                 detail,
                 progress: *progress,
             }),
+            dialog: None,
+        };
+        let from = tab.url().and_then(|u| u.host_str()).unwrap_or_default();
+        let question = format!("{} üzenete", if from.is_empty() { "Az oldal" } else { from });
+        let state = chrome::State {
+            dialog: tab.dialog.as_ref().map(|d| chrome::Dialog {
+                title: &question,
+                text: &d.text,
+                field: (d.kind == DialogKind::Prompt).then_some(&d.field),
+                can_cancel: d.kind != DialogKind::Alert,
+            }),
+            ..state
         };
         let Some((window, surface)) = &mut self.window else { return Ok(()) };
         let theme = if window.theme() == Some(Theme::Dark) { chrome::DARK } else { chrome::LIGHT };
@@ -802,15 +1022,18 @@ impl App {
 
     // ---- Input ----
 
+    /// Web pages must not open local files or built-in pages.
+    fn is_allowed(&self, index: usize, url: &Url) -> bool {
+        let from = self.tabs[index].url().map(Url::scheme).unwrap_or_default();
+        (matches!(url.scheme(), "http" | "https") || !matches!(from, "http" | "https"))
+            && !matches!(url.scheme(), "javascript" | "mailto" | "tel" | "blob" | "data")
+    }
+
     fn follow(&mut self, mut to: Navigation, new_tab: bool) {
-        // Web pages must not open local files or built-in pages.
-        let from = self.tab().url().map(|u| u.scheme().to_string()).unwrap_or_default();
-        if !matches!(to.url.scheme(), "http" | "https") && matches!(from.as_str(), "http" | "https")
-            || matches!(to.url.scheme(), "javascript" | "mailto" | "tel")
-        {
+        if !self.is_allowed(self.active, &to.url) {
             return;
         }
-        if from == "fastshark" {
+        if self.tab().url().is_some_and(|u| u.scheme() == "fastshark") {
             to.referrer = None; // the same as typing the address
         }
         if new_tab { self.open_tab(to, false) } else { self.navigate(to) }
@@ -831,6 +1054,11 @@ impl App {
             (MouseButton::Middle, Hit::Tab(i) | Hit::CloseTab(i)) | (MouseButton::Left, Hit::CloseTab(i)) => {
                 self.close_tab(i, event_loop);
             }
+            (MouseButton::Middle | MouseButton::Right, Hit::Page) if self.tab().script.is_some() => {
+                self.page_mouse(MouseKind::Down, if button == MouseButton::Middle { 1 } else { 2 });
+            }
+            (MouseButton::Left, Hit::Accept) => self.answer_dialog(true),
+            (MouseButton::Left, Hit::Cancel) => self.answer_dialog(false),
             (MouseButton::Middle, Hit::Page) => {
                 if let Some((node, url)) = self.link.clone() {
                     self.click_link(node, url, true);
@@ -840,6 +1068,15 @@ impl App {
                 self.address.focused = false;
                 if let Some(f) = &mut self.find {
                     f.field.focused = false;
+                }
+                if self.tab().script.is_some() {
+                    // Also counts the clicks, and leaves fields without a selection.
+                    self.start_selecting();
+                    if self.control.is_some() {
+                        self.tab().selection = None;
+                    }
+                    self.page_mouse(MouseKind::Down, 0);
+                    return self.redraw();
                 }
                 match self.control.filter(|_| self.link.is_none()) {
                     Some((node, control)) => {
@@ -1005,6 +1242,12 @@ impl App {
                     }
                     self.find_edited();
                 }
+                "v" if self.tab().script.is_some() => {
+                    let text = self.clipboard().and_then(|c| c.get_text().ok()).unwrap_or_default();
+                    let t = self.tab();
+                    t.touched = Some(Instant::now());
+                    t.tell(Input::Paste(text));
+                }
                 "v" if self.tab().session.field.is_some() => {
                     let text = self.clipboard().and_then(|c| c.get_text().ok());
                     let session = &mut self.tab().session;
@@ -1015,6 +1258,7 @@ impl App {
                 }
                 "c" | "x" => {
                     let cut = c.eq_ignore_ascii_case("x");
+                    let scripted = self.tab().script.is_some();
                     let text = match self.bar() {
                         Some(f) if f.all_selected => {
                             let text = f.text.clone();
@@ -1024,6 +1268,15 @@ impl App {
                             Some(text)
                         }
                         Some(_) => None,
+                        None if scripted => {
+                            let selected = self.selected_text();
+                            if selected.is_none() {
+                                let t = self.tab();
+                                t.touched = Some(Instant::now());
+                                t.tell(Input::Copy { cut });
+                            }
+                            selected
+                        }
                         None => {
                             let t = self.tab();
                             let page = t.page.clone();
@@ -1043,6 +1296,8 @@ impl App {
                 "a" => {
                     if let Some(f) = self.bar() {
                         f.focus();
+                    } else if self.in_script_field() {
+                        self.tab().tell(Input::SelectAll);
                     } else if let Some(f) = &mut self.tab().session.field {
                         f.text.focus();
                     } else if let Some((text, _)) = self.text() {
@@ -1058,6 +1313,44 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    /// Whether the scripts of the page look after a focused text field.
+    fn in_script_field(&mut self) -> bool {
+        let t = self.tab();
+        let (Some(_), Some(page), Some(focus)) = (&t.script, &t.page, t.session.state.focus) else { return false };
+        matches!(state::control_at(&page.doc, focus), Some((_, Control::Text { .. })))
+    }
+
+    fn dialog_key(&mut self, e: &KeyEvent) {
+        let Some(d) = &mut self.tab().dialog else { return };
+        let prompt = d.kind == DialogKind::Prompt;
+        match &e.logical_key {
+            Key::Named(NamedKey::Enter) => return self.answer_dialog(true),
+            Key::Named(NamedKey::Escape) => return self.answer_dialog(false),
+            Key::Named(NamedKey::Space) if !prompt => return self.answer_dialog(true),
+            Key::Named(NamedKey::Backspace) => d.field.delete(false),
+            Key::Named(NamedKey::Delete) => d.field.delete(true),
+            Key::Named(NamedKey::ArrowLeft) => d.field.step(false),
+            Key::Named(NamedKey::ArrowRight) => d.field.step(true),
+            _ => d.field.insert(e.text.as_deref().unwrap_or_default()),
+        }
+        self.redraw();
+    }
+
+    /// Scrolls with the keyboard.
+    fn page_key(&mut self, key: &str) {
+        let page = self.viewport().height * 0.9;
+        match key {
+            "ArrowDown" => self.scroll_by(60.0),
+            "ArrowUp" => self.scroll_by(-60.0),
+            "PageDown" => self.scroll_by(page),
+            "PageUp" => self.scroll_by(-page),
+            " " => self.scroll_by(if self.modifiers.shift_key() { -page } else { page }),
+            "Home" => self.scroll_to(0.0),
+            "End" => self.scroll_to(f32::MAX),
+            _ => {}
+        }
     }
 
     fn modifiers(&self) -> Modifiers {
@@ -1138,23 +1431,20 @@ impl App {
         }
         let k = self.named_key(e);
         let t = self.tab();
+        if t.dialog.is_some() {
+            return self.dialog_key(e);
+        }
+        if t.script.is_some() {
+            t.touched = Some(Instant::now());
+            return t.tell(Input::Key(k));
+        }
         if let Some(page) = t.page.clone() {
             let effect = t.session.key(&page.doc, &k);
             if self.follow_up(effect) {
                 return;
             }
         }
-        let page = self.viewport().height * 0.9;
-        match &e.logical_key {
-            Key::Named(NamedKey::ArrowDown) => self.scroll_by(60.0),
-            Key::Named(NamedKey::ArrowUp) => self.scroll_by(-60.0),
-            Key::Named(NamedKey::PageDown) => self.scroll_by(page),
-            Key::Named(NamedKey::PageUp) => self.scroll_by(-page),
-            Key::Named(NamedKey::Space) => self.scroll_by(if self.modifiers.shift_key() { -page } else { page }),
-            Key::Named(NamedKey::Home) => self.scroll_to(0.0),
-            Key::Named(NamedKey::End) => self.scroll_to(f32::MAX),
-            _ => {}
-        }
+        self.page_key(&k.key);
     }
 
     /// Keeps the download progress moving and removes old messages.
@@ -1247,7 +1537,16 @@ impl ApplicationHandler<Event> for App {
         match event {
             Event::Downloading { tab, load, file } => self.downloading(tab, load, file, event_loop),
             Event::Loaded { tab, load, page, view } => self.loaded(tab, load, page, view),
-            Event::Changed => self.redraw(),
+            Event::Changed => {
+                self.tab().tell(Input::Resources);
+                self.redraw();
+            }
+            Event::Settled { tab, load } => {
+                if let Some(t) = self.tabs.iter().find(|t| t.id == tab && t.document == load) {
+                    t.tell(Input::Settled);
+                }
+            }
+            Event::Script { tab, load, output } => self.output(tab, load, *output, event_loop),
         }
     }
 
@@ -1289,6 +1588,12 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state == ElementState::Pressed => {
                 self.key(&event, event_loop);
             }
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
+                if self.bar().is_none() && self.tab().dialog.is_none() {
+                    let k = self.named_key(&event);
+                    self.tab().tell(Input::KeyUp(k));
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let old = std::mem::replace(&mut self.mouse, position);
                 if self.dragging
@@ -1297,17 +1602,34 @@ impl ApplicationHandler<Event> for App {
                     let dy = c.drag_to_scroll((position.y - old.y) as f32, self.scroll_state());
                     self.scroll_by(dy);
                 } else {
+                    let before = self.hover;
                     self.update_hover();
+                    if self.hover == Hit::Page {
+                        self.page_mouse(MouseKind::Move, 0);
+                    } else if before == Hit::Page {
+                        self.page_mouse(MouseKind::Leave, 0);
+                    }
                     self.drag();
                 }
             }
             WindowEvent::CursorLeft { .. } => {
                 self.mouse = PhysicalPosition::new(-1.0, -1.0);
                 self.update_hover();
+                self.page_mouse(MouseKind::Leave, 0);
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => self.press(button, event_loop),
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
                 self.release();
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button, .. } => {
+                let b = match button {
+                    MouseButton::Middle => 1,
+                    MouseButton::Right => 2,
+                    _ => return,
+                };
+                if self.hover == Hit::Page {
+                    self.page_mouse(MouseKind::Up, b);
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let k = self.page_scale();
@@ -1317,8 +1639,13 @@ impl ApplicationHandler<Event> for App {
                 };
                 if self.command() {
                     self.set_zoom(self.zoom * if dy > 0.0 { 1.1 } else { 1.0 / 1.1 });
-                } else if !self.scroll_inner(-dy) {
-                    self.scroll_by(-dy);
+                } else if self.hover != Hit::Dialog {
+                    if self.hover == Hit::Page {
+                        self.page_mouse(MouseKind::Wheel(0, -dy as i32), 0);
+                    }
+                    if !self.scroll_inner(-dy) {
+                        self.scroll_by(-dy);
+                    }
                 }
             }
             _ => {}

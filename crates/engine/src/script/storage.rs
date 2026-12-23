@@ -57,8 +57,12 @@ impl Storage {
         }
     }
 
-    pub fn clear_all(&self) {
-        self.lock().clear();
+    /// `None` clears everything, otherwise one registrable domain.
+    pub fn clear_site(&self, partition: Option<&str>) {
+        let belongs = |origin: &str| {
+            url::Url::parse(origin).is_ok_and(|u| Some(crate::cookies::partition(&u).as_str()) == partition)
+        };
+        self.lock().retain(|origin, _| partition.is_some() && !belongs(origin));
         self.dirty.store(true, Ordering::Relaxed);
     }
 
