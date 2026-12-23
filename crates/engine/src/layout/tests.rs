@@ -21,8 +21,8 @@ fn run(src: &str) -> (Document, Layout) {
     let own = doc.descendants(Document::ROOT).filter(|n| doc.tag(*n) == Some("style"));
     let css = own.map(|n| doc.text_content(n)).fold(css.to_string(), |a, b| a + &b);
     let v = Viewport { width: 200.0, height: 100.0 };
-    let styles = style::compute(&doc, &[Arc::new(Stylesheet::parse(&css))], v);
-    let l = layout(&doc, &styles, &Images::new(), v, &Mono);
+    let styles = style::compute(&doc, &[Arc::new(Stylesheet::parse(&css, None))], v);
+    let l = layout(&doc, &styles, &Resources::default(), v, &Mono);
     (doc, l)
 }
 
@@ -102,6 +102,7 @@ fn margins_collapse() {
 fn text_wraps() {
     assert_eq!(lines("<p style='width:100px'>aaaa bbb cc dddd"), "0,0:4+3 0,10:2+4");
     assert_eq!(lines("<p style='width:50px'>aaaaaaaa bb"), "0,0:8 0,10:2");
+    assert_eq!(lines("<p style='width:100px;text-wrap:balance'>aa aa aa aa"), "0,0:2+2 0,10:2+2");
     assert_eq!(lines("<p style='width:50px;overflow-wrap:anywhere'>aaaaaaa"), "0,0:1+1+1+1+1 0,10:1+1");
     assert_eq!(lines("<p style='width:50px;white-space:nowrap'>aaaa bbbb"), "0,0:4+4");
     assert_eq!(lines("<p style='width:50px'>aa<br><br>bb"), "0,0:2 0,20:2");

@@ -24,14 +24,15 @@ impl Options {
 
 fn open(engine: &Engine, url: &Url, o: &Options) -> Result<View, String> {
     let page = internal::open(engine, url)?;
-    page.load_images(engine, o.viewport(), || {});
+    page.load_resources(engine, o.viewport(), || {});
     Ok(page.view(engine, o.viewport()))
 }
 
 fn paint(engine: &Engine, view: &View, o: &Options, buffer: &mut [u32], w: u32, h: u32) {
     let mut canvas = Canvas::new(buffer, w, h);
-    let painter = Painter { fonts: &engine.fonts, images: &engine.images, scale: o.scale, hover: None };
-    painter.page(&mut canvas, &view.layout, 0.0, Rect::new(0, 0, w as i32, h as i32));
+    let painter =
+        Painter { fonts: &engine.fonts, images: &engine.images, layout: &view.layout, scale: o.scale, hover: None };
+    painter.page(&mut canvas, 0.0, Rect::new(0, 0, w as i32, h as i32));
 }
 
 pub fn screenshot(engine: &Engine, url: &Url, path: &Path, o: &Options) -> Result<(), String> {

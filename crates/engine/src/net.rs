@@ -40,6 +40,7 @@ pub enum Kind {
     Document,
     Style,
     Image,
+    Font,
 }
 
 impl Net {
@@ -83,7 +84,8 @@ impl Net {
         let accept = match kind {
             Kind::Document => "text/html,application/xhtml+xml;q=0.9,image/webp,*/*;q=0.8",
             Kind::Style => "text/css,*/*;q=0.1",
-            Kind::Image => "image/webp,image/png,image/jpeg,image/gif;q=0.9,*/*;q=0.5",
+            Kind::Font => "font/woff2,font/woff;q=0.9,*/*;q=0.5",
+            Kind::Image => "image/webp,image/svg+xml,image/png,image/jpeg,image/gif;q=0.9,*/*;q=0.5",
         };
         let mut res = self.agent.get(url.as_str()).header("Accept", accept).call().map_err(|e| e.to_string())?;
         let header = |n: &str| res.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();

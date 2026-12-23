@@ -1,6 +1,6 @@
 //! Box tree construction: anonymous boxes, form controls, lists and tables.
 
-use super::Images;
+use super::Resources;
 use crate::css::property::{Display, ListStyle, WhiteSpace};
 use crate::css::selector::Pseudo;
 use crate::dom::{Document, NodeId};
@@ -88,7 +88,7 @@ impl BoxNode {
 pub struct Builder<'a> {
     pub doc: &'a Document,
     pub styles: &'a StyleTree,
-    pub images: &'a Images,
+    pub resources: &'a Resources<'a>,
 }
 
 fn is_blank(t: &str) -> bool {
@@ -152,7 +152,7 @@ impl Builder<'_> {
             b
         };
         Some(match self.doc.tag(id)? {
-            "img" => match self.images.get(&id) {
+            "img" => match self.resources.images.get(&id) {
                 Some(i) => {
                     let natural = (i.width as f32, i.height as f32);
                     BoxNode::new(id, style, BoxKind::Image { data: Some(i.clone()), natural })
@@ -182,7 +182,13 @@ impl Builder<'_> {
                     (None, Some(h)) if vh > 0.0 => (h * vw / vh, h),
                     _ => (vw, vh),
                 };
-                sized(natural.0, natural.1)
+                // Only the size decides the resolution, so 24×24 icons in any
+                // displayed size share one source.
+                let data = self.resources.vectors.and_then(|v| {
+                    let size = if vw > 0.0 && vh > 0.0 { (vw, vh) } else { natural };
+                    v.get(crate::svg::serialize(self.doc, self.styles, self.resources, id, size))
+                });
+                BoxNode::new(id, style, BoxKind::Image { data, natural })
             }
             "video" | "canvas" | "iframe" | "object" | "embed" => sized(300.0, 150.0),
             "input" => match self.doc.attr(id, "type").unwrap_or("text").to_ascii_lowercase().as_str() {
@@ -249,25 +255,11 @@ impl Builder<'_> {
             }
             n
         };
-        let alpha = |base: u8| {
-            let mut n = index().max(1) as u32;
-            let mut s = Vec::new();
-            while n > 0 {
-                n -= 1;
-                s.push(base + (n % 26) as u8);
-                n /= 26;
-            }
-            s.iter().rev().map(|b| *b as char).collect::<String>()
-        };
         Some(match style.list_style {
             ListStyle::None => return None,
             // Drawn as shapes, see `Ctx::marker`.
             ListStyle::Disc | ListStyle::Circle | ListStyle::Square => String::new(),
-            ListStyle::Decimal => format!("{}.\u{A0}", index()),
-            ListStyle::LowerAlpha => format!("{}.\u{A0}", alpha(b'a')),
-            ListStyle::UpperAlpha => format!("{}.\u{A0}", alpha(b'A')),
-            ListStyle::LowerRoman => format!("{}.\u{A0}", roman(index()).to_lowercase()),
-            ListStyle::UpperRoman => format!("{}.\u{A0}", roman(index())),
+            l => format!("{}.\u{A0}", l.format(index())),
         })
     }
 
@@ -279,7 +271,7 @@ impl Builder<'_> {
 
     fn pseudo(&self, id: NodeId, p: Pseudo, open: &[(NodeId, Arc<ComputedStyle>)], out: &mut Vec<Piece>) {
         let Some(style) = self.styles.pseudo(id, p) else { return };
-        let text = style.content.as_deref().unwrap_or_default().to_string();
+        let text = self.styles.generated(id, p).to_string();
         let item = Item::Text { text, node: id, style: style.clone() };
         if style.display == Display::Inline {
             out.push(Piece::Inline(Item::Open { node: id, style: style.clone() }));
@@ -394,7 +386,7 @@ impl Builder<'_> {
     fn collect_flex_items(&self, id: NodeId, style: &Arc<ComputedStyle>, items: &mut Vec<BoxNode>) {
         let pseudo = |p: Pseudo, items: &mut Vec<BoxNode>| {
             if let Some(s) = self.styles.pseudo(id, p).filter(|s| s.display != Display::None) {
-                let text = s.content.as_deref().unwrap_or_default().to_string();
+                let text = self.styles.generated(id, p).to_string();
                 let item = Item::Text { text, node: id, style: Arc::new(s.child()) };
                 items.push(BoxNode::new(id, &blockify(s), BoxKind::Inline(vec![item])));
             }
@@ -500,34 +492,4 @@ fn has_content(i: &Item) -> bool {
         Item::Atomic(_) | Item::Break => true,
         _ => false,
     }
-}
-
-fn roman(n: i32) -> String {
-    if !(1..4000).contains(&n) {
-        return n.to_string();
-    }
-    const T: [(i32, &str); 13] = [
-        (1000, "M"),
-        (900, "CM"),
-        (500, "D"),
-        (400, "CD"),
-        (100, "C"),
-        (90, "XC"),
-        (50, "L"),
-        (40, "XL"),
-        (10, "X"),
-        (9, "IX"),
-        (5, "V"),
-        (4, "IV"),
-        (1, "I"),
-    ];
-    let mut n = n;
-    let mut s = String::new();
-    for (v, r) in T {
-        while n >= v {
-            s.push_str(r);
-            n -= v;
-        }
-    }
-    s
 }

@@ -1,5 +1,6 @@
 //! Computed styles and the cascade.
 
+use crate::css::background::Layers;
 use crate::css::color::Color;
 use crate::css::property::*;
 use crate::css::selector::Pseudo;
@@ -8,8 +9,11 @@ use crate::css::syntax::scan_until;
 use crate::css::values::{Lp, UnitContext};
 use crate::dom::{Document, NodeId};
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
+
+/// Counter names with a value or step.
+pub type CounterList = Arc<[(Box<str>, i32)]>;
 
 type Vars = HashMap<Box<str>, Arc<str>>;
 
@@ -31,6 +35,8 @@ pub struct ComputedStyle {
     pub text_transform: TextTransform,
     pub white_space: WhiteSpace,
     pub break_word: bool,
+    /// Lines of about equal length (`text-wrap: balance`).
+    pub balance: bool,
     pub list_style: ListStyle,
     pub hidden: bool,
     pub border_collapse: bool,
@@ -39,6 +45,8 @@ pub struct ComputedStyle {
     pub underline_color: Option<Color>,
     pub strike_color: Option<Color>,
     vars: Arc<Vars>,
+    /// SVG properties, including inherited ones.
+    pub svg: Option<Arc<crate::svg::Props>>,
 
     // Reset on every element.
     pub display: Display,
@@ -63,7 +71,12 @@ pub struct ComputedStyle {
     pub radius: [Lp; 4],
     /// `None` is `currentcolor`.
     pub background: Option<Color>,
-    pub background_image: Option<Arc<Gradient>>,
+    pub layers: Option<Arc<Layers>>,
+    pub mask: Option<Arc<Layers>>,
+    pub object_fit: ObjectFit,
+    pub object_position: (Lp, Lp),
+    /// SVG properties set on this very element.
+    pub svg_own: Option<Arc<crate::svg::Props>>,
     pub underline: bool,
     pub line_through: bool,
     pub vertical_align: VerticalAlign,
@@ -79,7 +92,9 @@ pub struct ComputedStyle {
     pub align_content: Align,
     pub row_gap: Lp,
     pub column_gap: Lp,
-    pub content: Option<Arc<str>>,
+    pub content: Option<Arc<[ContentPart]>>,
+    pub counter_reset: Option<CounterList>,
+    pub counter_increment: Option<CounterList>,
 }
 
 impl ComputedStyle {
@@ -100,6 +115,7 @@ impl ComputedStyle {
                 text_transform: TextTransform::None,
                 white_space: WhiteSpace::Normal,
                 break_word: false,
+                balance: false,
                 list_style: ListStyle::Disc,
                 hidden: false,
                 border_collapse: false,
@@ -107,6 +123,7 @@ impl ComputedStyle {
                 underline_color: None,
                 strike_color: None,
                 vars: Arc::default(),
+                svg: None,
                 display: Display::Inline,
                 position: Position::Static,
                 border_box: false,
@@ -128,7 +145,11 @@ impl ComputedStyle {
                 border_color: [None; 4],
                 radius: [Lp::ZERO; 4],
                 background: Some(Color::TRANSPARENT),
-                background_image: None,
+                layers: None,
+                mask: None,
+                object_fit: ObjectFit::Fill,
+                object_position: (Lp::Linear { px: 0.0, pct: 50.0 }, Lp::Linear { px: 0.0, pct: 50.0 }),
+                svg_own: None,
                 underline: false,
                 line_through: false,
                 vertical_align: VerticalAlign::Baseline,
@@ -145,6 +166,8 @@ impl ComputedStyle {
                 row_gap: Lp::ZERO,
                 column_gap: Lp::ZERO,
                 content: None,
+                counter_reset: None,
+                counter_increment: None,
             })
         })
     }
@@ -165,6 +188,7 @@ impl ComputedStyle {
             text_transform: self.text_transform,
             white_space: self.white_space,
             break_word: self.break_word,
+            balance: self.balance,
             list_style: self.list_style,
             hidden: self.hidden,
             border_collapse: self.border_collapse,
@@ -172,6 +196,7 @@ impl ComputedStyle {
             underline_color: self.underline_color,
             strike_color: self.strike_color,
             vars: self.vars.clone(),
+            svg: self.svg.clone(),
             ..ComputedStyle::clone(Self::initial())
         }
     }
@@ -240,7 +265,9 @@ impl ComputedStyle {
             "border-color" => copy!(border_color),
             "border-radius" => copy!(radius),
             "background-color" => copy!(background),
-            "background-image" => copy!(background_image),
+            "background-image" => copy!(layers),
+            "mask-image" => copy!(mask),
+            "object-fit" => copy!(object_fit),
             "text-decoration-line" => copy!(underline, line_through),
             "vertical-align" => copy!(vertical_align),
             "flex-direction" => copy!(flex_direction),
@@ -277,6 +304,11 @@ impl ComputedStyle {
         })
     }
 
+    /// `var()` references replaced by this element's values.
+    pub fn resolve_vars(&self, value: &str) -> Option<String> {
+        substitute(value, &self.vars, 0)
+    }
+
     /// The generic family alone; any fallback list turns the special size off.
     pub fn is_monospace(&self) -> bool {
         &*self.font_family == "monospace"
@@ -301,6 +333,8 @@ pub struct StyleTree {
     /// By node index. `None` for text and for everything inside `display: none`.
     styles: Vec<Option<Arc<ComputedStyle>>>,
     pseudo: HashMap<(NodeId, Pseudo), Arc<ComputedStyle>>,
+    /// Text of the pseudo-elements, with counters filled in.
+    generated: HashMap<(NodeId, Pseudo), Arc<str>>,
     /// Number of distinct style objects.
     pub unique: usize,
 }
@@ -312,6 +346,18 @@ impl StyleTree {
     pub fn pseudo(&self, id: NodeId, p: Pseudo) -> Option<&Arc<ComputedStyle>> {
         self.pseudo.get(&(id, p))
     }
+    pub fn generated(&self, id: NodeId, p: Pseudo) -> &str {
+        self.generated.get(&(id, p)).map_or("", |s| s)
+    }
+    pub fn all_generated(&self) -> impl Iterator<Item = &str> {
+        self.generated.values().map(|s| &**s)
+    }
+    /// Every style in use, with the element it belongs to.
+    pub fn iter(&self) -> impl Iterator<Item = (NodeId, &Arc<ComputedStyle>)> {
+        let own = self.styles.iter().enumerate().filter_map(|(i, s)| Some((NodeId(i as u32), s.as_ref()?)));
+        own.chain(self.pseudo.iter().map(|((n, _), s)| (*n, s)))
+    }
+
     pub fn memory(&self) -> usize {
         self.styles.capacity() * size_of::<Option<Arc<ComputedStyle>>>()
             + self.unique * (size_of::<ComputedStyle>() + 16)
@@ -320,7 +366,7 @@ impl StyleTree {
 
 fn user_agent_sheet() -> &'static Stylesheet {
     static SHEET: OnceLock<Stylesheet> = OnceLock::new();
-    SHEET.get_or_init(|| Stylesheet::parse(include_str!("css/html.css")))
+    SHEET.get_or_init(|| Stylesheet::parse(include_str!("css/html.css"), None))
 }
 
 /// One matched rule. Field order is cascade order.
@@ -345,17 +391,41 @@ struct Cascade<'a> {
     /// Elements with the same parent style and rules share their style.
     shared: HashMap<(usize, Vec<Match>), Arc<ComputedStyle>>,
     unique: usize,
+    /// Custom properties that children do not inherit.
+    private: HashSet<&'a str>,
+    defaults: Arc<Vars>,
 }
 
 pub fn compute(doc: &Document, sheets: &[Arc<Stylesheet>], viewport: Viewport) -> StyleTree {
-    let mut c = Cascade { doc, sheets, viewport, rem: 16.0, shared: HashMap::new(), unique: 0 };
+    let registered = || sheets.iter().flat_map(|s| &s.registered);
+    let private = registered().filter(|r| !r.inherits).map(|r| &*r.name).collect();
+    let mut c = Cascade {
+        doc,
+        sheets,
+        viewport,
+        rem: 16.0,
+        shared: HashMap::new(),
+        unique: 0,
+        private,
+        defaults: Arc::default(),
+    };
+    // Initial values are what `var()` finds when nothing else is set.
+    let defaults: Vars = registered().filter_map(|r| Some((r.name.clone(), r.initial.clone()?))).collect();
+    let root_parent = if defaults.is_empty() {
+        ComputedStyle::initial().clone()
+    } else {
+        Arc::new(ComputedStyle { vars: Arc::new(defaults.clone()), ..ComputedStyle::clone(ComputedStyle::initial()) })
+    };
+    let defaults = Arc::new(defaults);
+    c.defaults = defaults;
     let mut tree = StyleTree { styles: vec![None; doc.len()], ..Default::default() };
+    let mut counters = Counters::default();
     for id in doc.descendants(Document::ROOT) {
         if !doc.is_element(id) {
             continue;
         }
         let parent = match doc.parent(id) {
-            Some(Document::ROOT) | None => ComputedStyle::initial().clone(),
+            Some(Document::ROOT) | None => root_parent.clone(),
             Some(p) => match tree.get(p) {
                 Some(s) if s.display != Display::None => s.clone(),
                 _ => continue,
@@ -367,8 +437,11 @@ pub fn compute(doc: &Document, sheets: &[Arc<Stylesheet>], viewport: Viewport) -
             c.rem = style.font_size;
         }
         if style.display != Display::None {
+            counters.visit(doc, id, doc.parent(id).unwrap_or(Document::ROOT), &style);
             for p in [Pseudo::Before, Pseudo::After] {
                 if let Some(s) = c.pseudo(id, p, &style) {
+                    counters.visit(doc, id, id, &s);
+                    tree.generated.insert((id, p), counters.text(doc, id, &s).into());
                     tree.pseudo.insert((id, p), s);
                 }
             }
@@ -377,6 +450,54 @@ pub fn compute(doc: &Document, sheets: &[Arc<Stylesheet>], viewport: Viewport) -
     }
     tree.unique = c.unique;
     tree
+}
+
+/// CSS counters while walking the document in order.
+#[derive(Default)]
+struct Counters(Vec<Counter>);
+
+struct Counter {
+    name: Box<str>,
+    /// The counter exists inside this element only.
+    scope: NodeId,
+    value: i32,
+}
+
+impl Counters {
+    fn visit(&mut self, doc: &Document, id: NodeId, scope: NodeId, s: &ComputedStyle) {
+        while let Some(c) = self.0.last() {
+            let inside = std::iter::successors(Some(id), |n| doc.parent(*n)).any(|n| n == c.scope);
+            if inside {
+                break;
+            }
+            self.0.pop();
+        }
+        for (name, value) in s.counter_reset.iter().flat_map(|l| l.iter()) {
+            self.0.retain(|c| !(c.name == *name && c.scope == scope));
+            self.0.push(Counter { name: name.clone(), scope, value: *value });
+        }
+        for (name, by) in s.counter_increment.iter().flat_map(|l| l.iter()) {
+            match self.0.iter_mut().rev().find(|c| c.name == *name) {
+                Some(c) => c.value = c.value.saturating_add(*by),
+                None => self.0.push(Counter { name: name.clone(), scope, value: *by }),
+            }
+        }
+    }
+
+    fn text(&self, doc: &Document, id: NodeId, s: &ComputedStyle) -> String {
+        let mut out = String::new();
+        for p in s.content.iter().flat_map(|c| c.iter()) {
+            match p {
+                ContentPart::Text(t) => out.push_str(t),
+                ContentPart::Attr(a) => out.push_str(doc.attr(id, a).unwrap_or_default()),
+                ContentPart::Counter(name, style) => {
+                    let value = self.0.iter().rev().find(|c| c.name == *name).map_or(0, |c| c.value);
+                    out.push_str(&style.format(value));
+                }
+            }
+        }
+        out
+    }
 }
 
 impl<'a> Cascade<'a> {
@@ -496,8 +617,19 @@ impl<'a> Cascade<'a> {
         }
         props.extend(inline.iter().filter(|d| d.important).map(|d| &d.property));
 
+        // Values of non-inherited properties end at the element that set them.
+        if !self.private.is_empty() && !Arc::ptr_eq(&s.vars, &self.defaults) {
+            let changed = s.vars.iter().any(|(k, v)| self.private.contains(&**k) && self.defaults.get(k) != Some(v));
+            if changed {
+                let mut vars = Vars::clone(&s.vars);
+                vars.retain(|k, _| !self.private.contains(&**k));
+                let own = self.defaults.iter().filter(|(k, _)| self.private.contains(&***k));
+                vars.extend(own.map(|(k, v)| (k.clone(), v.clone())));
+                s.vars = Arc::new(vars);
+            }
+        }
         self.set_vars(&mut s, &props);
-        let resolved: Vec<Property>;
+        let (resolved, mixed): (Vec<Property>, Vec<Property>);
         if props.iter().any(|p| matches!(p, Property::Unresolved(..))) {
             resolved = props
                 .iter()
@@ -510,6 +642,23 @@ impl<'a> Cascade<'a> {
                 })
                 .collect();
             props = resolved.iter().collect();
+        }
+        if props.iter().any(|p| matches!(p, Property::Unresolved(..))) {
+            // What is left mixes with the current colour.
+            let color = props.iter().rev().find_map(|p| if let Property::Color(c) = p { Some(*c) } else { None });
+            let color = color.flatten().unwrap_or(parent.color);
+            let [r, g, b, a] = color.channels();
+            let text = format!("rgb({} {} {} / {a})", r * 255.0, g * 255.0, b * 255.0);
+            mixed = props
+                .iter()
+                .flat_map(|p| match p {
+                    Property::Unresolved(name, value) => {
+                        parse_declaration(name, &value.replace("currentColor", &text).replace("currentcolor", &text))
+                    }
+                    p => vec![(*p).clone()],
+                })
+                .collect();
+            props = mixed.iter().collect();
         }
         let mut u =
             UnitContext { em: parent.font_size, rem: self.rem, vw: self.viewport.width, vh: self.viewport.height };
@@ -704,7 +853,7 @@ mod tests {
 
     fn styled(html_src: &str, css: &str) -> (Document, StyleTree) {
         let doc = html::parse(html_src);
-        let t = compute(&doc, &[Arc::new(Stylesheet::parse(css))], V);
+        let t = compute(&doc, &[Arc::new(Stylesheet::parse(css, None))], V);
         (doc, t)
     }
 
@@ -774,6 +923,42 @@ mod tests {
         assert_eq!(size("<code>x", "body{font-size:16px}"), 16.0);
         assert_eq!(size("<code>x", "code{font-family:monospace,monospace}"), 16.0);
         assert_eq!(size("<pre><code>x", "code{font-family:serif}"), 16.0);
+    }
+
+    #[test]
+    fn registered_properties() {
+        let s = styled(
+            "<div><p>x</p></div>",
+            "@property --a{syntax:'*';inherits:false;initial-value:3px} @property --b{syntax:'*';inherits:false}
+             div{--a:9px;--b:9px;width:var(--a)} p{width:var(--a);height:var(--b,1px)}",
+        );
+        assert_eq!(style(&s, "div").width, Size::Len(Lp::px(9.0)));
+        assert_eq!(style(&s, "p").width, Size::Len(Lp::px(3.0)));
+        assert_eq!(style(&s, "p").height, Size::Len(Lp::px(1.0)));
+    }
+
+    #[test]
+    fn color_mix() {
+        let s = styled(
+            "<p>x",
+            "p{color:#ff0000;background:color-mix(in srgb,currentColor 50%,transparent);--c:color-mix(in oklab,#fff 20%,#000)} p{border-color:var(--c)}",
+        );
+        assert_eq!(style(&s, "p").background, Some(Color(0x80FF0000)));
+        assert_eq!(style(&s, "p").border_color[0], Some(Color(0xFF333333)));
+    }
+
+    #[test]
+    fn counters() {
+        let (doc, t) = styled(
+            "<ol><li>a<ol><li>b</li></ol></li><li data-x=q>c</li></ol>",
+            "ol{counter-reset:n} li{counter-increment:n} li::before{content:counter(n) '/' attr(data-x)}",
+        );
+        let all: Vec<_> = doc
+            .descendants(Document::ROOT)
+            .filter(|n| doc.tag(*n) == Some("li"))
+            .map(|n| t.generated(n, Pseudo::Before))
+            .collect();
+        assert_eq!(all, ["1/", "1/", "2/q"]);
     }
 
     #[test]

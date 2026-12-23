@@ -5,6 +5,8 @@ on:
     branches: ["**"]
     tags: ["v*"]
   pull_request:
+  # Started by hand it builds for every system.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -21,14 +23,12 @@ jobs:
   build:
     strategy:
       fail-fast: false
+      # Ordinary pushes build for Windows only. A release tag or a manual start
+      # adds macOS and Linux. The Intel Mac builds the same universal program as
+      # an Apple silicon one, whose runners were out of capacity; ubuntu-22.04
+      # keeps the program usable on older distributions.
       matrix:
-        include:
-          - { name: windows, os: windows-latest }
-          # Two runs got no Apple silicon runner for lack of capacity. This one builds
-          # the same universal program, but only its Intel half is run here.
-          - { name: macos, os: macos-15-intel }
-          # The older system keeps the program usable on older distributions.
-          - { name: linux, os: ubuntu-22.04 }
+        include: ${{ fromJSON((startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && '[{"name":"windows","os":"windows-latest"},{"name":"macos","os":"macos-15-intel"},{"name":"linux","os":"ubuntu-22.04"}]' || '[{"name":"windows","os":"windows-latest"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -53,7 +53,7 @@ jobs:
         if: matrix.name == 'linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-x11-0 xvfb fonts-liberation fonts-dejavu-core
       - name: Format and lints
-        if: matrix.name == 'linux'
+        if: matrix.name == 'windows'
         run: |
           cargo fmt --all --check
           cargo clippy --workspace --all-targets --locked -- -D warnings

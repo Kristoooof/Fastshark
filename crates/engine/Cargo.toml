@@ -10,10 +10,12 @@ encoding_rs = "0.8.44"
 fontdb = "0.24.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 psl = "2.1.283"
+resvg = { version = "0.51", default-features = false, features = ["raster-images"] }
 sha2 = "0.11.3"
 swash = "0.2.11"
 ureq = { version = "3.6.0", default-features = false, features = ["rustls", "platform-verifier", "gzip", "brotli"] }
 url = "2.5.9"
+wuff = "0.2.10"
 
 [lints]
 workspace = true

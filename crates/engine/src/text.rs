@@ -7,7 +7,8 @@
 use crate::style::ComputedStyle;
 use fontdb::{Database, Family, Query, Stretch, Style as FaceStyle, Weight};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::shape::ShapeContext;
 use swash::text::Codepoint;
@@ -76,9 +77,111 @@ impl Face {
     }
 }
 
+/// A font file downloaded by a page, unpacked.
+pub struct FontData {
+    id: u64,
+    bytes: Vec<u8>,
+}
+
+impl AsRef<[u8]> for FontData {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl FontData {
+    /// Accepts WOFF2, WOFF, TrueType and OpenType.
+    pub fn new(bytes: Vec<u8>) -> Option<FontData> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        // The decoder gets hostile files; a panic in it must stay in here.
+        let unpack = || match bytes.get(..4)? {
+            b"wOF2" => wuff::decompress_woff2(&bytes).ok(),
+            b"wOFF" => wuff::decompress_woff1(&bytes).ok(),
+            _ => Some(bytes.clone()),
+        };
+        let mut bytes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(unpack)).ok()??;
+        FontRef::from_index(&bytes, 0)?;
+        bytes.shrink_to_fit();
+        Some(FontData { id: NEXT.fetch_add(1, Ordering::Relaxed), bytes })
+    }
+
+    pub fn memory(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+pub struct WebFont {
+    pub family: Arc<str>,
+    pub weight: (u16, u16),
+    pub italic: bool,
+    pub data: Arc<FontData>,
+}
+
+/// The downloaded fonts of a page. Families in here hide installed ones.
+pub struct FontSet {
+    id: u64,
+    fonts: Vec<WebFont>,
+}
+
+impl std::fmt::Debug for FontSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "FontSet({} fonts)", self.fonts.len())
+    }
+}
+
+/// How badly a face fits; 0 is perfect. Follows the CSS font matching order.
+pub fn face_distance(weight: (u16, u16), italic: bool, want: u16, want_italic: bool) -> u32 {
+    let (lo, hi) = weight;
+    let w = if (lo..=hi).contains(&want) {
+        0
+    } else if want > hi {
+        let d = u32::from(want - hi);
+        // Below the wanted weight: first choice for light text only.
+        if want > 500 { 1000 + d } else { 500 + d }
+    } else {
+        let d = u32::from(lo - want);
+        if (400..=500).contains(&want) && lo <= 500 || want > 500 { d } else { 1000 + d }
+    };
+    w + if italic == want_italic { 0 } else { 10_000 }
+}
+
+impl FontSet {
+    pub fn new(fonts: Vec<WebFont>) -> Arc<FontSet> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Arc::new(FontSet { id: NEXT.fetch_add(1, Ordering::Relaxed), fonts })
+    }
+
+    /// All files of the best matching face; large fonts come in several parts.
+    fn matching(&self, family: &str, weight: u16, italic: bool) -> Vec<&WebFont> {
+        let of = || self.fonts.iter().filter(|f| &*f.family == family);
+        let distance = |f: &&WebFont| face_distance(f.weight, f.italic, weight, italic);
+        let Some(best) = of().map(|f| distance(&f)).min() else { return Vec::new() };
+        of().filter(|f| distance(f) == best).collect()
+    }
+}
+
+/// The text backend of one page: installed fonts plus its own.
+pub struct PageFonts<'a> {
+    pub context: &'a FontContext,
+    pub set: Option<&'a Arc<FontSet>>,
+}
+
+impl TextBackend for PageFonts<'_> {
+    fn shape(&self, text: &str, style: &ComputedStyle) -> Arc<Shaped> {
+        self.context.lock().shape_cached(text, style, self.set)
+    }
+    fn metrics(&self, style: &ComputedStyle) -> Metrics {
+        let mut i = self.context.lock();
+        let spec = i.spec(style, self.set);
+        i.spec_list[spec as usize].metrics
+    }
+}
+
 /// A font request: everything that influences shaping.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct SpecKey {
+    /// The page's fonts; 0 without any.
+    set: u64,
     families: Arc<str>,
     size: u32,
     weight: u16,
@@ -102,6 +205,10 @@ struct Inner {
     face_index: HashMap<FaceKey, u16>,
     /// Font for characters the requested families lack.
     fallback: HashMap<(char, bool, bool), Option<u16>>,
+    /// Faces of downloaded fonts: `(data, bold, oblique, weight)`.
+    web_index: HashMap<(u64, bool, bool, u16), u16>,
+    free_faces: Vec<u16>,
+    sets: Vec<Weak<FontSet>>,
     specs: HashMap<SpecKey, u32>,
     spec_list: Vec<Spec>,
     words: HashMap<u32, HashMap<Box<str>, Arc<Shaped>>>,
@@ -228,6 +335,9 @@ impl FontContext {
             faces: Vec::new(),
             face_index: HashMap::new(),
             fallback: HashMap::new(),
+            web_index: HashMap::new(),
+            free_faces: Vec::new(),
+            sets: Vec::new(),
             specs: HashMap::new(),
             spec_list: Vec::new(),
             words: HashMap::new(),
@@ -258,29 +368,92 @@ impl FontContext {
 
 impl TextBackend for FontContext {
     fn shape(&self, text: &str, style: &ComputedStyle) -> Arc<Shaped> {
-        let mut i = self.lock();
-        let spec = i.spec(style);
-        if let Some(s) = i.words.get(&spec).and_then(|w| w.get(text)) {
-            return s.clone();
-        }
-        let shaped = Arc::new(i.shape(text, spec, style));
-        if i.word_count >= MAX_WORDS {
-            i.words.clear();
-            i.word_count = 0;
-        }
-        i.word_count += 1;
-        i.words.entry(spec).or_default().insert(text.into(), shaped.clone());
-        shaped
+        self.lock().shape_cached(text, style, None)
     }
 
     fn metrics(&self, style: &ComputedStyle) -> Metrics {
         let mut i = self.lock();
-        let spec = i.spec(style);
+        let spec = i.spec(style, None);
         i.spec_list[spec as usize].metrics
     }
 }
 
 impl Inner {
+    fn shape_cached(&mut self, text: &str, style: &ComputedStyle, set: Option<&Arc<FontSet>>) -> Arc<Shaped> {
+        let spec = self.spec(style, set);
+        if let Some(s) = self.words.get(&spec).and_then(|w| w.get(text)) {
+            return s.clone();
+        }
+        let shaped = Arc::new(self.shape(text, spec, style));
+        if self.word_count >= MAX_WORDS {
+            self.words.clear();
+            self.word_count = 0;
+        }
+        self.word_count += 1;
+        self.words.entry(spec).or_default().insert(text.into(), shaped.clone());
+        shaped
+    }
+
+    fn web_face(&mut self, f: &WebFont, weight: u16, italic: bool) -> Option<u16> {
+        let bold = weight >= 600 && f.weight.1 < 600;
+        let key = (f.data.id, bold, italic && !f.italic, weight);
+        if let Some(i) = self.web_index.get(&key) {
+            return Some(*i);
+        }
+        let font = FontRef::from_index(&f.data.bytes, 0)?;
+        let weight_axis = font
+            .variations()
+            .find(|v| v.tag() == swash::tag_from_bytes(b"wght"))
+            .map(|v| (weight.clamp(f.weight.0, f.weight.1) as f32).clamp(v.min_value(), v.max_value()));
+        let face = Face {
+            offset: font.offset,
+            key: font.key,
+            embolden: bold,
+            oblique: key.2,
+            weight_axis,
+            data: f.data.clone(),
+        };
+        let i = match self.free_faces.pop() {
+            Some(i) => {
+                self.faces[i as usize] = face;
+                i
+            }
+            None => {
+                self.faces.push(face);
+                u16::try_from(self.faces.len() - 1).ok()?
+            }
+        };
+        self.web_index.insert(key, i);
+        Some(i)
+    }
+
+    /// Remembers a page's fonts and drops those of pages that are gone.
+    fn register(&mut self, set: &Arc<FontSet>) {
+        if self.sets.iter().any(|s| s.as_ptr() == Arc::as_ptr(set)) {
+            return;
+        }
+        self.sets.retain(|s| s.strong_count() > 0);
+        self.sets.push(Arc::downgrade(set));
+        let sets: Vec<_> = self.sets.iter().filter_map(Weak::upgrade).collect();
+        let alive = |id: u64| sets.iter().any(|s| s.fonts.iter().any(|f| f.data.id == id));
+        let dead: Vec<_> = self.web_index.iter().filter(|(k, _)| !alive(k.0)).map(|(k, i)| (*k, *i)).collect();
+        if dead.is_empty() {
+            return;
+        }
+        for (k, i) in &dead {
+            self.web_index.remove(k);
+            self.faces[*i as usize].data = Arc::new(Vec::new());
+            self.free_faces.push(*i);
+        }
+        // Slots are reused, so nothing may refer to the old contents.
+        self.glyphs.retain(|k, _| !dead.iter().any(|(_, i)| *i == k.0));
+        self.glyph_bytes = self.glyphs.values().flatten().map(|g| g.data.len()).sum();
+        self.words.clear();
+        self.word_count = 0;
+        self.specs.clear();
+        self.spec_list.clear();
+    }
+
     fn face(&mut self, id: fontdb::ID, bold: bool, italic: bool, weight: u16) -> Option<u16> {
         let key = (id, bold, italic, weight);
         if let Some(i) = self.face_index.get(&key) {
@@ -322,8 +495,9 @@ impl Inner {
         self.face(id, bold, italic, weight)
     }
 
-    fn spec(&mut self, s: &ComputedStyle) -> u32 {
+    fn spec(&mut self, s: &ComputedStyle, set: Option<&Arc<FontSet>>) -> u32 {
         let key = SpecKey {
+            set: set.map_or(0, |s| s.id),
             families: s.font_family.clone(),
             size: s.font_size.to_bits(),
             weight: s.font_weight,
@@ -333,9 +507,19 @@ impl Inner {
         if let Some(i) = self.specs.get(&key) {
             return *i;
         }
+        if let Some(set) = set {
+            self.register(set);
+        }
         let bold = s.font_weight >= 600;
         let mut faces: Vec<u16> = Vec::new();
         for fam in s.font_family.split(',').chain(["serif", "sans-serif"]) {
+            let web = set.map(|s2| s2.matching(fam, s.font_weight, s.italic)).unwrap_or_default();
+            if !web.is_empty() {
+                for f in web {
+                    faces.extend(self.web_face(f, s.font_weight, s.italic));
+                }
+                continue;
+            }
             let own = std::iter::once(fam).filter(|f| self.names.contains_key(*f)).collect::<Vec<_>>();
             for name in own.iter().chain(aliases(fam)) {
                 if let Some(f) = self.find_family(name, bold, s.italic, s.font_weight) {
@@ -392,8 +576,11 @@ impl Inner {
     fn face_for(&mut self, c: char, faces: &[u16], bold: bool, italic: bool) -> u16 {
         let first = faces.first().copied().unwrap_or(0);
         // Private use characters mean something only in the page's own font.
-        if c.is_whitespace() || c.is_control() || matches!(c, '\u{E000}'..='\u{F8FF}') {
+        if c.is_whitespace() || c.is_control() {
             return first;
+        }
+        if matches!(c, '\u{E000}'..='\u{F8FF}') {
+            return faces.iter().find(|f| self.has(**f, c)).copied().unwrap_or(first);
         }
         if !is_emoji(c)
             && let Some(f) = faces.iter().find(|f| self.has(**f, c))
@@ -515,5 +702,24 @@ impl Inner {
         self.glyph_bytes += bytes;
         self.glyphs.insert(key, image.clone());
         image
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::face_distance;
+
+    #[test]
+    fn font_matching_order() {
+        let best = |want: u16, have: &[u16]| {
+            have.iter().copied().min_by_key(|w| face_distance((*w, *w), false, want, false)).expect("fonts")
+        };
+        assert_eq!(best(400, &[300, 500, 700]), 500);
+        assert_eq!(best(500, &[400, 700]), 400);
+        assert_eq!(best(300, &[200, 400]), 200);
+        assert_eq!(best(600, &[500, 800]), 800);
+        assert_eq!(best(700, &[400, 500]), 500);
+        assert_eq!(face_distance((100, 900), false, 650, false), 0);
+        assert!(face_distance((400, 400), true, 400, true) < face_distance((400, 400), false, 400, true));
     }
 }

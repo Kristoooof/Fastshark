@@ -1,6 +1,6 @@
 //! Colours, stored as 0xAARRGGBB.
 
-use super::syntax::{Cv, words};
+use super::syntax::{Cv, split_commas, words};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct Color(pub u32);
@@ -111,6 +111,31 @@ fn function(name: &str, args: &[Cv]) -> Option<Color> {
     Some(Color::rgba(r, g, b, alpha))
 }
 
+/// `color-mix(in srgb, red 30%, blue)`. All colour spaces are mixed in sRGB,
+/// which is exact for the common case of fading to `transparent`.
+fn mix(args: &[Cv]) -> Option<Color> {
+    let mut parts = split_commas(args).skip(1).map(|p| {
+        let w = words(p);
+        let color = w.iter().find_map(|c| parse(c)).flatten()?;
+        let share = w.iter().find_map(|c| if let Cv::Percent(p) = c { Some(p / 100.0) } else { None });
+        Some((color, share))
+    });
+    let (a, pa) = parts.next()??;
+    let (b, pb) = parts.next()??;
+    let (pa, pb) = match (pa, pb) {
+        (None, None) => (0.5, 0.5),
+        (Some(p), None) => (p, 1.0 - p),
+        (None, Some(p)) => (1.0 - p, p),
+        (Some(p), Some(q)) => (p, q),
+    };
+    let sum = pa + pb;
+    if sum <= 0.0 {
+        return None;
+    }
+    // Shares below 100% in total make the result translucent.
+    Some(a.mix(b, pb / sum).with_opacity(sum.min(1.0)))
+}
+
 /// `Some(None)` is `currentcolor`.
 pub fn parse(v: &Cv) -> Option<Option<Color>> {
     match v {
@@ -119,6 +144,7 @@ pub fn parse(v: &Cv) -> Option<Option<Color>> {
             let first: Vec<&Cv> = words(args);
             parse(first.first()?)
         }
+        Cv::Func(name, args) if name == "color-mix" => mix(args).map(Some),
         Cv::Func(name, args) => function(name, args).map(Some),
         Cv::Ident(name) => {
             let name = name.to_ascii_lowercase();

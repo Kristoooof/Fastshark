@@ -2,6 +2,7 @@
 //! are shown in, inside one cache with a fixed budget for the whole process.
 
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits, imageops};
+use resvg::{tiny_skia, usvg};
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,7 +12,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 #[derive(Debug)]
 pub struct ImageData {
     id: u64,
+    /// PNG, JPEG, GIF, WebP or SVG source.
     bytes: Vec<u8>,
+    vector: bool,
     /// Size in CSS pixels, after applying the EXIF orientation.
     pub width: u32,
     pub height: u32,
@@ -39,6 +42,11 @@ fn reader(bytes: &[u8]) -> Option<ImageReader<Cursor<&[u8]>>> {
 impl ImageData {
     pub fn new(mut bytes: Vec<u8>) -> Option<ImageData> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        if let Some(size) = svg_size(&bytes) {
+            let (width, height) = (size.0.ceil().max(1.0) as u32, size.1.ceil().max(1.0) as u32);
+            bytes.shrink_to_fit();
+            return Some(ImageData { id: NEXT.fetch_add(1, Ordering::Relaxed), bytes, vector: true, width, height });
+        }
         let mut d = reader(&bytes)?.into_decoder().ok()?;
         let (mut width, mut height) = d.dimensions();
         use image::metadata::Orientation as O;
@@ -50,14 +58,39 @@ impl ImageData {
             return None;
         }
         bytes.shrink_to_fit();
-        Some(ImageData { id: NEXT.fetch_add(1, Ordering::Relaxed), bytes, width, height })
+        Some(ImageData { id: NEXT.fetch_add(1, Ordering::Relaxed), bytes, vector: false, width, height })
     }
 
     pub fn memory(&self) -> usize {
         self.bytes.len()
     }
 
+    /// The file as a `data:` address, for embedding into a drawing.
+    pub fn data_url(&self) -> String {
+        const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mime = match self.bytes.as_slice() {
+            _ if self.vector => "svg+xml",
+            [0x89, ..] => "png",
+            [0xFF, ..] => "jpeg",
+            [b'G', ..] => "gif",
+            _ => "webp",
+        };
+        let mut out = format!("data:image/{mime};base64,");
+        for c in self.bytes.chunks(3) {
+            let v = u32::from(c[0]) << 16
+                | u32::from(c.get(1).copied().unwrap_or(0)) << 8
+                | u32::from(c.get(2).copied().unwrap_or(0));
+            for i in 0..4 {
+                out.push(if i > c.len() { '=' } else { DIGITS[(v >> (18 - 6 * i) & 63) as usize] as char });
+            }
+        }
+        out
+    }
+
     fn decode(&self, w: u32, h: u32) -> Option<Bitmap> {
+        if self.vector {
+            return draw_svg(&self.bytes, w, h);
+        }
         let mut d = reader(&self.bytes)?.into_decoder().ok()?;
         let orientation = d.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
         let mut img = DynamicImage::from_decoder(d).ok()?;
@@ -88,6 +121,57 @@ impl ImageData {
             .collect();
         Some(Bitmap { width: w, height: h, pixels, opaque })
     }
+}
+
+fn parse_svg(bytes: &[u8]) -> Option<usvg::Tree> {
+    let head = &bytes[..bytes.len().min(1024)];
+    let head = String::from_utf8_lossy(head);
+    let text = head.trim_start_matches('\u{feff}').trim_start();
+    if !text.starts_with('<') || !text.contains("<svg") && !text.starts_with("<?xml") && !text.starts_with("<!") {
+        return None;
+    }
+    // The parser gets hostile files; a panic in it must stay in here.
+    let parse = || usvg::Tree::from_data(bytes, &usvg::Options::default(), &usvg::Resolvers::default()).ok();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(parse)).ok()?
+}
+
+fn svg_size(bytes: &[u8]) -> Option<(f32, f32)> {
+    let s = parse_svg(bytes)?.size();
+    Some((s.width(), s.height()))
+}
+
+fn draw_svg(bytes: &[u8], w: u32, h: u32) -> Option<Bitmap> {
+    let tree = parse_svg(bytes)?;
+    let mut map = tiny_skia::Pixmap::new(w, h)?;
+    let (mut sx, mut sy) = (w as f32 / tree.size().width(), h as f32 / tree.size().height());
+    let mut offset = (0.0, 0.0);
+    // Drawings keep their proportions unless they ask to be stretched.
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
+    let ratio = head.split_once("preserveAspectRatio=\"").and_then(|(_, r)| r.split('"').next()).unwrap_or_default();
+    if !ratio.contains("none") {
+        let k = if ratio.contains("slice") { sx.max(sy) } else { sx.min(sy) };
+        let at = |min: &str, max: &str, room: f32| {
+            if ratio.contains(min) {
+                0.0
+            } else if ratio.contains(max) {
+                room
+            } else {
+                room / 2.0
+            }
+        };
+        offset = (
+            at("xMin", "xMax", w as f32 - tree.size().width() * k),
+            at("YMin", "YMax", h as f32 - tree.size().height() * k),
+        );
+        (sx, sy) = (k, k);
+    }
+    resvg::render(&tree, tiny_skia::Transform::from_row(sx, 0.0, 0.0, sy, offset.0, offset.1), &mut map.as_mut());
+    let pixels = map
+        .data()
+        .chunks_exact(4)
+        .map(|p| u32::from(p[3]) << 24 | u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]))
+        .collect();
+    Some(Bitmap { width: w, height: h, pixels, opaque: false })
 }
 
 /// Encodes a canvas (0x00RRGGBB) as PNG.
@@ -243,6 +327,17 @@ mod tests {
         let b = c.get(&png(100, 50), 10, 5).expect("bitmap");
         assert_eq!((b.width, b.height, b.pixels.len(), b.opaque), (10, 5, 50, false));
         assert_eq!(b.pixels[12], 0x8080_0000);
+    }
+
+    #[test]
+    fn draws_svg() {
+        let svg =
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 2 1'><path fill='#ff0000' d='M0 0h1v1H0z'/></svg>";
+        let i = Arc::new(ImageData::new(svg.into()).expect("valid svg"));
+        assert_eq!((i.width, i.height), (2, 1));
+        let b = ImageCache::new(1 << 20).get(&i, 20, 20).expect("bitmap");
+        // Centred vertically, because the proportions are kept.
+        assert_eq!((b.pixels[0], b.pixels[10 * 20 + 2], b.pixels[10 * 20 + 15]), (0, 0xFFFF_0000, 0));
     }
 
     #[test]

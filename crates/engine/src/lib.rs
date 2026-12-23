@@ -13,6 +13,7 @@ pub mod page;
 pub mod paint;
 pub mod store;
 pub mod style;
+pub mod svg;
 pub mod text;
 
 pub use css::sheet::Viewport;

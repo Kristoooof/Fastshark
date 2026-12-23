@@ -102,6 +102,7 @@ fn media_and_at_rules() {
         "@import url(a.css);/* } */ @media (min-width:900px){p{color:red}} a{color:blue !important;content:'}'}
          @supports (display:flex){b{display:flex}} @supports not (display:flex){i{display:flex}}
          @font-face{font-family:x} @layer base{u{color:red}} broken{{}} em{color:red}",
+        None,
     );
     assert_eq!(s.imports.len(), 1);
     let applied = s.rules.iter().filter(|r| s.applies(r, v)).count();
@@ -127,9 +128,51 @@ fn hostile_css_does_not_panic() {
         "@layer;",
         "a{b:'\\",
     ] {
-        Stylesheet::parse(s);
+        Stylesheet::parse(s, None);
     }
-    Stylesheet::parse(&"a{width:".chars().chain("(".repeat(100_000).chars()).collect::<String>());
-    Stylesheet::parse(&"@media all{".repeat(10_000));
+    Stylesheet::parse(&"a{width:".chars().chain("(".repeat(100_000).chars()).collect::<String>(), None);
+    Stylesheet::parse(&"@media all{".repeat(10_000), None);
     parse_list(&":not(".repeat(10_000));
+}
+
+#[test]
+fn backgrounds() {
+    use super::background::*;
+    let layers = |css: &str| {
+        let u = UnitContext { em: 10.0, rem: 16.0, vw: 1000.0, vh: 500.0 };
+        let mut l = Layers::default();
+        for p in super::sheet::parse_declarations(css) {
+            if let Property::Layers { part, .. } = &p.property {
+                l.apply(part, &u);
+            }
+        }
+        l
+    };
+    let l =
+        layers("background: url(a.png) no-repeat right 10px center / 20px auto, linear-gradient(red, blue 50px) #fff");
+    assert_eq!(l.images[0], Image::Url("a.png".into()));
+    assert_eq!(l.position(0), (Lp::Linear { px: -10.0, pct: 100.0 }, Lp::Linear { px: 0.0, pct: 50.0 }));
+    assert_eq!(l.size(0), Size::Length(Some(Lp::px(20.0)), None));
+    assert_eq!((l.repeat(0), l.repeat(1)), ((false, false), (true, true)));
+    let Image::Gradient(g) = &l.images[1] else { panic!("gradient") };
+    assert_eq!((&g.shape, g.stops[1].1.clone()), (&Shape::Angle(180.0), Some(Lp::px(50.0))));
+    let l = layers("background-image: radial-gradient(circle at top left, red, blue); background-size: cover");
+    assert_eq!(l.size(0), Size::Cover);
+    assert!(matches!(&l.images[0], Image::Gradient(g) if matches!(&g.shape, Shape::Radial { circle: true, .. })));
+}
+
+#[test]
+fn font_faces() {
+    let base = url::Url::parse("https://a.com/css/x.css").expect("url");
+    let s = Stylesheet::parse(
+        "@font-face{font-family:'My Font';font-weight:100 900;font-style:italic;unicode-range:U+0-FF,U+4??;
+         src:url(a.woff) format('woff'),url(../f/a.woff2) format('woff2'),url(x.svg) format('svg')}
+         p{background:url(i.png)}",
+        Some(&base),
+    );
+    let f = &s.fonts[0];
+    assert_eq!((&*f.family, f.weight, f.italic), ("my font", (100, 900), true));
+    assert_eq!(f.sources, ["https://a.com/f/a.woff2", "https://a.com/css/a.woff"]);
+    assert_eq!(f.ranges, [(0, 0xFF), (0x400, 0x4FF)]);
+    assert!(format!("{:?}", s.rules[0].declarations).contains("https://a.com/css/i.png"));
 }

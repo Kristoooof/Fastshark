@@ -1,10 +1,13 @@
 //! Style sheets: rules, media queries, cascade layers and the rule index.
 
+use super::background::{Image, Part};
 use super::property::{Declaration, Property, parse_declaration};
 use super::selector::{Key, Selector, parse_list};
 use super::syntax::{Cv, parse_values, scan_until, split_commas, strip_comments, words};
 use super::values::{Calc, UnitContext, length};
 use std::collections::HashMap;
+use std::sync::Arc;
+use url::Url;
 
 #[derive(Debug)]
 pub struct Rule {
@@ -33,6 +36,30 @@ pub struct Stylesheet {
     layers: Vec<String>,
     index: Index,
     source_len: usize,
+    pub fonts: Vec<FontFace>,
+    /// Registered custom properties.
+    pub registered: Vec<Registered>,
+}
+
+/// An `@property` rule.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Registered {
+    pub name: Box<str>,
+    pub initial: Option<Arc<str>>,
+    pub inherits: bool,
+}
+
+/// An `@font-face` rule.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontFace {
+    /// Lower case.
+    pub family: Arc<str>,
+    pub weight: (u16, u16),
+    pub italic: bool,
+    /// Characters the file is good for; empty means all.
+    pub ranges: Vec<(u32, u32)>,
+    /// Absolute addresses in order of preference.
+    pub sources: Vec<String>,
 }
 
 /// `(rule, selector)` pairs by the key of the rightmost compound.
@@ -295,12 +322,85 @@ pub fn parse_declarations(src: &str) -> Vec<Declaration> {
     out
 }
 
+fn font_face(body: &str) -> Option<FontFace> {
+    let mut f =
+        FontFace { family: "".into(), weight: (400, 400), italic: false, ranges: Vec::new(), sources: Vec::new() };
+    let mut pos = 0;
+    while pos < body.len() {
+        let end = scan_until(body, pos, b";");
+        let decl = &body[pos..end];
+        pos = end + 1;
+        let Some((name, value)) = decl.split_once(':') else { continue };
+        let v = parse_values(value);
+        match name.trim().to_ascii_lowercase().as_str() {
+            "font-family" => {
+                let name = match v.first()? {
+                    Cv::Str(s) => s.clone(),
+                    _ => words(&v).iter().filter_map(|c| c.ident()).collect::<Vec<_>>().join(" "),
+                };
+                f.family = name.to_lowercase().into();
+            }
+            "font-weight" => {
+                let one = |c: &Cv| match c {
+                    Cv::Number(n) => Some(n.clamp(1.0, 1000.0) as u16),
+                    c if c.is("bold") => Some(700),
+                    c if c.is("normal") => Some(400),
+                    _ => None,
+                };
+                let w: Vec<u16> = words(&v).into_iter().filter_map(one).collect();
+                if let (Some(a), Some(b)) = (w.first(), w.last()) {
+                    f.weight = (*a.min(b), *a.max(b));
+                }
+            }
+            "font-style" => f.italic = v.first().is_some_and(|c| c.is("italic") || c.is("oblique")),
+            // `U+0-FF, U+131, U+4??`; the tokenizer is no help with these.
+            "unicode-range" => {
+                for r in value.split(',') {
+                    let Some(r) = r.trim().get(2..).filter(|_| r.trim().is_ascii()) else { continue };
+                    let (a, b) = r.split_once('-').unwrap_or((r, r));
+                    let hex = |s: &str, fill: &str| u32::from_str_radix(&s.replace('?', fill), 16).ok();
+                    if let (Some(a), Some(b)) = (hex(a, "0"), hex(b, "F")) {
+                        f.ranges.push((a, b));
+                    }
+                }
+            }
+            "src" => {
+                f.sources.clear();
+                for s in split_commas(&v) {
+                    let format = s.iter().find_map(|c| match c {
+                        Cv::Func(n, a) if n == "format" => match a.first()? {
+                            Cv::Str(s) | Cv::Ident(s) => Some(s.to_ascii_lowercase()),
+                            _ => None,
+                        },
+                        _ => None,
+                    });
+                    let known = format
+                        .is_none_or(|f| ["woff2", "woff", "truetype", "opentype"].iter().any(|k| f.starts_with(k)));
+                    if let Some(Cv::Url(u)) = s.first()
+                        && known
+                    {
+                        f.sources.push(u.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // The compact format first, whatever the order in the sheet is.
+    f.sources.sort_by_key(|s| !s.contains(".woff2"));
+    (!f.family.is_empty() && !f.sources.is_empty()).then_some(f)
+}
+
 impl Stylesheet {
-    pub fn parse(src: &str) -> Stylesheet {
+    /// `base` is what relative addresses inside the sheet refer to.
+    pub fn parse(src: &str, base: Option<&Url>) -> Stylesheet {
         let src = strip_comments(src.trim_start_matches('\u{feff}'));
         let mut s = Stylesheet { source_len: src.len(), ..Default::default() };
         s.block(&src, None, None, "", 0);
         s.rules.shrink_to_fit();
+        if let Some(base) = base {
+            s.resolve_urls(base);
+        }
         s.build_index();
         s
     }
@@ -357,7 +457,41 @@ impl Stylesheet {
                     let id = self.layer(&full);
                     self.block(body, media, Some(id), &full, depth + 1);
                 }
-                _ => {} // @font-face, @keyframes, @container… come later
+                "property" => {
+                    let field = |name: &str| {
+                        let of = |d: &str| {
+                            d.split_once(':').filter(|(n, _)| n.trim() == name).map(|(_, v)| v.trim().to_string())
+                        };
+                        body.split(';').find_map(of)
+                    };
+                    self.registered.push(Registered {
+                        name: args.trim().into(),
+                        initial: field("initial-value").map(Into::into),
+                        inherits: field("inherits").as_deref() != Some("false"),
+                    });
+                }
+                "font-face" => self.fonts.extend(font_face(body)),
+                _ => {} // @keyframes, @container… come later
+            }
+        }
+    }
+
+    fn resolve_urls(&mut self, base: &Url) {
+        for d in self.rules.iter_mut().flat_map(|r| &mut r.declarations) {
+            if let Property::Layers { part: Part::Images(images), .. } = &mut d.property {
+                for i in images {
+                    if let Image::Url(u) = i
+                        && !u.starts_with("data:")
+                        && let Ok(full) = base.join(u)
+                    {
+                        *i = Image::Url(full.as_str().into());
+                    }
+                }
+            }
+        }
+        for s in self.fonts.iter_mut().flat_map(|f| &mut f.sources) {
+            if let Ok(full) = base.join(s) {
+                *s = full.into();
             }
         }
     }

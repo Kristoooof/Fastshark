@@ -128,6 +128,10 @@ pub struct Site {
     pub pages: Shelf<crate::page::Page>,
     pub sheets: Shelf<crate::css::sheet::Stylesheet>,
     pub images: Shelf<crate::image::ImageData>,
+    pub fonts: Shelf<crate::text::FontData>,
+    pub sprites: Shelf<crate::dom::Document>,
+    /// Icons written directly into the pages.
+    pub vectors: crate::svg::Vectors,
 }
 
 #[derive(Default)]
@@ -147,6 +151,9 @@ impl Store {
                 pages: Shelf::default(),
                 sheets: Shelf::default(),
                 images: Shelf::default(),
+                fonts: Shelf::default(),
+                sprites: Shelf::default(),
+                vectors: Default::default(),
             })
         };
         if self.isolate_tabs {

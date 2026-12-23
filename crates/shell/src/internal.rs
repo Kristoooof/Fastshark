@@ -64,7 +64,7 @@ fn mb(bytes: usize) -> String {
 
 fn memory_page(engine: &Engine) -> String {
     let mut rows = String::new();
-    let mut total = [0usize; 4];
+    let mut total = [0usize; 5];
     for site in engine.store.live() {
         let pages = site.pages.live();
         let mut css = 0;
@@ -76,26 +76,28 @@ fn memory_page(engine: &Engine) -> String {
             layouts += l;
         }
         css += site.sheets.live().iter().map(|s| s.memory()).sum::<usize>();
-        let images: usize = site.images.live().iter().map(|i| i.memory()).sum();
+        let images: usize = site.images.live().iter().map(|i| i.memory()).sum::<usize>() + site.vectors.memory();
+        let fonts: usize = site.fonts.live().iter().map(|f| f.memory()).sum();
         if pages.is_empty() {
             continue;
         }
         let _ = write!(
             rows,
-            "<tr><td>{}<td>{}<td>{}<td>{}<td>{}<td>{}",
+            "<tr><td>{}<td>{}<td>{}<td>{}<td>{}<td>{}<td>{}",
             site.key,
             pages.len(),
             mb(docs),
             mb(css),
             mb(layouts),
-            mb(images)
+            mb(images),
+            mb(fonts)
         );
-        for (t, v) in total.iter_mut().zip([docs, css, layouts, images]) {
+        for (t, v) in total.iter_mut().zip([docs, css, layouts, images, fonts]) {
             *t += v;
         }
     }
     if rows.is_empty() {
-        rows.push_str("<tr><td colspan=6>Nincs megnyitott weboldal.");
+        rows.push_str("<tr><td colspan=7>Nincs megnyitott weboldal.");
     }
     let (words, glyphs, glyph_bytes) = engine.fonts.stats();
     let (bitmaps, bitmap_bytes) = engine.images.stats();
@@ -109,6 +111,7 @@ fn memory_page(engine: &Engine) -> String {
         css = mb(total[1]),
         layouts = mb(total[2]),
         images = mb(total[3]),
+        fonts = mb(total[4]),
         bitmaps = bitmaps,
         bitmap_bytes = mb(bitmap_bytes),
         words = words,

@@ -1,15 +1,16 @@
 //! Pages: everything loaded for one document, shared by all tabs showing it.
 
 use crate::css::property::Display;
+use crate::css::sheet::FontFace;
 use crate::css::sheet::{MediaQuery, Stylesheet, Viewport};
 use crate::dom::{Document, NodeId};
 use crate::image::{ImageCache, ImageData};
-use crate::layout::{Images, Layout, layout};
+use crate::layout::{Layout, Resources, layout};
 use crate::net::{Kind, Net, Response};
 use crate::store::{Fetched, Site, Store};
-use crate::text::FontContext;
+use crate::text::{FontContext, FontData, FontSet, PageFonts, WebFont, face_distance};
 use crate::{STACK_SIZE, html, style};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -47,7 +48,7 @@ pub struct Page {
     pub doc: Document,
     base: Url,
     sheets: Sheets,
-    images: Mutex<PageImages>,
+    loaded: Mutex<Loaded>,
     /// Layouts in use by some tab, one per viewport size.
     layouts: Mutex<Vec<(u64, Weak<Layout>)>>,
     /// Keeps the shared store of this site alive.
@@ -55,11 +56,25 @@ pub struct Page {
 }
 
 #[derive(Default)]
-struct PageImages {
-    loaded: Images,
-    requested: HashSet<NodeId>,
-    /// Grows with every loaded batch, which makes older layouts outdated.
+struct Loaded {
+    images: Arc<HashMap<NodeId, Arc<ImageData>>>,
+    backgrounds: Arc<HashMap<Arc<str>, Arc<ImageData>>>,
+    sprites: Arc<HashMap<Arc<str>, Arc<Document>>>,
+    /// Font files by address, with the rule that asked for them.
+    fonts: Vec<(FontFace, Arc<FontData>)>,
+    font_set: Option<Arc<FontSet>>,
+    requested: HashSet<Wanted>,
+    /// Grows with every loaded resource, which makes older layouts outdated.
     version: u64,
+}
+
+/// A resource and where it is used.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Wanted {
+    Image(NodeId),
+    Background(Arc<str>),
+    Font(String),
+    Sprite(Arc<str>),
 }
 
 /// What a tab shows.
@@ -71,9 +86,9 @@ pub struct View {
 }
 
 impl View {
-    /// Whether images arrived since this layout was made.
+    /// Whether images or fonts arrived since this layout was made.
     pub fn is_outdated(&self) -> bool {
-        lock(&self.page.images).version != self.version
+        lock(&self.page.loaded).version != self.version
     }
 }
 
@@ -237,7 +252,7 @@ fn build(engine: &Engine, url: Url, source: &str, site: Arc<Site>) -> Page {
         url,
         base,
         sheets,
-        images: Mutex::default(),
+        loaded: Mutex::default(),
         layouts: Mutex::default(),
         site,
     }
@@ -258,7 +273,7 @@ fn load_sheet(
         return Vec::new();
     }
     let (sheet, base) = match source {
-        SheetSource::Inline(css) => (Arc::new(Stylesheet::parse(css)), base.clone()),
+        SheetSource::Inline(css) => (Arc::new(Stylesheet::parse(css, Some(base))), base.clone()),
         SheetSource::Link(u) => {
             let fetch = || {
                 let r = engine.net.get(u, Kind::Style)?;
@@ -271,7 +286,7 @@ fn load_sheet(
                 if ct.starts_with("text/html") {
                     return Err("nem stíluslap".to_string());
                 }
-                Ok(Stylesheet::parse(&decode(&body, &ct)))
+                Ok(Stylesheet::parse(&decode(&body, &ct), Some(u)))
             };
             match site.sheets.get(u.as_str(), &engine.store.counters, fetch, build) {
                 Ok(s) => (s, u.clone()),
@@ -314,9 +329,16 @@ impl Page {
 
     /// The layout for a viewport; tabs of the same size get the same one.
     pub fn view(self: &Arc<Self>, engine: &Engine, v: Viewport) -> View {
-        let (images, version) = {
-            let i = lock(&self.images);
-            (i.loaded.clone(), i.version)
+        let (resources, version) = {
+            let l = lock(&self.loaded);
+            let r = Resources {
+                images: l.images.clone(),
+                backgrounds: l.backgrounds.clone(),
+                fonts: l.font_set.clone(),
+                vectors: Some(&self.site.vectors),
+                sprites: l.sprites.clone(),
+            };
+            (r, l.version)
         };
         let key = (v.width.to_bits() as u64) << 32 | v.height.to_bits() as u64;
         let key = key ^ version.rotate_left(48);
@@ -327,56 +349,141 @@ impl Page {
         }
         // On its own thread: deep markup needs more stack than the UI thread
         // may have, and a bug in here must not take the browser down.
+        let text = PageFonts { context: &engine.fonts, set: resources.fonts.as_ref() };
         let result = std::thread::scope(|s| {
-            let work = || layout(&self.doc, &self.styles(v), &images, v, &engine.fonts);
+            let work = || layout(&self.doc, &self.styles(v), &resources, v, &text);
             let thread = std::thread::Builder::new().name("layout".into()).stack_size(STACK_SIZE).spawn_scoped(s, work);
             thread.ok().and_then(|t| t.join().ok())
         });
         let l = Arc::new(result.unwrap_or_else(|| {
             let doc = html::parse("<p>Az oldal elrendezése közben hiba történt.");
-            layout(&doc, &style::compute(&doc, &[], v), &Images::new(), v, &engine.fonts)
+            layout(&doc, &style::compute(&doc, &[], v), &Resources::default(), v, &engine.fonts)
         }));
         layouts.push((key, Arc::downgrade(&l)));
         View { page: self.clone(), layout: l, version }
     }
 
-    /// Downloads the images that are visible at this viewport size. Returns
-    /// whether anything new arrived. `progress` runs after every image.
-    pub fn load_images(&self, engine: &Engine, v: Viewport, progress: impl Fn() + Sync) -> bool {
-        let styles = self.styles(v);
-        let mut wanted: Vec<(NodeId, Url)> = Vec::new();
-        {
-            let mut images = lock(&self.images);
-            for n in self.doc.descendants(Document::ROOT) {
-                let is_img = self.doc.tag(n) == Some("img");
-                if !is_img || styles.get(n).is_none_or(|s| s.display == Display::None) {
-                    continue;
-                }
-                let src = self.doc.attr(n, "src").filter(|s| !s.trim().is_empty());
-                // Without `src`, any candidate of `srcset` is better than nothing.
-                let src = src.or_else(|| self.doc.attr(n, "srcset")?.split_ascii_whitespace().next());
-                if let Some(u) = src.and_then(|s| resolve(&self.base, &self.url, s))
-                    && images.requested.insert(n)
-                {
-                    wanted.push((n, u));
+    /// Fonts the text of this page really uses, as `(address, rule)`.
+    fn wanted_fonts(&self, v: Viewport, styles: &style::StyleTree) -> Vec<(Wanted, Url)> {
+        let faces: Vec<&FontFace> =
+            self.sheets.iter().filter(|(_, q)| q.matches(v)).flat_map(|(s, _)| &s.fonts).collect();
+        if faces.is_empty() {
+            return Vec::new();
+        }
+        let mut chars: HashSet<char> = HashSet::new();
+        for n in self.doc.descendants(Document::ROOT) {
+            if let Some(t) = self.doc.text(n)
+                && self.doc.parent_element(n).and_then(|p| styles.get(p)).is_some_and(|s| s.display != Display::None)
+            {
+                chars.extend(t.chars());
+            }
+        }
+        chars.extend(styles.all_generated().flat_map(str::chars));
+        // `text-transform` may need the other case.
+        let other: Vec<char> = chars.iter().flat_map(|c| c.to_uppercase().chain(c.to_lowercase())).collect();
+        chars.extend(other);
+        let requests: HashSet<(Arc<str>, u16, bool)> =
+            styles.iter().map(|(_, s)| (s.font_family.clone(), s.font_weight, s.italic)).collect();
+        let mut out = Vec::new();
+        for (families, weight, italic) in requests {
+            for family in families.split(',') {
+                let of = || faces.iter().filter(|f| &*f.family == family);
+                let distance = |f: &FontFace| face_distance(f.weight, f.italic, weight, italic);
+                let Some(best) = of().map(|f| distance(f)).min() else { continue };
+                for f in of().filter(|f| distance(f) == best) {
+                    let covers = |c: &char| f.ranges.iter().any(|(a, b)| (*a..=*b).contains(&(*c as u32)));
+                    if (f.ranges.is_empty() || chars.iter().any(covers))
+                        && let Some(u) = resolve(&self.base, &self.url, &f.sources[0])
+                    {
+                        out.push((Wanted::Font(f.sources[0].clone()), u));
+                    }
                 }
             }
         }
-        let new = AtomicUsize::new(0);
-        parallel(&wanted, |(node, url)| {
-            let fetch = || {
-                let r = engine.net.get(url, Kind::Image)?;
-                Ok(Fetched { body: r.body, fresh_for: r.fresh_for, meta: () })
-            };
-            let build = |body, ()| ImageData::new(body).ok_or_else(|| "ismeretlen képformátum".to_string());
-            if let Ok(i) = self.site.images.get(url.as_str(), &engine.store.counters, fetch, build) {
-                let mut images = lock(&self.images);
-                images.loaded.insert(*node, i);
-                images.version += 1;
-                drop(images);
-                new.fetch_add(1, Ordering::Relaxed);
-                progress();
+        out
+    }
+
+    /// Downloads the images and fonts that are visible at this viewport size.
+    /// Returns whether anything new arrived. `progress` runs after each one.
+    pub fn load_resources(&self, engine: &Engine, v: Viewport, progress: impl Fn() + Sync) -> bool {
+        let styles = self.styles(v);
+        let mut wanted = self.wanted_fonts(v, &styles);
+        for (n, s) in styles.iter().filter(|(_, s)| s.display != Display::None) {
+            if self.doc.tag(n) == Some("img") {
+                let src = self.doc.attr(n, "src").filter(|s| !s.trim().is_empty());
+                // Without `src`, any candidate of `srcset` is better than nothing.
+                let src = src.or_else(|| self.doc.attr(n, "srcset")?.split_ascii_whitespace().next());
+                if let Some(u) = src.and_then(|s| resolve(&self.base, &self.url, s)) {
+                    wanted.push((Wanted::Image(n), u));
+                }
             }
+            // Parts of inline drawings that live in other files.
+            if let Some(tag @ ("use" | "image")) = self.doc.tag(n)
+                && let Some(href) = self.doc.attr(n, "href").or_else(|| self.doc.attr(n, "xlink:href"))
+            {
+                if tag == "image" {
+                    if let Some(u) = resolve(&self.base, &self.url, href) {
+                        wanted.push((Wanted::Background(href.into()), u));
+                    }
+                } else if let Some((file, _)) = crate::svg::split_reference(href)
+                    && !file.is_empty()
+                    && let Some(u) = resolve(&self.base, &self.url, file)
+                {
+                    wanted.push((Wanted::Sprite(file.into()), u));
+                }
+            }
+            for u in [&s.layers, &s.mask].into_iter().flatten().flat_map(|l| l.urls()) {
+                if let Some(full) = resolve(&self.base, &self.url, u) {
+                    wanted.push((Wanted::Background(u.clone()), full));
+                }
+            }
+        }
+        {
+            let mut loaded = lock(&self.loaded);
+            wanted.retain(|(w, _)| loaded.requested.insert(w.clone()));
+        }
+        let new = AtomicUsize::new(0);
+        parallel(&wanted, |(what, url)| {
+            let fetch = |kind: Kind| {
+                move || {
+                    let r = engine.net.get(url, kind)?;
+                    Ok(Fetched { body: r.body, fresh_for: r.fresh_for, meta: () })
+                }
+            };
+            let counters = &engine.store.counters;
+            if let Wanted::Sprite(file) = what {
+                let build = |body: Vec<u8>, ()| Ok(html::parse(&String::from_utf8_lossy(&body)));
+                let Ok(d) = self.site.sprites.get(url.as_str(), counters, fetch(Kind::Image), build) else { return };
+                let mut l = lock(&self.loaded);
+                Arc::make_mut(&mut l.sprites).insert(file.clone(), d);
+                l.version += 1;
+            } else if let Wanted::Font(source) = what {
+                let build = |body, ()| FontData::new(body).ok_or_else(|| "ismeretlen betűformátum".to_string());
+                let Ok(data) = self.site.fonts.get(url.as_str(), counters, fetch(Kind::Font), build) else { return };
+                let rules = self.sheets.iter().flat_map(|(s, _)| &s.fonts).filter(|f| f.sources[0] == *source);
+                let mut l = lock(&self.loaded);
+                l.fonts.extend(rules.map(|f| (f.clone(), data.clone())));
+                let fonts = l.fonts.iter().map(|(f, d)| WebFont {
+                    family: f.family.clone(),
+                    weight: f.weight,
+                    italic: f.italic,
+                    data: d.clone(),
+                });
+                l.font_set = Some(FontSet::new(fonts.collect()));
+                l.version += 1;
+            } else {
+                let build = |body, ()| ImageData::new(body).ok_or_else(|| "ismeretlen képformátum".to_string());
+                let Ok(i) = self.site.images.get(url.as_str(), counters, fetch(Kind::Image), build) else { return };
+                let mut l = lock(&self.loaded);
+                match what {
+                    Wanted::Image(n) => drop(Arc::make_mut(&mut l.images).insert(*n, i)),
+                    Wanted::Background(u) => drop(Arc::make_mut(&mut l.backgrounds).insert(u.clone(), i)),
+                    Wanted::Font(_) | Wanted::Sprite(_) => {}
+                }
+                l.version += 1;
+            }
+            new.fetch_add(1, Ordering::Relaxed);
+            progress();
         });
         new.into_inner() > 0
     }

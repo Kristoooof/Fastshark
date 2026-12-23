@@ -16,14 +16,25 @@ use crate::css::values::Lp;
 use crate::dom::{Document, NodeId};
 use crate::image::ImageData;
 use crate::style::{ComputedStyle, StyleTree};
-use crate::text::{Shaped, TextBackend};
+use crate::svg::Vectors;
+use crate::text::{FontSet, Shaped, TextBackend};
 use boxes::{BoxKind, BoxNode};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Loaded images by the node that shows them.
-pub type Images = HashMap<NodeId, Arc<ImageData>>;
+/// Everything a page has loaded besides its styles.
+#[derive(Clone, Default)]
+pub struct Resources<'a> {
+    /// Contents of `<img>` elements.
+    pub images: Arc<HashMap<NodeId, Arc<ImageData>>>,
+    /// Background images by the address in the style.
+    pub backgrounds: Arc<HashMap<Arc<str>, Arc<ImageData>>>,
+    pub fonts: Option<Arc<FontSet>>,
+    pub vectors: Option<&'a Vectors>,
+    /// Icon collections used by `<use href="file.svg#icon">`.
+    pub sprites: Arc<HashMap<Arc<str>, Arc<Document>>>,
+}
 
 #[derive(Debug)]
 pub struct Child {
@@ -94,6 +105,9 @@ pub struct Layout {
     pub height: f32,
     /// Background of the whole canvas.
     pub background: Color,
+    pub images: Arc<HashMap<Arc<str>, Arc<ImageData>>>,
+    /// Keeps the fonts of the shaped text loaded.
+    pub fonts: Option<Arc<FontSet>>,
 }
 
 impl Layout {
@@ -251,11 +265,11 @@ impl Edges {
 pub fn layout(
     doc: &Document,
     styles: &StyleTree,
-    images: &Images,
+    resources: &Resources,
     viewport: Viewport,
     text: &dyn TextBackend,
 ) -> Layout {
-    let builder = boxes::Builder { doc, styles, images };
+    let builder = boxes::Builder { doc, styles, resources };
     let root = builder.root();
     let ctx = Ctx { text, outs: RefCell::default(), intrinsic: RefCell::default() };
     let mut out = ctx.layout(&root, Space::new(viewport.width, Some(viewport.height)));
@@ -291,7 +305,16 @@ pub fn layout(
         children,
     );
     let (width, height) = (wrap.ink[2], wrap.ink[3]);
-    Layout { viewport, root: Arc::new(wrap), fixed, width, height, background }
+    Layout {
+        viewport,
+        root: Arc::new(wrap),
+        fixed,
+        width,
+        height,
+        background,
+        images: resources.backgrounds.clone(),
+        fonts: resources.fonts.clone(),
+    }
 }
 
 fn relative_offset(s: &ComputedStyle, w: f32, h: Option<f32>) -> (f32, f32) {

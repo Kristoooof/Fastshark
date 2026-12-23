@@ -103,6 +103,31 @@ fn extent(s: &ComputedStyle, m: &Metrics) -> (f32, f32) {
     (above, line - above)
 }
 
+/// Number of lines at a given width; a word that does not fit counts double.
+fn break_count(tokens: &[Token], width: f32, indent: f32) -> usize {
+    let (mut lines, mut start, mut last_break, mut x, mut i) = (1, 0, 0, indent, 0);
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if t.break_before && i > start {
+            last_break = i;
+        }
+        if x + t.width > width + 0.02 && !matches!(t.kind, Kind::Space { .. }) {
+            lines += 1;
+            if last_break > start {
+                (start, i, x) = (last_break, last_break, 0.0);
+                continue;
+            }
+        }
+        x += t.width;
+        i += 1;
+        if matches!(t.kind, Kind::Break) && i < tokens.len() {
+            lines += 1;
+            (start, last_break, x) = (i, i, 0.0);
+        }
+    }
+    lines
+}
+
 impl<'a> Ctx<'a> {
     fn tokenize(
         &self,
@@ -290,6 +315,20 @@ impl<'a> Ctx<'a> {
         let mut r = Inner::default();
         let mut lines = LineBuilder { ctx: self, b, width, height, open: Vec::new(), y: 0.0, out: &mut r };
         let indent = b.style.text_indent.resolve(width);
+        // Balanced text breaks as if the box were just wide enough for the same
+        // number of lines.
+        let mut limit = width;
+        if b.style.balance {
+            let lines = break_count(&tokens, width, indent);
+            if (2..=6).contains(&lines) {
+                let (mut lo, mut hi) = (0.0, width);
+                while hi - lo > 1.0 {
+                    let mid = (lo + hi) / 2.0;
+                    if break_count(&tokens, mid, indent) > lines { lo = mid } else { hi = mid }
+                }
+                limit = hi;
+            }
+        }
         let (mut start, mut last_break, mut x) = (0, 0, indent);
         let mut i = 0;
         while i < tokens.len() {
@@ -298,7 +337,7 @@ impl<'a> Ctx<'a> {
                 last_break = i;
             }
             let hangs = matches!(t.kind, Kind::Space { .. });
-            if x + t.width > width + 0.02 && !hangs && last_break > start {
+            if x + t.width > limit + 0.02 && !hangs && last_break > start {
                 lines.finish(&tokens[start..last_break], if start == 0 { indent } else { 0.0 }, false);
                 (start, i, x) = (last_break, last_break, 0.0);
                 continue;
@@ -562,7 +601,7 @@ impl<'a> LineBuilder<'_, 'a> {
     fn span_box(&self, s: &Span<'a>, end: f32, ends_here: bool, placed: &mut [Option<(Child, Place)>]) {
         let e = Edges::new(s.style, self.width);
         let paints = s.style.background_color().alpha() > 0
-            || s.style.background_image.is_some()
+            || s.style.layers.as_ref().is_some_and(|l| l.has_image())
             || e.border.iter().any(|b| *b > 0.0);
         if !paints || end <= s.x {
             return;

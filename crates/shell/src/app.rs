@@ -233,7 +233,7 @@ impl App {
             // Lay it out here already, so the window never waits for it.
             let view = Some(page.view(&engine, viewport));
             let _ = proxy.send_event(Event::Loaded { tab: id, load, page: page.clone(), view });
-            load_images(&engine, &page, viewport, &proxy);
+            load_resources(&engine, &page, viewport, &proxy);
         };
         let spawned = std::thread::Builder::new().name("load".into()).stack_size(STACK_SIZE).spawn(work);
         if spawned.is_err() {
@@ -375,8 +375,9 @@ impl App {
         match &tab.view {
             Some(v) => {
                 let hover = self.link.as_ref().map(|(n, _)| *n);
-                let p = Painter { fonts: &self.engine.fonts, images: &self.engine.images, scale, hover };
-                p.page(&mut canvas, &v.layout, tab.scroll, area);
+                let p =
+                    Painter { fonts: &self.engine.fonts, images: &self.engine.images, layout: &v.layout, scale, hover };
+                p.page(&mut canvas, tab.scroll, area);
             }
             None => canvas.fill(area, fastshark_engine::css::color::Color::WHITE),
         }
@@ -583,9 +584,9 @@ fn url_has_fragment(u: &Url) -> bool {
 }
 
 /// Loads the page's images, reporting at most ten times a second.
-fn load_images(engine: &Engine, page: &Page, viewport: Viewport, proxy: &EventLoopProxy<Event>) {
+fn load_resources(engine: &Engine, page: &Page, viewport: Viewport, proxy: &EventLoopProxy<Event>) {
     let state = Mutex::new((Instant::now(), proxy.clone()));
-    let new = page.load_images(engine, viewport, || {
+    let new = page.load_resources(engine, viewport, || {
         if let Ok(mut s) = state.lock()
             && s.0.elapsed() > Duration::from_millis(100)
         {
@@ -643,7 +644,7 @@ impl ApplicationHandler<Event> for App {
             self.images_due = None;
             if let Some(page) = self.tab().page.clone() {
                 let (engine, proxy, viewport) = (self.engine.clone(), self.proxy.clone(), self.viewport());
-                std::thread::spawn(move || load_images(&engine, &page, viewport, &proxy));
+                std::thread::spawn(move || load_resources(&engine, &page, viewport, &proxy));
             }
         }
         let next = [self.hibernate(), self.images_due, self.exit_at].into_iter().flatten().min();

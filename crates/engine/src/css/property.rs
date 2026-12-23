@@ -1,6 +1,7 @@
 //! Property declarations: parsing, shorthand expansion and application to a
 //! [`ComputedStyle`].
 
+use super::background;
 use super::color::{self, Color};
 use super::syntax::{Cv, parse_values, split_commas, trim, words};
 use super::values::{Calc, Lp, UnitContext, length, number};
@@ -59,6 +60,7 @@ keywords!(Align {
     SpaceAround = "space-around",
     SpaceEvenly = "space-evenly",
 });
+keywords!(ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down" });
 keywords!(ListStyle { None = "none", Disc = "disc", Circle = "circle", Square = "square", Decimal = "decimal" | "decimal-leading-zero", LowerAlpha = "lower-alpha" | "lower-latin", UpperAlpha = "upper-alpha" | "upper-latin", LowerRoman = "lower-roman", UpperRoman = "upper-roman" });
 
 impl Display {
@@ -126,14 +128,66 @@ pub enum LineHeight {
     Px(f32),
 }
 
+/// A piece of generated text.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Gradient {
-    /// CSS angle in degrees; 180 points down.
-    pub angle: f32,
-    /// Corner keywords depend on the box, `(x, y)` in -1..=1.
-    pub corner: Option<(f32, f32)>,
-    /// `None` colour means `currentcolor`, `None` position is spread evenly.
-    pub stops: Vec<(Option<Color>, Option<f32>)>,
+pub enum ContentPart {
+    Text(Box<str>),
+    Attr(Box<str>),
+    Counter(Box<str>, ListStyle),
+}
+
+impl ListStyle {
+    /// Number `n` in this style, without punctuation. Empty for bullets.
+    pub fn format(self, n: i32) -> String {
+        let alpha = |base: u8| {
+            let mut n = n.max(1) as u32;
+            let mut s = Vec::new();
+            while n > 0 {
+                n -= 1;
+                s.push(base + (n % 26) as u8);
+                n /= 26;
+            }
+            s.iter().rev().map(|b| *b as char).collect::<String>()
+        };
+        match self {
+            ListStyle::None | ListStyle::Disc | ListStyle::Circle | ListStyle::Square => String::new(),
+            ListStyle::Decimal => n.to_string(),
+            ListStyle::LowerAlpha => alpha(b'a'),
+            ListStyle::UpperAlpha => alpha(b'A'),
+            ListStyle::LowerRoman => roman(n).to_lowercase(),
+            ListStyle::UpperRoman => roman(n),
+        }
+    }
+}
+
+fn roman(n: i32) -> String {
+    if !(1..4000).contains(&n) {
+        return n.to_string();
+    }
+    const T: [(i32, &str); 13] = [
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    let mut n = n;
+    let mut s = String::new();
+    for (v, r) in T {
+        while n >= v {
+            s.push_str(r);
+            n -= v;
+        }
+    }
+    s
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,7 +228,14 @@ pub enum Property {
     BorderSpacing(Calc),
     Color(Option<Color>),
     Background(Option<Color>),
-    BackgroundImage(Option<Arc<Gradient>>),
+    Layers {
+        mask: bool,
+        part: background::Part,
+    },
+    ObjectFit(ObjectFit),
+    ObjectPosition(Calc, Calc),
+    /// One of [`crate::svg::PROPERTIES`].
+    Svg(&'static str, Arc<str>),
     FontFamily(Arc<str>),
     FontSize(Calc),
     FontSizeKeyword(f32),
@@ -203,7 +264,12 @@ pub enum Property {
     AlignContent(Align),
     RowGap(Calc),
     ColumnGap(Calc),
-    Content(Option<Arc<str>>),
+    Content(Option<Arc<[ContentPart]>>),
+    Counters {
+        increment: bool,
+        list: Arc<[(Box<str>, i32)]>,
+    },
+    Balance(bool),
     Wide(&'static str, Wide),
     /// Custom property `--name: value`.
     Custom(Box<str>, Arc<str>),
@@ -250,7 +316,7 @@ const GROUPS: &[(&str, &[&str])] = &[
            "min-height", "max-width", "max-height", "aspect-ratio", "border-radius", "border-collapse",
            "border-spacing", "color", "letter-spacing", "text-align", "text-indent", "text-transform", "white-space",
            "vertical-align", "overflow-wrap", "order", "justify-content", "align-items", "align-self",
-           "align-content", "content"]),
+           "align-content", "content", "mask-image", "object-fit"]),
 ];
 
 fn wide(name: &str, w: Wide, out: &mut Vec<Property>) {
@@ -268,6 +334,10 @@ fn wide(name: &str, w: Wide, out: &mut Vec<Property>) {
     }
 }
 
+pub fn mixes_current_color(value: &str) -> bool {
+    value.contains("color-mix(") && value.to_ascii_lowercase().contains("currentcolor")
+}
+
 /// Parses one declaration into longhands. Empty means unknown or invalid.
 pub fn parse_declaration(name: &str, value: &str) -> Vec<Property> {
     let mut out = Vec::new();
@@ -275,8 +345,13 @@ pub fn parse_declaration(name: &str, value: &str) -> Vec<Property> {
         out.push(Property::Custom(name.into(), value.trim().into()));
         return out;
     }
-    if value.contains("var(") {
+    // Mixing with `currentcolor` has to wait until that colour is known.
+    if value.contains("var(") || mixes_current_color(value) {
         out.push(Property::Unresolved(name.into(), value.into()));
+        return out;
+    }
+    if let Some(name) = crate::svg::PROPERTIES.iter().find(|p| **p == name) {
+        out.extend(crate::svg::value(name, value).map(|v| Property::Svg(name, v)));
         return out;
     }
     let v = parse_values(value);
@@ -360,74 +435,6 @@ fn border(w: &[&Cv], sides: std::ops::Range<usize>, out: &mut Vec<Property>) -> 
         out.push(Property::BorderStyle(i, style));
         out.push(Property::BorderColor(i, color));
     }
-    Some(())
-}
-
-fn gradient(args: &[Cv]) -> Option<Gradient> {
-    let mut parts = split_commas(args).peekable();
-    let first = words(parts.peek()?);
-    let mut g = Gradient { angle: 180.0, corner: None, stops: Vec::new() };
-    let mut has_direction = true;
-    match first.first()? {
-        Cv::Dim(a, u) => {
-            g.angle = match u.as_str() {
-                "deg" => *a,
-                "turn" => a * 360.0,
-                "rad" => a.to_degrees(),
-                _ => return None,
-            }
-        }
-        Cv::Ident(k) if k == "to" => {
-            let has = |k: &str| first.iter().any(|c| c.is(k));
-            let x = f32::from(has("right")) - f32::from(has("left"));
-            let y = f32::from(has("bottom")) - f32::from(has("top"));
-            match (x, y) {
-                (0.0, y) => g.angle = if y < 0.0 { 0.0 } else { 180.0 },
-                (x, 0.0) => g.angle = if x < 0.0 { 270.0 } else { 90.0 },
-                c => g.corner = Some(c),
-            }
-        }
-        Cv::Ident(k) if k == "in" => {}
-        _ => has_direction = false,
-    }
-    if has_direction {
-        parts.next();
-    }
-    for p in parts {
-        let w = words(p);
-        let c = w.iter().find_map(|c| color::parse(c));
-        let Some(c) = c else { continue }; // colour hints are ignored
-        let mut any = false;
-        for pos in &w {
-            if let Cv::Percent(p) = pos {
-                g.stops.push((c, Some(p / 100.0)));
-                any = true;
-            }
-        }
-        if !any {
-            g.stops.push((c, None));
-        }
-    }
-    (g.stops.len() >= 2).then_some(g)
-}
-
-fn background(v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
-    let mut bg = Some(Color::TRANSPARENT);
-    let mut image = None;
-    for layer in split_commas(v) {
-        for c in words(layer) {
-            if let Some(c) = color::parse(c) {
-                bg = c;
-            } else if let Cv::Func(n, args) = c
-                && n == "linear-gradient"
-                && image.is_none()
-            {
-                image = gradient(args).map(Arc::new);
-            }
-        }
-    }
-    out.push(Property::Background(bg));
-    out.push(Property::BackgroundImage(image));
     Some(())
 }
 
@@ -691,18 +698,21 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         "border-spacing" => Property::BorderSpacing(length(first)?),
         "color" => Property::Color(color::parse(one?)?),
         "background-color" => Property::Background(color::parse(one?)?),
-        "background" => return background(v, out),
-        "background-image" => {
-            let mut g = None;
-            for c in &w {
-                if let Cv::Func(n, args) = c
-                    && n == "linear-gradient"
-                    && g.is_none()
-                {
-                    g = gradient(args).map(Arc::new);
-                }
-            }
-            Property::BackgroundImage(g)
+        "background" => return background::shorthand(v, false, out),
+        "mask" | "-webkit-mask" => return background::shorthand(v, true, out),
+        n if n.starts_with("background-") => {
+            Property::Layers { mask: false, part: background::longhand(&n["background-".len()..], v)? }
+        }
+        n if n.starts_with("mask-") => {
+            Property::Layers { mask: true, part: background::longhand(&n["mask-".len()..], v)? }
+        }
+        n if n.starts_with("-webkit-mask-") => {
+            Property::Layers { mask: true, part: background::longhand(&n["-webkit-mask-".len()..], v)? }
+        }
+        "object-fit" => Property::ObjectFit(ObjectFit::parse(k?)?),
+        "object-position" => {
+            let (x, y) = background::position(&w)?;
+            Property::ObjectPosition(x, y)
         }
         "font" => return font(v, out),
         "font-family" => family(v)?,
@@ -718,10 +728,11 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         }
         "text-transform" => Property::TextTransform(TextTransform::parse(k?)?),
         "white-space" => Property::WhiteSpace(WhiteSpace::parse(k?)?),
-        "text-wrap" | "text-wrap-mode" => Property::WhiteSpace(match k? {
-            "nowrap" => WhiteSpace::NoWrap,
-            _ => return None,
-        }),
+        "text-wrap" | "text-wrap-mode" | "text-wrap-style" => match k? {
+            "nowrap" => Property::WhiteSpace(WhiteSpace::NoWrap),
+            "balance" => Property::Balance(true),
+            _ => Property::Balance(false),
+        },
         "vertical-align" => match k {
             Some("baseline") => Property::VerticalAlign(VerticalAlign::Baseline),
             Some("sub") => Property::VerticalAlign(VerticalAlign::Sub),
@@ -787,17 +798,35 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         "content" => Property::Content(match k {
             Some("none" | "normal") => None,
             _ => {
-                let mut s = String::new();
+                let mut parts = Vec::new();
                 for c in &w {
-                    match c {
-                        Cv::Str(t) => s.push_str(t),
+                    parts.push(match c {
+                        Cv::Str(t) => ContentPart::Text(t.as_str().into()),
                         Cv::Slash => break, // alternative text
-                        _ => {}
-                    }
+                        Cv::Func(n, a) if n == "attr" => ContentPart::Attr(words(a).first()?.ident()?.into()),
+                        Cv::Func(n, a) if n == "counter" || n == "counters" => {
+                            let a = words(a);
+                            let style = a.last().and_then(|c| ListStyle::parse(c.ident()?));
+                            ContentPart::Counter(a.first()?.ident()?.into(), style.unwrap_or(ListStyle::Decimal))
+                        }
+                        _ => continue,
+                    });
                 }
-                Some(s.into())
+                Some(parts.into())
             }
         }),
+        "counter-reset" | "counter-increment" | "counter-set" => {
+            let mut list: Vec<(Box<str>, i32)> = Vec::new();
+            for c in &w {
+                match (c, list.last_mut()) {
+                    (Cv::Ident(n), _) if n == "none" => {}
+                    (Cv::Ident(n), _) => list.push((n.as_str().into(), i32::from(name == "counter-increment"))),
+                    (Cv::Number(v), Some(last)) => last.1 = *v as i32,
+                    _ => return None,
+                }
+            }
+            Property::Counters { increment: name == "counter-increment", list: list.into() }
+        }
         _ => return None,
     };
     out.push(p);
@@ -852,7 +881,22 @@ impl Property {
             Property::BorderSpacing(v) => s.border_spacing = px(v),
             Property::Color(v) => s.color = v.unwrap_or(parent.color),
             Property::Background(v) => s.background = *v,
-            Property::BackgroundImage(v) => s.background_image = v.clone(),
+            Property::Layers { mask, part } => {
+                let target = if *mask { &mut s.mask } else { &mut s.layers };
+                let mut layers = target.as_deref().cloned().unwrap_or_default();
+                layers.apply(part, u);
+                *target = Some(Arc::new(layers));
+            }
+            Property::ObjectFit(v) => s.object_fit = *v,
+            Property::ObjectPosition(x, y) => s.object_position = (len(x), len(y)),
+            Property::Svg(name, v) => {
+                for list in [&mut s.svg, &mut s.svg_own] {
+                    let mut props = list.as_deref().cloned().unwrap_or_default();
+                    props.retain(|(n, _)| n != name);
+                    props.push((name, v.clone()));
+                    *list = Some(Arc::new(props));
+                }
+            }
             Property::FontFamily(v) => s.font_family = v.clone(),
             Property::FontSize(v) => {
                 let u = UnitContext { em: parent.font_size, ..*u };
@@ -887,7 +931,7 @@ impl Property {
                     LineHeightValue::Len(c) => LineHeight::Px(c.compute(u).resolve(s.font_size)),
                 }
             }
-            Property::LetterSpacing(v) => s.letter_spacing = px(v),
+            Property::LetterSpacing(v) => s.letter_spacing = v.compute(u).resolve(s.font_size),
             Property::TextAlign(v) => s.text_align = *v,
             Property::TextIndent(v) => s.text_indent = len(v),
             Property::Underline(under, through) => {
@@ -914,6 +958,9 @@ impl Property {
             Property::RowGap(v) => s.row_gap = len(v),
             Property::ColumnGap(v) => s.column_gap = len(v),
             Property::Content(v) => s.content = v.clone(),
+            Property::Counters { increment: false, list } => s.counter_reset = Some(list.clone()),
+            Property::Counters { increment: true, list } => s.counter_increment = Some(list.clone()),
+            Property::Balance(v) => s.balance = *v,
             Property::Wide(name, w) => s.copy_from(name, *w, parent),
             Property::Custom(..) | Property::Unresolved(..) => {}
         }

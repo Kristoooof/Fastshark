@@ -3,13 +3,15 @@
 //! Only the visible part of a page is ever turned into pixels, and it goes
 //! straight into the window's buffer: no layers, no tiles, no GPU process.
 
+use crate::css::background::{self, Extent, Gradient, Layers, Shape};
 use crate::css::color::Color;
-use crate::css::property::{BorderStyle, Gradient, Position};
+use crate::css::property::{BorderStyle, ObjectFit, Position};
+use crate::css::values::Lp;
 use crate::dom::NodeId;
 use crate::image::{Bitmap, ImageCache};
 use crate::layout::{Child, Fragment, FragmentKind, Layout};
 use crate::style::ComputedStyle;
-use crate::text::{FontContext, Shaped, TextBackend};
+use crate::text::{FontContext, PageFonts, Shaped, TextBackend};
 use std::sync::Arc;
 
 /// Pixel rectangle: left, top, right, bottom.
@@ -248,6 +250,7 @@ fn coverage(r: Rect, radii: &[f32; 4], x: i32, y: i32) -> f32 {
 pub struct Painter<'a> {
     pub fonts: &'a FontContext,
     pub images: &'a Arc<ImageCache>,
+    pub layout: &'a Layout,
     /// Device pixels per CSS pixel.
     pub scale: f32,
     /// Link under the mouse, highlighted by underlining.
@@ -267,7 +270,8 @@ struct Raised<'f> {
 impl Painter<'_> {
     /// Paints the part of the page that starts `scroll` CSS pixels from the top
     /// into `area` of the canvas.
-    pub fn page(&self, canvas: &mut Canvas, layout: &Layout, scroll: f32, area: Rect) {
+    pub fn page(&self, canvas: &mut Canvas, scroll: f32, area: Rect) {
+        let layout = self.layout;
         let old = canvas.push_clip(area);
         let white = Color::WHITE;
         canvas.fill(area, white);
@@ -410,10 +414,13 @@ impl Painter<'_> {
                 if r.intersect(canvas.clip).is_empty() {
                     return;
                 }
-                if let Some(b) = self.images.get(data, (r.x1 - r.x0) as u32, (r.y1 - r.y0) as u32) {
+                let t = fit_object(&f.style, (data.width as f32, data.height as f32), r, self.scale);
+                if let Some(b) = self.images.get(data, (t.x1 - t.x0).max(0) as u32, (t.y1 - t.y0).max(0) as u32) {
                     let radii = self.radii(f);
                     let frame = radii.iter().any(|r| *r > 0.0).then_some((r, radii));
-                    canvas.bitmap(&b, r.x0, r.y0, frame, opacity);
+                    let old = canvas.push_clip(r);
+                    canvas.bitmap(&b, t.x0, t.y0, frame, opacity);
+                    canvas.clip = old;
                 }
             }
             FragmentKind::Text { words, baseline } => {
@@ -426,7 +433,7 @@ impl Painter<'_> {
                 let hovered = self.hover.is_some_and(|h| h == f.node);
                 let underline = s.underline_color.or(hovered.then_some(s.color));
                 if underline.is_some() || s.strike_color.is_some() {
-                    let m = self.fonts.metrics(s);
+                    let m = PageFonts { context: self.fonts, set: self.layout.fonts.as_ref() }.metrics(s);
                     let thick = (m.underline_size * self.scale).round().max(1.0) as i32;
                     let mut line = |offset: f32, c: Color| {
                         let ly = (base + offset * self.scale).round() as i32;
@@ -461,12 +468,16 @@ impl Painter<'_> {
         let radii = self.radii(f);
         let round = radii.iter().any(|v| *v > 0.5);
         let bg = s.background_color().with_opacity(opacity);
-        if bg.alpha() > 0 {
-            if round { canvas.fill_rounded(r, radii, None, |_, _| bg) } else { canvas.fill(r, bg) }
-        }
-        if let Some(g) = &s.background_image {
-            let ramp = Ramp::new(g, r, s.color, opacity);
-            canvas.fill_rounded(r, radii, None, |x, y| ramp.at(x, y));
+        if let Some(mask) = s.mask.as_ref().filter(|m| m.has_image()) {
+            // Icons drawn as a coloured box behind a stencil.
+            self.stencil(canvas, mask, r, bg);
+        } else {
+            if bg.alpha() > 0 {
+                if round { canvas.fill_rounded(r, radii, None, |_, _| bg) } else { canvas.fill(r, bg) }
+            }
+            if let Some(l) = &s.layers {
+                self.layers(canvas, l, r, s, radii, opacity);
+            }
         }
 
         let widths = s.borders().map(|w| if w > 0.0 { (w * self.scale).round().max(1.0) as i32 } else { 0 });
@@ -550,32 +561,206 @@ fn side(r: Rect, w: [i32; 4], x: i32, y: i32) -> usize {
     (0..4).min_by(|a, b| d[*a].total_cmp(&d[*b])).unwrap_or(0)
 }
 
+/// Where `object-fit` puts an image inside its box.
+fn fit_object(s: &ComputedStyle, natural: (f32, f32), r: Rect, scale: f32) -> Rect {
+    let (w, h) = ((r.x1 - r.x0) as f32, (r.y1 - r.y0) as f32);
+    let (nw, nh) = natural;
+    let (contain, cover) = ((w / nw).min(h / nh), (w / nw).max(h / nh));
+    let k = match s.object_fit {
+        ObjectFit::Fill => return r,
+        ObjectFit::Contain => contain,
+        ObjectFit::Cover => cover,
+        ObjectFit::None => scale,
+        ObjectFit::ScaleDown => contain.min(scale),
+    };
+    let (iw, ih) = ((nw * k).round(), (nh * k).round());
+    let at = |p: &Lp, room: f32| (p.resolve(room / scale) * scale).round() as i32;
+    let (x, y) = (r.x0 + at(&s.object_position.0, w - iw), r.y0 + at(&s.object_position.1, h - ih));
+    Rect::new(x, y, iw as i32, ih as i32)
+}
+
+impl Painter<'_> {
+    /// Size and offset of one tile of a layer, in device pixels.
+    fn tile(&self, l: &Layers, i: usize, r: Rect, natural: Option<(f32, f32)>) -> (f32, f32, f32, f32) {
+        let k = self.scale;
+        let (w, h) = ((r.x1 - r.x0) as f32, (r.y1 - r.y0) as f32);
+        // Gradients have no size of their own and fill the box.
+        let (nw, nh) = natural.map_or((w, h), |(a, b)| (a * k, b * k));
+        let (tw, th) = match l.size(i) {
+            background::Size::Cover if natural.is_some() => {
+                let f = (w / nw).max(h / nh);
+                (nw * f, nh * f)
+            }
+            background::Size::Contain if natural.is_some() => {
+                let f = (w / nw).min(h / nh);
+                (nw * f, nh * f)
+            }
+            background::Size::Length(a, b) => {
+                let a = a.map(|a| a.resolve(w / k) * k);
+                let b = b.map(|b| b.resolve(h / k) * k);
+                match (a, b) {
+                    (Some(a), Some(b)) => (a, b),
+                    (Some(a), None) => (a, if natural.is_some() { a * nh / nw } else { h }),
+                    (None, Some(b)) => (if natural.is_some() { b * nw / nh } else { w }, b),
+                    (None, None) => (nw, nh),
+                }
+            }
+            _ => (w, h),
+        };
+        let (px, py) = l.position(i);
+        (tw, th, px.resolve((w - tw) / k) * k, py.resolve((h - th) / k) * k)
+    }
+
+    /// Calls `f` with the top left corner of every visible tile.
+    fn tiles(r: Rect, clip: Rect, t: (f32, f32, f32, f32), repeat: (bool, bool), mut f: impl FnMut(i32, i32)) {
+        let (tw, th, ox, oy) = t;
+        let range = |repeat: bool, start: i32, offset: f32, size: f32, lo: i32, hi: i32| {
+            let first = start as f32 + offset;
+            // Tiny tiles would mean millions of draws.
+            if !repeat || size < 1.0 {
+                return (first, 1);
+            }
+            let skip = ((lo as f32 - first) / size).floor();
+            let count = ((hi as f32 - first) / size).ceil() - skip;
+            (first + skip * size, count.clamp(0.0, 4096.0) as i32)
+        };
+        let area = r.intersect(clip);
+        let (x0, nx) = range(repeat.0, r.x0, ox, tw, area.x0, area.x1);
+        let (y0, ny) = range(repeat.1, r.y0, oy, th, area.y0, area.y1);
+        for y in 0..ny {
+            for x in 0..nx {
+                f((x0 + x as f32 * tw).round() as i32, (y0 + y as f32 * th).round() as i32);
+            }
+        }
+    }
+
+    fn layers(&self, canvas: &mut Canvas, l: &Layers, r: Rect, s: &ComputedStyle, radii: [f32; 4], opacity: f32) {
+        let round = radii.iter().any(|v| *v > 0.5);
+        for (i, image) in l.images.iter().enumerate().rev() {
+            match image {
+                background::Image::None => {}
+                background::Image::Gradient(g) => {
+                    let t = self.tile(l, i, r, None);
+                    let old = canvas.push_clip(r);
+                    let clip = canvas.clip;
+                    Self::tiles(r, clip, t, l.repeat(i), |x, y| {
+                        let area = Rect::new(x, y, t.0.round() as i32, t.1.round() as i32);
+                        let ramp = Ramp::new(g, area, s.color, opacity, self.scale);
+                        let whole = area == r;
+                        canvas.fill_rounded(area, if whole { radii } else { [0.0; 4] }, None, |x, y| ramp.at(x, y));
+                    });
+                    canvas.clip = old;
+                }
+                background::Image::Url(u) => {
+                    let Some(data) = self.layout.images.get(u) else { continue };
+                    let t = self.tile(l, i, r, Some((data.width as f32, data.height as f32)));
+                    let size = (t.0.round().max(0.0) as u32, t.1.round().max(0.0) as u32);
+                    let Some(b) = self.images.get(data, size.0, size.1) else { continue };
+                    let frame = round.then_some((r, radii));
+                    let old = canvas.push_clip(r);
+                    let clip = canvas.clip;
+                    Self::tiles(r, clip, t, l.repeat(i), |x, y| canvas.bitmap(&b, x, y, frame, opacity));
+                    canvas.clip = old;
+                }
+            }
+        }
+    }
+
+    /// Fills the opaque parts of the mask image with one colour.
+    fn stencil(&self, canvas: &mut Canvas, l: &Layers, r: Rect, color: Color) {
+        let Some((i, u)) = l.images.iter().enumerate().find_map(|(i, m)| match m {
+            background::Image::Url(u) => Some((i, u)),
+            _ => None,
+        }) else {
+            return canvas.fill(r, color);
+        };
+        // Until the stencil is there, a solid box would only be noise.
+        let Some(data) = self.layout.images.get(u) else { return };
+        let t = self.tile(l, i, r, Some((data.width as f32, data.height as f32)));
+        let size = (t.0.round().max(0.0) as u32, t.1.round().max(0.0) as u32);
+        let Some(b) = self.images.get(data, size.0, size.1) else { return };
+        let clip = canvas.clip.intersect(r);
+        let mut tiles = Vec::new();
+        Self::tiles(r, clip, t, l.repeat(i), |x, y| tiles.push(Rect::new(x, y, size.0 as i32, size.1 as i32)));
+        for tile in tiles {
+            let area = tile.intersect(clip);
+            for y in area.y0..area.y1 {
+                for x in area.x0..area.x1 {
+                    let a = b.pixels[((y - tile.y0) as u32 * b.width + (x - tile.x0) as u32) as usize] >> 24;
+                    if a > 0 {
+                        let p = &mut canvas.pixels[(y * canvas.width + x) as usize];
+                        *p = blend(*p, color.0 & 0x00FF_FFFF, a * color.alpha() / 255);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A gradient prepared for one box.
 struct Ramp {
-    dir: (f32, f32),
-    start: f32,
-    length: f32,
+    kind: RampKind,
+    repeating: bool,
     stops: Vec<(f32, Color)>,
 }
 
+enum RampKind {
+    Linear { dir: (f32, f32), start: f32, length: f32 },
+    Radial { center: (f32, f32), radius: (f32, f32) },
+    Conic { center: (f32, f32), from: f32 },
+}
+
 impl Ramp {
-    fn new(g: &Gradient, r: Rect, current: Color, opacity: f32) -> Ramp {
+    fn new(g: &Gradient, r: Rect, current: Color, opacity: f32, scale: f32) -> Ramp {
         let (w, h) = ((r.x1 - r.x0) as f32, (r.y1 - r.y0) as f32);
-        let (dx, dy) = match g.corner {
-            // Perpendicular to the other diagonal, as the specification asks.
-            Some((x, y)) => {
-                let len = (w * w + h * h).sqrt().max(1.0);
-                (x * h / len, y * w / len)
+        let place = |c: &(Lp, Lp)| {
+            let at = |l: &Lp, size: f32| l.resolve(size / scale) * scale;
+            (at(&c.0, w), at(&c.1, h))
+        };
+        let (kind, length) = match &g.shape {
+            Shape::Angle(_) | Shape::Corner(..) => {
+                let (dx, dy) = match g.shape {
+                    // Perpendicular to the other diagonal, as the specification asks.
+                    Shape::Corner(x, y) => {
+                        let len = (w * w + h * h).sqrt().max(1.0);
+                        (x * h / len, y * w / len)
+                    }
+                    Shape::Angle(a) => (a.to_radians().sin(), -a.to_radians().cos()),
+                    _ => (0.0, 1.0),
+                };
+                let length = ((w * dx).abs() + (h * dy).abs()).max(1.0);
+                let (cx, cy) = (r.x0 as f32 + w / 2.0, r.y0 as f32 + h / 2.0);
+                (RampKind::Linear { dir: (dx, dy), start: cx * dx + cy * dy - length / 2.0, length }, length)
             }
-            None => {
-                let a = g.angle.to_radians();
-                (a.sin(), -a.cos())
+            Shape::Radial { circle, extent, center } => {
+                let (cx, cy) = place(center);
+                let (near_x, far_x) = (cx.abs().min((w - cx).abs()), cx.abs().max((w - cx).abs()));
+                let (near_y, far_y) = (cy.abs().min((h - cy).abs()), cy.abs().max((h - cy).abs()));
+                let diagonal = |a: f32, b: f32| (a * a + b * b).sqrt();
+                // An ellipse through a corner has the proportions of the sides.
+                let root = std::f32::consts::SQRT_2;
+                let (rx, ry) = match (extent, circle) {
+                    (Extent::Size(a, b), _) => place(&(a.clone(), b.clone())),
+                    (Extent::ClosestSide, true) => (near_x.min(near_y), near_x.min(near_y)),
+                    (Extent::FarthestSide, true) => (far_x.max(far_y), far_x.max(far_y)),
+                    (Extent::ClosestCorner, true) => (diagonal(near_x, near_y), diagonal(near_x, near_y)),
+                    (Extent::FarthestCorner, true) => (diagonal(far_x, far_y), diagonal(far_x, far_y)),
+                    (Extent::ClosestSide, false) => (near_x, near_y),
+                    (Extent::FarthestSide, false) => (far_x, far_y),
+                    (Extent::ClosestCorner, false) => (near_x * root, near_y * root),
+                    (Extent::FarthestCorner, false) => (far_x * root, far_y * root),
+                };
+                let center = (r.x0 as f32 + cx, r.y0 as f32 + cy);
+                (RampKind::Radial { center, radius: (rx.max(0.01), ry.max(0.01)) }, rx)
+            }
+            Shape::Conic { from, center } => {
+                let (cx, cy) = place(center);
+                (RampKind::Conic { center: (r.x0 as f32 + cx, r.y0 as f32 + cy), from: *from }, 1.0)
             }
         };
-        let length = ((w * dx).abs() + (h * dy).abs()).max(1.0);
-        let (cx, cy) = (r.x0 as f32 + w / 2.0, r.y0 as f32 + h / 2.0);
-        let start = cx * dx + cy * dy - length / 2.0;
-        let mut pos: Vec<Option<f32>> = g.stops.iter().map(|s| s.1).collect();
+        let css_length = (length / scale).max(0.01);
+        let mut pos: Vec<Option<f32>> =
+            g.stops.iter().map(|s| s.1.as_ref().map(|p| p.resolve(css_length) / css_length)).collect();
         let last = pos.len() - 1;
         pos[0].get_or_insert(0.0);
         pos[last].get_or_insert(1.0);
@@ -589,11 +774,26 @@ impl Ramp {
             let p = p.max(stops.last().map_or(f32::NEG_INFINITY, |s| s.0));
             stops.push((p, g.stops[i].0.unwrap_or(current).with_opacity(opacity)));
         }
-        Ramp { dir: (dx, dy), start, length, stops }
+        Ramp { kind, repeating: g.repeating, stops }
     }
 
     fn at(&self, x: i32, y: i32) -> Color {
-        let t = ((x as f32 + 0.5) * self.dir.0 + (y as f32 + 0.5) * self.dir.1 - self.start) / self.length;
+        let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+        let mut t = match &self.kind {
+            RampKind::Linear { dir, start, length } => (x * dir.0 + y * dir.1 - start) / length,
+            RampKind::Radial { center, radius } => {
+                let (dx, dy) = ((x - center.0) / radius.0, (y - center.1) / radius.1);
+                (dx * dx + dy * dy).sqrt()
+            }
+            RampKind::Conic { center, from } => {
+                let a = (x - center.0).atan2(center.1 - y).to_degrees() - from;
+                a.rem_euclid(360.0) / 360.0
+            }
+        };
+        let (first, last) = (self.stops[0].0, self.stops[self.stops.len() - 1].0);
+        if self.repeating && last > first {
+            t = first + (t - first).rem_euclid(last - first);
+        }
         let i = self.stops.partition_point(|s| s.0 <= t);
         if i == 0 {
             return self.stops[0].1;
@@ -628,9 +828,12 @@ mod tests {
 
     #[test]
     fn gradients_reach_both_ends() {
-        let g =
-            Gradient { angle: 90.0, corner: None, stops: vec![(Some(Color::BLACK), None), (Some(Color::WHITE), None)] };
-        let r = Ramp::new(&g, Rect::new(0, 0, 256, 1), Color::BLACK, 1.0);
+        let g = Gradient {
+            shape: Shape::Angle(90.0),
+            repeating: false,
+            stops: vec![(Some(Color::BLACK), None), (Some(Color::WHITE), None)],
+        };
+        let r = Ramp::new(&g, Rect::new(0, 0, 256, 1), Color::BLACK, 1.0, 1.0);
         assert_eq!(r.at(0, 0).0 & 0xFF, 0);
         assert_eq!(r.at(255, 0).0 & 0xFF, 255);
         assert_eq!(r.at(128, 0).0 & 0xFF, 128);
