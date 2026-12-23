@@ -24,7 +24,9 @@ jobs:
       matrix:
         include:
           - { name: windows, os: windows-latest }
-          - { name: macos, os: macos-latest }
+          # The Apple silicon runners were out of capacity for hours. This one builds
+          # the same universal program, but only its Intel half is run here.
+          - { name: macos, os: macos-15-intel }
           # The older system keeps the program usable on older distributions.
           - { name: linux, os: ubuntu-22.04 }
     runs-on: ${{ matrix.os }}
