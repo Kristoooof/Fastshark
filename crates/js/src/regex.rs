@@ -293,6 +293,34 @@ fn property_class(name: &str) -> Option<Class> {
                 (0x1F3FB, 0x1F3FF),
             ]);
         }
+        "ASCII_Hex_Digit" | "AHex" => return script(&[(48, 57), (65, 70), (97, 102)]),
+        "Hex_Digit" | "Hex" => {
+            return script(&[(48, 57), (65, 70), (97, 102), (0xFF10, 0xFF19), (0xFF21, 0xFF26), (0xFF41, 0xFF46)]);
+        }
+        "Dash_Punctuation" | "Pd" | "Dash" => {
+            return script(&[(45, 45), (0x58A, 0x58A), (0x2010, 0x2015), (0x301C, 0x301C), (0xFF0D, 0xFF0D)]);
+        }
+        "Connector_Punctuation" | "Pc" => {
+            return script(&[(95, 95), (0x203F, 0x2040), (0x2054, 0x2054), (0xFF3F, 0xFF3F)]);
+        }
+        "Open_Punctuation" | "Ps" => {
+            return script(&[(40, 40), (91, 91), (123, 123), (0x2045, 0x2045), (0x3008, 0x3008), (0x300C, 0x300C)]);
+        }
+        "Close_Punctuation" | "Pe" => {
+            return script(&[(41, 41), (93, 93), (125, 125), (0x2046, 0x2046), (0x3009, 0x3009), (0x300D, 0x300D)]);
+        }
+        "Titlecase_Letter" | "Lt" => {
+            return script(&[(0x1C5, 0x1C5), (0x1C8, 0x1C8), (0x1CB, 0x1CB), (0x1F2, 0x1F2), (0x1F88, 0x1F8F)]);
+        }
+        "Modifier_Letter" | "Lm" => {
+            return script(&[(0x2B0, 0x2C1), (0x2C6, 0x2D1), (0x3005, 0x3005), (0x309D, 0x309E)]);
+        }
+        "Letter_Number" | "Nl" => return script(&[(0x16EE, 0x16F0), (0x2160, 0x2188), (0x3007, 0x3007)]),
+        "Format" | "Cf" => {
+            return script(&[(0xAD, 0xAD), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x2064), (0xFEFF, 0xFEFF)]);
+        }
+        "Surrogate" | "Cs" => return script(&[(0xD800, 0xDFFF)]),
+        "Private_Use" | "Co" => return script(&[(0xE000, 0xF8FF), (0xF0000, 0x10_FFFD)]),
         "Any" => return script(&[(0, 0x10_FFFF)]),
         "ASCII" => return script(&[(0, 127)]),
         _ => {}
@@ -320,6 +348,13 @@ fn property_class(name: &str) -> Option<Class> {
                 && (c.is_ascii_digit()
                     || matches!(c as u32, 0x660..=0x669 | 0x6F0..=0x6F9 | 0x966..=0x96F | 0xFF10..=0xFF19))
         },
+        "No" | "Other_Number" => {
+            &|c| c.is_numeric() && !c.is_alphabetic() && !matches!(c as u32, 48..=57 | 0x660..=0x6F9)
+        }
+        "Po" | "Other_Punctuation" => &|c| punctuation(c) && !"-_()[]{}".contains(c),
+        "Math_Symbol" | "Sm" | "Math" => &|c| "+<=>|~¬±×÷".contains(c) || matches!(c as u32, 0x2200..=0x22FF),
+        "Modifier_Symbol" | "Sk" => &|c| "^`¨¯´¸".contains(c),
+        "Other_Symbol" | "So" => &|c| symbol(c) && !"$+<=>^`|~¢£¤¥¬±×÷¨¯´¸".contains(c),
         "M" | "Mark" | "Mn" | "Nonspacing_Mark" | "Combining_Mark" => &mark,
         "P" | "Punctuation" | "punct" => &punctuation,
         "S" | "Symbol" => &symbol,

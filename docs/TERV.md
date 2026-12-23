@@ -158,6 +158,6 @@ túl széles oldal vízszintesen nem görgethető. A nagyon hosszú, szkript né
 fájl nem tölthető fel; nincs HTTP-jelszóablak; a letöltés nem folytatható megszakadás után; külön elindított második
 ablak nem menti a sütiket.
 
-**Szkriptek:** nincs Shadow DOM, Canvas, WebSocket, munkaszál, IndexedDB és beágyazott oldal (`iframe`); az élő
+**Szkriptek:** a rajzvászon (Canvas) üres marad; nincs Shadow DOM, WebSocket, munkaszál, IndexedDB és beágyazott oldal (`iframe`); az élő
 listák (`childNodes`, `getElementsBy…`) pillanatfelvételek; a szkript nem látja, mit jelölt ki a felhasználó az oldalon;
 az `Intl` csak angolul és magyarul pontos; az előzményekhez mentett állapot az oldal újratöltésekor elvész.

@@ -776,6 +776,9 @@ impl<'a> Cascade<'a> {
             props.extend(r.declarations.iter().filter(|d| d.important).map(|d| &d.property));
         }
         props.extend(inline.iter().filter(|d| d.important).map(|d| &d.property));
+        for r in m.ua.iter().map(|m| &ua.rules[m.rule as usize]).filter(|r| r.has_important) {
+            props.extend(r.declarations.iter().filter(|d| d.important).map(|d| &d.property));
+        }
 
         // Values of non-inherited properties end at the element that set them.
         if !self.private.is_empty() && !Arc::ptr_eq(&s.vars, &self.defaults) {

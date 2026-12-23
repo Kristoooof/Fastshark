@@ -520,6 +520,7 @@ fn arrays() {
 #[test]
 fn strings() {
     check(&[
+        (r"'x1F-g'.match(/\p{AHex}+/gu).join()", "1F"),
         ("'Árvíztűrő'.toUpperCase() + 'ŐSZ'.toLowerCase() + 'ß'.toUpperCase()", "ÁRVÍZTŰRŐőszSS"),
         (
             "'abc'.charAt(1) + 'abc'.charCodeAt(1) + 'abc'[2] + 'abc'.at(-1) + '😀'.codePointAt(0) + '😀'.length",

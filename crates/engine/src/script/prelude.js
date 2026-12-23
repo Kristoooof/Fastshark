@@ -728,8 +728,24 @@ element('HTMLIFrameElement', 'iframe', 'src:u srcdoc name width height allow all
 element('HTMLCanvasElement', 'canvas', '', class extends HTMLElement {
   get width() { const v = parseInt(this.getAttribute('width')); return isNaN(v) ? 300 : v; } set width(v) { this.setAttribute('width', v); }
   get height() { const v = parseInt(this.getAttribute('height')); return isNaN(v) ? 150 : v; } set height(v) { this.setAttribute('height', v); }
-  getContext() { return null; } toDataURL() { return 'data:,'; } toBlob(f) { $.task(() => f(null)); }
+  getContext(kind) { return kind === '2d' ? cached(this, 'context', () => new Context2D(S, this)) : null; }
+  toDataURL() { return 'data:,'; } toBlob(f) { $.task(() => f(null)); }
 });
+// Nothing is drawn yet, but pages with a chart in some corner go on working.
+class Context2D {
+  constructor(k, canvas) {
+    if (k !== S) illegal();
+    Object.assign(this, { canvas, fillStyle: '#000000', strokeStyle: '#000000', globalAlpha: 1, globalCompositeOperation: 'source-over', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', miterLimit: 10, lineDashOffset: 0, font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic', direction: 'inherit', shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', shadowOffsetX: 0, shadowOffsetY: 0, imageSmoothingEnabled: true, filter: 'none' });
+  }
+  measureText(t) { const size = parseFloat((/([\d.]+)px/.exec(this.font) || [])[1]) || 10; return { width: String(t).length * size * 0.5, actualBoundingBoxAscent: size * 0.75, actualBoundingBoxDescent: size * 0.2, actualBoundingBoxLeft: 0, actualBoundingBoxRight: String(t).length * size * 0.5, fontBoundingBoxAscent: size * 0.9, fontBoundingBoxDescent: size * 0.2 }; }
+  createLinearGradient() { return { addColorStop() {} }; } createRadialGradient() { return { addColorStop() {} }; } createConicGradient() { return { addColorStop() {} }; } createPattern() { return { setTransform() {} }; }
+  createImageData(w, h) { return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }; } getImageData(x, y, w, h) { return this.createImageData(w, h); }
+  getLineDash() { return []; } isPointInPath() { return false; } isPointInStroke() { return false; } getContextAttributes() { return {}; }
+  getTransform() { return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }; }
+}
+for (const m of 'save restore scale rotate translate transform setTransform resetTransform clearRect fillRect strokeRect fillText strokeText beginPath closePath moveTo lineTo bezierCurveTo quadraticCurveTo arc arcTo ellipse rect roundRect fill stroke clip drawImage putImageData setLineDash reset drawFocusIfNeeded'.split(' ')) hidden(Context2D.prototype, m, function () {});
+define('CanvasRenderingContext2D', Context2D);
+define('Path2D', class Path2D { moveTo() {} lineTo() {} arc() {} arcTo() {} rect() {} roundRect() {} ellipse() {} bezierCurveTo() {} quadraticCurveTo() {} closePath() {} addPath() {} });
 const Media = element('HTMLMediaElement', '', 'src:u preload autoplay:b loop:b controls:b crossOrigin defaultMuted:b:muted', class extends HTMLElement {
   get muted() { return cached(this, 'muted', () => this.hasAttribute('muted')); } set muted(v) { this.muted; this[CACHE].muted = !!v; }
   get volume() { return cached(this, 'volume', () => 1); } set volume(v) { this.volume; this[CACHE].volume = +v; }
