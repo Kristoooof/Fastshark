@@ -48,7 +48,11 @@ fn compare(name: &str) {
         "<!doctype html><meta charset=utf-8><title>t</title><body><script src=scripts/check.js></script>\
          <script src=scripts/{name}.js></script><script>finish()</script>"
     );
-    let got = console(&html);
+    // Windows puts the drive in front of absolute addresses.
+    let url = Url::from_file_path(folder()).expect("path");
+    let drive = url.path().split('/').nth(1).filter(|d| d.ends_with(':')).map(|d| format!("/{d}/"));
+    let got = console(&html).into_iter().map(|l| drive.as_ref().map_or(l.clone(), |d| l.replace(d, "/")));
+    let got: Vec<String> = got.collect();
     let want = std::fs::read_to_string(folder().join(format!("scripts/{name}.txt"))).expect("expectation");
     let mut wrong = String::new();
     for w in want.lines() {

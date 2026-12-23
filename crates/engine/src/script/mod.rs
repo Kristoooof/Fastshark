@@ -645,7 +645,7 @@ impl World {
     /// Runs something that takes long, usually because of the network.
     fn background(&self, f: impl FnOnce(Sender<Msg>) + Send + 'static) {
         let tx = self.inbox.clone();
-        let _ = std::thread::Builder::new().name("page".into()).stack_size(4 << 20).spawn(move || f(tx));
+        let _ = std::thread::Builder::new().name("page".into()).stack_size(2 * STACK_SIZE).spawn(move || f(tx));
     }
 
     fn styles(&mut self) -> Arc<StyleTree> {

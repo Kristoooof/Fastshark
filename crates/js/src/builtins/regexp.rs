@@ -340,6 +340,8 @@ fn replace(vm: &mut Vm, c: Call) -> Res {
         if start < last {
             continue;
         }
+        vm.fits(out.len())?;
+        vm.breathe()?;
         out.extend(s.slice(last, start).units());
         last = end;
         let groups: Vec<Option<Str>> = (1..f.len() / 2).map(|i| group(&s, f, i)).collect();

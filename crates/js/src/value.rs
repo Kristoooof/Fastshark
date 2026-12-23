@@ -1,7 +1,7 @@
 //! Values, strings and property keys.
 
 use crate::bigint::BigInt;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -164,8 +164,40 @@ struct StrData {
     halves: RefCell<Option<(Str, Str)>>,
 }
 
+thread_local! {
+    static LONG_TEXTS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Bytes in long strings of this thread. They live outside of the collector's
+/// sight, but must count when a script wants all the memory there is.
+pub fn long_texts() -> usize {
+    LONG_TEXTS.get()
+}
+
+impl Flat {
+    fn long_bytes(&self) -> usize {
+        let n = match self {
+            Flat::Latin(b) => b.len(),
+            Flat::Wide(b) => b.len() * 2,
+        };
+        if n < 4096 { 0 } else { n }
+    }
+
+    fn counted(self) -> Flat {
+        let n = self.long_bytes();
+        if n > 0 {
+            let _ = LONG_TEXTS.try_with(|t| t.set(t.get() + n));
+        }
+        self
+    }
+}
+
 impl Drop for StrData {
     fn drop(&mut self) {
+        let n = self.flat.get().map_or(0, Flat::long_bytes);
+        if n > 0 {
+            let _ = LONG_TEXTS.try_with(|t| t.set(t.get().saturating_sub(n)));
+        }
         // One after the other: a string built in a loop is a very deep tree.
         let mut rest: Vec<Str> = Vec::new();
         rest.extend(self.halves.get_mut().take().into_iter().flat_map(|(a, b)| [a, b]));
@@ -185,7 +217,7 @@ impl Default for Str {
 
 impl Str {
     fn make(len: usize, flat: Flat) -> Str {
-        Str(Rc::new(StrData { len, flat: OnceCell::from(flat), halves: RefCell::new(None) }))
+        Str(Rc::new(StrData { len, flat: OnceCell::from(flat.counted()), halves: RefCell::new(None) }))
     }
 
     pub fn latin(b: Box<[u8]>) -> Str {
@@ -263,11 +295,11 @@ impl Str {
                         out.extend_from_slice(b);
                     }
                 }
-                return Flat::Latin(out.into());
+                return Flat::Latin(out.into()).counted();
             }
             let mut out = Vec::with_capacity(self.0.len);
             parts.iter().for_each(|p| out.extend(p.units()));
-            Flat::Wide(out.into())
+            Flat::Wide(out.into()).counted()
         })
     }
 

@@ -7,7 +7,7 @@ use crate::heap::{Flags, Heap, Marker, NO_SHAPE};
 use crate::object::*;
 use crate::props::Descriptor;
 use crate::realm::{NAMES, Proto, SYMBOLS, k};
-use crate::value::{Atoms, CellId, Key, MAX_STRING, Obj, Str, Value};
+use crate::value::{Atoms, CellId, Key, MAX_STRING, Obj, Str, Value, long_texts};
 use std::any::Any;
 use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, VecDeque};
@@ -461,17 +461,24 @@ impl Vm {
     pub fn enter<X>(&mut self, f: impl FnOnce(&mut Vm) -> X) -> X {
         let outermost = self.deadline.is_none();
         if outermost {
-            self.deadline = Some(Instant::now() + self.limits.time);
-            self.terminated = false;
-        }
-        let r = self.scoped(&[], f);
-        if outermost {
-            self.run_jobs();
-            self.deadline = None;
+            // What the last call returned is safe until now.
+            if self.native_depth == 0 {
+                self.temps.clear();
+            }
             if self.heap.is_due() && self.nested == 0 && self.native_depth == 0 && self.frames.is_empty() {
                 self.collect(&[]);
             }
+            self.deadline = Some(Instant::now() + self.limits.time);
+            self.terminated = false;
         }
+        if !outermost {
+            return self.scoped(&[], f);
+        }
+        self.native_depth += 1;
+        let r = f(self);
+        self.native_depth -= 1;
+        self.run_jobs();
+        self.deadline = None;
         r
     }
 
@@ -561,7 +568,10 @@ impl Vm {
         self.stack.extend_from_slice(args);
         let r = self.call_on_stack(args.len(), None);
         self.stack.truncate(len);
-        r.map(|v| self.keep(v))
+        match r {
+            Ok(v) => Ok(self.keep(v)),
+            Err(e) => Err(self.keep(e)),
+        }
     }
 
     pub fn call_method(&mut self, o: &Value, name: Key, args: &[Value]) -> Res {
@@ -610,6 +620,10 @@ impl Vm {
                     return Err(self.type_error("not a constructor"));
                 }
                 let run = n.f;
+                if let Err(e) = self.breathe() {
+                    self.stack.truncate(at);
+                    return Err(e);
+                }
                 if self.nested > self.limits.native {
                     self.stack.truncate(at);
                     return Err(self.too_deep());
@@ -940,11 +954,24 @@ impl Vm {
         self.breathe()
     }
 
+    /// Whether a list of `n` values is not too much.
+    pub fn has_room(&mut self, n: usize) -> Res<()> {
+        if self.heap.in_use() + n.saturating_mul(size_of::<Value>()) > self.limits.memory {
+            return Err(self.range_error("Invalid array length"));
+        }
+        Ok(())
+    }
+
+    /// Whether a text of this length is allowed.
+    pub fn fits(&mut self, length: usize) -> Res<()> {
+        if length > crate::value::MAX_STRING { Err(self.range_error("Invalid string length")) } else { Ok(()) }
+    }
+
     /// Built-in functions with long loops call this in each round, so they can
     /// be stopped like everything else.
     pub fn breathe(&mut self) -> Res<()> {
         self.ticks = self.ticks.wrapping_add(1);
-        if self.ticks & 0xFFF == 0 {
+        if self.ticks & 0xFFF == 0 || long_texts() > self.limits.memory {
             let over = self.deadline.is_some_and(|d| Instant::now() > d);
             let asked = self.interrupt.as_ref().is_some_and(|i| i.load(Ordering::Relaxed));
             self.terminated |= over || asked || self.heap.in_use() > self.limits.memory;

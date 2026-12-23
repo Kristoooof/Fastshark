@@ -5,7 +5,7 @@
 //! the engine can thus at worst confuse a page, never corrupt memory.
 
 use crate::object::Kind;
-use crate::value::{AtomKind, Atoms, CellId, Key, Obj, Str, Value};
+use crate::value::{AtomKind, Atoms, CellId, Key, Obj, Str, Value, long_texts};
 use std::cell::RefCell;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
@@ -203,9 +203,12 @@ pub struct Heap {
     limit: usize,
     /// What was alive after the last collection.
     live: usize,
+    /// Collect when long strings take more than this.
+    texts: usize,
 }
 
 const MIN_LIMIT: usize = 4 << 20;
+const TEXT_ROOM: usize = 64 << 20;
 
 impl Heap {
     pub fn new(atoms: Atoms) -> Heap {
@@ -223,6 +226,7 @@ impl Heap {
             debt: 0,
             limit: MIN_LIMIT,
             live: 0,
+            texts: TEXT_ROOM,
         }
     }
 
@@ -657,11 +661,11 @@ impl Heap {
 
     /// Roughly how many bytes a page uses.
     pub fn in_use(&self) -> usize {
-        self.live + self.debt
+        self.live + self.debt + long_texts()
     }
 
     pub fn is_due(&self) -> bool {
-        self.debt > self.limit
+        self.debt > self.limit || long_texts() > self.texts
     }
 
     /// Frees everything that cannot be reached from what `m` already holds.
@@ -813,5 +817,6 @@ impl Heap {
         self.debt = 0;
         self.limit = live.max(MIN_LIMIT);
         self.live = live;
+        self.texts = long_texts() * 2 + TEXT_ROOM;
     }
 }

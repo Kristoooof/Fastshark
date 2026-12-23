@@ -118,3 +118,62 @@ fn fragments() {
     let texts: Vec<_> = c.descendants(Document::ROOT).filter_map(|n| c.comment(n)).collect();
     assert_eq!(texts, [" one ", "", ""]);
 }
+
+/// Random pieces of markup, in every context: no crash, and links that agree.
+#[test]
+fn damaged_fragments() {
+    let pieces = [
+        "<table>",
+        "<tr>",
+        "<td>",
+        "</table>",
+        "<template>",
+        "</template>",
+        "<svg>",
+        "</svg>",
+        "<b>",
+        "</b>",
+        "<p>",
+        "</p>",
+        "<select>",
+        "<option>",
+        "<!--",
+        "-->",
+        "<!",
+        "<",
+        "</",
+        "text",
+        "<li>",
+        "<button>",
+        "</div>",
+        "<div a='",
+        "'>",
+        "<a href=x>",
+        "<script>",
+        "</script>",
+        "<noscript>",
+        "<caption>",
+        "<col>",
+        "</html>",
+        "<body>",
+        "<html>",
+        "<head>",
+        "&amp",
+        "\0",
+        "é",
+    ];
+    let mut seed = 3u32;
+    let mut random = |n: usize| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 16) as usize % n
+    };
+    for _ in 0..20_000 {
+        let src: String = (0..random(14)).map(|_| pieces[random(pieces.len())]).collect();
+        let context = ["div", "table", "tr", "tbody", "select", "svg", "template", "p"][random(8)];
+        let (doc, root) = super::parse_fragment(context, &src);
+        for n in doc.descendants(root) {
+            assert!(doc.parent(n).is_some_and(|p| doc.children(p).any(|c| c == n)), "{context}: {src}");
+        }
+        parse(&src);
+    }
+}

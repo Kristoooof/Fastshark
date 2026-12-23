@@ -431,6 +431,8 @@ fn replace(vm: &mut Vm, c: Call, all: bool) -> Res {
         } else {
             expand(&template, &s, i, i + what.len(), &[], &|_| None, &mut out);
         }
+        vm.fits(out.len())?;
+        vm.breathe()?;
         last = i + what.len();
         from = last.max(i + 1);
         if !all || from > s.len() {
@@ -521,6 +523,8 @@ fn split(vm: &mut Vm, c: Call) -> Res {
     let separator = vm.to_str(&separator)?;
     let mut out = Vec::new();
     if separator.is_empty() {
+        // Each character is a string of its own.
+        vm.has_room(s.len().min(limit).saturating_mul(6))?;
         out.extend((0..s.len().min(limit)).map(|i| Value::Str(s.slice(i, i + 1))));
     } else {
         let mut last = 0;
@@ -528,6 +532,8 @@ fn split(vm: &mut Vm, c: Call) -> Res {
             if out.len() >= limit {
                 break;
             }
+            vm.heap.debt += 64;
+            vm.breathe()?;
             out.push(Value::Str(s.slice(last, i)));
             last = i + separator.len();
         }
@@ -535,6 +541,5 @@ fn split(vm: &mut Vm, c: Call) -> Res {
             out.push(Value::Str(s.slice(last, s.len())));
         }
     }
-    vm.heap.debt += out.len() * 64;
     Ok(Value::Obj(vm.new_array(out)))
 }

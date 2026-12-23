@@ -14,7 +14,7 @@ fn print(vm: &mut Vm, c: fastshark_js::vm::Call) -> Result<Value, Value> {
 fn run() -> bool {
     let (mut only_parse, mut ok) = (false, true);
     let mut vm = Vm::new();
-    vm.limits.time = std::time::Duration::from_secs(100);
+    vm.limits.time = std::time::Duration::from_secs(15);
     vm.set_global_value("window", Value::Obj(vm.global));
     vm.enter(|vm| {
         let global = vm.global;

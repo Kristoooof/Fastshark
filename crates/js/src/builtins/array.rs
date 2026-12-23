@@ -227,6 +227,8 @@ fn concat(vm: &mut Vm, c: Call) -> Res {
                 spread = s.truthy();
             }
             if spread {
+                let more = if let Kind::Array(items) = vm.heap.kind(x) { items.len() } else { 0 };
+                vm.has_room(out.len() + more)?;
                 if let Kind::Array(items) = vm.heap.kind(x) {
                     out.extend_from_slice(items);
                     continue;

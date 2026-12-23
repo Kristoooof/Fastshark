@@ -165,6 +165,8 @@ impl Vm {
             if let Kind::Array(items) = vm.heap.kind_mut(a) {
                 items.push(v);
             }
+            vm.heap.debt += 40;
+            vm.breathe()?;
             Ok(true)
         })?;
         Ok(self.array_items(&Value::Obj(a)))

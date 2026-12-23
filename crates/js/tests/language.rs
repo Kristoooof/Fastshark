@@ -718,3 +718,64 @@ fn endless_scripts_stop() {
     }
     assert!(vm.enter(|vm| vm.run_script("test", "1 + 1")).is_ok());
 }
+
+/// Broken sources must give errors, never a crash. Those that still work run
+/// for a moment, too.
+#[test]
+fn damaged_sources() {
+    // As much stack as the browser gives.
+    let thread = std::thread::Builder::new().stack_size(64 << 20).spawn(damage).expect("thread");
+    thread.join().expect("no crash");
+}
+
+fn damage() {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/tests/scripts/");
+    let read = |n: &str| std::fs::read_to_string(format!("{folder}{n}.js")).expect("source");
+    let own = include_str!("language.rs");
+    let mut pieces: Vec<String> = own.split('"').filter(|p| p.len() > 12).map(str::to_string).collect();
+    pieces
+        .extend(["dom", "events", "web"].iter().flat_map(|n| read(n).lines().map(str::to_string).collect::<Vec<_>>()));
+    let mut seed = std::env::var("SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1u64);
+    let rounds = std::env::var("ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(4000);
+    let mut random = |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % n.max(1)
+    };
+    let tokens = [
+        "(", ")", "{", "}", "[", "]", "`", "${", "/", "=>", "...", "async ", "await ", "yield ", "class ", "#x", "?.",
+        "??=", "'", "\\u{", "0x", "1n", "**", "in ", "of ", "let ", "static ", "super", "get ", "/(?<=a", "/u",
+        "\u{2028}", "😀", ";", ",",
+    ];
+    let mut vm = Vm::new();
+    vm.limits.time = std::time::Duration::from_millis(30);
+    for i in 0..rounds {
+        let mut s: Vec<char> = pieces[random(pieces.len())].chars().collect();
+        for _ in 0..=random(4) {
+            let at = random(s.len() + 1);
+            match random(4) {
+                0 => drop(s.drain(at..(at + random(9)).min(s.len()))),
+                1 => drop(s.splice(at..at, tokens[random(tokens.len())].chars())),
+                2 => s.truncate(at),
+                _ => {
+                    let other: Vec<char> = pieces[random(pieces.len())].chars().collect();
+                    let from = random(other.len());
+                    s.splice(at..at, other[from..(from + random(20)).min(other.len())].iter().copied());
+                }
+            }
+        }
+        let text: String = s.into_iter().collect();
+        if i % 500 == 0 {
+            vm = Vm::new();
+            vm.limits.time = std::time::Duration::from_millis(30);
+        }
+        if let Ok(p) = std::env::var("JS_TRACE") {
+            let _ = std::fs::write(p, &text);
+        }
+        let _ = vm.enter(|vm| vm.run_script("damaged", &text));
+        let _ = vm.enter(|vm| {
+            let v = Value::str(&text);
+            vm.set_global_value("damaged", v);
+            vm.run_script("regex", "try { new RegExp(damaged, 'u').test(damaged) } catch {} try { new RegExp(damaged).test(damaged) } catch {}")
+        });
+    }
+}
