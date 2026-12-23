@@ -5,12 +5,15 @@ use crate::css::sheet::FontFace;
 use crate::css::sheet::{MediaQuery, Stylesheet, Viewport};
 use crate::dom::{Document, NodeId};
 use crate::image::{ImageCache, ImageData};
+use crate::layout::Scrolls;
 use crate::layout::{Layout, Resources, layout};
-use crate::net::{Kind, Net, Response};
+use crate::net::{Error, Kind, Net, Post, Request, Response};
+use crate::select::Text;
 use crate::state::State;
 use crate::store::{Fetched, Site, Store};
 use crate::text::{FontContext, FontData, FontSet, PageFonts, WebFont, face_distance};
 use crate::{STACK_SIZE, html, style};
+use encoding_rs::Encoding;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -36,7 +39,7 @@ impl Engine {
             fonts: FontContext::new(),
             images: ImageCache::new(image_budget),
             store: Store::default(),
-            net: Net::new(),
+            net: Net::default(),
         }
     }
 }
@@ -47,6 +50,12 @@ pub struct Page {
     pub url: Url,
     pub title: String,
     pub doc: Document,
+    /// The answer to a submitted form; asking again would submit it again.
+    pub posted: bool,
+    /// `<meta http-equiv=refresh>`: seconds to wait and where to go.
+    pub refresh: Option<(f32, Url)>,
+    /// Forms are sent in the encoding of the page.
+    encoding: &'static Encoding,
     base: Url,
     sheets: Sheets,
     loaded: Mutex<Loaded>,
@@ -96,39 +105,72 @@ pub struct View {
 }
 
 impl View {
+    /// The words on the screen, for selecting and searching.
+    pub fn text(&self, scroll: f32, scrolls: &Scrolls) -> Text {
+        Text::new(&self.layout, (0.0, scroll), scrolls)
+    }
+
+    pub fn with_fonts<T>(&self, engine: &Engine, f: impl FnOnce(&PageFonts) -> T) -> T {
+        let set = lock(&self.page.loaded).font_set.clone();
+        f(&PageFonts { context: &engine.fonts, set: set.as_ref() })
+    }
+
     /// Whether images or fonts arrived since this layout was made.
     pub fn is_outdated(&self) -> bool {
         lock(&self.page.loaded).version != self.version
     }
 }
 
-pub fn load(engine: &Engine, url: &Url) -> Result<Arc<Page>, String> {
-    let site = engine.store.site(url);
+/// Going somewhere.
+#[derive(Clone, Debug)]
+pub struct Navigation {
+    pub url: Url,
+    pub post: Option<Arc<Post>>,
+    /// The page with the link or form; `None` when the user typed the address.
+    pub referrer: Option<Url>,
+    pub reload: bool,
+}
+
+impl From<Url> for Navigation {
+    fn from(url: Url) -> Navigation {
+        Navigation { url, post: None, referrer: None, reload: false }
+    }
+}
+
+pub fn load(engine: &Engine, to: &Navigation) -> Result<Arc<Page>, Error> {
+    // Documents are always asked for again; only equal bytes are shared.
+    let mut r = engine.net.get(&Request {
+        url: &to.url,
+        kind: Kind::Document,
+        referrer: to.referrer.as_ref(),
+        partition: None,
+        post: to.post.as_deref(),
+        reload: to.reload,
+    })?;
+    // A redirect may have led to another site, whose store then applies.
+    let site = engine.store.site(&r.url);
     // The fragment only matters for scrolling, not for the content.
-    let mut key = url.clone();
-    key.set_fragment(None);
-    let page = site.pages.get(
-        key.as_str(),
+    r.url.set_fragment(None);
+    let body = std::mem::take(&mut r.body);
+    let (source, encoding) = to_html(&r, &body)?;
+    if r.posted {
+        // Answers to forms are personal: never shared, not even between tabs.
+        let mut page = build(engine, r.url, &source, encoding, site);
+        page.posted = true;
+        return Ok(Arc::new(page));
+    }
+    let key = r.url.to_string();
+    site.clone().pages.get(
+        &key,
         &engine.store.counters,
-        || {
-            let mut r = engine.net.get(&key, Kind::Document)?;
-            // Documents are always asked for again; only equal bytes are shared.
-            Ok(Fetched { body: std::mem::take(&mut r.body), fresh_for: Duration::ZERO, meta: r })
-        },
-        |body, r| {
-            // A redirect may lead to another site, whose store then applies.
-            let site =
-                if crate::store::site_key(&r.url) == site.key { site.clone() } else { engine.store.site(&r.url) };
-            let source = to_html(&r, body)?;
-            Ok(build(engine, r.url, &source, site))
-        },
-    )?;
-    Ok(page)
+        || Ok(Fetched { body, fresh_for: Duration::ZERO, meta: r }),
+        |_, r| Ok(build(engine, r.url, &source, encoding, site)),
+    )
 }
 
 /// A page from markup that did not come from the network.
 pub fn from_html(engine: &Engine, url: &Url, source: &str) -> Arc<Page> {
-    Arc::new(build(engine, url.clone(), source, engine.store.site(url)))
+    Arc::new(build(engine, url.clone(), source, encoding_rs::UTF_8, engine.store.site(url)))
 }
 
 fn escape(s: &str) -> String {
@@ -147,33 +189,38 @@ pub fn error_page(engine: &Engine, url: &Url, why: &str) -> Arc<Page> {
 }
 
 /// Wraps other content types into a document.
-fn to_html(r: &Response, body: Vec<u8>) -> Result<String, String> {
+fn to_html(r: &Response, body: &[u8]) -> Result<(String, &'static Encoding), Error> {
     let mime = r.content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
     match mime.as_str() {
         "" | "text/html" | "application/xhtml+xml" => {
             if body.is_empty() && r.status >= 400 {
-                return Err(format!("A kiszolgáló hibát jelzett: {}", r.status));
+                return Err(format!("A kiszolgáló hibát jelzett: {}", r.status).into());
             }
-            Ok(decode(&body, &r.content_type))
+            Ok(decode(body, &r.content_type))
         }
-        m if m.starts_with("image/") => Ok(format!(
-            "<!doctype html><title>{0}</title><body style='margin:0;background:#1a1a1a;text-align:center'>\
-             <img src=\"{0}\" style='max-width:100%'>",
-            escape(r.url.as_str())
+        m if m.starts_with("image/") => Ok((
+            format!(
+                "<!doctype html><title>{0}</title><body style='margin:0;background:#1a1a1a;text-align:center'>\
+                 <img src=\"{0}\" style='max-width:100%'>",
+                escape(r.url.as_str())
+            ),
+            encoding_rs::UTF_8,
         )),
         m if m.starts_with("text/") || m.ends_with("json") || m.ends_with("javascript") || m.ends_with("xml") => {
-            Ok(format!(
+            let (text, encoding) = decode(body, &r.content_type);
+            let html = format!(
                 "<!doctype html><title>{}</title><pre style='white-space:pre-wrap;overflow-wrap:anywhere'>{}</pre>",
                 escape(r.url.as_str()),
-                escape(&decode(&body, &r.content_type))
-            ))
+                escape(&text)
+            );
+            Ok((html, encoding))
         }
-        m => Err(format!("Ezt a tartalomtípust még nem tudom megjeleníteni: {m}")),
+        m => Err(format!("Ezt a tartalomtípust nem tudom megjeleníteni: {m}").into()),
     }
 }
 
 /// Encoding by byte order mark, header, `<meta>`, and finally by content.
-fn decode(body: &[u8], content_type: &str) -> String {
+fn decode(body: &[u8], content_type: &str) -> (String, &'static Encoding) {
     let label = |s: &str| {
         let lower = s.to_ascii_lowercase();
         let rest = &s[lower.find("charset=")? + 8..];
@@ -185,7 +232,8 @@ fn decode(body: &[u8], content_type: &str) -> String {
     let enc = label(content_type).or_else(|| label(&head)).unwrap_or_else(|| {
         if std::str::from_utf8(body).is_ok() { encoding_rs::UTF_8 } else { encoding_rs::WINDOWS_1252 }
     });
-    enc.decode(body).0.into_owned()
+    let (text, used, _) = enc.decode(body);
+    (text.into_owned(), used)
 }
 
 /// Runs `f` on every item with a few threads, keeping the order of results.
@@ -224,12 +272,32 @@ fn resolve(base: &Url, page: &Url, href: &str) -> Option<Url> {
     Some(u)
 }
 
+fn refresh(doc: &Document, base: &Url) -> Option<(f32, Url)> {
+    let is_refresh = |n: &NodeId| {
+        doc.tag(*n) == Some("meta") && doc.attr(*n, "http-equiv").is_some_and(|v| v.eq_ignore_ascii_case("refresh"))
+    };
+    let meta = doc.descendants(Document::ROOT).find(is_refresh)?;
+    let content = doc.attr(meta, "content")?;
+    let Some((delay, rest)) = content.split_once([';', ',']) else {
+        // Without an address the page itself is loaded again.
+        return Some((content.trim().parse::<f32>().ok()?.max(1.0), base.clone()));
+    };
+    let rest = rest.trim();
+    let target = match rest.get(..3) {
+        Some(p) if p.eq_ignore_ascii_case("url") => rest[3..].trim_start().strip_prefix('=')?.trim(),
+        _ => rest,
+    };
+    let url = base.join(target.trim_matches(['"', '\''])).ok()?;
+    let allowed = matches!(url.scheme(), "http" | "https") || url.scheme() == base.scheme();
+    allowed.then_some((delay.trim().parse::<f32>().ok()?.max(0.0), url))
+}
+
 enum SheetSource {
     Inline(String),
     Link(Url),
 }
 
-fn build(engine: &Engine, url: Url, source: &str, site: Arc<Site>) -> Page {
+fn build(engine: &Engine, url: Url, source: &str, encoding: &'static Encoding, site: Arc<Site>) -> Page {
     let doc = html::parse(source);
     let base = doc
         .descendants(Document::ROOT)
@@ -257,6 +325,9 @@ fn build(engine: &Engine, url: Url, source: &str, site: Arc<Site>) -> Page {
     }
     let sheets = parallel(&sources, |(s, q)| load_sheet(engine, &site, &url, &base, s, q, 0)).concat();
     Page {
+        posted: false,
+        refresh: refresh(&doc, &base).map(|(s, u)| (s.min(86_400.0), u)),
+        encoding,
         title: doc.title().unwrap_or_default(),
         doc,
         url,
@@ -266,6 +337,10 @@ fn build(engine: &Engine, url: Url, source: &str, site: Arc<Site>) -> Page {
         layouts: Mutex::default(),
         site,
     }
+}
+
+fn subresource<'a>(url: &'a Url, kind: Kind, page: &'a Url, site: &'a Site) -> Request<'a> {
+    Request { url, kind, referrer: Some(page), partition: Some(&site.partition), post: None, reload: false }
 }
 
 /// The sheet preceded by everything it imports.
@@ -286,17 +361,17 @@ fn load_sheet(
         SheetSource::Inline(css) => (Arc::new(Stylesheet::parse(css, Some(base))), base.clone()),
         SheetSource::Link(u) => {
             let fetch = || {
-                let r = engine.net.get(u, Kind::Style)?;
+                let r = engine.net.get(&subresource(u, Kind::Style, page, site))?;
                 if r.status >= 400 {
-                    return Err(format!("{}: {}", u, r.status));
+                    return Err(format!("{}: {}", u, r.status).into());
                 }
                 Ok(Fetched { body: r.body, fresh_for: r.fresh_for, meta: r.content_type })
             };
             let build = |body: Vec<u8>, ct: String| {
                 if ct.starts_with("text/html") {
-                    return Err("nem stíluslap".to_string());
+                    return Err("nem stíluslap".to_string().into());
                 }
-                Ok(Stylesheet::parse(&decode(&body, &ct), Some(u)))
+                Ok(Stylesheet::parse(&decode(&body, &ct).0, Some(u)))
             };
             match site.sheets.get(u.as_str(), &engine.store.counters, fetch, build) {
                 Ok(s) => (s, u.clone()),
@@ -332,8 +407,9 @@ impl Page {
     }
 
     /// Where submitting the form around `id` leads.
-    pub fn submit(&self, state: &State, id: NodeId) -> Option<Result<Url, String>> {
-        state.submit(&self.doc, &self.base, id)
+    pub fn submit(&self, state: &State, id: NodeId) -> Option<Navigation> {
+        let (url, post) = state.submit(&self.doc, &self.base, self.encoding, id)?;
+        Some(Navigation { url, post: post.map(Arc::new), referrer: Some(self.url.clone()), reload: false })
     }
 
     /// Address a link points to.
@@ -499,7 +575,7 @@ impl Page {
         parallel(&wanted, |(what, url)| {
             let fetch = |kind: Kind| {
                 move || {
-                    let r = engine.net.get(url, kind)?;
+                    let r = engine.net.get(&subresource(url, kind, &self.url, &self.site))?;
                     Ok(Fetched { body: r.body, fresh_for: r.fresh_for, meta: () })
                 }
             };
@@ -511,7 +587,7 @@ impl Page {
                 Arc::make_mut(&mut l.sprites).insert(file.clone(), d);
                 l.version += 1;
             } else if let Wanted::Font(source) = what {
-                let build = |body, ()| FontData::new(body).ok_or_else(|| "ismeretlen betűformátum".to_string());
+                let build = |body, ()| FontData::new(body).ok_or_else(|| "ismeretlen betűformátum".to_string().into());
                 let Ok(data) = self.site.fonts.get(url.as_str(), counters, fetch(Kind::Font), build) else { return };
                 let rules = self.sheets.iter().flat_map(|(s, _)| &s.fonts).filter(|f| f.sources[0] == *source);
                 let mut l = lock(&self.loaded);
@@ -525,7 +601,7 @@ impl Page {
                 l.font_set = Some(FontSet::new(fonts.collect()));
                 l.version += 1;
             } else {
-                let build = |body, ()| ImageData::new(body).ok_or_else(|| "ismeretlen képformátum".to_string());
+                let build = |body, ()| ImageData::new(body).ok_or_else(|| "ismeretlen képformátum".to_string().into());
                 let Ok(i) = self.site.images.get(url.as_str(), counters, fetch(Kind::Image), build) else { return };
                 let mut l = lock(&self.loaded);
                 match what {
@@ -555,7 +631,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn refreshing() {
+        let base = Url::parse("https://a.com/x").expect("url");
+        let get = |c: &str| {
+            refresh(&html::parse(&format!("<meta http-equiv=Refresh content=\"{c}\">")), &base)
+                .map(|(s, u)| (s, u.to_string()))
+        };
+        assert_eq!(get("0; url='/y'"), Some((0.0, "https://a.com/y".into())));
+        assert_eq!(get("5;URL=https://b.com/"), Some((5.0, "https://b.com/".into())));
+        assert_eq!(get("30"), Some((30.0, "https://a.com/x".into())));
+        assert_eq!(get("NaN"), Some((1.0, "https://a.com/x".into())));
+        assert_eq!(get("0;url=javascript:x"), None);
+        assert_eq!(get("0;url=file:///etc/passwd"), None);
+    }
+
+    #[test]
     fn encodings() {
+        let decode = |b: &[u8], ct: &str| super::decode(b, ct).0;
         assert_eq!(decode("ő".as_bytes(), "text/html"), "ő");
         assert_eq!(decode(b"\xf5", "text/html; charset=iso-8859-2"), "ő");
         assert_eq!(decode(b"<meta charset=\"windows-1250\">\xf5", ""), "<meta charset=\"windows-1250\">ő");
@@ -585,12 +677,12 @@ mod tests {
         let url = Url::from_file_path(&file).expect("url");
         let e = Engine::new(1 << 20);
         let v = Viewport { width: 300.0, height: 200.0 };
-        let (a, b) = (load(&e, &url).expect("a"), load(&e, &url).expect("b"));
+        let (a, b) = (load(&e, &url.clone().into()).expect("a"), load(&e, &url.clone().into()).expect("b"));
         assert!(Arc::ptr_eq(&a, &b));
         let (va, vb) = (a.view(&e, v, &Arc::default()), b.view(&e, v, &Arc::default()));
         assert!(Arc::ptr_eq(&va.layout, &vb.layout));
         std::fs::write(&file, "<p>changed").expect("write");
-        assert!(!Arc::ptr_eq(&a, &load(&e, &url).expect("c")));
+        assert!(!Arc::ptr_eq(&a, &load(&e, &url.into()).expect("c")));
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

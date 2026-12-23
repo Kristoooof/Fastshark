@@ -7,9 +7,11 @@ publish.workspace = true
 
 [dependencies]
 arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
+dirs = "6"
 fastshark-engine = { path = "../engine" }
 memory-stats = "1.2.0"
 softbuffer = "0.4"
+sys-locale = "0.3"
 winit = "0.30"
 
 [lints]

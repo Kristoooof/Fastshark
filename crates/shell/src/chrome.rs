@@ -21,6 +21,13 @@ pub enum Hit {
     Forward,
     Reload,
     Address,
+    Bookmark,
+    FindField,
+    FindPrevious,
+    FindNext,
+    FindClose,
+    Notice,
+    CloseNotice,
     ScrollBar,
     Page,
     Nothing,
@@ -128,6 +135,34 @@ pub struct State<'a> {
     /// `(scroll, page height)` in CSS pixels and the visible height.
     pub scroll: (f32, f32, f32),
     pub link: Option<&'a str>,
+    pub bookmarked: bool,
+    pub find: Option<Find<'a>>,
+    pub notice: Option<Notice<'a>>,
+}
+
+/// The bar for searching in the page.
+#[derive(Clone, Copy)]
+pub struct Find<'a> {
+    pub field: &'a TextField,
+    /// Number of the current match, from 0, and how many there are.
+    pub current: usize,
+    pub count: usize,
+}
+
+/// A message in the lower right corner.
+#[derive(Clone, Copy)]
+pub struct Notice<'a> {
+    pub title: &'a str,
+    pub detail: &'a str,
+    /// From 0 to 1.
+    pub progress: Option<f32>,
+}
+
+/// What lies over the page and takes clicks from it.
+#[derive(Clone, Copy, Default)]
+pub struct Overlays {
+    pub find: bool,
+    pub notice: bool,
 }
 
 /// Geometry in device pixels.
@@ -182,6 +217,34 @@ impl Chrome {
         }
     }
 
+    /// The bookmark button inside the address field.
+    fn bookmark(&self) -> Rect {
+        let f = self.field();
+        Rect { x0: f.x1 - self.px(32.0), ..f }
+    }
+
+    fn find_bar(&self) -> Rect {
+        let w = self.px(360.0).min(self.width);
+        Rect::new((self.width - w - self.px(16.0)).max(0), self.page_area().y0, w, self.px(44.0))
+    }
+
+    /// Previous, next and close.
+    fn find_button(&self, i: i32) -> Rect {
+        let b = self.find_bar();
+        Rect::new(b.x1 - self.px(6.0) - self.px(30.0) * (3 - i), b.y0 + self.px(7.0), self.px(30.0), self.px(30.0))
+    }
+
+    fn notice(&self) -> Rect {
+        let w = self.px(340.0).min(self.width);
+        let (x, y) = (self.width - w - self.px(16.0), self.height - self.px(74.0));
+        Rect::new(x.max(0), y.max(self.page_area().y0), w, self.px(58.0))
+    }
+
+    fn close_notice(&self) -> Rect {
+        let n = self.notice();
+        Rect::new(n.x1 - self.px(32.0), n.y0 + self.px(6.0), self.px(26.0), self.px(26.0))
+    }
+
     fn thumb(&self, scroll: (f32, f32, f32)) -> Option<Rect> {
         let (top, total, visible) = scroll;
         if total <= visible + 1.0 {
@@ -202,7 +265,15 @@ impl Chrome {
         dy / free * (scroll.1 - scroll.2)
     }
 
-    pub fn hit(&self, x: i32, y: i32, tabs: usize, scroll: (f32, f32, f32)) -> Hit {
+    pub fn hit(&self, x: i32, y: i32, tabs: usize, scroll: (f32, f32, f32), over: Overlays) -> Hit {
+        if over.find && self.find_bar().contains(x, y) {
+            let buttons = [Hit::FindPrevious, Hit::FindNext, Hit::FindClose];
+            let i = (0..3).find(|i| self.find_button(*i).contains(x, y));
+            return i.map_or(Hit::FindField, |i| buttons[i as usize]);
+        }
+        if over.notice && self.notice().contains(x, y) {
+            return if self.close_notice().contains(x, y) { Hit::CloseNotice } else { Hit::Notice };
+        }
         if y >= self.page_area().y0 {
             let on_bar = x >= self.width - self.px(14.0) && self.thumb(scroll).is_some();
             return if on_bar { Hit::ScrollBar } else { Hit::Page };
@@ -219,6 +290,9 @@ impl Chrome {
         }
         if self.new_tab(tabs).contains(x, y) {
             return Hit::NewTab;
+        }
+        if self.bookmark().contains(x, y) {
+            return Hit::Bookmark;
         }
         if self.field().contains(x, y) { Hit::Address } else { Hit::Nothing }
     }
@@ -282,10 +356,7 @@ impl Chrome {
                 if s.hover == Hit::CloseTab(i) {
                     c.fill_round(b, 10.0 * k, t.faint.with_opacity(0.25));
                 }
-                let (mx, my) = center(b);
-                let d = 3.5 * k;
-                c.line((mx - d, my - d), (mx + d, my + d), 1.4 * k, t.faint);
-                c.line((mx - d, my + d), (mx + d, my - d), 1.4 * k, t.faint);
+                self.cross(c, b, 3.5, t.faint);
             }
         }
         let b = self.new_tab(s.tabs.len());
@@ -326,6 +397,12 @@ impl Chrome {
             let o = if s.hover == Hit::ScrollBar { 0.75 } else { 0.45 };
             c.fill_round(r, 4.0 * k, Color(0xFF70_7F87).with_opacity(o));
         }
+        if let Some(f) = &s.find {
+            self.paint_find(c, fonts, t, s.hover, f);
+        }
+        if let Some(n) = &s.notice {
+            self.paint_notice(c, fonts, t, s.hover, n);
+        }
         if let Some(link) = s.link {
             let style = self.font(false);
             let short: String = link.chars().take(160).collect();
@@ -334,6 +411,106 @@ impl Chrome {
             c.fill(r, t.line);
             c.fill(Rect { y0: r.y0 + 1, x1: r.x1 - 1, ..r }, t.bar);
             self.label(c, fonts, &short, Rect { x0: r.x0 + self.px(8.0), x1: r.x1 - self.px(4.0), ..r }, t.text, false);
+        }
+    }
+
+    fn cross(&self, c: &mut Canvas, r: Rect, d: f32, color: Color) {
+        let ((x, y), d) = (center(r), d * self.scale);
+        c.line((x - d, y - d), (x + d, y + d), 1.4 * self.scale, color);
+        c.line((x - d, y + d), (x + d, y - d), 1.4 * self.scale, color);
+    }
+
+    /// A raised box over the page.
+    fn panel(&self, c: &mut Canvas, t: &Theme, r: Rect) {
+        let one = self.px(1.0).max(1);
+        let outer = Rect { x0: r.x0 - one, y0: r.y0 - one, x1: r.x1 + one, y1: r.y1 + one };
+        c.fill_round(outer, 9.0 * self.scale, t.line);
+        c.fill_round(r, 8.0 * self.scale, t.bar);
+    }
+
+    fn paint_find(&self, c: &mut Canvas, fonts: &FontContext, t: &Theme, hover: Hit, f: &Find) {
+        let k = self.scale;
+        let old = c.push_clip(self.page_area());
+        let bar = self.find_bar();
+        // Hangs from the toolbar.
+        self.panel(c, t, Rect { y0: bar.y0 - self.px(10.0), ..bar });
+        let buttons = [Hit::FindPrevious, Hit::FindNext, Hit::FindClose];
+        for (i, hit) in buttons.into_iter().enumerate() {
+            let r = self.find_button(i as i32);
+            if hover == hit {
+                c.fill_round(r, 6.0 * k, t.faint.with_opacity(0.18));
+            }
+            let (x, y) = center(r);
+            let d = match hit {
+                Hit::FindPrevious => -1.0,
+                Hit::FindNext => 1.0,
+                _ => {
+                    self.cross(c, r, 4.0, t.text);
+                    continue;
+                }
+            };
+            c.line((x - 5.0 * k, y - 2.5 * d * k), (x, y + 2.5 * d * k), 1.6 * k, t.text);
+            c.line((x + 5.0 * k, y - 2.5 * d * k), (x, y + 2.5 * d * k), 1.6 * k, t.text);
+        }
+        let empty = f.field.text.trim().is_empty();
+        let count = match f.count {
+            _ if empty => String::new(),
+            0 => "Nincs találat".into(),
+            n => format!("{}/{n}", f.current + 1),
+        };
+        let w = (fonts.shape(&count, &self.font(false)).width * k) as i32;
+        let end = self.find_button(0).x0 - self.px(8.0);
+        self.label(c, fonts, &count, Rect { x0: end - w, x1: end, ..bar }, t.faint, false);
+        let inner = Rect { x0: bar.x0 + self.px(14.0), x1: end - w - self.px(8.0), ..bar };
+        self.edit(c, fonts, t, f.field, inner, "Keresés az oldalon");
+        c.clip = old;
+    }
+
+    fn paint_notice(&self, c: &mut Canvas, fonts: &FontContext, t: &Theme, hover: Hit, n: &Notice) {
+        let k = self.scale;
+        let r = self.notice();
+        self.panel(c, t, r);
+        let text = Rect { x0: r.x0 + self.px(14.0), x1: self.close_notice().x0 - self.px(4.0), ..r };
+        let middle = (r.y0 + r.y1) / 2;
+        self.label(
+            c,
+            fonts,
+            n.title,
+            Rect { y0: r.y0 + self.px(6.0), y1: middle + self.px(2.0), ..text },
+            t.text,
+            true,
+        );
+        let below = Rect { y0: middle, y1: r.y1 - self.px(6.0), x1: r.x1 - self.px(14.0), ..text };
+        self.label(c, fonts, n.detail, below, t.faint, false);
+        if let Some(p) = n.progress {
+            let track = Rect::new(text.x0, r.y1 - self.px(5.0), r.x1 - self.px(14.0) - text.x0, self.px(2.0).max(1));
+            c.fill(track, t.field);
+            let w = (track.x1 - track.x0) as f32 * p.clamp(0.0, 1.0);
+            c.fill(Rect { x1: track.x0 + w as i32, ..track }, t.accent);
+        }
+        let b = self.close_notice();
+        if hover == Hit::CloseNotice {
+            c.fill_round(b, 13.0 * k, t.faint.with_opacity(0.2));
+        }
+        self.cross(c, b, 3.5, t.faint);
+    }
+
+    fn bookmark_icon(&self, c: &mut Canvas, t: &Theme, set: bool, hovered: bool) {
+        let k = self.scale;
+        let (x, y) = center(self.bookmark());
+        let (w, h) = (4.5 * k, 6.5 * k);
+        let color = if set || hovered { t.accent } else { t.faint };
+        let notch = |dx: f32| h - (1.0 - dx.abs() / w) * 4.0 * k;
+        if set {
+            // Column by column, because the lower edge has a notch.
+            for px in (x - w).round() as i32..(x + w).round() as i32 {
+                let bottom = y + notch(px as f32 + 0.5 - x);
+                c.fill(Rect { x0: px, y0: (y - h) as i32, x1: px + 1, y1: bottom as i32 }, color);
+            }
+        }
+        let corners = [(-w, -h), (w, -h), (w, h), (0.0, h - 4.0 * k), (-w, h), (-w, -h)];
+        for p in corners.windows(2) {
+            c.line((x + p[0].0, y + p[0].1), (x + p[1].0, y + p[1].1), 1.4 * k, color);
         }
     }
 
@@ -360,20 +537,28 @@ impl Chrome {
         if a.focused {
             c.stroke_round(field, 7.0 * k, self.px(2.0).max(1), t.accent);
         }
-        let inner = Rect { x0: field.x0 + self.px(12.0), x1: field.x1 - self.px(12.0), ..field };
+        let inner = Rect { x0: field.x0 + self.px(12.0), x1: self.bookmark().x0, ..field };
+        self.edit(c, fonts, t, a, inner, "Keresés vagy webcím");
+        self.bookmark_icon(c, t, s.bookmarked, s.hover == Hit::Bookmark);
+    }
+
+    /// The contents of a text field.
+    fn edit(&self, c: &mut Canvas, fonts: &FontContext, t: &Theme, a: &TextField, inner: Rect, hint: &str) {
+        let k = self.scale;
         if inner.is_empty() {
             return;
         }
         if a.text.is_empty() {
-            self.label(c, fonts, "Keresés vagy webcím", inner, t.faint, false);
+            self.label(c, fonts, hint, inner, t.faint, false);
         }
         let style = self.font(false);
         let to_cursor = (fonts.shape(&a.text[..a.cursor], &style).width * k) as i32;
-        // Keep the cursor in view when the address is longer than the field.
+        // Keep the cursor in view when the text is longer than the field.
         let shift = if a.focused { (to_cursor - (inner.x1 - inner.x0) + 2).max(0) } else { 0 };
         let old = c.push_clip(inner);
         let text = Rect { x0: inner.x0 - shift, ..inner };
-        let (y0, y1) = (field.y0 + self.px(7.0), field.y1 - self.px(7.0));
+        let (middle, half) = ((inner.y0 + inner.y1) / 2, self.px(9.0));
+        let (y0, y1) = (middle - half, middle + half);
         if a.focused && a.all_selected {
             let w = (fonts.shape(&a.text, &style).width * k) as i32;
             c.fill(Rect { x0: text.x0, y0, x1: text.x0 + w, y1 }, t.accent.with_opacity(0.3));
@@ -414,14 +599,20 @@ mod tests {
     #[test]
     fn hit_testing() {
         let c = Chrome { width: 1000, height: 700, scale: 1.0 };
-        let no = (0.0, 0.0, 0.0);
-        assert_eq!(c.hit(20, 20, 2, no), Hit::Tab(0));
-        assert_eq!(c.hit(8 + 230 - 17, 20, 2, no), Hit::CloseTab(0));
-        assert_eq!(c.hit(8 + 460 + 15, 20, 2, no), Hit::NewTab);
-        assert_eq!(c.hit(20, 58, 2, no), Hit::Back);
-        assert_eq!(c.hit(500, 58, 2, no), Hit::Address);
-        assert_eq!(c.hit(995, 300, 2, no), Hit::Page);
-        assert_eq!(c.hit(995, 300, 2, (0.0, 5000.0, 620.0)), Hit::ScrollBar);
+        let (no, over) = ((0.0, 0.0, 0.0), Overlays::default());
+        assert_eq!(c.hit(20, 20, 2, no, over), Hit::Tab(0));
+        assert_eq!(c.hit(8 + 230 - 17, 20, 2, no, over), Hit::CloseTab(0));
+        assert_eq!(c.hit(8 + 460 + 15, 20, 2, no, over), Hit::NewTab);
+        assert_eq!(c.hit(20, 58, 2, no, over), Hit::Back);
+        assert_eq!(c.hit(500, 58, 2, no, over), Hit::Address);
+        assert_eq!(c.hit(995, 300, 2, no, over), Hit::Page);
+        assert_eq!(c.hit(995, 300, 2, (0.0, 5000.0, 620.0), over), Hit::ScrollBar);
+        assert_eq!(c.hit(975, 58, 2, no, over), Hit::Bookmark);
+        assert_eq!(c.hit(960, 100, 2, no, over), Hit::Page);
+        let over = Overlays { find: true, notice: true };
+        assert_eq!(c.hit(960, 100, 2, no, over), Hit::FindClose);
+        assert_eq!(c.hit(700, 100, 2, no, over), Hit::FindField);
+        assert_eq!(c.hit(900, 660, 2, no, over), Hit::Notice);
         // Dragging over the free track covers the whole page.
         let s = (0.0, 6200.0, 620.0);
         assert!((c.drag_to_scroll(558.0, s) - 5580.0).abs() < 15.0);

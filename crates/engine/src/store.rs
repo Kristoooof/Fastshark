@@ -9,6 +9,7 @@
 //! * Sites never see each other's entries. Sharing across sites would let one
 //!   site measure what the user visited on another.
 
+use crate::net::Error;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,7 +28,7 @@ struct Entry<T> {
     value: Weak<T>,
     hash: [u8; 32],
     fresh_until: Option<Instant>,
-    failed: Option<(Instant, String)>,
+    failed: Option<(Instant, Error)>,
 }
 
 /// Values of one type, by URL.
@@ -66,9 +67,9 @@ impl<T> Shelf<T> {
         &self,
         key: &str,
         counters: &Counters,
-        fetch: impl FnOnce() -> Result<Fetched<M>, String>,
-        build: impl FnOnce(Vec<u8>, M) -> Result<T, String>,
-    ) -> Result<Arc<T>, String> {
+        fetch: impl FnOnce() -> Result<Fetched<M>, Error>,
+        build: impl FnOnce(Vec<u8>, M) -> Result<T, Error>,
+    ) -> Result<Arc<T>, Error> {
         let entry = {
             let mut all = lock(&self.entries);
             if all.len() >= 64 && all.len().is_power_of_two() {
@@ -125,6 +126,8 @@ impl<T> Shelf<T> {
 /// The part of the store that belongs to one site.
 pub struct Site {
     pub key: String,
+    /// Cookies and cached files belong to this domain.
+    pub partition: String,
     pub pages: Shelf<crate::page::Page>,
     pub sheets: Shelf<crate::css::sheet::Stylesheet>,
     pub images: Shelf<crate::image::ImageData>,
@@ -148,6 +151,7 @@ impl Store {
         let new = || {
             Arc::new(Site {
                 key: key.clone(),
+                partition: crate::cookies::partition(url),
                 pages: Shelf::default(),
                 sheets: Shelf::default(),
                 images: Shelf::default(),
@@ -197,11 +201,11 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
 
-    fn fetched(body: &str, secs: u64) -> Result<Fetched<()>, String> {
+    fn fetched(body: &str, secs: u64) -> Result<Fetched<()>, Error> {
         Ok(Fetched { body: body.into(), fresh_for: Duration::from_secs(secs), meta: () })
     }
-    fn build(b: Vec<u8>, _: ()) -> Result<String, String> {
-        String::from_utf8(b).map_err(|e| e.to_string())
+    fn build(b: Vec<u8>, _: ()) -> Result<String, Error> {
+        String::from_utf8(b).map_err(|e| e.to_string().into())
     }
 
     #[test]
@@ -261,7 +265,8 @@ mod tests {
     #[test]
     fn failures_are_not_repeated_immediately() {
         let (shelf, c) = (Shelf::<String>::default(), Counters::default());
-        assert!(shelf.get("u", &c, || Err::<Fetched<()>, _>("down".into()), build).is_err());
-        assert_eq!(shelf.get("u", &c, || fetched("x", 60), build), Err("down".to_string()));
+        assert!(shelf.get("u", &c, || Err(Error::Failed("down".into())), build).is_err());
+        let again = shelf.get("u", &c, || fetched("x", 60), build);
+        assert!(matches!(again, Err(Error::Failed(why)) if why == "down"));
     }
 }

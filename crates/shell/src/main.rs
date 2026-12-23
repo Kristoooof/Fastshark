@@ -7,6 +7,7 @@ mod app;
 mod chrome;
 mod headless;
 mod internal;
+mod profile;
 mod tab;
 
 use fastshark_engine::{Engine, Url};
@@ -27,6 +28,7 @@ Használat:
 Kapcsolók:
   --width N, --height N    az oldal mérete CSS-képpontban (1280 × 800)
   --scale N                képpontsűrűség (1)
+  --profile MAPPA          a sütik, könyvjelzők és a gyorsítótár helye
   --isolate                méréskor a fülek nem osztoznak semmin
   --exit-after MP          az ablak ennyi másodperc után bezárul (teszthez)
   --help, --version";
@@ -39,6 +41,7 @@ struct Args {
     width: Option<f32>,
     height: Option<f32>,
     scale: Option<f32>,
+    profile: Option<PathBuf>,
     isolate: bool,
     exit_after: Option<f32>,
 }
@@ -66,6 +69,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--height" => a.height = Some(number(value()?)?),
             "--scale" => a.scale = Some(number(value()?)?.min(8.0)),
             "--exit-after" => a.exit_after = Some(number(value()?)?),
+            "--profile" => a.profile = Some(value()?.into()),
             "--isolate" => a.isolate = true,
             s if s.starts_with("--") => return Err(format!("ismeretlen kapcsoló: {s}")),
             _ => a.urls.push(arg),
@@ -74,10 +78,30 @@ fn parse_args() -> Result<Option<Args>, String> {
     Ok(Some(a))
 }
 
+/// `hu-HU` → `hu-HU,hu;q=0.9,en;q=0.8`
+fn accept_language(locale: &str) -> String {
+    let locale: String = locale
+        .chars()
+        .map_while(|c| match c {
+            '_' => Some('-'),
+            c if c.is_ascii_alphanumeric() || c == '-' => Some(c),
+            _ => None,
+        })
+        .collect();
+    let short = locale.split('-').next().unwrap_or_default();
+    match short {
+        "" | "C" | "POSIX" => "en".into(),
+        _ if short == locale => format!("{locale},en;q=0.8"),
+        "en" => format!("{locale},en;q=0.9"),
+        _ => format!("{locale},{short};q=0.9,en;q=0.8"),
+    }
+}
+
 fn run() -> Result<(), String> {
     let Some(args) = parse_args()? else { return Ok(()) };
     let mut engine = Engine::new(IMAGE_BUDGET);
     engine.store.isolate_tabs = args.isolate;
+    engine.net.language = sys_locale::get_locale().map(|l| accept_language(&l));
     let urls: Vec<Url> = args.urls.iter().map(|u| internal::address_to_url(u)).collect();
     let page = headless::Options {
         width: args.width.unwrap_or(1280.0),
@@ -93,7 +117,14 @@ fn run() -> Result<(), String> {
             (_, n) => headless::bench(&engine, &urls, n.unwrap_or(1).max(1), &page),
         };
     }
-    app::run(engine, urls, args.exit_after)
+    let dir = args.profile.or_else(profile::Profile::default_dir);
+    let opened = dir.map(|d| profile::Profile::open(d, &mut engine));
+    let profile = opened.unwrap_or_else(|| Ok(Default::default())).unwrap_or_else(|e| {
+        // Browsing still works, it just will not be remembered.
+        eprintln!("fastshark: a profil nem nyitható meg: {e}");
+        Default::default()
+    });
+    app::run(engine, profile, urls, args.exit_after)
 }
 
 fn main() -> ExitCode {
@@ -110,5 +141,18 @@ fn main() -> ExitCode {
             eprintln!("fastshark: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accept_language;
+
+    #[test]
+    fn languages() {
+        assert_eq!(accept_language("hu-HU"), "hu-HU,hu;q=0.9,en;q=0.8");
+        assert_eq!(accept_language("hu_HU.UTF-8"), "hu-HU,hu;q=0.9,en;q=0.8");
+        assert_eq!(accept_language("en-US"), "en-US,en;q=0.9");
+        assert_eq!(accept_language("C"), "en");
     }
 }

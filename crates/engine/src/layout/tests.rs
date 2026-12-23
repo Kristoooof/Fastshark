@@ -10,7 +10,12 @@ struct Mono;
 
 impl TextBackend for Mono {
     fn shape(&self, text: &str, s: &ComputedStyle) -> Arc<Shaped> {
-        Arc::new(Shaped { glyphs: Box::default(), width: 10.0 * text.chars().count() as f32, size: s.font_size })
+        Arc::new(Shaped {
+            text: text.into(),
+            glyphs: Box::default(),
+            width: 10.0 * text.chars().count() as f32,
+            size: s.font_size,
+        })
     }
     fn metrics(&self, _: &ComputedStyle) -> Metrics {
         Metrics { ascent: 8.0, descent: 2.0, line_gap: 0.0, x_height: 4.0, underline_offset: 1.0, underline_size: 1.0 }

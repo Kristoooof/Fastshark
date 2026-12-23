@@ -1,0 +1,131 @@
+//! What survives a restart: cookies, bookmarks and the disk cache.
+
+use fastshark_engine::cache::Cache;
+use fastshark_engine::{Engine, Url};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+pub struct Bookmark {
+    pub url: Url,
+    pub title: String,
+}
+
+#[derive(Default)]
+pub struct Profile {
+    /// `None` keeps everything in memory only.
+    dir: Option<PathBuf>,
+    /// Held while running. A second browser window started separately has no
+    /// lock and does not write cookies, or the two would overwrite each other.
+    lock: Option<fs::File>,
+    bookmarks: Mutex<Vec<Bookmark>>,
+}
+
+/// Replaces the file in one step, so a crash cannot leave half of it.
+fn write(path: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut options = fs::File::options();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600); // cookies are as good as passwords
+    }
+    let mut f = options.open(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(tmp, path)
+}
+
+fn parse_bookmarks(text: &str) -> Vec<Bookmark> {
+    let one = |l: &str| {
+        let (url, title) = l.split_once('\t')?;
+        Some(Bookmark { url: Url::parse(url).ok()?, title: title.to_string() })
+    };
+    text.lines().filter_map(one).collect()
+}
+
+impl Profile {
+    pub fn default_dir() -> Option<PathBuf> {
+        Some(dirs::data_local_dir()?.join("Fastshark"))
+    }
+
+    pub fn open(dir: PathBuf, engine: &mut Engine) -> Result<Profile, String> {
+        let fail = |e: std::io::Error| format!("{}: {e}", dir.display());
+        fs::create_dir_all(&dir).map_err(fail)?;
+        let lock = fs::File::options().write(true).create(true).truncate(false).open(dir.join("lock")).map_err(fail)?;
+        let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_default();
+        engine.net.cookies.load(&read("cookies.txt"));
+        engine.net.cache = Cache::new(dir.join("cache"));
+        engine.net.downloads.dir = dirs::download_dir().or_else(|| Some(dirs::home_dir()?.join("Downloads")));
+        let bookmarks = Mutex::new(parse_bookmarks(&read("bookmarks.txt")));
+        let lock = lock.try_lock().is_ok().then_some(lock);
+        Ok(Profile { dir: Some(dir), lock, bookmarks })
+    }
+
+    /// Writes the cookies if they changed.
+    pub fn save(&self, engine: &Engine) {
+        if let (Some(dir), Some(_)) = (&self.dir, &self.lock)
+            && let Some(text) = engine.net.cookies.to_save()
+            && let Err(e) = write(&dir.join("cookies.txt"), &text)
+        {
+            eprintln!("fastshark: a sütik mentése nem sikerült: {e}");
+        }
+    }
+
+    pub fn bookmarks(&self) -> MutexGuard<'_, Vec<Bookmark>> {
+        self.bookmarks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn is_bookmarked(&self, url: &Url) -> bool {
+        self.bookmarks().iter().any(|b| b.url == *url)
+    }
+
+    /// Adds or removes a bookmark. `None` as title only removes.
+    pub fn set_bookmark(&self, url: &Url, title: Option<&str>) -> Result<(), String> {
+        let mut all = self.bookmarks();
+        let path = self.dir.as_ref().map(|d| d.join("bookmarks.txt"));
+        if let Some(Ok(text)) = path.as_ref().map(fs::read_to_string) {
+            // Another browser window may have changed them.
+            *all = parse_bookmarks(&text);
+        }
+        all.retain(|b| b.url != *url);
+        if let Some(title) = title {
+            let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+            all.push(Bookmark { url: url.clone(), title });
+        }
+        let text: String = all.iter().map(|b| format!("{}\t{}\n", b.url, b.title)).collect();
+        path.map_or(Ok(()), |p| write(&p, &text).map_err(|e| format!("A könyvjelzők mentése nem sikerült: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surviving_a_restart() {
+        let dir = std::env::temp_dir().join(format!("fastshark-profile-{}", std::process::id()));
+        let u = Url::parse("https://a.com/x").expect("url");
+        let mut e = Engine::new(0);
+        let p = Profile::open(dir.clone(), &mut e).expect("profile");
+        p.set_bookmark(&u, Some("Egy\tcím\n")).expect("saved");
+        e.net.cookies.set("a=1; Max-Age=1000", &u, "a.com");
+        p.save(&e);
+        let mut second = Engine::new(0);
+        let q = Profile::open(dir.clone(), &mut second).expect("profile");
+        assert!(q.lock.is_none() && q.is_bookmarked(&u) && q.bookmarks()[0].title == "Egy cím");
+        second.net.cookies.clear(None);
+        q.save(&second); // has no effect
+        drop((p, q));
+        let mut third = Engine::new(0);
+        let r = Profile::open(dir.clone(), &mut third).expect("profile");
+        assert_eq!(third.net.cookies.sites(), [("a.com".to_string(), 1)]);
+        r.set_bookmark(&u, None).expect("saved");
+        assert!(!r.is_bookmarked(&u));
+        drop(r);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+}

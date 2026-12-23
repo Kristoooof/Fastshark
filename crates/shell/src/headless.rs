@@ -1,6 +1,7 @@
 //! Rendering without a window: screenshots and memory measurements.
 
 use crate::internal;
+use crate::profile::Profile;
 use fastshark_engine::paint::{Canvas, Painter, Rect};
 use fastshark_engine::{Engine, Url, View, Viewport, image};
 use std::path::Path;
@@ -23,7 +24,7 @@ impl Options {
 }
 
 fn open(engine: &Engine, url: &Url, o: &Options) -> Result<View, String> {
-    let page = internal::open(engine, url)?;
+    let page = internal::open(engine, &Profile::default(), &url.clone().into()).map_err(|e| e.to_string())?;
     page.load_resources(engine, o.viewport(), &Default::default(), || {});
     Ok(page.view(engine, o.viewport(), &Default::default()))
 }

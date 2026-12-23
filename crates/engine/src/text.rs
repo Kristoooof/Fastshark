@@ -36,6 +36,8 @@ pub struct Glyph {
 /// A shaped piece of text without line break opportunities.
 #[derive(Debug, PartialEq)]
 pub struct Shaped {
+    /// For searching and copying.
+    pub text: Arc<str>,
     pub glyphs: Box<[Glyph]>,
     pub width: f32,
     pub size: f32,
@@ -211,7 +213,7 @@ struct Inner {
     sets: Vec<Weak<FontSet>>,
     specs: HashMap<SpecKey, u32>,
     spec_list: Vec<Spec>,
-    words: HashMap<u32, HashMap<Box<str>, Arc<Shaped>>>,
+    words: HashMap<u32, HashMap<Arc<str>, Arc<Shaped>>>,
     word_count: usize,
     glyphs: HashMap<GlyphKey, Option<Arc<GlyphImage>>>,
     glyph_bytes: usize,
@@ -384,13 +386,14 @@ impl Inner {
         if let Some(s) = self.words.get(&spec).and_then(|w| w.get(text)) {
             return s.clone();
         }
-        let shaped = Arc::new(self.shape(text, spec, style));
+        let text: Arc<str> = text.into();
+        let shaped = Arc::new(self.shape(&text, spec, style));
         if self.word_count >= MAX_WORDS {
             self.words.clear();
             self.word_count = 0;
         }
         self.word_count += 1;
-        self.words.entry(spec).or_default().insert(text.into(), shaped.clone());
+        self.words.entry(spec).or_default().insert(text, shaped.clone());
         shaped
     }
 
@@ -617,13 +620,14 @@ impl Inner {
         found.unwrap_or(first)
     }
 
-    fn shape(&mut self, text: &str, spec: u32, style: &ComputedStyle) -> Shaped {
+    fn shape(&mut self, source: &Arc<str>, spec: u32, style: &ComputedStyle) -> Shaped {
+        let text: &str = source;
         let faces = self.spec_list[spec as usize].faces.clone();
         let (bold, italic, size) = (style.font_weight >= 600, style.italic, style.font_size);
         let mut glyphs = Vec::with_capacity(text.len());
         let mut x = 0.0;
         if faces.is_empty() || size <= 0.0 {
-            return Shaped { glyphs: Box::default(), width: 0.0, size };
+            return Shaped { text: source.clone(), glyphs: Box::default(), width: 0.0, size };
         }
         // Split into runs of one font; marks and joiners stay with their base.
         let mut runs: Vec<(u16, usize)> = Vec::new();
@@ -663,7 +667,7 @@ impl Inner {
                 x += style.letter_spacing;
             });
         }
-        Shaped { glyphs: glyphs.into(), width: x, size }
+        Shaped { text: source.clone(), glyphs: glyphs.into(), width: x, size }
     }
 
     fn glyph(&mut self, font: u16, glyph: u16, size: f32, sub: u8) -> Option<Arc<GlyphImage>> {

@@ -2,6 +2,7 @@
 //! document itself stays unchanged, so other tabs can keep sharing it.
 
 use crate::dom::{Document, NodeId};
+use crate::net::Post;
 use std::collections::HashMap;
 use url::Url;
 
@@ -178,50 +179,98 @@ impl State {
         }
     }
 
-    /// Address that submitting the form of `id` leads to. `None` without a
-    /// form; an error text for methods that are not supported yet.
-    pub fn submit(&self, doc: &Document, base: &Url, id: NodeId) -> Option<Result<Url, String>> {
+    /// What submitting the form around `id` sends. `None` without a form or
+    /// when only a script could handle it.
+    pub fn submit(
+        &self,
+        doc: &Document,
+        base: &Url,
+        encoding: &'static encoding_rs::Encoding,
+        id: NodeId,
+    ) -> Option<(Url, Option<Post>)> {
         let form = form_of(doc, id)?;
-        let method = doc.attr(form, "method").unwrap_or("get");
-        if !method.eq_ignore_ascii_case("get") {
-            return Some(Err("Az adatok elküldése (POST) a következő lépésben készül el.".into()));
+        // A button may override the settings of its form.
+        let button = control(doc, id) == Some(Control::Submit);
+        let setting = |own: &str, name: &str| {
+            doc.attr(id, own).filter(|_| button).or_else(|| doc.attr(form, name)).unwrap_or_default().trim().to_string()
+        };
+        let method = setting("formmethod", "method").to_ascii_lowercase();
+        let mut url = base.join(&setting("formaction", "action")).ok()?;
+        if method == "dialog" || !matches!(url.scheme(), "http" | "https" | "file" | "fastshark") {
+            return None;
         }
-        let mut url = base.join(doc.attr(form, "action").unwrap_or_default().trim()).ok()?;
-        url.set_fragment(None);
-        {
-            let mut query = url.query_pairs_mut();
-            query.clear();
-            for n in doc.descendants(Document::ROOT).filter(|n| form_of(doc, *n) == Some(form)) {
-                let Some(name) = doc.attr(n, "name").filter(|n| !n.is_empty()) else { continue };
-                let hidden = doc.attr(n, "type").is_some_and(|t| t.eq_ignore_ascii_case("hidden"));
-                let value = match control(doc, n) {
-                    _ if doc.attr(n, "disabled").is_some() => continue,
-                    _ if hidden => self.value(doc, n),
-                    Some(Control::Text { .. }) => self.value(doc, n),
-                    Some(Control::Check | Control::Radio) => {
-                        if self.attr(doc, n, "checked").is_none() {
-                            continue;
-                        }
-                        doc.attr(n, "value").unwrap_or("on").to_string()
-                    }
-                    Some(Control::Select) => match self.selected(doc, n) {
-                        Some(o) => {
-                            doc.attr(o, "value").map_or_else(|| doc.text_content(o).trim().to_string(), str::to_string)
-                        }
-                        None => continue,
-                    },
-                    // Only the button that was pressed counts.
-                    Some(Control::Submit) if n == id => doc.attr(n, "value").unwrap_or_default().to_string(),
-                    _ => continue,
-                };
-                query.append_pair(name, &value);
-            }
+        let fields = self.fields(doc, form, id);
+        let encode = |s: &str| encoding.encode(s).0.into_owned();
+        let pairs = || {
+            let part = |s: &str| url::form_urlencoded::byte_serialize(&encode(s)).collect::<String>();
+            fields.iter().map(|(n, v)| format!("{}={}", part(n), part(v))).collect::<Vec<_>>().join("&")
+        };
+        if method != "post" {
+            url.set_fragment(None);
+            let query = pairs();
+            url.set_query((!query.is_empty()).then_some(&query));
+            return Some((url, None));
         }
-        if url.query() == Some("") {
-            url.set_query(None);
-        }
-        Some(Ok(url))
+        let post = if setting("formenctype", "enctype").eq_ignore_ascii_case("multipart/form-data") {
+            multipart(&fields, encode)
+        } else {
+            Post { content_type: "application/x-www-form-urlencoded".into(), body: pairs().into_bytes() }
+        };
+        Some((url, Some(post)))
     }
+
+    /// Names and values of a form, in document order.
+    fn fields(&self, doc: &Document, form: NodeId, pressed: NodeId) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for n in doc.descendants(Document::ROOT).filter(|n| form_of(doc, *n) == Some(form)) {
+            let Some(name) = doc.attr(n, "name").filter(|n| !n.is_empty()) else { continue };
+            let fieldset = doc.closest(n, "fieldset").is_some_and(|f| doc.attr(f, "disabled").is_some());
+            let hidden = doc.attr(n, "type").is_some_and(|t| t.eq_ignore_ascii_case("hidden"));
+            let value = match control(doc, n) {
+                _ if fieldset || doc.attr(n, "disabled").is_some() => continue,
+                _ if hidden && doc.tag(n) == Some("input") => self.value(doc, n),
+                Some(Control::Text { .. }) => self.value(doc, n),
+                Some(Control::Check | Control::Radio) => {
+                    if self.attr(doc, n, "checked").is_none() {
+                        continue;
+                    }
+                    doc.attr(n, "value").unwrap_or("on").to_string()
+                }
+                Some(Control::Select) => match self.selected(doc, n) {
+                    Some(o) => {
+                        doc.attr(o, "value").map_or_else(|| doc.text_content(o).trim().to_string(), str::to_string)
+                    }
+                    None => continue,
+                },
+                // Only the button that was pressed counts.
+                Some(Control::Submit) if n == pressed => doc.attr(n, "value").unwrap_or_default().to_string(),
+                _ => continue,
+            };
+            // Line ends travel as CR LF.
+            out.push((name.to_string(), value.replace("\r\n", "\n").replace('\n', "\r\n")));
+        }
+        out
+    }
+}
+
+fn multipart(fields: &[(String, String)], encode: impl Fn(&str) -> Vec<u8>) -> Post {
+    // The boundary must not occur in the data; its hash cannot be guessed by it.
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    fields.iter().for_each(|(n, v)| hash.update(format!("{n}\n{v}\n")));
+    let hash: String = hash.finalize()[..12].iter().map(|b| format!("{b:02x}")).collect();
+    let boundary = format!("----Fastshark{hash}");
+    let mut body = Vec::new();
+    for (n, v) in fields {
+        let name = n.replace('"', "%22").replace(['\r', '\n'], "%0A");
+        body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"").bytes());
+        body.extend(encode(&name));
+        body.extend(b"\"\r\n\r\n");
+        body.extend(encode(v));
+        body.extend(b"\r\n");
+    }
+    body.extend(format!("--{boundary}--\r\n").bytes());
+    Post { content_type: format!("multipart/form-data; boundary={boundary}"), body }
 }
 
 #[cfg(test)]
@@ -230,12 +279,20 @@ mod tests {
     use crate::html;
 
     #[test]
+    fn multipart_forms() {
+        let p = multipart(&[("a\"b".into(), "é".into())], |s| s.as_bytes().to_vec());
+        let b = p.content_type.split_once("boundary=").expect("boundary").1;
+        let want = format!("--{b}\r\nContent-Disposition: form-data; name=\"a%22b\"\r\n\r\né\r\n--{b}--\r\n");
+        assert_eq!(String::from_utf8(p.body).expect("utf-8"), want);
+    }
+
+    #[test]
     fn forms() {
         let doc = html::parse(
             "<form action='/s?old=1#x'><label for=q>K</label><input id=q name=q value=a><input type=hidden name=h value=1>
              <input type=checkbox name=c><input type=radio name=r value=1 checked><input type=radio name=r value=2 id=r2>
              <select name=s><option>x<option value=yy>y</select><button name=b value=go>OK</button><input name=no disabled></form>
-             <details><summary>s</summary></details><form method=post><input id=p></form>",
+             <details><summary>s</summary></details><form method=post><input id=p name=pw></form>",
         );
         let find = |f: &dyn Fn(NodeId) -> bool| doc.descendants(Document::ROOT).find(|n| f(*n)).expect("node");
         let id = |v: &str| find(&|n| doc.attr(n, "id") == Some(v));
@@ -247,11 +304,15 @@ mod tests {
         s.set(id("q"), "value", Some("á b".into()));
         s.toggle(&doc, id("r2"), Control::Radio);
         s.toggle(&doc, tag("select"), Control::Select);
-        let url = s.submit(&doc, &base, tag("button")).expect("form").expect("get");
-        assert_eq!(url.as_str(), "https://a.com/s?q=%C3%A1+b&h=1&r=2&s=yy&b=go");
+        let (url, post) = s.submit(&doc, &base, encoding_rs::UTF_8, tag("button")).expect("form");
+        assert_eq!((url.as_str(), post), ("https://a.com/s?q=%C3%A1+b&h=1&r=2&s=yy&b=go", None));
+        let (url, _) = s.submit(&doc, &base, encoding_rs::WINDOWS_1250, id("q")).expect("form");
+        assert_eq!(url.query(), Some("q=%E1+b&h=1&r=2&s=yy"));
         s.toggle(&doc, tag("summary"), Control::Summary);
         assert_eq!(s.attr(&doc, tag("details"), "open"), Some(""));
-        assert!(s.submit(&doc, &base, id("p")).expect("form").is_err());
+        s.set(id("p"), "value", Some("x&\ny".into()));
+        let (url, post) = s.submit(&doc, &base, encoding_rs::UTF_8, id("p")).expect("form");
+        assert_eq!((url.as_str(), post.map(|p| p.body)), ("https://a.com/b", Some(b"pw=x%26%0D%0Ay".to_vec())));
         assert!(!s.is_default() && State::default().is_default());
         assert_eq!(next_field(&doc, Some(id("p")), false), Some(id("q")));
     }

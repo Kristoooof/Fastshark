@@ -1,7 +1,9 @@
 //! Built-in pages and address bar parsing.
 
 use crate::headless::rss_mb;
-use fastshark_engine::{Engine, Page, Url, page};
+use crate::profile::Profile;
+use fastshark_engine::downloads::Download;
+use fastshark_engine::{Engine, Error, Navigation, Page, Url, page};
 use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -13,15 +15,193 @@ pub fn start_url() -> Url {
     Url::parse(START).expect("constant address")
 }
 
-/// Loads any address, including the built-in ones.
-pub fn open(engine: &Engine, url: &Url) -> Result<Arc<Page>, String> {
+pub fn downloads_url() -> Url {
+    Url::parse("fastshark://downloads").expect("constant address")
+}
+
+/// Loads any address, including the built-in ones. Web pages cannot open
+/// those, so their commands (`?remove=…`) always come from the user.
+pub fn open(engine: &Engine, profile: &Profile, to: &Navigation) -> Result<Arc<Page>, Error> {
+    let url = &to.url;
     if url.scheme() != "fastshark" {
-        return page::load(engine, url);
+        return page::load(engine, to);
     }
-    match url.host_str() {
-        Some("start") => Ok(page::from_html(engine, url, include_str!("start.html"))),
-        Some("memory") => Ok(page::from_html(engine, url, &memory_page(engine))),
-        _ => Err("Nincs ilyen beépített oldal.".into()),
+    let name = url.host_str().unwrap_or_default();
+    // The commands do not belong to the address of the page.
+    let address = Url::parse(&format!("fastshark://{name}")).unwrap_or_else(|_| start_url());
+    let commands = url.query_pairs();
+    let html = match name {
+        "start" => {
+            for (_, v) in commands.filter(|c| c.0 == "remove") {
+                if let Ok(u) = Url::parse(&v) {
+                    profile.set_bookmark(&u, None)?;
+                }
+            }
+            include_str!("start.html").replace("{bookmarks}", &bookmarks(profile))
+        }
+        "downloads" => {
+            for (k, v) in commands {
+                let find = |d: &Arc<Download>| d.id.to_string() == v;
+                match (engine.net.downloads.list().into_iter().find(find), k.as_ref()) {
+                    (Some(d), "cancel") => d.cancel.store(true, Ordering::Relaxed),
+                    (Some(d), "show") => show_in_folder(&d.path),
+                    _ => {}
+                }
+            }
+            downloads_page(engine)
+        }
+        "data" => {
+            for (k, v) in commands {
+                match (k.as_ref(), v.as_ref()) {
+                    ("site", s) => engine.net.cookies.clear(Some(s)),
+                    ("all", "cookies") => engine.net.cookies.clear(None),
+                    ("all", "cache") => engine.net.cache.iter().for_each(|c| c.clear()),
+                    _ => {}
+                }
+            }
+            profile.save(engine);
+            data_page(engine)
+        }
+        "memory" => memory_page(engine),
+        _ => return Err("Nincs ilyen beépített oldal.".to_string().into()),
+    };
+    Ok(page::from_html(engine, &address, &html))
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;")
+}
+
+fn command(page: &str, name: &str, value: &str) -> String {
+    let mut u = Url::parse("fastshark://x").expect("constant address");
+    let _ = u.set_host(Some(page));
+    u.query_pairs_mut().append_pair(name, value);
+    escape(u.as_str())
+}
+
+fn bookmarks(profile: &Profile) -> String {
+    let all = profile.bookmarks();
+    if all.is_empty() {
+        return "<p class=none>Még nincs könyvjelződ. A <kbd>Ctrl</kbd> <kbd>D</kbd> menti a megnyitott oldalt.</p>"
+            .into();
+    }
+    let mut out = String::from("<ul>");
+    for b in all.iter() {
+        let title = if b.title.is_empty() { b.url.as_str() } else { &b.title };
+        let _ = write!(
+            out,
+            "<li><a href=\"{}\">{}</a><a class=x href=\"{}\">Törlés</a>",
+            escape(b.url.as_str()),
+            escape(title),
+            command("start", "remove", b.url.as_str())
+        );
+    }
+    out + "</ul>"
+}
+
+/// `12,3 MB`
+pub fn size(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} bájt"),
+        1024..1_048_576 => format!("{} KB", bytes / 1024),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0).replace('.', ","),
+    }
+}
+
+pub fn progress(d: &Download) -> String {
+    let done = size(d.done.load(Ordering::Relaxed));
+    match (d.result(), d.total) {
+        (Some(Ok(())), _) => format!("Kész, {done}"),
+        (Some(Err(why)), _) => format!("Nem sikerült: {why}"),
+        (None, Some(t)) => format!("{done} / {}", size(t)),
+        (None, None) => done,
+    }
+}
+
+const LIST_STYLE: &str = "<!doctype html><html lang=hu><style>\
+    body{font:15px/1.5 system-ui,sans-serif;color:#1d2b33;max-width:760px;margin:40px auto;padding:0 24px}\
+    h1{font-size:28px;margin:0 0 16px}h2{font-size:18px;margin:32px 0 8px}p{color:#54666f;margin:0 0 16px}\
+    table{width:100%;border-collapse:collapse}td{padding:9px 8px 9px 0;border-bottom:1px solid #d8e0e4;overflow-wrap:anywhere}\
+    td+td{color:#54666f;white-space:nowrap}td:last-child{text-align:right;padding-right:0}a{color:#00658a}</style>";
+
+fn downloads_page(engine: &Engine) -> String {
+    let list = engine.net.downloads.list();
+    let mut out = format!("{LIST_STYLE}<title>Letöltések</title><h1>Letöltések</h1>");
+    if list.iter().any(|d| d.result().is_none()) {
+        out.push_str("<meta http-equiv=refresh content=1>");
+    }
+    if list.is_empty() {
+        out.push_str("<p>Mióta elindítottad a böngészőt, nem töltöttél le semmit.");
+        return out;
+    }
+    out.push_str("<table>");
+    for d in list.iter().rev() {
+        let id = d.id.to_string();
+        let link = match d.result() {
+            None => format!("<a href=\"{}\">Megszakítás</a>", command("downloads", "cancel", &id)),
+            Some(Ok(())) => format!("<a href=\"{}\">Megnyitás mappában</a>", command("downloads", "show", &id)),
+            Some(Err(_)) => format!("<a href=\"{}\">Újra</a>", escape(d.url.as_str())),
+        };
+        let _ = write!(out, "<tr><td>{}<td>{}<td>{link}", escape(&d.name()), escape(&progress(d)));
+    }
+    out + "</table>"
+}
+
+fn data_page(engine: &Engine) -> String {
+    let mut out = format!("{LIST_STYLE}<title>Webhelyek adatai</title><h1>Webhelyek adatai</h1>");
+    let sites = engine.net.cookies.sites();
+    out.push_str("<h2>Sütik</h2><p>A sütik tartanak bejelentkezve. Minden webhely csak a sajátjait látja.</p>");
+    if sites.is_empty() {
+        out.push_str("<p>Egyik webhely sem tárol sütit.</p>");
+    } else {
+        out.push_str("<table>");
+        for (site, n) in &sites {
+            let link = command("data", "site", site);
+            let _ = write!(out, "<tr><td>{}<td>{n} süti<td><a href=\"{link}\">Törlés</a>", escape(site));
+        }
+        let _ = write!(
+            out,
+            "</table><p style='margin-top:16px'><a href=\"{}\">Minden süti törlése</a></p>",
+            command("data", "all", "cookies")
+        );
+    }
+    if let Some(c) = &engine.net.cache {
+        let _ = write!(
+            out,
+            "<h2>Gyorsítótár</h2><p>Letöltött képek és stílusok, hogy a már látott oldalak gyorsabban nyíljanak meg: {}.</p>\
+             <p><a href=\"{}\">Gyorsítótár ürítése</a></p>",
+            size(c.size()),
+            command("data", "all", "cache")
+        );
+    }
+    out
+}
+
+/// Opens the system's file manager with the file selected where possible.
+fn show_in_folder(path: &Path) {
+    let folder = path.parent().unwrap_or(path);
+    let mut c = std::process::Command::new(if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    });
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Its own quoting rules; file names cannot contain quotes on Windows.
+        c.raw_arg(format!("/select,\"{}\"", path.display()));
+        let _ = folder;
+    }
+    #[cfg(not(windows))]
+    if cfg!(target_os = "macos") {
+        c.arg("-R").arg(path);
+    } else {
+        c.arg(folder);
+    }
+    if let Ok(mut child) = c.spawn() {
+        std::thread::spawn(move || child.wait());
     }
 }
 
@@ -128,6 +308,30 @@ fn memory_page(engine: &Engine) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn built_in_pages() {
+        let (e, p) = (Engine::new(0), Profile::default());
+        let bad = Url::parse("https://a.com/?\"<b>").expect("url");
+        p.set_bookmark(&bad, Some("<i>&\"")).expect("saved");
+        let get = |u: &str| open(&e, &p, &Url::parse(u).expect("url").into()).map_err(|e| e.to_string());
+        let text = |p: &Page| p.doc.text_content(fastshark_engine::dom::Document::ROOT);
+        let start = get(START).expect("page");
+        assert!(text(&start).contains("<i>&\""));
+        let is_remove = |n: &_| start.link(*n).filter(|u| u.query().is_some_and(|q| q.starts_with("remove")));
+        let remove =
+            start.doc.descendants(fastshark_engine::dom::Document::ROOT).find_map(|n| is_remove(&n)).expect("link");
+        assert_eq!(get(remove.as_str()).expect("page").url.as_str(), START);
+        assert!(p.bookmarks().is_empty());
+        e.net.cookies.set("a=1", &bad, "a.com");
+        assert!(text(&get("fastshark://data").expect("page")).contains("a.com"));
+        get("fastshark://data?site=a.com").expect("page");
+        assert!(e.net.cookies.sites().is_empty());
+        assert!(
+            get("fastshark://downloads").is_ok() && get("fastshark://memory").is_ok() && get("fastshark://x").is_err()
+        );
+        assert_eq!((size(5), size(2048), size(1_572_864)), ("5 bájt".into(), "2 KB".into(), "1,5 MB".into()));
+    }
 
     #[test]
     fn addresses() {

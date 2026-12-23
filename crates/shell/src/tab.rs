@@ -3,13 +3,23 @@
 use crate::chrome::TextField;
 use fastshark_engine::dom::NodeId;
 use fastshark_engine::layout::Scrolls;
-use fastshark_engine::{Page, State, Url, View};
+use fastshark_engine::select::Place;
+use fastshark_engine::{Navigation, Page, State, Url, View};
 use std::sync::Arc;
 use std::time::Instant;
 
 pub struct Entry {
-    pub url: Url,
+    pub to: Navigation,
     pub scroll: f32,
+    /// The answer to a form is kept, because asking for it again would send
+    /// the form again.
+    pub answer: Option<Arc<Page>>,
+}
+
+impl Entry {
+    fn new(to: Navigation) -> Entry {
+        Entry { to, scroll: 0.0, answer: None }
+    }
 }
 
 pub struct Field {
@@ -34,6 +44,10 @@ pub struct Tab {
     pub field: Option<Field>,
     /// Number of the load in progress; answers to older ones are ignored.
     pub loading: Option<u64>,
+    /// The page asked to go somewhere by itself.
+    pub refresh: Option<(Instant, Url)>,
+    /// Where selecting started and where it is now.
+    pub selection: Option<(Place, Place)>,
     pub hidden_since: Instant,
 }
 
@@ -50,12 +64,14 @@ impl Tab {
             state: Arc::default(),
             field: None,
             loading: None,
+            refresh: None,
+            selection: None,
             hidden_since: Instant::now(),
         }
     }
 
     pub fn url(&self) -> Option<&Url> {
-        self.history.get(self.position).map(|e| &e.url)
+        self.history.get(self.position).map(|e| &e.to.url)
     }
 
     pub fn title(&self) -> String {
@@ -70,18 +86,28 @@ impl Tab {
     }
 
     /// Adds a new entry, discarding everything "forward" of the current one.
-    pub fn push(&mut self, url: Url) {
+    pub fn push(&mut self, to: Navigation) {
         if let Some(e) = self.history.get_mut(self.position) {
             e.scroll = self.scroll;
             self.history.truncate(self.position + 1);
             self.position += 1;
         }
-        self.history.push(Entry { url, scroll: 0.0 });
+        self.history.push(Entry::new(to));
         // Endless redirect-like clicking must not grow without bound.
         if self.history.len() > 200 {
             self.history.remove(0);
             self.position -= 1;
         }
+    }
+
+    /// Takes back the last `push`. Returns false if it was the only entry.
+    pub fn undo_push(&mut self) -> bool {
+        if self.position == 0 {
+            return false;
+        }
+        self.history.truncate(self.position);
+        self.position -= 1;
+        true
     }
 
     pub fn can_go(&self, step: isize) -> bool {
@@ -112,15 +138,17 @@ mod tests {
         let u = |s: &str| Url::parse(&format!("https://{s}/")).expect("url");
         let mut t = Tab::new(1);
         assert!(!t.can_go(-1) && !t.can_go(1));
-        t.push(u("a"));
-        t.push(u("b"));
+        t.push(u("a").into());
+        t.push(u("b").into());
         t.scroll = 50.0;
-        t.push(u("c"));
+        t.push(u("c").into());
         assert_eq!(t.go(-1), Some(u("b")));
         assert_eq!(t.history[t.position].scroll, 50.0);
         assert!(t.can_go(1));
-        t.push(u("d"));
+        t.push(u("d").into());
         assert!(!t.can_go(1));
+        t.push(u("download").into());
+        assert!(t.undo_push() && t.url() == Some(&u("d")));
         assert_eq!(t.go(-2), Some(u("a")));
         assert_eq!(t.go(-1), None);
     }

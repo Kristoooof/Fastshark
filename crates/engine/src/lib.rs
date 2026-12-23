@@ -3,8 +3,11 @@
 //! The crate has no window and no global state besides caches, so it runs the
 //! same way in the browser shell, in tests and headless.
 
+pub mod cache;
+pub mod cookies;
 pub mod css;
 pub mod dom;
+pub mod downloads;
 mod effects;
 pub mod html;
 pub mod image;
@@ -12,14 +15,17 @@ pub mod layout;
 pub mod net;
 pub mod page;
 pub mod paint;
+pub mod select;
 pub mod state;
 pub mod store;
 pub mod style;
 pub mod svg;
 pub mod text;
+pub mod time;
 
 pub use css::sheet::Viewport;
-pub use page::{Engine, Page, View};
+pub use net::Error;
+pub use page::{Engine, Navigation, Page, View};
 pub use state::State;
 pub use url::Url;
 
