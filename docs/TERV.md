@@ -30,15 +30,17 @@ A mai webalkalmazásoknál a jobb oldali oszlop is nagy, ezért a megosztás ön
 6. **Nincs felesleges másolat.** Az oldal közvetlenül az ablak pufferébe rajzolódik, rétegek és GPU-folyamat nélkül.
    Ha nem történik semmi, a program alszik.
 
-### Mérés (1. lépés)
+### Mérés (2. lépés)
 
-Egy valódi, kb. 330 kB-os HTML-ű oldal helyi másolata, 1280 × 800, Linux:
+Egy valódi, kb. 330 kB-os HTML-ű oldal helyi másolata webbetűkkel, 1280 × 800, Linux:
 
 | | 1 lap | 20 azonos lap | 20 különböző lap, egy webhely |
 | --- | ---: | ---: | ---: |
-| Fastshark, közös tárral | 25 MB | **25 MB** | **79 MB** |
-| Fastshark, megosztás nélkül | 25 MB | 154 MB | 154 MB |
+| Fastshark, közös tárral | 33 MB | **33 MB** | **101 MB** |
+| Fastshark, megosztás nélkül | 33 MB | 208 MB | nem mértük |
 | Chromium, JavaScript kikapcsolva | 357 MB | 1322 MB | nem mértük |
+
+Az 1. lépés óta egy lap 25-ről 33 MB-ra nőtt: ez a kicsomagolt webbetűk és az ikonok ára.
 
 A Chromium száma nem teljesen igazságos: abban benne van a JavaScript-motor, a videó, a homokozó és sok minden más,
 ami itt még hiányzik. A Fastshark száma nőni fog; a cél, hogy a különbség nagy része megmaradjon.
@@ -47,8 +49,8 @@ ami itt még hiányzik. A Fastshark száma nőni fog; a cél, hogy a különbsé
 
 **Saját:** HTML- és CSS-elemző, stílusszámítás, elrendezés, rajzolás, közös tár, felület.
 
-**Kész könyvtár:** titkosítás (rustls), HTTP (ureq), ablak (winit), betűk alakítása (swash), képformátumok (image),
-nyilvános végződések listája (psl). Ezek egyike sem böngészőmotor. A titkosítást sajátként megírni veszélyes volna.
+**Kész könyvtár:** titkosítás (rustls), HTTP (ureq), ablak (winit), betűk alakítása (swash) és kicsomagolása (wuff),
+képformátumok (image), SVG-rajzolás (resvg), nyilvános végződések listája (psl). Ezek egyike sem böngészőmotor. A titkosítást sajátként megírni veszélyes volna.
 
 ## Lépések
 
@@ -58,14 +60,26 @@ Minden lépés végén használható program van. Akkor kész egy lépés, ha a 
 HTML, CSS (változók, `calc()`, médialekérdezések, rétegek), blokk-, sor-, flex- és táblázatos elrendezés, képek,
 lapok, közös tár, képernyőkép- és mérőmód, automatikus build.
 
-### 2. Látvány
-Webbetűk (`@font-face`, WOFF2), SVG, grid, `float`, háttérképek, árnyék, `transform`, belső görgetés, `:hover`, gépelés
-űrlapmezőbe.
-**Feltétel:** 10 kiválasztott oldal képernyőképe JavaScript nélkül 3%-on belül egyezik a Chromiuméval. Ez most az
-egyszerű tesztoldalon teljesül (0,6%), három valódi oldalon 6–9% az eltérés, főleg a hiányzó webbetűk és ikonok miatt.
+### 2. Látvány – kész
+Webbetűk (`@font-face`, WOFF2), SVG, rács, `float`, háttérképek, átmenetek, árnyék, szűrők, `transform`, maszkok, ragadós
+fejlécek, belső görgetés, `:hover`, gépelés űrlapmezőbe és a kereső jellegű (GET) űrlapok elküldése.
+**Feltétel:** 10 kiválasztott oldal képernyőképe JavaScript nélkül 3%-on belül egyezik a Chromiuméval. **Teljesül:**
+
+| Oldal | Eltérő képpont |
+| --- | ---: |
+| hex.pm | 0,3% |
+| rubygems.org, packagist.org, nodejs.org/api/fs.html | 0,9% |
+| pub.dev | 1,2% |
+| cpan.org, nodejs.org | 1,5% |
+| hackage.haskell.org/package/base | 1,7% |
+| vikingo.hu | 1,9% |
+| nodejs.org/en/about | 3,0% |
+
+Az első képernyőt mérjük (1100 × 900). Az a képpont számít eltérőnek, amelynek a fényessége több mint 48 egységgel
+(a 255-ből) más. A lista szándékosan JavaScript nélkül is működő oldalakból áll.
 
 ### 3. Használható böngésző
-Sütik (webhelyenként elválasztva), űrlapküldés, lemezes gyorsítótár, HTTP/2, letöltés, könyvjelzők, keresés az oldalon,
+Sütik (webhelyenként elválasztva), POST-űrlapok, lemezes gyorsítótár, HTTP/2, letöltés, könyvjelzők, keresés az oldalon,
 szövegkijelölés, jobbról balra írás.
 **Feltétel:** be lehet jelentkezni egy JavaScript nélküli oldalra, és a napi olvasás kényelmes.
 
@@ -102,7 +116,9 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 - JIT-fordító nélkül a nehéz webalkalmazások lassabbak lesznek, mint Chrome-ban. Ez a kis memória ára.
 - A Netflix és társai másolásvédelme (Widevine) engedélyhez kötött; független böngésző ritkán kapja meg.
 
-## Az 1. lépés ismert hiányai
+## Ismert hiányok
 
-Nincs webbetű, SVG, grid (a rácsok egymás alá kerülnek), `float`, háttérkép, animáció; az űrlapok látszanak, de nem
-kitölthetők; a szöveg nem jelölhető ki; a túl széles oldal vízszintesen nem görgethető; nincs süti és lemezes gyorsítótár.
+Nincs animáció és áttűnés, `:active`, beágyazott CSS-szabály (`&`), `@container`, többhasábos szöveg, jobbról balra írás;
+a szöveg nem jelölhető ki; a túl széles oldal vízszintesen nem görgethető; a POST-űrlapok nem küldhetők el; a lenyíló
+listában kattintásra a következő elem jön; nincs süti és lemezes gyorsítótár. A nagyon hosszú oldalak a `:hover`-t nem
+követik, mert a teljes elrendezés újraszámolása túl sokáig tartana.

@@ -56,6 +56,9 @@ pub struct ComputedStyle {
     pub position: Position,
     pub border_box: bool,
     pub clip: bool,
+    /// Lines that are too long end in "…".
+    pub ellipsis: bool,
+    pub line_clamp: Option<u16>,
     /// The user may scroll the clipped content.
     pub scroll: bool,
     pub shadows: Option<Arc<[Shadow]>>,
@@ -147,6 +150,8 @@ impl ComputedStyle {
                 position: Position::Static,
                 border_box: false,
                 clip: false,
+                ellipsis: false,
+                line_clamp: None,
                 scroll: false,
                 shadows: None,
                 filter: None,
@@ -375,14 +380,19 @@ impl ComputedStyle {
 
     /// How far shadows and blurs reach out of the box.
     pub fn glow(&self) -> f32 {
-        let reach = |s: &Shadow| s.x.abs().max(s.y.abs()) + s.blur * 1.5 + s.spread.max(0.0);
-        let shadows = self.shadows.iter().flat_map(|s| s.iter()).filter(|s| !s.inset).map(reach);
+        let shadows = self.shadows.iter().flat_map(|s| s.iter()).filter(|s| !s.inset).map(shadow_reach);
+        // Beyond this nothing is visible, but layers would need the room.
+        (shadows.fold(0.0, f32::max) + self.filter_reach()).min(2000.0)
+    }
+
+    /// How far filters carry pixels.
+    pub fn filter_reach(&self) -> f32 {
         let filters = self.filter.iter().flat_map(|f| f.iter()).map(|f| match f {
             Filter::Blur(s) => s * 3.0,
-            Filter::DropShadow(s) => reach(s) + s.blur * 1.5,
+            Filter::DropShadow(s) => shadow_reach(s),
             _ => 0.0,
         });
-        shadows.fold(0.0, f32::max) + filters.sum::<f32>()
+        filters.sum::<f32>().min(2000.0)
     }
 
     pub fn is_out_of_flow(&self) -> bool {
@@ -392,6 +402,10 @@ impl ComputedStyle {
     pub fn background_color(&self) -> Color {
         self.background.unwrap_or(self.color)
     }
+}
+
+fn shadow_reach(s: &Shadow) -> f32 {
+    s.x.abs().max(s.y.abs()) + s.blur * 1.5 + s.spread.max(0.0)
 }
 
 /// Styles of a document for one viewport size.
@@ -747,6 +761,10 @@ impl<'a> Cascade<'a> {
         }
         u.em = s.font_size;
         props.iter().filter(|p| !p.is_font_size()).for_each(|p| p.apply(&mut s, parent, &u));
+        // `-webkit-line-clamp` comes with the flexbox of 2009, used as a block.
+        if s.line_clamp.is_some() && matches!(s.display, Display::Flex | Display::InlineFlex) {
+            s.display = Display::FlowRoot;
+        }
         if s.underline {
             s.underline_color = Some(s.color);
         }

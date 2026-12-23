@@ -1,6 +1,8 @@
 use super::*;
 use crate::css::sheet::Stylesheet;
-use crate::text::Metrics;
+use crate::image::ImageCache;
+use crate::paint::{Canvas, Painter, Rect};
+use crate::text::{FontContext, Metrics};
 use crate::{html, style};
 
 /// Every character is 10px wide at any size, 8px above and 2px below the baseline.
@@ -114,6 +116,15 @@ fn text_wraps() {
 }
 
 #[test]
+fn long_text_is_cut() {
+    let css = "width:60px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
+    assert_eq!(lines(&format!("<p style='{css}'>aa bb cc dd")), "0,0:2+2 50,0:1");
+    assert_eq!(lines(&format!("<p style='{css}'>aa bb")), "0,0:2+2");
+    let css = "width:50px;display:-webkit-box;-webkit-line-clamp:2;overflow:hidden";
+    assert_eq!(lines(&format!("<p style='{css}'>aa bb cc dd ee")), "0,0:2+2 0,10:2 30,10:1");
+}
+
+#[test]
 fn text_alignment() {
     assert_eq!(lines("<p style='width:100px;text-align:right'>aa bb "), "50,0:2+2");
     assert_eq!(lines("<p style='width:100px;text-align:center'>aa"), "40,0:2");
@@ -189,6 +200,10 @@ fn positioning() {
         boxes("<i id=a style='position:fixed;inset:0;margin:auto;width:20px;height:20px'></i>"),
         "a:90,40,20,20"
     );
+    assert_eq!(
+        boxes("<i id=a style='position:fixed;inset:0;margin:auto;width:20px;aspect-ratio:1'></i>"),
+        "a:90,40,20,20"
+    );
     assert_eq!(boxes("<div id=r style='position:relative;left:7px;top:3px;height:1px'></div>"), "r:7,3,200,1");
     assert_eq!(boxes("<div id=a style='position:absolute;left:10px'>aa bb</div>"), "a:10,0,50,10");
 }
@@ -258,7 +273,12 @@ fn deep_nesting_is_fast_and_safe() {
 /// Damages a real page in thousands of ways; nothing may panic or hang.
 #[test]
 fn damaged_pages_do_not_panic() {
-    let page: Vec<char> = include_str!("../../../../tests/pages/basics.html").chars().collect();
+    let pages: [Vec<char>; 3] = [
+        include_str!("../../../../tests/pages/basics.html"),
+        include_str!("../../../../tests/pages/effects.html"),
+        include_str!("../../../../tests/pages/forms.html"),
+    ]
+    .map(|p| p.chars().collect());
     let extra = [
         "<table>",
         "</table>",
@@ -292,6 +312,17 @@ fn damaged_pages_do_not_panic() {
         "float:right;clear:both;",
         "display:grid;grid-template-columns:repeat(auto-fit,minmax(10px,1fr)) 9px;",
         "grid-area:3/-2/span 9/1;",
+        "transform:scale(1e9) rotate(1deg);",
+        "transform:matrix(0,0,0,0,1e9,1e9);",
+        "filter:blur(999px) drop-shadow(1e9px 0 9px);",
+        "box-shadow:0 0 1e9px 1e9px red,inset 0 0 99px;",
+        "background:url(x) 1e9px 1e9px/0.0001px repeat,linear-gradient(red,blue 1e9px);",
+        "clip-path:polygon(0 0,1e9px 1e9px,50% -9px);",
+        "position:sticky;top:-1e9px;",
+        "overflow:auto;",
+        "text-overflow:ellipsis;-webkit-line-clamp:1;",
+        "border:999px solid;border-color:red blue;",
+        "opacity:.5;",
         "<input size=9e9>",
         "aspect-ratio:0/0;",
         "white-space:pre;",
@@ -307,7 +338,7 @@ fn damaged_pages_do_not_panic() {
     };
     let inputs: Vec<String> = (0..1500)
         .map(|_| {
-            let mut p = page.clone();
+            let mut p = pages[random(pages.len())].clone();
             for _ in 0..1 + random(12) {
                 let at = random(p.len());
                 let end = (at + random(40)).min(p.len());
@@ -325,8 +356,25 @@ fn damaged_pages_do_not_panic() {
         })
         .collect();
     let work = move || {
+        let (fonts, images) = (FontContext::new(), ImageCache::new(1 << 20));
         for src in inputs {
-            if std::panic::catch_unwind(|| run(&src)).is_err() {
+            let all = || {
+                let layout = run(&src).1;
+                let scrolls = Scrolls::from([(NodeId(20), (5.0, 7.0))]);
+                layout.hit(50.0, 40.0, 3.0, &scrolls);
+                let painter = Painter {
+                    fonts: &fonts,
+                    images: &images,
+                    layout: &layout,
+                    scale: 1.5,
+                    hover: None,
+                    scrolls: &scrolls,
+                };
+                let mut pixels = vec![0; 120 * 90];
+                painter.page(&mut Canvas::new(&mut pixels, 120, 90), 10.0, Rect::new(0, 0, 120, 90));
+                assert!(pixels.iter().all(|p| p >> 24 == 0), "alpha leaked into the window");
+            };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(all)).is_err() {
                 panic!("panicked on:\n{src}");
             }
         }

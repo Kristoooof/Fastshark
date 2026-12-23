@@ -389,11 +389,22 @@ impl<'a> Ctx<'a> {
             r.pending.extend(out.pending.iter().map(|p| Pending { x: p.x + x, y: p.y + y, ..*p }));
             r.children.push(Child { x, y, frag: out.frag });
         };
-        let mut lines =
-            LineBuilder { ctx: self, b, left: 0.0, width, full: width, height, open: Vec::new(), y: 0.0, out: &mut r };
+        let mut lines = LineBuilder {
+            ctx: self,
+            b,
+            left: 0.0,
+            width,
+            full: width,
+            height,
+            cut: false,
+            open: Vec::new(),
+            y: 0.0,
+            out: &mut r,
+        };
         (lines.left, lines.width) = band(0.0);
         let mut deferred: Vec<&'a BoxNode> = Vec::new();
         let (mut start, mut last_break, mut x) = (0, 0, indent);
+        let mut line_count = 0u16;
         // Whether anything visible is on the current line, and floats already placed.
         let mut filled = false;
         let mut floats_done = 0;
@@ -448,6 +459,15 @@ impl<'a> Ctx<'a> {
                 }
             }
             if let Some((end, last)) = finish {
+                line_count += 1;
+                // `line-clamp`: this is the last line, and there is more text.
+                let more = tokens[end..].iter().any(|t| matches!(t.kind, Kind::Word(_) | Kind::Atomic(..)));
+                if b.style.line_clamp == Some(line_count) && more {
+                    lines.cut = true;
+                    lines.finish(&tokens[start..end], if start == 0 { indent } else { 0.0 }, true);
+                    start = tokens.len();
+                    break;
+                }
                 lines.finish(&tokens[start..end], if start == 0 { indent } else { 0.0 }, last);
                 if let Kind::Break(clear) = tokens[end - 1].kind {
                     lines.y = lines.y.max(self.floats.borrow().bottom(clear) - oy);
@@ -480,6 +500,8 @@ struct LineBuilder<'c, 'a> {
     /// Width of the whole box, for percentages.
     full: f32,
     height: Option<f32>,
+    /// The line has to end in an ellipsis.
+    cut: bool,
     /// Inline elements that continue from the previous line.
     open: Vec<(NodeId, &'a Arc<ComputedStyle>)>,
     y: f32,
@@ -527,9 +549,29 @@ impl<'a> LineBuilder<'_, 'a> {
         };
         let first = tokens.iter().position(solid);
         let last_solid = tokens.iter().rposition(|t| solid(t) && !matches!(t.kind, Kind::Break(_)));
-        let visible = |i: usize, t: &Token| {
+        let shown = |i: usize, t: &Token| {
             !matches!(t.kind, Kind::Space { preserved: false, .. })
                 || first.is_some_and(|f| i > f) && last_solid.is_some_and(|l| i < l)
+        };
+        let full: f32 = tokens.iter().enumerate().filter(|(i, t)| shown(*i, t)).map(|(_, t)| t.width).sum();
+        // First token that gives way to an ellipsis.
+        let mut keep = tokens.len();
+        let style = &self.b.style;
+        let ellipsis = (self.cut || style.ellipsis && style.clip && full + indent > self.width + 0.5)
+            .then(|| self.ctx.text.shape("…", style));
+        if let Some(e) = &ellipsis {
+            let mut x = indent + e.width;
+            keep = 0;
+            for (i, t) in tokens.iter().enumerate() {
+                x += if shown(i, t) { t.width } else { 0.0 };
+                if x > self.width + 0.02 {
+                    break;
+                }
+                keep = i + 1;
+            }
+        }
+        let visible = |i: usize, t: &Token| {
+            shown(i, t) && (i < keep || matches!(t.kind, Kind::Open(_) | Kind::Close | Kind::OutOfFlow(_)))
         };
         let edges: f32 =
             tokens.iter().filter(|t| matches!(t.kind, Kind::Open(_) | Kind::Close)).map(|t| t.width.abs()).sum();
@@ -574,7 +616,11 @@ impl<'a> LineBuilder<'_, 'a> {
             spans.push(Span { node, style, x, slot: placed.len(), starts_here: false, shift });
             placed.push(None);
         }
+        let mut end_of_text = None;
         for (i, t) in tokens.iter().enumerate() {
+            if i == keep {
+                end_of_text = Some(x);
+            }
             if !visible(i, t) {
                 continue;
             }
@@ -678,6 +724,12 @@ impl<'a> LineBuilder<'_, 'a> {
             }
         }
         self.flush(&mut run, &mut placed);
+        if let Some(e) = ellipsis {
+            let x = end_of_text.unwrap_or(x);
+            let end = x + e.width;
+            run = Some(Run { node: self.b.node, style: &self.b.style, x, shift: 0.0, words: vec![(0.0, e)], end });
+            self.flush(&mut run, &mut placed);
+        }
         for s in spans.iter().rev() {
             self.span_box(s, x, false, &mut placed);
         }

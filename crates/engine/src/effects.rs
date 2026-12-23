@@ -5,14 +5,46 @@ use crate::css::effects::Filter;
 use crate::image::Bitmap;
 
 /// Three box blurs in a row are visually the same as a Gaussian blur.
-pub fn blur_channel(data: &mut Vec<u8>, w: usize, h: usize, sigma: f32) {
+pub fn blur_channel(data: &mut [u8], w: usize, h: usize, sigma: f32) {
     let size = ((sigma * 1.88 + 0.5).floor() as usize).max(1);
     if size < 2 || w == 0 || h == 0 {
         return;
     }
+    // A strongly blurred picture has no detail, so a small copy is enough.
+    let shrink = (sigma / 3.0) as usize;
+    if shrink >= 2 {
+        let (sw, sh) = (w.div_ceil(shrink), h.div_ceil(shrink));
+        let mut small = vec![0u8; sw * sh];
+        for (y, row) in small.chunks_exact_mut(sw).enumerate() {
+            for (x, out) in row.iter_mut().enumerate() {
+                let rows = data[y * shrink * w..].chunks(w).take(shrink.min(h - y * shrink));
+                let (x0, x1) = (x * shrink, ((x + 1) * shrink).min(w));
+                let sum: u32 = rows.map(|r| r[x0..x1].iter().map(|v| *v as u32).sum::<u32>()).sum();
+                // Cells cut off at the edge continue with nothing.
+                *out = (sum / (shrink * shrink) as u32) as u8;
+            }
+        }
+        blur_channel(&mut small, sw, sh, sigma / shrink as f32);
+        // Position of a pixel between the centres of the small ones, in 1/256.
+        let step = |i: usize, n: usize| {
+            let p = (((2 * i + 1) * 128) / shrink).saturating_sub(128);
+            let a = (p / 256).min(n - 1);
+            (a, (a + 1).min(n - 1), (p % 256) as u32)
+        };
+        let columns: Vec<_> = (0..w).map(|x| step(x, sw)).collect();
+        for (y, row) in data.chunks_exact_mut(w).enumerate().take(h) {
+            let (y0, y1, fy) = step(y, sh);
+            let (top, bottom) = (&small[y0 * sw..][..sw], &small[y1 * sw..][..sw]);
+            for (p, (x0, x1, fx)) in row.iter_mut().zip(&columns) {
+                let mix = |r: &[u8]| r[*x0] as u32 * (256 - fx) + r[*x1] as u32 * fx;
+                *p = ((mix(top) * (256 - fy) + mix(bottom) * fy + (1 << 15)) >> 16) as u8;
+            }
+        }
+        return;
+    }
     let mut other = vec![0u8; data.len()];
     // Boxes of an even size sit half a pixel off, in turns to either side.
-    let boxes = if size % 2 == 0 { [(size, 0), (size, 1), (size + 1, 0)] } else { [(size, 0); 3] };
+    let boxes = if size.is_multiple_of(2) { [(size, 0), (size, 1), (size + 1, 0)] } else { [(size, 0); 3] };
     for (size, shift) in boxes {
         // Each pass also transposes, so rows are always the fast direction.
         box_pass(data, &mut other, w, h, size, shift);
@@ -157,6 +189,14 @@ mod tests {
         blur_channel(&mut flat, 101, 101, 4.0);
         assert!(d[50 * 101 + 50] < 255 && d[45 * 101 + 50] < 5 && d[50 * 101 + 53] > 0);
         assert!((195..=201).contains(&flat[50 * 101 + 50]), "{}", flat[50 * 101 + 50]);
+        // A sharp edge, against the exact Gaussian: just below and just above
+        // the strength where the shortcut for strong blurs starts.
+        for (sigma, exact) in [(5.9, [227, 112, 9]), (6.1, [226, 112, 10])] {
+            let mut d: Vec<u8> = (0..200 * 200).map(|i| if i % 200 < 100 { 240 } else { 0 }).collect();
+            blur_channel(&mut d, 200, 200, sigma);
+            let got = [90, 100, 110].map(|x| d[100 * 200 + x] as i32);
+            assert!(got.iter().zip(exact).all(|(a, b): (&i32, i32)| (a - b).abs() <= 4), "{got:?} {exact:?}");
+        }
     }
 
     #[test]

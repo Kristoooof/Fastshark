@@ -297,6 +297,8 @@ pub enum Property {
         list: Arc<[(Box<str>, i32)]>,
     },
     Balance(bool),
+    Ellipsis(bool),
+    LineClamp(Option<u16>),
     Shadows(Arc<[effects::Shadow<Calc>]>),
     Filters(Arc<[effects::Filter<Calc>]>),
     Transform(effects::TransformPart),
@@ -387,6 +389,35 @@ pub fn mixes_current_color(value: &str) -> bool {
 /// Parses one declaration into longhands. Empty means unknown or invalid.
 pub fn parse_declaration(name: &str, value: &str) -> Vec<Property> {
     let mut out = Vec::new();
+    // Old prefixed names that pages still carry around.
+    let name = match name.strip_prefix("-webkit-") {
+        Some("padding-start") => "padding-inline-start",
+        Some("padding-end") => "padding-inline-end",
+        Some("margin-start") => "margin-inline-start",
+        Some("margin-end") => "margin-inline-end",
+        Some(
+            n @ ("flex"
+            | "flex-grow"
+            | "flex-shrink"
+            | "flex-basis"
+            | "flex-direction"
+            | "flex-wrap"
+            | "flex-flow"
+            | "order"
+            | "align-items"
+            | "align-self"
+            | "align-content"
+            | "justify-content"
+            | "box-sizing"
+            | "background-size"
+            | "border-top-left-radius"
+            | "border-top-right-radius"
+            | "border-bottom-left-radius"
+            | "border-bottom-right-radius"
+            | "line-clamp"),
+        ) => n,
+        _ => name,
+    };
     if name.starts_with("--") {
         out.push(Property::Custom(name.into(), value.trim().into()));
         return out;
@@ -852,6 +883,8 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             _ => Property::ClipPath(None),
         },
         "content-visibility" => Property::HideContent(k? == "hidden"),
+        "text-overflow" => Property::Ellipsis(w.iter().any(|c| c.is("ellipsis"))),
+        "line-clamp" => Property::LineClamp(number(first).map(|n| n.clamp(1.0, 1000.0) as u16)),
         "float" => Property::Float(Float::parse(k?)?),
         "clear" => Property::Clear(Clear::parse(k?)?),
         "grid-template-columns" => Property::GridTracks(GridList::Columns, grid::tracks(&w)?),
@@ -1102,6 +1135,8 @@ impl Property {
             Property::Counters { increment: false, list } => s.counter_reset = Some(list.clone()),
             Property::Counters { increment: true, list } => s.counter_increment = Some(list.clone()),
             Property::Balance(v) => s.balance = *v,
+            Property::Ellipsis(v) => s.ellipsis = *v,
+            Property::LineClamp(v) => s.line_clamp = *v,
             Property::Shadows(v) => {
                 let visible = |s: &effects::Shadow| s.color.is_none_or(|c| c.alpha() > 0);
                 let v: Vec<_> = v.iter().map(|s| effects::compute_shadow(s, u)).filter(visible).collect();

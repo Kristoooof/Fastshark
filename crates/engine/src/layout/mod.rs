@@ -194,6 +194,8 @@ pub struct Layout {
     pub height: f32,
     /// Background of the whole canvas.
     pub background: Color,
+    /// The element whose background went to the canvas.
+    pub canvas: Option<(NodeId, Arc<ComputedStyle>)>,
     pub images: Arc<HashMap<Arc<str>, Arc<ImageData>>>,
     /// Keeps the fonts of the shaped text loaded.
     pub fonts: Option<Arc<FontSet>>,
@@ -410,12 +412,15 @@ pub fn layout(
     fixed.reverse();
     children[1..].reverse();
 
-    let color_of = |tag: &str| {
-        let s = styles.get(doc.find(tag)?)?;
-        let c = s.background_color();
-        (c.alpha() > 0).then_some(c)
-    };
-    let background = color_of("html").or_else(|| color_of("body")).unwrap_or(Color::WHITE);
+    // The background of the root, or else of the body, covers the whole canvas.
+    let canvas = ["html", "body"].into_iter().find_map(|tag| {
+        let id = doc.find(tag)?;
+        let s = styles.get(id)?;
+        let paints = s.background_color().alpha() > 0 || s.layers.as_ref().is_some_and(|l| l.has_image());
+        paints.then(|| (id, s.clone()))
+    });
+    let background =
+        canvas.as_ref().map(|(_, s)| s.background_color()).filter(|c| c.alpha() > 0).unwrap_or(Color::WHITE);
     let height = out.frag.h + offset + out.bottom.value();
     let wrap = Fragment::new(
         Document::ROOT,
@@ -433,6 +438,7 @@ pub fn layout(
         width,
         height,
         background,
+        canvas,
         images: resources.backgrounds.clone(),
         fonts: resources.fonts.clone(),
     }
@@ -729,6 +735,7 @@ impl<'a> Ctx<'a> {
         }
         if let (Some(t), Some(b)) = (top, bottom)
             && s.height.is_auto()
+            && s.aspect_ratio.is_none()
             && !replaced
         {
             space.forced_h = Some(self.clamp_height(s, h - t - b - e.margin_v(), Some(h), &e));

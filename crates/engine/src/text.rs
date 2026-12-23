@@ -562,7 +562,7 @@ impl Inner {
             // Rounded like in other browsers, so text rows land on whole pixels.
             ascent: m.ascent.round(),
             descent: m.descent.abs().round(),
-            line_gap: m.leading.max(0.0),
+            line_gap: m.leading.max(0.0).round(),
             x_height: if m.x_height > 0.0 { m.x_height } else { size * 0.5 },
             underline_offset: (-m.underline_offset).max(1.0),
             underline_size: m.stroke_size.max(1.0),

@@ -156,7 +156,16 @@ impl<'a> Ctx<'a> {
         if free > 0.01 && !w.is_empty() {
             let flexible = |c: &Column| c.percent == 0.0 && !c.fixed;
             let any = cols.iter().any(flexible);
-            let weight = |c: &Column| if !any || flexible(c) { c.max.max(0.01) } else { 0.0 };
+            let all_percent = cols.iter().all(|c| c.percent > 0.0);
+            let weight = |c: &Column| {
+                if all_percent {
+                    c.percent
+                } else if !any || flexible(c) {
+                    c.max.max(0.01)
+                } else {
+                    0.0
+                }
+            };
             let total: f32 = cols.iter().map(weight).sum();
             w.iter_mut().zip(cols).for_each(|(w, c)| *w += free * weight(c) / total);
         }

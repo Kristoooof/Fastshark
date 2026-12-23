@@ -2,12 +2,14 @@
 
 Kis memóriaigényű böngésző saját, Rustban írt motorral. Nem Chromium-, WebKit- vagy Gecko-alapú.
 
-**Állapot: 1. lépés kész.** HTML-t, CSS-t és képeket jelenít meg, lapokkal, címsorral és előzményekkel.
+**Állapot: 2. lépés kész.** Modern CSS-t, webbetűket, SVG-t és képeket jelenít meg, űrlapokkal, lapokkal és
+előzményekkel.
 JavaScript még nincs, ezért a YouTube-hoz hasonló webalkalmazások nem működnek. A teljes út: [docs/TERV.md](docs/TERV.md).
 
 ## Letöltés
 
-Minden feltöltött módosítás után a GitHub Actions elkészíti a programot. Az
+Minden feltöltött módosítás után a GitHub Actions elkészíti a windowsos programot. A másik kettő az Actions oldalon,
+a *Build* → *Run workflow* gombbal vagy egy `v…` címkével indítható. Az
 [Actions](../../actions) oldalon a legutóbbi zöld futás alján, az *Artifacts* részben van:
 
 | Rendszer | Fájl |
@@ -51,7 +53,7 @@ Az utóbbi a memóriát méri; az `--isolate` kapcsolóval a lapok nem osztoznak
 | --- | --- |
 | `crates/engine/src/html`, `dom.rs` | HTML-elemző, tömör dokumentumfa |
 | `crates/engine/src/css`, `style.rs` | CSS-elemző, szelektorok, kaszkád |
-| `crates/engine/src/layout` | elrendezés: blokk, sor, flex, táblázat, pozicionálás |
-| `crates/engine/src/text.rs`, `image.rs`, `paint.rs` | betűk, képek, szoftveres rajzoló |
+| `crates/engine/src/layout` | elrendezés: blokk, sor, float, flex, rács, táblázat, pozicionálás |
+| `crates/engine/src/text.rs`, `image.rs`, `paint.rs` | betűk, képek, szoftveres rajzoló (`effects.rs`: szűrők, `svg.rs`: ikonok) |
 | `crates/engine/src/net.rs`, `store.rs`, `page.rs` | letöltés, **közös webhelytár**, oldalbetöltés |
 | `crates/shell` | ablak, lapok, címsor, képernyőkép, mérés |

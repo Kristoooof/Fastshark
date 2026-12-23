@@ -202,7 +202,7 @@ pub fn shadows(v: &[Cv]) -> Option<Vec<Shadow<Calc>>> {
 
 pub fn compute_shadow(s: &Shadow<Calc>, u: &UnitContext) -> Shadow {
     let px = |c: &Calc| c.compute(u).resolve(0.0);
-    let (blur, spread) = (px(&s.blur).max(0.0), px(&s.spread));
+    let (blur, spread) = (px(&s.blur).clamp(0.0, 500.0), px(&s.spread));
     Shadow { x: px(&s.x), y: px(&s.y), blur, spread, color: s.color, inset: s.inset }
 }
 
