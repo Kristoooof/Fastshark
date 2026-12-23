@@ -140,6 +140,11 @@ fn control_flow() {
         ("if (0) ; else if (1) 'yes'", "yes"),
         ("l1: l2: for (;;) { break l1 } 'ok'", "ok"),
         ("let r = ''; for (const k in 'ab') r += k; for (var q in null) r += 'x'; r", "01"),
+        (
+            "var o = {a: 1, f() { return this.a }}, b = 5; with (o) { a = 2; b = 6; var c = a + b + f() } c + o.a + typeof o.b",
+            "12undefined",
+        ),
+        ("(function (x) { with ({x: 2, y: 3}) { return (() => x + y + (typeof z))() } })(1)", "5undefined"),
         ("eval('var ev = 3; ev + 1') + ev", "7"),
     ]);
 }

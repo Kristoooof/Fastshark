@@ -452,7 +452,11 @@ impl Parser<'_> {
                 self.semicolon()?;
                 Ok(StmtKind::Empty)
             }
-            "with" => self.fail("with is not supported"),
+            "with" if !self.strict => {
+                self.advance()?;
+                let object = self.condition()?;
+                Ok(StmtKind::With(object, self.substatement()?))
+            }
             "import" if !matches!(self.peek()?.t, T::LParen | T::Dot) => self.import(),
             "export" => self.export(),
             _ => {
@@ -1742,7 +1746,7 @@ mod tests {
             "switch (a) { default: default: }",
             "async (x) \n => x",
             "super.x",
-            "with (a) b",
+            "'use strict'; with (a) b",
             "({get a(b) {}})",
             "\\u{110000}",
             "'\\u{zz}'",

@@ -266,6 +266,7 @@ pub enum StmtKind {
     /// The default case has no test.
     Switch(Expr, Vec<(Option<Expr>, Vec<Stmt>)>),
     Labeled(Name, Box<Stmt>),
+    With(Expr, Box<Stmt>),
     Block(Vec<Stmt>),
     /// Imported name (`None` for everything) and local name.
     Import(Vec<(Option<Name>, Name)>, Name),

@@ -1,6 +1,6 @@
 {
   "most": 4,
-  "dolog": "JavaScript: a saját motor fut, jön az oldalakhoz kötés",
+  "dolog": "JavaScript: az oldalakhoz kötés (DOM, események)",
   "lepesek": [
     {
       "nev": "Alap",
@@ -20,7 +20,7 @@
     {
       "nev": "JavaScript",
       "suly": 25,
-      "kesz": 45
+      "kesz": 50
     },
     {
       "nev": "Elszigetelés és stabilitás",

@@ -1161,6 +1161,20 @@ impl Vm {
                     }
                     self.heap.set_cell(c, v);
                 }
+                Op::WithFind(i) => {
+                    let (o, key) = (self.top().clone(), linked.keys[i as usize]);
+                    let found = self.scoped(&[], |vm| {
+                        let o = vm.to_object(&o)?;
+                        if !vm.has(o, key)? {
+                            return Ok(false);
+                        }
+                        Res::Ok(match vm.get(o, k::UNSCOPABLES)? {
+                            Value::Obj(u) => !vm.get(u, key)?.truthy(),
+                            _ => true,
+                        })
+                    })?;
+                    self.push(Value::Bool(found));
+                }
                 Op::GetGlobal(i) => {
                     let v = self.get_global(&linked, i, true)?;
                     self.push(v);

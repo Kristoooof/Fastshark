@@ -35,6 +35,8 @@ struct Scope {
     names: HashMap<Name, Binding>,
     /// In a `switch` a declaration may be jumped over.
     uncertain: bool,
+    /// The variable that holds the object of a `with`.
+    with: Option<Name>,
 }
 
 /// What `break`, `continue` and `return` have to leave.
@@ -87,6 +89,8 @@ struct Compiler {
     result: Option<u32>,
     /// Modules keep their variables to themselves.
     is_module: bool,
+    /// Number of `with` statements around.
+    withs: u32,
 }
 
 enum Place {
@@ -102,7 +106,7 @@ enum Bind {
 }
 
 pub fn compile(p: &Program, source: Arc<Source>) -> Result<Arc<Code>> {
-    let mut c = Compiler { functions: Vec::new(), source, result: None, is_module: p.module };
+    let mut c = Compiler { functions: Vec::new(), source, result: None, is_module: p.module, withs: 0 };
     let end = c.source.text.len() as u32;
     let mut code = new_code("".into(), FunctionKind::Normal, p.strict, c.source.clone(), (0, end));
     code.is_async = p.module;
@@ -126,7 +130,7 @@ pub fn compile(p: &Program, source: Arc<Source>) -> Result<Arc<Code>> {
 
 /// A single function without surroundings, as `new Function` makes.
 pub fn compile_function(f: &Function, source: Arc<Source>) -> Result<Arc<Code>> {
-    let mut c = Compiler { functions: Vec::new(), source, result: None, is_module: false };
+    let mut c = Compiler { functions: Vec::new(), source, result: None, is_module: false, withs: 0 };
     let range = f.source;
     c.begin(new_code("".into(), FunctionKind::Normal, false, c.source.clone(), range));
     c.emit(Op::Prologue);
@@ -199,6 +203,7 @@ fn effect(op: Op) -> i32 {
         | Class(..)
         | GetIterator
         | GetAsyncIterator
+        | WithFind(_)
         | IterNext(_)
         | IterStep
         | IterRest
@@ -296,7 +301,9 @@ fn var_names_of(s: &Stmt, out: &mut Vec<Name>) {
             }
             var_names_of(body, out);
         }
-        StmtKind::While(_, b) | StmtKind::DoWhile(b, _) | StmtKind::Labeled(_, b) => var_names_of(b, out),
+        StmtKind::While(_, b) | StmtKind::DoWhile(b, _) | StmtKind::Labeled(_, b) | StmtKind::With(_, b) => {
+            var_names_of(b, out);
+        }
         StmtKind::Block(b) => var_names(b, out),
         StmtKind::Switch(_, cases) => cases.iter().for_each(|c| var_names(&c.1, out)),
         StmtKind::Try(t) => {
@@ -324,6 +331,7 @@ fn block_functions(body: &[Stmt], top: bool, out: &mut Vec<Name>) {
             | StmtKind::ForEach { body, .. }
             | StmtKind::While(_, body)
             | StmtKind::DoWhile(body, _)
+            | StmtKind::With(_, body)
             | StmtKind::Labeled(_, body) => block_functions(std::slice::from_ref(body), false, out),
             StmtKind::Switch(_, cases) => cases.iter().for_each(|c| block_functions(&c.1, false, out)),
             StmtKind::Try(t) => {
@@ -557,7 +565,59 @@ impl Compiler {
         self.find(self.functions.len() - 1, name, false)
     }
 
+    /// Objects of `with` statements between here and the declaration of
+    /// `name`, from the inside out.
+    fn withs_around(&self, name: &Name) -> Vec<Name> {
+        let mut out = Vec::new();
+        if self.withs == 0 || name.starts_with('%') || name.starts_with('#') {
+            return out;
+        }
+        for s in self.functions.iter().rev().flat_map(|f| f.scopes.iter().rev()) {
+            if s.names.contains_key(name) {
+                break;
+            }
+            out.extend(s.with.clone());
+        }
+        out
+    }
+
+    /// Runs `hit` with the object on the stack if it has the name, and
+    /// `miss` otherwise. Both leave the same number of values.
+    fn through_withs(
+        &mut self,
+        withs: &[Name],
+        name: &Name,
+        hit: &mut dyn FnMut(&mut Self),
+        miss: &mut dyn FnMut(&mut Self),
+    ) {
+        let Some((with, rest)) = withs.split_first() else { return miss(self) };
+        self.get_variable(with, 0);
+        let n = self.name(name);
+        self.emit(Op::WithFind(n));
+        let no = self.jump(Op::JumpIfFalse(0));
+        let depth = self.depth();
+        hit(self);
+        let end = self.jump(Op::Jump(0));
+        self.land(no);
+        self.set_depth(depth);
+        self.emit(Op::Pop);
+        self.through_withs(rest, name, hit, miss);
+        self.land(end);
+    }
+
     fn get_variable(&mut self, name: &Name, pos: u32) {
+        let withs = self.withs_around(name);
+        if withs.is_empty() {
+            return self.get_plain(name, pos);
+        }
+        let mut hit = |s: &mut Self| {
+            let n = s.name(name);
+            s.emit(Op::GetProp(n));
+        };
+        self.through_withs(&withs, name, &mut hit, &mut |s| s.get_plain(name, pos));
+    }
+
+    fn get_plain(&mut self, name: &Name, pos: u32) {
         match self.lookup(name) {
             Place::Local(s, b) if b.ready => self.emit(Op::GetLocal(s)),
             Place::Local(s, _) => {
@@ -580,6 +640,21 @@ impl Compiler {
 
     /// Takes the value from the stack.
     fn set_variable(&mut self, name: &Name, pos: u32) {
+        let withs = self.withs_around(name);
+        if withs.is_empty() {
+            return self.set_plain(name, pos);
+        }
+        let mut hit = |s: &mut Self| {
+            // value object → nothing
+            s.emit(Op::Swap);
+            let n = s.name(name);
+            s.emit(Op::SetProp(n));
+            s.emit(Op::Pop);
+        };
+        self.through_withs(&withs, name, &mut hit, &mut |s| s.set_plain(name, pos));
+    }
+
+    fn set_plain(&mut self, name: &Name, pos: u32) {
         let place = self.lookup(name);
         let kind = match &place {
             Place::Local(_, b) => b.kind,
@@ -970,6 +1045,18 @@ impl Compiler {
                 self.emit(Op::Throw);
             }
             StmtKind::Try(t) => self.try_statement(t)?,
+            StmtKind::With(object, body) => {
+                self.expr(object)?;
+                self.emit(Op::RequireObject);
+                let hidden: Name = format!("%with{}", self.withs).into();
+                self.f().scopes.push(Scope { with: Some(hidden.clone()), ..Default::default() });
+                self.withs += 1;
+                let slot = self.declare(&hidden, BindingKind::Var, s.pos)?;
+                self.emit(Op::SetLocal(slot));
+                self.statement(body, &mut Vec::new())?;
+                self.withs -= 1;
+                self.leave();
+            }
             StmtKind::Switch(value, cases) => self.switch(value, cases, labels)?,
             StmtKind::Labeled(name, body) => {
                 labels.push(name.clone());
@@ -1725,8 +1812,15 @@ impl Compiler {
     fn unary_expr(&mut self, op: Unary, e: &Expr) -> Result<()> {
         match (op, e) {
             (Unary::Typeof, Expr::Ident(n, _)) if matches!(self.lookup(n), Place::Global) => {
-                let n = self.name(n);
-                self.emit(Op::GetGlobalOrUndefined(n));
+                let withs = self.withs_around(n);
+                let mut hit = |s: &mut Self| {
+                    let i = s.name(n);
+                    s.emit(Op::GetProp(i));
+                };
+                self.through_withs(&withs, n, &mut hit, &mut |s| {
+                    let i = s.name(n);
+                    s.emit(Op::GetGlobalOrUndefined(i));
+                });
                 self.emit(Op::Typeof);
             }
             (Unary::Void, e) => {
@@ -1976,6 +2070,17 @@ impl Compiler {
                     self.emit(Op::Undefined);
                     self.emit(Op::Undefined);
                     self.land(end);
+                }
+                Expr::Ident(n, pos) if self.withs > 0 => {
+                    let withs = self.withs_around(n);
+                    let mut hit = |s: &mut Self| {
+                        let i = s.name(n);
+                        s.emit(Op::GetMethod(i));
+                    };
+                    self.through_withs(&withs, n, &mut hit, &mut |s| {
+                        s.get_plain(n, *pos);
+                        s.emit(Op::Undefined);
+                    });
                 }
                 e => {
                     self.chain_part(e, skips)?;

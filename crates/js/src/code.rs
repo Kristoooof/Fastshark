@@ -72,6 +72,8 @@ pub enum Op {
     BindThisCell(u32),
     BindThisUp(u32),
 
+    /// `o → o bool`: whether a name inside of `with (o)` means a property.
+    WithFind(u32),
     GetGlobal(u32),
     /// `typeof` does not mind missing variables.
     GetGlobalOrUndefined(u32),
