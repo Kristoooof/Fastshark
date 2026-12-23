@@ -515,16 +515,18 @@ mix(DocumentFragment, parentMethods);
 // ---- Kinds of elements ----
 
 const tags = {};
+const READERS = {
+  s: attr => function () { return this.getAttribute(attr) || ''; },
+  b: attr => function () { return this.hasAttribute(attr); },
+  n: attr => function () { const v = parseInt(this.getAttribute(attr)); return isNaN(v) ? 0 : v; },
+  m: attr => function () { const v = parseInt(this.getAttribute(attr)); return isNaN(v) ? -1 : v; },
+  u: attr => function () { const v = this.getAttribute(attr); if (v === null) return ''; const u = $.url(v.trim(), doc.baseURI); return u ? u[0] : v; },
+};
+const switchTo = attr => function (v) { this.toggleAttribute(attr, !!v); }, writeTo = attr => function (v) { this.setAttribute(attr, v); };
 const reflect = (proto, list) => {
   for (const item of list.split(' ')) {
     const [name, kind = 's', attr = name.toLowerCase()] = item.split(':');
-    accessor(proto, name, {
-      s() { return this.getAttribute(attr) || ''; },
-      b() { return this.hasAttribute(attr); },
-      n() { const v = parseInt(this.getAttribute(attr)); return isNaN(v) ? 0 : v; },
-      m() { const v = parseInt(this.getAttribute(attr)); return isNaN(v) ? -1 : v; },
-      u() { const v = this.getAttribute(attr); if (v === null) return ''; const u = $.url(v.trim(), doc.baseURI); return u ? u[0] : v; },
-    }[kind], function (v) { kind === 'b' ? this.toggleAttribute(attr, !!v) : this.setAttribute(attr, v); });
+    accessor(proto, name, READERS[kind](attr), kind === 'b' ? switchTo(attr) : writeTo(attr));
   }
 };
 const element = (name, tagNames, list, extra, Base = HTMLElement) => {

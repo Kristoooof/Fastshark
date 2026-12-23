@@ -152,7 +152,7 @@ fn control_flow() {
 #[test]
 fn functions() {
     check(&[
-        ("'use strict'; function n(e) { return (n = () => 7 + e)(1) } n(1) + n(2) + n.name", "17n"),
+        ("'use strict'; function n(e) { return (n = () => 7 + e)(1) } n(1) + n(2) + n.name", "16n"),
         ("(function () { 'use strict'; { function a() { return a = 3, a } return a() + typeof a } })()", "3number"),
         ("var g = function q() { q = 1; return typeof q }; g()", "function"),
         ("function f(a, b = a + 1, ...c) { return a + b + c.length } f(1) + f(1, 1, 1, 1)", "7"),

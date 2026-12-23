@@ -42,14 +42,22 @@ pub struct Linked {
     pub consts: Vec<Value>,
     pub keys: Vec<Key>,
     pub sites: Vec<Cell<Site>>,
-    pub children: Vec<OnceCell<Rc<Linked>>>,
+    pub children: Vec<OnceCell<Rc<Unlinked>>>,
     pub templates: RefCell<HashMap<u32, Obj>>,
     /// Which script or module the code belongs to.
     pub module: Option<u32>,
 }
 
+/// Code that this page may run. Most functions of a library never are, so the
+/// rest is made at the first call.
+pub struct Unlinked {
+    pub code: Arc<Code>,
+    pub module: Option<u32>,
+    pub linked: OnceCell<Rc<Linked>>,
+}
+
 pub struct Closure {
-    pub code: Rc<Linked>,
+    pub code: Rc<Unlinked>,
     pub captures: Rc<[CellId]>,
     pub home: Option<Obj>,
     /// Initializes the fields of new objects of this class.
@@ -382,7 +390,13 @@ impl Kind {
     }
 }
 
-pub fn trace_code(c: &Linked, m: &mut Marker) {
+pub fn trace_code(c: &Unlinked, m: &mut Marker) {
+    if let Some(l) = c.linked.get() {
+        trace_linked(l, m);
+    }
+}
+
+pub fn trace_linked(c: &Linked, m: &mut Marker) {
     c.templates.borrow().values().for_each(|o| m.object(*o));
 }
 

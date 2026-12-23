@@ -341,6 +341,7 @@ fn run(
     vm.language = engine.net.language.as_deref().and_then(|l| l.split([',', ';']).next()).unwrap_or("en-US").into();
     vm.interrupt = Some(stop);
     let dollar = vm.plain_object();
+    vm.heap.make_unique(dollar);
     let w = World {
         dom: DomBuilder::from(page.doc.clone()),
         parts: page.parts().into_iter().map(|(node, key, sheets)| Part { node, key, sheets }).collect(),
@@ -416,6 +417,8 @@ fn run(
         (world(&mut vm).sink)(Output::Log { level: "error".into(), text: format!("prelude: {text}") });
         return;
     }
+    vm.collect(&[]);
+    vm.heap.shrink();
     load::begin(&mut vm);
     event_loop(&mut vm, messages);
 }

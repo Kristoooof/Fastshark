@@ -96,6 +96,8 @@ struct Shape {
     len: u32,
     parent: u32,
     next: HashMap<(Key, Flags), u32>,
+    /// Belongs to a single object, such as a prototype, and grows with it.
+    unique: bool,
     marked: bool,
 }
 
@@ -260,14 +262,36 @@ impl Heap {
                 Obj(i)
             }
             None => {
+                if self.objects.len() == self.objects.capacity() {
+                    // Less in reserve than usual: most pages stay small.
+                    self.objects.reserve_exact(self.objects.len() / 4 + 64);
+                }
                 self.objects.push(object);
                 Obj(self.objects.len() as u32 - 1)
             }
         }
     }
 
+    /// Gives back what the tables have in reserve, once a page is set up.
+    pub fn shrink(&mut self) {
+        while matches!(self.objects.last(), Some(None)) {
+            self.objects.pop();
+        }
+        let n = self.objects.len() as u32;
+        self.free.retain(|i| *i < n);
+        self.objects.shrink_to_fit();
+        self.cells.shrink_to_fit();
+        self.shapes.shrink_to_fit();
+        self.objects.iter_mut().flatten().for_each(|o| o.slots.shrink_to_fit());
+        self.shapes.iter().flatten().for_each(|s| s.table.borrow_mut().keys.shrink_to_fit());
+    }
+
     pub fn is_live(&self, o: Obj) -> bool {
         self.objects.get(o.0 as usize).is_some_and(Option::is_some)
+    }
+
+    pub fn object_size(&self) -> usize {
+        size_of::<Object>()
     }
 
     pub fn object_count(&self) -> usize {
@@ -328,7 +352,7 @@ impl Heap {
             return *s;
         }
         if let Some(p) = proto {
-            self.get_mut(p).is_proto = true;
+            self.become_proto(p);
         }
         let s = self.add_shape(Shape {
             proto,
@@ -336,15 +360,53 @@ impl Heap {
             len: 0,
             parent: NO_SHAPE,
             next: HashMap::default(),
+            unique: false,
             marked: false,
         });
         self.roots.insert(proto, s);
         s
     }
 
+    fn become_proto(&mut self, o: Obj) {
+        if !std::mem::replace(&mut self.get_mut(o).is_proto, true) {
+            self.make_unique(o);
+        }
+    }
+
+    /// Gives an object its own shape. Without it, every property of a
+    /// prototype would leave a shape behind that nothing else ever has.
+    pub fn make_unique(&mut self, o: Obj) {
+        let object = self.get(o);
+        if object.dictionary.is_none() && !self.shape(object.shape).unique {
+            let proto = self.proto(o);
+            self.renew(o, proto, None);
+        }
+    }
+
+    /// A new shape of its own, with another prototype or other flags.
+    fn renew(&mut self, o: Obj, proto: Option<Obj>, change: Option<(usize, Flags)>) {
+        if let Some(p) = proto {
+            self.become_proto(p);
+        }
+        let mut t = Table::default();
+        for (i, (k, f)) in self.shaped_keys(o).into_iter().enumerate() {
+            t.push(k, change.filter(|c| c.0 == i).map_or(f, |c| c.1));
+        }
+        let len = t.keys.len() as u32;
+        let table = Rc::new(RefCell::new(t));
+        let next = HashMap::default();
+        let shape = self.add_shape(Shape { proto, table, len, parent: NO_SHAPE, next, unique: true, marked: false });
+        self.get_mut(o).shape = shape;
+    }
+
     /// The shape with one more property.
     fn extend(&mut self, id: u32, key: Key, flags: Flags) -> u32 {
         let s = self.shape(id);
+        if s.unique {
+            s.table.borrow_mut().push(key, flags);
+            self.shape_mut(id).len += 1;
+            return id;
+        }
         if let Some(n) = s.next.get(&(key, flags)) {
             return *n;
         }
@@ -358,7 +420,8 @@ impl Heap {
             Rc::new(RefCell::new(t))
         };
         table.borrow_mut().push(key, flags);
-        let new = Shape { proto, table, len: len as u32 + 1, parent: id, next: HashMap::default(), marked: false };
+        let next = HashMap::default();
+        let new = Shape { proto, table, len: len as u32 + 1, parent: id, next, unique: false, marked: false };
         let new = self.add_shape(new);
         self.shape_mut(id).next.insert((key, flags), new);
         new
@@ -385,11 +448,14 @@ impl Heap {
         }
         self.epoch = self.epoch.wrapping_add(1);
         if let Some(p) = proto {
-            self.get_mut(p).is_proto = true;
+            self.become_proto(p);
         }
         if let Some(d) = &mut self.get_mut(o).dictionary {
             d.proto = proto;
             return;
+        }
+        if self.shape(self.get(o).shape).unique {
+            return self.renew(o, proto, None);
         }
         let keys = self.shaped_keys(o);
         let mut shape = self.root_shape(proto);
@@ -449,7 +515,7 @@ impl Heap {
     /// Adds a property the way a cached assignment did before.
     pub fn add_cached(&mut self, o: Obj, shape: u32, value: Value) -> bool {
         let object = self.get_mut(o);
-        if object.is_proto || !object.extensible {
+        if object.is_proto || !object.extensible || object.shape == shape {
             return false;
         }
         object.shape = shape;
@@ -486,6 +552,13 @@ impl Heap {
                     return;
                 }
                 Some((i, _)) => {
+                    if self.shape(object.shape).unique {
+                        let proto = self.proto(o);
+                        self.renew(o, proto, Some((i, flags)));
+                        self.changed(o);
+                        self.get_mut(o).slots[i] = value;
+                        return;
+                    }
                     // The same names with other flags: a different shape.
                     let (proto, mut keys) = (self.proto(o), self.shaped_keys(o));
                     keys[i].1 = flags;
@@ -645,6 +718,9 @@ impl Heap {
                         break;
                     }
                     m.objects.extend(s.proto);
+                    if s.unique {
+                        s.table.borrow().keys.iter().for_each(|(k, _)| self.atoms.mark(*k));
+                    }
                     // Parents hold a shorter part of the same names.
                     if let Some((k, _)) = s.table.borrow().keys[..s.len as usize].last() {
                         self.atoms.mark(*k);

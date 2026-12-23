@@ -144,6 +144,8 @@ impl Vm {
     /// A constructor for objects with prototype `proto`.
     pub fn constructor_for(&mut self, name: &str, length: u32, f: Native, proto: Obj) -> Obj {
         let c = self.native(name, length, f);
+        self.heap.make_unique(c);
+        self.heap.make_unique(proto);
         if let Kind::Native(n) = self.heap.kind_mut(c) {
             n.is_constructor = true;
         }

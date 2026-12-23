@@ -34,7 +34,7 @@ impl Options {
 /// An opened page. The scripts run as long as this lives.
 struct Opened {
     view: View,
-    script: Option<Script>,
+    _script: Option<Script>,
 }
 
 fn open(engine: &Arc<Engine>, url: &Url, o: &Options) -> Result<Opened, String> {
@@ -42,7 +42,7 @@ fn open(engine: &Arc<Engine>, url: &Url, o: &Options) -> Result<Opened, String> 
     let first = page.view(engine, o.viewport(), &Default::default());
     if o.no_scripts || !script::is_needed(&page) {
         page.load_resources(engine, o.viewport(), &Default::default(), || {});
-        return Ok(Opened { view: page.view(engine, o.viewport(), &Default::default()), script: None });
+        return Ok(Opened { view: page.view(engine, o.viewport(), &Default::default()), _script: None });
     }
     let (tx, rx) = channel();
     let tx = Mutex::new(tx);
@@ -90,7 +90,7 @@ fn open(engine: &Arc<Engine>, url: &Url, o: &Options) -> Result<Opened, String> 
     if view.is_outdated() {
         view = view.page.view(engine, o.viewport(), &view.state);
     }
-    Ok(Opened { view, script: Some(script) })
+    Ok(Opened { view, _script: Some(script) })
 }
 
 fn paint(engine: &Engine, view: &View, o: &Options, buffer: &mut [u32], w: u32, h: u32) {

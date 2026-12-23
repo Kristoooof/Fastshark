@@ -50,7 +50,7 @@ impl Frame {
         m.object(self.function);
         self.new_target.iter().chain(&self.generator).for_each(|o| m.object(*o));
         self.args.iter().for_each(|a| m.values(a.iter()));
-        trace_code(&self.code, m);
+        trace_linked(&self.code, m);
     }
 }
 
@@ -82,7 +82,7 @@ pub enum Job {
 /// A module and what it shares with others.
 pub struct Module {
     pub url: String,
-    pub code: Rc<Linked>,
+    pub code: Rc<Unlinked>,
     pub cells: HashMap<u32, CellId>,
     pub namespace: Option<Obj>,
     pub meta: Option<Obj>,
@@ -219,6 +219,8 @@ impl Vm {
             receiver: Value::Undefined,
             interrupt: None,
         };
+        (0..vm.protos.len()).for_each(|i| vm.heap.make_unique(vm.protos[i]));
+        vm.heap.make_unique(global);
         crate::builtins::install(&mut vm);
         vm
     }
@@ -347,7 +349,19 @@ impl Vm {
     // ---- Scripts ----
 
     /// Prepares shared code for this page.
-    pub fn link(&mut self, code: &Arc<Code>, module: Option<u32>) -> Rc<Linked> {
+    pub fn link(&mut self, code: &Arc<Code>, module: Option<u32>) -> Rc<Unlinked> {
+        Rc::new(Unlinked { code: code.clone(), module, linked: OnceCell::new() })
+    }
+
+    fn linked(&mut self, c: &Rc<Unlinked>) -> Rc<Linked> {
+        if let Some(l) = c.linked.get() {
+            return l.clone();
+        }
+        let l = self.link_now(&c.code, c.module);
+        c.linked.get_or_init(|| l).clone()
+    }
+
+    fn link_now(&mut self, code: &Arc<Code>, module: Option<u32>) -> Rc<Linked> {
         let keys: Vec<Key> = code
             .names
             .iter()
@@ -427,7 +441,7 @@ impl Vm {
         Ok(())
     }
 
-    pub fn closure_from(&mut self, code: Rc<Linked>, captures: Rc<[CellId]>) -> Obj {
+    pub fn closure_from(&mut self, code: Rc<Unlinked>, captures: Rc<[CellId]>) -> Obj {
         let c = &code.code;
         let p = match (c.is_async, c.is_generator) {
             (false, false) => Proto::Function,
@@ -691,6 +705,7 @@ impl Vm {
             caller.pc = self.pc;
         }
         let (is_async, is_generator) = (code.is_async, code.is_generator);
+        let linked = self.linked(&linked);
         self.frames.push(Frame { code: linked, function: f, pc: 0, base, new_target, args, generator: None });
         (self.pc, self.base) = (0, base);
         if is_async || is_generator {
@@ -2078,6 +2093,8 @@ impl Vm {
         let c = self.make_closure(linked, i);
         self.temps.push(Value::Obj(c));
         self.heap.get_mut(c).lazy = false;
+        self.heap.make_unique(c);
+        self.heap.make_unique(proto);
         self.heap.set_proto(c, Some(from));
         let code = match self.heap.kind(c) {
             Kind::Function(f) => f.code.code.clone(),
