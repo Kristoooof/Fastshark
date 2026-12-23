@@ -1,6 +1,6 @@
 {
-  "most": 3,
-  "dolog": "Kész. Következik a 4. lépés: JavaScript",
+  "most": 4,
+  "dolog": "JavaScript: a nyelvtan kész, jön a futtatómag",
   "lepesek": [
     {
       "nev": "Alap",
@@ -20,7 +20,7 @@
     {
       "nev": "JavaScript",
       "suly": 25,
-      "kesz": 0
+      "kesz": 8
     },
     {
       "nev": "Elszigetelés és stabilitás",

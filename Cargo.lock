@@ -694,6 +694,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastshark-js"
+version = "0.3.0"
+
+[[package]]
 name = "fdeflate"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

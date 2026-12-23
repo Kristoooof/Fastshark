@@ -1,0 +1,497 @@
+//! Source text to tokens, one at a time. Whether `/` starts a regular
+//! expression is known only to the parser, which then asks for it.
+
+use crate::SyntaxError;
+use crate::ast::{Name, Quasi, Units};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+macro_rules! tokens {
+    ($($id:ident $text:literal)+) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum T { Eof, Name, Private, Num, BigInt, Str, Template, $($id),+ }
+        /// Longer ones come first.
+        const PUNCTUATION: &[(&str, T)] = &[$(($text, T::$id)),+];
+    };
+}
+
+tokens! {
+    UShrAssign ">>>="
+    Ellipsis "..." StrictEq "===" StrictNe "!==" ExpAssign "**=" ShlAssign "<<=" ShrAssign ">>=" UShr ">>>"
+    AndAssign "&&=" OrAssign "||=" NullishAssign "??="
+    Arrow "=>" Eq "==" Ne "!=" Le "<=" Ge ">=" And "&&" Or "||" Nullish "??" Optional "?." Inc "++" Dec "--"
+    AddAssign "+=" SubAssign "-=" MulAssign "*=" DivAssign "/=" RemAssign "%=" BitAndAssign "&=" BitOrAssign "|="
+    BitXorAssign "^=" Shl "<<" Shr ">>" Exp "**"
+    LBrace "{" RBrace "}" LParen "(" RParen ")" LBracket "[" RBracket "]" Dot "." Semicolon ";" Comma ","
+    Lt "<" Gt ">" Add "+" Sub "-" Mul "*" Div "/" Rem "%" BitAnd "&" BitOr "|" BitXor "^" Not "!" BitNot "~"
+    Question "?" Colon ":" Assign "="
+}
+
+#[derive(Clone, Debug)]
+pub struct Token {
+    pub t: T,
+    pub start: u32,
+    pub end: u32,
+    /// A line ended between the previous token and this one.
+    pub newline: bool,
+    /// Text of a name, or the digits of a big integer.
+    pub name: Name,
+    pub num: f64,
+    pub units: Units,
+    /// Written with escapes, so it cannot be a keyword.
+    pub escaped: bool,
+    /// Pieces of a template; `true` after the last one.
+    pub quasi: Option<(Quasi, bool)>,
+}
+
+#[derive(Clone)]
+pub struct Lexer<'s> {
+    src: &'s str,
+    pos: usize,
+    pub strict: bool,
+    names: HashSet<Name>,
+    empty: (Name, Units),
+}
+
+fn is_line_end(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\x0B' | '\x0C' | '\u{A0}' | '\u{FEFF}') || !c.is_ascii() && c.is_whitespace()
+}
+
+pub fn is_name_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '$' || c == '_' || !c.is_ascii() && c.is_alphabetic()
+}
+
+pub fn is_name_part(c: char) -> bool {
+    is_name_start(c)
+        || c.is_ascii_digit()
+        || !c.is_ascii()
+            && (c.is_alphanumeric() || matches!(c, '\u{200C}' | '\u{200D}' | '\u{0300}'..='\u{036F}' | '\u{203F}'))
+}
+
+fn push(out: &mut Vec<u16>, code: u32) {
+    match char::from_u32(code) {
+        Some(c) => out.extend_from_slice(c.encode_utf16(&mut [0; 2])),
+        None => out.push(code as u16),
+    }
+}
+
+impl<'s> Lexer<'s> {
+    pub fn new(src: &'s str) -> Self {
+        let mut l = Lexer { src, pos: 0, strict: false, names: HashSet::new(), empty: ("".into(), [].into()) };
+        if src.starts_with("#!") {
+            l.skip_line();
+        }
+        l
+    }
+
+    pub fn source(&self) -> &'s str {
+        self.src
+    }
+
+    fn rest(&self) -> &'s str {
+        &self.src[self.pos..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn byte(&self, ahead: usize) -> u8 {
+        self.src.as_bytes().get(self.pos + ahead).copied().unwrap_or(0)
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += c.len_utf8();
+        Some(c)
+    }
+
+    fn fail<X>(&self, message: &str) -> Result<X, SyntaxError> {
+        Err(SyntaxError { message: message.into(), pos: self.pos.min(self.src.len()) as u32 })
+    }
+
+    fn skip_line(&mut self) {
+        self.pos += self.rest().find(is_line_end).unwrap_or(self.rest().len());
+    }
+
+    pub fn intern(&mut self, s: &str) -> Name {
+        if let Some(n) = self.names.get(s) {
+            return n.clone();
+        }
+        let n: Name = s.into();
+        self.names.insert(n.clone());
+        n
+    }
+
+    /// Returns whether a line ended.
+    fn skip_space(&mut self) -> Result<bool, SyntaxError> {
+        let mut newline = self.pos == 0;
+        while let Some(c) = self.peek() {
+            if is_line_end(c) {
+                newline = true;
+                self.pos += c.len_utf8();
+            } else if is_space(c) {
+                self.pos += c.len_utf8();
+            } else if c == '/' && self.byte(1) == b'/' {
+                self.skip_line();
+            } else if c == '/' && self.byte(1) == b'*' {
+                let Some(end) = self.rest()[2..].find("*/") else { return self.fail("unterminated comment") };
+                newline |= self.rest()[..end + 2].contains(is_line_end);
+                self.pos += end + 4;
+            } else if self.rest().starts_with("<!--") || newline && self.rest().starts_with("-->") {
+                // Left over from hiding scripts from the browsers of 1995.
+                self.skip_line();
+            } else {
+                break;
+            }
+        }
+        Ok(newline)
+    }
+
+    fn token(&self, t: T, start: usize, newline: bool) -> Token {
+        Token {
+            t,
+            start: start as u32,
+            end: self.pos as u32,
+            newline,
+            name: self.empty.0.clone(),
+            num: 0.0,
+            units: self.empty.1.clone(),
+            escaped: false,
+            quasi: None,
+        }
+    }
+
+    pub fn next_token(&mut self) -> Result<Token, SyntaxError> {
+        let newline = self.skip_space()?;
+        let start = self.pos;
+        let Some(c) = self.peek() else { return Ok(self.token(T::Eof, start, newline)) };
+        if is_name_start(c) || c == '\\' {
+            let (name, escaped) = self.name()?;
+            return Ok(Token { name, escaped, ..self.token(T::Name, start, newline) });
+        }
+        if c.is_ascii_digit() || c == '.' && self.byte(1).is_ascii_digit() {
+            return self.number(start, newline);
+        }
+        match c {
+            '"' | '\'' => {
+                self.pos += 1;
+                let units = self.string(c)?;
+                return Ok(Token { units, ..self.token(T::Str, start, newline) });
+            }
+            '`' => {
+                self.pos += 1;
+                return self.template(start, newline);
+            }
+            '#' => {
+                self.pos += 1;
+                if !self.peek().is_some_and(|c| is_name_start(c) || c == '\\') {
+                    return self.fail("unexpected #");
+                }
+                let (name, _) = self.name()?;
+                return Ok(Token { name, ..self.token(T::Private, start, newline) });
+            }
+            _ => {}
+        }
+        for (text, t) in PUNCTUATION {
+            // `a?.5:b` is a condition with a number.
+            let number = *t == T::Optional && self.byte(2).is_ascii_digit();
+            if self.rest().starts_with(text) && !number {
+                self.pos += text.len();
+                return Ok(self.token(*t, start, newline));
+            }
+        }
+        self.fail(&format!("unexpected character {c:?}"))
+    }
+
+    fn name(&mut self) -> Result<(Name, bool), SyntaxError> {
+        let start = self.pos;
+        let rest = self.rest();
+        let end = rest.find(|c| !is_name_part(c)).unwrap_or(rest.len());
+        self.pos += end;
+        if self.peek() != Some('\\') {
+            let text = &self.src[start..self.pos];
+            return Ok((self.intern(text), false));
+        }
+        let mut text = self.src[start..self.pos].to_string();
+        while let Some(c) = self.peek() {
+            if c == '\\' {
+                self.pos += 1;
+                if self.bump() != Some('u') {
+                    return self.fail("invalid escape in a name");
+                }
+                let code = self.unicode_escape()?;
+                let valid = |c: &char| if text.is_empty() { is_name_start(*c) } else { is_name_part(*c) };
+                let Some(c) = char::from_u32(code).filter(valid) else {
+                    return self.fail("invalid escape in a name");
+                };
+                text.push(c);
+            } else if is_name_part(c) {
+                self.pos += c.len_utf8();
+                text.push(c);
+            } else {
+                break;
+            }
+        }
+        Ok((self.intern(&text), true))
+    }
+
+    /// What follows `\u`.
+    fn unicode_escape(&mut self) -> Result<u32, SyntaxError> {
+        if self.peek() != Some('{') {
+            return self.hex(4);
+        }
+        self.pos += 1;
+        let digits = self.rest().find('}').unwrap_or(0);
+        let code = u32::from_str_radix(&self.rest()[..digits], 16).ok().filter(|c| *c <= 0x10_FFFF);
+        let plain = self.rest()[..digits].bytes().all(|b| b.is_ascii_hexdigit());
+        let Some(code) = code.filter(|_| plain) else { return self.fail("invalid Unicode escape") };
+        self.pos += digits + 1;
+        Ok(code)
+    }
+
+    fn hex(&mut self, n: usize) -> Result<u32, SyntaxError> {
+        let digits = self.rest().get(..n).filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()));
+        let Some(v) = digits.and_then(|d| u32::from_str_radix(d, 16).ok()) else {
+            return self.fail("invalid escape");
+        };
+        self.pos += n;
+        Ok(v)
+    }
+
+    /// Appends what an escape stands for. The backslash is already consumed.
+    fn escape(&mut self, out: &mut Vec<u16>, template: bool) -> Result<(), SyntaxError> {
+        let Some(c) = self.bump() else { return self.fail("unterminated string") };
+        match c {
+            'n' => out.push(10),
+            't' => out.push(9),
+            'r' => out.push(13),
+            'b' => out.push(8),
+            'v' => out.push(11),
+            'f' => out.push(12),
+            'x' => {
+                let v = self.hex(2)?;
+                push(out, v);
+            }
+            'u' => {
+                let v = self.unicode_escape()?;
+                push(out, v);
+            }
+            '\r' => {
+                if self.peek() == Some('\n') {
+                    self.pos += 1;
+                }
+            }
+            c if is_line_end(c) => {}
+            '0' if !self.byte(0).is_ascii_digit() => out.push(0),
+            '0'..='9' if self.strict || template => return self.fail("octal escapes are not allowed here"),
+            '0'..='7' => {
+                let mut v = c as u32 - 48;
+                while matches!(self.byte(0), b'0'..=b'7') && v * 8 + u32::from(self.byte(0) - 48) <= 255 {
+                    v = v * 8 + u32::from(self.byte(0) - 48);
+                    self.pos += 1;
+                }
+                push(out, v);
+            }
+            c => push(out, c as u32),
+        }
+        Ok(())
+    }
+
+    fn string(&mut self, quote: char) -> Result<Units, SyntaxError> {
+        let mut out = Vec::new();
+        loop {
+            match self.bump() {
+                Some(c) if c == quote => return Ok(out.into()),
+                Some('\\') => self.escape(&mut out, false)?,
+                None | Some('\n' | '\r') => return self.fail("unterminated string"),
+                Some(c) => push(&mut out, c as u32),
+            }
+        }
+    }
+
+    /// The next fixed part of a template, starting after "`" or "}".
+    fn template(&mut self, start: usize, newline: bool) -> Result<Token, SyntaxError> {
+        let mut value = Some(Vec::new());
+        let mut raw = Vec::new();
+        let last = loop {
+            let at = self.pos;
+            match self.bump() {
+                None => return self.fail("unterminated template"),
+                Some('`') => break true,
+                Some('$') if self.byte(0) == b'{' => {
+                    self.pos += 1;
+                    break false;
+                }
+                Some('\\') => {
+                    let mut out = Vec::new();
+                    if self.escape(&mut out, true).is_err() {
+                        // Allowed after a tag, whose function sees the source only.
+                        value = None;
+                        self.pos = at + 1;
+                        self.bump();
+                    }
+                    if let Some(v) = &mut value {
+                        v.extend(out);
+                    }
+                    let text = self.src[at..self.pos].replace("\r\n", "\n").replace('\r', "\n");
+                    raw.extend(text.encode_utf16());
+                }
+                Some(c) => {
+                    // Line ends are the same on every system.
+                    if c == '\r' && self.byte(0) == b'\n' {
+                        continue;
+                    }
+                    let c = if c == '\r' { '\n' } else { c };
+                    push(&mut raw, c as u32);
+                    if let Some(v) = &mut value {
+                        push(v, c as u32);
+                    }
+                }
+            }
+        };
+        let quasi = Some(((value.map(Into::into), raw.into()), last));
+        Ok(Token { quasi, ..self.token(T::Template, start, newline) })
+    }
+
+    /// Continues a template after the expression that ended at `brace`.
+    pub fn resume_template(&mut self, brace: &Token) -> Result<Token, SyntaxError> {
+        self.pos = brace.end as usize;
+        self.template(brace.start as usize, false)
+    }
+
+    /// Reads the token at `slash` again, as a regular expression.
+    pub fn regex(&mut self, slash: &Token) -> Result<(Name, Name, u32), SyntaxError> {
+        self.pos = slash.start as usize + 1;
+        let start = self.pos;
+        let mut class = false;
+        loop {
+            match self.bump() {
+                None => return self.fail("unterminated regular expression"),
+                Some(c) if is_line_end(c) => return self.fail("unterminated regular expression"),
+                Some('\\') => {
+                    if self.bump().is_none_or(is_line_end) {
+                        return self.fail("unterminated regular expression");
+                    }
+                }
+                Some('[') => class = true,
+                Some(']') => class = false,
+                Some('/') if !class => break,
+                Some(_) => {}
+            }
+        }
+        let body: Name = self.src[start..self.pos - 1].into();
+        let flags = self.rest().find(|c| !is_name_part(c)).unwrap_or(self.rest().len());
+        let flags: Name = self.rest()[..flags].into();
+        self.pos += flags.len();
+        Ok((body, flags, self.pos as u32))
+    }
+
+    fn digits(&mut self, valid: fn(u8) -> bool) -> Result<String, SyntaxError> {
+        let mut out = String::new();
+        loop {
+            let b = self.byte(0);
+            if valid(b) {
+                out.push(b as char);
+            } else if b == b'_' {
+                if out.is_empty() || !valid(self.byte(1)) || self.src.as_bytes()[self.pos - 1] == b'_' {
+                    return self.fail("misplaced _ in a number");
+                }
+            } else {
+                return Ok(out);
+            }
+            self.pos += 1;
+        }
+    }
+
+    fn number(&mut self, start: usize, newline: bool) -> Result<Token, SyntaxError> {
+        let radix = match self.src.as_bytes()[start..] {
+            [b'0', b'x' | b'X', ..] => 16,
+            [b'0', b'o' | b'O', ..] => 8,
+            [b'0', b'b' | b'B', ..] => 2,
+            _ => 10,
+        };
+        let mut num = 0.0;
+        let mut whole = true;
+        let mut text;
+        if radix != 10 {
+            self.pos += 2;
+            text = self.digits(match radix {
+                16 => |b| b.is_ascii_hexdigit(),
+                8 => |b| matches!(b, b'0'..=b'7'),
+                _ => |b| matches!(b, b'0' | b'1'),
+            })?;
+            if text.is_empty() {
+                return self.fail("missing digits");
+            }
+            num = parse_radix(&text, radix);
+            text = self.src[start..start + 2].to_ascii_lowercase() + &text;
+        } else {
+            text = self.digits(|b| b.is_ascii_digit())?;
+            if text.len() > 1 && text.starts_with('0') {
+                if self.strict {
+                    return self.fail("octal numbers are not allowed here");
+                }
+                if text.bytes().all(|b| b < b'8') {
+                    num = parse_radix(&text, 8);
+                    return self.end_number(Token { num, ..self.token(T::Num, start, newline) });
+                }
+            }
+            if self.byte(0) == b'.' {
+                whole = false;
+                self.pos += 1;
+                text = text + "." + &self.digits(|b| b.is_ascii_digit())?;
+            }
+            if matches!(self.byte(0), b'e' | b'E') {
+                whole = false;
+                self.pos += 1;
+                text.push('e');
+                if matches!(self.byte(0), b'+' | b'-') {
+                    text.push(self.byte(0) as char);
+                    self.pos += 1;
+                }
+                let e = self.digits(|b| b.is_ascii_digit())?;
+                if e.is_empty() {
+                    return self.fail("missing exponent");
+                }
+                text += &e;
+            }
+        }
+        if whole && self.byte(0) == b'n' {
+            self.pos += 1;
+            return self.end_number(Token { name: text.into(), ..self.token(T::BigInt, start, newline) });
+        }
+        if radix == 10 {
+            num = text.parse().unwrap_or(f64::NAN);
+        }
+        self.end_number(Token { num, ..self.token(T::Num, start, newline) })
+    }
+
+    fn end_number(&self, t: Token) -> Result<Token, SyntaxError> {
+        match self.peek() {
+            Some(c) if is_name_start(c) || c.is_ascii_digit() || c == '\\' => {
+                self.fail("unexpected text after a number")
+            }
+            _ => Ok(t),
+        }
+    }
+}
+
+/// Value of digits in another base, rounded correctly for up to 128 bits.
+pub fn parse_radix(digits: &str, radix: u32) -> f64 {
+    match u128::from_str_radix(digits, radix) {
+        Ok(v) => v as f64,
+        Err(_) => {
+            digits.chars().filter_map(|c| c.to_digit(radix)).fold(0.0, |a, d| a * f64::from(radix) + f64::from(d))
+        }
+    }
+}
+
+/// The text of a string, if it is valid Unicode.
+pub fn to_name(u: &[u16]) -> Option<Arc<str>> {
+    String::from_utf16(u).ok().map(Into::into)
+}

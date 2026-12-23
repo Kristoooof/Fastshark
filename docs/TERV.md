@@ -95,8 +95,10 @@ próbaoldalon a bejelentkezés működik, és újraindítás után is megmarad (
 ### 4. JavaScript
 Futtatómotor, DOM-műveletek, események, időzítők, `fetch`, változás utáni részleges újraszámolás. A lefordított kód a
 közös tárba kerül.
-**Nyitott döntés:** saját motor vagy beépített? Javaslat: a kicsi, önálló **QuickJS-ng** egy cserélhető felület mögött.
-Néhány száz kB-ból indul, kész és kipróbált. Egy saját motor önmagában akkora munka, mint az összes többi lépés.
+**Döntés: saját motor**, külső JavaScript-motor (V8, SpiderMonkey, QuickJS) nélkül. Így a böngésző a megjelenítéstől a
+szkriptekig önálló, és a lefordított, változatlan kódot az egy webhelyhez tartozó lapok közvetlenül megoszthatják. Az
+ára: több munka, és eleinte lassabb és hiányosabb, mint egy kész motor. Részei: elemző, bájtkód-fordító, értelmező,
+szemétgyűjtő, beépített objektumok, végül a DOM-kapcsolat.
 **Feltétel:** egyszerűbb interaktív oldalak működnek.
 
 ### 5. Elszigetelés és stabilitás
