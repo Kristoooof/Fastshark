@@ -212,11 +212,15 @@ pub fn write<T: Wire>(to: &mut impl Write, m: &T) -> std::io::Result<()> {
 
 /// The next message. An error is either the end or nonsense.
 pub fn read<T: Wire>(from: &mut impl Read) -> std::io::Result<T> {
+    read_up_to(from, LIMIT)
+}
+
+pub fn read_up_to<T: Wire>(from: &mut impl Read, limit: u32) -> std::io::Result<T> {
     let mut n = [0; 4];
     from.read_exact(&mut n)?;
     let n = u32::from_le_bytes(n);
     let bad = || std::io::Error::other("érthetetlen üzenet");
-    if n > LIMIT {
+    if n > limit {
         return Err(bad());
     }
     // Memory is only taken for what really arrives.

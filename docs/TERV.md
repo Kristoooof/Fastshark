@@ -153,6 +153,15 @@ tartozó lapok egy folyamatban vannak, tehát a közös tár megmarad.
   programfájl kellene, amely az ablakkezelőt be sem tölti.
 - **macOS és Linux:** a külön folyamat ott is megvan, de a rendszer oldali korlátozás még hiányzik.
 
+A külön folyamatok ára kicsi, mert egy webhely lapjai továbbra is osztoznak:
+
+| Memória, minden folyamattal, 1280 × 800, Linux | 1 lap | több lap |
+| --- | ---: | ---: |
+| Interaktív próbaoldal, 20 azonos lap (a 4. lépésben 24 és 71 MB volt) | 28 MB | **75 MB** |
+| React fejlesztői változata, 20 azonos lap (40 és 132 MB volt) | 45 MB | **148 MB** |
+| Öt különböző webhely: crates.io, nodejs.org, vikingo.hu, packagist.org, hex.pm | 70 MB | **288 MB** |
+| Ugyanaz az öt webhely, Chromium | 293 MB | 545 MB |
+
 ### 6. Webalkalmazások
 Shadow DOM, egyedi elemek, Canvas, munkaszálak, IndexedDB, WebSocket, animációk.
 **Feltétel:** a YouTube kezdőlapja betöltődik és kereshető.
@@ -177,6 +186,8 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 
 **Megjelenítés:** nincs animáció és áttűnés, `:active`, beágyazott CSS-szabály (`&`), `@container`, többhasábos szöveg; a
 túl széles oldal vízszintesen nem görgethető. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
+
+A crates.io ünnepi díszítésénél az oldal alsó része lejjebb kerül a kelleténél.
 
 **Kezelés:** a lenyíló listában kattintásra a következő elem jön; űrlapmezőben egérrel nem lehet szöveget kijelölni, és
 fájl nem tölthető fel; nincs HTTP-jelszóablak; a letöltés nem folytatható megszakadás után; külön elindított második

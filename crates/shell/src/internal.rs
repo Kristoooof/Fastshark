@@ -257,7 +257,7 @@ pub fn address_to_url(input: &str) -> Url {
 }
 
 fn mb(bytes: usize) -> String {
-    format!("{:.1} MB", bytes as f64 / 1048576.0).replace('.', ",")
+    if bytes == 0 { "–".into() } else { size(bytes as u64) }
 }
 
 fn memory_page(sites: &Sites) -> String {

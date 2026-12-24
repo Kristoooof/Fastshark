@@ -20,6 +20,8 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+/// Longest message of a process: enough for sending a large form.
+const MAX_MESSAGE: u32 = 64 << 20;
 /// Requests of one process that are answered at the same time.
 const MAX_CALLS: usize = 256;
 /// Messages of one process that wait for the window.
@@ -292,7 +294,7 @@ impl Ear {
     fn listen(self, from: os::Reader) {
         let mut from = BufReader::with_capacity(8 << 10, from);
         let (mut since, mut count) = (Instant::now(), 0);
-        while let Ok(m) = wire::read::<ToBrowser>(&mut from) {
+        while let Ok(m) = wire::read_up_to::<ToBrowser>(&mut from, MAX_MESSAGE) {
             let Some(site) = self.site.upgrade() else { return };
             match m {
                 ToBrowser::Call { id, call } => self.call(&site, id, call),
