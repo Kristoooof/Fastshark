@@ -8,7 +8,7 @@ use crate::SyntaxError;
 use crate::ast::*;
 use crate::code::*;
 use crate::parser::bound_names;
-use std::collections::HashMap;
+use crate::value::HashMap;
 use std::sync::Arc;
 
 type Result<X> = std::result::Result<X, SyntaxError>;
@@ -384,7 +384,7 @@ impl Compiler {
             scopes: vec![Scope::default(), Scope::default()],
             control: Vec::new(),
             captured: Vec::new(),
-            captures: HashMap::new(),
+            captures: HashMap::default(),
             capture_info: Vec::new(),
             depth: 0,
         });

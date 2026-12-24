@@ -219,7 +219,7 @@ pub struct Heap {
     texts: usize,
 }
 
-const MIN_LIMIT: usize = 16 << 20;
+const MIN_LIMIT: usize = 32 << 20;
 const TEXT_ROOM: usize = 64 << 20;
 
 impl Heap {
@@ -485,6 +485,23 @@ impl Heap {
     }
 
     /// Where objects of a shape keep a property.
+    /// The names of an ordinary object in the order of its slots, if it has
+    /// only values that everybody can see.
+    pub fn plain_names(&self, o: Obj) -> Option<Vec<Key>> {
+        let object = self.get(o);
+        if object.shape == NO_SHAPE || !matches!(object.kind, Kind::Ordinary) {
+            return None;
+        }
+        let s = self.shape(object.shape);
+        let t = s.table.borrow();
+        let keys = &t.keys[..s.len as usize];
+        let is_plain = |(k, f): &(Key, Flags)| {
+            f.has(Flags::ENUMERABLE) && k.as_index().is_none() && !matches!(self.atoms.kind(*k), AtomKind::Symbol)
+        };
+        let hides_nothing = object.slots.iter().all(|v| !matches!(v, Value::Accessor(..)));
+        (keys.iter().all(is_plain) && hides_nothing).then(|| keys.iter().map(|k| k.0).collect())
+    }
+
     pub fn slot_in_shape(&self, shape: u32, key: Key) -> Option<(usize, Flags)> {
         let s = self.shape(shape);
         let t = s.table.borrow();

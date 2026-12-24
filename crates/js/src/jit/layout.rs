@@ -4,7 +4,7 @@
 
 use crate::heap::{Heap, Object};
 use crate::object::{Closure, Element, Kind, Typed};
-use crate::value::{CellId, Obj, Str, Value};
+use crate::value::{CellId, Obj, Str, TextLayout, Value};
 use crate::vm::{Frame, Vm};
 use std::sync::OnceLock;
 
@@ -66,6 +66,8 @@ pub struct Layout {
     pub typed_element: i32,
     pub typed_offset: i32,
     pub typed_length: i32,
+    /// Without it, texts are left to helpers.
+    pub flat: Option<TextLayout>,
 }
 
 /// The bytes of a value. Those that mean nothing may hold anything.
@@ -205,6 +207,7 @@ fn find() -> Option<Layout> {
         typed_element: std::mem::offset_of!(Typed, element) as i32,
         typed_offset: std::mem::offset_of!(Typed, offset) as i32,
         typed_length: std::mem::offset_of!(Typed, length) as i32,
+        flat: Str::layout(),
     })
 }
 
@@ -218,6 +221,7 @@ mod tests {
     #[test]
     fn is_found() {
         // Without it everything works, but slowly.
-        assert!(super::layout().is_some());
+        let l = super::layout().expect("found");
+        assert!(l.flat.is_some());
     }
 }

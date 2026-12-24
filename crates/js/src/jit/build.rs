@@ -709,16 +709,103 @@ impl<'a, 'b> Builder<'a, 'b> {
     fn retain(&mut self, (a, b): (Value, Value)) {
         let c = self.is_counted(a);
         self.when(c, |s| {
-            s.call(Helper::Retain, &[a, b]);
+            if s.l.flat.is_none() {
+                s.call(Helper::Retain, &[a, b]);
+                return;
+            }
+            let n = s.b.ins().load(I64, mem(), b, 0);
+            let n = s.b.ins().iadd_imm(n, 1);
+            s.b.ins().store(mem(), n, b, 0);
         });
+    }
+
+    /// One owner less.
+    fn let_go(&mut self, (a, b): (Value, Value)) {
+        let c = self.is_counted(a);
+        self.when(c, |s| {
+            if s.l.flat.is_none() {
+                s.call(Helper::Release, &[a, b]);
+                return;
+            }
+            let n = s.b.ins().load(I64, mem(), b, 0);
+            let last = s.b.ins().icmp_imm(IntCC::Equal, n, 1);
+            let (gone, more, on) = (s.b.create_block(), s.b.create_block(), s.b.create_block());
+            s.b.set_cold_block(gone);
+            s.b.ins().brif(last, gone, &[], more, &[]);
+            s.b.switch_to_block(gone);
+            s.call(Helper::Release, &[a, b]);
+            s.b.ins().jump(on, &[]);
+            s.b.switch_to_block(more);
+            let n = s.b.ins().iadd_imm(n, -1);
+            s.b.ins().store(mem(), n, b, 0);
+            s.b.ins().jump(on, &[]);
+            s.b.switch_to_block(on);
+        });
+    }
+
+    /// The length of any text.
+    fn text_length(&mut self, a: Value, b: Value) -> Value {
+        let (odd, on) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(odd);
+        let out = self.b.append_block_param(on, I64);
+        match self.flat_text(b, odd) {
+            Some((n, _)) => self.b.ins().jump(on, &[n.into()]),
+            None => self.b.ins().jump(odd, &[]),
+        };
+        self.b.switch_to_block(odd);
+        let n = self.call(Helper::TextLen, &[a, b]);
+        self.b.ins().jump(on, &[n.into()]);
+        self.b.switch_to_block(on);
+        out
+    }
+
+    /// `===` with a text from the source.
+    fn same_as_known(&mut self, i: u32, (a, b): (Value, Value)) -> Value {
+        let (on, compare) = (self.b.create_block(), self.b.create_block());
+        let out = self.b.append_block_param(on, I8);
+        let known = self.words(V::Shared(i), 0);
+        let kb = known.1.unwrap_or(known.0);
+        let tag = self.tag_of(a);
+        let is_text = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(self.l.text));
+        let no = self.b.ins().iconst(I8, 0);
+        let yes = self.b.ins().iconst(I8, 1);
+        let text = self.b.create_block();
+        self.b.ins().brif(is_text, text, &[], on, &[no.into()]);
+        self.b.switch_to_block(text);
+        let same = self.b.ins().icmp(IntCC::Equal, b, kb);
+        let other = self.b.create_block();
+        self.b.ins().brif(same, on, &[yes.into()], other, &[]);
+        self.b.switch_to_block(other);
+        if let Js::Str(s) = &self.linked.consts[i as usize]
+            && s.is_latin()
+            && let Some((n, _)) = self.flat_text(b, compare)
+        {
+            let fits = self.b.ins().icmp_imm(IntCC::Equal, n, s.len() as i64);
+            self.b.ins().brif(fits, compare, &[], on, &[no.into()]);
+        } else {
+            self.b.ins().jump(compare, &[]);
+        }
+        self.b.switch_to_block(compare);
+        let r = self.call(Helper::Same, &[a, b, known.0, kb]);
+        let r = self.b.ins().ireduce(I8, r);
+        self.b.ins().jump(on, &[r.into()]);
+        self.b.switch_to_block(on);
+        out
+    }
+
+    /// The length and first character of a text, if it has one byte for each
+    /// character. `slow` for others.
+    fn flat_text(&mut self, b: Value, slow: Block) -> Option<(Value, Value)> {
+        let t = self.l.flat?;
+        let kind = self.b.ins().load(I32, mem(), b, t.kind);
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, kind, i64::from(t.mark as i32));
+        self.or_else(ok, slow);
+        Some((self.b.ins().load(I64, mem(), b, t.len), self.b.ins().load(I64, mem(), b, t.ptr)))
     }
 
     fn release(&mut self, slot: usize) {
         let (a, b) = self.load_words(slot);
-        let c = self.is_counted(a);
-        self.when(c, |s| {
-            s.call(Helper::Release, &[a, b]);
-        });
+        self.let_go((a, b));
     }
 
     /// Brings a value on the stack to its usual place.
@@ -956,6 +1043,14 @@ impl<'a, 'b> Builder<'a, 'b> {
                 (V::Obj(x), V::Obj(y)) | (V::Bool(x), V::Bool(y)) => self.b.ins().icmp(IntCC::Equal, x, y),
                 _ => self.b.ins().iconst(I8, i64::from(ta == tb)),
             }
+        } else if let (V::Shared(i), v, at) | (v, V::Shared(i), at) =
+            if matches!(b, V::Shared(_)) { (a, b, n - 2) } else { (a, b, n - 1) }
+            && matches!(self.linked.consts[i as usize], Js::Str(_))
+        {
+            let home = self.home(at);
+            let (x, y) = self.words(v, home);
+            // Whatever has no second word is no text.
+            self.same_as_known(i, (x, y.unwrap_or(x)))
         } else {
             let (wa, wb) = (self.words(a, self.home(n - 2)), self.words(b, self.home(n - 1)));
             if ta == Ty::Any && tb == Ty::Any || a.is_number() || b.is_number() {
@@ -1300,7 +1395,8 @@ impl<'a, 'b> Builder<'a, 'b> {
             let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(l.text));
             self.or_else(ok, slow);
             if is_length {
-                let n = self.call(Helper::TextLen, &[a, b.unwrap_or(a)]);
+                let b = b.unwrap_or(a);
+                let n = self.text_length(a, b);
                 let n = self.b.ins().fcvt_from_sint(F64, n);
                 let bits = self.b.ins().bitcast(I64, mem_cast(), n);
                 return (self.b.ins().iconst(I64, i64::from(l.num)), bits);
@@ -1571,10 +1667,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         if let Some(b) = b {
             self.b.ins().store(mem(), b, slots, place + 8);
         }
-        let c = self.is_counted(old);
-        self.when(c, |s| {
-            s.call(Helper::Release, &[old, old_b]);
-        });
+        self.let_go((old, old_b));
         self.stack.pop();
         self.drop_top();
         if v == V::Mem {
@@ -1866,10 +1959,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         if let Some(b) = b {
             self.b.ins().store(mem(), b, at, 8);
         }
-        let c = self.is_counted(old);
-        self.when(c, |s| {
-            s.call(Helper::Release, &[old, old_b]);
-        });
+        self.let_go((old, old_b));
         self.stack.pop();
         self.drop_top();
         self.drop_top();
@@ -1942,10 +2032,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         if let Some(b) = b {
             self.b.ins().store(mem(), b, at, 8);
         }
-        let c = self.is_counted(old);
-        self.when(c, |s| {
-            s.call(Helper::Release, &[old, old_b]);
-        });
+        self.let_go((old, old_b));
         self.stack.pop();
     }
 
@@ -2709,7 +2796,17 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let home = self.home(self.stack.len() - 2);
                 let (t, p) = self.words(this, home);
                 let i = self.index(a, 0, slow).unwrap_or(t);
-                let r = self.call(Helper::CharCode, &[t, p.unwrap_or(t), i]);
+                let p = p.unwrap_or(t);
+                let tag = self.tag_of(t);
+                let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(self.l.text));
+                self.or_else(ok, slow);
+                if let Some((n, chars)) = self.flat_text(p, slow) {
+                    let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, i, n);
+                    self.or_else(ok, slow);
+                    let at = self.b.ins().iadd(chars, i);
+                    return V::Int(self.b.ins().uload8(I32, raw(), at, 0));
+                }
+                let r = self.call(Helper::CharCode, &[t, p, i]);
                 let ok = self.b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, r, 0);
                 self.or_else(ok, slow);
                 V::Int(self.b.ins().ireduce(I32, r))
@@ -2909,10 +3006,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 // What the constructor returns only counts if it is an object.
                 let tag = self.tag_of(a);
                 let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(l.obj));
-                let other = self.is_counted(a);
-                self.when(other, |s| {
-                    s.call(Helper::Release, &[a, b]);
-                });
+                self.let_go((a, b));
                 let r = self.high(a);
                 let made = made.unwrap_or(r);
                 V::Obj(self.b.ins().select(ok, r, made))

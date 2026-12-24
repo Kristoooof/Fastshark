@@ -12,7 +12,8 @@ use crate::realm::{NAMES, Proto, SYMBOLS, k};
 use crate::value::{Atoms, CellId, Key, MAX_STRING, Obj, Str, Value, long_texts};
 use std::any::Any;
 use std::cell::{Cell, OnceCell};
-use std::collections::{HashMap, VecDeque};
+use crate::value::HashMap;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -155,7 +156,7 @@ impl Default for Limits {
             memory: 2 << 30,
             lazy_from: crate::parser::LAZY_FROM,
             thread_stack: 1 << 20,
-            hot: std::env::var("FASTSHARK_JIT_HOT").ok().and_then(|v| v.parse().ok()).unwrap_or(1000),
+            hot: std::env::var("FASTSHARK_JIT_HOT").ok().and_then(|v| v.parse().ok()).unwrap_or(2000),
         }
     }
 }
@@ -259,7 +260,7 @@ impl Vm {
             makers: [Maker::default(); MAKERS],
             places: vec![crate::props::Place::EMPTY; crate::props::PLACES].into(),
             retired: Vec::new(),
-            known: HashMap::new(),
+            known: HashMap::default(),
             budget: 0,
             machine_error: None,
             result: Value::Undefined,
@@ -271,10 +272,10 @@ impl Vm {
             nested: 0,
             protos,
             global,
-            lexicals: HashMap::new(),
+            lexicals: HashMap::default(),
             jobs: VecDeque::new(),
             stopped: Stop::Done,
-            symbols: HashMap::new(),
+            symbols: HashMap::default(),
             modules: Vec::new(),
             held: Vec::new(),
             importer: None,
@@ -381,6 +382,18 @@ impl Vm {
             return Ok(false);
         }
         self.pc = pc + 1;
+        let mut argc = argc;
+        let mut noted = false;
+        if !is_new
+            && let Value::Obj(f) = self.stack[self.stack.len() - argc - 2]
+            && matches!(self.heap.kind(f), Kind::Native(_))
+        {
+            noted = true;
+            if let Some(l) = self.frames.last().map(|f| f.code) {
+                l.heat.note_call(pc, f, &self.heap);
+            }
+            argc = self.straighten(argc)?;
+        }
         let at = self.stack.len() - argc - 2 + usize::from(is_new);
         if let Value::Obj(f) = self.stack[at]
             && let Kind::Function(c) = self.heap.kind(f)
@@ -390,7 +403,7 @@ impl Vm {
         {
             let linked = CodeRef::of(l);
             let caller = self.frames.last().map(|f| f.code);
-            if let Some(l) = caller {
+            if let Some(l) = caller.filter(|_| !noted) {
                 l.heat.note_call(pc, f, &self.heap);
             }
             if is_new {
@@ -406,7 +419,7 @@ impl Vm {
             return Ok(true);
         }
         let f = self.stack[at].clone();
-        if let (Value::Obj(o), Some(l)) = (&f, self.frames.last().map(|f| f.code)) {
+        if let (Value::Obj(o), Some(l), false) = (&f, self.frames.last().map(|f| f.code), noted) {
             l.heat.note_call(pc, *o, &self.heap);
         }
         let ok = if is_new { self.is_constructor(&f) } else { self.is_callable(&f) };
@@ -1051,7 +1064,36 @@ impl Vm {
 
     /// Starts a call whose function, `this` and arguments are on the stack.
     /// Built-in functions run right away; for others a frame is made.
+    /// Makes a call of `f` out of `f.call(…)` and `f.apply(…)` on the stack.
+    /// Returns the number of arguments.
+    #[inline]
+    fn straighten(&mut self, mut argc: usize) -> Res<usize> {
+        loop {
+            let at = self.stack.len() - argc - 2;
+            let Value::Obj(f) = self.stack[at] else { return Ok(argc) };
+            let Kind::Native(n) = self.heap.kind(f) else { return Ok(argc) };
+            if std::ptr::fn_addr_eq(n.f, crate::builtins::function::CALL) {
+                if argc == 0 {
+                    self.stack.push(Value::Undefined);
+                    argc = 1;
+                }
+                self.stack.remove(at);
+                argc -= 1;
+            } else if std::ptr::fn_addr_eq(n.f, crate::builtins::function::APPLY) {
+                let list = if argc > 1 { self.stack[at + 3].clone() } else { Value::Undefined };
+                let args = if list.is_nullish() { Vec::new() } else { self.scoped(&[], |vm| vm.list(&list))? };
+                self.stack.resize(at + 3, Value::Undefined);
+                self.stack.remove(at);
+                argc = args.len();
+                self.stack.extend(args);
+            } else {
+                return Ok(argc);
+            }
+        }
+    }
+
     fn begin_call(&mut self, argc: usize, new_target: Option<Obj>) -> Res<Option<Value>> {
+        let argc = if new_target.is_none() { self.straighten(argc)? } else { argc };
         let at = self.stack.len() - argc - 2;
         let Value::Obj(f) = self.stack[at] else {
             let what = self.display(&self.stack[at].clone());

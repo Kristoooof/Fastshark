@@ -1,7 +1,7 @@
 //! Regular expressions: a backtracking matcher with a limit on its work, so
 //! that no pattern can freeze a page.
 
-use std::collections::HashMap;
+use crate::value::HashMap;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
@@ -384,7 +384,9 @@ fn property_class(name: &str) -> Option<Class> {
     };
     let mut out = Class::default();
     let mut start = None;
-    for c in 0..=0x10_FFFFu32 {
+    // Nothing after the third plane has a property, except for a few marks.
+    let some = (0..0x3_2400).chain(0xE_0000..0xE_0200);
+    for c in some.chain(std::iter::once(0xF_0000)) {
         let hit = char::from_u32(c).is_some_and(test);
         match (hit, start) {
             (true, None) => start = Some(c),

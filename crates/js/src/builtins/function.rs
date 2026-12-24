@@ -51,6 +51,10 @@ fn construct(vm: &mut Vm, c: Call) -> Res {
     vm.run_code(&code)
 }
 
+/// These two are usually done without calling them, see `Vm::straighten`.
+pub(crate) const CALL: Native = call;
+pub(crate) const APPLY: Native = apply;
+
 fn call(vm: &mut Vm, c: Call) -> Res {
     let (f, this) = (vm.this(c), vm.arg(c, 0));
     let args = vm.args(c).get(1..).unwrap_or_default().to_vec();

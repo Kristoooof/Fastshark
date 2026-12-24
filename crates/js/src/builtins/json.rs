@@ -1,7 +1,7 @@
-use crate::heap::Flags;
+use crate::heap::{Flags, NO_SHAPE};
 use crate::object::*;
 use crate::realm::{Proto, k};
-use crate::value::{Key, Obj, Str, Value};
+use crate::value::{Flat, Key, Obj, Str, Value};
 use crate::vm::{Call, Vm};
 
 pub fn install(vm: &mut Vm) {
@@ -11,27 +11,51 @@ pub fn install(vm: &mut Vm) {
     vm.set_global_value("JSON", Value::Obj(j));
 }
 
-struct Parser<'a> {
-    s: &'a [u16],
+/// A character in either kind of string.
+trait Unit: Copy + PartialEq + Into<u16> {
+    fn make(all: &[Self]) -> Str;
+}
+
+impl Unit for u8 {
+    fn make(all: &[u8]) -> Str {
+        Str::latin(all)
+    }
+}
+
+impl Unit for u16 {
+    fn make(all: &[u16]) -> Str {
+        Str::from_units(all)
+    }
+}
+
+/// The collector never runs while this reads.
+struct Parser<'a, U> {
+    s: &'a [U],
     at: usize,
     depth: u32,
+    /// Names that came before: where in the text, and what they are. Lists of
+    /// similar objects have the same few again and again.
+    names: [(u32, u32, Key); NAMES],
+    /// The shape that comes from another one with one more name.
+    shapes: [(u32, Key, u32); NAMES],
 }
+
+const NAMES: usize = 64;
 
 const MAX_DEPTH: u32 = 5000;
 
 impl Vm {
     pub fn parse_json(&mut self, s: &Str) -> Res {
-        let units = s.to_units();
-        let mut p = Parser { s: &units, at: 0, depth: 0 };
-        p.space();
-        let v = p.value(self)?;
-        p.space();
-        if p.at < units.len() { Err(p.fail(self)) } else { Ok(v) }
+        let v = match s.flat() {
+            Flat::Latin(b) => Parser::new(b).all(self),
+            Flat::Wide(b) => Parser::new(b).all(self),
+        }?;
+        Ok(self.keep(v))
     }
 
     pub fn to_json(&mut self, v: &Value) -> Res<Option<String>> {
         let mut w = Writer {
-            out: Vec::new(),
+            out: Out::default(),
             indent: Vec::new(),
             level: 0,
             replacer: Value::Undefined,
@@ -41,13 +65,34 @@ impl Vm {
         let holder = self.plain_object();
         let empty = self.heap.key("");
         self.heap.put(holder, empty, v.clone(), Flags::ALL);
-        Ok(w.write(self, holder, empty, v.clone())?.then(|| String::from_utf16_lossy(&w.out)))
+        Ok(w.write(self, holder, empty, v.clone())?.then(|| w.out.finish().to_text()))
     }
 }
 
-impl Parser<'_> {
+impl<'a, U: Unit> Parser<'a, U> {
+    fn new(s: &'a [U]) -> Self {
+        Parser { s, at: 0, depth: 0, names: [(0, 0, k::LENGTH); NAMES], shapes: [(NO_SHAPE, k::LENGTH, 0); NAMES] }
+    }
+
+    fn all(&mut self, vm: &mut Vm) -> Res {
+        self.space();
+        let v = self.value(vm)?;
+        self.space();
+        if self.at < self.s.len() { Err(self.fail(vm)) } else { Ok(v) }
+    }
+
+    #[inline]
+    fn unit(&self, i: usize) -> u16 {
+        self.s.get(i).map_or(0, |u| (*u).into())
+    }
+
+    #[inline]
     fn peek(&self) -> u16 {
-        self.s.get(self.at).copied().unwrap_or(0)
+        self.unit(self.at)
+    }
+
+    fn units(&self, from: usize, to: usize) -> Vec<u16> {
+        self.s[from..to].iter().map(|u| (*u).into()).collect()
     }
 
     fn space(&mut self) {
@@ -60,12 +105,12 @@ impl Parser<'_> {
         if self.at >= self.s.len() {
             return vm.syntax_error("Unexpected end of JSON input");
         }
-        let c = String::from_utf16_lossy(&self.s[self.at..self.at + 1]);
+        let c = String::from_utf16_lossy(&self.units(self.at, self.at + 1));
         vm.syntax_error(&format!("Unexpected token '{c}' in JSON at position {}", self.at))
     }
 
     fn word(&mut self, vm: &mut Vm, w: &str, v: Value) -> Res {
-        if self.s[self.at..].iter().take(w.len()).copied().eq(w.encode_utf16()) {
+        if self.s[self.at..].iter().take(w.len()).map(|u| (*u).into()).eq(w.encode_utf16()) {
             self.at += w.len();
             return Ok(v);
         }
@@ -124,7 +169,12 @@ impl Parser<'_> {
                 return Err(self.fail(vm));
             }
         }
-        let text: String = self.s[start..self.at].iter().map(|u| *u as u8 as char).collect();
+        let short = self.at - start < 16;
+        let digits = self.s[start..self.at].iter().map(|u| (*u).into());
+        if short && digits.clone().all(|u: u16| (48..58).contains(&u)) {
+            return Ok(Value::Num(digits.fold(0u64, |n, u| n * 10 + u64::from(u - 48)) as f64));
+        }
+        let text: String = digits.map(|u| u as u8 as char).collect();
         Ok(Value::Num(text.parse().unwrap_or(f64::NAN)))
     }
 
@@ -136,9 +186,9 @@ impl Parser<'_> {
         }
         if self.peek() == 34 {
             self.at += 1;
-            return Ok(Str::from_units(&self.s[start..self.at - 1]));
+            return Ok(U::make(&self.s[start..self.at - 1]));
         }
-        let mut out = self.s[start..self.at].to_vec();
+        let mut out = self.units(start, self.at);
         loop {
             if self.at >= self.s.len() {
                 return Err(self.fail(vm));
@@ -162,7 +212,9 @@ impl Parser<'_> {
                         114 => 13,
                         116 => 9,
                         117 => {
-                            let hex = self.s.get(self.at..self.at + 4).and_then(|h| String::from_utf16(h).ok());
+                            let end = (self.at + 4).min(self.s.len());
+                            let hex = String::from_utf16(&self.units(self.at.min(end), end)).ok();
+                            let hex = hex.filter(|h| h.len() == 4);
                             let hex = hex.filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
                             let Some(v) = hex.and_then(|h| u16::from_str_radix(&h, 16).ok()) else {
                                 return Err(self.fail(vm));
@@ -187,18 +239,18 @@ impl Parser<'_> {
         let mut items = Vec::new();
         if self.peek() == 93 {
             self.at += 1;
-            return Ok(Value::Obj(vm.new_array(items)));
+            return Ok(Value::Obj(vm.make(Proto::Array, Kind::Array(items))));
         }
         loop {
             self.space();
             items.push(self.value(vm)?);
             self.space();
             self.at += 1;
-            match self.s.get(self.at - 1) {
-                Some(44) => {}
-                Some(93) => {
+            match self.unit(self.at - 1) {
+                44 => {}
+                93 => {
                     vm.heap.debt += items.len() * size_of::<Value>();
-                    return Ok(Value::Obj(vm.new_array(items)));
+                    return Ok(Value::Obj(vm.make(Proto::Array, Kind::Array(items))));
                 }
                 _ => {
                     self.at -= 1;
@@ -208,9 +260,50 @@ impl Parser<'_> {
         }
     }
 
+    /// The name of a property, with quotes.
+    fn name(&mut self, vm: &mut Vm) -> Res<Key> {
+        let start = self.at + 1;
+        let (mut end, mut hash) = (start, 0usize);
+        while end < self.s.len() && !matches!(self.unit(end), 34 | 92 | 0..32) {
+            hash = hash.wrapping_mul(31).wrapping_add(self.unit(end).into());
+            end += 1;
+        }
+        if self.unit(end) != 34 {
+            let name = self.string(vm)?;
+            return Ok(vm.heap.atoms.key(&name));
+        }
+        let place = (hash ^ hash >> 6) % NAMES;
+        let (from, len, key) = self.names[place];
+        self.at = end + 1;
+        let now = &self.s[start..end];
+        if len > 0 && self.s[from as usize..(from + len) as usize] == *now {
+            return Ok(key);
+        }
+        let key = vm.heap.atoms.key(&U::make(now));
+        if end < u32::MAX as usize {
+            self.names[place] = (start as u32, (end - start) as u32, key);
+        }
+        Ok(key)
+    }
+
+    fn put(&mut self, vm: &mut Vm, o: Obj, key: Key, v: Value) {
+        let shape = vm.heap.get(o).shape;
+        let place = (shape as usize).wrapping_mul(7).wrapping_add(key.number() as usize) % NAMES;
+        let (from, name, to) = self.shapes[place];
+        if from == shape && name == key && shape != NO_SHAPE && vm.heap.add_cached(o, to, v.clone()) {
+            return;
+        }
+        let count = vm.heap.get(o).slots.len();
+        vm.heap.put(o, key, v, Flags::ALL);
+        let after = vm.heap.get(o);
+        if after.shape != shape && after.shape != NO_SHAPE && after.slots.len() == count + 1 {
+            self.shapes[place] = (shape, key, after.shape);
+        }
+    }
+
     fn object(&mut self, vm: &mut Vm) -> Res {
         self.at += 1;
-        let o = vm.plain_object();
+        let o = vm.make(Proto::Object, Kind::Ordinary);
         self.space();
         if self.peek() == 125 {
             self.at += 1;
@@ -221,7 +314,7 @@ impl Parser<'_> {
             if self.peek() != 34 {
                 return Err(self.fail(vm));
             }
-            let name = self.string(vm)?;
+            let key = self.name(vm)?;
             self.space();
             if self.peek() != 58 {
                 return Err(self.fail(vm));
@@ -229,13 +322,12 @@ impl Parser<'_> {
             self.at += 1;
             self.space();
             let v = self.value(vm)?;
-            let key = vm.heap.atoms.key(&name);
-            vm.heap.put(o, key, v, Flags::ALL);
+            self.put(vm, o, key, v);
             self.space();
             self.at += 1;
-            match self.s.get(self.at - 1) {
-                Some(44) => {}
-                Some(125) => return Ok(Value::Obj(o)),
+            match self.unit(self.at - 1) {
+                44 => {}
+                125 => return Ok(Value::Obj(o)),
                 _ => {
                     self.at -= 1;
                     return Err(self.fail(vm));
@@ -283,8 +375,61 @@ fn revive(vm: &mut Vm, holder: Obj, key: Key, f: &Value, depth: u32) -> Res {
     vm.call(f, Value::Obj(holder), &[name, v])
 }
 
+/// Text that has bytes until a character does not fit.
+#[derive(Default)]
+struct Out {
+    latin: Vec<u8>,
+    wide: Option<Vec<u16>>,
+}
+
+impl Out {
+    fn push(&mut self, c: u8) {
+        match &mut self.wide {
+            None => self.latin.push(c),
+            Some(w) => w.push(c.into()),
+        }
+    }
+
+    fn latin(&mut self, s: &[u8]) {
+        match &mut self.wide {
+            None => self.latin.extend_from_slice(s),
+            Some(w) => w.extend(s.iter().map(|c| u16::from(*c))),
+        }
+    }
+
+    fn unit(&mut self, u: u16) {
+        match (u8::try_from(u), &mut self.wide) {
+            (_, Some(w)) => w.push(u),
+            (Ok(c), None) => self.latin.push(c),
+            (Err(_), None) => {
+                let mut w: Vec<u16> = std::mem::take(&mut self.latin).into_iter().map(u16::from).collect();
+                w.push(u);
+                self.wide = Some(w);
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.wide.as_ref().map_or(self.latin.len(), Vec::len)
+    }
+
+    fn truncate(&mut self, n: usize) {
+        match &mut self.wide {
+            None => self.latin.truncate(n),
+            Some(w) => w.truncate(n),
+        }
+    }
+
+    fn finish(&mut self) -> Str {
+        match self.wide.take() {
+            None => Str::latin(std::mem::take(&mut self.latin)),
+            Some(w) => Str::from_units(&w),
+        }
+    }
+}
+
 struct Writer {
-    out: Vec<u16>,
+    out: Out,
     indent: Vec<u16>,
     level: usize,
     replacer: Value,
@@ -295,11 +440,31 @@ struct Writer {
 
 impl Writer {
     fn text(&mut self, s: &str) {
-        self.out.extend(s.encode_utf16());
+        self.out.latin(s.as_bytes());
     }
 
     fn quote(&mut self, s: &Str) {
         self.out.push(34);
+        if let Flat::Latin(b) = s.flat() {
+            let mut rest = &b[..];
+            while let Some(i) = rest.iter().position(|c| matches!(c, 0..32 | 34 | 92)) {
+                self.out.latin(&rest[..i]);
+                match rest[i] {
+                    34 => self.text("\\\""),
+                    92 => self.text("\\\\"),
+                    8 => self.text("\\b"),
+                    9 => self.text("\\t"),
+                    10 => self.text("\\n"),
+                    12 => self.text("\\f"),
+                    13 => self.text("\\r"),
+                    c => self.text(&format!("\\u{c:04x}")),
+                }
+                rest = &rest[i + 1..];
+            }
+            self.out.latin(rest);
+            self.out.push(34);
+            return;
+        }
         let units = s.to_units();
         for (i, u) in units.iter().enumerate() {
             match u {
@@ -311,10 +476,10 @@ impl Writer {
                 12 => self.text("\\f"),
                 13 => self.text("\\r"),
                 0..32 => self.text(&format!("\\u{u:04x}")),
-                0xD800..0xDC00 if units.get(i + 1).is_some_and(|n| (0xDC00..0xE000).contains(n)) => self.out.push(*u),
-                0xDC00..0xE000 if i > 0 && (0xD800..0xDC00).contains(&units[i - 1]) => self.out.push(*u),
+                0xD800..0xDC00 if units.get(i + 1).is_some_and(|n| (0xDC00..0xE000).contains(n)) => self.out.unit(*u),
+                0xDC00..0xE000 if i > 0 && (0xD800..0xDC00).contains(&units[i - 1]) => self.out.unit(*u),
                 0xD800..0xE000 => self.text(&format!("\\u{u:04x}")),
-                u => self.out.push(*u),
+                u => self.out.unit(*u),
             }
         }
         self.out.push(34);
@@ -324,7 +489,7 @@ impl Writer {
         if !self.indent.is_empty() {
             self.out.push(10);
             for _ in 0..self.level {
-                self.out.extend_from_slice(&self.indent.clone());
+                self.indent.iter().for_each(|u| self.out.unit(*u));
             }
         }
     }
@@ -356,8 +521,12 @@ impl Writer {
             Value::Null => self.text("null"),
             Value::Bool(b) => self.text(if b { "true" } else { "false" }),
             Value::Num(n) if n.is_finite() => {
-                let s = vm.number_string(n);
-                self.out.extend(s.units());
+                let mut digits = [0; 20];
+                if n as i64 as f64 == n && n.abs() < 1e15 {
+                    self.out.latin(crate::convert::whole_digits(n as i64, &mut digits));
+                } else {
+                    self.text(&crate::convert::number_to_string(n));
+                }
             }
             Value::Num(_) => self.text("null"),
             Value::Str(s) => self.quote(&s),
@@ -396,12 +565,25 @@ impl Writer {
                 }
             }
         } else {
+            let mut is_plain = false;
             let keys = match &self.only {
                 Some(k) => k.clone(),
-                None => vm.enumerable_names(o)?,
+                None => match vm.heap.plain_names(o) {
+                    Some(k) => {
+                        is_plain = true;
+                        k
+                    }
+                    None => vm.enumerable_names(o)?,
+                },
             };
-            for key in keys {
-                let v = vm.get(o, key)?;
+            let shape = vm.heap.get(o).shape;
+            for (i, key) in keys.into_iter().enumerate() {
+                // Usually nothing happens in between.
+                let object = vm.heap.get(o);
+                let v = match object.slots.get(i) {
+                    Some(v) if is_plain && object.shape == shape => v.clone(),
+                    _ => vm.get(o, key)?,
+                };
                 let before = self.out.len();
                 if !first {
                     self.out.push(44);
@@ -433,7 +615,7 @@ impl Writer {
 fn stringify(vm: &mut Vm, c: Call) -> Res {
     let (v, replacer, space) = (vm.arg(c, 0), vm.arg(c, 1), vm.arg(c, 2));
     let mut w = Writer {
-        out: Vec::new(),
+        out: Out::default(),
         indent: Vec::new(),
         level: 0,
         replacer: Value::Undefined,
@@ -466,5 +648,5 @@ fn stringify(vm: &mut Vm, c: Call) -> Res {
     let holder = vm.new_object(Proto::Object, Kind::Ordinary);
     let empty = vm.heap.key("");
     vm.heap.put(holder, empty, v.clone(), Flags::ALL);
-    Ok(if w.write(vm, holder, empty, v)? { Value::Str(Str::from_units(&w.out)) } else { Value::Undefined })
+    Ok(if w.write(vm, holder, empty, v)? { Value::Str(w.out.finish()) } else { Value::Undefined })
 }

@@ -386,7 +386,9 @@ impl Vm {
                 }
                 heat.seen.get_or_init(|| vec![Cell::new(0); linked.code.ops.len()].into());
                 heat.calls.get_or_init(|| vec![Cell::new(0); linked.code.ops.len()].into());
-                if heat.count.get() < self.limits.hot {
+                // Long functions take longer to translate.
+                let long = u64::from(self.limits.hot) * linked.code.ops.len() as u64 / 400;
+                if u64::from(heat.count.get()) < u64::from(self.limits.hot) + long {
                     return Left::Refused;
                 }
                 if heat.draft.borrow().is_none() {
@@ -426,7 +428,7 @@ impl Vm {
             heat.missed.set(heat.missed.get() + 1);
             if heat.missed.get() > self.limits.hot && heat.tries.get() < MAX_TRIES {
                 heat.missed.set(0);
-                heat.count.set(self.limits.hot);
+                heat.count.set(u32::MAX);
                 let old = heat.forget_machine();
                 self.retired.extend(old);
             }

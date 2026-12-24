@@ -2,7 +2,6 @@
 
 use crate::bigint::BigInt;
 use std::cell::{Cell, UnsafeCell};
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -249,6 +248,54 @@ impl Drop for StrData {
                 rest.extend([a, b]);
             }
         }
+    }
+}
+
+/// Where a text with one byte for each character has what, counted from what
+/// `Value` points to: for machine code.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TextLayout {
+    /// This word is `mark` for such texts and for no others.
+    pub kind: i32,
+    pub mark: u64,
+    pub ptr: i32,
+    pub len: i32,
+}
+
+impl Str {
+    pub(crate) fn layout() -> Option<TextLayout> {
+        const WORDS: usize = (size_of::<StrData>() + 16) / 8;
+        let look = |s: &Str| {
+            let start = crate::jit::words::<Str, 1>(s)[0] as *const [u64; WORDS];
+            // SAFETY: the counters and the text, which `s` keeps.
+            unsafe { crate::jit::words::<[u64; WORDS], WORDS>(&*start) }
+        };
+        let (a, b) = (Str::latin([65; 777]), Str::latin([66; 1555]));
+        let wide = Str::from_units(&[0x3041; 777]);
+        let halves = Str::make(Text::Halves(777, a.clone(), b.clone()));
+        let kept = a.clone();
+        let (wa, wb, ww, wh) = (look(&a), look(&b), look(&wide), look(&halves));
+        // Both kinds of `Rc` count at the beginning.
+        if wa[0] != 3 || wb[0] != 2 || ww[0] != 1 {
+            return None;
+        }
+        drop(kept);
+        let Flat::Latin(text) = a.flat() else { return None };
+        let find = |v: u64, w: &[u64]| w.iter().position(|x| *x == v);
+        let ptr = find(text.as_ptr() as u64, &wa)?;
+        // The capacity may be the same as the length.
+        let len = (2..WORDS).rev().find(|i| wa[*i] == 777 && wb[*i] == 1555 && ww[*i] == 777)?;
+        let kind = (2..WORDS).find(|i| {
+            let i = *i;
+            // The upper half may be anything, if the mark is a short one.
+            wa[i] as u32 == wb[i] as u32 && wa[i] as u32 != ww[i] as u32 && wa[i] as u32 != wh[i] as u32
+        })?;
+        Some(TextLayout {
+            kind: kind as i32 * 8,
+            mark: wa[kind] & 0xFFFF_FFFF,
+            ptr: ptr as i32 * 8,
+            len: len as i32 * 8,
+        })
     }
 }
 
@@ -563,6 +610,8 @@ impl Hash for Str {
 pub struct QuickHasher(u64);
 
 pub type QuickHash = std::hash::BuildHasherDefault<QuickHasher>;
+pub type HashMap<K, V> = std::collections::HashMap<K, V, QuickHash>;
+pub type HashSet<K> = std::collections::HashSet<K, QuickHash>;
 
 impl Hasher for QuickHasher {
     #[inline]
@@ -681,7 +730,7 @@ fn parse_index(s: &Str) -> Option<u32> {
 
 impl Atoms {
     pub fn new(names: &[&str], symbols: &[&str]) -> Atoms {
-        let mut a = Atoms { all: Vec::new(), free: Vec::new(), by_text: HashMap::new() };
+        let mut a = Atoms { all: Vec::new(), free: Vec::new(), by_text: HashMap::default() };
         for n in names {
             let k = a.key(&Str::new(n));
             a.pin(k);

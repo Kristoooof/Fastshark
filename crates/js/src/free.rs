@@ -5,7 +5,7 @@
 use crate::ast::*;
 use crate::compiler::{block_functions, var_names};
 use crate::parser::bound_names;
-use std::collections::HashSet;
+use crate::value::HashSet;
 
 /// Names that every function except for arrows has for itself.
 pub const OWN: [&str; 5] = ["%this", "%function", "%target", "%home", "arguments"];

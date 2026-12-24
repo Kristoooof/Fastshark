@@ -6,7 +6,7 @@ use crate::object::*;
 use crate::realm::{Proto, k};
 use crate::value::{CellId, Key, Obj, Value};
 use crate::vm::{Module, ModuleState, Vm};
-use std::collections::{HashMap, HashSet};
+use crate::value::{HashMap, HashSet};
 
 impl Vm {
     /// Adds a module. Returns its number and the names of those it needs.
@@ -25,11 +25,11 @@ impl Vm {
         self.modules.push(Module {
             url: url.into(),
             code: linked,
-            cells: HashMap::new(),
+            cells: HashMap::default(),
             namespace: None,
             meta: None,
             state: ModuleState::Loaded,
-            requests: HashMap::new(),
+            requests: HashMap::default(),
         });
         Ok((id, requests))
     }
@@ -59,7 +59,7 @@ impl Vm {
             for (source, name, slot) in &info.imports {
                 let from = self.requested(m, source)?;
                 let cell = match name {
-                    Some(n) => match self.resolve_export(from, n, &mut HashSet::new())? {
+                    Some(n) => match self.resolve_export(from, n, &mut HashSet::default())? {
                         Some(c) => c,
                         None => {
                             let m = format!("The requested module '{source}' does not provide an export named '{n}'");
@@ -167,12 +167,12 @@ impl Vm {
         let o = self.alloc(None, Kind::Namespace(Box::default()));
         self.modules[m as usize].namespace = Some(o);
         let mut names = Vec::new();
-        self.export_names(m, &mut HashSet::new(), &mut names)?;
+        self.export_names(m, &mut HashSet::default(), &mut names)?;
         names.sort();
         names.dedup();
         let mut all: Vec<(Key, CellId)> = Vec::new();
         for n in names {
-            if let Some(c) = self.resolve_export(m, &n, &mut HashSet::new())? {
+            if let Some(c) = self.resolve_export(m, &n, &mut HashSet::default())? {
                 let key = self.heap.key(&n);
                 all.push((key, c));
             }

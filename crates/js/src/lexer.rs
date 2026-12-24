@@ -3,8 +3,7 @@
 
 use crate::SyntaxError;
 use crate::ast::{Name, Quasi, Units};
-use crate::value::QuickHash;
-use std::collections::HashMap;
+use crate::value::HashMap;
 use std::sync::Arc;
 
 macro_rules! tokens {
@@ -151,7 +150,7 @@ pub struct Lexer<'s> {
     pos: usize,
     pub strict: bool,
     /// Whether they are words.
-    names: HashMap<Name, bool, QuickHash>,
+    names: HashMap<Name, bool>,
     empty: (Name, Units),
 }
 

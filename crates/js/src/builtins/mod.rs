@@ -10,7 +10,7 @@ mod array;
 mod basic;
 mod collections;
 mod date;
-mod function;
+pub(crate) mod function;
 mod iterator;
 mod json;
 mod number;
