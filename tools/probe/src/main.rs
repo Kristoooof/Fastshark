@@ -22,7 +22,7 @@ fn child() {
         print!("secret={:?} ", std::fs::read(std::env::args().nth(2).unwrap()).map(|b| b.len()).map_err(|e| e.raw_os_error()));
         let a = std::env::args().nth(3).unwrap().parse().unwrap();
         print!("net={:?} ", std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(2)).is_ok());
-        print!("child={:?} ", std::process::Command::new(std::env::current_exe().unwrap()).spawn().map(|_| ()).map_err(|e| e.raw_os_error()));
+        print!("child={:?} ", std::process::Command::new("C:\\Windows\\System32\\whoami.exe").stdout(std::process::Stdio::null()).spawn().map(|_| ()).map_err(|e| e.raw_os_error()));
         let one = 1u32;
         let r = SetProcessMitigationPolicy(ProcessSystemCallDisablePolicy, (&raw const one).cast(), 4);
         print!("win32k={r} {:?} ", Error::last_os_error().raw_os_error());
@@ -100,8 +100,10 @@ fn run(v: u32, exe: &std::path::Path, secret: &str, addr: &str) -> String {
 }
 
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("child") {
-        return child();
+    match std::env::args().nth(1).as_deref() {
+        Some("child") => return child(),
+        Some("start") => {}
+        _ => return, // never starts itself again by accident
     }
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap().to_string();

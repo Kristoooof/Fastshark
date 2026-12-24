@@ -6,7 +6,7 @@ on:
 jobs:
   probe:
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v6
-      - run: cargo run --manifest-path tools/probe/Cargo.toml
+      - run: cargo run --manifest-path tools/probe/Cargo.toml -- start
