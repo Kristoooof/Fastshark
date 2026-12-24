@@ -26,6 +26,21 @@ fn is_small(l: &Layout) -> bool {
     l.size() <= SMALL && l.align() <= 16
 }
 
+/// Prefers little memory over the last bit of speed. To be called before
+/// threads start.
+pub fn save_memory() {
+    use libmimalloc_sys as mi;
+    let options = [
+        // Free pages go back at once, and none are taken ahead of time.
+        (mi::mi_option_purge_delay, 0),
+        (mi::mi_option_arena_eager_commit, 0),
+        // Huge pages count as a whole, however little of them is in use.
+        (mi::mi_option_allow_thp, 0),
+    ];
+    // SAFETY: only sets numbers.
+    options.into_iter().for_each(|(o, v)| unsafe { mi::mi_option_set(o, v) });
+}
+
 /// Gives back what small things have left behind on this thread.
 pub fn tidy() {
     // SAFETY: may be called at any time.

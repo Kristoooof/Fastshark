@@ -1,6 +1,6 @@
 {
   "most": 8,
-  "dolog": "A YouTube kezdőlapja 4,1 helyett 1,75 s alatt jelenik meg; tovább gyorsítom",
+  "dolog": "0.8.0 próbája Windowson",
   "lepesek": [
     {
       "nev": "Alap",
@@ -40,7 +40,7 @@
     {
       "nev": "Teljesítmény",
       "suly": 18,
-      "kesz": 55
+      "kesz": 70
     },
     {
       "nev": "JavaScript és webes felületek",

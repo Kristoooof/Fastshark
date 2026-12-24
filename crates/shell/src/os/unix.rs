@@ -172,6 +172,24 @@ pub fn memory_of(id: u32) -> Option<usize> {
     Some(kb * 1024)
 }
 
+/// Huge pages count as a whole, however little of them is in use. The first of
+/// them would be taken before `main`, so this runs even earlier. The processes
+/// of the sites inherit it.
+#[cfg(target_os = "linux")]
+#[used]
+#[unsafe(link_section = ".init_array.00001")]
+static NO_HUGE_PAGES: extern "C" fn() = {
+    extern "C" fn off() {
+        unsafe extern "C" {
+            fn prctl(what: i32, ...) -> i32;
+        }
+        const PR_SET_THP_DISABLE: i32 = 41;
+        // SAFETY: only sets a flag of this process; older systems refuse it.
+        unsafe { prctl(PR_SET_THP_DISABLE, 1_usize, 0_usize, 0_usize, 0_usize) };
+    }
+    off
+};
+
 /// Lets the allocator keep less for later. To be called before threads start.
 pub fn save_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

@@ -1507,6 +1507,10 @@ fn input(vm: &mut Vm, i: Input) {
             if std::mem::replace(&mut w.visible, on) == on {
                 return;
             }
+            if !on {
+                // Nobody waits for it now.
+                w.quiet = Some(Instant::now() + Duration::from_secs(1));
+            }
             w.films_visible();
             if on {
                 w.shown = false;

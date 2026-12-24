@@ -306,12 +306,12 @@ impl Heap {
         }
     }
 
-    /// Gives back what the tables have in reserve, once a page is set up.
     /// Whether enough has happened that looking for garbage pays off.
     pub fn is_worn(&self) -> bool {
         self.debt > 2 << 20
     }
 
+    /// Gives back what the tables have in reserve, once a page is set up.
     pub fn shrink(&mut self) {
         while matches!(self.objects.last(), Some(None)) {
             self.objects.pop();
