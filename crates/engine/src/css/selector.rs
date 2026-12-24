@@ -2,8 +2,10 @@
 
 use super::syntax::{is_name_char, scan_until};
 use crate::dom::{Document, NodeId};
+use crate::fast::FastHasher;
 use crate::state::State;
 use std::collections::HashSet;
+use std::hash::Hasher;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Combinator {
@@ -92,6 +94,38 @@ pub struct Selector {
     pub specificity: u32,
     pub pseudo: Option<Pseudo>,
     pub reach: Reach,
+    /// What has to be above a matching element.
+    above: Above,
+}
+
+/// A set of names that may claim to have one that it has not.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Above([u64; 4]);
+
+impl Above {
+    fn add(&mut self, kind: u8, name: &str) {
+        let mut h = FastHasher::default();
+        h.write_u8(kind);
+        h.write(name.as_bytes());
+        let h = h.finish();
+        for bit in [h & 255, h >> 8 & 255] {
+            self.0[bit as usize / 64] |= 1 << (bit % 64);
+        }
+    }
+
+    /// Everything around the children of `id`, if `self` is around `id`.
+    pub fn inside(mut self, doc: &Document, id: NodeId) -> Above {
+        self.add(b't', doc.tag(id).unwrap_or_default());
+        if let Some(i) = doc.attr(id, "id") {
+            self.add(b'#', i);
+        }
+        doc.attr(id, "class").iter().flat_map(|c| c.split_ascii_whitespace()).for_each(|c| self.add(b'.', c));
+        self
+    }
+
+    fn has(&self, all: &Above) -> bool {
+        self.0.iter().zip(all.0).all(|(a, b)| a & b == b)
+    }
 }
 
 /// Rules may reach across the border of a shadow tree.
@@ -244,7 +278,24 @@ impl<'a> Parser<'a> {
         if matches!(reach, Reach::Own) && parts[0].1.iter().any(Simple::is_host) {
             reach = Reach::Host;
         }
-        Some(Selector { parts, specificity, pseudo, reach })
+        let mut above = Above::default();
+        for (comb, simple) in parts.iter().skip(1) {
+            match comb {
+                Combinator::Descendant | Combinator::Child => {}
+                // Further left are neighbours, or what is above neighbours,
+                // which is above this one as well.
+                Combinator::NextSibling | Combinator::LaterSibling => continue,
+            }
+            for s in simple {
+                match s {
+                    Simple::Tag(t) => above.add(b't', t),
+                    Simple::Id(i) => above.add(b'#', i),
+                    Simple::Class(c) => above.add(b'.', c),
+                    _ => {}
+                }
+            }
+        }
+        Some(Selector { parts, specificity, pseudo, reach, above })
     }
 
     fn compound(&mut self, spec: &mut u32, pseudo: &mut Option<Pseudo>) -> Option<Vec<Simple>> {
@@ -541,6 +592,11 @@ impl Selector {
                 _ => {}
             }
         }
+    }
+
+    /// Whether it is worth a closer look, given what is above the element.
+    pub fn may_match(&self, around: &Above) -> bool {
+        around.has(&self.above)
     }
 
     pub fn is_dynamic(&self) -> bool {

@@ -5,7 +5,7 @@ use super::property::{Declaration, Property, parse_declaration};
 use super::selector::{Key, Reach, Selector, Traits, parse_list};
 use super::syntax::{Cv, parse_values, scan_until, split_commas, strip_comments, words};
 use super::values::{Calc, UnitContext, length};
-use std::collections::HashMap;
+use crate::fast::HashMap;
 use std::sync::Arc;
 use url::Url;
 

@@ -10,6 +10,7 @@ pub mod css;
 pub mod dom;
 pub mod downloads;
 mod effects;
+pub mod fast;
 pub mod flat;
 pub mod html;
 pub mod image;

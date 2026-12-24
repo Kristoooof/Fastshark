@@ -5,21 +5,53 @@ use crate::css::color::Color;
 use crate::css::effects::{Clip, Filter, Matrix, Shadow, Transform};
 use crate::css::grid::Line;
 use crate::css::property::*;
-use crate::css::selector::{Pseudo, Reach, Selector, has_class};
+use crate::css::selector::{Above, Pseudo, Reach, Selector, has_class};
 use crate::css::sheet::{Stylesheet, Viewport, parse_declarations};
 use crate::css::syntax::scan_until;
 use crate::css::values::{Lp, UnitContext};
 use crate::dom::{Document, NodeId};
+use crate::fast::{HashMap, HashSet};
 use crate::flat::Flat;
 use crate::state::State;
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 /// Counter names with a value or step.
 pub type CounterList = Arc<[(Box<str>, i32)]>;
 
-type Vars = HashMap<Box<str>, Arc<str>>;
+/// Custom properties. Pages may have thousands at the top and a few more in
+/// many elements, so each element only holds its own and refers to the rest.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Vars {
+    /// `None` hides one from further up.
+    own: HashMap<Box<str>, Option<Arc<str>>>,
+    above: Option<Arc<Vars>>,
+}
+
+impl Vars {
+    fn get(&self, name: &str) -> Option<&Arc<str>> {
+        let mut at = self;
+        loop {
+            if let Some(v) = at.own.get(name) {
+                return v.as_ref();
+            }
+            at = at.above.as_deref()?;
+        }
+    }
+
+    /// Adds some to those that an element inherits.
+    fn with(above: &Arc<Vars>, own: HashMap<Box<str>, Option<Arc<str>>>) -> Vars {
+        let mut v = Vars { own, above: Some(above.clone()) };
+        // Small layers are joined, or looking through them would take long.
+        while let Some(a) = v.above.clone().filter(|a| a.own.len() <= 2 * v.own.len() + 4) {
+            for (k, x) in &a.own {
+                v.own.entry(k.clone()).or_insert_with(|| x.clone());
+            }
+            v.above.clone_from(&a.above);
+        }
+        v
+    }
+}
 
 /// All computed values of one element. Identical siblings share one instance.
 #[derive(Clone, Debug)]
@@ -505,6 +537,8 @@ struct Cascade<'a> {
     /// Numbers of the sheets by tree.
     own: HashMap<NodeId, Vec<u32>>,
     flat: &'a Flat,
+    /// Names around the children of the elements so far.
+    around: HashMap<NodeId, Above>,
     viewport: Viewport,
     state: &'a State,
     rem: f32,
@@ -549,11 +583,11 @@ pub fn compute_again(
     let before = before.filter(|(_, d)| !d.all);
     let mut changed = Vec::new();
     // Elements inside of a dirty tree.
-    let mut forced: HashSet<NodeId> = HashSet::new();
+    let mut forced: HashSet<NodeId> = HashSet::default();
     let flat = Flat::new(doc);
     let mut sheets: Vec<&Arc<Stylesheet>> = Vec::new();
-    let mut numbers: HashMap<*const Stylesheet, u32> = HashMap::new();
-    let mut own: HashMap<NodeId, Vec<u32>> = HashMap::new();
+    let mut numbers: HashMap<*const Stylesheet, u32> = HashMap::default();
+    let mut own: HashMap<NodeId, Vec<u32>> = HashMap::default();
     let trees = scopes.shadows.iter().map(|(root, l)| (*root, l));
     for (root, list) in std::iter::once((Document::ROOT, &scopes.document)).chain(trees) {
         let mut number = |s| {
@@ -571,17 +605,19 @@ pub fn compute_again(
         sheets,
         own,
         flat: &flat,
+        around: HashMap::default(),
         viewport,
         state,
         rem: 16.0,
-        shared: HashMap::new(),
+        shared: HashMap::default(),
         unique: 0,
         private,
         defaults: Arc::default(),
     };
     // Initial values are what `var()` finds when nothing else is set.
-    let defaults: Vars = registered().filter_map(|r| Some((r.name.clone(), r.initial.clone()?))).collect();
-    let root_parent = if defaults.is_empty() {
+    let own: HashMap<_, _> = registered().filter_map(|r| Some((r.name.clone(), Some(r.initial.clone()?)))).collect();
+    let defaults = Vars { own, above: None };
+    let root_parent = if defaults.own.is_empty() {
         ComputedStyle::initial().clone()
     } else {
         Arc::new(ComputedStyle { vars: Arc::new(defaults.clone()), ..ComputedStyle::clone(ComputedStyle::initial()) })
@@ -704,7 +740,29 @@ impl Counters {
 }
 
 impl<'a> Cascade<'a> {
-    fn collect(&self, id: NodeId, pseudo: Option<Pseudo>) -> Matches {
+    /// Names above an element, in its own tree.
+    fn above(&mut self, id: NodeId) -> Above {
+        let doc = self.doc;
+        let mut open = Vec::new();
+        let mut at = doc.parent_element(id);
+        let mut above = Above::default();
+        while let Some(p) = at {
+            if let Some(a) = self.around.get(&p) {
+                above = *a;
+                break;
+            }
+            open.push(p);
+            at = doc.parent_element(p);
+        }
+        for p in open.into_iter().rev() {
+            above = above.inside(doc, p);
+            self.around.insert(p, above);
+        }
+        above
+    }
+
+    fn collect(&mut self, id: NodeId, pseudo: Option<Pseudo>) -> Matches {
+        let above = self.above(id);
         let tag = self.doc.tag(id).unwrap_or_default();
         let (eid, class) = (self.doc.attr(id, "id"), self.doc.attr(id, "class"));
         let doc = self.doc;
@@ -712,7 +770,11 @@ impl<'a> Cascade<'a> {
             sheet.candidates(tag, eid, class, |r, s| {
                 let rule = &sheet.rules[r as usize];
                 let sel = &rule.selectors[s as usize];
-                if sel.pseudo == pseudo && sheet.applies(rule, self.viewport) && sel.matches(doc, id, self.state) {
+                if sel.pseudo == pseudo
+                    && sel.may_match(&above)
+                    && sheet.applies(rule, self.viewport)
+                    && sel.matches(doc, id, self.state)
+                {
                     let (layer, specificity, order) = (rule.layer, sel.specificity, order as u32);
                     out.push(Match { context: 1, layer, specificity, order, sheet: index, rule: r });
                 }
@@ -866,13 +928,11 @@ impl<'a> Cascade<'a> {
 
         // Values of non-inherited properties end at the element that set them.
         if !self.private.is_empty() && !Arc::ptr_eq(&s.vars, &self.defaults) {
-            let changed = s.vars.iter().any(|(k, v)| self.private.contains(&**k) && self.defaults.get(k) != Some(v));
-            if changed {
-                let mut vars = Vars::clone(&s.vars);
-                vars.retain(|k, _| !self.private.contains(&**k));
-                let own = self.defaults.iter().filter(|(k, _)| self.private.contains(&***k));
-                vars.extend(own.map(|(k, v)| (k.clone(), v.clone())));
-                s.vars = Arc::new(vars);
+            let differs = |p: &&&str| s.vars.get(p) != self.defaults.get(p);
+            let own: HashMap<Box<str>, Option<Arc<str>>> =
+                self.private.iter().filter(differs).map(|p| ((*p).into(), self.defaults.get(p).cloned())).collect();
+            if !own.is_empty() {
+                s.vars = Arc::new(Vars::with(&s.vars, own));
             }
         }
         self.set_vars(&mut s, &props);
@@ -944,16 +1004,14 @@ impl<'a> Cascade<'a> {
         if own.is_empty() {
             return;
         }
-        let mut vars: Vars = (*s.vars).clone();
+        let mut new: HashMap<Box<str>, Option<Arc<str>>> = HashMap::default();
         let mut names = Vec::new();
         for (n, v) in own {
             match v.trim() {
-                "initial" => {
-                    vars.remove(n);
-                }
+                "initial" => drop(new.insert(n.into(), None)),
                 "inherit" | "unset" => {}
                 _ => {
-                    vars.insert(n.into(), v.clone());
+                    new.insert(n.into(), Some(v.clone()));
                     if v.contains("var(") {
                         names.push(n);
                     }
@@ -962,13 +1020,12 @@ impl<'a> Cascade<'a> {
         }
         // References are resolved where the property is declared, so children
         // inherit the final value.
-        let resolved: Vec<_> = names.iter().map(|n| (*n, vars.get(*n).and_then(|v| substitute(v, &vars, 0)))).collect();
+        let mut vars = Vars { own: new, above: Some(s.vars.clone()) };
+        let resolved: Vec<_> = names.iter().map(|n| (*n, vars.get(n).and_then(|v| substitute(v, &vars, 0)))).collect();
         for (n, v) in resolved {
-            match v {
-                Some(v) => vars.insert(n.into(), v.into()),
-                None => vars.remove(n),
-            };
+            vars.own.insert(n.into(), v.map(Into::into));
         }
+        let vars = Vars::with(&s.vars, vars.own);
         s.vars = Arc::new(vars);
     }
 }
