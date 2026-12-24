@@ -90,13 +90,15 @@ impl World {
         }
         let Some(tag) = doc.tag(id) else {
             return get(match () {
+                () if doc.host(id).is_some() => "#shadow",
                 () if doc.text(id).is_some() => "#text",
                 () if doc.comment(id).is_some() => "#comment",
                 () => "#fragment",
             });
         };
-        if let Some(p) = self.customs.get(tag) {
-            return p.0.into();
+        // Custom elements get their class when they are upgraded.
+        if self.customs.contains_key(tag) {
+            return get("*");
         }
         if self.is_svg(id, tag) {
             return get(&format!("svg:{tag}")).or_else(|| get("svg:*"));
@@ -160,7 +162,7 @@ impl World {
     }
 
     pub fn is_connected(&self, id: NodeId) -> bool {
-        self.doc().is_inside(id, Document::ROOT)
+        self.doc().is_connected(id)
     }
 
     /// The page has to be laid out again if this node is part of it.
@@ -217,7 +219,7 @@ impl World {
         if let Some(n) = self.ids.get(id)
             && (n.0 as usize) < self.doc().len()
             && self.doc().attr(*n, "id") == Some(id)
-            && self.is_connected(*n)
+            && self.doc().top(*n) == Document::ROOT
         {
             return Some(*n);
         }
@@ -260,6 +262,20 @@ pub fn records(
     let _ = hook(vm, "mutated", &args);
 }
 
+/// Tells slots that something else lies in them, once the script is done.
+fn tell_slots(vm: &mut Vm) {
+    let w = world(vm);
+    if w.slotted.is_empty() || w.slots_told {
+        return;
+    }
+    if !w.listened.contains("slotchange") {
+        w.slotted.clear();
+        return;
+    }
+    w.slots_told = true;
+    let _ = hook(vm, "slotsLater", &[]);
+}
+
 /// Takes a node out of its place.
 pub fn remove(vm: &mut Vm, id: NodeId) {
     let w = world(vm);
@@ -273,15 +289,22 @@ pub fn remove(vm: &mut Vm, id: NodeId) {
         let mut custom = Vec::new();
         let mut sheets = false;
         let mut focus = false;
-        for n in std::iter::once(id).chain(w.dom.doc.descendants(id)) {
+        let mut slots = false;
+        for n in std::iter::once(id).chain(w.dom.doc.deep(id)) {
             let Some(tag) = w.dom.doc.tag(n) else { continue };
+            slots |= tag == "slot";
             sheets |= matches!(tag, "style" | "link");
             focus |= w.session.state.focus == Some(n);
             if w.customs.contains_key(tag) {
                 custom.push(n);
             }
         }
-        w.sheets_changed |= sheets;
+        if sheets {
+            w.sheets_moved(parent);
+        }
+        if slots {
+            w.slot_moved(parent);
+        }
         if focus {
             let doc = w.dom.doc.clone();
             w.session.focus(&doc, None);
@@ -291,6 +314,7 @@ pub fn remove(vm: &mut Vm, id: NodeId) {
             let _ = hook(vm, "customConnected", &[e, Value::Bool(false)]);
         }
     }
+    tell_slots(vm);
     records(vm, parent, &[], &[id], around);
 }
 
@@ -317,7 +341,8 @@ pub fn insert(vm: &mut Vm, parent: NodeId, child: NodeId, before: Option<NodeId>
     let doc = world(vm).doc();
     let takes = doc.is_element(parent) || parent == Document::ROOT || doc.is_fragment(parent);
     let misplaced = parent == Document::ROOT && doc.text(child).is_some();
-    if !takes || misplaced || doc.is_inside(parent, child) || child == Document::ROOT {
+    let circle = doc.upwards(parent).any(|n| n == child);
+    if !takes || misplaced || circle || child == Document::ROOT || doc.host(child).is_some() {
         return Err(exception(vm, "HierarchyRequestError", "The new child element contains the parent."));
     }
     if before.is_some_and(|b| doc.parent(b) != Some(parent)) {
@@ -347,6 +372,7 @@ pub fn insert(vm: &mut Vm, parent: NodeId, child: NodeId, before: Option<NodeId>
         world(vm).changed = true;
         world(vm).children_changed(parent, &all);
         now_connected(vm, &all)?;
+        tell_slots(vm);
     }
     Ok(())
 }
@@ -355,9 +381,10 @@ fn now_connected(vm: &mut Vm, all: &[NodeId]) -> Res<()> {
     let w = world(vm);
     let (mut custom, mut scripts) = (Vec::new(), Vec::new());
     for root in all {
-        for n in std::iter::once(*root).chain(w.dom.doc.descendants(*root)) {
+        for n in std::iter::once(*root).chain(w.dom.doc.deep(*root)) {
             match w.dom.doc.tag(n) {
-                Some("style" | "link" | "base") => w.sheets_changed = true,
+                Some("style" | "link" | "base") => w.sheets_moved(n),
+                Some("slot") => w.slot_moved(n),
                 Some("script") => scripts.push(n),
                 Some(t) if w.customs.contains_key(t) => custom.push(n),
                 _ => {}
@@ -391,13 +418,17 @@ pub fn set_attr(vm: &mut Vm, id: NodeId, name: &str, value: Option<&str>) {
     if w.changed {
         w.attribute_changed(id, Some(name));
     }
+    if name == "slot" || name == "name" {
+        tell_slots(vm);
+    }
+    let w = world(vm);
     let tag = w.doc().tag(id).unwrap_or_default().to_string();
     if let Some(event) = name.strip_prefix("on") {
         w.inline.insert(event.into());
         w.listened.insert(event.into());
     }
-    if tag == "link" || tag == "style" || tag == "base" {
-        w.sheets_changed = true;
+    if matches!(tag.as_str(), "link" | "style" | "base") {
+        w.sheets_moved(id);
     }
     if tag == "img" && matches!(name, "src" | "srcset") {
         w.image_changed(id);
@@ -431,7 +462,7 @@ pub fn set_attr(vm: &mut Vm, id: NodeId, name: &str, value: Option<&str>) {
 
 fn style_changed(vm: &mut Vm, id: NodeId) {
     let w = world(vm);
-    w.sheets_changed = true;
+    w.sheets_moved(id);
     w.rules.remove(&id);
     if w.wrappers.contains_key(&id.0) {
         let e = wrap(vm, id);
@@ -864,9 +895,34 @@ fn clone_node(vm: &mut Vm, c: Call) -> Res {
             }
         }
     }
-    let v = wrap(vm, copy);
-    created(vm, copy, &v);
-    Ok(v)
+    // What lies in a template is only a pattern; its elements are not alive.
+    let w = world(vm);
+    let top = w.doc().top(id);
+    if !w.contents.values().any(|c| *c == top) {
+        created_all(vm, copy);
+    }
+    Ok(wrap(vm, copy))
+}
+
+fn created_all(vm: &mut Vm, id: NodeId) {
+    let w = world(vm);
+    if w.customs.is_empty() {
+        return;
+    }
+    let doc = w.doc();
+    let is_custom = |n: &NodeId| doc.tag(*n).is_some_and(|t| w.customs.contains_key(t));
+    let all: Vec<NodeId> = std::iter::once(id).chain(doc.deep(id)).filter(is_custom).collect();
+    for n in all {
+        let v = wrap(vm, n);
+        created(vm, n, &v);
+    }
+}
+
+/// Brings the custom elements in a new tree to life.
+pub fn upgrade_all(vm: &mut Vm, c: Call) -> Res {
+    let id = arg_node(vm, c, 0)?;
+    created_all(vm, id);
+    Ok(Value::Undefined)
 }
 
 /// Custom elements hear about their birth.
@@ -905,7 +961,16 @@ fn compare_position(vm: &mut Vm, c: Call) -> Res {
 
 fn root_node(vm: &mut Vm, c: Call) -> Res {
     let id = this(vm, c)?;
-    let top = world(vm).doc().top(id);
+    let options = vm.arg(c, 0);
+    let composed = match options.as_obj() {
+        Some(o) => {
+            let key = vm.heap.key("composed");
+            vm.get(o, key)?.truthy()
+        }
+        None => false,
+    };
+    let doc = world(vm).doc();
+    let top = if composed { doc.upwards(id).last().unwrap_or(id) } else { doc.top(id) };
     Ok(wrap(vm, top))
 }
 
@@ -1244,6 +1309,7 @@ pub fn install(vm: &mut Vm, c: Call) -> Res {
             }
         }
     }
+    proto(vm, 5, &[&[("innerHTML", inner_html, Some(set_inner_html))]], &[]);
     // The document is older than its class.
     let document = wrap(vm, Document::ROOT);
     let proto = world(vm).protos.get("#document").copied();
@@ -1322,6 +1388,78 @@ pub fn slip_in(vm: &mut Vm, o: Obj, class: &'static HostClass) {
     let above = vm.heap.proto(o);
     let between = vm.alloc(above, Kind::Host(class, 0));
     vm.heap.set_proto(o, Some(between));
+}
+
+// ---- Shadow trees ----
+
+pub fn attach_shadow(vm: &mut Vm, c: Call) -> Res {
+    let id = arg_node(vm, c, 0)?;
+    let w = world(vm);
+    if let Some(root) = w.doc().shadow_root(id) {
+        return Ok(wrap(vm, root));
+    }
+    let root = w.dom.attach_shadow(id);
+    w.touch(id);
+    // What was shown so far is gone, unless there will be slots for it.
+    w.dirty.trees.insert(id);
+    w.touched.insert(id);
+    Ok(wrap(vm, root))
+}
+
+pub fn shadow_root(vm: &mut Vm, c: Call) -> Res {
+    let id = arg_node(vm, c, 0)?;
+    let root = world(vm).doc().shadow_root(id);
+    Ok(wrap_or_null(vm, root))
+}
+
+pub fn host_of(vm: &mut Vm, c: Call) -> Res {
+    let id = arg_node(vm, c, 0)?;
+    let host = world(vm).doc().host(id);
+    Ok(wrap_or_null(vm, host))
+}
+
+pub fn has_shadows(vm: &mut Vm, _: Call) -> Res {
+    Ok(Value::Bool(world(vm).doc().has_shadows()))
+}
+
+pub fn slot_of(vm: &mut Vm, c: Call) -> Res {
+    let id = arg_node(vm, c, 0)?;
+    let slot = crate::flat::slot_for(world(vm).doc(), id);
+    Ok(wrap_or_null(vm, slot))
+}
+
+pub fn assigned(vm: &mut Vm, c: Call) -> Res {
+    let id = arg_node(vm, c, 0)?;
+    let all = crate::flat::assigned(world(vm).doc(), id);
+    let all = all.into_iter().map(|n| wrap(vm, n)).collect();
+    Ok(Value::Obj(vm.new_array(all)))
+}
+
+/// Slots of the hosts that changed since the last call.
+pub fn changed_slots(vm: &mut Vm, _: Call) -> Res {
+    let w = world(vm);
+    w.slots_told = false;
+    let hosts = std::mem::take(&mut w.slotted);
+    let doc = w.doc();
+    let roots = hosts.into_iter().filter_map(|h| doc.shadow_root(h));
+    let slots: Vec<NodeId> = roots.flat_map(|r| doc.descendants(r)).filter(|n| doc.tag(*n) == Some("slot")).collect();
+    let all = slots.into_iter().map(|n| wrap(vm, n)).collect();
+    Ok(Value::Obj(vm.new_array(all)))
+}
+
+/// Elements of the page with this name, also in shadow trees.
+pub fn deep_tags(vm: &mut Vm, c: Call) -> Res {
+    let (root, name) = (arg_node(vm, c, 0)?, arg_text(vm, c, 1)?);
+    let doc = world(vm).doc();
+    let all: Vec<NodeId> = doc.deep(root).into_iter().filter(|n| doc.tag(*n) == Some(&name)).collect();
+    let all = all.into_iter().map(|n| wrap(vm, n)).collect();
+    Ok(Value::Obj(vm.new_array(all)))
+}
+
+pub fn declare_shadows(vm: &mut Vm, c: Call) -> Res {
+    let id = arg_node(vm, c, 0)?;
+    world(vm).dom.declared_shadows(id);
+    Ok(Value::Undefined)
 }
 
 pub fn put(vm: &mut Vm, o: Obj, name: &str, v: Value) {

@@ -69,6 +69,8 @@ pub struct Page {
     pub encoding: &'static Encoding,
     pub base: Url,
     sheets: Sheets,
+    /// Those of shadow trees, by their top.
+    shadows: Vec<(NodeId, Sheets)>,
     /// The same by the elements they come from, with [`SheetSource::key`].
     parts: Vec<(NodeId, u64, Sheets)>,
     /// Also in the hands of the versions that a script makes of the page.
@@ -368,6 +370,28 @@ impl SheetSource {
     }
 }
 
+/// Sorts sheets by the tree that their element is in.
+pub fn by_tree<'a>(
+    doc: &Document,
+    parts: impl Iterator<Item = (NodeId, &'a Sheets)>,
+) -> (Sheets, Vec<(NodeId, Sheets)>) {
+    let (mut own, mut shadows): (Sheets, Vec<(NodeId, Sheets)>) = (Vec::new(), Vec::new());
+    for (n, sheets) in parts {
+        let to = match if doc.has_shadows() { doc.top(n) } else { Document::ROOT } {
+            Document::ROOT => &mut own,
+            top => match shadows.iter().position(|s| s.0 == top) {
+                Some(i) => &mut shadows[i].1,
+                None => {
+                    shadows.push((top, Vec::new()));
+                    &mut shadows.last_mut().unwrap_or_else(|| unreachable!("just added")).1
+                }
+            },
+        };
+        to.extend(sheets.iter().cloned());
+    }
+    (own, shadows)
+}
+
 fn build(engine: &Engine, url: Url, source: &str, encoding: &'static Encoding, site: Arc<Site>) -> Page {
     let doc = html::parse(source);
     let base = doc
@@ -375,11 +399,13 @@ fn build(engine: &Engine, url: Url, source: &str, encoding: &'static Encoding, s
         .find(|n| doc.tag(*n) == Some("base"))
         .and_then(|n| url.join(doc.attr(n, "href")?).ok())
         .unwrap_or_else(|| url.clone());
+    let all = doc.deep(Document::ROOT).into_iter();
     let sources: Vec<(NodeId, SheetSource)> =
-        doc.descendants(Document::ROOT).filter_map(|n| Some((n, sheet_source(&doc, n, &base, &url, None)?))).collect();
+        all.filter_map(|n| Some((n, sheet_source(&doc, n, &base, &url, None)?))).collect();
     let loaded = parallel(&sources, |(_, s)| s.load(engine, &site, &url, &base));
-    let sheets = loaded.concat();
-    let parts = sources.iter().zip(loaded).map(|((n, s), l)| (*n, s.key(), l)).collect();
+    let parts: Vec<(NodeId, u64, Sheets)> =
+        sources.iter().zip(loaded).map(|((n, s), l)| (*n, s.key(), l)).collect();
+    let (sheets, shadows) = by_tree(&doc, parts.iter().map(|(n, _, l)| (*n, l)));
     Page {
         posted: false,
         refresh: refresh(&doc, &url, &base).map(|(s, u)| (s.min(86_400.0), u)),
@@ -389,6 +415,7 @@ fn build(engine: &Engine, url: Url, source: &str, encoding: &'static Encoding, s
         url,
         base,
         sheets,
+        shadows,
         parts,
         loaded: Arc::default(),
         layouts: Mutex::default(),
@@ -446,13 +473,13 @@ impl Page {
     /// Whether moving the mouse or the focus between these elements can change
     /// how the page looks.
     pub fn reacts_to(&self, a: Option<NodeId>, b: Option<NodeId>) -> bool {
-        let chain = |n: Option<NodeId>| std::iter::successors(n, |n| self.doc.parent_element(*n));
+        let chain = |n: Option<NodeId>| n.into_iter().flat_map(|n| self.doc.upwards(n));
         let changed: Vec<NodeId> = chain(a)
             .filter(|n| !chain(b).any(|m| m == *n))
             .chain(chain(b).filter(|n| !chain(a).any(|m| m == *n)))
             .filter(|n| self.doc.is_element(*n))
             .collect();
-        let mut selectors = self.sheets.iter().flat_map(|(s, _)| s.dynamic_selectors());
+        let mut selectors = self.all_sheets().flat_map(|(s, _)| s.dynamic_selectors());
         !changed.is_empty() && selectors.any(|s| changed.iter().any(|n| s.reacts_to(&self.doc, *n)))
     }
 
@@ -464,7 +491,7 @@ impl Page {
 
     /// Address a link points to.
     pub fn link(&self, node: NodeId) -> Option<Url> {
-        let a = self.doc.closest(node, "a")?;
+        let a = self.doc.upwards(node).find(|n| self.doc.tag(*n) == Some("a"))?;
         self.base.join(self.doc.attr(a, "href")?.trim()).ok()
     }
 
@@ -477,11 +504,17 @@ impl Page {
     }
 
     pub fn styles(&self, v: Viewport, state: &State) -> StyleTree {
-        style::compute(&self.doc, &self.active_sheets(v), v, state)
+        style::compute_again(&self.doc, &self.scopes(v), v, state, None).0
     }
 
-    fn active_sheets(&self, v: Viewport) -> Vec<Arc<Stylesheet>> {
-        self.sheets.iter().filter(|(_, q)| q.matches(v)).map(|(s, _)| s.clone()).collect()
+    fn all_sheets(&self) -> impl Iterator<Item = &(Arc<Stylesheet>, MediaQuery)> {
+        self.sheets.iter().chain(self.shadows.iter().flat_map(|(_, l)| l))
+    }
+
+    fn scopes(&self, v: Viewport) -> style::Scopes {
+        let active = |l: &Sheets| l.iter().filter(|(_, q)| q.matches(v)).map(|(s, _)| s.clone()).collect();
+        let shadows = self.shadows.iter().map(|(n, l)| (*n, active(l))).collect();
+        style::Scopes { document: active(&self.sheets), shadows }
     }
 
     /// Styles after a change, with the elements that look different.
@@ -492,13 +525,13 @@ impl Page {
         before: &StyleTree,
         dirty: &style::Dirty,
     ) -> (StyleTree, Vec<NodeId>) {
-        style::compute_again(&self.doc, &self.active_sheets(v), v, state, Some((before, dirty)))
+        style::compute_again(&self.doc, &self.scopes(v), v, state, Some((before, dirty)))
     }
 
     /// What the selectors of the page look at.
     pub fn traits(&self) -> Traits {
         let mut all = Traits::default();
-        for (s, _) in &self.sheets {
+        for (s, _) in self.all_sheets() {
             all.siblings |= s.traits.siblings;
             all.has |= s.traits.has;
             all.attributes.extend(s.traits.attributes.iter().cloned());
@@ -508,7 +541,13 @@ impl Page {
 
     /// The same page after a script changed it. Everything that is loaded
     /// already is used again.
-    pub fn changed(&self, doc: Arc<Document>, sheets: Sheets, url: Url, base: Url) -> Page {
+    pub fn changed(
+        &self,
+        doc: Arc<Document>,
+        (sheets, shadows): (Sheets, Vec<(NodeId, Sheets)>),
+        url: Url,
+        base: Url,
+    ) -> Page {
         Page {
             url,
             title: doc.title().unwrap_or_default(),
@@ -518,6 +557,7 @@ impl Page {
             encoding: self.encoding,
             base,
             sheets,
+            shadows,
             parts: Vec::new(),
             loaded: self.loaded.clone(),
             layouts: Mutex::default(),
@@ -633,14 +673,14 @@ impl Page {
     /// Fonts the text of this page really uses, as `(address, rule)`.
     fn wanted_fonts(&self, v: Viewport, styles: &StyleTree) -> Vec<(Wanted, Url)> {
         let faces: Vec<&FontFace> =
-            self.sheets.iter().filter(|(_, q)| q.matches(v)).flat_map(|(s, _)| &s.fonts).collect();
+            self.all_sheets().filter(|(_, q)| q.matches(v)).flat_map(|(s, _)| &s.fonts).collect();
         if faces.is_empty() {
             return Vec::new();
         }
         let mut chars: HashSet<char> = HashSet::new();
-        for n in self.doc.descendants(Document::ROOT) {
+        for n in styles.flat.walk(&self.doc) {
             if let Some(t) = self.doc.text(n)
-                && self.doc.parent_element(n).and_then(|p| styles.get(p)).is_some_and(|s| s.display != Display::None)
+                && styles.flat.parent(&self.doc, n).and_then(|p| styles.get(p)).is_some_and(|s| s.display != Display::None)
             {
                 chars.extend(t.chars());
             }

@@ -503,7 +503,7 @@ impl Parser<'_> {
         }
         let next = self.peek()?;
         Ok(matches!(next.t, T::LBrace | T::LBracket)
-            || next.t == T::Name && (next.escaped || !matches!(&*next.name, "in" | "instanceof" | "of")))
+            || next.t == T::Name && (next.escaped || !matches!(&*next.name, "in" | "instanceof")))
     }
 
     fn async_function(&mut self) -> Result<bool> {

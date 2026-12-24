@@ -62,6 +62,10 @@ enum Simple {
     Link,
     Checked,
     Disabled(bool),
+    /// The element with the shadow tree that the rule is in, if it matches.
+    Host(Vec<Selector>),
+    /// The host or anything above it matches.
+    HostContext(Vec<Selector>),
     Hover,
     Focus,
     FocusWithin,
@@ -87,6 +91,20 @@ pub struct Selector {
     parts: Vec<(Combinator, Vec<Simple>)>,
     pub specificity: u32,
     pub pseudo: Option<Pseudo>,
+    pub reach: Reach,
+}
+
+/// Rules may reach across the border of a shadow tree.
+#[derive(Clone, Debug, Default)]
+pub enum Reach {
+    #[default]
+    Own,
+    /// To the host, from its shadow tree.
+    Host,
+    /// To what lies in a slot, from the tree of the slot.
+    Slotted(Vec<Selector>),
+    /// Into the shadow tree of an element, to its parts of these names.
+    Part(Vec<Box<str>>),
 }
 
 /// The most selective feature of the rightmost compound; rules are bucketed by it.
@@ -110,7 +128,7 @@ fn list(src: &str, depth: u32, forgiving: bool) -> Option<Vec<Selector>> {
     let mut pos = 0;
     loop {
         let end = scan_until(src, pos, b",");
-        match (Parser { src: src[pos..end].trim(), pos: 0, depth }).selector() {
+        match (Parser { src: src[pos..end].trim(), pos: 0, depth, reach: Reach::Own }).selector() {
             Some(s) => out.push(s),
             None if forgiving => {}
             None => return None,
@@ -126,6 +144,7 @@ struct Parser<'a> {
     src: &'a str,
     pos: usize,
     depth: u32,
+    reach: Reach,
 }
 
 const ID: u32 = 1 << 20;
@@ -197,6 +216,9 @@ impl<'a> Parser<'a> {
         let mut pseudo = None;
         loop {
             self.skip_space();
+            if !matches!(self.reach, Reach::Own) {
+                return None; // nothing can be inside of a part
+            }
             let compound = self.compound(&mut specificity, &mut pseudo)?;
             parts.push((Combinator::Descendant, compound));
             let spaced = self.skip_space();
@@ -218,7 +240,11 @@ impl<'a> Parser<'a> {
             parts.last_mut()?.0 = comb;
         }
         parts.reverse();
-        Some(Selector { parts, specificity, pseudo })
+        let mut reach = std::mem::take(&mut self.reach);
+        if matches!(reach, Reach::Own) && parts[0].1.iter().any(Simple::is_host) {
+            reach = Reach::Host;
+        }
+        Some(Selector { parts, specificity, pseudo, reach })
     }
 
     fn compound(&mut self, spec: &mut u32, pseudo: &mut Option<Pseudo>) -> Option<Vec<Simple>> {
@@ -257,8 +283,19 @@ impl<'a> Parser<'a> {
                 Some(':') => {
                     self.pos += 1;
                     if self.eat(':') {
-                        *pseudo = Some(self.pseudo_element()?);
                         *spec += TAG;
+                        if self.src[self.pos..].starts_with("slotted(") {
+                            self.pos += "slotted".len();
+                            let inner = list(self.argument()?, self.depth + 1, false)?;
+                            *spec += inner.iter().map(|s| s.specificity).max().unwrap_or(0);
+                            self.reach = Reach::Slotted(inner);
+                        } else if self.src[self.pos..].starts_with("part(") {
+                            self.pos += "part".len();
+                            let names = self.argument()?.split_ascii_whitespace().map(Into::into).collect();
+                            self.reach = Reach::Part(names);
+                        } else {
+                            *pseudo = Some(self.pseudo_element()?);
+                        }
                     } else {
                         self.pseudo_class(&mut out, spec, pseudo)?;
                     }
@@ -274,9 +311,7 @@ impl<'a> Parser<'a> {
             "before" => Some(Pseudo::Before),
             "after" => Some(Pseudo::After),
             "details-content" => Some(Pseudo::DetailsContent),
-            "slotted"
-            | "part"
-            | "cue"
+            "cue"
             | "highlight"
             | "view-transition-group"
             | "view-transition-old"
@@ -369,7 +404,16 @@ impl<'a> Parser<'a> {
             "hover" => Simple::Hover,
             "focus" | "focus-visible" => Simple::Focus,
             "focus-within" => Simple::FocusWithin,
-            "root" | "host" => Simple::Root,
+            "root" => Simple::Root,
+            "host" => {
+                let inner = match self.peek() {
+                    Some('(') => list(self.argument()?, self.depth + 1, false)?,
+                    _ => Vec::new(),
+                };
+                *spec += inner.iter().map(|s| s.specificity).max().unwrap_or(0);
+                Simple::Host(inner)
+            }
+            "host-context" => Simple::HostContext(list(self.argument()?, self.depth + 1, false)?),
             "scope" => Simple::Scope,
             "empty" => Simple::Empty,
             "link" | "any-link" | "-webkit-any-link" => Simple::Link,
@@ -410,7 +454,7 @@ impl<'a> Parser<'a> {
                         b'~' => (Combinator::LaterSibling, &s[1..]),
                         _ => (Combinator::Descendant, s),
                     };
-                    inner.push((c, Parser { src: s.trim(), pos: 0, depth: self.depth + 1 }.selector()?));
+                    inner.push((c, Parser { src: s.trim(), pos: 0, depth: self.depth + 1, reach: Reach::Own }.selector()?));
                     pos = end + 1;
                 }
                 *spec += inner.iter().map(|(_, s)| s.specificity).max().unwrap_or(0);
@@ -484,7 +528,9 @@ impl Selector {
             match s {
                 Simple::Attr { name, .. } => drop(t.attributes.insert(name.clone())),
                 Simple::Nth { .. } | Simple::Empty => t.siblings = true,
-                Simple::Not(l) | Simple::Is(l) => l.iter().for_each(|s| s.traits(t)),
+                Simple::Not(l) | Simple::Is(l) | Simple::Host(l) | Simple::HostContext(l) => {
+                    l.iter().for_each(|s| s.traits(t));
+                }
                 Simple::Has(l) => {
                     t.has = true;
                     l.iter().for_each(|(_, s)| s.traits(t));
@@ -502,19 +548,42 @@ impl Selector {
         self.matches_from(doc, node, 0, None, state)
     }
 
+    /// For rules of a shadow tree: whether they mean its host, `node`.
+    pub fn matches_host(&self, doc: &Document, node: NodeId, state: &State) -> bool {
+        self.parts.len() == 1 && self.is_host(0, doc, node, state)
+    }
+
+    fn is_host(&self, i: usize, doc: &Document, node: NodeId, state: &State) -> bool {
+        let simple = &self.parts[i].1;
+        // The host has no other features in there, not even a name.
+        !simple.is_empty() && simple.iter().all(|s| s.matches_host(doc, node, state))
+    }
+
     /// `limit` stops ancestor walks, used for `:has()` arguments.
     fn matches_from(&self, doc: &Document, node: NodeId, i: usize, limit: Option<NodeId>, state: &State) -> bool {
         if !self.parts[i].1.iter().all(|s| s.matches(doc, node, state)) {
             return false;
         }
         let Some((comb, _)) = self.parts.get(i + 1) else { return true };
+        // Above the top of a shadow tree there is only its host.
+        let host_above = |n: NodeId| {
+            let host = doc.parent(n).and_then(|p| doc.host(p)).filter(|_| limit.is_none() && doc.has_shadows());
+            host.is_some_and(|h| i + 2 == self.parts.len() && self.is_host(i + 1, doc, h, state))
+        };
         let next = |n: NodeId| self.matches_from(doc, n, i + 1, limit, state);
         match comb {
-            Combinator::Child => doc.parent_element(node).filter(|p| Some(*p) != limit).is_some_and(next),
+            Combinator::Child => {
+                doc.parent_element(node).filter(|p| Some(*p) != limit).is_some_and(next) || host_above(node)
+            }
             Combinator::NextSibling => doc.prev_element(node).is_some_and(next),
-            Combinator::Descendant => std::iter::successors(doc.parent_element(node), |n| doc.parent_element(*n))
-                .take_while(|p| Some(*p) != limit)
-                .any(next),
+            Combinator::Descendant => {
+                let mut top = node;
+                std::iter::successors(doc.parent_element(node), |n| doc.parent_element(*n))
+                    .take_while(|p| Some(*p) != limit)
+                    .inspect(|p| top = *p)
+                    .any(next)
+                    || doc.has_shadows() && host_above(top)
+            }
             Combinator::LaterSibling => {
                 std::iter::successors(doc.prev_element(node), |n| doc.prev_element(*n)).any(next)
             }
@@ -524,7 +593,7 @@ impl Selector {
 
 /// Whether `inner` is `node` or lies inside it.
 fn contains(doc: &Document, node: NodeId, inner: Option<NodeId>) -> bool {
-    std::iter::successors(inner, |n| doc.parent(*n)).any(|n| n == node)
+    std::iter::successors(inner, |n| doc.up(*n)).any(|n| n == node)
 }
 
 pub fn has_class(classes: &str, class: &str) -> bool {
@@ -532,10 +601,32 @@ pub fn has_class(classes: &str, class: &str) -> bool {
 }
 
 impl Simple {
+    fn is_host(&self) -> bool {
+        match self {
+            Simple::Host(_) | Simple::HostContext(_) => true,
+            Simple::Is(l) => l.iter().any(|s| s.parts[0].1.iter().any(Simple::is_host)),
+            _ => false,
+        }
+    }
+
+    fn matches_host(&self, doc: &Document, node: NodeId, state: &State) -> bool {
+        match self {
+            Simple::Host(l) => l.is_empty() || l.iter().any(|s| s.matches(doc, node, state)),
+            Simple::HostContext(l) => {
+                doc.upwards(node).any(|n| doc.is_element(n) && l.iter().any(|s| s.matches(doc, n, state)))
+            }
+            Simple::Is(l) => l.iter().any(|s| s.matches_host(doc, node, state)),
+            Simple::Not(l) => !l.iter().any(|s| s.matches_host(doc, node, state)),
+            _ => false,
+        }
+    }
+
     fn is_dynamic(&self) -> bool {
         match self {
             Simple::Hover | Simple::Focus | Simple::FocusWithin => true,
-            Simple::Not(l) | Simple::Is(l) => l.iter().any(Selector::is_dynamic),
+            Simple::Not(l) | Simple::Is(l) | Simple::Host(l) | Simple::HostContext(l) => {
+                l.iter().any(Selector::is_dynamic)
+            }
             Simple::Has(l) => l.iter().any(|(_, s)| s.is_dynamic()),
             _ => false,
         }
@@ -594,7 +685,8 @@ impl Simple {
             Simple::Hover => contains(doc, node, state.hover),
             Simple::Focus => state.focus == Some(node),
             Simple::FocusWithin => contains(doc, node, state.focus),
-            Simple::Never => false,
+            // Seen from the outside a host is like any other element.
+            Simple::Host(_) | Simple::HostContext(_) | Simple::Never => false,
         }
     }
 }

@@ -76,3 +76,4 @@ summary { display: list-item }
 input:focus, textarea:focus, select:focus { box-shadow: 0 0 0 2px #0075ff }
 /* Scripts run here, whatever the page thinks. */
 noscript { display: none !important }
+slot { display: contents }

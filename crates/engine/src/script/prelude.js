@@ -188,7 +188,50 @@ const invoke = (t, e, state, capture, trusted) => {
   }
 };
 
+// With shadow trees everybody on the way sees the event come from an element
+// of the own tree, never from inside of somebody else's.
+const shadyPath = (target, e) => {
+  const path = [], root = n => n.getRootNode(), related = $.isNode(e.relatedTarget) ? e.relatedTarget : null;
+  const start = root(target);
+  let seen = target, other = related;
+  const outward = n => { // how `related` looks from here
+    for (let r = other; r; r = $.host(root(r))) {
+      const top = root(r);
+      for (let up = n; up; up = $.host(root(up))) if (root(up) === top) return r;
+      if (!$.host(top)) return r;
+    }
+    return null;
+  };
+  for (let n = target; n;) {
+    const r = related && outward(n);
+    if (!(r && r === seen && n !== target)) path.push({ t: n, seen, related: r });
+    const host = $.host(n);
+    if (host) {
+      if (!e.composed && n === start) break;
+      if (root(seen) === n) seen = host;
+      n = host;
+    } else n = $.slotOf(n) || n.parentNode;
+  }
+  const last = path[path.length - 1];
+  if (last && last.t === doc && e.type !== 'load') path.push({ t: window, seen: last.seen, related: last.related });
+  return path;
+};
+const shadyDispatch = (target, e, trusted) => {
+  const state = e[S], path = shadyPath(target, e), own = e.relatedTarget;
+  state.path = path.map(p => p.t);
+  state.busy = true;
+  const go = (p, capture) => { state.target = p.seen; if (own) e.relatedTarget = p.related; state.phase = p.t === p.seen ? 2 : capture ? 1 : 3; invoke(p.t, e, state, capture, trusted); };
+  for (let i = path.length - 1; i >= 0 && !state.stop; i--) go(path[i], true);
+  for (let i = 0; i < path.length && !state.stop; i++) if (e.bubbles || path[i].t === path[i].seen) go(path[i], false);
+  if (path.length) { state.target = path[path.length - 1].seen; if (own) e.relatedTarget = path[path.length - 1].related; }
+  state.phase = 0;
+  state.current = null;
+  state.busy = state.stop = state.now = false;
+  return !state.prevented;
+};
+
 const dispatch = (target, e, trusted) => {
+  if ($.isNode(target) && $.hasShadows()) return shadyDispatch(target, e, trusted);
   const state = e[S];
   state.target = target;
   const path = [target];
@@ -324,6 +367,7 @@ class CharacterData extends Node {
 }
 class Text extends CharacterData {
   constructor(s = '') { return doc.createTextNode(s); }
+  get assignedSlot() { const n = $.slotOf(this); return n && n.getRootNode().mode === 'open' ? n : null; }
   get wholeText() { return this.nodeValue; }
   splitText(i) {
     const rest = doc.createTextNode(this.nodeValue.slice(i));
@@ -333,8 +377,41 @@ class Text extends CharacterData {
   }
 }
 class Comment extends CharacterData { constructor(s = '') { return doc.createComment(s); } }
+class CDATASection extends Text { constructor() { illegal(new.target); } }
+class ProcessingInstruction extends CharacterData { get target() { return ''; } }
 class DocumentFragment extends Node { constructor() { return doc.createDocumentFragment(); } }
-class ShadowRoot extends DocumentFragment {}
+class ShadowRoot extends DocumentFragment {
+  constructor() { super(); illegal(new.target); }
+  get host() { return $.host(this); }
+  get mode() { return cached(this, 'mode', () => 'open'); }
+  get delegatesFocus() { return cached(this, 'delegatesFocus', () => false); }
+  get slotAssignment() { return 'named'; } get clonable() { return false; } get serializable() { return false; }
+  get styleSheets() { return sheetsIn(this); }
+  get activeElement() { return seenFrom(this, $.focused()); }
+  get fullscreenElement() { return null; } get pointerLockElement() { return null; } get pictureInPictureElement() { return null; }
+  elementFromPoint(x, y) { return seenFrom(this, $.elementAt(+x, +y)); }
+  elementsFromPoint(x, y) { const all = []; for (let e = this.elementFromPoint(x, y); e; e = e.parentElement) all.push(e); return all; }
+  getAnimations() { return []; }
+  getSelection() { return window.getSelection(); }
+  getHTML() { return this.innerHTML; }
+  setHTMLUnsafe(v) { this.innerHTML = v; }
+}
+handlers(ShadowRoot.prototype, 'slotchange');
+// An element as others see it: from outside of a shadow tree it is the host.
+const seenFrom = (tree, e) => {
+  for (; e; e = $.host(e.getRootNode())) if (e.getRootNode() === tree) return e;
+  return null;
+};
+// Slots tell when something else lies in them.
+$.slotsLater = () => queueMicrotask(() => {
+  for (const s of $.changedSlots()) {
+    const now = $.assigned(s), old = cached(s, 'lies', () => []);
+    if (now.length === old.length && now.every((n, i) => n === old[i])) continue;
+    s[CACHE].lies = now;
+    dispatch(s, new Event('slotchange', { bubbles: true }));
+  }
+});
+const SHADOW_HOSTS = /^(ARTICLE|ASIDE|BLOCKQUOTE|BODY|DIV|FOOTER|H[1-6]|HEADER|MAIN|NAV|P|SECTION|SPAN)$/;
 class DocumentType extends Node { }
 class Attr extends Node {}
 
@@ -422,10 +499,10 @@ class Element extends Node {
   removeAttributeNS(_, n) { this.removeAttribute(n); }
   get slot() { return this.getAttribute('slot') || ''; }
   set slot(v) { this.setAttribute('slot', v); }
-  get part() { return cached(this, 'part', () => new DOMTokenList(this, 'part')); }
+  get part() { return cached(this, 'part', () => new DOMTokenList(this, 'part')); } set part(v) { this.setAttribute('part', v); }
   get prefix() { return null; }
-  get shadowRoot() { return null; }
-  get assignedSlot() { return null; }
+  get shadowRoot() { const r = $.shadowRoot(this); return r && r.mode === 'open' ? r : null; }
+  get assignedSlot() { const s = $.slotOf(this); return s && s.getRootNode().mode === 'open' ? s : null; }
   webkitMatchesSelector(s) { return this.matches(s); }
   insertAdjacentElement(w, e) { place(this, w, () => e); return e; }
   insertAdjacentText(w, t) { place(this, w, () => doc.createTextNode(t)); }
@@ -442,9 +519,20 @@ class Element extends Node {
   requestFullscreen() { return Promise.reject(new TypeError('Fullscreen request denied')); }
   animate() { return new Animation(); }
   getAnimations() { return []; }
-  attachShadow() { throw new DOMException('Shadow DOM is not supported yet.', 'NotSupportedError'); }
+  attachShadow(o) {
+    if (!o || o.mode !== 'open' && o.mode !== 'closed') throw new TypeError("Failed to execute 'attachShadow' on 'Element': The provided value is not a valid enum value of type ShadowRootMode.");
+    if (!this.localName.includes('-') && !SHADOW_HOSTS.test(this.tagName)) throw new DOMException("Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow", 'NotSupportedError');
+    const old = $.shadowRoot(this);
+    if (old) {
+      if (!(old[CACHE] && old[CACHE].declared) && (old[CACHE] && 'mode' in old[CACHE])) throw new DOMException("Failed to execute 'attachShadow' on 'Element': Shadow root cannot be created on a host which already hosts a shadow tree.", 'NotSupportedError');
+      while (old.firstChild) old.removeChild(old.firstChild); // it came with the markup
+    }
+    const root = $.attachShadow(this), c = root[CACHE] || (root[CACHE] = {});
+    c.mode = o.mode; c.delegatesFocus = !!o.delegatesFocus;
+    return root;
+  }
   getHTML() { return this.innerHTML; }
-  setHTMLUnsafe(v) { this.innerHTML = v; }
+  setHTMLUnsafe(v) { const f = $.parse(this, String(v)); $.declareShadows(f); this.replaceChildren(f); }
 }
 Element.prototype.scroll = Element.prototype.scrollTo;
 handlers(Element.prototype, 'fullscreenchange fullscreenerror');
@@ -548,7 +636,7 @@ const urlParts = proto => {
 };
 const Anchor = element('HTMLAnchorElement', 'a', 'href:u target download rel hreflang type ping referrerPolicy name', class extends HTMLElement {
   get text() { return this.textContent; } set text(v) { this.textContent = v; }
-  get relList() { return cached(this, 'rel', () => new DOMTokenList(this, 'rel')); }
+  get relList() { return cached(this, 'rel', () => new DOMTokenList(this, 'rel')); } set relList(v) { this.setAttribute('rel', v); }
   toString() { return this.href; }
 });
 urlParts(Anchor.prototype);
@@ -697,11 +785,12 @@ factory('Image', (w, h) => { const i = doc.createElement('img'); if (w !== undef
 factory('Option', (text, value, def, sel) => { const o = doc.createElement('option'); if (text !== undefined) o.text = text; if (value !== undefined) o.value = value; if (def) o.setAttribute('selected', ''); if (sel) o.selected = true; return o; }, Option.prototype);
 
 class CSSStyleSheet {
-  #e; #rules = null; #text = '';
+  #e; #rules = null; #text = ''; #number = 0;
   constructor(e) { this.#e = $.isNode(e) ? e : null; this.media = { mediaText: '', length: 0 }; this.type = 'text/css'; this.href = this.#e && this.#e.getAttribute('href'); this.title = null; this.disabled = false; this.parentStyleSheet = null; }
   get ownerNode() { return this.#e; }
   #all() { if (!this.#rules) this.#rules = $.splitRules(this.#e ? this.#e.textContent : this.#text); return this.#rules; }
-  #changed() { if (this.#e) $.sheetText(this.#e, this.#rules.join('\n')); else if (adopted.includes(this)) $.adopt(adopted.map(s => s.cssText)); }
+  #changed() { if (this.#e) $.sheetText(this.#e, this.#rules.join('\n')); else if (this.#number) $.makeSheet(this.#number, this.#rules ? this.cssText : this.#text); }
+  static number(s) { if (s.#e) throw new DOMException("Can't adopt non-constructed stylesheets.", 'NotAllowedError'); if (!s.#number) { s.#number = ++sheetCount; $.makeSheet(s.#number, s.#rules ? s.cssText : s.#text); } return s.#number; }
   get cssText() { return this.#all().join('\n'); }
   get cssRules() { const l = this.#all().map(t => { const i = t.indexOf('{'); const r = { cssText: t, selectorText: t[0] === '@' ? undefined : t.slice(0, i).trim(), type: t[0] === '@' ? 4 : 1, parentStyleSheet: this, cssRules: [], style: { cssText: t.slice(i + 1, t.lastIndexOf('}')).trim() } }; return r; }); l.item = i => l[i] || null; return l; }
   get rules() { return this.cssRules; }
@@ -709,22 +798,43 @@ class CSSStyleSheet {
   deleteRule(i) { this.#all().splice(i, 1); this.#changed(); }
   addRule(s, t, i = this.#all().length) { this.insertRule(`${s}{${t}}`, i); return -1; }
   removeRule(i = 0) { this.deleteRule(i); }
-  replaceSync(t) { this.#text = String(t); this.#rules = null; this.#all(); this.#changed(); }
+  replaceSync(t) { this.#text = String(t); this.#rules = null; this.#changed(); }
   replace(t) { this.replaceSync(t); return Promise.resolve(this); }
 }
-let adopted = [];
+let sheetCount = 0;
+const adoptNow = (tree, list) => $.adopt(tree, list.map(CSSStyleSheet.number));
+// The list may be changed in place, which counts like setting it.
+const adoptable = c => accessor(c.prototype, 'adoptedStyleSheets', function () { return cached(this, 'adopted', () => watched(this, [])); }, function (v) {
+  const list = watched(this, [...v]);
+  adoptNow(this, list);
+  cached(this, 'adopted', () => list); this[CACHE].adopted = list;
+});
+const watched = (tree, list) => {
+  for (const m of ['push', 'pop', 'splice', 'unshift', 'shift', 'reverse', 'sort']) hidden(list, m, function (...a) { const r = Array.prototype[m].apply(this, a); adoptNow(tree, this); return r; });
+  return list;
+};
+const sheetsIn = tree => { const l = Array.prototype.map.call(tree.querySelectorAll('style,link[rel~=stylesheet]'), sheetOf); l.item = i => l[i] || null; return l; };
 const sheetOf = e => cached(e, 'sheet', () => new CSSStyleSheet(e));
 $.sheetReset = e => { if (e[CACHE]) delete e[CACHE].sheet; };
 element('HTMLStyleElement', 'style', 'media type', class extends HTMLElement { get sheet() { return this.isConnected ? sheetOf(this) : null; } get styleSheet() { return undefined; } get disabled() { return false; } set disabled(v) {} });
-element('HTMLLinkElement', 'link', 'href:u rel media type hreflang as crossOrigin disabled:b integrity referrerPolicy fetchPriority', class extends HTMLElement { get sheet() { return this.isConnected && /\bstylesheet\b/i.test(this.rel) ? sheetOf(this) : null; } get relList() { return cached(this, 'rel', () => new DOMTokenList(this, 'rel')); } });
+element('HTMLLinkElement', 'link', 'href:u rel media type hreflang as crossOrigin disabled:b integrity referrerPolicy fetchPriority', class extends HTMLElement { get sheet() { return this.isConnected && /\bstylesheet\b/i.test(this.rel) ? sheetOf(this) : null; } get relList() { return cached(this, 'rel', () => new DOMTokenList(this, 'rel')); } set relList(v) { this.setAttribute('rel', v); } });
 element('HTMLScriptElement', 'script', 'src:u type noModule:b charset crossOrigin defer:b integrity referrerPolicy fetchPriority event htmlFor:s:for', class extends HTMLElement {
   get text() { return this.textContent; } set text(v) { this.textContent = v; }
   get async() { return this.hasAttribute('async') || !(this[CACHE] && this[CACHE].ordered) && !$.fromParser(this); }
   set async(v) { cached(this, 'ordered', () => false); this[CACHE].ordered = !v; $.ordered(this, !v); this.toggleAttribute('async', !!v); }
   static supports(t) { return t === 'classic' || t === 'module' || t === 'importmap'; }
 });
+element('HTMLSlotElement', 'slot', 'name', class extends HTMLElement {
+  assignedNodes(o) {
+    const own = $.assigned(this);
+    if (!o || !o.flatten || !$.host(this.getRootNode())) return own;
+    return (own.length ? own : [...this.childNodes]).flatMap(n => n.localName === 'slot' && $.host(n.getRootNode()) ? n.assignedNodes(o) : [n]);
+  }
+  assignedElements(o) { return this.assignedNodes(o).filter(n => n.nodeType === 1); }
+  assign() {}
+});
 element('HTMLTemplateElement', 'template', '', class extends HTMLElement { get content() { return $.content(this); } });
-element('HTMLIFrameElement', 'iframe', 'src:u srcdoc name width height allow allowFullscreen:b loading referrerPolicy frameBorder scrolling', class extends HTMLElement { get contentWindow() { return null; } get contentDocument() { return null; } get sandbox() { return cached(this, 'sandbox', () => new DOMTokenList(this, 'sandbox')); } });
+element('HTMLIFrameElement', 'iframe', 'src:u srcdoc name width height allow allowFullscreen:b loading referrerPolicy frameBorder scrolling', class extends HTMLElement { get contentWindow() { return null; } get contentDocument() { return null; } get sandbox() { return cached(this, 'sandbox', () => new DOMTokenList(this, 'sandbox')); } set sandbox(v) { this.setAttribute('sandbox', v); } });
 element('HTMLCanvasElement', 'canvas', '', class extends HTMLElement {
   get width() { const v = parseInt(this.getAttribute('width')); return isNaN(v) ? 300 : v; } set width(v) { this.setAttribute('width', v); }
   get height() { const v = parseInt(this.getAttribute('height')); return isNaN(v) ? 150 : v; } set height(v) { this.setAttribute('height', v); }
@@ -803,11 +913,11 @@ element('HTMLBRElement', 'br', 'clear'); element('HTMLHRElement', 'hr'); element
 element('HTMLTimeElement', 'time', 'dateTime'); element('HTMLDataElement', 'data', 'value'); element('HTMLDataListElement', 'datalist', '', class extends HTMLElement { get options() { return this.querySelectorAll('option'); } });
 element('HTMLProgressElement', 'progress', '', class extends HTMLElement { get value() { return +this.getAttribute('value') || 0; } set value(v) { this.setAttribute('value', v); } get max() { return +this.getAttribute('max') || 1; } set max(v) { this.setAttribute('max', v); } get position() { return this.hasAttribute('value') ? this.value / this.max : -1; } });
 element('HTMLMeterElement', 'meter', 'low high optimum min', class extends HTMLElement { get value() { return +this.getAttribute('value') || 0; } set value(v) { this.setAttribute('value', v); } get max() { return +this.getAttribute('max') || 1; } set max(v) { this.setAttribute('max', v); } });
-element('HTMLPictureElement', 'picture'); element('HTMLMapElement', 'map', 'name'); element('HTMLObjectElement', 'object', 'data:u type name width height'); element('HTMLEmbedElement', 'embed', 'src:u type width height'); element('HTMLParamElement', 'param', 'name value'); element('HTMLSlotElement', 'slot', 'name', class extends HTMLElement { assignedNodes() { return []; } assignedElements() { return []; } }); element('HTMLFontElement', 'font', 'color face size'); element('HTMLMarqueeElement', 'marquee');
+element('HTMLPictureElement', 'picture'); element('HTMLMapElement', 'map', 'name'); element('HTMLObjectElement', 'object', 'data:u type name width height'); element('HTMLEmbedElement', 'embed', 'src:u type width height'); element('HTMLParamElement', 'param', 'name value'); element('HTMLFontElement', 'font', 'color face size'); element('HTMLMarqueeElement', 'marquee');
 const Unknown = element('HTMLUnknownElement', '');
 for (const n of 'Path:path Circle:circle Rect:rect Line:line Polygon:polygon Polyline:polyline Ellipse:ellipse G:g Defs:defs Use:use Text:text TSpan:tspan Image:image Symbol:symbol LinearGradient:lineargradient RadialGradient:radialgradient Stop:stop ClipPath:clippath Mask:mask Pattern:pattern Filter:filter ForeignObject:foreignobject A:a View:view Marker:marker TextPath:textpath Title:title Desc:desc Style:style Script:script Animate:animate AnimateTransform:animatetransform Metadata:metadata'.split(' ')) { const [a, b] = n.split(':'); element(`SVG${a}Element`, 'svg:' + b, '', null, SVGGraphicsElement); }
 tags['svg:svg'] = SVGSVGElement.prototype;
-Object.assign(tags, { '*': HTMLElement.prototype, '?': Unknown.prototype, 'svg:*': SVGElement.prototype, 'math:*': MathMLElement.prototype, '#text': Text.prototype, '#comment': Comment.prototype, '#fragment': DocumentFragment.prototype });
+Object.assign(tags, { '*': HTMLElement.prototype, '?': Unknown.prototype, 'svg:*': SVGElement.prototype, 'math:*': MathMLElement.prototype, '#text': Text.prototype, '#comment': Comment.prototype, '#fragment': DocumentFragment.prototype, '#shadow': ShadowRoot.prototype });
 
 // ---- The document ----
 
@@ -831,7 +941,7 @@ class Document extends Node {
   get visibilityState() { return $.visible() ? 'visible' : 'hidden'; } get hidden() { return !$.visible(); }
   get webkitVisibilityState() { return this.visibilityState; } get webkitHidden() { return this.hidden; }
   get prerendering() { return false; } get wasDiscarded() { return false; }
-  get activeElement() { return $.focused() || this.body; }
+  get activeElement() { const e = $.focused(); return e && $.hasShadows() ? seenFrom(this, e) || this.body : e || this.body; }
   hasFocus() { return $.visible(); }
   get currentScript() { return $.current(); }
   get scrollingElement() { return this.documentElement; }
@@ -839,9 +949,7 @@ class Document extends Node {
   get links() { return this.querySelectorAll('a[href],area[href]'); } get scripts() { return this.getElementsByTagName('script'); }
   get anchors() { return this.querySelectorAll('a[name]'); } get embeds() { return this.getElementsByTagName('embed'); } get plugins() { return this.embeds; }
   get all() { return undefined; } // otherwise old pages take us for Internet Explorer
-  get styleSheets() { const l = Array.prototype.map.call(this.querySelectorAll('style,link[rel~=stylesheet]'), sheetOf); l.item = i => l[i] || null; return l; }
-  get adoptedStyleSheets() { return adopted; }
-  set adoptedStyleSheets(v) { adopted = [...v]; for (const m of ['push', 'splice']) hidden(adopted, m, function (...a) { const r = Array.prototype[m].apply(this, a); $.adopt(this.map(s => s.cssText)); return r; }); $.adopt(adopted.map(s => s.cssText)); }
+  get styleSheets() { return sheetsIn(this); }
   get fonts() { return fonts; }
   get timeline() { return { currentTime: now() }; }
   get fullscreenElement() { return null; } get fullscreenEnabled() { return false; } get pointerLockElement() { return null; } get pictureInPictureElement() { return null; }
@@ -854,11 +962,11 @@ class Document extends Node {
   createRange() { return new Range(); }
   createTreeWalker(root, what = -1, filter = null) { return new TreeWalker(root, what, filter); }
   createNodeIterator(root, what = -1, filter = null) { return new NodeIterator(root, what, filter); }
-  importNode(n, deep = false) { return n.cloneNode(deep); }
+  importNode(n, deep = false) { const c = n.cloneNode(deep); $.upgradeAll(c); return c; }
   adoptNode(n) { if (n.parentNode) n.parentNode.removeChild(n); return n; }
   getElementsByName(n) { return this.querySelectorAll(`[name="${CSS.escape(n)}"]`); }
-  elementFromPoint(x, y) { return $.elementAt(+x, +y); }
-  elementsFromPoint(x, y) { const all = []; for (let e = $.elementAt(+x, +y); e; e = e.parentElement) all.push(e); return all; }
+  elementFromPoint(x, y) { return seenFrom(this, $.elementAt(+x, +y)); }
+  elementsFromPoint(x, y) { const all = []; for (let e = this.elementFromPoint(x, y); e; e = e.parentElement) all.push(e); return all; }
   caretRangeFromPoint() { return null; } caretPositionFromPoint() { return null; }
   getSelection() { return selection; }
   execCommand() { return false; } queryCommandSupported() { return false; } queryCommandEnabled() { return false; } queryCommandState() { return false; } queryCommandValue() { return ''; }
@@ -972,9 +1080,11 @@ class Selection {
 }
 const selection = new Selection();
 
+expose(CDATASection, ProcessingInstruction);
 expose(Node, NodeList, HTMLCollection, RadioNodeList, CharacterData, Text, Comment, DocumentFragment, ShadowRoot, DocumentType, Attr, DOMTokenList, NamedNodeMap, DOMRect, DOMRectReadOnly, DOMPoint, Element, Animation, HTMLElement, SVGElement, SVGGraphicsElement, SVGSVGElement, MathMLElement, CSSStyleSheet, Document, HTMLDocument, XMLDocument, DOMImplementation, DOMParser, XMLSerializer, FontFace, NodeFilter, TreeWalker, NodeIterator, Range, Selection);
 [NodeList, HTMLCollection, Text, Comment, DocumentFragment, DOMTokenList, NamedNodeMap, DOMRect, Element, HTMLElement, SVGElement, SVGSVGElement, HTMLDocument, Document, Range, Selection].forEach(c => tagged(c));
-$.install(Node.prototype, Element.prototype, Document.prototype, DocumentFragment.prototype, tags);
+adoptable(Document); adoptable(ShadowRoot);
+$.install(Node.prototype, Element.prototype, Document.prototype, DocumentFragment.prototype, tags, ShadowRoot.prototype);
 const CSSStyleDeclaration = $.CSSStyleDeclaration;
 define('CSSStyleDeclaration', CSSStyleDeclaration);
 window.CSSStyleSheet.prototype[Symbol.toStringTag] = 'CSSStyleSheet';
@@ -1081,14 +1191,14 @@ class CustomElementRegistry {
     if (o && o.extends) return;
     customs.set(name, c);
     $.custom(name, c.prototype, [...(c.observedAttributes || [])]);
-    for (const e of doc.querySelectorAll(name)) { upgrade(e, c); callback(e, 'connectedCallback'); }
+    for (const e of $.deepTags(doc, name)) { upgrade(e, c); if (e.isConnected) callback(e, 'connectedCallback'); }
     const w = waiting.get(name);
     if (w) { waiting.delete(name); w.ok(c); }
   }
   get(name) { return customs.get(name); }
   getName(c) { for (const [n, d] of customs) if (c === d) return n; return null; }
   whenDefined(name) { if (customs.has(name)) return Promise.resolve(customs.get(name)); if (!waiting.has(name)) { let ok; const p = new Promise(f => ok = f); waiting.set(name, { p, ok }); } return waiting.get(name).p; }
-  upgrade(root) { for (const [n, c] of customs) for (const e of root.querySelectorAll(n)) upgrade(e, c); }
+  upgrade(root) { for (const [n, c] of customs) for (const e of $.deepTags(root, n)) upgrade(e, c); const c = customs.get(root.localName); if (c) upgrade(root, c); }
 }
 $.customCreated = e => { const c = customs.get(e.localName); if (c) upgrade(e, c); };
 $.customConnected = (e, on) => { const c = customs.get(e.localName); if (c) { upgrade(e, c); callback(e, on ? 'connectedCallback' : 'disconnectedCallback'); } };

@@ -2,7 +2,7 @@
 
 use super::background::{Image, Part};
 use super::property::{Declaration, Property, parse_declaration};
-use super::selector::{Key, Selector, Traits, parse_list};
+use super::selector::{Key, Reach, Selector, Traits, parse_list};
 use super::syntax::{Cv, parse_values, scan_until, split_commas, strip_comments, words};
 use super::values::{Calc, UnitContext, length};
 use std::collections::HashMap;
@@ -36,6 +36,8 @@ pub struct Stylesheet {
     layers: Vec<String>,
     index: Index,
     source_len: usize,
+    /// Selectors that reach out of their tree or into another one.
+    pub crossing: Vec<(u32, u16)>,
     /// Selectors with `:hover` or `:focus`, as `(rule, selector)`.
     dynamic: Vec<(u32, u16)>,
     pub fonts: Vec<FontFace>,
@@ -556,6 +558,10 @@ impl Stylesheet {
                 sel.traits(&mut self.traits);
                 if sel.is_dynamic() {
                     self.dynamic.push(entry);
+                }
+                if !matches!(sel.reach, Reach::Own) {
+                    self.crossing.push(entry);
+                    continue;
                 }
                 match sel.key() {
                     Key::Id(k) => self.index.id.entry(k.into()).or_default().push(entry),

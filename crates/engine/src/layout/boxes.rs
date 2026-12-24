@@ -347,7 +347,7 @@ impl Builder<'_> {
         out: &mut Vec<Piece>,
     ) {
         self.pseudo(id, Pseudo::Before, open, out);
-        for c in self.doc.children(id) {
+        for c in self.styles.flat.children(self.doc, id) {
             if let Some(t) = self.doc.text(c) {
                 let text = t.to_string();
                 out.push(Piece::Inline(Item::Text { text, node: c, style: style.clone() }));
@@ -452,7 +452,7 @@ impl Builder<'_> {
             }
         };
         pseudo(Pseudo::Before, items);
-        for c in self.doc.children(id) {
+        for c in self.styles.flat.children(self.doc, id) {
             if let Some(t) = self.doc.text(c) {
                 if !is_blank(t) {
                     let item = Item::Text { text: t.to_string(), node: c, style: style.clone() };
@@ -484,7 +484,7 @@ impl Builder<'_> {
     fn collect_rows(&self, id: NodeId, style: &Arc<ComputedStyle>, t: &mut Table) {
         // Cells directly inside a table share one anonymous row.
         let mut loose = false;
-        for c in self.doc.children(id) {
+        for c in self.styles.flat.children(self.doc, id) {
             let Some(s) = self.styles.get(c) else { continue };
             match s.display {
                 Display::None | Display::TableColumn => continue,
@@ -513,7 +513,7 @@ impl Builder<'_> {
     }
 
     fn collect_cells(&self, row: NodeId, out: &mut Row) {
-        for c in self.doc.children(row) {
+        for c in self.styles.flat.children(self.doc, row) {
             if let Some(s) = self.styles.get(c)
                 && !matches!(s.display, Display::None | Display::TableColumn)
             {

@@ -264,10 +264,19 @@ pub(crate) struct World {
     /// The page looks different now.
     changed: bool,
     sheets_changed: bool,
+    /// The rules look at other things now.
+    traits_changed: bool,
     parts: Vec<Part>,
     /// Rules that scripts put into `<style>` elements.
     rules: HashMap<NodeId, String>,
-    adopted: String,
+    /// Sheets that scripts made, by their number, and the trees that use them.
+    made: HashMap<u32, Arc<Stylesheet>>,
+    adopted: HashMap<NodeId, Vec<u32>>,
+    /// Sheets written into shadow trees; many copies have the same.
+    inline_sheets: HashMap<u64, Sheets>,
+    /// Hosts whose slots may hold something else now.
+    slotted: Vec<NodeId>,
+    slots_told: bool,
     styles: Option<Arc<StyleTree>>,
     /// What the last layout left, for doing only what is new.
     last: Option<Last>,
@@ -388,8 +397,13 @@ fn run(
         inline: HashSet::new(),
         changed: false,
         sheets_changed: false,
+        traits_changed: false,
         rules: HashMap::new(),
-        adopted: String::new(),
+        made: HashMap::new(),
+        adopted: HashMap::new(),
+        inline_sheets: HashMap::new(),
+        slotted: Vec::new(),
+        slots_told: false,
         styles: None,
         last: None,
         dirty: Dirty::default(),
@@ -491,9 +505,13 @@ impl World {
     /// Top of the tree of a node. The content of a template goes with it.
     fn owner(&self, id: NodeId) -> NodeId {
         let mut top = self.doc().top(id);
-        for _ in 0..64 {
+        for _ in 0..4096 {
             if top == Document::ROOT || !self.doc().is_fragment(top) {
                 break;
+            }
+            if let Some(host) = self.doc().host(top) {
+                top = self.doc().top(host);
+                continue;
             }
             let Some((t, _)) = self.contents.iter().find(|(_, c)| **c == top) else { break };
             top = self.doc().top(*t);
@@ -506,6 +524,10 @@ impl World {
         for n in &all {
             if let Some(c) = self.contents.remove(n) {
                 self.free(c);
+            }
+            if let Some(root) = self.doc().shadow_root(*n) {
+                self.adopted.remove(&root);
+                self.free(root);
             }
             Arc::make_mut(&mut self.session.state).forget(*n);
             self.rules.remove(n);
@@ -522,7 +544,7 @@ impl World {
     /// Frees a removed tree at once if no script has seen anything of it.
     fn free_unknown(&mut self, top: NodeId) {
         let known = |n: NodeId| self.wrappers.contains_key(&n.0) || self.contents.contains_key(&n);
-        if !std::iter::once(top).chain(self.doc().descendants(top)).any(known) {
+        if !std::iter::once(top).chain(self.doc().deep(top)).any(known) {
             self.free(top);
         }
     }
@@ -530,7 +552,7 @@ impl World {
     /// Looks through new markup for what needs attention.
     fn note(&mut self, root: NodeId, run: bool) {
         let doc = self.dom.doc.clone();
-        for n in doc.descendants(root) {
+        for n in doc.deep(root) {
             for (k, _) in doc.attrs(n) {
                 if let Some(event) = k.strip_prefix("on") {
                     self.inline.insert(event.into());
@@ -593,7 +615,7 @@ impl World {
         if self.sheets_changed {
             self.sheets_changed = false;
             self.changed = true;
-            self.dirty.all = true;
+            self.traits_changed = true;
             self.collect_sheets();
         }
         if !self.changed && self.page.url == self.url {
@@ -601,11 +623,12 @@ impl World {
         }
         self.changed = false;
         let base = self.base();
-        let new_sheets = self.dirty.all;
-        let mut sheets: Sheets = self.parts.iter().flat_map(|p| p.sheets.iter().cloned()).collect();
-        if !self.adopted.is_empty() {
-            sheets.push((Arc::new(Stylesheet::parse(&self.adopted, Some(&base))), MediaQuery::parse("")));
-        }
+        let new_sheets = self.dirty.all || std::mem::take(&mut self.traits_changed);
+        let any = MediaQuery::parse("");
+        let made = |l: &Vec<u32>| l.iter().filter_map(|n| Some((self.made.get(n)?.clone(), any.clone()))).collect();
+        let adopted: Vec<(NodeId, Sheets)> = self.adopted.iter().map(|(n, l)| (*n, made(l))).collect();
+        let parts = self.parts.iter().map(|p| (p.node, &p.sheets));
+        let sheets = crate::page::by_tree(self.doc(), parts.chain(adopted.iter().map(|(n, l)| (*n, l))));
         self.page = Arc::new(self.page.changed(self.dom.doc.clone(), sheets, self.url.clone(), base));
         if new_sheets {
             self.traits = self.page.traits();
@@ -618,13 +641,20 @@ impl World {
     fn collect_sheets(&mut self) {
         let (doc, base) = (self.dom.doc.clone(), self.base());
         let mut old: Vec<Part> = std::mem::take(&mut self.parts);
-        for n in doc.descendants(Document::ROOT) {
+        for n in doc.deep(Document::ROOT) {
             let Some(source) = crate::page::sheet_source(&doc, n, &base, &self.url, self.rules.get(&n)) else {
                 continue;
             };
             let key = source.key();
             let sheets = match old.iter_mut().find(|p| p.node == n && p.key == key) {
                 Some(p) => std::mem::take(&mut p.sheets),
+                None if source.is_inline() && doc.host(doc.top(n)).is_some() => {
+                    if self.inline_sheets.len() > 1000 {
+                        self.inline_sheets.clear();
+                    }
+                    let load = || source.load(&self.engine, &self.page.site, &self.url, &base);
+                    self.inline_sheets.entry(key).or_insert_with(load).clone()
+                }
                 None if source.is_inline() => source.load(&self.engine, &self.page.site, &self.url, &base),
                 None => {
                     let (engine, site, url, base) =
@@ -664,7 +694,7 @@ impl World {
                 for (a, b) in [(l.state.hover, state.hover), (l.state.focus, state.focus)] {
                     if a != b {
                         let doc = self.dom.doc.clone();
-                        let up = |n: Option<NodeId>| std::iter::successors(n, |n| doc.parent(*n)).collect::<Vec<_>>();
+                        let up = |n: Option<NodeId>| n.into_iter().flat_map(|n| doc.upwards(n)).collect::<Vec<_>>();
                         let (a, b) = (up(a), up(b));
                         a.iter().filter(|n| !b.contains(n)).for_each(|n| self.attribute_changed(*n, None));
                         b.iter().filter(|n| !a.contains(n)).for_each(|n| self.attribute_changed(*n, None));
@@ -705,12 +735,55 @@ impl World {
             }
         }
         self.dirty.all |= self.traits.has;
-        let around = self.doc().parent(id).filter(|_| self.traits.siblings);
+        let around = self.doc().up(id).filter(|_| self.traits.siblings);
         self.dirty.trees.insert(around.unwrap_or(id));
+        if self.doc().has_shadows() {
+            if name == Some("slot")
+                && let Some(host) = self.doc().parent(id)
+            {
+                self.slots_changed(host);
+            }
+            if name == Some("name") && self.doc().tag(id) == Some("slot") {
+                self.slot_moved(id);
+            }
+        }
+    }
+
+    /// Other nodes may lie in the slots of this host.
+    fn slots_changed(&mut self, host: NodeId) {
+        let Some(root) = self.doc().shadow_root(host) else { return };
+        let doc = self.dom.doc.clone();
+        self.dirty.trees.insert(host);
+        self.touched.insert(host);
+        self.touched.extend(doc.descendants(root).filter(|n| doc.tag(*n) == Some("slot")));
+        if !self.slotted.contains(&host) {
+            self.slotted.push(host);
+        }
+    }
+
+    /// A slot is new, gone, or has another name.
+    fn slot_moved(&mut self, near: NodeId) {
+        if let Some(host) = self.doc().host(self.doc().top(near)) {
+            self.slots_changed(host);
+        }
+    }
+
+    /// A stylesheet appeared or went away here.
+    fn sheets_moved(&mut self, near: NodeId) {
+        self.sheets_changed = true;
+        match self.doc().host(self.doc().top(near)) {
+            Some(host) => drop(self.dirty.trees.insert(host)),
+            None => self.dirty.all = true,
+        }
     }
 
     /// Something was put into this node or taken out.
     fn children_changed(&mut self, id: NodeId, new: &[NodeId]) {
+        if self.doc().has_shadows() {
+            self.slots_changed(id);
+        }
+        // The top of a shadow tree is not shown itself.
+        let id = self.doc().host(id).unwrap_or(id);
         self.touched.insert(id);
         self.dirty.all |= self.traits.has;
         self.dirty.trees.extend(new);
@@ -736,7 +809,7 @@ impl World {
         let mut stale = HashSet::new();
         let doc = &self.dom.doc;
         for n in self.touched.drain().filter(|n| (n.0 as usize) < doc.len()) {
-            for up in std::iter::successors(Some(n), |n| doc.parent(*n)) {
+            for up in std::iter::successors(Some(n), |n| styles.flat.parent(doc, *n)) {
                 if !stale.insert(up) {
                     break;
                 }
@@ -806,7 +879,8 @@ impl World {
         // An inline element without a background is only made of its content.
         let styles = self.styles.as_ref()?;
         styles.get(id).filter(|s| s.display != crate::css::property::Display::None)?;
-        let mut all = self.dom.doc.descendants(id).filter_map(|n| boxes.get(&n));
+        let inside = self.dom.doc.deep(id);
+        let mut all = inside.iter().filter_map(|n| boxes.get(n));
         let first = all.next()?;
         let mut a = Area { borders: [0.0; 4], padding: [0.0; 4], is_box: false, ..first.clone() };
         all.for_each(|b| a.join(b.rect));
@@ -1105,7 +1179,11 @@ fn receive(vm: &mut Vm, m: Msg) {
             if let (Some(p), Some(s)) = (w.parts.iter_mut().find(|p| p.node == node && p.key == key), sheets) {
                 p.sheets = s;
                 w.changed = true;
-                w.dirty.all = true;
+                w.traits_changed = true;
+                match w.doc().host(w.doc().top(node)) {
+                    Some(host) => drop(w.dirty.trees.insert(host)),
+                    None => w.dirty.all = true,
+                }
             }
             if world(vm).is_connected(node) {
                 vm.enter(|vm| {
@@ -1138,7 +1216,7 @@ fn images_arrived(vm: &mut Vm) {
         w.state_changed();
     }
     let doc = w.dom.doc.clone();
-    let all = doc.descendants(Document::ROOT).filter(|n| doc.tag(*n) == Some("img"));
+    let all = doc.deep(Document::ROOT).into_iter().filter(|n| doc.tag(*n) == Some("img"));
     let mut ready = Vec::new();
     let loose = std::mem::take(&mut w.loose_images);
     let mut seen = HashSet::new();
@@ -1346,7 +1424,7 @@ fn mouse(vm: &mut Vm, m: Mouse) {
     let v = w.view();
     let doc = w.dom.doc.clone();
     let hit = if m.kind == MouseKind::Leave { None } else { v.layout.hit(m.x, m.y, w.scroll, &w.scrolls).node };
-    let element = |n: NodeId| std::iter::successors(Some(n), |n| doc.parent(*n)).find(|n| doc.is_element(*n));
+    let element = |n: NodeId| doc.upwards(n).find(|n| doc.is_element(*n));
     let target = hit.and_then(element).or_else(|| doc.children(Document::ROOT).find(|n| doc.is_element(*n)));
     let target = target.filter(|_| m.kind != MouseKind::Leave);
     if w.session.state.hover != hit
@@ -1391,7 +1469,7 @@ fn mouse(vm: &mut Vm, m: Mouse) {
             }
             if allowed && m.button == 0 {
                 let doc = world(vm).dom.doc.clone();
-                let to = std::iter::successors(Some(t), |n| doc.parent(*n)).find(|n| is_focusable(&doc, *n));
+                let to = doc.upwards(t).find(|n| is_focusable(&doc, *n));
                 // A label hands the focus on when it is clicked.
                 if to.is_some() || doc.closest(t, "label").is_none() {
                     move_focus(vm, to);
@@ -1408,8 +1486,10 @@ fn mouse(vm: &mut Vm, m: Mouse) {
             let w = world(vm);
             let Some(down) = w.pressed.take() else { return };
             // Pressed and released over different elements means their common parent.
-            let common = std::iter::successors(Some(t), |n| w.dom.doc.parent(*n))
-                .find(|n| w.dom.doc.is_inside(down, *n) && w.dom.doc.is_element(*n));
+            let common = {
+                let doc = w.doc();
+                doc.upwards(t).find(|n| doc.is_element(*n) && doc.upwards(down).any(|d| d == *n))
+            };
             let Some(on) = common else { return };
             let e = wrap(vm, on);
             match m.button {
@@ -1438,7 +1518,7 @@ fn moved_over(vm: &mut Vm, m: &Mouse, target: Option<NodeId>, doc: &Document) {
     let old = std::mem::replace(&mut world(vm).over, target);
     let old = old.filter(|n| world(vm).is_connected(*n));
     let chain = |n: Option<NodeId>| -> Vec<NodeId> {
-        std::iter::successors(n, |n| doc.parent(*n)).filter(|n| doc.is_element(*n)).collect()
+        n.into_iter().flat_map(|n| doc.upwards(n)).filter(|n| doc.is_element(*n)).collect()
     };
     let (from, to) = (chain(old), chain(target));
     let send = |vm: &mut Vm, n: NodeId, kind: &str, other: Option<NodeId>, bubbles: bool| {
@@ -1567,7 +1647,7 @@ fn edited(vm: &mut Vm, n: NodeId, how: &str, data: Option<&str>) {
 fn next_focusable(doc: &Document, from: Option<NodeId>, backwards: bool) -> Option<NodeId> {
     let index = |n: NodeId| doc.attr(n, "tabindex").and_then(|t| t.trim().parse::<i32>().ok()).unwrap_or(0);
     let mut all: Vec<NodeId> =
-        doc.descendants(Document::ROOT).filter(|n| is_focusable(doc, *n) && index(*n) >= 0).collect();
+        doc.deep(Document::ROOT).into_iter().filter(|n| is_focusable(doc, *n) && index(*n) >= 0).collect();
     all.sort_by_key(|n| if index(*n) == 0 { i32::MAX } else { index(*n) });
     if all.is_empty() {
         return None;

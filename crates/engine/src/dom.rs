@@ -4,7 +4,7 @@
 //! nodes refer to each other by 32 bit indices. A node is 40 bytes, repeated
 //! strings (tag names, class lists) are stored once per document.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -58,6 +58,10 @@ pub struct Document {
     attrs: Vec<Attr>,
     pub quirks: bool,
     free: u32,
+    /// Shadow trees by their host, and the other way round. Their top is a
+    /// fragment without a parent, so nobody gets in by accident.
+    shadows: BTreeMap<NodeId, NodeId>,
+    hosts: BTreeMap<NodeId, NodeId>,
 }
 
 impl Document {
@@ -147,6 +151,57 @@ impl Document {
     /// The topmost node above this one: the document, unless it is detached.
     pub fn top(&self, id: NodeId) -> NodeId {
         std::iter::successors(Some(id), |n| self.parent(*n)).last().unwrap_or(id)
+    }
+
+    pub fn has_shadows(&self) -> bool {
+        !self.shadows.is_empty()
+    }
+
+    /// Hosts with the top of their shadow tree.
+    pub fn shadows(&self) -> impl Iterator<Item = (NodeId, NodeId)> + '_ {
+        self.shadows.iter().map(|(h, r)| (*h, *r))
+    }
+
+    pub fn shadow_root(&self, host: NodeId) -> Option<NodeId> {
+        self.shadows.get(&host).copied()
+    }
+
+    /// The element that a shadow tree belongs to, by the top of the tree.
+    pub fn host(&self, root: NodeId) -> Option<NodeId> {
+        self.hosts.get(&root).copied()
+    }
+
+    /// The parent, or the host above a shadow tree.
+    pub fn up(&self, id: NodeId) -> Option<NodeId> {
+        self.parent(id).or_else(|| self.host(id))
+    }
+
+    /// This node and all above it, through the hosts of shadow trees.
+    pub fn upwards(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        std::iter::successors(Some(id), |n| self.up(*n))
+    }
+
+    pub fn is_connected(&self, id: NodeId) -> bool {
+        self.upwards(id).any(|n| n == Self::ROOT)
+    }
+
+    /// All nodes inside, with those in shadow trees.
+    pub fn deep(&self, id: NodeId) -> Vec<NodeId> {
+        if !self.has_shadows() {
+            return self.descendants(id).collect();
+        }
+        let mut out = Vec::new();
+        let mut open = vec![id];
+        while let Some(n) = open.pop() {
+            if n != id {
+                out.push(n);
+            }
+            let at = open.len();
+            open.extend(self.shadow_root(n));
+            open.extend(self.children(n));
+            open[at..].reverse();
+        }
+        out
     }
 
     pub fn by_id(&self, id: &str) -> Option<NodeId> {
@@ -242,6 +297,8 @@ impl DomBuilder {
                 attrs: Vec::new(),
                 quirks: false,
                 free: NONE,
+                shadows: BTreeMap::new(),
+                hosts: BTreeMap::new(),
             }),
             interned: HashMap::new(),
             waste: 0,
@@ -370,6 +427,34 @@ impl DomBuilder {
         self.push(Kind::Fragment)
     }
 
+    /// Gives an element a shadow tree. Returns its top.
+    pub fn attach_shadow(&mut self, host: NodeId) -> NodeId {
+        let root = self.create_fragment();
+        let doc = self.edit();
+        doc.shadows.insert(host, root);
+        doc.hosts.insert(root, host);
+        root
+    }
+
+    /// Turns `<template shadowrootmode>` into shadow trees.
+    pub fn declared_shadows(&mut self, inside: NodeId) {
+        let doc = &self.doc;
+        let declares = |n: &NodeId| {
+            doc.tag(*n) == Some("template") && matches!(doc.attr(*n, "shadowrootmode"), Some("open" | "closed"))
+        };
+        // From the inside out, as moving the outer ones takes the others along.
+        let mut all: Vec<NodeId> = doc.descendants(inside).filter(declares).collect();
+        all.reverse();
+        for t in all {
+            let Some(host) = self.doc.parent_element(t).filter(|h| self.doc.shadow_root(*h).is_none()) else { continue };
+            let root = self.attach_shadow(host);
+            while let Some(c) = self.doc.first_child(t) {
+                self.insert(root, c, None);
+            }
+            self.free(t);
+        }
+    }
+
     /// Replaces the text of a text node or comment.
     pub fn set_text(&mut self, id: NodeId, text: &str) {
         let (Kind::Text(old) | Kind::Comment(old)) = self.doc.node(id).kind else { return };
@@ -427,6 +512,12 @@ impl DomBuilder {
                 self.waste += s.len as usize;
             }
             let doc = self.edit();
+            if let Some(root) = doc.shadows.remove(&n) {
+                doc.hosts.remove(&root);
+            }
+            if let Some(host) = doc.hosts.remove(&n) {
+                doc.shadows.remove(&host);
+            }
             let next = std::mem::replace(&mut doc.free, n.0);
             doc.nodes[n.0 as usize] =
                 Node { parent: NONE, prev: NONE, next, first: NONE, last: NONE, kind: Kind::Free };
@@ -449,6 +540,8 @@ impl DomBuilder {
             attrs: Vec::with_capacity(old.attrs.len()),
             quirks: old.quirks,
             free: old.free,
+            shadows: old.shadows.clone(),
+            hosts: old.hosts.clone(),
         };
         self.doc = Arc::new(doc);
         for (i, n) in old.nodes.iter().enumerate() {
@@ -551,7 +644,8 @@ impl DomBuilder {
         self.insert(parent, id, before);
     }
 
-    pub fn finish(self) -> Document {
+    pub fn finish(mut self) -> Document {
+        self.declared_shadows(Document::ROOT);
         let mut doc = Arc::unwrap_or_clone(self.doc);
         doc.strings.shrink_to_fit();
         doc.nodes.shrink_to_fit();

@@ -1,6 +1,6 @@
 {
-  "most": 5,
-  "dolog": "Az 5. lépés kész, a következő: webalkalmazások",
+  "most": 6,
+  "dolog": "Shadow DOM, közben a YouTube első megnyitása",
   "lepesek": [
     {
       "nev": "Alap",
@@ -30,7 +30,7 @@
     {
       "nev": "Webalkalmazások",
       "suly": 20,
-      "kesz": 0
+      "kesz": 8
     },
     {
       "nev": "Videó és hang",

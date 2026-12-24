@@ -2,7 +2,7 @@
 
 use super::nodes::{self, arg_text, node_of, text_value, wrap, wrap_or_null};
 use super::{DialogKind, Msg, Output, Timer, World, move_focus, style, world};
-use crate::css::sheet::{MediaQuery, supports_text};
+use crate::css::sheet::{MediaQuery, Stylesheet, supports_text};
 use crate::css::syntax::scan_until;
 use crate::dom::{Document, NodeId};
 use crate::layout::image_source;
@@ -523,17 +523,47 @@ fn sheet_text(vm: &mut Vm, c: Call) -> Res {
     let (id, text) = (element(vm, c)?, arg_text(vm, c, 1)?);
     let w = world(vm);
     w.rules.insert(id, text);
-    w.sheets_changed = true;
+    w.sheets_moved(id);
     NOTHING
 }
 
+/// A tree uses these sheets, given by their numbers.
 fn adopt(vm: &mut Vm, c: Call) -> Res {
-    let v = vm.arg(c, 0);
-    let all: Vec<String> = vm.array_items(&v).iter().map(|v| vm.display(v)).collect();
+    let root = element(vm, c)?;
+    let v = vm.arg(c, 1);
+    let number = |v: &Value| if let Value::Num(n) = v { Some(*n as u32) } else { None };
+    let all: Vec<u32> = vm.array_items(&v).iter().filter_map(number).collect();
     let w = world(vm);
-    w.adopted = all.join("\n");
-    w.changed = true;
-    w.dirty.all = true;
+    if w.adopted.get(&root).map_or(&[][..], |l| l) == all {
+        return NOTHING;
+    }
+    if all.is_empty() { w.adopted.remove(&root) } else { w.adopted.insert(root, all) };
+    made_changed(w, root);
+    NOTHING
+}
+
+fn made_changed(w: &mut World, root: NodeId) {
+    w.traits_changed = true;
+    match w.doc().host(root) {
+        Some(host) => {
+            w.dirty.trees.insert(host);
+            w.touch(host);
+        }
+        None => {
+            w.dirty.all = true;
+            w.changed = true;
+        }
+    }
+}
+
+/// The text of a sheet that a script made.
+fn make_sheet(vm: &mut Vm, c: Call) -> Res {
+    let (n, text) = (number(vm, c, 0)? as u32, arg_text(vm, c, 1)?);
+    let w = world(vm);
+    let base = w.base();
+    w.made.insert(n, Arc::new(Stylesheet::parse(&text, Some(&base))));
+    let users: Vec<NodeId> = w.adopted.iter().filter(|(_, l)| l.contains(&n)).map(|(r, _)| *r).collect();
+    users.into_iter().for_each(|r| made_changed(w, r));
     NOTHING
 }
 
@@ -743,7 +773,7 @@ fn element_at(vm: &mut Vm, c: Call) -> Res {
     let v = w.view();
     let doc = w.doc();
     let hit = v.layout.hit(x, y, w.scroll, &w.scrolls).node;
-    let found = std::iter::successors(hit, |n| doc.parent(*n)).find(|n| doc.is_element(*n));
+    let found = hit.and_then(|n| doc.upwards(n).find(|n| doc.is_element(*n)));
     let found = found.or_else(|| doc.find("html"));
     Ok(wrap_or_null(vm, found))
 }
@@ -1472,7 +1502,18 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("style", 1, style_of),
         ("computed", 2, computed),
         ("sheetText", 2, sheet_text),
-        ("adopt", 1, adopt),
+        ("adopt", 2, adopt),
+        ("makeSheet", 2, make_sheet),
+        ("attachShadow", 1, nodes::attach_shadow),
+        ("shadowRoot", 1, nodes::shadow_root),
+        ("host", 1, nodes::host_of),
+        ("hasShadows", 0, nodes::has_shadows),
+        ("slotOf", 1, nodes::slot_of),
+        ("assigned", 1, nodes::assigned),
+        ("changedSlots", 0, nodes::changed_slots),
+        ("deepTags", 2, nodes::deep_tags),
+        ("upgradeAll", 1, nodes::upgrade_all),
+        ("declareShadows", 1, nodes::declare_shadows),
         ("splitRules", 1, split_rules),
         ("media", 1, media),
         ("supports", 1, supports),
@@ -1527,7 +1568,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("digest", 2, digest),
         ("newStorage", 2, new_storage),
         ("storage", 4, storage),
-        ("install", 5, nodes::install),
+        ("install", 6, nodes::install),
     ];
     vm.methods(o, all);
     let w = world(vm);

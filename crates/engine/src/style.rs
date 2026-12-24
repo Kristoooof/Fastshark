@@ -5,11 +5,12 @@ use crate::css::color::Color;
 use crate::css::effects::{Clip, Filter, Matrix, Shadow, Transform};
 use crate::css::grid::Line;
 use crate::css::property::*;
-use crate::css::selector::Pseudo;
+use crate::css::selector::{Pseudo, Reach, Selector, has_class};
 use crate::css::sheet::{Stylesheet, Viewport, parse_declarations};
 use crate::css::syntax::scan_until;
 use crate::css::values::{Lp, UnitContext};
 use crate::dom::{Document, NodeId};
+use crate::flat::Flat;
 use crate::state::State;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -436,6 +437,8 @@ pub struct StyleTree {
     generated: HashMap<(NodeId, Pseudo), Arc<str>>,
     /// Number of distinct style objects.
     pub unique: usize,
+    /// The tree as shown, which the layout follows.
+    pub flat: Flat,
 }
 
 impl StyleTree {
@@ -471,11 +474,25 @@ fn user_agent_sheet() -> &'static Stylesheet {
 /// One matched rule. Field order is cascade order.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Match {
+    /// Rules from inside of the shadow tree of an element come first, then
+    /// those around it, then those that reach in from further out.
+    context: u8,
     layer: u16,
     specificity: u32,
+    /// Place among the sheets of its tree.
+    order: u32,
     sheet: u32,
     rule: u32,
 }
+
+/// Stylesheets of the document and of each shadow tree in it.
+#[derive(Clone, Debug, Default)]
+pub struct Scopes {
+    pub document: Vec<Arc<Stylesheet>>,
+    /// By the top of the tree.
+    pub shadows: HashMap<NodeId, Vec<Arc<Stylesheet>>>,
+}
+
 
 struct Matches {
     ua: Vec<Match>,
@@ -484,7 +501,11 @@ struct Matches {
 
 struct Cascade<'a> {
     doc: &'a Document,
-    sheets: &'a [Arc<Stylesheet>],
+    /// Every sheet once, however many trees use it.
+    sheets: Vec<&'a Arc<Stylesheet>>,
+    /// Numbers of the sheets by tree.
+    own: HashMap<NodeId, Vec<u32>>,
+    flat: &'a Flat,
     viewport: Viewport,
     state: &'a State,
     rem: f32,
@@ -513,14 +534,15 @@ impl Dirty {
 }
 
 pub fn compute(doc: &Document, sheets: &[Arc<Stylesheet>], viewport: Viewport, state: &State) -> StyleTree {
-    compute_again(doc, sheets, viewport, state, None).0
+    let scopes = Scopes { document: sheets.to_vec(), ..Default::default() };
+    compute_again(doc, &scopes, viewport, state, None).0
 }
 
 /// Like `compute`, but takes over what a change cannot have affected. Also
 /// returns the elements that look different.
 pub fn compute_again(
     doc: &Document,
-    sheets: &[Arc<Stylesheet>],
+    scopes: &Scopes,
     viewport: Viewport,
     state: &State,
     before: Option<(&StyleTree, &Dirty)>,
@@ -529,11 +551,27 @@ pub fn compute_again(
     let mut changed = Vec::new();
     // Elements inside of a dirty tree.
     let mut forced: HashSet<NodeId> = HashSet::new();
-    let registered = || sheets.iter().flat_map(|s| &s.registered);
+    let flat = Flat::new(doc);
+    let mut sheets: Vec<&Arc<Stylesheet>> = Vec::new();
+    let mut numbers: HashMap<*const Stylesheet, u32> = HashMap::new();
+    let mut own: HashMap<NodeId, Vec<u32>> = HashMap::new();
+    let trees = scopes.shadows.iter().map(|(root, l)| (*root, l));
+    for (root, list) in std::iter::once((Document::ROOT, &scopes.document)).chain(trees) {
+        let mut number = |s| {
+            *numbers.entry(Arc::as_ptr(s)).or_insert_with(|| {
+                sheets.push(s);
+                sheets.len() as u32 - 1
+            })
+        };
+        own.insert(root, list.iter().map(&mut number).collect());
+    }
+    let registered = || scopes.document.iter().flat_map(|s| &s.registered);
     let private = registered().filter(|r| !r.inherits).map(|r| &*r.name).collect();
     let mut c = Cascade {
         doc,
         sheets,
+        own,
+        flat: &flat,
         viewport,
         state,
         rem: 16.0,
@@ -553,11 +591,12 @@ pub fn compute_again(
     c.defaults = defaults;
     let mut tree = StyleTree { styles: vec![None; doc.len()], ..Default::default() };
     let mut counters = Counters::default();
-    for id in doc.descendants(Document::ROOT) {
+    for id in flat.walk(doc) {
         if !doc.is_element(id) {
             continue;
         }
-        let parent = match doc.parent(id) {
+        let above = flat.parent(doc, id);
+        let parent = match above {
             Some(Document::ROOT) | None => root_parent.clone(),
             Some(p) => match tree.get(p) {
                 Some(s) if s.display != Display::None => s.clone(),
@@ -575,7 +614,7 @@ pub fn compute_again(
         let is_root = doc.parent(id) == Some(Document::ROOT);
         let old = before.and_then(|(t, _)| t.get(id));
         let known = before.is_some_and(|(t, d)| {
-            let up = doc.parent(id).unwrap_or(Document::ROOT);
+            let up = above.unwrap_or(Document::ROOT);
             let is_forced = d.trees.contains(&id) || !forced.is_empty() && forced.contains(&up);
             if is_forced {
                 forced.insert(id);
@@ -593,14 +632,14 @@ pub fn compute_again(
             c.rem = style.font_size;
         }
         if style.display != Display::None {
-            counters.visit(doc, id, doc.parent(id).unwrap_or(Document::ROOT), &style);
+            counters.visit(doc, &flat, id, above.unwrap_or(Document::ROOT), &style);
             for p in [Pseudo::Before, Pseudo::After] {
                 let s = match before.filter(|_| is_same) {
                     Some((t, _)) => t.pseudo(id, p).cloned(),
                     None => c.pseudo(id, p, &style),
                 };
                 if let Some(s) = s {
-                    counters.visit(doc, id, id, &s);
+                    counters.visit(doc, &flat, id, id, &s);
                     let text = counters.text(doc, id, &s);
                     if before.is_some_and(|(t, _)| is_same && t.generated(id, p) != text) {
                         changed.push(id);
@@ -613,6 +652,7 @@ pub fn compute_again(
         tree.styles[id.0 as usize] = Some(style);
     }
     tree.unique = c.unique + before.map_or(0, |(t, _)| t.unique);
+    tree.flat = flat;
     (tree, changed)
 }
 
@@ -628,9 +668,9 @@ struct Counter {
 }
 
 impl Counters {
-    fn visit(&mut self, doc: &Document, id: NodeId, scope: NodeId, s: &ComputedStyle) {
+    fn visit(&mut self, doc: &Document, flat: &Flat, id: NodeId, scope: NodeId, s: &ComputedStyle) {
         while let Some(c) = self.0.last() {
-            let inside = std::iter::successors(Some(id), |n| doc.parent(*n)).any(|n| n == c.scope);
+            let inside = std::iter::successors(Some(id), |n| flat.parent(doc, *n)).any(|n| n == c.scope);
             if inside {
                 break;
             }
@@ -668,19 +708,25 @@ impl<'a> Cascade<'a> {
     fn collect(&self, id: NodeId, pseudo: Option<Pseudo>) -> Matches {
         let tag = self.doc.tag(id).unwrap_or_default();
         let (eid, class) = (self.doc.attr(id, "id"), self.doc.attr(id, "class"));
-        let run = |sheet: &Stylesheet, index: u32, out: &mut Vec<Match>| {
+        let doc = self.doc;
+        let run = |sheet: &Stylesheet, order: usize, index: u32, out: &mut Vec<Match>| {
             sheet.candidates(tag, eid, class, |r, s| {
                 let rule = &sheet.rules[r as usize];
                 let sel = &rule.selectors[s as usize];
-                if sel.pseudo == pseudo && sheet.applies(rule, self.viewport) && sel.matches(self.doc, id, self.state) {
-                    out.push(Match { layer: rule.layer, specificity: sel.specificity, sheet: index, rule: r });
+                if sel.pseudo == pseudo && sheet.applies(rule, self.viewport) && sel.matches(doc, id, self.state) {
+                    let (layer, specificity, order) = (rule.layer, sel.specificity, order as u32);
+                    out.push(Match { context: 1, layer, specificity, order, sheet: index, rule: r });
                 }
             });
         };
         let mut m = Matches { ua: Vec::new(), author: Vec::new() };
-        run(user_agent_sheet(), 0, &mut m.ua);
-        for (i, s) in self.sheets.iter().enumerate() {
-            run(s, i as u32, &mut m.author);
+        run(user_agent_sheet(), 0, 0, &mut m.ua);
+        let tree = if doc.has_shadows() { doc.top(id) } else { Document::ROOT };
+        for (i, s) in self.own.get(&tree).into_iter().flatten().enumerate() {
+            run(self.sheets[*s as usize], i, *s, &mut m.author);
+        }
+        if doc.has_shadows() {
+            self.collect_crossing(id, tree, pseudo, &mut m.author);
         }
         for list in [&mut m.ua, &mut m.author] {
             list.sort_unstable();
@@ -697,6 +743,39 @@ impl<'a> Cascade<'a> {
         m
     }
 
+    /// Rules of other trees that reach this element.
+    fn collect_crossing(&self, id: NodeId, tree: NodeId, pseudo: Option<Pseudo>, out: &mut Vec<Match>) {
+        let (doc, state) = (self.doc, self.state);
+        let mut run = |root: NodeId, context: u8, matches: &dyn Fn(&Selector) -> bool| {
+            for (order, index) in self.own.get(&root).into_iter().flatten().enumerate() {
+                let sheet = self.sheets[*index as usize];
+                for (r, s) in &sheet.crossing {
+                    let rule = &sheet.rules[*r as usize];
+                    let sel = &rule.selectors[*s as usize];
+                    if sel.pseudo == pseudo && sheet.applies(rule, self.viewport) && matches(sel) {
+                        let (layer, specificity, order) = (rule.layer, sel.specificity, order as u32);
+                        out.push(Match { context, layer, specificity, order, sheet: *index, rule: *r });
+                    }
+                }
+            }
+        };
+        if let Some(root) = doc.shadow_root(id) {
+            run(root, 0, &|s| matches!(s.reach, Reach::Host) && s.matches_host(doc, id, state));
+        }
+        for slot in std::iter::successors(self.flat.slot_of(id), |s| self.flat.slot_of(*s)).take(64) {
+            run(doc.top(slot), 0, &|s| match &s.reach {
+                Reach::Slotted(l) => l.iter().any(|s| s.matches(doc, id, state)) && s.matches(doc, slot, state),
+                _ => false,
+            });
+        }
+        if let (Some(names), Some(host)) = (doc.attr(id, "part"), doc.host(tree)) {
+            run(doc.top(host), 2, &|s| match &s.reach {
+                Reach::Part(l) => l.iter().all(|n| has_class(names, n)) && s.matches(doc, host, state),
+                _ => false,
+            });
+        }
+    }
+
     fn element(&mut self, id: NodeId, parent: &Arc<ComputedStyle>, is_root: bool) -> Arc<ComputedStyle> {
         let m = self.collect(id, None);
         let hints = presentational_hints(self.doc, id);
@@ -706,7 +785,7 @@ impl<'a> Cascade<'a> {
         let key = sharable.then(|| {
             let mut all = m.ua.clone();
             // Keep both lists apart so that rule numbers cannot be confused.
-            all.push(Match { layer: 0, specificity: u32::MAX, sheet: u32::MAX, rule: 0 });
+            all.push(Match { context: 0, layer: 0, specificity: u32::MAX, order: 0, sheet: u32::MAX, rule: 0 });
             all.extend(&m.author);
             (Arc::as_ptr(parent) as usize, all)
         });
@@ -770,13 +849,13 @@ impl<'a> Cascade<'a> {
         let mut props: Vec<&Property> = order;
         props.extend(hints);
         let mut author = Vec::new();
-        m.author.iter().for_each(|m| normal(&self.sheets[m.sheet as usize], m, &mut author));
+        m.author.iter().for_each(|m| normal(self.sheets[m.sheet as usize], m, &mut author));
         props.extend(author);
         props.extend(inline.iter().filter(|d| !d.important).map(|d| &d.property));
         // Important declarations win in the reverse order of layers.
         let mut important: Vec<&Match> =
             m.author.iter().filter(|m| self.sheets[m.sheet as usize].rules[m.rule as usize].has_important).collect();
-        important.sort_by_key(|m| (Reverse(m.layer), m.specificity, m.sheet, m.rule));
+        important.sort_by_key(|m| (Reverse(m.context), Reverse(m.layer), m.specificity, m.order, m.rule));
         for m in important {
             let r = &self.sheets[m.sheet as usize].rules[m.rule as usize];
             props.extend(r.declarations.iter().filter(|d| d.important).map(|d| &d.property));

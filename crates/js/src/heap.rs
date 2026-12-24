@@ -79,12 +79,17 @@ impl Table {
 
     fn push(&mut self, key: Key, flags: Flags) {
         self.keys.push((key, flags));
-        if self.keys.len() > LINEAR {
-            if self.index.is_empty() {
-                self.index = self.keys.iter().enumerate().map(|(i, k)| (k.0, i as u32)).collect();
-            } else {
-                self.index.insert(key, self.keys.len() as u32 - 1);
-            }
+        if !self.index.is_empty() {
+            // Also when the garbage collector has shortened the list.
+            self.index.insert(key, self.keys.len() as u32 - 1);
+        } else if self.keys.len() > LINEAR {
+            self.index = self.keys.iter().enumerate().map(|(i, k)| (k.0, i as u32)).collect();
+        }
+    }
+
+    fn shorten(&mut self, len: usize) {
+        for (k, _) in self.keys.split_off(len.min(self.keys.len())) {
+            self.index.remove(&k);
         }
     }
 }
@@ -805,10 +810,8 @@ impl Heap {
             s.marked = false;
             // Names only dead shapes used may be gone.
             let (mut t, len) = (s.table.borrow_mut(), s.len as usize);
-            if Rc::strong_count(&s.table) == 1 && t.keys.len() > len {
-                for (k, _) in t.keys.split_off(len) {
-                    t.index.remove(&k);
-                }
+            if Rc::strong_count(&s.table) == 1 {
+                t.shorten(len);
             }
         }
         self.atoms.sweep();
@@ -818,5 +821,20 @@ impl Heap {
         self.limit = live.max(MIN_LIMIT);
         self.live = live;
         self.texts = long_texts() * 2 + TEXT_ROOM;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_after_a_long_list_became_short() {
+        let mut t = Table::default();
+        let key = |i: u32| Key::index(i).expect("small");
+        (0..12).for_each(|i| t.push(key(i), Flags::ALL));
+        t.shorten(5);
+        t.push(key(77), Flags::ALL);
+        assert_eq!((t.find(key(77), 6), t.find(key(4), 6), t.find(key(9), 6)), (Some(5), Some(4), None));
     }
 }
