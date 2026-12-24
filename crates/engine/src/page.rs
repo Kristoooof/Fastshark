@@ -12,6 +12,7 @@ use crate::media::sound::Mixer;
 use crate::motion::Animator;
 use crate::net::{Error, Kind, Net, Post, Request, Response};
 use crate::script;
+use crate::script::{Preloaded, preload};
 use crate::select::Text;
 use crate::state::State;
 use crate::store::{Fetched, Site, Store};
@@ -22,7 +23,7 @@ use encoding_rs::Encoding;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -42,9 +43,22 @@ pub struct Engine {
     pub depot: Arc<crate::depot::Depot>,
     /// All sound of this process.
     pub mixer: Arc<Mixer>,
+    /// For threads that go on by themselves, see `shared`.
+    me: OnceLock<Weak<Engine>>,
 }
 
 impl Engine {
+    /// Lets pages load their scripts ahead of time.
+    pub fn shared(self) -> Arc<Engine> {
+        let e = Arc::new(self);
+        let _ = e.me.set(Arc::downgrade(&e));
+        e
+    }
+
+    pub fn me(&self) -> Option<Arc<Engine>> {
+        self.me.get()?.upgrade()
+    }
+
     /// `image_budget` limits the decoded pixels kept in memory, in bytes.
     pub fn new(image_budget: usize) -> Engine {
         Engine::with_fonts(image_budget, FontContext::new())
@@ -59,6 +73,7 @@ impl Engine {
             storage: Arc::default(),
             depot: Arc::default(),
             mixer: Mixer::new(None),
+            me: OnceLock::new(),
         }
     }
 }
@@ -86,6 +101,7 @@ pub struct Page {
     loaded: Arc<Mutex<Loaded>>,
     /// Layouts in use by some tab, one per viewport size.
     layouts: Mutex<Vec<(u64, Weak<Layout>)>>,
+    pub preloaded: Preloaded,
     /// Keeps the shared store of this site alive.
     pub site: Arc<Site>,
 }
@@ -408,6 +424,7 @@ fn build(engine: &Engine, url: Url, source: &str, encoding: &'static Encoding, s
         .find(|n| doc.tag(*n) == Some("base"))
         .and_then(|n| url.join(doc.attr(n, "href")?).ok())
         .unwrap_or_else(|| url.clone());
+    let preloaded = preload(engine, &site, &url, &base, &doc);
     let all = doc.deep(Document::ROOT).into_iter();
     let sources: Vec<(NodeId, SheetSource)> =
         all.filter_map(|n| Some((n, sheet_source(&doc, n, &base, &url, None)?))).collect();
@@ -427,6 +444,7 @@ fn build(engine: &Engine, url: Url, source: &str, encoding: &'static Encoding, s
         parts,
         loaded: Arc::default(),
         layouts: Mutex::default(),
+        preloaded,
         site,
     }
 }
@@ -576,6 +594,7 @@ impl Page {
         base: Url,
     ) -> Page {
         Page {
+            preloaded: self.preloaded.clone(),
             url,
             title: doc.title().unwrap_or_default(),
             doc,

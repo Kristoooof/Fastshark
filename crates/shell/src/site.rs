@@ -415,7 +415,7 @@ impl Site {
             });
         }
         Site {
-            engine: Arc::new(engine),
+            engine: engine.shared(),
             client,
             events,
             tabs: HashMap::new(),

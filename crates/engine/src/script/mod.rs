@@ -7,6 +7,7 @@ mod canvas;
 mod database;
 mod host;
 mod load;
+pub use load::{Preloaded, preload};
 mod media;
 mod motion;
 mod nodes;

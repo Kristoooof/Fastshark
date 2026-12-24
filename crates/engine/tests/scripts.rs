@@ -15,7 +15,7 @@ fn folder() -> PathBuf {
 
 /// What a page writes to the console until it says `finished`.
 fn console(html: &str) -> Vec<String> {
-    let engine = Arc::new(Engine::new(1 << 20));
+    let engine = Engine::new(1 << 20).shared();
     let url = Url::from_file_path(folder().join("page.html")).expect("path");
     let page = page::from_html(&engine, &url, html);
     let (tx, rx) = channel();
@@ -170,7 +170,7 @@ fn partial_layout() {
 /// Only what changed is drawn again. That must look the same as all of it.
 #[test]
 fn partial_painting() {
-    let engine = Arc::new(Engine::new(1 << 20));
+    let engine = Engine::new(1 << 20).shared();
     let url = Url::from_file_path(folder().join("page.html")).expect("path");
     let play = "let i = 0; const go = () => { step(i); if (++i < 400) requestAnimationFrame(go); else end(); }; go();";
     let html = CHANGES.replace("PLAY", play).replace("const seed = 7", "const seed = 9");

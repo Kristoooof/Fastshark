@@ -243,7 +243,7 @@ fn scripts_and_requests() {
             _ => "404 Not Found\n\n".into(),
         }
     });
-    let e = Arc::new(Engine::new(0));
+    let e = Engine::new(0).shared();
     let (out, _open) = console(&e, open(&e, url.clone()));
     let want = [
         "one",

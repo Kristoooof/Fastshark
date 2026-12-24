@@ -2,6 +2,7 @@
 
 use super::nodes::{self, text_value, wrap};
 use super::{Msg, Output, World, fire, hook, listens, report, world};
+use crate::STACK_SIZE;
 use crate::dom::{Document, NodeId};
 use crate::net::{Credentials, Fetch, Kind, Request};
 use crate::page::{Engine, decode, resolve};
@@ -13,7 +14,7 @@ use fastshark_js::{compiler, parser};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -192,6 +193,45 @@ pub fn external(engine: &Engine, site: &Site, page: &Url, url: &Url, module: boo
         }
         Ok(store::Fetched { body: r.body, fresh_for: r.fresh_for, meta: r.content_type })
     })
+}
+
+/// Scripts that were loaded before the page asked for them, so that they stay in
+/// the store until then.
+pub type Preloaded = Arc<Mutex<Vec<Arc<Code>>>>;
+
+/// Starts loading the scripts that came with the page, while its styles are
+/// still being read.
+pub fn preload(engine: &Engine, site: &Arc<Site>, page: &Url, base: &Url, doc: &Document) -> Preloaded {
+    let out = Preloaded::default();
+    let Some(engine) = engine.me() else { return out };
+    let address = |n: NodeId| {
+        let href = match doc.tag(n)? {
+            "script" if type_of(doc, n) == Some(Type::Classic) && doc.closest(n, "template").is_none() => {
+                doc.attr(n, "src")
+            }
+            "link" if doc.attr(n, "rel") == Some("preload") && doc.attr(n, "as") == Some("script") => {
+                doc.attr(n, "href")
+            }
+            _ => None,
+        };
+        resolve(base, page, href.filter(|h| !h.trim().is_empty())?)
+    };
+    let mut all: Vec<Url> = Vec::new();
+    for u in doc.descendants(Document::ROOT).filter_map(address) {
+        if all.len() < 12 && !all.contains(&u) {
+            all.push(u);
+        }
+    }
+    for u in all {
+        let (engine, site, page, out) = (engine.clone(), site.clone(), page.clone(), out.clone());
+        let work = move || {
+            if let (Ok(code), Ok(mut l)) = (external(&engine, &site, &page, &u, false), out.lock()) {
+                l.push(code);
+            }
+        };
+        let _ = std::thread::Builder::new().name("preload".into()).stack_size(STACK_SIZE).spawn(work);
+    }
+    out
 }
 
 fn inline(w: &World, text: &str, module: bool) -> Loaded {
@@ -477,6 +517,11 @@ pub fn proceed(vm: &mut Vm) {
 
 fn advance(vm: &mut Vm, to: Ready) {
     world(vm).ready = to;
+    if to == Ready::Complete
+        && let Ok(mut l) = world(vm).page.preloaded.lock()
+    {
+        l.clear();
+    }
     if to == Ready::Interactive {
         let doc = world(vm).doc();
         let is_film = |n: &NodeId| matches!(doc.tag(*n), Some("video" | "audio"));
