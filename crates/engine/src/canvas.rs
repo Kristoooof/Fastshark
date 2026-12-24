@@ -898,11 +898,16 @@ fn fill_layer(layer: &mut Bitmap, path: &Path, rule: FillRule, ink: &Ink, l: &Lo
             let along = |goes_on: bool, size: f64| if goes_on { (-far, 2.0 * far) } else { (0.0, size) };
             let ((x, w), (y, h)) = (along(k.repeat.0, pw), along(k.repeat.1, ph));
             let strip = [x, y, w, h];
-            if let Some(p) = rect_path(&strip) {
-                m.fill_path(&p, &paint, FillRule::Winding, t.pre_concat(k.place), Some(&mask));
+            // Paths are moved here: the rasterizer would move the ink as well.
+            if let Some(p) = rect_path(&strip).and_then(|p| p.transform(t.pre_concat(k.place))) {
+                m.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), Some(&mask));
             }
         }
-        _ => m.fill_path(path, &paint, rule, shift, None),
+        _ => {
+            if let Some(p) = path.clone().transform(shift) {
+                m.fill_path(&p, &paint, rule, Transform::identity(), None);
+            }
+        }
     }
 }
 

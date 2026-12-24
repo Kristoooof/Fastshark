@@ -4,6 +4,7 @@ transforms = [0,3,-2,5,6,[0,0,0,255],[0,0,0,0],true,"matrix(2, 0, 0, 2, 3, 4)",4
 blending = [[255,0,255,255],[255,0,0,255],[0,255,0,255],[0,0,0,0]]
 pixels = [[255,0,0,255],[0,255,0,128],[0,0,0,0],[0,255,0,128],[255,0,0,255],24,"data:image/png;base64,",300]
 paths = [true,false,false,true,255,0]
+patterns = [["25500255","00255255","25500255","25500255","0000","00255255"],["25500255","00255255","25500255","0000","0000","0000"],["25500255","00255255","0000","25500255","0000","0000"],["25500255","00255255","0000","0000","0000","0000"]]
 errors = ["IndexSizeError","IndexSizeError","IndexSizeError","SyntaxError","TypeError","IndexSizeError","TypeError","TypeError",[0,0,0,0],null]
 text = [true,true,true,true,0]
 offscreen = ["image/png",8,6,[18,52,86,255],true]
