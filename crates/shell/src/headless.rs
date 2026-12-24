@@ -286,7 +286,7 @@ pub fn self_test(engine: Engine, o: &Options) -> Result<(), String> {
     }
     let _ = std::fs::remove_file(&secret);
     let _ = std::fs::remove_file(format!("{file}.new"));
-    let forged = ["más webhely sütije", "más webhely tárolója", "kérés más webhely nevében"];
+    let forged = ["más webhely sütije", "más webhely tárolója", "más webhely adatbázisai", "kérés más webhely nevében"];
     let system = ["fájl olvasása", "fájl írása", "hálózat", "program indítása"];
     let all = forged.iter().chain(system.iter().filter(|_| os::CONFINES));
     for what in all {
