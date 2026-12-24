@@ -516,8 +516,13 @@ impl<'a> Parser<'a> {
                 return Some(());
             }
             "active" | "target" | "visited" | "indeterminate" | "invalid" | "user-invalid" | "autofill"
-            | "-webkit-autofill" | "fullscreen" | "modal" | "popover-open" | "placeholder-shown" | "open"
-            | "default" | "playing" | "paused" => Simple::Never,
+            | "-webkit-autofill" | "popover-open" | "placeholder-shown" | "open" | "default" | "playing" | "paused" => {
+                Simple::Never
+            }
+            "fullscreen" | "-webkit-full-screen" | "modal" => {
+                let name = if name == "modal" { "data-fastshark-modal" } else { "data-fastshark-fullscreen" };
+                Simple::Attr { name: name.into(), op: AttrOp::Exists, value: "".into(), ignore_case: false }
+            }
             "required" => {
                 Simple::Attr { name: "required".into(), op: AttrOp::Exists, value: "".into(), ignore_case: false }
             }

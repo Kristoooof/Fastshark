@@ -142,6 +142,8 @@ pub struct Chrome {
     pub width: i32,
     pub height: i32,
     pub scale: f32,
+    /// Only the page is there.
+    pub full: bool,
 }
 
 impl Chrome {
@@ -150,7 +152,8 @@ impl Chrome {
     }
 
     pub fn page_area(&self) -> Rect {
-        Rect { x0: 0, y0: self.px(HEIGHT).min(self.height), x1: self.width, y1: self.height }
+        let top = if self.full { 0 } else { self.px(HEIGHT) };
+        Rect { x0: 0, y0: top.min(self.height), x1: self.width, y1: self.height }
     }
 
     fn tab(&self, i: usize, count: usize) -> Rect {
@@ -249,7 +252,7 @@ impl Chrome {
 
     fn thumb(&self, scroll: (f32, f32, f32)) -> Option<Rect> {
         let (top, total, visible) = scroll;
-        if total <= visible + 1.0 {
+        if total <= visible + 1.0 || self.full {
             return None;
         }
         let a = self.page_area();
@@ -332,7 +335,8 @@ impl Chrome {
         (shaped.width * self.scale) as i32
     }
 
-    pub fn paint(&self, c: &mut Canvas, fonts: &FontContext, t: &Theme, s: &State) {
+    /// Tabs, buttons and the address.
+    fn paint_bars(&self, c: &mut Canvas, fonts: &FontContext, t: &Theme, s: &State) {
         let k = self.scale;
         c.fill(Rect::new(0, 0, self.width, self.px(STRIP)), t.strip);
         c.fill(Rect::new(0, self.px(STRIP), self.width, self.px(HEIGHT) - self.px(STRIP)), t.bar);
@@ -404,7 +408,13 @@ impl Chrome {
             }
         }
         self.address(c, fonts, t, s);
+    }
 
+    pub fn paint(&self, c: &mut Canvas, fonts: &FontContext, t: &Theme, s: &State) {
+        if !self.full {
+            self.paint_bars(c, fonts, t, s);
+        }
+        let k = self.scale;
         if let Some(m) = &s.trouble {
             self.paint_trouble(c, fonts, t, s.hover, m);
         } else if let Some(r) = self.thumb(s.scroll) {

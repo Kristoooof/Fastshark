@@ -72,6 +72,10 @@ input[type=image] { padding: 0; border: none; background: none }
 iframe { border: 2px inset #808080 }
 img, svg, video, canvas, iframe, object, embed { display: inline-block }
 video { object-fit: contain }
+:not(:root):fullscreen { position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important;
+  min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important;
+  width: 100% !important; height: 100% !important; transform: none !important; z-index: 2147483647 !important }
+video:fullscreen { background: black }
 details:not([open])::details-content { content-visibility: hidden }
 summary { display: list-item }
 input:focus, textarea:focus, select:focus { box-shadow: 0 0 0 2px #0075ff }

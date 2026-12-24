@@ -129,6 +129,7 @@ impl Browser {
                 ToBrowser::Event { tab: id, event, .. } if id == tab.id => match event {
                     TabEvent::Opened { scripted: s } => scripted = s,
                     TabEvent::Loaded => loaded = true,
+                    TabEvent::Fullscreen(on) => tab.site.tab(tab.id, TabInput::Fullscreen(on)),
                     TabEvent::Log { level, text } => println!("[{level}] {text}"),
                     TabEvent::Dialog { id, kind, text, value } => {
                         if o.console {

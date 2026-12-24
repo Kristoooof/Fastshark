@@ -56,6 +56,8 @@ pub struct Tab {
     pub opening: Option<(Arc<Site>, Arrived)>,
     /// The process ended, and the page with it.
     pub crashed: bool,
+    /// A film plays here.
+    pub awake: bool,
     /// Title, scroll position and so on, as the page says.
     pub look: Look,
     /// The page has scripts.
@@ -84,6 +86,7 @@ impl Tab {
             site: None,
             opening: None,
             crashed: false,
+            awake: false,
             look: Look::default(),
             scripted: false,
             document: 0,

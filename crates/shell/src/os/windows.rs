@@ -451,3 +451,13 @@ pub fn release_memory() {
     // of them. Systems that do not know it do nothing.
     unsafe { HeapSetInformation(null_mut(), HeapOptimizeResources, (&raw const what).cast(), size_of_val(&what)) };
 }
+
+/// Keeps the display on, or not any more.
+pub fn keep_awake(on: bool) {
+    use windows_sys::Win32::System::Power::{
+        ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+    };
+    let flags = if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS };
+    // SAFETY: only changes what this thread asks of the system.
+    unsafe { SetThreadExecutionState(flags) };
+}

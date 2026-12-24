@@ -520,7 +520,7 @@ class Element extends Node {
   scrollBy(x, y) { if (typeof x === 'object' && x) ({ left: x = 0, top: y = 0 } = x); this.scrollLeft += x; this.scrollTop += y; }
   setPointerCapture() {} releasePointerCapture() {} hasPointerCapture() { return false; }
   requestPointerLock() {}
-  requestFullscreen() { return Promise.reject(new TypeError('Fullscreen request denied')); }
+  requestFullscreen() { return enterFull(this); } webkitRequestFullscreen() { enterFull(this).catch(() => {}); } webkitRequestFullScreen() { this.webkitRequestFullscreen(); }
   attachShadow(o) {
     if (!o || o.mode !== 'open' && o.mode !== 'closed') throw new TypeError("Failed to execute 'attachShadow' on 'Element': The provided value is not a valid enum value of type ShadowRootMode.");
     if (!this.localName.includes('-') && !SHADOW_HOSTS.test(this.tagName)) throw new DOMException("Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow", 'NotSupportedError');
@@ -1257,7 +1257,8 @@ class Document extends Node {
   get all() { return $.all; } // otherwise old pages take us for Internet Explorer
   get styleSheets() { return sheetsIn(this); }
   get fonts() { return fonts; }
-  get fullscreenElement() { return null; } get fullscreenEnabled() { return false; } get pointerLockElement() { return null; } get pictureInPictureElement() { return null; }
+  get fullscreenElement() { return fullElement(); } get webkitFullscreenElement() { return fullElement(); } get webkitCurrentFullScreenElement() { return fullElement(); } get webkitIsFullScreen() { return !!fullElement(); }
+  get fullscreenEnabled() { return true; } get webkitFullscreenEnabled() { return true; } get fullscreen() { return !!fullElement(); } get pointerLockElement() { return null; } get pictureInPictureElement() { return null; }
   get designMode() { return 'off'; } set designMode(v) {} get dir() { return this.documentElement.dir; } set dir(v) { this.documentElement.dir = v; }
   get children() { return Array.prototype.filter.call(this.childNodes, n => n.nodeType === 1); }
   createEvent(kind) { const c = { event: Event, events: Event, htmlevents: Event, customevent: CustomEvent, mouseevent: MouseEvent, mouseevents: MouseEvent, uievent: UIEvent, uievents: UIEvent, keyboardevent: window.KeyboardEvent, focusevent: window.FocusEvent, messageevent: window.MessageEvent }[String(kind).toLowerCase()]; if (!c) throw new DOMException(`The provided event type ('${kind}') is invalid.`, 'NotSupportedError'); return new c(''); }
@@ -1277,7 +1278,7 @@ class Document extends Node {
   execCommand() { return false; } queryCommandSupported() { return false; } queryCommandEnabled() { return false; } queryCommandState() { return false; } queryCommandValue() { return ''; }
   write(...t) { $.write(t.join('')); } writeln(...t) { $.write(t.join('') + '\n'); }
   open() { return this; } close() {}
-  exitFullscreen() { return Promise.resolve(); } exitPointerLock() {} hasStorageAccess() { return Promise.resolve(true); }
+  exitFullscreen() { return leaveFull(); } webkitExitFullscreen() { leaveFull().catch(() => {}); } webkitCancelFullScreen() { this.webkitExitFullscreen(); } exitPointerLock() {} hasStorageAccess() { return Promise.resolve(true); }
   evaluate() { throw new DOMException('XPath is not supported.', 'NotSupportedError'); }
 }
 mix(Document, parentMethods);
@@ -2773,6 +2774,31 @@ $.dbEvent = (kind, id, a, b, c, transaction) => {
 [IDBFactory, IDBKeyRange, IDBRequest, IDBOpenDBRequest, IDBDatabase, IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, DOMStringList].forEach(c => { tagged(c); expose(c); });
 Object.defineProperty(window, 'indexedDB', { value: new IDBFactory(), configurable: true, enumerable: true });
 
+// ---- The whole screen ----
+
+const FULL = { e: null, asked: null, leaving: [] };
+const fullElement = () => { let e = FULL.e; if (!e) return null; for (let r; (r = e.getRootNode()) instanceof ShadowRoot;) e = r.host; return e; };
+const fullEvent = (e, type) => dispatch(e && e.isConnected ? e : doc, trust(new Event(type, { bubbles: true, composed: true })), true);
+const cover = e => { const old = FULL.e; if (old) old.removeAttribute('data-fastshark-fullscreen'); FULL.e = e; $.isFull(!!e); if (e) e.setAttribute('data-fastshark-fullscreen', ''); $.task(() => { for (const t of new Set([old, e])) if (t instanceof Media) bar(t); fullEvent(e || old, 'fullscreenchange'); }); };
+const enterFull = e => new Promise((ok, no) => {
+  const deny = m => { $.task(() => fullEvent(e, 'fullscreenerror')); no(new TypeError(m)); };
+  if (!e.isConnected) return deny('Element is not connected');
+  if (FULL.e === e) return ok();
+  if (FULL.e) { cover(e); return ok(); }
+  if (!$.acting()) return deny('Permissions check failed');
+  if (FULL.asked) FULL.asked[2]('Fullscreen request denied');
+  FULL.asked = [e, ok, deny]; $.goFull(true);
+});
+const leaveFull = () => FULL.e ? new Promise(ok => { FULL.leaving.push(ok); $.goFull(false); }) : Promise.reject(new TypeError('Document not active'));
+// The browser has the last word.
+$.fullscreen = on => {
+  const a = FULL.asked; FULL.asked = null;
+  if (on) { if (a && a[0].isConnected) { cover(a[0]); a[1](); } else if (!FULL.e) $.goFull(false); return; }
+  if (a) a[2]('Fullscreen request denied');
+  if (FULL.e) { const gone = !FULL.e.isConnected; cover(null); if (gone) $.goFull(false); }
+  for (const ok of FULL.leaving.splice(0)) ok();
+};
+
 // ---- Films and music ----
 
 const M = Symbol('media');
@@ -2799,15 +2825,44 @@ const say = (e, type) => dispatch(e, trust(new Event(type)), true);
 const soon = (e, m, ...types) => { const turn = m.turn; $.task(() => { for (const t of types) if (m.turn === turn) say(e, t); }); };
 const giveUp = (m, name, message) => { const all = m.waits; m.waits = []; for (const w of all) w[1](new DOMException(message, name)); };
 const grant = m => { const all = m.waits; m.waits = []; for (const w of all) w[0](); };
-const loud = (e, m) => { if (m.film) $.film(e, 'volume', m.muted ? 0 : m.volume); };
+const loud = (e, m) => { if (m.film) { $.film(e, 'volume', m.muted ? 0 : m.volume); bar(e); } };
 // Sound that nobody asked for is not wanted.
 const allowed = m => m.muted || !m.volume || $.active();
 
 const ticking = (e, m) => {
   clearInterval(m.tick); m.tick = 0;
   const on = !m.paused && m.film;
-  if (on) { PLAYING.add(e); m.tick = setInterval(() => { if (m.ready >= 3 && !m.seeking) say(e, 'timeupdate'); }, 250); }
+  if (on) { PLAYING.add(e); m.tick = setInterval(() => { if (m.ready >= 3 && !m.seeking) say(e, 'timeupdate'); if (m.bar) bar(e); }, 250); }
   else if (!m.seeking) PLAYING.delete(e);
+  bar(e);
+  // Films, but not the small ones that decorate a page.
+  const now = [...PLAYING].some(p => p instanceof HTMLVideoElement && !p[M].paused && !(p[M].muted && p.loop));
+  if (now !== awake) { awake = now; $.awake(now); }
+};
+let awake = false;
+// The controls that `controls` asks for. How they look is in paint.rs.
+const bar = e => {
+  const m = e[M]; if (!m || !m.film) return;
+  if (!e.hasAttribute('controls')) { if (m.bar) { m.bar = false; $.filmBar(e); } return; }
+  m.bar = true;
+  const s = $.filmState(e), b = $.filmBuffered(e), sound = !(e instanceof HTMLVideoElement);
+  $.filmBar(e, sound || m.paused || !!m.over, m.paused, m.hold ?? (m.ready > 0 ? s[0] : m.at), s[1] || 0, b.length ? b[b.length - 1] : 0, m.muted ? 0 : m.volume, FULL.e === e);
+};
+$.mediaMouse = (e, what, x, y, clicks, buttons) => {
+  const m = mediaOf(e), r = e.getBoundingClientRect(), sound = !(e instanceof HTMLVideoElement);
+  clearTimeout(m.hide); m.over = true; m.hide = setTimeout(() => { m.over = false; bar(e); }, 3000);
+  x -= r.left; y = r.bottom - y;
+  const left = r.width >= 260 ? 144 : 44, right = r.width - (sound ? 48 : 84), low = sound || y < 40;
+  const to = () => Math.min(1, Math.max(0, (x - left) / (right - left))) * (e.duration || 0);
+  if (what === 'down') m.hold = low && x > left - 8 && x < right + 8 && isFinite(e.duration) ? to() : null;
+  else if (m.hold != null) { if (what === 'click' || !buttons) { e.currentTime = m.hold; m.hold = null; } else m.hold = to(); }
+  else if (what === 'click') {
+    if (clicks === 2 && !low) { m.paused ? e.play().catch(() => {}) : e.pause(); FULL.e === e ? leaveFull() : enterFull(e).catch(() => {}); }
+    else if (!low || x < 40) m.paused ? e.play().catch(() => {}) : e.pause();
+    else if (!sound && x > r.width - 44) FULL.e === e ? leaveFull() : enterFull(e).catch(() => {});
+    else if (x > r.width - (sound ? 48 : 84)) e.muted = !e.muted;
+  }
+  bar(e);
 };
 const close = (e, m) => {
   if (m.film) $.endFilm(e);
@@ -2853,7 +2908,7 @@ const nextSource = (e, m) => {
 const beginMedia = (e, m) => {
   const source = SOURCES.get(m.src.split('#')[0]);
   if (source) { attach(e, m, source); return; }
-  if (e.preload === 'none' && m.paused && !e.autoplay) { m.network = 1; m.sleeps = true; soon(e, m, 'suspend'); return; }
+  if (e.preload === 'none' && m.paused && !e.autoplay) { m.network = 1; m.sleeps = true; if (e.hasAttribute('controls')) open(e, m); soon(e, m, 'suspend'); return; }
   m.sleeps = false; open(e, m);
   $.openFilm(e, m.src);
 };
@@ -2878,7 +2933,8 @@ const begins = (e, m) => {
 };
 // In line with everything else, so that `playing` never comes before `play`.
 $.filmEvent = (e, kind, a, b) => { const m = mediaOf(e), turn = m.turn; $.task(() => { if (m.turn === turn) filmEvent(e, m, turn, kind, a, b); }); };
-const filmEvent = (e, m, turn, kind, a, b) => {
+const filmEvent = (e, m, turn, kind, a, b) => { filmTells(e, m, turn, kind, a, b); if (m.bar || e.hasAttribute('controls')) bar(e); };
+const filmTells = (e, m, turn, kind, a, b) => {
   const gone = () => m.turn !== turn;
   if (!m.film) return;
   if (kind === 'size') { const old = m.size; m.size = [a, b]; if ((old[0] !== a || old[1] !== b) && m.first) say(e, 'resize'); return; }
@@ -3027,6 +3083,7 @@ Object.defineProperties(HTMLVideoElement.prototype, Object.getOwnPropertyDescrip
 // Told by nodes.rs: an address was set, it came to the page or left it.
 $.mediaChanged = (e, what) => {
   if (what === 'src') { if (!mediaOf(e).object) loadMedia(e); return; }
+  if (what === 'controls') { bar(e); return; }
   if (what === 'source') { if (!e.hasAttribute('src') && mediaOf(e).network === 0) loadMedia(e); return; }
   if (what === 'in') { const m = mediaOf(e); if (m.network === 0 && (e.hasAttribute('src') || e.querySelector('source'))) loadMedia(e); return; }
   $.task(() => { if (!e.isConnected && e[M] && !e[M].paused) e.pause(); });

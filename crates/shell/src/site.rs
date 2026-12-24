@@ -763,6 +763,7 @@ impl Site {
                 }
             }
             TabInput::Shown => {}
+            TabInput::Fullscreen(on) => t.tell(Input::Fullscreen(on)),
         }
     }
 
@@ -886,6 +887,8 @@ impl Site {
             Output::Message(text) => Some(TabEvent::Message(text)),
             Output::Stored { key, old, new } => Some(TabEvent::Stored { key, old, new }),
             Output::Loaded => Some(TabEvent::Loaded),
+            Output::Fullscreen(on) => Some(TabEvent::Fullscreen(on)),
+            Output::Awake(on) => Some(TabEvent::Awake(on)),
             Output::Film => {
                 t.film = true;
                 None

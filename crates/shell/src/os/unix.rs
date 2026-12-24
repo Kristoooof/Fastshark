@@ -200,3 +200,6 @@ pub fn release_memory() {
         unsafe { malloc_trim(0) };
     }
 }
+
+/// Keeps the display on, or not any more. Only Windows has one way for all.
+pub fn keep_awake(_: bool) {}

@@ -198,12 +198,14 @@ pub enum TabInput {
     },
     /// The browser has taken over the last picture.
     Shown,
+    /// The page has the whole screen now, or not.
+    Fullscreen(bool),
 }
 
 wire!(enum TabInput {
     Viewport(v, s), Visible(v), Mouse { kind, x, y, button, modifiers }, Wheel { x, y, dy, modifiers }, ScrollBy(y),
     Key(k), KeyUp(k), Paste(s), Copy { cut }, SelectAll, Went { url, state, scroll }, HistoryLength(n),
-    Stored { key, old, new, url }, Find(s), FindStep(s), FindEnd, Selected, Answer { id, value }, Shown,
+    Stored { key, old, new, url }, Find(s), FindStep(s), FindEnd, Selected, Answer { id, value }, Shown, Fullscreen(on),
 });
 
 /// From the process of a site to the browser.
@@ -324,12 +326,16 @@ pub enum TabEvent {
     },
     /// The page has finished loading.
     Loaded,
+    /// It wants the whole screen, or gives it back.
+    Fullscreen(bool),
+    /// A film is playing.
+    Awake(bool),
 }
 
 wire!(enum TabEvent {
     Opened { scripted }, Refresh(s, u), Navigate { url, post, replace, new_tab }, Reload,
     Entry { url, state, replace }, Go(n), Copy(s), Selected(s), Message(s), Dialog { id, kind, text, value },
-    Log { level, text }, Stored { key, old, new }, Loaded,
+    Log { level, text }, Stored { key, old, new }, Loaded, Fullscreen(on), Awake(on),
 });
 
 /// Something only the browser can do. `page` is checked: it has to belong to
@@ -360,7 +366,6 @@ pub enum Call {
         page: Url,
         text: String,
     },
-    /// `tab` for `sessionStorage`.
     /// Some bytes of a film.
     Part {
         url: Url,
@@ -373,6 +378,7 @@ pub enum Call {
         origin: String,
         job: FileJob,
     },
+    /// `tab` for `sessionStorage`.
     Store {
         tab: Option<u64>,
         call: StoreCall,

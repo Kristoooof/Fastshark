@@ -291,9 +291,11 @@ pub fn remove(vm: &mut Vm, id: NodeId) {
         let mut focus = false;
         let mut slots = false;
         let mut films = Vec::new();
+        let mut full = false;
         for n in std::iter::once(id).chain(w.dom.doc.deep(id)) {
             let Some(tag) = w.dom.doc.tag(n) else { continue };
             slots |= tag == "slot";
+            full |= w.full && w.dom.doc.attr(n, "data-fastshark-fullscreen").is_some();
             sheets |= matches!(tag, "style" | "link");
             focus |= w.session.state.focus == Some(n);
             if matches!(tag, "video" | "audio") && w.wrappers.contains_key(&n.0) {
@@ -318,6 +320,9 @@ pub fn remove(vm: &mut Vm, id: NodeId) {
             let _ = hook(vm, "customConnected", &[e, Value::Bool(false)]);
         }
         films.into_iter().for_each(|n| media_changed(vm, n, "out"));
+        if full {
+            let _ = hook(vm, "fullscreen", &[Value::Bool(false)]);
+        }
     }
     tell_slots(vm);
     records(vm, parent, &[], &[id], around);
@@ -459,8 +464,8 @@ pub fn set_attr(vm: &mut Vm, id: NodeId, name: &str, value: Option<&str>) {
     if tag == "script" && name == "src" && value.is_some() && w.is_connected(id) {
         super::load::script_connected(vm, id);
     }
-    if matches!(tag.as_str(), "video" | "audio") && name == "src" && value.is_some() {
-        media_changed(vm, id, "src");
+    if matches!(tag.as_str(), "video" | "audio") && (name == "src" && value.is_some() || name == "controls") {
+        media_changed(vm, id, name);
     }
     let w = world(vm);
     let watched = w.customs.get(&tag as &str).is_some_and(|c| c.1.iter().any(|a| a == name));

@@ -8,7 +8,7 @@ use crate::dom::NodeId;
 use crate::image::{Bitmap, ImageData};
 use crate::media::draw::draw;
 use crate::media::file::{self, Piece};
-use crate::media::player::{Event, Player, Refusal, Surface};
+use crate::media::player::{Bar, Event, Player, Refusal, Surface};
 use crate::paint::Rect;
 use crate::state::Drawing;
 
@@ -16,6 +16,7 @@ use fastshark_js::object::{Native, Res};
 use fastshark_js::value::Value;
 use fastshark_js::vm::{Call, Vm};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use url::Url;
 
 const NOTHING: Res = Ok(Value::Undefined);
@@ -43,6 +44,7 @@ impl World {
         player.set_visible(self.visible);
         self.drop_film(id);
         self.films.insert(id, Film { player, surface, number, foreign: false });
+        self.film_controls(id);
     }
 
     pub(super) fn drop_film(&mut self, id: NodeId) {
@@ -57,13 +59,23 @@ impl World {
     fn film_sized(&mut self, id: NodeId, size: (u32, u32)) {
         let Some(f) = self.films.get(&id) else { return };
         let old = self.session.state.drawings.get(&id).map(|d| (d.0.width, d.0.height));
-        if old == Some(size) || self.doc().tag(id) != Some("video") {
+        let controls = self.doc().attr(id, "controls").is_some();
+        if old == Some(size) || self.doc().tag(id) != Some("video") && !controls {
             return;
         }
         let image = ImageData::film(size.0, size.1, f.surface.clone());
         Arc::make_mut(&mut self.session.state).drawings.insert(id, Drawing(Arc::new(image)));
         self.touched.insert(id);
         self.state_changed();
+    }
+
+    /// With controls there is something to see before the first picture.
+    fn film_controls(&mut self, id: NodeId) {
+        let doc = self.doc();
+        if doc.attr(id, "controls").is_some() && !self.session.state.drawings.contains_key(&id) {
+            let size = if doc.tag(id) == Some("audio") { (300, 54) } else { (300, 150) };
+            self.film_sized(id, size);
+        }
     }
 
     /// Films nobody sees only need their sound.
@@ -340,6 +352,57 @@ fn can(vm: &mut Vm, c: Call) -> Res {
     Ok(text_value(can_play(&arg_text(vm, c, 0)?)))
 }
 
+/// `(element, shown, paused, time, duration, loaded, volume, full)`, or only
+/// the element without controls.
+fn film_bar(vm: &mut Vm, c: Call) -> Res {
+    let on = |vm: &Vm, i| vm.arg(c, i).truthy();
+    let bar = matches!(vm.arg(c, 1), Value::Bool(_)).then(|| Bar {
+        shown: on(vm, 1),
+        paused: on(vm, 2),
+        time: number(vm, c, 3),
+        duration: number(vm, c, 4),
+        loaded: number(vm, c, 5),
+        volume: number(vm, c, 6),
+        full: on(vm, 7),
+        is_sound: false,
+    });
+    let Some(id) = node_of(vm, &vm.arg(c, 0)) else { return NOTHING };
+    let w = world(vm);
+    let is_sound = w.doc().tag(id) == Some("audio");
+    let Some(f) = w.films.get(&id) else { return NOTHING };
+    let new = bar.map(|b| Bar { is_sound, ..b });
+    let old = std::mem::replace(&mut *f.surface.bar.lock().unwrap_or_else(PoisonError::into_inner), new);
+    if old != new {
+        w.film_controls(id);
+        (w.sink)(Output::Film);
+    }
+    NOTHING
+}
+
+/// Asks for the whole screen, or gives it back.
+fn go_full(vm: &mut Vm, c: Call) -> Res {
+    let on = vm.arg(c, 0).truthy();
+    (world(vm).sink)(Output::Fullscreen(on));
+    NOTHING
+}
+
+/// An element covers the page now, or none does.
+fn is_full(vm: &mut Vm, c: Call) -> Res {
+    world(vm).full = vm.arg(c, 0).truthy();
+    NOTHING
+}
+
+fn awake(vm: &mut Vm, c: Call) -> Res {
+    let on = vm.arg(c, 0).truthy();
+    (world(vm).sink)(Output::Awake(on));
+    NOTHING
+}
+
+/// Whether the user has just clicked or pressed a key.
+fn acting(vm: &mut Vm, _: Call) -> Res {
+    Ok(Value::Bool(world(vm).acted.is_some_and(|t| t.elapsed() < Duration::from_secs(5))))
+}
+
 /// Whether the user has done anything on this page.
 fn active(vm: &mut Vm, _: Call) -> Res {
     Ok(Value::Bool(world(vm).active))
@@ -359,6 +422,11 @@ pub const NATIVES: &[(&str, u32, Native)] = &[
     ("feedStarted", 2, feed_started),
     ("canPlay", 1, can),
     ("active", 0, active),
+    ("acting", 0, acting),
+    ("filmBar", 8, film_bar),
+    ("goFull", 1, go_full),
+    ("isFull", 1, is_full),
+    ("awake", 1, awake),
 ];
 
 #[cfg(test)]

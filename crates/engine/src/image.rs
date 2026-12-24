@@ -1,7 +1,6 @@
 //! Images. Pages keep only the compressed bytes; pixels exist at the size they
 //! are shown in, inside one cache with a fixed budget for the whole process.
 
-use crate::media::codec::Picture;
 use crate::media::player::Surface;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits, imageops};
 use resvg::{tiny_skia, usvg};
@@ -118,9 +117,9 @@ impl ImageData {
         d
     }
 
-    /// What a film shows now; the outer `None` if it is none.
-    pub fn picture(&self) -> Option<Option<Arc<Picture>>> {
-        self.live.as_ref()?.film.as_ref().map(|f| f.picture())
+    /// Where a film shows its pictures, if this is one.
+    pub fn surface(&self) -> Option<&Arc<Surface>> {
+        self.live.as_ref()?.film.as_ref()
     }
 
     /// Replaces the pixels of a drawing.

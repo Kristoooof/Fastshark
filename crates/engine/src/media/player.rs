@@ -6,7 +6,9 @@ use super::sound::{Mixer, Resampler, Stretcher, Voice};
 use super::track::{TrackBuffer, common};
 use super::{Broken, Part, Reader, Sample};
 
+use crate::image::ImageData;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -34,10 +36,28 @@ pub enum Event {
     Duration,
 }
 
+/// What the controls over a film show, all times in seconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Bar {
+    pub shown: bool,
+    pub paused: bool,
+    pub time: f64,
+    pub duration: f64,
+    pub loaded: f64,
+    pub volume: f64,
+    pub full: bool,
+    /// There are no pictures.
+    pub is_sound: bool,
+}
+
 /// The picture that is on the page now.
 #[derive(Default)]
 pub struct Surface {
     now: Mutex<Option<Arc<Picture>>>,
+    pub bar: Mutex<Option<Bar>>,
+    /// Another picture until the film begins.
+    poster: Mutex<Option<Arc<ImageData>>>,
+    begun: AtomicBool,
 }
 
 impl std::fmt::Debug for Surface {
@@ -49,6 +69,18 @@ impl std::fmt::Debug for Surface {
 impl Surface {
     pub fn picture(&self) -> Option<Arc<Picture>> {
         lock(&self.now).clone()
+    }
+
+    pub fn set_poster(&self, image: Option<Arc<ImageData>>) {
+        *lock(&self.poster) = image;
+    }
+
+    pub fn poster(&self) -> Option<Arc<ImageData>> {
+        if self.begun.load(Ordering::Relaxed) { None } else { lock(&self.poster).clone() }
+    }
+
+    pub fn bar(&self) -> Option<Bar> {
+        *lock(&self.bar)
     }
 }
 
@@ -626,6 +658,7 @@ impl Player {
             self.seek(0);
             s = lock(&self.0.state);
         }
+        self.0.surface.begun.store(true, Ordering::Relaxed);
         self.0.change(&mut s, |s| s.paused = false);
     }
 
@@ -636,6 +669,7 @@ impl Player {
 
     pub fn seek(&self, time: i64) {
         let mut s = lock(&self.0.state);
+        self.0.surface.begun.store(true, Ordering::Relaxed);
         let time = time.clamp(0, s.duration.unwrap_or(i64::MAX / 4));
         self.0.change(&mut s, |s| {
             (s.seeking, s.ended, s.stalled) = (true, false, false);

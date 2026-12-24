@@ -12,7 +12,7 @@ use crate::dom::NodeId;
 use crate::effects as pixels;
 use crate::image::{Bitmap, ImageCache};
 use crate::layout::{Child, Fragment, FragmentKind, Layout, Scrolls};
-use crate::media::{self, codec::Picture};
+use crate::media::{self, codec::Picture, player::Bar};
 use crate::style::ComputedStyle;
 use crate::text::{FontContext, PageFonts, Shaped, TextBackend};
 use std::rc::Rc;
@@ -922,13 +922,26 @@ impl Pass<'_> {
                     return;
                 }
                 let t = fit_object(&f.style, (data.width as f32, data.height as f32), r, self.scale);
-                if let Some(picture) = data.picture() {
+                if let Some(surface) = data.surface() {
                     canvas.films.push(r.intersect(canvas.clip));
-                    if let Some(p) = picture {
+                    if let Some(b) = surface.poster() {
+                        let t = fit_object(&f.style, (b.width as f32, b.height as f32), r, self.scale);
+                        let size = |v: i32| v.max(0) as u32;
+                        if let Some(b) = self.images.get(&b, size(t.x1 - t.x0), size(t.y1 - t.y0)) {
+                            let old = canvas.push_clip(r);
+                            canvas.bitmap(&b, t.x0, t.y0, None, opacity);
+                            canvas.clip = old;
+                        }
+                    } else if let Some(p) = surface.picture() {
                         let radii = self.radii(f);
                         let frame = radii.iter().any(|r| *r > 0.0).then_some((r, radii));
                         let old = canvas.push_clip(r);
                         canvas.film(&p, t, frame, opacity);
+                        canvas.clip = old;
+                    }
+                    if let Some(b) = surface.bar().filter(|b| b.shown) {
+                        let old = canvas.push_clip(r);
+                        self.bar(canvas, r, &b);
                         canvas.clip = old;
                     }
                 } else if let Some(b) = self.images.get(data, (t.x1 - t.x0).max(0) as u32, (t.y1 - t.y0).max(0) as u32)
@@ -964,6 +977,85 @@ impl Pass<'_> {
                         line(-m.x_height / 2.0, c);
                     }
                 }
+            }
+        }
+    }
+
+    /// Controls of a film. `controls` in the prelude knows the same places.
+    fn bar(&self, canvas: &mut Canvas, r: Rect, b: &Bar) {
+        let k = self.scale;
+        let px = |v: f32| (v * k).round() as i32;
+        let (ink, ground) =
+            if b.is_sound { (Color(0xFF30_3438), Color(0xFFEE_F0F2)) } else { (Color::WHITE, Color(0x9900_0000)) };
+        let width = (r.x1 - r.x0) as f32 / k;
+        let top = r.y1 - px(40.0) - if b.is_sound { ((r.y1 - r.y0 - px(40.0)) / 2).max(0) } else { 0 };
+        if b.is_sound {
+            canvas.fill_round(r, 20.0 * k, ground);
+        } else {
+            canvas.fill(Rect { y0: top, ..r }, ground);
+        }
+        let (x, y) = (r.x0 as f32 / k, top as f32 / k + 20.0);
+        let line = |c: &mut Canvas, a: (f32, f32), b: (f32, f32), w: f32| {
+            c.line(((x + a.0) * k, (y + a.1) * k), ((x + b.0) * k, (y + b.1) * k), w * k, ink);
+        };
+        if b.paused {
+            for i in 0..px(12.0) {
+                let part = 1.0 - (i as f32 / k - 6.0).abs() / 6.0;
+                canvas.fill(Rect::new(r.x0 + px(15.0), px(y - 6.0) + i, px(11.0 * part), 1), ink);
+            }
+        } else {
+            line(canvas, (17.0, -6.0), (17.0, 6.0), 4.0);
+            line(canvas, (24.0, -6.0), (24.0, 6.0), 4.0);
+        }
+        let mut left = 44.0;
+        if width >= 260.0 {
+            left += 100.0;
+            let clock = |s: f64| {
+                let s = if s.is_finite() { s.clamp(0.0, 1e6) as u32 } else { 0 };
+                match s / 3600 {
+                    0 => format!("{}:{:02}", s / 60, s % 60),
+                    h => format!("{h}:{:02}:{:02}", s / 60 % 60, s % 60),
+                }
+            };
+            let mut style = ComputedStyle::initial().child();
+            (style.font_family, style.font_size) = ("system-ui".into(), 13.0);
+            let style = std::sync::Arc::new(style);
+            let text = self.fonts.shape(&format!("{} / {}", clock(b.time), clock(b.duration)), &style);
+            canvas.text(self.fonts, &text, (x + 44.0) * k, (y + 4.5) * k, k, ink);
+        }
+        let right = width - if b.is_sound { 48.0 } else { 84.0 };
+        if right > left {
+            let part = |t: f64| if b.duration > 0.0 { (t / b.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
+            for (end, o) in [(1.0, 0.25), (part(b.loaded), 0.3), (part(b.time), 1.0)] {
+                let w = px((right - left) * end);
+                let track = Rect::new(px(x + left), px(y - 2.0), w, px(4.0));
+                canvas.fill_round(track, 2.0 * k, ink.with_opacity(o));
+            }
+            let at = x + left + (right - left) * part(b.time);
+            canvas.fill_round(Rect::new(px(at - 6.0), px(y - 6.0), px(12.0), px(12.0)), 6.0 * k, ink);
+        }
+        let v = width - if b.is_sound { 24.0 } else { 60.0 };
+        canvas.fill(Rect::new(px(x + v - 8.0), px(y - 3.0), px(4.0), px(6.0)), ink);
+        for i in 0..4 {
+            let (i, h) = (i as f32, 3.0 + i as f32 * 1.5);
+            canvas.fill(Rect::new(px(x + v - 4.0 + i * 1.5), px(y - h), px(1.5).max(1), px(2.0 * h)), ink);
+        }
+        if b.volume > 0.0 {
+            line(canvas, (v + 5.0, -3.0), (v + 5.0, 3.0), 1.5);
+            if b.volume > 0.5 {
+                line(canvas, (v + 8.5, -6.0), (v + 8.5, 6.0), 1.5);
+            }
+        } else {
+            line(canvas, (v + 5.0, -3.5), (v + 11.0, 3.5), 1.5);
+            line(canvas, (v + 5.0, 3.5), (v + 11.0, -3.5), 1.5);
+        }
+        if !b.is_sound {
+            // Corners that point outwards, or inwards when it is large already.
+            let c = width - 22.0;
+            let (far, near) = if b.full { (3.0, 7.0) } else { (7.0, 3.0) };
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                line(canvas, (c + sx * far, sy * far), (c + sx * near, sy * far), 1.8);
+                line(canvas, (c + sx * far, sy * far), (c + sx * far, sy * near), 1.8);
             }
         }
     }

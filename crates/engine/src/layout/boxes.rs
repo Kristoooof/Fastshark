@@ -240,15 +240,19 @@ impl Builder<'_> {
             }
             "video" => {
                 let film = state.drawings.get(&id).map(|d| d.0.clone());
-                // Before the first picture there may be another one.
-                let begun = film.as_ref().is_some_and(|f| f.picture().is_some_and(|p| p.is_some()));
                 let poster = super::image_source(self.doc, id).and_then(|s| self.resources.images.get(s)).cloned();
-                let data = if begun { film.clone() } else { poster.or(film.clone()) };
-                let size = film.or(data.clone()).map_or((300.0, 150.0), |i| (i.width as f32, i.height as f32));
+                if let Some(s) = film.as_ref().and_then(|f| f.surface()) {
+                    s.set_poster(poster.clone());
+                }
+                let data = film.or(poster);
+                let size = data.as_ref().map_or((300.0, 150.0), |i| (i.width as f32, i.height as f32));
                 BoxNode::new(id, style, BoxKind::Image { data, natural: size })
             }
             // Without controls there is nothing to see of it.
-            "audio" => sized(300.0, 54.0),
+            "audio" => {
+                let data = state.drawings.get(&id).map(|d| d.0.clone());
+                BoxNode::new(id, style, BoxKind::Image { data, natural: (300.0, 54.0) })
+            }
             "iframe" | "object" | "embed" => sized(300.0, 150.0),
             "input" => match self.doc.attr(id, "type").unwrap_or("text").to_ascii_lowercase().as_str() {
                 // Marked as a control: its lower edge sits on the baseline.

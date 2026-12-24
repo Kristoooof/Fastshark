@@ -62,6 +62,8 @@ pub enum Input {
         url: Url,
         state: u64,
     },
+    /// The page has the whole screen now, or not.
+    Fullscreen(bool),
     HistoryLength(usize),
     /// Images or fonts arrived.
     Resources,
@@ -148,6 +150,10 @@ pub enum Output {
     Loaded,
     /// A film has another picture.
     Film,
+    /// The page wants the whole screen, or not any more.
+    Fullscreen(bool),
+    /// A film is playing, so the screen should stay on.
+    Awake(bool),
 }
 
 type Sink = Arc<dyn Fn(Output) + Send + Sync>;
@@ -370,6 +376,10 @@ pub(crate) struct World {
     films: HashMap<NodeId, media::Film>,
     /// The user has clicked or typed here, or came by a link.
     active: bool,
+    /// When the user did so last.
+    acted: Option<Instant>,
+    /// An element covers the page.
+    full: bool,
 
     pressed: Option<NodeId>,
     over: Option<NodeId>,
@@ -504,6 +514,8 @@ fn run(
         canvases: HashMap::new(),
         films: HashMap::new(),
         active: setup.history > 1,
+        acted: None,
+        full: false,
         pressed: None,
         over: None,
         files: setup.files,
@@ -1509,11 +1521,15 @@ fn input(vm: &mut Vm, i: Input) {
             }
         }
         Input::Mouse(m) => {
-            world(vm).active |= m.kind == MouseKind::Down;
+            if matches!(m.kind, MouseKind::Down | MouseKind::Up) {
+                world(vm).active = true;
+                world(vm).acted = Some(Instant::now());
+            }
             vm.enter(|vm| mouse(vm, m));
         }
         Input::Key(k) => {
             world(vm).active = true;
+            world(vm).acted = Some(Instant::now());
             vm.enter(|vm| key(vm, &k));
         }
         Input::KeyUp(k) => {
@@ -1565,6 +1581,9 @@ fn input(vm: &mut Vm, i: Input) {
                     report(vm, e);
                 }
             });
+        }
+        Input::Fullscreen(on) => {
+            vm.enter(|vm| hook(vm, "fullscreen", &[Value::Bool(on)]).map(drop)).unwrap_or_default();
         }
         Input::HistoryLength(n) => world(vm).history = n,
         Input::Resources => images_arrived(vm),
@@ -1668,6 +1687,7 @@ fn mouse(vm: &mut Vm, m: Mouse) {
                     fire(vm, &e, kind, &mouse_init(&m, 0));
                 }
             }
+            on_film(vm, &m, t, "move");
         }
         MouseKind::Wheel(dx, dy) => {
             if listens(vm, "wheel") {
@@ -1687,6 +1707,7 @@ fn mouse(vm: &mut Vm, m: Mouse) {
                 }
             }
             if allowed && m.button == 0 {
+                on_film(vm, &m, t, "down");
                 let doc = world(vm).dom.doc.clone();
                 let to = doc.upwards(t).find(|n| is_focusable(&doc, *n));
                 // A label hands the focus on when it is clicked.
@@ -1713,7 +1734,9 @@ fn mouse(vm: &mut Vm, m: Mouse) {
             let e = wrap(vm, on);
             match m.button {
                 0 => {
-                    fire(vm, &e, "click", &init);
+                    if fire(vm, &e, "click", &init) {
+                        on_film(vm, &m, on, "click");
+                    }
                     if m.clicks == 2 && listens(vm, "dblclick") {
                         fire(vm, &e, "dblclick", &init);
                     }
@@ -1729,6 +1752,19 @@ fn mouse(vm: &mut Vm, m: Mouse) {
                     }
                 }
             }
+        }
+    }
+}
+
+/// The controls of a film are not elements; the prelude knows what is where.
+fn on_film(vm: &mut Vm, m: &Mouse, n: NodeId, what: &str) {
+    let doc = world(vm).doc();
+    if matches!(doc.tag(n), Some("video" | "audio")) && doc.attr(n, "controls").is_some() {
+        let e = wrap(vm, n);
+        let num = |v: f32| Value::Num(v.into());
+        let args = [e, text_value(what), num(m.x), num(m.y), Value::Num(m.clicks.into()), Value::Num(m.buttons.into())];
+        if let Err(e) = hook(vm, "mediaMouse", &args) {
+            report(vm, e);
         }
     }
 }

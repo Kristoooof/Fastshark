@@ -22,7 +22,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{CursorIcon, Theme, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Theme, Window, WindowId};
 
 /// After this long without an answer the user may stop a page.
 const PATIENCE: Duration = Duration::from_secs(8);
@@ -102,6 +102,11 @@ struct App {
     /// Told the user that the system does not confine the pages.
     warned: bool,
     exit_at: Option<Instant>,
+    /// Tab and document that have the whole screen, and whether the page
+    /// asked for it.
+    full: Option<(u64, u64, bool)>,
+    /// The screen is kept on.
+    awake: bool,
     failure: Option<String>,
 }
 
@@ -158,6 +163,8 @@ pub fn run(
         save_at: None,
         warned: false,
         exit_at: exit_after.map(|s| Instant::now() + Duration::from_secs_f32(s)),
+        full: None,
+        awake: false,
         failure: None,
     };
     let urls = if urls.is_empty() { vec![internal::start_url()] } else { urls };
@@ -181,7 +188,12 @@ impl App {
     fn chrome(&self) -> Option<Chrome> {
         let (w, _) = self.window.as_ref()?;
         let size = w.inner_size();
-        Some(Chrome { width: size.width as i32, height: size.height as i32, scale: w.scale_factor() as f32 })
+        Some(Chrome {
+            width: size.width as i32,
+            height: size.height as i32,
+            scale: w.scale_factor() as f32,
+            full: self.full.is_some(),
+        })
     }
 
     /// Device pixels per CSS pixel.
@@ -440,7 +452,7 @@ impl App {
         } else {
             entry.to.post = None;
         }
-        (tab.crashed, tab.dialog, tab.refresh) = (false, None, None);
+        (tab.crashed, tab.dialog, tab.refresh, tab.awake) = (false, None, None, false);
         (tab.document, tab.scripted, tab.complete) = (doc, scripted, !scripted);
         tab.look = Look { scroll: entry.scroll, ..Look::default() };
         let start = entry.to.url.as_str() == internal::START;
@@ -632,6 +644,21 @@ impl App {
                 }
             }
             TabEvent::Loaded => tab.complete = true,
+            TabEvent::Awake(on) => tab.awake = on,
+            TabEvent::Fullscreen(true) => {
+                if active && asked && !tab.crashed {
+                    self.set_full(true, true);
+                } else {
+                    tab.tell(TabInput::Fullscreen(false));
+                }
+            }
+            TabEvent::Fullscreen(false) => {
+                if active && self.full.is_some_and(|f| f.2) {
+                    self.set_full(false, true);
+                } else {
+                    tab.tell(TabInput::Fullscreen(false));
+                }
+            }
             TabEvent::Opened { .. } | TabEvent::Reload | TabEvent::Log { .. } => {}
         }
     }
@@ -696,6 +723,48 @@ impl App {
             self.show_address();
         }
         self.redraw();
+    }
+
+    /// Shows only the page, or everything again. `page`: it wants so itself.
+    fn set_full(&mut self, on: bool, page: bool) {
+        let old = self.full.take();
+        if let Some((id, document, true)) = old
+            && let Some(t) = self.tabs.iter().find(|t| (t.id, t.document) == (id, document))
+        {
+            t.tell(TabInput::Fullscreen(on && page));
+        }
+        if on {
+            let t = self.tab();
+            let new = (t.id, t.document, page);
+            if page && old != Some(new) {
+                t.tell(TabInput::Fullscreen(true));
+            }
+            self.full = Some(new);
+            self.address.focused = false;
+            // Nobody should take a page for the desktop or another program.
+            let from = self.tab().url().and_then(|u| u.host_str()).unwrap_or("Az oldal").to_string();
+            self.say(&short(&from, 60), "Teljes képernyő. Kilépés: Esc vagy F11");
+        } else if matches!(self.notice, Some(Notice::Text(..))) {
+            self.notice = None;
+        }
+        if let Some((w, _)) = &self.window {
+            w.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+        }
+        self.redraw();
+    }
+
+    /// Another page must not inherit the whole screen, and the display may
+    /// sleep when no film plays.
+    fn watch_full(&mut self) {
+        let t = &self.tabs[self.active];
+        let is_other = |f: (u64, u64, bool)| f.0 != t.id || f.2 && f.1 != t.document;
+        let awake = t.awake && !t.crashed;
+        if self.full.is_some_and(is_other) {
+            self.set_full(false, false);
+        }
+        if awake != std::mem::replace(&mut self.awake, awake) {
+            os::keep_awake(awake);
+        }
     }
 
     fn say(&mut self, title: &str, detail: &str) {
@@ -1049,6 +1118,9 @@ impl App {
                 "t" => self.open_tab(internal::start_url().into(), true),
                 "w" => self.close_tab(self.active, event_loop),
                 "l" => {
+                    if self.full.is_some() {
+                        self.set_full(false, false);
+                    }
                     if let Some(f) = &mut self.find {
                         f.field.focused = false;
                     }
@@ -1160,6 +1232,8 @@ impl App {
                 }
                 NamedKey::F3 => return self.open_find(),
                 NamedKey::Escape if !self.address.focused && self.find.is_some() => return self.close_find(),
+                NamedKey::F11 => return self.set_full(self.full.is_none(), false),
+                NamedKey::Escape if self.full.is_some_and(|f| f.2) => return self.set_full(false, false),
                 NamedKey::F5 => return self.reload_or_stop(),
                 NamedKey::ArrowLeft if self.modifiers.alt_key() => return self.go(-1),
                 NamedKey::ArrowRight if self.modifiers.alt_key() => return self.go(1),
@@ -1319,6 +1393,7 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.watch_full();
         if self.was_stuck && self.stuck().is_none() {
             self.was_stuck = false;
             self.redraw();
