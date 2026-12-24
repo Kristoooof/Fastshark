@@ -87,6 +87,11 @@ impl<'s> Lexer<'s> {
         l
     }
 
+    /// Goes on from this place.
+    pub fn start_at(&mut self, pos: u32) {
+        self.pos = pos as usize;
+    }
+
     pub fn source(&self) -> &'s str {
         self.src
     }

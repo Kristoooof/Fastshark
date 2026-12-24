@@ -113,11 +113,20 @@ pub struct Limits {
     pub time: Duration,
     /// Bytes, roughly.
     pub memory: usize,
+    /// Functions of this length are compiled when they are called.
+    pub lazy_from: u32,
 }
 
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { frames: 10_000, stack: 1 << 20, native: 600, time: Duration::from_secs(10), memory: 2 << 30 }
+        Limits {
+            frames: 10_000,
+            stack: 1 << 20,
+            native: 600,
+            time: Duration::from_secs(10),
+            memory: 2 << 30,
+            lazy_from: crate::parser::LAZY_FROM,
+        }
     }
 }
 
@@ -364,6 +373,7 @@ impl Vm {
     }
 
     fn link_now(&mut self, code: &Arc<Code>, module: Option<u32>) -> Rc<Linked> {
+        let code = &code.full();
         let keys: Vec<Key> = code
             .names
             .iter()
@@ -398,8 +408,8 @@ impl Vm {
     }
 
     pub fn compile(&mut self, source: &Arc<Source>, module: bool) -> Res<Arc<Code>> {
-        let compiled =
-            crate::parser::parse(&source.text, module).and_then(|p| crate::compiler::compile(&p, source.clone()));
+        let compiled = crate::parser::parse_lazily(&source.text, module, self.limits.lazy_from)
+            .and_then(|p| crate::compiler::compile(&p, source.clone()));
         compiled.map_err(|e| self.not_syntax(&e, source))
     }
 
@@ -707,6 +717,9 @@ impl Vm {
                 }
             }
         }
+        // From here on the real code is needed, not only its description.
+        let linked = self.linked(&linked);
+        let code = &linked.code;
         let base = at + 2;
         let params = code.params as usize;
         let args = code.wants_arguments.then(|| self.stack[base..].into());
@@ -721,8 +734,7 @@ impl Vm {
             caller.pc = self.pc;
         }
         let (is_async, is_generator) = (code.is_async, code.is_generator);
-        let linked = self.linked(&linked);
-        self.frames.push(Frame { code: linked, function: f, pc: 0, base, new_target, args, generator: None });
+        self.frames.push(Frame { code: linked.clone(), function: f, pc: 0, base, new_target, args, generator: None });
         (self.pc, self.base) = (0, base);
         if is_async || is_generator {
             return self.begin_generator(f, is_async, is_generator).map(Some);

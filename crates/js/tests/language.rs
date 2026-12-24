@@ -5,9 +5,17 @@ use fastshark_js::vm::Vm;
 
 /// Runs a program; its result is shown as `String` would, errors as text.
 fn run(src: &str) -> String {
+    let result = run_with(src, fastshark_js::parser::LAZY_FROM);
+    // It must not matter when a function is compiled.
+    assert_eq!(run_with(src, 0), result, "compiled lazily: {src}");
+    result
+}
+
+fn run_with(src: &str, lazy_from: u32) -> String {
     let src = src.to_string();
     let work = move || {
         let mut vm = Vm::new();
+        vm.limits.lazy_from = lazy_from;
         let r = vm.enter(|vm| vm.run_script("test", &src));
         // Programs with promises leave their result in `out`.
         let out = vm.enter(|vm| {

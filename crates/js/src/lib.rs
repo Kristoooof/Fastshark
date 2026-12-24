@@ -9,6 +9,7 @@ pub mod builtins;
 pub mod code;
 pub mod compiler;
 pub mod convert;
+mod free;
 pub mod heap;
 mod iterate;
 pub mod lexer;

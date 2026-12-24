@@ -180,6 +180,20 @@ pub struct Function {
     pub body: Vec<Stmt>,
     /// Range in the source, for `toString`.
     pub source: (u32, u32),
+    /// Set if the parameters and the body were left out.
+    pub lazy: Option<Box<Skipped>>,
+}
+
+/// What is known about a function whose syntax tree is gone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Skipped {
+    /// Names from the surroundings.
+    pub free: Vec<Name>,
+    pub params: u32,
+    pub length: u32,
+    pub module: bool,
+    /// Functions inside of it are skipped as well from this length on.
+    pub lazy_from: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]

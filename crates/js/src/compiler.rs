@@ -13,15 +13,6 @@ use std::sync::Arc;
 
 type Result<X> = std::result::Result<X, SyntaxError>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BindingKind {
-    Var,
-    Let,
-    Const,
-    /// The name of a function expression: assignments have no effect.
-    Own,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct Binding {
     slot: u32,
@@ -91,6 +82,9 @@ struct Compiler {
     is_module: bool,
     /// Number of `with` statements around.
     withs: u32,
+    /// Captured variables of the function that comes next, if it was skipped.
+    preset: Vec<CaptureInfo>,
+    preset_names: Vec<Name>,
 }
 
 enum Place {
@@ -106,7 +100,7 @@ enum Bind {
 }
 
 pub fn compile(p: &Program, source: Arc<Source>) -> Result<Arc<Code>> {
-    let mut c = Compiler { functions: Vec::new(), source, result: None, is_module: p.module, withs: 0 };
+    let mut c = Compiler::new(source, p.module);
     let end = c.source.text.len() as u32;
     let mut code = new_code("".into(), FunctionKind::Normal, p.strict, c.source.clone(), (0, end));
     code.is_async = p.module;
@@ -130,13 +124,43 @@ pub fn compile(p: &Program, source: Arc<Source>) -> Result<Arc<Code>> {
 
 /// A single function without surroundings, as `new Function` makes.
 pub fn compile_function(f: &Function, source: Arc<Source>) -> Result<Arc<Code>> {
-    let mut c = Compiler { functions: Vec::new(), source, result: None, is_module: false, withs: 0 };
+    let mut c = Compiler::new(source, false);
     let range = f.source;
     c.begin(new_code("".into(), FunctionKind::Normal, false, c.source.clone(), range));
     c.emit(Op::Prologue);
     c.function(f, None)?;
     c.emit(Op::Return);
     Ok(Arc::new(c.finish()))
+}
+
+/// A function that was skipped at first. The variables it takes from outside
+/// have the places that its closures already use.
+pub fn compile_skipped(outer: &Code, l: &Lazy) -> Arc<Code> {
+    let source = outer.source.clone();
+    let parsed = crate::parser::parse_skipped(&source.text, &l.skipped, outer.kind, outer.strict, l.start);
+    let made = parsed.and_then(|f| {
+        let mut c = Compiler::new(source.clone(), false);
+        // Stands for everything around the function.
+        c.begin(new_code("".into(), FunctionKind::Arrow, false, source.clone(), outer.range));
+        let info = |(k, ready): &(BindingKind, bool)| CaptureInfo { capture: Capture::Up(0), kind: *k, ready: *ready };
+        c.preset = l.kinds.iter().map(info).collect();
+        c.preset_names.clone_from(&outer.capture_names);
+        let own = f.name.clone().filter(|_| l.own);
+        let mut code = c.function_code(&f, Some(&outer.name), own.as_ref())?;
+        code.range = outer.range;
+        Ok(code)
+    });
+    Arc::new(made.unwrap_or_else(|e| {
+        // Such as a variable that is declared twice.
+        let mut c = Compiler::new(source.clone(), false);
+        c.begin(new_code(outer.name.clone(), outer.kind, true, source, outer.range));
+        let n = c.name(&"SyntaxError".into());
+        c.emit(Op::GetGlobal(n));
+        c.string(&e.message.into());
+        c.emit(Op::New(1));
+        c.emit(Op::Throw);
+        c.finish()
+    }))
 }
 
 fn new_code(name: Name, kind: FunctionKind, strict: bool, source: Arc<Source>, range: (u32, u32)) -> Code {
@@ -170,6 +194,7 @@ fn new_code(name: Name, kind: FunctionKind, strict: bool, source: Arc<Source>, r
         global_vars: Vec::new(),
         global_lexicals: Vec::new(),
         module: None,
+        lazy: None,
     }
 }
 
@@ -278,7 +303,7 @@ fn special_name(s: Special) -> &'static str {
 }
 
 /// Names that `var` declares in these statements, however deep.
-fn var_names(body: &[Stmt], out: &mut Vec<Name>) {
+pub(crate) fn var_names(body: &[Stmt], out: &mut Vec<Name>) {
     for s in body {
         var_names_of(s, out);
     }
@@ -318,7 +343,7 @@ fn var_names_of(s: &Stmt, out: &mut Vec<Name>) {
 
 /// Functions declared inside of blocks, which old scripts expect to see in
 /// the whole function.
-fn block_functions(body: &[Stmt], top: bool, out: &mut Vec<Name>) {
+pub(crate) fn block_functions(body: &[Stmt], top: bool, out: &mut Vec<Name>) {
     for s in body {
         match &s.kind {
             StmtKind::Function(f) if !top && !f.is_async && !f.is_generator => out.extend(f.name.clone()),
@@ -350,6 +375,18 @@ fn declaration(s: &Stmt) -> &Stmt {
 }
 
 impl Compiler {
+    fn new(source: Arc<Source>, is_module: bool) -> Compiler {
+        Compiler {
+            functions: Vec::new(),
+            source,
+            result: None,
+            is_module,
+            withs: 0,
+            preset: Vec::new(),
+            preset_names: Vec::new(),
+        }
+    }
+
     // ---- Functions being compiled ----
 
     fn f(&mut self) -> &mut Function_ {
@@ -2263,7 +2300,16 @@ impl Compiler {
         (code.is_async, code.is_generator) = (f.is_async, f.is_generator);
         code.length = f.params.iter().take_while(|p| p.default.is_none()).count() as u32;
         code.params = f.params.len() as u32;
+        if let Some(l) = &f.lazy {
+            return Ok(self.skipped(code, l, own));
+        }
         self.begin(code);
+        let names = std::mem::take(&mut self.preset_names);
+        let preset = std::mem::take(&mut self.preset);
+        let function = self.f();
+        function.captures = names.iter().cloned().zip(0..).collect();
+        function.capture_info = preset;
+        function.code.capture_names = names;
         self.emit(Op::Prologue);
         // Parameters take the first places.
         for p in &f.params {
@@ -2347,6 +2393,26 @@ impl Compiler {
         self.statements(&f.body)?;
         self.emit(Op::ReturnUndefined);
         Ok(self.finish())
+    }
+
+    /// Only what is needed to make closures of a function.
+    fn skipped(&mut self, mut code: Code, l: &Skipped, own: Option<&Name>) -> Code {
+        (code.length, code.params) = (l.length, l.params);
+        let here = self.functions.len() - 1;
+        let mut kinds = Vec::new();
+        for n in l.free.iter().filter(|n| Some(*n) != own) {
+            let (capture, kind, ready) = match self.find(here, n, true) {
+                Place::Global => continue,
+                Place::Local(s, b) => (Capture::Local(s), b.kind, b.ready),
+                Place::Up(i, kind, ready) => (Capture::Up(i), kind, ready),
+            };
+            code.captures.push(capture);
+            code.capture_names.push(n.clone());
+            kinds.push((kind, ready));
+        }
+        let (start, full) = (code.range.0, Default::default());
+        code.lazy = Some(Box::new(Lazy { skipped: l.clone(), start, kinds, own: own.is_some(), full }));
+        code
     }
 
     fn yield_expr(&mut self, v: Option<&Expr>, delegate: bool) -> Result<()> {
@@ -2577,6 +2643,7 @@ impl Compiler {
                         rest: None,
                         body: body.clone(),
                         source,
+                        lazy: None,
                     };
                     self.emit(Op::Special(Special::This));
                     self.string(&"%block".into());
@@ -2636,5 +2703,6 @@ fn default_constructor(derived: bool, source: (u32, u32)) -> Function {
         rest: derived.then_some(Pattern::Name(args, source.0)),
         body,
         source,
+        lazy: None,
     }
 }

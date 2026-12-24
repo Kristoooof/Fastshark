@@ -484,6 +484,31 @@ pub struct Code {
     pub global_vars: Vec<Name>,
     pub global_lexicals: Vec<(Name, bool)>,
     pub module: Option<Box<ModuleInfo>>,
+    /// Set if this only describes the function until its first call.
+    pub lazy: Option<Box<Lazy>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingKind {
+    Var,
+    Let,
+    Const,
+    /// The name of a function expression: assignments have no effect.
+    Own,
+}
+
+/// How to make the code of a function that nobody has called yet.
+#[derive(Debug)]
+pub struct Lazy {
+    pub skipped: crate::ast::Skipped,
+    /// Where the function starts; `range` may be that of its class.
+    pub start: u32,
+    /// Kinds of the captured variables, and whether they have a value for sure.
+    pub kinds: Vec<(BindingKind, bool)>,
+    /// The name is visible inside, as in an expression.
+    pub own: bool,
+    /// All tabs that share the script share this as well.
+    pub full: OnceLock<Arc<Code>>,
 }
 
 /// Which kind of `prototype` a function has.
@@ -515,6 +540,14 @@ impl Code {
         i.checked_sub(1).map_or(self.range.0, |i| self.positions[i].1)
     }
 
+    /// The code that runs, made at the first call.
+    pub fn full(self: &Arc<Code>) -> Arc<Code> {
+        match &self.lazy {
+            Some(l) => l.full.get_or_init(|| crate::compiler::compile_skipped(self, l)).clone(),
+            None => self.clone(),
+        }
+    }
+
     pub fn is_arrow(&self) -> bool {
         self.kind == FunctionKind::Arrow
     }
@@ -526,5 +559,6 @@ impl Code {
             + self.consts.len() * size_of::<Const>()
             + self.positions.len() * 8
             + self.children.iter().map(|c| c.memory()).sum::<usize>()
+            + self.lazy.as_ref().and_then(|l| l.full.get()).map_or(0, |c| c.memory())
     }
 }

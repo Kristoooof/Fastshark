@@ -29,13 +29,56 @@ struct Parser<'s> {
     labels: Vec<Name>,
     loops: u32,
     switches: u32,
+    /// Inside of a `with`, where names can mean anything.
+    withs: u32,
+    /// The function that starts here is wanted in full.
+    wanted: u32,
+    lazy_from: u32,
 }
 
+/// Shorter functions are not worth the bookkeeping.
+pub const LAZY_FROM: u32 = 160;
+
 pub fn parse(src: &str, module: bool) -> Result<Program> {
+    parse_lazily(src, module, LAZY_FROM)
+}
+
+/// Skips functions from this length on, until they are called.
+pub fn parse_lazily(src: &str, module: bool, lazy_from: u32) -> Result<Program> {
     let mut lexer = Lexer::new(src);
     lexer.strict = module;
+    let mut p = parser(lexer, module)?;
+    p.lazy_from = lazy_from;
+    let body = p.body(T::Eof)?;
+    Ok(Program { body, strict: p.strict, module })
+}
+
+/// Reads one function of a script again, which was skipped before. Nothing in
+/// it can be wrong, or the script would not have started.
+pub fn parse_skipped(src: &str, f: &Skipped, kind: FunctionKind, strict: bool, start: u32) -> Result<Function> {
+    let mut lexer = Lexer::new(src);
+    lexer.start_at(start);
+    lexer.strict = strict;
+    let mut p = parser(lexer, f.module)?;
+    (p.strict, p.in_async, p.wanted, p.lazy_from) = (strict, false, start, f.lazy_from);
+    let mut f = match kind {
+        FunctionKind::Normal => *p.function(false)?,
+        FunctionKind::Arrow => match p.assignment()? {
+            Expr::Function(f) => *f,
+            _ => return p.unexpected(),
+        },
+        _ => match p.member(kind == FunctionKind::DerivedConstructor)?.kind {
+            MemberKind::Method(f) | MemberKind::Getter(f) | MemberKind::Setter(f) => *f,
+            _ => return p.unexpected(),
+        },
+    };
+    f.kind = kind;
+    Ok(f)
+}
+
+fn parser(mut lexer: Lexer, module: bool) -> Result<Parser> {
     let tok = lexer.next_token()?;
-    let mut p = Parser {
+    Ok(Parser {
         lexer,
         tok,
         last_end: 0,
@@ -50,9 +93,10 @@ pub fn parse(src: &str, module: bool) -> Result<Program> {
         labels: Vec::new(),
         loops: 0,
         switches: 0,
-    };
-    let body = p.body(T::Eof)?;
-    Ok(Program { body, strict: p.strict, module })
+        withs: 0,
+        wanted: u32::MAX,
+        lazy_from: LAZY_FROM,
+    })
 }
 
 /// The function that `new Function(params, body)` makes.
@@ -455,7 +499,10 @@ impl Parser<'_> {
             "with" if !self.strict => {
                 self.advance()?;
                 let object = self.condition()?;
-                Ok(StmtKind::With(object, self.substatement()?))
+                self.withs += 1;
+                let body = self.substatement();
+                self.withs -= 1;
+                Ok(StmtKind::With(object, body?))
             }
             "import" if !matches!(self.peek()?.t, T::LParen | T::Dot) => self.import(),
             "export" => self.export(),
@@ -934,13 +981,42 @@ impl Parser<'_> {
             let body = p.body(T::RBrace)?;
             let strict = p.strict;
             let end = p.tok.end;
-            Ok(Function { name, kind, is_async, is_generator, strict, params, rest, body, source: (start, end) })
+            let source = (start, end);
+            Ok(p.skip(Function { name, kind, is_async, is_generator, strict, params, rest, body, source, lazy: None }))
         })
         .and_then(|f| {
             // The next token belongs to the surroundings again.
             self.advance()?;
             Ok(Box::new(f))
         })
+    }
+
+    /// Lets go of what is only needed when the function is called.
+    fn skip(&self, mut f: Function) -> Function {
+        let (start, end) = f.source;
+        if end - start < self.lazy_from || self.withs > 0 || start == self.wanted || self.runs_at_once(start) {
+            return f;
+        }
+        f.lazy = Some(Box::new(Skipped {
+            free: crate::free::of(&f),
+            params: f.params.len() as u32,
+            length: f.params.iter().take_while(|p| p.default.is_none()).count() as u32,
+            module: self.module,
+            lazy_from: self.lazy_from,
+        }));
+        (f.params, f.rest, f.body) = (Vec::new(), None, Vec::new());
+        f
+    }
+
+    /// `(function() { … })()` and `!function() { … }()`, by what stands in
+    /// front. As an argument of a call it may never run.
+    fn runs_at_once(&self, start: u32) -> bool {
+        let mut before = self.lexer.source()[..start as usize].bytes().rev().filter(|b| !b.is_ascii_whitespace());
+        match before.next() {
+            Some(b'!') => true,
+            Some(b'(') => !matches!(before.next(), Some(b) if b.is_ascii_alphanumeric() || b"_$)]".contains(&b)),
+            _ => false,
+        }
     }
 
     fn arrow(&mut self, params: Vec<Expr>, is_async: bool, start: u32) -> Result<Expr> {
@@ -973,7 +1049,7 @@ impl Parser<'_> {
                 vec![Stmt { pos, kind: StmtKind::Return(Some(p.assignment_checked()?)) }]
             };
             let end = if has_block { p.tok.end } else { p.last_end };
-            Ok(Function {
+            Ok(p.skip(Function {
                 name: None,
                 kind: FunctionKind::Arrow,
                 is_async,
@@ -983,7 +1059,8 @@ impl Parser<'_> {
                 rest,
                 body,
                 source: (start, end),
-            })
+                lazy: None,
+            }))
         })?;
         if has_block {
             self.advance()?;
