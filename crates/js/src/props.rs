@@ -675,6 +675,7 @@ impl Vm {
         }
     }
 
+    #[inline]
     pub(crate) fn cached(&self, linked: &Linked, i: u32, v: &Value) -> Option<Value> {
         let Value::Obj(o) = v else { return None };
         let object = self.heap.get(*o);
@@ -736,6 +737,7 @@ impl Vm {
     }
 
     /// `o v` are the last two of the first `n` values on the stack.
+    #[inline]
     pub(crate) fn set_cached(&mut self, linked: &Linked, i: u32, n: usize) -> bool {
         let Value::Obj(o) = self.stack[n - 2] else { return false };
         let site = linked.sites[i as usize].get();
@@ -879,6 +881,7 @@ impl Vm {
     // ---- Computed names ----
 
     /// `o[key]` for the elements of lists and strings.
+    #[inline]
     pub(crate) fn element(&self, o: &Value, key: &Value) -> Option<Value> {
         let Value::Num(n) = key else { return None };
         let i = *n as usize;
@@ -907,6 +910,7 @@ impl Vm {
 
     /// `o[key] = v` for existing elements and the one after the last; the
     /// three are on top of the stack.
+    #[inline]
     pub(crate) fn set_element(&mut self, n: usize) -> bool {
         let (Value::Obj(o), Value::Num(key)) = (&self.stack[n - 3], &self.stack[n - 2]) else { return false };
         let (o, i) = (*o, *key as usize);

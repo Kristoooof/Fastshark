@@ -225,8 +225,8 @@ kisebb a terhelés.
 
 ## Folytatás
 
-A 7. lépés után a hiányokat pótoljuk, egyszerre mindig csak egy lépést. A sorrend: videó (8–10.), CSS és JavaScript
-(11–13.), teljesítmény (14.), végül a hétköznapi használat (15–16.). Egy lépés akkor kezdődik, ha az előző kész és
+A 7. lépés után a hiányokat pótoljuk, egyszerre mindig csak egy lépést. A sorrend: teljesítmény (8.), JavaScript
+(9.), videó (10–12.), CSS (13–14.), végül a hétköznapi használat (15–16.). Egy lépés akkor kezdődik, ha az előző kész és
 kiadható program van belőle. Ha közben kiderül, hogy a valódi YouTube-videó nem megy, annak a javítása megelőz mindent.
 
 **Kiindulás.** A `tests/pages/felmeres.html` ugyanazt kérdezi meg a Fastsharktól és a Chromiumtól
@@ -240,51 +240,53 @@ kiadható program van belőle. Ha közben kiderül, hogy a valódi YouTube-vide�
 | 70 kB-os szöveg átnézése `matchAll`-lal | 1020 ms | 0,8 ms |
 | 500 bekezdés között 60 módosítás, mindegyik után mérés | 62 ms | 16 ms |
 
-### 8. Videó II.: minden formátum
+### 8. Teljesítmény – folyamatban
+A cél a Chromium sebessége, a kis memória megtartásával. Két szakasz:
+
+- **Értelmező:** az első futásokat mindig ez végzi, ezért ez számít a legtöbb oldalon.
+- **Saját fordító:** a sokat futó függvényekből gépi kód készül. Enélkül a számolós kód nem érheti utol a Chromiumot.
+  A webhelyek folyamata eddig egyáltalán nem futtathatott menet közben készített kódot; ezt a falat a fordító érinti.
+- **Megjelenítés:** kevesebb újraszámolás és újrarajzolás, több szálon rajzolás, gyorsabb indulás.
+
+**Feltétel:** a felmérés számolós próbáin a Fastshark átlagosan nem lassabb a gépi kódot is használó Chromiumnál, a YouTube
+kezdőlapja ugyanannyi idő alatt jelenik meg, és egyik memóriamérés sem romlik.
+
+### 9. JavaScript és webes felületek
+- **Nyelv:** `using`, `Array.fromAsync`, `RegExp.escape`, átméretezhető `ArrayBuffer`, bájtok base64 alakja, `import … with`, `Atomics`.
+- **Oldal:** élő listák, `<iframe>` (a másik webhelyé külön folyamatban), a kijelölés láthatósága, `EventSource`, az űrlapok
+  ellenőrzése, a stíluslapok szabályainak olvasása, `CompressionStream`, `navigator.userActivation`, service worker.
+- **WebGL** külön döntés: a videókártya nélkül lassú volna, a hardveres dekódolás folyamatára épülhet.
+
+**Feltétel:** a hivatalos nyelvi tesztcsomag (test262) elfogadott szabványra vonatkozó részének legalább 99,9%-a átmegy, és egy másik webhelyről
+beágyazott videólejátszó működik.
+
+### 10. Videó II.: minden formátum
 AV1, 10 bites VP9 és HDR (a képernyőhöz igazított színekkel), MP3, FLAC, WAV és Ogg (Opus, Vorbis).
 **Feltétel:** minden formátum próbafájlja végigmegy és tekerhető, a hibás fájlok próbája egyiknél sem okoz összeomlást, és
 az 1080p-s, 30 képes AV1 kihagyott kép nélkül megy.
 
-### 9. Videó III.: hardveres dekódolás Windowson
+### 11. Videó III.: hardveres dekódolás Windowson
 A Windows saját dekódere H.264-hez, VP9-hez és AV1-hez, ha a gépben van ilyen; különben marad a mostani. A webhelyek
 folyamata zárt marad: a dekódolás külön, szintén korlátozott folyamatba kerül, mert a videókártya kezelője a webhelyek
 folyamatából nem érhető el.
 **Feltétel:** 4K, 60 kép/s kihagyott kép nélkül egy hardveres dekóderrel rendelkező gépen, és a processzor terhelése 1080p-nél
 legfeljebb a mostani fele. Ezt csak valódi Windowsos gépen lehet kimérni.
 
-### 10. Videó IV.: hang és kényelem
+### 12. Videó IV.: hang és kényelem
 Web Audio (`AudioContext`, a gyakori csomópontok), felirat a `<track>` elemből, kép a képben, hangeszköz választása.
 **Feltétel:** a Web Audio próbák kimenete megegyezik a Chromiuméval; a felirat a jó pillanatban jelenik meg; a kis ablak a
 lapváltás után is játszik.
 
-### 11. CSS I.: ami a legtöbb oldalon számít
+### 13. CSS I.: ami a legtöbb oldalon számít
 Egymásba ágyazott szabályok (`&`), `@container`, `@scope`, `:active`, `outline`, `text-shadow`, `cursor`, `user-select`,
 `mix-blend-mode`, `isolation`, `backdrop-filter`, egy képként áttetsző dobozok, `border-image`, `background-attachment`, `animation-play-state`,
 `scroll-behavior`, `scroll-snap`, vízszintes görgetés. A `CSS.supports` és az elrejtett elemek `getComputedStyle` válasza legyen igaz.
 **Feltétel:** a 2. lépés tíz oldala és tíz újabb, szkriptekkel együtt is 3%-on belül van a Chromiumhoz képest.
 
-### 12. CSS II.: a ritkábbak
+### 14. CSS II.: a ritkábbak
 Többhasábos szöveg, függőleges írás, `subgrid`, 3D-s `transform`, `::first-letter`, `::first-line`, `::selection`, `::placeholder`,
 `accent-color`, változtatható betűk, automatikus elválasztás, görgetéshez kötött animáció.
 **Feltétel:** mindegyikhez tartozik próbaoldal, amely 1%-on belül egyezik a Chromiummal.
-
-### 13. JavaScript és webes felületek
-- **Nyelv:** `using`, `Array.fromAsync`, `RegExp.escape`, átméretezhető `ArrayBuffer`, bájtok base64 alakja, `import … with`, `Atomics`.
-- **Oldal:** élő listák, `<iframe>` (a másik webhelyé külön folyamatban), a kijelölés láthatósága, `EventSource`, az űrlapok
-  ellenőrzése, a stíluslapok szabályainak olvasása, `CompressionStream`, `navigator.userActivation`, service worker.
-- **WebGL** külön döntés: a videókártya nélkül lassú volna, a 9. lépés folyamatára épülhet.
-
-**Feltétel:** a hivatalos nyelvi tesztcsomag (test262) kiválasztott részének legalább 95%-a átmegy, és egy másik webhelyről
-beágyazott videólejátszó működik.
-
-### 14. Teljesítmény
-- **Azonnali javítás:** a `matchAll` ideje a szöveg hosszának négyzetével nő; egyenletessé kell tenni.
-- **Értelmező:** gyorsabb számolás, tulajdonság-elérés és hívás, kevesebb memóriafoglalás. A Chromium gépi kódja így sem érhető
-  el. Azt mi szándékosan nem használunk: a webhelyek folyamata nem készíthet gépi kódot, ez az egyik fal.
-- **Megjelenítés:** kevesebb újraszámolás és újrarajzolás, több szálon rajzolás, gyorsabb indulás.
-
-**Feltétel:** a számolós próbák legfeljebb kétszer lassabbak a gépi kód nélküli Chromiumnál, a YouTube kezdőlapja 3,2 helyett
-2 másodpercen belül megjelenik, látható vezérlőkkel a lejátszó terhelése 69% helyett legfeljebb 35%, és egyik memóriamérés sem romlik.
 
 ### 15. Hétköznapi használat I.: űrlapok és lapok
 Rendes lenyíló lista, kijelölés egérrel a mezőkben, fájlfeltöltés, dátum- és színválasztó, jobb gombos menü, lapok húzása, a legutóbbi

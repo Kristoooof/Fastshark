@@ -150,11 +150,14 @@ pub fn string_to_number(s: &Str) -> f64 {
     }
 }
 
+#[inline]
 pub fn to_int32(n: f64) -> i32 {
-    let i = n as i32;
-    if f64::from(i) == n {
-        return i;
-    }
+    let i = n as i64;
+    if i as f64 == n && i != i64::MAX { i as i32 } else { wrap(n) }
+}
+
+#[cold]
+fn wrap(n: f64) -> i32 {
     if !n.is_finite() {
         return 0;
     }

@@ -11,6 +11,11 @@ fn print(vm: &mut Vm, c: fastshark_js::vm::Call) -> Result<Value, Value> {
     Ok(Value::Undefined)
 }
 
+fn now(_: &mut Vm, _: fastshark_js::vm::Call) -> Result<Value, Value> {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    Ok(Value::Num(START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0))
+}
+
 fn run() -> bool {
     let (mut only_parse, mut ok) = (false, true);
     let mut vm = Vm::new();
@@ -24,6 +29,9 @@ fn run() -> bool {
             vm.method(console, name, 1, print);
         }
         vm.set_global_value("console", Value::Obj(console));
+        let performance = vm.plain_object();
+        vm.method(performance, "now", 0, now);
+        vm.set_global_value("performance", Value::Obj(performance));
     });
     for path in std::env::args().skip(1) {
         if path == "--parse" {

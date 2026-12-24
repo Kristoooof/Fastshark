@@ -1,6 +1,6 @@
 {
   "most": 8,
-  "dolog": "A folytatás terve kész, a 8. lépés indításra vár",
+  "dolog": "Mérés, aztán a szkriptmotor gyorsítása",
   "lepesek": [
     {
       "nev": "Alap",
@@ -38,6 +38,16 @@
       "kesz": 95
     },
     {
+      "nev": "Teljesítmény",
+      "suly": 18,
+      "kesz": 1
+    },
+    {
+      "nev": "JavaScript és webes felületek",
+      "suly": 12,
+      "kesz": 0
+    },
+    {
       "nev": "Videó II.: minden formátum",
       "suly": 6,
       "kesz": 0
@@ -60,16 +70,6 @@
     {
       "nev": "CSS II.",
       "suly": 7,
-      "kesz": 0
-    },
-    {
-      "nev": "JavaScript és webes felületek",
-      "suly": 12,
-      "kesz": 0
-    },
-    {
-      "nev": "Teljesítmény",
-      "suly": 10,
       "kesz": 0
     },
     {

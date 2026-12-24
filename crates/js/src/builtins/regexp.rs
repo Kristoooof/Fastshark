@@ -135,7 +135,7 @@ fn compile(vm: &mut Vm, c: Call) -> Res {
 type Found = Option<Vec<Option<usize>>>;
 
 /// Runs the pattern, honouring and updating `lastIndex`.
-fn run(vm: &mut Vm, o: Obj, s: &Str, units: &mut Option<Rc<Vec<u16>>>) -> Res<Found> {
+fn run(vm: &mut Vm, o: Obj, s: &Str) -> Res<Found> {
     let Some(r) = regexp(vm, &Value::Obj(o)) else { return Err(vm.wrong_this("RegExp.prototype.exec")) };
     let program = r.program.clone();
     let moving = program.options.global || program.options.sticky;
@@ -145,7 +145,15 @@ fn run(vm: &mut Vm, o: Obj, s: &Str, units: &mut Option<Rc<Vec<u16>>>) -> Res<Fo
         vm.put(o, k::LAST_INDEX, Value::Num(0.0))?;
         return Ok(None);
     }
-    let text = units.get_or_insert_with(|| Rc::new(s.to_units())).clone();
+    // Mostly the same text is searched again and again.
+    let text = match &vm.searched {
+        Some((t, units)) if t.ptr_eq(s) => units.clone(),
+        _ => {
+            let units = Rc::new(s.to_units());
+            vm.searched = Some((s.clone(), units.clone()));
+            units
+        }
+    };
     let Ok(found) = program.exec(&text, last) else {
         return Err(vm.error(Proto::Error, "Regular expression takes too long"));
     };
@@ -214,7 +222,7 @@ fn this_regexp(vm: &mut Vm, c: Call) -> Res<Obj> {
 fn exec(vm: &mut Vm, c: Call) -> Res {
     let (o, s) = (this_regexp(vm, c)?, vm.arg(c, 0));
     let s = vm.to_str(&s)?;
-    Ok(match run(vm, o, &s, &mut None)? {
+    Ok(match run(vm, o, &s)? {
         Some(f) => result(vm, o, &s, &f),
         None => Value::Null,
     })
@@ -231,7 +239,7 @@ fn test(vm: &mut Vm, c: Call) -> Res {
     let (Value::Obj(o), s) = (vm.this(c), vm.arg(c, 0)) else { return Err(vm.wrong_this("RegExp.prototype.test")) };
     let s = vm.to_str(&s)?;
     if untouched(vm, o)? {
-        return Ok(Value::Bool(run(vm, o, &s, &mut None)?.is_some()));
+        return Ok(Value::Bool(run(vm, o, &s)?.is_some()));
     }
     let r = vm.call_method(&Value::Obj(o), k::EXEC, &[Value::Str(s)])?;
     Ok(Value::Bool(!r.is_nullish()))
@@ -259,13 +267,12 @@ fn step_over(vm: &mut Vm, o: Obj, s: &Str, f: &[Option<usize>]) -> Res<()> {
 }
 
 fn every_match(vm: &mut Vm, o: Obj, s: &Str) -> Res<Vec<Vec<Option<usize>>>> {
-    let mut units = None;
     if !options(vm, o).global {
-        return Ok(run(vm, o, s, &mut units)?.into_iter().collect());
+        return Ok(run(vm, o, s)?.into_iter().collect());
     }
     vm.put(o, k::LAST_INDEX, Value::Num(0.0))?;
     let mut out = Vec::new();
-    while let Some(f) = run(vm, o, s, &mut units)? {
+    while let Some(f) = run(vm, o, s)? {
         step_over(vm, o, s, &f)?;
         out.push(f);
     }
@@ -310,7 +317,7 @@ fn next_match(vm: &mut Vm, c: Call) -> Res {
     let (Some(Value::Obj(o)), Some(Value::Str(s))) = parts else {
         return Ok(vm.step_object(Value::Undefined, true));
     };
-    let Some(f) = run(vm, o, &s, &mut None)? else {
+    let Some(f) = run(vm, o, &s)? else {
         vm.heap.put(i, k::SOURCE, Value::Undefined, Flags::NONE);
         return Ok(vm.step_object(Value::Undefined, true));
     };
@@ -381,7 +388,7 @@ fn search(vm: &mut Vm, c: Call) -> Res {
     let s = vm.to_str(&s)?;
     let before = vm.get(o, k::LAST_INDEX)?;
     vm.put(o, k::LAST_INDEX, Value::Num(0.0))?;
-    let f = run(vm, o, &s, &mut None)?;
+    let f = run(vm, o, &s)?;
     vm.put(o, k::LAST_INDEX, before)?;
     Ok(f.and_then(|f| f[0]).map_or(Value::Num(-1.0), Value::from))
 }

@@ -237,18 +237,22 @@ impl Heap {
 
     // ---- Objects ----
 
+    #[inline(always)]
     pub fn get(&self, o: Obj) -> &Object {
         self.objects[o.0 as usize].as_ref().expect("object is alive")
     }
 
+    #[inline(always)]
     pub fn get_mut(&mut self, o: Obj) -> &mut Object {
         self.objects[o.0 as usize].as_mut().expect("object is alive")
     }
 
+    #[inline(always)]
     pub fn kind(&self, o: Obj) -> &Kind {
         &self.get(o).kind
     }
 
+    #[inline(always)]
     pub fn kind_mut(&mut self, o: Obj) -> &mut Kind {
         &mut self.get_mut(o).kind
     }
@@ -345,10 +349,12 @@ impl Heap {
         }
     }
 
+    #[inline(always)]
     pub fn cell(&self, c: CellId) -> &Value {
         &self.cells[c.0 as usize].as_ref().expect("cell is alive").value
     }
 
+    #[inline(always)]
     pub fn set_cell(&mut self, c: CellId, v: Value) {
         self.cells[c.0 as usize].as_mut().expect("cell is alive").value = v;
     }

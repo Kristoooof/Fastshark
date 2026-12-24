@@ -141,6 +141,10 @@ pub struct Program {
     pub options: Options,
     /// Every match begins with this character.
     first: Option<u32>,
+    /// Of the first 128 characters, those a match may begin with.
+    starts: u128,
+    /// Only the beginning of the text can match.
+    anchored: bool,
     /// Instructions from here to the end match backwards.
     backward: Vec<bool>,
 }
@@ -952,6 +956,8 @@ impl Program {
             names,
             options,
             first: None,
+            starts: u128::MAX,
+            anchored: false,
             backward: Vec::new(),
         };
         let mut c = Compiler { program, back: false };
@@ -964,7 +970,44 @@ impl Program {
                 program.first = Some(c);
             }
         }
+        program.find_starts();
         Ok(program)
+    }
+
+    fn find_starts(&mut self) {
+        let skip = self.ops.iter().take_while(|o| matches!(o, Op::Save(_))).count();
+        self.anchored = self.ops[skip] == Op::Start && !self.options.multiline && !self.options.sticky;
+        let (mut todo, mut seen, mut set) = (vec![0u32], vec![false; self.ops.len()], 0u128);
+        while let Some(pc) = todo.pop() {
+            if std::mem::replace(&mut seen[pc as usize], true) {
+                continue;
+            }
+            let op = self.ops[pc as usize];
+            match op {
+                Op::Char(_) | Op::Class(_) => set |= self.ascii_of(op),
+                Op::Repeat { min, .. } => {
+                    set |= self.ascii_of(self.ops[pc as usize + 1]);
+                    if min == 0 {
+                        todo.push(pc + 2);
+                    }
+                }
+                Op::Split(a, b) => todo.extend([a, b]),
+                Op::Jump(t) => todo.push(t),
+                // They take no characters, and at worst allow too much here.
+                Op::Look { end, .. } => todo.push(end),
+                Op::Save(_) | Op::Start | Op::Boundary(_) | Op::Clear(..) | Op::CounterStart(_) | Op::Mark(_) => {
+                    todo.push(pc + 1);
+                }
+                _ => return,
+            }
+        }
+        self.starts = set;
+    }
+
+    /// Which of the first 128 characters an instruction accepts.
+    fn ascii_of(&self, op: Op) -> u128 {
+        let m = Matcher { p: self, text: &[], saved: Vec::new(), registers: Vec::new(), trail: Vec::new(), steps: 0 };
+        (0..128).filter(|c| m.accepts(op, *c)).fold(0, |s, c| s | 1 << c)
     }
 
     /// Looks for a match at or after `from`. The error means it took too long.
@@ -984,6 +1027,15 @@ impl Program {
                     Some(i) => at += i,
                     None => return Ok(None),
                 }
+            } else if self.starts != u128::MAX && !self.options.sticky {
+                let may = |u: &u16| *u >= 128 || self.starts >> *u & 1 == 1;
+                match text[at..].iter().position(may) {
+                    Some(i) => at += i,
+                    None => return Ok(None),
+                }
+            }
+            if self.anchored && at > 0 {
+                return Ok(None);
             }
             m.saved.fill(None);
             m.trail.clear();

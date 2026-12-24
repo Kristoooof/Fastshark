@@ -170,6 +170,8 @@ pub struct Vm {
     /// The built-in `next` of arrays, which loops need not really call.
     pub array_next: Option<Obj>,
     pub regexes: crate::regex::Cache,
+    /// The text that was searched last, and its characters.
+    pub searched: Option<(Str, Rc<Vec<u16>>)>,
     /// Lists being turned into text, to notice those that contain themselves.
     pub joining: Vec<Obj>,
     /// Minutes that local time is ahead at a moment in seconds since 1970.
@@ -224,6 +226,7 @@ impl Vm {
             random: seed | 1,
             array_next: None,
             regexes: Default::default(),
+            searched: None,
             joining: Vec::new(),
             time_zone: |_| 0,
             language: "en-US".into(),
@@ -488,6 +491,7 @@ impl Vm {
         let r = f(self);
         self.native_depth -= 1;
         self.run_jobs();
+        self.searched = None;
         self.deadline = None;
         r
     }
@@ -914,18 +918,22 @@ impl Vm {
         Err(e)
     }
 
+    #[inline(always)]
     fn pop(&mut self) -> Value {
         self.stack.pop().unwrap_or_default()
     }
 
+    #[inline(always)]
     fn push(&mut self, v: Value) {
         self.stack.push(v);
     }
 
+    #[inline(always)]
     fn top(&self) -> &Value {
         self.stack.last().unwrap_or(&Value::Undefined)
     }
 
+    #[inline(always)]
     fn local(&self, i: u32) -> &Value {
         &self.stack[self.base + i as usize]
     }
@@ -981,13 +989,20 @@ impl Vm {
 
     /// Built-in functions with long loops call this in each round, so they can
     /// be stopped like everything else.
+    #[inline]
     pub fn breathe(&mut self) -> Res<()> {
         self.ticks = self.ticks.wrapping_add(1);
-        if self.ticks & 0xFFF == 0 || long_texts() > self.limits.memory {
-            let over = self.deadline.is_some_and(|d| Instant::now() > d);
-            let asked = self.interrupt.as_ref().is_some_and(|i| i.load(Ordering::Relaxed));
-            self.terminated |= over || asked || self.heap.in_use() > self.limits.memory;
+        if self.ticks & 0xFFF == 0 || self.terminated || long_texts() > self.limits.memory {
+            return self.look_around();
         }
+        Ok(())
+    }
+
+    #[cold]
+    fn look_around(&mut self) -> Res<()> {
+        let over = self.deadline.is_some_and(|d| Instant::now() > d);
+        let asked = self.interrupt.as_ref().is_some_and(|i| i.load(Ordering::Relaxed));
+        self.terminated |= over || asked || self.heap.in_use() > self.limits.memory;
         if self.terminated { Err(self.range_error("Script ran for too long")) } else { Ok(()) }
     }
 
@@ -997,10 +1012,12 @@ impl Vm {
         let Some(frame) = self.frames.last() else { return Ok(Value::Undefined) };
         let mut linked = frame.code.clone();
         let mut upper = self.captures();
+        let mut ops = linked.code.ops.as_ptr();
         macro_rules! reload {
             () => {
                 if let Some(f) = self.frames.last() {
                     linked = f.code.clone();
+                    ops = linked.code.ops.as_ptr();
                     upper = self.captures();
                 }
             };
@@ -1055,7 +1072,10 @@ impl Vm {
             }};
         }
         loop {
-            let op = linked.code.ops[self.pc];
+            // SAFETY: every jump goes to an instruction, and the last one
+            // never goes on.
+            debug_assert!(self.pc < linked.code.ops.len());
+            let op = unsafe { *ops.add(self.pc) };
             self.pc += 1;
             match op {
                 Op::Nop => {}
