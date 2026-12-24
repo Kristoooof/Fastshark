@@ -1272,8 +1272,11 @@ fn run_tasks(vm: &mut Vm) {
     let until = Instant::now() + Duration::from_millis(12);
     while let Some(t) = world(vm).tasks.pop_front() {
         let f = vm.held.get(t).cloned().flatten().unwrap_or(Value::Undefined);
-        vm.release(t);
-        vm.enter(|vm| call_back(vm, &f, &[]));
+        // It is held until the call, as `enter` may collect.
+        vm.enter(|vm| {
+            vm.release(t);
+            call_back(vm, &f, &[]);
+        });
         settle(vm);
         if Instant::now() > until {
             break;
@@ -1302,10 +1305,12 @@ fn run_timers(vm: &mut Vm) {
         let get = |vm: &Vm, i: usize| vm.held.get(i).cloned().flatten().unwrap_or(Value::Undefined);
         let values: Vec<Value> = args.iter().map(|a| get(vm, *a)).collect();
         let callback = get(vm, f);
-        if repeat.is_none() {
-            clear_timer(vm, id);
-        }
-        vm.enter(|vm| call_back(vm, &callback, &values));
+        vm.enter(|vm| {
+            if repeat.is_none() {
+                clear_timer(vm, id);
+            }
+            call_back(vm, &callback, &values);
+        });
         world(vm).depth = 0;
         settle(vm);
     }
@@ -1467,8 +1472,8 @@ fn receive(vm: &mut Vm, m: Msg) {
         Msg::Fetched { id, result } => {
             if let Some(f) = world(vm).requests.remove(&id) {
                 let callback = vm.held.get(f).cloned().flatten().unwrap_or(Value::Undefined);
-                vm.release(f);
                 vm.enter(|vm| {
+                    vm.release(f);
                     let args = host::answer(vm, result);
                     call_back(vm, &callback, &args);
                 });

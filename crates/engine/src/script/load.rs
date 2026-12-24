@@ -576,7 +576,6 @@ pub fn module_arrived(vm: &mut Vm, url: String, result: Loaded) {
                 }
                 Then::Import(held) => {
                     let p = vm.held.get(held).cloned().flatten();
-                    vm.release(held);
                     let Some(Value::Obj(p)) = p else { continue };
                     vm.enter(|vm| match r {
                         Ok(m) => vm.finish_import(m, p),
@@ -585,6 +584,7 @@ pub fn module_arrived(vm: &mut Vm, url: String, result: Loaded) {
                             vm.reject_promise(p, e);
                         }
                     });
+                    vm.release(held);
                 }
             },
         }
