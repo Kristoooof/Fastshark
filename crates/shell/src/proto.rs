@@ -39,6 +39,11 @@ pub enum ToSite {
     Close {
         tab: u64,
     },
+    /// Something happened to a WebSocket of this process.
+    Socket {
+        id: u64,
+        event: SocketEvent,
+    },
     Reply {
         id: u64,
         answer: Answer,
@@ -60,8 +65,29 @@ pub enum ToSite {
 
 wire!(enum ToSite {
     Hello(h), Buffer { id, width, height, handle }, NoBuffer, Open(o), Cancel { tab }, Tab { tab, input },
-    Close { tab }, Reply { id, answer }, Report { id }, Ping, Crash, TryEscape { file, address, other },
+    Close { tab }, Reply { id, answer }, Socket { id, event }, Report { id }, Ping, Crash, TryEscape { file, address, other },
 });
+
+/// What a script does with a WebSocket.
+#[derive(Debug)]
+pub enum SocketAction {
+    Connect { url: Url, page: Url, protocols: Vec<String> },
+    Text(String),
+    Data(Blob),
+    Close(Option<u16>, String),
+    HangUp,
+}
+wire!(enum SocketAction { Connect { url, page, protocols }, Text(t), Data(d), Close(c, r), HangUp });
+
+#[derive(Debug)]
+pub enum SocketEvent {
+    Open(String),
+    Text(String),
+    Data(Blob),
+    Sent(u64),
+    Closed { code: u16, reason: String, clean: bool },
+}
+wire!(enum SocketEvent { Open(p), Text(t), Data(d), Sent(n), Closed { code, reason, clean } });
 
 #[derive(Debug)]
 pub struct Hello {
@@ -183,6 +209,11 @@ pub enum ToBrowser {
         doc: u64,
         event: TabEvent,
     },
+    /// The process chooses the number, which only means something to itself.
+    Socket {
+        id: u64,
+        action: SocketAction,
+    },
     Call {
         id: u64,
         call: Call,
@@ -200,7 +231,7 @@ pub enum ToBrowser {
 
 wire!(enum ToBrowser {
     Frame { tab, doc, buffer, half }, Look { tab, doc, look }, Event { tab, doc, event }, Call { id, call },
-    Report { id, report }, Pong, Confined(yes), Escaped(l),
+    Report { id, report }, Socket { id, action }, Pong, Confined(yes), Escaped(l),
 });
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

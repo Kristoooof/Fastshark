@@ -2384,6 +2384,52 @@ $.storageChanged = (area, key, oldValue, newValue, url) => dispatch(window, trus
 const { localStorage, sessionStorage } = window;
 const { WheelEvent, FocusEvent, InputEvent, ErrorEvent, ProgressEvent, AnimationPlaybackEvent, MessageEvent, SubmitEvent, PopStateEvent, HashChangeEvent, PromiseRejectionEvent, MediaQueryListEvent, StorageEvent, PageTransitionEvent, CSS } = window;
 
+// ---- WebSocket ----
+
+eventClass('CloseEvent', Event, { wasClean: false, code: 0, reason: '' });
+const SOCKETS = new Map(), TELL = Symbol('tell');
+class WebSocket extends EventTarget {
+  #id; #state = 0; #protocol = ''; #waiting = 0; #url; #kind = 'blob';
+  constructor(url, protocols = []) {
+    super(); need(arguments, 1);
+    const p = $.url(String(url), doc.baseURI); if (!p) throw new DOMException(`Failed to construct 'WebSocket': The URL '${url}' is invalid.`, 'SyntaxError');
+    const full = p[0].replace(/^http/, 'ws');
+    if (!/^wss?:/.test(full)) throw new DOMException(`Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. '${full.split(':')[0]}:' is not allowed.`, 'SyntaxError');
+    if (full.includes('#')) throw new DOMException(`Failed to construct 'WebSocket': The URL contains a fragment identifier ('${full.split('#')[1]}'). Fragment identifiers are not allowed in WebSocket URLs.`, 'SyntaxError');
+    const list = typeof protocols === 'string' ? [protocols] : [...protocols].map(String);
+    if (new Set(list).size !== list.length || list.some(n => !/^[!#$%&'*+\-.^_`|~\w]+$/.test(n))) throw new DOMException(`Failed to construct 'WebSocket': The subprotocol '${list.join()}' is invalid.`, 'SyntaxError');
+    this.#url = full; this.#id = $.socket(full, list); SOCKETS.set(this.#id, this);
+  }
+  get url() { return this.#url; } get readyState() { return this.#state; } get protocol() { return this.#protocol; } get extensions() { return ''; } get bufferedAmount() { return this.#waiting; }
+  get binaryType() { return this.#kind; } set binaryType(v) { if (v === 'blob' || v === 'arraybuffer') this.#kind = v; }
+  send(d) {
+    if (!this.#state) throw new DOMException("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", 'InvalidStateError');
+    const b = d instanceof Blob ? d[S] : view(d) || String(d); this.#waiting += typeof b === 'string' ? new TextEncoder().encode(b).length : b.length;
+    if (this.#state === 1) $.socketSend(this.#id, b);
+  }
+  close(code, reason = '') {
+    if (code !== undefined && code !== 1000 && !(code >= 3000 && code < 5000)) throw new DOMException(`Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999. ${code} is neither.`, 'InvalidAccessError');
+    if (new TextEncoder().encode(reason = String(reason)).length > 123) throw new DOMException('The message must not be greater than 123 bytes.', 'SyntaxError');
+    if (this.#state > 1) return;
+    if (!this.#state) { this.#state = 2; $.socketClose(this.#id, undefined, ''); SOCKETS.delete(this.#id); $.task(() => this[TELL]('close', 1006, '', false)); return; }
+    this.#state = 2; $.socketClose(this.#id, code === undefined && reason ? 1000 : code, reason);
+  }
+  [TELL](kind, a, b, c) {
+    if (kind === 'open') { this.#state = 1; this.#protocol = a; dispatch(this, trust(new Event('open')), true); }
+    else if (kind === 'message') { if (this.#state === 1) dispatch(this, trust(new MessageEvent('message', { data: typeof a === 'string' ? a : this.#kind === 'blob' ? new Blob([a]) : a, origin: partsOrigin(this.#url) })), true); }
+    else if (kind === 'sent') this.#waiting = Math.max(0, this.#waiting - a);
+    else {
+      const failed = a === 1006 && !c; this.#state = 3; SOCKETS.delete(this.#id);
+      if (failed) { $.log('error', `WebSocket connection to '${this.#url}' failed: ${b}`); dispatch(this, trust(new Event('error')), true); }
+      dispatch(this, trust(new window.CloseEvent('close', { code: a, reason: failed ? '' : b, wasClean: c })), true);
+    }
+  }
+}
+constants(WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
+handlers(WebSocket.prototype, 'open message error close');
+tagged(WebSocket); expose(WebSocket);
+$.socketEvent = (id, kind, a, b, c) => { const s = SOCKETS.get(id); if (s) s[TELL](kind, a, b, c); };
+
 // ---- Workers ----
 
 if ($.worker) {

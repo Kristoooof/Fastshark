@@ -8,6 +8,7 @@ use crate::dom::{Document, NodeId};
 use crate::layout::image_source;
 use crate::net::{Credentials, Fetch, Fetched};
 use crate::page::Navigation;
+use crate::socket::{self, Action, Connect, Listener};
 use crate::state::{self, Control};
 
 use fastshark_js::object::{HostClass, Kind, Native, Res};
@@ -16,7 +17,7 @@ use fastshark_js::value::{Key, Obj, Str, Value};
 use fastshark_js::vm::{Call, Vm};
 use std::cmp::Reverse;
 use std::sync::mpsc::channel;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use url::{Url, quirks};
 
@@ -1188,6 +1189,70 @@ fn request(vm: &mut Vm, c: Call) -> Res {
     Ok(num(id as f64))
 }
 
+/// `(address, protocols)`: the number of the connection.
+fn socket(vm: &mut Vm, c: Call) -> Res {
+    let Ok(url) = Url::parse(&arg_text(vm, c, 0)?) else { return Err(vm.type_error("Invalid URL")) };
+    let v = vm.arg(c, 1);
+    let protocols = vm.array_items(&v).iter().map(|v| vm.display(v)).collect();
+    let w = world(vm);
+    let id = w.id();
+    let inbox = Mutex::new(w.inbox.clone());
+    let tell = move |e| {
+        let _ = inbox.lock().unwrap_or_else(PoisonError::into_inner).send(Msg::Socket(id, e));
+    };
+    let on = Listener { tell: Box::new(tell), waiting: Box::new(|| 0) };
+    let line = w.engine.net.connect(Connect { url, page: w.url.clone(), protocols }, &w.page.site.partition, on);
+    w.sockets.insert(id, line);
+    Ok(num(id as f64))
+}
+
+/// `(connection, text or bytes)`
+fn socket_send(vm: &mut Vm, c: Call) -> Res {
+    let (id, v) = (number(vm, c, 0)? as u64, vm.arg(c, 1));
+    let a = match bytes_of(vm, &v) {
+        Some(b) => Action::Data(b),
+        None => Action::Text(arg_text(vm, c, 1)?),
+    };
+    if let Some(s) = world(vm).sockets.get(&id) {
+        s.act(a);
+    }
+    NOTHING
+}
+
+/// `(connection, code, reason)`
+fn socket_close(vm: &mut Vm, c: Call) -> Res {
+    let (id, code) = (number(vm, c, 0)? as u64, vm.arg(c, 1));
+    let code = if let Value::Num(n) = code { Some(n as u16) } else { None };
+    let reason = arg_text(vm, c, 2)?;
+    if let Some(s) = world(vm).sockets.get(&id) {
+        s.act(Action::Close(code, reason));
+    }
+    NOTHING
+}
+
+pub fn socket_event(vm: &mut Vm, id: u64, e: socket::Event) {
+    use socket::Event as E;
+    if !world(vm).sockets.contains_key(&id) {
+        return;
+    }
+    vm.enter(|vm| {
+        let (kind, args) = match e {
+            E::Open { protocol } => ("open", vec![text_value(&protocol)]),
+            E::Text(t) => ("message", vec![text_value(&t)]),
+            E::Data(d) => ("message", vec![buffer(vm, d)]),
+            E::Sent(n) => ("sent", vec![num(n as f64)]),
+            E::Closed { code, reason, clean } => {
+                world(vm).sockets.remove(&id);
+                ("close", vec![num(f64::from(code)), text_value(&reason), Value::Bool(clean)])
+            }
+        };
+        let args: Vec<Value> = [num(id as f64), text_value(kind)].into_iter().chain(args).collect();
+        if let Err(e) = super::hook(vm, "socketEvent", &args) {
+            super::report(vm, e);
+        }
+    });
+}
+
 fn cancel(vm: &mut Vm, c: Call) -> Res {
     let id = number(vm, c, 0)? as u64;
     if let Some(held) = world(vm).requests.remove(&id) {
@@ -1560,6 +1625,9 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("request", 9, request),
         ("requestNow", 8, request_now),
         ("cancel", 1, cancel),
+        ("socket", 2, socket),
+        ("socketSend", 2, socket_send),
+        ("socketClose", 3, socket_close),
         ("objectUrl", 2, object_url),
         ("revoke", 1, revoke),
         ("encode", 1, encode),

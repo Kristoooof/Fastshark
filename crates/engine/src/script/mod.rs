@@ -22,6 +22,7 @@ use crate::motion::Animator;
 use crate::net::Fetched;
 use crate::page::{Engine, Navigation, Page, Sheets, View, Wanted, resolve};
 use crate::session::{Effect, Key, Modifiers, Session};
+use crate::socket;
 use crate::state::{self, Control};
 use crate::style::{Dirty, StyleTree};
 use crate::{STACK_SIZE, State, time};
@@ -237,6 +238,7 @@ pub(crate) enum Msg {
     Images,
     /// A message of a script in another thread.
     Packed(worker::To, Vec<u8>),
+    Socket(u64, socket::Event),
 }
 
 /// A stylesheet with the element it comes from.
@@ -362,6 +364,7 @@ pub(crate) struct World {
     over: Option<NodeId>,
     files: Files,
     workers: HashMap<u64, Script>,
+    sockets: HashMap<u64, Box<dyn socket::Line>>,
     /// The number a worker has in the thread that made it.
     parent: Option<(u64, Sender<Msg>)>,
     leaving: bool,
@@ -488,6 +491,7 @@ fn run(
         over: None,
         files: setup.files,
         workers: HashMap::new(),
+        sockets: HashMap::new(),
         parent: setup.worker.as_ref().map(|o| (o.id, o.parent.clone())),
         leaving: false,
         storage: setup.storage,
@@ -1379,6 +1383,7 @@ fn receive(vm: &mut Vm, m: Msg) {
                 report(vm, e);
             }
         }),
+        Msg::Socket(id, e) => host::socket_event(vm, id, e),
         Msg::Images => {
             world(vm).loading_images -= 1;
             images_arrived(vm);

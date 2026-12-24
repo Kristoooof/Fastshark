@@ -6,16 +6,17 @@
 //! started, and every request is held against that.
 
 use crate::os;
-use crate::proto::{Answer, Call, Hello, Kind, Open, Report, TabInput, ToBrowser, ToSite};
+use crate::proto::{Answer, Call, Hello, Kind, Open, Report, SocketAction, SocketEvent, TabInput, ToBrowser, ToSite};
 use crate::shared::Picture;
 use crate::wire::{self, Blob};
 use fastshark_engine::net::{self, Fetch, Request};
 use fastshark_engine::script::storage::{Storage, StoreAnswer, StoreCall};
+use fastshark_engine::socket::{self, Action, Connect, Line, Listener};
 use fastshark_engine::{Engine, STACK_SIZE, Url, cookies, store};
 use std::collections::{HashMap, HashSet};
 use std::io::BufReader;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -24,6 +25,8 @@ use std::time::{Duration, Instant};
 const MAX_MESSAGE: u32 = 64 << 20;
 /// Requests of one process that are answered at the same time.
 const MAX_CALLS: usize = 256;
+/// WebSockets of one process.
+const MAX_SOCKETS: usize = 256;
 /// Messages of one process that wait for the window.
 const MAX_WAITING: usize = 256;
 /// Messages per second, above which a process is slowed down.
@@ -91,6 +94,8 @@ pub struct Site {
     reports: Mutex<HashMap<u64, SyncSender<Report>>>,
     /// Where the documents came from that it was given.
     origins: Mutex<HashSet<String>>,
+    /// Bytes from WebSockets that it has not read yet.
+    queued: Arc<AtomicUsize>,
 }
 
 impl Site {
@@ -203,11 +208,16 @@ impl Sites {
         let (child, from, mut to) = os::spawn(&program)?;
         let (out, messages) = channel::<ToSite>();
         // Writing waits when the process is busy; the window must not.
+        let queued = Arc::new(AtomicUsize::new(0));
+        let written = queued.clone();
         let writer = std::thread::Builder::new().name("site-out".into()).stack_size(256 << 10);
         writer.spawn(move || {
             for m in messages {
                 if wire::write(&mut to, &m).is_err() {
                     return;
+                }
+                if let ToSite::Socket { event, .. } = &m {
+                    written.fetch_sub(size_of_event(event), Ordering::Relaxed);
                 }
             }
         })?;
@@ -226,6 +236,7 @@ impl Sites {
             asked: Mutex::new(None),
             reports: Mutex::default(),
             origins: Mutex::default(),
+            queued,
         });
         let ear = Ear {
             site: Arc::downgrade(&site),
@@ -235,6 +246,7 @@ impl Sites {
             calls: Gate::new(),
             waiting: Gate::new(),
             sessions: self.sessions.clone(),
+            sockets: Mutex::default(),
         };
         std::thread::Builder::new().name("site-in".into()).stack_size(1 << 20).spawn(move || ear.listen(from))?;
         Ok(site)
@@ -288,6 +300,7 @@ struct Ear {
     calls: Arc<Gate>,
     waiting: Arc<Gate>,
     sessions: Sessions,
+    sockets: Mutex<HashMap<u64, Box<dyn Line>>>,
 }
 
 impl Ear {
@@ -298,6 +311,7 @@ impl Ear {
             let Some(site) = self.site.upgrade() else { return };
             match m {
                 ToBrowser::Call { id, call } => self.call(&site, id, call),
+                ToBrowser::Socket { id, action } => self.socket(&site, id, action),
                 ToBrowser::Pong => *lock(&site.asked) = None,
                 ToBrowser::Report { id, report } => {
                     if let Some(tx) = lock(&site.reports).remove(&id) {
@@ -358,6 +372,50 @@ impl Ear {
         site.send(ToSite::Reply { id, answer: quick });
     }
 
+    /// Lines that end with the process, because they are kept in here.
+    fn socket(&self, site: &Arc<Site>, id: u64, action: SocketAction) {
+        let mut all = lock(&self.sockets);
+        let act = match action {
+            SocketAction::Connect { url, page, protocols } => {
+                let own = lock(&site.origins).contains(&origin(&page));
+                let known = matches!(url.scheme(), "ws" | "wss" | "http" | "https");
+                if !own || !known || all.len() >= MAX_SOCKETS || all.contains_key(&id) {
+                    let event = SocketEvent::Closed { code: 1006, reason: String::new(), clean: false };
+                    site.send(ToSite::Socket { id, event });
+                    return;
+                }
+                let (weak, queued) = (Arc::downgrade(site), site.queued.clone());
+                let tell = move |e: socket::Event| {
+                    let Some(site) = weak.upgrade() else { return };
+                    let event = match e {
+                        socket::Event::Open { protocol } => SocketEvent::Open(protocol),
+                        socket::Event::Text(t) => SocketEvent::Text(t),
+                        socket::Event::Data(d) => SocketEvent::Data(Blob(d)),
+                        socket::Event::Sent(n) => SocketEvent::Sent(n),
+                        socket::Event::Closed { code, reason, clean } => SocketEvent::Closed { code, reason, clean },
+                    };
+                    site.queued.fetch_add(size_of_event(&event), Ordering::Relaxed);
+                    site.send(ToSite::Socket { id, event });
+                };
+                let waiting = move || queued.load(Ordering::Relaxed);
+                let on = Listener { tell: Box::new(tell), waiting: Box::new(waiting) };
+                let partition = cookies::partition(&page);
+                all.insert(id, self.engine.net.connect(Connect { url, page, protocols }, &partition, on));
+                return;
+            }
+            SocketAction::HangUp => {
+                all.remove(&id);
+                return;
+            }
+            SocketAction::Text(t) => Action::Text(t),
+            SocketAction::Data(d) => Action::Data(d.0),
+            SocketAction::Close(c, r) => Action::Close(c, r),
+        };
+        if let Some(l) = all.get(&id) {
+            l.act(act);
+        }
+    }
+
     fn store(&self, tab: Option<u64>, call: StoreCall) -> StoreAnswer {
         match tab {
             None => self.engine.storage.answer(call),
@@ -366,6 +424,14 @@ impl Ear {
                 session.map_or(StoreAnswer::Done(false), |s| s.answer(call))
             }
         }
+    }
+}
+
+fn size_of_event(e: &SocketEvent) -> usize {
+    match e {
+        SocketEvent::Text(t) => t.len(),
+        SocketEvent::Data(d) => d.0.len(),
+        _ => 0,
     }
 }
 

@@ -22,7 +22,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 sha2 = "0.11.3"
 svgtypes = "0.16"
 swash = "0.2.11"
-tokio = { version = "1.55.0", default-features = false, features = ["rt-multi-thread", "time"] }
+tokio = { version = "1.55.0", default-features = false, features = ["io-util", "rt-multi-thread", "sync", "time"] }
 unicode-bidi = "0.3"
 url = "2.5.9"
 wuff = "0.2.10"

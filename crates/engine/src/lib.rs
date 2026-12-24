@@ -23,6 +23,7 @@ pub mod paint;
 pub mod script;
 pub mod select;
 pub mod session;
+pub mod socket;
 pub mod state;
 pub mod store;
 pub mod style;

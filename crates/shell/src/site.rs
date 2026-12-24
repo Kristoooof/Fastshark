@@ -3,7 +3,10 @@
 //! files of its own; see `proto` for how it asks for things.
 
 use crate::os;
-use crate::proto::{Answer, Call, Cursor, Hello, Kind, Look, Open, Report, TabEvent, TabInput, ToBrowser, ToSite};
+use crate::proto::{
+    Answer, Call, Cursor, Hello, Kind, Look, Open, Report, SocketAction, SocketEvent, TabEvent, TabInput, ToBrowser,
+    ToSite,
+};
 use crate::shared::Paper;
 use crate::wire::{self, Blob};
 use fastshark_engine::css::color::Color;
@@ -15,6 +18,7 @@ use fastshark_engine::script::storage::{Storage, StoreAnswer, StoreCall};
 use fastshark_engine::script::{self, Input, Mouse, MouseKind, Output, Script, Setup};
 use fastshark_engine::select::{Place, Text};
 use fastshark_engine::session::{Effect, Key, Modifiers, Session};
+use fastshark_engine::socket::{self, Action, Connect, Line, Listener};
 use fastshark_engine::state::{self, Control};
 use fastshark_engine::text::FontContext;
 use fastshark_engine::{Engine, Error, Navigation, Page, STACK_SIZE, State, Url, View, Viewport, page};
@@ -39,6 +43,7 @@ struct Client {
     out: Mutex<os::Writer>,
     waiting: Mutex<HashMap<u64, SyncSender<Answer>>>,
     next: AtomicU64,
+    sockets: Mutex<HashMap<u64, Listener>>,
 }
 
 impl Client {
@@ -61,6 +66,19 @@ impl Client {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner).insert(id, tx);
         self.send(&ToBrowser::Call { id, call });
         rx.recv().unwrap_or(Answer::Refused)
+    }
+
+    fn heard(&self, id: u64, e: SocketEvent) {
+        let e = match e {
+            SocketEvent::Open(protocol) => socket::Event::Open { protocol },
+            SocketEvent::Text(t) => socket::Event::Text(t),
+            SocketEvent::Data(d) => socket::Event::Data(d.0),
+            SocketEvent::Sent(n) => socket::Event::Sent(n),
+            SocketEvent::Closed { code, reason, clean } => socket::Event::Closed { code, reason, clean },
+        };
+        if let Some(l) = self.sockets.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
+            (l.tell)(e);
+        }
     }
 
     fn answered(&self, id: u64, answer: Answer) {
@@ -131,6 +149,38 @@ impl net::Remote for Outside {
 
     fn set_cookie(&self, text: &str, url: &Url) {
         self.0.call(Call::SetCookie { page: url.clone(), text: text.into() });
+    }
+
+    fn connect(&self, c: Connect, on: Listener) -> Box<dyn Line> {
+        let id = self.0.next.fetch_add(1, Ordering::Relaxed);
+        self.0.sockets.lock().unwrap_or_else(PoisonError::into_inner).insert(id, on);
+        let action = SocketAction::Connect { url: c.url, page: c.page, protocols: c.protocols };
+        self.0.send(&ToBrowser::Socket { id, action });
+        Box::new(Wire { client: self.0.clone(), id })
+    }
+}
+
+/// A WebSocket that the browser holds.
+struct Wire {
+    client: Arc<Client>,
+    id: u64,
+}
+
+impl Line for Wire {
+    fn act(&self, a: Action) {
+        let action = match a {
+            Action::Text(t) => SocketAction::Text(t),
+            Action::Data(d) => SocketAction::Data(Blob(d)),
+            Action::Close(c, r) => SocketAction::Close(c, r),
+        };
+        self.client.send(&ToBrowser::Socket { id: self.id, action });
+    }
+}
+
+impl Drop for Wire {
+    fn drop(&mut self) {
+        self.client.sockets.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.id);
+        self.client.send(&ToBrowser::Socket { id: self.id, action: SocketAction::HangUp });
     }
 }
 
@@ -223,7 +273,12 @@ pub fn main() -> ExitCode {
     let Ok((mut from, to)) = os::pipes() else { return ExitCode::FAILURE };
     let confined = os::confine();
     let Ok(ToSite::Hello(hello)) = wire::read(&mut from) else { return ExitCode::FAILURE };
-    let client = Arc::new(Client { out: Mutex::new(to), waiting: Mutex::default(), next: AtomicU64::new(1) });
+    let client = Arc::new(Client {
+        out: Mutex::new(to),
+        waiting: Mutex::default(),
+        next: AtomicU64::new(1),
+        sockets: Mutex::default(),
+    });
     client.send(&ToBrowser::Confined(confined));
     let _ = fastshark_engine::RELEASE.set(os::release_memory);
     let (events, inbox) = channel();
@@ -243,6 +298,7 @@ pub fn main() -> ExitCode {
     loop {
         match wire::read(&mut from) {
             Ok(ToSite::Reply { id, answer }) => client.answered(id, answer),
+            Ok(ToSite::Socket { id, event }) => client.heard(id, event),
             Ok(m) => {
                 let _ = tx.send(Event::Browser(m));
             }
@@ -384,7 +440,7 @@ impl Site {
                 let worked = try_escape(&self.client, &file, &address, &other);
                 self.client.send(&ToBrowser::Escaped(worked));
             }
-            ToSite::Hello(_) | ToSite::Reply { .. } => {}
+            ToSite::Hello(_) | ToSite::Reply { .. } | ToSite::Socket { .. } => {}
         }
     }
 

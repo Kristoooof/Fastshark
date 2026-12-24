@@ -150,7 +150,6 @@ impl ImageData {
 
     /// The file as a `data:` address, for embedding into a drawing.
     pub fn data_url(&self) -> String {
-        const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mime = match self.bytes.as_slice() {
             _ if self.vector => "svg+xml",
             [0x89, ..] => "png",
@@ -158,16 +157,7 @@ impl ImageData {
             [b'G', ..] => "gif",
             _ => "webp",
         };
-        let mut out = format!("data:image/{mime};base64,");
-        for c in self.bytes.chunks(3) {
-            let v = u32::from(c[0]) << 16
-                | u32::from(c.get(1).copied().unwrap_or(0)) << 8
-                | u32::from(c.get(2).copied().unwrap_or(0));
-            for i in 0..4 {
-                out.push(if i > c.len() { '=' } else { DIGITS[(v >> (18 - 6 * i) & 63) as usize] as char });
-            }
-        }
-        out
+        format!("data:image/{mime};base64,{}", crate::net::encode_base64(&self.bytes))
     }
 
     fn decode(&self, w: u32, h: u32) -> Option<Bitmap> {

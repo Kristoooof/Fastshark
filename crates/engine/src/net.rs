@@ -3,13 +3,13 @@
 use crate::cache::{Cache, Entry, policy};
 use crate::cookies::{Jar, Origin, partition};
 use crate::downloads::{Download, Downloads, file_name};
+use crate::socket::{Connect, Line, Listener};
 use crate::time;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::runtime::Runtime;
 use url::Url;
 
 /// Larger responses are refused instead of filling the memory.
@@ -73,9 +73,26 @@ pub struct Response {
 }
 
 /// The network thread and its connections.
-struct Transport {
-    runtime: Runtime,
+pub(crate) struct Transport {
+    pub runtime: tokio::runtime::Runtime,
     client: reqwest::Client,
+    upgrades: OnceLock<reqwest::Client>,
+}
+
+impl Transport {
+    /// For connections that become something else, which only HTTP/1.1 can do.
+    pub fn upgrades(&self) -> &reqwest::Client {
+        self.upgrades.get_or_init(|| {
+            let b = reqwest::Client::builder()
+                .user_agent(user_agent())
+                .http1_only()
+                .redirect(reqwest::redirect::Policy::none())
+                .referer(false)
+                .connect_timeout(Duration::from_secs(15))
+                .pool_max_idle_per_host(0);
+            b.build().unwrap_or_else(|_| self.client.clone())
+        })
+    }
 }
 
 /// Someone else who does the talking. Pages run in processes that cannot
@@ -85,6 +102,7 @@ pub trait Remote: Send + Sync {
     fn fetch(&self, f: &Fetch) -> Result<Fetched, String>;
     fn cookies(&self, url: &Url) -> String;
     fn set_cookie(&self, text: &str, url: &Url);
+    fn connect(&self, c: Connect, on: Listener) -> Box<dyn Line>;
 }
 
 #[derive(Default)]
@@ -168,7 +186,7 @@ pub struct Fetched {
 }
 
 impl Net {
-    fn transport(&self) -> Result<&Transport, String> {
+    pub(crate) fn transport(&self) -> Result<&Transport, String> {
         self.transport.get_or_init(start).as_ref().map_err(Clone::clone)
     }
 
@@ -375,7 +393,7 @@ fn is_simple(name: &str, value: &str) -> bool {
     }
 }
 
-fn header_of(h: &HeaderMap, name: &str) -> String {
+pub(crate) fn header_of(h: &HeaderMap, name: &str) -> String {
     h.get(name).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).unwrap_or_default()
 }
 
@@ -646,7 +664,7 @@ fn start() -> Result<Transport, String> {
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| explain(&e))?;
-    Ok(Transport { runtime, client })
+    Ok(Transport { runtime, client, upgrades: OnceLock::new() })
 }
 
 fn read(mut body: Body) -> Result<Vec<u8>, String> {
@@ -703,7 +721,7 @@ fn is_file(content_type: &str, disposition: &str, status: u16) -> bool {
 }
 
 /// Common network errors in the user's words.
-fn explain(e: &reqwest::Error) -> String {
+pub(crate) fn explain(e: &reqwest::Error) -> String {
     // The useful part is in the causes; the first text only repeats the address.
     let mut causes = Vec::new();
     let mut next = std::error::Error::source(e);
@@ -769,6 +787,19 @@ pub fn percent_decode(s: &str) -> Vec<u8> {
         } else {
             out.push(b[i]);
             i += 1;
+        }
+    }
+    out
+}
+
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let at = |i: usize| u32::from(c.get(i).copied().unwrap_or(0));
+        let v = at(0) << 16 | at(1) << 8 | at(2);
+        for i in 0..4 {
+            out.push(if i > c.len() { '=' } else { DIGITS[(v >> (18 - 6 * i) & 63) as usize] as char });
         }
     }
     out
