@@ -20,6 +20,9 @@ const SOUND: i64 = 300_000;
 const SHORT: i64 = 30_000;
 const RESUME: i64 = 400_000;
 const ENOUGH: i64 = 3_000_000;
+/// From so many bytes on, what was played half a minute ago is let go. Pages
+/// see that in `buffered` and load it again after a jump back.
+const PLENTY: [usize; 2] = [24 << 20, 3 << 20];
 /// Compressed bytes of one film. More is refused, as in other browsers.
 pub const MAX_BYTES: [usize; 2] = [120 << 20, 12 << 20];
 
@@ -949,8 +952,9 @@ fn finish(shared: &Arc<Shared>, on: bool, about: bool) {
 
 /// Lets go of what was played until so many bytes find room.
 fn make_room(f: &mut Feed, now: i64, bytes: usize) -> bool {
-    [&mut f.video, &mut f.audio].into_iter().zip(MAX_BYTES).all(|(t, limit)| {
+    [&mut f.video, &mut f.audio].into_iter().zip(MAX_BYTES.into_iter().zip(PLENTY)).all(|(t, (limit, plenty))| {
         let Some(t) = t else { return true };
+        t.evict(now - 25_000_000, plenty);
         let room = limit.saturating_sub(bytes);
         if t.bytes() > room {
             t.evict(now, room);

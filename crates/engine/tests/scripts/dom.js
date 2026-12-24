@@ -39,3 +39,12 @@ check('escape', () => { const p = document.createElement('div'); p.textContent =
 check('keys', () => [Object.keys(document.createElement('p')).length, JSON.stringify({ e: document.createElement('p') })]);
 check('named', () => { a.id = 'byName'; return [window.byName === a, typeof byName, typeof undefinedName]; });
 check('expando', () => { a.custom = { deep: 1 }; return document.getElementById('byName').custom.deep; });
+check('popover', async () => {
+  document.body.insertAdjacentHTML('beforeend', '<button id=pb popovertarget=pa>x</button><div id=pa popover style="width:50px;height:20px">a<div id=pc popover>c</div></div><div id=pd popover=manual>d</div>');
+  const [a, b, c, d] = ['pa', 'pb', 'pc', 'pd'].map(i => document.getElementById(i)), log = [], see = e => [getComputedStyle(e).display, e.matches(':popover-open')];
+  for (const t of ['beforetoggle', 'toggle']) a.addEventListener(t, e => log.push(t + ' ' + e.oldState + ' ' + e.newState));
+  const r = [a.popover, d.popover, b.popover, see(a), getComputedStyle(a).position]; b.click(); r.push(see(a), a.offsetWidth, a.togglePopover(true)); c.showPopover(); d.showPopover(); r.push(see(a), see(c), see(d));
+  a.hidePopover(); r.push(see(a), c.matches(':popover-open'), see(d)); d.togglePopover(); r.push(see(d)); await new Promise(f => setTimeout(f, 20));
+  for (const f of [() => b.showPopover(), () => document.createElement('div').hidePopover()]) try { f(); } catch (e) { r.push(e.name); }
+  [a, b, d].forEach(e => e.remove()); return [r, log];
+});

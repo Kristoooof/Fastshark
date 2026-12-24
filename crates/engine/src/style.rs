@@ -678,6 +678,8 @@ pub fn compute_again(
             let same_parent = is_root || t.get(up).is_some_and(|p| Arc::ptr_eq(p, &parent)) || quiet.contains(&up);
             !is_forced && !d.nodes.contains(&id) && same_parent
         });
+        // Rules may still say something new about the generated content.
+        let is_checked = old.is_none() || !known;
         let moves = |p: Option<Pseudo>| before.is_some_and(|(_, d)| d.moving.contains(&(id, p)));
         let style = match (old.filter(|_| known), &mut animator) {
             (Some(s), None) => s.clone(),
@@ -711,15 +713,22 @@ pub fn compute_again(
             counters.visit(doc, &flat, id, above.unwrap_or(Document::ROOT), &style);
             for p in [Pseudo::Before, Pseudo::After] {
                 let old = previous.and_then(|t| t.pseudo(id, p));
-                let s = match before.filter(|_| is_same || quiet.contains(&id)) {
+                let s = match before.filter(|_| is_same && !is_checked || quiet.contains(&id)) {
                     Some(_) if moves(Some(p)) => {
                         changed.push(id);
                         let new = animator.as_mut().and_then(|a| a.again((id, Some(p))));
                         new.map(|s| s.style).or_else(|| old.cloned())
                     }
                     Some(_) => old.cloned(),
-                    None => c.pseudo(id, p, &style).map(|s| c.moved(&mut animator, (id, Some(p)), s, &style, old)),
+                    None => {
+                        let s = c.pseudo(id, p, &style).map(|s| c.moved(&mut animator, (id, Some(p)), s, &style, old));
+                        if is_same && s.as_ref() == old { old.cloned() } else { s }
+                    }
                 };
+                let both = s.as_ref().zip(old);
+                if is_same && both.map_or(s.is_some() != old.is_some(), |(a, b)| !Arc::ptr_eq(a, b)) {
+                    changed.push(id);
+                }
                 if let Some(s) = s {
                     counters.visit(doc, &flat, id, id, &s);
                     let text = counters.text(doc, id, &s);

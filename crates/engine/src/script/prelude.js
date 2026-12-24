@@ -571,8 +571,37 @@ class HTMLElement extends Element {
   set draggable(v) { this.setAttribute('draggable', !!v); }
   get offsetParent() { return $.offsetParent(this); }
   attachInternals() { return { setFormValue() {}, setValidity() {}, states: new Set(), form: null }; }
-  togglePopover() {} showPopover() {} hidePopover() {}
+  showPopover() {
+    if (this.popover === null) throw new DOMException("Failed to execute 'showPopover' on 'HTMLElement': Not supported on elements that do not have a valid value for the 'popover' attribute.", 'NotSupportedError');
+    if (POPOVERS.includes(this)) return;
+    if (!this.isConnected) throw new DOMException("Failed to execute 'showPopover' on 'HTMLElement': Invalid on disconnected popover elements.", 'InvalidStateError');
+    if (!dispatch(this, new ToggleEvent('beforetoggle', { cancelable: true, oldState: 'closed', newState: 'open' }), true)) return;
+    // One that closes by itself makes room for the next, unless it is inside.
+    if (this.popover === 'auto') for (const p of [...POPOVERS]) if (p.popover === 'auto' && !p.contains(this)) p.hidePopover();
+    POPOVERS.push(this); this.setAttribute('data-fastshark-popover', ''); toggled(this, 'open');
+  }
+  hidePopover() {
+    if (this.popover === null) throw new DOMException("Failed to execute 'hidePopover' on 'HTMLElement': Not supported on elements that do not have a valid value for the 'popover' attribute.", 'NotSupportedError');
+    const i = POPOVERS.indexOf(this); if (i < 0) return;
+    for (const p of POPOVERS.slice(i + 1).reverse()) if (this.contains(p)) p.hidePopover();
+    dispatch(this, new ToggleEvent('beforetoggle', { oldState: 'open', newState: 'closed' }), true);
+    POPOVERS.splice(POPOVERS.indexOf(this), 1); this.removeAttribute('data-fastshark-popover'); toggled(this, 'closed');
+  }
+  togglePopover(o) { const open = POPOVERS.includes(this), want = typeof o === 'object' && o ? o.force : o; if (open && want !== true) this.hidePopover(); else if (!open && want !== false) this.showPopover(); return POPOVERS.includes(this); }
+  get popover() { const v = this.getAttribute('popover'); return v === null ? null : /^(auto|)$/i.test(v) ? 'auto' : /^hint$/i.test(v) ? 'hint' : 'manual'; }
+  set popover(v) { if (v === null || v === undefined) this.removeAttribute('popover'); else this.setAttribute('popover', v); }
 }
+const POPOVERS = [];
+// Several changes in a row are told as one.
+const TOGGLES = new Map();
+const toggled = (e, to) => {
+  const t = TOGGLES.get(e); if (t) { t.to = to; return; }
+  const n = { from: to === 'open' ? 'closed' : 'open', to }; TOGGLES.set(e, n);
+  $.task(() => { TOGGLES.delete(e); dispatch(e, new ToggleEvent('toggle', { oldState: n.from, newState: n.to }), true); });
+};
+// The user clicked somewhere else, or pressed Escape. Returns whether that closed anything.
+$.dismiss = at => { for (const p of [...POPOVERS].reverse()) if (p.popover !== 'manual' && !(at && (p.contains(at) || at.closest('[popovertarget]')))) { if (p.isConnected) p.hidePopover(); else POPOVERS.splice(POPOVERS.indexOf(p), 1); if (!at) return true; } return false; };
+const popoverOf = b => b && b.getRootNode().getElementById(b.getAttribute('popovertarget'));
 for (const [k, i] of Object.entries({ offsetLeft: 0, offsetTop: 1, offsetWidth: 2, offsetHeight: 3 })) getters(HTMLElement.prototype, { [k]() { return $.offsets(this)[i]; } });
 for (const [k, i] of Object.entries({ clientLeft: 0, clientTop: 1, clientWidth: 2, clientHeight: 3, scrollWidth: 4, scrollHeight: 5 })) getters(Element.prototype, { [k]() { return $.client(this)[i]; } });
 accessor(Element.prototype, 'scrollLeft', function () { return $.scrolled(this)[0]; }, function (v) { $.scrollTo(this, +v || 0, undefined); });
@@ -624,7 +653,7 @@ const element = (name, tagNames, list, extra, Base = HTMLElement) => {
   return c;
 };
 reflect(Element.prototype, 'ariaLabel:s:aria-label ariaExpanded:s:aria-expanded ariaHidden:s:aria-hidden role');
-reflect(HTMLElement.prototype, 'title lang dir accessKey inert:b nonce autofocus:b enterKeyHint inputMode popover');
+reflect(HTMLElement.prototype, 'title lang dir accessKey inert:b nonce autofocus:b enterKeyHint inputMode');
 
 const urlParts = proto => {
   ['origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'].forEach((part, i) => {
@@ -2316,6 +2345,8 @@ const clickOn = (t, e) => {
     return false;
   }
   if (go) activate(t, e);
+  const by = go && t.closest('button[popovertarget],input[popovertarget]'), p = by && popoverOf(by);
+  if (p && p.popover !== null) { const how = by.getAttribute('popovertargetaction'); p.togglePopover(how === 'show' ? true : how === 'hide' ? false : undefined); }
   return go;
 };
 const changed = (e, trusted) => { for (const t of ['input', 'change']) { const x = new Event(t, { bubbles: true, composed: t === 'input' }); x[S].trusted = trusted; dispatch(e, x, trusted); } };

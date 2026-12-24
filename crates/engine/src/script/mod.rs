@@ -843,7 +843,9 @@ impl World {
     fn attribute_changed(&mut self, id: NodeId, name: Option<&str>) {
         self.touched.insert(id);
         if let Some(n) = name {
-            let is_quiet = n.starts_with("data-") || n.starts_with("aria-") || n.starts_with("on");
+            // Those with our name are what `:fullscreen` and the like look at.
+            let is_data = n.starts_with("data-") && !n.starts_with("data-fastshark-");
+            let is_quiet = is_data || n.starts_with("aria-") || n.starts_with("on");
             let is_quiet =
                 is_quiet || matches!(n, "style" | "title" | "alt" | "src" | "srcset" | "value" | "placeholder");
             if is_quiet && !self.traits.attributes.contains(n) {
@@ -1746,6 +1748,7 @@ fn mouse(vm: &mut Vm, m: Mouse) {
         MouseKind::Down => {
             world(vm).pressed = Some(t);
             let e = wrap(vm, t);
+            let _ = hook(vm, "dismiss", std::slice::from_ref(&e));
             let mut allowed = true;
             for kind in ["pointerdown", "mousedown"] {
                 if listens(vm, kind) && still(vm) {
@@ -1866,6 +1869,9 @@ fn key(vm: &mut Vm, k: &Key) {
     let target = focused(vm);
     let init = key_init(k);
     if listens(vm, "keydown") && !fire(vm, &target, "keydown", &init) {
+        return;
+    }
+    if k.key == "Escape" && hook(vm, "dismiss", &[Value::Null]).is_ok_and(|v| v.truthy()) {
         return;
     }
     let types = k.text.is_some() || k.key == "Enter";

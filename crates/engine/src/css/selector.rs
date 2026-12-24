@@ -518,11 +518,13 @@ impl<'a> Parser<'a> {
                 return Some(());
             }
             "active" | "target" | "visited" | "indeterminate" | "invalid" | "user-invalid" | "autofill"
-            | "-webkit-autofill" | "popover-open" | "placeholder-shown" | "open" | "default" | "playing" | "paused" => {
-                Simple::Never
-            }
-            "fullscreen" | "-webkit-full-screen" | "modal" => {
-                let name = if name == "modal" { "data-fastshark-modal" } else { "data-fastshark-fullscreen" };
+            | "-webkit-autofill" | "placeholder-shown" | "open" | "default" | "playing" | "paused" => Simple::Never,
+            "fullscreen" | "-webkit-full-screen" | "modal" | "popover-open" => {
+                let name = match name.as_str() {
+                    "modal" => "data-fastshark-modal",
+                    "popover-open" => "data-fastshark-popover",
+                    _ => "data-fastshark-fullscreen",
+                };
                 Simple::Attr { name: name.into(), op: AttrOp::Exists, value: "".into(), ignore_case: false }
             }
             "required" => {

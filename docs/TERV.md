@@ -47,10 +47,10 @@ ami itt még hiányzik. A Fastshark száma nőni fog; a cél, hogy a különbsé
 
 ## Mi saját, és mi nem
 
-**Saját:** HTML- és CSS-elemző, stílusszámítás, elrendezés, rajzolás, közös tár, felület.
+**Saját:** HTML- és CSS-elemző, stílusszámítás, elrendezés, rajzolás, JavaScript-motor, videólejátszó, közös tár, felület.
 
 **Kész könyvtár:** titkosítás (rustls, aws-lc), HTTP/1.1 és HTTP/2 (reqwest), írásirány (unicode-bidi), ablak (winit), betűk alakítása (swash) és kicsomagolása (wuff),
-képformátumok (image), SVG-rajzolás (resvg), nyilvános végződések listája (psl). Ezek egyike sem böngészőmotor. A titkosítást sajátként megírni veszélyes volna.
+képformátumok (image), a tömörített videó és hang kibontása (rusty_h264, rusty_vp9, rusty_aac, opus-pure), hangeszköz (cpal), SVG-rajzolás (resvg), nyilvános végződések listája (psl). Ezek egyike sem böngészőmotor. A titkosítást sajátként megírni veszélyes volna.
 
 ## Lépések
 
@@ -191,9 +191,37 @@ Az első lap ára nagyrészt a YouTube szkriptje és stíluslapja; ezek közöse
 a táblázatot). A Chromium betöltésben gyorsabb: ugyanabból a helyi
 másolatból nála 1,1, nálunk 3,2 másodperc után jelenik meg a kezdőlap tartalma.
 
-### 7. Videó és hang
-Opus, AAC, VP9, AV1, H.264, lehetőleg az operációs rendszer hardveres dekóderével.
-**Feltétel:** egy YouTube-videó akadozás nélkül végigmegy.
+### 7. Videó és hang – működik, a valódi YouTube-videó próbája hátravan
+H.264, VP9, AAC és Opus; `<video>`, `<audio>`, darabonként érkező film (`MediaSource`), vezérlősáv, teljes képernyő.
+**Feltétel:** egy YouTube-videó akadozás nélkül végigmegy. **Félig teljesül:** a YouTube nyilvános lejátszóprogramja egy
+saját próbafilmet elejétől a végéig, 1200 képből egyet sem kihagyva lejátszik, hanggal, tekeréssel és teljes
+képernyővel. A valódi videóoldalt a fejlesztő gépről nem lehet megnyitni, mert a YouTube ott robotellenőrzést kér; ezt
+egy hétköznapi gépen kell kipróbálni.
+
+- **Mi saját benne:** az MP4- és WebM-olvasó, a pufferelés, az óra, a hangkeverő, a gyorsított lejátszás (a hangmagasság
+  megtartásával), a színek átalakítása és a rajzolás. A tömörített kép és hang kibontása kész, tiszta Rust könyvtár.
+- **Külön szálak:** a dekódolás, a megjelenítés és a hang nem vár a lap szkriptjére, ezért egy elfoglalt oldalon sem akad.
+- **A hang az óra:** a kép ahhoz igazodik, ami éppen a hangszóróban szól. Mérve: 8–20 ezredmásodperc az eltérés.
+- **Biztonság:** a hangeszközt csak a böngésző folyamata nyitja meg. A webhely egy közös memóriába ír, amelyből bármi
+  álljon is benne, csak hang lehet. A teljes képernyőhöz friss kattintás kell, és felirat jelzi, melyik oldal kérte.
+- **Hang csak kattintás után:** egy magától induló film csak elnémítva szólalhat meg.
+- **Memória:** a már látott rész fél perc után elengedhető, a képek memóriája körbejár.
+- **Csak a változás rajzolódik újra.** Két elrendezés közös részei ugyanazok az objektumok, így a különbség olcsón
+  megtalálható. Ez nem csak a videón segít. Egy teszt véletlen módosítások után képpontonként összeveti a teljes rajzzal.
+- **Ellenőrzés:** a `media` próba minden sora egyezik a Chromium válaszával; a Shaka, a dash.js és a hls.js lejátszó is
+  végigviszi a próbafilmeket.
+
+| Lejátszás, 1180 × 800-as ablak, Linux, minden folyamattal | Fastshark | Chromium |
+| --- | ---: | ---: |
+| 1080p, 30 kép/s, VP9: memória | **106 MB** | 531 MB |
+| ugyanaz: egy processzormag terhelése | 52% | 49% |
+| 1080p, 60 kép/s, VP9: memória | **108 MB** | 530 MB |
+| ugyanaz: egy processzormag terhelése | 94% | 74% |
+| A YouTube lejátszója, 720p: memória | **144 MB** | 554 MB |
+| ugyanaz: terhelés rejtett / folyamatosan látható vezérlőkkel | 22% / 69% | 17% / 26% |
+
+Kihagyott kép egyik mérésben sem volt. Itt a Chromium is processzorral dekódolt; ahol a videokártya segíti, ott nála
+kisebb a terhelés.
 
 ### Végig, minden lépésben
 A hivatalos tesztcsomagok (html5lib, Web Platform Tests) fokozatos bevonása, hibakereső bemenetek (fuzzing), és
@@ -213,6 +241,11 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 túl széles oldal vízszintesen nem görgethető. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik. Az áttetsző dobozok egymást fedő
 részei egyenként áttetszők, nem egy képként.
 
+**Videó és hang:** nincs AV1, MP3, Ogg és HDR; ezekről a böngésző megmondja az oldalnak, hogy nem játssza le, így a YouTube
+más formátumot küld. Nincs hardveres dekódolás, ezért 4K-s és 60 képes 1440p-s filmet nem kér a YouTube-tól. Nincs Web Audio, felirat
+a `<track>` elemből, kép a képben, hangeszköz-választás és másolásvédett tartalom. A képernyőt lejátszás közben csak Windowson
+tartja ébren.
+
 **Kezelés:** a lenyíló listában kattintásra a következő elem jön; űrlapmezőben egérrel nem lehet szöveget kijelölni, és
 fájl nem tölthető fel; nincs HTTP-jelszóablak; a letöltés nem folytatható megszakadás után; külön elindított második
 ablak nem menti a sütiket.
@@ -220,4 +253,5 @@ ablak nem menti a sütiket.
 **Szkriptek:** nincs beágyazott oldal (`iframe`), WebGL, `SharedWorker`, service worker, `EventSource` és
 `transferControlToOffscreen`; más webhelyről engedéllyel (`crossorigin`) kért kép is lezárja a rajzvásznat; az élő
 listák (`childNodes`, `getElementsBy…`) pillanatfelvételek; a szkript nem látja, mit jelölt ki a felhasználó az oldalon;
-az `Intl` csak angolul és magyarul pontos; az előzményekhez mentett állapot az oldal újratöltésekor elvész.
+az `Intl` csak angolul és magyarul pontos; egy elrejtett dobozon belüli elem kiszámított
+stílusa (`getComputedStyle`) az alapérték; az előzményekhez mentett állapot az oldal újratöltésekor elvész.

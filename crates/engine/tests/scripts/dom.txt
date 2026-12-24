@@ -37,3 +37,4 @@ escape = "<div title=\"&lt;&quot;&amp;&gt;\">&lt;a&gt; &amp; \"b\" &nbsp;</div>"
 keys = [0,"{\"e\":{}}"]
 named = [true,"object","undefined"]
 expando = 1
+popover = [["auto","manual",null,["none",false],"fixed",["block",true],64,true,["block",true],["block",true],["block",true],["none",false],false,["block",true],["none",false],"NotSupportedError","NotSupportedError"],["beforetoggle closed open","beforetoggle open closed","toggle closed closed"]]

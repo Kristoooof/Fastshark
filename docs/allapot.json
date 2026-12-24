@@ -1,6 +1,6 @@
 {
   "most": 7,
-  "dolog": "Videó, hang, teljes képernyő kész; most a YouTube lejátszójával próbálom",
+  "dolog": "Kész a kiadás; a valódi YouTube-videó próbája a te gépeden van hátra",
   "lepesek": [
     {
       "nev": "Alap",
@@ -35,7 +35,7 @@
     {
       "nev": "Videó és hang",
       "suly": 12,
-      "kesz": 80
+      "kesz": 95
     }
   ]
 }
