@@ -1,6 +1,6 @@
 {
   "most": 6,
-  "dolog": "Kész a 6. lépés minden része; ellenőrzés és kiadás",
+  "dolog": "A 6. lépés kész; a videó és a hang következik",
   "lepesek": [
     {
       "nev": "Alap",
@@ -30,7 +30,7 @@
     {
       "nev": "Webalkalmazások",
       "suly": 20,
-      "kesz": 92
+      "kesz": 100
     },
     {
       "nev": "Videó és hang",
