@@ -471,6 +471,8 @@ impl Site {
                 history: o.history,
                 storage: Arc::new(Storage::remote(move |c| client.store(Some(id), c))),
                 verify: false,
+                worker: None,
+                files: Default::default(),
             };
             t.script = script::start(self.engine.clone(), page.clone(), setup, Arc::new(sink));
         }

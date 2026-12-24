@@ -11,6 +11,7 @@ pub mod storage;
 mod style;
 #[cfg(test)]
 mod tests;
+mod worker;
 
 use crate::css::selector::{Pseudo, Selector, Traits};
 use crate::css::sheet::{MediaQuery, Stylesheet, Viewport};
@@ -33,7 +34,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -177,7 +178,14 @@ pub struct Setup {
     pub storage: storage::Shared,
     /// Checks every layout against one made from the start. For tests.
     pub verify: bool,
+    /// Set if this is no page at all.
+    pub worker: Option<worker::Origin>,
+    pub files: Files,
 }
+
+/// Files that scripts made, with their type, by address. A page and its
+/// workers have the same.
+pub type Files = Arc<Mutex<HashMap<String, (String, Vec<u8>)>>>;
 
 /// Whether the page has anything to run.
 pub fn is_needed(page: &Page) -> bool {
@@ -209,11 +217,26 @@ pub fn start(engine: Arc<Engine>, page: Arc<Page>, setup: Setup, sink: Sink) -> 
 pub(crate) enum Msg {
     Input(Input),
     Stop,
-    Script { ticket: u64, result: load::Loaded },
-    Module { url: String, result: load::Loaded },
-    Sheet { node: NodeId, key: u64, sheets: Option<Sheets> },
-    Fetched { id: u64, result: Result<Fetched, String> },
+    Script {
+        ticket: u64,
+        result: load::Loaded,
+    },
+    Module {
+        url: String,
+        result: load::Loaded,
+    },
+    Sheet {
+        node: NodeId,
+        key: u64,
+        sheets: Option<Sheets>,
+    },
+    Fetched {
+        id: u64,
+        result: Result<Fetched, String>,
+    },
     Images,
+    /// A message of a script in another thread.
+    Packed(worker::To, Vec<u8>),
 }
 
 /// A stylesheet with the element it comes from.
@@ -337,7 +360,11 @@ pub(crate) struct World {
 
     pressed: Option<NodeId>,
     over: Option<NodeId>,
-    objects: HashMap<String, (String, Vec<u8>)>,
+    files: Files,
+    workers: HashMap<u64, Script>,
+    /// The number a worker has in the thread that made it.
+    parent: Option<(u64, Sender<Msg>)>,
+    leaving: bool,
     storage: storage::Shared,
 }
 
@@ -459,7 +486,10 @@ fn run(
         canvases: HashMap::new(),
         pressed: None,
         over: None,
-        objects: HashMap::new(),
+        files: setup.files,
+        workers: HashMap::new(),
+        parent: setup.worker.as_ref().map(|o| (o.id, o.parent.clone())),
+        leaving: false,
         storage: setup.storage,
     };
     vm.hold(Value::Obj(dollar));
@@ -472,6 +502,11 @@ fn run(
     world(&mut vm).note(Document::ROOT, true);
     let ok = vm.enter(|vm| {
         host::install(vm, dollar)?;
+        if let Some(o) = &setup.worker {
+            let about = vec![text_value(o.url.as_str()), text_value(&o.name), Value::Bool(o.module)];
+            let about = Value::Obj(vm.new_array(about));
+            nodes::put(vm, dollar, "worker", about);
+        }
         let Some(code) = prelude() else { return Ok(Value::Undefined) };
         let f = vm.run_code(code)?;
         vm.call(&f, Value::Undefined, &[Value::Obj(dollar)])
@@ -483,7 +518,15 @@ fn run(
     }
     vm.collect(&[]);
     vm.heap.shrink();
-    load::begin(&mut vm);
+    match &setup.worker {
+        Some(o) => {
+            worker::begin(&mut vm, o);
+            if !o.module {
+                vm.enter(|vm| hook(vm, "begun", &[]).map(drop)).unwrap_or_default();
+            }
+        }
+        None => load::begin(&mut vm),
+    }
     event_loop(&mut vm, messages);
 }
 
@@ -879,7 +922,7 @@ impl World {
             if url.scheme() != "blob" {
                 return true;
             }
-            let file = self.objects.get(url.as_str()).map(|(_, bytes)| bytes.clone());
+            let file = self.file(url).map(|(_, bytes)| bytes);
             self.page.put_image(source, file.and_then(ImageData::new));
             self.loading_images += 1;
             let _ = self.inbox.send(Msg::Images);
@@ -1020,6 +1063,9 @@ impl World {
     }
 
     fn needs_frame(&self) -> bool {
+        if self.parent.is_some() {
+            return false;
+        }
         self.visible && (self.wants_frame || self.changed || self.sheets_changed || !self.shown)
             || self.motion_due().is_some_and(|t| t <= Instant::now())
     }
@@ -1068,9 +1114,14 @@ fn event_loop(vm: &mut Vm, messages: &Receiver<Msg>) {
         if w.needs_frame() && w.next_frame <= Instant::now() {
             frame(vm);
         }
-        load::proceed(vm);
+        if world(vm).parent.is_none() {
+            load::proceed(vm);
+        }
         settle(vm);
         let w = world(vm);
+        if w.leaving {
+            return;
+        }
         match w.quiet {
             Some(t) if t <= Instant::now() => {
                 w.rest();
@@ -1322,6 +1373,12 @@ fn receive(vm: &mut Vm, m: Msg) {
                 });
             }
         }
+        Msg::Packed(to, bytes) => vm.enter(|vm| {
+            let args = worker::arguments(vm, to, bytes);
+            if let Err(e) = hook(vm, "received", &args) {
+                report(vm, e);
+            }
+        }),
         Msg::Images => {
             world(vm).loading_images -= 1;
             images_arrived(vm);

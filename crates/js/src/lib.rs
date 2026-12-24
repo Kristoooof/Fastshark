@@ -6,6 +6,7 @@
 pub mod ast;
 pub mod bigint;
 pub mod builtins;
+pub mod clone;
 pub mod code;
 pub mod compiler;
 pub mod convert;

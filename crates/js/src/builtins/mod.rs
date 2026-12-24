@@ -18,7 +18,7 @@ mod object;
 mod promise;
 mod regexp;
 mod string;
-mod typed;
+pub(crate) mod typed;
 
 pub fn install(vm: &mut Vm) {
     vm.scoped(&[], |vm| {

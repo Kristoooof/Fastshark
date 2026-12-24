@@ -140,7 +140,7 @@ pub fn install(vm: &mut Vm) {
     }
 }
 
-fn proto_of(e: Element) -> Proto {
+pub fn proto_of(e: Element) -> Proto {
     match e {
         Element::I8 => Proto::I8,
         Element::U8 => Proto::U8,

@@ -92,6 +92,11 @@ pub struct Loader {
 }
 
 impl Loader {
+    /// Compiled code stays there for other tabs as long as somebody has it.
+    pub fn keep(&mut self, c: Arc<Code>) {
+        self.codes.push(c);
+    }
+
     pub fn has_work(&self) -> bool {
         let ready = |j: Option<&Job>| j.is_some_and(|j| !matches!(j.state, State::Waiting));
         ready(self.queue.front()) || ready(self.deferred.front()) || self.free.iter().any(|j| ready(Some(j)))
@@ -122,7 +127,7 @@ fn type_of(doc: &Document, n: NodeId) -> Option<Type> {
     }
 }
 
-fn compile(name: &str, text: &str, module: bool) -> Loaded {
+pub fn compile(name: &str, text: &str, module: bool) -> Loaded {
     let source = Source::new(name, text);
     let code = parser::parse(&source.text, module).and_then(|p| compiler::compile(&p, source.clone()));
     if source.text.len() > 1 << 20 {
@@ -152,7 +157,7 @@ fn shared(
     site.scripts.get(key, &engine.store.counters, fetch, build).map_err(|e| e.to_string())
 }
 
-fn external(engine: &Engine, site: &Site, page: &Url, url: &Url, module: bool) -> Loaded {
+pub fn external(engine: &Engine, site: &Site, page: &Url, url: &Url, module: bool) -> Loaded {
     let key = format!("{}{url}", if module { "module " } else { "" });
     shared(engine, site, &key, url.as_str(), module, || {
         // Modules of other sites need their permission, as in `fetch`.
@@ -479,6 +484,9 @@ fn advance(vm: &mut Vm, to: Ready) {
 impl World {
     /// When to look at the state of loading again without being asked.
     pub fn patience(&self) -> Option<Instant> {
+        if self.parent.is_some() {
+            return None;
+        }
         let l = &self.loader;
         let idle = l.queue.is_empty() && l.deferred.is_empty();
         let calm = l.settled && l.waiting == 0 && self.loading_images == 0;

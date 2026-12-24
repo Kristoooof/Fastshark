@@ -5,6 +5,7 @@
 'use strict';
 const window = globalThis;
 const { document: doc } = $;
+if ($.worker) $.before = new Set(Object.getOwnPropertyNames(window));
 const LISTENERS = Symbol('listeners'), HANDLERS = Symbol('handlers'), CACHE = Symbol('cache');
 const hidden = (o, name, value) => Object.defineProperty(o, name, { value, writable: true, configurable: true });
 const define = (name, value) => hidden(window, name, value);
@@ -159,7 +160,7 @@ const report = error => {
   const e = new ErrorEvent('error', { message, error, cancelable: true, filename: '', lineno: 0, colno: 0 });
   const place = error instanceof Error && /\n\s+at (?:.*\()?(.*?):(\d+):(\d+)\)?/.exec(error.stack || '');
   if (place) [e.filename, e.lineno, e.colno] = [place[1], +place[2], +place[3]];
-  if (dispatch(window, e)) $.log('error', error instanceof Error ? 'Uncaught ' + (error.stack || message) : message);
+  if (dispatch(window, e)) { if ($.worker) return $.toParent($.pack([message, e.filename, e.lineno, e.colno]), true); $.log('error', error instanceof Error ? 'Uncaught ' + (error.stack || message) : message); }
 };
 
 const invoke = (t, e, state, capture, trusted) => {
@@ -1713,32 +1714,52 @@ const trust = e => { e[S].trusted = true; return e; };
 
 // ---- Copies, bytes and texts ----
 
-const NOT_CLONED = new Set([Function, WeakMap, WeakSet, WeakRef]);
+const NOT_CLONED = [Promise, WeakMap, WeakSet, WeakRef];
+const refuse = v => { throw new DOMException(`${typeof v === 'object' ? Object.prototype.toString.call(v) : typeof v === 'symbol' ? String(v) : v} could not be cloned.`, 'DataCloneError'); };
+// Says how to describe objects that are not part of the language. `ports` are
+// those that go along; `kept` collects what stays in this thread.
+const describer = (ports, kept) => v => {
+  if (typeof v !== 'object' || $.isNode(v) || NOT_CLONED.some(c => v instanceof c)) refuse(v);
+  if (v instanceof MessagePort) { const i = ports.indexOf(v); if (i < 0) throw new DOMException('A MessagePort could not be cloned because it was not transferred.', 'DataCloneError'); return ['port', i]; }
+  if (kept && (v instanceof Blob || v instanceof DOMException || v instanceof ImageBitmap)) return ['#', kept.push(v) - 1];
+  if (v instanceof File) return ['File', [v.type, v[S], v.name, v.lastModified]];
+  if (v instanceof Blob) return ['Blob', [v.type, v[S]]];
+  if (v instanceof DOMException) return ['DOMException', [v.message, v.name]];
+  if (v instanceof ImageData) return ['ImageData', [v.data, v.width, v.height]];
+  if (v instanceof ImageBitmap) return ['ImageBitmap', v.width && v.height ? v[CTX].getContext('2d').getImageData(0, 0, v.width, v.height) : null];
+  if (v instanceof DOMMatrixReadOnly) return ['DOMMatrix', [...v.toFloat64Array()]];
+  if (v instanceof DOMRectReadOnly) return ['DOMRect', [v.x, v.y, v.width, v.height]];
+  if (v instanceof DOMPoint) return ['DOMPoint', [v.x, v.y, v.z, v.w]];
+  if (v instanceof EventTarget || v instanceof Event || v instanceof ReadableStream || v === window) refuse(v);
+};
+const reviver = (ports, kept) => (name, d) => {
+  switch (name) {
+    case '#': return kept[d];
+    case 'port': return ports[d];
+    case 'Blob': return new Blob([d[1]], { type: d[0] });
+    case 'File': return new File([d[1]], d[2], { type: d[0], lastModified: d[3] });
+    case 'DOMException': return new DOMException(...d);
+    case 'ImageData': return new ImageData(...d);
+    case 'ImageBitmap': return d ? new ImageBitmap(S, d, 0, 0, d.width, d.height) : null;
+    case 'DOMMatrix': return new DOMMatrix(d); case 'DOMRect': return new DOMRect(...d); case 'DOMPoint': return new DOMPoint(...d);
+  }
+};
+const transferOf = o => { const list = Array.isArray(o) ? o : o && typeof o === 'object' && o.transfer !== undefined ? [...o.transfer] : []; if (new Set(list).size !== list.length) throw new DOMException('An ArrayBuffer is duplicated in the transfer list.', 'DataCloneError'); return list; };
+const giveAway = list => { for (const o of list) if (o instanceof ArrayBuffer) $.detach(o); else if (o instanceof ImageBitmap) o.close(); };
 const structuredClone = (v, options) => {
-  const seen = new Map();
-  const copy = v => {
-    if (typeof v === 'function' || typeof v === 'symbol') throw new DOMException(`${String(v)} could not be cloned.`, 'DataCloneError');
-    if (typeof v !== 'object' || v === null) return v;
-    if (seen.has(v)) return seen.get(v);
-    if ($.isNode(v) || NOT_CLONED.has(v.constructor) || v instanceof Promise) throw new DOMException(`${Object.prototype.toString.call(v)} could not be cloned.`, 'DataCloneError');
-    let r;
-    if (Array.isArray(v)) { r = new Array(v.length); seen.set(v, r); for (const k of Object.keys(v)) r[k] = copy(v[k]); return r; }
-    if (v instanceof Date) r = new Date(v.getTime());
-    else if (v instanceof RegExp) r = new RegExp(v.source, v.flags);
-    else if (v instanceof Map) { r = new Map(); seen.set(v, r); for (const [k, x] of [...v]) r.set(copy(k), copy(x)); return r; }
-    else if (v instanceof Set) { r = new Set(); seen.set(v, r); for (const x of [...v]) r.add(copy(x)); return r; }
-    else if (v instanceof ArrayBuffer) r = v.slice(0);
-    else if (ArrayBuffer.isView(v)) { const b = copy(v.buffer); r = v instanceof DataView ? new DataView(b, v.byteOffset, v.byteLength) : new v.constructor(b, v.byteOffset, v.length); }
-    else if (v instanceof Blob) r = v;
-    else if (v instanceof Boolean || v instanceof Number || v instanceof String) r = Object(v.valueOf());
-    else if (v instanceof Error) { r = new ({ EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError }[v.name] || Error)(v.message); r.stack = v.stack; seen.set(v, r); if ('cause' in v) r.cause = copy(v.cause); return r; }
-    else { r = {}; seen.set(v, r); for (const k of Object.keys(v)) r[k] = copy(v[k]); return r; }
-    seen.set(v, r);
-    return r;
-  };
-  return copy(v);
+  if (typeof v !== 'object' && typeof v !== 'function' && typeof v !== 'symbol' || v === null) return v;
+  const kept = [], list = transferOf(options);
+  const b = $.pack(v, describer([], kept)); giveAway(list);
+  return $.unpack(b, reviver([], kept));
 };
 define('structuredClone', structuredClone);
+// A message for another thread: the value, and the numbers of its ports.
+const packed = (v, list) => {
+  const ports = list.filter(o => o instanceof MessagePort);
+  const body = $.pack(v, describer(ports)); giveAway(list);
+  return $.pack([ports.map(p => p.send()), body]);
+};
+const unpacked = b => { const [ids, body] = $.unpack(b), ports = ids.map(id => MessagePort.receive(id)); return [$.unpack(body, reviver(ports)), ports]; };
 
 const view = b => b instanceof ArrayBuffer ? new Uint8Array(b) : ArrayBuffer.isView(b) ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength) : null;
 class TextEncoder {
@@ -2013,16 +2034,71 @@ constants(XMLHttpRequest, { UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 
 handlers(XMLHttpRequest.prototype, 'readystatechange');
 expose(XMLHttpRequestEventTarget, XMLHttpRequestUpload, XMLHttpRequest);
 
+const PORTS = new Map();
 class MessagePort extends EventTarget {
-  constructor(k) { super(); if (k !== S) illegal(); this.other = null; this.closed = false; Object.defineProperties(this, { other: { enumerable: false }, closed: { enumerable: false } }); }
-  postMessage(m) { const o = this.other; if (!o || o.closed) return; m = structuredClone(m); $.task(() => { if (!o.closed) dispatch(o, new MessageEvent('message', { data: m }), true); }); }
-  start() {} close() { this.closed = true; }
+  // Either `other` is in this thread, or `id` stands for a way to another.
+  #other = null; #id = 0; #open = false; #waiting = []; #closed = false;
+  constructor(k) { super(); if (k !== S) illegal(); }
+  static pair() { const a = new MessagePort(S), b = new MessagePort(S); a.#other = b; b.#other = a; return [a, b]; }
+  static receive(id) { const p = new MessagePort(S); p.#id = id; PORTS.set(id, p); $.takePort(id); return p; }
+  send() {
+    if (this.#closed) throw new DOMException('Port is already neutered.', 'DataCloneError');
+    this.#closed = true;
+    if (!this.#other) { PORTS.delete(this.#id); $.leavePort(this.#id); return this.#id; }
+    const o = this.#other, [a, b] = $.newPorts();
+    o.#other = null; o.#id = a; PORTS.set(a, o); $.takePort(a);
+    for (const w of this.#waiting) $.sendPort(a, packed(w.data, w.ports));
+    this.#other = null; this.#waiting = [];
+    return b;
+  }
+  postMessage(m, transfer) {
+    if (this.#closed) return;
+    const list = transferOf(transfer); if (list.includes(this)) throw new DOMException('Port at index 0 contains the source port.', 'DataCloneError');
+    const o = this.#other; if (!o) { if (this.#id) $.sendPort(this.#id, packed(m, list)); return; }
+    if (list.length) { const [data, ports] = unpacked(packed(m, list)); o.take({ data, ports }); } else o.take({ data: structuredClone(m), ports: [] });
+  }
+  take(m) { if (this.#closed) return; if (this.#open) $.task(() => { if (!this.#closed) this.tell(m); }); else this.#waiting.push(m); }
+  tell(m) { dispatch(this, trust(new MessageEvent('message', m)), true); }
+  start() { if (this.#open) return; this.#open = true; const all = this.#waiting; this.#waiting = []; all.forEach(m => this.take(m)); }
+  close() { if (this.#closed) return; this.#closed = true; if (this.#id) { PORTS.delete(this.#id); $.closePort(this.#id); } }
 }
-handlers(MessagePort.prototype, 'message messageerror');
-class MessageChannel { constructor() { this.port1 = new MessagePort(S); this.port2 = new MessagePort(S); this.port1.other = this.port2; this.port2.other = this.port1; } }
-class BroadcastChannel extends EventTarget { constructor(name) { super(); this.name = String(name); } postMessage() {} close() {} }
+handlers(MessagePort.prototype, 'messageerror');
+accessor(MessagePort.prototype, 'onmessage', function () { return handlerOf(this, 'message'); }, function (f) { if (!this[HANDLERS]) hidden(this, HANDLERS, {}); this[HANDLERS].onmessage = f; this.start(); });
+class MessageChannel { constructor() { [this.port1, this.port2] = MessagePort.pair(); } }
+const CHANNELS = new Map();
+class BroadcastChannel extends EventTarget {
+  #id;
+  constructor(name) { super(); if (!arguments.length) need(arguments, 1); this.name = String(name); this.#id = $.openChannel(this.name); CHANNELS.set(this.#id, this); }
+  postMessage(m) { if (!this.#id) throw new DOMException('Channel is closed', 'InvalidStateError'); $.sendChannel(this.#id, packed(m, [])); }
+  close() { if (this.#id) { $.closeChannel(this.#id); CHANNELS.delete(this.#id); this.#id = 0; } }
+}
 handlers(BroadcastChannel.prototype, 'message messageerror');
-expose(MessagePort, MessageChannel, BroadcastChannel);
+const WORKERS = new Map();
+class Worker extends EventTarget {
+  #id;
+  constructor(url, o = {}) {
+    super(); need(arguments, 1);
+    const p = $.url(String(url), $.worker ? location.href : doc.baseURI); if (!p) throw new DOMException(`Failed to construct 'Worker': Script at '${url}' cannot be accessed.`, 'SyntaxError');
+    if (!/^(blob|data):/.test(p[0]) && p[1] !== partsOrigin(doc.URL)) throw new DOMException(`Failed to construct 'Worker': Script at '${p[0]}' cannot be accessed from origin '${partsOrigin(doc.URL)}'.`, 'SecurityError');
+    this.#id = $.newWorker(p[0], o && o.type === 'module', o && o.name || '');
+    if (this.#id) WORKERS.set(this.#id, this); else $.task(() => dispatch(this, new Event('error')));
+  }
+  postMessage(m, transfer) { if (this.#id) $.toWorker(this.#id, packed(m, transferOf(transfer))); }
+  terminate() { if (this.#id) { $.stopWorker(this.#id); WORKERS.delete(this.#id); this.#id = 0; } }
+}
+handlers(Worker.prototype, 'message messageerror error');
+expose(MessagePort, MessageChannel, BroadcastChannel, Worker);
+let early = $.worker ? [] : null;
+const arrived = (target, b) => { const [data, ports] = unpacked(b); return new MessageEvent('message', { data, ports }); };
+$.received = (kind, id, b) => {
+  if (kind === 'me') { if (early) early.push(b); else dispatch(window, trust(arrived(window, b)), true); return; }
+  if (kind === 'port') { const p = PORTS.get(id); if (p) { const [data, ports] = unpacked(b); p.take({ data, ports }); } return; }
+  if (kind === 'channel') { const c = CHANNELS.get(id); if (c) { const e = arrived(c, b); e.origin === undefined || Object.defineProperty(e, 'origin', { value: location.origin }); dispatch(c, trust(e), true); } return; }
+  const w = WORKERS.get(id); if (!w) return;
+  if (kind === 'worker') return void dispatch(w, trust(arrived(w, b)), true);
+  const [message, filename, lineno, colno] = $.unpack(b), e = new ErrorEvent('error', { message, filename, lineno, colno, cancelable: true });
+  if (dispatch(w, e)) $.log('error', `${message} (${filename}:${lineno}:${colno})`);
+};
 define('postMessage', (m, target) => { const to = typeof target === 'object' && target ? target.targetOrigin : target; if (to && to !== '*' && to !== '/' && partsOrigin(to) !== location.origin) return; m = structuredClone(m); $.task(() => dispatch(window, trust(new MessageEvent('message', { data: m, origin: location.origin, source: window })), true)); });
 
 // ---- The window ----
@@ -2033,7 +2109,7 @@ handlers(Window.prototype, GLOBAL_EVENTS + ' afterprint beforeprint beforeunload
 Object.setPrototypeOf(window, Window.prototype);
 expose(Window);
 tagged(Window);
-for (const k of ['window', 'self', 'frames', 'parent', 'top']) Object.defineProperty(window, k, { value: window, writable: k !== 'window' && k !== 'top', configurable: k !== 'window' && k !== 'top', enumerable: true });
+for (const k of ['window', 'self', 'frames', 'parent', 'top']) Object.defineProperty(window, k, { value: window, writable: k !== 'window' && k !== 'top', configurable: !!$.worker || k !== 'window' && k !== 'top', enumerable: true });
 define('document', doc);
 Object.assign(window, { name: '', closed: false, opener: null, length: 0, frameElement: null, status: '', origin: location.origin, isSecureContext: $.secure, crossOriginIsolated: false, external: {}, offscreenBuffering: true });
 for (const k of ['locationbar', 'menubar', 'personalbar', 'scrollbars', 'statusbar', 'toolbar']) define(k, { visible: true });
@@ -2307,4 +2383,32 @@ $.readyChanged = state => {
 $.storageChanged = (area, key, oldValue, newValue, url) => dispatch(window, trust(new StorageEvent('storage', { key, oldValue, newValue, url, storageArea: area ? sessionStorage : localStorage })), true);
 const { localStorage, sessionStorage } = window;
 const { WheelEvent, FocusEvent, InputEvent, ErrorEvent, ProgressEvent, AnimationPlaybackEvent, MessageEvent, SubmitEvent, PopStateEvent, HashChangeEvent, PromiseRejectionEvent, MediaQueryListEvent, StorageEvent, PageTransitionEvent, CSS } = window;
+
+// ---- Workers ----
+
+if ($.worker) {
+  // A worker has no document. What scripts may see of the rest is listed here.
+  const keep = new Set('AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ReadableStream Request Response TextDecoder TextEncoder TextMetrics TransformStream URL URLSearchParams WebSocket Worker WritableStream XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' '));
+  for (const k of Object.getOwnPropertyNames(window)) if (!$.before.has(k) && !keep.has(k) && !k.startsWith('IDB')) delete window[k];
+  class WorkerGlobalScope extends EventTarget { constructor() { super(); illegal(); } }
+  class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}
+  class WorkerLocation { toString() { return this.href; } }
+  class WorkerNavigator {}
+  handlers(WorkerGlobalScope.prototype, 'error languagechange offline online rejectionhandled unhandledrejection');
+  handlers(DedicatedWorkerGlobalScope.prototype, 'message messageerror');
+  Object.setPrototypeOf(window, DedicatedWorkerGlobalScope.prototype);
+  Object.setPrototypeOf(Navigator.prototype, WorkerNavigator.prototype);
+  const [address, name, module] = $.worker, place = $.url(address, 'about:blank') || [address, '', '', '', '', '', '', '', '', ''];
+  const where = new WorkerLocation();
+  ['href', 'origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'].forEach((k, i) => { if (!/name$|word$/.test(k) || k === 'hostname' || k === 'pathname') Object.defineProperty(where, k, { value: place[i], enumerable: true }); });
+  if (address.startsWith('blob:')) Object.defineProperty(where, 'origin', { value: location.origin, enumerable: true });
+  define('location', where); define('name', name);
+  define('postMessage', (m, transfer) => $.toParent(packed(m, transferOf(transfer)), false));
+  define('close', () => { $.leave(); });
+  define('importScripts', (...all) => { if (module) throw new TypeError("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts()."); for (const u of all.map(u => { const p = $.url(String(u), /^(blob|data):/.test(address) ? doc.baseURI : address); if (!p) throw new DOMException(`The URL '${u}' is invalid.`, 'SyntaxError'); return p[0]; })) $.importNow(u); });
+  [WorkerGlobalScope, DedicatedWorkerGlobalScope, WorkerLocation, WorkerNavigator].forEach(c => { tagged(c); expose(c); });
+  const begin = () => { const all = early; early = null; for (const b of all) $.received('me', 0, b); };
+  $.importScript = u => { const f = (0, eval)('u => import(u)'); f(u).then(begin, x => { report(x); begin(); }); };
+  $.begun = begin;
+}
 })

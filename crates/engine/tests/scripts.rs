@@ -27,6 +27,8 @@ fn console(html: &str) -> Vec<String> {
         history: 1,
         storage: Default::default(),
         verify: true,
+        worker: None,
+        files: Default::default(),
     };
     let sink = move |o| drop(tx.lock().expect("sink").send(o));
     let script = script::start(engine, page, setup, Arc::new(sink)).expect("thread");

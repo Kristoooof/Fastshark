@@ -15,8 +15,8 @@ use fastshark_js::realm::Proto;
 use fastshark_js::value::{Key, Obj, Str, Value};
 use fastshark_js::vm::{Call, Vm};
 use std::cmp::Reverse;
-use std::sync::Arc;
 use std::sync::mpsc::channel;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 use url::{Url, quirks};
 
@@ -1157,14 +1157,14 @@ impl Job {
 
 /// Files that a script made itself.
 fn own_object(w: &World, url: &Url) -> Option<Fetched> {
-    let (kind, body) = w.objects.get(url.as_str())?;
+    let (kind, body) = w.file(url)?;
     Some(Fetched {
         url: url.clone(),
         redirected: false,
         status: 200,
         status_text: "OK".into(),
-        headers: vec![("content-type".into(), kind.clone())],
-        body: body.clone(),
+        headers: vec![("content-type".into(), kind)],
+        body,
         opaque: false,
     })
 }
@@ -1238,13 +1238,13 @@ fn object_url(vm: &mut Vm, c: Call) -> Res {
     let w = world(vm);
     let name: String = r.iter().map(|b| format!("{b:02x}")).collect();
     let u = format!("blob:{}/{name}", w.url.origin().ascii_serialization());
-    w.objects.insert(u.clone(), (kind, bytes));
+    w.files.lock().unwrap_or_else(PoisonError::into_inner).insert(u.clone(), (kind, bytes));
     Ok(text_value(&u))
 }
 
 fn revoke(vm: &mut Vm, c: Call) -> Res {
     let u = arg_text(vm, c, 0)?;
-    world(vm).objects.remove(&u);
+    world(vm).files.lock().unwrap_or_else(PoisonError::into_inner).remove(&u);
     NOTHING
 }
 
@@ -1577,6 +1577,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
     vm.methods(o, all);
     vm.methods(o, super::canvas::NATIVES);
     vm.methods(o, super::motion::NATIVES);
+    vm.methods(o, super::worker::NATIVES);
     let w = world(vm);
     let language = w.engine.net.language.clone().unwrap_or_else(|| "en-US".into());
     let languages: Vec<Value> =
