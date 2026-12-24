@@ -18,10 +18,19 @@ pub struct ImageData {
     /// Size in CSS pixels, after applying the EXIF orientation.
     pub width: u32,
     pub height: u32,
+    /// Set if this is no file but a drawing that a script goes on changing.
+    live: Option<Live>,
+}
+
+#[derive(Debug, Default)]
+struct Live {
+    now: Mutex<Option<Arc<Bitmap>>>,
+    /// The same in the size it was last shown in.
+    scaled: Mutex<Option<(Arc<Bitmap>, Arc<Bitmap>)>>,
 }
 
 /// Decoded pixels, premultiplied 0xAARRGGBB.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Bitmap {
     pub width: u32,
     pub height: u32,
@@ -39,13 +48,21 @@ fn reader(bytes: &[u8]) -> Option<ImageReader<Cursor<&[u8]>>> {
     Some(r)
 }
 
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
 impl ImageData {
     pub fn new(mut bytes: Vec<u8>) -> Option<ImageData> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         if let Some(size) = svg_size(&bytes) {
             let (width, height) = (size.0.ceil().max(1.0) as u32, size.1.ceil().max(1.0) as u32);
             bytes.shrink_to_fit();
-            return Some(ImageData { id: NEXT.fetch_add(1, Ordering::Relaxed), bytes, vector: true, width, height });
+            return Some(ImageData {
+                id: NEXT.fetch_add(1, Ordering::Relaxed),
+                bytes,
+                vector: true,
+                width,
+                height,
+                live: None,
+            });
         }
         let mut d = reader(&bytes)?.into_decoder().ok()?;
         let (mut width, mut height) = d.dimensions();
@@ -58,7 +75,50 @@ impl ImageData {
             return None;
         }
         bytes.shrink_to_fit();
-        Some(ImageData { id: NEXT.fetch_add(1, Ordering::Relaxed), bytes, vector: false, width, height })
+        Some(ImageData { id: NEXT.fetch_add(1, Ordering::Relaxed), bytes, vector: false, width, height, live: None })
+    }
+
+    /// A drawing, empty at first.
+    pub fn live(width: u32, height: u32) -> ImageData {
+        let live = Some(Live::default());
+        ImageData { id: NEXT.fetch_add(1, Ordering::Relaxed), bytes: Vec::new(), vector: false, width, height, live }
+    }
+
+    /// Replaces the pixels of a drawing.
+    pub fn show(&self, b: Arc<Bitmap>) {
+        if let Some(l) = &self.live {
+            *l.now.lock().unwrap_or_else(PoisonError::into_inner) = Some(b).filter(|b| b.width > 0);
+        }
+    }
+
+    /// The pixels of a drawing.
+    pub fn current(&self) -> Option<Arc<Bitmap>> {
+        self.live.as_ref()?.now.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn current_at(&self, w: u32, h: u32) -> Option<Arc<Bitmap>> {
+        let b = self.current()?;
+        if (b.width, b.height) == (w, h) {
+            return Some(b);
+        }
+        let mut scaled = self.live.as_ref()?.scaled.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((from, to)) = &*scaled
+            && Arc::ptr_eq(from, &b)
+            && (to.width, to.height) == (w, h)
+        {
+            return Some(to.clone());
+        }
+        let raw = b.pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let small = imageops::resize(
+            &image::RgbaImage::from_raw(b.width, b.height, raw)?,
+            w,
+            h,
+            imageops::FilterType::Triangle,
+        );
+        let pixels = small.pixels().map(|p| u32::from_le_bytes(p.0)).collect();
+        let to = Arc::new(Bitmap { width: w, height: h, pixels, opaque: b.opaque });
+        *scaled = Some((b, to.clone()));
+        Some(to)
     }
 
     pub fn memory(&self) -> usize {
@@ -176,6 +236,26 @@ fn draw_svg(bytes: &[u8], w: u32, h: u32) -> Option<Bitmap> {
     Some(Bitmap { width: w, height: h, pixels, opaque: false })
 }
 
+/// Turns straight RGBA pixels into a file. Returns its type as well, which is
+/// PNG if the wanted one is not known.
+pub fn encode(w: u32, h: u32, rgba: Vec<u8>, kind: &str, quality: f64) -> Option<(&'static str, Vec<u8>)> {
+    let img = image::RgbaImage::from_raw(w, h, rgba)?;
+    let mut out = Vec::new();
+    if kind.eq_ignore_ascii_case("image/jpeg") {
+        let quality = if (0.0..=1.0).contains(&quality) { quality } else { 0.92 };
+        let mut rgb = image::RgbImage::new(w, h);
+        for (to, from) in rgb.pixels_mut().zip(img.pixels()) {
+            // Clear becomes black.
+            to.0 = std::array::from_fn(|i| (u32::from(from.0[i]) * u32::from(from.0[3]) / 255) as u8);
+        }
+        let quality = (quality * 100.0).round().max(1.0) as u8;
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality).encode_image(&rgb).ok()?;
+        return Some(("image/jpeg", out));
+    }
+    img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png).ok()?;
+    Some(("image/png", out))
+}
+
 /// Encodes a canvas (0x00RRGGBB) as PNG.
 pub fn encode_png(width: u32, height: u32, pixels: &[u32]) -> Result<Vec<u8>, String> {
     let rgb = pixels.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
@@ -245,6 +325,9 @@ impl ImageCache {
         if w == 0 || h == 0 || w as u64 * h as u64 > 64 << 20 {
             return None;
         }
+        if img.live.is_some() {
+            return img.current_at(w, h);
+        }
         let key = (img.id, w, h);
         let mut s = self.lock();
         s.clock += 1;
@@ -273,6 +356,23 @@ impl ImageCache {
             self.ready.notify_one();
         }
         None
+    }
+
+    /// Like [`get`](Self::get), but waits for the pixels.
+    pub fn get_now(self: &Arc<Self>, img: &Arc<ImageData>, w: u32, h: u32) -> Option<Arc<Bitmap>> {
+        if let Some(b) = self.lock().entries.get(&(img.id, w, h)) {
+            return b.bitmap.clone();
+        }
+        if w == 0 || h == 0 || w as u64 * h as u64 > 64 << 20 {
+            return None;
+        }
+        if img.live.is_some() {
+            return img.current_at(w, h);
+        }
+        let decode = || img.decode(w, h);
+        let b = std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).ok().flatten().map(Arc::new);
+        self.insert((img.id, w, h), b.clone());
+        b
     }
 
     fn work(self: Arc<Self>, wake: Wake) {

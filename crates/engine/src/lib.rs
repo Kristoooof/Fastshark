@@ -5,6 +5,7 @@
 
 pub mod bidi;
 pub mod cache;
+pub mod canvas;
 pub mod cookies;
 pub mod css;
 pub mod dom;

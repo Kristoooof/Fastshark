@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+bytemuck = "1.25"
 bytes = "1.12.2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 encoding_rs = "0.8.44"
@@ -19,6 +20,7 @@ reqwest = { version = "0.13", default-features = false, features = ["http2", "ru
 resvg = { version = "0.51", default-features = false, features = ["raster-images"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 sha2 = "0.11.3"
+svgtypes = "0.16"
 swash = "0.2.11"
 tokio = { version = "1.55.0", default-features = false, features = ["rt-multi-thread", "time"] }
 unicode-bidi = "0.3"

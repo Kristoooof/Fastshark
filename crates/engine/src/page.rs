@@ -577,6 +577,21 @@ impl Page {
         lock(&self.loaded).images.get(source).cloned()
     }
 
+    /// Adds a picture that did not come from the net; `None` if it is broken.
+    pub fn put_image(&self, source: &Arc<str>, image: Option<ImageData>) {
+        let mut l = lock(&self.loaded);
+        l.requested.insert(Wanted::Image(source.clone()));
+        match image {
+            Some(i) => drop(Arc::make_mut(&mut l.images).insert(source.clone(), Arc::new(i))),
+            None => drop(l.failed.insert(source.clone())),
+        }
+        l.version += 1;
+    }
+
+    pub fn fonts(&self) -> Option<Arc<FontSet>> {
+        lock(&self.loaded).font_set.clone()
+    }
+
     pub fn image_failed(&self, source: &str) -> bool {
         lock(&self.loaded).failed.contains(source)
     }

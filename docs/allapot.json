@@ -1,6 +1,6 @@
 {
   "most": 6,
-  "dolog": "A YouTube működik; most a rajzvászon (Canvas) és az animációk",
+  "dolog": "A rajzvászon (Canvas) kész; most a CSS-animációk",
   "lepesek": [
     {
       "nev": "Alap",
@@ -30,7 +30,7 @@
     {
       "nev": "Webalkalmazások",
       "suly": 20,
-      "kesz": 50
+      "kesz": 60
     },
     {
       "nev": "Videó és hang",

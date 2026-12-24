@@ -433,6 +433,9 @@ pub fn set_attr(vm: &mut Vm, id: NodeId, name: &str, value: Option<&str>) {
     if tag == "img" && matches!(name, "src" | "srcset") {
         w.image_changed(id);
     }
+    if tag == "canvas" && matches!(name, "width" | "height") {
+        w.canvas_resized(id);
+    }
     if tag == "script" && name == "src" && value.is_some() && w.is_connected(id) {
         super::load::script_connected(vm, id);
     }

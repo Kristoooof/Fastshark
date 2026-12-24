@@ -2,6 +2,7 @@
 //! copy of the document and the event loop. The window sends what the user
 //! does and gets back finished layouts, so a slow script never blocks it.
 
+mod canvas;
 mod host;
 mod load;
 mod nodes;
@@ -14,6 +15,7 @@ use crate::css::selector::Selector;
 use crate::css::selector::Traits;
 use crate::css::sheet::{MediaQuery, Stylesheet, Viewport};
 use crate::dom::{Document, DomBuilder, NodeId};
+use crate::image::ImageData;
 use crate::layout::{Area, Kept, Scrolls, image_source};
 use crate::net::Fetched;
 use crate::page::{Engine, Navigation, Page, Sheets, View, Wanted, resolve};
@@ -324,6 +326,7 @@ pub(crate) struct World {
     loading_images: usize,
     /// Pictures outside of the page, which scripts load ahead.
     loose_images: Vec<NodeId>,
+    canvases: HashMap<NodeId, crate::canvas::Canvas>,
 
     pressed: Option<NodeId>,
     over: Option<NodeId>,
@@ -442,6 +445,7 @@ fn run(
         images: HashMap::new(),
         loading_images: 0,
         loose_images: Vec::new(),
+        canvases: HashMap::new(),
         pressed: None,
         over: None,
         objects: HashMap::new(),
@@ -535,6 +539,7 @@ impl World {
             Arc::make_mut(&mut self.session.state).forget(*n);
             self.rules.remove(n);
             self.images.remove(n);
+            self.canvases.remove(n);
             self.documents.remove(n);
             self.inert = self.inert.filter(|i| i != n);
             self.loader.started.remove(n);
@@ -851,7 +856,19 @@ impl World {
         }
     }
 
-    fn load(&mut self, wanted: Vec<(Wanted, Url)>) {
+    fn load(&mut self, mut wanted: Vec<(Wanted, Url)>) {
+        // Files that scripts have made are here already.
+        wanted.retain(|(what, url)| {
+            let Wanted::Image(source) = what else { return true };
+            if url.scheme() != "blob" {
+                return true;
+            }
+            let file = self.objects.get(url.as_str()).map(|(_, bytes)| bytes.clone());
+            self.page.put_image(source, file.and_then(ImageData::new));
+            self.loading_images += 1;
+            let _ = self.inbox.send(Msg::Images);
+            false
+        });
         if wanted.is_empty() {
             return;
         }
@@ -915,6 +932,7 @@ impl World {
         if self.visible {
             let v = self.view();
             if !std::mem::replace(&mut self.shown, true) {
+                self.publish_canvases();
                 (self.sink)(Output::View(v));
             }
         }

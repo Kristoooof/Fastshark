@@ -677,6 +677,17 @@ pub fn image_source(doc: &Document, id: NodeId) -> Option<&str> {
     src.or_else(|| doc.attr(id, "srcset")?.split_ascii_whitespace().next())
 }
 
+/// The size a `<canvas>` has according to its attributes.
+pub fn canvas_size(doc: &Document, id: NodeId) -> (u32, u32) {
+    let side = |name: &str, usual: u32| {
+        let text = doc.attr(id, name).unwrap_or_default().trim_start();
+        let text = text.strip_prefix('+').unwrap_or(text);
+        let end = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
+        text[..end].parse().unwrap_or(usual)
+    };
+    (side("width", 300), side("height", 150))
+}
+
 pub fn layout(
     doc: &Document,
     styles: &StyleTree,

@@ -231,7 +231,12 @@ impl Builder<'_> {
                 });
                 BoxNode::new(id, style, BoxKind::Image { data, natural })
             }
-            "video" | "canvas" | "iframe" | "object" | "embed" => sized(300.0, 150.0),
+            "canvas" => {
+                let (w, h) = super::canvas_size(self.doc, id);
+                let data = state.drawings.get(&id).map(|d| d.0.clone());
+                BoxNode::new(id, style, BoxKind::Image { data, natural: (w as f32, h as f32) })
+            }
+            "video" | "iframe" | "object" | "embed" => sized(300.0, 150.0),
             "input" => match self.doc.attr(id, "type").unwrap_or("text").to_ascii_lowercase().as_str() {
                 // Marked as a control: its lower edge sits on the baseline.
                 "checkbox" | "radio" => BoxNode { center_content: true, ..sized(13.0, 13.0) },

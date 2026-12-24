@@ -2,9 +2,21 @@
 //! document itself stays unchanged, so other tabs can keep sharing it.
 
 use crate::dom::{Document, NodeId};
+use crate::image::ImageData;
 use crate::net::Post;
 use std::collections::HashMap;
+use std::sync::Arc;
 use url::Url;
+
+/// What a script draws on a canvas.
+#[derive(Clone, Debug)]
+pub struct Drawing(pub Arc<ImageData>);
+
+impl PartialEq for Drawing {
+    fn eq(&self, other: &Drawing) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
@@ -16,11 +28,12 @@ pub struct State {
     pub scope: Option<NodeId>,
     /// Attributes that differ from the document; `None` means removed.
     attrs: HashMap<(NodeId, &'static str), Option<String>>,
+    pub drawings: HashMap<NodeId, Drawing>,
 }
 
 impl State {
     pub fn is_default(&self) -> bool {
-        self.hover.is_none() && self.focus.is_none() && self.attrs.is_empty()
+        self.hover.is_none() && self.focus.is_none() && self.attrs.is_empty() && self.drawings.is_empty()
     }
 
     pub fn attr<'a>(&'a self, doc: &'a Document, id: NodeId, name: &str) -> Option<&'a str> {
@@ -52,6 +65,7 @@ impl State {
     /// The node is gone, and its number may be used again.
     pub fn forget(&mut self, id: NodeId) {
         self.attrs.retain(|(n, _), _| *n != id);
+        self.drawings.remove(&id);
         for f in [&mut self.hover, &mut self.focus] {
             *f = f.filter(|n| *n != id);
         }

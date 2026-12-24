@@ -4,6 +4,7 @@
 //! program using them. Shaped words and glyph bitmaps are cached once per
 //! process and used by all tabs.
 
+use crate::canvas::{Shape, op};
 use crate::style::ComputedStyle;
 use fontdb::{Database, FaceInfo, Family, Language, Query, Stretch, Style as FaceStyle, Weight};
 use std::collections::HashMap;
@@ -437,6 +438,36 @@ impl FontContext {
     /// Bitmap of a glyph at `size` pixels, shifted right by `sub`/4 pixel.
     pub fn glyph(&self, font: u16, glyph: u16, size: f32, sub: u8) -> Option<Arc<GlyphImage>> {
         self.lock().glyph(font, glyph, size, sub)
+    }
+
+    /// The shape of a letter, its origin at zero and `y` growing downwards.
+    pub fn outline(&self, font: u16, glyph: u16, size: f32, hint: bool) -> Option<Shape> {
+        use swash::zeno::{Command, PathData};
+        let mut i = self.lock();
+        let i = &mut *i;
+        let face = i.faces.get(font as usize)?;
+        let size = size.clamp(0.0, 4000.0);
+        let mut scaler = i.scale.builder(face.font()).size(size).hint(hint).variations(face.variations()).build();
+        let mut o = scaler.scale_outline(glyph)?;
+        if face.embolden {
+            o.embolden(size / 36.0, size / 36.0);
+        }
+        if face.oblique {
+            o.transform(&Transform::skew(Angle::from_degrees(14.0), Angle::ZERO));
+        }
+        let mut s = Shape::default();
+        let t = resvg::tiny_skia::Transform::identity();
+        let p = |v: Vector| [f64::from(v.x), -f64::from(v.y)];
+        for c in o.path().commands() {
+            match c {
+                Command::MoveTo(a) => s.add(op::MOVE, &p(a), t),
+                Command::LineTo(a) => s.add(op::LINE, &p(a), t),
+                Command::QuadTo(a, b) => s.add(op::QUAD, &[p(a), p(b)].concat(), t),
+                Command::CurveTo(a, b, c) => s.add(op::CUBIC, &[p(a), p(b), p(c)].concat(), t),
+                Command::Close => s.add(op::CLOSE, &[], t),
+            }
+        }
+        Some(s)
     }
 
     /// `(cached words, glyph bitmaps, bitmap bytes)` for the memory page.

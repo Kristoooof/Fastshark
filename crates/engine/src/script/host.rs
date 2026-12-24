@@ -50,7 +50,7 @@ fn optional(vm: &mut Vm, c: Call, i: usize) -> Res<Option<f32>> {
     if vm.arg(c, i).is_nullish() { Ok(None) } else { Ok(Some(number(vm, c, i)? as f32)) }
 }
 
-fn bytes_of(vm: &Vm, v: &Value) -> Option<Vec<u8>> {
+pub fn bytes_of(vm: &Vm, v: &Value) -> Option<Vec<u8>> {
     let o = v.as_obj()?;
     if let Kind::Buffer(b) = vm.heap.kind(o) {
         return Some(b.clone());
@@ -1575,6 +1575,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("install", 6, nodes::install),
     ];
     vm.methods(o, all);
+    vm.methods(o, super::canvas::NATIVES);
     let w = world(vm);
     let language = w.engine.net.language.clone().unwrap_or_else(|| "en-US".into());
     let languages: Vec<Value> =

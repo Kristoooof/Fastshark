@@ -1095,7 +1095,7 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<Property> {
                 if is_cell
                     || matches!(
                         tag,
-                        "img" | "table" | "svg" | "video" | "canvas" | "iframe" | "object" | "embed" | "hr" | "tr"
+                        "img" | "table" | "svg" | "video" | "iframe" | "object" | "embed" | "hr" | "tr"
                     ) =>
             {
                 if let Some(v) = dimension(value) {
