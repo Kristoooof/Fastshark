@@ -8,12 +8,14 @@ use crate::proto::{
     ToBrowser, ToSite,
 };
 use crate::shared::Paper;
+use crate::sound::Ring;
 use crate::wire::{self, Blob};
 use fastshark_engine::css::color::Color;
 use fastshark_engine::depot::{Depot, FileAnswer, FileCall};
 use fastshark_engine::dom::NodeId;
 use fastshark_engine::layout::Scrolls;
 use fastshark_engine::media::file::Piece;
+use fastshark_engine::media::sound::{Device, Frame, Mixer, Speaker};
 use fastshark_engine::net::{self, Fetch, Fetched, Request, Response};
 use fastshark_engine::paint::{Canvas, Painter, Rect};
 use fastshark_engine::script::storage::{Storage, StoreAnswer, StoreCall};
@@ -28,7 +30,7 @@ use std::collections::HashMap;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const SELECTION: Color = Color(0x552F_8FD8);
@@ -46,6 +48,9 @@ struct Client {
     waiting: Mutex<HashMap<u64, SyncSender<Answer>>>,
     next: AtomicU64,
     sockets: Mutex<HashMap<u64, Listener>>,
+    speaker: Speakers,
+    /// Number of the last wish for one.
+    wishes: AtomicU64,
 }
 
 impl Client {
@@ -117,6 +122,55 @@ impl Client {
 
 /// What the engine asks the browser for.
 struct Outside(Arc<Client>);
+
+/// The answer to the last wish for a loudspeaker.
+type Speakers = (Mutex<Option<Option<Ring>>>, Condvar);
+
+/// A loudspeaker that is closed when nobody needs it any more.
+struct Loud(Ring, Arc<Client>, u64);
+
+impl Device for Loud {
+    fn rate(&self) -> u32 {
+        self.0.rate()
+    }
+    fn heard(&self) -> u64 {
+        self.0.heard()
+    }
+    fn taken(&self) -> u64 {
+        self.0.taken()
+    }
+    fn chunk(&self) -> u64 {
+        self.0.chunk()
+    }
+    fn write(&self, at: u64, frames: &[Frame]) {
+        self.0.write(at, frames);
+    }
+    fn is_gone(&self) -> bool {
+        self.0.is_gone()
+    }
+}
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        // Perhaps there is a new one already.
+        if self.1.wishes.load(Ordering::SeqCst) == self.2 {
+            self.1.send(&ToBrowser::Sound(false));
+        }
+    }
+}
+
+impl Speaker for Outside {
+    fn open(&self) -> Option<Arc<dyn Device>> {
+        let (slot, news) = &self.0.speaker;
+        let mut s = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        *s = None;
+        let wish = self.0.wishes.fetch_add(1, Ordering::SeqCst) + 1;
+        self.0.send(&ToBrowser::Sound(true));
+        let wait = news.wait_timeout_while(s, Duration::from_secs(3), |s| s.is_none());
+        let ring = wait.unwrap_or_else(PoisonError::into_inner).0.take()??;
+        Some(Arc::new(Loud(ring, self.0.clone(), wish)))
+    }
+}
 
 const REFUSED: &str = "a böngésző nem engedte";
 
@@ -308,6 +362,8 @@ pub fn main() -> ExitCode {
         waiting: Mutex::default(),
         next: AtomicU64::new(1),
         sockets: Mutex::default(),
+        speaker: Speakers::default(),
+        wishes: AtomicU64::new(0),
     });
     client.send(&ToBrowser::Confined(confined));
     let _ = fastshark_engine::RELEASE.set(os::release_memory);
@@ -347,6 +403,7 @@ impl Site {
         engine.storage = Arc::new(Storage::remote(move |c| line.store(None, c)));
         let line = client.clone();
         engine.depot = Arc::new(Depot::remote(move |origin, c| line.file(origin, c)));
+        engine.mixer = Mixer::new(Some(Box::new(Outside(client.clone()))));
         if !hello.patient {
             let wake = Mutex::new(events.clone());
             engine.images.decode_in_background(move || {
@@ -448,6 +505,11 @@ impl Site {
                 self.paper = Paper::new(id, width, height, handle);
                 self.unseen = false;
                 self.tabs.values_mut().for_each(|t| t.dirty = true);
+            }
+            ToSite::Sound { rate, handle } => {
+                let ring = if rate > 0 { Ring::open(rate, handle) } else { None };
+                self.client.speaker.0.lock().unwrap_or_else(PoisonError::into_inner).replace(ring);
+                self.client.speaker.1.notify_all();
             }
             ToSite::NoBuffer => {
                 self.paper = None;

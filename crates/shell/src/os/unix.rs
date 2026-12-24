@@ -7,6 +7,7 @@ use std::mem::MaybeUninit;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicU64;
 
 /// Memory shared with another process.
 pub struct Memory {
@@ -47,6 +48,11 @@ impl Memory {
         Memory::map(nameless(bytes)?, bytes)
     }
 
+    /// One that this side writes to as well.
+    pub fn both(bytes: usize) -> Option<Memory> {
+        Memory::new(bytes)
+    }
+
     /// Opens what the browser shared. It travels next to the message, so the
     /// number says nothing here.
     pub fn open(_: u64, bytes: usize) -> Option<Memory> {
@@ -76,6 +82,13 @@ impl Memory {
         // SAFETY: inside of the mapping. The other side may write at the same
         // time; then a picture is torn, but any bits are a valid number.
         unsafe { std::ptr::copy_nonoverlapping(self.at.add(at).cast_const(), to.as_mut_ptr(), to.len()) }
+    }
+
+    /// Numbers that both sides may change at any time.
+    pub fn numbers(&self) -> &[AtomicU64] {
+        // SAFETY: the mapping has this size, is aligned to a page and lives as
+        // long as the reference.
+        unsafe { std::slice::from_raw_parts(self.at.cast::<AtomicU64>(), self.bytes / 8) }
     }
 
     pub fn pixels(&mut self) -> &mut [u32] {

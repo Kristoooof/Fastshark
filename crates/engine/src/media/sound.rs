@@ -17,6 +17,10 @@ pub trait Device: Send + Sync {
     fn heard(&self) -> u64;
     /// Up to here frames have been taken; later ones may still change.
     fn taken(&self) -> u64;
+    /// How many it takes at once.
+    fn chunk(&self) -> u64 {
+        0
+    }
     fn write(&self, at: u64, frames: &[Frame]);
     fn is_gone(&self) -> bool;
 }
@@ -66,6 +70,8 @@ struct Queue {
     volume: f32,
     running: bool,
     marks: VecDeque<Mark>,
+    /// What was heard last, while there are no marks.
+    last: Option<i64>,
     /// Volume of the last frame, to change it without a click.
     level: f32,
 }
@@ -155,10 +161,15 @@ impl Mixer {
             let d = self.device();
             if known.as_ref().is_none_or(|k| !Arc::ptr_eq(k, &d)) {
                 at = d.taken();
-                known = Some(d.clone());
+                if known.replace(d.clone()).is_some() {
+                    // Its positions mean something else.
+                    let room = lock(&self.room);
+                    room.voices.iter().filter_map(Weak::upgrade).for_each(|v| v.forget_marks());
+                }
             }
             let taken = d.taken();
-            let until = taken + (AHEAD.as_secs_f64() * f64::from(d.rate())) as u64;
+            let ahead = (AHEAD.as_secs_f64() * f64::from(d.rate())) as u64;
+            let until = taken + ahead.max(3 * d.chunk()).min(16 << 10);
             at = at.max(taken);
             let voices: Vec<_> = {
                 let mut room = lock(&self.room);
@@ -233,7 +244,16 @@ impl Voice {
         let mut q = lock(&self.queue);
         q.frames.clear();
         q.marks.clear();
+        q.last = None;
         (q.time, q.speed) = (time, speed);
+    }
+
+    fn forget_marks(&self) {
+        let mut q = lock(&self.queue);
+        if !q.marks.is_empty() {
+            q.last = Some(q.time);
+            q.marks.clear();
+        }
     }
 
     pub fn run(&self, on: bool) {
@@ -263,7 +283,7 @@ impl Voice {
         let d = lock(&self.mixer.room).device.clone()?;
         let (heard, rate) = (d.heard(), f64::from(d.rate()));
         let q = lock(&self.queue);
-        let m = q.marks.iter().rev().find(|m| m.at <= heard).or(q.marks.front())?;
+        let Some(m) = q.marks.iter().rev().find(|m| m.at <= heard).or(q.marks.front()) else { return q.last };
         let passed = heard.saturating_sub(m.at).min(m.frames);
         Some(m.time + (passed as f64 * m.speed * 1e6 / rate) as i64)
     }

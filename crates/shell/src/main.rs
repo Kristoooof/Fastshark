@@ -13,6 +13,7 @@ mod proto;
 mod shared;
 mod site;
 mod sites;
+mod sound;
 mod tab;
 mod wire;
 

@@ -5,6 +5,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::AtomicU64;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
@@ -35,10 +36,19 @@ unsafe impl Sync for Memory {}
 
 impl Memory {
     pub fn new(bytes: usize) -> Option<Memory> {
+        Memory::section(bytes, FILE_MAP_READ)
+    }
+
+    fn section(bytes: usize, access: FILE_MAP) -> Option<Memory> {
         let (high, low) = ((bytes as u64 >> 32) as u32, bytes as u32);
         // SAFETY: a new, nameless section; all pointers may be null here.
         let file = unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, null(), PAGE_READWRITE, high, low, null()) };
-        Memory::map(file, bytes, FILE_MAP_READ)
+        Memory::map(file, bytes, access)
+    }
+
+    /// One that this side writes to as well.
+    pub fn both(bytes: usize) -> Option<Memory> {
+        Memory::section(bytes, FILE_MAP_READ | FILE_MAP_WRITE)
     }
 
     /// Opens what the browser put into the table of handles of this process.
@@ -66,6 +76,13 @@ impl Memory {
         // SAFETY: inside of the view. The other side may write at the same
         // time; then a picture is torn, but any bits are a valid number.
         unsafe { std::ptr::copy_nonoverlapping(self.at.add(at).cast_const(), to.as_mut_ptr(), to.len()) }
+    }
+
+    /// Numbers that both sides may change at any time.
+    pub fn numbers(&self) -> &[AtomicU64] {
+        // SAFETY: the mapping has this size, is aligned to a page and lives as
+        // long as the reference.
+        unsafe { std::slice::from_raw_parts(self.at.cast::<AtomicU64>(), self.bytes / 8) }
     }
 
     pub fn pixels(&mut self) -> &mut [u32] {

@@ -10,6 +10,7 @@ use crate::proto::{
     Answer, Call, FileJob, Hello, Kind, Open, Report, SocketAction, SocketEvent, TabInput, ToBrowser, ToSite,
 };
 use crate::shared::Picture;
+use crate::sound::Output;
 use crate::wire::{self, Blob};
 use fastshark_engine::depot::{FileAnswer, FileCall};
 use fastshark_engine::net::{self, Fetch, Request};
@@ -21,7 +22,7 @@ use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 /// Longest message of a process: enough for sending a large form.
@@ -104,6 +105,16 @@ pub struct Site {
 impl Site {
     pub fn send(&self, m: ToSite) {
         let _ = self.out.send(m);
+    }
+
+    /// Shares memory and says so. Both have to be in the same order for all.
+    pub fn hand_over(&self, m: &os::Memory, say: impl FnOnce(u64) -> ToSite) -> bool {
+        let child = lock(&self.child);
+        let handle = child.share(m);
+        if let Some(h) = handle {
+            self.send(say(h));
+        }
+        handle.is_some()
     }
 
     pub fn tab(&self, tab: u64, input: TabInput) {
@@ -250,6 +261,8 @@ impl Sites {
             waiting: Gate::new(),
             sessions: self.sessions.clone(),
             sockets: Mutex::default(),
+            sound: OnceLock::new(),
+            patient: self.settings.patient,
         };
         std::thread::Builder::new().name("site-in".into()).stack_size(1 << 20).spawn(move || ear.listen(from))?;
         Ok(site)
@@ -304,6 +317,9 @@ struct Ear {
     waiting: Arc<Gate>,
     sessions: Sessions,
     sockets: Mutex<HashMap<u64, Box<dyn Line>>>,
+    sound: OnceLock<Output>,
+    /// Nobody listens.
+    patient: bool,
 }
 
 impl Ear {
@@ -315,6 +331,12 @@ impl Ear {
             match m {
                 ToBrowser::Call { id, call } => self.call(&site, id, call),
                 ToBrowser::Socket { id, action } => self.socket(&site, id, action),
+                ToBrowser::Sound(on) if self.patient => {
+                    if on {
+                        site.send(ToSite::Sound { rate: 0, handle: 0 });
+                    }
+                }
+                ToBrowser::Sound(on) => self.sound.get_or_init(|| Output::new(self.site.clone())).want(on),
                 ToBrowser::Pong => *lock(&site.asked) = None,
                 ToBrowser::Report { id, report } => {
                     if let Some(tx) = lock(&site.reports).remove(&id) {
@@ -565,8 +587,7 @@ impl Screen {
         let Some(site) = site else { return };
         self.next += 1;
         let Some(p) = Picture::new(self.next, width, height) else { return };
-        if let Some(handle) = lock(&site.child).share(p.memory()) {
-            site.send(ToSite::Buffer { id: p.id, width, height, handle });
+        if site.hand_over(p.memory(), |handle| ToSite::Buffer { id: p.id, width, height, handle }) {
             self.picture = Some(p);
         }
     }

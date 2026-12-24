@@ -27,6 +27,11 @@ pub enum ToSite {
     },
     /// None of the tabs is visible any more.
     NoBuffer,
+    /// Where to put sound: a ring in shared memory. No rate means no device.
+    Sound {
+        rate: u32,
+        handle: u64,
+    },
     Open(Box<Open>),
     /// Forget a page that is still loading.
     Cancel {
@@ -64,7 +69,7 @@ pub enum ToSite {
 }
 
 wire!(enum ToSite {
-    Hello(h), Buffer { id, width, height, handle }, NoBuffer, Open(o), Cancel { tab }, Tab { tab, input },
+    Hello(h), Buffer { id, width, height, handle }, NoBuffer, Sound { rate, handle }, Open(o), Cancel { tab }, Tab { tab, input },
     Close { tab }, Reply { id, answer }, Socket { id, event }, Report { id }, Ping, Crash, TryEscape { file, address, other },
 });
 
@@ -235,6 +240,8 @@ pub enum ToBrowser {
         report: Report,
     },
     Pong,
+    /// Something will be heard, or nothing any more.
+    Sound(bool),
     /// Whether the system enforces the limits of the process.
     Confined(bool),
     /// What a test found out about the walls around the process.
@@ -243,7 +250,7 @@ pub enum ToBrowser {
 
 wire!(enum ToBrowser {
     Frame { tab, doc, buffer, half }, Look { tab, doc, look }, Event { tab, doc, event }, Call { id, call },
-    Report { id, report }, Socket { id, action }, Pong, Confined(yes), Escaped(l),
+    Report { id, report }, Socket { id, action }, Pong, Sound(on), Confined(yes), Escaped(l),
 });
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
