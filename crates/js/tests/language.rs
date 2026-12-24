@@ -16,23 +16,29 @@ fn run_with(src: &str, lazy_from: u32) -> String {
     let work = move || {
         let mut vm = Vm::new();
         vm.limits.lazy_from = lazy_from;
-        let r = vm.enter(|vm| vm.run_script("test", &src));
+        // The value may be an object, which the next call could throw away.
+        let r: Result<Value, String> = vm.enter(|vm| {
+            let r = vm.run_script("test", &src).map_err(|e| vm.display(&e))?;
+            vm.set_global_value("result of the test", r.clone());
+            Ok(r)
+        });
         // Programs with promises leave their result in `out`.
         let out = vm.enter(|vm| {
             let key = vm.heap.key("out");
             vm.get(vm.global, key)
         });
         let v = match (r, out) {
-            (Err(e), _) => return format!("!{}", vm.display(&e)),
+            (Err(e), _) => return format!("!{e}"),
             (_, Ok(v)) if !v.is_undefined() => v,
             (Ok(v), _) => v,
         };
-        match vm
-            .enter(|vm| if let Value::Sym(_) = v { Ok(vm.display(&v).into()) } else { vm.to_str(&v).map(Value::Str) })
-        {
-            Ok(s) => vm.display(&s),
-            Err(e) => format!("!{}", vm.display(&e)),
-        }
+        vm.enter(|vm| {
+            let s = if let Value::Sym(_) = v { Ok(vm.display(&v).into()) } else { vm.to_str(&v).map(Value::Str) };
+            match s {
+                Ok(s) => vm.display(&s),
+                Err(e) => format!("!{}", vm.display(&e)),
+            }
+        })
     };
     let thread = std::thread::Builder::new().stack_size(64 << 20).spawn(work).expect("thread");
     thread.join().unwrap_or_else(|_| "crash".into())

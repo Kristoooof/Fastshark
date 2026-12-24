@@ -491,13 +491,17 @@ pub fn trace_code(c: &Unlinked, m: &mut Marker) {
 }
 
 pub fn trace_linked(c: &Linked, m: &mut Marker) {
+    if c.heat.traced.replace(m.generation) == m.generation {
+        return;
+    }
     c.templates.borrow().values().for_each(|o| m.object(*o));
-    if !c.heat.is_warm() || c.heat.traced.replace(m.generation) == m.generation {
+    // Machine code of inner functions waits for the next time one is made.
+    c.children.iter().filter_map(OnceCell::get).for_each(|c| trace_code(c, m));
+    if !c.heat.is_warm() {
         return;
     }
     if let Some(machine) = &*c.heat.machine.borrow() {
-        m.shapes(&machine.shapes);
-        machine.objects.iter().for_each(|o| m.object(*o));
+        machine.trace(m);
     }
     // What is known about properties stays known where it matters.
     let current = |s: &Cell<Site>| {

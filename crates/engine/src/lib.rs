@@ -50,6 +50,7 @@ pub static RELEASE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
 /// To be called after something large was thrown away.
 pub fn release_memory() {
+    media::blocks::tidy();
     if let Some(f) = RELEASE.get() {
         f();
     }

@@ -275,13 +275,14 @@ impl Drop for Attributes {
     }
 }
 
-/// No code made at runtime, no old ways to slip something in, no programs or
+/// No code made at runtime, except by a thread that asks for it, as the one
+/// for scripts does for the moment it needs. No old ways to slip something in, no programs or
 /// libraries from other computers.
 const MITIGATIONS: u64 = {
     const ON: u64 = 1;
     (ON << 24) // strict checks of handles
         | (ON << 32) // no input methods, hooks and the like
-        | (ON << 36) // no code made at runtime
+        | (3 << 36) // no code made at runtime by threads that did not ask
         | (ON << 52) // no libraries from other computers
         | (ON << 56) // none that untrusted programs wrote
         | (ON << 44) // only those that Microsoft has signed

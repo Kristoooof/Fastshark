@@ -14,7 +14,7 @@ mod memory;
 pub(crate) use layout::words;
 
 use crate::code::Op;
-use crate::heap::Heap;
+use crate::heap::{Heap, Marker};
 use crate::object::{Kind, Linked, Res};
 use crate::value::{Obj, Value};
 use crate::vm::Vm;
@@ -105,6 +105,14 @@ pub struct Machine {
     pub objects: Vec<Obj>,
     /// Values on the stack at most.
     room: usize,
+}
+
+impl Machine {
+    /// What it knows by number must stay, as numbers are used again.
+    pub fn trace(&self, m: &mut Marker) {
+        m.shapes(&self.shapes);
+        self.objects.iter().for_each(|o| m.object(*o));
+    }
 }
 
 /// What is known about a function of this page.

@@ -1,4 +1,8 @@
 //! Memory for machine code. It is either writable or executable, never both.
+//!
+//! On Windows the process of a site may not make code at all, except for a
+//! thread that asks for it. Ours does only for the moment in which finished
+//! code becomes executable.
 
 use std::ptr::NonNull;
 
@@ -66,7 +70,24 @@ mod os {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         VirtualProtect,
     };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, SetThreadInformation, ThreadDynamicCodePolicy,
+    };
+
+    /// Whether this thread may make memory executable.
+    fn allow(may: bool) {
+        let policy = u32::from(may);
+        // SAFETY: a number of the size that is given. Where there is no such
+        // rule it fails, and nothing is needed.
+        unsafe {
+            SetThreadInformation(
+                GetCurrentThread(),
+                ThreadDynamicCodePolicy,
+                std::ptr::from_ref(&policy).cast(),
+                size_of::<u32>() as u32,
+            )
+        };
+    }
 
     pub fn reserve(bytes: usize) -> Option<NonNull<u8>> {
         // SAFETY: new memory at a place that the system chooses.
@@ -75,11 +96,14 @@ mod os {
 
     pub fn seal(at: NonNull<u8>, bytes: usize) -> bool {
         let mut old = 0;
+        allow(true);
         // SAFETY: the whole region made above.
-        unsafe {
+        let done = unsafe {
             VirtualProtect(at.as_ptr().cast(), bytes, PAGE_EXECUTE_READ, &mut old) != 0
                 && FlushInstructionCache(GetCurrentProcess(), at.as_ptr().cast(), bytes) != 0
-        }
+        };
+        allow(false);
+        done
     }
 
     pub fn release(at: NonNull<u8>, _: usize) {

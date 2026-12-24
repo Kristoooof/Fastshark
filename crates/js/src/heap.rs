@@ -715,7 +715,10 @@ impl Heap {
     }
 
     pub fn is_due(&self) -> bool {
-        self.debt > self.limit || long_texts() > self.texts
+        // For tests: everything that can go goes as early as possible.
+        static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let always = *ALWAYS.get_or_init(|| std::env::var_os("FASTSHARK_GC_ALWAYS").is_some());
+        self.debt > if always { 200 } else { self.limit } || long_texts() > self.texts
     }
 
     /// Frees everything that cannot be reached from what `m` already holds.

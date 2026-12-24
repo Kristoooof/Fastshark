@@ -933,6 +933,7 @@ impl Vm {
         self.protos.iter().for_each(|o| m.object(*o));
         m.object(self.global);
         self.known.keys().for_each(|o| m.object(*o));
+        self.retired.iter().for_each(|r| r.trace(&mut m));
         m.shapes(&self.roots.iter().filter(|r| r.0 != Obj(u32::MAX)).map(|r| r.1).collect::<Vec<u32>>());
         self.lexicals.values().for_each(|(c, _)| m.cell(*c));
         self.symbols.values().for_each(|s| m.key(*s));

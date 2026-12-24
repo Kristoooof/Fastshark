@@ -1,4 +1,8 @@
-//! Memory for pictures of films. Each one takes some megabytes, and systems
+//! The allocator of the program. Small things, of which scripts and pages
+//! have millions, come from mimalloc, which is several times as fast as the
+//! systems are. The rest comes from the system.
+//!
+//! There is also memory for pictures of films. Each one takes some megabytes, and systems
 //! give out such blocks page by page, filled with zeros, and take them back at
 //! once. For thirty pictures a second that costs as much as half of the
 //! decoding, so while a film plays the last blocks are kept for the next ones.
@@ -12,8 +16,21 @@ const LARGEST: usize = 16 << 20;
 /// All kept blocks together.
 const LIMIT: usize = 32 << 20;
 
-/// The allocator of the program. Without films it is the one of the system.
+/// The allocator of the program.
 pub struct Blocks;
+
+/// Up to this size things are small.
+const SMALL: usize = 1024;
+
+fn is_small(l: &Layout) -> bool {
+    l.size() <= SMALL && l.align() <= 16
+}
+
+/// Gives back what small things have left behind on this thread.
+pub fn tidy() {
+    // SAFETY: may be called at any time.
+    unsafe { libmimalloc_sys::mi_collect(true) };
+}
 
 /// Films that play now.
 static PLAYING: AtomicUsize = AtomicUsize::new(0);
@@ -89,10 +106,15 @@ impl Drop for Playing {
     }
 }
 
-// SAFETY: all blocks come from the system's allocator, with the size they are
+// SAFETY: all blocks come from one of two allocators, with the size they are
 // asked for. A kept block belongs to nobody until it is given out once.
 unsafe impl GlobalAlloc for Blocks {
+    #[inline]
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if is_small(&l) {
+            // SAFETY: any size is fine; small things are aligned to 16.
+            return unsafe { libmimalloc_sys::mi_malloc_aligned(l.size(), l.align()) }.cast();
+        }
         if is_large(&l)
             && let Some(p) = take(l.size())
         {
@@ -103,6 +125,10 @@ unsafe impl GlobalAlloc for Blocks {
     }
 
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        if is_small(&l) {
+            // SAFETY: as above.
+            return unsafe { libmimalloc_sys::mi_zalloc_aligned(l.size(), l.align()) }.cast();
+        }
         if is_large(&l)
             && let Some(p) = take(l.size())
         {
@@ -114,7 +140,12 @@ unsafe impl GlobalAlloc for Blocks {
         unsafe { System.alloc_zeroed(l) }
     }
 
+    #[inline]
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        if is_small(&l) {
+            // SAFETY: by its size it came from there.
+            return unsafe { libmimalloc_sys::mi_free(p.cast()) };
+        }
         if !(is_large(&l) && keep(p, l.size())) {
             // SAFETY: the caller's promise; kept blocks are not given back.
             unsafe { System.dealloc(p, l) }
@@ -122,14 +153,46 @@ unsafe impl GlobalAlloc for Blocks {
     }
 
     unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
-        // SAFETY: the caller's promise; every block is one of the system.
-        unsafe { System.realloc(p, l, size) }
+        let Ok(new) = Layout::from_size_align(size, l.align()) else { return std::ptr::null_mut() };
+        // SAFETY: the caller's promise. Where a block comes from only depends
+        // on its size, so it has to move when it stops being small.
+        unsafe {
+            match (is_small(&l), is_small(&new)) {
+                (true, true) => libmimalloc_sys::mi_realloc_aligned(p.cast(), size, l.align()).cast(),
+                (false, false) => System.realloc(p, l, size),
+                _ => {
+                    let to = self.alloc(new);
+                    if !to.is_null() {
+                        std::ptr::copy_nonoverlapping(p, to, l.size().min(size));
+                        self.dealloc(p, l);
+                    }
+                    to
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes_change() {
+        let l = |n| Layout::from_size_align(n, 8).expect("layout");
+        // SAFETY: used as an allocator should be.
+        unsafe {
+            let mut p = Blocks.alloc(l(10));
+            p.write_bytes(5, 10);
+            let mut old = 10;
+            for n in [100, 5000, 600, SMALL, SMALL + 1, 1 << 20, 16] {
+                p = Blocks.realloc(p, l(old), n);
+                assert!((0..10).all(|i| *p.add(i) == 5));
+                old = n;
+            }
+            Blocks.dealloc(p, l(old));
+        }
+    }
 
     #[test]
     fn blocks_come_back() {
