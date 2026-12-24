@@ -31,6 +31,8 @@ pub fn cuts(src: &str, start: usize) -> Vec<usize> {
     // The last character that was no space, and where it was.
     let (mut last, mut last_at) = (b';', start);
     let mut i = start;
+    // Since when something has been open.
+    let mut deep_from = start;
     while i < b.len() {
         while IS_PLAIN[at(i) as usize] {
             i += 1;
@@ -39,6 +41,12 @@ pub fn cuts(src: &str, start: usize) -> Vec<usize> {
             (last, last_at) = (b[i - 1], i - 1);
         }
         let Some(&c) = b.get(i) else { break };
+        if open.is_empty() {
+            deep_from = i;
+        } else if cuts.is_empty() && i - deep_from > LONG * 2 {
+            // One statement with nearly everything in it: better to cut there.
+            return Vec::new();
+        }
         match c {
             b' ' | b'\n' | b'\t' | b'\r' => {
                 i += 1;

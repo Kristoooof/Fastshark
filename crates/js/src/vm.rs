@@ -556,13 +556,11 @@ impl Vm {
         self.machine_call(pc, argc, is_new)
     }
 
-    /// Calls a function that has machine code and no special wishes.
+    /// Makes the frame for a function without special wishes. The function,
+    /// `this` and the arguments are on the stack from `at` on.
     #[inline]
-    fn quick_call(&mut self, f: Obj, linked: CodeRef, at: usize, argc: usize, is_new: bool) -> Res {
-        if self.heap.is_due() {
-            self.collect(&[]);
-        }
-        self.breathe()?;
+    fn enter_simple(&mut self, f: Obj, linked: CodeRef, at: usize, argc: usize, is_new: bool) -> Res<()> {
+        self.tick()?;
         let code = &linked.code;
         if self.frames.len() >= self.limits.frames || self.stack.len() > self.limits.stack {
             self.stack.truncate(at);
@@ -578,7 +576,7 @@ impl Vm {
                 }
             }
         }
-        let (base, params) = (at + 2, code.params as usize);
+        let (base, params, locals) = (at + 2, code.params as usize, code.locals as usize);
         let rest = code.rest.map(|slot| {
             let items = self.stack.get(base + params..).unwrap_or_default().to_vec();
             (slot, self.make(Proto::Array, Kind::Array(items)))
@@ -586,15 +584,21 @@ impl Vm {
         if argc > params {
             self.stack.truncate(base + params);
         }
-        self.stack.resize(base + code.locals as usize, Value::Undefined);
+        self.stack.reserve(locals);
+        while self.stack.len() < base + locals {
+            // SAFETY: there is room for them.
+            unsafe {
+                let n = self.stack.len();
+                self.stack.as_mut_ptr().add(n).write(Value::Undefined);
+                self.stack.set_len(n + 1);
+            }
+        }
         if let Some((slot, a)) = rest {
             self.stack[base + slot as usize] = Value::Obj(a);
         }
-        let (pc, old) = (self.pc, self.base);
         if let Some(caller) = self.frames.last_mut() {
-            caller.pc = pc;
+            caller.pc = self.pc;
         }
-        let stop = self.frames.len();
         self.frames.push(Frame {
             code: linked,
             function: f,
@@ -605,6 +609,14 @@ impl Vm {
             generator: None,
         });
         (self.pc, self.base) = (0, base);
+        Ok(())
+    }
+
+    /// Calls a function that has machine code and no special wishes.
+    #[inline]
+    fn quick_call(&mut self, f: Obj, linked: CodeRef, at: usize, argc: usize, is_new: bool) -> Res {
+        let (pc, old, stop) = (self.pc, self.base, self.frames.len());
+        self.enter_simple(f, linked, at, argc, is_new)?;
         match self.run_known(&linked) {
             Left::Done(mut v) => {
                 if is_new && !matches!(v, Value::Obj(_)) {
@@ -1402,6 +1414,86 @@ impl Vm {
         self.stack.push(v);
     }
 
+    /// Where the next value on the stack goes.
+    #[inline(always)]
+    fn next_place(&mut self) -> *mut Value {
+        if self.stack.len() == self.stack.capacity() {
+            self.stack.reserve(64);
+        }
+        // SAFETY: there is room for one more.
+        unsafe { self.stack.as_mut_ptr().add(self.stack.len()) }
+    }
+
+    /// Puts a copy of `from` there, which is not dropped before.
+    ///
+    /// A value is written in two parts. Reading it again as a whole right
+    /// after that makes the processor wait, for longer than most instructions
+    /// take. So the usual kinds are copied part by part here.
+    ///
+    /// # Safety
+    /// Both have to be places in the stack or in a list of values.
+    #[inline(always)]
+    unsafe fn copy_value(from: *const Value, to: *mut Value) {
+        // SAFETY: the promise of the caller.
+        unsafe {
+            match &*from {
+                Value::Num(n) => to.write(Value::Num(*n)),
+                Value::Obj(o) => to.write(Value::Obj(*o)),
+                Value::Bool(b) => to.write(Value::Bool(*b)),
+                Value::Undefined => to.write(Value::Undefined),
+                v => to.write(v.clone()),
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn push_copy(&mut self, at: usize) {
+        debug_assert!(at < self.stack.len());
+        let to = self.next_place();
+        // SAFETY: the compiler gives every variable a place in the frame, and
+        // `next_place` one more.
+        unsafe {
+            Vm::copy_value(self.stack.as_ptr().add(at), to);
+            self.stack.set_len(self.stack.len() + 1);
+        }
+    }
+
+    /// Writes a simple value on top of the stack.
+    #[inline(always)]
+    fn push_num(&mut self, n: f64) {
+        let to = self.next_place();
+        // SAFETY: a place of its own.
+        unsafe {
+            to.write(Value::Num(n));
+            self.stack.set_len(self.stack.len() + 1);
+        }
+    }
+
+    /// The top becomes the value at `at`, below it.
+    #[inline(always)]
+    fn move_top(&mut self, at: usize) {
+        let top = self.stack.len() - 1;
+        debug_assert!(at < top);
+        // SAFETY: both are places in the stack, and what was there is dropped
+        // once. The top is gone afterwards without being dropped.
+        unsafe {
+            let p = self.stack.as_mut_ptr();
+            let (from, to) = (p.add(top), p.add(at));
+            if let Value::Num(n) = &*from {
+                let n = *n;
+                self.stack.set_len(top);
+                if let Value::Str(_) | Value::BigInt(_) = &*to {
+                    std::ptr::drop_in_place(to);
+                }
+                to.write(Value::Num(n));
+                return;
+            }
+            self.stack.set_len(top);
+            let v = from.read();
+            *to = v;
+        }
+    }
+
     #[inline(always)]
     fn top(&self) -> &Value {
         self.stack.last().unwrap_or(&Value::Undefined)
@@ -1504,7 +1596,8 @@ impl Vm {
                 if let [.., Value::Num(first), Value::Num(second)] = &mut self.stack[..] {
                     let ($a, $b) = (*first, *second);
                     *first = $fast;
-                    std::mem::forget(self.stack.pop());
+                    // SAFETY: a number needs no dropping.
+                    unsafe { self.stack.set_len(n - 1) };
                 } else {
                     debug_assert!(n >= 2);
                     linked.heat.note(self.pc - 1, seen::OTHER);
@@ -1518,9 +1611,11 @@ impl Vm {
             ($a:ident, $b:ident, $fast:expr) => {{
                 if let [.., Value::Num($a), Value::Num($b)] = &self.stack[..] {
                     let v = $fast;
-                    std::mem::forget(self.stack.pop());
-                    if let Some(t) = self.stack.last_mut() {
-                        std::mem::forget(std::mem::replace(t, Value::Bool(v)));
+                    let n = self.stack.len() - 1;
+                    // SAFETY: both are numbers, which need no dropping.
+                    unsafe {
+                        self.stack.set_len(n);
+                        self.stack.as_mut_ptr().add(n - 1).write(Value::Bool(v));
                     }
                 } else {
                     linked.heat.note(self.pc - 1, seen::OTHER);
@@ -1535,8 +1630,8 @@ impl Vm {
             ($a:ident, $b:ident, $t:ident, $op:expr, $fast:expr) => {{
                 let yes = if let [.., Value::Num($a), Value::Num($b)] = &self.stack[..] {
                     let yes = $fast;
-                    std::mem::forget(self.stack.pop());
-                    std::mem::forget(self.stack.pop());
+                    // SAFETY: numbers need no dropping.
+                    unsafe { self.stack.set_len(self.stack.len() - 2) };
                     yes
                 } else {
                     linked.heat.note(self.pc - 1, seen::OTHER);
@@ -1550,8 +1645,23 @@ impl Vm {
         }
         macro_rules! seen {
             ($v:expr) => {
-                linked.heat.note(self.pc - 1, seen::of($v))
+                if linked.heat.is_warm() {
+                    linked.heat.note(self.pc - 1, seen::of($v))
+                }
             };
+        }
+        // Pushes a copy of a value that is somewhere in the heap.
+        macro_rules! push_from {
+            ($from:expr) => {{
+                let from: *const Value = $from;
+                let to = self.next_place();
+                // SAFETY: a value that is there, and a new place.
+                unsafe {
+                    Vm::copy_value(from, to);
+                    seen!(&*to);
+                    self.stack.set_len(self.stack.len() + 1);
+                }
+            }};
         }
         // The function returns this.
         macro_rules! finish {
@@ -1604,8 +1714,11 @@ impl Vm {
             self.pc += 1;
             match op {
                 Op::Nop => {}
-                Op::Const(i) => self.push(linked.consts[i as usize].clone()),
-                Op::Int(i) => self.push(Value::Num(f64::from(i))),
+                Op::Const(i) => match &linked.consts[i as usize] {
+                    Value::Num(n) => self.push_num(*n),
+                    v => self.push(v.clone()),
+                },
+                Op::Int(i) => self.push_num(f64::from(i)),
                 Op::Undefined => self.push(Value::Undefined),
                 Op::Null => self.push(Value::Null),
                 Op::True => self.push(Value::Bool(true)),
@@ -1625,12 +1738,7 @@ impl Vm {
                     let n = self.stack.len();
                     self.stack.swap(n - 1, n - 2);
                 }
-                Op::Nip => {
-                    let v = self.pop();
-                    if let Some(t) = self.stack.last_mut() {
-                        *t = v;
-                    }
-                }
+                Op::Nip => self.move_top(self.stack.len() - 2),
                 Op::Rot3 => {
                     let n = self.stack.len();
                     self.stack[n - 3..].rotate_right(1);
@@ -1642,16 +1750,10 @@ impl Vm {
                 Op::Prologue => self.prologue(&linked.code),
 
                 // ---- Variables ----
-                Op::GetLocal(i) => {
-                    let v = match self.local(i) {
-                        Value::Num(n) => Value::Num(*n),
-                        v => v.clone(),
-                    };
-                    self.push(v);
-                }
+                Op::GetLocal(i) => self.push_copy(self.base + i as usize),
                 Op::GetLocals(a, b) => {
-                    self.push(self.local(u32::from(a)).clone());
-                    self.push(self.local(u32::from(b)).clone());
+                    self.push_copy(self.base + a as usize);
+                    self.push_copy(self.base + b as usize);
                 }
                 Op::StepUp(i) | Op::StepDown(i) => {
                     let d = if matches!(op, Op::StepUp(_)) { 1i32 } else { -1 };
@@ -1683,6 +1785,11 @@ impl Vm {
                 }
                 Op::GetLocalProp(a, i) => {
                     let i = u32::from(i);
+                    let from = self.cached_at(&linked, i, self.local(u32::from(a)));
+                    if !from.is_null() {
+                        push_from!(from);
+                        continue;
+                    }
                     let v = match self.cached(&linked, i, self.local(u32::from(a))) {
                         Some(v) => v,
                         None => {
@@ -1694,6 +1801,11 @@ impl Vm {
                     self.push(v);
                 }
                 Op::GetThisProp(i) => {
+                    let from = self.cached_at(&linked, i, &self.stack[self.base - 1]);
+                    if !from.is_null() {
+                        push_from!(from);
+                        continue;
+                    }
                     let v = match self.cached(&linked, i, &self.stack[self.base - 1]) {
                         Some(v) => v,
                         None => {
@@ -1704,11 +1816,7 @@ impl Vm {
                     seen!(&v);
                     self.push(v);
                 }
-                Op::SetLocal(i) => {
-                    let v = self.pop();
-                    let at = self.base + i as usize;
-                    self.stack[at] = v;
-                }
+                Op::SetLocal(i) => self.move_top(self.base + i as usize),
                 Op::GetLocalCheck(i) => {
                     if self.local(i).is_empty() {
                         return Err(self.not_ready(&linked.code.local_names[i as usize]));
@@ -1738,23 +1846,18 @@ impl Vm {
                     let at = self.base + i as usize;
                     self.stack[at] = Value::Cell(c);
                 }
-                Op::GetCell(i) => {
-                    let v = self.heap.cell(self.local_cell(i)).clone();
-                    seen!(&v);
-                    self.push(v);
-                }
+                Op::GetCell(i) => push_from!(self.heap.cell(self.local_cell(i))),
                 Op::SetCell(i) => {
                     let v = self.pop();
                     let c = self.local_cell(i);
                     self.heap.set_cell(c, v);
                 }
                 Op::GetCellCheck(i) => {
-                    let v = self.heap.cell(self.local_cell(i)).clone();
-                    if v.is_empty() {
+                    let from = self.heap.cell(self.local_cell(i));
+                    if from.is_empty() {
                         return Err(self.not_ready(&linked.code.local_names[i as usize]));
                     }
-                    seen!(&v);
-                    self.push(v);
+                    push_from!(from);
                 }
                 Op::SetCellCheck(i) => {
                     let c = self.local_cell(i);
@@ -1764,23 +1867,18 @@ impl Vm {
                     let v = self.pop();
                     self.heap.set_cell(c, v);
                 }
-                Op::GetUp(i) => {
-                    let v = self.heap.cell(upper!(i)).clone();
-                    seen!(&v);
-                    self.push(v);
-                }
+                Op::GetUp(i) => push_from!(self.heap.cell(upper!(i))),
                 Op::SetUp(i) => {
                     let v = self.pop();
                     let c = upper!(i);
                     self.heap.set_cell(c, v);
                 }
                 Op::GetUpCheck(i) => {
-                    let v = self.heap.cell(upper!(i)).clone();
-                    if v.is_empty() {
+                    let from = self.heap.cell(upper!(i));
+                    if from.is_empty() {
                         return Err(self.not_ready(&linked.code.capture_names[i as usize]));
                     }
-                    seen!(&v);
-                    self.push(v);
+                    push_from!(from);
                 }
                 Op::SetUpCheck(i) => {
                     let c = upper!(i);
@@ -1825,11 +1923,21 @@ impl Vm {
                     self.push(Value::Bool(found));
                 }
                 Op::GetGlobal(i) => {
+                    let from = self.global_at(&linked, i);
+                    if !from.is_null() {
+                        push_from!(from);
+                        continue;
+                    }
                     let v = self.get_global(&linked, i, true)?;
                     seen!(&v);
                     self.push(v);
                 }
                 Op::GetGlobalOrUndefined(i) => {
+                    let from = self.global_at(&linked, i);
+                    if !from.is_null() {
+                        push_from!(from);
+                        continue;
+                    }
                     let v = self.get_global(&linked, i, false)?;
                     seen!(&v);
                     self.push(v);
@@ -1847,6 +1955,18 @@ impl Vm {
 
                 // ---- Properties ----
                 Op::GetProp(i) => {
+                    let from = self.cached_at(&linked, i, self.top());
+                    if let (Value::Obj(_), false) = (self.top(), from.is_null()) {
+                        let n = self.stack.len();
+                        // SAFETY: a value that is there takes the place of an
+                        // object, which needs no dropping.
+                        unsafe {
+                            let to = self.stack.as_mut_ptr().add(n - 1);
+                            Vm::copy_value(from, to);
+                            seen!(&*to);
+                        }
+                        continue;
+                    }
                     let v = match self.cached(&linked, i, self.top()) {
                         Some(v) => v,
                         None => {
@@ -1863,6 +1983,20 @@ impl Vm {
                     }
                 }
                 Op::GetMethod(i) => {
+                    let from = self.cached_at(&linked, i, self.top());
+                    if let (Value::Obj(o), false) = (self.top(), from.is_null()) {
+                        let o = *o;
+                        let to = self.next_place();
+                        let n = self.stack.len();
+                        // SAFETY: as above; the object moves one place up.
+                        unsafe {
+                            to.write(Value::Obj(o));
+                            self.stack.set_len(n + 1);
+                            Vm::copy_value(from, to.sub(1));
+                            seen!(&*to.sub(1));
+                        }
+                        continue;
+                    }
                     let f = match self.cached(&linked, i, self.top()) {
                         Some(v) => v,
                         None => {
@@ -1891,6 +2025,24 @@ impl Vm {
                 }
                 Op::GetIndex | Op::GetIndexMethod => {
                     let n = self.stack.len();
+                    if op == Op::GetIndex
+                        && let [.., Value::Obj(o), Value::Num(key)] = &self.stack[..]
+                        && let Kind::Array(items) = self.heap.kind(*o)
+                        && let Some(v) = items.get(*key as usize)
+                        && *key as usize as f64 == *key
+                        && !v.is_empty()
+                    {
+                        let from = std::ptr::from_ref(v);
+                        // SAFETY: neither an object nor a number needs
+                        // dropping, and the element is in the heap.
+                        unsafe {
+                            self.stack.set_len(n - 1);
+                            let to = self.stack.as_mut_ptr().add(n - 2);
+                            Vm::copy_value(from, to);
+                            seen!(&*to);
+                        }
+                        continue;
+                    }
                     let v = match self.element(&self.stack[n - 2], &self.stack[n - 1]) {
                         Some(v) => v,
                         None => {
@@ -2319,8 +2471,19 @@ impl Vm {
                     if !matches!(self.stack[at], Value::Obj(o) if self.heap.kind(o).is_callable()) {
                         return Err(self.not_callable(&linked, at));
                     }
-                    if let Value::Obj(f) = &self.stack[at] {
-                        linked.heat.note_call(self.pc - 1, *f, &self.heap);
+                    if let Value::Obj(f) = self.stack[at] {
+                        linked.heat.note_call(self.pc - 1, f, &self.heap);
+                        if !ONCE
+                            && let Kind::Function(c) = self.heap.kind(f)
+                            && let Some(l) = c.code.linked.get()
+                            && l.simple
+                        {
+                            let l = CodeRef::of(l);
+                            self.enter_simple(f, l, at, argc as usize, false)?;
+                            reload!();
+                            machine!();
+                            continue;
+                        }
                     }
                     match self.begin_call(argc as usize, None)? {
                         Some(v) => {

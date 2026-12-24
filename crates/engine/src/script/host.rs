@@ -1299,7 +1299,7 @@ fn object_url(vm: &mut Vm, c: Call) -> Res {
     let v = vm.arg(c, 1);
     let bytes = bytes_of(vm, &v).unwrap_or_default();
     let mut r = [0u8; 16];
-    let _ = aws_lc_rs::rand::fill(&mut r);
+    crate::random(&mut r);
     let w = world(vm);
     let name: String = r.iter().map(|b| format!("{b:02x}")).collect();
     let u = format!("blob:{}/{name}", w.url.origin().ascii_serialization());
@@ -1389,7 +1389,7 @@ fn from_base64(vm: &mut Vm, c: Call) -> Res {
 fn random(vm: &mut Vm, c: Call) -> Res {
     let n = number(vm, c, 0)?.clamp(0.0, 65_536.0) as usize;
     let mut b = vec![0u8; n];
-    if aws_lc_rs::rand::fill(&mut b).is_err() {
+    if !crate::random(&mut b) {
         return Err(vm.type_error("no randomness available"));
     }
     let b = buffer(vm, b);

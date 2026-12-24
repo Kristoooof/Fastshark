@@ -112,8 +112,15 @@ unsafe impl GlobalAlloc for Blocks {
     #[inline]
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         if is_small(&l) {
-            // SAFETY: any size is fine; small things are aligned to 16.
-            return unsafe { libmimalloc_sys::mi_malloc_aligned(l.size(), l.align()) }.cast();
+            // SAFETY: any size up to `SMALL` is fine. From 16 bytes on they
+            // are aligned to 16, and smaller ones to 8.
+            return unsafe {
+                if l.align() <= 8 || l.size() >= 16 {
+                    libmimalloc_sys::mi_malloc_small(l.size()).cast()
+                } else {
+                    libmimalloc_sys::mi_malloc_aligned(l.size(), l.align()).cast()
+                }
+            };
         }
         if is_large(&l)
             && let Some(p) = take(l.size())
@@ -176,6 +183,21 @@ unsafe impl GlobalAlloc for Blocks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_are_aligned() {
+        for size in 1..200 {
+            for align in [1, 2, 4, 8, 16] {
+                let l = Layout::from_size_align(size, align).expect("layout");
+                // SAFETY: used as an allocator should be.
+                unsafe {
+                    let all: Vec<*mut u8> = (0..20).map(|_| Blocks.alloc(l)).collect();
+                    assert!(all.iter().all(|p| *p as usize % align == 0), "{l:?}");
+                    all.into_iter().for_each(|p| Blocks.dealloc(p, l));
+                }
+            }
+        }
+    }
 
     #[test]
     fn sizes_change() {

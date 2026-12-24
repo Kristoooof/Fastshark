@@ -107,7 +107,7 @@ impl Net {
             return Box::new(Silent);
         }
         let mut nonce = [0u8; 16];
-        let _ = aws_lc_rs::rand::fill(&mut nonce);
+        crate::random(&mut nonce);
         let key = encode_base64(&nonce);
         let cross_site = crate::cookies::partition(&http) != partition;
         let from = Origin { partition, cross_site, safe_navigation: false };
@@ -237,7 +237,7 @@ fn frame(op: u8, mut body: Vec<u8>) -> Vec<u8> {
         }
     }
     let mut mask = [0u8; 4];
-    let _ = aws_lc_rs::rand::fill(&mut mask);
+    crate::random(&mut mask);
     out.extend(mask);
     body.iter_mut().enumerate().for_each(|(i, b)| *b ^= mask[i % 4]);
     out.extend(body);

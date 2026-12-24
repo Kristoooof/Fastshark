@@ -79,6 +79,8 @@ pub fn parse_skipped(src: &str, f: &Skipped, kind: FunctionKind, strict: bool, s
     lexer.strict = strict;
     let mut p = parser(lexer, f.module)?;
     (p.strict, p.in_async, p.wanted, p.lazy_from) = (strict, false, start, f.lazy_from);
+    // It is never long enough for that, although the script may be.
+    p.in_pieces = false;
     let mut f = match kind {
         FunctionKind::Normal => *p.function(false)?,
         FunctionKind::Arrow => match p.assignment()? {
@@ -401,6 +403,8 @@ impl Parser<'_> {
             }
             let s = self.statement(true)?;
             directives &= is_string && matches!(s.kind, StmtKind::Expr(Expr::Str(_)));
+            // After a long one it may be worth to look again.
+            tried &= (self.tok.start as usize).saturating_sub(start) < pieces::LONG;
             out.push(s);
             if !directives
                 && !std::mem::replace(&mut tried, true)
@@ -424,7 +428,7 @@ impl Parser<'_> {
             return None;
         }
         let cuts = pieces::cuts(self.lexer.source(), start);
-        let stop = *cuts.last()?;
+        let stop = cuts.last().copied().unwrap_or(start + 2 * pieces::LONG);
         let source = self.lexer.source();
         self.searched += stop - start;
         self.in_pieces &= self.searched < source.len() * 4;

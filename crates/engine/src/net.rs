@@ -730,6 +730,12 @@ pub fn user_agent() -> String {
 fn start() -> Result<Transport, String> {
     // Fails only if one is installed already, which is just as good.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // The first random number costs some 50 ms, for which the first connection
+    // should not have to wait.
+    let warm = || {
+        let _ = aws_lc_rs::rand::fill(&mut [0; 8]);
+    };
+    let _ = std::thread::Builder::new().name("noise".into()).spawn(warm);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("network")

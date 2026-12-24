@@ -58,5 +58,7 @@ pub fn release_memory() {
 
 /// Fills `out` with unpredictable bytes. Returns whether that worked.
 pub fn random(out: &mut [u8]) -> bool {
-    aws_lc_rs::rand::fill(out).is_ok()
+    // Straight from the system: the library for encryption would first spend
+    // some 50 ms to collect noise of its own.
+    getrandom::fill(out).is_ok()
 }

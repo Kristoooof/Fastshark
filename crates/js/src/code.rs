@@ -420,7 +420,7 @@ impl Source {
     /// Line and column, from 1.
     pub fn place(&self, pos: u32) -> (usize, usize) {
         let lines = self.lines.get_or_init(|| {
-            let ends = self.text.bytes().enumerate().filter(|b| b.1 == b'\n').map(|(i, _)| i as u32 + 1);
+            let ends = memchr::memchr_iter(b'\n', self.text.as_bytes()).map(|i| i as u32 + 1);
             std::iter::once(0).chain(ends).collect()
         });
         let line = lines.partition_point(|l| *l <= pos);

@@ -777,6 +777,40 @@ impl Vm {
         }
     }
 
+    /// Where the value is that a place in the source is about, if that is
+    /// known and it can simply be copied. Null otherwise.
+    #[inline(always)]
+    pub(crate) fn cached_at(&self, linked: &Linked, i: u32, v: &Value) -> *const Value {
+        let Value::Obj(o) = v else { return std::ptr::null() };
+        let object = self.heap.get(*o);
+        let site = linked.sites[i as usize].get();
+        if object.shape != site.shape || site.generation != self.heap.generation {
+            return std::ptr::null();
+        }
+        let holder = if site.holder == u32::MAX {
+            object
+        } else if site.epoch != self.heap.epoch || site.slot == MISSING {
+            return std::ptr::null();
+        } else {
+            self.heap.get(Obj(site.holder))
+        };
+        match &holder.slots[site.slot as usize] {
+            Value::Accessor(..) => std::ptr::null(),
+            v => v,
+        }
+    }
+
+    /// The same for a global variable.
+    #[inline(always)]
+    pub(crate) fn global_at(&self, linked: &Linked, i: u32) -> *const Value {
+        let site = linked.sites[i as usize].get();
+        if site.shape != LEXICAL {
+            return self.cached_at(linked, i, &Value::Obj(self.global));
+        }
+        let v = self.heap.cell(crate::value::CellId(site.holder));
+        if v.is_empty() { std::ptr::null() } else { v }
+    }
+
     pub(crate) fn cached(&self, linked: &Linked, i: u32, v: &Value) -> Option<Value> {
         let o = match v {
             Value::Obj(o) => o,
