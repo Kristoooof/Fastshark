@@ -1,6 +1,6 @@
 {
   "most": 5,
-  "dolog": "Webhelyenként külön folyamat: működik, most a Windows-korlátozás próbája",
+  "dolog": "A zárt környezet ellenőrzése valódi Windowson",
   "lepesek": [
     {
       "nev": "Alap",
@@ -25,7 +25,7 @@
     {
       "nev": "Elszigetelés és stabilitás",
       "suly": 10,
-      "kesz": 45
+      "kesz": 80
     },
     {
       "nev": "Webalkalmazások",

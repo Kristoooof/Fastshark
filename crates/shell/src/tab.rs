@@ -71,6 +71,8 @@ pub struct Tab {
     pub loading: Option<u64>,
     /// The page asked to go somewhere by itself.
     pub refresh: Option<(Instant, Url)>,
+    /// How often it went somewhere by itself, and since when.
+    wandered: (Instant, u32),
 }
 
 impl Tab {
@@ -90,7 +92,17 @@ impl Tab {
             touched: None,
             loading: None,
             refresh: None,
+            wandered: (Instant::now(), 0),
         }
+    }
+
+    /// Whether the page may go elsewhere without the user. Some never stop.
+    pub fn may_wander(&mut self) -> bool {
+        if self.wandered.0.elapsed().as_secs() >= 10 {
+            self.wandered = (Instant::now(), 0);
+        }
+        self.wandered.1 += 1;
+        self.wandered.1 <= 100
     }
 
     pub fn url(&self) -> Option<&Url> {

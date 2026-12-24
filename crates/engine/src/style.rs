@@ -44,6 +44,8 @@ pub struct ComputedStyle {
     pub balance: bool,
     pub list_style: ListStyle,
     pub hidden: bool,
+    /// The mouse goes through to what is below.
+    pub untouchable: bool,
     pub border_collapse: bool,
     pub border_spacing: f32,
     /// Colours of the lines drawn by this element and its ancestors.
@@ -144,6 +146,7 @@ impl ComputedStyle {
                 balance: false,
                 list_style: ListStyle::Disc,
                 hidden: false,
+                untouchable: false,
                 border_collapse: false,
                 border_spacing: 0.0,
                 underline_color: None,
@@ -234,6 +237,7 @@ impl ComputedStyle {
             balance: self.balance,
             list_style: self.list_style,
             hidden: self.hidden,
+            untouchable: self.untouchable,
             border_collapse: self.border_collapse,
             border_spacing: self.border_spacing,
             underline_color: self.underline_color,
@@ -261,6 +265,7 @@ impl ComputedStyle {
                 | "overflow-wrap"
                 | "list-style-type"
                 | "visibility"
+                | "pointer-events"
                 | "border-collapse"
                 | "border-spacing"
         );
@@ -289,6 +294,7 @@ impl ComputedStyle {
             "overflow-wrap" => copy!(break_word),
             "list-style-type" => copy!(list_style),
             "visibility" => copy!(hidden),
+            "pointer-events" => copy!(untouchable),
             "border-collapse" => copy!(border_collapse),
             "border-spacing" => copy!(border_spacing),
             "display" => copy!(display),

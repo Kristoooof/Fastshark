@@ -379,8 +379,9 @@ impl Site {
             ToSite::Report { id } => self.client.send(&ToBrowser::Report { id, report: self.report() }),
             ToSite::Ping => self.client.send(&ToBrowser::Pong),
             ToSite::Crash => crash(),
-            ToSite::TryEscape { file, address } => {
-                self.client.send(&ToBrowser::Escaped(try_escape(&file, &address)));
+            ToSite::TryEscape { file, address, other } => {
+                let worked = try_escape(&self.client, &file, &address, &other);
+                self.client.send(&ToBrowser::Escaped(worked));
             }
             ToSite::Hello(_) | ToSite::Reply { .. } => {}
         }
@@ -1087,13 +1088,20 @@ fn crash() -> ! {
 
 /// Tries what a page that took over this process would try. Returns what
 /// worked.
-fn try_escape(file: &str, address: &str) -> Vec<String> {
+fn try_escape(client: &Client, file: &str, address: &str, other: &Url) -> Vec<String> {
     let mut worked = Vec::new();
     let mut check = |name: &str, ok: bool| {
         if ok {
             worked.push(name.to_string());
         }
     };
+    let cookies = client.call(Call::Cookies { page: other.clone() });
+    check("más webhely sütije", !matches!(cookies, Answer::Refused));
+    let origin = other.origin().ascii_serialization();
+    let kept = client.call(Call::Store { tab: None, call: StoreCall::Keys { origin } });
+    check("más webhely tárolója", !matches!(kept, Answer::Refused));
+    let request = Call::Get { url: other.clone(), kind: Kind::Image, page: other.clone(), reload: false };
+    check("kérés más webhely nevében", !matches!(client.call(request), Answer::Refused));
     check("fájl olvasása", std::fs::read(file).is_ok());
     check("fájl írása", std::fs::write(format!("{file}.new"), "x").is_ok());
     let wait = Duration::from_secs(2);

@@ -143,8 +143,6 @@ pub struct Site {
 pub struct Store {
     sites: Mutex<HashMap<String, Weak<Site>>>,
     pub counters: Counters,
-    /// Every page gets its own private site: the baseline for measurements.
-    pub isolate_tabs: bool,
 }
 
 impl Store {
@@ -163,9 +161,6 @@ impl Store {
                 vectors: Default::default(),
             })
         };
-        if self.isolate_tabs {
-            return new();
-        }
         let mut sites = lock(&self.sites);
         if let Some(s) = sites.get(&key).and_then(Weak::upgrade) {
             return s;

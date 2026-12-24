@@ -343,7 +343,7 @@ fn hit(f: &Fragment, at: (f32, f32), p: (f32, f32), port: (f32, f32), scrolls: &
     order.sort_by_key(|c| std::cmp::Reverse(c.frag.style.z_index.unwrap_or(0)));
     order.extend(f.children.iter().rev().filter(|c| !on_top(c)));
     let mut found = order.into_iter().any(|c| hit(&c.frag, f.place(c, at, 1.0, port, scrolls), p, port, scrolls, out));
-    if !found && inside && !f.style.hidden && !matches!(f.kind, FragmentKind::Anonymous) {
+    if !found && inside && !f.style.hidden && !f.style.untouchable && !matches!(f.kind, FragmentKind::Anonymous) {
         out.node = Some(f.node);
         found = true;
     }

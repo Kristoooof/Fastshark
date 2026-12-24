@@ -239,6 +239,7 @@ pub enum Property {
         scroll: bool,
     },
     Hidden(bool),
+    Untouchable(bool),
     Opacity(f32),
     ZIndex(Option<i32>),
     Width(Size<Calc>),
@@ -368,7 +369,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("list-style", &["list-style-type"]),
     ("text-decoration", &["text-decoration-line"]),
     ("overflow", &["overflow-x"]),
-    ("", &["display", "position", "box-sizing", "visibility", "opacity", "z-index", "width", "height", "min-width",
+    ("", &["display", "position", "box-sizing", "visibility", "pointer-events", "opacity", "z-index", "width", "height", "min-width",
            "min-height", "max-width", "max-height", "aspect-ratio", "border-radius", "border-collapse",
            "border-spacing", "color", "letter-spacing", "text-align", "text-indent", "text-transform", "white-space",
            "vertical-align", "overflow-wrap", "order", "justify-content", "align-items", "align-self",
@@ -714,6 +715,7 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             Property::Clip { clip: w.iter().any(|c| !c.is("visible")), scroll }
         }
         "visibility" => Property::Hidden(k? != "visible"),
+        "pointer-events" => Property::Untouchable(k? == "none"),
         "opacity" => Property::Opacity(match one? {
             Cv::Percent(p) => p / 100.0,
             v => number(v)?,
@@ -1081,6 +1083,7 @@ impl Property {
             Property::BorderBox(v) => s.border_box = *v,
             Property::Clip { clip, scroll } => (s.clip, s.scroll) = (*clip, *scroll),
             Property::Hidden(v) => s.hidden = *v,
+            Property::Untouchable(v) => s.untouchable = *v,
             Property::Opacity(v) => s.opacity = v.clamp(0.0, 1.0),
             Property::ZIndex(v) => s.z_index = *v,
             Property::Width(v) => s.width = size(v),

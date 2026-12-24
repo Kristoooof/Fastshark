@@ -126,8 +126,32 @@ módjánál is 2–9-szer lassabb. Ez a hétköznapi oldalakon alig látszik, a 
 ### 5. Elszigetelés és stabilitás
 Webhelyenként külön folyamat korlátozott jogokkal, így egy hibás oldal nem viszi magával a böngészőt. Az egy webhelyhez
 tartozó lapok egy folyamatban vannak, tehát a közös tár megmarad.
-**Feltétel:** egy szándékosan összeomlasztott lap mellett a többi zavartalanul fut. **E nélkül a böngésző nem való
-banki vagy más érzékeny oldalakra.**
+**Feltétel:** egy szándékosan összeomlasztott lap mellett a többi zavartalanul fut.
+
+```
+           ablak, hálózat, sütik, tárolók, letöltések            (a böngésző folyamata)
+              │ kérés ↑ ↓ válasz            │ közös memória: a kész kép
+   ┌──────────┴──────────┐       ┌──────────┴──────────┐
+   │ https://bank.hu     │       │ https://youtube.com │        (webhelyenként egy folyamat)
+   │ 1 lap               │       │ 20 lap, közös tár   │
+   └─────────────────────┘       └─────────────────────┘
+```
+
+- **Mi hol fut:** a HTML, a CSS, a képek, a betűk és a szkriptek feldolgozása mind a webhely folyamatában történik. A
+  böngésző folyamata csak kész képpontokat és rövid üzeneteket kap.
+- **Mit nem tehet egy webhely folyamata (Windows):** AppContainer nevű zárt környezetben fut, minden folyamat a sajátjában.
+  Nem ér el fájlt (a rendszer közös fájljain, például a betűkön kívül), hálózatot, vágólapot és más folyamatot, nem indíthat programot, és nem futtathat menet közben
+  készített gépi kódot. Ha a böngésző leáll, ő is leáll.
+- **A böngésző nem hisz neki.** Hogy melyik webhelyé, azt az indításkor a böngésző dönti el, és minden kérést ehhez mér:
+  más webhely sütijét, tárolóját nem kapja meg, más nevében nem kérhet, hamis címet nem írhat a címsorba. Az üzenetek
+  olvasóját 200 000 hibás üzenet próbálja minden tesztfutáskor.
+- **Összeomlás:** csak annak a webhelynek a lapjai állnak le; ott egy „Újratöltés” gomb jelenik meg.
+- **Lefagyás:** ha egy oldal 8 másodpercig nem válaszol, a böngésző felajánlja a leállítását.
+- **Ellenőrzés:** `fastshark --self-test`. Összeomlaszt egy webhelyet, közben egy másikban kattint, majd az egyik
+  folyamatból megpróbál kitörni. A GitHub ezt minden feltöltéskor lefuttatja egy valódi Windowson.
+- **Hiányzik még Windowson:** a rendszermag grafikus részének (win32k) teljes letiltása. Ehhez az oldalak folyamatának külön
+  programfájl kellene, amely az ablakkezelőt be sem tölti.
+- **macOS és Linux:** a külön folyamat ott is megvan, de a rendszer oldali korlátozás még hiányzik.
 
 ### 6. Webalkalmazások
 Shadow DOM, egyedi elemek, Canvas, munkaszálak, IndexedDB, WebSocket, animációk.

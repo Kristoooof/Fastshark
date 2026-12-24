@@ -5,15 +5,14 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
 };
-use windows_sys::Win32::Security::{
-    AllocateAndInitializeSid, FreeSid, GetTokenInformation, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
-    SID_IDENTIFIER_AUTHORITY, TOKEN_QUERY, TokenIsAppContainer,
-};
+use windows_sys::Win32::Security::*;
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 use windows_sys::Win32::System::JobObjects::*;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::ProcessStatus::{
@@ -166,30 +165,63 @@ fn job() -> Result<OwnedHandle> {
     Ok(j)
 }
 
+/// `NtCreateLowBoxToken`. Not in the documentation, but Chromium relies on it
+/// as well. The documented way needs a registered profile with a folder on the
+/// disk for every process.
+type CreateLowBoxToken = unsafe extern "system" fn(
+    *mut HANDLE,
+    HANDLE,
+    u32,
+    *const OBJECT_ATTRIBUTES,
+    PSID,
+    u32,
+    *const SID_AND_ATTRIBUTES,
+    u32,
+    *const HANDLE,
+) -> i32;
+
 /// An identity that owns nothing: no files, no network, no other process.
-struct Container(PSID);
+/// Every process gets its own, so they cannot reach each other either.
+fn powerless_token() -> Result<OwnedHandle> {
+    let wanted = TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT;
+    let mut own = null_mut();
+    // SAFETY: a place for the handle.
+    check(unsafe { OpenProcessToken(GetCurrentProcess(), wanted, &mut own) })?;
+    let own = owned(own);
+    let mut plain = null_mut();
+    // SAFETY: all lists are empty.
+    check(unsafe {
+        CreateRestrictedToken(raw(&own), DISABLE_MAX_PRIVILEGE, 0, null(), 0, null(), 0, null(), &mut plain)
+    })?;
+    let plain = owned(plain);
 
-impl Container {
-    /// Every process gets its own, so they cannot reach each other either.
-    fn new() -> Option<Container> {
-        let mut r = [0u8; 28];
-        fastshark_engine::random(&mut r).then_some(())?;
-        let n = |i: usize| u32::from_le_bytes([r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]]);
-        // What Windows makes from the names of packages looks the same.
-        let packages = SID_IDENTIFIER_AUTHORITY { Value: [0, 0, 0, 0, 0, 15] };
-        let mut sid = null_mut();
-        // SAFETY: eight numbers, and a place for the result.
-        let ok =
-            unsafe { AllocateAndInitializeSid(&packages, 8, 2, n(0), n(1), n(2), n(3), n(4), n(5), n(6), &mut sid) };
-        (ok != 0 && !sid.is_null()).then_some(Container(sid))
+    // SAFETY: names that end in zero.
+    let create = unsafe {
+        GetProcAddress(GetModuleHandleW(windows_sys::w!("ntdll.dll")), c"NtCreateLowBoxToken".as_ptr().cast())
+    };
+    let create = create.ok_or_else(|| Error::other("nincs NtCreateLowBoxToken"))?;
+    // SAFETY: this is the type of the function with this name.
+    let create: CreateLowBoxToken = unsafe { std::mem::transmute(create) };
+    let mut r = [0u8; 28];
+    if !fastshark_engine::random(&mut r) {
+        return Err(Error::other("nincs véletlenszám"));
     }
-}
-
-impl Drop for Container {
-    fn drop(&mut self) {
-        // SAFETY: made by `AllocateAndInitializeSid`.
-        unsafe { FreeSid(self.0) };
+    let n = |i: usize| u32::from_le_bytes([r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]]);
+    // What Windows makes from the names of packages looks the same.
+    let packages = SID_IDENTIFIER_AUTHORITY { Value: [0, 0, 0, 0, 0, 15] };
+    let mut sid = null_mut();
+    // SAFETY: eight numbers, and a place for the result.
+    check(unsafe { AllocateAndInitializeSid(&packages, 8, 2, n(0), n(1), n(2), n(3), n(4), n(5), n(6), &mut sid) })?;
+    let attributes = OBJECT_ATTRIBUTES { Length: size_of::<OBJECT_ATTRIBUTES>() as u32, ..Default::default() };
+    let mut token = null_mut();
+    // SAFETY: valid handles and pointers, no capabilities and no handles.
+    let status = unsafe { create(&mut token, raw(&plain), TOKEN_ALL_ACCESS, &attributes, sid, 0, null(), 0, null()) };
+    // SAFETY: made by `AllocateAndInitializeSid` and not used again.
+    unsafe { FreeSid(sid) };
+    if status < 0 || token.is_null() {
+        return Err(Error::other(format!("NtCreateLowBoxToken: {status:x}")));
     }
+    Ok(owned(token))
 }
 
 /// The attribute list of a new process.
@@ -234,16 +266,21 @@ const MITIGATIONS: u64 = {
         | (ON << 36) // no code made at runtime
         | (ON << 52) // no libraries from other computers
         | (ON << 56) // none that untrusted programs wrote
+        | (ON << 44) // only those that Microsoft has signed
+        | (ON << 60) // and those of the system first
 };
 
 pub fn spawn(program: &Path) -> Result<(Child, Reader, Writer)> {
-    match Container::new() {
-        Some(c) => spawn_in(program, Some(&c)).or_else(|_| spawn_in(program, None)),
-        None => spawn_in(program, None),
-    }
+    // Without the walls it would still work; the process tells the browser,
+    // and the browser the user.
+    let confined = powerless_token().and_then(|t| spawn_as(program, Some(&t)));
+    confined.or_else(|e| {
+        eprintln!("fastshark: a jogok korlátozása nem sikerült: {e}");
+        spawn_as(program, None)
+    })
 }
 
-fn spawn_in(program: &Path, container: Option<&Container>) -> Result<(Child, Reader, Writer)> {
+fn spawn_as(program: &Path, token: Option<&OwnedHandle>) -> Result<(Child, Reader, Writer)> {
     let (their_in, our_out) = pipe(true)?;
     let (our_in, their_out) = pipe(false)?;
     let file: Vec<u16> = program.as_os_str().encode_wide().chain([0]).collect();
@@ -263,18 +300,9 @@ fn spawn_in(program: &Path, container: Option<&Container>) -> Result<(Child, Rea
     let folder: Vec<u16> = root.encode_wide().chain([0]).collect();
 
     let handles = [raw(&their_in), raw(&their_out)];
-    let capabilities = SECURITY_CAPABILITIES {
-        AppContainerSid: container.map_or(null_mut(), |c| c.0),
-        Capabilities: null_mut(),
-        CapabilityCount: 0,
-        Reserved: 0,
-    };
     let no_children = 1u32; // PROCESS_CREATION_CHILD_PROCESS_RESTRICTED
-    let mut list = Attributes::new(4)?;
+    let mut list = Attributes::new(3)?;
     list.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
-    if container.is_some() {
-        list.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &capabilities)?;
-    }
     // Old systems know only some of them; the rest still counts.
     let _ = list.set(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, &MITIGATIONS);
     let _ = list.set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &no_children);
@@ -290,7 +318,8 @@ fn spawn_in(program: &Path, container: Option<&Container>) -> Result<(Child, Rea
     // SAFETY: all texts end in zero, and everything the list points to is
     // still alive.
     check(unsafe {
-        CreateProcessW(
+        CreateProcessAsUserW(
+            token.map_or(null_mut(), raw),
             file.as_ptr(),
             line.as_mut_ptr(),
             null(),

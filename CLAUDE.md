@@ -10,5 +10,7 @@ kódbeli megjegyzések angolok.
 - Alapból csak Windowsra építünk; macOS és Linux csak kérésre (`workflow_dispatch`) vagy kiadáskor.
 - A haladást a `docs/allapot.json` tartja (`kesz`: becsült százalék lépésenként, `suly`: a lépés aránya az egészben).
   Munka közben frissítsd; a beszélgetés feletti jelző ebből olvas.
+- Elszigetelés: `fastshark --self-test` (Linuxon a rendszer oldali korlátozás nélkül). A böngésző folyamata (`sites.rs`) semmit
+  sem hisz el, amit egy webhely folyamata (`site.rs`) állít; új kérésnél (`proto.rs`) ez is ellenőrzendő.
 - Megosztás csak egy webhelyen belül lehet (`store.rs`); webhelyek között adatvédelmi okból soha.
 - Ellenséges bemenet nem okozhat összeomlást: minden elemzőhöz tartozik ilyen teszt.

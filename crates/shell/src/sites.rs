@@ -12,7 +12,7 @@ use crate::wire::{self, Blob};
 use fastshark_engine::net::{self, Fetch, Request};
 use fastshark_engine::script::storage::{Storage, StoreAnswer, StoreCall};
 use fastshark_engine::{Engine, STACK_SIZE, Url, cookies, store};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -87,6 +87,8 @@ pub struct Site {
     /// Since when it has not answered.
     asked: Mutex<Option<Instant>>,
     reports: Mutex<HashMap<u64, SyncSender<Report>>>,
+    /// Where the documents came from that it was given.
+    origins: Mutex<HashSet<String>>,
 }
 
 impl Site {
@@ -221,11 +223,11 @@ impl Sites {
             gone: AtomicBool::new(false),
             asked: Mutex::new(None),
             reports: Mutex::default(),
+            origins: Mutex::default(),
         });
         let ear = Ear {
             site: Arc::downgrade(&site),
             id: site.id,
-            key: site.key.clone(),
             engine: self.engine.clone(),
             sink: self.sink.clone(),
             calls: Gate::new(),
@@ -239,6 +241,7 @@ impl Sites {
     /// Hands a document over to its process.
     pub fn open(&self, site: &Arc<Site>, o: Open) {
         lock(&self.sessions).entry(o.tab).or_default();
+        lock(&site.origins).insert(origin(&o.url));
         site.send(ToSite::Open(Box::new(o)));
     }
 
@@ -278,7 +281,6 @@ fn program() -> std::io::Result<PathBuf> {
 struct Ear {
     site: Weak<Site>,
     id: u64,
-    key: String,
     engine: Arc<Engine>,
     sink: Sink,
     calls: Arc<Gate>,
@@ -321,30 +323,28 @@ impl Ear {
         }
     }
 
-    /// The page has to be one of the site.
-    fn is_own(&self, page: &Url) -> bool {
-        key(page) == self.key
-    }
-
     fn call(&self, site: &Arc<Site>, id: u64, call: Call) {
+        // Nobody may speak for a page that was never opened there.
+        let own = |origin: &str| lock(&site.origins).contains(origin);
         let quick = match call {
-            Call::Cookies { page } if self.is_own(&page) => {
+            Call::Cookies { page } if own(&origin(&page)) => {
                 Answer::Text(self.engine.net.cookies.for_scripts(&page, &cookies::partition(&page)))
             }
-            Call::SetCookie { page, text } if self.is_own(&page) => {
+            Call::SetCookie { page, text } if own(&origin(&page)) => {
                 self.engine.net.cookies.set_by_script(&text, &page, &cookies::partition(&page));
                 Answer::Text(String::new())
             }
-            Call::Store { tab, call } if Url::parse(origin(&call)).is_ok_and(|o| self.is_own(&o)) => {
-                Answer::Stored(self.store(tab, call))
-            }
-            Call::Get { ref page, .. } | Call::Fetch { ref page, .. } if self.is_own(page) => {
+            Call::Store { tab, call } if own(origin_of(&call)) => Answer::Stored(self.store(tab, call)),
+            Call::Get { ref page, .. } | Call::Fetch { ref page, .. } if own(&origin(page)) => {
                 let ticket = self.calls.enter(MAX_CALLS);
-                let (engine, site) = (self.engine.clone(), site.clone());
+                // A closed page must not live on until some server answers.
+                let (engine, site) = (self.engine.clone(), Arc::downgrade(site));
                 let work = move || {
                     let _ticket = ticket;
                     let answer = ask_network(&engine, call);
-                    site.send(ToSite::Reply { id, answer });
+                    if let Some(site) = site.upgrade() {
+                        site.send(ToSite::Reply { id, answer });
+                    }
                 };
                 match std::thread::Builder::new().name("request".into()).stack_size(1 << 20).spawn(work) {
                     Ok(_) => return,
@@ -367,7 +367,15 @@ impl Ear {
     }
 }
 
-fn origin(c: &StoreCall) -> &str {
+/// As the engine names it for `localStorage`. Every local file is its own.
+fn origin(url: &Url) -> String {
+    match url.scheme() {
+        "http" | "https" => url.origin().ascii_serialization(),
+        _ => url.as_str().split(['#', '?']).next().unwrap_or_default().to_string(),
+    }
+}
+
+fn origin_of(c: &StoreCall) -> &str {
     match c {
         StoreCall::Get { origin, .. }
         | StoreCall::Set { origin, .. }
@@ -486,4 +494,37 @@ impl Screen {
 /// Runs `f` where there is enough stack for deep recursion.
 pub fn with_stack(name: &str, f: impl FnOnce() + Send + 'static) -> bool {
     std::thread::Builder::new().name(name.into()).stack_size(STACK_SIZE).spawn(f).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_process_per_site() {
+        let k = |s: &str| key(&Url::parse(s).expect("url"));
+        assert_eq!(k("https://www.bank.hu/a"), k("https://netbank.bank.hu/"));
+        assert_ne!(k("https://bank.hu/"), k("http://bank.hu/"));
+        assert_ne!(k("https://bank.hu/"), k("https://bank.hu.rossz.com/"));
+        assert_ne!(k("https://a.github.io/"), k("https://b.github.io/"));
+        assert_eq!(k("file:///a.html"), k("file:///b/c.html"));
+        assert_ne!(k("fastshark://data"), k("file:///data"));
+        let o = |s: &str| origin(&Url::parse(s).expect("url"));
+        assert_eq!(o("https://a.hu:443/x?y#z"), "https://a.hu");
+        assert_eq!(o("file:///x/a.html?q#z"), "file:///x/a.html");
+    }
+
+    #[test]
+    fn gates() {
+        let g = Gate::new();
+        let (a, _b) = (g.enter(2), g.enter(2));
+        let (h, (tx, rx)) = (g.clone(), channel());
+        std::thread::spawn(move || {
+            let _c = h.enter(2);
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        drop(a);
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    }
 }

@@ -263,7 +263,7 @@ pub fn self_test(engine: Engine, o: &Options) -> Result<(), String> {
     let secret = std::env::temp_dir().join(format!("fastshark-titok-{}", std::process::id()));
     std::fs::write(&secret, "titok").map_err(|e| e.to_string())?;
     let (file, address) = (secret.to_string_lossy().into_owned(), format!("127.0.0.1:{port}"));
-    first.site.send(ToSite::TryEscape { file: file.clone(), address });
+    first.site.send(ToSite::TryEscape { file: file.clone(), address, other });
     let until = Instant::now() + Duration::from_secs(15);
     let mut escaped = None;
     while escaped.is_none() && Instant::now() < until {
@@ -275,14 +275,15 @@ pub fn self_test(engine: Engine, o: &Options) -> Result<(), String> {
     }
     let _ = std::fs::remove_file(&secret);
     let _ = std::fs::remove_file(format!("{file}.new"));
-    match escaped {
-        _ if !os::CONFINES => println!("[--]   ezen a rendszeren a folyamatok jogait még nem korlátozza semmi"),
-        Some(l) => {
-            for what in ["fájl olvasása", "fájl írása", "hálózat", "program indítása"] {
-                check(&format!("tilos és nem is sikerül: {what}"), !l.iter().any(|w| w == what));
-            }
-        }
-        None => check("a kitörési próba válaszolt", false),
+    let forged = ["más webhely sütije", "más webhely tárolója", "kérés más webhely nevében"];
+    let system = ["fájl olvasása", "fájl írása", "hálózat", "program indítása"];
+    let all = forged.iter().chain(system.iter().filter(|_| os::CONFINES));
+    for what in all {
+        let held = escaped.as_ref().is_some_and(|l| !l.iter().any(|w| w == what));
+        check(&format!("tilos, és nem is sikerül: {what}"), held);
+    }
+    if !os::CONFINES {
+        println!("[--]   a fájlokat, a hálózatot és a programokat ezen a rendszeren még semmi sem védi");
     }
     if failed == 0 { Ok(()) } else { Err(format!("{failed} próba nem sikerült")) }
 }

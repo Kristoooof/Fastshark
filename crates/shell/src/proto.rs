@@ -54,12 +54,13 @@ pub enum ToSite {
     TryEscape {
         file: String,
         address: String,
+        other: Url,
     },
 }
 
 wire!(enum ToSite {
     Hello(h), Buffer { id, width, height, handle }, NoBuffer, Open(o), Cancel { tab }, Tab { tab, input },
-    Close { tab }, Reply { id, answer }, Report { id }, Ping, Crash, TryEscape { file, address },
+    Close { tab }, Reply { id, answer }, Report { id }, Ping, Crash, TryEscape { file, address, other },
 });
 
 #[derive(Debug)]

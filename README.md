@@ -2,10 +2,11 @@
 
 Kis memóriaigényű böngésző saját, Rustban írt motorral. Nem Chromium-, WebKit- vagy Gecko-alapú.
 
-**Állapot: 4. lépés kész.** Modern CSS-t, webbetűket, SVG-t és képeket jelenít meg, és **saját motorral futtat
+**Állapot: 5. lépés kész.** Modern CSS-t, webbetűket, SVG-t és képeket jelenít meg, és **saját motorral futtat
 JavaScriptet** (nincs benne V8, SpiderMonkey vagy QuickJS). Be lehet vele jelentkezni, letölteni, könyvjelzőt menteni, az
 oldalon keresni és szöveget másolni. A közepes méretű webalkalmazások már működnek; a YouTube-hoz hasonló nagyokhoz még
-hiányzik a Shadow DOM, a rajzvászon (Canvas) és a videó. A teljes út: [docs/TERV.md](docs/TERV.md).
+hiányzik a Shadow DOM, a rajzvászon (Canvas) és a videó. Minden webhely külön, korlátozott jogú folyamatban fut: ha az
+egyik összeomlik, a többi megy tovább. A teljes út: [docs/TERV.md](docs/TERV.md).
 
 ## Letöltés
 
@@ -48,7 +49,14 @@ fastshark --bench-tabs 20 https://example.com
 
 A `--console` kiírja, amit az oldal szkriptjei üzennek, a `--no-js` szkriptek nélkül nyitja meg az oldalt.
 
-A `--bench-tabs` a memóriát méri; az `--isolate` kapcsolóval a lapok nem osztoznak semmin, így látszik a különbség.
+A `--bench-tabs` a memóriát méri, minden folyamattal együtt; az `--isolate` kapcsolóval minden lap külön folyamat, és nem
+osztoznak semmin, így látszik a különbség.
+
+```bash
+fastshark --self-test
+```
+
+Ez a webhelyek közti falakat próbálja: összeomlaszt egy webhelyet, és megpróbál kitörni egy másikból.
 
 ## Felépítés
 
@@ -63,4 +71,9 @@ A `--bench-tabs` a memóriát méri; az `--isolate` kapcsolóval a lapok nem osz
 | `crates/engine/src/select.rs`, `bidi.rs` | kijelölés és keresés, jobbról balra írás |
 | `crates/engine/src/script` | a szkriptek és az oldal kapcsolata: DOM, események, időzítők, `fetch`, tárolók |
 | `crates/js` | **JavaScript-motor**: elemző, bájtkód-fordító, értelmező, szemétgyűjtő, beépített objektumok, reguláris kifejezések |
-| `crates/shell` | ablak, lapok, címsor, képernyőkép, mérés |
+| `crates/shell/src/app.rs`, `chrome.rs`, `tab.rs` | ablak, lapok, címsor |
+| `crates/shell/src/sites.rs` | a webhelyek folyamatainak indítása, felügyelete és **kéréseik ellenőrzése** |
+| `crates/shell/src/site.rs` | egy webhely folyamata: oldalak, szkriptek, rajzolás |
+| `crates/shell/src/proto.rs`, `wire.rs`, `shared.rs` | a kettő közti üzenetek és a közös kép |
+| `crates/shell/src/os` | ami rendszerenként más: korlátozott folyamat, közös memória |
+| `crates/shell/src/headless.rs` | képernyőkép, mérés, önellenőrzés |

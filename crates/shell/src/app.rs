@@ -26,6 +26,10 @@ use winit::window::{CursorIcon, Theme, Window, WindowId};
 
 /// After this long without an answer the user may stop a page.
 const PATIENCE: Duration = Duration::from_secs(8);
+/// Longer addresses are refused, like in other browsers.
+const MAX_ADDRESS: usize = 2 << 20;
+/// Cookies and the like are written this long after a change.
+const SAVE_AFTER: Duration = Duration::from_secs(2);
 /// A new page has this long to draw itself before the window turns white.
 const GRACE: Duration = Duration::from_millis(150);
 
@@ -94,6 +98,7 @@ struct App {
     /// Tab, size and scale that a page was told last.
     told: Option<(u64, Viewport, f32)>,
     was_stuck: bool,
+    save_at: Option<Instant>,
     /// Told the user that the system does not confine the pages.
     warned: bool,
     exit_at: Option<Instant>,
@@ -150,6 +155,7 @@ pub fn run(
         clipboard: None,
         told: None,
         was_stuck: false,
+        save_at: None,
         warned: false,
         exit_at: exit_after.map(|s| Instant::now() + Duration::from_secs_f32(s)),
         failure: None,
@@ -487,7 +493,13 @@ impl App {
                 let t = &mut self.tabs[index];
                 let title = t.title();
                 let safe = |v: f32| if v.is_finite() { v.clamp(0.0, 1e9) } else { 0.0 };
-                t.look = Look { scroll: safe(look.scroll), height: safe(look.height), ..look };
+                t.look = Look {
+                    title: short(&look.title, 500),
+                    link: look.link.map(|l| short(&l, 500)),
+                    scroll: safe(look.scroll),
+                    height: safe(look.height),
+                    ..look
+                };
                 let renamed = t.title() != title;
                 if index == self.active {
                     if renamed {
@@ -529,6 +541,12 @@ impl App {
         let asked = tab.touched.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
         match event {
             TabEvent::Navigate { url, post, replace, new_tab } => {
+                if url.as_str().len() > MAX_ADDRESS {
+                    return;
+                }
+                if !asked && !tab.may_wander() {
+                    return self.say("Az oldal leállítva", "Megállás nélkül máshová irányítana.");
+                }
                 if new_tab && !asked {
                     let host = url.host_str().unwrap_or_default().to_string();
                     self.say("Felugró lap letiltva", &host);
@@ -565,10 +583,10 @@ impl App {
                     self.tabs[index].refresh = Some((at, url));
                 }
             }
-            TabEvent::Reload => self.load(index, true),
+            TabEvent::Reload if asked || tab.may_wander() => self.load(index, true),
             TabEvent::Entry { url, state, replace } => {
                 // Anything else would show a false address.
-                if !tab.url().is_some_and(|now| same_origin(now, &url)) {
+                if url.as_str().len() > MAX_ADDRESS || !tab.url().is_some_and(|now| same_origin(now, &url)) {
                     return;
                 }
                 let to = Navigation { url, ..tab.history[tab.position].to.clone() };
@@ -591,17 +609,17 @@ impl App {
             }
             TabEvent::Selected(text) => {
                 if let Some(f) = self.find.as_mut().filter(|_| active && !text.is_empty()) {
-                    f.field.set(&text);
+                    f.field.set(&short(&text, 100));
                     f.field.focus();
                     self.find_changed();
                 }
             }
-            TabEvent::Message(text) => self.say("Az oldal üzeni", &text),
+            TabEvent::Message(text) => self.say("Az oldal üzeni", &short(&text, 500)),
             TabEvent::Dialog { id, kind, text, value } => {
                 let mut field = TextField::default();
-                field.set(&value);
+                field.set(&short(&value, 10_000));
                 field.focus();
-                tab.dialog = Some(Dialog { id, kind, text, field });
+                tab.dialog = Some(Dialog { id, kind, text: short(&text, 2000), field });
                 self.redraw();
             }
             TabEvent::Stored { key, old, new } => {
@@ -614,7 +632,7 @@ impl App {
                 }
             }
             TabEvent::Loaded => tab.complete = true,
-            TabEvent::Opened { .. } | TabEvent::Log { .. } => {}
+            TabEvent::Opened { .. } | TabEvent::Reload | TabEvent::Log { .. } => {}
         }
     }
 
@@ -1242,6 +1260,11 @@ fn url_has_fragment(u: &Url) -> bool {
     u.fragment().is_some()
 }
 
+/// Texts of pages may be of any length; the window shows only so much.
+fn short(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
 /// Scripts may change the address as long as it stays with their origin.
 fn same_origin(a: &Url, b: &Url) -> bool {
     match a.scheme() {
@@ -1278,7 +1301,7 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
-        self.profile.save(&self.engine);
+        self.save_at.get_or_insert_with(|| Instant::now() + SAVE_AFTER);
         match event {
             Event::Downloading { tab, load, file } => self.downloading(tab, load, file, event_loop),
             Event::Arrived { tab, load, document, site } => self.arrived(tab, load, document, site),
@@ -1300,10 +1323,15 @@ impl ApplicationHandler<Event> for App {
             self.was_stuck = false;
             self.redraw();
         }
-        let next = [self.refresh(), self.watch_notice(), self.watch_page(), self.end_of_grace(), self.exit_at]
-            .into_iter()
-            .flatten()
-            .min();
+        if self.save_at.is_some_and(|t| t <= Instant::now()) {
+            self.save_at = None;
+            self.profile.save(&self.engine);
+        }
+        let next =
+            [self.save_at, self.refresh(), self.watch_notice(), self.watch_page(), self.end_of_grace(), self.exit_at]
+                .into_iter()
+                .flatten()
+                .min();
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 

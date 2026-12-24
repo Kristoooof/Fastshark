@@ -499,3 +499,12 @@ fn floats() {
         "a:50,0,150,5"
     );
 }
+
+#[test]
+fn the_mouse_goes_through() {
+    let below = "<div id=a style='height:40px'></div><div style='position:absolute;inset:0;pointer-events:none'><b id=b style='display:block;height:20px;pointer-events:auto'></b></div>";
+    let (doc, layout) = run(below);
+    let at =
+        |y: f32| layout.hit(5.0, y, 0.0, &Default::default()).node.and_then(|n| doc.attr(n, "id").map(str::to_string));
+    assert_eq!((at(10.0).as_deref(), at(30.0).as_deref()), (Some("b"), Some("a")));
+}
