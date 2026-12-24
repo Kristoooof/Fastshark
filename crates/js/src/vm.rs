@@ -123,6 +123,8 @@ struct Maker {
     proto: Obj,
     root: u32,
     generation: u32,
+    /// The object made before shows how much room the next one needs.
+    last: Obj,
 }
 
 const MAKERS: usize = 32;
@@ -530,7 +532,11 @@ impl Vm {
             && known.generation == self.heap.generation
             && matches!(object.slots[known.slot as usize], Value::Obj(p) if p == known.proto)
         {
-            return Ok(self.heap.alloc_shaped(known.root, Kind::Ordinary));
+            let o = self.heap.alloc_shaped(known.root, Kind::Ordinary);
+            let room = if self.heap.is_live(known.last) { self.heap.get(known.last).slots.len().min(64) } else { 0 };
+            self.heap.get_mut(o).slots.reserve_exact(room);
+            self.makers[f.0 as usize % MAKERS].last = o;
+            return Ok(o);
         }
         let proto = self.scoped(&[Value::Obj(f)], |vm| vm.proto_from(f, Proto::Object))?;
         let o = self.heap.alloc(Some(proto), Kind::Ordinary);
@@ -539,7 +545,7 @@ impl Vm {
             && let Some((slot, _)) = self.heap.slot_in_shape(shape, k::PROTOTYPE)
         {
             let (root, generation, slot) = (self.heap.get(o).shape, self.heap.generation, slot as u32);
-            self.makers[f.0 as usize % MAKERS] = Maker { f, shape, slot, proto, root, generation };
+            self.makers[f.0 as usize % MAKERS] = Maker { f, shape, slot, proto, root, generation, last: o };
         }
         Ok(o)
     }
@@ -2173,8 +2179,9 @@ impl Vm {
                 }
 
                 // ---- Literals ----
-                Op::NewObject => {
+                Op::NewObject(n) => {
                     let o = self.make(Proto::Object, Kind::Ordinary);
+                    self.heap.get_mut(o).slots.reserve_exact(n as usize);
                     self.push(Value::Obj(o));
                 }
                 Op::NewArray(n) => {

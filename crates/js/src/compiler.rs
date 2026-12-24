@@ -204,7 +204,7 @@ fn effect(op: Op) -> i32 {
         | GetGlobalOrUndefined(_)
         | GetMethod(_)
         | NewPrivate(_)
-        | NewObject
+        | NewObject(_)
         | Template(_)
         | Regex(_)
         | Closure(_)
@@ -2205,7 +2205,7 @@ impl Compiler {
     }
 
     fn object(&mut self, props: &[Prop]) -> Result<()> {
-        self.emit(Op::NewObject);
+        self.emit(Op::NewObject(props.len().min(64) as u32));
         for p in props {
             match p {
                 Prop::Init(Key::Named(n), v) if &**n == "__proto__" => {

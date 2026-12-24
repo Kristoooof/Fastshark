@@ -24,6 +24,7 @@ mod props;
 mod proxy;
 pub mod realm;
 pub mod regex;
+mod region;
 mod typed;
 pub mod value;
 pub mod vm;

@@ -112,7 +112,8 @@ pub enum Op {
     /// `→ #k`
     NewPrivate(u32),
 
-    NewObject,
+    /// With room for so many properties.
+    NewObject(u32),
     /// `… → array` of that many values
     NewArray(u32),
     /// `a v → a`

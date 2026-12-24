@@ -5,6 +5,7 @@
 //! the engine can thus at worst confuse a page, never corrupt memory.
 
 use crate::object::Kind;
+use crate::region::Region;
 use crate::value::{AtomKind, Atoms, CellId, Key, Obj, Str, Value, long_texts};
 use std::cell::RefCell;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -197,9 +198,9 @@ impl Marker {
 }
 
 pub struct Heap {
-    objects: Vec<Option<Object>>,
+    objects: Region<Option<Object>>,
     free: Vec<u32>,
-    cells: Vec<Option<Cell>>,
+    cells: Region<Option<Cell>>,
     free_cells: Vec<u32>,
     shapes: Vec<Option<Shape>>,
     free_shapes: Vec<u32>,
@@ -234,9 +235,9 @@ impl Heap {
 
     pub fn new(atoms: Atoms) -> Heap {
         Heap {
-            objects: Vec::new(),
+            objects: Region::new(),
             free: Vec::new(),
-            cells: Vec::new(),
+            cells: Region::new(),
             free_cells: Vec::new(),
             shapes: Vec::new(),
             free_shapes: Vec::new(),
@@ -299,10 +300,6 @@ impl Heap {
                 Obj(i)
             }
             None => {
-                if self.objects.len() == self.objects.capacity() {
-                    // Less in reserve than usual: most pages stay small.
-                    self.objects.reserve_exact(self.objects.len() / 4 + 64);
-                }
                 self.objects.push(object);
                 Obj(self.objects.len() as u32 - 1)
             }

@@ -138,6 +138,8 @@ pub struct Heat {
     wrong: Cell<u32>,
     /// Rounds of loops that the machine code has no entry for.
     missed: Cell<u32>,
+    /// Properties that were not where the machine code expected them.
+    misses: Cell<u32>,
     /// Where the machine code starts, if it can be entered at the beginning.
     pub entry: Cell<usize>,
     /// Bytes it needs on the stack.
@@ -154,6 +156,7 @@ const MAX_TRIES: u8 = 12;
 /// With less than this, as in tests, nothing goes to another thread.
 const AT_ONCE: u32 = 100;
 const MAX_WRONG: u32 = 12;
+const MAX_MISSES: u32 = 3000;
 /// Longer pieces take too long to translate.
 const MAX_OPS: usize = 6000;
 
@@ -512,6 +515,22 @@ impl Vm {
         };
         self.stack.push(v);
         Ok(true)
+    }
+
+    /// Does an instruction for machine code that knows something else about
+    /// properties than what is true now.
+    pub(crate) fn missed(&mut self, pc: usize) -> Res<()> {
+        let Some(linked) = self.frames.last().map(|f| f.code) else { return Ok(()) };
+        let heat = &linked.heat;
+        heat.misses.set(heat.misses.get() + 1);
+        if heat.misses.get() > MAX_MISSES && heat.tries.get() < MAX_TRIES / 2 {
+            // The interpreter knows better by now, so it is made again.
+            heat.misses.set(0);
+            heat.count.set(u32::MAX);
+            let old = heat.forget_machine();
+            self.retired.extend(old);
+        }
+        if self.quick_miss(&linked, pc) { Ok(()) } else { self.one_step(pc) }
     }
 
     fn guessed_wrong(&mut self, linked: &Linked) {

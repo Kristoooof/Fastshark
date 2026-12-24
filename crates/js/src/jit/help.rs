@@ -24,6 +24,8 @@ pub enum Helper {
     Pow,
     /// One instruction of the interpreter.
     Step,
+    /// The same where the machine code expected something else.
+    Miss,
     Call,
     New,
     /// A function from a number to a number.
@@ -70,12 +72,13 @@ impl Helper {
             Helper::CharCode => (&[I64, I64, I64], Some(I64)),
             Helper::Push => (&[I64, I64, I64, I64], Some(I64)),
             Helper::AddSlot => (&[I64, I64, I64, I64, I64], Some(I64)),
-            Helper::NewObject => (&[I64], Some(I64)),
+            Helper::NewObject => (&[I64, I64], Some(I64)),
             Helper::NewCell => (&[I64, I64, I64], Some(I64)),
             Helper::Entry => (&[I64, I64, I64, I64], Some(I64)),
             Helper::Closure | Helper::MakeThis => (&[I64, I64], Some(I64)),
             Helper::Rem | Helper::Pow => (&[F64, F64], Some(F64)),
             Helper::Step
+            | Helper::Miss
             | Helper::Call
             | Helper::New
             | Helper::Finish
@@ -102,6 +105,7 @@ impl Helper {
             Helper::Rem => rem as *const () as usize,
             Helper::Pow => pow as *const () as usize,
             Helper::Step => step as *const () as usize,
+            Helper::Miss => miss as *const () as usize,
             Helper::Call => call as *const () as usize,
             Helper::Apply => apply as *const () as usize,
             Helper::TextLen => text_len as *const () as usize,
@@ -202,10 +206,12 @@ extern "C" fn add_slot(vm: *mut Vm, o: u64, shape: u64, a: u64, b: u64) -> i64 {
     vm.heap.add_cached(Obj(o as u32), shape as u32, Value::clone(&borrow(a, b))).into()
 }
 
-extern "C" fn new_object(vm: *mut Vm) -> i64 {
+extern "C" fn new_object(vm: *mut Vm, room: u64) -> i64 {
     // SAFETY: as in `guarded`; nothing here can panic.
     let vm = unsafe { &mut *vm };
-    i64::from(vm.make(Proto::Object, Kind::Ordinary).0)
+    let o = vm.make(Proto::Object, Kind::Ordinary);
+    vm.heap.get_mut(o).slots.reserve_exact(room as usize);
+    i64::from(o.0)
 }
 
 extern "C" fn new_cell(vm: *mut Vm, a: u64, b: u64) -> i64 {
@@ -350,6 +356,10 @@ extern "C" fn step(vm: *mut Vm, pc: usize, _: usize) -> i64 {
     guarded(vm, |vm| vm.one_step(pc).map(|()| true))
 }
 
+extern "C" fn miss(vm: *mut Vm, pc: usize, _: usize) -> i64 {
+    guarded(vm, |vm| vm.missed(pc).map(|()| true))
+}
+
 extern "C" fn call(vm: *mut Vm, pc: usize, argc: usize) -> i64 {
     guarded(vm, |vm| vm.machine_call(pc, argc, false))
 }
@@ -371,7 +381,7 @@ pub fn effect(op: Op) -> Option<(usize, usize)> {
         | GetGlobal(_)
         | GetGlobalOrUndefined(_)
         | NewPrivate(_)
-        | NewObject
+        | NewObject(_)
         | Template(_)
         | Regex(_)
         | Closure(_)

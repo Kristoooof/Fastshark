@@ -819,6 +819,37 @@ impl Vm {
         if v.is_empty() { std::ptr::null() } else { v }
     }
 
+    /// Reads a property of an object for machine code, if somebody has done
+    /// that before for one of the same kind. Many places see many kinds.
+    pub(crate) fn quick_miss(&mut self, linked: &Linked, pc: usize) -> bool {
+        use crate::code::Op;
+        let (o, i, taken) = match linked.code.ops[pc] {
+            Op::GetProp(i) => (self.stack.last(), i, true),
+            Op::GetLocalProp(a, i) => (self.stack.get(self.base() + a as usize), i.into(), false),
+            Op::GetThisProp(i) => (self.stack.get(self.base() - 1), i, false),
+            _ => return false,
+        };
+        let Some(Value::Obj(o)) = o else { return false };
+        let key = linked.keys[i as usize];
+        let from = self.cached_at(linked, i, &Value::Obj(*o));
+        let v = if from.is_null() {
+            match self.known_place(*o, key) {
+                Some(Some(Value::Accessor(..))) | None => return false,
+                Some(v) => v.cloned().unwrap_or_default(),
+            }
+        } else {
+            // SAFETY: it is in the heap, and nothing has happened since.
+            unsafe { (*from).clone() }
+        };
+        linked.heat.note(pc, crate::jit::seen::of(&v));
+        if taken {
+            self.stack.pop();
+        }
+        self.set_pc(pc + 1);
+        self.stack.push(v);
+        true
+    }
+
     pub(crate) fn cached(&self, linked: &Linked, i: u32, v: &Value) -> Option<Value> {
         let o = match v {
             Value::Obj(o) => o,

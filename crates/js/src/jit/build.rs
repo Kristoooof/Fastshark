@@ -1208,6 +1208,12 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.b.switch_to_block(next);
     }
 
+    /// The same after a guess was wrong that may be right again later.
+    fn miss(&mut self, taken: usize, n: usize) {
+        self.heavy(Helper::Miss, 0);
+        self.after_step(taken, n);
+    }
+
     /// Lets the interpreter do this one, which leaves `n` values in place of
     /// the `taken` ones on top.
     fn step(&mut self, taken: usize, n: usize) {
@@ -1317,7 +1323,7 @@ impl<'a, 'b> Builder<'a, 'b> {
 
         self.b.switch_to_block(slow);
         (self.locals, self.stack) = state;
-        self.step(taken, 1);
+        self.miss(taken, 1);
         self.expect();
         let i = self.stack.len() - 1;
         let args: Vec<_> = match self.stack[i] {
@@ -1341,7 +1347,7 @@ impl<'a, 'b> Builder<'a, 'b> {
     /// The address of an object.
     fn object(&mut self, o: Value) -> Value {
         let vm = self.b.use_var(self.vm_ptr);
-        let all = self.b.ins().load(I64, mem(), vm, self.l.objects + self.l.vec_ptr);
+        let all = self.b.ins().load(I64, mem(), vm, self.l.objects);
         let i = self.b.ins().uextend(I64, o);
         let at = self.b.ins().imul_imm(i, self.l.object_size);
         self.b.ins().iadd(all, at)
@@ -1539,7 +1545,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let after = (self.locals.clone(), self.stack.clone());
         self.b.switch_to_block(slow);
         (self.locals, self.stack) = state;
-        self.step(2, 1);
+        self.miss(2, 1);
         if let V::Obj(_) = o {
             self.stack[n - 2] = o;
         }
@@ -1618,7 +1624,7 @@ impl<'a, 'b> Builder<'a, 'b> {
 
         self.b.switch_to_block(slow);
         (self.locals, self.stack) = state;
-        self.step(1, 2);
+        self.miss(1, 2);
         let home = self.home(top);
         let (a, _) = self.load_words(home);
         let tag = self.tag_of(a);
@@ -1670,7 +1676,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             let after = (self.locals.clone(), self.stack.clone());
             self.b.switch_to_block(slow);
             (self.locals, self.stack) = state;
-            self.step(2, 1);
+            self.miss(2, 1);
             self.b.ins().jump(done, &[]);
             self.b.switch_to_block(done);
             (self.locals, self.stack) = after;
@@ -1704,7 +1710,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let after = (self.locals.clone(), self.stack.clone());
         self.b.switch_to_block(slow);
         (self.locals, self.stack) = state;
-        self.step(2, 1);
+        self.miss(2, 1);
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
         (self.locals, self.stack) = after;
@@ -1936,7 +1942,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let after = (self.locals.clone(), self.stack.clone());
         self.b.switch_to_block(slow);
         (self.locals, self.stack) = state;
-        self.step(3, 1);
+        self.miss(3, 1);
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
         (self.locals, self.stack) = after;
@@ -1997,7 +2003,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let after = (self.locals.clone(), self.stack.clone());
         self.b.switch_to_block(slow);
         (self.locals, self.stack) = state;
-        self.step(3, 1);
+        self.miss(3, 1);
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
         (self.locals, self.stack) = after;
@@ -2006,7 +2012,7 @@ impl<'a, 'b> Builder<'a, 'b> {
     /// The address of a variable that several functions share.
     fn shared(&mut self, id: Value) -> Value {
         let vm = self.b.use_var(self.vm_ptr);
-        let all = self.b.ins().load(I64, mem(), vm, self.l.cells + self.l.vec_ptr);
+        let all = self.b.ins().load(I64, mem(), vm, self.l.cells);
         let i = self.b.ins().uextend(I64, id);
         let at = self.b.ins().imul_imm(i, self.l.cell_size);
         let at = self.b.ins().iadd(all, at);
@@ -2545,9 +2551,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                 return Ok(false);
             }
             Op::GetGlobal(i) | Op::GetGlobalOrUndefined(i) => self.get_global(i),
-            Op::NewObject => {
+            Op::NewObject(n) => {
                 let vm = self.b.use_var(self.vm_ptr);
-                let o = self.call(Helper::NewObject, &[vm]);
+                let n = self.b.ins().iconst(I64, i64::from(n));
+                let o = self.call(Helper::NewObject, &[vm, n]);
                 let o = self.b.ins().ireduce(I32, o);
                 self.push(V::Obj(o));
             }
