@@ -6,6 +6,7 @@ use std::os::windows::io::FromRawHandle;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::*;
+use windows_sys::Win32::System::LibraryLoader::*;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics;
@@ -84,7 +85,28 @@ fn run(v: u32, exe: &std::path::Path, secret: &str, addr: &str) -> String {
         let mut p = PROCESS_INFORMATION::default();
         let e = if v & 80 != 0 { small.as_ptr().cast() } else { null() };
         let f = if v & 32 != 0 { folder.as_ptr() } else { null() };
-        let ok = CreateProcessW(null(), line.as_mut_ptr(), null(), null(), 1, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, e, f, (&raw const s).cast(), &mut p);
+        let mut own = null_mut();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT, &mut own);
+        let mut token = own;
+        if v & 1024 != 0 {
+            let mut t = null_mut();
+            if CreateRestrictedToken(own, DISABLE_MAX_PRIVILEGE, 0, null(), 0, null(), 0, null(), &mut t) == 0 {
+                out += &format!("[restricted: {}] ", Error::last_os_error());
+            } else {
+                token = t;
+            }
+        }
+        if v & 512 != 0 {
+            type F = unsafe extern "system" fn(*mut HANDLE, HANDLE, u32, *const [usize; 6], PSID, u32, *const u8, u32, *const HANDLE) -> i32;
+            let f = GetProcAddress(GetModuleHandleW(windows_sys::w!("ntdll.dll")), c"NtCreateLowBoxToken".as_ptr().cast());
+            let f: F = std::mem::transmute(f.unwrap());
+            let attributes = [48usize, 0, 0, 0, 0, 0];
+            let mut t = null_mut();
+            let status = f(&mut t, token, TOKEN_ALL_ACCESS, &attributes, sid, 0, null(), 0, null());
+            out += &format!("[lowbox {status:x}] ");
+            token = t;
+        }
+        let ok = CreateProcessAsUserW(if v & 1536 != 0 { token } else { null_mut() }, null(), line.as_mut_ptr(), null(), null(), 1, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, e, f, (&raw const s).cast(), &mut p);
         if ok == 0 {
             return out + &format!("CreateProcess: {}", Error::last_os_error());
         }
@@ -114,10 +136,10 @@ fn main() {
     std::fs::copy(std::env::current_exe().unwrap(), &far).unwrap();
     println!("{}", unsafe { GetSystemMetrics(0) });
     let own = std::env::current_exe().unwrap();
-    for v in [0, 1, 3, 7, 15, 1 + 16, 1 + 32, 1 + 64, 47, 63, 47 + 64, 47 + 64 + 128, 47 + 64 + 256, 47 + 128] {
+    for v in [0, 512, 1024, 1536, 512 + 2, 512 + 46, 512 + 62, 1536 + 62, 1536 + 62 + 128, 1536 + 62 + 256, 1024 + 62 + 128] {
         println!("{v:4} {v:010b} {}", run(v, &own, &secret, &addr));
     }
-    for v in [15, 47 + 64] {
+    for v in [512, 1536 + 62, 1536 + 62 + 128] {
         println!("far {v:4} {}", run(v, &far, &secret, &addr));
     }
 }
