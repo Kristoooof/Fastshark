@@ -281,6 +281,9 @@ impl Vm {
         // Small whole numbers are by far the most common.
         let whole = n as i64;
         if whole as f64 == n && whole.unsigned_abs() < 1 << 53 {
+            if let 0..10 = whole {
+                return Str::single(b'0' + whole as u8);
+            }
             let mut digits = [0; 20];
             return Str::latin(whole_digits(whole, &mut digits));
         }

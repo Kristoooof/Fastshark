@@ -5,8 +5,8 @@ use crate::code::Source;
 use crate::object::*;
 use crate::realm::{Proto, k};
 use crate::value::{CellId, Key, Obj, Value};
-use crate::vm::{Module, ModuleState, Vm};
 use crate::value::{HashMap, HashSet};
+use crate::vm::{Module, ModuleState, Vm};
 
 impl Vm {
     /// Adds a module. Returns its number and the names of those it needs.

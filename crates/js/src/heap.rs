@@ -485,6 +485,22 @@ impl Heap {
     }
 
     /// Where objects of a shape keep a property.
+    /// Where a dictionary has a name.
+    pub fn entry_of(&self, o: Obj, key: Key) -> Option<u32> {
+        self.get(o).dictionary.as_ref()?.index.get(&key).copied()
+    }
+
+    /// The value there, if the name still is, and it is no accessor. Null
+    /// otherwise.
+    #[inline]
+    pub fn entry_at(&self, o: Obj, key: Key, i: u32) -> *const Value {
+        let entry = self.get(o).dictionary.as_ref().and_then(|d| d.entries.get(i as usize));
+        match entry {
+            Some(Some((k, _, v))) if *k == key && !matches!(v, Value::Accessor(..)) => v,
+            _ => std::ptr::null(),
+        }
+    }
+
     /// The names of an ordinary object in the order of its slots, if it has
     /// only values that everybody can see.
     pub fn plain_names(&self, o: Obj) -> Option<Vec<Key>> {

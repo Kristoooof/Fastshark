@@ -12,7 +12,7 @@ use super::{Known, seen};
 use crate::ast::FunctionKind;
 use crate::code::{Op, Special};
 use crate::object::{Element, Kind, Linked, Site};
-use crate::props::MISSING;
+use crate::props::{DICTIONARY, MISSING};
 use crate::realm::k;
 use crate::value::{Obj, Value as Js};
 use crate::vm::{LEXICAL, Vm};
@@ -1406,11 +1406,29 @@ impl<'a, 'b> Builder<'a, 'b> {
             let proto = self.b.ins().iconst(I32, i64::from(proto.0 as i32));
             return self.property_of(proto, site, slow);
         }
-        if site.is_none() && !(is_length && self.note() == seen::NUM) {
+        let in_dictionary = self.linked.sites[i as usize].get().shape == DICTIONARY;
+        if site.is_none() && !in_dictionary && !(is_length && self.note() == seen::NUM) {
             return dead(self);
         }
         let Some(o) = self.as_object(v, home, slow) else { return dead(self) };
+        if in_dictionary {
+            return self.entry(o, i, slow);
+        }
         self.property_of(o, site, slow)
+    }
+
+    /// Reads a property of a certain object that has a dictionary.
+    fn entry(&mut self, o: Value, i: u32, slow: Block) -> (Value, Value) {
+        let site = self.linked.sites[i as usize].get();
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, o, i64::from(site.holder as i32));
+        self.or_else(ok, slow);
+        let vm = self.b.use_var(self.vm_ptr);
+        let o = self.b.ins().uextend(I64, o);
+        let key = self.b.ins().iconst(I64, i64::from(self.linked.keys[i as usize].number()));
+        let slot = self.b.ins().iconst(I64, i64::from(site.slot));
+        let at = self.call(Helper::Entry, &[vm, o, key, slot]);
+        self.or_else(at, slow);
+        (self.b.ins().load(I64, mem(), at, 0), self.b.ins().load(I64, mem(), at, 8))
     }
 
     /// Reads a property of an object, or the length of a list if nothing
@@ -1482,6 +1500,13 @@ impl<'a, 'b> Builder<'a, 'b> {
             return self.get_shared(|s| s.shared(id));
         }
         let global = self.vm.global.0 as i32;
+        if site.shape == DICTIONARY {
+            self.read(0, |s, slow| {
+                let o = s.b.ins().iconst(I32, i64::from(global));
+                s.entry(o, i, slow)
+            });
+            return;
+        }
         if self.site(i).is_none() {
             self.step(0, 1);
             self.expect();
@@ -1557,7 +1582,8 @@ impl<'a, 'b> Builder<'a, 'b> {
         // `o` moves up, the function takes its place.
         let top = self.stack.len() - 1;
         let v = self.stack[top];
-        if self.site(i).is_none() || seen::one(self.note()) != Some(Ty::Obj) {
+        let in_dictionary = self.linked.sites[i as usize].get().shape == DICTIONARY;
+        if self.site(i).is_none() && !in_dictionary || seen::one(self.note()) != Some(Ty::Obj) {
             self.step(1, 2);
             return;
         }

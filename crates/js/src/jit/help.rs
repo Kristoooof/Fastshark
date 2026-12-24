@@ -6,7 +6,7 @@ use crate::convert::to_int32;
 use crate::heap::NO_SHAPE;
 use crate::object::Kind;
 use crate::realm::Proto;
-use crate::value::{Obj, Value};
+use crate::value::{Key, Obj, Value};
 use crate::vm::{Vm, number_math};
 use cranelift_codegen::ir::Type;
 use cranelift_codegen::ir::types::{F64, I64};
@@ -38,6 +38,8 @@ pub enum Helper {
     NewObject,
     NewCell,
     Closure,
+    /// The address of an entry of a dictionary, or 0.
+    Entry,
     /// The object for a constructor.
     MakeThis,
     Prologue,
@@ -70,6 +72,7 @@ impl Helper {
             Helper::AddSlot => (&[I64, I64, I64, I64, I64], Some(I64)),
             Helper::NewObject => (&[I64], Some(I64)),
             Helper::NewCell => (&[I64, I64, I64], Some(I64)),
+            Helper::Entry => (&[I64, I64, I64, I64], Some(I64)),
             Helper::Closure | Helper::MakeThis => (&[I64, I64], Some(I64)),
             Helper::Rem | Helper::Pow => (&[F64, F64], Some(F64)),
             Helper::Step
@@ -107,6 +110,7 @@ impl Helper {
             Helper::AddSlot => add_slot as *const () as usize,
             Helper::NewObject => new_object as *const () as usize,
             Helper::NewCell => new_cell as *const () as usize,
+            Helper::Entry => entry as *const () as usize,
             Helper::Closure => closure as *const () as usize,
             Helper::MakeThis => make_this as *const () as usize,
             Helper::Prologue => prologue as *const () as usize,
@@ -208,6 +212,12 @@ extern "C" fn new_cell(vm: *mut Vm, a: u64, b: u64) -> i64 {
     // SAFETY: as in `guarded`; nothing here can panic.
     let vm = unsafe { &mut *vm };
     i64::from(vm.heap.new_cell(Value::clone(&borrow(a, b))).0)
+}
+
+extern "C" fn entry(vm: *mut Vm, o: u64, key: u64, i: u64) -> i64 {
+    // SAFETY: as in `guarded`; nothing here can panic.
+    let vm = unsafe { &mut *vm };
+    vm.heap.entry_at(Obj(o as u32), Key::from_number(key as u32), i as u32) as i64
 }
 
 extern "C" fn closure(vm: *mut Vm, i: u64) -> i64 {

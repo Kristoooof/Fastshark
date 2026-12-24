@@ -52,7 +52,11 @@ impl Place {
     pub const EMPTY: Place = Place { key: k::LENGTH, site: Site::EMPTY };
 }
 
-pub const PLACES: usize = 512;
+pub const PLACES: usize = 2048;
+
+/// Shape in a `Site` for a certain object that has a dictionary: `holder`.
+/// `slot` is the number of the entry.
+pub const DICTIONARY: u32 = NO_SHAPE - 3;
 
 fn place(shape: u32, key: Key) -> usize {
     (shape.wrapping_mul(0x9E37_79B1) ^ key.number().wrapping_mul(0x85EB_CA77)) as usize >> 7 & (PLACES - 1)
@@ -704,7 +708,8 @@ impl Vm {
     /// Whether other objects of the same shape behave the same.
     fn is_regular(&self, o: Obj, key: Key) -> bool {
         match self.heap.kind(o) {
-            Kind::Proxy(..) | Kind::Namespace(_) | Kind::Primitive(Value::Str(_)) => false,
+            Kind::Proxy(..) | Kind::Namespace(_) => false,
+            Kind::Primitive(Value::Str(_)) => key != k::LENGTH && key.as_index().is_none(),
             Kind::Host(c, _) => c.get.is_none() && c.set.is_none(),
             Kind::Array(_) | Kind::Arguments(_) => key != k::LENGTH && key.as_index().is_none(),
             Kind::Typed(_) => key.as_index().is_none(),
@@ -785,6 +790,9 @@ impl Vm {
         let object = self.heap.get(*o);
         let site = linked.sites[i as usize].get();
         if object.shape != site.shape || site.generation != self.heap.generation {
+            if site.shape == DICTIONARY && site.holder == o.0 {
+                return self.heap.entry_at(*o, linked.keys[i as usize], site.slot);
+            }
             return std::ptr::null();
         }
         let holder = if site.holder == u32::MAX {
@@ -874,6 +882,14 @@ impl Vm {
 
     /// Notes where a property is found, if that holds for the whole shape.
     fn remember(&mut self, linked: &Linked, i: u32, o: Obj, key: Key) {
+        if self.heap.get(o).shape == NO_SHAPE {
+            if self.is_regular(o, key)
+                && let Some(slot) = self.heap.entry_of(o, key)
+            {
+                linked.sites[i as usize].set(Site { shape: DICTIONARY, holder: o.0, slot, ..Site::EMPTY });
+            }
+            return;
+        }
         if let Some(site) = self.find_place(o, key) {
             linked.sites[i as usize].set(site);
         }
@@ -984,7 +1000,9 @@ impl Vm {
             return Err(self.reference_error(&format!("{name} is not defined")));
         }
         // One that is missing may still be an error the next time.
-        if let Some(site) = self.find_place(global, key).filter(|s| s.slot != MISSING) {
+        if self.heap.get(global).shape == NO_SHAPE {
+            self.remember(linked, i, global, key);
+        } else if let Some(site) = self.find_place(global, key).filter(|s| s.slot != MISSING) {
             linked.sites[i as usize].set(site);
         }
         self.scoped(&[], |vm| vm.get(global, key))

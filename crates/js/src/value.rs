@@ -191,6 +191,8 @@ enum Text {
 }
 
 thread_local! {
+    /// All texts with one character of one byte, as soon as they are needed.
+    static SINGLES: UnsafeCell<[Option<Str>; 256]> = const { UnsafeCell::new([const { None }; 256]) };
     static LONG_TEXTS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -316,6 +318,16 @@ impl Str {
         unsafe { &*self.0.text.get() }
     }
 
+    /// A text with one character. There is only one of each.
+    pub fn single(c: u8) -> Str {
+        let make = || Str::make(Text::Flat(Flat::Latin(vec![c])));
+        // SAFETY: only this thread has it, and only here, where nothing else
+        // happens before the reference is gone.
+        SINGLES
+            .try_with(|all| unsafe { (*all.get())[c as usize].get_or_insert_with(make).clone() })
+            .unwrap_or_else(|_| make())
+    }
+
     pub fn latin(b: impl Into<Vec<u8>>) -> Str {
         Str::make(Text::Flat(Flat::Latin(b.into()).counted()))
     }
@@ -328,6 +340,9 @@ impl Str {
     }
 
     pub fn from_units(u: &[u16]) -> Str {
+        if let [c @ 0..256] = u {
+            return Str::single(*c as u8);
+        }
         if u.iter().all(|c| *c < 256) {
             return Str::latin(u.iter().map(|c| *c as u8).collect::<Vec<u8>>());
         }
@@ -502,6 +517,7 @@ impl Str {
             return Str::default();
         }
         match self.flat() {
+            Flat::Latin(b) if to - from == 1 => Str::single(b[from]),
             Flat::Latin(b) => Str::latin(&b[from..to]),
             Flat::Wide(b) => Str::from_units(&b[from..to]),
         }
@@ -678,6 +694,10 @@ const INDEX: u32 = 1 << 31;
 impl Key {
     pub fn number(self) -> u32 {
         self.0
+    }
+
+    pub(crate) fn from_number(n: u32) -> Key {
+        Key(n)
     }
 
     pub fn index(i: u32) -> Option<Key> {

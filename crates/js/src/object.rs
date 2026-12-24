@@ -3,9 +3,9 @@
 use crate::code::Code;
 use crate::heap::Marker;
 use crate::value::{CellId, Key, Obj, Str, Value};
+use crate::value::{HashMap, HashSet};
 use crate::vm::{Call, SavedFrame, Vm};
 use std::cell::{Cell, OnceCell, RefCell};
-use crate::value::{HashMap, HashSet};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
