@@ -1,6 +1,6 @@
 {
   "most": 6,
-  "dolog": "A YouTube kezdőlapja és keresése megjelenik; most gyorsítás és memória",
+  "dolog": "A YouTube működik; most a rajzvászon (Canvas) és az animációk",
   "lepesek": [
     {
       "nev": "Alap",
@@ -30,7 +30,7 @@
     {
       "nev": "Webalkalmazások",
       "suly": 20,
-      "kesz": 30
+      "kesz": 50
     },
     {
       "nev": "Videó és hang",
