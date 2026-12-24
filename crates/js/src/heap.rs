@@ -285,6 +285,11 @@ impl Heap {
     }
 
     /// Gives back what the tables have in reserve, once a page is set up.
+    /// Whether enough has happened that looking for garbage pays off.
+    pub fn is_worn(&self) -> bool {
+        self.debt > 2 << 20
+    }
+
     pub fn shrink(&mut self) {
         while matches!(self.objects.last(), Some(None)) {
             self.objects.pop();
@@ -295,7 +300,20 @@ impl Heap {
         self.cells.shrink_to_fit();
         self.shapes.shrink_to_fit();
         self.objects.iter_mut().flatten().for_each(|o| o.slots.shrink_to_fit());
-        self.shapes.iter().flatten().for_each(|s| s.table.borrow_mut().keys.shrink_to_fit());
+        self.free.shrink_to_fit();
+        self.free_cells.shrink_to_fit();
+        for s in self.shapes.iter_mut().flatten() {
+            s.next.shrink_to_fit();
+            let mut t = s.table.borrow_mut();
+            t.keys.shrink_to_fit();
+            t.index.shrink_to_fit();
+        }
+        for o in self.objects.iter_mut().flatten() {
+            match &mut o.kind {
+                Kind::Array(v) | Kind::Arguments(v) => v.shrink_to_fit(),
+                _ => {}
+            }
+        }
     }
 
     pub fn is_live(&self, o: Obj) -> bool {
