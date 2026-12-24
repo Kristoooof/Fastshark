@@ -423,6 +423,9 @@ pub fn memory_of(id: u32) -> Option<usize> {
     (ok != 0).then_some(m.PrivateUsage)
 }
 
+/// The allocator of Windows is content with little.
+pub fn save_memory() {}
+
 /// Gives free memory back to the system.
 pub fn release_memory() {
     let what = HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version: 1, Flags: 0 };

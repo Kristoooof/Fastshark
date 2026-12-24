@@ -153,6 +153,7 @@ fn run() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    os::save_memory();
     if std::env::args_os().nth(1).is_some_and(|a| a == os::SITE_PROCESS) {
         return site::main();
     }

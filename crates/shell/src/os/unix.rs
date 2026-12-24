@@ -159,6 +159,23 @@ pub fn memory_of(id: u32) -> Option<usize> {
     Some(kb * 1024)
 }
 
+/// Lets the allocator keep less for later. To be called before threads start.
+pub fn save_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn mallopt(what: i32, value: i32) -> i32;
+        }
+        const M_MMAP_THRESHOLD: i32 = -3;
+        const M_ARENA_MAX: i32 = -8;
+        // SAFETY: only sets numbers.
+        unsafe {
+            mallopt(M_ARENA_MAX, 2);
+            mallopt(M_MMAP_THRESHOLD, 256 << 10);
+        }
+    }
+}
+
 /// Gives free memory back to the system.
 pub fn release_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
