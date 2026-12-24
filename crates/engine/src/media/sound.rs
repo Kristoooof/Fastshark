@@ -1,0 +1,495 @@
+//! From decoded sound to the loudspeaker: another rate, another speed, and all
+//! films of the process mixed together. What is being heard is also the clock
+//! that pictures follow.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
+
+pub type Frame = [f32; 2];
+
+/// A loudspeaker as a ring of memory that somebody else empties.
+pub trait Device: Send + Sync {
+    /// Frames per second.
+    fn rate(&self) -> u32;
+    /// How many frames have been heard since the beginning.
+    fn heard(&self) -> u64;
+    /// Up to here frames have been taken; later ones may still change.
+    fn taken(&self) -> u64;
+    fn write(&self, at: u64, frames: &[Frame]);
+    fn is_gone(&self) -> bool;
+}
+
+pub trait Speaker: Send + Sync {
+    /// `None` if there is nothing to listen with.
+    fn open(&self) -> Option<Arc<dyn Device>>;
+}
+
+/// Nobody hears anything, but time passes.
+struct Silence(Instant);
+
+impl Device for Silence {
+    fn rate(&self) -> u32 {
+        48_000
+    }
+    fn heard(&self) -> u64 {
+        (self.0.elapsed().as_secs_f64() * 48_000.0) as u64
+    }
+    fn taken(&self) -> u64 {
+        self.heard()
+    }
+    fn write(&self, _: u64, _: &[Frame]) {}
+    fn is_gone(&self) -> bool {
+        false
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Where in the film some frames of the device come from.
+struct Mark {
+    at: u64,
+    frames: u64,
+    time: i64,
+    speed: f64,
+}
+
+#[derive(Default)]
+struct Queue {
+    frames: VecDeque<Frame>,
+    /// The time in the film of the first one.
+    time: i64,
+    speed: f64,
+    volume: f32,
+    running: bool,
+    marks: VecDeque<Mark>,
+    /// Volume of the last frame, to change it without a click.
+    level: f32,
+}
+
+/// The sound of one film.
+pub struct Voice {
+    queue: Mutex<Queue>,
+    mixer: Arc<Mixer>,
+}
+
+/// Frames that are written ahead.
+const AHEAD: Duration = Duration::from_millis(90);
+const PERIOD: Duration = Duration::from_millis(25);
+/// The device is closed after so much silence, so the computer can sleep.
+const IDLE: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct Room {
+    voices: Vec<Weak<Voice>>,
+    device: Option<Arc<dyn Device>>,
+    /// The thread is there.
+    working: bool,
+}
+
+pub struct Mixer {
+    speaker: Option<Box<dyn Speaker>>,
+    room: Mutex<Room>,
+    wake: Condvar,
+    /// Of the device that was opened last.
+    rate: AtomicU32,
+}
+
+impl Mixer {
+    pub fn new(speaker: Option<Box<dyn Speaker>>) -> Arc<Mixer> {
+        Arc::new(Mixer { speaker, room: Mutex::default(), wake: Condvar::new(), rate: AtomicU32::new(0) })
+    }
+
+    pub fn voice(self: &Arc<Self>) -> Arc<Voice> {
+        let queue = Queue { speed: 1.0, volume: 1.0, ..Queue::default() };
+        let v = Arc::new(Voice { queue: Mutex::new(queue), mixer: self.clone() });
+        lock(&self.room).voices.push(Arc::downgrade(&v));
+        v
+    }
+
+    fn device(&self) -> Arc<dyn Device> {
+        let mut room = lock(&self.room);
+        if let Some(d) = room.device.as_ref().filter(|d| !d.is_gone()) {
+            return d.clone();
+        }
+        drop(room);
+        // Opening may take a while and asks another process.
+        let new = self.speaker.as_ref().and_then(|s| s.open()).unwrap_or_else(|| Arc::new(Silence(Instant::now())));
+        self.rate.store(new.rate().clamp(8_000, 192_000), Ordering::Relaxed);
+        room = lock(&self.room);
+        room.device = Some(new.clone());
+        new
+    }
+
+    /// Frames per second that voices have to deliver.
+    pub fn rate(&self) -> u32 {
+        // A film that stands still must not keep the device awake.
+        match self.rate.load(Ordering::Relaxed) {
+            0 => self.device().rate().clamp(8_000, 192_000),
+            r => r,
+        }
+    }
+
+    /// Starts the thread if there is something to hear.
+    fn work(self: &Arc<Self>) {
+        let mut room = lock(&self.room);
+        if !std::mem::replace(&mut room.working, true) {
+            let this = self.clone();
+            let t = std::thread::Builder::new().name("sound".into()).stack_size(256 << 10);
+            if t.spawn(move || this.mix()).is_err() {
+                room.working = false;
+            }
+        }
+        drop(room);
+        self.wake.notify_all();
+    }
+
+    fn mix(self: Arc<Self>) {
+        let mut out: Vec<Frame> = Vec::new();
+        let (mut at, mut last) = (0u64, Instant::now());
+        let mut known: Option<Arc<dyn Device>> = None;
+        loop {
+            let d = self.device();
+            if known.as_ref().is_none_or(|k| !Arc::ptr_eq(k, &d)) {
+                at = d.taken();
+                known = Some(d.clone());
+            }
+            let taken = d.taken();
+            let until = taken + (AHEAD.as_secs_f64() * f64::from(d.rate())) as u64;
+            at = at.max(taken);
+            let voices: Vec<_> = {
+                let mut room = lock(&self.room);
+                room.voices.retain(|v| v.strong_count() > 0);
+                room.voices.iter().filter_map(Weak::upgrade).collect()
+            };
+            out.clear();
+            out.resize(until.saturating_sub(at) as usize, [0.0; 2]);
+            let mut any = false;
+            for v in &voices {
+                any |= v.add(at, &mut out, d.rate());
+            }
+            if any {
+                last = Instant::now();
+            }
+            for f in &mut out {
+                *f = f.map(soft);
+            }
+            d.write(at, &out);
+            at = until.max(at);
+            drop(voices);
+            let mut room = lock(&self.room);
+            if last.elapsed() > IDLE {
+                (room.working, room.device) = (false, None);
+                return;
+            }
+            // New sound must not wait for the next round.
+            room = self.wake.wait_timeout(room, PERIOD).unwrap_or_else(PoisonError::into_inner).0;
+            drop(room);
+        }
+    }
+}
+
+/// Several loud films together stay below the limit.
+fn soft(v: f32) -> f32 {
+    if v.abs() <= 0.9 { v } else { v.signum() * (0.9 + 0.1 * ((v.abs() - 0.9) * 10.0).tanh()) }
+}
+
+impl Voice {
+    /// Mixes what is due into the frames that begin at `at` of the device.
+    fn add(&self, at: u64, out: &mut [Frame], rate: u32) -> bool {
+        let mut q = lock(&self.queue);
+        let q = &mut *q;
+        let goal = if q.running { q.volume } else { 0.0 };
+        if !q.running {
+            q.level = 0.0;
+            return false;
+        }
+        let n = out.len().min(q.frames.len());
+        if n > 0 {
+            q.marks.push_back(Mark { at, frames: n as u64, time: q.time, speed: q.speed });
+            while q.marks.len() > 64 {
+                q.marks.pop_front();
+            }
+            for (o, f) in out.iter_mut().zip(q.frames.drain(..n)) {
+                q.level += (goal - q.level).clamp(-0.002, 0.002);
+                *o = [o[0] + f[0] * q.level, o[1] + f[1] * q.level];
+            }
+            q.time += (n as f64 * q.speed * 1e6 / f64::from(rate)) as i64;
+        }
+        true
+    }
+
+    /// Adds sound at the end.
+    pub fn push(&self, frames: &[Frame]) {
+        lock(&self.queue).frames.extend(frames);
+        self.mixer.work();
+    }
+
+    /// Begins anew at another place of the film.
+    pub fn restart(&self, time: i64, speed: f64) {
+        let mut q = lock(&self.queue);
+        q.frames.clear();
+        q.marks.clear();
+        (q.time, q.speed) = (time, speed);
+    }
+
+    pub fn run(&self, on: bool) {
+        lock(&self.queue).running = on;
+        if on {
+            self.mixer.work();
+        }
+    }
+
+    pub fn set_volume(&self, v: f32) {
+        // Loudness is felt rather in powers than in steps, but pages expect this.
+        lock(&self.queue).volume = v.clamp(0.0, 1.0);
+    }
+
+    /// The moment of the film after everything that has been mixed already.
+    pub fn mixed(&self) -> i64 {
+        lock(&self.queue).time
+    }
+
+    /// Frames that wait to be mixed.
+    pub fn waiting(&self) -> usize {
+        lock(&self.queue).frames.len()
+    }
+
+    /// The moment of the film that is heard now. `None` before the first sound.
+    pub fn time(&self) -> Option<i64> {
+        let d = lock(&self.mixer.room).device.clone()?;
+        let (heard, rate) = (d.heard(), f64::from(d.rate()));
+        let q = lock(&self.queue);
+        let m = q.marks.iter().rev().find(|m| m.at <= heard).or(q.marks.front())?;
+        let passed = heard.saturating_sub(m.at).min(m.frames);
+        Some(m.time + (passed as f64 * m.speed * 1e6 / rate) as i64)
+    }
+}
+
+// ---- Another rate ----
+
+const TAPS: usize = 24;
+const PHASES: usize = 128;
+
+/// Turns sound of one rate into another.
+pub struct Resampler {
+    from: u32,
+    to: u32,
+    /// Weights of the neighbours for each place between two frames.
+    table: Vec<[f32; TAPS]>,
+    rest: Vec<Frame>,
+    /// Place of the next frame, in source frames after the start of `rest`.
+    at: f64,
+}
+
+impl Resampler {
+    pub fn new(from: u32, to: u32) -> Resampler {
+        let cut = (f64::from(to) / f64::from(from.max(1))).min(1.0) * 0.96;
+        let weight = |x: f64| {
+            let half = TAPS as f64 / 2.0;
+            if x.abs() >= half {
+                return 0.0;
+            }
+            let sinc = |x: f64| {
+                if x.abs() < 1e-9 { 1.0 } else { (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x) }
+            };
+            let window = 0.42
+                + 0.5 * (std::f64::consts::PI * x / half).cos()
+                + 0.08 * (2.0 * std::f64::consts::PI * x / half).cos();
+            cut * sinc(x * cut) * window
+        };
+        let row = |p: usize| {
+            let part = p as f64 / PHASES as f64;
+            let all: [f64; TAPS] = std::array::from_fn(|i| weight(i as f64 - (TAPS / 2 - 1) as f64 - part));
+            let sum: f64 = all.iter().sum();
+            all.map(|w| (w / sum) as f32)
+        };
+        let table = if from == to { Vec::new() } else { (0..=PHASES).map(row).collect() };
+        // Silence before the first frame.
+        Resampler { from, to, table, rest: vec![[0.0; 2]; TAPS / 2 - 1], at: 0.0 }
+    }
+
+    pub fn push(&mut self, input: &[Frame], out: &mut Vec<Frame>) {
+        if self.table.is_empty() {
+            out.extend_from_slice(input);
+            return;
+        }
+        self.rest.extend_from_slice(input);
+        let step = f64::from(self.from) / f64::from(self.to);
+        while self.at as usize + TAPS < self.rest.len() {
+            let i = self.at as usize;
+            let row = &self.table[((self.at - i as f64) * PHASES as f64).round() as usize];
+            let mut sum = [0.0; 2];
+            for (f, w) in self.rest[i..i + TAPS].iter().zip(row) {
+                sum = [sum[0] + f[0] * w, sum[1] + f[1] * w];
+            }
+            out.push(sum);
+            self.at += step;
+        }
+        let done = (self.at as usize).min(self.rest.len());
+        self.rest.drain(..done);
+        self.at -= done as f64;
+    }
+}
+
+// ---- Another speed ----
+
+/// Plays faster or slower without changing how high voices are: pieces are
+/// put together where they fit best.
+pub struct Stretcher {
+    speed: f64,
+    piece: usize,
+    search: usize,
+    input: Vec<Frame>,
+    /// Where the next piece would begin, in frames of `input`.
+    at: f64,
+    /// The end of the last piece, to be mixed with the next.
+    tail: Vec<Frame>,
+}
+
+impl Stretcher {
+    pub fn new(speed: f64, rate: u32) -> Stretcher {
+        let piece = (rate / 50) as usize;
+        Stretcher { speed, piece, search: piece / 2, input: Vec::new(), at: 0.0, tail: Vec::new() }
+    }
+
+    pub fn push(&mut self, new: &[Frame], out: &mut Vec<Frame>) {
+        if (self.speed - 1.0).abs() < 1e-3 {
+            out.extend_from_slice(new);
+            return;
+        }
+        self.input.extend_from_slice(new);
+        let n = self.piece;
+        while self.at as usize + self.search + 2 * n < self.input.len() {
+            let from = self.at as usize;
+            let best = if self.tail.is_empty() { 0 } else { self.best(from) };
+            let piece = &self.input[from + best..from + best + 2 * n];
+            if self.tail.is_empty() {
+                out.extend_from_slice(&piece[..n]);
+            } else {
+                for (i, (a, b)) in self.tail.iter().zip(piece).enumerate() {
+                    let k = i as f32 / n as f32;
+                    out.push([a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]);
+                }
+            }
+            self.tail = piece[n..].to_vec();
+            self.at += n as f64 * self.speed;
+        }
+        let done = (self.at as usize).min(self.input.len());
+        self.input.drain(..done);
+        self.at -= done as f64;
+    }
+
+    /// How much later the input looks most like the end of the last piece.
+    fn best(&self, from: usize) -> usize {
+        let like = |shift: usize| {
+            let (mut sum, mut power) = (0.0f32, 1e-6f32);
+            for (a, b) in self.tail.iter().zip(&self.input[from + shift..]).step_by(4) {
+                sum += a[0] * b[0] + a[1] * b[1];
+                power += b[0] * b[0] + b[1] * b[1];
+            }
+            sum / power.sqrt()
+        };
+        let coarse = (0..self.search).step_by(8).max_by(|a, b| like(*a).total_cmp(&like(*b))).unwrap_or(0);
+        let near = coarse.saturating_sub(7)..(coarse + 8).min(self.search);
+        near.max_by(|a, b| like(*a).total_cmp(&like(*b))).unwrap_or(coarse)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    fn sine(rate: u32, hertz: f32, n: usize) -> Vec<Frame> {
+        (0..n).map(|i| (i as f32 * hertz / rate as f32 * std::f32::consts::TAU).sin()).map(|v| [v, -v]).collect()
+    }
+
+    /// How often the wave goes up through zero.
+    fn waves(f: &[Frame]) -> usize {
+        f.windows(2).filter(|w| w[0][0] < 0.0 && w[1][0] >= 0.0).count()
+    }
+
+    #[test]
+    fn another_rate_sounds_the_same() {
+        let mut r = Resampler::new(44_100, 48_000);
+        let mut out = Vec::new();
+        sine(44_100, 1000.0, 44_100).chunks(1024).for_each(|c| r.push(c, &mut out));
+        assert!((47_900..=48_000).contains(&out.len()), "{}", out.len());
+        assert!((995..=1001).contains(&waves(&out)));
+        let want = sine(48_000, 1000.0, 48_000);
+        let worst = out[2000..40_000].iter().zip(&want[2000..]).map(|(a, b)| (a[0] - b[0]).abs()).fold(0.0, f32::max);
+        assert!(worst < 0.01, "{worst}");
+    }
+
+    #[test]
+    fn another_speed_keeps_the_pitch() {
+        for speed in [0.5, 1.5, 2.0] {
+            let mut s = Stretcher::new(speed, 48_000);
+            let mut out = Vec::new();
+            sine(48_000, 440.0, 96_000).chunks(960).for_each(|c| s.push(c, &mut out));
+            let seconds = out.len() as f64 / 48_000.0;
+            // The last pieces of the input wait for more.
+            assert!((seconds - 2.0 / speed).abs() < 0.06 / speed, "{speed}: {seconds}");
+            let pitch = waves(&out) as f64 / seconds;
+            assert!((pitch - 440.0).abs() < 6.0, "{speed}: {pitch}");
+        }
+    }
+
+    struct Tape(AtomicU64, Mutex<Vec<Frame>>);
+
+    impl Device for Arc<Tape> {
+        fn rate(&self) -> u32 {
+            48_000
+        }
+        fn heard(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn taken(&self) -> u64 {
+            self.heard()
+        }
+        fn write(&self, at: u64, frames: &[Frame]) {
+            let mut all = lock(&self.1);
+            all.resize(at as usize + frames.len(), [0.0; 2]);
+            all[at as usize..].copy_from_slice(frames);
+        }
+        fn is_gone(&self) -> bool {
+            false
+        }
+    }
+
+    struct Shop(Arc<Tape>);
+
+    impl Speaker for Shop {
+        fn open(&self) -> Option<Arc<dyn Device>> {
+            Some(Arc::new(self.0.clone()))
+        }
+    }
+
+    #[test]
+    fn what_is_heard_is_the_clock() {
+        let tape = Arc::new(Tape(AtomicU64::new(0), Mutex::default()));
+        let m = Mixer::new(Some(Box::new(Shop(tape.clone()))));
+        let (a, b) = (m.voice(), m.voice());
+        a.restart(5_000_000, 1.0);
+        a.push(&[[0.25, 0.5]; 48_000]);
+        assert_eq!(a.time(), None);
+        a.run(true);
+        b.restart(0, 1.0);
+        b.push(&[[0.25, 0.0]; 48_000]);
+        b.run(true);
+        let start = Instant::now();
+        while a.time().is_none() || b.time().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        tape.0.store(2400, Ordering::SeqCst);
+        assert_eq!(a.time(), Some(5_050_000));
+        std::thread::sleep(Duration::from_millis(100));
+        let all = lock(&tape.1);
+        assert_eq!(all[2300], [0.5, 0.5]);
+    }
+}

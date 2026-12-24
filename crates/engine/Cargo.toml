@@ -19,6 +19,11 @@ psl = "2.1.283"
 reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls-no-provider", "gzip", "brotli", "system-proxy"] }
 resvg = { version = "0.51", default-features = false, features = ["raster-images"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rusty_aac = "2.3"
+rusty_h264-common = "1.0"
+rusty_h264-decoder = "1.0"
+rusty_vp9 = "0.4"
+opus-pure = "0.2"
 sha2 = "0.11.3"
 svgtypes = "0.16"
 swash = "0.2.11"

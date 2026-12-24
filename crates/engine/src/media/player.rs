@@ -1,0 +1,952 @@
+//! Plays one film. One thread decodes ahead, another shows each picture when
+//! its time has come. Neither waits for the scripts of the page.
+
+use super::codec::{AudioDecoder, Picture, VideoDecoder};
+use super::sound::{Mixer, Resampler, Stretcher, Voice};
+use super::track::{TrackBuffer, common};
+use super::{Broken, Part, Reader, Sample};
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Decoded pictures that wait to be shown.
+const PICTURES: usize = 4;
+/// So much sound is decoded ahead.
+const SOUND: i64 = 300_000;
+/// Enough to go on after a break, and enough to say that nothing will break.
+const RESUME: i64 = 400_000;
+const ENOUGH: i64 = 3_000_000;
+/// Compressed bytes of one film. More is refused, as in other browsers.
+pub const MAX_BYTES: [usize; 2] = [120 << 20, 12 << 20];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Event {
+    /// How much is there, as the numbers of `readyState`.
+    Ready(u8),
+    Size(u32, u32),
+    /// It had to stop because nothing more is here, or goes on.
+    Waiting,
+    Going,
+    Seeked,
+    Ended,
+    Failed,
+    /// The file on the net has arrived a bit more, or completely.
+    Loaded(bool),
+    Duration,
+}
+
+/// The picture that is on the page now.
+#[derive(Default)]
+pub struct Surface {
+    now: Mutex<Option<Arc<Picture>>>,
+}
+
+impl std::fmt::Debug for Surface {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Surface")
+    }
+}
+
+impl Surface {
+    pub fn picture(&self) -> Option<Arc<Picture>> {
+        lock(&self.now).clone()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Where samples come in: a `SourceBuffer`, or the file.
+struct Feed {
+    id: u64,
+    /// Away while it reads outside of the lock.
+    reader: Option<Reader>,
+    video: Option<TrackBuffer>,
+    audio: Option<TrackBuffer>,
+    /// Numbers in the file with what they became here.
+    tracks: Vec<(u64, bool, u64)>,
+    offset: i64,
+    window: (i64, i64),
+}
+
+struct Shown {
+    pts: i64,
+    picture: Arc<Picture>,
+}
+
+struct State {
+    feeds: Vec<Feed>,
+    duration: Option<i64>,
+    /// Nothing more will come.
+    finished: bool,
+    paused: bool,
+    stalled: bool,
+    seeking: bool,
+    ended: bool,
+    failed: bool,
+    visible: bool,
+    speed: f64,
+    /// Where it stands, or stood when the clock was started.
+    place: i64,
+    /// Runs without sound since then.
+    since: Option<Instant>,
+    /// Sound is the clock.
+    by_ear: bool,
+    ready: u8,
+    size: (u32, u32),
+    frames: VecDeque<Shown>,
+    /// The time of the picture on the page.
+    on_page: Option<i64>,
+    /// Changes when decoding has to begin at another place.
+    video_turn: u64,
+    audio_turn: u64,
+    /// Decoded up to here for the current turn.
+    video_done: bool,
+    audio_done: bool,
+    shown: u64,
+    dropped: u64,
+    pool: Vec<Picture>,
+    quit: bool,
+    next_feed: u64,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    wake: Condvar,
+    voice: Arc<Voice>,
+    mixer: Arc<Mixer>,
+    surface: Arc<Surface>,
+    tell: Box<dyn Fn(Event) + Send + Sync>,
+    /// There is a new picture.
+    show: Box<dyn Fn() + Send + Sync>,
+}
+
+/// Dropping it ends the film.
+pub struct Player(Arc<Shared>);
+
+/// For threads that fill it. They do not keep it alive.
+pub struct Filler(std::sync::Weak<Shared>);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Snapshot {
+    pub time: i64,
+    pub duration: Option<i64>,
+    pub ready: u8,
+    pub size: (u32, u32),
+    pub seeking: bool,
+    pub ended: bool,
+    pub shown: u64,
+    pub dropped: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Broken,
+    /// There is no room before something is taken away.
+    Full,
+}
+
+impl State {
+    fn running(&self) -> bool {
+        !self.paused && !self.stalled && !self.seeking && !self.ended && !self.failed
+    }
+
+    fn feed(&mut self, id: u64) -> Option<&mut Feed> {
+        self.feeds.iter_mut().find(|f| f.id == id)
+    }
+
+    fn video(&mut self) -> Option<&mut TrackBuffer> {
+        self.feeds.iter_mut().find_map(|f| f.video.as_mut())
+    }
+
+    fn audio(&mut self) -> Option<&mut TrackBuffer> {
+        self.feeds.iter_mut().find_map(|f| f.audio.as_mut())
+    }
+
+    /// Up to where everything is here, without a break from `time` on.
+    fn end_at(&mut self, time: i64) -> Option<i64> {
+        let finished = self.finished;
+        let mut end = None;
+        for t in self.feeds.iter_mut().flat_map(|f| [f.video.as_mut(), f.audio.as_mut()]).flatten() {
+            let top = t.ranges().last().map_or(0, |r| r.1);
+            let own = match t.end_at(time) {
+                // One track may be a bit shorter than the other.
+                None if finished && time >= top => continue,
+                own => own?,
+            };
+            if finished && own >= top {
+                continue;
+            }
+            end = Some(end.map_or(own, |e: i64| e.min(own)));
+        }
+        Some(end.unwrap_or(i64::MAX))
+    }
+
+    /// The end of the last sample.
+    fn top(&mut self) -> i64 {
+        let all = self.feeds.iter_mut().flat_map(|f| [f.video.as_mut(), f.audio.as_mut()]).flatten();
+        all.filter_map(|t| t.ranges().last().map(|r| r.1)).max().unwrap_or(0)
+    }
+}
+
+impl Shared {
+    fn now(&self, s: &State) -> i64 {
+        let t = match s.since {
+            _ if !s.running() => return s.place,
+            _ if s.by_ear => self.voice.time().unwrap_or(s.place).max(s.place),
+            Some(since) => s.place + (since.elapsed().as_secs_f64() * 1e6 * s.speed) as i64,
+            None => s.place,
+        };
+        s.duration.map_or(t, |d| t.min(d))
+    }
+
+    /// Changes something the clock depends on.
+    fn change<T>(&self, s: &mut State, f: impl FnOnce(&mut State) -> T) -> T {
+        let (was, now) = (s.running(), self.now(s));
+        s.place = now;
+        let r = f(s);
+        let is = s.running();
+        if was && !is && s.by_ear && !s.seeking {
+            // What was mixed already is still heard.
+            let mixed = self.voice.mixed();
+            if mixed - now < 200_000 {
+                s.place = s.place.max(mixed);
+            }
+        }
+        s.since = is.then(Instant::now);
+        if was != is {
+            self.voice.run(is);
+        }
+        self.wake.notify_all();
+        r
+    }
+
+    fn set_ready(&self, s: &mut State, ready: u8) {
+        if s.ready != ready {
+            s.ready = ready;
+            (self.tell)(Event::Ready(ready));
+        }
+    }
+
+    /// Looks at what is here and stops or starts accordingly.
+    fn judge(&self, s: &mut State) {
+        if s.ready == 0 || s.failed {
+            return;
+        }
+        if s.by_ear && s.audio_done && self.voice.waiting() == 0 {
+            // The sound is over, but not the pictures.
+            self.change(s, |s| s.by_ear = false);
+        }
+        let now = self.now(s);
+        let end = s.end_at(now);
+        let last = s.duration.filter(|_| s.finished);
+        // Pictures and sound have to be decoded before anything can begin.
+        let has_video = s.video().is_some();
+        let has_audio = s.audio().is_some();
+        let first = !has_video || !s.visible || s.video_done || s.frames.iter().any(|f| f.pts <= now + 100_000);
+        let ears = !has_audio || s.audio_done || self.voice.waiting() > 0;
+        let primed = first && ears;
+        let ready = match end {
+            None => 1,
+            Some(_) if !primed && s.seeking => 1,
+            Some(e) if e == i64::MAX || e - now >= ENOUGH => 4,
+            Some(e) if e - now >= RESUME => 3,
+            Some(_) => 2,
+        };
+        if s.seeking && ready >= 2 && primed {
+            self.change(s, |s| s.seeking = false);
+            (self.tell)(Event::Seeked);
+        }
+        self.set_ready(s, ready);
+        if !s.seeking && !s.ended && last.is_some_and(|l| now + 20_000 >= l) && !s.paused {
+            self.change(s, |s| {
+                s.ended = true;
+                s.place = last.unwrap_or(s.place);
+            });
+            (self.tell)(Event::Ended);
+            return;
+        }
+        let is_short = match end {
+            None => true,
+            Some(e) => e != i64::MAX && e - now < if s.stalled { RESUME } else { 30_000 },
+        };
+        if is_short != s.stalled && !s.seeking && !s.ended {
+            self.change(s, |s| s.stalled = is_short);
+            if !s.paused {
+                (self.tell)(if is_short { Event::Waiting } else { Event::Going });
+            }
+        }
+    }
+
+    // ---- Decoding ----
+
+    fn decode(self: Arc<Self>) {
+        let mut w = Work::default();
+        loop {
+            let mut s = lock(&self.state);
+            if s.quit {
+                return;
+            }
+            self.judge(&mut s);
+            let job = w.plan(&self, &mut s);
+            match job {
+                Job::Rest => {
+                    let wait = Duration::from_millis(if s.running() { 40 } else { 250 });
+                    drop(self.wake.wait_timeout(s, wait).unwrap_or_else(PoisonError::into_inner));
+                }
+                Job::Video(sample, info, from) => {
+                    let pool = std::mem::take(&mut s.pool);
+                    drop(s);
+                    w.video(&self, sample, info, from, pool);
+                }
+                Job::Audio(sample, info, from) => {
+                    drop(s);
+                    w.audio(&self, sample, info, from);
+                }
+            }
+        }
+    }
+
+    // ---- Showing ----
+
+    fn present(self: Arc<Self>) {
+        loop {
+            let mut s = lock(&self.state);
+            if s.quit {
+                return;
+            }
+            let now = self.now(&s);
+            let running = s.running();
+            while s.frames.len() > 1 && s.frames[1].pts <= now {
+                if let Some(f) = s.frames.pop_front() {
+                    if s.on_page != Some(f.pts) {
+                        s.dropped += 1;
+                    }
+                    s.pool.extend(Arc::try_unwrap(f.picture).ok());
+                    self.wake.notify_all();
+                }
+            }
+            // After a jump the first picture is shown whatever its time is.
+            let due = |f: &Shown| f.pts <= now || !running;
+            let new = s.frames.front().filter(|f| s.on_page != Some(f.pts) && due(f));
+            if let Some((pts, picture)) = new.map(|f| (f.pts, f.picture.clone())) {
+                s.on_page = Some(pts);
+                s.shown += 1;
+                let size = (picture.width as u32, picture.height as u32);
+                if s.size != size {
+                    s.size = size;
+                }
+                let old = lock(&self.surface.now).replace(picture);
+                s.pool.extend(old.and_then(|p| Arc::try_unwrap(p).ok()));
+                s.pool.truncate(2);
+                drop(s);
+                (self.show)();
+                continue;
+            }
+            let next = s.frames.iter().map(|f| f.pts).find(|p| *p > now).filter(|_| running);
+            let speed = s.speed;
+            let wait = next.map(|p| Duration::from_secs_f64((p - now) as f64 / 1e6 / speed.max(0.05)));
+            match wait {
+                // Waiting for a signal is less exact than sleeping.
+                Some(w) if w < Duration::from_millis(18) => {
+                    drop(s);
+                    std::thread::sleep(w.max(Duration::from_micros(500)));
+                }
+                w => {
+                    let w = w.map_or(Duration::from_millis(200), |w| w - Duration::from_millis(12));
+                    drop(
+                        self.wake
+                            .wait_timeout(s, w.min(Duration::from_millis(200)))
+                            .unwrap_or_else(PoisonError::into_inner),
+                    );
+                }
+            }
+        }
+    }
+}
+
+enum Job {
+    Rest,
+    /// A sample, what its decoder needs if it is another one, and the time
+    /// from which on it counts.
+    Video(Sample, Option<super::Track>, i64),
+    Audio(Sample, Option<super::Track>, i64),
+}
+
+/// What the decoding thread knows for itself.
+#[derive(Default)]
+struct Work {
+    video: Option<(u64, VideoDecoder)>,
+    video_turn: u64,
+    /// The next sample, and the time that has to be reached.
+    video_at: Option<(i64, i64)>,
+    audio: Option<(u64, AudioDecoder)>,
+    audio_turn: u64,
+    audio_at: Option<(i64, i64)>,
+    chain: Option<(u32, Resampler, Stretcher)>,
+    speed: f64,
+    /// Broken samples one after the other.
+    errors: u32,
+}
+
+impl Work {
+    fn plan(&mut self, p: &Shared, s: &mut State) -> Job {
+        let now = p.now(s);
+        if self.audio_turn != s.audio_turn {
+            (self.audio_turn, self.audio_at, self.chain, self.speed) = (s.audio_turn, None, None, s.speed);
+            self.audio.iter_mut().for_each(|d| d.1.reset());
+            p.voice.restart(now, s.speed);
+        }
+        if self.video_turn != s.video_turn {
+            (self.video_turn, self.video_at) = (s.video_turn, None);
+            self.video.iter_mut().for_each(|d| d.1.reset());
+        }
+        if s.failed {
+            return Job::Rest;
+        }
+        let finished = s.finished;
+        let ahead = p.voice.waiting() as f64 * 1e6 / f64::from(p.mixer.rate()) * s.speed;
+        if (ahead as i64) < SOUND {
+            let started = self.audio_at;
+            let mut job = None;
+            if let Some(t) = s.audio() {
+                let found = match started {
+                    Some((dts, _)) => t.at_or_after(dts).map(|(k, x)| (k, x.clone())),
+                    // Sound that was heard a moment ago helps the decoder.
+                    None => t.at_or_after(now - 40_000).map(|(k, x)| (k, x.clone())),
+                };
+                let from = started.map_or(now, |a| a.1);
+                match found {
+                    Some((k, x)) if x.pts <= from + 200_000 => {
+                        self.audio_at = Some((k + 1, x.pts + x.duration));
+                        let info = self.audio.as_ref().is_none_or(|d| d.0 != x.track);
+                        let info = info.then(|| t.infos.get(x.track as usize).cloned()).flatten();
+                        job = Some(Job::Audio(x, info, from));
+                    }
+                    found => {
+                        s.audio_done = finished && found.is_none();
+                    }
+                }
+            }
+            if let Some(j) = job {
+                s.audio_done = false;
+                return j;
+            }
+        }
+        if s.visible && s.frames.len() < PICTURES {
+            let at = self.video_at;
+            let mut job = None;
+            if let Some(t) = s.video() {
+                let mut at = at;
+                if at.is_none() {
+                    at = t.start_for(now).map(|k| (k, now));
+                }
+                // Too slow: go on where it can catch up.
+                if let Some((dts, from)) = at
+                    && let Some((k, x)) = t.next_key(dts).filter(|(k, x)| *k > dts && x.pts <= now)
+                    && now - dts > 700_000
+                {
+                    let _ = x;
+                    at = Some((k, from.max(now)));
+                }
+                let found = at.and_then(|(dts, from)| t.at_or_after(dts).map(|(k, x)| (k, from, x.clone())));
+                match found {
+                    // A hole: wait until it is filled.
+                    Some((_, from, x)) if x.dts > from.max(now) + 1_500_000 => {}
+                    Some((k, from, x)) => {
+                        self.video_at = Some((k + 1, from));
+                        let info = self.video.as_ref().is_none_or(|d| d.0 != x.track);
+                        let info = info.then(|| t.infos.get(x.track as usize).cloned()).flatten();
+                        job = Some(Job::Video(x, info, from));
+                    }
+                    None => {
+                        s.video_done = finished;
+                    }
+                }
+            }
+            if let Some(j) = job {
+                s.video_done = false;
+                return j;
+            }
+        }
+        Job::Rest
+    }
+
+    fn failed(&mut self, p: &Shared) {
+        self.errors += 1;
+        // A broken place is skipped; a broken film is not.
+        if self.errors > 60 {
+            let mut s = lock(&p.state);
+            p.change(&mut s, |s| s.failed = true);
+            (p.tell)(Event::Failed);
+        }
+    }
+
+    fn video(&mut self, p: &Shared, x: Sample, info: Option<super::Track>, from: i64, pool: Vec<Picture>) {
+        if let Some(t) = info {
+            self.video = VideoDecoder::new(&t).ok().map(|d| (x.track, d));
+        }
+        let Some((_, d)) = &mut self.video else { return self.failed(p) };
+        pool.into_iter().for_each(|f| d.recycle(f));
+        let picture = match d.decode(&x) {
+            Ok(f) => f,
+            Err(Broken) => return self.failed(p),
+        };
+        self.errors = 0;
+        let Some(picture) = picture else { return };
+        let mut s = lock(&p.state);
+        let end = x.pts + x.duration;
+        if s.video_turn != self.video_turn || end <= from {
+            s.pool.push(picture);
+            return;
+        }
+        let new = Shown { pts: x.pts, picture: Arc::new(picture) };
+        let at = s.frames.iter().position(|f| f.pts > new.pts).unwrap_or(s.frames.len());
+        s.frames.insert(at, new);
+        p.wake.notify_all();
+    }
+
+    fn audio(&mut self, p: &Shared, x: Sample, info: Option<super::Track>, from: i64) {
+        if let Some(t) = info {
+            self.audio = AudioDecoder::new(&t).ok().map(|d| (x.track, d));
+        }
+        let Some((_, d)) = &mut self.audio else { return self.failed(p) };
+        let sound = match d.decode(&x) {
+            Ok(a) => a,
+            Err(Broken) => return self.failed(p),
+        };
+        self.errors = 0;
+        if sound.samples.is_empty() {
+            return;
+        }
+        let rate = p.mixer.rate();
+        if self.chain.as_ref().is_none_or(|c| c.0 != sound.rate) {
+            self.chain = Some((sound.rate, Resampler::new(sound.rate, rate), Stretcher::new(self.speed, rate)));
+        }
+        let Some((_, resampler, stretcher)) = &mut self.chain else { return };
+        // Nobody wants to hear what was before.
+        let early = ((from - x.pts).max(0) as f64 * f64::from(sound.rate) / 1e6) as usize;
+        let samples = if early > 1 { &sound.samples[early.min(sound.samples.len())..] } else { &sound.samples[..] };
+        let (mut same, mut out) = (Vec::with_capacity(samples.len() * 2), Vec::new());
+        // Silence where the file has a small hole.
+        let hole = ((x.pts - from).clamp(0, 200_000) as f64 * f64::from(sound.rate) / 1e6) as usize;
+        if hole > sound.rate as usize / 200 {
+            resampler.push(&vec![[0.0; 2]; hole], &mut same);
+        }
+        resampler.push(samples, &mut same);
+        stretcher.push(&same, &mut out);
+        let s = lock(&p.state);
+        if s.audio_turn == self.audio_turn {
+            p.voice.push(&out);
+        }
+    }
+}
+
+impl Player {
+    pub fn new(
+        mixer: &Arc<Mixer>,
+        surface: Arc<Surface>,
+        tell: impl Fn(Event) + Send + Sync + 'static,
+        show: impl Fn() + Send + Sync + 'static,
+    ) -> Player {
+        let state = State {
+            feeds: Vec::new(),
+            duration: None,
+            finished: false,
+            paused: true,
+            stalled: false,
+            seeking: false,
+            ended: false,
+            failed: false,
+            visible: true,
+            speed: 1.0,
+            place: 0,
+            since: None,
+            by_ear: false,
+            ready: 0,
+            size: (0, 0),
+            frames: VecDeque::new(),
+            on_page: None,
+            video_turn: 1,
+            audio_turn: 1,
+            video_done: false,
+            audio_done: false,
+            shown: 0,
+            dropped: 0,
+            pool: Vec::new(),
+            quit: false,
+            next_feed: 1,
+        };
+        let shared = Arc::new(Shared {
+            state: Mutex::new(state),
+            wake: Condvar::new(),
+            voice: mixer.voice(),
+            mixer: mixer.clone(),
+            surface,
+            tell: Box::new(tell),
+            show: Box::new(show),
+        });
+        Player(shared)
+    }
+
+    /// The threads only exist once there is something to play.
+    fn work(shared: &Arc<Shared>) {
+        for (name, f) in [("decode", Shared::decode as fn(Arc<Shared>)), ("present", Shared::present)] {
+            let s = shared.clone();
+            let _ = std::thread::Builder::new().name(name.into()).stack_size(2 << 20).spawn(move || f(s));
+        }
+    }
+
+    pub fn filler(&self) -> Filler {
+        Filler(Arc::downgrade(&self.0))
+    }
+
+    pub fn play(&self) {
+        let mut s = lock(&self.0.state);
+        if s.ended {
+            drop(s);
+            self.seek(0);
+            s = lock(&self.0.state);
+        }
+        self.0.change(&mut s, |s| s.paused = false);
+    }
+
+    pub fn pause(&self) {
+        let mut s = lock(&self.0.state);
+        self.0.change(&mut s, |s| s.paused = true);
+    }
+
+    pub fn seek(&self, time: i64) {
+        let mut s = lock(&self.0.state);
+        let time = time.clamp(0, s.duration.unwrap_or(i64::MAX / 4));
+        self.0.change(&mut s, |s| {
+            (s.seeking, s.ended, s.stalled) = (true, false, false);
+            s.place = time;
+            s.by_ear = s.audio().is_some();
+            s.frames.clear();
+            s.on_page = None;
+            (s.video_done, s.audio_done) = (false, false);
+            s.video_turn += 1;
+            s.audio_turn += 1;
+        });
+        if s.ready > 1 {
+            self.0.set_ready(&mut s, 1);
+        }
+    }
+
+    pub fn set_speed(&self, speed: f64) {
+        let mut s = lock(&self.0.state);
+        self.0.change(&mut s, |s| {
+            s.speed = speed.clamp(0.0625, 16.0);
+            s.audio_turn += 1;
+        });
+    }
+
+    pub fn set_volume(&self, v: f32) {
+        self.0.voice.set_volume(v);
+    }
+
+    /// Nobody looks: only the sound goes on.
+    pub fn set_visible(&self, on: bool) {
+        let mut s = lock(&self.0.state);
+        if std::mem::replace(&mut s.visible, on) != on {
+            s.frames.clear();
+            s.video_turn += 1;
+            s.on_page = None;
+            self.0.wake.notify_all();
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let s = lock(&self.0.state);
+        Snapshot {
+            time: self.0.now(&s),
+            duration: s.duration,
+            ready: s.ready,
+            size: s.size,
+            seeking: s.seeking,
+            ended: s.ended,
+            shown: s.shown,
+            dropped: s.dropped,
+        }
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        let mut s = lock(&self.0.state);
+        s.quit = true;
+        self.0.voice.run(false);
+        self.0.wake.notify_all();
+    }
+}
+
+/// Everything about filling works with a player as well as from afar.
+impl Player {
+    pub fn add_feed(&self) -> u64 {
+        add_feed(&self.0)
+    }
+
+    pub fn drop_feed(&self, id: u64) {
+        let mut s = lock(&self.0.state);
+        s.feeds.retain(|f| f.id != id);
+        self.0.wake.notify_all();
+    }
+
+    pub fn append(&self, id: u64, bytes: &[u8]) -> Result<(), Refusal> {
+        append(&self.0, id, bytes)
+    }
+
+    /// The parser forgets half of a piece.
+    pub fn reset_feed(&self, id: u64) {
+        if let Some(f) = lock(&self.0.state).feed(id) {
+            f.reader.iter_mut().for_each(Reader::reset);
+            f.video.iter_mut().chain(&mut f.audio).for_each(TrackBuffer::new_group);
+        }
+    }
+
+    pub fn set_offset(&self, id: u64, offset: i64, window: (i64, i64)) {
+        if let Some(f) = lock(&self.0.state).feed(id) {
+            if f.offset != offset {
+                f.video.iter_mut().chain(&mut f.audio).for_each(TrackBuffer::new_group);
+            }
+            (f.offset, f.window) = (offset, window);
+        }
+    }
+
+    pub fn remove(&self, id: u64, from: i64, to: i64) {
+        if let Some(f) = lock(&self.0.state).feed(id) {
+            f.video.iter_mut().chain(&mut f.audio).for_each(|t| t.cut(from, to));
+        }
+        self.0.wake.notify_all();
+    }
+
+    /// What one feed has, or what can be played.
+    pub fn buffered(&self, id: Option<u64>) -> Vec<(i64, i64)> {
+        let mut s = lock(&self.0.state);
+        let finished = s.finished;
+        let mut all: Option<Vec<(i64, i64)>> = None;
+        let top = s.top();
+        let feeds = s.feeds.iter_mut().filter(|f| id.is_none_or(|id| f.id == id));
+        for t in feeds.flat_map(|f| [f.video.as_mut(), f.audio.as_mut()]).flatten() {
+            let mut own = t.ranges().to_vec();
+            if finished && let Some(l) = own.last_mut() {
+                l.1 = top;
+            }
+            all = Some(match all {
+                Some(a) => common(&a, &own),
+                None => own,
+            });
+        }
+        all.unwrap_or_default()
+    }
+
+    pub fn set_duration(&self, d: Option<i64>) {
+        let mut s = lock(&self.0.state);
+        self.0.change(&mut s, |s| s.duration = d);
+        (self.0.tell)(Event::Duration);
+    }
+
+    pub fn finish(&self, on: bool) {
+        finish(&self.0, on);
+    }
+}
+
+impl Filler {
+    pub fn add_feed(&self) -> Option<u64> {
+        self.0.upgrade().map(|s| add_feed(&s))
+    }
+
+    /// `None` when nobody plays it any more.
+    pub fn append(&self, id: u64, bytes: &[u8]) -> Option<Result<(), Refusal>> {
+        self.0.upgrade().map(|s| append(&s, id, bytes))
+    }
+
+    pub fn add(&self, id: u64, parts: Vec<Part>) -> Option<()> {
+        let s = self.0.upgrade()?;
+        let mut state = lock(&s.state);
+        take_in(&s, &mut state, id, parts);
+        Some(())
+    }
+
+    pub fn finish(&self, on: bool) {
+        if let Some(s) = self.0.upgrade() {
+            finish(&s, on);
+        }
+    }
+
+    pub fn tell(&self, e: Event) {
+        if let Some(s) = self.0.upgrade() {
+            if e == Event::Failed {
+                let mut state = lock(&s.state);
+                s.change(&mut state, |s| s.failed = true);
+            }
+            (s.tell)(e);
+        }
+    }
+
+    /// Where it is, where it can go without a break, and whether it jumps.
+    pub fn need(&self) -> Option<(i64, Option<i64>, bool)> {
+        let s = self.0.upgrade()?;
+        let mut state = lock(&s.state);
+        if state.quit {
+            return None;
+        }
+        let (now, seeking) = (s.now(&state), state.seeking);
+        let mut end: Option<i64> = None;
+        for t in state.feeds.iter_mut().flat_map(|f| [f.video.as_mut(), f.audio.as_mut()]).flatten() {
+            let Some(own) = t.end_at(now) else { return Some((now, None, seeking)) };
+            end = Some(end.map_or(own, |e| e.min(own)));
+        }
+        Some((now, end, seeking))
+    }
+
+    /// Lets go of what was played, and of everything on a jump.
+    pub fn forget(&self, before: i64, all: bool) {
+        let Some(s) = self.0.upgrade() else { return };
+        let mut state = lock(&s.state);
+        for t in state.feeds.iter_mut().flat_map(|f| [f.video.as_mut(), f.audio.as_mut()]).flatten() {
+            if all {
+                t.cut(i64::MIN / 2, i64::MAX);
+                t.new_group();
+            } else {
+                t.evict(before, 0);
+            }
+        }
+    }
+}
+
+fn add_feed(s: &Arc<Shared>) -> u64 {
+    let mut s = lock(&s.state);
+    let id = s.next_feed;
+    s.next_feed += 1;
+    s.feeds.push(Feed {
+        id,
+        reader: None,
+        video: None,
+        audio: None,
+        tracks: Vec::new(),
+        offset: 0,
+        window: (0, i64::MAX),
+    });
+    id
+}
+
+fn finish(shared: &Arc<Shared>, on: bool) {
+    let mut s = lock(&shared.state);
+    s.finished = on;
+    if on {
+        let top = s.top();
+        if top > 0 && s.duration != Some(top) {
+            shared.change(&mut s, |s| s.duration = Some(top));
+            (shared.tell)(Event::Duration);
+        }
+    }
+    shared.wake.notify_all();
+}
+
+fn append(shared: &Arc<Shared>, id: u64, bytes: &[u8]) -> Result<(), Refusal> {
+    let (mut reader, now) = {
+        let mut s = lock(&shared.state);
+        let now = shared.now(&s);
+        let Some(f) = s.feed(id) else { return Err(Refusal::Broken) };
+        for (t, limit) in [&mut f.video, &mut f.audio].into_iter().zip(MAX_BYTES) {
+            if let Some(t) = t {
+                let room = limit.saturating_sub(bytes.len());
+                if t.bytes() > room {
+                    t.evict(now, room);
+                }
+                if t.bytes() > room {
+                    return Err(Refusal::Full);
+                }
+            }
+        }
+        (f.reader.take(), now)
+    };
+    let _ = now;
+    if reader.is_none() || Reader::detect(bytes).is_some() {
+        // A new beginning, perhaps of another kind.
+        reader = Some(Reader::detect(bytes).ok_or(Refusal::Broken)?);
+    }
+    let mut parts = Vec::new();
+    let result = reader.as_mut().map_or(Err(Broken), |r| r.push(bytes, &mut parts));
+    let mut s = lock(&shared.state);
+    if let Some(f) = s.feed(id) {
+        f.reader = reader;
+    }
+    take_in(shared, &mut s, id, parts);
+    result.map_err(|Broken| Refusal::Broken)
+}
+
+/// Puts what a reader found where it belongs.
+fn take_in(shared: &Arc<Shared>, s: &mut State, id: u64, parts: Vec<Part>) {
+    let mut length = None;
+    let mut first = false;
+    let was = (s.video().is_some(), s.audio().is_some());
+    let Some(f) = s.feed(id) else { return };
+    for p in parts {
+        match p {
+            Part::Start { tracks, duration } => {
+                (length, first) = (duration, true);
+                f.tracks.clear();
+                for t in tracks {
+                    let (own, is_video) = (t.id, t.codec.is_video());
+                    let place = if is_video { &mut f.video } else { &mut f.audio };
+                    // Only the first of each kind is played.
+                    if f.tracks.iter().any(|k| k.1 == is_video) {
+                        continue;
+                    }
+                    let number = match place {
+                        Some(b) => b.switch(t),
+                        None => {
+                            *place = Some(TrackBuffer::new(t));
+                            0
+                        }
+                    };
+                    f.tracks.push((own, is_video, number));
+                }
+                f.video.iter_mut().chain(&mut f.audio).for_each(TrackBuffer::new_group);
+            }
+            Part::Sample(mut x) => {
+                let Some((_, is_video, number)) = f.tracks.iter().find(|t| t.0 == x.track).copied() else { continue };
+                x.track = number;
+                x.dts = x.dts.saturating_add(f.offset);
+                x.pts = x.pts.saturating_add(f.offset);
+                if x.pts < f.window.0 && x.pts + x.duration <= f.window.0 || x.pts >= f.window.1 {
+                    continue;
+                }
+                if let Some(t) = if is_video { &mut f.video } else { &mut f.audio } {
+                    t.insert(x);
+                }
+            }
+        }
+    }
+    let size = f.video.as_ref().and_then(|v| v.infos.last()).map(|i| i.shown);
+    if first && s.duration.is_none() && length.is_some() {
+        s.duration = length;
+        (shared.tell)(Event::Duration);
+    }
+    let is = (s.video().is_some(), s.audio().is_some());
+    if first && was != is {
+        // Another clock, and something new to decode.
+        shared.change(s, |s| {
+            s.by_ear = is.1;
+            s.audio_turn += 1;
+            s.video_turn += 1;
+        });
+    }
+    if first && let Some(size) = size {
+        if s.size == (0, 0) {
+            s.size = size;
+        }
+        (shared.tell)(Event::Size(size.0, size.1));
+    }
+    if first && s.ready == 0 && s.feeds.iter().all(|f| f.video.is_some() || f.audio.is_some()) {
+        s.ready = 1;
+        (shared.tell)(Event::Ready(1));
+        Player::work(shared);
+    }
+    shared.wake.notify_all();
+}
