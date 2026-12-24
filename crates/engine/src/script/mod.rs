@@ -108,7 +108,9 @@ pub enum DialogKind {
 
 /// What the page wants from the window.
 pub enum Output {
-    View(View),
+    /// The page looks different, perhaps because of what was drawn on a
+    /// canvas.
+    View(View, bool),
     Scroll(f32),
     ScrollBox(NodeId, (f32, f32)),
     Navigate {
@@ -1049,9 +1051,9 @@ impl World {
         if self.visible {
             let v = self.view();
             if !std::mem::replace(&mut self.shown, true) {
-                self.publish_canvases();
+                let drawn = self.publish_canvases();
                 self.moved = true;
-                (self.sink)(Output::View(v));
+                (self.sink)(Output::View(v, drawn));
             }
         }
     }

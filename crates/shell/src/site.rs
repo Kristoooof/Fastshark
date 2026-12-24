@@ -14,6 +14,7 @@ use fastshark_engine::css::color::Color;
 use fastshark_engine::depot::{Depot, FileAnswer, FileCall};
 use fastshark_engine::dom::NodeId;
 use fastshark_engine::layout::Scrolls;
+use fastshark_engine::layout::changes::difference;
 use fastshark_engine::media::file::Piece;
 use fastshark_engine::media::sound::{Device, Frame, Mixer, Speaker};
 use fastshark_engine::net::{self, Fetch, Fetched, Request, Response};
@@ -33,6 +34,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, s
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+const NOTHING: Rect = Rect { x0: 0, y0: 0, x1: 0, y1: 0 };
 const SELECTION: Color = Color(0x552F_8FD8);
 const MATCH: Color = Color(0x88FF_8C1A);
 const OTHER_MATCH: Color = Color(0x66FF_E01A);
@@ -335,6 +337,8 @@ struct Tab {
     /// A film has another picture; the places of all films in the last one.
     film: bool,
     films: Vec<Rect>,
+    /// What else is different, if not everything is.
+    part: Rect,
     look: Look,
 }
 
@@ -604,6 +608,7 @@ impl Site {
             dirty: true,
             film: false,
             films: Vec::new(),
+            part: NOTHING,
             look: Look::default(),
         };
         // The scripts of the page before end here.
@@ -851,12 +856,14 @@ impl Site {
     fn output(&mut self, id: u64, output: Output) {
         let Some(mut t) = self.tabs.remove(&id) else { return };
         let event = match output {
-            Output::View(v) => {
+            Output::View(v, drawn) => {
+                t.changed_to(&v, drawn);
                 t.page = v.page.clone();
                 t.session.state = v.state.clone();
                 t.view = Some(v);
-                t.scroll = t.scroll.min(t.max_scroll());
-                t.dirty = true;
+                let scroll = t.scroll.min(t.max_scroll());
+                t.dirty |= scroll != t.scroll;
+                t.scroll = scroll;
                 t.update_hover();
                 None
             }
@@ -913,11 +920,12 @@ impl Site {
             let (id, doc) = (*id, t.doc);
             // Of a film that goes on only its own place has to be drawn.
             let films = t.films.iter().copied().reduce(Rect::union).filter(|_| t.film);
-            let drawable = t.visible && (t.dirty || films.is_some()) && !self.unseen;
+            let part = films.map_or(t.part, |f| f.union(t.part));
+            let drawable = t.visible && (t.dirty || !part.is_empty()) && !self.unseen;
             if let Some(paper) = self.paper.as_mut().filter(|_| drawable) {
                 t.ensure_view(&self.engine);
-                let changed = if std::mem::take(&mut t.dirty) { None } else { films };
-                t.film = false;
+                let changed = if std::mem::take(&mut t.dirty) { None } else { Some(part) };
+                (t.film, t.part) = (false, NOTHING);
                 let half = paper.draw(changed, |pixels, w, h, clip| t.paint(&self.engine, pixels, w, h, clip));
                 self.unseen = true;
                 self.client.send(&ToBrowser::Frame {
@@ -1191,6 +1199,18 @@ impl Tab {
             self.selection = Some(*m);
         }
         (self.found, self.dirty) = (0, true);
+    }
+
+    /// Finds out what has to be drawn again for a new layout. `drawn`: there
+    /// is something new on a canvas.
+    fn changed_to(&mut self, v: &View, drawn: bool) {
+        let marked = self.selection.is_some() || self.find.is_some();
+        let old = self.view.as_ref().filter(|_| !self.dirty && !drawn && !marked);
+        let scrolls = &self.scrolls;
+        match old.and_then(|o| difference(&o.layout, &v.layout, self.scroll, self.scale, scrolls)) {
+            Some(part) => self.part = self.part.union(part),
+            None => self.dirty = true,
+        }
     }
 
     fn paint(&mut self, engine: &Engine, pixels: &mut [u32], width: u32, height: u32, clip: Rect) {

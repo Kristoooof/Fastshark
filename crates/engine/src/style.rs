@@ -23,11 +23,22 @@ pub type CounterList = Arc<[(Box<str>, i32)]>;
 
 /// Custom properties. Pages may have thousands at the top and a few more in
 /// many elements, so each element only holds its own and refers to the rest.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Vars {
     /// `None` hides one from further up.
     own: HashMap<Box<str>, Option<Arc<str>>>,
     above: Option<Arc<Vars>>,
+}
+
+impl PartialEq for Vars {
+    fn eq(&self, o: &Vars) -> bool {
+        let same = match (&self.above, &o.above) {
+            // Mostly it is the same long list.
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        same && self.own == o.own
+    }
 }
 
 impl Vars {
@@ -56,7 +67,7 @@ impl Vars {
 }
 
 /// All computed values of one element. Identical siblings share one instance.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ComputedStyle {
     // Inherited.
     pub color: Color,
@@ -682,8 +693,11 @@ pub fn compute_again(
             (Some(s), _) => s.clone(),
             (None, _) => {
                 let base = c.element(id, &parent, is_root);
-                let old = previous.and_then(|t| t.get(id)).filter(|s| s.display != Display::None);
-                c.moved(&mut animator, (id, None), base, &parent, old)
+                let before = previous.and_then(|t| t.get(id));
+                let old = before.filter(|s| s.display != Display::None);
+                let new = c.moved(&mut animator, (id, None), base, &parent, old);
+                // Often nothing came of it. Then all that follows can stay.
+                before.filter(|o| **o == new).cloned().unwrap_or(new)
             }
         };
         let is_same = old.is_some_and(|o| Arc::ptr_eq(o, &style));

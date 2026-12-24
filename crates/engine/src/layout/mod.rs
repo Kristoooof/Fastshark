@@ -5,6 +5,7 @@
 
 mod block;
 mod boxes;
+pub mod changes;
 mod flex;
 mod float;
 mod grid;

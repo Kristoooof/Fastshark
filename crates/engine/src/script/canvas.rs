@@ -54,10 +54,9 @@ impl World {
     }
 
     /// Lets the window see what was drawn.
-    pub(super) fn publish_canvases(&mut self) {
-        for c in self.canvases.values_mut() {
-            c.publish();
-        }
+    /// Returns whether there is anything new.
+    pub(super) fn publish_canvases(&mut self) -> bool {
+        self.canvases.values_mut().fold(false, |new, c| c.publish() || new)
     }
 }
 
