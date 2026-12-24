@@ -6,6 +6,8 @@ use crate::css::selector::Pseudo;
 use crate::dom::{Document, NodeId};
 use crate::image::ImageData;
 use crate::style::{ComputedStyle, StyleTree};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub struct BoxNode {
@@ -25,10 +27,10 @@ pub struct BoxNode {
 }
 
 pub enum BoxKind {
-    Block(Vec<BoxNode>),
+    Block(Vec<Arc<BoxNode>>),
     Inline(Vec<Item>),
-    Flex(Vec<BoxNode>),
-    Grid(Vec<BoxNode>),
+    Flex(Vec<Arc<BoxNode>>),
+    Grid(Vec<Arc<BoxNode>>),
     Table(Table),
     /// Replaced content; without data only the frame is painted.
     Image {
@@ -50,15 +52,15 @@ pub enum Item {
     Close {
         style: Arc<ComputedStyle>,
     },
-    Atomic(BoxNode),
-    OutOfFlow(BoxNode),
-    Float(BoxNode),
+    Atomic(Arc<BoxNode>),
+    OutOfFlow(Arc<BoxNode>),
+    Float(Arc<BoxNode>),
     /// Line break with its `clear` value.
     Break(Clear),
 }
 
 pub struct Table {
-    pub captions: Vec<BoxNode>,
+    pub captions: Vec<Arc<BoxNode>>,
     pub rows: Vec<Row>,
 }
 
@@ -69,7 +71,7 @@ pub struct Row {
 }
 
 pub struct Cell {
-    pub b: BoxNode,
+    pub b: Arc<BoxNode>,
     pub colspan: usize,
     pub rowspan: usize,
 }
@@ -77,7 +79,15 @@ pub struct Cell {
 /// Result of walking an element's children.
 enum Piece {
     Inline(Item),
-    Block(BoxNode),
+    Block(Arc<BoxNode>),
+}
+
+/// The box of an element in the last layout, and what it was made for.
+pub struct KeptBox {
+    style: Arc<ComputedStyle>,
+    display: Display,
+    is_item: bool,
+    b: Arc<BoxNode>,
 }
 
 impl BoxNode {
@@ -118,6 +128,10 @@ pub struct Builder<'a> {
     pub doc: &'a Document,
     pub styles: &'a StyleTree,
     pub resources: &'a Resources<'a>,
+    /// Boxes of the last layout. Those of elements in `stale`, or with one of
+    /// those inside, are wrong now.
+    pub boxes: RefCell<HashMap<NodeId, KeptBox>>,
+    pub stale: Option<&'a HashSet<NodeId>>,
 }
 
 fn is_blank(t: &str) -> bool {
@@ -129,11 +143,11 @@ fn keeps_space(s: &ComputedStyle) -> bool {
 }
 
 impl Builder<'_> {
-    pub fn root(&self) -> BoxNode {
+    pub fn root(&self) -> Arc<BoxNode> {
         let html = self.doc.children(Document::ROOT).find(|c| self.doc.is_element(*c));
         match html.and_then(|h| Some((h, self.styles.get(h)?))) {
             Some((h, s)) if s.display != Display::None => self.element(h, s, s.display),
-            _ => BoxNode::new(Document::ROOT, ComputedStyle::initial(), BoxKind::Block(Vec::new())),
+            _ => Arc::new(BoxNode::new(Document::ROOT, ComputedStyle::initial(), BoxKind::Block(Vec::new()))),
         }
     }
 
@@ -142,7 +156,34 @@ impl Builder<'_> {
     }
 
     /// Box for an element whose outer display is already decided.
-    fn element(&self, id: NodeId, style: &Arc<ComputedStyle>, display: Display) -> BoxNode {
+    fn element(&self, id: NodeId, style: &Arc<ComputedStyle>, display: Display) -> Arc<BoxNode> {
+        self.element_or_item(id, style, display, false)
+    }
+
+    /// The items of a flexbox or grid are blocks also by their style.
+    fn element_or_item(&self, id: NodeId, style: &Arc<ComputedStyle>, display: Display, is_item: bool) -> Arc<BoxNode> {
+        let numbered = display == Display::ListItem && self.doc.tag(id) != Some("summary");
+        if let Some(k) = self.boxes.borrow().get(&id)
+            && self.stale.is_some_and(|s| !s.contains(&id))
+            && Arc::ptr_eq(&k.style, style)
+            && k.display == display
+            && k.is_item == is_item
+        {
+            // The number depends on the neighbours.
+            if !numbered || k.b.marker == self.marker(id, style) {
+                return k.b.clone();
+            }
+        }
+        let mut b = self.new_element(id, style, display);
+        if is_item {
+            b.style = blockify(&b.style);
+        }
+        let b = Arc::new(b);
+        self.boxes.borrow_mut().insert(id, KeptBox { style: style.clone(), display, is_item, b: b.clone() });
+        b
+    }
+
+    fn new_element(&self, id: NodeId, style: &Arc<ComputedStyle>, display: Display) -> BoxNode {
         if let Some(mut b) = self.special(id, style) {
             b.own = true;
             return b;
@@ -166,6 +207,25 @@ impl Builder<'_> {
             b.marker = self.marker(id, style);
         }
         b
+    }
+
+    fn is_special(&self, id: NodeId) -> bool {
+        matches!(
+            self.doc.tag(id),
+            Some(
+                "img"
+                    | "svg"
+                    | "canvas"
+                    | "video"
+                    | "audio"
+                    | "iframe"
+                    | "object"
+                    | "embed"
+                    | "input"
+                    | "textarea"
+                    | "select"
+            )
+        )
     }
 
     /// Replaced elements and form controls.
@@ -356,7 +416,7 @@ impl Builder<'_> {
         } else if style.display != Display::None {
             let has_text = !matches!(&item, Item::Text { text, .. } if text.is_empty());
             let kind = if has_text { BoxKind::Inline(vec![item]) } else { BoxKind::Block(Vec::new()) };
-            self.push_box(BoxNode::new(id, style, kind), open, out);
+            self.push_box(Arc::new(BoxNode::new(id, style, kind)), open, out);
         }
     }
 
@@ -383,7 +443,7 @@ impl Builder<'_> {
                 _ if self.doc.tag(c) == Some("wbr") => {
                     out.push(Piece::Inline(Item::Text { text: "\u{200B}".into(), node: c, style: s.clone() }));
                 }
-                Display::Inline if self.special(c, s).is_none() => {
+                Display::Inline if !self.is_special(c) => {
                     out.push(Piece::Inline(Item::Open { node: c, style: s.clone() }));
                     open.push((c, s.clone()));
                     self.content(c, s, open, out);
@@ -396,7 +456,7 @@ impl Builder<'_> {
         self.pseudo(id, Pseudo::After, open, out);
     }
 
-    fn push_box(&self, b: BoxNode, open: &[(NodeId, Arc<ComputedStyle>)], out: &mut Vec<Piece>) {
+    fn push_box(&self, b: Arc<BoxNode>, open: &[(NodeId, Arc<ComputedStyle>)], out: &mut Vec<Piece>) {
         if b.style.is_out_of_flow() {
             out.push(Piece::Inline(Item::OutOfFlow(b)));
         } else if b.style.float != Float::None {
@@ -415,11 +475,11 @@ impl Builder<'_> {
         }
     }
 
-    fn anonymous(&self, node: NodeId, parent: &ComputedStyle, items: Vec<Item>) -> BoxNode {
+    fn anonymous(&self, node: NodeId, parent: &ComputedStyle, items: Vec<Item>) -> Arc<BoxNode> {
         let mut s = parent.child();
         s.display = Display::Block;
         let has_floats = items.iter().any(|i| matches!(i, Item::Float(_)));
-        BoxNode { anonymous: true, has_floats, ..BoxNode::new(node, &Arc::new(s), BoxKind::Inline(items)) }
+        Arc::new(BoxNode { anonymous: true, has_floats, ..BoxNode::new(node, &Arc::new(s), BoxKind::Inline(items)) })
     }
 
     fn wrap(&self, id: NodeId, style: &Arc<ComputedStyle>, pieces: Vec<Piece>) -> BoxKind {
@@ -433,7 +493,7 @@ impl Builder<'_> {
         }
         let mut blocks = Vec::new();
         let mut run: Vec<Item> = Vec::new();
-        let flush = |run: &mut Vec<Item>, blocks: &mut Vec<BoxNode>| {
+        let flush = |run: &mut Vec<Item>, blocks: &mut Vec<Arc<BoxNode>>| {
             let items = std::mem::take(run);
             if items.iter().any(has_content) {
                 blocks.push(self.anonymous(id, style, items));
@@ -458,19 +518,19 @@ impl Builder<'_> {
         BoxKind::Block(blocks)
     }
 
-    fn flex_items(&self, id: NodeId, style: &Arc<ComputedStyle>) -> Vec<BoxNode> {
+    fn flex_items(&self, id: NodeId, style: &Arc<ComputedStyle>) -> Vec<Arc<BoxNode>> {
         let mut items = Vec::new();
         self.collect_flex_items(id, style, &mut items);
         items.sort_by_key(|b| b.style.order);
         items
     }
 
-    fn collect_flex_items(&self, id: NodeId, style: &Arc<ComputedStyle>, items: &mut Vec<BoxNode>) {
-        let pseudo = |p: Pseudo, items: &mut Vec<BoxNode>| {
+    fn collect_flex_items(&self, id: NodeId, style: &Arc<ComputedStyle>, items: &mut Vec<Arc<BoxNode>>) {
+        let pseudo = |p: Pseudo, items: &mut Vec<Arc<BoxNode>>| {
             if let Some(s) = self.styles.pseudo(id, p).filter(|s| s.display != Display::None) {
                 let text = self.styles.generated(id, p).to_string();
                 let item = Item::Text { text, node: id, style: Arc::new(s.child()) };
-                items.push(BoxNode::new(id, &blockify(s), BoxKind::Inline(vec![item])));
+                items.push(Arc::new(BoxNode::new(id, &blockify(s), BoxKind::Inline(vec![item]))));
             }
         };
         pseudo(Pseudo::Before, items);
@@ -487,11 +547,7 @@ impl Builder<'_> {
                 Display::None | Display::TableColumn => {}
                 Display::Contents => self.collect_flex_items(c, s, items),
                 _ if self.doc.tag(c) == Some("br") => {}
-                d => {
-                    let mut b = self.element(c, s, d.blockified());
-                    b.style = blockify(&b.style);
-                    items.push(b);
-                }
+                d => items.push(self.element_or_item(c, s, d.blockified(), true)),
             }
         }
         pseudo(Pseudo::After, items);

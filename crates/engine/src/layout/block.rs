@@ -3,6 +3,7 @@
 use super::boxes::{BoxKind, BoxNode};
 use super::{Child, Ctx, Edges, Inner, Margin, Pending, Space, relative_offset};
 use crate::css::property::{Float, TextAlign};
+use std::sync::Arc;
 
 impl<'a> Ctx<'a> {
     /// `collapse_top`/`collapse_bottom`: the outer margins of the first and
@@ -10,7 +11,7 @@ impl<'a> Ctx<'a> {
     pub(super) fn block_children(
         &self,
         parent: &'a BoxNode,
-        children: &'a [BoxNode],
+        children: &'a [Arc<BoxNode>],
         width: f32,
         height: Option<f32>,
         (collapse_top, collapse_bottom): (bool, bool),

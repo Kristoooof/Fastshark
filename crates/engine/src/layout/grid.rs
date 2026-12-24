@@ -293,7 +293,7 @@ impl<'a> Ctx<'a> {
     fn place(
         &self,
         b: &'a BoxNode,
-        items: &'a [BoxNode],
+        items: &'a [Arc<BoxNode>],
         width: Option<f32>,
         height: Option<f32>,
     ) -> (Axis, Axis, Vec<Placed<'a>>) {
@@ -426,7 +426,7 @@ impl<'a> Ctx<'a> {
             .collect()
     }
 
-    pub(super) fn grid_intrinsic(&self, b: &'a BoxNode, items: &'a [BoxNode]) -> (f32, f32) {
+    pub(super) fn grid_intrinsic(&self, b: &'a BoxNode, items: &'a [Arc<BoxNode>]) -> (f32, f32) {
         let (columns, _, placed) = self.place(b, items, None, None);
         let gap = b.style.column_gap.resolve(0.0);
         let wants = self.column_wants(&placed);
@@ -438,7 +438,7 @@ impl<'a> Ctx<'a> {
     pub(super) fn grid(
         &self,
         b: &'a BoxNode,
-        items: &'a [BoxNode],
+        items: &'a [Arc<BoxNode>],
         width: f32,
         height: Option<f32>,
         min_height: f32,

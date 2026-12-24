@@ -4,6 +4,7 @@ use super::boxes::{BoxKind, BoxNode};
 use super::{Child, Ctx, Edges, Inner, Out, Pending, Space, relative_offset};
 use crate::css::property::{Align, FlexDirection, FlexWrap, Size};
 use crate::css::values::Lp;
+use std::sync::Arc;
 
 struct Item<'a> {
     b: &'a BoxNode,
@@ -36,7 +37,7 @@ pub(super) fn distribute(align: Align, free: f32, count: usize) -> (f32, f32) {
 }
 
 impl<'a> Ctx<'a> {
-    pub(super) fn flex_intrinsic(&self, b: &'a BoxNode, items: &'a [BoxNode]) -> (f32, f32) {
+    pub(super) fn flex_intrinsic(&self, b: &'a BoxNode, items: &'a [Arc<BoxNode>]) -> (f32, f32) {
         let s = &b.style;
         let sizes: Vec<_> = items.iter().filter(|i| !i.style.is_out_of_flow()).map(|i| self.intrinsic(i)).collect();
         let widest = |f: fn(&(f32, f32)) -> f32| sizes.iter().map(f).fold(0.0, f32::max);
@@ -56,7 +57,7 @@ impl<'a> Ctx<'a> {
     pub(super) fn flex(
         &self,
         b: &'a BoxNode,
-        boxes: &'a [BoxNode],
+        boxes: &'a [Arc<BoxNode>],
         width: f32,
         height: Option<f32>,
         min_height: f32,

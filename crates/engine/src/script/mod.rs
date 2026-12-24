@@ -334,6 +334,9 @@ pub(crate) struct World {
     dirty: Dirty,
     /// Elements with other content or attributes since the last layout.
     touched: HashSet<NodeId>,
+    /// How often somebody wanted to know the size of something since the last
+    /// layout.
+    asked: u32,
     /// Nodes with other children than before.
     rearranged: crate::fast::HashSet<NodeId>,
     kept: Kept,
@@ -488,6 +491,7 @@ fn run(
         last: None,
         dirty: Dirty::default(),
         touched: HashSet::new(),
+        asked: 0,
         rearranged: Default::default(),
         kept: Kept::default(),
         traits: Traits::default(),
@@ -914,6 +918,7 @@ impl World {
             l.version = v.version();
         }
         self.quiet = None;
+        self.asked = 0;
         if self.verify {
             self.compare(&v);
         }
@@ -943,6 +948,13 @@ impl World {
         assert_eq!(a.len(), b.len(), "number of boxes");
         for (n, area) in &b {
             assert_eq!(a.get(n), Some(area), "{n:?} {:?}", self.doc().tag(*n));
+            if n.0 % 7 == 0 {
+                let mut way: Vec<NodeId> = self.doc().upwards(*n).collect();
+                way.extend(std::iter::successors(styles.flat.parent(self.doc(), *n), |n| {
+                    styles.flat.parent(self.doc(), *n)
+                }));
+                assert_eq!(v.layout.box_of(&way, 0.0, &self.scrolls).as_ref(), Some(area), "{n:?} alone");
+            }
         }
     }
 
@@ -983,6 +995,21 @@ impl World {
         }
         let v = self.view();
         let (scroll, scrolls) = (self.scroll, &self.scrolls);
+        // Measuring everything only pays off for those who want to know much.
+        self.asked += 1;
+        if self.boxes.is_none()
+            && self.asked < 6
+            && let Some(styles) = &self.styles
+        {
+            let doc = &self.dom.doc;
+            let mut way: Vec<NodeId> = doc.upwards(id).collect();
+            if doc.has_shadows() {
+                way.extend(std::iter::successors(styles.flat.parent(doc, id), |n| styles.flat.parent(doc, *n)));
+            }
+            if let Some(a) = v.layout.box_of(&way, scroll, scrolls) {
+                return Some(a);
+            }
+        }
         let boxes = self.boxes.get_or_insert_with(|| v.layout.boxes(scroll, scrolls));
         if let Some(a) = boxes.get(&id) {
             return Some(a.clone());
