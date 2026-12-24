@@ -10,6 +10,16 @@ use std::rc::Rc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Obj(pub u32);
 
+impl Obj {
+    /// First word of a missing object, for machine code.
+    pub(crate) fn none_word() -> Option<u64> {
+        let pair: (Option<Obj>, Option<Obj>) = (None, None);
+        let w = crate::jit::words::<(Option<Obj>, Option<Obj>), 2>(&pair);
+        // The number itself may be anything.
+        Some((w[0] & 0xFFFF_FFFF) | (w[1] & 0xFFFF_FFFF))
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub enum Value {
     #[default]
@@ -31,6 +41,7 @@ pub enum Value {
 }
 
 /// A variable shared by several functions.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CellId(pub u32);
 

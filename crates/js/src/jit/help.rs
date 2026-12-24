@@ -23,6 +23,8 @@ pub enum Helper {
     Step,
     Call,
     New,
+    /// The rest of a call that machine code began itself.
+    Finish,
 }
 
 impl Helper {
@@ -33,7 +35,7 @@ impl Helper {
             Helper::Same => (&[I64, I64, I64, I64], Some(I64)),
             Helper::Wrap => (&[F64], Some(I64)),
             Helper::Rem | Helper::Pow => (&[F64, F64], Some(F64)),
-            Helper::Step | Helper::Call | Helper::New => (&[I64, I64, I64], Some(I64)),
+            Helper::Step | Helper::Call | Helper::New | Helper::Finish => (&[I64, I64, I64], Some(I64)),
         }
     }
 
@@ -49,6 +51,7 @@ impl Helper {
             Helper::Step => step as *const () as usize,
             Helper::Call => call as *const () as usize,
             Helper::New => new as *const () as usize,
+            Helper::Finish => finish as *const () as usize,
         }
     }
 }
@@ -118,6 +121,10 @@ extern "C" fn call(vm: *mut Vm, pc: usize, argc: usize) -> i64 {
 
 extern "C" fn new(vm: *mut Vm, pc: usize, argc: usize) -> i64 {
     guarded(vm, |vm| vm.machine_call(pc, argc, true))
+}
+
+extern "C" fn finish(vm: *mut Vm, _: usize, code: i64) -> i64 {
+    guarded(vm, |vm| vm.finish_call(code))
 }
 
 /// How many values an instruction takes from the stack, and how many it leaves

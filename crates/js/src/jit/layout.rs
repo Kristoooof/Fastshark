@@ -3,9 +3,9 @@
 //! there is no machine code, only the interpreter.
 
 use crate::heap::{Heap, Object};
-use crate::object::Kind;
+use crate::object::{Closure, Kind};
 use crate::value::{CellId, Obj, Str, Value};
-use crate::vm::Vm;
+use crate::vm::{Frame, Vm};
 use std::mem::MaybeUninit;
 use std::sync::OnceLock;
 
@@ -19,7 +19,6 @@ pub struct Layout {
     pub big: u32,
     pub obj: u32,
     pub empty: u32,
-    pub cell: u32,
     /// Inside of a `Vec`.
     pub vec_ptr: i32,
     pub vec_len: i32,
@@ -41,10 +40,28 @@ pub struct Layout {
     pub stack: i32,
     pub pc: i32,
     pub budget: i32,
+    pub result: i32,
+    pub floor: i32,
+    pub base: i32,
+    pub frames: i32,
+    pub frame_limit: i32,
+    pub stack_limit: i32,
+    // A function: its code, and the variables it took along.
+    pub function: u8,
+    pub boxed: i32,
+    pub code: i32,
+    pub captures: i32,
+    /// From a counted list to its first element.
+    pub counted: i32,
+    pub frame_size: i64,
+    pub frame_code: i32,
+    pub frame_pc: i32,
+    pub frame_base: i32,
+    pub frame_function: i32,
 }
 
 /// The bytes of a value, the rest filled with a pattern.
-fn words<T, const N: usize>(v: &T) -> [u64; N] {
+pub fn words<T, const N: usize>(v: &T) -> [u64; N] {
     let mut out = [0; N];
     assert_eq!(size_of::<T>(), N * 8);
     // SAFETY: as many bytes as both have. Padding may hold anything, but
@@ -103,6 +120,16 @@ fn find() -> Option<Layout> {
     let w = words::<Kind, 4>(&array);
     let start = place(&w, at)? - vec_ptr;
     let first = |k: &Kind| words::<Kind, 4>(k)[0] as u8;
+    let (function, boxed) = Closure::in_kind()?;
+    // A counted list is known by two words: its place and its length.
+    let counted_list: std::rc::Rc<[CellId]> = std::rc::Rc::new([CellId(7), CellId(8), CellId(9)]);
+    let w = words::<std::rc::Rc<[CellId]>, 2>(&counted_list);
+    let which = w.iter().position(|w| *w != 3)?;
+    let counted = (counted_list.as_ptr() as u64).checked_sub(w[which])? as i32;
+    let captures = (std::mem::offset_of!(Closure, captures) + which * 8) as i32;
+    if size_of::<Frame>() != 64 || !Frame::is_plain_when_zero() || !(0..=64).contains(&counted) {
+        return None;
+    }
     let heap = |o: usize| (std::mem::offset_of!(Vm, heap) + o) as i32;
     let (cell_size, cell_value) = Heap::cell_layout()?;
     if size_of::<Option<Object>>() != size_of::<Object>() {
@@ -117,7 +144,6 @@ fn find() -> Option<Layout> {
         big: tags[5],
         obj: tags[6],
         empty: tags[7],
-        cell: tags[8],
         vec_ptr,
         vec_len,
         array: first(&array),
@@ -135,6 +161,22 @@ fn find() -> Option<Layout> {
         stack: std::mem::offset_of!(Vm, stack) as i32,
         pc: Vm::PC as i32,
         budget: Vm::BUDGET as i32,
+        result: Vm::RESULT as i32,
+        floor: Vm::FLOOR as i32,
+        base: Vm::BASE as i32,
+        frames: std::mem::offset_of!(Vm, frames) as i32,
+        frame_limit: Vm::FRAME_LIMIT as i32,
+        stack_limit: Vm::STACK_LIMIT as i32,
+        function,
+        boxed,
+        code: std::mem::offset_of!(Closure, code) as i32,
+        captures,
+        counted,
+        frame_size: size_of::<Frame>() as i64,
+        frame_code: std::mem::offset_of!(Frame, code) as i32,
+        frame_pc: std::mem::offset_of!(Frame, pc) as i32,
+        frame_base: std::mem::offset_of!(Frame, base) as i32,
+        frame_function: std::mem::offset_of!(Frame, function) as i32,
     })
 }
 

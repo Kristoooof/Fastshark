@@ -11,9 +11,12 @@ mod help;
 mod layout;
 mod memory;
 
+pub(crate) use layout::words;
+
 use crate::code::Op;
-use crate::object::Linked;
-use crate::value::Value;
+use crate::heap::Heap;
+use crate::object::{Kind, Linked, Res};
+use crate::value::{Obj, Value};
 use crate::vm::Vm;
 use build::{Plan, Target};
 use cranelift_codegen::Context;
@@ -88,7 +91,15 @@ pub struct Heat {
     /// How often it was translated, and how often a guess was wrong since.
     tries: Cell<u8>,
     wrong: Cell<u32>,
+    /// Where the machine code starts, if it can be entered at the beginning.
+    pub entry: Cell<usize>,
+    /// Bytes it needs on the stack.
+    pub room: Cell<usize>,
+    /// Which function was called where: 0 for none yet, `MANY` for several.
+    calls: OnceCell<Box<[Cell<u32>]>>,
 }
+
+pub const MANY: u32 = u32::MAX;
 
 const MAX_TRIES: u8 = 8;
 const MAX_WRONG: u32 = 12;
@@ -105,6 +116,30 @@ impl Heat {
         }
     }
 
+    /// Remembers which function was called.
+    #[inline]
+    pub fn note_call(&self, pc: usize, f: Obj, heap: &Heap) {
+        if let Some(c) = self.calls.get()
+            && let Some(c) = c.get(pc)
+            && c.get() != f.0
+            && c.get() != MANY
+        {
+            let old = Obj(c.get());
+            let same = c.get() == 0 || heap.is_live(old) && same_code(heap, old, f);
+            c.set(if same { f.0 } else { MANY });
+        }
+    }
+
+    pub(super) fn callee(&self, pc: usize) -> Option<Obj> {
+        let c = self.calls.get()?.get(pc)?.get();
+        (c != 0 && c != MANY).then_some(Obj(c))
+    }
+
+    fn forget_machine(&self) {
+        *self.machine.borrow_mut() = None;
+        self.entry.set(0);
+    }
+
     /// Whether machine code, or more notes, might be worth it now.
     #[inline]
     pub fn beat(&self, hot: u32) -> bool {
@@ -113,8 +148,20 @@ impl Heat {
         n >= hot / 10
     }
 
+    pub fn is_ready(&self) -> bool {
+        self.machine.borrow().is_some()
+    }
+
     pub fn memory(&self) -> usize {
         self.seen.get().map_or(0, |s| s.len()) + self.machine.borrow().as_ref().map_or(0, |m| m.code.size())
+    }
+}
+
+/// Two functions made at the same place in the source.
+fn same_code(heap: &Heap, a: Obj, b: Obj) -> bool {
+    match (heap.kind(a), heap.kind(b)) {
+        (Kind::Function(a), Kind::Function(b)) => Rc::ptr_eq(&a.code, &b.code),
+        _ => false,
     }
 }
 
@@ -192,13 +239,15 @@ pub enum Left {
     /// It was not entered at all.
     Refused,
     GoOn,
+    /// The function has returned this.
+    Done(Value),
     Error(Value),
 }
 
 impl Vm {
     /// Runs machine code for the current function from `pc`, if there is any,
     /// or if it is time to make some.
-    pub(crate) fn run_machine(&mut self, linked: &Rc<Linked>, pc: usize) -> Left {
+    pub(crate) fn run_machine(&mut self, linked: &Linked, pc: usize) -> Left {
         let heat = &linked.heat;
         let machine = heat.machine.borrow().clone();
         let machine = match machine {
@@ -208,6 +257,7 @@ impl Vm {
                     return Left::Refused;
                 }
                 heat.seen.get_or_init(|| vec![Cell::new(0); linked.code.ops.len()].into());
+                heat.calls.get_or_init(|| vec![Cell::new(0); linked.code.ops.len()].into());
                 if heat.count.get() < self.limits.hot {
                     return Left::Refused;
                 }
@@ -221,11 +271,15 @@ impl Vm {
                 };
                 let m = Rc::new(m);
                 *heat.machine.borrow_mut() = Some(m.clone());
+                if m.entries.first() == Some(&0) && linked.simple {
+                    heat.room.set(m.room * 16);
+                    heat.entry.set(m.code.start() as usize);
+                }
                 m
             }
         };
         let Some(entry) = machine.entries.iter().position(|e| *e == pc) else { return Left::Refused };
-        self.stack.reserve(machine.room);
+        self.make_room(machine.room);
         self.budget = 4096;
         let captures = self.captures_ptr();
         // SAFETY: made by `translate`, which keeps to the layout of this very
@@ -234,7 +288,13 @@ impl Vm {
             let f: Entry = std::mem::transmute(machine.code.start());
             f(std::ptr::from_mut(self), self.base() * 16, entry, captures)
         };
+        self.how_left(linked, code)
+    }
+
+    fn how_left(&mut self, linked: &Linked, code: i64) -> Left {
+        let heat = &linked.heat;
         match code {
+            build::DONE => Left::Done(std::mem::take(&mut self.result)),
             build::ERROR => Left::Error(self.machine_error.take().unwrap_or_default()),
             build::REFUSED => {
                 self.guessed_wrong(linked);
@@ -256,11 +316,29 @@ impl Vm {
         }
     }
 
+    /// Goes on with a function that machine code has called directly, and
+    /// that did not come to its end there.
+    pub(crate) fn finish_call(&mut self, code: i64) -> Res<bool> {
+        let Some(linked) = self.frames.last().map(|f| f.code) else { return Ok(false) };
+        let stop = self.frames.len() - 1;
+        let left = self.how_left(&linked, code);
+        let v = match left {
+            Left::Done(v) => v,
+            Left::Error(e) => {
+                self.unwind(e, stop)?;
+                self.run(stop)?
+            }
+            _ => self.run(stop)?,
+        };
+        self.stack.push(v);
+        Ok(true)
+    }
+
     fn guessed_wrong(&mut self, linked: &Linked) {
         let heat = &linked.heat;
         heat.wrong.set(heat.wrong.get() + 1);
         if heat.wrong.get() > MAX_WRONG {
-            *heat.machine.borrow_mut() = None;
+            heat.forget_machine();
         }
     }
 }

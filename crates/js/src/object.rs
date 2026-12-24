@@ -48,6 +48,28 @@ pub struct Linked {
     pub module: Option<u32>,
     /// How often it ran, and what machine code there is.
     pub heat: crate::jit::Heat,
+    /// A call needs nothing but its arguments and a frame.
+    pub simple: bool,
+}
+
+/// The code of a function that is running. The function is on the stack or in
+/// its frame all the time, and keeps the code alive.
+#[derive(Clone, Copy)]
+pub struct CodeRef(std::ptr::NonNull<Linked>);
+
+impl CodeRef {
+    pub fn of(c: &Rc<Linked>) -> CodeRef {
+        CodeRef(std::ptr::NonNull::from(&**c))
+    }
+}
+
+impl std::ops::Deref for CodeRef {
+    type Target = Linked;
+    #[inline(always)]
+    fn deref(&self) -> &Linked {
+        // SAFETY: see above; nothing changes it but its own cells.
+        unsafe { self.0.as_ref() }
+    }
 }
 
 /// Code that this page may run. Most functions of a library never are, so the
@@ -64,6 +86,21 @@ pub struct Closure {
     pub home: Option<Obj>,
     /// Initializes the fields of new objects of this class.
     pub fields: Option<Obj>,
+}
+
+impl Closure {
+    /// First byte of a `Kind` with a function, and where it has its address.
+    pub(crate) fn in_kind() -> Option<(u8, i32)> {
+        let source = crate::code::Source::new("", "");
+        let empty = crate::parser::parse("", false).and_then(|p| crate::compiler::compile(&p, source)).ok()?;
+        let code = Rc::new(Unlinked { code: empty, module: None, linked: OnceCell::new() });
+        let c = Box::new(Closure { code, captures: Rc::default(), home: None, fields: None });
+        let address = std::ptr::from_ref(&*c) as u64;
+        let kind = Kind::Function(c);
+        let words = crate::jit::words::<Kind, 4>(&kind);
+        let at = words.iter().position(|w| *w == address)?;
+        Some((words[0] as u8, at as i32 * 8))
+    }
 }
 
 pub struct Bound {

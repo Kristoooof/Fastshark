@@ -9,8 +9,9 @@
 use super::help::{self, Helper};
 use super::layout::Layout;
 use super::seen;
+use crate::ast::FunctionKind;
 use crate::code::{Op, Special};
-use crate::object::{Linked, Site};
+use crate::object::{Kind, Linked, Site};
 use crate::realm::k;
 use crate::value::Value as Js;
 use crate::vm::Vm;
@@ -28,6 +29,8 @@ pub const WRONG: i64 = 1;
 /// The interpreter goes on because it has to do the next instruction.
 pub const GO_ON: i64 = 2;
 pub const ERROR: i64 = 3;
+/// The function has returned; the value is in `Vm::result`.
+pub const DONE: i64 = 4;
 
 /// What is known about a value from one part of the code to the next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1068,6 +1071,12 @@ impl<'a, 'b> Builder<'a, 'b> {
         let pc = self.b.ins().iconst(I64, self.pc as i64);
         let n = self.b.ins().iconst(I64, n as i64);
         let r = self.call(h, &[vm, pc, n]);
+        self.fail_if(r);
+        self.reload_frame();
+    }
+
+    /// Leaves with what a helper has said, unless that is nothing.
+    fn fail_if(&mut self, r: Value) {
         let error = match self.error {
             Some(b) => b,
             None => {
@@ -1081,7 +1090,6 @@ impl<'a, 'b> Builder<'a, 'b> {
         let next = self.b.create_block();
         self.b.ins().brif(r, error, &[r.into()], next, &[]);
         self.b.switch_to_block(next);
-        self.reload_frame();
     }
 
     /// Lets the interpreter do this one, which leaves `n` values in place of
@@ -1965,11 +1973,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 self.settle(self.stack.len() - 1);
             }
 
-            Op::Call(n) => {
-                self.heavy(Helper::Call, n as usize);
-                self.after_step(n as usize + 2, 1);
-                self.expect();
-            }
+            Op::Call(n) => self.call_function(n as usize),
             Op::New(n) => {
                 self.heavy(Helper::New, n as usize);
                 self.after_step(n as usize + 1, 1);
@@ -1991,10 +1995,21 @@ impl<'a, 'b> Builder<'a, 'b> {
                 })?;
             }
 
+            // These still look for `this` in a variable at the end.
+            Op::Return | Op::ReturnUndefined if self.linked.code.kind == FunctionKind::DerivedConstructor => {
+                self.leave(pc, GO_ON);
+                return Ok(false);
+            }
+            Op::Return | Op::ReturnUndefined => {
+                if op == Op::ReturnUndefined {
+                    self.push(V::Undefined);
+                }
+                self.finish();
+                return Ok(false);
+            }
+
             // These need more than one step of the interpreter.
-            Op::Return
-            | Op::ReturnUndefined
-            | Op::Throw
+            Op::Throw
             | Op::ThrowConst(_)
             | Op::CallSpread
             | Op::NewSpread
@@ -2025,6 +2040,251 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
         }
         Ok(true)
+    }
+
+    fn call_function(&mut self, argc: usize) {
+        let callee = self.linked.heat.callee(self.pc).filter(|f| self.vm.heap.is_live(*f));
+        if let Some(f) = callee
+            && let Kind::Function(c) = self.vm.heap.kind(f)
+            && let Some(l) = c.code.linked.get()
+            && l.simple
+        {
+            let code = super::words::<_, 1>(&c.code)[0];
+            return self.direct_call(argc, code, l);
+        }
+        self.heavy(Helper::Call, argc);
+        self.after_step(argc + 2, 1);
+        self.expect();
+    }
+
+    /// Calls the machine code of a function that is known.
+    fn direct_call(&mut self, argc: usize, code: u64, callee: &Linked) {
+        let l = self.l;
+        let at = self.stack.len() - argc - 2;
+        let (f, this) = (self.stack[at], self.stack[at + 1]);
+        let (params, locals) = (callee.code.params as usize, callee.code.locals as usize);
+        self.settle_all();
+        let state = (self.locals.clone(), self.stack.clone());
+        let (slow, after, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let home = self.home(at);
+
+        // Is it still the same function?
+        let Some(f) = self.as_object(f, home, slow) else {
+            self.b.ins().jump(slow, &[]);
+            self.b.switch_to_block(slow);
+            self.heavy(Helper::Call, argc);
+            self.after_step(argc + 2, 1);
+            self.expect();
+            return;
+        };
+        let object = self.object(f);
+        let kind = self.b.ins().uload8(I32, mem(), object, l.kind);
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, kind, i64::from(l.function));
+        self.or_else(ok, slow);
+        let closure = self.b.ins().load(I64, mem(), object, l.kind + l.boxed);
+        let have = self.b.ins().load(I64, mem(), closure, l.code);
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, have, code as i64);
+        self.or_else(ok, slow);
+        let entry = std::ptr::from_ref(&callee.heat.entry) as i64;
+        let entry = self.b.ins().iconst(I64, entry);
+        let entry = self.b.ins().load(I64, mem(), entry, 0);
+        self.or_else(entry, slow);
+        if !callee.code.strict && !callee.code.is_arrow() {
+            match this {
+                V::Obj(_) => {}
+                V::Undefined | V::Null => {
+                    let g = self.b.ins().iconst(I32, i64::from(self.vm.global.0 as i32));
+                    let w = self.with_tag(l.obj, g);
+                    self.store_words(home + 1, (w, None));
+                }
+                _ => {
+                    let (w, _) = self.load_words(home + 1);
+                    let tag = self.tag_of(w);
+                    let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(l.obj));
+                    self.or_else(ok, slow);
+                }
+            }
+        }
+
+        // Is there room, and time?
+        let vm = self.b.use_var(self.vm_ptr);
+        let budget = self.b.ins().load(I32, mem(), vm, l.budget);
+        let budget = self.b.ins().iadd_imm(budget, -1);
+        self.b.ins().store(mem(), budget, vm, l.budget);
+        let ok = self.b.ins().icmp_imm(IntCC::SignedGreaterThan, budget, 0);
+        self.or_else(ok, slow);
+        let sp = self.b.ins().get_stack_pointer(I64);
+        let floor = self.b.ins().load(I64, mem(), vm, l.floor);
+        let ok = self.b.ins().icmp(IntCC::UnsignedGreaterThan, sp, floor);
+        self.or_else(ok, slow);
+        let n = self.b.ins().load(I64, mem(), vm, l.frames + l.vec_len);
+        let limit = self.b.ins().load(I64, mem(), vm, l.frame_limit);
+        let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, n, limit);
+        self.or_else(ok, slow);
+        let old = self.b.use_var(self.offset);
+        let offset = self.b.ins().iadd_imm(old, (home as i64 + 2) * 16);
+        let room = std::ptr::from_ref(&callee.heat.room) as i64;
+        let room = self.b.ins().iconst(I64, room);
+        let room = self.b.ins().load(I64, mem(), room, 0);
+        let end = self.b.ins().iadd(offset, room);
+        let limit = self.b.ins().load(I64, mem(), vm, l.stack_limit);
+        let ok = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end, limit);
+        self.or_else(ok, slow);
+
+        // The frame of the function.
+        for i in params..argc {
+            if self.stack[at + 2 + i] == V::Mem {
+                self.release(home + 2 + i);
+            }
+        }
+        let undefined = self.b.ins().iconst(I64, i64::from(l.undefined));
+        for i in argc.min(params)..locals {
+            self.store_words(home + 2 + i, (undefined, None));
+        }
+        let frames = self.b.ins().load(I64, mem(), vm, l.frames + l.vec_ptr);
+        let bytes = self.b.ins().imul_imm(n, l.frame_size);
+        let frame = self.b.ins().iadd(frames, bytes);
+        let zero = self.b.ins().iconst(I64, 0);
+        for i in 0..8 {
+            self.b.ins().store(mem(), zero, frame, i * 8);
+        }
+        let pc = self.b.ins().iconst(I64, self.pc as i64 + 1);
+        self.b.ins().store(mem(), pc, frame, l.frame_pc - l.frame_size as i32);
+        let linked = self.b.ins().iconst(I64, std::ptr::from_ref(callee) as i64);
+        self.b.ins().store(mem(), linked, frame, l.frame_code);
+        let base = self.b.ins().ushr_imm(offset, 4);
+        self.b.ins().store(mem(), base, frame, l.frame_base);
+        self.b.ins().store(mem(), f, frame, l.frame_function);
+        let more = self.b.ins().iadd_imm(n, 1);
+        self.b.ins().store(mem(), more, vm, l.frames + l.vec_len);
+        self.b.ins().store(mem(), base, vm, l.base);
+        self.b.ins().store(mem(), zero, vm, l.pc);
+        let height = self.b.ins().iadd_imm(base, locals as i64);
+        self.b.ins().store(mem(), height, vm, l.stack + l.vec_len);
+        let captures = self.b.ins().load(I64, mem(), closure, l.captures);
+        let captures = self.b.ins().iadd_imm(captures, i64::from(l.counted));
+
+        let sig = self.entry_signature();
+        let call = self.b.ins().call_indirect(sig, entry, &[vm, offset, zero, captures]);
+        let r = self.b.inst_results(call)[0];
+        self.reload_frame();
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, r, DONE);
+        let (good, rest) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(rest);
+        self.b.ins().brif(ok, good, &[], rest, &[]);
+
+        // It stopped in the middle: the interpreter finishes it.
+        self.b.switch_to_block(rest);
+        let none = self.b.ins().iconst(I64, 0);
+        let r = self.call(Helper::Finish, &[vm, none, r]);
+        self.fail_if(r);
+        self.reload_frame();
+        self.b.ins().jump(after, &[]);
+
+        self.b.switch_to_block(good);
+        self.b.ins().store(mem(), n, vm, l.frames + l.vec_len);
+        let base = self.b.ins().ushr_imm(old, 4);
+        self.b.ins().store(mem(), base, vm, l.base);
+        if this.ty() == Ty::Any {
+            self.release(home + 1);
+        }
+        let a = self.b.ins().load(I64, mem(), vm, l.result);
+        let b = self.b.ins().load(I64, mem(), vm, l.result + 8);
+        self.stack.truncate(at);
+        let want = seen::one(self.note());
+        let v = match want {
+            Some(t) => {
+                let tag = self.tag_of(a);
+                let want = i64::from(self.tag(t));
+                let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, want);
+                let (yes, no) = (self.b.create_block(), self.b.create_block());
+                self.b.set_cold_block(no);
+                self.b.ins().brif(ok, yes, &[], no, &[]);
+                self.b.switch_to_block(no);
+                self.store_words(home, (a, Some(b)));
+                self.b.ins().jump(after, &[]);
+                self.b.switch_to_block(yes);
+                self.unpack(t, a, b)
+            }
+            None => {
+                self.store_words(home, (a, Some(b)));
+                V::Mem
+            }
+        };
+        let out = match v {
+            V::Num(v) => Some((self.b.append_block_param(done, F64), v)),
+            V::Bool(v) | V::Obj(v) => Some((self.b.append_block_param(done, I32), v)),
+            _ => None,
+        };
+        let args: Vec<_> = out.iter().map(|o| o.1.into()).collect();
+        self.b.ins().jump(done, &args);
+        let result = (self.locals.clone(), self.stack.clone());
+
+        self.b.switch_to_block(slow);
+        (self.locals, self.stack) = state;
+        self.heavy(Helper::Call, argc);
+        self.after_step(argc + 2, 1);
+        self.b.ins().jump(after, &[]);
+
+        // The result is in memory.
+        self.b.switch_to_block(after);
+        self.expect();
+        let i = self.stack.len() - 1;
+        let args: Vec<_> = match self.stack[i] {
+            V::Num(v) | V::Bool(v) | V::Obj(v) => vec![v.into()],
+            _ => Vec::new(),
+        };
+        self.b.ins().jump(done, &args);
+        self.b.switch_to_block(done);
+        (self.locals, self.stack) = result;
+        self.stack.push(match (v, out) {
+            (V::Num(_), Some((p, _))) => V::Num(p),
+            (V::Bool(_), Some((p, _))) => V::Bool(p),
+            (V::Obj(_), Some((p, _))) => V::Obj(p),
+            (v, _) => v,
+        });
+    }
+
+    fn entry_signature(&mut self) -> SigRef {
+        if let Some((_, s)) = self.sigs.iter().find(|s| s.0 == usize::MAX) {
+            return *s;
+        }
+        let mut sig = Signature::new(self.call_conv);
+        sig.params.extend([I64; 4].map(AbiParam::new));
+        sig.returns.push(AbiParam::new(I64));
+        let r = self.b.import_signature(sig);
+        self.sigs.push((usize::MAX, r));
+        r
+    }
+
+    /// Hands the top over to whoever called the function.
+    fn finish(&mut self) {
+        let top = self.stack.len() - 1;
+        let (v, home) = (self.stack[top], self.home(top));
+        let (a, b) = self.words(v, home);
+        if let (true, Some(b)) = (v.ty() == Ty::Any && v != V::Mem, b) {
+            self.retain((a, b));
+        }
+        let vm = self.b.use_var(self.vm_ptr);
+        self.b.ins().store(mem(), a, vm, self.l.result);
+        if let Some(b) = b {
+            self.b.ins().store(mem(), b, vm, self.l.result + 8);
+        }
+        self.stack.pop();
+        // Nothing of the frame is left.
+        while !self.stack.is_empty() {
+            self.drop_top();
+        }
+        for i in 0..self.locals.len() {
+            if self.locals[i].v == V::Mem {
+                self.release(i);
+            }
+        }
+        self.locals.clear();
+        self.store_height();
+        let code = self.b.ins().iconst(I64, DONE);
+        self.b.ins().return_(&[code]);
     }
 
     /// The interpreter always leaves this type here.

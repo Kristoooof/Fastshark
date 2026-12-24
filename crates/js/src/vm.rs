@@ -27,14 +27,15 @@ pub struct Call {
     pub new_target: Option<Obj>,
 }
 
+#[repr(C)]
 pub struct Frame {
-    pub code: Rc<Linked>,
-    pub function: Obj,
+    pub code: CodeRef,
     pub pc: usize,
     pub base: usize,
-    pub new_target: Option<Obj>,
     /// All arguments, if the function wants to see them.
     pub args: Option<Box<[Value]>>,
+    pub function: Obj,
+    pub new_target: Option<Obj>,
     /// The generator or `async` function this frame belongs to.
     pub generator: Option<Obj>,
 }
@@ -47,6 +48,14 @@ pub struct SavedFrame {
 }
 
 impl Frame {
+    /// Machine code only fills in what is not zero.
+    pub(crate) fn is_plain_when_zero() -> bool {
+        let args: Option<Box<[Value]>> = None;
+        let zero = crate::jit::words::<Option<Box<[Value]>>, 2>(&args)[0] == 0;
+        let (Some(a), Some(b)) = (crate::value::Obj::none_word(), Some(0)) else { return false };
+        zero && a == b
+    }
+
     fn trace(&self, m: &mut Marker) {
         m.object(self.function);
         self.new_target.iter().chain(&self.generator).for_each(|o| m.object(*o));
@@ -127,7 +136,7 @@ impl Default for Limits {
     fn default() -> Limits {
         Limits {
             frames: 10_000,
-            stack: 1 << 20,
+            stack: 1 << 18,
             native: 600,
             time: Duration::from_secs(10),
             memory: 2 << 30,
@@ -148,8 +157,14 @@ pub struct Vm {
     pub(crate) budget: i32,
     /// Why machine code stopped.
     pub(crate) machine_error: Option<Value>,
+    /// What a function returned to machine code, or from it.
+    pub(crate) result: Value,
     /// The stack of the thread must not get below this address.
     floor: usize,
+    /// Calls that find room without growing anything, and the bytes of the
+    /// stack that may be used.
+    frame_limit: usize,
+    stack_limit: usize,
     /// Objects that only a built-in function knows about.
     temps: Vec<Value>,
     /// Built-in functions running right now, since the last script.
@@ -219,7 +234,10 @@ impl Vm {
             base: 0,
             budget: 0,
             machine_error: None,
+            result: Value::Undefined,
             floor: 0,
+            frame_limit: 0,
+            stack_limit: 0,
             temps: Vec::new(),
             native_depth: 0,
             nested: 0,
@@ -258,6 +276,11 @@ impl Vm {
 
     pub(crate) const PC: usize = std::mem::offset_of!(Vm, pc);
     pub(crate) const BUDGET: usize = std::mem::offset_of!(Vm, budget);
+    pub(crate) const FLOOR: usize = std::mem::offset_of!(Vm, floor);
+    pub(crate) const BASE: usize = std::mem::offset_of!(Vm, base);
+    pub(crate) const FRAME_LIMIT: usize = std::mem::offset_of!(Vm, frame_limit);
+    pub(crate) const STACK_LIMIT: usize = std::mem::offset_of!(Vm, stack_limit);
+    pub(crate) const RESULT: usize = std::mem::offset_of!(Vm, result);
 
     pub(crate) fn pc(&self) -> usize {
         self.pc
@@ -265,6 +288,19 @@ impl Vm {
 
     pub(crate) fn base(&self) -> usize {
         self.base
+    }
+
+    /// Machine code may put so many values on the stack.
+    pub(crate) fn make_room(&mut self, n: usize) {
+        if self.stack.capacity() - self.stack.len() < n {
+            // Much at once, so that direct calls find room as well.
+            self.stack.reserve(n.max(self.stack.len()).max(4096));
+        }
+        if self.frames.capacity() - self.frames.len() < 2 {
+            self.frames.reserve(self.frames.len().max(64));
+        }
+        self.stack_limit = self.stack.capacity().min(self.limits.stack) * size_of::<Value>();
+        self.frame_limit = self.frames.capacity().min(self.limits.frames);
     }
 
     /// Where the running function finds the variables of outer ones.
@@ -296,10 +332,31 @@ impl Vm {
         }
         self.pc = pc + 1;
         let at = self.stack.len() - argc - 2 + usize::from(is_new);
+        if !is_new
+            && let Value::Obj(f) = self.stack[at]
+            && let Kind::Function(c) = self.heap.kind(f)
+            && let Some(l) = c.code.linked.get()
+            && l.simple
+            && l.heat.is_ready()
+        {
+            let linked = CodeRef::of(l);
+            if let Some(l) = self.frames.last().map(|f| f.code) {
+                l.heat.note_call(pc, f, &self.heap);
+            }
+            let v = self.quick_call(f, linked, at, argc)?;
+            if let Some(f) = self.frames.last() {
+                f.code.heat.note(pc, seen::of(&v));
+            }
+            self.push(v);
+            return Ok(true);
+        }
         let f = self.stack[at].clone();
+        if let (false, Value::Obj(o), Some(l)) = (is_new, &f, self.frames.last().map(|f| f.code)) {
+            l.heat.note_call(pc, *o, &self.heap);
+        }
         let ok = if is_new { self.is_constructor(&f) } else { self.is_callable(&f) };
         if !ok {
-            let linked = self.frames.last().map(|f| f.code.clone());
+            let linked = self.frames.last().map(|f| f.code);
             let Some(linked) = linked else { return Ok(false) };
             if is_new {
                 let what = self.callee_name(&linked, &f);
@@ -320,6 +377,63 @@ impl Vm {
         }
         self.push(v);
         Ok(true)
+    }
+
+    /// Calls a function that has machine code and no special wishes.
+    #[inline]
+    fn quick_call(&mut self, f: Obj, linked: CodeRef, at: usize, argc: usize) -> Res {
+        if self.heap.is_due() {
+            self.collect(&[]);
+        }
+        self.breathe()?;
+        let code = &linked.code;
+        if self.frames.len() >= self.limits.frames || self.stack.len() > self.limits.stack {
+            self.stack.truncate(at);
+            return Err(self.too_deep());
+        }
+        if !code.strict && code.kind != crate::ast::FunctionKind::Arrow {
+            match &self.stack[at + 1] {
+                Value::Obj(_) => {}
+                Value::Undefined | Value::Null => self.stack[at + 1] = Value::Obj(self.global),
+                v => {
+                    let v = v.clone();
+                    self.stack[at + 1] = Value::Obj(self.to_object(&v)?);
+                }
+            }
+        }
+        let (base, params) = (at + 2, code.params as usize);
+        if argc > params {
+            self.stack.truncate(base + params);
+        }
+        self.stack.resize(base + code.locals as usize, Value::Undefined);
+        let (pc, old) = (self.pc, self.base);
+        if let Some(caller) = self.frames.last_mut() {
+            caller.pc = pc;
+        }
+        let stop = self.frames.len();
+        self.frames.push(Frame {
+            code: linked,
+            function: f,
+            pc: 0,
+            base,
+            new_target: None,
+            args: None,
+            generator: None,
+        });
+        (self.pc, self.base) = (0, base);
+        match self.run_machine(&linked, 0) {
+            Left::Done(v) => {
+                self.stack.truncate(at);
+                self.frames.pop();
+                (self.pc, self.base) = (pc, old);
+                Ok(v)
+            }
+            Left::Error(e) => {
+                self.unwind(e, stop)?;
+                self.run(stop)
+            }
+            Left::Refused | Left::GoOn => self.run(stop),
+        }
     }
 
     // ---- For built-in functions ----
@@ -450,12 +564,12 @@ impl Vm {
         Rc::new(Unlinked { code: code.clone(), module, linked: OnceCell::new() })
     }
 
-    fn linked(&mut self, c: &Rc<Unlinked>) -> Rc<Linked> {
+    fn linked(&mut self, c: &Rc<Unlinked>) -> CodeRef {
         if let Some(l) = c.linked.get() {
-            return l.clone();
+            return CodeRef::of(l);
         }
         let l = self.link_now(&c.code, c.module);
-        c.linked.get_or_init(|| l).clone()
+        CodeRef::of(c.linked.get_or_init(|| l))
     }
 
     fn link_now(&mut self, code: &Arc<Code>, module: Option<u32>) -> Rc<Linked> {
@@ -491,6 +605,9 @@ impl Vm {
             templates: Default::default(),
             module,
             heat: Default::default(),
+            simple: !(code.is_async || code.is_generator || code.wants_arguments)
+                && code.rest.is_none()
+                && matches!(code.kind, crate::ast::FunctionKind::Normal | crate::ast::FunctionKind::Arrow | crate::ast::FunctionKind::Method),
         })
     }
 
@@ -824,7 +941,7 @@ impl Vm {
             caller.pc = self.pc;
         }
         let (is_async, is_generator) = (code.is_async, code.is_generator);
-        self.frames.push(Frame { code: linked.clone(), function: f, pc: 0, base, new_target, args, generator: None });
+        self.frames.push(Frame { code: linked, function: f, pc: 0, base, new_target, args, generator: None });
         (self.pc, self.base) = (0, base);
         if is_async || is_generator {
             return self.begin_generator(f, is_async, is_generator).map(Some);
@@ -974,7 +1091,7 @@ impl Vm {
     // ---- The interpreter ----
 
     /// Runs until only `stop` frames are left.
-    fn run(&mut self, stop: usize) -> Res {
+    pub(crate) fn run(&mut self, stop: usize) -> Res {
         loop {
             match self.execute::<false>(stop) {
                 Ok(v) => return Ok(v),
@@ -984,7 +1101,7 @@ impl Vm {
     }
 
     /// Finds who catches an error. The code there runs next.
-    fn unwind(&mut self, e: Value, stop: usize) -> Res<()> {
+    pub(crate) fn unwind(&mut self, e: Value, stop: usize) -> Res<()> {
         while self.frames.len() > stop {
             let Some(f) = self.frames.last() else { break };
             let pc = self.pc.saturating_sub(1) as u32;
@@ -1026,13 +1143,6 @@ impl Vm {
 
     fn local_cell(&self, i: u32) -> CellId {
         if let Value::Cell(c) = self.local(i) { *c } else { CellId(0) }
-    }
-
-    fn captures(&self) -> Rc<[CellId]> {
-        match self.frames.last().map(|f| self.heap.kind(f.function)) {
-            Some(Kind::Function(c)) => c.captures.clone(),
-            _ => Rc::default(),
-        }
     }
 
     fn upper_cell(&self, i: u32) -> CellId {
@@ -1096,15 +1206,22 @@ impl Vm {
     fn execute<const ONCE: bool>(&mut self, stop: usize) -> Res {
         const { assert!(size_of::<Op>() == 8) };
         let Some(frame) = self.frames.last() else { return Ok(Value::Undefined) };
-        let mut linked = frame.code.clone();
-        let mut upper = self.captures();
+        let mut linked = frame.code;
+        let mut upper = self.captures_ptr();
         let mut ops = linked.code.ops.as_ptr();
+        // SAFETY: the compiler counts the variables a function takes along,
+        // and the running function keeps them.
+        macro_rules! upper {
+            ($i:expr) => {
+                unsafe { CellId(*upper.add($i as usize)) }
+            };
+        }
         macro_rules! reload {
             () => {
                 if let Some(f) = self.frames.last() {
-                    linked = f.code.clone();
+                    linked = f.code;
                     ops = linked.code.ops.as_ptr();
-                    upper = self.captures();
+                    upper = self.captures_ptr();
                 }
             };
         }
@@ -1165,6 +1282,30 @@ impl Vm {
                 linked.heat.note(self.pc - 1, seen::of($v))
             };
         }
+        // The function returns this.
+        macro_rules! finish {
+            ($v:expr) => {{
+                let mut v = $v;
+                let Some(frame) = self.frames.last() else { return Ok(v) };
+                if frame.new_target.is_some() && !matches!(v, Value::Obj(_)) {
+                    v = self.constructed(&linked.code, &v)?;
+                }
+                if frame_generator(self) {
+                    self.stopped = Stop::Done;
+                }
+                self.stack.truncate(self.base - 2);
+                self.frames.pop();
+                self.back_to_caller();
+                if self.frames.len() <= stop {
+                    return Ok(v);
+                }
+                reload!();
+                if self.pc > 0 {
+                    seen!(&v);
+                }
+                self.push(v);
+            }};
+        }
         // Machine code goes on from `self.pc` if there is some.
         macro_rules! machine {
             () => {
@@ -1172,6 +1313,7 @@ impl Vm {
                     match self.run_machine(&linked, self.pc) {
                         Left::Error(e) => return Err(e),
                         Left::Refused | Left::GoOn => {}
+                        Left::Done(v) => finish!(v),
                     }
                 }
             };
@@ -1352,17 +1494,17 @@ impl Vm {
                     self.heap.set_cell(c, v);
                 }
                 Op::GetUp(i) => {
-                    let v = self.heap.cell(upper[i as usize]).clone();
+                    let v = self.heap.cell(upper!(i)).clone();
                     seen!(&v);
                     self.push(v);
                 }
                 Op::SetUp(i) => {
                     let v = self.pop();
-                    let c = upper[i as usize];
+                    let c = upper!(i);
                     self.heap.set_cell(c, v);
                 }
                 Op::GetUpCheck(i) => {
-                    let v = self.heap.cell(upper[i as usize]).clone();
+                    let v = self.heap.cell(upper!(i)).clone();
                     if v.is_empty() {
                         return Err(self.not_ready(&linked.code.capture_names[i as usize]));
                     }
@@ -1370,7 +1512,7 @@ impl Vm {
                     self.push(v);
                 }
                 Op::SetUpCheck(i) => {
-                    let c = upper[i as usize];
+                    let c = upper!(i);
                     if self.heap.cell(c).is_empty() {
                         return Err(self.not_ready(&linked.code.capture_names[i as usize]));
                     }
@@ -1388,7 +1530,7 @@ impl Vm {
                 Op::BindThisCell(_) | Op::BindThisUp(_) => {
                     let c = match op {
                         Op::BindThisCell(i) => self.local_cell(i),
-                        Op::BindThisUp(i) => upper[i as usize],
+                        Op::BindThisUp(i) => upper!(i),
                         _ => CellId(0),
                     };
                     let v = self.pop();
@@ -1900,6 +2042,9 @@ impl Vm {
                     if !matches!(self.stack[at], Value::Obj(o) if self.heap.kind(o).is_callable()) {
                         return Err(self.not_callable(&linked, at));
                     }
+                    if let Value::Obj(f) = &self.stack[at] {
+                        linked.heat.note_call(self.pc - 1, *f, &self.heap);
+                    }
                     match self.begin_call(argc as usize, None)? {
                         Some(v) => {
                             seen!(&v);
@@ -1986,25 +2131,8 @@ impl Vm {
                     }
                 }
                 Op::Return | Op::ReturnUndefined => {
-                    let mut v = if op == Op::Return { self.pop() } else { Value::Undefined };
-                    let Some(frame) = self.frames.last() else { return Ok(v) };
-                    if frame.new_target.is_some() && !matches!(v, Value::Obj(_)) {
-                        v = self.constructed(&linked.code, &v)?;
-                    }
-                    if frame_generator(self) {
-                        self.stopped = Stop::Done;
-                    }
-                    self.stack.truncate(self.base - 2);
-                    self.frames.pop();
-                    self.back_to_caller();
-                    if self.frames.len() <= stop {
-                        return Ok(v);
-                    }
-                    reload!();
-                    if self.pc > 0 {
-                        seen!(&v);
-                    }
-                    self.push(v);
+                    let v = if op == Op::Return { self.pop() } else { Value::Undefined };
+                    finish!(v);
                 }
                 Op::Throw => return Err(self.pop()),
                 Op::ThrowConst(i) => {
@@ -2290,7 +2418,7 @@ impl Vm {
         if this.is_empty() { Err(self.not_ready("this")) } else { Ok(this) }
     }
 
-    fn make_closure(&mut self, linked: &Rc<Linked>, i: u32) -> Obj {
+    fn make_closure(&mut self, linked: &Linked, i: u32) -> Obj {
         let i = i as usize;
         let child = match linked.children[i].get() {
             Some(c) => c.clone(),
@@ -2307,7 +2435,7 @@ impl Vm {
         self.closure_from(child, captures)
     }
 
-    fn make_class(&mut self, linked: &Rc<Linked>, i: u32, derived: bool, parent: &Value) -> Res<(Obj, Obj)> {
+    fn make_class(&mut self, linked: &Linked, i: u32, derived: bool, parent: &Value) -> Res<(Obj, Obj)> {
         let (mut from, mut from_proto) = (self.proto(Proto::Function), Some(self.proto(Proto::Object)));
         if derived {
             match parent {
@@ -2380,7 +2508,7 @@ impl Vm {
         }
     }
 
-    fn template(&mut self, linked: &Rc<Linked>, i: u32) -> Obj {
+    fn template(&mut self, linked: &Linked, i: u32) -> Obj {
         if let Some(o) = linked.templates.borrow().get(&i) {
             return *o;
         }
