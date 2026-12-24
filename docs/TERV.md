@@ -50,7 +50,7 @@ ami itt még hiányzik. A Fastshark száma nőni fog; a cél, hogy a különbsé
 **Saját:** HTML- és CSS-elemző, stílusszámítás, elrendezés, rajzolás, JavaScript-motor, videólejátszó, közös tár, felület.
 
 **Kész könyvtár:** titkosítás (rustls, aws-lc), HTTP/1.1 és HTTP/2 (reqwest), írásirány (unicode-bidi), ablak (winit), betűk alakítása (swash) és kicsomagolása (wuff),
-képformátumok (image), a tömörített videó és hang kibontása (rusty_h264, rusty_vp9, rusty_aac, opus-pure), hangeszköz (cpal), SVG-rajzolás (resvg), nyilvános végződések listája (psl). Ezek egyike sem böngészőmotor. A titkosítást sajátként megírni veszélyes volna.
+képformátumok (image), a tömörített videó és hang kibontása (rusty_h264, rusty_vp9, rusty_aac, opus-pure), hangeszköz (cpal), SVG-rajzolás (resvg), a kis memóriadarabok kiosztása (mimalloc), a szkriptfordító utolsó lépése (cranelift: a mi köztes kódunkból a processzor utasításai), nyilvános végződések listája (psl). Ezek egyike sem böngészőmotor. A titkosítást sajátként megírni veszélyes volna.
 
 ## Lépések
 
@@ -140,8 +140,9 @@ tartozó lapok egy folyamatban vannak, tehát a közös tár megmarad.
 - **Mi hol fut:** a HTML, a CSS, a képek, a betűk és a szkriptek feldolgozása mind a webhely folyamatában történik. A
   böngésző folyamata csak kész képpontokat és rövid üzeneteket kap.
 - **Mit nem tehet egy webhely folyamata (Windows):** AppContainer nevű zárt környezetben fut, minden folyamat a sajátjában.
-  Nem ér el fájlt (a rendszer közös fájljain, például a betűkön kívül), hálózatot, vágólapot és más folyamatot, nem indíthat programot, és nem futtathat menet közben
-  készített gépi kódot. Ha a böngésző leáll, ő is leáll.
+  Nem ér el fájlt (a rendszer közös fájljain, például a betűkön kívül), hálózatot, vágólapot és más folyamatot, nem indíthat programot.
+  Menet közben készített gépi kódot csak az a szál tehet futtathatóvá, amelyik ezt külön kéri; a szkriptfordító egyetlen
+  pillanatra kéri. A memória soha nem írható és futtatható egyszerre. Ha a böngésző leáll, ő is leáll.
 - **A böngésző nem hisz neki.** Hogy melyik webhelyé, azt az indításkor a böngésző dönti el, és minden kérést ehhez mér:
   más webhely sütijét, tárolóját nem kapja meg, más nevében nem kérhet, hamis címet nem írhat a címsorba. Az üzenetek
   olvasóját 200 000 hibás üzenet próbálja minden tesztfutáskor.
@@ -311,7 +312,7 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 - A 2–3. lépés belátható munka. A 4–7. lépés nagy: a Servo nevű, szintén Rustban írt motor több mint tíz éve készül
   csapattal, és még mindig nem teljes.
 - „Chromium-minőség” minden oldalon nem reális cél. Az igen, hogy a kiválasztott oldalak jól működjenek.
-- JIT-fordító nélkül a nehéz webalkalmazások lassabbak lesznek, mint Chrome-ban. Ez a kis memória ára.
+- A nehéz webalkalmazások lassabbak, mint Chrome-ban: a szkriptfordító fiatal, a Chromiumé több mint tizenöt éve készül.
 - A Netflix és társai másolásvédelme (Widevine) engedélyhez kötött; független böngésző ritkán kapja meg.
 
 ## Ismert hiányok

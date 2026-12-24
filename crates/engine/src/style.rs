@@ -15,6 +15,7 @@ use crate::fast::{HashMap, HashSet};
 use crate::flat::Flat;
 use crate::motion::{self, Animator};
 use crate::state::State;
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::sync::{Arc, OnceLock};
 
@@ -43,13 +44,13 @@ impl Vars {
     fn new(own: HashMap<Box<str>, Option<Arc<str>>>, above: Option<Arc<Vars>>) -> Vars {
         use std::hash::{Hash, Hasher};
         // The order in the table must not matter.
-        let one = |seed: u64, e: (&Box<str>, &Option<Arc<str>>)| {
+        let one = |seed: u64, e: (&str, &Option<Arc<str>>)| {
             let mut h = crate::fast::FastHasher::default();
             h.write_u64(seed);
             e.hash(&mut h);
             h.finish().wrapping_mul(0x9E37_79B9_7F4A_7C15)
         };
-        let all = |seed| own.iter().fold(0u64, |a, e| a.wrapping_add(one(seed, e).rotate_left(17)));
+        let all = |seed| own.iter().fold(0u64, |a, e| a.wrapping_add(one(seed, (&**e.0, e.1)).rotate_left(17)));
         let above_mark = above.as_ref().map_or(1, |a| a.mark);
         let mark = (u128::from(all(0x51)) << 64 | u128::from(all(0xA7_0001)))
             ^ above_mark.rotate_left(41).wrapping_mul(0x2545_F491_4F6C_DD1D_9E37_79B9_7F4A_7C15);
@@ -622,7 +623,7 @@ struct Cascade<'a> {
     /// Custom properties that children do not inherit.
     private: HashSet<&'a str>,
     /// What is left for the children of elements with these.
-    without_private: std::cell::RefCell<HashMap<*const Vars, (Arc<Vars>, Arc<Vars>)>>,
+    without_private: RefCell<HashMap<*const Vars, [Arc<Vars>; 2]>>,
     defaults: Arc<Vars>,
 }
 
@@ -886,6 +887,8 @@ pub fn update(
         Some(n)
     };
     let all = dirty.nodes.iter().chain(&dirty.trees).chain(dirty.moving.iter().map(|k| &k.0));
+    // Those that scripts have made since then are not part of it yet.
+    let all = all.filter(|n| (n.0 as usize) < doc.len());
     let mut todo: Vec<(Option<u32>, NodeId)> =
         all.copied().collect::<HashSet<_>>().into_iter().map(|n| (depth(n), n)).collect();
     todo.sort_unstable();
@@ -1275,13 +1278,13 @@ impl<'a> Cascade<'a> {
 
         // Values of non-inherited properties end at the element that set them.
         if !self.private.is_empty() && !Arc::ptr_eq(&s.vars, &self.defaults) {
-            let known = self.without_private.borrow().get(&Arc::as_ptr(&s.vars)).map(|k| k.1.clone());
+            let known = self.without_private.borrow().get(&Arc::as_ptr(&s.vars)).map(|k| k[1].clone());
             s.vars = known.unwrap_or_else(|| {
                 let differs = |p: &&&str| s.vars.get(p) != self.defaults.get(p);
                 let own: HashMap<Box<str>, Option<Arc<str>>> =
                     self.private.iter().filter(differs).map(|p| ((*p).into(), self.defaults.get(p).cloned())).collect();
                 let left = if own.is_empty() { s.vars.clone() } else { Arc::new(Vars::with(&s.vars, own)) };
-                self.without_private.borrow_mut().insert(Arc::as_ptr(&s.vars), (s.vars.clone(), left.clone()));
+                self.without_private.borrow_mut().insert(Arc::as_ptr(&s.vars), [s.vars.clone(), left.clone()]);
                 left
             });
         }

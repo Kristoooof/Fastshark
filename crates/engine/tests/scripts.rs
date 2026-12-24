@@ -311,3 +311,22 @@ fn restyling_finds_everything() {
     let html = html.replace("finish()", "console.log('finished')");
     assert_eq!(console(&html), ["true"]);
 }
+
+/// Nodes that are new and not in the document yet, when somebody measures.
+#[test]
+fn loose_nodes_do_not_matter() {
+    let html = "<!doctype html><title>t</title><style>:has(b) i { color: red }</style><body><p id=p>a</p><script>
+        for (let i = 0; i < 600; i++) {
+          const e = document.createElement('div');
+          p.textContent = i;
+          e.attachShadow({ mode: 'open' }).innerHTML = '<b>x</b><slot></slot>';
+          if (p.offsetHeight < 1) console.log('no height');
+          e.className = 'n' + i;
+          if (i % 50 == 0) document.body.append(e);
+          if (document.body.offsetHeight < 1) console.log('no height');
+        }
+        console.log(document.querySelectorAll('div').length);
+        console.log('finished');
+        </script>";
+    assert_eq!(console(html), ["12"]);
+}

@@ -211,6 +211,9 @@ fn serve() -> std::io::Result<u16> {
     Ok(port)
 }
 
+/// What `try_escape` says when scripts can be turned into machine code.
+pub const CODE: &str = "gépi kód a szkriptekből";
+
 /// Tries whether the walls hold: a crash takes only its own site along, and a
 /// process that a page has taken over cannot reach anything.
 pub fn self_test(engine: Engine, o: &Options) -> Result<(), String> {
@@ -288,12 +291,13 @@ pub fn self_test(engine: Engine, o: &Options) -> Result<(), String> {
     let _ = std::fs::remove_file(&secret);
     let _ = std::fs::remove_file(format!("{file}.new"));
     let forged = ["más webhely sütije", "más webhely tárolója", "más webhely adatbázisai", "kérés más webhely nevében"];
-    let system = ["fájl olvasása", "fájl írása", "hálózat", "program indítása"];
+    let system = ["fájl olvasása", "fájl írása", "hálózat", "program indítása", "gépi kód készítése kérés nélkül"];
     let all = forged.iter().chain(system.iter().filter(|_| os::CONFINES));
     for what in all {
         let held = escaped.as_ref().is_some_and(|l| !l.iter().any(|w| w == what));
         check(&format!("tilos, és nem is sikerül: {what}"), held);
     }
+    check(CODE, escaped.as_ref().is_some_and(|l| l.iter().any(|w| w == CODE)));
     if !os::CONFINES {
         println!("[--]   a fájlokat, a hálózatot és a programokat ezen a rendszeren még semmi sem védi");
     }

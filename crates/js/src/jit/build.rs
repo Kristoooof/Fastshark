@@ -202,14 +202,17 @@ pub fn shape_of(values: &[Js], locals: usize, prefer_int: bool) -> Shape {
     }
 }
 
+/// A function before it is turned into bytes.
+pub struct Built {
+    pub f: Function,
+    pub entries: Vec<usize>,
+    /// What it knows by number.
+    pub shapes: Vec<u32>,
+    pub objects: Vec<Obj>,
+}
+
 /// Builds until all guesses about where blocks begin agree.
-pub fn build(
-    t: &Target,
-    vm: &Vm,
-    linked: &Linked,
-    plan: &Plan,
-    seen: &dyn Fn(usize) -> u8,
-) -> Result<(Function, Vec<usize>, Vec<u32>, Vec<Obj>), Failed> {
+pub fn build(t: &Target, vm: &Vm, linked: &Linked, plan: &Plan, seen: &dyn Fn(usize) -> u8) -> Result<Built, Failed> {
     let call_conv = t.isa.default_call_conv();
     let mut sig = Signature::new(call_conv);
     sig.params.extend([I64, I64, I64, I64].map(AbiParam::new));
@@ -237,7 +240,7 @@ pub fn build(
         let objects = std::mem::take(&mut b.objects_used);
         b.b.seal_all_blocks();
         b.b.finalize();
-        return Ok((f, entries, used, objects));
+        return Ok(Built { f, entries, shapes: used, objects });
     }
     Err("no agreement")
 }
@@ -333,9 +336,9 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.leads.clone_from(&leads);
         let (from, to) = self.range;
         let mut reachable = false;
-        for pc in from..to {
+        for (pc, leads) in leads.iter().enumerate().take(to).skip(from) {
             self.pc = pc;
-            if leads[pc] {
+            if *leads {
                 if reachable {
                     self.jump(pc)?;
                 }
@@ -3176,10 +3179,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let n = self.stack.len();
         let o = self.int(self.stack[n - 2]);
         let i = match self.stack[n - 1] {
-            V::Num(f) => {
-                let i = self.b.ins().fcvt_to_sint_sat(I64, f);
-                i
-            }
+            V::Num(f) => self.b.ins().fcvt_to_sint_sat(I64, f),
             v => {
                 let i = self.int(v);
                 self.b.ins().sextend(I64, i)

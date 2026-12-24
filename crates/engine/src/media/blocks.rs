@@ -192,7 +192,7 @@ mod tests {
                 // SAFETY: used as an allocator should be.
                 unsafe {
                     let all: Vec<*mut u8> = (0..20).map(|_| Blocks.alloc(l)).collect();
-                    assert!(all.iter().all(|p| *p as usize % align == 0), "{l:?}");
+                    assert!(all.iter().all(|p| (*p as usize).is_multiple_of(align)), "{l:?}");
                     all.into_iter().for_each(|p| Blocks.dealloc(p, l));
                 }
             }

@@ -462,3 +462,16 @@ pub fn keep_awake(on: bool) {
     // SAFETY: only changes what this thread asks of the system.
     unsafe { SetThreadExecutionState(flags) };
 }
+
+/// Whether this thread can make any memory executable without asking.
+pub fn may_run_any_memory() -> bool {
+    // SAFETY: new memory at a place that the system chooses, given back at
+    // once.
+    unsafe {
+        let at = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if !at.is_null() {
+            VirtualFree(at, 0, MEM_RELEASE);
+        }
+        !at.is_null()
+    }
+}

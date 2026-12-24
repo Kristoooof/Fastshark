@@ -203,3 +203,8 @@ pub fn release_memory() {
 
 /// Keeps the display on, or not any more. Only Windows has one way for all.
 pub fn keep_awake(_: bool) {}
+
+/// Nothing forbids that here yet.
+pub fn may_run_any_memory() -> bool {
+    true
+}

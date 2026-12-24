@@ -36,6 +36,7 @@ pub mod text;
 pub mod time;
 
 pub use css::sheet::Viewport;
+pub use fastshark_js::jit::works as makes_machine_code;
 pub use net::Error;
 pub use page::{Engine, Navigation, Page, View};
 pub use state::State;

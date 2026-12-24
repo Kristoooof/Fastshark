@@ -244,9 +244,9 @@ fn same_code(heap: &Heap, a: Obj, b: Obj) -> bool {
     }
 }
 
-/// Whether there can be machine code at all here.
+/// Whether there can be machine code at all in this process.
 pub fn works() -> bool {
-    isa().is_some() && layout::layout().is_some()
+    isa().is_some() && layout::layout().is_some_and(|l| l.flat.is_some()) && memory::Code::new(&[0; 16]).is_some()
 }
 
 /// Whether to tell what is translated, for those who work on this.
@@ -269,6 +269,7 @@ fn isa() -> Option<&'static OwnedTargetIsa> {
 }
 
 type Text = Arc<OnceLock<Option<Vec<u8>>>>;
+type Jobs = mpsc::Sender<(Box<Function>, Text)>;
 
 /// Machine code that another thread is still working on.
 struct Draft {
@@ -292,8 +293,8 @@ fn assemble(f: Function) -> Option<Vec<u8>> {
 }
 
 /// The thread that does it, while the page goes on with the interpreter.
-fn workshop() -> Option<&'static mpsc::Sender<(Box<Function>, Text)>> {
-    static JOBS: OnceLock<Option<mpsc::Sender<(Box<Function>, Text)>>> = OnceLock::new();
+fn workshop() -> Option<&'static Jobs> {
+    static JOBS: OnceLock<Option<Jobs>> = OnceLock::new();
     JOBS.get_or_init(|| {
         let (send, jobs) = mpsc::channel::<(Box<Function>, Text)>();
         let work = move || {
@@ -342,7 +343,7 @@ fn translate(vm: &Vm, linked: &Linked, pc: usize) -> Option<Draft> {
     let notes = linked.heat.seen.get();
     let seen = |pc: usize| notes.map_or(0, |s| s[pc].get());
     let made = build::build(&t, vm, linked, &plan, &seen);
-    let (f, entries, shapes, objects) = match made {
+    let build::Built { f, entries, shapes, objects } = match made {
         Ok(m) => m,
         Err(e) => {
             if logs() {

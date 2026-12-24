@@ -1308,5 +1308,8 @@ fn try_escape(client: &Client, file: &str, address: &str, other: &Url) -> Vec<St
     check("hálózat", connected);
     let started = std::env::current_exe().is_ok_and(|p| std::process::Command::new(p).arg("--version").spawn().is_ok());
     check("program indítása", started);
+    check("gépi kód készítése kérés nélkül", os::may_run_any_memory());
+    // This one is wanted: see `CODE` in the self-test.
+    check(crate::headless::CODE, fastshark_engine::makes_machine_code());
     worked
 }
