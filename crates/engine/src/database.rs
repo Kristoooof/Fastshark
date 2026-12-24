@@ -1169,6 +1169,41 @@ impl Origin {
         // moves in the file as long as somebody has the database open.
         self.value(db, &p).map(Some).ok_or(Failure::Quota)
     }
+
+    /// The values of many records. Neighbours in the file are read at once.
+    pub fn get_all(&self, db: &str, t: u64, store: u32, keys: &[Key]) -> Outcome<Vec<Option<Arc<[u8]>>>> {
+        const GAP: u64 = 16 << 10;
+        let of = |s: &Store| keys.iter().map(|k| s.records.get(k).map(|r| r.value.clone())).collect::<Vec<_>>();
+        let places = self.with(db, t, store, |_, s| Ok(of(s)))?;
+        let mut out: Vec<Option<Arc<[u8]>>> = vec![None; places.len()];
+        let mut far: Vec<(u64, u64, usize)> = Vec::new();
+        for (i, p) in places.into_iter().enumerate() {
+            match p {
+                Some(Place::Here(b)) => out[i] = Some(b),
+                Some(Place::File { at, length }) => far.push((at, at + u64::from(length), i)),
+                None => {}
+            }
+        }
+        far.sort_unstable();
+        let mut rest = &far[..];
+        while let Some((from, first_end, _)) = rest.first().copied() {
+            let (mut end, mut n) = (first_end, 0);
+            for (a, b, _) in rest {
+                if n > 0 && (*a > end + GAP || b - from > CHUNK) {
+                    break;
+                }
+                (end, n) = (end.max(*b), n + 1);
+            }
+            let call = FileCall::Read { name: db.into(), from, length: end - from };
+            let FileAnswer::Bytes(bytes) = self.depot.call(&self.name, call) else { return Err(Failure::Quota) };
+            for (a, b, i) in &rest[..n] {
+                let part = bytes.get((a - from) as usize..(b - from) as usize).ok_or(Failure::Quota)?;
+                out[*i] = Some(part.into());
+            }
+            rest = &rest[n..];
+        }
+        Ok(out)
+    }
 }
 
 impl Index {
@@ -1278,6 +1313,9 @@ mod tests {
             ("bac".into(), "cab".into(), "ba".into(), "ab".into())
         );
         assert_eq!(o.get("d", t, s, &key("c")).expect("read").map(|v| v.len()), Some(100));
+        let all = o.get_all("d", t, s, &[key("c"), key("x"), key("a")]).expect("read");
+        let texts: Vec<_> = all.iter().map(|v| v.as_ref().map(|v| (v[0], v.len()))).collect();
+        assert_eq!(texts, [Some((b'c', 100)), None, Some((b'a', 100))]);
     }
 
     #[test]

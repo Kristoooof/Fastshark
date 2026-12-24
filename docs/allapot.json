@@ -1,6 +1,6 @@
 {
   "most": 6,
-  "dolog": "Animációk és munkaszálak kész; most a WebSocket és az IndexedDB",
+  "dolog": "Kész a 6. lépés minden része; ellenőrzés és kiadás",
   "lepesek": [
     {
       "nev": "Alap",
@@ -30,7 +30,7 @@
     {
       "nev": "Webalkalmazások",
       "suly": 20,
-      "kesz": 75
+      "kesz": 92
     },
     {
       "nev": "Videó és hang",

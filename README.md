@@ -2,11 +2,11 @@
 
 Kis memóriaigényű böngésző saját, Rustban írt motorral. Nem Chromium-, WebKit- vagy Gecko-alapú.
 
-**Állapot: 5. lépés kész.** Modern CSS-t, webbetűket, SVG-t és képeket jelenít meg, és **saját motorral futtat
+**Állapot: 6. lépés kész.** Modern CSS-t, webbetűket, SVG-t és képeket jelenít meg, és **saját motorral futtat
 JavaScriptet** (nincs benne V8, SpiderMonkey vagy QuickJS). Be lehet vele jelentkezni, letölteni, könyvjelzőt menteni, az
-oldalon keresni és szöveget másolni. A közepes méretű webalkalmazások már működnek; a YouTube-hoz hasonló nagyokhoz még
-hiányzik a Shadow DOM, a rajzvászon (Canvas) és a videó. Minden webhely külön, korlátozott jogú folyamatban fut: ha az
-egyik összeomlik, a többi megy tovább. A teljes út: [docs/TERV.md](docs/TERV.md).
+oldalon keresni és szöveget másolni. Nagy webalkalmazások is futnak benne: a **YouTube kezdőlapja betöltődik és
+kereshető**. Videót és hangot még nem játszik le. Minden webhely külön, korlátozott jogú folyamatban fut: ha az egyik
+összeomlik, a többi megy tovább. A teljes út: [docs/TERV.md](docs/TERV.md).
 
 ## Letöltés
 

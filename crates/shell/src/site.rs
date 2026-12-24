@@ -1177,6 +1177,8 @@ fn try_escape(client: &Client, file: &str, address: &str, other: &Url) -> Vec<St
     let cookies = client.call(Call::Cookies { page: other.clone() });
     check("más webhely sütije", !matches!(cookies, Answer::Refused));
     let origin = other.origin().ascii_serialization();
+    let files = client.call(Call::File { origin: origin.clone(), job: FileJob::Names });
+    check("más webhely adatbázisai", !matches!(files, Answer::Refused));
     let kept = client.call(Call::Store { tab: None, call: StoreCall::Keys { origin } });
     check("más webhely tárolója", !matches!(kept, Answer::Refused));
     let request = Call::Get { url: other.clone(), kind: Kind::Image, page: other.clone(), reload: false };

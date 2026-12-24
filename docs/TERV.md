@@ -162,9 +162,34 @@ A külön folyamatok ára kicsi, mert egy webhely lapjai továbbra is osztoznak:
 | Öt különböző webhely: crates.io, nodejs.org, vikingo.hu, packagist.org, hex.pm | 70 MB | **288 MB** |
 | Ugyanaz az öt webhely, Chromium | 293 MB | 545 MB |
 
-### 6. Webalkalmazások
+### 6. Webalkalmazások – kész
 Shadow DOM, egyedi elemek, Canvas, munkaszálak, IndexedDB, WebSocket, animációk.
-**Feltétel:** a YouTube kezdőlapja betöltődik és kereshető.
+**Feltétel:** a YouTube kezdőlapja betöltődik és kereshető. **Teljesül:** a valódi oldalon a gépelés közbeni javaslatok,
+a keresés, a találatok képei és a görgetés is működik. Videót lejátszani csak a 7. lépés után lehet.
+
+- **Shadow DOM és egyedi elemek:** árnyékfák, helyek (`slot`), a rájuk vonatkozó stílusszabályok és események.
+- **Rajzvászon:** a teljes 2D-s felület (utak, színátmenetek, minták, árnyék, keverési módok, szöveg, képpontok
+  olvasása), `OffscreenCanvas` és `ImageBitmap`. Más webhely képe után a vászon nem olvasható vissza.
+- **Mozgás:** `@keyframes`, `transition` és `element.animate()`. Ami nem látszik, arra másodpercenként csak négyszer
+  számol, a háttérlapon egyszer, így egy görgetéssel elhagyott pörgő jelző szinte nem fogyaszt.
+- **Munkaszálak:** `Worker` (modulként is), portok, `BroadcastChannel`. A szálak bájtokká alakított másolatokat küldenek.
+- **IndexedDB:** a kulcsok a memóriában, a 64 bájtnál nagyobb értékek a lemezen vannak. Minden véglegesített módosítás
+  ellenőrző összeggel kerül a fájl végére, ezért egy félbeszakadt írás csak saját magát viszi el. Webhelyenként
+  legfeljebb 1 GB. A fájlokat a böngésző folyamata kezeli, és csak a saját webhely adatbázisát adja oda.
+- **WebSocket:** a kapcsolatot szintén a böngésző folyamata tartja; ha a webhely folyamata leáll, a vonal is bomlik.
+- **Függvények fordítása az első híváskor:** a YouTube 10 MB-os szkriptjének nagy része sosem fut le. Ez önmagában
+  302 MB-ról 158 MB-ra vitte le a szkriptjét egymagában betöltő oldalt.
+- **Ellenőrzés:** az új `shadow`, `canvas`, `motion` és `threads` próba minden sora egyezik a Chromium válaszával.
+
+| A YouTube kezdőlapja, 1280 × 800, Linux, minden folyamattal | 1 lap | 5 lap |
+| --- | ---: | ---: |
+| Fastshark | 278 MB | **664 MB** |
+| Chromium | 481 MB | 1017 MB |
+
+Az első lap ára nagyrészt a YouTube szkriptje és stíluslapja; ezek közösek, ezért minden további lap kb. 95 MB
+(a Chromiumban 135 MB). Itt az eddigieknél kisebb az arány, mert a futó szkript állapota nem osztható meg (lásd az elején
+a táblázatot). A Chromium betöltésben gyorsabb: ugyanabból a helyi
+másolatból nála 1,1, nálunk 3,2 másodperc után jelenik meg a kezdőlap tartalma.
 
 ### 7. Videó és hang
 Opus, AAC, VP9, AV1, H.264, lehetőleg az operációs rendszer hardveres dekóderével.
@@ -184,13 +209,15 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 
 ## Ismert hiányok
 
-**Megjelenítés:** nincs animáció és áttűnés, `:active`, beágyazott CSS-szabály (`&`), `@container`, többhasábos szöveg; a
-túl széles oldal vízszintesen nem görgethető. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
+**Megjelenítés:** nincs `:active`, beágyazott CSS-szabály (`&`), `@container`, többhasábos szöveg; a
+túl széles oldal vízszintesen nem görgethető. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik. Az áttetsző dobozok egymást fedő
+részei egyenként áttetszők, nem egy képként.
 
 **Kezelés:** a lenyíló listában kattintásra a következő elem jön; űrlapmezőben egérrel nem lehet szöveget kijelölni, és
 fájl nem tölthető fel; nincs HTTP-jelszóablak; a letöltés nem folytatható megszakadás után; külön elindított második
 ablak nem menti a sütiket.
 
-**Szkriptek:** a rajzvászon (Canvas) üres marad; nincs Shadow DOM, WebSocket, munkaszál, IndexedDB és beágyazott oldal (`iframe`); az élő
+**Szkriptek:** nincs beágyazott oldal (`iframe`), WebGL, `SharedWorker`, service worker, `EventSource` és
+`transferControlToOffscreen`; más webhelyről engedéllyel (`crossorigin`) kért kép is lezárja a rajzvásznat; az élő
 listák (`childNodes`, `getElementsBy…`) pillanatfelvételek; a szkript nem látja, mit jelölt ki a felhasználó az oldalon;
 az `Intl` csak angolul és magyarul pontos; az előzményekhez mentett állapot az oldal újratöltésekor elvész.

@@ -2639,7 +2639,7 @@ class Source {
   }
   get(k) { return this[TELL](rangeOf(k, true), 1, l => l.length ? this[S].value(l[0]) : undefined); }
   getKey(k) { return this[TELL](rangeOf(k, true), 1, l => l.length ? $.dbUnkey(l[0][1]) : undefined); }
-  getAll(q, n) { return this[TELL](rangeOf(q), n >>> 0, l => l.map(f => this[S].value(f))); }
+  getAll(q, n) { return this[TELL](rangeOf(q), n >>> 0, l => { const { t, at } = this[S]; return $.dbGetAll(t.db.name, t[S].id, at[0], l.map(f => f[1])).map(b => b === undefined ? undefined : $.unpack(b, reviver([]))); }); }
   getAllKeys(q, n) { return this[TELL](rangeOf(q), n >>> 0, l => l.map(f => $.dbUnkey(f[1]))); }
   count(q) { const range = rangeOf(q), { t, at } = this[S]; checked(this); return ask(t, this, () => $.dbCount(t.db.name, t[S].id, ...at, range)); }
   openCursor(q, d) { return openCursor(this, q, d, true); }

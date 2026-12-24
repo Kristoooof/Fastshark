@@ -421,6 +421,18 @@ fn get(vm: &mut Vm, c: Call) -> Res {
     })
 }
 
+/// `(name, transaction, store, keys)`: the bytes of all values.
+fn get_all(vm: &mut Vm, c: Call) -> Res {
+    let (o, name) = place(vm, c)?;
+    let keys: Vec<Key> = vm.array_items(&vm.arg(c, 3)).iter().map(|k| key(vm, k)).collect();
+    let r = o.get_all(&name, id(vm, c, 1), number(vm, c, 2) as u32, &keys);
+    let mut out = Vec::new();
+    for v in check(vm, r)? {
+        out.push(v.map_or(Value::Undefined, |b| buffer(vm, &b)));
+    }
+    Ok(Value::Obj(vm.new_array(out)))
+}
+
 pub const NATIVES: &[(&str, u32, Native)] = &[
     ("dbKey", 1, to_key),
     ("dbUnkey", 1, from_key),
@@ -440,6 +452,7 @@ pub const NATIVES: &[(&str, u32, Native)] = &[
     ("dbFind", 10, find),
     ("dbCount", 5, count),
     ("dbGet", 4, get),
+    ("dbGetAll", 4, get_all),
 ];
 
 #[cfg(test)]
