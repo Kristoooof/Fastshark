@@ -32,14 +32,22 @@ impl Picture {
 
     /// Copies one half to an area of a larger picture.
     pub fn copy(&self, half: u8, to: &mut [u32], to_width: usize, area: Rect) {
+        self.copy_part(half, to, to_width, area, area);
+    }
+
+    /// The same, but only what lies in `part` of the larger picture.
+    pub fn copy_part(&self, half: u8, to: &mut [u32], to_width: usize, area: Rect, part: Rect) {
         let size = self.width as usize * self.height as usize;
         let from = usize::from(half.min(1)) * size;
         let [left, top, right, bottom] = [area.x0, area.y0, area.x1, area.y1].map(|v| v.max(0) as usize);
-        let n = right.min(to_width).saturating_sub(left).min(self.width as usize);
-        for y in 0..bottom.saturating_sub(top).min(self.height as usize) {
-            let at = (top + y) * to_width + left;
+        let (x, y) = ((part.x0 - area.x0).max(0) as usize, (part.y0 - area.y0).max(0) as usize);
+        let right = right.min(part.x1.max(0) as usize);
+        let bottom = bottom.min(part.y1.max(0) as usize);
+        let n = right.min(to_width).saturating_sub(left + x).min((self.width as usize).saturating_sub(x));
+        for y in y..bottom.saturating_sub(top).min(self.height as usize) {
+            let at = (top + y) * to_width + left + x;
             let Some(row) = to.get_mut(at..at + n) else { return };
-            self.memory.read(from + y * self.width as usize, row);
+            self.memory.read(from + y * self.width as usize + x, row);
         }
     }
 }
@@ -95,6 +103,11 @@ mod tests {
         // New memory is empty; what does not fit is left out.
         assert_eq!(out[..7], [7; 7]);
         assert_eq!(out[7..10], [0; 3]);
+        let area = Rect { x0: 0, y0: 0, x1: 4, y1: 3 };
+        out.fill(7);
+        p.copy_part(1, &mut out, 5, area, Rect { x0: 1, y0: 1, x1: 3, y1: 2 });
+        assert_eq!((out[5..9].to_vec(), out.iter().filter(|v| **v == 0).count()), (vec![7, 0, 0, 7], 2));
+        p.copy_part(1, &mut out, 5, area, Rect { x0: 9, y0: -9, x1: 99, y1: 99 });
         assert!(Picture::new(1, 0, 5).is_none() && Picture::new(1, 100_000, 100_000).is_none());
     }
 }

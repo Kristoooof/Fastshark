@@ -33,6 +33,7 @@ impl Steps {
     }
 
     /// One line between two rows of a plane, `part` of 256 towards the second.
+    #[inline(always)]
     fn line(&self, plane: &[u8], stride: usize, (row, part): (usize, u16), mixed: &mut Vec<u16>, out: &mut [u16]) {
         let a = &plane[row * stride + self.from..][..self.to + 1 - self.from];
         mixed.clear();
@@ -76,7 +77,24 @@ fn factors(p: &Picture) -> ([i32; 5], i32) {
 
 /// Draws a picture that fills `to`, but only inside of `clip`, which lies in
 /// the pixels. They get `alpha` on top of the colour.
-pub fn draw(p: &Picture, to: Rect, clip: Rect, (pixels, width): (&mut [u32], usize), alpha: u32) {
+pub fn draw(p: &Picture, to: Rect, clip: Rect, out: (&mut [u32], usize), alpha: u32) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor can do it.
+        return unsafe { draw_wide(p, to, clip, out, alpha) };
+    }
+    draw_any(p, to, clip, out, alpha);
+}
+
+/// The same, but compiled for processors of the last ten years.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn draw_wide(p: &Picture, to: Rect, clip: Rect, out: (&mut [u32], usize), alpha: u32) {
+    draw_any(p, to, clip, out, alpha);
+}
+
+#[inline(always)]
+fn draw_any(p: &Picture, to: Rect, clip: Rect, (pixels, width): (&mut [u32], usize), alpha: u32) {
     let area = to.intersect(clip);
     if area.is_empty() || p.width == 0 || p.height == 0 {
         return;

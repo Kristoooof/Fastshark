@@ -1,0 +1,153 @@
+//! Memory for pictures of films. Each one takes some megabytes, and systems
+//! give out such blocks page by page, filled with zeros, and take them back at
+//! once. For thirty pictures a second that costs as much as half of the
+//! decoding, so while a film plays the last blocks are kept for the next ones.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const SMALLEST: usize = 256 << 10;
+const LARGEST: usize = 16 << 20;
+/// All kept blocks together.
+const LIMIT: usize = 32 << 20;
+
+/// The allocator of the program. Without films it is the one of the system.
+pub struct Blocks;
+
+/// Films that play now.
+static PLAYING: AtomicUsize = AtomicUsize::new(0);
+static KEPT: Mutex<Kept> = Mutex::new(Kept { bytes: 0, all: [(0, 0); 24] });
+
+struct Kept {
+    bytes: usize,
+    /// Address and size; nothing where the size is zero.
+    all: [(usize, usize); 24],
+}
+
+/// The usual alignment only, so that any block fits any wish of its size.
+fn is_large(l: &Layout) -> bool {
+    l.align() <= 16 && (SMALLEST..=LARGEST).contains(&l.size()) && PLAYING.load(Ordering::Relaxed) > 0
+}
+
+fn plain(size: usize) -> Option<Layout> {
+    Layout::from_size_align(size, 16).ok()
+}
+
+fn take(size: usize) -> Option<*mut u8> {
+    let mut k = KEPT.try_lock().ok()?;
+    let b = k.all.iter_mut().find(|b| b.1 == size)?;
+    let at = std::mem::take(b).0;
+    k.bytes -= size;
+    Some(at as *mut u8)
+}
+
+fn keep(at: *mut u8, size: usize) -> bool {
+    let Ok(mut k) = KEPT.try_lock() else { return false };
+    if k.bytes + size > LIMIT {
+        return false;
+    }
+    let Some(free) = k.all.iter_mut().find(|b| b.1 == 0) else { return false };
+    *free = (at as usize, size);
+    k.bytes += size;
+    true
+}
+
+/// Gives everything back to the system.
+pub fn release() {
+    let all = match KEPT.try_lock() {
+        Ok(mut k) if k.bytes > 0 => {
+            k.bytes = 0;
+            std::mem::replace(&mut k.all, [(0, 0); 24])
+        }
+        _ => return,
+    };
+    for (at, size) in all.into_iter().filter(|b| b.1 > 0) {
+        if let Some(l) = plain(size) {
+            // SAFETY: the block came from the system and nobody else has it.
+            unsafe { System.dealloc(at as *mut u8, l) };
+        }
+    }
+}
+
+/// While it lives, blocks are kept.
+pub struct Playing;
+
+impl Playing {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Playing {
+        PLAYING.fetch_add(1, Ordering::Relaxed);
+        Playing
+    }
+}
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        if PLAYING.fetch_sub(1, Ordering::Relaxed) == 1 {
+            release();
+        }
+    }
+}
+
+// SAFETY: all blocks come from the system's allocator, with the size they are
+// asked for. A kept block belongs to nobody until it is given out once.
+unsafe impl GlobalAlloc for Blocks {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if is_large(&l)
+            && let Some(p) = take(l.size())
+        {
+            return p;
+        }
+        // SAFETY: the caller's promise.
+        unsafe { System.alloc(l) }
+    }
+
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        if is_large(&l)
+            && let Some(p) = take(l.size())
+        {
+            // SAFETY: a block of this size that is ours.
+            unsafe { p.write_bytes(0, l.size()) };
+            return p;
+        }
+        // SAFETY: the caller's promise.
+        unsafe { System.alloc_zeroed(l) }
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        if !(is_large(&l) && keep(p, l.size())) {
+            // SAFETY: the caller's promise; kept blocks are not given back.
+            unsafe { System.dealloc(p, l) }
+        }
+    }
+
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
+        // SAFETY: the caller's promise; every block is one of the system.
+        unsafe { System.realloc(p, l, size) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_come_back() {
+        let l = Layout::from_size_align(1 << 20, 8).expect("layout");
+        let playing = Playing::new();
+        // SAFETY: used as an allocator should be.
+        unsafe {
+            let a = Blocks.alloc(l);
+            a.write_bytes(7, l.size());
+            Blocks.dealloc(a, l);
+            let b = Blocks.alloc_zeroed(l);
+            assert_eq!((a, *b, *b.add(l.size() - 1)), (b, 0, 0));
+            let all: Vec<*mut u8> = (0..40).map(|_| Blocks.alloc(l)).collect();
+            all.into_iter().for_each(|p| Blocks.dealloc(p, l));
+            assert!(KEPT.lock().expect("lock").bytes <= LIMIT);
+            Blocks.dealloc(b, l);
+        }
+        drop(playing);
+        assert_eq!(KEPT.lock().expect("lock").bytes, 0);
+    }
+}

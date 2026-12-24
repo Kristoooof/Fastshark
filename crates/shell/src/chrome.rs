@@ -262,6 +262,11 @@ impl Chrome {
         Some(Rect::new(a.x1 - self.px(10.0), a.y0 + y as i32, self.px(8.0), h as i32))
     }
 
+    /// Room of the scroll bar at the right edge, if there is one.
+    pub fn bar_width(&self, scroll: (f32, f32, f32)) -> i32 {
+        self.thumb(scroll).map_or(0, |_| self.px(10.0))
+    }
+
     /// Page scroll distance for a drag of the scroll bar by `dy` pixels.
     pub fn drag_to_scroll(&self, dy: f32, scroll: (f32, f32, f32)) -> f32 {
         let a = self.page_area();

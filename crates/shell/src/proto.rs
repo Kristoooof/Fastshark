@@ -217,6 +217,9 @@ pub enum ToBrowser {
         doc: u64,
         buffer: u32,
         half: u8,
+        /// The only place that differs from the picture before: left, top,
+        /// right and bottom.
+        changed: Option<((i32, i32), (i32, i32))>,
     },
     Look {
         tab: u64,
@@ -251,7 +254,7 @@ pub enum ToBrowser {
 }
 
 wire!(enum ToBrowser {
-    Frame { tab, doc, buffer, half }, Look { tab, doc, look }, Event { tab, doc, event }, Call { id, call },
+    Frame { tab, doc, buffer, half, changed }, Look { tab, doc, look }, Event { tab, doc, event }, Call { id, call },
     Report { id, report }, Socket { id, action }, Pong, Sound(on), Confined(yes), Escaped(l),
 });
 
@@ -518,7 +521,7 @@ mod tests {
     fn samples() -> Vec<Vec<u8>> {
         let u = Url::parse("https://a.hu/x?y#z").expect("url");
         let all = [
-            ToBrowser::Frame { tab: 1, doc: 2, buffer: 3, half: 1 },
+            ToBrowser::Frame { tab: 1, doc: 2, buffer: 3, half: 1, changed: Some(((1, -2), (3, 4))) },
             ToBrowser::Look {
                 tab: 1, doc: 2, look: Look { title: "Cím".into(), found: (1, 2), ..Default::default() }
             },

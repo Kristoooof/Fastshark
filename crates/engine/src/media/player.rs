@@ -328,6 +328,7 @@ impl Shared {
 
     fn decode(self: Arc<Self>) {
         let mut w = Work::default();
+        let _blocks = super::blocks::Playing::new();
         loop {
             let mut s = lock(&self.state);
             if s.quit {
@@ -337,6 +338,9 @@ impl Shared {
             let job = w.plan(&self, &mut s);
             match job {
                 Job::Rest => {
+                    if s.paused {
+                        super::blocks::release();
+                    }
                     let wait = Duration::from_millis(if s.running() { 40 } else { 250 });
                     drop(self.wake.wait_timeout(s, wait).unwrap_or_else(PoisonError::into_inner));
                 }
@@ -430,6 +434,8 @@ struct Work {
     audio_turn: u64,
     audio_at: Option<(i64, i64)>,
     chain: Option<(u32, Resampler, Stretcher)>,
+    /// Frames per second that the chain delivers.
+    rate: u32,
     speed: f64,
     /// Broken samples one after the other.
     errors: u32,
@@ -438,6 +444,9 @@ struct Work {
 impl Work {
     fn plan(&mut self, p: &Shared, s: &mut State) -> Job {
         let now = p.now(s);
+        if self.chain.is_some() && self.rate != p.mixer.rate() {
+            s.audio_turn += 1;
+        }
         if self.audio_turn != s.audio_turn {
             (self.audio_turn, self.audio_at, self.chain, self.speed) = (s.audio_turn, None, None, s.speed);
             self.audio.iter_mut().for_each(|d| d.1.reset());
@@ -568,7 +577,10 @@ impl Work {
         if sound.samples.is_empty() {
             return;
         }
-        let rate = p.mixer.rate();
+        if self.chain.is_none() {
+            self.rate = p.mixer.rate();
+        }
+        let rate = self.rate;
         if self.chain.as_ref().is_none_or(|c| c.0 != sound.rate) {
             self.chain = Some((sound.rate, Resampler::new(sound.rate, rate), Stretcher::new(self.speed, rate)));
         }

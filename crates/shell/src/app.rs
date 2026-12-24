@@ -9,10 +9,11 @@ use crate::sites::{self, Screen, Settings, Site, Sites, What};
 use crate::tab::{Arrived, Dialog, Tab};
 use fastshark_engine::css::color::Color;
 use fastshark_engine::downloads::Download;
-use fastshark_engine::paint::Canvas;
+use fastshark_engine::paint::{Canvas, Rect};
 use fastshark_engine::script::{DialogKind, MouseKind};
 use fastshark_engine::session::{self, Modifiers, TextField};
 use fastshark_engine::{Engine, Error, Navigation, Url, Viewport, page};
+use std::cell::Cell;
 use std::num::NonZeroU32;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -105,6 +106,12 @@ struct App {
     /// Tab and document that have the whole screen, and whether the page
     /// asked for it.
     full: Option<(u64, u64, bool)>,
+    /// More than `film` has to be drawn.
+    whole: Cell<bool>,
+    /// The part of the page that changed since the last time.
+    film: Rect,
+    /// When everything was drawn last.
+    drawn: Instant,
     /// The screen is kept on.
     awake: bool,
     failure: Option<String>,
@@ -164,6 +171,9 @@ pub fn run(
         warned: false,
         exit_at: exit_after.map(|s| Instant::now() + Duration::from_secs_f32(s)),
         full: None,
+        whole: Cell::new(true),
+        film: Rect::new(0, 0, 0, 0),
+        drawn: Instant::now(),
         awake: false,
         failure: None,
     };
@@ -213,6 +223,11 @@ impl App {
     }
 
     fn redraw(&self) {
+        self.whole.set(true);
+        self.request_redraw();
+    }
+
+    fn request_redraw(&self) {
         if let Some((w, _)) = &self.window {
             w.request_redraw();
         }
@@ -495,9 +510,15 @@ impl App {
 
     fn message(&mut self, site: u64, m: ToBrowser) {
         match m {
-            ToBrowser::Frame { tab, doc, buffer, half } => {
+            ToBrowser::Frame { tab, doc, buffer, half, changed } => {
                 if self.screen.frame(site, tab, doc, buffer, half) {
-                    self.redraw();
+                    match changed {
+                        Some(((x0, y0), (x1, y1))) => {
+                            self.film = self.film.union(Rect { x0, y0, x1, y1 });
+                            self.request_redraw();
+                        }
+                        None => self.redraw(),
+                    }
                 }
             }
             ToBrowser::Look { tab, doc, look } => {
@@ -965,12 +986,42 @@ impl App {
             buttons: ("OK", (d.kind != DialogKind::Alert).then_some("Mégse")),
         });
         let state = chrome::State { dialog: asked.or(stuck), ..state };
+        // A film goes on, and nothing lies above it.
+        let film = std::mem::replace(&mut self.film, Rect::new(0, 0, 0, 0));
+        let alone = state.dialog.is_none()
+            && state.notice.is_none()
+            && state.find.is_none()
+            && state.link.is_none()
+            && state.trouble.is_none()
+            && self.drawn.elapsed() < Duration::from_secs(1);
+        let only = !self.whole.replace(false) && alone && !film.is_empty();
         let Some((window, surface)) = &mut self.window else { return Ok(()) };
         let theme = if window.theme() == Some(Theme::Dark) { chrome::DARK } else { chrome::LIGHT };
         surface.resize(w, h).map_err(|e| e.to_string())?;
         let mut buffer = surface.buffer_mut().map_err(|e| e.to_string())?;
+        let age = buffer.age();
         let mut canvas = Canvas::new(&mut buffer, w.get(), h.get());
         let area = chrome.page_area();
+        if only && age == 1 {
+            let bar = chrome.width - chrome.bar_width(scroll);
+            let part = Rect {
+                x0: film.x0,
+                y0: film.y0.saturating_add(area.y0),
+                x1: film.x1,
+                y1: film.y1.saturating_add(area.y0),
+            };
+            let part = part.intersect(area).intersect(Rect { x1: bar, ..area });
+            let size = |a: i32, b: i32| NonZeroU32::new((b - a).max(0) as u32);
+            if let (Some((p, half)), Some(w), Some(h)) =
+                (self.screen.of(tab.id, tab.document), size(part.x0, part.x1), size(part.y0, part.y1))
+            {
+                p.copy_part(half, canvas.pixels, chrome.width as usize, area, part);
+                let damage = softbuffer::Rect { x: part.x0 as u32, y: part.y0 as u32, width: w, height: h };
+                window.pre_present_notify();
+                return buffer.present_with_damage(&[damage]).map_err(|e| e.to_string());
+            }
+        }
+        self.drawn = Instant::now();
         canvas.fill(area, Color::WHITE);
         if let Some((p, half)) = self.screen.of(tab.id, tab.document).filter(|_| !tab.crashed) {
             p.copy(half, canvas.pixels, w.get() as usize, area);

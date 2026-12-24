@@ -115,7 +115,7 @@ impl Browser {
                 _ => continue,
             };
             match m {
-                ToBrowser::Frame { tab: id, doc, buffer, half } => {
+                ToBrowser::Frame { tab: id, doc, buffer, half, .. } => {
                     self.screen.frame(e.site, id, doc, buffer, half);
                     if loaded && last.elapsed() > enough {
                         break;
@@ -255,7 +255,7 @@ pub fn self_test(engine: Engine, o: &Options) -> Result<(), String> {
         let Ok(e) = b.events.recv_timeout(Duration::from_millis(200)) else { continue };
         match e.what {
             What::Message(m, _ticket) => match *m {
-                ToBrowser::Frame { tab, doc, buffer, half } => {
+                ToBrowser::Frame { tab, doc, buffer, half, .. } => {
                     b.screen.frame(e.site, tab, doc, buffer, half);
                 }
                 ToBrowser::Look { tab, look, .. } if tab == first.id => first.look = look,

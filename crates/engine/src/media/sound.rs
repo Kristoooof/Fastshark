@@ -132,9 +132,10 @@ impl Mixer {
 
     /// Frames per second that voices have to deliver.
     pub fn rate(&self) -> u32 {
-        // A film that stands still must not keep the device awake.
+        // A film that stands still must not wake the device up. If it turns
+        // out to have another rate, sound is prepared again.
         match self.rate.load(Ordering::Relaxed) {
-            0 => self.device().rate().clamp(8_000, 192_000),
+            0 => 48_000,
             r => r,
         }
     }
@@ -235,8 +236,13 @@ impl Voice {
 
     /// Adds sound at the end.
     pub fn push(&self, frames: &[Frame]) {
-        lock(&self.queue).frames.extend(frames);
-        self.mixer.work();
+        let mut q = lock(&self.queue);
+        q.frames.extend(frames);
+        let running = q.running;
+        drop(q);
+        if running {
+            self.mixer.work();
+        }
     }
 
     /// Begins anew at another place of the film.

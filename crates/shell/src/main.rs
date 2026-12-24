@@ -17,6 +17,9 @@ mod sound;
 mod tab;
 mod wire;
 
+#[global_allocator]
+static MEMORY: fastshark_engine::media::blocks::Blocks = fastshark_engine::media::blocks::Blocks;
+
 use fastshark_engine::{Engine, Url};
 use std::path::PathBuf;
 use std::process::ExitCode;

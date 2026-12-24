@@ -3,6 +3,7 @@
 //!
 //! All times are whole microseconds.
 
+pub mod blocks;
 pub mod codec;
 pub mod draw;
 pub mod file;

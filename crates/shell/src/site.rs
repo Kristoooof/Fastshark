@@ -918,7 +918,13 @@ impl Site {
                 t.film = false;
                 let half = paper.draw(changed, |pixels, w, h, clip| t.paint(&self.engine, pixels, w, h, clip));
                 self.unseen = true;
-                self.client.send(&ToBrowser::Frame { tab: id, doc, buffer: paper.id, half });
+                self.client.send(&ToBrowser::Frame {
+                    tab: id,
+                    doc,
+                    buffer: paper.id,
+                    half,
+                    changed: changed.map(|c| ((c.x0, c.y0), (c.x1, c.y1))),
+                });
             }
             let look = Look {
                 title: t.page.title.chars().take(500).collect(),
