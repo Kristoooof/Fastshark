@@ -556,10 +556,9 @@ impl Vm {
             && known.generation == self.heap.generation
             && matches!(object.slots[known.slot as usize], Value::Obj(p) if p == known.proto)
         {
-            let o = self.heap.alloc_shaped(known.root, Kind::Ordinary);
+            // As much as the last one has needed.
             let room = if self.heap.is_live(known.last) { self.heap.get(known.last).slots.len().min(64) } else { 0 };
-            self.heap.get_mut(o).slots.reserve_exact(room);
-            self.heap.debt += room * size_of::<Value>();
+            let o = self.heap.alloc_with(known.root, room, || Kind::Ordinary);
             self.makers[f.0 as usize % MAKERS].last = o;
             return Ok(o);
         }
@@ -610,7 +609,7 @@ impl Vm {
         let (base, params, locals) = (at + 2, code.params as usize, code.locals as usize);
         let rest = code.rest.map(|slot| {
             let items = self.stack.get(base + params..).unwrap_or_default().to_vec();
-            (slot, self.make(Proto::Array, Kind::Array(items)))
+            (slot, self.make_with(Proto::Array, || Kind::Array(items)))
         });
         if argc > params {
             self.stack.truncate(base + params);
@@ -741,14 +740,18 @@ impl Vm {
     }
 
     /// An object that the caller puts where the collector sees it.
-    #[inline]
     pub(crate) fn make(&mut self, p: Proto, kind: Kind) -> Obj {
+        self.make_with(p, || kind)
+    }
+
+    #[inline(always)]
+    pub(crate) fn make_with(&mut self, p: Proto, kind: impl FnOnce() -> Kind) -> Obj {
         let (proto, root) = self.roots[p as usize];
         if proto == self.protos[p as usize] {
-            return self.heap.alloc_shaped(root, kind);
+            return self.heap.alloc_with(root, 0, kind);
         }
         let proto = self.protos[p as usize];
-        let o = self.heap.alloc(Some(proto), kind);
+        let o = self.heap.alloc(Some(proto), kind());
         self.roots[p as usize] = (proto, self.heap.get(o).shape);
         o
     }
@@ -975,7 +978,7 @@ impl Vm {
             (false, true) => Proto::GeneratorFunction,
             (true, true) => Proto::AsyncGeneratorFunction,
         };
-        let f = self.make(p, Kind::Function(f));
+        let f = self.make_with(p, || Kind::Function(f));
         self.heap.get_mut(f).lazy = true;
         self.keep(Value::Obj(f));
         f
@@ -1420,7 +1423,7 @@ impl Vm {
         self.stack.truncate(base + params);
         self.stack.resize(base + code.locals as usize, Value::Undefined);
         if let Some((slot, items)) = rest {
-            let a = self.make(Proto::Array, Kind::Array(items));
+            let a = self.make_with(Proto::Array, || Kind::Array(items));
             self.stack[base + slot as usize] = Value::Obj(a);
         }
         if let Some(caller) = self.frames.last_mut() {
@@ -2415,7 +2418,7 @@ impl Vm {
 
                 // ---- Literals ----
                 Op::NewObject(n) => {
-                    let o = self.make(Proto::Object, Kind::Ordinary);
+                    let o = self.make_with(Proto::Object, || Kind::Ordinary);
                     self.heap.get_mut(o).slots.reserve_exact(n as usize);
                     self.push(Value::Obj(o));
                 }
@@ -2436,7 +2439,7 @@ impl Vm {
                 }
                 Op::NewArray(n) => {
                     let items = self.stack.split_off(self.stack.len() - n as usize);
-                    let a = self.make(Proto::Array, Kind::Array(items));
+                    let a = self.make_with(Proto::Array, || Kind::Array(items));
                     self.push(Value::Obj(a));
                 }
                 Op::Append | Op::AppendHole => {

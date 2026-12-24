@@ -1041,7 +1041,7 @@ impl Vm {
     pub(crate) fn make_object(&mut self, linked: &Linked, n: usize, i: u32) {
         let at = self.stack.len() - n;
         let site = linked.sites[i as usize].get();
-        let o = self.make(crate::realm::Proto::Object, Kind::Ordinary);
+        let o = self.make_with(crate::realm::Proto::Object, || Kind::Ordinary);
         let root = self.heap.get(o).shape;
         let values = self.stack.split_off(at);
         if site.shape == root && site.generation == self.heap.generation {

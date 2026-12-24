@@ -230,7 +230,7 @@ extern "C" fn add_slot(vm: *mut Vm, o: u64, shape: u64, a: u64, b: u64) -> i64 {
 extern "C" fn new_object(vm: *mut Vm, room: u64) -> i64 {
     // SAFETY: as in `guarded`; nothing here can panic.
     let vm = unsafe { &mut *vm };
-    let o = vm.make(Proto::Object, Kind::Ordinary);
+    let o = vm.make_with(Proto::Object, || Kind::Ordinary);
     vm.heap.get_mut(o).slots.reserve_exact(room as usize);
     i64::from(o.0)
 }
@@ -283,7 +283,7 @@ extern "C" fn add_to(vm: *mut Vm, pc: usize, slot: usize) -> i64 {
 extern "C" fn new_array(vm: *mut Vm, _: usize, n: usize) -> i64 {
     guarded(vm, |vm| {
         let items = vm.stack.split_off(vm.stack.len() - n);
-        let a = vm.make(Proto::Array, Kind::Array(items));
+        let a = vm.make_with(Proto::Array, || Kind::Array(items));
         vm.stack.push(Value::Obj(a));
         Ok(true)
     })

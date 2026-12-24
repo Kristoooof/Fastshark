@@ -376,11 +376,15 @@ impl Heap {
         self.alloc_shaped(shape, kind)
     }
 
-    /// `shape` belongs to a prototype and has no properties. This is in every
-    /// caller, so that the kind is written where it stays.
-    #[inline(always)]
+    /// `shape` belongs to a prototype and has no properties.
     pub fn alloc_shaped(&mut self, shape: u32, kind: Kind) -> Obj {
-        self.debt += size_of::<Object>() + kind.size();
+        self.alloc_with(shape, 0, || kind)
+    }
+
+    /// The same where the caller makes the kind only when its place is known,
+    /// so that it is written right there.
+    #[inline(always)]
+    pub fn alloc_with(&mut self, shape: u32, room: usize, kind: impl FnOnce() -> Kind) -> Obj {
         let i = match self.free.pop() {
             Some(i) => i,
             None => {
@@ -389,22 +393,27 @@ impl Heap {
             }
         };
         self.new.push(i);
-        let place = &mut self.objects[i as usize];
-        // SAFETY: there is nothing in it that would have to be dropped.
+        let place = &raw mut self.objects[i as usize];
+        const { assert!(size_of::<Option<Object>>() == size_of::<Object>()) };
+        let to = place.cast::<Object>();
+        // SAFETY: there is nothing in it that would have to be dropped, and
+        // every field is written. An object that is there looks the same with
+        // and without the `Option`, as the sizes are the same. One by one,
+        // because the processor waits when it has to copy what was only just
+        // written in parts.
         unsafe {
-            std::ptr::from_mut(place).write(Some(Object {
-                shape,
-                slots: Vec::new(),
-                dictionary: None,
-                kind,
-                extensible: true,
-                sealed: false,
-                frozen: false,
-                is_proto: false,
-                lazy: false,
-                marked: false,
-                age: Age::New,
-            }));
+            (&raw mut (*to).shape).write(shape);
+            (&raw mut (*to).slots).write(Vec::with_capacity(room));
+            (&raw mut (*to).dictionary).write(None);
+            (&raw mut (*to).kind).write(kind());
+            (&raw mut (*to).extensible).write(true);
+            (&raw mut (*to).sealed).write(false);
+            (&raw mut (*to).frozen).write(false);
+            (&raw mut (*to).is_proto).write(false);
+            (&raw mut (*to).lazy).write(false);
+            (&raw mut (*to).marked).write(false);
+            (&raw mut (*to).age).write(Age::New);
+            self.debt += size_of::<Object>() + room * size_of::<Value>() + (*to).kind.size();
         }
         Obj(i)
     }
