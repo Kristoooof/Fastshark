@@ -1,5 +1,6 @@
 //! `Number`, `BigInt`, `Math` and the global functions.
 
+use crate::jit::Known;
 use crate::bigint::BigInt;
 use crate::convert::{number_to_radix, number_to_string, shortest, to_int32, trim};
 use crate::object::*;
@@ -579,12 +580,13 @@ fn math(vm: &mut Vm) {
     }
     macro_rules! simple {
         ($($name:literal $f:expr),+ $(,)?) => {
-            $(vm.method(m, $name, 1, |vm, c| {
+            $(let f = vm.method(m, $name, 1, |vm, c| {
                 let v = vm.arg(c, 0);
                 let n = if let Value::Num(n) = v { n } else { vm.to_number(&v)? };
                 let f: fn(f64) -> f64 = $f;
                 Ok(Value::Num(f(n)))
-            });)+
+            });
+            vm.known.insert(f, Known::Of($f));)+
         };
     }
     simple! {
@@ -637,6 +639,19 @@ fn math(vm: &mut Vm) {
             }),
         ],
     );
+    for (name, what) in [
+        ("floor", Known::Floor),
+        ("ceil", Known::Ceil),
+        ("trunc", Known::Trunc),
+        ("round", Known::Round),
+        ("abs", Known::Abs),
+        ("sqrt", Known::Sqrt),
+        ("min", Known::Min),
+        ("max", Known::Max),
+        ("imul", Known::Imul),
+    ] {
+        vm.knows(m, name, what);
+    }
     vm.set_global_value("Math", Value::Obj(m));
 }
 

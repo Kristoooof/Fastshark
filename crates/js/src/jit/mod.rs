@@ -27,6 +27,24 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
+/// Built-in functions that machine code does itself.
+#[derive(Clone, Copy, Debug)]
+pub enum Known {
+    Floor,
+    Ceil,
+    Trunc,
+    Round,
+    Abs,
+    Sqrt,
+    Min,
+    Max,
+    Imul,
+    /// Any other function from a number to a number.
+    Of(fn(f64) -> f64),
+    CharCode,
+    Push,
+}
+
 /// Types that were seen at an instruction.
 pub mod seen {
     use super::build::Ty;
@@ -42,7 +60,7 @@ pub mod seen {
     pub const OTHER: u8 = 64;
     /// Operators: a result that is no whole number of 32 bits.
     pub const WIDE: u8 = 128;
-    /// Elements: from a typed array.
+    /// Elements: from a typed array. Properties: of a text.
     pub const TYPED: u8 = 128;
 
     pub fn of(v: &Value) -> u8 {
@@ -78,6 +96,8 @@ pub struct Machine {
     entries: Vec<usize>,
     /// Shapes of objects it knows by number, which must stay the same.
     pub shapes: Vec<u32>,
+    /// Objects it knows by number.
+    pub objects: Vec<Obj>,
     /// Values on the stack at most.
     room: usize,
 }
@@ -97,6 +117,8 @@ pub struct Heat {
     pub room: Cell<usize>,
     /// Which function was called where: 0 for none yet, `MANY` for several.
     calls: OnceCell<Box<[Cell<u32>]>>,
+    /// The last collection that has been here.
+    pub traced: Cell<u32>,
 }
 
 pub const MANY: u32 = u32::MAX;
@@ -146,6 +168,24 @@ impl Heat {
         let n = self.count.get();
         self.count.set(n.saturating_add(1));
         n >= hot / 10
+    }
+
+    /// Remembers the type of the elements of a typed array.
+    pub fn note_element(&self, pc: usize, e: crate::object::Element) {
+        self.note(pc, seen::TYPED);
+        if let Some(c) = self.calls.get().and_then(|c| c.get(pc)) {
+            let e = e as u32 + 1;
+            c.set(if c.get() == 0 || c.get() == e { e } else { MANY });
+        }
+    }
+
+    pub(super) fn element(&self, pc: usize) -> Option<crate::object::Element> {
+        let n = self.calls.get()?.get(pc)?.get();
+        crate::object::Element::ALL.get(n.checked_sub(1)? as usize).copied()
+    }
+
+    pub fn is_warm(&self) -> bool {
+        self.seen.get().is_some()
     }
 
     pub fn is_ready(&self) -> bool {
@@ -206,7 +246,7 @@ fn translate(vm: &Vm, linked: &Linked, pc: usize) -> Option<Machine> {
     let notes = linked.heat.seen.get();
     let seen = |pc: usize| notes.map_or(0, |s| s[pc].get());
     let made = build::build(&t, vm, linked, &plan, &seen);
-    let (f, entries, shapes) = match made {
+    let (f, entries, shapes, objects) = match made {
         Ok(m) => m,
         Err(e) => {
             if std::env::var_os("FASTSHARK_JIT_LOG").is_some() {
@@ -231,7 +271,7 @@ fn translate(vm: &Vm, linked: &Linked, pc: usize) -> Option<Machine> {
         eprintln!("jit: {} at {entry}: {} instructions, {} bytes", code.name, range.1 - range.0, bytes.len());
     }
     let memory = memory::Code::new(bytes)?;
-    Some(Machine { code: memory, entries, shapes, room: locals + code.height as usize + 8 })
+    Some(Machine { code: memory, entries, shapes, objects, room: locals + code.height as usize + 8 })
 }
 
 /// How machine code was left.
@@ -308,6 +348,13 @@ impl Vm {
                 );
                 if sums {
                     heat.note(pc, seen::WIDE);
+                }
+                // Calls of `Math.floor` and the like are left behind them.
+                let before = [pc, pc.wrapping_sub(1)];
+                for pc in before {
+                    if let Some(Op::Call(_)) = linked.code.ops.get(pc) {
+                        heat.note(pc, seen::WIDE);
+                    }
                 }
                 self.guessed_wrong(linked);
                 Left::GoOn

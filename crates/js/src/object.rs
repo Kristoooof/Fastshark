@@ -280,6 +280,11 @@ pub enum Element {
 }
 
 impl Element {
+    pub const ALL: [Element; 11] = {
+        use Element::*;
+        [I8, U8, U8Clamped, I16, U16, I32, U32, F32, F64, I64, U64]
+    };
+
     pub fn size(self) -> usize {
         match self {
             Element::I8 | Element::U8 | Element::U8Clamped => 1,
@@ -437,9 +442,35 @@ pub fn trace_code(c: &Unlinked, m: &mut Marker) {
 
 pub fn trace_linked(c: &Linked, m: &mut Marker) {
     c.templates.borrow().values().for_each(|o| m.object(*o));
+    if !c.heat.is_warm() || c.heat.traced.replace(m.generation) == m.generation {
+        return;
+    }
     if let Some(machine) = &*c.heat.machine.borrow() {
         m.shapes(&machine.shapes);
+        machine.objects.iter().for_each(|o| m.object(*o));
     }
+    // What is known about properties stays known where it matters.
+    let current = |s: &Cell<Site>| {
+        let site = s.get();
+        (site.generation == m.generation && site.shape < Site::EMPTY.shape - 1).then_some(site)
+    };
+    let mut shapes = Vec::new();
+    for op in &c.code.ops {
+        if let crate::code::Op::SetProp(i) | crate::code::Op::DefineProp(i) = op
+            && let Some(site) = current(&c.sites[*i as usize])
+            && site.holder != u32::MAX
+        {
+            shapes.push(site.holder);
+        }
+    }
+    for s in &c.sites {
+        if let Some(mut site) = current(s) {
+            shapes.push(site.shape);
+            site.generation = m.generation.wrapping_add(1);
+            s.set(site);
+        }
+    }
+    m.shapes(&shapes);
 }
 
 impl Reaction {

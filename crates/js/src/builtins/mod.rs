@@ -114,6 +114,14 @@ impl Vm {
         }
     }
 
+    /// Tells machine code about a method.
+    pub(crate) fn knows(&mut self, o: Obj, name: &str, what: crate::jit::Known) {
+        let key = self.heap.key(name);
+        if let Ok(Value::Obj(f)) = self.get(o, key) {
+            self.known.insert(f, what);
+        }
+    }
+
     pub fn accessor(&mut self, o: Obj, key: Key, name: &str, get: Native, set: Option<Native>) {
         let g = self.native(&format!("get {name}"), 0, get);
         let s = set.map(|s| self.native(&format!("set {name}"), 1, s));

@@ -52,6 +52,7 @@ pub fn install(vm: &mut Vm) {
             ("entries", 0, |vm, c| iterator(vm, c, IterKind::ArrayEntries)),
         ],
     );
+    vm.knows(p, "push", crate::jit::Known::Push);
     let f = vm.method(p, "values", 0, |vm, c| iterator(vm, c, IterKind::ArrayValues));
     vm.define_hidden(p, k::ITERATOR, Value::Obj(f));
     let hidden = vm.alloc(None, Kind::Ordinary);

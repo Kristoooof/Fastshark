@@ -3,7 +3,10 @@
 use super::build::{ERROR, GO_ON};
 use crate::code::Op;
 use crate::convert::to_int32;
-use crate::value::Value;
+use crate::heap::NO_SHAPE;
+use crate::object::Kind;
+use crate::realm::Proto;
+use crate::value::{Obj, Value};
 use crate::vm::{Vm, number_math};
 use cranelift_codegen::ir::Type;
 use cranelift_codegen::ir::types::{F64, I64};
@@ -23,6 +26,16 @@ pub enum Helper {
     Step,
     Call,
     New,
+    /// A function from a number to a number.
+    Apply,
+    TextLen,
+    /// A character, or -1.
+    CharCode,
+    /// Adds to a list; the new length or -1.
+    Push,
+    /// Adds a property, where the shape afterwards is known. Whether it did.
+    AddSlot,
+    NewObject,
     /// The rest of a call that machine code began itself.
     Finish,
 }
@@ -34,6 +47,12 @@ impl Helper {
             Helper::Truthy => (&[I64, I64], Some(I64)),
             Helper::Same => (&[I64, I64, I64, I64], Some(I64)),
             Helper::Wrap => (&[F64], Some(I64)),
+            Helper::Apply => (&[I64, F64], Some(F64)),
+            Helper::TextLen => (&[I64, I64], Some(I64)),
+            Helper::CharCode => (&[I64, I64, I64], Some(I64)),
+            Helper::Push => (&[I64, I64, I64, I64], Some(I64)),
+            Helper::AddSlot => (&[I64, I64, I64, I64, I64], Some(I64)),
+            Helper::NewObject => (&[I64], Some(I64)),
             Helper::Rem | Helper::Pow => (&[F64, F64], Some(F64)),
             Helper::Step | Helper::Call | Helper::New | Helper::Finish => (&[I64, I64, I64], Some(I64)),
         }
@@ -50,6 +69,12 @@ impl Helper {
             Helper::Pow => pow as *const () as usize,
             Helper::Step => step as *const () as usize,
             Helper::Call => call as *const () as usize,
+            Helper::Apply => apply as *const () as usize,
+            Helper::TextLen => text_len as *const () as usize,
+            Helper::CharCode => char_code as *const () as usize,
+            Helper::Push => push as *const () as usize,
+            Helper::AddSlot => add_slot as *const () as usize,
+            Helper::NewObject => new_object as *const () as usize,
             Helper::New => new as *const () as usize,
             Helper::Finish => finish as *const () as usize,
         }
@@ -89,6 +114,51 @@ extern "C" fn rem(a: f64, b: f64) -> f64 {
 
 extern "C" fn pow(a: f64, b: f64) -> f64 {
     number_math(Op::Exp, a, b)
+}
+
+extern "C" fn apply(f: usize, n: f64) -> f64 {
+    // SAFETY: the address of such a function, from `Known::Of`.
+    let f = unsafe { std::mem::transmute::<usize, fn(f64) -> f64>(f) };
+    f(n)
+}
+
+extern "C" fn text_len(a: u64, b: u64) -> i64 {
+    if let Value::Str(s) = &*borrow(a, b) { s.len() as i64 } else { 0 }
+}
+
+extern "C" fn char_code(a: u64, b: u64, i: i64) -> i64 {
+    match &*borrow(a, b) {
+        Value::Str(s) if (0..s.len() as i64).contains(&i) => i64::from(s.unit(i as usize)),
+        _ => -1,
+    }
+}
+
+extern "C" fn push(vm: *mut Vm, o: u64, a: u64, b: u64) -> i64 {
+    // SAFETY: as in `guarded`; nothing here can panic.
+    let vm = unsafe { &mut *vm };
+    let o = Obj(o as u32);
+    let object = vm.heap.get(o);
+    if object.shape == NO_SHAPE || !object.extensible {
+        return -1;
+    }
+    let Kind::Array(items) = vm.heap.kind_mut(o) else { return -1 };
+    items.push(Value::clone(&borrow(a, b)));
+    let n = items.len() as i64;
+    vm.heap.debt += size_of::<Value>();
+    n
+}
+
+extern "C" fn add_slot(vm: *mut Vm, o: u64, shape: u64, a: u64, b: u64) -> i64 {
+    // SAFETY: as in `guarded`; nothing here can panic.
+    let vm = unsafe { &mut *vm };
+    vm.heap.add_cached(Obj(o as u32), shape as u32, Value::clone(&borrow(a, b))).into()
+}
+
+extern "C" fn new_object(vm: *mut Vm) -> i64 {
+    // SAFETY: as in `guarded`; nothing here can panic.
+    let vm = unsafe { &mut *vm };
+    let proto = vm.proto(Proto::Object);
+    i64::from(vm.heap.alloc(Some(proto), Kind::Ordinary).0)
 }
 
 /// Runs `f`. A bug in there must not go through machine code.

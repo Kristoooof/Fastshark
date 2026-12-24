@@ -8,15 +8,15 @@
 
 use super::help::{self, Helper};
 use super::layout::Layout;
-use super::seen;
+use super::{Known, seen};
 use crate::ast::FunctionKind;
 use crate::code::{Op, Special};
-use crate::object::{Kind, Linked, Site};
+use crate::object::{Element, Kind, Linked, Site};
 use crate::realm::k;
-use crate::value::Value as Js;
-use crate::vm::Vm;
+use crate::value::{Obj, Value as Js};
+use crate::vm::{LEXICAL, Vm};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::types::{F64, I8, I32, I64};
+use cranelift_codegen::ir::types::{F32, F64, I8, I32, I64};
 use cranelift_codegen::ir::{AbiParam, Block, Function, InstBuilder, MemFlags, SigRef, Signature, Value};
 use cranelift_codegen::isa::{CallConv, TargetIsa};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -166,6 +166,7 @@ pub struct Builder<'a, 'b> {
     error: Option<Block>,
     pc: usize,
     pub shapes_used: Vec<u32>,
+    pub objects_used: Vec<Obj>,
 }
 
 type Failed = &'static str;
@@ -203,7 +204,7 @@ pub fn build(
     linked: &Linked,
     plan: &Plan,
     seen: &dyn Fn(usize) -> u8,
-) -> Result<(Function, Vec<usize>, Vec<u32>), Failed> {
+) -> Result<(Function, Vec<usize>, Vec<u32>, Vec<Obj>), Failed> {
     let call_conv = t.isa.default_call_conv();
     let mut sig = Signature::new(call_conv);
     sig.params.extend([I64, I64, I64, I64].map(AbiParam::new));
@@ -219,9 +220,10 @@ pub fn build(
             continue;
         }
         let used = std::mem::take(&mut b.shapes_used);
+        let objects = std::mem::take(&mut b.objects_used);
         b.b.seal_all_blocks();
         b.b.finalize();
-        return Ok((f, entries, used));
+        return Ok((f, entries, used, objects));
     }
     Err("no agreement")
 }
@@ -263,6 +265,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             error: None,
             pc: 0,
             shapes_used: Vec::new(),
+            objects_used: Vec::new(),
         }
     }
 
@@ -1258,10 +1261,34 @@ impl<'a, 'b> Builder<'a, 'b> {
         };
         let is_length = self.linked.keys[i as usize] == k::LENGTH;
         let site = self.site(i);
+        let of_text = self.note() & seen::TYPED != 0 && v.ty() == Ty::Any;
+        if of_text && (is_length || site.is_some_and(|s| s.holder == u32::MAX)) {
+            let (a, b) = self.words(v, home);
+            let tag = self.tag_of(a);
+            let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(l.text));
+            self.or_else(ok, slow);
+            if is_length {
+                let n = self.call(Helper::TextLen, &[a, b.unwrap_or(a)]);
+                let n = self.b.ins().fcvt_from_sint(F64, n);
+                let bits = self.b.ins().bitcast(I64, mem_cast(), n);
+                return (self.b.ins().iconst(I64, i64::from(l.num)), bits);
+            }
+            // A method, from the prototype of all texts.
+            let proto = self.vm.proto(crate::realm::Proto::String);
+            let proto = self.b.ins().iconst(I32, i64::from(proto.0 as i32));
+            return self.property_of(proto, site, slow);
+        }
         if site.is_none() && !(is_length && self.note() == seen::NUM) {
             return dead(self);
         }
         let Some(o) = self.as_object(v, home, slow) else { return dead(self) };
+        self.property_of(o, site, slow)
+    }
+
+    /// Reads a property of an object, or the length of a list if nothing
+    /// else is known.
+    fn property_of(&mut self, o: Value, site: Option<Site>, slow: Block) -> (Value, Value) {
+        let l = self.l;
         let at = self.object(o);
         let Some(site) = site else {
             // The length of a list.
@@ -1294,6 +1321,78 @@ impl<'a, 'b> Builder<'a, 'b> {
             self.or_else(ok, slow);
         }
         (a, b)
+    }
+
+    fn get_global(&mut self, i: u32) {
+        let site = self.linked.sites[i as usize].get();
+        if site.shape == LEXICAL {
+            let id = self.b.ins().iconst(I32, i64::from(site.holder as i32));
+            return self.get_shared(|s| s.shared(id));
+        }
+        let global = self.vm.global.0 as i32;
+        if self.site(i).is_none() {
+            self.step(0, 1);
+            self.expect();
+            return;
+        }
+        self.read(0, |s, slow| {
+            let o = s.b.ins().iconst(I32, i64::from(global));
+            let site = s.site(i);
+            s.property_of(o, site, slow)
+        });
+    }
+
+    /// A property that is added to the object on the stack below the value.
+    fn define_prop(&mut self, i: u32) {
+        let n = self.stack.len();
+        let (o, v) = (self.stack[n - 2], self.stack[n - 1]);
+        let (Some(site), true) = (self.site(i), matches!(o.ty(), Ty::Any | Ty::Obj)) else {
+            self.step(2, 1);
+            return;
+        };
+        self.quiet_below(2);
+        let state = (self.locals.clone(), self.stack.clone());
+        let (slow, done) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let (home_o, home_v) = (self.home(n - 2), self.home(n - 1));
+        let x = self.as_object(o, home_o, slow).unwrap_or_else(|| unreachable!("checked"));
+        self.add_slot(x, site, v, home_v, slow);
+        self.drop_top();
+        self.b.ins().jump(done, &[]);
+        let after = (self.locals.clone(), self.stack.clone());
+        self.b.switch_to_block(slow);
+        (self.locals, self.stack) = state;
+        self.step(2, 1);
+        if let V::Obj(_) = o {
+            self.stack[n - 2] = o;
+        }
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        (self.locals, self.stack) = after;
+    }
+
+    /// Adds a property to an object of a certain shape.
+    fn add_slot(&mut self, o: Value, site: Site, v: V, home_v: usize, slow: Block) {
+        let at = self.object(o);
+        self.check_shape(at, site.shape, slow);
+        self.shapes_used.push(site.holder);
+        let (a, b) = self.words(v, home_v);
+        let zero = self.b.ins().iconst(I64, 0);
+        let vm = self.b.use_var(self.vm_ptr);
+        let shape = self.b.ins().iconst(I64, i64::from(site.holder));
+        let o = self.b.ins().uextend(I64, o);
+        let ok = self.call(Helper::AddSlot, &[vm, o, shape, a, b.unwrap_or(zero)]);
+        self.or_else(ok, slow);
+    }
+
+    /// Everything below the top values gets to its place in memory, so that
+    /// this does not depend on which way is taken.
+    fn quiet_below(&mut self, n: usize) {
+        for i in 0..self.stack.len() - n {
+            if self.stack[i].ty() == Ty::Any {
+                self.settle(i);
+            }
+        }
     }
 
     fn get_prop(&mut self, i: u32) {
@@ -1357,7 +1456,7 @@ impl<'a, 'b> Builder<'a, 'b> {
     fn set_prop(&mut self, i: u32) {
         let n = self.stack.len();
         let (o, v) = (self.stack[n - 2], self.stack[n - 1]);
-        let site = self.site(i).filter(|s| s.holder == u32::MAX);
+        let site = self.site(i);
         let (Some(site), true) = (site, matches!(o.ty(), Ty::Any | Ty::Obj)) else {
             self.step(2, 1);
             return;
@@ -1376,6 +1475,29 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.b.set_cold_block(slow);
         let (home_o, home_v) = (self.home(n - 2), self.home(n - 1));
         let x = self.as_object(o, home_o, slow).unwrap_or_else(|| unreachable!("checked"));
+        if site.holder != u32::MAX {
+            let vm = self.b.use_var(self.vm_ptr);
+            let e = self.b.ins().load(I32, mem(), vm, self.l.epoch);
+            let ok = self.b.ins().icmp_imm(IntCC::Equal, e, i64::from(site.epoch as i32));
+            self.or_else(ok, slow);
+            self.add_slot(x, site, v, home_v, slow);
+            let (a, b) = if v == V::Mem { self.load_words(home_v) } else { (x, x) };
+            self.stack.pop();
+            self.drop_top();
+            if v == V::Mem {
+                self.store_words(home_o, (a, Some(b)));
+            }
+            self.stack.push(v);
+            self.b.ins().jump(done, &[]);
+            let after = (self.locals.clone(), self.stack.clone());
+            self.b.switch_to_block(slow);
+            (self.locals, self.stack) = state;
+            self.step(2, 1);
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+            (self.locals, self.stack) = after;
+            return;
+        }
         let at = self.object(x);
         self.check_shape(at, site.shape, slow);
         let slots = self.b.ins().load(I64, mem(), at, self.l.slots + self.l.vec_ptr);
@@ -1479,17 +1601,181 @@ impl<'a, 'b> Builder<'a, 'b> {
         });
     }
 
-    /// Elements of typed arrays, through a helper that knows them.
+    /// Takes a value of a type that is known before. `fast` makes it, or the
+    /// interpreter does it if that jumps to the block it is given. If the
+    /// interpreter comes to another type, it goes on by itself.
+    fn either(&mut self, taken: usize, ty: Ty, slowly: Helper, fast: impl FnOnce(&mut Self, Block) -> V) {
+        self.quiet_below(taken);
+        let n = self.stack.len();
+        let state = (self.locals.clone(), self.stack.clone());
+        let (slow, done) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let v = fast(self, slow);
+        for _ in 0..taken {
+            self.drop_top();
+        }
+        let out = self.b.append_block_param(done, if ty == Ty::Num { F64 } else { I32 });
+        let x = if ty == Ty::Num { self.num(v) } else { self.int(v) };
+        self.b.ins().jump(done, &[x.into()]);
+        let after = (self.locals.clone(), self.stack.clone());
+
+        self.b.switch_to_block(slow);
+        (self.locals, self.stack) = state;
+        let argc = if slowly == Helper::Step { 0 } else { taken - 2 };
+        self.heavy(slowly, argc);
+        self.after_step(taken, 1);
+        let home = self.home(n - taken);
+        let (a, b) = self.load_words(home);
+        let tag = self.tag_of(a);
+        let want = i64::from(self.tag(ty));
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, want);
+        let e = self.exit(self.pc + 1, WRONG);
+        self.or_else(ok, e);
+        let x = match self.unpack(ty, a, b) {
+            V::Num(f) if ty == Ty::Int => {
+                let (i, ok) = self.exact_int(f);
+                self.or_else(ok, e);
+                i
+            }
+            V::Num(v) | V::Bool(v) | V::Obj(v) => v,
+            _ => unreachable!("only for these types"),
+        };
+        self.b.ins().jump(done, &[x.into()]);
+        self.b.switch_to_block(done);
+        (self.locals, self.stack) = after;
+        self.stack.push(match ty {
+            Ty::Num => V::Num(out),
+            Ty::Int => V::Int(out),
+            Ty::Bool => V::Bool(out),
+            _ => V::Obj(out),
+        });
+    }
+
+    /// The address of an element of a typed array.
+    fn typed_place(&mut self, e: Element, o: (V, usize), key: (V, usize), slow: Block) -> Option<Value> {
+        let l = self.l;
+        let x = self.as_object(o.0, o.1, slow)?;
+        let i = self.index(key.0, key.1, slow)?;
+        let at = self.object(x);
+        let kind = self.b.ins().uload8(I32, mem(), at, l.kind);
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, kind, i64::from(l.typed));
+        self.or_else(ok, slow);
+        let view = self.b.ins().load(I64, mem(), at, l.kind + l.boxed);
+        let have = self.b.ins().uload8(I32, mem(), view, l.typed_element);
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, have, e as i64);
+        self.or_else(ok, slow);
+        let n = self.b.ins().load(I64, mem(), view, l.typed_length);
+        let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, i, n);
+        self.or_else(ok, slow);
+        let buffer = self.b.ins().load(I32, mem(), view, l.typed_buffer);
+        let buffer = self.object(buffer);
+        let kind = self.b.ins().uload8(I32, mem(), buffer, l.kind);
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, kind, i64::from(l.buffer));
+        self.or_else(ok, slow);
+        let from = self.b.ins().load(I64, mem(), view, l.typed_offset);
+        let size = e.size() as i64;
+        let i = self.b.ins().imul_imm(i, size);
+        let from = self.b.ins().iadd(from, i);
+        let end = self.b.ins().iadd_imm(from, size);
+        let n = self.b.ins().load(I64, mem(), buffer, l.kind + l.list + l.vec_len);
+        let ok = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end, n);
+        self.or_else(ok, slow);
+        let bytes = self.b.ins().load(I64, mem(), buffer, l.kind + l.list + l.vec_ptr);
+        Some(self.b.ins().iadd(bytes, from))
+    }
+
     fn typed_index(&mut self) {
-        self.step(2, 1);
-        self.expect();
+        let n = self.stack.len();
+        let (o, key) = ((self.stack[n - 2], self.home(n - 2)), (self.stack[n - 1], self.home(n - 1)));
+        let fits = matches!(o.0.ty(), Ty::Any | Ty::Obj) && (key.0.is_number() || key.0.ty() == Ty::Any);
+        let e = self.linked.heat.element(self.pc).filter(|e| !matches!(e, Element::I64 | Element::U64));
+        let (Some(e), true) = (e, fits) else {
+            self.step(2, 1);
+            self.expect();
+            return;
+        };
+        let ty = if matches!(e, Element::U32 | Element::F32 | Element::F64) { Ty::Num } else { Ty::Int };
+        self.either(2, ty, Helper::Step, |s, slow| {
+            let at = s.typed_place(e, o, key, slow).unwrap_or_else(|| unreachable!("checked above"));
+            let i = s.b.ins();
+            match e {
+                Element::I8 => V::Int(i.sload8(I32, raw(), at, 0)),
+                Element::U8 | Element::U8Clamped => V::Int(i.uload8(I32, raw(), at, 0)),
+                Element::I16 => V::Int(i.sload16(I32, raw(), at, 0)),
+                Element::U16 => V::Int(i.uload16(I32, raw(), at, 0)),
+                Element::I32 => V::Int(i.load(I32, raw(), at, 0)),
+                Element::U32 => {
+                    let v = i.load(I32, raw(), at, 0);
+                    let v = s.b.ins().uextend(I64, v);
+                    V::Num(s.b.ins().fcvt_from_sint(F64, v))
+                }
+                Element::F32 => {
+                    let v = i.load(F32, raw(), at, 0);
+                    V::Num(s.b.ins().fpromote(F64, v))
+                }
+                _ => V::Num(i.load(F64, raw(), at, 0)),
+            }
+        });
+    }
+
+    fn set_typed(&mut self) {
+        let n = self.stack.len();
+        let (o, key) = ((self.stack[n - 3], self.home(n - 3)), (self.stack[n - 2], self.home(n - 2)));
+        let v = self.stack[n - 1];
+        let fits =
+            matches!(o.0.ty(), Ty::Any | Ty::Obj) && (key.0.is_number() || key.0.ty() == Ty::Any) && v.is_number();
+        let no = |e: &Element| !matches!(e, Element::I64 | Element::U64 | Element::U8Clamped);
+        let (Some(e), true) = (self.linked.heat.element(self.pc).filter(no), fits) else {
+            self.step(3, 1);
+            return;
+        };
+        self.quiet_below(1);
+        let state = (self.locals.clone(), self.stack.clone());
+        let (slow, done) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let at = self.typed_place(e, o, key, slow).unwrap_or_else(|| unreachable!("checked above"));
+        match e {
+            Element::F64 => {
+                let x = self.num(v);
+                self.b.ins().store(raw(), x, at, 0);
+            }
+            Element::F32 => {
+                let x = self.num(v);
+                let x = self.b.ins().fdemote(F32, x);
+                self.b.ins().store(raw(), x, at, 0);
+            }
+            e => {
+                let x = self.wrap(v);
+                match e.size() {
+                    1 => self.b.ins().istore8(raw(), x, at, 0),
+                    2 => self.b.ins().istore16(raw(), x, at, 0),
+                    _ => self.b.ins().store(raw(), x, at, 0),
+                };
+            }
+        }
+        self.stack.pop();
+        self.drop_top();
+        self.drop_top();
+        self.stack.push(v);
+        self.b.ins().jump(done, &[]);
+        let after = (self.locals.clone(), self.stack.clone());
+        self.b.switch_to_block(slow);
+        (self.locals, self.stack) = state;
+        self.step(3, 1);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        (self.locals, self.stack) = after;
     }
 
     fn set_index(&mut self) {
         let n = self.stack.len();
         let (o, key, v) = (self.stack[n - 3], self.stack[n - 2], self.stack[n - 1]);
         let is_list = matches!(o.ty(), Ty::Any | Ty::Obj) && (key.is_number() || key.ty() == Ty::Any);
-        if !is_list || self.note() & seen::TYPED != 0 {
+        if self.note() & seen::TYPED != 0 {
+            self.set_typed();
+            return;
+        }
+        if !is_list {
             self.step(3, 1);
             return;
         }
@@ -2027,6 +2313,14 @@ impl<'a, 'b> Builder<'a, 'b> {
                 self.leave(pc, GO_ON);
                 return Ok(false);
             }
+            Op::GetGlobal(i) | Op::GetGlobalOrUndefined(i) => self.get_global(i),
+            Op::NewObject => {
+                let vm = self.b.use_var(self.vm_ptr);
+                let o = self.call(Helper::NewObject, &[vm]);
+                let o = self.b.ins().ireduce(I32, o);
+                self.push(V::Obj(o));
+            }
+            Op::DefineProp(i) => self.define_prop(i),
             // The rest changes nothing but the top of the stack.
             _ => {
                 let Some((taken, given)) = help::effect(op) else { return Err("unknown instruction") };
@@ -2034,9 +2328,6 @@ impl<'a, 'b> Builder<'a, 'b> {
                     return Err("too few values");
                 }
                 self.step(taken, given);
-                if matches!(op, Op::GetGlobal(_) | Op::GetGlobalOrUndefined(_)) {
-                    self.expect();
-                }
             }
         }
         Ok(true)
@@ -2052,9 +2343,167 @@ impl<'a, 'b> Builder<'a, 'b> {
             let code = super::words::<_, 1>(&c.code)[0];
             return self.direct_call(argc, code, l);
         }
+        if let Some(f) = callee
+            && let Some(known) = self.vm.known.get(&f).copied()
+            && self.known_call(f, known, argc)
+        {
+            return;
+        }
         self.heavy(Helper::Call, argc);
         self.after_step(argc + 2, 1);
         self.expect();
+    }
+
+    /// Does a built-in function itself. False if it cannot.
+    fn known_call(&mut self, f: Obj, known: Known, argc: usize) -> bool {
+        let n = self.stack.len();
+        let args = n - argc;
+        let wide = self.note() & seen::WIDE != 0;
+        let needed = match known {
+            Known::Min | Known::Max | Known::Imul => 2,
+            _ => 1,
+        };
+        if argc != needed {
+            return false;
+        }
+        let a = self.stack[args];
+        let ty = match known {
+            Known::Push | Known::Imul | Known::CharCode => Ty::Int,
+            Known::Floor | Known::Ceil | Known::Trunc | Known::Round if !wide => Ty::Int,
+            Known::Min | Known::Max if Self::both_whole(a, self.stack[n - 1]) => Ty::Int,
+            Known::Abs if a.ty() == Ty::Int && !wide => Ty::Int,
+            _ => Ty::Num,
+        };
+        let is_text = matches!(known, Known::CharCode);
+        let numbers = if matches!(known, Known::Push) { n..n } else { args..n };
+        if self.stack[numbers.clone()].iter().any(|v| !v.is_number() && v.ty() != Ty::Any) {
+            return false;
+        }
+        let this = self.stack[args - 1];
+        if matches!(known, Known::Push) && !matches!(this.ty(), Ty::Any | Ty::Obj) || is_text && this.ty() != Ty::Any {
+            return false;
+        }
+        self.objects_used.push(f);
+        self.either(argc + 2, ty, Helper::Call, |s, slow| {
+            let callee = args - 2;
+            let home = s.home(callee);
+            let v = s.stack[callee];
+            let ok = match s.as_object(v, home, slow) {
+                Some(x) => s.b.ins().icmp_imm(IntCC::Equal, x, i64::from(f.0 as i32)),
+                None => s.b.ins().iconst(I8, 0),
+            };
+            s.or_else(ok, slow);
+            let mut given = [V::Undefined; 2];
+            for i in numbers {
+                let v = s.stack[i];
+                given[i - args] = if v.is_number() {
+                    v
+                } else {
+                    let home = s.home(i);
+                    let (a, b) = s.words(v, home);
+                    let tag = s.tag_of(a);
+                    let ok = s.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(s.l.num));
+                    s.or_else(ok, slow);
+                    V::Num(s.b.ins().bitcast(F64, mem_cast(), b.unwrap_or(a)))
+                };
+            }
+            s.known_result(known, given, this, slow, ty)
+        });
+        true
+    }
+
+    fn known_result(&mut self, known: Known, [a, b]: [V; 2], this: V, slow: Block, ty: Ty) -> V {
+        let whole = a.ty() == Ty::Int;
+        match known {
+            Known::Floor | Known::Ceil | Known::Trunc | Known::Round if whole => a,
+            Known::Floor | Known::Ceil | Known::Trunc | Known::Round => {
+                let x = self.num(a);
+                let r = match known {
+                    Known::Floor => self.b.ins().floor(x),
+                    Known::Ceil => self.b.ins().ceil(x),
+                    Known::Trunc => self.b.ins().trunc(x),
+                    _ => {
+                        // Halves go up. Between -0.5 and 0 it is -0, which
+                        // the other way knows about.
+                        let low = self.b.ins().floor(x);
+                        let rest = self.b.ins().fsub(x, low);
+                        let half = self.b.ins().f64const(0.5);
+                        let one = self.b.ins().f64const(1.0);
+                        let more = self.b.ins().fadd(low, one);
+                        let up = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, rest, half);
+                        let r = self.b.ins().select(up, more, low);
+                        let zero = self.b.ins().f64const(0.0);
+                        let ok = self.b.ins().fcmp(FloatCC::OrderedNotEqual, r, zero);
+                        let plus = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, x, zero);
+                        let ok = self.b.ins().bor(ok, plus);
+                        self.or_else(ok, slow);
+                        r
+                    }
+                };
+                if ty == Ty::Num {
+                    return V::Num(r);
+                }
+                let (i, ok) = self.exact_int(r);
+                self.or_else(ok, slow);
+                V::Int(i)
+            }
+            Known::Abs if ty == Ty::Int => {
+                let x = self.int(a);
+                let ok = self.b.ins().icmp_imm(IntCC::NotEqual, x, i64::from(i32::MIN));
+                self.or_else(ok, slow);
+                V::Int(self.b.ins().iabs(x))
+            }
+            Known::Abs => {
+                let x = self.num(a);
+                V::Num(self.b.ins().fabs(x))
+            }
+            Known::Sqrt => {
+                let x = self.num(a);
+                V::Num(self.b.ins().sqrt(x))
+            }
+            Known::Min | Known::Max if ty == Ty::Int => {
+                let (x, y) = (self.int(a), self.int(b));
+                let is_min = matches!(known, Known::Min);
+                V::Int(if is_min { self.b.ins().smin(x, y) } else { self.b.ins().smax(x, y) })
+            }
+            Known::Min | Known::Max => {
+                let (x, y) = (self.num(a), self.num(b));
+                let is_min = matches!(known, Known::Min);
+                V::Num(if is_min { self.b.ins().fmin(x, y) } else { self.b.ins().fmax(x, y) })
+            }
+            Known::Imul => {
+                let (x, y) = (self.wrap(a), self.wrap(b));
+                V::Int(self.b.ins().imul(x, y))
+            }
+            Known::Of(f) => {
+                let x = self.num(a);
+                let f = self.b.ins().iconst(I64, f as *const () as i64);
+                V::Num(self.call(Helper::Apply, &[f, x]))
+            }
+            Known::CharCode => {
+                let home = self.home(self.stack.len() - 2);
+                let (t, p) = self.words(this, home);
+                let i = self.index(a, 0, slow).unwrap_or(t);
+                let r = self.call(Helper::CharCode, &[t, p.unwrap_or(t), i]);
+                let ok = self.b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, r, 0);
+                self.or_else(ok, slow);
+                V::Int(self.b.ins().ireduce(I32, r))
+            }
+            Known::Push => {
+                let top = self.stack.len() - 1;
+                let (v, home) = (self.stack[top], self.home(top));
+                let home_o = self.home(top - 1);
+                let zero = self.b.ins().iconst(I64, 0);
+                let Some(o) = self.as_object(this, home_o, slow) else { return V::Const(0) };
+                let (a, b) = self.words(v, home);
+                let vm = self.b.use_var(self.vm_ptr);
+                let o = self.b.ins().uextend(I64, o);
+                let r = self.call(Helper::Push, &[vm, o, a, b.unwrap_or(zero)]);
+                let ok = self.b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, r, 0);
+                self.or_else(ok, slow);
+                V::Int(self.b.ins().ireduce(I32, r))
+            }
+        }
     }
 
     /// Calls the machine code of a function that is known.
@@ -2347,6 +2796,11 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.stack[top] = r;
         true
     }
+}
+
+/// Bytes of a buffer lie anywhere.
+fn raw() -> MemFlags {
+    MemFlags::new().with_notrap()
 }
 
 fn mem_cast() -> MemFlags {

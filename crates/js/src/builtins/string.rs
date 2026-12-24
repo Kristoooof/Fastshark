@@ -48,6 +48,7 @@ pub fn install(vm: &mut Vm) {
             ("valueOf", 0, value_of),
         ],
     );
+    vm.knows(p, "charCodeAt", crate::jit::Known::CharCode);
     let f = vm.method(p, "trimStart", 0, |vm, c| Ok(Value::Str(trim(&this_text(vm, c)?, true, false))));
     let key = vm.heap.key("trimLeft");
     vm.define_hidden(p, key, Value::Obj(f));

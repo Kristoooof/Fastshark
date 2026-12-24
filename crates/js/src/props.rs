@@ -677,11 +677,20 @@ impl Vm {
 
     #[inline]
     pub(crate) fn cached(&self, linked: &Linked, i: u32, v: &Value) -> Option<Value> {
-        let Value::Obj(o) = v else { return None };
+        let o = match v {
+            Value::Obj(o) => o,
+            Value::Str(_) => &self.protos[crate::realm::Proto::String as usize],
+            _ => return None,
+        };
         let object = self.heap.get(*o);
         let site = linked.sites[i as usize].get();
         if object.shape != site.shape || site.generation != self.heap.generation {
             // The length of arrays is asked for all the time.
+            if linked.keys[i as usize] == k::LENGTH
+                && let Value::Str(s) = v
+            {
+                return Some(Value::from(s.len()));
+            }
             if let Kind::Array(items) = &object.kind
                 && linked.keys[i as usize] == k::LENGTH
                 && object.shape != NO_SHAPE
@@ -703,10 +712,25 @@ impl Vm {
         }
     }
 
+    /// Methods of texts are found in their prototype, which is itself a text
+    /// and therefore odd, but not for ordinary names.
+    fn remember_text(&mut self, linked: &Linked, i: u32, key: Key) {
+        let o = self.protos[crate::realm::Proto::String as usize];
+        let object = self.heap.get(o);
+        if object.shape == NO_SHAPE || object.lazy {
+            return;
+        }
+        if let Some((slot, _)) = self.heap.slot_in_shape(object.shape, key) {
+            let (shape, generation, epoch) = (object.shape, self.heap.generation, self.heap.epoch);
+            linked.sites[i as usize].set(Site { shape, generation, epoch, holder: u32::MAX, slot: slot as u32 });
+        }
+    }
     pub(crate) fn get_named(&mut self, linked: &Linked, i: u32, v: &Value) -> Res {
         let key = linked.keys[i as usize];
         if let Value::Obj(o) = v {
             self.remember(linked, i, *o, key);
+        } else if let (Value::Str(_), false, None) = (v, key == k::LENGTH, key.as_index()) {
+            self.remember_text(linked, i, key);
         }
         self.scoped(std::slice::from_ref(v), |vm| vm.get_v(v, key))
     }

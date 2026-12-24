@@ -153,6 +153,8 @@ pub struct Vm {
     pub frames: Vec<Frame>,
     pc: usize,
     base: usize,
+    /// Built-in functions that machine code knows.
+    pub(crate) known: HashMap<Obj, crate::jit::Known>,
     /// Rounds of loops that machine code may run before it asks.
     pub(crate) budget: i32,
     /// Why machine code stopped.
@@ -232,6 +234,7 @@ impl Vm {
             frames: Vec::new(),
             pc: 0,
             base: 0,
+            known: HashMap::new(),
             budget: 0,
             machine_error: None,
             result: Value::Undefined,
@@ -730,6 +733,7 @@ impl Vm {
 
     pub fn collect(&mut self, extra: &[Value]) {
         let mut m = Marker::default();
+        m.generation = self.heap.generation;
         m.values(&self.stack);
         m.values(&self.temps);
         m.values(extra);
@@ -737,6 +741,7 @@ impl Vm {
         self.frames.iter().for_each(|f| f.trace(&mut m));
         self.protos.iter().for_each(|o| m.object(*o));
         m.object(self.global);
+        self.known.keys().for_each(|o| m.object(*o));
         self.lexicals.values().for_each(|(c, _)| m.cell(*c));
         self.symbols.values().for_each(|s| m.key(*s));
         self.rejected.iter().for_each(|o| m.object(*o));
@@ -1584,6 +1589,9 @@ impl Vm {
                         }
                     };
                     seen!(&v);
+                    if matches!(self.top(), Value::Str(_)) {
+                        linked.heat.note(self.pc - 1, seen::TYPED);
+                    }
                     if let Some(t) = self.stack.last_mut() {
                         *t = v;
                     }
@@ -1597,6 +1605,9 @@ impl Vm {
                         }
                     };
                     seen!(&f);
+                    if matches!(self.top(), Value::Str(_)) {
+                        linked.heat.note(self.pc - 1, seen::TYPED);
+                    }
                     let n = self.stack.len();
                     let o = std::mem::replace(&mut self.stack[n - 1], f);
                     self.push(o);
@@ -1623,9 +1634,9 @@ impl Vm {
                     };
                     seen!(&v);
                     if let Value::Obj(o) = &self.stack[n - 2]
-                        && matches!(self.heap.kind(*o), Kind::Typed(_))
+                        && let Kind::Typed(t) = self.heap.kind(*o)
                     {
-                        linked.heat.note(self.pc - 1, seen::TYPED);
+                        linked.heat.note_element(self.pc - 1, t.element);
                     }
                     if op == Op::GetIndex {
                         self.stack.truncate(n - 1);
@@ -1640,9 +1651,9 @@ impl Vm {
                 Op::SetIndex => {
                     let n = self.stack.len();
                     if let Value::Obj(o) = &self.stack[n - 3]
-                        && matches!(self.heap.kind(*o), Kind::Typed(_))
+                        && let Kind::Typed(t) = self.heap.kind(*o)
                     {
-                        linked.heat.note(self.pc - 1, seen::TYPED);
+                        linked.heat.note_element(self.pc - 1, t.element);
                     }
                     if !self.set_element(n) {
                         let [o, key, v] = [3, 2, 1].map(|i| self.stack[n - i].clone());

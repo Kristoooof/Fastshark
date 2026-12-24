@@ -157,6 +157,8 @@ pub struct Marker {
     /// Objects of the embedding program that live and die together.
     groups: Vec<Vec<Obj>>,
     group_of: HashMap<Obj, usize>,
+    /// `Heap::generation` while this is at work.
+    pub generation: u32,
 }
 
 impl Marker {
@@ -241,7 +243,7 @@ impl Heap {
             roots: HashMap::default(),
             atoms,
             epoch: 0,
-            generation: 0,
+            generation: 1,
             debt: 0,
             limit: MIN_LIMIT,
             live: 0,

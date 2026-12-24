@@ -3,7 +3,7 @@
 //! there is no machine code, only the interpreter.
 
 use crate::heap::{Heap, Object};
-use crate::object::{Closure, Kind};
+use crate::object::{Closure, Element, Kind, Typed};
 use crate::value::{CellId, Obj, Str, Value};
 use crate::vm::{Frame, Vm};
 use std::mem::MaybeUninit;
@@ -58,6 +58,13 @@ pub struct Layout {
     pub frame_pc: i32,
     pub frame_base: i32,
     pub frame_function: i32,
+    // Typed arrays.
+    pub typed: u8,
+    pub buffer: u8,
+    pub typed_buffer: i32,
+    pub typed_element: i32,
+    pub typed_offset: i32,
+    pub typed_length: i32,
 }
 
 /// The bytes of a value, the rest filled with a pattern.
@@ -130,6 +137,18 @@ fn find() -> Option<Layout> {
     if size_of::<Frame>() != 64 || !Frame::is_plain_when_zero() || !(0..=64).contains(&counted) {
         return None;
     }
+    let bytes: Vec<u8> = vec![1; 5];
+    let at = bytes.as_ptr() as u64;
+    let buffer = Kind::Buffer(bytes);
+    let w = words::<Kind, 4>(&buffer);
+    let same_place = w[(start + vec_ptr) as usize / 8] == at && w[(start + vec_len) as usize / 8] == 5;
+    let view = Box::new(Typed { buffer: Obj(0), element: Element::U8, offset: 0, length: 0 });
+    let at = std::ptr::from_ref(&*view) as u64;
+    let view = Kind::Typed(view);
+    let typed = first(&view);
+    if !same_place || place(&words::<Kind, 4>(&view), at) != Some(boxed) || size_of::<Element>() != 1 {
+        return None;
+    }
     let heap = |o: usize| (std::mem::offset_of!(Vm, heap) + o) as i32;
     let (cell_size, cell_value) = Heap::cell_layout()?;
     if size_of::<Option<Object>>() != size_of::<Object>() {
@@ -177,6 +196,12 @@ fn find() -> Option<Layout> {
         frame_pc: std::mem::offset_of!(Frame, pc) as i32,
         frame_base: std::mem::offset_of!(Frame, base) as i32,
         frame_function: std::mem::offset_of!(Frame, function) as i32,
+        typed,
+        buffer: first(&buffer),
+        typed_buffer: std::mem::offset_of!(Typed, buffer) as i32,
+        typed_element: std::mem::offset_of!(Typed, element) as i32,
+        typed_offset: std::mem::offset_of!(Typed, offset) as i32,
+        typed_length: std::mem::offset_of!(Typed, length) as i32,
     })
 }
 
