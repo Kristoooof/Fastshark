@@ -403,8 +403,7 @@ fn build(engine: &Engine, url: Url, source: &str, encoding: &'static Encoding, s
     let sources: Vec<(NodeId, SheetSource)> =
         all.filter_map(|n| Some((n, sheet_source(&doc, n, &base, &url, None)?))).collect();
     let loaded = parallel(&sources, |(_, s)| s.load(engine, &site, &url, &base));
-    let parts: Vec<(NodeId, u64, Sheets)> =
-        sources.iter().zip(loaded).map(|((n, s), l)| (*n, s.key(), l)).collect();
+    let parts: Vec<(NodeId, u64, Sheets)> = sources.iter().zip(loaded).map(|((n, s), l)| (*n, s.key(), l)).collect();
     let (sheets, shadows) = by_tree(&doc, parts.iter().map(|(n, _, l)| (*n, l)));
     Page {
         posted: false,
@@ -680,7 +679,11 @@ impl Page {
         let mut chars: HashSet<char> = HashSet::new();
         for n in styles.flat.walk(&self.doc) {
             if let Some(t) = self.doc.text(n)
-                && styles.flat.parent(&self.doc, n).and_then(|p| styles.get(p)).is_some_and(|s| s.display != Display::None)
+                && styles
+                    .flat
+                    .parent(&self.doc, n)
+                    .and_then(|p| styles.get(p))
+                    .is_some_and(|s| s.display != Display::None)
             {
                 chars.extend(t.chars());
             }

@@ -447,6 +447,8 @@ struct Raised<'f> {
     opacity: f32,
     clip: Rect,
     port: (f32, f32),
+    /// Its raised descendants stand in the same list.
+    flat: bool,
 }
 
 impl Painter<'_> {
@@ -478,17 +480,36 @@ impl Painter<'_> {
             let whole = Rect::new(area.x0, top.px(), size(layout.root.w), size(layout.height.max(layout.root.h)));
             pass.layers(canvas, l, whole, s, [0.0; 4], 1.0);
         }
-        pass.stacking_context(canvas, &layout.root, x, top, 1.0);
-        for c in &layout.fixed {
-            let (x, y) = (x + c.x * self.scale, y + c.y * self.scale);
-            pass.raise(canvas, &Raised { z: 0, frag: &c.frag, x, y, opacity: 1.0, clip: canvas.clip, port: pass.port });
-        }
+        let fixed = layout
+            .fixed
+            .iter()
+            .map(|c| {
+                let Child { x: cx, y: cy, frag } = c;
+                let (z, clip) = (frag.style.z_index.unwrap_or(0), canvas.clip);
+                let (x, y) = (x + cx * self.scale, y + cy * self.scale);
+                Raised { z, frag, x, y, opacity: 1.0, clip, port: pass.port, flat: false }
+            })
+            .collect();
+        pass.stacking_context(canvas, &layout.root, x, top, 1.0, fixed);
         canvas.clip = old;
     }
 }
 
+/// Whether a box is painted after the ordinary ones around it.
+pub fn is_raised(f: &Fragment) -> bool {
+    // Text fragments carry the style of the element they belong to.
+    f.is_box() && (f.style.is_positioned() || f.style.opacity < 1.0 || has_effects(f))
+}
+
+/// Whether nothing inside of a raised box can get between those outside.
+pub fn is_context(f: &Fragment) -> bool {
+    let s = &f.style;
+    let pinned = matches!(s.position, Position::Fixed | Position::Sticky);
+    pinned || s.is_positioned() && s.z_index.is_some() || s.opacity < 1.0 || has_effects(f)
+}
+
 /// Whether painting this box needs its own layer or coordinates.
-fn has_effects(f: &Fragment) -> bool {
+pub fn has_effects(f: &Fragment) -> bool {
     let s = &f.style;
     s.transform.is_some() || s.filter.is_some() || s.clip_path.is_some() || masks_content(f)
 }
@@ -502,11 +523,12 @@ fn masks_content(f: &Fragment) -> bool {
 }
 
 impl Pass<'_> {
-    fn stacking_context(&self, canvas: &mut Canvas, f: &Fragment, x: f32, y: f32, opacity: f32) {
+    fn stacking_context(&self, canvas: &mut Canvas, f: &Fragment, x: f32, y: f32, opacity: f32, fixed: Vec<Raised>) {
         let mut raised = Vec::new();
         let clip = canvas.clip;
         // First pass finds positioned descendants without painting anything.
         self.collect(f, x, y, opacity * f.style.opacity, clip, &mut raised, true);
+        raised.extend(fixed);
         raised.sort_by_key(|r| r.z);
         let split = raised.partition_point(|r| r.z < 0);
         if split > 0 {
@@ -526,17 +548,14 @@ impl Pass<'_> {
     fn raise(&self, canvas: &mut Canvas, r: &Raised) {
         let old = std::mem::replace(&mut canvas.clip, r.clip);
         let pass = Pass { port: r.port, ..*self };
-        if has_effects(r.frag) && !self.stencil {
+        if r.flat {
+            pass.flow(canvas, r.frag, r.x, r.y, r.opacity, true);
+        } else if has_effects(r.frag) && !self.stencil {
             pass.with_effects(canvas, r);
         } else {
-            pass.stacking_context(canvas, r.frag, r.x, r.y, r.opacity);
+            pass.stacking_context(canvas, r.frag, r.x, r.y, r.opacity, Vec::new());
         }
         canvas.clip = old;
-    }
-
-    fn is_raised(f: &Fragment) -> bool {
-        // Text fragments carry the style of the element they belong to.
-        f.is_box() && (f.style.is_positioned() || f.style.opacity < 1.0 || has_effects(f))
     }
 
     /// Paints a box that is transformed, filtered, clipped or masked.
@@ -548,7 +567,7 @@ impl Pass<'_> {
         if let Some(m) = matrix.filter(|m| plain && m[1] == 0.0 && m[2] == 0.0 && m[0] == m[3] && m[0] > 0.0) {
             // Moving and uniform scaling need no detour and stay sharp.
             let pass = Pass { scale: k * m[0], ..*self };
-            pass.stacking_context(canvas, f, r.x + m[4] * k, r.y + m[5] * k, r.opacity);
+            pass.stacking_context(canvas, f, r.x + m[4] * k, r.y + m[5] * k, r.opacity, Vec::new());
             return;
         }
         // A strongly blurred box is painted small and enlarged afterwards.
@@ -578,7 +597,7 @@ impl Pass<'_> {
         let (dx, dy) = (area.x0 as f32, area.y0 as f32);
         let (x, y) = (r.x / z - dx, r.y / z - dy);
         let pass = Pass { port: (self.port.0 / z - dy, self.port.1 / z - dy), scale: k, ..*self };
-        let mut layer = layer(area, |c| pass.stacking_context(c, f, x, y, 1.0));
+        let mut layer = layer(area, |c| pass.stacking_context(c, f, x, y, 1.0, Vec::new()));
         for filter in s.filter.iter().flat_map(|l| l.iter()) {
             match filter {
                 Filter::Blur(sigma) => pixels::blur(&mut layer, sigma * k),
@@ -648,14 +667,18 @@ impl Pass<'_> {
         for c in &f.children {
             let (cx, cy) = f.place(c, (x, y), self.scale, pass.port, self.scrolls);
             let s = &c.frag.style;
-            if Self::is_raised(&c.frag) {
+            if is_raised(&c.frag) {
                 // Absolutely positioned boxes escape the clip of ancestors
                 // that are not their containing block.
                 let escapes = s.position == Position::Absolute && !f.style.contains_absolute();
                 let clip = if escapes { clip } else { inner };
                 let z = if s.is_positioned() { s.z_index.unwrap_or(0) } else { 0 };
                 if self.visible(&c.frag, cx, cy, clip) {
-                    out.push(Raised { z, frag: &c.frag, x: cx, y: cy, opacity, clip, port: pass.port });
+                    let flat = !is_context(&c.frag);
+                    out.push(Raised { z, frag: &c.frag, x: cx, y: cy, opacity, clip, port: pass.port, flat });
+                    if flat {
+                        pass.collect(&c.frag, cx, cy, opacity, clip, out, false);
+                    }
                 }
             } else {
                 pass.collect(&c.frag, cx, cy, opacity, inner, out, false);
@@ -718,7 +741,7 @@ impl Pass<'_> {
             |c: &&Child| c.frag.style.float != Float::None && !matches!(c.frag.kind, FragmentKind::Text { .. });
         let blocks = f.children.iter().filter(|c| !is_float(c));
         for c in blocks.chain(f.children.iter().filter(is_float)) {
-            if !Self::is_raised(&c.frag) {
+            if !is_raised(&c.frag) {
                 let (cx, cy) = f.place(c, (x, y), self.scale, pass.port, self.scrolls);
                 pass.flow(canvas, &c.frag, cx, cy, opacity, true);
             }

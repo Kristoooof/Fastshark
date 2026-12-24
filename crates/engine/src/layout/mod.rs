@@ -209,10 +209,22 @@ impl Layout {
     pub fn hit(&self, x: f32, y: f32, scroll: f32, scrolls: &Scrolls) -> Hit {
         let mut h = Hit::default();
         let port = (0.0, self.viewport.height);
-        let fixed = self.fixed.iter().rev().any(|c| hit(&c.frag, (c.x, c.y), (x, y), port, scrolls, &mut h));
-        if !fixed {
-            hit(&self.root, (0.0, -scroll), (x, y), port, scrolls, &mut h);
-        }
+        let fixed = self
+            .fixed
+            .iter()
+            .map(|c| {
+                let Child { x, y, frag } = c;
+                Over {
+                    z: frag.style.z_index.unwrap_or(0),
+                    frag,
+                    at: (*x, *y),
+                    port,
+                    flat: false,
+                    scrollers: Vec::new(),
+                }
+            })
+            .collect();
+        hit_context(&self.root, (0.0, -scroll), (x, y), port, scrolls, fixed, &mut h);
         h
     }
 
@@ -319,7 +331,28 @@ impl Area {
     }
 }
 
-fn hit(f: &Fragment, at: (f32, f32), p: (f32, f32), port: (f32, f32), scrolls: &Scrolls, out: &mut Hit) -> bool {
+/// A box that lies above the ordinary ones, in the order of the painter.
+struct Over<'f> {
+    z: i32,
+    frag: &'f Fragment,
+    at: (f32, f32),
+    port: (f32, f32),
+    /// The raised boxes inside stand in the same list.
+    flat: bool,
+    /// Scrolled boxes around it, from the outside.
+    scrollers: Vec<(NodeId, (f32, f32))>,
+}
+
+/// What lies at `p` in a box that others cannot get into, from the top down.
+fn hit_context(
+    f: &Fragment,
+    at: (f32, f32),
+    p: (f32, f32),
+    port: (f32, f32),
+    scrolls: &Scrolls,
+    fixed: Vec<Over>,
+    out: &mut Hit,
+) -> bool {
     let mut p = p;
     if f.is_box()
         && let Some(m) = f.style.matrix(f.w, f.h)
@@ -328,27 +361,114 @@ fn hit(f: &Fragment, at: (f32, f32), p: (f32, f32), port: (f32, f32), scrolls: &
         let (x, y) = effects::map(back, p.0 - at.0, p.1 - at.1);
         p = (at.0 + x, at.1 + y);
     }
+    let mut over = Vec::new();
+    collect_over(f, at, p, port, scrolls, &mut Vec::new(), true, &mut over);
+    over.extend(fixed);
+    over.sort_by_key(|o| o.z);
+    let split = over.partition_point(|o| o.z < 0);
+    let below = over.drain(..split).collect::<Vec<_>>();
+    let top = |all: Vec<Over>, out: &mut Hit| {
+        all.into_iter().rev().any(|o| {
+            let found = if o.flat {
+                hit_flow(o.frag, o.at, p, o.port, scrolls, true, out)
+            } else {
+                hit_context(o.frag, o.at, p, o.port, scrolls, Vec::new(), out)
+            };
+            if found {
+                out.scrollers.extend(o.scrollers.into_iter().rev());
+            }
+            found
+        })
+    };
+    let found = top(over, out)
+        || hit_flow(f, at, p, port, scrolls, below.is_empty(), out)
+        || !below.is_empty() && (top(below, out) || hit_own(f, at, p, out));
+    if found && f.style.scroll && f.is_box() && out.scrollers.last().is_none_or(|s| s.0 != f.node) {
+        out.scrollers.push((f.node, f.scroll_range()));
+    }
+    found
+}
+
+fn is_inside(f: &Fragment, at: (f32, f32), p: (f32, f32)) -> bool {
+    let (x, y) = (p.0 - at.0, p.1 - at.1);
+    x >= 0.0 && y >= 0.0 && x < f.w && y < f.h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_over<'f>(
+    f: &'f Fragment,
+    at: (f32, f32),
+    p: (f32, f32),
+    port: (f32, f32),
+    scrolls: &Scrolls,
+    scrollers: &mut Vec<(NodeId, (f32, f32))>,
+    top: bool,
+    out: &mut Vec<Over<'f>>,
+) {
+    let clipped = f.style.clip && f.is_box() && !is_inside(f, at, p);
+    let scroll = f.style.scroll && f.is_box();
+    let port = if scroll { (at.1, at.1 + f.h) } else { port };
+    if scroll && !top {
+        scrollers.push((f.node, f.scroll_range()));
+    }
+    for c in &f.children {
+        let to = f.place(c, at, 1.0, port, scrolls);
+        let s = &c.frag.style;
+        if !crate::paint::is_raised(&c.frag) {
+            if !clipped {
+                collect_over(&c.frag, to, p, port, scrolls, scrollers, false, out);
+            }
+            continue;
+        }
+        // Like in the painter: such boxes escape the clip of other ancestors
+        // than their containing block.
+        if clipped && !(s.position == Position::Absolute && !f.style.contains_absolute()) {
+            continue;
+        }
+        let z = if s.is_positioned() { s.z_index.unwrap_or(0) } else { 0 };
+        let flat = !crate::paint::is_context(&c.frag);
+        out.push(Over { z, frag: &c.frag, at: to, port, flat, scrollers: scrollers.clone() });
+        if flat {
+            collect_over(&c.frag, to, p, port, scrolls, scrollers, false, out);
+        }
+    }
+    if scroll && !top {
+        scrollers.pop();
+    }
+}
+
+/// The same for what is in normal order.
+fn hit_flow(
+    f: &Fragment,
+    at: (f32, f32),
+    p: (f32, f32),
+    port: (f32, f32),
+    scrolls: &Scrolls,
+    own: bool,
+    out: &mut Hit,
+) -> bool {
     let (x, y) = (p.0 - at.0, p.1 - at.1);
     if x < f.ink[0] || y < f.ink[1] || x >= f.ink[2] || y >= f.ink[3] {
         return false;
     }
-    let inside = x >= 0.0 && y >= 0.0 && x < f.w && y < f.h;
-    if f.style.clip && f.is_box() && !inside {
+    if f.style.clip && f.is_box() && !is_inside(f, at, p) {
         return false;
     }
     let port = if f.style.scroll && f.is_box() { (at.1, at.1 + f.h) } else { port };
-    // Positioned children lie on top of the others.
-    let on_top = |c: &&Child| c.frag.is_box() && c.frag.style.is_positioned();
-    let mut order: Vec<&Child> = f.children.iter().rev().filter(on_top).collect();
-    order.sort_by_key(|c| std::cmp::Reverse(c.frag.style.z_index.unwrap_or(0)));
-    order.extend(f.children.iter().rev().filter(|c| !on_top(c)));
-    let mut found = order.into_iter().any(|c| hit(&c.frag, f.place(c, at, 1.0, port, scrolls), p, port, scrolls, out));
-    if !found && inside && !f.style.hidden && !f.style.untouchable && !matches!(f.kind, FragmentKind::Anonymous) {
-        out.node = Some(f.node);
-        found = true;
-    }
+    let mut children = f.children.iter().rev().filter(|c| !crate::paint::is_raised(&c.frag));
+    let found = children.any(|c| hit_flow(&c.frag, f.place(c, at, 1.0, port, scrolls), p, port, scrolls, true, out))
+        || own && hit_own(f, at, p, out);
     if found && f.style.scroll && f.is_box() {
         out.scrollers.push((f.node, f.scroll_range()));
+    }
+    found
+}
+
+fn hit_own(f: &Fragment, at: (f32, f32), p: (f32, f32), out: &mut Hit) -> bool {
+    let is_there = !f.style.hidden && !f.style.untouchable && !matches!(f.kind, FragmentKind::Anonymous);
+    let found = is_there && is_inside(f, at, p);
+    if found {
+        out.node = Some(f.node);
     }
     found
 }

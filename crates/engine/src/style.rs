@@ -493,7 +493,6 @@ pub struct Scopes {
     pub shadows: HashMap<NodeId, Vec<Arc<Stylesheet>>>,
 }
 
-
 struct Matches {
     ua: Vec<Match>,
     author: Vec<Match>,

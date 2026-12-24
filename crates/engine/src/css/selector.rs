@@ -454,7 +454,10 @@ impl<'a> Parser<'a> {
                         b'~' => (Combinator::LaterSibling, &s[1..]),
                         _ => (Combinator::Descendant, s),
                     };
-                    inner.push((c, Parser { src: s.trim(), pos: 0, depth: self.depth + 1, reach: Reach::Own }.selector()?));
+                    inner.push((
+                        c,
+                        Parser { src: s.trim(), pos: 0, depth: self.depth + 1, reach: Reach::Own }.selector()?,
+                    ));
                     pos = end + 1;
                 }
                 *spec += inner.iter().map(|(_, s)| s.specificity).max().unwrap_or(0);

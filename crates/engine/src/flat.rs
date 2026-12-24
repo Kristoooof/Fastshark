@@ -24,8 +24,7 @@ fn slots_in(doc: &Document, root: NodeId) -> HashMap<&str, NodeId> {
 pub fn slot_for(doc: &Document, id: NodeId) -> Option<NodeId> {
     let root = doc.shadow_root(doc.parent(id)?)?;
     let name = wanted_slot(doc, id)?;
-    doc.descendants(root)
-        .find(|n| doc.tag(*n) == Some("slot") && doc.attr(*n, "name").unwrap_or_default() == name)
+    doc.descendants(root).find(|n| doc.tag(*n) == Some("slot") && doc.attr(*n, "name").unwrap_or_default() == name)
 }
 
 fn wanted_slot(doc: &Document, id: NodeId) -> Option<&str> {

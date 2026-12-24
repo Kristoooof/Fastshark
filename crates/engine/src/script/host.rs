@@ -537,7 +537,11 @@ fn adopt(vm: &mut Vm, c: Call) -> Res {
     if w.adopted.get(&root).map_or(&[][..], |l| l) == all {
         return NOTHING;
     }
-    if all.is_empty() { w.adopted.remove(&root) } else { w.adopted.insert(root, all) };
+    if all.is_empty() {
+        w.adopted.remove(&root)
+    } else {
+        w.adopted.insert(root, all)
+    };
     made_changed(w, root);
     NOTHING
 }

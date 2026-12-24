@@ -446,7 +446,9 @@ impl DomBuilder {
         let mut all: Vec<NodeId> = doc.descendants(inside).filter(declares).collect();
         all.reverse();
         for t in all {
-            let Some(host) = self.doc.parent_element(t).filter(|h| self.doc.shadow_root(*h).is_none()) else { continue };
+            let Some(host) = self.doc.parent_element(t).filter(|h| self.doc.shadow_root(*h).is_none()) else {
+                continue;
+            };
             let root = self.attach_shadow(host);
             while let Some(c) = self.doc.first_child(t) {
                 self.insert(root, c, None);
