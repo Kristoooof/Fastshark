@@ -158,3 +158,15 @@ pub fn memory_of(id: u32) -> Option<usize> {
     let kb: usize = s.lines().find(|l| l.starts_with("Pss:"))?.split_whitespace().nth(1)?.parse().ok()?;
     Some(kb * 1024)
 }
+
+/// Gives free memory back to the system.
+pub fn release_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: may be called at any time from any thread.
+        unsafe { malloc_trim(0) };
+    }
+}

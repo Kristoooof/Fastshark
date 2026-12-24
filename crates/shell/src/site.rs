@@ -225,6 +225,7 @@ pub fn main() -> ExitCode {
     let Ok(ToSite::Hello(hello)) = wire::read(&mut from) else { return ExitCode::FAILURE };
     let client = Arc::new(Client { out: Mutex::new(to), waiting: Mutex::default(), next: AtomicU64::new(1) });
     client.send(&ToBrowser::Confined(confined));
+    let _ = fastshark_engine::RELEASE.set(os::release_memory);
     let (events, inbox) = channel();
     let tx = events.clone();
     // Lays out pages as well, which takes stack.

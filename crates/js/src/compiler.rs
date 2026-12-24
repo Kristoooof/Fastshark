@@ -170,31 +170,14 @@ fn new_code(name: Name, kind: FunctionKind, strict: bool, source: Arc<Source>, r
         is_async: false,
         is_generator: false,
         strict,
-        ops: Vec::new(),
-        consts: Vec::new(),
-        names: Vec::new(),
-        children: Vec::new(),
-        handlers: Vec::new(),
-        exits: Vec::new(),
-        templates: Vec::new(),
-        regexes: Vec::new(),
-        locals: 0,
         params: 0,
         length: 0,
-        rest: None,
         captures: Vec::new(),
         capture_names: Vec::new(),
-        local_names: Vec::new(),
-        wants_arguments: false,
-        boxed: Vec::new(),
-        specials: Vec::new(),
-        positions: Vec::new(),
         source,
         range,
-        global_vars: Vec::new(),
-        global_lexicals: Vec::new(),
-        module: None,
         lazy: None,
+        body: None,
     }
 }
 
@@ -431,7 +414,7 @@ impl Compiler {
         code.boxed = (0..captured.len() as u32).filter(|s| shared(*s) && !declared[*s as usize]).collect();
         code.wants_arguments = code.specials.iter().any(|s| s.0 == Special::Arguments);
         optimize(&mut code);
-        code
+        code.finished()
     }
 
     fn slot(&mut self, name: &str) -> u32 {
@@ -2411,8 +2394,11 @@ impl Compiler {
             kinds.push((kind, ready));
         }
         let (start, full) = (code.range.0, Default::default());
-        code.lazy = Some(Box::new(Lazy { skipped: l.clone(), start, kinds, own: own.is_some(), full }));
-        code
+        // The names are with the code already.
+        let skipped = Skipped { free: Vec::new(), ..*l };
+        kinds.shrink_to_fit();
+        code.lazy = Some(Box::new(Lazy { skipped, start, kinds, own: own.is_some(), full }));
+        code.finished()
     }
 
     fn yield_expr(&mut self, v: Option<&Expr>, delegate: bool) -> Result<()> {

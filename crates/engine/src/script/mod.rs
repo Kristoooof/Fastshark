@@ -1012,6 +1012,8 @@ fn event_loop(vm: &mut Vm, messages: &Receiver<Msg>) {
             Some(t) if t <= Instant::now() => {
                 w.rest();
                 w.quiet = None;
+                vm.heap.shrink();
+                crate::release_memory();
             }
             None if w.last.is_some() => w.quiet = Some(Instant::now() + REST_AFTER),
             _ => {}

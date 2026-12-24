@@ -422,3 +422,11 @@ pub fn memory_of(id: u32) -> Option<usize> {
     let ok = unsafe { GetProcessMemoryInfo(raw(&p), (&raw mut m).cast::<PROCESS_MEMORY_COUNTERS>(), size) };
     (ok != 0).then_some(m.PrivateUsage)
 }
+
+/// Gives free memory back to the system.
+pub fn release_memory() {
+    let what = HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version: 1, Flags: 0 };
+    // SAFETY: the structure belongs to this class. Without a heap it means all
+    // of them. Systems that do not know it do nothing.
+    unsafe { HeapSetInformation(null_mut(), HeapOptimizeResources, (&raw const what).cast(), size_of_val(&what)) };
+}

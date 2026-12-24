@@ -125,6 +125,9 @@ fn type_of(doc: &Document, n: NodeId) -> Option<Type> {
 fn compile(name: &str, text: &str, module: bool) -> Loaded {
     let source = Source::new(name, text);
     let code = parser::parse(&source.text, module).and_then(|p| compiler::compile(&p, source.clone()));
+    if source.text.len() > 1 << 20 {
+        crate::release_memory();
+    }
     code.map_err(|e| {
         let (line, column) = source.place(e.pos);
         format!("SyntaxError: {} ({name}:{line}:{column})", e.message)
@@ -476,7 +479,16 @@ fn advance(vm: &mut Vm, to: Ready) {
 impl World {
     /// When to look at the state of loading again without being asked.
     pub fn patience(&self) -> Option<Instant> {
-        if self.loader.has_work() {
+        let l = &self.loader;
+        let idle = l.queue.is_empty() && l.deferred.is_empty();
+        let calm = l.settled && l.waiting == 0 && self.loading_images == 0;
+        // `proceed` may have stopped to let the user in.
+        let next = match self.ready {
+            Ready::Loading => idle,
+            Ready::Interactive => idle && l.free.is_empty() && calm,
+            Ready::Complete => false,
+        };
+        if l.has_work() || next {
             return Some(Instant::now());
         }
         (self.ready == Ready::Interactive).then(|| self.started + PATIENCE + Duration::from_millis(5))

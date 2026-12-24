@@ -37,6 +37,17 @@ pub use url::Url;
 /// deep and each level takes a few recursive calls.
 pub const STACK_SIZE: usize = 32 << 20;
 
+/// Set by the program: hands memory that is free inside of this process back to
+/// the system. Allocators like to keep it.
+pub static RELEASE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// To be called after something large was thrown away.
+pub fn release_memory() {
+    if let Some(f) = RELEASE.get() {
+        f();
+    }
+}
+
 /// Fills `out` with unpredictable bytes. Returns whether that worked.
 pub fn random(out: &mut [u8]) -> bool {
     aws_lc_rs::rand::fill(out).is_ok()

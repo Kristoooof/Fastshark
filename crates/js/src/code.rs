@@ -443,6 +443,7 @@ pub struct ModuleInfo {
     pub lexicals: Vec<u32>,
 }
 
+/// A function, or a whole script.
 #[derive(Debug)]
 pub struct Code {
     pub name: Name,
@@ -450,6 +451,22 @@ pub struct Code {
     pub is_async: bool,
     pub is_generator: bool,
     pub strict: bool,
+    pub params: u32,
+    /// The `length` of the function.
+    pub length: u32,
+    pub captures: Vec<Capture>,
+    pub capture_names: Vec<Name>,
+    pub source: Arc<Source>,
+    pub range: (u32, u32),
+    /// Set if this only describes the function until its first call.
+    pub lazy: Option<Box<Lazy>>,
+    /// Missing in functions that only are described.
+    pub body: Option<Box<Body>>,
+}
+
+/// What it takes to run a function.
+#[derive(Debug, Default)]
+pub struct Body {
     pub ops: Vec<Op>,
     pub consts: Vec<Const>,
     /// Names of properties and globals, one entry per place that uses one.
@@ -462,13 +479,8 @@ pub struct Code {
     pub regexes: Vec<(Name, Name)>,
     /// Variables including parameters.
     pub locals: u32,
-    pub params: u32,
-    /// The `length` of the function.
-    pub length: u32,
     /// Gets all further arguments as an array.
     pub rest: Option<u32>,
-    pub captures: Vec<Capture>,
-    pub capture_names: Vec<Name>,
     pub local_names: Vec<Name>,
     /// Wants to see its arguments as an object.
     pub wants_arguments: bool,
@@ -477,15 +489,41 @@ pub struct Code {
     pub specials: Vec<(Special, u32)>,
     /// Instruction and position in the source, ascending.
     pub positions: Vec<(u32, u32)>,
-    pub source: Arc<Source>,
-    pub range: (u32, u32),
     /// Outside of functions: `var` and function names, and lexical names with
     /// whether they are constant.
     pub global_vars: Vec<Name>,
     pub global_lexicals: Vec<(Name, bool)>,
     pub module: Option<Box<ModuleInfo>>,
-    /// Set if this only describes the function until its first call.
-    pub lazy: Option<Box<Lazy>>,
+}
+
+impl std::ops::Deref for Code {
+    type Target = Body;
+    fn deref(&self) -> &Body {
+        static EMPTY: OnceLock<Body> = OnceLock::new();
+        match &self.body {
+            Some(b) => b,
+            None => EMPTY.get_or_init(Body::default),
+        }
+    }
+}
+
+impl std::ops::DerefMut for Code {
+    fn deref_mut(&mut self) -> &mut Body {
+        self.body.get_or_insert_default()
+    }
+}
+
+impl Body {
+    /// Growing lists have room to spare, which nobody needs any more.
+    fn shrink(&mut self) {
+        self.ops.shrink_to_fit();
+        self.consts.shrink_to_fit();
+        self.names.shrink_to_fit();
+        self.children.shrink_to_fit();
+        self.handlers.shrink_to_fit();
+        self.local_names.shrink_to_fit();
+        self.positions.shrink_to_fit();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -534,6 +572,13 @@ impl FunctionShape {
 }
 
 impl Code {
+    pub(crate) fn finished(mut self) -> Code {
+        self.captures.shrink_to_fit();
+        self.capture_names.shrink_to_fit();
+        self.body.iter_mut().for_each(|b| b.shrink());
+        self
+    }
+
     /// Position in the source of the instruction at `pc`.
     pub fn position(&self, pc: usize) -> u32 {
         let i = self.positions.partition_point(|p| p.0 as usize <= pc);
