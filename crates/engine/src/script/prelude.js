@@ -35,8 +35,8 @@ class Event {
     this.bubbles = !!(init && init.bubbles);
     this.cancelable = !!(init && init.cancelable);
     this.composed = !!(init && init.composed);
-    this.timeStamp = performance.now();
-    this[S] = { target: null, current: null, phase: 0, stop: false, now: false, prevented: false, passive: false, path: [], trusted: false, busy: false };
+    this.timeStamp = $.now();
+    this[S] = { target: null, current: null, phase: 0, stop: false, now: false, prevented: false, passive: false, path: null, inline: false, trusted: false, busy: false };
   }
   get target() { return this[S].target; }
   get srcElement() { return this[S].target; }
@@ -51,7 +51,7 @@ class Event {
   stopPropagation() { this[S].stop = true; }
   stopImmediatePropagation() { this[S].stop = this[S].now = true; }
   preventDefault() { if (this.cancelable && !this[S].passive) this[S].prevented = true; }
-  composedPath() { return this[S].path.slice(); }
+  composedPath() { const p = this[S].path; return p ? p.slice() : []; }
   initEvent(type, bubbles, cancelable) { this.type = String(type); this.bubbles = !!bubbles; this.cancelable = !!cancelable; }
 }
 constants(Event, { NONE: 0, CAPTURING_PHASE: 1, AT_TARGET: 2, BUBBLING_PHASE: 3 });
@@ -165,20 +165,21 @@ const report = error => {
 
 // Counts what listeners threw.
 let troubles = 0;
-const invoke = (t, e, state, capture, trusted) => {
-  const list = t[LISTENERS] && t[LISTENERS][e.type];
-  const inline = !capture && handlerOf(t, e.type);
+const invoke = (t, e, type, state, capture, trusted) => {
+  const all = t[LISTENERS], list = all && all[type];
+  const inline = !capture && (state.inline || t[HANDLERS]) ? handlerOf(t, type) : null;
   if (!list && !inline) return;
   state.current = t;
   if (list) for (const l of list) {
     if (l.capture !== capture || l.removed) continue;
-    if (l.once) t.removeEventListener(e.type, l.callback, l.capture);
+    if (l.once) t.removeEventListener(type, l.callback, l.capture);
     state.passive = l.passive;
     try {
       if (typeof l.callback === 'function') l.callback.call(t, e);
       else l.callback.handleEvent(e);
     } catch (x) { troubles++; report(x); }
     if (trusted) $.jobs();
+    state.inline = $.isInline(type); // it may have written markup
     if (state.now) break;
   }
   state.passive = false;
@@ -221,38 +222,43 @@ const shadyPath = (target, e) => {
   return path;
 };
 const shadyDispatch = (target, e, trusted) => {
-  const state = e[S], path = shadyPath(target, e), own = e.relatedTarget;
+  const state = e[S], type = e.type, path = shadyPath(target, e), own = e.relatedTarget;
+  state.inline = $.isInline(type);
   state.path = path.map(p => p.t);
   state.busy = true;
-  const go = (p, capture) => { state.target = p.seen; if (own) e.relatedTarget = p.related; state.phase = p.t === p.seen ? 2 : capture ? 1 : 3; invoke(p.t, e, state, capture, trusted); };
+  const go = (p, capture) => { state.target = p.seen; if (own) e.relatedTarget = p.related; state.phase = p.t === p.seen ? 2 : capture ? 1 : 3; invoke(p.t, e, type, state, capture, trusted); };
   for (let i = path.length - 1; i >= 0 && !state.stop; i--) go(path[i], true);
   for (let i = 0; i < path.length && !state.stop; i++) if (e.bubbles || path[i].t === path[i].seen) go(path[i], false);
   if (path.length) { state.target = path[path.length - 1].seen; if (own) e.relatedTarget = path[path.length - 1].related; }
   state.phase = 0;
-  state.current = null;
+  state.current = state.path = null;
   state.busy = state.stop = state.now = false;
   return !state.prevented;
 };
 
 // `way` is where an event goes that is not about nodes.
 const dispatch = (target, e, trusted, way) => {
-  if ($.isNode(target) && $.hasShadows()) return shadyDispatch(target, e, trusted);
-  const state = e[S];
+  const isNode = $.isNode(target);
+  if (isNode && $.hasShadows()) return shadyDispatch(target, e, trusted);
+  const state = e[S], type = e.type, path = way || (isNode ? $.pathOf(target, type !== 'load') : [target]);
   state.target = target;
-  const path = way || [target];
-  if ($.isNode(target)) {
-    for (let n = target; (n = n.parentNode);) path.push(n);
-    if (path[path.length - 1] === doc && e.type !== 'load') path.push(window);
-  }
   state.path = path;
+  state.inline = $.isInline(type);
   state.busy = true;
-  for (let i = path.length - 1; i > 0 && !state.stop; i--) { state.phase = 1; invoke(path[i], e, state, true, trusted); }
+  // Most of those on the way do not listen. Whoever runs may change that.
+  for (let i = path.length - 1; i > 0 && !state.stop; i--) {
+    const t = path[i], all = t[LISTENERS];
+    if (all && all[type]) { state.phase = 1; invoke(t, e, type, state, true, trusted); }
+  }
   state.phase = 2;
-  if (!state.stop) invoke(target, e, state, true, trusted);
-  if (!state.stop) invoke(target, e, state, false, trusted);
-  if (e.bubbles) for (let i = 1; i < path.length && !state.stop; i++) { state.phase = 3; invoke(path[i], e, state, false, trusted); }
+  if (!state.stop) invoke(target, e, type, state, true, trusted);
+  if (!state.stop) invoke(target, e, type, state, false, trusted);
+  if (e.bubbles) for (let i = 1; i < path.length && !state.stop; i++) {
+    const t = path[i], all = t[LISTENERS];
+    if (all && all[type] || state.inline || t[HANDLERS]) { state.phase = 3; invoke(t, e, type, state, false, trusted); }
+  }
   state.phase = 0;
-  state.current = null;
+  state.current = state.path = null;
   state.busy = state.stop = state.now = false;
   return !state.prevented;
 };

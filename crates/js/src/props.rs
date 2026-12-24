@@ -838,10 +838,29 @@ impl Vm {
         if v.is_empty() { std::ptr::null() } else { v }
     }
 
+    /// The same for `o[key]` with a symbol or a text.
+    fn quick_name(&mut self, linked: &Linked, pc: usize) -> Res<bool> {
+        let [.., Value::Obj(o), key @ (Value::Sym(_) | Value::Str(_))] = &self.stack[..] else { return Ok(false) };
+        let (o, key) = (*o, key.clone());
+        let key = self.to_key(&key)?;
+        let v = match self.known_place(o, key) {
+            Some(Some(Value::Accessor(..))) | None => return Ok(false),
+            Some(v) => v.cloned().unwrap_or_default(),
+        };
+        linked.heat.note(pc, crate::jit::seen::of(&v));
+        self.stack.truncate(self.stack.len() - 2);
+        self.set_pc(pc + 1);
+        self.stack.push(v);
+        Ok(true)
+    }
+
     /// Reads a property of an object for machine code, if somebody has done
     /// that before for one of the same kind. Many places see many kinds.
     pub(crate) fn quick_miss(&mut self, linked: &Linked, pc: usize) -> Res<bool> {
         use crate::code::Op;
+        if linked.code.ops[pc] == Op::GetIndex {
+            return self.quick_name(linked, pc);
+        }
         let (o, i, taken) = match linked.code.ops[pc] {
             Op::GetProp(i) => (self.stack.last(), i, true),
             Op::GetLocalProp(a, i) => (self.stack.get(self.base() + a as usize), i.into(), false),
@@ -855,9 +874,9 @@ impl Vm {
         let v = if from.is_null() {
             match self.known_place(o, key) {
                 Some(Some(Value::Accessor(Some(g), _))) => {
-                    let g = Value::Obj(*g);
+                    let g = *g;
                     self.set_pc(pc + 1);
-                    self.call(&g, Value::Obj(o), &[])?
+                    self.ask_function(g, o)?
                 }
                 Some(Some(Value::Accessor(None, _))) | None => return Ok(false),
                 Some(v) => v.cloned().unwrap_or_default(),

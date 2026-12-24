@@ -2,7 +2,7 @@
 
 use super::{World, hook, world};
 use crate::css::selector::{self, Selector};
-use crate::dom::{Document, NodeId};
+use crate::dom::{Document, Finder, NodeId};
 use crate::html;
 
 use fastshark_js::heap::Flags;
@@ -42,8 +42,8 @@ pub fn text_value(s: &str) -> Value {
 /// The object of a node; always the same one.
 pub fn wrap(vm: &mut Vm, id: NodeId) -> Value {
     let w = world(vm);
-    if let Some(o) = w.wrappers.get(&id.0) {
-        return Value::Obj(*o);
+    if let Some(o) = w.wrappers.get(id.0) {
+        return Value::Obj(o);
     }
     let proto = w.proto_of(id);
     let o = vm.alloc(proto, Kind::Host(&NODE, u64::from(id.0)));
@@ -195,9 +195,28 @@ impl World {
         {
             return Some(self.by_id(id).into_iter().collect());
         }
+        // Many ask the same again and again.
+        if self.found.0 != self.dom.changes() {
+            self.found.0 = self.dom.changes();
+            self.found.1.clear();
+        }
+        if let Some((_, l)) = self.found.1.iter().find(|(k, _)| k.0 == root && k.1 == first && *k.2 == *text) {
+            return Some(l.clone());
+        }
         let list = self.selector(text)?;
+        let l = self.search(root, &list, text.contains(":scope"), first);
+        if list.iter().all(Selector::is_lasting) && l.len() < 2000 {
+            if self.found.1.len() == 16 {
+                self.found.1.pop_front();
+            }
+            self.found.1.push_back(((root, first, text.into()), l.clone()));
+        }
+        Some(l)
+    }
+
+    fn search(&self, root: NodeId, list: &[Selector], scope: bool, first: bool) -> Vec<NodeId> {
         let scoped;
-        let state = if text.contains(":scope") {
+        let state = if scope {
             let mut s = crate::State::clone(&self.session.state);
             s.scope = Some(root);
             scoped = s;
@@ -206,17 +225,31 @@ impl World {
             &self.session.state
         };
         let doc = self.doc();
+        let all = doc.descendants(root);
+        let limit = if first { 1 } else { usize::MAX };
+        if let [one] = list
+            && one.pseudo.is_none()
+            && let Some((mark, is_all)) = one.mark()
+        {
+            let f = Finder::new(doc, mark);
+            return all.filter(|n| f.has(*n) && (is_all || one.matches(doc, *n, state))).take(limit).collect();
+        }
         let hit =
             |n: &NodeId| doc.is_element(*n) && list.iter().any(|s| s.pseudo.is_none() && s.matches(doc, *n, state));
-        let all = doc.descendants(root).filter(hit);
-        Some(if first { all.take(1).collect() } else { all.collect() })
+        all.filter(hit).take(limit).collect()
     }
 
     pub fn by_id(&mut self, id: &str) -> Option<NodeId> {
         if id.is_empty() {
             return None;
         }
-        if let Some(n) = self.ids.get(id)
+        let count = self.dom.with_id(id);
+        if count == 0 {
+            return None;
+        }
+        // With several of them it matters which one comes first.
+        if count == 1
+            && let Some(n) = self.ids.get(id)
             && (n.0 as usize) < self.doc().len()
             && self.doc().attr(*n, "id") == Some(id)
             && self.doc().top(*n) == Document::ROOT
@@ -300,7 +333,7 @@ pub fn remove(vm: &mut Vm, id: NodeId) {
             full |= w.full && w.dom.doc.attr(n, "data-fastshark-fullscreen").is_some();
             sheets |= matches!(tag, "style" | "link");
             focus |= w.session.state.focus == Some(n);
-            if matches!(tag, "video" | "audio") && w.wrappers.contains_key(&n.0) {
+            if matches!(tag, "video" | "audio") && w.wrappers.get(n.0).is_some() {
                 films.push(n);
             }
             if w.customs.contains_key(tag) {
@@ -497,7 +530,7 @@ fn style_changed(vm: &mut Vm, id: NodeId) {
     let w = world(vm);
     w.sheets_moved(id);
     w.rules.remove(&id);
-    if w.wrappers.contains_key(&id.0) {
+    if w.wrappers.get(id.0).is_some() {
         let e = wrap(vm, id);
         let _ = hook(vm, "sheetReset", &[e]);
     }
@@ -542,7 +575,7 @@ fn set_text_content(vm: &mut Vm, id: NodeId, text: &str) -> Res<()> {
     // Frameworks update a single text again and again.
     if let Some(only) = doc.first_child(id).filter(|c| doc.next(*c).is_none() && doc.text(*c).is_some())
         && !world(vm).observing
-        && !world(vm).wrappers.contains_key(&only.0)
+        && world(vm).wrappers.get(only.0).is_none()
         && !text.is_empty()
     {
         set_text(vm, only, text);

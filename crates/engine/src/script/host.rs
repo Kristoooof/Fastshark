@@ -355,6 +355,31 @@ fn for_window(vm: &mut Vm, c: Call) -> Res {
 }
 
 /// The text of an attribute like `onclick`.
+/// Whether some element had a handler for this kind of event in its markup.
+fn is_inline(vm: &mut Vm, c: Call) -> Res {
+    if world(vm).inline.is_empty() {
+        return Ok(Value::Bool(false));
+    }
+    let kind = arg_text(vm, c, 0)?;
+    Ok(Value::Bool(world(vm).inline.contains(&kind)))
+}
+
+/// A node with all above it, and the window behind the document if asked for.
+fn path_of(vm: &mut Vm, c: Call) -> Res {
+    let to_window = vm.arg(c, 1).truthy();
+    let start = node(vm, c, 0);
+    let mut out = Vec::new();
+    let mut at = start;
+    while let Some(n) = at {
+        out.push(wrap(vm, n));
+        at = world(vm).doc().parent(n);
+        if at.is_none() && n == Document::ROOT && to_window {
+            out.push(Value::Obj(vm.global));
+        }
+    }
+    Ok(Value::Obj(vm.new_array(out)))
+}
+
 fn inline(vm: &mut Vm, c: Call) -> Res {
     let v = vm.arg(c, 1);
     let name = vm.to_str(&v)?;
@@ -1555,6 +1580,8 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("listens", 1, listens),
         ("forWindow", 1, for_window),
         ("inline", 2, inline),
+        ("isInline", 1, is_inline),
+        ("pathOf", 2, path_of),
         ("lists", 2, lists),
         ("create", 1, create),
         ("custom", 3, custom),

@@ -330,3 +330,41 @@ fn loose_nodes_do_not_matter() {
         </script>";
     assert_eq!(console(html), ["12"]);
 }
+
+/// Searching has short cuts, asking a single element has none.
+#[test]
+fn searching_agrees_with_asking() {
+    let html = "<!doctype html><title>t</title><body class='a  b'><div id=x></div><script>
+        let seed = 7;
+        const random = n => (seed = seed * 48271 % 2147483647) % n;
+        const tags = ['div', 'p', 'B', 'svg'], names = ['a', 'b', 'c', 'a b', ' b\\tc ', 'ab', ''];
+        const queries = ['.a', '#x', 'p', 'b.a', '.a .b', '.c > p', '#x .a', ':not(.a)', 'p:first-child', '.b + p',
+          '*', '.a, .b', '[title]', '.ab:empty', 'div p.c', '[class=\"a b\"]'];
+        const all = [document.body];
+        let wrong = 0, found = 0;
+        for (let i = 0; i < 1500; i++) {
+          const at = all[random(all.length)];
+          switch (random(6)) {
+            case 0: case 1: {
+              const e = document.createElement(tags[random(4)]);
+              at.append(e); all.push(e); break;
+            }
+            case 2: at.className = names[random(7)]; break;
+            case 3: at.id = random(2) ? 'x' : ''; break;
+            case 4: random(2) ? at.toggleAttribute('title') : at.removeAttribute('class'); break;
+            case 5: if (at !== document.body && random(3) == 0) at.remove(); break;
+          }
+          const q = queries[random(queries.length)], root = random(3) ? document : at;
+          const right = [...root.getElementsByTagName('*')].filter(e => e.matches(q));
+          for (let twice = 0; twice < 2; twice++) {
+            const l = [...root.querySelectorAll(q)];
+            if (l.length != right.length || l.some((e, i) => e !== right[i])) wrong++;
+            if (root.querySelector(q) !== (right[0] ?? null)) wrong++;
+          }
+          found += right.length;
+        }
+        console.log(wrong, found > 5000);
+        console.log('finished');
+        </script>";
+    assert_eq!(console(html), ["0 true"]);
+}

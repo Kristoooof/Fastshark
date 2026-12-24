@@ -29,7 +29,7 @@ use crate::socket;
 use crate::state::{self, Control};
 use crate::style::{Dirty, StyleTree};
 use crate::{STACK_SIZE, State, time};
-use fastshark_js::heap::{HashMap as FastMap, Marker};
+use fastshark_js::heap::Marker;
 use fastshark_js::object::Res;
 use fastshark_js::value::{Obj, Value};
 use fastshark_js::vm::Vm;
@@ -294,7 +294,10 @@ pub(crate) struct World {
     documents: HashSet<NodeId>,
     /// Contents of `<template>` elements.
     contents: HashMap<NodeId, NodeId>,
-    wrappers: FastMap<u32, Obj>,
+    wrappers: Wrappers,
+    /// What was searched for since the last change of the document, whose
+    /// number comes first.
+    found: (u64, VecDeque<(Search, Vec<NodeId>)>),
     protos: HashMap<Box<str>, Obj>,
     lists: [Option<Obj>; 2],
     style_proto: Option<Obj>,
@@ -466,7 +469,8 @@ fn run(
         session: Session::default(),
         documents: HashSet::new(),
         contents: HashMap::new(),
-        wrappers: FastMap::default(),
+        wrappers: Wrappers::default(),
+        found: Default::default(),
         protos: HashMap::new(),
         lists: [None; 2],
         style_proto: None,
@@ -593,24 +597,55 @@ fn trace(vm: &Vm, m: &mut Marker) {
     w.customs.values().for_each(|c| m.object(c.0));
     w.lists.iter().chain([&w.style_proto]).flatten().for_each(|o| m.object(*o));
     let mut groups: HashMap<NodeId, Vec<Obj>> = HashMap::new();
-    for (n, o) in &w.wrappers {
-        groups.entry(w.owner(NodeId(*n))).or_default().push(*o);
+    for (n, o) in w.wrappers.iter() {
+        groups.entry(w.owner(NodeId(n))).or_default().push(o);
     }
     for (top, all) in groups {
         if top == Document::ROOT { all.iter().for_each(|o| m.object(*o)) } else { m.group(all) }
     }
 }
 
+/// Where somebody searched, whether for the first one only, and for what.
+type Search = (NodeId, bool, Box<str>);
+
+/// The objects that scripts know nodes by, by the number of the node.
+#[derive(Default)]
+struct Wrappers(Vec<Option<Obj>>);
+
+impl Wrappers {
+    fn get(&self, node: u32) -> Option<Obj> {
+        self.0.get(node as usize).copied().flatten()
+    }
+
+    fn insert(&mut self, node: u32, o: Obj) {
+        let i = node as usize;
+        if i >= self.0.len() {
+            self.0.resize(i + 1, None);
+        }
+        self.0[i] = Some(o);
+    }
+
+    fn remove(&mut self, node: u32) {
+        if let Some(o) = self.0.get_mut(node as usize) {
+            *o = None;
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u32, Obj)> + '_ {
+        self.0.iter().enumerate().filter_map(|(i, o)| o.map(|o| (i as u32, o)))
+    }
+}
+
 /// Forgets trees that nobody can reach any more.
 fn collected(vm: &mut Vm) {
     let Some(w) = world_ref(vm) else { return };
-    let dead: Vec<u32> = w.wrappers.iter().filter(|(_, o)| !vm.heap.is_live(**o)).map(|(n, _)| *n).collect();
+    let dead: Vec<u32> = w.wrappers.iter().filter(|(_, o)| !vm.heap.is_live(*o)).map(|(n, _)| n).collect();
     let w = world(vm);
     for n in &dead {
-        w.wrappers.remove(n);
+        w.wrappers.remove(*n);
     }
     let tops: HashSet<NodeId> = dead.iter().map(|n| w.owner(NodeId(*n))).filter(|t| *t != Document::ROOT).collect();
-    let alive: HashSet<NodeId> = w.wrappers.keys().map(|n| w.owner(NodeId(*n))).collect();
+    let alive: HashSet<NodeId> = w.wrappers.iter().map(|(n, _)| w.owner(NodeId(n))).collect();
     for t in tops.difference(&alive) {
         w.free(*t);
     }
@@ -667,7 +702,7 @@ impl World {
 
     /// Frees a removed tree at once if no script has seen anything of it.
     fn free_unknown(&mut self, top: NodeId) {
-        let known = |n: NodeId| self.wrappers.contains_key(&n.0) || self.contents.contains_key(&n);
+        let known = |n: NodeId| self.wrappers.get(n.0).is_some() || self.contents.contains_key(&n);
         if !std::iter::once(top).chain(self.doc().deep(top)).any(known) {
             self.free(top);
         }

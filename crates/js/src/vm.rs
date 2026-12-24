@@ -1110,6 +1110,23 @@ impl Vm {
         }
     }
 
+    /// Calls the function behind a property of `o`. Most of them are built in.
+    pub(crate) fn ask_function(&mut self, g: Obj, o: Obj) -> Res {
+        let run = match self.heap.kind(g) {
+            Kind::Native(n) if self.nested <= self.limits.native => n.f,
+            _ => return self.call(&Value::Obj(g), Value::Obj(o), &[]),
+        };
+        self.breathe()?;
+        let (at, temps) = (self.stack.len(), self.temps.len());
+        self.stack.extend([Value::Obj(g), Value::Obj(o)]);
+        self.native_depth += 1;
+        let r = run(self, Call { base: at + 2, argc: 0, callee: g, new_target: None });
+        self.native_depth -= 1;
+        self.temps.truncate(temps);
+        self.stack.truncate(at);
+        r
+    }
+
     fn begin_call(&mut self, argc: usize, new_target: Option<Obj>) -> Res<Option<Value>> {
         let argc = if new_target.is_none() { self.straighten(argc)? } else { argc };
         let at = self.stack.len() - argc - 2;

@@ -1,7 +1,7 @@
 //! Selector parsing and matching.
 
 use super::syntax::{is_name_char, scan_until};
-use crate::dom::{Document, NodeId};
+use crate::dom::{Document, Mark, NodeId};
 use crate::fast::FastHasher;
 use crate::fast::{HashMap, HashSet};
 use crate::state::State;
@@ -767,6 +767,38 @@ impl Selector {
 
     pub fn is_dynamic(&self) -> bool {
         self.parts.iter().any(|(_, s)| s.iter().any(Simple::is_dynamic))
+    }
+
+    /// Something that every element has which matches, and whether that is all
+    /// it needs.
+    pub fn mark(&self) -> Option<(Mark<'_>, bool)> {
+        let all = &self.parts[0].1;
+        let of = |s: &'_ Simple| match s {
+            Simple::Id(_) => 0,
+            Simple::Class(_) => 1,
+            Simple::Tag(_) => 2,
+            _ => 3,
+        };
+        let mark = match all.iter().min_by_key(|s| of(s))? {
+            Simple::Id(i) => Mark::Id(i),
+            Simple::Class(c) => Mark::Class(c),
+            Simple::Tag(t) => Mark::Tag(t),
+            _ => return None,
+        };
+        Some((mark, all.len() == 1 && self.parts.len() == 1 && self.pseudo.is_none()))
+    }
+
+    /// Whether only the document decides what matches, and nothing that the
+    /// user does.
+    pub fn is_lasting(&self) -> bool {
+        let lasting = |l: &[Selector]| l.iter().all(Selector::is_lasting);
+        self.parts.iter().flat_map(|p| &p.1).all(|s| match s {
+            Simple::Tag(_) | Simple::Id(_) | Simple::Class(_) | Simple::Nth { .. } | Simple::Root | Simple::Empty => {
+                true
+            }
+            Simple::Not(l) | Simple::Is(l) => lasting(l),
+            _ => false,
+        })
     }
 
     pub fn matches(&self, doc: &Document, node: NodeId, state: &State) -> bool {

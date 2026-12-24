@@ -532,6 +532,9 @@ impl Vm {
     /// properties than what is true now.
     pub(crate) fn missed(&mut self, pc: usize) -> Res<()> {
         let Some(linked) = self.frames.last().map(|f| f.code) else { return Ok(()) };
+        if linked.code.ops[pc] == Op::GetIndex {
+            return self.read_quickly(&linked, pc);
+        }
         let heat = &linked.heat;
         heat.misses.set(heat.misses.get() + 1);
         if heat.misses.get() > MAX_MISSES && heat.tries.get() < MAX_TRIES / 2 {

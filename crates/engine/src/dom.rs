@@ -5,6 +5,7 @@
 //! strings (tag names, class lists) are stored once per document.
 
 use crate::shared::{Pieces, Runs};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -209,7 +210,8 @@ impl Document {
     }
 
     pub fn by_id(&self, id: &str) -> Option<NodeId> {
-        self.descendants(Self::ROOT).find(|n| self.attr(*n, "id") == Some(id))
+        let f = Finder::new(self, Mark::Id(id));
+        self.descendants(Self::ROOT).find(|n| f.has(*n))
     }
 
     pub fn attrs(&self, id: NodeId) -> impl Iterator<Item = (&str, &str)> + '_ {
@@ -276,11 +278,77 @@ fn opt(v: u32) -> Option<NodeId> {
     (v != NONE).then_some(NodeId(v))
 }
 
+/// What an element needs to have, at least.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark<'a> {
+    Tag(&'a str),
+    Id(&'a str),
+    Class(&'a str),
+}
+
+/// Looks for the same mark in many elements. Equal texts mostly lie in the same
+/// place, so they are only compared once.
+pub struct Finder<'a> {
+    doc: &'a Document,
+    mark: Mark<'a>,
+    /// Where the name of the attribute was the last time.
+    name: Cell<Span>,
+    seen: [Cell<(Span, bool)>; 32],
+}
+
+impl<'a> Finder<'a> {
+    pub fn new(doc: &'a Document, mark: Mark<'a>) -> Self {
+        // Nothing has an empty mark.
+        Self { doc, mark, name: Cell::default(), seen: Default::default() }
+    }
+
+    fn fits(&self, s: Span) -> bool {
+        let slot = &self.seen[(s.start ^ s.start >> 5) as usize % 32];
+        let (known, fits) = slot.get();
+        if known == s {
+            return fits;
+        }
+        let text = self.doc.str(s);
+        let fits = match self.mark {
+            Mark::Tag(t) | Mark::Id(t) => text == t,
+            Mark::Class(c) => text.split_ascii_whitespace().any(|t| t == c),
+        };
+        slot.set((s, fits));
+        fits
+    }
+
+    pub fn has(&self, id: NodeId) -> bool {
+        let Kind::Element { name, attrs, attr_count } = self.doc.node(id).kind else { return false };
+        let wanted = match self.mark {
+            Mark::Tag(_) => return self.fits(name),
+            Mark::Id(_) => "id",
+            Mark::Class(_) => "class",
+        };
+        if attr_count == 0 {
+            return false;
+        }
+        let is_wanted = |a: &&Attr| {
+            a.name == self.name.get()
+                || a.name.len as usize == wanted.len() && self.doc.str(a.name) == wanted && {
+                    self.name.set(a.name);
+                    true
+                }
+        };
+        let all = self.doc.attrs.get(attrs, attr_count as usize);
+        all.iter().find(is_wanted).is_some_and(|a| self.fits(a.value))
+    }
+}
+
 /// Mutable side of the DOM, for the parser and for scripts. Whoever else holds
 /// the document keeps the state it had.
 pub struct DomBuilder {
     pub doc: Arc<Document>,
     interned: HashMap<Box<str>, Span>,
+    /// Grows with every change.
+    changes: u64,
+    /// How often each `id` was given to an element, once somebody wants to
+    /// know.
+    ids: Option<HashMap<Box<str>, u32>>,
     /// Bytes and attributes nothing refers to any more.
     waste: usize,
 }
@@ -307,15 +375,47 @@ impl DomBuilder {
                 hosts: BTreeMap::new(),
             }),
             interned: HashMap::new(),
+            changes: 0,
+            ids: None,
             waste: 0,
         }
     }
 
     pub fn from(doc: Arc<Document>) -> Self {
-        Self { doc, interned: HashMap::new(), waste: 0 }
+        Self { doc, interned: HashMap::new(), changes: 0, ids: None, waste: 0 }
+    }
+
+    fn id_given(&mut self, id: &str) {
+        if let Some(l) = &mut self.ids {
+            match l.get_mut(id) {
+                Some(n) => *n = n.saturating_add(1),
+                None => drop(l.insert(id.into(), 1)),
+            }
+            // Some pages never stop inventing new ones.
+            if l.len() > 200_000 {
+                self.ids = None;
+            }
+        }
+    }
+
+    /// How many elements may have this `id`, wherever they are. Rather too
+    /// many than too few.
+    pub fn with_id(&mut self, id: &str) -> u32 {
+        if self.ids.is_none() {
+            self.ids = Some(HashMap::new());
+            let doc = self.doc.clone();
+            (0..doc.len() as u32).filter_map(|n| doc.attr(NodeId(n), "id")).for_each(|i| self.id_given(i));
+        }
+        self.ids.as_ref().and_then(|l| l.get(id)).copied().unwrap_or(0)
+    }
+
+    /// The same number as before means the same document as before.
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     pub fn edit(&mut self) -> &mut Document {
+        self.changes += 1;
         Arc::make_mut(&mut self.doc)
     }
 
@@ -353,6 +453,7 @@ impl DomBuilder {
     }
 
     pub fn create_element(&mut self, name: &str, attrs: &[(String, String)]) -> NodeId {
+        attrs.iter().filter(|a| a.0 == "id").for_each(|a| self.id_given(&a.1));
         let name = self.intern(name);
         let count = attrs.len().min(u16::MAX as usize);
         let list: Vec<Attr> =
@@ -363,6 +464,11 @@ impl DomBuilder {
 
     /// Same tag and attributes, no children.
     pub fn clone_element(&mut self, id: NodeId) -> NodeId {
+        if self.ids.is_some()
+            && let Some(name) = self.doc.attr(id, "id").map(str::to_string)
+        {
+            self.id_given(&name);
+        }
         let mut kind = self.doc.node(id).kind;
         if let Kind::Element { attrs, attr_count, .. } = &mut kind
             && *attr_count > 0
@@ -469,6 +575,9 @@ impl DomBuilder {
 
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
         let Kind::Element { attrs, attr_count, .. } = self.doc.node(id).kind else { return };
+        if name == "id" {
+            self.id_given(value);
+        }
         let count = attr_count as usize;
         let place = self.doc.attrs(id).position(|(n, _)| n == name);
         if let Some(i) = place {
