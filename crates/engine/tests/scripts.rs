@@ -89,6 +89,22 @@ fn web() {
     compare("web");
 }
 #[test]
+fn shadow() {
+    compare("shadow");
+}
+#[test]
+fn canvas() {
+    compare("canvas");
+}
+#[test]
+fn motion() {
+    compare("motion");
+}
+#[test]
+fn threads() {
+    compare("threads");
+}
+#[test]
 fn intl() {
     compare("intl");
 }

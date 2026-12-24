@@ -918,7 +918,11 @@ impl World {
 
     /// For tests: doing everything from the start must give the same.
     fn compare(&self, v: &View) {
-        let styles = self.page.styles(self.viewport, &self.session.state);
+        let styles = match &self.styles {
+            // Nobody else knows how far animations are.
+            Some(s) if !self.animator.is_empty() => s.clone(),
+            _ => Arc::new(self.page.styles(self.viewport, &self.session.state)),
+        };
         let whole = self.page.arrange(&self.engine, self.viewport, &self.session.state, &styles);
         let (a, b) = (v.layout.boxes(0.0, &self.scrolls), whole.layout.boxes(0.0, &self.scrolls));
         assert_eq!(a.len(), b.len(), "number of boxes");

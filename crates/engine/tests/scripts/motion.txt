@@ -1,0 +1,8 @@
+paused = ["0.25","0.75","0","1","0.5","0.5","1"]
+keyframes = ["105px","200px"]
+ends = ["animationstartfade0true","animationendfade0.05true"]
+transition = ["10px","110px",["transitionrunwidth","transitionstartwidth","transitionendwidth"],"0.1s, 1s","width, color"]
+animate = ["50px","paused","60px","both",3,"finished","20px","idle",null,"10px"]
+animate events = [1,"finished","1",0]
+transform = [50,707,707]
+colours = ["rgb(100, 50, 25)","visible"]

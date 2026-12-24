@@ -367,8 +367,8 @@ fn reaches_outside(m: BlendMode) -> bool {
 
 /// The rasterizer gives up on some very strange paths. Only that one drawing
 /// may be lost.
-fn careful<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()?
+fn careful<T: Default>(f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_default()
 }
 
 fn swap_channels(b: &mut Bitmap) {
@@ -447,7 +447,7 @@ impl Canvas {
     /// One of the commands that only have numbers. The prelude has checked
     /// that those are finite.
     pub fn run(&mut self, op: u32, a: &[f64]) {
-        careful(|| Some(self.run_now(op, a)));
+        careful(|| self.run_now(op, a));
     }
 
     fn run_now(&mut self, op: u32, a: &[f64]) {
@@ -511,14 +511,11 @@ impl Canvas {
     pub fn draw_path(&mut self, op: u32, steps: &[f64], even_odd: bool) {
         let path = self.shape_of(steps).finish();
         let rule = rule(even_odd.into());
-        careful(|| {
-            match op {
-                33 => self.fill(path, rule),
-                34 => self.stroke_pixels(path),
-                35 => self.clip(path, rule),
-                _ => {}
-            }
-            Some(())
+        careful(|| match op {
+            33 => self.fill(path, rule),
+            34 => self.stroke_pixels(path),
+            35 => self.clip(path, rule),
+            _ => {}
         });
     }
 
@@ -708,7 +705,7 @@ impl Canvas {
     /// left, top, width and height. The part is measured in units of which the
     /// picture has `natural`.
     pub fn draw_image(&mut self, picture: &Arc<Bitmap>, natural: (f64, f64), from: [f64; 4], to: [f64; 4]) {
-        careful(|| Some(self.draw_part(picture, natural, from, to)));
+        careful(|| self.draw_part(picture, natural, from, to));
     }
 
     fn draw_part(&mut self, picture: &Arc<Bitmap>, natural: (f64, f64), from: [f64; 4], to: [f64; 4]) {
@@ -818,7 +815,7 @@ impl Canvas {
 
     /// `align` is the part of the width that lies before `x`.
     pub fn text(&mut self, fonts: &PageFonts, text: &str, at: (f64, f64), max: Option<f64>, how: (f32, u32, bool)) {
-        careful(|| Some(self.write_text(fonts, text, at, max, how)));
+        careful(|| self.write_text(fonts, text, at, max, how));
     }
 
     fn write_text(&mut self, fonts: &PageFonts, text: &str, at: (f64, f64), max: Option<f64>, how: (f32, u32, bool)) {

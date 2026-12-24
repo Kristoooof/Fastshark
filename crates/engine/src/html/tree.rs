@@ -48,6 +48,7 @@ pub fn parse(src: &str) -> Document {
     b.dom.edit().quirks = true;
     b.read(src);
     b.ensure_body();
+    b.dom.declared_shadows(Document::ROOT);
     b.dom.finish()
 }
 

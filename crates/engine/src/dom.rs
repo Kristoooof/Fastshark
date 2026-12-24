@@ -646,8 +646,7 @@ impl DomBuilder {
         self.insert(parent, id, before);
     }
 
-    pub fn finish(mut self) -> Document {
-        self.declared_shadows(Document::ROOT);
+    pub fn finish(self) -> Document {
         let mut doc = Arc::unwrap_or_clone(self.doc);
         doc.strings.shrink_to_fit();
         doc.nodes.shrink_to_fit();

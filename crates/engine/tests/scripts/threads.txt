@@ -1,0 +1,10 @@
+clone = [true,true,9,"/a+/gi",1,true,2,true,"no",true,false,"931322574615478515625"]
+clone fails = ["DataCloneError","DataCloneError","DataCloneError","DataCloneError","DataCloneError",true,1]
+transfer = [0,8]
+worker = [2,"undefined","undefined","function",true,"blob:"]
+worker error = ["Uncaught TypeError: bad",true]
+ports = 42
+channel here = [1,2]
+broadcast = [{"x":1},0]
+database = [[{"n":"a","id":2},{"n":"b","id":3}],[2,3],1,"TransactionInactiveError",2,1]
+database order = [[2],[1,"z"],"a","A","date",3,-1]

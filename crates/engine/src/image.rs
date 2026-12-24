@@ -418,7 +418,7 @@ impl ImageCache {
         s.bytes += bitmap.as_ref().map_or(0, |b| b.pixels.len() * 4);
         s.clock += 1;
         let last_used = s.clock;
-        if last_used % 16 == 0 {
+        if last_used.is_multiple_of(16) {
             // Nobody will ask for these again.
             s.entries.retain(|_, e| e.image.strong_count() > 0);
             s.bytes = s.entries.values().filter_map(|e| e.bitmap.as_ref()).map(|b| b.pixels.len() * 4).sum();

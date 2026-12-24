@@ -1153,6 +1153,10 @@ fn set_inner_html(vm: &mut Vm, c: Call) -> Res {
         () => Some(world(vm).dom.create_text(&src)),
     };
     replace_all(vm, to, new)?;
+    if new.is_some() && to == id && !world(vm).is_connected(id) {
+        // Custom elements do not wait until they are in the page.
+        created_all(vm, id);
+    }
     Ok(Value::Undefined)
 }
 
@@ -1481,7 +1485,23 @@ pub fn deep_tags(vm: &mut Vm, c: Call) -> Res {
 
 pub fn declare_shadows(vm: &mut Vm, c: Call) -> Res {
     let id = arg_node(vm, c, 0)?;
-    world(vm).dom.declared_shadows(id);
+    let w = world(vm);
+    // What templates hold is kept somewhere else; the tree builder looks inside.
+    let doc = w.doc();
+    let declares = |n: &NodeId| doc.tag(*n) == Some("template") && doc.attr(*n, "shadowrootmode").is_some();
+    let mut all: Vec<NodeId> = doc.descendants(id).filter(declares).collect();
+    let mut i = 0;
+    while let Some(t) = all.get(i).copied() {
+        i += 1;
+        let Some(content) = w.contents.remove(&t) else { continue };
+        while let Some(c) = w.doc().first_child(content) {
+            w.dom.insert(t, c, None);
+        }
+        let doc = w.doc();
+        let declares = |n: &NodeId| doc.tag(*n) == Some("template") && doc.attr(*n, "shadowrootmode").is_some();
+        all.extend(doc.descendants(t).filter(declares));
+    }
+    w.dom.declared_shadows(id);
     Ok(Value::Undefined)
 }
 

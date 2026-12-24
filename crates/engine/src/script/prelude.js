@@ -534,7 +534,7 @@ class Element extends Node {
     return root;
   }
   getHTML() { return this.innerHTML; }
-  setHTMLUnsafe(v) { const f = $.parse(this, String(v)); $.declareShadows(f); this.replaceChildren(f); }
+  setHTMLUnsafe(v) { const f = $.parse(this, String(v)); $.declareShadows(f); this.replaceChildren(f); $.upgradeAll(this); }
 }
 Element.prototype.scroll = Element.prototype.scrollTo;
 handlers(Element.prototype, 'fullscreenchange fullscreenerror');
@@ -843,9 +843,13 @@ const contextOf = (c, node, kind, options) => {
   if (String(kind) !== '2d') return null;
   return cached(c, 'context', () => { $.canvas(node); return new (c instanceof OffscreenCanvas ? OffscreenCanvasRenderingContext2D : CanvasRenderingContext2D)(S, c, node, options); });
 };
+// Another size, even the same again, resets everything.
+const emptied = c => { const g = c[CACHE] && c[CACHE].context; if (g) freshLook(g); };
 const HTMLCanvasElement = element('HTMLCanvasElement', 'canvas', '', class extends HTMLElement {
   get width() { const v = parseInt(this.getAttribute('width')); return v >= 0 ? v : 300; } set width(v) { this.setAttribute('width', v >>> 0); }
   get height() { const v = parseInt(this.getAttribute('height')); return v >= 0 ? v : 150; } set height(v) { this.setAttribute('height', v >>> 0); }
+  setAttribute(k, v) { super.setAttribute(k, v); if (/^(width|height)$/i.test(k)) emptied(this); }
+  removeAttribute(k) { super.removeAttribute(k); if (/^(width|height)$/i.test(k)) emptied(this); }
   getContext(kind, options) { return contextOf(this, this, kind, options); }
   toDataURL(type, quality) { const f = fileOf(this, type, quality); return f ? `data:${f.type};base64,${$.toBase64(f.bytes)}` : 'data:,'; }
   toBlob(done, type, quality) { const f = fileOf(this, type, quality); $.task(() => done(f && new Blob([f.bytes], { type: f.type }))); }

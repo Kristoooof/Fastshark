@@ -1,0 +1,10 @@
+attach = [true,true,"open",null,0,true,true,"NotSupportedError","ok","NotSupportedError"]
+declarative = [null,["B"],["I","#text"],true]
+slotchange = [[2,0],0]
+events = ["button:BUTTON92","root:BUTTON93","host:host92","body:host93","button:BUTTON32","root:BUTTON33"]
+styles = ["rgb(0, 0, 255)","100px","rgb(255, 0, 0)","7px","0px","rgb(0, 255, 0)"]
+adopted = ["30px","31px",1]
+elements = [false,true,true,["new","k,,1","in true","k,1,2","out","new","new","k,,3"],true]
+document.all = ["undefined",true,false,true]
+template document = [false,false,2]
+hit order = "I"
