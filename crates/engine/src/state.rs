@@ -22,6 +22,8 @@ impl PartialEq for Drawing {
 pub struct State {
     pub hover: Option<NodeId>,
     pub focus: Option<NodeId>,
+    /// The user clicked last, so a focused button needs no frame.
+    pub by_mouse: bool,
     /// Byte position of the text cursor in the focused field.
     pub caret: usize,
     /// What `:scope` means while a script searches.
@@ -50,6 +52,9 @@ impl State {
         let mut out = Vec::new();
         if self.caret != other.caret {
             out.extend(self.focus);
+        }
+        if self.by_mouse != other.by_mouse {
+            out.extend(self.focus.into_iter().chain(other.focus));
         }
         for (a, b) in [(self, other), (other, self)] {
             out.extend(a.attrs.iter().filter(|(k, v)| b.attrs.get(*k) != Some(*v)).map(|(k, _)| k.0));

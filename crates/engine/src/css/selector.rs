@@ -70,6 +70,7 @@ enum Simple {
     HostContext(Vec<Selector>),
     Hover,
     Focus,
+    FocusVisible,
     FocusWithin,
     /// Valid, but needs state the engine does not have.
     Never,
@@ -453,7 +454,8 @@ impl<'a> Parser<'a> {
                 return Some(());
             }
             "hover" => Simple::Hover,
-            "focus" | "focus-visible" => Simple::Focus,
+            "focus" => Simple::Focus,
+            "focus-visible" => Simple::FocusVisible,
             "focus-within" => Simple::FocusWithin,
             "root" => Simple::Root,
             "host" => {
@@ -687,7 +689,7 @@ impl Simple {
 
     fn is_dynamic(&self) -> bool {
         match self {
-            Simple::Hover | Simple::Focus | Simple::FocusWithin => true,
+            Simple::Hover | Simple::Focus | Simple::FocusVisible | Simple::FocusWithin => true,
             Simple::Not(l) | Simple::Is(l) | Simple::Host(l) | Simple::HostContext(l) => {
                 l.iter().any(Selector::is_dynamic)
             }
@@ -748,6 +750,10 @@ impl Simple {
             }
             Simple::Hover => contains(doc, node, state.hover),
             Simple::Focus => state.focus == Some(node),
+            Simple::FocusVisible => {
+                let is_text = || matches!(crate::state::control(doc, node), Some(crate::state::Control::Text { .. }));
+                state.focus == Some(node) && (!state.by_mouse || is_text())
+            }
             Simple::FocusWithin => contains(doc, node, state.focus),
             // Seen from the outside a host is like any other element.
             Simple::Host(_) | Simple::HostContext(_) | Simple::Never => false,

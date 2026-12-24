@@ -116,6 +116,16 @@ pub struct Session {
 }
 
 impl Session {
+    /// The user touched the mouse, or the keyboard. Returns whether that
+    /// changes how the page looks.
+    pub fn used(&mut self, mouse: bool) -> bool {
+        if self.state.by_mouse == mouse {
+            return false;
+        }
+        Arc::make_mut(&mut self.state).by_mouse = mouse;
+        self.state.focus.is_some()
+    }
+
     /// Moves the text cursor. Returns whether anything changed.
     pub fn focus(&mut self, doc: &Document, node: Option<NodeId>) -> bool {
         if node == self.state.focus {
@@ -239,5 +249,26 @@ mod tests {
         assert_eq!(s.key(&doc, &key("ArrowDown")), Effect::Chosen(id("s")));
         assert_eq!(s.operate(&doc, id("c"), Control::Check), Effect::Chosen(id("c")));
         assert_eq!(s.state.attr(&doc, id("c"), "checked"), Some(""));
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+    use crate::css::selector::parse_list;
+
+    #[test]
+    fn frames_are_for_the_keyboard() {
+        let doc = crate::html::parse("<button>a</button><input>");
+        let find = |t: &str| doc.descendants(Document::ROOT).find(|n| doc.tag(*n) == Some(t)).expect("element");
+        let (mut s, rule) = (Session::default(), parse_list(":focus-visible").expect("selector"));
+        let on = |s: &Session, t: &str| rule.iter().any(|r| r.matches(&doc, find(t), &s.state));
+        s.focus(&doc, Some(find("button")));
+        assert!(on(&s, "button"));
+        assert!(s.used(true) && !on(&s, "button") && !s.used(true));
+        s.focus(&doc, Some(find("input")));
+        assert!(on(&s, "input") && !on(&s, "button"));
+        s.focus(&doc, Some(find("button")));
+        assert!(s.used(false) && on(&s, "button"));
     }
 }

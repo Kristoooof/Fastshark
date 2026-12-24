@@ -383,6 +383,12 @@ pub(crate) struct World {
 
     pressed: Option<NodeId>,
     over: Option<NodeId>,
+    /// Where the mouse rests on the page.
+    mouse: Option<Mouse>,
+    /// The page looks different, so something else may be under the mouse.
+    moved: bool,
+    /// When that was checked last.
+    looked: Instant,
     files: Files,
     workers: HashMap<u64, Script>,
     sockets: HashMap<u64, Box<dyn socket::Line>>,
@@ -518,6 +524,9 @@ fn run(
         full: false,
         pressed: None,
         over: None,
+        mouse: None,
+        moved: false,
+        looked: Instant::now(),
         files: setup.files,
         workers: HashMap::new(),
         sockets: HashMap::new(),
@@ -598,6 +607,12 @@ fn collected(vm: &mut Vm) {
 }
 
 impl World {
+    fn used(&mut self, mouse: bool) {
+        if self.session.used(mouse) {
+            self.state_changed();
+        }
+    }
+
     /// Top of the tree of a node. The content of a template goes with it.
     fn owner(&self, id: NodeId) -> NodeId {
         let mut top = self.doc().top(id);
@@ -1025,14 +1040,17 @@ impl World {
         self.ticks.1 = false;
         self.boxes = None;
         self.wants_frame = true;
+        self.moved = true;
         self.loader.scrolled = true;
     }
 
+    /// Hands the page over to be drawn, if it looks different.
     fn show(&mut self) {
         if self.visible {
             let v = self.view();
             if !std::mem::replace(&mut self.shown, true) {
                 self.publish_canvases();
+                self.moved = true;
                 (self.sink)(Output::View(v));
             }
         }
@@ -1339,8 +1357,9 @@ fn frame(vm: &mut Vm) {
             }
         }
     });
+    world(vm).show();
+    rest_mouse(vm);
     let w = world(vm);
-    w.show();
     let elapsed = w.next_frame.elapsed();
     if elapsed > Duration::ZERO {
         // A heavy page must leave room for the user's input.
@@ -1524,12 +1543,14 @@ fn input(vm: &mut Vm, i: Input) {
             if matches!(m.kind, MouseKind::Down | MouseKind::Up) {
                 world(vm).active = true;
                 world(vm).acted = Some(Instant::now());
+                world(vm).used(true);
             }
             vm.enter(|vm| mouse(vm, m));
         }
         Input::Key(k) => {
             world(vm).active = true;
             world(vm).acted = Some(Instant::now());
+            world(vm).used(false);
             vm.enter(|vm| key(vm, &k));
         }
         Input::KeyUp(k) => {
@@ -1657,7 +1678,25 @@ fn mouse_init(m: &Mouse, detail: u32) -> Vec<(&'static str, Value)> {
     init
 }
 
-fn mouse(vm: &mut Vm, m: Mouse) {
+/// Elements also come and go under a mouse that stands still.
+fn rest_mouse(vm: &mut Vm) {
+    let w = world(vm);
+    if !w.moved || !w.visible || w.pressed.is_some() {
+        return;
+    }
+    let Some(m) = w.mouse else { return };
+    if w.looked.elapsed() < Duration::from_millis(100) {
+        w.wants_frame = true;
+        return;
+    }
+    (w.moved, w.looked) = (false, Instant::now());
+    vm.enter(|vm| {
+        point(vm, &m);
+    });
+}
+
+/// Tells the page what the mouse is over now, and returns it.
+fn point(vm: &mut Vm, m: &Mouse) -> Option<NodeId> {
     let w = world(vm);
     let v = w.view();
     let doc = w.dom.doc.clone();
@@ -1673,9 +1712,14 @@ fn mouse(vm: &mut Vm, m: Mouse) {
         w.state_changed();
     }
     if world(vm).over != target {
-        moved_over(vm, &m, target, &doc);
+        moved_over(vm, m, target, &doc);
     }
-    let Some(t) = target else { return };
+    target
+}
+
+fn mouse(vm: &mut Vm, m: Mouse) {
+    world(vm).mouse = (m.kind != MouseKind::Leave).then_some(m);
+    let Some(t) = point(vm, &m) else { return };
     let init = mouse_init(&m, m.clicks);
     let still = |vm: &mut Vm| world(vm).is_connected(t);
     match m.kind {

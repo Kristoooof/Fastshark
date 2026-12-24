@@ -696,6 +696,7 @@ impl Site {
             TabInput::ScrollBy(dy) => t.scroll_to(t.scroll + dy),
             TabInput::Key(k) if t.script.is_some() => t.tell(Input::Key(k)),
             TabInput::Key(k) => {
+                t.dirty |= t.session.used(false);
                 let effect = t.session.key(&t.page.doc, &k);
                 if !self.follow_up(id, t, effect) {
                     t.page_key(&k);
@@ -781,6 +782,7 @@ impl Site {
                     return t.send_mouse(kind, 0);
                 }
                 t.dirty = true;
+                t.session.used(true);
                 match t.control.filter(|_| t.link.is_none()) {
                     Some((node, control)) => {
                         t.selection = None;
