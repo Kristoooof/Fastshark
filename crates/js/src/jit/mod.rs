@@ -517,6 +517,16 @@ impl Vm {
         Ok(true)
     }
 
+    fn read_quickly(&mut self, linked: &Linked, pc: usize) -> Res<()> {
+        if self.quick_miss(linked, pc)? { Ok(()) } else { self.one_step(pc) }
+    }
+
+    /// Reads a property with a function behind it for machine code.
+    pub(crate) fn ask_getter(&mut self, pc: usize) -> Res<()> {
+        let Some(linked) = self.frames.last().map(|f| f.code) else { return Ok(()) };
+        self.read_quickly(&linked, pc)
+    }
+
     /// Does an instruction for machine code that knows something else about
     /// properties than what is true now.
     pub(crate) fn missed(&mut self, pc: usize) -> Res<()> {
@@ -530,7 +540,7 @@ impl Vm {
             let old = heat.forget_machine();
             self.retired.extend(old);
         }
-        if self.quick_miss(&linked, pc) { Ok(()) } else { self.one_step(pc) }
+        self.read_quickly(&linked, pc)
     }
 
     fn guessed_wrong(&mut self, linked: &Linked) {

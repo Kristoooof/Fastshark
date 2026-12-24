@@ -808,6 +808,25 @@ impl Vm {
         }
     }
 
+    /// The function that gives the value, if that is known.
+    #[inline]
+    pub(crate) fn getter_at(&self, linked: &Linked, i: u32, v: &Value) -> Option<Obj> {
+        let Value::Obj(o) = v else { return None };
+        let object = self.heap.get(*o);
+        let site = linked.sites[i as usize].get();
+        if object.shape != site.shape || site.generation != self.heap.generation {
+            return None;
+        }
+        let holder = if site.holder == u32::MAX {
+            object
+        } else if site.epoch != self.heap.epoch || site.slot == MISSING {
+            return None;
+        } else {
+            self.heap.get(Obj(site.holder))
+        };
+        if let Value::Accessor(g, _) = &holder.slots[site.slot as usize] { *g } else { None }
+    }
+
     /// The same for a global variable.
     #[inline(always)]
     pub(crate) fn global_at(&self, linked: &Linked, i: u32) -> *const Value {
@@ -821,20 +840,26 @@ impl Vm {
 
     /// Reads a property of an object for machine code, if somebody has done
     /// that before for one of the same kind. Many places see many kinds.
-    pub(crate) fn quick_miss(&mut self, linked: &Linked, pc: usize) -> bool {
+    pub(crate) fn quick_miss(&mut self, linked: &Linked, pc: usize) -> Res<bool> {
         use crate::code::Op;
         let (o, i, taken) = match linked.code.ops[pc] {
             Op::GetProp(i) => (self.stack.last(), i, true),
             Op::GetLocalProp(a, i) => (self.stack.get(self.base() + a as usize), i.into(), false),
             Op::GetThisProp(i) => (self.stack.get(self.base() - 1), i, false),
-            _ => return false,
+            _ => return Ok(false),
         };
-        let Some(Value::Obj(o)) = o else { return false };
+        let Some(Value::Obj(o)) = o else { return Ok(false) };
+        let o = *o;
         let key = linked.keys[i as usize];
-        let from = self.cached_at(linked, i, &Value::Obj(*o));
+        let from = self.cached_at(linked, i, &Value::Obj(o));
         let v = if from.is_null() {
-            match self.known_place(*o, key) {
-                Some(Some(Value::Accessor(..))) | None => return false,
+            match self.known_place(o, key) {
+                Some(Some(Value::Accessor(Some(g), _))) => {
+                    let g = Value::Obj(*g);
+                    self.set_pc(pc + 1);
+                    self.call(&g, Value::Obj(o), &[])?
+                }
+                Some(Some(Value::Accessor(None, _))) | None => return Ok(false),
                 Some(v) => v.cloned().unwrap_or_default(),
             }
         } else {
@@ -847,7 +872,7 @@ impl Vm {
         }
         self.set_pc(pc + 1);
         self.stack.push(v);
-        true
+        Ok(true)
     }
 
     pub(crate) fn cached(&self, linked: &Linked, i: u32, v: &Value) -> Option<Value> {

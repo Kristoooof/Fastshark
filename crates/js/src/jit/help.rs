@@ -26,6 +26,7 @@ pub enum Helper {
     Step,
     /// The same where the machine code expected something else.
     Miss,
+    Getter,
     Call,
     New,
     /// A function from a number to a number.
@@ -79,6 +80,7 @@ impl Helper {
             Helper::Rem | Helper::Pow => (&[F64, F64], Some(F64)),
             Helper::Step
             | Helper::Miss
+            | Helper::Getter
             | Helper::Call
             | Helper::New
             | Helper::Finish
@@ -106,6 +108,7 @@ impl Helper {
             Helper::Pow => pow as *const () as usize,
             Helper::Step => step as *const () as usize,
             Helper::Miss => miss as *const () as usize,
+            Helper::Getter => getter as *const () as usize,
             Helper::Call => call as *const () as usize,
             Helper::Apply => apply as *const () as usize,
             Helper::TextLen => text_len as *const () as usize,
@@ -354,6 +357,10 @@ fn guarded(vm: *mut Vm, f: impl FnOnce(&mut Vm) -> Result<bool, Value>) -> i64 {
 
 extern "C" fn step(vm: *mut Vm, pc: usize, _: usize) -> i64 {
     guarded(vm, |vm| vm.one_step(pc).map(|()| true))
+}
+
+extern "C" fn getter(vm: *mut Vm, pc: usize, _: usize) -> i64 {
+    guarded(vm, |vm| vm.ask_getter(pc).map(|()| true))
 }
 
 extern "C" fn miss(vm: *mut Vm, pc: usize, _: usize) -> i64 {

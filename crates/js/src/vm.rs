@@ -1796,6 +1796,13 @@ impl Vm {
                         push_from!(from);
                         continue;
                     }
+                    if let Some(g) = self.getter_at(&linked, i, self.local(u32::from(a))) {
+                        let o = self.local(u32::from(a)).clone();
+                        let v = self.scoped(&[], |vm| vm.call(&Value::Obj(g), o, &[]))?;
+                        seen!(&v);
+                        self.push(v);
+                        continue;
+                    }
                     let v = match self.cached(&linked, i, self.local(u32::from(a))) {
                         Some(v) => v,
                         None => {
@@ -1810,6 +1817,13 @@ impl Vm {
                     let from = self.cached_at(&linked, i, &self.stack[self.base - 1]);
                     if !from.is_null() {
                         push_from!(from);
+                        continue;
+                    }
+                    if let Some(g) = self.getter_at(&linked, i, &self.stack[self.base - 1]) {
+                        let o = self.stack[self.base - 1].clone();
+                        let v = self.scoped(&[], |vm| vm.call(&Value::Obj(g), o, &[]))?;
+                        seen!(&v);
+                        self.push(v);
                         continue;
                     }
                     let v = match self.cached(&linked, i, &self.stack[self.base - 1]) {
@@ -1970,6 +1984,15 @@ impl Vm {
                             let to = self.stack.as_mut_ptr().add(n - 1);
                             Vm::copy_value(from, to);
                             seen!(&*to);
+                        }
+                        continue;
+                    }
+                    if let Some(g) = self.getter_at(&linked, i, self.top()) {
+                        let o = self.top().clone();
+                        let v = self.scoped(&[], |vm| vm.call(&Value::Obj(g), o, &[]))?;
+                        seen!(&v);
+                        if let Some(t) = self.stack.last_mut() {
+                            *t = v;
                         }
                         continue;
                     }

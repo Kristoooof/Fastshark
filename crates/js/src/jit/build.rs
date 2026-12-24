@@ -1578,7 +1578,28 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
     }
 
+    /// Whether a place is about a property with a function behind it, which is
+    /// none that is known here.
+    fn is_getter(&self, i: u32) -> bool {
+        let Some(site) = self.site(i).filter(|s| s.slot != MISSING) else { return false };
+        // Only the prototype is known here; others have the function there.
+        let Some(holder) = (site.holder != u32::MAX).then(|| self.vm.heap.get(Obj(site.holder))) else { return false };
+        match holder.slots.get(site.slot as usize) {
+            Some(Js::Accessor(Some(f), _)) => !matches!(self.vm.known.get(f), Some(Known::TypedLen)),
+            _ => false,
+        }
+    }
+
+    fn ask_getter(&mut self, taken: usize) {
+        self.heavy(Helper::Getter, 0);
+        self.after_step(taken, 1);
+        self.expect();
+    }
+
     fn get_prop(&mut self, i: u32) {
+        if self.is_getter(i) {
+            return self.ask_getter(1);
+        }
         let top = self.stack.len() - 1;
         let (v, home) = (self.stack[top], self.home(top));
         self.read(1, |s, slow| s.property(v, home, i, slow));
@@ -2462,6 +2483,8 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
 
             Op::GetProp(i) => self.get_prop(i),
+            Op::GetLocalProp(_, i) if self.is_getter(i.into()) => self.ask_getter(0),
+            Op::GetThisProp(i) if self.is_getter(i) => self.ask_getter(0),
             Op::GetLocalProp(a, i) => {
                 self.sync(a as usize);
                 let v = match self.locals[a as usize].v {
