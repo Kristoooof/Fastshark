@@ -133,6 +133,16 @@ impl Vm {
         self.accessor(o, key, name, get, None);
     }
 
+    /// Gives the getter that is there already a short way.
+    pub fn quicken(&mut self, o: Obj, name: &str, quick: Quick) {
+        let key = self.heap.key(name);
+        if let Some(Value::Accessor(Some(g), _)) = self.heap.find(o, key).map(|s| s.value)
+            && let Kind::Native(n) = self.heap.kind_mut(g)
+        {
+            n.quick = Some(quick);
+        }
+    }
+
     /// A value that cannot be changed, like `Math.PI`.
     pub fn constant(&mut self, o: Obj, name: &str, v: Value) {
         let key = self.heap.key(name);

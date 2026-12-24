@@ -14,8 +14,13 @@ use std::sync::Arc;
 pub type Res<X = Value> = Result<X, Value>;
 pub type Native = fn(&mut Vm, Call) -> Res;
 
+/// The short way to a property with a built-in function behind it. `None` if
+/// the long one has to be taken.
+pub type Quick = fn(&mut Vm, Obj) -> Option<Value>;
+
 pub struct NativeFunction {
     pub f: Native,
+    pub quick: Option<Quick>,
     pub is_constructor: bool,
     /// Values the function carries with it, like the captures of a closure.
     pub data: Vec<Value>,

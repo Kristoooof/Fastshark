@@ -65,6 +65,8 @@ pub enum Helper {
     TakeItems,
     /// Whether nobody has changed how lists are looped over.
     Plain,
+    /// Where the value of a property is, by its key, or null.
+    Place,
     /// Something old has been changed.
     Changed,
 }
@@ -86,6 +88,7 @@ impl Helper {
             Helper::Entry => (&[I64, I64, I64, I64], Some(I64)),
             Helper::Plain => (&[I64], Some(I64)),
             Helper::Changed => (&[I64, I64], None),
+            Helper::Place => (&[I64, I64, I64], Some(I64)),
             Helper::Closure | Helper::MakeThis => (&[I64, I64], Some(I64)),
             Helper::Rem | Helper::Pow => (&[F64, F64], Some(F64)),
             Helper::Step
@@ -150,6 +153,7 @@ impl Helper {
             Helper::TakeItems => take_items as *const () as usize,
             Helper::Plain => plain as *const () as usize,
             Helper::Changed => changed as *const () as usize,
+            Helper::Place => place as *const () as usize,
         }
     }
 }
@@ -415,6 +419,12 @@ extern "C" fn take_items(vm: *mut Vm, pc: usize, n: usize) -> i64 {
         }
         Ok(true)
     })
+}
+
+extern "C" fn place(vm: *mut Vm, o: u64, key: u64) -> i64 {
+    // SAFETY: as in `guarded`; nothing here can panic.
+    let vm = unsafe { &*vm };
+    vm.place_of(Obj(o as u32), Key::from_number(key as u32)) as i64
 }
 
 extern "C" fn changed(vm: *mut Vm, at: usize) {

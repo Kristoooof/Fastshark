@@ -1875,6 +1875,24 @@ impl<'a, 'b> Builder<'a, 'b> {
         let n = self.stack.len();
         let (o, key) = (self.stack[n - 2], self.stack[n - 1]);
         let is_list = matches!(o.ty(), Ty::Any | Ty::Obj) && (key.is_number() || key.ty() == Ty::Any);
+        let by_symbol = self.linked.heat.is_symbol(self.pc);
+        if by_symbol && key.ty() == Ty::Any && matches!(o.ty(), Ty::Any | Ty::Obj) {
+            let (home_o, home_k) = (self.home(n - 2), self.home(n - 1));
+            self.read(2, |s, slow| {
+                let o = s.as_object(o, home_o, slow).unwrap_or_else(|| unreachable!("checked above"));
+                let (k, _) = s.words(key, home_k);
+                let tag = s.tag_of(k);
+                let ok = s.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(s.l.sym));
+                s.or_else(ok, slow);
+                let k = s.b.ins().ushr_imm(k, 32);
+                let o = s.b.ins().uextend(I64, o);
+                let vm = s.b.use_var(s.vm_ptr);
+                let at = s.call(Helper::Place, &[vm, o, k]);
+                s.or_else(at, slow);
+                (s.b.ins().load(I64, mem(), at, 0), s.b.ins().load(I64, mem(), at, 8))
+            });
+            return;
+        }
         if !is_list || self.note() & seen::TYPED != 0 {
             self.typed_index();
             return;

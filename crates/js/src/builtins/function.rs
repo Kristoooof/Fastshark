@@ -9,7 +9,7 @@ pub fn install(vm: &mut Vm) {
     let p = vm.proto(Proto::Function);
     // The prototype of functions is one itself.
     *vm.heap.kind_mut(p) =
-        Kind::Native(Box::new(NativeFunction { f: nothing, is_constructor: false, data: Vec::new() }));
+        Kind::Native(Box::new(NativeFunction { f: nothing, quick: None, is_constructor: false, data: Vec::new() }));
     vm.heap.put(p, k::LENGTH, Value::Num(0.0), Flags::CONFIGURABLE);
     vm.heap.put(p, k::NAME, Value::str(""), Flags::CONFIGURABLE);
     vm.constructor("Function", 1, construct, Proto::Function);

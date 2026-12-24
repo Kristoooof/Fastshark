@@ -1296,7 +1296,15 @@ impl Vm {
     /// Calls the function behind a property of `o`. Most of them are built in.
     pub(crate) fn ask_function(&mut self, g: Obj, o: Obj) -> Res {
         let run = match self.heap.kind(g) {
-            Kind::Native(n) if self.nested <= self.limits.native => n.f,
+            Kind::Native(n) if self.nested <= self.limits.native => {
+                if let Some(v) = n.quick.and_then(|q| q(self, o)) {
+                    return Ok(v);
+                }
+                match self.heap.kind(g) {
+                    Kind::Native(n) => n.f,
+                    _ => return Ok(Value::Undefined),
+                }
+            }
             _ => return self.call(&Value::Obj(g), Value::Obj(o), &[]),
         };
         self.breathe()?;
@@ -2291,6 +2299,9 @@ impl Vm {
                         Some(v) => v,
                         None => {
                             let (o, key) = (self.stack[n - 2].clone(), self.stack[n - 1].clone());
+                            if let Value::Sym(_) = key {
+                                linked.heat.note_symbol(self.pc - 1);
+                            }
                             self.scoped(&[], |vm| vm.get_computed(&o, &key))?
                         }
                     };

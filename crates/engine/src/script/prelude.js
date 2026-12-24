@@ -126,6 +126,9 @@ eventClass('MediaQueryListEvent', Event, { media: '', matches: false });
 eventClass('ToggleEvent', Event, { oldState: '', newState: '' });
 eventClass('CloseEvent', Event, { wasClean: false, code: 0, reason: '' });
 
+// The window is on the way of nearly every event.
+hidden(window, LISTENERS, {});
+hidden(window, HANDLERS, null);
 class EventTarget {
   addEventListener(type, callback, options) {
     if (callback === null || callback === undefined) return;

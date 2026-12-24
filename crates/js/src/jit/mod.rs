@@ -154,6 +154,7 @@ pub struct Heat {
 }
 
 pub const MANY: u32 = u32::MAX;
+const SYMBOL: u32 = u32::MAX - 1;
 
 const MAX_TRIES: u8 = 12;
 /// With less than this, as in tests, nothing goes to another thread.
@@ -177,6 +178,17 @@ impl Heat {
     pub fn trace(&self, m: &mut Marker) {
         self.machine.borrow().iter().for_each(|x| x.trace(m));
         self.draft.borrow().iter().for_each(|x| x.pins.trace(m));
+    }
+
+    /// `o[key]` with a symbol as the key.
+    pub fn note_symbol(&self, pc: usize) {
+        if let Some(c) = self.calls.get().and_then(|c| c.get(pc)) {
+            c.set(if c.get() == 0 || c.get() == SYMBOL { SYMBOL } else { MANY });
+        }
+    }
+
+    pub(super) fn is_symbol(&self, pc: usize) -> bool {
+        self.calls.get().and_then(|c| c.get(pc)).is_some_and(|c| c.get() == SYMBOL)
     }
 
     /// Remembers which function was called.

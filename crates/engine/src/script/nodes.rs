@@ -6,7 +6,7 @@ use crate::dom::{Document, Finder, NodeId};
 use crate::html;
 
 use fastshark_js::heap::Flags;
-use fastshark_js::object::{HostClass, Kind, Native, Res};
+use fastshark_js::object::{HostClass, Kind, Native, Quick, Res};
 use fastshark_js::value::{Key, Obj, Str, Value};
 use fastshark_js::vm::{Call, Vm};
 use std::sync::Arc;
@@ -755,8 +755,29 @@ macro_rules! walk {
             let n = f(world(vm).doc(), id);
             Ok(wrap_or_null(vm, n))
         })*
+
+        /// The same without the detour that calls of functions take.
+        const WALKS: &[(&str, Quick)] = &[$((stringify!($name), |vm, o| {
+            let id = node_of(vm, &Value::Obj(o))?;
+            let f: fn(&Document, NodeId) -> Option<NodeId> = $step;
+            let n = f(world(vm).doc(), id);
+            Some(wrap_or_null(vm, n))
+        })),*];
     };
 }
+/// Which of those below stand behind which property.
+const SHORT: &[(&str, &str)] = &[
+    ("parentNode", "parent_node"),
+    ("parentElement", "parent_element"),
+    ("firstChild", "first_child"),
+    ("lastChild", "last_child"),
+    ("nextSibling", "next_sibling"),
+    ("previousSibling", "previous_sibling"),
+    ("firstElementChild", "first_element"),
+    ("lastElementChild", "last_element"),
+    ("nextElementSibling", "next_element"),
+    ("previousElementSibling", "previous_element"),
+];
 walk! {
     parent_node |d, n| d.parent(n);
     parent_element |d, n| d.parent_element(n);
@@ -1384,6 +1405,9 @@ pub fn install(vm: &mut Vm, c: Call) -> Res {
         for (name, get, set) in entries.iter().copied().flatten() {
             let key = vm.heap.key(name);
             vm.accessor(o, key, name, *get, *set);
+            if let Some((_, q)) = SHORT.iter().find(|s| s.0 == *name).and_then(|s| WALKS.iter().find(|w| w.0 == s.1)) {
+                vm.quicken(o, name, *q);
+            }
         }
         methods.iter().for_each(|m| vm.methods(o, m));
     };

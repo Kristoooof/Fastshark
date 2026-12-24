@@ -852,15 +852,32 @@ impl Vm {
         if v.is_empty() { std::ptr::null() } else { v }
     }
 
+    /// The value of a property if it is quickly found and no function stands
+    /// behind it, otherwise null.
+    pub(crate) fn place_of(&self, o: Obj, key: Key) -> *const Value {
+        const NOTHING: &Value = &Value::Undefined;
+        match self.known_place(o, key) {
+            Some(Some(Value::Accessor(..))) => std::ptr::null(),
+            Some(Some(v)) => v,
+            Some(None) => NOTHING,
+            None if self.is_regular(o, key) => {
+                self.heap.entry_of(o, key).map_or(std::ptr::null(), |i| self.heap.entry_at(o, key, i))
+            }
+            None => std::ptr::null(),
+        }
+    }
+
     /// The same for `o[key]` with a symbol or a text.
     fn quick_name(&mut self, linked: &Linked, pc: usize) -> Res<bool> {
         let [.., Value::Obj(o), key @ (Value::Sym(_) | Value::Str(_))] = &self.stack[..] else { return Ok(false) };
         let (o, key) = (*o, key.clone());
         let key = self.to_key(&key)?;
-        let v = match self.known_place(o, key) {
-            Some(Some(Value::Accessor(..))) | None => return Ok(false),
-            Some(v) => v.cloned().unwrap_or_default(),
-        };
+        let at = self.place_of(o, key);
+        if at.is_null() {
+            return Ok(false);
+        }
+        // SAFETY: it is in the heap, and nothing has happened since.
+        let v = unsafe { (*at).clone() };
         linked.heat.note(pc, crate::jit::seen::of(&v));
         self.stack.truncate(self.stack.len() - 2);
         self.set_pc(pc + 1);

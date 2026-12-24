@@ -308,8 +308,10 @@ impl Vm {
     }
 
     pub fn native_with(&mut self, name: &str, length: u32, f: Native, data: Vec<Value>) -> Obj {
-        let o =
-            self.new_object(Proto::Function, Kind::Native(Box::new(NativeFunction { f, is_constructor: false, data })));
+        let o = self.new_object(
+            Proto::Function,
+            Kind::Native(Box::new(NativeFunction { f, quick: None, is_constructor: false, data })),
+        );
         self.heap.put(o, k::LENGTH, Value::Num(f64::from(length)), crate::heap::Flags::CONFIGURABLE);
         self.heap.put(o, k::NAME, Value::str(name), crate::heap::Flags::CONFIGURABLE);
         o

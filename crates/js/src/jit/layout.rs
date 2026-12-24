@@ -4,7 +4,7 @@
 
 use crate::heap::{Heap, Object};
 use crate::object::{Closure, Element, Kind, Typed};
-use crate::value::{CellId, Obj, Str, TextLayout, Value};
+use crate::value::{CellId, Key, Obj, Str, TextLayout, Value};
 use crate::vm::{Frame, Vm};
 use std::sync::OnceLock;
 
@@ -17,6 +17,7 @@ pub struct Layout {
     pub text: u32,
     pub big: u32,
     pub obj: u32,
+    pub sym: u32,
     pub empty: u32,
     pub cell: u32,
     /// Inside of a `Vec`.
@@ -98,6 +99,7 @@ fn find() -> Option<Layout> {
         value(&Value::Num(-7.25)).2 == (-7.25f64).to_bits(),
         value(&Value::Obj(Obj(0x1234_5678))).1 == 0x1234_5678,
         value(&Value::Cell(CellId(0x8765_4321))).1 == 0x8765_4321,
+        value(&Value::Sym(Key::from_number(0x1234_5678))).1 == 0x1234_5678,
         value(&Value::Bool(true)).1 & 0xFF == 1,
         value(&Value::Bool(false)).1 & 0xFF == 0,
         tag(&Value::Num(0.0)) == tag(&Value::Num(9.0)),
@@ -113,6 +115,7 @@ fn find() -> Option<Layout> {
         Value::Obj(Obj(1)),
         Value::Empty,
         Value::Cell(CellId(1)),
+        Value::Sym(Key::from_number(0x1234_5678)),
     ];
     let tags: Vec<u32> = tags.iter().map(tag).collect();
     let distinct = tags.iter().enumerate().all(|(i, t)| !tags[..i].contains(t));
@@ -165,6 +168,7 @@ fn find() -> Option<Layout> {
         obj: tags[6],
         empty: tags[7],
         cell: tags[8],
+        sym: tags[9],
         vec_ptr,
         vec_len,
         vec_cap,
