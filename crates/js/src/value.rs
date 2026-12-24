@@ -34,7 +34,15 @@ pub enum Value {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CellId(pub u32);
 
+/// `document.all`: an odd number that says it is `undefined`, but is not the
+/// same. Pages only compare with it, to find out about very old browsers.
+pub const ALL_BITS: u64 = 0x7FF8_0000_0000_0A11;
+
 impl Value {
+    pub fn is_all(&self) -> bool {
+        matches!(self, Value::Num(n) if n.to_bits() == ALL_BITS)
+    }
+
     pub fn is_undefined(&self) -> bool {
         matches!(self, Value::Undefined)
     }

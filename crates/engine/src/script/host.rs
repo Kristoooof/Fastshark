@@ -1582,6 +1582,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let values = [
         ("quirks", Value::Bool(w.doc().quirks)),
+        ("all", Value::Num(f64::from_bits(fastshark_js::value::ALL_BITS))),
         ("charset", text_value(w.page.encoding.name())),
         ("referrer", text_value(w.referrer.as_ref().map_or("", |r| r.as_str()))),
         ("secure", Value::Bool(matches!(w.url.scheme(), "https" | "file") || w.url.host_str() == Some("localhost"))),

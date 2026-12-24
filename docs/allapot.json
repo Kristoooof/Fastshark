@@ -1,6 +1,6 @@
 {
   "most": 6,
-  "dolog": "Shadow DOM, közben a YouTube első megnyitása",
+  "dolog": "A YouTube kezdőlapja és keresése megjelenik; most gyorsítás és memória",
   "lepesek": [
     {
       "nev": "Alap",
@@ -30,7 +30,7 @@
     {
       "nev": "Webalkalmazások",
       "suly": 20,
-      "kesz": 8
+      "kesz": 30
     },
     {
       "nev": "Videó és hang",

@@ -2297,7 +2297,7 @@ impl Vm {
     pub fn loose_eq(&mut self, a: &Value, b: &Value) -> Res<bool> {
         Ok(match (a, b) {
             (a, b) if a.is_nullish() && b.is_nullish() => true,
-            (a, b) if a.is_nullish() || b.is_nullish() => false,
+            (a, b) if a.is_nullish() || b.is_nullish() => a.is_all() || b.is_all(),
             (Value::Obj(_), Value::Obj(_)) => a.strict_eq(b),
             (Value::Obj(_), _) => {
                 let a = self.to_primitive(a, "default")?;
@@ -2322,6 +2322,7 @@ impl Vm {
 
     pub fn type_of(&self, v: &Value) -> &'static str {
         match v {
+            v if v.is_all() => "undefined",
             Value::Undefined | Value::Empty | Value::Accessor(..) | Value::Cell(_) => "undefined",
             Value::Null => "object",
             Value::Bool(_) => "boolean",

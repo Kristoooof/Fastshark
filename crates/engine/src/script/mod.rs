@@ -277,6 +277,8 @@ pub(crate) struct World {
     /// Hosts whose slots may hold something else now.
     slotted: Vec<NodeId>,
     slots_told: bool,
+    /// The document of what lies in templates.
+    inert: Option<NodeId>,
     styles: Option<Arc<StyleTree>>,
     /// What the last layout left, for doing only what is new.
     last: Option<Last>,
@@ -404,6 +406,7 @@ fn run(
         inline_sheets: HashMap::new(),
         slotted: Vec::new(),
         slots_told: false,
+        inert: None,
         styles: None,
         last: None,
         dirty: Dirty::default(),
@@ -533,6 +536,7 @@ impl World {
             self.rules.remove(n);
             self.images.remove(n);
             self.documents.remove(n);
+            self.inert = self.inert.filter(|i| i != n);
             self.loader.started.remove(n);
         }
         self.loose_images.retain(|n| !all.contains(n));

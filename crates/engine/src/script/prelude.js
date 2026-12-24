@@ -948,7 +948,7 @@ class Document extends Node {
   get images() { return this.getElementsByTagName('img'); } get forms() { return this.getElementsByTagName('form'); }
   get links() { return this.querySelectorAll('a[href],area[href]'); } get scripts() { return this.getElementsByTagName('script'); }
   get anchors() { return this.querySelectorAll('a[name]'); } get embeds() { return this.getElementsByTagName('embed'); } get plugins() { return this.embeds; }
-  get all() { return undefined; } // otherwise old pages take us for Internet Explorer
+  get all() { return $.all; } // otherwise old pages take us for Internet Explorer
   get styleSheets() { return sheetsIn(this); }
   get fonts() { return fonts; }
   get timeline() { return { currentTime: now() }; }

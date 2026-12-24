@@ -826,7 +826,17 @@ fn owner_document(vm: &mut Vm, c: Call) -> Res {
     if id == Document::ROOT {
         return Ok(Value::Null);
     }
-    let owner = if w.documents.contains(&top) && top != id { top } else { Document::ROOT };
+    let owner = if w.documents.contains(&top) && top != id {
+        top
+    } else if w.contents.values().any(|c| *c == top) {
+        // Patterns belong to a document of their own, in which nothing lives.
+        let inert = w.inert.unwrap_or_else(|| w.dom.create_fragment());
+        w.inert = Some(inert);
+        w.documents.insert(inert);
+        inert
+    } else {
+        Document::ROOT
+    };
     Ok(wrap(vm, owner))
 }
 
@@ -1167,15 +1177,23 @@ pub fn create(vm: &mut Vm, tag: &str) -> NodeId {
 
 fn create_element(vm: &mut Vm, c: Call) -> Res {
     let tag = arg_name(vm, c)?;
-    make_element(vm, &tag)
+    let alive = is_alive(vm, c);
+    make_element(vm, &tag, alive)
 }
 
 fn create_element_ns(vm: &mut Vm, c: Call) -> Res {
     let tag = arg_text(vm, c, 1)?.to_ascii_lowercase();
-    make_element(vm, tag.rsplit(':').next().unwrap_or_default())
+    let alive = is_alive(vm, c);
+    make_element(vm, tag.rsplit(':').next().unwrap_or_default(), alive)
 }
 
-fn make_element(vm: &mut Vm, tag: &str) -> Res {
+/// Whether this is the document of the page. Others have no custom elements.
+fn is_alive(vm: &mut Vm, c: Call) -> bool {
+    let v = vm.this(c);
+    node_of(vm, &v).is_none_or(|n| n == Document::ROOT)
+}
+
+fn make_element(vm: &mut Vm, tag: &str, alive: bool) -> Res {
     if !tag.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == ':')
         || tag.contains(|c: char| c.is_ascii_whitespace() || matches!(c, '<' | '>' | '/' | '='))
     {
@@ -1187,7 +1205,9 @@ fn make_element(vm: &mut Vm, tag: &str) -> Res {
     }
     let id = create(vm, tag);
     let v = wrap(vm, id);
-    created(vm, id, &v);
+    if alive {
+        created(vm, id, &v);
+    }
     Ok(v)
 }
 
