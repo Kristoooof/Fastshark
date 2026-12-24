@@ -22,6 +22,7 @@ pub struct Layout {
     /// Inside of a `Vec`.
     pub vec_ptr: i32,
     pub vec_len: i32,
+    pub vec_cap: i32,
     /// First byte of a `Kind`.
     pub array: u8,
     /// Where a list or box inside of a `Kind` starts.
@@ -31,6 +32,7 @@ pub struct Layout {
     pub slots: i32,
     pub kind: i32,
     pub frozen: i32,
+    pub extensible: i32,
     pub age: i32,
     /// From the value of a cell to its age.
     pub cell_age: i32,
@@ -125,7 +127,7 @@ fn find() -> Option<Layout> {
     let at = list.as_ptr() as u64;
     let place = |w: &[u64], v: u64| w.iter().position(|x| *x == v).map(|i| i as i32 * 8);
     let w = words::<Vec<Value>, 3>(&list);
-    let (vec_ptr, vec_len) = (place(&w, at)?, place(&w, 3)?);
+    let (vec_ptr, vec_len, vec_cap) = (place(&w, at)?, place(&w, 3)?, place(&w, 11)?);
     let array = Kind::Array(list);
     let w = words::<Kind, 4>(&array);
     let start = place(&w, at)? - vec_ptr;
@@ -172,6 +174,7 @@ fn find() -> Option<Layout> {
         cell: tags[8],
         vec_ptr,
         vec_len,
+        vec_cap,
         array: first(&array),
         list: start,
         object_size: size_of::<Object>() as i64,
@@ -179,6 +182,7 @@ fn find() -> Option<Layout> {
         slots: std::mem::offset_of!(Object, slots) as i32,
         kind: std::mem::offset_of!(Object, kind) as i32,
         frozen: std::mem::offset_of!(Object, frozen) as i32,
+        extensible: Heap::EXTENSIBLE as i32,
         age: Heap::age_places().0,
         cell_age: Heap::age_places().1 - cell_value,
         cell_size,

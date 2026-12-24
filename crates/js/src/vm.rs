@@ -542,6 +542,7 @@ impl Vm {
             let o = self.heap.alloc_shaped(known.root, Kind::Ordinary);
             let room = if self.heap.is_live(known.last) { self.heap.get(known.last).slots.len().min(64) } else { 0 };
             self.heap.get_mut(o).slots.reserve_exact(room);
+            self.heap.debt += room * size_of::<Value>();
             self.makers[f.0 as usize % MAKERS].last = o;
             return Ok(o);
         }

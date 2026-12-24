@@ -262,6 +262,14 @@ impl Heap {
             .then_some((size_of::<Cell>() as i64, std::mem::offset_of!(Cell, value) as i32))
     }
 
+    /// Where an object says whether it can have more properties.
+    pub(crate) const EXTENSIBLE: usize = std::mem::offset_of!(Object, extensible);
+
+    /// Whether objects of this shape may be prototypes.
+    pub(crate) fn is_unique(&self, shape: u32) -> bool {
+        self.shape(shape).unique
+    }
+
     /// Where objects and cells have their age.
     pub(crate) fn age_places() -> (i32, i32) {
         (std::mem::offset_of!(Object, age) as i32, std::mem::offset_of!(Cell, age) as i32)
@@ -331,35 +339,37 @@ impl Heap {
         self.alloc_shaped(shape, kind)
     }
 
-    /// `shape` belongs to a prototype and has no properties.
+    /// `shape` belongs to a prototype and has no properties. This is in every
+    /// caller, so that the kind is written where it stays.
+    #[inline(always)]
     pub fn alloc_shaped(&mut self, shape: u32, kind: Kind) -> Obj {
         self.debt += size_of::<Object>() + kind.size();
-        let object = Some(Object {
-            shape,
-            slots: Vec::new(),
-            dictionary: None,
-            kind,
-            extensible: true,
-            sealed: false,
-            frozen: false,
-            is_proto: false,
-            lazy: false,
-            marked: false,
-            age: Age::New,
-        });
-        match self.free.pop() {
-            Some(i) => {
-                self.objects[i as usize] = object;
-                self.new.push(i);
-                Obj(i)
-            }
+        let i = match self.free.pop() {
+            Some(i) => i,
             None => {
-                self.objects.push(object);
-                let i = self.objects.len() as u32 - 1;
-                self.new.push(i);
-                Obj(i)
+                self.objects.push(None);
+                self.objects.len() as u32 - 1
             }
+        };
+        self.new.push(i);
+        let place = &mut self.objects[i as usize];
+        // SAFETY: there is nothing in it that would have to be dropped.
+        unsafe {
+            std::ptr::from_mut(place).write(Some(Object {
+                shape,
+                slots: Vec::new(),
+                dictionary: None,
+                kind,
+                extensible: true,
+                sealed: false,
+                frozen: false,
+                is_proto: false,
+                lazy: false,
+                marked: false,
+                age: Age::New,
+            }));
         }
+        Obj(i)
     }
 
     /// Whether enough has happened that looking for garbage pays off.

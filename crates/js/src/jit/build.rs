@@ -1565,10 +1565,44 @@ impl<'a, 'b> Builder<'a, 'b> {
         let (a, b) = self.words(v, home_v);
         let zero = self.b.ins().iconst(I64, 0);
         let vm = self.b.use_var(self.vm_ptr);
+        // There is mostly room for it already.
+        let (more, done) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(more);
+        if !self.vm.heap.is_unique(site.shape) && site.shape != site.holder {
+            let l = self.l;
+            let extensible = self.b.ins().uload8(I32, mem(), at, l.extensible);
+            let ok = self.b.ins().icmp_imm(IntCC::NotEqual, extensible, 0);
+            self.or_else(ok, more);
+            let n = self.b.ins().load(I64, mem(), at, l.slots + l.vec_len);
+            let room = self.b.ins().load(I64, mem(), at, l.slots + l.vec_cap);
+            let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, n, room);
+            self.or_else(ok, more);
+            if let (Ty::Any, Some(b)) = (v.ty(), b) {
+                self.retain((a, b));
+            }
+            let slots = self.b.ins().load(I64, mem(), at, l.slots + l.vec_ptr);
+            let i = self.b.ins().ishl_imm(n, 4);
+            let to = self.b.ins().iadd(slots, i);
+            self.b.ins().store(mem(), a, to, 0);
+            if let Some(b) = b {
+                self.b.ins().store(mem(), b, to, 8);
+            }
+            let n = self.b.ins().iadd_imm(n, 1);
+            self.b.ins().store(mem(), n, at, l.slots + l.vec_len);
+            let shape = self.b.ins().iconst(I32, i64::from(site.holder));
+            self.b.ins().store(mem(), shape, at, l.shape);
+            self.tell_changed(v, at, l.age);
+            self.b.ins().jump(done, &[]);
+        } else {
+            self.b.ins().jump(more, &[]);
+        }
+        self.b.switch_to_block(more);
         let shape = self.b.ins().iconst(I64, i64::from(site.holder));
         let o = self.b.ins().uextend(I64, o);
         let ok = self.call(Helper::AddSlot, &[vm, o, shape, a, b.unwrap_or(zero)]);
         self.or_else(ok, slow);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
     }
 
     /// Everything below the top values gets to its place in memory, so that
