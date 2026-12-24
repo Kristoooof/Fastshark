@@ -165,6 +165,9 @@ pub struct Builder<'a, 'b> {
     /// The place where the shared error exit is.
     error: Option<Block>,
     pc: usize,
+    /// The instruction before has done this one as well.
+    skip: bool,
+    leads: Vec<bool>,
     pub shapes_used: Vec<u32>,
     pub objects_used: Vec<Obj>,
 }
@@ -264,6 +267,8 @@ impl<'a, 'b> Builder<'a, 'b> {
             exits: Vec::new(),
             error: None,
             pc: 0,
+            skip: false,
+            leads: Vec::new(),
             shapes_used: Vec::new(),
             objects_used: Vec::new(),
         }
@@ -313,6 +318,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.reload_frame();
         self.b.ins().jump(gate, &[]);
         let (leads, entries) = self.leaders(plan);
+        self.leads.clone_from(&leads);
         let (from, to) = self.range;
         let mut reachable = false;
         for pc in from..to {
@@ -326,7 +332,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                     self.begin(pc);
                 }
             }
-            if reachable {
+            if reachable && !std::mem::take(&mut self.skip) {
                 reachable = self.instruction(self.ops[pc])?;
             }
         }
@@ -1301,6 +1307,14 @@ impl<'a, 'b> Builder<'a, 'b> {
             return (self.b.ins().iconst(I64, i64::from(l.num)), bits);
         };
         self.check_shape(at, site.shape, slow);
+        let current = (site.holder != u32::MAX).then(|| self.vm.heap.get(Obj(site.holder)));
+        let getter = match current.and_then(|o| o.slots.get(site.slot as usize)) {
+            Some(v @ Js::Accessor(Some(f), _)) if matches!(self.vm.known.get(f), Some(Known::TypedLen)) => {
+                self.objects_used.push(*f);
+                Some(super::words::<Js, 2>(v)[0])
+            }
+            _ => None,
+        };
         let holder = if site.holder == u32::MAX {
             at
         } else {
@@ -1314,6 +1328,18 @@ impl<'a, 'b> Builder<'a, 'b> {
         let slots = self.b.ins().load(I64, mem(), holder, l.slots + l.vec_ptr);
         let n = site.slot as i32 * 16;
         let (a, b) = (self.b.ins().load(I64, mem(), slots, n), self.b.ins().load(I64, mem(), slots, n + 8));
+        if let Some(want) = getter {
+            let ok = self.b.ins().icmp_imm(IntCC::Equal, a, want as i64);
+            self.or_else(ok, slow);
+            let kind = self.b.ins().uload8(I32, mem(), at, l.kind);
+            let ok = self.b.ins().icmp_imm(IntCC::Equal, kind, i64::from(l.typed));
+            self.or_else(ok, slow);
+            let view = self.b.ins().load(I64, mem(), at, l.kind + l.boxed);
+            let n = self.b.ins().load(I64, mem(), view, l.typed_length);
+            let n = self.b.ins().fcvt_from_sint(F64, n);
+            let bits = self.b.ins().bitcast(I64, mem_cast(), n);
+            return (self.b.ins().iconst(I64, i64::from(l.num)), bits);
+        }
         if seen::one(self.note()).is_none() {
             // Getters have the two smallest tags.
             let tag = self.tag_of(a);
@@ -1997,8 +2023,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                 self.push(v);
             }
             Op::Prologue => {
-                self.step(0, 0);
                 let code = &self.linked.code;
+                if !(code.specials.is_empty() && code.boxed.is_empty() && code.module.is_none()) {
+                    self.heavy(Helper::Prologue, 0);
+                }
                 if code.module.is_some() {
                     return Err("module");
                 }
@@ -2043,8 +2071,39 @@ impl<'a, 'b> Builder<'a, 'b> {
                 self.forget(i);
             }
             Op::DeclareCell(i) | Op::CopyCell(i) => {
-                self.step(0, 0);
+                let (a, b) = if matches!(op, Op::DeclareCell(_)) {
+                    let e = self.b.ins().iconst(I64, i64::from(self.l.empty));
+                    (e, e)
+                } else {
+                    let at = self.own_cell(i);
+                    (self.b.ins().load(I64, mem(), at, 0), self.b.ins().load(I64, mem(), at, 8))
+                };
+                let vm = self.b.use_var(self.vm_ptr);
+                let c = self.call(Helper::NewCell, &[vm, a, b]);
+                let c = self.b.ins().ireduce(I32, c);
+                let w = self.with_tag(self.l.cell, c);
+                if self.locals[i as usize].v == V::Mem {
+                    self.release(i as usize);
+                }
+                self.store_words(i as usize, (w, None));
                 self.forget(i);
+            }
+            Op::Closure(i) => {
+                let vm = self.b.use_var(self.vm_ptr);
+                let i = self.b.ins().iconst(I64, i64::from(i));
+                let o = self.call(Helper::Closure, &[vm, i]);
+                let o = self.b.ins().ireduce(I32, o);
+                self.push(V::Obj(o));
+            }
+            Op::CallSpread => {
+                self.heavy(Helper::Spread, 0);
+                self.after_step(3, 1);
+                self.expect();
+            }
+            Op::NewSpread => {
+                self.heavy(Helper::NewSpread, 0);
+                self.after_step(2, 1);
+                self.known(Ty::Obj);
             }
             Op::StepUp(i) | Op::StepDown(i) => {
                 let d = if matches!(op, Op::StepUp(_)) { 1 } else { -1 };
@@ -2076,6 +2135,7 @@ impl<'a, 'b> Builder<'a, 'b> {
 
             Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem | Op::Exp => match self.arithmetic(op) {
                 Some(v) => self.push(v),
+                None if op == Op::Add => self.add_texts(),
                 None => self.step(2, 1),
             },
             Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => match self.bits(op) {
@@ -2261,9 +2321,7 @@ impl<'a, 'b> Builder<'a, 'b> {
 
             Op::Call(n) => self.call_function(n as usize),
             Op::New(n) => {
-                self.heavy(Helper::New, n as usize);
-                self.after_step(n as usize + 1, 1);
-                self.known(Ty::Obj);
+                self.make_object(n as usize);
             }
 
             Op::IterNext(t) => {
@@ -2297,8 +2355,6 @@ impl<'a, 'b> Builder<'a, 'b> {
             // These need more than one step of the interpreter.
             Op::Throw
             | Op::ThrowConst(_)
-            | Op::CallSpread
-            | Op::NewSpread
             | Op::EndFinally(_)
             | Op::InitialYield
             | Op::Yield
@@ -2339,9 +2395,10 @@ impl<'a, 'b> Builder<'a, 'b> {
             && let Kind::Function(c) = self.vm.heap.kind(f)
             && let Some(l) = c.code.linked.get()
             && l.simple
+            && l.code.rest.is_none()
         {
             let code = super::words::<_, 1>(&c.code)[0];
-            return self.direct_call(argc, code, l);
+            return self.direct_call(argc, code, l, false);
         }
         if let Some(f) = callee
             && let Some(known) = self.vm.known.get(&f).copied()
@@ -2354,6 +2411,49 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.expect();
     }
 
+    /// `new` with so many arguments.
+    fn make_object(&mut self, argc: usize) {
+        let callee = self.linked.heat.callee(self.pc).filter(|f| self.vm.heap.is_live(*f));
+        if let Some(f) = callee
+            && let Kind::Function(c) = self.vm.heap.kind(f)
+            && let Some(l) = c.code.linked.get()
+            && l.makes
+            && c.fields.is_none()
+            && l.code.rest.is_none()
+        {
+            let code = super::words::<_, 1>(&c.code)[0];
+            return self.direct_call(argc, code, l, true);
+        }
+        self.heavy(Helper::New, argc);
+        self.after_step(argc + 1, 1);
+        self.known(Ty::Obj);
+    }
+
+    /// `+` where at least one is no number.
+    fn add_texts(&mut self) {
+        let n = self.stack.len();
+        if let V::Local(i) = self.stack[n - 2]
+            && self.ops.get(self.pc + 1) == Some(&Op::SetLocal(i))
+            && !self.leads[self.pc + 1]
+            && !self.stack[..n - 2].contains(&V::Local(i))
+        {
+            // The variable must not count twice.
+            let v = self.stack[n - 1];
+            if v == V::Mem {
+                let (a, b) = self.load_words(self.home(n - 1));
+                self.store_words(self.home(n - 2), (a, Some(b)));
+            }
+            self.stack.truncate(n - 2);
+            self.stack.push(if v == V::Local(i) { V::Local(i) } else { v });
+            self.heavy(Helper::AddTo, i as usize);
+            self.stack.pop();
+            self.skip = true;
+            return;
+        }
+        self.heavy(Helper::Add, 0);
+        self.after_step(2, 1);
+    }
+
     /// Does a built-in function itself. False if it cannot.
     fn known_call(&mut self, f: Obj, known: Known, argc: usize) -> bool {
         let n = self.stack.len();
@@ -2363,7 +2463,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             Known::Min | Known::Max | Known::Imul => 2,
             _ => 1,
         };
-        if argc != needed {
+        if argc != needed || matches!(known, Known::TypedLen) {
             return false;
         }
         let a = self.stack[args];
@@ -2475,6 +2575,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let (x, y) = (self.wrap(a), self.wrap(b));
                 V::Int(self.b.ins().imul(x, y))
             }
+            Known::TypedLen => V::Const(0),
             Known::Of(f) => {
                 let x = self.num(a);
                 let f = self.b.ins().iconst(I64, f as *const () as i64);
@@ -2507,12 +2608,20 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
 
     /// Calls the machine code of a function that is known.
-    fn direct_call(&mut self, argc: usize, code: u64, callee: &Linked) {
+    fn direct_call(&mut self, argc: usize, code: u64, callee: &Linked, is_new: bool) {
         let l = self.l;
-        let at = self.stack.len() - argc - 2;
-        let (f, this) = (self.stack[at], self.stack[at + 1]);
+        let (slowly, extra) = if is_new { (Helper::New, 1) } else { (Helper::Call, 2) };
+        let at = self.stack.len() - argc - extra;
+        let (f, this) = (self.stack[at], if is_new { V::Undefined } else { self.stack[at + 1] });
         let (params, locals) = (callee.code.params as usize, callee.code.locals as usize);
-        self.settle_all();
+        if is_new {
+            // The arguments go one place further up.
+            self.quiet_below(argc);
+            (0..self.locals.len()).for_each(|i| self.sync(i));
+            (0..at + 1).for_each(|i| self.settle(i));
+        } else {
+            self.settle_all();
+        }
         let state = (self.locals.clone(), self.stack.clone());
         let (slow, after, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(slow);
@@ -2522,8 +2631,8 @@ impl<'a, 'b> Builder<'a, 'b> {
         let Some(f) = self.as_object(f, home, slow) else {
             self.b.ins().jump(slow, &[]);
             self.b.switch_to_block(slow);
-            self.heavy(Helper::Call, argc);
-            self.after_step(argc + 2, 1);
+            self.heavy(slowly, argc);
+            self.after_step(argc + extra, 1);
             self.expect();
             return;
         };
@@ -2539,7 +2648,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let entry = self.b.ins().iconst(I64, entry);
         let entry = self.b.ins().load(I64, mem(), entry, 0);
         self.or_else(entry, slow);
-        if !callee.code.strict && !callee.code.is_arrow() {
+        if !is_new && !callee.code.strict && !callee.code.is_arrow() {
             match this {
                 V::Obj(_) => {}
                 V::Undefined | V::Null => {
@@ -2582,8 +2691,32 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.or_else(ok, slow);
 
         // The frame of the function.
+        let made = is_new.then(|| {
+            let f = self.b.ins().uextend(I64, f);
+            let o = self.call(Helper::MakeThis, &[vm, f]);
+            let ok = self.b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, o, 0);
+            self.or_else(ok, slow);
+            let o = self.b.ins().ireduce(I32, o);
+            for i in (0..argc).rev() {
+                let v = self.stack[at + 1 + i];
+                if i >= params {
+                    if v == V::Mem {
+                        self.release(home + 1 + i);
+                    }
+                    continue;
+                }
+                let (a, b) = self.words(v, home + 1 + i);
+                if let (true, Some(b)) = (v.ty() == Ty::Any && v != V::Mem, b) {
+                    self.retain((a, b));
+                }
+                self.store_words(home + 2 + i, (a, b));
+            }
+            let w = self.with_tag(l.obj, o);
+            self.store_words(home + 1, (w, None));
+            o
+        });
         for i in params..argc {
-            if self.stack[at + 2 + i] == V::Mem {
+            if !is_new && self.stack[at + 2 + i] == V::Mem {
                 self.release(home + 2 + i);
             }
         }
@@ -2605,6 +2738,11 @@ impl<'a, 'b> Builder<'a, 'b> {
         let base = self.b.ins().ushr_imm(offset, 4);
         self.b.ins().store(mem(), base, frame, l.frame_base);
         self.b.ins().store(mem(), f, frame, l.frame_function);
+        if is_new {
+            let one = self.b.ins().iconst(I32, 1);
+            self.b.ins().store(mem(), one, frame, l.frame_target);
+            self.b.ins().store(mem(), f, frame, l.frame_target + 4);
+        }
         let more = self.b.ins().iadd_imm(n, 1);
         self.b.ins().store(mem(), more, vm, l.frames + l.vec_len);
         self.b.ins().store(mem(), base, vm, l.base);
@@ -2641,8 +2779,20 @@ impl<'a, 'b> Builder<'a, 'b> {
         let a = self.b.ins().load(I64, mem(), vm, l.result);
         let b = self.b.ins().load(I64, mem(), vm, l.result + 8);
         self.stack.truncate(at);
-        let want = seen::one(self.note());
+        let want = if is_new { Some(Ty::Obj) } else { seen::one(self.note()) };
         let v = match want {
+            Some(_) if is_new => {
+                // What the constructor returns only counts if it is an object.
+                let tag = self.tag_of(a);
+                let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(l.obj));
+                let other = self.is_counted(a);
+                self.when(other, |s| {
+                    s.call(Helper::Release, &[a, b]);
+                });
+                let r = self.high(a);
+                let made = made.unwrap_or(r);
+                V::Obj(self.b.ins().select(ok, r, made))
+            }
             Some(t) => {
                 let tag = self.tag_of(a);
                 let want = i64::from(self.tag(t));
@@ -2672,8 +2822,8 @@ impl<'a, 'b> Builder<'a, 'b> {
 
         self.b.switch_to_block(slow);
         (self.locals, self.stack) = state;
-        self.heavy(Helper::Call, argc);
-        self.after_step(argc + 2, 1);
+        self.heavy(slowly, argc);
+        self.after_step(argc + extra, 1);
         self.b.ins().jump(after, &[]);
 
         // The result is in memory.

@@ -126,7 +126,7 @@ pub fn string_to_number(s: &Str) -> f64 {
     if text.is_empty() {
         return 0.0;
     }
-    if let [b'0', x, rest @ ..] = b.as_ref()
+    if let [b'0', x, rest @ ..] = b.as_slice()
         && let Some(radix) = match x.to_ascii_lowercase() {
             b'x' => Some(16),
             b'o' => Some(8),
@@ -168,6 +168,24 @@ fn wrap(n: f64) -> i32 {
 /// Whole number, with `NaN` as 0.
 pub fn to_integer(n: f64) -> f64 {
     if n.is_nan() { 0.0 } else { n.trunc() + 0.0 }
+}
+
+/// Writes a whole number from the right.
+pub fn whole_digits(n: i64, out: &mut [u8; 20]) -> &[u8] {
+    let (mut at, mut rest) = (out.len(), n.unsigned_abs());
+    loop {
+        at -= 1;
+        out[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        at -= 1;
+        out[at] = b'-';
+    }
+    &out[at..]
 }
 
 impl Vm {
@@ -261,8 +279,10 @@ impl Vm {
 
     pub fn number_string(&mut self, n: f64) -> Str {
         // Small whole numbers are by far the most common.
-        if (0.0..10.0).contains(&n) && n.fract() == 0.0 {
-            return Str::latin([b'0' + n as u8].into());
+        let whole = n as i64;
+        if whole as f64 == n && whole.unsigned_abs() < 1 << 53 {
+            let mut digits = [0; 20];
+            return Str::latin(whole_digits(whole, &mut digits));
         }
         Str::new(&number_to_string(n))
     }

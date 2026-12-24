@@ -5,6 +5,9 @@ use fastshark_js::value::Value;
 use fastshark_js::vm::Vm;
 use std::time::Instant;
 
+#[global_allocator]
+static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn print(vm: &mut Vm, c: fastshark_js::vm::Call) -> Result<Value, Value> {
     let words: Vec<String> = vm.args(c).iter().map(|v| vm.display(v)).collect();
     println!("{}", words.join(" "));

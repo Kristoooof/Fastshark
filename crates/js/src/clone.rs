@@ -324,7 +324,7 @@ impl Reader<'_> {
         match self.byte()? {
             tag::LATIN => {
                 let n = self.count()?;
-                Ok(Str::latin(self.take(n)?.into()))
+                Ok(Str::latin(self.take(n)?))
             }
             tag::WIDE => {
                 let n = self.count()?.checked_mul(2).ok_or(Broken)?;

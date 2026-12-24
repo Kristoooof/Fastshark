@@ -1,6 +1,7 @@
 //! Running code.
 
 use crate::SyntaxError;
+use crate::ast::FunctionKind;
 use crate::bigint::BigInt;
 use crate::code::{Capture, Code, Const, Op, Source, Special};
 use crate::heap::{Flags, Heap, Marker, NO_SHAPE};
@@ -113,6 +114,18 @@ pub enum ModuleState {
 /// Gets the address, the module that asks, and the promise to settle.
 pub type Importer = fn(&mut Vm, String, Option<u32>, Obj);
 
+#[derive(Clone, Copy, Default)]
+struct Maker {
+    f: Obj,
+    shape: u32,
+    slot: u32,
+    proto: Obj,
+    root: u32,
+    generation: u32,
+}
+
+const MAKERS: usize = 32;
+
 pub struct Limits {
     /// Calls nested in each other.
     pub frames: usize,
@@ -153,6 +166,7 @@ pub struct Vm {
     pub frames: Vec<Frame>,
     pc: usize,
     base: usize,
+    makers: [Maker; MAKERS],
     /// Built-in functions that machine code knows.
     pub(crate) known: HashMap<Obj, crate::jit::Known>,
     /// Rounds of loops that machine code may run before it asks.
@@ -200,6 +214,8 @@ pub struct Vm {
     pub random: u64,
     /// The built-in `next` of arrays, which loops need not really call.
     pub array_next: Option<Obj>,
+    pub array_values: Option<Obj>,
+    pub(crate) plain: crate::iterate::Plain,
     pub regexes: crate::regex::Cache,
     /// The text that was searched last, and its characters.
     pub searched: Option<(Str, Rc<Vec<u16>>)>,
@@ -234,6 +250,7 @@ impl Vm {
             frames: Vec::new(),
             pc: 0,
             base: 0,
+            makers: [Maker::default(); MAKERS],
             known: HashMap::new(),
             budget: 0,
             machine_error: None,
@@ -263,6 +280,8 @@ impl Vm {
             collected: None,
             random: seed | 1,
             array_next: None,
+            array_values: None,
+            plain: Default::default(),
             regexes: Default::default(),
             searched: None,
             joining: Vec::new(),
@@ -335,26 +354,31 @@ impl Vm {
         }
         self.pc = pc + 1;
         let at = self.stack.len() - argc - 2 + usize::from(is_new);
-        if !is_new
-            && let Value::Obj(f) = self.stack[at]
+        if let Value::Obj(f) = self.stack[at]
             && let Kind::Function(c) = self.heap.kind(f)
             && let Some(l) = c.code.linked.get()
-            && l.simple
             && l.heat.is_ready()
+            && if is_new { l.makes && c.fields.is_none() } else { l.simple }
         {
             let linked = CodeRef::of(l);
-            if let Some(l) = self.frames.last().map(|f| f.code) {
+            let caller = self.frames.last().map(|f| f.code);
+            if let Some(l) = caller {
                 l.heat.note_call(pc, f, &self.heap);
             }
-            let v = self.quick_call(f, linked, at, argc)?;
-            if let Some(f) = self.frames.last() {
-                f.code.heat.note(pc, seen::of(&v));
+            if is_new {
+                self.stack.insert(at + 1, Value::Empty);
+                let this = self.make_this(f)?;
+                self.stack[at + 1] = Value::Obj(this);
+            }
+            let v = self.quick_call(f, linked, at, argc, is_new)?;
+            if let Some(l) = caller {
+                l.heat.note(pc, seen::of(&v));
             }
             self.push(v);
             return Ok(true);
         }
         let f = self.stack[at].clone();
-        if let (false, Value::Obj(o), Some(l)) = (is_new, &f, self.frames.last().map(|f| f.code)) {
+        if let (Value::Obj(o), Some(l)) = (&f, self.frames.last().map(|f| f.code)) {
             l.heat.note_call(pc, *o, &self.heap);
         }
         let ok = if is_new { self.is_constructor(&f) } else { self.is_callable(&f) };
@@ -382,9 +406,107 @@ impl Vm {
         Ok(true)
     }
 
+    pub(crate) fn machine_closure(&mut self, i: u32) -> Option<Obj> {
+        let linked = self.frames.last()?.code;
+        Some(self.make_closure(&linked, i))
+    }
+
+    pub(crate) fn machine_add(&mut self, pc: usize) -> Res<()> {
+        self.pc = pc + 1;
+        let n = self.stack.len();
+        let sum = match (&self.stack[n - 2], &self.stack[n - 1]) {
+            (Value::Str(a), Value::Str(b)) => {
+                let (a, b) = (a.clone(), b.clone());
+                Value::Str(self.concat(&a, &b)?)
+            }
+            (Value::Str(a), Value::Num(b)) => {
+                let (a, b) = (a.clone(), self.number_string(*b));
+                Value::Str(self.concat(&a, &b)?)
+            }
+            (Value::Num(a), Value::Str(b)) => {
+                let (a, b) = (*a, b.clone());
+                let a = self.number_string(a);
+                Value::Str(self.concat(&a, &b)?)
+            }
+            (Value::Num(a), Value::Num(b)) => Value::Num(a + b),
+            _ => return self.one_step(pc),
+        };
+        self.stack.truncate(n - 1);
+        self.stack[n - 2] = sum;
+        Ok(())
+    }
+
+    /// `a += b`, where `a` is a variable and `b` is on top. A text that only
+    /// the variable has grows where it is.
+    pub(crate) fn machine_add_to(&mut self, pc: usize, slot: usize) -> Res<()> {
+        self.pc = pc + 1;
+        let b = self.pop();
+        let at = self.base + slot;
+        if let Value::Str(a) = &mut self.stack[at]
+            && a.is_unique()
+        {
+            let mut digits = [0; 20];
+            let done = match &b {
+                Value::Str(b) if a.len() + b.len() <= crate::value::MAX_STRING => a.append(b).then_some(b.len()),
+                Value::Num(n) if *n as i32 as f64 == *n && a.len() < 1 << 28 => {
+                    let digits = crate::convert::whole_digits(i64::from(*n as i32), &mut digits);
+                    a.append_latin(digits).then_some(digits.len())
+                }
+                _ => None,
+            };
+            if let Some(n) = done {
+                self.heap.debt += n;
+                return Ok(());
+            }
+        }
+        let a = self.stack[at].clone();
+        self.push(a);
+        self.push(b);
+        self.machine_add(pc)?;
+        let sum = self.pop();
+        self.stack[at] = sum;
+        Ok(())
+    }
+
+    /// The object that `new` gives to a function. Remembers what it needs
+    /// for that until the next collection.
+    pub(crate) fn make_this(&mut self, f: Obj) -> Res<Obj> {
+        let object = self.heap.get(f);
+        let known = self.makers[f.0 as usize % MAKERS];
+        if known.f == f
+            && known.shape == object.shape
+            && known.generation == self.heap.generation
+            && matches!(object.slots[known.slot as usize], Value::Obj(p) if p == known.proto)
+        {
+            return Ok(self.heap.alloc_shaped(known.root, Kind::Ordinary));
+        }
+        let proto = self.scoped(&[Value::Obj(f)], |vm| vm.proto_from(f, Proto::Object))?;
+        let o = self.heap.alloc(Some(proto), Kind::Ordinary);
+        let shape = self.heap.get(f).shape;
+        if shape != NO_SHAPE
+            && let Some((slot, _)) = self.heap.slot_in_shape(shape, k::PROTOTYPE)
+        {
+            let (root, generation, slot) = (self.heap.get(o).shape, self.heap.generation, slot as u32);
+            self.makers[f.0 as usize % MAKERS] = Maker { f, shape, slot, proto, root, generation };
+        }
+        Ok(o)
+    }
+
+    /// `f(...list)` from machine code; the list is on top.
+    pub(crate) fn machine_spread(&mut self, pc: usize, is_new: bool) -> Res<bool> {
+        let args = self.pop();
+        let args = self.array_items(&args);
+        let argc = args.len();
+        self.stack.extend(args);
+        if !self.has_depth() {
+            self.terminated = true;
+        }
+        self.machine_call(pc, argc, is_new)
+    }
+
     /// Calls a function that has machine code and no special wishes.
     #[inline]
-    fn quick_call(&mut self, f: Obj, linked: CodeRef, at: usize, argc: usize) -> Res {
+    fn quick_call(&mut self, f: Obj, linked: CodeRef, at: usize, argc: usize, is_new: bool) -> Res {
         if self.heap.is_due() {
             self.collect(&[]);
         }
@@ -394,7 +516,7 @@ impl Vm {
             self.stack.truncate(at);
             return Err(self.too_deep());
         }
-        if !code.strict && code.kind != crate::ast::FunctionKind::Arrow {
+        if !code.strict && code.kind != FunctionKind::Arrow {
             match &self.stack[at + 1] {
                 Value::Obj(_) => {}
                 Value::Undefined | Value::Null => self.stack[at + 1] = Value::Obj(self.global),
@@ -405,10 +527,17 @@ impl Vm {
             }
         }
         let (base, params) = (at + 2, code.params as usize);
+        let rest = code.rest.map(|slot| {
+            let items = self.stack.get(base + params..).unwrap_or_default().to_vec();
+            (slot, self.heap.alloc(Some(self.protos[Proto::Array as usize]), Kind::Array(items)))
+        });
         if argc > params {
             self.stack.truncate(base + params);
         }
         self.stack.resize(base + code.locals as usize, Value::Undefined);
+        if let Some((slot, a)) = rest {
+            self.stack[base + slot as usize] = Value::Obj(a);
+        }
         let (pc, old) = (self.pc, self.base);
         if let Some(caller) = self.frames.last_mut() {
             caller.pc = pc;
@@ -419,13 +548,16 @@ impl Vm {
             function: f,
             pc: 0,
             base,
-            new_target: None,
+            new_target: is_new.then_some(f),
             args: None,
             generator: None,
         });
         (self.pc, self.base) = (0, base);
         match self.run_machine(&linked, 0) {
-            Left::Done(v) => {
+            Left::Done(mut v) => {
+                if is_new && !matches!(v, Value::Obj(_)) {
+                    v = self.stack[at + 1].clone();
+                }
                 self.stack.truncate(at);
                 self.frames.pop();
                 (self.pc, self.base) = (pc, old);
@@ -509,7 +641,7 @@ impl Vm {
         let Value::Obj(o) = v else { return false };
         match self.heap.kind(*o) {
             Kind::Function(c) => {
-                use crate::ast::FunctionKind::{Constructor, DerivedConstructor, Normal};
+                use FunctionKind::{Constructor, DerivedConstructor, Normal};
                 let c = &c.code.code;
                 matches!(c.kind, Normal | Constructor | DerivedConstructor) && !c.is_async && !c.is_generator
             }
@@ -609,8 +741,9 @@ impl Vm {
             module,
             heat: Default::default(),
             simple: !(code.is_async || code.is_generator || code.wants_arguments)
-                && code.rest.is_none()
-                && matches!(code.kind, crate::ast::FunctionKind::Normal | crate::ast::FunctionKind::Arrow | crate::ast::FunctionKind::Method),
+                && matches!(code.kind, FunctionKind::Normal | FunctionKind::Arrow | FunctionKind::Method),
+            makes: !(code.is_async || code.is_generator || code.wants_arguments)
+                && matches!(code.kind, FunctionKind::Normal | FunctionKind::Constructor),
         })
     }
 
@@ -785,6 +918,29 @@ impl Vm {
     /// Calls any function.
     pub fn call(&mut self, f: &Value, this: Value, args: &[Value]) -> Res {
         let len = self.stack.len();
+        if let Value::Obj(o) = f
+            && let Kind::Function(c) = self.heap.kind(*o)
+            && let Some(l) = c.code.linked.get()
+            && l.simple
+            && l.heat.is_ready()
+            && self.nested <= self.limits.native
+            && self.has_depth()
+        {
+            let linked = CodeRef::of(l);
+            self.stack.push(f.clone());
+            self.stack.push(this);
+            self.stack.extend_from_slice(args);
+            self.nested += 1;
+            let depth = std::mem::take(&mut self.native_depth);
+            let r = self.quick_call(*o, linked, len, args.len(), false);
+            self.native_depth = depth;
+            self.nested -= 1;
+            self.stack.truncate(len);
+            return match r {
+                Ok(v) => Ok(self.keep(v)),
+                Err(e) => Err(self.keep(e)),
+            };
+        }
         self.stack.push(f.clone());
         self.stack.push(this);
         self.stack.extend_from_slice(args);
@@ -2100,6 +2256,9 @@ impl Vm {
                         let what = self.callee_name(&linked, &f);
                         return Err(self.type_error(&format!("{what} is not a constructor")));
                     }
+                    if let Value::Obj(f) = &f {
+                        linked.heat.note_call(self.pc - 1, *f, &self.heap);
+                    }
                     self.stack.insert(at + 1, Value::Empty);
                     match self.begin_call(argc, f.as_obj())? {
                         Some(v) => self.push(v),
@@ -2384,7 +2543,7 @@ impl Vm {
         }
     }
 
-    fn prologue(&mut self, code: &Code) {
+    pub(crate) fn prologue(&mut self, code: &Code) {
         for (s, slot) in &code.specials {
             let v = self.special(*s);
             let at = self.base + *slot as usize;
@@ -2415,7 +2574,7 @@ impl Vm {
 
     /// The result of `new` when the constructor did not return an object.
     fn constructed(&mut self, code: &Code, v: &Value) -> Res {
-        if code.kind != crate::ast::FunctionKind::DerivedConstructor {
+        if code.kind != FunctionKind::DerivedConstructor {
             return Ok(self.stack[self.base - 1].clone());
         }
         if !v.is_undefined() {

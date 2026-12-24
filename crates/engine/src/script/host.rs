@@ -1332,7 +1332,7 @@ fn decode(vm: &mut Vm, c: Call) -> Res {
     let label = arg_text(vm, c, 1)?;
     let fatal = vm.arg(c, 2).truthy();
     if label == "latin1" {
-        return Ok(Value::Str(Str::latin(b.into())));
+        return Ok(Value::Str(Str::latin(b)));
     }
     let e = encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8);
     let (text, _, broken) = e.decode(&b);
@@ -1362,7 +1362,7 @@ fn to_base64(vm: &mut Vm, c: Call) -> Res {
             out.push(if i <= p.len() { BASE64[(n >> (18 - 6 * i) & 63) as usize] } else { b'=' });
         }
     }
-    Ok(Value::Str(Str::latin(out.into())))
+    Ok(Value::Str(Str::latin(out)))
 }
 
 fn from_base64(vm: &mut Vm, c: Call) -> Res {

@@ -55,6 +55,7 @@ pub fn install(vm: &mut Vm) {
     vm.knows(p, "push", crate::jit::Known::Push);
     let f = vm.method(p, "values", 0, |vm, c| iterator(vm, c, IterKind::ArrayValues));
     vm.define_hidden(p, k::ITERATOR, Value::Obj(f));
+    vm.array_values = Some(f);
     let hidden = vm.alloc(None, Kind::Ordinary);
     for name in [
         "at",
@@ -771,6 +772,23 @@ fn with(vm: &mut Vm, c: Call) -> Res {
 }
 
 /// Merge sort, because the comparison may fail or give nonsense.
+/// Whether `f` is `(a, b) => a - b`, or the other way round, and there are
+/// only numbers: then nobody notices if it is not called.
+fn numbers_in_order(vm: &Vm, items: &[Value], f: &Value) -> Option<bool> {
+    use crate::code::Op;
+    let Kind::Function(c) = vm.heap.kind(f.as_obj()?) else { return None };
+    let code = &c.code.linked.get()?.code;
+    let plain = code.params == 2 && code.locals == 2 && code.rest.is_none() && !code.is_async && !code.is_generator;
+    let ops: Vec<Op> = code.ops.iter().copied().filter(|o| !matches!(o, Op::Prologue | Op::Nop)).collect();
+    let down = match ops[..] {
+        [Op::GetLocals(0, 1), Op::Sub, Op::Return, ..] => false,
+        [Op::GetLocals(1, 0), Op::Sub, Op::Return, ..] => true,
+        _ => return None,
+    };
+    let numbers = items.iter().all(|v| matches!(v, Value::Num(n) if n.is_finite()));
+    (plain && numbers).then_some(down)
+}
+
 pub fn sort_items(vm: &mut Vm, items: Vec<Value>, f: &Value) -> Res<Vec<Value>> {
     let undefined = items.iter().filter(|v| v.is_undefined()).count();
     let mut items: Vec<Value> = items.into_iter().filter(|v| !v.is_undefined()).collect();
@@ -789,6 +807,13 @@ pub fn sort_items(vm: &mut Vm, items: Vec<Value>, f: &Value) -> Res<Vec<Value>> 
             items = keyed.into_iter().map(|e| e.1).collect();
         }
     } else {
+        if let Some(down) = numbers_in_order(vm, &items, f) {
+            let number = |v: &Value| if let Value::Num(n) = v { *n } else { 0.0 };
+            let order = |a: &Value, b: &Value| number(a).partial_cmp(&number(b)).unwrap_or(std::cmp::Ordering::Equal);
+            if down { items.sort_by(|a, b| order(b, a)) } else { items.sort_by(order) }
+            items.resize(items.len() + undefined, Value::Undefined);
+            return Ok(items);
+        }
         let mut width = 1;
         let mut other = Vec::with_capacity(items.len());
         while width < items.len() {

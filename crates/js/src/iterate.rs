@@ -1,13 +1,32 @@
 //! Loops over things: iterators, `for … in`, and delegating generators.
 
+use crate::heap::NO_SHAPE;
 use crate::object::*;
 use crate::realm::{Proto, k};
 use crate::value::{Obj, Value};
 use crate::vm::{Call, Vm};
 
+/// Where the functions for loops over lists are, as long as they are the usual
+/// ones.
+#[derive(Clone, Copy, Default)]
+pub struct Plain {
+    /// `Heap::generation` then, never 0.
+    generation: u32,
+    epoch: u32,
+    values: usize,
+    next: usize,
+    root: u32,
+}
+
 impl Vm {
     /// The iterator of a value and its `next` function.
     pub fn get_iterator(&mut self, v: &Value, is_async: bool) -> Res<(Value, Value)> {
+        if let (Value::Obj(o), false) = (v, is_async)
+            && matches!(self.heap.kind(*o), Kind::Array(_))
+            && let Some(next) = self.plain_lists(*o)
+        {
+            return Ok((self.new_iterator(*o, IterKind::ArrayValues), next));
+        }
         let mut f = Value::Undefined;
         if is_async && !v.is_nullish() {
             f = self.get_v(v, k::ASYNC_ITERATOR)?;
@@ -29,6 +48,35 @@ impl Vm {
             return Ok(self.wait_for_values(i, next));
         }
         Ok((i, next))
+    }
+
+    /// The usual `next`, if nobody has changed how lists are looped over and
+    /// this one has no properties of its own.
+    fn plain_lists(&mut self, list: Obj) -> Option<Value> {
+        let (lists, steps) = (self.proto(Proto::Array), self.proto(Proto::ArrayIterator));
+        let next = Value::Obj(self.array_next?);
+        let known = self.plain;
+        if known.epoch != self.heap.epoch || known.generation != self.heap.generation {
+            let own = |vm: &Vm, o: Obj, key| {
+                let shape = vm.heap.get(o).shape;
+                (shape != NO_SHAPE).then(|| vm.heap.slot_in_shape(shape, key)).flatten().map(|s| s.0)
+            };
+            let mut at = Some(steps);
+            while let Some(o) = at {
+                if self.heap.get(o).shape == NO_SHAPE || own(self, o, k::RETURN).is_some() {
+                    return None;
+                }
+                at = self.heap.proto(o);
+            }
+            let (values, next_slot) = (own(self, lists, k::ITERATOR)?, own(self, steps, k::NEXT)?);
+            let root = self.heap.root_shape(Some(lists));
+            self.plain = Plain { generation: self.heap.generation, epoch: self.heap.epoch, values, next: next_slot, root };
+        }
+        let known = self.plain;
+        let is_plain = self.heap.get(list).shape == known.root
+            && matches!(self.heap.get(lists).slots[known.values], Value::Obj(f) if Some(f) == self.array_values)
+            && self.heap.get(steps).slots[known.next].strict_eq(&next);
+        is_plain.then_some(next)
     }
 
     /// `for await` over an ordinary iterator waits for every value.
@@ -130,6 +178,16 @@ impl Vm {
     }
 
     pub fn close_iterator(&mut self, i: &Value) -> Res<()> {
+        // Nothing has a `return` there, see `plain_lists`.
+        if let Value::Obj(o) = i
+            && matches!(self.heap.kind(*o), Kind::Iter(_))
+            && self.plain.generation == self.heap.generation
+            && self.plain.epoch == self.heap.epoch
+            && self.heap.get(*o).slots.is_empty()
+            && self.heap.proto(*o) == Some(self.proto(Proto::ArrayIterator))
+        {
+            return Ok(());
+        }
         let f = self.get_v(i, k::RETURN)?;
         if f.is_nullish() {
             return Ok(());

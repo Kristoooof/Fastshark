@@ -290,7 +290,7 @@ fn repeat(vm: &mut Vm, c: Call) -> Res {
     }
     vm.heap.debt += n as usize * s.len();
     Ok(Value::Str(match s.flat() {
-        crate::value::Flat::Latin(b) => Str::latin(b.repeat(n as usize).into()),
+        crate::value::Flat::Latin(b) => Str::latin(b.repeat(n as usize)),
         crate::value::Flat::Wide(b) => Str::from_units(&b.repeat(n as usize)),
     }))
 }
@@ -325,7 +325,7 @@ fn change_case(s: &Str, upper: bool) -> Str {
     if let crate::value::Flat::Latin(b) = s.flat()
         && b.is_ascii()
     {
-        return Str::latin(if upper { b.to_ascii_uppercase() } else { b.to_ascii_lowercase() }.into());
+        return Str::latin(if upper { b.to_ascii_uppercase() } else { b.to_ascii_lowercase() });
     }
     let mut out = Vec::with_capacity(s.len());
     let text: String;

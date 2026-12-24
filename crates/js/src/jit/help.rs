@@ -36,6 +36,17 @@ pub enum Helper {
     /// Adds a property, where the shape afterwards is known. Whether it did.
     AddSlot,
     NewObject,
+    NewCell,
+    Closure,
+    /// The object for a constructor.
+    MakeThis,
+    Prologue,
+    /// `+` of the two on top.
+    Add,
+    /// Adds the top to a variable.
+    AddTo,
+    Spread,
+    NewSpread,
     /// The rest of a call that machine code began itself.
     Finish,
 }
@@ -53,8 +64,18 @@ impl Helper {
             Helper::Push => (&[I64, I64, I64, I64], Some(I64)),
             Helper::AddSlot => (&[I64, I64, I64, I64, I64], Some(I64)),
             Helper::NewObject => (&[I64], Some(I64)),
+            Helper::NewCell => (&[I64, I64, I64], Some(I64)),
+            Helper::Closure | Helper::MakeThis => (&[I64, I64], Some(I64)),
             Helper::Rem | Helper::Pow => (&[F64, F64], Some(F64)),
-            Helper::Step | Helper::Call | Helper::New | Helper::Finish => (&[I64, I64, I64], Some(I64)),
+            Helper::Step
+            | Helper::Call
+            | Helper::New
+            | Helper::Finish
+            | Helper::Prologue
+            | Helper::Add
+            | Helper::AddTo
+            | Helper::Spread
+            | Helper::NewSpread => (&[I64, I64, I64], Some(I64)),
         }
     }
 
@@ -75,6 +96,14 @@ impl Helper {
             Helper::Push => push as *const () as usize,
             Helper::AddSlot => add_slot as *const () as usize,
             Helper::NewObject => new_object as *const () as usize,
+            Helper::NewCell => new_cell as *const () as usize,
+            Helper::Closure => closure as *const () as usize,
+            Helper::MakeThis => make_this as *const () as usize,
+            Helper::Prologue => prologue as *const () as usize,
+            Helper::Add => add as *const () as usize,
+            Helper::AddTo => add_to as *const () as usize,
+            Helper::Spread => spread as *const () as usize,
+            Helper::NewSpread => new_spread as *const () as usize,
             Helper::New => new as *const () as usize,
             Helper::Finish => finish as *const () as usize,
         }
@@ -159,6 +188,53 @@ extern "C" fn new_object(vm: *mut Vm) -> i64 {
     let vm = unsafe { &mut *vm };
     let proto = vm.proto(Proto::Object);
     i64::from(vm.heap.alloc(Some(proto), Kind::Ordinary).0)
+}
+
+extern "C" fn new_cell(vm: *mut Vm, a: u64, b: u64) -> i64 {
+    // SAFETY: as in `guarded`; nothing here can panic.
+    let vm = unsafe { &mut *vm };
+    i64::from(vm.heap.new_cell(Value::clone(&borrow(a, b))).0)
+}
+
+extern "C" fn closure(vm: *mut Vm, i: u64) -> i64 {
+    // SAFETY: as in `guarded`; nothing here can panic, as the variables that
+    // the function takes along are there.
+    let vm = unsafe { &mut *vm };
+    vm.machine_closure(i as u32).map_or(-1, |o| i64::from(o.0))
+}
+
+extern "C" fn make_this(vm: *mut Vm, f: u64) -> i64 {
+    let mut o = -1;
+    let r = guarded(vm, |vm| {
+        o = i64::from(vm.make_this(Obj(f as u32))?.0);
+        Ok(true)
+    });
+    if r == 0 { o } else { -1 }
+}
+
+extern "C" fn prologue(vm: *mut Vm, _: usize, _: usize) -> i64 {
+    guarded(vm, |vm| {
+        if let Some(l) = vm.frames.last().map(|f| f.code) {
+            vm.prologue(&l.code);
+        }
+        Ok(true)
+    })
+}
+
+extern "C" fn add(vm: *mut Vm, pc: usize, _: usize) -> i64 {
+    guarded(vm, |vm| vm.machine_add(pc).map(|()| true))
+}
+
+extern "C" fn add_to(vm: *mut Vm, pc: usize, slot: usize) -> i64 {
+    guarded(vm, |vm| vm.machine_add_to(pc, slot).map(|()| true))
+}
+
+extern "C" fn spread(vm: *mut Vm, pc: usize, _: usize) -> i64 {
+    guarded(vm, |vm| vm.machine_spread(pc, false))
+}
+
+extern "C" fn new_spread(vm: *mut Vm, pc: usize, _: usize) -> i64 {
+    guarded(vm, |vm| vm.machine_spread(pc, true))
 }
 
 /// Runs `f`. A bug in there must not go through machine code.

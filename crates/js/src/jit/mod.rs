@@ -43,6 +43,8 @@ pub enum Known {
     Of(fn(f64) -> f64),
     CharCode,
     Push,
+    /// The getter of the length of typed arrays.
+    TypedLen,
 }
 
 /// Types that were seen at an instruction.
@@ -205,6 +207,11 @@ fn same_code(heap: &Heap, a: Obj, b: Obj) -> bool {
     }
 }
 
+/// Whether there can be machine code at all here.
+pub fn works() -> bool {
+    isa().is_some() && layout::layout().is_some()
+}
+
 fn isa() -> Option<&'static OwnedTargetIsa> {
     static ISA: OnceLock<Option<OwnedTargetIsa>> = OnceLock::new();
     ISA.get_or_init(|| {
@@ -311,7 +318,7 @@ impl Vm {
                 };
                 let m = Rc::new(m);
                 *heat.machine.borrow_mut() = Some(m.clone());
-                if m.entries.first() == Some(&0) && linked.simple {
+                if m.entries.first() == Some(&0) {
                     heat.room.set(m.room * 16);
                     heat.entry.set(m.code.start() as usize);
                 }

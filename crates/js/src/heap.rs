@@ -275,6 +275,11 @@ impl Heap {
 
     pub fn alloc(&mut self, proto: Option<Obj>, kind: Kind) -> Obj {
         let shape = self.root_shape(proto);
+        self.alloc_shaped(shape, kind)
+    }
+
+    /// `shape` belongs to a prototype and has no properties.
+    pub fn alloc_shaped(&mut self, shape: u32, kind: Kind) -> Obj {
         self.debt += size_of::<Object>() + kind.size();
         let object = Some(Object {
             shape,

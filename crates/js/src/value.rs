@@ -1,13 +1,13 @@
 //! Values, strings and property keys.
 
 use crate::bigint::BigInt;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, UnsafeCell};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 /// An object: a place in the heap of its page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Obj(pub u32);
 
 impl Obj {
@@ -167,8 +167,8 @@ pub const MAX_STRING: usize = (1 << 29) - 24;
 pub enum Flat {
     /// All characters fit into a byte. Always used when possible, so equal
     /// strings have equal representations.
-    Latin(Box<[u8]>),
-    Wide(Box<[u16]>),
+    Latin(Vec<u8>),
+    Wide(Vec<u16>),
 }
 
 /// Text in UTF-16. Joining two strings only remembers both; they are put
@@ -178,9 +178,17 @@ pub struct Str(Rc<StrData>);
 
 #[derive(Debug)]
 struct StrData {
-    len: usize,
-    flat: OnceCell<Flat>,
-    halves: RefCell<Option<(Str, Str)>>,
+    /// Changes once from halves to characters. After that only `append`
+    /// changes it, when there is no other reference.
+    text: UnsafeCell<Text>,
+    /// 0 if nobody has asked yet.
+    hash: Cell<u32>,
+}
+
+#[derive(Debug)]
+enum Text {
+    Flat(Flat),
+    Halves(u32, Str, Str),
 }
 
 thread_local! {
@@ -194,10 +202,17 @@ pub fn long_texts() -> usize {
 }
 
 impl Flat {
+    fn len(&self) -> usize {
+        match self {
+            Flat::Latin(b) => b.len(),
+            Flat::Wide(b) => b.len(),
+        }
+    }
+
     fn long_bytes(&self) -> usize {
         let n = match self {
-            Flat::Latin(b) => b.len(),
-            Flat::Wide(b) => b.len() * 2,
+            Flat::Latin(b) => b.capacity(),
+            Flat::Wide(b) => b.capacity() * 2,
         };
         if n < 4096 { 0 } else { n }
     }
@@ -213,16 +228,25 @@ impl Flat {
 
 impl Drop for StrData {
     fn drop(&mut self) {
-        let n = self.flat.get().map_or(0, Flat::long_bytes);
-        if n > 0 {
-            let _ = LONG_TEXTS.try_with(|t| t.set(t.get().saturating_sub(n)));
-        }
+        let halves = match self.text.get_mut() {
+            Text::Flat(f) => {
+                let n = f.long_bytes();
+                if n > 0 {
+                    let _ = LONG_TEXTS.try_with(|t| t.set(t.get().saturating_sub(n)));
+                }
+                return;
+            }
+            t => std::mem::replace(t, Text::Flat(Flat::Latin(Vec::new()))),
+        };
         // One after the other: a string built in a loop is a very deep tree.
-        let mut rest: Vec<Str> = Vec::new();
-        rest.extend(self.halves.get_mut().take().into_iter().flat_map(|(a, b)| [a, b]));
+        let Text::Halves(_, a, b) = halves else { return };
+        let mut rest = vec![a, b];
         while let Some(s) = rest.pop() {
-            if let Some(mut d) = Rc::into_inner(s.0) {
-                rest.extend(d.halves.get_mut().take().into_iter().flat_map(|(a, b)| [a, b]));
+            if let Some(mut d) = Rc::into_inner(s.0)
+                && let t @ Text::Halves(..) = d.text.get_mut()
+                && let Text::Halves(_, a, b) = std::mem::replace(t, Text::Flat(Flat::Latin(Vec::new())))
+            {
+                rest.extend([a, b]);
             }
         }
     }
@@ -230,39 +254,49 @@ impl Drop for StrData {
 
 impl Default for Str {
     fn default() -> Str {
-        Str::latin(Box::default())
+        Str::latin(Vec::new())
     }
 }
 
 impl Str {
-    fn make(len: usize, flat: Flat) -> Str {
-        Str(Rc::new(StrData { len, flat: OnceCell::from(flat.counted()), halves: RefCell::new(None) }))
+    fn make(text: Text) -> Str {
+        Str(Rc::new(StrData { text: UnsafeCell::new(text), hash: Cell::new(0) }))
     }
 
-    pub fn latin(b: Box<[u8]>) -> Str {
-        Str::make(b.len(), Flat::Latin(b))
+    fn text(&self) -> &Text {
+        // SAFETY: it is only changed by `flat`, which keeps the halves no one
+        // refers to, and by `append`, where nobody else has the string.
+        unsafe { &*self.0.text.get() }
+    }
+
+    pub fn latin(b: impl Into<Vec<u8>>) -> Str {
+        Str::make(Text::Flat(Flat::Latin(b.into()).counted()))
     }
 
     pub fn new(s: &str) -> Str {
         if s.is_ascii() {
-            return Str::latin(s.as_bytes().into());
+            return Str::latin(s.as_bytes());
         }
         Str::from_units(&s.encode_utf16().collect::<Vec<u16>>())
     }
 
     pub fn from_units(u: &[u16]) -> Str {
         if u.iter().all(|c| *c < 256) {
-            return Str::latin(u.iter().map(|c| *c as u8).collect());
+            return Str::latin(u.iter().map(|c| *c as u8).collect::<Vec<u8>>());
         }
-        Str::make(u.len(), Flat::Wide(u.into()))
+        Str::make(Text::Flat(Flat::Wide(u.into()).counted()))
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
-        self.0.len
+        match self.text() {
+            Text::Flat(f) => f.len(),
+            Text::Halves(n, ..) => *n as usize,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.len == 0
+        self.len() == 0
     }
 
     pub fn ptr_eq(&self, o: &Str) -> bool {
@@ -284,42 +318,112 @@ impl Str {
         }
         let len = self.len() + o.len();
         if len > 24 {
-            let halves = RefCell::new(Some((self.clone(), o.clone())));
-            return Str(Rc::new(StrData { len, flat: OnceCell::new(), halves }));
+            return Str::make(Text::Halves(len as u32, self.clone(), o.clone()));
         }
         match (self.flat(), o.flat()) {
-            (Flat::Latin(a), Flat::Latin(b)) => Str::latin([&a[..], &b[..]].concat().into()),
+            (Flat::Latin(a), Flat::Latin(b)) => Str::latin([&a[..], &b[..]].concat()),
             _ => Str::from_units(&self.units().chain(o.units()).collect::<Vec<u16>>()),
         }
     }
 
-    pub fn flat(&self) -> &Flat {
-        self.0.flat.get_or_init(|| {
-            let mut parts: Vec<Str> = Vec::new();
-            let halves = self.0.halves.take();
-            let mut todo: Vec<Str> = halves.into_iter().flat_map(|(a, b)| [b, a]).collect();
-            while let Some(s) = todo.pop() {
-                if s.0.flat.get().is_none()
-                    && let Some((a, b)) = &*s.0.halves.borrow()
-                {
-                    todo.extend([b.clone(), a.clone()]);
-                    continue;
+    /// Adds to a string that nobody else refers to. False if others do; the
+    /// caller has checked the length.
+    pub fn append(&mut self, o: &Str) -> bool {
+        match o.flat() {
+            Flat::Latin(b) => self.append_latin(b),
+            Flat::Wide(b) => self.change(|f| match f {
+                Flat::Wide(a) => {
+                    a.extend_from_slice(b);
+                    true
                 }
-                parts.push(s);
+                Flat::Latin(_) => false,
+            }),
+        }
+    }
+
+    pub fn append_latin(&mut self, b: &[u8]) -> bool {
+        self.change(|f| {
+            match f {
+                Flat::Latin(a) => a.extend_from_slice(b),
+                Flat::Wide(a) => a.extend(b.iter().map(|c| u16::from(*c))),
             }
-            if parts.iter().all(|p| matches!(p.flat(), Flat::Latin(_))) {
-                let mut out = Vec::with_capacity(self.0.len);
-                for p in &parts {
-                    if let Flat::Latin(b) = p.flat() {
-                        out.extend_from_slice(b);
-                    }
-                }
-                return Flat::Latin(out.into()).counted();
-            }
-            let mut out = Vec::with_capacity(self.0.len);
-            parts.iter().for_each(|p| out.extend(p.units()));
-            Flat::Wide(out.into()).counted()
+            true
         })
+    }
+
+    fn change(&mut self, f: impl FnOnce(&mut Flat) -> bool) -> bool {
+        self.flat();
+        let Some(d) = Rc::get_mut(&mut self.0) else { return false };
+        let Text::Flat(flat) = d.text.get_mut() else { return false };
+        let before = flat.long_bytes();
+        let done = f(flat);
+        d.hash.set(0);
+        let after = flat.long_bytes();
+        if after != before {
+            let _ = LONG_TEXTS.try_with(|t| t.set((t.get() + after).saturating_sub(before)));
+        }
+        done
+    }
+
+    #[inline]
+    pub fn flat(&self) -> &Flat {
+        match self.text() {
+            Text::Flat(f) => f,
+            Text::Halves(..) => self.put_together(),
+        }
+    }
+
+    #[cold]
+    fn put_together(&self) -> &Flat {
+        let mut parts: Vec<Str> = Vec::new();
+        let mut todo: Vec<Str> = Vec::new();
+        if let Text::Halves(_, a, b) = self.text() {
+            todo.extend([b.clone(), a.clone()]);
+        }
+        while let Some(s) = todo.pop() {
+            if let Text::Halves(_, a, b) = s.text() {
+                todo.extend([b.clone(), a.clone()]);
+                continue;
+            }
+            parts.push(s);
+        }
+        let len = self.len();
+        let flat = if parts.iter().all(|p| matches!(p.flat(), Flat::Latin(_))) {
+            let mut out = Vec::with_capacity(len);
+            for p in &parts {
+                if let Flat::Latin(b) = p.flat() {
+                    out.extend_from_slice(b);
+                }
+            }
+            Flat::Latin(out)
+        } else {
+            let mut out = Vec::with_capacity(len);
+            parts.iter().for_each(|p| out.extend(p.units()));
+            Flat::Wide(out)
+        };
+        // SAFETY: references to the halves do not leave this module, and none
+        // is alive here. Characters are never replaced by this.
+        let old = unsafe { std::mem::replace(&mut *self.0.text.get(), Text::Flat(flat.counted())) };
+        // Drops the halves, which may be a deep tree, like any other string.
+        drop(StrData { text: UnsafeCell::new(old), hash: Cell::new(0) });
+        self.flat()
+    }
+
+    /// The same for equal strings, and remembered.
+    pub fn quick_hash(&self) -> u32 {
+        let known = self.0.hash.get();
+        if known != 0 {
+            return known;
+        }
+        let mut h = QuickHasher::default();
+        match self.flat() {
+            Flat::Latin(b) => h.write(b),
+            Flat::Wide(b) => b.iter().for_each(|u| h.write_u16(*u)),
+        }
+        let n = h.finish();
+        let n = ((n >> 32) as u32 ^ n as u32).max(1);
+        self.0.hash.set(n);
+        n
     }
 
     /// The caller has checked `i < len`; anything else gives 0.
@@ -347,7 +451,7 @@ impl Str {
             return Str::default();
         }
         match self.flat() {
-            Flat::Latin(b) => Str::latin(b[from..to].into()),
+            Flat::Latin(b) => Str::latin(&b[from..to]),
             Flat::Wide(b) => Str::from_units(&b[from..to]),
         }
     }
@@ -402,10 +506,10 @@ impl Str {
     }
 
     pub fn memory(&self) -> usize {
-        let flat = match self.0.flat.get() {
-            Some(Flat::Latin(b)) => b.len(),
-            Some(Flat::Wide(b)) => b.len() * 2,
-            None => 0,
+        let flat = match self.text() {
+            Text::Flat(Flat::Latin(b)) => b.capacity(),
+            Text::Flat(Flat::Wide(b)) => b.capacity() * 2,
+            Text::Halves(..) => 0,
         };
         size_of::<StrData>() + 16 + flat
     }
@@ -445,10 +549,54 @@ impl Eq for Str {}
 
 impl Hash for Str {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        match self.flat() {
-            Flat::Latin(b) => h.write(b),
-            Flat::Wide(b) => b.iter().for_each(|u| h.write_u16(*u)),
-        }
+        h.write_u32(self.quick_hash());
+    }
+}
+
+/// Fast rather than safe against made-up keys: a page can only slow down
+/// itself with those.
+#[derive(Clone, Copy, Default)]
+pub struct QuickHasher(u64);
+
+pub type QuickHash = std::hash::BuildHasherDefault<QuickHasher>;
+
+impl Hasher for QuickHasher {
+    #[inline]
+    fn write(&mut self, b: &[u8]) {
+        let (words, rest) = b.as_chunks::<8>();
+        words.iter().for_each(|w| self.write_u64(u64::from_le_bytes(*w)));
+        let mut last = [0; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        self.write_u64(u64::from_le_bytes(last) ^ (b.len() as u64) << 56);
+    }
+    #[inline]
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(n.into());
+    }
+    #[inline]
+    fn write_u16(&mut self, n: u16) {
+        self.write_u64(n.into());
+    }
+    #[inline]
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(n.into());
+    }
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        let m = u128::from(self.0.rotate_left(23) ^ n ^ 0x9E37_79B9_7F4A_7C15) * 0xD6E8_FEB8_6659_FD93_u128;
+        self.0 = (m >> 64) as u64 ^ m as u64;
+    }
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+    #[inline]
+    fn write_isize(&mut self, n: isize) {
+        self.write_u64(n as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
     }
 }
 

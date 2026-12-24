@@ -6,7 +6,6 @@ use crate::heap::{Heap, Object};
 use crate::object::{Closure, Element, Kind, Typed};
 use crate::value::{CellId, Obj, Str, Value};
 use crate::vm::{Frame, Vm};
-use std::mem::MaybeUninit;
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug)]
@@ -19,6 +18,7 @@ pub struct Layout {
     pub big: u32,
     pub obj: u32,
     pub empty: u32,
+    pub cell: u32,
     /// Inside of a `Vec`.
     pub vec_ptr: i32,
     pub vec_len: i32,
@@ -58,6 +58,7 @@ pub struct Layout {
     pub frame_pc: i32,
     pub frame_base: i32,
     pub frame_function: i32,
+    pub frame_target: i32,
     // Typed arrays.
     pub typed: u8,
     pub buffer: u8,
@@ -67,19 +68,16 @@ pub struct Layout {
     pub typed_length: i32,
 }
 
-/// The bytes of a value, the rest filled with a pattern.
+/// The bytes of a value. Those that mean nothing may hold anything.
 pub fn words<T, const N: usize>(v: &T) -> [u64; N] {
-    let mut out = [0; N];
+    let mut out = [0u64; N];
     assert_eq!(size_of::<T>(), N * 8);
-    // SAFETY: as many bytes as both have. Padding may hold anything, but
-    // reading it as bytes only gives odd numbers, which are compared.
-    unsafe {
-        let from = std::ptr::from_ref(v).cast::<MaybeUninit<u64>>();
-        for (i, o) in out.iter_mut().enumerate() {
-            *o = from.add(i).read().assume_init();
-        }
-    }
-    out
+    // The compiler must not know where the bytes come from, as it would make
+    // up something for those that were never written.
+    let from = std::hint::black_box(std::ptr::from_ref(v).cast::<u64>());
+    // SAFETY: as many bytes as both have, copied as they are.
+    unsafe { std::ptr::copy_nonoverlapping(from, std::hint::black_box(out.as_mut_ptr()), N) };
+    std::hint::black_box(out)
 }
 
 fn value(v: &Value) -> (u32, u32, u64) {
@@ -137,6 +135,9 @@ fn find() -> Option<Layout> {
     if size_of::<Frame>() != 64 || !Frame::is_plain_when_zero() || !(0..=64).contains(&counted) {
         return None;
     }
+    if words::<Option<Obj>, 1>(&Some(Obj(0x1234_5678))) != [1 | 0x1234_5678 << 32] {
+        return None;
+    }
     let bytes: Vec<u8> = vec![1; 5];
     let at = bytes.as_ptr() as u64;
     let buffer = Kind::Buffer(bytes);
@@ -163,6 +164,7 @@ fn find() -> Option<Layout> {
         big: tags[5],
         obj: tags[6],
         empty: tags[7],
+        cell: tags[8],
         vec_ptr,
         vec_len,
         array: first(&array),
@@ -196,6 +198,7 @@ fn find() -> Option<Layout> {
         frame_pc: std::mem::offset_of!(Frame, pc) as i32,
         frame_base: std::mem::offset_of!(Frame, base) as i32,
         frame_function: std::mem::offset_of!(Frame, function) as i32,
+        frame_target: std::mem::offset_of!(Frame, new_target) as i32,
         typed,
         buffer: first(&buffer),
         typed_buffer: std::mem::offset_of!(Typed, buffer) as i32,
@@ -208,4 +211,13 @@ fn find() -> Option<Layout> {
 pub fn layout() -> Option<&'static Layout> {
     static LAYOUT: OnceLock<Option<Layout>> = OnceLock::new();
     LAYOUT.get_or_init(find).as_ref()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn is_found() {
+        // Without it everything works, but slowly.
+        assert!(super::layout().is_some());
+    }
 }

@@ -48,8 +48,10 @@ pub struct Linked {
     pub module: Option<u32>,
     /// How often it ran, and what machine code there is.
     pub heat: crate::jit::Heat,
-    /// A call needs nothing but its arguments and a frame.
+    /// A call needs nothing but its arguments, maybe as a list, and a frame.
     pub simple: bool,
+    /// `new` makes an ordinary object and calls it.
+    pub makes: bool,
 }
 
 /// The code of a function that is running. The function is on the stack or in
@@ -159,7 +161,7 @@ pub struct Promise {
 /// `Map` and `Set`: ordered, and safe to change while iterating.
 #[derive(Default)]
 pub struct Table {
-    index: HashMap<TableKey, usize>,
+    index: HashMap<TableKey, usize, crate::value::QuickHash>,
     pub entries: Vec<Option<(Value, Value)>>,
     /// Counts clean-ups, which move entries.
     pub live: usize,
