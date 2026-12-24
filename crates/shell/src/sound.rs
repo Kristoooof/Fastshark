@@ -95,11 +95,14 @@ impl Device for Ring {
 }
 
 /// Fills a buffer of the device. `latency` is the time until it is heard.
-fn take(ring: &os::Memory, out: &mut [f32], channels: usize, rate: u32, latency: Duration) {
+/// The count of frames is kept here, because the site could change the one in
+/// the ring.
+fn take(ring: &os::Memory, count: &mut u64, out: &mut [f32], channels: usize, rate: u32, latency: Duration) {
     let n = ring.numbers();
-    let taken = n[TAKEN].load(Ordering::Relaxed);
+    let taken = *count;
     let written = n[WRITTEN].load(Ordering::Acquire);
-    let count = (out.len() / channels) as u64;
+    let chunk = (out.len() / channels) as u64;
+    *count += chunk;
     for (i, all) in (taken..).zip(out.chunks_exact_mut(channels)) {
         all.fill(0.0);
         // What was not written in time is old.
@@ -116,8 +119,8 @@ fn take(ring: &os::Memory, out: &mut [f32], channels: usize, rate: u32, latency:
     let late = (latency.as_secs_f64().min(1.0) * f64::from(rate)) as u64;
     n[HEARD].store(taken.saturating_sub(late), Ordering::Release);
     n[STAMP].store(nanos(), Ordering::Release);
-    n[CHUNK].store(count, Ordering::Relaxed);
-    n[TAKEN].store(taken.saturating_add(count), Ordering::Release);
+    n[CHUNK].store(chunk, Ordering::Relaxed);
+    n[TAKEN].store(*count, Ordering::Release);
 }
 
 /// The browser's end for one site. Dropping it closes the device.
@@ -194,11 +197,11 @@ fn start<T: cpal::SizedSample + cpal::FromSample<f32>>(
 ) -> Option<cpal::Stream> {
     let (rate, channels) = (config.sample_rate, usize::from(config.channels));
     let (ring, lost) = (memory.clone(), memory.clone());
-    let mut buffer = Vec::new();
+    let (mut buffer, mut count) = (Vec::new(), 0);
     let fill = move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
         let t = info.timestamp();
         buffer.resize(out.len(), 0.0);
-        take(&ring, &mut buffer, channels, rate, t.playback.duration_since(t.callback));
+        take(&ring, &mut count, &mut buffer, channels, rate, t.playback.duration_since(t.callback));
         for (o, v) in out.iter_mut().zip(&buffer) {
             *o = T::from_sample_(*v);
         }
@@ -219,12 +222,12 @@ mod tests {
     #[test]
     fn a_ring_between_two() {
         let memory = os::Memory::both(BYTES).expect("memory");
-        let mut out = [9.0; 20];
-        take(&memory, &mut out, 2, 1000, Duration::ZERO);
+        let (mut out, mut count) = ([9.0; 20], 0);
+        take(&memory, &mut count, &mut out, 2, 1000, Duration::ZERO);
         assert_eq!((out, memory.numbers()[TAKEN].load(Ordering::Relaxed)), ([0.0; 20], 10));
         let ring = Ring { memory, rate: 1000, last: AtomicU64::new(0) };
         ring.write(10, &[[0.5, -0.5], [f32::NAN, 7.0]]);
-        take(&ring.memory, &mut out, 2, 1000, Duration::from_millis(5));
+        take(&ring.memory, &mut count, &mut out, 2, 1000, Duration::from_millis(5));
         assert_eq!(out[..6], [0.5, -0.5, 0.0, 1.0, 0.0, 0.0]);
         assert_eq!((ring.taken(), ring.chunk()), (20, 10));
         assert!((5..=20).contains(&ring.heard()));
@@ -235,9 +238,12 @@ mod tests {
             v.store(u64::MAX - i as u64, Ordering::Relaxed);
         }
         for channels in 1..4 {
-            take(&ring.memory, &mut out, channels, 192_000, Duration::MAX);
+            take(&ring.memory, &mut count, &mut out, channels, 192_000, Duration::MAX);
             assert!(out.iter().all(|v| (-1.0..=1.0).contains(v) || *v == 9.0));
         }
-        let _ = ring.heard();
+        for v in ring.memory.numbers() {
+            v.store(u64::MAX, Ordering::Relaxed);
+        }
+        let _ = (ring.heard(), ring.taken());
     }
 }

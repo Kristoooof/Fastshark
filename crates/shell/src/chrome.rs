@@ -703,7 +703,7 @@ mod tests {
 
     #[test]
     fn hit_testing() {
-        let c = Chrome { width: 1000, height: 700, scale: 1.0 };
+        let c = Chrome { width: 1000, height: 700, scale: 1.0, full: false };
         let (no, over) = ((0.0, 0.0, 0.0), Overlays::default());
         assert_eq!(c.hit(20, 20, 2, no, over), Hit::Tab(0));
         assert_eq!(c.hit(8 + 230 - 17, 20, 2, no, over), Hit::CloseTab(0));

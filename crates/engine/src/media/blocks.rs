@@ -58,7 +58,7 @@ pub fn release() {
     let all = match KEPT.try_lock() {
         Ok(mut k) if k.bytes > 0 => {
             k.bytes = 0;
-            std::mem::replace(&mut k.all, [(0, 0); 24])
+            std::mem::take(&mut k.all)
         }
         _ => return,
     };

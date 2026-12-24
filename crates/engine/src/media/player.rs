@@ -397,13 +397,14 @@ impl Shared {
             let speed = s.speed;
             let wait = next.map(|p| Duration::from_secs_f64((p - now) as f64 / 1e6 / speed.max(0.05)));
             match wait {
-                // Waiting for a signal is less exact than sleeping.
-                Some(w) if w < Duration::from_millis(18) => {
+                // Waiting for a signal is less exact than sleeping: on Windows
+                // it may take 16 ms longer.
+                Some(w) if w < Duration::from_millis(30) => {
                     drop(s);
                     std::thread::sleep(w.max(Duration::from_micros(500)));
                 }
                 w => {
-                    let w = w.map_or(Duration::from_millis(200), |w| w - Duration::from_millis(12));
+                    let w = w.map_or(Duration::from_millis(200), |w| w - Duration::from_millis(20));
                     drop(
                         self.wake
                             .wait_timeout(s, w.min(Duration::from_millis(200)))

@@ -44,6 +44,9 @@ impl Picture {
         let right = right.min(part.x1.max(0) as usize);
         let bottom = bottom.min(part.y1.max(0) as usize);
         let n = right.min(to_width).saturating_sub(left + x).min((self.width as usize).saturating_sub(x));
+        if n == 0 {
+            return;
+        }
         for y in y..bottom.saturating_sub(top).min(self.height as usize) {
             let at = (top + y) * to_width + left + x;
             let Some(row) = to.get_mut(at..at + n) else { return };

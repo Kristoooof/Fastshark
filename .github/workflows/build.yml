@@ -53,7 +53,7 @@ jobs:
           if [ "${{ matrix.name }}" = macos ]; then rustup target add x86_64-apple-darwin aarch64-apple-darwin; fi
       - name: Linux packages
         if: matrix.name == 'linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-x11-0 xvfb fonts-liberation fonts-dejavu-core
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev libxkbcommon-x11-0 xvfb fonts-liberation fonts-dejavu-core
       - name: Format and lints
         if: matrix.name == 'windows'
         run: |
