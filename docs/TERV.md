@@ -187,8 +187,6 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 **Megjelenítés:** nincs animáció és áttűnés, `:active`, beágyazott CSS-szabály (`&`), `@container`, többhasábos szöveg; a
 túl széles oldal vízszintesen nem görgethető. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
 
-A crates.io ünnepi díszítésénél az oldal alsó része lejjebb kerül a kelleténél.
-
 **Kezelés:** a lenyíló listában kattintásra a következő elem jön; űrlapmezőben egérrel nem lehet szöveget kijelölni, és
 fájl nem tölthető fel; nincs HTTP-jelszóablak; a letöltés nem folytatható megszakadás után; külön elindított második
 ablak nem menti a sütiket.

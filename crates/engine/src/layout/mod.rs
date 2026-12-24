@@ -394,6 +394,54 @@ impl Space {
     }
 }
 
+fn parts(b: &BoxNode) -> &[BoxNode] {
+    match &b.kind {
+        BoxKind::Block(v) | BoxKind::Flex(v) | BoxKind::Grid(v) => v,
+        _ => &[],
+    }
+}
+
+/// Between which children of `b` the out-of-flow boxes belong. Those from
+/// deeper inside go along with the next one that is a child itself.
+fn ranks_of(b: &BoxNode, queue: &[Pending]) -> Vec<usize> {
+    if queue.is_empty() {
+        return Vec::new();
+    }
+    let places: HashMap<*const BoxNode, usize> = parts(b).iter().enumerate().map(|(i, c)| (&raw const *c, i)).collect();
+    let mut next = usize::MAX;
+    let mut ranks: Vec<usize> = queue
+        .iter()
+        .rev()
+        .map(|p| {
+            next = places.get(&(&raw const *p.b)).copied().unwrap_or(next);
+            next
+        })
+        .collect();
+    ranks.reverse();
+    ranks
+}
+
+/// Puts the positioned boxes among the others in the order of the document,
+/// which decides what lies on top.
+fn mix(b: &BoxNode, children: &mut Vec<Child>, adopted: Vec<(usize, Child)>) {
+    if adopted.first().is_none_or(|(rank, _)| *rank == usize::MAX) {
+        children.extend(adopted.into_iter().map(|(_, c)| c));
+        return;
+    }
+    let name = |node: NodeId, style: &Arc<ComputedStyle>| (node, Arc::as_ptr(style));
+    let places: HashMap<_, usize> = parts(b).iter().enumerate().map(|(i, c)| (name(c.node, &c.style), i)).collect();
+    let mut adopted = adopted.into_iter().peekable();
+    for c in std::mem::take(children) {
+        if let Some(place) = places.get(&name(c.frag.node, &c.frag.style)) {
+            while let Some((_, a)) = adopted.next_if(|(rank, _)| rank < place) {
+                children.push(a);
+            }
+        }
+        children.push(c);
+    }
+    children.extend(adopted.map(|(_, c)| c));
+}
+
 /// An out-of-flow box waiting for its containing block, at its static position.
 #[derive(Clone, Copy)]
 struct Pending<'a> {
@@ -821,16 +869,18 @@ impl<'a> Ctx<'a> {
                 }
                 !own
             });
-            queue.reverse();
-            while let Some(p) = queue.pop() {
+            let ranks = ranks_of(b, &queue);
+            let mut adopted = Vec::with_capacity(queue.len());
+            for (p, rank) in queue.into_iter().zip(ranks) {
                 let (bl, bt) = (e.border[3], e.border[0]);
                 let shifted = Pending { x: p.x - bl, y: p.y - bt, ..p };
                 let (mut c, nested) = self.place_out_of_flow(shifted, w - bl - e.border[1], h - bt - e.border[2]);
                 c.x += bl;
                 c.y += bt;
                 pending.extend(nested.into_iter().map(|n| Pending { x: n.x + bl, y: n.y + bt, ..n }));
-                inner.children.push(c);
+                adopted.push((rank, c));
             }
+            mix(b, &mut inner.children, adopted);
         }
         let through = inner.through && h == 0.0 && !b.is_formatting_root();
         let kind = if b.anonymous { FragmentKind::Anonymous } else { FragmentKind::Box };

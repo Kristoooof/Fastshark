@@ -508,3 +508,18 @@ fn the_mouse_goes_through() {
         |y: f32| layout.hit(5.0, y, 0.0, &Default::default()).node.and_then(|n| doc.attr(n, "id").map(str::to_string));
     assert_eq!((at(10.0).as_deref(), at(30.0).as_deref()), (Some("b"), Some("a")));
 }
+
+#[test]
+fn positioned_boxes_lie_in_document_order() {
+    let on_top = |kind: &str| {
+        let css = "position:absolute;inset:0;z-index:1";
+        let (doc, l) = run(&format!(
+            "<div style='position:relative;display:{kind}'><i id=a style='{css}'></i><p id=b style='position:relative;z-index:1;width:50px;height:20px'></p><u><b id=c style='position:absolute;top:0;left:20px;width:5px;height:20px;z-index:1'></b></u><p id=d style='position:relative;z-index:1;height:20px;width:50px;margin-top:-20px'></p></div>"
+        ));
+        let at =
+            |x| l.hit(x, 5.0, 0.0, &Default::default()).node.and_then(|n| doc.attr(n, "id")).unwrap_or("-").to_string();
+        at(5.0) + &at(150.0)
+    };
+    assert_eq!(on_top("block"), "da");
+    assert_eq!(on_top("flex"), "ba");
+}
