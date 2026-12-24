@@ -1,6 +1,6 @@
 {
   "most": 4,
-  "dolog": "JavaScript: utolsó ellenőrzés Windowson",
+  "dolog": "A 4. lépés kész, a következő: elszigetelés és stabilitás",
   "lepesek": [
     {
       "nev": "Alap",
@@ -20,7 +20,7 @@
     {
       "nev": "JavaScript",
       "suly": 25,
-      "kesz": 98
+      "kesz": 100
     },
     {
       "nev": "Elszigetelés és stabilitás",
