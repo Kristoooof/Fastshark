@@ -210,6 +210,7 @@ fn effect(op: Op) -> i32 {
         | Closure(_)
         | Class(..)
         | GetIterator
+        | Iterate
         | GetAsyncIterator
         | WithFind(_)
         | IterNext(_)
@@ -1241,7 +1242,7 @@ impl Compiler {
         self.set_depth(base + 1);
         self.emit(match kind {
             Each::In => Op::ForInStart,
-            Each::Of => Op::GetIterator,
+            Each::Of => Op::Iterate,
             Each::AwaitOf => Op::GetAsyncIterator,
         });
         let depth = self.depth();
@@ -1559,7 +1560,7 @@ impl Compiler {
                 }
             }
             Pattern::Array(items, rest) => {
-                self.emit(Op::GetIterator);
+                self.emit(Op::Iterate);
                 let depth = self.depth();
                 let start = self.here();
                 self.f().control.push(Control::Iterator { is_async: false });

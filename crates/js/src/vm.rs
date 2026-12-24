@@ -166,6 +166,8 @@ pub struct Vm {
     pub frames: Vec<Frame>,
     pc: usize,
     base: usize,
+    /// Shapes of new objects, with the prototype each is for.
+    roots: [(Obj, u32); Proto::Count as usize],
     makers: [Maker; MAKERS],
     /// Machine code that is out of date, but may still be running further up.
     pub(crate) retired: Vec<Rc<crate::jit::Machine>>,
@@ -252,6 +254,7 @@ impl Vm {
             frames: Vec::new(),
             pc: 0,
             base: 0,
+            roots: [(Obj(u32::MAX), 0); Proto::Count as usize],
             makers: [Maker::default(); MAKERS],
             retired: Vec::new(),
             known: HashMap::new(),
@@ -320,7 +323,7 @@ impl Vm {
         self.pc = pc + 1;
         let (next, i) = (self.pop(), self.pop());
         if !next.is_undefined() {
-            self.scoped(std::slice::from_ref(&i), |vm| vm.close_iterator(&i))?;
+            self.scoped(std::slice::from_ref(&i), |vm| vm.close_pair(&i, &next))?;
         }
         Ok(())
     }
@@ -563,7 +566,7 @@ impl Vm {
         let (base, params) = (at + 2, code.params as usize);
         let rest = code.rest.map(|slot| {
             let items = self.stack.get(base + params..).unwrap_or_default().to_vec();
-            (slot, self.heap.alloc(Some(self.protos[Proto::Array as usize]), Kind::Array(items)))
+            (slot, self.make(Proto::Array, Kind::Array(items)))
         });
         if argc > params {
             self.stack.truncate(base + params);
@@ -624,8 +627,26 @@ impl Vm {
     }
 
     pub fn new_object(&mut self, p: Proto, kind: Kind) -> Obj {
-        let proto = self.proto(p);
-        self.alloc(Some(proto), kind)
+        if matches!(kind, Kind::Proxy(..) | Kind::Host(..)) {
+            let proto = self.proto(p);
+            return self.alloc(Some(proto), kind);
+        }
+        let o = self.make(p, kind);
+        self.keep(Value::Obj(o));
+        o
+    }
+
+    /// An object that the caller puts where the collector sees it.
+    #[inline]
+    pub(crate) fn make(&mut self, p: Proto, kind: Kind) -> Obj {
+        let (proto, root) = self.roots[p as usize];
+        if proto == self.protos[p as usize] {
+            return self.heap.alloc_shaped(root, kind);
+        }
+        let proto = self.protos[p as usize];
+        let o = self.heap.alloc(Some(proto), kind);
+        self.roots[p as usize] = (proto, self.heap.get(o).shape);
+        o
     }
 
     pub fn alloc(&mut self, proto: Option<Obj>, kind: Kind) -> Obj {
@@ -912,6 +933,7 @@ impl Vm {
         self.protos.iter().for_each(|o| m.object(*o));
         m.object(self.global);
         self.known.keys().for_each(|o| m.object(*o));
+        m.shapes(&self.roots.iter().filter(|r| r.0 != Obj(u32::MAX)).map(|r| r.1).collect::<Vec<u32>>());
         self.lexicals.values().for_each(|(c, _)| m.cell(*c));
         self.symbols.values().for_each(|s| m.key(*s));
         self.rejected.iter().for_each(|o| m.object(*o));
@@ -1132,7 +1154,7 @@ impl Vm {
         self.stack.truncate(base + params);
         self.stack.resize(base + code.locals as usize, Value::Undefined);
         if let Some((slot, items)) = rest {
-            let a = self.heap.alloc(Some(self.protos[Proto::Array as usize]), Kind::Array(items));
+            let a = self.make(Proto::Array, Kind::Array(items));
             self.stack[base + slot as usize] = Value::Obj(a);
         }
         if let Some(caller) = self.frames.last_mut() {
@@ -1949,12 +1971,12 @@ impl Vm {
 
                 // ---- Literals ----
                 Op::NewObject => {
-                    let o = self.heap.alloc(Some(self.protos[Proto::Object as usize]), Kind::Ordinary);
+                    let o = self.make(Proto::Object, Kind::Ordinary);
                     self.push(Value::Obj(o));
                 }
                 Op::NewArray(n) => {
                     let items = self.stack.split_off(self.stack.len() - n as usize);
-                    let a = self.heap.alloc(Some(self.protos[Proto::Array as usize]), Kind::Array(items));
+                    let a = self.make(Proto::Array, Kind::Array(items));
                     self.push(Value::Obj(a));
                 }
                 Op::Append | Op::AppendHole => {
@@ -2379,14 +2401,32 @@ impl Vm {
                     self.push(i);
                     self.push(next);
                 }
+                Op::Iterate => {
+                    let v = self.top().clone();
+                    if let Value::Obj(o) = v
+                        && self.is_plain_list(o)
+                    {
+                        seen!(&Value::Num(0.0));
+                        self.push(Value::Num(0.0));
+                        continue;
+                    }
+                    linked.heat.note(self.pc - 1, seen::OTHER);
+                    let (i, next) = self.scoped(&[], |vm| vm.get_iterator(&v, false))?;
+                    self.pop();
+                    self.push(i);
+                    self.push(next);
+                }
                 Op::IterNext(_) | Op::IterStep => {
                     let n = self.stack.len();
+                    if !matches!(self.stack[n - 1], Value::Num(_)) {
+                        linked.heat.note(self.pc - 1, seen::TYPED);
+                    }
                     let step = match self.array_step(n) {
                         Some(s) => s,
                         None if self.stack[n - 1].is_undefined() => None,
                         None => {
-                            let (i, next) = (self.stack[n - 2].clone(), self.stack[n - 1].clone());
-                            let r = self.scoped(&[], |vm| vm.iterator_step(&i, &next));
+                            linked.heat.note(self.pc - 1, seen::TYPED);
+                            let r = self.scoped(&[], |vm| vm.pair_step(n));
                             if r.is_err() {
                                 // A broken iterator is not closed.
                                 self.stack[n - 1] = Value::Undefined;
@@ -2404,6 +2444,7 @@ impl Vm {
                             self.pc = t as usize;
                         }
                         (None, _) => {
+                            linked.heat.note(self.pc - 1, seen::TYPED);
                             self.stack[n - 1] = Value::Undefined;
                             self.push(Value::Undefined);
                         }
@@ -2411,11 +2452,10 @@ impl Vm {
                 }
                 Op::IterRest => {
                     let n = self.stack.len();
-                    let (i, next) = (self.stack[n - 2].clone(), self.stack[n - 1].clone());
                     let a = self.scoped(&[], |vm| {
                         let a = vm.new_array(Vec::new());
-                        while !next.is_undefined()
-                            && let Some(v) = vm.iterator_step(&i, &next)?
+                        while !vm.stack[n - 1].is_undefined()
+                            && let Some(v) = vm.pair_step(n)?
                         {
                             if let Kind::Array(items) = vm.heap.kind_mut(a) {
                                 items.push(v);
@@ -2429,20 +2469,20 @@ impl Vm {
                 Op::IterClose => {
                     let (next, i) = (self.pop(), self.pop());
                     if !next.is_undefined() {
-                        self.scoped(std::slice::from_ref(&i), |vm| vm.close_iterator(&i))?;
+                        self.scoped(std::slice::from_ref(&i), |vm| vm.close_pair(&i, &next))?;
                     }
                 }
                 Op::IterCloseUnder => {
                     let (v, next, i) = (self.pop(), self.pop(), self.pop());
                     if !next.is_undefined() {
-                        self.scoped(&[i.clone(), v.clone()], |vm| vm.close_iterator(&i))?;
+                        self.scoped(&[i.clone(), v.clone()], |vm| vm.close_pair(&i, &next))?;
                     }
                     self.push(v);
                 }
                 Op::IterCloseQuiet => {
                     let (v, next, i) = (self.pop(), self.pop(), self.pop());
                     if !next.is_undefined() && !self.terminated {
-                        let _ = self.scoped(&[i.clone(), v.clone()], |vm| vm.close_iterator(&i));
+                        let _ = self.scoped(&[i.clone(), v.clone()], |vm| vm.close_pair(&i, &next));
                     }
                     self.push(v);
                 }

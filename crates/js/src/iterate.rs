@@ -140,6 +140,19 @@ impl Vm {
 
     /// Shortcut for arrays: the outer `None` means there is none.
     pub(crate) fn array_step(&mut self, n: usize) -> Option<Option<Value>> {
+        if let (Value::Obj(o), Value::Num(at)) = (&self.stack[n - 2], &self.stack[n - 1]) {
+            let at = *at;
+            let Kind::Array(items) = self.heap.kind(*o) else { return None };
+            return match items.get(at as usize) {
+                Some(Value::Empty) => None,
+                Some(v) => {
+                    let v = v.clone();
+                    self.stack[n - 1] = Value::Num(at + 1.0);
+                    Some(Some(v))
+                }
+                None => Some(None),
+            };
+        }
         let (Value::Obj(i), Value::Obj(next)) = (&self.stack[n - 2], &self.stack[n - 1]) else { return None };
         if Some(*next) != self.array_next {
             return None;
@@ -164,6 +177,41 @@ impl Vm {
             }
         }
         Some(v)
+    }
+
+    /// The next value for an iterator and `next` on the stack, below `n`.
+    pub(crate) fn pair_step(&mut self, n: usize) -> Res<Option<Value>> {
+        let (i, next) = (self.stack[n - 2].clone(), self.stack[n - 1].clone());
+        if let (Value::Obj(o), Value::Num(at)) = (&i, &next) {
+            if *at as usize >= self.length(*o)? {
+                return Ok(None);
+            }
+            let v = self.get_index(*o, *at as usize)?;
+            self.stack[n - 1] = Value::Num(at + 1.0);
+            return Ok(Some(v));
+        }
+        self.iterator_step(&i, &next)
+    }
+
+    /// Closes what `Op::Iterate` has left on the stack.
+    pub(crate) fn close_pair(&mut self, i: &Value, next: &Value) -> Res<()> {
+        if let (Value::Obj(o), Value::Num(at)) = (i, next) {
+            if self.is_plain_list(*o) {
+                return Ok(());
+            }
+            let i = self.new_iterator(*o, IterKind::ArrayValues);
+            if let Value::Obj(i) = i
+                && let Kind::Iter(it) = self.heap.kind_mut(i)
+            {
+                it.next = *at as usize;
+            }
+            return self.close_iterator(&i);
+        }
+        self.close_iterator(i)
+    }
+
+    pub(crate) fn is_plain_list(&mut self, o: Obj) -> bool {
+        matches!(self.heap.kind(o), Kind::Array(_)) && self.plain_lists(o).is_some()
     }
 
     /// The next value, or `None` at the end.

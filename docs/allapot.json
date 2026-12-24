@@ -1,6 +1,6 @@
 {
   "most": 8,
-  "dolog": "Mérés, aztán a szkriptmotor gyorsítása",
+  "dolog": "Gépi kód a JavaScripthez: működik, most a böngészőbe kerül",
   "lepesek": [
     {
       "nev": "Alap",
@@ -40,7 +40,7 @@
     {
       "nev": "Teljesítmény",
       "suly": 18,
-      "kesz": 1
+      "kesz": 40
     },
     {
       "nev": "JavaScript és webes felületek",

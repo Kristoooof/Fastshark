@@ -2359,6 +2359,13 @@ impl<'a, 'b> Builder<'a, 'b> {
                 self.make_object(n as usize);
             }
 
+            Op::IterNext(t) if self.is_counting() => {
+                let n = self.stack.len();
+                let (at, more) = self.next_element();
+                let done = self.b.ins().bxor_imm(more, 1);
+                self.branch(done, t as usize, |s| s.stack[n - 1] = V::Undefined)?;
+                self.take_element(at);
+            }
             Op::IterNext(t) => {
                 self.heavy(Helper::IterStep, 0);
                 let height = self.stack.len();
@@ -2417,18 +2424,57 @@ impl<'a, 'b> Builder<'a, 'b> {
                 self.after_step(n as usize, 1);
                 self.known(Ty::Obj);
             }
-            Op::GetIterator => {
-                self.heavy(Helper::GetIterator, 0);
+            Op::Iterate => {
+                self.heavy(Helper::Iterate, 0);
                 self.after_step(1, 2);
+                if self.note() == seen::NUM {
+                    // The list itself, and the number of the next element.
+                    let i = self.stack.len() - 2;
+                    let (a, _) = self.load_words(self.home(i + 1));
+                    let tag = self.tag_of(a);
+                    let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(self.l.num));
+                    let e = self.exit(pc + 1, WRONG);
+                    self.or_else(ok, e);
+                    let (a, _) = self.load_words(self.home(i));
+                    self.stack[i] = V::Obj(self.high(a));
+                    self.stack[i + 1] = V::Const(0);
+                }
             }
             Op::IterStep => {
-                self.heavy(Helper::IterStep, 0);
-                self.after_step(2, 3);
-                self.expect();
+                let n = self.stack.len();
+                if self.is_counting() {
+                    let (at, _) = self.next_element();
+                    self.take_element(at);
+                } else {
+                    self.heavy(Helper::IterStep, 0);
+                    self.after_step(2, 3);
+                    self.expect();
+                }
+                debug_assert_eq!(self.stack.len(), n + 1);
             }
             Op::IterClose => {
-                self.heavy(Helper::IterClose, 0);
-                self.after_step(2, 0);
+                let n = self.stack.len();
+                if self.stack[n - 1].is_number() && self.stack[n - 2].ty() == Ty::Obj {
+                    // Nothing to do, unless somebody has changed iterators.
+                    let vm = self.b.use_var(self.vm_ptr);
+                    let e = self.b.ins().load(I32, mem(), vm, self.l.epoch);
+                    let changed = self.b.ins().icmp_imm(IntCC::NotEqual, e, i64::from(self.vm.heap.epoch as i32));
+                    let state = (self.locals.clone(), self.stack.clone());
+                    let (odd, on) = (self.b.create_block(), self.b.create_block());
+                    self.b.set_cold_block(odd);
+                    self.quiet_below(2);
+                    self.b.ins().brif(changed, odd, &[], on, &[]);
+                    self.b.switch_to_block(odd);
+                    let quiet = self.stack.clone();
+                    self.heavy(Helper::IterClose, 0);
+                    self.b.ins().jump(on, &[]);
+                    self.b.switch_to_block(on);
+                    (self.locals, self.stack) = (state.0, quiet);
+                    self.stack.truncate(n - 2);
+                } else {
+                    self.heavy(Helper::IterClose, 0);
+                    self.after_step(2, 0);
+                }
             }
             Op::AppendAll => {
                 self.heavy(Helper::AppendAll, 0);
@@ -2942,6 +2988,72 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.store_height();
         let code = self.b.ins().iconst(I64, DONE);
         self.b.ins().return_(&[code]);
+    }
+
+    /// Whether the loop on top goes over a plain list.
+    fn is_counting(&self) -> bool {
+        let n = self.stack.len();
+        self.stack[n - 1].is_number()
+            && self.stack[n - 2].ty() == Ty::Obj
+            && self.note() & seen::TYPED == 0
+            && self.note() & !seen::TYPED != 0
+    }
+
+    /// Where the next element of the list is, and whether there is one. For
+    /// `IterStep`, where there usually is, it is made sure of that.
+    fn next_element(&mut self) -> (Value, Value) {
+        let l = self.l;
+        let n = self.stack.len();
+        let o = self.int(self.stack[n - 2]);
+        let i = match self.stack[n - 1] {
+            V::Num(f) => {
+                let i = self.b.ins().fcvt_to_sint_sat(I64, f);
+                i
+            }
+            v => {
+                let i = self.int(v);
+                self.b.ins().sextend(I64, i)
+            }
+        };
+        let object = self.object(o);
+        let items = self.b.ins().load(I64, mem(), object, l.kind + l.list + l.vec_ptr);
+        let len = self.b.ins().load(I64, mem(), object, l.kind + l.list + l.vec_len);
+        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
+        if matches!(self.ops[self.pc], Op::IterStep) {
+            self.guard(more);
+        }
+        let i = self.b.ins().ishl_imm(i, 4);
+        (self.b.ins().iadd(items, i), more)
+    }
+
+    /// Puts the element there on top, and counts on.
+    fn take_element(&mut self, at: Value) {
+        let (a, b) = (self.b.ins().load(I64, mem(), at, 0), self.b.ins().load(I64, mem(), at, 8));
+        let tag = self.tag_of(a);
+        let t = seen::one(self.note());
+        let ok = match t {
+            Some(t) => {
+                let want = i64::from(self.tag(t));
+                self.b.ins().icmp_imm(IntCC::Equal, tag, want)
+            }
+            None => self.b.ins().icmp_imm(IntCC::NotEqual, tag, i64::from(self.l.empty)),
+        };
+        self.guard(ok);
+        let n = self.stack.len();
+        self.stack[n - 1] = match self.stack[n - 1] {
+            V::Const(k) => V::Const(k + 1),
+            // There are never that many elements.
+            V::Int(k) => V::Int(self.b.ins().iadd_imm(k, 1)),
+            k => {
+                let (k, one) = (self.num(k), self.b.ins().f64const(1.0));
+                V::Num(self.b.ins().fadd(k, one))
+            }
+        };
+        let v = self.unpack(t.unwrap_or(Ty::Any), a, b);
+        self.push(v);
+        if v.ty() == Ty::Any {
+            self.settle(n);
+        }
     }
 
     /// The interpreter always leaves this type here.

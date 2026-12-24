@@ -48,7 +48,7 @@ pub enum Helper {
     Spread,
     NewSpread,
     NewArray,
-    GetIterator,
+    Iterate,
     IterStep,
     IterClose,
     AppendAll,
@@ -81,7 +81,7 @@ impl Helper {
             | Helper::AddTo
             | Helper::Spread
             | Helper::NewArray
-            | Helper::GetIterator
+            | Helper::Iterate
             | Helper::IterStep
             | Helper::IterClose
             | Helper::AppendAll
@@ -114,7 +114,7 @@ impl Helper {
             Helper::AddTo => add_to as *const () as usize,
             Helper::Spread => spread as *const () as usize,
             Helper::NewArray => new_array as *const () as usize,
-            Helper::GetIterator => get_iterator as *const () as usize,
+            Helper::Iterate => iterate as *const () as usize,
             Helper::IterStep => iter_step as *const () as usize,
             Helper::IterClose => iter_close as *const () as usize,
             Helper::AppendAll => append_all as *const () as usize,
@@ -201,8 +201,7 @@ extern "C" fn add_slot(vm: *mut Vm, o: u64, shape: u64, a: u64, b: u64) -> i64 {
 extern "C" fn new_object(vm: *mut Vm) -> i64 {
     // SAFETY: as in `guarded`; nothing here can panic.
     let vm = unsafe { &mut *vm };
-    let proto = vm.proto(Proto::Object);
-    i64::from(vm.heap.alloc(Some(proto), Kind::Ordinary).0)
+    i64::from(vm.make(Proto::Object, Kind::Ordinary).0)
 }
 
 extern "C" fn new_cell(vm: *mut Vm, a: u64, b: u64) -> i64 {
@@ -247,22 +246,25 @@ extern "C" fn add_to(vm: *mut Vm, pc: usize, slot: usize) -> i64 {
 extern "C" fn new_array(vm: *mut Vm, _: usize, n: usize) -> i64 {
     guarded(vm, |vm| {
         let items = vm.stack.split_off(vm.stack.len() - n);
-        let proto = vm.proto(Proto::Array);
-        let a = vm.heap.alloc(Some(proto), Kind::Array(items));
+        let a = vm.make(Proto::Array, Kind::Array(items));
         vm.stack.push(Value::Obj(a));
         Ok(true)
     })
 }
 
-extern "C" fn get_iterator(vm: *mut Vm, pc: usize, _: usize) -> i64 {
+extern "C" fn iterate(vm: *mut Vm, pc: usize, _: usize) -> i64 {
     guarded(vm, |vm| {
-        vm.set_pc(pc + 1);
-        let v = vm.stack.last().cloned().unwrap_or_default();
-        let (i, next) = vm.scoped(&[], |vm| vm.get_iterator(&v, false))?;
-        vm.stack.pop();
-        vm.stack.push(i);
-        vm.stack.push(next);
-        Ok(true)
+        if let Some(Value::Obj(o)) = vm.stack.last()
+            && vm.is_plain_list(*o)
+        {
+            if let Some(f) = vm.frames.last() {
+                f.code.heat.note(pc, super::seen::NUM);
+            }
+            vm.set_pc(pc + 1);
+            vm.stack.push(Value::Num(0.0));
+            return Ok(true);
+        }
+        vm.one_step(pc).map(|()| true)
     })
 }
 
@@ -368,7 +370,7 @@ pub fn effect(op: Op) -> Option<(usize, usize)> {
         AppendHole | CopyRest | RequireObject | ToKey | Typeof | ForInStart | Import => (1, 1),
         SuperCall(n) => (n as usize + 2, 1),
         SuperCallSpread => (3, 1),
-        Class(..) | GetIterator | GetAsyncIterator | WithFind(_) => (1, 2),
+        Class(..) | GetIterator | Iterate | GetAsyncIterator | WithFind(_) => (1, 2),
         SetFields => (3, 2),
         IterStep | IterRest | IterCall | AsyncIterClose => (2, 3),
         IterClose => (2, 0),

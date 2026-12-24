@@ -217,6 +217,9 @@ pub enum Op {
 
     /// `iterable → iterator next`
     GetIterator,
+    /// The same, but a plain list may stand for its iterator, with the number
+    /// of the next element in place of `next`.
+    Iterate,
     GetAsyncIterator,
     /// `iterator next → iterator next v`, or jumps when done.
     IterNext(u32),
