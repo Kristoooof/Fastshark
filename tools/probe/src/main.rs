@@ -44,7 +44,7 @@ fn env(names: &[&str]) -> Vec<u16> {
 
 /// 1: container, 2: handle list, 4: mitigation, 8: child policy, 16: small environment, 32: folder,
 /// 64: small environment with LOCALAPPDATA, 128: win32k off, 256: Microsoft only
-fn run(v: u32, exe: &std::path::Path, secret: &str, addr: &str) -> String {
+fn run(v: u32, bits: &[u32], exe: &std::path::Path, secret: &str, addr: &str) -> String {
     unsafe {
         let sa = SECURITY_ATTRIBUTES { nLength: 24, lpSecurityDescriptor: null_mut(), bInheritHandle: 1 };
         let (mut r, mut w) = (null_mut(), null_mut());
@@ -68,9 +68,7 @@ fn run(v: u32, exe: &std::path::Path, secret: &str, addr: &str) -> String {
         let handles = [w];
         if v & 1 != 0 { set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, (&raw const caps).cast(), size_of_val(&caps)); }
         if v & 2 != 0 { set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, (&raw const handles).cast(), size_of_val(&handles)); }
-        let mut m: u64 = (1 << 24) | (1 << 32) | (1 << 36) | (1 << 52) | (1 << 56);
-        if v & 128 != 0 { m |= 1 << 28; }
-        if v & 256 != 0 { m |= 1 << 44; }
+        let m: u64 = bits.iter().map(|b| 1u64 << b).sum();
         if v & 4 != 0 { set(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, (&raw const m).cast(), 8); }
         let one = 1u32;
         if v & 8 != 0 { set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, (&raw const one).cast(), 4); }
@@ -132,14 +130,17 @@ fn main() {
     let home = std::env::var("USERPROFILE").unwrap();
     let secret = format!("{home}\\titok.txt");
     std::fs::write(&secret, "x").unwrap();
-    let far = std::path::PathBuf::from(format!("{home}\\probe.exe"));
-    std::fs::copy(std::env::current_exe().unwrap(), &far).unwrap();
+    let _far = std::path::PathBuf::from(format!("{home}\\probe.exe"));
+    std::fs::copy(std::env::current_exe().unwrap(), &_far).unwrap();
     println!("{}", unsafe { GetSystemMetrics(0) });
     let own = std::env::current_exe().unwrap();
-    for v in [0, 512, 1024, 1536, 512 + 2, 512 + 46, 512 + 62, 1536 + 62, 1536 + 62 + 128, 1536 + 62 + 256, 1024 + 62 + 128] {
-        println!("{v:4} {v:010b} {}", run(v, &own, &secret, &addr));
-    }
-    for v in [512, 1536 + 62, 1536 + 62 + 128] {
-        println!("far {v:4} {}", run(v, &far, &secret, &addr));
+    let l = 1536 + 2;
+    let sets: &[(u32, &[u32])] = &[
+        (l + 8, &[]), (l + 16, &[]), (l + 32, &[]), (l + 4, &[24]), (l + 4, &[32]), (l + 4, &[36]), (l + 4, &[52]),
+        (l + 4, &[56]), (l + 4, &[60]), (l + 4, &[28]), (l + 4, &[44]), (l + 4, &[8, 12, 16, 20]), (l + 4, &[40]),
+        (l + 56, &[]), (l + 60, &[32, 36, 52]), (l + 60, &[24, 32, 36, 52, 60]), (l + 60, &[24, 32, 36, 52, 60, 44]),
+    ];
+    for (v, bits) in sets {
+        println!("{v:4} {v:010b} {bits:?} {}", run(*v, bits, &own, &secret, &addr));
     }
 }
