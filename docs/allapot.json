@@ -1,6 +1,6 @@
 {
-  "most": 7,
-  "dolog": "Kész a kiadás; a valódi YouTube-videó próbája a te gépeden van hátra",
+  "most": 8,
+  "dolog": "A folytatás terve kész, a 8. lépés indításra vár",
   "lepesek": [
     {
       "nev": "Alap",
@@ -36,6 +36,51 @@
       "nev": "Videó és hang",
       "suly": 12,
       "kesz": 95
+    },
+    {
+      "nev": "Videó II.: minden formátum",
+      "suly": 6,
+      "kesz": 0
+    },
+    {
+      "nev": "Videó III.: hardveres dekódolás",
+      "suly": 7,
+      "kesz": 0
+    },
+    {
+      "nev": "Videó IV.: hang és kényelem",
+      "suly": 6,
+      "kesz": 0
+    },
+    {
+      "nev": "CSS I.",
+      "suly": 9,
+      "kesz": 0
+    },
+    {
+      "nev": "CSS II.",
+      "suly": 7,
+      "kesz": 0
+    },
+    {
+      "nev": "JavaScript és webes felületek",
+      "suly": 12,
+      "kesz": 0
+    },
+    {
+      "nev": "Teljesítmény",
+      "suly": 10,
+      "kesz": 0
+    },
+    {
+      "nev": "Hétköznapi használat I.",
+      "suly": 7,
+      "kesz": 0
+    },
+    {
+      "nev": "Hétköznapi használat II.",
+      "suly": 7,
+      "kesz": 0
     }
   ]
 }
