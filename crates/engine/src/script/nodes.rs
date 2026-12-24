@@ -286,6 +286,8 @@ pub fn remove(vm: &mut Vm, id: NodeId) {
     if connected {
         w.changed = true;
         w.children_changed(parent, &[]);
+        let gone: Vec<NodeId> = std::iter::once(id).chain(w.dom.doc.deep(id)).collect();
+        w.nodes_gone(gone);
         let mut custom = Vec::new();
         let mut sheets = false;
         let mut focus = false;
@@ -441,7 +443,7 @@ pub fn set_attr(vm: &mut Vm, id: NodeId, name: &str, value: Option<&str>) {
     }
     w.touch(id);
     if w.changed {
-        w.attribute_changed(id, Some(name));
+        w.attribute_changed(id, Some(name), old.as_deref().unwrap_or_default(), value.unwrap_or_default());
     }
     if name == "slot" || name == "name" {
         tell_slots(vm);

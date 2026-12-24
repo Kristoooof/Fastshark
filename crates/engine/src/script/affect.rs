@@ -1,0 +1,146 @@
+//! What a change of the document affects. Pages change something and ask for
+//! the result all the time, so it matters that only that much is done again.
+
+use super::World;
+use crate::css::selector::{AROUND, BELOW, BESIDE, BESIDE_BELOW, SELF, feature};
+use crate::dom::NodeId;
+use crate::fast::HashSet;
+
+/// What the user can do to an element, for selectors.
+const BY_USER: [(u8, &str); 6] =
+    [(b':', "state"), (b'[', "checked"), (b'[', "selected"), (b'[', "value"), (b'[', "disabled"), (b'[', "open")];
+
+impl World {
+    /// Marks everything that selectors reach from here.
+    fn reach(&mut self, id: NodeId, reach: u8, feature: Option<u64>) {
+        if reach & SELF != 0 {
+            self.dirty.nodes.insert(id);
+        }
+        if reach & BELOW != 0 {
+            self.dirty.trees.insert(id);
+        }
+        if reach & (BESIDE | BESIDE_BELOW) != 0 {
+            let doc = &self.dom.doc;
+            let after = std::iter::successors(doc.next_element(id), |n| doc.next_element(*n));
+            let list = if reach & BESIDE_BELOW != 0 { &mut self.dirty.trees } else { &mut self.dirty.nodes };
+            list.extend(after);
+        }
+        if reach & AROUND != 0 {
+            for (n, r) in self.traits.around(&self.dom.doc.clone(), id, feature) {
+                self.reach(n, r & !AROUND, None);
+            }
+        }
+    }
+
+    fn feature_changed(&mut self, id: NodeId, kind: u8, name: &str) {
+        let f = feature(kind, name);
+        let reach = self.traits.of(f);
+        if reach != 0 {
+            self.reach(id, reach, Some(f));
+        }
+    }
+
+    /// `old` and `new` are the values of the attribute. Without a name it is
+    /// something that the user did.
+    pub(super) fn attribute_changed(&mut self, id: NodeId, name: Option<&str>, old: &str, new: &str) {
+        let Some(name) = name else {
+            self.touched.insert(id);
+            self.dirty.nodes.insert(id);
+            BY_USER.iter().for_each(|(kind, name)| self.feature_changed(id, *kind, name));
+            return;
+        };
+        self.feature_changed(id, b'[', name);
+        match name {
+            "class" => {
+                let (old, new): (Vec<&str>, Vec<&str>) =
+                    (old.split_ascii_whitespace().collect(), new.split_ascii_whitespace().collect());
+                let gone = old.iter().filter(|c| !new.contains(c));
+                for c in gone.chain(new.iter().filter(|c| !old.contains(c))) {
+                    self.feature_changed(id, b'.', c);
+                }
+                if self.doc().attr(id, "part").is_some() {
+                    self.dirty.trees.insert(id);
+                }
+                return;
+            }
+            "id" => {
+                self.feature_changed(id, b'#', old);
+                self.feature_changed(id, b'#', new);
+                self.touched.insert(id);
+                return;
+            }
+            // With our name it is what `:fullscreen` and the like look at.
+            n if n.starts_with("data-") && !n.starts_with("data-fastshark-") => return,
+            n if n.starts_with("aria-") || n.starts_with("on") || matches!(n, "title" | "role") => return,
+            "style" => {
+                self.touched.insert(id);
+                self.dirty.nodes.insert(id);
+                return;
+            }
+            _ => {}
+        }
+        // Old attributes for the looks, form controls, pictures and so on.
+        self.touched.insert(id);
+        self.dirty.nodes.insert(id);
+        let is_quiet = matches!(name, "alt" | "src" | "srcset" | "value" | "placeholder" | "href" | "tabindex");
+        if !is_quiet {
+            self.dirty.trees.insert(id);
+        }
+        if self.doc().has_shadows() {
+            if name == "part" {
+                self.dirty.trees.insert(id);
+            }
+            if name == "slot"
+                && let Some(host) = self.doc().parent(id)
+            {
+                self.slots_changed(host);
+            }
+            if name == "name" && self.doc().tag(id) == Some("slot") {
+                self.slot_moved(id);
+            }
+        }
+    }
+
+    /// Something was put into this node or taken out.
+    pub(super) fn children_changed(&mut self, id: NodeId, new: &[NodeId]) {
+        if self.doc().has_shadows() {
+            self.slots_changed(id);
+        }
+        // Neighbours are looked at once, when everything is in its place.
+        self.rearranged.insert(id);
+        // The top of a shadow tree is not shown itself.
+        let id = self.doc().host(id).unwrap_or(id);
+        self.touched.insert(id);
+        self.dirty.trees.extend(new);
+    }
+
+    /// Nodes that are not in the document any more, with all inside of them.
+    pub(super) fn nodes_gone(&mut self, all: impl IntoIterator<Item = NodeId>) {
+        self.dirty.gone.extend(all);
+    }
+
+    /// Finds what is affected by other neighbours.
+    pub(super) fn settle_places(&mut self) {
+        let all: HashSet<NodeId> = std::mem::take(&mut self.rearranged);
+        for id in all {
+            if (id.0 as usize) >= self.doc().len() || !self.doc().is_connected(id) {
+                continue;
+            }
+            self.feature_changed(id, b':', "empty");
+            self.reach(id, AROUND, None);
+            // The direction of the text may depend on what it is.
+            let doc = &self.dom.doc;
+            let is_auto = |n: &NodeId| doc.tag(*n) == Some("bdi") || doc.attr(*n, "dir").is_some_and(|d| d == "auto");
+            self.dirty.nodes.extend(doc.upwards(id).filter(is_auto));
+            if self.traits.depends_on_place() {
+                let doc = self.dom.doc.clone();
+                for c in doc.children(id).filter(|c| doc.is_element(*c)) {
+                    let reach = self.traits.placed(&doc, c);
+                    if reach != 0 {
+                        self.reach(c, reach, None);
+                    }
+                }
+            }
+        }
+    }
+}

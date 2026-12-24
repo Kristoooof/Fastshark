@@ -535,6 +535,18 @@ impl Page {
     }
 
     /// Styles after a change, with the elements that look different.
+    /// See `style::update`.
+    pub fn update_styles(
+        &self,
+        tree: &mut StyleTree,
+        v: Viewport,
+        state: &State,
+        dirty: &style::Dirty,
+        animator: &mut Animator,
+    ) -> Option<Vec<NodeId>> {
+        style::update(tree, &self.doc, &self.scopes(v), v, state, dirty, Some(animator))
+    }
+
     pub fn styles_again(
         &self,
         v: Viewport,
@@ -549,9 +561,7 @@ impl Page {
     pub fn traits(&self) -> Traits {
         let mut all = Traits::default();
         for (s, _) in self.all_sheets() {
-            all.siblings |= s.traits.siblings;
-            all.has |= s.traits.has;
-            all.attributes.extend(s.traits.attributes.iter().cloned());
+            all.add(&s.traits);
         }
         all
     }

@@ -258,3 +258,56 @@ fn hostile() {
     let names = "HierarchyRequestError,HierarchyRequestError,HierarchyRequestError,undefined,null,SyntaxError,RangeError,TypeError,TypeError,QuotaExceededError,SecurityError";
     assert!(out[2].starts_with(names), "{}", out[2]);
 }
+
+/// Changes at random places, after each of which the styles must be the same
+/// as if everything had been computed anew (`verify` compares them).
+#[test]
+fn restyling_finds_everything() {
+    let html = r##"<!doctype html><title>t</title><style>
+        .a .b { color: red } .a > .c { margin-left: 3px } .b + .c { padding: 2px } .c ~ .d { color: blue }
+        .a + .b .d { font-size: 20px } p:first-child { font-weight: bold } p:last-child { width: 50px }
+        div:nth-child(2n+1) > .b { border: 1px solid } .d:nth-of-type(2) .a { text-indent: 4px }
+        div:empty { height: 7px } .e:empty + p { color: green } section:has(.b) { padding-left: 5px }
+        section:has(> .c) .d { letter-spacing: 1px } .a:has(+ .b) { margin-top: 2px } p:has(~ .e) i { color: teal }
+        div:not(.a):not(#x) { outline: 1px solid } .c:not(.a .c) { line-height: 2 } :is(.a, .b) + :is(.c, .d) { width: 70px }
+        [data-k] { opacity: .5 } [data-k="2"] p { color: pink } [hidden] + p { color: gold } #x { color: navy } #x ~ p { width: 9px }
+        .b::before { content: "<" attr(data-t) ">" } .e i::after { content: "e" } .n { display: none } .v { --w: 5px } p { width: var(--w) }
+        .d:hover p { color: red } input:checked + p { color: lime } input:disabled ~ p { height: 3px } a[href] p { color: gray }
+        </style><body><div id=r></div><script>
+        let seed = 7;
+        const rnd = n => (seed = seed * 1103515245 + 12345 & 0x7fffffff, (seed >> 8) % n);
+        const pick = a => a[rnd(a.length)], names = ['a', 'b', 'c', 'd', 'e', 'n', 'v'];
+        const make = depth => {
+          const e = document.createElement(pick(['div', 'p', 'section', 'i', 'input', 'a', 'details', 'bdi']));
+          for (let i = rnd(3); i > 0; i--) e.classList.add(pick(names));
+          if (e.tagName == 'INPUT') { e.type = 'checkbox'; return e }
+          if (rnd(3) == 0) e.append('text ' + rnd(9));
+          if (depth < 4) for (let i = rnd(4); i > 0; i--) e.append(make(depth + 1));
+          return e;
+        };
+        for (let i = 0; i < 6; i++) r.append(make(0));
+        for (let i = 0; i < 700; i++) {
+          const all = r.querySelectorAll('*'), e = pick(all), o = pick(all);
+          if (!e) { r.append(make(0)); continue }
+          switch (rnd(14)) {
+            case 0: case 1: case 2: case 3: e.classList.toggle(pick(names)); break;
+            case 4: e.className = pick(names) + ' ' + pick(names); break;
+            case 5: if (all.length < 400) e.append(make(2)); break;
+            case 6: if (all.length > 60) e.remove(); break;
+            case 7: if (all.length < 400) e.before(make(3)); break;
+            case 8: e.id = e.id ? '' : 'x'; break;
+            case 9: e.toggleAttribute('hidden'); e.dataset.k = rnd(3); break;
+            case 10: e.dataset.t = rnd(9); delete e.dataset.k; break;
+            case 11: if (!e.contains(o) && !o.contains(e) && o.tagName != 'INPUT') o.append(e); break;
+            case 12: e.textContent = rnd(2) ? '' : 'new'; break;
+            case 13: if (e.tagName == 'INPUT') { rnd(2) ? e.click() : e.disabled = !e.disabled }
+              else rnd(2) ? e.toggleAttribute('href') : e.toggleAttribute('open'); break;
+          }
+          if (rnd(3)) r.offsetHeight;
+        }
+        console.log(r.offsetHeight > 0);
+        finish();
+        </script>"##;
+    let html = html.replace("finish()", "console.log('finished')");
+    assert_eq!(console(&html), ["true"]);
+}

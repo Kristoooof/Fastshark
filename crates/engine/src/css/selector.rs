@@ -3,8 +3,8 @@
 use super::syntax::{is_name_char, scan_until};
 use crate::dom::{Document, NodeId};
 use crate::fast::FastHasher;
+use crate::fast::{HashMap, HashSet};
 use crate::state::State;
-use std::collections::HashSet;
 use std::hash::Hasher;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -76,15 +76,106 @@ enum Simple {
     Never,
 }
 
+/// How far something reaches that selectors look at. The element itself:
+pub const SELF: u8 = 1;
+/// Everything inside of it,
+pub const BELOW: u8 = 2;
+/// the elements after it with the same parent,
+pub const BESIDE: u8 = 4;
+/// also with everything inside of them,
+pub const BESIDE_BELOW: u8 = 8;
+/// or what is around it, by `:has()`: see `Anchor`.
+pub const AROUND: u8 = 16;
+
+/// Something that a selector can look at, as a number. The same number for
+/// different things only leads to unnecessary work.
+pub fn feature(kind: u8, name: &str) -> u64 {
+    let mut h = FastHasher::default();
+    h.write_u8(kind);
+    h.write(name.as_bytes());
+    h.finish()
+}
+
 /// What the selectors of a sheet look at, for finding out what a change of
 /// the page may affect.
 #[derive(Clone, Debug, Default)]
 pub struct Traits {
-    /// Neighbours, or the position among them.
-    pub siblings: bool,
-    /// Whatever is inside, by `:has()`.
-    pub has: bool,
-    pub attributes: HashSet<Box<str>>,
+    /// Names of classes (`.`), identifiers (`#`), attributes (`[`) and states
+    /// (`:`) with their reach.
+    reach: HashMap<u64, u8>,
+    /// Elements that depend on their neighbours, or on the place among them,
+    /// by a class or tag of theirs.
+    placed: HashMap<u64, u8>,
+    /// The same for those with neither.
+    any_placed: u8,
+    anchors: Vec<Anchor>,
+}
+
+/// A part of a selector with `:has()`.
+#[derive(Clone, Debug)]
+struct Anchor {
+    /// The part without that.
+    like: Selector,
+    reach: u8,
+    /// It looks at the elements after it.
+    is_beside: bool,
+    /// What it looks for.
+    features: HashSet<u64>,
+}
+
+impl Traits {
+    pub fn add(&mut self, o: &Traits) {
+        o.reach.iter().for_each(|(k, r)| *self.reach.entry(*k).or_default() |= r);
+        o.placed.iter().for_each(|(k, r)| *self.placed.entry(*k).or_default() |= r);
+        self.any_placed |= o.any_placed;
+        self.anchors.extend(o.anchors.iter().cloned());
+    }
+
+    /// The text of generated content comes from this attribute.
+    pub fn shows(&mut self, attribute: &str) {
+        *self.reach.entry(feature(b'[', attribute)).or_default() |= SELF;
+    }
+
+    pub fn of(&self, feature: u64) -> u8 {
+        self.reach.get(&feature).copied().unwrap_or(0)
+    }
+
+    pub fn depends_on_place(&self) -> bool {
+        self.any_placed != 0 || !self.placed.is_empty()
+    }
+
+    /// What has to be looked at again when an element has other neighbours.
+    pub fn placed(&self, doc: &Document, id: NodeId) -> u8 {
+        let of = |kind, name| self.placed.get(&feature(kind, name)).copied().unwrap_or(0);
+        let classes = doc.attr(id, "class").into_iter().flat_map(|c| c.split_ascii_whitespace());
+        classes.fold(self.any_placed | of(b't', doc.tag(id).unwrap_or_default()), |r, c| r | of(b'.', c))
+    }
+
+    /// Elements whose `:has()` may look at `id`, with the reach of each. With
+    /// a feature only those that look for it.
+    pub fn around(&self, doc: &Document, id: NodeId, feature: Option<u64>) -> Vec<(NodeId, u8)> {
+        let mut out = Vec::new();
+        let state = State::default();
+        for a in self.anchors.iter().filter(|a| feature.is_none_or(|f| a.features.contains(&f))) {
+            for up in doc.upwards(id).filter(|n| doc.is_element(*n)) {
+                let before = std::iter::successors(doc.prev_element(up), |n| doc.prev_element(*n));
+                let all = std::iter::once(up).chain(before.filter(|_| a.is_beside));
+                out.extend(all.filter(|n| a.like.may_be(doc, *n, &state)).map(|n| (n, a.reach)));
+            }
+        }
+        out
+    }
+
+    fn note(&mut self, kind: u8, name: &str, reach: u8, inside: &mut Option<HashSet<u64>>) {
+        let f = feature(kind, name);
+        match inside {
+            Some(all) => {
+                all.insert(f);
+                *self.reach.entry(f).or_default() |= AROUND;
+            }
+            None => *self.reach.entry(f).or_default() |= reach,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -584,23 +675,89 @@ impl Selector {
         })
     }
 
-    /// Notes what else than the element and those around it matters.
+    /// Notes what this looks at.
     pub fn traits(&self, t: &mut Traits) {
-        t.siblings |= self.parts.iter().any(|(c, _)| matches!(c, Combinator::NextSibling | Combinator::LaterSibling));
-        for s in self.parts.iter().flat_map(|(_, s)| s) {
-            match s {
-                Simple::Attr { name, .. } => drop(t.attributes.insert(name.clone())),
-                Simple::Nth { .. } | Simple::Empty => t.siblings = true,
-                Simple::Not(l) | Simple::Is(l) | Simple::Host(l) | Simple::HostContext(l) => {
-                    l.iter().for_each(|s| s.traits(t));
+        let reach = match &self.reach {
+            Reach::Own => SELF,
+            // These mean something else than the element they look at.
+            Reach::Host | Reach::Slotted(_) | Reach::Part(_) => SELF | BELOW,
+        };
+        self.note_all(t, reach, &mut None);
+        if let Reach::Slotted(l) = &self.reach {
+            l.iter().for_each(|s| s.note_all(t, SELF, &mut None));
+        }
+    }
+
+    /// `reach` is that of the rightmost part. Inside of a `:has()` everything
+    /// goes to its list.
+    fn note_all(&self, t: &mut Traits, reach: u8, inside: &mut Option<HashSet<u64>>) {
+        for (i, (_, simple)) in self.parts.iter().enumerate() {
+            let is_beside = |c: &Combinator| matches!(c, Combinator::NextSibling | Combinator::LaterSibling);
+            // From this part to the right.
+            let way = self.parts[1..=i].iter().rev().map(|(c, _)| c);
+            let mut here = 0;
+            let mut way = way.peekable();
+            if way.peek().is_none() {
+                here = reach;
+            } else if !way.peek().is_some_and(|c| is_beside(c)) {
+                here = BELOW;
+            } else {
+                here |= if way.all(is_beside) && reach & !(SELF | BESIDE) == 0 { BESIDE } else { BESIDE_BELOW };
+            }
+            // The one to the right of a neighbour, or with a place.
+            let after = self.parts.get(i + 1).is_some_and(|(c, _)| is_beside(c));
+            let has_place = simple.iter().any(|s| matches!(s, Simple::Nth { .. }));
+            if (after || has_place) && inside.is_none() {
+                let kept = here;
+                match self.parts[i].1.iter().find_map(|s| match s {
+                    Simple::Class(c) => Some(feature(b'.', c)),
+                    _ => None,
+                }) {
+                    Some(f) => *t.placed.entry(f).or_default() |= kept,
+                    None => match self.parts[i].1.iter().find_map(|s| match s {
+                        Simple::Tag(c) => Some(feature(b't', c)),
+                        _ => None,
+                    }) {
+                        Some(f) => *t.placed.entry(f).or_default() |= kept,
+                        None => t.any_placed |= kept,
+                    },
                 }
-                Simple::Has(l) => {
-                    t.has = true;
-                    l.iter().for_each(|(_, s)| s.traits(t));
+            }
+            for s in simple {
+                s.note(t, here, inside);
+            }
+            if simple.iter().any(|s| matches!(s, Simple::Has(_))) {
+                let mut rest = simple.clone();
+                rest.retain(|s| !matches!(s, Simple::Has(_)));
+                let like = Selector {
+                    parts: vec![(Combinator::Descendant, rest)],
+                    specificity: 0,
+                    pseudo: None,
+                    reach: Reach::Own,
+                    above: Above::default(),
+                };
+                for s in simple {
+                    let Simple::Has(l) = s else { continue };
+                    let mut features = Some(HashSet::default());
+                    l.iter().for_each(|(_, s)| s.note_all(t, 0, &mut features));
+                    let features = features.unwrap_or_default();
+                    let is_beside = l.iter().any(|(c, _)| is_beside(c));
+                    if let Some(all) = inside {
+                        // One in the other.
+                        all.extend(&features);
+                    }
+                    t.anchors.push(Anchor { like: like.clone(), reach: here, is_beside, features });
                 }
-                _ => {}
             }
         }
+    }
+
+    /// Whether an element could match but for its state.
+    fn may_be(&self, doc: &Document, id: NodeId, state: &State) -> bool {
+        self.parts[0].1.iter().all(|s| match s {
+            Simple::Tag(_) | Simple::Id(_) | Simple::Class(_) => s.matches(doc, id, state),
+            _ => true,
+        })
     }
 
     /// Whether it is worth a closer look, given what is above the element.
@@ -686,6 +843,28 @@ impl Simple {
             Simple::Is(l) => l.iter().any(|s| s.matches_host(doc, node, state)),
             Simple::Not(l) => !l.iter().any(|s| s.matches_host(doc, node, state)),
             _ => false,
+        }
+    }
+
+    /// Notes what this looks at, in a part with this reach.
+    fn note(&self, t: &mut Traits, reach: u8, inside: &mut Option<HashSet<u64>>) {
+        match self {
+            Simple::Class(c) => t.note(b'.', c, reach, inside),
+            Simple::Id(c) => t.note(b'#', c, reach, inside),
+            Simple::Attr { name, .. } => t.note(b'[', name, reach, inside),
+            Simple::Empty => t.note(b':', "empty", reach, inside),
+            Simple::Link => t.note(b'[', "href", reach, inside),
+            Simple::Checked => ["checked", "selected"].iter().for_each(|n| t.note(b'[', n, reach, inside)),
+            Simple::Disabled(_) => t.note(b'[', "disabled", reach, inside),
+            Simple::Hover | Simple::Focus | Simple::FocusVisible | Simple::FocusWithin => {
+                t.note(b':', "state", reach, inside);
+            }
+            Simple::Not(l) | Simple::Is(l) => l.iter().for_each(|s| s.note_all(t, reach, inside)),
+            Simple::Host(l) | Simple::HostContext(l) => {
+                l.iter().for_each(|s| s.note_all(t, reach | BELOW, inside));
+            }
+            // Of `Has` the caller takes care.
+            _ => {}
         }
     }
 

@@ -489,7 +489,7 @@ fn shadow_reach(s: &Shadow) -> f32 {
 }
 
 /// Styles of a document for one viewport size.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct StyleTree {
     /// By node index. `None` for text and for everything inside `display: none`.
     styles: Vec<Option<Arc<ComputedStyle>>>,
@@ -500,9 +500,54 @@ pub struct StyleTree {
     pub unique: usize,
     /// The tree as shown, which the layout follows.
     pub flat: Flat,
+    /// Some values depend on everything before them.
+    has_counters: bool,
+}
+
+impl ComputedStyle {
+    fn uses_counters(&self) -> bool {
+        let counts = |p: &ContentPart| matches!(p, ContentPart::Counter(..));
+        self.counter_reset.is_some()
+            || self.counter_increment.is_some()
+            || self.content.as_ref().is_some_and(|c| c.iter().any(counts))
+    }
 }
 
 impl StyleTree {
+    /// For tests: both have to say the same.
+    pub fn compare(&self, whole: &StyleTree, doc: &Document) {
+        let name = |n: NodeId| format!("{n:?} {:?} {:?}", doc.tag(n), doc.attrs(n).collect::<Vec<_>>());
+        for n in (0..doc.len() as u32).map(NodeId) {
+            assert!(self.get(n) == whole.get(n), "style of {}", name(n));
+            for p in [Pseudo::Before, Pseudo::After] {
+                assert!(self.pseudo(n, p) == whole.pseudo(n, p), "{p:?} of {}", name(n));
+                assert_eq!(self.generated(n, p), whole.generated(n, p), "text at {}", name(n));
+            }
+        }
+    }
+
+    fn clear(&mut self, id: NodeId) {
+        if let Some(s) = self.styles.get_mut(id.0 as usize)
+            && s.take().is_some()
+        {
+            for p in [Pseudo::Before, Pseudo::After] {
+                self.pseudo.remove(&(id, p));
+                self.generated.remove(&(id, p));
+            }
+        }
+    }
+
+    /// Everything from here on is not shown.
+    fn clear_all(&mut self, doc: &Document, flat: &Flat, id: NodeId) {
+        let mut open = vec![id];
+        while let Some(n) = open.pop() {
+            if self.get(n).is_some() {
+                self.clear(n);
+                open.extend(flat.children(doc, n));
+            }
+        }
+    }
+
     pub fn get(&self, id: NodeId) -> Option<&Arc<ComputedStyle>> {
         self.styles.get(id.0 as usize)?.as_ref()
     }
@@ -581,6 +626,72 @@ struct Cascade<'a> {
     defaults: Arc<Vars>,
 }
 
+/// The sheets of a document, each with a number.
+struct Sheets<'a> {
+    all: Vec<&'a Arc<Stylesheet>>,
+    own: HashMap<NodeId, Vec<u32>>,
+}
+
+impl<'a> Sheets<'a> {
+    fn new(scopes: &'a Scopes) -> Sheets<'a> {
+        let mut sheets: Vec<&Arc<Stylesheet>> = Vec::new();
+        let mut numbers: HashMap<*const Stylesheet, u32> = HashMap::default();
+        let mut own: HashMap<NodeId, Vec<u32>> = HashMap::default();
+        let trees = scopes.shadows.iter().map(|(root, l)| (*root, l));
+        for (root, list) in std::iter::once((Document::ROOT, &scopes.document)).chain(trees) {
+            let mut number = |s| {
+                *numbers.entry(Arc::as_ptr(s)).or_insert_with(|| {
+                    sheets.push(s);
+                    sheets.len() as u32 - 1
+                })
+            };
+            own.insert(root, list.iter().map(&mut number).collect());
+        }
+        Sheets { all: sheets, own }
+    }
+
+    /// Also returns what the outermost element inherits from.
+    fn cascade(
+        &self,
+        scopes: &'a Scopes,
+        doc: &'a Document,
+        flat: &'a Flat,
+        viewport: Viewport,
+        state: &'a State,
+    ) -> (Cascade<'a>, Arc<ComputedStyle>) {
+        let registered = || scopes.document.iter().flat_map(|s| &s.registered);
+        let private = registered().filter(|r| !r.inherits).map(|r| &*r.name).collect();
+        // Initial values are what `var()` finds when nothing else is set.
+        let own: HashMap<_, _> =
+            registered().filter_map(|r| Some((r.name.clone(), Some(r.initial.clone()?)))).collect();
+        let defaults = Vars::new(own, None);
+        let root_parent = if defaults.own.is_empty() {
+            ComputedStyle::initial().clone()
+        } else {
+            Arc::new(ComputedStyle {
+                vars: Arc::new(defaults.clone()),
+                ..ComputedStyle::clone(ComputedStyle::initial())
+            })
+        };
+        let c = Cascade {
+            doc,
+            sheets: self.all.clone(),
+            own: self.own.clone(),
+            flat,
+            around: HashMap::default(),
+            viewport,
+            state,
+            rem: 16.0,
+            shared: HashMap::default(),
+            unique: 0,
+            private,
+            without_private: Default::default(),
+            defaults: Arc::new(defaults),
+        };
+        (c, root_parent)
+    }
+}
+
 /// Elements whose style may be another one now.
 #[derive(Debug, Default)]
 pub struct Dirty {
@@ -589,13 +700,15 @@ pub struct Dirty {
     pub nodes: HashSet<NodeId>,
     /// With everything inside.
     pub trees: HashSet<NodeId>,
+    /// Not in the document any more.
+    pub gone: HashSet<NodeId>,
     /// Only time has passed for these.
     pub moving: HashSet<motion::Key>,
 }
 
 impl Dirty {
     pub fn is_clean(&self) -> bool {
-        !self.all && self.nodes.is_empty() && self.trees.is_empty() && self.moving.is_empty()
+        !self.all && self.nodes.is_empty() && self.trees.is_empty() && self.moving.is_empty() && self.gone.is_empty()
     }
 }
 
@@ -622,46 +735,8 @@ pub fn compute_again(
     // Elements inside of a dirty tree.
     let mut forced: HashSet<NodeId> = HashSet::default();
     let flat = Flat::new(doc);
-    let mut sheets: Vec<&Arc<Stylesheet>> = Vec::new();
-    let mut numbers: HashMap<*const Stylesheet, u32> = HashMap::default();
-    let mut own: HashMap<NodeId, Vec<u32>> = HashMap::default();
-    let trees = scopes.shadows.iter().map(|(root, l)| (*root, l));
-    for (root, list) in std::iter::once((Document::ROOT, &scopes.document)).chain(trees) {
-        let mut number = |s| {
-            *numbers.entry(Arc::as_ptr(s)).or_insert_with(|| {
-                sheets.push(s);
-                sheets.len() as u32 - 1
-            })
-        };
-        own.insert(root, list.iter().map(&mut number).collect());
-    }
-    let registered = || scopes.document.iter().flat_map(|s| &s.registered);
-    let private = registered().filter(|r| !r.inherits).map(|r| &*r.name).collect();
-    let mut c = Cascade {
-        doc,
-        sheets,
-        own,
-        flat: &flat,
-        around: HashMap::default(),
-        viewport,
-        state,
-        rem: 16.0,
-        shared: HashMap::default(),
-        unique: 0,
-        private,
-        without_private: Default::default(),
-        defaults: Arc::default(),
-    };
-    // Initial values are what `var()` finds when nothing else is set.
-    let own: HashMap<_, _> = registered().filter_map(|r| Some((r.name.clone(), Some(r.initial.clone()?)))).collect();
-    let defaults = Vars::new(own, None);
-    let root_parent = if defaults.own.is_empty() {
-        ComputedStyle::initial().clone()
-    } else {
-        Arc::new(ComputedStyle { vars: Arc::new(defaults.clone()), ..ComputedStyle::clone(ComputedStyle::initial()) })
-    };
-    let defaults = Arc::new(defaults);
-    c.defaults = defaults;
+    let sheets = Sheets::new(scopes);
+    let (mut c, root_parent) = sheets.cascade(scopes, doc, &flat, viewport, state);
     let mut tree = StyleTree { styles: vec![None; doc.len()], ..Default::default() };
     let mut counters = Counters::default();
     for id in flat.walk(doc) {
@@ -757,8 +832,10 @@ pub fn compute_again(
                 }
             }
         }
+        tree.has_counters |= style.uses_counters();
         tree.styles[id.0 as usize] = Some(style);
     }
+    tree.has_counters |= tree.pseudo.values().any(|s| s.uses_counters());
     if let Some(a) = animator {
         a.sweep(|(id, p)| match p {
             Some(p) => tree.pseudo(id, p).is_some(),
@@ -768,6 +845,164 @@ pub fn compute_again(
     tree.unique = c.unique + before.map_or(0, |(t, _)| t.unique);
     tree.flat = flat;
     (tree, changed)
+}
+
+/// Brings the styles up to date where something is dirty, without looking at
+/// the rest. Returns the elements that look different, or `None` if that is not
+/// possible; then the tree is of no use any more.
+pub fn update(
+    tree: &mut StyleTree,
+    doc: &Document,
+    scopes: &Scopes,
+    viewport: Viewport,
+    state: &State,
+    dirty: &Dirty,
+    mut animator: Option<&mut Animator>,
+) -> Option<Vec<NodeId>> {
+    if dirty.all || tree.has_counters {
+        return None;
+    }
+    let sheets = Sheets::new(scopes);
+    let flat = if doc.has_shadows() { Flat::new(doc) } else { Flat::default() };
+    let root = doc.children(Document::ROOT).find(|n| doc.is_element(*n))?;
+    let (mut c, root_parent) = sheets.cascade(scopes, doc, &flat, viewport, state);
+    c.rem = tree.get(root)?.font_size;
+    tree.styles.resize(doc.len(), None);
+    for n in &dirty.gone {
+        tree.clear(*n);
+    }
+    // From the top down, so that nothing is done twice.
+    let depth = |id: NodeId| {
+        let mut n = 0;
+        let mut at = id;
+        while at != Document::ROOT {
+            at = flat.parent(doc, at)?;
+            n += 1;
+            // Scripts can build a tree in which a slot leads to itself.
+            if n > 100_000 {
+                return None;
+            }
+        }
+        Some(n)
+    };
+    let all = dirty.nodes.iter().chain(&dirty.trees).chain(dirty.moving.iter().map(|k| &k.0));
+    let mut todo: Vec<(Option<u32>, NodeId)> =
+        all.copied().collect::<HashSet<_>>().into_iter().map(|n| (depth(n), n)).collect();
+    todo.sort_unstable();
+    let mut done: HashSet<NodeId> = HashSet::default();
+    let mut changed = Vec::new();
+    // Elements to look at, whether everything inside is to be done again, and
+    // whether they inherit something else now.
+    let mut open: Vec<(NodeId, bool, bool)> = Vec::new();
+    for (depth, id) in todo {
+        if depth.is_none() {
+            // It is not shown, because no slot has it for example.
+            tree.clear_all(doc, &flat, id);
+            continue;
+        }
+        open.push((id, false, false));
+        while let Some((id, is_forced, is_other)) = open.pop() {
+            let is_forced = is_forced || dirty.trees.contains(&id);
+            if !doc.is_element(id) || !done.insert(id) {
+                continue;
+            }
+            let above = flat.parent(doc, id).filter(|p| *p != Document::ROOT);
+            let parent = match above {
+                None => Some(root_parent.clone()),
+                Some(p) => tree.get(p).filter(|s| s.display != Display::None).cloned(),
+            };
+            // Closed <details> only show their summary.
+            let is_closed = |parent: &Arc<ComputedStyle>, c: &mut Cascade| {
+                doc.parent(id).is_some_and(|p| {
+                    doc.tag(p) == Some("details")
+                        && doc.tag(id) != Some("summary")
+                        && c.pseudo(p, Pseudo::DetailsContent, parent).is_some_and(|s| s.hide_content)
+                })
+            };
+            let Some(parent) = parent.filter(|p| !is_closed(p, &mut c)) else {
+                tree.clear_all(doc, &flat, id);
+                continue;
+            };
+            let old = tree.get(id).cloned();
+            let is_new = is_forced || is_other || old.is_none() || dirty.nodes.contains(&id);
+            let mut is_quiet = false;
+            let style = if is_new {
+                let base = c.element(id, &parent, id == root);
+                let before = old.as_ref().filter(|s| s.display != Display::None);
+                let new = c.moved(&mut animator, (id, None), base, &parent, before);
+                // Often nothing came of it. Then all that follows can stay.
+                old.clone().filter(|o| **o == *new).unwrap_or(new)
+            } else {
+                let moves = dirty.moving.contains(&(id, None));
+                match animator.as_mut().filter(|_| moves).and_then(|a| a.again((id, None))) {
+                    Some(s) => {
+                        is_quiet = s.quiet;
+                        s.style
+                    }
+                    None => old.clone()?,
+                }
+            };
+            let is_same = old.as_ref().is_some_and(|o| Arc::ptr_eq(o, &style));
+            if !is_same {
+                changed.push(id);
+            }
+            // Lengths everywhere may refer to the size at the top.
+            if id == root && c.rem != style.font_size || style.uses_counters() {
+                return None;
+            }
+            for p in [Pseudo::Before, Pseudo::After] {
+                let old = tree.pseudo.remove(&(id, p));
+                let text = tree.generated.remove(&(id, p));
+                if style.display == Display::None {
+                    continue;
+                }
+                let s = if is_new || !is_same && !is_quiet {
+                    let s =
+                        c.pseudo(id, p, &style).map(|s| c.moved(&mut animator, (id, Some(p)), s, &style, old.as_ref()));
+                    if is_same && s == old { old.clone() } else { s }
+                } else if dirty.moving.contains(&(id, Some(p))) {
+                    changed.push(id);
+                    animator.as_mut().and_then(|a| a.again((id, Some(p)))).map(|s| s.style).or_else(|| old.clone())
+                } else {
+                    old.clone()
+                };
+                let both = s.as_ref().zip(old.as_ref());
+                if is_same && both.map_or(s.is_some() != old.is_some(), |(a, b)| !Arc::ptr_eq(a, b)) {
+                    changed.push(id);
+                }
+                if let Some(s) = s {
+                    if s.uses_counters() {
+                        return None;
+                    }
+                    let new = Counters::default().text(doc, id, &s);
+                    if is_same && text.as_deref() != Some(&*new) {
+                        changed.push(id);
+                    }
+                    tree.generated.insert((id, p), new.into());
+                    tree.pseudo.insert((id, p), s);
+                }
+            }
+            let is_shown = style.display != Display::None;
+            tree.styles[id.0 as usize] = Some(style);
+            if !is_shown {
+                for c in flat.children(doc, id) {
+                    tree.clear_all(doc, &flat, c);
+                }
+            } else if is_forced || !is_same && !is_quiet {
+                open.extend(flat.children(doc, id).map(|c| (c, is_forced, true)));
+            }
+        }
+    }
+    if let Some(a) = animator {
+        a.sweep(|(id, p)| match p {
+            Some(p) => tree.pseudo(id, p).is_some(),
+            None => tree.get(id).is_some_and(|s| s.display != Display::None),
+        });
+    }
+    tree.unique += c.unique;
+    drop(c);
+    tree.flat = flat;
+    Some(changed)
 }
 
 /// CSS counters while walking the document in order.

@@ -26,6 +26,7 @@ pub mod paint;
 pub mod script;
 pub mod select;
 pub mod session;
+mod shared;
 pub mod socket;
 pub mod state;
 pub mod store;

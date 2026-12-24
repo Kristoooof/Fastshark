@@ -4,6 +4,7 @@
 //! nodes refer to each other by 32 bit indices. A node is 40 bytes, repeated
 //! strings (tag names, class lists) are stored once per document.
 
+use crate::shared::{Pieces, Runs};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -53,9 +54,10 @@ struct Attr {
 /// A document. Tabs showing the same bytes share one, until a script changes it.
 #[derive(Clone, Debug)]
 pub struct Document {
-    strings: String,
-    nodes: Vec<Node>,
-    attrs: Vec<Attr>,
+    /// Bytes of whole texts.
+    strings: Runs<u8, 16>,
+    nodes: Pieces<Node>,
+    attrs: Runs<Attr, 9>,
     pub quirks: bool,
     free: u32,
     /// Shadow trees by their host, and the other way round. Their top is a
@@ -72,7 +74,9 @@ impl Document {
     }
 
     fn str(&self, s: Span) -> &str {
-        &self.strings[s.start as usize..(s.start + s.len) as usize]
+        // SAFETY: a span is one text as it was put in, or several that were
+        // added to each other.
+        unsafe { std::str::from_utf8_unchecked(self.strings.get(s.start, s.len as usize)) }
     }
 
     pub fn len(&self) -> usize {
@@ -209,11 +213,11 @@ impl Document {
     }
 
     pub fn attrs(&self, id: NodeId) -> impl Iterator<Item = (&str, &str)> + '_ {
-        let range = match self.node(id).kind {
-            Kind::Element { attrs, attr_count, .. } => attrs as usize..attrs as usize + attr_count as usize,
-            _ => 0..0,
+        let all = match self.node(id).kind {
+            Kind::Element { attrs, attr_count, .. } if attr_count > 0 => self.attrs.get(attrs, attr_count as usize),
+            _ => &[],
         };
-        self.attrs[range].iter().map(|a| (self.str(a.name), self.str(a.value)))
+        all.iter().map(|a| (self.str(a.name), self.str(a.value)))
     }
 
     pub fn attr(&self, id: NodeId, name: &str) -> Option<&str> {
@@ -264,7 +268,7 @@ impl Document {
     }
 
     pub fn memory(&self) -> usize {
-        self.strings.capacity() + self.nodes.capacity() * size_of::<Node>() + self.attrs.capacity() * size_of::<Attr>()
+        self.strings.memory() + self.nodes.memory() + self.attrs.memory()
     }
 }
 
@@ -290,11 +294,13 @@ impl Default for DomBuilder {
 impl DomBuilder {
     pub fn new() -> Self {
         let root = Node { parent: NONE, prev: NONE, next: NONE, first: NONE, last: NONE, kind: Kind::Document };
+        let mut nodes = Pieces::default();
+        nodes.push(root);
         Self {
             doc: Arc::new(Document {
-                strings: String::new(),
-                nodes: vec![root],
-                attrs: Vec::new(),
+                strings: Runs::default(),
+                nodes,
+                attrs: Runs::default(),
                 quirks: false,
                 free: NONE,
                 shadows: BTreeMap::new(),
@@ -314,9 +320,7 @@ impl DomBuilder {
     }
 
     fn push_str(&mut self, s: &str) -> Span {
-        let span = Span { start: self.doc.strings.len() as u32, len: s.len() as u32 };
-        self.edit().strings.push_str(s);
-        span
+        Span { start: self.edit().strings.push(s.as_bytes()), len: s.len() as u32 }
     }
 
     fn intern(&mut self, s: &str) -> Span {
@@ -341,7 +345,7 @@ impl DomBuilder {
         if doc.free != NONE {
             let id = doc.free;
             doc.free = doc.nodes[id as usize].next;
-            doc.nodes[id as usize] = node;
+            *doc.nodes.at(id as usize) = node;
             return NodeId(id);
         }
         doc.nodes.push(node);
@@ -350,12 +354,10 @@ impl DomBuilder {
 
     pub fn create_element(&mut self, name: &str, attrs: &[(String, String)]) -> NodeId {
         let name = self.intern(name);
-        let start = self.doc.attrs.len() as u32;
         let count = attrs.len().min(u16::MAX as usize);
-        for (n, v) in &attrs[..count] {
-            let attr = Attr { name: self.intern(n), value: self.intern(v) };
-            self.edit().attrs.push(attr);
-        }
+        let list: Vec<Attr> =
+            attrs[..count].iter().map(|(n, v)| Attr { name: self.intern(n), value: self.intern(v) }).collect();
+        let start = if list.is_empty() { 0 } else { self.edit().attrs.push(&list) };
         self.push(Kind::Element { name, attrs: start, attr_count: count as u16 })
     }
 
@@ -365,10 +367,7 @@ impl DomBuilder {
         if let Kind::Element { attrs, attr_count, .. } = &mut kind
             && *attr_count > 0
         {
-            let doc = self.edit();
-            let from = *attrs as usize;
-            *attrs = doc.attrs.len() as u32;
-            doc.attrs.extend_from_within(from..from + *attr_count as usize);
+            *attrs = self.edit().attrs.repeat(*attrs, *attr_count as usize);
         }
         self.push(kind)
     }
@@ -462,7 +461,7 @@ impl DomBuilder {
         let (Kind::Text(old) | Kind::Comment(old)) = self.doc.node(id).kind else { return };
         self.waste += old.len as usize;
         let new = self.push_str(text);
-        if let Kind::Text(s) | Kind::Comment(s) = &mut self.edit().nodes[id.0 as usize].kind {
+        if let Kind::Text(s) | Kind::Comment(s) = &mut self.edit().nodes.at(id.0 as usize).kind {
             *s = new;
         }
         self.compact();
@@ -470,26 +469,27 @@ impl DomBuilder {
 
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
         let Kind::Element { attrs, attr_count, .. } = self.doc.node(id).kind else { return };
-        let (from, count) = (attrs as usize, attr_count as usize);
+        let count = attr_count as usize;
         let place = self.doc.attrs(id).position(|(n, _)| n == name);
         if let Some(i) = place {
             // Values that change all the time are not worth remembering.
-            self.waste += self.doc.attrs[from + i].value.len as usize;
+            self.waste += self.doc.attrs.get(attrs, count)[i].value.len as usize;
             let value = self.push_str(value);
-            self.edit().attrs[from + i].value = value;
+            self.edit().attrs.get_mut(attrs, count)[i].value = value;
         } else if count < u16::MAX as usize {
             let attr = Attr { name: self.intern(name), value: self.intern(value) };
-            let doc = Arc::make_mut(&mut self.doc);
-            if from + count != doc.attrs.len() {
-                if let Kind::Element { attrs, .. } = &mut doc.nodes[id.0 as usize].kind {
-                    *attrs = doc.attrs.len() as u32;
-                }
-                doc.attrs.extend_from_within(from..from + count);
+            let doc = self.edit();
+            let mut start = attrs;
+            if count == 0 {
+                start = doc.attrs.push(&[attr]);
+            } else if !doc.attrs.extend(attrs, count, &[attr]) {
+                let mut all = doc.attrs.get(attrs, count).to_vec();
+                all.push(attr);
+                start = doc.attrs.push(&all);
                 self.waste += count * size_of::<Attr>();
             }
-            doc.attrs.push(attr);
-            if let Kind::Element { attr_count, .. } = &mut doc.nodes[id.0 as usize].kind {
-                *attr_count += 1;
+            if let Kind::Element { attrs, attr_count, .. } = &mut self.edit().nodes.at(id.0 as usize).kind {
+                (*attrs, *attr_count) = (start, *attr_count + 1);
             }
         }
         self.compact();
@@ -498,9 +498,8 @@ impl DomBuilder {
     pub fn remove_attr(&mut self, id: NodeId, name: &str) {
         let Some(i) = self.doc.attrs(id).position(|(n, _)| n == name) else { return };
         let doc = self.edit();
-        if let Kind::Element { attrs, attr_count, .. } = &mut doc.nodes[id.0 as usize].kind {
-            let from = *attrs as usize;
-            doc.attrs.copy_within(from + i + 1..from + *attr_count as usize, from + i);
+        if let Kind::Element { attrs, attr_count, .. } = &mut doc.nodes.at(id.0 as usize).kind {
+            doc.attrs.get_mut(*attrs, *attr_count as usize).copy_within(i + 1.., i);
             *attr_count -= 1;
         }
     }
@@ -521,7 +520,7 @@ impl DomBuilder {
                 doc.shadows.remove(&host);
             }
             let next = std::mem::replace(&mut doc.free, n.0);
-            doc.nodes[n.0 as usize] =
+            *doc.nodes.at(n.0 as usize) =
                 Node { parent: NONE, prev: NONE, next, first: NONE, last: NONE, kind: Kind::Free };
         }
         self.compact();
@@ -537,9 +536,9 @@ impl DomBuilder {
         self.interned.clear();
         let old = self.doc.clone();
         let doc = Document {
-            strings: String::with_capacity(old.strings.len() / 2),
+            strings: Runs::default(),
             nodes: old.nodes.clone(),
-            attrs: Vec::with_capacity(old.attrs.len()),
+            attrs: Runs::default(),
             quirks: old.quirks,
             free: old.free,
             shadows: old.shadows.clone(),
@@ -552,16 +551,18 @@ impl DomBuilder {
                 Kind::Comment(s) => Kind::Comment(self.push_str(old.str(s))),
                 Kind::Element { name, attrs, attr_count } => {
                     let name = self.intern(old.str(name));
-                    let start = self.doc.attrs.len() as u32;
-                    for a in &old.attrs[attrs as usize..attrs as usize + attr_count as usize] {
-                        let attr = Attr { name: self.intern(old.str(a.name)), value: self.intern(old.str(a.value)) };
-                        self.edit().attrs.push(attr);
-                    }
+                    let list: Vec<Attr> = old
+                        .attrs
+                        .get(attrs, attr_count as usize)
+                        .iter()
+                        .map(|a| Attr { name: self.intern(old.str(a.name)), value: self.intern(old.str(a.value)) })
+                        .collect();
+                    let start = if list.is_empty() { 0 } else { self.edit().attrs.push(&list) };
                     Kind::Element { name, attrs: start, attr_count }
                 }
                 k => k,
             };
-            self.edit().nodes[i].kind = kind;
+            self.edit().nodes.at(i).kind = kind;
         }
     }
 
@@ -580,7 +581,7 @@ impl DomBuilder {
         let tag = self.doc.tag(id).unwrap_or_default().to_string();
         let tmp = self.create_element(&tag, &all);
         let kind = self.doc.node(tmp).kind;
-        self.edit().nodes[id.0 as usize].kind = kind;
+        self.edit().nodes.at(id.0 as usize).kind = kind;
     }
 
     pub fn detach(&mut self, id: NodeId) {
@@ -590,14 +591,14 @@ impl DomBuilder {
         }
         let doc = self.edit();
         match prev {
-            NONE => doc.nodes[parent as usize].first = next,
-            p => doc.nodes[p as usize].next = next,
+            NONE => doc.nodes.at(parent as usize).first = next,
+            p => doc.nodes.at(p as usize).next = next,
         }
         match next {
-            NONE => doc.nodes[parent as usize].last = prev,
-            n => doc.nodes[n as usize].prev = prev,
+            NONE => doc.nodes.at(parent as usize).last = prev,
+            n => doc.nodes.at(n as usize).prev = prev,
         }
-        let n = &mut doc.nodes[id.0 as usize];
+        let n = doc.nodes.at(id.0 as usize);
         (n.parent, n.prev, n.next) = (NONE, NONE, NONE);
     }
 
@@ -611,14 +612,14 @@ impl DomBuilder {
         };
         let doc = self.edit();
         match prev {
-            NONE => doc.nodes[parent.0 as usize].first = id.0,
-            p => doc.nodes[p as usize].next = id.0,
+            NONE => doc.nodes.at(parent.0 as usize).first = id.0,
+            p => doc.nodes.at(p as usize).next = id.0,
         }
         match next {
-            NONE => doc.nodes[parent.0 as usize].last = id.0,
-            n => doc.nodes[n as usize].prev = id.0,
+            NONE => doc.nodes.at(parent.0 as usize).last = id.0,
+            n => doc.nodes.at(n as usize).prev = id.0,
         }
-        let n = &mut doc.nodes[id.0 as usize];
+        let n = doc.nodes.at(id.0 as usize);
         (n.parent, n.prev, n.next) = (parent.0, prev, next);
     }
 
@@ -631,14 +632,13 @@ impl DomBuilder {
             && let Kind::Text(old) = self.doc.node(p).kind
         {
             // Extend in place when the previous text is the tail of the buffer.
-            let span = if (old.start + old.len) as usize == self.doc.strings.len() {
-                self.push_str(text);
+            let span = if self.edit().strings.extend(old.start, old.len as usize, text.as_bytes()) {
                 Span { start: old.start, len: old.len + text.len() as u32 }
             } else {
                 let joined = format!("{}{}", self.doc.str(old), text);
                 self.push_str(&joined)
             };
-            self.edit().nodes[p.0 as usize].kind = Kind::Text(span);
+            self.edit().nodes.at(p.0 as usize).kind = Kind::Text(span);
             return;
         }
         let span = self.push_str(text);

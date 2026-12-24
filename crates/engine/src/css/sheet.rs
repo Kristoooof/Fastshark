@@ -2,7 +2,7 @@
 
 use super::background::{Image, Part};
 use super::motion::{Easing, Keyframe, Keyframes};
-use super::property::{Declaration, Property, parse_declaration};
+use super::property::{ContentPart, Declaration, Property, parse_declaration};
 use super::selector::{Key, Reach, Selector, Traits, parse_list};
 use super::syntax::{Cv, parse_values, scan_until, split_commas, strip_comments, words};
 use super::values::{Calc, UnitContext, length};
@@ -603,6 +603,15 @@ impl Stylesheet {
             return;
         }
         self.moves |= declarations.iter().any(|d| matches!(d.property, Property::Motion(_)));
+        for d in &declarations {
+            if let Property::Content(Some(parts)) = &d.property {
+                for p in parts.iter() {
+                    if let ContentPart::Attr(a) = p {
+                        self.traits.shows(a);
+                    }
+                }
+            }
+        }
         let has_important = declarations.iter().any(|d| d.important);
         self.rules.push(Rule { selectors, declarations, media, layer: layer.unwrap_or(u16::MAX), has_important });
     }

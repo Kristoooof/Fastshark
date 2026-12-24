@@ -1,0 +1,30 @@
+<!doctype html><meta charset=utf-8><title>Sebesség</title>
+<!-- What pages do all day, timed: open it in two browsers and compare the console. -->
+<style>
+.box{padding:4px;border:1px solid #ccc;margin:2px}.row{display:flex;gap:4px}.row>*{flex:1}
+.grid{display:grid;grid-template-columns:repeat(6,1fr);gap:4px}.on .box{padding:6px;color:#333}
+.a1 .b1>.c1{color:red}.a2 .b2>.c2{color:blue}.card:hover{background:#eee}.card .title{font-weight:bold}
+</style>
+<body><div id=d></div><script>
+const $=s=>document.querySelector(s),d=$('#d');
+const words='az egy szoveg hosszabb rovidebb kicsi nagyobb bongeszo motor'.split(' ');
+const text=(i,n)=>{let s='';for(let k=0;k<n;k++)s+=words[(i*7+k*3)%words.length]+' ';return s};
+const cards=n=>{let h='';for(let i=0;i<n;i++)h+=`<div class="box card a${i%3}"><div class="title b${i%3}"><span class="c${i%3}">${text(i,3)}</span></div><div class="row"><p>${text(i,12)}</p><p>${text(i+1,8)}</p></div></div>`;return h};
+const B={
+create(){for(let i=0;i<6000;i++){const e=document.createElement('div');e.className='c'+i%9;e.textContent=i;d.append(e)}const h=d.offsetHeight;d.textContent='';return h},
+html(){d.innerHTML=cards(1500);const h=d.offsetHeight;d.textContent='';return h},
+resize(){d.innerHTML=cards(400);let s=0;for(let i=0;i<20;i++){d.style.width=600+i*10+'px';s+=d.offsetHeight}d.style.width='';d.textContent='';return s},
+local(){d.innerHTML=cards(800);const p=d.querySelectorAll('p');let s=0;for(let i=0;i<200;i++){p[i*7].textContent=text(i,5+i%9);s+=p[i*7].offsetHeight}d.textContent='';return s},
+restyle(){d.innerHTML=cards(800);let s=0;for(let i=0;i<20;i++){d.classList.toggle('on');s+=d.offsetHeight}d.className='';d.textContent='';return s},
+classes(){d.innerHTML=cards(800);const c=d.querySelectorAll('.card');let s=0;for(let i=0;i<300;i++){c[i].classList.toggle('a1');s+=getComputedStyle(c[i]).paddingLeft.length}d.textContent='';return s},
+grid(){d.innerHTML='<div class=grid>'+cards(600)+'</div>';let s=0;for(let i=0;i<5;i++){d.style.width=700+i*30+'px';s+=d.offsetHeight}d.style.width='';d.textContent='';return s},
+query(){d.innerHTML=cards(800);let s=0;for(let i=0;i<300;i++)s+=d.querySelectorAll('.a'+i%3+' .title span').length;for(let i=0;i<20000;i++)s+=d.querySelector('.card')?1:0;d.textContent='';return s},
+rects(){d.innerHTML=cards(800);let s=0;const c=d.querySelectorAll('.card');for(let k=0;k<20;k++)for(const e of c)s+=e.getBoundingClientRect().top;d.textContent='';return s},
+attrs(){const e=document.createElement('div');let s=0;for(let i=0;i<60000;i++){e.setAttribute('data-x',i);s+=e.getAttribute('data-x').length}return s},
+tree(){d.innerHTML=cards(800);let s=0;for(let k=0;k<20;k++){const w=e=>{s++;for(let c=e.firstChild;c;c=c.nextSibling)w(c)};w(d)}d.textContent='';return s},
+events(){d.innerHTML='<div><div><div><div id=x></div></div></div></div>';let s=0;const f=()=>s++;d.addEventListener('zz',f);const x=$('#x');for(let i=0;i<30000;i++)x.dispatchEvent(new Event('zz',{bubbles:true}));d.removeEventListener('zz',f);d.textContent='';return s},
+lines(){d.innerHTML='<p>'+text(1,20000)+'</p>';let s=0;for(let i=0;i<5;i++){d.style.width=500+i*50+'px';s+=d.offsetHeight}d.style.width='';d.textContent='';return s},
+};
+let sum=0,n=0;for(const k in B){let best=1e9;for(let r=0;r<4;r++){const t=performance.now();B[k]();best=Math.min(best,performance.now()-t)}sum+=Math.log(best);n++;console.log('S '+k+' '+best.toFixed(1))}
+console.log('S atlag '+Math.exp(sum/n).toFixed(1));
+</script>

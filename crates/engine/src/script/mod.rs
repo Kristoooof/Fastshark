@@ -2,6 +2,7 @@
 //! copy of the document and the event loop. The window sends what the user
 //! does and gets back finished layouts, so a slow script never blocks it.
 
+mod affect;
 mod canvas;
 mod database;
 mod host;
@@ -333,6 +334,8 @@ pub(crate) struct World {
     dirty: Dirty,
     /// Elements with other content or attributes since the last layout.
     touched: HashSet<NodeId>,
+    /// Nodes with other children than before.
+    rearranged: crate::fast::HashSet<NodeId>,
     kept: Kept,
     traits: Traits,
     view: Option<View>,
@@ -485,6 +488,7 @@ fn run(
         last: None,
         dirty: Dirty::default(),
         touched: HashSet::new(),
+        rearranged: Default::default(),
         kept: Kept::default(),
         traits: Traits::default(),
         view: None,
@@ -804,7 +808,7 @@ impl World {
         let s = match last {
             Some(l) if !self.dirty.all => {
                 for n in l.state.differences(&state) {
-                    self.attribute_changed(n, None);
+                    self.attribute_changed(n, None, "", "");
                 }
                 // Those around the mouse and the focus change with them.
                 for (a, b) in [(l.state.hover, state.hover), (l.state.focus, state.focus)] {
@@ -812,15 +816,24 @@ impl World {
                         let doc = self.dom.doc.clone();
                         let up = |n: Option<NodeId>| n.into_iter().flat_map(|n| doc.upwards(n)).collect::<Vec<_>>();
                         let (a, b) = (up(a), up(b));
-                        a.iter().filter(|n| !b.contains(n)).for_each(|n| self.attribute_changed(*n, None));
-                        b.iter().filter(|n| !a.contains(n)).for_each(|n| self.attribute_changed(*n, None));
+                        a.iter().filter(|n| !b.contains(n)).for_each(|n| self.attribute_changed(*n, None, "", ""));
+                        b.iter().filter(|n| !a.contains(n)).for_each(|n| self.attribute_changed(*n, None, "", ""));
                     }
                 }
-                let (s, changed) =
-                    self.page.styles_again(self.viewport, &state, Some((&l.styles, &self.dirty)), &mut self.animator);
-                self.touched.extend(changed);
-                self.last = Some(Last { styles: l.styles, ..l });
-                s
+                self.settle_places();
+                let mut tree = Arc::unwrap_or_clone(l.styles);
+                let done = self.page.update_styles(&mut tree, self.viewport, &state, &self.dirty, &mut self.animator);
+                self.last = Some(Last { styles: Arc::default(), ..l });
+                match done {
+                    Some(changed) => {
+                        self.touched.extend(changed);
+                        tree
+                    }
+                    None => {
+                        self.kept = Kept::default();
+                        self.page.styles_again(self.viewport, &state, None, &mut self.animator).0
+                    }
+                }
             }
             last => {
                 self.kept = Kept::default();
@@ -830,44 +843,12 @@ impl World {
             }
         };
         self.dirty = Dirty::default();
+        self.rearranged.clear();
         let s = Arc::new(s);
         let version = self.last.as_ref().map_or(0, |l| l.version);
         self.last = Some(Last { styles: s.clone(), state, viewport: self.viewport, version });
         self.styles = Some(s.clone());
         s
-    }
-
-    // ---- What a change affects ----
-
-    /// `None` stands for something that the user did.
-    fn attribute_changed(&mut self, id: NodeId, name: Option<&str>) {
-        self.touched.insert(id);
-        if let Some(n) = name {
-            // Those with our name are what `:fullscreen` and the like look at.
-            let is_data = n.starts_with("data-") && !n.starts_with("data-fastshark-");
-            let is_quiet = is_data || n.starts_with("aria-") || n.starts_with("on");
-            let is_quiet =
-                is_quiet || matches!(n, "style" | "title" | "alt" | "src" | "srcset" | "value" | "placeholder");
-            if is_quiet && !self.traits.attributes.contains(n) {
-                if n == "style" {
-                    self.dirty.nodes.insert(id);
-                }
-                return;
-            }
-        }
-        self.dirty.all |= self.traits.has;
-        let around = self.doc().up(id).filter(|_| self.traits.siblings);
-        self.dirty.trees.insert(around.unwrap_or(id));
-        if self.doc().has_shadows() {
-            if name == Some("slot")
-                && let Some(host) = self.doc().parent(id)
-            {
-                self.slots_changed(host);
-            }
-            if name == Some("name") && self.doc().tag(id) == Some("slot") {
-                self.slot_moved(id);
-            }
-        }
     }
 
     /// Other nodes may lie in the slots of this host.
@@ -895,21 +876,6 @@ impl World {
         match self.doc().host(self.doc().top(near)) {
             Some(host) => drop(self.dirty.trees.insert(host)),
             None => self.dirty.all = true,
-        }
-    }
-
-    /// Something was put into this node or taken out.
-    fn children_changed(&mut self, id: NodeId, new: &[NodeId]) {
-        if self.doc().has_shadows() {
-            self.slots_changed(id);
-        }
-        // The top of a shadow tree is not shown itself.
-        let id = self.doc().host(id).unwrap_or(id);
-        self.touched.insert(id);
-        self.dirty.all |= self.traits.has;
-        self.dirty.trees.extend(new);
-        if self.traits.siblings {
-            self.dirty.trees.insert(id);
         }
     }
 
@@ -964,7 +930,13 @@ impl World {
         let styles = match &self.styles {
             // Nobody else knows how far animations are.
             Some(s) if !self.animator.is_empty() => s.clone(),
-            _ => Arc::new(self.page.styles(self.viewport, &self.session.state)),
+            now => {
+                let whole = self.page.styles(self.viewport, &self.session.state);
+                if let Some(now) = now {
+                    now.compare(&whole, self.doc());
+                }
+                Arc::new(whole)
+            }
         };
         let whole = self.page.arrange(&self.engine, self.viewport, &self.session.state, &styles);
         let (a, b) = (v.layout.boxes(0.0, &self.scrolls), whole.layout.boxes(0.0, &self.scrolls));
