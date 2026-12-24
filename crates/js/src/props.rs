@@ -690,15 +690,29 @@ impl Vm {
 
     pub fn new_arguments(&mut self, args: Vec<Value>, function: Obj, strict: bool) -> Value {
         let n = args.len();
+        let values = self.proto(Proto::Array);
+        let steps = self.heap.find(values, k::ITERATOR);
+        let (generation, shape) = self.argument_shapes[usize::from(strict)];
+        if let (true, Some(s)) = (generation == self.heap.generation && shape != NO_SHAPE, &steps) {
+            let o = self.heap.alloc_shaped(shape, Kind::Arguments(args));
+            let slots = &mut self.heap.get_mut(o).slots;
+            slots.reserve_exact(3);
+            slots.push(Value::from(n));
+            slots.push(if strict { Value::Accessor(self.refuses, self.refuses) } else { Value::Obj(function) });
+            slots.push(s.value.clone());
+            return Value::Obj(o);
+        }
         let proto = self.proto(Proto::Object);
         let o = self.heap.alloc(Some(proto), Kind::Arguments(args));
         self.heap.put(o, k::LENGTH, Value::from(n), Flags::HIDDEN);
-        if !strict {
+        if strict {
+            self.heap.put(o, k::CALLEE, Value::Accessor(self.refuses, self.refuses), Flags::NONE);
+        } else {
             self.heap.put(o, k::CALLEE, Value::Obj(function), Flags::HIDDEN);
         }
-        let values = self.proto(Proto::Array);
-        if let Some(s) = self.heap.find(values, k::ITERATOR) {
+        if let Some(s) = steps {
             self.heap.put(o, k::ITERATOR, s.value, Flags::HIDDEN);
+            self.argument_shapes[usize::from(strict)] = (self.heap.generation, self.heap.get(o).shape);
         }
         Value::Obj(o)
     }
@@ -1023,7 +1037,17 @@ impl Vm {
     }
 
     /// A property of an object literal.
-    pub(crate) fn define_cached(&mut self, linked: &Linked, i: u32, o: Obj, v: Value) {
+    /// Adds a field to an object, which may be of any kind if a constructor has
+    /// returned it.
+    pub(crate) fn define_field(&mut self, o: Obj, key: Key, v: Value) -> Res<()> {
+        if self.define(o, key, &Descriptor::data(v, Flags::ALL))? {
+            Ok(())
+        } else {
+            Err(self.type_error("Cannot define property, object is not extensible"))
+        }
+    }
+
+    pub(crate) fn define_cached(&mut self, linked: &Linked, i: u32, o: Obj, v: Value) -> Res<()> {
         let site = linked.sites[i as usize].get();
         let object = self.heap.get(o);
         let (shape, count) = (object.shape, object.slots.len());
@@ -1032,9 +1056,13 @@ impl Vm {
             && site.slot as usize == count
             && self.heap.add_cached(o, site.holder, v.clone())
         {
-            return;
+            return Ok(());
         }
         let key = linked.keys[i as usize];
+        let object = self.heap.get(o);
+        if !matches!(object.kind, Kind::Ordinary) || !object.extensible || self.heap.find(o, key).is_some() {
+            return self.scoped(&[v.clone()], |vm| vm.define_field(o, key, v));
+        }
         self.heap.put(o, key, v, Flags::ALL);
         let object = self.heap.get(o);
         if shape != NO_SHAPE && object.shape != NO_SHAPE && object.slots.len() == count + 1 {
@@ -1047,6 +1075,7 @@ impl Vm {
                 slot: count as u32,
             });
         }
+        Ok(())
     }
 
     pub(crate) fn get_global(&mut self, linked: &Linked, i: u32, must_exist: bool) -> Res {

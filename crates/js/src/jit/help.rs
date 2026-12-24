@@ -59,6 +59,8 @@ pub enum Helper {
     AppendAll,
     /// The rest of a call that machine code began itself.
     Finish,
+    /// The result of the constructor of a derived class.
+    ReturnThis,
 }
 
 impl Helper {
@@ -84,6 +86,7 @@ impl Helper {
             | Helper::Call
             | Helper::New
             | Helper::Finish
+            | Helper::ReturnThis
             | Helper::Prologue
             | Helper::Add
             | Helper::AddTo
@@ -132,6 +135,7 @@ impl Helper {
             Helper::NewSpread => new_spread as *const () as usize,
             Helper::New => new as *const () as usize,
             Helper::Finish => finish as *const () as usize,
+            Helper::ReturnThis => return_this as *const () as usize,
         }
     }
 }
@@ -375,6 +379,10 @@ extern "C" fn new(vm: *mut Vm, pc: usize, argc: usize) -> i64 {
     guarded(vm, |vm| vm.machine_call(pc, argc, true))
 }
 
+extern "C" fn return_this(vm: *mut Vm, _: usize, _: usize) -> i64 {
+    guarded(vm, |vm| vm.return_this().map(|()| true))
+}
+
 extern "C" fn finish(vm: *mut Vm, _: usize, code: i64) -> i64 {
     guarded(vm, |vm| vm.finish_call(code))
 }
@@ -394,6 +402,7 @@ pub fn effect(op: Op) -> Option<(usize, usize)> {
         | Closure(_)
         | ImportMeta => (0, 1),
         SetGlobal(_) | InitGlobal(_) => (1, 0),
+        ToList => (1, 1),
         GetIndexMethod | NameFunction(_) => (2, 2),
         Delete | In | Instanceof | GetPrivate | HasPrivate | Append | AppendAll | DefineProp(_) | SetProto
         | CopyProps | InitFields | Eq | Ne => (2, 1),

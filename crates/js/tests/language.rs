@@ -285,6 +285,94 @@ fn classes() {
     ]);
 }
 
+/// Constructors have several short cuts. The answers are those of another
+/// engine.
+#[test]
+fn all_kinds_of_constructors() {
+    check(&[
+        (
+            "class A { x = 1; constructor(a) { this.a = a; this.nt = new.target.name } } class B extends A { y = this.x + 1 } class C extends B { constructor(...l) { super(...l, 9); this.z = l.length } } for (var i = 0; i < 60; i++) var c = new C(i, 2); [Object.keys(c).join(), c.a, c.nt, c.x, c.y, c.z, c instanceof A].join('|')",
+            "x,a,nt,y,z|59|C|1|2|2|true",
+        ),
+        (
+            "class A { constructor(a) { if (a) return { own: a } } } class B extends A { f = 5; constructor(a) { super(a); this.g = 1 } } for (var i = 0; i < 60; i++) var c = new B(i % 2 ? 7 : 0), d = new B(0); JSON.stringify([c, d])",
+            "[{\"own\":7,\"f\":5,\"g\":1},{\"f\":5,\"g\":1}]",
+        ),
+        (
+            "class A {} class B extends A { constructor(m) { if (m == 1) return; super(); if (m == 2) return 1; if (m == 3) super(); if (m == 4) return { q: 1 } } } var r = []; for (var i = 0; i < 60; i++) for (var m = 0; m < 5; m++) { let v; try { v = JSON.stringify(new B(m)) } catch (e) { v = e.name } r[m] = v } r.join()",
+            "{},ReferenceError,TypeError,ReferenceError,{\"q\":1}",
+        ),
+        (
+            "class A { constructor(f) { this.v = f } } class B extends A { constructor() { var go = () => super(4); go(); this.w = (() => this.v)() } } for (var i = 0; i < 60; i++) var b = new B; b.v + ',' + b.w",
+            "4,4",
+        ),
+        (
+            "class A extends Array { n = 3 } for (var i = 0; i < 60; i++) { var a = new A(1, 2, 3); a.push(4) } [a.length, a.n, a instanceof A, Array.isArray(a), a.map(x => x * 2) instanceof A].join()",
+            "4,3,true,true,true",
+        ),
+        (
+            "class A extends Error { constructor(m) { super(m); this.name = 'Mine' } } class B extends A {} for (var i = 0; i < 60; i++) var e = new B('no'); String(e) + (e instanceof Error)",
+            "Mine: notrue",
+        ),
+        (
+            "class Base { constructor(o) { return o } } class S extends Base { #p = 4; static has(o) { return #p in o } static get(o) { return o.#p } } for (var i = 0; i < 60; i++) { var o = Object.freeze({}); var r = [S.has(o)]; try { new S(o); r.push(S.has(o), S.get(o)) } catch (e) { r.push(e.name) } } r.join()",
+            "false,true,4",
+        ),
+        (
+            "class Base { constructor(o) { return o } } class F extends Base { a = 1 } var r = []; for (var i = 0; i < 60; i++) { r = []; for (const o of [{}, { a: 5 }, [], Object.freeze({}), Object.defineProperty({}, 'a', { value: 2 }), new Proxy({}, { defineProperty(t, k, d) { r.push('trap' + k + d.enumerable); return Reflect.defineProperty(t, k, d) } })]) try { r.push(new F(o).a) } catch (e) { r.push(e.name) } } r.join()",
+            "1,1,1,TypeError,TypeError,trapatrue,1",
+        ),
+        (
+            "class A { a = 1; 'b c' = 2; 3 = 4; ['d' + 1] = 5; static s = 6; static #t = 7; static u() { return this.#t } e; f = () => this.a } for (var i = 0; i < 60; i++) var x = new A; JSON.stringify(x) + ('e' in x) + x.f() + A.s + A.u() + x.f.name",
+            "{\"3\":4,\"a\":1,\"b c\":2,\"d1\":5}true167f",
+        ),
+        (
+            "class A { set a(v) { throw 1 } } class B extends A { a = 3 } for (var i = 0; i < 60; i++) var b = new B; b.a",
+            "3",
+        ),
+        (
+            "function f() { return arguments.length + [].slice.call(arguments).join('') } function g(a) { 'use strict'; arguments[0] = 9; return a + typeof Object.getOwnPropertyDescriptor(arguments, 'callee').get + Object.keys(arguments) } function h(a) { var s = 0; for (var x of arguments) s += x; return s + (() => arguments.length)() + arguments.callee.name } for (var i = 0; i < 60; i++) var r = [f(1, 2), f(), g(1, 2), h(1, 2, 3)]; r.join('|')",
+            "212|0|1function0,1|9h",
+        ),
+        (
+            "function f(...l) { return l.length + ':' + l } var it = { *[Symbol.iterator]() { yield 1; yield 2 } }; for (var i = 0; i < 60; i++) { var l = [1, , 3]; var r = [f(...l), f(...it), f(...'ab'), f(...new Set([4, 4, 5])), Math.max(...l.filter(x => x)), new Date(...[2020, 1, 1]).getMonth()]; } r.join('|')",
+            "3:1,,3|2:1,2|2:a,b|2:4,5|3|1",
+        ),
+        (
+            "var l = [1, 2]; l[Symbol.iterator] = function* () { yield 7 }; function f(...l) { return l.join() } for (var i = 0; i < 60; i++) var r = f(...l) + f(...[1, 2]); r",
+            "71,2",
+        ),
+        (
+            "function f(...l) { l.push(1); return l.length } var a = [1, 2]; for (var i = 0; i < 60; i++) f(...a); a.length",
+            "2",
+        ),
+        (
+            "class A { constructor() { this.t = new.target === B } } class B extends A {} for (var i = 0; i < 60; i++) var r = [new B().t, new A().t, Reflect.construct(A, [], B) instanceof B, Reflect.construct(B, [], A).t]; r.join()",
+            "true,false,true,false",
+        ),
+        (
+            "class A {} class B extends A {} var r = []; for (var i = 0; i < 60; i++) { new B } Object.setPrototypeOf(B, class { constructor() { this.other = 1 } }); r.push(new B().other); Object.setPrototypeOf(B, Math.max); try { new B } catch (e) { r.push(e.name) } B.prototype.z = 3; r.join()",
+            "1,TypeError",
+        ),
+        (
+            "const S = Symbol('s'), T = Symbol('t'); class P { get [T]() { return this.k } } class A extends P { constructor(k) { super(); this.k = k; this[S] = { k } } } var o = Object.create(new A(4)); for (var i = 0; i < 60; i++) { var a = new A(i); var r = [a[S].k == i, a[T] == i, o[S].k, o[T], {}[S], 'x'[S], [1][T], ['k'].map(n => o[n])[0], a['none'], [5]['0'], [5]['length']] } r.join('|')",
+            "true|true|4|4||||4||5|1",
+        ),
+        (
+            "const S = Symbol(); var a = {}, b = { [S]: 1 }, r = 0; for (var i = 0; i < 60 * 9; i++) { if (i == 60 * 5) a[S] = 2; if (i == 60 * 7) delete b[S]; r += (a[S] || 0) + (b[S] || 0) } r / 60",
+            "15",
+        ),
+        (
+            "var n = 0; class A { constructor(d) { if (d > 0) this.n = new B(d - 1); n++ } } class B extends A {} for (var i = 0; i < 60; i++) new B(20); n / 60",
+            "21",
+        ),
+        (
+            "class A { constructor() { new B } } class B extends A {} var r; for (var i = 0; i < 3; i++) try { new B } catch (e) { r = e.name } r",
+            "RangeError",
+        ),
+    ]);
+}
+
 #[test]
 fn generators_and_iterators() {
     check(&[

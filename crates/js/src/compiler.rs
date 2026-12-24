@@ -82,6 +82,8 @@ struct Compiler {
     is_module: bool,
     /// Number of `with` statements around.
     withs: u32,
+    /// Whether the classes around have fields, as far as that is known.
+    has_fields: Vec<bool>,
     /// Captured variables of the function that comes next, if it was skipped.
     preset: Vec<CaptureInfo>,
     preset_names: Vec<Name>,
@@ -366,6 +368,7 @@ impl Compiler {
             result: None,
             is_module,
             withs: 0,
+            has_fields: Vec::new(),
             preset: Vec::new(),
             preset_names: Vec::new(),
         }
@@ -2149,6 +2152,11 @@ impl Compiler {
             args.iter().try_for_each(|a| self.expr(a))?;
             return Ok(false);
         }
+        if let [Expr::Spread(e)] = args {
+            self.expr(e)?;
+            self.emit(Op::ToList);
+            return Ok(true);
+        }
         self.emit(Op::NewArray(0));
         for a in args {
             match a {
@@ -2177,8 +2185,10 @@ impl Compiler {
             Place::Up(i, ..) => self.emit(Op::BindThisUp(i)),
             Place::Global => return self.fail(pos, "super outside of a class"),
         }
-        self.special(Special::Function);
-        self.emit(Op::InitFields);
+        if self.has_fields.last() != Some(&false) {
+            self.special(Special::Function);
+            self.emit(Op::InitFields);
+        }
         Ok(())
     }
 
@@ -2502,8 +2512,16 @@ impl Compiler {
             }
         };
         let class_name = c.name.as_ref().or(name);
-        let mut code = self.function_code(constructor, class_name, None)?;
+        let has_fields = c.members.iter().any(|m| {
+            !m.is_static
+                && (matches!(m.kind, MemberKind::Field(_) | MemberKind::Block(_)) || matches!(m.key, Key::Private(_)))
+        });
+        self.has_fields.push(has_fields);
+        let code = self.function_code(constructor, class_name, None);
+        self.has_fields.pop();
+        let mut code = code?;
         code.range = c.source;
+        code.forwards = parent && c.constructor.is_none();
         let children = &mut self.f().code.children;
         children.push(Arc::new(code));
         let i = children.len() as u32 - 1;
@@ -2605,9 +2623,18 @@ impl Compiler {
             match kind {
                 MemberKind::Field(value) => {
                     self.emit(Op::Special(Special::This));
+                    if let Key::Named(n) = key {
+                        match value {
+                            Some(v) => self.named(v, n)?,
+                            None => self.emit(Op::Undefined),
+                        }
+                        let n = self.name(n);
+                        self.emit(Op::DefineProp(n));
+                        self.emit(Op::Pop);
+                        continue;
+                    }
                     self.key(key)?;
                     match (value, key) {
-                        (Some(v), Key::Named(n)) => self.named(v, n)?,
                         (Some(v), _) => {
                             self.expr(v)?;
                             if is_anonymous(v) {

@@ -2546,14 +2546,13 @@ impl<'a, 'b> Builder<'a, 'b> {
                 })?;
             }
 
-            // These still look for `this` in a variable at the end.
-            Op::Return | Op::ReturnUndefined if self.linked.code.kind == FunctionKind::DerivedConstructor => {
-                self.leave(pc, GO_ON);
-                return Ok(false);
-            }
             Op::Return | Op::ReturnUndefined => {
                 if op == Op::ReturnUndefined {
                     self.push(V::Undefined);
+                }
+                if self.linked.code.kind == FunctionKind::DerivedConstructor {
+                    self.heavy(Helper::ReturnThis, 0);
+                    self.after_step(1, 1);
                 }
                 self.finish();
                 return Ok(false);
@@ -2569,13 +2568,15 @@ impl<'a, 'b> Builder<'a, 'b> {
             | Op::Await
             | Op::DelegateCall
             | Op::DelegateResult(_)
-            | Op::IterResult(_)
-            | Op::BindThisLocal(_)
-            | Op::BindThisCell(_)
-            | Op::BindThisUp(_) => {
+            | Op::IterResult(_) => {
                 self.leave(pc, GO_ON);
                 return Ok(false);
             }
+            Op::BindThisLocal(i) => {
+                self.step(1, 0);
+                self.forget(i);
+            }
+            Op::BindThisCell(_) | Op::BindThisUp(_) => self.step(1, 0),
             Op::GetGlobal(i) | Op::GetGlobalOrUndefined(i) => self.get_global(i),
             Op::NewObject(n) => {
                 let vm = self.b.use_var(self.vm_ptr);

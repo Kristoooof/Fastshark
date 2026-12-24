@@ -172,6 +172,9 @@ pub struct Vm {
     /// Shapes of new objects, with the prototype each is for.
     roots: [(Obj, u32); Proto::Count as usize],
     makers: [Maker; MAKERS],
+    /// Shapes of `arguments` in sloppy and in strict functions, and the
+    /// generation they belong to.
+    pub(crate) argument_shapes: [(u32, u32); 2],
     pub(crate) places: Box<[crate::props::Place]>,
     /// Machine code that is out of date, but may still be running further up.
     pub(crate) retired: Vec<Rc<crate::jit::Machine>>,
@@ -223,6 +226,8 @@ pub struct Vm {
     /// The built-in `next` of arrays, which loops need not really call.
     pub array_next: Option<Obj>,
     pub array_values: Option<Obj>,
+    /// Always throws. Strict functions have it in place of `arguments.callee`.
+    pub refuses: Option<Obj>,
     pub(crate) plain: crate::iterate::Plain,
     pub regexes: crate::regex::Cache,
     /// The text that was searched last, and its characters.
@@ -260,6 +265,7 @@ impl Vm {
             base: 0,
             roots: [(Obj(u32::MAX), 0); Proto::Count as usize],
             makers: [Maker::default(); MAKERS],
+            argument_shapes: [(0, NO_SHAPE); 2],
             places: vec![crate::props::Place::EMPTY; crate::props::PLACES].into(),
             retired: Vec::new(),
             known: HashMap::default(),
@@ -292,6 +298,7 @@ impl Vm {
             random: seed | 1,
             array_next: None,
             array_values: None,
+            refuses: None,
             plain: Default::default(),
             regexes: Default::default(),
             searched: None,
@@ -401,19 +408,19 @@ impl Vm {
             && let Kind::Function(c) = self.heap.kind(f)
             && let Some(l) = c.code.linked.get()
             && l.heat.is_ready()
-            && if is_new { l.makes && c.fields.is_none() } else { l.simple }
+            && if is_new { l.makes } else { l.simple }
         {
             let linked = CodeRef::of(l);
             let caller = self.frames.last().map(|f| f.code);
             if let Some(l) = caller.filter(|_| !noted) {
                 l.heat.note_call(pc, f, &self.heap);
             }
-            if is_new {
+            let v = if is_new {
                 self.stack.insert(at + 1, Value::Empty);
-                let this = self.make_this(f)?;
-                self.stack[at + 1] = Value::Obj(this);
-            }
-            let v = self.quick_call(f, linked, at, argc, is_new)?;
+                self.quick_new(f, linked, at, argc, f)?
+            } else {
+                self.quick_call(f, linked, at, argc, None)?
+            };
             if let Some(l) = caller {
                 l.heat.note(pc, seen::of(&v));
             }
@@ -565,7 +572,7 @@ impl Vm {
     /// Makes the frame for a function without special wishes. The function,
     /// `this` and the arguments are on the stack from `at` on.
     #[inline]
-    fn enter_simple(&mut self, f: Obj, linked: CodeRef, at: usize, argc: usize, is_new: bool) -> Res<()> {
+    fn enter_simple(&mut self, f: Obj, linked: CodeRef, at: usize, argc: usize, new_target: Option<Obj>) -> Res<()> {
         self.tick()?;
         let code = &linked.code;
         if self.frames.len() >= self.limits.frames || self.stack.len() > self.limits.stack {
@@ -605,27 +612,73 @@ impl Vm {
         if let Some(caller) = self.frames.last_mut() {
             caller.pc = self.pc;
         }
-        self.frames.push(Frame {
-            code: linked,
-            function: f,
-            pc: 0,
-            base,
-            new_target: is_new.then_some(f),
-            args: None,
-            generator: None,
-        });
+        self.frames.push(Frame { code: linked, function: f, pc: 0, base, new_target, args: None, generator: None });
         (self.pc, self.base) = (0, base);
         Ok(())
     }
 
     /// Calls a function that has machine code and no special wishes.
     #[inline]
-    fn quick_call(&mut self, f: Obj, linked: CodeRef, at: usize, argc: usize, is_new: bool) -> Res {
+    /// `new` for a constructor with machine code. It is on the stack at `at`,
+    /// then comes room for `this`, then the arguments.
+    fn quick_new(&mut self, f: Obj, linked: CodeRef, at: usize, argc: usize, target: Obj) -> Res {
+        if linked.code.forwards {
+            // Nobody has written this one: it only calls the parent.
+            let parent = self.heap.proto(f).map_or(Value::Null, Value::Obj);
+            if !self.is_constructor(&parent) {
+                return Err(self.type_error("Super constructor is not a constructor"));
+            }
+            self.stack[at] = parent;
+            let this = self.call_super(at, argc, target)?;
+            if let Kind::Function(c) = self.heap.kind(f)
+                && let Some(init) = c.fields
+            {
+                self.scoped(std::slice::from_ref(&this), |vm| vm.call(&Value::Obj(init), this.clone(), &[]))?;
+            }
+            return Ok(this);
+        }
+        if linked.code.kind != FunctionKind::DerivedConstructor {
+            let this = self.make_this(target)?;
+            self.stack[at + 1] = Value::Obj(this);
+            if let Kind::Function(c) = self.heap.kind(f)
+                && let Some(init) = c.fields
+            {
+                self.call(&Value::Obj(init), Value::Obj(this), &[])?;
+            }
+        }
+        self.quick_call(f, linked, at, argc, Some(target))
+    }
+
+    /// Calls the constructor of the parent for `super(…)`: it is on the stack
+    /// at `at`, as for `quick_new`.
+    fn call_super(&mut self, at: usize, argc: usize, target: Obj) -> Res {
+        if self.nested > self.limits.native || !self.has_depth() {
+            return Err(self.too_deep());
+        }
+        self.nested += 1;
+        let ready = match &self.stack[at] {
+            Value::Obj(f) => match self.heap.kind(*f) {
+                Kind::Function(c) => {
+                    c.code.linked.get().filter(|l| l.makes && l.heat.is_ready()).map(|l| (*f, CodeRef::of(l)))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let r = match ready {
+            Some((f, linked)) => self.quick_new(f, linked, at, argc, target),
+            None => self.call_on_stack(argc, Some(target)),
+        };
+        self.nested -= 1;
+        r
+    }
+
+    fn quick_call(&mut self, f: Obj, linked: CodeRef, at: usize, argc: usize, new_target: Option<Obj>) -> Res {
         let (pc, old, stop) = (self.pc, self.base, self.frames.len());
-        self.enter_simple(f, linked, at, argc, is_new)?;
+        self.enter_simple(f, linked, at, argc, new_target)?;
         match self.run_known(&linked) {
             Left::Done(mut v) => {
-                if is_new && !matches!(v, Value::Obj(_)) {
+                if new_target.is_some() && !matches!(v, Value::Obj(_)) {
                     v = self.stack[at + 1].clone();
                 }
                 self.stack.truncate(at);
@@ -831,7 +884,10 @@ impl Vm {
             simple: !(code.is_async || code.is_generator || code.wants_arguments)
                 && matches!(code.kind, FunctionKind::Normal | FunctionKind::Arrow | FunctionKind::Method),
             makes: !(code.is_async || code.is_generator || code.wants_arguments)
-                && matches!(code.kind, FunctionKind::Normal | FunctionKind::Constructor),
+                && matches!(
+                    code.kind,
+                    FunctionKind::Normal | FunctionKind::Constructor | FunctionKind::DerivedConstructor
+                ),
         })
     }
 
@@ -972,6 +1028,7 @@ impl Vm {
         self.protos.iter().for_each(|o| m.object(*o));
         m.object(self.global);
         self.known.keys().for_each(|o| m.object(*o));
+        [self.array_next, self.array_values, self.refuses].iter().flatten().for_each(|o| m.object(*o));
         self.retired.iter().for_each(|r| r.trace(&mut m));
         m.shapes(&self.roots.iter().filter(|r| r.0 != Obj(u32::MAX)).map(|r| r.1).collect::<Vec<u32>>());
         self.lexicals.values().for_each(|(c, _)| m.cell(*c));
@@ -1031,7 +1088,7 @@ impl Vm {
             self.stack.extend_from_slice(args);
             self.nested += 1;
             let depth = std::mem::take(&mut self.native_depth);
-            let r = self.quick_call(*o, linked, len, args.len(), false);
+            let r = self.quick_call(*o, linked, len, args.len(), None);
             self.native_depth = depth;
             self.nested -= 1;
             self.stack.truncate(len);
@@ -2256,8 +2313,27 @@ impl Vm {
                 Op::DefineProp(i) => {
                     let v = self.pop();
                     if let Value::Obj(o) = *self.top() {
-                        self.define_cached(&linked, i, o, v);
+                        self.define_cached(&linked, i, o, v)?;
                     }
+                }
+                Op::ToList => {
+                    if let Value::Obj(l) = *self.top()
+                        && self.is_plain_list(l)
+                    {
+                        continue;
+                    }
+                    let v = self.top().clone();
+                    let list = self.scoped(&[], |vm| {
+                        let mut items = Vec::new();
+                        vm.iterate(&v, |vm, v| {
+                            vm.temps.push(v.clone());
+                            items.push(v);
+                            Ok(true)
+                        })?;
+                        Res::Ok(vm.new_array(items))
+                    })?;
+                    self.pop();
+                    self.push(Value::Obj(list));
                 }
                 Op::DefineIndex => {
                     let (v, key) = (self.pop(), self.pop());
@@ -2265,11 +2341,7 @@ impl Vm {
                     self.scoped(&[v.clone(), key.clone()], |vm| {
                         let key = vm.to_key(&key)?;
                         let Value::Obj(o) = o else { return Ok(()) };
-                        if vm.define(o, key, &Descriptor::data(v, Flags::ALL))? {
-                            Ok(())
-                        } else {
-                            Err(vm.type_error("Cannot define property, object is not extensible"))
-                        }
+                        vm.define_field(o, key, v)
                     })?;
                 }
                 Op::DefineMethod(kind, listed) => {
@@ -2526,7 +2598,7 @@ impl Vm {
                             && l.simple
                         {
                             let l = CodeRef::of(l);
-                            self.enter_simple(f, l, at, argc as usize, false)?;
+                            self.enter_simple(f, l, at, argc as usize, None)?;
                             reload!();
                             machine!();
                             continue;
@@ -2592,23 +2664,28 @@ impl Vm {
                     }
                 }
                 Op::SuperCall(_) | Op::SuperCallSpread => {
-                    let args = match op {
-                        Op::SuperCall(n) => self.stack.split_off(self.stack.len() - n as usize),
+                    let argc = match op {
+                        Op::SuperCall(n) => n as usize,
                         _ => {
                             let a = self.pop();
-                            self.array_items(&a)
+                            let items = self.array_items(&a);
+                            let n = items.len();
+                            self.stack.extend(items);
+                            n
                         }
                     };
-                    let (target, f) = (self.pop(), self.pop());
-                    let mut keep = args.clone();
-                    keep.extend([target.clone(), f.clone()]);
-                    let this = self.scoped(&keep, |vm| {
-                        let parent = f.as_obj().and_then(|f| vm.heap.proto(f)).map_or(Value::Null, Value::Obj);
-                        if !vm.is_constructor(&parent) {
-                            return Err(vm.type_error("Super constructor is not a constructor"));
-                        }
-                        vm.construct(&parent, &args, target.as_obj())
-                    })?;
+                    // The function and `new.target` give way to the parent
+                    // and the new object.
+                    let at = self.stack.len() - argc - 2;
+                    let parent = self.stack[at].as_obj().and_then(|f| self.heap.proto(f));
+                    let parent = parent.map_or(Value::Null, Value::Obj);
+                    let target = std::mem::replace(&mut self.stack[at + 1], Value::Empty).as_obj();
+                    let Some(target) = target.filter(|_| self.is_constructor(&parent)) else {
+                        return Err(self.type_error("Super constructor is not a constructor"));
+                    };
+                    self.stack[at] = parent;
+                    let this = self.call_super(at, argc, target)?;
+                    self.stack.truncate(at);
                     self.push(this);
                 }
                 Op::InitFields => {
@@ -2876,7 +2953,10 @@ impl Vm {
                 _ => Value::Undefined,
             },
             Special::Arguments => {
-                let (args, function, strict) = (f.args.clone().unwrap_or_default(), f.function, f.code.code.strict);
+                // Only the start of a function asks for them.
+                let args = self.frames.last_mut().and_then(|f| f.args.take()).unwrap_or_default();
+                let Some(f) = self.frames.last() else { return Value::Undefined };
+                let (function, strict) = (f.function, f.code.code.strict);
                 self.new_arguments(args.into(), function, strict)
             }
         }
@@ -2909,6 +2989,20 @@ impl Vm {
             let c = self.heap.new_cell(v);
             self.stack[at] = Value::Cell(c);
         }
+    }
+
+    /// What a constructor of a derived class returns, from what is on top.
+    pub(crate) fn return_this(&mut self) -> Res<()> {
+        let v = self.pop();
+        let v = match v {
+            Value::Obj(_) => v,
+            v => {
+                let Some(linked) = self.frames.last().map(|f| f.code) else { return Ok(()) };
+                self.constructed(&linked.code, &v)?
+            }
+        };
+        self.push(v);
+        Ok(())
     }
 
     /// The result of `new` when the constructor did not return an object.

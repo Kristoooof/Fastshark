@@ -121,6 +121,9 @@ pub enum Op {
     AppendHole,
     /// `a iterable → a`
     AppendAll,
+    /// A list with everything that iterating over the top gives. Usually that
+    /// is the list that is there.
+    ToList,
     /// `o v → o`
     DefineProp(u32),
     /// `o k v → o`
@@ -490,6 +493,9 @@ pub struct Body {
     pub local_names: Vec<Name>,
     /// Wants to see its arguments as an object.
     pub wants_arguments: bool,
+    /// The constructor of a derived class that has none: it hands everything
+    /// on to the parent.
+    pub forwards: bool,
     /// Parameters and `var` variables used by inner functions.
     pub boxed: Vec<u32>,
     pub specials: Vec<(Special, u32)>,
