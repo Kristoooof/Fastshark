@@ -228,6 +228,13 @@ impl ImageCache {
         *self.wake.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(wake));
     }
 
+    /// Drops all bitmaps; they are decoded again when needed.
+    pub fn forget(&self) {
+        let mut s = self.lock();
+        s.entries = Default::default();
+        s.bytes = 0;
+    }
+
     pub fn stats(&self) -> (usize, usize) {
         let s = self.lock();
         (s.entries.len(), s.bytes)

@@ -1,0 +1,160 @@
+use super::{Reader, SITE_PROCESS, Writer};
+use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
+use rustix::{mm, net};
+use std::fs::File;
+use std::io::{IoSlice, IoSliceMut, Result};
+use std::mem::MaybeUninit;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+/// Memory shared with another process.
+pub struct Memory {
+    file: OwnedFd,
+    at: *mut u32,
+    bytes: usize,
+}
+
+// SAFETY: the mapping belongs to this value alone and is not tied to a thread.
+unsafe impl Send for Memory {}
+// SAFETY: shared access only reads, volatile.
+unsafe impl Sync for Memory {}
+
+#[cfg(target_os = "linux")]
+fn nameless(bytes: usize) -> Option<OwnedFd> {
+    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create};
+    let f = memfd_create("fastshark", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING).ok()?;
+    ftruncate(&f, bytes as u64).ok()?;
+    // Made shorter by the other side, reading it would end this process.
+    fcntl_add_seals(&f, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL).ok()?;
+    Some(f)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn nameless(bytes: usize) -> Option<OwnedFd> {
+    use rustix::shm::{Mode, OFlags, open, unlink};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let name = format!("/fastshark-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
+    let f = open(&*name, OFlags::CREATE | OFlags::EXCL | OFlags::RDWR, Mode::RUSR | Mode::WUSR).ok()?;
+    let _ = unlink(&*name);
+    rustix::fs::ftruncate(&f, bytes as u64).ok()?;
+    Some(f)
+}
+
+impl Memory {
+    pub fn new(bytes: usize) -> Option<Memory> {
+        Memory::map(nameless(bytes)?, bytes)
+    }
+
+    /// Opens what the browser shared. It travels next to the message, so the
+    /// number says nothing here.
+    pub fn open(_: u64, bytes: usize) -> Option<Memory> {
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut extra = net::RecvAncillaryBuffer::new(&mut space);
+        let mut byte = [0];
+        // SAFETY: this descriptor stays open as long as the process runs.
+        let out = unsafe { BorrowedFd::borrow_raw(1) };
+        net::recvmsg(out, &mut [IoSliceMut::new(&mut byte)], &mut extra, net::RecvFlags::CMSG_CLOEXEC).ok()?;
+        let f = extra.drain().find_map(|m| match m {
+            net::RecvAncillaryMessage::ScmRights(mut f) => f.next(),
+            _ => None,
+        })?;
+        Memory::map(f, bytes)
+    }
+
+    fn map(file: OwnedFd, bytes: usize) -> Option<Memory> {
+        let access = mm::ProtFlags::READ | mm::ProtFlags::WRITE;
+        // SAFETY: a new mapping at a place that the system chooses.
+        let at = unsafe { mm::mmap(std::ptr::null_mut(), bytes, access, mm::MapFlags::SHARED, &file, 0) };
+        Some(Memory { file, at: at.ok()?.cast(), bytes })
+    }
+
+    /// Copies pixels from position `at`.
+    pub fn read(&self, at: usize, to: &mut [u32]) {
+        assert!((at + to.len()) * 4 <= self.bytes);
+        // SAFETY: inside of the mapping. The other side may write at the same
+        // time; then a picture is torn, but any bits are a valid number.
+        unsafe { std::ptr::copy_nonoverlapping(self.at.add(at).cast_const(), to.as_mut_ptr(), to.len()) }
+    }
+
+    pub fn pixels(&mut self) -> &mut [u32] {
+        // SAFETY: the mapping has this size and is aligned to a page. The
+        // browser only reads.
+        unsafe { std::slice::from_raw_parts_mut(self.at, self.bytes / 4) }
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        // SAFETY: nothing refers to the mapping any more.
+        let _ = unsafe { mm::munmap(self.at.cast(), self.bytes) };
+    }
+}
+
+/// A running process of a site. Dropping it ends it.
+pub struct Child {
+    process: std::process::Child,
+    /// Descriptors go to the process this way.
+    side: UnixStream,
+}
+
+pub fn spawn(program: &Path) -> Result<(Child, Reader, Writer)> {
+    let (ours, theirs) = UnixStream::pair()?;
+    let mut process = Command::new(program)
+        .arg(SITE_PROCESS)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(OwnedFd::from(theirs)))
+        .spawn()?;
+    let to = process.stdin.take().ok_or_else(|| std::io::Error::other("nincs csővezeték"))?;
+    let from = ours.try_clone()?;
+    Ok((Child { process, side: ours }, Box::new(from), Box::new(to)))
+}
+
+impl Child {
+    pub fn share(&self, m: &Memory) -> Option<u64> {
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut extra = net::SendAncillaryBuffer::new(&mut space);
+        let files = [m.file.as_fd()];
+        extra.push(net::SendAncillaryMessage::ScmRights(&files)).then_some(())?;
+        net::sendmsg(&self.side, &[IoSlice::new(&[0])], &mut extra, net::SendFlags::empty()).ok()?;
+        Some(0)
+    }
+
+    pub fn id(&self) -> u32 {
+        self.process.id()
+    }
+
+    pub fn kill(&mut self) {
+        let _ = self.process.kill();
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        self.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// The pipes to the browser, in a process of a site.
+pub fn pipes() -> Result<(Reader, Writer)> {
+    let stdin = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    let stdout = File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
+    Ok((Box::new(stdin), Box::new(stdout)))
+}
+
+/// Gives up all rights that a site does not need. Returns whether the system
+/// enforces it from now on.
+pub fn confine() -> bool {
+    false
+}
+
+/// Memory of a process in bytes. Pages that several processes share count in
+/// parts.
+pub fn memory_of(id: u32) -> Option<usize> {
+    let s = std::fs::read_to_string(format!("/proc/{id}/smaps_rollup")).ok()?;
+    let kb: usize = s.lines().find(|l| l.starts_with("Pss:"))?.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
+}

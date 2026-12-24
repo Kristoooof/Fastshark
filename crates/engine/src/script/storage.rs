@@ -10,9 +10,30 @@ const LIMIT: usize = 5 << 20;
 
 type Items = BTreeMap<String, String>;
 
+/// What a page does to its storage.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StoreCall {
+    Get { origin: String, key: String },
+    Set { origin: String, key: String, value: String },
+    Remove { origin: String, key: String },
+    Clear { origin: String },
+    Keys { origin: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StoreAnswer {
+    Text(Option<String>),
+    Done(bool),
+    Keys(Vec<String>),
+}
+
+type Remote = Box<dyn Fn(StoreCall) -> StoreAnswer + Send + Sync>;
+
 /// Texts by origin. Each site sees its own only.
 #[derive(Default)]
 pub struct Storage {
+    /// Where the texts are kept instead of here.
+    remote: Option<Remote>,
     all: Mutex<BTreeMap<String, Items>>,
     dirty: AtomicBool,
 }
@@ -28,12 +49,43 @@ impl Storage {
         self.all.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub fn remote(f: impl Fn(StoreCall) -> StoreAnswer + Send + Sync + 'static) -> Storage {
+        Storage { remote: Some(Box::new(f)), ..Default::default() }
+    }
+
+    /// Does what a page in another process asks for.
+    pub fn answer(&self, c: StoreCall) -> StoreAnswer {
+        match c {
+            StoreCall::Get { origin, key } => StoreAnswer::Text(self.get(&origin, &key)),
+            StoreCall::Set { origin, key, value } => StoreAnswer::Done(self.set(&origin, &key, &value)),
+            StoreCall::Remove { origin, key } => {
+                self.remove(&origin, &key);
+                StoreAnswer::Done(true)
+            }
+            StoreCall::Clear { origin } => {
+                self.clear(&origin);
+                StoreAnswer::Done(true)
+            }
+            StoreCall::Keys { origin } => StoreAnswer::Keys(self.keys(&origin)),
+        }
+    }
+
     pub fn get(&self, origin: &str, key: &str) -> Option<String> {
+        if let Some(r) = &self.remote {
+            let StoreAnswer::Text(t) = r(StoreCall::Get { origin: origin.into(), key: key.into() }) else {
+                return None;
+            };
+            return t;
+        }
         self.lock().get(origin)?.get(key).cloned()
     }
 
     /// Returns false if there is no room.
     pub fn set(&self, origin: &str, key: &str, value: &str) -> bool {
+        if let Some(r) = &self.remote {
+            let call = StoreCall::Set { origin: origin.into(), key: key.into(), value: value.into() };
+            return r(call) == StoreAnswer::Done(true);
+        }
         let mut all = self.lock();
         let items = all.entry(origin.into()).or_default();
         let others: usize = items.iter().filter(|(k, _)| *k != key).map(|(k, v)| size(k) + size(v)).sum();
@@ -46,12 +98,20 @@ impl Storage {
     }
 
     pub fn remove(&self, origin: &str, key: &str) {
+        if let Some(r) = &self.remote {
+            r(StoreCall::Remove { origin: origin.into(), key: key.into() });
+            return;
+        }
         if self.lock().get_mut(origin).is_some_and(|i| i.remove(key).is_some()) {
             self.dirty.store(true, Ordering::Relaxed);
         }
     }
 
     pub fn clear(&self, origin: &str) {
+        if let Some(r) = &self.remote {
+            r(StoreCall::Clear { origin: origin.into() });
+            return;
+        }
         if self.lock().remove(origin).is_some() {
             self.dirty.store(true, Ordering::Relaxed);
         }
@@ -67,6 +127,10 @@ impl Storage {
     }
 
     pub fn keys(&self, origin: &str) -> Vec<String> {
+        if let Some(r) = &self.remote {
+            let StoreAnswer::Keys(k) = r(StoreCall::Keys { origin: origin.into() }) else { return Vec::new() };
+            return k;
+        }
         self.lock().get(origin).map(|i| i.keys().cloned().collect()).unwrap_or_default()
     }
 

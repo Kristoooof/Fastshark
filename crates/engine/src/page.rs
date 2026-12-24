@@ -40,8 +40,12 @@ pub struct Engine {
 impl Engine {
     /// `image_budget` limits the decoded pixels kept in memory, in bytes.
     pub fn new(image_budget: usize) -> Engine {
+        Engine::with_fonts(image_budget, FontContext::new())
+    }
+
+    pub fn with_fonts(image_budget: usize, fonts: FontContext) -> Engine {
         Engine {
-            fonts: FontContext::new(),
+            fonts,
             images: ImageCache::new(image_budget),
             store: Store::default(),
             net: Net::default(),
@@ -151,16 +155,26 @@ impl From<Url> for Navigation {
     }
 }
 
-pub fn load(engine: &Engine, to: &Navigation) -> Result<Arc<Page>, Error> {
+/// Asks for the document. Which site it belongs to is only known afterwards,
+/// as it may have been moved.
+pub fn request(net: &Net, to: &Navigation) -> Result<Response, Error> {
     // Documents are always asked for again; only equal bytes are shared.
-    let mut r = engine.net.get(&Request {
+    net.get(&Request {
         url: &to.url,
         kind: Kind::Document,
         referrer: to.referrer.as_ref(),
         partition: None,
         post: to.post.as_deref(),
         reload: to.reload,
-    })?;
+    })
+}
+
+pub fn load(engine: &Engine, to: &Navigation) -> Result<Arc<Page>, Error> {
+    open(engine, request(&engine.net, to)?)
+}
+
+/// Makes a page of what the server sent.
+pub fn open(engine: &Engine, mut r: Response) -> Result<Arc<Page>, Error> {
     // A redirect may have led to another site, whose store then applies.
     let site = engine.store.site(&r.url);
     // The fragment only matters for scrolling, not for the content.
@@ -192,14 +206,18 @@ fn escape(s: &str) -> String {
 }
 
 pub fn error_page(engine: &Engine, url: &Url, why: &str) -> Arc<Page> {
-    let html = format!(
+    from_html(engine, url, &error_html(url, why))
+}
+
+/// What is shown instead of a page that could not be loaded.
+pub fn error_html(url: &Url, why: &str) -> String {
+    format!(
         "<!doctype html><title>Nem sikerült megnyitni</title><style>body{{font:16px/1.5 system-ui;max-width:560px;\
          margin:80px auto;padding:0 20px;color:#222}}h1{{font-size:24px}}code{{color:#666;overflow-wrap:anywhere}}</style>\
          <h1>Az oldal nem érhető el</h1><p>{}</p><p><code>{}</code></p>",
         escape(why),
         escape(url.as_str())
-    );
-    from_html(engine, url, &html)
+    )
 }
 
 /// Wraps other content types into a document.

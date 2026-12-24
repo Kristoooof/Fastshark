@@ -1,21 +1,30 @@
-//! One browser tab: history, scroll position and the page it shows.
+//! One browser tab: its history, and which process shows the page.
 
-use fastshark_engine::layout::Scrolls;
-use fastshark_engine::script::storage::Storage;
-use fastshark_engine::script::{DialogKind, Input, Script};
-use fastshark_engine::select::Place;
-use fastshark_engine::session::{Session, TextField};
-use fastshark_engine::{Navigation, Page, Url, View};
+use crate::proto::{Look, TabInput};
+use crate::sites::Site;
+use crate::wire::Blob;
+use fastshark_engine::script::DialogKind;
+use fastshark_engine::session::TextField;
+use fastshark_engine::{Navigation, Url};
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
 use std::time::Instant;
+
+/// A document as the server sent it.
+#[derive(Clone)]
+pub struct Arrived {
+    pub url: Url,
+    pub posted: bool,
+    pub status: u16,
+    pub content_type: String,
+    pub body: Arc<Blob>,
+}
 
 pub struct Entry {
     pub to: Navigation,
     pub scroll: f32,
     /// The answer to a form is kept, because asking for it again would send
     /// the form again.
-    pub answer: Option<Arc<Page>>,
+    pub answer: Option<Arrived>,
     /// Number of the load that brought the page. Entries of the same page
     /// differ in their fragment, or in what a script put there.
     pub document: u64,
@@ -25,10 +34,10 @@ pub struct Entry {
 
 /// A question of the page, waiting for the user.
 pub struct Dialog {
+    pub id: u64,
     pub kind: DialogKind,
     pub text: String,
     pub field: TextField,
-    pub answer: Sender<Option<String>>,
 }
 
 impl Entry {
@@ -41,31 +50,27 @@ pub struct Tab {
     pub id: u64,
     pub history: Vec<Entry>,
     pub position: usize,
-    pub page: Option<Arc<Page>>,
-    /// Dropped when the tab stays in the background; rebuilt in milliseconds.
-    pub view: Option<View>,
-    pub scroll: f32,
-    /// Scrolled boxes inside the page.
-    pub scrolls: Scrolls,
-    pub session: Session,
-    /// Runs the scripts of the page, if it has any.
-    pub script: Option<Script>,
+    /// The process with the page that is shown.
+    pub site: Option<Arc<Site>>,
+    /// The process that is making the next page, with what it got.
+    pub opening: Option<(Arc<Site>, Arrived)>,
+    /// The process ended, and the page with it.
+    pub crashed: bool,
+    /// Title, scroll position and so on, as the page says.
+    pub look: Look,
+    /// The page has scripts.
+    pub scripted: bool,
     /// Number of the load that brought the page.
     pub document: u64,
     /// The scripts have finished loading the page.
     pub complete: bool,
     pub dialog: Option<Dialog>,
-    /// `sessionStorage`.
-    pub storage: Arc<Storage>,
-    /// The user did something here; scripts may do more right after that.
+    /// The user did something here; the page may do more right after that.
     pub touched: Option<Instant>,
     /// Number of the load in progress; answers to older ones are ignored.
     pub loading: Option<u64>,
     /// The page asked to go somewhere by itself.
     pub refresh: Option<(Instant, Url)>,
-    /// Where selecting started and where it is now.
-    pub selection: Option<(Place, Place)>,
-    pub hidden_since: Instant,
 }
 
 impl Tab {
@@ -74,21 +79,17 @@ impl Tab {
             id,
             history: Vec::new(),
             position: 0,
-            page: None,
-            view: None,
-            scroll: 0.0,
-            scrolls: Scrolls::new(),
-            session: Session::default(),
-            script: None,
+            site: None,
+            opening: None,
+            crashed: false,
+            look: Look::default(),
+            scripted: false,
             document: 0,
             complete: true,
             dialog: None,
-            storage: Default::default(),
             touched: None,
             loading: None,
             refresh: None,
-            selection: None,
-            hidden_since: Instant::now(),
         }
     }
 
@@ -97,9 +98,8 @@ impl Tab {
     }
 
     pub fn title(&self) -> String {
-        let title = self.page.as_ref().map(|p| p.title.as_str()).unwrap_or_default();
-        if !title.is_empty() {
-            return title.to_string();
+        if !self.look.title.is_empty() {
+            return self.look.title.clone();
         }
         match self.url() {
             Some(u) => u.host_str().unwrap_or(u.as_str()).to_string(),
@@ -110,7 +110,7 @@ impl Tab {
     /// Adds a new entry, discarding everything "forward" of the current one.
     pub fn push(&mut self, to: Navigation) {
         if let Some(e) = self.history.get_mut(self.position) {
-            e.scroll = self.scroll;
+            e.scroll = self.look.scroll;
             self.history.truncate(self.position + 1);
             self.position += 1;
         }
@@ -122,10 +122,21 @@ impl Tab {
         }
     }
 
-    pub fn tell(&self, i: Input) {
-        if let Some(s) = &self.script {
-            s.send(i);
+    /// Tells the page something.
+    pub fn tell(&self, i: TabInput) {
+        if let Some(s) = &self.site {
+            s.tab(self.id, i);
         }
+    }
+
+    /// Something that also concerns the page that is still being made.
+    pub fn tell_both(&self, i: TabInput) {
+        let next = self.opening.as_ref().map(|(s, _)| s);
+        let next = next.filter(|n| self.site.as_ref().is_none_or(|s| !Arc::ptr_eq(s, n)));
+        if let Some(n) = next {
+            n.tab(self.id, i.clone());
+        }
+        self.tell(i);
     }
 
     /// Another address for the page that is shown.
@@ -160,13 +171,9 @@ impl Tab {
         if !self.can_go(step) {
             return None;
         }
-        self.history[self.position].scroll = self.scroll;
+        self.history[self.position].scroll = self.look.scroll;
         self.position = self.position.checked_add_signed(step)?;
         self.url().cloned()
-    }
-
-    pub fn max_scroll(&self, viewport_height: f32) -> f32 {
-        self.view.as_ref().map_or(0.0, |v| (v.layout.height - viewport_height).max(0.0))
     }
 }
 
@@ -181,7 +188,7 @@ mod tests {
         assert!(!t.can_go(-1) && !t.can_go(1));
         t.push(u("a").into());
         t.push(u("b").into());
-        t.scroll = 50.0;
+        t.look.scroll = 50.0;
         t.push(u("c").into());
         assert_eq!(t.go(-1), Some(u("b")));
         assert_eq!(t.history[t.position].scroll, 50.0);

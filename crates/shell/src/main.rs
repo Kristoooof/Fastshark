@@ -7,8 +7,14 @@ mod app;
 mod chrome;
 mod headless;
 mod internal;
+mod os;
 mod profile;
+mod proto;
+mod shared;
+mod site;
+mod sites;
 mod tab;
+mod wire;
 
 use fastshark_engine::{Engine, Url};
 use std::path::PathBuf;
@@ -24,12 +30,13 @@ Használat:
   fastshark [CÍM]                            megnyitás ablakban
   fastshark --screenshot KÉP.png CÍM         oldal kirajzolása képfájlba, ablak nélkül
   fastshark --bench-tabs N CÍM...            N fül megnyitása és a memória mérése
+  fastshark --self-test                      a webhelyek elszigetelésének próbája
 
 Kapcsolók:
   --width N, --height N    az oldal mérete CSS-képpontban (1280 × 800)
   --scale N                képpontsűrűség (1)
   --profile MAPPA          a sütik, könyvjelzők és a gyorsítótár helye
-  --isolate                méréskor a fülek nem osztoznak semmin
+  --isolate                méréskor minden fül külön folyamat, és nem osztoznak semmin
   --console                kiírja, amit az oldal szkriptjei üzennek
   --no-js                  szkriptek nélkül
   --wait MP                képernyőkép előtt ennyi nyugalmat vár a betöltés után (0,4)
@@ -46,6 +53,7 @@ struct Args {
     scale: Option<f32>,
     profile: Option<PathBuf>,
     isolate: bool,
+    self_test: bool,
     console: bool,
     no_scripts: bool,
     wait: Option<f32>,
@@ -77,6 +85,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--exit-after" => a.exit_after = Some(number(value()?)?),
             "--profile" => a.profile = Some(value()?.into()),
             "--isolate" => a.isolate = true,
+            "--self-test" => a.self_test = true,
             "--console" => a.console = true,
             "--wait" => a.wait = Some(number(value()?)?),
             "--no-js" => a.no_scripts = true,
@@ -109,7 +118,6 @@ fn accept_language(locale: &str) -> String {
 fn run() -> Result<(), String> {
     let Some(args) = parse_args()? else { return Ok(()) };
     let mut engine = Engine::new(IMAGE_BUDGET);
-    engine.store.isolate_tabs = args.isolate;
     engine.net.language = sys_locale::get_locale().map(|l| accept_language(&l));
     let urls: Vec<Url> = args.urls.iter().map(|u| internal::address_to_url(u)).collect();
     let page = headless::Options {
@@ -118,16 +126,19 @@ fn run() -> Result<(), String> {
         scale: args.scale.unwrap_or(1.0),
         console: args.console,
         no_scripts: args.no_scripts,
+        isolate: args.isolate,
         patience: (args.wait.unwrap_or(0.4) * 1000.0) as u64,
     };
+    if args.self_test {
+        return headless::self_test(engine, &page);
+    }
     if args.screenshot.is_some() || args.bench.is_some() {
-        let engine = std::sync::Arc::new(engine);
         if urls.is_empty() {
             return Err("hiányzik a megnyitandó cím".into());
         }
         return match (args.screenshot, args.bench) {
-            (Some(path), _) => headless::screenshot(&engine, &urls[0], &path, &page),
-            (_, n) => headless::bench(&engine, &urls, n.unwrap_or(1).max(1), &page),
+            (Some(path), _) => headless::screenshot(engine, &urls[0], &path, &page),
+            (_, n) => headless::bench(engine, &urls, n.unwrap_or(1).max(1), &page),
         };
     }
     let dir = args.profile.or_else(profile::Profile::default_dir);
@@ -137,10 +148,14 @@ fn run() -> Result<(), String> {
         eprintln!("fastshark: a profil nem nyitható meg: {e}");
         Default::default()
     });
-    app::run(engine, profile, urls, args.exit_after)
+    let settings = sites::Settings { isolate: args.isolate, console: false, patient: false };
+    app::run(engine, settings, profile, urls, args.exit_after)
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).is_some_and(|a| a == os::SITE_PROCESS) {
+        return site::main();
+    }
     #[cfg(windows)]
     // SAFETY: plain system call without pointers. It fails harmlessly when the
     // program was not started from a console.

@@ -677,6 +677,7 @@ dependencies = [
  "dirs",
  "fastshark-engine",
  "memory-stats",
+ "rustix 1.1.7",
  "softbuffer",
  "sys-locale",
  "windows-sys 0.61.2",

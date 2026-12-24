@@ -1,9 +1,12 @@
 //! Built-in pages and address bar parsing.
 
-use crate::headless::rss_mb;
+use crate::os;
 use crate::profile::Profile;
+use crate::sites::Sites;
+use crate::tab::Arrived;
+use crate::wire::Blob;
 use fastshark_engine::downloads::Download;
-use fastshark_engine::{Engine, Error, Navigation, Page, Url, page};
+use fastshark_engine::{Engine, Error, Navigation, Url, page};
 use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -19,12 +22,21 @@ pub fn downloads_url() -> Url {
     Url::parse("fastshark://downloads").expect("constant address")
 }
 
-/// Loads any address, including the built-in ones. Web pages cannot open
+/// A document that did not come from the network.
+pub fn written(url: &Url, html: String) -> Arrived {
+    let content_type = "text/html; charset=utf-8".into();
+    Arrived { url: url.clone(), posted: false, status: 200, content_type, body: Arc::new(Blob(html.into_bytes())) }
+}
+
+/// Fetches any address, including the built-in ones. Web pages cannot open
 /// those, so their commands (`?remove=…`) always come from the user.
-pub fn open(engine: &Engine, profile: &Profile, to: &Navigation) -> Result<Arc<Page>, Error> {
+pub fn fetch(sites: &Sites, profile: &Profile, to: &Navigation) -> Result<Arrived, Error> {
+    let engine = &*sites.engine;
     let url = &to.url;
     if url.scheme() != "fastshark" {
-        return page::load(engine, to);
+        let r = page::request(&engine.net, to)?;
+        let body = Arc::new(Blob(r.body));
+        return Ok(Arrived { url: r.url, posted: r.posted, status: r.status, content_type: r.content_type, body });
     }
     let name = url.host_str().unwrap_or_default();
     // The commands do not belong to the address of the page.
@@ -68,10 +80,10 @@ pub fn open(engine: &Engine, profile: &Profile, to: &Navigation) -> Result<Arc<P
             profile.save(engine);
             data_page(engine)
         }
-        "memory" => memory_page(engine),
+        "memory" => memory_page(sites),
         _ => return Err("Nincs ilyen beépített oldal.".to_string().into()),
     };
-    Ok(page::from_html(engine, &address, &html))
+    Ok(written(&address, html))
 }
 
 fn escape(s: &str) -> String {
@@ -245,67 +257,47 @@ pub fn address_to_url(input: &str) -> Url {
 }
 
 fn mb(bytes: usize) -> String {
-    format!("{:.2} MB", bytes as f64 / 1048576.0)
+    format!("{:.1} MB", bytes as f64 / 1048576.0).replace('.', ",")
 }
 
-fn memory_page(engine: &Engine) -> String {
-    let mut rows = String::new();
-    let mut total = [0usize; 5];
-    for site in engine.store.live() {
-        let pages = site.pages.live();
-        let mut css = 0;
-        let (mut docs, mut layouts) = (0, 0);
-        for p in &pages {
-            let (d, embedded, l) = p.memory();
-            css += embedded;
-            docs += d;
-            layouts += l;
+fn memory_page(sites: &Sites) -> String {
+    let engine = &sites.engine;
+    let of = |id| os::memory_of(id).unwrap_or(0);
+    let own = of(std::process::id());
+    let (mut total, mut rows, mut free) = (own, String::new(), false);
+    let mut shared = [0; 3];
+    for (site, r) in sites.reports() {
+        let used = of(site.process());
+        total += used;
+        free |= !r.confined;
+        for (n, v) in shared.iter_mut().zip([r.shared.0, r.shared.1, r.new]) {
+            *n += v;
         }
-        css += site.sheets.live().iter().map(|s| s.memory()).sum::<usize>();
-        let images: usize = site.images.live().iter().map(|i| i.memory()).sum::<usize>() + site.vectors.memory();
-        let fonts: usize = site.fonts.live().iter().map(|f| f.memory()).sum();
-        if pages.is_empty() {
-            continue;
-        }
-        let _ = write!(
-            rows,
-            "<tr><td>{}<td>{}<td>{}<td>{}<td>{}<td>{}<td>{}",
-            site.key,
-            pages.len(),
-            mb(docs),
-            mb(css),
-            mb(layouts),
-            mb(images),
-            mb(fonts)
-        );
-        for (t, v) in total.iter_mut().zip([docs, css, layouts, images, fonts]) {
-            *t += v;
+        let name = match site.key.as_str() {
+            "fastshark:" => "Beépített oldalak",
+            "file:" => "Helyi fájlok",
+            key => key,
+        };
+        let _ = write!(rows, "<tr><td>{}<td>{}<td>{}", escape(name), r.pages, mb(used));
+        for v in [r.documents + r.styles, r.layouts, r.images + r.bitmaps, r.fonts] {
+            let _ = write!(rows, "<td>{}", mb(v));
         }
     }
-    if rows.is_empty() {
-        rows.push_str("<tr><td colspan=7>Nincs megnyitott weboldal.");
-    }
-    let (words, glyphs, glyph_bytes) = engine.fonts.stats();
-    let (bitmaps, bitmap_bytes) = engine.images.stats();
-    let c = &engine.store.counters;
     let n = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+    let walls = if free {
+        "A webhelyek külön folyamatban futnak, de ezen a rendszeren a folyamatok jogait még nem korlátozza a Fastshark."
+    } else {
+        "Minden webhely külön, korlátozott jogú folyamatban fut."
+    };
     format!(
         include_str!("memory.html"),
-        rss = format_args!("{:.1} MB", rss_mb()),
+        total = format_args!("{:.1} MB", total as f64 / 1048576.0).to_string().replace('.', ","),
+        walls = walls,
+        own = mb(own),
         rows = rows,
-        docs = mb(total[0]),
-        css = mb(total[1]),
-        layouts = mb(total[2]),
-        images = mb(total[3]),
-        fonts = mb(total[4]),
-        bitmaps = bitmaps,
-        bitmap_bytes = mb(bitmap_bytes),
-        words = words,
-        glyphs = glyphs,
-        glyph_bytes = mb(glyph_bytes),
-        hits = n(&c.hits),
-        same = n(&c.same_bytes),
-        misses = n(&c.misses),
+        hits = shared[0],
+        same = shared[1],
+        misses = shared[2],
         requests = n(&engine.net.requests),
         bytes = mb(n(&engine.net.bytes) as usize),
     )
@@ -314,13 +306,21 @@ fn memory_page(engine: &Engine) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sites::Settings;
+    use fastshark_engine::Page;
 
     #[test]
     fn built_in_pages() {
-        let (e, p) = (Engine::new(0), Profile::default());
+        let settings = Settings { isolate: false, console: false, patient: false };
+        let sites = Sites::new(Arc::new(Engine::new(0)), settings, Arc::new(|_| {}));
+        let (e, p) = (&sites.engine, Profile::default());
         let bad = Url::parse("https://a.com/?\"<b>").expect("url");
         p.set_bookmark(&bad, Some("<i>&\"")).expect("saved");
-        let get = |u: &str| open(&e, &p, &Url::parse(u).expect("url").into()).map_err(|e| e.to_string());
+        let get = |u: &str| {
+            let page = fetch(&sites, &p, &Url::parse(u).expect("url").into()).map_err(|e| e.to_string())?;
+            let html = String::from_utf8(page.body.0.clone()).expect("text");
+            Ok::<_, String>(page::from_html(e, &page.url, &html))
+        };
         let text = |p: &Page| p.doc.text_content(fastshark_engine::dom::Document::ROOT);
         let start = get(START).expect("page");
         assert!(text(&start).contains("<i>&\""));

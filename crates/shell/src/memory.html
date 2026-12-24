@@ -11,21 +11,16 @@
   td:first-child, th:first-child {{ text-align: left; padding-left: 0 }}
   th {{ font-weight: 600; color: #54666f }}
 </style>
-<h1>{rss}</h1>
-<p>Ennyi memóriát használ most az egész böngésző. A számok az oldal frissítésekor változnak.</p>
+<h1>{total}</h1>
+<p>Ennyi memóriát használ most az egész böngésző, minden folyamatával együtt. A számok az oldal frissítésekor változnak.</p>
 <h2>Webhelyenként</h2>
 <table>
-  <tr><th>Webhely<th>Oldal<th>Tartalom<th>Stílus<th>Elrendezés<th>Kép<th>Betű
+  <tr><th>Webhely<th>Oldal<th>Folyamat<th>Tartalom<th>Elrendezés<th>Kép<th>Betű
   {rows}
-  <tr><th>Összesen<th><th>{docs}<th>{css}<th>{layouts}<th>{images}<th>{fonts}
+  <tr><td>Ablak, hálózat és adatok<td><td>{own}<td><td><td><td>
 </table>
-<h2>Minden lap közösen használja</h2>
-<table>
-  <tr><td>Kicsomagolt képek ({bitmaps} db)<td>{bitmap_bytes}
-  <tr><td>Betűrajzok ({glyphs} db)<td>{glyph_bytes}
-  <tr><td>Megformált szavak<td>{words} db
-</table>
-<h2>Megosztás</h2>
+<p style="margin-top: 16px">{walls} Egy webhely lapjai közösen használják, ami bennük azonos.</p>
+<h2>Megosztás a webhelyeken belül</h2>
 <table>
   <tr><td>Letöltés nélkül kiszolgálva egy másik lap példányából<td>{hits}
   <tr><td>Újra letöltve, de azonos tartalom miatt a meglévő példány maradt<td>{same}

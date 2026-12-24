@@ -35,3 +35,8 @@ pub use url::Url;
 /// Stack for threads that parse or lay out pages. Markup may nest 512 levels
 /// deep and each level takes a few recursive calls.
 pub const STACK_SIZE: usize = 32 << 20;
+
+/// Fills `out` with unpredictable bytes. Returns whether that worked.
+pub fn random(out: &mut [u8]) -> bool {
+    aws_lc_rs::rand::fill(out).is_ok()
+}

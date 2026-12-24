@@ -78,8 +78,18 @@ struct Transport {
     client: reqwest::Client,
 }
 
+/// Someone else who does the talking. Pages run in processes that cannot
+/// reach the network or any file; the browser does it for them.
+pub trait Remote: Send + Sync {
+    fn get(&self, r: &Request) -> Result<Response, Error>;
+    fn fetch(&self, f: &Fetch) -> Result<Fetched, String>;
+    fn cookies(&self, url: &Url) -> String;
+    fn set_cookie(&self, text: &str, url: &Url);
+}
+
 #[derive(Default)]
 pub struct Net {
+    pub remote: Option<Arc<dyn Remote>>,
     /// Started by the first request.
     transport: OnceLock<Result<Transport, String>>,
     pub cookies: Jar,
@@ -162,7 +172,25 @@ impl Net {
         self.transport.get_or_init(start).as_ref().map_err(Clone::clone)
     }
 
+    /// What `document.cookie` shows.
+    pub fn cookies_for_scripts(&self, url: &Url, partition: &str) -> String {
+        match &self.remote {
+            Some(r) => r.cookies(url),
+            None => self.cookies.for_scripts(url, partition),
+        }
+    }
+
+    pub fn set_cookie_by_script(&self, text: &str, url: &Url, partition: &str) {
+        match &self.remote {
+            Some(r) => r.set_cookie(text, url),
+            None => self.cookies.set_by_script(text, url, partition),
+        }
+    }
+
     pub fn get(&self, r: &Request) -> Result<Response, Error> {
+        if let Some(remote) = self.remote.as_ref().filter(|_| r.url.scheme() != "data") {
+            return remote.get(r);
+        }
         let answer = match r.url.scheme() {
             "http" | "https" => self.http(r)?,
             "file" if r.referrer.is_some_and(|f| f.scheme() != "file") => {
@@ -377,6 +405,9 @@ impl Net {
                 body: r.body,
                 opaque: false,
             });
+        }
+        if let Some(remote) = &self.remote {
+            return remote.fetch(f);
         }
         let mut origin = f.page.origin().ascii_serialization();
         let (mut method, mut body) = (f.method.clone(), f.body.clone());

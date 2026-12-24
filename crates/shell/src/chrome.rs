@@ -32,6 +32,8 @@ pub enum Hit {
     /// The answers to a question of the page.
     Accept,
     Cancel,
+    /// Load the page again after it crashed.
+    Again,
     /// The rest of the question; nothing below it can be used.
     Dialog,
     ScrollBar,
@@ -86,6 +88,14 @@ pub struct State<'a> {
     pub find: Option<Find<'a>>,
     pub notice: Option<Notice<'a>>,
     pub dialog: Option<Dialog<'a>>,
+    /// Instead of the page: what went wrong with it.
+    pub trouble: Option<Trouble<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Trouble<'a> {
+    pub title: &'a str,
+    pub text: &'a [&'a str],
 }
 
 /// A question or message of the page.
@@ -94,7 +104,8 @@ pub struct Dialog<'a> {
     pub title: &'a str,
     pub text: &'a str,
     pub field: Option<&'a TextField>,
-    pub can_cancel: bool,
+    /// The one that is suggested, and the other one.
+    pub buttons: (&'a str, Option<&'a str>),
 }
 
 /// The bar for searching in the page.
@@ -122,6 +133,8 @@ pub struct Overlays {
     pub notice: bool,
     /// Whether there is a dialog, with a cancel button.
     pub dialog: Option<bool>,
+    /// There is a message instead of the page.
+    pub trouble: bool,
 }
 
 /// Geometry in device pixels.
@@ -205,6 +218,23 @@ impl Chrome {
         Rect::new((self.width - w) / 2, a.y0 + self.px(24.0), w, self.px(200.0))
     }
 
+    /// The message instead of a page.
+    fn trouble(&self) -> Rect {
+        let a = self.page_area();
+        let w = self.px(460.0).min(self.width - self.px(32.0)).max(0);
+        Rect::new(
+            (self.width - w) / 2,
+            a.y0 + ((a.y1 - a.y0 - self.px(200.0)) / 3).max(self.px(16.0)),
+            w,
+            self.px(200.0),
+        )
+    }
+
+    fn again(&self) -> Rect {
+        let r = self.trouble();
+        Rect::new(r.x0, r.y0 + self.px(116.0), self.px(120.0), self.px(34.0))
+    }
+
     /// Accept and cancel, from the right.
     fn dialog_button(&self, i: i32) -> Rect {
         let d = self.dialog();
@@ -252,6 +282,9 @@ impl Chrome {
         }
         if over.notice && self.notice().contains(x, y) {
             return if self.close_notice().contains(x, y) { Hit::CloseNotice } else { Hit::Notice };
+        }
+        if over.trouble && y >= self.page_area().y0 {
+            return if self.again().contains(x, y) { Hit::Again } else { Hit::Nothing };
         }
         if y >= self.page_area().y0 {
             let on_bar = x >= self.width - self.px(14.0) && self.thumb(scroll).is_some();
@@ -372,7 +405,9 @@ impl Chrome {
         }
         self.address(c, fonts, t, s);
 
-        if let Some(r) = self.thumb(s.scroll) {
+        if let Some(m) = &s.trouble {
+            self.paint_trouble(c, fonts, t, s.hover, m);
+        } else if let Some(r) = self.thumb(s.scroll) {
             let o = if s.hover == Hit::ScrollBar { 0.75 } else { 0.45 };
             c.fill_round(r, 4.0 * k, Color(0xFF70_7F87).with_opacity(o));
         }
@@ -448,6 +483,39 @@ impl Chrome {
         c.clip = old;
     }
 
+    fn paint_trouble(&self, c: &mut Canvas, fonts: &FontContext, t: &Theme, hover: Hit, m: &Trouble) {
+        c.fill(self.page_area(), t.strip);
+        let r = self.trouble();
+        let mut style = ComputedStyle::clone(&self.font(true));
+        style.font_size = 24.0;
+        let title = fonts.shape(m.title, &style);
+        let ascent = fonts.metrics(&style).ascent * self.scale;
+        c.text(fonts, &title, r.x0 as f32, r.y0 as f32 + ascent, self.scale, t.text);
+        for (i, line) in m.text.iter().enumerate() {
+            let y = r.y0 + self.px(44.0) + self.px(22.0) * i as i32;
+            self.label(c, fonts, line, Rect { y0: y, y1: y + self.px(22.0), ..r }, t.faint, false);
+        }
+        self.push_button(c, fonts, t, self.again(), "Újratöltés", true, hover == Hit::Again);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_button(
+        &self,
+        c: &mut Canvas,
+        fonts: &FontContext,
+        t: &Theme,
+        b: Rect,
+        text: &str,
+        main: bool,
+        hover: bool,
+    ) {
+        let color = if main { t.accent.with_opacity(if hover { 1.0 } else { 0.85 }) } else { t.field };
+        c.fill_round(b, 6.0 * self.scale, color);
+        let w = (fonts.shape(text, &self.font(true)).width * self.scale) as i32;
+        let x0 = (b.x0 + b.x1 - w) / 2;
+        self.label(c, fonts, text, Rect { x0, ..b }, if main { Color::WHITE } else { t.text }, true);
+    }
+
     fn paint_dialog(&self, c: &mut Canvas, fonts: &FontContext, t: &Theme, hover: Hit, d: &Dialog) {
         c.fill(self.page_area(), Color(0x6600_0000));
         let r = self.dialog();
@@ -481,15 +549,10 @@ impl Chrome {
             c.fill_round(b, 6.0 * self.scale, t.field);
             self.edit(c, fonts, t, f, Rect { x0: b.x0 + self.px(10.0), x1: b.x1 - self.px(10.0), ..b }, "");
         }
-        let buttons = [("OK", Hit::Accept), ("Mégse", Hit::Cancel)];
-        for (i, (text, hit)) in buttons.into_iter().enumerate().take(if d.can_cancel { 2 } else { 1 }) {
-            let b = self.dialog_button(i as i32);
-            let strong = if hover == hit { 1.0 } else { 0.85 };
-            let color = if i == 0 { t.accent.with_opacity(strong) } else { t.field };
-            c.fill_round(b, 6.0 * self.scale, color);
-            let w = (fonts.shape(text, &self.font(true)).width * self.scale) as i32;
-            let x0 = (b.x0 + b.x1 - w) / 2;
-            self.label(c, fonts, text, Rect { x0, ..b }, if i == 0 { Color::WHITE } else { t.text }, true);
+        let (accept, cancel) = d.buttons;
+        self.push_button(c, fonts, t, self.dialog_button(0), accept, true, hover == Hit::Accept);
+        if let Some(text) = cancel {
+            self.push_button(c, fonts, t, self.dialog_button(1), text, false, hover == Hit::Cancel);
         }
     }
 
@@ -641,7 +704,7 @@ mod tests {
         assert_eq!(c.hit(580, 280, 2, no, over), Hit::Cancel);
         assert_eq!(c.hit(100, 600, 2, no, over), Hit::Dialog);
         assert_eq!(c.hit(20, 58, 2, no, over), Hit::Back);
-        let over = Overlays { find: true, notice: true, dialog: None };
+        let over = Overlays { find: true, notice: true, ..Default::default() };
         assert_eq!(c.hit(960, 100, 2, no, over), Hit::FindClose);
         assert_eq!(c.hit(700, 100, 2, no, over), Hit::FindField);
         assert_eq!(c.hit(900, 660, 2, no, over), Hit::Notice);

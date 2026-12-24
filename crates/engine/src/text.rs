@@ -5,7 +5,7 @@
 //! process and used by all tabs.
 
 use crate::style::ComputedStyle;
-use fontdb::{Database, Family, Query, Stretch, Style as FaceStyle, Weight};
+use fontdb::{Database, FaceInfo, Family, Language, Query, Stretch, Style as FaceStyle, Weight};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -321,10 +321,88 @@ fn is_emoji(c: char) -> bool {
     matches!(c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2B50 | 0x2B55 | 0x231A | 0x231B | 0x23E9..=0x23F3)
 }
 
+/// What is known about an installed font without opening its file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Installed {
+    pub path: String,
+    pub index: u32,
+    pub families: Vec<String>,
+    pub name: String,
+    /// 0 is upright, 1 italic, 2 oblique.
+    pub style: u8,
+    pub weight: u16,
+    /// From 1 (narrowest) to 9.
+    pub stretch: u16,
+    pub monospaced: bool,
+}
+
+const STRETCHES: [Stretch; 9] = [
+    Stretch::UltraCondensed,
+    Stretch::ExtraCondensed,
+    Stretch::Condensed,
+    Stretch::SemiCondensed,
+    Stretch::Normal,
+    Stretch::SemiExpanded,
+    Stretch::Expanded,
+    Stretch::ExtraExpanded,
+    Stretch::UltraExpanded,
+];
+
 impl FontContext {
     pub fn new() -> Self {
         let mut db = Database::new();
         db.load_system_fonts();
+        Self::with(db)
+    }
+
+    /// The fonts another process has found; looking for them takes long.
+    pub fn from_installed(list: Vec<Installed>) -> Self {
+        let mut db = Database::new();
+        for f in list {
+            db.push_face_info(FaceInfo {
+                id: fontdb::ID::dummy(),
+                source: fontdb::Source::File(f.path.into()),
+                index: f.index,
+                families: f.families.into_iter().map(|n| (n, Language::English_UnitedStates)).collect(),
+                post_script_name: f.name,
+                style: [FaceStyle::Normal, FaceStyle::Italic, FaceStyle::Oblique][usize::from(f.style.min(2))],
+                weight: Weight(f.weight),
+                stretch: STRETCHES[usize::from(f.stretch.clamp(1, 9)) - 1],
+                monospaced: f.monospaced,
+            });
+        }
+        Self::with(db)
+    }
+
+    pub fn installed(&self) -> Vec<Installed> {
+        let one = |f: &FaceInfo| {
+            let (fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _)) = &f.source else { return None };
+            Some(Installed {
+                path: path.to_str()?.to_string(),
+                index: f.index,
+                families: f.families.iter().map(|(n, _)| n.clone()).collect(),
+                name: f.post_script_name.clone(),
+                style: match f.style {
+                    FaceStyle::Normal => 0,
+                    FaceStyle::Italic => 1,
+                    FaceStyle::Oblique => 2,
+                },
+                weight: f.weight.0,
+                stretch: f.stretch.to_number(),
+                monospaced: f.monospaced,
+            })
+        };
+        self.lock().db.faces().filter_map(one).collect()
+    }
+
+    /// Drops what can be made again, for pages that nobody looks at.
+    pub fn forget(&self) {
+        let mut i = self.lock();
+        (i.words, i.word_count) = (HashMap::new(), 0);
+        (i.glyphs, i.glyph_bytes) = (HashMap::new(), 0);
+    }
+
+    fn with(db: Database) -> Self {
         let mut names = HashMap::new();
         for f in db.faces() {
             for (n, _) in &f.families {

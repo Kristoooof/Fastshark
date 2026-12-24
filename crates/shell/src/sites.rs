@@ -1,0 +1,489 @@
+//! The browser's end of the processes: starts one for each site, checks and
+//! answers what they ask for, and notices when one is gone.
+//!
+//! A page may have taken over its process. So nothing here relies on what a
+//! process says about itself: which site it is for was decided when it was
+//! started, and every request is held against that.
+
+use crate::os;
+use crate::proto::{Answer, Call, Hello, Kind, Open, Report, TabInput, ToBrowser, ToSite};
+use crate::shared::Picture;
+use crate::wire::{self, Blob};
+use fastshark_engine::net::{self, Fetch, Request};
+use fastshark_engine::script::storage::{Storage, StoreAnswer, StoreCall};
+use fastshark_engine::{Engine, STACK_SIZE, Url, cookies, store};
+use std::collections::HashMap;
+use std::io::BufReader;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
+
+/// Requests of one process that are answered at the same time.
+const MAX_CALLS: usize = 256;
+/// Messages of one process that wait for the window.
+const MAX_WAITING: usize = 256;
+/// Messages per second, above which a process is slowed down.
+const MAX_RATE: u32 = 1000;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Counts what is under way and holds back whoever starts too much.
+struct Gate {
+    count: Mutex<usize>,
+    freed: Condvar,
+}
+
+/// One thing under way; dropping it makes room for the next.
+pub struct Ticket(Arc<Gate>);
+
+impl Gate {
+    fn new() -> Arc<Gate> {
+        Arc::new(Gate { count: Mutex::new(0), freed: Condvar::new() })
+    }
+
+    fn enter(self: &Arc<Gate>, limit: usize) -> Ticket {
+        let mut n = lock(&self.count);
+        while *n >= limit {
+            n = self.freed.wait(n).unwrap_or_else(PoisonError::into_inner);
+        }
+        *n += 1;
+        Ticket(self.clone())
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        *lock(&self.0.count) -= 1;
+        self.0.freed.notify_one();
+    }
+}
+
+pub enum What {
+    Message(Box<ToBrowser>, Ticket),
+    /// The process has ended. Nobody asked it to.
+    Gone,
+}
+
+/// Something that a process did.
+pub struct Event {
+    pub site: u64,
+    pub what: What,
+}
+
+type Sink = Arc<dyn Fn(Event) + Send + Sync>;
+
+/// A process and what it is for. Dropping it ends the process.
+pub struct Site {
+    pub id: u64,
+    /// Scheme and domain it was started for.
+    pub key: String,
+    out: Sender<ToSite>,
+    child: Mutex<os::Child>,
+    gone: AtomicBool,
+    /// Since when it has not answered.
+    asked: Mutex<Option<Instant>>,
+    reports: Mutex<HashMap<u64, SyncSender<Report>>>,
+}
+
+impl Site {
+    pub fn send(&self, m: ToSite) {
+        let _ = self.out.send(m);
+    }
+
+    pub fn tab(&self, tab: u64, input: TabInput) {
+        self.send(ToSite::Tab { tab, input });
+    }
+
+    pub fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::Relaxed)
+    }
+
+    pub fn process(&self) -> u32 {
+        lock(&self.child).id()
+    }
+
+    pub fn kill(&self) {
+        lock(&self.child).kill();
+    }
+
+    /// Expects a sign of life.
+    pub fn ask(&self) {
+        let mut asked = lock(&self.asked);
+        if asked.is_none() {
+            *asked = Some(Instant::now());
+            self.send(ToSite::Ping);
+        }
+    }
+
+    pub fn silent_since(&self) -> Option<Instant> {
+        *lock(&self.asked)
+    }
+
+    /// Gives it more time.
+    pub fn be_patient(&self) {
+        if let Some(t) = &mut *lock(&self.asked) {
+            *t = Instant::now();
+        }
+    }
+
+    fn report(&self, id: u64) -> Receiver<Report> {
+        let (tx, rx) = sync_channel(1);
+        lock(&self.reports).insert(id, tx);
+        self.send(ToSite::Report { id });
+        rx
+    }
+}
+
+type Sessions = Arc<Mutex<HashMap<u64, Arc<Storage>>>>;
+
+pub struct Settings {
+    /// Every tab gets its own process: the baseline for measurements.
+    pub isolate: bool,
+    pub console: bool,
+    pub patient: bool,
+}
+
+pub struct Sites {
+    pub engine: Arc<Engine>,
+    settings: Settings,
+    running: Mutex<HashMap<String, Weak<Site>>>,
+    /// `sessionStorage` of the tabs.
+    sessions: Sessions,
+    next: AtomicU64,
+    sink: Sink,
+}
+
+/// Which process a page belongs into. The pages of the browser itself share
+/// one, and so do local files.
+pub fn key(url: &Url) -> String {
+    match url.scheme() {
+        s @ ("fastshark" | "file") => format!("{s}:"),
+        _ => store::site_key(url),
+    }
+}
+
+impl Sites {
+    pub fn new(engine: Arc<Engine>, settings: Settings, sink: Sink) -> Sites {
+        let next = AtomicU64::new(1);
+        Sites { engine, settings, running: Mutex::default(), sessions: Arc::default(), next, sink }
+    }
+
+    /// The process for a page, started if needed.
+    pub fn get(&self, url: &Url, tab: u64) -> Result<Arc<Site>, String> {
+        let key = key(url);
+        let name = if self.settings.isolate { format!("{key}#{tab}") } else { key.clone() };
+        // Held while starting, so that two tabs cannot start two of them.
+        let mut running = lock(&self.running);
+        if let Some(s) = running.get(&name).and_then(Weak::upgrade).filter(|s| !s.is_gone()) {
+            return Ok(s);
+        }
+        running.retain(|_, s| s.strong_count() > 0);
+        let site = self.start(key).map_err(|e| format!("Az oldal folyamata nem indítható el: {e}"))?;
+        running.insert(name, Arc::downgrade(&site));
+        Ok(site)
+    }
+
+    pub fn live(&self) -> Vec<Arc<Site>> {
+        let mut all: Vec<_> = lock(&self.running).values().filter_map(Weak::upgrade).collect();
+        all.retain(|s| !s.is_gone());
+        all.sort_by(|a, b| a.key.cmp(&b.key));
+        all
+    }
+
+    fn start(&self, key: String) -> std::io::Result<Arc<Site>> {
+        let program = program()?;
+        let (child, from, mut to) = os::spawn(&program)?;
+        let (out, messages) = channel::<ToSite>();
+        // Writing waits when the process is busy; the window must not.
+        let writer = std::thread::Builder::new().name("site-out".into()).stack_size(256 << 10);
+        writer.spawn(move || {
+            for m in messages {
+                if wire::write(&mut to, &m).is_err() {
+                    return;
+                }
+            }
+        })?;
+        let _ = out.send(ToSite::Hello(Box::new(Hello {
+            language: self.engine.net.language.clone(),
+            fonts: self.engine.fonts.installed(),
+            console: self.settings.console,
+            patient: self.settings.patient,
+        })));
+        let site = Arc::new(Site {
+            id: self.next.fetch_add(1, Ordering::Relaxed),
+            key,
+            out,
+            child: Mutex::new(child),
+            gone: AtomicBool::new(false),
+            asked: Mutex::new(None),
+            reports: Mutex::default(),
+        });
+        let ear = Ear {
+            site: Arc::downgrade(&site),
+            id: site.id,
+            key: site.key.clone(),
+            engine: self.engine.clone(),
+            sink: self.sink.clone(),
+            calls: Gate::new(),
+            waiting: Gate::new(),
+            sessions: self.sessions.clone(),
+        };
+        std::thread::Builder::new().name("site-in".into()).stack_size(1 << 20).spawn(move || ear.listen(from))?;
+        Ok(site)
+    }
+
+    /// Hands a document over to its process.
+    pub fn open(&self, site: &Arc<Site>, o: Open) {
+        lock(&self.sessions).entry(o.tab).or_default();
+        site.send(ToSite::Open(Box::new(o)));
+    }
+
+    /// Forgets what a closed tab kept.
+    pub fn forget_tab(&self, tab: u64) {
+        lock(&self.sessions).remove(&tab);
+    }
+
+    /// Asks all processes about their memory.
+    pub fn reports(&self) -> Vec<(Arc<Site>, Report)> {
+        let ask = |s: Arc<Site>| {
+            let answer = s.report(self.next.fetch_add(1, Ordering::Relaxed));
+            (s, answer)
+        };
+        let asked: Vec<_> = self.live().into_iter().map(ask).collect();
+        let until = Instant::now() + Duration::from_secs(1);
+        let get = |(s, answer): (Arc<Site>, Receiver<Report>)| {
+            let r = answer.recv_timeout(until.saturating_duration_since(Instant::now()));
+            (s, r.unwrap_or_default())
+        };
+        asked.into_iter().map(get).collect()
+    }
+
+    /// Bytes used by the browser and all its processes.
+    pub fn memory(&self) -> usize {
+        let own = os::memory_of(std::process::id()).unwrap_or(0);
+        own + self.live().iter().filter_map(|s| os::memory_of(s.process())).sum::<usize>()
+    }
+}
+
+fn program() -> std::io::Result<PathBuf> {
+    // A program that was replaced by an update must not be mixed with this one.
+    if cfg!(target_os = "linux") { Ok("/proc/self/exe".into()) } else { std::env::current_exe() }
+}
+
+/// Listens to one process.
+struct Ear {
+    site: Weak<Site>,
+    id: u64,
+    key: String,
+    engine: Arc<Engine>,
+    sink: Sink,
+    calls: Arc<Gate>,
+    waiting: Arc<Gate>,
+    sessions: Sessions,
+}
+
+impl Ear {
+    fn listen(self, from: os::Reader) {
+        let mut from = BufReader::with_capacity(8 << 10, from);
+        let (mut since, mut count) = (Instant::now(), 0);
+        while let Ok(m) = wire::read::<ToBrowser>(&mut from) {
+            let Some(site) = self.site.upgrade() else { return };
+            match m {
+                ToBrowser::Call { id, call } => self.call(&site, id, call),
+                ToBrowser::Pong => *lock(&site.asked) = None,
+                ToBrowser::Report { id, report } => {
+                    if let Some(tx) = lock(&site.reports).remove(&id) {
+                        let _ = tx.send(report);
+                    }
+                }
+                m => {
+                    if since.elapsed() > Duration::from_secs(1) {
+                        (since, count) = (Instant::now(), 0);
+                    }
+                    count += 1;
+                    if count > MAX_RATE {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let ticket = self.waiting.enter(MAX_WAITING);
+                    (self.sink)(Event { site: self.id, what: What::Message(Box::new(m), ticket) });
+                }
+            }
+        }
+        if let Some(site) = self.site.upgrade() {
+            site.gone.store(true, Ordering::Relaxed);
+            // It may only have closed the line, or sent nonsense.
+            site.kill();
+            (self.sink)(Event { site: self.id, what: What::Gone });
+        }
+    }
+
+    /// The page has to be one of the site.
+    fn is_own(&self, page: &Url) -> bool {
+        key(page) == self.key
+    }
+
+    fn call(&self, site: &Arc<Site>, id: u64, call: Call) {
+        let quick = match call {
+            Call::Cookies { page } if self.is_own(&page) => {
+                Answer::Text(self.engine.net.cookies.for_scripts(&page, &cookies::partition(&page)))
+            }
+            Call::SetCookie { page, text } if self.is_own(&page) => {
+                self.engine.net.cookies.set_by_script(&text, &page, &cookies::partition(&page));
+                Answer::Text(String::new())
+            }
+            Call::Store { tab, call } if Url::parse(origin(&call)).is_ok_and(|o| self.is_own(&o)) => {
+                Answer::Stored(self.store(tab, call))
+            }
+            Call::Get { ref page, .. } | Call::Fetch { ref page, .. } if self.is_own(page) => {
+                let ticket = self.calls.enter(MAX_CALLS);
+                let (engine, site) = (self.engine.clone(), site.clone());
+                let work = move || {
+                    let _ticket = ticket;
+                    let answer = ask_network(&engine, call);
+                    site.send(ToSite::Reply { id, answer });
+                };
+                match std::thread::Builder::new().name("request".into()).stack_size(1 << 20).spawn(work) {
+                    Ok(_) => return,
+                    Err(_) => Answer::Failed("nincs elég erőforrás".into()),
+                }
+            }
+            _ => Answer::Refused,
+        };
+        site.send(ToSite::Reply { id, answer: quick });
+    }
+
+    fn store(&self, tab: Option<u64>, call: StoreCall) -> StoreAnswer {
+        match tab {
+            None => self.engine.storage.answer(call),
+            Some(tab) => {
+                let session = lock(&self.sessions).get(&tab).cloned();
+                session.map_or(StoreAnswer::Done(false), |s| s.answer(call))
+            }
+        }
+    }
+}
+
+fn origin(c: &StoreCall) -> &str {
+    match c {
+        StoreCall::Get { origin, .. }
+        | StoreCall::Set { origin, .. }
+        | StoreCall::Remove { origin, .. }
+        | StoreCall::Clear { origin }
+        | StoreCall::Keys { origin } => origin,
+    }
+}
+
+fn ask_network(engine: &Engine, call: Call) -> Answer {
+    match call {
+        Call::Get { url, kind, page, reload } => {
+            let kind = match kind {
+                Kind::Style => net::Kind::Style,
+                Kind::Image => net::Kind::Image,
+                Kind::Font => net::Kind::Font,
+                Kind::Script => net::Kind::Script,
+            };
+            let partition = cookies::partition(&page);
+            let r = Request { url: &url, kind, referrer: Some(&page), partition: Some(&partition), post: None, reload };
+            match engine.net.get(&r) {
+                Ok(r) => Answer::Got {
+                    url: r.url,
+                    status: r.status,
+                    content_type: r.content_type,
+                    body: Blob(r.body),
+                    fresh_for: r.fresh_for,
+                },
+                Err(e) => Answer::Failed(e.to_string()),
+            }
+        }
+        Call::Fetch { url, method, headers, body, credentials, cors, page, reload } => {
+            let partition = cookies::partition(&page);
+            let body = body.map(|b| b.0);
+            let f = Fetch { url, method, headers, body, credentials, cors, page: &page, partition: &partition, reload };
+            match engine.net.fetch(&f) {
+                Ok(f) => Answer::Fetched {
+                    url: f.url,
+                    redirected: f.redirected,
+                    status: f.status,
+                    status_text: f.status_text,
+                    headers: f.headers,
+                    body: Blob(f.body),
+                    opaque: f.opaque,
+                },
+                Err(e) => Answer::Failed(e),
+            }
+        }
+        _ => Answer::Refused,
+    }
+}
+
+/// The picture of the page on the screen. Only one process draws at a time.
+#[derive(Default)]
+pub struct Screen {
+    site: Option<Arc<Site>>,
+    picture: Option<Picture>,
+    /// Tab, document and half of what was drawn last.
+    front: Option<(u64, u64, u8)>,
+    /// Shown until the first picture in a new size is ready.
+    old: Option<(Picture, (u64, u64, u8))>,
+    next: u32,
+}
+
+impl Screen {
+    /// Lets this process draw in this size, and no other.
+    pub fn give_to(&mut self, site: Option<&Arc<Site>>, width: u32, height: u32) {
+        let same = match (&self.site, site) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        let fits = self.picture.as_ref().is_some_and(|p| (p.width, p.height) == (width, height));
+        if same && (fits || site.is_none()) {
+            return;
+        }
+        if !same {
+            if let Some(s) = &self.site {
+                s.send(ToSite::NoBuffer);
+            }
+            (self.picture, self.old) = (None, None);
+        }
+        if let (Some(p), Some(f)) = (self.picture.take(), self.front.take()) {
+            self.old = Some((p, f));
+        }
+        self.front = None;
+        self.site = site.cloned();
+        let Some(site) = site else { return };
+        self.next += 1;
+        let Some(p) = Picture::new(self.next, width, height) else { return };
+        if let Some(handle) = lock(&site.child).share(p.memory()) {
+            site.send(ToSite::Buffer { id: p.id, width, height, handle });
+            self.picture = Some(p);
+        }
+    }
+
+    /// A process says that it has drawn. Returns whether it is news.
+    pub fn frame(&mut self, site: u64, tab: u64, doc: u64, buffer: u32, half: u8) -> bool {
+        let Some(s) = self.site.as_ref().filter(|s| s.id == site) else { return false };
+        if self.picture.as_ref().is_none_or(|p| p.id != buffer) || half > 1 {
+            return false;
+        }
+        (self.front, self.old) = (Some((tab, doc, half)), None);
+        s.tab(tab, TabInput::Shown);
+        true
+    }
+
+    /// The picture of this document, if there is one.
+    pub fn of(&self, tab: u64, doc: u64) -> Option<(&Picture, u8)> {
+        let now = self.picture.as_ref().zip(self.front);
+        let old = self.old.as_ref().map(|(p, f)| (p, *f));
+        now.or(old).filter(|(_, f)| (f.0, f.1) == (tab, doc)).map(|(p, f)| (p, f.2))
+    }
+}
+
+/// Runs `f` where there is enough stack for deep recursion.
+pub fn with_stack(name: &str, f: impl FnOnce() + Send + 'static) -> bool {
+    std::thread::Builder::new().name(name.into()).stack_size(STACK_SIZE).spawn(f).is_ok()
+}

@@ -1042,14 +1042,14 @@ fn history_length(vm: &mut Vm, _: Call) -> Res {
 
 fn cookie(vm: &mut Vm, _: Call) -> Res {
     let w = world(vm);
-    let s = w.engine.net.cookies.for_scripts(&w.url, &w.page.site.partition);
+    let s = w.engine.net.cookies_for_scripts(&w.url, &w.page.site.partition);
     Ok(text_value(&s))
 }
 
 fn set_cookie(vm: &mut Vm, c: Call) -> Res {
     let s = arg_text(vm, c, 0)?;
     let w = world(vm);
-    w.engine.net.cookies.set_by_script(&s, &w.url, &w.page.site.partition);
+    w.engine.net.set_cookie_by_script(&s, &w.url, &w.page.site.partition);
     NOTHING
 }
 
