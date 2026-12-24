@@ -1,6 +1,6 @@
 {
   "most": 5,
-  "dolog": "A zárt környezet ellenőrzése valódi Windowson",
+  "dolog": "A zárt környezet valódi Windowson is tart; végső ellenőrzés",
   "lepesek": [
     {
       "nev": "Alap",
@@ -25,7 +25,7 @@
     {
       "nev": "Elszigetelés és stabilitás",
       "suly": 10,
-      "kesz": 80
+      "kesz": 95
     },
     {
       "nev": "Webalkalmazások",
