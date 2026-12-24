@@ -14,6 +14,7 @@ use crate::image::{Bitmap, ImageCache};
 use crate::layout::{Child, Fragment, FragmentKind, Layout, Scrolls};
 use crate::style::ComputedStyle;
 use crate::text::{FontContext, PageFonts, Shaped, TextBackend};
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// Pages can ask for any coordinate. Within these limits a few additions can
@@ -438,6 +439,68 @@ struct Pass<'a> {
     stencil: bool,
 }
 
+/// A clip with round corners, inside of others. Drawing itself only knows
+/// rectangles: what lies under the corners is put back afterwards.
+struct Rounded {
+    rect: Rect,
+    radii: [f32; 4],
+    up: Option<Rc<Rounded>>,
+}
+
+/// Pixels as they were before something was drawn over them.
+struct Corner {
+    rect: Rect,
+    /// Middle and radius of the circle the corner belongs to.
+    circle: (f32, f32, f32),
+    pixels: Vec<u32>,
+}
+
+/// Remembers the corners of all these clips, the innermost first.
+fn keep_corners(canvas: &Canvas, clip: Option<&Rc<Rounded>>) -> Vec<Corner> {
+    let mut out = Vec::new();
+    for c in std::iter::successors(clip, |c| c.up.as_ref()) {
+        let r = c.rect;
+        for (i, radius) in c.radii.iter().enumerate().filter(|(_, v)| **v > 0.5) {
+            let (left, top) = (i == 0 || i == 3, i < 2);
+            let size = radius.ceil().px();
+            let (x, y) = (if left { r.x0 } else { r.x1 - size }, if top { r.y0 } else { r.y1 - size });
+            let rect = Rect::new(x, y, size, size).intersect(canvas.clip).intersect(r);
+            if rect.is_empty() {
+                continue;
+            }
+            let middle = |low: bool, a: i32, b: i32| if low { a as f32 + radius } else { b as f32 - radius };
+            let circle = (middle(left, r.x0, r.x1), middle(top, r.y0, r.y1), *radius);
+            let row = |y: i32| {
+                let start = (y * canvas.width) as usize;
+                &canvas.pixels[start + rect.x0 as usize..start + rect.x1 as usize]
+            };
+            let pixels = (rect.y0..rect.y1).flat_map(row).copied().collect();
+            out.push(Corner { rect, circle, pixels });
+        }
+    }
+    out
+}
+
+fn restore_corners(canvas: &mut Canvas, all: Vec<Corner>) {
+    for c in all {
+        let (r, (mx, my, radius)) = (c.rect, c.circle);
+        let width = (r.x1 - r.x0) as usize;
+        for (y, old) in (r.y0..r.y1).zip(c.pixels.chunks_exact(width)) {
+            let dy = y as f32 + 0.5 - my;
+            for (x, (new, old)) in (r.x0..).zip(canvas.row(y, r.x0, r.x1).iter_mut().zip(old)) {
+                let dx = x as f32 + 0.5 - mx;
+                let inside = (radius + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+                if inside < 1.0 && *new != *old {
+                    let k = (inside * 256.0) as u32;
+                    let mix = |a: u32, b: u32| (a * k + b * (256 - k)) >> 8 & 0x00FF_00FF;
+                    let (a, b) = (*new, *old);
+                    *new = mix(a & 0x00FF_00FF, b & 0x00FF_00FF) | mix(a >> 8 & 0x00FF_00FF, b >> 8 & 0x00FF_00FF) << 8;
+                }
+            }
+        }
+    }
+}
+
 /// Collected out of paint order because of `z-index` or positioning.
 struct Raised<'f> {
     z: i32,
@@ -449,6 +512,7 @@ struct Raised<'f> {
     port: (f32, f32),
     /// Its raised descendants stand in the same list.
     flat: bool,
+    round: Option<Rc<Rounded>>,
 }
 
 impl Painter<'_> {
@@ -487,7 +551,7 @@ impl Painter<'_> {
                 let Child { x: cx, y: cy, frag } = c;
                 let (z, clip) = (frag.style.z_index.unwrap_or(0), canvas.clip);
                 let (x, y) = (x + cx * self.scale, y + cy * self.scale);
-                Raised { z, frag, x, y, opacity: 1.0, clip, port: pass.port, flat: false }
+                Raised { z, frag, x, y, opacity: 1.0, clip, port: pass.port, flat: false, round: None }
             })
             .collect();
         pass.stacking_context(canvas, &layout.root, x, top, 1.0, fixed);
@@ -527,7 +591,7 @@ impl Pass<'_> {
         let mut raised = Vec::new();
         let clip = canvas.clip;
         // First pass finds positioned descendants without painting anything.
-        self.collect(f, x, y, opacity * f.style.opacity, clip, &mut raised, true);
+        self.collect(f, x, y, opacity * f.style.opacity, clip, None, &mut raised, true);
         raised.extend(fixed);
         raised.sort_by_key(|r| r.z);
         let split = raised.partition_point(|r| r.z < 0);
@@ -548,6 +612,7 @@ impl Pass<'_> {
     fn raise(&self, canvas: &mut Canvas, r: &Raised) {
         let old = std::mem::replace(&mut canvas.clip, r.clip);
         let pass = Pass { port: r.port, ..*self };
+        let corners = if self.stencil { Vec::new() } else { keep_corners(canvas, r.round.as_ref()) };
         if r.flat {
             pass.flow(canvas, r.frag, r.x, r.y, r.opacity, true);
         } else if has_effects(r.frag) && !self.stencil {
@@ -555,6 +620,7 @@ impl Pass<'_> {
         } else {
             pass.stacking_context(canvas, r.frag, r.x, r.y, r.opacity, Vec::new());
         }
+        restore_corners(canvas, corners);
         canvas.clip = old;
     }
 
@@ -655,6 +721,7 @@ impl Pass<'_> {
         y: f32,
         opacity: f32,
         clip: Rect,
+        round: Option<&Rc<Rounded>>,
         out: &mut Vec<Raised<'f>>,
         top: bool,
     ) {
@@ -663,6 +730,8 @@ impl Pass<'_> {
         }
         let rect = self.rect(f, x, y);
         let inner = if f.style.clip && f.is_box() { clip.intersect(self.padding_rect(f, rect)) } else { clip };
+        let own = self.rounded(f, rect, round);
+        let inner_round = own.as_ref().or(round);
         let pass = self.inside(f, rect);
         for c in &f.children {
             let (cx, cy) = f.place(c, (x, y), self.scale, pass.port, self.scrolls);
@@ -671,19 +740,43 @@ impl Pass<'_> {
                 // Absolutely positioned boxes escape the clip of ancestors
                 // that are not their containing block.
                 let escapes = s.position == Position::Absolute && !f.style.contains_absolute();
-                let clip = if escapes { clip } else { inner };
+                let (clip, round) = if escapes { (clip, round) } else { (inner, inner_round) };
                 let z = if s.is_positioned() { s.z_index.unwrap_or(0) } else { 0 };
                 if self.visible(&c.frag, cx, cy, clip) {
                     let flat = !is_context(&c.frag);
-                    out.push(Raised { z, frag: &c.frag, x: cx, y: cy, opacity, clip, port: pass.port, flat });
+                    let port = pass.port;
+                    out.push(Raised {
+                        z,
+                        frag: &c.frag,
+                        x: cx,
+                        y: cy,
+                        opacity,
+                        clip,
+                        port,
+                        flat,
+                        round: round.cloned(),
+                    });
                     if flat {
-                        pass.collect(&c.frag, cx, cy, opacity, clip, out, false);
+                        pass.collect(&c.frag, cx, cy, opacity, clip, round, out, false);
                     }
                 }
             } else {
-                pass.collect(&c.frag, cx, cy, opacity, inner, out, false);
+                pass.collect(&c.frag, cx, cy, opacity, inner, inner_round, out, false);
             }
         }
+    }
+
+    /// The clip of `f` for what is inside, if it has round corners.
+    fn rounded(&self, f: &Fragment, rect: Rect, up: Option<&Rc<Rounded>>) -> Option<Rc<Rounded>> {
+        if !f.style.clip || !f.is_box() || f.children.is_empty() {
+            return None;
+        }
+        let (radii, b) = (self.radii(f), f.style.borders().map(|w| w * self.scale));
+        // The inner edge of the border is less round.
+        let inner = [b[0].max(b[3]), b[0].max(b[1]), b[2].max(b[1]), b[2].max(b[3])];
+        let radii: [f32; 4] = std::array::from_fn(|i| (radii[i] - inner[i]).max(0.0));
+        let any = radii.iter().any(|r| *r > 0.5);
+        any.then(|| Rc::new(Rounded { rect: self.padding_rect(f, rect), radii, up: up.cloned() }))
     }
 
     /// Clipped contents stay inside the border.
@@ -735,6 +828,8 @@ impl Pass<'_> {
         if f.style.clip && is_box {
             canvas.push_clip(self.padding_rect(f, rect));
         }
+        let round = if self.stencil { None } else { self.rounded(f, rect, None) };
+        let corners = keep_corners(canvas, round.as_ref());
         let pass = self.inside(f, rect);
         // Floats lie above the backgrounds of the blocks around them.
         let is_float =
@@ -749,6 +844,7 @@ impl Pass<'_> {
         if is_box && f.style.scroll && !self.stencil {
             self.scroll_bar(canvas, f, rect);
         }
+        restore_corners(canvas, corners);
         canvas.clip = old;
     }
 
