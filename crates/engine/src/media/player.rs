@@ -11,10 +11,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Decoded pictures that wait to be shown.
-const PICTURES: usize = 4;
+const PICTURES: usize = 5;
 /// So much sound is decoded ahead.
 const SOUND: i64 = 300_000;
 /// Enough to go on after a break, and enough to say that nothing will break.
+const SHORT: i64 = 30_000;
 const RESUME: i64 = 400_000;
 const ENOUGH: i64 = 3_000_000;
 /// Compressed bytes of one film. More is refused, as in other browsers.
@@ -25,9 +26,6 @@ pub enum Event {
     /// How much is there, as the numbers of `readyState`.
     Ready(u8),
     Size(u32, u32),
-    /// It had to stop because nothing more is here, or goes on.
-    Waiting,
-    Going,
     Seeked,
     Ended,
     Failed,
@@ -69,6 +67,12 @@ struct Feed {
     tracks: Vec<(u64, bool, u64)>,
     offset: i64,
     window: (i64, i64),
+    /// Each part follows the one before, whatever its times say.
+    sequence: bool,
+    /// The next sample decides about the offset.
+    fresh: bool,
+    /// Up to where parts have come.
+    end: i64,
 }
 
 struct Shown {
@@ -104,6 +108,8 @@ struct State {
     audio_turn: u64,
     /// Decoded up to here for the current turn.
     video_done: bool,
+    /// No picture will come any more that is shown before this.
+    sure: i64,
     audio_done: bool,
     shown: u64,
     dropped: u64,
@@ -139,6 +145,8 @@ pub struct Snapshot {
     pub ended: bool,
     pub shown: u64,
     pub dropped: u64,
+    /// The time of the picture on the page.
+    pub on_page: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +159,12 @@ pub enum Refusal {
 impl State {
     fn running(&self) -> bool {
         !self.paused && !self.stalled && !self.seeking && !self.ended && !self.failed
+    }
+
+    /// Whether nothing can come before this picture any more. They are
+    /// decoded in another order than they are shown.
+    fn is_sure(&self, i: usize) -> bool {
+        self.video_done || self.frames.len() >= PICTURES || self.frames[i].pts <= self.sure
     }
 
     fn feed(&mut self, id: u64) -> Option<&mut Feed> {
@@ -245,18 +259,19 @@ impl Shared {
         // Pictures and sound have to be decoded before anything can begin.
         let has_video = s.video().is_some();
         let has_audio = s.audio().is_some();
-        let first = !has_video || !s.visible || s.video_done || s.frames.iter().any(|f| f.pts <= now + 100_000);
+        let first = !has_video || !s.visible || s.on_page.is_some() || s.video_done && s.frames.is_empty();
         let ears = !has_audio || s.audio_done || self.voice.waiting() > 0;
         let primed = first && ears;
         let ready = match end {
             None => 1,
             Some(_) if !primed && s.seeking => 1,
-            Some(e) if e == i64::MAX || e - now >= ENOUGH => 4,
-            Some(e) if e - now >= RESUME => 3,
+            Some(e) if e == i64::MAX || e - now >= ENOUGH || s.duration.is_some_and(|d| e + 50_000 >= d) => 4,
+            Some(e) if e - now >= if s.ready >= 3 && !s.stalled { SHORT } else { RESUME } => 3,
             Some(_) => 2,
         };
         if s.seeking && ready >= 2 && primed {
             self.change(s, |s| s.seeking = false);
+            self.set_ready(s, ready);
             (self.tell)(Event::Seeked);
         }
         self.set_ready(s, ready);
@@ -270,13 +285,10 @@ impl Shared {
         }
         let is_short = match end {
             None => true,
-            Some(e) => e != i64::MAX && e - now < if s.stalled { RESUME } else { 30_000 },
+            Some(e) => e != i64::MAX && e - now < if s.stalled { RESUME } else { SHORT },
         };
         if is_short != s.stalled && !s.seeking && !s.ended {
             self.change(s, |s| s.stalled = is_short);
-            if !s.paused {
-                (self.tell)(if is_short { Event::Waiting } else { Event::Going });
-            }
         }
     }
 
@@ -319,7 +331,7 @@ impl Shared {
             }
             let now = self.now(&s);
             let running = s.running();
-            while s.frames.len() > 1 && s.frames[1].pts <= now {
+            while s.frames.len() > 1 && s.frames[1].pts <= now && s.is_sure(1) {
                 if let Some(f) = s.frames.pop_front() {
                     if s.on_page != Some(f.pts) {
                         s.dropped += 1;
@@ -330,7 +342,7 @@ impl Shared {
             }
             // After a jump the first picture is shown whatever its time is.
             let due = |f: &Shown| f.pts <= now || !running;
-            let new = s.frames.front().filter(|f| s.on_page != Some(f.pts) && due(f));
+            let new = s.frames.front().filter(|f| s.on_page != Some(f.pts) && due(f) && s.is_sure(0));
             if let Some((pts, picture)) = new.map(|f| (f.pts, f.picture.clone())) {
                 s.on_page = Some(pts);
                 s.shown += 1;
@@ -495,10 +507,13 @@ impl Work {
             Err(Broken) => return self.failed(p),
         };
         self.errors = 0;
-        let Some(picture) = picture else { return };
         let mut s = lock(&p.state);
-        let end = x.pts + x.duration;
-        if s.video_turn != self.video_turn || end <= from {
+        if s.video_turn == self.video_turn {
+            s.sure = x.dts + x.duration;
+            p.wake.notify_all();
+        }
+        let Some(picture) = picture else { return };
+        if s.video_turn != self.video_turn || x.pts + x.duration <= from {
             s.pool.push(picture);
             return;
         }
@@ -572,6 +587,7 @@ impl Player {
             video_turn: 1,
             audio_turn: 1,
             video_done: false,
+            sure: i64::MIN,
             audio_done: false,
             shown: 0,
             dropped: 0,
@@ -627,6 +643,7 @@ impl Player {
             s.by_ear = s.audio().is_some();
             s.frames.clear();
             s.on_page = None;
+            s.sure = i64::MIN;
             (s.video_done, s.audio_done) = (false, false);
             s.video_turn += 1;
             s.audio_turn += 1;
@@ -655,6 +672,7 @@ impl Player {
             s.frames.clear();
             s.video_turn += 1;
             s.on_page = None;
+            s.sure = i64::MIN;
             self.0.wake.notify_all();
         }
     }
@@ -670,6 +688,7 @@ impl Player {
             ended: s.ended,
             shown: s.shown,
             dropped: s.dropped,
+            on_page: s.on_page,
         }
     }
 }
@@ -703,6 +722,7 @@ impl Player {
     pub fn reset_feed(&self, id: u64) {
         if let Some(f) = lock(&self.0.state).feed(id) {
             f.reader.iter_mut().for_each(Reader::reset);
+            f.fresh = true;
             f.video.iter_mut().chain(&mut f.audio).for_each(TrackBuffer::new_group);
         }
     }
@@ -712,8 +732,32 @@ impl Player {
             if f.offset != offset {
                 f.video.iter_mut().chain(&mut f.audio).for_each(TrackBuffer::new_group);
             }
+            if f.offset != offset {
+                (f.fresh, f.end) = (true, offset);
+            }
             (f.offset, f.window) = (offset, window);
         }
+    }
+
+    pub fn set_sequence(&self, id: u64, on: bool) {
+        if let Some(f) = lock(&self.0.state).feed(id) {
+            (f.sequence, f.fresh) = (on, on);
+        }
+    }
+
+    pub fn offset(&self, id: u64) -> Option<i64> {
+        lock(&self.0.state).feed(id).map(|f| f.offset)
+    }
+
+    pub fn has_started(&self, id: u64) -> bool {
+        lock(&self.0.state).feed(id).is_some_and(|f| f.video.is_some() || f.audio.is_some())
+    }
+
+    /// Whether so many bytes find no room, even without what was played.
+    pub fn is_full(&self, id: u64, bytes: usize) -> bool {
+        let mut s = lock(&self.0.state);
+        let now = self.0.now(&s);
+        s.feed(id).is_some_and(|f| !make_room(f, now, bytes))
     }
 
     pub fn remove(&self, id: u64, from: i64, to: i64) {
@@ -750,7 +794,7 @@ impl Player {
     }
 
     pub fn finish(&self, on: bool) {
-        finish(&self.0, on);
+        finish(&self.0, on, false);
     }
 }
 
@@ -773,7 +817,7 @@ impl Filler {
 
     pub fn finish(&self, on: bool) {
         if let Some(s) = self.0.upgrade() {
-            finish(&s, on);
+            finish(&s, on, true);
         }
     }
 
@@ -794,9 +838,13 @@ impl Filler {
         if state.quit {
             return None;
         }
-        let (now, seeking) = (s.now(&state), state.seeking);
+        let (now, seeking, finished) = (s.now(&state), state.seeking, state.finished);
         let mut end: Option<i64> = None;
         for t in state.feeds.iter_mut().flat_map(|f| [f.video.as_mut(), f.audio.as_mut()]).flatten() {
+            if finished && t.ranges().last().is_some_and(|r| now + 100_000 >= r.1) {
+                end = end.or(Some(now));
+                continue;
+            }
             let Some(own) = t.end_at(now) else { return Some((now, None, seeking)) };
             end = Some(end.map_or(own, |e| e.min(own)));
         }
@@ -830,16 +878,21 @@ fn add_feed(s: &Arc<Shared>) -> u64 {
         tracks: Vec::new(),
         offset: 0,
         window: (0, i64::MAX),
+        sequence: false,
+        fresh: false,
+        end: 0,
     });
     id
 }
 
-fn finish(shared: &Arc<Shared>, on: bool) {
+/// `about`: what the film said about its length before is good enough.
+fn finish(shared: &Arc<Shared>, on: bool, about: bool) {
     let mut s = lock(&shared.state);
     s.finished = on;
     if on {
         let top = s.top();
-        if top > 0 && s.duration != Some(top) {
+        let near = s.duration.is_some_and(|d| (d - top).abs() < if about { 500_000 } else { 1 });
+        if top > 0 && !near {
             shared.change(&mut s, |s| s.duration = Some(top));
             (shared.tell)(Event::Duration);
         }
@@ -847,25 +900,28 @@ fn finish(shared: &Arc<Shared>, on: bool) {
     shared.wake.notify_all();
 }
 
+/// Lets go of what was played until so many bytes find room.
+fn make_room(f: &mut Feed, now: i64, bytes: usize) -> bool {
+    [&mut f.video, &mut f.audio].into_iter().zip(MAX_BYTES).all(|(t, limit)| {
+        let Some(t) = t else { return true };
+        let room = limit.saturating_sub(bytes);
+        if t.bytes() > room {
+            t.evict(now, room);
+        }
+        t.bytes() <= room
+    })
+}
+
 fn append(shared: &Arc<Shared>, id: u64, bytes: &[u8]) -> Result<(), Refusal> {
-    let (mut reader, now) = {
+    let mut reader = {
         let mut s = lock(&shared.state);
         let now = shared.now(&s);
         let Some(f) = s.feed(id) else { return Err(Refusal::Broken) };
-        for (t, limit) in [&mut f.video, &mut f.audio].into_iter().zip(MAX_BYTES) {
-            if let Some(t) = t {
-                let room = limit.saturating_sub(bytes.len());
-                if t.bytes() > room {
-                    t.evict(now, room);
-                }
-                if t.bytes() > room {
-                    return Err(Refusal::Full);
-                }
-            }
+        if !make_room(f, now, bytes.len()) {
+            return Err(Refusal::Full);
         }
-        (f.reader.take(), now)
+        f.reader.take()
     };
-    let _ = now;
     if reader.is_none() || Reader::detect(bytes).is_some() {
         // A new beginning, perhaps of another kind.
         reader = Some(Reader::detect(bytes).ok_or(Refusal::Broken)?);
@@ -912,8 +968,13 @@ fn take_in(shared: &Arc<Shared>, s: &mut State, id: u64, parts: Vec<Part>) {
             Part::Sample(mut x) => {
                 let Some((_, is_video, number)) = f.tracks.iter().find(|t| t.0 == x.track).copied() else { continue };
                 x.track = number;
+                let start = x.pts.saturating_add(f.offset);
+                if f.sequence && (std::mem::take(&mut f.fresh) || (start - f.end).abs() > 1_000_000) {
+                    f.offset = f.end - x.pts;
+                }
                 x.dts = x.dts.saturating_add(f.offset);
                 x.pts = x.pts.saturating_add(f.offset);
+                f.end = f.end.max(x.pts + x.duration);
                 if x.pts < f.window.0 && x.pts + x.duration <= f.window.0 || x.pts >= f.window.1 {
                     continue;
                 }

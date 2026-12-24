@@ -1,6 +1,8 @@
 //! Images. Pages keep only the compressed bytes; pixels exist at the size they
 //! are shown in, inside one cache with a fixed budget for the whole process.
 
+use crate::media::codec::Picture;
+use crate::media::player::Surface;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits, imageops};
 use resvg::{tiny_skia, usvg};
 use std::collections::{HashMap, HashSet};
@@ -26,6 +28,8 @@ pub struct ImageData {
 
 #[derive(Debug, Default)]
 struct Live {
+    /// A film instead of a drawing.
+    film: Option<Arc<Surface>>,
     now: Mutex<Option<Arc<Bitmap>>>,
     /// The same in the size it was last shown in.
     scaled: Mutex<Option<(Arc<Bitmap>, Arc<Bitmap>)>>,
@@ -105,6 +109,18 @@ impl ImageData {
             live,
             hurry: false,
         }
+    }
+
+    /// A film of this size.
+    pub fn film(width: u32, height: u32, surface: Arc<Surface>) -> ImageData {
+        let mut d = ImageData::live(width, height);
+        d.live = Some(Live { film: Some(surface), ..Live::default() });
+        d
+    }
+
+    /// What a film shows now; the outer `None` if it is none.
+    pub fn picture(&self) -> Option<Option<Arc<Picture>>> {
+        self.live.as_ref()?.film.as_ref().map(|f| f.picture())
     }
 
     /// Replaces the pixels of a drawing.

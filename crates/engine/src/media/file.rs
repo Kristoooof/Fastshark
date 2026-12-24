@@ -35,6 +35,10 @@ struct Source {
 
 impl Source {
     fn get(&mut self, from: u64, length: u64) -> Option<Bytes> {
+        self.get_patiently(from, length, 4)
+    }
+
+    fn get_patiently(&mut self, from: u64, length: u64, tries: u32) -> Option<Bytes> {
         if let Some(w) = &self.whole {
             let from = (from as usize).min(w.len());
             return Some(w.slice(from..(from + length as usize).min(w.len())));
@@ -45,11 +49,14 @@ impl Source {
         // A net that fails once may work again.
         let (mut wait, mut errors) = (500, 0);
         let mut out = Vec::new();
-        while errors < 4 {
+        while errors < tries {
             let have = out.len() as u64;
             let Some(p) = (self.fetch)(from + have, length - have) else {
-                std::thread::sleep(Duration::from_millis(wait));
-                (wait, errors) = (wait * 2, errors + 1);
+                errors += 1;
+                if errors < tries {
+                    std::thread::sleep(Duration::from_millis(wait));
+                    wait *= 2;
+                }
                 continue;
             };
             self.total = p.total.or(self.total);
@@ -85,7 +92,7 @@ pub fn load(player: &Filler, fetch: Fetch) {
 }
 
 fn run(player: &Filler, source: &mut Source) -> Option<()> {
-    let first = source.get(0, FIRST)?;
+    let first = source.get_patiently(0, FIRST, 1)?;
     let mut reader = Reader::detect(&first)?;
     let Some(feed) = player.add_feed() else { return Some(()) };
     if let Reader::Mp4(r) = &mut reader {

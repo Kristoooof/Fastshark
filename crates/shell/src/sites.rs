@@ -355,8 +355,12 @@ impl Ear {
             }
             Call::Store { tab, call } if own(origin_of(&call)) => Answer::Stored(self.store(tab, call)),
             Call::File { origin: ref asked, .. } if !own(asked) => Answer::Refused,
-            Call::Get { ref page, .. } | Call::Fetch { ref page, .. } if !own(&origin(page)) => Answer::Refused,
-            Call::Get { .. } | Call::Fetch { .. } | Call::File { .. } => {
+            Call::Get { ref page, .. } | Call::Fetch { ref page, .. } | Call::Part { ref page, .. }
+                if !own(&origin(page)) =>
+            {
+                Answer::Refused
+            }
+            Call::Get { .. } | Call::Fetch { .. } | Call::File { .. } | Call::Part { .. } => {
                 let ticket = self.calls.enter(MAX_CALLS);
                 // A closed page must not live on until some server answers.
                 let (engine, site) = (self.engine.clone(), Arc::downgrade(site));
@@ -494,6 +498,12 @@ fn ask_network(engine: &Engine, call: Call) -> Answer {
                     body: Blob(f.body),
                     opaque: f.opaque,
                 },
+                Err(e) => Answer::Failed(e),
+            }
+        }
+        Call::Part { url, page, from, length } => {
+            match engine.net.part(&url, &page, &cookies::partition(&page), from, length) {
+                Ok(p) => Answer::Part { bytes: Blob(p.bytes.into()), whole: p.whole, total: p.total },
                 Err(e) => Answer::Failed(e),
             }
         }

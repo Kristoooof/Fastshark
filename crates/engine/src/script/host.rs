@@ -1651,6 +1651,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
     vm.methods(o, super::motion::NATIVES);
     vm.methods(o, super::worker::NATIVES);
     vm.methods(o, super::database::NATIVES);
+    vm.methods(o, super::media::NATIVES);
     let w = world(vm);
     let language = w.engine.net.language.clone().unwrap_or_else(|| "en-US".into());
     let languages: Vec<Value> =

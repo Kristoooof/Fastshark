@@ -74,9 +74,9 @@ fn factors(p: &Picture) -> ([i32; 5], i32) {
     (all.map(|v: f32| (v * 8192.0).round() as i32), if p.colors.full { 0 } else { 16 })
 }
 
-/// Draws a picture that fills `to`, but only inside of `clip`. `row` gives the
-/// pixels between two columns of a row.
-pub fn draw<'a>(p: &Picture, to: Rect, clip: Rect, mut row: impl FnMut(i32, i32, i32) -> &'a mut [u32]) {
+/// Draws a picture that fills `to`, but only inside of `clip`, which lies in
+/// the pixels. They get `alpha` on top of the colour.
+pub fn draw(p: &Picture, to: Rect, clip: Rect, (pixels, width): (&mut [u32], usize), alpha: u32) {
     let area = to.intersect(clip);
     if area.is_empty() || p.width == 0 || p.height == 0 {
         return;
@@ -94,20 +94,21 @@ pub fn draw<'a>(p: &Picture, to: Rect, clip: Rect, mut row: impl FnMut(i32, i32,
         columns[0].line(&p.planes[0], p.strides[0], at, &mut mixed, &mut lines[0]);
         let at = place(y - to.y0, h, ch);
         if last != Some(at) {
-            for i in 1..3 {
-                columns[1].line(&p.planes[i], p.strides[i], at, &mut mixed, &mut lines[i]);
+            for (i, line) in lines.iter_mut().enumerate().skip(1) {
+                columns[1].line(&p.planes[i], p.strides[i], at, &mut mixed, line);
             }
             last = Some(at);
         }
         let [ly, lu, lv] = &lines;
-        let out = row(y, area.x0, area.x1);
+        let start = y as usize * width;
+        let out = &mut pixels[start + area.x0 as usize..start + area.x1 as usize];
         for (((o, y), u), v) in out.iter_mut().zip(ly).zip(lu).zip(lv) {
             let y = (i32::from(*y) - black) * fy + 4096;
             let (u, v) = (i32::from(*u) - 128, i32::from(*v) - 128);
             let r = ((y + v * fr) >> 13).clamp(0, 255) as u32;
             let g = ((y - u * fgu - v * fgv) >> 13).clamp(0, 255) as u32;
             let b = ((y + u * fb) >> 13).clamp(0, 255) as u32;
-            *o = r << 16 | g << 8 | b;
+            *o = alpha | r << 16 | g << 8 | b;
         }
     }
 }
@@ -125,8 +126,7 @@ mod tests {
 
     fn drawn(p: &Picture, to: Rect, clip: Rect) -> Vec<u32> {
         let mut out = vec![0xFF_FFFF_u32; 40 * 40];
-        let mut rows: Vec<Option<&mut [u32]>> = out.chunks_mut(40).map(Some).collect();
-        draw(p, to, clip, |y, a, b| &mut rows[y as usize].take().expect("once")[a as usize..b as usize]);
+        draw(p, to, clip, (&mut out, 40), 0);
         out
     }
 

@@ -51,20 +51,33 @@ pub struct Paper {
     pub width: u32,
     pub height: u32,
     next: u8,
+    /// What is not up to date in each half.
+    stale: [Rect; 2],
 }
+
+const NOTHING: Rect = Rect { x0: 0, y0: 0, x1: 0, y1: 0 };
 
 impl Paper {
     pub fn new(id: u32, width: u32, height: u32, handle: u64) -> Option<Paper> {
         let memory = os::Memory::open(handle, bytes(width, height)?)?;
-        Some(Paper { memory, id, width, height, next: 0 })
+        let all = Rect::new(0, 0, width as i32, height as i32);
+        Some(Paper { memory, id, width, height, next: 0, stale: [all; 2] })
     }
 
     /// Draws into the half that is not shown and returns which one it is.
-    pub fn draw(&mut self, f: impl FnOnce(&mut [u32], u32, u32)) -> u8 {
+    /// `changed` is what is different since the last time, or everything. `f`
+    /// also gets the area that it has to draw.
+    pub fn draw(&mut self, changed: Option<Rect>, f: impl FnOnce(&mut [u32], u32, u32, Rect)) -> u8 {
+        let whole = Rect::new(0, 0, self.width as i32, self.height as i32);
+        let changed = changed.map_or(whole, |c| c.intersect(whole));
+        for s in &mut self.stale {
+            *s = s.union(changed);
+        }
         let size = self.width as usize * self.height as usize;
         let half = self.next;
         let all = self.memory.pixels();
-        f(&mut all[usize::from(half) * size..][..size], self.width, self.height);
+        let area = std::mem::replace(&mut self.stale[usize::from(half)], NOTHING);
+        f(&mut all[usize::from(half) * size..][..size], self.width, self.height, area);
         self.next = 1 - half;
         half
     }

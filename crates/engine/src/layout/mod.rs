@@ -672,6 +672,9 @@ impl Edges {
 
 /// Address of the picture in an `<img>`.
 pub fn image_source(doc: &Document, id: NodeId) -> Option<&str> {
+    if doc.tag(id) == Some("video") {
+        return doc.attr(id, "poster").filter(|s| !s.trim().is_empty());
+    }
     let src = doc.attr(id, "src").filter(|s| !s.trim().is_empty());
     // Without `src`, any candidate of `srcset` is better than nothing.
     src.or_else(|| doc.attr(id, "srcset")?.split_ascii_whitespace().next())

@@ -8,6 +8,7 @@ use crate::dom::{Document, NodeId};
 use crate::image::{ImageCache, ImageData};
 use crate::layout::Scrolls;
 use crate::layout::{Kept, Layout, Resources, image_source, layout, layout_again};
+use crate::media::sound::Mixer;
 use crate::motion::Animator;
 use crate::net::{Error, Kind, Net, Post, Request, Response};
 use crate::script;
@@ -39,6 +40,8 @@ pub struct Engine {
     pub storage: Arc<crate::script::storage::Storage>,
     /// Files of databases.
     pub depot: Arc<crate::depot::Depot>,
+    /// All sound of this process.
+    pub mixer: Arc<Mixer>,
 }
 
 impl Engine {
@@ -55,6 +58,7 @@ impl Engine {
             net: Net::default(),
             storage: Arc::default(),
             depot: Arc::default(),
+            mixer: Mixer::new(None),
         }
     }
 }
@@ -753,7 +757,7 @@ impl Page {
         };
         let mut sprites = Vec::new();
         for (n, s) in styles.iter().filter(|(_, s)| s.display != Display::None) {
-            if self.doc.tag(n) == Some("img")
+            if matches!(self.doc.tag(n), Some("img" | "video"))
                 && let Some(src) = image_source(&self.doc, n)
             {
                 image(src, !seen.insert(src));

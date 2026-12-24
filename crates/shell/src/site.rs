@@ -13,6 +13,7 @@ use fastshark_engine::css::color::Color;
 use fastshark_engine::depot::{Depot, FileAnswer, FileCall};
 use fastshark_engine::dom::NodeId;
 use fastshark_engine::layout::Scrolls;
+use fastshark_engine::media::file::Piece;
 use fastshark_engine::net::{self, Fetch, Fetched, Request, Response};
 use fastshark_engine::paint::{Canvas, Painter, Rect};
 use fastshark_engine::script::storage::{Storage, StoreAnswer, StoreCall};
@@ -169,6 +170,14 @@ impl net::Remote for Outside {
         self.0.call(Call::SetCookie { page: url.clone(), text: text.into() });
     }
 
+    fn part(&self, url: &Url, page: &Url, from: u64, length: u64) -> Result<Piece, String> {
+        match self.0.call(Call::Part { url: url.clone(), page: page.clone(), from, length }) {
+            Answer::Part { bytes, whole, total } => Ok(Piece { bytes: bytes.0.into(), whole, total }),
+            Answer::Failed(why) => Err(why),
+            _ => Err(REFUSED.into()),
+        }
+    }
+
     fn connect(&self, c: Connect, on: Listener) -> Box<dyn Line> {
         let id = self.0.next.fetch_add(1, Ordering::Relaxed);
         self.0.sockets.lock().unwrap_or_else(PoisonError::into_inner).insert(id, on);
@@ -269,6 +278,9 @@ struct Tab {
     images_due: Option<Instant>,
     /// Needs to be drawn.
     dirty: bool,
+    /// A film has another picture; the places of all films in the last one.
+    film: bool,
+    films: Vec<Rect>,
     look: Look,
 }
 
@@ -528,6 +540,8 @@ impl Site {
             dialogs: HashMap::new(),
             images_due: None,
             dirty: true,
+            film: false,
+            films: Vec::new(),
             look: Look::default(),
         };
         // The scripts of the page before end here.
@@ -810,6 +824,10 @@ impl Site {
             Output::Message(text) => Some(TabEvent::Message(text)),
             Output::Stored { key, old, new } => Some(TabEvent::Stored { key, old, new }),
             Output::Loaded => Some(TabEvent::Loaded),
+            Output::Film => {
+                t.film = true;
+                None
+            }
             Output::Log { level, text } => self.console.then_some(TabEvent::Log { level, text }),
             // Only pages that a script opened may be closed by one; there are none.
             Output::Close => None,
@@ -826,11 +844,14 @@ impl Site {
     fn show(&mut self) {
         for (id, t) in &mut self.tabs {
             let (id, doc) = (*id, t.doc);
-            let drawable = t.visible && t.dirty && !self.unseen;
+            // Of a film that goes on only its own place has to be drawn.
+            let films = t.films.iter().copied().reduce(Rect::union).filter(|_| t.film);
+            let drawable = t.visible && (t.dirty || films.is_some()) && !self.unseen;
             if let Some(paper) = self.paper.as_mut().filter(|_| drawable) {
                 t.ensure_view(&self.engine);
-                t.dirty = false;
-                let half = paper.draw(|pixels, w, h| t.paint(&self.engine, pixels, w, h));
+                let changed = if std::mem::take(&mut t.dirty) { None } else { films };
+                t.film = false;
+                let half = paper.draw(changed, |pixels, w, h, clip| t.paint(&self.engine, pixels, w, h, clip));
                 self.unseen = true;
                 self.client.send(&ToBrowser::Frame { tab: id, doc, buffer: paper.id, half });
             }
@@ -1099,8 +1120,9 @@ impl Tab {
         (self.found, self.dirty) = (0, true);
     }
 
-    fn paint(&mut self, engine: &Engine, pixels: &mut [u32], width: u32, height: u32) {
+    fn paint(&mut self, engine: &Engine, pixels: &mut [u32], width: u32, height: u32, clip: Rect) {
         let mut canvas = Canvas::new(pixels, width, height);
+        canvas.clip = clip;
         let area = Rect::new(0, 0, width as i32, height as i32);
         let Some(v) = &self.view else { return canvas.fill(area, Color::WHITE) };
         let painter = Painter {
@@ -1112,6 +1134,9 @@ impl Tab {
             scrolls: &self.scrolls,
         };
         painter.page(&mut canvas, self.scroll, area);
+        if clip == area {
+            self.films = std::mem::take(&mut canvas.films);
+        }
         if self.selection.is_none() && self.find.is_none() {
             return;
         }

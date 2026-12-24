@@ -6,6 +6,7 @@ mod canvas;
 mod database;
 mod host;
 mod load;
+mod media;
 mod motion;
 mod nodes;
 pub mod storage;
@@ -145,6 +146,8 @@ pub enum Output {
     },
     /// The load event has fired.
     Loaded,
+    /// A film has another picture.
+    Film,
 }
 
 type Sink = Arc<dyn Fn(Output) + Send + Sync>;
@@ -194,9 +197,10 @@ pub fn is_needed(page: &Page) -> bool {
     let doc = &page.doc;
     // Animations need the event loop as well.
     page.moves()
-        || doc
-            .descendants(Document::ROOT)
-            .any(|n| doc.tag(n) == Some("script") || doc.attrs(n).any(|(k, _)| k.starts_with("on") && k.len() > 3))
+        || doc.descendants(Document::ROOT).any(|n| {
+            matches!(doc.tag(n), Some("script" | "video" | "audio"))
+                || doc.attrs(n).any(|(k, _)| k.starts_with("on") && k.len() > 3)
+        })
 }
 
 pub fn start(engine: Arc<Engine>, page: Arc<Page>, setup: Setup, sink: Sink) -> Option<Script> {
@@ -241,6 +245,8 @@ pub(crate) enum Msg {
     Packed(worker::To, Vec<u8>),
     Socket(u64, socket::Event),
     Database(crate::database::Happened),
+    /// The element, the number of its film, and what happened.
+    Film(NodeId, u64, crate::media::player::Event),
 }
 
 /// A stylesheet with the element it comes from.
@@ -361,6 +367,9 @@ pub(crate) struct World {
     /// Pictures outside of the page, which scripts load ahead.
     loose_images: Vec<NodeId>,
     canvases: HashMap<NodeId, crate::canvas::Canvas>,
+    films: HashMap<NodeId, media::Film>,
+    /// The user has clicked or typed here, or came by a link.
+    active: bool,
 
     pressed: Option<NodeId>,
     over: Option<NodeId>,
@@ -493,6 +502,8 @@ fn run(
         loading_images: 0,
         loose_images: Vec::new(),
         canvases: HashMap::new(),
+        films: HashMap::new(),
+        active: setup.history > 1,
         pressed: None,
         over: None,
         files: setup.files,
@@ -606,6 +617,7 @@ impl World {
             self.rules.remove(n);
             self.images.remove(n);
             self.canvases.remove(n);
+            self.films.remove(n);
             self.documents.remove(n);
             self.inert = self.inert.filter(|i| i != n);
             self.loader.started.remove(n);
@@ -1401,6 +1413,7 @@ fn receive(vm: &mut Vm, m: Msg) {
                 report(vm, e);
             }
         }),
+        Msg::Film(id, number, e) => media::happened(vm, id, number, e),
         Msg::Images => {
             world(vm).loading_images -= 1;
             images_arrived(vm);
@@ -1460,6 +1473,7 @@ fn input(vm: &mut Vm, i: Input) {
             if std::mem::replace(&mut w.visible, on) == on {
                 return;
             }
+            w.films_visible();
             if on {
                 w.shown = false;
             } else {
@@ -1494,8 +1508,14 @@ fn input(vm: &mut Vm, i: Input) {
                 });
             }
         }
-        Input::Mouse(m) => vm.enter(|vm| mouse(vm, m)),
-        Input::Key(k) => vm.enter(|vm| key(vm, &k)),
+        Input::Mouse(m) => {
+            world(vm).active |= m.kind == MouseKind::Down;
+            vm.enter(|vm| mouse(vm, m));
+        }
+        Input::Key(k) => {
+            world(vm).active = true;
+            vm.enter(|vm| key(vm, &k));
+        }
         Input::KeyUp(k) => {
             if listens(vm, "keyup") {
                 vm.enter(|vm| {

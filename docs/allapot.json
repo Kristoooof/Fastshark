@@ -1,6 +1,6 @@
 {
   "most": 7,
-  "dolog": "Kész a fájlok olvasása és a dekódolás; most a lejátszó és a hang",
+  "dolog": "A videó már játszik; most a hang kijut a hangszóróra",
   "lepesek": [
     {
       "nev": "Alap",
@@ -35,7 +35,7 @@
     {
       "nev": "Videó és hang",
       "suly": 12,
-      "kesz": 15
+      "kesz": 45
     }
   ]
 }

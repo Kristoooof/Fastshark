@@ -55,7 +55,9 @@ fn number(b: &[u8], whole: bool) -> Option<(u64, usize)> {
 }
 
 /// Id, size of the content (`None` if unknown) and length of the head.
-fn head(b: &[u8]) -> Option<Result<(u32, Option<u64>, usize), Broken>> {
+type Head = (u32, Option<u64>, usize);
+
+fn head(b: &[u8]) -> Option<Result<Head, Broken>> {
     let (id, n) = number(b, true)?;
     if n > 4 {
         return Some(Err(Broken));

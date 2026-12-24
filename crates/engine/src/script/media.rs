@@ -1,0 +1,387 @@
+//! `<video>` and `<audio>` as scripts see them. The prelude has the rules and
+//! the events; playing is up to [`crate::media`].
+
+use super::host::bytes_of;
+use super::nodes::{arg_text, node_of, text_value};
+use super::{Msg, Output, World, world};
+use crate::dom::NodeId;
+use crate::image::{Bitmap, ImageData};
+use crate::media::draw::draw;
+use crate::media::file::{self, Piece};
+use crate::media::player::{Event, Player, Refusal, Surface};
+use crate::paint::Rect;
+use crate::state::Drawing;
+
+use fastshark_js::object::{Native, Res};
+use fastshark_js::value::Value;
+use fastshark_js::vm::{Call, Vm};
+use std::sync::{Arc, Mutex, PoisonError};
+use url::Url;
+
+const NOTHING: Res = Ok(Value::Undefined);
+
+pub struct Film {
+    pub player: Player,
+    surface: Arc<Surface>,
+    /// Tells events of an older film of the same element apart.
+    number: u64,
+    /// Another site has made it.
+    foreign: bool,
+}
+
+impl World {
+    /// A new player for an element, instead of the one it had.
+    fn new_film(&mut self, id: NodeId) {
+        let number = self.id();
+        let surface = Arc::new(Surface::default());
+        let inbox = Mutex::new(self.inbox.clone());
+        let tell = move |e| {
+            let _ = inbox.lock().unwrap_or_else(PoisonError::into_inner).send(Msg::Film(id, number, e));
+        };
+        let sink = self.sink.clone();
+        let player = Player::new(&self.engine.mixer, surface.clone(), tell, move || sink(Output::Film));
+        player.set_visible(self.visible);
+        self.drop_film(id);
+        self.films.insert(id, Film { player, surface, number, foreign: false });
+    }
+
+    pub(super) fn drop_film(&mut self, id: NodeId) {
+        if self.films.remove(&id).is_some() {
+            Arc::make_mut(&mut self.session.state).drawings.remove(&id);
+            self.touched.insert(id);
+            self.state_changed();
+        }
+    }
+
+    /// The film has this size on the page.
+    fn film_sized(&mut self, id: NodeId, size: (u32, u32)) {
+        let Some(f) = self.films.get(&id) else { return };
+        let old = self.session.state.drawings.get(&id).map(|d| (d.0.width, d.0.height));
+        if old == Some(size) || self.doc().tag(id) != Some("video") {
+            return;
+        }
+        let image = ImageData::film(size.0, size.1, f.surface.clone());
+        Arc::make_mut(&mut self.session.state).drawings.insert(id, Drawing(Arc::new(image)));
+        self.touched.insert(id);
+        self.state_changed();
+    }
+
+    /// Films nobody sees only need their sound.
+    pub(super) fn films_visible(&self) {
+        self.films.values().for_each(|f| f.player.set_visible(self.visible));
+    }
+
+    /// What a film shows now, its size, and whether it is secret.
+    pub(super) fn film_picture(&self, id: NodeId) -> Option<(Arc<Bitmap>, (f64, f64), bool)> {
+        let f = self.films.get(&id)?;
+        let p = f.surface.picture()?;
+        let (w, h) = f.player.snapshot().size;
+        let mut pixels = vec![0; w as usize * h as usize];
+        let all = Rect::new(0, 0, w as i32, h as i32);
+        draw(&p, all, all, (&mut pixels, w as usize), 0xFF00_0000);
+        let b = Bitmap { width: w, height: h, pixels, opaque: true };
+        Some((Arc::new(b), (w.into(), h.into()), f.foreign))
+    }
+
+    fn load_film(&mut self, id: NodeId, url: Url) {
+        let origin = self.url.origin();
+        let Some(f) = self.films.get_mut(&id) else { return };
+        f.foreign = !matches!(url.scheme(), "blob" | "data") && url.origin() != origin;
+        let filler = f.player.filler();
+        let (engine, page, partition) = (self.engine.clone(), self.url.clone(), self.page.site.partition.clone());
+        let own = match url.scheme() {
+            "blob" => Some(self.file(&url).map(|(_, b)| b)),
+            "data" => {
+                let r = crate::net::Request {
+                    url: &url,
+                    kind: crate::net::Kind::Image,
+                    referrer: Some(&page),
+                    partition: Some(&partition),
+                    post: None,
+                    reload: false,
+                };
+                Some(engine.net.get(&r).ok().map(|r| r.body))
+            }
+            _ => None,
+        };
+        let fetch: file::Fetch = match own {
+            Some(b) => {
+                let b: Option<bytes::Bytes> = b.map(Into::into);
+                Box::new(move |_, _| Some(Piece { bytes: b.clone()?, whole: true, total: None }))
+            }
+            None => Box::new(move |from, length| engine.net.part(&url, &page, &partition, from, length).ok()),
+        };
+        let t = std::thread::Builder::new().name("film".into()).stack_size(1 << 20);
+        let _ = t.spawn(move || file::load(&filler, fetch));
+    }
+}
+
+/// An event of a player for the prelude: its name and what belongs to it.
+pub fn happened(vm: &mut Vm, id: NodeId, number: u64, e: Event) {
+    let w = world(vm);
+    if w.films.get(&id).is_none_or(|f| f.number != number) {
+        return;
+    }
+    let num = |v: u32| Value::Num(v.into());
+    let (kind, args) = match e {
+        Event::Ready(n) => ("ready", vec![num(n.into())]),
+        Event::Size(a, b) => {
+            w.film_sized(id, (a, b));
+            ("size", vec![num(a), num(b)])
+        }
+        Event::Seeked => ("seeked", vec![]),
+        Event::Ended => ("ended", vec![]),
+        Event::Failed => ("failed", vec![]),
+        Event::Loaded(all) => ("loaded", vec![Value::Bool(all)]),
+        Event::Duration => ("duration", vec![]),
+    };
+    vm.enter(|vm| {
+        let node = super::nodes::wrap(vm, id);
+        let args: Vec<Value> = [node, text_value(kind)].into_iter().chain(args).collect();
+        if let Err(e) = super::hook(vm, "filmEvent", &args) {
+            super::report(vm, e);
+        }
+    });
+}
+
+fn number(vm: &Vm, c: Call, i: usize) -> f64 {
+    if let Value::Num(n) = vm.arg(c, i) { n } else { 0.0 }
+}
+
+/// Seconds of the page as time of a film.
+fn micros(s: f64) -> i64 {
+    if s.is_nan() { 0 } else { (s * 1e6).round().clamp(-1e17, 1e17) as i64 }
+}
+
+fn seconds(t: i64) -> Value {
+    Value::Num(t as f64 / 1e6)
+}
+
+fn film<T>(vm: &mut Vm, c: Call, f: impl FnOnce(&Player) -> T) -> Option<T> {
+    let id = node_of(vm, &vm.arg(c, 0))?;
+    world(vm).films.get(&id).map(|x| f(&x.player))
+}
+
+fn new(vm: &mut Vm, c: Call) -> Res {
+    if let Some(id) = node_of(vm, &vm.arg(c, 0)) {
+        world(vm).new_film(id);
+    }
+    NOTHING
+}
+
+fn end(vm: &mut Vm, c: Call) -> Res {
+    if let Some(id) = node_of(vm, &vm.arg(c, 0)) {
+        world(vm).drop_film(id);
+    }
+    NOTHING
+}
+
+/// `(element, address)`
+fn open(vm: &mut Vm, c: Call) -> Res {
+    let address = arg_text(vm, c, 1)?;
+    if let (Some(id), Ok(url)) = (node_of(vm, &vm.arg(c, 0)), Url::parse(&address)) {
+        world(vm).load_film(id, url);
+    }
+    NOTHING
+}
+
+/// `(element, what, number)`
+fn control(vm: &mut Vm, c: Call) -> Res {
+    let (what, v) = (arg_text(vm, c, 1)?, number(vm, c, 2));
+    film(vm, c, |p| match what.as_str() {
+        "play" => p.play(),
+        "pause" => p.pause(),
+        "seek" => p.seek(micros(v)),
+        "speed" => p.set_speed(v),
+        "volume" => p.set_volume(v as f32),
+        "duration" => p.set_duration((v.is_finite() && v >= 0.0).then(|| micros(v))),
+        "finish" => p.finish(v != 0.0),
+        _ => {}
+    });
+    NOTHING
+}
+
+/// `[time, duration, readiness, width, height, seeking, ended, shown, dropped,
+/// time of the picture, offset of the feed that was asked for]`
+fn state(vm: &mut Vm, c: Call) -> Res {
+    let feed = if let Value::Num(n) = vm.arg(c, 1) { Some(n as u64) } else { None };
+    let Some((s, offset)) = film(vm, c, |p| (p.snapshot(), feed.and_then(|f| p.offset(f)))) else {
+        return Ok(Value::Null);
+    };
+    let num = |v: f64| Value::Num(v);
+    let all = vec![
+        seconds(s.time),
+        s.duration.map_or(Value::Null, seconds),
+        num(s.ready.into()),
+        num(s.size.0.into()),
+        num(s.size.1.into()),
+        Value::Bool(s.seeking),
+        Value::Bool(s.ended),
+        num(s.shown as f64),
+        num(s.dropped as f64),
+        s.on_page.map_or(Value::Null, seconds),
+        offset.map_or(Value::Null, seconds),
+    ];
+    Ok(Value::Obj(vm.new_array(all)))
+}
+
+/// `(element, feed)`: starts and ends of what is there, one after the other.
+fn buffered(vm: &mut Vm, c: Call) -> Res {
+    let feed = if let Value::Num(n) = vm.arg(c, 1) { Some(n as u64) } else { None };
+    let all = film(vm, c, |p| p.buffered(feed)).unwrap_or_default();
+    let all = all.into_iter().flat_map(|(a, b)| [seconds(a), seconds(b)]).collect();
+    Ok(Value::Obj(vm.new_array(all)))
+}
+
+fn add_feed(vm: &mut Vm, c: Call) -> Res {
+    Ok(film(vm, c, Player::add_feed).map_or(Value::Null, |n| Value::Num(n as f64)))
+}
+
+/// `(element, feed, what, …)`
+fn feed(vm: &mut Vm, c: Call) -> Res {
+    let (id, what) = (number(vm, c, 1) as u64, arg_text(vm, c, 2)?);
+    let (a, b, d) = (number(vm, c, 3), number(vm, c, 4), number(vm, c, 5));
+    film(vm, c, |p| match what.as_str() {
+        "drop" => p.drop_feed(id),
+        "reset" => p.reset_feed(id),
+        "offset" => p.set_offset(id, micros(a), (micros(b), micros(d))),
+        "remove" => p.remove(id, micros(a), micros(b)),
+        "sequence" => p.set_sequence(id, a != 0.0),
+        _ => {}
+    });
+    NOTHING
+}
+
+/// `(element, feed, number of bytes)`: whether there is no room for them.
+fn feed_full(vm: &mut Vm, c: Call) -> Res {
+    let (id, n) = (number(vm, c, 1) as u64, number(vm, c, 2) as usize);
+    Ok(Value::Bool(film(vm, c, |p| p.is_full(id, n)).unwrap_or(false)))
+}
+
+/// `(element, feed)`: whether the description of the film has arrived.
+fn feed_started(vm: &mut Vm, c: Call) -> Res {
+    let id = number(vm, c, 1) as u64;
+    Ok(Value::Bool(film(vm, c, |p| p.has_started(id)).unwrap_or(false)))
+}
+
+/// `(element, feed, bytes)`: 0, 1 if they are broken, 2 if there is no room.
+fn append(vm: &mut Vm, c: Call) -> Res {
+    let bytes = bytes_of(vm, &vm.arg(c, 2)).unwrap_or_default();
+    let id = number(vm, c, 1) as u64;
+    let r = film(vm, c, |p| p.append(id, &bytes)).unwrap_or(Err(Refusal::Broken));
+    Ok(Value::Num(match r {
+        Ok(()) => 0.0,
+        Err(Refusal::Broken) => 1.0,
+        Err(Refusal::Full) => 2.0,
+    }))
+}
+
+/// Whether a codec, as in `codecs="…"`, can be played.
+fn plays(codec: &str) -> bool {
+    let mut parts = codec.trim().split('.');
+    match parts.next().unwrap_or_default().to_ascii_lowercase().as_str() {
+        "avc1" | "avc3" => {
+            // Profiles with eight bits and shared colours.
+            let profile = parts.next().and_then(|p| u8::from_str_radix(p.get(..2)?, 16).ok());
+            profile.is_none_or(|p| matches!(p, 66 | 77 | 88 | 100))
+        }
+        "vp9" => true,
+        "vp09" => parts.next().is_none_or(|p| p == "00"),
+        "mp4a" => {
+            let rest: Vec<&str> = parts.collect();
+            matches!(rest.as_slice(), ["40"] | ["40", "2" | "02" | "5" | "05" | "29"] | ["66" | "67" | "68"])
+        }
+        "opus" => true,
+        _ => false,
+    }
+}
+
+/// Pixels per second that one thread can decode with room to spare.
+const MAX_PIXELS: f64 = 1920.0 * 1080.0 * 62.0;
+
+/// How sure it is that this type can be played: an empty text, `maybe` or
+/// `probably`.
+pub fn can_play(mime: &str) -> &'static str {
+    let mut parts = mime.split(';');
+    let kind = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+    if !matches!(
+        kind.as_str(),
+        "video/mp4" | "audio/mp4" | "video/webm" | "audio/webm" | "audio/x-m4a" | "video/x-m4v" | "audio/m4a"
+    ) {
+        return "";
+    }
+    // Pictures that are larger or come faster than they can be decoded.
+    let limit = |name: &str, usual: f64| {
+        let found =
+            mime.split(';').filter_map(|p| p.split_once('=')).find(|(n, _)| n.trim().eq_ignore_ascii_case(name));
+        found.and_then(|(_, v)| v.trim().trim_matches('"').parse::<f64>().ok()).unwrap_or(usual)
+    };
+    let (width, height, rate) = (limit("width", 0.0), limit("height", 0.0), limit("framerate", 30.0));
+    if width * height * rate > MAX_PIXELS || width > 4096.0 || height > 4096.0 || rate > 120.0 {
+        return "";
+    }
+    let eotf = mime.split(';').filter_map(|p| p.split_once('=')).find(|(n, _)| n.trim().eq_ignore_ascii_case("eotf"));
+    if eotf.is_some_and(|(_, v)| !v.trim().trim_matches('"').eq_ignore_ascii_case("bt709")) {
+        return "";
+    }
+    let param = |p: &str| {
+        let (name, value) = p.split_once('=')?;
+        name.trim().eq_ignore_ascii_case("codecs").then(|| value.trim().trim_matches('"').to_string())
+    };
+    // The list of codecs may contain semicolons only inside of quotes.
+    match parts.find_map(param) {
+        None => "maybe",
+        Some(l) if !l.is_empty() && l.split(',').all(plays) => "probably",
+        Some(_) => "",
+    }
+}
+
+fn can(vm: &mut Vm, c: Call) -> Res {
+    Ok(text_value(can_play(&arg_text(vm, c, 0)?)))
+}
+
+/// Whether the user has done anything on this page.
+fn active(vm: &mut Vm, _: Call) -> Res {
+    Ok(Value::Bool(world(vm).active))
+}
+
+pub const NATIVES: &[(&str, u32, Native)] = &[
+    ("newFilm", 1, new),
+    ("endFilm", 1, end),
+    ("openFilm", 2, open),
+    ("film", 3, control),
+    ("filmState", 1, state),
+    ("filmBuffered", 2, buffered),
+    ("addFeed", 1, add_feed),
+    ("feed", 6, feed),
+    ("append", 3, append),
+    ("feedFull", 3, feed_full),
+    ("feedStarted", 2, feed_started),
+    ("canPlay", 1, can),
+    ("active", 0, active),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn types() {
+        for (t, want) in [
+            ("video/mp4", "maybe"),
+            ("video/mp4; codecs=\"avc1.640028, mp4a.40.2\"", "probably"),
+            ("video/mp4; codecs=\"av01.0.08M.08\"", ""),
+            ("video/webm; codecs=\"vp09.02.51.10.01.09.16.09.00\"", ""),
+            ("audio/webm;codecs=opus", "probably"),
+            ("video/webm; codecs=\"vp9\"; width=640", "probably"),
+            ("video/mp4; codecs=\"avc1.6E0028\"", ""),
+            ("video/ogg", ""),
+            ("video/webm; codecs=\"vp9\"; width=3840; height=2160; framerate=60", ""),
+            ("video/webm; codecs=\"vp9\"; width=1920; height=1080; framerate=60", "probably"),
+            ("video/webm; codecs=\"vp9\"; eotf=smpte2084", ""),
+            ("", ""),
+        ] {
+            assert_eq!(can_play(t), want, "{t}");
+        }
+    }
+}

@@ -249,6 +249,9 @@ fn picture(w: &mut World, id: NodeId) -> Option<(Arc<Bitmap>, (f64, f64), bool)>
         let size = (b.width.into(), b.height.into());
         return Some((b, size, c.tainted));
     }
+    if w.doc().tag(id) == Some("video") {
+        return w.film_picture(id);
+    }
     let src = image_source(w.doc(), id)?.to_string();
     let image = w.page.image(&src)?;
     let foreign = resolve(&w.base(), &w.url, &src)

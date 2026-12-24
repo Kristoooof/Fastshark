@@ -3,6 +3,7 @@
 use crate::cache::{Cache, Entry, policy};
 use crate::cookies::{Jar, Origin, partition};
 use crate::downloads::{Download, Downloads, file_name};
+use crate::media::file::Piece;
 use crate::socket::{Connect, Line, Listener};
 use crate::time;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -103,6 +104,7 @@ pub trait Remote: Send + Sync {
     fn cookies(&self, url: &Url) -> String;
     fn set_cookie(&self, text: &str, url: &Url);
     fn connect(&self, c: Connect, on: Listener) -> Box<dyn Line>;
+    fn part(&self, url: &Url, page: &Url, from: u64, length: u64) -> Result<Piece, String>;
 }
 
 #[derive(Default)]
@@ -407,7 +409,88 @@ fn allows(h: &HeaderMap, origin: &str, with_cookies: bool) -> bool {
     allowed == "*" || allowed == origin
 }
 
+/// Total length from `bytes 0-9/100`.
+fn total(range: &str) -> Option<u64> {
+    range.rsplit_once('/')?.1.trim().parse().ok()
+}
+
 impl Net {
+    /// Part of a film or a piece of music for a page.
+    pub fn part(&self, url: &Url, page: &Url, partition: &str, from: u64, length: u64) -> Result<Piece, String> {
+        if let Some(r) = &self.remote {
+            return r.part(url, page, from, length);
+        }
+        let length = length.clamp(1, 16 << 20);
+        let mut url = url.clone();
+        url.set_fragment(None);
+        if url.scheme() == "file" {
+            if page.scheme() != "file" {
+                return Err("webes oldal nem olvashat helyi fájlt".into());
+            }
+            let path = url.to_file_path().map_err(|()| "hibás cím")?;
+            let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+            let total = f.metadata().map_err(|e| e.to_string())?.len();
+            std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(from)).map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            f.take(length).read_to_end(&mut out).map_err(|e| e.to_string())?;
+            return Ok(Piece { bytes: out.into(), whole: false, total: Some(total) });
+        }
+        for _ in 0..10 {
+            if !matches!(url.scheme(), "http" | "https") {
+                return Err(format!("nem támogatott protokoll: {}", url.scheme()));
+            }
+            if page.scheme() == "https" && url.scheme() == "http" {
+                url.set_scheme("https").map_err(|()| "titkosítatlan cím")?;
+            }
+            let cross_site = crate::cookies::partition(&url) != partition;
+            let origin = Origin { partition, cross_site, safe_navigation: false };
+            let mut headers = HeaderMap::new();
+            let all = [
+                ("accept", "*/*".to_string()),
+                ("range", format!("bytes={from}-{}", from.saturating_add(length - 1))),
+                ("accept-encoding", "identity".into()),
+                ("accept-language", self.language.clone().unwrap_or_default()),
+                ("cookie", self.cookies.header(&url, origin).unwrap_or_default()),
+                ("referer", referer(page, &url).unwrap_or_default()),
+            ];
+            for (n, v) in all {
+                if !v.is_empty()
+                    && let Ok(v) = HeaderValue::from_bytes(v.as_bytes())
+                {
+                    headers.insert(HeaderName::from_static(n), v);
+                }
+            }
+            let t = self.transport()?;
+            let request = t.client.get(url.clone()).headers(headers);
+            let res = t.runtime.block_on(async { request.send().await }).map_err(|e| explain(&e))?;
+            let status = res.status().as_u16();
+            let head = res.headers().clone();
+            for c in head.get_all("set-cookie") {
+                self.cookies.set(&String::from_utf8_lossy(c.as_bytes()), &url, partition);
+            }
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            match status {
+                301 | 302 | 303 | 307 | 308 if head.contains_key("location") => {
+                    url = url.join(header_of(&head, "location").trim()).map_err(|e| e.to_string())?;
+                }
+                // Past the end.
+                416 => {
+                    let total = total(&header_of(&head, "content-range"));
+                    return Ok(Piece { bytes: Default::default(), whole: false, total });
+                }
+                200 | 206 => {
+                    let body = Body { response: res, handle: t.runtime.handle().clone(), rest: Default::default() };
+                    let bytes = read(body)?;
+                    self.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    let total = total(&header_of(&head, "content-range"));
+                    return Ok(Piece { bytes: bytes.into(), whole: status == 200, total });
+                }
+                s => return Err(format!("a kiszolgáló válasza: {s}")),
+            }
+        }
+        Err("túl sok átirányítás".into())
+    }
+
     /// Requests of scripts, under the rules for talking to other sites.
     pub fn fetch(&self, f: &Fetch) -> Result<Fetched, String> {
         let mut url = f.url.clone();

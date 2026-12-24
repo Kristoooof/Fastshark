@@ -71,6 +71,7 @@ input[type=radio]:checked { border-color: #0075ff; background: radial-gradient(c
 input[type=image] { padding: 0; border: none; background: none }
 iframe { border: 2px inset #808080 }
 img, svg, video, canvas, iframe, object, embed { display: inline-block }
+video { object-fit: contain }
 details:not([open])::details-content { content-visibility: hidden }
 summary { display: list-item }
 input:focus, textarea:focus, select:focus { box-shadow: 0 0 0 2px #0075ff }

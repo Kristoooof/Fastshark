@@ -105,8 +105,23 @@ fn threads() {
     compare("threads");
 }
 #[test]
+fn media() {
+    compare("media");
+}
+#[test]
 fn intl() {
     compare("intl");
+}
+
+/// Sound has to wait for the user.
+#[test]
+fn no_sound_unasked() {
+    let out = console(
+        "<!doctype html><video src=media/clip.webm autoplay></video><video src=media/clip.webm autoplay muted></video>\
+         <script>const [a, b] = document.querySelectorAll('video');
+         b.onplaying = () => a.play().catch(e => { console.log(e.name, a.paused, b.paused); console.log('finished'); });</script>",
+    );
+    assert_eq!(out, ["NotAllowedError true false"]);
 }
 
 /// Thousands of random changes; `verify` compares every layout with one made

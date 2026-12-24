@@ -477,6 +477,12 @@ pub fn proceed(vm: &mut Vm) {
 
 fn advance(vm: &mut Vm, to: Ready) {
     world(vm).ready = to;
+    if to == Ready::Interactive {
+        let doc = world(vm).doc();
+        let is_film = |n: &NodeId| matches!(doc.tag(*n), Some("video" | "audio"));
+        let films: Vec<NodeId> = doc.deep(Document::ROOT).into_iter().filter(is_film).collect();
+        vm.enter(|vm| films.into_iter().for_each(|n| super::nodes::media_changed(vm, n, "in")));
+    }
     let name = if to == Ready::Complete { "complete" } else { "interactive" };
     vm.enter(|vm| hook(vm, "readyChanged", &[text_value(name)]).map(drop)).unwrap_or_default();
 }

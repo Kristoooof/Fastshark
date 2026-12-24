@@ -290,11 +290,15 @@ pub fn remove(vm: &mut Vm, id: NodeId) {
         let mut sheets = false;
         let mut focus = false;
         let mut slots = false;
+        let mut films = Vec::new();
         for n in std::iter::once(id).chain(w.dom.doc.deep(id)) {
             let Some(tag) = w.dom.doc.tag(n) else { continue };
             slots |= tag == "slot";
             sheets |= matches!(tag, "style" | "link");
             focus |= w.session.state.focus == Some(n);
+            if matches!(tag, "video" | "audio") && w.wrappers.contains_key(&n.0) {
+                films.push(n);
+            }
             if w.customs.contains_key(tag) {
                 custom.push(n);
             }
@@ -313,6 +317,7 @@ pub fn remove(vm: &mut Vm, id: NodeId) {
             let e = wrap(vm, n);
             let _ = hook(vm, "customConnected", &[e, Value::Bool(false)]);
         }
+        films.into_iter().for_each(|n| media_changed(vm, n, "out"));
     }
     tell_slots(vm);
     records(vm, parent, &[], &[id], around);
@@ -364,7 +369,12 @@ pub fn insert(vm: &mut Vm, parent: NodeId, child: NodeId, before: Option<NodeId>
     let previous = before.map_or_else(|| w.doc().last_child(parent), |b| w.doc().prev(b));
     all.iter().for_each(|n| w.dom.insert(parent, *n, before));
     let connected = w.is_connected(parent);
-    if w.doc().tag(parent) == Some("style") {
+    let is_source =
+        matches!(w.doc().tag(parent), Some("video" | "audio")) && all.iter().any(|n| w.doc().tag(*n) == Some("source"));
+    if is_source {
+        media_changed(vm, parent, "source");
+    }
+    if world(vm).doc().tag(parent) == Some("style") {
         style_changed(vm, parent);
     }
     records(vm, parent, &all, &[], (previous, before));
@@ -377,15 +387,22 @@ pub fn insert(vm: &mut Vm, parent: NodeId, child: NodeId, before: Option<NodeId>
     Ok(())
 }
 
+/// Tells the prelude about an element of a film.
+pub fn media_changed(vm: &mut Vm, id: NodeId, what: &str) {
+    let e = wrap(vm, id);
+    let _ = hook(vm, "mediaChanged", &[e, text_value(what)]);
+}
+
 fn now_connected(vm: &mut Vm, all: &[NodeId]) -> Res<()> {
     let w = world(vm);
-    let (mut custom, mut scripts) = (Vec::new(), Vec::new());
+    let (mut custom, mut scripts, mut films) = (Vec::new(), Vec::new(), Vec::new());
     for root in all {
         for n in std::iter::once(*root).chain(w.dom.doc.deep(*root)) {
             match w.dom.doc.tag(n) {
                 Some("style" | "link" | "base") => w.sheets_moved(n),
                 Some("slot") => w.slot_moved(n),
                 Some("script") => scripts.push(n),
+                Some("video" | "audio") => films.push(n),
                 Some(t) if w.customs.contains_key(t) => custom.push(n),
                 _ => {}
             }
@@ -394,6 +411,9 @@ fn now_connected(vm: &mut Vm, all: &[NodeId]) -> Res<()> {
     for n in custom {
         let e = wrap(vm, n);
         hook(vm, "customConnected", &[e, Value::Bool(true)])?;
+    }
+    for n in films {
+        media_changed(vm, n, "in");
     }
     for n in scripts {
         super::load::script_connected(vm, n);
@@ -406,7 +426,7 @@ pub fn set_attr(vm: &mut Vm, id: NodeId, name: &str, value: Option<&str>) {
     let old = w.doc().attr(id, name).map(str::to_string);
     if old.as_deref() == value && !w.observing {
         // Still the same, but a picture is asked for again.
-        if !(name == "src" && w.doc().tag(id) == Some("img")) {
+        if !(name == "src" && matches!(w.doc().tag(id), Some("img" | "video" | "audio"))) {
             return;
         }
     }
@@ -438,6 +458,9 @@ pub fn set_attr(vm: &mut Vm, id: NodeId, name: &str, value: Option<&str>) {
     }
     if tag == "script" && name == "src" && value.is_some() && w.is_connected(id) {
         super::load::script_connected(vm, id);
+    }
+    if matches!(tag.as_str(), "video" | "audio") && name == "src" && value.is_some() {
+        media_changed(vm, id, "src");
     }
     let w = world(vm);
     let watched = w.customs.get(&tag as &str).is_some_and(|c| c.1.iter().any(|a| a == name));

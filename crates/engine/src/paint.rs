@@ -12,6 +12,7 @@ use crate::dom::NodeId;
 use crate::effects as pixels;
 use crate::image::{Bitmap, ImageCache};
 use crate::layout::{Child, Fragment, FragmentKind, Layout, Scrolls};
+use crate::media::{self, codec::Picture};
 use crate::style::ComputedStyle;
 use crate::text::{FontContext, PageFonts, Shaped, TextBackend};
 use std::rc::Rc;
@@ -44,6 +45,16 @@ impl Rect {
     }
     pub fn intersect(self, o: Rect) -> Rect {
         Rect { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) }
+    }
+    /// The smallest one with both inside.
+    pub fn union(self, o: Rect) -> Rect {
+        if self.is_empty() {
+            return o;
+        }
+        if o.is_empty() {
+            return self;
+        }
+        Rect { x0: self.x0.min(o.x0), y0: self.y0.min(o.y0), x1: self.x1.max(o.x1), y1: self.y1.max(o.y1) }
     }
     pub fn is_empty(self) -> bool {
         self.x0 >= self.x1 || self.y0 >= self.y1
@@ -88,13 +99,15 @@ pub struct Canvas<'a> {
     pub clip: Rect,
     /// Transparent layer with premultiplied alpha instead of an opaque buffer.
     layer: bool,
+    /// Where films were drawn. They change more often than everything else.
+    pub films: Vec<Rect>,
 }
 
 impl<'a> Canvas<'a> {
     pub fn new(pixels: &'a mut [u32], width: u32, height: u32) -> Self {
         assert!(pixels.len() >= width as usize * height as usize);
         let (width, height) = (width as i32, height as i32);
-        Canvas { pixels, width, height, clip: Rect::new(0, 0, width, height), layer: false }
+        Canvas { pixels, width, height, clip: Rect::new(0, 0, width, height), layer: false, films: Vec::new() }
     }
 
     /// Narrows the clip and returns the old one, to be restored by the caller.
@@ -225,6 +238,25 @@ impl<'a> Canvas<'a> {
                 }
             }
         }
+    }
+
+    /// A picture of a film that fills `to`.
+    fn film(&mut self, p: &Picture, to: Rect, frame: Option<(Rect, [f32; 4])>, opacity: f32) {
+        let area = to.intersect(self.clip);
+        if area.is_empty() {
+            return;
+        }
+        let alpha = if self.layer { 0xFF00_0000 } else { 0 };
+        if frame.is_none() && opacity >= 1.0 {
+            media::draw::draw(p, to, area, (self.pixels, self.width as usize), alpha);
+            return;
+        }
+        let (w, h) = ((area.x1 - area.x0) as u32, (area.y1 - area.y0) as u32);
+        let mut pixels = vec![0; w as usize * h as usize];
+        let to = Rect { x0: to.x0 - area.x0, y0: to.y0 - area.y0, x1: to.x1 - area.x0, y1: to.y1 - area.y0 };
+        media::draw::draw(p, to, Rect::new(0, 0, w as i32, h as i32), (&mut pixels, w as usize), 0xFF00_0000);
+        let b = Bitmap { width: w, height: h, pixels, opaque: true };
+        self.bitmap(&b, area.x0, area.y0, frame, opacity);
     }
 
     fn bitmap(&mut self, b: &Bitmap, x: i32, y: i32, frame: Option<(Rect, [f32; 4])>, opacity: f32) {
@@ -663,7 +695,15 @@ impl Pass<'_> {
         let (dx, dy) = (area.x0 as f32, area.y0 as f32);
         let (x, y) = (r.x / z - dx, r.y / z - dy);
         let pass = Pass { port: (self.port.0 / z - dy, self.port.1 / z - dy), scale: k, ..*self };
-        let mut layer = layer(area, |c| pass.stacking_context(c, f, x, y, 1.0, Vec::new()));
+        let mut films = false;
+        let mut layer = layer(area, |c| {
+            pass.stacking_context(c, f, x, y, 1.0, Vec::new());
+            films = !c.films.is_empty();
+        });
+        if films {
+            // Where exactly is hard to tell under effects.
+            canvas.films.push(canvas.clip);
+        }
         for filter in s.filter.iter().flat_map(|l| l.iter()) {
             match filter {
                 Filter::Blur(sigma) => pixels::blur(&mut layer, sigma * k),
@@ -882,7 +922,17 @@ impl Pass<'_> {
                     return;
                 }
                 let t = fit_object(&f.style, (data.width as f32, data.height as f32), r, self.scale);
-                if let Some(b) = self.images.get(data, (t.x1 - t.x0).max(0) as u32, (t.y1 - t.y0).max(0) as u32) {
+                if let Some(picture) = data.picture() {
+                    canvas.films.push(r.intersect(canvas.clip));
+                    if let Some(p) = picture {
+                        let radii = self.radii(f);
+                        let frame = radii.iter().any(|r| *r > 0.0).then_some((r, radii));
+                        let old = canvas.push_clip(r);
+                        canvas.film(&p, t, frame, opacity);
+                        canvas.clip = old;
+                    }
+                } else if let Some(b) = self.images.get(data, (t.x1 - t.x0).max(0) as u32, (t.y1 - t.y0).max(0) as u32)
+                {
                     let radii = self.radii(f);
                     let frame = radii.iter().any(|r| *r > 0.0).then_some((r, radii));
                     let old = canvas.push_clip(r);

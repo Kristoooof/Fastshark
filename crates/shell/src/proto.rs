@@ -354,6 +354,13 @@ pub enum Call {
         text: String,
     },
     /// `tab` for `sessionStorage`.
+    /// Some bytes of a film.
+    Part {
+        url: Url,
+        page: Url,
+        from: u64,
+        length: u64,
+    },
     /// Files of the databases of an origin.
     File {
         origin: String,
@@ -368,6 +375,7 @@ pub enum Call {
 wire!(enum Call {
     Get { url, kind, page, reload }, Fetch { url, method, headers, body, credentials, cors, page, reload },
     Cookies { page }, SetCookie { page, text }, Store { tab, call }, File { origin, job },
+    Part { url, page, from, length },
 });
 
 /// The kinds a page may ask for; documents are up to the browser.
@@ -407,6 +415,11 @@ pub enum Answer {
     },
     Failed(String),
     Text(String),
+    Part {
+        bytes: Blob,
+        whole: bool,
+        total: Option<u64>,
+    },
     Names(Vec<String>),
     Bytes(Blob),
     Number(u64),
@@ -416,7 +429,8 @@ pub enum Answer {
 
 wire!(enum Answer {
     Got { url, status, content_type, body, fresh_for },
-    Fetched { url, redirected, status, status_text, headers, body, opaque }, Failed(s), Text(s), Stored(a), Names(n), Bytes(b), Number(n), Refused,
+    Fetched { url, redirected, status, status_text, headers, body, opaque }, Failed(s), Text(s), Stored(a),
+    Names(n), Bytes(b), Number(n), Refused, Part { bytes, whole, total },
 });
 
 /// Memory of one process, in bytes.
