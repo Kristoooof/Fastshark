@@ -1,6 +1,6 @@
 {
   "most": 6,
-  "dolog": "A rajzvászon (Canvas) kész; most a CSS-animációk",
+  "dolog": "Animációk és munkaszálak kész; most a WebSocket és az IndexedDB",
   "lepesek": [
     {
       "nev": "Alap",
@@ -30,7 +30,7 @@
     {
       "nev": "Webalkalmazások",
       "suly": 20,
-      "kesz": 60
+      "kesz": 75
     },
     {
       "nev": "Videó és hang",
