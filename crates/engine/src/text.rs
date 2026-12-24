@@ -5,9 +5,9 @@
 //! process and used by all tabs.
 
 use crate::canvas::{Shape, op};
+use crate::fast::HashMap;
 use crate::style::ComputedStyle;
 use fontdb::{Database, FaceInfo, Family, Language, Query, Stretch, Style as FaceStyle, Weight};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
@@ -45,8 +45,22 @@ pub struct Shaped {
 }
 
 /// What layout needs from fonts; tests use a fake with fixed metrics.
+/// Shapes one text after the other in the same style.
+pub type Shaper<'a> = dyn FnMut(&str) -> Arc<Shaped> + 'a;
+
 pub trait TextBackend {
     fn shape(&self, text: &str, style: &ComputedStyle) -> Arc<Shaped>;
+
+    /// Runs `work`, which must not use the backend in any other way.
+    fn shape_many(&self, style: &ComputedStyle, work: &mut dyn FnMut(&mut Shaper)) {
+        work(&mut |t| self.shape(t, style));
+    }
+
+    /// Which fonts there are. Shaped texts can be used again while it stays.
+    fn fonts(&self) -> u64 {
+        0
+    }
+
     fn metrics(&self, style: &ComputedStyle) -> Metrics;
 }
 
@@ -172,6 +186,14 @@ pub struct PageFonts<'a> {
 impl TextBackend for PageFonts<'_> {
     fn shape(&self, text: &str, style: &ComputedStyle) -> Arc<Shaped> {
         self.context.lock().shape_cached(text, style, self.set)
+    }
+    fn shape_many(&self, style: &ComputedStyle, work: &mut dyn FnMut(&mut Shaper)) {
+        let mut i = self.context.lock();
+        let spec = i.spec(style, self.set);
+        work(&mut |t| i.shape_as(t, spec, style));
+    }
+    fn fonts(&self) -> u64 {
+        self.set.map_or(0, |s| s.id)
     }
     fn metrics(&self, style: &ComputedStyle) -> Metrics {
         let mut i = self.context.lock();
@@ -399,12 +421,12 @@ impl FontContext {
     /// Drops what can be made again, for pages that nobody looks at.
     pub fn forget(&self) {
         let mut i = self.lock();
-        (i.words, i.word_count) = (HashMap::new(), 0);
-        (i.glyphs, i.glyph_bytes) = (HashMap::new(), 0);
+        (i.words, i.word_count) = (HashMap::default(), 0);
+        (i.glyphs, i.glyph_bytes) = (HashMap::default(), 0);
     }
 
     fn with(db: Database) -> Self {
-        let mut names = HashMap::new();
+        let mut names = HashMap::default();
         for f in db.faces() {
             for (n, _) in &f.families {
                 names.entry(n.to_lowercase()).or_insert_with(|| n.clone());
@@ -414,16 +436,16 @@ impl FontContext {
             db,
             names,
             faces: Vec::new(),
-            face_index: HashMap::new(),
-            fallback: HashMap::new(),
-            web_index: HashMap::new(),
+            face_index: HashMap::default(),
+            fallback: HashMap::default(),
+            web_index: HashMap::default(),
             free_faces: Vec::new(),
             sets: Vec::new(),
-            specs: HashMap::new(),
+            specs: HashMap::default(),
             spec_list: Vec::new(),
-            words: HashMap::new(),
+            words: HashMap::default(),
             word_count: 0,
-            glyphs: HashMap::new(),
+            glyphs: HashMap::default(),
             glyph_bytes: 0,
             shape: ShapeContext::new(),
             scale: ScaleContext::new(),
@@ -482,6 +504,12 @@ impl TextBackend for FontContext {
         self.lock().shape_cached(text, style, None)
     }
 
+    fn shape_many(&self, style: &ComputedStyle, work: &mut dyn FnMut(&mut Shaper)) {
+        let mut i = self.lock();
+        let spec = i.spec(style, None);
+        work(&mut |t| i.shape_as(t, spec, style));
+    }
+
     fn metrics(&self, style: &ComputedStyle) -> Metrics {
         let mut i = self.lock();
         let spec = i.spec(style, None);
@@ -492,6 +520,10 @@ impl TextBackend for FontContext {
 impl Inner {
     fn shape_cached(&mut self, text: &str, style: &ComputedStyle, set: Option<&Arc<FontSet>>) -> Arc<Shaped> {
         let spec = self.spec(style, set);
+        self.shape_as(text, spec, style)
+    }
+
+    fn shape_as(&mut self, text: &str, spec: u32, style: &ComputedStyle) -> Arc<Shaped> {
         if let Some(s) = self.words.get(&spec).and_then(|w| w.get(text)) {
             return s.clone();
         }

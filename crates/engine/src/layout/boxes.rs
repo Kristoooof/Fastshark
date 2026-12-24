@@ -8,7 +8,7 @@ use crate::image::ImageData;
 use crate::style::{ComputedStyle, StyleTree};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub struct BoxNode {
     pub node: NodeId,
@@ -44,6 +44,8 @@ pub enum Item {
         text: String,
         node: NodeId,
         style: Arc<ComputedStyle>,
+        /// The words in it, once somebody has looked for them.
+        words: OnceLock<super::inline::Words>,
     },
     Open {
         node: NodeId,
@@ -238,7 +240,7 @@ impl Builder<'_> {
             if placeholder {
                 s.color = crate::css::color::Color(0xFF75_7575);
             }
-            let item = Item::Text { text: text.to_string(), node: id, style: Arc::new(s) };
+            let item = Item::Text { text: text.to_string(), node: id, style: Arc::new(s), words: OnceLock::new() };
             let mut b = BoxNode::new(id, style, BoxKind::Inline(vec![item]));
             b.center_content = true;
             b
@@ -399,7 +401,7 @@ impl Builder<'_> {
             let mut small = style.child();
             small.font_size *= 0.75;
             let text = if open { "▼\u{A0}" } else { "▶\u{A0}" }.to_string();
-            out.push(Piece::Inline(Item::Text { text, node: id, style: Arc::new(small) }));
+            out.push(Piece::Inline(Item::Text { text, node: id, style: Arc::new(small), words: OnceLock::new() }));
         }
         self.content(id, style, &mut Vec::new(), &mut out);
         self.wrap(id, style, out)
@@ -408,7 +410,7 @@ impl Builder<'_> {
     fn pseudo(&self, id: NodeId, p: Pseudo, open: &[(NodeId, Arc<ComputedStyle>)], out: &mut Vec<Piece>) {
         let Some(style) = self.styles.pseudo(id, p) else { return };
         let text = self.styles.generated(id, p).to_string();
-        let item = Item::Text { text, node: id, style: style.clone() };
+        let item = Item::Text { text, node: id, style: style.clone(), words: OnceLock::new() };
         if style.display == Display::Inline {
             out.push(Piece::Inline(Item::Open { node: id, style: style.clone() }));
             out.push(Piece::Inline(item));
@@ -432,7 +434,7 @@ impl Builder<'_> {
         for c in self.styles.flat.children(self.doc, id) {
             if let Some(t) = self.doc.text(c) {
                 let text = t.to_string();
-                out.push(Piece::Inline(Item::Text { text, node: c, style: style.clone() }));
+                out.push(Piece::Inline(Item::Text { text, node: c, style: style.clone(), words: OnceLock::new() }));
                 continue;
             }
             let Some(s) = self.styles.get(c) else { continue };
@@ -441,7 +443,12 @@ impl Builder<'_> {
                 Display::Contents => self.content(c, s, open, out),
                 _ if self.doc.tag(c) == Some("br") => out.push(Piece::Inline(Item::Break(s.clear))),
                 _ if self.doc.tag(c) == Some("wbr") => {
-                    out.push(Piece::Inline(Item::Text { text: "\u{200B}".into(), node: c, style: s.clone() }));
+                    out.push(Piece::Inline(Item::Text {
+                        text: "\u{200B}".into(),
+                        node: c,
+                        style: s.clone(),
+                        words: OnceLock::new(),
+                    }));
                 }
                 Display::Inline if !self.is_special(c) => {
                     out.push(Piece::Inline(Item::Open { node: c, style: s.clone() }));
@@ -529,7 +536,7 @@ impl Builder<'_> {
         let pseudo = |p: Pseudo, items: &mut Vec<Arc<BoxNode>>| {
             if let Some(s) = self.styles.pseudo(id, p).filter(|s| s.display != Display::None) {
                 let text = self.styles.generated(id, p).to_string();
-                let item = Item::Text { text, node: id, style: Arc::new(s.child()) };
+                let item = Item::Text { text, node: id, style: Arc::new(s.child()), words: OnceLock::new() };
                 items.push(Arc::new(BoxNode::new(id, &blockify(s), BoxKind::Inline(vec![item]))));
             }
         };
@@ -537,7 +544,8 @@ impl Builder<'_> {
         for c in self.styles.flat.children(self.doc, id) {
             if let Some(t) = self.doc.text(c) {
                 if !is_blank(t) {
-                    let item = Item::Text { text: t.to_string(), node: c, style: style.clone() };
+                    let item =
+                        Item::Text { text: t.to_string(), node: c, style: style.clone(), words: OnceLock::new() };
                     items.push(self.anonymous(id, style, vec![item]));
                 }
                 continue;

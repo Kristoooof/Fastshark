@@ -2,7 +2,7 @@
 
 use super::{World, hook, world};
 use crate::css::selector::{self, Selector};
-use crate::dom::{Document, Finder, NodeId};
+use crate::dom::{Document, Finder, Mark, NodeId};
 use crate::html;
 
 use fastshark_js::heap::Flags;
@@ -1189,7 +1189,8 @@ fn closest(vm: &mut Vm, c: Call) -> Res {
 fn by_tag(vm: &mut Vm, c: Call) -> Res {
     let (id, tag) = (this(vm, c)?, arg_name(vm, c)?);
     let doc = world(vm).doc();
-    let hit = |n: &NodeId| doc.tag(*n).is_some_and(|t| tag == "*" || t == tag);
+    let f = Finder::new(doc, Mark::Tag(&tag));
+    let hit = |n: &NodeId| if tag == "*" { doc.is_element(*n) } else { f.has(*n) };
     let all: Vec<_> = doc.descendants(id).filter(hit).collect();
     Ok(list(vm, &all, true))
 }
@@ -1198,8 +1199,12 @@ fn by_class(vm: &mut Vm, c: Call) -> Res {
     let (id, names) = (this(vm, c)?, arg_text(vm, c, 0)?);
     let names: Vec<&str> = names.split_ascii_whitespace().collect();
     let doc = world(vm).doc();
+    let first = Finder::new(doc, Mark::Class(names.first().copied().unwrap_or(" ")));
     let has = |n: &NodeId| {
-        !names.is_empty() && doc.attr(*n, "class").is_some_and(|c| names.iter().all(|x| selector::has_class(c, x)))
+        if !first.has(*n) {
+            return false;
+        }
+        names.len() == 1 || doc.attr(*n, "class").is_some_and(|c| names.iter().all(|x| selector::has_class(c, x)))
     };
     let all: Vec<_> = doc.descendants(id).filter(has).collect();
     Ok(list(vm, &all, true))
@@ -1566,7 +1571,13 @@ pub fn changed_slots(vm: &mut Vm, _: Call) -> Res {
 pub fn deep_tags(vm: &mut Vm, c: Call) -> Res {
     let (root, name) = (arg_node(vm, c, 0)?, arg_text(vm, c, 1)?);
     let doc = world(vm).doc();
-    let all: Vec<NodeId> = doc.deep(root).into_iter().filter(|n| doc.tag(*n) == Some(&name)).collect();
+    // Pages with many elements of their own ask this for each of them.
+    let f = Finder::new(doc, Mark::Tag(&name));
+    let all: Vec<NodeId> = if doc.has_shadows() {
+        doc.deep(root).into_iter().filter(|n| f.has(*n)).collect()
+    } else {
+        doc.descendants(root).filter(|n| f.has(*n)).collect()
+    };
     let all = all.into_iter().map(|n| wrap(vm, n)).collect();
     Ok(Value::Obj(vm.new_array(all)))
 }

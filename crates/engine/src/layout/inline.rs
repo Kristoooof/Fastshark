@@ -5,7 +5,8 @@ use super::{Child, Ctx, Edges, Fragment, FragmentKind, Inner, Out, Pending, Spac
 use crate::css::property::{Bidi, Clear, Float, LineHeight, TextAlign, TextTransform, VerticalAlign, WhiteSpace};
 use crate::dom::NodeId;
 use crate::style::ComputedStyle;
-use crate::text::{Metrics, Shaped};
+use crate::text::{Metrics, Shaped, Shaper};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 enum Kind<'a> {
@@ -73,11 +74,11 @@ fn segments(word: &str) -> Vec<&str> {
     out
 }
 
-fn transform(text: &str, t: TextTransform) -> String {
+fn transform(text: &str, t: TextTransform) -> Cow<'_, str> {
     match t {
-        TextTransform::None => text.to_string(),
-        TextTransform::Upper => text.to_uppercase(),
-        TextTransform::Lower => text.to_lowercase(),
+        TextTransform::None => text.into(),
+        TextTransform::Upper => text.to_uppercase().into(),
+        TextTransform::Lower => text.to_lowercase().into(),
         TextTransform::Capitalize => {
             let mut start = true;
             let mut out = String::with_capacity(text.len());
@@ -89,7 +90,7 @@ fn transform(text: &str, t: TextTransform) -> String {
                 }
                 start = !c.is_alphanumeric() && c != '\'' && c != '’';
             }
-            out
+            out.into()
         }
     }
 }
@@ -172,7 +173,7 @@ fn levels(b: &BoxNode, items: &[Item]) -> Option<Levels> {
             Item::Text { text, style, .. } => {
                 let newlines = matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine);
                 let text = transform(text, style.text_transform);
-                all.push_str(&if newlines { text } else { text.replace(['\n', '\r'], " ") });
+                all.push_str(&if newlines { text } else { text.replace(['\n', '\r'], " ").into() });
             }
             Item::Open { style, .. } => all.push_str(isolation(style).0),
             Item::Close { style } => all.push_str(isolation(style).1),
@@ -237,6 +238,124 @@ fn edge_levels(tokens: &mut [Token], base: u8, width: f32) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordKind {
+    Word,
+    /// Collapsible at line ends.
+    Space,
+    PreservedSpace,
+    Break,
+}
+
+struct Word {
+    /// Everything but breaks has it.
+    shaped: Option<Arc<Shaped>>,
+    width: f32,
+    kind: WordKind,
+    break_before: bool,
+    level: u8,
+}
+
+/// A text as words, which stay the same however wide the lines are.
+pub struct Words {
+    fonts: u64,
+    from: (bool, bool),
+    to: (bool, bool),
+    all: Vec<Word>,
+}
+
+fn split(shape: &mut Shaper, text: &str, style: &ComputedStyle, levels: Option<&[u8]>, base: u8, out: &mut Words) {
+    let text = transform(text, style.text_transform);
+    let preserve = matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
+    let newlines = preserve || style.white_space == WhiteSpace::PreLine;
+    let wrap = wraps(style);
+    let space = shape(" ");
+    let (mut after_space, mut opportunity) = out.from;
+    let level_at = |i: usize| levels.map_or(0, |l| l.get(i).copied().unwrap_or(base));
+    let mut push = |kind, shaped, width, break_before, level| {
+        out.all.push(Word { shaped, width, kind, break_before, level });
+    };
+    let is_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C');
+    // Fonts may tighten the space after a word, as in "1.2, 1.3".
+    let mut kerned: Option<f32> = None;
+    let mut rest = &*text;
+    while let Some(c) = rest.chars().next() {
+        let at = text.len() - rest.len();
+        if c == '\n' && newlines {
+            push(WordKind::Break, None, 0.0, false, base);
+            (after_space, opportunity) = (true, false);
+            rest = &rest[1..];
+        } else if is_space(c) {
+            if preserve {
+                let n = if c == '\t' { 8 } else { 1 };
+                for _ in 0..n {
+                    push(WordKind::PreservedSpace, Some(space.clone()), space.width, false, level_at(at));
+                }
+                rest = &rest[1..];
+                after_space = false;
+            } else {
+                let end = rest.find(|c: char| !is_space(c) || c == '\n' && newlines).unwrap_or(rest.len());
+                rest = &rest[end..];
+                if !after_space {
+                    let width = kerned.take().unwrap_or(space.width);
+                    push(WordKind::Space, Some(space.clone()), width, false, level_at(at));
+                }
+                after_space = true;
+            }
+            opportunity |= wrap;
+        } else {
+            let end = rest.find(is_space).unwrap_or(rest.len());
+            let mut next = at;
+            for (i, whole) in segments(&rest[..end]).into_iter().enumerate() {
+                let seg = whole.trim_matches('\u{200B}');
+                let seg_at = next + (whole.len() - whole.trim_start_matches('\u{200B}').len());
+                next += whole.len();
+                let brk = opportunity || i > 0 && wrap;
+                opportunity = false;
+                if seg.is_empty() {
+                    opportunity = wrap;
+                    continue;
+                }
+                let parts = pieces(seg, levels.map(|l| &l[seg_at.min(l.len())..]));
+                for (part, (seg, level)) in parts.into_iter().enumerate() {
+                    let brk = brk && part == 0;
+                    let shaped = shape_piece(shape, seg, level);
+                    let width = shaped.width;
+                    push(WordKind::Word, Some(shaped), width, brk, level);
+                }
+            }
+            if rest[..end].ends_with('\u{200B}') {
+                opportunity = wrap;
+            }
+            after_space = false;
+            if let Some(last) = rest[..end].chars().next_back().filter(|_| end < rest.len())
+                && !last.is_alphanumeric()
+            {
+                let one = last.to_string();
+                let pair = shape(&format!("{one} ")).width;
+                kerned = Some(pair - shape(&one).width);
+            } else {
+                kerned = None;
+            }
+            rest = &rest[end..];
+        }
+    }
+    out.to = (after_space, opportunity);
+}
+
+/// Single marks in right-to-left text show their mirror image.
+fn shape_piece(shape: &mut Shaper, text: &str, level: u8) -> Arc<Shaped> {
+    let mut chars = text.chars();
+    if level % 2 == 1
+        && let (Some(c), None) = (chars.next(), chars.next())
+        && crate::bidi::mirror(c) != c
+    {
+        let s = shape(crate::bidi::mirror(c).encode_utf8(&mut [0; 4]));
+        return Arc::new(Shaped { text: text.into(), glyphs: s.glyphs.clone(), ..*s });
+    }
+    shape(text)
+}
+
 impl<'a> Ctx<'a> {
     fn tokenize(
         &self,
@@ -259,89 +378,45 @@ impl<'a> Ctx<'a> {
             let levels = levels.as_ref().map(|l| &l.of[l.starts[index].min(l.of.len())..]);
             let level_at = |i: usize| levels.map_or(0, |l| l.get(i).copied().unwrap_or(base));
             match item {
-                Item::Text { text, node, style } => {
-                    let text = transform(text, style.text_transform);
-                    let preserve = matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
-                    let newlines = preserve || style.white_space == WhiteSpace::PreLine;
-                    let wrap = wraps(style);
-                    let space = self.text.shape(" ", style);
+                Item::Text { text, node, style, words } => {
+                    let from = (after_space, opportunity);
+                    let fonts = self.text.fonts();
+                    let new;
+                    let words = match levels {
+                        None => {
+                            let w = words.get_or_init(|| self.words(text, style, fonts, from, None, base));
+                            if w.fonts == fonts && w.from == from {
+                                w
+                            } else {
+                                new = self.words(text, style, fonts, from, None, base);
+                                &new
+                            }
+                        }
+                        l => {
+                            new = self.words(text, style, fonts, from, l, base);
+                            &new
+                        }
+                    };
+                    (after_space, opportunity) = words.to;
+                    let breaks = style.break_word && wraps(style) && !measure;
                     let mut push = |kind, width, break_before, level| {
                         out.push(Token { kind, width, node: *node, style, break_before, level });
                     };
-                    let is_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C');
-                    // Fonts may tighten the space after a word, as in "1.2, 1.3".
-                    let mut kerned: Option<f32> = None;
-                    let mut rest = text.as_str();
-                    while let Some(c) = rest.chars().next() {
-                        let at = text.len() - rest.len();
-                        if c == '\n' && newlines {
-                            push(Kind::Break(Clear::None), 0.0, false, base);
-                            (after_space, opportunity) = (true, false);
-                            rest = &rest[1..];
-                        } else if is_space(c) {
-                            if preserve {
-                                let n = if c == '\t' { 8 } else { 1 };
-                                for _ in 0..n {
-                                    let kind = Kind::Space { shaped: space.clone(), preserved: true };
-                                    push(kind, space.width, false, level_at(at));
+                    for w in &words.all {
+                        let kind = match (&w.shaped, w.kind) {
+                            (Some(s), WordKind::Word) if breaks && w.width > width => {
+                                let mut buf = [0; 4];
+                                for (n, c) in s.text.chars().enumerate() {
+                                    let g = self.text.shape(c.encode_utf8(&mut buf), style);
+                                    push(Kind::Word(g.clone()), g.width, w.break_before || n > 0, w.level);
                                 }
-                                rest = &rest[1..];
-                                after_space = false;
-                            } else {
-                                let end =
-                                    rest.find(|c: char| !is_space(c) || c == '\n' && newlines).unwrap_or(rest.len());
-                                rest = &rest[end..];
-                                if !after_space {
-                                    let width = kerned.take().unwrap_or(space.width);
-                                    let kind = Kind::Space { shaped: space.clone(), preserved: false };
-                                    push(kind, width, false, level_at(at));
-                                }
-                                after_space = true;
+                                continue;
                             }
-                            opportunity |= wrap;
-                        } else {
-                            let end = rest.find(is_space).unwrap_or(rest.len());
-                            let mut next = at;
-                            for (i, whole) in segments(&rest[..end]).into_iter().enumerate() {
-                                let seg = whole.trim_matches('\u{200B}');
-                                let seg_at = next + (whole.len() - whole.trim_start_matches('\u{200B}').len());
-                                next += whole.len();
-                                let brk = opportunity || i > 0 && wrap;
-                                opportunity = false;
-                                if seg.is_empty() {
-                                    opportunity = wrap;
-                                    continue;
-                                }
-                                let parts = pieces(seg, levels.map(|l| &l[seg_at.min(l.len())..]));
-                                for (part, (seg, level)) in parts.into_iter().enumerate() {
-                                    let brk = brk && part == 0;
-                                    let shaped = self.shape_piece(seg, style, level);
-                                    if shaped.width > width && style.break_word && wrap && !measure {
-                                        let mut buf = [0; 4];
-                                        for (n, c) in seg.chars().enumerate() {
-                                            let g = self.text.shape(c.encode_utf8(&mut buf), style);
-                                            push(Kind::Word(g.clone()), g.width, brk || n > 0, level);
-                                        }
-                                    } else {
-                                        push(Kind::Word(shaped.clone()), shaped.width, brk, level);
-                                    }
-                                }
-                            }
-                            if rest[..end].ends_with('\u{200B}') {
-                                opportunity = wrap;
-                            }
-                            after_space = false;
-                            if let Some(last) = rest[..end].chars().next_back().filter(|_| end < rest.len())
-                                && !last.is_alphanumeric()
-                            {
-                                let one = last.to_string();
-                                let pair = self.text.shape(&format!("{one} "), style).width;
-                                kerned = Some(pair - self.text.shape(&one, style).width);
-                            } else {
-                                kerned = None;
-                            }
-                            rest = &rest[end..];
-                        }
+                            (Some(s), WordKind::Word) => Kind::Word(s.clone()),
+                            (Some(s), k) => Kind::Space { shaped: s.clone(), preserved: k == WordKind::PreservedSpace },
+                            (None, _) => Kind::Break(Clear::None),
+                        };
+                        push(kind, w.width, w.break_before, w.level);
                     }
                 }
                 Item::Open { node, style } => {
@@ -429,17 +504,22 @@ impl<'a> Ctx<'a> {
         out
     }
 
-    /// Single marks in right-to-left text show their mirror image.
-    fn shape_piece(&self, text: &str, style: &ComputedStyle, level: u8) -> Arc<Shaped> {
-        let mut chars = text.chars();
-        if level % 2 == 1
-            && let (Some(c), None) = (chars.next(), chars.next())
-            && crate::bidi::mirror(c) != c
-        {
-            let s = self.text.shape(crate::bidi::mirror(c).encode_utf8(&mut [0; 4]), style);
-            return Arc::new(Shaped { text: text.into(), glyphs: s.glyphs.clone(), ..*s });
-        }
-        self.text.shape(text, style)
+    /// Splits a text into words. `from` and the result's `to` say whether a
+    /// space or the start of a line comes before, and whether a line may end
+    /// there.
+    fn words(
+        &self,
+        text: &str,
+        style: &ComputedStyle,
+        fonts: u64,
+        from: (bool, bool),
+        levels: Option<&[u8]>,
+        base: u8,
+    ) -> Words {
+        let mut out = Words { fonts, from, to: from, all: Vec::new() };
+        self.text.shape_many(style, &mut |shape| split(shape, text, style, levels, base, &mut out));
+        out.all.shrink_to_fit();
+        out
     }
 
     pub(super) fn inline_intrinsic(&self, b: &'a BoxNode, items: &'a [Item]) -> (f32, f32) {
