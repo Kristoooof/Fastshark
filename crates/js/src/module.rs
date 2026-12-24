@@ -214,7 +214,7 @@ impl Vm {
                 self.run_until(p);
             }
         }
-        let f = self.closure_from(code, Default::default());
+        let f = self.closure_from(code);
         let r = self.call(&Value::Obj(f), Value::Undefined, &[]);
         match r {
             Ok(v) => {

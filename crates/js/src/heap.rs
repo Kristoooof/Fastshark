@@ -253,13 +253,29 @@ const NURSERY: usize = 1 << 20;
 const TEXT_ROOM: usize = 64 << 20;
 
 impl Heap {
-    pub(crate) const OBJECTS: usize = std::mem::offset_of!(Heap, objects);
-    pub(crate) const CELLS: usize = std::mem::offset_of!(Heap, cells);
-
     /// Size of a cell, and where its value is.
     pub(crate) fn cell_layout() -> Option<(i64, i32)> {
         (size_of::<Option<Cell>>() == size_of::<Cell>())
             .then_some((size_of::<Cell>() as i64, std::mem::offset_of!(Cell, value) as i32))
+    }
+
+    /// Where the objects and the shared variables are.
+    pub(crate) fn places(&self) -> (usize, usize) {
+        (self.objects.as_ptr() as usize, self.cells.as_ptr() as usize)
+    }
+
+    /// Where the dictionary of an object is, where its entries are in there, and
+    /// of an entry its size and the places of its key and its value.
+    pub(crate) fn dictionary_places() -> Option<[i32; 5]> {
+        type Entry = (Key, Flags, Value);
+        // Otherwise there is something in front.
+        (size_of::<Option<Entry>>() == size_of::<Entry>()).then_some([
+            std::mem::offset_of!(Object, dictionary) as i32,
+            std::mem::offset_of!(Dictionary, entries) as i32,
+            size_of::<Entry>() as i32,
+            std::mem::offset_of!(Entry, 0) as i32,
+            std::mem::offset_of!(Entry, 2) as i32,
+        ])
     }
 
     /// Where an object says whether it can have more properties.

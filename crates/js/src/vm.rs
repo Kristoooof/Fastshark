@@ -410,7 +410,9 @@ impl Vm {
         {
             noted = true;
             if let Some(l) = self.frames.last().map(|f| f.code) {
-                l.heat.note_call(pc, f, &self.heap);
+                if l.heat.note_call(pc, f, &self.heap) {
+                    self.heap.keep(f);
+                }
             }
             argc = self.straighten(argc)?;
         }
@@ -424,7 +426,9 @@ impl Vm {
             let linked = CodeRef::of(l);
             let caller = self.frames.last().map(|f| f.code);
             if let Some(l) = caller.filter(|_| !noted) {
-                l.heat.note_call(pc, f, &self.heap);
+                if l.heat.note_call(pc, f, &self.heap) {
+                    self.heap.keep(f);
+                }
             }
             let v = if is_new {
                 self.stack.insert(at + 1, Value::Empty);
@@ -440,7 +444,9 @@ impl Vm {
         }
         let f = self.stack[at].clone();
         if let (Value::Obj(o), Some(l), false) = (&f, self.frames.last().map(|f| f.code), noted) {
-            l.heat.note_call(pc, *o, &self.heap);
+            if l.heat.note_call(pc, *o, &self.heap) {
+                self.heap.keep(*o);
+            }
         }
         let ok = if is_new { self.is_constructor(&f) } else { self.is_callable(&f) };
         if !ok {
@@ -925,7 +931,7 @@ impl Vm {
     pub fn run_code(&mut self, code: &Arc<Code>) -> Res {
         self.declare_globals(code)?;
         let code = self.link(code, None);
-        let f = self.closure_from(code, Rc::default());
+        let f = self.closure_from(code);
         let this = Value::Obj(self.global);
         self.call(&Value::Obj(f), this, &[])
     }
@@ -955,16 +961,23 @@ impl Vm {
         Ok(())
     }
 
-    pub fn closure_from(&mut self, code: Rc<Unlinked>, captures: Rc<[CellId]>) -> Obj {
-        let c = &code.code;
+    pub fn closure_from(&mut self, code: Rc<Unlinked>) -> Obj {
+        let c = Closure::new(code, 0, |_| CellId(0));
+        self.function_of(c)
+    }
+
+    #[inline(always)]
+    fn function_of(&mut self, f: Box<Closure>) -> Obj {
+        let c = &f.code.code;
         let p = match (c.is_async, c.is_generator) {
             (false, false) => Proto::Function,
             (true, false) => Proto::AsyncFunction,
             (false, true) => Proto::GeneratorFunction,
             (true, true) => Proto::AsyncGeneratorFunction,
         };
-        let f = self.new_object(p, Kind::Function(Box::new(Closure { code, captures, home: None, fields: None })));
+        let f = self.make(p, Kind::Function(f));
         self.heap.get_mut(f).lazy = true;
+        self.keep(Value::Obj(f));
         f
     }
 
@@ -2731,7 +2744,9 @@ impl Vm {
                         return Err(self.not_callable(&linked, at));
                     }
                     if let Value::Obj(f) = self.stack[at] {
-                        linked.heat.note_call(self.pc - 1, f, &self.heap);
+                        if linked.heat.note_call(self.pc - 1, f, &self.heap) {
+                            self.heap.keep(f);
+                        }
                         if !ONCE
                             && let Kind::Function(c) = self.heap.kind(f)
                             && let Some(l) = c.code.linked.get()
@@ -2789,7 +2804,9 @@ impl Vm {
                         return Err(self.type_error(&format!("{what} is not a constructor")));
                     }
                     if let Value::Obj(f) = &f {
-                        linked.heat.note_call(self.pc - 1, *f, &self.heap);
+                        if linked.heat.note_call(self.pc - 1, *f, &self.heap) {
+                            self.heap.keep(*f);
+                        }
                     }
                     self.stack.insert(at + 1, Value::Empty);
                     linked.heat.note(self.pc - 1, seen::OBJ);
@@ -3170,12 +3187,12 @@ impl Vm {
                 linked.children[i].get_or_init(|| c).clone()
             }
         };
-        let captures = child.code.captures.iter().map(|c| match *c {
+        let code = child.code.clone();
+        let f = Closure::new(child, code.captures.len(), |i| match code.captures[i] {
             Capture::Local(s) => self.local_cell(s),
             Capture::Up(u) => self.upper_cell(u),
         });
-        let captures = captures.collect();
-        self.closure_from(child, captures)
+        self.function_of(f)
     }
 
     fn make_class(&mut self, linked: &Linked, i: u32, derived: bool, parent: &Value) -> Res<(Obj, Obj)> {

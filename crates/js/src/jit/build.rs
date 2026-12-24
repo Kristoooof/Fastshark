@@ -18,7 +18,7 @@ use crate::value::{Obj, Value as Js};
 use crate::vm::{LEXICAL, Vm};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I8, I32, I64};
-use cranelift_codegen::ir::{AbiParam, Block, Function, InstBuilder, MemFlags, SigRef, Signature, Value};
+use cranelift_codegen::ir::{AbiParam, AliasRegion, Block, Function, InstBuilder, MemFlags, SigRef, Signature, Value};
 use cranelift_codegen::isa::{CallConv, TargetIsa};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use std::collections::BTreeMap;
@@ -29,6 +29,8 @@ pub const REFUSED: i64 = 0;
 pub const WRONG: i64 = 1;
 /// The interpreter goes on because it has to do the next instruction.
 pub const GO_ON: i64 = 2;
+/// The same, but it was expected to be able to do it.
+pub const BUMP: i64 = 5;
 pub const ERROR: i64 = 3;
 /// The function has returned; the value is in `Vm::result`.
 pub const DONE: i64 = 4;
@@ -159,6 +161,9 @@ pub struct Builder<'a, 'b> {
     offset: Variable,
     /// Variables of outer functions.
     captures: Variable,
+    /// How many rounds loops still have before the interpreter looks after
+    /// everything. In memory it would be the slowest part of a short loop.
+    rounds: Variable,
 
     locals: Vec<Var>,
     stack: Vec<V>,
@@ -170,6 +175,7 @@ pub struct Builder<'a, 'b> {
     skip: bool,
     leads: Vec<bool>,
     log: bool,
+    smooth: bool,
     pub shapes_used: Vec<u32>,
     pub objects_used: Vec<Obj>,
 }
@@ -180,10 +186,19 @@ fn mem() -> MemFlags {
     MemFlags::trusted()
 }
 
+/// The variables of the function, which nothing else refers to except what is
+/// called.
+fn own() -> MemFlags {
+    MemFlags::trusted().with_alias_region(Some(AliasRegion::Vmctx))
+}
+
 pub struct Plan {
     /// Where the code can be entered for sure, and what is known there.
     pub entries: Vec<(usize, Shape)>,
     pub range: (usize, usize),
+    /// Whether what is not expected ends the code, instead of a call in the
+    /// middle of it. Then the variables of a loop can stay in registers.
+    pub smooth: bool,
 }
 
 pub fn shape_of(values: &[Js], locals: usize, prefer_int: bool) -> Shape {
@@ -258,6 +273,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         shapes: &'a mut BTreeMap<usize, Shape>,
     ) -> Self {
         let [vm_ptr, frame, offset, captures] = [I64; 4].map(|t| b.declare_var(t));
+        let rounds = b.declare_var(I32);
         Builder {
             b,
             vm,
@@ -276,6 +292,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             frame,
             offset,
             captures,
+            rounds,
             locals: Vec::new(),
             stack: Vec::new(),
             exits: Vec::new(),
@@ -284,6 +301,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             skip: false,
             leads: Vec::new(),
             log: super::logs(),
+            smooth: plan.smooth,
             shapes_used: Vec::new(),
             objects_used: Vec::new(),
         }
@@ -330,6 +348,8 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.b.def_var(self.vm_ptr, params[0]);
         self.b.def_var(self.offset, params[1]);
         self.b.def_var(self.captures, params[3]);
+        let rounds = self.b.ins().iconst(I32, 4096);
+        self.b.def_var(self.rounds, rounds);
         self.reload_frame();
         self.b.ins().jump(gate, &[]);
         let (leads, entries) = self.leaders(plan);
@@ -538,8 +558,14 @@ impl<'a, 'b> Builder<'a, 'b> {
     /// Goes to `pc` if `yes`, and to the next instruction otherwise. `then`
     /// changes the state on the way to `pc`.
     fn branch(&mut self, yes: Value, pc: usize, then: impl FnOnce(&mut Self)) -> Result<(), Failed> {
+        self.branch_on(yes, true, pc, then)
+    }
+
+    /// Goes to `pc` if `c` is as wanted.
+    fn branch_on(&mut self, c: Value, want: bool, pc: usize, then: impl FnOnce(&mut Self)) -> Result<(), Failed> {
         let (away, on) = (self.b.create_block(), self.b.create_block());
-        self.b.ins().brif(yes, away, &[], on, &[]);
+        let (yes, no) = if want { (away, on) } else { (on, away) };
+        self.b.ins().brif(c, yes, &[], no, &[]);
         self.b.switch_to_block(away);
         let before = (self.locals.clone(), self.stack.clone());
         then(self);
@@ -622,15 +648,15 @@ impl<'a, 'b> Builder<'a, 'b> {
     fn load_words(&mut self, slot: usize) -> (Value, Value) {
         let f = self.b.use_var(self.frame);
         let at = slot as i32 * 16;
-        (self.b.ins().load(I64, mem(), f, at), self.b.ins().load(I64, mem(), f, at + 8))
+        (self.b.ins().load(I64, own(), f, at), self.b.ins().load(I64, own(), f, at + 8))
     }
 
     fn store_words(&mut self, slot: usize, (a, b): (Value, Option<Value>)) {
         let f = self.b.use_var(self.frame);
         let at = slot as i32 * 16;
-        self.b.ins().store(mem(), a, f, at);
+        self.b.ins().store(own(), a, f, at);
         if let Some(b) = b {
-            self.b.ins().store(mem(), b, f, at + 8);
+            self.b.ins().store(own(), b, f, at + 8);
         }
     }
 
@@ -946,7 +972,8 @@ impl<'a, 'b> Builder<'a, 'b> {
                 _ => self.b.ins().smul_overflow(x, y),
             };
             let mut bad = over;
-            if op == Op::Mul {
+            let is_positive = |v: V| matches!(v, V::Const(c) if c > 0);
+            if op == Op::Mul && !is_positive(a) && !is_positive(b) {
                 // Zero may be negative.
                 let zero = self.b.ins().icmp_imm(IntCC::Equal, r, 0);
                 let sign = self.b.ins().bor(x, y);
@@ -1326,14 +1353,18 @@ impl<'a, 'b> Builder<'a, 'b> {
 
         self.b.switch_to_block(slow);
         (self.locals, self.stack) = state;
-        self.miss(taken, 1);
-        self.expect();
-        let i = self.stack.len() - 1;
-        let args: Vec<_> = match self.stack[i] {
-            V::Num(v) | V::Bool(v) | V::Obj(v) => vec![v.into()],
-            _ => Vec::new(),
-        };
-        self.b.ins().jump(done, &args);
+        if self.smooth {
+            self.leave(self.pc, BUMP);
+        } else {
+            self.miss(taken, 1);
+            self.expect();
+            let i = self.stack.len() - 1;
+            let args: Vec<_> = match self.stack[i] {
+                V::Num(v) | V::Bool(v) | V::Obj(v) => vec![v.into()],
+                _ => Vec::new(),
+            };
+            self.b.ins().jump(done, &args);
+        }
 
         self.b.switch_to_block(done);
         (self.locals, self.stack) = after;
@@ -1349,8 +1380,8 @@ impl<'a, 'b> Builder<'a, 'b> {
 
     /// The address of an object.
     fn object(&mut self, o: Value) -> Value {
-        let vm = self.b.use_var(self.vm_ptr);
-        let all = self.b.ins().load(I64, mem(), vm, self.l.objects);
+        // They never move.
+        let all = self.b.ins().iconst(I64, self.vm.heap.places().0 as i64);
         let i = self.b.ins().uextend(I64, o);
         let at = self.b.ins().imul_imm(i, self.l.object_size);
         self.b.ins().iadd(all, at)
@@ -1431,6 +1462,24 @@ impl<'a, 'b> Builder<'a, 'b> {
         let site = self.linked.sites[i as usize].get();
         let ok = self.b.ins().icmp_imm(IntCC::Equal, o, i64::from(site.holder as i32));
         self.or_else(ok, slow);
+        // The caller checks for the one type there was so far, which an empty
+        // entry does not have.
+        if let (Some([dictionary, entries, size, key, value]), Some(_)) = (self.l.dictionary, seen::one(self.note())) {
+            let l = self.l;
+            let at = self.object(o);
+            let d = self.b.ins().load(I64, mem(), at, dictionary);
+            self.or_else(d, slow);
+            let n = self.b.ins().load(I64, mem(), d, entries + l.vec_len);
+            let ok = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThan, n, i64::from(site.slot));
+            self.or_else(ok, slow);
+            let all = self.b.ins().load(I64, mem(), d, entries + l.vec_ptr);
+            let at = self.b.ins().iadd_imm(all, i64::from(site.slot) * i64::from(size));
+            let have = self.b.ins().load(I32, mem(), at, key);
+            let want = self.linked.keys[i as usize].number();
+            let ok = self.b.ins().icmp_imm(IntCC::Equal, have, i64::from(want as i32));
+            self.or_else(ok, slow);
+            return (self.b.ins().load(I64, mem(), at, value), self.b.ins().load(I64, mem(), at, value + 8));
+        }
         let vm = self.b.use_var(self.vm_ptr);
         let o = self.b.ins().uextend(I64, o);
         let key = self.b.ins().iconst(I64, i64::from(self.linked.keys[i as usize].number()));
@@ -1682,15 +1731,19 @@ impl<'a, 'b> Builder<'a, 'b> {
 
         self.b.switch_to_block(slow);
         (self.locals, self.stack) = state;
-        self.miss(1, 2);
-        let home = self.home(top);
-        let (a, _) = self.load_words(home);
-        let tag = self.tag_of(a);
-        let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(self.l.obj));
-        let e = self.exit(self.pc + 1, WRONG);
-        self.or_else(ok, e);
-        let x = self.high(a);
-        self.b.ins().jump(done, &[x.into()]);
+        if self.smooth {
+            self.leave(self.pc, BUMP);
+        } else {
+            self.miss(1, 2);
+            let home = self.home(top);
+            let (a, _) = self.load_words(home);
+            let tag = self.tag_of(a);
+            let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(self.l.obj));
+            let e = self.exit(self.pc + 1, WRONG);
+            self.or_else(ok, e);
+            let x = self.high(a);
+            self.b.ins().jump(done, &[x.into()]);
+        }
         self.b.switch_to_block(done);
         (self.locals, self.stack) = after;
     }
@@ -1769,8 +1822,12 @@ impl<'a, 'b> Builder<'a, 'b> {
         let after = (self.locals.clone(), self.stack.clone());
         self.b.switch_to_block(slow);
         (self.locals, self.stack) = state;
-        self.miss(2, 1);
-        self.b.ins().jump(done, &[]);
+        if self.smooth {
+            self.leave(self.pc, BUMP);
+        } else {
+            self.miss(2, 1);
+            self.b.ins().jump(done, &[]);
+        }
         self.b.switch_to_block(done);
         (self.locals, self.stack) = after;
     }
@@ -1861,26 +1918,30 @@ impl<'a, 'b> Builder<'a, 'b> {
 
         self.b.switch_to_block(slow);
         (self.locals, self.stack) = state;
-        let argc = if slowly == Helper::Step { 0 } else { taken - 2 };
-        self.heavy(slowly, argc);
-        self.after_step(taken, 1);
-        let home = self.home(n - taken);
-        let (a, b) = self.load_words(home);
-        let tag = self.tag_of(a);
-        let want = i64::from(self.tag(ty));
-        let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, want);
-        let e = self.exit(self.pc + 1, WRONG);
-        self.or_else(ok, e);
-        let x = match self.unpack(ty, a, b) {
-            V::Num(f) if ty == Ty::Int => {
-                let (i, ok) = self.exact_int(f);
-                self.or_else(ok, e);
-                i
-            }
-            V::Num(v) | V::Bool(v) | V::Obj(v) => v,
-            _ => unreachable!("only for these types"),
-        };
-        self.b.ins().jump(done, &[x.into()]);
+        if self.smooth {
+            self.leave(self.pc, BUMP);
+        } else {
+            let argc = if slowly == Helper::Step { 0 } else { taken - 2 };
+            self.heavy(slowly, argc);
+            self.after_step(taken, 1);
+            let home = self.home(n - taken);
+            let (a, b) = self.load_words(home);
+            let tag = self.tag_of(a);
+            let want = i64::from(self.tag(ty));
+            let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, want);
+            let e = self.exit(self.pc + 1, WRONG);
+            self.or_else(ok, e);
+            let x = match self.unpack(ty, a, b) {
+                V::Num(f) if ty == Ty::Int => {
+                    let (i, ok) = self.exact_int(f);
+                    self.or_else(ok, e);
+                    i
+                }
+                V::Num(v) | V::Bool(v) | V::Obj(v) => v,
+                _ => unreachable!("only for these types"),
+            };
+            self.b.ins().jump(done, &[x.into()]);
+        }
         self.b.switch_to_block(done);
         (self.locals, self.stack) = after;
         self.stack.push(match ty {
@@ -2001,8 +2062,12 @@ impl<'a, 'b> Builder<'a, 'b> {
         let after = (self.locals.clone(), self.stack.clone());
         self.b.switch_to_block(slow);
         (self.locals, self.stack) = state;
-        self.miss(3, 1);
-        self.b.ins().jump(done, &[]);
+        if self.smooth {
+            self.leave(self.pc, BUMP);
+        } else {
+            self.miss(3, 1);
+            self.b.ins().jump(done, &[]);
+        }
         self.b.switch_to_block(done);
         (self.locals, self.stack) = after;
     }
@@ -2063,16 +2128,19 @@ impl<'a, 'b> Builder<'a, 'b> {
         let after = (self.locals.clone(), self.stack.clone());
         self.b.switch_to_block(slow);
         (self.locals, self.stack) = state;
-        self.miss(3, 1);
-        self.b.ins().jump(done, &[]);
+        if self.smooth {
+            self.leave(self.pc, BUMP);
+        } else {
+            self.miss(3, 1);
+            self.b.ins().jump(done, &[]);
+        }
         self.b.switch_to_block(done);
         (self.locals, self.stack) = after;
     }
 
     /// The address of a variable that several functions share.
     fn shared(&mut self, id: Value) -> Value {
-        let vm = self.b.use_var(self.vm_ptr);
-        let all = self.b.ins().load(I64, mem(), vm, self.l.cells);
+        let all = self.b.ins().iconst(I64, self.vm.heap.places().1 as i64);
         let i = self.b.ins().uextend(I64, id);
         let at = self.b.ins().imul_imm(i, self.l.cell_size);
         let at = self.b.ins().iadd(all, at);
@@ -2159,10 +2227,7 @@ impl<'a, 'b> Builder<'a, 'b> {
 
     fn unless(&mut self, op: Op, t: u32) -> Result<(), Failed> {
         match self.compare(op) {
-            Some(c) => {
-                let no = self.b.ins().bxor_imm(c, 1);
-                self.branch(no, t as usize, |_| {})
-            }
+            Some(c) => self.branch_on(c, false, t as usize, |_| {}),
             None => {
                 self.heavy(Helper::Step, 0);
                 self.after_step(2, 0);
@@ -2497,10 +2562,9 @@ impl<'a, 'b> Builder<'a, 'b> {
                 return Ok(false);
             }
             Op::Loop(t) => {
-                let vm = self.b.use_var(self.vm_ptr);
-                let n = self.b.ins().load(I32, mem(), vm, self.l.budget);
+                let n = self.b.use_var(self.rounds);
                 let n = self.b.ins().iadd_imm(n, -1);
-                self.b.ins().store(mem(), n, vm, self.l.budget);
+                self.b.def_var(self.rounds, n);
                 let ok = self.b.ins().icmp_imm(IntCC::SignedGreaterThan, n, 0);
                 // Once in a while the interpreter looks after everything.
                 let e = self.exit(pc, GO_ON);
@@ -2510,20 +2574,14 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             Op::JumpIfFalse(t) | Op::JumpIfTrue(t) => {
                 let top = self.stack.len() - 1;
-                let mut c = self.truthy(top);
+                let c = self.truthy(top);
                 self.drop_top();
-                if matches!(op, Op::JumpIfFalse(_)) {
-                    c = self.b.ins().bxor_imm(c, 1);
-                }
-                self.branch(c, t as usize, |_| {})?;
+                self.branch_on(c, matches!(op, Op::JumpIfTrue(_)), t as usize, |_| {})?;
             }
             Op::AndJump(t) | Op::OrJump(t) => {
                 let top = self.stack.len() - 1;
-                let mut c = self.truthy(top);
-                if matches!(op, Op::AndJump(_)) {
-                    c = self.b.ins().bxor_imm(c, 1);
-                }
-                self.branch(c, t as usize, |_| {})?;
+                let c = self.truthy(top);
+                self.branch_on(c, matches!(op, Op::OrJump(_)), t as usize, |_| {})?;
                 self.drop_top();
             }
             Op::NullishJump(t) | Op::JumpIfDefined(t) | Op::JumpIfNullish(t) => {
@@ -2543,8 +2601,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                         s.stack.pop();
                     })?;
                 } else {
-                    let c = self.b.ins().bxor_imm(c, 1);
-                    self.branch(c, t as usize, |_| {})?;
+                    self.branch_on(c, false, t as usize, |_| {})?;
                     self.stack.pop();
                 }
             }
@@ -2563,11 +2620,8 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             Op::UnlessLt(t) | Op::UnlessLe(t) | Op::UnlessGt(t) | Op::UnlessGe(t) => self.unless(op, t)?,
             Op::UnlessEq(t) | Op::UnlessNe(t) => {
-                let mut c = self.same();
-                if matches!(op, Op::UnlessEq(_)) {
-                    c = self.b.ins().bxor_imm(c, 1);
-                }
-                self.branch(c, t as usize, |_| {})?;
+                let c = self.same();
+                self.branch_on(c, matches!(op, Op::UnlessNe(_)), t as usize, |_| {})?;
             }
 
             Op::GetProp(i) => self.get_prop(i),
@@ -2598,7 +2652,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             Op::Special(Special::This) => {
                 let f = self.b.use_var(self.frame);
-                let (a, b) = (self.b.ins().load(I64, mem(), f, -16), self.b.ins().load(I64, mem(), f, -8));
+                let (a, b) = (self.b.ins().load(I64, own(), f, -16), self.b.ins().load(I64, own(), f, -8));
                 // It never changes, but others may drop their share of it.
                 self.push(V::Pair(a, b));
                 self.settle(self.stack.len() - 1);
@@ -2612,8 +2666,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             Op::IterNext(t) if self.is_counting() => {
                 let n = self.stack.len();
                 let (at, more) = self.next_element();
-                let done = self.b.ins().bxor_imm(more, 1);
-                self.branch(done, t as usize, |s| s.stack[n - 1] = V::Undefined)?;
+                self.branch_on(more, false, t as usize, |s| s.stack[n - 1] = V::Undefined)?;
                 self.take_element(at);
             }
             Op::IterNext(t) => {
@@ -2754,6 +2807,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             && l.code.rest.is_none()
         {
             let code = super::words::<_, 1>(&c.code)[0];
+            self.objects_used.push(f);
             return self.direct_call(argc, code, l, false);
         }
         if let Some(f) = callee
@@ -2778,6 +2832,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             && l.code.rest.is_none()
         {
             let code = super::words::<_, 1>(&c.code)[0];
+            self.objects_used.push(f);
             return self.direct_call(argc, code, l, true);
         }
         self.heavy(Helper::New, argc);
@@ -3118,7 +3173,6 @@ impl<'a, 'b> Builder<'a, 'b> {
         let height = self.b.ins().iadd_imm(base, locals as i64);
         self.b.ins().store(mem(), height, vm, l.stack + l.vec_len);
         let captures = self.b.ins().load(I64, mem(), closure, l.captures);
-        let captures = self.b.ins().iadd_imm(captures, i64::from(l.counted));
 
         let sig = self.entry_signature();
         let call = self.b.ins().call_indirect(sig, entry, &[vm, offset, zero, captures]);
@@ -3377,8 +3431,9 @@ impl<'a, 'b> Builder<'a, 'b> {
 }
 
 /// Bytes of a buffer lie anywhere.
+/// The bytes of typed arrays and texts, where nothing else is.
 fn raw() -> MemFlags {
-    MemFlags::new().with_notrap()
+    MemFlags::new().with_notrap().with_alias_region(Some(AliasRegion::Heap))
 }
 
 fn mem_cast() -> MemFlags {

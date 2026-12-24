@@ -141,6 +141,8 @@ pub struct Heat {
     missed: Cell<u32>,
     /// Properties that were not where the machine code expected them.
     misses: Cell<u32>,
+    /// How often it had to leave a loop for something unexpected.
+    bumps: Cell<u32>,
     /// Where the machine code starts, if it can be entered at the beginning.
     pub entry: Cell<usize>,
     /// Bytes it needs on the stack.
@@ -157,6 +159,7 @@ const MAX_TRIES: u8 = 12;
 /// With less than this, as in tests, nothing goes to another thread.
 const AT_ONCE: u32 = 100;
 const MAX_WRONG: u32 = 12;
+const MAX_BUMPS: u32 = 40;
 const MAX_MISSES: u32 = 3000;
 /// Longer pieces take too long to translate.
 const MAX_OPS: usize = 6000;
@@ -178,16 +181,20 @@ impl Heat {
 
     /// Remembers which function was called.
     #[inline]
-    pub fn note_call(&self, pc: usize, f: Obj, heap: &Heap) {
-        if let Some(c) = self.calls.get()
-            && let Some(c) = c.get(pc)
-            && c.get() != f.0
-            && c.get() != MANY
-        {
-            let old = Obj(c.get());
-            let same = c.get() == 0 || heap.is_live(old) && same_code(heap, old, f);
-            c.set(if same { f.0 } else { MANY });
+    /// Notes who is called there. Whether that is new and has to stay, so that
+    /// others can be compared with it.
+    pub fn note_call(&self, pc: usize, f: Obj, heap: &Heap) -> bool {
+        let Some(c) = self.calls.get().and_then(|c| c.get(pc)) else { return false };
+        if c.get() == f.0 || c.get() == MANY {
+            return false;
         }
+        let old = Obj(c.get());
+        let is_first = c.get() == 0 || !heap.is_live(old);
+        if !is_first && same_code(heap, old, f) {
+            return false;
+        }
+        c.set(if is_first { f.0 } else { MANY });
+        is_first
     }
 
     pub(super) fn callee(&self, pc: usize) -> Option<Obj> {
@@ -283,6 +290,10 @@ struct Draft {
 /// The long part of the work, which needs nothing of the page.
 fn assemble(f: Function) -> Option<Vec<u8>> {
     let mut ctx = Context::for_function(f);
+    // For those who work on this: `FASTSHARK_JIT_TEXT`.
+    static TELL: OnceLock<bool> = OnceLock::new();
+    let tell = *TELL.get_or_init(|| std::env::var_os("FASTSHARK_JIT_TEXT").is_some());
+    ctx.set_disasm(tell);
     let done = match ctx.compile(&**isa()?, &mut ControlPlane::default()) {
         Ok(c) => c,
         Err(e) => {
@@ -290,6 +301,9 @@ fn assemble(f: Function) -> Option<Vec<u8>> {
             return None;
         }
     };
+    if tell {
+        eprintln!("{}", done.vcode.as_deref().unwrap_or_default());
+    }
     done.buffer.relocs().is_empty().then(|| done.code_buffer().to_vec())
 }
 
@@ -340,7 +354,8 @@ fn translate(vm: &Vm, linked: &Linked, pc: usize) -> Option<Draft> {
     if pc != 0 {
         entries.push((pc, build::shape_of(&vm.stack[base..], locals, true)));
     }
-    let plan = Plan { entries, range };
+    let has_loops = code.ops[range.0..range.1].iter().any(|o| matches!(o, Op::Loop(_)));
+    let plan = Plan { entries, range, smooth: has_loops && linked.heat.bumps.get() < MAX_BUMPS };
     let notes = linked.heat.seen.get();
     let seen = |pc: usize| notes.map_or(0, |s| s[pc].get());
     let made = build::build(&t, vm, linked, &plan, &seen);
@@ -460,6 +475,16 @@ impl Vm {
             build::REFUSED => {
                 self.guessed_wrong(linked);
                 Left::Refused
+            }
+            build::BUMP => {
+                heat.bumps.set(heat.bumps.get() + 1);
+                if heat.bumps.get() == MAX_BUMPS {
+                    heat.count.set(u32::MAX);
+                    heat.tries.set(heat.tries.get().saturating_sub(1));
+                    let old = heat.forget_machine();
+                    self.retired.extend(old);
+                }
+                Left::GoOn
             }
             build::WRONG => {
                 let pc = self.pc();

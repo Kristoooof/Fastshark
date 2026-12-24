@@ -83,21 +83,75 @@ pub struct Unlinked {
     pub linked: OnceCell<Rc<Linked>>,
 }
 
+const NEAR: usize = 4;
+
+/// The variables that a function has taken along. A few of them need no memory
+/// of their own.
+pub struct Captures {
+    /// For machine code: the first one. The function never leaves its box.
+    first: *const CellId,
+    count: u32,
+    few: [CellId; NEAR],
+    many: Option<Box<[CellId]>>,
+}
+
+impl std::ops::Deref for Captures {
+    type Target = [CellId];
+    #[inline(always)]
+    fn deref(&self) -> &[CellId] {
+        match &self.many {
+            Some(l) => l,
+            None => &self.few[..self.count as usize],
+        }
+    }
+}
+
 pub struct Closure {
     pub code: Rc<Unlinked>,
-    pub captures: Rc<[CellId]>,
+    pub captures: Captures,
     pub home: Option<Obj>,
     /// Initializes the fields of new objects of this class.
     pub fields: Option<Obj>,
 }
 
 impl Closure {
+    /// A function with `count` variables, each of which `get` finds.
+    #[inline(always)]
+    pub fn new(code: Rc<Unlinked>, count: usize, mut get: impl FnMut(usize) -> CellId) -> Box<Closure> {
+        let mut c = Box::<Closure>::new_uninit();
+        let to = c.as_mut_ptr();
+        // SAFETY: every field is written, right where it stays. Copying parts
+        // of it around would take longer than all the rest.
+        unsafe {
+            (&raw mut (*to).code).write(code);
+            (&raw mut (*to).home).write(None);
+            (&raw mut (*to).fields).write(None);
+            let l = &raw mut (*to).captures;
+            (&raw mut (*l).count).write(count as u32);
+            let few = (&raw mut (*l).few).cast::<CellId>();
+            if count <= NEAR {
+                (0..NEAR).for_each(|i| few.add(i).write(if i < count { get(i) } else { CellId(0) }));
+                (&raw mut (*l).many).write(None);
+                (&raw mut (*l).first).write(few);
+            } else {
+                few.cast::<[CellId; NEAR]>().write([CellId(0); NEAR]);
+                let many: Box<[CellId]> = (0..count).map(get).collect();
+                (&raw mut (*l).first).write(many.as_ptr());
+                (&raw mut (*l).many).write(Some(many));
+            }
+            c.assume_init()
+        }
+    }
+
+    /// Where the address of the first captured variable is.
+    pub(crate) const CAPTURES: usize = std::mem::offset_of!(Closure, captures) + std::mem::offset_of!(Captures, first);
+
     /// First byte of a `Kind` with a function, and where it has its address.
     pub(crate) fn in_kind() -> Option<(u8, i32)> {
         let source = crate::code::Source::new("", "");
         let empty = crate::parser::parse("", false).and_then(|p| crate::compiler::compile(&p, source)).ok()?;
         let code = Rc::new(Unlinked { code: empty, module: None, linked: OnceCell::new() });
-        let c = Box::new(Closure { code, captures: Rc::default(), home: None, fields: None });
+        let c = Closure::new(code, 0, |_| CellId(0));
         let address = std::ptr::from_ref(&*c) as u64;
         let kind = Kind::Function(c);
         let words = crate::jit::words::<Kind, 4>(&kind);

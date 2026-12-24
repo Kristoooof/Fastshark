@@ -33,14 +33,14 @@ pub struct Layout {
     pub kind: i32,
     pub frozen: i32,
     pub extensible: i32,
+    /// See `Heap::dictionary_places`.
+    pub dictionary: Option<[i32; 5]>,
     pub age: i32,
     /// From the value of a cell to its age.
     pub cell_age: i32,
     pub cell_size: i64,
     pub cell_value: i32,
     // From here inside of a `Vm`.
-    pub objects: i32,
-    pub cells: i32,
     pub epoch: i32,
     pub stack: i32,
     pub pc: i32,
@@ -56,8 +56,6 @@ pub struct Layout {
     pub boxed: i32,
     pub code: i32,
     pub captures: i32,
-    /// From a counted list to its first element.
-    pub counted: i32,
     pub frame_size: i64,
     pub frame_code: i32,
     pub frame_pc: i32,
@@ -133,13 +131,8 @@ fn find() -> Option<Layout> {
     let start = place(&w, at)? - vec_ptr;
     let first = |k: &Kind| words::<Kind, 4>(k)[0] as u8;
     let (function, boxed) = Closure::in_kind()?;
-    // A counted list is known by two words: its place and its length.
-    let counted_list: std::rc::Rc<[CellId]> = std::rc::Rc::new([CellId(7), CellId(8), CellId(9)]);
-    let w = words::<std::rc::Rc<[CellId]>, 2>(&counted_list);
-    let which = w.iter().position(|w| *w != 3)?;
-    let counted = (counted_list.as_ptr() as u64).checked_sub(w[which])? as i32;
-    let captures = (std::mem::offset_of!(Closure, captures) + which * 8) as i32;
-    if size_of::<Frame>() != 64 || !Frame::is_plain_when_zero() || !(0..=64).contains(&counted) {
+    let captures = Closure::CAPTURES as i32;
+    if size_of::<Frame>() != 64 || !Frame::is_plain_when_zero() {
         return None;
     }
     if words::<Option<Obj>, 1>(&Some(Obj(0x1234_5678))) != [1 | 0x1234_5678 << 32] {
@@ -183,12 +176,11 @@ fn find() -> Option<Layout> {
         kind: std::mem::offset_of!(Object, kind) as i32,
         frozen: std::mem::offset_of!(Object, frozen) as i32,
         extensible: Heap::EXTENSIBLE as i32,
+        dictionary: Heap::dictionary_places(),
         age: Heap::age_places().0,
         cell_age: Heap::age_places().1 - cell_value,
         cell_size,
         cell_value,
-        objects: heap(Heap::OBJECTS),
-        cells: heap(Heap::CELLS),
         epoch: heap(std::mem::offset_of!(Heap, epoch)),
         stack: std::mem::offset_of!(Vm, stack) as i32,
         pc: Vm::PC as i32,
@@ -203,7 +195,6 @@ fn find() -> Option<Layout> {
         boxed,
         code: std::mem::offset_of!(Closure, code) as i32,
         captures,
-        counted,
         frame_size: size_of::<Frame>() as i64,
         frame_code: std::mem::offset_of!(Frame, code) as i32,
         frame_pc: std::mem::offset_of!(Frame, pc) as i32,
