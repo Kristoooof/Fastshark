@@ -134,11 +134,26 @@ pub struct Object {
     /// The name, length and prototype of a function that nobody asked for yet.
     pub lazy: bool,
     marked: bool,
+    age: Age,
 }
 
 struct Cell {
     value: Value,
     marked: bool,
+    age: Age,
+}
+
+/// Most objects are of no use any more soon after they were made. So those
+/// that are new are looked through often, and the others rarely.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Age {
+    /// Made since the last collection.
+    New,
+    Old,
+    /// Old, but changed since the last collection, so it may be the only one
+    /// that knows something new.
+    Changed,
 }
 
 /// A found property.
@@ -160,6 +175,8 @@ pub struct Marker {
     group_of: HashMap<Obj, usize>,
     /// `Heap::generation` while this is at work.
     pub generation: u32,
+    /// Whether this is only about new objects.
+    pub only_new: bool,
 }
 
 impl Marker {
@@ -213,6 +230,16 @@ pub struct Heap {
     pub generation: u32,
     /// Bytes allocated since the last collection, roughly.
     pub debt: usize,
+    /// The same since the last full collection, without what was freed again.
+    grown: usize,
+    /// When to look for garbage among what is new.
+    soon: usize,
+    new: Vec<u32>,
+    new_cells: Vec<u32>,
+    changed: Vec<u32>,
+    changed_cells: Vec<u32>,
+    /// New objects that something refers to which only full collections see.
+    kept: Vec<Obj>,
     limit: usize,
     /// What was alive after the last collection.
     live: usize,
@@ -221,6 +248,8 @@ pub struct Heap {
 }
 
 const MIN_LIMIT: usize = 32 << 20;
+/// Little enough to stay in the cache of a processor core.
+const NURSERY: usize = 1 << 20;
 const TEXT_ROOM: usize = 64 << 20;
 
 impl Heap {
@@ -231,6 +260,11 @@ impl Heap {
     pub(crate) fn cell_layout() -> Option<(i64, i32)> {
         (size_of::<Option<Cell>>() == size_of::<Cell>())
             .then_some((size_of::<Cell>() as i64, std::mem::offset_of!(Cell, value) as i32))
+    }
+
+    /// Where objects and cells have their age.
+    pub(crate) fn age_places() -> (i32, i32) {
+        (std::mem::offset_of!(Object, age) as i32, std::mem::offset_of!(Cell, age) as i32)
     }
 
     pub fn new(atoms: Atoms) -> Heap {
@@ -246,6 +280,13 @@ impl Heap {
             epoch: 0,
             generation: 1,
             debt: 0,
+            grown: 0,
+            soon: NURSERY,
+            new: Vec::new(),
+            new_cells: Vec::new(),
+            changed: Vec::new(),
+            changed_cells: Vec::new(),
+            kept: Vec::new(),
             limit: MIN_LIMIT,
             live: 0,
             texts: TEXT_ROOM,
@@ -261,7 +302,18 @@ impl Heap {
 
     #[inline(always)]
     pub fn get_mut(&mut self, o: Obj) -> &mut Object {
-        self.objects[o.0 as usize].as_mut().expect("object is alive")
+        let object = self.objects[o.0 as usize].as_mut().expect("object is alive");
+        if object.age == Age::Old {
+            object.age = Age::Changed;
+            self.changed.push(o.0);
+        }
+        object
+    }
+
+    /// Something that is no object refers to this one, and `collect_new` does
+    /// not look there.
+    pub fn keep(&mut self, o: Obj) {
+        self.kept.push(o);
     }
 
     #[inline(always)]
@@ -293,22 +345,26 @@ impl Heap {
             is_proto: false,
             lazy: false,
             marked: false,
+            age: Age::New,
         });
         match self.free.pop() {
             Some(i) => {
                 self.objects[i as usize] = object;
+                self.new.push(i);
                 Obj(i)
             }
             None => {
                 self.objects.push(object);
-                Obj(self.objects.len() as u32 - 1)
+                let i = self.objects.len() as u32 - 1;
+                self.new.push(i);
+                Obj(i)
             }
         }
     }
 
     /// Whether enough has happened that looking for garbage pays off.
     pub fn is_worn(&self) -> bool {
-        self.debt > 2 << 20
+        self.grown + self.debt > 2 << 20
     }
 
     /// Gives back what the tables have in reserve, once a page is set up.
@@ -354,15 +410,18 @@ impl Heap {
 
     pub fn new_cell(&mut self, value: Value) -> CellId {
         self.debt += size_of::<Cell>();
-        let cell = Some(Cell { value, marked: false });
+        let cell = Some(Cell { value, marked: false, age: Age::New });
         match self.free_cells.pop() {
             Some(i) => {
                 self.cells[i as usize] = cell;
+                self.new_cells.push(i);
                 CellId(i)
             }
             None => {
                 self.cells.push(cell);
-                CellId(self.cells.len() as u32 - 1)
+                let i = self.cells.len() as u32 - 1;
+                self.new_cells.push(i);
+                CellId(i)
             }
         }
     }
@@ -374,7 +433,12 @@ impl Heap {
 
     #[inline(always)]
     pub fn set_cell(&mut self, c: CellId, v: Value) {
-        self.cells[c.0 as usize].as_mut().expect("cell is alive").value = v;
+        let cell = self.cells[c.0 as usize].as_mut().expect("cell is alive");
+        cell.value = v;
+        if cell.age == Age::Old {
+            cell.age = Age::Changed;
+            self.changed_cells.push(c.0);
+        }
     }
 
     // ---- Shapes ----
@@ -424,6 +488,8 @@ impl Heap {
     fn become_proto(&mut self, o: Obj) {
         if !std::mem::replace(&mut self.get_mut(o).is_proto, true) {
             self.make_unique(o);
+            // Caches know prototypes by number.
+            self.kept.push(o);
         }
     }
 
@@ -741,14 +807,124 @@ impl Heap {
 
     /// Roughly how many bytes a page uses.
     pub fn in_use(&self) -> usize {
-        self.live + self.debt + long_texts()
+        self.live + self.grown + self.debt + long_texts()
     }
 
     pub fn is_due(&self) -> bool {
-        // For tests: everything that can go goes as early as possible.
-        static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let always = *ALWAYS.get_or_init(|| std::env::var_os("FASTSHARK_GC_ALWAYS").is_some());
-        self.debt > if always { 200 } else { self.limit } || long_texts() > self.texts
+        self.debt > if always() { 200 } else { self.soon } || long_texts() > self.texts
+    }
+
+    /// Whether looking through new objects is not enough any more.
+    pub fn is_full(&self) -> bool {
+        self.grown + self.debt > self.limit
+            || long_texts() > self.texts
+            || always() && (self.grown + self.debt) % 5 == 0
+    }
+
+    /// Machine code has changed the object or variable at this address, which
+    /// was old.
+    pub(crate) fn changed_at(&mut self, at: usize) {
+        let place = |start: usize, len: usize, size: usize| {
+            let i = at.wrapping_sub(start) / size;
+            (at >= start && i < len).then_some(i as u32)
+        };
+        let objects = (self.objects.as_ptr() as usize, self.objects.len());
+        if let Some(i) = place(objects.0, objects.1, size_of::<Option<Object>>()) {
+            self.get_mut(Obj(i));
+        } else if let Some(i) = place(self.cells.as_ptr() as usize, self.cells.len(), size_of::<Option<Cell>>())
+            && let Some(c) = &mut self.cells[i as usize]
+            && c.age == Age::Old
+        {
+            c.age = Age::Changed;
+            self.changed_cells.push(i);
+        }
+    }
+
+    /// Frees new objects that cannot be reached from what `m` already holds.
+    /// All others stay, and so do shapes and names.
+    pub fn collect_new(&mut self, mut m: Marker) {
+        m.objects.append(&mut self.kept);
+        let mut seen = m.objects.len() + m.cells.len();
+        for i in std::mem::take(&mut self.changed) {
+            if let Some(o) = &mut self.objects[i as usize] {
+                o.age = Age::Old;
+                seen += o.slots.len() + o.kind.size() / size_of::<Value>();
+                Self::look_into(&self.shapes, o, &mut m);
+            }
+        }
+        for i in std::mem::take(&mut self.changed_cells) {
+            if let Some(c) = &mut self.cells[i as usize] {
+                c.age = Age::Old;
+                seen += 1;
+                m.value(&c.value);
+            }
+        }
+        loop {
+            if let Some(o) = m.objects.pop() {
+                let Some(Some(o)) = self.objects.get_mut(o.0 as usize) else { continue };
+                if o.age == Age::New && !std::mem::replace(&mut o.marked, true) {
+                    seen += 1;
+                    Self::look_into(&self.shapes, o, &mut m);
+                }
+            } else if let Some(c) = m.cells.pop() {
+                let Some(Some(c)) = self.cells.get_mut(c.0 as usize) else { continue };
+                if c.age == Age::New && !std::mem::replace(&mut c.marked, true) {
+                    m.value(&c.value);
+                }
+            } else {
+                break;
+            }
+        }
+        let mut freed = 0;
+        // Backwards, so that places are used again in the order they lie.
+        for i in self.new.drain(..).rev() {
+            let slot = &mut self.objects[i as usize];
+            let Some(o) = slot else { continue };
+            if std::mem::replace(&mut o.marked, false) {
+                o.age = Age::Old;
+            } else {
+                freed += size_of::<Object>() + o.kind.size() + o.slots.len() * size_of::<Value>();
+                *slot = None;
+                self.free.push(i);
+            }
+        }
+        for i in self.new_cells.drain(..).rev() {
+            let slot = &mut self.cells[i as usize];
+            let Some(c) = slot else { continue };
+            if std::mem::replace(&mut c.marked, false) {
+                c.age = Age::Old;
+            } else {
+                freed += size_of::<Cell>();
+                *slot = None;
+                self.free_cells.push(i);
+            }
+        }
+        self.grown += self.debt.saturating_sub(freed);
+        self.debt = 0;
+        // The work has to be worth it.
+        self.soon = (seen * 32).clamp(NURSERY, MIN_LIMIT);
+    }
+
+    fn look_into(shapes: &[Option<Shape>], o: &Object, m: &mut Marker) {
+        m.values(&o.slots);
+        o.kind.trace(m);
+        match &o.kind {
+            // Only full collections find out about these.
+            Kind::WeakMap(l) => l.iter().for_each(|(k, v)| {
+                m.object(*k);
+                m.value(v);
+            }),
+            Kind::WeakSet(l) => l.iter().for_each(|k| m.object(*k)),
+            Kind::WeakRef(r) => r.iter().for_each(|k| m.object(*k)),
+            _ => {}
+        }
+        match &o.dictionary {
+            Some(d) => {
+                m.objects.extend(d.proto);
+                d.entries.iter().flatten().for_each(|(_, _, v)| m.value(v));
+            }
+            None => m.objects.extend(shapes.get(o.shape as usize).and_then(|s| s.as_ref()?.proto)),
+        }
     }
 
     /// Frees everything that cannot be reached from what `m` already holds.
@@ -854,6 +1030,7 @@ impl Heap {
         for (i, slot) in self.objects.iter_mut().enumerate() {
             let Some(o) = slot else { continue };
             if std::mem::replace(&mut o.marked, false) {
+                o.age = Age::Old;
                 live += size_of::<Object>() + o.kind.size() + o.slots.capacity() * size_of::<Value>();
             } else {
                 *slot = None;
@@ -862,6 +1039,7 @@ impl Heap {
         }
         for (i, slot) in self.cells.iter_mut().enumerate() {
             let Some(c) = slot else { continue };
+            c.age = Age::Old;
             if !std::mem::replace(&mut c.marked, false) {
                 *slot = None;
                 self.free_cells.push(i as u32);
@@ -897,11 +1075,21 @@ impl Heap {
         self.atoms.sweep();
         // Numbers of freed shapes are used again: nothing cached is valid.
         self.generation = self.generation.wrapping_add(1);
-        self.debt = 0;
+        for l in [&mut self.new, &mut self.new_cells, &mut self.changed, &mut self.changed_cells] {
+            l.clear();
+        }
+        self.kept.clear();
+        (self.debt, self.grown, self.soon) = (0, 0, NURSERY);
         self.limit = live.max(MIN_LIMIT);
         self.live = live;
         self.texts = long_texts() * 2 + TEXT_ROOM;
     }
+}
+
+/// For tests: everything that can go goes as early as possible.
+fn always() -> bool {
+    static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALWAYS.get_or_init(|| std::env::var_os("FASTSHARK_GC_ALWAYS").is_some())
 }
 
 #[cfg(test)]

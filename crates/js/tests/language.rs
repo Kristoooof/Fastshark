@@ -804,6 +804,67 @@ fn garbage_is_collected() {
     ]);
 }
 
+/// Lists taken apart and objects made at once. The answers are those of
+/// another engine.
+#[test]
+fn taking_lists_apart() {
+    check(&[
+        (
+            "var r = []; for (var i = 0; i < 60; i++) { let a = 1, b = 2, c = 3; [a, b] = [b, a]; [a, b, c] = [c, a, b]; var l = [1, 2, 3]; var j = 0, k = 2; [l[j], l[k]] = [l[k], l[j]]; [j, l[j]] = [1, 'x']; r = [a, b, c, l, j] } r.join('|')",
+            "3|2|1|3,x,1|1",
+        ),
+        (
+            "var r; for (var i = 0; i < 60; i++) { const [a, b = 5, , c = 'z', d] = [1, undefined, 3, , 4]; const [e, f] = 'hé'; const [g] = []; const [h, k] = new Map([[1, 2], [3, 4]]); r = [a, b, c, d, e, f, g, h, k].join() } r",
+            "1,5,z,4,h,é,,1,2,3,4",
+        ),
+        (
+            "var r = []; for (var i = 0; i < 60; i++) { r = []; let o = { set p(v) { r.push('p' + v) }, set q(v) { r.push('q' + v); throw 1 } }; try { [o.p, o.q, o.p] = [1, 2, 3] } catch (e) { r.push(e) } let x = 0; try { [x, y] = [7, 8]; const y = 1 } catch (e) { r.push(e.name, x) } } r.join()",
+            "p1,q2,1,ReferenceError,7",
+        ),
+        (
+            "var log = []; function* g() { try { yield 1; yield 2; yield 3 } finally { log.push('end') } } for (var i = 0; i < 60; i++) { log = []; let [a, b] = g(); let c, d; [c, d] = g(); [c] = g(); log.push(a, b, c, d) } log.join()",
+            "end,end,end,1,2,1,2",
+        ),
+        (
+            "var log = [], it = { [Symbol.iterator]() { let n = 0; return { next() { log.push('n' + n); return { value: n++, done: n > 2 } }, return() { log.push('r'); return {} } } } }; for (var i = 0; i < 60; i++) { log = []; let [a] = it; let [b, c, d] = it; log.push(a, b, c, d) } log.join()",
+            "n0,r,n0,n1,n2,0,0,1,",
+        ),
+        (
+            "var r = []; for (var i = 0; i < 60; i++) { r = []; for (const v of [null, undefined, 5, {}]) try { const [a] = v; r.push(a) } catch (e) { r.push(e.name) } } r.join()",
+            "TypeError,TypeError,TypeError,TypeError",
+        ),
+        (
+            "class L extends Array { *[Symbol.iterator]() { yield 'own' } } var r; for (var i = 0; i < 60; i++) { let [a, b] = L.of(1, 2); let l = [1, 2]; l[Symbol.iterator] = function* () { yield 9 }; let [c, d] = l; let [e] = new Proxy([4], {}); let s = [1]; s[5] = 2; let [f, g] = s; r = [a, b, c, d, e, f, g].join() } r",
+            "own,,9,,4,1,",
+        ),
+        (
+            "var old = Array.prototype[Symbol.iterator], r = []; function f() { let [a, b] = [1, 2]; let l = [3, 4]; let [c, d] = l; [a, b] = [b, a]; return [a, b, c, d].join() } for (var i = 0; i < 60; i++) f(); r.push(f()); Array.prototype[Symbol.iterator] = function* () { yield 'x' }; r.push(f()); Array.prototype[Symbol.iterator] = old; r.push(f()); var P = Object.getPrototypeOf([][Symbol.iterator]()), n = P.next; P.next = function () { var s = n.call(this); if (!s.done) s.value += 10; return s }; r.push(f()); P.next = n; r.push(f()); r.join('|')",
+            "2,1,3,4|x,,x,|2,1,3,4|22,21,13,14|2,1,3,4",
+        ),
+        (
+            "var n = 0; Object.defineProperty(globalThis, 'gl', { set(v) { n += v }, get() { return 'g' }, configurable: true }); var r; for (var i = 0; i < 60; i++) { [gl, gl] = [1, 2]; [gl] = [3]; var [q, q] = [1, 2]; function f([a, b], { c, d: [e] }) { return a + b + c + e } r = f([1, 2], { c: 3, d: [4] }) + q } n + ',' + r",
+            "360,12",
+        ),
+        (
+            "var r; for (var i = 0; i < 60; i++) { var o = { a: 1, b: i, a: 3, c: { d: [i] }, f() { return 1 } }, p = { x: 1, x: 2, 1: 'n', 'y z': 3 }, q = { __proto__: { h: 5 }, k: 1 }, a = 7, s = { a, o, u: undefined, fn: function () {}, ar: () => 1, k: class {} }; r = [JSON.stringify(o), JSON.stringify(p), q.h, Object.keys(s).join(), s.fn.name, s.ar.name, s.k.name] } r.join('|')",
+            "{\"a\":3,\"b\":59,\"c\":{\"d\":[59]}}|{\"1\":\"n\",\"x\":2,\"y z\":3}|5|a,o,u,fn,ar,k|fn|ar|k",
+        ),
+        (
+            "var r = []; for (var i = 0; i < 60; i++) { let o = { a: i, b: 2 }; o.c = 3; delete o.a; Object.freeze(o); let e = { a: 1 }; Object.defineProperty(e, 'a', { enumerable: false }); r = [JSON.stringify(o), JSON.stringify(e), Object.isFrozen({ a: 1 }), JSON.stringify({ ...o, z: 1 })] } r.join('|')",
+            "{\"b\":2,\"c\":3}|{}|false|{\"b\":2,\"c\":3,\"z\":1}",
+        ),
+    ]);
+}
+
+/// New things that only old ones know, in every way there is to tell them.
+#[test]
+fn old_objects_know_new_ones() {
+    let (rounds, churn) =
+        if std::env::var_os("FASTSHARK_GC_ALWAYS").is_some() { ("60", "500") } else { ("3000", "20000") };
+    let src = include_str!("generations.js").replace("ROUNDS", rounds).replace("CHURN", churn);
+    check(&[(&src, "0 wrong")]);
+}
+
 #[test]
 fn endless_scripts_stop() {
     let mut vm = Vm::new();

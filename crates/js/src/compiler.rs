@@ -234,6 +234,8 @@ fn effect(op: Op) -> i32 {
         | CallSpread | SuperCallSpread | IterClose | IterCloseUnder | IterCloseQuiet | EndFinally(_) => -2,
         SetSuper => -3,
         NewArray(n) | Concat(n) => 1 - n as i32,
+        MakeObject(n, _) => 1 - i32::from(n),
+        TakeItems(n, _) => i32::from(n) - 1,
         Call(n) | SuperCall(n) => -(n as i32) - 1,
         New(n) => -(n as i32),
         _ => 0,
@@ -687,6 +689,11 @@ impl Compiler {
             Place::Global => BindingKind::Var,
         };
         if kind == BindingKind::Const || kind == BindingKind::Own && self.f().code.strict {
+            if kind == BindingKind::Const {
+                // Before it has a value, that is the problem.
+                self.get_variable(name, pos);
+                self.emit(Op::Pop);
+            }
             self.at(pos);
             let n = self.name(name);
             self.emit(Op::ThrowConst(n));
@@ -973,6 +980,11 @@ impl Compiler {
             },
             StmtKind::Var(kind, d) => {
                 for (target, value) in d {
+                    if let Some(v) = value
+                        && self.bind_list(target, v, Bind::Declare(*kind))?
+                    {
+                        continue;
+                    }
                     match (value, target) {
                         (Some(v), Pattern::Name(n, _)) => self.named(v, n)?,
                         (Some(v), _) => self.expr(v)?,
@@ -1563,6 +1575,83 @@ impl Compiler {
                 }
             }
             Pattern::Array(items, rest) => {
+                if rest.is_none() && self.is_unseen(items, how) {
+                    // The shorter way first.
+                    let depth = self.depth();
+                    let other = self.jump(Op::TakeItems(items.len() as u16, 0));
+                    self.bind_each(items, how)?;
+                    let end = self.jump(Op::Jump(0));
+                    self.land(other);
+                    self.set_depth(depth);
+                    self.iterate_into(items, None, how)?;
+                    self.land(end);
+                    return Ok(());
+                }
+                self.iterate_into(items, rest.as_deref(), how)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether nothing notices when these get their values one after the
+    /// other, and not while a list is looped over.
+    fn is_unseen(&mut self, items: &[Option<Element>], how: Bind) -> bool {
+        let is_simple = |e: &Expr| matches!(e, Expr::Num(..) | Expr::Str(..));
+        self.withs == 0
+            && (1..=8).contains(&items.len())
+            && items.iter().flatten().all(|e| {
+                matches!(&e.target, Pattern::Name(n, _)
+                    if matches!(how, Bind::Declare(VarKind::Let | VarKind::Const))
+                        || !matches!(self.lookup(n), Place::Global))
+                    && e.default.as_ref().is_none_or(is_simple)
+            })
+    }
+
+    /// Takes the values from the stack, the first one from the top.
+    fn bind_each(&mut self, items: &[Option<Element>], how: Bind) -> Result<()> {
+        for i in items {
+            match i {
+                Some(e) => self.element(e, how)?,
+                None => self.emit(Op::Pop),
+            }
+        }
+        Ok(())
+    }
+
+    /// `[a, b] = [c, d]` needs no list.
+    fn bind_list(&mut self, target: &Pattern, value: &Expr, how: Bind) -> Result<bool> {
+        let (Pattern::Array(items, None), Expr::Array(values)) = (target, value) else { return Ok(false) };
+        let fits = |e: &Option<Element>| {
+            matches!(e, Some(Element { target: Pattern::Name(..) | Pattern::Member(_), default: None }))
+        };
+        let is_plain = |e: &Option<Expr>| matches!(e, Some(e) if !matches!(e, Expr::Spread(_)));
+        let n = items.len();
+        if self.withs > 0
+            || n != values.len()
+            || !(1..=8).contains(&n)
+            || !items.iter().all(fits)
+            || !values.iter().all(is_plain)
+        {
+            return Ok(false);
+        }
+        values.iter().flatten().try_for_each(|e| self.expr(e))?;
+        let depth = self.depth();
+        let other = self.jump(Op::UnlessPlain(0));
+        self.emit(Op::Reverse(n as u32));
+        self.bind_each(items, how)?;
+        let end = self.jump(Op::Jump(0));
+        self.land(other);
+        self.set_depth(depth);
+        self.emit(Op::NewArray(n as u32));
+        self.iterate_into(items, None, how)?;
+        self.land(end);
+        Ok(true)
+    }
+
+    /// Loops over what is on top, and closes it at the end.
+    fn iterate_into(&mut self, items: &[Option<Element>], rest: Option<&Pattern>, how: Bind) -> Result<()> {
+        {
+            {
                 self.emit(Op::Iterate);
                 let depth = self.depth();
                 let start = self.here();
@@ -1707,6 +1796,9 @@ impl Compiler {
                 if let Pattern::Name(n, _) = &**target {
                     self.named(value, n)?;
                     return self.bind(target, Bind::Assign);
+                }
+                if self.bind_list(target, value, Bind::Assign)? {
+                    return Ok(());
                 }
                 self.expr(e)?;
                 self.emit(Op::Pop);
@@ -2215,6 +2307,29 @@ impl Compiler {
     }
 
     fn object(&mut self, props: &[Prop]) -> Result<()> {
+        let is_plain = |p: &Prop| match p {
+            Prop::Init(Key::Named(n), _) => &**n != "__proto__",
+            Prop::Shorthand(_) => true,
+            _ => false,
+        };
+        if (1..=64).contains(&props.len()) && props.iter().all(is_plain) {
+            // Nobody sees the object before it is complete.
+            for p in props {
+                match p {
+                    Prop::Init(Key::Named(n), v) => self.named(v, n)?,
+                    Prop::Shorthand(n) => self.get_variable(n, 0),
+                    _ => {}
+                }
+            }
+            let first = self.f().code.names.len() as u32;
+            for p in props {
+                if let Prop::Init(Key::Named(n), _) | Prop::Shorthand(n) = p {
+                    self.name(n);
+                }
+            }
+            self.emit(Op::MakeObject(props.len() as u16, first));
+            return Ok(());
+        }
         self.emit(Op::NewObject(props.len().min(64) as u32));
         for p in props {
             match p {

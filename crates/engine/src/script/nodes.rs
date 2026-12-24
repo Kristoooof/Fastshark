@@ -48,6 +48,7 @@ pub fn wrap(vm: &mut Vm, id: NodeId) -> Value {
     let proto = w.proto_of(id);
     let o = vm.alloc(proto, Kind::Host(&NODE, u64::from(id.0)));
     world(vm).wrappers.insert(id.0, o);
+    vm.heap.keep(o);
     Value::Obj(o)
 }
 

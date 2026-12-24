@@ -492,6 +492,10 @@ pub fn trace_code(c: &Unlinked, m: &mut Marker) {
 }
 
 pub fn trace_linked(c: &Linked, m: &mut Marker) {
+    // Whatever code refers to is told to `Heap::keep`.
+    if m.only_new {
+        return;
+    }
     if c.heat.traced.replace(m.generation) == m.generation {
         return;
     }
@@ -509,7 +513,7 @@ pub fn trace_linked(c: &Linked, m: &mut Marker) {
     };
     let mut shapes = Vec::new();
     for op in &c.code.ops {
-        if let crate::code::Op::SetProp(i) | crate::code::Op::DefineProp(i) = op
+        if let crate::code::Op::SetProp(i) | crate::code::Op::DefineProp(i) | crate::code::Op::MakeObject(_, i) = op
             && let Some(site) = current(&c.sites[*i as usize])
             && site.holder != u32::MAX
         {

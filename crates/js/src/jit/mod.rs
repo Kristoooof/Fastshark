@@ -402,6 +402,7 @@ impl Vm {
                         heat.tries.set(MAX_TRIES);
                         return Left::Refused;
                     };
+                    d.pins.objects.iter().for_each(|o| self.heap.keep(*o));
                     *heat.draft.borrow_mut() = Some(d);
                 }
                 if heat.draft.borrow().as_ref().is_none_or(|d| d.text.get().is_none()) {

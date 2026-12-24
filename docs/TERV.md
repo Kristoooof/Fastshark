@@ -273,6 +273,12 @@ vezérlőinek rajzolása és a több szálú rajzolás.
 **Feltétel:** a felmérés számolós próbáin a Fastshark átlagosan nem lassabb a gépi kódot is használó Chromiumnál, a YouTube
 kezdőlapja ugyanannyi idő alatt jelenik meg, és egyik memóriamérés sem romlik.
 
+### 8/b. Két kérés a lapokhoz – a 8. lépés teljes befejezése után
+- **Memória a fülön:** ha az egér 2 másodpercig egy fülön áll, alatta megjelenik, mennyi memóriát fogyaszt az oldal.
+- **Lefagyasztás:** a 10 perce háttérben lévő lap felszabadul. Megmarad a címe, egy erősen (10%-ra) tömörített AVIF vagy JPEG XL kép róla,
+  a görgetés helye és minden más, ami menthető; YouTube-videónál a lejátszás helye a cím végén (`t=…s`). Visszatéréskor a kép látszik,
+  középen zöld körben egy nyíl; ha az egér a nyílra mutat, vagy bárhová kattintanak az oldalon, az oldal újratölt.
+
 ### 9. JavaScript és webes felületek
 - **Nyelv:** `using`, `Array.fromAsync`, `RegExp.escape`, átméretezhető `ArrayBuffer`, bájtok base64 alakja, `import … with`, `Atomics`.
 - **Oldal:** élő listák, `<iframe>` (a másik webhelyé külön folyamatban), a kijelölés láthatósága, `EventSource`, az űrlapok
@@ -337,6 +343,10 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 - A Netflix és társai másolásvédelme (Widevine) engedélyhez kötött; független böngésző ritkán kapja meg.
 
 ## Ismert hiányok
+
+**YouTube, valódi gépen kipróbálva (0.8.0):** a shorts végigmegy, a rendes videó viszont kb. fél perc után hibát dob. A JavaScript-lépés
+után újra kipróbáljuk; ha akkor is előjön, a pontos hibaüzenet kell hozzá. Gyanú: a lejátszó fél percnél kér új darabot vagy új engedélyt a
+kiszolgálótól, tehát a kérések és a hozzájuk tartozó szkript körül kell keresni.
 
 **Megjelenítés:** nincs `:active`, beágyazott CSS-szabály (`&`), `@container`, többhasábos szöveg; a
 túl széles oldal vízszintesen nem görgethető. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik. Az áttetsző dobozok egymást fedő

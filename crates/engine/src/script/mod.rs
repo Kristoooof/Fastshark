@@ -596,6 +596,10 @@ fn trace(vm: &Vm, m: &mut Marker) {
     w.protos.values().for_each(|o| m.object(*o));
     w.customs.values().for_each(|c| m.object(c.0));
     w.lists.iter().chain([&w.style_proto]).flatten().for_each(|o| m.object(*o));
+    if m.only_new {
+        // `wrap` has told about them.
+        return;
+    }
     let mut groups: HashMap<NodeId, Vec<Obj>> = HashMap::new();
     for (n, o) in w.wrappers.iter() {
         groups.entry(w.owner(NodeId(n))).or_default().push(o);

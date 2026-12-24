@@ -966,7 +966,7 @@ impl Vm {
                 self.temps.clear();
             }
             if self.heap.is_due() && self.nested == 0 && self.native_depth == 0 && self.frames.is_empty() {
-                self.collect(&[]);
+                self.collect_some();
             }
             if self.frames.is_empty() && self.nested == 0 {
                 self.retired.clear();
@@ -1018,8 +1018,26 @@ impl Vm {
     // ---- Collecting ----
 
     pub fn collect(&mut self, extra: &[Value]) {
+        let m = self.marker(extra, false);
+        self.heap.collect(m);
+        if let Some(f) = self.collected {
+            f(self);
+        }
+    }
+
+    /// Frees what is easy to find, or everything if that is due.
+    pub(crate) fn collect_some(&mut self) {
+        if self.heap.is_full() {
+            return self.collect(&[]);
+        }
+        let m = self.marker(&[], true);
+        self.heap.collect_new(m);
+    }
+
+    /// Everything that is in use from the start.
+    fn marker(&mut self, extra: &[Value], only_new: bool) -> Marker {
         let mut m = Marker::default();
-        m.generation = self.heap.generation;
+        (m.generation, m.only_new) = (self.heap.generation, only_new);
         m.values(&self.stack);
         m.values(&self.temps);
         m.values(extra);
@@ -1029,7 +1047,9 @@ impl Vm {
         m.object(self.global);
         self.known.keys().for_each(|o| m.object(*o));
         [self.array_next, self.array_values, self.refuses].iter().flatten().for_each(|o| m.object(*o));
-        self.retired.iter().for_each(|r| r.trace(&mut m));
+        if !only_new {
+            self.retired.iter().for_each(|r| r.trace(&mut m));
+        }
         m.shapes(&self.roots.iter().filter(|r| r.0 != Obj(u32::MAX)).map(|r| r.1).collect::<Vec<u32>>());
         self.lexicals.values().for_each(|(c, _)| m.cell(*c));
         self.symbols.values().for_each(|s| m.key(*s));
@@ -1063,10 +1083,7 @@ impl Vm {
         if let Some(f) = self.trace_host {
             f(self, &mut m);
         }
-        self.heap.collect(m);
-        if let Some(f) = self.collected {
-            f(self);
-        }
+        m
     }
 
     // ---- Calling ----
@@ -1608,7 +1625,7 @@ impl Vm {
     /// Now and then: is it time to collect, or to stop?
     fn tick(&mut self) -> Res<()> {
         if self.heap.is_due() {
-            self.collect(&[]);
+            self.collect_some();
         }
         self.breathe()
     }
@@ -2280,6 +2297,21 @@ impl Vm {
                     let o = self.make(Proto::Object, Kind::Ordinary);
                     self.heap.get_mut(o).slots.reserve_exact(n as usize);
                     self.push(Value::Obj(o));
+                }
+                Op::MakeObject(n, i) => self.make_object(&linked, n as usize, i),
+                Op::TakeItems(n, t) => {
+                    if !self.take_items(n as usize) {
+                        self.pc = t as usize;
+                    }
+                }
+                Op::Reverse(n) => {
+                    let at = self.stack.len() - n as usize;
+                    self.stack[at..].reverse();
+                }
+                Op::UnlessPlain(t) => {
+                    if !self.lists_are_plain() {
+                        self.pc = t as usize;
+                    }
                 }
                 Op::NewArray(n) => {
                     let items = self.stack.split_off(self.stack.len() - n as usize);
@@ -3128,6 +3160,7 @@ impl Vm {
             o
         });
         linked.templates.borrow_mut().insert(i, o);
+        self.heap.keep(o);
         o
     }
 

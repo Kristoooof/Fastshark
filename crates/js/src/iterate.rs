@@ -60,9 +60,40 @@ impl Vm {
         Some(self.array_items(&Value::Obj(list)))
     }
 
+    /// Puts the first `n` elements of the list on top in its place, the first
+    /// one last. Not if somebody might notice that.
+    pub(crate) fn take_items(&mut self, n: usize) -> bool {
+        let Some(Value::Obj(list)) = self.stack.last() else { return false };
+        let list = *list;
+        if !self.is_plain_list(list) {
+            return false;
+        }
+        let Kind::Array(items) = self.heap.kind(list) else { return false };
+        if items.iter().take(n).any(Value::is_empty) {
+            return false;
+        }
+        self.stack.pop();
+        self.stack.reserve(n);
+        let Kind::Array(items) = self.heap.kind(list) else { return false };
+        for i in (0..n).rev() {
+            self.stack.push(items.get(i).cloned().unwrap_or_default());
+        }
+        true
+    }
+
+    /// Whether looping over a new list gives what is in it.
+    pub(crate) fn lists_are_plain(&mut self) -> bool {
+        self.plain_next().is_some()
+    }
+
     /// The usual `next`, if nobody has changed how lists are looped over and
     /// this one has no properties of its own.
     fn plain_lists(&mut self, list: Obj) -> Option<Value> {
+        let next = self.plain_next()?;
+        (self.heap.get(list).shape == self.plain.root).then_some(next)
+    }
+
+    fn plain_next(&mut self) -> Option<Value> {
         let (lists, steps) = (self.proto(Proto::Array), self.proto(Proto::ArrayIterator));
         let next = Value::Obj(self.array_next?);
         let known = self.plain;
@@ -84,8 +115,7 @@ impl Vm {
                 Plain { generation: self.heap.generation, epoch: self.heap.epoch, values, next: next_slot, root };
         }
         let known = self.plain;
-        let is_plain = self.heap.get(list).shape == known.root
-            && matches!(self.heap.get(lists).slots[known.values], Value::Obj(f) if Some(f) == self.array_values)
+        let is_plain = matches!(self.heap.get(lists).slots[known.values], Value::Obj(f) if Some(f) == self.array_values)
             && self.heap.get(steps).slots[known.next].strict_eq(&next);
         is_plain.then_some(next)
     }

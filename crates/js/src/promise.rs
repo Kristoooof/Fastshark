@@ -125,7 +125,7 @@ impl Vm {
             }
             self.scoped(&[], |vm| vm.run_job(job));
             if self.heap.is_due() {
-                self.collect(&[]);
+                self.collect_some();
             }
         }
     }

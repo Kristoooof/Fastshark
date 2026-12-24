@@ -124,6 +124,16 @@ pub enum Op {
     /// A list with everything that iterating over the top gives. Usually that
     /// is the list that is there.
     ToList,
+    /// `v… → o`: an object with that many properties, whose names begin with
+    /// this one.
+    MakeObject(u16, u32),
+    /// `list → v…`: the first elements of a list, the first one on top. Goes
+    /// elsewhere if it is anything but an ordinary list.
+    TakeItems(u16, u32),
+    /// Turns the order of that many values around.
+    Reverse(u32),
+    /// Goes on only if nobody has changed how lists are looped over.
+    UnlessPlain(u32),
     /// `o v → o`
     DefineProp(u32),
     /// `o k v → o`
@@ -299,6 +309,8 @@ impl Op {
             | Op::JumpIfNullish(t)
             | Op::JumpIfNoFunction(t)
             | Op::JumpIfDefined(t)
+            | Op::UnlessPlain(t)
+            | Op::TakeItems(_, t)
             | Op::IterNext(t)
             | Op::IterResult(t)
             | Op::ForInNext(t)

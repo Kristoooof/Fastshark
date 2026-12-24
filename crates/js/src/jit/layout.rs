@@ -31,6 +31,9 @@ pub struct Layout {
     pub slots: i32,
     pub kind: i32,
     pub frozen: i32,
+    pub age: i32,
+    /// From the value of a cell to its age.
+    pub cell_age: i32,
     pub cell_size: i64,
     pub cell_value: i32,
     // From here inside of a `Vm`.
@@ -176,6 +179,8 @@ fn find() -> Option<Layout> {
         slots: std::mem::offset_of!(Object, slots) as i32,
         kind: std::mem::offset_of!(Object, kind) as i32,
         frozen: std::mem::offset_of!(Object, frozen) as i32,
+        age: Heap::age_places().0,
+        cell_age: Heap::age_places().1 - cell_value,
         cell_size,
         cell_value,
         objects: heap(Heap::OBJECTS),

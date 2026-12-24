@@ -1723,6 +1723,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         if let Some(b) = b {
             self.b.ins().store(mem(), b, slots, place + 8);
         }
+        self.tell_changed(v, at, self.l.age);
         self.let_go((old, old_b));
         self.stack.pop();
         self.drop_top();
@@ -2015,6 +2016,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         if let Some(b) = b {
             self.b.ins().store(mem(), b, at, 8);
         }
+        self.tell_changed(v, object, self.l.age);
         self.let_go((old, old_b));
         self.stack.pop();
         self.drop_top();
@@ -2088,8 +2090,27 @@ impl<'a, 'b> Builder<'a, 'b> {
         if let Some(b) = b {
             self.b.ins().store(mem(), b, at, 8);
         }
+        self.tell_changed(v, at, self.l.cell_age);
         self.let_go((old, old_b));
         self.stack.pop();
+    }
+
+    /// The object or variable at `at` refers to `v` now. If it is old, the
+    /// collector has to know.
+    fn tell_changed(&mut self, v: V, at: Value, age: i32) {
+        if !matches!(v.ty(), Ty::Any | Ty::Obj) {
+            return;
+        }
+        let age = self.b.ins().uload8(I32, mem(), at, age);
+        let is_old = self.b.ins().icmp_imm(IntCC::Equal, age, crate::heap::Age::Old as i64);
+        let (tell, next) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(tell);
+        self.b.ins().brif(is_old, tell, &[], next, &[]);
+        self.b.switch_to_block(tell);
+        let vm = self.b.use_var(self.vm_ptr);
+        self.call(Helper::Changed, &[vm, at]);
+        self.b.ins().jump(next, &[]);
+        self.b.switch_to_block(next);
     }
 
     // ---- Instructions ----
@@ -2189,6 +2210,36 @@ impl<'a, 'b> Builder<'a, 'b> {
                         self.settle(self.stack.len() - 1);
                     }
                 }
+            }
+            Op::Reverse(n) => {
+                let n = n as usize;
+                let at = self.stack.len() - n;
+                let old: Vec<V> = self.stack[at..].to_vec();
+                let read: Vec<_> =
+                    (0..n).map(|i| (old[i] == V::Mem).then(|| self.load_words(self.home(at + i)))).collect();
+                for i in 0..n {
+                    let to = n - 1 - i;
+                    if let Some((a, b)) = read[i] {
+                        self.store_words(self.home(at + to), (a, Some(b)));
+                    }
+                    self.stack[at + to] = old[i];
+                }
+            }
+            Op::UnlessPlain(t) => {
+                let vm = self.b.use_var(self.vm_ptr);
+                let ok = self.call(Helper::Plain, &[vm]);
+                let no = self.b.ins().icmp_imm(IntCC::Equal, ok, 0);
+                self.branch(no, t as usize, |_| {})?;
+            }
+            Op::TakeItems(n, t) => {
+                self.heavy(Helper::TakeItems, n as usize);
+                self.jumped(t, |_| {})?;
+                self.after_step(1, n as usize);
+            }
+            Op::MakeObject(n, _) => {
+                self.heavy(Helper::MakeObject, n as usize);
+                self.after_step(n as usize, 1);
+                self.known(Ty::Obj);
             }
             Op::Swap | Op::Rot3 | Op::Rot4 => {
                 let n = match op {

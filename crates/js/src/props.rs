@@ -1037,6 +1037,30 @@ impl Vm {
     }
 
     /// A property of an object literal.
+    /// An object with the values on top and the names from `i` on.
+    pub(crate) fn make_object(&mut self, linked: &Linked, n: usize, i: u32) {
+        let at = self.stack.len() - n;
+        let site = linked.sites[i as usize].get();
+        let o = self.make(crate::realm::Proto::Object, Kind::Ordinary);
+        let root = self.heap.get(o).shape;
+        let values = self.stack.split_off(at);
+        if site.shape == root && site.generation == self.heap.generation {
+            let object = self.heap.get_mut(o);
+            (object.shape, object.slots) = (site.holder, values);
+            self.heap.debt += n * size_of::<Value>();
+        } else {
+            for (v, key) in values.into_iter().zip(&linked.keys[i as usize..]) {
+                self.heap.put(o, *key, v, Flags::ALL);
+            }
+            let object = self.heap.get(o);
+            if object.shape != NO_SHAPE && object.slots.len() == n {
+                let (generation, holder) = (self.heap.generation, object.shape);
+                linked.sites[i as usize].set(Site { shape: root, generation, epoch: 0, holder, slot: n as u32 });
+            }
+        }
+        self.stack.push(Value::Obj(o));
+    }
+
     /// Adds a field to an object, which may be of any kind if a constructor has
     /// returned it.
     pub(crate) fn define_field(&mut self, o: Obj, key: Key, v: Value) -> Res<()> {

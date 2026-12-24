@@ -61,6 +61,12 @@ pub enum Helper {
     Finish,
     /// The result of the constructor of a derived class.
     ReturnThis,
+    MakeObject,
+    TakeItems,
+    /// Whether nobody has changed how lists are looped over.
+    Plain,
+    /// Something old has been changed.
+    Changed,
 }
 
 impl Helper {
@@ -78,6 +84,8 @@ impl Helper {
             Helper::NewObject => (&[I64, I64], Some(I64)),
             Helper::NewCell => (&[I64, I64, I64], Some(I64)),
             Helper::Entry => (&[I64, I64, I64, I64], Some(I64)),
+            Helper::Plain => (&[I64], Some(I64)),
+            Helper::Changed => (&[I64, I64], None),
             Helper::Closure | Helper::MakeThis => (&[I64, I64], Some(I64)),
             Helper::Rem | Helper::Pow => (&[F64, F64], Some(F64)),
             Helper::Step
@@ -87,6 +95,8 @@ impl Helper {
             | Helper::New
             | Helper::Finish
             | Helper::ReturnThis
+            | Helper::MakeObject
+            | Helper::TakeItems
             | Helper::Prologue
             | Helper::Add
             | Helper::AddTo
@@ -136,6 +146,10 @@ impl Helper {
             Helper::New => new as *const () as usize,
             Helper::Finish => finish as *const () as usize,
             Helper::ReturnThis => return_this as *const () as usize,
+            Helper::MakeObject => make_object as *const () as usize,
+            Helper::TakeItems => take_items as *const () as usize,
+            Helper::Plain => plain as *const () as usize,
+            Helper::Changed => changed as *const () as usize,
         }
     }
 }
@@ -377,6 +391,42 @@ extern "C" fn call(vm: *mut Vm, pc: usize, argc: usize) -> i64 {
 
 extern "C" fn new(vm: *mut Vm, pc: usize, argc: usize) -> i64 {
     guarded(vm, |vm| vm.machine_call(pc, argc, true))
+}
+
+extern "C" fn make_object(vm: *mut Vm, pc: usize, n: usize) -> i64 {
+    guarded(vm, |vm| {
+        if let Some(linked) = vm.frames.last().map(|f| f.code)
+            && let Op::MakeObject(_, i) = linked.code.ops[pc]
+        {
+            vm.make_object(&linked, n, i);
+        }
+        Ok(true)
+    })
+}
+
+extern "C" fn take_items(vm: *mut Vm, pc: usize, n: usize) -> i64 {
+    guarded(vm, |vm| {
+        vm.set_pc(pc + 1);
+        if !vm.take_items(n)
+            && let Some(linked) = vm.frames.last().map(|f| f.code)
+            && let Op::TakeItems(_, t) = linked.code.ops[pc]
+        {
+            vm.set_pc(t as usize);
+        }
+        Ok(true)
+    })
+}
+
+extern "C" fn changed(vm: *mut Vm, at: usize) {
+    // SAFETY: as in `guarded`; nothing here can panic.
+    let vm = unsafe { &mut *vm };
+    vm.heap.changed_at(at);
+}
+
+extern "C" fn plain(vm: *mut Vm) -> i64 {
+    // SAFETY: as in `guarded`; nothing here can panic.
+    let vm = unsafe { &mut *vm };
+    vm.lists_are_plain().into()
 }
 
 extern "C" fn return_this(vm: *mut Vm, _: usize, _: usize) -> i64 {
