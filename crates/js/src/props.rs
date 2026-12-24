@@ -1061,7 +1061,7 @@ impl Vm {
         let key = linked.keys[i as usize];
         let object = self.heap.get(o);
         if !matches!(object.kind, Kind::Ordinary) || !object.extensible || self.heap.find(o, key).is_some() {
-            return self.scoped(&[v.clone()], |vm| vm.define_field(o, key, v));
+            return self.scoped(std::slice::from_ref(&v), |vm| vm.define_field(o, key, v.clone()));
         }
         self.heap.put(o, key, v, Flags::ALL);
         let object = self.heap.get(o);

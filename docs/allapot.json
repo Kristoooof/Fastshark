@@ -1,6 +1,6 @@
 {
   "most": 8,
-  "dolog": "0.8.0 próbája Windowson",
+  "dolog": "A 0.8.0 kész; következik a szétbontás, a regex és az objektumok gyorsítása",
   "lepesek": [
     {
       "nev": "Alap",
@@ -40,7 +40,7 @@
     {
       "nev": "Teljesítmény",
       "suly": 18,
-      "kesz": 70
+      "kesz": 75
     },
     {
       "nev": "JavaScript és webes felületek",

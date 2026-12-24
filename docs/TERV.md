@@ -250,20 +250,25 @@ A cél a Chromium sebessége, a kis memória megtartásával. Két szakasz:
 - **Megjelenítés:** kevesebb újraszámolás és újrarajzolás, több szálon rajzolás, gyorsabb indulás.
 
 **A 0.8.0-ban kész:** a saját szkriptfordító (külön szálon készíti a gépi kódot), a több szálas szkriptelemzés, a tulajdonságok és
-hívások gyorsítótára, a stílusok és az elrendezés részleges újraszámolása. A változatlan elemek dobozai megmaradnak, és egy elem méretének
-lekérdezése nem méri végig az oldalt.
+hívások gyorsítótára, gyors út az osztályoknak, a stílusok és az elrendezés részleges újraszámolása. A változatlan elemek dobozai
+megmaradnak, egy elem méretének lekérdezése nem méri végig az oldalt, és az ismételt `querySelector` nem keres újra.
 
 | Mérés (Linux, ugyanaz a gép) | 0.7.0 | 0.8.0 | Chromium |
 | --- | ---: | ---: | ---: |
-| 21 számolós JavaScript-próba, mértani átlag | 113 ms | **9,5 ms** | 2,6 ms (gépi kód nélkül 15,5 ms) |
-| YouTube kezdőlapja: a tartalom megjelenik | 4,1 s | **1,2 s** | 0,78 s |
-| `sebesseg.html`: 13 oldalműveleti próba, mértani átlag | – | **59 ms** | 30 ms |
-| YouTube kezdőlapja, 1 lap, memória | 296–314 MB | **264–267 MB** | |
-| ugyanaz 5 lappal, közvetlenül betöltés után | 589–613 MB | 637–646 MB | |
+| 21 számolós JavaScript-próba, mértani átlag | 113 ms | **9,6 ms** | 2,6 ms (gépi kód nélkül 15,5 ms) |
+| YouTube kezdőlapja: a tartalom megjelenik | 4,1 s | **1,2 s** | 0,7–0,8 s |
+| `sebesseg.html`: 13 oldalműveleti próba, mértani átlag | – | **47 ms** | 30 ms |
+| YouTube kezdőlapja, 1 lap, memória | 296–314 MB | **265 MB** | |
+| ugyanaz 5 lappal, közvetlenül betöltés után | 589–613 MB | 637 MB | |
+| 20 egyszerű lap, egy webhely | 23–24 MB | 23 MB | |
 
-Nyugalomban a memória nem nőtt. Két kis romlás maradt: frissen betöltött lapokon több az össze nem szedett szemét, és egy szkript nélküli oldal
-folyamata 0,7 MB-tal nagyobb. A leglassabb rész még a `querySelector` (14-szeres), az események (9-szeres), a fa bejárása (7-szeres),
-a szkriptekben pedig a szétbontás (`[a, b] = …`) és a kiterítés (`...x`).
+A feltétel tehát **még nem teljesül**: a számolós JavaScript 3,7-szer, a YouTube betöltése kb. 1,7-szer lassabb. A memória egy helyen lett
+rosszabb: öt frissen betöltött YouTube-lapnál 4–8%-kal több, mert több szemét vár összeszedésre; ha a lapok nyugalomban vannak, a különbség
+2% körüli.
+
+**Ami hátravan,** a legnagyobb lemaradás szerint: a szétbontás (`[a, b] = …`) és a kiterítés (`...x`), a reguláris kifejezések, a függvények
+és objektumok létrehozása; az oldalon a fa bejárása (6-szoros), az események (5-szörös) és az osztálycsere (3-szoros); végül a videó
+vezérlőinek rajzolása és a több szálú rajzolás.
 
 **Feltétel:** a felmérés számolós próbáin a Fastshark átlagosan nem lassabb a gépi kódot is használó Chromiumnál, a YouTube
 kezdőlapja ugyanannyi idő alatt jelenik meg, és egyik memóriamérés sem romlik.
