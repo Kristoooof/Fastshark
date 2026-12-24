@@ -38,6 +38,26 @@ impl Descriptor {
 /// The longest gap that is filled with holes instead of single properties.
 const MAX_GAP: usize = 1 << 20;
 
+/// In a `Site`, for objects that do not have the property at all.
+pub const MISSING: u32 = u32::MAX;
+
+/// Where the objects of a shape have a property.
+#[derive(Clone, Copy)]
+pub struct Place {
+    key: Key,
+    site: Site,
+}
+
+impl Place {
+    pub const EMPTY: Place = Place { key: k::LENGTH, site: Site::EMPTY };
+}
+
+pub const PLACES: usize = 512;
+
+fn place(shape: u32, key: Key) -> usize {
+    (shape.wrapping_mul(0x9E37_79B1) ^ key.number().wrapping_mul(0x85EB_CA77)) as usize >> 7 & (PLACES - 1)
+}
+
 impl Vm {
     // ---- Own properties ----
 
@@ -168,6 +188,23 @@ impl Vm {
 
     /// `receiver` is the `this` of getters.
     pub fn get_with(&mut self, o: Obj, key: Key, receiver: &Value) -> Res {
+        let known = match self.known_place(o, key) {
+            Some(v) => Some(v.cloned().unwrap_or_default()),
+            None => match self.find_place(o, key) {
+                Some(s) if s.slot == MISSING => Some(Value::Undefined),
+                Some(s) => {
+                    let holder = if s.holder == u32::MAX { o } else { Obj(s.holder) };
+                    Some(self.heap.get(holder).slots[s.slot as usize].clone())
+                }
+                None => None,
+            },
+        };
+        match known {
+            Some(Value::Accessor(Some(g), _)) => return self.call(&Value::Obj(g), receiver.clone(), &[]),
+            Some(Value::Accessor(None, _)) => return Ok(Value::Undefined),
+            Some(v) => return Ok(self.keep(v)),
+            None => {}
+        }
         let mut at = Some(o);
         while let Some(o) = at {
             if let Kind::Proxy(..) = self.heap.kind(o) {
@@ -677,6 +714,69 @@ impl Vm {
     }
 
     #[inline]
+    /// What is known about a property of all objects of some shape: `Some` of
+    /// nothing if they do not have it.
+    fn known_place(&self, o: Obj, key: Key) -> Option<Option<&Value>> {
+        let shape = self.heap.get(o).shape;
+        let p = &self.places[place(shape, key)];
+        if p.site.shape != shape
+            || p.key != key
+            || p.site.generation != self.heap.generation
+            || !self.is_regular(o, key)
+        {
+            return None;
+        }
+        let holder = if p.site.holder == u32::MAX { o } else { Obj(p.site.holder) };
+        if holder != o && p.site.epoch != self.heap.epoch {
+            return None;
+        }
+        Some(if p.site.slot == MISSING { None } else { Some(&self.heap.get(holder).slots[p.site.slot as usize]) })
+    }
+
+    /// Looks for a property, and remembers for all objects of this shape
+    /// where it is.
+    fn find_place(&mut self, o: Obj, key: Key) -> Option<Site> {
+        let site = self.search_place(o, key)?;
+        self.places[place(site.shape, key)] = Place { key, site };
+        Some(site)
+    }
+
+    fn search_place(&self, o: Obj, key: Key) -> Option<Site> {
+        let object = self.heap.get(o);
+        let shape = object.shape;
+        if shape == NO_SHAPE || !self.is_regular(o, key) || object.lazy && key == k::PROTOTYPE {
+            return None;
+        }
+        // Real lists have the same shape as objects that only inherit from
+        // their prototype.
+        if key == k::LENGTH && self.heap.proto(o) == Some(self.protos[crate::realm::Proto::Array as usize]) {
+            return None;
+        }
+        let mut site =
+            Site { shape, generation: self.heap.generation, epoch: self.heap.epoch, holder: u32::MAX, slot: 0 };
+        let mut at = o;
+        loop {
+            let s = self.heap.get(at).shape;
+            if s == NO_SHAPE || !self.is_regular(at, key) || at != o && self.heap.get(at).lazy {
+                return None;
+            }
+            if let Some((slot, _)) = self.heap.slot_in_shape(s, key) {
+                site.slot = slot as u32;
+                return Some(site);
+            }
+            match self.heap.proto(at) {
+                Some(p) => (at, site.holder) = (p, p.0),
+                None => {
+                    // No object is its own prototype, so this is odd enough
+                    // to make sure that the epoch counts.
+                    site.holder = if site.holder == u32::MAX { u32::MAX - 1 } else { site.holder };
+                    site.slot = MISSING;
+                    return Some(site);
+                }
+            }
+        }
+    }
+
     pub(crate) fn cached(&self, linked: &Linked, i: u32, v: &Value) -> Option<Value> {
         let o = match v {
             Value::Obj(o) => o,
@@ -702,10 +802,12 @@ impl Vm {
         }
         let holder = if site.holder == u32::MAX {
             object
-        } else if site.epoch == self.heap.epoch {
-            self.heap.get(Obj(site.holder))
-        } else {
+        } else if site.epoch != self.heap.epoch {
             return None;
+        } else if site.slot == MISSING {
+            return Some(Value::Undefined);
+        } else {
+            self.heap.get(Obj(site.holder))
         };
         match &holder.slots[site.slot as usize] {
             Value::Accessor(..) => None,
@@ -738,26 +840,8 @@ impl Vm {
 
     /// Notes where a property is found, if that holds for the whole shape.
     fn remember(&mut self, linked: &Linked, i: u32, o: Obj, key: Key) {
-        let shape = self.heap.get(o).shape;
-        if shape == NO_SHAPE || !self.is_regular(o, key) || self.heap.get(o).lazy && key == k::PROTOTYPE {
-            return;
-        }
-        let mut site =
-            Site { shape, generation: self.heap.generation, epoch: self.heap.epoch, holder: u32::MAX, slot: 0 };
-        let mut at = o;
-        loop {
-            let s = self.heap.get(at).shape;
-            if s == NO_SHAPE || !self.is_regular(at, key) || at != o && self.heap.get(at).lazy {
-                return;
-            }
-            if let Some((slot, _)) = self.heap.slot_in_shape(s, key) {
-                site.slot = slot as u32;
-                linked.sites[i as usize].set(site);
-                return;
-            }
-            let Some(p) = self.heap.proto(at) else { return };
-            at = p;
-            site.holder = p.0;
+        if let Some(site) = self.find_place(o, key) {
+            linked.sites[i as usize].set(site);
         }
     }
 
@@ -865,7 +949,10 @@ impl Vm {
             let name = self.heap.atoms.text(key).to_text();
             return Err(self.reference_error(&format!("{name} is not defined")));
         }
-        self.remember(linked, i, global, key);
+        // One that is missing may still be an error the next time.
+        if let Some(site) = self.find_place(global, key).filter(|s| s.slot != MISSING) {
+            linked.sites[i as usize].set(site);
+        }
         self.scoped(&[], |vm| vm.get(global, key))
     }
 

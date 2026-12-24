@@ -1,10 +1,10 @@
 //! Loops over things: iterators, `for … in`, and delegating generators.
 
 use crate::heap::NO_SHAPE;
+use crate::jit::Known;
 use crate::object::*;
 use crate::realm::{Proto, k};
 use crate::value::{Obj, Value};
-use crate::jit::Known;
 use crate::vm::{Call, Stop, Vm};
 
 /// Where the functions for loops over lists are, as long as they are the usual
@@ -80,7 +80,8 @@ impl Vm {
             }
             let (values, next_slot) = (own(self, lists, k::ITERATOR)?, own(self, steps, k::NEXT)?);
             let root = self.heap.root_shape(Some(lists));
-            self.plain = Plain { generation: self.heap.generation, epoch: self.heap.epoch, values, next: next_slot, root };
+            self.plain =
+                Plain { generation: self.heap.generation, epoch: self.heap.epoch, values, next: next_slot, root };
         }
         let known = self.plain;
         let is_plain = self.heap.get(list).shape == known.root

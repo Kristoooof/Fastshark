@@ -21,11 +21,12 @@ use crate::vm::Vm;
 use build::{Plan, Target};
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::ir::Function;
 use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, mpsc};
 
 /// Built-in functions that machine code does itself.
 #[derive(Clone, Copy, Debug)]
@@ -99,19 +100,29 @@ pub struct Machine {
     code: memory::Code,
     /// Instructions where it may be entered.
     entries: Vec<usize>,
-    /// Shapes of objects it knows by number, which must stay the same.
-    pub shapes: Vec<u32>,
-    /// Objects it knows by number.
-    pub objects: Vec<Obj>,
+    pins: Pins,
     /// Values on the stack at most.
     room: usize,
 }
 
-impl Machine {
-    /// What it knows by number must stay, as numbers are used again.
-    pub fn trace(&self, m: &mut Marker) {
+/// What machine code knows by number. It must stay, as numbers are used
+/// again.
+#[derive(Default)]
+pub struct Pins {
+    shapes: Vec<u32>,
+    objects: Vec<Obj>,
+}
+
+impl Pins {
+    fn trace(&self, m: &mut Marker) {
         m.shapes(&self.shapes);
         self.objects.iter().for_each(|o| m.object(*o));
+    }
+}
+
+impl Machine {
+    pub fn trace(&self, m: &mut Marker) {
+        self.pins.trace(m);
     }
 }
 
@@ -121,6 +132,7 @@ pub struct Heat {
     count: Cell<u32>,
     seen: OnceCell<Box<[Cell<u8>]>>,
     pub machine: RefCell<Option<Rc<Machine>>>,
+    draft: RefCell<Option<Draft>>,
     /// How often it was translated, and how often a guess was wrong since.
     tries: Cell<u8>,
     wrong: Cell<u32>,
@@ -139,6 +151,8 @@ pub struct Heat {
 pub const MANY: u32 = u32::MAX;
 
 const MAX_TRIES: u8 = 12;
+/// With less than this, as in tests, nothing goes to another thread.
+const AT_ONCE: u32 = 100;
 const MAX_WRONG: u32 = 12;
 /// Longer pieces take too long to translate.
 const MAX_OPS: usize = 6000;
@@ -151,6 +165,11 @@ impl Heat {
         {
             c.set(c.get() | bits);
         }
+    }
+
+    pub fn trace(&self, m: &mut Marker) {
+        self.machine.borrow().iter().for_each(|x| x.trace(m));
+        self.draft.borrow().iter().for_each(|x| x.pins.trace(m));
     }
 
     /// Remembers which function was called.
@@ -246,8 +265,50 @@ fn isa() -> Option<&'static OwnedTargetIsa> {
     .as_ref()
 }
 
+type Text = Arc<OnceLock<Option<Vec<u8>>>>;
+
+/// Machine code that another thread is still working on.
+struct Draft {
+    text: Text,
+    entries: Vec<usize>,
+    pins: Pins,
+    room: usize,
+}
+
+/// The long part of the work, which needs nothing of the page.
+fn assemble(f: Function) -> Option<Vec<u8>> {
+    let mut ctx = Context::for_function(f);
+    let done = match ctx.compile(&**isa()?, &mut ControlPlane::default()) {
+        Ok(c) => c,
+        Err(e) => {
+            debug_assert!(false, "{:?}", e.inner);
+            return None;
+        }
+    };
+    done.buffer.relocs().is_empty().then(|| done.code_buffer().to_vec())
+}
+
+/// The thread that does it, while the page goes on with the interpreter.
+fn workshop() -> Option<&'static mpsc::Sender<(Box<Function>, Text)>> {
+    static JOBS: OnceLock<Option<mpsc::Sender<(Box<Function>, Text)>>> = OnceLock::new();
+    JOBS.get_or_init(|| {
+        let (send, jobs) = mpsc::channel::<(Box<Function>, Text)>();
+        let work = move || {
+            for (f, text) in jobs {
+                // Nobody waits for it any more?
+                if Arc::strong_count(&text) > 1 {
+                    let _ = text.set(std::panic::catch_unwind(|| assemble(*f)).unwrap_or(None));
+                }
+            }
+        };
+        std::thread::Builder::new().name("jit".into()).stack_size(16 << 20).spawn(work).ok()?;
+        Some(send)
+    })
+    .as_ref()
+}
+
 /// Translates a function, or only the loop around `pc` of a very long one.
-fn translate(vm: &Vm, linked: &Linked, pc: usize) -> Option<Machine> {
+fn translate(vm: &Vm, linked: &Linked, pc: usize) -> Option<Draft> {
     let code = &linked.code;
     let n = code.ops.len();
     let whole = n <= MAX_OPS / 2 && (pc == 0 || code.kind_is_function());
@@ -287,23 +348,18 @@ fn translate(vm: &Vm, linked: &Linked, pc: usize) -> Option<Machine> {
             return None;
         }
     };
-    let mut ctx = Context::for_function(f);
-    let compiled = match ctx.compile(t.isa, &mut ControlPlane::default()) {
-        Ok(c) => c,
-        Err(e) => {
-            debug_assert!(false, "{:?}", e.inner);
-            return None;
-        }
-    };
-    if !compiled.buffer.relocs().is_empty() {
-        return None;
-    }
-    let bytes = compiled.code_buffer();
+    let room = locals + code.height as usize + 8;
     if logs() {
-        eprintln!("jit: {} from {pc}: {} instructions, {} bytes", code.name, range.1 - range.0, bytes.len());
+        eprintln!("jit: {} from {pc}: {} instructions", code.name, range.1 - range.0);
     }
-    let memory = memory::Code::new(bytes)?;
-    Some(Machine { code: memory, entries, shapes, objects, room: locals + code.height as usize + 8 })
+    let text = Arc::new(OnceLock::new());
+    let draft = Draft { text: text.clone(), entries, pins: Pins { shapes, objects }, room };
+    if vm.limits.hot < AT_ONCE {
+        let _ = text.set(assemble(f));
+    } else {
+        workshop()?.send((Box::new(f), text)).ok()?;
+    }
+    Some(draft)
 }
 
 /// How machine code was left.
@@ -333,11 +389,26 @@ impl Vm {
                 if heat.count.get() < self.limits.hot {
                     return Left::Refused;
                 }
-                heat.tries.set(heat.tries.get() + 1);
-                heat.wrong.set(0);
+                if heat.draft.borrow().is_none() {
+                    heat.tries.set(heat.tries.get() + 1);
+                    heat.wrong.set(0);
+                    let Some(d) = translate(self, linked, pc) else {
+                        heat.tries.set(MAX_TRIES);
+                        return Left::Refused;
+                    };
+                    *heat.draft.borrow_mut() = Some(d);
+                }
+                if heat.draft.borrow().as_ref().is_none_or(|d| d.text.get().is_none()) {
+                    return Left::Refused;
+                }
                 // Next time after more notes.
                 heat.count.set(self.limits.hot / 10);
-                let Some(m) = translate(self, linked, pc) else {
+                let made = heat.draft.take().and_then(|d| {
+                    let text = d.text.get()?.as_ref()?;
+                    let code = memory::Code::new(text)?;
+                    Some(Machine { code, entries: d.entries, pins: d.pins, room: d.room })
+                });
+                let Some(m) = made else {
                     heat.tries.set(MAX_TRIES);
                     return Left::Refused;
                 };

@@ -3,6 +3,9 @@
 use crate::SyntaxError;
 use crate::ast::*;
 use crate::lexer::{Lexer, T, Token, to_name};
+use crate::pieces;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 type Result<X> = std::result::Result<X, SyntaxError>;
 
@@ -10,6 +13,8 @@ type Result<X> = std::result::Result<X, SyntaxError>;
 const MAX_DEPTH: u32 = 1200;
 /// `a + b + c…` nests to the left and is limited separately.
 const MAX_CHAIN: u32 = 5000;
+/// For threads that read a part. Enough for the deepest nesting.
+const STACK: usize = 32 << 20;
 
 struct Parser<'s> {
     lexer: Lexer<'s>,
@@ -34,6 +39,11 @@ struct Parser<'s> {
     /// The function that starts here is wanted in full.
     wanted: u32,
     lazy_from: u32,
+    /// Long texts are read by several threads.
+    in_pieces: bool,
+    /// Bytes that were looked at for that, which must not get out of hand when
+    /// blocks are inside of blocks.
+    searched: usize,
 }
 
 /// Shorter functions are not worth the bookkeeping.
@@ -51,6 +61,14 @@ pub fn parse_lazily(src: &str, module: bool, lazy_from: u32) -> Result<Program> 
     p.lazy_from = lazy_from;
     let body = p.body(T::Eof)?;
     Ok(Program { body, strict: p.strict, module })
+}
+
+#[cfg(test)]
+pub fn parse_whole(src: &str, lazy_from: u32) -> Result<Program> {
+    let mut p = parser(Lexer::new(src), false)?;
+    (p.lazy_from, p.in_pieces) = (lazy_from, false);
+    let body = p.body(T::Eof)?;
+    Ok(Program { body, strict: p.strict, module: false })
 }
 
 /// Reads one function of a script again, which was skipped before. Nothing in
@@ -96,6 +114,8 @@ fn parser(mut lexer: Lexer, module: bool) -> Result<Parser> {
         withs: 0,
         wanted: u32::MAX,
         lazy_from: LAZY_FROM,
+        in_pieces: true,
+        searched: 0,
     })
 }
 
@@ -179,6 +199,7 @@ fn precedence(t: &Token, no_in: bool) -> u8 {
         T::BitAnd => 6,
         T::Eq | T::Ne | T::StrictEq | T::StrictNe => 7,
         T::Lt | T::Gt | T::Le | T::Ge => 8,
+        T::Name if !t.is_word => 0,
         T::Name if !t.escaped && &*t.name == "instanceof" => 8,
         T::Name if !t.escaped && !no_in && &*t.name == "in" => 8,
         T::Shl | T::Shr | T::UShr => 9,
@@ -275,8 +296,10 @@ impl Parser<'_> {
         self.tok.t == t
     }
 
+    #[inline(always)]
     fn at_word(&self, w: &str) -> bool {
-        self.tok.t == T::Name && !self.tok.escaped && &*self.tok.name == w
+        debug_assert!(crate::lexer::WORDS.contains(&w));
+        self.tok.is_word && self.tok.t == T::Name && !self.tok.escaped && &*self.tok.name == w
     }
 
     fn eat(&mut self, t: T) -> Result<bool> {
@@ -334,6 +357,9 @@ impl Parser<'_> {
 
     /// Whether the current token can name a variable.
     fn is_binding(&self) -> bool {
+        if !self.tok.is_word {
+            return self.at(T::Name);
+        }
         let n = &*self.tok.name;
         self.at(T::Name)
             && !is_reserved(n)
@@ -346,7 +372,7 @@ impl Parser<'_> {
         if !self.is_binding() {
             return self.unexpected();
         }
-        if self.strict && matches!(&*self.tok.name, "eval" | "arguments") {
+        if self.strict && self.tok.is_word && matches!(&*self.tok.name, "eval" | "arguments") {
             return self.fail("eval and arguments cannot be redefined");
         }
         let t = self.advance()?;
@@ -359,6 +385,7 @@ impl Parser<'_> {
     fn body(&mut self, end: T) -> Result<Vec<Stmt>> {
         let mut out = Vec::new();
         let mut directives = true;
+        let mut tried = false;
         while !self.at(end) {
             if self.at(T::Eof) {
                 return self.unexpected();
@@ -375,13 +402,97 @@ impl Parser<'_> {
             let s = self.statement(true)?;
             directives &= is_string && matches!(s.kind, StmtKind::Expr(Expr::Str(_)));
             out.push(s);
+            if !directives
+                && !std::mem::replace(&mut tried, true)
+                && let Some(more) = self.pieces(end)
+            {
+                out.extend(more);
+                break;
+            }
         }
         Ok(out)
     }
 
+    /// Reads the statements from here to the end of the body with several
+    /// threads. Nothing has happened if that does not work.
+    fn pieces(&mut self, end: T) -> Option<Vec<Stmt>> {
+        let start = self.tok.start as usize;
+        let is_long = self.lexer.source().len() - start > pieces::LONG;
+        // Inside of loops and the like, `break` depends on what is around.
+        let is_free = self.labels.is_empty() && self.loops == 0 && self.switches == 0;
+        if !is_long || !is_free || !self.in_pieces {
+            return None;
+        }
+        let cuts = pieces::cuts(self.lexer.source(), start);
+        let stop = *cuts.last()?;
+        let source = self.lexer.source();
+        self.searched += stop - start;
+        self.in_pieces &= self.searched < source.len() * 4;
+        let closes = if end == T::Eof { stop == source.len() } else { source.as_bytes().get(stop) == Some(&b'}') };
+        if cuts.len() < 3 || !closes {
+            return None;
+        }
+        let from: Vec<usize> = std::iter::once(start).chain(cuts.iter().copied()).collect();
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let done: Vec<OnceLock<Vec<Stmt>>> = cuts.iter().map(|_| OnceLock::new()).collect();
+        let this = &*self;
+        let work = || {
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= cuts.len() || failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                match this.piece(from[i], cuts[i], (i + 1 == cuts.len()).then_some(end)) {
+                    Some(s) => drop(done[i].set(s)),
+                    None => failed.store(true, Ordering::Relaxed),
+                }
+            }
+        };
+        let threads = std::thread::available_parallelism().map_or(1, usize::from).min(cuts.len()).min(8);
+        std::thread::scope(|s| {
+            for _ in 1..threads {
+                let _ = std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, work);
+            }
+            work();
+        });
+        let done: Option<Vec<Vec<Stmt>>> = done.into_iter().map(OnceLock::into_inner).collect();
+        let Some(done) = done else {
+            // The guesses are bad here; reading it twice was enough.
+            self.in_pieces = false;
+            return None;
+        };
+        self.lexer.start_at(stop as u32);
+        self.tok = self.lexer.next_token().ok()?;
+        self.last_end = stop as u32;
+        Some(done.into_iter().flatten().collect())
+    }
+
+    /// The statements from `start`, if one of them ends at `stop`.
+    fn piece(&self, start: usize, stop: usize, end: Option<T>) -> Option<Vec<Stmt>> {
+        let mut lexer = Lexer::new(self.lexer.source());
+        lexer.start_at(start as u32);
+        lexer.strict = self.strict;
+        let mut p = parser(lexer, self.module).ok()?;
+        (p.depth, p.in_pieces, p.searched) = (self.depth, self.in_pieces, self.searched);
+        (p.strict, p.in_function, p.in_async, p.in_generator) =
+            (self.strict, self.in_function, self.in_async, self.in_generator);
+        (p.withs, p.wanted, p.lazy_from) = (self.withs, self.wanted, self.lazy_from);
+        let mut out = Vec::new();
+        while (p.tok.start as usize) < stop && !p.at(T::Eof) {
+            out.push(p.statement(true).ok()?);
+        }
+        let fits = match end {
+            Some(end) => p.at(end) && p.tok.start as usize == stop,
+            // Nothing after it has been read as part of a statement.
+            None => p.last_end as usize == stop,
+        };
+        fits.then_some(out)
+    }
+
     fn block(&mut self) -> Result<Vec<Stmt>> {
         self.expect(T::LBrace)?;
-        let mut out = Vec::new();
+        let mut out = self.pieces(T::RBrace).unwrap_or_default();
         while !self.at(T::RBrace) {
             out.push(self.statement(true)?);
         }
@@ -1411,7 +1522,7 @@ impl Parser<'_> {
                 let delta = if t.t == T::Inc { 1.0 } else { -1.0 };
                 return Ok(Expr::Update { prefix: true, delta, target, pos: t.start });
             }
-            T::Name if !self.tok.escaped => match &*self.tok.name {
+            T::Name if !self.tok.escaped && self.tok.is_word => match &*self.tok.name {
                 "typeof" => Unary::Typeof,
                 "void" => Unary::Void,
                 "delete" => Unary::Delete,
@@ -1601,6 +1712,7 @@ impl Parser<'_> {
                 }
                 Ok(Expr::Ident(self.advance()?.name, start))
             }
+            T::Name if !self.tok.is_word => Ok(Expr::Ident(self.advance()?.name, start)),
             T::Name => {
                 let name = self.tok.name.clone();
                 let constant = match &*name {

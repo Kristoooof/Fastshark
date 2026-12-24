@@ -627,6 +627,10 @@ pub struct Key(u32);
 const INDEX: u32 = 1 << 31;
 
 impl Key {
+    pub fn number(self) -> u32 {
+        self.0
+    }
+
     pub fn index(i: u32) -> Option<Key> {
         (i < INDEX).then_some(Key(i | INDEX))
     }

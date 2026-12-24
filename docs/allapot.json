@@ -1,6 +1,6 @@
 {
   "most": 8,
-  "dolog": "Gépi kód a JavaScripthez: működik, most a böngészőbe kerül",
+  "dolog": "A YouTube kezdőlapja 4,1 helyett 1,75 s alatt jelenik meg; tovább gyorsítom",
   "lepesek": [
     {
       "nev": "Alap",
@@ -40,7 +40,7 @@
     {
       "nev": "Teljesítmény",
       "suly": 18,
-      "kesz": 40
+      "kesz": 55
     },
     {
       "nev": "JavaScript és webes felületek",

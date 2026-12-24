@@ -1,8 +1,8 @@
 //! `Number`, `BigInt`, `Math` and the global functions.
 
-use crate::jit::Known;
 use crate::bigint::BigInt;
 use crate::convert::{number_to_radix, number_to_string, shortest, to_int32, trim};
+use crate::jit::Known;
 use crate::object::*;
 use crate::realm::Proto;
 use crate::value::{Str, Value};

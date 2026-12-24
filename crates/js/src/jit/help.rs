@@ -357,8 +357,15 @@ extern "C" fn finish(vm: *mut Vm, _: usize, code: i64) -> i64 {
 pub fn effect(op: Op) -> Option<(usize, usize)> {
     use Op::*;
     Some(match op {
-        Special(_) | GetGlobal(_) | GetGlobalOrUndefined(_) | NewPrivate(_) | NewObject | Template(_) | Regex(_)
-        | Closure(_) | ImportMeta => (0, 1),
+        Special(_)
+        | GetGlobal(_)
+        | GetGlobalOrUndefined(_)
+        | NewPrivate(_)
+        | NewObject
+        | Template(_)
+        | Regex(_)
+        | Closure(_)
+        | ImportMeta => (0, 1),
         SetGlobal(_) | InitGlobal(_) => (1, 0),
         GetIndexMethod | NameFunction(_) => (2, 2),
         Delete | In | Instanceof | GetPrivate | HasPrivate | Append | AppendAll | DefineProp(_) | SetProto

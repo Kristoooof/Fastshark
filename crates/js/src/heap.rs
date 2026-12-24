@@ -219,7 +219,7 @@ pub struct Heap {
     texts: usize,
 }
 
-const MIN_LIMIT: usize = 4 << 20;
+const MIN_LIMIT: usize = 16 << 20;
 const TEXT_ROOM: usize = 64 << 20;
 
 impl Heap {

@@ -155,7 +155,7 @@ impl Default for Limits {
             memory: 2 << 30,
             lazy_from: crate::parser::LAZY_FROM,
             thread_stack: 1 << 20,
-            hot: std::env::var("FASTSHARK_JIT_HOT").ok().and_then(|v| v.parse().ok()).unwrap_or(400),
+            hot: std::env::var("FASTSHARK_JIT_HOT").ok().and_then(|v| v.parse().ok()).unwrap_or(1000),
         }
     }
 }
@@ -169,6 +169,7 @@ pub struct Vm {
     /// Shapes of new objects, with the prototype each is for.
     roots: [(Obj, u32); Proto::Count as usize],
     makers: [Maker; MAKERS],
+    pub(crate) places: Box<[crate::props::Place]>,
     /// Machine code that is out of date, but may still be running further up.
     pub(crate) retired: Vec<Rc<crate::jit::Machine>>,
     /// Built-in functions that machine code knows.
@@ -256,6 +257,7 @@ impl Vm {
             base: 0,
             roots: [(Obj(u32::MAX), 0); Proto::Count as usize],
             makers: [Maker::default(); MAKERS],
+            places: vec![crate::props::Place::EMPTY; crate::props::PLACES].into(),
             retired: Vec::new(),
             known: HashMap::new(),
             budget: 0,
@@ -803,8 +805,14 @@ impl Vm {
     }
 
     pub fn compile(&mut self, source: &Arc<Source>, module: bool) -> Res<Arc<Code>> {
-        let compiled = crate::parser::parse_lazily(&source.text, module, self.limits.lazy_from)
-            .and_then(|p| crate::compiler::compile(&p, source.clone()));
+        let compiled = crate::parser::parse_lazily(&source.text, module, self.limits.lazy_from).and_then(|p| {
+            let code = crate::compiler::compile(&p, source.clone());
+            if source.text.len() > crate::pieces::LONG {
+                // Taking a big tree apart is work for somebody else.
+                let _ = std::thread::Builder::new().stack_size(32 << 20).spawn(move || drop(p));
+            }
+            code
+        });
         compiled.map_err(|e| self.not_syntax(&e, source))
     }
 

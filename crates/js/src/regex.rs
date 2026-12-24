@@ -233,6 +233,19 @@ fn escape_class(c: char) -> Option<Class> {
 }
 
 /// `\p{…}`, as far as the standard library knows characters.
+/// Finding all characters with some property takes long, and pages use the
+/// same few again and again.
+fn known_property_class(name: &str) -> Option<Class> {
+    type Known = std::collections::HashMap<String, Option<Class>>;
+    static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
+    let Ok(mut known) = KNOWN.lock() else { return property_class(name) };
+    let known = known.get_or_insert_default();
+    if known.len() > 100 {
+        known.clear();
+    }
+    known.entry(name.into()).or_insert_with(|| property_class(name)).clone()
+}
+
 fn property_class(name: &str) -> Option<Class> {
     let name = name.split_once('=').map_or(name, |p| p.1);
     let script = |ranges: &[(u32, u32)]| {
@@ -615,7 +628,7 @@ impl Parser<'_> {
                 let name: String =
                     self.src[self.pos + 1..self.pos + end].iter().filter_map(|c| char::from_u32(*c)).collect();
                 self.pos += end + 1;
-                let Some(mut class) = property_class(&name) else { return Err("invalid property name".into()) };
+                let Some(mut class) = known_property_class(&name) else { return Err("invalid property name".into()) };
                 if c == 'P' {
                     class.finish();
                     class = class.invert();

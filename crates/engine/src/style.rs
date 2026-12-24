@@ -28,20 +28,34 @@ pub struct Vars {
     /// `None` hides one from further up.
     own: HashMap<Box<str>, Option<Arc<str>>>,
     above: Option<Arc<Vars>>,
+    /// The same for equal lists, and in practice for no others. Comparing
+    /// thousands of texts for every element would take too long.
+    mark: u128,
 }
 
 impl PartialEq for Vars {
     fn eq(&self, o: &Vars) -> bool {
-        let same = match (&self.above, &o.above) {
-            // Mostly it is the same long list.
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
-            (a, b) => a.is_none() && b.is_none(),
-        };
-        same && self.own == o.own
+        self.mark == o.mark
     }
 }
 
 impl Vars {
+    fn new(own: HashMap<Box<str>, Option<Arc<str>>>, above: Option<Arc<Vars>>) -> Vars {
+        use std::hash::{Hash, Hasher};
+        // The order in the table must not matter.
+        let one = |seed: u64, e: (&Box<str>, &Option<Arc<str>>)| {
+            let mut h = crate::fast::FastHasher::default();
+            h.write_u64(seed);
+            e.hash(&mut h);
+            h.finish().wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        };
+        let all = |seed| own.iter().fold(0u64, |a, e| a.wrapping_add(one(seed, e).rotate_left(17)));
+        let above_mark = above.as_ref().map_or(1, |a| a.mark);
+        let mark = (u128::from(all(0x51)) << 64 | u128::from(all(0xA7_0001)))
+            ^ above_mark.rotate_left(41).wrapping_mul(0x2545_F491_4F6C_DD1D_9E37_79B9_7F4A_7C15);
+        Vars { own, above, mark }
+    }
+
     fn get(&self, name: &str) -> Option<&Arc<str>> {
         let mut at = self;
         loop {
@@ -54,7 +68,7 @@ impl Vars {
 
     /// Adds some to those that an element inherits.
     fn with(above: &Arc<Vars>, own: HashMap<Box<str>, Option<Arc<str>>>) -> Vars {
-        let mut v = Vars { own, above: Some(above.clone()) };
+        let mut v = Vars { own, above: Some(above.clone()), mark: 0 };
         // Small layers are joined, or looking through them would take long.
         while let Some(a) = v.above.clone().filter(|a| a.own.len() <= 2 * v.own.len() + 4) {
             for (k, x) in &a.own {
@@ -62,7 +76,7 @@ impl Vars {
             }
             v.above.clone_from(&a.above);
         }
-        v
+        Vars::new(v.own, v.above)
     }
 }
 
@@ -562,6 +576,8 @@ struct Cascade<'a> {
     unique: usize,
     /// Custom properties that children do not inherit.
     private: HashSet<&'a str>,
+    /// What is left for the children of elements with these.
+    without_private: std::cell::RefCell<HashMap<*const Vars, (Arc<Vars>, Arc<Vars>)>>,
     defaults: Arc<Vars>,
 }
 
@@ -633,11 +649,12 @@ pub fn compute_again(
         shared: HashMap::default(),
         unique: 0,
         private,
+        without_private: Default::default(),
         defaults: Arc::default(),
     };
     // Initial values are what `var()` finds when nothing else is set.
     let own: HashMap<_, _> = registered().filter_map(|r| Some((r.name.clone(), Some(r.initial.clone()?)))).collect();
-    let defaults = Vars { own, above: None };
+    let defaults = Vars::new(own, None);
     let root_parent = if defaults.own.is_empty() {
         ComputedStyle::initial().clone()
     } else {
@@ -1023,12 +1040,15 @@ impl<'a> Cascade<'a> {
 
         // Values of non-inherited properties end at the element that set them.
         if !self.private.is_empty() && !Arc::ptr_eq(&s.vars, &self.defaults) {
-            let differs = |p: &&&str| s.vars.get(p) != self.defaults.get(p);
-            let own: HashMap<Box<str>, Option<Arc<str>>> =
-                self.private.iter().filter(differs).map(|p| ((*p).into(), self.defaults.get(p).cloned())).collect();
-            if !own.is_empty() {
-                s.vars = Arc::new(Vars::with(&s.vars, own));
-            }
+            let known = self.without_private.borrow().get(&Arc::as_ptr(&s.vars)).map(|k| k.1.clone());
+            s.vars = known.unwrap_or_else(|| {
+                let differs = |p: &&&str| s.vars.get(p) != self.defaults.get(p);
+                let own: HashMap<Box<str>, Option<Arc<str>>> =
+                    self.private.iter().filter(differs).map(|p| ((*p).into(), self.defaults.get(p).cloned())).collect();
+                let left = if own.is_empty() { s.vars.clone() } else { Arc::new(Vars::with(&s.vars, own)) };
+                self.without_private.borrow_mut().insert(Arc::as_ptr(&s.vars), (s.vars.clone(), left.clone()));
+                left
+            });
         }
         self.set_vars(&mut s, &props);
         let (resolved, mixed): (Vec<Property>, Vec<Property>);
@@ -1115,7 +1135,7 @@ impl<'a> Cascade<'a> {
         }
         // References are resolved where the property is declared, so children
         // inherit the final value.
-        let mut vars = Vars { own: new, above: Some(s.vars.clone()) };
+        let mut vars = Vars { own: new, above: Some(s.vars.clone()), mark: 0 };
         let resolved: Vec<_> = names.iter().map(|n| (*n, vars.get(n).and_then(|v| substitute(v, &vars, 0)))).collect();
         for (n, v) in resolved {
             vars.own.insert(n.into(), v.map(Into::into));

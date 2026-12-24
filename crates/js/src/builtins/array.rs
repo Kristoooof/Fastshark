@@ -810,7 +810,11 @@ pub fn sort_items(vm: &mut Vm, items: Vec<Value>, f: &Value) -> Res<Vec<Value>> 
         if let Some(down) = numbers_in_order(vm, &items, f) {
             let number = |v: &Value| if let Value::Num(n) = v { *n } else { 0.0 };
             let order = |a: &Value, b: &Value| number(a).partial_cmp(&number(b)).unwrap_or(std::cmp::Ordering::Equal);
-            if down { items.sort_by(|a, b| order(b, a)) } else { items.sort_by(order) }
+            if down {
+                items.sort_by(|a, b| order(b, a))
+            } else {
+                items.sort_by(order)
+            }
             items.resize(items.len() + undefined, Value::Undefined);
             return Ok(items);
         }

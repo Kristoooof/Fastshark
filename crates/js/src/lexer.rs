@@ -3,7 +3,8 @@
 
 use crate::SyntaxError;
 use crate::ast::{Name, Quasi, Units};
-use std::collections::HashSet;
+use crate::value::QuickHash;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 macro_rules! tokens {
@@ -12,6 +13,7 @@ macro_rules! tokens {
         pub enum T { Eof, Name, Private, Num, BigInt, Str, Template, $($id),+ }
         /// Longer ones come first.
         const PUNCTUATION: &[(&str, T)] = &[$(($text, T::$id)),+];
+        const SIGNS: usize = PUNCTUATION.len();
     };
 }
 
@@ -27,6 +29,104 @@ tokens! {
     Question "?" Colon ":" Assign "="
 }
 
+/// For every first character the numbers of the signs that begin with it, plus
+/// one, longer signs first.
+const BY_FIRST: [[u8; 7]; 128] = {
+    let mut all = [[0; 7]; 128];
+    let mut i = 0;
+    while i < SIGNS {
+        let first = PUNCTUATION[i].0.as_bytes()[0] as usize;
+        let mut at = 0;
+        while all[first][at] != 0 {
+            at += 1;
+        }
+        all[first][at] = i as u8 + 1;
+        i += 1;
+    }
+    all
+};
+
+/// What a character of ASCII can be part of.
+const NAME: u8 = 1;
+const SPACE: u8 = 2;
+const KINDS: [u8; 256] = {
+    let mut all = [0; 256];
+    let mut i = 0;
+    while i < 128 {
+        let c = i as u8;
+        if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' {
+            all[i] = NAME;
+        }
+        if matches!(c, b' ' | b'\t' | 0x0B | 0x0C) {
+            all[i] = SPACE;
+        }
+        i += 1;
+    }
+    all
+};
+
+/// Names that mean something to the parser, at least in some places.
+pub const WORDS: &[&str] = &[
+    "arguments",
+    "as",
+    "async",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "constructor",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "eval",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "from",
+    "function",
+    "get",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "instanceof",
+    "interface",
+    "let",
+    "meta",
+    "new",
+    "null",
+    "of",
+    "package",
+    "private",
+    "protected",
+    "prototype",
+    "public",
+    "return",
+    "set",
+    "static",
+    "super",
+    "switch",
+    "target",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+];
+
 #[derive(Clone, Debug)]
 pub struct Token {
     pub t: T,
@@ -36,6 +136,8 @@ pub struct Token {
     pub newline: bool,
     /// Text of a name, or the digits of a big integer.
     pub name: Name,
+    /// It is one of `WORDS`.
+    pub is_word: bool,
     pub num: f64,
     pub units: Units,
     /// Written with escapes, so it cannot be a keyword.
@@ -48,7 +150,8 @@ pub struct Lexer<'s> {
     src: &'s str,
     pos: usize,
     pub strict: bool,
-    names: HashSet<Name>,
+    /// Whether they are words.
+    names: HashMap<Name, bool, QuickHash>,
     empty: (Name, Units),
 }
 
@@ -80,7 +183,7 @@ fn push(out: &mut Vec<u16>, code: u32) {
 
 impl<'s> Lexer<'s> {
     pub fn new(src: &'s str) -> Self {
-        let mut l = Lexer { src, pos: 0, strict: false, names: HashSet::new(), empty: ("".into(), [].into()) };
+        let mut l = Lexer { src, pos: 0, strict: false, names: HashMap::default(), empty: ("".into(), [].into()) };
         if src.starts_with("#!") {
             l.skip_line();
         }
@@ -122,19 +225,25 @@ impl<'s> Lexer<'s> {
         self.pos += self.rest().find(is_line_end).unwrap_or(self.rest().len());
     }
 
-    pub fn intern(&mut self, s: &str) -> Name {
-        if let Some(n) = self.names.get(s) {
-            return n.clone();
+    /// The name, and whether it is one of `WORDS`.
+    pub fn intern(&mut self, s: &str) -> (Name, bool) {
+        if let Some((n, is_word)) = self.names.get_key_value(s) {
+            return (n.clone(), *is_word);
         }
         let n: Name = s.into();
-        self.names.insert(n.clone());
-        n
+        let is_word = WORDS.contains(&s);
+        self.names.insert(n.clone(), is_word);
+        (n, is_word)
     }
 
     /// Returns whether a line ended.
     fn skip_space(&mut self) -> Result<bool, SyntaxError> {
         let mut newline = self.pos == 0;
-        while let Some(c) = self.peek() {
+        loop {
+            while KINDS[self.byte(0) as usize] == SPACE {
+                self.pos += 1;
+            }
+            let Some(c) = self.peek() else { break };
             if is_line_end(c) {
                 newline = true;
                 self.pos += c.len_utf8();
@@ -146,7 +255,9 @@ impl<'s> Lexer<'s> {
                 let Some(end) = self.rest()[2..].find("*/") else { return self.fail("unterminated comment") };
                 newline |= self.rest()[..end + 2].contains(is_line_end);
                 self.pos += end + 4;
-            } else if self.rest().starts_with("<!--") || newline && self.rest().starts_with("-->") {
+            } else if c == '<' && self.rest().starts_with("<!--")
+                || c == '-' && newline && self.rest().starts_with("-->")
+            {
                 // Left over from hiding scripts from the browsers of 1995.
                 self.skip_line();
             } else {
@@ -163,6 +274,7 @@ impl<'s> Lexer<'s> {
             end: self.pos as u32,
             newline,
             name: self.empty.0.clone(),
+            is_word: false,
             num: 0.0,
             units: self.empty.1.clone(),
             escaped: false,
@@ -183,8 +295,8 @@ impl<'s> Lexer<'s> {
         let start = self.pos;
         let Some(c) = self.peek() else { return Ok(self.token(T::Eof, start, newline)) };
         if is_name_start(c) || c == '\\' {
-            let (name, escaped) = self.name()?;
-            return Ok(Token { name, escaped, ..self.token(T::Name, start, newline) });
+            let ((name, is_word), escaped) = self.name()?;
+            return Ok(Token { name, escaped, is_word, ..self.token(T::Name, start, newline) });
         }
         if c.is_ascii_digit() || c == '.' && self.byte(1).is_ascii_digit() {
             return self.number(start, newline);
@@ -204,27 +316,31 @@ impl<'s> Lexer<'s> {
                 if !self.peek().is_some_and(|c| is_name_start(c) || c == '\\') {
                     return self.fail("unexpected #");
                 }
-                let (name, _) = self.name()?;
+                let ((name, _), _) = self.name()?;
                 return Ok(Token { name, ..self.token(T::Private, start, newline) });
             }
             _ => {}
         }
-        for (text, t) in PUNCTUATION {
+        let rest = &self.src.as_bytes()[self.pos..];
+        for i in BY_FIRST.get(c as usize).into_iter().flatten().take_while(|i| **i != 0) {
+            let (text, t) = PUNCTUATION[*i as usize - 1];
             // `a?.5:b` is a condition with a number.
-            let number = *t == T::Optional && self.byte(2).is_ascii_digit();
-            if self.rest().starts_with(text) && !number {
+            let number = t == T::Optional && self.byte(2).is_ascii_digit();
+            if rest.len() >= text.len() && text.bytes().zip(rest).all(|(a, b)| a == *b) && !number {
                 self.pos += text.len();
-                return Ok(self.token(*t, start, newline));
+                return Ok(self.token(t, start, newline));
             }
         }
         self.fail(&format!("unexpected character {c:?}"))
     }
 
-    fn name(&mut self) -> Result<(Name, bool), SyntaxError> {
+    fn name(&mut self) -> Result<((Name, bool), bool), SyntaxError> {
         let start = self.pos;
-        let rest = self.rest();
-        let end = rest.find(|c| !is_name_part(c)).unwrap_or(rest.len());
-        self.pos += end;
+        self.pos += self.src.as_bytes()[start..].iter().take_while(|b| KINDS[**b as usize] == NAME).count();
+        if self.byte(0) >= 0x80 {
+            let rest = self.rest();
+            self.pos += rest.find(|c| !is_name_part(c)).unwrap_or(rest.len());
+        }
         if self.peek() != Some('\\') {
             let text = &self.src[start..self.pos];
             return Ok((self.intern(text), false));

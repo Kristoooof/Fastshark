@@ -500,9 +500,7 @@ pub fn trace_linked(c: &Linked, m: &mut Marker) {
     if !c.heat.is_warm() {
         return;
     }
-    if let Some(machine) = &*c.heat.machine.borrow() {
-        machine.trace(m);
-    }
+    c.heat.trace(m);
     // What is known about properties stays known where it matters.
     let current = |s: &Cell<Site>| {
         let site = s.get();

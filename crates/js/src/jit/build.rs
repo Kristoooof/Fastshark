@@ -12,6 +12,7 @@ use super::{Known, seen};
 use crate::ast::FunctionKind;
 use crate::code::{Op, Special};
 use crate::object::{Element, Kind, Linked, Site};
+use crate::props::MISSING;
 use crate::realm::k;
 use crate::value::{Obj, Value as Js};
 use crate::vm::{LEXICAL, Vm};
@@ -218,7 +219,16 @@ pub fn build(
     for _ in 0..24 {
         let mut f = Function::with_name_signature(Default::default(), sig.clone());
         let mut ctx = FunctionBuilderContext::new();
-        let mut b = Builder::new(FunctionBuilder::new(&mut f, &mut ctx), t.layout, call_conv, vm, linked, plan, seen, &mut shapes);
+        let mut b = Builder::new(
+            FunctionBuilder::new(&mut f, &mut ctx),
+            t.layout,
+            call_conv,
+            vm,
+            linked,
+            plan,
+            seen,
+            &mut shapes,
+        );
         let entries = b.run(plan)?;
         if b.weaker {
             continue;
@@ -1112,7 +1122,13 @@ impl<'a, 'b> Builder<'a, 'b> {
                 Op::GetLocalProp(_, i) => Some(self.linked.sites[i as usize].get()),
                 _ => None,
             };
-            eprintln!("  {}: {:?} seen {:#x} {site:?} {}", self.pc, self.ops[self.pc], self.note(), self.vm.heap.generation);
+            eprintln!(
+                "  {}: {:?} seen {:#x} {site:?} {}",
+                self.pc,
+                self.ops[self.pc],
+                self.note(),
+                self.vm.heap.generation
+            );
         }
         self.heavy(Helper::Step, 0);
         self.after_step(taken, n);
@@ -1317,7 +1333,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             return (self.b.ins().iconst(I64, i64::from(l.num)), bits);
         };
         self.check_shape(at, site.shape, slow);
-        let current = (site.holder != u32::MAX).then(|| self.vm.heap.get(Obj(site.holder)));
+        let current = (site.holder != u32::MAX && site.slot != MISSING).then(|| self.vm.heap.get(Obj(site.holder)));
         let getter = match current.and_then(|o| o.slots.get(site.slot as usize)) {
             Some(v @ Js::Accessor(Some(f), _)) if matches!(self.vm.known.get(f), Some(Known::TypedLen)) => {
                 self.objects_used.push(*f);
@@ -1333,8 +1349,12 @@ impl<'a, 'b> Builder<'a, 'b> {
             let ok = self.b.ins().icmp_imm(IntCC::Equal, e, i64::from(site.epoch as i32));
             self.or_else(ok, slow);
             let h = self.b.ins().iconst(I32, i64::from(site.holder as i32));
-            self.object(h)
+            if site.slot == MISSING { at } else { self.object(h) }
         };
+        if site.slot == MISSING {
+            let u = self.b.ins().iconst(I64, i64::from(l.undefined));
+            return (u, u);
+        }
         let slots = self.b.ins().load(I64, mem(), holder, l.slots + l.vec_ptr);
         let n = site.slot as i32 * 16;
         let (a, b) = (self.b.ins().load(I64, mem(), slots, n), self.b.ins().load(I64, mem(), slots, n + 8));
@@ -2189,8 +2209,8 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             Op::Neg => {
                 let top = self.stack.len() - 1;
-                let plain = self.stack[top].is_number()
-                    || self.stack[top].ty() == Ty::Any && self.note() & seen::OTHER == 0;
+                let plain =
+                    self.stack[top].is_number() || self.stack[top].ty() == Ty::Any && self.note() & seen::OTHER == 0;
                 if !plain {
                     self.step(1, 1);
                     return Ok(true);
