@@ -282,28 +282,30 @@ fn each(vm: &mut Vm, c: Call, mut f: impl FnMut(&mut Vm, usize, Value, Value) ->
     let o = vm.this_object(c)?;
     let n = vm.length(o)?;
     let (callback, this) = (vm.callback(c, 0)?, vm.arg(c, 1));
-    for i in 0..n {
-        vm.breathe()?;
-        let quick = match vm.heap.kind(o) {
-            Kind::Array(items) => items.get(i).filter(|v| !v.is_empty()).cloned(),
-            _ => None,
-        };
-        let v = match quick {
-            Some(v) => v,
-            None => {
-                let key = vm.index_key(i);
-                if !vm.has(o, key)? {
-                    continue;
+    vm.many_calls(&callback, this, |vm, calls| {
+        for i in 0..n {
+            vm.breathe()?;
+            let quick = match vm.heap.kind(o) {
+                Kind::Array(items) => items.get(i).filter(|v| !v.is_empty()).cloned(),
+                _ => None,
+            };
+            let v = match quick {
+                Some(v) => v,
+                None => {
+                    let key = vm.index_key(i);
+                    if !vm.has(o, key)? {
+                        continue;
+                    }
+                    vm.get(o, key)?
                 }
-                vm.get(o, key)?
+            };
+            let r = vm.call_next(calls, &[v.clone(), Value::from(i), Value::Obj(o)])?;
+            if !f(vm, i, v, r)? {
+                break;
             }
-        };
-        let r = vm.call(&callback, this.clone(), &[v.clone(), Value::from(i), Value::Obj(o)])?;
-        if !f(vm, i, v, r)? {
-            break;
         }
-    }
-    Ok(o)
+        Ok(o)
+    })
 }
 
 fn for_each(vm: &mut Vm, c: Call) -> Res {
@@ -374,15 +376,17 @@ fn search(vm: &mut Vm, c: Call, backwards: bool, index: bool) -> Res {
     let o = vm.this_object(c)?;
     let n = vm.length(o)?;
     let (f, this) = (vm.callback(c, 0)?, vm.arg(c, 1));
-    for i in 0..n {
-        vm.breathe()?;
-        let i = if backwards { n - 1 - i } else { i };
-        let v = vm.get_index(o, i)?;
-        if vm.call(&f, this.clone(), &[v.clone(), Value::from(i), Value::Obj(o)])?.truthy() {
-            return Ok(if index { Value::from(i) } else { v });
+    vm.many_calls(&f, this, |vm, calls| {
+        for i in 0..n {
+            vm.breathe()?;
+            let i = if backwards { n - 1 - i } else { i };
+            let v = vm.get_index(o, i)?;
+            if vm.call_next(calls, &[v.clone(), Value::from(i), Value::Obj(o)])?.truthy() {
+                return Ok(if index { Value::from(i) } else { v });
+            }
         }
-    }
-    Ok(if index { Value::Num(-1.0) } else { Value::Undefined })
+        Ok(if index { Value::Num(-1.0) } else { Value::Undefined })
+    })
 }
 
 fn reduce(vm: &mut Vm, c: Call, backwards: bool) -> Res {
@@ -390,19 +394,31 @@ fn reduce(vm: &mut Vm, c: Call, backwards: bool) -> Res {
     let n = vm.length(o)?;
     let f = vm.callback(c, 0)?;
     let mut total = (c.argc > 1).then(|| vm.arg(c, 1));
-    for i in 0..n {
-        vm.breathe()?;
-        let i = if backwards { n - 1 - i } else { i };
-        let key = vm.index_key(i);
-        if !vm.has(o, key)? {
-            continue;
+    let total = vm.many_calls(&f, Value::Undefined, |vm, calls| {
+        for i in 0..n {
+            vm.breathe()?;
+            let i = if backwards { n - 1 - i } else { i };
+            let quick = match vm.heap.kind(o) {
+                Kind::Array(items) => items.get(i).filter(|v| !v.is_empty()).cloned(),
+                _ => None,
+            };
+            let v = match quick {
+                Some(v) => v,
+                None => {
+                    let key = vm.index_key(i);
+                    if !vm.has(o, key)? {
+                        continue;
+                    }
+                    vm.get_index(o, i)?
+                }
+            };
+            total = Some(match total {
+                Some(t) => vm.call_next(calls, &[t, v, Value::from(i), Value::Obj(o)])?,
+                None => v,
+            });
         }
-        let v = vm.get_index(o, i)?;
-        total = Some(match total {
-            Some(t) => vm.call(&f, Value::Undefined, &[t, v, Value::from(i), Value::Obj(o)])?,
-            None => v,
-        });
-    }
+        Ok(total)
+    })?;
     total.ok_or_else(|| vm.type_error("Reduce of empty array with no initial value"))
 }
 
@@ -820,30 +836,33 @@ pub fn sort_items(vm: &mut Vm, items: Vec<Value>, f: &Value) -> Res<Vec<Value>> 
             items.resize(items.len() + undefined, Value::Undefined);
             return Ok(items);
         }
-        let mut width = 1;
-        let mut other = Vec::with_capacity(items.len());
-        while width < items.len() {
-            other.clear();
-            for chunk in items.chunks(width * 2) {
-                let (a, b) = chunk.split_at(width.min(chunk.len()));
-                let (mut i, mut j) = (0, 0);
-                while i < a.len() && j < b.len() {
-                    let r = vm.call(f, Value::Undefined, &[a[i].clone(), b[j].clone()])?;
-                    let r = if let Value::Num(n) = r { n } else { vm.to_number(&r)? };
-                    if r > 0.0 {
-                        other.push(b[j].clone());
-                        j += 1;
-                    } else {
-                        other.push(a[i].clone());
-                        i += 1;
+        items = vm.many_calls(f, Value::Undefined, |vm, calls| {
+            let mut width = 1;
+            let mut other = Vec::with_capacity(items.len());
+            while width < items.len() {
+                other.clear();
+                for chunk in items.chunks(width * 2) {
+                    let (a, b) = chunk.split_at(width.min(chunk.len()));
+                    let (mut i, mut j) = (0, 0);
+                    while i < a.len() && j < b.len() {
+                        let r = vm.call_next(calls, &[a[i].clone(), b[j].clone()])?;
+                        let r = if let Value::Num(n) = r { n } else { vm.to_number(&r)? };
+                        if r > 0.0 {
+                            other.push(b[j].clone());
+                            j += 1;
+                        } else {
+                            other.push(a[i].clone());
+                            i += 1;
+                        }
                     }
+                    other.extend_from_slice(&a[i..]);
+                    other.extend_from_slice(&b[j..]);
                 }
-                other.extend_from_slice(&a[i..]);
-                other.extend_from_slice(&b[j..]);
+                std::mem::swap(&mut items, &mut other);
+                width *= 2;
             }
-            std::mem::swap(&mut items, &mut other);
-            width *= 2;
-        }
+            Ok(items)
+        })?;
     }
     items.resize(items.len() + undefined, Value::Undefined);
     Ok(items)

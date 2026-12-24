@@ -260,6 +260,10 @@ impl Vm {
                     let v = self.iter_next(*i)?;
                     return Ok(v.map(|v| self.keep(v)));
                 }
+                (Some(Known::MatchNext), Kind::Ordinary) => {
+                    self.breathe()?;
+                    return crate::builtins::regexp::advance(self, *i);
+                }
                 (Some(Known::GeneratorNext), Kind::Generator(g)) if g.frame.is_some() => {
                     self.breathe()?;
                     let v = self.resume(*i, 0, Value::Undefined)?;

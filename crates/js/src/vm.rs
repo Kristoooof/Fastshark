@@ -42,6 +42,14 @@ pub struct Frame {
     pub generator: Option<Obj>,
 }
 
+/// A function that is called many times from `Vm::many_calls`.
+pub struct Calls {
+    f: Value,
+    this: Value,
+    /// Its code, where it is on the stack, and the number of frames below.
+    frame: Option<(CodeRef, usize, usize)>,
+}
+
 /// A function that is not running at the moment.
 pub struct SavedFrame {
     frame: Frame,
@@ -175,6 +183,8 @@ pub struct Vm {
     /// Shapes of `arguments` in sloppy and in strict functions, and the
     /// generation they belong to.
     pub(crate) argument_shapes: [(u32, u32); 2],
+    /// The same for what searching with a regular expression gives.
+    pub(crate) match_shape: (u32, u32),
     pub(crate) places: Box<[crate::props::Place]>,
     /// Machine code that is out of date, but may still be running further up.
     pub(crate) retired: Vec<Rc<crate::jit::Machine>>,
@@ -266,6 +276,7 @@ impl Vm {
             roots: [(Obj(u32::MAX), 0); Proto::Count as usize],
             makers: [Maker::default(); MAKERS],
             argument_shapes: [(0, NO_SHAPE); 2],
+            match_shape: (0, NO_SHAPE),
             places: vec![crate::props::Place::EMPTY; crate::props::PLACES].into(),
             retired: Vec::new(),
             known: HashMap::default(),
@@ -1126,6 +1137,87 @@ impl Vm {
         }
     }
 
+    /// Runs `work`, which calls `f` many times by `call_next`.
+    pub fn many_calls<X>(
+        &mut self,
+        f: &Value,
+        this: Value,
+        work: impl FnOnce(&mut Vm, &mut Calls) -> Res<X>,
+    ) -> Res<X> {
+        let mut c = Calls { f: f.clone(), this, frame: None };
+        let r = work(self, &mut c);
+        self.end_calls(&mut c);
+        r
+    }
+
+    fn end_calls(&mut self, c: &mut Calls) {
+        if let Some((_, at, stop)) = c.frame.take() {
+            self.stack.truncate(at);
+            self.frames.truncate(stop);
+            self.back_to_caller();
+        }
+    }
+
+    /// One of many calls. The frame of the function stays for the next one.
+    pub fn call_next(&mut self, c: &mut Calls, args: &[Value]) -> Res {
+        self.tick()?;
+        if c.frame.is_none() {
+            let Value::Obj(o) = c.f else { return self.call(&c.f, c.this.clone(), args) };
+            let ready = match self.heap.kind(o) {
+                Kind::Function(f) => f.code.linked.get().filter(|l| {
+                    l.simple && l.heat.entry.get() != 0 && l.code.rest.is_none() && l.code.params as usize <= 8
+                }),
+                _ => None,
+            };
+            let Some(linked) = ready.map(|l| CodeRef::of(l)) else {
+                return self.call(&c.f, c.this.clone(), args);
+            };
+            let (at, stop) = (self.stack.len(), self.frames.len());
+            self.stack.extend([c.f.clone(), c.this.clone()]);
+            self.enter_simple(o, linked, at, 0, None)?;
+            self.stack.truncate(at + 2);
+            c.frame = Some((linked, at, stop));
+        }
+        let Some((linked, at, stop)) = c.frame else { return Ok(Value::Undefined) };
+        let heat = &linked.heat;
+        let is_there = self.frames.len() == stop + 1 && self.stack.len() == at + 2;
+        if !is_there
+            || heat.entry.get() == 0
+            || self.nested > self.limits.native
+            || !self.has_depth()
+            || !self.has_stack(heat.room.get())
+        {
+            self.end_calls(c);
+            return self.call(&c.f, c.this.clone(), args);
+        }
+        let (params, locals) = (linked.code.params as usize, linked.code.locals as usize);
+        self.stack.extend(args.iter().take(params).cloned());
+        self.stack.resize(at + 2 + locals, Value::Undefined);
+        (self.pc, self.base) = (0, at + 2);
+        self.nested += 1;
+        let depth = std::mem::take(&mut self.native_depth);
+        let r = match self.run_known(&linked) {
+            Left::Done(v) => {
+                self.stack.truncate(at + 2);
+                Ok(v)
+            }
+            left => {
+                // The interpreter ends it, and takes the frame away.
+                c.frame = None;
+                match left {
+                    Left::Error(e) => self.unwind(e, stop).and_then(|()| self.run(stop)),
+                    _ => self.run(stop),
+                }
+            }
+        };
+        self.native_depth = depth;
+        self.nested -= 1;
+        match r {
+            Ok(v) => Ok(self.keep(v)),
+            Err(e) => Err(self.keep(e)),
+        }
+    }
+
     pub fn call_method(&mut self, o: &Value, name: Key, args: &[Value]) -> Res {
         let f = self.get_v(o, name)?;
         self.call(&f, o.clone(), args)
@@ -1352,7 +1444,13 @@ impl Vm {
     fn begin_generator(&mut self, f: Obj, is_async: bool, is_generator: bool) -> Res {
         let stop = self.frames.len() - 1;
         let p = if is_async { Proto::AsyncGenerator } else { Proto::Generator };
-        let g = Generator { state: GeneratorState::Running, frame: None, promise: None, queue: VecDeque::new() };
+        let g = Generator {
+            state: GeneratorState::Running,
+            frame: None,
+            spare: Vec::new(),
+            promise: None,
+            queue: VecDeque::new(),
+        };
         let g = self.scoped(&[], |vm| {
             let proto = if is_generator {
                 match vm.get(f, k::PROTOTYPE) {
@@ -1421,10 +1519,13 @@ impl Vm {
         if let Some(f) = self.frames.last_mut() {
             f.pc = self.pc;
         }
-        let SavedFrame { mut frame, stack, awaiting } = *saved;
+        let SavedFrame { mut frame, mut stack, awaiting } = *saved;
         frame.base = self.stack.len() + 2;
         (self.pc, self.base) = (frame.pc, frame.base);
-        self.stack.extend(stack);
+        self.stack.append(&mut stack);
+        if let Kind::Generator(g) = self.heap.kind_mut(g) {
+            g.spare = stack;
+        }
         self.frames.push(frame);
         let mut error = None;
         if awaiting && mode == 1 {
@@ -1454,15 +1555,18 @@ impl Vm {
     fn suspend(&mut self, state: GeneratorState, awaiting: bool) {
         let Some(mut frame) = self.frames.pop() else { return };
         frame.pc = self.pc;
-        let stack = self.stack.split_off(frame.base - 2);
+        let from = frame.base - 2;
         let g = frame.generator;
         self.back_to_caller();
         if let Some(g) = g
             && let Kind::Generator(g) = self.heap.kind_mut(g)
         {
+            let mut stack = std::mem::take(&mut g.spare);
+            stack.extend(self.stack.drain(from..));
             g.state = state;
             g.frame = Some(Box::new(SavedFrame { frame, stack, awaiting }));
         }
+        self.stack.truncate(from);
     }
 
     fn back_to_caller(&mut self) {
@@ -1649,7 +1753,7 @@ impl Vm {
     #[inline]
     pub fn breathe(&mut self) -> Res<()> {
         self.ticks = self.ticks.wrapping_add(1);
-        if self.ticks & 0xFFF == 0 || self.terminated || long_texts() > self.limits.memory {
+        if self.ticks & 0xFFF == 0 || self.terminated || self.ticks & 7 == 0 && long_texts() > self.limits.memory {
             return self.look_around();
         }
         Ok(())
@@ -1894,6 +1998,9 @@ impl Vm {
                         seen!(&v);
                         self.push(v);
                         continue;
+                    }
+                    if let Value::Str(_) = self.local(u32::from(a)) {
+                        linked.heat.note(self.pc - 1, seen::TYPED);
                     }
                     let v = match self.cached(&linked, i, self.local(u32::from(a))) {
                         Some(v) => v,

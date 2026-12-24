@@ -124,6 +124,8 @@ pub enum GeneratorState {
 pub struct Generator {
     pub state: GeneratorState,
     pub frame: Option<Box<SavedFrame>>,
+    /// Room for its values the next time it stops.
+    pub spare: Vec<Value>,
     /// Of an `async` function.
     pub promise: Option<Obj>,
     /// Requests to an `async` generator: mode, value and promise.

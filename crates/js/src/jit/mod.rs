@@ -49,6 +49,7 @@ pub enum Known {
     /// `next` of the iterators of lists, maps and texts.
     IterNext,
     GeneratorNext,
+    MatchNext,
 }
 
 /// Types that were seen at an instruction.

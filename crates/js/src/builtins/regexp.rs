@@ -1,5 +1,5 @@
 use super::string::expand;
-use crate::heap::Flags;
+use crate::heap::{Flags, NO_SHAPE};
 use crate::object::*;
 use crate::realm::{Proto, k};
 use crate::value::{Obj, Str, Value};
@@ -52,6 +52,7 @@ pub fn install(vm: &mut Vm) {
     vm.method_at(p, k::SPLIT, "[Symbol.split]", 2, split);
     let p = vm.proto(Proto::RegExpStringIterator);
     vm.method(p, "next", 0, next_match);
+    vm.knows(p, "next", crate::jit::Known::MatchNext);
     vm.tag(p, "RegExp String Iterator");
 }
 
@@ -139,8 +140,21 @@ fn run(vm: &mut Vm, o: Obj, s: &Str) -> Res<Found> {
     let Some(r) = regexp(vm, &Value::Obj(o)) else { return Err(vm.wrong_this("RegExp.prototype.exec")) };
     let program = r.program.clone();
     let moving = program.options.global || program.options.sticky;
-    let last = vm.get(o, k::LAST_INDEX)?;
-    let last = if moving { vm.to_length(&last)? } else { 0 };
+    let last = match vm.heap.first_slot(o, k::LAST_INDEX) {
+        Some(Value::Num(n)) if *n >= 0.0 && n.fract() == 0.0 && *n < 1e15 => {
+            if moving {
+                *n as usize
+            } else {
+                0
+            }
+        }
+        _ => {
+            let last = vm.get(o, k::LAST_INDEX)?;
+            // Asked for in any case, as somebody may notice.
+            let last = vm.to_length(&last)?;
+            if moving { last } else { 0 }
+        }
+    };
     if last > s.len() {
         vm.put(o, k::LAST_INDEX, Value::Num(0.0))?;
         return Ok(None);
@@ -159,7 +173,9 @@ fn run(vm: &mut Vm, o: Obj, s: &Str) -> Res<Found> {
     };
     if moving {
         let next = found.as_ref().and_then(|f| f[1]).unwrap_or(0);
-        vm.put(o, k::LAST_INDEX, Value::from(next))?;
+        if !vm.heap.set_first_slot(o, k::LAST_INDEX, Value::from(next)) {
+            vm.put(o, k::LAST_INDEX, Value::from(next))?;
+        }
     }
     Ok(found)
 }
@@ -172,6 +188,13 @@ fn group(s: &Str, f: &[Option<usize>], i: usize) -> Option<Str> {
 fn result(vm: &mut Vm, o: Obj, s: &Str, f: &[Option<usize>]) -> Value {
     let count = f.len() / 2;
     let items = (0..count).map(|i| group(s, f, i).map_or(Value::Undefined, Value::Str)).collect();
+    let is_plain = regexp(vm, &Value::Obj(o)).is_some_and(|r| r.program.names.is_empty() && !r.program.options.indices);
+    let (generation, shape) = vm.match_shape;
+    if is_plain && generation == vm.heap.generation {
+        let a = vm.heap.alloc_shaped(shape, Kind::Array(items));
+        vm.heap.get_mut(a).slots = vec![Value::from(f[0].unwrap_or(0)), Value::Str(s.clone()), Value::Undefined];
+        return vm.keep(Value::Obj(a));
+    }
     let a = vm.new_array(items);
     vm.heap.put(a, k::INDEX, Value::from(f[0].unwrap_or(0)), Flags::ALL);
     vm.heap.put(a, k::INPUT, Value::Str(s.clone()), Flags::ALL);
@@ -190,6 +213,9 @@ fn result(vm: &mut Vm, o: Obj, s: &Str, f: &[Option<usize>]) -> Value {
         groups = Value::Obj(g);
     }
     vm.heap.put(a, k::GROUPS, groups, Flags::ALL);
+    if vm.heap.get(a).slots.len() == 3 && vm.heap.get(a).shape != NO_SHAPE {
+        vm.match_shape = (vm.heap.generation, vm.heap.get(a).shape);
+    }
     if indices {
         let pairs = (0..count).map(|i| match (f[i * 2], f[i * 2 + 1]) {
             (Some(a), Some(b)) => Value::Obj(vm.new_array(vec![Value::from(a), Value::from(b)])),
@@ -313,21 +339,27 @@ fn match_all(vm: &mut Vm, c: Call) -> Res {
 
 fn next_match(vm: &mut Vm, c: Call) -> Res {
     let Value::Obj(i) = vm.this(c) else { return Err(vm.wrong_this("next")) };
+    let v = advance(vm, i)?;
+    let done = v.is_none();
+    Ok(vm.step_object(v.unwrap_or_default(), done))
+}
+
+/// The next match of `matchAll`.
+pub(crate) fn advance(vm: &mut Vm, i: Obj) -> Res<Option<Value>> {
     let parts = (vm.heap.find(i, k::SOURCE).map(|s| s.value), vm.heap.find(i, k::INPUT).map(|s| s.value));
     let (Some(Value::Obj(o)), Some(Value::Str(s))) = parts else {
-        return Ok(vm.step_object(Value::Undefined, true));
+        return Ok(None);
     };
     let Some(f) = run(vm, o, &s)? else {
         vm.heap.put(i, k::SOURCE, Value::Undefined, Flags::NONE);
-        return Ok(vm.step_object(Value::Undefined, true));
+        return Ok(None);
     };
     if options(vm, o).global {
         step_over(vm, o, &s, &f)?;
     } else {
         vm.heap.put(i, k::SOURCE, Value::Undefined, Flags::NONE);
     }
-    let r = result(vm, o, &s, &f);
-    Ok(vm.step_object(r, false))
+    Ok(Some(result(vm, o, &s, &f)))
 }
 
 fn replace(vm: &mut Vm, c: Call) -> Res {

@@ -16,7 +16,7 @@ mod json;
 mod number;
 mod object;
 mod promise;
-mod regexp;
+pub(crate) mod regexp;
 mod string;
 pub(crate) mod typed;
 

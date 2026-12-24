@@ -318,6 +318,27 @@ impl Heap {
         object
     }
 
+    /// The property that an object of this kind always has first, if it is an
+    /// ordinary one that can be written.
+    pub fn first_slot(&self, o: Obj, key: Key) -> Option<&Value> {
+        let object = self.get(o);
+        if object.shape == NO_SHAPE {
+            return None;
+        }
+        let t = self.shape(object.shape).table.borrow();
+        let is_it = t.keys.first().is_some_and(|k| k.0 == key && k.1.has(Flags::WRITABLE));
+        object.slots.first().filter(|v| is_it && !matches!(v, Value::Accessor(..)))
+    }
+
+    /// Whether it could be written there.
+    pub fn set_first_slot(&mut self, o: Obj, key: Key, v: Value) -> bool {
+        if self.first_slot(o, key).is_none() {
+            return false;
+        }
+        self.get_mut(o).slots[0] = v;
+        true
+    }
+
     /// Something that is no object refers to this one, and `collect_new` does
     /// not look there.
     pub fn keep(&mut self, o: Obj) {

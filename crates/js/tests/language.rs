@@ -856,6 +856,53 @@ fn taking_lists_apart() {
     ]);
 }
 
+/// Built-in functions that call back, and iterators that take short cuts.
+#[test]
+fn calling_back() {
+    check(&[
+        (
+            "var r = []; for (var i = 0; i < 60; i++) { r = []; try { [1, 2, 3].forEach((x, k) => { if (x == 2) throw k; r.push(x) }) } catch (e) { r.push('e' + e) } r.push([1, 2, 3].map(function (x) { return this.m * x }, { m: 3 }).join('')); r.push([3, 1, 2].sort((a, b) => { if (a == 9) throw 1; return a - b }).join('')) } r.join()",
+            "1,e1,369,123",
+        ),
+        (
+            "var log; for (var i = 0; i < 60; i++) { log = []; var a = [1, 2, 3, 4]; a.forEach((x, k, l) => { log.push(x); if (k == 1) l.length = 3; if (k == 0) l.push(9) }); var s = [1, , 3]; s.forEach(x => log.push(x)); log.push(s.map(x => x * 2).length, 1 in s.map(x => x)) } log.join()",
+            "1,2,3,1,3,3,false",
+        ),
+        (
+            "var r; for (var i = 0; i < 60; i++) { r = [[1, 2], [3]].map(x => x.map(y => [y].map(z => z + 1)[0]).reduce((a, b) => a + b)).join() + [5, 6].find(x => x > 5) + [5, 6].findIndex(x => x > 9) + [1, 2].some(x => { try { throw x } catch (e) { return e == 2 } }) + [1, 2].every((...l) => l.length == 3) } r",
+            "5,46-1truetrue",
+        ),
+        (
+            "var o = { get 1() { return [7].map(x => x * 2)[0] }, length: 3, 0: 1, 2: 3 }, r; for (var i = 0; i < 60; i++) r = Array.prototype.map.call(o, x => x + 1).join() + Array.prototype.reduce.call(o, (a, b) => a + b); r",
+            "2,15,418",
+        ),
+        (
+            "function* g() { yield* [1, 2].map(x => x * 3) } async function h() { return 1 } class K { constructor() { this.l = [1, 2].map(x => [x, new.target === K]) } } var r; for (var i = 0; i < 60; i++) r = [...g()].join() + new K().l.join() + [1].map(h).length + [4].map(g)[0].next().value; r",
+            "3,61,true,2,true13",
+        ),
+        (
+            "function deep(n) { return n ? [n].map(x => deep(x - 1))[0] + 1 : 0 } var r; for (var i = 0; i < 20; i++) r = deep(100); function bad() { return [1].map(bad) } try { bad() } catch (e) { r += e.name } r",
+            "100RangeError",
+        ),
+        (
+            "var r = []; for (var i = 0; i < 60; i++) { var m = [...'a1b22'.matchAll(/([a-z])(\\d+)/g)]; var it = 'xx'.matchAll(/x/g); r = [m.map(x => x[0] + x.index + x.length + Object.keys(x)).join(), it.next().value.index, it.next().done, it.next().done, [...'ab'.matchAll(/(?:)/g)].length, JSON.stringify([...'a1'.matchAll(/(?<q>\\d)/g)][0].groups)] } r.join('|')",
+            "a1030,1,2,index,input,groups,b22230,1,2,index,input,groups|0|false|true|3|{\"q\":\"1\"}",
+        ),
+        (
+            "var r = []; for (var i = 0; i < 60; i++) { var x = /a/g; r = [x.test('aa'), x.lastIndex, x.test('aa'), x.lastIndex, x.test('aa'), x.lastIndex]; x.lastIndex = '1'; r.push(x.exec('aa').index); x.lastIndex = -5; r.push(x.exec('ba').index); var f = Object.freeze(/a/g); try { f.exec('a') } catch (e) { r.push(e.name) } var n = 0, y = /a/; y.lastIndex = { valueOf() { n++; return 0 } }; y.exec('a'); r.push(n) } r.join()",
+            "true,1,true,2,false,0,1,1,TypeError,1",
+        ),
+        (
+            "function* f() { try { var a = yield 1; var b = yield a + 1; return a + b } finally { yield 'f' } } var r; for (var i = 0; i < 60; i++) { var g = f(), h = f(); r = [g.next().value, g.next(5).value, h.next().value, g.next(6).value, g.next().value, h.return(9).value, h.next().value, h.next().done].join() } r",
+            "1,6,1,f,11,f,9,true",
+        ),
+        (
+            "var t = 'x', r = 0; for (var i = 0; i < 300; i++) { var u = i % 100 < 90 ? 'abc' : [1, 2]; r += u.length; if (i % 50 == 0) t += 'y'; r += t.length } r",
+            "2220",
+        ),
+    ]);
+}
+
 /// New things that only old ones know, in every way there is to tell them.
 #[test]
 fn old_objects_know_new_ones() {
