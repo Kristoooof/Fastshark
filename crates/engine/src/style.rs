@@ -4,6 +4,7 @@ use crate::css::background::Layers;
 use crate::css::color::Color;
 use crate::css::effects::{Clip, Filter, Matrix, Shadow, Transform};
 use crate::css::grid::Line;
+use crate::css::motion::{Keyframes, Motion};
 use crate::css::property::*;
 use crate::css::selector::{Above, Pseudo, Reach, Selector, has_class};
 use crate::css::sheet::{Stylesheet, Viewport, parse_declarations};
@@ -12,6 +13,7 @@ use crate::css::values::{Lp, UnitContext};
 use crate::dom::{Document, NodeId};
 use crate::fast::{HashMap, HashSet};
 use crate::flat::Flat;
+use crate::motion::{self, Animator};
 use crate::state::State;
 use std::cmp::Reverse;
 use std::sync::{Arc, OnceLock};
@@ -102,6 +104,7 @@ pub struct ComputedStyle {
     pub shadows: Option<Arc<[Shadow]>>,
     pub filter: Option<Arc<[Filter]>>,
     pub transform: Option<Arc<Transform>>,
+    pub motion: Option<Arc<Motion>>,
     pub clip_path: Option<Arc<Clip>>,
     /// The background shows only through the text.
     pub clip_text: bool,
@@ -197,6 +200,7 @@ impl ComputedStyle {
                 shadows: None,
                 filter: None,
                 transform: None,
+                motion: None,
                 clip_path: None,
                 clip_text: false,
                 hide_content: false,
@@ -558,17 +562,19 @@ pub struct Dirty {
     pub nodes: HashSet<NodeId>,
     /// With everything inside.
     pub trees: HashSet<NodeId>,
+    /// Only time has passed for these.
+    pub moving: HashSet<motion::Key>,
 }
 
 impl Dirty {
     pub fn is_clean(&self) -> bool {
-        !self.all && self.nodes.is_empty() && self.trees.is_empty()
+        !self.all && self.nodes.is_empty() && self.trees.is_empty() && self.moving.is_empty()
     }
 }
 
 pub fn compute(doc: &Document, sheets: &[Arc<Stylesheet>], viewport: Viewport, state: &State) -> StyleTree {
     let scopes = Scopes { document: sheets.to_vec(), ..Default::default() };
-    compute_again(doc, &scopes, viewport, state, None).0
+    compute_again(doc, &scopes, viewport, state, None, None).0
 }
 
 /// Like `compute`, but takes over what a change cannot have affected. Also
@@ -579,8 +585,12 @@ pub fn compute_again(
     viewport: Viewport,
     state: &State,
     before: Option<(&StyleTree, &Dirty)>,
+    mut animator: Option<&mut Animator>,
 ) -> (StyleTree, Vec<NodeId>) {
+    let previous = before.map(|(t, _)| t);
     let before = before.filter(|(_, d)| !d.all);
+    // Elements that only differ in ways their children do not see.
+    let mut quiet: HashSet<NodeId> = HashSet::default();
     let mut changed = Vec::new();
     // Elements inside of a dirty tree.
     let mut forced: HashSet<NodeId> = HashSet::default();
@@ -654,11 +664,28 @@ pub fn compute_again(
             if is_forced {
                 forced.insert(id);
             }
-            let same_parent = is_root || t.get(up).is_some_and(|p| Arc::ptr_eq(p, &parent));
+            let same_parent = is_root || t.get(up).is_some_and(|p| Arc::ptr_eq(p, &parent)) || quiet.contains(&up);
             !is_forced && !d.nodes.contains(&id) && same_parent
         });
-        let known = old.filter(|_| known);
-        let style = known.cloned().unwrap_or_else(|| c.element(id, &parent, is_root));
+        let moves = |p: Option<Pseudo>| before.is_some_and(|(_, d)| d.moving.contains(&(id, p)));
+        let style = match (old.filter(|_| known), &mut animator) {
+            (Some(s), None) => s.clone(),
+            (Some(s), Some(a)) if moves(None) => match a.again((id, None)) {
+                Some(s) => {
+                    if s.quiet {
+                        quiet.insert(id);
+                    }
+                    s.style
+                }
+                None => s.clone(),
+            },
+            (Some(s), _) => s.clone(),
+            (None, _) => {
+                let base = c.element(id, &parent, is_root);
+                let old = previous.and_then(|t| t.get(id)).filter(|s| s.display != Display::None);
+                c.moved(&mut animator, (id, None), base, &parent, old)
+            }
+        };
         let is_same = old.is_some_and(|o| Arc::ptr_eq(o, &style));
         if before.is_some() && !is_same {
             changed.push(id);
@@ -669,9 +696,15 @@ pub fn compute_again(
         if style.display != Display::None {
             counters.visit(doc, &flat, id, above.unwrap_or(Document::ROOT), &style);
             for p in [Pseudo::Before, Pseudo::After] {
-                let s = match before.filter(|_| is_same) {
-                    Some((t, _)) => t.pseudo(id, p).cloned(),
-                    None => c.pseudo(id, p, &style),
+                let old = previous.and_then(|t| t.pseudo(id, p));
+                let s = match before.filter(|_| is_same || quiet.contains(&id)) {
+                    Some(_) if moves(Some(p)) => {
+                        changed.push(id);
+                        let new = animator.as_mut().and_then(|a| a.again((id, Some(p))));
+                        new.map(|s| s.style).or_else(|| old.cloned())
+                    }
+                    Some(_) => old.cloned(),
+                    None => c.pseudo(id, p, &style).map(|s| c.moved(&mut animator, (id, Some(p)), s, &style, old)),
                 };
                 if let Some(s) = s {
                     counters.visit(doc, &flat, id, id, &s);
@@ -685,6 +718,12 @@ pub fn compute_again(
             }
         }
         tree.styles[id.0 as usize] = Some(style);
+    }
+    if let Some(a) = animator {
+        a.sweep(|(id, p)| match p {
+            Some(p) => tree.pseudo(id, p).is_some(),
+            None => tree.get(id).is_some_and(|s| s.display != Display::None),
+        });
     }
     tree.unique = c.unique + before.map_or(0, |(t, _)| t.unique);
     tree.flat = flat;
@@ -740,6 +779,39 @@ impl Counters {
 }
 
 impl<'a> Cascade<'a> {
+    /// Adds what animations do to a style.
+    fn moved(
+        &self,
+        animator: &mut Option<&mut Animator>,
+        key: motion::Key,
+        base: Arc<ComputedStyle>,
+        parent: &Arc<ComputedStyle>,
+        old: Option<&Arc<ComputedStyle>>,
+    ) -> Arc<ComputedStyle> {
+        if base.motion.is_none() && animator.as_ref().is_none_or(|a| !a.has(key)) {
+            return base;
+        }
+        // The nearest tree that knows the name.
+        let find = |name: &str| {
+            let mut tree = Some(self.doc.top(key.0));
+            while let Some(t) = tree {
+                let sheets = self.own.get(&t).into_iter().flatten().rev().map(|s| self.sheets[*s as usize]);
+                let hit = sheets.flat_map(|s| s.keyframes.iter().rev()).find(|(n, _)| **n == *name);
+                if let Some((_, k)) = hit {
+                    return Some(k.clone());
+                }
+                tree = self.doc.host(t).map(|h| self.doc.top(h));
+            }
+            None::<Arc<Keyframes>>
+        };
+        let (vw, vh) = (self.viewport.width, self.viewport.height);
+        let u = UnitContext { em: base.font_size, rem: self.rem, vw, vh };
+        match animator {
+            Some(a) => a.style(key, base, parent, old, &find, u),
+            None => motion::at_rest(base, parent, &find, u),
+        }
+    }
+
     /// Names above an element, in its own tree.
     fn above(&mut self, id: NodeId) -> Above {
         let doc = self.doc;

@@ -62,7 +62,8 @@ fn css_color(c: color::Color) -> String {
 pub struct Vectors(Mutex<HashMap<[u8; 32], Weak<ImageData>>>);
 
 impl Vectors {
-    pub fn get(&self, source: String) -> Option<Arc<ImageData>> {
+    /// `moves` tells that the next picture will be another one.
+    pub fn get(&self, source: String, moves: bool) -> Option<Arc<ImageData>> {
         let key = Sha256::digest(&source).into();
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(i) = all.get(&key).and_then(Weak::upgrade) {
@@ -71,7 +72,7 @@ impl Vectors {
         if all.len() >= 256 && all.len().is_power_of_two() {
             all.retain(|_, i| i.strong_count() > 0);
         }
-        let i = Arc::new(ImageData::new(source.into_bytes())?);
+        let i = Arc::new(ImageData::new(source.into_bytes())?.hurried(moves));
         all.insert(key, Arc::downgrade(&i));
         Some(i)
     }

@@ -5,18 +5,19 @@
 mod canvas;
 mod host;
 mod load;
+mod motion;
 mod nodes;
 pub mod storage;
 mod style;
 #[cfg(test)]
 mod tests;
 
-use crate::css::selector::Selector;
-use crate::css::selector::Traits;
+use crate::css::selector::{Pseudo, Selector, Traits};
 use crate::css::sheet::{MediaQuery, Stylesheet, Viewport};
 use crate::dom::{Document, DomBuilder, NodeId};
 use crate::image::ImageData;
 use crate::layout::{Area, Kept, Scrolls, image_source};
+use crate::motion::Animator;
 use crate::net::Fetched;
 use crate::page::{Engine, Navigation, Page, Sheets, View, Wanted, resolve};
 use crate::session::{Effect, Key, Modifiers, Session};
@@ -181,8 +182,11 @@ pub struct Setup {
 /// Whether the page has anything to run.
 pub fn is_needed(page: &Page) -> bool {
     let doc = &page.doc;
-    doc.descendants(Document::ROOT)
-        .any(|n| doc.tag(n) == Some("script") || doc.attrs(n).any(|(k, _)| k.starts_with("on") && k.len() > 3))
+    // Animations need the event loop as well.
+    page.moves()
+        || doc
+            .descendants(Document::ROOT)
+            .any(|n| doc.tag(n) == Some("script") || doc.attrs(n).any(|(k, _)| k.starts_with("on") && k.len() > 3))
 }
 
 pub fn start(engine: Arc<Engine>, page: Arc<Page>, setup: Setup, sink: Sink) -> Option<Script> {
@@ -299,6 +303,9 @@ pub(crate) struct World {
     shown: bool,
     /// When to forget what is only kept to be quick.
     quiet: Option<Instant>,
+    animator: Animator,
+    /// Pictures with animations so far, and whether nobody sees them.
+    ticks: (u32, bool),
     verify: bool,
 
     viewport: Viewport,
@@ -379,6 +386,7 @@ fn run(
     vm.interrupt = Some(stop);
     let dollar = vm.plain_object();
     vm.heap.make_unique(dollar);
+    let page_moves = page.moves();
     let w = World {
         dom: DomBuilder::from(page.doc.clone()),
         parts: page.parts().into_iter().map(|(node, key, sheets)| Part { node, key, sheets }).collect(),
@@ -420,8 +428,11 @@ fn run(
         boxes: None,
         laid: 0,
         watched: 0,
-        shown: true,
+        // The window only knows how things look at first.
+        shown: !page_moves,
         quiet: None,
+        animator: Animator::default(),
+        ticks: (0, false),
         verify: setup.verify,
         viewport: setup.viewport,
         scale: setup.scale,
@@ -693,9 +704,9 @@ impl World {
             return s.clone();
         }
         let state = self.session.state.clone();
-        let last = self.last.take().filter(|l| l.viewport == self.viewport && !self.dirty.all);
+        let last = self.last.take().filter(|l| l.viewport == self.viewport);
         let s = match last {
-            Some(l) => {
+            Some(l) if !self.dirty.all => {
                 for n in l.state.differences(&state) {
                     self.attribute_changed(n, None);
                 }
@@ -709,14 +720,17 @@ impl World {
                         b.iter().filter(|n| !a.contains(n)).for_each(|n| self.attribute_changed(*n, None));
                     }
                 }
-                let (s, changed) = self.page.styles_again(self.viewport, &state, &l.styles, &self.dirty);
+                let (s, changed) =
+                    self.page.styles_again(self.viewport, &state, Some((&l.styles, &self.dirty)), &mut self.animator);
                 self.touched.extend(changed);
                 self.last = Some(Last { styles: l.styles, ..l });
                 s
             }
-            None => {
+            last => {
                 self.kept = Kept::default();
-                self.page.styles(self.viewport, &state)
+                self.dirty.all = true;
+                let before = last.as_ref().map(|l| (&*l.styles, &self.dirty));
+                self.page.styles_again(self.viewport, &state, before, &mut self.animator).0
             }
         };
         self.dirty = Dirty::default();
@@ -803,7 +817,9 @@ impl World {
 
     /// Forgets what is only kept to be quick. Costs nothing but time.
     fn rest(&mut self) {
-        self.last = None;
+        // The current styles are there anyway; transitions start from them.
+        let is_current = |l: &Last| self.styles.as_ref().is_some_and(|s| Arc::ptr_eq(s, &l.styles));
+        self.last = self.last.take().filter(is_current);
         self.kept = Kept::default();
     }
 
@@ -923,6 +939,7 @@ impl World {
     }
 
     fn scrolled(&mut self) {
+        self.ticks.1 = false;
         self.boxes = None;
         self.wants_frame = true;
         self.loader.scrolled = true;
@@ -972,11 +989,39 @@ impl World {
         if let Some(t) = self.quiet {
             sooner(t);
         }
+        if let Some(t) = self.motion_due() {
+            sooner(t);
+        }
         at
+    }
+
+    /// When animations have something new to show.
+    fn motion_due(&self) -> Option<Instant> {
+        let due = self.started + Duration::from_secs_f64(self.animator.next()?.clamp(0.0, 1e11) / 1000.0);
+        // Hidden pages only need to know when it is over.
+        let rest = match (self.visible, self.ticks.1) {
+            (true, false) => Duration::ZERO,
+            (true, true) => Duration::from_millis(250),
+            _ => Duration::from_secs(1),
+        };
+        Some(due.max(self.next_frame + rest))
+    }
+
+    /// Whether all that moves does so for ever, and out of sight.
+    fn is_motion_unseen(&mut self) -> bool {
+        let Some(all) = self.animator.endless() else { return false };
+        let (w, h) = (self.viewport.width, self.viewport.height);
+        all.into_iter().take(200).all(|n| {
+            self.measure(n).is_none_or(|a| {
+                let [x, y, ..] = a.rect;
+                x > w + 200.0 || y > h + 200.0 || x + a.w < -200.0 || y + a.h < -200.0
+            })
+        })
     }
 
     fn needs_frame(&self) -> bool {
         self.visible && (self.wants_frame || self.changed || self.sheets_changed || !self.shown)
+            || self.motion_due().is_some_and(|t| t <= Instant::now())
     }
 }
 
@@ -1036,7 +1081,7 @@ fn event_loop(vm: &mut Vm, messages: &Receiver<Msg>) {
                 }
                 crate::release_memory();
             }
-            None if w.last.is_some() => w.quiet = Some(Instant::now() + REST_AFTER),
+            None if !w.kept.is_empty() => w.quiet = Some(Instant::now() + REST_AFTER),
             _ => {}
         }
     }
@@ -1122,6 +1167,53 @@ fn clear_timer(vm: &mut Vm, id: u64) {
     }
 }
 
+/// Moves everything that is animated on, and tells scripts about it.
+fn animate(vm: &mut Vm, time: f64) {
+    let w = world(vm);
+    if w.animator.is_empty() {
+        return;
+    }
+    let moved = w.animator.tick(time);
+    if !moved.is_empty() {
+        w.touched.extend(moved.iter().map(|k| k.0));
+        w.dirty.moving.extend(moved);
+        (w.styles, w.view, w.boxes) = (None, None, None);
+        w.shown = false;
+    }
+    w.ticks.0 = w.ticks.0.wrapping_add(1);
+    if w.ticks.1 || w.ticks.0.is_multiple_of(32) {
+        w.ticks.1 = w.is_motion_unseen();
+    }
+    let w = world(vm);
+    let notices = w.animator.take_notices();
+    for n in notices {
+        let cancelled = n.kind.ends_with("cancel");
+        if n.kind == "finish" || cancelled {
+            let args = [Value::Num(n.id as f64), Value::Bool(cancelled)];
+            vm.enter(|vm| hook(vm, "motionEnded", &args).map(drop)).unwrap_or_default();
+        }
+        if !listens(vm, n.kind) || !world(vm).is_connected(n.key.0) {
+            continue;
+        }
+        vm.enter(|vm| {
+            let target = wrap(vm, n.key.0);
+            let what = if n.kind.starts_with("animation") { "animationName" } else { "propertyName" };
+            let pseudo = match n.key.1 {
+                Some(Pseudo::Before) => "::before",
+                Some(Pseudo::After) => "::after",
+                _ => "",
+            };
+            let init = [
+                ("bubbles", Value::Bool(true)),
+                (what, text_value(&n.name)),
+                ("elapsedTime", Value::Num(n.elapsed.to_string().parse().unwrap_or_default())),
+                ("pseudoElement", text_value(pseudo)),
+            ];
+            fire(vm, &target, n.kind, &init);
+        });
+    }
+}
+
 /// Once per picture: animations, layout, and those who watch it.
 fn frame(vm: &mut Vm) {
     let w = world(vm);
@@ -1129,6 +1221,7 @@ fn frame(vm: &mut Vm) {
     w.next_frame = Instant::now() + FRAME;
     let time = w.started.elapsed().as_secs_f64() * 1000.0;
     let scrolled = std::mem::take(&mut w.loader.scrolled);
+    animate(vm, time);
     vm.enter(|vm| {
         if scrolled && world(vm).listened.contains("scroll") {
             let doc = wrap(vm, Document::ROOT);

@@ -227,7 +227,9 @@ impl Builder<'_> {
                 // displayed size share one source.
                 let data = self.resources.vectors.and_then(|v| {
                     let size = if vw > 0.0 && vh > 0.0 { (vw, vh) } else { natural };
-                    v.get(crate::svg::serialize(self.doc, self.styles, self.resources, id, size))
+                    let moves = |n: NodeId| self.styles.get(n).is_some_and(|s| s.motion.is_some());
+                    let moves = moves(id) || self.doc.descendants(id).any(moves);
+                    v.get(crate::svg::serialize(self.doc, self.styles, self.resources, id, size), moves)
                 });
                 BoxNode::new(id, style, BoxKind::Image { data, natural })
             }

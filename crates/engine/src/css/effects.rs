@@ -104,6 +104,28 @@ fn compute_op(o: &Op<Calc>, u: &UnitContext) -> Op {
     }
 }
 
+/// Turns, stretches and moves separately, which looks more natural than
+/// mixing the numbers.
+fn mix_matrices(a: Matrix, b: Matrix, t: f32) -> Matrix {
+    let split = |m: Matrix| {
+        let sx = m[0].hypot(m[1]);
+        let turn = m[1].atan2(m[0]);
+        let (s, c) = turn.sin_cos();
+        let (skew, sy) = (m[2] * c + m[3] * s, m[3] * c - m[2] * s);
+        [sx, sy, turn, if sy == 0.0 { 0.0 } else { skew / sy }, m[4], m[5]]
+    };
+    let (a, mut b) = (split(a), split(b));
+    // The shorter way round.
+    let full = std::f32::consts::TAU;
+    b[2] -= ((b[2] - a[2]) / full).round() * full;
+    let v: [f32; 6] = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
+    let (s, c) = v[2].sin_cos();
+    multiply(
+        multiply([1.0, 0.0, 0.0, 1.0, v[4], v[5]], [c, s, -s, c, 0.0, 0.0]),
+        [v[0], 0.0, v[3] * v[1], v[1], 0.0, 0.0],
+    )
+}
+
 impl Transform {
     pub fn apply(&mut self, part: &TransformPart, u: &UnitContext) {
         let one = |o: &Option<Op<Calc>>| o.as_ref().map(|o| compute_op(o, u));
@@ -113,6 +135,82 @@ impl Transform {
             TransformPart::Rotate(o) => self.rotate = one(o),
             TransformPart::Scale(o) => self.scale = one(o),
             TransformPart::Origin(x, y) => self.origin = (x.compute(u), y.compute(u)),
+        }
+    }
+
+    /// Replaces one part by what lies between two others: the list, `translate`,
+    /// `rotate`, `scale` or the origin. `None` if they do not fit together.
+    pub fn with_part(mut self, part: usize, a: &Transform, b: &Transform, t: f32) -> Option<Transform> {
+        let n = |a: f32, b: f32| a + (b - a) * t;
+        let len = |a: &Lp, b: &Lp| match (a, b) {
+            (Lp::Linear { px: p, pct: q }, Lp::Linear { px: r, pct: s }) => {
+                Lp::Linear { px: n(*p, *r), pct: n(*q, *s) }
+            }
+            _ if t < 0.5 => a.clone(),
+            _ => b.clone(),
+        };
+        let one = |a: &Op, b: &Op| {
+            Some(match (a, b) {
+                (Op::Translate(x, y), Op::Translate(z, w)) => Op::Translate(len(x, z), len(y, w)),
+                (Op::Scale(x, y), Op::Scale(z, w)) => Op::Scale(n(*x, *z), n(*y, *w)),
+                (Op::Rotate(x), Op::Rotate(y)) => Op::Rotate(n(*x, *y)),
+                (Op::Skew(x, y), Op::Skew(z, w)) => Op::Skew(n(*x, *z), n(*y, *w)),
+                _ => return None,
+            })
+        };
+        let none = |o: &Op| match o {
+            Op::Translate(..) => Op::Translate(Lp::ZERO, Lp::ZERO),
+            Op::Scale(..) => Op::Scale(1.0, 1.0),
+            Op::Rotate(_) => Op::Rotate(0.0),
+            Op::Skew(..) => Op::Skew(0.0, 0.0),
+            Op::Matrix(_) => Op::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        };
+        let maybe = |a: &Option<Op>, b: &Option<Op>| match (a, b) {
+            (None, None) => Some(None),
+            (Some(a), Some(b)) => one(a, b).map(Some),
+            (Some(a), None) => one(a, &none(a)).map(Some),
+            (None, Some(b)) => one(&none(b), b).map(Some),
+        };
+        match part {
+            0 => {
+                let pairs = |i: usize| match (a.list.get(i), b.list.get(i)) {
+                    (Some(a), Some(b)) => one(a, b),
+                    (Some(a), None) => one(a, &none(a)),
+                    (None, Some(b)) => one(&none(b), b),
+                    (None, None) => None,
+                };
+                let simple: Option<Vec<Op>> = (0..a.list.len().max(b.list.len())).map(pairs).collect();
+                self.list = match simple {
+                    Some(l) => l,
+                    None => {
+                        let whole = |t: &Transform| {
+                            let bare = Transform { list: t.list.clone(), ..Default::default() };
+                            bare.own_matrix(0.0, 0.0).unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+                        };
+                        vec![Op::Matrix(mix_matrices(whole(a), whole(b), t))]
+                    }
+                };
+            }
+            1 => self.translate = maybe(&a.translate, &b.translate)?,
+            2 => self.rotate = maybe(&a.rotate, &b.rotate)?,
+            3 => self.scale = maybe(&a.scale, &b.scale)?,
+            _ => self.origin = (len(&a.origin.0, &b.origin.0), len(&a.origin.1, &b.origin.1)),
+        }
+        Some(self)
+    }
+
+    /// Whether the property `transform` itself does nothing.
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    pub fn same_part(&self, part: usize, o: &Transform) -> bool {
+        match part {
+            0 => self.list == o.list,
+            1 => self.translate == o.translate,
+            2 => self.rotate == o.rotate,
+            3 => self.scale == o.scale,
+            _ => self.origin == o.origin,
         }
     }
 

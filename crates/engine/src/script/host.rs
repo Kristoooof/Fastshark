@@ -1576,6 +1576,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
     ];
     vm.methods(o, all);
     vm.methods(o, super::canvas::NATIVES);
+    vm.methods(o, super::motion::NATIVES);
     let w = world(vm);
     let language = w.engine.net.language.clone().unwrap_or_else(|| "en-US".into());
     let languages: Vec<Value> =

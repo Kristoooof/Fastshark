@@ -4,6 +4,7 @@ pub mod background;
 pub mod color;
 pub mod effects;
 pub mod grid;
+pub mod motion;
 pub mod property;
 pub mod selector;
 pub mod sheet;

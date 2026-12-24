@@ -16,6 +16,7 @@ pub mod flat;
 pub mod html;
 pub mod image;
 pub mod layout;
+pub mod motion;
 pub mod net;
 pub mod page;
 pub mod paint;

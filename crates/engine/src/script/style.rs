@@ -3,6 +3,7 @@
 use super::nodes::{arg_text, set_attr, text_value};
 use super::world;
 use crate::css::color::Color;
+use crate::css::effects::{Filter, Shadow};
 use crate::css::property::{Display, LineHeight, Size, parse_declaration};
 use crate::css::syntax::scan_until;
 use crate::css::values::Lp;
@@ -417,6 +418,37 @@ fn number(n: f32) -> String {
     if r == 0.0 { "0".into() } else { format!("{r}") }
 }
 
+/// Six significant digits.
+fn six(n: f32) -> String {
+    let digits = 5 - n.abs().max(1e-6).log10().floor() as i32;
+    let text = format!("{n:.*}", digits.clamp(0, 6) as usize);
+    let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
+    if text == "-0" { "0".into() } else { text.into() }
+}
+
+fn shadow(s: &Shadow, own: Color) -> String {
+    let mut all = vec![color(s.color.unwrap_or(own)), px(s.x), px(s.y), px(s.blur), px(s.spread)];
+    all.extend(s.inset.then(|| "inset".into()));
+    all.join(" ")
+}
+
+fn filter(f: &Filter, own: Color) -> String {
+    match f {
+        Filter::Blur(v) => format!("blur({})", px(*v)),
+        Filter::Brightness(v) => format!("brightness({})", number(*v)),
+        Filter::Contrast(v) => format!("contrast({})", number(*v)),
+        Filter::Grayscale(v) => format!("grayscale({})", number(*v)),
+        Filter::Invert(v) => format!("invert({})", number(*v)),
+        Filter::Saturate(v) => format!("saturate({})", number(*v)),
+        Filter::Sepia(v) => format!("sepia({})", number(*v)),
+        Filter::HueRotate(v) => format!("hue-rotate({}deg)", number(*v)),
+        Filter::Opacity(v) => format!("opacity({})", number(*v)),
+        Filter::DropShadow(s) => {
+            format!("drop-shadow({} {} {} {})", color(s.color.unwrap_or(own)), px(s.x), px(s.y), px(s.blur))
+        }
+    }
+}
+
 fn px(n: f32) -> String {
     number(n) + "px"
 }
@@ -554,12 +586,23 @@ fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
         "object-fit" => s.object_fit.text().into(),
         "list-style-type" => s.list_style.text().into(),
         "border-collapse" => if s.border_collapse { "collapse" } else { "separate" }.into(),
+        "box-shadow" if s.shadows.is_some() => {
+            s.shadows.iter().flat_map(|l| l.iter()).map(|x| shadow(x, s.color)).collect::<Vec<_>>().join(", ")
+        }
+        "filter" if s.filter.is_some() => {
+            s.filter.iter().flat_map(|l| l.iter()).map(|f| filter(f, s.color)).collect::<Vec<_>>().join(" ")
+        }
+        "background-position" => s.layers.as_ref().map_or("0% 0%".into(), |l| {
+            let one = |i: usize| format!("{} {}", lp(&l.position(i).0), lp(&l.position(i).1));
+            (0..l.images.len().max(1)).map(one).collect::<Vec<_>>().join(", ")
+        }),
         "transform" => {
             let (w, h) = used(vm).unwrap_or_default();
             s.transform
                 .as_ref()
-                .and_then(|t| t.own_matrix(w, h))
-                .map_or("none".into(), |m| format!("matrix({})", m.map(number).join(", ")))
+                .filter(|t| !t.is_empty())
+                .map(|t| t.own_matrix(w, h).unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]))
+                .map_or("none".into(), |m| format!("matrix({})", m.map(six).join(", ")))
         }
         "content" => {
             if pseudo && !hidden { styles.generated(id, crate::css::selector::Pseudo::Before) } else { "normal" }.into()
@@ -590,10 +633,13 @@ fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
         "cursor" | "table-layout" | "clip" => "auto".into(),
         "pointer-events" => if s.untouchable { "none" } else { "auto" }.into(),
         "user-select" | "-webkit-user-select" | "touch-action" => "auto".into(),
-        "animation-name" | "filter" | "box-shadow" | "clip-path" | "perspective" | "resize" | "will-change"
-        | "appearance" | "text-shadow" | "backdrop-filter" | "mask-image" => "none".into(),
-        "transition-duration" | "transition-delay" | "animation-duration" | "animation-delay" => "0s".into(),
-        "transition-property" => "all".into(),
+        "filter" | "box-shadow" | "clip-path" | "perspective" | "resize" | "will-change" | "appearance"
+        | "text-shadow" | "backdrop-filter" | "mask-image" => "none".into(),
+        n if n.starts_with("animation-") || n.starts_with("transition-") => s
+            .motion
+            .as_deref()
+            .and_then(|m| m.text(n))
+            .unwrap_or_else(|| crate::css::motion::Motion::default().text(n).unwrap_or_default()),
         "transition" => "all 0s ease 0s".into(),
         "animation" => "none 0s ease 0s 1 normal none running".into(),
         "unicode-bidi" | "font-variant" | "word-spacing" | "text-overflow" | "mix-blend-mode" => "normal".into(),
@@ -636,6 +682,7 @@ mod tests {
         assert_eq!(read(s, "margin-bottom"), "1px");
         assert_eq!(read(s, "background"), "url(a;b.png)");
         assert_eq!(text_of(&entries(s)), "margin: 1px 2px; color: red !important; background: url(a;b.png);");
+        assert_eq!([0.70710677, -0.0000001, 1.0, 12345.678].map(six), ["0.707107", "0", "1", "12345.7"]);
         assert!(is_valid("width", "10px") && !is_valid("width", "10") && !is_valid("display", "blok"));
     }
 }

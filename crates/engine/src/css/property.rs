@@ -312,6 +312,7 @@ pub enum Property {
     Shadows(Arc<[effects::Shadow<Calc>]>),
     Filters(Arc<[effects::Filter<Calc>]>),
     Transform(effects::TransformPart),
+    Motion(super::motion::MotionPart),
     ClipPath(Option<effects::Clip<Calc>>),
     ClipText(bool),
     HideContent(bool),
@@ -714,6 +715,11 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             let scroll = w.iter().any(|c| c.is("auto") || c.is("scroll") || c.is("overlay"));
             Property::Clip { clip: w.iter().any(|c| !c.is("visible")), scroll }
         }
+        n if n.contains("animation") || n.contains("transition") => {
+            let parts = super::motion::parse(n.strip_prefix("-webkit-").unwrap_or(n), v)?;
+            out.extend(parts.into_iter().map(Property::Motion));
+            return Some(());
+        }
         "visibility" => Property::Hidden(k? != "visible"),
         "pointer-events" => Property::Untouchable(k? == "none"),
         "opacity" => Property::Opacity(match one? {
@@ -1083,6 +1089,11 @@ impl Property {
             Property::BorderBox(v) => s.border_box = *v,
             Property::Clip { clip, scroll } => (s.clip, s.scroll) = (*clip, *scroll),
             Property::Hidden(v) => s.hidden = *v,
+            Property::Motion(p) => {
+                let mut m = s.motion.as_deref().cloned().unwrap_or_default();
+                m.apply(p);
+                s.motion = Some(Arc::new(m));
+            }
             Property::Untouchable(v) => s.untouchable = *v,
             Property::Opacity(v) => s.opacity = v.clamp(0.0, 1.0),
             Property::ZIndex(v) => s.z_index = *v,

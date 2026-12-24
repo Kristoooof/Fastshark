@@ -120,6 +120,7 @@ eventClass('PromiseRejectionEvent', Event, { promise: null, reason: undefined })
 eventClass('StorageEvent', Event, { key: null, oldValue: null, newValue: null, url: '', storageArea: null });
 eventClass('AnimationEvent', Event, { animationName: '', elapsedTime: 0, pseudoElement: '' });
 eventClass('TransitionEvent', Event, { propertyName: '', elapsedTime: 0, pseudoElement: '' });
+eventClass('AnimationPlaybackEvent', Event, { currentTime: null, timelineTime: null });
 eventClass('MediaQueryListEvent', Event, { media: '', matches: false });
 eventClass('ToggleEvent', Event, { oldState: '', newState: '' });
 eventClass('CloseEvent', Event, { wasClean: false, code: 0, reason: '' });
@@ -391,7 +392,6 @@ class ShadowRoot extends DocumentFragment {
   get fullscreenElement() { return null; } get pointerLockElement() { return null; } get pictureInPictureElement() { return null; }
   elementFromPoint(x, y) { return seenFrom(this, $.elementAt(+x, +y)); }
   elementsFromPoint(x, y) { const all = []; for (let e = this.elementFromPoint(x, y); e; e = e.parentElement) all.push(e); return all; }
-  getAnimations() { return []; }
   getSelection() { return window.getSelection(); }
   getHTML() { return this.innerHTML; }
   setHTMLUnsafe(v) { this.innerHTML = v; }
@@ -517,8 +517,6 @@ class Element extends Node {
   setPointerCapture() {} releasePointerCapture() {} hasPointerCapture() { return false; }
   requestPointerLock() {}
   requestFullscreen() { return Promise.reject(new TypeError('Fullscreen request denied')); }
-  animate() { return new Animation(); }
-  getAnimations() { return []; }
   attachShadow(o) {
     if (!o || o.mode !== 'open' && o.mode !== 'closed') throw new TypeError("Failed to execute 'attachShadow' on 'Element': The provided value is not a valid enum value of type ShadowRootMode.");
     if (!this.localName.includes('-') && !SHADOW_HOSTS.test(this.tagName)) throw new DOMException("Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow", 'NotSupportedError');
@@ -537,11 +535,6 @@ class Element extends Node {
 Element.prototype.scroll = Element.prototype.scrollTo;
 handlers(Element.prototype, 'fullscreenchange fullscreenerror');
 
-class Animation extends EventTarget {
-  constructor() { super(); this.playState = 'finished'; this.currentTime = 0; this.finished = Promise.resolve(this); this.ready = this.finished; $.task(() => dispatch(this, new Event('finish'))); }
-  play() {} pause() {} cancel() {} finish() {} reverse() {} commitStyles() {} persist() {} updatePlaybackRate() {}
-}
-handlers(Animation.prototype, 'finish cancel remove');
 
 class HTMLElement extends Element {
   constructor() {
@@ -1262,7 +1255,6 @@ class Document extends Node {
   get all() { return $.all; } // otherwise old pages take us for Internet Explorer
   get styleSheets() { return sheetsIn(this); }
   get fonts() { return fonts; }
-  get timeline() { return { currentTime: now() }; }
   get fullscreenElement() { return null; } get fullscreenEnabled() { return false; } get pointerLockElement() { return null; } get pictureInPictureElement() { return null; }
   get designMode() { return 'off'; } set designMode(v) {} get dir() { return this.documentElement.dir; } set dir(v) { this.documentElement.dir = v; }
   get children() { return Array.prototype.filter.call(this.childNodes, n => n.nodeType === 1); }
@@ -1285,11 +1277,122 @@ class Document extends Node {
   open() { return this; } close() {}
   exitFullscreen() { return Promise.resolve(); } exitPointerLock() {} hasStorageAccess() { return Promise.resolve(true); }
   evaluate() { throw new DOMException('XPath is not supported.', 'NotSupportedError'); }
-  getAnimations() { return []; }
 }
 mix(Document, parentMethods);
 handlers(Document.prototype, GLOBAL_EVENTS + ' readystatechange visibilitychange fullscreenchange fullscreenerror pointerlockchange DOMContentLoaded');
 class HTMLDocument extends Document {}
+
+// ---- Animations ----
+
+const kebab = k => k === 'cssFloat' ? 'float' : k === 'cssOffset' ? 'offset' : k.startsWith('--') ? k : k.replace(/[A-Z]/g, c => '-' + c.toLowerCase());
+const framesOf = k => {
+  if (k === null || k === undefined) return [];
+  let list;
+  if (typeof k[Symbol.iterator] === 'function') list = [...k].map(f => ({ ...f }));
+  else {
+    const at = [], of = n => at[n] || (at[n] = {}), many = v => Array.isArray(v) ? v : [v];
+    list = [];
+    for (const p in k) if (!['offset', 'easing', 'composite'].includes(p)) { const v = many(k[p]); v.forEach((x, i) => { const o = v.length === 1 ? 1 : i / (v.length - 1); let f = list.find(f => Math.abs(f.offset - o) < 1e-9); if (!f) list.push(f = { offset: o }); f[p] = x; }); }
+    list.sort((a, b) => a.offset - b.offset);
+    if (k.offset !== undefined) many(k.offset).forEach((o, i) => { if (list[i] && o !== null) list[i].offset = o; });
+    if (k.easing !== undefined) { const e = many(k.easing); list.forEach((f, i) => { f.easing = e[i % e.length]; }); }
+  }
+  let last = 0;
+  list.forEach(f => { if (f.offset === null || f.offset === undefined) { f.offset = null; return; } f.offset = +f.offset; if (!(f.offset >= 0 && f.offset <= 1)) throw new TypeError('Offsets must be null or in the range [0,1].'); if (f.offset < last) throw new TypeError('Offsets must be monotonically non-decreasing.'); last = f.offset; });
+  const n = list.length;
+  if (n && list[n - 1].offset === null) list[n - 1].offset = 1;
+  if (n > 1 && list[0].offset === null) list[0].offset = 0;
+  for (let i = 1; i < n; i++) if (list[i].offset === null) { let j = i; while (list[j].offset === null) j++; const a = list[i - 1].offset; for (let m = i; m < j; m++) list[m].offset = a + (list[j].offset - a) * (m - i + 1) / (j - i + 1); }
+  return list;
+};
+const TIMES = { delay: 0, endDelay: 0, fill: 'auto', iterationStart: 0, iterations: 1, duration: 'auto', direction: 'normal', easing: 'linear' };
+const timesOf = o => {
+  const t = { ...TIMES }; if (typeof o === 'number') t.duration = o; else for (const k in TIMES) if (o && o[k] !== undefined) t[k] = o[k];
+  if (t.duration !== 'auto' && !(+t.duration >= 0) || !(+t.iterations >= 0)) throw new TypeError('The timing is not valid.');
+  if ($.easing(String(t.easing)) === null) throw new TypeError(`'${t.easing}' is not a valid value for easing`);
+  return t;
+};
+class KeyframeEffect {
+  constructor(target, frames, options) {
+    if (target instanceof KeyframeEffect) { const o = target[S]; this[S] = { ...o }; this.target = target.target; this.pseudoElement = target.pseudoElement; return; }
+    this[S] = { frames: framesOf(frames), times: timesOf(options), of: null };
+    this.target = target; this.pseudoElement = options && options.pseudoElement || null; this.composite = options && options.composite || 'replace';
+  }
+  getKeyframes() { return this[S].frames.map(f => ({ computedOffset: f.offset, easing: 'linear', composite: 'auto', ...f })); }
+  setKeyframes(f) { this[S].frames = framesOf(f); again(this[S].of); }
+  getTiming() { return { ...this[S].times }; }
+  getComputedTiming() {
+    const t = this[S].times, a = this[S].of, duration = +t.duration || 0, active = duration && t.iterations ? duration * t.iterations : 0, now = a ? a.currentTime : null;
+    const local = now === null ? null : now - t.delay, on = local !== null && local >= 0 && local < active;
+    return { ...t, fill: t.fill === 'auto' ? 'none' : t.fill, duration, activeDuration: active, endTime: Math.max(0, t.delay + active + t.endDelay), localTime: now, progress: on ? local / duration % 1 : null, currentIteration: on ? Math.floor(local / duration) : null };
+  }
+  updateTiming(o) { this[S].times = timesOf({ ...this[S].times, ...o }); again(this[S].of); }
+}
+const moving = new Map();
+const again = a => { if (a && a[S].id && a.playState !== 'finished') { const t = a.currentTime, p = a.playState; $.motion(a[S].id, 'cancel', 0); moving.delete(a[S].id); a[S].id = 0; begin(a); if (t) a.currentTime = t; if (p === 'paused') a.pause(); } };
+const begin = a => {
+  const s = a[S], e = s.effect; if (!e || !e.target) return;
+  const t = e[S].times, frames = e[S].frames.map(f => { const all = []; for (const k in f) if (!['offset', 'easing', 'composite', 'computedOffset'].includes(k) && f[k] !== null && f[k] !== undefined) all.push(kebab(k), String(f[k])); return [f.offset, f.easing ? String(f.easing) : null, all]; });
+  s.id = $.animate(e.target, e.pseudoElement, frames, [+t.delay, +t.endDelay, t.duration === 'auto' ? 0 : +t.duration, +t.iterations, +t.iterationStart], String(t.direction), String(t.fill), String(t.easing));
+  moving.set(s.id, a); if (s.rate !== 1) $.motion(s.id, 'rate', s.rate);
+};
+const promise = () => { const p = {}; p.promise = new Promise((ok, no) => { p.ok = ok; p.no = no; }); p.promise.catch(() => {}); return p; };
+class Animation extends EventTarget {
+  constructor(effect = null, timeline) { super(); this[S] = { effect, id: 0, rate: 1, state: 'idle', time: null, finished: promise(), timeline: timeline === undefined ? doc.timeline : timeline }; if (effect && effect[S]) effect[S].of = this; this.id = ''; this.replaceState = 'active'; }
+  get effect() { return this[S].effect; } set effect(e) { const o = this[S]; if (o.id) this.cancel(); o.effect = e; if (e) e[S].of = this; }
+  get timeline() { return this[S].timeline; }
+  get ready() { return Promise.resolve(this); } get finished() { return this[S].finished.promise; } get pending() { return false; }
+  get playState() { const s = this[S], r = s.id && $.motionState(s.id); return r ? r[1] : s.state; }
+  get currentTime() { const s = this[S], r = s.id && $.motionState(s.id); return r ? r[0] : s.time; }
+  set currentTime(t) { const s = this[S]; if (t === null) return; if (!s.id) { begin(this); if (s.id) $.motion(s.id, 'pause', 0); } $.motion(s.id, 'time', +t); s.time = +t; }
+  get startTime() { const t = this.currentTime; return t === null || this.playState !== 'running' ? null : doc.timeline.currentTime - t / this[S].rate; }
+  set startTime(t) { if (t !== null) this.currentTime = (doc.timeline.currentTime - t) * this[S].rate; }
+  get playbackRate() { return this[S].rate; } set playbackRate(r) { this[S].rate = +r; if (this[S].id) $.motion(this[S].id, 'rate', +r); }
+  updatePlaybackRate(r) { this.playbackRate = r; }
+  play() {
+    const s = this[S]; if (this.playState === 'finished') s.finished = promise();
+    if (s.id && $.motionState(s.id)) $.motion(s.id, 'play', 0); else { begin(this); if (s.rate < 0) $.motion(s.id, 'play', 0); }
+    s.state = 'running';
+  }
+  pause() { const s = this[S]; if (!s.id || !$.motionState(s.id)) begin(this); $.motion(s.id, 'pause', 0); s.state = 'paused'; }
+  reverse() { this.playbackRate = -this[S].rate; const s = this[S]; if (s.id && $.motionState(s.id)) $.motion(s.id, 'play', 0); else this.play(); }
+  finish() { const s = this[S]; if (!s.id || !$.motionState(s.id)) begin(this); $.motion(s.id, 'finish', 0); ended(this, s.effect && s.effect.getComputedTiming ? s.effect.getComputedTiming().endTime : 0); }
+  cancel() {
+    const s = this[S]; if (s.id) { $.motion(s.id, 'cancel', 0); moving.delete(s.id); s.id = 0; }
+    if (s.state !== 'idle') { s.state = 'idle'; s.finished.no(new DOMException('The user aborted a request.', 'AbortError')); s.finished = promise(); $.task(() => dispatch(this, new AnimationPlaybackEvent('cancel', { currentTime: null, timelineTime: doc.timeline.currentTime }))); }
+    s.time = null;
+  }
+  commitStyles() { const e = this[S].effect; if (!e || !e.target || !e.target.style) return; const now = getComputedStyle(e.target), all = {}; for (const f of e[S].frames) for (const k in f) if (!['offset', 'easing', 'composite'].includes(k)) all[kebab(k)] = 1; for (const k in all) e.target.style.setProperty(k, now.getPropertyValue(k)); }
+  persist() { this.replaceState = 'persisted'; }
+}
+const ended = (a, time) => {
+  const s = a[S]; if (s.state === 'finished') return;
+  s.state = 'finished'; s.time = s.rate < 0 ? 0 : time; s.finished.ok(a);
+  $.task(() => dispatch(a, new AnimationPlaybackEvent('finish', { currentTime: s.time, timelineTime: doc.timeline.currentTime })));
+};
+$.motionEnded = (id, cancelled) => {
+  const a = moving.get(id); if (!a) return;
+  if (cancelled) { a[S].finished.no(new DOMException('The user aborted a request.', 'AbortError')); a[S].state = 'idle'; moving.delete(id); return; }
+  const r = $.motionState(id); ended(a, r ? r[0] : a[S].effect ? a[S].effect.getComputedTiming().endTime : 0);
+  if (!r) moving.delete(id);
+};
+handlers(Animation.prototype, 'finish cancel remove');
+class CSSAnimation extends Animation {} class CSSTransition extends Animation {}
+const wrapMotion = (e, [id, kind, name]) => {
+  let a = moving.get(id); if (a) return a;
+  a = new (kind === 'animation' ? CSSAnimation : CSSTransition)(null); Object.assign(a[S], { id, state: 'running' });
+  Object.defineProperty(a, kind === 'animation' ? 'animationName' : 'transitionProperty', { value: name, enumerable: true });
+  const effect = Object.create(KeyframeEffect.prototype); effect[S] = { frames: [], times: { ...TIMES }, of: a }; effect.target = e; effect.pseudoElement = null; a[S].effect = effect;
+  moving.set(id, a); return a;
+};
+hidden(Element.prototype, 'animate', function (frames, options) { const a = new Animation(new KeyframeEffect(this, frames, options)); if (options && options.id) a.id = String(options.id); a.play(); return a; });
+hidden(Element.prototype, 'getAnimations', function (o) { const all = [this]; if (o && o.subtree) all.push(...this.querySelectorAll('*')); return all.flatMap(e => $.motions(e).map(m => wrapMotion(e, m))); });
+hidden(Document.prototype, 'getAnimations', function () { return $.motions(null).map(m => wrapMotion(m[3], m)); });
+hidden(ShadowRoot.prototype, 'getAnimations', function () { return [...this.querySelectorAll('*')].flatMap(e => $.motions(e).map(m => wrapMotion(e, m))); });
+class DocumentTimeline { get currentTime() { return performance.now(); } get phase() { return 'active'; } }
+hidden(doc, 'timeline', new DocumentTimeline());
+[KeyframeEffect, CSSAnimation, CSSTransition, DocumentTimeline].forEach(c => { tagged(c); expose(c); });
+
 class XMLDocument extends Document {}
 class DOMImplementation {
   createHTMLDocument(title) { const d = $.newDocument('<!doctype html><title></title>'); if (title !== undefined) d.title = title; return d; }
@@ -1392,7 +1495,7 @@ class Selection {
 const selection = new Selection();
 
 expose(CDATASection, ProcessingInstruction);
-expose(Node, NodeList, HTMLCollection, RadioNodeList, CharacterData, Text, Comment, DocumentFragment, ShadowRoot, DocumentType, Attr, DOMTokenList, NamedNodeMap, DOMRect, DOMRectReadOnly, DOMPoint, Element, Animation, HTMLElement, SVGElement, SVGGraphicsElement, SVGSVGElement, MathMLElement, CSSStyleSheet, Document, HTMLDocument, XMLDocument, DOMImplementation, DOMParser, XMLSerializer, FontFace, NodeFilter, TreeWalker, NodeIterator, Range, Selection);
+expose(Node, NodeList, HTMLCollection, RadioNodeList, CharacterData, Text, Comment, DocumentFragment, ShadowRoot, DocumentType, Attr, DOMTokenList, NamedNodeMap, DOMRect, DOMRectReadOnly, DOMPoint, Element, HTMLElement, SVGElement, SVGGraphicsElement, SVGSVGElement, MathMLElement, CSSStyleSheet, Document, HTMLDocument, XMLDocument, DOMImplementation, DOMParser, XMLSerializer, FontFace, NodeFilter, TreeWalker, NodeIterator, Range, Selection);
 [NodeList, HTMLCollection, Text, Comment, DocumentFragment, DOMTokenList, NamedNodeMap, DOMRect, Element, HTMLElement, SVGElement, SVGSVGElement, HTMLDocument, Document, Range, Selection].forEach(c => tagged(c));
 adoptable(Document); adoptable(ShadowRoot);
 $.install(Node.prototype, Element.prototype, Document.prototype, DocumentFragment.prototype, tags, ShadowRoot.prototype);
@@ -2111,7 +2214,7 @@ define('Intl', Intl);
 // ---- What Rust calls ----
 
 const CLASSES = { click: PointerEvent, auxclick: PointerEvent, contextmenu: PointerEvent, dblclick: MouseEvent, wheel: window.WheelEvent, input: window.InputEvent, beforeinput: window.InputEvent, submit: window.SubmitEvent, paste: window.ClipboardEvent, copy: window.ClipboardEvent, cut: window.ClipboardEvent };
-const classOf = type => CLASSES[type] || (/^mouse/.test(type) ? MouseEvent : /^pointer/.test(type) ? PointerEvent : /^key/.test(type) ? window.KeyboardEvent : /^(focus|blur)/.test(type) ? window.FocusEvent : Event);
+const classOf = type => CLASSES[type] || (/^mouse/.test(type) ? MouseEvent : /^pointer/.test(type) ? PointerEvent : /^key/.test(type) ? window.KeyboardEvent : /^(focus|blur)/.test(type) ? window.FocusEvent : /^animation/.test(type) ? window.AnimationEvent : /^transition/.test(type) ? window.TransitionEvent : Event);
 // Sends an event and says whether the default action is allowed.
 $.fire = (target, type, init) => {
   const e = trust(new (classOf(type))(type, init));
@@ -2203,5 +2306,5 @@ $.readyChanged = state => {
 };
 $.storageChanged = (area, key, oldValue, newValue, url) => dispatch(window, trust(new StorageEvent('storage', { key, oldValue, newValue, url, storageArea: area ? sessionStorage : localStorage })), true);
 const { localStorage, sessionStorage } = window;
-const { WheelEvent, FocusEvent, InputEvent, ErrorEvent, ProgressEvent, MessageEvent, SubmitEvent, PopStateEvent, HashChangeEvent, PromiseRejectionEvent, MediaQueryListEvent, StorageEvent, PageTransitionEvent, CSS } = window;
+const { WheelEvent, FocusEvent, InputEvent, ErrorEvent, ProgressEvent, AnimationPlaybackEvent, MessageEvent, SubmitEvent, PopStateEvent, HashChangeEvent, PromiseRejectionEvent, MediaQueryListEvent, StorageEvent, PageTransitionEvent, CSS } = window;
 })

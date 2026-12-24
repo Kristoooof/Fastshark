@@ -103,6 +103,10 @@ impl Layers {
         self.images.iter().filter_map(|i| if let Image::Url(u) = i { Some(u) } else { None })
     }
 
+    pub fn with_positions(&self, positions: Vec<(Lp, Lp)>) -> Layers {
+        Layers { positions, ..self.clone() }
+    }
+
     pub fn size(&self, i: usize) -> Size {
         pick(&self.sizes, i).unwrap_or(Size::Length(None, None))
     }

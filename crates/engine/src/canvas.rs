@@ -365,6 +365,12 @@ fn reaches_outside(m: BlendMode) -> bool {
     matches!(m, B::Source | B::SourceIn | B::SourceOut | B::DestinationIn | B::DestinationAtop)
 }
 
+/// The rasterizer gives up on some very strange paths. Only that one drawing
+/// may be lost.
+fn careful<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()?
+}
+
 fn swap_channels(b: &mut Bitmap) {
     b.pixels.iter_mut().for_each(|p| *p = *p & 0xFF00_FF00 | (*p & 255) << 16 | *p >> 16 & 255);
 }
@@ -441,6 +447,10 @@ impl Canvas {
     /// One of the commands that only have numbers. The prelude has checked
     /// that those are finite.
     pub fn run(&mut self, op: u32, a: &[f64]) {
+        careful(|| Some(self.run_now(op, a)));
+    }
+
+    fn run_now(&mut self, op: u32, a: &[f64]) {
         let v = |i: usize| a.get(i).copied().unwrap_or(0.0) as f32;
         let l = &mut self.look;
         match op {
@@ -500,13 +510,16 @@ impl Canvas {
     /// A path of its own instead of the one collected here.
     pub fn draw_path(&mut self, op: u32, steps: &[f64], even_odd: bool) {
         let path = self.shape_of(steps).finish();
-        let rule = if even_odd { FillRule::EvenOdd } else { FillRule::Winding };
-        match op {
-            33 => self.fill(path, rule),
-            34 => self.stroke_pixels(path),
-            35 => self.clip(path, rule),
-            _ => {}
-        }
+        let rule = rule(even_odd.into());
+        careful(|| {
+            match op {
+                33 => self.fill(path, rule),
+                34 => self.stroke_pixels(path),
+                35 => self.clip(path, rule),
+                _ => {}
+            }
+            Some(())
+        });
     }
 
     fn shape_of(&self, steps: &[f64]) -> Shape {
@@ -517,20 +530,22 @@ impl Canvas {
 
     /// Whether a point in pixels is inside a path, or on its line.
     pub fn contains(&self, steps: Option<&[f64]>, x: f32, y: f32, even_odd: bool, line: bool) -> bool {
+        careful(|| self.contains_now(steps, x, y, even_odd, line)).is_some()
+    }
+
+    fn contains_now(&self, steps: Option<&[f64]>, x: f32, y: f32, even_odd: bool, line: bool) -> Option<()> {
         let path = match steps {
             Some(s) => self.shape_of(s).finish(),
             None => self.path.finish(),
         };
         let path = if line { path.and_then(|p| self.outline(p)) } else { path };
-        let Some(path) = path.and_then(|p| p.transform(Transform::from_translate(0.5 - x, 0.5 - y))) else {
-            return false;
-        };
+        let path = path?.transform(Transform::from_translate(0.5 - x, 0.5 - y))?;
         let mut one = blank(1, 1);
         if let Some(mut m) = pixels_mut(&mut one) {
             let paint = Paint { anti_alias: false, ..Default::default() };
             m.fill_path(&path, &paint, rule(even_odd.into()), Transform::identity(), None);
         }
-        one.pixels[0] != 0
+        (one.pixels[0] != 0).then_some(())
     }
 
     // ---- Shapes ----
@@ -693,6 +708,10 @@ impl Canvas {
     /// left, top, width and height. The part is measured in units of which the
     /// picture has `natural`.
     pub fn draw_image(&mut self, picture: &Arc<Bitmap>, natural: (f64, f64), from: [f64; 4], to: [f64; 4]) {
+        careful(|| Some(self.draw_part(picture, natural, from, to)));
+    }
+
+    fn draw_part(&mut self, picture: &Arc<Bitmap>, natural: (f64, f64), from: [f64; 4], to: [f64; 4]) {
         let (kx, ky) = (f64::from(picture.width) / natural.0, f64::from(picture.height) / natural.1);
         let mut s = [from[0] * kx, from[1] * ky, from[2] * kx, from[3] * ky];
         let mut d = to;
@@ -799,6 +818,10 @@ impl Canvas {
 
     /// `align` is the part of the width that lies before `x`.
     pub fn text(&mut self, fonts: &PageFonts, text: &str, at: (f64, f64), max: Option<f64>, how: (f32, u32, bool)) {
+        careful(|| Some(self.write_text(fonts, text, at, max, how)));
+    }
+
+    fn write_text(&mut self, fonts: &PageFonts, text: &str, at: (f64, f64), max: Option<f64>, how: (f32, u32, bool)) {
         let (align, baseline, for_lines) = how;
         let font = self.look.font.clone();
         let shaped = fonts.shape(text, &font);

@@ -1,6 +1,7 @@
 //! Style sheets: rules, media queries, cascade layers and the rule index.
 
 use super::background::{Image, Part};
+use super::motion::{Easing, Keyframe, Keyframes};
 use super::property::{Declaration, Property, parse_declaration};
 use super::selector::{Key, Reach, Selector, Traits, parse_list};
 use super::syntax::{Cv, parse_values, scan_until, split_commas, strip_comments, words};
@@ -41,6 +42,9 @@ pub struct Stylesheet {
     /// Selectors with `:hover` or `:focus`, as `(rule, selector)`.
     dynamic: Vec<(u32, u16)>,
     pub fonts: Vec<FontFace>,
+    pub keyframes: Vec<(Box<str>, Arc<Keyframes>)>,
+    /// Something in here moves by itself or when it changes.
+    pub moves: bool,
     /// Registered custom properties.
     pub registered: Vec<Registered>,
     pub traits: Traits,
@@ -412,6 +416,53 @@ fn font_face(body: &str) -> Option<FontFace> {
     (!f.family.is_empty() && !f.sources.is_empty()).then_some(f)
 }
 
+/// `from { … } 50%, 60% { … }`
+fn keyframes(body: &str) -> Keyframes {
+    let mut out: Keyframes = Vec::new();
+    let mut pos = 0;
+    while pos < body.len() && out.len() < 1000 {
+        let open = scan_until(body, pos, b"{}");
+        if body.as_bytes().get(open) != Some(&b'{') {
+            break;
+        }
+        let close = scan_until(body, open + 1, b"}");
+        let places = body[pos..open].split(',').filter_map(|p| match p.trim() {
+            p if p.eq_ignore_ascii_case("from") => Some(0.0),
+            p if p.eq_ignore_ascii_case("to") => Some(1.0),
+            p => p.strip_suffix('%')?.trim().parse().ok().map(|v: f32| v / 100.0).filter(|v| (0.0..=1.0).contains(v)),
+        });
+        let mut easing = None;
+        let mut values: Vec<(Box<str>, Box<str>)> = Vec::new();
+        let inner = &body[open + 1..close];
+        let mut at = 0;
+        while at < inner.len() {
+            let end = scan_until(inner, at, b";");
+            if let Some((name, value)) = inner[at..end].split_once(':') {
+                let (name, value) = (name.trim(), value.trim());
+                let name = if name.starts_with("--") { name.to_string() } else { name.to_ascii_lowercase() };
+                if name.ends_with("animation-timing-function") {
+                    easing = parse_values(value).first().and_then(Easing::parse);
+                } else if !value.ends_with("!important") {
+                    values.push((name.into(), value.into()));
+                }
+            }
+            at = end + 1;
+        }
+        for at in places {
+            match out.iter_mut().find(|k| k.at == at) {
+                Some(k) => {
+                    k.values.extend(values.iter().cloned());
+                    k.easing = easing.clone().or(k.easing.take());
+                }
+                None => out.push(Keyframe { at, easing: easing.clone(), values: values.clone() }),
+            }
+        }
+        pos = close + 1;
+    }
+    out.sort_by(|a, b| a.at.total_cmp(&b.at));
+    out
+}
+
 impl Stylesheet {
     /// `base` is what relative addresses inside the sheet refer to.
     pub fn parse(src: &str, base: Option<&Url>) -> Stylesheet {
@@ -492,7 +543,11 @@ impl Stylesheet {
                     });
                 }
                 "font-face" => self.fonts.extend(font_face(body)),
-                _ => {} // @keyframes, @container… come later
+                "keyframes" | "-webkit-keyframes" => {
+                    let name = args.trim().trim_matches(['"', '\'']);
+                    self.keyframes.push((name.into(), Arc::new(keyframes(body))));
+                }
+                _ => {} // @container… come later
             }
         }
     }
@@ -547,6 +602,7 @@ impl Stylesheet {
         if declarations.is_empty() {
             return;
         }
+        self.moves |= declarations.iter().any(|d| matches!(d.property, Property::Motion(_)));
         let has_important = declarations.iter().any(|d| d.important);
         self.rules.push(Rule { selectors, declarations, media, layer: layer.unwrap_or(u16::MAX), has_important });
     }

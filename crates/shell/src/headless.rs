@@ -97,6 +97,9 @@ impl Browser {
 
     fn wait(&mut self, tab: &mut Tab, o: &Options) -> Result<(), String> {
         let (start, mut loaded, mut scripted) = (Instant::now(), false, false);
+        // Animations may go on for ever: only so much time for pictures alone.
+        let mut last = Instant::now();
+        let enough = Duration::from_millis(o.patience * 4 + 500);
         while start.elapsed() < Duration::from_secs(20) {
             let wait = match (loaded, scripted) {
                 (false, _) => Duration::from_secs(20).saturating_sub(start.elapsed()),
@@ -114,8 +117,15 @@ impl Browser {
             match m {
                 ToBrowser::Frame { tab: id, doc, buffer, half } => {
                     self.screen.frame(e.site, id, doc, buffer, half);
+                    if loaded && last.elapsed() > enough {
+                        break;
+                    }
+                    continue;
                 }
-                ToBrowser::Look { tab: id, look, .. } if id == tab.id => tab.look = look,
+                ToBrowser::Look { tab: id, look, .. } if id == tab.id => {
+                    tab.look = look;
+                    continue;
+                }
                 ToBrowser::Event { tab: id, event, .. } if id == tab.id => match event {
                     TabEvent::Opened { scripted: s } => scripted = s,
                     TabEvent::Loaded => loaded = true,
@@ -131,6 +141,7 @@ impl Browser {
                 },
                 _ => {}
             }
+            last = Instant::now();
         }
         Ok(())
     }

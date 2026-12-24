@@ -6,7 +6,7 @@ use resvg::{tiny_skia, usvg};
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
 /// A compressed image with known dimensions.
 #[derive(Debug)]
@@ -20,6 +20,8 @@ pub struct ImageData {
     pub height: u32,
     /// Set if this is no file but a drawing that a script goes on changing.
     live: Option<Live>,
+    /// A picture of something that moves: there is no time to wait for it.
+    hurry: bool,
 }
 
 #[derive(Debug, Default)]
@@ -62,6 +64,7 @@ impl ImageData {
                 width,
                 height,
                 live: None,
+                hurry: false,
             });
         }
         let mut d = reader(&bytes)?.into_decoder().ok()?;
@@ -75,13 +78,33 @@ impl ImageData {
             return None;
         }
         bytes.shrink_to_fit();
-        Some(ImageData { id: NEXT.fetch_add(1, Ordering::Relaxed), bytes, vector: false, width, height, live: None })
+        Some(ImageData {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            bytes,
+            vector: false,
+            width,
+            height,
+            live: None,
+            hurry: false,
+        })
+    }
+
+    pub fn hurried(self, hurry: bool) -> ImageData {
+        ImageData { hurry, ..self }
     }
 
     /// A drawing, empty at first.
     pub fn live(width: u32, height: u32) -> ImageData {
         let live = Some(Live::default());
-        ImageData { id: NEXT.fetch_add(1, Ordering::Relaxed), bytes: Vec::new(), vector: false, width, height, live }
+        ImageData {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            bytes: Vec::new(),
+            vector: false,
+            width,
+            height,
+            live,
+            hurry: false,
+        }
     }
 
     /// Replaces the pixels of a drawing.
@@ -268,6 +291,7 @@ pub fn encode_png(width: u32, height: u32, pixels: &[u32]) -> Result<Vec<u8>, St
 type Key = (u64, u32, u32);
 
 struct Entry {
+    image: Weak<ImageData>,
     bitmap: Option<Arc<Bitmap>>,
     last_used: u64,
 }
@@ -337,10 +361,11 @@ impl ImageCache {
             return e.bitmap.clone();
         }
         let wake = self.wake.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let Some(wake) = wake else {
+        let small = u64::from(w) * u64::from(h) <= 256 * 256;
+        let Some(wake) = wake.filter(|_| !(img.hurry && small)) else {
             drop(s);
             let b = img.decode(w, h).map(Arc::new);
-            self.insert(key, b.clone());
+            self.insert(img, key, b.clone());
             return b;
         };
         if s.pending.insert(key) {
@@ -371,7 +396,7 @@ impl ImageCache {
         }
         let decode = || img.decode(w, h);
         let b = std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).ok().flatten().map(Arc::new);
-        self.insert((img.id, w, h), b.clone());
+        self.insert(img, (img.id, w, h), b.clone());
         b
     }
 
@@ -382,7 +407,7 @@ impl ImageCache {
             if let Some((key, img)) = s.queue.pop() {
                 drop(s);
                 let bitmap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| img.decode(key.1, key.2)));
-                self.insert(key, bitmap.ok().flatten().map(Arc::new));
+                self.insert(&img, key, bitmap.ok().flatten().map(Arc::new));
                 wake();
                 s = self.lock();
                 continue;
@@ -397,13 +422,20 @@ impl ImageCache {
         }
     }
 
-    fn insert(&self, key: Key, bitmap: Option<Arc<Bitmap>>) {
+    fn insert(&self, image: &Arc<ImageData>, key: Key, bitmap: Option<Arc<Bitmap>>) {
         let mut s = self.lock();
         s.pending.remove(&key);
         s.bytes += bitmap.as_ref().map_or(0, |b| b.pixels.len() * 4);
         s.clock += 1;
         let last_used = s.clock;
-        if let Some(old) = s.entries.insert(key, Entry { bitmap, last_used }) {
+        if last_used % 16 == 0 {
+            // Nobody will ask for these again.
+            s.entries.retain(|_, e| e.image.strong_count() > 0);
+            s.bytes = s.entries.values().filter_map(|e| e.bitmap.as_ref()).map(|b| b.pixels.len() * 4).sum();
+            s.bytes += bitmap.as_ref().map_or(0, |b| b.pixels.len() * 4);
+        }
+        let image = Arc::downgrade(image);
+        if let Some(old) = s.entries.insert(key, Entry { image, bitmap, last_used }) {
             s.bytes -= old.bitmap.map_or(0, |b| b.pixels.len() * 4);
         }
         while s.bytes > self.budget && s.entries.len() > 1 {

@@ -8,7 +8,9 @@ use crate::dom::{Document, NodeId};
 use crate::image::{ImageCache, ImageData};
 use crate::layout::Scrolls;
 use crate::layout::{Kept, Layout, Resources, image_source, layout, layout_again};
+use crate::motion::Animator;
 use crate::net::{Error, Kind, Net, Post, Request, Response};
+use crate::script;
 use crate::select::Text;
 use crate::state::State;
 use crate::store::{Fetched, Site, Store};
@@ -503,7 +505,16 @@ impl Page {
     }
 
     pub fn styles(&self, v: Viewport, state: &State) -> StyleTree {
-        style::compute_again(&self.doc, &self.scopes(v), v, state, None).0
+        // Where scripts run, animations are about to begin; elsewhere they are
+        // shown as they end.
+        let mut animator = Animator::default();
+        let animator = script::is_needed(self).then_some(&mut animator);
+        style::compute_again(&self.doc, &self.scopes(v), v, state, None, animator).0
+    }
+
+    /// Whether anything moves without a script doing it.
+    pub fn moves(&self) -> bool {
+        self.all_sheets().any(|(s, _)| s.moves)
     }
 
     fn all_sheets(&self) -> impl Iterator<Item = &(Arc<Stylesheet>, MediaQuery)> {
@@ -521,10 +532,10 @@ impl Page {
         &self,
         v: Viewport,
         state: &State,
-        before: &StyleTree,
-        dirty: &style::Dirty,
+        before: Option<(&StyleTree, &style::Dirty)>,
+        animator: &mut Animator,
     ) -> (StyleTree, Vec<NodeId>) {
-        style::compute_again(&self.doc, &self.scopes(v), v, state, Some((before, dirty)))
+        style::compute_again(&self.doc, &self.scopes(v), v, state, before, Some(animator))
     }
 
     /// What the selectors of the page look at.
