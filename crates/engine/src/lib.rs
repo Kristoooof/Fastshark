@@ -8,6 +8,8 @@ pub mod cache;
 pub mod canvas;
 pub mod cookies;
 pub mod css;
+pub mod database;
+pub mod depot;
 pub mod dom;
 pub mod downloads;
 mod effects;

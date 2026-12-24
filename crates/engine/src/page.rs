@@ -37,6 +37,8 @@ pub struct Engine {
     pub net: Net,
     /// `localStorage` of all sites.
     pub storage: Arc<crate::script::storage::Storage>,
+    /// Files of databases.
+    pub depot: Arc<crate::depot::Depot>,
 }
 
 impl Engine {
@@ -52,6 +54,7 @@ impl Engine {
             store: Store::default(),
             net: Net::default(),
             storage: Arc::default(),
+            depot: Arc::default(),
         }
     }
 }

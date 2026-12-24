@@ -68,6 +68,11 @@ struct Post {
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
+/// A number that no other thread of the process gets.
+pub fn next_id() -> u64 {
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 fn post() -> MutexGuard<'static, Post> {
     static POST: LazyLock<Mutex<Post>> = LazyLock::new(Mutex::default);
     POST.lock().unwrap_or_else(PoisonError::into_inner)
@@ -144,7 +149,7 @@ fn worker(vm: &mut Vm, c: Call) -> Res {
     if url.scheme() == "blob" && file.is_none() {
         return Ok(num(0));
     }
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let id = next_id();
     // Requests of a script without an address of its own count as the page's.
     let base = if own { w.url.clone() } else { url.clone() };
     let empty = Arc::new(html::parse(""));
@@ -220,7 +225,7 @@ fn import_now(vm: &mut Vm, c: Call) -> Res {
 // ---- Ports and channels ----
 
 fn new_ports(vm: &mut Vm, _: Call) -> Res {
-    let (a, b) = (NEXT.fetch_add(1, Ordering::Relaxed), NEXT.fetch_add(1, Ordering::Relaxed));
+    let (a, b) = (next_id(), next_id());
     let mut p = post();
     p.ports.insert(a, Port { other: b, owner: None, waiting: Vec::new() });
     p.ports.insert(b, Port { other: a, owner: None, waiting: Vec::new() });
@@ -274,7 +279,7 @@ fn send_port(vm: &mut Vm, c: Call) -> Res {
 fn open_channel(vm: &mut Vm, c: Call) -> Res {
     let name = arg_text(vm, c, 0)?;
     let w = world(vm);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let id = next_id();
     let name = (w.page.site.partition.to_string(), w.url.origin().ascii_serialization(), name);
     post().channels.push(Channel { name, id, owner: w.inbox.clone() });
     Ok(num(id))

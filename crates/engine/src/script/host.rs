@@ -1437,11 +1437,15 @@ fn area(vm: &mut Vm, o: &Value) -> Option<(super::storage::Shared, String)> {
     };
     let w = world(vm);
     let store = if session { w.storage.clone() } else { w.engine.storage.clone() };
-    let origin = match w.url.scheme() {
-        "file" => w.url.as_str().split(['#', '?']).next().unwrap_or_default().to_string(),
-        _ => w.url.origin().ascii_serialization(),
-    };
-    Some((store, origin))
+    Some((store, storage_origin(&w.url)))
+}
+
+/// Under which name an address keeps things. Every local file is its own.
+pub fn storage_origin(url: &Url) -> String {
+    match url.scheme() {
+        "file" => url.as_str().split(['#', '?']).next().unwrap_or_default().to_string(),
+        _ => url.origin().ascii_serialization(),
+    }
 }
 
 fn key_text(vm: &Vm, key: Key) -> String {
@@ -1646,6 +1650,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
     vm.methods(o, super::canvas::NATIVES);
     vm.methods(o, super::motion::NATIVES);
     vm.methods(o, super::worker::NATIVES);
+    vm.methods(o, super::database::NATIVES);
     let w = world(vm);
     let language = w.engine.net.language.clone().unwrap_or_else(|| "en-US".into());
     let languages: Vec<Value> =

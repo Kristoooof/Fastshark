@@ -6,9 +6,12 @@
 //! started, and every request is held against that.
 
 use crate::os;
-use crate::proto::{Answer, Call, Hello, Kind, Open, Report, SocketAction, SocketEvent, TabInput, ToBrowser, ToSite};
+use crate::proto::{
+    Answer, Call, FileJob, Hello, Kind, Open, Report, SocketAction, SocketEvent, TabInput, ToBrowser, ToSite,
+};
 use crate::shared::Picture;
 use crate::wire::{self, Blob};
+use fastshark_engine::depot::{FileAnswer, FileCall};
 use fastshark_engine::net::{self, Fetch, Request};
 use fastshark_engine::script::storage::{Storage, StoreAnswer, StoreCall};
 use fastshark_engine::socket::{self, Action, Connect, Line, Listener};
@@ -351,7 +354,9 @@ impl Ear {
                 Answer::Text(String::new())
             }
             Call::Store { tab, call } if own(origin_of(&call)) => Answer::Stored(self.store(tab, call)),
-            Call::Get { ref page, .. } | Call::Fetch { ref page, .. } if own(&origin(page)) => {
+            Call::File { origin: ref asked, .. } if !own(asked) => Answer::Refused,
+            Call::Get { ref page, .. } | Call::Fetch { ref page, .. } if !own(&origin(page)) => Answer::Refused,
+            Call::Get { .. } | Call::Fetch { .. } | Call::File { .. } => {
                 let ticket = self.calls.enter(MAX_CALLS);
                 // A closed page must not live on until some server answers.
                 let (engine, site) = (self.engine.clone(), Arc::downgrade(site));
@@ -490,6 +495,22 @@ fn ask_network(engine: &Engine, call: Call) -> Answer {
                     opaque: f.opaque,
                 },
                 Err(e) => Answer::Failed(e),
+            }
+        }
+        Call::File { origin, job } => {
+            let job = match job {
+                FileJob::Names => FileCall::Names,
+                FileJob::Length(n) => FileCall::Length(n),
+                FileJob::Read { name, from, length } => FileCall::Read { name, from, length },
+                FileJob::Append(n, b) => FileCall::Append(n, b.0),
+                FileJob::Replace(n, b) => FileCall::Replace(n, b.0),
+                FileJob::Remove(n) => FileCall::Remove(n),
+            };
+            match engine.depot.call(&origin, job) {
+                FileAnswer::Names(n) => Answer::Names(n),
+                FileAnswer::Bytes(b) => Answer::Bytes(Blob(b)),
+                FileAnswer::Number(n) => Answer::Number(n),
+                FileAnswer::Failed => Answer::Failed(String::new()),
             }
         }
         _ => Answer::Refused,

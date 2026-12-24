@@ -68,10 +68,15 @@ pub fn fetch(sites: &Sites, profile: &Profile, to: &Navigation) -> Result<Arrive
                     ("site", s) => {
                         engine.net.cookies.clear(Some(s));
                         engine.storage.clear_site(Some(s));
+                        engine.depot.clear(|o| {
+                            fastshark_engine::Url::parse(o)
+                                .is_ok_and(|u| fastshark_engine::cookies::partition(&u) == *s)
+                        });
                     }
                     ("all", "cookies") => {
                         engine.net.cookies.clear(None);
                         engine.storage.clear_site(None);
+                        engine.depot.clear(|_| true);
                     }
                     ("all", "cache") => engine.net.cache.iter().for_each(|c| c.clear()),
                     _ => {}

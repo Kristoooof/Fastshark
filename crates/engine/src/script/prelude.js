@@ -163,6 +163,8 @@ const report = error => {
   if (dispatch(window, e)) { if ($.worker) return $.toParent($.pack([message, e.filename, e.lineno, e.colno]), true); $.log('error', error instanceof Error ? 'Uncaught ' + (error.stack || message) : message); }
 };
 
+// Counts what listeners threw.
+let troubles = 0;
 const invoke = (t, e, state, capture, trusted) => {
   const list = t[LISTENERS] && t[LISTENERS][e.type];
   const inline = !capture && handlerOf(t, e.type);
@@ -175,7 +177,7 @@ const invoke = (t, e, state, capture, trusted) => {
     try {
       if (typeof l.callback === 'function') l.callback.call(t, e);
       else l.callback.handleEvent(e);
-    } catch (x) { report(x); }
+    } catch (x) { troubles++; report(x); }
     if (trusted) $.jobs();
     if (state.now) break;
   }
@@ -185,7 +187,7 @@ const invoke = (t, e, state, capture, trusted) => {
       const r = e.type === 'error' && t === window ? inline.call(t, e.message, e.filename, e.lineno, e.colno, e.error) : inline.call(t, e);
       if (e.type === 'error' && t === window ? r === true : r === false) e.preventDefault();
       if (e.type === 'beforeunload' && r !== undefined && r !== null) e.preventDefault();
-    } catch (x) { if (e.type !== 'error') report(x); }
+    } catch (x) { troubles++; if (e.type !== 'error') report(x); }
     if (trusted) $.jobs();
   }
 };
@@ -232,11 +234,12 @@ const shadyDispatch = (target, e, trusted) => {
   return !state.prevented;
 };
 
-const dispatch = (target, e, trusted) => {
+// `way` is where an event goes that is not about nodes.
+const dispatch = (target, e, trusted, way) => {
   if ($.isNode(target) && $.hasShadows()) return shadyDispatch(target, e, trusted);
   const state = e[S];
   state.target = target;
-  const path = [target];
+  const path = way || [target];
   if ($.isNode(target)) {
     for (let n = target; (n = n.parentNode);) path.push(n);
     if (path[path.length - 1] === doc && e.type !== 'load') path.push(window);
@@ -2429,6 +2432,347 @@ constants(WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
 handlers(WebSocket.prototype, 'open message error close');
 tagged(WebSocket); expose(WebSocket);
 $.socketEvent = (id, kind, a, b, c) => { const s = SOCKETS.get(id); if (s) s[TELL](kind, a, b, c); };
+
+// ---- IndexedDB ----
+
+const failure = (name, message) => new DOMException(message, name);
+const keyOf = v => { const k = $.dbKey(v); if (k === null) throw failure('DataError', 'The parameter is not a valid key.'); return k; };
+const pathOf = p => { // Checks a key path and returns it as text for the file.
+  if (p === null || p === undefined) return '';
+  const all = Array.isArray(p) ? p.map(String) : String(p);
+  for (const one of Array.isArray(all) ? all : [all]) if (one !== '' && !/^[\p{L}_$][\p{L}\p{N}_$]*(\.[\p{L}_$][\p{L}\p{N}_$]*)*$/u.test(one)) throw failure('SyntaxError', 'The keyPath argument contains an invalid key path.');
+  if (Array.isArray(all) && !all.length) throw failure('SyntaxError', 'The keyPath argument contains an invalid key path.');
+  return JSON.stringify(all);
+};
+const NONE = Symbol('none');
+const along = (v, path) => {
+  if (Array.isArray(path)) { const out = []; for (const p of path) { const x = along(v, p); if (x === NONE) return NONE; out.push(x); } return out; }
+  if (path === '') return v;
+  for (const k of path.split('.')) {
+    if (typeof v === 'string' && k === 'length') { v = v.length; continue; }
+    if (v instanceof Blob && (k === 'size' || k === 'type') || v instanceof File && (k === 'name' || k === 'lastModified')) { v = v[k]; continue; }
+    if (v === null || typeof v !== 'object' || !Object.hasOwn(v, k) && !(Array.isArray(v) && k === 'length')) return NONE;
+    v = v[k]; if (v === undefined) return NONE;
+  }
+  return v;
+};
+const keysIn = (v, index) => { // The keys of a value in an index, as [index, key, …].
+  const k = along(v, index.path); if (k === NONE) return [];
+  if (index.multi && Array.isArray(k)) { const seen = []; for (const x of k) { const b = $.dbKey(x); if (b !== null && !seen.some(s => !$.dbCompare(s, b))) seen.push(b); } return seen; }
+  const b = $.dbKey(k); return b === null ? [] : [b];
+};
+class IDBKeyRange {
+  constructor(k, a, b, c, d) { if (k !== S) illegal(); hidden(this, S, [a, c, b, d]); }
+  get lower() { const [a] = this[S]; return a === null ? undefined : $.dbUnkey(a); } get upper() { const b = this[S][2]; return b === null ? undefined : $.dbUnkey(b); }
+  get lowerOpen() { return this[S][1]; } get upperOpen() { return this[S][3]; }
+  includes(v) { const k = keyOf(v), [a, ao, b, bo] = this[S], x = a === null ? 1 : $.dbCompare(k, a), y = b === null ? -1 : $.dbCompare(k, b); return (x > 0 || !x && !ao) && (y < 0 || !y && !bo); }
+  static only(v) { const k = keyOf(v); return new IDBKeyRange(S, k, k, false, false); }
+  static lowerBound(v, open = false) { return new IDBKeyRange(S, keyOf(v), null, !!open, true); }
+  static upperBound(v, open = false) { return new IDBKeyRange(S, null, keyOf(v), true, !!open); }
+  static bound(a, b, ao = false, bo = false) { const x = keyOf(a), y = keyOf(b), c = $.dbCompare(x, y); if (c > 0 || !c && (ao || bo)) throw failure('DataError', 'The lower key is greater than the upper key.'); return new IDBKeyRange(S, x, y, !!ao, !!bo); }
+}
+const EVERYTHING = [null, false, null, false];
+const rangeOf = (v, needed) => {
+  if (v instanceof IDBKeyRange) { const [a, ao, b, bo] = v[S]; return [a, a !== null && ao, b, b !== null && bo]; }
+  if ((v === undefined || v === null) && !needed) return EVERYTHING;
+  const k = keyOf(v); return [k, false, k, false];
+};
+class DOMStringList extends Array { item(i) { return this[i] === undefined ? null : this[i]; } contains(s) { return this.includes(String(s)); } static get [Symbol.species]() { return Array; } }
+const strings = l => DOMStringList.from([...l].sort((a, b) => a < b ? -1 : a > b ? 1 : 0));
+eventClass('IDBVersionChangeEvent', Event, { oldVersion: 0, newVersion: null });
+const { IDBVersionChangeEvent } = window;
+
+class IDBRequest extends EventTarget {
+  constructor(k, source, transaction) { super(); if (k !== S) illegal(); hidden(this, S, { state: 'pending', result: undefined, error: null, source, transaction }); }
+  get result() { const s = this[S]; if (s.state === 'pending') throw failure('InvalidStateError', 'The request has not finished.'); return s.result; }
+  get error() { const s = this[S]; if (s.state === 'pending') throw failure('InvalidStateError', 'The request has not finished.'); return s.error; }
+  get readyState() { return this[S].state; } get source() { return this[S].source; } get transaction() { return this[S].transaction; }
+}
+class IDBOpenDBRequest extends IDBRequest {}
+handlers(IDBRequest.prototype, 'success error'); handlers(IDBOpenDBRequest.prototype, 'blocked upgradeneeded');
+const settled = (r, result, error = null) => { const s = r[S]; s.state = 'done'; s.result = result; s.error = error; };
+
+const TRANSACTIONS = new Map(), CONNECTIONS = new Map(), OPENING = new Map();
+class IDBTransaction extends EventTarget {
+  constructor(k, db, names, mode, options = {}) {
+    super(); if (k !== S) illegal();
+    // `active`: requests may be made now. `queue`: those that are not done yet.
+    hidden(this, S, { db, names, mode, durability: options.durability || 'default', id: 0, active: true, started: false, finished: false, committing: false, error: null, queue: [], stores: new Map() });
+  }
+  get db() { return this[S].db; } get mode() { return this[S].mode; } get durability() { return this[S].durability; } get error() { return this[S].error; }
+  get objectStoreNames() { return strings(this[S].mode === 'versionchange' ? this[S].db[S].stores.keys() : this[S].names); }
+  objectStore(name) {
+    const s = this[S]; name = String(name);
+    if (s.finished) throw failure('InvalidStateError', 'The transaction has finished.');
+    const about = s.db[S].stores.get(name);
+    if (!about || s.mode !== 'versionchange' && !s.names.includes(name)) throw failure('NotFoundError', 'The specified object store was not found.');
+    return storeOf(this, about);
+  }
+  abort() { const s = this[S]; if (s.finished || s.committing) throw failure('InvalidStateError', 'The transaction has finished.'); abandon(this, null); }
+  commit() { const s = this[S]; if (!s.active) throw failure('InvalidStateError', 'The transaction is not active.'); s.active = false; s.committing = true; }
+}
+handlers(IDBTransaction.prototype, 'abort complete error');
+const storeOf = (t, about) => { const all = t[S].stores; let o = all.get(about); if (!o) all.set(about, o = new IDBObjectStore(S, t, about)); return o; };
+// Requests bubble: transaction, then database.
+const tell = (target, e, ...above) => {
+  const before = troubles, r = dispatch(target, trust(e), true, [target, ...above.filter(Boolean)]);
+  threw = troubles !== before; return r;
+};
+let threw = false;
+const ask = (t, source, work) => {
+  const s = t[S]; if (!s.active) throw failure('TransactionInactiveError', s.finished ? 'The transaction has finished.' : 'The transaction is not active.');
+  const r = new IDBRequest(S, source, t); s.queue.push([r, work]); return r;
+};
+const mustWrite = t => { if (t[S].mode === 'readonly') throw failure('ReadOnlyError', 'The transaction is read-only.'); };
+const abandon = (t, error) => {
+  const s = t[S]; if (s.finished) return;
+  s.finished = true; s.active = false; s.error = error; TRANSACTIONS.delete(s.id);
+  try { $.dbFinish(s.db.name, s.id, false); } catch {}
+  const db = s.db[S], upgrade = s.mode === 'versionchange';
+  if (upgrade) { loadStores(s.db); db.version = s.before; db.closed = true; db.upgrade = null; }
+  const left = s.queue; s.queue = [];
+  $.task(() => {
+    for (const [r] of left) { settled(r, undefined, failure('AbortError', 'The transaction was aborted.')); tell(r, new Event('error', { bubbles: true, cancelable: true }), t, s.db); }
+    tell(t, new Event('abort', { bubbles: true }), s.db);
+    if (upgrade) { const r = s.request; settled(r, undefined, failure('AbortError', 'The transaction was aborted.')); r[S].transaction = null; dropConnection(s.db); tell(r, new Event('error', { bubbles: true, cancelable: true })); } else leaveIfDone(s.db);
+  });
+};
+// Does the requests of a transaction one after the other, and commits it when
+// there are no more.
+const pump = t => {
+  const s = t[S], until = now() + 8;
+  if (s.finished || !s.started) return;
+  s.active = false;
+  while (s.queue.length) {
+    const [r, work] = s.queue.shift();
+    let e, result, error = null;
+    try { result = work(); } catch (x) { error = x; }
+    settled(r, result, error);
+    s.active = !s.committing;
+    if (error) e = !tell(r, new Event('error', { bubbles: true, cancelable: true }), t, s.db); else tell(r, new Event('success'), t, s.db);
+    const bad = threw; $.jobs(); s.active = false;
+    if (s.finished) return;
+    if (bad) return abandon(t, failure('AbortError', 'Uncaught exception in event handler.'));
+    if (error && !e) return abandon(t, error);
+    if (now() > until) { $.task(() => pump(t)); return; }
+  }
+  finishUp(t);
+};
+const finishUp = t => {
+  const s = t[S]; let error = null;
+  s.finished = true; TRANSACTIONS.delete(s.id);
+  try { $.dbFinish(s.db.name, s.id, true); } catch (x) { error = x; }
+  const db = s.db[S], upgrade = s.mode === 'versionchange';
+  if (error) { s.finished = false; return abandon(t, error); }
+  if (upgrade) db.upgrade = null;
+  tell(t, new Event('complete'), s.db);
+  if (!upgrade) { leaveIfDone(s.db); return; }
+  const r = s.request; r[S].transaction = null;
+  if (db.closed) { settled(r, undefined, failure('AbortError', 'The connection was closed.')); dropConnection(s.db); tell(r, new Event('error', { bubbles: true, cancelable: true })); }
+  else tell(r, new Event('success'));
+};
+const loadStores = d => {
+  const s = d[S]; s.stores = new Map();
+  for (const [id, name, path, auto, indexes] of $.dbStores(d.name)) s.stores.set(name, { id, name, path: path ? JSON.parse(path) : null, auto, indexes: new Map(indexes.map(([id, name, path, unique, multi]) => [name, { id, name, path: JSON.parse(path), unique, multi }])) });
+};
+const leaveIfDone = d => { if (d[S].closing && ![...TRANSACTIONS.values()].some(t => t[S].db === d)) dropConnection(d); };
+const dropConnection = d => { const s = d[S]; if (!s.gone) { s.gone = true; CONNECTIONS.delete(s.id); $.dbClose(d.name, s.id); } };
+
+class IDBDatabase extends EventTarget {
+  constructor(k, name, version, id) { super(); if (k !== S) illegal(); Object.defineProperty(this, 'name', { value: name, enumerable: true }); hidden(this, S, { version, id, stores: new Map(), closed: false, closing: false, gone: false, upgrade: null }); loadStores(this); CONNECTIONS.set(id, this); }
+  get version() { return this[S].version; } get objectStoreNames() { return strings(this[S].stores.keys()); }
+  transaction(names, mode = 'readonly', options) {
+    const s = this[S];
+    if (s.upgrade) throw failure('InvalidStateError', 'A version change transaction is running.');
+    if (s.closed) throw failure('InvalidStateError', 'The database connection is closing.');
+    names = typeof names === 'string' ? [names] : [...new Set([...names].map(String))];
+    if (names.some(n => !s.stores.has(n))) throw failure('NotFoundError', 'One of the specified object stores was not found.');
+    if (!names.length) throw failure('InvalidAccessError', 'The storeNames parameter was empty.');
+    if (mode !== 'readonly' && mode !== 'readwrite') throw new TypeError(`The provided value '${mode}' is not a valid enum value of type IDBTransactionMode.`);
+    const t = new IDBTransaction(S, this, names, mode, options);
+    t[S].id = $.dbBegin(this.name, s.id, names, mode === 'readwrite'); TRANSACTIONS.set(t[S].id, t);
+    // It is active until the script that made it is done.
+    $.task(() => { t[S].active = false; });
+    return t;
+  }
+  createObjectStore(name, o = {}) {
+    const s = this[S], t = s.upgrade; name = String(name); o = o || {};
+    if (!t) throw failure('InvalidStateError', 'The database is not running a version change transaction.');
+    if (!t[S].active) throw failure('TransactionInactiveError', 'The transaction is not active.');
+    const text = pathOf(o.keyPath), path = text ? JSON.parse(text) : null;
+    if (s.stores.has(name)) throw failure('ConstraintError', 'An object store with the specified name already exists.');
+    if (o.autoIncrement && (path === '' || Array.isArray(path))) throw failure('InvalidAccessError', 'The autoIncrement option was set but the keyPath option was empty or an array.');
+    const about = { id: $.dbChange(this.name, t[S].id, 'addStore', name, text, !!o.autoIncrement), name, path, auto: !!o.autoIncrement, indexes: new Map() };
+    s.stores.set(name, about); return storeOf(t, about);
+  }
+  deleteObjectStore(name) {
+    const s = this[S], t = s.upgrade, about = s.stores.get(name = String(name));
+    if (!t) throw failure('InvalidStateError', 'The database is not running a version change transaction.');
+    if (!t[S].active) throw failure('TransactionInactiveError', 'The transaction is not active.');
+    if (!about) throw failure('NotFoundError', 'The specified object store was not found.');
+    s.stores.delete(name); about.deleted = true;
+    // Requests before this one still see it.
+    later(t, () => $.dbChange(this.name, t[S].id, 'dropStore', about.id));
+  }
+  close() { const s = this[S]; if (s.closed) return; s.closed = s.closing = true; leaveIfDone(this); }
+}
+handlers(IDBDatabase.prototype, 'abort close error versionchange');
+const later = (t, work) => { if (t[S].queue.length) { const r = new IDBRequest(S, null, t); t[S].queue.push([r, work]); } else work(); };
+
+const checked = o => { const a = o[S].about, s = o[S].store ? o[S].store[S].about : a; if (a.deleted || s.deleted) throw failure('InvalidStateError', 'The object store or index has been deleted.'); };
+const DIRECTIONS = ['next', 'nextunique', 'prev', 'prevunique'];
+const valueAt = (t, store, key) => { const b = $.dbGet(t.db.name, t[S].id, store, key); return b === undefined ? undefined : $.unpack(b, reviver([])); };
+// What stores and indexes have in common.
+class Source {
+  get name() { return this[S].about.name; } get keyPath() { const p = this[S].about.path; return Array.isArray(p) ? p.slice() : p; }
+  set name(v) {
+    const { t, about, store } = this[S], all = store ? store[S].about.indexes : t.db[S].stores; v = String(v); checked(this);
+    if (t[S].mode !== 'versionchange') throw failure('InvalidStateError', 'The database is not running a version change transaction.');
+    if (!t[S].active) throw failure('TransactionInactiveError', 'The transaction is not active.');
+    if (v === about.name) return; if (all.has(v)) throw failure('ConstraintError', 'The name is taken.');
+    if (store) $.dbChange(t.db.name, t[S].id, 'renameIndex', store[S].about.id, about.id, v); else $.dbChange(t.db.name, t[S].id, 'renameStore', about.id, v);
+    all.delete(about.name); about.name = v; all.set(v, about);
+  }
+  get(k) { return this[TELL](rangeOf(k, true), 1, l => l.length ? this[S].value(l[0]) : undefined); }
+  getKey(k) { return this[TELL](rangeOf(k, true), 1, l => l.length ? $.dbUnkey(l[0][1]) : undefined); }
+  getAll(q, n) { return this[TELL](rangeOf(q), n >>> 0, l => l.map(f => this[S].value(f))); }
+  getAllKeys(q, n) { return this[TELL](rangeOf(q), n >>> 0, l => l.map(f => $.dbUnkey(f[1]))); }
+  count(q) { const range = rangeOf(q), { t, at } = this[S]; checked(this); return ask(t, this, () => $.dbCount(t.db.name, t[S].id, ...at, range)); }
+  openCursor(q, d) { return openCursor(this, q, d, true); }
+  openKeyCursor(q, d) { return openCursor(this, q, d, false); }
+  [TELL](range, n, f) { const { t, at } = this[S]; checked(this); return ask(t, this, () => { const l = $.dbFind(t.db.name, t[S].id, ...at, range, null, null, false, false, n), out = []; for (let i = 0; i < l.length; i += 2) out.push([l[i], l[i + 1]]); return f(out); }); }
+}
+class IDBObjectStore extends Source {
+  constructor(k, t, about) { super(); if (k !== S) illegal(); hidden(this, S, { t, about, at: [about.id, null], store: null, indexes: new Map(), value: f => valueAt(t, about.id, f[1]) }); }
+  get transaction() { return this[S].t; } get autoIncrement() { return this[S].about.auto; } get indexNames() { return strings(this[S].about.indexes.keys()); }
+  put(v, k) { return store(this, v, k, false); } add(v, k) { return store(this, v, k, true); }
+  delete(k) { const range = rangeOf(k, true), { t, about } = this[S]; checked(this); mustWrite(t); return ask(t, this, () => $.dbRemove(t.db.name, t[S].id, about.id, range)); }
+  clear() { const { t, about } = this[S]; checked(this); mustWrite(t); return ask(t, this, () => $.dbRemove(t.db.name, t[S].id, about.id, EVERYTHING)); }
+  index(name) {
+    const { t, about, indexes } = this[S], i = about.indexes.get(String(name)); if (t[S].finished || about.deleted) throw failure('InvalidStateError', 'The transaction has finished.');
+    if (!i) throw failure('NotFoundError', 'The specified index was not found.');
+    let o = indexes.get(i); if (!o) indexes.set(i, o = new IDBIndex(S, this, i)); return o;
+  }
+  createIndex(name, path, o = {}) {
+    const { t, about } = this[S]; name = String(name); o = o || {}; checked(this);
+    if (t[S].mode !== 'versionchange') throw failure('InvalidStateError', 'The database is not running a version change transaction.');
+    if (!t[S].active) throw failure('TransactionInactiveError', 'The transaction is not active.');
+    if (about.indexes.has(name)) throw failure('ConstraintError', 'An index with the specified name already exists.');
+    const text = pathOf(path === null || path === undefined ? String(path) : path), db = t.db.name, id = t[S].id;
+    const i = { id: 0, name, path: JSON.parse(text), unique: !!o.unique, multi: !!o.multiEntry };
+    if (i.multi && Array.isArray(i.path)) throw failure('InvalidAccessError', 'The keyPath argument was an array and the multiEntry option is true.');
+    i.id = $.dbChange(db, id, 'addIndex', about.id, name, text, i.unique, i.multi); about.indexes.set(name, i);
+    // What is there already gets its keys now.
+    const fill = () => { const l = $.dbFind(db, id, about.id, null, EVERYTHING, null, null, false, false, 0); for (let n = 0; n < l.length; n += 2) { const keys = keysIn(valueAt(t, about.id, l[n]), i); if (keys.length) $.dbFill(db, id, about.id, i.id, l[n], keys); } };
+    if (t[S].queue.length || $.dbCount(db, id, about.id, null, EVERYTHING)) { const r = new IDBRequest(S, null, t); t[S].queue.push([r, fill]); }
+    return this.index(name);
+  }
+  deleteIndex(name) {
+    const { t, about } = this[S], i = about.indexes.get(name = String(name)); checked(this);
+    if (t[S].mode !== 'versionchange') throw failure('InvalidStateError', 'The database is not running a version change transaction.');
+    if (!t[S].active) throw failure('TransactionInactiveError', 'The transaction is not active.');
+    if (!i) throw failure('NotFoundError', 'The specified index was not found.');
+    about.indexes.delete(name); i.deleted = true; later(t, () => $.dbChange(t.db.name, t[S].id, 'dropIndex', about.id, i.id));
+  }
+}
+class IDBIndex extends Source {
+  constructor(k, store, about) { super(); if (k !== S) illegal(); const { t } = store[S], id = store[S].about.id; hidden(this, S, { t, about, store, at: [id, about.id], value: f => valueAt(t, id, f[1]) }); }
+  get objectStore() { return this[S].store; } get unique() { return this[S].about.unique; } get multiEntry() { return this[S].about.multi; }
+}
+const store = (o, v, k, only) => {
+  const { t, about } = o[S], s = t[S], { path } = about; checked(o); mustWrite(t);
+  if (!s.active) throw failure('TransactionInactiveError', 'The transaction is not active.');
+  if (path !== null && k !== undefined) throw failure('DataError', 'The object store uses in-line keys and the key parameter was provided.');
+  if (path === null && k === undefined && !about.auto) throw failure('DataError', 'The object store uses out-of-line keys and has no key generator and the key parameter was not provided.');
+  let key = k === undefined ? null : keyOf(k), bytes = $.pack(v, describer([])), copy = path !== null || about.indexes.size ? $.unpack(bytes, reviver([])) : v, inject = false;
+  if (path !== null) {
+    const x = along(copy, path);
+    if (x === NONE) { if (!about.auto) throw failure('DataError', "Evaluating the object store's key path did not yield a value."); inject = true; if (copy === null || typeof copy !== 'object') throw failure('DataError', 'A generated key could not be inserted into the value.'); }
+    else { k = x; key = $.dbKey(x); if (key === null) throw failure('DataError', "Evaluating the object store's key path yielded a value that is not a valid key."); }
+  }
+  return ask(t, o, () => {
+    const db = t.db.name;
+    if (key === null) {
+      k = $.dbNextKey(db, s.id, about.id, undefined); key = $.dbKey(k);
+      if (inject) { let at = copy; const parts = path.split('.'), last = parts.pop(); for (const p of parts) at = Object.hasOwn(at, p) ? at[p] : at[p] = {}; at[last] = k; bytes = $.pack(copy, describer([])); }
+    } else if (about.auto && typeof k === 'number' && k >= 1) $.dbNextKey(db, s.id, about.id, k);
+    const list = []; for (const i of about.indexes.values()) for (const x of keysIn(copy, i)) list.push(i.id, x);
+    $.dbPut(db, s.id, about.id, key, bytes, list, only);
+    return $.dbUnkey(key);
+  });
+};
+class IDBCursor {
+  constructor(k, source, range, direction, r, full) { if (k !== S) illegal(); hidden(this, S, { source, range, direction, request: r, full, place: null, ready: false }); }
+  get source() { return this[S].source; } get direction() { return this[S].direction; } get request() { return this[S].request; }
+  get key() { return this[S].key; } get primaryKey() { return this[S].primary; }
+  continue(k) {
+    const s = this[S], b = k === undefined ? null : keyOf(k); waits(this);
+    if (b) { const c = $.dbCompare(b, s.place[0]); if (s.direction.startsWith('next') ? c <= 0 : c >= 0) throw failure('DataError', "The parameter is not ahead of the cursor's position."); }
+    goOn(this, 1, b);
+  }
+  advance(n) { n = n >>> 0; if (!n) throw new TypeError('A count argument with value 0 (zero) was supplied, must be greater than 0.'); waits(this); goOn(this, n, null); }
+  continuePrimaryKey(k, p) { const a = keyOf(k), b = keyOf(p); if (!(this.source instanceof IDBIndex) || this.direction.endsWith('unique')) throw failure('InvalidAccessError', 'The cursor does not support this.'); waits(this); goOn(this, 1, a, b); }
+  update(v) {
+    const { source, place, full } = this[S], o = source[S].store || source; mustWrite(source[S].t); waits(this); if (!full) throw failure('InvalidStateError', 'The cursor is a key cursor.');
+    const { about } = o[S];
+    if (about.path === null) return store(o, v, this.primaryKey, false);
+    const k = along(v, about.path), b = k === NONE ? null : $.dbKey(k); if (!b || $.dbCompare(b, place[1])) throw failure('DataError', "The effective object store of this cursor uses in-line keys and evaluating the key path of the value parameter results in a different value than the cursor's effective key.");
+    return store(o, v, undefined, false);
+  }
+  delete() { const { source, place, full } = this[S], o = source[S].store || source; mustWrite(source[S].t); waits(this); if (!full) throw failure('InvalidStateError', 'The cursor is a key cursor.'); const { t, about } = o[S]; return ask(t, this, () => $.dbRemove(t.db.name, t[S].id, about.id, [place[1], false, place[1], false])); }
+}
+class IDBCursorWithValue extends IDBCursor { get value() { const s = this[S]; if (!('value' in s)) s.value = s.source[S].value(s.place); return s.value; } set value(v) {} }
+const waits = c => { const s = c[S]; if (!s.source[S].t[S].active) throw failure('TransactionInactiveError', 'The transaction is not active.'); checked(s.source); if (!s.ready) throw failure('InvalidStateError', 'The cursor is being iterated or has iterated past its end.'); };
+const seek = (c, n, key, primary) => {
+  const s = c[S], { t, at } = s.source[S], back = s.direction.startsWith('prev'), unique = s.direction.endsWith('unique');
+  let range = s.range, after = s.place;
+  if (key) { range = range.slice(); if (back) { range[2] = key; range[3] = false; } else { range[0] = key; range[1] = false; } if (!primary) after = null; }
+  for (;;) {
+    const l = $.dbFind(t.db.name, t[S].id, ...at, range, after ? after[0] : null, after ? after[1] : null, back, unique, n);
+    if (l.length < 2 * n) { s.place = null; delete s.key; delete s.primary; delete s.value; return null; }
+    s.place = l.slice(-2);
+    if (primary) { const x = $.dbCompare(s.place[0], key), y = $.dbCompare(s.place[1], primary); if (back ? x > 0 || !x && y > 0 : x < 0 || !x && y < 0) { after = s.place; continue; } }
+    break;
+  }
+  s.key = $.dbUnkey(s.place[0]); s.primary = $.dbUnkey(s.place[1]); delete s.value;
+  // Later changes must not show through.
+  if (s.full) s.value = s.source[S].value(s.place);
+  s.ready = true; return c;
+};
+const goOn = (c, n, key, primary) => { const s = c[S], r = s.request, t = s.source[S].t; s.ready = false; r[S].state = 'pending'; t[S].queue.push([r, () => seek(c, n, key, primary)]); };
+const openCursor = (o, q, d = 'next', full) => {
+  const range = rangeOf(q); checked(o); if (!DIRECTIONS.includes(d)) throw new TypeError(`The provided value '${d}' is not a valid enum value of type IDBCursorDirection.`);
+  let c; const r = ask(o[S].t, o, () => seek(c, 1, null)); c = new (full ? IDBCursorWithValue : IDBCursor)(S, o, range, d, r, full); return r;
+};
+class IDBFactory {
+  open(name, version) {
+    need(arguments, 1); if (version !== undefined) { version = Math.trunc(+version); if (!(version >= 1 && version <= Number.MAX_SAFE_INTEGER)) throw new TypeError(version === 0 ? 'The version provided must not be 0.' : "Value is outside the 'unsigned long long' value range."); }
+    const r = new IDBOpenDBRequest(S, null, null); hidden(r, 'base', String(name)); OPENING.set($.dbOpen(String(name), version), r); return r;
+  }
+  deleteDatabase(name) { need(arguments, 1); const r = new IDBOpenDBRequest(S, null, null); OPENING.set($.dbDelete(String(name)), r); return r; }
+  databases() { return Promise.resolve($.dbNames().map(([name, version]) => ({ name, version }))); }
+  cmp(a, b) { need(arguments, 2); return $.dbCompare(keyOf(a), keyOf(b)); }
+}
+$.dbEvent = (kind, id, a, b, c, transaction) => {
+  if (kind === 'started') { const t = TRANSACTIONS.get(id); if (t) { t[S].started = true; pump(t); } return; }
+  if (kind === 'change') { const d = CONNECTIONS.get(id); if (d && !d[S].closed) tell(d, new IDBVersionChangeEvent('versionchange', { oldVersion: a, newVersion: b })); return; }
+  const r = OPENING.get(id); if (!r) return;
+  // Some left when they were asked to.
+  if (kind === 'blocked') { $.task(() => { if (OPENING.has(id)) tell(r, new IDBVersionChangeEvent('blocked', { oldVersion: a, newVersion: b })); }); return; }
+  OPENING.delete(id);
+  if (kind === 'refused') { settled(r, undefined, failure(a, a === 'VersionError' ? 'The requested version is less than the existing version.' : 'Internal error opening backing store for indexedDB.open.')); tell(r, new Event('error', { bubbles: true, cancelable: true })); return; }
+  if (kind === 'deleted') { settled(r, undefined); tell(r, new IDBVersionChangeEvent('success', { oldVersion: a, newVersion: null })); return; }
+  const d = new IDBDatabase(S, r.base, b, a); settled(r, d);
+  if (c === null) { tell(r, new Event('success')); return; }
+  const t = new IDBTransaction(S, d, [], 'versionchange');
+  Object.assign(t[S], { id: transaction, started: true, before: c, request: r }); TRANSACTIONS.set(transaction, t); d[S].upgrade = t; r[S].transaction = t;
+  tell(r, new IDBVersionChangeEvent('upgradeneeded', { oldVersion: c, newVersion: b }));
+  const bad = threw; $.jobs(); t[S].active = false;
+  if (bad) abandon(t, failure('AbortError', 'Uncaught exception in event handler.')); else pump(t);
+};
+[Source].forEach(c => { for (const k of Object.getOwnPropertyNames(c.prototype)) if (k !== 'constructor') for (const to of [IDBObjectStore, IDBIndex]) Object.defineProperty(to.prototype, k, Object.getOwnPropertyDescriptor(c.prototype, k)); });
+[IDBFactory, IDBKeyRange, IDBRequest, IDBOpenDBRequest, IDBDatabase, IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, DOMStringList].forEach(c => { tagged(c); expose(c); });
+Object.defineProperty(window, 'indexedDB', { value: new IDBFactory(), configurable: true, enumerable: true });
 
 // ---- Workers ----
 

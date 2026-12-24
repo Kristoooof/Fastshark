@@ -3,6 +3,7 @@
 //! does and gets back finished layouts, so a slow script never blocks it.
 
 mod canvas;
+mod database;
 mod host;
 mod load;
 mod motion;
@@ -239,6 +240,7 @@ pub(crate) enum Msg {
     /// A message of a script in another thread.
     Packed(worker::To, Vec<u8>),
     Socket(u64, socket::Event),
+    Database(crate::database::Happened),
 }
 
 /// A stylesheet with the element it comes from.
@@ -368,6 +370,10 @@ pub(crate) struct World {
     /// The number a worker has in the thread that made it.
     parent: Option<(u64, Sender<Msg>)>,
     leaving: bool,
+    /// Tells this thread apart from all others.
+    number: u64,
+    /// The databases of its origin, once it has asked for them.
+    tables: Option<Arc<crate::database::Origin>>,
     storage: storage::Shared,
 }
 
@@ -417,7 +423,7 @@ fn run(
     let dollar = vm.plain_object();
     vm.heap.make_unique(dollar);
     let page_moves = page.moves();
-    let w = World {
+    let mut w = World {
         dom: DomBuilder::from(page.doc.clone()),
         parts: page.parts().into_iter().map(|(node, key, sheets)| Part { node, key, sheets }).collect(),
         page,
@@ -494,11 +500,13 @@ fn run(
         sockets: HashMap::new(),
         parent: setup.worker.as_ref().map(|o| (o.id, o.parent.clone())),
         leaving: false,
+        number: worker::next_id(),
+        tables: None,
         storage: setup.storage,
     };
     vm.hold(Value::Obj(dollar));
     let traits = w.page.traits();
-    let w = World { traits, ..w };
+    w.traits = traits;
     vm.host = Some(Box::new(w));
     vm.trace_host = Some(trace);
     vm.collected = Some(collected);
@@ -1384,6 +1392,11 @@ fn receive(vm: &mut Vm, m: Msg) {
             }
         }),
         Msg::Socket(id, e) => host::socket_event(vm, id, e),
+        Msg::Database(h) => vm.enter(|vm| {
+            if let Err(e) = hook(vm, "dbEvent", &database::arguments(h)) {
+                report(vm, e);
+            }
+        }),
         Msg::Images => {
             world(vm).loading_images -= 1;
             images_arrived(vm);

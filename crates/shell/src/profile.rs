@@ -1,11 +1,12 @@
 //! What survives a restart: cookies, bookmarks and the disk cache.
 
 use fastshark_engine::cache::Cache;
+use fastshark_engine::depot::Depot;
 use fastshark_engine::{Engine, Url};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub struct Bookmark {
     pub url: Url,
@@ -63,6 +64,10 @@ impl Profile {
         engine.net.downloads.dir = dirs::download_dir().or_else(|| Some(dirs::home_dir()?.join("Downloads")));
         let bookmarks = Mutex::new(parse_bookmarks(&read("bookmarks.txt")));
         let lock = lock.try_lock().is_ok().then_some(lock);
+        // Two programs writing to the same files would destroy them.
+        if lock.is_some() {
+            engine.depot = Arc::new(Depot::in_folder(dir.join("databases")));
+        }
         Ok(Profile { dir: Some(dir), lock, bookmarks })
     }
 

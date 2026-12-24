@@ -68,6 +68,18 @@ wire!(enum ToSite {
     Close { tab }, Reply { id, answer }, Socket { id, event }, Report { id }, Ping, Crash, TryEscape { file, address, other },
 });
 
+/// See [`fastshark_engine::depot::FileCall`].
+#[derive(Debug)]
+pub enum FileJob {
+    Names,
+    Length(String),
+    Read { name: String, from: u64, length: u64 },
+    Append(String, Blob),
+    Replace(String, Blob),
+    Remove(String),
+}
+wire!(enum FileJob { Names, Length(n), Read { name, from, length }, Append(n, b), Replace(n, b), Remove(n) });
+
 /// What a script does with a WebSocket.
 #[derive(Debug)]
 pub enum SocketAction {
@@ -342,6 +354,11 @@ pub enum Call {
         text: String,
     },
     /// `tab` for `sessionStorage`.
+    /// Files of the databases of an origin.
+    File {
+        origin: String,
+        job: FileJob,
+    },
     Store {
         tab: Option<u64>,
         call: StoreCall,
@@ -350,7 +367,7 @@ pub enum Call {
 
 wire!(enum Call {
     Get { url, kind, page, reload }, Fetch { url, method, headers, body, credentials, cors, page, reload },
-    Cookies { page }, SetCookie { page, text }, Store { tab, call },
+    Cookies { page }, SetCookie { page, text }, Store { tab, call }, File { origin, job },
 });
 
 /// The kinds a page may ask for; documents are up to the browser.
@@ -390,13 +407,16 @@ pub enum Answer {
     },
     Failed(String),
     Text(String),
+    Names(Vec<String>),
+    Bytes(Blob),
+    Number(u64),
     Stored(StoreAnswer),
     Refused,
 }
 
 wire!(enum Answer {
     Got { url, status, content_type, body, fresh_for },
-    Fetched { url, redirected, status, status_text, headers, body, opaque }, Failed(s), Text(s), Stored(a), Refused,
+    Fetched { url, redirected, status, status_text, headers, body, opaque }, Failed(s), Text(s), Stored(a), Names(n), Bytes(b), Number(n), Refused,
 });
 
 /// Memory of one process, in bytes.

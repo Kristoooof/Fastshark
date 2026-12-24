@@ -4,12 +4,13 @@
 
 use crate::os;
 use crate::proto::{
-    Answer, Call, Cursor, Hello, Kind, Look, Open, Report, SocketAction, SocketEvent, TabEvent, TabInput, ToBrowser,
-    ToSite,
+    Answer, Call, Cursor, FileJob, Hello, Kind, Look, Open, Report, SocketAction, SocketEvent, TabEvent, TabInput,
+    ToBrowser, ToSite,
 };
 use crate::shared::Paper;
 use crate::wire::{self, Blob};
 use fastshark_engine::css::color::Color;
+use fastshark_engine::depot::{Depot, FileAnswer, FileCall};
 use fastshark_engine::dom::NodeId;
 use fastshark_engine::layout::Scrolls;
 use fastshark_engine::net::{self, Fetch, Fetched, Request, Response};
@@ -85,6 +86,23 @@ impl Client {
         let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
         if let Some(w) = waiting {
             let _ = w.send(answer);
+        }
+    }
+
+    fn file(&self, origin: &str, c: FileCall) -> FileAnswer {
+        let job = match c {
+            FileCall::Names => FileJob::Names,
+            FileCall::Length(n) => FileJob::Length(n),
+            FileCall::Read { name, from, length } => FileJob::Read { name, from, length },
+            FileCall::Append(n, b) => FileJob::Append(n, Blob(b)),
+            FileCall::Replace(n, b) => FileJob::Replace(n, Blob(b)),
+            FileCall::Remove(n) => FileJob::Remove(n),
+        };
+        match self.call(Call::File { origin: origin.into(), job }) {
+            Answer::Names(n) => FileAnswer::Names(n),
+            Answer::Bytes(b) => FileAnswer::Bytes(b.0),
+            Answer::Number(n) => FileAnswer::Number(n),
+            _ => FileAnswer::Failed,
         }
     }
 
@@ -315,6 +333,8 @@ impl Site {
         engine.net.remote = Some(Arc::new(Outside(client.clone())));
         let line = client.clone();
         engine.storage = Arc::new(Storage::remote(move |c| line.store(None, c)));
+        let line = client.clone();
+        engine.depot = Arc::new(Depot::remote(move |origin, c| line.file(origin, c)));
         if !hello.patient {
             let wake = Mutex::new(events.clone());
             engine.images.decode_in_background(move || {
