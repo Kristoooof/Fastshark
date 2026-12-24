@@ -123,10 +123,10 @@ szkriptekig önálló, és a lefordított, változatlan kódot az egy webhelyhez
 A Chromium száma itt sem teljesen igazságos (lásd fent). A sebességben ő nyer: a saját értelmező a Node gépi kódra fordítás nélküli
 módjánál is 2–9-szer lassabb. Ez a hétköznapi oldalakon alig látszik, a nagy alkalmazásokon igen; gyorsítása folyamatos feladat.
 
-### 5. Elszigetelés és stabilitás
+### 5. Elszigetelés és stabilitás – kész
 Webhelyenként külön folyamat korlátozott jogokkal, így egy hibás oldal nem viszi magával a böngészőt. Az egy webhelyhez
 tartozó lapok egy folyamatban vannak, tehát a közös tár megmarad.
-**Feltétel:** egy szándékosan összeomlasztott lap mellett a többi zavartalanul fut.
+**Feltétel:** egy szándékosan összeomlasztott lap mellett a többi zavartalanul fut. **Teljesül**, valódi Windowson is.
 
 ```
            ablak, hálózat, sütik, tárolók, letöltések            (a böngésző folyamata)

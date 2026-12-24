@@ -1,6 +1,6 @@
 {
   "most": 5,
-  "dolog": "A zárt környezet valódi Windowson is tart; végső ellenőrzés",
+  "dolog": "Az 5. lépés kész, a következő: webalkalmazások",
   "lepesek": [
     {
       "nev": "Alap",
@@ -25,7 +25,7 @@
     {
       "nev": "Elszigetelés és stabilitás",
       "suly": 10,
-      "kesz": 95
+      "kesz": 100
     },
     {
       "nev": "Webalkalmazások",
