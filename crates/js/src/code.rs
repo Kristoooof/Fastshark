@@ -479,6 +479,8 @@ pub struct Body {
     pub regexes: Vec<(Name, Name)>,
     /// Variables including parameters.
     pub locals: u32,
+    /// Values on the stack above them at most.
+    pub height: u32,
     /// Gets all further arguments as an array.
     pub rest: Option<u32>,
     pub local_names: Vec<Name>,
@@ -591,6 +593,11 @@ impl Code {
             Some(l) => l.full.get_or_init(|| crate::compiler::compile_skipped(self, l)).clone(),
             None => self.clone(),
         }
+    }
+
+    /// Not the outermost part of a script.
+    pub fn kind_is_function(&self) -> bool {
+        self.global_vars.is_empty() && self.global_lexicals.is_empty() && self.module.is_none()
     }
 
     pub fn is_arrow(&self) -> bool {

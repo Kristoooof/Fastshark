@@ -1,0 +1,2094 @@
+//! Turns the instructions of a function into machine code.
+//!
+//! While building, every variable and every value on the stack is known to be
+//! somewhere: as a plain number in a register, or in its usual place in
+//! memory, where the interpreter would have it. Guesses about types come from
+//! what the interpreter has seen. When one turns out wrong, everything goes
+//! back to its usual place and the interpreter goes on from there.
+
+use super::help::{self, Helper};
+use super::layout::Layout;
+use super::seen;
+use crate::code::{Op, Special};
+use crate::object::{Linked, Site};
+use crate::realm::k;
+use crate::value::Value as Js;
+use crate::vm::Vm;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::types::{F64, I8, I32, I64};
+use cranelift_codegen::ir::{AbiParam, Block, Function, InstBuilder, MemFlags, SigRef, Signature, Value};
+use cranelift_codegen::isa::{CallConv, TargetIsa};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use std::collections::BTreeMap;
+
+/// How the code came back.
+pub const REFUSED: i64 = 0;
+/// A guess was wrong; the interpreter goes on.
+pub const WRONG: i64 = 1;
+/// The interpreter goes on because it has to do the next instruction.
+pub const GO_ON: i64 = 2;
+pub const ERROR: i64 = 3;
+
+/// What is known about a value from one part of the code to the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ty {
+    Int,
+    Num,
+    Bool,
+    Obj,
+    Undefined,
+    Null,
+    /// In its usual place in memory.
+    Any,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum V {
+    Const(i32),
+    Int(Value),
+    Num(Value),
+    Bool(Value),
+    Obj(Value),
+    Undefined,
+    Null,
+    /// In its usual place, which owns it.
+    Mem,
+    /// A variable that is in memory. Never beyond an instruction that
+    /// changes the variable.
+    Local(u32),
+    /// One of the constants of the function.
+    Shared(u32),
+    /// Two words that somebody else owns.
+    Pair(Value, Value),
+}
+
+impl V {
+    fn ty(self) -> Ty {
+        match self {
+            V::Const(_) | V::Int(_) => Ty::Int,
+            V::Num(_) => Ty::Num,
+            V::Bool(_) => Ty::Bool,
+            V::Obj(_) => Ty::Obj,
+            V::Undefined => Ty::Undefined,
+            V::Null => Ty::Null,
+            _ => Ty::Any,
+        }
+    }
+
+    fn is_number(self) -> bool {
+        matches!(self, V::Const(_) | V::Int(_) | V::Num(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Var {
+    v: V,
+    /// Memory holds the same.
+    synced: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shape {
+    locals: Vec<(Ty, bool)>,
+    stack: Vec<Ty>,
+}
+
+fn join(a: Ty, b: Ty) -> Ty {
+    match (a, b) {
+        _ if a == b => a,
+        (Ty::Int, Ty::Num) | (Ty::Num, Ty::Int) => Ty::Num,
+        _ => Ty::Any,
+    }
+}
+
+impl Shape {
+    /// The most that holds for both.
+    fn join(&self, o: &Shape) -> Shape {
+        let locals = self.locals.iter().zip(&o.locals).map(|(a, b)| (join(a.0, b.0), a.1 && b.1));
+        Shape {
+            locals: locals.map(|(t, s)| (t, s || t == Ty::Any)).collect(),
+            stack: self.stack.iter().zip(&o.stack).map(|(a, b)| join(*a, *b)).collect(),
+        }
+    }
+}
+
+/// Everything that is the same for all functions.
+pub struct Target<'a> {
+    pub isa: &'a dyn TargetIsa,
+    pub layout: &'static Layout,
+}
+
+pub struct Exit {
+    block: Block,
+    pc: usize,
+    code: i64,
+    locals: Vec<Var>,
+    stack: Vec<V>,
+}
+
+struct Slots {
+    int: Option<Variable>,
+    num: Option<Variable>,
+}
+
+pub struct Builder<'a, 'b> {
+    b: FunctionBuilder<'b>,
+    vm: &'a Vm,
+    linked: &'a Linked,
+    ops: &'a [Op],
+    l: &'static Layout,
+    call_conv: CallConv,
+    sigs: Vec<(usize, SigRef)>,
+    seen: &'a dyn Fn(usize) -> u8,
+    /// Start of the instructions that are translated, and the end.
+    range: (usize, usize),
+
+    blocks: BTreeMap<usize, Block>,
+    /// What has to hold at the beginning of a block.
+    shapes: &'a mut BTreeMap<usize, Shape>,
+    /// Set if one of these was too much.
+    weaker: bool,
+    slots: Vec<Slots>,
+    vm_ptr: Variable,
+    frame: Variable,
+    /// Distance of the frame from the start of the stack, in bytes.
+    offset: Variable,
+    /// Variables of outer functions.
+    captures: Variable,
+
+    locals: Vec<Var>,
+    stack: Vec<V>,
+    exits: Vec<Exit>,
+    /// The place where the shared error exit is.
+    error: Option<Block>,
+    pc: usize,
+    pub shapes_used: Vec<u32>,
+}
+
+type Failed = &'static str;
+
+fn mem() -> MemFlags {
+    MemFlags::trusted()
+}
+
+pub struct Plan {
+    pub entry: usize,
+    pub entry_shape: Shape,
+    pub range: (usize, usize),
+}
+
+pub fn shape_of(values: &[Js], locals: usize, prefer_int: bool) -> Shape {
+    let ty = |v: &Js| match v {
+        Js::Num(n) if prefer_int && f64::from(*n as i32) == *n && (*n != 0.0 || n.is_sign_positive()) => Ty::Int,
+        Js::Num(_) => Ty::Num,
+        Js::Bool(_) => Ty::Bool,
+        Js::Obj(_) => Ty::Obj,
+        Js::Undefined => Ty::Undefined,
+        Js::Null => Ty::Null,
+        _ => Ty::Any,
+    };
+    Shape {
+        locals: values[..locals].iter().map(|v| (ty(v), true)).collect(),
+        stack: values[locals..].iter().map(ty).collect(),
+    }
+}
+
+/// Builds until all guesses about where blocks begin agree.
+pub fn build(
+    t: &Target,
+    vm: &Vm,
+    linked: &Linked,
+    plan: &Plan,
+    seen: &dyn Fn(usize) -> u8,
+) -> Result<(Function, Vec<usize>, Vec<u32>), Failed> {
+    let call_conv = t.isa.default_call_conv();
+    let mut sig = Signature::new(call_conv);
+    sig.params.extend([I64, I64, I64, I64].map(AbiParam::new));
+    sig.returns.push(AbiParam::new(I64));
+    let mut shapes = BTreeMap::new();
+    shapes.insert(plan.entry, plan.entry_shape.clone());
+    for _ in 0..24 {
+        let mut f = Function::with_name_signature(Default::default(), sig.clone());
+        let mut ctx = FunctionBuilderContext::new();
+        let mut b = Builder::new(FunctionBuilder::new(&mut f, &mut ctx), t.layout, call_conv, vm, linked, plan, seen, &mut shapes);
+        let entries = b.run(plan)?;
+        if b.weaker {
+            continue;
+        }
+        let used = std::mem::take(&mut b.shapes_used);
+        b.b.seal_all_blocks();
+        b.b.finalize();
+        return Ok((f, entries, used));
+    }
+    Err("no agreement")
+}
+
+impl<'a, 'b> Builder<'a, 'b> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        mut b: FunctionBuilder<'b>,
+        l: &'static Layout,
+        call_conv: CallConv,
+        vm: &'a Vm,
+        linked: &'a Linked,
+        plan: &Plan,
+        seen: &'a dyn Fn(usize) -> u8,
+        shapes: &'a mut BTreeMap<usize, Shape>,
+    ) -> Self {
+        let [vm_ptr, frame, offset, captures] = [I64; 4].map(|t| b.declare_var(t));
+        Builder {
+            b,
+            vm,
+            linked,
+            ops: &linked.code.ops,
+            l,
+            call_conv,
+            sigs: Vec::new(),
+            seen,
+            range: plan.range,
+            blocks: BTreeMap::new(),
+            shapes,
+            weaker: false,
+            slots: Vec::new(),
+            vm_ptr,
+            frame,
+            offset,
+            captures,
+            locals: Vec::new(),
+            stack: Vec::new(),
+            exits: Vec::new(),
+            error: None,
+            pc: 0,
+            shapes_used: Vec::new(),
+        }
+    }
+
+    // ---- Blocks ----
+
+    fn block(&mut self, pc: usize) -> Block {
+        if let Some(b) = self.blocks.get(&pc) {
+            return *b;
+        }
+        let b = self.b.create_block();
+        self.blocks.insert(pc, b);
+        b
+    }
+
+    /// Whether some instruction jumps here, or the code may be entered here.
+    fn leaders(&self, plan: &Plan) -> (Vec<bool>, Vec<usize>) {
+        let (from, to) = self.range;
+        let mut leads = vec![false; self.ops.len() + 1];
+        let mut entries = vec![plan.entry];
+        leads[plan.entry] = true;
+        for op in &self.ops[from..to] {
+            let mut op = *op;
+            let is_loop = matches!(op, Op::Loop(_));
+            if let Some(t) = op.target() {
+                let t = *t as usize;
+                leads[t] = true;
+                if is_loop && (from..to).contains(&t) && !entries.contains(&t) {
+                    entries.push(t);
+                }
+            }
+        }
+        (leads, entries)
+    }
+
+    fn run(&mut self, plan: &Plan) -> Result<Vec<usize>, Failed> {
+        let first = self.b.create_block();
+        self.b.append_block_params_for_function_params(first);
+        // The first block has to come first; what it does is known last.
+        let gate = self.b.create_block();
+        self.b.switch_to_block(first);
+        let params = self.b.block_params(first).to_vec();
+        self.b.def_var(self.vm_ptr, params[0]);
+        self.b.def_var(self.offset, params[1]);
+        self.b.def_var(self.captures, params[3]);
+        self.reload_frame();
+        self.b.ins().jump(gate, &[]);
+        let (leads, entries) = self.leaders(plan);
+        let (from, to) = self.range;
+        let mut reachable = false;
+        for pc in from..to {
+            self.pc = pc;
+            if leads[pc] {
+                if reachable {
+                    self.jump(pc)?;
+                }
+                reachable = self.shapes.contains_key(&pc);
+                if reachable {
+                    self.begin(pc);
+                }
+            }
+            if reachable {
+                reachable = self.instruction(self.ops[pc])?;
+            }
+        }
+        if reachable {
+            self.leave(to, GO_ON);
+        }
+        // Loops that nothing leads to cannot be entered either.
+        let entries: Vec<usize> = entries.into_iter().filter(|e| self.shapes.contains_key(e)).collect();
+        self.b.switch_to_block(gate);
+        self.enter(&params, &entries);
+        self.finish_exits();
+        Ok(entries)
+    }
+
+    /// Checks for each entry whether everything is as expected there.
+    fn enter(&mut self, params: &[Value], entries: &[usize]) {
+        let refused = self.b.create_block();
+        for (i, pc) in entries.iter().enumerate() {
+            let shape = self.shapes[pc].clone();
+            let (yes, no) = (self.b.create_block(), self.b.create_block());
+            let hit = self.b.ins().icmp_imm(IntCC::Equal, params[2], i as i64);
+            self.b.ins().brif(hit, yes, &[], no, &[]);
+            self.b.switch_to_block(yes);
+            let n = shape.locals.len();
+            for (i, t) in shape.locals.iter().map(|l| l.0).chain(shape.stack.iter().copied()).enumerate() {
+                if t == Ty::Any {
+                    continue;
+                }
+                let (w, p) = self.load_words(i);
+                let tag = self.tag_of(w);
+                let want = self.tag(t);
+                let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(want));
+                self.or_else(ok, refused);
+                let v = match t {
+                    Ty::Int => {
+                        let f = self.b.ins().bitcast(F64, mem_cast(), p);
+                        let (i, ok) = self.exact_int(f);
+                        self.or_else(ok, refused);
+                        V::Int(i)
+                    }
+                    Ty::Num => V::Num(self.b.ins().bitcast(F64, mem_cast(), p)),
+                    Ty::Bool => V::Bool(self.flag(w)),
+                    Ty::Obj => V::Obj(self.high(w)),
+                    Ty::Undefined => V::Undefined,
+                    _ => V::Null,
+                };
+                self.keep(i, v, t);
+            }
+            debug_assert_eq!(n, self.linked.code.locals as usize);
+            let to = self.block(*pc);
+            self.b.ins().jump(to, &[]);
+            self.b.switch_to_block(no);
+        }
+        self.b.ins().jump(refused, &[]);
+        self.b.switch_to_block(refused);
+        let code = self.b.ins().iconst(I64, REFUSED);
+        self.b.ins().return_(&[code]);
+    }
+
+    /// Goes on, or elsewhere if this is false.
+    fn or_else(&mut self, ok: Value, other: Block) {
+        let next = self.b.create_block();
+        self.b.ins().brif(ok, next, &[], other, &[]);
+        self.b.switch_to_block(next);
+    }
+
+    /// Takes over what the blocks before have left.
+    fn begin(&mut self, pc: usize) {
+        let b = self.block(pc);
+        self.b.switch_to_block(b);
+        let shape = self.shapes[&pc].clone();
+        let n = shape.locals.len();
+        self.locals =
+            shape.locals.iter().enumerate().map(|(i, (t, s))| Var { v: self.kept(i, *t), synced: *s }).collect();
+        self.stack = shape.stack.iter().enumerate().map(|(i, t)| self.kept(n + i, *t)).collect();
+    }
+
+    fn slot(&mut self, i: usize, num: bool) -> Variable {
+        while self.slots.len() <= i {
+            self.slots.push(Slots { int: None, num: None });
+        }
+        let old = if num { self.slots[i].num } else { self.slots[i].int };
+        if let Some(v) = old {
+            return v;
+        }
+        let v = self.b.declare_var(if num { F64 } else { I32 });
+        let s = &mut self.slots[i];
+        *(if num { &mut s.num } else { &mut s.int }) = Some(v);
+        v
+    }
+
+    fn kept(&mut self, i: usize, t: Ty) -> V {
+        match t {
+            Ty::Num => {
+                let v = self.slot(i, true);
+                V::Num(self.b.use_var(v))
+            }
+            Ty::Int | Ty::Bool | Ty::Obj => {
+                let v = self.slot(i, false);
+                let v = self.b.use_var(v);
+                match t {
+                    Ty::Int => V::Int(v),
+                    Ty::Bool => V::Bool(v),
+                    _ => V::Obj(v),
+                }
+            }
+            Ty::Undefined => V::Undefined,
+            Ty::Null => V::Null,
+            Ty::Any => V::Mem,
+        }
+    }
+
+    /// Leaves a value for the next block, as `t` there.
+    fn keep(&mut self, i: usize, v: V, t: Ty) {
+        match t {
+            Ty::Num => {
+                let n = self.num(v);
+                let s = self.slot(i, true);
+                self.b.def_var(s, n);
+            }
+            Ty::Int => {
+                let n = self.int(v);
+                let s = self.slot(i, false);
+                self.b.def_var(s, n);
+            }
+            Ty::Bool | Ty::Obj => {
+                if let V::Bool(v) | V::Obj(v) = v {
+                    let s = self.slot(i, false);
+                    self.b.def_var(s, v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn shape(&self) -> Shape {
+        Shape {
+            locals: self.locals.iter().map(|l| (l.v.ty(), l.synced || l.v.ty() == Ty::Any)).collect(),
+            stack: self.stack.iter().map(|v| v.ty()).collect(),
+        }
+    }
+
+    /// Ends the block by going to another one.
+    fn jump(&mut self, pc: usize) -> Result<(), Failed> {
+        if !(self.range.0..self.range.1).contains(&pc) {
+            self.leave(pc, GO_ON);
+            return Ok(());
+        }
+        let now = self.shape();
+        let want = match self.shapes.get(&pc) {
+            None => {
+                self.shapes.insert(pc, now.clone());
+                now
+            }
+            Some(s) => {
+                if s.stack.len() != now.stack.len() {
+                    return Err("uneven stack");
+                }
+                let j = s.join(&now);
+                if j != *s {
+                    self.weaker = true;
+                    self.shapes.insert(pc, j.clone());
+                }
+                j
+            }
+        };
+        let n = want.locals.len();
+        for i in 0..n {
+            let (t, synced) = want.locals[i];
+            if synced || t == Ty::Any {
+                self.sync(i);
+            }
+            let v = self.locals[i].v;
+            self.keep(i, v, if v.ty() == Ty::Any { Ty::Any } else { t });
+        }
+        for i in 0..want.stack.len() {
+            if want.stack[i] == Ty::Any {
+                self.settle(i);
+            }
+            let v = self.stack[i];
+            self.keep(n + i, v, if v.ty() == Ty::Any { Ty::Any } else { want.stack[i] });
+        }
+        let to = self.block(pc);
+        self.b.ins().jump(to, &[]);
+        Ok(())
+    }
+
+    /// Goes to `pc` if `yes`, and to the next instruction otherwise. `then`
+    /// changes the state on the way to `pc`.
+    fn branch(&mut self, yes: Value, pc: usize, then: impl FnOnce(&mut Self)) -> Result<(), Failed> {
+        let (away, on) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(yes, away, &[], on, &[]);
+        self.b.switch_to_block(away);
+        let before = (self.locals.clone(), self.stack.clone());
+        then(self);
+        self.jump(pc)?;
+        (self.locals, self.stack) = before;
+        self.b.switch_to_block(on);
+        Ok(())
+    }
+
+    // ---- Leaving ----
+
+    /// A block that hands everything to the interpreter at `pc`.
+    fn exit(&mut self, pc: usize, code: i64) -> Block {
+        let block = self.b.create_block();
+        self.b.set_cold_block(block);
+        self.exits.push(Exit { block, pc, code, locals: self.locals.clone(), stack: self.stack.clone() });
+        block
+    }
+
+    fn leave(&mut self, pc: usize, code: i64) {
+        let b = self.exit(pc, code);
+        self.b.ins().jump(b, &[]);
+    }
+
+    /// Goes on only if a guess was right.
+    fn guard(&mut self, ok: Value) {
+        let e = self.exit(self.pc, WRONG);
+        self.or_else(ok, e);
+    }
+
+    fn finish_exits(&mut self) {
+        while let Some(e) = self.exits.pop() {
+            self.b.switch_to_block(e.block);
+            (self.locals, self.stack) = (e.locals, e.stack);
+            self.settle_all();
+            self.store_height();
+            let vm = self.b.use_var(self.vm_ptr);
+            let pc = self.b.ins().iconst(I64, e.pc as i64);
+            self.b.ins().store(mem(), pc, vm, self.l.pc);
+            let code = self.b.ins().iconst(I64, e.code);
+            self.b.ins().return_(&[code]);
+        }
+        if let Some(b) = self.error {
+            self.b.switch_to_block(b);
+            let code = self.b.block_params(b)[0];
+            self.b.ins().return_(&[code]);
+        }
+    }
+
+    fn store_height(&mut self) {
+        let n = self.locals.len() + self.stack.len();
+        let offset = self.b.use_var(self.offset);
+        let bytes = self.b.ins().iadd_imm(offset, n as i64 * 16);
+        let n = self.b.ins().ushr_imm(bytes, 4);
+        let vm = self.b.use_var(self.vm_ptr);
+        self.b.ins().store(mem(), n, vm, self.l.stack + self.l.vec_len);
+    }
+
+    fn reload_frame(&mut self) {
+        let vm = self.b.use_var(self.vm_ptr);
+        let start = self.b.ins().load(I64, mem(), vm, self.l.stack + self.l.vec_ptr);
+        let offset = self.b.use_var(self.offset);
+        let frame = self.b.ins().iadd(start, offset);
+        self.b.def_var(self.frame, frame);
+    }
+
+    // ---- Words ----
+
+    fn tag(&self, t: Ty) -> u32 {
+        match t {
+            Ty::Int | Ty::Num => self.l.num,
+            Ty::Bool => self.l.boolean,
+            Ty::Obj => self.l.obj,
+            Ty::Undefined => self.l.undefined,
+            Ty::Null => self.l.null,
+            Ty::Any => u32::MAX,
+        }
+    }
+
+    fn load_words(&mut self, slot: usize) -> (Value, Value) {
+        let f = self.b.use_var(self.frame);
+        let at = slot as i32 * 16;
+        (self.b.ins().load(I64, mem(), f, at), self.b.ins().load(I64, mem(), f, at + 8))
+    }
+
+    fn store_words(&mut self, slot: usize, (a, b): (Value, Option<Value>)) {
+        let f = self.b.use_var(self.frame);
+        let at = slot as i32 * 16;
+        self.b.ins().store(mem(), a, f, at);
+        if let Some(b) = b {
+            self.b.ins().store(mem(), b, f, at + 8);
+        }
+    }
+
+    fn tag_of(&mut self, w: Value) -> Value {
+        self.b.ins().ireduce(I32, w)
+    }
+
+    fn high(&mut self, w: Value) -> Value {
+        let h = self.b.ins().ushr_imm(w, 32);
+        self.b.ins().ireduce(I32, h)
+    }
+
+    /// A truth value only fills one byte.
+    fn flag(&mut self, w: Value) -> Value {
+        let v = self.high(w);
+        self.b.ins().band_imm(v, 1)
+    }
+
+    fn with_tag(&mut self, tag: u32, v: Value) -> Value {
+        let v = self.b.ins().uextend(I64, v);
+        let v = self.b.ins().ishl_imm(v, 32);
+        self.b.ins().bor_imm(v, i64::from(tag))
+    }
+
+    fn home(&self, i: usize) -> usize {
+        self.locals.len() + i
+    }
+
+    /// Both words of a value; whoever has it keeps it.
+    fn words(&mut self, v: V, home: usize) -> (Value, Option<Value>) {
+        let l = self.l;
+        match v {
+            V::Const(_) | V::Int(_) | V::Num(_) => {
+                let n = self.num(v);
+                let bits = self.b.ins().bitcast(I64, mem_cast(), n);
+                (self.b.ins().iconst(I64, i64::from(l.num)), Some(bits))
+            }
+            V::Bool(v) => (self.with_tag(l.boolean, v), None),
+            V::Obj(v) => (self.with_tag(l.obj, v), None),
+            V::Undefined => (self.b.ins().iconst(I64, i64::from(l.undefined)), None),
+            V::Null => (self.b.ins().iconst(I64, i64::from(l.null)), None),
+            V::Mem => {
+                let (a, b) = self.load_words(home);
+                (a, Some(b))
+            }
+            V::Local(i) => {
+                let (a, b) = self.load_words(i as usize);
+                (a, Some(b))
+            }
+            V::Shared(i) => {
+                let at = std::ptr::from_ref(&self.linked.consts[i as usize]) as i64;
+                let at = self.b.ins().iconst(I64, at);
+                let a = self.b.ins().load(I64, mem(), at, 0);
+                (a, Some(self.b.ins().load(I64, mem(), at, 8)))
+            }
+            V::Pair(a, b) => (a, Some(b)),
+        }
+    }
+
+    /// Whether dropping or copying it means counting.
+    fn is_counted(&mut self, w: Value) -> Value {
+        let tag = self.tag_of(w);
+        let a = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(self.l.text));
+        let b = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(self.l.big));
+        self.b.ins().bor(a, b)
+    }
+
+    fn when(&mut self, c: Value, f: impl FnOnce(&mut Self)) {
+        let (yes, on) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(yes);
+        self.b.ins().brif(c, yes, &[], on, &[]);
+        self.b.switch_to_block(yes);
+        f(self);
+        self.b.ins().jump(on, &[]);
+        self.b.switch_to_block(on);
+    }
+
+    /// One more owner.
+    fn retain(&mut self, (a, b): (Value, Value)) {
+        let c = self.is_counted(a);
+        self.when(c, |s| {
+            s.call(Helper::Retain, &[a, b]);
+        });
+    }
+
+    fn release(&mut self, slot: usize) {
+        let (a, b) = self.load_words(slot);
+        let c = self.is_counted(a);
+        self.when(c, |s| {
+            s.call(Helper::Release, &[a, b]);
+        });
+    }
+
+    /// Brings a value on the stack to its usual place.
+    fn settle(&mut self, i: usize) {
+        let v = self.stack[i];
+        if v == V::Mem {
+            return;
+        }
+        let home = self.home(i);
+        let w = self.words(v, home);
+        self.store_words(home, w);
+        if let (V::Local(_) | V::Shared(_) | V::Pair(..), (a, Some(b))) = (v, w) {
+            self.retain((a, b));
+        }
+        if v.ty() == Ty::Any {
+            self.stack[i] = V::Mem;
+        }
+    }
+
+    /// Brings a variable to its usual place.
+    fn sync(&mut self, i: usize) {
+        let l = self.locals[i];
+        if l.synced || l.v == V::Mem {
+            return;
+        }
+        let w = self.words(l.v, i);
+        self.store_words(i, w);
+        self.locals[i].synced = true;
+    }
+
+    fn settle_all(&mut self) {
+        (0..self.locals.len()).for_each(|i| self.sync(i));
+        (0..self.stack.len()).for_each(|i| self.settle(i));
+    }
+
+    // ---- Numbers ----
+
+    fn int(&mut self, v: V) -> Value {
+        match v {
+            V::Const(n) => self.b.ins().iconst(I32, i64::from(n)),
+            V::Int(v) | V::Bool(v) | V::Obj(v) => v,
+            _ => self.b.ins().iconst(I32, 0),
+        }
+    }
+
+    fn num(&mut self, v: V) -> Value {
+        match v {
+            V::Const(n) => self.b.ins().f64const(f64::from(n)),
+            V::Int(v) => self.b.ins().fcvt_from_sint(F64, v),
+            V::Num(v) => v,
+            _ => self.b.ins().f64const(f64::NAN),
+        }
+    }
+
+    /// The whole number, and whether it is the same. `-0` is not.
+    fn exact_int(&mut self, f: Value) -> (Value, Value) {
+        let i = self.b.ins().fcvt_to_sint_sat(I32, f);
+        let back = self.b.ins().fcvt_from_sint(F64, i);
+        let (a, b) = (self.b.ins().bitcast(I64, mem_cast(), f), self.b.ins().bitcast(I64, mem_cast(), back));
+        (i, self.b.ins().icmp(IntCC::Equal, a, b))
+    }
+
+    /// As the operators for bits see it.
+    fn wrap(&mut self, v: V) -> Value {
+        let V::Num(f) = v else { return self.int(v) };
+        let i = self.b.ins().fcvt_to_sint_sat(I64, f);
+        let (slow, on) = (self.b.create_block(), self.b.create_block());
+        let out = self.b.append_block_param(on, I32);
+        self.b.set_cold_block(slow);
+        // Beyond these, only the exact way gives the right bits.
+        let shifted = self.b.ins().iadd_imm(i, 1 << 62);
+        let ok = self.b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, shifted, 0);
+        let low = self.b.ins().ireduce(I32, i);
+        self.b.ins().brif(ok, on, &[low.into()], slow, &[]);
+        self.b.switch_to_block(slow);
+        let r = self.call(Helper::Wrap, &[f]);
+        let r = self.b.ins().ireduce(I32, r);
+        self.b.ins().jump(on, &[r.into()]);
+        self.b.switch_to_block(on);
+        out
+    }
+
+    /// Makes a number of the value `i` places below the top, if the
+    /// interpreter has only seen numbers here.
+    fn number_at(&mut self, i: usize) {
+        let i = self.stack.len() - 1 - i;
+        let v = self.stack[i];
+        if v.is_number() {
+            return;
+        }
+        let home = self.home(i);
+        let (a, b) = self.words(v, home);
+        let tag = self.tag_of(a);
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(self.l.num));
+        self.guard(ok);
+        self.stack[i] = match b {
+            Some(b) => V::Num(self.b.ins().bitcast(F64, mem_cast(), b)),
+            None => V::Num(self.b.ins().f64const(f64::NAN)),
+        };
+    }
+
+    fn note(&self) -> u8 {
+        (self.seen)(self.pc)
+    }
+
+    /// Two numbers from the top of the stack, or nothing if they are not
+    /// always numbers.
+    fn two(&mut self) -> Option<(V, V)> {
+        let n = self.stack.len();
+        let plain = |v: V| v.is_number() || v.ty() == Ty::Any;
+        if self.note() & seen::OTHER != 0 || !plain(self.stack[n - 1]) || !plain(self.stack[n - 2]) {
+            return None;
+        }
+        self.number_at(1);
+        self.number_at(0);
+        let b = self.stack.pop()?;
+        let a = self.stack.pop()?;
+        Some((a, b))
+    }
+
+    fn both_whole(a: V, b: V) -> bool {
+        a.ty() == Ty::Int && b.ty() == Ty::Int
+    }
+
+    fn arithmetic(&mut self, op: Op) -> Option<V> {
+        let state = self.stack.clone();
+        let (a, b) = self.two()?;
+        let wide = self.note() & seen::WIDE != 0;
+        if Self::both_whole(a, b) && !wide && matches!(op, Op::Add | Op::Sub | Op::Mul) {
+            let after = std::mem::replace(&mut self.stack, state);
+            let (x, y) = (self.int(a), self.int(b));
+            let (r, over) = match op {
+                Op::Add => self.b.ins().sadd_overflow(x, y),
+                Op::Sub => self.b.ins().ssub_overflow(x, y),
+                _ => self.b.ins().smul_overflow(x, y),
+            };
+            let mut bad = over;
+            if op == Op::Mul {
+                // Zero may be negative.
+                let zero = self.b.ins().icmp_imm(IntCC::Equal, r, 0);
+                let sign = self.b.ins().bor(x, y);
+                let minus = self.b.ins().icmp_imm(IntCC::SignedLessThan, sign, 0);
+                let odd = self.b.ins().band(zero, minus);
+                bad = self.b.ins().bor(bad, odd);
+            }
+            let e = self.exit(self.pc, WRONG);
+            let next = self.b.create_block();
+            self.b.ins().brif(bad, e, &[], next, &[]);
+            self.b.switch_to_block(next);
+            self.stack = after;
+            return Some(V::Int(r));
+        }
+        if op == Op::Rem {
+            if let (V::Int(x), V::Const(c)) = (a, b)
+                && c > 0
+                && !wide
+            {
+                let after = std::mem::replace(&mut self.stack, state);
+                let ok = self.b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, x, 0);
+                self.guard(ok);
+                self.stack = after;
+                return Some(V::Int(self.b.ins().urem_imm(x, i64::from(c))));
+            }
+            let (x, y) = (self.num(a), self.num(b));
+            return Some(V::Num(self.call(Helper::Rem, &[x, y])));
+        }
+        let (x, y) = (self.num(a), self.num(b));
+        Some(V::Num(match op {
+            Op::Add => self.b.ins().fadd(x, y),
+            Op::Sub => self.b.ins().fsub(x, y),
+            Op::Mul => self.b.ins().fmul(x, y),
+            Op::Div => self.b.ins().fdiv(x, y),
+            _ => self.call(Helper::Pow, &[x, y]),
+        }))
+    }
+
+    fn bits(&mut self, op: Op) -> Option<V> {
+        let (a, b) = self.two()?;
+        let (x, y) = (self.wrap(a), self.wrap(b));
+        Some(V::Int(match op {
+            Op::BitAnd => self.b.ins().band(x, y),
+            Op::BitOr if b == V::Const(0) => x,
+            Op::BitOr => self.b.ins().bor(x, y),
+            Op::BitXor => self.b.ins().bxor(x, y),
+            Op::Shl => self.b.ins().ishl(x, y),
+            Op::Shr => self.b.ins().sshr(x, y),
+            _ => {
+                if let V::Const(c) = b
+                    && c & 31 > 0
+                {
+                    return Some(V::Int(self.b.ins().ushr_imm(x, i64::from(c & 31))));
+                }
+                let r = self.b.ins().ushr(x, y);
+                let r = self.b.ins().uextend(I64, r);
+                return Some(V::Num(self.b.ins().fcvt_from_sint(F64, r)));
+            }
+        }))
+    }
+
+    /// A comparison of the two on top, as a condition.
+    fn compare(&mut self, op: Op) -> Option<Value> {
+        use FloatCC as F;
+        use IntCC as I;
+        let (i, f) = match op {
+            Op::Lt | Op::UnlessLt(_) => (I::SignedLessThan, F::LessThan),
+            Op::Le | Op::UnlessLe(_) => (I::SignedLessThanOrEqual, F::LessThanOrEqual),
+            Op::Gt | Op::UnlessGt(_) => (I::SignedGreaterThan, F::GreaterThan),
+            _ => (I::SignedGreaterThanOrEqual, F::GreaterThanOrEqual),
+        };
+        let (a, b) = self.two()?;
+        if let (V::Int(x), V::Const(c)) = (a, b) {
+            return Some(self.b.ins().icmp_imm(i, x, i64::from(c)));
+        }
+        if Self::both_whole(a, b) {
+            let (x, y) = (self.int(a), self.int(b));
+            return Some(self.b.ins().icmp(i, x, y));
+        }
+        let (x, y) = (self.num(a), self.num(b));
+        Some(self.b.ins().fcmp(f, x, y))
+    }
+
+    /// `===` of the two on top, which it takes away.
+    fn same(&mut self) -> Value {
+        let n = self.stack.len();
+        let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
+        let (ta, tb) = (a.ty(), b.ty());
+        let r = if Self::both_whole(a, b) {
+            let (x, y) = (self.int(a), self.int(b));
+            self.b.ins().icmp(IntCC::Equal, x, y)
+        } else if a.is_number() && b.is_number() {
+            let (x, y) = (self.num(a), self.num(b));
+            self.b.ins().fcmp(FloatCC::Equal, x, y)
+        } else if ta != Ty::Any && tb != Ty::Any {
+            match (a, b) {
+                (V::Obj(x), V::Obj(y)) | (V::Bool(x), V::Bool(y)) => self.b.ins().icmp(IntCC::Equal, x, y),
+                _ => self.b.ins().iconst(I8, i64::from(ta == tb)),
+            }
+        } else {
+            let (wa, wb) = (self.words(a, self.home(n - 2)), self.words(b, self.home(n - 1)));
+            if ta == Ty::Any && tb == Ty::Any || a.is_number() || b.is_number() {
+                let zero = self.b.ins().iconst(I64, 0);
+                let args = [wa.0, wa.1.unwrap_or(zero), wb.0, wb.1.unwrap_or(zero)];
+                let r = self.call(Helper::Same, &args);
+                self.b.ins().ireduce(I8, r)
+            } else if matches!(ta, Ty::Undefined | Ty::Null) || matches!(tb, Ty::Undefined | Ty::Null) {
+                let (x, y) = (self.tag_of(wa.0), self.tag_of(wb.0));
+                self.b.ins().icmp(IntCC::Equal, x, y)
+            } else if ta == Ty::Obj || tb == Ty::Obj {
+                self.b.ins().icmp(IntCC::Equal, wa.0, wb.0)
+            } else {
+                let zero = self.b.ins().iconst(I64, 0);
+                let args = [wa.0, wa.1.unwrap_or(zero), wb.0, wb.1.unwrap_or(zero)];
+                let r = self.call(Helper::Same, &args);
+                self.b.ins().ireduce(I8, r)
+            }
+        };
+        self.drop_top();
+        self.drop_top();
+        r
+    }
+
+    fn truthy(&mut self, i: usize) -> Value {
+        match self.stack[i] {
+            V::Const(n) => self.b.ins().iconst(I8, i64::from(n != 0)),
+            V::Int(v) => self.b.ins().icmp_imm(IntCC::NotEqual, v, 0),
+            V::Bool(v) => self.b.ins().icmp_imm(IntCC::NotEqual, v, 0),
+            V::Num(v) => {
+                let zero = self.b.ins().f64const(0.0);
+                self.b.ins().fcmp(FloatCC::OrderedNotEqual, v, zero)
+            }
+            V::Obj(_) => self.b.ins().iconst(I8, 1),
+            V::Undefined | V::Null => self.b.ins().iconst(I8, 0),
+            v => {
+                let home = self.home(i);
+                let (a, b) = self.words(v, home);
+                let zero = self.b.ins().iconst(I64, 0);
+                let r = self.call(Helper::Truthy, &[a, b.unwrap_or(zero)]);
+                self.b.ins().ireduce(I8, r)
+            }
+        }
+    }
+
+    // ---- The stack ----
+
+    fn push(&mut self, v: V) {
+        self.stack.push(v);
+    }
+
+    /// Takes the top away and forgets it.
+    fn drop_top(&mut self) {
+        let i = self.stack.len() - 1;
+        if self.stack[i] == V::Mem {
+            let home = self.home(i);
+            self.release(home);
+        }
+        self.stack.pop();
+    }
+
+    /// Moves a value on the stack to another place there.
+    fn relocate(&mut self, v: V, from: usize, to: usize) -> V {
+        if v == V::Mem && from != to {
+            let (a, b) = self.load_words(self.home(from));
+            self.store_words(self.home(to), (a, Some(b)));
+        }
+        v
+    }
+
+    /// The top becomes the value of a variable.
+    fn assign(&mut self, i: u32) {
+        let i = i as usize;
+        let top = self.stack.len() - 1;
+        for j in 0..top {
+            if self.stack[j] == V::Local(i as u32) {
+                self.settle(j);
+            }
+        }
+        let v = self.stack[top];
+        if v == V::Local(i as u32) {
+            self.stack.pop();
+            return;
+        }
+        let boxed = v.ty() == Ty::Any;
+        let home = self.home(top);
+        let w = if boxed || self.locals[i].v == V::Mem { Some(self.words(v, home)) } else { None };
+        if let (true, Some((a, Some(b)))) = (boxed && v != V::Mem, w) {
+            self.retain((a, b));
+        }
+        if self.locals[i].v == V::Mem {
+            self.release(i);
+        }
+        if let Some(w) = w {
+            self.store_words(i, w);
+        }
+        self.locals[i] = Var { v: if boxed { V::Mem } else { v }, synced: w.is_some() };
+        self.stack.pop();
+    }
+
+    /// Something else has changed this variable in memory.
+    fn forget(&mut self, i: u32) {
+        self.locals[i as usize] = Var { v: V::Mem, synced: true };
+    }
+
+    // ---- Calls ----
+
+    fn signature(&mut self, h: Helper) -> SigRef {
+        let (args, result) = h.signature();
+        if let Some((_, s)) = self.sigs.iter().find(|s| s.0 == h as usize) {
+            return *s;
+        }
+        let mut sig = Signature::new(self.call_conv);
+        sig.params.extend(args.iter().map(|t| AbiParam::new(*t)));
+        sig.returns.extend(result.map(AbiParam::new));
+        let r = self.b.import_signature(sig);
+        self.sigs.push((h as usize, r));
+        r
+    }
+
+    /// Calls a helper that neither throws nor makes anything.
+    fn call(&mut self, h: Helper, args: &[Value]) -> Value {
+        let sig = self.signature(h);
+        let f = self.b.ins().iconst(I64, h.address() as i64);
+        let i = self.b.ins().call_indirect(sig, f, args);
+        self.b.inst_results(i).first().copied().unwrap_or(args[0])
+    }
+
+    /// Calls a helper that may do anything. Everything is in its usual place.
+    fn heavy(&mut self, h: Helper, n: usize) {
+        self.settle_all();
+        self.store_height();
+        let vm = self.b.use_var(self.vm_ptr);
+        let pc = self.b.ins().iconst(I64, self.pc as i64);
+        let n = self.b.ins().iconst(I64, n as i64);
+        let r = self.call(h, &[vm, pc, n]);
+        let error = match self.error {
+            Some(b) => b,
+            None => {
+                let b = self.b.create_block();
+                self.b.set_cold_block(b);
+                self.b.append_block_param(b, I64);
+                self.error = Some(b);
+                b
+            }
+        };
+        let next = self.b.create_block();
+        self.b.ins().brif(r, error, &[r.into()], next, &[]);
+        self.b.switch_to_block(next);
+        self.reload_frame();
+    }
+
+    /// Lets the interpreter do this one, which leaves `n` values in place of
+    /// the `taken` ones on top.
+    fn step(&mut self, taken: usize, n: usize) {
+        self.heavy(Helper::Step, 0);
+        self.after_step(taken, n);
+    }
+
+    fn after_step(&mut self, taken: usize, n: usize) {
+        self.stack.truncate(self.stack.len() - taken);
+        self.stack.extend(std::iter::repeat_n(V::Mem, n));
+    }
+
+    /// The result on top, as what it mostly is.
+    fn expect(&mut self) {
+        let i = self.stack.len() - 1;
+        let Some(t) = seen::one(self.note()) else { return };
+        let home = self.home(i);
+        let (a, b) = self.load_words(home);
+        let tag = self.tag_of(a);
+        let want = i64::from(self.tag(t));
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, want);
+        let e = self.exit(self.pc + 1, WRONG);
+        self.or_else(ok, e);
+        self.stack[i] = self.unpack(t, a, b);
+    }
+
+    fn unpack(&mut self, t: Ty, a: Value, b: Value) -> V {
+        match t {
+            Ty::Num | Ty::Int => V::Num(self.b.ins().bitcast(F64, mem_cast(), b)),
+            Ty::Bool => V::Bool(self.flag(a)),
+            Ty::Obj => V::Obj(self.high(a)),
+            Ty::Undefined => V::Undefined,
+            Ty::Null => V::Null,
+            Ty::Any => V::Pair(a, b),
+        }
+    }
+
+    /// Takes a value that `fast` reads, or lets the interpreter do it if that
+    /// jumps to the block it is given. The result is on top afterwards.
+    fn read(&mut self, taken: usize, fast: impl FnOnce(&mut Self, Block) -> (Value, Value)) {
+        // The interpreter may need these in memory, which must not depend on
+        // which way was taken.
+        let n = self.stack.len();
+        for i in 0..n - taken {
+            if self.stack[i].ty() == Ty::Any {
+                self.settle(i);
+            }
+        }
+        let state = (self.locals.clone(), self.stack.clone());
+        let (slow, done) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let (a, b) = fast(self, slow);
+        let t = seen::one(self.note());
+        let ty = match t {
+            Some(t) => {
+                let tag = self.tag_of(a);
+                let want = i64::from(self.tag(t));
+                let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, want);
+                self.or_else(ok, slow);
+                t
+            }
+            None => Ty::Any,
+        };
+        // What was used is gone; the result takes its place.
+        let at = n - taken;
+        if ty == Ty::Any {
+            // The operands may still own what the result belongs to.
+            self.retain((a, b));
+        }
+        for i in (at..n).rev() {
+            if self.stack[i] == V::Mem {
+                let home = self.home(i);
+                self.release(home);
+            }
+        }
+        self.stack.truncate(at);
+        let v = self.unpack(ty, a, b);
+        let home = self.home(at);
+        let v = if ty == Ty::Any {
+            self.store_words(home, (a, Some(b)));
+            V::Mem
+        } else {
+            v
+        };
+        let out = match v {
+            V::Num(v) => Some((self.b.append_block_param(done, F64), v)),
+            V::Bool(v) | V::Obj(v) => Some((self.b.append_block_param(done, I32), v)),
+            _ => None,
+        };
+        let args: Vec<_> = out.iter().map(|o| o.1.into()).collect();
+        self.b.ins().jump(done, &args);
+        let after = (self.locals.clone(), self.stack.clone());
+
+        self.b.switch_to_block(slow);
+        (self.locals, self.stack) = state;
+        self.step(taken, 1);
+        self.expect();
+        let i = self.stack.len() - 1;
+        let args: Vec<_> = match self.stack[i] {
+            V::Num(v) | V::Bool(v) | V::Obj(v) => vec![v.into()],
+            _ => Vec::new(),
+        };
+        self.b.ins().jump(done, &args);
+
+        self.b.switch_to_block(done);
+        (self.locals, self.stack) = after;
+        self.stack.push(match (v, out) {
+            (V::Num(_), Some((p, _))) => V::Num(p),
+            (V::Bool(_), Some((p, _))) => V::Bool(p),
+            (V::Obj(_), Some((p, _))) => V::Obj(p),
+            (v, _) => v,
+        });
+    }
+
+    // ---- Objects ----
+
+    /// The address of an object.
+    fn object(&mut self, o: Value) -> Value {
+        let vm = self.b.use_var(self.vm_ptr);
+        let all = self.b.ins().load(I64, mem(), vm, self.l.objects + self.l.vec_ptr);
+        let i = self.b.ins().uextend(I64, o);
+        let at = self.b.ins().imul_imm(i, self.l.object_size);
+        self.b.ins().iadd(all, at)
+    }
+
+    /// The number of the object that a value is, or `slow`.
+    fn as_object(&mut self, v: V, home: usize, slow: Block) -> Option<Value> {
+        if let V::Obj(o) = v {
+            return Some(o);
+        }
+        if v.ty() != Ty::Any {
+            return None;
+        }
+        let (a, _) = self.words(v, home);
+        let tag = self.tag_of(a);
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(self.l.obj));
+        self.or_else(ok, slow);
+        Some(self.high(a))
+    }
+
+    fn site(&self, i: u32) -> Option<Site> {
+        let s = self.linked.sites[i as usize].get();
+        let ok = s.shape < crate::heap::NO_SHAPE - 1 && s.generation == self.vm.heap.generation;
+        ok.then_some(s)
+    }
+
+    fn check_shape(&mut self, at: Value, shape: u32, slow: Block) {
+        let s = self.b.ins().load(I32, mem(), at, self.l.shape);
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, s, i64::from(shape as i32));
+        self.or_else(ok, slow);
+        self.shapes_used.push(shape);
+    }
+
+    /// Reads the property that a place in the code is about.
+    fn property(&mut self, v: V, home: usize, i: u32, slow: Block) -> (Value, Value) {
+        let l = self.l;
+        let dead = |s: &mut Self| {
+            // Nothing is known: only the slow way.
+            s.b.ins().jump(slow, &[]);
+            let b = s.b.create_block();
+            s.b.switch_to_block(b);
+            let z = s.b.ins().iconst(I64, 0);
+            (z, z)
+        };
+        let is_length = self.linked.keys[i as usize] == k::LENGTH;
+        let site = self.site(i);
+        if site.is_none() && !(is_length && self.note() == seen::NUM) {
+            return dead(self);
+        }
+        let Some(o) = self.as_object(v, home, slow) else { return dead(self) };
+        let at = self.object(o);
+        let Some(site) = site else {
+            // The length of a list.
+            let kind = self.b.ins().uload8(I32, mem(), at, l.kind);
+            let ok = self.b.ins().icmp_imm(IntCC::Equal, kind, i64::from(l.array));
+            self.or_else(ok, slow);
+            let n = self.b.ins().load(I64, mem(), at, l.kind + l.list + l.vec_len);
+            let n = self.b.ins().fcvt_from_sint(F64, n);
+            let bits = self.b.ins().bitcast(I64, mem_cast(), n);
+            return (self.b.ins().iconst(I64, i64::from(l.num)), bits);
+        };
+        self.check_shape(at, site.shape, slow);
+        let holder = if site.holder == u32::MAX {
+            at
+        } else {
+            let vm = self.b.use_var(self.vm_ptr);
+            let e = self.b.ins().load(I32, mem(), vm, l.epoch);
+            let ok = self.b.ins().icmp_imm(IntCC::Equal, e, i64::from(site.epoch as i32));
+            self.or_else(ok, slow);
+            let h = self.b.ins().iconst(I32, i64::from(site.holder as i32));
+            self.object(h)
+        };
+        let slots = self.b.ins().load(I64, mem(), holder, l.slots + l.vec_ptr);
+        let n = site.slot as i32 * 16;
+        let (a, b) = (self.b.ins().load(I64, mem(), slots, n), self.b.ins().load(I64, mem(), slots, n + 8));
+        if seen::one(self.note()).is_none() {
+            // Getters have the two smallest tags.
+            let tag = self.tag_of(a);
+            let ok = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThan, tag, 1);
+            self.or_else(ok, slow);
+        }
+        (a, b)
+    }
+
+    fn get_prop(&mut self, i: u32) {
+        let top = self.stack.len() - 1;
+        let (v, home) = (self.stack[top], self.home(top));
+        self.read(1, |s, slow| s.property(v, home, i, slow));
+    }
+
+    fn get_method(&mut self, i: u32) {
+        // `o` moves up, the function takes its place.
+        let top = self.stack.len() - 1;
+        let v = self.stack[top];
+        if self.site(i).is_none() || seen::one(self.note()) != Some(Ty::Obj) {
+            self.step(1, 2);
+            return;
+        }
+        for i in 0..top {
+            if self.stack[i].ty() == Ty::Any {
+                self.settle(i);
+            }
+        }
+        let state = (self.locals.clone(), self.stack.clone());
+        let home = self.home(top);
+        let (slow, done) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let f = self.b.append_block_param(done, I32);
+        let (a, _) = self.property(v, home, i, slow);
+        let tag = self.tag_of(a);
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(self.l.obj));
+        self.or_else(ok, slow);
+        let x = self.high(a);
+        // The receiver, in memory if it is there anyway.
+        self.stack.push(v);
+        if v.ty() == Ty::Any {
+            if v == V::Mem {
+                self.relocate(v, top, top + 1);
+            } else {
+                self.settle(top + 1);
+            }
+            self.stack[top + 1] = V::Mem;
+        }
+        self.stack[top] = V::Obj(f);
+        self.b.ins().jump(done, &[x.into()]);
+        let after = (self.locals.clone(), self.stack.clone());
+
+        self.b.switch_to_block(slow);
+        (self.locals, self.stack) = state;
+        self.step(1, 2);
+        let home = self.home(top);
+        let (a, _) = self.load_words(home);
+        let tag = self.tag_of(a);
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(self.l.obj));
+        let e = self.exit(self.pc + 1, WRONG);
+        self.or_else(ok, e);
+        let x = self.high(a);
+        self.b.ins().jump(done, &[x.into()]);
+        self.b.switch_to_block(done);
+        (self.locals, self.stack) = after;
+    }
+
+    fn set_prop(&mut self, i: u32) {
+        let n = self.stack.len();
+        let (o, v) = (self.stack[n - 2], self.stack[n - 1]);
+        let site = self.site(i).filter(|s| s.holder == u32::MAX);
+        let (Some(site), true) = (site, matches!(o.ty(), Ty::Any | Ty::Obj)) else {
+            self.step(2, 1);
+            return;
+        };
+        for i in 0..n - 2 {
+            if self.stack[i].ty() == Ty::Any {
+                self.settle(i);
+            }
+        }
+        if v.ty() == Ty::Any {
+            self.settle(n - 1);
+        }
+        let v = self.stack[n - 1];
+        let state = (self.locals.clone(), self.stack.clone());
+        let (slow, done) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let (home_o, home_v) = (self.home(n - 2), self.home(n - 1));
+        let x = self.as_object(o, home_o, slow).unwrap_or_else(|| unreachable!("checked"));
+        let at = self.object(x);
+        self.check_shape(at, site.shape, slow);
+        let slots = self.b.ins().load(I64, mem(), at, self.l.slots + self.l.vec_ptr);
+        let place = site.slot as i32 * 16;
+        let old = self.b.ins().load(I64, mem(), slots, place);
+        let tag = self.tag_of(old);
+        let ok = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThan, tag, 1);
+        self.or_else(ok, slow);
+        let old_b = self.b.ins().load(I64, mem(), slots, place + 8);
+        let (a, b) = self.words(v, home_v);
+        if let (Ty::Any, Some(b)) = (v.ty(), b) {
+            self.retain((a, b));
+        }
+        self.b.ins().store(mem(), a, slots, place);
+        if let Some(b) = b {
+            self.b.ins().store(mem(), b, slots, place + 8);
+        }
+        let c = self.is_counted(old);
+        self.when(c, |s| {
+            s.call(Helper::Release, &[old, old_b]);
+        });
+        self.stack.pop();
+        self.drop_top();
+        if v == V::Mem {
+            self.store_words(home_o, (a, b));
+        }
+        self.stack.push(v);
+        self.b.ins().jump(done, &[]);
+        let after = (self.locals.clone(), self.stack.clone());
+        self.b.switch_to_block(slow);
+        (self.locals, self.stack) = state;
+        self.step(2, 1);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        (self.locals, self.stack) = after;
+    }
+
+    /// The number of an element, or `slow`.
+    fn index(&mut self, v: V, home: usize, slow: Block) -> Option<Value> {
+        let f = match v {
+            V::Const(_) | V::Int(_) => {
+                let i = self.int(v);
+                return Some(self.b.ins().sextend(I64, i));
+            }
+            V::Num(f) => f,
+            v if v.ty() == Ty::Any => {
+                let (a, b) = self.words(v, home);
+                let tag = self.tag_of(a);
+                let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(self.l.num));
+                self.or_else(ok, slow);
+                self.b.ins().bitcast(F64, mem_cast(), b?)
+            }
+            _ => return None,
+        };
+        let (i, ok) = self.exact_int(f);
+        self.or_else(ok, slow);
+        Some(self.b.ins().sextend(I64, i))
+    }
+
+    /// The address of an element of a list that exists.
+    fn element(&mut self, o: V, home_o: usize, key: V, home_k: usize, slow: Block) -> Option<(Value, Value)> {
+        let l = self.l;
+        let o = self.as_object(o, home_o, slow)?;
+        let i = self.index(key, home_k, slow)?;
+        let at = self.object(o);
+        let kind = self.b.ins().uload8(I32, mem(), at, l.kind);
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, kind, i64::from(l.array));
+        self.or_else(ok, slow);
+        let n = self.b.ins().load(I64, mem(), at, l.kind + l.list + l.vec_len);
+        let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, i, n);
+        self.or_else(ok, slow);
+        let items = self.b.ins().load(I64, mem(), at, l.kind + l.list + l.vec_ptr);
+        let i = self.b.ins().ishl_imm(i, 4);
+        Some((self.b.ins().iadd(items, i), at))
+    }
+
+    fn get_index(&mut self) {
+        let n = self.stack.len();
+        let (o, key) = (self.stack[n - 2], self.stack[n - 1]);
+        let is_list = matches!(o.ty(), Ty::Any | Ty::Obj) && (key.is_number() || key.ty() == Ty::Any);
+        if !is_list || self.note() & seen::TYPED != 0 {
+            self.typed_index();
+            return;
+        }
+        let (home_o, home_k) = (self.home(n - 2), self.home(n - 1));
+        self.read(2, |s, slow| {
+            let Some((at, _)) = s.element(o, home_o, key, home_k, slow) else {
+                s.b.ins().jump(slow, &[]);
+                let b = s.b.create_block();
+                s.b.switch_to_block(b);
+                let z = s.b.ins().iconst(I64, 0);
+                return (z, z);
+            };
+            let (a, b) = (s.b.ins().load(I64, mem(), at, 0), s.b.ins().load(I64, mem(), at, 8));
+            if seen::one(s.note()).is_none() {
+                let tag = s.tag_of(a);
+                let ok = s.b.ins().icmp_imm(IntCC::NotEqual, tag, i64::from(s.l.empty));
+                s.or_else(ok, slow);
+            }
+            (a, b)
+        });
+    }
+
+    /// Elements of typed arrays, through a helper that knows them.
+    fn typed_index(&mut self) {
+        self.step(2, 1);
+        self.expect();
+    }
+
+    fn set_index(&mut self) {
+        let n = self.stack.len();
+        let (o, key, v) = (self.stack[n - 3], self.stack[n - 2], self.stack[n - 1]);
+        let is_list = matches!(o.ty(), Ty::Any | Ty::Obj) && (key.is_number() || key.ty() == Ty::Any);
+        if !is_list || self.note() & seen::TYPED != 0 {
+            self.step(3, 1);
+            return;
+        }
+        for i in 0..n - 3 {
+            if self.stack[i].ty() == Ty::Any {
+                self.settle(i);
+            }
+        }
+        if v.ty() == Ty::Any {
+            self.settle(n - 1);
+        }
+        let v = if v.ty() == Ty::Any { V::Mem } else { v };
+        let state = (self.locals.clone(), self.stack.clone());
+        let (slow, done) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        let homes = [self.home(n - 3), self.home(n - 2), self.home(n - 1)];
+        let (at, object) =
+            self.element(o, homes[0], key, homes[1], slow).unwrap_or_else(|| unreachable!("checked above"));
+        let frozen = self.b.ins().uload8(I32, mem(), object, self.l.frozen);
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, frozen, 0);
+        self.or_else(ok, slow);
+        let old = self.b.ins().load(I64, mem(), at, 0);
+        let tag = self.tag_of(old);
+        let ok = self.b.ins().icmp_imm(IntCC::NotEqual, tag, i64::from(self.l.empty));
+        self.or_else(ok, slow);
+        let old_b = self.b.ins().load(I64, mem(), at, 8);
+        let (a, b) = self.words(v, homes[2]);
+        if let (V::Mem, Some(b)) = (v, b) {
+            self.retain((a, b));
+        }
+        self.b.ins().store(mem(), a, at, 0);
+        if let Some(b) = b {
+            self.b.ins().store(mem(), b, at, 8);
+        }
+        let c = self.is_counted(old);
+        self.when(c, |s| {
+            s.call(Helper::Release, &[old, old_b]);
+        });
+        self.stack.pop();
+        self.drop_top();
+        self.drop_top();
+        if v == V::Mem {
+            self.store_words(homes[0], (a, b));
+        }
+        self.stack.push(v);
+        self.b.ins().jump(done, &[]);
+        let after = (self.locals.clone(), self.stack.clone());
+        self.b.switch_to_block(slow);
+        (self.locals, self.stack) = state;
+        self.step(3, 1);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        (self.locals, self.stack) = after;
+    }
+
+    /// The address of a variable that several functions share.
+    fn shared(&mut self, id: Value) -> Value {
+        let vm = self.b.use_var(self.vm_ptr);
+        let all = self.b.ins().load(I64, mem(), vm, self.l.cells + self.l.vec_ptr);
+        let i = self.b.ins().uextend(I64, id);
+        let at = self.b.ins().imul_imm(i, self.l.cell_size);
+        let at = self.b.ins().iadd(all, at);
+        self.b.ins().iadd_imm(at, i64::from(self.l.cell_value))
+    }
+
+    fn own_cell(&mut self, i: u32) -> Value {
+        let (a, _) = self.load_words(i as usize);
+        let id = self.high(a);
+        self.shared(id)
+    }
+
+    /// A variable of an outer function: its place is known by now.
+    fn upper(&mut self, i: u32) -> Value {
+        let all = self.b.use_var(self.captures);
+        let id = self.b.ins().load(I32, mem(), all, i as i32 * 4);
+        self.shared(id)
+    }
+
+    fn get_shared(&mut self, at: impl FnOnce(&mut Self) -> Value) {
+        self.read(0, |s, slow| {
+            let at = at(s);
+            let (a, b) = (s.b.ins().load(I64, mem(), at, 0), s.b.ins().load(I64, mem(), at, 8));
+            if seen::one(s.note()).is_none() {
+                let tag = s.tag_of(a);
+                let ok = s.b.ins().icmp_imm(IntCC::NotEqual, tag, i64::from(s.l.empty));
+                s.or_else(ok, slow);
+            }
+            (a, b)
+        });
+    }
+
+    fn set_shared(&mut self, at: Value, check: bool) {
+        let top = self.stack.len() - 1;
+        let v = self.stack[top];
+        let old = self.b.ins().load(I64, mem(), at, 0);
+        if check {
+            let tag = self.tag_of(old);
+            let ok = self.b.ins().icmp_imm(IntCC::NotEqual, tag, i64::from(self.l.empty));
+            self.guard(ok);
+        }
+        let old_b = self.b.ins().load(I64, mem(), at, 8);
+        let home = self.home(top);
+        let (a, b) = self.words(v, home);
+        if let (true, Some(b)) = (v.ty() == Ty::Any && v != V::Mem, b) {
+            self.retain((a, b));
+        }
+        self.b.ins().store(mem(), a, at, 0);
+        if let Some(b) = b {
+            self.b.ins().store(mem(), b, at, 8);
+        }
+        let c = self.is_counted(old);
+        self.when(c, |s| {
+            s.call(Helper::Release, &[old, old_b]);
+        });
+        self.stack.pop();
+    }
+
+    // ---- Instructions ----
+
+    fn local(&mut self, i: u32) {
+        let v = match self.locals[i as usize].v {
+            V::Mem => V::Local(i),
+            v => v,
+        };
+        self.push(v);
+    }
+
+    fn unless(&mut self, op: Op, t: u32) -> Result<(), Failed> {
+        match self.compare(op) {
+            Some(c) => {
+                let no = self.b.ins().bxor_imm(c, 1);
+                self.branch(no, t as usize, |_| {})
+            }
+            None => {
+                self.heavy(Helper::Step, 0);
+                self.after_step(2, 0);
+                self.jumped(t, |_| {})
+            }
+        }
+    }
+
+    /// Goes where the interpreter wants to after a step.
+    fn jumped(&mut self, t: u32, then: impl FnOnce(&mut Self)) -> Result<(), Failed> {
+        let vm = self.b.use_var(self.vm_ptr);
+        let pc = self.b.ins().load(I64, mem(), vm, self.l.pc);
+        let c = self.b.ins().icmp_imm(IntCC::Equal, pc, i64::from(t));
+        self.branch(c, t as usize, then)
+    }
+
+    /// Returns whether the next instruction can be reached from here.
+    fn instruction(&mut self, op: Op) -> Result<bool, Failed> {
+        let pc = self.pc;
+        match op {
+            Op::Nop => {}
+            Op::Const(i) => match &self.linked.consts[i as usize] {
+                Js::Num(n) if f64::from(*n as i32) == *n && (*n != 0.0 || n.is_sign_positive()) => {
+                    self.push(V::Const(*n as i32));
+                }
+                Js::Num(n) => {
+                    let v = self.b.ins().f64const(*n);
+                    self.push(V::Num(v));
+                }
+                _ => self.push(V::Shared(i)),
+            },
+            Op::Int(i) => self.push(V::Const(i)),
+            Op::Undefined => self.push(V::Undefined),
+            Op::Null => self.push(V::Null),
+            Op::True | Op::False => {
+                let v = self.b.ins().iconst(I32, i64::from(op == Op::True));
+                self.push(V::Bool(v));
+            }
+            Op::Pop => self.drop_top(),
+            Op::Dup | Op::Dup2 => {
+                let n = if op == Op::Dup { 1 } else { 2 };
+                for _ in 0..n {
+                    let from = self.stack.len() - n;
+                    let v = self.stack[from];
+                    let v = if v == V::Mem {
+                        let (a, b) = self.load_words(self.home(from));
+                        V::Pair(a, b)
+                    } else {
+                        v
+                    };
+                    self.push(v);
+                    // Others may change the original.
+                    if matches!(v, V::Pair(..)) {
+                        self.settle(self.stack.len() - 1);
+                    }
+                }
+            }
+            Op::Swap | Op::Rot3 | Op::Rot4 => {
+                let n = match op {
+                    Op::Swap => 2,
+                    Op::Rot3 => 3,
+                    _ => 4,
+                };
+                let at = self.stack.len() - n;
+                let old: Vec<V> = self.stack[at..].to_vec();
+                // Read all that is in memory before writing any of it.
+                let read: Vec<_> =
+                    (0..n).map(|i| (old[i] == V::Mem).then(|| self.load_words(self.home(at + i)))).collect();
+                for i in 0..n {
+                    let to = (i + 1) % n;
+                    if let Some((a, b)) = read[i] {
+                        self.store_words(self.home(at + to), (a, Some(b)));
+                    }
+                    self.stack[at + to] = old[i];
+                }
+            }
+            Op::Nip => {
+                let n = self.stack.len();
+                let v = self.stack[n - 1];
+                let w = if v == V::Mem { Some(self.load_words(self.home(n - 1))) } else { None };
+                self.stack.pop();
+                self.drop_top();
+                if let Some((a, b)) = w {
+                    self.store_words(self.home(n - 2), (a, Some(b)));
+                }
+                self.push(v);
+            }
+            Op::Prologue => {
+                self.step(0, 0);
+                let code = &self.linked.code;
+                if code.module.is_some() {
+                    return Err("module");
+                }
+                let changed: Vec<u32> = code.specials.iter().map(|s| s.1).chain(code.boxed.iter().copied()).collect();
+                changed.into_iter().for_each(|i| self.forget(i));
+            }
+            Op::GetLocal(i) => self.local(i),
+            Op::GetLocals(a, b) => {
+                self.local(u32::from(a));
+                self.local(u32::from(b));
+            }
+            Op::GetLocalCheck(i) => {
+                if self.locals[i as usize].v == V::Mem {
+                    let (a, _) = self.load_words(i as usize);
+                    let tag = self.tag_of(a);
+                    let ok = self.b.ins().icmp_imm(IntCC::NotEqual, tag, i64::from(self.l.empty));
+                    self.guard(ok);
+                }
+                self.local(i);
+            }
+            Op::SetLocal(i) => self.assign(i),
+            Op::SetLocalCheck(i) => {
+                if self.locals[i as usize].v == V::Mem {
+                    let (a, _) = self.load_words(i as usize);
+                    let tag = self.tag_of(a);
+                    let ok = self.b.ins().icmp_imm(IntCC::NotEqual, tag, i64::from(self.l.empty));
+                    self.guard(ok);
+                }
+                self.assign(i);
+            }
+            Op::Declare(i) => {
+                for j in 0..self.stack.len() {
+                    if self.stack[j] == V::Local(i) {
+                        self.settle(j);
+                    }
+                }
+                if self.locals[i as usize].v == V::Mem {
+                    self.release(i as usize);
+                }
+                let e = self.b.ins().iconst(I64, i64::from(self.l.empty));
+                self.store_words(i as usize, (e, None));
+                self.forget(i);
+            }
+            Op::DeclareCell(i) | Op::CopyCell(i) => {
+                self.step(0, 0);
+                self.forget(i);
+            }
+            Op::StepUp(i) | Op::StepDown(i) => {
+                let d = if matches!(op, Op::StepUp(_)) { 1 } else { -1 };
+                self.local(i);
+                if !self.plus(d) {
+                    self.stack.pop();
+                    self.step(0, 0);
+                    self.forget(i);
+                    return Ok(true);
+                }
+                self.assign(i);
+            }
+            Op::Step(d) => {
+                if !self.plus(i32::from(d)) {
+                    self.step(1, 1);
+                }
+            }
+            Op::ToNumeric | Op::ToNumber => {
+                let top = self.stack.len() - 1;
+                if self.stack[top].is_number() {
+                } else if self.note() & seen::OTHER == 0 && self.stack[top].ty() == Ty::Any {
+                    let owned = self.stack[top] == V::Mem;
+                    let _ = owned;
+                    self.number_at(0);
+                } else {
+                    self.step(1, 1);
+                }
+            }
+
+            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem | Op::Exp => match self.arithmetic(op) {
+                Some(v) => self.push(v),
+                None => self.step(2, 1),
+            },
+            Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => match self.bits(op) {
+                Some(v) => self.push(v),
+                None => self.step(2, 1),
+            },
+            Op::BitNot => {
+                self.push(V::Const(-1));
+                match self.bits(Op::BitXor) {
+                    Some(v) => self.push(v),
+                    None => {
+                        self.stack.pop();
+                        self.step(1, 1);
+                    }
+                }
+            }
+            Op::Neg => {
+                let top = self.stack.len() - 1;
+                let plain = self.stack[top].is_number()
+                    || self.stack[top].ty() == Ty::Any && self.note() & seen::OTHER == 0;
+                if !plain {
+                    self.step(1, 1);
+                    return Ok(true);
+                }
+                self.number_at(0);
+                let v = self.stack[top];
+                self.stack[top] = match v {
+                    V::Const(n) if n != 0 && n != i32::MIN => V::Const(-n),
+                    v => {
+                        let n = self.num(v);
+                        V::Num(self.b.ins().fneg(n))
+                    }
+                };
+            }
+            Op::Lt | Op::Le | Op::Gt | Op::Ge => match self.compare(op) {
+                Some(c) => {
+                    let c = self.b.ins().uextend(I32, c);
+                    self.push(V::Bool(c));
+                }
+                None => self.step(2, 1),
+            },
+            Op::StrictEq | Op::StrictNe => {
+                let mut c = self.same();
+                if op == Op::StrictNe {
+                    c = self.b.ins().bxor_imm(c, 1);
+                }
+                let c = self.b.ins().uextend(I32, c);
+                self.push(V::Bool(c));
+            }
+            Op::Eq | Op::Ne => {
+                let n = self.stack.len();
+                let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
+                if a.ty() != Ty::Any && (a.ty() == b.ty() || a.is_number() && b.is_number()) {
+                    let mut c = self.same();
+                    if op == Op::Ne {
+                        c = self.b.ins().bxor_imm(c, 1);
+                    }
+                    let c = self.b.ins().uextend(I32, c);
+                    self.push(V::Bool(c));
+                } else {
+                    self.step(2, 1);
+                    self.known(Ty::Bool);
+                }
+            }
+            Op::Not => {
+                let top = self.stack.len() - 1;
+                let c = self.truthy(top);
+                self.drop_top();
+                let c = self.b.ins().bxor_imm(c, 1);
+                let c = self.b.ins().uextend(I32, c);
+                self.push(V::Bool(c));
+            }
+
+            Op::Jump(t) => {
+                self.jump(t as usize)?;
+                return Ok(false);
+            }
+            Op::Loop(t) => {
+                let vm = self.b.use_var(self.vm_ptr);
+                let n = self.b.ins().load(I32, mem(), vm, self.l.budget);
+                let n = self.b.ins().iadd_imm(n, -1);
+                self.b.ins().store(mem(), n, vm, self.l.budget);
+                let ok = self.b.ins().icmp_imm(IntCC::SignedGreaterThan, n, 0);
+                // Once in a while the interpreter looks after everything.
+                let e = self.exit(pc, GO_ON);
+                self.or_else(ok, e);
+                self.jump(t as usize)?;
+                return Ok(false);
+            }
+            Op::JumpIfFalse(t) | Op::JumpIfTrue(t) => {
+                let top = self.stack.len() - 1;
+                let mut c = self.truthy(top);
+                self.drop_top();
+                if matches!(op, Op::JumpIfFalse(_)) {
+                    c = self.b.ins().bxor_imm(c, 1);
+                }
+                self.branch(c, t as usize, |_| {})?;
+            }
+            Op::AndJump(t) | Op::OrJump(t) => {
+                let top = self.stack.len() - 1;
+                let mut c = self.truthy(top);
+                if matches!(op, Op::AndJump(_)) {
+                    c = self.b.ins().bxor_imm(c, 1);
+                }
+                self.branch(c, t as usize, |_| {})?;
+                self.drop_top();
+            }
+            Op::NullishJump(t) | Op::JumpIfDefined(t) | Op::JumpIfNullish(t) => {
+                let top = self.stack.len() - 1;
+                let (v, home) = (self.stack[top], self.home(top));
+                let (a, _) = self.words(v, home);
+                let tag = self.tag_of(a);
+                let u = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(self.l.undefined));
+                let mut c = u;
+                if !matches!(op, Op::JumpIfDefined(_)) {
+                    let n = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(self.l.null));
+                    c = self.b.ins().bor(u, n);
+                }
+                if matches!(op, Op::JumpIfNullish(_)) {
+                    // Neither needs dropping.
+                    self.branch(c, t as usize, |s| {
+                        s.stack.pop();
+                    })?;
+                } else {
+                    let c = self.b.ins().bxor_imm(c, 1);
+                    self.branch(c, t as usize, |_| {})?;
+                    self.stack.pop();
+                }
+            }
+            Op::JumpIfNoFunction(t) => {
+                let n = self.stack.len();
+                let (v, home) = (self.stack[n - 2], self.home(n - 2));
+                let (a, _) = self.words(v, home);
+                let tag = self.tag_of(a);
+                let u = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(self.l.undefined));
+                let n = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(self.l.null));
+                let c = self.b.ins().bor(u, n);
+                self.branch(c, t as usize, |s| {
+                    s.drop_top();
+                    s.stack.pop();
+                })?;
+            }
+            Op::UnlessLt(t) | Op::UnlessLe(t) | Op::UnlessGt(t) | Op::UnlessGe(t) => self.unless(op, t)?,
+            Op::UnlessEq(t) | Op::UnlessNe(t) => {
+                let mut c = self.same();
+                if matches!(op, Op::UnlessEq(_)) {
+                    c = self.b.ins().bxor_imm(c, 1);
+                }
+                self.branch(c, t as usize, |_| {})?;
+            }
+
+            Op::GetProp(i) => self.get_prop(i),
+            Op::GetLocalProp(a, i) => {
+                self.sync(a as usize);
+                let v = match self.locals[a as usize].v {
+                    V::Mem => V::Local(u32::from(a)),
+                    v => v,
+                };
+                self.read(0, |s, slow| s.property(v, a as usize, u32::from(i), slow));
+            }
+            Op::GetThisProp(i) => self.this_prop(i),
+            Op::GetMethod(i) => self.get_method(i),
+            Op::SetProp(i) => self.set_prop(i),
+            Op::GetIndex => self.get_index(),
+            Op::SetIndex => self.set_index(),
+            Op::GetCell(i) | Op::GetCellCheck(i) => self.get_shared(|s| s.own_cell(i)),
+            Op::GetUp(i) | Op::GetUpCheck(i) => self.get_shared(|s| s.upper(i)),
+            Op::SetCell(i) | Op::SetCellCheck(i) => {
+                let at = self.own_cell(i);
+                self.set_shared(at, matches!(op, Op::SetCellCheck(_)));
+            }
+            Op::SetUp(i) | Op::SetUpCheck(i) => {
+                let at = self.upper(i);
+                self.set_shared(at, matches!(op, Op::SetUpCheck(_)));
+            }
+            Op::Special(Special::This) => {
+                let f = self.b.use_var(self.frame);
+                let (a, b) = (self.b.ins().load(I64, mem(), f, -16), self.b.ins().load(I64, mem(), f, -8));
+                // It never changes, but others may drop their share of it.
+                self.push(V::Pair(a, b));
+                self.settle(self.stack.len() - 1);
+            }
+
+            Op::Call(n) => {
+                self.heavy(Helper::Call, n as usize);
+                self.after_step(n as usize + 2, 1);
+                self.expect();
+            }
+            Op::New(n) => {
+                self.heavy(Helper::New, n as usize);
+                self.after_step(n as usize + 1, 1);
+                self.known(Ty::Obj);
+            }
+
+            Op::IterNext(t) => {
+                self.heavy(Helper::Step, 0);
+                let height = self.stack.len();
+                self.after_step(2, 3);
+                self.jumped(t, |s| s.stack.truncate(height))?;
+                self.expect();
+            }
+            Op::ForInNext(t) => {
+                self.heavy(Helper::Step, 0);
+                self.after_step(0, 1);
+                self.jumped(t, |s| {
+                    s.stack.pop();
+                })?;
+            }
+
+            // These need more than one step of the interpreter.
+            Op::Return
+            | Op::ReturnUndefined
+            | Op::Throw
+            | Op::ThrowConst(_)
+            | Op::CallSpread
+            | Op::NewSpread
+            | Op::EndFinally(_)
+            | Op::InitialYield
+            | Op::Yield
+            | Op::Resume(_)
+            | Op::Await
+            | Op::DelegateCall
+            | Op::DelegateResult(_)
+            | Op::IterResult(_)
+            | Op::BindThisLocal(_)
+            | Op::BindThisCell(_)
+            | Op::BindThisUp(_) => {
+                self.leave(pc, GO_ON);
+                return Ok(false);
+            }
+            // The rest changes nothing but the top of the stack.
+            _ => {
+                let Some((taken, given)) = help::effect(op) else { return Err("unknown instruction") };
+                if taken > self.stack.len() {
+                    return Err("too few values");
+                }
+                self.step(taken, given);
+                if matches!(op, Op::GetGlobal(_) | Op::GetGlobalOrUndefined(_)) {
+                    self.expect();
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// The interpreter always leaves this type here.
+    fn known(&mut self, t: Ty) {
+        let i = self.stack.len() - 1;
+        let home = self.home(i);
+        let (a, b) = self.load_words(home);
+        self.stack[i] = self.unpack(t, a, b);
+    }
+
+    fn this_prop(&mut self, i: u32) {
+        self.read(0, |s, slow| {
+            let f = s.b.use_var(s.frame);
+            let (a, b) = (s.b.ins().load(I64, mem(), f, -16), s.b.ins().load(I64, mem(), f, -8));
+            s.property(V::Pair(a, b), 0, i, slow)
+        });
+    }
+
+    /// Adds a small number to the top of the stack.
+    fn plus(&mut self, d: i32) -> bool {
+        let top = self.stack.len() - 1;
+        let v = self.stack[top];
+        if !v.is_number() && (v.ty() != Ty::Any || self.note() & seen::OTHER != 0) {
+            return false;
+        }
+        // The interpreter starts this instruction without the copy.
+        let is_step = matches!(self.ops[self.pc], Op::Step(_));
+        let state = self.stack.clone();
+        if !is_step {
+            self.stack.pop();
+        }
+        let v = if v.is_number() {
+            v
+        } else {
+            let home = self.home(top);
+            let (a, b) = self.words(v, home);
+            let tag = self.tag_of(a);
+            let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(self.l.num));
+            self.guard(ok);
+            let zero = self.b.ins().iconst(I64, 0);
+            V::Num(self.b.ins().bitcast(F64, mem_cast(), b.unwrap_or(zero)))
+        };
+        let r = match v {
+            V::Const(n) if n.checked_add(d).is_some() => V::Const(n + d),
+            V::Const(_) | V::Int(_) if self.note() & seen::WIDE == 0 => {
+                let (x, y) = (self.int(v), self.b.ins().iconst(I32, i64::from(d)));
+                let (r, over) = self.b.ins().sadd_overflow(x, y);
+                let e = self.exit(self.pc, WRONG);
+                let next = self.b.create_block();
+                self.b.ins().brif(over, e, &[], next, &[]);
+                self.b.switch_to_block(next);
+                V::Int(r)
+            }
+            v => {
+                let (x, y) = (self.num(v), self.b.ins().f64const(f64::from(d)));
+                V::Num(self.b.ins().fadd(x, y))
+            }
+        };
+        self.stack = state;
+        self.stack[top] = r;
+        true
+    }
+}
+
+fn mem_cast() -> MemFlags {
+    MemFlags::new()
+}

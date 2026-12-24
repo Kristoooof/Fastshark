@@ -13,6 +13,7 @@ pub mod convert;
 mod free;
 pub mod heap;
 mod iterate;
+pub mod jit;
 pub mod lexer;
 mod module;
 pub mod object;

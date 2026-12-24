@@ -152,6 +152,7 @@ pub struct Slot {
 pub struct Marker {
     objects: Vec<Obj>,
     cells: Vec<CellId>,
+    shapes: Vec<u32>,
     keys: Vec<Key>,
     /// Objects of the embedding program that live and die together.
     groups: Vec<Vec<Obj>>,
@@ -174,6 +175,10 @@ impl Marker {
             Value::Accessor(g, s) => self.objects.extend(g.iter().chain(s)),
             _ => {}
         }
+    }
+    /// Machine code knows them by number.
+    pub fn shapes(&mut self, all: &[u32]) {
+        self.shapes.extend(all);
     }
     pub fn object(&mut self, o: Obj) {
         self.objects.push(o);
@@ -216,6 +221,15 @@ const MIN_LIMIT: usize = 4 << 20;
 const TEXT_ROOM: usize = 64 << 20;
 
 impl Heap {
+    pub(crate) const OBJECTS: usize = std::mem::offset_of!(Heap, objects);
+    pub(crate) const CELLS: usize = std::mem::offset_of!(Heap, cells);
+
+    /// Size of a cell, and where its value is.
+    pub(crate) fn cell_layout() -> Option<(i64, i32)> {
+        (size_of::<Option<Cell>>() == size_of::<Cell>())
+            .then_some((size_of::<Cell>() as i64, std::mem::offset_of!(Cell, value) as i32))
+    }
+
     pub fn new(atoms: Atoms) -> Heap {
         Heap {
             objects: Vec::new(),
@@ -752,7 +766,9 @@ impl Heap {
                     });
                     continue;
                 }
-                let mut shape = object.shape;
+                m.shapes.push(object.shape);
+            } else if let Some(shape) = m.shapes.pop() {
+                let mut shape = shape;
                 while shape != NO_SHAPE {
                     let Some(Some(s)) = self.shapes.get_mut(shape as usize) else { break };
                     if std::mem::replace(&mut s.marked, true) {

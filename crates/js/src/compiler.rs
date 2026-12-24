@@ -430,6 +430,7 @@ impl Compiler {
         let f = self.f();
         f.code.ops.push(op);
         f.depth = f.depth.saturating_add_signed(effect(op));
+        f.code.height = f.code.height.max(f.depth + 2);
     }
 
     fn here(&mut self) -> usize {

@@ -4,6 +4,7 @@ use crate::SyntaxError;
 use crate::bigint::BigInt;
 use crate::code::{Capture, Code, Const, Op, Source, Special};
 use crate::heap::{Flags, Heap, Marker, NO_SHAPE};
+use crate::jit::{Left, seen};
 use crate::object::*;
 use crate::props::Descriptor;
 use crate::realm::{NAMES, Proto, SYMBOLS, k};
@@ -115,6 +116,11 @@ pub struct Limits {
     pub memory: usize,
     /// Functions of this length are compiled when they are called.
     pub lazy_from: u32,
+    /// Bytes of the thread's stack that scripts may use.
+    pub thread_stack: usize,
+    /// Machine code is made after so many calls or rounds of loops. Notes
+    /// begin after a tenth of that.
+    pub hot: u32,
 }
 
 impl Default for Limits {
@@ -126,6 +132,8 @@ impl Default for Limits {
             time: Duration::from_secs(10),
             memory: 2 << 30,
             lazy_from: crate::parser::LAZY_FROM,
+            thread_stack: 1 << 20,
+            hot: std::env::var("FASTSHARK_JIT_HOT").ok().and_then(|v| v.parse().ok()).unwrap_or(400),
         }
     }
 }
@@ -136,6 +144,12 @@ pub struct Vm {
     pub frames: Vec<Frame>,
     pc: usize,
     base: usize,
+    /// Rounds of loops that machine code may run before it asks.
+    pub(crate) budget: i32,
+    /// Why machine code stopped.
+    pub(crate) machine_error: Option<Value>,
+    /// The stack of the thread must not get below this address.
+    floor: usize,
     /// Objects that only a built-in function knows about.
     temps: Vec<Value>,
     /// Built-in functions running right now, since the last script.
@@ -203,6 +217,9 @@ impl Vm {
             frames: Vec::new(),
             pc: 0,
             base: 0,
+            budget: 0,
+            machine_error: None,
+            floor: 0,
             temps: Vec::new(),
             native_depth: 0,
             nested: 0,
@@ -237,6 +254,72 @@ impl Vm {
         vm.heap.make_unique(global);
         crate::builtins::install(&mut vm);
         vm
+    }
+
+    pub(crate) const PC: usize = std::mem::offset_of!(Vm, pc);
+    pub(crate) const BUDGET: usize = std::mem::offset_of!(Vm, budget);
+
+    pub(crate) fn pc(&self) -> usize {
+        self.pc
+    }
+
+    pub(crate) fn base(&self) -> usize {
+        self.base
+    }
+
+    /// Where the running function finds the variables of outer ones.
+    pub(crate) fn captures_ptr(&self) -> *const u32 {
+        match self.frames.last().map(|f| self.heap.kind(f.function)) {
+            Some(Kind::Function(c)) => c.captures.as_ptr().cast(),
+            _ => std::ptr::null(),
+        }
+    }
+
+    /// Whether the thread has room for more calls inside of each other.
+    fn has_depth(&self) -> bool {
+        let here = 0u8;
+        std::ptr::from_ref(&here) as usize > self.floor
+    }
+
+    /// Does the instruction at `pc` for machine code.
+    pub(crate) fn one_step(&mut self, pc: usize) -> Res<()> {
+        self.pc = pc;
+        self.execute::<true>(0).map(drop)
+    }
+
+    /// A call from machine code. Returns whether it was done; otherwise the
+    /// interpreter has to do it.
+    pub(crate) fn machine_call(&mut self, pc: usize, argc: usize, is_new: bool) -> Res<bool> {
+        self.pc = pc;
+        if !self.has_depth() {
+            return Ok(false);
+        }
+        self.pc = pc + 1;
+        let at = self.stack.len() - argc - 2 + usize::from(is_new);
+        let f = self.stack[at].clone();
+        let ok = if is_new { self.is_constructor(&f) } else { self.is_callable(&f) };
+        if !ok {
+            let linked = self.frames.last().map(|f| f.code.clone());
+            let Some(linked) = linked else { return Ok(false) };
+            if is_new {
+                let what = self.callee_name(&linked, &f);
+                return Err(self.type_error(&format!("{what} is not a constructor")));
+            }
+            return Err(self.not_callable(&linked, at));
+        }
+        if is_new {
+            self.stack.insert(at + 1, Value::Empty);
+        }
+        let stop = self.frames.len();
+        let v = match self.begin_call(argc, if is_new { f.as_obj() } else { None })? {
+            Some(v) => v,
+            None => self.run(stop)?,
+        };
+        if let Some(f) = self.frames.last() {
+            f.code.heat.note(pc, crate::jit::seen::of(&v));
+        }
+        self.push(v);
+        Ok(true)
     }
 
     // ---- For built-in functions ----
@@ -407,6 +490,7 @@ impl Vm {
             children: code.children.iter().map(|_| OnceCell::new()).collect(),
             templates: Default::default(),
             module,
+            heat: Default::default(),
         })
     }
 
@@ -482,6 +566,8 @@ impl Vm {
                 self.collect(&[]);
             }
             self.deadline = Some(Instant::now() + self.limits.time);
+            let here = 0u8;
+            self.floor = (std::ptr::from_ref(&here) as usize).saturating_sub(self.limits.thread_stack);
             self.terminated = false;
         }
         if !outermost {
@@ -890,7 +976,7 @@ impl Vm {
     /// Runs until only `stop` frames are left.
     fn run(&mut self, stop: usize) -> Res {
         loop {
-            match self.execute(stop) {
+            match self.execute::<false>(stop) {
                 Ok(v) => return Ok(v),
                 Err(e) => self.unwind(e, stop)?,
             }
@@ -1007,7 +1093,7 @@ impl Vm {
     }
 
     #[allow(clippy::cognitive_complexity)]
-    fn execute(&mut self, stop: usize) -> Res {
+    fn execute<const ONCE: bool>(&mut self, stop: usize) -> Res {
         const { assert!(size_of::<Op>() == 8) };
         let Some(frame) = self.frames.last() else { return Ok(Value::Undefined) };
         let mut linked = frame.code.clone();
@@ -1033,6 +1119,7 @@ impl Vm {
                     std::mem::forget(self.stack.pop());
                 } else {
                     debug_assert!(n >= 2);
+                    linked.heat.note(self.pc - 1, seen::OTHER);
                     let ($b, $a) = (self.pop(), self.pop());
                     let v = self.scoped(&[$a.clone(), $b.clone()], |vm| $slow(vm, $a, $b))?;
                     self.push(v);
@@ -1048,6 +1135,7 @@ impl Vm {
                         std::mem::forget(std::mem::replace(t, Value::Bool(v)));
                     }
                 } else {
+                    linked.heat.note(self.pc - 1, seen::OTHER);
                     let ($b, $a) = (self.pop(), self.pop());
                     let v =
                         self.scoped(&[$a.clone(), $b.clone()], |vm| vm.compare(linked.code.ops[vm.pc - 1], $a, $b))?;
@@ -1063,6 +1151,7 @@ impl Vm {
                     std::mem::forget(self.stack.pop());
                     yes
                 } else {
+                    linked.heat.note(self.pc - 1, seen::OTHER);
                     let ($b, $a) = (self.pop(), self.pop());
                     self.scoped(&[$a.clone(), $b.clone()], |vm| vm.compare($op, $a, $b))?.truthy()
                 };
@@ -1071,7 +1160,30 @@ impl Vm {
                 }
             }};
         }
+        macro_rules! seen {
+            ($v:expr) => {
+                linked.heat.note(self.pc - 1, seen::of($v))
+            };
+        }
+        // Machine code goes on from `self.pc` if there is some.
+        macro_rules! machine {
+            () => {
+                if !ONCE && linked.heat.beat(self.limits.hot) {
+                    match self.run_machine(&linked, self.pc) {
+                        Left::Error(e) => return Err(e),
+                        Left::Refused | Left::GoOn => {}
+                    }
+                }
+            };
+        }
+        if self.pc == 0 {
+            machine!();
+        }
+        let mut first = true;
         loop {
+            if ONCE && !std::mem::take(&mut first) {
+                return Ok(Value::Undefined);
+            }
             // SAFETY: every jump goes to an instruction, and the last one
             // never goes on.
             debug_assert!(self.pc < linked.code.ops.len());
@@ -1134,6 +1246,7 @@ impl Vm {
                     if let Value::Num(n) = &mut self.stack[at] {
                         *n += f64::from(d);
                     } else {
+                        linked.heat.note(self.pc - 1, seen::OTHER);
                         let v = self.stack[at].clone();
                         let v = match self.scoped(&[], |vm| vm.to_numeric(&v))? {
                             Value::Num(n) => Value::Num(n + f64::from(d)),
@@ -1164,6 +1277,7 @@ impl Vm {
                             self.get_named(&linked, i, &o)?
                         }
                     };
+                    seen!(&v);
                     self.push(v);
                 }
                 Op::GetThisProp(i) => {
@@ -1174,6 +1288,7 @@ impl Vm {
                             self.get_named(&linked, i, &o)?
                         }
                     };
+                    seen!(&v);
                     self.push(v);
                 }
                 Op::SetLocal(i) => {
@@ -1210,7 +1325,11 @@ impl Vm {
                     let at = self.base + i as usize;
                     self.stack[at] = Value::Cell(c);
                 }
-                Op::GetCell(i) => self.push(self.heap.cell(self.local_cell(i)).clone()),
+                Op::GetCell(i) => {
+                    let v = self.heap.cell(self.local_cell(i)).clone();
+                    seen!(&v);
+                    self.push(v);
+                }
                 Op::SetCell(i) => {
                     let v = self.pop();
                     let c = self.local_cell(i);
@@ -1221,6 +1340,7 @@ impl Vm {
                     if v.is_empty() {
                         return Err(self.not_ready(&linked.code.local_names[i as usize]));
                     }
+                    seen!(&v);
                     self.push(v);
                 }
                 Op::SetCellCheck(i) => {
@@ -1231,7 +1351,11 @@ impl Vm {
                     let v = self.pop();
                     self.heap.set_cell(c, v);
                 }
-                Op::GetUp(i) => self.push(self.heap.cell(upper[i as usize]).clone()),
+                Op::GetUp(i) => {
+                    let v = self.heap.cell(upper[i as usize]).clone();
+                    seen!(&v);
+                    self.push(v);
+                }
                 Op::SetUp(i) => {
                     let v = self.pop();
                     let c = upper[i as usize];
@@ -1242,6 +1366,7 @@ impl Vm {
                     if v.is_empty() {
                         return Err(self.not_ready(&linked.code.capture_names[i as usize]));
                     }
+                    seen!(&v);
                     self.push(v);
                 }
                 Op::SetUpCheck(i) => {
@@ -1288,10 +1413,12 @@ impl Vm {
                 }
                 Op::GetGlobal(i) => {
                     let v = self.get_global(&linked, i, true)?;
+                    seen!(&v);
                     self.push(v);
                 }
                 Op::GetGlobalOrUndefined(i) => {
                     let v = self.get_global(&linked, i, false)?;
+                    seen!(&v);
                     self.push(v);
                 }
                 Op::SetGlobal(i) => {
@@ -1314,6 +1441,7 @@ impl Vm {
                             self.get_named(&linked, i, &o)?
                         }
                     };
+                    seen!(&v);
                     if let Some(t) = self.stack.last_mut() {
                         *t = v;
                     }
@@ -1326,6 +1454,7 @@ impl Vm {
                             self.get_named(&linked, i, &o)?
                         }
                     };
+                    seen!(&f);
                     let n = self.stack.len();
                     let o = std::mem::replace(&mut self.stack[n - 1], f);
                     self.push(o);
@@ -1350,6 +1479,12 @@ impl Vm {
                             self.scoped(&[], |vm| vm.get_computed(&o, &key))?
                         }
                     };
+                    seen!(&v);
+                    if let Value::Obj(o) = &self.stack[n - 2]
+                        && matches!(self.heap.kind(*o), Kind::Typed(_))
+                    {
+                        linked.heat.note(self.pc - 1, seen::TYPED);
+                    }
                     if op == Op::GetIndex {
                         self.stack.truncate(n - 1);
                         self.stack[n - 2] = v;
@@ -1362,6 +1497,11 @@ impl Vm {
                 }
                 Op::SetIndex => {
                     let n = self.stack.len();
+                    if let Value::Obj(o) = &self.stack[n - 3]
+                        && matches!(self.heap.kind(*o), Kind::Typed(_))
+                    {
+                        linked.heat.note(self.pc - 1, seen::TYPED);
+                    }
                     if !self.set_element(n) {
                         let [o, key, v] = [3, 2, 1].map(|i| self.stack[n - i].clone());
                         let strict = linked.code.strict;
@@ -1640,6 +1780,9 @@ impl Vm {
                     self.push(Value::Bool(yes));
                 }
                 Op::Neg => {
+                    if !matches!(self.top(), Value::Num(_)) {
+                        linked.heat.note(self.pc - 1, seen::OTHER);
+                    }
                     let v = self.pop();
                     let v = match self.scoped(std::slice::from_ref(&v), |vm| vm.to_numeric(&v))? {
                         Value::BigInt(b) => Value::BigInt(Rc::new(b.neg())),
@@ -1650,12 +1793,16 @@ impl Vm {
                 }
                 Op::ToNumeric => {
                     if !matches!(self.top(), Value::Num(_)) {
+                        linked.heat.note(self.pc - 1, seen::OTHER);
                         let v = self.pop();
                         let v = self.scoped(std::slice::from_ref(&v), |vm| vm.to_numeric(&v))?;
                         self.push(v);
                     }
                 }
                 Op::ToNumber => {
+                    if !matches!(self.top(), Value::Num(_)) {
+                        linked.heat.note(self.pc - 1, seen::OTHER);
+                    }
                     let v = self.pop();
                     let n = self.scoped(std::slice::from_ref(&v), |vm| vm.to_number(&v))?;
                     self.push(Value::Num(n));
@@ -1673,6 +1820,9 @@ impl Vm {
                     self.push(Value::Bool(v));
                 }
                 Op::BitNot => {
+                    if !matches!(self.top(), Value::Num(_)) {
+                        linked.heat.note(self.pc - 1, seen::OTHER);
+                    }
                     let v = self.pop();
                     let v = match self.scoped(std::slice::from_ref(&v), |vm| vm.to_numeric(&v))? {
                         Value::BigInt(b) => {
@@ -1691,6 +1841,7 @@ impl Vm {
                 Op::Step(d) => match self.stack.last_mut() {
                     Some(Value::Num(n)) => *n += f64::from(d),
                     Some(Value::BigInt(b)) => {
+                        linked.heat.note(self.pc - 1, seen::OTHER);
                         if let Some(v) = b.add(&BigInt::from_i64(i64::from(d))) {
                             *b = Rc::new(v);
                         }
@@ -1703,6 +1854,7 @@ impl Vm {
                 Op::Loop(t) => {
                     self.pc = t as usize;
                     self.tick()?;
+                    machine!();
                 }
                 Op::JumpIfFalse(t) => {
                     if !self.pop().truthy() {
@@ -1749,8 +1901,16 @@ impl Vm {
                         return Err(self.not_callable(&linked, at));
                     }
                     match self.begin_call(argc as usize, None)? {
-                        Some(v) => self.push(v),
-                        None => reload!(),
+                        Some(v) => {
+                            seen!(&v);
+                            self.push(v);
+                        }
+                        None => {
+                            reload!();
+                            if self.pc == 0 {
+                                machine!();
+                            }
+                        }
                     }
                 }
                 Op::CallSpread => {
@@ -1787,7 +1947,12 @@ impl Vm {
                     self.stack.insert(at + 1, Value::Empty);
                     match self.begin_call(argc, f.as_obj())? {
                         Some(v) => self.push(v),
-                        None => reload!(),
+                        None => {
+                            reload!();
+                            if self.pc == 0 {
+                                machine!();
+                            }
+                        }
                     }
                 }
                 Op::SuperCall(_) | Op::SuperCallSpread => {
@@ -1835,8 +2000,11 @@ impl Vm {
                     if self.frames.len() <= stop {
                         return Ok(v);
                     }
-                    self.push(v);
                     reload!();
+                    if self.pc > 0 {
+                        seen!(&v);
+                    }
+                    self.push(v);
                 }
                 Op::Throw => return Err(self.pop()),
                 Op::ThrowConst(i) => {
@@ -1891,7 +2059,10 @@ impl Vm {
                         }
                     };
                     match (step, op) {
-                        (Some(v), _) => self.push(v),
+                        (Some(v), _) => {
+                            seen!(&v);
+                            self.push(v);
+                        }
                         (None, Op::IterNext(t)) => {
                             self.stack[n - 1] = Value::Undefined;
                             self.pc = t as usize;

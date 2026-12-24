@@ -46,6 +46,8 @@ pub struct Linked {
     pub templates: RefCell<HashMap<u32, Obj>>,
     /// Which script or module the code belongs to.
     pub module: Option<u32>,
+    /// How often it ran, and what machine code there is.
+    pub heat: crate::jit::Heat,
 }
 
 /// Code that this page may run. Most functions of a library never are, so the
@@ -398,6 +400,9 @@ pub fn trace_code(c: &Unlinked, m: &mut Marker) {
 
 pub fn trace_linked(c: &Linked, m: &mut Marker) {
     c.templates.borrow().values().for_each(|o| m.object(*o));
+    if let Some(machine) = &*c.heat.machine.borrow() {
+        m.shapes(&machine.shapes);
+    }
 }
 
 impl Reaction {

@@ -1,0 +1,144 @@
+//! Where values and objects keep what. Rust does not promise any layout, so
+//! it is looked up when the program runs. If something is not as expected,
+//! there is no machine code, only the interpreter.
+
+use crate::heap::{Heap, Object};
+use crate::object::Kind;
+use crate::value::{CellId, Obj, Str, Value};
+use crate::vm::Vm;
+use std::mem::MaybeUninit;
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    pub undefined: u32,
+    pub null: u32,
+    pub boolean: u32,
+    pub num: u32,
+    pub text: u32,
+    pub big: u32,
+    pub obj: u32,
+    pub empty: u32,
+    pub cell: u32,
+    /// Inside of a `Vec`.
+    pub vec_ptr: i32,
+    pub vec_len: i32,
+    /// First byte of a `Kind`.
+    pub array: u8,
+    /// Where a list or box inside of a `Kind` starts.
+    pub list: i32,
+    pub object_size: i64,
+    pub shape: i32,
+    pub slots: i32,
+    pub kind: i32,
+    pub frozen: i32,
+    pub cell_size: i64,
+    pub cell_value: i32,
+    // From here inside of a `Vm`.
+    pub objects: i32,
+    pub cells: i32,
+    pub epoch: i32,
+    pub stack: i32,
+    pub pc: i32,
+    pub budget: i32,
+}
+
+/// The bytes of a value, the rest filled with a pattern.
+fn words<T, const N: usize>(v: &T) -> [u64; N] {
+    let mut out = [0; N];
+    assert_eq!(size_of::<T>(), N * 8);
+    // SAFETY: as many bytes as both have. Padding may hold anything, but
+    // reading it as bytes only gives odd numbers, which are compared.
+    unsafe {
+        let from = std::ptr::from_ref(v).cast::<MaybeUninit<u64>>();
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = from.add(i).read().assume_init();
+        }
+    }
+    out
+}
+
+fn value(v: &Value) -> (u32, u32, u64) {
+    let [a, b] = words::<Value, 2>(v);
+    (a as u32, (a >> 32) as u32, b)
+}
+
+fn find() -> Option<Layout> {
+    let tag = |v: &Value| value(v).0;
+    // Payloads: 32 bits after the tag, or the second word.
+    let checks = [
+        value(&Value::Num(1.5)).2 == 1.5f64.to_bits(),
+        value(&Value::Num(-7.25)).2 == (-7.25f64).to_bits(),
+        value(&Value::Obj(Obj(0x1234_5678))).1 == 0x1234_5678,
+        value(&Value::Cell(CellId(0x8765_4321))).1 == 0x8765_4321,
+        value(&Value::Bool(true)).1 & 0xFF == 1,
+        value(&Value::Bool(false)).1 & 0xFF == 0,
+        tag(&Value::Num(0.0)) == tag(&Value::Num(9.0)),
+        tag(&Value::Bool(true)) == tag(&Value::Bool(false)),
+    ];
+    let tags = [
+        Value::Undefined,
+        Value::Null,
+        Value::Bool(true),
+        Value::Num(1.0),
+        Value::Str(Str::default()),
+        Value::BigInt(Default::default()),
+        Value::Obj(Obj(1)),
+        Value::Empty,
+        Value::Cell(CellId(1)),
+    ];
+    let tags: Vec<u32> = tags.iter().map(tag).collect();
+    let distinct = tags.iter().enumerate().all(|(i, t)| !tags[..i].contains(t));
+    if !checks.iter().all(|c| *c) || !distinct {
+        return None;
+    }
+
+    let mut list: Vec<Value> = Vec::with_capacity(11);
+    list.resize(3, Value::Null);
+    let at = list.as_ptr() as u64;
+    let place = |w: &[u64], v: u64| w.iter().position(|x| *x == v).map(|i| i as i32 * 8);
+    let w = words::<Vec<Value>, 3>(&list);
+    let (vec_ptr, vec_len) = (place(&w, at)?, place(&w, 3)?);
+    let array = Kind::Array(list);
+    let w = words::<Kind, 4>(&array);
+    let start = place(&w, at)? - vec_ptr;
+    let first = |k: &Kind| words::<Kind, 4>(k)[0] as u8;
+    let heap = |o: usize| (std::mem::offset_of!(Vm, heap) + o) as i32;
+    let (cell_size, cell_value) = Heap::cell_layout()?;
+    if size_of::<Option<Object>>() != size_of::<Object>() {
+        return None;
+    }
+    Some(Layout {
+        undefined: tags[0],
+        null: tags[1],
+        boolean: tags[2],
+        num: tags[3],
+        text: tags[4],
+        big: tags[5],
+        obj: tags[6],
+        empty: tags[7],
+        cell: tags[8],
+        vec_ptr,
+        vec_len,
+        array: first(&array),
+        list: start,
+        object_size: size_of::<Object>() as i64,
+        shape: std::mem::offset_of!(Object, shape) as i32,
+        slots: std::mem::offset_of!(Object, slots) as i32,
+        kind: std::mem::offset_of!(Object, kind) as i32,
+        frozen: std::mem::offset_of!(Object, frozen) as i32,
+        cell_size,
+        cell_value,
+        objects: heap(Heap::OBJECTS),
+        cells: heap(Heap::CELLS),
+        epoch: heap(std::mem::offset_of!(Heap, epoch)),
+        stack: std::mem::offset_of!(Vm, stack) as i32,
+        pc: Vm::PC as i32,
+        budget: Vm::BUDGET as i32,
+    })
+}
+
+pub fn layout() -> Option<&'static Layout> {
+    static LAYOUT: OnceLock<Option<Layout>> = OnceLock::new();
+    LAYOUT.get_or_init(find).as_ref()
+}
