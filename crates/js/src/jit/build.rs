@@ -168,6 +168,7 @@ pub struct Builder<'a, 'b> {
     /// The instruction before has done this one as well.
     skip: bool,
     leads: Vec<bool>,
+    log: bool,
     pub shapes_used: Vec<u32>,
     pub objects_used: Vec<Obj>,
 }
@@ -179,8 +180,8 @@ fn mem() -> MemFlags {
 }
 
 pub struct Plan {
-    pub entry: usize,
-    pub entry_shape: Shape,
+    /// Where the code can be entered for sure, and what is known there.
+    pub entries: Vec<(usize, Shape)>,
     pub range: (usize, usize),
 }
 
@@ -213,7 +214,7 @@ pub fn build(
     sig.params.extend([I64, I64, I64, I64].map(AbiParam::new));
     sig.returns.push(AbiParam::new(I64));
     let mut shapes = BTreeMap::new();
-    shapes.insert(plan.entry, plan.entry_shape.clone());
+    shapes.extend(plan.entries.iter().cloned());
     for _ in 0..24 {
         let mut f = Function::with_name_signature(Default::default(), sig.clone());
         let mut ctx = FunctionBuilderContext::new();
@@ -269,6 +270,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             pc: 0,
             skip: false,
             leads: Vec::new(),
+            log: super::logs(),
             shapes_used: Vec::new(),
             objects_used: Vec::new(),
         }
@@ -289,8 +291,8 @@ impl<'a, 'b> Builder<'a, 'b> {
     fn leaders(&self, plan: &Plan) -> (Vec<bool>, Vec<usize>) {
         let (from, to) = self.range;
         let mut leads = vec![false; self.ops.len() + 1];
-        let mut entries = vec![plan.entry];
-        leads[plan.entry] = true;
+        let mut entries: Vec<usize> = plan.entries.iter().map(|e| e.0).collect();
+        entries.iter().for_each(|e| leads[*e] = true);
         for op in &self.ops[from..to] {
             let mut op = *op;
             let is_loop = matches!(op, Op::Loop(_));
@@ -1104,6 +1106,14 @@ impl<'a, 'b> Builder<'a, 'b> {
     /// Lets the interpreter do this one, which leaves `n` values in place of
     /// the `taken` ones on top.
     fn step(&mut self, taken: usize, n: usize) {
+        if self.log {
+            let site = match self.ops[self.pc] {
+                Op::GetProp(i) | Op::DefineProp(i) => Some(self.linked.sites[i as usize].get()),
+                Op::GetLocalProp(_, i) => Some(self.linked.sites[i as usize].get()),
+                _ => None,
+            };
+            eprintln!("  {}: {:?} seen {:#x} {site:?} {}", self.pc, self.ops[self.pc], self.note(), self.vm.heap.generation);
+        }
         self.heavy(Helper::Step, 0);
         self.after_step(taken, n);
     }
@@ -1951,9 +1961,34 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.branch(c, t as usize, then)
     }
 
+    /// Whether the interpreter has never been here, as far as it can be told.
+    /// Then nothing is known about types, and it should go first.
+    fn is_new(&self, op: Op) -> bool {
+        let tells = matches!(
+            op,
+            Op::GetProp(_)
+                | Op::GetLocalProp(..)
+                | Op::GetThisProp(_)
+                | Op::GetMethod(_)
+                | Op::GetGlobal(_)
+                | Op::GetIndex
+                | Op::GetUp(_)
+                | Op::GetUpCheck(_)
+                | Op::GetCell(_)
+                | Op::GetCellCheck(_)
+                | Op::Call(_)
+                | Op::New(_)
+        );
+        tells && self.note() == 0 && self.vm.limits.hot > 0
+    }
+
     /// Returns whether the next instruction can be reached from here.
     fn instruction(&mut self, op: Op) -> Result<bool, Failed> {
         let pc = self.pc;
+        if self.is_new(op) {
+            self.leave(pc, WRONG);
+            return Ok(false);
+        }
         match op {
             Op::Nop => {}
             Op::Const(i) => match &self.linked.consts[i as usize] {
@@ -2325,7 +2360,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
 
             Op::IterNext(t) => {
-                self.heavy(Helper::Step, 0);
+                self.heavy(Helper::IterStep, 0);
                 let height = self.stack.len();
                 self.after_step(2, 3);
                 self.jumped(t, |s| s.stack.truncate(height))?;
@@ -2377,6 +2412,29 @@ impl<'a, 'b> Builder<'a, 'b> {
                 self.push(V::Obj(o));
             }
             Op::DefineProp(i) => self.define_prop(i),
+            Op::NewArray(n) => {
+                self.heavy(Helper::NewArray, n as usize);
+                self.after_step(n as usize, 1);
+                self.known(Ty::Obj);
+            }
+            Op::GetIterator => {
+                self.heavy(Helper::GetIterator, 0);
+                self.after_step(1, 2);
+            }
+            Op::IterStep => {
+                self.heavy(Helper::IterStep, 0);
+                self.after_step(2, 3);
+                self.expect();
+            }
+            Op::IterClose => {
+                self.heavy(Helper::IterClose, 0);
+                self.after_step(2, 0);
+            }
+            Op::AppendAll => {
+                self.heavy(Helper::AppendAll, 0);
+                self.after_step(2, 1);
+            }
+            Op::RequireObject if matches!(self.stack[self.stack.len() - 1], V::Obj(_)) => {}
             // The rest changes nothing but the top of the stack.
             _ => {
                 let Some((taken, given)) = help::effect(op) else { return Err("unknown instruction") };
@@ -2463,7 +2521,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             Known::Min | Known::Max | Known::Imul => 2,
             _ => 1,
         };
-        if argc != needed || matches!(known, Known::TypedLen) {
+        if argc != needed || matches!(known, Known::TypedLen | Known::IterNext | Known::GeneratorNext) {
             return false;
         }
         let a = self.stack[args];
@@ -2575,7 +2633,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let (x, y) = (self.wrap(a), self.wrap(b));
                 V::Int(self.b.ins().imul(x, y))
             }
-            Known::TypedLen => V::Const(0),
+            Known::TypedLen | Known::IterNext | Known::GeneratorNext => V::Const(0),
             Known::Of(f) => {
                 let x = self.num(a);
                 let f = self.b.ins().iconst(I64, f as *const () as i64);

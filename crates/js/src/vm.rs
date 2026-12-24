@@ -167,6 +167,8 @@ pub struct Vm {
     pc: usize,
     base: usize,
     makers: [Maker; MAKERS],
+    /// Machine code that is out of date, but may still be running further up.
+    pub(crate) retired: Vec<Rc<crate::jit::Machine>>,
     /// Built-in functions that machine code knows.
     pub(crate) known: HashMap<Obj, crate::jit::Known>,
     /// Rounds of loops that machine code may run before it asks.
@@ -251,6 +253,7 @@ impl Vm {
             pc: 0,
             base: 0,
             makers: [Maker::default(); MAKERS],
+            retired: Vec::new(),
             known: HashMap::new(),
             budget: 0,
             machine_error: None,
@@ -308,8 +311,28 @@ impl Vm {
         self.pc
     }
 
+    pub(crate) fn set_pc(&mut self, pc: usize) {
+        self.pc = pc;
+    }
+
+    /// Closes the iterator on top, as `Op::IterClose`.
+    pub(crate) fn machine_close(&mut self, pc: usize) -> Res<()> {
+        self.pc = pc + 1;
+        let (next, i) = (self.pop(), self.pop());
+        if !next.is_undefined() {
+            self.scoped(std::slice::from_ref(&i), |vm| vm.close_iterator(&i))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn base(&self) -> usize {
         self.base
+    }
+
+    /// Whether so many bytes more fit on the stack, and a frame.
+    #[inline]
+    pub(crate) fn has_stack(&self, bytes: usize) -> bool {
+        self.stack.len() * size_of::<Value>() + bytes <= self.stack_limit && self.frames.len() < self.frame_limit
     }
 
     /// Machine code may put so many values on the stack.
@@ -418,6 +441,17 @@ impl Vm {
             (Value::Str(a), Value::Str(b)) => {
                 let (a, b) = (a.clone(), b.clone());
                 Value::Str(self.concat(&a, &b)?)
+            }
+            (Value::Str(a), Value::Num(b)) if *b as i32 as f64 == *b && a.len() < 20 && a.is_latin() => {
+                let mut digits = [0; 20];
+                let digits = crate::convert::whole_digits(i64::from(*b as i32), &mut digits);
+                let mut out = Vec::with_capacity(a.len() + digits.len());
+                if let crate::value::Flat::Latin(a) = a.flat() {
+                    out.extend_from_slice(a);
+                }
+                out.extend_from_slice(digits);
+                self.heap.debt += 24 + out.len();
+                Value::Str(Str::latin(out))
             }
             (Value::Str(a), Value::Num(b)) => {
                 let (a, b) = (a.clone(), self.number_string(*b));
@@ -553,7 +587,7 @@ impl Vm {
             generator: None,
         });
         (self.pc, self.base) = (0, base);
-        match self.run_machine(&linked, 0) {
+        match self.run_known(&linked) {
             Left::Done(mut v) => {
                 if is_new && !matches!(v, Value::Obj(_)) {
                     v = self.stack[at + 1].clone();
@@ -817,6 +851,9 @@ impl Vm {
             }
             if self.heap.is_due() && self.nested == 0 && self.native_depth == 0 && self.frames.is_empty() {
                 self.collect(&[]);
+            }
+            if self.frames.is_empty() && self.nested == 0 {
+                self.retired.clear();
             }
             self.deadline = Some(Instant::now() + self.limits.time);
             let here = 0u8;
@@ -2260,6 +2297,7 @@ impl Vm {
                         linked.heat.note_call(self.pc - 1, *f, &self.heap);
                     }
                     self.stack.insert(at + 1, Value::Empty);
+                    linked.heat.note(self.pc - 1, seen::OBJ);
                     match self.begin_call(argc, f.as_obj())? {
                         Some(v) => self.push(v),
                         None => {

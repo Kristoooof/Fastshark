@@ -47,6 +47,11 @@ pub enum Helper {
     AddTo,
     Spread,
     NewSpread,
+    NewArray,
+    GetIterator,
+    IterStep,
+    IterClose,
+    AppendAll,
     /// The rest of a call that machine code began itself.
     Finish,
 }
@@ -75,6 +80,11 @@ impl Helper {
             | Helper::Add
             | Helper::AddTo
             | Helper::Spread
+            | Helper::NewArray
+            | Helper::GetIterator
+            | Helper::IterStep
+            | Helper::IterClose
+            | Helper::AppendAll
             | Helper::NewSpread => (&[I64, I64, I64], Some(I64)),
         }
     }
@@ -103,6 +113,11 @@ impl Helper {
             Helper::Add => add as *const () as usize,
             Helper::AddTo => add_to as *const () as usize,
             Helper::Spread => spread as *const () as usize,
+            Helper::NewArray => new_array as *const () as usize,
+            Helper::GetIterator => get_iterator as *const () as usize,
+            Helper::IterStep => iter_step as *const () as usize,
+            Helper::IterClose => iter_close as *const () as usize,
+            Helper::AppendAll => append_all as *const () as usize,
             Helper::NewSpread => new_spread as *const () as usize,
             Helper::New => new as *const () as usize,
             Helper::Finish => finish as *const () as usize,
@@ -227,6 +242,68 @@ extern "C" fn add(vm: *mut Vm, pc: usize, _: usize) -> i64 {
 
 extern "C" fn add_to(vm: *mut Vm, pc: usize, slot: usize) -> i64 {
     guarded(vm, |vm| vm.machine_add_to(pc, slot).map(|()| true))
+}
+
+extern "C" fn new_array(vm: *mut Vm, _: usize, n: usize) -> i64 {
+    guarded(vm, |vm| {
+        let items = vm.stack.split_off(vm.stack.len() - n);
+        let proto = vm.proto(Proto::Array);
+        let a = vm.heap.alloc(Some(proto), Kind::Array(items));
+        vm.stack.push(Value::Obj(a));
+        Ok(true)
+    })
+}
+
+extern "C" fn get_iterator(vm: *mut Vm, pc: usize, _: usize) -> i64 {
+    guarded(vm, |vm| {
+        vm.set_pc(pc + 1);
+        let v = vm.stack.last().cloned().unwrap_or_default();
+        let (i, next) = vm.scoped(&[], |vm| vm.get_iterator(&v, false))?;
+        vm.stack.pop();
+        vm.stack.push(i);
+        vm.stack.push(next);
+        Ok(true)
+    })
+}
+
+extern "C" fn iter_step(vm: *mut Vm, pc: usize, _: usize) -> i64 {
+    guarded(vm, |vm| {
+        let n = vm.stack.len();
+        match vm.array_step(n) {
+            Some(Some(v)) => {
+                if let Some(f) = vm.frames.last() {
+                    f.code.heat.note(pc, super::seen::of(&v));
+                }
+                vm.set_pc(pc + 1);
+                vm.stack.push(v);
+                Ok(true)
+            }
+            _ => vm.one_step(pc).map(|()| true),
+        }
+    })
+}
+
+extern "C" fn iter_close(vm: *mut Vm, pc: usize, _: usize) -> i64 {
+    guarded(vm, |vm| vm.machine_close(pc).map(|()| true))
+}
+
+extern "C" fn append_all(vm: *mut Vm, pc: usize, _: usize) -> i64 {
+    guarded(vm, |vm| {
+        let n = vm.stack.len();
+        if let (Value::Obj(to), Value::Obj(from)) = (&vm.stack[n - 2], &vm.stack[n - 1]) {
+            let (to, from) = (*to, *from);
+            if let Some(items) = vm.plain_items(from)
+                && let Kind::Array(list) = vm.heap.kind_mut(to)
+            {
+                let more = items.len() * size_of::<Value>();
+                list.extend(items);
+                vm.heap.debt += more;
+                vm.stack.pop();
+                return Ok(true);
+            }
+        }
+        vm.one_step(pc).map(|()| true)
+    })
 }
 
 extern "C" fn spread(vm: *mut Vm, pc: usize, _: usize) -> i64 {

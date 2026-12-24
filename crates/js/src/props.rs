@@ -669,7 +669,8 @@ impl Vm {
         match self.heap.kind(o) {
             Kind::Proxy(..) | Kind::Namespace(_) | Kind::Primitive(Value::Str(_)) => false,
             Kind::Host(c, _) => c.get.is_none() && c.set.is_none(),
-            Kind::Array(_) | Kind::Arguments(_) | Kind::Typed(_) => key != k::LENGTH && key.as_index().is_none(),
+            Kind::Array(_) | Kind::Arguments(_) => key != k::LENGTH && key.as_index().is_none(),
+            Kind::Typed(_) => key.as_index().is_none(),
             Kind::Function(_) => !matches!(key, k::LENGTH | k::NAME | k::PROTOTYPE) || !self.heap.get(o).lazy,
             _ => true,
         }

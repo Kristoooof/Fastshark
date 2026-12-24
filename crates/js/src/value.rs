@@ -409,6 +409,10 @@ impl Str {
         self.flat()
     }
 
+    pub fn is_latin(&self) -> bool {
+        matches!(self.flat(), Flat::Latin(_))
+    }
+
     /// The same for equal strings, and remembered.
     pub fn quick_hash(&self) -> u32 {
         let known = self.0.hash.get();

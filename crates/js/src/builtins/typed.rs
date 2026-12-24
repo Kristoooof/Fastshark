@@ -13,12 +13,6 @@ pub fn install(vm: &mut Vm) {
         Ok(Value::Bool(v.as_obj().is_some_and(|o| matches!(vm.heap.kind(o), Kind::Typed(_) | Kind::DataView(_)))))
     });
     let p = vm.proto(Proto::ArrayBuffer);
-    let key = vm.heap.key("length");
-    if let Some(s) = vm.heap.find(p, key)
-        && let Value::Accessor(Some(f), _) = s.value
-    {
-        vm.known.insert(f, crate::jit::Known::TypedLen);
-    }
     vm.getter(p, "byteLength", |vm, c| this_buffer(vm, c).map(|b| Value::from(b.1)));
     vm.method(p, "slice", 2, |vm, c| {
         let (o, n) = this_buffer(vm, c)?;
@@ -40,6 +34,12 @@ pub fn install(vm: &mut Vm) {
     vm.accessor(base, k::SPECIES, "[Symbol.species]", super::return_this, None);
     vm.methods(base, &[("from", 1, from), ("of", 0, of)]);
     vm.getter(p, "length", |vm, c| this_typed(vm, c).map(|t| Value::from(t.4)));
+    let key = vm.heap.key("length");
+    if let Some(s) = vm.heap.find(p, key)
+        && let Value::Accessor(Some(f), _) = s.value
+    {
+        vm.known.insert(f, crate::jit::Known::TypedLen);
+    }
     vm.getter(p, "byteLength", |vm, c| this_typed(vm, c).map(|t| Value::from(t.4 * t.2.size())));
     vm.getter(p, "byteOffset", |vm, c| this_typed(vm, c).map(|t| Value::from(t.3)));
     vm.getter(p, "buffer", |vm, c| this_typed(vm, c).map(|t| Value::Obj(t.1)));

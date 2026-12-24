@@ -45,6 +45,9 @@ pub enum Known {
     Push,
     /// The getter of the length of typed arrays.
     TypedLen,
+    /// `next` of the iterators of lists, maps and texts.
+    IterNext,
+    GeneratorNext,
 }
 
 /// Types that were seen at an instruction.
@@ -113,6 +116,8 @@ pub struct Heat {
     /// How often it was translated, and how often a guess was wrong since.
     tries: Cell<u8>,
     wrong: Cell<u32>,
+    /// Rounds of loops that the machine code has no entry for.
+    missed: Cell<u32>,
     /// Where the machine code starts, if it can be entered at the beginning.
     pub entry: Cell<usize>,
     /// Bytes it needs on the stack.
@@ -125,7 +130,7 @@ pub struct Heat {
 
 pub const MANY: u32 = u32::MAX;
 
-const MAX_TRIES: u8 = 8;
+const MAX_TRIES: u8 = 12;
 const MAX_WRONG: u32 = 12;
 /// Longer pieces take too long to translate.
 const MAX_OPS: usize = 6000;
@@ -159,9 +164,11 @@ impl Heat {
         (c != 0 && c != MANY).then_some(Obj(c))
     }
 
-    fn forget_machine(&self) {
-        *self.machine.borrow_mut() = None;
+    /// Takes the machine code away. It may still be running.
+    #[must_use]
+    fn forget_machine(&self) -> Option<Rc<Machine>> {
         self.entry.set(0);
+        self.machine.borrow_mut().take()
     }
 
     /// Whether machine code, or more notes, might be worth it now.
@@ -212,6 +219,12 @@ pub fn works() -> bool {
     isa().is_some() && layout::layout().is_some()
 }
 
+/// Whether to tell what is translated, for those who work on this.
+fn logs() -> bool {
+    static LOGS: OnceLock<bool> = OnceLock::new();
+    *LOGS.get_or_init(|| std::env::var_os("FASTSHARK_JIT_LOG").is_some())
+}
+
 fn isa() -> Option<&'static OwnedTargetIsa> {
     static ISA: OnceLock<Option<OwnedTargetIsa>> = OnceLock::new();
     ISA.get_or_init(|| {
@@ -229,11 +242,12 @@ fn isa() -> Option<&'static OwnedTargetIsa> {
 fn translate(vm: &Vm, linked: &Linked, pc: usize) -> Option<Machine> {
     let code = &linked.code;
     let n = code.ops.len();
-    let (entry, range) = if pc == 0 || n <= MAX_OPS / 2 && pc != 0 && code.kind_is_function() {
-        (0, (0, n))
+    let whole = n <= MAX_OPS / 2 && (pc == 0 || code.kind_is_function());
+    let range = if whole {
+        (0, n)
     } else {
         let end = code.ops.iter().rposition(|o| matches!(o, Op::Loop(t) if *t as usize == pc))?;
-        (pc, (pc, end + 1))
+        (pc, end + 1)
     };
     if range.1 - range.0 > MAX_OPS {
         return None;
@@ -241,22 +255,25 @@ fn translate(vm: &Vm, linked: &Linked, pc: usize) -> Option<Machine> {
     let t = Target { isa: &**isa()?, layout: layout::layout()? };
     let locals = code.locals as usize;
     let base = vm.base();
-    let values: Vec<Value> = if entry == 0 {
+    let mut entries = Vec::new();
+    if whole {
         // Variables are still empty at the beginning.
         let given = |i: usize| i < code.params as usize || code.rest == Some(i as u32);
-        (0..locals).map(|i| if given(i) { vm.stack[base + i].clone() } else { Value::Undefined }).collect()
-    } else {
-        vm.stack[base..].to_vec()
-    };
-    let shape = build::shape_of(&values, locals, entry != 0);
-    let plan = Plan { entry, entry_shape: shape, range };
+        let values: Vec<Value> =
+            (0..locals).map(|i| if given(i) { vm.stack[base + i].clone() } else { Value::Undefined }).collect();
+        entries.push((0, build::shape_of(&values, locals, false)));
+    }
+    if pc != 0 {
+        entries.push((pc, build::shape_of(&vm.stack[base..], locals, true)));
+    }
+    let plan = Plan { entries, range };
     let notes = linked.heat.seen.get();
     let seen = |pc: usize| notes.map_or(0, |s| s[pc].get());
     let made = build::build(&t, vm, linked, &plan, &seen);
     let (f, entries, shapes, objects) = match made {
         Ok(m) => m,
         Err(e) => {
-            if std::env::var_os("FASTSHARK_JIT_LOG").is_some() {
+            if logs() {
                 eprintln!("jit: {}: {e}", code.name);
             }
             return None;
@@ -274,8 +291,8 @@ fn translate(vm: &Vm, linked: &Linked, pc: usize) -> Option<Machine> {
         return None;
     }
     let bytes = compiled.code_buffer();
-    if std::env::var_os("FASTSHARK_JIT_LOG").is_some() {
-        eprintln!("jit: {} at {entry}: {} instructions, {} bytes", code.name, range.1 - range.0, bytes.len());
+    if logs() {
+        eprintln!("jit: {} from {pc}: {} instructions, {} bytes", code.name, range.1 - range.0, bytes.len());
     }
     let memory = memory::Code::new(bytes)?;
     Some(Machine { code: memory, entries, shapes, objects, room: locals + code.height as usize + 8 })
@@ -325,7 +342,17 @@ impl Vm {
                 m
             }
         };
-        let Some(entry) = machine.entries.iter().position(|e| *e == pc) else { return Left::Refused };
+        let Some(entry) = machine.entries.iter().position(|e| *e == pc) else {
+            // A loop that nothing was known about when this was made.
+            heat.missed.set(heat.missed.get() + 1);
+            if heat.missed.get() > self.limits.hot && heat.tries.get() < MAX_TRIES {
+                heat.missed.set(0);
+                heat.count.set(self.limits.hot);
+                let old = heat.forget_machine();
+                self.retired.extend(old);
+            }
+            return Left::Refused;
+        };
         self.make_room(machine.room);
         self.budget = 4096;
         let captures = self.captures_ptr();
@@ -370,6 +397,24 @@ impl Vm {
         }
     }
 
+    /// Runs a function that has machine code from the start.
+    #[inline]
+    pub(crate) fn run_known(&mut self, linked: &Linked) -> Left {
+        let heat = &linked.heat;
+        let entry = heat.entry.get();
+        if entry == 0 || !self.has_stack(heat.room.get()) {
+            return self.run_machine(linked, 0);
+        }
+        self.budget = 4096;
+        let captures = self.captures_ptr();
+        // SAFETY: as in `run_machine`.
+        let code = unsafe {
+            let f: Entry = std::mem::transmute(entry);
+            f(std::ptr::from_mut(self), self.base() * 16, 0, captures)
+        };
+        if code == build::DONE { Left::Done(std::mem::take(&mut self.result)) } else { self.how_left(linked, code) }
+    }
+
     /// Goes on with a function that machine code has called directly, and
     /// that did not come to its end there.
     pub(crate) fn finish_call(&mut self, code: i64) -> Res<bool> {
@@ -392,7 +437,8 @@ impl Vm {
         let heat = &linked.heat;
         heat.wrong.set(heat.wrong.get() + 1);
         if heat.wrong.get() > MAX_WRONG {
-            heat.forget_machine();
+            let old = heat.forget_machine();
+            self.retired.extend(old);
         }
     }
 }

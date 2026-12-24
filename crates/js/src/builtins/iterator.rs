@@ -45,6 +45,7 @@ pub fn install(vm: &mut Vm) {
         let array = p == Proto::ArrayIterator;
         let p = vm.proto(p);
         let f = vm.method(p, "next", 0, next);
+        vm.known.insert(f, crate::jit::Known::IterNext);
         if array {
             vm.array_next = Some(f);
         }
@@ -60,6 +61,7 @@ pub fn install(vm: &mut Vm) {
             ("throw", 1, |vm, c| generator(vm, c, 1)),
         ],
     );
+    vm.knows(p, "next", crate::jit::Known::GeneratorNext);
     vm.tag(p, "Generator");
     let functions = vm.proto(Proto::GeneratorFunction);
     link(vm, functions, p);

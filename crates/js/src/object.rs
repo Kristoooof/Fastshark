@@ -158,70 +158,117 @@ pub struct Promise {
     pub handled: bool,
 }
 
-/// `Map` and `Set`: ordered, and safe to change while iterating.
+/// The entries of a `Map` or `Set`, in the order in which they came.
 #[derive(Default)]
 pub struct Table {
-    index: HashMap<TableKey, usize, crate::value::QuickHash>,
+    /// Numbers of entries, sorted into places by hash. Empty while there are
+    /// only a few.
+    index: Vec<u32>,
+    /// Places in the index that are not free, also of deleted entries.
+    used: usize,
     pub entries: Vec<Option<(Value, Value)>>,
     /// Counts clean-ups, which move entries.
     pub live: usize,
 }
 
-#[derive(PartialEq, Eq, Hash)]
-enum TableKey {
-    Undefined,
-    Null,
-    Bool(bool),
-    Num(u64),
-    Str(Str),
-    Sym(Key),
-    Obj(Obj),
-    BigInt(String),
-}
+const FREE: u32 = u32::MAX;
+const GONE: u32 = u32::MAX - 1;
+/// So many entries are found by looking at each.
+const FEW: usize = 8;
 
-impl TableKey {
-    fn new(v: &Value) -> TableKey {
-        match v {
-            Value::Null => TableKey::Null,
-            Value::Bool(b) => TableKey::Bool(*b),
-            Value::Num(n) if *n == 0.0 => TableKey::Num(0),
-            Value::Num(n) if n.is_nan() => TableKey::Num(f64::NAN.to_bits()),
-            Value::Num(n) => TableKey::Num(n.to_bits()),
-            Value::Str(s) => TableKey::Str(s.clone()),
-            Value::Sym(k) => TableKey::Sym(*k),
-            Value::Obj(o) => TableKey::Obj(*o),
-            Value::BigInt(b) => TableKey::BigInt(b.to_string_radix(16)),
-            _ => TableKey::Undefined,
-        }
+fn table_hash(v: &Value) -> usize {
+    use std::hash::Hasher;
+    let mut h = crate::value::QuickHasher::default();
+    match v {
+        Value::Num(n) if *n == 0.0 => h.write_u64(0),
+        Value::Num(n) if n.is_nan() => h.write_u64(1),
+        Value::Num(n) => h.write_u64(n.to_bits()),
+        Value::Str(s) => h.write_u32(s.quick_hash()),
+        Value::Obj(o) => h.write_u64(u64::from(o.0) | 1 << 40),
+        Value::Sym(k) => std::hash::Hash::hash(k, &mut h),
+        Value::Bool(b) => h.write_u64(2 + u64::from(*b)),
+        Value::BigInt(b) => h.write_u64(b.low_u64()),
+        _ => h.write_u64(4),
     }
+    h.finish() as usize
 }
 
 impl Table {
+    /// The place in the index, and the number of the entry.
+    fn find(&self, k: &Value) -> Option<(usize, usize)> {
+        let is_it = |i: usize| self.entries[i].as_ref().is_some_and(|e| e.0.same_value_zero(k));
+        if self.live == 0 {
+            return None;
+        }
+        if self.index.is_empty() {
+            return (0..self.entries.len()).find(|i| is_it(*i)).map(|i| (0, i));
+        }
+        let mask = self.index.len() - 1;
+        let mut at = table_hash(k) & mask;
+        loop {
+            match self.index[at] {
+                FREE => return None,
+                GONE => {}
+                i if is_it(i as usize) => return Some((at, i as usize)),
+                _ => {}
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
     pub fn get(&self, k: &Value) -> Option<&Value> {
-        let i = *self.index.get(&TableKey::new(k))?;
-        self.entries[i].as_ref().map(|e| &e.1)
+        self.entries[self.find(k)?.1].as_ref().map(|e| &e.1)
     }
 
     pub fn has(&self, k: &Value) -> bool {
-        self.index.contains_key(&TableKey::new(k))
+        self.find(k).is_some()
+    }
+
+    fn build_index(&mut self) {
+        self.index.clear();
+        self.used = 0;
+        if self.entries.len() > FEW {
+            self.index.resize(((self.live + 1) * 2).next_power_of_two().max(32), FREE);
+            for i in 0..self.entries.len() {
+                self.enter(i);
+            }
+        }
+    }
+
+    /// Puts an entry into the index, which has room.
+    fn enter(&mut self, i: usize) {
+        let Some((k, _)) = &self.entries[i] else { return };
+        let mask = self.index.len() - 1;
+        let mut at = table_hash(k) & mask;
+        while self.index[at] != FREE {
+            at = (at + 1) & mask;
+        }
+        self.index[at] = i as u32;
+        self.used += 1;
     }
 
     pub fn set(&mut self, k: Value, v: Value) {
-        let key = TableKey::new(&k);
-        if let Some(i) = self.index.get(&key) {
-            if let Some(e) = &mut self.entries[*i] {
+        if let Some((_, i)) = self.find(&k) {
+            if let Some(e) = &mut self.entries[i] {
                 e.1 = v;
             }
             return;
         }
-        self.index.insert(key, self.entries.len());
         let k = if matches!(k, Value::Num(0.0)) { Value::Num(0.0) } else { k };
         self.entries.push(Some((k, v)));
         self.live += 1;
+        if self.entries.len() > FEW && (self.used + 1) * 4 > self.index.len() * 3 {
+            self.build_index();
+        } else if !self.index.is_empty() {
+            self.enter(self.entries.len() - 1);
+        }
     }
 
     pub fn delete(&mut self, k: &Value) -> bool {
-        let Some(i) = self.index.remove(&TableKey::new(k)) else { return false };
+        let Some((at, i)) = self.find(k) else { return false };
+        if let Some(place) = self.index.get_mut(at) {
+            *place = GONE;
+        }
         self.entries[i] = None;
         self.live -= 1;
         // Holes at the end can go without disturbing anybody who iterates.
@@ -233,6 +280,7 @@ impl Table {
 
     pub fn clear(&mut self) {
         self.index.clear();
+        self.used = 0;
         self.entries.iter_mut().for_each(|e| *e = None);
         self.live = 0;
     }
@@ -241,7 +289,7 @@ impl Table {
     pub fn compact(&mut self) {
         if self.entries.len() > 32 && self.live * 4 < self.entries.len() {
             self.entries.retain(Option::is_some);
-            self.index = self.entries.iter().flatten().enumerate().map(|(i, e)| (TableKey::new(&e.0), i)).collect();
+            self.build_index();
         }
     }
 }

@@ -4,7 +4,8 @@ use crate::heap::NO_SHAPE;
 use crate::object::*;
 use crate::realm::{Proto, k};
 use crate::value::{Obj, Value};
-use crate::vm::{Call, Vm};
+use crate::jit::Known;
+use crate::vm::{Call, Stop, Vm};
 
 /// Where the functions for loops over lists are, as long as they are the usual
 /// ones.
@@ -48,6 +49,15 @@ impl Vm {
             return Ok(self.wait_for_values(i, next));
         }
         Ok((i, next))
+    }
+
+    /// What a loop over this list would give, if that is known already.
+    pub(crate) fn plain_items(&mut self, list: Obj) -> Option<Vec<Value>> {
+        if !matches!(self.heap.kind(list), Kind::Array(_)) {
+            return None;
+        }
+        self.plain_lists(list)?;
+        Some(self.array_items(&Value::Obj(list)))
     }
 
     /// The usual `next`, if nobody has changed how lists are looped over and
@@ -163,6 +173,21 @@ impl Vm {
             && let Some(v) = self.quick_step(*i)
         {
             return Ok(v.map(|v| self.keep(v)));
+        }
+        if let (Value::Obj(i), Value::Obj(n)) = (i, next) {
+            // Nobody sees the object with the result, so it is not made.
+            match (self.known.get(n), self.heap.kind(*i)) {
+                (Some(Known::IterNext), Kind::Iter(_)) => {
+                    let v = self.iter_next(*i)?;
+                    return Ok(v.map(|v| self.keep(v)));
+                }
+                (Some(Known::GeneratorNext), Kind::Generator(g)) if g.frame.is_some() => {
+                    self.breathe()?;
+                    let v = self.resume(*i, 0, Value::Undefined)?;
+                    return Ok((self.stopped == Stop::Yield).then_some(v));
+                }
+                _ => {}
+            }
         }
         let r = self.call(next, i.clone(), &[])?;
         self.read_step(&r)
