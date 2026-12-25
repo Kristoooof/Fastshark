@@ -138,6 +138,38 @@ struct Loaded {
     version: u64,
 }
 
+/// The characters of a text, one bit for each.
+#[derive(Default)]
+struct Chars(Vec<u64>);
+
+impl Chars {
+    fn add(&mut self, t: &str) {
+        for c in t.chars() {
+            let (at, bit) = (c as usize / 64, c as usize % 64);
+            if at >= self.0.len() {
+                self.0.resize(at + 1, 0);
+            }
+            self.0[at] |= 1 << bit;
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = char> {
+        let bits = |w: u64| (0..64).filter(move |b| w >> b & 1 == 1);
+        let all = self.0.iter().zip(0u32..).flat_map(move |(w, i)| bits(*w).map(move |b| i * 64 + b));
+        all.filter_map(char::from_u32)
+    }
+
+    fn has_one(&self, from: u32, to: u32) -> bool {
+        let (first, last) = (from as usize / 64, to as usize / 64);
+        let inside = |(i, w): (usize, &u64)| {
+            let low = if i == first { u64::MAX << (from % 64) } else { u64::MAX };
+            let high = if i == last { u64::MAX >> (63 - to % 64) } else { u64::MAX };
+            w & low & high != 0
+        };
+        from <= to && self.0.iter().enumerate().skip(first).take(last - first + 1).any(inside)
+    }
+}
+
 /// A resource, by its address as it is written in the page.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Wanted {
@@ -832,7 +864,11 @@ impl Page {
         if faces.is_empty() {
             return Vec::new();
         }
-        let mut chars: HashSet<char> = HashSet::new();
+        // Most often all of them are on their way already.
+        if faces.iter().all(|f| lock(&self.loaded).requested.contains(&Wanted::Font(f.sources[0].clone()))) {
+            return Vec::new();
+        }
+        let mut chars = Chars::default();
         for n in styles.flat.walk(&self.doc) {
             if let Some(t) = self.doc.text(n)
                 && styles
@@ -841,15 +877,23 @@ impl Page {
                     .and_then(|p| styles.get(p))
                     .is_some_and(|s| s.display != Display::None)
             {
-                chars.extend(t.chars());
+                chars.add(t);
             }
         }
-        chars.extend(styles.all_generated().flat_map(str::chars));
+        styles.all_generated().for_each(|t| chars.add(t));
         // `text-transform` may need the other case.
-        let other: Vec<char> = chars.iter().flat_map(|c| c.to_uppercase().chain(c.to_lowercase())).collect();
-        chars.extend(other);
-        let requests: HashSet<(Arc<str>, u16, bool)> =
-            styles.iter().map(|(_, s)| (s.font_family.clone(), s.font_weight, s.italic)).collect();
+        let mut other = String::new();
+        chars.iter().for_each(|c| other.extend(c.to_uppercase().chain(c.to_lowercase())));
+        chars.add(&other);
+        // Whole pages share a few texts, so their addresses tell most apart.
+        let mut same = crate::fast::HashSet::default();
+        let is_new = |s: &style::ComputedStyle| same.insert((s.font_family.as_ptr() as usize, s.font_weight, s.italic));
+        let mut is_new = is_new;
+        let requests: HashSet<(Arc<str>, u16, bool)> = styles
+            .iter()
+            .filter(|(_, s)| is_new(s))
+            .map(|(_, s)| (s.font_family.clone(), s.font_weight, s.italic))
+            .collect();
         let mut out = Vec::new();
         for (families, weight, italic) in requests {
             for family in families.split(',') {
@@ -857,8 +901,7 @@ impl Page {
                 let distance = |f: &FontFace| face_distance(f.weight, f.italic, weight, italic);
                 let Some(best) = of().map(|f| distance(f)).min() else { continue };
                 for f in of().filter(|f| distance(f) == best) {
-                    let covers = |c: &char| f.ranges.iter().any(|(a, b)| (*a..=*b).contains(&(*c as u32)));
-                    if (f.ranges.is_empty() || chars.iter().any(covers))
+                    if (f.ranges.is_empty() || f.ranges.iter().any(|(a, b)| chars.has_one(*a, *b)))
                         && let Some(u) = resolve(&self.base, &self.url, &f.sources[0])
                     {
                         out.push((Wanted::Font(f.sources[0].clone()), u));
@@ -874,8 +917,15 @@ impl Page {
         let mut wanted = self.wanted_fonts(v, styles);
         let mut seen: HashSet<&str> = HashSet::new();
         let mut image = |source: &str, seen: bool| {
-            if !seen && let Some(u) = resolve(&self.base, &self.url, source) {
-                wanted.push((Wanted::Image(source.into()), u));
+            if seen {
+                return;
+            }
+            // Reading an address takes longer than looking.
+            let w = Wanted::Image(source.into());
+            if !lock(&self.loaded).requested.contains(&w)
+                && let Some(u) = resolve(&self.base, &self.url, source)
+            {
+                wanted.push((w, u));
             }
         };
         let mut sprites = Vec::new();
@@ -1036,5 +1086,24 @@ mod tests {
         std::fs::write(&file, "<p>changed").expect("write");
         assert!(!Arc::ptr_eq(&a, &load(&e, &url.into()).expect("c")));
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+}
+
+#[cfg(test)]
+mod char_tests {
+    use super::Chars;
+
+    #[test]
+    fn sets_of_characters() {
+        let mut c = Chars::default();
+        c.add("aű😀a");
+        assert_eq!(c.iter().collect::<String>(), "aű😀");
+        for (from, to, has) in
+            [(97, 97, true), (98, 0x170, false), (0, 96, false), (0x171, 0x171, true), (0, u32::MAX, true)]
+        {
+            assert_eq!(c.has_one(from, to), has, "{from} {to}");
+        }
+        assert!(c.has_one(0x1F5FF, 0x1F600) && !c.has_one(0x1F601, u32::MAX) && !c.has_one(200, 100));
+        assert!(!Chars::default().has_one(0, 9));
     }
 }

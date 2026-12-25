@@ -323,6 +323,9 @@ pub fn start(engine: Arc<Engine>, page: Arc<Page>, setup: Setup, sink: Sink) -> 
     Some(Script { inbox, stop: Some(stop), frame: None })
 }
 
+/// From so many questions about places on, all are measured at once.
+const MANY_BOXES: u32 = 60;
+
 type Tags = ((u64, usize), crate::fast::HashSet<Box<str>>);
 
 /// While a page is being set up, most functions run a few times and never
@@ -487,7 +490,7 @@ pub(crate) struct World {
     kept: Kept,
     traits: Traits,
     view: Option<View>,
-    boxes: Option<HashMap<NodeId, Area>>,
+    boxes: Option<crate::layout::Areas>,
     /// Number of layouts so far, and the one that watchers have seen.
     laid: u64,
     watched: u64,
@@ -1215,7 +1218,7 @@ impl World {
                 way.extend(std::iter::successors(styles.flat.parent(self.doc(), *n), |n| {
                     styles.flat.parent(self.doc(), *n)
                 }));
-                assert_eq!(v.layout.box_of(&way, 0.0, &self.scrolls).as_ref(), Some(area), "{n:?} alone");
+                assert_eq!(v.layout.boxes_of(&[*n], &way, 0.0, &self.scrolls).get(n), Some(area), "{n:?} alone");
             }
         }
     }
@@ -1257,29 +1260,42 @@ impl World {
         }
         let v = self.view();
         let (scroll, scrolls) = (self.scroll, &self.scrolls);
+        let doc = &self.dom.doc;
+        let styles = self.styles.as_ref()?;
+        if doc.is_element(id) {
+            styles.get(id).filter(|s| s.display != crate::css::property::Display::None)?;
+        }
         // Measuring everything only pays off for those who want to know much.
         self.asked += 1;
-        if self.boxes.is_none()
-            && self.asked < 6
-            && let Some(styles) = &self.styles
-        {
-            let doc = &self.dom.doc;
-            let mut way: Vec<NodeId> = doc.upwards(id).collect();
+        let mut above: Vec<NodeId> = Vec::new();
+        if self.boxes.is_none() {
+            above.extend(doc.upwards(id).skip(1));
             if doc.has_shadows() {
-                way.extend(std::iter::successors(styles.flat.parent(doc, id), |n| styles.flat.parent(doc, *n)));
+                above.extend(std::iter::successors(styles.flat.parent(doc, id), |n| styles.flat.parent(doc, *n)));
             }
-            if let Some(a) = v.layout.box_of(&way, scroll, scrolls) {
-                return Some(a);
+            if self.asked > MANY_BOXES {
+                self.boxes = Some(v.layout.boxes(scroll, scrolls));
             }
         }
-        let boxes = self.boxes.get_or_insert_with(|| v.layout.boxes(scroll, scrolls));
-        if let Some(a) = boxes.get(&id) {
-            return Some(a.clone());
+        let own = match &self.boxes {
+            Some(b) => b.get(&id).cloned(),
+            None => v.layout.boxes_of(&[id], &above, scroll, scrolls).remove(&id),
+        };
+        if own.is_some() {
+            return own;
         }
         // An inline element without a background is only made of its content.
-        let styles = self.styles.as_ref()?;
-        styles.get(id).filter(|s| s.display != crate::css::property::Display::None)?;
-        let inside = self.dom.doc.deep(id);
+        let inside = doc.deep(id);
+        let few;
+        let boxes = match &self.boxes {
+            Some(b) => b,
+            None if inside.len() < 100 => {
+                above.push(id);
+                few = v.layout.boxes_of(&inside, &above, scroll, scrolls);
+                &few
+            }
+            None => self.boxes.insert(v.layout.boxes(scroll, scrolls)),
+        };
         let mut all = inside.iter().filter_map(|n| boxes.get(n));
         let first = all.next()?;
         let mut a = Area { borders: [0.0; 4], padding: [0.0; 4], is_box: false, ..first.clone() };
