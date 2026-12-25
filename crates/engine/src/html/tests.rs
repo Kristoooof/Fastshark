@@ -117,6 +117,11 @@ fn fragments() {
     let c = parse("<p>a<!-- one --><!--><!---->b");
     let texts: Vec<_> = c.descendants(Document::ROOT).filter_map(|n| c.comment(n)).collect();
     assert_eq!(texts, [" one ", "", ""]);
+    // What browsers make of things that are no tags.
+    let c = parse("<p>a<?lit$1$>b<!odd x>c</ y>d</>e<?>f<?end");
+    let texts: Vec<_> = c.descendants(Document::ROOT).filter_map(|n| c.comment(n)).collect();
+    assert_eq!(texts, ["?lit$1$", "odd x", " y", "?", "?end"]);
+    assert_eq!(c.text_content(Document::ROOT), "abcdef");
 }
 
 /// Random pieces of markup, in every context: no crash, and links that agree.

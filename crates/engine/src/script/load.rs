@@ -277,6 +277,15 @@ fn inline(w: &World, text: &str, module: bool) -> Loaded {
     shared(&w.engine, &w.page.site, &key, w.url.as_str(), module, fetch)
 }
 
+/// A script that the page has made itself, with an address from
+/// `URL.createObjectURL`.
+fn own_file(w: &World, url: &Url, module: bool) -> Loaded {
+    let files = w.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_, bytes) = files.get(url.as_str()).ok_or_else(|| format!("{url}: nincs ilyen fájl"))?;
+    let text = String::from_utf8_lossy(bytes);
+    compile(url.as_str(), text.strip_prefix('\u{feff}').unwrap_or(&text), module)
+}
+
 enum Where {
     Queue,
     /// Before everything that waits already, for `document.write`.
@@ -307,6 +316,7 @@ fn enqueue(vm: &mut Vm, n: NodeId, t: Type, place: Where) {
             let result = inline(w, &text, true);
             let _ = w.inbox.send(Msg::Module { url: name, result });
         }
+        (_, Some(Some(u))) if u.scheme() == "blob" => state = State::Ready(own_file(w, &u, false)),
         (_, Some(Some(u))) => {
             let (engine, site, page) = (w.engine.clone(), w.page.site.clone(), w.url.clone());
             w.background(move |tx| {
@@ -652,6 +662,11 @@ fn request_module(w: &mut World, url: &str) {
         return;
     }
     let Ok(u) = Url::parse(address) else { return };
+    if u.scheme() == "blob" && !json {
+        let result = own_file(w, &u, true);
+        let _ = w.inbox.send(Msg::Module { url: url.into(), result });
+        return;
+    }
     let (engine, site, page, name) = (w.engine.clone(), w.page.site.clone(), w.url.clone(), url.to_string());
     w.background(move |tx| {
         let result = fetch_code(&engine, &site, &page, &u, true, json);

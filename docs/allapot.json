@@ -1,6 +1,6 @@
 {
   "most": 10,
-  "dolog": "0.11.1: a YouTube videóoldala felépül; hiányzó webes felületek pótlása (mérés, komponensek, SVG, XPath)",
+  "dolog": "0.11.2: működik a Reddit és a YouTube videóoldala, sok új webes felület; most az értelmező átépítése jön",
   "lepesek": [
     {
       "nev": "Alap",

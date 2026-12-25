@@ -389,6 +389,8 @@ Kipróbálva, elvetve: profilvezérelt fordítás (PGO, 1–2%), nagyobb küszö
   át a saját címét, ha a videó azonosítója után még van valami (`&pp=`, `&t=`). Ez nálunk kivételt dobott. Most már az
   objektum világa számít, nem a függvényé (`Vm::counterpart`).
 - **Kész:** a promise-ok nem futnak a még dolgozó szkript közben (például `focus()` után).
+- **Kész:** a Reddit hírfolyama üres volt, mert a `<?…>` jelölő tartalmát eldobta a HTML-elemző. A Lit könyvtár ezzel
+  jelöli a sablonjai helyeit, tehát minden ilyen oldal hibás volt. A `blob:` című szkriptek is működnek.
 - Az ikonok nem hiányoznak, csak a lassúság miatt későn jelennek meg.
 - A videóoldalon a hívások száma ugyanaz, mint a Chromiumban (4,4 millió), de a leghosszabb feladat 3–5 másodperc a 0,6
   helyett. Gépi kód nélkül a Chromium is csak 1,7 másodpercig futtat szkriptet: az értelmezőt kell gyorsítani.

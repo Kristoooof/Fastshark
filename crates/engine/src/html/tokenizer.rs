@@ -177,7 +177,8 @@ impl<'a> Tokenizer<'a> {
                 || (decl.contains("html 4.01 transitional") && !decl.contains("http://"));
             return Token::Doctype { quirks, decl: rest[9..end].trim_end_matches('>').trim() };
         }
-        Token::Comment("")
+        // Anything else that begins like this counts as a comment.
+        Token::Comment(rest[2..end].strip_suffix('>').unwrap_or(&rest[2..end]))
     }
 }
 
@@ -211,9 +212,18 @@ impl<'a> Iterator for Tokenizer<'a> {
                     return Some(Token::End { name });
                 }
                 Some(b'!') => return Some(self.markup_declaration()),
-                Some(b'?' | b'/') => {
-                    self.pos = self.index_of(self.pos, ">").map_or(self.src.len(), |i| i + 1);
-                    return Some(Token::Comment(""));
+                Some(b'/') if self.peek(2) == Some(b'>') => {
+                    // Nothing at all.
+                    self.pos += 3;
+                    return self.next();
+                }
+                // `<?…>` is a comment with the question mark; pages mark places
+                // in their templates with that.
+                Some(b @ (b'?' | b'/')) if b == b'?' || self.peek(2).is_some() => {
+                    let from = self.pos + if b == b'?' { 1 } else { 2 };
+                    let end = self.index_of(from, ">").unwrap_or(self.src.len());
+                    self.pos = (end + 1).min(self.src.len());
+                    return Some(Token::Comment(&self.src[from..end]));
                 }
                 _ => {}
             }
