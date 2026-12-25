@@ -11,7 +11,7 @@ use crate::sites::{self, Screen, Settings, Site, Sites, What};
 use crate::tab::{Arrived, Dialog, Tab};
 use fastshark_engine::css::color::Color;
 use fastshark_engine::downloads::Download;
-use fastshark_engine::paint::{Canvas, Rect};
+use fastshark_engine::paint::{Canvas, Parts, Rect};
 use fastshark_engine::script::{DialogKind, MouseKind};
 use fastshark_engine::session::{self, Modifiers, TextField};
 use fastshark_engine::{Engine, Error, Navigation, Url, Viewport, page};
@@ -122,10 +122,13 @@ struct App {
     full_frame: Option<u64>,
     /// More than `film` has to be drawn.
     whole: Cell<bool>,
-    /// The part of the page that changed since the last time.
-    film: Rect,
+    /// The parts of the page that changed since the last time.
+    changed: Parts,
     /// When everything was drawn last.
-    drawn: Instant,
+    /// Whether the next picture was asked for here.
+    asked: Cell<bool>,
+    /// What the last picture showed around the page.
+    looks: chrome::Looks,
     /// The screen is kept on.
     awake: bool,
     /// Tabs in the background are frozen after this time.
@@ -200,8 +203,9 @@ pub fn run(
         full: None,
         full_frame: None,
         whole: Cell::new(true),
-        film: Rect::new(0, 0, 0, 0),
-        drawn: Instant::now(),
+        changed: Parts::default(),
+        asked: Cell::new(false),
+        looks: chrome::Looks::default(),
         awake: false,
         freeze_after,
         freezing: None,
@@ -254,12 +258,20 @@ impl App {
         }
     }
 
+    /// All of the window looks different.
     fn redraw(&self) {
         self.whole.set(true);
         self.request_redraw();
     }
 
+    /// Something around the page may look different, or there is another
+    /// page; `draw` finds out.
+    fn look_again(&self) {
+        self.request_redraw();
+    }
+
     fn request_redraw(&self) {
+        self.asked.set(true);
         if let Some((w, _)) = &self.window {
             w.request_redraw();
         }
@@ -302,7 +314,7 @@ impl App {
         self.frames.set_visible(id, true);
         (self.pressed, self.since) = (false, Instant::now());
         self.show_address();
-        self.redraw();
+        self.look_again();
     }
 
     fn show_address(&mut self) {
@@ -382,7 +394,7 @@ impl App {
             let (url, state, scroll) = (e.to.url.clone(), e.state, Some(e.scroll));
             t.loading = None;
             t.tell(TabInput::Went { url, state, scroll });
-            self.redraw();
+            self.look_again();
             return;
         }
         self.revisit();
@@ -446,7 +458,7 @@ impl App {
         if !sites::with_stack("load", work) {
             tab.loading = None;
         }
-        self.redraw();
+        self.look_again();
     }
 
     fn waiting_tab(&self, id: u64, load: u64) -> Option<usize> {
@@ -538,7 +550,7 @@ impl App {
                 self.tab().tell(TabInput::Find(query));
             }
         }
-        self.redraw();
+        self.look_again();
     }
 
     fn crashed_tab(&mut self, index: usize) {
@@ -553,7 +565,7 @@ impl App {
             self.pressed = false;
             self.show_address();
         }
-        self.redraw();
+        self.look_again();
     }
 
     /// A process has ended. Its tabs say so, all others go on.
@@ -566,7 +578,7 @@ impl App {
             }
         }
         self.frames.gone(site);
-        self.redraw();
+        self.look_again();
     }
 
     fn message(&mut self, site: u64, m: ToBrowser) {
@@ -588,8 +600,11 @@ impl App {
                 if self.screen.frame(site, tab, doc, buffer, half) {
                     self.frames.holes(tab, &holes);
                     match changed {
-                        Some(((x0, y0), (x1, y1))) => {
-                            self.film = self.film.union(Rect { x0, y0, x1, y1 });
+                        Some(parts) => {
+                            let safe = |v: i32| v.clamp(0, 1 << 16);
+                            for ((x0, y0), (x1, y1)) in parts {
+                                self.changed.add(Rect { x0: safe(x0), y0: safe(y0), x1: safe(x1), y1: safe(y1) });
+                            }
                             self.request_redraw();
                         }
                         None => self.redraw(),
@@ -614,9 +629,9 @@ impl App {
                         self.show_title();
                     }
                     self.update_hover();
-                    self.redraw();
+                    self.look_again();
                 } else if renamed {
-                    self.redraw();
+                    self.look_again();
                 }
             }
             ToBrowser::Event { tab, doc, event: TabEvent::Opened { scripted } } => {
@@ -752,7 +767,7 @@ impl App {
                 if active && !self.address.focused {
                     self.show_address();
                 }
-                self.redraw();
+                self.look_again();
             }
             TabEvent::Go(step) => {
                 if active {
@@ -777,7 +792,7 @@ impl App {
                 field.set(&short(&value, 10_000));
                 field.focus();
                 tab.dialog = Some(Dialog { id, kind, text: short(&text, 2000), field });
-                self.redraw();
+                self.look_again();
             }
             TabEvent::Stored { key, old, new } => {
                 let Some(url) = tab.url().cloned() else { return };
@@ -821,7 +836,7 @@ impl App {
                 s.be_patient();
             }
         }
-        self.redraw();
+        self.look_again();
     }
 
     /// The process of the page that is shown, if it does not answer.
@@ -877,7 +892,7 @@ impl App {
             }
             self.show_address();
         }
-        self.redraw();
+        self.look_again();
     }
 
     /// Shows only the page, or everything again. `page`: it wants so itself.
@@ -931,7 +946,7 @@ impl App {
     fn say(&mut self, title: &str, detail: &str) {
         self.notice = Some(Notice::Text(title.into(), detail.into()));
         self.notice_until = Some(Instant::now() + Duration::from_secs(6));
-        self.redraw();
+        self.look_again();
     }
 
     /// Follows `<meta http-equiv=refresh>`. Returns when the next one is due.
@@ -998,7 +1013,7 @@ impl App {
             let query = f.field.text.clone();
             self.tab().tell(TabInput::Find(query));
         }
-        self.redraw();
+        self.look_again();
     }
 
     fn open_find(&mut self) {
@@ -1013,7 +1028,7 @@ impl App {
     fn close_find(&mut self) {
         self.find = None;
         self.tab().tell(TabInput::FindEnd);
-        self.redraw();
+        self.look_again();
     }
 
     fn toggle_bookmark(&mut self) {
@@ -1022,7 +1037,7 @@ impl App {
         let title = t.title();
         let add = !self.profile.is_bookmarked(&url);
         match self.profile.set_bookmark(&url, add.then_some(&title)) {
-            Ok(()) => self.redraw(),
+            Ok(()) => self.look_again(),
             Err(why) => self.say("Könyvjelző", &why),
         }
     }
@@ -1060,7 +1075,7 @@ impl App {
         }
         if hit != self.hover {
             self.hover = hit;
-            self.redraw();
+            self.look_again();
         }
     }
 
@@ -1155,59 +1170,74 @@ impl App {
             buttons: ("OK", (d.kind != DialogKind::Alert).then_some("Mégse")),
         });
         let state = chrome::State { dialog: asked.or(stuck), ..state };
-        // A film goes on, and nothing lies above it.
-        let film = std::mem::replace(&mut self.film, Rect::new(0, 0, 0, 0));
-        let alone = state.dialog.is_none()
-            && state.notice.is_none()
-            && state.find.is_none()
-            && state.link.is_none()
-            && state.trouble.is_none()
-            && state.tip.is_none()
-            && !state.frozen
-            && self.drawn.elapsed() < Duration::from_secs(1);
-        let only = !self.whole.replace(false) && alone && !film.is_empty();
+        let changed = std::mem::take(&mut self.changed);
+        // The system also asks when a part of the window has been covered.
+        let whole = self.whole.replace(false) | !self.asked.replace(false);
         let Some((window, surface)) = &mut self.window else { return Ok(()) };
         let theme = if window.theme() == Some(Theme::Dark) { chrome::DARK } else { chrome::LIGHT };
+        let looks = chrome.looks(&state, window.theme() == Some(Theme::Dark), (tab.id, tab.document));
+        let before = std::mem::replace(&mut self.looks, looks);
         surface.resize(w, h).map_err(|e| e.to_string())?;
         let mut buffer = surface.buffer_mut().map_err(|e| e.to_string())?;
         let age = buffer.age();
         let mut canvas = Canvas::new(&mut buffer, w.get(), h.get());
+        let all = Rect::new(0, 0, chrome.width, chrome.height);
         let area = chrome.page_area();
-        if only && age == 1 {
-            let bar = chrome.width - chrome.bar_width(scroll);
-            let part = Rect {
-                x0: film.x0,
-                y0: film.y0.saturating_add(area.y0),
-                x1: film.x1,
-                y1: film.y1.saturating_add(area.y0),
-            };
-            let part = part.intersect(area).intersect(Rect { x1: bar, ..area });
-            let size = |a: i32, b: i32| NonZeroU32::new((b - a).max(0) as u32);
-            if let (Some((p, half)), Some(w), Some(h)) =
-                (self.screen.of(tab.id, tab.document), size(part.x0, part.x1), size(part.y0, part.y1))
-            {
-                p.copy_part(half, canvas.pixels, chrome.width as usize, area, part);
-                if self.frames.has_places(tab.id) {
-                    self.frames.compose(tab.id, canvas.pixels, chrome.width, (area.x0, area.y0), part, true);
+        let picture = self.screen.of(tab.id, tab.document).filter(|_| !tab.crashed);
+        let mut parts = Vec::new();
+        if whole
+            || age != 1
+            || before.above != looks.above
+            || (before.size, before.page) != (looks.size, looks.page)
+            || picture.is_none()
+        {
+            parts.push(all);
+        } else {
+            if before.bars != looks.bars {
+                parts.push(Rect { y1: area.y0, ..all });
+            }
+            if before.thumb != looks.thumb {
+                parts.push(Rect { x0: area.x1 - chrome.bar_width(scroll).max(before.width), ..area });
+            }
+            parts.extend(changed.iter().map(|p| p.moved(area.x0, area.y0).intersect(area)));
+            parts.retain(|p| !p.is_empty());
+        }
+        if parts.is_empty() {
+            return Ok(());
+        }
+        for part in &parts {
+            canvas.clip = *part;
+            let covered = part.intersect(area);
+            if let Some((p, half)) = picture {
+                if (p.width as i32, p.height as i32) != (area.x1 - area.x0, area.y1 - area.y0) {
+                    canvas.fill(covered, Color::WHITE);
                 }
-                let damage = softbuffer::Rect { x: part.x0 as u32, y: part.y0 as u32, width: w, height: h };
-                window.pre_present_notify();
-                return buffer.present_with_damage(&[damage]).map_err(|e| e.to_string());
+                p.copy_part(half, canvas.pixels, chrome.width as usize, area, covered);
+                if self.frames.has_places(tab.id) {
+                    self.frames.compose(tab.id, canvas.pixels, chrome.width, (area.x0, area.y0), covered, true);
+                }
+            } else {
+                canvas.fill(covered, Color::WHITE);
+                if let Some(s) = self.still.as_ref().filter(|_| !tab.crashed) {
+                    s.draw(canvas.pixels, w.get() as usize, area);
+                }
+            }
+            // Most often only the page itself has changed.
+            let edge = Rect { x1: area.x1 - chrome.bar_width(scroll), ..area };
+            if looks.above != 0 || part.intersect(edge) != *part {
+                chrome.paint(&mut canvas, &self.engine.fonts, &theme, &state);
             }
         }
-        self.drawn = Instant::now();
-        canvas.fill(area, Color::WHITE);
-        if let Some((p, half)) = self.screen.of(tab.id, tab.document).filter(|_| !tab.crashed) {
-            p.copy(half, canvas.pixels, w.get() as usize, area);
-            if self.frames.has_places(tab.id) {
-                self.frames.compose(tab.id, canvas.pixels, chrome.width, (area.x0, area.y0), area, true);
-            }
-        } else if let Some(s) = self.still.as_ref().filter(|_| !tab.crashed) {
-            s.draw(canvas.pixels, w.get() as usize, area);
-        }
-        chrome.paint(&mut canvas, &self.engine.fonts, &theme, &state);
         window.pre_present_notify();
-        buffer.present().map_err(|e| e.to_string())
+        if parts[0] == all {
+            return buffer.present().map_err(|e| e.to_string());
+        }
+        let size = |a: i32, b: i32| NonZeroU32::new((b - a).max(0) as u32);
+        let damage = parts.iter().filter_map(|p| {
+            let (width, height) = (size(p.x0, p.x1)?, size(p.y0, p.y1)?);
+            Some(softbuffer::Rect { x: p.x0 as u32, y: p.y0 as u32, width, height })
+        });
+        buffer.present_with_damage(&damage.collect::<Vec<_>>()).map_err(|e| e.to_string())
     }
 
     // ---- Input ----
@@ -1279,7 +1309,7 @@ impl App {
             (MouseButton::Left, Hit::ScrollBar) => self.dragging = true,
             _ => {}
         }
-        self.redraw();
+        self.look_again();
     }
 
     /// Brings a frozen page back.
@@ -1296,7 +1326,7 @@ impl App {
             if let Some((s, _)) = t.opening.take() {
                 s.send(ToSite::Cancel { tab: t.id });
             }
-            return self.redraw();
+            return self.look_again();
         }
         t.history[t.position].scroll = t.look.scroll;
         if t.history[t.position].answer.is_some() {
@@ -1324,7 +1354,7 @@ impl App {
 
     fn set_zoom(&mut self, zoom: f32) {
         self.zoom = zoom.clamp(0.3, 5.0);
-        self.redraw();
+        self.look_again();
     }
 
     /// The focused text field of the browser itself.
@@ -1432,7 +1462,7 @@ impl App {
             Key::Named(NamedKey::ArrowRight) => d.field.step(true),
             _ => d.field.insert(e.text.as_deref().unwrap_or_default()),
         }
-        self.redraw();
+        self.look_again();
     }
 
     fn modifiers(&self) -> Modifiers {
@@ -1462,7 +1492,7 @@ impl App {
         // AltGr reports Ctrl+Alt on Windows and must keep typing characters.
         if self.command() && !self.modifiers.alt_key() {
             if self.shortcut(&e.logical_key, event_loop) {
-                self.redraw();
+                self.look_again();
             }
             return;
         }
@@ -1510,7 +1540,7 @@ impl App {
                     self.find_edited();
                 }
             }
-            self.redraw();
+            self.look_again();
             return;
         }
         let k = self.named_key(e);
@@ -1534,13 +1564,13 @@ impl App {
         let now = Instant::now();
         if self.notice_until.is_some_and(|t| t <= now) {
             (self.notice, self.notice_until, self.resend) = (None, None, None);
-            self.redraw();
+            self.look_again();
         }
         if let Some(Notice::Download(d)) = &self.notice
             && self.notice_until.is_none()
         {
             let ended = d.result().is_some();
-            self.redraw();
+            self.look_again();
             if !ended {
                 return Some(now + Duration::from_millis(250));
             }
@@ -1556,7 +1586,7 @@ impl App {
             return Some(due);
         }
         if !self.was_stuck {
-            self.redraw();
+            self.look_again();
         }
         self.was_stuck = true;
         // It may come back at any time.
@@ -1635,7 +1665,7 @@ impl App {
         let t = self.tabs.iter().find(|t| t.id == id)?;
         let text = self.memory_of(t);
         if self.tip.as_ref().is_none_or(|t| t.1 != text) {
-            self.redraw();
+            self.look_again();
         }
         self.tip = Some((id, text, now));
         Some(now + Duration::from_secs(1))
@@ -1668,7 +1698,7 @@ impl App {
         }
         let due = self.since + GRACE;
         if due <= Instant::now() && due + GRACE > Instant::now() {
-            self.redraw();
+            self.look_again();
         }
         (due > Instant::now()).then_some(due)
     }
@@ -1709,7 +1739,7 @@ impl ApplicationHandler<Event> for App {
             Ok(w) => {
                 self.window = Some(w);
                 self.show_address();
-                self.redraw();
+                self.look_again();
             }
             Err(e) => {
                 self.failure = Some(format!("az ablak nem hozható létre: {e}"));
@@ -1729,7 +1759,7 @@ impl ApplicationHandler<Event> for App {
                 What::Gone => self.gone(site),
                 What::Framed(a) => {
                     self.frames.arrived(*a);
-                    self.redraw();
+                    self.look_again();
                 }
             },
         }
@@ -1745,7 +1775,7 @@ impl ApplicationHandler<Event> for App {
         self.watch_full();
         if self.was_stuck && self.stuck().is_none() {
             self.was_stuck = false;
-            self.redraw();
+            self.look_again();
         }
         if self.save_at.is_some_and(|t| t <= Instant::now()) {
             self.save_at = None;

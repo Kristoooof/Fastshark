@@ -45,7 +45,7 @@ pub enum Hit {
     Nothing,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Theme {
     strip: Color,
     bar: Color,
@@ -100,14 +100,14 @@ pub struct State<'a> {
     pub tip: Option<(usize, &'a str, &'a str)>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Trouble<'a> {
     pub title: &'a str,
     pub text: &'a [&'a str],
 }
 
 /// A question or message of the page.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Dialog<'a> {
     pub title: &'a str,
     pub text: &'a str,
@@ -117,7 +117,7 @@ pub struct Dialog<'a> {
 }
 
 /// The bar for searching in the page.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Find<'a> {
     pub field: &'a TextField,
     /// Number of the current match, from 0, and how many there are.
@@ -126,7 +126,7 @@ pub struct Find<'a> {
 }
 
 /// A message in the lower right corner.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Notice<'a> {
     pub title: &'a str,
     pub detail: &'a str,
@@ -156,7 +156,53 @@ pub struct Chrome {
     pub full: bool,
 }
 
+/// What a picture of the window shows, to find out what is new in the next
+/// one. The numbers stand for everything that they were made of.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Looks {
+    pub size: (i32, i32, i32),
+    /// Tab and document.
+    pub page: (u64, u64),
+    /// Tabs, buttons and the address.
+    pub bars: u64,
+    /// The scroll bar, and how wide its place is.
+    pub thumb: u64,
+    pub width: i32,
+    /// What lies over the page, or 0.
+    pub above: u64,
+}
+
+fn number_of(v: &impl std::fmt::Debug) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    format!("{v:?}").hash(&mut h);
+    h.finish().max(1)
+}
+
 impl Chrome {
+    pub fn looks(&self, s: &State, dark: bool, page: (u64, u64)) -> Looks {
+        let thumb = self.thumb(s.scroll);
+        let nothing = s.link.is_none()
+            && s.find.is_none()
+            && s.notice.is_none()
+            && s.dialog.is_none()
+            && s.trouble.is_none()
+            && s.tip.is_none()
+            && !s.frozen;
+        let above = (s.link, s.find, s.notice, s.dialog, s.trouble, s.tip, s.frozen, dark);
+        let bars =
+            (s.tabs, s.active, s.address, s.can_back, s.can_forward, s.loading, s.bookmarked, s.hover, dark, self.full);
+        Looks {
+            size: (self.width, self.height, self.page_area().y0),
+            page,
+            bars: number_of(&bars),
+            thumb: number_of(&(thumb, s.hover == Hit::ScrollBar)),
+            width: self.bar_width(s.scroll),
+            // What is under the mouse only matters where there is something.
+            above: if nothing { 0 } else { number_of(&(above, s.hover)) },
+        }
+    }
+
     fn px(&self, v: f32) -> i32 {
         (v * self.scale).round() as i32
     }

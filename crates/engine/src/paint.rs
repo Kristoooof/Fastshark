@@ -68,6 +68,52 @@ impl Rect {
     }
 }
 
+/// A few separate areas, for what has to be drawn again. Those that are near
+/// each other are put together.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Parts(Vec<Rect>);
+
+impl Parts {
+    /// More of them cost more than they save.
+    const MOST: usize = 8;
+
+    pub fn add(&mut self, mut r: Rect) {
+        if r.is_empty() {
+            return;
+        }
+        let size = |r: Rect| i64::from(r.x1 - r.x0) * i64::from(r.y1 - r.y0);
+        let waste = |a: Rect, b: Rect| size(a.union(b)) - size(a) - size(b);
+        while let Some(i) = self.0.iter().position(|o| waste(*o, r) <= 10_000) {
+            r = r.union(self.0.swap_remove(i));
+        }
+        if self.0.len() == Self::MOST
+            && let Some(i) = (0..self.0.len()).min_by_key(|i| waste(self.0[*i], r))
+        {
+            r = r.union(self.0.swap_remove(i));
+            return self.add(r);
+        }
+        self.0.push(r);
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Rect> {
+        self.0.iter().copied()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn covers(&self, r: Rect) -> bool {
+        self.0.iter().any(|o| o.intersect(r) == r)
+    }
+}
+
+impl From<Rect> for Parts {
+    fn from(r: Rect) -> Parts {
+        Parts([r].into_iter().filter(|r| !r.is_empty()).collect())
+    }
+}
+
 /// `src` over an opaque destination, `alpha` in 0..=255.
 #[inline]
 fn blend(dst: u32, src: u32, alpha: u32) -> u32 {
@@ -1364,10 +1410,11 @@ impl Pass<'_> {
     fn decoration(&self, canvas: &mut Canvas, f: &Fragment, x: f32, y: f32, opacity: f32) {
         let s = &f.style;
         let r = self.rect(f, x, y);
-        if r.intersect(canvas.clip).is_empty() {
-            return;
-        }
         let radii = self.radii(f);
+        if r.intersect(canvas.clip).is_empty() {
+            // Shadows reach further than the box.
+            return self.shadows(canvas, f, r, radii, opacity, false);
+        }
         let round = radii.iter().any(|v| *v > 0.5);
         let bg = s.background_color().with_opacity(opacity);
         self.shadows(canvas, f, r, radii, opacity, false);
@@ -1537,9 +1584,12 @@ impl Pass<'_> {
             // Strong blurs hide all detail, so the stencil can be smaller. It
             // needs the surroundings of the visible part as well.
             let z = (sigma / 3.0).floor().max(1.0);
-            let origin = ((area.x0 - reach) as f32, (area.y0 - reach) as f32);
-            let size = |a: i32, b: i32| (((b - a + 2 * reach) as f32 / z).ceil() as usize + 1).max(2);
-            let (w, h) = (size(area.x0, area.x1), size(area.y0, area.y1));
+            // The dots of the stencil lie at the same places whatever is visible.
+            let snap = |a: i32, start: i32| a - (a - start) % z as i32;
+            let (left, top) = (snap(area.x0, outer.x0) - reach, snap(area.y0, outer.y0) - reach);
+            let origin = (left as f32, top as f32);
+            let size = |a: i32, b: i32| (((b + reach - a) as f32 / z).ceil() as usize + 1).max(2);
+            let (w, h) = (size(left, area.x1), size(top, area.y1));
             let small = [
                 (shape.x0 as f32 - origin.0) / z,
                 (shape.y0 as f32 - origin.1) / z,
@@ -1558,7 +1608,7 @@ impl Pass<'_> {
             let sample = |x: i32, y: i32| {
                 let at = |x: usize, y: usize| mask[y.min(h - 1) * w + x.min(w - 1)] as f32;
                 if z == 1.0 {
-                    return at((x - area.x0 + reach) as usize, (y - area.y0 + reach) as usize) as u32;
+                    return at((x - left) as usize, (y - top) as usize) as u32;
                 }
                 let u = ((x as f32 + 0.5 - origin.0) / z - 0.5).max(0.0);
                 let v = ((y as f32 + 0.5 - origin.1) / z - 0.5).max(0.0);
@@ -1812,6 +1862,20 @@ impl Ramp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parts() {
+        let mut p = Parts::default();
+        p.add(Rect::new(0, 0, 100, 10));
+        p.add(Rect::new(50, 5, 100, 10));
+        p.add(Rect::new(5, 5, 0, 10));
+        assert_eq!(p, Rect::new(0, 0, 150, 15).into());
+        // What is far away stays on its own, but not without end.
+        let far = |i: i32| Rect::new(i * 1000 % 7000, i * 900, 200, 200);
+        (1..30).for_each(|i| p.add(far(i)));
+        assert!(p.0.len() > 2 && p.0.len() <= Parts::MOST);
+        assert!((1..30).all(|i| p.covers(far(i))) && p.covers(Rect::new(0, 0, 150, 15)));
+    }
 
     #[test]
     fn layers_keep_their_transparency() {

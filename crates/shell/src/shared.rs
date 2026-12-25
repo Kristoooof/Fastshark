@@ -2,7 +2,7 @@
 //! site draws one while the browser shows the other.
 
 use crate::os;
-use fastshark_engine::paint::Rect;
+use fastshark_engine::paint::{Parts, Rect};
 
 /// The browser's end: it only looks.
 pub struct Picture {
@@ -76,35 +76,44 @@ pub struct Paper {
     pub width: u32,
     pub height: u32,
     next: u8,
-    /// What is not up to date in each half.
-    stale: [Rect; 2],
+    /// Where each half is older than the other one.
+    stale: [Parts; 2],
+    /// There is a picture in the half that is shown.
+    drawn: bool,
 }
-
-const NOTHING: Rect = Rect { x0: 0, y0: 0, x1: 0, y1: 0 };
 
 impl Paper {
     pub fn new(id: u32, width: u32, height: u32, handle: u64) -> Option<Paper> {
         let memory = os::Memory::open(handle, bytes(width, height)?)?;
-        let all = Rect::new(0, 0, width as i32, height as i32);
-        Some(Paper { memory, id, width, height, next: 0, stale: [all; 2] })
+        Some(Paper { memory, id, width, height, next: 0, stale: Default::default(), drawn: false })
     }
 
     /// Draws into the half that is not shown and returns which one it is.
     /// `changed` is what is different since the last time, or everything. `f`
-    /// also gets the area that it has to draw.
-    pub fn draw(&mut self, changed: Option<Rect>, f: impl FnOnce(&mut [u32], u32, u32, Rect)) -> u8 {
+    /// draws one area; the rest is copied from the other half.
+    pub fn draw(&mut self, changed: Option<&Parts>, mut f: impl FnMut(&mut [u32], u32, u32, Rect)) -> u8 {
         let whole = Rect::new(0, 0, self.width as i32, self.height as i32);
-        let changed = changed.map_or(whole, |c| c.intersect(whole));
-        for s in &mut self.stale {
-            *s = s.union(changed);
+        let all = Parts::from(whole);
+        let changed = changed.filter(|_| self.drawn).unwrap_or(&all);
+        let half = usize::from(self.next);
+        let (width, size) = (self.width as usize, self.width as usize * self.height as usize);
+        let (first, second) = self.memory.pixels().split_at_mut(size);
+        let (to, from) = if half == 0 { (first, &second[..size]) } else { (&mut second[..size], &*first) };
+        for p in std::mem::take(&mut self.stale[half]).iter().map(|p| p.intersect(whole)) {
+            if p.is_empty() || changed.covers(p) {
+                continue;
+            }
+            for y in p.y0 as usize..p.y1 as usize {
+                let row = y * width + p.x0 as usize..y * width + p.x1 as usize;
+                to[row.clone()].copy_from_slice(&from[row]);
+            }
         }
-        let size = self.width as usize * self.height as usize;
-        let half = self.next;
-        let all = self.memory.pixels();
-        let area = std::mem::replace(&mut self.stale[usize::from(half)], NOTHING);
-        f(&mut all[usize::from(half) * size..][..size], self.width, self.height, area);
-        self.next = 1 - half;
-        half
+        for p in changed.iter().map(|p| p.intersect(whole)).filter(|p| !p.is_empty()) {
+            f(to, self.width, self.height, p);
+            self.stale[1 - half].add(p);
+        }
+        (self.next, self.drawn) = (1 - self.next, true);
+        half as u8
     }
 }
 
@@ -126,5 +135,33 @@ mod tests {
         assert_eq!((out[5..9].to_vec(), out.iter().filter(|v| **v == 0).count()), (vec![7, 0, 0, 7], 2));
         p.copy_part(1, &mut out, 5, area, Rect { x0: 9, y0: -9, x1: 99, y1: 99 });
         assert!(Picture::new(1, 0, 5).is_none() && Picture::new(1, 100_000, 100_000).is_none());
+    }
+    #[test]
+    fn halves() {
+        let shared = os::Memory::new(bytes(4, 3).expect("size")).expect("memory");
+        let mut p =
+            Paper { memory: shared, id: 1, width: 4, height: 3, next: 0, stale: Default::default(), drawn: false };
+        let mut wanted = [0u32; 12];
+        let mut paint = |p: &mut Paper, part: Rect, color: u32| {
+            for y in part.y0..part.y1 {
+                (part.x0..part.x1).for_each(|x| wanted[(y * 4 + x) as usize] = color);
+            }
+            let half = p.draw(Some(&part.into()), |to, w, _, r| {
+                for y in r.y0..r.y1 {
+                    for i in y * w as i32 + r.x0..y * w as i32 + r.x1 {
+                        to[i as usize] = if color == 1 { 1 } else { wanted[i as usize] };
+                    }
+                }
+            });
+            if color == 1 {
+                wanted = [1; 12]; // the first picture is always a whole one
+            }
+            assert_eq!(p.memory.pixels()[usize::from(half) * 12..][..12], wanted);
+        };
+        paint(&mut p, Rect::new(0, 0, 1, 1), 1);
+        paint(&mut p, Rect::new(1, 1, 2, 1), 2);
+        paint(&mut p, Rect::new(3, 0, 1, 3), 3);
+        paint(&mut p, Rect::new(-5, 2, 90, 90), 4);
+        paint(&mut p, Rect::new(0, 0, 1, 1), 5);
     }
 }

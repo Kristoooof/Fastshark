@@ -20,7 +20,7 @@ use fastshark_engine::layout::changes::difference;
 use fastshark_engine::media::file::Piece;
 use fastshark_engine::media::sound::{Device, Frame, Mixer, Speaker};
 use fastshark_engine::net::{self, Fetch, Fetched, Flow, Request, Response, STOPPED};
-use fastshark_engine::paint::{self, Canvas, Ground, Mark, Painter, Rect};
+use fastshark_engine::paint::{self, Canvas, Ground, Mark, Painter, Parts, Rect};
 use fastshark_engine::script::frames::{self as inner, Wish};
 use fastshark_engine::script::storage::{Storage, StoreAnswer, StoreCall};
 use fastshark_engine::script::worker::{self, Parcel};
@@ -38,7 +38,6 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, s
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-const NOTHING: Rect = Rect { x0: 0, y0: 0, x1: 0, y1: 0 };
 const SELECTION: Color = Color(0x552F_8FD8);
 const MATCH: Color = Color(0x88FF_8C1A);
 const OTHER_MATCH: Color = Color(0x66FF_E01A);
@@ -395,7 +394,7 @@ struct Tab {
     film: bool,
     films: Vec<Rect>,
     /// What else is different, if not everything is.
-    part: Rect,
+    part: Parts,
     look: Look,
     /// Set for a page in a frame.
     inside: Option<Inside>,
@@ -1218,8 +1217,8 @@ impl Site {
         for id in new {
             let Some(t) = self.tabs.get_mut(&id) else { continue };
             let marks = t.marks(&self.engine);
-            let (dirty, film, part) = (std::mem::take(&mut t.dirty), std::mem::take(&mut t.film), t.part);
-            t.part = NOTHING;
+            let (dirty, film, part) =
+                (std::mem::take(&mut t.dirty), std::mem::take(&mut t.film), std::mem::take(&mut t.part));
             let (Some(inside), Some(v)) = (&t.inside, &t.view) else { continue };
             let hover = t.link.as_ref().map(|l| l.0);
             let (layout, scrolls) = (v.layout.clone(), t.scrolls.clone());
@@ -1231,8 +1230,12 @@ impl Site {
             let Some(root) = self.tabs.get_mut(&root) else { continue };
             root.film |= film;
             match root.places.iter().find(|p| p.number == number) {
-                Some(p) if dirty => root.part = root.part.union(p.clip),
-                Some(p) => root.part = root.part.union(part.moved(p.area.x0, p.area.y0).intersect(p.clip)),
+                Some(p) if dirty => root.part.add(p.clip),
+                Some(p) => {
+                    let clip = p.clip;
+                    let own = part.iter().map(|r| r.moved(p.area.x0, p.area.y0).intersect(clip));
+                    own.for_each(|r| root.part.add(r));
+                }
                 None => root.dirty = true,
             }
         }
@@ -1252,15 +1255,16 @@ impl Site {
         for (id, t) in self.tabs.iter_mut().filter(|(_, t)| t.inside.is_none()) {
             let (id, doc) = (*id, t.doc);
             // Of a film that goes on only its own place has to be drawn.
-            let films = t.films.iter().copied().reduce(Rect::union).filter(|_| t.film);
-            let part = films.map_or(t.part, |f| f.union(t.part));
-            let drawable = t.visible && (t.dirty || !part.is_empty());
+            if std::mem::take(&mut t.film) {
+                t.films.iter().for_each(|f| t.part.add(*f));
+            }
+            let drawable = t.visible && (t.dirty || !t.part.is_empty());
             if let Some(sheet) = self.papers.get_mut(&id).filter(|p| drawable && !p.unseen) {
                 t.ensure_view(&self.engine);
+                let part = std::mem::take(&mut t.part);
                 let changed = if std::mem::take(&mut t.dirty) { None } else { Some(part) };
-                (t.film, t.part) = (false, NOTHING);
                 let paper = &mut sheet.paper;
-                let half = paper.draw(changed, |pixels, w, h, clip| t.paint(&self.engine, pixels, w, h, clip));
+                let half = paper.draw(changed.as_ref(), |pixels, w, h, clip| t.paint(&self.engine, pixels, w, h, clip));
                 sheet.unseen = true;
                 let corners = |r: Rect| ((r.x0, r.y0), (r.x1, r.y1));
                 let hole = |p: &paint::Place| {
@@ -1271,7 +1275,7 @@ impl Site {
                     doc,
                     buffer: paper.id,
                     half,
-                    changed: changed.map(corners),
+                    changed: changed.map(|c| c.iter().map(corners).collect()),
                     clear: t.view.as_ref().is_some_and(|v| v.layout.background.alpha() < 255),
                     holes: t.places.iter().filter_map(hole).collect(),
                 });
@@ -1349,7 +1353,7 @@ impl Tab {
             dirty: true,
             film: false,
             films: Vec::new(),
-            part: NOTHING,
+            part: Parts::default(),
             look: Look::default(),
             inside: None,
             framed: false,
@@ -1539,7 +1543,6 @@ impl Tab {
         let n = if near && time.elapsed() < Duration::from_millis(450) { n % 3 + 1 } else { 1 };
         self.clicks = (Instant::now(), mouse, n);
         self.press = Some(Press { at: mouse, link: self.link.clone(), dragged: n > 1, selects: true });
-        self.dirty = true;
         let Some((text, Some(place))) = self.text(engine) else { return };
         if !text.words[place.word].is_selectable() {
             return self.select(None);
@@ -1559,7 +1562,10 @@ impl Tab {
     /// Selects something for the user, and tells the scripts of the page.
     fn select(&mut self, new: Option<(Spot, Spot)>) {
         if self.selection != new {
-            (self.selection, self.dirty) = (new, true);
+            // Where nothing is between the two ends, nobody sees them.
+            let seen = |s: Option<(Spot, Spot)>| s.is_some_and(|(a, b)| a != b);
+            self.dirty |= seen(self.selection) || seen(new);
+            self.selection = new;
             // A click alone only puts the cursor somewhere.
             self.tell(Input::Selected(new));
         }
@@ -1652,7 +1658,7 @@ impl Tab {
         let old = self.view.as_ref().filter(|_| !self.dirty && !drawn && !marked);
         let scrolls = &self.scrolls;
         match old.and_then(|o| difference(&o.layout, &v.layout, self.scroll, self.scale, scrolls)) {
-            Some(part) => self.part = self.part.union(part),
+            Some(part) => part.iter().for_each(|p| self.part.add(p)),
             None => self.dirty = true,
         }
     }

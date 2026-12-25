@@ -165,7 +165,7 @@ const CHANGES: &str = r#"<!doctype html><style>
         .a{display:flex;gap:5px}.b{float:left;width:30%}.c{position:absolute;left:5px}.d{display:none}
         .e{color:red;font-size:1.5em}.f::before{content:counter(x) "!";counter-increment:x}.g{position:relative;width:50%}
         .h{display:inline-block;padding:3px}.i{overflow:auto;height:50px}.j{display:grid;grid-template-columns:1fr 2fr}
-        p + p{margin-top:9px}li:nth-child(odd){padding-left:7px}.m{box-shadow:3px 9px 5px red;opacity:.5}.n{position:sticky;top:0;background:#ff08}
+        p + p{margin-top:9px}li:nth-child(odd){padding-left:7px}.m{box-shadow:3px 9px 5px red,0 8px 33px #0058;opacity:.5}.n{position:sticky;top:0;background:#ff08}
         .o{filter:blur(2px)}.p{position:fixed;top:30px;right:9px;z-index:2;background:#8888}.a > .e{flex:1}[data-q]{border:2px solid}.k:hover{margin:4px}
         div:empty{height:4px}.l{transform:scale(.5)}</style><body><div id=r></div><script>
         let seed = 7;
@@ -245,7 +245,7 @@ fn partial_painting() {
             Output::View(v, _) => {
                 let part = last.as_ref().and_then(|l| difference(&l.layout, &v.layout, 11.0, scale, &scrolls));
                 partial += usize::from(part.is_some());
-                paint(&v, &mut pixels, part.unwrap_or(whole).intersect(whole));
+                part.clone().unwrap_or(whole.into()).iter().for_each(|p| paint(&v, &mut pixels, p.intersect(whole)));
                 let mut fresh = vec![0; pixels.len()];
                 paint(&v, &mut fresh, whole);
                 let wrong = pixels.iter().zip(&fresh).position(|(a, b)| a != b);

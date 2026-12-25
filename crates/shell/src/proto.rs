@@ -303,9 +303,9 @@ pub enum ToBrowser {
         doc: u64,
         buffer: u32,
         half: u8,
-        /// The only place that differs from the picture before: left, top,
+        /// The only places that differ from the picture before: left, top,
         /// right and bottom.
-        changed: Option<((i32, i32), (i32, i32))>,
+        changed: Option<Vec<((i32, i32), (i32, i32))>>,
         /// Frames whose pictures other processes make. There, the upper eight
         /// bits of a pixel say how much of it lies above of the frame.
         holes: Vec<Hole>,
@@ -744,7 +744,7 @@ mod tests {
                 doc: 2,
                 buffer: 3,
                 half: 1,
-                changed: Some(((1, -2), (3, 4))),
+                changed: Some(vec![((1, -2), (3, 4))]),
                 holes: vec![Hole { frame: 7, below: Some(1), area: ((0, 0), (5, 6)), clip: ((1, 1), (2, 2)) }],
                 clear: true,
             },
