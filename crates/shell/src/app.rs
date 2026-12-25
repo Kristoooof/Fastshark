@@ -1,10 +1,11 @@
 //! The window: events in, pixels out. Sleeps whenever nothing happens.
 
 use crate::chrome::{self, Chrome, Hit, Overlays};
+use crate::freeze::{self, Still};
 use crate::internal;
 use crate::os;
 use crate::profile::Profile;
-use crate::proto::{Cursor, Look, Open, TabEvent, TabInput, ToBrowser, ToSite};
+use crate::proto::{Cursor, Frozen, Look, Open, TabEvent, TabInput, ToBrowser, ToSite};
 use crate::sites::{self, Screen, Settings, Site, Sites, What};
 use crate::tab::{Arrived, Dialog, Tab};
 use fastshark_engine::css::color::Color;
@@ -31,6 +32,8 @@ const PATIENCE: Duration = Duration::from_secs(8);
 const MAX_ADDRESS: usize = 2 << 20;
 /// Cookies and the like are written this long after a change.
 const SAVE_AFTER: Duration = Duration::from_secs(2);
+/// The mouse has to rest on a tab for so long until its use of memory is shown.
+const TIP_AFTER: Duration = Duration::from_secs(2);
 /// A new page has this long to draw itself before the window turns white.
 const GRACE: Duration = Duration::from_millis(150);
 
@@ -49,6 +52,12 @@ enum Event {
         file: Arc<Download>,
     },
     Site(sites::Event),
+    /// A page was packed, and its film is at this second.
+    Packed {
+        tab: u64,
+        kept: Option<Box<freeze::Kept>>,
+        film: f32,
+    },
 }
 
 /// Searching in the page.
@@ -114,6 +123,16 @@ struct App {
     drawn: Instant,
     /// The screen is kept on.
     awake: bool,
+    /// Tabs in the background are frozen after this time.
+    freeze_after: Duration,
+    /// Tab and document that are being frozen, and since when.
+    freezing: Option<(u64, u64, Instant)>,
+    /// The picture of the frozen tab that is shown.
+    still: Option<Still>,
+    /// The tab under the mouse, and since when.
+    resting: Option<(u64, Instant)>,
+    /// What is written below it, and when that was found out.
+    tip: Option<(u64, String, Instant)>,
     failure: Option<String>,
 }
 
@@ -122,6 +141,7 @@ pub fn run(
     settings: Settings,
     profile: Profile,
     urls: Vec<Url>,
+    freeze_after: Duration,
     exit_after: Option<f32>,
 ) -> Result<(), String> {
     // Missing system libraries make this panic on Linux instead of returning an error.
@@ -175,14 +195,18 @@ pub fn run(
         film: Rect::new(0, 0, 0, 0),
         drawn: Instant::now(),
         awake: false,
+        freeze_after,
+        freezing: None,
+        still: None,
+        resting: None,
+        tip: None,
         failure: None,
     };
     let urls = if urls.is_empty() { vec![internal::start_url()] } else { urls };
     for u in urls {
         app.open_tab(u.into(), true);
     }
-    app.active = 0;
-    app.show_address();
+    app.activate(0);
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     app.profile.save(&app.engine);
     app.engine.net.downloads.stop();
@@ -243,6 +267,7 @@ impl App {
         let id = self.next();
         let mut tab = Tab::new(id);
         tab.push(to);
+        tab.rest_at = Some(Instant::now() + self.freeze_after);
         self.tabs.push(tab);
         let index = self.tabs.len() - 1;
         if activate {
@@ -252,10 +277,14 @@ impl App {
     }
 
     fn activate(&mut self, index: usize) {
-        if let Some(t) = self.tabs.get(self.active).filter(|_| index != self.active) {
+        let rest = Instant::now() + self.freeze_after;
+        if let Some(t) = self.tabs.get_mut(self.active).filter(|_| index != self.active) {
             t.tell_both(TabInput::Visible(false));
+            t.rest_at = Some(rest);
         }
         self.active = index.min(self.tabs.len() - 1);
+        self.tab().rest_at = None;
+        self.still = None;
         let (viewport, scale) = (self.viewport(), self.page_scale());
         self.tab().tell_both(TabInput::Viewport(viewport, scale));
         self.tab().tell_both(TabInput::Visible(true));
@@ -333,7 +362,6 @@ impl App {
             return;
         }
         self.show_address();
-        let load = self.next();
         let t = self.tab();
         let e = &t.history[t.position];
         if e.document != 0 && e.document == t.document && t.site.is_some() {
@@ -344,6 +372,13 @@ impl App {
             self.redraw();
             return;
         }
+        self.revisit();
+    }
+
+    /// Loads the current entry of the history again.
+    fn revisit(&mut self) {
+        let load = self.next();
+        let t = self.tab();
         match t.history[t.position].answer.clone() {
             // Going back must not send a form again.
             Some(document) => {
@@ -426,6 +461,7 @@ impl App {
         let entry = &tab.history[tab.position];
         let mut url = document.url.clone(); // after redirects
         url.set_fragment(entry.to.url.fragment());
+        let kept = tab.frozen.as_ref().map(|k| k.done(entry.document, &url)).unwrap_or_default();
         let open = Open {
             tab: id,
             doc: load,
@@ -441,6 +477,7 @@ impl App {
             referrer: entry.to.referrer.clone(),
             history: tab.history.len(),
             scripts: true,
+            kept,
         };
         // Only answers to forms are needed again.
         let kept = if document.posted { document } else { Arrived { body: Arc::default(), ..document } };
@@ -458,6 +495,10 @@ impl App {
             old.send(ToSite::Close { tab: id });
         }
         let entry = &mut tab.history[tab.position];
+        // Its picture stays until the page has drawn itself.
+        if tab.frozen.take().is_none_or(|k| k.document != entry.document) {
+            self.still = self.still.take().filter(|s| s.tab != id);
+        }
         (entry.document, entry.state) = (doc, 0);
         let fragment = entry.to.url.fragment().map(str::to_string);
         entry.to.url = document.url.clone();
@@ -487,7 +528,7 @@ impl App {
     fn crashed_tab(&mut self, index: usize) {
         let tab = &mut self.tabs[index];
         (tab.site, tab.opening, tab.loading) = (None, None, None);
-        (tab.crashed, tab.dialog, tab.refresh) = (true, None, None);
+        (tab.crashed, tab.dialog, tab.refresh, tab.frozen) = (true, None, None, None);
         // The process may have ended before anything was shown.
         tab.document = 0;
         if index == self.active {
@@ -666,6 +707,7 @@ impl App {
             }
             TabEvent::Loaded => tab.complete = true,
             TabEvent::Awake(on) => tab.awake = on,
+            TabEvent::Frozen(f) => self.pack(index, f),
             TabEvent::Fullscreen(true) => {
                 if active && asked && !tab.crashed {
                     self.set_full(true, true);
@@ -819,7 +861,13 @@ impl App {
             Some(d) => Some(d.kind != DialogKind::Alert),
             None => self.stuck().map(|_| true),
         };
-        Overlays { find: self.find.is_some(), notice: self.notice.is_some(), dialog, trouble: t.crashed }
+        Overlays {
+            find: self.find.is_some(),
+            notice: self.notice.is_some(),
+            dialog,
+            trouble: t.crashed,
+            frozen: t.frozen.is_some(),
+        }
     }
 
     fn scroll_state(&self) -> (f32, f32, f32) {
@@ -896,6 +944,7 @@ impl App {
                 Cursor::Hand => CursorIcon::Pointer,
                 Cursor::Text => CursorIcon::Text,
             },
+            Hit::Thaw | Hit::Frozen => CursorIcon::Pointer,
             _ => CursorIcon::Default,
         };
         if shape != self.cursor {
@@ -903,6 +952,13 @@ impl App {
             if let Some((w, _)) = &self.window {
                 w.set_cursor(shape);
             }
+        }
+        let on = match hit {
+            Hit::Tab(i) | Hit::CloseTab(i) => self.tabs.get(i).map(|t| t.id),
+            _ => None,
+        };
+        if on != self.resting.map(|r| r.0) {
+            (self.resting, self.tip) = (on.map(|id| (id, Instant::now())), None);
         }
         if hit != self.hover {
             self.hover = hit;
@@ -932,7 +988,14 @@ impl App {
         let scroll = self.scroll_state();
         let t = &self.tabs[self.active];
         let shown = self.screen.of(t.id, t.document).is_some();
-        if !shown && t.site.is_some() && self.since.elapsed() < GRACE {
+        if let Some(k) = &t.frozen
+            && self.still.as_ref().is_none_or(|s| s.tab != t.id)
+        {
+            self.still = Still::new(t.id, k);
+        } else if shown || t.frozen.is_none() && self.since.elapsed() > 6 * GRACE {
+            self.still = None;
+        }
+        if !shown && self.still.is_none() && t.site.is_some() && self.since.elapsed() < GRACE {
             return Ok(()); // rather a moment later than a white flash
         }
         let notice = self.notice.as_ref().map(|n| match n {
@@ -945,6 +1008,10 @@ impl App {
         });
         let titles: Vec<_> = self.tabs.iter().map(|t| (t.title(), t.loading.is_some())).collect();
         let tab = &self.tabs[self.active];
+        let tip = self.tip.as_ref().and_then(|(id, text, _)| {
+            let i = self.tabs.iter().position(|t| t.id == *id)?;
+            Some((i, titles[i].0.as_str(), text.as_str()))
+        });
         let state = chrome::State {
             tabs: &titles,
             active: self.active,
@@ -970,6 +1037,8 @@ impl App {
                 title: "Ez az oldal összeomlott",
                 text: &["Csak ennek a webhelynek a lapjai álltak le,", "a többi lapod zavartalanul fut tovább."],
             }),
+            frozen: tab.frozen.is_some(),
+            tip,
         };
         let from = tab.url().and_then(|u| u.host_str()).unwrap_or_default();
         let question = format!("{} üzenete", if from.is_empty() { "Az oldal" } else { from });
@@ -993,6 +1062,8 @@ impl App {
             && state.find.is_none()
             && state.link.is_none()
             && state.trouble.is_none()
+            && state.tip.is_none()
+            && !state.frozen
             && self.drawn.elapsed() < Duration::from_secs(1);
         let only = !self.whole.replace(false) && alone && !film.is_empty();
         let Some((window, surface)) = &mut self.window else { return Ok(()) };
@@ -1025,6 +1096,8 @@ impl App {
         canvas.fill(area, Color::WHITE);
         if let Some((p, half)) = self.screen.of(tab.id, tab.document).filter(|_| !tab.crashed) {
             p.copy(half, canvas.pixels, w.get() as usize, area);
+        } else if let Some(s) = self.still.as_ref().filter(|_| !tab.crashed) {
+            s.draw(canvas.pixels, w.get() as usize, area);
         }
         chrome.paint(&mut canvas, &self.engine.fonts, &theme, &state);
         window.pre_present_notify();
@@ -1047,6 +1120,8 @@ impl App {
 
     fn press(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
         self.update_hover();
+        // The user is looking for something else now.
+        (self.resting, self.tip) = (self.resting.map(|r| (r.0, Instant::now())), None);
         match (button, self.hover) {
             (MouseButton::Back, _) => self.go(-1),
             (MouseButton::Forward, _) => self.go(1),
@@ -1055,6 +1130,7 @@ impl App {
             }
             (MouseButton::Middle, Hit::Page) => self.page_mouse(MouseKind::Down, 1),
             (MouseButton::Right, Hit::Page) => self.page_mouse(MouseKind::Down, 2),
+            (MouseButton::Left, Hit::Thaw | Hit::Frozen) => self.thaw(),
             (MouseButton::Left, Hit::Again) => self.load(self.active, false),
             (MouseButton::Left, Hit::Accept) => self.answer_dialog(true),
             (MouseButton::Left, Hit::Cancel) => self.answer_dialog(false),
@@ -1098,6 +1174,14 @@ impl App {
             _ => {}
         }
         self.redraw();
+    }
+
+    /// Brings a frozen page back.
+    fn thaw(&mut self) {
+        let t = self.tab();
+        if t.frozen.is_some() && t.loading.is_none() {
+            self.revisit();
+        }
     }
 
     fn reload_or_stop(&mut self) {
@@ -1330,6 +1414,12 @@ impl App {
         if self.stuck().is_some() || self.tab().crashed {
             return;
         }
+        if self.tab().frozen.is_some() {
+            if matches!(k.key.as_str(), "Enter" | " ") {
+                self.thaw();
+            }
+            return;
+        }
         self.page_input(TabInput::Key(k));
     }
 
@@ -1365,6 +1455,98 @@ impl App {
         self.was_stuck = true;
         // It may come back at any time.
         Some(Instant::now() + Duration::from_secs(1))
+    }
+
+    /// Freezes one after the other the tabs that nobody has looked at for
+    /// long. Returns when the next one is due.
+    fn watch_tabs(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        if let Some((id, document, since)) = self.freezing {
+            let waits = self.tabs.iter().any(|t| (t.id, t.document) == (id, document) && t.may_rest());
+            if waits && since.elapsed() < freeze::PATIENCE {
+                return Some(since + freeze::PATIENCE);
+            }
+            self.freezing = None;
+            self.not_yet(id);
+        }
+        let due = |t: &Tab| t.rest_at.filter(|_| t.may_rest());
+        if let Some(t) = self.tabs.iter().find(|t| due(t).is_some_and(|at| at <= now)) {
+            t.tell(TabInput::Freeze);
+            self.freezing = Some((t.id, t.document, now));
+            return Some(now + freeze::PATIENCE);
+        }
+        self.tabs.iter().filter_map(due).min()
+    }
+
+    /// Asks this tab again later: something is playing there, for example.
+    fn not_yet(&mut self, id: u64) {
+        let at = Instant::now() + self.freeze_after / 5;
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id && t.rest_at.is_some()) {
+            t.rest_at = Some(at);
+        }
+    }
+
+    /// The process of a page says what it looks like and what is to be kept.
+    fn pack(&mut self, index: usize, f: Frozen) {
+        let t = &self.tabs[index];
+        let (id, document) = (t.id, t.document);
+        // Nobody else was asked.
+        if self.freezing.is_none_or(|w| (w.0, w.1) != (id, document)) || !t.may_rest() {
+            return;
+        }
+        let (Some(url), proxy) = (t.url().cloned(), self.proxy.clone()) else { return };
+        sites::with_stack("freeze", move || {
+            let kept = std::panic::catch_unwind(|| freeze::pack(document, &url, &f)).ok().flatten();
+            let _ = proxy.send_event(Event::Packed { tab: id, kept: kept.map(Box::new), film: f.film });
+        });
+    }
+
+    fn packed(&mut self, id: u64, kept: Option<Box<freeze::Kept>>, film: f32) {
+        if self.freezing.is_none_or(|w| w.0 != id) {
+            return;
+        }
+        self.freezing = None;
+        // The user may have come back in the meantime.
+        let ready = |t: &&mut Tab| t.id == id && t.may_rest();
+        match (kept, self.tabs.iter_mut().find(ready)) {
+            (Some(k), Some(t)) if k.document == t.document => t.freeze(*k, film),
+            _ => self.not_yet(id),
+        }
+        os::release_memory();
+    }
+
+    /// Finds out how much memory the tab below the mouse uses, once a second.
+    fn watch_tip(&mut self) -> Option<Instant> {
+        let (id, since) = self.resting?;
+        let now = Instant::now();
+        let due = self.tip.as_ref().map_or(since + TIP_AFTER, |t| t.2 + Duration::from_secs(1));
+        if due > now {
+            return Some(due);
+        }
+        let t = self.tabs.iter().find(|t| t.id == id)?;
+        let text = self.memory_of(t);
+        if self.tip.as_ref().is_none_or(|t| t.1 != text) {
+            self.redraw();
+        }
+        self.tip = Some((id, text, now));
+        Some(now + Duration::from_secs(1))
+    }
+
+    fn memory_of(&self, t: &Tab) -> String {
+        if let Some(k) = &t.frozen {
+            return format!("Lefagyasztva, {}", internal::size(k.size() as u64));
+        }
+        if t.crashed {
+            return "Összeomlott".into();
+        }
+        let Some(s) = &t.site else { return "Betöltés…".into() };
+        let Some(bytes) = os::memory_of(s.process()) else { return "A memória nem mérhető".into() };
+        let same = self.tabs.iter().filter(|t| t.site.as_ref().is_some_and(|o| o.id == s.id)).count();
+        let size = internal::size(bytes as u64);
+        match same {
+            0 | 1 => format!("Memória: {size}"),
+            n => format!("Memória: {size}, {n} lap közösen"),
+        }
     }
 
     /// Draws at last what was held back.
@@ -1428,6 +1610,7 @@ impl ApplicationHandler<Event> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
         self.save_at.get_or_insert_with(|| Instant::now() + SAVE_AFTER);
         match event {
+            Event::Packed { tab, kept, film } => self.packed(tab, kept, film),
             Event::Downloading { tab, load, file } => self.downloading(tab, load, file, event_loop),
             Event::Arrived { tab, load, document, site } => self.arrived(tab, load, document, site),
             Event::Site(sites::Event { site, what }) => match what {
@@ -1453,11 +1636,19 @@ impl ApplicationHandler<Event> for App {
             self.save_at = None;
             self.profile.save(&self.engine);
         }
-        let next =
-            [self.save_at, self.refresh(), self.watch_notice(), self.watch_page(), self.end_of_grace(), self.exit_at]
-                .into_iter()
-                .flatten()
-                .min();
+        let next = [
+            self.save_at,
+            self.refresh(),
+            self.watch_notice(),
+            self.watch_page(),
+            self.end_of_grace(),
+            self.exit_at,
+            self.watch_tabs(),
+            self.watch_tip(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
@@ -1493,6 +1684,9 @@ impl ApplicationHandler<Event> for App {
                 } else {
                     let before = self.hover;
                     self.update_hover();
+                    if self.hover == Hit::Thaw && before != Hit::Thaw {
+                        self.thaw();
+                    }
                     // While the button is held, the page also hears of moves outside.
                     if self.hover == Hit::Page || self.pressed {
                         self.page_mouse(MouseKind::Move, 0);

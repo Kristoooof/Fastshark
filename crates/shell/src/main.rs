@@ -5,6 +5,7 @@
 
 mod app;
 mod chrome;
+mod freeze;
 mod headless;
 mod internal;
 mod os;
@@ -23,6 +24,7 @@ static MEMORY: fastshark_engine::media::blocks::Blocks = fastshark_engine::media
 use fastshark_engine::{Engine, Url};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 /// Decoded pixels kept for all tabs together.
 const IMAGE_BUDGET: usize = 64 << 20;
@@ -44,6 +46,7 @@ Kapcsolók:
   --console                kiírja, amit az oldal szkriptjei üzennek
   --no-js                  szkriptek nélkül
   --wait MP                képernyőkép előtt ennyi nyugalmat vár a betöltés után (0,4)
+  --freeze-after MP        ennyi idő után fagy le a háttérben lévő lap (600)
   --exit-after MP          az ablak ennyi másodperc után bezárul (teszthez)
   --help, --version";
 
@@ -61,6 +64,7 @@ struct Args {
     console: bool,
     no_scripts: bool,
     wait: Option<f32>,
+    freeze_after: Option<f32>,
     exit_after: Option<f32>,
 }
 
@@ -86,6 +90,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--width" => a.width = Some(number(value()?)?),
             "--height" => a.height = Some(number(value()?)?),
             "--scale" => a.scale = Some(number(value()?)?.min(8.0)),
+            "--freeze-after" => a.freeze_after = Some(number(value()?)?),
             "--exit-after" => a.exit_after = Some(number(value()?)?),
             "--profile" => a.profile = Some(value()?.into()),
             "--isolate" => a.isolate = true,
@@ -153,7 +158,8 @@ fn run() -> Result<(), String> {
         Default::default()
     });
     let settings = sites::Settings { isolate: args.isolate, console: false, patient: false };
-    app::run(engine, settings, profile, urls, args.exit_after)
+    let freeze_after = args.freeze_after.map_or(freeze::AFTER, Duration::from_secs_f32);
+    app::run(engine, settings, profile, urls, freeze_after, args.exit_after)
 }
 
 fn main() -> ExitCode {

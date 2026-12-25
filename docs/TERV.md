@@ -273,11 +273,18 @@ vezérlőinek rajzolása és a több szálú rajzolás.
 **Feltétel:** a felmérés számolós próbáin a Fastshark átlagosan nem lassabb a gépi kódot is használó Chromiumnál, a YouTube
 kezdőlapja ugyanannyi idő alatt jelenik meg, és egyik memóriamérés sem romlik.
 
-### 8/b. Két kérés a lapokhoz – a 8. lépés teljes befejezése után
-- **Memória a fülön:** ha az egér 2 másodpercig egy fülön áll, alatta megjelenik, mennyi memóriát fogyaszt az oldal.
-- **Lefagyasztás:** a 10 perce háttérben lévő lap felszabadul. Megmarad a címe, egy erősen (10%-ra) tömörített AVIF vagy JPEG XL kép róla,
-  a görgetés helye és minden más, ami menthető; YouTube-videónál a lejátszás helye a cím végén (`t=…s`). Visszatéréskor a kép látszik,
-  középen zöld körben egy nyíl; ha az egér a nyílra mutat, vagy bárhová kattintanak az oldalon, az oldal újratölt.
+### 8/b. Két kérés a lapokhoz ✔ (0.9.0)
+- **Memória a fülön:** ha az egér 2 másodpercig egy fülön áll, alatta megjelenik, mennyi memóriát fogyaszt az oldal; másodpercenként
+  frissül. Egy webhely lapjai egy folyamatban vannak, ilyenkor a közös memóriát és a lapok számát írja ki.
+- **Lefagyasztás:** a 10 perce háttérben lévő lap folyamata bezárul, a memóriája felszabadul (`freeze.rs`). A helyén néhány KB marad: a címe,
+  egy 10%-os minőségű AVIF kép, a görgetés helye (a belső dobozoké is), az űrlapok tartalma és a videók helye. YouTube-videónál a hely a
+  cím végére kerül (`t=…s`). Visszatéréskor a kép látszik, középen zöld körben egy nyíl; ha az egér a nyílra mutat, vagy bárhová
+  kattintanak, az oldal újratölt, és minden visszakerül a helyére.
+- **Nem fagy le,** ahol éppen szól valami, ahol kérdés vár válaszra, és ahol az oldal maga kéri, hogy ne zárják be (`beforeunload`).
+- **Nem menti:** a jelszót, a bankkártya mezőit és a feltöltendő fájlt. A kép és az adatok csak a memóriában vannak, lemezre nem kerülnek.
+- **Biztonság:** a képet a böngésző saját maga tömöríti nyers képpontokból, így idegen AVIF-fájlt sosem bont ki; a mentett adatot csak ugyanaz
+  az eredet kapja vissza.
+- A várakozás a `--freeze-after MP` kapcsolóval állítható.
 
 ### 9. JavaScript és webes felületek
 - **Nyelv:** `using`, `Array.fromAsync`, `RegExp.escape`, átméretezhető `ArrayBuffer`, bájtok base64 alakja, `import … with`, `Atomics`.

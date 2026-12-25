@@ -337,6 +337,15 @@ impl ImageCache {
         *self.wake.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(wake));
     }
 
+    /// Runs `f`, for which [`get`](Self::get) waits for the bitmaps.
+    pub fn patiently<T>(&self, f: impl FnOnce() -> T) -> T {
+        let lock = || self.wake.lock().unwrap_or_else(PoisonError::into_inner);
+        let wake = lock().take();
+        let result = f();
+        *lock() = wake;
+        result
+    }
+
     /// Drops all bitmaps; they are decoded again when needed.
     pub fn forget(&self) {
         let mut s = self.lock();
@@ -369,7 +378,8 @@ impl ImageCache {
         let small = u64::from(w) * u64::from(h) <= 256 * 256;
         let Some(wake) = wake.filter(|_| !(img.hurry && small)) else {
             drop(s);
-            let b = img.decode(w, h).map(Arc::new);
+            let decode = std::panic::AssertUnwindSafe(|| img.decode(w, h));
+            let b = std::panic::catch_unwind(decode).ok().flatten().map(Arc::new);
             self.insert(img, key, b.clone());
             return b;
         };

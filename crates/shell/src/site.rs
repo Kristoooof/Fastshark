@@ -2,10 +2,11 @@
 //! runs their scripts and draws the visible one. It has no window, network or
 //! files of its own; see `proto` for how it asks for things.
 
+use crate::freeze;
 use crate::os;
 use crate::proto::{
-    Answer, Call, Cursor, FileJob, Hello, Kind, Look, Open, Report, SocketAction, SocketEvent, TabEvent, TabInput,
-    ToBrowser, ToSite,
+    Answer, Call, Cursor, FileJob, Frozen, Hello, Kind, Look, Open, Report, SocketAction, SocketEvent, TabEvent,
+    TabInput, ToBrowser, ToSite,
 };
 use crate::shared::Paper;
 use crate::sound::Ring;
@@ -611,6 +612,7 @@ impl Site {
             part: NOTHING,
             look: Look::default(),
         };
+        freeze::to_state(&o.kept, Arc::make_mut(&mut t.session.state), &page.doc);
         // The scripts of the page before end here.
         self.tabs.remove(&id);
         if o.scripts && script::is_needed(&page) {
@@ -630,6 +632,7 @@ impl Site {
                 verify: false,
                 worker: None,
                 files: Default::default(),
+                kept: freeze::for_script(&o.kept),
             };
             t.script = script::start(self.engine.clone(), page.clone(), setup, Arc::new(sink));
         }
@@ -769,6 +772,12 @@ impl Site {
                 }
             }
             TabInput::Shown => {}
+            TabInput::Freeze if t.script.is_some() => t.tell(Input::Freeze),
+            TabInput::Freeze => {
+                t.ensure_view(&self.engine);
+                let done = freeze::from_state(&t.session.state, &t.page.doc);
+                self.client.event(id, t.doc, TabEvent::Frozen(t.freeze(&self.engine, 0.0, done)));
+            }
             TabInput::Fullscreen(on) => t.tell(Input::Fullscreen(on)),
         }
     }
@@ -898,6 +907,11 @@ impl Site {
             Output::Loaded => Some(TabEvent::Loaded),
             Output::Fullscreen(on) => Some(TabEvent::Fullscreen(on)),
             Output::Awake(on) => Some(TabEvent::Awake(on)),
+            Output::Frozen(v, film, kept) => {
+                (t.page, t.session.state) = (v.page.clone(), v.state.clone());
+                t.view = Some(*v);
+                Some(TabEvent::Frozen(t.freeze(&self.engine, film, freeze::from_script(&kept))))
+            }
             Output::Film => {
                 t.film = true;
                 None
@@ -976,6 +990,25 @@ impl Site {
 }
 
 impl Tab {
+    /// Draws the page for the time when it is gone.
+    fn freeze(&mut self, engine: &Engine, film: f32, done: Blob) -> Frozen {
+        let (w, h) = (self.viewport.width * self.scale, self.viewport.height * self.scale);
+        let k = freeze::shrink(w, h);
+        let (width, height) = (((w * k) as u32).max(1), ((h * k) as u32).max(1));
+        let mut pixels = vec![0; width as usize * height as usize];
+        let scale = self.scale;
+        self.scale *= k;
+        let all = Rect::new(0, 0, width as i32, height as i32);
+        engine.images.patiently(|| self.paint(engine, &mut pixels, width, height, all));
+        (self.scale, self.dirty) = (scale, true);
+        if !self.visible {
+            engine.images.forget();
+            self.view = None;
+        }
+        let pixels = Blob(pixels.iter().flat_map(|p| p.to_le_bytes()).collect());
+        Frozen { width, height, pixels, film, done }
+    }
+
     fn tell(&self, i: Input) {
         if let Some(s) = &self.script {
             s.send(i);

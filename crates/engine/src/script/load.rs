@@ -530,6 +530,11 @@ fn advance(vm: &mut Vm, to: Ready) {
     }
     let name = if to == Ready::Complete { "complete" } else { "interactive" };
     vm.enter(|vm| hook(vm, "readyChanged", &[text_value(name)]).map(drop)).unwrap_or_default();
+    if to == Ready::Complete
+        && let Some(kept) = world(vm).thaw.take()
+    {
+        vm.enter(|vm| hook(vm, "thaw", &[text_value(&kept)]).map(drop)).unwrap_or_default();
+    }
 }
 
 impl World {

@@ -71,6 +71,9 @@ pub enum Input {
     Resources,
     /// Everything the page needed at first is there.
     Settled,
+    /// The tab was not looked at for long. The answer is `Output::Frozen`,
+    /// unless the page has something important to do.
+    Freeze,
     /// Another tab of the site changed the storage.
     Stored {
         key: Option<String>,
@@ -150,6 +153,9 @@ pub enum Output {
         old: Option<String>,
         new: Option<String>,
     },
+    /// How the page looks now, where its film is in seconds, and what
+    /// `Setup::kept` needs to bring it back.
+    Frozen(Box<View>, f32, String),
     /// The load event has fired.
     Loaded,
     /// A film has another picture.
@@ -196,6 +202,8 @@ pub struct Setup {
     /// Set if this is no page at all.
     pub worker: Option<worker::Origin>,
     pub files: Files,
+    /// What the user had done before the page was frozen.
+    pub kept: Option<String>,
 }
 
 /// Files that scripts made, with their type, by address. A page and its
@@ -412,6 +420,8 @@ pub(crate) struct World {
     /// The databases of its origin, once it has asked for them.
     tables: Option<Arc<crate::database::Origin>>,
     storage: storage::Shared,
+    /// What the user had done before the page was frozen.
+    thaw: Option<String>,
 }
 
 fn world(vm: &mut Vm) -> &mut World {
@@ -550,6 +560,7 @@ fn run(
         number: worker::next_id(),
         tables: None,
         storage: setup.storage,
+        thaw: setup.kept,
     };
     vm.hold(Value::Obj(dollar));
     let traits = w.page.traits();
@@ -1664,6 +1675,7 @@ fn input(vm: &mut Vm, i: Input) {
             world(vm).loader.settled = true;
             images_arrived(vm);
         }
+        Input::Freeze => freeze(vm),
         Input::Stored { key, old, new, url } => {
             if listens(vm, "storage") {
                 let text = |s: Option<String>| s.map_or(Value::Null, |s| text_value(&s));
@@ -1672,6 +1684,28 @@ fn input(vm: &mut Vm, i: Input) {
             }
         }
     }
+}
+
+/// Says how the page looks and what the user did to it.
+fn freeze(vm: &mut Vm) {
+    let moved = |s: &(f32, f32)| *s != (0.0, 0.0);
+    let boxes: Vec<NodeId> = world(vm).scrolls.iter().filter(|(_, s)| moved(s)).map(|(n, _)| *n).collect();
+    let said = vm.enter(|vm| {
+        vm.scoped(&[], |vm| {
+            let args: Vec<Value> = boxes.into_iter().map(|n| wrap(vm, n)).collect();
+            hook(vm, "freeze", &args)
+        })
+    });
+    let Ok(Value::Str(said)) = said else { return };
+    let said = said.to_text();
+    let Some((film, kept)) = said.split_once('\n') else { return };
+    let film = film.parse().unwrap_or(0.0);
+    let w = world(vm);
+    let v = w.view();
+    w.publish_canvases();
+    (w.sink)(Output::Frozen(Box::new(v), film, kept.into()));
+    (w.view, w.boxes, w.styles) = (None, None, None);
+    w.quiet = Some(Instant::now() + Duration::from_secs(1));
 }
 
 /// The element with the focus, or else the body.

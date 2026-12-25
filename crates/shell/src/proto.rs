@@ -137,10 +137,13 @@ pub struct Open {
     pub referrer: Option<Url>,
     pub history: usize,
     pub scripts: bool,
+    /// What the user had done before the page was frozen.
+    pub kept: Blob,
 }
 
 wire!(struct Open {
     tab, doc, url, posted, status, content_type, body, viewport, scale, visible, scroll, referrer, history, scripts,
+    kept,
 });
 
 #[derive(Clone, Debug)]
@@ -200,12 +203,15 @@ pub enum TabInput {
     Shown,
     /// The page has the whole screen now, or not.
     Fullscreen(bool),
+    /// Asks for `TabEvent::Frozen`.
+    Freeze,
 }
 
 wire!(enum TabInput {
     Viewport(v, s), Visible(v), Mouse { kind, x, y, button, modifiers }, Wheel { x, y, dy, modifiers }, ScrollBy(y),
     Key(k), KeyUp(k), Paste(s), Copy { cut }, SelectAll, Went { url, state, scroll }, HistoryLength(n),
     Stored { key, old, new, url }, Find(s), FindStep(s), FindEnd, Selected, Answer { id, value }, Shown, Fullscreen(on),
+    Freeze,
 });
 
 /// From the process of a site to the browser.
@@ -287,6 +293,20 @@ pub struct Look {
 }
 wire!(struct Look { title, link, cursor, scroll, height, found });
 
+/// What is left of a page that is frozen.
+#[derive(Debug)]
+pub struct Frozen {
+    pub width: u32,
+    pub height: u32,
+    /// `0xRRGGBB`, four bytes each.
+    pub pixels: Blob,
+    /// Where its film is, in seconds.
+    pub film: f32,
+    /// What the user did. Only the page itself can read it.
+    pub done: Blob,
+}
+wire!(struct Frozen { width, height, pixels, film, done });
+
 #[derive(Debug)]
 pub enum TabEvent {
     /// The document took the place of the one before.
@@ -333,12 +353,14 @@ pub enum TabEvent {
     Fullscreen(bool),
     /// A film is playing.
     Awake(bool),
+    Frozen(Frozen),
 }
 
 wire!(enum TabEvent {
     Opened { scripted }, Refresh(s, u), Navigate { url, post, replace, new_tab }, Reload,
     Entry { url, state, replace }, Go(n), Copy(s), Selected(s), Message(s), Dialog { id, kind, text, value },
     Log { level, text }, Stored { key, old, new }, Loaded, Fullscreen(on), Awake(on),
+    Frozen(f),
 });
 
 /// Something only the browser can do. `page` is checked: it has to belong to
@@ -530,6 +552,17 @@ mod tests {
                 tab: 1,
                 doc: 2,
                 event: TabEvent::Dialog { id: 1, kind: DialogKind::Prompt, text: "a".into(), value: String::new() },
+            },
+            ToBrowser::Event {
+                tab: 1,
+                doc: 2,
+                event: TabEvent::Frozen(Frozen {
+                    width: 1,
+                    height: 1,
+                    pixels: Blob(vec![1, 2, 3, 0]),
+                    film: 1.5,
+                    done: Blob(vec![1]),
+                }),
             },
             ToBrowser::Call { id: 9, call: Call::Cookies { page: u.clone() } },
             ToBrowser::Call {

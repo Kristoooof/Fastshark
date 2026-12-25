@@ -34,6 +34,10 @@ pub enum Hit {
     Cancel,
     /// Load the page again after it crashed.
     Again,
+    /// The arrow that brings a frozen page back.
+    Thaw,
+    /// The rest of a frozen page.
+    Frozen,
     /// The rest of the question; nothing below it can be used.
     Dialog,
     ScrollBar,
@@ -90,6 +94,10 @@ pub struct State<'a> {
     pub dialog: Option<Dialog<'a>>,
     /// Instead of the page: what went wrong with it.
     pub trouble: Option<Trouble<'a>>,
+    /// There is only a picture of the page.
+    pub frozen: bool,
+    /// Below a tab: its number, title and use of memory.
+    pub tip: Option<(usize, &'a str, &'a str)>,
 }
 
 #[derive(Clone, Copy)]
@@ -135,6 +143,8 @@ pub struct Overlays {
     pub dialog: Option<bool>,
     /// There is a message instead of the page.
     pub trouble: bool,
+    /// There is a picture instead of the page.
+    pub frozen: bool,
 }
 
 /// Geometry in device pixels.
@@ -238,6 +248,13 @@ impl Chrome {
         Rect::new(r.x0, r.y0 + self.px(116.0), self.px(120.0), self.px(34.0))
     }
 
+    /// The arrow in the middle of a frozen page.
+    fn thaw(&self) -> Rect {
+        let (x, y) = center(self.page_area());
+        let r = self.px(44.0);
+        Rect::new(x as i32 - r, y as i32 - r, 2 * r, 2 * r)
+    }
+
     /// Accept and cancel, from the right.
     fn dialog_button(&self, i: i32) -> Rect {
         let d = self.dialog();
@@ -293,6 +310,11 @@ impl Chrome {
         }
         if over.trouble && y >= self.page_area().y0 {
             return if self.again().contains(x, y) { Hit::Again } else { Hit::Nothing };
+        }
+        if over.frozen && y >= self.page_area().y0 {
+            let ((mx, my), r) = (center(self.thaw()), 44.0 * self.scale);
+            let inside = (x as f32 - mx).hypot(y as f32 - my) <= r;
+            return if inside { Hit::Thaw } else { Hit::Frozen };
         }
         if y >= self.page_area().y0 {
             let on_bar = x >= self.width - self.px(14.0) && self.thumb(scroll).is_some();
@@ -403,7 +425,7 @@ impl Chrome {
                     c.line((x - d, y - d), (x + d, y + d), 1.6 * k, color);
                     c.line((x - d, y + d), (x + d, y - d), 1.6 * k, color);
                 }
-                Hit::Reload => self.reload_icon(c, x, y, color),
+                Hit::Reload => self.reload_icon(c, x, y, 1.0, color),
                 _ => {
                     let d = if hit == Hit::Back { -1.0 } else { 1.0 } * k;
                     c.line((x - 6.0 * d, y), (x + 6.0 * d, y), 1.6 * k, color);
@@ -426,6 +448,9 @@ impl Chrome {
             let o = if s.hover == Hit::ScrollBar { 0.75 } else { 0.45 };
             c.fill_round(r, 4.0 * k, Color(0xFF70_7F87).with_opacity(o));
         }
+        if s.frozen {
+            self.paint_thaw(c, s.hover == Hit::Thaw, s.loading);
+        }
         if let Some(f) = &s.find {
             self.paint_find(c, fonts, t, s.hover, f);
         }
@@ -444,6 +469,36 @@ impl Chrome {
             c.fill(Rect { y0: r.y0 + 1, x1: r.x1 - 1, ..r }, t.bar);
             self.label(c, fonts, &short, Rect { x0: r.x0 + self.px(8.0), x1: r.x1 - self.px(4.0), ..r }, t.text, false);
         }
+        if let Some((tab, title, text)) = s.tip.filter(|_| !self.full) {
+            self.paint_tip(c, fonts, t, self.tab(tab, s.tabs.len()), title, text);
+        }
+    }
+
+    fn paint_tip(&self, c: &mut Canvas, fonts: &FontContext, t: &Theme, tab: Rect, title: &str, text: &str) {
+        let wide = |s: &str, bold| (fonts.shape(s, &self.font(bold)).width * self.scale) as i32;
+        let title: String = title.chars().take(100).collect();
+        let w = (wide(&title, true).max(wide(text, false)) + self.px(26.0)).min(self.px(320.0)).min(self.width);
+        let r = Rect::new(tab.x0.min(self.width - w).max(0), tab.y1 + self.px(4.0), w, self.px(54.0));
+        self.panel(c, t, r);
+        let line = |y: f32| {
+            let y0 = r.y0 + self.px(y);
+            Rect { x0: r.x0 + self.px(12.0), x1: r.x1 - self.px(12.0), y0, y1: y0 + self.px(22.0) }
+        };
+        self.label(c, fonts, &title, line(5.0), t.text, true);
+        self.label(c, fonts, text, line(27.0), t.faint, false);
+    }
+
+    /// A green disc with an arrow that goes round.
+    fn paint_thaw(&self, c: &mut Canvas, hovered: bool, loading: bool) {
+        let r = self.thaw();
+        let o = if loading { 0.45 } else { 1.0 };
+        let edge = |n: i32| Rect { x0: r.x0 - n, y0: r.y0 - n, x1: r.x1 + n, y1: r.y1 + n };
+        let around = edge(self.px(4.0));
+        c.fill_round(around, (around.x1 - around.x0) as f32 / 2.0, Color::WHITE.with_opacity(0.85 * o));
+        let green = if hovered { Color(0xFF17_8A45) } else { Color(0xFF1F_A855) };
+        c.fill_round(r, (r.x1 - r.x0) as f32 / 2.0, green.with_opacity(o));
+        let (x, y) = center(r);
+        self.reload_icon(c, x, y, 3.4, Color::WHITE);
     }
 
     fn cross(&self, c: &mut Canvas, r: Rect, d: f32, color: Color) {
@@ -619,15 +674,15 @@ impl Chrome {
         }
     }
 
-    fn reload_icon(&self, c: &mut Canvas, x: f32, y: f32, color: Color) {
-        let k = self.scale;
+    fn reload_icon(&self, c: &mut Canvas, x: f32, y: f32, size: f32, color: Color) {
+        let k = self.scale * size;
         let at = |deg: f32| {
             let a = deg.to_radians();
             (x + 5.5 * k * a.cos(), y + 5.5 * k * a.sin())
         };
         // Three quarters of a circle, opaque so that joints do not show.
-        for i in 0..14 {
-            c.line(at(-20.0 + 21.0 * i as f32), at(1.0 + 21.0 * i as f32), 1.6 * k, color);
+        for i in 0..42 {
+            c.line(at(-20.0 + 7.0 * i as f32), at(-13.0 + 7.0 * i as f32), 1.6 * k, color);
         }
         let (ex, ey) = at(-20.0);
         c.line((ex, ey), (ex, ey - 4.5 * k), 1.6 * k, color);

@@ -1,6 +1,7 @@
 //! One browser tab: its history, and which process shows the page.
 
-use crate::proto::{Look, TabInput};
+use crate::freeze::{self, Kept};
+use crate::proto::{Look, TabInput, ToSite};
 use crate::sites::Site;
 use crate::wire::Blob;
 use fastshark_engine::script::DialogKind;
@@ -73,6 +74,10 @@ pub struct Tab {
     pub loading: Option<u64>,
     /// The page asked to go somewhere by itself.
     pub refresh: Option<(Instant, Url)>,
+    /// What is left of the page while the tab is frozen.
+    pub frozen: Option<Kept>,
+    /// When the tab may be frozen; the one that is shown never is.
+    pub rest_at: Option<Instant>,
     /// How often it went somewhere by itself, and since when.
     wandered: (Instant, u32),
 }
@@ -95,8 +100,32 @@ impl Tab {
             touched: None,
             loading: None,
             refresh: None,
+            frozen: None,
+            rest_at: None,
             wandered: (Instant::now(), 0),
         }
+    }
+
+    /// Whether nothing stands in the way of freezing it.
+    pub fn may_rest(&self) -> bool {
+        let busy = self.crashed || self.loading.is_some() || self.dialog.is_some() || self.document == 0;
+        self.rest_at.is_some() && self.site.is_some() && !busy
+    }
+
+    /// Gives the page up. `film`: where its film is, in seconds.
+    pub fn freeze(&mut self, kept: Kept, film: f32) {
+        let e = &mut self.history[self.position];
+        e.scroll = self.look.scroll;
+        if e.answer.is_none()
+            && let Some(url) = freeze::address(&e.to.url, film)
+        {
+            e.to.url = url;
+        }
+        if let Some(s) = self.site.take() {
+            s.send(ToSite::Close { tab: self.id });
+        }
+        (self.look.height, self.look.link, self.document) = (0.0, None, 0);
+        (self.frozen, self.awake, self.refresh) = (Some(kept), false, None);
     }
 
     /// Whether the page may go elsewhere without the user. Some never stop.

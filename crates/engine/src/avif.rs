@@ -26,15 +26,31 @@ pub fn pack(width: u32, height: u32, pixels: &[u32]) -> Option<Vec<u8>> {
     Some(encoder.encode_rgb(Img::new(&rgb, width as usize, height as usize)).ok()?.avif_file)
 }
 
+/// The only picture of a file by `pack`: what its `mdat` box holds.
+fn film(mut file: &[u8]) -> Option<&[u8]> {
+    loop {
+        let (size, rest) = file.split_first_chunk::<4>()?;
+        let size = u32::from_be_bytes(*size) as usize;
+        if rest.starts_with(b"mdat") {
+            return file.get(8..size).filter(|d| !d.is_empty());
+        }
+        file = file.get(size.max(8)..)?;
+    }
+}
+
 /// Width, height and `0xRRGGBB`.
 pub fn unpack(file: &[u8]) -> Option<(u32, u32, Vec<u32>)> {
-    let data = avif_parse::read_avif(&mut &file[..]).ok()?;
+    // The decoder gives up like this when a file is damaged.
+    std::panic::catch_unwind(|| decode(file)).ok().flatten()
+}
+
+fn decode(file: &[u8]) -> Option<(u32, u32, Vec<u32>)> {
     let mut settings = Settings::new();
     settings.set_n_threads(1);
     settings.set_frame_size_limit(MAX * MAX / 4);
     let mut d = Decoder::with_settings(&settings).ok()?;
     // It says so if it wants to be asked for the picture first.
-    let _ = d.send_data(data.primary_item.to_vec().into(), None, None, None);
+    let _ = d.send_data(film(file)?.into(), None, None, None);
     let p = d.get_picture().ok()?;
     if p.bit_depth() != 8 || p.pixel_layout() != PixelLayout::I444 {
         return None;

@@ -33,6 +33,9 @@ pub struct State {
     pub drawings: HashMap<NodeId, Drawing>,
 }
 
+/// Attributes that change when the user fills in a form.
+const EDITS: [&str; 4] = ["value", "checked", "selected", "open"];
+
 impl State {
     pub fn is_default(&self) -> bool {
         self.hover.is_none() && self.focus.is_none() && self.attrs.is_empty() && self.drawings.is_empty()
@@ -78,6 +81,30 @@ impl State {
 
     pub fn set(&mut self, id: NodeId, name: &'static str, value: Option<String>) {
         self.attrs.insert((id, name), value);
+    }
+
+    /// What the user changed in forms: node, tag, attribute and value. Secrets
+    /// are left out.
+    pub fn edits(&self, doc: &Document) -> Vec<(u32, String, String, Option<String>)> {
+        let is_secret = |n: NodeId| {
+            let has = |a, w: &str| doc.attr(n, a).is_some_and(|v| v.to_ascii_lowercase().contains(w));
+            has("type", "password") || has("autocomplete", "password") || has("autocomplete", "cc-")
+        };
+        let kept = self.attrs.iter().filter(|((n, a), _)| EDITS.contains(a) && !is_secret(*n));
+        kept.filter_map(|((n, a), v)| Some((n.0, doc.tag(*n)?.into(), (*a).into(), v.clone()))).collect()
+    }
+
+    /// Does the same to a document that is like the one before.
+    pub fn redo(&mut self, doc: &Document, edits: Vec<(u32, String, String, Option<String>)>) {
+        for (n, tag, name, value) in edits {
+            let node = NodeId(n);
+            if (n as usize) < doc.len()
+                && doc.tag(node) == Some(&tag)
+                && let Some(name) = EDITS.iter().find(|e| **e == name)
+            {
+                self.set(node, name, value);
+            }
+        }
     }
 
     /// Current text of a field.

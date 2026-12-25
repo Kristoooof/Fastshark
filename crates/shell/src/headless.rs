@@ -88,6 +88,7 @@ impl Browser {
             referrer: None,
             history: 1,
             scripts: !o.no_scripts,
+            kept: Default::default(),
         };
         self.sites.open(&site, open);
         let mut tab = Tab { id, site, look: Look::default() };

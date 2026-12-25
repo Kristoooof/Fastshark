@@ -2,11 +2,11 @@
 
 Kis memóriaigényű böngésző saját, Rustban írt motorral. Nem Chromium-, WebKit- vagy Gecko-alapú.
 
-**Állapot: a 7. lépés vége.** Modern CSS-t, webbetűket, SVG-t és képeket jelenít meg, és **saját motorral futtat
+**Állapot: a 8. lépés vége.** Modern CSS-t, webbetűket, SVG-t és képeket jelenít meg, és **saját motorral futtat
 JavaScriptet** (nincs benne V8, SpiderMonkey vagy QuickJS). Be lehet vele jelentkezni, letölteni, könyvjelzőt menteni, az
 oldalon keresni és szöveget másolni. Nagy webalkalmazások is futnak benne: a **YouTube kezdőlapja betöltődik és
 kereshető**. Videót és hangot is lejátszik (H.264, VP9, AAC, Opus). Minden webhely külön, korlátozott jogú folyamatban fut: ha az egyik
-összeomlik, a többi megy tovább. A teljes út: [docs/TERV.md](docs/TERV.md).
+összeomlik, a többi megy tovább. A 10 perce nem nézett lapok lefagynak: néhány KB marad belőlük, és kattintásra visszatérnek. A teljes út: [docs/TERV.md](docs/TERV.md).
 
 ## Letöltés
 
@@ -47,6 +47,8 @@ fastshark --screenshot oldal.png --width 1280 --height 800 https://example.com
 fastshark --bench-tabs 20 https://example.com
 ```
 
+A `--freeze-after 60` ennyi másodperc után fagyasztja le a háttérben lévő lapokat (alapból 600).
+
 A `--console` kiírja, amit az oldal szkriptjei üzennek, a `--no-js` szkriptek nélkül nyitja meg az oldalt.
 
 A `--bench-tabs` a memóriát méri, minden folyamattal együtt; az `--isolate` kapcsolóval minden lap külön folyamat, és nem
@@ -73,6 +75,7 @@ Ez a webhelyek közti falakat próbálja: összeomlaszt egy webhelyet, és megpr
 | `crates/engine/src/script` | a szkriptek és az oldal kapcsolata: DOM, események, időzítők, `fetch`, tárolók |
 | `crates/js` | **JavaScript-motor**: elemző, bájtkód-fordító, értelmező, szemétgyűjtő, beépített objektumok, reguláris kifejezések |
 | `crates/shell/src/app.rs`, `chrome.rs`, `tab.rs` | ablak, lapok, címsor |
+| `crates/shell/src/freeze.rs` | a régóta nem nézett lapok lefagyasztása |
 | `crates/shell/src/sites.rs` | a webhelyek folyamatainak indítása, felügyelete és **kéréseik ellenőrzése** |
 | `crates/shell/src/site.rs` | egy webhely folyamata: oldalak, szkriptek, rajzolás |
 | `crates/shell/src/proto.rs`, `wire.rs`, `shared.rs` | a kettő közti üzenetek és a közös kép |

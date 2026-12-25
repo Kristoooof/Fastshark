@@ -31,6 +31,7 @@ fn console(html: &str) -> Vec<String> {
         verify: true,
         worker: None,
         files: Default::default(),
+        kept: None,
     };
     let sink = move |o| drop(tx.lock().expect("sink").send(o));
     let script = script::start(engine, page, setup, Arc::new(sink)).expect("thread");
@@ -188,6 +189,7 @@ fn partial_painting() {
         verify: false,
         worker: None,
         files: Default::default(),
+        kept: None,
     };
     let page = page::from_html(&engine, &url, &html);
     let sink = move |o| drop(tx.lock().expect("sink").send(o));
@@ -401,4 +403,76 @@ fn painting_at_once() {
             assert_eq!(bad.map(|i| (i % w, i / w)), None, "{name} {clip:?}");
         }
     }
+}
+
+/// A page that starts again gets back what the user had done.
+#[test]
+fn freezing() {
+    let page = |more: &str| {
+        format!(
+            "<!doctype html><body style=height:5000px><input id=a><input name=p type=password><input type=checkbox>\
+             <select><option>1<option>2<option selected>3</select><div><textarea>x</textarea></div><p contenteditable></p>\
+             <section style='height:50px;overflow:auto'><div style=height:900px></div></section><script>{more}</script>"
+        )
+    };
+    let run = |html: &str, kept: Option<String>, freeze: bool| {
+        let engine = Engine::new(1 << 20).shared();
+        let url = Url::parse("https://pelda.hu/").expect("url");
+        let (tx, rx) = channel();
+        let tx = Mutex::new(tx);
+        let setup = Setup {
+            viewport: Viewport { width: 800.0, height: 600.0 },
+            scale: 1.0,
+            visible: true,
+            url: url.clone(),
+            referrer: None,
+            history: 1,
+            storage: Default::default(),
+            verify: false,
+            worker: None,
+            files: Default::default(),
+            kept,
+        };
+        let page = page::from_html(&engine, &url, html);
+        let sink = move |o| drop(tx.lock().expect("sink").send(o));
+        let script = script::start(engine, page, setup, Arc::new(sink)).expect("thread");
+        script.send(Input::Settled);
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Output::Log { text, .. }) if text == "ready" && freeze => {
+                    script.send(Input::Visible(false));
+                    script.send(Input::Freeze);
+                }
+                Ok(Output::Log { text, .. }) if text != "ready" => return Some(text),
+                Ok(Output::Frozen(view, film, kept)) => {
+                    assert!(view.layout.height >= 5000.0 && film == 0.0);
+                    return Some(kept);
+                }
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+    };
+    let change = "const q = s => document.querySelector(s); q('#a').value = 'név'; q('[name=p]').value = 'titok';
+        q('[type=checkbox]').checked = true; q('select').selectedIndex = 0; q('textarea').value = 'több\\nsor';
+        q('p').innerHTML = '<b>vastag</b>'; q('section').scrollTop = 200; scrollTo(0, 1234);";
+    let kept = run(&page(&format!("{change} onload = () => setTimeout(() => console.log('ready'), 50)")), None, true);
+    let kept = kept.expect("frozen");
+    assert!(!kept.contains("titok"), "{kept}");
+    let tell = "const q = s => document.querySelector(s); let told = 0; oninput = () => told++;
+        setTimeout(() => console.log([q('#a').value, q('[name=p]').value, q('[type=checkbox]').checked, q('select').value,
+            q('textarea').value, q('p').innerHTML, q('section').scrollTop, scrollY, told].join('|')), 700)";
+    let got = run(&page(tell), Some(kept.clone()), false);
+    assert_eq!(got.as_deref(), Some("név||true|1|több\nsor|<b>vastag</b>|200|1234|5"));
+    // Damaged, or from another page.
+    for bad in ["", "{", "null", "{\"fields\":[[[\"\",9],\"a\",\"v\",1]]}", &kept[..kept.len() / 2]] {
+        let got =
+            run("<p id=a>x</p><script>setTimeout(() => console.log('alive'), 100)</script>", Some(bad.into()), false);
+        assert_eq!(got.as_deref(), Some("alive"), "{bad}");
+    }
+    let other = run("<p id=a>x</p><script>setTimeout(() => console.log('alive'), 600)</script>", Some(kept), false);
+    assert_eq!(other.as_deref(), Some("alive"));
+    // The page has something to lose.
+    let no = "onbeforeunload = e => e.preventDefault(); onload = () => setTimeout(() => console.log('ready'), 50)";
+    assert_eq!(run(&page(no), None, true), None);
 }

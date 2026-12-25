@@ -467,7 +467,7 @@ fn size_of_event(e: &SocketEvent) -> usize {
 }
 
 /// As the engine names it for `localStorage`. Every local file is its own.
-fn origin(url: &Url) -> String {
+pub fn origin(url: &Url) -> String {
     match url.scheme() {
         "http" | "https" => url.origin().ascii_serialization(),
         _ => url.as_str().split(['#', '?']).next().unwrap_or_default().to_string(),

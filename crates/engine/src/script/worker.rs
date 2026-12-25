@@ -165,6 +165,7 @@ fn worker(vm: &mut Vm, c: Call) -> Res {
         verify: false,
         worker: Some(Origin { url, name, module, id, parent: w.inbox.clone(), file }),
         files: w.files.clone(),
+        kept: None,
     };
     let sink = w.sink.clone();
     let quiet = move |o: Output| {

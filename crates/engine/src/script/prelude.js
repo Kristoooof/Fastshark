@@ -2413,6 +2413,80 @@ $.afterLayout = () => {
   for (const o of [...intersecting]) { IntersectionObserver.check(o); $.jobs(); }
   return frames.size > 0;
 };
+
+// ---- Tabs that are frozen ----
+
+const { stringify: toText, parse: fromText } = JSON;
+// The way to an element: an id that only it has, then the numbers of children.
+const wayTo = e => {
+  const way = [], root = doc.documentElement;
+  for (let n = e; n !== root; n = n.parentElement) {
+    if (n.id && doc.getElementById(n.id) === n) { way.push(n.id); return way.reverse(); }
+    if (!n.parentElement) return null;
+    way.push(Array.prototype.indexOf.call(n.parentElement.children, n));
+  }
+  way.push('');
+  return way.reverse();
+};
+const atWay = (way, name) => {
+  let n = way[0] === '' ? doc.documentElement : doc.getElementById(way[0]);
+  for (let i = 1; n && i < way.length; i++) n = n.children[way[i]];
+  return n && nameOf(n) === name ? n : null;
+};
+const nameOf = e => e.localName + ':' + (e.getAttribute('type') || '') + ':' + (e.getAttribute('name') || '');
+const isSecret = e => /^(password|file|hidden|submit|button|image|reset)$/.test(e.type) || /^(cc-|one-time|.*password)/i.test(e.getAttribute('autocomplete') || '');
+const flags = e => Array.prototype.map.call(e.options, o => o.selected ? 1 : 0).join('');
+// What the user changed: null while something is heard, or if the page objects.
+// First comes where the film is, for the address.
+$.freeze = (...boxes) => {
+  for (const p of PLAYING) { const m = p[M]; if (!m.paused && !m.muted && m.volume > 0) return null; }
+  const leave = trust(new BeforeUnloadEvent('beforeunload', { cancelable: true }));
+  if (!dispatch(window, leave)) return null;
+  const all = q => Array.prototype.slice.call(doc.querySelectorAll(q), 0, 5000);
+  const found = (e, ...more) => { const way = wayTo(e); return way ? [[way, nameOf(e), ...more]] : []; };
+  const fields = all('input,textarea,select,[contenteditable]').flatMap(e => {
+    const tag = e.localName;
+    if (tag === 'select') { const now = flags(e); return e.options.length < 2000 && now !== Array.prototype.map.call(e.options, o => o.defaultSelected ? 1 : 0).join('') ? found(e, 's', now) : []; }
+    if (tag === 'input' && /^(checkbox|radio)$/.test(e.type)) return e.checked !== e.defaultChecked ? found(e, 'c', e.checked) : [];
+    if (tag === 'input' || tag === 'textarea') return !isSecret(e) && e.value !== e.defaultValue && e.value.length < 2e5 ? found(e, 'v', e.value) : [];
+    return e.isContentEditable && e.textContent.trim() && e.innerHTML.length < 2e5 ? found(e, 'h', e.innerHTML) : [];
+  });
+  const films = all('video,audio').filter(e => e[M] && e.currentTime > 0 && !e.ended);
+  const main = films.filter(e => e.localName === 'video' && !e.loop).sort((a, b) => b.duration - a.duration)[0];
+  return (main ? main.currentTime : 0) + '\n' + toText({
+    y: window.scrollY, fields,
+    boxes: boxes.flatMap(e => found(e, e.scrollLeft, e.scrollTop)),
+    films: films.filter(e => /^(https?|file):/.test(e.currentSrc)).flatMap(e => found(e, e.currentSrc, e.currentTime)),
+  });
+};
+const fill = ([way, name, kind, value]) => {
+  const e = atWay(way, name);
+  if (!e) return false;
+  if (kind === 's') { if (flags(e) === value) return true; if (e.options.length !== value.length) return false; Array.prototype.forEach.call(e.options, (o, i) => $.setFlag(o, 'selected', value[i] === '1')); $.setValue(e, null); }
+  else if (kind === 'c') { if (e.checked === value) return true; e.checked = value; }
+  else if (kind === 'v') { if (isSecret(e) || e.value === value) return true; $.setValue(e, value); }
+  else { if (e.innerHTML === value) return true; e.innerHTML = value; }
+  changed(e, true);
+  return true;
+};
+// Puts it back. Pages may make their content later, so this goes on for a
+// while, until the user does something.
+$.thaw = text => {
+  let s, turns = 0, over = false;
+  try { s = fromText(text); } catch { return; }
+  const signs = ['wheel', 'mousedown', 'keydown'], stop = () => { over = true; for (const t of signs) window.removeEventListener(t, stop, true); };
+  for (const t of signs) window.addEventListener(t, stop, true);
+  const step = () => {
+    if (over) return;
+    s.fields = s.fields.filter(f => !fill(f));
+    s.films = s.films.filter(([way, name, src, time]) => { const e = atWay(way, name); if (!e || e.currentSrc !== src) return true; e.currentTime = time; return false; });
+    s.boxes = s.boxes.filter(([way, name, x, y]) => { const e = atWay(way, name); if (!e) return true; $.scrollTo(e, x, y); return Math.abs(e.scrollTop - y) > 1; });
+    if (Math.abs(window.scrollY - s.y) > 1) scrollTo(0, s.y);
+    if (++turns < 40 && (s.fields.length || s.films.length || s.boxes.length || Math.abs(window.scrollY - s.y) > 1)) setTimeout(step, 250); else stop();
+  };
+  step();
+};
+
 $.watchesLayout = () => intersecting.size > 0 || resizing.size > 0;
 $.resized = () => {
   dispatch(window, trust(new UIEvent('resize')), true);
