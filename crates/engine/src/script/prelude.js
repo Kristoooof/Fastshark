@@ -3811,9 +3811,17 @@ $.fullscreen = on => {
   const a = FULL.asked; FULL.asked = null;
   if (on) { if (a && a[0].isConnected) { cover(a[0]); a[1](); } else if (!FULL.e) $.goFull(false); return; }
   if (a) a[2]('Fullscreen request denied');
-  if (FULL.e) { const gone = !FULL.e.isConnected; cover(null); if (gone) $.goFull(false); }
+  if (FULL.e) { const e = FULL.e, gone = !e.isConnected; cover(null); if (gone) $.goFull(false); $.frameScreen(e, false); }
   for (const ok of FULL.leaving.splice(0)) ok();
 };
+
+// The page in a frame wants the whole screen, and gets it with the element of the frame.
+$.frameWants = (e, on) => {
+  if (!on) { if (FULL.e === e) $.goFull(false); return; }
+  if (FULL.asked) FULL.asked[2]('Fullscreen request denied');
+  FULL.asked = [e, () => $.frameScreen(e, true), () => $.frameScreen(e, false)]; $.goFull(true);
+};
+$.frameFull = (on, e) => { if (on && e) cover(e); else if (FULL.e === e) cover(null); };
 
 // ---- Films and music ----
 

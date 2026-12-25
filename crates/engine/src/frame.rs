@@ -19,8 +19,9 @@ pub enum Shown {
     #[default]
     Nothing,
     Local(Arc<Shot>),
-    /// Another process draws it; only its place stays free.
-    Remote(u64),
+    /// Another process draws it; only its place stays free. The page there may
+    /// let what is below shine through.
+    Remote(u64, bool),
 }
 
 /// The place of a frame. The layout and the page inside both have it.

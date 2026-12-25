@@ -5,6 +5,7 @@
 //! process says about itself: which site it is for was decided when it was
 //! started, and every request is held against that.
 
+use crate::frames::Arrival;
 use crate::os;
 use crate::proto::{
     Answer, Call, FileJob, Hello, Kind, Open, Report, SocketAction, SocketEvent, TabInput, ToBrowser, ToSite,
@@ -75,6 +76,8 @@ pub enum What {
     Message(Box<ToBrowser>, Ticket),
     /// The process has ended. Nobody asked it to.
     Gone,
+    /// The page for a frame is here.
+    Framed(Box<Arrival>),
 }
 
 /// Something that a process did.
@@ -90,6 +93,8 @@ pub struct Site {
     pub id: u64,
     /// Scheme and domain it was started for.
     pub key: String,
+    /// It has the pages that others show in frames.
+    guest: Option<Guest>,
     out: Sender<ToSite>,
     child: Mutex<os::Child>,
     gone: AtomicBool,
@@ -161,6 +166,32 @@ impl Site {
     }
 }
 
+/// Pages in frames get their own process, and their own storage: it must not
+/// tell who somebody is to all pages that have a frame of the same site.
+#[derive(Clone, Debug)]
+pub struct Guest {
+    /// The site of the tab.
+    pub of: String,
+    /// The page counts as from nowhere, so it has no storage at all.
+    pub alone: bool,
+}
+
+impl Site {
+    /// Whose cookies and files a page gets.
+    fn partition(&self, page: &Url) -> String {
+        self.guest.as_ref().map_or_else(|| cookies::partition(page), |g| g.of.clone())
+    }
+
+    /// Under which name an origin keeps something.
+    fn place(&self, origin: &str) -> String {
+        self.guest.as_ref().map_or_else(|| origin.to_string(), |g| format!("{origin}^{}", g.of))
+    }
+
+    fn is_alone(&self) -> bool {
+        self.guest.as_ref().is_some_and(|g| g.alone)
+    }
+}
+
 type Sessions = Arc<Mutex<HashMap<u64, Arc<Storage>>>>;
 
 pub struct Settings {
@@ -177,7 +208,7 @@ pub struct Sites {
     /// `sessionStorage` of the tabs.
     sessions: Sessions,
     next: AtomicU64,
-    sink: Sink,
+    pub sink: Sink,
 }
 
 /// Which process a page belongs into. The pages of the browser itself share
@@ -197,7 +228,16 @@ impl Sites {
 
     /// The process for a page, started if needed.
     pub fn get(&self, url: &Url, tab: u64) -> Result<Arc<Site>, String> {
-        let key = key(url);
+        self.get_for(url, tab, None)
+    }
+
+    /// The same for a page in a frame.
+    pub fn get_for(&self, url: &Url, tab: u64, guest: Option<Guest>) -> Result<Arc<Site>, String> {
+        let mut key = key(url);
+        if let Some(g) = &guest {
+            let how = if g.alone { "elzárva " } else { "" };
+            key = format!("{key} ({how}itt: {})", g.of);
+        }
         let name = if self.settings.isolate { format!("{key}#{tab}") } else { key.clone() };
         // Held while starting, so that two tabs cannot start two of them.
         let mut running = lock(&self.running);
@@ -205,7 +245,7 @@ impl Sites {
             return Ok(s);
         }
         running.retain(|_, s| s.strong_count() > 0);
-        let site = self.start(key).map_err(|e| format!("Az oldal folyamata nem indítható el: {e}"))?;
+        let site = self.start(key, guest).map_err(|e| format!("Az oldal folyamata nem indítható el: {e}"))?;
         running.insert(name, Arc::downgrade(&site));
         Ok(site)
     }
@@ -217,7 +257,7 @@ impl Sites {
         all
     }
 
-    fn start(&self, key: String) -> std::io::Result<Arc<Site>> {
+    fn start(&self, key: String, guest: Option<Guest>) -> std::io::Result<Arc<Site>> {
         let program = program()?;
         let (child, from, mut to) = os::spawn(&program)?;
         let (out, messages) = channel::<ToSite>();
@@ -244,6 +284,7 @@ impl Sites {
         let site = Arc::new(Site {
             id: self.next.fetch_add(1, Ordering::Relaxed),
             key,
+            guest,
             out,
             child: Mutex::new(child),
             gone: AtomicBool::new(false),
@@ -416,15 +457,21 @@ impl Ear {
     fn call(&self, site: &Arc<Site>, id: u64, call: Call) {
         // Nobody may speak for a page that was never opened there.
         let own = |origin: &str| lock(&site.origins).contains(origin);
+        let alone = site.is_alone();
+        let call = if alone { without_origin(call, own) } else { Some(call) };
+        let Some(call) = call else { return site.send(ToSite::Reply { id, answer: Answer::Refused }) };
+        let own = |origin: &str| alone || own(origin);
         let quick = match call {
             Call::Cookies { page } if own(&origin(&page)) => {
-                Answer::Text(self.engine.net.cookies.for_scripts(&page, &cookies::partition(&page)))
+                Answer::Text(self.engine.net.cookies.for_scripts(&page, &site.partition(&page)))
             }
             Call::SetCookie { page, text } if own(&origin(&page)) => {
-                self.engine.net.cookies.set_by_script(&text, &page, &cookies::partition(&page));
+                self.engine.net.cookies.set_by_script(&text, &page, &site.partition(&page));
                 Answer::Text(String::new())
             }
-            Call::Store { tab, call } if own(origin_of(&call)) => Answer::Stored(self.store(tab, call)),
+            Call::Store { tab, call } if own(origin_of(&call)) => {
+                Answer::Stored(self.store(tab, placed(call, site)))
+            }
             Call::File { origin: ref asked, .. } if !own(asked) => Answer::Refused,
             Call::Get { ref page, .. } | Call::Fetch { ref page, .. } | Call::Part { ref page, .. }
                 if !own(&origin(page)) =>
@@ -438,10 +485,15 @@ impl Ear {
             Call::Get { .. } | Call::File { .. } | Call::Part { .. } => {
                 let ticket = self.calls.enter(MAX_CALLS);
                 // A closed page must not live on until some server answers.
-                let (engine, site) = (self.engine.clone(), Arc::downgrade(site));
+                let (engine, partition) = (self.engine.clone(), page_of(&call).map(|p| site.partition(p)));
+                let call = match call {
+                    Call::File { origin, job } => Call::File { origin: site.place(&origin), job },
+                    call => call,
+                };
+                let site = Arc::downgrade(site);
                 let work = move || {
                     let _ticket = ticket;
-                    let answer = ask_network(&engine, call);
+                    let answer = ask_network(&engine, call, &partition.unwrap_or_default());
                     if let Some(site) = site.upgrade() {
                         site.send(ToSite::Reply { id, answer });
                     }
@@ -471,13 +523,13 @@ impl Ear {
         }
         // A server that takes its time must not keep others waiting for long.
         let mut ticket = Some(self.calls.enter(MAX_CALLS));
+        let partition = site.partition(&page);
         let (engine, site, currents) = (self.engine.clone(), Arc::downgrade(site), self.currents.clone());
         let work = move || {
             let tell = |answer: Answer| match site.upgrade() {
                 Some(s) => s.send(ToSite::Reply { id, answer }),
                 None => current.stop(),
             };
-            let partition = cookies::partition(&page);
             let (body, brake) = (body.map(|b| b.0), current.brake.clone());
             let page = &page;
             let f = Fetch { url, method, headers, body, credentials, cors, page, partition: &partition, manner, brake };
@@ -540,7 +592,8 @@ impl Ear {
                 };
                 let waiting = move || queued.load(Ordering::Relaxed);
                 let on = Listener { tell: Box::new(tell), waiting: Box::new(waiting) };
-                let partition = cookies::partition(&page);
+                let partition = site.partition(&page);
+                let page = if site.is_alone() { nowhere() } else { page };
                 all.insert(id, self.engine.net.connect(Connect { url, page, protocols }, &partition, on));
                 return;
             }
@@ -594,7 +647,49 @@ fn origin_of(c: &StoreCall) -> &str {
     }
 }
 
-fn ask_network(engine: &Engine, call: Call) -> Answer {
+/// The address of a page that counts as from nowhere.
+fn nowhere() -> Url {
+    Url::parse("about:blank").expect("constant address")
+}
+
+/// What is left of a request of a page that counts as from nowhere.
+fn without_origin(call: Call, own: impl Fn(&str) -> bool) -> Option<Call> {
+    let page = page_of(&call)?;
+    if !own(&origin(page)) {
+        return None;
+    }
+    match call {
+        Call::Get { url, kind, reload, .. } => Some(Call::Get { url, kind, page: nowhere(), reload }),
+        Call::Fetch { url, method, headers, body, credentials, manner, .. } => {
+            let page = nowhere();
+            Some(Call::Fetch { url, method, headers, body, credentials, cors: true, page, manner })
+        }
+        Call::Part { url, from, length, .. } => Some(Call::Part { url, page: nowhere(), from, length }),
+        _ => None,
+    }
+}
+
+fn page_of(call: &Call) -> Option<&Url> {
+    match call {
+        Call::Get { page, .. } | Call::Fetch { page, .. } | Call::Part { page, .. } => Some(page),
+        Call::Cookies { page } | Call::SetCookie { page, .. } => Some(page),
+        Call::File { .. } | Call::Store { .. } => None,
+    }
+}
+
+/// The same under the name that this process may use.
+fn placed(mut call: StoreCall, site: &Site) -> StoreCall {
+    match &mut call {
+        StoreCall::Get { origin, .. }
+        | StoreCall::Set { origin, .. }
+        | StoreCall::Remove { origin, .. }
+        | StoreCall::Clear { origin }
+        | StoreCall::Keys { origin } => *origin = site.place(origin),
+    }
+    call
+}
+
+fn ask_network(engine: &Engine, call: Call, partition: &str) -> Answer {
     match call {
         Call::Get { url, kind, page, reload } => {
             let kind = match kind {
@@ -603,8 +698,7 @@ fn ask_network(engine: &Engine, call: Call) -> Answer {
                 Kind::Font => net::Kind::Font,
                 Kind::Script => net::Kind::Script,
             };
-            let partition = cookies::partition(&page);
-            let r = Request { url: &url, kind, referrer: Some(&page), partition: Some(&partition), post: None, reload };
+            let r = Request { url: &url, kind, referrer: Some(&page), partition: Some(partition), post: None, reload };
             match engine.net.get(&r) {
                 Ok(r) => Answer::Got {
                     url: r.url,
@@ -617,7 +711,7 @@ fn ask_network(engine: &Engine, call: Call) -> Answer {
             }
         }
         Call::Part { url, page, from, length } => {
-            match engine.net.part(&url, &page, &cookies::partition(&page), from, length) {
+            match engine.net.part(&url, &page, partition, from, length) {
                 Ok(p) => Answer::Part { bytes: Blob(p.bytes.into()), whole: p.whole, total: p.total },
                 Err(e) => Answer::Failed(e),
             }
@@ -645,6 +739,8 @@ fn ask_network(engine: &Engine, call: Call) -> Answer {
 /// The picture of the page on the screen. Only one process draws at a time.
 #[derive(Default)]
 pub struct Screen {
+    /// Whose picture it is.
+    tab: u64,
     site: Option<Arc<Site>>,
     picture: Option<Picture>,
     /// Tab, document and half of what was drawn last.
@@ -656,9 +752,9 @@ pub struct Screen {
 
 impl Screen {
     /// Lets this process draw in this size, and no other.
-    pub fn give_to(&mut self, site: Option<&Arc<Site>>, width: u32, height: u32) {
+    pub fn give_to(&mut self, tab: u64, site: Option<&Arc<Site>>, width: u32, height: u32) {
         let same = match (&self.site, site) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) && self.tab == tab,
             (None, None) => true,
             _ => false,
         };
@@ -668,7 +764,7 @@ impl Screen {
         }
         if !same {
             if let Some(s) = &self.site {
-                s.send(ToSite::NoBuffer);
+                s.send(ToSite::NoBuffer { tab: self.tab });
             }
             (self.picture, self.old) = (None, None);
         }
@@ -676,11 +772,11 @@ impl Screen {
             self.old = Some((p, f));
         }
         self.front = None;
-        self.site = site.cloned();
+        (self.tab, self.site) = (tab, site.cloned());
         let Some(site) = site else { return };
         self.next += 1;
         let Some(p) = Picture::new(self.next, width, height) else { return };
-        if site.hand_over(p.memory(), |handle| ToSite::Buffer { id: p.id, width, height, handle }) {
+        if site.hand_over(p.memory(), |handle| ToSite::Buffer { tab, id: p.id, width, height, handle }) {
             self.picture = Some(p);
         }
     }

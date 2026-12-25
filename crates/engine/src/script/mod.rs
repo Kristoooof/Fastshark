@@ -84,6 +84,10 @@ pub enum Input {
     Posted(u64, frames::Address, String, worker::Parcel),
     /// The user went into the frame with this number.
     IntoFrame(u64),
+    /// The page in the frame with this number has the whole screen, or not.
+    FrameFull(u64, bool),
+    /// The page in the frame with this number is transparent, or not.
+    FrameClear(u64, bool),
     /// Another tab of the site changed the storage.
     Stored {
         key: Option<String>,
@@ -177,6 +181,8 @@ pub enum Output {
     FrameGone(u64),
     /// The page in a frame has ended.
     Ended,
+    /// A frame shows something else, so the page has to be drawn again.
+    Repaint,
     /// A message for a window that is not here.
     Post {
         to: frames::Address,
@@ -217,24 +223,32 @@ impl Inbox {
 /// The window's end of a page with scripts. Dropping it ends them.
 pub struct Script {
     inbox: Inbox,
-    stop: Arc<AtomicBool>,
+    /// Missing for a page in a frame, which ends with the page around.
+    stop: Option<Arc<AtomicBool>>,
+    /// The frame it is in.
+    frame: Option<u64>,
 }
 
 impl Script {
     pub fn send(&self, i: Input) {
-        let _ = self.inbox.send(Msg::Input(i));
+        let _ = match self.frame {
+            Some(f) => self.inbox.send(Msg::Inside(f, i)),
+            None => self.inbox.send(Msg::Input(i)),
+        };
     }
 
-    /// To the page in a frame, which `Output::Inner` came from.
-    pub fn send_inside(&self, frame: u64, i: Input) {
-        let _ = self.inbox.to.send((0, Msg::Inside(frame, i)));
+    /// The page in a frame, which `Output::Inner` came from.
+    pub fn inside(&self, frame: u64) -> Script {
+        Script { inbox: self.inbox.clone(), stop: None, frame: Some(frame) }
     }
 }
 
 impl Drop for Script {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = self.inbox.send(Msg::Stop);
+        if let Some(s) = &self.stop {
+            s.store(true, Ordering::Relaxed);
+            let _ = self.inbox.send(Msg::Stop);
+        }
     }
 }
 
@@ -288,7 +302,7 @@ pub fn start(engine: Arc<Engine>, page: Arc<Page>, setup: Setup, sink: Sink) -> 
     };
     let builder = std::thread::Builder::new().name("script".into()).stack_size(2 * STACK_SIZE);
     builder.spawn(work).ok()?;
-    Some(Script { inbox, stop })
+    Some(Script { inbox, stop: Some(stop), frame: None })
 }
 
 /// Everything that reaches the thread of a page.
@@ -1715,6 +1729,12 @@ fn input(vm: &mut Vm, i: Input) {
     match i {
         Input::Framed(number, load, answer) => frames::answered(vm, number, load, answer),
         Input::Posted(to, from, origin, parcel) => frames::posted(vm, to, from, &origin, parcel),
+        Input::FrameClear(number, on) => frames::set_clear(vm, number, on),
+        Input::FrameFull(number, on) => vm.enter(|vm| {
+            let node = frames::element(vm, number);
+            let args = [Value::Bool(on), nodes::wrap_or_null(vm, node)];
+            let _ = hook(vm, "frameFull", &args);
+        }),
         Input::IntoFrame(number) => vm.enter(|vm| {
             let node = frames::element(vm, number);
             move_focus(vm, node);

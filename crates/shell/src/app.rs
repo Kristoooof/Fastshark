@@ -1,6 +1,7 @@
 //! The window: events in, pixels out. Sleeps whenever nothing happens.
 
 use crate::chrome::{self, Chrome, Hit, Overlays};
+use crate::frames::{self, Frames, Wanted};
 use crate::freeze::{self, Still};
 use crate::internal;
 use crate::os;
@@ -78,6 +79,8 @@ struct App {
     engine: Arc<Engine>,
     sites: Arc<Sites>,
     screen: Screen,
+    /// Pages in frames that other processes make.
+    frames: Frames,
     profile: Arc<Profile>,
     proxy: EventLoopProxy<Event>,
     context: softbuffer::Context<OwnedDisplayHandle>,
@@ -115,6 +118,8 @@ struct App {
     /// Tab and document that have the whole screen, and whether the page
     /// asked for it.
     full: Option<(u64, u64, bool)>,
+    /// The frame of it that asked.
+    full_frame: Option<u64>,
     /// More than `film` has to be drawn.
     whole: Cell<bool>,
     /// The part of the page that changed since the last time.
@@ -159,9 +164,11 @@ pub fn run(
     };
     let engine = Arc::new(engine);
     let sites = Sites::new(engine.clone(), settings, Arc::new(sink));
+    let sites = Arc::new(sites);
     let mut app = App {
         engine,
-        sites: Arc::new(sites),
+        frames: Frames::new(sites.clone()),
+        sites,
         screen: Screen::default(),
         profile: Arc::new(profile),
         proxy,
@@ -191,6 +198,7 @@ pub fn run(
         warned: false,
         exit_at: exit_after.map(|s| Instant::now() + Duration::from_secs_f32(s)),
         full: None,
+        full_frame: None,
         whole: Cell::new(true),
         film: Rect::new(0, 0, 0, 0),
         drawn: Instant::now(),
@@ -281,6 +289,7 @@ impl App {
         if let Some(t) = self.tabs.get_mut(self.active).filter(|_| index != self.active) {
             t.tell_both(TabInput::Visible(false));
             t.rest_at = Some(rest);
+            self.frames.set_visible(t.id, false);
         }
         self.active = index.min(self.tabs.len() - 1);
         self.tab().rest_at = None;
@@ -288,6 +297,9 @@ impl App {
         let (viewport, scale) = (self.viewport(), self.page_scale());
         self.tab().tell_both(TabInput::Viewport(viewport, scale));
         self.tab().tell_both(TabInput::Visible(true));
+        let id = self.tab().id;
+        self.frames.set_scale(id, scale);
+        self.frames.set_visible(id, true);
         (self.pressed, self.since) = (false, Instant::now());
         self.show_address();
         self.redraw();
@@ -317,6 +329,7 @@ impl App {
             s.send(ToSite::Close { tab: tab.id });
         }
         self.sites.forget_tab(tab.id);
+        self.frames.close(tab.id);
         if let Some(u) = tab.url().filter(|u| u.as_str() != internal::START) {
             self.closed.push(u.clone());
         }
@@ -478,6 +491,7 @@ impl App {
             history: tab.history.len(),
             scripts: true,
             kept,
+            around: None,
         };
         // Only answers to forms are needed again.
         let kept = if document.posted { document } else { Arrived { body: Arc::default(), ..document } };
@@ -491,6 +505,8 @@ impl App {
         let tab = &mut self.tabs[index];
         let Some((new, document)) = tab.opening.take_if(|(s, _)| s.id == site) else { return };
         tab.loading = None;
+        self.frames.begin(id, &new, doc, &document.url);
+        self.frames.set_visible(id, index == self.active);
         if let Some(old) = tab.site.replace(new.clone()).filter(|old| !Arc::ptr_eq(old, &new)) {
             old.send(ToSite::Close { tab: id });
         }
@@ -531,6 +547,8 @@ impl App {
         (tab.crashed, tab.dialog, tab.refresh, tab.frozen) = (true, None, None, None);
         // The process may have ended before anything was shown.
         tab.document = 0;
+        let id = tab.id;
+        self.frames.close(id);
         if index == self.active {
             self.pressed = false;
             self.show_address();
@@ -547,12 +565,28 @@ impl App {
                 self.crashed_tab(i);
             }
         }
+        self.frames.gone(site);
+        self.redraw();
     }
 
     fn message(&mut self, site: u64, m: ToBrowser) {
         match m {
-            ToBrowser::Frame { tab, doc, buffer, half, changed } => {
+            ToBrowser::Frame { tab, doc, buffer, half, holes, clear, .. } if tab >= frames::FIRST => {
+                let of = self.frames.frame(site, tab, doc, buffer, half, &holes, clear);
+                if of == Some(self.tab().id) {
+                    self.redraw();
+                }
+            }
+            ToBrowser::Look { tab, doc, look } if tab >= frames::FIRST => {
+                if self.frames.set_look(site, tab, doc, look) == Some(self.tab().id) {
+                    self.update_hover();
+                    self.redraw();
+                }
+            }
+            ToBrowser::Port { port, parcel } => self.frames.port(site, port, parcel),
+            ToBrowser::Frame { tab, doc, buffer, half, changed, holes, .. } => {
                 if self.screen.frame(site, tab, doc, buffer, half) {
+                    self.frames.holes(tab, &holes);
                     match changed {
                         Some(((x0, y0), (x1, y1))) => {
                             self.film = self.film.union(Rect { x0, y0, x1, y1 });
@@ -589,8 +623,8 @@ impl App {
                 self.opened(site, tab, doc, scripted);
             }
             ToBrowser::Event { tab, doc, event } => {
-                if let Some(index) = self.tab_of(site, tab, doc) {
-                    self.event(index, event);
+                for w in self.frames.event(site, tab, doc, event) {
+                    self.wanted(site, (tab, doc), w);
                 }
             }
             ToBrowser::Confined(false) if os::CONFINES && !std::mem::replace(&mut self.warned, true) => {
@@ -598,6 +632,55 @@ impl App {
             }
             // The rest is not for the window.
             _ => {}
+        }
+    }
+
+    /// Does what a page wants, perhaps one in a frame.
+    fn wanted(&mut self, site: u64, from: (u64, u64), w: Wanted) {
+        let by_id = |tabs: &[Tab], id: u64| tabs.iter().position(|t| t.id == id);
+        match w {
+            Wanted::Event(id, e) if id == from.0 => {
+                if let Some(index) = self.tab_of(site, id, from.1) {
+                    if let TabEvent::Entry { url, .. } = &e {
+                        self.frames.moved(id, url);
+                    }
+                    self.event(index, e);
+                }
+            }
+            Wanted::Event(id, e) => {
+                if let Some(index) = by_id(&self.tabs, id) {
+                    // Only what the user has allowed gets here.
+                    if !matches!(e, TabEvent::Log { .. }) {
+                        self.tabs[index].touched = Some(Instant::now());
+                    }
+                    self.event(index, e);
+                }
+            }
+            Wanted::Redraw(id) => {
+                if id == self.tab().id {
+                    self.redraw();
+                }
+            }
+            Wanted::Leave(id, to) => {
+                if let Some(index) = by_id(&self.tabs, id) {
+                    self.tabs[index].touched = Some(Instant::now());
+                    let post = to.post.map(Arc::unwrap_or_clone);
+                    self.event(index, TabEvent::Navigate { url: to.url, post, replace: false, new_tab: false });
+                }
+            }
+            Wanted::Full(id, frame, on) => {
+                if on && id == self.tab().id && !self.tab().crashed {
+                    if self.full.is_some() {
+                        self.set_full(false, true);
+                    }
+                    self.full_frame = Some(frame);
+                    self.set_full(true, true);
+                } else if !on && self.full_frame == Some(frame) {
+                    self.set_full(false, true);
+                } else {
+                    self.frames.set_full(frame, false);
+                }
+            }
         }
     }
 
@@ -722,7 +805,8 @@ impl App {
                     tab.tell(TabInput::Fullscreen(false));
                 }
             }
-            TabEvent::Opened { .. } | TabEvent::Reload | TabEvent::Log { .. } => {}
+            // The rest is about frames, which has been looked after.
+            _ => {}
         }
     }
 
@@ -746,23 +830,31 @@ impl App {
         s.silent_since().filter(|t| t.elapsed() >= PATIENCE).map(|_| s.clone())
     }
 
+    /// Cursor and link under the mouse.
+    fn look(&self) -> &Look {
+        let t = &self.tabs[self.active];
+        self.frames.look(t.id).unwrap_or(&t.look)
+    }
+
     /// The user does something with the page.
     fn page_input(&mut self, i: TabInput) {
         let t = self.tab();
         t.touched = Some(Instant::now());
-        t.tell(i);
-        if let Some(s) = &t.site {
+        let id = t.id;
+        self.frames.input(id, i);
+        if let Some(s) = &self.tab().site {
             s.ask();
         }
     }
 
     fn page_mouse(&mut self, kind: MouseKind, button: u8) {
         let ((x, y), modifiers) = (self.page_point(), self.modifiers());
-        let input = TabInput::Mouse { kind, x, y, button, modifiers };
+        let input = TabInput::Mouse { n: 0, kind, x, y, button, modifiers };
         if matches!(kind, MouseKind::Down | MouseKind::Up) {
             self.page_input(input);
         } else {
-            self.tab().tell(input);
+            let id = self.tab().id;
+            self.frames.input(id, input);
         }
     }
 
@@ -794,13 +886,19 @@ impl App {
         if let Some((id, document, true)) = old
             && let Some(t) = self.tabs.iter().find(|t| (t.id, t.document) == (id, document))
         {
-            t.tell(TabInput::Fullscreen(on && page));
+            match self.full_frame.take_if(|_| !on) {
+                Some(f) => self.frames.set_full(f, false),
+                None => t.tell(TabInput::Fullscreen(on && page)),
+            }
         }
         if on {
             let t = self.tab();
             let new = (t.id, t.document, page);
             if page && old != Some(new) {
-                t.tell(TabInput::Fullscreen(true));
+                match self.full_frame {
+                    Some(f) => self.frames.set_full(f, true),
+                    None => self.tab().tell(TabInput::Fullscreen(true)),
+                }
             }
             self.full = Some(new);
             self.address.focused = false;
@@ -821,7 +919,7 @@ impl App {
     fn watch_full(&mut self) {
         let t = &self.tabs[self.active];
         let is_other = |f: (u64, u64, bool)| f.0 != t.id || f.2 && f.1 != t.document;
-        let awake = t.awake && !t.crashed;
+        let awake = (t.awake || self.frames.is_awake(t.id)) && !t.crashed;
         if self.full.is_some_and(is_other) {
             self.set_full(false, false);
         }
@@ -939,7 +1037,7 @@ impl App {
         };
         let shape = match hit {
             Hit::Address | Hit::FindField => CursorIcon::Text,
-            Hit::Page => match self.tabs[self.active].look.cursor {
+            Hit::Page => match self.look().cursor {
                 Cursor::Arrow => CursorIcon::Default,
                 Cursor::Hand => CursorIcon::Pointer,
                 Cursor::Text => CursorIcon::Text,
@@ -970,13 +1068,15 @@ impl App {
     fn fit(&mut self, chrome: &Chrome) {
         let a = chrome.page_area();
         let (w, h) = ((a.x1 - a.x0).max(1) as u32, (a.y1 - a.y0).max(1) as u32);
-        self.screen.give_to(self.tabs[self.active].site.as_ref(), w, h);
+        let t = &self.tabs[self.active];
+        self.screen.give_to(t.id, t.site.as_ref(), w, h);
         let (viewport, scale) = (self.viewport(), self.page_scale());
         let id = self.tab().id;
         if self.told != Some((id, viewport, scale)) {
             self.told = Some((id, viewport, scale));
             self.tab().tell_both(TabInput::Viewport(viewport, scale));
         }
+        self.frames.set_scale(id, scale);
     }
 
     fn draw(&mut self) -> Result<(), String> {
@@ -1021,7 +1121,7 @@ impl App {
             loading: tab.loading.is_some(),
             hover: self.hover,
             scroll,
-            link: tab.look.link.as_deref().filter(|_| self.hover == Hit::Page),
+            link: self.frames.look(tab.id).unwrap_or(&tab.look).link.as_deref().filter(|_| self.hover == Hit::Page),
             bookmarked: tab.url().is_some_and(|u| self.profile.is_bookmarked(u)),
             find: self.find.as_ref().map(|f| {
                 let (current, count) = tab.look.found;
@@ -1087,6 +1187,9 @@ impl App {
                 (self.screen.of(tab.id, tab.document), size(part.x0, part.x1), size(part.y0, part.y1))
             {
                 p.copy_part(half, canvas.pixels, chrome.width as usize, area, part);
+                if self.frames.has_places(tab.id) {
+                    self.frames.compose(tab.id, canvas.pixels, chrome.width, (area.x0, area.y0), part, true);
+                }
                 let damage = softbuffer::Rect { x: part.x0 as u32, y: part.y0 as u32, width: w, height: h };
                 window.pre_present_notify();
                 return buffer.present_with_damage(&[damage]).map_err(|e| e.to_string());
@@ -1096,6 +1199,9 @@ impl App {
         canvas.fill(area, Color::WHITE);
         if let Some((p, half)) = self.screen.of(tab.id, tab.document).filter(|_| !tab.crashed) {
             p.copy(half, canvas.pixels, w.get() as usize, area);
+            if self.frames.has_places(tab.id) {
+                self.frames.compose(tab.id, canvas.pixels, chrome.width, (area.x0, area.y0), area, true);
+            }
         } else if let Some(s) = self.still.as_ref().filter(|_| !tab.crashed) {
             s.draw(canvas.pixels, w.get() as usize, area);
         }
@@ -1509,7 +1615,10 @@ impl App {
         // The user may have come back in the meantime.
         let ready = |t: &&mut Tab| t.id == id && t.may_rest();
         match (kept, self.tabs.iter_mut().find(ready)) {
-            (Some(k), Some(t)) if k.document == t.document => t.freeze(*k, film),
+            (Some(k), Some(t)) if k.document == t.document => {
+                t.freeze(*k, film);
+                self.frames.close(id);
+            }
             _ => self.not_yet(id),
         }
         os::release_memory();
@@ -1541,6 +1650,8 @@ impl App {
         }
         let Some(s) = &t.site else { return "Betöltés…".into() };
         let Some(bytes) = os::memory_of(s.process()) else { return "A memória nem mérhető".into() };
+        let inside: usize = self.frames.sites_of(t.id).iter().filter_map(|s| os::memory_of(s.process())).sum();
+        let bytes = bytes + inside;
         let same = self.tabs.iter().filter(|t| t.site.as_ref().is_some_and(|o| o.id == s.id)).count();
         let size = internal::size(bytes as u64);
         match same {
@@ -1616,6 +1727,10 @@ impl ApplicationHandler<Event> for App {
             Event::Site(sites::Event { site, what }) => match what {
                 What::Message(m, _ticket) => self.message(site, *m),
                 What::Gone => self.gone(site),
+                What::Framed(a) => {
+                    self.frames.arrived(*a);
+                    self.redraw();
+                }
             },
         }
     }
@@ -1671,7 +1786,8 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
                 if self.bar().is_none() && self.tab().dialog.is_none() {
                     let k = self.named_key(&event);
-                    self.tab().tell(TabInput::KeyUp(k));
+                    let id = self.tab().id;
+                    self.frames.input(id, TabInput::KeyUp(k));
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -1724,7 +1840,8 @@ impl ApplicationHandler<Event> for App {
                     self.set_zoom(self.zoom * if dy > 0.0 { 1.1 } else { 1.0 / 1.1 });
                 } else if self.hover != Hit::Dialog {
                     let ((x, y), modifiers) = (self.page_point(), self.modifiers());
-                    self.tab().tell(TabInput::Wheel { x, y, dy: -dy, modifiers });
+                    let id = self.tab().id;
+                    self.frames.input(id, TabInput::Wheel { n: 0, x, y, dy: -dy, modifiers });
                     if let Some(s) = &self.tab().site {
                         s.ask();
                     }

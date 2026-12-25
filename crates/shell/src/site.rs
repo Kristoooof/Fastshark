@@ -5,7 +5,7 @@
 use crate::freeze;
 use crate::os;
 use crate::proto::{
-    Answer, Call, Cursor, FileJob, Frozen, Hello, Kind, Look, Open, Report, SocketAction, SocketEvent, TabEvent,
+    self, Answer, Mail, Call, Cursor, FileJob, Framed, Frozen, Hello, Hole, Kind, Look, Open, Report, SocketAction, SocketEvent, TabEvent,
     TabInput, ToBrowser, ToSite,
 };
 use crate::shared::Paper;
@@ -19,7 +19,10 @@ use fastshark_engine::layout::changes::difference;
 use fastshark_engine::media::file::Piece;
 use fastshark_engine::media::sound::{Device, Frame, Mixer, Speaker};
 use fastshark_engine::net::{self, Fetch, Fetched, Flow, Request, Response, STOPPED};
-use fastshark_engine::paint::{Canvas, Painter, Rect};
+use fastshark_engine::frame::{Shot, Shown, Surface};
+use fastshark_engine::paint::{self, Canvas, Ground, Painter, Rect};
+use fastshark_engine::script::frames::{self as inner, Wish};
+use fastshark_engine::script::worker::{self, Parcel};
 use fastshark_engine::script::storage::{Storage, StoreAnswer, StoreCall};
 use fastshark_engine::script::{self, Input, Mouse, MouseKind, Output, Script, Setup};
 use fastshark_engine::select::{Place, Text};
@@ -196,7 +199,7 @@ impl net::Remote for Outside {
         let page = r.referrer.ok_or_else(|| REFUSED.to_string())?.clone();
         match self.0.call(Call::Get { url: r.url.clone(), kind, page, reload: r.reload }) {
             Answer::Got { url, status, content_type, body, fresh_for } => {
-                Ok(Response { url, posted: false, status, content_type, body: body.0, fresh_for })
+                Ok(Response { url, posted: false, status, content_type, body: body.0, fresh_for, framing: Default::default() })
             }
             Answer::Failed(why) => Err(why.into()),
             _ => Err(REFUSED.to_string().into()),
@@ -386,6 +389,38 @@ struct Tab {
     /// What else is different, if not everything is.
     part: Rect,
     look: Look,
+    /// Set for a page in a frame.
+    inside: Option<Inside>,
+    /// The browser puts this page into a frame of another process.
+    framed: bool,
+    /// Where all frames were in the last picture.
+    places: Vec<paint::Place>,
+    /// Some of them are drawn elsewhere.
+    counted: bool,
+    /// The frame that has the keyboard, the one under the mouse, and the one
+    /// where a button is held, with its place.
+    focus: Option<u64>,
+    over: Option<Arc<Surface>>,
+    held: Option<(Arc<Surface>, (f32, f32))>,
+}
+
+struct Sheet {
+    paper: Paper,
+    /// The browser has not taken over the last picture yet.
+    unseen: bool,
+}
+
+/// Pages in frames that run on the same thread as the page around them are
+/// tabs as well, with numbers that the browser never uses.
+const INNER: u64 = 1 << 63;
+
+/// Where such a page belongs.
+struct Inside {
+    /// The tab and its document, as the browser knows them.
+    root: (u64, u64),
+    /// The page around.
+    up: u64,
+    surface: Arc<Surface>,
 }
 
 struct Site {
@@ -395,9 +430,8 @@ struct Site {
     tabs: HashMap<u64, Tab>,
     /// Documents on their way: by tab.
     opening: HashMap<u64, Open>,
-    paper: Option<Paper>,
-    /// The browser has not taken over the last picture yet.
-    unseen: bool,
+    /// Where to draw the pages that can be seen.
+    papers: HashMap<u64, Sheet>,
     next_dialog: u64,
     console: bool,
     confined: bool,
@@ -417,6 +451,8 @@ pub fn main() -> ExitCode {
         wishes: AtomicU64::new(0),
     });
     client.send(&ToBrowser::Confined(confined));
+    let line = client.clone();
+    let _ = worker::OUTSIDE.set(Box::new(move |port, p| line.send(&ToBrowser::Port { port, parcel: mail_of(p) })));
     let _ = fastshark_engine::RELEASE.set(os::release_memory);
     let (events, inbox) = channel();
     let tx = events.clone();
@@ -467,8 +503,7 @@ impl Site {
             events,
             tabs: HashMap::new(),
             opening: HashMap::new(),
-            paper: None,
-            unseen: false,
+            papers: HashMap::new(),
             next_dialog: 0,
             console: hello.console,
             confined,
@@ -552,21 +587,27 @@ impl Site {
 
     fn command(&mut self, m: ToSite) {
         match m {
-            ToSite::Buffer { id, width, height, handle } => {
-                self.paper = Paper::new(id, width, height, handle);
-                self.unseen = false;
-                self.tabs.values_mut().for_each(|t| t.dirty = true);
+            ToSite::Buffer { tab, id, width, height, handle } => {
+                self.papers.remove(&tab);
+                if let Some(paper) = Paper::new(id, width, height, handle) {
+                    self.papers.insert(tab, Sheet { paper, unseen: false });
+                }
+                if let Some(t) = self.tabs.get_mut(&tab) {
+                    t.dirty = true;
+                }
             }
+            ToSite::Port { port, parcel } => worker::from_outside(port, parcel_of(parcel)),
             ToSite::Sound { rate, handle } => {
                 let ring = if rate > 0 { Ring::open(rate, handle) } else { None };
                 self.client.speaker.0.lock().unwrap_or_else(PoisonError::into_inner).replace(ring);
                 self.client.speaker.1.notify_all();
             }
-            ToSite::NoBuffer => {
-                self.paper = None;
-                self.unseen = false;
-                self.engine.images.forget();
-                self.engine.fonts.forget();
+            ToSite::NoBuffer { tab } => {
+                self.papers.remove(&tab);
+                if self.papers.is_empty() {
+                    self.engine.images.forget();
+                    self.engine.fonts.forget();
+                }
             }
             ToSite::Open(o) => self.open(*o),
             ToSite::Cancel { tab } => {
@@ -574,9 +615,12 @@ impl Site {
             }
             ToSite::Close { tab } => {
                 self.opening.remove(&tab);
-                self.tabs.remove(&tab);
+                self.papers.remove(&tab);
+                self.drop_tab(tab);
             }
-            ToSite::Tab { input: TabInput::Shown, .. } => self.unseen = false,
+            ToSite::Tab { tab, input: TabInput::Shown } => {
+                self.papers.get_mut(&tab).into_iter().for_each(|p| p.unseen = false);
+            }
             ToSite::Tab { tab, input } => self.input(tab, input),
             ToSite::Report { id } => self.client.send(&ToBrowser::Report { id, report: self.report() }),
             ToSite::Ping => self.client.send(&ToBrowser::Pong),
@@ -602,6 +646,7 @@ impl Site {
             content_type: o.content_type.clone(),
             body: Arc::try_unwrap(body).unwrap_or_else(|b| Blob::clone(&b)).0,
             fresh_for: Duration::ZERO,
+            framing: Default::default(),
         };
         let url = o.url.clone();
         self.opening.insert(tab, o);
@@ -627,40 +672,12 @@ impl Site {
             return;
         }
         let Some(o) = self.opening.remove(&id) else { return };
-        let mut t = Tab {
-            doc,
-            url: o.url.clone(),
-            page: page.clone(),
-            view: Some(view),
-            viewport: o.viewport,
-            scale: o.scale,
-            visible: o.visible,
-            hidden_since: Instant::now(),
-            scroll: o.scroll,
-            scrolls: Scrolls::new(),
-            session: Session::default(),
-            script: None,
-            selection: None,
-            find: None,
-            found: 0,
-            mouse: self.tabs.get(&id).and_then(|t| t.mouse),
-            modifiers: Modifiers::default(),
-            link: None,
-            control: None,
-            cursor: Cursor::Arrow,
-            press: None,
-            clicks: (Instant::now(), (-100.0, -100.0), 0),
-            dialogs: HashMap::new(),
-            images_due: None,
-            dirty: true,
-            film: false,
-            films: Vec::new(),
-            part: NOTHING,
-            look: Look::default(),
-        };
+        let mut t = Tab::new(doc, o.url.clone(), page.clone(), o.viewport, o.scale, o.visible);
+        (t.view, t.scroll, t.framed) = (Some(view), o.scroll, o.around.is_some());
+        t.mouse = self.tabs.get(&id).and_then(|t| t.mouse);
         freeze::to_state(&o.kept, Arc::make_mut(&mut t.session.state), &page.doc);
         // The scripts of the page before end here.
-        self.tabs.remove(&id);
+        self.drop_tab(id);
         if o.scripts && script::is_needed(&page) {
             let (client, events) = (self.client.clone(), Mutex::new(self.events.clone()));
             let sink = move |output| {
@@ -679,6 +696,7 @@ impl Site {
                 worker: None,
                 files: Default::default(),
                 kept: freeze::for_script(&o.kept),
+                around: o.around,
             };
             t.script = script::start(self.engine.clone(), page.clone(), setup, Arc::new(sink));
         }
@@ -697,6 +715,19 @@ impl Site {
             }
             t.update_hover();
         });
+    }
+
+    /// Forgets a page and those in its frames.
+    fn drop_tab(&mut self, id: u64) {
+        self.tabs.remove(&id);
+        self.tabs.retain(|_, t| t.inside.as_ref().is_none_or(|i| i.root.0 != id));
+    }
+
+    /// Tells the browser what a page wants. For it, the pages in frames here
+    /// are one with the page around.
+    fn event(&self, id: u64, t: &Tab, e: TabEvent) {
+        let (id, doc) = t.inside.as_ref().map_or((id, t.doc), |i| i.root);
+        self.client.event(id, doc, e);
     }
 
     /// Runs `f` with a tab and the rest of the site.
@@ -718,7 +749,100 @@ impl Site {
         if let (TabInput::Visible(v), Some(o)) = (&i, self.opening.get_mut(&id)) {
             o.visible = *v;
         }
+        // The keyboard belongs to the frame that was clicked last.
+        let mut id = id;
+        if matches!(
+            i,
+            TabInput::Key(_) | TabInput::KeyUp(_) | TabInput::Paste(_) | TabInput::Copy { .. } | TabInput::SelectAll
+                | TabInput::Selected
+        ) {
+            while let Some(f) = self.tabs.get(&id).and_then(|t| t.focus).filter(|f| self.tabs.contains_key(f)) {
+                id = f;
+            }
+        }
         self.look_after(id, |s, t| s.tab_input(id, t, i));
+    }
+
+    /// Hands what the mouse does on to the frame under it. Returns whether
+    /// there was one, and whether the page there has scrolled.
+    fn into_frame(&mut self, id: u64, t: &mut Tab, i: &TabInput) -> Option<bool> {
+        let (n, kind, x, y) = match *i {
+            TabInput::Mouse { n, kind, x, y, .. } => (n, kind, x, y),
+            TabInput::Wheel { n, x, y, .. } => (n, MouseKind::Move, x, y),
+            _ => return None,
+        };
+        t.ensure_view(&self.engine);
+        let hit = match &t.held {
+            Some((s, at)) => Some((s.clone(), (x - at.0, y - at.1))),
+            None if kind == MouseKind::Leave => None,
+            None => t.view.as_ref().and_then(|v| v.layout.hit(x, y, t.scroll, &t.scrolls).frame),
+        };
+        let hit = hit.filter(|(s, _)| !matches!(s.shown(), Shown::Nothing));
+        let is_new = t.over.as_ref().map(|s| s.number) != hit.as_ref().map(|h| h.0.number);
+        if is_new && let Some(old) = t.over.take() {
+            match old.shown() {
+                Shown::Remote(f, _) => self.event(id, t, TabEvent::Left(f)),
+                _ => {
+                    let (kind, modifiers) = (MouseKind::Leave, t.modifiers);
+                    let left = TabInput::Mouse { n: 0, kind, x: -1.0, y: -1.0, button: 0, modifiers };
+                    self.input(old.number | INNER, left);
+                }
+            }
+        }
+        if kind == MouseKind::Down {
+            t.focus = None;
+        }
+        let (surface, at) = hit?;
+        if is_new {
+            // The page around hears that the mouse is over the element.
+            t.over = Some(surface.clone());
+            t.mouse = Some((x, y));
+            t.update_hover();
+            t.send_mouse(MouseKind::Move, 0);
+        }
+        match kind {
+            MouseKind::Down => {
+                t.held = Some((surface.clone(), (x - at.0, y - at.1)));
+                t.selection = None;
+                t.tell(Input::IntoFrame(surface.number));
+            }
+            MouseKind::Up => t.held = None,
+            _ => {}
+        }
+        let mut i = i.clone();
+        if let TabInput::Mouse { x, y, .. } | TabInput::Wheel { x, y, .. } = &mut i {
+            (*x, *y) = at;
+        }
+        if let Shown::Remote(f, _) = surface.shown() {
+            self.event(id, t, TabEvent::Pass(n, f));
+            return Some(true);
+        }
+        let key = surface.number | INNER;
+        if kind == MouseKind::Down {
+            t.focus = Some(key);
+        }
+        match i {
+            TabInput::Wheel { .. } => self.look_after(key, |s, t| s.wheel(key, t, i)),
+            i => {
+                self.input(key, i);
+                Some(true)
+            }
+        }
+    }
+
+    /// Returns whether something has scrolled.
+    fn wheel(&mut self, id: u64, t: &mut Tab, i: TabInput) -> bool {
+        if self.into_frame(id, t, &i) == Some(true) {
+            return true;
+        }
+        let TabInput::Wheel { x, y, dy, modifiers, .. } = i else { return false };
+        (t.mouse, t.modifiers) = (Some((x, y)), modifiers);
+        t.send_mouse(MouseKind::Wheel(0, dy as i32), 0);
+        t.scroll_inner(dy) || {
+            let old = t.scroll;
+            t.scroll_to(t.scroll + dy);
+            t.scroll != old
+        }
     }
 
     fn tab_input(&mut self, id: u64, t: &mut Tab, i: TabInput) {
@@ -734,17 +858,22 @@ impl Site {
                 }
                 (t.visible, t.dirty) = (v, v);
                 t.tell(Input::Visible(v));
+                for inner in self.tabs.values_mut().filter(|t| t.inside.as_ref().is_some_and(|i| i.root.0 == id)) {
+                    if inner.visible && !v {
+                        inner.hidden_since = Instant::now();
+                    }
+                    inner.visible = v;
+                }
             }
-            TabInput::Mouse { kind, x, y, button, modifiers } => {
+            i @ TabInput::Mouse { .. } if self.into_frame(id, t, &i).is_some() => {}
+            TabInput::Mouse { kind, x, y, button, modifiers, .. } => {
                 t.modifiers = modifiers;
                 t.mouse = (kind != MouseKind::Leave).then_some((x, y));
                 self.mouse(id, t, kind, button);
             }
-            TabInput::Wheel { x, y, dy, modifiers } => {
-                (t.mouse, t.modifiers) = (Some((x, y)), modifiers);
-                t.send_mouse(MouseKind::Wheel(0, dy as i32), 0);
-                if !t.scroll_inner(dy) {
-                    t.scroll_to(t.scroll + dy);
+            i @ TabInput::Wheel { dy, .. } => {
+                if !self.wheel(id, t, i) && t.framed {
+                    self.event(id, t, TabEvent::Unscrolled(dy));
                 }
             }
             TabInput::ScrollBy(dy) => t.scroll_to(t.scroll + dy),
@@ -782,7 +911,7 @@ impl Site {
                     },
                 };
                 if let Some(text) = text {
-                    self.client.event(id, t.doc, TabEvent::Copy(text));
+                    self.event(id, t, TabEvent::Copy(text));
                 }
             }
             TabInput::SelectAll => {
@@ -810,7 +939,7 @@ impl Site {
             TabInput::FindEnd => t.find_end(&self.engine),
             TabInput::Selected => {
                 let text = t.selected_text(&self.engine).filter(|s| s.len() < 100 && !s.contains('\n'));
-                self.client.event(id, t.doc, TabEvent::Selected(text.unwrap_or_default()));
+                self.event(id, t, TabEvent::Selected(text.unwrap_or_default()));
             }
             TabInput::Answer { id, value } => {
                 if let Some(answer) = t.dialogs.remove(&id) {
@@ -822,9 +951,33 @@ impl Site {
             TabInput::Freeze => {
                 t.ensure_view(&self.engine);
                 let done = freeze::from_state(&t.session.state, &t.page.doc);
-                self.client.event(id, t.doc, TabEvent::Frozen(t.freeze(&self.engine, 0.0, done)));
+                let frozen = t.freeze(&self.engine, 0.0, done);
+                self.event(id, t, TabEvent::Frozen(frozen));
             }
             TabInput::Fullscreen(on) => t.tell(Input::Fullscreen(on)),
+            TabInput::FrameClear(number, on) => t.tell(Input::FrameClear(number, on)),
+            TabInput::FrameFull(number, on) => t.tell(Input::FrameFull(number, on)),
+            TabInput::Framed(number, load, news) => t.tell(Input::Framed(
+                number,
+                load,
+                match news {
+                    Framed::Here { url, posted, status, content_type, body } => inner::Answer::Here(Response {
+                        url,
+                        posted,
+                        status,
+                        content_type,
+                        body: Arc::try_unwrap(body).unwrap_or_else(|b| Blob::clone(&b)).0,
+                        fresh_for: Duration::ZERO,
+                        framing: Default::default(),
+                    }),
+                    Framed::There(id) => inner::Answer::There(id),
+                    Framed::Loaded => inner::Answer::Loaded,
+                    Framed::Failed => inner::Answer::Failed,
+                },
+            )),
+            TabInput::Posted { to, from, origin, mail } => {
+                t.tell(Input::Posted(to, from, origin, parcel_of(mail)));
+            }
         }
     }
 
@@ -882,7 +1035,7 @@ impl Site {
     }
 
     fn navigate(&self, id: u64, t: &Tab, to: Navigation, replace: bool, new_tab: bool) {
-        self.client.event(id, t.doc, TabEvent::navigate(to, replace, new_tab));
+        self.event(id, t, TabEvent::navigate(to, replace, new_tab));
     }
 
     fn click_link(&self, id: u64, t: &Tab, node: NodeId, url: Url, new_tab: bool) {
@@ -909,10 +1062,18 @@ impl Site {
 
     /// Does what the scripts of a page ask for, or passes it on.
     fn output(&mut self, id: u64, output: Output) {
+        let output = match output {
+            Output::Inner(surface, o) => return self.inner_output(id, surface, *o),
+            o => o,
+        };
         let Some(mut t) = self.tabs.remove(&id) else { return };
+        let inner = t.inside.is_some();
         let event = match output {
             Output::View(v, drawn) => {
                 t.changed_to(&v, drawn);
+                if inner {
+                    t.viewport = v.layout.viewport;
+                }
                 t.page = v.page.clone();
                 t.session.state = v.state.clone();
                 t.view = Some(v);
@@ -932,25 +1093,49 @@ impl Site {
                 None
             }
             Output::Unused(key) => {
-                t.page_key(&key);
+                let up = t.inside.as_ref().map(|i| i.up);
+                match up.and_then(|u| self.tabs.get_mut(&u)).filter(|_| t.max_scroll() == 0.0) {
+                    Some(up) => up.page_key(&key),
+                    None => t.page_key(&key),
+                }
                 None
             }
             Output::Dialog { kind, text, value, answer } => {
                 self.next_dialog += 1;
-                t.dialogs.insert(self.next_dialog, answer);
+                // The answer comes to the page that the browser knows.
+                match t.inside.as_ref().and_then(|i| self.tabs.get_mut(&i.root.0)) {
+                    Some(root) => root.dialogs.insert(self.next_dialog, answer),
+                    None => t.dialogs.insert(self.next_dialog, answer),
+                };
                 Some(TabEvent::Dialog { id: self.next_dialog, kind, text, value })
             }
             Output::Navigate { to, replace, new_tab } => Some(TabEvent::navigate(to, replace, new_tab)),
             Output::Reload => Some(TabEvent::Reload),
             Output::Entry { url, state, replace } => {
                 t.url = url.clone();
-                Some(TabEvent::Entry { url, state, replace })
+                (!inner).then_some(TabEvent::Entry { url, state, replace })
             }
             Output::Go(step) => Some(TabEvent::Go(step.clamp(-1000, 1000) as i32)),
             Output::Copy(text) => Some(TabEvent::Copy(text)),
             Output::Message(text) => Some(TabEvent::Message(text)),
             Output::Stored { key, old, new } => Some(TabEvent::Stored { key, old, new }),
-            Output::Loaded => Some(TabEvent::Loaded),
+            Output::Loaded => (!inner).then_some(TabEvent::Loaded),
+            Output::Frame(w) => {
+                let Wish { number, load, to, text, name, limits, size } = *w;
+                let post = to.post.map(Arc::unwrap_or_clone);
+                Some(TabEvent::Frame(proto::Wish { number, load, url: to.url, post, text, name, limits, size }))
+            }
+            Output::FrameSize(n, w, h) => Some(TabEvent::FrameSize(n, w, h)),
+            Output::FrameGone(n) => Some(TabEvent::FrameGone(n)),
+            Output::Post { to, from, parcel, origin } => {
+                Some(TabEvent::Post { to, from, mail: mail_of(parcel), origin })
+            }
+            Output::Lead(id, to) => Some(TabEvent::Lead(id, to.url, to.post.map(Arc::unwrap_or_clone))),
+            Output::Repaint => {
+                t.dirty = true;
+                None
+            }
+            Output::Inner(..) | Output::Ended => None,
             Output::Fullscreen(on) => Some(TabEvent::Fullscreen(on)),
             Output::Awake(on) => Some(TabEvent::Awake(on)),
             Output::Frozen(v, film, kept) => {
@@ -967,39 +1152,107 @@ impl Site {
             Output::Close => None,
         };
         if let Some(e) = event {
-            self.client.event(id, t.doc, e);
+            self.event(id, &t, e);
         }
         self.tabs.insert(id, t);
+    }
+
+    /// The same for a page in a frame of `up`.
+    fn inner_output(&mut self, up: u64, surface: Arc<Surface>, output: Output) {
+        let id = surface.number | INNER;
+        if let Output::Ended = output {
+            // A new page may be there already, which begins with a view.
+            if let Some(old) = self.tabs.remove(&id)
+                && let Some(root) = old.inside.and_then(|i| self.tabs.get_mut(&i.root.0))
+            {
+                root.dirty = true;
+            }
+            return;
+        }
+        if !self.tabs.contains_key(&id) {
+            let Some(around) = self.tabs.get(&up) else { return };
+            let root = around.inside.as_ref().map_or((up, around.doc), |i| i.root);
+            let (url, page) = (around.url.clone(), around.page.clone());
+            let mut t = Tab::new(0, url, page, Viewport { width: 0.0, height: 0.0 }, around.scale, around.visible);
+            t.script = around.script.as_ref().map(|s| s.inside(surface.number));
+            t.inside = Some(Inside { root, up, surface });
+            self.tabs.insert(id, t);
+        }
+        self.output(id, output);
+    }
+
+    /// Shows what is new in frames in the pictures of their tabs.
+    fn settle_frames(&mut self) {
+        let is_new = |t: &Tab| t.inside.is_some() && (t.dirty || t.film || !t.part.is_empty());
+        let new: Vec<u64> = self.tabs.iter().filter(|(_, t)| is_new(t)).map(|(id, _)| *id).collect();
+        for id in new {
+            let Some(t) = self.tabs.get_mut(&id) else { continue };
+            let (dirty, film, part) = (std::mem::take(&mut t.dirty), std::mem::take(&mut t.film), t.part);
+            t.part = NOTHING;
+            let (Some(inside), Some(v)) = (&t.inside, &t.view) else { continue };
+            let hover = t.link.as_ref().map(|l| l.0);
+            let (layout, scrolls) = (v.layout.clone(), t.scrolls.clone());
+            let shot = Shot { layout, scroll: t.scroll, scrolls, hover };
+            if !matches!(inside.surface.shown(), Shown::Remote(..)) {
+                inside.surface.show(Shown::Local(Arc::new(shot)));
+            }
+            let (root, number) = (inside.root.0, inside.surface.number);
+            let Some(root) = self.tabs.get_mut(&root) else { continue };
+            root.film |= film;
+            match root.places.iter().find(|p| p.number == number) {
+                Some(p) if dirty => root.part = root.part.union(p.clip),
+                Some(p) => root.part = root.part.union(part.moved(p.area.x0, p.area.y0).intersect(p.clip)),
+                None => root.dirty = true,
+            }
+        }
     }
 
     // ---- Pictures ----
 
     /// Draws the visible tab if needed, and tells the browser what changed.
     fn show(&mut self) {
-        for (id, t) in &mut self.tabs {
+        self.settle_frames();
+        let looks: HashMap<u64, (Cursor, Option<String>, Option<u64>)> = self
+            .tabs
+            .iter()
+            .filter(|(_, t)| t.inside.is_some())
+            .map(|(id, t)| (*id, (t.cursor, t.link_text(), t.over.as_ref().map(|s| s.number | INNER))))
+            .collect();
+        for (id, t) in self.tabs.iter_mut().filter(|(_, t)| t.inside.is_none()) {
             let (id, doc) = (*id, t.doc);
             // Of a film that goes on only its own place has to be drawn.
             let films = t.films.iter().copied().reduce(Rect::union).filter(|_| t.film);
             let part = films.map_or(t.part, |f| f.union(t.part));
-            let drawable = t.visible && (t.dirty || !part.is_empty()) && !self.unseen;
-            if let Some(paper) = self.paper.as_mut().filter(|_| drawable) {
+            let drawable = t.visible && (t.dirty || !part.is_empty());
+            if let Some(sheet) = self.papers.get_mut(&id).filter(|p| drawable && !p.unseen) {
                 t.ensure_view(&self.engine);
                 let changed = if std::mem::take(&mut t.dirty) { None } else { Some(part) };
                 (t.film, t.part) = (false, NOTHING);
+                let paper = &mut sheet.paper;
                 let half = paper.draw(changed, |pixels, w, h, clip| t.paint(&self.engine, pixels, w, h, clip));
-                self.unseen = true;
+                sheet.unseen = true;
+                let corners = |r: Rect| ((r.x0, r.y0), (r.x1, r.y1));
+                let hole = |p: &paint::Place| {
+                    Some(Hole { frame: p.remote?, below: p.below, area: corners(p.area), clip: corners(p.clip) })
+                };
                 self.client.send(&ToBrowser::Frame {
                     tab: id,
                     doc,
                     buffer: paper.id,
                     half,
-                    changed: changed.map(|c| ((c.x0, c.y0), (c.x1, c.y1))),
+                    changed: changed.map(corners),
+                    clear: t.view.as_ref().is_some_and(|v| v.layout.background.alpha() < 255),
+                    holes: t.places.iter().filter_map(hole).collect(),
                 });
+            }
+            let mut inner = t.over.as_ref().and_then(|s| looks.get(&(s.number | INNER)));
+            while let Some(next) = inner.and_then(|l| l.2).and_then(|n| looks.get(&n)) {
+                inner = Some(next);
             }
             let look = Look {
                 title: t.page.title.chars().take(500).collect(),
-                link: t.link.as_ref().map(|(_, u)| u.as_str().chars().take(500).collect()),
-                cursor: t.cursor,
+                link: inner.map_or_else(|| t.link_text(), |i| i.1.clone()),
+                cursor: inner.map_or(t.cursor, |i| i.0),
                 scroll: t.scroll,
                 height: t.view.as_ref().map_or(t.look.height, |v| v.layout.height),
                 found: (t.find.as_ref().map_or(0, |f| f.1), t.found),
@@ -1036,6 +1289,47 @@ impl Site {
 }
 
 impl Tab {
+    fn new(doc: u64, url: Url, page: Arc<Page>, viewport: Viewport, scale: f32, visible: bool) -> Tab {
+        Tab {
+            doc,
+            url,
+            page,
+            view: None,
+            viewport,
+            scale,
+            visible,
+            hidden_since: Instant::now(),
+            scroll: 0.0,
+            scrolls: Scrolls::new(),
+            session: Session::default(),
+            script: None,
+            selection: None,
+            find: None,
+            found: 0,
+            mouse: None,
+            modifiers: Modifiers::default(),
+            link: None,
+            control: None,
+            cursor: Cursor::Arrow,
+            press: None,
+            clicks: (Instant::now(), (-100.0, -100.0), 0),
+            dialogs: HashMap::new(),
+            images_due: None,
+            dirty: true,
+            film: false,
+            films: Vec::new(),
+            part: NOTHING,
+            look: Look::default(),
+            inside: None,
+            framed: false,
+            places: Vec::new(),
+            counted: false,
+            focus: None,
+            over: None,
+            held: None,
+        }
+    }
+
     /// Draws the page for the time when it is gone.
     fn freeze(&mut self, engine: &Engine, film: f32, done: Blob) -> Frozen {
         let (w, h) = (self.viewport.width * self.scale, self.viewport.height * self.scale);
@@ -1053,6 +1347,10 @@ impl Tab {
         }
         let pixels = Blob(pixels.iter().flat_map(|p| p.to_le_bytes()).collect());
         Frozen { width, height, pixels, film, done }
+    }
+
+    fn link_text(&self) -> Option<String> {
+        self.link.as_ref().map(|(_, u)| u.as_str().chars().take(500).collect())
     }
 
     fn tell(&self, i: Input) {
@@ -1305,9 +1603,27 @@ impl Tab {
             hover: self.link.as_ref().map(|(n, _)| *n),
             scrolls: &self.scrolls,
         };
-        let films = painter.page_at_once(canvas.pixels, (width as i32, height as i32), self.scroll, clip);
+        let size = (width as i32, height as i32);
+        let ground = |counted: bool| match (self.framed, counted) {
+            (true, _) => Ground::Clear,
+            (false, true) => Ground::Counted,
+            (false, false) => Ground::White,
+        };
+        let mut seen = painter.page_at_once(canvas.pixels, size, self.scroll, clip, ground(self.counted));
+        let elsewhere = seen.frames.iter().any(|p| p.remote.is_some());
+        if elsewhere && !self.counted && !self.framed {
+            seen = painter.page_at_once(canvas.pixels, size, self.scroll, clip, Ground::Counted);
+        }
         if clip == area {
-            self.films = films;
+            (self.films, self.places, self.counted) = (seen.films, seen.frames, elsewhere);
+        } else {
+            self.counted |= elsewhere;
+            // Something is somewhere else now, or new.
+            let same = |p: &paint::Place| {
+                let old = self.places.iter().find(|o| o.number == p.number);
+                old.is_some_and(|o| (o.area, o.remote) == (p.area, p.remote))
+            };
+            self.dirty |= !seen.frames.iter().all(same);
         }
         if self.selection.is_none() && self.find.is_none() {
             return;
@@ -1337,6 +1653,14 @@ impl Tab {
             canvas.fill(Rect { x0: px(x), y0: px(y), x1: px(x + w), y1: px(y) + px(h) }, color);
         }
     }
+}
+
+fn parcel_of(m: Mail) -> Parcel {
+    Parcel { bytes: m.bytes.0, ports: m.ports }
+}
+
+fn mail_of(p: Parcel) -> Mail {
+    Mail { bytes: Blob(p.bytes), ports: p.ports }
 }
 
 /// Loads the page's images, reporting at most ten times a second.

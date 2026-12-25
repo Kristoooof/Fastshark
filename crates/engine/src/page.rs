@@ -185,12 +185,17 @@ impl From<Url> for Navigation {
 /// Asks for the document. Which site it belongs to is only known afterwards,
 /// as it may have been moved.
 pub fn request(net: &Net, to: &Navigation) -> Result<Response, Error> {
+    request_for(net, to, None)
+}
+
+/// The same for a page in a frame. `partition` belongs to the page of the tab.
+pub fn request_for(net: &Net, to: &Navigation, partition: Option<&str>) -> Result<Response, Error> {
     // Documents are always asked for again; only equal bytes are shared.
     net.get(&Request {
         url: &to.url,
         kind: Kind::Document,
         referrer: to.referrer.as_ref(),
-        partition: None,
+        partition,
         post: to.post.as_deref(),
         reload: to.reload,
     })
@@ -234,7 +239,7 @@ pub fn open_at(engine: &Engine, r: Response, like: &Url) -> Arc<Page> {
 /// An answer that no server gave.
 pub fn made(url: Url, content_type: &str, body: Vec<u8>) -> Response {
     let content_type = content_type.to_string();
-    Response { url, posted: false, status: 200, content_type, body, fresh_for: Duration::ZERO }
+    Response { url, posted: false, status: 200, content_type, body, fresh_for: Duration::ZERO, framing: Default::default() }
 }
 
 /// A page from markup that did not come from the network.

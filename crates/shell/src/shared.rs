@@ -35,6 +35,20 @@ impl Picture {
         self.copy_part(half, to, to_width, area, area);
     }
 
+    /// Fills `to`, which is `width` wide, where the picture lies in it.
+    pub fn copy_from(&self, half: u8, to: &mut [u32], width: i32, area: Rect) {
+        let from = usize::from(half.min(1)) * self.width as usize * self.height as usize;
+        let (x0, x1) = (area.x0.max(0), area.x1.min(width));
+        if x0 >= x1 {
+            return;
+        }
+        for y in area.y0.max(0)..area.y1 {
+            let at = (y * width + x0) as usize;
+            let Some(row) = to.get_mut(at..at + (x1 - x0) as usize) else { return };
+            self.memory.read(from + (y - area.y0) as usize * self.width as usize + (x0 - area.x0) as usize, row);
+        }
+    }
+
     /// The same, but only what lies in `part` of the larger picture.
     pub fn copy_part(&self, half: u8, to: &mut [u32], to_width: usize, area: Rect, part: Rect) {
         let size = self.width as usize * self.height as usize;

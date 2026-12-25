@@ -76,6 +76,8 @@ pub struct Around {
     pub own: u64,
     pub outer: Vec<(u64, String)>,
     pub name: String,
+    /// It counts as from nowhere.
+    pub alone: bool,
 }
 
 enum Inner {
@@ -198,6 +200,9 @@ pub fn connected(vm: &mut Vm, node: NodeId) {
     let surface = Arc::new(Surface::new(number));
     let picture = Drawing(Arc::new(ImageData::frame(surface.clone())));
     Arc::make_mut(&mut w.session.state).drawings.insert(node, picture);
+    // The layout has to know about it.
+    w.touched.insert(node);
+    (w.view, w.boxes, w.shown) = (None, None, false);
     let lazy = w.doc().attr(node, "loading").is_some_and(|l| l.eq_ignore_ascii_case("lazy"));
     let inner = Inner::Nothing;
     let f = Frame { number, inner, window: None, load: 0, counted: false, lazy, surface, size: (0.0, 0.0) };
@@ -348,7 +353,7 @@ pub fn answered(vm: &mut Vm, number: u64, load: u64, answer: Answer) {
                 prepare(vm, node, make, None);
             }
             Answer::There(id) => {
-                f.surface.show(Shown::Remote(id));
+                f.surface.show(Shown::Remote(id, false));
                 close(vm, node);
                 let window = world(vm).frames.get(&node).and_then(|f| f.window);
                 let args = [Value::Num(id as f64), Value::Num(number as f64)];
@@ -368,6 +373,20 @@ pub fn answered(vm: &mut Vm, number: u64, load: u64, answer: Answer) {
                 repaint(vm);
             }
             Answer::Loaded | Answer::Failed => finished(vm, node),
+        }
+    });
+}
+
+/// The page of another process in the frame with this number lets what is
+/// below shine through, or not.
+pub fn set_clear(vm: &mut Vm, number: u64, clear: bool) {
+    let Some((realm, node)) = frame_by_number(vm, number) else { return };
+    vm.in_realm(realm, |vm| {
+        if let Some(f) = world(vm).frames.get(&node)
+            && let Inner::Remote(id) = f.inner
+        {
+            f.surface.show(Shown::Remote(id, clear));
+            repaint(vm);
         }
     });
 }
@@ -487,6 +506,8 @@ fn show(vm: &mut Vm, node: NodeId, page: Arc<Page>, alias: Option<&'static str>)
         super::set_up(vm, engine.clone(), page.clone(), &setup, sink, inbox);
         let w = world(vm);
         (w.above, w.alias) = (Some(above), alias);
+        // Nobody has seen anything of it so far.
+        w.shown = false;
         if !super::run_prelude(vm, None) {
             return;
         }
@@ -510,9 +531,7 @@ fn show(vm: &mut Vm, node: NodeId, page: Arc<Page>, alias: Option<&'static str>)
 }
 
 fn repaint(vm: &mut Vm) {
-    let w = world(vm);
-    w.wants_frame = true;
-    w.shown = false;
+    (world(vm).sink)(Output::Repaint);
 }
 
 /// The page in a frame has finished loading.
@@ -606,7 +625,7 @@ fn sync(vm: &mut Vm) {
 }
 
 /// The page in use, of which somebody wants to know a size.
-pub fn laid_out(vm: &mut Vm) -> &mut World {
+pub(crate) fn laid_out(vm: &mut Vm) -> &mut World {
     if world(vm).above.is_some() {
         sync(vm);
     }
@@ -737,7 +756,7 @@ fn frame_around(vm: &mut Vm, _: Call) -> Res {
 /// message there.
 fn frame_caller(vm: &mut Vm, _: Call) -> Res {
     let realm = vm.caller();
-    let origin = world_at(vm, realm).map(|w| w.url.origin().ascii_serialization()).unwrap_or_default();
+    let origin = world_at(vm, realm).map(|w| w.origin()).unwrap_or_default();
     let window = vm.global_of(realm).map_or(Value::Null, Value::Obj);
     // Its own objects are only known there.
     let pack = match world_at(vm, realm).map(|w| w.dollar) {
@@ -751,15 +770,46 @@ fn frame_caller(vm: &mut Vm, _: Call) -> Res {
 }
 
 impl World {
+    /// The origin as others see it.
+    fn origin(&self) -> String {
+        match &self.around {
+            Some(a) if a.alone => "null".into(),
+            _ => self.url.origin().ascii_serialization(),
+        }
+    }
+
     /// The number of its frame, or 0 for the main page.
-    fn number_for_others(&self) -> u64 {
+    pub fn number_for_others(&self) -> u64 {
         if self.above.is_some() { self.number } else { 0 }
     }
 }
 
 /// The origin of the page, which one without an address has as well.
 fn frame_origin(vm: &mut Vm, _: Call) -> Res {
-    Ok(text_value(&world(vm).url.origin().ascii_serialization()))
+    Ok(text_value(&world(vm).origin()))
+}
+
+/// `(element, whether)`: tells the page in a frame that it has the whole screen.
+fn frame_screen(vm: &mut Vm, c: Call) -> Res {
+    let on = vm.arg(c, 1).truthy();
+    if let Some(node) = frame_at(vm, c)
+        && let Some(Inner::Local(r)) = world(vm).frames.get(&node).map(|f| &f.inner)
+    {
+        let r = *r;
+        vm.in_realm(r, |vm| hook(vm, "fullscreen", &[Value::Bool(on)]))?;
+    }
+    NOTHING
+}
+
+/// The page in use wants the whole screen, or gives it back. Returns false if
+/// it is in no frame here.
+pub fn wants_screen(vm: &mut Vm, on: bool) -> Res<bool> {
+    let Some(a) = world(vm).above else { return Ok(false) };
+    vm.in_realm(a.realm, |vm| {
+        let e = wrap(vm, a.node);
+        hook(vm, "frameWants", &[e, Value::Bool(on)])
+    })?;
+    Ok(true)
 }
 
 /// `(document, frame, message, origin)`: a message for a window elsewhere.
@@ -843,6 +893,7 @@ pub const NATIVES: &[(&str, u32, Native)] = &[
     ("frameCaller", 0, frame_caller),
     ("frameOrigin", 0, frame_origin),
     ("framePost", 4, frame_post),
+    ("frameScreen", 2, frame_screen),
     ("frameLead", 2, frame_lead),
     ("frameTarget", 2, frame_target),
 ];

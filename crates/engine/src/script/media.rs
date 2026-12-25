@@ -382,7 +382,9 @@ fn film_bar(vm: &mut Vm, c: Call) -> Res {
 /// Asks for the whole screen, or gives it back.
 fn go_full(vm: &mut Vm, c: Call) -> Res {
     let on = vm.arg(c, 0).truthy();
-    (world(vm).sink)(Output::Fullscreen(on));
+    if !super::frames::wants_screen(vm, on)? {
+        (world(vm).sink)(Output::Fullscreen(on));
+    }
     NOTHING
 }
 

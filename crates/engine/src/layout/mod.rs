@@ -1066,7 +1066,8 @@ impl<'a> Ctx<'a> {
     fn replaced(&self, b: &'a BoxNode, natural: (f32, f32), space: Space, e: &Edges) -> Out<'a> {
         let s = &b.style;
         let (nw, nh) = natural;
-        let ratio = if nw > 0.0 && nh > 0.0 { Some(nw / nh) } else { None };
+        // The page in a frame takes any shape.
+        let ratio = if nw > 0.0 && nh > 0.0 && !b.is_frame() { Some(nw / nh) } else { None };
         let ratio = s.aspect_ratio.filter(|_| ratio.is_none()).or(ratio);
         let w = space.forced_w.or_else(|| self.specified_width(b, space.width, e)).map(|w| w - e.horizontal());
         let h = space.forced_h.or_else(|| self.specified_height(s, space.height, e)).map(|h| h - e.vertical());
@@ -1243,7 +1244,7 @@ impl<'a> Ctx<'a> {
             BoxKind::Table(t) => self.table_intrinsic(b, t),
             BoxKind::Image { natural, .. } => {
                 let w = match (s.height.resolve(None), natural) {
-                    (Some(h), (nw, nh)) if *nh > 0.0 => h * nw / nh,
+                    (Some(h), (nw, nh)) if *nh > 0.0 && !b.is_frame() => h * nw / nh,
                     _ => natural.0,
                 };
                 // `max-width: 100%` lets an image shrink to nothing.

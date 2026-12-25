@@ -1,6 +1,7 @@
 //! Without a window: screenshots, memory measurements and the test of the
 //! walls between sites. Pages run in the same processes as in the window.
 
+use crate::frames::{Frames, Wanted};
 use crate::internal;
 use crate::os;
 use crate::profile::Profile;
@@ -42,7 +43,8 @@ struct Tab {
 }
 
 struct Browser {
-    sites: Sites,
+    sites: Arc<Sites>,
+    frames: Frames,
     events: Receiver<Event>,
     screen: Screen,
     next: u64,
@@ -56,8 +58,8 @@ impl Browser {
             let _ = tx.lock().unwrap_or_else(PoisonError::into_inner).send(e);
         };
         let settings = Settings { isolate: o.isolate, console: o.console, patient: true };
-        let sites = Sites::new(Arc::new(engine), settings, Arc::new(sink));
-        Browser { sites, events, screen: Screen::default(), next: 0 }
+        let sites = Arc::new(Sites::new(Arc::new(engine), settings, Arc::new(sink)));
+        Browser { frames: Frames::new(sites.clone()), sites, events, screen: Screen::default(), next: 0 }
     }
 
     /// Opens a page and waits until it is loaded and has been quiet for a
@@ -72,7 +74,8 @@ impl Browser {
             Err(e) => internal::written(url, page::error_html(url, &e.to_string())),
         };
         let site = self.sites.get(&document.url, id)?;
-        self.screen.give_to(Some(&site), w, h);
+        self.screen.give_to(id, Some(&site), w, h);
+        let address = document.url.clone();
         let open = Open {
             tab: id,
             doc: 1,
@@ -89,14 +92,54 @@ impl Browser {
             history: 1,
             scripts: !o.no_scripts,
             kept: Default::default(),
+            around: None,
         };
         self.sites.open(&site, open);
         let mut tab = Tab { id, site, look: Look::default() };
-        self.wait(&mut tab, o)?;
+        self.wait(&mut tab, o, &address)?;
         Ok(tab)
     }
 
-    fn wait(&mut self, tab: &mut Tab, o: &Options) -> Result<(), String> {
+    /// A page in a frame has something to say.
+    fn frame_message(&mut self, site: u64, m: ToBrowser, console: bool) {
+        match m {
+            ToBrowser::Frame { tab, doc, buffer, half, holes, clear, .. } => {
+                self.frames.frame(site, tab, doc, buffer, half, &holes, clear);
+            }
+            ToBrowser::Look { tab, doc, look } => drop(self.frames.set_look(site, tab, doc, look)),
+            ToBrowser::Port { port, parcel } => self.frames.port(site, port, parcel),
+            ToBrowser::Event { tab, doc, event } => {
+                for w in self.frames.event(site, tab, doc, event) {
+                    match w {
+                        Wanted::Event(_, TabEvent::Log { level, text }) if console => println!("[{level}] {text}"),
+                        Wanted::Full(_, frame, on) => self.frames.set_full(frame, on),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Looks after one event, for a tab that is loaded.
+    fn handle(&mut self, e: Event, tab: &mut Tab) {
+        match e.what {
+            What::Framed(a) => self.frames.arrived(*a),
+            What::Gone => self.frames.gone(e.site),
+            What::Message(m, _ticket) => match *m {
+                m if m.is_of_frame() => self.frame_message(e.site, m, false),
+                ToBrowser::Frame { tab, doc, buffer, half, holes, .. } => {
+                    self.screen.frame(e.site, tab, doc, buffer, half);
+                    self.frames.holes(tab, &holes);
+                }
+                ToBrowser::Look { tab: id, look, .. } if id == tab.id => tab.look = look,
+                ToBrowser::Event { tab, doc, event } => drop(self.frames.event(e.site, tab, doc, event)),
+                _ => {}
+            },
+        }
+    }
+
+    fn wait(&mut self, tab: &mut Tab, o: &Options, url: &Url) -> Result<(), String> {
         let (start, mut loaded, mut scripted) = (Instant::now(), false, false);
         // Animations may go on for ever: only so much time for pictures alone.
         let mut last = Instant::now();
@@ -111,13 +154,23 @@ impl Browser {
             };
             let Ok(e) = self.events.recv_timeout(wait) else { break };
             let m = match e.what {
+                What::Framed(a) => {
+                    self.frames.arrived(*a);
+                    continue;
+                }
+                What::Message(m, _) if m.is_of_frame() => {
+                    self.frame_message(e.site, *m, o.console);
+                    last = Instant::now();
+                    continue;
+                }
                 What::Gone if e.site == tab.site.id => return Err("az oldal folyamata összeomlott".into()),
                 What::Message(m, _ticket) if e.site == tab.site.id => *m,
                 _ => continue,
             };
             match m {
-                ToBrowser::Frame { tab: id, doc, buffer, half, .. } => {
+                ToBrowser::Frame { tab: id, doc, buffer, half, holes, .. } => {
                     self.screen.frame(e.site, id, doc, buffer, half);
+                    self.frames.holes(id, &holes);
                     if loaded && last.elapsed() > enough {
                         break;
                     }
@@ -128,7 +181,11 @@ impl Browser {
                     continue;
                 }
                 ToBrowser::Event { tab: id, event, .. } if id == tab.id => match event {
-                    TabEvent::Opened { scripted: s } => scripted = s,
+                    TabEvent::Opened { scripted: s } => {
+                        self.frames.begin(id, &tab.site, 1, url);
+                        self.frames.set_scale(id, o.scale);
+                        scripted = s;
+                    }
                     TabEvent::Loaded => loaded = true,
                     TabEvent::Fullscreen(on) => tab.site.tab(tab.id, TabInput::Fullscreen(on)),
                     TabEvent::Log { level, text } => println!("[{level}] {text}"),
@@ -138,6 +195,7 @@ impl Browser {
                         }
                         tab.site.tab(tab.id, TabInput::Answer { id, value: Some(value) });
                     }
+                    event if event.is_about_frames() => drop(self.frames.event(e.site, id, 1, event)),
                     TabEvent::Navigate { url, .. } if o.console => println!("[navigate] {url}"),
                     _ => {}
                 },
@@ -151,7 +209,9 @@ impl Browser {
     fn picture(&self, tab: &Tab, w: u32, h: u32) -> Option<Vec<u32>> {
         let mut pixels = vec![0u32; w as usize * h as usize];
         let (p, half) = self.screen.of(tab.id, 1)?;
-        p.copy(half, &mut pixels, w as usize, Rect::new(0, 0, w as i32, h as i32));
+        let all = Rect::new(0, 0, w as i32, h as i32);
+        p.copy(half, &mut pixels, w as usize, all);
+        self.frames.compose(tab.id, &mut pixels, w as i32, (0, 0), all, true);
         Some(pixels)
     }
 
@@ -199,9 +259,26 @@ fn serve() -> std::io::Result<u16> {
             let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
             let mut request = [0; 2048];
             let _ = s.read(&mut request);
+            let request = String::from_utf8_lossy(&request);
+            let path = request.split_ascii_whitespace().nth(1).unwrap_or_default();
             let body = "<!doctype html><title>Próba</title><body style='background:#0a0'><p id=p>0</p>\
                 <script>let n = 0; onclick = () => { document.body.style.background = '#00a'; \
                 document.title = 'Él ' + ++n + ' ' + (document.cookie = 'k=1', document.cookie) }</script>";
+            let around = format!(
+                "<!doctype html><title>Kívül</title><body style='margin:0'><script>onmessage = e => document.title += \
+                 e.data + (e.origin === 'http://localhost:{port}')</script><iframe src='http://localhost:{port}/benn' \
+                 style='display:block;border:0;width:300px;height:200px'></iframe>"
+            );
+            let inside = "<!doctype html><title>Benn</title><body style='background:#a00'><script>\
+                document.cookie = 'titok=1'; parent.postMessage(' belülről ' + document.cookie + ' ', '*'); \
+                onclick = () => { document.body.style.background = '#00a'; parent.postMessage(' kattintás ', '*') }</script>";
+            let cookie = "<!doctype html><title>x</title><script>document.title = 'Süti: ' + document.cookie</script>";
+            let body = match path {
+                "/kivul" => &around,
+                "/benn" => inside,
+                "/suti" => cookie,
+                _ => body,
+            };
             let _ = write!(
                 s,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -214,6 +291,36 @@ fn serve() -> std::io::Result<u16> {
 
 /// What `try_escape` says when scripts can be turned into machine code.
 pub const CODE: &str = "gépi kód a szkriptekből";
+
+/// A page with a frame of another site in it.
+fn frames_test(b: &mut Browser, o: &Options, port: u16, check: &mut impl FnMut(&str, bool)) -> Result<(), String> {
+    let url = |s: &str| Url::parse(&format!("http://{s}")).map_err(|e| e.to_string());
+    let mut tab = b.open(&url(&format!("127.0.0.1:{port}/kivul"))?, o)?;
+    let (w, h) = o.pixels()?;
+    let color = |b: &Browser, t: &Tab| b.picture(t, w, h).map_or(0, |p| p[(50 * w + 50) as usize] & 0xFF_FFFF);
+    let until = |b: &mut Browser, tab: &mut Tab, done: &dyn Fn(&Browser, &Tab) -> bool| {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !done(b, tab) && Instant::now() < end {
+            let Ok(e) = b.events.recv_timeout(Duration::from_millis(100)) else { continue };
+            b.handle(e, tab);
+        }
+        done(b, tab)
+    };
+    let seen = until(b, &mut tab, &|b, t| color(b, t) == 0xAA_0000 && t.look.title.contains("titok=1 true"));
+    check("a másik webhely kerete látszik, és üzenni tud", seen);
+    let own = tab.site.process();
+    let inside = b.frames.sites_of(tab.id);
+    check("és külön folyamatban fut", !inside.is_empty() && inside.iter().all(|s| s.process() != own));
+    for kind in [fastshark_engine::script::MouseKind::Down, fastshark_engine::script::MouseKind::Up] {
+        let mouse = TabInput::Mouse { n: 0, kind, x: 50.0, y: 50.0, button: 0, modifiers: Default::default() };
+        b.frames.input(tab.id, mouse);
+    }
+    let clicked = until(b, &mut tab, &|b, t| color(b, t) == 0xAA && t.look.title.contains("kattintás true"));
+    check("a kattintás a kerethez jut", clicked);
+    let alone = b.open(&url(&format!("localhost:{port}/suti"))?, o)?;
+    check("a keret sütijét a webhely saját lapja nem látja", !alone.look.title.contains("titok"));
+    Ok(())
+}
 
 /// Tries whether the walls hold: a crash takes only its own site along, and a
 /// process that a page has taken over cannot reach anything.
@@ -247,8 +354,8 @@ pub fn self_test(engine: Engine, o: &Options) -> Result<(), String> {
 
     // The other site goes on: its scripts answer a click and draw.
     let (w, h) = o.pixels()?;
-    b.screen.give_to(Some(&first.site), w, h);
-    let mouse = |kind| TabInput::Mouse { kind, x: 50.0, y: 50.0, button: 0, modifiers: Default::default() };
+    b.screen.give_to(first.id, Some(&first.site), w, h);
+    let mouse = |kind| TabInput::Mouse { n: 0, kind, x: 50.0, y: 50.0, button: 0, modifiers: Default::default() };
     first.site.tab(second.id, TabInput::Visible(false));
     first.site.tab(first.id, TabInput::Visible(true));
     first.site.tab(first.id, mouse(fastshark_engine::script::MouseKind::Down));
@@ -265,7 +372,7 @@ pub fn self_test(engine: Engine, o: &Options) -> Result<(), String> {
                 ToBrowser::Look { tab, look, .. } if tab == first.id => first.look = look,
                 _ => {}
             },
-            What::Gone => {}
+            What::Gone | What::Framed(_) => {}
         }
     }
     check("a többi lap szkriptje közben fut, és rajzol", blue(&b, &first) && first.look.title.starts_with("Él 1"));
@@ -274,6 +381,8 @@ pub fn self_test(engine: Engine, o: &Options) -> Result<(), String> {
     let again = b.open(&other, o);
     let alive = again.as_ref().is_ok_and(|t| t.look.title == "Próba" && t.site.id != victim.site.id);
     check("az összeomlott webhely újra megnyitható", alive);
+
+    frames_test(&mut b, o, port, &mut check)?;
 
     // What would a page do that has taken over its process?
     let secret = std::env::temp_dir().join(format!("fastshark-titok-{}", std::process::id()));

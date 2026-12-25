@@ -93,6 +93,11 @@ pub struct KeptBox {
 }
 
 impl BoxNode {
+    /// Whether it has a page inside.
+    pub fn is_frame(&self) -> bool {
+        matches!(&self.kind, BoxKind::Image { data: Some(d), .. } if d.inner_page().is_some())
+    }
+
     fn new(node: NodeId, style: &Arc<ComputedStyle>, kind: BoxKind) -> Self {
         BoxNode {
             node,

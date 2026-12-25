@@ -74,6 +74,9 @@ pub struct Response {
     pub body: Vec<u8>,
     /// How long other tabs may use this copy without asking again.
     pub fresh_for: Duration,
+    /// What a document says about pages that show it in a frame: the header
+    /// `X-Frame-Options` and the rules of `Content-Security-Policy`.
+    pub framing: (String, String),
 }
 
 /// The network thread and its connections.
@@ -412,13 +415,15 @@ impl Net {
         let mut cross_site = r.referrer.is_some_and(|f| partition(f) != partition(&url));
         for _ in 0..20 {
             let own = partition(&url);
-            let site = if r.kind == Kind::Document { own.as_str() } else { r.partition.unwrap_or(&own) };
+            let site = r.partition.unwrap_or(&own);
+            // The store does not know who may show a page in a frame.
+            let framed = r.kind == Kind::Document && r.partition.is_some();
             let from = Origin {
                 partition: site,
                 cross_site: cross_site || site != own,
-                safe_navigation: r.kind == Kind::Document && post.is_none(),
+                safe_navigation: r.kind == Kind::Document && post.is_none() && site == own,
             };
-            let cached = self.cache.as_ref().filter(|_| post.is_none()).and_then(|c| c.get(site, url.as_str()));
+            let cached = self.cache.as_ref().filter(|_| post.is_none() && !framed).and_then(|c| c.get(site, url.as_str()));
             if let Some(e) = &cached
                 && !r.reload
                 && e.fresh_until > time::now()
@@ -460,6 +465,9 @@ impl Net {
             }
             let content_type = header("content-type");
             if r.kind == Kind::Document && is_file(&content_type, &header("content-disposition"), status) {
+                if framed {
+                    return Err("egy keret nem indíthat letöltést".to_string().into());
+                }
                 let name = file_name(&header("content-disposition"), &url);
                 let total = res.content_length();
                 let body = Body {
@@ -489,6 +497,11 @@ impl Net {
             }
             let mut out = answer(r, url, status, e);
             out.posted = post.is_some();
+            if framed {
+                let all = headers.get_all("content-security-policy");
+                let rules: Vec<_> = all.iter().map(|v| String::from_utf8_lossy(v.as_bytes())).collect();
+                out.framing = (header("x-frame-options"), rules.join(","));
+            }
             if p.fresh.is_none() {
                 out.fresh_for = DEFAULT_FRESH;
             }
@@ -1116,6 +1129,7 @@ fn answer(r: &Request, mut url: Url, status: u16, e: Entry) -> Response {
         content_type: e.content_type,
         body: e.body,
         fresh_for: Duration::from_secs(fresh),
+        framing: Default::default(),
     }
 }
 
@@ -1210,6 +1224,7 @@ fn file(url: &Url) -> Result<Response, String> {
         content_type: content_type.into(),
         body,
         fresh_for: Duration::ZERO,
+        framing: Default::default(),
     })
 }
 
@@ -1280,7 +1295,7 @@ fn data(url: &Url) -> Option<Response> {
     } else {
         content_type.to_string()
     };
-    Some(Response { url: url.clone(), posted: false, status: 200, content_type, body, fresh_for: DEFAULT_FRESH })
+    Some(Response { url: url.clone(), posted: false, status: 200, content_type, body, fresh_for: DEFAULT_FRESH, framing: Default::default() })
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@
 use crate::wire;
 use crate::wire::Blob;
 use fastshark_engine::net::{Answered, CacheMode, Credentials, Manner, Post, Redirect, ReferrerPolicy};
+use fastshark_engine::script::frames::{Address, Around, Limits};
 use fastshark_engine::script::storage::{StoreAnswer, StoreCall};
 use fastshark_engine::script::{DialogKind, MouseKind};
 use fastshark_engine::session::{Key, Modifiers};
@@ -18,15 +19,23 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub enum ToSite {
     Hello(Box<Hello>),
-    /// Where to draw: two pictures of this size, in shared memory.
+    /// Where to draw a page: two pictures of this size, in shared memory.
     Buffer {
+        tab: u64,
         id: u32,
         width: u32,
         height: u32,
         handle: u64,
     },
-    /// None of the tabs is visible any more.
-    NoBuffer,
+    /// Nobody sees this page any more.
+    NoBuffer {
+        tab: u64,
+    },
+    /// Something was sent to a port that this process gave away.
+    Port {
+        port: u64,
+        parcel: Mail,
+    },
     /// Where to put sound: a ring in shared memory. No rate means no device.
     Sound {
         rate: u32,
@@ -69,9 +78,17 @@ pub enum ToSite {
 }
 
 wire!(enum ToSite {
-    Hello(h), Buffer { id, width, height, handle }, NoBuffer, Sound { rate, handle }, Open(o), Cancel { tab }, Tab { tab, input },
+    Hello(h), Buffer { tab, id, width, height, handle }, NoBuffer { tab }, Port { port, parcel }, Sound { rate, handle }, Open(o), Cancel { tab }, Tab { tab, input },
     Close { tab }, Reply { id, answer }, Socket { id, event }, Report { id }, Ping, Crash, TryEscape { file, address, other },
 });
+
+/// A message of a script, with the numbers of the ports that go along.
+#[derive(Clone, Debug)]
+pub struct Mail {
+    pub bytes: Blob,
+    pub ports: Vec<u64>,
+}
+wire!(struct Mail { bytes, ports });
 
 /// See [`fastshark_engine::depot::FileCall`].
 #[derive(Debug)]
@@ -139,12 +156,53 @@ pub struct Open {
     pub scripts: bool,
     /// What the user had done before the page was frozen.
     pub kept: Blob,
+    /// Set for a page in a frame of another one.
+    pub around: Option<Around>,
 }
 
 wire!(struct Open {
     tab, doc, url, posted, status, content_type, body, viewport, scale, visible, scroll, referrer, history, scripts,
-    kept,
+    kept, around,
 });
+wire!(struct Around { own, outer, name, alone });
+
+/// A frame that asks for a page.
+#[derive(Debug)]
+pub struct Wish {
+    /// How the process calls the frame, and this load.
+    pub number: u64,
+    pub load: u64,
+    pub url: Url,
+    pub post: Option<Post>,
+    pub text: Option<String>,
+    pub name: String,
+    pub limits: Limits,
+    pub size: (f32, f32),
+}
+wire!(struct Wish { number, load, url, post, text, name, limits, size });
+wire!(struct Limits { alone, no_scripts, no_top });
+
+/// See [`fastshark_engine::script::frames::Answer`].
+#[derive(Clone, Debug)]
+pub enum Framed {
+    Here { url: Url, posted: bool, status: u16, content_type: String, body: Arc<Blob> },
+    There(u64),
+    Loaded,
+    Failed,
+}
+wire!(enum Framed { Here { url, posted, status, content_type, body }, There(id), Loaded, Failed });
+
+/// The place of a frame in a picture, in pixels: left, top, right and bottom,
+/// and the same for the part that can be seen. A frame may have several.
+#[derive(Clone, Copy, Debug)]
+pub struct Hole {
+    pub frame: u64,
+    /// See [`fastshark_engine::paint::Place::below`].
+    pub below: Option<u32>,
+    pub area: ((i32, i32), (i32, i32)),
+    pub clip: ((i32, i32), (i32, i32)),
+}
+wire!(struct Hole { frame, below, area, clip });
 
 #[derive(Clone, Debug)]
 pub enum TabInput {
@@ -152,6 +210,8 @@ pub enum TabInput {
     Visible(bool),
     /// Position in CSS pixels.
     Mouse {
+        /// Tells it apart, for `TabEvent::Pass`.
+        n: u64,
         kind: MouseKind,
         x: f32,
         y: f32,
@@ -160,6 +220,7 @@ pub enum TabInput {
     },
     /// Scrolls whatever is under the mouse.
     Wheel {
+        n: u64,
         x: f32,
         y: f32,
         dy: f32,
@@ -205,13 +266,27 @@ pub enum TabInput {
     Fullscreen(bool),
     /// Asks for `TabEvent::Frozen`.
     Freeze,
+    /// About the page for a frame: its number, that of the load, and the news.
+    Framed(u64, u64, Framed),
+    /// A message for a window: the number of its frame or 0, who sent it, and
+    /// the origin of that.
+    Posted {
+        to: u64,
+        from: Address,
+        origin: String,
+        mail: Mail,
+    },
+    /// The page in the frame with this number has the whole screen, or not.
+    FrameFull(u64, bool),
+    /// The page in the frame with this number is transparent, or not.
+    FrameClear(u64, bool),
 }
 
 wire!(enum TabInput {
-    Viewport(v, s), Visible(v), Mouse { kind, x, y, button, modifiers }, Wheel { x, y, dy, modifiers }, ScrollBy(y),
+    Viewport(v, s), Visible(v), Mouse { n, kind, x, y, button, modifiers }, Wheel { n, x, y, dy, modifiers }, ScrollBy(y),
     Key(k), KeyUp(k), Paste(s), Copy { cut }, SelectAll, Went { url, state, scroll }, HistoryLength(n),
     Stored { key, old, new, url }, Find(s), FindStep(s), FindEnd, Selected, Answer { id, value }, Shown, Fullscreen(on),
-    Freeze,
+    Freeze, Framed(n, l, a), Posted { to, from, origin, mail }, FrameFull(n, on), FrameClear(n, on),
 });
 
 /// From the process of a site to the browser.
@@ -226,6 +301,11 @@ pub enum ToBrowser {
         /// The only place that differs from the picture before: left, top,
         /// right and bottom.
         changed: Option<((i32, i32), (i32, i32))>,
+        /// Frames whose pictures other processes make. There, the upper eight
+        /// bits of a pixel say how much of it lies above of the frame.
+        holes: Vec<Hole>,
+        /// The page has no background of its own.
+        clear: bool,
     },
     Look {
         tab: u64,
@@ -236,6 +316,11 @@ pub enum ToBrowser {
         tab: u64,
         doc: u64,
         event: TabEvent,
+    },
+    /// Something for a port that another process has.
+    Port {
+        port: u64,
+        parcel: Mail,
     },
     /// The process chooses the number, which only means something to itself.
     Socket {
@@ -266,7 +351,7 @@ pub enum ToBrowser {
 }
 
 wire!(enum ToBrowser {
-    Frame { tab, doc, buffer, half, changed }, Look { tab, doc, look }, Event { tab, doc, event }, Call { id, call },
+    Frame { tab, doc, buffer, half, changed, holes, clear }, Port { port, parcel }, Look { tab, doc, look }, Event { tab, doc, event }, Call { id, call },
     Took { id, bytes }, Report { id, report }, Socket { id, action }, Pong, Sound(on), Confined(yes), Escaped(l),
 });
 
@@ -360,13 +445,58 @@ pub enum TabEvent {
     /// A film is playing.
     Awake(bool),
     Frozen(Frozen),
+    /// A frame needs a page.
+    Frame(Wish),
+    /// The frame with this number has this size now.
+    FrameSize(u64, f32, f32),
+    FrameGone(u64),
+    /// A message for a window elsewhere; `from` is a frame of this page or 0.
+    Post {
+        to: Address,
+        from: u64,
+        mail: Mail,
+        origin: String,
+    },
+    /// Another page for a window elsewhere.
+    Lead(u64, Url, Option<Post>),
+    /// What the mouse did (its number) concerns this frame.
+    Pass(u64, u64),
+    /// The mouse has left this frame.
+    Left(u64),
+    /// The page did not need the wheel; the one around it may.
+    Unscrolled(f32),
+}
+
+impl TabEvent {
+    /// Whether `Frames` looks after it.
+    pub fn is_about_frames(&self) -> bool {
+        use TabEvent::*;
+        matches!(
+            self,
+            Frame(_) | FrameSize(..) | FrameGone(_) | Post { .. } | Lead(..) | Pass(..) | Left(_) | Unscrolled(_)
+        )
+    }
+}
+
+impl ToBrowser {
+    /// Whether it comes from a page in a frame.
+    pub fn is_of_frame(&self) -> bool {
+        match self {
+            ToBrowser::Frame { tab, .. } | ToBrowser::Look { tab, .. } | ToBrowser::Event { tab, .. } => {
+                *tab >= crate::frames::FIRST
+            }
+            ToBrowser::Port { .. } => true,
+            _ => false,
+        }
+    }
 }
 
 wire!(enum TabEvent {
     Opened { scripted }, Refresh(s, u), Navigate { url, post, replace, new_tab }, Reload,
     Entry { url, state, replace }, Go(n), Copy(s), Selected(s), Message(s), Dialog { id, kind, text, value },
     Log { level, text }, Stored { key, old, new }, Loaded, Fullscreen(on), Awake(on),
-    Frozen(f),
+    Frozen(f), Frame(w), FrameSize(n, w, h), FrameGone(n), Post { to, from, mail, origin }, Lead(n, u, p), Pass(n, f), Left(f),
+    Unscrolled(d),
 });
 
 /// Something only the browser can do. `page` is checked: it has to belong to

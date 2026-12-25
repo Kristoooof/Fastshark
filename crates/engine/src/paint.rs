@@ -165,6 +165,9 @@ pub struct Place {
     /// Set if another process draws what is inside. Then the pixels there have
     /// the coverage of what lies above in their upper eight bits.
     pub remote: Option<u64>,
+    /// The colour below of it, if there is only one. Then the pixels only have
+    /// what is above, and otherwise both.
+    pub below: Option<u32>,
     pub area: Rect,
     /// The part that can be seen.
     pub clip: Rect,
@@ -210,13 +213,20 @@ impl<'a> Canvas<'a> {
     }
 
     /// Nothing lies above of these pixels so far. Only layers know about that.
-    fn open(&mut self, r: Rect) {
+    /// Returns the colour that they had, if it was one; without `clear` nobody
+    /// needs to know another one.
+    fn open(&mut self, r: Rect, clear: bool) -> Option<u32> {
         let r = r.intersect(self.clip);
-        if self.layer && !r.is_empty() {
-            for y in r.y0..r.y1 {
-                self.row(y, r.x0, r.x1).iter_mut().for_each(|p| *p &= 0x00FF_FFFF);
-            }
+        if !self.layer || r.is_empty() {
+            return None;
         }
+        let first = *self.pixel(r.x0, r.y0);
+        let same = first >> 24 == 255 && (r.y0..r.y1).all(|y| self.row(y, r.x0, r.x1).iter().all(|p| *p == first));
+        let mask = if same || !clear { 0 } else { 0x00FF_FFFF };
+        for y in r.y0..r.y1 {
+            self.row(y, r.x0, r.x1).iter_mut().for_each(|p| *p &= mask);
+        }
+        if same || !clear { Some(first & 0x00FF_FFFF) } else { None }
     }
 
     pub fn fill(&mut self, r: Rect, c: Color) {
@@ -739,7 +749,7 @@ impl Painter<'_> {
         }
         let mut frames: Vec<Place> = Vec::new();
         for f in all.frames {
-            match frames.iter_mut().find(|o| o.number == f.number) {
+            match frames.iter_mut().find(|o| o.number == f.number && o.remote.is_none()) {
                 Some(o) => o.clip = o.clip.union(f.clip),
                 None => frames.push(f),
             }
@@ -963,8 +973,8 @@ impl Pass<'_> {
         }
         for p in frames {
             // What is above of it in here is lost, but not the page inside.
-            canvas.open(p.clip);
-            canvas.frames.push(p);
+            let below = canvas.open(p.clip, true);
+            canvas.frames.push(Place { below, ..p });
         }
     }
 
@@ -1205,12 +1215,12 @@ impl Pass<'_> {
     /// Paints the page in a frame, or leaves room for it.
     fn inner_page(&self, canvas: &mut Canvas, s: &Surface, r: Rect, opacity: f32) {
         let clip = r.intersect(canvas.clip);
-        let mut place = Place { number: s.number, remote: None, area: r, clip };
+        let mut place = Place { number: s.number, remote: None, below: None, area: r, clip };
         match s.shown() {
             Shown::Nothing => return,
-            Shown::Remote(id) => {
+            Shown::Remote(id, clear) => {
                 place.remote = Some(id);
-                canvas.open(clip);
+                place.below = canvas.open(clip, clear);
             }
             Shown::Local(shot) if canvas.depth < MAX_DEPTH => {
                 let painter = Painter {

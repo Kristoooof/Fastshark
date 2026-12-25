@@ -5,6 +5,7 @@
 
 mod app;
 mod chrome;
+mod frames;
 mod freeze;
 mod headless;
 mod internal;
