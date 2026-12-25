@@ -193,37 +193,63 @@ pub struct Selector {
     pub specificity: u32,
     pub pseudo: Option<Pseudo>,
     pub reach: Reach,
-    /// What has to be above a matching element.
-    above: Above,
+    pub needs: Needs,
 }
 
 /// A set of names that may claim to have one that it has not.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Above([u64; 4]);
+pub struct Names([u64; 16]);
 
-impl Above {
-    fn add(&mut self, kind: u8, name: &str) {
-        let mut h = FastHasher::default();
-        h.write_u8(kind);
-        h.write(name.as_bytes());
-        let h = h.finish();
-        for bit in [h & 255, h >> 8 & 255] {
-            self.0[bit as usize / 64] |= 1 << (bit % 64);
-        }
+impl Names {
+    pub fn add(&mut self, feature: u64) {
+        self.0[feature as usize % 1024 / 64] |= 1 << (feature % 64);
     }
 
     /// Everything around the children of `id`, if `self` is around `id`.
-    pub fn inside(mut self, doc: &Document, id: NodeId) -> Above {
-        self.add(b't', doc.tag(id).unwrap_or_default());
-        if let Some(i) = doc.attr(id, "id") {
-            self.add(b'#', i);
-        }
-        doc.attr(id, "class").iter().flat_map(|c| c.split_ascii_whitespace()).for_each(|c| self.add(b'.', c));
+    pub fn inside(mut self, doc: &Document, id: NodeId) -> Names {
+        names_of(doc, id, |f| self.add(f));
         self
     }
 
-    fn has(&self, all: &Above) -> bool {
-        self.0.iter().zip(all.0).all(|(a, b)| a & b == b)
+    fn has<const N: usize>(&self, all: &[u16; N]) -> bool {
+        all.iter().all(|n| *n == NOTHING || self.0[*n as usize / 64] >> (n % 64) & 1 == 1)
+    }
+}
+
+/// The names by which rules find an element: tag, id and classes.
+pub fn names_of(doc: &Document, id: NodeId, mut f: impl FnMut(u64)) {
+    f(feature(b't', doc.tag(id).unwrap_or_default()));
+    if let Some(i) = doc.attr(id, "id") {
+        f(feature(b'#', i));
+    }
+    doc.attr(id, "class").iter().flat_map(|c| c.split_ascii_whitespace()).for_each(|c| f(feature(b'.', c)));
+}
+
+const NOTHING: u16 = u16::MAX;
+
+/// A few names without which a selector cannot match. Most rules that seem to
+/// be about an element fail here, which takes no look at the rule.
+#[derive(Clone, Copy, Debug)]
+pub struct Needs {
+    own: [u16; 2],
+    above: [u16; 4],
+}
+
+impl Default for Needs {
+    fn default() -> Needs {
+        Needs { own: [NOTHING; 2], above: [NOTHING; 4] }
+    }
+}
+
+impl Needs {
+    pub fn met(&self, own: &Names, above: &Names) -> bool {
+        own.has(&self.own) && above.has(&self.above)
+    }
+}
+
+fn need<const N: usize>(all: &mut [u16; N], feature: u64) {
+    if let Some(free) = all.iter_mut().find(|n| **n == NOTHING) {
+        *free = (feature % 1024) as u16;
     }
 }
 
@@ -238,14 +264,6 @@ pub enum Reach {
     Slotted(Vec<Selector>),
     /// Into the shadow tree of an element, to its parts of these names.
     Part(Vec<Box<str>>),
-}
-
-/// The most selective feature of the rightmost compound; rules are bucketed by it.
-pub enum Key<'a> {
-    Id(&'a str),
-    Class(&'a str),
-    Tag(&'a str),
-    Any,
 }
 
 /// Parses a selector list. Invalid lists yield `None`, as the whole rule is dropped.
@@ -384,7 +402,12 @@ impl<'a> Parser<'a> {
         if matches!(reach, Reach::Own) && parts[0].1.iter().any(Simple::is_host) {
             reach = Reach::Host;
         }
-        let mut above = Above::default();
+        let mut needs = Needs::default();
+        // The first of these is where the rule is looked up.
+        let mut own: Vec<_> = parts[0].1.iter().filter_map(Simple::feature).collect();
+        own.sort_by_key(|f| f.0);
+        own.iter().skip(1).for_each(|f| need(&mut needs.own, f.1));
+        let mut above = Vec::new();
         for (comb, simple) in parts.iter().skip(1) {
             match comb {
                 Combinator::Descendant | Combinator::Child => {}
@@ -392,16 +415,11 @@ impl<'a> Parser<'a> {
                 // which is above this one as well.
                 Combinator::NextSibling | Combinator::LaterSibling => continue,
             }
-            for s in simple {
-                match s {
-                    Simple::Tag(t) => above.add(b't', t),
-                    Simple::Id(i) => above.add(b'#', i),
-                    Simple::Class(c) => above.add(b'.', c),
-                    _ => {}
-                }
-            }
+            above.extend(simple.iter().filter_map(Simple::feature).filter(|f| f.0 < ATTRIBUTE));
         }
-        Some(Selector { parts, specificity, pseudo, reach, above })
+        above.sort_by_key(|f| f.0);
+        above.iter().for_each(|f| need(&mut needs.above, f.1));
+        Some(Selector { parts, specificity, pseudo, reach, needs })
     }
 
     fn compound(&mut self, spec: &mut u32, pseudo: &mut Option<Pseudo>) -> Option<Vec<Simple>> {
@@ -702,17 +720,10 @@ fn an_plus_b(s: &str) -> Option<(i32, i32)> {
 }
 
 impl Selector {
-    pub fn key(&self) -> Key<'_> {
-        let mut best = Key::Any;
-        for s in &self.parts[0].1 {
-            match s {
-                Simple::Id(i) => return Key::Id(i),
-                Simple::Class(c) if !matches!(best, Key::Class(_)) => best = Key::Class(c),
-                Simple::Tag(t) if matches!(best, Key::Any) => best = Key::Tag(t),
-                _ => {}
-            }
-        }
-        best
+    /// The rarest name of the rightmost compound; rules are looked up by it.
+    pub fn key(&self) -> Option<u64> {
+        let all = self.parts[0].1.iter().filter_map(Simple::feature).filter(|f| f.0 < ATTRIBUTE);
+        all.min_by_key(|f| f.0).map(|f| f.1)
     }
 
     /// Whether hovering or focusing `node` could change what this matches.
@@ -740,7 +751,7 @@ impl Selector {
     /// Something about the element alone.
     fn of(s: Simple) -> Selector {
         let parts = vec![(Combinator::Descendant, vec![s])];
-        Selector { parts, specificity: CLASS, pseudo: None, reach: Reach::Own, above: Above::default() }
+        Selector { parts, specificity: CLASS, pseudo: None, reach: Reach::Own, needs: Needs::default() }
     }
 
     /// `reach` is that of the rightmost part. Inside of a `:has()` everything
@@ -789,7 +800,7 @@ impl Selector {
                     specificity: 0,
                     pseudo: None,
                     reach: Reach::Own,
-                    above: Above::default(),
+                    needs: Needs::default(),
                 };
                 for s in simple {
                     let Simple::Has(l) = s else { continue };
@@ -813,11 +824,6 @@ impl Selector {
             Simple::Tag(_) | Simple::Id(_) | Simple::Class(_) => s.matches(doc, id, state),
             _ => true,
         })
-    }
-
-    /// Whether it is worth a closer look, given what is above the element.
-    pub fn may_match(&self, around: &Above) -> bool {
-        around.has(&self.above)
     }
 
     pub fn is_dynamic(&self) -> bool {
@@ -912,7 +918,20 @@ pub fn has_class(classes: &str, class: &str) -> bool {
     classes.split_ascii_whitespace().any(|c| c == class)
 }
 
+const ATTRIBUTE: u8 = 3;
+
 impl Simple {
+    /// The name that it asks for, after how rare such names are.
+    fn feature(&self) -> Option<(u8, u64)> {
+        match self {
+            Simple::Id(i) => Some((0, feature(b'#', i))),
+            Simple::Class(c) => Some((1, feature(b'.', c))),
+            Simple::Tag(t) => Some((2, feature(b't', t))),
+            Simple::Attr { name, .. } => Some((ATTRIBUTE, feature(b'[', name))),
+            _ => None,
+        }
+    }
+
     fn is_host(&self) -> bool {
         match self {
             Simple::Host(_) | Simple::HostContext(_) => true,

@@ -6,7 +6,7 @@ use crate::css::effects::{Clip, Filter, Matrix, Shadow, Transform};
 use crate::css::grid::Line;
 use crate::css::motion::{Keyframes, Motion};
 use crate::css::property::*;
-use crate::css::selector::{Above, Pseudo, Reach, Selector, has_class};
+use crate::css::selector::{self, Names, Pseudo, Reach, Selector, has_class};
 use crate::css::sheet::{Stylesheet, Viewport, parse_declarations};
 use crate::css::syntax::scan_until;
 use crate::css::values::{Lp, UnitContext};
@@ -17,6 +17,7 @@ use crate::motion::{self, Animator};
 use crate::state::State;
 use std::cell::RefCell;
 use std::cmp::Reverse;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 /// Counter names with a value or step.
@@ -610,6 +611,9 @@ pub struct Scopes {
     pub shadows: HashMap<NodeId, Vec<Arc<Stylesheet>>>,
 }
 
+type Found = (Option<Pseudo>, Rc<Matches>);
+
+#[derive(Default)]
 struct Matches {
     ua: Vec<Match>,
     author: Vec<Match>,
@@ -623,7 +627,9 @@ struct Cascade<'a> {
     own: HashMap<NodeId, Vec<u32>>,
     flat: &'a Flat,
     /// Names around the children of the elements so far.
-    around: HashMap<NodeId, Above>,
+    around: HashMap<NodeId, Names>,
+    /// The element that was looked at last, and its rules.
+    found: (Option<NodeId>, Vec<Found>),
     viewport: Viewport,
     state: &'a State,
     rem: f32,
@@ -690,6 +696,7 @@ impl<'a> Sheets<'a> {
             own: self.own.clone(),
             flat,
             around: HashMap::default(),
+            found: Default::default(),
             viewport,
             state,
             rem: 16.0,
@@ -1101,11 +1108,11 @@ impl<'a> Cascade<'a> {
     }
 
     /// Names above an element, in its own tree.
-    fn above(&mut self, id: NodeId) -> Above {
+    fn above(&mut self, id: NodeId) -> Names {
         let doc = self.doc;
         let mut open = Vec::new();
         let mut at = doc.parent_element(id);
-        let mut above = Above::default();
+        let mut above = Names::default();
         while let Some(p) = at {
             if let Some(a) = self.around.get(&p) {
                 above = *a;
@@ -1121,35 +1128,63 @@ impl<'a> Cascade<'a> {
         above
     }
 
-    fn collect(&mut self, id: NodeId, pseudo: Option<Pseudo>) -> Matches {
+    /// The rules for an element, or for one of its pseudo-elements.
+    fn collect(&mut self, id: NodeId, pseudo: Option<Pseudo>) -> Rc<Matches> {
+        if self.found.0 != Some(id) {
+            let found = self.find_rules(id).into_iter().map(|(p, m)| (p, Rc::new(m))).collect();
+            self.found = (Some(id), found);
+        }
+        self.found.1.iter().find(|m| m.0 == pseudo).map(|m| m.1.clone()).unwrap_or_default()
+    }
+
+    /// The rules for an element and each of its pseudo-elements.
+    fn find_rules(&mut self, id: NodeId) -> Vec<(Option<Pseudo>, Matches)> {
         let above = self.above(id);
-        let tag = self.doc.tag(id).unwrap_or_default();
-        let (eid, class) = (self.doc.attr(id, "id"), self.doc.attr(id, "class"));
-        let doc = self.doc;
-        let run = |sheet: &Stylesheet, order: usize, index: u32, out: &mut Vec<Match>| {
-            sheet.candidates(tag, eid, class, |r, s| {
+        let (doc, state) = (self.doc, self.state);
+        let (mut keys, mut own) = (Vec::with_capacity(8), Names::default());
+        selector::names_of(doc, id, |f| {
+            if !keys.contains(&f) {
+                keys.push(f);
+            }
+            own.add(f);
+        });
+        doc.attrs(id).for_each(|a| own.add(selector::feature(b'[', a.0)));
+        state.attrs_of(id).for_each(|a| own.add(selector::feature(b'[', a)));
+        let mut all: Vec<(Option<Pseudo>, Matches)> = vec![(None, Matches::default())];
+        let place = |all: &mut Vec<(Option<Pseudo>, Matches)>, pseudo| {
+            all.iter().position(|a| a.0 == pseudo).unwrap_or_else(|| {
+                all.push((pseudo, Matches::default()));
+                all.len() - 1
+            })
+        };
+        let mut run = |sheet: &Stylesheet, order: usize, index: u32| {
+            sheet.candidates(&keys, &own, &above, |r, s, pseudo| {
                 let rule = &sheet.rules[r as usize];
                 let sel = &rule.selectors[s as usize];
-                if sel.pseudo == pseudo
-                    && sel.may_match(&above)
-                    && sheet.applies(rule, self.viewport)
-                    && sel.matches(doc, id, self.state)
-                {
+                if sheet.applies(rule, self.viewport) && sel.matches(doc, id, state) {
                     let (layer, specificity, order) = (rule.layer, sel.specificity, order as u32);
+                    let i = place(&mut all, pseudo);
+                    let out = if index == u32::MAX { &mut all[i].1.ua } else { &mut all[i].1.author };
                     out.push(Match { context: 1, layer, specificity, order, sheet: index, rule: r });
                 }
             });
         };
-        let mut m = Matches { ua: Vec::new(), author: Vec::new() };
-        run(user_agent_sheet(), 0, 0, &mut m.ua);
+        run(user_agent_sheet(), 0, u32::MAX);
         let tree = if doc.has_shadows() { doc.top(id) } else { Document::ROOT };
         for (i, s) in self.own.get(&tree).into_iter().flatten().enumerate() {
-            run(self.sheets[*s as usize], i, *s, &mut m.author);
+            run(self.sheets[*s as usize], i, *s);
         }
         if doc.has_shadows() {
-            self.collect_crossing(id, tree, pseudo, &mut m.author);
+            for p in [None, Some(Pseudo::Before), Some(Pseudo::After), Some(Pseudo::DetailsContent)] {
+                let mut more = Vec::new();
+                self.collect_crossing(id, tree, p, &mut more);
+                if !more.is_empty() {
+                    let i = place(&mut all, p);
+                    all[i].1.author.append(&mut more);
+                }
+            }
         }
-        for list in [&mut m.ua, &mut m.author] {
+        for list in all.iter_mut().flat_map(|a| [&mut a.1.ua, &mut a.1.author]).filter(|l| l.len() > 1) {
             list.sort_unstable();
             // Several selectors of one rule may match: the strongest counts.
             let mut seen = Vec::with_capacity(list.len());
@@ -1161,7 +1196,7 @@ impl<'a> Cascade<'a> {
             });
             list.reverse();
         }
-        m
+        all
     }
 
     /// Rules of other trees that reach this element.

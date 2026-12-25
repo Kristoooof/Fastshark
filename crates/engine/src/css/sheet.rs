@@ -3,7 +3,7 @@
 use super::background::{Image, Part};
 use super::motion::{Easing, Keyframe, Keyframes};
 use super::property::{ContentPart, Declaration, Property, parse_declaration};
-use super::selector::{Key, Reach, Selector, Traits, parse_list};
+use super::selector::{Names, Needs, Pseudo, Reach, Selector, Traits, parse_list};
 use super::syntax::{Cv, parse_values, scan_until, split_commas, strip_comments, words};
 use super::values::{Calc, UnitContext, length};
 use crate::fast::HashMap;
@@ -71,13 +71,20 @@ pub struct FontFace {
     pub sources: Vec<String>,
 }
 
-/// `(rule, selector)` pairs by the key of the rightmost compound.
+/// One selector of a rule, with what is asked first.
+#[derive(Debug)]
+struct Candidate {
+    rule: u32,
+    selector: u16,
+    pseudo: Option<Pseudo>,
+    needs: Needs,
+}
+
+/// Selectors by the key of the rightmost compound.
 #[derive(Debug, Default)]
 struct Index {
-    id: HashMap<Box<str>, Vec<(u32, u16)>>,
-    class: HashMap<Box<str>, Vec<(u32, u16)>>,
-    tag: HashMap<Box<str>, Vec<(u32, u16)>>,
-    any: Vec<(u32, u16)>,
+    named: HashMap<u64, Vec<Candidate>>,
+    any: Vec<Candidate>,
 }
 
 /// The environment media queries are evaluated against.
@@ -628,11 +635,14 @@ impl Stylesheet {
                     self.crossing.push(entry);
                     continue;
                 }
+                if sel.pseudo == Some(Pseudo::Other) {
+                    continue;
+                }
+                let (rule, selector) = entry;
+                let c = Candidate { rule, selector, pseudo: sel.pseudo, needs: sel.needs };
                 match sel.key() {
-                    Key::Id(k) => self.index.id.entry(k.into()).or_default().push(entry),
-                    Key::Class(k) => self.index.class.entry(k.into()).or_default().push(entry),
-                    Key::Tag(k) => self.index.tag.entry(k.into()).or_default().push(entry),
-                    Key::Any => self.index.any.push(entry),
+                    Some(k) => self.index.named.entry(k).or_default().push(c),
+                    None => self.index.any.push(c),
                 }
             }
         }
@@ -654,16 +664,14 @@ impl Stylesheet {
         true
     }
 
-    /// Calls `f` with every `(rule, selector)` that could match the element.
-    pub fn candidates(&self, tag: &str, id: Option<&str>, class: Option<&str>, mut f: impl FnMut(u32, u16)) {
-        let mut run = |v: Option<&Vec<(u32, u16)>>| v.into_iter().flatten().for_each(|(r, s)| f(*r, *s));
-        run(Some(&self.index.any));
-        run(self.index.tag.get(tag));
-        if let Some(id) = id {
-            run(self.index.id.get(id));
-        }
-        for c in class.unwrap_or_default().split_ascii_whitespace() {
-            run(self.index.class.get(c));
+    /// Calls `f` with every rule and selector that could match the element with
+    /// these names, or one of its pseudo-elements.
+    pub fn candidates(&self, keys: &[u64], own: &Names, above: &Names, mut f: impl FnMut(u32, u16, Option<Pseudo>)) {
+        let lists = keys.iter().filter_map(|k| self.index.named.get(k));
+        for c in lists.chain([&self.index.any]).flatten() {
+            if c.needs.met(own, above) {
+                f(c.rule, c.selector, c.pseudo);
+            }
         }
     }
 

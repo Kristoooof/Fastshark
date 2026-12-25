@@ -50,6 +50,11 @@ impl State {
         doc.attr(id, name)
     }
 
+    /// Attributes of an element that may not be the ones of the document.
+    pub fn attrs_of(&self, id: NodeId) -> impl Iterator<Item = &'static str> {
+        self.attrs.keys().filter(move |k| k.0 == id).map(|k| k.1)
+    }
+
     /// Elements that differ between two states.
     pub fn differences(&self, other: &State) -> Vec<NodeId> {
         let mut out = Vec::new();
