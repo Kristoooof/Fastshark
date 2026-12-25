@@ -4,7 +4,7 @@
 use icu_casemap::{CaseMapper, CaseMapperBorrowed};
 use icu_properties::props::{
     EmojiModifierBase, EmojiPresentation, GeneralCategory, GeneralCategoryGroup, IdContinue, IdStart,
-    RegionalIndicator, Script,
+    RegionalIndicator, Script, WhiteSpace,
 };
 use icu_properties::script::ScriptWithExtensions;
 use icu_properties::{CodePointMapData, CodePointSetData, CodePointSetDataBorrowed, PropertyParser};
@@ -50,6 +50,8 @@ pub fn property(text: &str) -> Option<Ranges> {
         None => match text {
             "Any" => Some(vec![(0, 0x10_FFFF)]),
             "ASCII" => Some(vec![(0, 127)]),
+            // The parser of the library has forgotten the long name.
+            "White_Space" | "space" => Some(ranges(CodePointSetData::new::<WhiteSpace>().iter_ranges())),
             "Assigned" => {
                 let cn = CodePointMapData::<GeneralCategory>::new();
                 Some(ranges(cn.iter_ranges_for_value_complemented(GeneralCategory::Unassigned)))

@@ -71,7 +71,7 @@ fn generator(vm: &mut Vm, c: Call, mode: i32) -> Res {
     let (this, v) = (vm.this(c), vm.arg(c, 0));
     let state = match &this {
         Value::Obj(o) => match vm.heap.kind(*o) {
-            Kind::Generator(g) => Some((*o, g.state)),
+            Kind::Generator(g) if !g.is_async => Some((*o, g.state)),
             _ => None,
         },
         _ => None,

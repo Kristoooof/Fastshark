@@ -483,7 +483,7 @@ impl Vm {
     fn how_left(&mut self, linked: &Linked, code: i64) -> Left {
         let heat = &linked.heat;
         match code {
-            build::DONE => Left::Done(std::mem::take(&mut self.result)),
+            build::DONE => Left::Done(std::mem::take(&mut *self.result)),
             build::ERROR => Left::Error(self.machine_error.take().unwrap_or_default()),
             build::REFUSED => {
                 self.guessed_wrong(linked);
@@ -537,7 +537,7 @@ impl Vm {
             let f: Entry = std::mem::transmute(entry);
             f(std::ptr::from_mut(self), self.base() * 16, 0, captures)
         };
-        if code == build::DONE { Left::Done(std::mem::take(&mut self.result)) } else { self.how_left(linked, code) }
+        if code == build::DONE { Left::Done(std::mem::take(&mut *self.result)) } else { self.how_left(linked, code) }
     }
 
     /// Goes on with a function that machine code has called directly, and

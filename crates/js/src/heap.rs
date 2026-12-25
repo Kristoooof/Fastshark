@@ -782,8 +782,13 @@ impl Heap {
                     return;
                 }
                 None if object.slots.len() < MAX_SHAPED || matches!(object.kind, Kind::Global) => {
-                    let shape = self.extend(object.shape, key, flags);
+                    let old = object.shape;
+                    let shape = self.extend(old, key, flags);
                     self.changed(o);
+                    if shape == old {
+                        // Somebody may remember that it did not have this.
+                        self.epoch = self.epoch.wrapping_add(1);
+                    }
                     self.debt += size_of::<Value>();
                     let object = self.get_mut(o);
                     object.shape = shape;

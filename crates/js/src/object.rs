@@ -181,6 +181,7 @@ pub enum GeneratorState {
 
 /// A function that can stop in the middle: a generator or an `async` function.
 pub struct Generator {
+    pub is_async: bool,
     pub state: GeneratorState,
     pub frame: Option<Box<SavedFrame>>,
     /// Room for its values the next time it stops.
@@ -481,6 +482,7 @@ pub enum Kind {
     Proxy(Option<(Obj, Obj)>, bool),
     Buffer(Vec<u8>),
     Shared(std::sync::Arc<crate::typed::Shared>),
+    Temporal(Box<crate::builtins::temporal::Thing>),
     Typed(Box<Typed>),
     DataView(Box<Typed>),
     /// All exports of a module.
@@ -497,6 +499,8 @@ pub enum Tag {
     Matches,
     /// `DisposableStack`: the list, and something more once it is closed.
     Disposer,
+    /// The text of `JSON.rawJSON`.
+    RawJson,
     /// `FinalizationRegistry`: the function and a `WeakMap` with the tokens.
     Registry,
     /// `map` and the like of an iterator, see `builtins::helpers`.

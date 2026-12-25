@@ -115,7 +115,11 @@ fn iso(s: &str) -> Option<(f64, Option<f64>)> {
     };
     let year = if matches!(b.first(), Some(b'+' | b'-')) {
         i = 1;
-        digits(&mut i, 6)? * if b[0] == b'-' { -1.0 } else { 1.0 }
+        let year = digits(&mut i, 6)?;
+        if year == 0.0 && b[0] == b'-' {
+            return None;
+        }
+        if b[0] == b'-' { -year } else { year }
     } else {
         digits(&mut i, 4)?
     };
@@ -262,7 +266,10 @@ pub fn install(vm: &mut Vm) {
                 let s = vm.to_str(&s)?.to_text();
                 Ok(Value::Num(clip(vm.parse_date(&s))))
             }),
-            ("UTC", 7, |vm, c| Ok(Value::Num(clip(make(&numbers(vm, c)?))))),
+            ("UTC", 7, |vm, c| {
+                let f = numbers(vm, c)?;
+                Ok(Value::Num(if f.is_empty() { f64::NAN } else { clip(make(&f)) }))
+            }),
         ],
     );
     let p = vm.proto(Proto::Date);
@@ -302,6 +309,7 @@ pub fn install(vm: &mut Vm) {
                 Ok(Value::Num(if t.is_nan() { t } else { 0.0 - vm.offset(t) }))
             }),
             ("setTime", 1, |vm, c| {
+                this_time(vm, c)?;
                 let t = vm.arg(c, 0);
                 let t = clip(vm.to_number(&t)?);
                 store(vm, c, t)
@@ -326,16 +334,27 @@ pub fn install(vm: &mut Vm) {
             ("toDateString", 0, |vm, c| show(vm, c, true, false)),
             ("toTimeString", 0, |vm, c| show(vm, c, false, true)),
             ("toUTCString", 0, to_utc_string),
-            ("toGMTString", 0, to_utc_string),
+            ("setYear", 1, set_year),
             ("toLocaleString", 0, |vm, c| locale(vm, c, true, true)),
             ("toLocaleDateString", 0, |vm, c| locale(vm, c, true, false)),
             ("toLocaleTimeString", 0, |vm, c| locale(vm, c, false, true)),
         ],
     );
+    let key = vm.heap.key("toUTCString");
+    if let Some(f) = vm.heap.find(p, key) {
+        let key = vm.heap.key("toGMTString");
+        vm.define_hidden(p, key, f.value);
+    }
     let f = vm.native("[Symbol.toPrimitive]", 1, |vm, c| {
         let (this, hint) = (vm.this(c), vm.arg(c, 0));
-        let hint = vm.display(&hint);
-        let order = if hint == "number" { [k::VALUE_OF, k::TO_STRING] } else { [k::TO_STRING, k::VALUE_OF] };
+        if !matches!(this, Value::Obj(_)) {
+            return Err(vm.wrong_this("Date.prototype[Symbol.toPrimitive]"));
+        }
+        let order = match &hint {
+            Value::Str(s) if s.is("number") => [k::VALUE_OF, k::TO_STRING],
+            Value::Str(s) if s.is("string") || s.is("default") => [k::TO_STRING, k::VALUE_OF],
+            _ => return Err(vm.type_error("Invalid hint")),
+        };
         for name in order {
             let f = vm.get_v(&this, name)?;
             if vm.is_callable(&f) {
@@ -385,7 +404,7 @@ fn construct(vm: &mut Vm, c: Call) -> Res {
     vm.new_for(c, Proto::Date, Kind::Date(clip(t))).map(Value::Obj)
 }
 
-fn this_time(vm: &mut Vm, c: Call) -> Res<f64> {
+pub fn this_time(vm: &mut Vm, c: Call) -> Res<f64> {
     if let Value::Obj(o) = vm.this(c)
         && let Kind::Date(t) = vm.heap.kind(o)
     {
@@ -429,6 +448,19 @@ fn set(vm: &mut Vm, c: Call, i: usize, n: usize, utc: bool) -> Res {
     store(vm, c, t)
 }
 
+fn set_year(vm: &mut Vm, c: Call) -> Res {
+    let t = this_time(vm, c)?;
+    let y = vm.arg(c, 0);
+    let y = vm.to_number(&y)?;
+    if y.is_nan() {
+        return store(vm, c, y);
+    }
+    let mut f = fields(if t.is_nan() { 0.0 } else { vm.wall_clock(t) });
+    f[0] = if (0.0..=99.0).contains(&y.trunc()) { y.trunc() + 1900.0 } else { y };
+    let t = clip(vm.utc(make(&f[..7])));
+    store(vm, c, t)
+}
+
 fn iso_text(t: f64) -> String {
     let [y, mo, d, h, mi, s, ms, _] = fields(t);
     let year = if (0.0..10_000.0).contains(&y) {
@@ -439,6 +471,10 @@ fn iso_text(t: f64) -> String {
     format!("{year}-{:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{ms:03}Z", mo + 1.0)
 }
 
+fn year_text(y: f64) -> String {
+    format!("{}{:04}", if y < 0.0 { "-" } else { "" }, y.abs())
+}
+
 fn date_text(vm: &Vm, t: f64, date: bool, time: bool) -> String {
     if t.is_nan() {
         return "Invalid Date".into();
@@ -446,7 +482,7 @@ fn date_text(vm: &Vm, t: f64, date: bool, time: bool) -> String {
     let [y, mo, d, h, mi, s, _, w] = fields(vm.wall_clock(t));
     let mut out = Vec::new();
     if date {
-        out.push(format!("{} {} {d:02} {y:04}", &DAYS[w as usize][..3], &MONTHS[mo as usize][..3]));
+        out.push(format!("{} {} {d:02} {}", &DAYS[w as usize][..3], &MONTHS[mo as usize][..3], year_text(y)));
     }
     if time {
         let o = vm.offset(t);
@@ -469,7 +505,7 @@ fn to_utc_string(vm: &mut Vm, c: Call) -> Res {
     }
     let [y, mo, d, h, mi, s, _, w] = fields(t);
     let (day, month) = (&DAYS[w as usize][..3], &MONTHS[mo as usize][..3]);
-    Ok(vm.text(format!("{day}, {d:02} {month} {y:04} {h:02}:{mi:02}:{s:02} GMT")))
+    Ok(vm.text(format!("{day}, {d:02} {month} {} {h:02}:{mi:02}:{s:02} GMT", year_text(y))))
 }
 
 const MONTHS_HU: [&str; 12] = [

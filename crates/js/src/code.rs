@@ -558,6 +558,9 @@ pub struct Body {
     pub local_names: Vec<Name>,
     /// Wants to see its arguments as an object.
     pub wants_arguments: bool,
+    /// Something about the parameters is newer than `arguments`, which then
+    /// is as in strict code.
+    pub odd_params: bool,
     /// The constructor of a derived class that has none: it hands everything
     /// on to the parent.
     pub forwards: bool,

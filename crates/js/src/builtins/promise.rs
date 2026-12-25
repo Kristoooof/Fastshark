@@ -61,6 +61,9 @@ fn capability(vm: &mut Vm, constructor: &Value) -> Res<Capability> {
                 && let Value::Obj(o) = n.data[0]
                 && let Kind::Array(items) = vm.heap.kind_mut(o)
             {
+                if items.iter().any(|v| !v.is_undefined()) {
+                    return Err(vm.type_error("Promise executor has already been invoked"));
+                }
                 *items = vec![a, b];
             }
             Ok(Value::Undefined)
@@ -76,12 +79,27 @@ fn capability(vm: &mut Vm, constructor: &Value) -> Res<Capability> {
 }
 
 fn is_builtin(vm: &Vm, constructor: &Value) -> bool {
-    let p = vm.proto(Proto::Promise);
-    vm.heap.find(p, k::CONSTRUCTOR).is_some_and(|s| s.value.strict_eq(constructor))
+    vm.is_usual(constructor, Proto::Promise)
+}
+
+/// `SpeciesConstructor(o, %Promise%)`; `None` is the usual one.
+fn species(vm: &mut Vm, o: Obj) -> Res<Option<Value>> {
+    let c = vm.get(o, k::CONSTRUCTOR)?;
+    let Value::Obj(x) = c else {
+        return if c.is_undefined() { Ok(None) } else { Err(vm.type_error("constructor is not an object")) };
+    };
+    let s = vm.get(x, k::SPECIES)?;
+    if s.is_nullish() || is_builtin(vm, &s) {
+        return Ok(None);
+    }
+    if vm.is_constructor(&s) { Ok(Some(s)) } else { Err(vm.type_error("Symbol.species is not a constructor")) }
 }
 
 fn resolve(vm: &mut Vm, c: Call) -> Res {
     let (this, v) = (vm.this(c), vm.arg(c, 0));
+    if !matches!(this, Value::Obj(_)) {
+        return Err(vm.wrong_this("Promise.resolve"));
+    }
     resolve_with(vm, &this, v)
 }
 
@@ -117,13 +135,18 @@ fn with_resolvers(vm: &mut Vm, c: Call) -> Res {
 fn attempt(vm: &mut Vm, c: Call) -> Res {
     let (this, f) = (vm.this(c), vm.arg(c, 0));
     let args = vm.args(c).get(1..).unwrap_or_default().to_vec();
-    let cap = capability(vm, &this)?;
-    let (f, v) = match vm.call(&f, Value::Undefined, &args) {
-        Ok(v) => (cap.resolve, v),
-        Err(e) => (cap.reject, e),
-    };
-    vm.call(&f, Value::Undefined, &[v])?;
-    Ok(cap.promise)
+    if !matches!(this, Value::Obj(_)) {
+        return Err(vm.wrong_this("Promise.try"));
+    }
+    match vm.call(&f, Value::Undefined, &args) {
+        Ok(v) => resolve_with(vm, &this, v),
+        Err(e) => {
+            vm.keep(e.clone());
+            let cap = capability(vm, &this)?;
+            vm.call(&cap.reject, Value::Undefined, &[e])?;
+            Ok(cap.promise)
+        }
+    }
 }
 
 fn then(vm: &mut Vm, c: Call) -> Res {
@@ -134,18 +157,12 @@ fn then(vm: &mut Vm, c: Call) -> Res {
     };
     let handler = |vm: &Vm, v: Value| if vm.is_callable(&v) { v.as_obj() } else { None };
     let (fulfilled, rejected) = (handler(vm, vm.arg(c, 0)), handler(vm, vm.arg(c, 1)));
-    let mut constructor = vm.get(p, k::CONSTRUCTOR)?;
-    if let Value::Obj(o) = constructor
-        && !is_builtin(vm, &constructor)
-    {
-        constructor = vm.get(o, k::SPECIES)?;
-    }
-    if constructor.is_nullish() || is_builtin(vm, &constructor) {
+    let Some(constructor) = species(vm, p)? else {
         let next = vm.new_promise();
         let r = Reaction::Then { fulfilled, rejected, resolve: None, reject: None, promise: Some(next) };
         vm.react(p, r);
         return Ok(Value::Obj(next));
-    }
+    };
     let cap = capability(vm, &constructor)?;
     let (resolve, reject) = (cap.resolve.as_obj(), cap.reject.as_obj());
     vm.react(p, Reaction::Then { fulfilled, rejected, resolve, reject, promise: None });
@@ -163,6 +180,8 @@ fn data(vm: &Vm, f: Obj, i: usize) -> Value {
 
 fn finally(vm: &mut Vm, c: Call) -> Res {
     let (this, f) = (vm.this(c), vm.arg(c, 0));
+    let Value::Obj(p) = this else { return Err(vm.wrong_this("Promise.prototype.finally")) };
+    let constructor = species(vm, p)?.unwrap_or_default();
     if !vm.is_callable(&f) {
         return vm.call_method(&this, k::THEN, &[f.clone(), f]);
     }
@@ -170,7 +189,9 @@ fn finally(vm: &mut Vm, c: Call) -> Res {
     fn run(vm: &mut Vm, c: Call) -> Res {
         let (f, failed, v) = (data(vm, c.callee, 0), data(vm, c.callee, 1), vm.arg(c, 0));
         let r = vm.call(&f, Value::Undefined, &[])?;
-        let p = vm.to_promise(r)?;
+        let constructor = data(vm, c.callee, 2);
+        let p =
+            if constructor.is_undefined() { Value::Obj(vm.to_promise(r)?) } else { resolve_with(vm, &constructor, r)? };
         let go_on = vm.native_with(
             "",
             0,
@@ -180,10 +201,10 @@ fn finally(vm: &mut Vm, c: Call) -> Res {
             },
             vec![v, failed],
         );
-        vm.call_method(&Value::Obj(p), k::THEN, &[Value::Obj(go_on)])
+        vm.call_method(&p, k::THEN, &[Value::Obj(go_on)])
     }
-    let ok = vm.native_with("", 1, run, vec![f.clone(), Value::Bool(false)]);
-    let failed = vm.native_with("", 1, run, vec![f, Value::Bool(true)]);
+    let ok = vm.native_with("", 1, run, vec![f.clone(), Value::Bool(false), constructor.clone()]);
+    let failed = vm.native_with("", 1, run, vec![f, Value::Bool(true), constructor]);
     vm.call_method(&this, k::THEN, &[Value::Obj(ok), Value::Obj(failed)])
 }
 
@@ -201,6 +222,9 @@ fn combine(vm: &mut Vm, c: Call, mode: Mode) -> Res {
     let cap = capability(vm, &this)?;
     let result = (|| -> Res<()> {
         let resolve = vm.get_v(&this, k::RESOLVE)?;
+        if !vm.is_callable(&resolve) {
+            return Err(vm.type_error("Promise resolve is not a function"));
+        }
         // Results, and how many are missing. One more, until all are known.
         let results = vm.new_array(Vec::new());
         let missing = vm.new_object(Proto::Object, Kind::Primitive(Value::Num(1.0)));

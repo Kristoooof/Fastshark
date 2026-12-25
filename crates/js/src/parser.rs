@@ -1763,10 +1763,11 @@ impl Parser<'_> {
     }
 
     fn member(&mut self, derived: bool) -> Result<Member> {
-        let start = self.tok.start;
+        let mut start = self.tok.start;
         let is_static = self.is_modifier("static")? || self.at_word("static") && self.peek()?.t == T::Mul;
         if is_static {
             self.advance()?;
+            start = self.tok.start;
             if self.at(T::LBrace) {
                 let body = self.in_new_function(false, false, |p| {
                     p.around = Around { new_target: true, super_member: true, super_call: false, field: true };

@@ -21,6 +21,7 @@ mod object;
 mod promise;
 pub(crate) mod regexp;
 mod string;
+pub(crate) mod temporal;
 pub(crate) mod typed;
 
 pub fn install(vm: &mut Vm) {
@@ -93,6 +94,7 @@ pub fn install(vm: &mut Vm) {
         number::install(vm);
         json::install(vm);
         date::install(vm);
+        temporal::install(vm);
         buffer::install(vm);
         typed::install(vm);
         dispose::install(vm);

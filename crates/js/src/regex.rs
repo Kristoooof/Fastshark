@@ -239,6 +239,18 @@ enum Node {
     Repeat { body: Box<Node>, min: u32, max: u32, greedy: bool, groups: (u32, u32) },
 }
 
+/// Whether a part of a pattern can match without any character.
+fn may_be_empty(n: &Node) -> bool {
+    match n {
+        Node::Char(..) | Node::Any(_) | Node::Class(_) => false,
+        Node::Sequence(all) => all.iter().all(may_be_empty),
+        Node::Either(all) => all.iter().any(may_be_empty),
+        Node::Group(body, _) => may_be_empty(body),
+        Node::Repeat { body, min, .. } => *min == 0 || may_be_empty(body),
+        _ => true,
+    }
+}
+
 /// Characters, and texts of several ones.
 #[derive(Clone, Debug, Default)]
 struct Set {
@@ -1115,8 +1127,16 @@ impl Compiler {
         match (min, max) {
             (0, 1) => {
                 let split = self.emit(Op::Jump(0))?;
+                let mark = if may_be_empty(body) { Some(self.register()) } else { None };
+                if let Some(m) = mark {
+                    self.emit(Op::Mark(m))?;
+                }
                 clear(self)?;
                 self.node(body)?;
+                if let Some(m) = mark {
+                    // Matching nothing is the same as not matching.
+                    self.emit(Op::Progress(m))?;
+                }
                 self.program.ops[split] = fork(split as u32 + 1, self.here());
             }
             (0 | 1, MANY) => {

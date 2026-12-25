@@ -130,6 +130,14 @@ impl Vm {
         }
     }
 
+    /// Whether `then` would only look at the usual things.
+    fn is_simple_promise(&self, p: Obj) -> bool {
+        let promise = self.proto(Proto::Promise);
+        self.heap.proto(p) == Some(promise)
+            && self.heap.find(p, k::CONSTRUCTOR).is_none()
+            && self.heap.find(promise, k::CONSTRUCTOR).is_some_and(|s| self.is_usual(&s.value, Proto::Promise))
+    }
+
     fn run_job(&mut self, job: Job) {
         match job {
             Job::Reaction(Reaction::Resume(g), v, failed) => self.resume_async(g, i32::from(failed), v),
@@ -162,6 +170,7 @@ impl Vm {
                 [Value::Obj(promise), thenable.clone(), then.clone()].into_iter().for_each(|v| drop(self.keep(v)));
                 // A promise of ours needs no functions in between.
                 if let Value::Obj(t) = thenable
+                    && self.is_simple_promise(t)
                     && matches!(self.heap.kind(t), Kind::Promise(_))
                     && matches!(&then, Value::Obj(f) if matches!(self.heap.kind(*f), Kind::Native(_)))
                 {
@@ -232,7 +241,10 @@ impl Vm {
             self.reject_promise(p, e);
             return Ok(Value::Obj(p));
         };
-        let Kind::Generator(state) = self.heap.kind_mut(g) else {
+        let Some(state) = (match self.heap.kind_mut(g) {
+            Kind::Generator(g) if g.is_async => Some(g),
+            _ => None,
+        }) else {
             let e = self.type_error("not an async generator");
             self.reject_promise(p, e);
             return Ok(Value::Obj(p));

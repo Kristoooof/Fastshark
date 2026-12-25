@@ -180,6 +180,20 @@ impl BigInt {
         BigInt::new(false, vec![v as u32, (v >> 32) as u32])
     }
 
+    pub fn from_i128(v: i128) -> BigInt {
+        let n = v.unsigned_abs();
+        BigInt::new(v < 0, (0..4).map(|i| (n >> (32 * i)) as u32).collect())
+    }
+
+    pub fn to_i128(&self) -> Option<i128> {
+        if self.digits.len() > 4 {
+            return None;
+        }
+        let n = self.digits.iter().rev().fold(0u128, |n, d| n << 32 | u128::from(*d));
+        let n = i128::try_from(n).ok()?;
+        Some(if self.negative { -n } else { n })
+    }
+
     /// `None` unless the number is whole.
     pub fn from_f64(v: f64) -> Option<BigInt> {
         if !v.is_finite() || v.fract() != 0.0 {

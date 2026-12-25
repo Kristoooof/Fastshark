@@ -3,7 +3,7 @@
 use crate::heap::Flags;
 use crate::object::*;
 use crate::realm::{Proto, SYMBOLS, k};
-use crate::value::{AtomKind, Key, Str, Value};
+use crate::value::{AtomKind, Key, Value};
 use crate::vm::{Call, Vm};
 
 pub fn install(vm: &mut Vm) {
@@ -27,6 +27,10 @@ pub fn install(vm: &mut Vm) {
 
     let error = vm.constructor("Error", 1, new_error, Proto::Error);
     vm.method(error, "captureStackTrace", 1, capture_stack);
+    vm.method(error, "isError", 1, |vm, c| {
+        let v = vm.arg(c, 0);
+        Ok(Value::Bool(v.as_obj().is_some_and(|o| vm.is_error(o))))
+    });
     let p = vm.proto(Proto::Error);
     vm.define_hidden(p, k::NAME, Value::str("Error"));
     vm.define_hidden(p, k::MESSAGE, Value::str(""));
@@ -90,7 +94,7 @@ fn symbol(vm: &mut Vm, c: Call) -> Res {
         return Err(vm.type_error("Symbol is not a constructor"));
     }
     let d = vm.arg(c, 0);
-    let text = if d.is_undefined() { Str::default() } else { vm.to_str(&d)? };
+    let text = if d.is_undefined() { vm.nameless.clone() } else { vm.to_str(&d)? };
     Ok(Value::Sym(vm.heap.atoms.symbol(text)))
 }
 
@@ -137,7 +141,8 @@ fn symbol_to_string(vm: &mut Vm, c: Call) -> Res {
 fn symbol_description(vm: &mut Vm, c: Call) -> Res {
     let s = this_symbol(vm, c)?;
     debug_assert!(vm.heap.atoms.kind(s) == AtomKind::Symbol);
-    Ok(Value::Str(vm.heap.atoms.text(s)))
+    let text = vm.heap.atoms.text(s);
+    Ok(if text.ptr_eq(&vm.nameless) { Value::Undefined } else { Value::Str(text) })
 }
 
 // ---- Errors ----

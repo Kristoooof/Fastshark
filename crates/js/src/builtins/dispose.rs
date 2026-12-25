@@ -72,7 +72,7 @@ pub fn install(vm: &mut Vm) {
             if f.is_nullish() {
                 return Ok(None);
             }
-            let v = vm.call(&f, this, &[Value::Undefined])?;
+            let v = vm.call(&f, this, &[])?;
             vm.to_promise(v).map(Some)
         });
         match r {

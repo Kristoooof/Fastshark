@@ -93,7 +93,10 @@ pub fn install(vm: &mut Vm) {
         p,
         &[
             ("toString", 0, bigint_to_text),
-            ("toLocaleString", 0, bigint_to_text),
+            ("toLocaleString", 0, |vm, c| {
+                let b = this_bigint(vm, c)?;
+                Ok(vm.text(b.to_string_radix(10)))
+            }),
             ("valueOf", 0, |vm, c| this_bigint(vm, c).map(Value::BigInt)),
         ],
     );
@@ -179,29 +182,54 @@ fn fixed(n: f64, places: usize) -> String {
     if n < 0.0 && out.bytes().any(|b| (b'1'..=b'9').contains(&b)) { format!("-{out}") } else { out }
 }
 
-fn digits_arg(vm: &mut Vm, c: Call, low: f64) -> Res<Option<usize>> {
+fn digits_arg(vm: &mut Vm, c: Call) -> Res<Option<f64>> {
     let v = vm.arg(c, 0);
-    if v.is_undefined() {
-        return Ok(None);
-    }
-    let n = vm.to_integer(&v)?;
+    if v.is_undefined() { Ok(None) } else { vm.to_integer(&v).map(Some) }
+}
+
+fn check_digits(vm: &mut Vm, n: Option<f64>, low: f64) -> Res<usize> {
+    let n = n.unwrap_or(low);
     if n < low || n > 100.0 {
         return Err(vm.range_error("digits argument must be between 0 and 100"));
     }
-    Ok(Some(n as usize))
+    Ok(n as usize)
 }
 
 fn to_fixed(vm: &mut Vm, c: Call) -> Res {
     let n = this_number(vm, c)?;
-    let places = digits_arg(vm, c, 0.0)?.unwrap_or(0);
+    let places = digits_arg(vm, c)?;
+    let places = check_digits(vm, places, 0.0)?;
     Ok(vm.text(if n.is_finite() && n.abs() < 1e21 { fixed(n, places) } else { number_to_string(n) }))
 }
 
 /// `count` significant digits and the exponent of the first.
 fn significant(n: f64, count: usize) -> (String, i32) {
-    let s = format!("{:.*e}", count - 1, n);
-    let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
-    (m.replace('.', ""), e.parse().unwrap_or(0))
+    let take = |count: usize| {
+        let s = format!("{:.*e}", count - 1, n);
+        let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
+        (m.replace('.', ""), e.parse::<i32>().unwrap_or(0))
+    };
+    let (mut digits, mut e) = take(count);
+    // Halves go up, but Rust rounds them to even. No number has more digits.
+    let (all, exact) = take(800);
+    let tail = &all[count..];
+    if exact == e && tail.starts_with('5') && tail[1..].bytes().all(|b| b == b'0') && all.starts_with(&digits) {
+        let mut b = digits.into_bytes();
+        let last = b.iter().rposition(|d| *d != b'9');
+        match last {
+            Some(i) => {
+                b[i] += 1;
+                b[i + 1..].fill(b'0');
+            }
+            None => {
+                b.fill(b'0');
+                b[0] = b'1';
+                e += 1;
+            }
+        }
+        digits = String::from_utf8_lossy(&b).into_owned();
+    }
+    (digits, e)
 }
 
 fn exponential(digits: &str, e: i32) -> String {
@@ -211,10 +239,11 @@ fn exponential(digits: &str, e: i32) -> String {
 
 fn to_precision(vm: &mut Vm, c: Call) -> Res {
     let n = this_number(vm, c)?;
-    let Some(p) = digits_arg(vm, c, 1.0)? else { return Ok(vm.text(number_to_string(n))) };
+    let Some(p) = digits_arg(vm, c)? else { return Ok(vm.text(number_to_string(n))) };
     if !n.is_finite() {
         return Ok(vm.text(number_to_string(n)));
     }
+    let p = check_digits(vm, Some(p), 1.0)?;
     let (d, e) = significant(n.abs(), p);
     let text = if e < -6 || e >= p as i32 {
         exponential(&d, e)
@@ -230,10 +259,11 @@ fn to_precision(vm: &mut Vm, c: Call) -> Res {
 
 fn to_exponential(vm: &mut Vm, c: Call) -> Res {
     let n = this_number(vm, c)?;
-    let places = digits_arg(vm, c, 0.0)?;
+    let places = digits_arg(vm, c)?;
     if !n.is_finite() {
         return Ok(vm.text(number_to_string(n)));
     }
+    let places = if places.is_some() { Some(check_digits(vm, places, 0.0)?) } else { None };
     let (d, e) = match places {
         Some(p) => significant(n.abs(), p + 1),
         None if n == 0.0 => ("0".into(), 0),
@@ -553,13 +583,13 @@ fn this_bigint(vm: &mut Vm, c: Call) -> Res<Rc<BigInt>> {
 
 fn bigint_to_text(vm: &mut Vm, c: Call) -> Res {
     let b = this_bigint(vm, c)?;
-    let r = if vm.arg(c, 0).as_obj().is_some() || matches!(vm.arg(c, 0), Value::Str(_)) { 10 } else { radix(vm, c)? };
+    let r = radix(vm, c)?;
     Ok(vm.text(b.to_string_radix(r)))
 }
 
 fn wrap(vm: &mut Vm, c: Call, signed: bool) -> Res {
     let (bits, b) = (vm.arg(c, 0), vm.arg(c, 1));
-    let bits = vm.to_length(&bits)?;
+    let bits = super::buffer::index(vm, &bits)?;
     let b = vm.to_bigint(&b)?;
     Ok(Value::BigInt(Rc::new(b.wrap(bits, signed))))
 }
@@ -594,7 +624,7 @@ fn math(vm: &mut Vm) {
         };
     }
     simple! {
-        "abs" f64::abs, "acos" f64::acos, "acosh" f64::acosh, "asin" f64::asin, "asinh" f64::asinh,
+        "f16round" crate::typed::round_to_half, "abs" f64::abs, "acos" f64::acos, "acosh" f64::acosh, "asin" f64::asin, "asinh" f64::asinh,
         "atan" f64::atan, "atanh" f64::atanh, "cbrt" f64::cbrt, "ceil" f64::ceil, "cos" f64::cos,
         "cosh" f64::cosh, "exp" f64::exp, "expm1" f64::exp_m1, "floor" f64::floor,
         "fround" |n| f64::from(n as f32), "log" f64::ln, "log10" f64::log10, "log1p" f64::ln_1p,
@@ -623,6 +653,7 @@ fn math(vm: &mut Vm) {
             }),
             ("max", 2, |vm, c| extreme(vm, c, f64::NEG_INFINITY, |a, b| a > b || a == b && b.is_sign_negative())),
             ("min", 2, |vm, c| extreme(vm, c, f64::INFINITY, |a, b| a < b || a == b && a.is_sign_negative())),
+            ("sumPrecise", 1, sum_precise),
             ("hypot", 2, |vm, c| {
                 let mut sum = 0.0;
                 let mut infinite = false;
@@ -669,4 +700,106 @@ fn extreme(vm: &mut Vm, c: Call, start: f64, better: fn(f64, f64) -> bool) -> Re
         }
     }
     Ok(Value::Num(best))
+}
+
+/// Every sum of numbers, without any rounding: whole multiples of 2^-1074.
+struct ExactSum {
+    /// 32 bits each, with room for carries.
+    parts: [i64; 70],
+    pending: u32,
+}
+
+impl ExactSum {
+    fn add(&mut self, n: f64) {
+        let bits = n.to_bits();
+        let e = (bits >> 52 & 0x7FF) as usize;
+        let m = bits & ((1 << 52) - 1) | if e > 0 { 1 << 52 } else { 0 };
+        let shift = e.max(1) - 1;
+        let wide = u128::from(m) << (shift % 32);
+        for i in 0..3 {
+            let part = (wide >> (32 * i) & 0xFFFF_FFFF) as i64;
+            self.parts[shift / 32 + i] += if n < 0.0 { -part } else { part };
+        }
+        self.pending += 1;
+        if self.pending > 1 << 30 {
+            self.carry();
+        }
+    }
+
+    fn carry(&mut self) {
+        let mut c = 0;
+        for p in &mut self.parts[..69] {
+            let v = *p + c;
+            *p = v & 0xFFFF_FFFF;
+            c = v >> 32;
+        }
+        self.parts[69] += c;
+        self.pending = 0;
+    }
+
+    fn finish(mut self) -> f64 {
+        self.carry();
+        let negative = self.parts[69] < 0;
+        if negative {
+            self.parts.iter_mut().for_each(|p| *p = -*p);
+            self.carry();
+        }
+        let Some(top) = self.parts.iter().rposition(|p| *p != 0) else { return 0.0 };
+        let bit = |i: usize| self.parts[i / 32] >> (i % 32) & 1 == 1;
+        let high = top * 32 + 63 - self.parts[top].leading_zeros() as usize;
+        // The 53 highest bits, and whether the rest rounds them up.
+        let low = high.saturating_sub(52);
+        let mut m = (low..=high).rev().fold(0u64, |m, i| m << 1 | u64::from(bit(i)));
+        if low > 0 && bit(low - 1) && (m & 1 == 1 || (0..low - 1).any(bit)) {
+            m += 1;
+        }
+        let n = m as f64 * 2f64.powi(low as i32 / 2 - 537) * 2f64.powi(low as i32 - low as i32 / 2 - 537);
+        if negative { -n } else { n }
+    }
+}
+
+fn sum_precise(vm: &mut Vm, c: Call) -> Res {
+    let items = vm.arg(c, 0);
+    if items.is_nullish() {
+        return Err(vm.type_error("Math.sumPrecise needs something to loop over"));
+    }
+    let mut sum = ExactSum { parts: [0; 70], pending: 0 };
+    let (mut odd, mut only_minus_zero) = (0.0, true);
+    vm.iterate(&items, |vm, v| {
+        let Value::Num(n) = v else { return Err(vm.type_error("Math.sumPrecise only adds numbers")) };
+        if n.is_finite() {
+            sum.add(n);
+        } else {
+            odd += n;
+        }
+        only_minus_zero &= n == 0.0 && n.is_sign_negative();
+        Ok(true)
+    })?;
+    Ok(Value::Num(if only_minus_zero {
+        -0.0
+    } else if odd != 0.0 {
+        odd
+    } else {
+        sum.finish()
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExactSum;
+
+    #[test]
+    fn exact_sums() {
+        let sum = |all: &[f64]| {
+            let mut s = ExactSum { parts: [0; 70], pending: 0 };
+            all.iter().for_each(|n| s.add(*n));
+            s.finish()
+        };
+        assert_eq!(sum(&[1e308, 1e308, 0.1, 0.1, 1e30, 0.1, -1e30, -1e308, -1e308]), 0.300_000_000_000_000_04);
+        assert_eq!(sum(&[f64::MAX, f64::MAX]), f64::INFINITY);
+        assert_eq!(sum(&[5e-324, 5e-324]), 1e-323);
+        assert_eq!(sum(&[-1.5, 0.25]), -1.25);
+        assert_eq!(sum(&[9007199254740992.0, 1.0, 5e-324]), 9007199254740994.0);
+        assert_eq!(sum(&[1.0, -1.0]), 0.0);
+    }
 }

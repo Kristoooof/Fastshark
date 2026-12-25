@@ -434,7 +434,7 @@ extern "C" fn quick(vm: *mut Vm, o: u64, f: usize) -> i64 {
         None | Some(Value::Str(_) | Value::BigInt(_)) => 0,
         Some(v) => {
             // SAFETY: what was there before belongs to somebody else by now.
-            unsafe { std::ptr::write(&raw mut vm.result, v) };
+            unsafe { std::ptr::write(&raw mut vm.result, std::mem::ManuallyDrop::new(v)) };
             1
         }
     }

@@ -100,18 +100,7 @@ fn construct(vm: &mut Vm, c: Call) -> Res {
     Ok(Value::Obj(o))
 }
 
-pub fn is_array_value(vm: &Vm, v: &Value) -> bool {
-    match v {
-        Value::Obj(o) => match vm.heap.kind(*o) {
-            Kind::Array(_) => true,
-            Kind::Proxy(Some((t, _)), _) => is_array_value(vm, &Value::Obj(*t)),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-/// The same; proxies that were revoked cannot tell.
+/// `IsArray` of the standard. Proxies that were revoked cannot tell.
 pub fn is_list(vm: &mut Vm, v: &Value) -> Res<bool> {
     let mut at = v.as_obj();
     while let Some(o) = at {

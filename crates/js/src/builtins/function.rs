@@ -43,6 +43,9 @@ pub fn install(vm: &mut Vm) {
     ] {
         let p = vm.proto(proto);
         let c = vm.constructor_for(name, 1, construct, p);
+        let function = vm.global_value("Function");
+        vm.heap.set_proto(c, function.as_obj());
+        vm.heap.put(p, k::CONSTRUCTOR, Value::Obj(c), Flags::CONFIGURABLE);
         if let Kind::Native(n) = vm.heap.kind_mut(c) {
             n.data = vec![Value::str(tag)];
         }
@@ -109,9 +112,13 @@ fn bind(vm: &mut Vm, c: Call) -> Res {
         return Err(vm.type_error("Bind must be called on a function"));
     }
     let args = vm.args(c).get(1..).unwrap_or_default().to_vec();
-    let name = vm.name_of(target);
-    let length = vm.get(target, k::LENGTH)?;
-    let length = if let Value::Num(n) = length { (n - args.len() as f64).max(0.0) } else { 0.0 };
+    let length = if vm.get_own(target, k::LENGTH)?.is_some() { vm.get(target, k::LENGTH)? } else { Value::Undefined };
+    let length =
+        if let Value::Num(n) = length { (crate::convert::to_integer(n) - args.len() as f64).max(0.0) } else { 0.0 };
+    let name = match vm.get(target, k::NAME)? {
+        Value::Str(s) => s,
+        _ => Str::default(),
+    };
     let bound = Bound { target, this: vm.arg(c, 0), args };
     let proto = vm.get_proto(target)?;
     let f = vm.alloc(proto, Kind::Bound(Box::new(bound)));
@@ -132,7 +139,16 @@ fn to_string(vm: &mut Vm, c: Call) -> Res {
         let text = code.source.text.get(code.range.0 as usize..code.range.1 as usize).unwrap_or_default();
         return Ok(Value::Str(Str::from_source(text)));
     }
-    let name = vm.name_of(f).to_text();
+    let name = match vm.heap.find(f, k::NAME).map(|s| s.value) {
+        Some(Value::Str(s)) => s.to_text(),
+        _ => String::new(),
+    };
+    // Only what could stand in a program.
+    let word = name.trim_start_matches("get ").trim_start_matches("set ");
+    let inner = word.strip_prefix("[Symbol.").and_then(|w| w.strip_suffix(']')).unwrap_or(word);
+    let is_word = inner.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        && !inner.starts_with(|c: char| c.is_ascii_digit());
+    let name = if is_word { name } else { String::new() };
     Ok(vm.text(format!("function {name}() {{ [native code] }}")))
 }
 

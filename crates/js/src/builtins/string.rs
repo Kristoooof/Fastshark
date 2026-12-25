@@ -48,6 +48,16 @@ pub fn install(vm: &mut Vm) {
             ("valueOf", 0, value_of),
         ],
     );
+    macro_rules! html {
+        ($($name:literal $tag:literal $attribute:literal),+ $(,)?) => {
+            $(vm.method(p, $name, u32::from(!$attribute.is_empty()), |vm, c| html(vm, c, $tag, $attribute));)+
+        };
+    }
+    html! {
+        "anchor" "a" "name", "big" "big" "", "blink" "blink" "", "bold" "b" "", "fixed" "tt" "",
+        "fontcolor" "font" "color", "fontsize" "font" "size", "italics" "i" "", "link" "a" "href",
+        "small" "small" "", "strike" "strike" "", "sub" "sub" "", "sup" "sup" "",
+    }
     vm.knows(p, "charCodeAt", crate::jit::Known::CharCode);
     let f = vm.method(p, "trimStart", 0, |vm, c| Ok(Value::Str(trim(&this_text(vm, c)?, true, false))));
     let key = vm.heap.key("trimLeft");
@@ -60,17 +70,6 @@ pub fn install(vm: &mut Vm) {
         let o = vm.to_object(&Value::Str(s))?;
         Ok(vm.new_iterator(o, IterKind::String))
     });
-    let tags: [(&str, Native); 6] = [
-        ("anchor", |vm, c| html(vm, c, "a", "name")),
-        ("bold", |vm, c| html(vm, c, "b", "")),
-        ("italics", |vm, c| html(vm, c, "i", "")),
-        ("link", |vm, c| html(vm, c, "a", "href")),
-        ("sub", |vm, c| html(vm, c, "sub", "")),
-        ("sup", |vm, c| html(vm, c, "sup", "")),
-    ];
-    for (name, f) in tags {
-        vm.method(p, name, 0, f);
-    }
 }
 
 fn construct(vm: &mut Vm, c: Call) -> Res {
@@ -240,8 +239,31 @@ pub fn compare_locale(a: &Str, b: &Str) -> std::cmp::Ordering {
 }
 
 fn locale_compare(vm: &mut Vm, c: Call) -> Res {
-    let (a, b, _) = search(vm, c, false)?;
+    let (mut a, mut b, _) = search(vm, c, false)?;
+    // The same letter may be written in several ways.
+    for s in [&mut a, &mut b] {
+        if !matches!(s.flat(), crate::value::Flat::Latin(_)) {
+            *s = Str::new(&s.to_text().nfc().collect::<String>());
+        }
+    }
     Ok(Value::Num(f64::from(compare_locale(&a, &b) as i8)))
+}
+
+/// `"text".link("address")`, as very old pages do.
+fn html(vm: &mut Vm, c: Call, tag: &str, attribute: &str) -> Res {
+    let s = this_text(vm, c)?;
+    let mut start = Str::new(&format!("<{tag}"));
+    if !attribute.is_empty() {
+        let v = vm.arg(c, 0);
+        let v = vm.to_str(&v)?;
+        let quote: Vec<u16> = "&quot;".encode_utf16().collect();
+        let v: Vec<u16> = v.units().flat_map(|u| if u == 34 { quote.clone() } else { vec![u] }).collect();
+        start =
+            start.concat(&Str::new(&format!(" {attribute}=\""))).concat(&Str::from_units(&v)).concat(&Str::new("\""));
+    }
+    let start = start.concat(&Str::new(">"));
+    let out = vm.concat(&start, &s)?;
+    vm.concat(&out, &Str::new(&format!("</{tag}>"))).map(Value::Str)
 }
 
 fn normalize(vm: &mut Vm, c: Call) -> Res {
@@ -327,7 +349,7 @@ fn change_case(s: &Str, upper: bool) -> Str {
     let mut out = Vec::with_capacity(s.len());
     let text: String;
     // Rust knows the special rule for a final sigma, but not lone halves.
-    if s.units().any(|u| (0xD800..0xE000).contains(&u)) {
+    if char::decode_utf16(s.units()).any(|r| r.is_err()) {
         for r in char::decode_utf16(s.units()) {
             match r {
                 Ok(c) if upper => out.extend(c.to_uppercase().collect::<String>().encode_utf16()),
@@ -356,17 +378,6 @@ fn is_well_formed(vm: &mut Vm, c: Call) -> Res {
 fn to_well_formed(vm: &mut Vm, c: Call) -> Res {
     let s = this_text(vm, c)?;
     Ok(vm.text(s.to_text()))
-}
-
-fn html(vm: &mut Vm, c: Call, tag: &str, attribute: &str) -> Res {
-    let s = this_text(vm, c)?.to_text();
-    let mut open = tag.to_string();
-    if !attribute.is_empty() {
-        let v = vm.arg(c, 0);
-        let v = vm.to_str(&v)?.to_text().replace('"', "&quot;");
-        open += &format!(" {attribute}=\"{v}\"");
-    }
-    Ok(vm.text(format!("<{open}>{s}</{tag}>")))
 }
 
 // ---- With regular expressions ----

@@ -1,13 +1,16 @@
 use crate::heap::{Flags, NO_SHAPE};
 use crate::object::*;
 use crate::realm::{Proto, k};
-use crate::value::{Flat, Key, Obj, Str, Value};
+use crate::value::{Flat, HashMap, Key, Obj, Str, Value};
 use crate::vm::{Call, Vm};
 
 pub fn install(vm: &mut Vm) {
     let j = vm.plain_object();
     vm.tag(j, "JSON");
-    vm.methods(j, &[("parse", 2, parse), ("stringify", 3, stringify)]);
+    vm.methods(
+        j,
+        &[("isRawJSON", 1, is_raw_json), ("parse", 2, parse), ("rawJSON", 1, raw_json), ("stringify", 3, stringify)],
+    );
     vm.set_global_value("JSON", Value::Obj(j));
 }
 
@@ -344,35 +347,151 @@ fn parse(vm: &mut Vm, c: Call) -> Res {
     if !vm.is_callable(&f) {
         return Ok(v);
     }
+    let units = s.to_units();
+    let node = read_node(vm, &units, &mut 0)?;
     let holder = vm.plain_object();
     let empty = vm.heap.key("");
     vm.heap.put(holder, empty, v, Flags::ALL);
-    revive(vm, holder, empty, &f, 0)
+    revive(vm, holder, empty, &f, Some(&node), 0)
 }
 
-fn revive(vm: &mut Vm, holder: Obj, key: Key, f: &Value, depth: u32) -> Res {
+/// What the text said, for the third argument of the function that changes
+/// the values.
+enum Node {
+    /// A number, a string and the like, with how it was written.
+    Plain(Value, Str),
+    List(Vec<Node>),
+    Object(HashMap<Key, Node>),
+}
+
+/// The text is known to be right.
+fn read_node(vm: &mut Vm, s: &[u16], at: &mut usize) -> Res<Node> {
+    let skip = |at: &mut usize| {
+        while matches!(s.get(*at), Some(9 | 10 | 13 | 32)) {
+            *at += 1;
+        }
+    };
+    let string = |at: &mut usize| {
+        let from = *at;
+        *at += 1;
+        while s.get(*at).is_some_and(|u| *u != 34) {
+            *at += if s[*at] == 92 { 2 } else { 1 };
+        }
+        *at += 1;
+        Str::from_units(&s[from..(*at).min(s.len())])
+    };
+    skip(at);
+    let node = match s.get(*at) {
+        Some(91) => {
+            *at += 1;
+            let mut all = Vec::new();
+            skip(at);
+            while s.get(*at).is_some_and(|u| *u != 93) {
+                all.push(read_node(vm, s, at)?);
+                *at += usize::from(s.get(*at) == Some(&44));
+                skip(at);
+            }
+            *at += 1;
+            Node::List(all)
+        }
+        Some(123) => {
+            *at += 1;
+            let mut all = HashMap::default();
+            skip(at);
+            while s.get(*at).is_some_and(|u| *u != 125) {
+                let name = string(at);
+                let name = vm.parse_json(&name)?;
+                let key = vm.to_key(&name)?;
+                skip(at);
+                *at += 1;
+                all.insert(key, read_node(vm, s, at)?);
+                *at += usize::from(s.get(*at) == Some(&44));
+                skip(at);
+            }
+            *at += 1;
+            Node::Object(all)
+        }
+        Some(34) => {
+            let text = string(at);
+            Node::Plain(vm.parse_json(&text)?, text)
+        }
+        _ => {
+            let from = *at;
+            while s.get(*at).is_some_and(|u| !matches!(u, 9 | 10 | 13 | 32 | 44 | 93 | 125)) {
+                *at += 1;
+            }
+            let text = Str::from_units(&s[from..*at]);
+            Node::Plain(vm.parse_json(&text)?, text)
+        }
+    };
+    skip(at);
+    Ok(node)
+}
+
+fn revive(vm: &mut Vm, holder: Obj, key: Key, f: &Value, node: Option<&Node>, depth: u32) -> Res {
     if depth > 1000 {
         return Err(vm.range_error("Maximum call stack size exceeded"));
     }
     let v = vm.get(holder, key)?;
+    let context = vm.plain_object();
+    if let Some(Node::Plain(was, text)) = node
+        && was.same_value(&v)
+    {
+        vm.heap.put(context, k::SOURCE, Value::Str(text.clone()), Flags::ALL);
+    }
     if let Value::Obj(o) = v {
-        let keys = if super::array::is_array_value(vm, &v) {
+        if super::array::is_list(vm, &v)? {
             let n = vm.length(o)?;
-            (0..n).map(|i| vm.index_key(i)).collect()
+            for i in 0..n {
+                let inner = if let Some(Node::List(all)) = node { all.get(i) } else { None };
+                let key = vm.index_key(i);
+                revive_member(vm, o, key, f, inner, depth)?;
+            }
         } else {
-            vm.enumerable_names(o)?
-        };
-        for key in keys {
-            let new = revive(vm, o, key, f, depth + 1)?;
-            if new.is_undefined() {
-                vm.delete(o, key)?;
-            } else {
-                vm.define(o, key, &crate::props::Descriptor::data(new, Flags::ALL))?;
+            for key in vm.enumerable_names(o)? {
+                let inner = if let Some(Node::Object(all)) = node { all.get(&key) } else { None };
+                revive_member(vm, o, key, f, inner, depth)?;
             }
         }
     }
     let name = vm.key_value(key);
-    vm.call(f, Value::Obj(holder), &[name, v])
+    vm.call(f, Value::Obj(holder), &[name, v, Value::Obj(context)])
+}
+
+fn revive_member(vm: &mut Vm, o: Obj, key: Key, f: &Value, node: Option<&Node>, depth: u32) -> Res<()> {
+    let new = revive(vm, o, key, f, node, depth + 1)?;
+    if new.is_undefined() {
+        vm.delete(o, key)?;
+    } else {
+        vm.define(o, key, &crate::props::Descriptor::data(new, Flags::ALL))?;
+    }
+    Ok(())
+}
+
+fn is_raw(vm: &Vm, o: Obj) -> bool {
+    matches!(vm.heap.kind(o), Kind::Slots(Tag::RawJson, _))
+}
+
+fn is_raw_json(vm: &mut Vm, c: Call) -> Res {
+    let v = vm.arg(c, 0);
+    Ok(Value::Bool(v.as_obj().is_some_and(|o| is_raw(vm, o))))
+}
+
+/// Text that `stringify` copies as it is.
+fn raw_json(vm: &mut Vm, c: Call) -> Res {
+    let v = vm.arg(c, 0);
+    let s = vm.to_str(&v)?;
+    let is_space = |u: u16| matches!(u, 9 | 10 | 13 | 32);
+    let ends = [0, s.len().saturating_sub(1)].map(|i| s.unit(i));
+    if s.is_empty() || ends.into_iter().any(is_space) || matches!(ends[0], 91 | 123) {
+        return Err(vm.syntax_error("invalid text for JSON.rawJSON"));
+    }
+    vm.parse_json(&s)?;
+    let o = vm.alloc(None, Kind::Slots(Tag::RawJson, vec![Value::Str(s.clone())]));
+    let key = vm.heap.key("rawJSON");
+    vm.heap.put(o, key, Value::Str(s), Flags::ALL);
+    vm.heap.restrict(o, true);
+    Ok(Value::Obj(o))
 }
 
 /// Text that has bytes until a character does not fit.
@@ -531,6 +650,12 @@ impl Writer {
             Value::Num(_) => self.text("null"),
             Value::Str(s) => self.quote(&s),
             Value::BigInt(_) => return Err(vm.type_error("Do not know how to serialize a BigInt")),
+            Value::Obj(o) if is_raw(vm, o) => {
+                let Kind::Slots(_, s) = vm.heap.kind(o) else { return Ok(false) };
+                if let Value::Str(s) = &s[0] {
+                    s.units().for_each(|u| self.out.unit(u));
+                }
+            }
             Value::Obj(o) if !vm.heap.kind(o).is_callable() => self.object(vm, o)?,
             _ => return Ok(false),
         }
@@ -549,7 +674,7 @@ impl Writer {
         }
         self.stack.push(o);
         self.level += 1;
-        let is_array = super::array::is_array_value(vm, &Value::Obj(o));
+        let is_array = super::array::is_list(vm, &Value::Obj(o))?;
         self.out.push(if is_array { 91 } else { 123 });
         let mut first = true;
         if is_array {
@@ -624,11 +749,20 @@ fn stringify(vm: &mut Vm, c: Call) -> Res {
     };
     if vm.is_callable(&replacer) {
         w.replacer = replacer;
-    } else if super::array::is_array_value(vm, &replacer) {
+    } else if let (Value::Obj(list), true) = (&replacer, super::array::is_list(vm, &replacer)?) {
         let mut keys = Vec::new();
-        for v in vm.list(&replacer)? {
-            if matches!(v, Value::Str(_) | Value::Num(_)) || v.as_obj().is_some() {
-                let key = vm.to_key(&v)?;
+        for i in 0..vm.length(*list)? {
+            let v = vm.get_index(*list, i)?;
+            let is_name = match &v {
+                Value::Str(_) | Value::Num(_) => true,
+                Value::Obj(o) => {
+                    matches!(vm.heap.kind(*o), Kind::Primitive(Value::Str(_) | Value::Num(_)))
+                }
+                _ => false,
+            };
+            if is_name {
+                let s = vm.to_str(&v)?;
+                let key = vm.to_key(&Value::Str(s))?;
                 if !keys.contains(&key) {
                     keys.push(key);
                 }
@@ -637,7 +771,10 @@ fn stringify(vm: &mut Vm, c: Call) -> Res {
         w.only = Some(keys);
     }
     let space = match &space {
-        Value::Obj(o) if matches!(vm.heap.kind(*o), Kind::Primitive(_)) => vm.to_primitive(&space, "number")?,
+        Value::Obj(o) if matches!(vm.heap.kind(*o), Kind::Primitive(Value::Num(_))) => {
+            Value::Num(vm.to_number(&space)?)
+        }
+        Value::Obj(o) if matches!(vm.heap.kind(*o), Kind::Primitive(Value::Str(_))) => Value::Str(vm.to_str(&space)?),
         v => v.clone(),
     };
     match space {

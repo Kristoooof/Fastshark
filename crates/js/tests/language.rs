@@ -850,6 +850,76 @@ fn giving_things_back() {
     ]);
 }
 
+/// Machine code hands over results in a place that belongs to nobody.
+#[test]
+fn engines_that_end() {
+    for _ in 0..20 {
+        assert_eq!(
+            run("function f() { return 'constant text' } for (var i = 0; i < 5000; i++) f(); f()"),
+            "constant text"
+        );
+    }
+}
+
+#[test]
+fn details_of_the_library() {
+    check(&[
+        ("function f() { return globalThis.later } [f(), f(), globalThis.later = 4, f()].join()", ",,4,4"),
+        (
+            "var a = [1, , 3]; Array.prototype[1] = 2; var s = a.map(x => x).join(); delete Array.prototype[1]; s",
+            "1,2,3",
+        ),
+        (
+            "var a = [1, 2]; Object.defineProperty(a, 'length', {writable: false}); try { a.push(3) } catch (e) { e.name + a.length }",
+            "TypeError2",
+        ),
+        ("var a = Object.defineProperty([1, 2, 3], 1, {configurable: false}); a.length = 0; a.length", "2"),
+        (
+            "var b = new ArrayBuffer(4, {maxByteLength: 8}), v = new Uint8Array(b), w = new Uint8Array(b, 0, 4); var s = [v.length]; b.resize(8); s.push(v.length, w.length); b.resize(2); s.push(v.length, w.length); s.join()",
+            "4,8,4,2,0",
+        ),
+        (
+            "function f(v) { var n = 0; for (var i = 0; i < v.length; i++) n += v[i]; return n } var v = new Uint8Array([1, 2, 3]); for (var i = 0; i < 3000; i++) f(v); var b = v.buffer.transfer(); f(v) + ',' + v.length + ',' + b.byteLength",
+            "0,0,3",
+        ),
+        (
+            "var v = new Int32Array(new SharedArrayBuffer(8)); Atomics.add(v, 1, 5); Atomics.sub(v, 1, 2) + Atomics.load(v, 1) + Atomics.wait(v, 0, 1)",
+            "8not-equal",
+        ),
+        ("new Uint8Array([255, 0, 16]).toHex() + Uint8Array.fromBase64('aGk=').join()", "ff0010104,105"),
+        ("new Float16Array([1.1, 65520, 1e-8]).join()", "1.099609375,Infinity,0"),
+        (
+            "Iterator.from([1, 2, 3, 4]).filter(x => x % 2).map(x => x * 2).toArray().join() + [...Iterator.zip([[1, 2], 'ab'.split('')])].join('|')",
+            "2,61,a|2,b",
+        ),
+        (
+            "function* g() { yield 1; yield 2 } g().flatMap(x => [x, x]).take(3).toArray().join() + [...Iterator.concat([1], [2])]",
+            "1,1,21,2",
+        ),
+        ("[...new Set([1, 2, 3]).intersection(new Set([3, 2]))].join() + new Map([[1, 2]]).getOrInsert(3, 4)", "2,34"),
+        (
+            "JSON.parse('[1.0, {\"a\": -0}]', function (k, v, c) { return c.source ?? v }).flat().map(x => x.a ?? x).join()",
+            "1.0,-0",
+        ),
+        ("JSON.stringify({a: JSON.rawJSON('1e1000')})", "{\"a\":1e1000}"),
+        (
+            "Math.sumPrecise([1e20, 0.1, -1e20]) + ',' + (2.5).toExponential(0) + ',' + Error.isError(new TypeError)",
+            "0.1,3e+0,true",
+        ),
+        ("var p = new Proxy(Object.freeze({a: 1}), {get: () => 2}); try { p.a } catch (e) { e.name }", "TypeError"),
+        (
+            "var out; Array.fromAsync((async function* () { yield 1; yield 2 })(), x => x * 2).then(a => out = a.join())",
+            "2,4",
+        ),
+        (
+            "var w = new WeakMap, s = Symbol(); w.set(s, 5); w.get(s) + String(new WeakRef(s).deref() === s) + s.description",
+            "5trueundefined",
+        ),
+        ("'a\"b'.link('x\"y')", "<a href=\"x&quot;y\">a\"b</a>"),
+        ("/(?:(?=(abc)))?a/.exec('abc')[1] + ''", "undefined"),
+    ]);
+}
+
 #[test]
 fn garbage_is_collected() {
     check(&[

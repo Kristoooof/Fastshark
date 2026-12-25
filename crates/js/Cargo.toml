@@ -12,6 +12,7 @@ cranelift-native = "0.128.4"
 icu_casemap = "=2.2.0"
 icu_properties = "=2.2.0"
 memchr = "2.8.4"
+temporal_rs = { version = "=0.2.6", default-features = false, features = ["compiled_data", "float64_representable_durations"] }
 unicode-normalization = "0.1.26"
 
 [lints]

@@ -15,6 +15,7 @@ use crate::value::{Atoms, CellId, Key, MAX_STRING, Obj, Str, Value, long_texts};
 use std::any::Any;
 use std::cell::{Cell, OnceCell};
 use std::collections::VecDeque;
+use std::mem::ManuallyDrop;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -179,7 +180,7 @@ pub struct Vm {
     /// Why machine code stopped.
     pub(crate) machine_error: Option<Value>,
     /// What a function returned to machine code, or from it.
-    pub(crate) result: Value,
+    pub(crate) result: ManuallyDrop<Value>,
     /// The stack of the thread must not get below this address.
     floor: usize,
     /// Calls that find room without growing anything, and the bytes of the
@@ -224,6 +225,8 @@ pub struct Vm {
     /// The built-in `next` of arrays, which loops need not really call.
     pub array_next: Option<Obj>,
     pub array_values: Option<Obj>,
+    /// The empty text of symbols without a description.
+    pub(crate) nameless: Str,
     /// The getter behind `Array[Symbol.species]`.
     pub(crate) array_species: Value,
     /// The function behind `Array.fromAsync`, once somebody has called it.
@@ -253,6 +256,8 @@ pub struct Vm {
     pub joining: Vec<Obj>,
     /// Minutes that local time is ahead at a moment in seconds since 1970.
     pub time_zone: fn(i64) -> i32,
+    /// Its name, such as `Europe/Budapest`.
+    pub zone: String,
     /// The language of the user, such as `hu-HU`.
     pub language: String,
     /// Whose property is being read, for objects of the embedding program
@@ -289,7 +294,7 @@ impl Vm {
             known: HashMap::default(),
             budget: 0,
             machine_error: None,
-            result: Value::Undefined,
+            result: ManuallyDrop::new(Value::Undefined),
             floor: 0,
             frame_limit: 0,
             stack_limit: 0,
@@ -320,6 +325,7 @@ impl Vm {
             array_values: None,
             eval: None,
             array_species: Value::Undefined,
+            nameless: Str::latin(Vec::new()),
             from_async: None,
             indexed_protos: false,
             waits: Vec::new(),
@@ -333,6 +339,7 @@ impl Vm {
             searched: None,
             joining: Vec::new(),
             time_zone: |_| 0,
+            zone: "UTC".into(),
             language: "en-US".into(),
             receiver: Value::Undefined,
             interrupt: None,
@@ -811,6 +818,15 @@ impl Vm {
         self.temps.truncate(n);
         self.native_depth -= 1;
         r
+    }
+
+    /// Whether this is an error, and not only something that looks like one.
+    pub fn is_error(&self, o: Obj) -> bool {
+        match self.heap.kind(o) {
+            Kind::Error => true,
+            Kind::Host(c, _) => c.name == "DOMException",
+            _ => false,
+        }
     }
 
     pub fn is_callable(&self, v: &Value) -> bool {
@@ -1458,6 +1474,7 @@ impl Vm {
         let stop = self.frames.len() - 1;
         let p = if is_async { Proto::AsyncGenerator } else { Proto::Generator };
         let g = Generator {
+            is_async,
             state: GeneratorState::Running,
             frame: None,
             spare: Vec::new(),
@@ -3304,7 +3321,7 @@ impl Vm {
                 // Only the start of a function asks for them.
                 let args = self.frames.last_mut().and_then(|f| f.args.take()).unwrap_or_default();
                 let Some(f) = self.frames.last() else { return Value::Undefined };
-                let (function, strict) = (f.function, f.code.code.strict);
+                let (function, strict) = (f.function, f.code.code.strict || f.code.code.odd_params);
                 self.new_arguments(args.into(), function, strict)
             }
         }

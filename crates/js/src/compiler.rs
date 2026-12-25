@@ -3183,6 +3183,7 @@ impl Compiler {
         if is_simple && f.kind != FunctionKind::Arrow {
             self.f().own_params = f.params.len() as u32;
         }
+        self.f().code.odd_params = !is_simple;
         // Parameters that others use before they have a value.
         let late = if is_simple { Vec::new() } else { late_params(f) };
         // Parameters take the first places.
