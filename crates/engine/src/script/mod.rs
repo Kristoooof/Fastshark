@@ -500,6 +500,8 @@ pub(crate) struct World {
     watched: u64,
     /// The window has this layout already.
     shown: bool,
+    /// Whether the last layout may need pictures nobody has asked for.
+    unasked: bool,
     /// When to forget what is only kept to be quick.
     quiet: Option<Instant>,
     animator: Animator,
@@ -712,6 +714,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         watched: 0,
         // The window only knows how things look at first.
         shown: !page_moves,
+        unasked: false,
         quiet: None,
         animator: Animator::default(),
         ticks: (0, false),
@@ -1216,9 +1219,22 @@ impl World {
         self.boxes = None;
         self.shown = false;
         self.laid += 1;
-        self.load(v.missing.to_vec());
         self.view = Some(v.clone());
+        // Looking through the whole page can wait until somebody sees it.
+        self.unasked = true;
+        if !self.visible {
+            self.ask_for_missing();
+        }
         v
+    }
+
+    /// Loads the pictures and fonts that the page needs now.
+    fn ask_for_missing(&mut self) {
+        if std::mem::take(&mut self.unasked)
+            && let Some(s) = self.styles.clone()
+        {
+            self.load(self.page.wanted(self.viewport, &s));
+        }
     }
 
     /// For tests: doing everything from the start must give the same.
@@ -1355,6 +1371,7 @@ impl World {
     fn show(&mut self) {
         if self.visible {
             let v = self.view();
+            self.ask_for_missing();
             if !std::mem::replace(&mut self.shown, true) {
                 let drawn = self.publish_canvases();
                 self.moved = true;

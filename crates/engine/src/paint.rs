@@ -342,8 +342,13 @@ impl<'a> Canvas<'a> {
                     return;
                 }
                 let part = &mut row[(x0 - area.x0) as usize..(x1 - area.x0) as usize];
-                match &ink {
+                let ink = match &ink {
+                    Ink::Ramp(r) if r.same_in_rows => &Ink::Flat(r.at(x0, y)),
+                    ink => ink,
+                };
+                match ink {
                     Ink::Flat(c) if c.alpha() == 255 => part.fill(if layer { c.0 } else { c.0 & 0x00FF_FFFF }),
+                    Ink::Flat(c) if c.alpha() == 0 => {}
                     Ink::Flat(c) => part.iter_mut().for_each(|p| *p = over(*p, c.0, c.alpha(), layer)),
                     ink => part.iter_mut().zip(x0..).for_each(|(p, x)| {
                         let c = ink.at(x, y);
@@ -591,6 +596,7 @@ impl<'a> Canvas<'a> {
 enum Ink<'a> {
     Flat(Color),
     At(&'a dyn Fn(i32, i32) -> Color),
+    Ramp(&'a Ramp),
 }
 
 impl Ink<'_> {
@@ -598,6 +604,7 @@ impl Ink<'_> {
         match self {
             Ink::Flat(c) => *c,
             Ink::At(f) => f(x, y),
+            Ink::Ramp(r) => r.at(x, y),
         }
     }
 }
@@ -1783,8 +1790,7 @@ impl Pass<'_> {
                         let area = Rect::new(x, y, t.0.round().px(), t.1.round().px());
                         let ramp = Ramp::new(g, area, s.color, opacity, self.scale);
                         let whole = area == r;
-                        let ink = Ink::At(&|x, y| ramp.at(x, y));
-                        canvas.fill_rounded(area, if whole { radii } else { [0.0; 4] }, None, ink);
+                        canvas.fill_rounded(area, if whole { radii } else { [0.0; 4] }, None, Ink::Ramp(&ramp));
                     });
                     canvas.clip = old;
                 }
@@ -1842,6 +1848,8 @@ struct Ramp {
     origin: (i32, i32),
     kind: RampKind,
     repeating: bool,
+    /// Straight up or down.
+    same_in_rows: bool,
     stops: Vec<(f32, Color)>,
     /// The colours from the first stop to the last in small steps, and how
     /// many there are for a distance of 1. Mixing colours for every pixel
@@ -1920,7 +1928,9 @@ impl Ramp {
             stops.push((p, g.stops[i].0.unwrap_or(current).with_opacity(opacity)));
         }
         let origin = (r.x0, r.y0);
-        let mut ramp = Ramp { origin, kind, repeating: g.repeating, stops, table: Vec::new(), steps: 0.0 };
+        let same_in_rows = matches!(kind, RampKind::Linear { dir, .. } if dir.0.abs() < 1e-6);
+        let (table, repeating) = (Vec::new(), g.repeating);
+        let mut ramp = Ramp { origin, kind, repeating, same_in_rows, stops, table, steps: 0.0 };
         let span = ramp.stops[last].0 - ramp.stops[0].0;
         // Finer than the pixels, so that hard edges stay where they are.
         let count = (length * span * 4.0).clamp(1024.0, 16384.0);
@@ -1933,7 +1943,9 @@ impl Ramp {
     }
 
     fn at(&self, x: i32, y: i32) -> Color {
-        let (x, y) = ((x - self.origin.0) as f32 + 0.5, (y - self.origin.1) as f32 + 0.5);
+        // Without a hint of a slope from rounding.
+        let x = if self.same_in_rows { 0 } else { x - self.origin.0 };
+        let (x, y) = (x as f32 + 0.5, (y - self.origin.1) as f32 + 0.5);
         let mut t = match &self.kind {
             RampKind::Linear { dir, start, length } => (x * dir.0 + y * dir.1 - start) / length,
             RampKind::Radial { center, radius } => {

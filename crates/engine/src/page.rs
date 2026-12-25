@@ -863,7 +863,8 @@ impl Page {
 
     /// Lays the page out with styles that are known already.
     pub fn arrange(self: &Arc<Self>, engine: &Engine, v: Viewport, state: &Arc<State>, styles: &StyleTree) -> View {
-        self.arrange_again(engine, v, state, styles, None).0
+        let view = self.arrange_again(engine, v, state, styles, None).0;
+        View { missing: self.wanted(v, styles).into(), ..view }
     }
 
     /// The same, using what is left of the last layout.
@@ -879,9 +880,8 @@ impl Page {
         let (resources, version) = self.resources(state);
         let text = PageFonts { context: &engine.fonts, set: resources.fonts.as_ref() };
         let (l, kept) = layout_again(&self.doc, styles, &resources, v, &text, before);
-        let missing = self.wanted(v, styles).into();
         let (page, layout, state) = (self.clone(), Arc::new(l), state.clone());
-        (View { page, layout, state, cost: start.elapsed(), missing, version }, kept)
+        (View { page, layout, state, cost: start.elapsed(), missing: Arc::default(), version }, kept)
     }
 
     /// Shown when laying out the page fails.
@@ -956,7 +956,7 @@ impl Page {
     }
 
     /// What the visible parts of the page need and nobody has asked for yet.
-    fn wanted(&self, v: Viewport, styles: &StyleTree) -> Vec<(Wanted, Url)> {
+    pub(crate) fn wanted(&self, v: Viewport, styles: &StyleTree) -> Vec<(Wanted, Url)> {
         let mut wanted = self.wanted_fonts(v, styles);
         let mut seen: HashSet<&str> = HashSet::new();
         let mut image = |source: &str, seen: bool| {
