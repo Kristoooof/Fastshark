@@ -1548,8 +1548,14 @@ fn set_body(vm: &mut Vm, c: Call) -> Res {
 }
 
 /// `form.name` finds the field with that name.
-pub static FORM: HostClass =
-    HostClass { name: "Form", get: Some(|vm, o, key| vm.at_home(o, |vm| form_field(vm, o, key))), set: None, delete: None, keys: None, list: None };
+pub static FORM: HostClass = HostClass {
+    name: "Form",
+    get: Some(|vm, o, key| vm.at_home(o, |vm| form_field(vm, o, key))),
+    set: None,
+    delete: None,
+    keys: None,
+    list: None,
+};
 
 fn form_field(vm: &mut Vm, o: Obj, key: Key) -> Res<Option<Value>> {
     if vm.is_symbol(key) || inherited(vm, o, key) {
@@ -1588,8 +1594,14 @@ pub fn inherited(vm: &Vm, o: Obj, key: Key) -> bool {
 }
 
 /// Elements with an `id` are variables, unless there is one by that name.
-pub static NAMED: HostClass =
-    HostClass { name: "Named", get: Some(|vm, o, key| vm.at_home(o, |vm| named(vm, o, key))), set: None, delete: None, keys: None, list: None };
+pub static NAMED: HostClass = HostClass {
+    name: "Named",
+    get: Some(|vm, o, key| vm.at_home(o, |vm| named(vm, o, key))),
+    set: None,
+    delete: None,
+    keys: None,
+    list: None,
+};
 
 fn named(vm: &mut Vm, o: Obj, key: Key) -> Res<Option<Value>> {
     if vm.is_symbol(key) || inherited(vm, o, key) {

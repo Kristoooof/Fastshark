@@ -1532,7 +1532,7 @@ class Document extends Node {
   execCommand() { return false; } queryCommandSupported() { return false; } queryCommandEnabled() { return false; } queryCommandState() { return false; } queryCommandValue() { return ''; }
   write(...t) { $.write(t.join('')); } writeln(...t) { $.write(t.join('') + '\n'); }
   open() { if (this === doc) $.openDocument(); return this; } close() { if (this === doc) $.closeDocument(); }
-  exitFullscreen() { return leaveFull(); } webkitExitFullscreen() { leaveFull().catch(() => {}); } webkitCancelFullScreen() { this.webkitExitFullscreen(); } exitPointerLock() {} hasStorageAccess() { return Promise.resolve(true); }
+  exitFullscreen() { return leaveFull(); } webkitExitFullscreen() { leaveFull().catch(() => {}); } webkitCancelFullScreen() { this.webkitExitFullscreen(); } exitPointerLock() {} hasStorageAccess() { return Promise.resolve(!around.length); } requestStorageAccess() { return around.length ? Promise.reject(new DOMException("requestStorageAccess not allowed", "NotAllowedError")) : Promise.resolve(); }
   evaluate() { throw new DOMException('XPath is not supported.', 'NotSupportedError'); }
 }
 mix(Document, parentMethods);

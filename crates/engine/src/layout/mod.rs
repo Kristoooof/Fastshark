@@ -987,6 +987,9 @@ impl<'a> Ctx<'a> {
             // Buttons centre their label vertically.
             let dy = ((h - auto_h) / 2.0).floor();
             inner.children.iter_mut().for_each(|c| c.y += dy);
+            if matches!(b.kind, BoxKind::Block(_) | BoxKind::Inline(_)) {
+                inner.pending.iter_mut().for_each(|p| p.y += dy);
+            }
             inner.first_baseline = inner.first_baseline.map(|v| v + dy);
             inner.last_baseline = inner.last_baseline.map(|v| v + dy);
         }

@@ -5,8 +5,8 @@
 use crate::freeze;
 use crate::os;
 use crate::proto::{
-    self, Answer, Mail, Call, Cursor, FileJob, Framed, Frozen, Hello, Hole, Kind, Look, Open, Report, SocketAction, SocketEvent, TabEvent,
-    TabInput, ToBrowser, ToSite,
+    self, Answer, Call, Cursor, FileJob, Framed, Frozen, Hello, Hole, Kind, Look, Mail, Open, Report, SocketAction,
+    SocketEvent, TabEvent, TabInput, ToBrowser, ToSite,
 };
 use crate::shared::Paper;
 use crate::sound::Ring;
@@ -14,16 +14,16 @@ use crate::wire::{self, Blob};
 use fastshark_engine::css::color::Color;
 use fastshark_engine::depot::{Depot, FileAnswer, FileCall};
 use fastshark_engine::dom::NodeId;
+use fastshark_engine::frame::{Shot, Shown, Surface};
 use fastshark_engine::layout::Scrolls;
 use fastshark_engine::layout::changes::difference;
 use fastshark_engine::media::file::Piece;
 use fastshark_engine::media::sound::{Device, Frame, Mixer, Speaker};
 use fastshark_engine::net::{self, Fetch, Fetched, Flow, Request, Response, STOPPED};
-use fastshark_engine::frame::{Shot, Shown, Surface};
 use fastshark_engine::paint::{self, Canvas, Ground, Painter, Rect};
 use fastshark_engine::script::frames::{self as inner, Wish};
-use fastshark_engine::script::worker::{self, Parcel};
 use fastshark_engine::script::storage::{Storage, StoreAnswer, StoreCall};
+use fastshark_engine::script::worker::{self, Parcel};
 use fastshark_engine::script::{self, Input, Mouse, MouseKind, Output, Script, Setup};
 use fastshark_engine::select::{Place, Text};
 use fastshark_engine::session::{Effect, Key, Modifiers, Session};
@@ -198,9 +198,15 @@ impl net::Remote for Outside {
         };
         let page = r.referrer.ok_or_else(|| REFUSED.to_string())?.clone();
         match self.0.call(Call::Get { url: r.url.clone(), kind, page, reload: r.reload }) {
-            Answer::Got { url, status, content_type, body, fresh_for } => {
-                Ok(Response { url, posted: false, status, content_type, body: body.0, fresh_for, framing: Default::default() })
-            }
+            Answer::Got { url, status, content_type, body, fresh_for } => Ok(Response {
+                url,
+                posted: false,
+                status,
+                content_type,
+                body: body.0,
+                fresh_for,
+                framing: Default::default(),
+            }),
             Answer::Failed(why) => Err(why.into()),
             _ => Err(REFUSED.to_string().into()),
         }
@@ -753,7 +759,11 @@ impl Site {
         let mut id = id;
         if matches!(
             i,
-            TabInput::Key(_) | TabInput::KeyUp(_) | TabInput::Paste(_) | TabInput::Copy { .. } | TabInput::SelectAll
+            TabInput::Key(_)
+                | TabInput::KeyUp(_)
+                | TabInput::Paste(_)
+                | TabInput::Copy { .. }
+                | TabInput::SelectAll
                 | TabInput::Selected
         ) {
             while let Some(f) = self.tabs.get(&id).and_then(|t| t.focus).filter(|f| self.tabs.contains_key(f)) {
@@ -765,7 +775,7 @@ impl Site {
 
     /// Hands what the mouse does on to the frame under it. Returns whether
     /// there was one, and whether the page there has scrolled.
-    fn into_frame(&mut self, id: u64, t: &mut Tab, i: &TabInput) -> Option<bool> {
+    fn pass_into(&mut self, id: u64, t: &mut Tab, i: &TabInput) -> Option<bool> {
         let (n, kind, x, y) = match *i {
             TabInput::Mouse { n, kind, x, y, .. } => (n, kind, x, y),
             TabInput::Wheel { n, x, y, .. } => (n, MouseKind::Move, x, y),
@@ -832,7 +842,7 @@ impl Site {
 
     /// Returns whether something has scrolled.
     fn wheel(&mut self, id: u64, t: &mut Tab, i: TabInput) -> bool {
-        if self.into_frame(id, t, &i) == Some(true) {
+        if self.pass_into(id, t, &i) == Some(true) {
             return true;
         }
         let TabInput::Wheel { x, y, dy, modifiers, .. } = i else { return false };
@@ -865,7 +875,7 @@ impl Site {
                     inner.visible = v;
                 }
             }
-            i @ TabInput::Mouse { .. } if self.into_frame(id, t, &i).is_some() => {}
+            i @ TabInput::Mouse { .. } if self.pass_into(id, t, &i).is_some() => {}
             TabInput::Mouse { kind, x, y, button, modifiers, .. } => {
                 t.modifiers = modifiers;
                 t.mouse = (kind != MouseKind::Leave).then_some((x, y));

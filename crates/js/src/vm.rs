@@ -1670,9 +1670,7 @@ impl Vm {
     /// Calls the function behind a property of `o`. Most of them are built in.
     pub(crate) fn ask_function(&mut self, g: Obj, o: Obj) -> Res {
         let run = match self.heap.kind(g) {
-            Kind::Native(n)
-                if self.nested <= self.limits.native && n.realm == self.realm && !self.is_abroad(o) =>
-            {
+            Kind::Native(n) if self.nested <= self.limits.native && n.realm == self.realm && !self.is_abroad(o) => {
                 if let Some(v) = n.quick.and_then(|q| q(self, o)) {
                     return Ok(v);
                 }

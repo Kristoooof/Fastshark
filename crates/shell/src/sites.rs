@@ -469,9 +469,7 @@ impl Ear {
                 self.engine.net.cookies.set_by_script(&text, &page, &site.partition(&page));
                 Answer::Text(String::new())
             }
-            Call::Store { tab, call } if own(origin_of(&call)) => {
-                Answer::Stored(self.store(tab, placed(call, site)))
-            }
+            Call::Store { tab, call } if own(origin_of(&call)) => Answer::Stored(self.store(tab, placed(call, site))),
             Call::File { origin: ref asked, .. } if !own(asked) => Answer::Refused,
             Call::Get { ref page, .. } | Call::Fetch { ref page, .. } | Call::Part { ref page, .. }
                 if !own(&origin(page)) =>
@@ -710,12 +708,10 @@ fn ask_network(engine: &Engine, call: Call, partition: &str) -> Answer {
                 Err(e) => Answer::Failed(e.to_string()),
             }
         }
-        Call::Part { url, page, from, length } => {
-            match engine.net.part(&url, &page, partition, from, length) {
-                Ok(p) => Answer::Part { bytes: Blob(p.bytes.into()), whole: p.whole, total: p.total },
-                Err(e) => Answer::Failed(e),
-            }
-        }
+        Call::Part { url, page, from, length } => match engine.net.part(&url, &page, partition, from, length) {
+            Ok(p) => Answer::Part { bytes: Blob(p.bytes.into()), whole: p.whole, total: p.total },
+            Err(e) => Answer::Failed(e),
+        },
         Call::File { origin, job } => {
             let job = match job {
                 FileJob::Names => FileCall::Names,

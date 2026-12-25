@@ -7,8 +7,8 @@
 //! process of its own site, and lays its picture over this one. All that is
 //! left here is an object that can send messages.
 
-use super::worker::Parcel;
 use super::nodes::{arg_text, node_of, text_value, wrap};
+use super::worker::Parcel;
 use super::{Inbox, Input, Msg, Output, Setup, World, fire, hook, load, report, world, world_ref};
 use crate::STACK_SIZE;
 use crate::dom::{Document, NodeId};
@@ -320,12 +320,7 @@ fn ask(vm: &mut Vm, node: NodeId, to: Navigation, text: Option<String>) {
 }
 
 /// Makes a page in the background and shows it.
-fn prepare(
-    vm: &mut Vm,
-    node: NodeId,
-    make: impl FnOnce() -> Arc<Page> + Send + 'static,
-    alias: Option<&'static str>,
-) {
+fn prepare(vm: &mut Vm, node: NodeId, make: impl FnOnce() -> Arc<Page> + Send + 'static, alias: Option<&'static str>) {
     let w = world(vm);
     let load = w.id();
     let Some(f) = w.frames.get_mut(&node) else { return };
@@ -437,7 +432,8 @@ fn end(vm: &mut Vm, realm: u32) {
         }
         let w = world(vm);
         let asked = std::mem::take(&mut w.requests);
-        let held: Vec<usize> = std::mem::take(&mut w.tasks).into_iter().chain(asked.values().map(|a| a.callback)).collect();
+        let held: Vec<usize> =
+            std::mem::take(&mut w.tasks).into_iter().chain(asked.values().map(|a| a.callback)).collect();
         // This also stops them.
         drop(asked);
         held.into_iter().for_each(|t| vm.release(t));
@@ -634,11 +630,8 @@ pub(crate) fn laid_out(vm: &mut Vm) -> &mut World {
 
 /// Passes on what concerns all pages of the tab.
 pub fn spread(vm: &mut Vm, i: &Input) {
-    let all: Vec<u32> = world(vm)
-        .frames
-        .values()
-        .filter_map(|f| if let Inner::Local(r) = f.inner { Some(r) } else { None })
-        .collect();
+    let all: Vec<u32> =
+        world(vm).frames.values().filter_map(|f| if let Inner::Local(r) = f.inner { Some(r) } else { None }).collect();
     for r in all {
         vm.in_realm(r, |vm| super::receive(vm, Msg::Input(i.clone())));
     }

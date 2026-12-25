@@ -871,6 +871,7 @@ impl<'a> LineBuilder<'_, 'a> {
         let mut placed: Vec<Option<(Child, Place)>> = Vec::new();
         let mut spans: Vec<Span<'a>> = Vec::new();
         let mut run: Option<Run<'a>> = None;
+        let mut blocks: Vec<(usize, bool)> = Vec::new();
         for (node, style) in std::mem::take(&mut self.open) {
             let parent = spans.last().map_or(block, |s| s.style);
             let shift = spans.last().map_or(0.0, |s| s.shift) + self.shift(style, parent);
@@ -1009,7 +1010,14 @@ impl<'a> LineBuilder<'_, 'a> {
                     x += t.width;
                 }
                 Kind::OutOfFlow(b) => {
-                    self.out.pending.push(Pending { b, x, y: self.y });
+                    if b.style.in_line {
+                        self.out.pending.push(Pending { b, x, y: self.y });
+                    } else {
+                        // As a block it would begin a line of its own.
+                        let below = run.is_some() || placed.iter().any(Option::is_some);
+                        blocks.push((self.out.pending.len(), below));
+                        self.out.pending.push(Pending { b, x: 0.0, y: self.y });
+                    }
                 }
                 Kind::Break(_) | Kind::Atomic(None, _) | Kind::Float(_) => {}
             }
@@ -1031,6 +1039,9 @@ impl<'a> LineBuilder<'_, 'a> {
         self.open = spans.iter().map(|s| (s.node, s.style)).collect();
 
         let height = (above + below).max(edge_height);
+        for (i, _) in blocks.into_iter().filter(|b| b.1) {
+            self.out.pending[i].y += height;
+        }
         for (mut c, place) in placed.into_iter().flatten() {
             c.y += self.y
                 + match place {

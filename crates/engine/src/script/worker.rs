@@ -13,7 +13,7 @@ use fastshark_js::value::Value;
 use fastshark_js::vm::{Call, Vm};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use url::Url;
 
 const NOTHING: Res = Ok(Value::Undefined);

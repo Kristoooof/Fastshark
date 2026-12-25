@@ -400,7 +400,7 @@ impl Heap {
         let (x, y) = (std::ptr::from_mut(self.get_mut(a)), std::ptr::from_mut(self.get_mut(b)));
         // SAFETY: they are different objects, and nothing moves the list of
         // objects in between.
-        unsafe { std::mem::swap(&mut *x, &mut *y) };
+        unsafe { std::ptr::swap(x, y) };
         // How old they are goes with the place.
         let (x, y) = (self.get(a).age, self.get(b).age);
         self.objects[a.0 as usize].as_mut().into_iter().for_each(|o| o.age = y);

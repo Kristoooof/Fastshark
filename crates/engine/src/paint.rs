@@ -194,7 +194,17 @@ impl<'a> Canvas<'a> {
     pub fn new(pixels: &'a mut [u32], width: u32, height: u32) -> Self {
         assert!(pixels.len() >= width as usize * height as usize);
         let (width, height) = (width as i32, height as i32);
-        Canvas { pixels, width, height, clip: Rect::new(0, 0, width, height), top: 0, layer: false, films: Vec::new(), frames: Vec::new(), depth: 0 }
+        Canvas {
+            pixels,
+            width,
+            height,
+            clip: Rect::new(0, 0, width, height),
+            top: 0,
+            layer: false,
+            films: Vec::new(),
+            frames: Vec::new(),
+            depth: 0,
+        }
     }
 
     /// Narrows the clip and returns the old one, to be restored by the caller.

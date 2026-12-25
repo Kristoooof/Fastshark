@@ -719,7 +719,40 @@ mod tests {
     fn samples() -> Vec<Vec<u8>> {
         let u = Url::parse("https://a.hu/x?y#z").expect("url");
         let all = [
-            ToBrowser::Frame { tab: 1, doc: 2, buffer: 3, half: 1, changed: Some(((1, -2), (3, 4))) },
+            ToBrowser::Frame {
+                tab: 1,
+                doc: 2,
+                buffer: 3,
+                half: 1,
+                changed: Some(((1, -2), (3, 4))),
+                holes: vec![Hole { frame: 7, below: Some(1), area: ((0, 0), (5, 6)), clip: ((1, 1), (2, 2)) }],
+                clear: true,
+            },
+            ToBrowser::Port { port: 4, parcel: Mail { bytes: Blob(vec![1]), ports: vec![2, 3] } },
+            ToBrowser::Event {
+                tab: 1,
+                doc: 2,
+                event: TabEvent::Frame(Wish {
+                    number: 1,
+                    load: 2,
+                    url: u.clone(),
+                    post: None,
+                    text: Some("<p>".into()),
+                    name: "n".into(),
+                    limits: Limits { alone: true, ..Default::default() },
+                    size: (300.0, 150.0),
+                }),
+            },
+            ToBrowser::Event {
+                tab: 1,
+                doc: 2,
+                event: TabEvent::Post {
+                    to: (1, 2),
+                    from: 3,
+                    mail: Mail { bytes: Blob(vec![9]), ports: vec![] },
+                    origin: "*".into(),
+                },
+            },
             ToBrowser::Look {
                 tab: 1, doc: 2, look: Look { title: "Cím".into(), found: (1, 2), ..Default::default() }
             },

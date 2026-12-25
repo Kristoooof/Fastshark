@@ -239,7 +239,15 @@ pub fn open_at(engine: &Engine, r: Response, like: &Url) -> Arc<Page> {
 /// An answer that no server gave.
 pub fn made(url: Url, content_type: &str, body: Vec<u8>) -> Response {
     let content_type = content_type.to_string();
-    Response { url, posted: false, status: 200, content_type, body, fresh_for: Duration::ZERO, framing: Default::default() }
+    Response {
+        url,
+        posted: false,
+        status: 200,
+        content_type,
+        body,
+        fresh_for: Duration::ZERO,
+        framing: Default::default(),
+    }
 }
 
 /// A page from markup that did not come from the network.

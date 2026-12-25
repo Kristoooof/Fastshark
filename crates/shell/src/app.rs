@@ -1,7 +1,7 @@
 //! The window: events in, pixels out. Sleeps whenever nothing happens.
 
 use crate::chrome::{self, Chrome, Hit, Overlays};
-use crate::frames::{self, Frames, Wanted};
+use crate::frames::{self, Drawn, Frames, Wanted};
 use crate::freeze::{self, Still};
 use crate::internal;
 use crate::os;
@@ -572,7 +572,7 @@ impl App {
     fn message(&mut self, site: u64, m: ToBrowser) {
         match m {
             ToBrowser::Frame { tab, doc, buffer, half, holes, clear, .. } if tab >= frames::FIRST => {
-                let of = self.frames.frame(site, tab, doc, buffer, half, &holes, clear);
+                let of = self.frames.frame(site, tab, doc, &Drawn { buffer, half, holes: &holes, clear });
                 if of == Some(self.tab().id) {
                     self.redraw();
                 }

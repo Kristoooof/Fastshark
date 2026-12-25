@@ -118,6 +118,8 @@ pub struct ComputedStyle {
 
     // Reset on every element.
     pub display: Display,
+    /// It would lie among text if it had not been taken out of the flow.
+    pub in_line: bool,
     pub bidi: Bidi,
     pub position: Position,
     pub border_box: bool,
@@ -216,6 +218,7 @@ impl ComputedStyle {
                 vars: Arc::default(),
                 svg: None,
                 display: Display::Inline,
+                in_line: false,
                 bidi: Bidi::Normal,
                 position: Position::Static,
                 border_box: false,
@@ -1216,6 +1219,7 @@ impl<'a> Cascade<'a> {
         }
         let mut s = self.cascade(base, &m, &hints, &inline, parent);
         if is_root || s.is_out_of_flow() || s.float != Float::None {
+            s.in_line = s.display.is_inline();
             s.display = s.display.blockified();
         }
         let s = Arc::new(s);
@@ -1236,6 +1240,7 @@ impl<'a> Cascade<'a> {
             s.content.as_ref()?;
         }
         if s.is_out_of_flow() || s.float != Float::None {
+            s.in_line = s.display.is_inline();
             s.display = s.display.blockified();
         }
         self.unique += 1;
@@ -1453,6 +1458,11 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<Property> {
             {
                 if let Some(v) = dimension(value) {
                     css(name, &v);
+                }
+            }
+            "frameborder" if tag == "iframe" => {
+                if matches!(value.trim(), "0" | "no" | "NO" | "No") {
+                    css("border-width", "0");
                 }
             }
             "bgcolor" if is_cell || matches!(tag, "table" | "tr" | "body" | "tbody" | "thead") => {

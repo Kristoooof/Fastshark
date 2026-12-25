@@ -539,7 +539,6 @@ impl DomBuilder {
         pairs[first].1
     }
 
-
     /// Copies the children of a node of another document to the end of `to`.
     pub fn import(&mut self, other: &Document, from: NodeId, to: NodeId) {
         let mut open = vec![(from, to)];

@@ -262,9 +262,9 @@ impl<'a> Ctx<'a> {
             let ih = self.layout(i, Space { forced_w: Some(w), ..Space::new(width, Some(h)) }).frag.h;
             let align = self.align(i, b);
             let (x, y) = if row {
-                (at(s.justify_content, width, w), at(align, h, ih))
+                (at(s.justify_content, width, w + e.margin_h()), at(align, h, ih + e.margin_v()))
             } else {
-                (at(align, width, w), at(s.justify_content, h, ih))
+                (at(align, width, w + e.margin_h()), at(s.justify_content, h, ih + e.margin_v()))
             };
             let x = if mirrored { width - x - w - e.margin_h() } else { x };
             r.pending.push(Pending { b: i, x, y });

@@ -1284,14 +1284,8 @@ fn run_there(vm: &mut Vm, src: &str) -> Value {
 
 #[test]
 fn worlds_end_with_their_last_object() {
-    static THING: fastshark_js::object::HostClass = fastshark_js::object::HostClass {
-        name: "Thing",
-        get: None,
-        set: None,
-        delete: None,
-        keys: None,
-        list: None,
-    };
+    static THING: fastshark_js::object::HostClass =
+        fastshark_js::object::HostClass { name: "Thing", get: None, set: None, delete: None, keys: None, list: None };
     let mut vm = Vm::new();
     let old = vm.global;
     // Somebody holds the window of a frame, which then gets another page.

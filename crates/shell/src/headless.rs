@@ -1,7 +1,7 @@
 //! Without a window: screenshots, memory measurements and the test of the
 //! walls between sites. Pages run in the same processes as in the window.
 
-use crate::frames::{Frames, Wanted};
+use crate::frames::{Drawn, Frames, Wanted};
 use crate::internal;
 use crate::os;
 use crate::profile::Profile;
@@ -104,7 +104,7 @@ impl Browser {
     fn frame_message(&mut self, site: u64, m: ToBrowser, console: bool) {
         match m {
             ToBrowser::Frame { tab, doc, buffer, half, holes, clear, .. } => {
-                self.frames.frame(site, tab, doc, buffer, half, &holes, clear);
+                self.frames.frame(site, tab, doc, &Drawn { buffer, half, holes: &holes, clear });
             }
             ToBrowser::Look { tab, doc, look } => drop(self.frames.set_look(site, tab, doc, look)),
             ToBrowser::Port { port, parcel } => self.frames.port(site, port, parcel),

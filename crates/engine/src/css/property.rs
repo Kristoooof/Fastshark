@@ -80,6 +80,13 @@ impl Display {
     }
 
     /// Display of a flex item or absolutely positioned box.
+    pub fn is_inline(self) -> bool {
+        matches!(
+            self,
+            Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable
+        )
+    }
+
     pub fn blockified(self) -> Display {
         match self {
             Display::Inline | Display::InlineBlock => Display::Block,

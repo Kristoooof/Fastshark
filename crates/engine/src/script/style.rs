@@ -308,11 +308,14 @@ fn read(text: &str, name: &str) -> String {
     String::new()
 }
 
-pub static STYLE: HostClass =
-    HostClass { name: "CSSStyleDeclaration",
-        get: Some(|vm, o, key| vm.at_home(o, |vm| get(vm, o, key))),
-        set: Some(|vm, o, key, v| vm.at_home(o, |vm| set(vm, o, key, v))),
-        delete: None, keys: None, list: None };
+pub static STYLE: HostClass = HostClass {
+    name: "CSSStyleDeclaration",
+    get: Some(|vm, o, key| vm.at_home(o, |vm| get(vm, o, key))),
+    set: Some(|vm, o, key, v| vm.at_home(o, |vm| set(vm, o, key, v))),
+    delete: None,
+    keys: None,
+    list: None,
+};
 pub static COMPUTED: HostClass = HostClass {
     name: "CSSStyleDeclaration",
     get: Some(|vm, o, key| vm.at_home(o, |vm| get(vm, o, key))),
@@ -600,7 +603,12 @@ fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
         (b[1] + b[3] + p(1) + p(3), b[0] + b[2] + p(0) + p(2))
     };
     match name {
-        "display" => s.display.text().into(),
+        "display" => {
+            let up = styles.flat.parent(world(vm).doc(), id).and_then(|p| styles.get(p)).map(|p| p.display);
+            let is_item = matches!(up, Some(Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid));
+            let d = if is_item && !pseudo { s.display.blockified() } else { s.display };
+            d.text().into()
+        }
         "position" => s.position.text().into(),
         "float" => s.float.text().into(),
         "clear" => s.clear.text().into(),

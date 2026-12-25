@@ -423,7 +423,8 @@ impl Net {
                 cross_site: cross_site || site != own,
                 safe_navigation: r.kind == Kind::Document && post.is_none() && site == own,
             };
-            let cached = self.cache.as_ref().filter(|_| post.is_none() && !framed).and_then(|c| c.get(site, url.as_str()));
+            let cached =
+                self.cache.as_ref().filter(|_| post.is_none() && !framed).and_then(|c| c.get(site, url.as_str()));
             if let Some(e) = &cached
                 && !r.reload
                 && e.fresh_until > time::now()
@@ -1295,7 +1296,15 @@ fn data(url: &Url) -> Option<Response> {
     } else {
         content_type.to_string()
     };
-    Some(Response { url: url.clone(), posted: false, status: 200, content_type, body, fresh_for: DEFAULT_FRESH, framing: Default::default() })
+    Some(Response {
+        url: url.clone(),
+        posted: false,
+        status: 200,
+        content_type,
+        body,
+        fresh_for: DEFAULT_FRESH,
+        framing: Default::default(),
+    })
 }
 
 #[cfg(test)]

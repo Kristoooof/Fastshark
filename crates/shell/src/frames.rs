@@ -27,6 +27,8 @@ const FIRST_PORT: u64 = 1 << 52;
 /// Frames of one tab, and how deep they may lie in each other.
 const MAX_FRAMES: usize = 200;
 const MAX_DEPTH: usize = 8;
+/// A larger frame is not drawn.
+const MAX_PIXELS: usize = 24 << 20;
 const MAX_PORTS: usize = 100_000;
 /// After something the user did, a page may do more.
 const GRACE: Duration = Duration::from_secs(3);
@@ -97,6 +99,14 @@ struct Root {
 /// The two processes that have an end of a pipe, and how they call it.
 struct Pipe {
     ends: [(Arc<Site>, u64); 2],
+}
+
+/// A picture that a page in a frame has finished.
+pub struct Drawn<'a> {
+    pub buffer: u32,
+    pub half: u8,
+    pub holes: &'a [Hole],
+    pub clear: bool,
 }
 
 /// What the window has to do for a page in a frame.
@@ -278,7 +288,8 @@ impl Frames {
         let size = f.places.first().map_or((px(f.size.0), px(f.size.1)), |p| {
             ((p.area.x1 - p.area.x0).clamp(0, 8192) as u32, (p.area.y1 - p.area.y0).clamp(0, 8192) as u32)
         });
-        if !visible || f.places.is_empty() || size.0 == 0 || size.1 == 0 {
+        let pixels = size.0 as usize * size.1 as usize;
+        if !visible || f.places.is_empty() || pixels == 0 || pixels > MAX_PIXELS {
             return;
         }
         if f.picture.as_ref().is_some_and(|p| (p.width, p.height) == size) {
@@ -370,7 +381,11 @@ impl Frames {
             TabEvent::Dialog { id, .. } => self.tell(slot, TabInput::Answer { id, value: None }),
             TabEvent::Awake(on) => {
                 if let Some(r) = self.roots.get_mut(&tab) {
-                    if on { r.awake.insert(slot) } else { r.awake.remove(&slot) };
+                    if on {
+                        r.awake.insert(slot)
+                    } else {
+                        r.awake.remove(&slot)
+                    };
                 }
                 return vec![Wanted::Redraw(tab)];
             }
@@ -544,12 +559,8 @@ impl Frames {
     /// A process has ended.
     pub fn gone(&mut self, site: u64) {
         let is_it = |s: &Slot| s.site.id == site;
-        let all: Vec<u64> = self
-            .all
-            .iter()
-            .filter(|(_, f)| f.shown.iter().chain(&f.opening).any(is_it))
-            .map(|(id, _)| *id)
-            .collect();
+        let all: Vec<u64> =
+            self.all.iter().filter(|(_, f)| f.shown.iter().chain(&f.opening).any(is_it)).map(|(id, _)| *id).collect();
         for id in all {
             let Some(f) = self.all.get_mut(&id) else { continue };
             (f.shown, f.opening, f.picture, f.front) = (None, None, None, None);
@@ -563,7 +574,15 @@ impl Frames {
     }
 
     /// Leads a window elsewhere: one that lies in this page, or the outermost.
-    fn lead(&mut self, tab: u64, from: u64, id: u64, url: Url, post: Option<fastshark_engine::net::Post>, asked: bool) -> Vec<Wanted> {
+    fn lead(
+        &mut self,
+        tab: u64,
+        from: u64,
+        id: u64,
+        url: Url,
+        post: Option<fastshark_engine::net::Post>,
+        asked: bool,
+    ) -> Vec<Wanted> {
         if !matches!(url.scheme(), "http" | "https") {
             return Vec::new();
         }
@@ -744,8 +763,7 @@ impl Frames {
                 all.iter().all(|v| v.abs() < 1 << 24) && !p.area.is_empty()
             };
             let place = |h: &Hole| Place { area: rect(h.area), clip: rect(h.clip), below: h.below };
-            let new: Vec<Place> =
-                holes.iter().filter(|h| h.frame == *id).map(place).filter(sane).take(16).collect();
+            let new: Vec<Place> = holes.iter().filter(|h| h.frame == *id).map(place).filter(sane).take(16).collect();
             let size = |p: &[Place]| p.first().map(|p| (p.area.x1 - p.area.x0, p.area.y1 - p.area.y0));
             if size(&new) != size(&f.places) || !new.is_empty() && f.picture.is_none() {
                 fit.push(*id);
@@ -756,7 +774,8 @@ impl Frames {
     }
 
     /// The page in a frame has drawn. Returns the tab to be drawn again.
-    pub fn frame(&mut self, site: u64, id: u64, doc: u64, buffer: u32, half: u8, holes: &[Hole], clear: bool) -> Option<u64> {
+    pub fn frame(&mut self, site: u64, id: u64, doc: u64, d: &Drawn) -> Option<u64> {
+        let Drawn { buffer, half, holes, clear } = *d;
         let tab = self.tab_of(site, id, doc)?;
         let f = self.all.get_mut(&id)?;
         if f.picture.as_ref().is_none_or(|p| p.id != buffer) || half > 1 {
@@ -868,9 +887,10 @@ fn fetch(
                 return Err("tiltott cím".into());
             }
             match page::request_for(&sites.engine.net, to, Some(&partition)) {
-                Ok(r) if !may_be_framed(&r.framing, &r.url, around) => {
-                    internal::written(&r.url, page::error_html(&r.url, "Ez az oldal nem engedi, hogy más oldalak megmutassák."))
-                }
+                Ok(r) if !may_be_framed(&r.framing, &r.url, around) => internal::written(
+                    &r.url,
+                    page::error_html(&r.url, "Ez az oldal nem engedi, hogy más oldalak megmutassák."),
+                ),
                 Ok(r) => {
                     let body = Arc::new(Blob(r.body));
                     Arrived { url: r.url, posted: r.posted, status: r.status, content_type: r.content_type, body }
@@ -885,7 +905,7 @@ fn fetch(
     let opaque = !matches!(document.url.scheme(), "http" | "https");
     let alone = limits.alone || opaque;
     let same = sites::key(&document.url) == sites::key(top) && !alone;
-    let guest = (!same).then(|| Guest { of: partition, alone });
+    let guest = (!same).then_some(Guest { of: partition, alone });
     let site = sites.get_for(if opaque { up } else { &document.url }, id, guest)?;
     Ok(Came::There(document, site))
 }
