@@ -192,6 +192,13 @@ impl Site {
         self.guest.as_ref().map_or_else(|| cookies::partition(page), |g| g.of.clone())
     }
 
+    fn has_partition(&self, name: &str) -> bool {
+        match &self.guest {
+            Some(g) => g.of == name,
+            None => Url::parse(&self.key).is_ok_and(|u| cookies::partition(&u) == name),
+        }
+    }
+
     /// Under which name an origin keeps something.
     fn place(&self, origin: &str) -> String {
         self.guest.as_ref().map_or_else(|| origin.to_string(), |g| format!("{origin}^{}", g.of))
@@ -214,7 +221,7 @@ pub struct Settings {
 pub struct Sites {
     pub engine: Arc<Engine>,
     settings: Settings,
-    running: Mutex<HashMap<String, Weak<Site>>>,
+    running: Arc<Mutex<HashMap<String, Weak<Site>>>>,
     /// `sessionStorage` of the tabs.
     sessions: Sessions,
     next: AtomicU64,
@@ -233,7 +240,15 @@ pub fn key(url: &Url) -> String {
 impl Sites {
     pub fn new(engine: Arc<Engine>, settings: Settings, sink: Sink) -> Sites {
         let next = AtomicU64::new(1);
-        Sites { engine, settings, running: Mutex::default(), sessions: Arc::default(), next, sink }
+        let running = Arc::<Mutex<HashMap<String, Weak<Site>>>>::default();
+        let all = running.clone();
+        let _ = engine.net.cookies.watch.set(Box::new(move |partition| {
+            let live: Vec<_> = lock(&all).values().filter_map(Weak::upgrade).collect();
+            // The others need not know that anything happened.
+            let own = |s: &&Arc<Site>| partition.is_none_or(|p| s.has_partition(p));
+            live.iter().filter(own).for_each(|s| s.send(ToSite::Cookies));
+        }));
+        Sites { engine, settings, running, sessions: Arc::default(), next, sink }
     }
 
     /// The process for a page, started if needed.

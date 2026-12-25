@@ -80,6 +80,8 @@ pub enum ToSite {
     },
     /// Answered at once, unless the process is stuck.
     Ping,
+    /// Scripts may see other cookies than before.
+    Cookies,
     /// Only for tests: end at once, as if by a grave error.
     Crash,
     /// Only for tests: try what must not be possible.
@@ -92,7 +94,7 @@ pub enum ToSite {
 
 wire!(enum ToSite {
     Hello(h), Buffer { tab, id, width, height, handle }, NoBuffer { tab }, Port { port, parcel }, Sound { rate, handle }, Open(o), Early { tab, url, content_type, start }, Cancel { tab }, Tab { tab, input },
-    Close { tab }, Reply { id, answer }, Socket { id, event }, Report { id }, Serve { id, url }, Ping, Crash, TryEscape { file, address, other },
+    Close { tab }, Reply { id, answer }, Socket { id, event }, Report { id }, Serve { id, url }, Ping, Cookies, Crash, TryEscape { file, address, other },
 });
 
 /// A message of a script, with the numbers of the ports that go along.

@@ -5,7 +5,7 @@
 use crate::time;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use url::Url;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,10 +43,15 @@ pub struct Origin<'a> {
     pub safe_navigation: bool,
 }
 
+pub type Watch = Box<dyn Fn(Option<&str>) + Send + Sync>;
+
 #[derive(Default)]
 pub struct Jar {
     cookies: Mutex<Vec<Cookie>>,
     dirty: AtomicBool,
+    /// Called when scripts may see something else than before, with the site
+    /// that it concerns or `None` for all.
+    pub watch: OnceLock<Watch>,
 }
 
 const MAX_SIZE: usize = 4096;
@@ -172,7 +177,13 @@ impl Jar {
         let mut all = self.lock();
         let same =
             |o: &Cookie| o.partition == c.partition && o.name == c.name && o.domain == c.domain && o.path == c.path;
+        let mut seen = !c.http_only;
         if let Some(i) = all.iter().position(same) {
+            let old = &all[i];
+            seen = !(old.http_only && c.http_only)
+                && (&old.value, old.http_only, old.secure, old.expires.is_some())
+                    != (&c.value, c.http_only, c.secure, c.expires.is_some())
+                || c.expires.is_some_and(|e| e <= time::now());
             // An unencrypted connection must not replace a protected cookie.
             if all[i].secure && !is_trustworthy(url) {
                 return;
@@ -194,7 +205,17 @@ impl Jar {
             }
             all.push(c);
         }
+        drop(all);
         self.dirty.store(true, Ordering::Relaxed);
+        if seen {
+            self.tell(Some(partition));
+        }
+    }
+
+    fn tell(&self, partition: Option<&str>) {
+        if let Some(w) = self.watch.get() {
+            w(partition);
+        }
     }
 
     /// Value of the `Cookie` header, if there is anything to send.
@@ -270,6 +291,7 @@ impl Jar {
     pub fn clear(&self, partition: Option<&str>) {
         self.lock().retain(|c| partition.is_some_and(|p| c.partition != p));
         self.dirty.store(true, Ordering::Relaxed);
+        self.tell(partition);
     }
 
     /// Text for the profile, if anything changed since the last call.
@@ -390,6 +412,36 @@ mod tests {
         assert_eq!(get(true, true).as_deref(), Some("l=1; n=1"));
         // A foreign form that posts here is not logged in.
         assert_eq!(get(true, false).as_deref(), Some("n=1"));
+    }
+
+    #[test]
+    fn watching() {
+        use std::sync::Arc;
+        let (jar, seen) = (Jar::default(), Arc::new(Mutex::new(0)));
+        let count = seen.clone();
+        let _ = jar.watch.set(Box::new(move |p| {
+            assert!(p.is_none_or(|p| p == "a.com"));
+            *count.lock().expect("count") += 1;
+        }));
+        let u = Url::parse("https://a.com/").expect("url");
+        // Only what scripts can tell apart counts.
+        for (text, changes) in [
+            ("a=1", 1),
+            ("a=1", 0),
+            ("a=2", 1),
+            ("h=1; HttpOnly", 0),
+            ("h=2; HttpOnly", 0),
+            ("a=2; HttpOnly", 1),
+            ("a=3; Secure", 1),
+            ("a=3; Max-Age=0", 1),
+            ("bad=1; Domain=b.com", 0),
+        ] {
+            let before = *seen.lock().expect("count");
+            jar.set(text, &u, "a.com");
+            assert_eq!(*seen.lock().expect("count") - before, changes, "{text}");
+        }
+        jar.clear(None);
+        assert_eq!(*seen.lock().expect("count"), 6);
     }
 
     #[test]

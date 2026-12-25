@@ -48,6 +48,17 @@ const IMAGE_BUDGET: usize = 64 << 20;
 /// Background tabs give their layout back after this long.
 const HIBERNATE_AFTER: Duration = Duration::from_secs(30);
 
+/// What scripts were told about their cookies, by the address of the page.
+#[derive(Default)]
+struct Cookies {
+    /// Goes up with every change.
+    version: u64,
+    known: HashMap<Url, (Instant, String)>,
+}
+
+/// Cookies also expire without a word.
+const COOKIES_FRESH: Duration = Duration::from_secs(1);
+
 /// The line to the browser.
 struct Client {
     out: Mutex<os::Writer>,
@@ -56,6 +67,7 @@ struct Client {
     flows: Mutex<HashMap<u64, Sender<Answer>>>,
     next: AtomicU64,
     sockets: Mutex<HashMap<u64, Listener>>,
+    cookies: Mutex<Cookies>,
     speaker: Speakers,
     /// Number of the last wish for one.
     wishes: AtomicU64,
@@ -72,6 +84,16 @@ impl Client {
 
     fn event(&self, tab: u64, doc: u64, event: TabEvent) {
         self.send(&ToBrowser::Event { tab, doc, event });
+    }
+
+    fn cookies(&self) -> std::sync::MutexGuard<'_, Cookies> {
+        self.cookies.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn cookies_changed(&self) {
+        let mut c = self.cookies();
+        c.version += 1;
+        c.known.clear();
     }
 
     /// Asks and waits for the answer. Any thread may do it at any time.
@@ -271,14 +293,30 @@ impl net::Remote for Outside {
     }
 
     fn cookies(&self, url: &Url) -> String {
-        match self.0.call(Call::Cookies { page: url.clone() }) {
-            Answer::Text(t) => t,
-            _ => String::new(),
+        let version = {
+            let c = self.0.cookies();
+            if let Some((_, t)) = c.known.get(url).filter(|k| k.0.elapsed() < COOKIES_FRESH) {
+                return t.clone();
+            }
+            c.version
+        };
+        let Answer::Text(t) = self.0.call(Call::Cookies { page: url.clone() }) else { return String::new() };
+        let mut c = self.0.cookies();
+        // Otherwise something changed after the answer.
+        if c.version == version {
+            if c.known.len() > 50 {
+                c.known.clear();
+            }
+            c.known.insert(url.clone(), (Instant::now(), t.clone()));
         }
+        t
     }
 
     fn set_cookie(&self, text: &str, url: &Url) {
-        self.0.call(Call::SetCookie { page: url.clone(), text: text.into() });
+        // Nobody has to wait: whatever is asked next arrives after it.
+        let id = self.0.next.fetch_add(1, Ordering::Relaxed);
+        self.0.send(&ToBrowser::Call { id, call: Call::SetCookie { page: url.clone(), text: text.into() } });
+        self.0.cookies_changed();
     }
 
     fn part(&self, url: &Url, page: &Url, from: u64, length: u64) -> Result<Piece, String> {
@@ -461,6 +499,7 @@ pub fn main() -> ExitCode {
         flows: Mutex::default(),
         next: AtomicU64::new(1),
         sockets: Mutex::default(),
+        cookies: Mutex::default(),
         speaker: Speakers::default(),
         wishes: AtomicU64::new(0),
     });
@@ -495,6 +534,7 @@ pub fn main() -> ExitCode {
         match wire::read(&mut from) {
             Ok(ToSite::Reply { id, answer }) => client.answered(id, answer),
             Ok(ToSite::Socket { id, event }) => client.heard(id, event),
+            Ok(ToSite::Cookies) => client.cookies_changed(),
             Ok(m) => {
                 let _ = tx.send(Event::Browser(m));
             }
@@ -667,7 +707,7 @@ impl Site {
                 let worked = try_escape(&self.client, &file, &address, &other);
                 self.client.send(&ToBrowser::Escaped(worked));
             }
-            ToSite::Hello(_) | ToSite::Reply { .. } | ToSite::Socket { .. } => {}
+            ToSite::Hello(_) | ToSite::Reply { .. } | ToSite::Socket { .. } | ToSite::Cookies => {}
         }
     }
 
