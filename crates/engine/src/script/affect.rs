@@ -2,9 +2,10 @@
 //! the result all the time, so it matters that only that much is done again.
 
 use super::World;
-use crate::css::selector::{AROUND, BELOW, BESIDE, BESIDE_BELOW, Changed, SELF, all_names_of, feature};
+use crate::css::selector::{AROUND, BELOW, BESIDE, BESIDE_BELOW, Cause, Changed, SELF, all_names_of, feature};
 use crate::dom::NodeId;
 use crate::fast::HashSet;
+use std::rc::Rc;
 
 /// What the user can do to an element, for selectors.
 const BY_USER: [(u8, &str); 6] =
@@ -12,29 +13,70 @@ const BY_USER: [(u8, &str); 6] =
 
 impl World {
     /// Marks everything that selectors reach from here.
-    fn reach(&mut self, id: NodeId, reach: u8, feature: Option<u64>) {
+    fn reach(&mut self, id: NodeId, reach: u8, cause: Cause) {
         if reach & SELF != 0 {
             self.dirty.nodes.insert(id);
         }
         if reach & BELOW != 0 {
-            self.dirty.trees.insert(id);
+            self.look_below(id, cause);
         }
         if reach & (BESIDE | BESIDE_BELOW) != 0 {
-            let doc = &self.dom.doc;
-            let after = std::iter::successors(doc.next_element(id), |n| doc.next_element(*n));
-            let list = if reach & BESIDE_BELOW != 0 { &mut self.dirty.trees } else { &mut self.dirty.nodes };
-            list.extend(after);
+            let doc = self.dom.doc.clone();
+            for n in std::iter::successors(doc.next_element(id), |n| doc.next_element(*n)) {
+                self.dirty.nodes.insert(n);
+                if reach & BESIDE_BELOW != 0 {
+                    self.look_below(n, cause);
+                }
+            }
         }
         if reach & AROUND != 0
-            && let Some(f) = feature
+            && let Cause::Feature(f) = cause
         {
             self.reach_around(&[id], Changed::Feature(f));
         }
     }
 
+    fn look_below(&mut self, id: NodeId, cause: Cause) {
+        let all = self.below.entry(id).or_default();
+        if !all.contains(&cause) {
+            all.push(cause);
+        }
+    }
+
+    /// Finds those inside of elements that a change there may matter for.
+    pub(super) fn settle_below(&mut self) {
+        let all = std::mem::take(&mut self.below);
+        let doc = self.dom.doc.clone();
+        let mut open: Vec<(NodeId, Rc<HashSet<u64>>)> = Vec::new();
+        for id in all.keys().filter(|n| (n.0 as usize) < doc.len()) {
+            let up = |n: NodeId| doc.parent(n).or_else(|| doc.host(n));
+            let is_inside = std::iter::successors(up(*id), |n| up(*n)).any(|n| all.contains_key(&n));
+            if !is_inside && doc.is_connected(*id) {
+                open.push((*id, Rc::default()));
+            }
+        }
+        while let Some((id, mut names)) = open.pop() {
+            let mut is_meant = false;
+            all_names_of(&doc, id, |n| is_meant |= names.contains(&n));
+            if is_meant {
+                self.dirty.nodes.insert(id);
+            }
+            if let Some(l) = all.get(&id) {
+                let more = Rc::make_mut(&mut names);
+                if l.iter().fold(true, |known, c| self.traits.subjects(*c, more) && known) {
+                    // Only those.
+                } else {
+                    self.dirty.trees.insert(id);
+                    continue;
+                }
+            }
+            open.extend(doc.shadow_root(id).into_iter().chain(doc.children(id)).map(|n| (n, names.clone())));
+        }
+    }
+
     fn reach_around(&mut self, ids: &[NodeId], features: Changed) {
-        for (n, r) in self.traits.around(&self.dom.doc, ids, features) {
-            self.reach(n, r & !AROUND, None);
+        for (n, r, cause) in self.traits.around(&self.dom.doc, ids, features) {
+            self.reach(n, r & !AROUND, cause);
         }
     }
 
@@ -42,15 +84,17 @@ impl World {
         let f = feature(kind, name);
         let reach = self.traits.of(f);
         if reach != 0 {
-            self.reach(id, reach, Some(f));
+            self.reach(id, reach, Cause::Feature(f));
         }
     }
 
     /// The mouse or the focus has come here or left.
     pub(super) fn pointed(&mut self, id: NodeId) {
         // The rules of the browser itself only concern the element.
-        let reach = self.traits.pointed(&self.dom.doc, id) | SELF;
-        self.reach(id, reach, None);
+        self.dirty.nodes.insert(id);
+        for (reach, cause) in self.traits.pointed(&self.dom.doc, id) {
+            self.reach(id, reach, cause);
+        }
         self.feature_changed(id, b':', "state");
     }
 
@@ -96,8 +140,8 @@ impl World {
         // Old attributes for the looks, form controls, pictures and so on.
         self.touched.insert(id);
         self.dirty.nodes.insert(id);
-        let is_quiet = matches!(name, "alt" | "src" | "srcset" | "value" | "placeholder" | "href" | "tabindex");
-        if !is_quiet {
+        // What is inside looks at these without a selector.
+        if matches!(name, "open" | "border" | "cellpadding" | "dir" | "lang") {
             self.dirty.trees.insert(id);
         }
         if self.doc().has_shadows() {
@@ -170,10 +214,9 @@ impl World {
             if self.traits.depends_on_place() {
                 let doc = self.dom.doc.clone();
                 for c in doc.children(id).filter(|c| doc.is_element(*c)) {
-                    let reach = self.traits.placed(&doc, c);
-                    if reach != 0 {
-                        self.reach(c, reach, None);
-                    }
+                    let mut all = Vec::new();
+                    self.traits.placed(&doc, c, |reach, cause| all.push((reach, cause)));
+                    all.into_iter().for_each(|(reach, cause)| self.reach(c, reach, cause));
                 }
             }
         }

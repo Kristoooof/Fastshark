@@ -24,7 +24,7 @@ mod style;
 mod tests;
 pub mod worker;
 
-use crate::css::selector::{Pseudo, Selector, Traits};
+use crate::css::selector::{Cause, Pseudo, Selector, Traits};
 use crate::css::sheet::{MediaQuery, Stylesheet, Viewport};
 use crate::dom::{Document, DomBuilder, NodeId};
 use crate::image::ImageData;
@@ -480,6 +480,8 @@ pub(crate) struct World {
     last: Option<Last>,
     /// What may look different since then.
     dirty: Dirty,
+    /// Elements inside of which something may be different, and why.
+    below: HashMap<NodeId, Vec<Cause>>,
     /// Names of the elements that came or went since then.
     came: crate::fast::HashSet<u64>,
     /// Elements with other content or attributes since the last layout.
@@ -697,6 +699,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         styles: None,
         last: None,
         dirty: Dirty::default(),
+        below: HashMap::default(),
         came: Default::default(),
         touched: HashSet::new(),
         asked: 0,
@@ -1085,16 +1088,26 @@ impl World {
                 }
                 // Those around the mouse and the focus change with them.
                 for (a, b) in [(l.state.hover, state.hover), (l.state.focus, state.focus)] {
-                    if a != b {
-                        let doc = self.dom.doc.clone();
-                        let up = |n: Option<NodeId>| n.into_iter().flat_map(|n| doc.upwards(n)).collect::<Vec<_>>();
-                        let (a, b) = (up(a), up(b));
-                        a.iter().filter(|n| !b.contains(n)).for_each(|n| self.pointed(*n));
-                        b.iter().filter(|n| !a.contains(n)).for_each(|n| self.pointed(*n));
+                    let doc = self.dom.doc.clone();
+                    let up = |n: Option<NodeId>| n.into_iter().flat_map(|n| doc.upwards(n)).collect::<Vec<_>>();
+                    let (is_other, a, b) = (a != b, up(a), up(b));
+                    if a.last() != Some(&Document::ROOT) && !a.is_empty()
+                        || a.iter().any(|n| self.dirty.trees.contains(n))
+                    {
+                        // It was somewhere else before, inside of one of these.
+                        let above: HashSet<NodeId> = self.rearranged.iter().flat_map(|n| doc.upwards(*n)).collect();
+                        above.into_iter().for_each(|n| self.pointed(n));
+                    }
+                    if is_other {
+                        // `:focus` is only true for the innermost.
+                        let ends = a.first().into_iter().chain(b.first());
+                        let parted = a.iter().filter(|n| !b.contains(n)).chain(b.iter().filter(|n| !a.contains(n)));
+                        parted.chain(ends).for_each(|n| self.pointed(*n));
                         self.touched.extend(a.first().into_iter().chain(b.first()));
                     }
                 }
                 self.settle_places();
+                self.settle_below();
                 let mut tree = Arc::unwrap_or_clone(l.styles);
                 let done = self.page.update_styles(&mut tree, self.viewport, &state, &self.dirty, &mut self.animator);
                 self.last = Some(Last { styles: Arc::default(), ..l });
@@ -1117,6 +1130,7 @@ impl World {
             }
         };
         self.dirty = Dirty::default();
+        self.below.clear();
         self.rearranged.clear();
         let s = Arc::new(s);
         let version = self.last.as_ref().map_or(0, |l| l.version);
@@ -1134,7 +1148,11 @@ impl World {
         // Some may not be shown any more, because no slot has them.
         self.dirty.nodes.extend(doc.children(host));
         self.touched.insert(host);
-        self.touched.extend(doc.descendants(root).filter(|n| doc.tag(*n) == Some("slot")));
+        for slot in doc.descendants(root).filter(|n| doc.tag(*n) == Some("slot")) {
+            self.touched.insert(slot);
+            // What it shows as long as nothing lies in it.
+            self.dirty.nodes.extend(doc.children(slot));
+        }
         if !self.slotted.contains(&host) {
             self.slotted.push(host);
         }

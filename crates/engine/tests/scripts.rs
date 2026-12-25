@@ -325,6 +325,7 @@ fn restyling_finds_everything() {
         div:not(.a):not(#x) { outline: 1px solid } .c:not(.a .c) { line-height: 2 } :is(.a, .b) + :is(.c, .d) { width: 70px }
         [data-k] { opacity: .5 } [data-k="2"] p { color: pink } [hidden] + p { color: gold } #x { color: navy } #x ~ p { width: 9px }
         .b::before { content: "<" attr(data-t) ">" } .e i::after { content: "e" } .n { display: none } .v { --w: 5px } p { width: var(--w) }
+        .v > * { border: inherit; padding: inherit } .a :not(.b .c) { top: 1px } :is(.a .b, .c) i { left: 2px } :lang(hu) .e { right: 1px }
         .d:hover p { color: red } input:checked + p { color: lime } input:disabled ~ p { height: 3px } a[href] p { color: gray }
         </style><body><div id=r></div><script>
         let seed = 7;
@@ -349,7 +350,7 @@ fn restyling_finds_everything() {
             case 6: if (all.length > 60) e.remove(); break;
             case 7: if (all.length < 400) e.before(make(3)); break;
             case 8: e.id = e.id ? '' : 'x'; break;
-            case 9: e.toggleAttribute('hidden'); e.dataset.k = rnd(3); break;
+            case 9: e.toggleAttribute('hidden'); e.dataset.k = rnd(3); e.lang = pick(['hu', 'en', '']); break;
             case 10: e.dataset.t = rnd(9); delete e.dataset.k; break;
             case 11: if (!e.contains(o) && !o.contains(e) && o.tagName != 'INPUT') o.append(e); break;
             case 12: e.textContent = rnd(2) ? '' : 'new'; break;
@@ -377,7 +378,7 @@ fn restyling_in_trees() {
         let seed = 11;
         const rnd = n => (seed = seed * 1103515245 + 12345 & 0x7fffffff, (seed >> 8) % n);
         const pick = a => a[rnd(a.length)], names = ['a', 'b', 'c', 'd', 'e', 'n'];
-        const css = ':host(:focus-within) .a { color: red } :host(:has(.a)) i { width: 5px } :host(.b) ::slotted(.c) { color: lime } .a:has(.b) p { color: navy } :host(:focus) { height: 3px } slot:focus-within { color: gold } ::slotted(:focus) { width: 8px } :host { display: block }';
+        const css = ':host(:focus-within) .a { color: red } :host(:has(.a)) i { width: 5px } :host(.b) ::slotted(.c) { color: lime } .a:has(.b) p { color: navy } :host(:focus) { height: 3px } slot:focus-within { color: gold } ::slotted(:focus) { width: 8px } :host { display: block } :host-context(.d) .e { top: 2px } :host(.c.d) > p { left: 3px } :host(.a) { padding: 2px } .b + slot { opacity: .5 }';
         const make = depth => {
           const e = document.createElement(pick(['div', 'p', 'section', 'i', 'button', 'x-y', 'x-y']));
           for (let i = rnd(3); i > 0; i--) e.classList.add(pick(names));
@@ -405,7 +406,7 @@ fn restyling_in_trees() {
             case 8: if (!e.contains(o) && !o.contains(e) && !every({ children: [e] }).includes(o)) o.append(e); break;
             case 9: rnd(2) ? e.dataset.k = 1 : delete e.dataset.k; break;
             case 10: if (all.length < 300) e.before(make(3)); break;
-            case 11: e.shadowRoot && rnd(2) ? e.shadowRoot.lastChild.remove() : e.append('t'); break;
+            case 11: e.shadowRoot && rnd(2) ? e.shadowRoot.lastChild?.remove() : e.append('t'); break;
           }
           if (rnd(3)) r.offsetHeight;
         }

@@ -124,7 +124,26 @@ pub struct Traits {
     pointed: Places,
     /// While reading what is inside of `:host()`.
     in_host: bool,
+    /// Whom a selector means that looks at something further up, by a name that
+    /// they must have. Only those need another look when that changes.
+    below: HashMap<Cause, HashSet<u64>>,
+    /// The name for the selector that is being read.
+    subject: u64,
 }
+
+/// Why something may be different for what is inside of an element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cause {
+    /// This feature of it has changed,
+    Feature(u64),
+    /// or its place among its neighbours, which matters by this name.
+    Placed(u64),
+    /// Something else, but only for those with this name.
+    Only(u64),
+}
+
+/// Stands for a name when there is none that all of them have.
+pub const ANYONE: u64 = 0;
 
 /// Which anchors an element may be, by a name that it must have.
 #[derive(Clone, Debug, Default)]
@@ -148,6 +167,8 @@ struct Anchor {
     /// Only something with one of these can change whether it matches by coming
     /// or going.
     is_strict: bool,
+    /// See `Traits::subject`.
+    subject: u64,
 }
 
 impl Traits {
@@ -157,6 +178,23 @@ impl Traits {
         self.any_placed |= o.any_placed;
         self.anchors.extend(o.anchors.iter().cloned());
         self.states.extend(o.states.iter().cloned());
+        o.below.iter().for_each(|(k, l)| self.below.entry(*k).or_default().extend(l));
+    }
+
+    /// Adds the names of those inside that `cause` may matter for. Returns
+    /// false if that can be anyone.
+    pub fn subjects(&self, cause: Cause, to: &mut HashSet<u64>) -> bool {
+        match cause {
+            Cause::Only(n) => _ = to.insert(n),
+            c => to.extend(self.below.get(&c).into_iter().flatten()),
+        }
+        !to.contains(&ANYONE)
+    }
+
+    fn note_below(&mut self, cause: Cause, reach: u8) {
+        if reach & (BELOW | BESIDE_BELOW) != 0 {
+            self.below.entry(cause).or_default().insert(self.subject);
+        }
     }
 
     /// The text of generated content comes from this attribute.
@@ -176,11 +214,19 @@ impl Traits {
         self.any_placed != 0 || !self.placed.is_empty()
     }
 
-    /// What has to be looked at again when an element has other neighbours.
-    pub fn placed(&self, doc: &Document, id: NodeId) -> u8 {
-        let of = |kind, name| self.placed.get(&feature(kind, name)).copied().unwrap_or(0);
-        let classes = doc.attr(id, "class").into_iter().flat_map(|c| c.split_ascii_whitespace());
-        classes.fold(self.any_placed | of(b't', doc.tag(id).unwrap_or_default()), |r, c| r | of(b'.', c))
+    /// What has to be looked at again when an element has other neighbours,
+    /// and why.
+    pub fn placed(&self, doc: &Document, id: NodeId, mut f: impl FnMut(u8, Cause)) {
+        if self.any_placed != 0 {
+            f(self.any_placed, Cause::Placed(ANYONE));
+        }
+        if !self.placed.is_empty() {
+            names_of(doc, id, |n| {
+                if let Some(r) = self.placed.get(&n) {
+                    f(*r, Cause::Placed(n));
+                }
+            });
+        }
     }
 
     /// Has to follow when all sheets are added.
@@ -206,15 +252,12 @@ impl Traits {
 
     /// What has to be looked at again when the mouse or the focus has come to
     /// `id` or has left it.
-    pub fn pointed(&self, doc: &Document, id: NodeId) -> u8 {
-        let (mut out, state) = (0, State::default());
+    pub fn pointed(&self, doc: &Document, id: NodeId) -> Vec<(u8, Cause)> {
+        let (mut out, state) = (Vec::new(), State::default());
         let mut test = |l: &Vec<u32>| {
             for a in l.iter().map(|i| &self.states[*i as usize]) {
-                if out | a.reach != out
-                    && (!a.is_host || doc.shadow_root(id).is_some())
-                    && a.like.may_be(doc, id, &state)
-                {
-                    out |= a.reach;
+                if (!a.is_host || doc.shadow_root(id).is_some()) && a.like.may_be(doc, id, &state) {
+                    out.push((a.reach, Cause::Only(a.subject)));
                 }
             }
         };
@@ -225,7 +268,7 @@ impl Traits {
 
     /// Elements whose `:has()` may look at one of `ids`, with the reach of each.
     /// `features` are what has changed there, or what has come or gone.
-    pub fn around(&self, doc: &Document, ids: &[NodeId], features: Changed) -> Vec<(NodeId, u8)> {
+    pub fn around(&self, doc: &Document, ids: &[NodeId], features: Changed) -> Vec<(NodeId, u8, Cause)> {
         let (mut out, state) = (Vec::new(), State::default());
         let is_wanted = |a: &Anchor| match features {
             Changed::Feature(f) => a.features.contains(&f),
@@ -239,7 +282,7 @@ impl Traits {
             let mut test = |l: &Vec<u32>| {
                 for a in l.iter().filter(|i| wanted[**i as usize]).map(|i| &self.anchors[*i as usize]) {
                     if (!a.is_host || doc.shadow_root(n).is_some()) && a.like.may_be(doc, n, &state) {
-                        out.push((n, a.reach));
+                        out.push((n, a.reach, Cause::Only(a.subject)));
                     }
                 }
             };
@@ -260,6 +303,9 @@ impl Traits {
         }
         if !(self.beside.any.is_empty() && self.beside.named.is_empty()) {
             let mut seen = HashSet::default();
+            // Who has come or gone was a neighbour of what is inside.
+            let inside = ids.iter().filter(|_| matches!(features, Changed::Nodes(_)));
+            above.extend(inside.filter_map(|n| doc.last_child(*n)).collect::<Vec<_>>());
             for up in above {
                 let mut next = Some(up);
                 while let Some(n) = next.filter(|n| seen.insert(*n)) {
@@ -273,6 +319,11 @@ impl Traits {
         out
     }
 
+    fn note_placed(&mut self, f: u64, reach: u8) {
+        *self.placed.entry(f).or_default() |= reach;
+        self.note_below(Cause::Placed(f), reach);
+    }
+
     fn note(&mut self, kind: u8, name: &str, reach: u8, inside: &mut Option<HashSet<u64>>) {
         let f = feature(kind, name);
         match inside {
@@ -280,7 +331,10 @@ impl Traits {
                 all.insert(f);
                 *self.reach.entry(f).or_default() |= AROUND;
             }
-            None => *self.reach.entry(f).or_default() |= reach,
+            None => {
+                *self.reach.entry(f).or_default() |= reach;
+                self.note_below(Cause::Feature(f), reach);
+            }
         }
     }
 }
@@ -866,10 +920,20 @@ impl Selector {
     /// Notes what this looks at.
     pub fn traits(&self, t: &mut Traits) {
         let reach = match &self.reach {
-            Reach::Own => SELF,
+            Reach::Own | Reach::Host => SELF,
             // These mean something else than the element they look at.
-            Reach::Host | Reach::Slotted(_) | Reach::Part(_) => SELF | BELOW,
+            Reach::Slotted(_) | Reach::Part(_) => SELF | BELOW,
         };
+        let name = |s: &Simple| match s {
+            Simple::Id(c) => Some((0, feature(b'#', c))),
+            Simple::Class(c) => Some((1, feature(b'.', c))),
+            Simple::Tag(c) => Some((2, feature(b't', c))),
+            Simple::Attr { name, .. } => Some((3, feature(b'[', name))),
+            _ => None,
+        };
+        let is_own = matches!(self.reach, Reach::Own);
+        let all = self.parts[0].1.iter().filter(|_| is_own).filter_map(name);
+        t.subject = all.min().map_or(ANYONE, |n| n.1);
         self.note_all(t, reach, &mut None);
         if let Reach::Slotted(l) = &self.reach {
             l.iter().for_each(|s| s.note_all(t, SELF, &mut None));
@@ -918,13 +982,16 @@ impl Selector {
                     Simple::Class(c) => Some(feature(b'.', c)),
                     _ => None,
                 }) {
-                    Some(f) => *t.placed.entry(f).or_default() |= kept,
+                    Some(f) => t.note_placed(f, kept),
                     None => match self.parts[i].1.iter().find_map(|s| match s {
                         Simple::Tag(c) => Some(feature(b't', c)),
                         _ => None,
                     }) {
-                        Some(f) => *t.placed.entry(f).or_default() |= kept,
-                        None => t.any_placed |= kept,
+                        Some(f) => t.note_placed(f, kept),
+                        None => {
+                            t.any_placed |= kept;
+                            t.note_below(Cause::Placed(ANYONE), kept);
+                        }
                     },
                 }
             }
@@ -936,7 +1003,16 @@ impl Selector {
                 rest.retain(|s| matches!(s, Simple::Tag(_) | Simple::Id(_) | Simple::Class(_)));
                 let (like, features) = (Selector::compound(rest), HashSet::default());
                 let is_host = t.in_host || simple.iter().any(|s| matches!(s, Simple::Host(_)));
-                t.states.push(Anchor { like, reach: here, is_beside: false, is_host, features, is_strict: false });
+                let subject = t.subject;
+                t.states.push(Anchor {
+                    like,
+                    reach: here,
+                    is_beside: false,
+                    is_host,
+                    features,
+                    is_strict: false,
+                    subject,
+                });
             }
             if simple.iter().any(|s| matches!(s, Simple::Has(_))) {
                 let mut rest = simple.clone();
@@ -953,8 +1029,16 @@ impl Selector {
                         all.extend(&features);
                     }
                     let is_strict = l.iter().all(|(c, s)| !is_beside_of(c) && s.is_plain());
-                    let is_host = t.in_host;
-                    t.anchors.push(Anchor { like: like.clone(), reach: here, is_beside, is_host, features, is_strict });
+                    let (is_host, subject) = (t.in_host, t.subject);
+                    t.anchors.push(Anchor {
+                        like: like.clone(),
+                        reach: here,
+                        is_beside,
+                        is_host,
+                        features,
+                        is_strict,
+                        subject,
+                    });
                 }
             }
         }
@@ -1121,7 +1205,9 @@ impl Simple {
             Simple::Not(l) | Simple::Is(l) => l.iter().for_each(|s| s.note_all(t, reach, inside)),
             Simple::Host(l) | Simple::HostContext(l) => {
                 let was = std::mem::replace(&mut t.in_host, matches!(self, Simple::Host(_)));
-                l.iter().for_each(|s| s.note_all(t, reach | BELOW, inside));
+                // The host itself is what changes; what is above it is not.
+                let more = if matches!(self, Simple::Host(_)) { 0 } else { BELOW };
+                l.iter().for_each(|s| s.note_all(t, reach | more, inside));
                 t.in_host = was;
             }
             // Of `Has` the caller takes care.

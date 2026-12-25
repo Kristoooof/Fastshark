@@ -15,6 +15,7 @@ use crate::fast::{HashMap, HashSet};
 use crate::flat::Flat;
 use crate::motion::{self, Animator};
 use crate::state::State;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::rc::Rc;
@@ -120,6 +121,8 @@ pub struct ComputedStyle {
     pub svg: Option<Arc<crate::svg::Props>>,
 
     // Reset on every element.
+    /// It has taken over something that is not inherited by itself.
+    asks_parent: bool,
     pub display: Display,
     /// It would lie among text if it had not been taken out of the flow.
     pub in_line: bool,
@@ -222,6 +225,7 @@ impl ComputedStyle {
                 vars: Arc::default(),
                 svg: None,
                 display: Display::Inline,
+                asks_parent: false,
                 in_line: false,
                 bidi: Bidi::Normal,
                 position: Position::Static,
@@ -319,6 +323,13 @@ impl ComputedStyle {
         }
     }
 
+    /// Whether nothing changes for children that only take over what is
+    /// inherited.
+    fn passes_on_the_same(&self, o: &ComputedStyle) -> bool {
+        let is_shown = |s: &ComputedStyle| s.display != Display::None;
+        is_shown(self) && is_shown(o) && self.child() == o.child()
+    }
+
     pub fn copy_from(&mut self, name: &str, wide: Wide, parent: &ComputedStyle) {
         let inherited = matches!(
             name,
@@ -342,6 +353,7 @@ impl ComputedStyle {
                 | "border-collapse"
                 | "border-spacing"
         );
+        self.asks_parent |= !inherited && matches!(wide, Wide::Inherit);
         let src: &ComputedStyle = match wide {
             Wide::Inherit => parent,
             Wide::Unset if inherited => parent,
@@ -514,6 +526,56 @@ pub struct StyleTree {
     pub flat: Flat,
     /// Some values depend on everything before them.
     has_counters: bool,
+    known: Known,
+}
+
+/// What is worth keeping for the next change: scripts ask for sizes all the
+/// time while they build a page.
+#[derive(Clone, Debug, Default)]
+struct Known {
+    /// The sheets of the document, the size of the window and that of the text
+    /// at the top. All of it holds only as long as these stay.
+    of: Option<(Vec<Arc<Stylesheet>>, Viewport, f32)>,
+    /// Every sheet once, however many trees use it, and its number.
+    sheets: Vec<Arc<Stylesheet>>,
+    numbers: HashMap<usize, u32>,
+    /// Elements with the same parent style and rules share their style.
+    shared: HashMap<Same, Shared>,
+    /// What is left for the children of elements with properties that they do
+    /// not inherit.
+    without_private: HashMap<usize, [Arc<Vars>; 2]>,
+    /// Initial values of custom properties, and what the outermost element
+    /// inherits from.
+    base: Option<(Arc<Vars>, Arc<ComputedStyle>)>,
+    /// How many shared styles it takes to look which of them are in use.
+    enough: usize,
+}
+
+/// The parent style by its address, and the rules.
+type Same = (usize, Box<[Match]>);
+
+/// The style, and that of the parent, which so keeps its address.
+#[derive(Clone, Debug)]
+struct Shared(Arc<ComputedStyle>, #[allow(dead_code)] Arc<ComputedStyle>);
+
+impl Known {
+    /// Forgets what is not true any more, or not needed.
+    fn refresh(&mut self, scopes: &Scopes, viewport: Viewport, rem: f32) {
+        let holds = self.of.as_ref().is_some_and(|(l, v, r)| {
+            *v == viewport
+                && *r == rem
+                && l.len() == scopes.document.len()
+                && l.iter().zip(&scopes.document).all(|(a, b)| Arc::ptr_eq(a, b))
+        });
+        // Sheets that nobody uses any more should not stay for ever.
+        if !holds || self.sheets.len() > 2 * (scopes.document.len() + scopes.shadows.len()) + 64 {
+            *self = Known { of: Some((scopes.document.clone(), viewport, rem)), ..Known::default() };
+        }
+        if self.shared.len() > self.enough {
+            self.shared.retain(|_, s| Arc::strong_count(&s.0) > 1);
+            self.enough = self.shared.len() * 2 + 500;
+        }
+    }
 }
 
 impl ComputedStyle {
@@ -596,7 +658,7 @@ fn user_agent_sheet() -> &'static Stylesheet {
 }
 
 /// One matched rule. Field order is cascade order.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Match {
     /// Rules from inside of the shadow tree of an element come first, then
     /// those around it, then those that reach in from further out.
@@ -627,10 +689,9 @@ struct Matches {
 
 struct Cascade<'a> {
     doc: &'a Document,
-    /// Every sheet once, however many trees use it.
-    sheets: Vec<&'a Arc<Stylesheet>>,
+    sheets: &'a [Arc<Stylesheet>],
     /// Numbers of the sheets by tree.
-    own: HashMap<NodeId, Vec<u32>>,
+    own: &'a HashMap<NodeId, Vec<u32>>,
     flat: &'a Flat,
     /// Names around the children of the elements so far.
     around: HashMap<NodeId, Names>,
@@ -639,43 +700,40 @@ struct Cascade<'a> {
     viewport: Viewport,
     state: &'a State,
     rem: f32,
-    /// Elements with the same parent style and rules share their style.
-    shared: HashMap<(usize, Vec<Match>), Arc<ComputedStyle>>,
+    shared: RefCell<HashMap<Same, Shared>>,
     unique: usize,
     /// Custom properties that children do not inherit.
     private: HashSet<&'a str>,
     /// What is left for the children of elements with these.
-    without_private: RefCell<HashMap<*const Vars, [Arc<Vars>; 2]>>,
+    without_private: RefCell<HashMap<usize, [Arc<Vars>; 2]>>,
     defaults: Arc<Vars>,
 }
 
 /// The sheets of a document, each with a number.
-struct Sheets<'a> {
-    all: Vec<&'a Arc<Stylesheet>>,
+struct Sheets {
     own: HashMap<NodeId, Vec<u32>>,
+    known: Known,
 }
 
-impl<'a> Sheets<'a> {
-    fn new(scopes: &'a Scopes) -> Sheets<'a> {
-        let mut sheets: Vec<&Arc<Stylesheet>> = Vec::new();
-        let mut numbers: HashMap<*const Stylesheet, u32> = HashMap::default();
+impl Sheets {
+    fn new(scopes: &Scopes, mut known: Known) -> Sheets {
         let mut own: HashMap<NodeId, Vec<u32>> = HashMap::default();
         let trees = scopes.shadows.iter().map(|(root, l)| (*root, l));
         for (root, list) in std::iter::once((Document::ROOT, &scopes.document)).chain(trees) {
-            let mut number = |s| {
-                *numbers.entry(Arc::as_ptr(s)).or_insert_with(|| {
-                    sheets.push(s);
-                    sheets.len() as u32 - 1
+            let mut number = |s: &Arc<Stylesheet>| {
+                *known.numbers.entry(Arc::as_ptr(s) as usize).or_insert_with(|| {
+                    known.sheets.push(s.clone());
+                    known.sheets.len() as u32 - 1
                 })
             };
             own.insert(root, list.iter().map(&mut number).collect());
         }
-        Sheets { all: sheets, own }
+        Sheets { own, known }
     }
 
     /// Also returns what the outermost element inherits from.
-    fn cascade(
-        &self,
+    fn cascade<'a>(
+        &'a mut self,
         scopes: &'a Scopes,
         doc: &'a Document,
         flat: &'a Flat,
@@ -684,33 +742,37 @@ impl<'a> Sheets<'a> {
     ) -> (Cascade<'a>, Arc<ComputedStyle>) {
         let registered = || scopes.document.iter().flat_map(|s| &s.registered);
         let private = registered().filter(|r| !r.inherits).map(|r| &*r.name).collect();
-        // Initial values are what `var()` finds when nothing else is set.
-        let own: HashMap<_, _> =
-            registered().filter_map(|r| Some((r.name.clone(), Some(r.initial.clone()?)))).collect();
-        let defaults = Vars::new(own, None);
-        let root_parent = if defaults.own.is_empty() {
-            ComputedStyle::initial().clone()
-        } else {
-            Arc::new(ComputedStyle {
-                vars: Arc::new(defaults.clone()),
-                ..ComputedStyle::clone(ComputedStyle::initial())
+        let known = &mut self.known;
+        let (defaults, root_parent) = known
+            .base
+            .get_or_insert_with(|| {
+                // Initial values are what `var()` finds when nothing else is set.
+                let own: HashMap<_, _> =
+                    registered().filter_map(|r| Some((r.name.clone(), Some(r.initial.clone()?)))).collect();
+                let vars = Arc::new(Vars::new(own, None));
+                let top = if vars.own.is_empty() {
+                    ComputedStyle::initial().clone()
+                } else {
+                    Arc::new(ComputedStyle { vars: vars.clone(), ..ComputedStyle::clone(ComputedStyle::initial()) })
+                };
+                (vars, top)
             })
-        };
+            .clone();
         let c = Cascade {
             doc,
-            sheets: self.all.clone(),
-            own: self.own.clone(),
+            shared: RefCell::new(std::mem::take(&mut known.shared)),
+            without_private: RefCell::new(std::mem::take(&mut known.without_private)),
+            sheets: &known.sheets,
+            own: &self.own,
             flat,
             around: HashMap::default(),
             found: Default::default(),
             viewport,
             state,
             rem: 16.0,
-            shared: HashMap::default(),
             unique: 0,
             private,
-            without_private: Default::default(),
-            defaults: Arc::new(defaults),
+            defaults,
         };
         (c, root_parent)
     }
@@ -761,7 +823,7 @@ pub fn compute_again(
     // Elements inside of a dirty tree.
     let mut forced: HashSet<NodeId> = HashSet::default();
     let flat = Flat::new(doc);
-    let sheets = Sheets::new(scopes);
+    let mut sheets = Sheets::new(scopes, Known::default());
     let (mut c, root_parent) = sheets.cascade(scopes, doc, &flat, viewport, state);
     let mut tree = StyleTree { styles: vec![None; doc.len()], ..Default::default() };
     let mut counters = Counters::default();
@@ -793,7 +855,9 @@ pub fn compute_again(
             if is_forced {
                 forced.insert(id);
             }
-            let same_parent = is_root || t.get(up).is_some_and(|p| Arc::ptr_eq(p, &parent)) || quiet.contains(&up);
+            let same_parent = is_root
+                || t.get(up).is_some_and(|p| Arc::ptr_eq(p, &parent))
+                || quiet.contains(&up) && !t.get(id).is_some_and(|s| s.asks_parent);
             !is_forced && !d.nodes.contains(&id) && same_parent
         });
         // Rules may still say something new about the generated content.
@@ -858,6 +922,9 @@ pub fn compute_again(
                 }
             }
         }
+        if !is_same && doc.tag(id) != Some("details") && old.is_some_and(|o| o.passes_on_the_same(&style)) {
+            quiet.insert(id);
+        }
         tree.has_counters |= style.uses_counters();
         tree.styles[id.0 as usize] = Some(style);
     }
@@ -869,6 +936,8 @@ pub fn compute_again(
         });
     }
     tree.unique = c.unique + before.map_or(0, |(t, _)| t.unique);
+    let (shared, without_private, rem) = (c.shared.take(), c.without_private.take(), c.rem);
+    tree.known = Known { shared, without_private, of: Some((scopes.document.clone(), viewport, rem)), ..sheets.known };
     tree.flat = flat;
     (tree, changed)
 }
@@ -891,15 +960,18 @@ pub fn update(
     if dirty.is_clean() && !dirty.moved {
         return Some(Vec::new());
     }
-    let sheets = Sheets::new(scopes);
+    let root = doc.children(Document::ROOT).find(|n| doc.is_element(*n))?;
+    let rem = tree.get(root)?.font_size;
+    let mut known = std::mem::take(&mut tree.known);
+    known.refresh(scopes, viewport, rem);
+    let mut sheets = Sheets::new(scopes, known);
     let flat = match doc.has_shadows() {
         true if dirty.moved => Flat::new(doc),
         true => std::mem::take(&mut tree.flat),
         false => Flat::default(),
     };
-    let root = doc.children(Document::ROOT).find(|n| doc.is_element(*n))?;
     let (mut c, root_parent) = sheets.cascade(scopes, doc, &flat, viewport, state);
-    c.rem = tree.get(root)?.font_size;
+    c.rem = rem;
     tree.styles.resize(doc.len(), None);
     for n in &dirty.gone {
         tree.clear(*n);
@@ -966,7 +1038,7 @@ pub fn update(
                 let before = old.as_ref().filter(|s| s.display != Display::None);
                 let new = c.moved(&mut animator, (id, None), base, &parent, before);
                 // Often nothing came of it. Then all that follows can stay.
-                old.clone().filter(|o| **o == *new).unwrap_or(new)
+                old.clone().filter(|o| Arc::ptr_eq(o, &new) || **o == *new).unwrap_or(new)
             } else {
                 let moves = dirty.moving.contains(&(id, None));
                 match animator.as_mut().filter(|_| moves).and_then(|a| a.again((id, None))) {
@@ -980,6 +1052,8 @@ pub fn update(
             let is_same = old.as_ref().is_some_and(|o| Arc::ptr_eq(o, &style));
             if !is_same {
                 changed.push(id);
+                is_quiet |=
+                    doc.tag(id) != Some("details") && old.as_ref().is_some_and(|o| o.passes_on_the_same(&style));
             }
             // Lengths everywhere may refer to the size at the top.
             if id == root && c.rem != style.font_size || style.uses_counters() {
@@ -1023,8 +1097,9 @@ pub fn update(
                 for c in flat.children(doc, id) {
                     tree.clear_all(doc, &flat, c);
                 }
-            } else if is_forced || !is_same && !is_quiet {
-                open.extend(flat.children(doc, id).map(|c| (c, is_forced, true)));
+            } else if is_forced || !is_same {
+                let asks = |c: &NodeId| !is_quiet || is_forced || tree.get(*c).is_none_or(|s| s.asks_parent);
+                open.extend(flat.children(doc, id).filter(asks).map(|c| (c, is_forced, true)));
             }
         }
     }
@@ -1035,9 +1110,19 @@ pub fn update(
         });
     }
     tree.unique += c.unique;
+    let (shared, without_private) = (c.shared.take(), c.without_private.take());
     drop(c);
+    tree.known = Known { shared, without_private, ..sheets.known };
     tree.flat = flat;
     Some(changed)
+}
+
+fn same(parent: &Arc<ComputedStyle>, m: &Matches, pseudo: Option<Pseudo>) -> Same {
+    let kind = pseudo.map_or(0, |p| 1 + p as u32);
+    // Between both lists, so that rule numbers cannot be confused.
+    let between = Match { context: 0, layer: 0, specificity: u32::MAX, order: 0, sheet: u32::MAX, rule: kind };
+    let all = m.ua.iter().chain([&between]).chain(&m.author).copied().collect();
+    (Arc::as_ptr(parent) as usize, all)
 }
 
 /// CSS counters while walking the document in order.
@@ -1105,7 +1190,7 @@ impl<'a> Cascade<'a> {
         let find = |name: &str| {
             let mut tree = Some(self.doc.top(key.0));
             while let Some(t) = tree {
-                let sheets = self.own.get(&t).into_iter().flatten().rev().map(|s| self.sheets[*s as usize]);
+                let sheets = self.own.get(&t).into_iter().flatten().rev().map(|s| &self.sheets[*s as usize]);
                 let hit = sheets.flat_map(|s| s.keyframes.iter().rev()).find(|(n, _)| **n == *name);
                 if let Some((_, k)) = hit {
                     return Some(k.clone());
@@ -1187,7 +1272,7 @@ impl<'a> Cascade<'a> {
         run(user_agent_sheet(), 0, u32::MAX);
         let tree = if doc.has_shadows() { doc.top(id) } else { Document::ROOT };
         for (i, s) in self.own.get(&tree).into_iter().flatten().enumerate() {
-            run(self.sheets[*s as usize], i, *s);
+            run(&self.sheets[*s as usize], i, *s);
         }
         if doc.has_shadows() {
             for p in [None, Some(Pseudo::Before), Some(Pseudo::After), Some(Pseudo::DetailsContent)] {
@@ -1219,7 +1304,7 @@ impl<'a> Cascade<'a> {
         let (doc, state) = (self.doc, self.state);
         let mut run = |root: NodeId, context: u8, matches: &dyn Fn(&Selector) -> bool| {
             for (order, index) in self.own.get(&root).into_iter().flatten().enumerate() {
-                let sheet = self.sheets[*index as usize];
+                let sheet = &self.sheets[*index as usize];
                 for (r, s) in &sheet.crossing {
                     let rule = &sheet.rules[*r as usize];
                     let sel = &rule.selectors[*s as usize];
@@ -1251,17 +1336,11 @@ impl<'a> Cascade<'a> {
         let m = self.collect(id, None);
         let hints = presentational_hints(self.doc, id);
         let inline = self.doc.attr(id, "style").map(parse_declarations).unwrap_or_default();
-        let sharable = hints.is_empty() && inline.is_empty() && !is_root;
         let quirk_table = self.doc.quirks && self.doc.tag(id) == Some("table");
-        let key = sharable.then(|| {
-            let mut all = m.ua.clone();
-            // Keep both lists apart so that rule numbers cannot be confused.
-            all.push(Match { context: 0, layer: 0, specificity: u32::MAX, order: 0, sheet: u32::MAX, rule: 0 });
-            all.extend(&m.author);
-            (Arc::as_ptr(parent) as usize, all)
-        });
-        if let Some(s) = key.as_ref().and_then(|k| self.shared.get(k)) {
-            return s.clone();
+        let sharable = hints.is_empty() && inline.is_empty() && !is_root && !quirk_table;
+        let key = sharable.then(|| same(parent, &m, None));
+        if let Some(s) = key.as_ref().and_then(|k| self.shared.borrow().get(k).map(|s| s.0.clone())) {
+            return s;
         }
         let mut base = parent.child();
         if quirk_table {
@@ -1282,7 +1361,7 @@ impl<'a> Cascade<'a> {
         let s = Arc::new(s);
         self.unique += 1;
         if let Some(k) = key {
-            self.shared.insert(k, s.clone());
+            self.shared.borrow_mut().insert(k, Shared(s.clone(), parent.clone()));
         }
         s
     }
@@ -1291,6 +1370,10 @@ impl<'a> Cascade<'a> {
         let m = self.collect(id, Some(p));
         if m.ua.is_empty() && m.author.is_empty() {
             return None;
+        }
+        let key = same(parent, &m, Some(p));
+        if let Some(s) = self.shared.borrow().get(&key) {
+            return Some(s.0.clone());
         }
         let mut s = self.cascade(parent.child(), &m, &[], &[], parent);
         if p != Pseudo::DetailsContent {
@@ -1301,7 +1384,9 @@ impl<'a> Cascade<'a> {
             s.display = s.display.blockified();
         }
         self.unique += 1;
-        Some(Arc::new(s))
+        let s = Arc::new(s);
+        self.shared.borrow_mut().insert(key, Shared(s.clone(), parent.clone()));
+        Some(s)
     }
 
     fn cascade(
@@ -1322,7 +1407,7 @@ impl<'a> Cascade<'a> {
         let mut props: Vec<&Property> = order;
         props.extend(hints);
         let mut author = Vec::new();
-        m.author.iter().for_each(|m| normal(self.sheets[m.sheet as usize], m, &mut author));
+        m.author.iter().for_each(|m| normal(&self.sheets[m.sheet as usize], m, &mut author));
         props.extend(author);
         props.extend(inline.iter().filter(|d| !d.important).map(|d| &d.property));
         // Important declarations win in the reverse order of layers.
@@ -1340,30 +1425,23 @@ impl<'a> Cascade<'a> {
 
         // Values of non-inherited properties end at the element that set them.
         if !self.private.is_empty() && !Arc::ptr_eq(&s.vars, &self.defaults) {
-            let known = self.without_private.borrow().get(&Arc::as_ptr(&s.vars)).map(|k| k[1].clone());
+            let known = self.without_private.borrow().get(&(Arc::as_ptr(&s.vars) as usize)).map(|k| k[1].clone());
             s.vars = known.unwrap_or_else(|| {
                 let differs = |p: &&&str| s.vars.get(p) != self.defaults.get(p);
                 let own: HashMap<Box<str>, Option<Arc<str>>> =
                     self.private.iter().filter(differs).map(|p| ((*p).into(), self.defaults.get(p).cloned())).collect();
                 let left = if own.is_empty() { s.vars.clone() } else { Arc::new(Vars::with(&s.vars, own)) };
-                self.without_private.borrow_mut().insert(Arc::as_ptr(&s.vars), [s.vars.clone(), left.clone()]);
+                self.without_private.borrow_mut().insert(Arc::as_ptr(&s.vars) as usize, [s.vars.clone(), left.clone()]);
                 left
             });
         }
         self.set_vars(&mut s, &props);
-        let (resolved, mixed): (Vec<Property>, Vec<Property>);
+        let (resolved, mixed): (Vec<Cow<Property>>, Vec<Cow<Property>>);
         if props.iter().any(|p| matches!(p, Property::Unresolved(..))) {
-            resolved = props
-                .iter()
-                .flat_map(|p| match p {
-                    Property::Unresolved(name, value) => match substitute(value, &s.vars, 0) {
-                        Some(v) => parse_declaration(name, &v),
-                        None => Vec::new(),
-                    },
-                    p => vec![(*p).clone()],
-                })
-                .collect();
-            props = resolved.iter().collect();
+            resolved = replaced(&props, |name, value| {
+                substitute(value, &s.vars, 0).map(|v| parse_declaration(name, &v)).unwrap_or_default()
+            });
+            props = resolved.iter().map(|p| &**p).collect();
         }
         if props.iter().any(|p| matches!(p, Property::Unresolved(..))) {
             // What is left mixes with the current colour.
@@ -1371,16 +1449,10 @@ impl<'a> Cascade<'a> {
             let color = color.flatten().unwrap_or(parent.color);
             let [r, g, b, a] = color.channels();
             let text = format!("rgb({} {} {} / {a})", r * 255.0, g * 255.0, b * 255.0);
-            mixed = props
-                .iter()
-                .flat_map(|p| match p {
-                    Property::Unresolved(name, value) => {
-                        parse_declaration(name, &value.replace("currentColor", &text).replace("currentcolor", &text))
-                    }
-                    p => vec![(*p).clone()],
-                })
-                .collect();
-            props = mixed.iter().collect();
+            mixed = replaced(&props, |name, value| {
+                parse_declaration(name, &value.replace("currentColor", &text).replace("currentcolor", &text))
+            });
+            props = mixed.iter().map(|p| &**p).collect();
         }
         let mut u =
             UnitContext { em: parent.font_size, rem: self.rem, vw: self.viewport.width, vh: self.viewport.height };
@@ -1447,6 +1519,18 @@ impl<'a> Cascade<'a> {
 
 /// Replaces `var()` references. `None` when one is undefined without a
 /// fallback, cyclic, or the result explodes in size.
+/// With what `f` makes of each value that was still open.
+fn replaced<'a>(props: &[&'a Property], f: impl Fn(&str, &str) -> Vec<Property>) -> Vec<Cow<'a, Property>> {
+    let mut out = Vec::with_capacity(props.len());
+    for p in props {
+        match p {
+            Property::Unresolved(name, value) => out.extend(f(name, value).into_iter().map(Cow::Owned)),
+            p => out.push(Cow::Borrowed(*p)),
+        }
+    }
+    out
+}
+
 fn substitute(value: &str, vars: &Vars, depth: u32) -> Option<String> {
     if depth > 16 {
         return None;
