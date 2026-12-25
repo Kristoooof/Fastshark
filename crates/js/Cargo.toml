@@ -9,6 +9,8 @@ publish.workspace = true
 cranelift-codegen = { version = "0.128.4", default-features = false, features = ["std", "x86", "arm64", "unwind"] }
 cranelift-frontend = "0.128.4"
 cranelift-native = "0.128.4"
+icu_casemap = "=2.2.0"
+icu_properties = "=2.2.0"
 memchr = "2.8.4"
 unicode-normalization = "0.1.26"
 

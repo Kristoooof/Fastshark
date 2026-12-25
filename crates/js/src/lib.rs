@@ -10,6 +10,7 @@ pub mod clone;
 pub mod code;
 pub mod compiler;
 pub mod convert;
+mod early;
 mod free;
 pub mod heap;
 mod iterate;
@@ -26,6 +27,7 @@ pub mod realm;
 pub mod regex;
 mod region;
 mod typed;
+pub mod unicode;
 pub mod value;
 pub mod vm;
 

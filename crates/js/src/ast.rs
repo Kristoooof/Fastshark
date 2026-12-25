@@ -138,6 +138,8 @@ pub enum Expr {
     Yield(Option<Box<Expr>>, bool),
     Await(Box<Expr>),
     Import(Box<Expr>),
+    /// Something for which the parentheses may matter.
+    Paren(Box<Expr>),
     /// `(a, b)` in front of `=>`; never leaves the parser.
     ArrowParams(Vec<Expr>),
 }

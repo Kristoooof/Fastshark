@@ -1,6 +1,6 @@
 {
-  "most": 8,
-  "dolog": "A 0.9.0 kiadása: végső mérések, windowsos fordítás; utána a JavaScript lefedettsége",
+  "most": 9,
+  "dolog": "A hivatalos nyelvi tesztek 80,4%-a megy át (74,1%-ról); folytatás hajnali 5-kor",
   "lepesek": [
     {
       "nev": "Alap",
@@ -45,7 +45,7 @@
     {
       "nev": "JavaScript és webes felületek",
       "suly": 12,
-      "kesz": 0
+      "kesz": 8
     },
     {
       "nev": "Videó II.: minden formátum",

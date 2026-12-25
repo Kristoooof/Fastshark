@@ -285,6 +285,17 @@ szálon (1%-ért 28 MB).
   ellenőrzése, a stíluslapok szabályainak olvasása, `CompressionStream`, `navigator.userActivation`, service worker.
 - **WebGL** külön döntés: a videókártya nélkül lassú volna, a hardveres dekódolás folyamatára épülhet.
 
+**Mérés:** `test262` (a hivatalos tesztcsomag; a javaslatok nélkül 48 326 teszt), így futtatható:
+`cargo run --profile fast -p fastshark-js --example test262 -- MAPPA [névrészlet…]`.
+
+| | átmegy |
+| --- | ---: |
+| 0.9.0 | 74,1% |
+| elemzési hibák, reguláris kifejezések, teljes Unicode 17 | **80,4%** |
+
+A hiány zöme egy-egy nagyobb téma: a `Temporal` (4600 teszt), a közvetlen `eval`, az átméretezhető és közös memóriájú
+`ArrayBuffer` az `Atomics` függvényeivel, az iterátorok segédfüggvényei, a `using`, a tömbök ritka esetei és a több „világ” (realm).
+
 **Feltétel:** a hivatalos nyelvi tesztcsomag (test262) elfogadott szabványra vonatkozó részének legalább 99,9%-a átmegy, és egy másik webhelyről
 beágyazott videólejátszó működik.
 

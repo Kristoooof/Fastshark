@@ -4,6 +4,8 @@ use crate::SyntaxError;
 use crate::ast::*;
 use crate::lexer::{Lexer, T, Token, to_name};
 use crate::pieces;
+use crate::value::HashMap;
+use crate::{early, regex};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -15,6 +17,39 @@ const MAX_DEPTH: u32 = 1200;
 const MAX_CHAIN: u32 = 5000;
 /// For threads that read a part. Enough for the deepest nesting.
 const STACK: usize = 32 << 20;
+
+/// What a function around the code allows in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Around {
+    pub new_target: bool,
+    /// `super.x`
+    pub super_member: bool,
+    /// `super()`
+    pub super_call: bool,
+    /// In the value of a field, where `arguments` means nothing.
+    pub field: bool,
+}
+
+/// The `#names` of a class.
+#[derive(Default)]
+struct Secrets {
+    /// With the kind of its accessor, if it is one, and whether it is static.
+    known: HashMap<Name, (Option<FunctionKind>, bool)>,
+    used: Vec<(Name, u32)>,
+}
+
+/// Where a statement stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Spot {
+    /// In a block or at the top.
+    List,
+    /// After `if (…)` or `else`.
+    Branch,
+    /// The body of a loop or of `with`.
+    Body,
+    /// After a label, and whether that is in a list.
+    Label(bool),
+}
 
 struct Parser<'s> {
     lexer: Lexer<'s>,
@@ -31,7 +66,22 @@ struct Parser<'s> {
     no_in: bool,
     /// An object like `{a = 1}` that has to turn out to be a pattern.
     cover: Option<u32>,
-    labels: Vec<Name>,
+    /// With whether they stand in front of a loop.
+    labels: Vec<(Name, bool)>,
+    /// How many labels stand right in front of the statement that begins.
+    fresh: usize,
+    around: Around,
+    /// Inside of `static { … }`, where nothing can wait.
+    in_static: bool,
+    /// Where the last `yield` or `await` of this function is.
+    last_pause: Option<u32>,
+    /// Where the last variable with the name `await` is.
+    last_await: Option<u32>,
+    /// The last body began with "use strict".
+    directive: bool,
+    /// The classes around. Without any, nobody checks `#names`.
+    secrets: Vec<Secrets>,
+    trusted: bool,
     loops: u32,
     switches: u32,
     /// Inside of a `with`, where names can mean anything.
@@ -56,19 +106,34 @@ pub fn parse(src: &str, module: bool) -> Result<Program> {
 /// Skips functions from this length on, until they are called.
 pub fn parse_lazily(src: &str, module: bool, lazy_from: u32) -> Result<Program> {
     let mut lexer = Lexer::new(src);
-    lexer.strict = module;
+    (lexer.strict, lexer.module) = (module, module);
     let mut p = parser(lexer, module)?;
     p.lazy_from = lazy_from;
-    let body = p.body(T::Eof)?;
-    Ok(Program { body, strict: p.strict, module })
+    p.program(module)
+}
+
+/// Text for `eval` inside of a function. `secrets`: the `#names` around.
+pub fn parse_eval(src: &str, strict: bool, around: Around, secrets: &[Name]) -> Result<Program> {
+    let mut lexer = Lexer::new(src);
+    lexer.strict = strict;
+    let mut p = parser(lexer, false)?;
+    (p.strict, p.around) = (strict, around);
+    if !secrets.is_empty() {
+        let known = secrets.iter().map(|n| (n.clone(), (None, false))).collect();
+        p.secrets.push(Secrets { known, used: Vec::new() });
+    }
+    let program = p.program(false)?;
+    match p.secrets.pop() {
+        Some(s) => p.resolve(s).map(|()| program),
+        None => Ok(program),
+    }
 }
 
 #[cfg(test)]
 pub fn parse_whole(src: &str, lazy_from: u32) -> Result<Program> {
     let mut p = parser(Lexer::new(src), false)?;
     (p.lazy_from, p.in_pieces) = (lazy_from, false);
-    let body = p.body(T::Eof)?;
-    Ok(Program { body, strict: p.strict, module: false })
+    p.program(false)
 }
 
 /// Reads one function of a script again, which was skipped before. Nothing in
@@ -76,9 +141,12 @@ pub fn parse_whole(src: &str, lazy_from: u32) -> Result<Program> {
 pub fn parse_skipped(src: &str, f: &Skipped, kind: FunctionKind, strict: bool, start: u32) -> Result<Function> {
     let mut lexer = Lexer::new(src);
     lexer.start_at(start);
-    lexer.strict = strict;
+    (lexer.strict, lexer.module) = (strict, f.module);
     let mut p = parser(lexer, f.module)?;
     (p.strict, p.in_async, p.wanted, p.lazy_from) = (strict, false, start, f.lazy_from);
+    // Everything was checked when it was read first.
+    p.trusted = true;
+    p.around = Around { new_target: true, super_member: true, super_call: true, field: false };
     // It is never long enough for that, although the script may be.
     p.in_pieces = false;
     let mut f = match kind {
@@ -111,6 +179,14 @@ fn parser(mut lexer: Lexer, module: bool) -> Result<Parser> {
         no_in: false,
         cover: None,
         labels: Vec::new(),
+        fresh: 0,
+        around: Around::default(),
+        in_static: false,
+        last_pause: None,
+        last_await: None,
+        directive: false,
+        secrets: Vec::new(),
+        trusted: false,
         loops: 0,
         switches: 0,
         withs: 0,
@@ -277,7 +353,97 @@ pub fn bound_names(p: &Pattern, out: &mut Vec<Name>) {
     }
 }
 
+fn has_nullish(e: &Expr) -> bool {
+    matches!(e, Expr::Logical(Logical::Nullish, ..))
+}
+
+fn has_and_or(e: &Expr) -> bool {
+    matches!(e, Expr::Logical(Logical::And | Logical::Or, ..))
+}
+
+/// Whether an arrow function can have such a parameter: no `a.b`.
+fn only_names(p: &Pattern) -> bool {
+    match p {
+        Pattern::Name(..) => true,
+        Pattern::Member(_) => false,
+        Pattern::Array(items, rest) => {
+            items.iter().flatten().all(|e| only_names(&e.target)) && rest.iter().all(|r| only_names(r))
+        }
+        Pattern::Object(props, rest) => {
+            props.iter().all(|(_, e)| only_names(&e.target)) && rest.iter().all(|r| only_names(r))
+        }
+    }
+}
+
+/// Without parentheses.
+pub fn bare(mut e: &Expr) -> &Expr {
+    while let Expr::Paren(i) = e {
+        e = i;
+    }
+    e
+}
+
+/// Whether `delete` would remove a `#name`, also behind `?.`.
+fn ends_in_secret(e: &Expr) -> bool {
+    match bare(e) {
+        Expr::Member { key: Key::Private(_), .. } => true,
+        Expr::Chain(e) => ends_in_secret(e),
+        _ => false,
+    }
+}
+
+fn is_function(s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::Function(_) => true,
+        StmtKind::Labeled(_, b) => is_function(b),
+        _ => false,
+    }
+}
+
 impl Parser<'_> {
+    fn program(&mut self, module: bool) -> Result<Program> {
+        let body = self.body(T::Eof)?;
+        early::check(&[], &body, self.strict, module).map_err(|(message, pos)| SyntaxError { message, pos })?;
+        Ok(Program { body, strict: self.strict, module })
+    }
+
+    // ---- Names of classes ----
+
+    fn use_secret(&mut self, n: &Name, pos: u32) -> Result<()> {
+        match self.secrets.last_mut() {
+            Some(s) => s.used.push((n.clone(), pos)),
+            None if self.trusted => {}
+            None => return Err(SyntaxError { message: format!("#{n} is not defined in this class"), pos }),
+        }
+        Ok(())
+    }
+
+    /// A class ends; what it does not have must come from those around it.
+    fn resolve(&mut self, s: Secrets) -> Result<()> {
+        s.used.iter().filter(|(n, _)| !s.known.contains_key(n)).try_for_each(|(n, pos)| self.use_secret(n, *pos))
+    }
+
+    fn new_secret(&mut self, m: &Member) -> Result<()> {
+        let Key::Private(n) = &m.key else { return Ok(()) };
+        if &**n == "constructor" {
+            return self.fail("a private name cannot be #constructor");
+        }
+        let kind = match m.kind {
+            MemberKind::Getter(_) => Some(FunctionKind::Getter),
+            MemberKind::Setter(_) => Some(FunctionKind::Setter),
+            _ => None,
+        };
+        let Some(s) = self.secrets.last_mut() else { return Ok(()) };
+        // A getter and a setter may share a name.
+        let pairs = |old: &(Option<FunctionKind>, bool)| kind.is_some() && old.0.is_some() && old.0 != kind;
+        if s.known.get(n).is_some_and(|old| !pairs(old) || old.1 != m.is_static) {
+            return self.fail(format!("#{n} has already been declared"));
+        }
+        let paired = s.known.contains_key(n);
+        s.known.insert(n.clone(), (kind.filter(|_| !paired), m.is_static));
+        Ok(())
+    }
+
     // ---- Tokens ----
 
     fn fail<X>(&self, message: impl Into<String>) -> Result<X> {
@@ -367,7 +533,7 @@ impl Parser<'_> {
             && !is_reserved(n)
             && !(self.strict && is_strict_reserved(n))
             && !(n == "yield" && self.in_generator)
-            && !(n == "await" && (self.in_async || self.module))
+            && !(n == "await" && (self.in_async || self.module || self.in_static))
     }
 
     fn binding_name(&mut self) -> Result<(Name, u32)> {
@@ -388,6 +554,8 @@ impl Parser<'_> {
         let mut out = Vec::new();
         let mut directives = true;
         let mut tried = false;
+        self.directive = false;
+        let begin = self.tok.start;
         while !self.at(end) {
             if self.at(T::Eof) {
                 return self.unexpected();
@@ -399,9 +567,13 @@ impl Parser<'_> {
                 let next = self.peek()?;
                 if matches!(next.t, T::Semicolon | T::RBrace | T::Eof) || next.newline && next.t == T::Name {
                     (self.strict, self.lexer.strict) = (true, true);
+                    self.directive = true;
+                    if self.lexer.octal.is_some_and(|o| o >= begin) {
+                        return self.fail("octal escapes are not allowed here");
+                    }
                 }
             }
-            let s = self.statement(true)?;
+            let s = self.statement(Spot::List)?;
             directives &= is_string && matches!(s.kind, StmtKind::Expr(Expr::Str(_)));
             // After a long one it may be worth to look again.
             tried &= (self.tok.start as usize).saturating_sub(start) < pieces::LONG;
@@ -423,7 +595,7 @@ impl Parser<'_> {
         let start = self.tok.start as usize;
         let is_long = self.lexer.source().len() - start > pieces::LONG;
         // Inside of loops and the like, `break` depends on what is around.
-        let is_free = self.labels.is_empty() && self.loops == 0 && self.switches == 0;
+        let is_free = self.labels.is_empty() && self.loops == 0 && self.switches == 0 && self.secrets.is_empty();
         if !is_long || !is_free || !self.in_pieces {
             return None;
         }
@@ -476,15 +648,16 @@ impl Parser<'_> {
     fn piece(&self, start: usize, stop: usize, end: Option<T>) -> Option<Vec<Stmt>> {
         let mut lexer = Lexer::new(self.lexer.source());
         lexer.start_at(start as u32);
-        lexer.strict = self.strict;
+        (lexer.strict, lexer.module) = (self.strict, self.module);
         let mut p = parser(lexer, self.module).ok()?;
         (p.depth, p.in_pieces, p.searched) = (self.depth, self.in_pieces, self.searched);
         (p.strict, p.in_function, p.in_async, p.in_generator) =
             (self.strict, self.in_function, self.in_async, self.in_generator);
         (p.withs, p.wanted, p.lazy_from) = (self.withs, self.wanted, self.lazy_from);
+        (p.around, p.in_static, p.trusted) = (self.around, self.in_static, self.trusted);
         let mut out = Vec::new();
         while (p.tok.start as usize) < stop && !p.at(T::Eof) {
-            out.push(p.statement(true).ok()?);
+            out.push(p.statement(Spot::List).ok()?);
         }
         let fits = match end {
             Some(end) => p.at(end) && p.tok.start as usize == stop,
@@ -498,23 +671,32 @@ impl Parser<'_> {
         self.expect(T::LBrace)?;
         let mut out = self.pieces(T::RBrace).unwrap_or_default();
         while !self.at(T::RBrace) {
-            out.push(self.statement(true)?);
+            out.push(self.statement(Spot::List)?);
         }
         self.advance()?;
         Ok(out)
     }
 
-    fn statement(&mut self, declarations: bool) -> Result<Stmt> {
+    fn statement(&mut self, spot: Spot) -> Result<Stmt> {
         let pos = self.tok.start;
-        let kind = self.nested(|p| p.statement_kind(declarations))?;
+        if !matches!(spot, Spot::Label(_)) {
+            self.fresh = 0;
+        }
+        let kind = self.nested(|p| p.statement_kind(spot))?;
         Ok(Stmt { pos, kind })
     }
 
-    fn substatement(&mut self) -> Result<Box<Stmt>> {
-        Ok(Box::new(self.statement(false)?))
+    fn substatement(&mut self, spot: Spot) -> Result<Box<Stmt>> {
+        let s = self.statement(spot)?;
+        // `if (a) b: function c() {}`
+        if matches!(s.kind, StmtKind::Labeled(..)) && is_function(&s) {
+            return self.fail("a declaration needs a block here");
+        }
+        Ok(Box::new(s))
     }
 
-    fn statement_kind(&mut self, declarations: bool) -> Result<StmtKind> {
+    fn statement_kind(&mut self, spot: Spot) -> Result<StmtKind> {
+        let declarations = spot == Spot::List;
         match self.tok.t {
             T::LBrace => return Ok(StmtKind::Block(self.block()?)),
             T::Semicolon => {
@@ -522,6 +704,7 @@ impl Parser<'_> {
                 return Ok(StmtKind::Empty);
             }
             T::Name if !self.tok.escaped => {}
+            T::Name => return self.labeled(spot),
             _ => return self.expression_statement(),
         }
         let name = self.tok.name.clone();
@@ -531,6 +714,13 @@ impl Parser<'_> {
                 self.semicolon()?;
                 Ok(v)
             }
+            "let" if !declarations => {
+                let next = self.peek()?;
+                if next.t == T::LBracket || !next.newline && matches!(next.t, T::Name | T::LBrace) {
+                    return self.fail("a declaration needs a block here");
+                }
+                self.labeled(spot)
+            }
             "let" | "const" if self.starts_declaration()? => {
                 if !declarations {
                     return self.fail("a declaration needs a block here");
@@ -539,8 +729,15 @@ impl Parser<'_> {
                 self.semicolon()?;
                 Ok(v)
             }
-            "function" => Ok(StmtKind::Function(self.function_declaration(false)?)),
-            "async" if self.async_function()? => Ok(StmtKind::Function(self.function_declaration(false)?)),
+            "function" | "async" if &*name == "function" || self.async_function()? => {
+                // Old scripts may have simple ones in more places.
+                let old = !self.strict && matches!(spot, Spot::Branch | Spot::Label(_));
+                let f = self.function_declaration(false)?;
+                if !declarations && (!old || f.is_async || f.is_generator) {
+                    return self.fail("a declaration needs a block here");
+                }
+                Ok(StmtKind::Function(f))
+            }
             "class" => {
                 if !declarations {
                     return self.fail("a declaration needs a block here");
@@ -554,17 +751,22 @@ impl Parser<'_> {
             "if" => {
                 self.advance()?;
                 let test = self.condition()?;
-                let yes = self.substatement()?;
-                let no = if self.eat_word("else")? { Some(self.substatement()?) } else { None };
+                let yes = self.substatement(Spot::Branch)?;
+                let no = if self.eat_word("else")? { Some(self.substatement(Spot::Branch)?) } else { None };
                 Ok(StmtKind::If(test, yes, no))
             }
-            "for" => self.for_statement(),
+            "for" => {
+                self.mark_loop();
+                self.for_statement()
+            }
             "while" => {
+                self.mark_loop();
                 self.advance()?;
                 let test = self.condition()?;
                 Ok(StmtKind::While(test, self.loop_body()?))
             }
             "do" => {
+                self.mark_loop();
                 self.advance()?;
                 let body = self.loop_body()?;
                 self.expect_word("while")?;
@@ -587,7 +789,9 @@ impl Parser<'_> {
                 self.advance()?;
                 let label = (self.at(T::Name) && !self.tok.newline).then(|| self.tok.name.clone());
                 match &label {
-                    Some(l) if self.labels.contains(l) => drop(self.advance()?),
+                    Some(l) if self.labels.iter().any(|(n, is_loop)| n == l && (is_break || *is_loop)) => {
+                        self.advance()?;
+                    }
                     Some(l) => return self.fail(format!("unknown label '{l}'")),
                     None if self.loops > 0 || is_break && self.switches > 0 => {}
                     None => return self.fail(format!("{name} outside of a loop")),
@@ -615,27 +819,31 @@ impl Parser<'_> {
                 self.advance()?;
                 let object = self.condition()?;
                 self.withs += 1;
-                let body = self.substatement();
+                let body = self.substatement(Spot::Body);
                 self.withs -= 1;
                 Ok(StmtKind::With(object, body?))
             }
             "import" if !matches!(self.peek()?.t, T::LParen | T::Dot) => self.import(),
             "export" => self.export(),
-            _ => {
-                if self.is_binding() && self.peek()?.t == T::Colon {
-                    let label = self.advance()?.name;
-                    self.advance()?;
-                    if self.labels.contains(&label) {
-                        return self.fail(format!("label '{label}' is used twice"));
-                    }
-                    self.labels.push(label.clone());
-                    let body = self.statement(false);
-                    self.labels.pop();
-                    return Ok(StmtKind::Labeled(label, Box::new(body?)));
-                }
-                self.expression_statement()
-            }
+            _ => self.labeled(spot),
         }
+    }
+
+    /// `label: statement`, or an expression.
+    fn labeled(&mut self, spot: Spot) -> Result<StmtKind> {
+        if !self.is_binding() || self.peek()?.t != T::Colon {
+            return self.expression_statement();
+        }
+        let label = self.advance()?.name;
+        self.advance()?;
+        if self.labels.iter().any(|l| l.0 == label) {
+            return self.fail(format!("label '{label}' is used twice"));
+        }
+        self.labels.push((label.clone(), false));
+        self.fresh += 1;
+        let body = self.statement(Spot::Label(matches!(spot, Spot::List | Spot::Label(true))));
+        self.labels.pop();
+        Ok(StmtKind::Labeled(label, Box::new(body?)))
     }
 
     fn expression_statement(&mut self) -> Result<StmtKind> {
@@ -651,9 +859,15 @@ impl Parser<'_> {
         Ok(e)
     }
 
+    /// The labels in front of a loop also serve `continue`.
+    fn mark_loop(&mut self) {
+        let from = self.labels.len() - self.fresh.min(self.labels.len());
+        self.labels[from..].iter_mut().for_each(|l| l.1 = true);
+    }
+
     fn loop_body(&mut self) -> Result<Box<Stmt>> {
         self.loops += 1;
-        let b = self.substatement();
+        let b = self.substatement(Spot::Body);
         self.loops -= 1;
         b
     }
@@ -678,7 +892,14 @@ impl Parser<'_> {
         let mut out = Vec::new();
         loop {
             let target = self.pattern()?;
-            let value = if self.eat(T::Assign)? { Some(self.assignment()?) } else { None };
+            if kind != VarKind::Var {
+                let mut names = Vec::new();
+                bound_names(&target, &mut names);
+                if names.iter().any(|n| &**n == "let") {
+                    return self.fail("a variable cannot be named let here");
+                }
+            }
+            let value = if self.eat(T::Assign)? { Some(self.assignment_checked()?) } else { None };
             // The head of a `for … of` has no values.
             let each = self.at_word("of") || self.at_word("in");
             if value.is_none() && !each && (kind == VarKind::Const || !matches!(target, Pattern::Name(..))) {
@@ -699,6 +920,8 @@ impl Parser<'_> {
         let mut init = None;
         if !self.at(T::Semicolon) {
             let word = self.tok.name.clone();
+            let starts_let = self.at_word("let");
+            let starts_async = self.at_word("async") && self.peek()?.t == T::Name;
             let kind = match &*word {
                 _ if !self.at(T::Name) || self.tok.escaped => None,
                 "var" => Some(VarKind::Var),
@@ -720,9 +943,22 @@ impl Parser<'_> {
                 _ => None,
             };
             if let Some(each) = each {
+                let mut first_value = None;
                 let head = match first {
                     StmtKind::Var(k, mut d) if d.len() == 1 && d[0].1.is_none() => ForHead::Declare(k, d.remove(0).0),
+                    // An old habit: `for (var i = 0 in o)`.
+                    StmtKind::Var(VarKind::Var, mut d)
+                        if d.len() == 1 && each == Each::In && !self.strict && matches!(d[0].0, Pattern::Name(..)) =>
+                    {
+                        let (p, v) = d.remove(0);
+                        first_value = v.map(|v| Expr::Assign(AssignOp::Plain, Box::new(p.clone()), Box::new(v), pos));
+                        ForHead::Declare(VarKind::Var, p)
+                    }
                     StmtKind::Expr(e) => {
+                        let is_name = starts_async && !is_await && matches!(e, Expr::Ident(..));
+                        if each != Each::In && (starts_let || is_name) {
+                            return self.fail("invalid head of a for loop");
+                        }
                         self.cover = None;
                         ForHead::Assign(self.to_pattern(e)?)
                     }
@@ -730,6 +966,10 @@ impl Parser<'_> {
                 };
                 self.advance()?;
                 let object = if each == Each::In { self.expression()? } else { self.assignment_checked()? };
+                let object = match first_value {
+                    Some(v) => Expr::Sequence(vec![v, object]),
+                    None => object,
+                };
                 self.expect(T::RParen)?;
                 return Ok(StmtKind::ForEach { kind: each, head, object, body: self.loop_body()? });
             }
@@ -785,7 +1025,7 @@ impl Parser<'_> {
             self.expect(T::Colon)?;
             let mut body = Vec::new();
             while !self.at(T::RBrace) && !self.at_word("case") && !self.at_word("default") {
-                body.push(self.statement(true)?);
+                body.push(self.statement(Spot::List)?);
             }
             cases.push((test, body));
         }
@@ -861,7 +1101,11 @@ impl Parser<'_> {
         }
         if self.eat(T::LBrace)? {
             let mut names = Vec::new();
+            // Only another module can have such names.
+            let mut foreign = false;
             while !self.eat(T::RBrace)? {
+                let is_name = self.at(T::Name) && self.is_binding();
+                foreign |= !is_name;
                 let local = self.module_name()?;
                 let exported = if self.eat_word("as")? { self.module_name()? } else { local.clone() };
                 names.push((local, exported));
@@ -872,11 +1116,14 @@ impl Parser<'_> {
             if self.eat_word("from")? {
                 return Ok(StmtKind::ExportNames(names, Some(self.module_source()?)));
             }
+            if foreign {
+                return self.fail("this name cannot be exported");
+            }
             self.semicolon()?;
             return Ok(StmtKind::ExportNames(names, None));
         }
         if !self.eat_word("default")? {
-            return Ok(StmtKind::ExportDeclaration(Box::new(self.statement(true)?)));
+            return Ok(StmtKind::ExportDeclaration(Box::new(self.exported()?)));
         }
         // Declarations with a name are visible in the module as well.
         let is_async = self.at_word("async") && self.async_function()?;
@@ -894,6 +1141,15 @@ impl Parser<'_> {
         let e = self.assignment_checked()?;
         self.semicolon()?;
         Ok(StmtKind::ExportDefault(e))
+    }
+
+    /// What may follow `export`.
+    fn exported(&mut self) -> Result<Stmt> {
+        let s = self.statement(Spot::List)?;
+        match s.kind {
+            StmtKind::Var(..) | StmtKind::Function(_) | StmtKind::Class(_) => Ok(s),
+            _ => self.fail("this cannot be exported"),
+        }
     }
 
     // ---- Patterns ----
@@ -926,7 +1182,8 @@ impl Parser<'_> {
             let mut props = Vec::new();
             while !p.eat(T::RBrace)? {
                 if p.eat(T::Ellipsis)? {
-                    let rest = p.pattern()?;
+                    let (n, pos) = p.binding_name()?;
+                    let rest = Pattern::Name(n, pos);
                     p.expect(T::RBrace)?;
                     return Ok(Pattern::Object(props, Some(Box::new(rest))));
                 }
@@ -959,6 +1216,10 @@ impl Parser<'_> {
     /// Reads an expression again as the target of an assignment.
     fn to_pattern(&self, e: Expr) -> Result<Pattern> {
         match e {
+            Expr::Paren(e) => match *e {
+                Expr::Ident(..) | Expr::Member { .. } => self.to_pattern(*e),
+                _ => self.fail("this cannot be assigned"),
+            },
             Expr::Ident(n, pos) => {
                 if self.strict && matches!(&*n, "eval" | "arguments") {
                     return self.fail("eval and arguments cannot be assigned");
@@ -984,6 +1245,11 @@ impl Parser<'_> {
                 for (i, item) in items.into_iter().enumerate() {
                     out.push(match item {
                         Prop::Init(k, e) => (k, self.to_element(e)?),
+                        Prop::Shorthand(n) | Prop::CoverInit(n, _)
+                            if self.strict && matches!(&*n, "eval" | "arguments") =>
+                        {
+                            return self.fail("eval and arguments cannot be assigned");
+                        }
                         Prop::Shorthand(n) => {
                             (Key::Named(n.clone()), Element { target: Pattern::Name(n, 0), default: None })
                         }
@@ -991,7 +1257,10 @@ impl Parser<'_> {
                             (Key::Named(n.clone()), Element { target: Pattern::Name(n, 0), default: Some(e) })
                         }
                         Prop::Spread(r) if i + 1 == n => {
-                            return Ok(Pattern::Object(out, Some(Box::new(self.to_pattern(r)?))));
+                            return match self.to_pattern(r)? {
+                                Pattern::Array(..) | Pattern::Object(..) => self.fail("invalid destructuring"),
+                                p => Ok(Pattern::Object(out, Some(Box::new(p)))),
+                            };
                         }
                         _ => return self.fail("invalid destructuring"),
                     });
@@ -1046,6 +1315,7 @@ impl Parser<'_> {
         f: impl FnOnce(&mut Self) -> Result<X>,
     ) -> Result<X> {
         let strict = self.strict;
+        let outer = (self.last_pause.take(), self.last_await.take(), self.around, self.in_static);
         let labels = std::mem::take(&mut self.labels);
         let loops = std::mem::take(&mut self.loops);
         let switches = std::mem::take(&mut self.switches);
@@ -1058,7 +1328,43 @@ impl Parser<'_> {
         (self.labels, self.loops, self.switches) = (labels, loops, switches);
         (self.cover, self.no_in) = (cover, no_in);
         (self.strict, self.lexer.strict) = (strict, strict);
+        (self.last_pause, self.last_await, self.around, self.in_static) = outer;
         r
+    }
+
+    /// Checks what is known about a function only after its body: whether it
+    /// is strict.
+    fn check_function(
+        &self,
+        name: Option<&Name>,
+        params: &[Element],
+        rest: Option<&Pattern>,
+        body: &[Stmt],
+        unique: bool,
+    ) -> Result<()> {
+        if self.trusted {
+            return Ok(());
+        }
+        let is_simple =
+            rest.is_none() && params.iter().all(|p| p.default.is_none() && matches!(p.target, Pattern::Name(..)));
+        if self.directive && !is_simple {
+            return self.fail("\"use strict\" needs simple parameters");
+        }
+        let mut names = Vec::new();
+        params.iter().map(|p| &p.target).chain(rest).for_each(|p| bound_names(p, &mut names));
+        if self.strict {
+            let is_bad = |n: &&Name| is_strict_reserved(n) || matches!(&***n, "eval" | "arguments");
+            if let Some(n) = names.iter().chain(name).find(is_bad) {
+                return self.fail(format!("'{n}' is not allowed here"));
+            }
+        }
+        if self.strict || unique || !is_simple {
+            let again = (1..names.len()).find(|i| names[..*i].contains(&names[*i]));
+            if let Some(i) = again {
+                return self.fail(format!("parameter '{}' is named twice", names[i]));
+            }
+        }
+        early::check(&names, body, self.strict, false).map_err(|(message, pos)| SyntaxError { message, pos })
     }
 
     fn function_rest(
@@ -1070,6 +1376,14 @@ impl Parser<'_> {
         start: u32,
     ) -> Result<Box<Function>> {
         self.in_new_function(is_async, is_generator, |p| {
+            let is_method = kind != FunctionKind::Normal;
+            p.around = Around {
+                new_target: true,
+                super_member: is_method,
+                super_call: kind == FunctionKind::DerivedConstructor,
+                field: false,
+            };
+            p.in_static = false;
             p.expect(T::LParen)?;
             let mut params = Vec::new();
             let mut rest = None;
@@ -1092,9 +1406,13 @@ impl Parser<'_> {
             if !count_ok {
                 return p.fail("wrong number of parameters");
             }
+            if p.last_pause.is_some() {
+                return p.fail("parameters cannot wait");
+            }
             p.expect(T::LBrace)?;
             let body = p.body(T::RBrace)?;
             let strict = p.strict;
+            p.check_function(name.as_ref(), &params, rest.as_ref(), &body, is_method)?;
             let end = p.tok.end;
             let source = (start, end);
             Ok(p.skip(Function { name, kind, is_async, is_generator, strict, params, rest, body, source, lazy: None }))
@@ -1138,24 +1456,27 @@ impl Parser<'_> {
         if self.tok.newline {
             return self.unexpected();
         }
+        let since = |p: Option<u32>| p.is_some_and(|p| p >= start);
+        if since(self.last_pause) || is_async && since(self.last_await) {
+            return self.fail("parameters cannot wait");
+        }
         self.cover = None;
         let (n, mut list, mut rest) = (params.len(), Vec::with_capacity(params.len()), None);
         for (i, e) in params.into_iter().enumerate() {
             match e {
+                Expr::Paren(_) => return self.unexpected(),
                 Expr::Spread(r) if i + 1 == n => rest = Some(self.to_pattern(*r)?),
                 e => list.push(self.to_element(e)?),
             }
         }
-        let mut names = Vec::new();
-        list.iter().map(|e| &e.target).chain(&rest).for_each(|t| bound_names(t, &mut names));
-        names.sort();
-        if names.windows(2).any(|w| w[0] == w[1]) {
-            return self.fail("a parameter is named twice");
+        if !list.iter().map(|e| &e.target).chain(&rest).all(only_names) {
+            return self.fail("invalid parameter");
         }
         let no_in = self.no_in;
         self.advance()?;
         let has_block = self.at(T::LBrace);
         let f = self.in_new_function(is_async, false, |p| {
+            p.directive = false;
             let body = if p.eat(T::LBrace)? {
                 p.body(T::RBrace)?
             } else {
@@ -1163,6 +1484,7 @@ impl Parser<'_> {
                 let pos = p.tok.start;
                 vec![Stmt { pos, kind: StmtKind::Return(Some(p.assignment_checked()?)) }]
             };
+            p.check_function(None, &list, rest.as_ref(), &body, true)?;
             let end = if has_block { p.tok.end } else { p.last_end };
             Ok(p.skip(Function {
                 name: None,
@@ -1216,8 +1538,18 @@ impl Parser<'_> {
     fn object(&mut self) -> Result<Expr> {
         self.expect(T::LBrace)?;
         let mut out = Vec::new();
+        let is_proto = |p: &Prop| matches!(p, Prop::Init(Key::Named(n), _) if &**n == "__proto__");
+        let mut protos = 0;
         while !self.eat(T::RBrace)? {
+            let pos = self.tok.start;
             out.push(self.with_in(Self::property)?);
+            if out.last().is_some_and(is_proto) {
+                protos += 1;
+                if protos == 2 {
+                    // Only a pattern may have it twice.
+                    self.cover.get_or_insert(pos);
+                }
+            }
             if !self.at(T::RBrace) {
                 self.expect(T::Comma)?;
             }
@@ -1269,10 +1601,14 @@ impl Parser<'_> {
     fn class(&mut self) -> Result<Class> {
         let start = self.tok.start;
         let outer = self.strict;
+        // The name is strict already.
+        self.lexer.strict = true;
         self.expect_word("class")?;
-        (self.strict, self.lexer.strict) = (true, true);
+        self.strict = true;
+        self.lexer.strict = true;
         let name = if self.at(T::Name) && !self.at_word("extends") { Some(self.binding_name()?.0) } else { None };
         let parent = if self.eat_word("extends")? { Some(self.nested(Self::left_side)?) } else { None };
+        self.secrets.push(Secrets::default());
         self.expect(T::LBrace)?;
         let mut constructor = None;
         let mut members = Vec::new();
@@ -1281,6 +1617,7 @@ impl Parser<'_> {
                 continue;
             }
             let member = self.nested(|p| p.member(parent.is_some()))?;
+            self.new_secret(&member)?;
             match member {
                 Member { is_static: false, kind: MemberKind::Method(f), .. }
                     if matches!(f.kind, FunctionKind::Constructor | FunctionKind::DerivedConstructor) =>
@@ -1293,6 +1630,9 @@ impl Parser<'_> {
             }
         }
         (self.strict, self.lexer.strict) = (outer, outer);
+        if let Some(s) = self.secrets.pop() {
+            self.resolve(s)?;
+        }
         let end = self.advance()?.end;
         Ok(Class { name, parent, constructor, members, source: (start, end) })
     }
@@ -1304,9 +1644,16 @@ impl Parser<'_> {
             self.advance()?;
             if self.at(T::LBrace) {
                 let body = self.in_new_function(false, false, |p| {
+                    p.around = Around { new_target: true, super_member: true, super_call: false, field: true };
+                    p.in_static = true;
                     p.advance()?;
                     p.in_function = false;
-                    p.body(T::RBrace)
+                    let mut body = Vec::new();
+                    while !p.at(T::RBrace) {
+                        body.push(p.statement(Spot::List)?);
+                    }
+                    early::check(&[], &body, true, false).map_err(|(message, pos)| SyntaxError { message, pos })?;
+                    Ok(body)
                 })?;
                 self.advance()?;
                 return Ok(Member { is_static, key: Key::Num(0.0), kind: MemberKind::Block(body) });
@@ -1316,6 +1663,7 @@ impl Parser<'_> {
             if self.is_modifier(word)? {
                 self.advance()?;
                 let key = self.class_key()?;
+                self.check_member(&key, is_static, true)?;
                 let f = self.function_rest(None, kind, false, false, start)?;
                 let kind = if word == "get" { MemberKind::Getter(f) } else { MemberKind::Setter(f) };
                 return Ok(Member { is_static, key, kind });
@@ -1328,6 +1676,7 @@ impl Parser<'_> {
         let is_generator = self.eat(T::Mul)?;
         let key = self.class_key()?;
         if is_async || is_generator || self.at(T::LParen) {
+            self.check_member(&key, is_static, is_async || is_generator)?;
             let is_constructor = !is_static && matches!(&key, Key::Named(n) if &**n == "constructor");
             if is_constructor && (is_async || is_generator) {
                 return self.fail("a constructor cannot be async or a generator");
@@ -1340,9 +1689,14 @@ impl Parser<'_> {
             let f = self.function_rest(None, kind, is_async, is_generator, start)?;
             return Ok(Member { is_static, key, kind: MemberKind::Method(f) });
         }
+        if matches!(&key, Key::Named(n) if &**n == "constructor" || is_static && &**n == "prototype") {
+            return self.fail("a field cannot have this name");
+        }
         // The value of a field runs like the body of a method.
         let value = if self.at(T::Assign) {
             self.in_new_function(false, false, |p| {
+                p.around = Around { new_target: true, super_member: true, super_call: false, field: true };
+                p.in_static = false;
                 p.advance()?;
                 p.assignment_checked().map(Some)
             })?
@@ -1352,6 +1706,15 @@ impl Parser<'_> {
         (self.strict, self.lexer.strict) = (true, true);
         self.semicolon()?;
         Ok(Member { is_static, key, kind: MemberKind::Field(value) })
+    }
+
+    /// `special`: more than a plain method.
+    fn check_member(&self, key: &Key, is_static: bool, special: bool) -> Result<()> {
+        let Key::Named(n) = key else { return Ok(()) };
+        if is_static && &**n == "prototype" || !is_static && special && &**n == "constructor" {
+            return self.fail(format!("a class member cannot be called {n} here"));
+        }
+        Ok(())
     }
 
     fn class_key(&mut self) -> Result<Key> {
@@ -1403,6 +1766,7 @@ impl Parser<'_> {
     fn assignment_inner(&mut self) -> Result<Expr> {
         let start = self.tok.start;
         if self.in_generator && self.at_word("yield") {
+            self.last_pause = Some(start);
             self.advance()?;
             let ends = self.tok.newline
                 || matches!(
@@ -1420,6 +1784,9 @@ impl Parser<'_> {
             let next = self.peek()?;
             if next.t == T::Name && !next.newline && &*next.name != "function" && !is_reserved(&next.name) {
                 self.advance()?;
+                if &*self.tok.name == "await" || !self.is_binding() {
+                    return self.unexpected();
+                }
                 let param = self.advance()?;
                 if !self.at(T::Arrow) {
                     return self.unexpected();
@@ -1433,7 +1800,10 @@ impl Parser<'_> {
             let made = match left {
                 Expr::Ident(..) if self.last_end - start >= 1 => self.arrow(vec![left], false, start)?,
                 Expr::ArrowParams(params) => self.arrow(params, false, start)?,
-                Expr::Call { callee, args, .. } if matches!(&*callee, Expr::Ident(n, _) if &**n == "async") => {
+                Expr::Call { callee, args, optional: false, .. }
+                    if matches!(&*callee, Expr::Ident(n, pos) if &**n == "async"
+                        && self.lexer.source()[*pos as usize..].starts_with("async")) =>
+                {
                     self.arrow(args, true, start)?
                 }
                 _ => return self.unexpected(),
@@ -1481,8 +1851,10 @@ impl Parser<'_> {
 
     fn binary_expression(&mut self, min: u8) -> Result<Expr> {
         let mut left = if self.at(T::Private) {
-            let name = self.advance()?.name;
-            if !self.at_word("in") || self.no_in {
+            let t = self.advance()?;
+            let name = t.name;
+            self.use_secret(&name, t.start)?;
+            if !self.at_word("in") || self.no_in || min > 8 {
                 return self.unexpected();
             }
             self.advance()?;
@@ -1505,6 +1877,8 @@ impl Parser<'_> {
             let right = self.nested(|s| s.binary_expression(if op.t == T::Exp { p } else { p + 1 }))?;
             let (l, r) = (Box::new(left), Box::new(right));
             left = match op.t {
+                T::Or | T::And if has_nullish(&l) || has_nullish(&r) => return self.fail("put ?? in parentheses"),
+                T::Nullish if has_and_or(&l) || has_and_or(&r) => return self.fail("put || in parentheses"),
                 T::And => Expr::Logical(Logical::And, l, r),
                 T::Or => Expr::Logical(Logical::Or, l, r),
                 T::Nullish => Expr::Logical(Logical::Nullish, l, r),
@@ -1531,8 +1905,13 @@ impl Parser<'_> {
                 "void" => Unary::Void,
                 "delete" => Unary::Delete,
                 "await" if self.in_async => {
+                    self.last_pause = Some(self.tok.start);
                     self.advance()?;
-                    return Ok(Expr::Await(Box::new(self.nested(Self::unary)?)));
+                    let e = self.nested(Self::unary)?;
+                    if self.at(T::Exp) {
+                        return self.fail("put the operand of ** in parentheses");
+                    }
+                    return Ok(Expr::Await(Box::new(e)));
                 }
                 _ => return self.postfix(),
             },
@@ -1540,8 +1919,8 @@ impl Parser<'_> {
         };
         self.advance()?;
         let e = self.nested(Self::unary)?;
-        if op == Unary::Delete && self.strict && matches!(e, Expr::Ident(..)) {
-            return self.fail("a variable cannot be deleted");
+        if op == Unary::Delete && (self.strict && matches!(bare(&e), Expr::Ident(..)) || ends_in_secret(&e)) {
+            return self.fail("this cannot be deleted");
         }
         if self.at(T::Exp) {
             return self.fail("put the operand of ** in parentheses");
@@ -1637,7 +2016,11 @@ impl Parser<'_> {
     fn member_name(&mut self) -> Result<Key> {
         match self.tok.t {
             T::Name => Ok(Key::Named(self.advance()?.name)),
-            T::Private => Ok(Key::Private(self.advance()?.name)),
+            T::Private => {
+                let t = self.advance()?;
+                self.use_secret(&t.name, t.start)?;
+                Ok(Key::Private(t.name))
+            }
             _ => self.unexpected(),
         }
     }
@@ -1657,7 +2040,7 @@ impl Parser<'_> {
         let pos = self.advance()?.start;
         if self.eat(T::Dot)? {
             self.expect_word("target")?;
-            if !self.in_function {
+            if !self.around.new_target {
                 return self.fail("new.target outside of a function");
             }
             return Ok(Expr::NewTarget);
@@ -1665,6 +2048,9 @@ impl Parser<'_> {
         let callee = if self.at_word("new") { self.nested(Self::new_expression)? } else { self.primary()? };
         let callee = self.suffixes(callee, false)?;
         if matches!(callee, Expr::ArrowParams(_) | Expr::Import(_)) {
+            return self.unexpected();
+        }
+        if self.at(T::Optional) {
             return self.unexpected();
         }
         let args = if self.at(T::LParen) { self.arguments()? } else { Vec::new() };
@@ -1704,18 +2090,18 @@ impl Parser<'_> {
             T::Div | T::DivAssign => {
                 let slash = self.tok.clone();
                 let (body, flags, _) = self.lexer.regex(&slash)?;
+                if !self.trusted
+                    && let Err(why) = regex::check(&body, &flags)
+                {
+                    return self.fail(format!("invalid regular expression: {why}"));
+                }
                 self.advance()?;
                 Ok(Expr::Regex(body, flags))
             }
             T::LBrace => self.nested(Self::object),
             T::LBracket => self.array(),
             T::LParen => self.parenthesized(),
-            T::Name if self.tok.escaped => {
-                if !self.is_binding() {
-                    return self.unexpected();
-                }
-                Ok(Expr::Ident(self.advance()?.name, start))
-            }
+            T::Name if self.tok.escaped => self.identifier(),
             T::Name if !self.tok.is_word => Ok(Expr::Ident(self.advance()?.name, start)),
             T::Name => {
                 let name = self.tok.name.clone();
@@ -1727,7 +2113,15 @@ impl Parser<'_> {
                     "null" => Expr::Null,
                     "true" => Expr::Bool(true),
                     "false" => Expr::Bool(false),
-                    "super" if self.in_function => Expr::Super,
+                    "super" => {
+                        self.advance()?;
+                        let allowed = match self.tok.t {
+                            T::LParen => self.around.super_call,
+                            T::Dot | T::LBracket => self.around.super_member,
+                            _ => false,
+                        };
+                        return if allowed { Ok(Expr::Super) } else { self.fail("super is not allowed here") };
+                    }
                     "import" => {
                         self.advance()?;
                         if self.eat(T::Dot)? {
@@ -1740,14 +2134,27 @@ impl Parser<'_> {
                         self.expect(T::RParen)?;
                         return Ok(Expr::Import(Box::new(source)));
                     }
-                    _ if !self.is_binding() => return self.unexpected(),
-                    _ => Expr::Ident(name, start),
+                    _ => return self.identifier(),
                 };
                 self.advance()?;
                 Ok(constant)
             }
             _ => self.unexpected(),
         }
+    }
+
+    fn identifier(&mut self) -> Result<Expr> {
+        if !self.is_binding() {
+            return self.unexpected();
+        }
+        let t = self.advance()?;
+        if t.is_word && &*t.name == "arguments" && self.around.field {
+            return self.fail("arguments is not allowed here");
+        }
+        if t.is_word && &*t.name == "await" {
+            self.last_await = Some(t.start);
+        }
+        Ok(Expr::Ident(t.name, t.start))
     }
 
     fn array(&mut self) -> Result<Expr> {
@@ -1759,11 +2166,16 @@ impl Parser<'_> {
                     out.push(None);
                     continue;
                 }
-                let e = if p.eat(T::Ellipsis)? { Expr::Spread(Box::new(p.assignment()?)) } else { p.assignment()? };
-                out.push(Some(e));
+                let spread = p.eat(T::Ellipsis)?;
+                let mut e = p.assignment()?;
                 if !p.at(T::RBracket) {
                     p.expect(T::Comma)?;
+                    if spread {
+                        // No pattern has anything after its rest.
+                        e = Expr::Paren(Box::new(Expr::Paren(Box::new(e))));
+                    }
                 }
+                out.push(Some(if spread { Expr::Spread(Box::new(e)) } else { e }));
             }
             Ok(Expr::Array(out))
         })
@@ -1779,6 +2191,9 @@ impl Parser<'_> {
             while !p.at(T::RParen) {
                 if p.eat(T::Ellipsis)? {
                     let rest = p.pattern()?;
+                    if !p.at(T::RParen) {
+                        return p.unexpected();
+                    }
                     items.push(Expr::Spread(Box::new(pattern_to_expr(rest))));
                     only_params = true;
                     break;
@@ -1799,8 +2214,14 @@ impl Parser<'_> {
             return self.unexpected();
         }
         let e = if items.len() == 1 { items.remove(0) } else { Expr::Sequence(items) };
-        // A chain in parentheses is over.
-        Ok(e)
+        // Only these mean something else without the parentheses.
+        Ok(match e {
+            Expr::Ident(..) | Expr::Array(_) | Expr::Object(_) | Expr::Assign(..) | Expr::Logical(..) => {
+                Expr::Paren(Box::new(e))
+            }
+            Expr::Member { .. } => Expr::Paren(Box::new(e)),
+            e => e,
+        })
     }
 }
 
@@ -1949,6 +2370,72 @@ mod tests {
             "for (let x = 1 of y);",
         ];
         all.iter().for_each(|s| bad(s));
+    }
+
+    /// Mistakes that are known before anything runs.
+    #[test]
+    fn early_errors() {
+        let all = [
+            "let a; let a",
+            "let a; var a",
+            "{ function f() {} let f }",
+            "'use strict'; { function f() {} function f() {} }",
+            "function f(a) { let a }",
+            "try {} catch (e) { let e }",
+            "try {} catch ([e]) { var e }",
+            "for (let a of b) { var a }",
+            "switch (1) { case 1: let a; case 2: let a }",
+            "let let = 1",
+            "function f(a = 1) { 'use strict' }",
+            "function f(a, a) { 'use strict' }",
+            "function eval() { 'use strict' }",
+            "function f() { '\\01'; 'use strict' }",
+            "(a, [a]) => 1",
+            "function* g(a = yield) {}",
+            "async (a = await 1) => 1",
+            "({a}) = 1",
+            "[(a = 1)] = b",
+            "[...a, ] = b",
+            "({...{a}} = b)",
+            "((a)) => 1",
+            "(a.b) => 1",
+            "a ?? b || c",
+            "({__proto__: 1, __proto__: 2})",
+            "class A { #a; #a }",
+            "class A { m() { this.#b } }",
+            "class A { constructor() { delete this.#a } #a }",
+            "class A { a = arguments }",
+            "class A { static prototype() {} }",
+            "class A { constructor() { super() } }",
+            "function f() { super.a }",
+            "new.target",
+            "while (1) function f() {}",
+            "if (1) a: function f() {}",
+            "a: { continue a }",
+            "for (let of b);",
+            "for (async of b);",
+            "/(/",
+            "/a/gg",
+            "/\\p{Nothing}/u",
+            "new a?.b()",
+        ];
+        all.iter().for_each(|s| bad(s));
+        let fine = [
+            "function f() {} function f() {} var f",
+            "{ function f() {} function f() {} }",
+            "try {} catch (e) { var e }",
+            "function f(a, a) {}",
+            "[(a)] = b; ({a: (b.c)} = d); (a) = 1",
+            "({__proto__: a, __proto__: b} = c)",
+            "class A { get #a() {} set #a(b) {} m(o) { return #a in o } }",
+            "class A extends B { constructor() { (() => super())() } }",
+            "a: b: for (;;) continue a",
+            "if (1) function f() {}",
+            "for (var i = 1 in a);",
+            "a ?? (b || c); /(?<a>.)|(?<a>b)/; /[\\p{L}--[a-z]]/v; var ℘",
+        ];
+        fine.iter().for_each(|s| ok(s));
+        assert!(parse("<!-- a", true).is_err() && parse("export {a}; let a", true).is_ok());
     }
 
     #[test]

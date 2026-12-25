@@ -7,7 +7,7 @@
 use crate::SyntaxError;
 use crate::ast::*;
 use crate::code::*;
-use crate::parser::bound_names;
+use crate::parser::{bare, bound_names};
 use crate::value::HashMap;
 use std::sync::Arc;
 
@@ -1136,7 +1136,7 @@ impl Compiler {
 
     /// Jumps to the returned places if `test` is not true.
     fn condition(&mut self, test: &Expr) -> Result<Vec<usize>> {
-        match test {
+        match bare(test) {
             Expr::Logical(Logical::And, a, b) => {
                 let mut out = self.condition(a)?;
                 out.extend(self.condition(b)?);
@@ -1790,6 +1790,7 @@ impl Compiler {
 
     /// Nobody needs the value.
     fn effect_only(&mut self, e: &Expr) -> Result<()> {
+        let e = bare(e);
         match e {
             Expr::Update { target, delta, pos, .. } => self.update(true, *delta, target, *pos, false),
             Expr::Assign(AssignOp::Plain, target, value, _) => {
@@ -1814,6 +1815,7 @@ impl Compiler {
 
     fn expr(&mut self, e: &Expr) -> Result<()> {
         match e {
+            Expr::Paren(e) => self.expr(e)?,
             Expr::Undefined => self.emit(Op::Undefined),
             Expr::Null => self.emit(Op::Null),
             Expr::Bool(b) => self.emit(if *b { Op::True } else { Op::False }),
@@ -1927,7 +1929,7 @@ impl Compiler {
     }
 
     fn unary_expr(&mut self, op: Unary, e: &Expr) -> Result<()> {
-        match (op, e) {
+        match (op, bare(e)) {
             (Unary::Typeof, Expr::Ident(n, _)) if matches!(self.lookup(n), Place::Global) => {
                 let withs = self.withs_around(n);
                 let mut hit = |s: &mut Self| {
@@ -2140,6 +2142,7 @@ impl Compiler {
 
     fn chain_part(&mut self, e: &Expr, skips: &mut Vec<usize>) -> Result<()> {
         match e {
+            Expr::Paren(e) if !matches!(**e, Expr::Chain(_)) => self.chain_part(e, skips),
             Expr::Member { object, key, optional, pos } => {
                 if matches!(**object, Expr::Super) {
                     self.member_base(object, key)?;
@@ -2174,6 +2177,7 @@ impl Compiler {
 
     /// Loads a function and the `this` it is called with.
     fn callee(&mut self, e: &Expr, skips: &mut Vec<usize>) -> Result<()> {
+        let e = bare(e);
         let Expr::Member { object, key, optional, pos } = e else {
             match e {
                 // `(a?.b)()` still calls with `a`.

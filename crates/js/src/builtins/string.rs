@@ -1,7 +1,7 @@
 use crate::convert::trim;
 use crate::object::*;
 use crate::realm::{Proto, k};
-use crate::value::{Key, MAX_STRING, Str, Value};
+use crate::value::{Key, MAX_STRING, Obj, Str, Value};
 use crate::vm::{Call, Vm};
 use unicode_normalization::UnicodeNormalization;
 
@@ -187,10 +187,7 @@ fn concat(vm: &mut Vm, c: Call) -> Res {
 fn search(vm: &mut Vm, c: Call, no_regexp: bool) -> Res<(Str, Str, Value)> {
     let s = this_text(vm, c)?;
     let what = vm.arg(c, 0);
-    if no_regexp
-        && let Value::Obj(o) = what
-        && matches!(vm.heap.kind(o), Kind::RegExp(_))
-    {
+    if no_regexp && super::regexp::is_regexp(vm, &what)? {
         return Err(vm.type_error("First argument must not be a regular expression"));
     }
     Ok((s, vm.to_str(&what)?, vm.arg(c, 1)))
@@ -381,12 +378,12 @@ fn by_symbol(vm: &mut Vm, c: Call, name: Key, flags: &str) -> Res {
     if this.is_nullish() {
         return Err(vm.type_error("String.prototype method called on null or undefined"));
     }
+    if name == k::MATCH_ALL && super::regexp::is_regexp(vm, &what)? {
+        need_global(vm, &what, "matchAll")?;
+    }
     if let Value::Obj(o) = what {
         let f = vm.get(o, name)?;
         if !f.is_nullish() {
-            if name == k::MATCH_ALL && matches!(vm.heap.kind(o), Kind::RegExp(_)) {
-                need_global(vm, &what, "matchAll")?;
-            }
             return vm.call(&f, what, &[this]);
         }
     }
@@ -398,6 +395,9 @@ fn by_symbol(vm: &mut Vm, c: Call, name: Key, flags: &str) -> Res {
 
 fn need_global(vm: &mut Vm, r: &Value, name: &str) -> Res<()> {
     let flags = vm.get_v(r, k::FLAGS)?;
+    if flags.is_nullish() {
+        return Err(vm.type_error("flags of a regular expression are missing"));
+    }
     if vm.to_str(&flags)?.to_text().contains('g') {
         return Ok(());
     }
@@ -410,7 +410,7 @@ fn replace(vm: &mut Vm, c: Call, all: bool) -> Res {
         return Err(vm.type_error("String.prototype.replace called on null or undefined"));
     }
     if let Value::Obj(o) = what {
-        if all && matches!(vm.heap.kind(o), Kind::RegExp(_)) {
+        if all && super::regexp::is_regexp(vm, &what)? {
             need_global(vm, &what, "replaceAll")?;
         }
         let f = vm.get(o, k::REPLACE)?;
@@ -430,7 +430,7 @@ fn replace(vm: &mut Vm, c: Call, all: bool) -> Res {
                 vm.call(&with, Value::Undefined, &[Value::Str(what.clone()), Value::from(i), Value::Str(s.clone())])?;
             out.extend(vm.to_str(&r)?.units());
         } else {
-            expand(&template, &s, i, i + what.len(), &[], &|_| None, &mut out);
+            expand(vm, &template, &s, (i, &what), &[], None, &mut out)?;
         }
         vm.fits(out.len())?;
         vm.breathe()?;
@@ -446,15 +446,16 @@ fn replace(vm: &mut Vm, c: Call, all: bool) -> Res {
 
 /// Fills in `$1`, `$&` and the like.
 pub fn expand(
+    vm: &mut Vm,
     template: &Str,
     s: &Str,
-    start: usize,
-    end: usize,
+    (start, found): (usize, &Str),
     groups: &[Option<Str>],
-    named: &dyn Fn(&str) -> Option<Str>,
+    named: Option<Obj>,
     out: &mut Vec<u16>,
-) {
+) -> Res<()> {
     let t = template.to_units();
+    let end = (start + found.len()).min(s.len());
     let mut i = 0;
     while i < t.len() {
         if t[i] != 36 || i + 1 >= t.len() {
@@ -465,24 +466,24 @@ pub fn expand(
         let digit = |i: usize| t.get(i).filter(|u| (48..58).contains(*u)).map(|u| usize::from(u - 48));
         match t[i + 1] {
             36 => out.push(36),
-            38 => out.extend(s.slice(start, end).units()),
+            38 => out.extend(found.units()),
             96 => out.extend(s.slice(0, start).units()),
             39 => out.extend(s.slice(end, s.len()).units()),
             60 => {
                 let close = t[i..].iter().position(|u| *u == 62);
-                let name = close.map(|c| String::from_utf16_lossy(&t[i + 2..i + c]));
-                match (close, name.as_deref().and_then(named)) {
-                    (Some(c), Some(v)) => {
-                        out.extend(v.units());
-                        i += c + 1;
-                        continue;
-                    }
-                    _ => {
-                        out.push(36);
-                        i += 1;
-                        continue;
-                    }
+                let (Some(close), Some(g)) = (close, named) else {
+                    out.push(36);
+                    i += 1;
+                    continue;
+                };
+                let name = Value::Str(Str::from_units(&t[i + 2..i + close]));
+                let key = vm.to_key(&name)?;
+                let v = vm.get(g, key)?;
+                if !v.is_undefined() {
+                    out.extend(vm.to_str(&v)?.units());
                 }
+                i += close + 1;
+                continue;
             }
             _ => {
                 let one = digit(i + 1);
@@ -505,6 +506,7 @@ pub fn expand(
         }
         i += 2;
     }
+    Ok(())
 }
 
 fn split(vm: &mut Vm, c: Call) -> Res {

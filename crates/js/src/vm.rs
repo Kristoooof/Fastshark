@@ -240,6 +240,10 @@ pub struct Vm {
     pub refuses: Option<Obj>,
     pub(crate) plain: crate::iterate::Plain,
     pub regexes: crate::regex::Cache,
+    /// What `RegExp.prototype` has at first, to notice changes.
+    pub(crate) regexp_parts: crate::builtins::regexp::Parts,
+    /// Text and groups of the last match, for `RegExp.$1` and the like.
+    pub(crate) last_match: (Str, Vec<Option<usize>>),
     /// The text that was searched last, and its characters.
     pub searched: Option<(Str, Rc<Vec<u16>>)>,
     /// Lists being turned into text, to notice those that contain themselves.
@@ -312,6 +316,8 @@ impl Vm {
             refuses: None,
             plain: Default::default(),
             regexes: Default::default(),
+            regexp_parts: Default::default(),
+            last_match: Default::default(),
             searched: None,
             joining: Vec::new(),
             time_zone: |_| 0,
@@ -3308,7 +3314,7 @@ impl Vm {
         let code = &linked.code;
         let pos = code.position(self.pc.saturating_sub(1)) as usize;
         let before = code.source.text.get(..pos).unwrap_or_default();
-        let is_part = |c: char| crate::lexer::is_name_part(c) || c == '.' || c == '#';
+        let is_part = |c: char| crate::unicode::is_name_part(c) || c == '.' || c == '#';
         let word: String = before.chars().rev().take_while(|c| is_part(*c)).take(80).collect();
         let word: String = word.chars().rev().collect();
         if word.is_empty() || word.starts_with('.') { self.display(v) } else { word }

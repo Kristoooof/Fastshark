@@ -261,7 +261,12 @@ impl Walk {
             }
             Expr::Function(f) => self.function(f, f.name.as_ref()),
             Expr::Class(c) => self.class(c),
-            Expr::Unary(_, e) | Expr::Chain(e) | Expr::Spread(e) | Expr::Await(e) | Expr::Import(e) => self.expr(e),
+            Expr::Unary(_, e)
+            | Expr::Paren(e)
+            | Expr::Chain(e)
+            | Expr::Spread(e)
+            | Expr::Await(e)
+            | Expr::Import(e) => self.expr(e),
             Expr::Update { target, .. } => self.pattern(target),
             Expr::Binary(_, a, b, _) | Expr::Logical(_, a, b) => {
                 self.expr(a);

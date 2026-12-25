@@ -260,7 +260,7 @@ impl Vm {
                     let v = self.iter_next(*i)?;
                     return Ok(v.map(|v| self.keep(v)));
                 }
-                (Some(Known::MatchNext), Kind::Ordinary) => {
+                (Some(Known::MatchNext), Kind::Slots(Tag::Matches, _)) => {
                     self.breathe()?;
                     return crate::builtins::regexp::advance(self, *i);
                 }

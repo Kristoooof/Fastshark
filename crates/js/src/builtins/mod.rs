@@ -180,6 +180,35 @@ impl Vm {
         c
     }
 
+    /// The constructor for something like `o`; `None` means the usual one.
+    pub fn species(&mut self, o: Obj, default: Proto) -> Res<Option<Value>> {
+        let c = self.get(o, k::CONSTRUCTOR)?;
+        if c.is_undefined() {
+            return Ok(None);
+        }
+        let Value::Obj(x) = c else { return Err(self.type_error("constructor is not an object")) };
+        let s = self.get(x, k::SPECIES)?;
+        let p = self.proto(default);
+        let usual = self.heap.find(p, k::CONSTRUCTOR).map(|s| s.value);
+        if s.is_nullish() || usual.is_some_and(|u| u.strict_eq(&s)) && self.is_usual(&s, default) {
+            return Ok(None);
+        }
+        if self.is_constructor(&s) { Ok(Some(s)) } else { Err(self.type_error("Symbol.species is not a constructor")) }
+    }
+
+    /// Whether this is a built-in constructor with this prototype.
+    fn is_usual(&self, c: &Value, default: Proto) -> bool {
+        let Value::Obj(c) = c else { return false };
+        let p = Value::Obj(self.proto(default));
+        matches!(self.heap.kind(*c), Kind::Native(_))
+            && self.heap.find(*c, k::PROTOTYPE).is_some_and(|s| s.value.strict_eq(&p))
+    }
+
+    pub fn get_index_v(&mut self, v: &Value, i: usize) -> Res {
+        let o = self.to_object(v)?;
+        self.get_index(o, i)
+    }
+
     /// `this` as an object.
     pub fn this_object(&mut self, c: Call) -> Res<Obj> {
         let this = self.this(c);

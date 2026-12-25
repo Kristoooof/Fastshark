@@ -476,6 +476,15 @@ pub enum Kind {
     /// All exports of a module.
     Namespace(Box<Vec<(Key, CellId)>>),
     Host(&'static HostClass, u64),
+    /// Something small with values that only the engine sees.
+    Slots(Tag, Vec<Value>),
+}
+
+/// What an object with `Kind::Slots` is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tag {
+    /// The iterator of `matchAll`: pattern, text, global and Unicode.
+    Matches,
 }
 
 impl Kind {
@@ -498,7 +507,7 @@ impl Kind {
 
     pub fn trace(&self, m: &mut Marker) {
         match self {
-            Kind::Array(v) | Kind::Arguments(v) => m.values(v),
+            Kind::Array(v) | Kind::Arguments(v) | Kind::Slots(_, v) => m.values(v),
             Kind::Function(c) => {
                 c.captures.iter().for_each(|c| m.cell(*c));
                 c.home.iter().chain(&c.fields).for_each(|o| m.object(*o));

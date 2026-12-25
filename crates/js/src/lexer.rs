@@ -3,6 +3,7 @@
 
 use crate::SyntaxError;
 use crate::ast::{Name, Quasi, Units};
+use crate::unicode::{is_name_part, is_name_start};
 use crate::value::HashMap;
 use std::sync::Arc;
 
@@ -149,6 +150,10 @@ pub struct Lexer<'s> {
     src: &'s str,
     pos: usize,
     pub strict: bool,
+    /// Modules have no comments from 1995.
+    pub module: bool,
+    /// Where the last octal escape is, which strict text must not have.
+    pub octal: Option<u32>,
     /// Whether they are words.
     names: HashMap<Name, bool>,
     empty: (Name, Units),
@@ -159,18 +164,8 @@ fn is_line_end(c: char) -> bool {
 }
 
 fn is_space(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\x0B' | '\x0C' | '\u{A0}' | '\u{FEFF}') || !c.is_ascii() && c.is_whitespace()
-}
-
-pub fn is_name_start(c: char) -> bool {
-    c.is_ascii_alphabetic() || c == '$' || c == '_' || !c.is_ascii() && c.is_alphabetic()
-}
-
-pub fn is_name_part(c: char) -> bool {
-    is_name_start(c)
-        || c.is_ascii_digit()
-        || !c.is_ascii()
-            && (c.is_alphanumeric() || matches!(c, '\u{200C}' | '\u{200D}' | '\u{0300}'..='\u{036F}' | '\u{203F}'))
+    matches!(c, ' ' | '\t' | '\x0B' | '\x0C' | '\u{A0}' | '\u{FEFF}')
+        || !c.is_ascii() && c.is_whitespace() && c != '\u{85}'
 }
 
 fn push(out: &mut Vec<u16>, code: u32) {
@@ -182,7 +177,15 @@ fn push(out: &mut Vec<u16>, code: u32) {
 
 impl<'s> Lexer<'s> {
     pub fn new(src: &'s str) -> Self {
-        let mut l = Lexer { src, pos: 0, strict: false, names: HashMap::default(), empty: ("".into(), [].into()) };
+        let mut l = Lexer {
+            src,
+            pos: 0,
+            strict: false,
+            module: false,
+            octal: None,
+            names: HashMap::default(),
+            empty: ("".into(), [].into()),
+        };
         if src.starts_with("#!") {
             l.skip_line();
         }
@@ -254,6 +257,8 @@ impl<'s> Lexer<'s> {
                 let Some(end) = self.rest()[2..].find("*/") else { return self.fail("unterminated comment") };
                 newline |= self.rest()[..end + 2].contains(is_line_end);
                 self.pos += end + 4;
+            } else if self.module {
+                break;
             } else if c == '<' && self.rest().starts_with("<!--")
                 || c == '-' && newline && self.rest().starts_with("-->")
             {
@@ -416,7 +421,12 @@ impl<'s> Lexer<'s> {
             c if is_line_end(c) => {}
             '0' if !self.byte(0).is_ascii_digit() => out.push(0),
             '0'..='9' if self.strict || template => return self.fail("octal escapes are not allowed here"),
+            '8' | '9' => {
+                self.octal = Some(self.pos as u32);
+                out.push(c as u16);
+            }
             '0'..='7' => {
+                self.octal = Some(self.pos as u32);
                 let mut v = c as u32 - 48;
                 while matches!(self.byte(0), b'0'..=b'7') && v * 8 + u32::from(self.byte(0) - 48) <= 255 {
                     v = v * 8 + u32::from(self.byte(0) - 48);
