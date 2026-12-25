@@ -24,6 +24,7 @@ pub mod pieces;
 mod promise;
 mod props;
 mod proxy;
+mod quick;
 pub mod realm;
 pub mod regex;
 mod region;

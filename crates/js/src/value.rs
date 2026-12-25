@@ -39,6 +39,109 @@ pub enum Value {
     Cell(CellId),
 }
 
+/// The first bytes of a value say what it is, and small contents come right
+/// after them. Rust does not promise that, so it is checked while compiling.
+mod words {
+    use super::{Obj, Value};
+    use std::mem::MaybeUninit;
+
+    const fn first(v: &Value) -> u32 {
+        // SAFETY: a value is longer than this, and says what it is there.
+        unsafe { std::ptr::from_ref(v).cast::<u32>().read() }
+    }
+    const NUM: u64 = first(&Value::Num(0.0)) as u64;
+    const OBJ: u64 = first(&Value::Obj(Obj(0))) as u64;
+    const BOOL: u64 = first(&Value::Bool(false)) as u64;
+    const UNDEFINED: u64 = first(&Value::Undefined) as u64;
+    const NULL: u64 = first(&Value::Null) as u64;
+    const _: () = {
+        use std::mem::ManuallyDrop;
+        assert!(size_of::<Value>() == 16 && align_of::<Value>() == 8);
+        assert!(NUM != OBJ && BOOL != NUM && BOOL != OBJ);
+        let n = ManuallyDrop::new(Value::Num(1.5));
+        let o = ManuallyDrop::new(Value::Obj(Obj(0x1234_5678)));
+        let b = ManuallyDrop::new(Value::Bool(true));
+        // SAFETY: inside of the values; if there was nothing, this would not
+        // compile.
+        unsafe {
+            assert!((&raw const n).cast::<f64>().add(1).read() == 1.5);
+            assert!((&raw const o).cast::<u32>().add(1).read() == 0x1234_5678);
+            assert!((&raw const b).cast::<u8>().add(4).read() == 1);
+        }
+    };
+
+    impl Value {
+        /// Whether dropping it means anything, or copying it more than its
+        /// bytes.
+        #[inline(always)]
+        pub(crate) fn owns(&self) -> bool {
+            matches!(self, Value::Str(_) | Value::BigInt(_))
+        }
+
+        /// Puts a copy of `from` where nothing is.
+        ///
+        /// It is copied in two halves, one after the other, and written like
+        /// that everywhere where it matters: reading at once what was just
+        /// written in parts makes the processor wait, for longer than most
+        /// instructions take.
+        ///
+        /// # Safety
+        /// A value, and a place for one.
+        #[inline(always)]
+        pub(crate) unsafe fn copy_to(from: *const Value, to: *mut Value) {
+            // SAFETY: the caller's promise. What counts the owners is told
+            // that there is one more.
+            unsafe {
+                if (*from).owns() {
+                    to.write((*from).clone());
+                    return;
+                }
+                Value::move_to(from, to);
+            }
+        }
+
+        /// The same without a copy: `from` is no value any more.
+        ///
+        /// # Safety
+        /// As for `copy_to`.
+        #[inline(always)]
+        pub(crate) unsafe fn move_to(from: *const Value, to: *mut Value) {
+            let (from, to) = (from.cast::<MaybeUninit<u64>>(), to.cast::<MaybeUninit<u64>>());
+            // SAFETY: the caller's promise. Volatile only keeps the compiler
+            // from making one instruction of both halves.
+            unsafe {
+                let (a, b) = (from.read_volatile(), from.add(1).read_volatile());
+                to.write_volatile(a);
+                to.add(1).write_volatile(b);
+            }
+        }
+
+        /// Writes a value whose kind is known where this is used.
+        ///
+        /// # Safety
+        /// A place for a value. If there is one, it is forgotten.
+        #[inline(always)]
+        pub(crate) unsafe fn put(self, to: *mut Value) {
+            let word = match &self {
+                Value::Num(_) => NUM,
+                Value::Obj(o) => OBJ | u64::from(o.0) << 32,
+                Value::Bool(b) => BOOL | u64::from(*b) << 32,
+                Value::Undefined => UNDEFINED,
+                Value::Null => NULL,
+                // SAFETY: the caller's promise.
+                _ => return unsafe { to.write(self) },
+            };
+            // SAFETY: the same, and the layout is checked above.
+            unsafe {
+                to.cast::<u64>().write(word);
+                if let Value::Num(n) = self {
+                    to.cast::<f64>().add(1).write(n);
+                }
+            }
+        }
+    }
+}
+
 /// A variable shared by several functions.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

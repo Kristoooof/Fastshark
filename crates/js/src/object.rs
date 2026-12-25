@@ -44,25 +44,52 @@ impl Site {
     pub const EMPTY: Site = Site { shape: u32::MAX - 2, generation: 0, epoch: 0, holder: u32::MAX, slot: 0 };
 }
 
-/// Shared code with what belongs to this page only.
+/// A place in the source that names a property or a global variable.
+pub struct Named {
+    pub site: Cell<Site>,
+    pub key: Key,
+}
+
+/// Shared code with what belongs to this page only. A page has tens of
+/// thousands of functions and most of them run just a few times, so what every
+/// call needs is next to each other: otherwise it would mostly wait for memory.
+#[repr(C, align(64))]
 pub struct Linked {
-    pub code: Arc<Code>,
-    pub consts: Vec<Value>,
-    pub keys: Vec<Key>,
-    pub sites: Vec<Cell<Site>>,
-    pub children: Vec<OnceCell<Rc<Unlinked>>>,
-    pub templates: RefCell<HashMap<u32, Obj>>,
-    /// The regular expressions in the source, compiled.
-    pub regexes: Vec<OnceCell<RegExp>>,
+    pub ops: *const crate::code::Op,
+    pub places: Box<[Named]>,
+    pub consts: Box<[Value]>,
+    pub params: u32,
+    pub locals: u32,
     pub realm: u32,
-    /// Which script or module the code belongs to.
-    pub module: Option<u32>,
-    /// How often it ran, and what machine code there is.
-    pub heat: crate::jit::Heat,
-    /// A call needs nothing but its arguments, maybe as a list, and a frame.
+    /// How often it ran.
+    pub count: Cell<u32>,
+    /// How often it has to run until something changes: there might be machine
+    /// code, or it should be made.
+    pub next: Cell<u32>,
+    /// A call needs nothing but its arguments and a frame.
+    pub plain: bool,
+    /// `this` always becomes an object.
+    pub loose: bool,
+    /// Something has to be done before the first instruction.
+    pub prepares: bool,
+    /// The interpreter takes notes in `heat`.
+    pub is_warm: Cell<bool>,
+    // From here on what is needed less often.
+    /// The same as `plain`, but there may be a list of further arguments.
     pub simple: bool,
     /// `new` makes an ordinary object and calls it.
     pub makes: bool,
+    pub has_rest: bool,
+    pub strict: bool,
+    pub code: Arc<Code>,
+    pub children: Box<[OnceCell<Rc<Unlinked>>]>,
+    pub templates: RefCell<HashMap<u32, Obj>>,
+    /// The regular expressions in the source, compiled.
+    pub regexes: Box<[OnceCell<RegExp>]>,
+    /// Which script or module the code belongs to.
+    pub module: Option<u32>,
+    /// What machine code there is.
+    pub heat: crate::jit::Heat,
 }
 
 /// The code of a function that is running. The function is on the stack or in
@@ -100,26 +127,36 @@ const NEAR: usize = 4;
 /// The variables that a function has taken along. A few of them need no memory
 /// of their own.
 pub struct Captures {
-    /// For machine code: the first one. The function never leaves its box.
+    /// The first one, either in `few` or in a `Box`. The function never leaves
+    /// its own box.
     first: *const CellId,
     count: u32,
     few: [CellId; NEAR],
-    many: Option<Box<[CellId]>>,
+}
+
+impl Drop for Captures {
+    fn drop(&mut self) {
+        if self.count as usize > NEAR {
+            let l = std::ptr::slice_from_raw_parts_mut(self.first.cast_mut(), self.count as usize);
+            // SAFETY: `Closure::new` made it from a box of this length.
+            drop(unsafe { Box::from_raw(l) });
+        }
+    }
 }
 
 impl std::ops::Deref for Captures {
     type Target = [CellId];
     #[inline(always)]
     fn deref(&self) -> &[CellId] {
-        match &self.many {
-            Some(l) => l,
-            None => &self.few[..self.count as usize],
-        }
+        // SAFETY: as many as there are, see `Closure::new`.
+        unsafe { std::slice::from_raw_parts(self.first, self.count as usize) }
     }
 }
 
 pub struct Closure {
     pub code: Rc<Unlinked>,
+    /// The way to `code.linked` for calls, null before the first one.
+    linked: Cell<*const Linked>,
     pub captures: Captures,
     pub home: Option<Obj>,
     /// Initializes the fields of new objects of this class.
@@ -127,6 +164,22 @@ pub struct Closure {
 }
 
 impl Closure {
+    /// The code, if it is ready to run.
+    #[inline(always)]
+    pub fn linked(&self) -> Option<CodeRef> {
+        if let Some(l) = std::ptr::NonNull::new(self.linked.get().cast_mut()) {
+            return Some(CodeRef(l));
+        }
+        self.find_linked()
+    }
+
+    fn find_linked(&self) -> Option<CodeRef> {
+        // `code` keeps it, and never takes another one.
+        let l = self.code.linked.get()?;
+        self.linked.set(Rc::as_ptr(l));
+        Some(CodeRef::of(l))
+    }
+
     /// A function with `count` variables, each of which `get` finds.
     #[inline(always)]
     pub fn new(code: Rc<Unlinked>, count: usize, mut get: impl FnMut(usize) -> CellId) -> Box<Closure> {
@@ -135,6 +188,8 @@ impl Closure {
         // SAFETY: every field is written, right where it stays. Copying parts
         // of it around would take longer than all the rest.
         unsafe {
+            let linked = code.linked.get().map_or(std::ptr::null(), Rc::as_ptr);
+            (&raw mut (*to).linked).write(Cell::new(linked));
             (&raw mut (*to).code).write(code);
             (&raw mut (*to).home).write(None);
             (&raw mut (*to).fields).write(None);
@@ -143,13 +198,11 @@ impl Closure {
             let few = (&raw mut (*l).few).cast::<CellId>();
             if count <= NEAR {
                 (0..NEAR).for_each(|i| few.add(i).write(if i < count { get(i) } else { CellId(0) }));
-                (&raw mut (*l).many).write(None);
                 (&raw mut (*l).first).write(few);
             } else {
                 few.cast::<[CellId; NEAR]>().write([CellId(0); NEAR]);
                 let many: Box<[CellId]> = (0..count).map(get).collect();
-                (&raw mut (*l).first).write(many.as_ptr());
-                (&raw mut (*l).many).write(Some(many));
+                (&raw mut (*l).first).write(Box::into_raw(many).cast());
             }
             c.assume_init()
         }
@@ -741,7 +794,7 @@ pub fn trace_linked(c: &Linked, m: &mut Marker) {
     c.templates.borrow().values().for_each(|o| m.object(*o));
     // Machine code of inner functions waits for the next time one is made.
     c.children.iter().filter_map(OnceCell::get).for_each(|c| trace_code(c, m));
-    if !c.heat.is_warm() {
+    if !c.is_warm.get() {
         return;
     }
     c.heat.trace(m);
@@ -753,13 +806,13 @@ pub fn trace_linked(c: &Linked, m: &mut Marker) {
     let mut shapes = Vec::new();
     for op in &c.code.ops {
         if let crate::code::Op::SetProp(i) | crate::code::Op::DefineProp(i) | crate::code::Op::MakeObject(_, i) = op
-            && let Some(site) = current(&c.sites[*i as usize])
+            && let Some(site) = current(&c.places[*i as usize].site)
             && site.holder != u32::MAX
         {
             shapes.push(site.holder);
         }
     }
-    for s in &c.sites {
+    for Named { site: s, .. } in &c.places {
         if let Some(mut site) = current(s) {
             shapes.push(site.shape);
             site.generation = m.generation.wrapping_add(1);

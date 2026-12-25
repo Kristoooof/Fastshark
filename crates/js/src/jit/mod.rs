@@ -132,7 +132,6 @@ impl Machine {
 /// What is known about a function of this page.
 #[derive(Default)]
 pub struct Heat {
-    count: Cell<u32>,
     seen: OnceCell<Box<[Cell<u8>]>>,
     pub machine: RefCell<Option<Rc<Machine>>>,
     draft: RefCell<Option<Draft>>,
@@ -216,21 +215,6 @@ impl Heat {
         (c != 0 && c != MANY).then_some(Obj(c))
     }
 
-    /// Takes the machine code away. It may still be running.
-    #[must_use]
-    fn forget_machine(&self) -> Option<Rc<Machine>> {
-        self.entry.set(0);
-        self.machine.borrow_mut().take()
-    }
-
-    /// Whether machine code, or more notes, might be worth it now.
-    #[inline]
-    pub fn beat(&self, hot: u32) -> bool {
-        let n = self.count.get();
-        self.count.set(n.saturating_add(1));
-        n >= hot / 10
-    }
-
     /// Remembers the type of the elements of a typed array.
     pub fn note_element(&self, pc: usize, e: crate::object::Element) {
         self.note(pc, seen::TYPED);
@@ -245,16 +229,41 @@ impl Heat {
         crate::object::Element::ALL.get(n.checked_sub(1)? as usize).copied()
     }
 
-    pub fn is_warm(&self) -> bool {
-        self.seen.get().is_some()
-    }
-
     pub fn is_ready(&self) -> bool {
         self.machine.borrow().is_some()
     }
 
     pub fn memory(&self) -> usize {
         self.seen.get().map_or(0, |s| s.len()) + self.machine.borrow().as_ref().map_or(0, |m| m.code.size())
+    }
+}
+
+impl Linked {
+    /// Whether machine code, or more notes, might be worth it now.
+    #[inline]
+    pub fn beat(&self) -> bool {
+        let n = self.count.get();
+        self.count.set(n.saturating_add(1));
+        n >= self.next.get()
+    }
+
+    /// The same, but only counts if nothing has to be done.
+    #[inline(always)]
+    pub fn beat_quietly(&self) -> bool {
+        let n = self.count.get();
+        if n >= self.next.get() {
+            return false;
+        }
+        self.count.set(n + 1);
+        true
+    }
+
+    /// Takes the machine code away. It may still be running.
+    #[must_use]
+    fn forget_machine(&self) -> Option<Rc<Machine>> {
+        self.next.set(0);
+        self.heat.entry.set(0);
+        self.heat.machine.borrow_mut().take()
     }
 }
 
@@ -416,13 +425,19 @@ impl Vm {
             Some(m) => m,
             None => {
                 if heat.tries.get() >= MAX_TRIES {
+                    // Never again.
+                    linked.count.set(0);
+                    linked.next.set(u32::MAX);
                     return Left::Refused;
                 }
                 heat.seen.get_or_init(|| vec![Cell::new(0); linked.code.ops.len()].into());
+                linked.is_warm.set(true);
                 heat.calls.get_or_init(|| vec![Cell::new(0); linked.code.ops.len()].into());
                 // Long functions take longer to translate.
                 let long = u64::from(self.limits.hot) * linked.code.ops.len() as u64 / 400;
-                if u64::from(heat.count.get()) < u64::from(self.limits.hot) + long {
+                let enough = u64::from(self.limits.hot) + long;
+                if u64::from(linked.count.get()) < enough {
+                    linked.next.set(enough.min(u64::from(u32::MAX)) as u32);
                     return Left::Refused;
                 }
                 if heat.draft.borrow().is_none() {
@@ -436,10 +451,13 @@ impl Vm {
                     *heat.draft.borrow_mut() = Some(d);
                 }
                 if heat.draft.borrow().as_ref().is_none_or(|d| d.text.get().is_none()) {
+                    // Another thread is still at work.
+                    linked.next.set(linked.count.get().saturating_add(8));
                     return Left::Refused;
                 }
+                linked.next.set(0);
                 // Next time after more notes.
-                heat.count.set(self.limits.hot / 10);
+                linked.count.set(self.limits.hot / 10);
                 let made = heat.draft.take().and_then(|d| {
                     let text = d.text.get()?.as_ref()?;
                     let code = memory::Code::new(text)?;
@@ -463,8 +481,8 @@ impl Vm {
             heat.missed.set(heat.missed.get() + 1);
             if heat.missed.get() > self.limits.hot && heat.tries.get() < MAX_TRIES {
                 heat.missed.set(0);
-                heat.count.set(u32::MAX);
-                let old = heat.forget_machine();
+                linked.count.set(u32::MAX);
+                let old = linked.forget_machine();
                 self.retired.extend(old);
             }
             return Left::Refused;
@@ -493,9 +511,9 @@ impl Vm {
             build::BUMP => {
                 heat.bumps.set(heat.bumps.get() + 1);
                 if heat.bumps.get() == MAX_BUMPS {
-                    heat.count.set(u32::MAX);
+                    linked.count.set(u32::MAX);
                     heat.tries.set(heat.tries.get().saturating_sub(1));
-                    let old = heat.forget_machine();
+                    let old = linked.forget_machine();
                     self.retired.extend(old);
                 }
                 Left::GoOn
@@ -581,8 +599,8 @@ impl Vm {
         if heat.misses.get() > MAX_MISSES && heat.tries.get() < MAX_TRIES / 2 {
             // The interpreter knows better by now, so it is made again.
             heat.misses.set(0);
-            heat.count.set(u32::MAX);
-            let old = heat.forget_machine();
+            linked.count.set(u32::MAX);
+            let old = linked.forget_machine();
             self.retired.extend(old);
         }
         self.read_quickly(&linked, pc)
@@ -592,7 +610,7 @@ impl Vm {
         let heat = &linked.heat;
         heat.wrong.set(heat.wrong.get() + 1);
         if heat.wrong.get() > MAX_WRONG {
-            let old = heat.forget_machine();
+            let old = linked.forget_machine();
             self.retired.extend(old);
         }
     }

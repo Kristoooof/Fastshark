@@ -970,7 +970,7 @@ impl Compiler {
     }
 
     /// Loads `this`, the running function and the like.
-    fn special(&mut self, s: Special) {
+    pub(crate) fn special(&mut self, s: Special) {
         let f = self.f();
         let own = !f.code.is_arrow();
         let is_derived = f.code.kind == FunctionKind::DerivedConstructor;

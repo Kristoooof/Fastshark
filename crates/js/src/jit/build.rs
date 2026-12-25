@@ -1249,8 +1249,8 @@ impl<'a, 'b> Builder<'a, 'b> {
     fn step(&mut self, taken: usize, n: usize) {
         if self.log {
             let site = match self.ops[self.pc] {
-                Op::GetProp(i) | Op::DefineProp(i) => Some(self.linked.sites[i as usize].get()),
-                Op::GetLocalProp(_, i) => Some(self.linked.sites[i as usize].get()),
+                Op::GetProp(i) | Op::DefineProp(i) => Some(self.linked.places[i as usize].site.get()),
+                Op::GetLocalProp(_, i) => Some(self.linked.places[i as usize].site.get()),
                 _ => None,
             };
             eprintln!(
@@ -1403,7 +1403,7 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
 
     fn site(&self, i: u32) -> Option<Site> {
-        let s = self.linked.sites[i as usize].get();
+        let s = self.linked.places[i as usize].site.get();
         let ok = s.shape < crate::heap::NO_SHAPE - 1 && s.generation == self.vm.heap.generation;
         ok.then_some(s)
     }
@@ -1426,7 +1426,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             let z = s.b.ins().iconst(I64, 0);
             (z, z)
         };
-        let is_length = self.linked.keys[i as usize] == k::LENGTH;
+        let is_length = self.linked.places[i as usize].key == k::LENGTH;
         let site = self.site(i);
         let of_text = self.note() & seen::TYPED != 0 && v.ty() == Ty::Any;
         if of_text && (is_length || site.is_some_and(|s| s.holder == u32::MAX)) {
@@ -1446,7 +1446,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             let proto = self.b.ins().iconst(I32, i64::from(proto.0 as i32));
             return self.property_of(proto, site, slow);
         }
-        let in_dictionary = self.linked.sites[i as usize].get().shape == DICTIONARY;
+        let in_dictionary = self.linked.places[i as usize].site.get().shape == DICTIONARY;
         if site.is_none() && !in_dictionary && !(is_length && self.note() == seen::NUM) {
             return dead(self);
         }
@@ -1459,7 +1459,7 @@ impl<'a, 'b> Builder<'a, 'b> {
 
     /// Reads a property of a certain object that has a dictionary.
     fn entry(&mut self, o: Value, i: u32, slow: Block) -> (Value, Value) {
-        let site = self.linked.sites[i as usize].get();
+        let site = self.linked.places[i as usize].site.get();
         let ok = self.b.ins().icmp_imm(IntCC::Equal, o, i64::from(site.holder as i32));
         self.or_else(ok, slow);
         // The caller checks for the one type there was so far, which an empty
@@ -1475,14 +1475,14 @@ impl<'a, 'b> Builder<'a, 'b> {
             let all = self.b.ins().load(I64, mem(), d, entries + l.vec_ptr);
             let at = self.b.ins().iadd_imm(all, i64::from(site.slot) * i64::from(size));
             let have = self.b.ins().load(I32, mem(), at, key);
-            let want = self.linked.keys[i as usize].number();
+            let want = self.linked.places[i as usize].key.number();
             let ok = self.b.ins().icmp_imm(IntCC::Equal, have, i64::from(want as i32));
             self.or_else(ok, slow);
             return (self.b.ins().load(I64, mem(), at, value), self.b.ins().load(I64, mem(), at, value + 8));
         }
         let vm = self.b.use_var(self.vm_ptr);
         let o = self.b.ins().uextend(I64, o);
-        let key = self.b.ins().iconst(I64, i64::from(self.linked.keys[i as usize].number()));
+        let key = self.b.ins().iconst(I64, i64::from(self.linked.places[i as usize].key.number()));
         let slot = self.b.ins().iconst(I64, i64::from(site.slot));
         let at = self.call(Helper::Entry, &[vm, o, key, slot]);
         self.or_else(at, slow);
@@ -1576,7 +1576,7 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
 
     fn get_global(&mut self, i: u32) {
-        let site = self.linked.sites[i as usize].get();
+        let site = self.linked.places[i as usize].site.get();
         if site.shape == LEXICAL {
             let id = self.b.ins().iconst(I32, i64::from(site.holder as i32));
             return self.get_shared(|s| s.shared(id));
@@ -1728,7 +1728,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         // `o` moves up, the function takes its place.
         let top = self.stack.len() - 1;
         let v = self.stack[top];
-        let in_dictionary = self.linked.sites[i as usize].get().shape == DICTIONARY;
+        let in_dictionary = self.linked.places[i as usize].site.get().shape == DICTIONARY;
         if self.site(i).is_none() && !in_dictionary || seen::one(self.note()) != Some(Ty::Obj) {
             self.step(1, 2);
             return;

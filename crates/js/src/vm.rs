@@ -186,8 +186,8 @@ pub struct Vm {
     pub heap: Heap,
     pub stack: Vec<Value>,
     pub frames: Vec<Frame>,
-    pc: usize,
-    base: usize,
+    pub(crate) pc: usize,
+    pub(crate) base: usize,
     /// Shapes of new objects, with the prototype each is for.
     roots: [(Obj, u32); Proto::Count as usize],
     makers: [Maker; MAKERS],
@@ -218,7 +218,7 @@ pub struct Vm {
     /// Built-in functions running right now, since the last script.
     native_depth: usize,
     /// Scripts called by built-in functions called by scripts…
-    nested: usize,
+    pub(crate) nested: usize,
     pub(crate) wasm: Option<Box<crate::wasm::run::State>>,
     pub protos: Vec<Obj>,
     pub global: Obj,
@@ -244,7 +244,7 @@ pub struct Vm {
     /// Where the functions of the embedding program are from.
     pub platform: Option<Arc<Source>>,
     pub(crate) deadline: Option<Instant>,
-    ticks: u32,
+    pub(crate) ticks: u32,
     /// The time is up; nothing may catch the error.
     pub terminated: bool,
     /// Data of the embedding program for the world in use.
@@ -592,7 +592,7 @@ impl Vm {
     /// If a built-in function on the stack is about an object of another world,
     /// which one that is.
     #[cold]
-    fn abroad(&self, at: usize, argc: usize) -> Option<u32> {
+    pub(crate) fn abroad(&self, at: usize, argc: usize) -> Option<u32> {
         let host = |v: &Value| match self.heap.kind(v.as_obj()?) {
             Kind::Host(_, id) => Some(crate::heap::world_of(*id)),
             _ => None,
@@ -995,12 +995,11 @@ impl Vm {
     #[inline]
     fn enter_simple(&mut self, f: Obj, linked: CodeRef, at: usize, argc: usize, new_target: Option<Obj>) -> Res<()> {
         self.tick()?;
-        let code = &linked.code;
         if self.frames.len() >= self.limits.frames || self.stack.len() > self.limits.stack {
             self.stack.truncate(at);
             return Err(self.too_deep());
         }
-        if !code.strict && code.kind != FunctionKind::Arrow {
+        if linked.loose {
             match &self.stack[at + 1] {
                 Value::Obj(_) => {}
                 Value::Undefined | Value::Null => self.stack[at + 1] = Value::Obj(self.global),
@@ -1010,8 +1009,9 @@ impl Vm {
                 }
             }
         }
-        let (base, params, locals) = (at + 2, code.params as usize, code.locals as usize);
-        let rest = code.rest.map(|slot| {
+        let (base, params, locals) = (at + 2, linked.params as usize, linked.locals as usize);
+        let rest = if linked.has_rest { linked.code.rest } else { None };
+        let rest = rest.map(|slot| {
             let items = self.stack.get(base + params..).unwrap_or_default().to_vec();
             (slot, self.make_with(Proto::Array, || Kind::Array(items)))
         });
@@ -1288,13 +1288,13 @@ impl Vm {
     fn link_now(&mut self, code: &Arc<Code>, module: Option<u32>) -> Rc<Linked> {
         code.mark_used();
         let code = &code.full();
-        let keys: Vec<Key> = code
+        let places = code
             .names
             .iter()
             .map(|n| {
                 let key = self.heap.key(n);
                 self.heap.atoms.pin(key);
-                key
+                Named { site: Cell::new(Site::EMPTY), key }
             })
             .collect();
         let consts = code.consts.iter().map(|c| match c {
@@ -1309,25 +1309,36 @@ impl Vm {
             Const::Units(u) => Value::Str(Str::from_units(u)),
             Const::BigInt(b) => Value::BigInt(Rc::new(BigInt::parse(b).unwrap_or_default())),
         });
-        let consts = consts.collect();
+        let plain = !(code.is_async || code.is_generator || code.wants_arguments);
+        let simple = plain && matches!(code.kind, FunctionKind::Normal | FunctionKind::Arrow | FunctionKind::Method);
         Rc::new(Linked {
-            code: code.clone(),
-            consts,
-            sites: vec![Cell::new(Site::EMPTY); keys.len()],
-            keys,
-            children: code.children.iter().map(|_| OnceCell::new()).collect(),
-            templates: Default::default(),
-            regexes: code.regexes.iter().map(|_| OnceCell::new()).collect(),
+            ops: code.ops.as_ptr(),
+            places,
+            consts: consts.collect(),
+            params: code.params,
+            locals: code.locals,
             realm: self.realm,
-            module,
-            heat: Default::default(),
-            simple: !(code.is_async || code.is_generator || code.wants_arguments)
-                && matches!(code.kind, FunctionKind::Normal | FunctionKind::Arrow | FunctionKind::Method),
-            makes: !(code.is_async || code.is_generator || code.wants_arguments)
+            count: Cell::new(0),
+            next: Cell::new(self.limits.hot / 10),
+            plain: simple && code.rest.is_none(),
+            simple,
+            makes: plain
                 && matches!(
                     code.kind,
                     FunctionKind::Normal | FunctionKind::Constructor | FunctionKind::DerivedConstructor
                 ),
+            loose: !code.strict && code.kind != FunctionKind::Arrow,
+            has_rest: code.rest.is_some(),
+            prepares: !(code.specials.is_empty() && code.boxed.is_empty() && code.mapped.is_empty())
+                || code.module.is_some(),
+            strict: code.strict,
+            is_warm: Cell::new(false),
+            code: code.clone(),
+            children: code.children.iter().map(|_| OnceCell::new()).collect(),
+            templates: Default::default(),
+            regexes: code.regexes.iter().map(|_| OnceCell::new()).collect(),
+            module,
+            heat: Default::default(),
         })
     }
 
@@ -1808,26 +1819,16 @@ impl Vm {
                 if n.realm != self.realm {
                     return self.call_abroad(n.realm, argc, new_target);
                 }
-                let run = n.f;
-                if let Err(e) = self.breathe() {
-                    self.stack.truncate(at);
-                    return Err(e);
-                }
                 if self.nested > self.limits.native {
                     self.stack.truncate(at);
                     return Err(self.too_deep());
                 }
-                self.native_depth += 1;
-                let temps = self.temps.len();
-                let call = Call { base: at + 2, argc, callee: f, new_target };
-                let r = match if self.realms.len() > 1 { self.abroad(at, argc) } else { None } {
-                    Some(home) => self.in_realm(home, |vm| run(vm, call)),
-                    None => run(self, call),
-                };
-                self.temps.truncate(temps);
-                self.native_depth -= 1;
-                self.stack.truncate(at);
-                return r.map(Some);
+                if self.realms.len() > 1
+                    && let Some(home) = self.abroad(at, argc)
+                {
+                    return self.in_realm(home, |vm| vm.run_built_in(f, at, argc, new_target)).map(Some);
+                }
+                return self.run_built_in(f, at, argc, new_target).map(Some);
             }
             Kind::Bound(b) => {
                 let (target, this, extra) = (b.target, b.this.clone(), b.args.clone());
@@ -1849,6 +1850,24 @@ impl Vm {
         }
         self.stack.truncate(at);
         Err(self.type_error("object is not a function"))
+    }
+
+    /// Runs a built-in function that is on the stack at `at`, and takes it and
+    /// everything above away.
+    pub(crate) fn run_built_in(&mut self, f: Obj, at: usize, argc: usize, new_target: Option<Obj>) -> Res {
+        let Kind::Native(n) = self.heap.kind(f) else { return Ok(Value::Undefined) };
+        let run = n.f;
+        if let Err(e) = self.breathe() {
+            self.stack.truncate(at);
+            return Err(e);
+        }
+        self.native_depth += 1;
+        let temps = self.temps.len();
+        let r = run(self, Call { base: at + 2, argc, callee: f, new_target });
+        self.temps.truncate(temps);
+        self.native_depth -= 1;
+        self.stack.truncate(at);
+        r
     }
 
     fn begin_function(&mut self, f: Obj, argc: usize, new_target: Option<Obj>) -> Res<Option<Value>> {
@@ -2194,28 +2213,6 @@ impl Vm {
         unsafe { self.stack.as_mut_ptr().add(self.stack.len()) }
     }
 
-    /// Puts a copy of `from` there, which is not dropped before.
-    ///
-    /// A value is written in two parts. Reading it again as a whole right
-    /// after that makes the processor wait, for longer than most instructions
-    /// take. So the usual kinds are copied part by part here.
-    ///
-    /// # Safety
-    /// Both have to be places in the stack or in a list of values.
-    #[inline(always)]
-    unsafe fn copy_value(from: *const Value, to: *mut Value) {
-        // SAFETY: the promise of the caller.
-        unsafe {
-            match &*from {
-                Value::Num(n) => to.write(Value::Num(*n)),
-                Value::Obj(o) => to.write(Value::Obj(*o)),
-                Value::Bool(b) => to.write(Value::Bool(*b)),
-                Value::Undefined => to.write(Value::Undefined),
-                v => to.write(v.clone()),
-            }
-        }
-    }
-
     #[inline(always)]
     fn push_copy(&mut self, at: usize) {
         debug_assert!(at < self.stack.len());
@@ -2223,7 +2220,7 @@ impl Vm {
         // SAFETY: the compiler gives every variable a place in the frame, and
         // `next_place` one more.
         unsafe {
-            Vm::copy_value(self.stack.as_ptr().add(at), to);
+            Value::copy_to(self.stack.as_ptr().add(at), to);
             self.stack.set_len(self.stack.len() + 1);
         }
     }
@@ -2255,7 +2252,7 @@ impl Vm {
                 if let Value::Str(_) | Value::BigInt(_) = &*to {
                     std::ptr::drop_in_place(to);
                 }
-                to.write(Value::Num(n));
+                Value::Num(n).put(to);
                 return;
             }
             self.stack.set_len(top);
@@ -2341,7 +2338,7 @@ impl Vm {
         let Some(frame) = self.frames.last() else { return Ok(Value::Undefined) };
         let mut linked = frame.code;
         let mut upper = self.captures_ptr();
-        let mut ops = linked.code.ops.as_ptr();
+        let mut ops = linked.ops;
         // SAFETY: the compiler counts the variables a function takes along,
         // and the running function keeps them.
         macro_rules! upper {
@@ -2353,7 +2350,7 @@ impl Vm {
             () => {
                 if let Some(f) = self.frames.last() {
                     linked = f.code;
-                    ops = linked.code.ops.as_ptr();
+                    ops = linked.ops;
                     upper = self.captures_ptr();
                 }
             };
@@ -2415,7 +2412,7 @@ impl Vm {
         }
         macro_rules! seen {
             ($v:expr) => {
-                if linked.heat.is_warm() {
+                if linked.is_warm.get() {
                     linked.heat.note(self.pc - 1, seen::of($v))
                 }
             };
@@ -2427,7 +2424,7 @@ impl Vm {
                 let to = self.next_place();
                 // SAFETY: a value that is there, and a new place.
                 unsafe {
-                    Vm::copy_value(from, to);
+                    Value::copy_to(from, to);
                     seen!(&*to);
                     self.stack.set_len(self.stack.len() + 1);
                 }
@@ -2476,7 +2473,7 @@ impl Vm {
         // Machine code goes on from `self.pc` if there is some.
         macro_rules! machine {
             () => {
-                if !ONCE && linked.heat.beat(self.limits.hot) {
+                if !ONCE && linked.beat() {
                     match self.run_machine(&linked, self.pc) {
                         Left::Error(e) => return Err(e),
                         Left::Refused | Left::GoOn => {}
@@ -2492,6 +2489,13 @@ impl Vm {
         loop {
             if ONCE && !std::mem::take(&mut first) {
                 return Ok(Value::Undefined);
+            }
+            if !ONCE {
+                if self.stack.capacity() - self.stack.len() < 512 {
+                    self.stack.reserve(1024);
+                }
+                self.quick(&mut linked, &mut upper, stop)?;
+                ops = linked.ops;
             }
             // SAFETY: every jump goes to an instruction, and the last one
             // never goes on.
@@ -2533,7 +2537,11 @@ impl Vm {
                     let n = self.stack.len();
                     self.stack[n - 4..].rotate_right(1);
                 }
-                Op::Prologue => self.prologue(&linked.code),
+                Op::Prologue => {
+                    if linked.prepares {
+                        self.prologue(&linked.code);
+                    }
+                }
 
                 // ---- Variables ----
                 Op::GetLocal(i) => self.push_copy(self.base + i as usize),
@@ -2712,7 +2720,7 @@ impl Vm {
                     self.heap.set_cell(c, v);
                 }
                 Op::WithFind(i) => {
-                    let (o, key) = (self.top().clone(), linked.keys[i as usize]);
+                    let (o, key) = (self.top().clone(), linked.places[i as usize].key);
                     let found = self.scoped(&[], |vm| {
                         let o = vm.to_object(&o)?;
                         if !vm.has(o, key)? {
@@ -2727,12 +2735,12 @@ impl Vm {
                 }
                 Op::SetWith(i) => {
                     let (v, o) = (self.pop(), self.pop());
-                    let (key, strict) = (linked.keys[i as usize], linked.code.strict);
+                    let (key, strict) = (linked.places[i as usize].key, linked.strict);
                     self.scoped(&[v.clone(), o.clone()], |vm| vm.set_with_name(&o, key, v, strict))?;
                 }
                 Op::GetWith(i) => {
-                    let (o, key) = (self.pop(), linked.keys[i as usize]);
-                    let strict = linked.code.strict;
+                    let (o, key) = (self.pop(), linked.places[i as usize].key);
+                    let strict = linked.strict;
                     let v = self.scoped(std::slice::from_ref(&o), |vm| vm.get_with_name(&o, key, strict))?;
                     self.push(v);
                 }
@@ -2748,7 +2756,7 @@ impl Vm {
                 }
                 Op::AddVar(i) => {
                     let o = self.pop();
-                    self.add_var(&o, linked.keys[i as usize]);
+                    self.add_var(&o, linked.places[i as usize].key);
                 }
                 Op::DirectEval(argc) => {
                     crowded!();
@@ -2784,12 +2792,12 @@ impl Vm {
                     }
                 }
                 Op::DeleteGlobal(i) => {
-                    let key = linked.keys[i as usize];
+                    let key = linked.places[i as usize].key;
                     let gone = self.scoped(&[], |vm| vm.delete_global(key))?;
                     self.push(Value::Bool(gone));
                 }
                 Op::GlobalFunction(i, in_eval) => {
-                    let (f, key) = (self.pop(), linked.keys[i as usize]);
+                    let (f, key) = (self.pop(), linked.places[i as usize].key);
                     self.scoped(std::slice::from_ref(&f), |vm| vm.define_global_function(key, f.clone(), in_eval))?;
                 }
                 Op::GetGlobal(i) => {
@@ -2818,7 +2826,7 @@ impl Vm {
                 }
                 Op::InitGlobal(i) => {
                     let v = self.pop();
-                    if let Some((c, _)) = self.lexicals.get(&linked.keys[i as usize]) {
+                    if let Some((c, _)) = self.lexicals.get(&linked.places[i as usize].key) {
                         self.heap.set_cell(*c, v);
                     }
                 }
@@ -2832,7 +2840,7 @@ impl Vm {
                         // object, which needs no dropping.
                         unsafe {
                             let to = self.stack.as_mut_ptr().add(n - 1);
-                            Vm::copy_value(from, to);
+                            Value::copy_to(from, to);
                             seen!(&*to);
                         }
                         continue;
@@ -2871,7 +2879,7 @@ impl Vm {
                         unsafe {
                             to.write(Value::Obj(o));
                             self.stack.set_len(n + 1);
-                            Vm::copy_value(from, to.sub(1));
+                            Value::copy_to(from, to.sub(1));
                             seen!(&*to.sub(1));
                         }
                         continue;
@@ -2917,7 +2925,7 @@ impl Vm {
                         unsafe {
                             self.stack.set_len(n - 1);
                             let to = self.stack.as_mut_ptr().add(n - 2);
-                            Vm::copy_value(from, to);
+                            Value::copy_to(from, to);
                             seen!(&*to);
                         }
                         continue;
@@ -2957,7 +2965,7 @@ impl Vm {
                     }
                     if !self.set_element(n) {
                         let [o, key, v] = [3, 2, 1].map(|i| self.stack[n - i].clone());
-                        let strict = linked.code.strict;
+                        let strict = linked.strict;
                         self.scoped(&[], |vm| {
                             if o.is_nullish() {
                                 let what = vm.display(&o);
@@ -2975,7 +2983,7 @@ impl Vm {
                 }
                 Op::Delete => {
                     let (key, o) = (self.pop(), self.pop());
-                    let strict = linked.code.strict;
+                    let strict = linked.strict;
                     let done = self.scoped(&[o.clone(), key.clone()], |vm| {
                         let o = vm.to_object(&o)?;
                         let key = vm.to_key(&key)?;
@@ -3071,7 +3079,7 @@ impl Vm {
                 }
                 Op::SetSuper => {
                     let (v, key, home, this) = (self.pop(), self.pop(), self.pop(), self.pop());
-                    let strict = linked.code.strict;
+                    let strict = linked.strict;
                     self.scoped(&[v.clone(), key.clone(), home.clone(), this.clone()], |vm| {
                         let Value::Obj(p) = home else { return Err(vm.type_error("super has no properties here")) };
                         let key = vm.to_key(&key)?;
@@ -3481,16 +3489,15 @@ impl Vm {
                         return Err(self.not_callable(&linked, at));
                     }
                     if let Value::Obj(f) = self.stack[at] {
-                        if linked.heat.note_call(self.pc - 1, f, &self.heap) {
+                        if linked.is_warm.get() && linked.heat.note_call(self.pc - 1, f, &self.heap) {
                             self.heap.keep(f);
                         }
                         if !ONCE
                             && let Kind::Function(c) = self.heap.kind(f)
-                            && let Some(l) = c.code.linked.get()
+                            && let Some(l) = c.linked()
                             && l.simple
                             && l.realm == self.realm
                         {
-                            let l = CodeRef::of(l);
                             self.enter_simple(f, l, at, argc as usize, None)?;
                             reload!();
                             machine!();
@@ -3865,7 +3872,7 @@ impl Vm {
         }
     }
 
-    fn special(&mut self, s: Special) -> Value {
+    pub(crate) fn special(&mut self, s: Special) -> Value {
         let Some(f) = self.frames.last() else { return Value::Undefined };
         match s {
             Special::This => self.stack[self.base - 1].clone(),
@@ -3965,7 +3972,7 @@ impl Vm {
         if this.is_empty() { Err(self.not_ready("this")) } else { Ok(this) }
     }
 
-    fn make_closure(&mut self, linked: &Linked, i: u32) -> Obj {
+    pub(crate) fn make_closure(&mut self, linked: &Linked, i: u32) -> Obj {
         let i = i as usize;
         let child = match linked.children[i].get() {
             Some(c) => c.clone(),
@@ -4240,7 +4247,7 @@ impl Vm {
 
     /// `instanceof` for ordinary functions and objects, if it is known where
     /// to look.
-    fn quick_instance_of(&self, v: &Value, f: &Value) -> Option<bool> {
+    pub(crate) fn quick_instance_of(&self, v: &Value, f: &Value) -> Option<bool> {
         let Value::Obj(f) = f else { return None };
         if !matches!(self.heap.kind(*f), Kind::Function(_) | Kind::Native(_)) {
             return None;

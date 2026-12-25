@@ -964,6 +964,12 @@ impl Heap {
         self.debt > if always() { 200 } else { self.soon } || long_texts() > self.texts
     }
 
+    /// The same without looking at long texts.
+    #[inline(always)]
+    pub fn is_nursery_full(&self) -> bool {
+        self.debt > self.soon
+    }
+
     /// Whether looking through new objects is not enough any more.
     pub fn is_full(&self) -> bool {
         self.grown + self.debt > self.limit

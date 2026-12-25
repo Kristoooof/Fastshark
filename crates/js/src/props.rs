@@ -1014,10 +1014,10 @@ impl Vm {
     pub(crate) fn cached_at(&self, linked: &Linked, i: u32, v: &Value) -> *const Value {
         let Value::Obj(o) = v else { return std::ptr::null() };
         let object = self.heap.get(*o);
-        let site = linked.sites[i as usize].get();
+        let site = linked.places[i as usize].site.get();
         if object.shape != site.shape || site.generation != self.heap.generation {
             if site.shape == DICTIONARY && site.holder == o.0 {
-                return self.heap.entry_at(*o, linked.keys[i as usize], site.slot);
+                return self.heap.entry_at(*o, linked.places[i as usize].key, site.slot);
             }
             return std::ptr::null();
         }
@@ -1039,7 +1039,7 @@ impl Vm {
     pub(crate) fn getter_at(&self, linked: &Linked, i: u32, v: &Value) -> Option<Obj> {
         let Value::Obj(o) = v else { return None };
         let object = self.heap.get(*o);
-        let site = linked.sites[i as usize].get();
+        let site = linked.places[i as usize].site.get();
         if object.shape != site.shape || site.generation != self.heap.generation {
             return None;
         }
@@ -1056,7 +1056,7 @@ impl Vm {
     /// The same for a global variable.
     #[inline(always)]
     pub(crate) fn global_at(&self, linked: &Linked, i: u32) -> *const Value {
-        let site = linked.sites[i as usize].get();
+        let site = linked.places[i as usize].site.get();
         if site.shape != LEXICAL {
             return self.cached_at(linked, i, &Value::Obj(self.global));
         }
@@ -1121,7 +1121,7 @@ impl Vm {
         };
         let Some(Value::Obj(o)) = o else { return Ok(false) };
         let o = *o;
-        let key = linked.keys[i as usize];
+        let key = linked.places[i as usize].key;
         let from = self.cached_at(linked, i, &Value::Obj(o));
         let v = if from.is_null() {
             match self.known_place(o, key) {
@@ -1159,16 +1159,16 @@ impl Vm {
             _ => return None,
         };
         let object = self.heap.get(*o);
-        let site = linked.sites[i as usize].get();
+        let site = linked.places[i as usize].site.get();
         if object.shape != site.shape || site.generation != self.heap.generation {
             // The length of arrays is asked for all the time.
-            if linked.keys[i as usize] == k::LENGTH
+            if linked.places[i as usize].key == k::LENGTH
                 && let Value::Str(s) = v
             {
                 return Some(Value::from(s.len()));
             }
             if let Kind::Array(items) = &object.kind
-                && linked.keys[i as usize] == k::LENGTH
+                && linked.places[i as usize].key == k::LENGTH
                 && object.shape != NO_SHAPE
             {
                 return Some(Value::from(items.len()));
@@ -1200,11 +1200,23 @@ impl Vm {
         }
         if let Some((slot, _)) = self.heap.slot_in_shape(object.shape, key) {
             let (shape, generation, epoch) = (object.shape, self.heap.generation, self.heap.epoch);
-            linked.sites[i as usize].set(Site { shape, generation, epoch, holder: u32::MAX, slot: slot as u32 });
+            linked.places[i as usize].site.set(Site { shape, generation, epoch, holder: u32::MAX, slot: slot as u32 });
         }
     }
+
+    /// The value of a property that is not where it was last time, unless a
+    /// function has to be asked for it or something else is unusual.
+    pub(crate) fn look_up(&mut self, linked: &Linked, i: u32, v: &Value) -> Option<Value> {
+        if let Some(v) = self.cached(linked, i, v) {
+            return Some(v);
+        }
+        let Value::Obj(o) = v else { return None };
+        self.remember(linked, i, *o, linked.places[i as usize].key);
+        self.cached(linked, i, v)
+    }
+
     pub(crate) fn get_named(&mut self, linked: &Linked, i: u32, v: &Value) -> Res {
-        let key = linked.keys[i as usize];
+        let key = linked.places[i as usize].key;
         if let Value::Obj(o) = v {
             if let Some(site) = self.remember(linked, i, *o, key) {
                 // Most often that was all there is to do.
@@ -1228,7 +1240,7 @@ impl Vm {
             if self.is_regular(o, key)
                 && let Some(slot) = self.heap.entry_of(o, key)
             {
-                linked.sites[i as usize].set(Site { shape: DICTIONARY, holder: o.0, slot, ..Site::EMPTY });
+                linked.places[i as usize].site.set(Site { shape: DICTIONARY, holder: o.0, slot, ..Site::EMPTY });
             }
             return None;
         }
@@ -1237,7 +1249,7 @@ impl Vm {
             Some(s) => s,
             None => self.find_place(o, key)?,
         };
-        linked.sites[i as usize].set(site);
+        linked.places[i as usize].site.set(site);
         (site.slot != MISSING).then_some(site)
     }
 
@@ -1245,7 +1257,7 @@ impl Vm {
     #[inline]
     pub(crate) fn set_cached(&mut self, linked: &Linked, i: u32, n: usize) -> bool {
         let Value::Obj(o) = self.stack[n - 2] else { return false };
-        let site = linked.sites[i as usize].get();
+        let site = linked.places[i as usize].site.get();
         let object = self.heap.get(o);
         if object.shape != site.shape || site.generation != self.heap.generation {
             return false;
@@ -1266,7 +1278,7 @@ impl Vm {
     }
 
     pub(crate) fn set_named(&mut self, linked: &Linked, i: u32, target: &Value, v: Value) -> Res<()> {
-        let key = linked.keys[i as usize];
+        let key = linked.places[i as usize].key;
         let strict = linked.code.strict;
         let before = match target {
             Value::Obj(o) if self.is_regular(*o, key) && !self.heap.get(*o).lazy => Some((*o, self.heap.get(*o).shape)),
@@ -1280,7 +1292,7 @@ impl Vm {
         {
             self.heap.get_mut(o).slots[slot] = v;
             let (generation, epoch) = (self.heap.generation, self.heap.epoch);
-            linked.sites[i as usize].set(Site { shape, generation, epoch, holder: u32::MAX, slot: slot as u32 });
+            linked.places[i as usize].site.set(Site { shape, generation, epoch, holder: u32::MAX, slot: slot as u32 });
             return Ok(());
         }
         self.scoped(&[target.clone(), v.clone()], |vm| vm.assign(target, key, v, strict))?;
@@ -1301,7 +1313,7 @@ impl Vm {
                 if added {
                     self.heap.seek(key);
                 }
-                linked.sites[i as usize].set(Site { shape, generation, epoch, holder, slot: slot as u32 });
+                linked.places[i as usize].site.set(Site { shape, generation, epoch, holder, slot: slot as u32 });
             }
         }
         Ok(())
@@ -1311,7 +1323,7 @@ impl Vm {
     /// An object with the values on top and the names from `i` on.
     pub(crate) fn make_object(&mut self, linked: &Linked, n: usize, i: u32) {
         let at = self.stack.len() - n;
-        let site = linked.sites[i as usize].get();
+        let site = linked.places[i as usize].site.get();
         let o = self.make_with(crate::realm::Proto::Object, || Kind::Ordinary);
         let root = self.heap.get(o).shape;
         let values = self.stack.split_off(at);
@@ -1320,13 +1332,13 @@ impl Vm {
             (object.shape, object.slots) = (site.holder, values);
             self.heap.debt += n * size_of::<Value>();
         } else {
-            for (v, key) in values.into_iter().zip(&linked.keys[i as usize..]) {
+            for (v, crate::object::Named { key, .. }) in values.into_iter().zip(&linked.places[i as usize..]) {
                 self.heap.put(o, *key, v, Flags::ALL);
             }
             let object = self.heap.get(o);
             if object.shape != NO_SHAPE && object.slots.len() == n {
                 let (generation, holder) = (self.heap.generation, object.shape);
-                linked.sites[i as usize].set(Site { shape: root, generation, epoch: 0, holder, slot: n as u32 });
+                linked.places[i as usize].site.set(Site { shape: root, generation, epoch: 0, holder, slot: n as u32 });
             }
         }
         self.stack.push(Value::Obj(o));
@@ -1343,7 +1355,7 @@ impl Vm {
     }
 
     pub(crate) fn define_cached(&mut self, linked: &Linked, i: u32, o: Obj, v: Value) -> Res<()> {
-        let site = linked.sites[i as usize].get();
+        let site = linked.places[i as usize].site.get();
         let object = self.heap.get(o);
         let (shape, count) = (object.shape, object.slots.len());
         if shape == site.shape
@@ -1353,7 +1365,7 @@ impl Vm {
         {
             return Ok(());
         }
-        let key = linked.keys[i as usize];
+        let key = linked.places[i as usize].key;
         let object = self.heap.get(o);
         if !matches!(object.kind, Kind::Ordinary) || !object.extensible || self.heap.find(o, key).is_some() {
             return self.scoped(std::slice::from_ref(&v), |vm| vm.define_field(o, key, v.clone()));
@@ -1362,7 +1374,7 @@ impl Vm {
         let object = self.heap.get(o);
         if shape != NO_SHAPE && object.shape != NO_SHAPE && object.slots.len() == count + 1 {
             let generation = self.heap.generation;
-            linked.sites[i as usize].set(Site {
+            linked.places[i as usize].site.set(Site {
                 shape,
                 generation,
                 epoch: 0,
@@ -1374,7 +1386,7 @@ impl Vm {
     }
 
     pub(crate) fn get_global(&mut self, linked: &Linked, i: u32, must_exist: bool) -> Res {
-        let site = linked.sites[i as usize].get();
+        let site = linked.places[i as usize].site.get();
         if site.shape == LEXICAL {
             let v = self.heap.cell(crate::value::CellId(site.holder)).clone();
             if !v.is_empty() {
@@ -1383,9 +1395,9 @@ impl Vm {
         } else if let Some(v) = self.cached(linked, i, &Value::Obj(self.global)) {
             return Ok(v);
         }
-        let key = linked.keys[i as usize];
+        let key = linked.places[i as usize].key;
         if let Some((c, _)) = self.lexicals.get(&key).copied() {
-            linked.sites[i as usize].set(Site { shape: LEXICAL, holder: c.0, ..Site::EMPTY });
+            linked.places[i as usize].site.set(Site { shape: LEXICAL, holder: c.0, ..Site::EMPTY });
             let v = self.heap.cell(c).clone();
             if v.is_empty() {
                 let name = self.heap.atoms.text(key).to_text();
@@ -1402,19 +1414,19 @@ impl Vm {
         if self.heap.get(global).shape == NO_SHAPE {
             self.remember(linked, i, global, key);
         } else if let Some(site) = self.find_place(global, key).filter(|s| s.slot != MISSING) {
-            linked.sites[i as usize].set(site);
+            linked.places[i as usize].site.set(site);
         }
         self.scoped(&[], |vm| vm.get(global, key))
     }
 
     pub(crate) fn set_global(&mut self, linked: &Linked, i: u32, v: Value) -> Res<()> {
-        let site = linked.sites[i as usize].get();
+        let site = linked.places[i as usize].site.get();
         if site.shape == LEXICAL {
             // It can be changed, and has a value.
             self.heap.set_cell(crate::value::CellId(site.holder), v);
             return Ok(());
         }
-        let key = linked.keys[i as usize];
+        let key = linked.places[i as usize].key;
         if let Some((c, constant)) = self.lexicals.get(&key).copied() {
             let name = |vm: &Vm| vm.heap.atoms.text(key).to_text();
             if self.heap.cell(c).is_empty() {
@@ -1426,11 +1438,11 @@ impl Vm {
                 return Err(self.type_error(&format!("Assignment to constant variable '{name}'.")));
             }
             self.heap.set_cell(c, v);
-            linked.sites[i as usize].set(Site { shape: LEXICAL, holder: c.0, ..Site::EMPTY });
+            linked.places[i as usize].site.set(Site { shape: LEXICAL, holder: c.0, ..Site::EMPTY });
             return Ok(());
         }
         let (global, strict) = (self.global, linked.code.strict);
-        if self.heap.get(global).shape == linked.sites[i as usize].get().shape
+        if self.heap.get(global).shape == linked.places[i as usize].site.get().shape
             && let Some(old) = self.cached(linked, i, &Value::Obj(global))
         {
             drop(old);
