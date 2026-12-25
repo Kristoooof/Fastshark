@@ -1506,7 +1506,13 @@ impl<'a, 'b> Builder<'a, 'b> {
         };
         self.check_shape(at, site.shape, slow);
         let current = (site.holder != u32::MAX && site.slot != MISSING).then(|| self.vm.heap.get(Obj(site.holder)));
+        let mut quick = None;
         let getter = match current.and_then(|o| o.slots.get(site.slot as usize)) {
+            Some(v @ Js::Accessor(Some(f), _)) if self.quick(*f).is_some() => {
+                quick = self.quick(*f);
+                self.objects_used.push(*f);
+                Some(super::words::<Js, 2>(v)[0])
+            }
             Some(v @ Js::Accessor(Some(f), _)) if matches!(self.vm.known.get(f), Some(Known::TypedLen)) => {
                 self.objects_used.push(*f);
                 Some(super::words::<Js, 2>(v)[0])
@@ -1533,6 +1539,15 @@ impl<'a, 'b> Builder<'a, 'b> {
         if let Some(want) = getter {
             let ok = self.b.ins().icmp_imm(IntCC::Equal, a, want as i64);
             self.or_else(ok, slow);
+            if let Some(q) = quick {
+                let vm = self.b.use_var(self.vm_ptr);
+                let o = self.b.ins().uextend(I64, o);
+                let q = self.b.ins().iconst(I64, q as usize as i64);
+                let ok = self.call(Helper::Quick, &[vm, o, q]);
+                self.or_else(ok, slow);
+                let at = l.result;
+                return (self.b.ins().load(I64, mem(), vm, at), self.b.ins().load(I64, mem(), vm, at + 8));
+            }
             let kind = self.b.ins().uload8(I32, mem(), at, l.kind);
             let ok = self.b.ins().icmp_imm(IntCC::Equal, kind, i64::from(l.typed));
             self.or_else(ok, slow);
@@ -1664,6 +1679,10 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
     }
 
+    fn quick(&self, f: Obj) -> Option<crate::object::Quick> {
+        if let Kind::Native(n) = self.vm.heap.kind(f) { n.quick } else { None }
+    }
+
     /// Whether a place is about a property with a function behind it, which is
     /// none that is known here.
     fn is_getter(&self, i: u32) -> bool {
@@ -1671,7 +1690,9 @@ impl<'a, 'b> Builder<'a, 'b> {
         // Only the prototype is known here; others have the function there.
         let Some(holder) = (site.holder != u32::MAX).then(|| self.vm.heap.get(Obj(site.holder))) else { return false };
         match holder.slots.get(site.slot as usize) {
-            Some(Js::Accessor(Some(f), _)) => !matches!(self.vm.known.get(f), Some(Known::TypedLen)),
+            Some(Js::Accessor(Some(f), _)) => {
+                !matches!(self.vm.known.get(f), Some(Known::TypedLen)) && self.quick(*f).is_none()
+            }
             _ => false,
         }
     }

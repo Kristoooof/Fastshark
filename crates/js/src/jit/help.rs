@@ -67,6 +67,9 @@ pub enum Helper {
     Plain,
     /// Where the value of a property is, by its key, or null.
     Place,
+    /// The short way of a built-in getter. Whether it gave something that
+    /// needs no counting; that is in `Vm::result`.
+    Quick,
     /// Something old has been changed.
     Changed,
 }
@@ -88,7 +91,7 @@ impl Helper {
             Helper::Entry => (&[I64, I64, I64, I64], Some(I64)),
             Helper::Plain => (&[I64], Some(I64)),
             Helper::Changed => (&[I64, I64], None),
-            Helper::Place => (&[I64, I64, I64], Some(I64)),
+            Helper::Place | Helper::Quick => (&[I64, I64, I64], Some(I64)),
             Helper::Closure | Helper::MakeThis => (&[I64, I64], Some(I64)),
             Helper::Rem | Helper::Pow => (&[F64, F64], Some(F64)),
             Helper::Step
@@ -154,6 +157,7 @@ impl Helper {
             Helper::Plain => plain as *const () as usize,
             Helper::Changed => changed as *const () as usize,
             Helper::Place => place as *const () as usize,
+            Helper::Quick => quick as *const () as usize,
         }
     }
 }
@@ -419,6 +423,21 @@ extern "C" fn take_items(vm: *mut Vm, pc: usize, n: usize) -> i64 {
         }
         Ok(true)
     })
+}
+
+extern "C" fn quick(vm: *mut Vm, o: u64, f: usize) -> i64 {
+    // SAFETY: as in `guarded`, and the machine code has the address of just
+    // such a function.
+    let (vm, f) = unsafe { (&mut *vm, std::mem::transmute::<usize, crate::object::Quick>(f)) };
+    let v = catch_unwind(AssertUnwindSafe(|| f(vm, Obj(o as u32)))).unwrap_or_default();
+    match v {
+        None | Some(Value::Str(_) | Value::BigInt(_)) => 0,
+        Some(v) => {
+            // SAFETY: what was there before belongs to somebody else by now.
+            unsafe { std::ptr::write(&raw mut vm.result, v) };
+            1
+        }
+    }
 }
 
 extern "C" fn place(vm: *mut Vm, o: u64, key: u64) -> i64 {

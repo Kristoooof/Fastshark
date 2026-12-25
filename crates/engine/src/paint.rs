@@ -92,6 +92,47 @@ fn compose(d: u32, s: u32, k: u32, layer: bool) -> u32 {
     if layer { rgb | ch(24) } else { rgb }
 }
 
+/// `compose` for a whole row. Large pictures and layers are mostly transparent
+/// or mostly opaque, and the rest is done in parts of several pixels.
+fn compose_row(to: &mut [u32], from: &[u32], k: u32, layer: bool) {
+    const N: usize = 8;
+    let (mut to, mut from) = (to.chunks_exact_mut(N), from.chunks_exact(N));
+    let keep = if layer { u32::MAX } else { 0x00FF_FFFF };
+    for (d, s) in (&mut to).zip(&mut from) {
+        if s.iter().all(|s| *s == 0) {
+            if !layer {
+                d.iter_mut().for_each(|d| *d &= keep);
+            }
+            continue;
+        }
+        if k == 256 && s.iter().all(|s| s >> 24 == 255) {
+            d.iter_mut().zip(s).for_each(|(d, s)| *d = s & keep);
+            continue;
+        }
+        let (mut a, mut over, mut under) = ([0u16; N * 4], [0u16; N * 4], [0u16; N * 4]);
+        for i in 0..N {
+            let (s, d) = (s[i].to_le_bytes(), d[i].to_le_bytes());
+            for c in 0..4 {
+                a[i * 4 + c] = u16::from(s[3]);
+                over[i * 4 + c] = u16::from(s[c]);
+                under[i * 4 + c] = u16::from(d[c]);
+            }
+        }
+        for i in 0..N * 4 {
+            let k = k as u16;
+            let (a, over) = ((a[i] * k) >> 8, (over[i] * k) >> 8);
+            let v = under[i] * (255 - a);
+            // The same as `v / 255`.
+            under[i] = (over + ((v + 1 + (v >> 8)) >> 8)).min(255);
+        }
+        for (d, p) in d.iter_mut().zip(under.as_chunks::<4>().0) {
+            *d = u32::from_le_bytes(p.map(|v| v as u8)) & keep;
+        }
+    }
+    let rest = to.into_remainder().iter_mut().zip(from.remainder());
+    rest.for_each(|(d, s)| *d = compose(*d, *s, k, layer));
+}
+
 pub struct Canvas<'a> {
     pub pixels: &'a mut [u32],
     pub width: i32,
@@ -273,11 +314,12 @@ impl<'a> Canvas<'a> {
                 row.iter_mut().zip(src).for_each(|(d, s)| *d = if layer { *s } else { s & 0x00FF_FFFF });
                 continue;
             }
+            let Some((f, radii)) = &frame else {
+                compose_row(row, src, (opacity * 256.0) as u32, layer);
+                continue;
+            };
             for (i, (d, s)) in row.iter_mut().zip(src).enumerate() {
-                let mut k = opacity;
-                if let Some((f, radii)) = &frame {
-                    k *= coverage(*f, radii, r.x0 + i as i32, py);
-                }
+                let k = opacity * coverage(*f, radii, r.x0 + i as i32, py);
                 // Premultiplied source over destination.
                 *d = compose(*d, *s, (k * 256.0) as u32, layer);
             }
@@ -1549,6 +1591,41 @@ mod tests {
         c.fill_round(Rect::new(-50, -50, 200, 200), 5.0, Color::WHITE);
         c.line((-5.0, -5.0), (20.0, 20.0), 9.0, Color::WHITE);
         assert_eq!(px.iter().filter(|p| **p != 0).count(), 9);
+    }
+
+    #[test]
+    fn rows_are_composed_like_single_pixels() {
+        let mut seed = 1u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed ^ seed >> 13
+        };
+        for round in 0..4000 {
+            let n = round % 29;
+            // Premultiplied: no channel is above alpha.
+            let from: Vec<u32> = (0..n)
+                .map(|_| {
+                    let a = [0, 255, random() % 256][(random() % 3) as usize];
+                    let a = if round % 5 == 0 {
+                        255
+                    } else if round % 5 == 1 {
+                        0
+                    } else {
+                        a
+                    };
+                    let c = |v: u32| v % (a + 1);
+                    a << 24 | c(random()) << 16 | c(random()) << 8 | c(random())
+                })
+                .collect();
+            let to: Vec<u32> = (0..n).map(|_| random()).collect();
+            let k = [256, 0, 128, random() % 257][(random() % 4) as usize];
+            for layer in [false, true] {
+                let mut got = to.clone();
+                compose_row(&mut got, &from, k, layer);
+                let want: Vec<u32> = to.iter().zip(&from).map(|(d, s)| compose(*d, *s, k, layer)).collect();
+                assert_eq!(got, want, "{k} {layer}");
+            }
+        }
     }
 
     #[test]

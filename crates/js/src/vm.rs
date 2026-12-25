@@ -166,7 +166,7 @@ impl Default for Limits {
             memory: 2 << 30,
             lazy_from: crate::parser::LAZY_FROM,
             thread_stack: 1 << 20,
-            hot: std::env::var("FASTSHARK_JIT_HOT").ok().and_then(|v| v.parse().ok()).unwrap_or(2000),
+            hot: std::env::var("FASTSHARK_JIT_HOT").ok().and_then(|v| v.parse().ok()).unwrap_or(4000),
         }
     }
 }
@@ -409,10 +409,10 @@ impl Vm {
             && matches!(self.heap.kind(f), Kind::Native(_))
         {
             noted = true;
-            if let Some(l) = self.frames.last().map(|f| f.code) {
-                if l.heat.note_call(pc, f, &self.heap) {
-                    self.heap.keep(f);
-                }
+            if let Some(l) = self.frames.last().map(|f| f.code)
+                && l.heat.note_call(pc, f, &self.heap)
+            {
+                self.heap.keep(f);
             }
             argc = self.straighten(argc)?;
         }
@@ -425,10 +425,10 @@ impl Vm {
         {
             let linked = CodeRef::of(l);
             let caller = self.frames.last().map(|f| f.code);
-            if let Some(l) = caller.filter(|_| !noted) {
-                if l.heat.note_call(pc, f, &self.heap) {
-                    self.heap.keep(f);
-                }
+            if let Some(l) = caller.filter(|_| !noted)
+                && l.heat.note_call(pc, f, &self.heap)
+            {
+                self.heap.keep(f);
             }
             let v = if is_new {
                 self.stack.insert(at + 1, Value::Empty);
@@ -443,10 +443,10 @@ impl Vm {
             return Ok(true);
         }
         let f = self.stack[at].clone();
-        if let (Value::Obj(o), Some(l), false) = (&f, self.frames.last().map(|f| f.code), noted) {
-            if l.heat.note_call(pc, *o, &self.heap) {
-                self.heap.keep(*o);
-            }
+        if let (Value::Obj(o), Some(l), false) = (&f, self.frames.last().map(|f| f.code), noted)
+            && l.heat.note_call(pc, *o, &self.heap)
+        {
+            self.heap.keep(*o);
         }
         let ok = if is_new { self.is_constructor(&f) } else { self.is_callable(&f) };
         if !ok {
@@ -1185,7 +1185,7 @@ impl Vm {
                 }),
                 _ => None,
             };
-            let Some(linked) = ready.map(|l| CodeRef::of(l)) else {
+            let Some(linked) = ready.map(CodeRef::of) else {
                 return self.call(&c.f, c.this.clone(), args);
             };
             let (at, stop) = (self.stack.len(), self.frames.len());
@@ -2817,10 +2817,10 @@ impl Vm {
                         let what = self.callee_name(&linked, &f);
                         return Err(self.type_error(&format!("{what} is not a constructor")));
                     }
-                    if let Value::Obj(f) = &f {
-                        if linked.heat.note_call(self.pc - 1, *f, &self.heap) {
-                            self.heap.keep(*f);
-                        }
+                    if let Value::Obj(f) = &f
+                        && linked.heat.note_call(self.pc - 1, *f, &self.heap)
+                    {
+                        self.heap.keep(*f);
                     }
                     self.stack.insert(at + 1, Value::Empty);
                     linked.heat.note(self.pc - 1, seen::OBJ);

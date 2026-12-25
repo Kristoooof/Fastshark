@@ -874,7 +874,7 @@ impl Heap {
     pub fn is_full(&self) -> bool {
         self.grown + self.debt > self.limit
             || long_texts() > self.texts
-            || always() && (self.grown + self.debt) % 5 == 0
+            || always() && (self.grown + self.debt).is_multiple_of(5)
     }
 
     /// Machine code has changed the object or variable at this address, which
