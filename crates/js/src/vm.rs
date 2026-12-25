@@ -224,8 +224,17 @@ pub struct Vm {
     /// The built-in `next` of arrays, which loops need not really call.
     pub array_next: Option<Obj>,
     pub array_values: Option<Obj>,
+    /// The getter behind `Array[Symbol.species]`.
+    pub(crate) array_species: Value,
+    /// The function behind `Array.fromAsync`, once somebody has called it.
+    pub(crate) from_async: Option<Obj>,
+    /// `Array.prototype` or `Object.prototype` has elements: then missing ones
+    /// of a list may exist after all.
+    pub(crate) indexed_protos: bool,
     /// The built-in `eval`.
     pub(crate) eval: Option<Obj>,
+    /// Objects that stand for symbols in weak collections.
+    pub(crate) symbol_objects: HashMap<Key, Obj>,
     /// Unfinished calls of `Atomics.waitAsync`.
     pub(crate) waits: Vec<crate::typed::AsyncWait>,
     /// Whether `Atomics.wait` may stop the thread.
@@ -310,7 +319,11 @@ impl Vm {
             array_next: None,
             array_values: None,
             eval: None,
+            array_species: Value::Undefined,
+            from_async: None,
+            indexed_protos: false,
             waits: Vec::new(),
+            symbol_objects: HashMap::default(),
             may_block: true,
             refuses: None,
             plain: Default::default(),
@@ -1054,7 +1067,10 @@ impl Vm {
         self.protos.iter().for_each(|o| m.object(*o));
         m.object(self.global);
         self.known.keys().for_each(|o| m.object(*o));
-        [self.array_next, self.array_values, self.eval, self.refuses].iter().flatten().for_each(|o| m.object(*o));
+        [self.array_next, self.array_values, self.eval, self.from_async, self.refuses]
+            .iter()
+            .flatten()
+            .for_each(|o| m.object(*o));
         if !only_new {
             self.retired.iter().for_each(|r| r.trace(&mut m));
         }
@@ -1080,6 +1096,7 @@ impl Vm {
         }
         self.modules.iter().for_each(|x| x.trace(&mut m));
         self.waits.iter().for_each(|w| m.object(w.promise));
+        self.symbol_objects.values().for_each(|o| m.object(*o));
         if let Some(f) = self.trace_host {
             f(self, &mut m);
         }

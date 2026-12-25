@@ -13,6 +13,7 @@ mod collections;
 mod date;
 mod dispose;
 pub(crate) mod function;
+pub(crate) mod helpers;
 mod iterator;
 mod json;
 mod number;
@@ -48,6 +49,8 @@ pub fn install(vm: &mut Vm) {
                     Proto::StringIterator,
                     Proto::RegExpStringIterator,
                     Proto::Generator,
+                    Proto::IteratorHelper,
+                    Proto::WrappedIterator,
                 ],
             ),
             (Proto::AsyncIterator, &[Proto::AsyncGenerator]),
@@ -82,6 +85,7 @@ pub fn install(vm: &mut Vm) {
         basic::install(vm);
         array::install(vm);
         iterator::install(vm);
+        helpers::install(vm);
         collections::install(vm);
         promise::install(vm);
         string::install(vm);
@@ -205,6 +209,20 @@ impl Vm {
             return Ok(None);
         }
         if self.is_constructor(&s) { Ok(Some(s)) } else { Err(self.type_error("Symbol.species is not a constructor")) }
+    }
+
+    /// Whether lists of this constructor get others from it.
+    pub(crate) fn array_species_is_usual(&self, array: &Value) -> bool {
+        let found = array.as_obj().and_then(|o| self.heap.find(o, k::SPECIES)).map(|s| s.value);
+        match (found, &self.array_species) {
+            (Some(Value::Accessor(a, _)), Value::Accessor(b, _)) => a == *b,
+            _ => false,
+        }
+    }
+
+    /// Whether this is the constructor of the same name in another realm.
+    pub(crate) fn is_foreign(&self, _: &Value, _: Proto) -> bool {
+        false
     }
 
     /// Whether this is a built-in constructor with this prototype.

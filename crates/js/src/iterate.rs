@@ -55,6 +55,17 @@ impl Vm {
         Ok((i, next))
     }
 
+    /// Calls a `Symbol.iterator` that is known already.
+    pub(crate) fn iterator_from(&mut self, v: &Value, f: &Value) -> Res {
+        if !self.is_callable(f) {
+            return Err(self.type_error("Symbol.iterator is not a function"));
+        }
+        match self.call(f, v.clone(), &[])? {
+            i @ Value::Obj(_) => Ok(i),
+            _ => Err(self.type_error("Result of the Symbol.iterator method is not an object")),
+        }
+    }
+
     /// What a loop over this list would give, if that is known already.
     pub(crate) fn plain_items(&mut self, list: Obj) -> Option<Vec<Value>> {
         if !matches!(self.heap.kind(list), Kind::Array(_)) {
@@ -125,7 +136,7 @@ impl Vm {
     }
 
     /// `for await` over an ordinary iterator waits for every value.
-    fn wait_for_values(&mut self, i: Value, next: Value) -> (Value, Value) {
+    pub(crate) fn wait_for_values(&mut self, i: Value, next: Value) -> (Value, Value) {
         let o = self.plain_object();
         let data = vec![i, next];
         let next = self.native_with("next", 1, |vm, c| wrapped_step(vm, c, 0), data.clone());
@@ -234,6 +245,9 @@ impl Vm {
                     self.breathe()?;
                     return crate::builtins::regexp::advance(self, *i);
                 }
+                (Some(Known::HelperNext), Kind::Slots(Tag::Helper, _)) => {
+                    return crate::builtins::helpers::advance(self, *i);
+                }
                 (Some(Known::GeneratorNext), Kind::Generator(g)) if g.frame.is_some() => {
                     self.breathe()?;
                     let v = self.resume(*i, 0, Value::Undefined)?;
@@ -257,6 +271,20 @@ impl Vm {
             return Err(self.type_error(&format!("Iterator result {what} is not an object")));
         }
         if self.get_v(r, k::DONE)?.truthy() { Ok(None) } else { self.get_v(r, k::VALUE).map(Some) }
+    }
+
+    /// A step whose value does not matter. False at the end.
+    pub fn iterator_skip(&mut self, i: &Value, next: &Value) -> Res<bool> {
+        if let Value::Obj(n) = next
+            && self.known.contains_key(n)
+        {
+            return Ok(self.iterator_step(i, next)?.is_some());
+        }
+        let r = self.call(next, i.clone(), &[])?;
+        if !matches!(r, Value::Obj(_)) {
+            return Err(self.type_error("Iterator result is not an object"));
+        }
+        Ok(!self.get_v(&r, k::DONE)?.truthy())
     }
 
     pub fn close_iterator(&mut self, i: &Value) -> Res<()> {

@@ -4,7 +4,7 @@ use crate::heap::{Flags, Slot};
 use crate::object::*;
 use crate::props::Descriptor;
 use crate::realm::{Proto, k};
-use crate::value::{Key, Obj, Value};
+use crate::value::{HashSet, Key, Obj, Value};
 use crate::vm::Vm;
 
 impl Vm {
@@ -34,12 +34,14 @@ impl Vm {
             let Some(f) = f else { return vm.get_with(target, key, receiver) };
             let name = vm.key_value(key);
             let v = vm.call_trap(handler, &f, &[Value::Obj(target), name, receiver.clone()])?;
-            if let Some(own) = vm.heap.find(target, key)
-                && !own.flags.has(Flags::CONFIGURABLE)
-                && !own.flags.has(Flags::WRITABLE)
-                && !matches!(own.value, Value::Accessor(..))
-                && !own.value.same_value(&v)
-            {
+            vm.keep(v.clone());
+            let own = vm.get_own(target, key)?;
+            let wrong = own.filter(|s| !s.flags.has(Flags::CONFIGURABLE)).is_some_and(|own| match own.value {
+                Value::Accessor(None, _) => !v.is_undefined(),
+                Value::Accessor(..) => false,
+                x => !own.flags.has(Flags::WRITABLE) && !x.same_value(&v),
+            });
+            if wrong {
                 return Err(vm.type_error("proxy must report the same value for a read-only property"));
             }
             Ok(v)
@@ -53,7 +55,19 @@ impl Vm {
                 return vm.set_with(target, key, v, receiver);
             };
             let name = vm.key_value(key);
-            Ok(vm.call_trap(handler, &f, &[Value::Obj(target), name, v, receiver.clone()])?.truthy())
+            if !vm.call_trap(handler, &f, &[Value::Obj(target), name, v.clone(), receiver.clone()])?.truthy() {
+                return Ok(false);
+            }
+            let own = vm.get_own(target, key)?;
+            let wrong = own.filter(|s| !s.flags.has(Flags::CONFIGURABLE)).is_some_and(|own| match own.value {
+                Value::Accessor(_, None) => true,
+                Value::Accessor(..) => false,
+                x => !own.flags.has(Flags::WRITABLE) && !x.same_value(&v),
+            });
+            if wrong {
+                return Err(vm.type_error("proxy cannot change a read-only property"));
+            }
+            Ok(true)
         })
     }
 
@@ -61,14 +75,28 @@ impl Vm {
         let (target, handler, f) = self.trap(o, k::HAS)?;
         let Some(f) = f else { return self.has(target, key) };
         let name = self.key_value(key);
-        Ok(self.call_trap(handler, &f, &[Value::Obj(target), name])?.truthy())
+        let found = self.call_trap(handler, &f, &[Value::Obj(target), name])?.truthy();
+        if !found
+            && let Some(own) = self.get_own(target, key)?
+            && (!own.flags.has(Flags::CONFIGURABLE) || !self.is_extensible(target)?)
+        {
+            return Err(self.type_error("proxy cannot hide this property"));
+        }
+        Ok(found)
     }
 
     pub fn proxy_delete(&mut self, o: Obj, key: Key) -> Res<bool> {
         let (target, handler, f) = self.trap(o, k::DELETE_PROPERTY)?;
         let Some(f) = f else { return self.delete(target, key) };
         let name = self.key_value(key);
-        Ok(self.call_trap(handler, &f, &[Value::Obj(target), name])?.truthy())
+        let gone = self.call_trap(handler, &f, &[Value::Obj(target), name])?.truthy();
+        if gone
+            && let Some(own) = self.get_own(target, key)?
+            && (!own.flags.has(Flags::CONFIGURABLE) || !self.is_extensible(target)?)
+        {
+            return Err(self.type_error("proxy cannot delete this property"));
+        }
+        Ok(gone)
     }
 
     pub fn proxy_get_own(&mut self, o: Obj, key: Key) -> Res<Option<Slot>> {
@@ -76,10 +104,28 @@ impl Vm {
         let Some(f) = f else { return self.get_own(target, key) };
         let name = self.key_value(key);
         let d = self.call_trap(handler, &f, &[Value::Obj(target), name])?;
+        let own = self.get_own(target, key)?;
+        let wrong = |vm: &mut Vm| vm.type_error("proxy has reported an impossible property descriptor");
         if d.is_undefined() {
+            if let Some(own) = own
+                && (!own.flags.has(Flags::CONFIGURABLE) || !self.is_extensible(target)?)
+            {
+                return Err(wrong(self));
+            }
             return Ok(None);
         }
-        let d = self.to_descriptor(&d)?;
+        if !matches!(d, Value::Obj(_)) {
+            return Err(wrong(self));
+        }
+        let extensible = self.is_extensible(target)?;
+        let mut d = self.to_descriptor(&d)?;
+        d.complete();
+        let fits = d.fits(extensible, own.as_ref());
+        let is_fixed = own.as_ref().is_some_and(|s| !s.flags.has(Flags::CONFIGURABLE));
+        let was_writable = own.is_some_and(|s| s.flags.has(Flags::WRITABLE));
+        if !fits || d.configurable == Some(false) && (!is_fixed || d.writable == Some(false) && was_writable) {
+            return Err(wrong(self));
+        }
         let flags = Flags::NONE
             .set(Flags::WRITABLE, d.writable == Some(true))
             .set(Flags::ENUMERABLE, d.enumerable == Some(true))
@@ -96,8 +142,22 @@ impl Vm {
         let (target, handler, f) = self.trap(o, k::DEFINE_PROPERTY)?;
         let Some(f) = f else { return self.define(target, key, d) };
         let name = self.key_value(key);
-        let d = self.from_descriptor(d);
-        Ok(self.call_trap(handler, &f, &[Value::Obj(target), name, d])?.truthy())
+        let v = self.from_descriptor(d);
+        if !self.call_trap(handler, &f, &[Value::Obj(target), name, v])?.truthy() {
+            return Ok(false);
+        }
+        let own = self.get_own(target, key)?;
+        let extensible = self.is_extensible(target)?;
+        let fixes = d.configurable == Some(false);
+        let ok = match &own {
+            None => extensible && !fixes,
+            Some(s) => {
+                let is_fixed = !s.flags.has(Flags::CONFIGURABLE);
+                let hides = is_fixed && s.flags.has(Flags::WRITABLE) && d.writable == Some(false);
+                d.fits(extensible, own.as_ref()) && (!fixes || is_fixed) && !hides
+            }
+        };
+        if ok { Ok(true) } else { Err(self.type_error("proxy cannot define this property")) }
     }
 
     pub fn proxy_own_keys(&mut self, o: Obj) -> Res<Vec<Key>> {
@@ -105,30 +165,57 @@ impl Vm {
         let Some(f) = f else { return self.own_keys(target) };
         let list = self.call_trap(handler, &f, &[Value::Obj(target)])?;
         let items = self.list(&list)?;
-        items
-            .iter()
-            .map(|v| match v {
-                Value::Str(_) | Value::Sym(_) => self.to_key(v),
-                _ => Err(self.type_error("proxy ownKeys may only contain strings and symbols")),
-            })
-            .collect()
+        let mut keys = Vec::with_capacity(items.len());
+        let mut seen = HashSet::default();
+        for v in &items {
+            let key = match v {
+                Value::Str(_) | Value::Sym(_) => self.to_key(v)?,
+                _ => return Err(self.type_error("proxy ownKeys may only contain strings and symbols")),
+            };
+            if !seen.insert(key) {
+                return Err(self.type_error("proxy ownKeys may not contain anything twice"));
+            }
+            keys.push(key);
+        }
+        let extensible = self.is_extensible(target)?;
+        let own = self.own_keys(target)?;
+        for key in &own {
+            let is_fixed = self.get_own(target, *key)?.is_some_and(|s| !s.flags.has(Flags::CONFIGURABLE));
+            if (is_fixed || !extensible) && !seen.contains(key) {
+                return Err(self.type_error("proxy ownKeys has left out a property"));
+            }
+        }
+        if !extensible && own.len() != keys.len() {
+            return Err(self.type_error("proxy ownKeys has added a property"));
+        }
+        Ok(keys)
     }
 
     pub fn proxy_get_proto(&mut self, o: Obj) -> Res<Option<Obj>> {
         let (target, handler, f) = self.trap(o, k::GET_PROTOTYPE_OF)?;
         let Some(f) = f else { return self.get_proto(target) };
-        match self.call_trap(handler, &f, &[Value::Obj(target)])? {
-            Value::Obj(p) => Ok(Some(p)),
-            Value::Null => Ok(None),
-            _ => Err(self.type_error("proxy getPrototypeOf returned neither object nor null")),
+        let proto = match self.call_trap(handler, &f, &[Value::Obj(target)])? {
+            Value::Obj(p) => Some(p),
+            Value::Null => None,
+            _ => return Err(self.type_error("proxy getPrototypeOf returned neither object nor null")),
+        };
+        if !self.is_extensible(target)? && self.get_proto(target)? != proto {
+            return Err(self.type_error("proxy must report the real prototype of this object"));
         }
+        Ok(proto)
     }
 
     pub fn proxy_set_proto(&mut self, o: Obj, proto: Option<Obj>) -> Res<bool> {
         let (target, handler, f) = self.trap(o, k::SET_PROTOTYPE_OF)?;
         let Some(f) = f else { return self.set_proto(target, proto) };
         let p = proto.map_or(Value::Null, Value::Obj);
-        Ok(self.call_trap(handler, &f, &[Value::Obj(target), p])?.truthy())
+        if !self.call_trap(handler, &f, &[Value::Obj(target), p])?.truthy() {
+            return Ok(false);
+        }
+        if !self.is_extensible(target)? && self.get_proto(target)? != proto {
+            return Err(self.type_error("proxy cannot change the prototype of this object"));
+        }
+        Ok(true)
     }
 
     pub fn is_extensible(&mut self, o: Obj) -> Res<bool> {
@@ -137,7 +224,11 @@ impl Vm {
         }
         let (target, handler, f) = self.trap(o, k::IS_EXTENSIBLE)?;
         let Some(f) = f else { return self.is_extensible(target) };
-        Ok(self.call_trap(handler, &f, &[Value::Obj(target)])?.truthy())
+        let r = self.call_trap(handler, &f, &[Value::Obj(target)])?.truthy();
+        if r != self.is_extensible(target)? {
+            return Err(self.type_error("proxy must report whether the object is extensible"));
+        }
+        Ok(r)
     }
 
     pub fn prevent_extensions(&mut self, o: Obj) -> Res<bool> {
@@ -154,7 +245,11 @@ impl Vm {
         }
         let (target, handler, f) = self.trap(o, k::PREVENT_EXTENSIONS)?;
         let Some(f) = f else { return self.prevent_extensions(target) };
-        Ok(self.call_trap(handler, &f, &[Value::Obj(target)])?.truthy())
+        let r = self.call_trap(handler, &f, &[Value::Obj(target)])?.truthy();
+        if r && self.is_extensible(target)? {
+            return Err(self.type_error("proxy cannot say this while the object is extensible"));
+        }
+        Ok(r)
     }
 
     pub fn proxy_call(&mut self, o: Obj, this: Value, args: Vec<Value>, new_target: Option<Obj>) -> Res {
@@ -165,7 +260,7 @@ impl Vm {
             if !self.is_constructor(&t) {
                 return Err(self.type_error("not a constructor"));
             }
-            let Some(f) = f else { return self.construct(&t, &args, Some(if n == o { target } else { n })) };
+            let Some(f) = f else { return self.construct(&t, &args, Some(n)) };
             let list = self.new_array(args);
             let r = self.call_trap(handler, &f, &[t, Value::Obj(list), Value::Obj(n)])?;
             return if let Value::Obj(_) = r {

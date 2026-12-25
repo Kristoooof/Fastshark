@@ -219,7 +219,7 @@ extern "C" fn push(vm: *mut Vm, o: u64, a: u64, b: u64) -> i64 {
     let vm = unsafe { &mut *vm };
     let o = Obj(o as u32);
     let object = vm.heap.get(o);
-    if object.shape == NO_SHAPE || !object.extensible {
+    if object.shape == NO_SHAPE || !object.extensible || vm.indexed_protos {
         return -1;
     }
     let Kind::Array(items) = vm.heap.kind_mut(o) else { return -1 };

@@ -497,6 +497,12 @@ pub enum Tag {
     Matches,
     /// `DisposableStack`: the list, and something more once it is closed.
     Disposer,
+    /// `FinalizationRegistry`: the function and a `WeakMap` with the tokens.
+    Registry,
+    /// `map` and the like of an iterator, see `builtins::helpers`.
+    Helper,
+    /// What `Iterator.from` makes: the iterator and its `next`.
+    Wrapped,
     AsyncDisposer,
 }
 

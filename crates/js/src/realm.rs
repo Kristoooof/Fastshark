@@ -76,6 +76,8 @@ pub enum Proto {
     SetIterator,
     StringIterator,
     RegExpStringIterator,
+    IteratorHelper,
+    WrappedIterator,
     Generator,
     AsyncGenerator,
     GeneratorFunction,

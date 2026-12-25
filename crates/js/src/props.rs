@@ -62,6 +62,43 @@ fn place(shape: u32, key: Key) -> usize {
     (shape.wrapping_mul(0x9E37_79B1) ^ key.number().wrapping_mul(0x85EB_CA77)) as usize >> 7 & (PLACES - 1)
 }
 
+impl Descriptor {
+    /// Fills in what is missing.
+    pub fn complete(&mut self) {
+        let no = Some(false);
+        if self.is_accessor() {
+            self.get = self.get.or(Some(None));
+            self.set = self.set.or(Some(None));
+        } else {
+            self.value.get_or_insert_default();
+            self.writable = self.writable.or(no);
+        }
+        self.enumerable = self.enumerable.or(no);
+        self.configurable = self.configurable.or(no);
+    }
+
+    /// Whether a property could be changed like this.
+    pub fn fits(&self, extensible: bool, old: Option<&Slot>) -> bool {
+        let Some(old) = old else { return extensible };
+        if old.flags.has(Flags::CONFIGURABLE) {
+            return true;
+        }
+        let same = |a: Option<bool>, f: Flags| a.is_none_or(|a| a == old.flags.has(f));
+        if self.configurable == Some(true) || !same(self.enumerable, Flags::ENUMERABLE) {
+            return false;
+        }
+        match &old.value {
+            Value::Accessor(g, s) => {
+                let is_data = self.value.is_some() || self.writable.is_some();
+                !is_data && self.get.is_none_or(|x| x == *g) && self.set.is_none_or(|x| x == *s)
+            }
+            _ if self.is_accessor() => false,
+            _ if old.flags.has(Flags::WRITABLE) => true,
+            v => self.writable != Some(true) && self.value.as_ref().is_none_or(|x| x.same_value(v)),
+        }
+    }
+}
+
 impl Vm {
     // ---- Own properties ----
 
@@ -110,7 +147,7 @@ impl Vm {
                 }
             }
             (Kind::Array(items), None) if key == k::LENGTH => {
-                let flags = Flags::NONE.set(Flags::WRITABLE, !self.heap.get(o).frozen);
+                let flags = Flags::NONE.set(Flags::WRITABLE, !self.length_is_fixed(o));
                 return Ok(Some(Slot { value: Value::from(self.sparse_length(o).max(items.len())), flags }));
             }
             (Kind::Primitive(Value::Str(s)), Some(i)) if (i as usize) < s.len() => {
@@ -177,7 +214,7 @@ impl Vm {
         if self.heap.proto(o) == proto {
             return Ok(true);
         }
-        if !self.heap.get(o).extensible {
+        if !self.heap.get(o).extensible || o == self.proto(crate::realm::Proto::Object) {
             return Ok(false);
         }
         let mut at = proto;
@@ -398,7 +435,9 @@ impl Vm {
                 items[i as usize] = v;
                 return Ok(true);
             }
-            (Kind::Array(_), None) if key == k::LENGTH => return self.set_length(o, &v),
+            (Kind::Array(_), None) if key == k::LENGTH => {
+                return self.define_length(o, &Descriptor { value: Some(v), ..Default::default() });
+            }
             (Kind::Namespace(_), _) => return Ok(false),
             _ => {}
         }
@@ -411,6 +450,18 @@ impl Vm {
         if !self.heap.get(o).extensible {
             return Ok(false);
         }
+        if key.as_index().is_some()
+            && (o == self.proto(crate::realm::Proto::Array) || o == self.proto(crate::realm::Proto::Object))
+        {
+            self.indexed_protos = true;
+        }
+        if matches!(self.heap.kind(o), Kind::Array(_))
+            && self.length_is_fixed(o)
+            && self.list_index(key).is_some_and(|i| self.length(o).is_ok_and(|n| i >= n))
+        {
+            return Ok(false);
+        }
+        let fixed = self.length_is_fixed(o);
         if let (Kind::Array(items) | Kind::Arguments(items), Some(i)) = (self.heap.kind_mut(o), key.as_index()) {
             let i = i as usize;
             if flags == Flags::ALL && i < items.len() + MAX_GAP {
@@ -425,16 +476,14 @@ impl Vm {
                 return Ok(true);
             }
             let length = items.len().max(i + 1).max(self.sparse_length(o));
-            self.heap.make_dictionary(o);
-            self.heap.put(o, k::SPARSE, Value::from(length), Flags::NONE);
+            self.set_sparse(o, length, fixed);
         }
         self.heap.put(o, key, v, flags);
         if matches!(self.heap.kind(o), Kind::Array(_)) && key.as_index().is_none() && !self.is_symbol(key) {
             // The highest indices of all are kept like names.
             let n = self.heap.atoms.text(key).to_text().parse::<u32>().unwrap_or(0) as usize;
             if n >= 1 << 31 && n < u32::MAX as usize && n >= self.length(o)? {
-                self.heap.make_dictionary(o);
-                self.heap.put(o, k::SPARSE, Value::from(n + 1), Flags::NONE);
+                self.set_sparse(o, n + 1, false);
             }
         }
         Ok(true)
@@ -448,43 +497,104 @@ impl Vm {
         self.to_length(&v)
     }
 
-    /// `array.length = v`
-    fn set_length(&mut self, o: Obj, v: &Value) -> Res<bool> {
-        let n = self.to_number(v)?;
-        if !(0.0..=4294967295.0).contains(&n) || n.fract() != 0.0 {
-            return Err(self.range_error("Invalid array length"));
+    /// Whether `length` cannot be changed any more.
+    fn length_is_fixed(&self, o: Obj) -> bool {
+        let object = self.heap.get(o);
+        object.frozen
+            || object.shape == NO_SHAPE && self.heap.find(o, k::SPARSE).is_some_and(|s| s.flags.has(Flags::ENUMERABLE))
+    }
+
+    fn set_sparse(&mut self, o: Obj, n: usize, fixed: bool) {
+        self.heap.make_dictionary(o);
+        let flags = Flags::NONE.set(Flags::ENUMERABLE, fixed);
+        self.heap.put(o, k::SPARSE, Value::from(n), flags);
+    }
+
+    /// The place in a list that a key means. High ones are kept like names.
+    fn list_index(&self, key: Key) -> Option<usize> {
+        if let Some(i) = key.as_index() {
+            return Some(i as usize);
         }
-        let n = n as usize;
-        if self.heap.get(o).frozen {
-            return Ok(false);
+        if (key.number() as usize) < crate::realm::NAMES.len() || self.is_symbol(key) {
+            return None;
         }
-        let had = self.length(o)?;
-        let sparse = self.sparse_length(o) > 0;
-        let Kind::Array(items) = self.heap.kind_mut(o) else { return Ok(true) };
-        if n <= items.len() {
-            items.truncate(n);
-            if sparse {
-                let gone: Vec<Key> = self.heap.keys(o).into_iter().map(|e| e.0).collect();
-                gone.into_iter().filter(|k| k.as_index().is_some()).for_each(|k| self.heap.remove(o, k));
-                self.heap.remove(o, k::SPARSE);
+        let text = self.heap.atoms.text(key);
+        if text.len() != 10 || !(49..58).contains(&text.unit(0)) {
+            return None;
+        }
+        text.to_text().parse::<u32>().ok().filter(|n| *n < u32::MAX).map(|n| n as usize)
+    }
+
+    /// `ArraySetLength` of the standard.
+    fn define_length(&mut self, o: Obj, d: &Descriptor) -> Res<bool> {
+        let odd = d.configurable == Some(true) || d.enumerable == Some(true) || d.is_accessor();
+        let Some(v) = &d.value else {
+            let fixed = self.length_is_fixed(o);
+            if odd || fixed && d.writable == Some(true) {
+                return Ok(false);
+            }
+            if d.writable == Some(false) && !fixed {
+                let n = self.length(o)?;
+                self.set_sparse(o, n, true);
             }
             return Ok(true);
+        };
+        // The standard asks twice.
+        let n = f64::from(crate::convert::to_int32(self.to_number(v)?) as u32);
+        if n != self.to_number(v)? {
+            return Err(self.range_error("Invalid array length"));
         }
-        if n < items.len() + MAX_GAP && !sparse {
+        let (n, had, fixed) = (n as usize, self.length(o)?, self.length_is_fixed(o));
+        if odd || fixed && (d.writable == Some(true) || n != had) {
+            return Ok(false);
+        }
+        let done = n == had || self.set_length(o, n);
+        if d.writable == Some(false) && !fixed {
+            let n = self.length(o)?;
+            self.set_sparse(o, n, true);
+        }
+        Ok(done)
+    }
+
+    /// Returns false if an element cannot go away. It stays then, with all
+    /// before it.
+    fn set_length(&mut self, o: Obj, mut n: usize) -> bool {
+        let sealed = self.heap.get(o).sealed;
+        let sparse = self.sparse_length(o) > 0;
+        let wanted = n;
+        if sparse {
+            for (key, flags) in self.heap.keys(o) {
+                if !flags.has(Flags::CONFIGURABLE) || sealed {
+                    n = self.list_index(key).map_or(n, |i| n.max(i + 1));
+                }
+            }
+        }
+        let Kind::Array(items) = self.heap.kind_mut(o) else { return true };
+        if sealed && let Some(last) = items.iter().rposition(|v| !v.is_empty()) {
+            n = n.max(last + 1);
+        }
+        let have = items.len();
+        items.truncate(n);
+        if n > have && n < have + MAX_GAP && !sparse {
             items.resize(n, Value::Empty);
             self.heap.debt += n * size_of::<Value>();
-            return Ok(true);
+            return true;
         }
-        if n < had {
+        if sparse {
             for (key, _) in self.heap.keys(o) {
-                if key.as_index().is_some_and(|i| i as usize >= n) {
+                if self.list_index(key).is_some_and(|i| i >= n) {
                     self.heap.remove(o, key);
                 }
             }
         }
-        self.heap.make_dictionary(o);
-        self.heap.put(o, k::SPARSE, Value::from(n), Flags::NONE);
-        Ok(true)
+        if n <= have {
+            if sparse {
+                self.heap.remove(o, k::SPARSE);
+            }
+        } else {
+            self.set_sparse(o, n, false);
+        }
+        n == wanted
     }
 
     /// `Object.defineProperty`. Returns false if it was refused.
@@ -502,6 +612,9 @@ impl Vm {
                 self.typed_set(o, i, v)?;
             }
             return Ok(true);
+        }
+        if key == k::LENGTH && matches!(self.heap.kind(o), Kind::Array(_)) {
+            return self.define_length(o, d);
         }
         let old = self.get_own(o, key)?;
         let Some(old) = old else {
@@ -529,20 +642,11 @@ impl Vm {
                 && d.value.as_ref().is_none_or(|v| v.same_value(&old.value)));
         }
         if !old.flags.has(Flags::CONFIGURABLE) {
-            let same = |a: Option<bool>, f: Flags| a.is_none_or(|a| a == old.flags.has(f));
-            if d.configurable == Some(true) || !same(d.enumerable, Flags::ENUMERABLE) {
+            if !d.fits(true, Some(&old)) {
                 return Ok(false);
             }
-            if d.is_accessor() {
-                let Value::Accessor(g, s) = old.value else { return Ok(false) };
-                return Ok(d.get.is_none_or(|x| x == g) && d.set.is_none_or(|x| x == s));
-            }
-            if was_accessor {
-                return Ok(d.value.is_none() && d.writable.is_none());
-            }
-            if !old.flags.has(Flags::WRITABLE) {
-                let same_value = d.value.as_ref().is_none_or(|v| v.same_value(&old.value));
-                return Ok(d.writable != Some(true) && same_value);
+            if was_accessor || !old.flags.has(Flags::WRITABLE) {
+                return Ok(true);
             }
         }
         let mut flags = old.flags;
@@ -573,13 +677,6 @@ impl Vm {
             }
         }
         match (self.heap.kind(o), key.as_index()) {
-            (Kind::Array(_), None) if key == k::LENGTH => {
-                let done = self.set_length(o, &value)?;
-                if !flags.has(Flags::WRITABLE) {
-                    self.heap.get_mut(o).extensible = false;
-                }
-                return Ok(done);
-            }
             (Kind::Array(items) | Kind::Arguments(items), Some(i)) if (i as usize) < items.len() => {
                 if flags != self.element_flags(o) {
                     // One special element: it becomes an ordinary property.
@@ -601,6 +698,7 @@ impl Vm {
     fn define_odd_element(&mut self, o: Obj, i: usize, value: Value, flags: Flags) -> Res<bool> {
         let length = self.length(o)?;
         let normal = self.element_flags(o);
+        let fixed = self.length_is_fixed(o);
         let (Kind::Array(items) | Kind::Arguments(items)) = self.heap.kind_mut(o) else { return Ok(true) };
         let moved = items.split_off(i);
         self.heap.make_dictionary(o);
@@ -612,7 +710,7 @@ impl Vm {
                 _ => self.heap.put(o, key, v, normal),
             }
         }
-        self.heap.put(o, k::SPARSE, Value::from(length), Flags::NONE);
+        self.set_sparse(o, length, fixed);
         Ok(true)
     }
 
@@ -639,7 +737,7 @@ impl Vm {
             return Ok(false);
         }
         if let (Kind::Array(items) | Kind::Arguments(items), Some(i)) = (self.heap.kind_mut(o), key.as_index())
-            && let Some(v) = items.get_mut(i as usize)
+            && let Some(v) = items.get_mut(i as usize).filter(|v| !v.is_empty())
         {
             *v = Value::Empty;
             return Ok(true);
@@ -675,6 +773,16 @@ impl Vm {
         }
         let rest = named.iter().filter(|(key, _)| key.as_index().is_none() && *key != k::SPARSE);
         out.extend(rest.map(|e| e.0));
+        if matches!(self.heap.kind(o), Kind::Function(_)) {
+            // These are made late, but were always there.
+            out.sort_by_key(|key| match *key {
+                _ if key.as_index().is_some() => 0,
+                k::LENGTH => 1,
+                k::NAME => 2,
+                k::PROTOTYPE => 3,
+                _ => 4,
+            });
+        }
         Ok(out)
     }
 
@@ -1316,7 +1424,10 @@ impl Vm {
                 if i > count || i < count && items[i].is_empty() || i == count && !object.extensible {
                     return false;
                 }
-                // Somebody may have defined setters for numbers; nobody does.
+                // Somebody may have defined setters for numbers.
+                if i == count && (self.indexed_protos || o == self.protos[crate::realm::Proto::Array as usize]) {
+                    return false;
+                }
                 let v = v.clone();
                 if i == count {
                     if object.shape == NO_SHAPE {

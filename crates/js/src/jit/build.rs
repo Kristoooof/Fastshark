@@ -2923,7 +2923,10 @@ impl<'a, 'b> Builder<'a, 'b> {
             _ => 1,
         };
         if argc != needed
-            || matches!(known, Known::TypedLen | Known::IterNext | Known::GeneratorNext | Known::MatchNext)
+            || matches!(
+                known,
+                Known::TypedLen | Known::IterNext | Known::GeneratorNext | Known::MatchNext | Known::HelperNext
+            )
         {
             return false;
         }
@@ -3036,7 +3039,9 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let (x, y) = (self.wrap(a), self.wrap(b));
                 V::Int(self.b.ins().imul(x, y))
             }
-            Known::TypedLen | Known::IterNext | Known::GeneratorNext | Known::MatchNext => V::Const(0),
+            Known::TypedLen | Known::IterNext | Known::GeneratorNext | Known::MatchNext | Known::HelperNext => {
+                V::Const(0)
+            }
             Known::Of(f) => {
                 let x = self.num(a);
                 let f = self.b.ins().iconst(I64, f as *const () as i64);

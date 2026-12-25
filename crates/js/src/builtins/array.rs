@@ -2,13 +2,14 @@ use crate::heap::Flags;
 use crate::object::*;
 use crate::props::Descriptor;
 use crate::realm::{Proto, k};
-use crate::value::{Obj, Str, Value};
+use crate::value::{Key, Obj, Str, Value};
 use crate::vm::{Call, Vm};
 
 pub fn install(vm: &mut Vm) {
     let c = vm.constructor("Array", 1, construct, Proto::Array);
-    vm.methods(c, &[("isArray", 1, is_array), ("of", 0, of), ("from", 1, from)]);
+    vm.methods(c, &[("isArray", 1, is_array), ("of", 0, of), ("from", 1, from), ("fromAsync", 1, from_async)]);
     vm.accessor(c, k::SPECIES, "[Symbol.species]", super::return_this, None);
+    vm.array_species = vm.heap.find(c, k::SPECIES).map(|s| s.value).unwrap_or_default();
     let p = vm.proto(Proto::Array);
     vm.methods(
         p,
@@ -81,6 +82,10 @@ pub fn install(vm: &mut Vm) {
     vm.heap.put(p, k::UNSCOPABLES, Value::Obj(hidden), Flags::CONFIGURABLE);
 }
 
+/// The largest length of a list, and of something like a list.
+const MAX_LIST: usize = u32::MAX as usize;
+const MAX_LENGTH: usize = (1 << 53) - 1;
+
 fn construct(vm: &mut Vm, c: Call) -> Res {
     let o = vm.new_for(c, Proto::Array, Kind::Array(Vec::new()))?;
     if let (1, Value::Num(n)) = (c.argc, vm.arg(c, 0)) {
@@ -106,32 +111,194 @@ pub fn is_array_value(vm: &Vm, v: &Value) -> bool {
     }
 }
 
+/// The same; proxies that were revoked cannot tell.
+pub fn is_list(vm: &mut Vm, v: &Value) -> Res<bool> {
+    let mut at = v.as_obj();
+    while let Some(o) = at {
+        at = match vm.heap.kind(o) {
+            Kind::Array(_) => return Ok(true),
+            Kind::Proxy(Some((t, _)), _) => Some(*t),
+            Kind::Proxy(None, _) => return Err(vm.type_error("Cannot use a proxy that has been revoked")),
+            _ => None,
+        };
+    }
+    Ok(false)
+}
+
 fn is_array(vm: &mut Vm, c: Call) -> Res {
-    Ok(Value::Bool(is_array_value(vm, &vm.arg(c, 0))))
+    let v = vm.arg(c, 0);
+    is_list(vm, &v).map(Value::Bool)
+}
+
+// ---- New lists ----
+
+/// Where the result of a method goes.
+#[derive(Clone, Copy)]
+struct Target {
+    o: Obj,
+    /// A new list of ours: nobody else knows it.
+    ours: bool,
+}
+
+impl Target {
+    fn list(vm: &mut Vm, n: usize) -> Res<Target> {
+        if n > MAX_LIST {
+            return Err(vm.range_error("Invalid array length"));
+        }
+        Ok(Target { o: vm.new_array(Vec::new()), ours: true })
+    }
+
+    fn made(vm: &mut Vm, f: &Value, args: &[Value]) -> Res<Target> {
+        match vm.construct(f, args, None)? {
+            Value::Obj(o) => Ok(Target { o, ours: false }),
+            _ => Err(vm.type_error("the constructor has not made an object")),
+        }
+    }
+
+    /// `ArraySpeciesCreate` of the standard.
+    fn like(vm: &mut Vm, o: Obj, n: usize) -> Res<Target> {
+        if !is_list(vm, &Value::Obj(o))? {
+            return Target::list(vm, n);
+        }
+        let array = vm.proto(Proto::Array);
+        let own = vm.heap.find(array, k::CONSTRUCTOR).map(|s| s.value).unwrap_or_default();
+        let mut f = vm.get(o, k::CONSTRUCTOR)?;
+        if f.strict_eq(&own) && vm.array_species_is_usual(&own) {
+            return Target::list(vm, n);
+        }
+        if vm.is_constructor(&f) && vm.is_foreign(&f, Proto::Array) {
+            f = Value::Undefined;
+        }
+        if let Value::Obj(x) = f {
+            f = vm.get(x, k::SPECIES)?;
+            if matches!(f, Value::Null) {
+                f = Value::Undefined;
+            }
+        }
+        if f.is_undefined() || f.strict_eq(&own) && vm.is_usual(&f, Proto::Array) {
+            return Target::list(vm, n);
+        }
+        if !vm.is_constructor(&f) {
+            return Err(vm.type_error("object.constructor[Symbol.species] is not a constructor"));
+        }
+        Target::made(vm, &f, &[Value::from(n)])
+    }
+
+    fn put(self, vm: &mut Vm, i: usize, v: Value) -> Res<()> {
+        if self.ours
+            && let Kind::Array(items) = vm.heap.kind_mut(self.o)
+            && i < items.len() + (1 << 16)
+        {
+            items.resize(i.max(items.len()), Value::Empty);
+            if i < items.len() {
+                items[i] = v
+            } else {
+                items.push(v)
+            }
+            vm.heap.debt += size_of::<Value>();
+            return Ok(());
+        }
+        let key = vm.index_key(i);
+        define(vm, self.o, key, v)
+    }
+
+    /// Several at once, where nobody can notice.
+    fn put_all(self, vm: &mut Vm, i: usize, new: Vec<Value>) -> Res<()> {
+        vm.heap.debt += new.len() * size_of::<Value>();
+        if self.ours
+            && let Kind::Array(items) = vm.heap.kind_mut(self.o)
+            && i == items.len()
+        {
+            items.extend(new);
+            return Ok(());
+        }
+        for (n, v) in new.into_iter().enumerate() {
+            if !v.is_empty() {
+                self.put(vm, i + n, v)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self, vm: &mut Vm, n: usize) -> Res {
+        if !self.ours || vm.length(self.o)? != n {
+            vm.put(self.o, k::LENGTH, Value::from(n))?;
+        }
+        Ok(Value::Obj(self.o))
+    }
+}
+
+fn define(vm: &mut Vm, o: Obj, key: Key, v: Value) -> Res<()> {
+    if vm.define(o, key, &Descriptor::data(v, Flags::ALL))? {
+        return Ok(());
+    }
+    Err(vm.type_error("Cannot add a property, object is not extensible"))
+}
+
+fn remove(vm: &mut Vm, o: Obj, i: usize) -> Res<()> {
+    let key = vm.index_key(i);
+    if vm.delete(o, key)? { Ok(()) } else { Err(vm.type_error("Cannot delete a property of this object")) }
+}
+
+fn store(vm: &mut Vm, o: Obj, i: usize, v: Value) -> Res<()> {
+    let key = vm.index_key(i);
+    vm.put(o, key, v)
+}
+
+/// An element, if there is one here or in the prototypes.
+fn element(vm: &mut Vm, o: Obj, i: usize) -> Res<Option<Value>> {
+    if let Kind::Array(items) = vm.heap.kind(o)
+        && let Some(v) = items.get(i)
+    {
+        if !v.is_empty() {
+            return Ok(Some(v.clone()));
+        }
+        if holes_are_empty(vm, o) {
+            return Ok(None);
+        }
+    }
+    let key = vm.index_key(i);
+    if vm.has(o, key)? { vm.get(o, key).map(Some) } else { Ok(None) }
+}
+
+/// Whether a missing element is not found in a prototype either.
+fn holes_are_empty(vm: &Vm, o: Obj) -> bool {
+    !vm.indexed_protos
+        && vm.heap.get(o).shape != crate::heap::NO_SHAPE
+        && vm.heap.proto(o) == Some(vm.proto(Proto::Array))
+}
+
+/// All elements, if this is an ordinary list of `n`, where nobody notices
+/// that they are read.
+fn quick_items(vm: &Vm, o: Obj, n: usize) -> Option<&[Value]> {
+    match vm.heap.kind(o) {
+        Kind::Array(items) if items.len() == n && (holes_are_empty(vm, o) || !items.iter().any(Value::is_empty)) => {
+            Some(items)
+        }
+        _ => None,
+    }
+}
+
+/// Whether the elements can be moved around without asking anybody.
+fn is_free(vm: &Vm, o: Obj) -> bool {
+    let object = vm.heap.get(o);
+    object.shape != crate::heap::NO_SHAPE
+        && !object.sealed
+        && object.extensible
+        && !vm.indexed_protos
+        && matches!(object.kind, Kind::Array(_))
 }
 
 fn of(vm: &mut Vm, c: Call) -> Res {
-    let items = vm.args(c).to_vec();
-    let this = vm.this(c);
-    let array = vm.proto(Proto::Array);
-    let own = vm.heap.find(array, k::CONSTRUCTOR).is_some_and(|s| s.value.strict_eq(&this));
-    if own || !vm.is_constructor(&this) {
-        return Ok(Value::Obj(vm.new_array(items)));
-    }
-    let o = vm.construct(&this, &[Value::from(items.len())], None)?;
-    fill_other(vm, o, items)
-}
-
-/// Stores a list in an object that some constructor made.
-fn fill_other(vm: &mut Vm, o: Value, items: Vec<Value>) -> Res {
-    let Value::Obj(target) = o else { return Err(vm.type_error("not an object")) };
-    let n = items.len();
-    for (i, v) in items.into_iter().enumerate() {
-        let key = vm.index_key(i);
-        vm.define(target, key, &Descriptor::data(v, Flags::ALL))?;
-    }
-    vm.put(target, k::LENGTH, Value::from(n))?;
-    Ok(o)
+    let (this, all) = (vm.this(c), vm.args(c).to_vec());
+    let n = all.len();
+    let out = if vm.is_constructor(&this) && !vm.is_usual(&this, Proto::Array) {
+        Target::made(vm, &this, &[Value::from(n)])?
+    } else {
+        Target::list(vm, n)?
+    };
+    out.put_all(vm, 0, all)?;
+    out.finish(vm, n)
 }
 
 fn from(vm: &mut Vm, c: Call) -> Res {
@@ -144,70 +311,175 @@ fn from(vm: &mut Vm, c: Call) -> Res {
         let what = vm.display(&source);
         return Err(vm.type_error(&format!("{what} is not iterable")));
     }
-    let out = vm.new_array(Vec::new());
-    let add = |vm: &mut Vm, v: Value, i: usize| -> Res<()> {
-        let v = if mapping { vm.call(&f, receiver.clone(), &[v, Value::from(i)])? } else { v };
-        if let Kind::Array(items) = vm.heap.kind_mut(out) {
-            items.push(v);
-            vm.heap.debt += size_of::<Value>();
-        }
-        Ok(())
+    let foreign = vm.is_constructor(&this) && !vm.is_usual(&this, Proto::Array);
+    let map = |vm: &mut Vm, v: Value, i: usize| {
+        if mapping { vm.call(&f, receiver.clone(), &[v, Value::from(i)]) } else { Ok(v) }
     };
-    if vm.get_v(&source, k::ITERATOR)?.is_nullish() {
+    let iterate = vm.get_v(&source, k::ITERATOR)?;
+    if iterate.is_nullish() {
         let o = vm.to_object(&source)?;
         let n = vm.length(o)?;
+        let out = if foreign { Target::made(vm, &this, &[Value::from(n)])? } else { Target::list(vm, n)? };
         for i in 0..n {
             vm.breathe()?;
             let v = vm.get_index(o, i)?;
-            add(vm, v, i)?;
+            let v = map(vm, v, i)?;
+            out.put(vm, i, v)?;
         }
-    } else {
-        let mut i = 0;
-        vm.iterate(&source, |vm, v| {
-            add(vm, v, i)?;
-            i += 1;
-            Ok(true)
-        })?;
+        return out.finish(vm, n);
     }
-    let array = vm.proto(Proto::Array);
-    let own = vm.heap.find(array, k::CONSTRUCTOR).is_some_and(|s| s.value.strict_eq(&this));
-    if own || !vm.is_constructor(&this) {
-        return Ok(Value::Obj(out));
-    }
-    let items = vm.array_items(&Value::Obj(out));
-    let o = vm.construct(&this, &[], None)?;
-    fill_other(vm, o, items)
-}
-
-/// Whether an array is a plain list without holes, so that shortcuts give the
-/// same result as the long way.
-fn plain(vm: &Vm, o: Obj) -> bool {
-    let object = vm.heap.get(o);
-    object.shape != crate::heap::NO_SHAPE
-        && !object.frozen
-        && object.extensible
-        && matches!(&object.kind, Kind::Array(items) if !items.iter().any(Value::is_empty))
-}
-
-/// A new list for the result of a method; subclasses get one of theirs.
-fn species(vm: &mut Vm, o: Obj, items: Vec<Value>) -> Res {
-    if !is_array_value(vm, &Value::Obj(o)) {
-        return Ok(Value::Obj(vm.new_array(items)));
-    }
-    let array = vm.proto(Proto::Array);
-    let own = vm.heap.find(array, k::CONSTRUCTOR).map(|s| s.value).unwrap_or_default();
-    let mut constructor = vm.get(o, k::CONSTRUCTOR)?;
-    if !constructor.strict_eq(&own)
-        && let Value::Obj(x) = constructor
+    let out = if foreign { Target::made(vm, &this, &[])? } else { Target::list(vm, 0)? };
+    if let Value::Obj(o) = source
+        && let (false, Some(items)) = (mapping, vm.plain_items(o))
     {
-        constructor = vm.get(x, k::SPECIES)?;
+        let n = items.len();
+        out.put_all(vm, 0, items)?;
+        return out.finish(vm, n);
     }
-    if constructor.is_nullish() || constructor.strict_eq(&own) || !vm.is_constructor(&constructor) {
-        return Ok(Value::Obj(vm.new_array(items)));
+    let i = vm.iterator_from(&source, &iterate)?;
+    let next = vm.get_v(&i, k::NEXT)?;
+    let mut n = 0;
+    while let Some(v) = vm.iterator_step(&i, &next)? {
+        if let Err(e) = map(vm, v, n).and_then(|v| out.put(vm, n, v)) {
+            vm.keep(e.clone());
+            let _ = vm.close_iterator(&i);
+            return Err(e);
+        }
+        n += 1;
     }
-    let made = vm.construct(&constructor, &[Value::Num(0.0)], None)?;
-    fill_other(vm, made, items)
+    out.finish(vm, n)
 }
+
+/// `Array.fromAsync` is much easier to read like this. What it uses comes in
+/// as arguments, so that scripts cannot replace it.
+const FROM_ASYNC: &str =
+    "(function (isConstructor, method, open, call, isObject, fail, define, setLength, like, async, sync) {
+    return async function (C, items, f, self) {
+        if (f !== undefined && typeof f !== 'function') fail('the function to map with is not a function');
+        const byAsync = method(items, async);
+        const bySync = byAsync === undefined ? method(items, sync) : undefined;
+        let k = 0;
+        if (byAsync === undefined && bySync === undefined) {
+            const source = like(items), n = source.n, A = isConstructor(C) ? new C(n) : like.list(n);
+            for (; k < n; k++) {
+                let v = await source.o[k];
+                if (f !== undefined) v = await call(f, self, v, k);
+                define(A, k, v);
+            }
+            setLength(A, n);
+            return A;
+        }
+        const A = isConstructor(C) ? new C() : [];
+        const i = open(items, byAsync, bySync);
+        for (;; k++) {
+            const r = await call(i.next, i.iterator);
+            if (!isObject(r)) fail('Iterator result is not an object');
+            if (r.done) {
+                setLength(A, k);
+                return A;
+            }
+            let v = r.value;
+            try {
+                if (f !== undefined) v = await call(f, self, v, k);
+                define(A, k, v);
+            } catch (e) {
+                try {
+                    const f = method(i.iterator, 'return');
+                    if (f !== undefined) await call(f, i.iterator);
+                } catch {}
+                throw e;
+            }
+        }
+    };
+})";
+
+fn from_async(vm: &mut Vm, c: Call) -> Res {
+    let f = match vm.from_async {
+        Some(f) => f,
+        None => {
+            let source = crate::code::Source::new("Array.fromAsync", FROM_ASYNC);
+            let code = vm.compile(&source, false)?;
+            let make = vm.run_code(&code)?;
+            let like = vm.native("", 0, |vm, c| {
+                let v = vm.arg(c, 0);
+                let (o, out) = (vm.to_object(&v)?, vm.plain_object());
+                let n = vm.length(o)?;
+                for (name, v) in [("o", Value::Obj(o)), ("n", Value::from(n))] {
+                    let key = vm.heap.key(name);
+                    vm.heap.put(out, key, v, Flags::ALL);
+                }
+                Ok(Value::Obj(out))
+            });
+            vm.method(like, "list", 0, |vm, c| {
+                let n = vm.arg(c, 0);
+                let n = vm.to_number(&n)? as usize;
+                Target::list(vm, n).map(|t| Value::Obj(t.o))
+            });
+            let mut args: Vec<Value> = Vec::new();
+            let natives: [Native; 8] = [
+                |vm, c| Ok(Value::Bool(vm.is_constructor(&vm.arg(c, 0)))),
+                |vm, c| {
+                    let (v, key) = (vm.arg(c, 0), vm.arg(c, 1));
+                    let key = vm.to_key(&key)?;
+                    let f = vm.get_v(&v, key)?;
+                    if f.is_nullish() {
+                        return Ok(Value::Undefined);
+                    }
+                    if vm.is_callable(&f) { Ok(f) } else { Err(vm.type_error("the method is not a function")) }
+                },
+                |vm, c| {
+                    let (v, by_async, by_sync) = (vm.arg(c, 0), vm.arg(c, 1), vm.arg(c, 2));
+                    let is_async = !by_async.is_undefined();
+                    let i = vm.iterator_from(&v, if is_async { &by_async } else { &by_sync })?;
+                    let mut next = vm.get_v(&i, k::NEXT)?;
+                    let mut i = i;
+                    if !is_async {
+                        (i, next) = vm.wait_for_values(i, next);
+                    }
+                    let out = vm.plain_object();
+                    for (name, v) in [("iterator", i), ("next", next)] {
+                        let key = vm.heap.key(name);
+                        vm.heap.put(out, key, v, Flags::ALL);
+                    }
+                    Ok(Value::Obj(out))
+                },
+                |vm, c| {
+                    let (f, this) = (vm.arg(c, 0), vm.arg(c, 1));
+                    let args = vm.args(c).get(2..).unwrap_or_default().to_vec();
+                    vm.call(&f, this, &args)
+                },
+                |vm, c| Ok(Value::Bool(matches!(vm.arg(c, 0), Value::Obj(_)))),
+                |vm, c| {
+                    let m = vm.arg(c, 0);
+                    let m = vm.display(&m);
+                    Err(vm.type_error(&m))
+                },
+                |vm, c| {
+                    let (Value::Obj(o), key, v) = (vm.arg(c, 0), vm.arg(c, 1), vm.arg(c, 2)) else {
+                        return Err(vm.type_error("the constructor has not made an object"));
+                    };
+                    let key = vm.to_key(&key)?;
+                    define(vm, o, key, v).map(|()| Value::Undefined)
+                },
+                |vm, c| {
+                    let (o, n) = (vm.arg(c, 0), vm.arg(c, 1));
+                    vm.assign(&o, k::LENGTH, n, true).map(|()| Value::Undefined)
+                },
+            ];
+            for f in natives {
+                args.push(Value::Obj(vm.native("", 0, f)));
+            }
+            args.extend([Value::Obj(like), Value::Sym(k::ASYNC_ITERATOR), Value::Sym(k::ITERATOR)]);
+            let Value::Obj(f) = vm.call(&make, Value::Undefined, &args)? else { return Ok(Value::Undefined) };
+            vm.from_async = Some(f);
+            f
+        }
+    };
+    let args = [vm.this(c), vm.arg(c, 0), vm.arg(c, 1), vm.arg(c, 2)];
+    vm.call(&Value::Obj(f), Value::Undefined, &args)
+}
+
+// ---- Methods ----
 
 fn at(vm: &mut Vm, c: Call) -> Res {
     let o = vm.this_object(c)?;
@@ -219,36 +491,49 @@ fn at(vm: &mut Vm, c: Call) -> Res {
 
 fn concat(vm: &mut Vm, c: Call) -> Res {
     let o = vm.this_object(c)?;
-    let mut out: Vec<Value> = Vec::new();
+    let out = Target::like(vm, o, 0)?;
+    let mut n = 0;
     for i in 0..=c.argc {
         let v = if i == 0 { Value::Obj(o) } else { vm.arg(c, i - 1) };
-        let mut spread = is_array_value(vm, &v);
         if let Value::Obj(x) = v {
             let s = vm.get(x, k::IS_CONCAT_SPREADABLE)?;
-            if !s.is_undefined() {
-                spread = s.truthy();
-            }
+            let spread = if s.is_undefined() { is_list(vm, &v)? } else { s.truthy() };
             if spread {
-                let more = if let Kind::Array(items) = vm.heap.kind(x) { items.len() } else { 0 };
-                vm.has_room(out.len() + more)?;
-                if let Kind::Array(items) = vm.heap.kind(x) {
-                    out.extend_from_slice(items);
-                    continue;
+                let more = vm.length(x)?;
+                if n + more > MAX_LENGTH {
+                    return Err(vm.type_error("the list would be too long"));
                 }
-                let n = vm.length(x)?;
-                for i in 0..n {
-                    vm.breathe()?;
-                    let key = vm.index_key(i);
-                    let v = if vm.has(x, key)? { vm.get(x, key)? } else { Value::Empty };
-                    out.push(v);
+                if let Some(items) = quick_items(vm, x, more) {
+                    let items = items.to_vec();
+                    vm.has_room(n + more)?;
+                    out.put_all(vm, n, items)?;
+                } else {
+                    for i in 0..more {
+                        vm.breathe()?;
+                        if let Some(v) = element(vm, x, i)? {
+                            out.put(vm, n + i, v)?;
+                        }
+                    }
                 }
+                n += more;
                 continue;
             }
         }
-        out.push(v);
+        if n >= MAX_LENGTH {
+            return Err(vm.type_error("the list would be too long"));
+        }
+        out.put(vm, n, v)?;
+        n += 1;
     }
-    vm.heap.debt += out.len() * size_of::<Value>();
-    species(vm, o, out)
+    out.finish(vm, n)
+}
+
+/// Moves an element, or its absence.
+fn transfer(vm: &mut Vm, o: Obj, from: usize, to: usize) -> Res<()> {
+    match element(vm, o, from)? {
+        Some(v) => store(vm, o, to, v),
+        None => remove(vm, o, to),
+    }
 }
 
 fn copy_within(vm: &mut Vm, c: Call) -> Res {
@@ -259,51 +544,43 @@ fn copy_within(vm: &mut Vm, c: Call) -> Res {
     let from = vm.to_position(&from, n, 0)?;
     let end = vm.to_position(&end, n, n)?;
     let count = end.saturating_sub(from).min(n - to);
-    let mut moved = Vec::with_capacity(count);
+    let backwards = from < to && to < from + count;
     for i in 0..count {
         vm.breathe()?;
-        let key = vm.index_key(from + i);
-        moved.push(if vm.has(o, key)? { Some(vm.get(o, key)?) } else { None });
-    }
-    for (i, v) in moved.into_iter().enumerate() {
-        let key = vm.index_key(to + i);
-        match v {
-            Some(v) => vm.put(o, key, v)?,
-            None => drop(vm.delete(o, key)?),
-        }
+        let i = if backwards { count - 1 - i } else { i };
+        transfer(vm, o, from + i, to + i)?;
     }
     Ok(Value::Obj(o))
 }
 
 /// Calls the function in the first argument for every element there is.
-fn each(vm: &mut Vm, c: Call, mut f: impl FnMut(&mut Vm, usize, Value, Value) -> Res<bool>) -> Res<Obj> {
-    let o = vm.this_object(c)?;
-    let n = vm.length(o)?;
-    let (callback, this) = (vm.callback(c, 0)?, vm.arg(c, 1));
-    vm.many_calls(&callback, this, |vm, calls| {
+fn each_of(
+    vm: &mut Vm,
+    c: Call,
+    o: Obj,
+    n: usize,
+    f: &Value,
+    mut take: impl FnMut(&mut Vm, usize, Value, Value) -> Res<bool>,
+) -> Res<()> {
+    let this = vm.arg(c, 1);
+    vm.many_calls(f, this, |vm, calls| {
         for i in 0..n {
             vm.breathe()?;
-            let quick = match vm.heap.kind(o) {
-                Kind::Array(items) => items.get(i).filter(|v| !v.is_empty()).cloned(),
-                _ => None,
-            };
-            let v = match quick {
-                Some(v) => v,
-                None => {
-                    let key = vm.index_key(i);
-                    if !vm.has(o, key)? {
-                        continue;
-                    }
-                    vm.get(o, key)?
-                }
-            };
+            let Some(v) = element(vm, o, i)? else { continue };
             let r = vm.call_next(calls, &[v.clone(), Value::from(i), Value::Obj(o)])?;
-            if !f(vm, i, v, r)? {
+            if !take(vm, i, v, r)? {
                 break;
             }
         }
-        Ok(o)
+        Ok(())
     })
+}
+
+fn each(vm: &mut Vm, c: Call, take: impl FnMut(&mut Vm, usize, Value, Value) -> Res<bool>) -> Res<()> {
+    let o = vm.this_object(c)?;
+    let n = vm.length(o)?;
+    let f = vm.callback(c, 0)?;
+    each_of(vm, c, o, n, &f, take)
 }
 
 fn for_each(vm: &mut Vm, c: Call) -> Res {
@@ -329,45 +606,29 @@ fn every(vm: &mut Vm, c: Call) -> Res {
     Ok(Value::Bool(all))
 }
 
-/// Collects results where the garbage collector sees them.
-fn gather(vm: &mut Vm, a: Obj, v: Value) {
-    if let Kind::Array(items) = vm.heap.kind_mut(a) {
-        items.push(v);
-        vm.heap.debt += size_of::<Value>();
-    }
-}
-
-fn taken(vm: &mut Vm, a: Obj) -> Vec<Value> {
-    if let Kind::Array(items) = vm.heap.kind_mut(a) { std::mem::take(items) } else { Vec::new() }
-}
-
 fn filter(vm: &mut Vm, c: Call) -> Res {
-    let out = vm.new_array(Vec::new());
-    let o = each(vm, c, |vm, _, v, r| {
+    let o = vm.this_object(c)?;
+    let n = vm.length(o)?;
+    let f = vm.callback(c, 0)?;
+    let out = Target::like(vm, o, 0)?;
+    let mut count = 0;
+    each_of(vm, c, o, n, &f, |vm, _, v, r| {
         if r.truthy() {
-            gather(vm, out, v);
+            out.put(vm, count, v)?;
+            count += 1;
         }
         Ok(true)
     })?;
-    let items = taken(vm, out);
-    species(vm, o, items)
+    Ok(Value::Obj(out.o))
 }
 
 fn map(vm: &mut Vm, c: Call) -> Res {
-    let out = vm.new_array(Vec::new());
-    let mut last = 0;
-    let o = each(vm, c, |vm, i, _, r| {
-        (last..i).for_each(|_| gather(vm, out, Value::Empty));
-        last = i + 1;
-        gather(vm, out, r);
-        Ok(true)
-    })?;
-    let mut items = taken(vm, out);
+    let o = vm.this_object(c)?;
     let n = vm.length(o)?;
-    if n > items.len() && n < items.len() + (1 << 20) {
-        items.resize(n, Value::Empty);
-    }
-    species(vm, o, items)
+    let f = vm.callback(c, 0)?;
+    let out = Target::like(vm, o, n)?;
+    each_of(vm, c, o, n, &f, |vm, i, _, r| out.put(vm, i, r).map(|()| true))?;
+    if out.ours { out.finish(vm, n) } else { Ok(Value::Obj(out.o)) }
 }
 
 fn search(vm: &mut Vm, c: Call, backwards: bool, index: bool) -> Res {
@@ -396,20 +657,7 @@ fn reduce(vm: &mut Vm, c: Call, backwards: bool) -> Res {
         for i in 0..n {
             vm.breathe()?;
             let i = if backwards { n - 1 - i } else { i };
-            let quick = match vm.heap.kind(o) {
-                Kind::Array(items) => items.get(i).filter(|v| !v.is_empty()).cloned(),
-                _ => None,
-            };
-            let v = match quick {
-                Some(v) => v,
-                None => {
-                    let key = vm.index_key(i);
-                    if !vm.has(o, key)? {
-                        continue;
-                    }
-                    vm.get_index(o, i)?
-                }
-            };
+            let Some(v) = element(vm, o, i)? else { continue };
             total = Some(match total {
                 Some(t) => vm.call_next(calls, &[t, v, Value::from(i), Value::Obj(o)])?,
                 None => v,
@@ -426,7 +674,7 @@ fn fill(vm: &mut Vm, c: Call) -> Res {
     let (v, a, b) = (vm.arg(c, 0), vm.arg(c, 1), vm.arg(c, 2));
     let a = vm.to_position(&a, n, 0)?;
     let b = vm.to_position(&b, n, n)?;
-    if !vm.heap.get(o).frozen
+    if is_free(vm, o)
         && let Kind::Array(items) = vm.heap.kind_mut(o)
         && items.len() == n
     {
@@ -435,60 +683,69 @@ fn fill(vm: &mut Vm, c: Call) -> Res {
     }
     for i in a..b {
         vm.breathe()?;
-        let key = vm.index_key(i);
-        vm.put(o, key, v.clone())?;
+        store(vm, o, i, v.clone())?;
     }
     Ok(Value::Obj(o))
 }
 
-fn flatten(vm: &mut Vm, items: Vec<Value>, depth: f64, out: Obj, level: u32) -> Res<()> {
+/// Adds the elements of `o` to the result, and those of lists in it.
+fn flatten(vm: &mut Vm, o: Obj, n: usize, depth: f64, out: Target, count: &mut usize, level: u32) -> Res<()> {
     if level > 500 {
         return Err(vm.range_error("Maximum call stack size exceeded"));
     }
-    for v in items {
-        if depth >= 1.0 && is_array_value(vm, &v) {
-            let inner = vm.list(&v)?;
-            flatten(vm, inner, depth - 1.0, out, level + 1)?;
-        } else {
-            gather(vm, out, v);
+    for i in 0..n {
+        vm.breathe()?;
+        if let Some(v) = element(vm, o, i)? {
+            add_flat(vm, v, depth, out, count, level)?;
         }
     }
     Ok(())
 }
 
-fn present(vm: &mut Vm, o: Obj) -> Res<Vec<Value>> {
-    if let Kind::Array(items) = vm.heap.kind(o) {
-        return Ok(items.iter().filter(|v| !v.is_empty()).cloned().collect());
+fn add_flat(vm: &mut Vm, v: Value, depth: f64, out: Target, count: &mut usize, level: u32) -> Res<()> {
+    if depth > 0.0
+        && let Value::Obj(x) = v
+        && is_list(vm, &v)?
+    {
+        let n = vm.length(x)?;
+        return flatten(vm, x, n, depth - 1.0, out, count, level + 1);
     }
-    vm.list(&Value::Obj(o))
+    out.put(vm, *count, v)?;
+    *count += 1;
+    Ok(())
 }
 
 fn flat(vm: &mut Vm, c: Call) -> Res {
     let o = vm.this_object(c)?;
+    let n = vm.length(o)?;
     let d = vm.arg(c, 0);
     let depth = if d.is_undefined() { 1.0 } else { vm.to_integer(&d)? };
-    let items = present(vm, o)?;
-    let out = vm.new_array(Vec::new());
-    flatten(vm, items, depth, out, 0)?;
-    let items = taken(vm, out);
-    species(vm, o, items)
+    let out = Target::like(vm, o, 0)?;
+    flatten(vm, o, n, depth, out, &mut 0, 0)?;
+    Ok(Value::Obj(out.o))
 }
 
 fn flat_map(vm: &mut Vm, c: Call) -> Res {
-    let out = vm.new_array(Vec::new());
-    let o = each(vm, c, |vm, _, _, r| flatten(vm, vec![r], 1.0, out, 0).map(|()| true))?;
-    let items = taken(vm, out);
-    species(vm, o, items)
+    let o = vm.this_object(c)?;
+    let n = vm.length(o)?;
+    let f = vm.callback(c, 0)?;
+    let out = Target::like(vm, o, 0)?;
+    let mut count = 0;
+    each_of(vm, c, o, n, &f, |vm, _, _, r| add_flat(vm, r, 1.0, out, &mut count, 0).map(|()| true))?;
+    Ok(Value::Obj(out.o))
 }
 
 fn includes(vm: &mut Vm, c: Call) -> Res {
     let o = vm.this_object(c)?;
     let n = vm.length(o)?;
+    if n == 0 {
+        return Ok(Value::Bool(false));
+    }
     let (v, from) = (vm.arg(c, 0), vm.arg(c, 1));
     let from = vm.to_position(&from, n, 0)?;
-    if let Kind::Array(items) = vm.heap.kind(o) {
+    if let Some(items) = quick_items(vm, o, n) {
         let hit = |x: &Value| x.same_value_zero(&v) || x.is_empty() && v.is_undefined();
-        return Ok(Value::Bool(items.iter().skip(from).any(hit)));
+        return Ok(Value::Bool(items[from..].iter().any(hit)));
     }
     for i in from..n {
         vm.breathe()?;
@@ -502,16 +759,18 @@ fn includes(vm: &mut Vm, c: Call) -> Res {
 fn index_of(vm: &mut Vm, c: Call) -> Res {
     let o = vm.this_object(c)?;
     let n = vm.length(o)?;
+    if n == 0 {
+        return Ok(Value::Num(-1.0));
+    }
     let (v, from) = (vm.arg(c, 0), vm.arg(c, 1));
     let from = vm.to_position(&from, n, 0)?;
-    if let Kind::Array(items) = vm.heap.kind(o) {
-        let found = items.iter().skip(from).position(|x| x.strict_eq(&v));
+    if let Some(items) = quick_items(vm, o, n) {
+        let found = items[from..].iter().position(|x| x.strict_eq(&v));
         return Ok(found.map_or(Value::Num(-1.0), |i| Value::from(i + from)));
     }
     for i in from..n {
         vm.breathe()?;
-        let key = vm.index_key(i);
-        if vm.has(o, key)? && vm.get(o, key)?.strict_eq(&v) {
+        if element(vm, o, i)?.is_some_and(|x| x.strict_eq(&v)) {
             return Ok(Value::from(i));
         }
     }
@@ -521,6 +780,9 @@ fn index_of(vm: &mut Vm, c: Call) -> Res {
 fn last_index_of(vm: &mut Vm, c: Call) -> Res {
     let o = vm.this_object(c)?;
     let n = vm.length(o)?;
+    if n == 0 {
+        return Ok(Value::Num(-1.0));
+    }
     let (v, from) = (vm.arg(c, 0), vm.arg(c, 1));
     let end = if c.argc > 1 {
         let f = vm.to_integer(&from)?;
@@ -530,22 +792,20 @@ fn last_index_of(vm: &mut Vm, c: Call) -> Res {
     };
     for i in (0..end).rev() {
         vm.breathe()?;
-        let key = vm.index_key(i);
-        if vm.has(o, key)? && vm.get(o, key)?.strict_eq(&v) {
+        if element(vm, o, i)?.is_some_and(|x| x.strict_eq(&v)) {
             return Ok(Value::from(i));
         }
     }
     Ok(Value::Num(-1.0))
 }
 
-pub fn join_items(vm: &mut Vm, o: Obj, separator: &Str, locale: bool) -> Res {
+pub fn join_items(vm: &mut Vm, o: Obj, n: usize, separator: &Str, locale: bool) -> Res {
     // A list that contains itself would never end.
     if vm.joining.contains(&o) || vm.joining.len() > 200 {
         return Ok(Value::str(""));
     }
     vm.joining.push(o);
     let r = (|| {
-        let n = vm.length(o)?;
         let mut out = Str::default();
         for i in 0..n {
             vm.breathe()?;
@@ -572,26 +832,28 @@ pub fn join_items(vm: &mut Vm, o: Obj, separator: &Str, locale: bool) -> Res {
 
 fn join(vm: &mut Vm, c: Call) -> Res {
     let o = vm.this_object(c)?;
+    let n = vm.length(o)?;
     let s = vm.arg(c, 0);
     let s = if s.is_undefined() { Str::new(",") } else { vm.to_str(&s)? };
-    join_items(vm, o, &s, false)
+    join_items(vm, o, n, &s, false)
 }
 
 fn to_string(vm: &mut Vm, c: Call) -> Res {
     let o = vm.this_object(c)?;
     let f = vm.get(o, k::JOIN)?;
-    if vm.is_callable(&f) { vm.call(&f, Value::Obj(o), &[]) } else { Ok(Value::str("[object Object]")) }
+    if vm.is_callable(&f) { vm.call(&f, Value::Obj(o), &[]) } else { super::object::tag_of(vm, &Value::Obj(o)) }
 }
 
 fn to_locale_string(vm: &mut Vm, c: Call) -> Res {
     let o = vm.this_object(c)?;
-    join_items(vm, o, &Str::new(","), true)
+    let n = vm.length(o)?;
+    join_items(vm, o, n, &Str::new(","), true)
 }
 
 fn push(vm: &mut Vm, c: Call) -> Res {
     let o = vm.this_object(c)?;
     let new = vm.args(c).to_vec();
-    if vm.heap.get(o).shape != crate::heap::NO_SHAPE && vm.heap.get(o).extensible {
+    if is_free(vm, o) {
         vm.heap.debt += new.len() * size_of::<Value>();
         if let Kind::Array(items) = vm.heap.kind_mut(o) {
             items.extend(new);
@@ -599,9 +861,11 @@ fn push(vm: &mut Vm, c: Call) -> Res {
         }
     }
     let mut n = vm.length(o)?;
+    if n + new.len() > MAX_LENGTH {
+        return Err(vm.type_error("the list would be too long"));
+    }
     for v in new {
-        let key = vm.index_key(n);
-        vm.put(o, key, v)?;
+        store(vm, o, n, v)?;
         n += 1;
     }
     vm.put(o, k::LENGTH, Value::from(n))?;
@@ -610,7 +874,7 @@ fn push(vm: &mut Vm, c: Call) -> Res {
 
 fn pop(vm: &mut Vm, c: Call) -> Res {
     let o = vm.this_object(c)?;
-    if plain_enough(vm, o)
+    if is_free(vm, o)
         && let Kind::Array(items) = vm.heap.kind_mut(o)
     {
         return Ok(items.pop().unwrap_or_default().or_undefined());
@@ -620,76 +884,66 @@ fn pop(vm: &mut Vm, c: Call) -> Res {
         vm.put(o, k::LENGTH, Value::Num(0.0))?;
         return Ok(Value::Undefined);
     }
-    let key = vm.index_key(n - 1);
-    let v = vm.get(o, key)?;
-    if !vm.delete(o, key)? {
-        return Err(vm.type_error("Cannot delete property of a sealed array"));
-    }
+    let v = vm.get_index(o, n - 1)?;
+    remove(vm, o, n - 1)?;
     vm.put(o, k::LENGTH, Value::from(n - 1))?;
     Ok(v)
 }
 
-/// Like `plain`, without looking at every element.
-fn plain_enough(vm: &Vm, o: Obj) -> bool {
-    let object = vm.heap.get(o);
-    object.shape != crate::heap::NO_SHAPE
-        && !object.sealed
-        && object.extensible
-        && matches!(object.kind, Kind::Array(_))
-}
-
-/// Replaces `count` elements at `at`; gives those removed.
-fn replace(vm: &mut Vm, o: Obj, at: usize, count: usize, new: Vec<Value>) -> Res<Vec<Value>> {
+/// Replaces `count` elements at `at`, once the old ones are saved.
+fn replace(vm: &mut Vm, o: Obj, n: usize, at: usize, count: usize, new: Vec<Value>) -> Res<()> {
     vm.heap.debt += new.len() * size_of::<Value>();
-    if plain_enough(vm, o)
+    if is_free(vm, o)
         && let Kind::Array(items) = vm.heap.kind_mut(o)
+        && items.len() == n
     {
-        let at = at.min(items.len());
-        let end = (at + count).min(items.len());
-        return Ok(items.splice(at..end, new).collect());
+        items.splice(at..at + count, new);
+        return Ok(());
     }
-    let n = vm.length(o)?;
-    if n > 1 << 24 {
-        return Err(vm.range_error("Invalid array length"));
-    }
-    let mut all = Vec::with_capacity(n);
-    for i in 0..n {
-        vm.breathe()?;
-        let key = vm.index_key(i);
-        all.push(if vm.has(o, key)? { vm.get(o, key)? } else { Value::Empty });
-    }
-    let at = at.min(n);
-    let removed: Vec<Value> = all.splice(at..(at + count).min(n), new).collect();
-    for (i, v) in all.iter().enumerate() {
-        let key = vm.index_key(i);
-        if v.is_empty() {
-            vm.delete(o, key)?;
-        } else {
-            vm.put(o, key, v.clone())?;
+    let more = new.len();
+    if more < count {
+        for i in at..n - count {
+            vm.breathe()?;
+            transfer(vm, o, i + count, i + more)?;
+        }
+        for i in (n - count + more..n).rev() {
+            vm.breathe()?;
+            remove(vm, o, i)?;
+        }
+    } else if more > count {
+        for i in (at..n - count).rev() {
+            vm.breathe()?;
+            transfer(vm, o, i + count, i + more)?;
         }
     }
-    for i in (all.len()..n).rev() {
-        vm.breathe()?;
-        let key = vm.index_key(i);
-        if !vm.delete(o, key)? {
-            return Err(vm.type_error("Cannot delete property of a sealed array"));
-        }
+    for (i, v) in new.into_iter().enumerate() {
+        store(vm, o, at + i, v)?;
     }
-    vm.put(o, k::LENGTH, Value::from(all.len()))?;
-    Ok(removed)
+    vm.put(o, k::LENGTH, Value::from(n - count + more))
 }
 
 fn shift(vm: &mut Vm, c: Call) -> Res {
     let o = vm.this_object(c)?;
-    let first = replace(vm, o, 0, 1, Vec::new())?;
-    Ok(first.into_iter().next().unwrap_or_default().or_undefined())
+    let n = vm.length(o)?;
+    if n == 0 {
+        vm.put(o, k::LENGTH, Value::Num(0.0))?;
+        return Ok(Value::Undefined);
+    }
+    let first = vm.get_index(o, 0)?;
+    replace(vm, o, n, 0, 1, Vec::new())?;
+    Ok(first)
 }
 
 fn unshift(vm: &mut Vm, c: Call) -> Res {
     let o = vm.this_object(c)?;
+    let n = vm.length(o)?;
     let new = vm.args(c).to_vec();
-    replace(vm, o, 0, 0, new)?;
-    vm.length(o).map(Value::from)
+    let sum = n + new.len();
+    if !new.is_empty() && sum > MAX_LENGTH {
+        return Err(vm.type_error("the list would be too long"));
+    }
+    replace(vm, o, n, 0, 0, new)?;
+    Ok(Value::from(sum))
 }
 
 fn splice(vm: &mut Vm, c: Call) -> Res {
@@ -697,8 +951,28 @@ fn splice(vm: &mut Vm, c: Call) -> Res {
     let n = vm.length(o)?;
     let (at, count) = splice_range(vm, c, n)?;
     let new = vm.args(c).get(2..).unwrap_or_default().to_vec();
-    let removed = replace(vm, o, at, count, new)?;
-    species(vm, o, removed)
+    if n - count + new.len() > MAX_LENGTH {
+        return Err(vm.type_error("the list would be too long"));
+    }
+    let out = Target::like(vm, o, count)?;
+    copy_range(vm, o, n, at, count, out)?;
+    let out = out.finish(vm, count)?;
+    replace(vm, o, n, at, count, new)?;
+    Ok(out)
+}
+
+fn copy_range(vm: &mut Vm, o: Obj, n: usize, at: usize, count: usize, out: Target) -> Res<()> {
+    if let Some(items) = quick_items(vm, o, n) {
+        let items = items[at..at + count].to_vec();
+        return out.put_all(vm, 0, items);
+    }
+    for i in 0..count {
+        vm.breathe()?;
+        if let Some(v) = element(vm, o, at + i)? {
+            out.put(vm, i, v)?;
+        }
+    }
+    Ok(())
 }
 
 fn splice_range(vm: &mut Vm, c: Call, n: usize) -> Res<(usize, usize)> {
@@ -714,11 +988,27 @@ fn splice_range(vm: &mut Vm, c: Call, n: usize) -> Res<(usize, usize)> {
 
 fn to_spliced(vm: &mut Vm, c: Call) -> Res {
     let o = vm.this_object(c)?;
-    let mut items = vm.list(&Value::Obj(o))?;
-    let (at, count) = splice_range(vm, c, items.len())?;
+    let n = vm.length(o)?;
+    let (at, count) = splice_range(vm, c, n)?;
     let new = vm.args(c).get(2..).unwrap_or_default().to_vec();
-    items.splice(at..at + count, new);
-    Ok(Value::Obj(vm.new_array(items)))
+    let sum = n - count + new.len();
+    if sum > MAX_LENGTH {
+        return Err(vm.type_error("the list would be too long"));
+    }
+    let out = Target::list(vm, sum)?;
+    for i in 0..at {
+        vm.breathe()?;
+        let v = vm.get_index(o, i)?;
+        out.put(vm, i, v)?;
+    }
+    let after = at + new.len();
+    out.put_all(vm, at, new)?;
+    for i in 0..n - at - count {
+        vm.breathe()?;
+        let v = vm.get_index(o, at + count + i)?;
+        out.put(vm, after + i, v)?;
+    }
+    Ok(Value::Obj(out.o))
 }
 
 fn slice(vm: &mut Vm, c: Call) -> Res {
@@ -726,42 +1016,40 @@ fn slice(vm: &mut Vm, c: Call) -> Res {
     let n = vm.length(o)?;
     let (a, b) = (vm.arg(c, 0), vm.arg(c, 1));
     let a = vm.to_position(&a, n, 0)?;
-    let b = vm.to_position(&b, n, n)?;
-    let items = match vm.heap.kind(o) {
-        Kind::Array(items) if items.len() == n => items[a..b.max(a)].to_vec(),
-        _ => {
-            let mut out = Vec::new();
-            for i in a..b {
-                vm.breathe()?;
-                let key = vm.index_key(i);
-                out.push(if vm.has(o, key)? { vm.get(o, key)? } else { Value::Empty });
-            }
-            out
-        }
-    };
-    vm.heap.debt += items.len() * size_of::<Value>();
-    species(vm, o, items)
+    let count = vm.to_position(&b, n, n)?.saturating_sub(a);
+    let out = Target::like(vm, o, count)?;
+    // The array may have become shorter while its species was asked.
+    copy_range(vm, o, n, a, count, out)?;
+    out.finish(vm, count)
 }
 
 fn reverse(vm: &mut Vm, c: Call) -> Res {
     let o = vm.this_object(c)?;
-    if plain(vm, o)
+    let n = vm.length(o)?;
+    if is_free(vm, o)
         && let Kind::Array(items) = vm.heap.kind_mut(o)
     {
         items.reverse();
         return Ok(Value::Obj(o));
     }
-    let n = vm.length(o)?;
     for i in 0..n / 2 {
         vm.breathe()?;
-        let (a, b) = (vm.index_key(i), vm.index_key(n - 1 - i));
-        let x = if vm.has(o, a)? { Some(vm.get(o, a)?) } else { None };
-        let y = if vm.has(o, b)? { Some(vm.get(o, b)?) } else { None };
-        for (key, v) in [(a, y), (b, x)] {
-            match v {
-                Some(v) => vm.put(o, key, v)?,
-                None => drop(vm.delete(o, key)?),
+        let j = n - 1 - i;
+        let (low, high) = (element(vm, o, i)?, element(vm, o, j)?);
+        match (low, high) {
+            (Some(low), Some(high)) => {
+                store(vm, o, i, high)?;
+                store(vm, o, j, low)?;
             }
+            (None, Some(high)) => {
+                store(vm, o, i, high)?;
+                remove(vm, o, j)?;
+            }
+            (Some(low), None) => {
+                remove(vm, o, i)?;
+                store(vm, o, j, low)?;
+            }
+            (None, None) => {}
         }
     }
     Ok(Value::Obj(o))
@@ -769,25 +1057,34 @@ fn reverse(vm: &mut Vm, c: Call) -> Res {
 
 fn to_reversed(vm: &mut Vm, c: Call) -> Res {
     let o = vm.this_object(c)?;
-    let mut items = vm.list(&Value::Obj(o))?;
-    items.reverse();
-    Ok(Value::Obj(vm.new_array(items)))
+    let n = vm.length(o)?;
+    let out = Target::list(vm, n)?;
+    for i in 0..n {
+        vm.breathe()?;
+        let v = vm.get_index(o, n - 1 - i)?;
+        out.put(vm, i, v)?;
+    }
+    Ok(Value::Obj(out.o))
 }
 
 fn with(vm: &mut Vm, c: Call) -> Res {
     let o = vm.this_object(c)?;
-    let mut items = vm.list(&Value::Obj(o))?;
-    let i = vm.arg(c, 0);
-    let i = vm.to_integer(&i)?;
-    let i = if i < 0.0 { items.len() as f64 + i } else { i };
-    if i < 0.0 || i >= items.len() as f64 {
+    let n = vm.length(o)?;
+    let at = vm.arg(c, 0);
+    let at = vm.to_integer(&at)?;
+    let at = if at < 0.0 { n as f64 + at } else { at };
+    if at < 0.0 || at >= n as f64 {
         return Err(vm.range_error("Invalid index"));
     }
-    items[i as usize] = vm.arg(c, 1);
-    Ok(Value::Obj(vm.new_array(items)))
+    let out = Target::list(vm, n)?;
+    for i in 0..n {
+        vm.breathe()?;
+        let v = if i == at as usize { vm.arg(c, 1) } else { vm.get_index(o, i)? };
+        out.put(vm, i, v)?;
+    }
+    Ok(Value::Obj(out.o))
 }
 
-/// Merge sort, because the comparison may fail or give nonsense.
 /// Whether `f` is `(a, b) => a - b`, or the other way round, and there are
 /// only numbers: then nobody notices if it is not called.
 fn numbers_in_order(vm: &Vm, items: &[Value], f: &Value) -> Option<bool> {
@@ -805,6 +1102,7 @@ fn numbers_in_order(vm: &Vm, items: &[Value], f: &Value) -> Option<bool> {
     (plain && numbers).then_some(down)
 }
 
+/// Merge sort, because the comparison may fail or give nonsense.
 pub fn sort_items(vm: &mut Vm, items: Vec<Value>, f: &Value) -> Res<Vec<Value>> {
     let undefined = items.iter().filter(|v| v.is_undefined()).count();
     let mut items: Vec<Value> = items.into_iter().filter(|v| !v.is_undefined()).collect();
@@ -878,12 +1176,28 @@ fn sort(vm: &mut Vm, c: Call) -> Res {
     let f = comparison(vm, c)?;
     let o = vm.this_object(c)?;
     let n = vm.length(o)?;
-    let items = present(vm, o)?;
+    if n < 2 {
+        return Ok(Value::Obj(o));
+    }
+    let items: Vec<Value> = match quick_items(vm, o, n) {
+        Some(items) => items.iter().filter(|v| !v.is_empty()).cloned().collect(),
+        None => {
+            let mut all = Vec::new();
+            for i in 0..n {
+                vm.breathe()?;
+                if let Some(v) = element(vm, o, i)? {
+                    all.push(vm.keep(v));
+                }
+            }
+            all
+        }
+    };
     // The script may change the array while it is being sorted.
     vm.new_array(items.clone());
     let sorted = sort_items(vm, items, &f)?;
-    if plain_enough(vm, o)
+    if is_free(vm, o)
         && let Kind::Array(items) = vm.heap.kind_mut(o)
+        && items.len() == n
     {
         *items = sorted;
         items.resize(n, Value::Empty);
@@ -891,13 +1205,14 @@ fn sort(vm: &mut Vm, c: Call) -> Res {
     }
     let count = sorted.len();
     for (i, v) in sorted.into_iter().enumerate() {
-        let key = vm.index_key(i);
-        vm.put(o, key, v)?;
+        store(vm, o, i, v)?;
     }
     for i in count..n {
         vm.breathe()?;
         let key = vm.index_key(i);
-        vm.delete(o, key)?;
+        if vm.has(o, key)? {
+            remove(vm, o, i)?;
+        }
     }
     Ok(Value::Obj(o))
 }
@@ -905,11 +1220,17 @@ fn sort(vm: &mut Vm, c: Call) -> Res {
 fn to_sorted(vm: &mut Vm, c: Call) -> Res {
     let f = comparison(vm, c)?;
     let o = vm.this_object(c)?;
-    let items = vm.list(&Value::Obj(o))?;
-    let copy = vm.new_array(items.clone());
+    let n = vm.length(o)?;
+    let out = Target::list(vm, n)?;
+    for i in 0..n {
+        vm.breathe()?;
+        let v = vm.get_index(o, i)?;
+        out.put(vm, i, v)?;
+    }
+    let items = vm.array_items(&Value::Obj(out.o));
     let sorted = sort_items(vm, items, &f)?;
-    *vm.heap.kind_mut(copy) = Kind::Array(sorted);
-    Ok(Value::Obj(copy))
+    *vm.heap.kind_mut(out.o) = Kind::Array(sorted);
+    Ok(Value::Obj(out.o))
 }
 
 fn iterator(vm: &mut Vm, c: Call, kind: IterKind) -> Res {

@@ -50,6 +50,7 @@ pub enum Known {
     IterNext,
     GeneratorNext,
     MatchNext,
+    HelperNext,
 }
 
 /// Types that were seen at an instruction.

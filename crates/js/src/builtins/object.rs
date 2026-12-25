@@ -2,7 +2,7 @@ use crate::heap::Flags;
 use crate::object::*;
 use crate::props::Descriptor;
 use crate::realm::{Proto, k};
-use crate::value::{Obj, Value};
+use crate::value::{Obj, Str, Value};
 use crate::vm::{Call, Vm};
 
 pub fn install(vm: &mut Vm) {
@@ -176,7 +176,10 @@ fn list(vm: &mut Vm, c: Call, f: impl Fn(&mut Vm, Value, Value) -> Value, values
     let v = vm.arg(c, 0);
     let o = vm.to_object(&v)?;
     let out = vm.new_array(Vec::new());
-    for key in vm.enumerable_names(o)? {
+    for key in vm.own_keys(o)? {
+        if vm.is_symbol(key) || !vm.get_own(o, key)?.is_some_and(|s| s.flags.has(Flags::ENUMERABLE)) {
+            continue;
+        }
         let v = if values { vm.get(o, key)? } else { Value::Undefined };
         let name = vm.key_value(key);
         let v = f(vm, name, v);
@@ -239,10 +242,15 @@ fn restrict(vm: &mut Vm, c: Call, freeze: bool) -> Res {
     let v = vm.arg(c, 0);
     if let Value::Obj(o) = v {
         if let Kind::Proxy(..) | Kind::Namespace(_) | Kind::Typed(_) = vm.heap.kind(o) {
-            vm.prevent_extensions(o)?;
+            if !vm.prevent_extensions(o)? {
+                return Err(vm.type_error("Cannot prevent extensions"));
+            }
             for key in vm.own_keys(o)? {
-                let d =
-                    Descriptor { configurable: Some(false), writable: freeze.then_some(false), ..Default::default() };
+                let mut d = Descriptor { configurable: Some(false), ..Default::default() };
+                if freeze {
+                    let Some(s) = vm.get_own(o, key)? else { continue };
+                    d.writable = (!matches!(s.value, Value::Accessor(..))).then_some(false);
+                }
                 define(vm, o, key, &d)?;
             }
         } else {
@@ -406,17 +414,23 @@ fn property_is_enumerable(vm: &mut Vm, c: Call) -> Res {
 
 fn to_string(vm: &mut Vm, c: Call) -> Res {
     let this = vm.this(c);
-    let o = match this {
+    tag_of(vm, &this)
+}
+
+/// `[object Something]`
+pub fn tag_of(vm: &mut Vm, v: &Value) -> Res {
+    let o = match v {
         Value::Undefined => return Ok(Value::str("[object Undefined]")),
         Value::Null => return Ok(Value::str("[object Null]")),
-        v => vm.to_object(&v)?,
+        v => vm.to_object(v)?,
     };
+    let is_list = super::array::is_list(vm, &Value::Obj(o))?;
     let tag = vm.get(o, k::TO_STRING_TAG)?;
     if let Value::Str(s) = tag {
-        return Ok(vm.text(format!("[object {}]", s.to_text())));
+        return Ok(Value::Str(Str::new("[object ").concat(&s).concat(&Str::new("]"))));
     }
     let name = match vm.heap.kind(o) {
-        Kind::Array(_) => "Array",
+        _ if is_list => "Array",
         Kind::Arguments(_) => "Arguments",
         Kind::Error => "Error",
         Kind::Date(_) => "Date",
@@ -446,6 +460,9 @@ fn get_proto(vm: &mut Vm, c: Call) -> Res {
 }
 
 fn set_proto(vm: &mut Vm, c: Call) -> Res {
+    if vm.this(c).is_nullish() {
+        return Err(vm.type_error("Object.prototype.__proto__ called on null or undefined"));
+    }
     let p = match vm.arg(c, 0) {
         Value::Obj(p) => Some(p),
         Value::Null => None,
