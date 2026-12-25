@@ -241,9 +241,9 @@ impl Layout {
         let mut out = Areas::default();
         let port = (0.0, self.viewport.height);
         let flat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-        measure(&self.root, (0.0, -scroll), flat, port, scrolls, None, &mut out);
+        measure(&self.root, (0.0, -scroll), flat, port, scrolls, None, None, &mut out);
         for c in &self.fixed {
-            measure(&c.frag, (c.x, c.y), flat, port, scrolls, None, &mut out);
+            measure(&c.frag, (c.x, c.y), flat, port, scrolls, None, None, &mut out);
         }
         out
     }
@@ -254,9 +254,9 @@ impl Layout {
         let mut out = Areas::default();
         let port = (0.0, self.viewport.height);
         let flat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-        measure(&self.root, (0.0, -scroll), flat, port, scrolls, Some((nodes, above)), &mut out);
+        measure(&self.root, (0.0, -scroll), flat, port, scrolls, Some((nodes, above)), None, &mut out);
         for c in &self.fixed {
-            measure(&c.frag, (c.x, c.y), flat, port, scrolls, Some((nodes, above)), &mut out);
+            measure(&c.frag, (c.x, c.y), flat, port, scrolls, Some((nodes, above)), None, &mut out);
         }
         out
     }
@@ -299,6 +299,7 @@ fn measure(
     port: (f32, f32),
     scrolls: &Scrolls,
     only: Option<(&[NodeId], &[NodeId])>,
+    around: Option<NodeId>,
     out: &mut Areas,
 ) {
     // What belongs to an element lies in the boxes of those above it.
@@ -324,9 +325,10 @@ fn measure(
         let (xs, ys) = (c.map(|p| p.0), c.map(|p| p.1));
         let rect = [low(xs), low(ys), high(xs), high(ys)];
         match out.get_mut(&f.node) {
-            Some(a) => {
-                a.join(rect);
-            }
+            // `::before` and the like count for the size of the box they are
+            // in, but are no part of it.
+            Some(a) if around == Some(f.node) || a.is_box && f.style.is_out_of_flow() => {}
+            Some(a) => a.join(rect),
             None => {
                 let borders = if is_box { f.style.borders() } else { [0.0; 4] };
                 let range = if is_box { f.scroll_range() } else { (0.0, 0.0) };
@@ -346,7 +348,16 @@ fn measure(
     }
     let port = if f.style.scroll && is_box { (at.1, at.1 + f.h) } else { port };
     for c in &f.children {
-        measure(&c.frag, f.place(c, at, 1.0, port, scrolls), m, port, scrolls, only, out);
+        measure(
+            &c.frag,
+            f.place(c, at, 1.0, port, scrolls),
+            m,
+            port,
+            scrolls,
+            only,
+            if is_box { Some(f.node) } else { around },
+            out,
+        );
     }
 }
 
@@ -538,13 +549,15 @@ struct Space {
     forced_h: Option<f32>,
     /// `width: auto` means shrink-to-fit instead of fill.
     shrink: bool,
+    /// Items of flexboxes and grids keep the margins of what is in them.
+    alone: bool,
     /// Where the border box lies in the current formatting context.
     origin: (f32, f32),
 }
 
 impl Space {
     fn new(width: f32, height: Option<f32>) -> Self {
-        Space { width, height, forced_w: None, forced_h: None, shrink: false, origin: (0.0, 0.0) }
+        Space { width, height, forced_w: None, forced_h: None, shrink: false, alone: false, origin: (0.0, 0.0) }
     }
 }
 
@@ -871,7 +884,7 @@ impl<'a> Ctx<'a> {
     fn layout(&self, b: &'a BoxNode, space: Space) -> Out<'a> {
         // Floats shape everything in their formatting context, so only boxes
         // that are independent of them can be remembered.
-        let root = b.is_formatting_root() || space.forced_w.is_some() || space.forced_h.is_some();
+        let root = space.alone || b.is_formatting_root() || space.forced_w.is_some() || space.forced_h.is_some();
         if !root && (b.has_floats || !self.floats.borrow().is_empty()) {
             return self.layout_uncached(b, space);
         }
@@ -883,7 +896,7 @@ impl<'a> Ctx<'a> {
                 bits(space.height),
                 bits(space.forced_w),
                 bits(space.forced_h),
-                u32::from(space.shrink),
+                u32::from(space.shrink) | u32::from(space.alone) << 1,
             ],
         );
         if let Some(o) = self.outs.borrow().get(&key) {
@@ -943,7 +956,8 @@ impl<'a> Ctx<'a> {
             Some(w) => w.max(e.horizontal()),
             None => {
                 let w = self.specified_width(b, space.width, &e).unwrap_or_else(|| {
-                    if space.shrink || is_table {
+                    // Buttons are as wide as what is in them.
+                    if space.shrink || is_table || b.center_content {
                         self.fit_content(b, space.width, &e)
                     } else {
                         space.width - e.margin_h()
@@ -964,7 +978,7 @@ impl<'a> Ctx<'a> {
         let ch = definite.map(|h| (self.clamp_height(s, h, space.height, &e) - e.vertical()).max(0.0));
         let min_h = (self.clamp_height(s, 0.0, space.height, &e) - e.vertical()).max(0.0);
 
-        let root = b.is_formatting_root() || space.forced_h.is_some() || space.forced_w.is_some();
+        let root = space.alone || b.is_formatting_root() || space.forced_h.is_some() || space.forced_w.is_some();
         let origin = if root { (0.0, 0.0) } else { (space.origin.0 + e.left(), space.origin.1 + e.top()) };
         let mut inner = match &b.kind {
             BoxKind::Block(children) => {

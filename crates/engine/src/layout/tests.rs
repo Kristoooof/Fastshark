@@ -126,7 +126,18 @@ fn long_text_is_cut() {
     assert_eq!(lines(&format!("<p style='{css}'>aa bb cc dd")), "0,0:2+2 50,0:1");
     assert_eq!(lines(&format!("<p style='{css}'>aa bb")), "0,0:2+2");
     let css = "width:50px;display:-webkit-box;-webkit-line-clamp:2;overflow:hidden";
-    assert_eq!(lines(&format!("<p style='{css}'>aa bb cc dd ee")), "0,0:2+2 0,10:2 30,10:1");
+    assert_eq!(lines(&format!("<p style='{css}'>aa bb cc dd ee")), "0,0:2+2 0,10:2+1 40,10:1");
+}
+
+#[test]
+fn items_keep_the_margins_inside() {
+    let html =
+        "<div style='display:flex;flex-direction:column;width:90px'><div><p style='margin:10px 0'>aa</p></div><div>bb";
+    assert_eq!(lines(html), "0,10:2 0,30:2");
+    // Cells that want everything, and places that belong to a cell.
+    let html = "<div style='width:90px'><table style='border-spacing:0'><td style='padding:0'>aa<td style='padding:0;width:100%;position:relative'>\
+        <p style='position:absolute;margin:0;top:0;right:0'>b</table>";
+    assert_eq!(lines(html), "0,0:2 80,0:1");
 }
 
 #[test]

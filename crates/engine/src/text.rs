@@ -756,7 +756,8 @@ impl Inner {
     fn face_for(&mut self, c: char, faces: &[u16], bold: bool, italic: bool) -> u16 {
         let first = faces.first().copied().unwrap_or(0);
         // Private use characters mean something only in the page's own font.
-        if c.is_whitespace() || c.is_control() {
+        // The rare kinds of spaces are missing in many fonts.
+        if c.is_ascii_whitespace() || c == '\u{A0}' || c.is_control() || c.is_whitespace() && self.has(first, c) {
             return first;
         }
         if matches!(c, '\u{E000}'..='\u{F8FF}') {

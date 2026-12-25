@@ -120,7 +120,7 @@ impl<'a> Ctx<'a> {
             let (mut up, mut down) = (0.0f32, 0.0f32);
             for i in line.iter_mut() {
                 let align = self.align(i.b, b);
-                let mut space = Space { shrink: true, ..Space::new(width, height) };
+                let mut space = Space { shrink: true, alone: true, ..Space::new(width, height) };
                 if row {
                     space.forced_w = Some(i.size);
                 } else {
@@ -298,7 +298,11 @@ impl<'a> Ctx<'a> {
         let main = if row { Some(width) } else { height };
         let extra = if s.border_box { 0.0 } else { edges };
         let content = || {
-            if row { self.intrinsic(b).1 - e.margin_h() } else { self.layout(b, Space::new(width, height)).frag.h }
+            if row {
+                self.intrinsic(b).1 - e.margin_h()
+            } else {
+                self.layout(b, Space { alone: true, ..Space::new(width, height) }).frag.h
+            }
         };
         let specified = |v: &Size| match v {
             Size::Len(l) => l.resolve_opt(main).map(|v| (v + extra).max(edges)),
@@ -322,8 +326,11 @@ impl<'a> Ctx<'a> {
         let min = match min_prop {
             Size::Auto if s.clip => edges,
             Size::Auto => {
-                let floor =
-                    if row { self.content_width(b).0 + edges } else { self.layout(b, Space::new(width, None)).frag.h };
+                let floor = if row {
+                    self.content_width(b).0 + edges
+                } else {
+                    self.layout(b, Space { alone: true, ..Space::new(width, None) }).frag.h
+                };
                 specified(own).map_or(floor, |v| v.min(floor)).min(max)
             }
             v => specified(v).unwrap_or(edges),

@@ -127,6 +127,12 @@ impl<'a> Ctx<'a> {
         for c in cols.iter().filter(|c| c.percent > 0.0) {
             max = max.max((c.max * 100.0 / c.percent.min(100.0)).min(10_000.0));
         }
+        // The other columns get what these leave, which can be nothing.
+        let rest: f32 = cols.iter().filter(|c| c.percent == 0.0).map(|c| c.max).sum();
+        let percent: f32 = cols.iter().map(|c| c.percent).sum();
+        if rest > 0.0 && percent > 0.0 {
+            max = max.max((rest * 100.0 / (100.0 - percent).max(0.01)).min(10_000.0) + gaps);
+        }
         let caption = t.captions.iter().map(|c| self.intrinsic(c).0).fold(0.0, f32::max);
         (min.max(caption), max.max(caption))
     }
@@ -247,7 +253,17 @@ impl<'a> Ctx<'a> {
             };
             if dy > 0.0 {
                 let f = &out.frag;
-                let children = f.children.iter().map(|c| Child { x: c.x, y: c.y + dy, frag: c.frag.clone() }).collect();
+                // What has a place of its own in the cell stays there.
+                let stays = |s: &crate::style::ComputedStyle| {
+                    let is_set = |i: usize| s.inset[i].resolve(Some(0.0)).is_some();
+                    s.is_out_of_flow() && (is_set(0) || is_set(2))
+                };
+                let moved = |c: &Child| Child {
+                    x: c.x,
+                    y: if stays(&c.frag.style) { c.y } else { c.y + dy },
+                    frag: c.frag.clone(),
+                };
+                let children = f.children.iter().map(moved).collect();
                 out.frag = Arc::new(Fragment::new(f.node, &f.style, f.w, f.h, FragmentKind::Box, children));
                 out.pending.iter_mut().for_each(|p| p.y += dy);
             }

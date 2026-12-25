@@ -478,7 +478,7 @@ impl<'a> Ctx<'a> {
         let space_in = |i: &'a BoxNode, w: f32, h: Option<f32>| {
             let e = Edges::new(&i.style, w);
             let auto_margin = i.style.margin[1].is_auto() || i.style.margin[3].is_auto();
-            let mut space = Space { shrink: true, ..Space::new(w, h) };
+            let mut space = Space { shrink: true, alone: true, ..Space::new(w, h) };
             if stretches(justify(i)) && i.style.width.is_auto() && !auto_margin && !replaced(i) {
                 space.forced_w = Some(self.clamp_width(i, w - e.margin_h(), w, &e));
             }

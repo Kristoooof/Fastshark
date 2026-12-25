@@ -585,7 +585,7 @@ impl<'a> Ctx<'a> {
         height: Option<f32>,
         (ox, oy): (f32, f32),
     ) -> Inner<'a> {
-        let tokens = self.tokenize(b, items, width, height, false);
+        let mut tokens = self.tokenize(b, items, width, height, false);
         let mut r = Inner::default();
         let indent = b.style.text_indent.resolve(width);
         // Balanced text breaks as if the box were just wide enough for the same
@@ -700,11 +700,11 @@ impl<'a> Ctx<'a> {
                 let more = tokens[end..].iter().any(|t| matches!(t.kind, Kind::Word(_) | Kind::Atomic(..)));
                 if b.style.line_clamp == Some(line_count) && more {
                     lines.cut = true;
-                    lines.finish(&tokens[start..end], if start == 0 { indent } else { 0.0 }, true);
+                    lines.finish(&mut tokens[start..end], if start == 0 { indent } else { 0.0 }, true);
                     start = tokens.len();
                     break;
                 }
-                lines.finish(&tokens[start..end], if start == 0 { indent } else { 0.0 }, last);
+                lines.finish(&mut tokens[start..end], if start == 0 { indent } else { 0.0 }, last);
                 if let Kind::Break(clear) = tokens[end - 1].kind {
                     lines.y = lines.y.max(self.floats.borrow().bottom(clear) - oy);
                     lines.out.height = lines.y;
@@ -717,7 +717,7 @@ impl<'a> Ctx<'a> {
             }
         }
         if start < tokens.len() {
-            lines.finish(&tokens[start..], if start == 0 { indent } else { 0.0 }, true);
+            lines.finish(&mut tokens[start..], if start == 0 { indent } else { 0.0 }, true);
         }
         for f in deferred {
             float(f, lines.y, lines.out);
@@ -778,7 +778,25 @@ impl<'a> LineBuilder<'_, 'a> {
         }
     }
 
-    fn finish(&mut self, tokens: &[Token<'a>], indent: f32, last: bool) {
+    /// Cuts the word in front of the end of the line, so that as much of it as
+    /// possible stays.
+    fn cut_word(&self, t: &mut Token<'a>, room: f32, at_least_one: bool) -> bool {
+        let Kind::Word(word) = &t.kind else { return false };
+        // Marks belong to the character in front of them.
+        let is_mark = |c: char| matches!(c as u32, 0x300..=0x36F | 0x200D | 0xFE00..=0xFE0F | 0x1F3FB..=0x1F3FF);
+        let ends: Vec<usize> = word.text.char_indices().filter(|c| c.0 > 0 && !is_mark(c.1)).map(|c| c.0).collect();
+        let shape = |n: usize| self.ctx.text.shape(&word.text[..ends[n]], t.style);
+        let n = ends.iter().enumerate().collect::<Vec<_>>().partition_point(|(n, _)| shape(*n).width <= room + 0.02);
+        let n = if at_least_one && !ends.is_empty() { n.max(1) } else { n };
+        if n == 0 {
+            return false;
+        }
+        let head = shape(n - 1);
+        (t.width, t.kind) = (head.width, Kind::Word(head));
+        true
+    }
+
+    fn finish(&mut self, tokens: &mut [Token<'a>], indent: f32, last: bool) {
         // Spaces at either end of a line disappear.
         let solid = |t: &Token| match &t.kind {
             Kind::Space { preserved, .. } => *preserved,
@@ -793,7 +811,7 @@ impl<'a> LineBuilder<'_, 'a> {
         };
         let full: f32 = tokens.iter().enumerate().filter(|(i, t)| shown(*i, t)).map(|(_, t)| t.width).sum();
         // First token that gives way to an ellipsis.
-        let mut keep = tokens.len();
+        let (mut keep, mut cut) = (tokens.len(), None);
         let style = &self.b.style;
         let ellipsis = (self.cut || style.ellipsis && style.clip && full + indent > self.width + 0.5)
             .then(|| self.ctx.text.shape("…", style));
@@ -801,13 +819,21 @@ impl<'a> LineBuilder<'_, 'a> {
             let mut x = indent + e.width;
             keep = 0;
             for (i, t) in tokens.iter().enumerate() {
+                let before = x;
                 x += if shown(i, t) { t.width } else { 0.0 };
                 if x > self.width + 0.02 {
+                    cut = Some((i, self.width - before));
                     break;
                 }
                 keep = i + 1;
             }
         }
+        if let Some((i, room)) = cut
+            && self.cut_word(&mut tokens[i], room, Some(i) == first)
+        {
+            keep = i + 1;
+        }
+        let tokens = &*tokens;
         let visible = |i: usize, t: &Token| {
             shown(i, t) && (i < keep || matches!(t.kind, Kind::Open(_) | Kind::Close | Kind::OutOfFlow(_)))
         };
