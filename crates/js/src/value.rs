@@ -849,6 +849,17 @@ impl Atoms {
         self.all.get(k.0 as usize).and_then(Option::as_ref).map_or(AtomKind::Text, |a| a.kind)
     }
 
+    /// The number, if this is the text of one that arrays can have, but that
+    /// is no `Key::as_index`.
+    pub fn large_index(&self, k: Key) -> Option<u32> {
+        let text = &self.all.get(k.0 as usize)?.as_ref()?.text;
+        if text.len() != 10 {
+            return None;
+        }
+        let text = text.to_text();
+        text.parse().ok().filter(|i: &u32| *i != u32::MAX && !text.starts_with(['0', '+']))
+    }
+
     /// The name, or the description of a symbol.
     pub fn text(&self, k: Key) -> Str {
         match k.as_index() {

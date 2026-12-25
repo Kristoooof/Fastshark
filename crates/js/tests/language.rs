@@ -896,7 +896,7 @@ fn details_of_the_library() {
             "function* g() { yield 1; yield 2 } g().flatMap(x => [x, x]).take(3).toArray().join() + [...Iterator.concat([1], [2])]",
             "1,1,21,2",
         ),
-        ("[...new Set([1, 2, 3]).intersection(new Set([3, 2]))].join() + new Map([[1, 2]]).getOrInsert(3, 4)", "2,34"),
+        ("[...new Set([1, 2, 3]).intersection(new Set([3, 2]))].join() + new Map([[1, 2]]).getOrInsert(3, 4)", "3,24"),
         (
             "JSON.parse('[1.0, {\"a\": -0}]', function (k, v, c) { return c.source ?? v }).flat().map(x => x.a ?? x).join()",
             "1.0,-0",
@@ -1132,4 +1132,145 @@ fn damage() {
             vm.run_script("regex", "try { new RegExp(damaged, 'u').test(damaged) } catch {} try { new RegExp(damaged).test(damaged) } catch {}")
         });
     }
+}
+
+#[test]
+fn dates_of_temporal() {
+    check(&[
+        ("Temporal.PlainDate.from('2026-12-25').add({months: 2, days: 4}).toString()", "2027-03-01"),
+        ("Temporal.PlainDate.from('2024-02-29').add({years: 1}).toString()", "2025-02-28"),
+        (
+            "Temporal.ZonedDateTime.from('2026-03-29T01:30[Europe/Budapest]').add({hours: 1}).toString()",
+            "2026-03-29T03:30:00+02:00[Europe/Budapest]",
+        ),
+        ("Temporal.PlainDate.from('2026-01-01').until('2026-12-25', {largestUnit: 'month'}).toString()", "P11M24D"),
+        ("Temporal.Duration.from('PT90M').round({largestUnit: 'hour'}).toString()", "PT1H30M"),
+        ("[Temporal.PlainTime.from('1200'), Temporal.PlainTime.from('T1212')].join()", "12:00:00,12:12:00"),
+        ("new Date(0).toTemporalInstant().toString()", "1970-01-01T00:00:00Z"),
+        ("try { Temporal.PlainDate.from('2026-02-30') } catch (e) { e.name }", "RangeError"),
+        ("try { +Temporal.Now.instant() } catch (e) { e.name }", "TypeError"),
+    ]);
+}
+
+#[test]
+fn hostile_temporal() {
+    let long = "9".repeat(400);
+    let texts = [
+        "",
+        "P",
+        "-",
+        "[",
+        "]",
+        "[[",
+        "T",
+        "TT",
+        "2026-",
+        "+000000-01-01",
+        "-000000-01-01",
+        "2026-01-01[",
+        "2026-01-01[!u-ca=",
+        "2026-01-01[u-ca=hebrew][u-ca=x]",
+        "áé-őű",
+        "\u{1F600}",
+        "PT0.0000000001S",
+        "+275760-09-13T00:00Z",
+        "-271821-04-20T00:00Z",
+        "+999999-12-31",
+        &long,
+    ];
+    let mut vm = Vm::new();
+    for t in texts {
+        for class in [
+            "Duration",
+            "Instant",
+            "PlainDate",
+            "PlainTime",
+            "PlainDateTime",
+            "PlainYearMonth",
+            "PlainMonthDay",
+            "ZonedDateTime",
+        ] {
+            // No matter what comes out, nothing may break.
+            let source = format!("Temporal.{class}.from({t:?}.replace(/\\\\u/g, ''))");
+            let _ = vm.enter(|vm| vm.run_script("t", &source).map(drop));
+        }
+    }
+    let source = "
+        const wild = [0, -1, 1e300, NaN, 275760, -271821, 2 ** 53, 'x', null, {}];
+        for (const y of wild) for (const m of wild) for (const c of ['iso8601', 'hebrew', 'chinese', 'islamic-civil', 'japanese']) {
+            try { Temporal.PlainDate.from({year: y, month: m, day: 1, calendar: c}).add({months: 1e6}) } catch {}
+            try { new Temporal.PlainDate(y, m, 1, c).with({day: 40}).toString() } catch {}
+            try { Temporal.Duration.from({years: y, hours: m}).total({unit: 'day', relativeTo: '2026-01-01'}) } catch {}
+        }
+        'done'";
+    let v = vm.enter(|vm| vm.run_script("t", source).map(|v| vm.display(&v)).map_err(|e| vm.display(&e)));
+    assert_eq!(v.as_deref(), Ok("done"));
+}
+
+#[test]
+fn worlds_of_their_own() {
+    let mut vm = Vm::new();
+    let realm = vm.enter(|vm| vm.new_realm());
+    vm.enter(|vm| {
+        let global = vm.in_realm(realm, |vm| vm.global);
+        vm.set_global_value("other", Value::Obj(global));
+    });
+    let mut run = |source: &str| {
+        vm.enter(|vm| vm.run_script("t", source).map(|v| vm.display(&v)).map_err(|e| vm.display(&e))).unwrap()
+    };
+    assert_eq!(run("[other.Array === Array, other.eval('[]') instanceof Array].join()"), "false,false");
+    assert_eq!(run("Array.isArray(other.eval('[1]'))"), "true");
+    assert_eq!(run("other.eval('var mine = 5; mine') + typeof mine"), "5undefined");
+    assert_eq!(
+        run("try { other.eval('null.x') } catch (e) { [e instanceof TypeError, e instanceof other.TypeError].join() }"),
+        "false,true"
+    );
+    // Many times, so that machine code calls across as well.
+    assert_eq!(
+        run("var f = other.eval('(function(a) { return [a, typeof f, this === globalThis] })');
+            function g() { let l; for (let i = 0; i < 3000; i++) l = f(i); return l }
+            var l = g(); l.join() + (l instanceof other.Array)"),
+        "2999,undefined,truetrue"
+    );
+    assert_eq!(
+        run("[...other.eval('(function*() { yield* [1, 2] })')()].join() + [1].concat(other.eval('[2]'))"),
+        "1,21,2"
+    );
+    assert_eq!(
+        run("class A extends other.Array {} var a = new A(); a.push(3); (a instanceof A) + ',' + a.length"),
+        "true,1"
+    );
+}
+
+#[test]
+fn calls_at_the_end() {
+    check(&[
+        ("'use strict'; function f(n, s) { return n ? f(n - 1, s + 1) : s } f(300000, 0)", "300000"),
+        (
+            "'use strict'; const even = n => n === 0 || odd(n - 1), odd = n => n !== 0 && even(n - 1); even(200001)",
+            "false",
+        ),
+        // Without the promise of strict code it ends, as everywhere.
+        ("function f(n) { return n ? f(n - 1) : 'no' } try { f(1e6) } catch (e) { e.name }", "RangeError"),
+        ("'use strict'; function f(n) { return 1 + f(n) } try { f(1) } catch (e) { e.name }", "RangeError"),
+        // What the callers still have to do is done.
+        (
+            "'use strict'; let c = 0; function f(n) { try { if (n) return f(n - 1); return 1 } finally { c++ } } f(500) + c",
+            "502",
+        ),
+    ]);
+}
+
+#[test]
+fn temporal_comes_late() {
+    // Whoever looks first finds it as if it had always been there.
+    assert_eq!(run("Object.getOwnPropertyNames(Temporal).length"), "9");
+    assert_eq!(run("'PlainDate' in Temporal && !('x' in Temporal) && 'Temporal' in globalThis"), "true");
+    assert_eq!(run("new Date(5).toTemporalInstant().epochMilliseconds"), "5");
+    assert_eq!(run("Temporal.x = 1; [Temporal.x, typeof Temporal.Now].join()"), "1,object");
+    assert_eq!(
+        run("function f(o) { return o.Now } for (var i = 0; i < 3000; i++) f({}); typeof f(Temporal)"),
+        "object"
+    );
+    assert_eq!(run("Object.freeze(Temporal); typeof Temporal.Instant.from"), "function");
 }

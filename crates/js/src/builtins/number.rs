@@ -417,8 +417,9 @@ fn parse_int(vm: &mut Vm, c: Call) -> Res {
 
 fn parse_float(vm: &mut Vm, c: Call) -> Res {
     let s = vm.arg(c, 0);
-    if let Value::Num(_) = s {
-        return Ok(s);
+    if let Value::Num(n) = s {
+        // The text of -0 has no sign.
+        return Ok(Value::Num(if n == 0.0 { 0.0 } else { n }));
     }
     let s = vm.to_str(&s)?;
     let text = trim(&s, true, false).to_text();

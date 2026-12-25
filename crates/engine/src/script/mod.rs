@@ -465,6 +465,7 @@ fn run(
 ) {
     let mut vm = Vm::new();
     vm.time_zone = time::zone_offset;
+    vm.zone = iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into());
     vm.language = engine.net.language.as_deref().and_then(|l| l.split([',', ';']).next()).unwrap_or("en-US").into();
     vm.interrupt = Some(stop);
     let dollar = vm.plain_object();

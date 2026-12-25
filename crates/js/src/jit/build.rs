@@ -1689,7 +1689,10 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
 
     fn quick(&self, f: Obj) -> Option<crate::object::Quick> {
-        if let Kind::Native(n) = self.vm.heap.kind(f) { n.quick } else { None }
+        match self.vm.heap.kind(f) {
+            Kind::Native(n) if n.realm == self.vm.realm => n.quick,
+            _ => None,
+        }
     }
 
     /// Whether a place is about a property with a function behind it, which is
@@ -2852,6 +2855,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             && let Kind::Function(c) = self.vm.heap.kind(f)
             && let Some(l) = c.code.linked.get()
             && l.simple
+            && l.realm == self.vm.realm
             && l.code.rest.is_none()
         {
             let code = super::words::<_, 1>(&c.code)[0];
@@ -2876,6 +2880,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             && let Kind::Function(c) = self.vm.heap.kind(f)
             && let Some(l) = c.code.linked.get()
             && l.makes
+            && l.realm == self.vm.realm
             && c.fields.is_none()
             && l.code.rest.is_none()
         {

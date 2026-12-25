@@ -43,7 +43,7 @@ fn meta(src: &str) -> Meta {
     let Some(text) = src.split_once("/*---").and_then(|s| s.1.split_once("---*/")).map(|s| s.0) else { return m };
     let mut key = "";
     let (mut phase, mut kind) = (String::new(), String::new());
-    for line in text.lines() {
+    for line in text.split(['\n', '\r']) {
         let inner = line.trim();
         if !line.starts_with([' ', '\t', '-']) && !inner.is_empty() {
             key = line.split(':').next().unwrap_or_default().trim();
@@ -113,7 +113,8 @@ fn agent_start(vm: &mut Vm, c: Call) -> Result<Value, Value> {
             eprintln!("agent: {}", vm.enter(|vm| vm.display(&e)));
         }
         let until = Instant::now() + Duration::from_secs(8);
-        while vm.enter(|vm| vm.poll_waits()) && Instant::now() < until {
+        // Twice, since what ends may start another one.
+        while (vm.enter(|vm| vm.poll_waits()) || vm.enter(|vm| vm.poll_waits())) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(1));
         }
     };
@@ -193,41 +194,52 @@ fn gc(vm: &mut Vm, _: Call) -> Result<Value, Value> {
     Ok(Value::Undefined)
 }
 
+fn create_realm(vm: &mut Vm, _: Call) -> Result<Value, Value> {
+    let realm = vm.new_realm();
+    let o = vm.in_realm(realm, add_tools);
+    Ok(Value::Obj(o))
+}
+
+/// What the tests expect besides the language.
+fn add_tools(vm: &mut Vm) -> fastshark_js::value::Obj {
+    let global = vm.global;
+    vm.method(global, "print", 1, print);
+    let o = vm.plain_object();
+    vm.method(o, "evalScript", 1, eval_script);
+    vm.method(o, "detachArrayBuffer", 1, detach);
+    vm.method(o, "gc", 0, gc);
+    vm.method(o, "createRealm", 0, create_realm);
+    let key = vm.heap.key("global");
+    let _ = vm.set(o, key, Value::Obj(global));
+    let key = vm.heap.key("IsHTMLDDA");
+    let _ = vm.set(o, key, Value::Num(f64::from_bits(fastshark_js::value::ALL_BITS)));
+    let agent = vm.plain_object();
+    vm.methods(
+        agent,
+        &[
+            ("start", 1, agent_start),
+            ("broadcast", 1, agent_broadcast),
+            ("receiveBroadcast", 1, agent_receive),
+            ("report", 1, agent_report),
+            ("getReport", 0, agent_get_report),
+            ("sleep", 1, agent_sleep),
+            ("monotonicNow", 0, agent_now),
+            ("leaving", 0, |_, _| Ok(Value::Undefined)),
+        ],
+    );
+    let key = vm.heap.key("agent");
+    let _ = vm.set(o, key, Value::Obj(agent));
+    vm.set_global_value("$262", Value::Obj(o));
+    o
+}
+
 fn new_vm(folder: &Path, agents: Arc<Agents>, inbox: Option<Receiver<Message>>) -> Vm {
     let mut vm = Vm::new();
     vm.limits.time = Duration::from_secs(10);
     vm.limits.memory = 512 << 20;
     vm.host = Some(Box::new(Host { folder: folder.into(), printed: Vec::new(), agents, inbox }));
     vm.importer = Some(import);
-    vm.enter(|vm| {
-        let global = vm.global;
-        vm.method(global, "print", 1, print);
-        let o = vm.plain_object();
-        vm.method(o, "evalScript", 1, eval_script);
-        vm.method(o, "detachArrayBuffer", 1, detach);
-        vm.method(o, "gc", 0, gc);
-        let key = vm.heap.key("global");
-        let _ = vm.set(o, key, Value::Obj(global));
-        let key = vm.heap.key("IsHTMLDDA");
-        let _ = vm.set(o, key, Value::Num(f64::from_bits(fastshark_js::value::ALL_BITS)));
-        let agent = vm.plain_object();
-        vm.methods(
-            agent,
-            &[
-                ("start", 1, agent_start),
-                ("broadcast", 1, agent_broadcast),
-                ("receiveBroadcast", 1, agent_receive),
-                ("report", 1, agent_report),
-                ("getReport", 0, agent_get_report),
-                ("sleep", 1, agent_sleep),
-                ("monotonicNow", 0, agent_now),
-                ("leaving", 0, |_, _| Ok(Value::Undefined)),
-            ],
-        );
-        let key = vm.heap.key("agent");
-        let _ = vm.set(o, key, Value::Obj(agent));
-        vm.set_global_value("$262", Value::Obj(o));
-    });
+    vm.enter(add_tools);
     vm
 }
 

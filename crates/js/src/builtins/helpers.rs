@@ -751,10 +751,10 @@ fn step_zip(vm: &mut Vm, h: Obj) -> Res<Option<Value>> {
         return Ok(None);
     }
     let mut out = Vec::with_capacity(n);
-    for i in 0..n {
+    for (i, pad) in padding.iter().enumerate() {
         let (iter, next) = pair(vm, i);
         if iter.is_undefined() {
-            out.push(padding[i].clone());
+            out.push(pad.clone());
             continue;
         }
         match vm.iterator_step(&iter, &next) {
@@ -771,7 +771,7 @@ fn step_zip(vm: &mut Vm, h: Obj) -> Res<Option<Value>> {
                     if open_pairs(vm, &Value::Obj(list)).is_empty() {
                         return Ok(None);
                     }
-                    out.push(padding[i].clone());
+                    out.push(pad.clone());
                     continue;
                 }
                 let mut failed = None;

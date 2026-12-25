@@ -1198,10 +1198,7 @@ fn sort(vm: &mut Vm, c: Call) -> Res {
     }
     for i in count..n {
         vm.breathe()?;
-        let key = vm.index_key(i);
-        if vm.has(o, key)? {
-            remove(vm, o, i)?;
-        }
+        remove(vm, o, i)?;
     }
     Ok(Value::Obj(o))
 }

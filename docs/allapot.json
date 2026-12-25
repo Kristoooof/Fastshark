@@ -1,6 +1,6 @@
 {
   "most": 9,
-  "dolog": "A hivatalos nyelvi tesztek 80,4%-a megy át (74,1%-ról); folytatás hajnali 5-kor",
+  "dolog": "A hivatalos nyelvi tesztek 99,99%-a átmegy (80,4%-ról); most a webes felületek jönnek",
   "lepesek": [
     {
       "nev": "Alap",
@@ -45,7 +45,7 @@
     {
       "nev": "JavaScript és webes felületek",
       "suly": 12,
-      "kesz": 8
+      "kesz": 55
     },
     {
       "nev": "Videó II.: minden formátum",

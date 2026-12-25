@@ -96,6 +96,9 @@ fn object_arg(vm: &mut Vm, c: Call, i: usize) -> Res<Obj> {
     if let Value::Obj(o) = v {
         return Ok(o);
     }
+    if v.is_all() {
+        return Ok(vm.all_object());
+    }
     let what = vm.display(&v);
     Err(vm.type_error(&format!("{what} is not an object")))
 }

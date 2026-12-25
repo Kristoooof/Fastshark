@@ -107,8 +107,8 @@ impl Vm {
         if !std::mem::replace(&mut self.heap.get_mut(o).lazy, false) {
             return;
         }
-        let Kind::Function(c) = self.heap.kind(o) else { return };
-        let code = c.code.code.clone();
+        let Kind::Function(c) = self.heap.kind(o) else { return crate::builtins::temporal::fill(self, o) };
+        let (code, realm) = (c.code.code.clone(), c.code.realm);
         self.heap.put(o, k::LENGTH, Value::Num(f64::from(code.length)), Flags::CONFIGURABLE);
         self.heap.put(o, k::NAME, Value::str(&code.name), Flags::CONFIGURABLE);
         let shape = FunctionShape::of(&code);
@@ -120,7 +120,7 @@ impl Vm {
             FunctionShape::AsyncGenerator => Proto::AsyncGenerator,
             _ => Proto::Object,
         };
-        let parent = self.proto(parent);
+        let parent = self.in_realm(realm, |vm| vm.proto(parent));
         let p = self.heap.alloc(Some(parent), Kind::Ordinary);
         if shape == FunctionShape::Constructor {
             self.heap.put(p, k::CONSTRUCTOR, Value::Obj(o), Flags::HIDDEN);
@@ -136,7 +136,9 @@ impl Vm {
     /// The property itself, without looking at prototypes.
     pub fn get_own(&mut self, o: Obj, key: Key) -> Res<Option<Slot>> {
         let object = self.heap.get(o);
-        if object.lazy && matches!(key, k::LENGTH | k::NAME | k::PROTOTYPE) {
+        if object.lazy
+            && (matches!(key, k::LENGTH | k::NAME | k::PROTOTYPE) || !matches!(object.kind, Kind::Function(_)))
+        {
             self.materialize(o);
         }
         match (&self.heap.get(o).kind, key.as_index()) {
@@ -290,6 +292,10 @@ impl Vm {
                     return Ok(Value::Str(s.slice(i as usize, i as usize + 1)));
                 }
                 Proto::String
+            }
+            v if v.is_all() => {
+                let o = self.all_object();
+                return self.get(o, key);
             }
             Value::Num(_) => Proto::Number,
             Value::Bool(_) => Proto::Boolean,
@@ -895,7 +901,7 @@ impl Vm {
         }
         let n = crate::convert::string_to_number(&Str::new(&text));
         (crate::convert::number_to_string(n) == text)
-            .then(|| (n >= 0.0 && n < 1e15 && n.fract() == 0.0).then_some(n as usize))
+            .then(|| ((0.0..1e15).contains(&n) && n.fract() == 0.0).then_some(n as usize))
     }
 
     /// Whether other objects of the same shape behave the same.
@@ -907,7 +913,7 @@ impl Vm {
             Kind::Array(_) | Kind::Arguments(_) => key != k::LENGTH && key.as_index().is_none(),
             Kind::Typed(_) => self.typed_key(key).is_none(),
             Kind::Function(_) => !matches!(key, k::LENGTH | k::NAME | k::PROTOTYPE) || !self.heap.get(o).lazy,
-            _ => true,
+            _ => !self.heap.get(o).lazy,
         }
     }
 

@@ -2064,7 +2064,10 @@ impl Compiler {
                                 self.emit(Op::ToKey);
                                 self.emit(Op::Dup);
                                 self.emit(Op::Rot4);
-                            } else if matches!((key, &e.target), (Key::Computed(_), Pattern::Member(_))) {
+                            } else if matches!(key, Key::Computed(_))
+                                && (matches!(e.target, Pattern::Member(_))
+                                    || matches!(&e.target, Pattern::Name(n, _) if !self.withs_around(n).is_empty()))
+                            {
                                 self.emit(Op::ToKey);
                             }
                             base = self.target_base(&e.target, how)?;

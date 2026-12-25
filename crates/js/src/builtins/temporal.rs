@@ -686,8 +686,12 @@ fn to_time(vm: &mut Vm, v: &Value, with: &Value) -> Res<PlainTime> {
         Value::Str(s) => {
             let s = date_text(vm, s)?;
             // With this letter it cannot be mistaken for a date.
+            let is_digits = |b: &[u8]| b.iter().all(u8::is_ascii_digit);
             let b = s.as_bytes();
-            let is_offset = b.len() == 9 && b[4] == b'-' && b[5..].iter().all(u8::is_ascii_digit);
+            let bare = s.split('[').next().unwrap_or_default().as_bytes();
+            // Neither a day nor a month 0 exists, so these are no dates.
+            let no_date = matches!(bare.len(), 4 | 6) && is_digits(bare) && bare.ends_with(b"00");
+            let is_offset = no_date || b.len() == 9 && b[4] == b'-' && is_digits(&b[5..]);
             let t = if s.starts_with(['T', 't']) || is_offset {
                 let s = format!("1970-01-01T{}", s.trim_start_matches(['T', 't']));
                 run(vm, || Ok(PlainDateTime::from_parsed(ParsedDateTime::from_utf8(s.as_bytes())?)?.to_plain_time()))?
@@ -936,23 +940,37 @@ pub fn install(vm: &mut Vm) {
     let t = vm.plain_object();
     vm.tag(t, "Temporal");
     vm.set_global_value("Temporal", Value::Obj(t));
-    now(vm, t);
-    duration(vm, t);
-    instant(vm, t);
-    plain_date(vm, t);
-    plain_time(vm, t);
-    plain_date_time(vm, t);
-    plain_year_month(vm, t);
-    plain_month_day(vm, t);
-    zoned_date_time(vm, t);
+    // Few pages need it, and it is large.
+    vm.heap.make_unique(t);
+    vm.heap.get_mut(t).lazy = true;
+    vm.temporal = Some(t);
     let p = vm.proto(Proto::Date);
     vm.method(p, "toTemporalInstant", 0, |vm, c| {
         let t = super::date::this_time(vm, c)?;
         if t.is_nan() {
             return Err(vm.range_error("Invalid time value"));
         }
+        if let Some(t) = vm.temporal {
+            vm.materialize(t);
+        }
         let i = run(vm, || Instant::from_epoch_milliseconds(t as i64))?;
         Ok(wrap(vm, Thing::Instant(i)))
+    });
+}
+
+/// Puts everything into the object `Temporal` as soon as somebody looks at it.
+pub fn fill(vm: &mut Vm, t: Obj) {
+    let there = if vm.temporal == Some(t) { None } else { vm.realms.iter().position(|r| r.temporal == Some(t)) };
+    vm.in_realm(there.map_or(vm.realm, |i| i as u32), |vm| {
+        now(vm, t);
+        duration(vm, t);
+        instant(vm, t);
+        plain_date(vm, t);
+        plain_time(vm, t);
+        plain_date_time(vm, t);
+        plain_year_month(vm, t);
+        plain_month_day(vm, t);
+        zoned_date_time(vm, t);
     });
 }
 

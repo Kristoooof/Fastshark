@@ -392,7 +392,7 @@ fn by_symbol(vm: &mut Vm, c: Call, name: Key, flags: &str) -> Res {
     if name == k::MATCH_ALL && super::regexp::is_regexp(vm, &what)? {
         need_global(vm, &what, "matchAll")?;
     }
-    if let Value::Obj(o) = what {
+    if let Some(o) = vm.object_behind(&what) {
         let f = vm.get(o, name)?;
         if !f.is_nullish() {
             return vm.call(&f, what, &[this]);
@@ -420,7 +420,7 @@ fn replace(vm: &mut Vm, c: Call, all: bool) -> Res {
     if this.is_nullish() {
         return Err(vm.type_error("String.prototype.replace called on null or undefined"));
     }
-    if let Value::Obj(o) = what {
+    if let Some(o) = vm.object_behind(&what) {
         if all && super::regexp::is_regexp(vm, &what)? {
             need_global(vm, &what, "replaceAll")?;
         }
@@ -522,7 +522,7 @@ pub fn expand(
 
 fn split(vm: &mut Vm, c: Call) -> Res {
     let (this, separator, limit) = (vm.this(c), vm.arg(c, 0), vm.arg(c, 1));
-    if let Value::Obj(o) = separator {
+    if let Some(o) = vm.object_behind(&separator) {
         let f = vm.get(o, k::SPLIT)?;
         if !f.is_nullish() {
             return vm.call(&f, separator, &[this, limit]);

@@ -223,8 +223,11 @@ impl Vm {
     }
 
     /// Whether this is the constructor of the same name in another realm.
-    pub(crate) fn is_foreign(&self, _: &Value, _: Proto) -> bool {
-        false
+    pub(crate) fn is_foreign(&self, c: &Value, name: Proto) -> bool {
+        let Value::Obj(c) = c else { return false };
+        let Kind::Native(n) = self.heap.kind(*c) else { return false };
+        let Some(other) = self.realms.get(n.realm as usize).filter(|_| n.realm != self.realm) else { return false };
+        self.heap.find(*c, k::PROTOTYPE).is_some_and(|s| s.value.as_obj() == Some(other.protos[name as usize]))
     }
 
     /// Whether this is a built-in constructor with this prototype.

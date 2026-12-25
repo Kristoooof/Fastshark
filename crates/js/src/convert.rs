@@ -357,6 +357,7 @@ impl Vm {
         let proto = match v {
             Value::Obj(o) => return Ok(*o),
             Value::Str(_) => Proto::String,
+            v if v.is_all() => return Ok(self.all_object()),
             Value::Num(_) => Proto::Number,
             Value::Bool(_) => Proto::Boolean,
             Value::Sym(_) => Proto::Symbol,

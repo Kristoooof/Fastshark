@@ -291,10 +291,16 @@ szálon (1%-ért 28 MB).
 | | átmegy |
 | --- | ---: |
 | 0.9.0 | 74,1% |
-| elemzési hibák, reguláris kifejezések, teljes Unicode 17 | **80,4%** |
+| elemzési hibák, reguláris kifejezések, teljes Unicode 17 | 80,4% |
+| a hiányzó nyelvi elemek és beépített függvények | **99,99%** (48 323 teszt) |
 
-A hiány zöme egy-egy nagyobb téma: a `Temporal` (4600 teszt), a közvetlen `eval`, az átméretezhető és közös memóriájú
-`ArrayBuffer` az `Atomics` függvényeivel, az iterátorok segédfüggvényei, a `using`, a tömbök ritka esetei és a több „világ” (realm).
+Ami közben bekerült: közvetlen `eval`, `with`, `using`, átméretezhető és közös memóriájú `ArrayBuffer` az `Atomics` függvényeivel,
+bájtok base64 alakja, az iterátorok és halmazok segédfüggvényei, `Temporal`, JSON-modulok, több „világ” (realm, az `<iframe>` alapja)
+és a szigorú kód farokhívásai. A `Temporal` felülete saját; a naptárak és időzónák számításai a `temporal_rs` könyvtárból valók
+(ilyet használ a V8 is, JavaScript-motor nincs benne).
+
+A tesztek két valódi hibát is találtak, mindkettő weboldalakon is előjöhetett: a gépi kód eredménye a motor leállásakor kétszer
+szabadult fel (összeomlás lap bezárásakor), és egy hiányzó globális változó „hiányzó” maradt, ha később kapott értéket.
 
 **Feltétel:** a hivatalos nyelvi tesztcsomag (test262) elfogadott szabványra vonatkozó részének legalább 99,9%-a átmegy, és egy másik webhelyről
 beágyazott videólejátszó működik.

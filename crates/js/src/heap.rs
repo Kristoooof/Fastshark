@@ -836,7 +836,8 @@ impl Heap {
         let rank = |k: Key| match k.as_index() {
             Some(i) => (0, i),
             None if self.atoms.kind(k) == AtomKind::Symbol => (2, 0),
-            None => (1, 0),
+            // Numbers that are too large for a `Key` of their own.
+            None => self.atoms.large_index(k).map_or((1, 0), |i| (0, i)),
         };
         if !all.is_sorted_by_key(|(k, _)| rank(*k)) {
             all.sort_by_key(|(k, _)| rank(*k));

@@ -60,6 +60,32 @@ pub struct SavedFrame {
 }
 
 impl Frame {
+    /// Whether nothing is left to do here but to return what is being called.
+    fn only_waits(&self) -> bool {
+        use FunctionKind::{Arrow, Method, Normal};
+        let code = &self.code.code;
+        if !code.strict || self.new_target.is_some() || self.generator.is_some() || self.pc == 0 {
+            return false;
+        }
+        let at = self.pc as u32 - 1;
+        if !matches!(code.kind, Normal | Arrow | Method) || code.handlers.iter().any(|h| (h.start..h.end).contains(&at))
+        {
+            return false;
+        }
+        let mut pc = self.pc;
+        // Not forever, should jumps ever lead in a circle.
+        for _ in 0..64 {
+            match code.ops.get(pc) {
+                Some(Op::Jump(t)) => pc = *t as usize,
+                // Something under the result that is not needed any more.
+                Some(Op::Nip) => pc += 1,
+                Some(Op::Return) => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Machine code only fills in what is not zero.
     pub(crate) fn is_plain_when_zero() -> bool {
         let args: Option<Box<[Value]>> = None;
@@ -225,6 +251,11 @@ pub struct Vm {
     /// The built-in `next` of arrays, which loops need not really call.
     pub array_next: Option<Obj>,
     pub array_values: Option<Obj>,
+    /// The object behind `document.all`, which itself is a special number.
+    pub all: Option<Obj>,
+    /// Which of `realms` is in use. Its own place there is empty meanwhile.
+    pub(crate) realm: u32,
+    pub(crate) realms: Vec<Realm>,
     /// The empty text of symbols without a description.
     pub(crate) nameless: Str,
     /// The getter behind `Array[Symbol.species]`.
@@ -244,6 +275,7 @@ pub struct Vm {
     pub may_block: bool,
     /// Always throws. Strict functions have it in place of `arguments.callee`.
     pub refuses: Option<Obj>,
+    pub(crate) temporal: Option<Obj>,
     pub(crate) plain: crate::iterate::Plain,
     pub regexes: crate::regex::Cache,
     /// What `RegExp.prototype` has at first, to notice changes.
@@ -267,16 +299,55 @@ pub struct Vm {
     pub interrupt: Option<Arc<AtomicBool>>,
 }
 
+/// What every page or frame of it has for itself: the global object and all
+/// built-in objects. The one in use lies open in the `Vm`.
+#[derive(Default)]
+pub(crate) struct Realm {
+    pub(crate) protos: Vec<Obj>,
+    global: Option<Obj>,
+    lexicals: HashMap<Key, (CellId, bool)>,
+    known: HashMap<Obj, crate::jit::Known>,
+    array_next: Option<Obj>,
+    array_values: Option<Obj>,
+    eval: Option<Obj>,
+    refuses: Option<Obj>,
+    pub(crate) temporal: Option<Obj>,
+    from_async: Option<Obj>,
+    array_species: Value,
+    plain: crate::iterate::Plain,
+    regexp_parts: crate::builtins::regexp::Parts,
+}
+
+impl Realm {
+    fn trace(&self, m: &mut Marker) {
+        self.protos.iter().chain(self.known.keys()).for_each(|o| m.object(*o));
+        [self.global, self.array_next, self.array_values, self.eval, self.from_async, self.refuses, self.temporal]
+            .iter()
+            .flatten()
+            .for_each(|o| m.object(*o));
+        self.lexicals.values().for_each(|(c, _)| m.cell(*c));
+        m.value(&self.array_species);
+    }
+}
+
+/// The prototypes, and the global object.
+fn new_world(heap: &mut Heap) -> (Vec<Obj>, Obj) {
+    let object = heap.alloc(None, Kind::Ordinary);
+    let mut protos = vec![object];
+    for i in 1..Proto::Count as usize {
+        let kind = if i == Proto::Array as usize { Kind::Array(Vec::new()) } else { Kind::Ordinary };
+        protos.push(heap.alloc(Some(object), kind));
+    }
+    let global = heap.alloc(Some(object), Kind::Global);
+    protos.iter().for_each(|p| heap.make_unique(*p));
+    heap.make_unique(global);
+    (protos, global)
+}
+
 impl Vm {
     pub fn new() -> Vm {
         let mut heap = Heap::new(Atoms::new(NAMES, SYMBOLS));
-        let object = heap.alloc(None, Kind::Ordinary);
-        let mut protos = vec![object];
-        for i in 1..Proto::Count as usize {
-            let kind = if i == Proto::Array as usize { Kind::Array(Vec::new()) } else { Kind::Ordinary };
-            protos.push(heap.alloc(Some(object), kind));
-        }
-        let global = heap.alloc(Some(object), Kind::Global);
+        let (protos, global) = new_world(&mut heap);
         let seed =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
         let mut vm = Vm {
@@ -326,12 +397,16 @@ impl Vm {
             eval: None,
             array_species: Value::Undefined,
             nameless: Str::latin(Vec::new()),
+            all: None,
+            realm: 0,
+            realms: vec![Realm::default()],
             from_async: None,
             indexed_protos: false,
             waits: Vec::new(),
             symbol_objects: HashMap::default(),
             may_block: true,
             refuses: None,
+            temporal: None,
             plain: Default::default(),
             regexes: Default::default(),
             regexp_parts: Default::default(),
@@ -344,10 +419,94 @@ impl Vm {
             receiver: Value::Undefined,
             interrupt: None,
         };
-        (0..vm.protos.len()).for_each(|i| vm.heap.make_unique(vm.protos[i]));
-        vm.heap.make_unique(global);
         crate::builtins::install(&mut vm);
         vm
+    }
+
+    /// Makes another world with its own global object and built-in objects, as
+    /// a frame of a page has.
+    pub fn new_realm(&mut self) -> u32 {
+        let (protos, global) = new_world(&mut self.heap);
+        let new = self.realms.len() as u32;
+        self.realms.push(Realm { protos, global: Some(global), ..Default::default() });
+        self.in_realm(new, crate::builtins::install);
+        new
+    }
+
+    /// Runs `f` in another world.
+    pub fn in_realm<X>(&mut self, realm: u32, f: impl FnOnce(&mut Vm) -> X) -> X {
+        let old = self.realm;
+        self.enter_realm(realm);
+        let r = f(self);
+        self.enter_realm(old);
+        r
+    }
+
+    fn enter_realm(&mut self, realm: u32) {
+        if realm == self.realm {
+            return;
+        }
+        for i in [self.realm, realm] {
+            let r = &mut self.realms[i as usize];
+            std::mem::swap(&mut self.protos, &mut r.protos);
+            let global = r.global.replace(self.global);
+            self.global = global.unwrap_or(self.global);
+            std::mem::swap(&mut self.lexicals, &mut r.lexicals);
+            std::mem::swap(&mut self.known, &mut r.known);
+            std::mem::swap(&mut self.array_next, &mut r.array_next);
+            std::mem::swap(&mut self.array_values, &mut r.array_values);
+            std::mem::swap(&mut self.eval, &mut r.eval);
+            std::mem::swap(&mut self.refuses, &mut r.refuses);
+            std::mem::swap(&mut self.temporal, &mut r.temporal);
+            std::mem::swap(&mut self.from_async, &mut r.from_async);
+            std::mem::swap(&mut self.array_species, &mut r.array_species);
+            std::mem::swap(&mut self.plain, &mut r.plain);
+            std::mem::swap(&mut self.regexp_parts, &mut r.regexp_parts);
+        }
+        self.realm = realm;
+    }
+
+    /// The object that `v` is, which may be `document.all`.
+    pub(crate) fn object_behind(&mut self, v: &Value) -> Option<Obj> {
+        if v.is_all() { Some(self.all_object()) } else { v.as_obj() }
+    }
+
+    /// The object behind `document.all`.
+    pub(crate) fn all_object(&mut self) -> Obj {
+        if let Some(o) = self.all {
+            return o;
+        }
+        let o = self.plain_object();
+        self.all = Some(o);
+        o
+    }
+
+    /// The world a function belongs to (`GetFunctionRealm`).
+    pub(crate) fn function_realm(&mut self, mut f: Obj) -> Res<u32> {
+        loop {
+            f = match self.heap.kind(f) {
+                Kind::Function(c) => return Ok(c.code.realm),
+                Kind::Native(n) => return Ok(n.realm),
+                Kind::Bound(b) => b.target,
+                Kind::Proxy(Some((target, _)), _) => *target,
+                Kind::Proxy(None, _) => return Err(self.type_error("the proxy has been revoked")),
+                _ => return Ok(self.realm),
+            };
+        }
+    }
+
+    /// Calls a function of another world, which is on the stack.
+    #[cold]
+    fn call_abroad(&mut self, realm: u32, argc: usize, new_target: Option<Obj>) -> Res<Option<Value>> {
+        let at = self.stack.len() - argc - 2;
+        if self.nested > self.limits.native || !self.has_depth() {
+            self.stack.truncate(at);
+            return Err(self.too_deep());
+        }
+        self.nested += 1;
+        let r = self.in_realm(realm, |vm| vm.call_on_stack(argc, new_target));
+        self.nested -= 1;
+        r.map(Some)
     }
 
     pub(crate) const PC: usize = std::mem::offset_of!(Vm, pc);
@@ -386,6 +545,11 @@ impl Vm {
         self.stack.len() * size_of::<Value>() + bytes <= self.stack_limit && self.frames.len() < self.frame_limit
     }
 
+    /// Whether three quarters of the stack are full.
+    fn is_crowded(&self) -> bool {
+        self.stack.len() >= self.limits.stack / 4 * 3
+    }
+
     /// Machine code may put so many values on the stack.
     pub(crate) fn make_room(&mut self, n: usize) {
         if self.stack.capacity() - self.stack.len() < n {
@@ -395,8 +559,8 @@ impl Vm {
         if self.frames.capacity() - self.frames.len() < 2 {
             self.frames.reserve(self.frames.len().max(64));
         }
-        self.stack_limit = self.stack.capacity().min(self.limits.stack) * size_of::<Value>();
-        self.frame_limit = self.frames.capacity().min(self.limits.frames);
+        self.stack_limit = self.stack.capacity().min(self.limits.stack / 4 * 3) * size_of::<Value>();
+        self.frame_limit = self.frames.capacity().min(self.limits.frames / 4 * 3);
     }
 
     /// Where the running function finds the variables of outer ones.
@@ -423,7 +587,8 @@ impl Vm {
     /// interpreter has to do it.
     pub(crate) fn machine_call(&mut self, pc: usize, argc: usize, is_new: bool) -> Res<bool> {
         self.pc = pc;
-        if !self.has_depth() {
+        // Later on only the interpreter can make room, see `drop_waiting`.
+        if !self.has_depth() || self.frames.len() >= self.limits.frames / 4 * 3 || self.is_crowded() {
             return Ok(false);
         }
         self.pc = pc + 1;
@@ -445,6 +610,7 @@ impl Vm {
         if let Value::Obj(f) = self.stack[at]
             && let Kind::Function(c) = self.heap.kind(f)
             && let Some(l) = c.code.linked.get()
+            && l.realm == self.realm
             && l.heat.is_ready()
             && if is_new { l.makes } else { l.simple }
         {
@@ -700,9 +866,12 @@ impl Vm {
         self.nested += 1;
         let ready = match &self.stack[at] {
             Value::Obj(f) => match self.heap.kind(*f) {
-                Kind::Function(c) => {
-                    c.code.linked.get().filter(|l| l.makes && l.heat.is_ready()).map(|l| (*f, CodeRef::of(l)))
-                }
+                Kind::Function(c) => c
+                    .code
+                    .linked
+                    .get()
+                    .filter(|l| l.makes && l.realm == self.realm && l.heat.is_ready())
+                    .map(|l| (*f, CodeRef::of(l))),
                 _ => None,
             },
             _ => None,
@@ -892,7 +1061,7 @@ impl Vm {
 
     /// Prepares shared code for this page.
     pub fn link(&mut self, code: &Arc<Code>, module: Option<u32>) -> Rc<Unlinked> {
-        Rc::new(Unlinked { code: code.clone(), module, linked: OnceCell::new() })
+        Rc::new(Unlinked { code: code.clone(), realm: self.realm, module, linked: OnceCell::new() })
     }
 
     fn linked(&mut self, c: &Rc<Unlinked>) -> CodeRef {
@@ -934,6 +1103,7 @@ impl Vm {
             keys,
             children: code.children.iter().map(|_| OnceCell::new()).collect(),
             templates: Default::default(),
+            realm: self.realm,
             module,
             heat: Default::default(),
             simple: !(code.is_async || code.is_generator || code.wants_arguments)
@@ -1082,8 +1252,9 @@ impl Vm {
         self.frames.iter().for_each(|f| f.trace(&mut m));
         self.protos.iter().for_each(|o| m.object(*o));
         m.object(self.global);
+        self.all.iter().for_each(|o| m.object(*o));
         self.known.keys().for_each(|o| m.object(*o));
-        [self.array_next, self.array_values, self.eval, self.from_async, self.refuses]
+        [self.array_next, self.array_values, self.eval, self.from_async, self.refuses, self.temporal]
             .iter()
             .flatten()
             .for_each(|o| m.object(*o));
@@ -1092,6 +1263,7 @@ impl Vm {
         }
         m.shapes(&self.roots.iter().filter(|r| r.0 != Obj(u32::MAX)).map(|r| r.1).collect::<Vec<u32>>());
         self.lexicals.values().for_each(|(c, _)| m.cell(*c));
+        self.realms.iter().for_each(|r| r.trace(&mut m));
         self.symbols.values().for_each(|s| m.key(*s));
         self.rejected.iter().for_each(|o| m.object(*o));
         for j in &self.jobs {
@@ -1128,6 +1300,7 @@ impl Vm {
             && let Kind::Function(c) = self.heap.kind(*o)
             && let Some(l) = c.code.linked.get()
             && l.simple
+            && l.realm == self.realm
             && l.heat.is_ready()
             && self.nested <= self.limits.native
             && self.has_depth()
@@ -1186,7 +1359,11 @@ impl Vm {
             let Value::Obj(o) = c.f else { return self.call(&c.f, c.this.clone(), args) };
             let ready = match self.heap.kind(o) {
                 Kind::Function(f) => f.code.linked.get().filter(|l| {
-                    l.simple && l.heat.entry.get() != 0 && l.code.rest.is_none() && l.code.params as usize <= 8
+                    l.simple
+                        && l.realm == self.realm
+                        && l.heat.entry.get() != 0
+                        && l.code.rest.is_none()
+                        && l.code.params as usize <= 8
                 }),
                 _ => None,
             };
@@ -1278,6 +1455,9 @@ impl Vm {
             let at = self.stack.len() - argc - 2;
             let Value::Obj(f) = self.stack[at] else { return Ok(argc) };
             let Kind::Native(n) = self.heap.kind(f) else { return Ok(argc) };
+            if n.realm != self.realm {
+                return Ok(argc);
+            }
             if std::ptr::fn_addr_eq(n.f, crate::builtins::function::CALL) {
                 if argc == 0 {
                     self.stack.push(Value::Undefined);
@@ -1301,7 +1481,7 @@ impl Vm {
     /// Calls the function behind a property of `o`. Most of them are built in.
     pub(crate) fn ask_function(&mut self, g: Obj, o: Obj) -> Res {
         let run = match self.heap.kind(g) {
-            Kind::Native(n) if self.nested <= self.limits.native => {
+            Kind::Native(n) if self.nested <= self.limits.native && n.realm == self.realm => {
                 if let Some(v) = n.quick.and_then(|q| q(self, o)) {
                     return Ok(v);
                 }
@@ -1327,6 +1507,10 @@ impl Vm {
         let argc = if new_target.is_none() { self.straighten(argc)? } else { argc };
         let at = self.stack.len() - argc - 2;
         let Value::Obj(f) = self.stack[at] else {
+            if self.stack[at].is_all() && new_target.is_none() {
+                self.stack.truncate(at);
+                return Ok(Some(Value::Null));
+            }
             let what = self.display(&self.stack[at].clone());
             self.stack.truncate(at);
             return Err(self.type_error(&format!("{what} is not a function")));
@@ -1337,6 +1521,9 @@ impl Vm {
                 if new_target.is_some() && !n.is_constructor {
                     self.stack.truncate(at);
                     return Err(self.type_error("not a constructor"));
+                }
+                if n.realm != self.realm {
+                    return self.call_abroad(n.realm, argc, new_target);
                 }
                 let run = n.f;
                 if let Err(e) = self.breathe() {
@@ -1384,8 +1571,11 @@ impl Vm {
         let Kind::Function(c) = self.heap.kind(f) else { return Ok(None) };
         let (linked, fields) = (c.code.clone(), c.fields);
         let code = &linked.code;
+        let is_abroad = linked.realm != self.realm;
         let problem = match (new_target, code.kind) {
-            (None, Constructor | DerivedConstructor) => Some("Class constructor cannot be invoked without 'new'"),
+            (None, Constructor | DerivedConstructor) if !is_abroad => {
+                Some("Class constructor cannot be invoked without 'new'")
+            }
             (Some(_), Normal | Constructor | DerivedConstructor) if !code.is_async && !code.is_generator => None,
             (Some(_), _) => Some("not a constructor"),
             _ => None,
@@ -1393,6 +1583,9 @@ impl Vm {
         if let Some(p) = problem {
             self.stack.truncate(at);
             return Err(self.type_error(p));
+        }
+        if is_abroad {
+            return self.call_abroad(linked.realm, argc, new_target);
         }
         if self.frames.len() >= self.limits.frames || self.stack.len() > self.limits.stack {
             self.stack.truncate(at);
@@ -1455,7 +1648,14 @@ impl Vm {
     pub fn proto_from(&mut self, new_target: Obj, default: Proto) -> Res<Obj> {
         match self.get(new_target, k::PROTOTYPE)? {
             Value::Obj(p) => Ok(p),
-            _ => Ok(self.proto(default)),
+            _ => {
+                let realm = self.function_realm(new_target)?;
+                Ok(if realm == self.realm {
+                    self.proto(default)
+                } else {
+                    self.realms[realm as usize].protos[default as usize]
+                })
+            }
         }
     }
 
@@ -1541,6 +1741,17 @@ impl Vm {
     /// Goes on with a function that stopped. `mode`: 0 for a value, 1 for an
     /// error, 2 for `return`. `stopped` then tells why it stopped again.
     pub fn resume(&mut self, g: Obj, mode: i32, v: Value) -> Res {
+        let saved = match self.heap.kind(g) {
+            Kind::Generator(g) => g.frame.as_ref(),
+            _ => None,
+        };
+        match saved.map(|s| s.frame.code.realm) {
+            Some(realm) if realm != self.realm => self.in_realm(realm, |vm| vm.resume_here(g, mode, v)),
+            _ => self.resume_here(g, mode, v),
+        }
+    }
+
+    fn resume_here(&mut self, g: Obj, mode: i32, v: Value) -> Res {
         let Kind::Generator(gen_) = self.heap.kind_mut(g) else { return Err(self.type_error("not a generator")) };
         let Some(saved) = gen_.frame.take() else { return Err(self.type_error("generator is already running")) };
         let fresh = gen_.state == GeneratorState::Start;
@@ -1613,6 +1824,38 @@ impl Vm {
                 Err(e) => self.unwind(e, stop)?,
             }
         }
+    }
+
+    /// Takes away the frames above `stop` whose only task is to return what the
+    /// next one returns, as strict code may expect. That is done only when room
+    /// gets scarce, so that error messages can name all callers as long as
+    /// possible.
+    #[cold]
+    fn drop_waiting(&mut self, stop: usize) {
+        let count = self.frames.len();
+        if count < stop + 3 {
+            return;
+        }
+        // The first one may have a caller that wants more than the value.
+        let mut kept = stop + 1;
+        let mut end = self.frames[kept].base - 2;
+        for i in stop + 1..count {
+            let from = self.frames[i].base - 2;
+            let to = self.frames.get(i + 1).map_or(self.stack.len(), |f| f.base - 2);
+            if i + 1 < count && self.frames[i].only_waits() {
+                continue;
+            }
+            for (a, b) in (end..).zip(from..to) {
+                self.stack.swap(a, b);
+            }
+            self.frames[i].base = end + 2;
+            end += to - from;
+            self.frames.swap(kept, i);
+            kept += 1;
+        }
+        self.frames.truncate(kept);
+        self.stack.truncate(end);
+        self.base = self.frames[kept - 1].base;
     }
 
     /// Finds who catches an error. The code there runs next.
@@ -1928,6 +2171,13 @@ impl Vm {
                 self.push(v);
             }};
         }
+        macro_rules! crowded {
+            () => {
+                if self.frames.len() + 1 >= self.limits.frames || self.stack.len() + 256 > self.limits.stack {
+                    self.drop_waiting(stop);
+                }
+            };
+        }
         // Machine code goes on from `self.pc` if there is some.
         macro_rules! machine {
             () => {
@@ -2206,6 +2456,7 @@ impl Vm {
                     self.add_var(&o, linked.keys[i as usize]);
                 }
                 Op::DirectEval(argc) => {
+                    crowded!();
                     let scope = self.pop();
                     let argc = if argc == u32::MAX {
                         let args = self.pop();
@@ -2919,6 +3170,7 @@ impl Vm {
 
                 // ---- Calls ----
                 Op::Call(argc) => {
+                    crowded!();
                     let at = self.stack.len() - argc as usize - 2;
                     if !matches!(self.stack[at], Value::Obj(o) if self.heap.kind(o).is_callable()) {
                         return Err(self.not_callable(&linked, at));
@@ -2931,6 +3183,7 @@ impl Vm {
                             && let Kind::Function(c) = self.heap.kind(f)
                             && let Some(l) = c.code.linked.get()
                             && l.simple
+                            && l.realm == self.realm
                         {
                             let l = CodeRef::of(l);
                             self.enter_simple(f, l, at, argc as usize, None)?;
@@ -3434,6 +3687,7 @@ impl Vm {
                     from_proto = match self.get(*p, k::PROTOTYPE)? {
                         Value::Obj(o) => Some(o),
                         Value::Null => None,
+                        v if v.is_all() => Some(self.all_object()),
                         _ => return Err(self.type_error("Class extends value does not have valid prototype property")),
                     };
                 }
@@ -3685,7 +3939,8 @@ impl Vm {
             return self.instance_of(v, &target);
         }
         let Value::Obj(o) = v else { return Ok(false) };
-        let Value::Obj(p) = self.get(f, k::PROTOTYPE)? else {
+        let p = self.get(f, k::PROTOTYPE)?;
+        let Some(p) = self.object_behind(&p) else {
             return Err(self.type_error("Function has non-object prototype in instanceof check"));
         };
         let mut at = self.get_proto(*o)?;

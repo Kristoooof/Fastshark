@@ -22,6 +22,8 @@ pub struct NativeFunction {
     pub f: Native,
     pub quick: Option<Quick>,
     pub is_constructor: bool,
+    /// The world it belongs to, see `Vm::in_realm`.
+    pub realm: u32,
     /// Values the function carries with it, like the captures of a closure.
     pub data: Vec<Value>,
 }
@@ -50,6 +52,7 @@ pub struct Linked {
     pub sites: Vec<Cell<Site>>,
     pub children: Vec<OnceCell<Rc<Unlinked>>>,
     pub templates: RefCell<HashMap<u32, Obj>>,
+    pub realm: u32,
     /// Which script or module the code belongs to.
     pub module: Option<u32>,
     /// How often it ran, and what machine code there is.
@@ -84,6 +87,8 @@ impl std::ops::Deref for CodeRef {
 /// rest is made at the first call.
 pub struct Unlinked {
     pub code: Arc<Code>,
+    /// The world of the functions made of it, see `Vm::in_realm`.
+    pub realm: u32,
     pub module: Option<u32>,
     pub linked: OnceCell<Rc<Linked>>,
 }
@@ -155,7 +160,7 @@ impl Closure {
     pub(crate) fn in_kind() -> Option<(u8, i32)> {
         let source = crate::code::Source::new("", "");
         let empty = crate::parser::parse("", false).and_then(|p| crate::compiler::compile(&p, source)).ok()?;
-        let code = Rc::new(Unlinked { code: empty, module: None, linked: OnceCell::new() });
+        let code = Rc::new(Unlinked { code: empty, realm: 0, module: None, linked: OnceCell::new() });
         let c = Closure::new(code, 0, |_| CellId(0));
         let address = std::ptr::from_ref(&*c) as u64;
         let kind = Kind::Function(c);
