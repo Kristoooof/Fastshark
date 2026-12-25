@@ -35,17 +35,31 @@ pub type Props = Vec<(&'static str, Arc<str>)>;
 /// Rewrites colours the SVG renderer does not know (`oklch()`…).
 pub fn value(name: &str, raw: &str) -> Option<Arc<str>> {
     if matches!(name, "fill" | "stroke" | "stop-color") {
+        if let Some((id, rest)) = reference(raw) {
+            // What to use if there is no such thing.
+            let other = value(name, rest).filter(|v| !v.starts_with("url("));
+            return Some(
+                format!("url(#{id}){}{}", if other.is_some() { " " } else { "" }, other.unwrap_or_default()).into(),
+            );
+        }
         let v = parse_values(raw);
         return match v.first()? {
             c if color::parse(c) == Some(None) => Some("currentColor".into()),
             c => match color::parse(c) {
                 Some(Some(c)) => Some(css_color(c).into()),
-                _ => (raw.trim() == "none" || raw.starts_with("url(")).then(|| raw.trim().into()),
+                _ => (raw.trim() == "none").then(|| "none".into()),
             },
         };
     }
     let ok = raw.chars().all(|c| c.is_ascii_alphanumeric() || " .,-%".contains(c));
     ok.then(|| raw.trim().into())
+}
+
+/// `url("#icon") red` → (`icon`, ` red`).
+fn reference(raw: &str) -> Option<(&str, &str)> {
+    let (inside, rest) = raw.trim_start().strip_prefix("url(")?.split_once(')')?;
+    let id = inside.trim().trim_matches(['"', '\'']).trim().strip_prefix('#')?;
+    Some((id, rest)).filter(|r| !r.0.is_empty())
 }
 
 fn css_color(c: color::Color) -> String {
@@ -284,6 +298,9 @@ impl Writer<'_> {
                     }
                 }
             }
+            if let Some((name, _)) = reference(&value) {
+                self.wanted.push((from.file.to_string(), name.to_string()));
+            }
             let _ = write!(self.out, " {}=\"", attr_name(n));
             escape(&value, &mut self.out);
             self.out.push('"');
@@ -297,6 +314,10 @@ impl Writer<'_> {
         }
         for (n, v) in s.svg_own.iter().flat_map(|p| p.iter()) {
             let _ = write!(css, "{n}:{v};");
+        }
+        let used = s.svg_own.iter().flat_map(|p| p.iter()).chain(s.svg.iter().filter(|_| root).flat_map(|p| p.iter()));
+        for (name, _) in used.filter_map(|(_, v)| reference(v)) {
+            self.wanted.push((String::new(), name.to_string()));
         }
         if !root && s.opacity < 1.0 {
             let _ = write!(css, "opacity:{};", s.opacity);
@@ -372,5 +393,12 @@ mod tests {
         assert!(s.contains("href=\"#far\"") && s.contains("d=\"M7 7\""), "{s}");
         let s = convert("<svg><path fill='var(--x,#abc)' /></svg>", "");
         assert!(s.contains("fill=\"#abc\""), "{s}");
+        // Colours of another drawing, and one that is used if there are none.
+        let s = convert(
+            "<svg><path class=a /><path fill='url(#g) red' /></svg><svg><linearGradient id=h x1=3 /><linearGradient id=g href='#h' /></svg>",
+            ".a{fill:url(\"#g\") red}",
+        );
+        assert!(s.contains("style=\"fill:url(#g) #ff0000;\"") && s.contains("fill=\"url(#g) red\""), "{s}");
+        assert!(s.contains("<defs><linearGradient id=\"g\"") && s.contains("<linearGradient id=\"h\""), "{s}");
     }
 }

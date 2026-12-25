@@ -251,6 +251,9 @@ pub enum Property {
     Unselectable(bool),
     Opacity(f32),
     ZIndex(Option<i32>),
+    /// Which of `CONTEXTS`, whether it makes a stacking context, and whether it
+    /// contains even what is fixed.
+    Context(u8, bool, bool),
     Width(Size<Calc>),
     Height(Size<Calc>),
     MinWidth(Size<Calc>),
@@ -380,7 +383,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("list-style", &["list-style-type"]),
     ("text-decoration", &["text-decoration-line"]),
     ("overflow", &["overflow-x"]),
-    ("", &["display", "position", "box-sizing", "visibility", "pointer-events", "user-select", "-webkit-user-select", "opacity", "z-index", "width", "height", "min-width",
+    ("", &["display", "position", "box-sizing", "visibility", "pointer-events", "user-select", "-webkit-user-select", "opacity", "z-index", "isolation", "will-change", "contain", "mix-blend-mode", "width", "height", "min-width",
            "min-height", "max-width", "max-height", "aspect-ratio", "border-radius", "border-collapse",
            "border-spacing", "color", "letter-spacing", "text-align", "text-indent", "text-transform", "white-space",
            "vertical-align", "overflow-wrap", "order", "justify-content", "align-items", "align-self",
@@ -737,6 +740,20 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             Cv::Percent(p) => p / 100.0,
             v => number(v)?,
         }),
+        "isolation" => Property::Context(0, k? == "isolate", false),
+        "will-change" => {
+            let any = |names: &[&str]| v.iter().any(|c| keyword(c).is_some_and(|k| names.contains(&&*k)));
+            let contains =
+                any(&["transform", "translate", "rotate", "scale", "perspective", "filter", "backdrop-filter"]);
+            let stacks = any(&["opacity", "z-index", "clip-path", "mask", "mask-image", "isolation", "mix-blend-mode"]);
+            Property::Context(1, contains || stacks, contains)
+        }
+        "contain" => {
+            let names = ["layout", "paint", "strict", "content"];
+            let contains = v.iter().any(|c| keyword(c).is_some_and(|k| names.contains(&&*k)));
+            Property::Context(2, contains, contains)
+        }
+        "mix-blend-mode" => Property::Context(3, k? != "normal", false),
         "z-index" => Property::ZIndex(if k == Some("auto") { None } else { Some(number(one?)? as i32) }),
         "width" | "inline-size" => Property::Width(size(one?)?),
         "height" | "block-size" => Property::Height(size(one?)?),
@@ -1114,6 +1131,9 @@ impl Property {
             Property::Unselectable(v) => s.unselectable = *v,
             Property::Opacity(v) => s.opacity = v.clamp(0.0, 1.0),
             Property::ZIndex(v) => s.z_index = *v,
+            Property::Context(i, stacks, contains) => {
+                s.contexts = s.contexts & !(3 << (i * 2)) | (u8::from(*stacks) | u8::from(*contains) << 1) << (i * 2);
+            }
             Property::Width(v) => s.width = size(v),
             Property::Height(v) => s.height = size(v),
             Property::MinWidth(v) => s.min_width = size(v),

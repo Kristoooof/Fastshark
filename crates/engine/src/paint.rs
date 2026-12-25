@@ -931,14 +931,14 @@ impl Painter<'_> {
 /// Whether a box is painted after the ordinary ones around it.
 pub fn is_raised(f: &Fragment) -> bool {
     // Text fragments carry the style of the element they belong to.
-    f.is_box() && (f.style.is_positioned() || f.style.opacity < 1.0 || has_effects(f))
+    f.is_box() && (f.style.is_positioned() || f.style.layer.is_some() || f.style.opacity < 1.0 || has_effects(f))
 }
 
 /// Whether nothing inside of a raised box can get between those outside.
 pub fn is_context(f: &Fragment) -> bool {
     let s = &f.style;
     let pinned = matches!(s.position, Position::Fixed | Position::Sticky);
-    pinned || s.is_positioned() && s.z_index.is_some() || s.opacity < 1.0 || has_effects(f)
+    pinned || s.is_positioned() && s.z_index.is_some() || s.layer.is_some() || s.opacity < 1.0 || has_effects(f)
 }
 
 /// Whether painting this box needs its own layer or coordinates.
@@ -1158,7 +1158,7 @@ impl Pass<'_> {
                 // that are not their containing block.
                 let escapes = s.position == Position::Absolute && !f.style.contains_absolute();
                 let (clip, round) = if escapes { (clip, round) } else { (inner, inner_round) };
-                let z = if s.is_positioned() { s.z_index.unwrap_or(0) } else { 0 };
+                let z = s.z();
                 if self.visible(&c.frag, cx, cy, clip) {
                     let flat = !is_context(&c.frag);
                     let port = pass.port;

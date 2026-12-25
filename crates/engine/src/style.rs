@@ -145,6 +145,11 @@ pub struct ComputedStyle {
     pub hide_content: bool,
     pub opacity: f32,
     pub z_index: Option<i32>,
+    /// For each of a few properties whether it makes a stacking context, and
+    /// whether it contains what is positioned.
+    pub contexts: u8,
+    /// Where the stacking context of a box that is not positioned lies.
+    pub layer: Option<i32>,
     pub width: Size,
     pub height: Size,
     pub min_width: Size,
@@ -243,6 +248,8 @@ impl ComputedStyle {
                 hide_content: false,
                 opacity: 1.0,
                 z_index: None,
+                contexts: 0,
+                layer: None,
                 width: Size::Auto,
                 height: Size::Auto,
                 min_width: Size::Auto,
@@ -393,6 +400,7 @@ impl ComputedStyle {
             "clip-path" => copy!(clip_path),
             "opacity" => copy!(opacity),
             "z-index" => copy!(z_index),
+            "isolation" | "will-change" | "contain" | "mix-blend-mode" => copy!(contexts),
             "width" => copy!(width),
             "height" => copy!(height),
             "min-width" => copy!(min_width),
@@ -474,7 +482,12 @@ impl ComputedStyle {
         self.is_positioned() || self.contains_fixed()
     }
     pub fn contains_fixed(&self) -> bool {
-        self.transform.is_some() || self.filter.is_some()
+        self.transform.is_some() || self.filter.is_some() || self.contexts & 0b1010_1010 != 0
+    }
+
+    /// The order among overlapping boxes.
+    pub fn z(&self) -> i32 {
+        (if self.is_positioned() { self.z_index } else { self.layer }).unwrap_or(0)
     }
 
     /// How a box of this size is moved, relative to its own corner.
@@ -1465,6 +1478,16 @@ impl<'a> Cascade<'a> {
         // `-webkit-line-clamp` comes with the flexbox of 2009, used as a block.
         if s.line_clamp.is_some() && matches!(s.display, Display::Flex | Display::InlineFlex) {
             s.display = Display::FlowRoot;
+        }
+        if s.contexts & 0b0101_0101 != 0 {
+            s.layer = Some(0);
+        }
+        // Items of flexboxes and grids need no position for this.
+        if s.z_index.is_some() && !s.is_positioned() {
+            s.asks_parent = true;
+            if matches!(parent.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid) {
+                s.layer = s.z_index;
+            }
         }
         if s.underline {
             s.underline_color = Some(s.color);

@@ -453,7 +453,7 @@ fn collect_over<'f>(
         if clipped && !(s.position == Position::Absolute && !f.style.contains_absolute()) {
             continue;
         }
-        let z = if s.is_positioned() { s.z_index.unwrap_or(0) } else { 0 };
+        let z = s.z();
         let flat = !crate::paint::is_context(&c.frag);
         out.push(Over { z, frag: &c.frag, at: to, port, flat, scrollers: scrollers.clone() });
         if flat {
