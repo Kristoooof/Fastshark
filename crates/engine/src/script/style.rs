@@ -624,6 +624,14 @@ fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
         "font-size" => px(s.font_size),
         "font-family" => s.font_family.to_string(),
         "font-weight" => s.font_weight.to_string(),
+        "font-stretch" => format!("{}%", number(s.font_width)),
+        "font-variation-settings" if s.font_axes.is_empty() => "normal".into(),
+        "font-variation-settings" => {
+            let one = |(tag, v): &(u32, u32)| {
+                format!("\"{}\" {}", String::from_utf8_lossy(&tag.to_be_bytes()), number(f32::from_bits(*v)))
+            };
+            s.font_axes.iter().map(one).collect::<Vec<_>>().join(", ")
+        }
         "font-style" => if s.italic { "italic" } else { "normal" }.into(),
         "line-height" => match &s.line_height {
             LineHeight::Normal => "normal".into(),

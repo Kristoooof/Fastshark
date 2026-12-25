@@ -42,12 +42,15 @@ pub fn value(name: &str, raw: &str) -> Option<Arc<str>> {
                 format!("url(#{id}){}{}", if other.is_some() { " " } else { "" }, other.unwrap_or_default()).into(),
             );
         }
+        if raw.trim().eq_ignore_ascii_case("none") {
+            return Some("none".into());
+        }
         let v = parse_values(raw);
         return match v.first()? {
             c if color::parse(c) == Some(None) => Some("currentColor".into()),
             c => match color::parse(c) {
                 Some(Some(c)) => Some(css_color(c).into()),
-                _ => (raw.trim() == "none").then(|| "none".into()),
+                _ => None,
             },
         };
     }

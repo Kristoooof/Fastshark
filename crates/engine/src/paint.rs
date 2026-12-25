@@ -4,7 +4,7 @@
 //! straight into the window's buffer: no layers, no tiles, no GPU process.
 
 use crate::crew::Crew;
-use crate::css::background::{self, Extent, Gradient, Layers, Shape};
+use crate::css::background::{self, Composite, Extent, Gradient, Layers, Shape};
 use crate::css::color::Color;
 use crate::css::effects::{self, Clip, Filter, Matrix};
 use crate::css::property::{BorderStyle, Float, ObjectFit, Position};
@@ -592,6 +592,17 @@ impl<'a> Canvas<'a> {
     }
 }
 
+/// How much of a mask is left together with those below, from 0 to 255.
+fn composed(m: u32, below: u32, how: Composite) -> u32 {
+    let (inside, outside) = (m * below / 255, m * (255 - below) / 255);
+    match how {
+        Composite::Add => outside + below,
+        Composite::Subtract => outside,
+        Composite::Intersect => inside,
+        Composite::Exclude => outside + below * (255 - m) / 255,
+    }
+}
+
 /// What an area is filled with.
 enum Ink<'a> {
     Flat(Color),
@@ -951,7 +962,7 @@ pub fn has_effects(f: &Fragment) -> bool {
 fn masks_content(f: &Fragment) -> bool {
     f.style.mask.as_ref().is_some_and(|m| {
         let gradient = m.images.iter().any(|i| matches!(i, background::Image::Gradient(_)));
-        m.has_image() && (gradient || !f.children.is_empty() || !matches!(f.kind, FragmentKind::Box))
+        m.has_image() && (gradient || m.is_composed() || !f.children.is_empty() || !matches!(f.kind, FragmentKind::Box))
     })
 }
 
@@ -1112,8 +1123,18 @@ impl Pass<'_> {
             && let Some(mask) = &s.mask
         {
             let bounds = pass.rect(f, x, y);
-            let m = self::layer(area, |c| pass.layers(c, mask, bounds, s, [0.0; 4], 1.0));
-            layer.pixels.iter_mut().zip(&m.pixels).for_each(|(p, m)| *p = pixels::scale_alpha(*p, m >> 24));
+            let one = |i: usize| self::layer(area, |c| pass.layer(c, mask, i, bounds, s, pass.radii(f), 1.0)).pixels;
+            if mask.is_composed() {
+                let mut all = vec![0; layer.pixels.len()];
+                for i in (0..mask.images.len()).rev() {
+                    let how = if i + 1 == mask.images.len() { Composite::Add } else { mask.composite(i) };
+                    all.iter_mut().zip(one(i)).for_each(|(below, m)| *below = composed(m >> 24, *below, how));
+                }
+                layer.pixels.iter_mut().zip(all).for_each(|(p, m)| *p = pixels::scale_alpha(*p, m));
+            } else {
+                let m = self::layer(area, |c| pass.layers(c, mask, bounds, s, [0.0; 4], 1.0));
+                layer.pixels.iter_mut().zip(&m.pixels).for_each(|(p, m)| *p = pixels::scale_alpha(*p, m >> 24));
+            }
         }
         match matrix {
             None if z == 1.0 => canvas.bitmap(&layer, area.x0, area.y0, None, r.opacity),
@@ -1523,7 +1544,12 @@ impl Pass<'_> {
             // Icons drawn as a coloured box behind a stencil.
             self.stencil(canvas, mask, r, bg);
         } else {
-            if bg.alpha() > 0 {
+            // The colour lies below the last image and has the same edges.
+            let clip = s.layers.as_ref().map_or(background::Area::Border, |l| l.clip(l.images.len().max(1) - 1));
+            if bg.alpha() > 0 && clip != background::Area::Border {
+                let (r, radii) = self.part_of(r, s, radii, clip);
+                canvas.fill_rounded(r, radii, None, Ink::Flat(bg));
+            } else if bg.alpha() > 0 {
                 if round { canvas.fill_rounded(r, radii, None, Ink::Flat(bg)) } else { canvas.fill(r, bg) }
             }
             if let Some(l) = &s.layers {
@@ -1755,7 +1781,15 @@ impl Pass<'_> {
     }
 
     /// Calls `f` with the top left corner of every visible tile.
-    fn tiles(r: Rect, clip: Rect, t: (f32, f32, f32, f32), repeat: (bool, bool), mut f: impl FnMut(i32, i32)) {
+    /// Without a repetition they begin at `from`.
+    fn tiles(
+        from: Rect,
+        r: Rect,
+        clip: Rect,
+        t: (f32, f32, f32, f32),
+        repeat: (bool, bool),
+        mut f: impl FnMut(i32, i32),
+    ) {
         let (tw, th, ox, oy) = t;
         let range = |repeat: bool, start: i32, offset: f32, size: f32, lo: i32, hi: i32| {
             let first = start as f32 + offset;
@@ -1768,8 +1802,8 @@ impl Pass<'_> {
             (first + skip * size, count.clamp(0.0, 4096.0) as i32)
         };
         let area = r.intersect(clip);
-        let (x0, nx) = range(repeat.0, r.x0, ox, tw, area.x0, area.x1);
-        let (y0, ny) = range(repeat.1, r.y0, oy, th, area.y0, area.y1);
+        let (x0, nx) = range(repeat.0, from.x0, ox, tw, area.x0, area.x1);
+        let (y0, ny) = range(repeat.1, from.y0, oy, th, area.y0, area.y1);
         for y in 0..ny {
             for x in 0..nx {
                 f((x0 + x as f32 * tw).round().px(), (y0 + y as f32 * th).round().px());
@@ -1777,34 +1811,63 @@ impl Pass<'_> {
         }
     }
 
+    /// The part of a box with this name, and how round it is.
+    fn part_of(&self, r: Rect, s: &ComputedStyle, radii: [f32; 4], part: background::Area) -> (Rect, [f32; 4]) {
+        let borders = s.borders();
+        let width = (r.x1 - r.x0) as f32 / self.scale;
+        let edge = |i: usize| match part {
+            background::Area::Border => 0.0,
+            background::Area::Padding => borders[i],
+            background::Area::Content => borders[i] + s.padding[i].resolve(width),
+        };
+        let e: [f32; 4] = std::array::from_fn(|i| (edge(i) * self.scale).round());
+        let inner = Rect { x0: r.x0 + e[3].px(), y0: r.y0 + e[0].px(), x1: r.x1 - e[1].px(), y1: r.y1 - e[2].px() };
+        let shrink = |i: usize, a: usize, b: usize| (radii[i] - e[a].max(e[b])).max(0.0);
+        (inner, [shrink(0, 0, 3), shrink(1, 0, 1), shrink(2, 2, 1), shrink(3, 2, 3)])
+    }
+
     fn layers(&self, canvas: &mut Canvas, l: &Layers, r: Rect, s: &ComputedStyle, radii: [f32; 4], opacity: f32) {
+        (0..l.images.len()).rev().for_each(|i| self.layer(canvas, l, i, r, s, radii, opacity));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layer(
+        &self,
+        canvas: &mut Canvas,
+        l: &Layers,
+        i: usize,
+        r: Rect,
+        s: &ComputedStyle,
+        radii: [f32; 4],
+        opacity: f32,
+    ) {
+        let (from, _) = self.part_of(r, s, radii, l.origin(i));
+        let (r, radii) = self.part_of(r, s, radii, l.clip(i));
         let round = radii.iter().any(|v| *v > 0.5);
-        for (i, image) in l.images.iter().enumerate().rev() {
-            match image {
-                background::Image::None => {}
-                background::Image::Gradient(g) => {
-                    let t = self.tile(l, i, r, None);
-                    let old = canvas.push_clip(r);
-                    let clip = canvas.clip;
-                    Self::tiles(r, clip, t, l.repeat(i), |x, y| {
-                        let area = Rect::new(x, y, t.0.round().px(), t.1.round().px());
-                        let ramp = Ramp::new(g, area, s.color, opacity, self.scale);
-                        let whole = area == r;
-                        canvas.fill_rounded(area, if whole { radii } else { [0.0; 4] }, None, Ink::Ramp(&ramp));
-                    });
-                    canvas.clip = old;
-                }
-                background::Image::Url(u) => {
-                    let Some(data) = self.layout.images.get(u) else { continue };
-                    let t = self.tile(l, i, r, Some((data.width as f32, data.height as f32)));
-                    let size = (t.0.round().max(0.0) as u32, t.1.round().max(0.0) as u32);
-                    let Some(b) = self.images.get(data, size.0, size.1) else { continue };
-                    let frame = round.then_some((r, radii));
-                    let old = canvas.push_clip(r);
-                    let clip = canvas.clip;
-                    Self::tiles(r, clip, t, l.repeat(i), |x, y| canvas.bitmap(&b, x, y, frame, opacity));
-                    canvas.clip = old;
-                }
+        match &l.images[i] {
+            background::Image::None => {}
+            background::Image::Gradient(g) => {
+                let t = self.tile(l, i, from, None);
+                let old = canvas.push_clip(r);
+                let clip = canvas.clip;
+                Self::tiles(from, r, clip, t, l.repeat(i), |x, y| {
+                    let area = Rect::new(x, y, t.0.round().px(), t.1.round().px());
+                    let ramp = Ramp::new(g, area, s.color, opacity, self.scale);
+                    let whole = area == r;
+                    canvas.fill_rounded(area, if whole { radii } else { [0.0; 4] }, None, Ink::Ramp(&ramp));
+                });
+                canvas.clip = old;
+            }
+            background::Image::Url(u) => {
+                let Some(data) = self.layout.images.get(u) else { return };
+                let t = self.tile(l, i, from, Some((data.width as f32, data.height as f32)));
+                let size = (t.0.round().max(0.0) as u32, t.1.round().max(0.0) as u32);
+                let Some(b) = self.images.get(data, size.0, size.1) else { return };
+                let frame = round.then_some((r, radii));
+                let old = canvas.push_clip(r);
+                let clip = canvas.clip;
+                Self::tiles(from, r, clip, t, l.repeat(i), |x, y| canvas.bitmap(&b, x, y, frame, opacity));
+                canvas.clip = old;
             }
         }
     }
@@ -1824,7 +1887,7 @@ impl Pass<'_> {
         let Some(b) = self.images.get(data, size.0, size.1) else { return };
         let clip = canvas.clip.intersect(r);
         let mut tiles = Vec::new();
-        Self::tiles(r, clip, t, l.repeat(i), |x, y| tiles.push(Rect::new(x, y, size.0 as i32, size.1 as i32)));
+        Self::tiles(r, r, clip, t, l.repeat(i), |x, y| tiles.push(Rect::new(x, y, size.0 as i32, size.1 as i32)));
         for tile in tiles {
             let area = tile.intersect(clip);
             for y in area.y0..area.y1 {

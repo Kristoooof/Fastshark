@@ -525,6 +525,8 @@ impl<'a> Ctx<'a> {
     pub(super) fn inline_intrinsic(&self, b: &'a BoxNode, items: &'a [Item]) -> (f32, f32) {
         let (mut min, mut max) = (0.0f32, 0.0f32);
         let (mut unit, mut line, mut trailing) = (0.0f32, 0.0f32, 0.0f32);
+        // The part of `unit` that disappears at the end of a line.
+        let mut hanging = 0.0f32;
         let can_wrap = wraps(&b.style);
         for t in self.tokenize(b, items, f32::INFINITY, None, true) {
             let (lo, hi) = match &t.kind {
@@ -536,8 +538,8 @@ impl<'a> Ctx<'a> {
                 }
                 Kind::Break(_) => {
                     max = max.max(line - trailing);
-                    min = min.max(unit);
-                    (unit, line, trailing) = (0.0, 0.0, 0.0);
+                    min = min.max(unit - hanging);
+                    (unit, line, trailing, hanging) = (0.0, 0.0, 0.0, 0.0);
                     continue;
                 }
                 // Percentages in edges have no base while measuring.
@@ -554,25 +556,26 @@ impl<'a> Ctx<'a> {
                 _ => (t.width, t.width),
             };
             if t.break_before && can_wrap {
-                min = min.max(unit);
-                unit = 0.0;
+                min = min.max(unit - hanging);
+                (unit, hanging) = (0.0, 0.0);
             }
             if let Kind::Space { preserved, .. } = t.kind {
                 trailing = if preserved { 0.0 } else { hi };
                 line += hi;
                 if !wraps(t.style) {
                     unit += lo;
+                    hanging = if preserved { 0.0 } else { lo };
                 }
                 continue;
             }
             unit += lo;
             line += hi;
             if hi > 0.0 {
-                trailing = 0.0;
+                (trailing, hanging) = (0.0, 0.0);
             }
         }
         max = max.max(line - trailing);
-        min = min.max(unit);
+        min = min.max(unit - hanging);
         // Rounded up so that the text fits when laid out in exactly this width.
         ((min * 64.0).ceil() / 64.0, (max * 64.0).ceil() / 64.0)
     }

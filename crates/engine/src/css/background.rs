@@ -64,6 +64,45 @@ pub enum Part {
     Sizes(Vec<Size<Calc>>),
     Positions(Vec<(Calc, Calc)>),
     Repeats(Vec<(bool, bool)>),
+    Origins(Vec<Area>),
+    Clips(Vec<Area>),
+    Composites(Vec<Composite>),
+}
+
+/// A part of a box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Area {
+    Border,
+    Padding,
+    Content,
+}
+
+/// What a mask does with those below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Composite {
+    Add,
+    Subtract,
+    Intersect,
+    Exclude,
+}
+
+fn area(v: &Cv) -> Option<Area> {
+    Some(match v.ident()?.to_ascii_lowercase().as_str() {
+        "border-box" | "border" | "no-clip" | "fill-box" | "stroke-box" | "view-box" => Area::Border,
+        "padding-box" | "padding" => Area::Padding,
+        "content-box" | "content" => Area::Content,
+        _ => return None,
+    })
+}
+
+fn composite(v: &Cv) -> Option<Composite> {
+    Some(match v.ident()?.to_ascii_lowercase().as_str() {
+        "add" | "source-over" => Composite::Add,
+        "subtract" | "source-out" => Composite::Subtract,
+        "intersect" | "source-in" => Composite::Intersect,
+        "exclude" | "xor" => Composite::Exclude,
+        _ => return None,
+    })
 }
 
 /// Computed background. Shorter lists repeat, as the specification asks.
@@ -73,6 +112,9 @@ pub struct Layers {
     sizes: Vec<Size>,
     positions: Vec<(Lp, Lp)>,
     repeats: Vec<(bool, bool)>,
+    origins: Vec<Area>,
+    clips: Vec<Area>,
+    composites: Vec<Composite>,
 }
 
 impl Layers {
@@ -92,6 +134,9 @@ impl Layers {
             }
             Part::Positions(v) => self.positions = v.iter().map(|(a, b)| (a.compute(u), b.compute(u))).collect(),
             Part::Repeats(v) => self.repeats = v.clone(),
+            Part::Origins(v) => self.origins = v.clone(),
+            Part::Clips(v) => self.clips = v.clone(),
+            Part::Composites(v) => self.composites = v.clone(),
         }
     }
 
@@ -115,6 +160,19 @@ impl Layers {
     }
     pub fn repeat(&self, i: usize) -> (bool, bool) {
         pick(&self.repeats, i).unwrap_or((true, true))
+    }
+    pub fn origin(&self, i: usize) -> Area {
+        pick(&self.origins, i).unwrap_or(Area::Border)
+    }
+    pub fn clip(&self, i: usize) -> Area {
+        pick(&self.clips, i).unwrap_or(Area::Border)
+    }
+    pub fn composite(&self, i: usize) -> Composite {
+        pick(&self.composites, i).unwrap_or(Composite::Add)
+    }
+    /// Whether several images only make sense together.
+    pub fn is_composed(&self) -> bool {
+        self.images.len() > 1 && (0..self.images.len()).any(|i| self.composite(i) != Composite::Add)
     }
 }
 
@@ -332,6 +390,9 @@ pub fn longhand(name: &str, v: &[Cv]) -> Option<Part> {
         "size" => Part::Sizes(layers().map(|w| size(&w)).collect::<Option<_>>()?),
         "position" => Part::Positions(layers().map(|w| position(&w)).collect::<Option<_>>()?),
         "repeat" => Part::Repeats(layers().map(|w| repeat(&w)).collect::<Option<_>>()?),
+        "origin" => Part::Origins(layers().map(|w| area(w.first()?)).collect::<Option<_>>()?),
+        "clip" => Part::Clips(layers().map(|w| area(w.first()?)).collect::<Option<_>>()?),
+        "composite" => Part::Composites(layers().map(|w| composite(w.first()?)).collect::<Option<_>>()?),
         _ => return None,
     })
 }
@@ -340,7 +401,9 @@ pub fn longhand(name: &str, v: &[Cv]) -> Option<Part> {
 pub fn shorthand(v: &[Cv], mask: bool, out: &mut Vec<Property>) -> Option<()> {
     let mut color = Some(Color::TRANSPARENT);
     let (mut images, mut sizes, mut positions, mut repeats) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut origins, mut clips, mut composites) = (Vec::new(), Vec::new(), Vec::new());
     for layer in split_commas(v) {
+        let (mut areas, mut how) = (Vec::new(), Composite::Add);
         let mut img = Image::None;
         let mut pos: Vec<&Cv> = Vec::new();
         let mut siz: Vec<&Cv> = Vec::new();
@@ -354,6 +417,10 @@ pub fn shorthand(v: &[Cv], mask: bool, out: &mut Vec<Property>) -> Option<()> {
                 img = i;
             } else if repeat(&[c]).is_some() {
                 rep.push(c);
+            } else if let Some(a) = area(c) {
+                areas.push(a);
+            } else if let Some(c) = composite(c).filter(|_| mask) {
+                how = c;
             } else if after_slash && (length(c).is_some() || matches!(keyword, "auto" | "cover" | "contain")) {
                 siz.push(c);
             } else if length(c).is_some() || matches!(keyword, "left" | "right" | "top" | "bottom" | "center") {
@@ -362,6 +429,9 @@ pub fn shorthand(v: &[Cv], mask: bool, out: &mut Vec<Property>) -> Option<()> {
                 color = c;
             }
         }
+        origins.push(areas.first().copied().unwrap_or(Area::Border));
+        clips.push(areas.last().copied().unwrap_or(Area::Border));
+        composites.push(how);
         images.push(img);
         sizes.push(if siz.is_empty() { Size::Length(None, None) } else { size(&siz)? });
         positions.push(if pos.is_empty() { (Calc::Pct(0.0), Calc::Pct(0.0)) } else { position(&pos)? });
@@ -370,7 +440,8 @@ pub fn shorthand(v: &[Cv], mask: bool, out: &mut Vec<Property>) -> Option<()> {
     if !mask {
         out.push(Property::Background(color));
     }
-    for p in [Part::Images(images), Part::Sizes(sizes), Part::Positions(positions), Part::Repeats(repeats)] {
+    let parts = [Part::Images(images), Part::Sizes(sizes), Part::Positions(positions), Part::Repeats(repeats)];
+    for p in parts.into_iter().chain([Part::Origins(origins), Part::Clips(clips), Part::Composites(composites)]) {
         out.push(Property::Layers { mask, part: p });
     }
     Some(())

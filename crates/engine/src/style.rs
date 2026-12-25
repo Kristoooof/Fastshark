@@ -15,6 +15,7 @@ use crate::fast::{HashMap, HashSet};
 use crate::flat::Flat;
 use crate::motion::{self, Animator};
 use crate::state::State;
+use crate::text::Axes;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Reverse;
@@ -93,6 +94,9 @@ pub struct ComputedStyle {
     /// The size derives from the browser default, not from an author length.
     pub default_size: bool,
     pub font_weight: u16,
+    /// In percent of the ordinary width.
+    pub font_width: f32,
+    pub font_axes: Axes,
     pub italic: bool,
     pub line_height: LineHeight,
     pub letter_spacing: f32,
@@ -209,6 +213,8 @@ impl ComputedStyle {
                 font_size: 16.0,
                 default_size: true,
                 font_weight: 400,
+                font_width: 100.0,
+                font_axes: Axes::default(),
                 italic: false,
                 line_height: LineHeight::Normal,
                 letter_spacing: 0.0,
@@ -306,6 +312,8 @@ impl ComputedStyle {
             font_size: self.font_size,
             default_size: self.default_size,
             font_weight: self.font_weight,
+            font_width: self.font_width,
+            font_axes: self.font_axes.clone(),
             italic: self.italic,
             line_height: self.line_height.clone(),
             letter_spacing: self.letter_spacing,
@@ -344,6 +352,8 @@ impl ComputedStyle {
                 | "font-family"
                 | "font-size"
                 | "font-weight"
+                | "font-stretch"
+                | "font-variation-settings"
                 | "font-style"
                 | "line-height"
                 | "letter-spacing"
@@ -375,6 +385,8 @@ impl ComputedStyle {
             "font-family" => copy!(font_family),
             "font-size" => copy!(font_size, default_size),
             "font-weight" => copy!(font_weight),
+            "font-stretch" | "font-width" => copy!(font_width),
+            "font-variation-settings" => copy!(font_axes),
             "font-style" => copy!(italic),
             "line-height" => copy!(line_height),
             "letter-spacing" => copy!(letter_spacing),

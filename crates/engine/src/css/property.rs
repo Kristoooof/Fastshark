@@ -8,6 +8,7 @@ use super::grid;
 use super::syntax::{Cv, parse_values, split_commas, trim, words};
 use super::values::{Calc, Lp, UnitContext, length, number};
 use crate::style::ComputedStyle;
+use crate::text::Axes;
 use std::sync::Arc;
 
 macro_rules! keywords {
@@ -284,6 +285,8 @@ pub enum Property {
     FontSize(Calc),
     FontSizeKeyword(f32),
     FontWeight(Weight),
+    FontWidth(f32),
+    FontAxes(Axes),
     Italic(bool),
     LineHeight(LineHeightValue),
     LetterSpacing(Calc),
@@ -376,7 +379,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("inset", &["top", "right", "bottom", "left"]),
     ("border", &["border-width", "border-style", "border-color"]),
     ("background", &["background-color", "background-image"]),
-    ("font", &["font-family", "font-size", "font-weight", "font-style", "line-height"]),
+    ("font", &["font-family", "font-size", "font-weight", "font-style", "font-stretch", "font-variation-settings", "line-height"]),
     ("flex", &["flex-grow", "flex-shrink", "flex-basis"]),
     ("flex-flow", &["flex-direction", "flex-wrap"]),
     ("gap", &["row-gap", "column-gap"]),
@@ -602,17 +605,50 @@ fn line_height(v: &Cv) -> Option<LineHeightValue> {
     number(v).map(LineHeightValue::Factor).or_else(|| length(v).map(LineHeightValue::Len))
 }
 
+/// `font-stretch` in percent.
+pub(super) fn font_width(v: &Cv) -> Option<f32> {
+    const NAMES: [(&str, f32); 9] = [
+        ("ultra-condensed", 50.0),
+        ("extra-condensed", 62.5),
+        ("condensed", 75.0),
+        ("semi-condensed", 87.5),
+        ("normal", 100.0),
+        ("semi-expanded", 112.5),
+        ("expanded", 125.0),
+        ("extra-expanded", 150.0),
+        ("ultra-expanded", 200.0),
+    ];
+    match v {
+        Cv::Percent(p) => Some(*p).filter(|p| *p >= 0.0),
+        v => NAMES.iter().find(|n| v.is(n.0)).map(|n| n.1),
+    }
+}
+
+/// `"wdth" 25, "wght" 600`: the settings of variable fonts.
+fn font_axes(v: &[Cv]) -> Option<Axes> {
+    if matches!(v, [c] if c.is("normal")) {
+        return Some(Axes::default());
+    }
+    let one = |v: &[Cv]| match *words(v) {
+        [Cv::Str(name), n] => Some((u32::from_be_bytes(name.as_bytes().try_into().ok()?), number(n)?.to_bits())),
+        _ => None,
+    };
+    split_commas(v).map(one).collect()
+}
+
 fn font(v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
     let first_family = v.iter().position(|c| *c == Cv::Comma).unwrap_or(v.len());
     let head = &v[..first_family];
     let mut items = head.iter().enumerate().filter(|(_, c)| **c != Cv::Space);
-    let (mut weight, mut italic) = (Weight::Absolute(400), false);
+    let (mut weight, mut italic, mut width) = (Weight::Absolute(400), false, 100.0);
     let (size_at, size_prop) = loop {
         let (i, c) = items.next()?;
         if matches!(c.ident(), Some("italic" | "oblique")) {
             italic = true;
         } else if let Some(w) = font_weight(c) {
             weight = w;
+        } else if let Some(w) = font_width(c).filter(|_| c.ident().is_some()) {
+            width = w;
         } else if let Some(s) = font_size(c) {
             break (i, s);
         } else if !matches!(c.ident(), Some("small-caps")) {
@@ -630,6 +666,8 @@ fn font(v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
     out.push(size_prop);
     out.push(Property::FontWeight(weight));
     out.push(Property::Italic(italic));
+    out.push(Property::FontWidth(width));
+    out.push(Property::FontAxes(Axes::default()));
     out.push(Property::LineHeight(lh));
     Some(())
 }
@@ -833,7 +871,13 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         "background-color" => Property::Background(color::parse(one?)?),
         "background" => return background::shorthand(v, false, out),
         "mask" | "-webkit-mask" => return background::shorthand(v, true, out),
-        "background-clip" | "-webkit-background-clip" => Property::ClipText(w.iter().any(|c| c.is("text"))),
+        "background-clip" | "-webkit-background-clip" => {
+            let is_text = w.iter().any(|c| c.is("text"));
+            if !is_text {
+                out.push(Property::Layers { mask: false, part: background::longhand("clip", v)? });
+            }
+            Property::ClipText(is_text)
+        }
         n if n.starts_with("background-") => {
             Property::Layers { mask: false, part: background::longhand(&n["background-".len()..], v)? }
         }
@@ -852,6 +896,8 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         "font-family" => family(v)?,
         "font-size" => font_size(one?)?,
         "font-weight" => Property::FontWeight(font_weight(one?)?),
+        "font-stretch" | "font-width" => Property::FontWidth(font_width(one?)?),
+        "font-variation-settings" => Property::FontAxes(font_axes(v)?),
         "font-style" => Property::Italic(matches!(k?, "italic" | "oblique")),
         "line-height" => Property::LineHeight(line_height(one?)?),
         "letter-spacing" => Property::LetterSpacing(gap(one?)?),
@@ -1179,6 +1225,8 @@ impl Property {
                 s.font_size = if parent.is_monospace() { v * MONOSPACE_SCALE } else { *v };
                 s.default_size = true;
             }
+            Property::FontWidth(v) => s.font_width = *v,
+            Property::FontAxes(v) => s.font_axes.clone_from(v),
             Property::FontWeight(v) => {
                 s.font_weight = match v {
                     Weight::Absolute(w) => *w,

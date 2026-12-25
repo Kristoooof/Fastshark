@@ -2,11 +2,13 @@
 
 use super::background::{Image, Part};
 use super::motion::{Easing, Keyframe, Keyframes};
+use super::property::font_width;
 use super::property::{ContentPart, Declaration, Property, parse_declaration};
 use super::selector::{Names, Needs, Pseudo, Reach, Selector, Traits, parse_list};
 use super::syntax::{Cv, parse_values, scan_until, split_commas, strip_comments, words};
 use super::values::{Calc, UnitContext, length};
 use crate::fast::HashMap;
+use crate::text::Cut;
 use std::sync::Arc;
 use url::Url;
 
@@ -63,8 +65,7 @@ pub struct Registered {
 pub struct FontFace {
     /// Lower case.
     pub family: Arc<str>,
-    pub weight: (u16, u16),
-    pub italic: bool,
+    pub cut: Cut,
     /// Characters the file is good for; empty means all.
     pub ranges: Vec<(u32, u32)>,
     /// Absolute addresses in order of preference.
@@ -355,8 +356,7 @@ pub fn parse_declarations(src: &str) -> Vec<Declaration> {
 }
 
 fn font_face(body: &str) -> Option<FontFace> {
-    let mut f =
-        FontFace { family: "".into(), weight: (400, 400), italic: false, ranges: Vec::new(), sources: Vec::new() };
+    let mut f = FontFace { family: "".into(), cut: Cut::PLAIN, ranges: Vec::new(), sources: Vec::new() };
     let mut pos = 0;
     while pos < body.len() {
         let end = scan_until(body, pos, b";");
@@ -381,10 +381,16 @@ fn font_face(body: &str) -> Option<FontFace> {
                 };
                 let w: Vec<u16> = words(&v).into_iter().filter_map(one).collect();
                 if let (Some(a), Some(b)) = (w.first(), w.last()) {
-                    f.weight = (*a.min(b), *a.max(b));
+                    f.cut.weight = (*a.min(b), *a.max(b));
                 }
             }
-            "font-style" => f.italic = v.first().is_some_and(|c| c.is("italic") || c.is("oblique")),
+            "font-stretch" | "font-width" => {
+                let w: Vec<f32> = words(&v).into_iter().filter_map(font_width).collect();
+                if let (Some(a), Some(b)) = (w.first(), w.last()) {
+                    f.cut.width = (a.min(*b), a.max(*b));
+                }
+            }
+            "font-style" => f.cut.italic = v.first().is_some_and(|c| c.is("italic") || c.is("oblique")),
             // `U+0-FF, U+131, U+4??`; the tokenizer is no help with these.
             "unicode-range" => {
                 for r in value.split(',') {

@@ -18,7 +18,7 @@ use crate::services::Who;
 use crate::state::State;
 use crate::store::{Fetched, Site, Store};
 use crate::style::StyleTree;
-use crate::text::{FontContext, FontData, FontSet, PageFonts, WebFont, face_distance};
+use crate::text::{FontContext, FontData, FontSet, PageFonts, WebFont};
 use crate::{STACK_SIZE, html, style};
 use encoding_rs::Encoding;
 use std::collections::{HashMap, HashSet};
@@ -930,18 +930,21 @@ impl Page {
         chars.add(&other);
         // Whole pages share a few texts, so their addresses tell most apart.
         let mut same = crate::fast::HashSet::default();
-        let is_new = |s: &style::ComputedStyle| same.insert((s.font_family.as_ptr() as usize, s.font_weight, s.italic));
+        let is_new = |s: &style::ComputedStyle| {
+            same.insert((s.font_family.as_ptr() as usize, s.font_weight, s.font_width.to_bits(), s.italic))
+        };
         let mut is_new = is_new;
-        let requests: HashSet<(Arc<str>, u16, bool)> = styles
+        let requests: HashSet<(Arc<str>, u16, u32, bool)> = styles
             .iter()
             .filter(|(_, s)| is_new(s))
-            .map(|(_, s)| (s.font_family.clone(), s.font_weight, s.italic))
+            .map(|(_, s)| (s.font_family.clone(), s.font_weight, s.font_width.to_bits(), s.italic))
             .collect();
         let mut out = Vec::new();
-        for (families, weight, italic) in requests {
+        for (families, weight, width, italic) in requests {
+            let width = f32::from_bits(width);
             for family in families.split(',') {
                 let of = || faces.iter().filter(|f| &*f.family == family);
-                let distance = |f: &FontFace| face_distance(f.weight, f.italic, weight, italic);
+                let distance = |f: &FontFace| f.cut.distance((weight, width, italic));
                 let Some(best) = of().map(|f| distance(f)).min() else { continue };
                 for f in of().filter(|f| distance(f) == best) {
                     if (f.ranges.is_empty() || f.ranges.iter().any(|(a, b)| chars.has_one(*a, *b)))
@@ -1034,12 +1037,8 @@ impl Page {
                 let rules = self.sheets.iter().flat_map(|(s, _)| &s.fonts).filter(|f| f.sources[0] == *source);
                 let mut l = lock(&self.loaded);
                 l.fonts.extend(rules.map(|f| (f.clone(), data.clone())));
-                let fonts = l.fonts.iter().map(|(f, d)| WebFont {
-                    family: f.family.clone(),
-                    weight: f.weight,
-                    italic: f.italic,
-                    data: d.clone(),
-                });
+                let fonts =
+                    l.fonts.iter().map(|(f, d)| WebFont { family: f.family.clone(), cut: f.cut, data: d.clone() });
                 l.font_set = Some(FontSet::new(fonts.collect()));
                 l.version += 1;
             } else if let Wanted::Image(source) = what {

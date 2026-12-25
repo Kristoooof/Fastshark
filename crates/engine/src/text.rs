@@ -81,16 +81,23 @@ struct Face {
     key: CacheKey,
     embolden: bool,
     oblique: bool,
-    /// Value for the `wght` axis of variable fonts.
-    weight_axis: Option<f32>,
+    /// The settings of variable fonts.
+    axes: Vec<(u32, f32)>,
 }
+
+/// Names of axes of variable fonts, and the bits of their values.
+pub type Axes = Arc<[(u32, u32)]>;
+
+const WEIGHT: u32 = swash::tag_from_bytes(b"wght");
+const WIDTH: u32 = swash::tag_from_bytes(b"wdth");
+const SIZE: u32 = swash::tag_from_bytes(b"opsz");
 
 impl Face {
     fn font(&self) -> FontRef<'_> {
         FontRef { data: (*self.data).as_ref(), offset: self.offset, key: self.key }
     }
-    fn variations(&self) -> impl Iterator<Item = (&'static str, f32)> {
-        self.weight_axis.map(|w| ("wght", w)).into_iter()
+    fn variations(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
+        self.axes.iter().copied()
     }
 }
 
@@ -129,9 +136,17 @@ impl FontData {
 
 pub struct WebFont {
     pub family: Arc<str>,
-    pub weight: (u16, u16),
-    pub italic: bool,
+    pub cut: Cut,
     pub data: Arc<FontData>,
+}
+
+/// What a face is made for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cut {
+    pub weight: (u16, u16),
+    /// In percent of the ordinary width.
+    pub width: (f32, f32),
+    pub italic: bool,
 }
 
 /// The downloaded fonts of a page. Families in here hide installed ones.
@@ -146,8 +161,22 @@ impl std::fmt::Debug for FontSet {
     }
 }
 
-/// How badly a face fits; 0 is perfect. Follows the CSS font matching order.
-pub fn face_distance(weight: (u16, u16), italic: bool, want: u16, want_italic: bool) -> u32 {
+impl Cut {
+    pub const PLAIN: Cut = Cut { weight: (400, 400), width: (100.0, 100.0), italic: false };
+
+    /// How badly the face fits a text; 0 is perfect. The width comes first.
+    pub fn distance(&self, (weight, width, italic): (u16, f32, bool)) -> u32 {
+        let (lo, hi) = self.width;
+        // Narrow texts rather take a narrower face, wide ones a wider one.
+        let (below, above) = ((width - hi).max(0.0), (lo - width).max(0.0));
+        let other = if width <= 100.0 { above } else { below };
+        let d = below + above + if other > 0.0 { 500.0 } else { 0.0 };
+        (d * 10.0) as u32 * 100_000 + face_distance(self.weight, self.italic, weight, italic)
+    }
+}
+
+/// The same without the width. Follows the CSS font matching order.
+fn face_distance(weight: (u16, u16), italic: bool, want: u16, want_italic: bool) -> u32 {
     let (lo, hi) = weight;
     let w = if (lo..=hi).contains(&want) {
         0
@@ -169,9 +198,9 @@ impl FontSet {
     }
 
     /// All files of the best matching face; large fonts come in several parts.
-    fn matching(&self, family: &str, weight: u16, italic: bool) -> Vec<&WebFont> {
+    fn matching(&self, family: &str, s: &ComputedStyle) -> Vec<&WebFont> {
         let of = || self.fonts.iter().filter(|f| &*f.family == family);
-        let distance = |f: &&WebFont| face_distance(f.weight, f.italic, weight, italic);
+        let distance = |f: &&WebFont| f.cut.distance((s.font_weight, s.font_width, s.italic));
         let Some(best) = of().map(|f| distance(&f)).min() else { return Vec::new() };
         of().filter(|f| distance(f) == best).collect()
     }
@@ -210,6 +239,8 @@ struct SpecKey {
     families: Arc<str>,
     size: u32,
     weight: u16,
+    width: u32,
+    axes: Axes,
     italic: bool,
     spacing: u32,
 }
@@ -220,6 +251,7 @@ struct Spec {
 }
 
 type FaceKey = (fontdb::ID, bool, bool, u16);
+type WebKey = (u64, bool, bool, u16, u8, u32, Axes);
 type GlyphKey = (u16, u16, u32, u8);
 
 struct Inner {
@@ -231,7 +263,7 @@ struct Inner {
     /// Font for characters the requested families lack.
     fallback: HashMap<(char, bool, bool), Option<u16>>,
     /// Faces of downloaded fonts: `(data, bold, oblique, weight)`.
-    web_index: HashMap<(u64, bool, bool, u16), u16>,
+    web_index: HashMap<WebKey, u16>,
     free_faces: Vec<u16>,
     sets: Vec<Weak<FontSet>>,
     specs: HashMap<SpecKey, u32>,
@@ -572,25 +604,29 @@ impl Inner {
         shaped
     }
 
-    fn web_face(&mut self, f: &WebFont, weight: u16, italic: bool) -> Option<u16> {
-        let bold = weight >= 600 && f.weight.1 < 600;
-        let key = (f.data.id, bold, italic && !f.italic, weight);
+    fn web_face(&mut self, f: &WebFont, s: &ComputedStyle) -> Option<u16> {
+        let (weight, italic) = (s.font_weight, s.italic);
+        let bold = weight >= 600 && f.cut.weight.1 < 600;
+        let font = FontRef::from_index(&f.data.bytes, 0)?;
+        // Some fonts have other shapes for small letters than for large ones.
+        // Whole steps are enough, as each one is a face of its own.
+        let has_sizes = font.variations().any(|v| v.tag() == SIZE);
+        let size = if has_sizes { s.font_size.round().clamp(1.0, 200.0) as u8 } else { 0 };
+        let key = (f.data.id, bold, italic && !f.cut.italic, weight, size, s.font_width.to_bits(), s.font_axes.clone());
         if let Some(i) = self.web_index.get(&key) {
             return Some(*i);
         }
-        let font = FontRef::from_index(&f.data.bytes, 0)?;
-        let weight_axis = font
-            .variations()
-            .find(|v| v.tag() == swash::tag_from_bytes(b"wght"))
-            .map(|v| (weight.clamp(f.weight.0, f.weight.1) as f32).clamp(v.min_value(), v.max_value()));
-        let face = Face {
-            offset: font.offset,
-            key: font.key,
-            embolden: bold,
-            oblique: key.2,
-            weight_axis,
-            data: f.data.clone(),
+        let wanted = |tag: u32| match s.font_axes.iter().rev().find(|a| a.0 == tag) {
+            Some(a) => Some(f32::from_bits(a.1)),
+            None if tag == WEIGHT => Some(weight.clamp(f.cut.weight.0, f.cut.weight.1) as f32),
+            None if tag == WIDTH => Some(s.font_width),
+            None if tag == SIZE => Some(f32::from(size)),
+            None => None,
         };
+        let axis = |v: swash::Variation| Some((v.tag(), wanted(v.tag())?.clamp(v.min_value(), v.max_value())));
+        let axes = font.variations().filter_map(axis).collect();
+        let face =
+            Face { offset: font.offset, key: font.key, embolden: bold, oblique: key.2, axes, data: f.data.clone() };
         let i = match self.free_faces.pop() {
             Some(i) => {
                 self.faces[i as usize] = face;
@@ -614,7 +650,7 @@ impl Inner {
         self.sets.push(Arc::downgrade(set));
         let sets: Vec<_> = self.sets.iter().filter_map(Weak::upgrade).collect();
         let alive = |id: u64| sets.iter().any(|s| s.fonts.iter().any(|f| f.data.id == id));
-        let dead: Vec<_> = self.web_index.iter().filter(|(k, _)| !alive(k.0)).map(|(k, i)| (*k, *i)).collect();
+        let dead: Vec<_> = self.web_index.iter().filter(|(k, _)| !alive(k.0)).map(|(k, i)| (k.clone(), *i)).collect();
         if dead.is_empty() {
             return;
         }
@@ -645,16 +681,14 @@ impl Inner {
         // fonts, this relies on font files not being truncated in place.
         let (data, index) = unsafe { self.db.make_shared_face_data(id)? };
         let font = FontRef::from_index((*data).as_ref(), index as usize)?;
-        let weight_axis = font
-            .variations()
-            .find(|v| v.tag() == swash::tag_from_bytes(b"wght"))
-            .map(|v| (weight as f32).clamp(v.min_value(), v.max_value()));
+        let weight_axis =
+            font.variations().find(|v| v.tag() == WEIGHT).map(|v| (weight as f32).clamp(v.min_value(), v.max_value()));
         let face = Face {
             offset: font.offset,
             key: font.key,
             embolden: weight_axis.is_none() && bold && real_weight < 600,
             oblique: italic && !real_italic,
-            weight_axis,
+            axes: weight_axis.map(|w| (WEIGHT, w)).into_iter().collect(),
             data,
         };
         let i = u16::try_from(self.faces.len()).ok()?;
@@ -681,6 +715,8 @@ impl Inner {
             families: s.font_family.clone(),
             size: s.font_size.to_bits(),
             weight: s.font_weight,
+            width: s.font_width.to_bits(),
+            axes: s.font_axes.clone(),
             italic: s.italic,
             spacing: s.letter_spacing.to_bits(),
         };
@@ -693,10 +729,10 @@ impl Inner {
         let bold = s.font_weight >= 600;
         let mut faces: Vec<u16> = Vec::new();
         for fam in s.font_family.split(',').chain(["serif", "sans-serif"]) {
-            let web = set.map(|s2| s2.matching(fam, s.font_weight, s.italic)).unwrap_or_default();
+            let web = set.map(|s2| s2.matching(fam, s)).unwrap_or_default();
             if !web.is_empty() {
                 for f in web {
-                    faces.extend(self.web_face(f, s.font_weight, s.italic));
+                    faces.extend(self.web_face(f, s));
                 }
                 continue;
             }

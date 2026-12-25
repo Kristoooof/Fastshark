@@ -42,7 +42,7 @@ fn shorthands() {
     assert_eq!(m[3], Property::Margin(3, Size::Auto));
     let f = parse_declaration("font", "italic bold 12px/1.5 \"My Font\", sans-serif");
     assert_eq!(f[0], Property::FontFamily("my font,sans-serif".into()));
-    assert_eq!(f[4], Property::LineHeight(LineHeightValue::Factor(1.5)));
+    assert_eq!(f[6], Property::LineHeight(LineHeightValue::Factor(1.5)));
     assert_eq!(parse_declaration("flex", "1")[2], Property::Basis(Size::Len(Calc::Pct(0.0))));
     assert_eq!(parse_declaration("flex", "none")[..2], [Property::Grow(0.0), Property::Shrink(0.0)]);
     assert!(parse_declaration("width", "10").is_empty());
@@ -183,7 +183,7 @@ fn font_faces() {
         Some(&base),
     );
     let f = &s.fonts[0];
-    assert_eq!((&*f.family, f.weight, f.italic), ("my font", (100, 900), true));
+    assert_eq!((&*f.family, f.cut.weight, f.cut.italic), ("my font", (100, 900), true));
     assert_eq!(f.sources, ["https://a.com/f/a.woff2", "https://a.com/css/a.woff"]);
     assert_eq!(f.ranges, [(0, 0xFF), (0x400, 0x4FF)]);
     assert!(format!("{:?}", s.rules[0].declarations).contains("https://a.com/css/i.png"));
