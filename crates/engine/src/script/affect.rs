@@ -26,9 +26,13 @@ impl World {
             list.extend(after);
         }
         if reach & AROUND != 0 {
-            for (n, r) in self.traits.around(&self.dom.doc.clone(), id, feature) {
-                self.reach(n, r & !AROUND, None);
-            }
+            self.reach_around(&[id], feature);
+        }
+    }
+
+    fn reach_around(&mut self, ids: &[NodeId], feature: Option<u64>) {
+        for (n, r) in self.traits.around(&self.dom.doc, ids, feature) {
+            self.reach(n, r & !AROUND, None);
         }
     }
 
@@ -38,6 +42,14 @@ impl World {
         if reach != 0 {
             self.reach(id, reach, Some(f));
         }
+    }
+
+    /// The mouse or the focus has come here or left.
+    pub(super) fn pointed(&mut self, id: NodeId) {
+        // The rules of the browser itself only concern the element.
+        let reach = self.traits.pointed(&self.dom.doc, id) | SELF;
+        self.reach(id, reach, None);
+        self.feature_changed(id, b':', "state");
     }
 
     /// `old` and `new` are the values of the attribute. Without a name it is
@@ -122,12 +134,14 @@ impl World {
     /// Finds what is affected by other neighbours.
     pub(super) fn settle_places(&mut self) {
         let all: HashSet<NodeId> = std::mem::take(&mut self.rearranged);
+        let here = |n: &&NodeId| (n.0 as usize) < self.doc().len() && self.doc().is_connected(**n);
+        let connected: Vec<NodeId> = all.iter().filter(here).copied().collect();
+        self.reach_around(&connected, None);
         for id in all {
             if (id.0 as usize) >= self.doc().len() || !self.doc().is_connected(id) {
                 continue;
             }
             self.feature_changed(id, b':', "empty");
-            self.reach(id, AROUND, None);
             // The direction of the text may depend on what it is.
             let doc = &self.dom.doc;
             let is_auto = |n: &NodeId| doc.tag(*n) == Some("bdi") || doc.attr(*n, "dir").is_some_and(|d| d == "auto");

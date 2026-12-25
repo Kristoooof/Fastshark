@@ -116,6 +116,21 @@ pub struct Traits {
     /// The same for those with neither.
     any_placed: u8,
     anchors: Vec<Anchor>,
+    /// Those that look down and those that look at their neighbours.
+    down: Places,
+    beside: Places,
+    /// Parts of selectors that look at the mouse or the focus.
+    states: Vec<Anchor>,
+    pointed: Places,
+    /// While reading what is inside of `:host()`.
+    in_host: bool,
+}
+
+/// Which anchors an element may be, by a name that it must have.
+#[derive(Clone, Debug, Default)]
+struct Places {
+    named: HashMap<u64, Vec<u32>>,
+    any: Vec<u32>,
 }
 
 /// A part of a selector with `:has()`.
@@ -126,6 +141,8 @@ struct Anchor {
     reach: u8,
     /// It looks at the elements after it.
     is_beside: bool,
+    /// It has to have a tree of its own.
+    is_host: bool,
     /// What it looks for.
     features: HashSet<u64>,
 }
@@ -136,6 +153,7 @@ impl Traits {
         o.placed.iter().for_each(|(k, r)| *self.placed.entry(*k).or_default() |= r);
         self.any_placed |= o.any_placed;
         self.anchors.extend(o.anchors.iter().cloned());
+        self.states.extend(o.states.iter().cloned());
     }
 
     /// The text of generated content comes from this attribute.
@@ -158,16 +176,86 @@ impl Traits {
         classes.fold(self.any_placed | of(b't', doc.tag(id).unwrap_or_default()), |r, c| r | of(b'.', c))
     }
 
-    /// Elements whose `:has()` may look at `id`, with the reach of each. With
-    /// a feature only those that look for it.
-    pub fn around(&self, doc: &Document, id: NodeId, feature: Option<u64>) -> Vec<(NodeId, u8)> {
-        let mut out = Vec::new();
-        let state = State::default();
-        for a in self.anchors.iter().filter(|a| feature.is_none_or(|f| a.features.contains(&f))) {
-            for up in doc.upwards(id).filter(|n| doc.is_element(*n)) {
-                let before = std::iter::successors(doc.prev_element(up), |n| doc.prev_element(*n));
-                let all = std::iter::once(up).chain(before.filter(|_| a.is_beside));
-                out.extend(all.filter(|n| a.like.may_be(doc, *n, &state)).map(|n| (n, a.reach)));
+    /// Has to follow when all sheets are added.
+    pub fn index(&mut self) {
+        (self.down, self.beside, self.pointed) = Default::default();
+        let all = self.anchors.iter().map(|a| (a, false)).zip(0..);
+        let states = self.states.iter().map(|a| (a, true)).zip(0..);
+        for ((a, is_state), i) in all.chain(states) {
+            let name = a.like.parts[0].1.iter().find_map(|s| match s {
+                Simple::Class(c) => Some(feature(b'.', c)),
+                Simple::Id(c) => Some(feature(b'#', c)),
+                Simple::Tag(c) => Some(feature(b't', c)),
+                _ => None,
+            });
+            let to = match (is_state, a.is_beside) {
+                (true, _) => &mut self.pointed,
+                (_, true) => &mut self.beside,
+                _ => &mut self.down,
+            };
+            name.map_or(&mut to.any, |n| to.named.entry(n).or_default()).push(i);
+        }
+    }
+
+    /// What has to be looked at again when the mouse or the focus has come to
+    /// `id` or has left it.
+    pub fn pointed(&self, doc: &Document, id: NodeId) -> u8 {
+        let (mut out, state) = (0, State::default());
+        let mut test = |l: &Vec<u32>| {
+            for a in l.iter().map(|i| &self.states[*i as usize]) {
+                if out | a.reach != out
+                    && (!a.is_host || doc.shadow_root(id).is_some())
+                    && a.like.may_be(doc, id, &state)
+                {
+                    out |= a.reach;
+                }
+            }
+        };
+        test(&self.pointed.any);
+        names_of(doc, id, |f| self.pointed.named.get(&f).into_iter().for_each(&mut test));
+        out
+    }
+
+    /// Elements whose `:has()` may look at one of `ids`, with the reach of each.
+    /// With a feature only those that look for it.
+    pub fn around(&self, doc: &Document, ids: &[NodeId], feature: Option<u64>) -> Vec<(NodeId, u8)> {
+        let (mut out, state) = (Vec::new(), State::default());
+        if self.anchors.is_empty() {
+            return out;
+        }
+        let mut look = |n: NodeId, places: &Places| {
+            let mut test = |l: &Vec<u32>| {
+                for a in l.iter().map(|i| &self.anchors[*i as usize]) {
+                    if feature.is_none_or(|f| a.features.contains(&f)) && a.like.may_be(doc, n, &state) {
+                        out.push((n, a.reach));
+                    }
+                }
+            };
+            test(&places.any);
+            if !places.named.is_empty() {
+                names_of(doc, n, |f| places.named.get(&f).into_iter().for_each(&mut test));
+            }
+        };
+        // Many changes have most of what is above them in common.
+        let mut above = HashSet::default();
+        for id in ids {
+            for up in doc.upwards(*id).filter(|n| doc.is_element(*n)) {
+                if !above.insert(up) {
+                    break;
+                }
+                look(up, &self.down);
+            }
+        }
+        if !(self.beside.any.is_empty() && self.beside.named.is_empty()) {
+            let mut seen = HashSet::default();
+            for up in above {
+                let mut next = Some(up);
+                while let Some(n) = next.filter(|n| seen.insert(*n)) {
+                    if doc.is_element(n) {
+                        look(n, &self.beside);
+                    }
+                    next = doc.prev(n);
+                }
             }
         }
         out
@@ -756,6 +844,11 @@ impl Selector {
         }
     }
 
+    fn compound(all: Vec<Simple>) -> Selector {
+        let parts = vec![(Combinator::Descendant, all)];
+        Selector { parts, specificity: 0, pseudo: None, reach: Reach::Own, needs: Needs::default() }
+    }
+
     /// Something about the element alone.
     fn of(s: Simple) -> Selector {
         let parts = vec![(Combinator::Descendant, vec![s])];
@@ -800,16 +893,17 @@ impl Selector {
             for s in simple {
                 s.note(t, here, inside);
             }
+            if inside.is_none() && simple.iter().any(Simple::is_dynamic) {
+                let mut rest = simple.clone();
+                rest.retain(|s| matches!(s, Simple::Tag(_) | Simple::Id(_) | Simple::Class(_)));
+                let (like, features) = (Selector::compound(rest), HashSet::default());
+                let is_host = t.in_host || simple.iter().any(|s| matches!(s, Simple::Host(_)));
+                t.states.push(Anchor { like, reach: here, is_beside: false, is_host, features });
+            }
             if simple.iter().any(|s| matches!(s, Simple::Has(_))) {
                 let mut rest = simple.clone();
                 rest.retain(|s| !matches!(s, Simple::Has(_)));
-                let like = Selector {
-                    parts: vec![(Combinator::Descendant, rest)],
-                    specificity: 0,
-                    pseudo: None,
-                    reach: Reach::Own,
-                    needs: Needs::default(),
-                };
+                let like = Selector::compound(rest);
                 for s in simple {
                     let Simple::Has(l) = s else { continue };
                     let mut features = Some(HashSet::default());
@@ -820,7 +914,7 @@ impl Selector {
                         // One in the other.
                         all.extend(&features);
                     }
-                    t.anchors.push(Anchor { like: like.clone(), reach: here, is_beside, features });
+                    t.anchors.push(Anchor { like: like.clone(), reach: here, is_beside, is_host: false, features });
                 }
             }
         }
@@ -979,12 +1073,15 @@ impl Simple {
             }
             Simple::Checked => ["checked", "selected"].iter().for_each(|n| t.note(b'[', n, reach, inside)),
             Simple::Disabled(_) => t.note(b'[', "disabled", reach, inside),
-            Simple::Hover | Simple::Focus | Simple::FocusVisible | Simple::FocusWithin => {
+            // Those that are not in a `:has()` are in `states`.
+            Simple::Hover | Simple::Focus | Simple::FocusVisible | Simple::FocusWithin if inside.is_some() => {
                 t.note(b':', "state", reach, inside);
             }
             Simple::Not(l) | Simple::Is(l) => l.iter().for_each(|s| s.note_all(t, reach, inside)),
             Simple::Host(l) | Simple::HostContext(l) => {
+                let was = std::mem::replace(&mut t.in_host, matches!(self, Simple::Host(_)));
                 l.iter().for_each(|s| s.note_all(t, reach | BELOW, inside));
+                t.in_host = was;
             }
             // Of `Has` the caller takes care.
             _ => {}

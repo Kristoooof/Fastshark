@@ -1086,8 +1086,9 @@ impl World {
                         let doc = self.dom.doc.clone();
                         let up = |n: Option<NodeId>| n.into_iter().flat_map(|n| doc.upwards(n)).collect::<Vec<_>>();
                         let (a, b) = (up(a), up(b));
-                        a.iter().filter(|n| !b.contains(n)).for_each(|n| self.attribute_changed(*n, None, "", ""));
-                        b.iter().filter(|n| !a.contains(n)).for_each(|n| self.attribute_changed(*n, None, "", ""));
+                        a.iter().filter(|n| !b.contains(n)).for_each(|n| self.pointed(*n));
+                        b.iter().filter(|n| !a.contains(n)).for_each(|n| self.pointed(*n));
+                        self.touched.extend(a.first().into_iter().chain(b.first()));
                     }
                 }
                 self.settle_places();

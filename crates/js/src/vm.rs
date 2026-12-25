@@ -173,7 +173,7 @@ impl Default for Limits {
             frames: 10_000,
             stack: 1 << 18,
             native: 600,
-            time: Duration::from_secs(10),
+            time: Duration::from_secs(60),
             memory: 2 << 30,
             lazy_from: crate::parser::LAZY_FROM,
             thread_stack: 1 << 20,

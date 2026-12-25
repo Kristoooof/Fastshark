@@ -742,9 +742,12 @@ impl Page {
     /// What the selectors of the page look at.
     pub fn traits(&self) -> Traits {
         let mut all = Traits::default();
-        for (s, _) in self.all_sheets() {
+        // Many trees often have the same sheets.
+        let mut seen = crate::fast::HashSet::default();
+        for (s, _) in self.all_sheets().filter(|(s, _)| seen.insert(Arc::as_ptr(s) as usize)) {
             all.add(&s.traits);
         }
+        all.index();
         all
     }
 
