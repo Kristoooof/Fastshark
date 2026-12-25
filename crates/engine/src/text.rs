@@ -9,7 +9,7 @@ use crate::fast::HashMap;
 use crate::style::ComputedStyle;
 use fontdb::{Database, FaceInfo, Family, Language, Query, Stretch, Style as FaceStyle, Weight};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard, Weak};
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::shape::{Direction, ShapeContext};
 use swash::text::Codepoint;
@@ -238,16 +238,31 @@ struct Inner {
     spec_list: Vec<Spec>,
     words: HashMap<u32, HashMap<Arc<str>, Arc<Shaped>>>,
     word_count: usize,
-    glyphs: HashMap<GlyphKey, Option<Arc<GlyphImage>>>,
-    glyph_bytes: usize,
+    glyphs: Arc<RwLock<Glyphs>>,
     shape: ShapeContext,
     scale: ScaleContext,
+}
+
+fn write(g: &RwLock<Glyphs>) -> RwLockWriteGuard<'_, Glyphs> {
+    g.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 const MAX_WORDS: usize = 30_000;
 const MAX_GLYPH_BYTES: usize = 8 << 20;
 
-pub struct FontContext(Mutex<Inner>);
+/// Letters as pictures. These have a lock of their own: several threads that
+/// draw want them, and must not wait for one that breaks lines meanwhile.
+#[derive(Default)]
+struct Glyphs {
+    all: HashMap<GlyphKey, Option<Arc<GlyphImage>>>,
+    bytes: usize,
+}
+
+/// Who needs both locks takes the one of `inner` first.
+pub struct FontContext {
+    inner: Mutex<Inner>,
+    glyphs: Arc<RwLock<Glyphs>>,
+}
 
 impl Default for FontContext {
     fn default() -> Self {
@@ -422,7 +437,7 @@ impl FontContext {
     pub fn forget(&self) {
         let mut i = self.lock();
         (i.words, i.word_count) = (HashMap::default(), 0);
-        (i.glyphs, i.glyph_bytes) = (HashMap::default(), 0);
+        *write(&i.glyphs) = Glyphs::default();
     }
 
     fn with(db: Database) -> Self {
@@ -432,7 +447,8 @@ impl FontContext {
                 names.entry(n.to_lowercase()).or_insert_with(|| n.clone());
             }
         }
-        FontContext(Mutex::new(Inner {
+        let glyphs = Arc::<RwLock<Glyphs>>::default();
+        let inner = Mutex::new(Inner {
             db,
             names,
             faces: Vec::new(),
@@ -445,24 +461,38 @@ impl FontContext {
             spec_list: Vec::new(),
             words: HashMap::default(),
             word_count: 0,
-            glyphs: HashMap::default(),
-            glyph_bytes: 0,
+            glyphs: glyphs.clone(),
             shape: ShapeContext::new(),
             scale: ScaleContext::new(),
-        }))
+        });
+        FontContext { inner, glyphs }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         // The caches stay consistent even if a panic interrupted an insertion.
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Bitmap of a glyph at `size` pixels, shifted right by `sub`/4 pixel.
     /// Pictures of letters: font, letter and quarter of a pixel.
     pub fn glyphs(&self, all: impl Iterator<Item = (u16, u16, u8)>, size: f32) -> Vec<Option<Arc<GlyphImage>>> {
-        // Taking the lock once is enough, as several threads want it.
+        let mut missing = false;
+        let known = self.glyphs.read().unwrap_or_else(PoisonError::into_inner);
+        let one = |(font, glyph, sub): (u16, u16, u8)| {
+            let key = (font, glyph, size.to_bits(), sub);
+            let image = known.all.get(&key).cloned();
+            missing |= image.is_none();
+            (key, image)
+        };
+        let out: Vec<_> = all.map(one).collect();
+        drop(known);
+        if !missing {
+            return out.into_iter().map(|(_, i)| i.flatten()).collect();
+        }
         let mut i = self.lock();
-        all.map(|(font, glyph, sub)| i.glyph(font, glyph, size, sub)).collect()
+        out.into_iter()
+            .map(|((font, glyph, _, sub), known)| known.unwrap_or_else(|| i.glyph(font, glyph, size, sub)))
+            .collect()
     }
 
     /// The shape of a letter, its origin at zero and `y` growing downwards.
@@ -498,7 +528,8 @@ impl FontContext {
     /// `(cached words, glyph bitmaps, bitmap bytes)` for the memory page.
     pub fn stats(&self) -> (usize, usize, usize) {
         let i = self.lock();
-        (i.word_count, i.glyphs.len(), i.glyph_bytes)
+        let g = i.glyphs.read().unwrap_or_else(PoisonError::into_inner);
+        (i.word_count, g.all.len(), g.bytes)
     }
 }
 
@@ -593,8 +624,10 @@ impl Inner {
             self.free_faces.push(*i);
         }
         // Slots are reused, so nothing may refer to the old contents.
-        self.glyphs.retain(|k, _| !dead.iter().any(|(_, i)| *i == k.0));
-        self.glyph_bytes = self.glyphs.values().flatten().map(|g| g.data.len()).sum();
+        let mut g = write(&self.glyphs);
+        g.all.retain(|k, _| !dead.iter().any(|(_, i)| *i == k.0));
+        g.bytes = g.all.values().flatten().map(|g| g.data.len()).sum();
+        drop(g);
         self.words.clear();
         self.word_count = 0;
         self.specs.clear();
@@ -864,7 +897,7 @@ impl Inner {
 
     fn glyph(&mut self, font: u16, glyph: u16, size: f32, sub: u8) -> Option<Arc<GlyphImage>> {
         let key = (font, glyph, size.to_bits(), sub);
-        if let Some(g) = self.glyphs.get(&key) {
+        if let Some(g) = write(&self.glyphs).all.get(&key) {
             return g.clone();
         }
         let face = self.faces.get(font as usize)?;
@@ -891,12 +924,12 @@ impl Inner {
             })
         });
         let bytes = image.as_ref().map_or(0, |i| i.data.len());
-        if self.glyph_bytes + bytes > MAX_GLYPH_BYTES {
-            self.glyphs.clear();
-            self.glyph_bytes = 0;
+        let mut g = write(&self.glyphs);
+        if g.bytes + bytes > MAX_GLYPH_BYTES {
+            *g = Glyphs::default();
         }
-        self.glyph_bytes += bytes;
-        self.glyphs.insert(key, image.clone());
+        g.bytes += bytes;
+        g.all.insert(key, image.clone());
         image
     }
 }

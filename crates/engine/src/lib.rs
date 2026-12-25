@@ -8,6 +8,7 @@ pub mod bidi;
 pub mod cache;
 pub mod canvas;
 pub mod cookies;
+pub mod crew;
 pub mod crypto;
 pub mod css;
 pub mod database;

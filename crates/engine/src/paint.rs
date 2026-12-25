@@ -3,6 +3,7 @@
 //! Only the visible part of a page is ever turned into pixels, and it goes
 //! straight into the window's buffer: no layers, no tiles, no GPU process.
 
+use crate::crew::Crew;
 use crate::css::background::{self, Extent, Gradient, Layers, Shape};
 use crate::css::color::Color;
 use crate::css::effects::{self, Clip, Filter, Matrix};
@@ -16,7 +17,7 @@ use crate::media::{self, codec::Picture, player::Bar};
 use crate::style::ComputedStyle;
 use crate::text::{FontContext, Glyph, PageFonts, Shaped, TextBackend};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Pages can ask for any coordinate. Within these limits a few additions can
 /// never overflow, and nobody has a screen that big.
@@ -496,11 +497,13 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Draws a layer through an affine transform given in pixels.
-    fn transformed(&mut self, b: &Bitmap, m: Matrix, opacity: f32) {
+    /// Draws a layer, which lies at `(left, top)`, through an affine transform
+    /// given in pixels.
+    fn transformed(&mut self, b: &Bitmap, (left, top): (i32, i32), m: Matrix, opacity: f32) {
         let Some(back) = effects::invert(m) else { return };
-        let (w, h) = (b.width as f32, b.height as f32);
-        let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| effects::map(m, x, y));
+        let (x0, y0) = (left as f32, top as f32);
+        let (x1, y1) = (x0 + b.width as f32, y0 + b.height as f32);
+        let corners = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| effects::map(m, x, y));
         let min = |f: fn(&(f32, f32)) -> f32| corners.iter().map(f).fold(f32::INFINITY, f32::min).floor().px();
         let max = |f: fn(&(f32, f32)) -> f32| corners.iter().map(f).fold(f32::NEG_INFINITY, f32::max).ceil().px();
         let r = Rect { x0: min(|p| p.0), y0: min(|p| p.1), x1: max(|p| p.0), y1: max(|p| p.1) }.intersect(self.clip);
@@ -518,7 +521,8 @@ impl<'a> Canvas<'a> {
                 let (u, v) = (u - 0.5, v - 0.5);
                 let (iu, iv) = (u.floor(), v.floor());
                 let (fu, fv) = (u - iu, v - iv);
-                let (iu, iv) = (iu.px(), iv.px());
+                // Only now, or the result would depend on where the layer starts.
+                let (iu, iv) = (iu.px() - left, iv.px() - top);
                 let p = [at(iu, iv), at(iu + 1, iv), at(iu, iv + 1), at(iu + 1, iv + 1)];
                 if p == [0; 4] {
                     continue;
@@ -795,7 +799,7 @@ struct Raised<'f> {
 }
 
 /// Fewer pixels than this are not worth a thread.
-const BAND: i32 = 150_000;
+const BAND: i32 = 80_000;
 
 impl Painter<'_> {
     /// The same as `page` for a whole picture, or the part of it in `clip`,
@@ -842,31 +846,20 @@ impl Painter<'_> {
             self.page(&mut c, scroll, area, ground != Ground::Clear);
             Seen { films: c.films, frames: c.frames }
         };
-        let last = bands.pop();
-        let mut all = Seen::default();
-        std::thread::scope(|s| {
-            let start = |c| {
-                std::thread::Builder::new()
-                    .name("paint".into())
-                    .stack_size(crate::STACK_SIZE)
-                    .spawn_scoped(s, move || work(c))
-            };
-            let others: Vec<_> = bands.into_iter().map(start).collect();
-            let mut own = last.map(work).unwrap_or_default();
-            for t in others {
-                match t.map(std::thread::ScopedJoinHandle::join) {
-                    Ok(Ok(f)) => {
-                        all.films.extend(f.films);
-                        all.frames.extend(f.frames);
-                    }
-                    Ok(Err(e)) => std::panic::resume_unwind(e),
-                    // No thread for it: the band stays as it was.
-                    Err(_) => {}
-                }
+        static CREW: Crew = Crew::new("paint");
+        let bands: Vec<_> = bands.into_iter().map(|c| Mutex::new((Some(c), Seen::default()))).collect();
+        CREW.each(bands.len(), &|i| {
+            let mut band = bands[i].lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(c) = band.0.take() {
+                band.1 = work(c);
             }
-            all.films.append(&mut own.films);
-            all.frames.append(&mut own.frames);
         });
+        let mut all = Seen::default();
+        for b in bands {
+            let seen = b.into_inner().unwrap_or_else(PoisonError::into_inner).1;
+            all.films.extend(seen.films);
+            all.frames.extend(seen.frames);
+        }
         // A film may lie in several bands.
         let mut out: Vec<Rect> = Vec::new();
         for f in all.films {
@@ -980,6 +973,9 @@ impl Pass<'_> {
     }
 
     fn raise(&self, canvas: &mut Canvas, r: &Raised) {
+        if r.opacity * r.frag.style.opacity <= 0.0 {
+            return;
+        }
         let old = std::mem::replace(&mut canvas.clip, r.clip);
         let pass = Pass { port: r.port, ..*self };
         let corners = if self.stencil { Vec::new() } else { keep_corners(canvas, r.round.as_ref()) };
@@ -1006,6 +1002,11 @@ impl Pass<'_> {
             pass.stacking_context(canvas, f, r.x + m[4] * k, r.y + m[5] * k, r.opacity, Vec::new());
             return;
         }
+        // Neither does moving alone, whatever comes on top of it.
+        let moved = matrix.filter(|m| m[..4] == [1.0, 0.0, 0.0, 1.0]).map(|m| (m[4] * k, m[5] * k));
+        let matrix = matrix.filter(|_| moved.is_none());
+        let (dx, dy) = moved.unwrap_or_default();
+        let at = (r.x + dx, r.y + dy);
         // A strongly blurred box is painted small and enlarged afterwards.
         let blurs = s.filter.iter().flat_map(|l| l.iter()).map(|f| if let Filter::Blur(b) = f { *b } else { 0.0 });
         let sharp = s.clip_path.is_some() || masks_content(f);
@@ -1014,24 +1015,41 @@ impl Pass<'_> {
         // The part of the page this box covers before being transformed.
         let glow = (s.filter_reach() * k).ceil().px() + 1;
         let mut area = Rect {
-            x0: (r.x / z + f.ink[0] * k).floor().px() - 1,
-            y0: (r.y / z + f.ink[1] * k).floor().px() - 1,
-            x1: (r.x / z + f.ink[2] * k).ceil().px() + 1,
-            y1: (r.y / z + f.ink[3] * k).ceil().px() + 1,
+            x0: (at.0 / z + f.ink[0] * k).floor().px() - 1,
+            y0: (at.1 / z + f.ink[1] * k).floor().px() - 1,
+            x1: (at.0 / z + f.ink[2] * k).ceil().px() + 1,
+            y1: (at.1 / z + f.ink[3] * k).ceil().px() + 1,
         };
         let c = canvas.clip;
         let small = |v: i32| (v as f32 / z).floor().px();
         let c = Rect { x0: small(c.x0), y0: small(c.y0), x1: small(c.x1) + 1, y1: small(c.y1) + 1 };
-        // Under a transform the visible part is unknown, but not unlimited, and
-        // filters rarely carry pixels further than one screen.
-        let screen = (c.x1 - c.x0).max(c.y1 - c.y0);
-        let slack = if matrix.is_some() { screen } else { glow.min(screen) };
+        // Filters rarely carry pixels further than one screen.
+        let slack = glow.min((c.x1 - c.x0).max(c.y1 - c.y0));
+        let to_screen = |m: Matrix| {
+            let to_box = [1.0, 0.0, 0.0, 1.0, -at.0 / z, -at.1 / z];
+            let m = [m[0], m[1], m[2], m[3], m[4] * k, m[5] * k];
+            effects::multiply([z, 0.0, 0.0, z, at.0, at.1], effects::multiply(m, to_box))
+        };
+        // What can be seen after the transform, before it.
+        let c = match matrix {
+            None => c,
+            Some(m) => {
+                let Some(back) = effects::invert(to_screen(m)) else { return };
+                let c = canvas.clip;
+                let corners = [(c.x0, c.y0), (c.x1, c.y0), (c.x0, c.y1), (c.x1, c.y1)];
+                let corners = corners.map(|(x, y)| effects::map(back, x as f32, y as f32));
+                let low = |f: fn(&(f32, f32)) -> f32| corners.iter().map(f).fold(f32::INFINITY, f32::min).floor().px();
+                let high =
+                    |f: fn(&(f32, f32)) -> f32| corners.iter().map(f).fold(f32::NEG_INFINITY, f32::max).ceil().px();
+                Rect { x0: low(|p| p.0) - 1, y0: low(|p| p.1) - 1, x1: high(|p| p.0) + 1, y1: high(|p| p.1) + 1 }
+            }
+        };
         area = area.intersect(Rect { x0: c.x0 - slack, y0: c.y0 - slack, x1: c.x1 + slack, y1: c.y1 + slack });
         if area.is_empty() || c.is_empty() {
             return;
         }
         let (dx, dy) = (area.x0 as f32, area.y0 as f32);
-        let (x, y) = (r.x / z - dx, r.y / z - dy);
+        let (x, y) = (at.0 / z - dx, at.1 / z - dy);
         let pass = Pass { port: (self.port.0 / z - dy, self.port.1 / z - dy), scale: k, ..*self };
         let (mut films, mut frames) = (false, Vec::new());
         let mut layer = layer(area, |c| {
@@ -1039,6 +1057,9 @@ impl Pass<'_> {
             films = !c.films.is_empty();
             frames = std::mem::take(&mut c.frames);
         });
+        if frames.is_empty() && layer.pixels.iter().all(|p| *p == 0) {
+            return; // often made in advance, for something that comes later
+        }
         if films {
             // Where exactly is hard to tell under effects.
             canvas.films.push(canvas.clip);
@@ -1092,10 +1113,7 @@ impl Pass<'_> {
             m => {
                 // Layer pixels → box → transformed box → screen.
                 let m = m.unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-                let m = [m[0], m[1], m[2], m[3], m[4] * k, m[5] * k];
-                let to_box = [1.0, 0.0, 0.0, 1.0, -x, -y];
-                let to_screen = [z, 0.0, 0.0, z, r.x, r.y];
-                canvas.transformed(&layer, effects::multiply(to_screen, effects::multiply(m, to_box)), r.opacity);
+                canvas.transformed(&layer, (area.x0, area.y0), to_screen(m), r.opacity);
             }
         }
         for p in frames {

@@ -1,5 +1,6 @@
 //! How long drawing takes: `paint SECONDS ADDRESS…`. Lets the scripts of each
-//! page run for a while, then draws the window again and again.
+//! page run for a while, then draws the window again and again. `CLIP=x,y,w,h`
+//! draws only that, `REST=ms` waits before each picture as a real window would.
 
 use fastshark_engine::net::{Kind, Request};
 use fastshark_engine::paint::{Ground, Painter, Rect};
@@ -65,15 +66,24 @@ fn main() {
         let mut pixels = vec![0; (SIZE.0 * SIZE.1) as usize];
         let mut show = |name: &str, clip: Rect| {
             let mut times: Vec<f64> = Vec::new();
-            for _ in 0..100 {
+            let rest: Option<u64> = std::env::var("REST").ok().and_then(|r| r.parse().ok());
+            for _ in 0..if rest.is_some() { 11 } else { 100 } {
+                rest.iter().for_each(|ms| std::thread::sleep(Duration::from_millis(*ms)));
                 let t = Instant::now();
                 painter.page_at_once(&mut pixels, SIZE, 0.0, clip, Ground::White);
                 times.push(t.elapsed().as_secs_f64() * 1000.0);
             }
             times.sort_by(f64::total_cmp);
-            println!("{name:>8}: {:.2} ms, at best {:.2}", times[50], times[0]);
+            println!("{name:>8}: {:.2} ms, at best {:.2}", times[times.len() / 2], times[0]);
         };
         println!("{a}");
+        if let Ok(clip) = std::env::var("CLIP") {
+            let n: Vec<i32> = clip.split(',').filter_map(|n| n.parse().ok()).collect();
+            if let [x, y, w, h] = n[..] {
+                show("clip", Rect::new(x, y, w, h));
+                continue;
+            }
+        }
         show("window", Rect::new(0, 0, SIZE.0, SIZE.1));
         show("strip", Rect::new(0, 0, SIZE.0, 60));
         show("small", Rect::new(200, 200, 200, 200));
