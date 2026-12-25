@@ -1226,9 +1226,9 @@ impl Tab {
             hover: self.link.as_ref().map(|(n, _)| *n),
             scrolls: &self.scrolls,
         };
-        painter.page(&mut canvas, self.scroll, area);
+        let films = painter.page_at_once(canvas.pixels, (width as i32, height as i32), self.scroll, clip);
         if clip == area {
-            self.films = std::mem::take(&mut canvas.films);
+            self.films = films;
         }
         if self.selection.is_none() && self.find.is_none() {
             return;

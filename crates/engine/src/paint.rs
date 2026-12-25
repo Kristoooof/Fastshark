@@ -14,7 +14,7 @@ use crate::image::{Bitmap, ImageCache};
 use crate::layout::{Child, Fragment, FragmentKind, Layout, Scrolls};
 use crate::media::{self, codec::Picture, player::Bar};
 use crate::style::ComputedStyle;
-use crate::text::{FontContext, PageFonts, Shaped, TextBackend};
+use crate::text::{FontContext, Glyph, PageFonts, Shaped, TextBackend};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -138,6 +138,9 @@ pub struct Canvas<'a> {
     pub width: i32,
     pub height: i32,
     pub clip: Rect,
+    /// Row of the first pixel. Several threads share a picture, each with some
+    /// rows of it.
+    top: i32,
     /// Transparent layer with premultiplied alpha instead of an opaque buffer.
     layer: bool,
     /// Where films were drawn. They change more often than everything else.
@@ -148,7 +151,7 @@ impl<'a> Canvas<'a> {
     pub fn new(pixels: &'a mut [u32], width: u32, height: u32) -> Self {
         assert!(pixels.len() >= width as usize * height as usize);
         let (width, height) = (width as i32, height as i32);
-        Canvas { pixels, width, height, clip: Rect::new(0, 0, width, height), layer: false, films: Vec::new() }
+        Canvas { pixels, width, height, clip: Rect::new(0, 0, width, height), top: 0, layer: false, films: Vec::new() }
     }
 
     /// Narrows the clip and returns the old one, to be restored by the caller.
@@ -157,8 +160,12 @@ impl<'a> Canvas<'a> {
         std::mem::replace(&mut self.clip, clip)
     }
 
+    fn pixel(&mut self, x: i32, y: i32) -> &mut u32 {
+        &mut self.pixels[((y - self.top) * self.width + x) as usize]
+    }
+
     fn row(&mut self, y: i32, x0: i32, x1: i32) -> &mut [u32] {
-        let start = (y * self.width) as usize;
+        let start = ((y - self.top) * self.width) as usize;
         &mut self.pixels[start + x0 as usize..start + x1 as usize]
     }
 
@@ -192,7 +199,7 @@ impl<'a> Canvas<'a> {
             return;
         }
         for y in area.y0..area.y1 {
-            let start = (y * self.width) as usize;
+            let start = ((y - self.top) * self.width) as usize;
             for x in area.x0..area.x1 {
                 let mut cover = coverage(r, &radii, x, y);
                 if let Some((h, hr)) = &hole {
@@ -237,8 +244,9 @@ impl<'a> Canvas<'a> {
                 let d = ((px - t * dx).powi(2) + (py - t * dy).powi(2)).sqrt();
                 let cover = (width / 2.0 + 0.5 - d).clamp(0.0, 1.0);
                 if cover > 0.0 {
-                    let p = &mut self.pixels[(y * self.width + x) as usize];
-                    *p = over(*p, c.0, (c.alpha() as f32 * cover) as u32, self.layer);
+                    let layer = self.layer;
+                    let p = self.pixel(x, y);
+                    *p = over(*p, c.0, (c.alpha() as f32 * cover) as u32, layer);
                 }
             }
         }
@@ -266,7 +274,8 @@ impl<'a> Canvas<'a> {
                     let i = (0..4).min_by(|a, b| d[*a].total_cmp(&d[*b])).unwrap_or(0);
                     samples[i] += 1;
                 }
-                let p = &mut self.pixels[(y * self.width + x) as usize];
+                let layer = self.layer;
+                let p = self.pixel(x, y);
                 let (mut rgb, mut alpha) = ([0.0f32; 3], 0.0f32);
                 for (c, n) in colors.iter().zip(samples) {
                     let a = c.alpha() as f32 * n as f32 / 4.0;
@@ -275,7 +284,7 @@ impl<'a> Canvas<'a> {
                 }
                 if alpha > 0.0 {
                     let ch = |i: usize| (rgb[i] / alpha + 0.5) as u32;
-                    *p = over(*p, ch(0) << 16 | ch(1) << 8 | ch(2), (alpha + 0.5) as u32, self.layer);
+                    *p = over(*p, ch(0) << 16 | ch(1) << 8 | ch(2), (alpha + 0.5) as u32, layer);
                 }
             }
         }
@@ -289,7 +298,8 @@ impl<'a> Canvas<'a> {
         }
         let alpha = if self.layer { 0xFF00_0000 } else { 0 };
         if frame.is_none() && opacity >= 1.0 {
-            media::draw::draw(p, to, area, (self.pixels, self.width as usize), alpha);
+            let down = |r: Rect| Rect { y0: r.y0 - self.top, y1: r.y1 - self.top, ..r };
+            media::draw::draw(p, down(to), down(area), (self.pixels, self.width as usize), alpha);
             return;
         }
         let (w, h) = ((area.x1 - area.x0) as u32, (area.y1 - area.y0) as u32);
@@ -358,8 +368,9 @@ impl<'a> Canvas<'a> {
                     let v: f32 = (0..4).map(|i| (p[i] >> sh & 255) as f32 * weight[i]).sum();
                     ((v + 0.5) as u32) << sh
                 };
-                let d = &mut self.pixels[(y * self.width + x) as usize];
-                *d = compose(*d, mix(24) | mix(16) | mix(8) | mix(0), k, self.layer);
+                let layer = self.layer;
+                let d = self.pixel(x, y);
+                *d = compose(*d, mix(24) | mix(16) | mix(8) | mix(0), k, layer);
             }
         }
     }
@@ -371,21 +382,27 @@ impl<'a> Canvas<'a> {
             return;
         }
         let y = y.round().px();
-        for g in &s.glyphs {
-            let gx = x + g.x * scale;
-            if gx > self.clip.x1 as f32 || gx < self.clip.x0 as f32 - s.size * scale * 3.0 {
-                continue;
-            }
-            // Quarter pixel positions keep the spacing even at small sizes.
-            let quarter = (gx * 4.0).round();
+        // Quarter pixel positions keep the spacing even at small sizes.
+        let place = |g: &Glyph| {
+            let quarter = ((x + g.x * scale) * 4.0).round();
             let px = (quarter / 4.0).floor().px();
-            let sub = (quarter - px as f32 * 4.0) as u8;
-            let Some(img) = fonts.glyph(g.font, g.id, s.size * scale, sub) else { continue };
+            (px, (quarter - px as f32 * 4.0) as u8)
+        };
+        let visible = |g: &&Glyph| {
+            let gx = x + g.x * scale;
+            !(gx > self.clip.x1 as f32 || gx < self.clip.x0 as f32 - s.size * scale * 3.0)
+        };
+        let wanted = s.glyphs.iter().filter(visible).map(|g| (g.font, g.id, place(g).1));
+        let images = fonts.glyphs(wanted, s.size * scale);
+        let shown: Vec<_> = s.glyphs.iter().filter(visible).zip(images).collect();
+        for (g, img) in shown {
+            let Some(img) = img else { continue };
+            let px = place(g).0;
             let (left, top) = (px + img.left, y - img.top - (g.y * scale).round().px());
             let r = Rect::new(left, top, img.width as i32, img.height as i32).intersect(self.clip);
             for py in r.y0..r.y1 {
                 let src = (py - top) as usize * img.width as usize;
-                let row = (py * self.width) as usize;
+                let row = ((py - self.top) * self.width) as usize;
                 for px in r.x0..r.x1 {
                     let i = src + (px - left) as usize;
                     let d = &mut self.pixels[row + px as usize];
@@ -545,7 +562,7 @@ fn keep_corners(canvas: &Canvas, clip: Option<&Rc<Rounded>>) -> Vec<Corner> {
             let middle = |low: bool, a: i32, b: i32| if low { a as f32 + radius } else { b as f32 - radius };
             let circle = (middle(left, r.x0, r.x1), middle(top, r.y0, r.y1), *radius);
             let row = |y: i32| {
-                let start = (y * canvas.width) as usize;
+                let start = ((y - canvas.top) * canvas.width) as usize;
                 &canvas.pixels[start + rect.x0 as usize..start + rect.x1 as usize]
             };
             let pixels = (rect.y0..rect.y1).flat_map(row).copied().collect();
@@ -589,7 +606,71 @@ struct Raised<'f> {
     round: Option<Rc<Rounded>>,
 }
 
+/// Fewer pixels than this are not worth a thread.
+const BAND: i32 = 150_000;
+
 impl Painter<'_> {
+    /// The same as `page` for a whole picture, or the part of it in `clip`,
+    /// with several threads. Returns where films are.
+    pub fn page_at_once(&self, pixels: &mut [u32], (w, h): (i32, i32), scroll: f32, clip: Rect) -> Vec<Rect> {
+        let area = Rect::new(0, 0, w, h);
+        let clip = clip.intersect(area);
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) as i32;
+        let rows = clip.y1 - clip.y0;
+        let count = ((clip.x1 - clip.x0) * rows / BAND).clamp(1, cores);
+        let mut rest = &mut pixels[(clip.y0 * w) as usize..(clip.y1.max(clip.y0) * w) as usize];
+        let mut bands = Vec::new();
+        for i in 0..count {
+            let (y0, y1) = (clip.y0 + rows * i / count, clip.y0 + rows * (i + 1) / count);
+            let (own, next) = rest.split_at_mut(((y1 - y0) * w) as usize);
+            rest = next;
+            let part = Rect { y0, y1, ..clip };
+            bands.push(Canvas {
+                pixels: own,
+                width: w,
+                height: h,
+                clip: part,
+                top: y0,
+                layer: false,
+                films: Vec::new(),
+            });
+        }
+        let work = |mut c: Canvas| {
+            self.page(&mut c, scroll, area);
+            c.films
+        };
+        let last = bands.pop();
+        let mut films: Vec<Rect> = Vec::new();
+        std::thread::scope(|s| {
+            let start = |c| {
+                std::thread::Builder::new()
+                    .name("paint".into())
+                    .stack_size(crate::STACK_SIZE)
+                    .spawn_scoped(s, move || work(c))
+            };
+            let others: Vec<_> = bands.into_iter().map(start).collect();
+            let mut own = last.map(work).unwrap_or_default();
+            for t in others {
+                match t.map(std::thread::ScopedJoinHandle::join) {
+                    Ok(Ok(f)) => films.extend(f),
+                    Ok(Err(e)) => std::panic::resume_unwind(e),
+                    // No thread for it: the band stays as it was.
+                    Err(_) => {}
+                }
+            }
+            films.append(&mut own);
+        });
+        // A film may lie in several bands.
+        let mut out: Vec<Rect> = Vec::new();
+        for f in films {
+            match out.iter_mut().find(|o| (o.x0, o.x1) == (f.x0, f.x1) && (o.y1 == f.y0 || o.y0 == f.y1)) {
+                Some(o) => *o = o.union(f),
+                None => out.push(f),
+            }
+        }
+        out
+    }
+
     /// Paints the part of the page that starts `scroll` CSS pixels from the top
     /// into `area` of the canvas.
     pub fn page(&self, canvas: &mut Canvas, scroll: f32, area: Rect) {
@@ -1325,8 +1406,9 @@ impl Pass<'_> {
                     let own = coverage(r, &radii, x, y);
                     let cover = if inset { own } else { 1.0 - own };
                     let a = (m * color.alpha()) as f32 / 255.0 * cover;
-                    let p = &mut canvas.pixels[(y * canvas.width + x) as usize];
-                    *p = over(*p, color.0, a as u32, canvas.layer);
+                    let layer = canvas.layer;
+                    let p = canvas.pixel(x, y);
+                    *p = over(*p, color.0, a as u32, layer);
                 }
             }
         }
@@ -1440,8 +1522,9 @@ impl Pass<'_> {
                 for x in area.x0..area.x1 {
                     let a = b.pixels[((y - tile.y0) as u32 * b.width + (x - tile.x0) as u32) as usize] >> 24;
                     if a > 0 {
-                        let p = &mut canvas.pixels[(y * canvas.width + x) as usize];
-                        *p = over(*p, color.0, a * color.alpha() / 255, canvas.layer);
+                        let layer = canvas.layer;
+                        let p = canvas.pixel(x, y);
+                        *p = over(*p, color.0, a * color.alpha() / 255, layer);
                     }
                 }
             }

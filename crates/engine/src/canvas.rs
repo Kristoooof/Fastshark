@@ -836,7 +836,9 @@ impl Canvas {
         let mut pictures = Vec::new();
         for g in &shaped.glyphs {
             let place = t.pre_translate(g.x, g.y).pre_scale(1.0 / k, 1.0 / k);
-            if let Some(image) = fonts.context.glyph(g.font, g.id, shaped.size * k, 0).filter(|i| i.color) {
+            let one = std::iter::once((g.font, g.id, 0));
+            let image = fonts.context.glyphs(one, shaped.size * k).pop().flatten();
+            if let Some(image) = image.filter(|i| i.color) {
                 pictures.push((image, place));
                 continue;
             }

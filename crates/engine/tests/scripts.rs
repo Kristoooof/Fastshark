@@ -368,3 +368,37 @@ fn searching_agrees_with_asking() {
         </script>";
     assert_eq!(console(html), ["0 true"]);
 }
+
+/// Several threads paint the same picture as one.
+#[test]
+fn painting_at_once() {
+    let engine = Engine::new(1 << 24).shared();
+    for name in ["basics", "effects", "rtl", "forms"] {
+        let path = format!("{}/../../tests/pages/{name}.html", env!("CARGO_MANIFEST_DIR"));
+        let html = std::fs::read_to_string(path).expect("page");
+        let url = Url::parse("https://pelda.hu/").expect("url");
+        let page = page::from_html(&engine, &url, &html);
+        let (w, h) = (1100, 1501);
+        let viewport = Viewport { width: w as f32, height: h as f32 };
+        let view = page.view(&engine, viewport, &Default::default());
+        let painter = Painter {
+            fonts: &engine.fonts,
+            images: &engine.images,
+            layout: &view.layout,
+            scale: 1.0,
+            hover: None,
+            scrolls: &Default::default(),
+        };
+        let mut one = vec![0u32; w * h];
+        painter.page(&mut Canvas::new(&mut one, w as u32, h as u32), 13.0, Rect::new(0, 0, w as i32, h as i32));
+        for clip in [Rect::new(0, 0, w as i32, h as i32), Rect::new(70, 201, 900, 1177)] {
+            let mut many = one.clone();
+            for y in clip.y0..clip.y1 {
+                many[y as usize * w..][clip.x0 as usize..clip.x1 as usize].fill(0x12_3456);
+            }
+            painter.page_at_once(&mut many, (w as i32, h as i32), 13.0, clip);
+            let bad = one.iter().zip(&many).position(|(a, b)| a != b);
+            assert_eq!(bad.map(|i| (i % w, i / w)), None, "{name} {clip:?}");
+        }
+    }
+}

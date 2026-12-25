@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+avif-parse = "1.4"
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 bytemuck = "1.25"
 bytes = "1.12.2"
@@ -16,10 +17,12 @@ fontdb = "0.24.0"
 iana-time-zone = "0.1"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 psl = "2.1.283"
+ravif = { version = "0.13", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls-no-provider", "gzip", "brotli", "system-proxy"] }
 resvg = { version = "0.51", default-features = false, features = ["raster-images"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rusty_aac = "2.3"
+rusty_av1d = { version = "1.3", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 rusty_h264-common = "1.0"
 rusty_h264-decoder = "1.0"
 rusty_vp9 = "0.4"

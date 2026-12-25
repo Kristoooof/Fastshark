@@ -458,8 +458,11 @@ impl FontContext {
     }
 
     /// Bitmap of a glyph at `size` pixels, shifted right by `sub`/4 pixel.
-    pub fn glyph(&self, font: u16, glyph: u16, size: f32, sub: u8) -> Option<Arc<GlyphImage>> {
-        self.lock().glyph(font, glyph, size, sub)
+    /// Pictures of letters: font, letter and quarter of a pixel.
+    pub fn glyphs(&self, all: impl Iterator<Item = (u16, u16, u8)>, size: f32) -> Vec<Option<Arc<GlyphImage>>> {
+        // Taking the lock once is enough, as several threads want it.
+        let mut i = self.lock();
+        all.map(|(font, glyph, sub)| i.glyph(font, glyph, size, sub)).collect()
     }
 
     /// The shape of a letter, its origin at zero and `y` growing downwards.
