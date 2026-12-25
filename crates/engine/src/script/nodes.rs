@@ -274,6 +274,10 @@ impl World {
 
     /// Selectors are used again and again.
     pub fn selector(&mut self, text: &str) -> Option<Arc<Vec<Selector>>> {
+        // Where the mouse is only matters to styles that ask for it.
+        if text.contains(":hover") && self.session.state.hover != self.over {
+            Arc::make_mut(&mut self.session.state).hover = self.over;
+        }
         if let Some(s) = self.selectors.get(text) {
             return Some(s.clone());
         }
@@ -1807,11 +1811,15 @@ pub fn slip_in(vm: &mut Vm, o: Obj, class: &'static HostClass) {
 
 pub fn attach_shadow(vm: &mut Vm, c: Call) -> Res {
     let id = arg_node(vm, c, 0)?;
+    let delegates = vm.arg(c, 1).truthy();
     let w = world(vm);
     if let Some(root) = w.doc().shadow_root(id) {
         return Ok(wrap(vm, root));
     }
     let root = w.dom.attach_shadow(id);
+    if delegates {
+        w.dom.edit().delegates.insert(root);
+    }
     w.touch(id);
     // What was shown so far is gone, unless there will be slots for it.
     w.dirty.trees.insert(id);
@@ -1824,6 +1832,11 @@ pub fn shadow_root(vm: &mut Vm, c: Call) -> Res {
     let id = arg_node(vm, c, 0)?;
     let root = world(vm).doc().shadow_root(id);
     Ok(wrap_or_null(vm, root))
+}
+
+pub fn delegates_focus(vm: &mut Vm, c: Call) -> Res {
+    let id = arg_node(vm, c, 0)?;
+    Ok(Value::Bool(world(vm).doc().delegates.contains(&id)))
 }
 
 pub fn host_of(vm: &mut Vm, c: Call) -> Res {

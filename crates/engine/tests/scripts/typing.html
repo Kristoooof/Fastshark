@@ -1,0 +1,32 @@
+<!doctype html><meta charset=utf-8><style>*{margin:0}x-search,x-button,dialog{display:block;height:30px}body{height:600px}#over{position:absolute;top:200px}</style>
+<form id=f action="#nowhere"><x-search id=s></x-search><button id=b><x-button id=xb></x-button></button></form><x-host id=h><i>a</i></x-host><dialog id=d closedby=any style="width:100px;height:50px;padding:0;margin:300px 0 0 300px">d</dialog><p popover id=p style="inset:auto;left:300px;top:0">p</p>
+<script>
+const out = t => console.log(t), wait = ms => new Promise(r => setTimeout(r, ms)), q = s => document.querySelector(s);
+const user = async what => { out('user ' + what); await wait(150); };
+const at = e => { const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2].map(Math.round).join(' '); };
+customElements.define('x-search', class extends HTMLElement {
+  static formAssociated = true;
+  constructor() { super(); this.inside = this.attachInternals(); this.attachShadow({ mode: 'open', delegatesFocus: true }).innerHTML = '<label><b>find</b><input></label>'; }
+});
+customElements.define('x-button', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<span>go <u>now</u></span>'; } });
+customElements.define('x-host', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<div id=in tabindex=0 style="width:80px"><slot></slot></div>'; } });
+onload = async () => {
+  const s = q('#s'), field = s.shadowRoot.querySelector('input');
+  for (const t of ['input', 'change', 'keydown', 'beforeinput', 'focusin', 'paste']) document.addEventListener(t, e => out(`${t} ${e.target.id || e.target.nodeName} ${e.composedPath()[0].nodeName} ${e.data ?? e.key ?? ''}`));
+  field.addEventListener('change', () => out('change inside'));
+  q('#f').addEventListener('submit', e => { e.preventDefault(); out('submit ' + e.submitter.id); });
+  await user('click ' + at(field)); out([document.activeElement.id, s.shadowRoot.activeElement === field].join());
+  await user('type he'); out(field.value);
+  await user('press Backspace'); out(field.value);
+  await user('click ' + at(q('#xb').shadowRoot.querySelector('u')));
+  await user('press Enter');
+  const box = q('#h').shadowRoot.querySelector('div'); for (const t of ['mouseenter', 'mouseleave']) box.addEventListener(t, () => out(t));
+  await user('click ' + at(q('#h i'))); out([document.activeElement.id, q('#h').shadowRoot.activeElement === box, box.matches(':hover')].join());
+  s.focus(); out(s.shadowRoot.activeElement === field);
+  q('#p').showPopover(); await user('click ' + at(q('#p'))); out(q('#p').matches(':popover-open')); await user('click 700 500'); out(q('#p').matches(':popover-open'));
+  const d = q('#d'); d.addEventListener('cancel', () => out('cancel')); d.addEventListener('close', () => out('close'));
+  d.showModal(); await user('click ' + at(d)); out(d.open); await user('click 700 500'); out(d.open);
+  d.showModal(); await user('press Escape'); out(d.open);
+  out('finished'); window.finished = true;
+};
+</script>

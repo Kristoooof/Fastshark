@@ -1092,7 +1092,9 @@ impl World {
                 // Those around the mouse and the focus change with them.
                 for (a, b) in [(l.state.hover, state.hover), (l.state.focus, state.focus)] {
                     let doc = self.dom.doc.clone();
-                    let up = |n: Option<NodeId>| n.into_iter().flat_map(|n| doc.upwards(n)).collect::<Vec<_>>();
+                    let up = |n: Option<NodeId>| {
+                        n.into_iter().flat_map(|n| crate::flat::outward(&doc, n)).collect::<Vec<_>>()
+                    };
                     let (is_other, a, b) = (a != b, up(a), up(b));
                     if a.last() != Some(&Document::ROOT) && !a.is_empty()
                         || a.iter().any(|n| self.dirty.trees.contains(n))
@@ -1970,8 +1972,9 @@ fn input(vm: &mut Vm, i: Input) {
         }
         Input::Paste(text) => vm.enter(|vm| {
             let t = focused(vm);
-            let init =
-                [("bubbles", Value::Bool(true)), ("cancelable", Value::Bool(true)), ("pasted", text_value(&text))];
+            let yes = Value::Bool(true);
+            let init = [("bubbles", yes.clone()), ("cancelable", yes.clone()), ("composed", yes)];
+            let init: Vec<_> = init.into_iter().chain([("pasted", text_value(&text))]).collect();
             if listens(vm, "paste") && !fire(vm, &t, "paste", &init) {
                 return;
             }
@@ -2056,9 +2059,17 @@ fn is_focusable(doc: &Document, n: NodeId) -> bool {
         Some("input") => !disabled && doc.attr(n, "type").is_none_or(|t| !t.eq_ignore_ascii_case("hidden")),
         Some("select" | "textarea" | "button") => !disabled,
         Some("a" | "area") => doc.attr(n, "href").is_some() || doc.attr(n, "tabindex").is_some(),
-        Some("summary" | "iframe") => true,
+        Some("summary" | "iframe" | "dialog") => true,
         _ => doc.attr(n, "tabindex").is_some() || doc.attr(n, "contenteditable").is_some_and(|v| v != "false"),
     }
+}
+
+/// Who gets the focus instead of this host, if its shadow tree says so.
+fn delegate(doc: &Document, host: NodeId) -> Option<NodeId> {
+    let root = doc.shadow_root(host).filter(|r| doc.delegates.contains(r))?;
+    let all = doc.deep(root);
+    let able = || all.iter().copied().filter(|n| is_focusable(doc, *n));
+    able().find(|n| doc.attr(*n, "autofocus").is_some()).or_else(|| able().next())
 }
 
 /// Moves the focus and tells both sides.
@@ -2066,6 +2077,11 @@ fn move_focus(vm: &mut Vm, to: Option<NodeId>) {
     let w = world(vm);
     let from = w.session.state.focus;
     let doc = w.dom.doc.clone();
+    let to = to.and_then(|n| match delegate(&doc, n) {
+        // The focus is inside already.
+        Some(_) if from.is_some_and(|f| doc.upwards(f).any(|u| u == n)) => from,
+        d => d.or(Some(n)),
+    });
     let to = to.filter(|n| is_focusable(&doc, *n) && w.is_connected(*n));
     if !w.session.focus(&doc, to) {
         return;
@@ -2164,7 +2180,8 @@ fn mouse(vm: &mut Vm, m: Mouse) {
         MouseKind::Down => {
             world(vm).pressed = Some(t);
             let e = wrap(vm, t);
-            let _ = hook(vm, "dismiss", std::slice::from_ref(&e));
+            let place = [m.x, m.y].map(|v| Value::Num(v.into()));
+            let _ = hook(vm, "dismiss", &[e.clone(), place[0].clone(), place[1].clone()]);
             let mut allowed = true;
             for kind in ["pointerdown", "mousedown"] {
                 if listens(vm, kind) && still(vm) {
@@ -2177,7 +2194,7 @@ fn mouse(vm: &mut Vm, m: Mouse) {
             if allowed && m.button == 0 {
                 on_film(vm, &m, t, "down");
                 let doc = world(vm).dom.doc.clone();
-                let to = doc.upwards(t).find(|n| is_focusable(&doc, *n));
+                let to = crate::flat::outward(&doc, t).find(|n| is_focusable(&doc, *n) || delegate(&doc, *n).is_some());
                 // A label hands the focus on when it is clicked.
                 if to.is_some() || doc.closest(t, "label").is_none() {
                     move_focus(vm, to);
@@ -2196,7 +2213,8 @@ fn mouse(vm: &mut Vm, m: Mouse) {
             // Pressed and released over different elements means their common parent.
             let common = {
                 let doc = w.doc();
-                doc.upwards(t).find(|n| doc.is_element(*n) && doc.upwards(down).any(|d| d == *n))
+                let around: Vec<NodeId> = crate::flat::outward(doc, down).collect();
+                crate::flat::outward(doc, t).find(|n| doc.is_element(*n) && around.contains(n))
             };
             let Some(on) = common else { return };
             let e = wrap(vm, on);
@@ -2241,7 +2259,7 @@ fn moved_over(vm: &mut Vm, m: &Mouse, target: Option<NodeId>, doc: &Document) {
     let old = std::mem::replace(&mut world(vm).over, target);
     let old = old.filter(|n| world(vm).is_connected(*n));
     let chain = |n: Option<NodeId>| -> Vec<NodeId> {
-        n.into_iter().flat_map(|n| doc.upwards(n)).filter(|n| doc.is_element(*n)).collect()
+        n.into_iter().flat_map(|n| crate::flat::outward(doc, n)).filter(|n| doc.is_element(*n)).collect()
     };
     let (from, to) = (chain(old), chain(target));
     let send = |vm: &mut Vm, n: NodeId, kind: &str, other: Option<NodeId>, bubbles: bool| {
@@ -2309,7 +2327,8 @@ fn key(vm: &mut Vm, k: &Key) {
             || tag == "input" && k.key == " ";
         if k.key == "Enter" && (tag == "a" || pressable) || k.key == " " && pressable {
             let e = wrap(vm, f);
-            fire(vm, &e, "click", &[("bubbles", Value::Bool(true)), ("cancelable", Value::Bool(true))]);
+            let init = ["bubbles", "cancelable", "composed"].map(|k| (k, Value::Bool(true)));
+            fire(vm, &e, "click", &init);
             return;
         }
     }
@@ -2327,6 +2346,7 @@ fn key(vm: &mut Vm, k: &Key) {
         let init = [
             ("bubbles", Value::Bool(true)),
             ("cancelable", Value::Bool(true)),
+            ("composed", Value::Bool(true)),
             ("data", data),
             ("inputType", text_value(input_type(k))),
         ];
@@ -2368,13 +2388,18 @@ fn edited(vm: &mut Vm, n: NodeId, how: &str, data: Option<&str>) {
     let e = wrap(vm, n);
     let data = data.map_or(Value::Null, text_value);
     let _ = hook(vm, "edited", std::slice::from_ref(&e));
-    fire(vm, &e, "input", &[("bubbles", Value::Bool(true)), ("data", data), ("inputType", text_value(how))]);
+    let yes = Value::Bool(true);
+    let init = [("bubbles", yes.clone()), ("composed", yes), ("data", data), ("inputType", text_value(how))];
+    fire(vm, &e, "input", &init);
 }
 
 fn next_focusable(doc: &Document, from: Option<NodeId>, backwards: bool) -> Option<NodeId> {
     let index = |n: NodeId| doc.attr(n, "tabindex").and_then(|t| t.trim().parse::<i32>().ok()).unwrap_or(0);
-    let mut all: Vec<NodeId> =
-        doc.deep(Document::ROOT).into_iter().filter(|n| is_focusable(doc, *n) && index(*n) >= 0).collect();
+    let mut all: Vec<NodeId> = doc
+        .deep(Document::ROOT)
+        .into_iter()
+        .filter(|n| is_focusable(doc, *n) && index(*n) >= 0 && doc.tag(*n) != Some("dialog"))
+        .collect();
     all.sort_by_key(|n| if index(*n) == 0 { i32::MAX } else { index(*n) });
     if all.is_empty() {
         return None;

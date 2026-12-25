@@ -270,7 +270,8 @@ fn follow(vm: &mut Vm, c: Call) -> Res {
 pub fn follow_link(vm: &mut Vm, n: NodeId, new_tab: bool) {
     let w = world(vm);
     let doc = w.doc();
-    let href = doc.closest(n, "a").and_then(|a| doc.attr(a, "href")).map(|h| h.trim().to_string());
+    let link = crate::flat::outward(doc, n).find(|n| doc.tag(*n) == Some("a"));
+    let href = link.and_then(|a| doc.attr(a, "href")).map(|h| h.trim().to_string());
     if let Some(u) = href.and_then(|h| w.base().join(&h).ok()).filter(|u| u.scheme() != "javascript") {
         go_to(vm, u, false, new_tab);
     }
@@ -1910,6 +1911,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("host", 1, nodes::host_of),
         ("hasShadows", 0, nodes::has_shadows),
         ("slotOf", 1, nodes::slot_of),
+        ("delegatesFocus", 1, nodes::delegates_focus),
         ("assigned", 1, nodes::assigned),
         ("changedSlots", 0, nodes::changed_slots),
         ("deepTags", 2, nodes::deep_tags),

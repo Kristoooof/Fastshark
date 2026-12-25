@@ -1,0 +1,36 @@
+focusin s INPUT 
+s,true
+keydown s INPUT h
+beforeinput s INPUT h
+input s INPUT h
+keydown s INPUT e
+beforeinput s INPUT e
+input s INPUT e
+he
+keydown s INPUT Backspace
+beforeinput s INPUT 
+input s INPUT 
+h
+change inside
+focusin b BUTTON 
+submit b
+keydown b BUTTON Enter
+submit b
+mouseenter
+focusin h DIV 
+h,true,true
+focusin s INPUT 
+true
+mouseleave
+true
+false
+focusin d DIALOG 
+true
+cancel
+close
+false
+focusin d DIALOG 
+keydown d DIALOG Escape
+cancel
+close
+false

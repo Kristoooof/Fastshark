@@ -27,6 +27,12 @@ pub fn slot_for(doc: &Document, id: NodeId) -> Option<NodeId> {
     doc.descendants(root).find(|n| doc.tag(*n) == Some("slot") && doc.attr(*n, "name").unwrap_or_default() == name)
 }
 
+/// This node and all around it as it is shown: through slots and hosts.
+pub fn outward(doc: &Document, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    let slot = |n| if doc.has_shadows() { slot_for(doc, n) } else { None };
+    std::iter::successors(Some(id), move |n| slot(*n).or_else(|| doc.upwards(*n).nth(1)))
+}
+
 fn wanted_slot(doc: &Document, id: NodeId) -> Option<&str> {
     let shown = doc.is_element(id) || doc.text(id).is_some();
     shown.then(|| doc.attr(id, "slot").unwrap_or_default())

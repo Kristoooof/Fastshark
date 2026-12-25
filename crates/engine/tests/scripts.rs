@@ -2,7 +2,8 @@
 
 use fastshark_engine::layout::changes::{difference, scrolled};
 use fastshark_engine::paint::{Canvas, Ground, Painter, Rect};
-use fastshark_engine::script::{self, Input, Output, Setup};
+use fastshark_engine::script::{self, Input, Mouse, MouseKind, Output, Setup};
+use fastshark_engine::session::Key;
 use fastshark_engine::{Engine, Url, Viewport, page};
 use std::path::PathBuf;
 use std::sync::mpsc::channel;
@@ -11,6 +12,28 @@ use std::time::{Duration, Instant};
 
 fn folder() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests")
+}
+
+/// `click X Y`, `type TEXT` or `press KEY`.
+fn act(what: &str) -> impl Iterator<Item = Input> + use<> {
+    let (how, with) = what.split_once(' ').expect("an action");
+    let key = |key: &str, text: Option<String>| {
+        let k = Key { key: key.into(), code: String::new(), text, repeat: false, modifiers: Default::default() };
+        [Input::Key(k.clone()), Input::KeyUp(k)]
+    };
+    let all: Vec<Input> = match how {
+        "click" => {
+            let at: Vec<f32> = with.split(' ').map(|n| n.parse().expect("a number")).collect();
+            let mouse = |kind, buttons| {
+                let modifiers = Default::default();
+                Input::Mouse(Mouse { kind, x: at[0], y: at[1], button: 0, buttons, clicks: 1, modifiers })
+            };
+            vec![mouse(MouseKind::Move, 0), mouse(MouseKind::Down, 1), mouse(MouseKind::Up, 0)]
+        }
+        "type" => with.chars().flat_map(|c| key(&c.to_string(), Some(c.to_string()))).collect(),
+        _ => key(with, None).into(),
+    };
+    all.into_iter()
 }
 
 /// What a page writes to the console until it says `finished`.
@@ -41,6 +64,8 @@ fn console(html: &str) -> Vec<String> {
     while start.elapsed() < Duration::from_secs(60) {
         match rx.recv_timeout(Duration::from_secs(40)) {
             Ok(Output::Log { text, .. }) if text == "finished" => return out,
+            // The page wants the user to do something.
+            Ok(Output::Log { text, .. }) if text.starts_with("user ") => act(&text[5..]).for_each(|i| script.send(i)),
             Ok(Output::Log { text, .. }) => out.push(text),
             Ok(_) => {}
             Err(_) => break,
@@ -147,6 +172,12 @@ fn media() {
 #[test]
 fn intl() {
     compare("intl");
+}
+
+/// Searching like on a site that is made of components.
+#[test]
+fn typing_into_components() {
+    whole("typing");
 }
 
 /// Sound has to wait for the user.

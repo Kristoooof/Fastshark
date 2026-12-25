@@ -314,7 +314,7 @@ const handlers = (proto, names) => {
     });
   }
 };
-const GLOBAL_EVENTS = 'abort animationcancel animationend animationiteration animationstart auxclick beforeinput blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata gotpointercapture input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange selectstart stalled submit suspend timeupdate toggle transitioncancel transitionend transitionrun transitionstart volumechange waiting wheel';
+const GLOBAL_EVENTS = 'abort beforetoggle command animationcancel animationend animationiteration animationstart auxclick beforeinput blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata gotpointercapture input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange selectstart stalled submit suspend timeupdate toggle transitioncancel transitionend transitionrun transitionstart volumechange waiting wheel';
 expose(DOMException, Event, EventTarget);
 tagged(DOMException); tagged(Event); tagged(EventTarget);
 
@@ -521,7 +521,7 @@ class ShadowRoot extends DocumentFragment {
   constructor() { super(); illegal(new.target); }
   get host() { return $.host(this); }
   get mode() { return cached(this, 'mode', () => 'open'); }
-  get delegatesFocus() { return cached(this, 'delegatesFocus', () => false); }
+  get delegatesFocus() { return $.delegatesFocus(this); }
   get slotAssignment() { return 'named'; } get clonable() { return false; } get serializable() { return false; }
   get styleSheets() { return sheetsIn(this); }
   get activeElement() { return seenFrom(this, $.focused()); }
@@ -705,8 +705,8 @@ class Element extends Node {
       if (!(old[CACHE] && old[CACHE].declared) && (old[CACHE] && 'mode' in old[CACHE])) throw new DOMException("Failed to execute 'attachShadow' on 'Element': Shadow root cannot be created on a host which already hosts a shadow tree.", 'NotSupportedError');
       while (old.firstChild) old.removeChild(old.firstChild); // it came with the markup
     }
-    const root = $.attachShadow(this), c = root[CACHE] || (root[CACHE] = {});
-    c.mode = o.mode; c.delegatesFocus = !!o.delegatesFocus;
+    const root = $.attachShadow(this, !!o.delegatesFocus), c = root[CACHE] || (root[CACHE] = {});
+    c.mode = o.mode;
     return root;
   }
   getHTML() { return this.innerHTML; }
@@ -752,13 +752,13 @@ class HTMLElement extends Element {
     if (!this.isConnected) throw new DOMException("Failed to execute 'showPopover' on 'HTMLElement': Invalid on disconnected popover elements.", 'InvalidStateError');
     if (!dispatch(this, new ToggleEvent('beforetoggle', { cancelable: true, oldState: 'closed', newState: 'open' }), true)) return;
     // One that closes by itself makes room for the next, unless it is inside.
-    if (this.popover === 'auto') for (const p of [...POPOVERS]) if (p.popover === 'auto' && !p.contains(this)) p.hidePopover();
+    if (this.popover === 'auto') for (const p of [...POPOVERS]) if (p.popover === 'auto' && !isInside(this, p)) p.hidePopover();
     POPOVERS.push(this); this.setAttribute('data-fastshark-popover', ''); toggled(this, 'open');
   }
   hidePopover() {
     if (this.popover === null) throw new DOMException("Failed to execute 'hidePopover' on 'HTMLElement': Not supported on elements that do not have a valid value for the 'popover' attribute.", 'NotSupportedError');
     const i = POPOVERS.indexOf(this); if (i < 0) return;
-    for (const p of POPOVERS.slice(i + 1).reverse()) if (this.contains(p)) p.hidePopover();
+    for (const p of POPOVERS.slice(i + 1).reverse()) if (isInside(p, this)) p.hidePopover();
     dispatch(this, new ToggleEvent('beforetoggle', { oldState: 'open', newState: 'closed' }), true);
     POPOVERS.splice(POPOVERS.indexOf(this), 1); this.removeAttribute('data-fastshark-popover'); toggled(this, 'closed');
   }
@@ -775,8 +775,17 @@ const toggled = (e, to) => {
   $.task(() => { TOGGLES.delete(e); dispatch(e, new ToggleEvent('toggle', { oldState: n.from, newState: n.to }), true); });
 };
 // The user clicked somewhere else, or pressed Escape. Returns whether that closed anything.
-$.dismiss = at => { for (const p of [...POPOVERS].reverse()) if (p.popover !== 'manual' && !(at && (p.contains(at) || at.closest('[popovertarget]')))) { if (p.isConnected) p.hidePopover(); else POPOVERS.splice(POPOVERS.indexOf(p), 1); if (!at) return true; } return false; };
-const popoverOf = b => b && b.getRootNode().getElementById(b.getAttribute('popovertarget'));
+$.dismiss = (at, x, y) => {
+  const way = []; for (let n = at; n; n = outwards(n)) if (n.nodeType === 1) { way.push(n); if (n.hasAttribute('popovertarget')) way.push(n.popoverTargetElement); if (n.hasAttribute('commandfor')) way.push(n.commandForElement); }
+  for (const p of [...POPOVERS].reverse()) if (p.popover !== 'manual' && !way.includes(p)) { if (p.isConnected) p.hidePopover(); else POPOVERS.splice(POPOVERS.indexOf(p), 1); if (!at) return true; }
+  const d = MODALS.findLast(d => d.isConnected);
+  if (d && at) { const r = d.getBoundingClientRect(); if (d.closedBy === 'any' && (way[0] === d ? x < r.left || x >= r.right || y < r.top || y >= r.bottom : !way.includes(d))) d.requestClose(); }
+  else if (d && d.closedBy !== 'none') { d.requestClose(); return true; }
+  return false;
+};
+// The node around this one, as it is shown: through slots and hosts.
+const outwards = n => $.hasShadows() ? $.slotOf(n) || n.parentNode || $.host(n) : n.parentNode;
+const isInside = (n, around) => { for (; n; n = outwards(n)) if (n === around) return true; return false; };
 for (const [k, i] of Object.entries({ offsetLeft: 0, offsetTop: 1, offsetWidth: 2, offsetHeight: 3 })) getters(HTMLElement.prototype, { [k]() { return $.offsets(this)[i]; } });
 for (const [k, i] of Object.entries({ clientLeft: 0, clientTop: 1, clientWidth: 2, clientHeight: 3, scrollWidth: 4, scrollHeight: 5 })) getters(Element.prototype, { [k]() { return $.client(this)[i]; } });
 accessor(Element.prototype, 'scrollLeft', function () { return $.scrolled(this)[0]; }, function (v) { $.scrollTo(this, +v || 0, undefined); });
@@ -1579,9 +1588,61 @@ element('HTMLSourceElement', 'source', 'src:u srcset sizes media type');
 element('HTMLTrackElement', 'track', 'src:u kind srclang label default:b');
 element('HTMLDialogElement', 'dialog', 'open:b', class extends HTMLElement {
   get returnValue() { return cached(this, 'returnValue', () => ''); } set returnValue(v) { this.returnValue; this[CACHE].returnValue = String(v); }
-  show() { this.setAttribute('open', ''); } showModal() { this.setAttribute('open', ''); this.setAttribute('data-fastshark-modal', ''); const f = this.querySelector('[autofocus],input,button,select,textarea,a[href]'); if (f) f.focus(); }
-  close(v) { if (!this.open) return; if (v !== undefined) this.returnValue = v; this.removeAttribute('open'); this.removeAttribute('data-fastshark-modal'); $.task(() => dispatch(this, new Event('close'))); }
+  get closedBy() { const v = (this.getAttribute('closedby') || '').toLowerCase(); return /^(any|closerequest|none)$/.test(v) ? v : MODALS.includes(this) ? 'closerequest' : 'none'; } set closedBy(v) { this.setAttribute('closedby', v); }
+  show() { if (!this.open) openDialog(this); else if (MODALS.includes(this)) throw new DOMException("Failed to execute 'show' on 'HTMLDialogElement': The dialog is already open as modal, and therefore cannot be opened as non-modal.", 'InvalidStateError'); }
+  showModal() {
+    const no = why => { throw new DOMException("Failed to execute 'showModal' on 'HTMLDialogElement': " + why, 'InvalidStateError'); };
+    if (this.open) { if (MODALS.includes(this)) return; no('The dialog is already open as non-modal, and therefore cannot be opened as modal.'); }
+    if (!this.isConnected) no('The element is not in a Document.');
+    openDialog(this, true);
+  }
+  close(v) {
+    if (!this.open) return;
+    dispatch(this, new ToggleEvent('beforetoggle', { oldState: 'open', newState: 'closed' }), true);
+    if (!this.open) return;
+    this.removeAttribute('open'); this.removeAttribute('data-fastshark-modal'); toggled(this, 'closed');
+    const i = MODALS.indexOf(this); if (i >= 0) MODALS.splice(i, 1);
+    if (v !== undefined) this.returnValue = v;
+    const before = CAME_FROM.get(this); CAME_FROM.delete(this);
+    if (before && before.isConnected && (i >= 0 || isInside(doc.activeElement, this))) before.focus({ preventScroll: true });
+    $.task(() => dispatch(this, new Event('close'), true));
+  }
+  requestClose(v) { if (this.open && dispatch(this, new Event('cancel', { cancelable: true }), true)) this.close(v); }
 });
+// Modal dialogs, the last one on top, and who had the focus before.
+const MODALS = [], CAME_FROM = new WeakMap();
+const openDialog = (d, modal) => {
+  if (!dispatch(d, new ToggleEvent('beforetoggle', { cancelable: true, oldState: 'closed', newState: 'open' }), true) || d.open) return;
+  d.setAttribute('open', '');
+  if (modal) { d.setAttribute('data-fastshark-modal', ''); MODALS.push(d); for (const p of [...POPOVERS]) if (p.popover !== 'manual' && !isInside(d, p)) p.hidePopover(); }
+  toggled(d, 'open'); CAME_FROM.set(d, doc.activeElement);
+  const f = d.querySelector('[autofocus]') || d.querySelector('input,button,select,textarea,a[href],[tabindex]') || d; f.focus();
+};
+// Buttons that say what they do to another element.
+const pointing = (proto, name, attr) => accessor(proto, name, function () {
+  const id = this.getAttribute(attr), set = this[CACHE] && this[CACHE][name], root = this.getRootNode();
+  return id === '' && set ? set.isConnected ? set : null : id && root.getElementById ? root.getElementById(id) : null;
+}, function (e) { if (e === null || e === undefined) { this.removeAttribute(attr); return; } this.setAttribute(attr, ''); cached(this, name, () => e); this[CACHE][name] = e; });
+for (const p of [window.HTMLButtonElement.prototype, window.HTMLInputElement.prototype]) {
+  pointing(p, 'popoverTargetElement', 'popovertarget');
+  accessor(p, 'popoverTargetAction', function () { const v = (this.getAttribute('popovertargetaction') || '').toLowerCase(); return v === 'show' || v === 'hide' ? v : 'toggle'; }, function (v) { this.setAttribute('popovertargetaction', v); });
+}
+const COMMANDS = /^(toggle-popover|show-popover|hide-popover|close|request-close|show-modal|--.*)$/i;
+pointing(window.HTMLButtonElement.prototype, 'commandForElement', 'commandfor');
+accessor(window.HTMLButtonElement.prototype, 'command', function () { const v = this.getAttribute('command') || ''; return COMMANDS.test(v) ? v.startsWith('--') ? v : v.toLowerCase() : ''; }, function (v) { this.setAttribute('command', v); });
+eventClass('CommandEvent', Event, { source: null, command: '' });
+const order = b => {
+  const t = b.localName === 'button' && b.hasAttribute('commandfor') ? b.commandForElement : null, what = t && b.command;
+  if (what) {
+    if (!dispatch(t, trust(new CommandEvent('command', { cancelable: true, composed: true, source: b, command: what })), true)) return;
+    const [verb, on] = what.split('-');
+    if (on === 'popover' && t.popover !== null) t.togglePopover(verb === 'toggle' ? undefined : verb === 'show');
+    else if (t.localName === 'dialog') { if (what === 'show-modal') { if (!t.open && t.isConnected) t.showModal(); } else if (what === 'close') t.close(b.getAttribute('value') === null ? undefined : b.value); else if (what === 'request-close') t.requestClose(b.getAttribute('value') === null ? undefined : b.value); }
+  }
+  if (b.hasAttribute('commandfor')) return;
+  const p = b.popoverTargetElement;
+  if (p && p.popover !== null) { const how = b.popoverTargetAction; p.togglePopover(how === 'toggle' ? undefined : how === 'show'); }
+};
 element('HTMLDetailsElement', 'details', 'name', class extends HTMLElement { get open() { return $.flag(this, 'open'); } set open(v) { if (this.open !== !!v) { $.setFlag(this, 'open', !!v); this.toggleAttribute('open', !!v); $.task(() => dispatch(this, new Event('toggle'))); } } });
 const Table = element('HTMLTableElement', 'table', 'border cellPadding cellSpacing width align bgColor', class extends HTMLElement {
   get rows() { return $.live(this, ':scope > tr, :scope > thead > tr, :scope > tbody > tr, :scope > tfoot > tr'); }
@@ -3583,15 +3644,17 @@ const clickOn = (t, e) => {
     return false;
   }
   if (go) activate(t, e);
-  const by = go && t.closest('button[popovertarget],input[popovertarget]'), p = by && popoverOf(by);
-  if (p && p.popover !== null) { const how = by.getAttribute('popovertargetaction'); p.togglePopover(how === 'show' ? true : how === 'hide' ? false : undefined); }
   return go;
 };
 const changed = (e, trusted) => { for (const t of ['input', 'change']) { const x = new Event(t, { bubbles: true, composed: t === 'input' }); x[S].trusted = trusted; dispatch(e, x, trusted); } };
 $.chosen = e => changed(e, true);
 // The default action of a click.
 const activate = (t, e) => {
-  for (let n = t; n && n.nodeType === 1; n = n.parentNode) {
+  // What is shown inside of a link or button belongs to it, no matter whose
+  // shadow tree it comes from.
+  for (let n = t; n; n = outwards(n)) {
+    if (n.nodeType === 11 && !e.composed) return;
+    if (n.nodeType !== 1) continue;
     const tag = n.localName;
     if (tag === 'label') { const c = n.control; if (c && !c.contains(t) && c !== t) { if (e.isTrusted) $.focus(c, true); c.click(); } return; }
     if ((tag === 'a' || tag === 'area') && n.hasAttribute('href')) {
@@ -3602,8 +3665,10 @@ const activate = (t, e) => {
     }
     if (tag === 'button' || tag === 'input') {
       if (n.disabled) return;
-      if (n.type === 'submit' || n.type === 'image') { const f = n.form; if (f) submitForm(f, n); }
-      else if (n.type === 'reset') { if (n.form) n.form.reset(); }
+      const f = n.form;
+      if (f && (n.type === 'submit' || n.type === 'image')) submitForm(f, n);
+      else if (f && n.type === 'reset') f.reset();
+      else order(n);
       return;
     }
     if (tag === 'summary' && n.parentNode && n.parentNode.localName === 'details') { n.parentNode.open = !n.parentNode.open; return; }

@@ -6,7 +6,7 @@
 
 use crate::shared::{Pieces, Runs};
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -95,6 +95,8 @@ pub struct Document {
     /// fragment without a parent, so nobody gets in by accident.
     shadows: BTreeMap<NodeId, NodeId>,
     hosts: BTreeMap<NodeId, NodeId>,
+    /// Shadow trees that take the focus for their hosts.
+    pub delegates: HashSet<NodeId>,
     odds: Arc<Odds>,
 }
 
@@ -431,6 +433,7 @@ impl DomBuilder {
                 free: NONE,
                 shadows: BTreeMap::new(),
                 hosts: BTreeMap::new(),
+                delegates: HashSet::default(),
                 odds: Arc::default(),
             }),
             interned: HashMap::new(),
@@ -712,6 +715,9 @@ impl DomBuilder {
                 continue;
             };
             let root = self.attach_shadow(host);
+            if self.doc.attr(t, "shadowrootdelegatesfocus").is_some() {
+                self.edit().delegates.insert(root);
+            }
             while let Some(c) = self.doc.first_child(t) {
                 self.insert(root, c, None);
             }
@@ -820,6 +826,7 @@ impl DomBuilder {
             free: old.free,
             shadows: old.shadows.clone(),
             hosts: old.hosts.clone(),
+            delegates: old.delegates.clone(),
             odds: old.odds.clone(),
         };
         self.doc = Arc::new(doc);

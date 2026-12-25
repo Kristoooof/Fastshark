@@ -9,3 +9,35 @@ check('elements', () => { const out = []; class A extends HTMLElement { static o
 check('document.all', () => [typeof document.all, document.all == null, document.all === undefined, !document.all]);
 check('template document', () => { const t = document.createElement('template'); t.innerHTML = '<img><x-y></x-y>'; return [t.content.ownerDocument === document, t.content.firstChild.isConnected, document.importNode(t.content, true).childNodes.length]; });
 check('hit order', () => { const d = document.createElement('div'); d.style.cssText = 'position:fixed;left:0;top:0;width:50px;height:50px'; d.innerHTML = '<i style="position:absolute;inset:0;z-index:1"></i><u style="position:absolute;inset:0"></u><s style="position:absolute;inset:0;z-index:2;pointer-events:none"></s>'; document.body.append(d); const r = document.elementFromPoint(10, 10).tagName; d.remove(); return r; });
+check('clicks through', () => {
+  const out = [], h = host('<form id=f1><div><template shadowrootmode=open><button type=button id=in><slot></slot></button></template><i>a</i></div><a href="#x"><div id=w><template shadowrootmode=open><b><u>k</u></b></template></div></a><button id=go><div id=v><template shadowrootmode=open><em>e</em></template></div></button></form>');
+  h.addEventListener('submit', e => { out.push('submit ' + e.submitter.id); e.preventDefault(); });
+  h.querySelector('a').addEventListener('click', e => out.push('a ' + e.target.id));
+  h.querySelector('#w').shadowRoot.querySelector('u').click(); out.push(location.hash); history.replaceState(null, '', location.pathname);
+  h.querySelector('#v').shadowRoot.querySelector('em').click();
+  h.querySelector('div').shadowRoot.querySelector('button').addEventListener('click', e => out.push('in ' + e.target.tagName)); h.querySelector('i').click();
+  h.querySelector('#v').shadowRoot.querySelector('em').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+  return out;
+});
+check('popover buttons', async () => {
+  const out = [], h = host('<div><button popovertarget=pa1><b><template shadowrootmode=open></template></b><span id=sp><template shadowrootmode=open><i>x</i></template></span></button><p popover id=pa1>p</p><button id=other></button></div>'), p = h.querySelector('p'), b = h.querySelector('button');
+  p.addEventListener('beforetoggle', e => out.push(e.oldState + e.newState)); p.onbeforetoggle = () => out.push('on');
+  h.querySelector('#sp').shadowRoot.querySelector('i').click(); out.push(p.matches(':popover-open'));
+  b.popoverTargetAction = 'show'; b.click(); out.push(p.matches(':popover-open'), b.popoverTargetElement === p, b.getAttribute('popovertargetaction')); b.popoverTargetAction = 'xx'; out.push(b.popoverTargetAction); p.hidePopover();
+  const o = h.querySelector('#other'); o.popoverTargetElement = p; out.push(o.getAttribute('popovertarget'), o.popoverTargetElement === p); o.click(); out.push(p.matches(':popover-open')); p.hidePopover(); o.popoverTargetElement = null; out.push(o.hasAttribute('popovertarget'));
+  return out;
+});
+check('commands', async () => {
+  const out = [], h = host('<div><button commandfor=dl command=show-modal>o</button><button commandfor=dl command=close value=v>c</button><button commandfor=dl command=request-close>r</button><button commandfor=pq command=toggle-popover></button><button commandfor=pq command=--own></button><button commandfor=pq command=wrong></button><dialog id=dl><input></dialog><p popover id=pq></p></div>');
+  const [a, b, r, t, own, wrong] = h.querySelectorAll('button'), d = h.querySelector('dialog'), p = h.querySelector('p');
+  for (const e of [d, p]) e.addEventListener('command', e => out.push(e.command + (e.source && e.source.command) + e.bubbles + e.cancelable));
+  d.addEventListener('cancel', () => out.push('cancel')); d.addEventListener('close', () => out.push('close ' + d.returnValue)); d.addEventListener('beforetoggle', e => out.push(e.newState));
+  a.click(); out.push(d.open, d.matches(':modal')); b.click(); out.push(d.open); await new Promise(r => setTimeout(r, 20));
+  a.click(); r.click(); out.push(d.open); await new Promise(r => setTimeout(r, 20));
+  t.click(); out.push(p.matches(':popover-open')); t.click(); out.push(p.matches(':popover-open')); own.click(); wrong.click(); out.push(wrong.command, a.commandForElement === d);
+  return out;
+});
+check('dialogs', () => {
+  const out = [], d = document.createElement('dialog'), tried = f => { try { f(); out.push('ok'); } catch (e) { out.push(e.name); } };
+  tried(() => d.showModal()); document.body.append(d); tried(() => d.showModal()); tried(() => d.showModal()); tried(() => d.show()); d.close(); tried(() => d.show()); tried(() => d.showModal()); out.push(d.closedBy); d.closedBy = 'any'; out.push(d.getAttribute('closedby'), d.closedBy); d.requestClose('q'); out.push(d.open, d.returnValue); d.remove(); return out;
+});

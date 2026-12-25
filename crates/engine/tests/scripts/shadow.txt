@@ -8,3 +8,7 @@ elements = [false,true,true,["new","k,,1","in true","k,1,2","out","new","new","k
 document.all = ["undefined",true,false,true]
 template document = [false,false,2]
 hit order = "I"
+clicks through = ["a w","#x","submit go","in I"]
+popover buttons = ["closedopen","on",true,true,true,"show","toggle","openclosed","on","",true,"closedopen","on",true,"openclosed","on",false]
+commands = ["show-modalshow-modalfalsetrue","open",true,true,"closeclosefalsetrue","closed",false,"close v","show-modalshow-modalfalsetrue","open","request-closerequest-closefalsetrue","cancel","closed",false,"close v","toggle-popovertoggle-popoverfalsetrue",true,"toggle-popovertoggle-popoverfalsetrue",false,"--own--ownfalsetrue","",true]
+dialogs = ["InvalidStateError","ok","ok","InvalidStateError","ok","InvalidStateError","none","any","any",false,"q"]

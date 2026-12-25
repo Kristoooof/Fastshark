@@ -1137,7 +1137,10 @@ impl Selector {
 
 /// Whether `inner` is `node` or lies inside it.
 fn contains(doc: &Document, node: NodeId, inner: Option<NodeId>) -> bool {
-    std::iter::successors(inner, |n| doc.up(*n)).any(|n| n == node)
+    let Some(inner) = inner else { return false };
+    // Parts of a shadow tree are also around what lies in its slots.
+    doc.upwards(inner).any(|n| n == node)
+        || doc.has_shadows() && doc.host(doc.top(node)).is_some() && crate::flat::outward(doc, inner).any(|n| n == node)
 }
 
 pub fn has_class(classes: &str, class: &str) -> bool {

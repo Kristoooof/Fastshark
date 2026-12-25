@@ -663,7 +663,7 @@ impl Page {
     /// Whether moving the mouse or the focus between these elements can change
     /// how the page looks.
     pub fn reacts_to(&self, a: Option<NodeId>, b: Option<NodeId>) -> bool {
-        let chain = |n: Option<NodeId>| n.into_iter().flat_map(|n| self.doc.upwards(n));
+        let chain = |n: Option<NodeId>| n.into_iter().flat_map(|n| crate::flat::outward(&self.doc, n));
         let changed: Vec<NodeId> = chain(a)
             .filter(|n| !chain(b).any(|m| m == *n))
             .chain(chain(b).filter(|n| !chain(a).any(|m| m == *n)))
@@ -681,7 +681,7 @@ impl Page {
 
     /// Address a link points to.
     pub fn link(&self, node: NodeId) -> Option<Url> {
-        let a = self.doc.upwards(node).find(|n| self.doc.tag(*n) == Some("a"))?;
+        let a = crate::flat::outward(&self.doc, node).find(|n| self.doc.tag(*n) == Some("a"))?;
         self.base.join(self.doc.attr(a, "href")?.trim()).ok()
     }
 
