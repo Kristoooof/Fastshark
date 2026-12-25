@@ -50,9 +50,7 @@ impl Vm {
         self.scoped(&[Value::Obj(o), receiver.clone(), v.clone()], |vm| {
             let (target, handler, f) = vm.trap(o, k::SET)?;
             let Some(f) = f else {
-                // A plain assignment to the proxy ends up in the target.
-                let receiver = if *receiver == o { Value::Obj(target) } else { receiver.clone() };
-                return vm.set_with(target, key, v, &receiver);
+                return vm.set_with(target, key, v, receiver);
             };
             let name = vm.key_value(key);
             Ok(vm.call_trap(handler, &f, &[Value::Obj(target), name, v, receiver.clone()])?.truthy())
@@ -145,6 +143,12 @@ impl Vm {
     pub fn prevent_extensions(&mut self, o: Obj) -> Res<bool> {
         if !matches!(self.heap.kind(o), Kind::Proxy(..)) {
             self.materialize(o);
+            if let Kind::Typed(t) = self.heap.kind(o)
+                && (t.declared.is_none()
+                    || matches!(self.heap.kind(t.buffer), Kind::Buffer(_)) && self.buffer_max(t.buffer).is_some())
+            {
+                return Ok(false);
+            }
             self.heap.get_mut(o).extensible = false;
             return Ok(true);
         }

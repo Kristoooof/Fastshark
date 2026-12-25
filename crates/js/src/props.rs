@@ -120,9 +120,11 @@ impl Vm {
             (Kind::Primitive(Value::Str(s)), None) if key == k::LENGTH => {
                 return Ok(Some(Slot { value: Value::from(s.len()), flags: Flags::NONE }));
             }
-            (Kind::Typed(_), Some(i)) => {
-                let v = self.typed_get(o, i as usize);
-                return Ok(v.map(|value| Slot { value, flags: Flags::ALL }));
+            (Kind::Typed(_), _) => {
+                if let Some(i) = self.typed_key(key) {
+                    let v = i.and_then(|i| self.typed_get(o, i));
+                    return Ok(v.map(|value| Slot { value, flags: Flags::ALL }));
+                }
             }
             (Kind::Namespace(names), _) => {
                 if let Some((_, c)) = names.iter().find(|n| n.0 == key) {
@@ -229,7 +231,7 @@ impl Vm {
                     v => Ok(self.keep(v)),
                 };
             }
-            if let (Kind::Typed(_), Some(_)) = (self.heap.kind(o), key.as_index()) {
+            if let (Kind::Typed(_), Some(_)) = (self.heap.kind(o), self.typed_key(key)) {
                 return Ok(Value::Undefined);
             }
             at = self.heap.proto(o);
@@ -297,6 +299,9 @@ impl Vm {
             if self.get_own(o, key)?.is_some() {
                 return Ok(true);
             }
+            if matches!(self.heap.kind(o), Kind::Typed(_)) && self.typed_key(key).is_some() {
+                return Ok(false);
+            }
             at = self.heap.proto(o);
         }
         Ok(false)
@@ -343,10 +348,14 @@ impl Vm {
                         return Ok(true);
                     }
                 }
-                Kind::Typed(_) if key.as_index().is_some() && *receiver == holder => {
-                    self.typed_set(holder, key.as_index().unwrap_or(0) as usize, &v)?;
-                    return Ok(true);
-                }
+                Kind::Typed(_) => match self.typed_key(key) {
+                    Some(i) if *receiver == holder => {
+                        self.typed_set(holder, i.unwrap_or(usize::MAX), &v)?;
+                        return Ok(true);
+                    }
+                    Some(i) if i.is_none_or(|i| self.view(holder).is_none_or(|v| i >= v.len)) => return Ok(true),
+                    _ => {}
+                },
                 _ => {}
             }
             // An element or a plain property of the object itself.
@@ -483,9 +492,14 @@ impl Vm {
         if let Kind::Proxy(..) = self.heap.kind(o) {
             return self.proxy_define(o, key, d);
         }
-        if let (Kind::Typed(_), Some(i)) = (self.heap.kind(o), key.as_index()) {
+        if let (Kind::Typed(_), Some(i)) = (self.heap.kind(o), self.typed_key(key)) {
+            let Some(i) = i.filter(|i| self.view(o).is_some_and(|v| *i < v.len)) else { return Ok(false) };
+            let refused = [d.configurable, d.enumerable, d.writable].contains(&Some(false));
+            if refused || d.is_accessor() {
+                return Ok(false);
+            }
             if let Some(v) = &d.value {
-                self.typed_set(o, i as usize, v)?;
+                self.typed_set(o, i, v)?;
             }
             return Ok(true);
         }
@@ -620,7 +634,8 @@ impl Vm {
             return Ok(true);
         }
         let Some(s) = self.get_own(o, key)? else { return Ok(true) };
-        if !s.flags.has(Flags::CONFIGURABLE) {
+        let is_element = matches!(self.heap.kind(o), Kind::Typed(_)) && self.typed_key(key).is_some();
+        if is_element || !s.flags.has(Flags::CONFIGURABLE) {
             return Ok(false);
         }
         if let (Kind::Array(items) | Kind::Arguments(items), Some(i)) = (self.heap.kind_mut(o), key.as_index())
@@ -645,7 +660,7 @@ impl Vm {
                 out.extend(indices(items.len()).zip(items).filter(|(_, v)| !v.is_empty()).map(|(k, _)| k));
             }
             Kind::Primitive(Value::Str(s)) => out.extend(indices(s.len())),
-            Kind::Typed(t) => out.extend(indices(t.length)),
+            Kind::Typed(_) => out.extend(indices(self.view(o).map_or(0, |v| v.len))),
             Kind::Namespace(n) => out.extend(n.iter().map(|n| n.0)),
             Kind::Proxy(..) => return self.proxy_own_keys(o),
             Kind::Host(HostClass { keys: Some(keys), .. }, _) => out.extend(keys(self, o)),
@@ -751,6 +766,30 @@ impl Vm {
 
     // ---- Remembered places ----
 
+    /// What a key means for typed arrays: `None` is an ordinary property, and
+    /// `Some(None)` a number that is no place, such as `-1` or `NaN`.
+    pub(crate) fn typed_key(&self, key: Key) -> Option<Option<usize>> {
+        if let Some(i) = key.as_index() {
+            return Some(Some(i as usize));
+        }
+        // The names that the engine uses itself.
+        if (key.number() as usize) < crate::realm::NAMES.len() || self.is_symbol(key) {
+            return None;
+        }
+        let text = self.heap.atoms.text(key);
+        let first = text.unit(0);
+        if text.is_empty() || !(48..58).contains(&first) && ![45, 73, 78].contains(&first) {
+            return None;
+        }
+        let text = text.to_text();
+        if text == "-0" {
+            return Some(None);
+        }
+        let n = crate::convert::string_to_number(&Str::new(&text));
+        (crate::convert::number_to_string(n) == text)
+            .then(|| (n >= 0.0 && n < 1e15 && n.fract() == 0.0).then_some(n as usize))
+    }
+
     /// Whether other objects of the same shape behave the same.
     fn is_regular(&self, o: Obj, key: Key) -> bool {
         match self.heap.kind(o) {
@@ -758,7 +797,7 @@ impl Vm {
             Kind::Primitive(Value::Str(_)) => key != k::LENGTH && key.as_index().is_none(),
             Kind::Host(c, _) => c.get.is_none() && c.set.is_none(),
             Kind::Array(_) | Kind::Arguments(_) => key != k::LENGTH && key.as_index().is_none(),
-            Kind::Typed(_) => key.as_index().is_none(),
+            Kind::Typed(_) => self.typed_key(key).is_none(),
             Kind::Function(_) => !matches!(key, k::LENGTH | k::NAME | k::PROTOTYPE) || !self.heap.get(o).lazy,
             _ => true,
         }

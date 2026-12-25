@@ -8,6 +8,7 @@ use crate::vm::{Call, Vm};
 
 mod array;
 mod basic;
+pub(crate) mod buffer;
 mod collections;
 mod date;
 mod dispose;
@@ -61,6 +62,7 @@ pub fn install(vm: &mut Vm) {
                     Proto::U16,
                     Proto::I32,
                     Proto::U32,
+                    Proto::F16,
                     Proto::F32,
                     Proto::F64,
                     Proto::I64,
@@ -87,6 +89,7 @@ pub fn install(vm: &mut Vm) {
         number::install(vm);
         json::install(vm);
         date::install(vm);
+        buffer::install(vm);
         typed::install(vm);
         dispose::install(vm);
         let global = Value::Obj(vm.global);

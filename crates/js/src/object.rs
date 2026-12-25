@@ -389,21 +389,27 @@ pub enum Element {
     F64,
     I64,
     U64,
+    F16,
 }
 
 impl Element {
-    pub const ALL: [Element; 11] = {
+    pub const ALL: [Element; 12] = {
         use Element::*;
-        [I8, U8, U8Clamped, I16, U16, I32, U32, F32, F64, I64, U64]
+        [I8, U8, U8Clamped, I16, U16, I32, U32, F32, F64, I64, U64, F16]
     };
 
     pub fn size(self) -> usize {
         match self {
             Element::I8 | Element::U8 | Element::U8Clamped => 1,
-            Element::I16 | Element::U16 => 2,
+            Element::I16 | Element::U16 | Element::F16 => 2,
             Element::I32 | Element::U32 | Element::F32 => 4,
             Element::F64 | Element::I64 | Element::U64 => 8,
         }
+    }
+
+    /// Whether the values are big integers.
+    pub fn is_big(self) -> bool {
+        matches!(self, Element::I64 | Element::U64)
     }
 }
 
@@ -412,7 +418,10 @@ pub struct Typed {
     pub buffer: Obj,
     pub element: Element,
     pub offset: usize,
+    /// For machine code: 0 if `Vm::view` has to look at the buffer first.
     pub length: usize,
+    /// `None` if it follows the length of the buffer.
+    pub declared: Option<usize>,
 }
 
 type Getter = fn(&mut Vm, Obj, Key) -> Res<Option<Value>>;
@@ -471,6 +480,7 @@ pub enum Kind {
     /// Target and handler, until it is revoked.
     Proxy(Option<(Obj, Obj)>, bool),
     Buffer(Vec<u8>),
+    Shared(std::sync::Arc<crate::typed::Shared>),
     Typed(Box<Typed>),
     DataView(Box<Typed>),
     /// All exports of a module.
@@ -498,6 +508,7 @@ impl Kind {
             Kind::Native(_) => size_of::<NativeFunction>(),
             Kind::Map(t) | Kind::Set(t) => t.entries.capacity() * 72,
             Kind::Buffer(b) => b.capacity(),
+            Kind::Shared(s) => s.size(),
             Kind::Generator(_) => 256,
             Kind::Promise(_) => 96,
             _ => 32,

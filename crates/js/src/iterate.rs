@@ -329,7 +329,14 @@ impl Vm {
         let mut next = at + 1;
         let v = match kind {
             IterKind::ArrayKeys | IterKind::ArrayValues | IterKind::ArrayEntries => {
-                let n = if let Kind::Typed(t) = self.heap.kind(o) { t.length } else { self.length(o)? };
+                let n = if let Kind::Typed(_) = self.heap.kind(o) {
+                    let Some(v) = self.view(o) else {
+                        return Err(self.type_error("the buffer of the typed array is detached or too short"));
+                    };
+                    v.len
+                } else {
+                    self.length(o)?
+                };
                 if at >= n {
                     None
                 } else {

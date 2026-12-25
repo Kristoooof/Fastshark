@@ -210,7 +210,7 @@ pub struct Vm {
     /// Hears about every promise that fails without anybody listening.
     pub rejected: Vec<Obj>,
     pub limits: Limits,
-    deadline: Option<Instant>,
+    pub(crate) deadline: Option<Instant>,
     ticks: u32,
     /// The time is up; nothing may catch the error.
     pub terminated: bool,
@@ -226,6 +226,10 @@ pub struct Vm {
     pub array_values: Option<Obj>,
     /// The built-in `eval`.
     pub(crate) eval: Option<Obj>,
+    /// Unfinished calls of `Atomics.waitAsync`.
+    pub(crate) waits: Vec<crate::typed::AsyncWait>,
+    /// Whether `Atomics.wait` may stop the thread.
+    pub may_block: bool,
     /// Always throws. Strict functions have it in place of `arguments.callee`.
     pub refuses: Option<Obj>,
     pub(crate) plain: crate::iterate::Plain,
@@ -306,6 +310,8 @@ impl Vm {
             array_next: None,
             array_values: None,
             eval: None,
+            waits: Vec::new(),
+            may_block: true,
             refuses: None,
             plain: Default::default(),
             regexes: Default::default(),
@@ -1073,6 +1079,7 @@ impl Vm {
             }
         }
         self.modules.iter().for_each(|x| x.trace(&mut m));
+        self.waits.iter().for_each(|w| m.object(w.promise));
         if let Some(f) = self.trace_host {
             f(self, &mut m);
         }

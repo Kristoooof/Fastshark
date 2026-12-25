@@ -4,7 +4,7 @@
 use crate::bigint::BigInt;
 use crate::builtins::typed::proto_of;
 use crate::heap::{Flags, HashMap};
-use crate::object::{Element, Kind, Res, Table, Typed};
+use crate::object::{Element, Kind, Res, Table};
 use crate::realm::Proto;
 use crate::value::{Flat, Obj, Str, Value};
 use crate::vm::Vm;
@@ -40,7 +40,7 @@ mod tag {
     pub const SPECIAL: u8 = 22;
 }
 
-const ELEMENTS: [Element; 11] = [
+const ELEMENTS: [Element; 12] = [
     Element::I8,
     Element::U8,
     Element::U8Clamped,
@@ -52,6 +52,7 @@ const ELEMENTS: [Element; 11] = [
     Element::F64,
     Element::I64,
     Element::U64,
+    Element::F16,
 ];
 
 const ERRORS: [(&str, Proto); 7] = [
@@ -219,7 +220,10 @@ impl Writer<'_> {
                 self.out.extend_from_slice(b);
             }
             Kind::Typed(t) => {
-                let (buffer, e, offset, length) = (t.buffer, t.element, t.offset, t.length);
+                let (buffer, e, offset) = (t.buffer, t.element, t.offset);
+                let Some(length) = vm.view(o).map(|v| v.len) else {
+                    return Err(vm.type_error("the buffer of this object is gone"));
+                };
                 self.out.push(tag::TYPED);
                 self.out.push(ELEMENTS.iter().position(|x| *x == e).unwrap_or(0) as u8);
                 self.count(offset);
@@ -227,7 +231,10 @@ impl Writer<'_> {
                 self.value(vm, &Value::Obj(buffer))?;
             }
             Kind::DataView(t) => {
-                let (buffer, offset, length) = (t.buffer, t.offset, t.length);
+                let (buffer, offset) = (t.buffer, t.offset);
+                let Some(length) = vm.view(o).map(|v| v.len) else {
+                    return Err(vm.type_error("the buffer of this object is gone"));
+                };
                 self.out.push(tag::VIEW);
                 self.count(offset);
                 self.count(length);
@@ -456,7 +463,7 @@ impl Reader<'_> {
                 if end.is_none_or(|e| e > b.len()) || offset % element.size() != 0 {
                     return Err(Failed::Broken);
                 }
-                let t = Box::new(Typed { buffer, element, offset, length });
+                let t = vm.new_view(buffer, element, offset, Some(length));
                 let o = match kind {
                     tag::TYPED => vm.new_object(proto_of(element), Kind::Typed(t)),
                     _ => vm.new_object(Proto::DataView, Kind::DataView(t)),

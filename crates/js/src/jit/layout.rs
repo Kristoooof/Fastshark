@@ -146,7 +146,7 @@ fn find() -> Option<Layout> {
     let buffer = Kind::Buffer(bytes);
     let w = words::<Kind, 4>(&buffer);
     let same_place = w[(start + vec_ptr) as usize / 8] == at && w[(start + vec_len) as usize / 8] == 5;
-    let view = Box::new(Typed { buffer: Obj(0), element: Element::U8, offset: 0, length: 0 });
+    let view = Box::new(Typed { buffer: Obj(0), element: Element::U8, offset: 0, length: 0, declared: None });
     let at = std::ptr::from_ref(&*view) as u64;
     let view = Kind::Typed(view);
     let typed = first(&view);

@@ -1553,6 +1553,15 @@ impl<'a, 'b> Builder<'a, 'b> {
             self.or_else(ok, slow);
             let view = self.b.ins().load(I64, mem(), at, l.kind + l.boxed);
             let n = self.b.ins().load(I64, mem(), view, l.typed_length);
+            // Zero can also mean that the length has to be computed, and the
+            // buffer may be gone.
+            let ok = self.b.ins().icmp_imm(IntCC::NotEqual, n, 0);
+            self.or_else(ok, slow);
+            let buffer = self.b.ins().load(I32, mem(), view, l.typed_buffer);
+            let buffer = self.object(buffer);
+            let have = self.b.ins().load(I64, mem(), buffer, l.kind + l.list + l.vec_len);
+            let ok = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, n, have);
+            self.or_else(ok, slow);
             let n = self.b.ins().fcvt_from_sint(F64, n);
             let bits = self.b.ins().bitcast(I64, mem_cast(), n);
             return (self.b.ins().iconst(I64, i64::from(l.num)), bits);
@@ -2028,7 +2037,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let n = self.stack.len();
         let (o, key) = ((self.stack[n - 2], self.home(n - 2)), (self.stack[n - 1], self.home(n - 1)));
         let fits = matches!(o.0.ty(), Ty::Any | Ty::Obj) && (key.0.is_number() || key.0.ty() == Ty::Any);
-        let e = self.linked.heat.element(self.pc).filter(|e| !matches!(e, Element::I64 | Element::U64));
+        let e = self.linked.heat.element(self.pc).filter(|e| !matches!(e, Element::I64 | Element::U64 | Element::F16));
         let (Some(e), true) = (e, fits) else {
             self.step(2, 1);
             self.expect();
@@ -2064,7 +2073,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let v = self.stack[n - 1];
         let fits =
             matches!(o.0.ty(), Ty::Any | Ty::Obj) && (key.0.is_number() || key.0.ty() == Ty::Any) && v.is_number();
-        let no = |e: &Element| !matches!(e, Element::I64 | Element::U64 | Element::U8Clamped);
+        let no = |e: &Element| !matches!(e, Element::I64 | Element::U64 | Element::U8Clamped | Element::F16);
         let (Some(e), true) = (self.linked.heat.element(self.pc).filter(no), fits) else {
             self.step(3, 1);
             return;

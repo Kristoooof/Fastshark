@@ -5,14 +5,17 @@
 //! `--proposals` is given, and `--intl` adds those of the other standard.
 
 use fastshark_js::code::Source;
-use fastshark_js::object::PromiseState;
+use fastshark_js::object::{Kind, PromiseState};
+use fastshark_js::realm::Proto;
+use fastshark_js::typed::Shared;
 use fastshark_js::value::{Obj, Value};
 use fastshark_js::vm::{Call, Vm};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -76,6 +79,89 @@ fn meta(src: &str) -> Meta {
 struct Host {
     folder: PathBuf,
     printed: Vec<String>,
+    agents: Arc<Agents>,
+    /// Where messages for this agent arrive, unless it is the first one.
+    inbox: Option<Receiver<Message>>,
+}
+
+type Message = (Arc<Shared>, Value2);
+
+/// What everybody can read: a number or a big integer.
+type Value2 = Option<f64>;
+
+/// The other threads of a test, and what they have said.
+#[derive(Default)]
+struct Agents {
+    outboxes: Mutex<Vec<Sender<Message>>>,
+    reports: Mutex<VecDeque<String>>,
+}
+
+fn first(vm: &Vm, c: Call) -> Value {
+    vm.args(c).first().cloned().unwrap_or(Value::Undefined)
+}
+
+fn agent_start(vm: &mut Vm, c: Call) -> Result<Value, Value> {
+    let v = first(vm, c);
+    let text = vm.to_str(&v)?.to_text();
+    let (tx, rx) = channel();
+    let agents = host(vm).agents.clone();
+    agents.outboxes.lock().expect("lock").push(tx);
+    let folder = host(vm).folder.clone();
+    let work = move || {
+        let mut vm = new_vm(&folder, agents, Some(rx));
+        if let Err(e) = vm.enter(|vm| vm.run_script("agent", &text)) {
+            eprintln!("agent: {}", vm.enter(|vm| vm.display(&e)));
+        }
+        let until = Instant::now() + Duration::from_secs(8);
+        while vm.enter(|vm| vm.poll_waits()) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let _ = std::thread::Builder::new().stack_size(16 << 20).spawn(work);
+    Ok(Value::Undefined)
+}
+
+fn agent_broadcast(vm: &mut Vm, c: Call) -> Result<Value, Value> {
+    if let Value::Obj(o) = first(vm, c)
+        && let Kind::Shared(s) = vm.heap.kind(o)
+    {
+        let s = s.clone();
+        let n = vm.args(c).get(1).and_then(|v| if let Value::Num(n) = v { Some(*n) } else { None });
+        host(vm).agents.outboxes.lock().expect("lock").iter().for_each(|b| drop(b.send((s.clone(), n))));
+    }
+    Ok(Value::Undefined)
+}
+
+fn agent_receive(vm: &mut Vm, c: Call) -> Result<Value, Value> {
+    let f = first(vm, c);
+    let Some(inbox) = &host(vm).inbox else { return Ok(Value::Undefined) };
+    let Ok((s, n)) = inbox.recv_timeout(Duration::from_secs(8)) else { return Ok(Value::Undefined) };
+    let o = vm.new_object(Proto::SharedArrayBuffer, Kind::Shared(s));
+    vm.call(&f, Value::Undefined, &[Value::Obj(o), n.map_or(Value::Undefined, Value::Num)])
+}
+
+fn agent_report(vm: &mut Vm, c: Call) -> Result<Value, Value> {
+    let v = first(vm, c);
+    let text = vm.to_str(&v)?.to_text();
+    host(vm).agents.reports.lock().expect("lock").push_back(text);
+    Ok(Value::Undefined)
+}
+
+fn agent_get_report(vm: &mut Vm, _: Call) -> Result<Value, Value> {
+    let next = host(vm).agents.reports.lock().expect("lock").pop_front();
+    Ok(next.map_or(Value::Null, |s| Value::str(&s)))
+}
+
+fn agent_sleep(vm: &mut Vm, c: Call) -> Result<Value, Value> {
+    let v = first(vm, c);
+    let ms = vm.to_number(&v)?;
+    std::thread::sleep(Duration::from_secs_f64(ms.clamp(0.0, 8000.0) / 1000.0));
+    Ok(Value::Undefined)
+}
+
+fn agent_now(_: &mut Vm, _: Call) -> Result<Value, Value> {
+    static START: OnceLock<Instant> = OnceLock::new();
+    Ok(Value::Num(START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0))
 }
 
 fn host(vm: &mut Vm) -> &mut Host {
@@ -97,7 +183,7 @@ fn eval_script(vm: &mut Vm, c: Call) -> Result<Value, Value> {
 fn detach(vm: &mut Vm, c: Call) -> Result<Value, Value> {
     let v = vm.args(c).first().cloned().unwrap_or(Value::Undefined);
     if let Value::Obj(o) = v {
-        let _ = o; // cannot be done yet
+        vm.detach(o);
     }
     Ok(Value::Null)
 }
@@ -107,11 +193,11 @@ fn gc(vm: &mut Vm, _: Call) -> Result<Value, Value> {
     Ok(Value::Undefined)
 }
 
-fn new_vm(folder: &Path) -> Vm {
+fn new_vm(folder: &Path, agents: Arc<Agents>, inbox: Option<Receiver<Message>>) -> Vm {
     let mut vm = Vm::new();
     vm.limits.time = Duration::from_secs(10);
     vm.limits.memory = 512 << 20;
-    vm.host = Some(Box::new(Host { folder: folder.into(), printed: Vec::new() }));
+    vm.host = Some(Box::new(Host { folder: folder.into(), printed: Vec::new(), agents, inbox }));
     vm.importer = Some(import);
     vm.enter(|vm| {
         let global = vm.global;
@@ -124,6 +210,22 @@ fn new_vm(folder: &Path) -> Vm {
         let _ = vm.set(o, key, Value::Obj(global));
         let key = vm.heap.key("IsHTMLDDA");
         let _ = vm.set(o, key, Value::Num(f64::from_bits(fastshark_js::value::ALL_BITS)));
+        let agent = vm.plain_object();
+        vm.methods(
+            agent,
+            &[
+                ("start", 1, agent_start),
+                ("broadcast", 1, agent_broadcast),
+                ("receiveBroadcast", 1, agent_receive),
+                ("report", 1, agent_report),
+                ("getReport", 0, agent_get_report),
+                ("sleep", 1, agent_sleep),
+                ("monotonicNow", 0, agent_now),
+                ("leaving", 0, |_, _| Ok(Value::Undefined)),
+            ],
+        );
+        let key = vm.heap.key("agent");
+        let _ = vm.set(o, key, Value::Obj(agent));
         vm.set_global_value("$262", Value::Obj(o));
     });
     vm
@@ -188,7 +290,8 @@ fn harness(root: &Path, name: &str) -> Arc<Source> {
 
 fn run(root: &Path, path: &str, src: &str, m: &Meta, strict: bool) -> Result<(), String> {
     let file = root.join("test").join(path);
-    let mut vm = new_vm(file.parent().unwrap_or(root));
+    let mut vm = new_vm(file.parent().unwrap_or(root), Arc::default(), None);
+    vm.may_block = !m.has("CanBlockIsFalse");
     let show = |vm: &mut Vm, e: &Value| {
         let text = |vm: &mut Vm, name: &str| {
             let key = vm.heap.key(name);
@@ -263,12 +366,16 @@ fn run(root: &Path, path: &str, src: &str, m: &Meta, strict: bool) -> Result<(),
         (Some((want, kind)), Ok(())) => Err(format!("no {kind} at {want}")),
         (None, Err(e)) => Err(show(&mut vm, &e)),
         (None, Ok(())) if m.has("async") => {
-            let until = Instant::now() + Duration::from_secs(5);
+            let until = Instant::now() + Duration::from_secs(8);
             loop {
                 let said = host(&mut vm).printed.iter().find(|p| p.starts_with("Test262:Async")).cloned();
                 match said {
                     Some(s) if s == "Test262:AsyncTestComplete" => return Ok(()),
                     Some(s) => return Err(s),
+                    None if vm.enter(|vm| vm.poll_waits()) && Instant::now() < until => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    None if host(&mut vm).printed.iter().any(|p| p.starts_with("Test262:Async")) => {}
                     None if vm.jobs.is_empty() || Instant::now() > until => return Err("never finished".into()),
                     None => vm.enter(|_| ()),
                 }

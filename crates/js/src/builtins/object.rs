@@ -238,7 +238,7 @@ fn group_by(vm: &mut Vm, c: Call) -> Res {
 fn restrict(vm: &mut Vm, c: Call, freeze: bool) -> Res {
     let v = vm.arg(c, 0);
     if let Value::Obj(o) = v {
-        if let Kind::Proxy(..) | Kind::Namespace(_) = vm.heap.kind(o) {
+        if let Kind::Proxy(..) | Kind::Namespace(_) | Kind::Typed(_) = vm.heap.kind(o) {
             vm.prevent_extensions(o)?;
             for key in vm.own_keys(o)? {
                 let d =

@@ -118,6 +118,7 @@ impl Vm {
     /// Everything that waits for the running script to end.
     pub fn run_jobs(&mut self) {
         while let Some(job) = self.jobs.pop_front() {
+            self.poll_waits();
             if self.terminated {
                 self.jobs.clear();
                 break;
