@@ -8,7 +8,6 @@ use crate::css::color::Color;
 use crate::css::effects::{self, Clip, Filter, Matrix};
 use crate::css::property::{BorderStyle, Float, ObjectFit, Position};
 use crate::css::values::Lp;
-use crate::dom::NodeId;
 use crate::effects as pixels;
 use crate::frame::{Shown, Surface};
 use crate::image::{Bitmap, ImageCache};
@@ -702,8 +701,6 @@ pub struct Painter<'a> {
     pub layout: &'a Layout,
     /// Device pixels per CSS pixel.
     pub scale: f32,
-    /// Link under the mouse, highlighted by underlining.
-    pub hover: Option<NodeId>,
     pub scrolls: &'a Scrolls,
 }
 
@@ -714,7 +711,6 @@ struct Pass<'a> {
     images: &'a Arc<ImageCache>,
     layout: &'a Layout,
     scale: f32,
-    hover: Option<NodeId>,
     scrolls: &'a Scrolls,
     /// Vertical range of the surrounding scroll area, for sticky boxes.
     port: (f32, f32),
@@ -906,7 +902,6 @@ impl Painter<'_> {
             images: self.images,
             layout,
             scale: self.scale,
-            hover: self.hover,
             scrolls: self.scrolls,
             port: (area.y0 as f32, area.y1 as f32),
             stencil: false,
@@ -1323,8 +1318,7 @@ impl Pass<'_> {
                 for (wx, shaped) in words {
                     canvas.text(self.fonts, shaped, x + wx * self.scale, base, self.scale, c);
                 }
-                let hovered = self.hover.is_some_and(|h| h == f.node);
-                let underline = s.underline_color.or(hovered.then_some(s.color));
+                let underline = s.underline_color;
                 if underline.is_some() || s.strike_color.is_some() {
                     let m = PageFonts { context: self.fonts, set: self.layout.fonts.as_ref() }.metrics(s);
                     let thick = (m.underline_size * self.scale).round().max(1.0).px();
@@ -1360,7 +1354,6 @@ impl Pass<'_> {
                     images: self.images,
                     layout: &shot.layout,
                     scale: self.scale,
-                    hover: shot.hover,
                     scrolls: &shot.scrolls,
                 };
                 canvas.depth += 1;

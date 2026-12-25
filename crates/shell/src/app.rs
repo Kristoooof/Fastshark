@@ -605,10 +605,10 @@ impl App {
                             for ((x0, y0), (x1, y1)) in parts {
                                 self.changed.add(Rect { x0: safe(x0), y0: safe(y0), x1: safe(x1), y1: safe(y1) });
                             }
-                            self.request_redraw();
                         }
-                        None => self.redraw(),
+                        None => self.changed.add(Rect::new(0, 0, 1 << 16, 1 << 16)),
                     }
+                    self.request_redraw();
                 }
             }
             ToBrowser::Look { tab, doc, look } => {

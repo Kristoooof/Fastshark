@@ -294,6 +294,9 @@ wire!(enum TabInput {
     Freeze, Framed(n, l, a), Posted { to, from, origin, mail }, FrameFull(n, on), FrameClear(n, on),
 });
 
+/// An area by its upper left and lower right corner.
+pub type Corners = ((i32, i32), (i32, i32));
+
 /// From the process of a site to the browser.
 #[derive(Debug)]
 pub enum ToBrowser {
@@ -305,7 +308,7 @@ pub enum ToBrowser {
         half: u8,
         /// The only places that differ from the picture before: left, top,
         /// right and bottom.
-        changed: Option<Vec<((i32, i32), (i32, i32))>>,
+        changed: Option<Vec<Corners>>,
         /// Frames whose pictures other processes make. There, the upper eight
         /// bits of a pixel say how much of it lies above of the frame.
         holes: Vec<Hole>,

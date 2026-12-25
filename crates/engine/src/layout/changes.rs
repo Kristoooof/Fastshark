@@ -97,6 +97,50 @@ fn alike(a: &Fragment, b: &Fragment, canvas: Option<NodeId>) -> bool {
     }
 }
 
+/// How far the page moves on the screen when it is scrolled, in device pixels,
+/// and what has to be drawn again after that.
+pub fn scrolled(layout: &Layout, (from, to): (f32, f32), scale: f32, scrolls: &Scrolls) -> (i32, Parts) {
+    let [before, after] = [from, to].map(|v| -(v * scale).round());
+    let by = after - before;
+    let px = |v: f32| (v * scale).ceil().clamp(0.0, 1e6) as i32 + 1;
+    let screen = Rect::new(0, 0, px(layout.viewport.width), px(layout.viewport.height));
+    let mut w = Walk { scale, scrolls, parts: Parts::default(), screen, canvas: None, film: false };
+    let shift = by.clamp(-1e6, 1e6) as i32;
+    w.parts.add(Rect { y1: shift, ..screen }.intersect(screen));
+    w.parts.add(Rect { y0: screen.y1 + shift - 1, ..screen }.intersect(screen));
+    let port = (0.0, layout.viewport.height * scale);
+    w.slide(&layout.root, (0.0, before), (0.0, after), by, port);
+    for c in &layout.fixed {
+        let at = (c.x * scale, c.y * scale);
+        w.add(&c.frag, (at.0, at.1 + by));
+        w.add(&c.frag, at);
+    }
+    (shift, w.parts)
+}
+
+/// Where the box of a node is on the screen, if that is easy to tell.
+pub fn place_of(layout: &Layout, node: NodeId, scroll: f32, scale: f32, scrolls: &Scrolls) -> Option<Rect> {
+    fn find(f: &Fragment, at: Place, port: Place, node: NodeId, w: &Walk) -> Option<Rect> {
+        if f.node == node && f.is_box() {
+            let px = |v: f32| v.clamp(-1e6, 1e6);
+            let (x, y) = (px(at.0).floor() as i32, px(at.1).floor() as i32);
+            let (x1, y1) = (px(at.0 + f.w * w.scale).ceil() as i32, px(at.1 + f.h * w.scale).ceil() as i32);
+            return (!has_effects(f)).then_some(Rect { x0: x - 1, y0: y - 1, x1: x1 + 1, y1: y1 + 1 });
+        }
+        if f.is_box() && has_effects(f) {
+            return None;
+        }
+        let port = if f.style.scroll && f.is_box() { (at.1, at.1 + f.h * w.scale) } else { port };
+        f.children.iter().find_map(|c| find(&c.frag, f.place(c, at, w.scale, port, w.scrolls), port, node, w))
+    }
+    let screen = Rect::new(0, 0, 0, 0);
+    let w = Walk { scale, scrolls, parts: Parts::default(), screen, canvas: None, film: false };
+    let port = (0.0, layout.viewport.height * scale);
+    let top = -(scroll * scale).round();
+    find(&layout.root, (0.0, top), port, node, &w)
+        .or_else(|| layout.fixed.iter().find_map(|c| find(&c.frag, (c.x * scale, c.y * scale), port, node, &w)))
+}
+
 impl Walk<'_> {
     fn add(&mut self, f: &Fragment, at: Place) {
         self.film |= has_film(f);
@@ -107,6 +151,28 @@ impl Walk<'_> {
         let (x0, y0) = (px(at.0 + i[0] * k - slack), px(at.1 + i[1] * k - slack));
         let (x1, y1) = (px(at.0 + i[2] * k + slack), px(at.1 + i[3] * k + slack));
         self.parts.add(Rect { x0, y0, x1, y1 }.intersect(self.screen));
+    }
+
+    /// Finds what does not move along with the page.
+    fn slide(&mut self, f: &Fragment, at: Place, to: Place, by: f32, port: Place) {
+        // What sticks inside of a scrolling box moves along with that.
+        if !f.sticks || f.is_box() && f.style.scroll {
+            return;
+        }
+        for c in &f.children {
+            let from = f.place(c, at, self.scale, port, self.scrolls);
+            let new = f.place(c, to, self.scale, port, self.scrolls);
+            if (from.1 + by - new.1).abs() < 0.01 {
+                self.slide(&c.frag, from, new, by, port);
+            } else {
+                let whole = f.is_box() && has_effects(f);
+                self.add(
+                    if whole { f } else { &c.frag },
+                    if whole { (at.0, at.1 + by) } else { (from.0, from.1 + by) },
+                );
+                self.add(if whole { f } else { &c.frag }, if whole { to } else { new });
+            }
+        }
     }
 
     fn pair(&mut self, a: &Arc<Fragment>, b: &Arc<Fragment>, at: Place, to: Place, port: Place) {

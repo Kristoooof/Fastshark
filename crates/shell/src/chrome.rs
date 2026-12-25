@@ -484,7 +484,7 @@ impl Chrome {
     }
 
     pub fn paint(&self, c: &mut Canvas, fonts: &FontContext, t: &Theme, s: &State) {
-        if !self.full {
+        if !self.full && c.clip.y0 < self.page_area().y0 {
             self.paint_bars(c, fonts, t, s);
         }
         let k = self.scale;

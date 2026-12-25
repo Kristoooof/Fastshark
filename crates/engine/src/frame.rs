@@ -1,6 +1,5 @@
 //! Where a page in a page meets the picture around it.
 
-use crate::dom::NodeId;
 use crate::layout::{Layout, Scrolls};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -10,8 +9,6 @@ pub struct Shot {
     pub layout: Arc<Layout>,
     pub scroll: f32,
     pub scrolls: Scrolls,
-    /// The link under the mouse.
-    pub hover: Option<NodeId>,
     /// What is selected.
     pub marks: Vec<crate::paint::Mark>,
 }

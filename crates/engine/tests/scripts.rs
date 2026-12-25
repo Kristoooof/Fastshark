@@ -1,6 +1,6 @@
 //! Scripts in pages, compared with what Chromium printed for the same files.
 
-use fastshark_engine::layout::changes::difference;
+use fastshark_engine::layout::changes::{difference, scrolled};
 use fastshark_engine::paint::{Canvas, Ground, Painter, Rect};
 use fastshark_engine::script::{self, Input, Output, Setup};
 use fastshark_engine::{Engine, Url, Viewport, page};
@@ -231,26 +231,43 @@ fn partial_painting() {
     script.send(Input::Settled);
     let scrolls = Default::default();
     let whole = Rect::new(0, 0, width as i32, height as i32);
-    let paint = |v: &fastshark_engine::View, pixels: &mut [u32], clip: Rect| {
+    let paint = |v: &fastshark_engine::View, pixels: &mut [u32], clip: Rect, scroll: f32| {
         let mut canvas = Canvas::new(pixels, width, height);
         canvas.clip = clip;
         let (fonts, images, layout) = (&engine.fonts, &engine.images, &v.layout);
-        Painter { fonts, images, layout, scale, hover: None, scrolls: &scrolls }.page(&mut canvas, 11.0, whole, true);
+        Painter { fonts, images, layout, scale, scrolls: &scrolls }.page(&mut canvas, scroll, whole, true);
     };
     let mut pixels = vec![0; (width * height) as usize];
     let (mut last, mut partial): (Option<fastshark_engine::View>, _) = (None, 0);
+    let mut scroll = 11.0;
     loop {
         match rx.recv_timeout(Duration::from_secs(10)).expect("in time") {
             Output::Log { text, .. } if text == "finished" => break,
             Output::View(v, _) => {
-                let part = last.as_ref().and_then(|l| difference(&l.layout, &v.layout, 11.0, scale, &scrolls));
+                let part = last.as_ref().and_then(|l| difference(&l.layout, &v.layout, scroll, scale, &scrolls));
                 partial += usize::from(part.is_some());
-                part.clone().unwrap_or(whole.into()).iter().for_each(|p| paint(&v, &mut pixels, p.intersect(whole)));
+                part.clone()
+                    .unwrap_or(whole.into())
+                    .iter()
+                    .for_each(|p| paint(&v, &mut pixels, p.intersect(whole), scroll));
                 let mut fresh = vec![0; pixels.len()];
-                paint(&v, &mut fresh, whole);
-                let wrong = pixels.iter().zip(&fresh).position(|(a, b)| a != b);
-                let place = wrong.map(|i| (i as u32 % width, i as u32 / width));
-                assert_eq!(place, None, "{part:?} after {partial}");
+                paint(&v, &mut fresh, whole, scroll);
+                let wrong = |a: &[u32], b: &[u32]| {
+                    let i = a.iter().zip(b).position(|(a, b)| a != b);
+                    i.map(|i| (i as u32 % width, i as u32 / width))
+                };
+                assert_eq!(wrong(&pixels, &fresh), None, "{part:?} after {partial}");
+                // After scrolling most of it only moves.
+                let to = (partial * 37 % 90) as f32;
+                let (by, parts) = scrolled(&v.layout, (scroll, to), scale, &scrolls);
+                let n = pixels.len() - (by.unsigned_abs() * width) as usize;
+                let (up, down) = (pixels.len() - n, 0);
+                let (from, at) = if by < 0 { (up, down) } else { (down, up) };
+                pixels.copy_within(from..from + n, at);
+                parts.iter().for_each(|p| paint(&v, &mut pixels, p.intersect(whole), to));
+                paint(&v, &mut fresh, whole, to);
+                assert_eq!(wrong(&pixels, &fresh), None, "scrolled from {scroll} to {to}: {parts:?}");
+                scroll = to;
                 last = Some(v);
             }
             _ => {}
@@ -454,7 +471,6 @@ fn painting_at_once() {
             images: &engine.images,
             layout: &view.layout,
             scale: 1.0,
-            hover: None,
             scrolls: &Default::default(),
         };
         let mut one = vec![0u32; w * h];

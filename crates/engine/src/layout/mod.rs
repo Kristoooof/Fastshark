@@ -62,6 +62,8 @@ pub struct Fragment {
     pub ink: [f32; 4],
     /// Right and bottom end of the contents, for scrolling.
     pub content: (f32, f32),
+    /// Something inside may stay where it is while the page scrolls.
+    pub sticks: bool,
 }
 
 /// Scroll offsets of boxes inside the page.
@@ -97,7 +99,9 @@ impl Fragment {
         let mut ink = [-glow, -glow, w + glow, h + glow];
         let mut content = (w, h);
         let is_text = matches!(kind, FragmentKind::Text { .. });
+        let mut sticks = false;
         for c in &children {
+            sticks |= c.frag.sticks || c.frag.style.position == Position::Sticky && c.frag.is_box();
             let i = c.frag.outer_ink();
             if !style.clip || is_text {
                 ink = [ink[0].min(c.x + i[0]), ink[1].min(c.y + i[1]), ink[2].max(c.x + i[2]), ink[3].max(c.y + i[3])];
@@ -105,7 +109,7 @@ impl Fragment {
             let end = c.frag.end();
             content = (content.0.max(c.x + end.0), content.1.max(c.y + end.1));
         }
-        Fragment { node, style: style.clone(), w, h, kind, children, ink, content }
+        Fragment { node, style: style.clone(), w, h, kind, children, ink, content, sticks }
     }
 
     /// Text and anonymous boxes borrow the style of the element around them,

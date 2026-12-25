@@ -16,7 +16,7 @@ use fastshark_engine::depot::{Depot, FileAnswer, FileCall};
 use fastshark_engine::dom::NodeId;
 use fastshark_engine::frame::{Shot, Shown, Surface};
 use fastshark_engine::layout::Scrolls;
-use fastshark_engine::layout::changes::difference;
+use fastshark_engine::layout::changes::{difference, place_of, scrolled};
 use fastshark_engine::media::file::Piece;
 use fastshark_engine::media::sound::{Device, Frame, Mixer, Speaker};
 use fastshark_engine::net::{self, Fetch, Fetched, Flow, Request, Response, STOPPED};
@@ -395,6 +395,8 @@ struct Tab {
     films: Vec<Rect>,
     /// What else is different, if not everything is.
     part: Parts,
+    /// How far everything else has moved down since then, in device pixels.
+    shift: i32,
     look: Look,
     /// Set for a page in a frame.
     inside: Option<Inside>,
@@ -1095,18 +1097,18 @@ impl Site {
                 t.session.state = v.state.clone();
                 t.view = Some(v);
                 let scroll = t.scroll.min(t.max_scroll());
-                t.dirty |= scroll != t.scroll;
-                t.scroll = scroll;
+                if scroll != t.scroll {
+                    t.scrolled(scroll);
+                }
                 t.update_hover();
                 None
             }
             Output::Scroll(y) => {
-                (t.scroll, t.dirty) = (y, true);
+                t.scrolled(y);
                 None
             }
             Output::ScrollBox(node, to) => {
-                t.scrolls.insert(node, to);
-                t.dirty = true;
+                t.box_scrolled(node, to);
                 None
             }
             Output::Unused(key) => {
@@ -1220,9 +1222,8 @@ impl Site {
             let (dirty, film, part) =
                 (std::mem::take(&mut t.dirty), std::mem::take(&mut t.film), std::mem::take(&mut t.part));
             let (Some(inside), Some(v)) = (&t.inside, &t.view) else { continue };
-            let hover = t.link.as_ref().map(|l| l.0);
             let (layout, scrolls) = (v.layout.clone(), t.scrolls.clone());
-            let shot = Shot { layout, scroll: t.scroll, scrolls, hover, marks };
+            let shot = Shot { layout, scroll: t.scroll, scrolls, marks };
             if !matches!(inside.surface.shown(), Shown::Remote(..)) {
                 inside.surface.show(Shown::Local(Arc::new(shot)));
             }
@@ -1261,10 +1262,11 @@ impl Site {
             let drawable = t.visible && (t.dirty || !t.part.is_empty());
             if let Some(sheet) = self.papers.get_mut(&id).filter(|p| drawable && !p.unseen) {
                 t.ensure_view(&self.engine);
-                let part = std::mem::take(&mut t.part);
+                let (part, shift) = (std::mem::take(&mut t.part), std::mem::take(&mut t.shift));
                 let changed = if std::mem::take(&mut t.dirty) { None } else { Some(part) };
                 let paper = &mut sheet.paper;
-                let half = paper.draw(changed.as_ref(), |pixels, w, h, clip| t.paint(&self.engine, pixels, w, h, clip));
+                let half =
+                    paper.draw(changed.as_ref(), shift, |pixels, w, h, clip| t.paint(&self.engine, pixels, w, h, clip));
                 sheet.unseen = true;
                 let corners = |r: Rect| ((r.x0, r.y0), (r.x1, r.y1));
                 let hole = |p: &paint::Place| {
@@ -1275,7 +1277,7 @@ impl Site {
                     doc,
                     buffer: paper.id,
                     half,
-                    changed: changed.map(|c| c.iter().map(corners).collect()),
+                    changed: changed.filter(|_| shift == 0).map(|c| c.iter().map(corners).collect()),
                     clear: t.view.as_ref().is_some_and(|v| v.layout.background.alpha() < 255),
                     holes: t.places.iter().filter_map(hole).collect(),
                 });
@@ -1354,6 +1356,7 @@ impl Tab {
             film: false,
             films: Vec::new(),
             part: Parts::default(),
+            shift: 0,
             look: Look::default(),
             inside: None,
             framed: false,
@@ -1420,9 +1423,40 @@ impl Tab {
     fn scroll_to(&mut self, y: f32) {
         let y = y.clamp(0.0, self.max_scroll());
         if y != self.scroll {
-            (self.scroll, self.dirty) = (y, true);
+            self.scrolled(y);
             self.tell(Input::Scroll(y, self.scrolls.clone()));
             self.update_hover();
+        }
+    }
+
+    /// Goes to another place of the page, for which most of the picture can
+    /// stay as it is.
+    fn scrolled(&mut self, y: f32) {
+        let old = std::mem::replace(&mut self.scroll, y);
+        // Films and frames keep their places in mind.
+        let simple = !self.dirty && self.films.is_empty() && self.places.is_empty() && self.inside.is_none();
+        let Some(v) = self.view.as_ref().filter(|_| simple) else {
+            self.dirty = true;
+            return;
+        };
+        let (by, new) = scrolled(&v.layout, (old, y), self.scale, &self.scrolls);
+        if by == 0 {
+            return;
+        }
+        self.shift += by;
+        let before = std::mem::take(&mut self.part);
+        before.iter().map(|p| p.moved(0, by)).chain(new.iter()).for_each(|p| self.part.add(p));
+        self.dirty = self.shift.abs() as f32 > self.viewport.height * self.scale * 0.8;
+    }
+
+    /// The contents of a box have moved.
+    fn box_scrolled(&mut self, node: NodeId, to: (f32, f32)) {
+        self.scrolls.insert(node, to);
+        let simple = !self.dirty && self.films.is_empty() && self.places.is_empty();
+        let v = self.view.as_ref().filter(|_| simple);
+        match v.and_then(|v| place_of(&v.layout, node, self.scroll, self.scale, &self.scrolls)) {
+            Some(r) => self.part.add(r),
+            None => self.dirty = true,
         }
     }
 
@@ -1445,8 +1479,7 @@ impl Tab {
             let sideways = self.modifiers.shift;
             let new = if sideways { ((x + dy).clamp(0.0, max_x), y) } else { (x, (y + dy).clamp(0.0, max_y)) };
             if new != (x, y) {
-                self.scrolls.insert(node, new);
-                self.dirty = true;
+                self.box_scrolled(node, new);
                 self.tell(Input::Scroll(self.scroll, self.scrolls.clone()));
                 self.update_hover();
                 return true;
@@ -1508,9 +1541,7 @@ impl Tab {
             _ if on_text || self.press.as_ref().is_some_and(|p| p.dragged) => Cursor::Text,
             _ => Cursor::Arrow,
         };
-        if link != self.link {
-            (self.link, self.dirty) = (link, true);
-        }
+        self.link = link;
     }
 
     fn focus(&mut self, node: Option<NodeId>) {
@@ -1673,7 +1704,6 @@ impl Tab {
             images: &engine.images,
             layout: &v.layout,
             scale: self.scale,
-            hover: self.link.as_ref().map(|(n, _)| *n),
             scrolls: &self.scrolls,
         };
         let size = (width as i32, height as i32);

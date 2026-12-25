@@ -90,8 +90,9 @@ impl Paper {
 
     /// Draws into the half that is not shown and returns which one it is.
     /// `changed` is what is different since the last time, or everything. `f`
-    /// draws one area; the rest is copied from the other half.
-    pub fn draw(&mut self, changed: Option<&Parts>, mut f: impl FnMut(&mut [u32], u32, u32, Rect)) -> u8 {
+    /// draws one area; the rest is copied from the other half, `shift` rows
+    /// further down.
+    pub fn draw(&mut self, changed: Option<&Parts>, shift: i32, mut f: impl FnMut(&mut [u32], u32, u32, Rect)) -> u8 {
         let whole = Rect::new(0, 0, self.width as i32, self.height as i32);
         let all = Parts::from(whole);
         let changed = changed.filter(|_| self.drawn).unwrap_or(&all);
@@ -99,7 +100,17 @@ impl Paper {
         let (width, size) = (self.width as usize, self.width as usize * self.height as usize);
         let (first, second) = self.memory.pixels().split_at_mut(size);
         let (to, from) = if half == 0 { (first, &second[..size]) } else { (&mut second[..size], &*first) };
-        for p in std::mem::take(&mut self.stale[half]).iter().map(|p| p.intersect(whole)) {
+        let mut stale = std::mem::take(&mut self.stale[half]);
+        if shift != 0 && self.drawn && !changed.covers(whole) {
+            let rows = (self.height as i32 - shift.saturating_abs()).max(0) as usize * width;
+            let (up, down) = ((-shift).max(0) as usize * width, shift.max(0) as usize * width);
+            if rows > 0 {
+                to[down..down + rows].copy_from_slice(&from[up..up + rows]);
+            }
+            stale = Parts::default();
+            self.stale[1 - half] = whole.into();
+        }
+        for p in stale.iter().map(|p| p.intersect(whole)) {
             if p.is_empty() || changed.covers(p) {
                 continue;
             }
@@ -147,7 +158,7 @@ mod tests {
             for y in seen.y0..seen.y1 {
                 (seen.x0..seen.x1).for_each(|x| wanted[(y * 4 + x) as usize] = color);
             }
-            let half = p.draw(Some(&part.into()), |to, w, _, r| {
+            let half = p.draw(Some(&part.into()), 0, |to, w, _, r| {
                 for y in r.y0..r.y1 {
                     for i in y * w as i32 + r.x0..y * w as i32 + r.x1 {
                         to[i as usize] = if color == 1 { 1 } else { wanted[i as usize] };
@@ -164,5 +175,13 @@ mod tests {
         paint(&mut p, Rect::new(3, 0, 1, 3), 3);
         paint(&mut p, Rect::new(-5, 2, 90, 90), 4);
         paint(&mut p, Rect::new(0, 0, 1, 1), 5);
+        // One row up, and something new in the last one.
+        let last = Rect::new(0, 2, 4, 1);
+        let half = p.draw(Some(&last.into()), -1, |to, _, _, r| to[r.y0 as usize * 4..].fill(9));
+        assert_eq!(p.memory.pixels()[usize::from(half) * 12..][..12], [4, 4, 4, 4, 4, 4, 4, 4, 9, 9, 9, 9]);
+        let half = p.draw(Some(&Rect::new(0, 0, 1, 1).into()), 1, |to, _, _, _| to[0] = 8);
+        assert_eq!(p.memory.pixels()[usize::from(half) * 12..][4..12], [4; 8]);
+        let half = p.draw(Some(&Rect::new(0, 0, 1, 1).into()), 0, |to, _, _, _| to[0] = 7);
+        assert_eq!(p.memory.pixels()[usize::from(half) * 12..][4..12], [4; 8]);
     }
 }
