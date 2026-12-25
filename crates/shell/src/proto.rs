@@ -82,6 +82,8 @@ pub enum ToSite {
     Ping,
     /// Scripts may see other cookies than before.
     Cookies,
+    /// The user has cleared what pages had stored.
+    Cleared,
     /// Only for tests: end at once, as if by a grave error.
     Crash,
     /// Only for tests: try what must not be possible.
@@ -94,7 +96,7 @@ pub enum ToSite {
 
 wire!(enum ToSite {
     Hello(h), Buffer { tab, id, width, height, handle }, NoBuffer { tab }, Port { port, parcel }, Sound { rate, handle }, Open(o), Early { tab, url, content_type, start }, Cancel { tab }, Tab { tab, input },
-    Close { tab }, Reply { id, answer }, Socket { id, event }, Report { id }, Serve { id, url }, Ping, Cookies, Crash, TryEscape { file, address, other },
+    Close { tab }, Reply { id, answer }, Socket { id, event }, Report { id }, Serve { id, url }, Ping, Cookies, Cleared, Crash, TryEscape { file, address, other },
 });
 
 /// A message of a script, with the numbers of the ports that go along.
@@ -731,12 +733,14 @@ wire!(
 );
 wire!(enum StoreCall {
     Get { origin, key }, Set { origin, key, value }, Remove { origin, key }, Clear { origin }, Keys { origin },
+    All { origin },
 });
 wire!(
     enum StoreAnswer {
         Text(t),
         Done(d),
         Keys(k),
+        All(a),
     }
 );
 

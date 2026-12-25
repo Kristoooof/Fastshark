@@ -23,7 +23,7 @@ use fastshark_engine::net::{self, Fetch, Fetched, Flow, Request, Response, STOPP
 use fastshark_engine::page::Foreseen;
 use fastshark_engine::paint::{self, Canvas, Ground, Mark, Painter, Parts, Rect};
 use fastshark_engine::script::frames::{self as inner, Wish};
-use fastshark_engine::script::storage::{Storage, StoreAnswer, StoreCall};
+use fastshark_engine::script::storage::{Mirror, Storage, StoreAnswer, StoreCall};
 use fastshark_engine::script::worker::{self, Parcel};
 use fastshark_engine::script::{self, Input, Mouse, MouseKind, Output, Script, Setup};
 use fastshark_engine::select::{Place, Spot, Text};
@@ -68,6 +68,8 @@ struct Client {
     next: AtomicU64,
     sockets: Mutex<HashMap<u64, Listener>>,
     cookies: Mutex<Cookies>,
+    /// What pages have stored, for good and by tab.
+    stored: Mutex<HashMap<Option<u64>, Arc<Mirror>>>,
     speaker: Speakers,
     /// Number of the last wish for one.
     wishes: AtomicU64,
@@ -148,10 +150,20 @@ impl Client {
     }
 
     fn store(&self, tab: Option<u64>, call: StoreCall) -> StoreAnswer {
-        match self.call(Call::Store { tab, call }) {
+        let mirror = self.stored().entry(tab).or_default().clone();
+        let ask = |call| match self.call(Call::Store { tab, call }) {
             Answer::Stored(a) => a,
             _ => StoreAnswer::Done(false),
-        }
+        };
+        let tell = |call| {
+            let id = self.next.fetch_add(1, Ordering::Relaxed);
+            self.send(&ToBrowser::Call { id, call: Call::Store { tab, call } });
+        };
+        mirror.answer(call, ask, tell)
+    }
+
+    fn stored(&self) -> std::sync::MutexGuard<'_, HashMap<Option<u64>, Arc<Mirror>>> {
+        self.stored.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -500,6 +512,7 @@ pub fn main() -> ExitCode {
         next: AtomicU64::new(1),
         sockets: Mutex::default(),
         cookies: Mutex::default(),
+        stored: Mutex::default(),
         speaker: Speakers::default(),
         wishes: AtomicU64::new(0),
     });
@@ -535,6 +548,7 @@ pub fn main() -> ExitCode {
             Ok(ToSite::Reply { id, answer }) => client.answered(id, answer),
             Ok(ToSite::Socket { id, event }) => client.heard(id, event),
             Ok(ToSite::Cookies) => client.cookies_changed(),
+            Ok(ToSite::Cleared) => client.stored().values().for_each(|m| m.forget()),
             Ok(m) => {
                 let _ = tx.send(Event::Browser(m));
             }
@@ -683,6 +697,7 @@ impl Site {
                 self.opening.remove(&tab);
                 self.early.remove(&tab);
                 self.papers.remove(&tab);
+                self.client.stored().remove(&Some(tab));
                 self.drop_tab(tab);
             }
             ToSite::Tab { tab, input: TabInput::Shown } => {
@@ -707,7 +722,7 @@ impl Site {
                 let worked = try_escape(&self.client, &file, &address, &other);
                 self.client.send(&ToBrowser::Escaped(worked));
             }
-            ToSite::Hello(_) | ToSite::Reply { .. } | ToSite::Socket { .. } | ToSite::Cookies => {}
+            ToSite::Hello(_) | ToSite::Reply { .. } | ToSite::Socket { .. } | ToSite::Cookies | ToSite::Cleared => {}
         }
     }
 

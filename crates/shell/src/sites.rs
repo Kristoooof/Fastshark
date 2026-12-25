@@ -248,6 +248,11 @@ impl Sites {
             let own = |s: &&Arc<Site>| partition.is_none_or(|p| s.has_partition(p));
             live.iter().filter(own).for_each(|s| s.send(ToSite::Cookies));
         }));
+        let all = running.clone();
+        let _ = engine.storage.watch.set(Box::new(move || {
+            let live: Vec<_> = lock(&all).values().filter_map(Weak::upgrade).collect();
+            live.iter().for_each(|s| s.send(ToSite::Cleared));
+        }));
         Sites { engine, settings, running, sessions: Arc::default(), next, sink }
     }
 
@@ -331,6 +336,7 @@ impl Sites {
             sessions: self.sessions.clone(),
             sockets: Mutex::default(),
             sound: OnceLock::new(),
+            isolated: self.settings.isolate,
             patient: self.settings.patient,
         };
         std::thread::Builder::new().name("site-in".into()).stack_size(1 << 20).spawn(move || ear.listen(from))?;
@@ -460,6 +466,8 @@ struct Ear {
     sound: OnceLock<Output>,
     /// Nobody listens.
     patient: bool,
+    /// Each tab has its own process.
+    isolated: bool,
 }
 
 impl Ear {
@@ -555,7 +563,11 @@ impl Ear {
                 self.engine.net.cookies.set_by_script(&text, &page, &site.partition(&page));
                 Answer::Text(String::new())
             }
-            Call::Store { tab, call } if own(origin_of(&call)) => Answer::Stored(self.store(tab, placed(call, site))),
+            // Several processes would not notice what the others change.
+            Call::Store { tab: None, call: StoreCall::All { .. } } if self.isolated => {
+                Answer::Stored(StoreAnswer::All(None))
+            }
+            Call::Store { tab, call } if own(call.origin()) => Answer::Stored(self.store(tab, placed(call, site))),
             Call::File { origin: ref asked, .. } if !own(asked) => Answer::Refused,
             Call::Get { ref page, .. } | Call::Fetch { ref page, .. } | Call::Part { ref page, .. }
                 if !own(&origin(page)) =>
@@ -721,16 +733,6 @@ pub fn origin(url: &Url) -> String {
     }
 }
 
-fn origin_of(c: &StoreCall) -> &str {
-    match c {
-        StoreCall::Get { origin, .. }
-        | StoreCall::Set { origin, .. }
-        | StoreCall::Remove { origin, .. }
-        | StoreCall::Clear { origin }
-        | StoreCall::Keys { origin } => origin,
-    }
-}
-
 /// The address of a page that counts as from nowhere.
 fn nowhere() -> Url {
     Url::parse("about:blank").expect("constant address")
@@ -763,13 +765,7 @@ fn page_of(call: &Call) -> Option<&Url> {
 
 /// The same under the name that this process may use.
 fn placed(mut call: StoreCall, site: &Site) -> StoreCall {
-    match &mut call {
-        StoreCall::Get { origin, .. }
-        | StoreCall::Set { origin, .. }
-        | StoreCall::Remove { origin, .. }
-        | StoreCall::Clear { origin }
-        | StoreCall::Keys { origin } => *origin = site.place(origin),
-    }
+    call.set_origin(site.place(call.origin()));
     call
 }
 
