@@ -454,7 +454,9 @@ fn prelude() -> Option<&'static Arc<fastshark_js::code::Code>> {
     static CODE: OnceLock<Option<Arc<fastshark_js::code::Code>>> = OnceLock::new();
     CODE.get_or_init(|| {
         let source = fastshark_js::code::Source::new("fastshark", include_str!("prelude.js"));
-        let ast = fastshark_js::parser::parse(&source.text, false);
+        // Written by `cargo run -p fastshark-js --example contents`; a test
+        // notices if that was forgotten.
+        let ast = fastshark_js::parser::parse_with(&source.text, include_str!("prelude.txt"));
         match ast.and_then(|p| fastshark_js::compiler::compile(&p, source.clone())) {
             Ok(c) => Some(c),
             Err(e) => unreachable!("prelude, line {}: {}", source.place(e.pos).0, e.message),

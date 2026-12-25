@@ -93,6 +93,18 @@ struct Parser<'s> {
     /// Bytes that were looked at for that, which must not get out of hand when
     /// blocks are inside of blocks.
     searched: usize,
+    /// Functions that need not be read at all, by where they start.
+    known: HashMap<u32, Known>,
+    /// What `contents` collects.
+    noted: Option<Vec<(u32, Known)>>,
+}
+
+/// All that has to be known about a function that is skipped.
+#[derive(Clone)]
+struct Known {
+    end: u32,
+    evals: (bool, bool),
+    skipped: Skipped,
 }
 
 /// Shorter functions are not worth the bookkeeping.
@@ -109,6 +121,55 @@ pub fn parse_lazily(src: &str, module: bool, lazy_from: u32) -> Result<Program> 
     let mut p = parser(lexer, module)?;
     p.lazy_from = lazy_from;
     p.program(module)
+}
+
+/// A table of contents for a script that is part of the program, so that it can
+/// be read without looking into its functions. The first line belongs to
+/// exactly this text.
+pub fn contents(src: &str, lazy_from: u32) -> Result<String> {
+    let mut p = parser(Lexer::new(src), false)?;
+    (p.lazy_from, p.in_pieces, p.noted) = (lazy_from, false, Some(Vec::new()));
+    p.program(false)?;
+    let mut all = p.noted.take().unwrap_or_default();
+    all.sort_by_key(|f| (f.0, u32::MAX - f.1.end));
+    let mut out = format!("{} {lazy_from}\n", mark_of(src));
+    let mut last = 0;
+    for (start, k) in all {
+        // Those inside of others are only read together with them.
+        if start < last {
+            continue;
+        }
+        last = k.end;
+        let s = &k.skipped;
+        let evals = u8::from(k.evals.0) + 2 * u8::from(k.evals.1);
+        out += &format!("{start} {} {evals} {} {} {}\n", k.end, s.params, s.length, s.free.join(" "));
+    }
+    Ok(out)
+}
+
+fn mark_of(src: &str) -> u64 {
+    src.bytes().fold(0xCBF2_9CE4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01B3))
+}
+
+/// Reads a script with its `contents`. If they belong to another version, they
+/// are not used.
+pub fn parse_with(src: &str, contents: &str) -> Result<Program> {
+    let mut lines = contents.lines();
+    let first =
+        lines.next().and_then(|l| l.split_once(' ')).and_then(|(m, n)| Some((m.parse().ok()?, n.parse().ok()?)));
+    let Some((_, lazy_from)) = first.filter(|f: &(u64, u32)| f.0 == mark_of(src)) else { return parse(src, false) };
+    let mut p = parser(Lexer::new(src), false)?;
+    p.lazy_from = lazy_from;
+    p.in_pieces = false;
+    for l in lines {
+        let mut w = l.split(' ');
+        let mut number = || w.next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+        let (start, end, evals, params, length) = (number(), number(), number(), number(), number());
+        let free = w.filter(|n| !n.is_empty()).map(|n| p.lexer.intern(n).0).collect();
+        let skipped = Skipped { free, params, length, module: false, lazy_from };
+        p.known.insert(start, Known { end, evals: (evals & 1 != 0, evals & 2 != 0), skipped });
+    }
+    p.program(false)
 }
 
 /// Text for `eval` inside of a function. `secrets`: the `#names` around.
@@ -195,6 +256,8 @@ fn parser(mut lexer: Lexer, module: bool) -> Result<Parser> {
         lazy_from: LAZY_FROM,
         in_pieces: true,
         searched: 0,
+        known: HashMap::default(),
+        noted: None,
     })
 }
 
@@ -398,6 +461,32 @@ fn is_function(s: &Stmt) -> bool {
         StmtKind::Function(_) => true,
         StmtKind::Labeled(_, b) => is_function(b),
         _ => false,
+    }
+}
+
+impl Known {
+    fn function(
+        self,
+        name: Option<Name>,
+        kind: FunctionKind,
+        is_async: bool,
+        is_generator: bool,
+        strict: bool,
+        start: u32,
+    ) -> Function {
+        Function {
+            name,
+            kind,
+            is_async,
+            is_generator,
+            strict,
+            params: Vec::new(),
+            rest: None,
+            body: Vec::new(),
+            source: (start, self.end),
+            evals: self.evals,
+            lazy: Some(Box::new(self.skipped)),
+        }
     }
 }
 
@@ -1472,6 +1561,12 @@ impl Parser<'_> {
         is_generator: bool,
         start: u32,
     ) -> Result<Box<Function>> {
+        if let Some(k) = self.known.remove(&start) {
+            let strict = self.strict;
+            self.jump_to(k.end - 1)?;
+            self.advance()?;
+            return Ok(Box::new(k.function(name, kind, is_async, is_generator, strict, start)));
+        }
         self.in_new_function(is_async, is_generator, |p| {
             let is_method = kind != FunctionKind::Normal;
             p.around = Around {
@@ -1537,8 +1632,14 @@ impl Parser<'_> {
         })
     }
 
+    /// Goes on reading somewhere else.
+    fn jump_to(&mut self, pos: u32) -> Result<()> {
+        self.lexer.start_at(pos);
+        self.advance().map(drop)
+    }
+
     /// Lets go of what is only needed when the function is called.
-    fn skip(&self, mut f: Function) -> Function {
+    fn skip(&mut self, mut f: Function) -> Function {
         let (start, end) = f.source;
         if end - start < self.lazy_from || self.withs > 0 || start == self.wanted || self.runs_at_once(start) {
             return f;
@@ -1550,6 +1651,9 @@ impl Parser<'_> {
             module: self.module,
             lazy_from: self.lazy_from,
         }));
+        if let (Some(all), Some(s)) = (&mut self.noted, &f.lazy) {
+            all.push((start, Known { end, evals: f.evals, skipped: Skipped::clone(s) }));
+        }
         (f.params, f.rest, f.body) = (Vec::new(), None, Vec::new());
         f
     }
@@ -1587,6 +1691,18 @@ impl Parser<'_> {
         }
         let no_in = self.no_in;
         let first = since(self.last_eval);
+        if let Some(k) = self.known.remove(&start) {
+            self.jump_to(k.end)?;
+            self.last_end = k.end;
+            return Ok(Expr::Function(Box::new(k.function(
+                None,
+                FunctionKind::Arrow,
+                is_async,
+                false,
+                self.strict,
+                start,
+            ))));
+        }
         self.advance()?;
         let has_block = self.at(T::LBrace);
         let f = self.in_new_function(is_async, false, |p| {

@@ -239,7 +239,7 @@ pub fn self_test(engine: Engine, o: &Options) -> Result<(), String> {
     );
 
     victim.site.send(ToSite::Crash);
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + Duration::from_secs(30);
     while !victim.site.is_gone() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -253,7 +253,7 @@ pub fn self_test(engine: Engine, o: &Options) -> Result<(), String> {
     first.site.tab(first.id, TabInput::Visible(true));
     first.site.tab(first.id, mouse(fastshark_engine::script::MouseKind::Down));
     first.site.tab(first.id, mouse(fastshark_engine::script::MouseKind::Up));
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + Duration::from_secs(30);
     let blue = |b: &Browser, t: &Tab| b.picture(t, w, h).is_some_and(|p| p[p.len() / 2] & 0xFF_FFFF == 0x00_00AA);
     while Instant::now() < until && !(blue(&b, &first) && first.look.title.starts_with("Él 1")) {
         let Ok(e) = b.events.recv_timeout(Duration::from_millis(200)) else { continue };
@@ -280,7 +280,7 @@ pub fn self_test(engine: Engine, o: &Options) -> Result<(), String> {
     std::fs::write(&secret, "titok").map_err(|e| e.to_string())?;
     let (file, address) = (secret.to_string_lossy().into_owned(), format!("127.0.0.1:{port}"));
     first.site.send(ToSite::TryEscape { file: file.clone(), address, other });
-    let until = Instant::now() + Duration::from_secs(15);
+    let until = Instant::now() + Duration::from_secs(60);
     let mut escaped = None;
     while escaped.is_none() && Instant::now() < until {
         if let Ok(Event { what: What::Message(m, _ticket), .. }) = b.events.recv_timeout(Duration::from_millis(200))

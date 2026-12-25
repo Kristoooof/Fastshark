@@ -4,6 +4,7 @@ Saját böngészőmotor Rustban. A terv és a következő lépés: `docs/TERV.md
 kódbeli megjegyzések angolok.
 
 - Fejlesztés közben: `cargo build --profile fast` (a `--release` percekig tart).
+- A böngésző saját szkriptje után (`prelude.js`): `cargo run -p fastshark-js --example contents crates/engine/src/script/prelude.js crates/engine/src/script/prelude.txt`.
 - Ellenőrzés: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
 - Kinézet: `fastshark --screenshot ki.png tests/pages/basics.html`, összevetve egy Chromium-képernyőképpel.
 - Memória: `fastshark --bench-tabs 20 CÍM`, `--isolate` kapcsolóval és anélkül.
