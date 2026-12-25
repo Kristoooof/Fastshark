@@ -107,10 +107,31 @@ pub enum Op {
     SetIndex,
     /// `o k → bool`
     Delete,
-    /// `this home k → v`
+    /// `this home k → this base k`
+    SuperBase,
+    /// `this base k → v`
     GetSuper,
-    /// `this home k v → v`
+    /// `this base k v → v`
     SetSuper,
+    /// `o → v`: a variable that an object of `with` has.
+    GetWith(u32),
+    /// `o k f → o k f`: `super` in the function starts from `o`.
+    SetHome,
+    /// Like `Yield`, with the object that another generator gave.
+    YieldResult,
+    /// Asks the function for the prototype of its generator again.
+    FindProto,
+    /// Everything before it runs when the module is connected.
+    ModuleReady,
+    /// `o k → o key`: throws if the object is missing.
+    BaseKey,
+    /// `v list →`: remembers how to give `v` back, perhaps by waiting.
+    Use(bool),
+    /// `value kind list → value kind promise`, or jumps without the last one
+    /// when everything in the list was given back.
+    UseNext(u32),
+    /// `value kind error → value kind`
+    UseFailed,
     /// `o #k → v`
     GetPrivate,
     /// `o #k v → v`
@@ -232,6 +253,8 @@ pub enum Op {
     Return,
     ReturnUndefined,
     Throw,
+    /// A `ReferenceError` for something that is no place for a value.
+    ThrowReference,
     /// A `TypeError` for assigning a constant.
     ThrowConst(u32),
 
@@ -263,8 +286,11 @@ pub enum Op {
     IterCall,
     /// `iterator next result → iterator next v`, or jumps when done.
     IterResult(u32),
-    /// `iterator next → iterator next promise-or-undefined`
-    AsyncIterClose,
+    /// `iterator next → iterator next promise`, or jumps with `undefined` if
+    /// there is nothing to call.
+    AsyncIterClose(u32),
+    /// `r → r`: what `return` of an iterator gave must be an object.
+    CheckResult,
     /// `o → names`
     ForInStart,
     /// `names → names name`, or jumps when done.
@@ -286,7 +312,7 @@ pub enum Op {
     /// `iterator next result mode → iterator next v`: jumps when the inner
     /// generator goes on. When it ended by `return`, `true` follows the value.
     DelegateResult(u32),
-    /// `v → promise of v`
+    /// `v options → promise of v`
     Import,
     ImportMeta,
 
@@ -326,6 +352,8 @@ impl Op {
             | Op::IterNext(t)
             | Op::IterResult(t)
             | Op::ForInNext(t)
+            | Op::AsyncIterClose(t)
+            | Op::UseNext(t)
             | Op::Resume(t)
             | Op::DelegateResult(t)
             | Op::UnlessLt(t)
@@ -481,6 +509,8 @@ pub struct ModuleInfo {
     pub stars: Vec<Name>,
     /// Variables without a value until their declaration has run.
     pub lexicals: Vec<u32>,
+    /// It has an `await` outside of functions.
+    pub waits: bool,
 }
 
 /// A function, or a whole script.

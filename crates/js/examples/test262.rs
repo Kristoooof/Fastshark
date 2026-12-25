@@ -122,6 +122,8 @@ fn new_vm(folder: &Path) -> Vm {
         vm.method(o, "gc", 0, gc);
         let key = vm.heap.key("global");
         let _ = vm.set(o, key, Value::Obj(global));
+        let key = vm.heap.key("IsHTMLDDA");
+        let _ = vm.set(o, key, Value::Num(f64::from_bits(fastshark_js::value::ALL_BITS)));
         vm.set_global_value("$262", Value::Obj(o));
     });
     vm
@@ -134,11 +136,17 @@ fn load(vm: &mut Vm, name: &str, text: Option<&str>) -> Result<u32, Value> {
     }
     let read = match text {
         Some(t) => t.to_string(),
-        None => match std::fs::read(host(vm).folder.join(name)) {
+        None => match std::fs::read(host(vm).folder.join(fastshark_js::module::request_parts(name).0)) {
             Ok(b) => String::from_utf8_lossy(&b).into_owned(),
             Err(_) => return Err(vm.type_error(&format!("no module {name}"))),
         },
     };
+    match fastshark_js::module::request_parts(name).1 {
+        Some("json") => return vm.add_json_module(name, &read),
+        Some("text") => return Ok(vm.add_value_module(name, Value::str(&read))),
+        Some(_) => return Err(vm.syntax_error("unknown import attribute")),
+        None => {}
+    }
     let (m, needs) = vm.add_module(name, &read)?;
     for n in needs {
         let url = n.trim_start_matches("./").to_string();

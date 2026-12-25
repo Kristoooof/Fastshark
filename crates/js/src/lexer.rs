@@ -168,6 +168,14 @@ fn is_space(c: char) -> bool {
         || !c.is_ascii() && c.is_whitespace() && c != '\u{85}'
 }
 
+/// A character as it stands in the source, see `Str::to_source`.
+fn push_raw(out: &mut Vec<u16>, c: char) {
+    match crate::value::half_of(c) {
+        Some(u) => out.push(u),
+        None => out.extend_from_slice(c.encode_utf16(&mut [0; 2])),
+    }
+}
+
 fn push(out: &mut Vec<u16>, code: u32) {
     match char::from_u32(code) {
         Some(c) => out.extend_from_slice(c.encode_utf16(&mut [0; 2])),
@@ -292,6 +300,14 @@ impl<'s> Lexer<'s> {
         let t = self.next_token();
         self.pos = pos;
         t
+    }
+
+    /// The one after that, if both are fine.
+    pub fn peek_second(&mut self) -> Option<Token> {
+        let pos = self.pos;
+        let t = self.next_token().and_then(|_| self.next_token());
+        self.pos = pos;
+        t.ok()
     }
 
     pub fn next_token(&mut self) -> Result<Token, SyntaxError> {
@@ -434,7 +450,7 @@ impl<'s> Lexer<'s> {
                 }
                 push(out, v);
             }
-            c => push(out, c as u32),
+            c => push_raw(out, c),
         }
         Ok(())
     }
@@ -446,7 +462,7 @@ impl<'s> Lexer<'s> {
                 Some(c) if c == quote => return Ok(out.into()),
                 Some('\\') => self.escape(&mut out, false)?,
                 None | Some('\n' | '\r') => return self.fail("unterminated string"),
-                Some(c) => push(&mut out, c as u32),
+                Some(c) => push_raw(&mut out, c),
             }
         }
     }
@@ -476,7 +492,7 @@ impl<'s> Lexer<'s> {
                         v.extend(out);
                     }
                     let text = self.src[at..self.pos].replace("\r\n", "\n").replace('\r', "\n");
-                    raw.extend(text.encode_utf16());
+                    text.chars().for_each(|c| push_raw(&mut raw, c));
                 }
                 Some(c) => {
                     // Line ends are the same on every system.
@@ -484,9 +500,9 @@ impl<'s> Lexer<'s> {
                         continue;
                     }
                     let c = if c == '\r' { '\n' } else { c };
-                    push(&mut raw, c as u32);
+                    push_raw(&mut raw, c);
                     if let Some(v) = &mut value {
-                        push(v, c as u32);
+                        push_raw(v, c);
                     }
                 }
             }
@@ -570,6 +586,9 @@ impl<'s> Lexer<'s> {
         } else {
             text = self.digits(|b| b.is_ascii_digit())?;
             if text.len() > 1 && text.starts_with('0') {
+                if self.byte(0) == b'n' || self.src[start..self.pos].contains('_') {
+                    return self.fail("this number may not start with 0");
+                }
                 if self.strict {
                     return self.fail("octal numbers are not allowed here");
                 }

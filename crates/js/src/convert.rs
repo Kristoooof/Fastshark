@@ -374,11 +374,9 @@ impl Vm {
         match &p {
             Value::BigInt(b) => Ok(b.clone()),
             Value::Bool(b) => Ok(Rc::new(BigInt::from_i64(i64::from(*b)))),
-            Value::Str(s) => {
-                let t = trim(s, true, true).to_text();
-                let parsed = if t.is_empty() { Some(BigInt::default()) } else { BigInt::parse(&t) };
-                parsed.map(Rc::new).ok_or_else(|| self.syntax_error(&format!("Cannot convert {t} to a BigInt")))
-            }
+            Value::Str(s) => BigInt::from_text(s)
+                .map(Rc::new)
+                .ok_or_else(|| self.syntax_error(&format!("Cannot convert {} to a BigInt", s.to_text()))),
             v => {
                 let what = self.display(v);
                 Err(self.type_error(&format!("Cannot convert {what} to a BigInt")))

@@ -199,6 +199,12 @@ impl BigInt {
     }
 
     /// Decimal, or with a `0x`, `0o` or `0b` prefix.
+    /// `StringToBigInt` of the standard.
+    pub fn from_text(s: &crate::value::Str) -> Option<BigInt> {
+        let s = crate::convert::trim(s, true, true).to_text();
+        if s.is_empty() { Some(BigInt::default()) } else { BigInt::parse(&s) }
+    }
+
     pub fn parse(s: &str) -> Option<BigInt> {
         let (negative, body) = match s.strip_prefix('-') {
             Some(b) => (true, b),

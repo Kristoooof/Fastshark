@@ -512,7 +512,7 @@ fn unescape(vm: &mut Vm, c: Call) -> Res {
 fn eval(vm: &mut Vm, c: Call) -> Res {
     let v = vm.arg(c, 0);
     let Value::Str(s) = &v else { return Ok(v) };
-    let source = crate::code::Source::new("eval", &s.to_text());
+    let source = crate::code::Source::new("eval", &s.to_source());
     vm.indirect_eval(&source)
 }
 

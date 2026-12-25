@@ -8,6 +8,7 @@ use crate::net::{Credentials, Fetch, Kind, Request};
 use crate::page::{Engine, decode, resolve};
 use crate::store::{self, Site};
 use fastshark_js::code::{Code, Source};
+use fastshark_js::module::request_parts;
 use fastshark_js::value::{Obj, Value};
 use fastshark_js::vm::Vm;
 use fastshark_js::{compiler, parser};
@@ -152,14 +153,29 @@ fn shared(
     let build = |body: Vec<u8>, content_type: String| {
         // The type `text/plain` would mean the encoding of old text files.
         let text = decode(&body, &content_type).0;
-        let code = compile(name, &text, module)?;
-        Arc::try_unwrap(code).map_err(|_| "foglalt kód".to_string().into())
+        // Data is never run: an empty module carries its text.
+        let is_data = request_parts(key).1.is_some();
+        let code = compile(name, if is_data { "" } else { &text }, module)?;
+        let mut code = Arc::try_unwrap(code).map_err(|_| "foglalt kód".to_string())?;
+        if is_data {
+            code.source = Source::new(name, &text);
+        }
+        Ok(code)
     };
     site.scripts.get(key, &engine.store.counters, fetch, build).map_err(|e| e.to_string())
 }
 
 pub fn external(engine: &Engine, site: &Site, page: &Url, url: &Url, module: bool) -> Loaded {
-    let key = format!("{}{url}", if module { "module " } else { "" });
+    fetch_code(engine, site, page, url, module, false)
+}
+
+fn is_json(content_type: &str) -> bool {
+    let t = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    matches!(&*t, "application/json" | "text/json") || t.ends_with("+json")
+}
+
+fn fetch_code(engine: &Engine, site: &Site, page: &Url, url: &Url, module: bool, json: bool) -> Loaded {
+    let key = format!("{}{url}{}", if module { "module " } else { "" }, if json { "\0json" } else { "" });
     shared(engine, site, &key, url.as_str(), module, || {
         // Modules of other sites need their permission, as in `fetch`.
         if module && matches!(url.scheme(), "http" | "https" | "data") {
@@ -178,6 +194,9 @@ pub fn external(engine: &Engine, site: &Site, page: &Url, url: &Url, module: boo
                 return Err(format!("{url}: {}", r.status).into());
             }
             let ct = r.headers.iter().find(|h| h.0 == "content-type").map(|h| h.1.clone()).unwrap_or_default();
+            if json != is_json(&ct) {
+                return Err(format!("{url}: {ct}").into());
+            }
             return Ok(store::Fetched { body: r.body, fresh_for: Duration::from_secs(60), meta: ct });
         }
         let r = engine.net.get(&Request {
@@ -566,16 +585,28 @@ fn request_module(w: &mut World, url: &str) {
         return;
     }
     w.loader.modules.insert(url.into(), Module::Loading);
-    let Ok(u) = Url::parse(url) else { return };
+    let (address, kind) = request_parts(url);
+    let json = kind == Some("json");
+    if kind.is_some() && !json {
+        w.loader.modules.insert(url.into(), Module::Failed("unknown type of module".into()));
+        return;
+    }
+    let Ok(u) = Url::parse(address) else { return };
     let (engine, site, page, name) = (w.engine.clone(), w.page.site.clone(), w.url.clone(), url.to_string());
     w.background(move |tx| {
-        let result = external(&engine, &site, &page, &u, true);
+        let result = fetch_code(&engine, &site, &page, &u, true, json);
         let _ = tx.send(Msg::Module { url: name, result });
     });
 }
 
 /// The address that a name in an `import` means.
 fn module_url(w: &World, name: &str, from: &str) -> Option<String> {
+    let (name, kind) = request_parts(name);
+    let url = plain_module_url(w, name, request_parts(from).0)?;
+    Some(kind.map_or(url.clone(), |k| format!("{url}\0{k}")))
+}
+
+fn plain_module_url(w: &World, name: &str, from: &str) -> Option<String> {
     for (k, v) in &w.loader.imports {
         if k == name {
             return Some(v.clone());
@@ -595,7 +626,15 @@ pub fn module_arrived(vm: &mut Vm, url: String, result: Loaded) {
     let added = match result {
         Ok(code) => {
             world(vm).loader.codes.push(code.clone());
-            vm.enter(|vm| match vm.add_module_code(&url, &code) {
+            let is_data = request_parts(&url).1.is_some();
+            let text = code.source.text.clone();
+            let added = |vm: &mut Vm| {
+                if is_data {
+                    return vm.add_json_module(&url, &text).map(|m| (m, Vec::new()));
+                }
+                vm.add_module_code(&url, &code)
+            };
+            vm.enter(|vm| match added(vm) {
                 Ok((id, names)) => {
                     let mut needs = Vec::new();
                     for n in names {

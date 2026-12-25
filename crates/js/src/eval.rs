@@ -92,6 +92,18 @@ impl Vm {
         self.assign(o, key, v, strict)
     }
 
+    pub(crate) fn get_with_name(&mut self, o: &Value, key: Key, strict: bool) -> Res {
+        let object = self.to_object(o)?;
+        if !self.has(object, key)? {
+            if strict {
+                let name = self.heap.atoms.text(key).to_text();
+                return Err(self.reference_error(&format!("{name} is not defined")));
+            }
+            return Ok(Value::Undefined);
+        }
+        self.get(object, key)
+    }
+
     /// Whether this is the built-in `eval`.
     pub(crate) fn is_eval(&self, f: &Value) -> bool {
         matches!(f, Value::Obj(o) if self.eval == Some(*o))
@@ -105,7 +117,7 @@ impl Vm {
         let Some(s) = &around.scope else { return Ok(Value::Undefined) };
         let hidden = |n: &Name| n.strip_prefix('#').map(Name::from);
         let secrets: Vec<Name> = s.levels.iter().flat_map(|l| &l.names).filter_map(|n| hidden(&n.0)).collect();
-        let source = Source::new("eval", &text.to_text());
+        let source = Source::new("eval", &text.to_source());
         let made = crate::parser::parse_eval(&source.text, s.strict, s.around, &secrets)
             .and_then(|p| crate::compiler::compile_eval(&p, source.clone(), s, around.captures.len()));
         let code: Arc<Code> = made.map_err(|e| self.not_syntax(&e, &source))?;
@@ -129,8 +141,8 @@ impl Vm {
         let code = made.map_err(|e| self.not_syntax(&e, source))?;
         self.declare_globals(&code, true)?;
         let code = self.link(&code, None);
-        let f = self.closure_from(code);
-        self.call(&Value::Obj(f), Value::Undefined, &[])
+        let (f, this) = (self.closure_from(code), Value::Obj(self.global));
+        self.call(&Value::Obj(f), this, &[])
     }
 
     /// An object that only holds variables.

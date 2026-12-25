@@ -708,7 +708,9 @@ impl Parser<'_> {
             '0' if !self.peek().is_some_and(|c| c.is_ascii_digit()) => 0,
             '0'..='7' if !unicode => {
                 let mut v = c as u32 - 48;
-                while let Some(d) = self.peek().and_then(|c| c.to_digit(8)).filter(|d| v * 8 + d < 256) {
+                let more = if v < 4 { 2 } else { 1 };
+                for _ in 0..more {
+                    let Some(d) = self.peek().and_then(|c| c.to_digit(8)) else { break };
                     v = v * 8 + d;
                     self.pos += 1;
                 }

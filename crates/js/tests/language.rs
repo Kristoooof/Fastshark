@@ -778,6 +778,79 @@ fn binary_data() {
 }
 
 #[test]
+fn eval_and_old_habits() {
+    check(&[
+        ("function f() { var a = 1; eval('var b = a + 1; a = 5'); return a + ',' + b } f()", "5,2"),
+        ("function f() { 'use strict'; eval('var b = 1'); return typeof b } f()", "undefined"),
+        ("function f(a = eval('var x = 2; x'), b = x) { return a + b } f()", "4"),
+        ("function f() { let a = 1; { let a = 2; return eval('() => a++')() + eval('a') } } f()", "5"),
+        ("(0, eval)('var made = 3'); delete globalThis.made + ',' + typeof made", "true,undefined"),
+        ("class A { #x = 4; get(s) { return eval(s) } } new A().get('this.#x')", "4"),
+        ("typeof f + (() => { { function f() {} } return typeof f })() + typeof f", "undefinedfunctionundefined"),
+        ("{ function g() { return 1 } } g()", "1"),
+        (
+            "function f(a, b) { arguments[0] = 7; b = 8; return [a, arguments[1], arguments.length].join() } f(1, 2)",
+            "7,8,2",
+        ),
+        ("function f(a) { a = 2; delete arguments[0]; a = 3; return arguments[0] } f(1)", "undefined"),
+        ("function f(a) { 'use strict'; a = 2; return arguments[0] } f(1)", "1"),
+        ("var o = {x: 1}; with (o) { x = (delete o.x, 2) } o.x + ',' + typeof x", "2,undefined"),
+        ("var o = {m() { return this === o }}; with (o) { m() }", "true"),
+        ("try { (function () { 'use strict'; missing = 1 })() } catch (e) { e.name }", "ReferenceError"),
+        ("try { f() = 1; function f() {} } catch (e) { e.name }", "ReferenceError"),
+        ("eval('1; do { 2; break } while (0)')", "2"),
+        ("eval('1; if (0) 2')", "undefined"),
+        (
+            "function* g() { try { [{}[yield]] = i } finally { log.push('f') } } var log = [], i = {[Symbol.iterator]: () => ({return() { log.push('r'); return {} }})}; var x = g(); x.next(); x.return(3).value + log.join()",
+            "3r,f",
+        ),
+        (
+            "var log = [], o = {get [(log.push('k'), 'a')]() { log.push('g'); return 1 }}; ({[(log.push('n'), 'a')]: (log.push('t'), o).b} = o); log.join() + o.b",
+            "k,n,t,g1",
+        ),
+        ("new Function('a', 'b', 'return a * b')(3, 4)", "12"),
+        ("try { new Function('/*', '*/){') } catch (e) { e.name }", "SyntaxError"),
+        ("(function f(a) {}).toString() + new Function('x', 'y')", "function f(a) {}function anonymous(x\n) {\ny\n}"),
+    ]);
+}
+
+#[test]
+fn giving_things_back() {
+    check(&[
+        (
+            "var log = []; const r = n => ({[Symbol.dispose]() { log.push(n) }}); { using a = r(1), b = r(2), c = null; log.push(0) } log.join()",
+            "0,2,1",
+        ),
+        (
+            "var log = []; const r = n => ({[Symbol.dispose]() { log.push(n) }}); function f() { using a = r(1); return log.push('b') } f() + log.join()",
+            "1b,1",
+        ),
+        (
+            "var log = []; const r = n => ({[Symbol.dispose]() { log.push(n) }}); for (using x of [r(1), r(2)]) { if (log.length) break; log.push('b') } log.join()",
+            "b,1,2",
+        ),
+        (
+            "const r = n => ({[Symbol.dispose]() { throw n }}); try { using a = r(1), b = r(2); throw 3 } catch (e) { [e.name, e.error, e.suppressed.error, e.suppressed.suppressed].join() }",
+            "SuppressedError,1,2,3",
+        ),
+        ("try { using a = {} } catch (e) { e.name }", "TypeError"),
+        ("var using = 1, of = [5]; for (using of of) ; using", "5"),
+        (
+            "var log = [], out; const r = n => ({async [Symbol.asyncDispose]() { await 0; log.push(n) }}); (async () => { { await using a = r(1), b = {[Symbol.dispose]() { log.push(2) }}; log.push(0) } out = log.join() })()",
+            "0,2,1",
+        ),
+        (
+            "var log = [], s = new DisposableStack(); s.defer(() => log.push('d')); s.adopt(4, v => log.push(v)); var t = s.move(); t.dispose(); s.disposed + ',' + t.disposed + log.join()",
+            "true,true4,d",
+        ),
+        (
+            "var out, s = new AsyncDisposableStack(); s.defer(async () => { throw 1 }); s.defer(() => { throw 2 }); s.disposeAsync().catch(e => out = e.error + ',' + e.suppressed)",
+            "1,2",
+        ),
+    ]);
+}
+
+#[test]
 fn garbage_is_collected() {
     check(&[
         (

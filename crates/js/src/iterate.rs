@@ -44,7 +44,11 @@ impl Vm {
         if !matches!(i, Value::Obj(_)) {
             return Err(self.type_error("Result of the Symbol.iterator method is not an object"));
         }
-        let next = self.get_v(&i, k::NEXT)?;
+        let mut next = self.get_v(&i, k::NEXT)?;
+        if next.is_undefined() {
+            // That would mean that the iterator has ended.
+            next = Value::Null;
+        }
         if from_sync {
             return Ok(self.wait_for_values(i, next));
         }
@@ -122,49 +126,15 @@ impl Vm {
 
     /// `for await` over an ordinary iterator waits for every value.
     fn wait_for_values(&mut self, i: Value, next: Value) -> (Value, Value) {
-        fn step(vm: &mut Vm, c: Call) -> Res {
-            let Kind::Native(n) = vm.heap.kind(c.callee) else { return Ok(Value::Undefined) };
-            let (i, f) = (n.data[0].clone(), n.data[1].clone());
-            let p = vm.new_promise();
-            let r = vm.call(&f, i, &[]).and_then(|r| {
-                let done = vm.get_v(&r, k::DONE)?.truthy();
-                let v = vm.get_v(&r, k::VALUE)?;
-                Ok((vm.to_promise(v)?, done))
-            });
-            match r {
-                Ok((v, done)) => {
-                    let wrap = vm.native_with(
-                        "",
-                        1,
-                        |vm, c| {
-                            let Kind::Native(n) = vm.heap.kind(c.callee) else { return Ok(Value::Undefined) };
-                            let done = n.data[0].truthy();
-                            let v = vm.arg(c, 0);
-                            Ok(vm.step_object(v, done))
-                        },
-                        vec![Value::Bool(done)],
-                    );
-                    let wrap = Some(wrap);
-                    let r = Reaction::Then {
-                        fulfilled: wrap,
-                        rejected: None,
-                        resolve: None,
-                        reject: None,
-                        promise: Some(p),
-                    };
-                    vm.react(v, r);
-                }
-                Err(e) => vm.reject_promise(p, e),
-            }
-            Ok(Value::Obj(p))
-        }
         let o = self.plain_object();
-        let next = self.native_with("next", 0, step, vec![i.clone(), next]);
-        if let Ok(f) = self.get_v(&i, k::RETURN)
-            && self.is_callable(&f)
-        {
-            let f = self.native_with("return", 0, step, vec![i, f]);
-            self.define_hidden(o, k::RETURN, Value::Obj(f));
+        let data = vec![i, next];
+        let next = self.native_with("next", 1, |vm, c| wrapped_step(vm, c, 0), data.clone());
+        for (key, name, f) in [
+            (k::RETURN, "return", (|vm, c| wrapped_step(vm, c, 2)) as Native),
+            (k::THROW, "throw", |vm, c| wrapped_step(vm, c, 1)),
+        ] {
+            let f = self.native_with(name, 1, f, data.clone());
+            self.define_hidden(o, key, Value::Obj(f));
         }
         (Value::Obj(o), Value::Obj(next))
     }
@@ -267,6 +237,10 @@ impl Vm {
                 (Some(Known::GeneratorNext), Kind::Generator(g)) if g.frame.is_some() => {
                     self.breathe()?;
                     let v = self.resume(*i, 0, Value::Undefined)?;
+                    if self.stopped == Stop::Result {
+                        let done = self.get_v(&v, k::DONE)?.truthy();
+                        return if done { Ok(None) } else { self.get_v(&v, k::VALUE).map(Some) };
+                    }
                     return Ok((self.stopped == Stop::Yield).then_some(v));
                 }
                 _ => {}
@@ -470,4 +444,67 @@ impl Vm {
             _ => self.call(next, i.clone(), std::slice::from_ref(v)),
         }
     }
+}
+
+/// Passes a request on to an ordinary iterator and waits for the value.
+fn wrapped_step(vm: &mut Vm, c: Call, mode: i32) -> Res {
+    let Kind::Native(n) = vm.heap.kind(c.callee) else { return Ok(Value::Undefined) };
+    let (i, next) = (n.data[0].clone(), n.data[1].clone());
+    let args = vm.args(c).to_vec();
+    let p = vm.new_promise();
+    if let Err(e) = wrapped_request(vm, &i, &next, &args, mode, p) {
+        vm.reject_promise(p, e);
+    }
+    Ok(Value::Obj(p))
+}
+
+fn wrapped_request(vm: &mut Vm, i: &Value, next: &Value, args: &[Value], mode: i32, p: Obj) -> Res<()> {
+    let r = match mode {
+        0 => vm.call(next, i.clone(), args)?,
+        mode => {
+            let f = vm.get_v(i, if mode == 1 { k::THROW } else { k::RETURN })?;
+            if f.is_nullish() {
+                if mode == 1 {
+                    vm.close_iterator(i)?;
+                    return Err(vm.type_error("The iterator does not provide a 'throw' method"));
+                }
+                let r = vm.step_object(args.first().cloned().unwrap_or_default(), true);
+                vm.resolve_promise(p, r);
+                return Ok(());
+            }
+            vm.call(&f, i.clone(), args)?
+        }
+    };
+    if !matches!(r, Value::Obj(_)) {
+        return Err(vm.type_error("Iterator result is not an object"));
+    }
+    let done = vm.get_v(&r, k::DONE)?.truthy();
+    let v = vm.get_v(&r, k::VALUE)?;
+    // Errors of the value end an iterator that could go on.
+    let closes = !done && mode != 2;
+    let v = match vm.to_promise(v) {
+        Ok(v) => v,
+        Err(e) => {
+            if closes {
+                let _ = vm.close_iterator(i);
+            }
+            return Err(e);
+        }
+    };
+    let give = |vm: &mut Vm, c: Call| {
+        let Kind::Native(n) = vm.heap.kind(c.callee) else { return Ok(Value::Undefined) };
+        let (done, v) = (n.data[0].truthy(), vm.arg(c, 0));
+        Ok(vm.step_object(v, done))
+    };
+    let close = |vm: &mut Vm, c: Call| {
+        let Kind::Native(n) = vm.heap.kind(c.callee) else { return Ok(Value::Undefined) };
+        let i = n.data[0].clone();
+        let e = vm.arg(c, 0);
+        let _ = vm.close_iterator(&i);
+        Err(e)
+    };
+    let fulfilled = Some(vm.native_with("", 1, give, vec![Value::Bool(done)]));
+    let rejected = closes.then(|| vm.native_with("", 1, close, vec![i.clone()]));
+    vm.react(v, Reaction::Then { fulfilled, rejected, resolve: None, reject: None, promise: Some(p) });
+    Ok(())
 }

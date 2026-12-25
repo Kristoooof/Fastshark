@@ -17,7 +17,7 @@ pub mod heap;
 mod iterate;
 pub mod jit;
 pub mod lexer;
-mod module;
+pub mod module;
 pub mod object;
 pub mod parser;
 pub mod pieces;

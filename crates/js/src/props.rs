@@ -140,13 +140,13 @@ impl Vm {
                     return Ok(Some(Slot { value, flags: Flags::ALL }));
                 }
             }
-            (Kind::Arguments(_), _) => {
-                let found = self.heap.find(o, key);
-                return Ok(found.map(|s| Slot { value: crate::eval::unshared(self, s.value), flags: s.flags }));
-            }
             _ => {}
         }
-        Ok(self.heap.find(o, key))
+        let mut found = self.heap.find(o, key);
+        if let Some(Slot { value: v @ Value::Cell(_), .. }) = &mut found {
+            *v = crate::eval::unshared(self, v.clone());
+        }
+        Ok(found)
     }
 
     /// Arrays with far more length than elements keep it here.
@@ -288,6 +288,11 @@ impl Vm {
         while let Some(o) = at {
             if let Kind::Proxy(..) = self.heap.kind(o) {
                 return self.proxy_has(o, key);
+            }
+            if let Kind::Namespace(names) = self.heap.kind(o)
+                && names.iter().any(|n| n.0 == key)
+            {
+                return Ok(true);
             }
             if self.get_own(o, key)?.is_some() {
                 return Ok(true);
@@ -501,6 +506,14 @@ impl Vm {
             return self.add_own(o, key, v, flags);
         };
         let was_accessor = matches!(old.value, Value::Accessor(..));
+        if matches!(self.heap.kind(o), Kind::Namespace(_)) && !self.is_symbol(key) {
+            // Nothing can be changed; only what is so already may be asked for.
+            return Ok(d.configurable != Some(true)
+                && d.enumerable != Some(false)
+                && d.writable != Some(false)
+                && !d.is_accessor()
+                && d.value.as_ref().is_none_or(|v| v.same_value(&old.value)));
+        }
         if !old.flags.has(Flags::CONFIGURABLE) {
             let same = |a: Option<bool>, f: Flags| a.is_none_or(|a| a == old.flags.has(f));
             if d.configurable == Some(true) || !same(d.enumerable, Flags::ENUMERABLE) {
@@ -597,6 +610,7 @@ impl Vm {
     pub fn delete(&mut self, o: Obj, key: Key) -> Res<bool> {
         let hook = match self.heap.kind(o) {
             Kind::Proxy(..) => return self.proxy_delete(o, key),
+            Kind::Namespace(names) if names.iter().any(|n| n.0 == key) => return Ok(false),
             Kind::Host(c, _) => c.delete,
             _ => None,
         };

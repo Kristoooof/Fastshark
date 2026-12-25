@@ -44,6 +44,17 @@ pub enum Value {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CellId(pub u32);
 
+const FIRST_HALF: u32 = 0x10_F800;
+
+fn half(unit: u16) -> char {
+    char::from_u32(FIRST_HALF + u32::from(unit) - 0xD800).unwrap_or(char::REPLACEMENT_CHARACTER)
+}
+
+/// The half of a character that `c` stands for in a source text.
+pub fn half_of(c: char) -> Option<u16> {
+    (c as u32).checked_sub(FIRST_HALF).map(|n| 0xD800 + n as u16)
+}
+
 /// `document.all`: an odd number that says it is `undefined`, but is not the
 /// same. Pages only compare with it, to find out about very old browsers.
 pub const ALL_BITS: u64 = 0x7FF8_0000_0000_0A11;
@@ -94,7 +105,7 @@ impl Value {
     pub fn strict_eq(&self, o: &Value) -> bool {
         match (self, o) {
             (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
-            (Value::Num(a), Value::Num(b)) => a == b,
+            (Value::Num(a), Value::Num(b)) => a == b || self.is_all() && o.is_all(),
             (Value::Str(a), Value::Str(b)) => a == b,
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Obj(a), Value::Obj(b)) => a == b,
@@ -563,6 +574,32 @@ impl Str {
             Flat::Latin(b) => b.iter().map(|c| *c as char).collect(),
             Flat::Wide(b) => String::from_utf16_lossy(b),
         }
+    }
+
+    /// Text for the parser. Halves of characters, which such text cannot have,
+    /// become characters that nobody uses.
+    pub fn to_source(&self) -> String {
+        match self.flat() {
+            Flat::Latin(_) => self.to_text(),
+            Flat::Wide(b) => char::decode_utf16(b.iter().copied())
+                .map(|c| c.unwrap_or_else(|e| half(e.unpaired_surrogate())))
+                .collect(),
+        }
+    }
+
+    /// The way back.
+    pub fn from_source(s: &str) -> Str {
+        if s.is_ascii() || !s.chars().any(|c| half_of(c).is_some()) {
+            return Str::new(s);
+        }
+        let mut out = Vec::new();
+        for c in s.chars() {
+            match half_of(c) {
+                Some(u) => out.push(u),
+                None => out.extend_from_slice(c.encode_utf16(&mut [0; 2])),
+            }
+        }
+        Str::from_units(&out)
     }
 
     pub fn is(&self, s: &str) -> bool {

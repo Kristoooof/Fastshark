@@ -485,6 +485,9 @@ pub enum Kind {
 pub enum Tag {
     /// The iterator of `matchAll`: pattern, text, global and Unicode.
     Matches,
+    /// `DisposableStack`: the list, and something more once it is closed.
+    Disposer,
+    AsyncDisposer,
 }
 
 impl Kind {

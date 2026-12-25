@@ -545,6 +545,9 @@ impl Parser<'_> {
             return self.fail("eval and arguments cannot be redefined");
         }
         let t = self.advance()?;
+        if t.is_word && &*t.name == "await" {
+            self.last_await = Some(t.start);
+        }
         Ok((t.name, t.start))
     }
 
@@ -736,6 +739,14 @@ impl Parser<'_> {
                 self.semicolon()?;
                 Ok(v)
             }
+            "using" | "await" if declarations && self.starts_using()? => {
+                if self.depth <= 1 && !self.module && !self.in_function {
+                    return self.fail("using is not allowed at the top of a script");
+                }
+                let v = self.using()?;
+                self.semicolon()?;
+                Ok(v)
+            }
             "function" | "async" if &*name == "function" || self.async_function()? => {
                 // Old scripts may have simple ones in more places.
                 let old = !self.strict && matches!(spot, Spot::Branch | Spot::Label(_));
@@ -889,6 +900,34 @@ impl Parser<'_> {
             || next.t == T::Name && (next.escaped || !matches!(&*next.name, "in" | "instanceof")))
     }
 
+    /// `using name` or `await using name`, all in one line.
+    fn starts_using(&mut self) -> Result<bool> {
+        let (first, second) = (self.peek()?, self.lexer.peek_second());
+        let mut words = [Some(self.tok.clone()), Some(first), second].into_iter().flatten().peekable();
+        if self.at_word("await") {
+            if !self.in_async {
+                return Ok(false);
+            }
+            words.next();
+        }
+        let is_using = |t: &Token| t.t == T::Name && !t.escaped && &*t.name == "using";
+        let starts = words.next().is_some_and(|t| is_using(&t) && (is_using(&self.tok) || !t.newline));
+        Ok(starts
+            && words.next().is_some_and(|t| {
+                t.t == T::Name && !t.newline && (t.escaped || !is_reserved(&t.name) || &*t.name == "await")
+            }))
+    }
+
+    fn using(&mut self) -> Result<StmtKind> {
+        let mut kind = VarKind::Using;
+        if self.at_word("await") {
+            self.last_pause = Some(self.tok.start);
+            self.advance()?;
+            kind = VarKind::AwaitUsing;
+        }
+        self.variables(kind)
+    }
+
     fn async_function(&mut self) -> Result<bool> {
         let next = self.peek()?;
         Ok(next.t == T::Name && !next.escaped && !next.newline && &*next.name == "function")
@@ -898,7 +937,12 @@ impl Parser<'_> {
         self.advance()?;
         let mut out = Vec::new();
         loop {
-            let target = self.pattern()?;
+            let target = if matches!(kind, VarKind::Using | VarKind::AwaitUsing) {
+                let (n, pos) = self.binding_name()?;
+                Pattern::Name(n, pos)
+            } else {
+                self.pattern()?
+            };
             if kind != VarKind::Var {
                 let mut names = Vec::new();
                 bound_names(&target, &mut names);
@@ -909,7 +953,8 @@ impl Parser<'_> {
             let value = if self.eat(T::Assign)? { Some(self.assignment_checked()?) } else { None };
             // The head of a `for … of` has no values.
             let each = self.at_word("of") || self.at_word("in");
-            if value.is_none() && !each && (kind == VarKind::Const || !matches!(target, Pattern::Name(..))) {
+            let needs_value = !matches!(kind, VarKind::Var | VarKind::Let);
+            if value.is_none() && !each && (needs_value || !matches!(target, Pattern::Name(..))) {
                 return self.fail("missing initial value");
             }
             out.push((target, value));
@@ -934,10 +979,18 @@ impl Parser<'_> {
                 "var" => Some(VarKind::Var),
                 "const" => Some(VarKind::Const),
                 "let" if self.starts_declaration()? => Some(VarKind::Let),
+                "using" if self.starts_using()? => {
+                    // `for (using of list)` uses a variable of that name.
+                    let of = self.peek()?;
+                    let is_name = &*of.name == "of" && self.lexer.peek_second().is_none_or(|t| t.t != T::Assign);
+                    (!is_name).then_some(VarKind::Using)
+                }
+                "await" if self.starts_using()? => Some(VarKind::AwaitUsing),
                 _ => None,
             };
             let old = std::mem::replace(&mut self.no_in, true);
             let first = match kind {
+                Some(VarKind::Using | VarKind::AwaitUsing) => self.using(),
                 Some(k) => self.variables(k),
                 None => self.raw_expression().map(StmtKind::Expr),
             };
@@ -952,6 +1005,9 @@ impl Parser<'_> {
             if let Some(each) = each {
                 let mut first_value = None;
                 let head = match first {
+                    StmtKind::Var(VarKind::Using | VarKind::AwaitUsing, _) if each == Each::In => {
+                        return self.fail("invalid head of a for loop");
+                    }
                     StmtKind::Var(k, mut d) if d.len() == 1 && d[0].1.is_none() => ForHead::Declare(k, d.remove(0).0),
                     // An old habit: `for (var i = 0 in o)`.
                     StmtKind::Var(VarKind::Var, mut d)
@@ -1034,6 +1090,9 @@ impl Parser<'_> {
             while !self.at(T::RBrace) && !self.at_word("case") && !self.at_word("default") {
                 body.push(self.statement(Spot::List)?);
             }
+            if body.iter().any(|s| matches!(s.kind, StmtKind::Var(VarKind::Using | VarKind::AwaitUsing, _))) {
+                return self.fail("using needs a block here");
+            }
             cases.push((test, body));
         }
         self.switches -= 1;
@@ -1044,8 +1103,38 @@ impl Parser<'_> {
 
     fn module_source(&mut self) -> Result<Name> {
         let t = self.expect(T::Str)?;
+        let kind = if self.at_word("with") { self.attributes()? } else { None };
         self.semicolon()?;
-        to_name(&t.units).map_or_else(|| self.fail("invalid module name"), Ok)
+        let Some(name) = to_name(&t.units) else { return self.fail("invalid module name") };
+        // See `module::request_parts`.
+        Ok(kind.map_or(name.clone(), |k| format!("{name}\0{k}").into()))
+    }
+
+    /// `with {type: "json"}`
+    fn attributes(&mut self) -> Result<Option<Name>> {
+        self.advance()?;
+        self.expect(T::LBrace)?;
+        let (mut all, mut wrong): (Vec<Name>, _) = (Vec::new(), None);
+        let mut kind = None;
+        while !self.eat(T::RBrace)? {
+            let key = self.module_name()?;
+            self.expect(T::Colon)?;
+            let value = to_name(&self.expect(T::Str)?.units).unwrap_or_default();
+            if all.contains(&key) {
+                return self.fail(format!("'{key}' is named twice"));
+            }
+            if &*key == "type" {
+                kind = Some(value)
+            } else {
+                wrong = Some(key.clone())
+            }
+            all.push(key);
+            if !self.at(T::RBrace) {
+                self.expect(T::Comma)?;
+            }
+        }
+        // Unknown ones are found out when the module is wanted.
+        Ok(wrong.map(|w| format!("?{w}").into()).or(kind))
     }
 
     /// A name in braces: any word or a string.
@@ -1136,11 +1225,8 @@ impl Parser<'_> {
         let is_async = self.at_word("async") && self.async_function()?;
         if self.at_word("function") || is_async {
             let f = self.function_declaration(true)?;
-            if f.name.is_some() {
-                let pos = self.tok.start;
-                return Ok(StmtKind::ExportDefault(Expr::Function(f))).map(|k| hoist_default(k, pos));
-            }
-            return Ok(StmtKind::ExportDefault(Expr::Function(f)));
+            let pos = self.tok.start;
+            return Ok(hoist_default(StmtKind::ExportDefault(Expr::Function(f)), pos));
         }
         if self.at_word("class") {
             return Ok(StmtKind::ExportDefault(Expr::Class(Box::new(self.class()?))));
@@ -1224,7 +1310,7 @@ impl Parser<'_> {
     fn to_pattern(&self, e: Expr) -> Result<Pattern> {
         match e {
             Expr::Paren(e) => match *e {
-                Expr::Ident(..) | Expr::Member { .. } => self.to_pattern(*e),
+                Expr::Ident(..) | Expr::Member { .. } | Expr::Call { .. } | Expr::Eval(_) => self.to_pattern(*e),
                 _ => self.fail("this cannot be assigned"),
             },
             Expr::Ident(n, pos) => {
@@ -1234,6 +1320,8 @@ impl Parser<'_> {
                 Ok(Pattern::Name(n, pos))
             }
             Expr::Member { .. } => Ok(Pattern::Member(e)),
+            // Old scripts find out when they get there.
+            Expr::Call { optional: false, .. } | Expr::Eval(_) if !self.strict => Ok(Pattern::Member(e)),
             Expr::Array(items) => {
                 let (n, mut out) = (items.len(), Vec::with_capacity(items.len()));
                 for (i, item) in items.into_iter().enumerate() {
@@ -1304,12 +1392,12 @@ impl Parser<'_> {
         let mut name = None;
         if self.at(T::Name) {
             // The name of an expression belongs to the function itself.
-            let outer = (self.in_async, self.in_generator);
+            let outer = (self.in_async, self.in_generator, self.in_static);
             if !declaration {
-                (self.in_async, self.in_generator) = (is_async, is_generator);
+                (self.in_async, self.in_generator, self.in_static) = (is_async, is_generator, false);
             }
             name = Some(self.binding_name()?.0);
-            (self.in_async, self.in_generator) = outer;
+            (self.in_async, self.in_generator, self.in_static) = outer;
         }
         self.function_rest(name, FunctionKind::Normal, is_async, is_generator, start)
     }
@@ -1331,6 +1419,7 @@ impl Parser<'_> {
         let no_in = std::mem::replace(&mut self.no_in, false);
         let old = (self.in_function, self.in_async, self.in_generator);
         (self.in_function, self.in_async, self.in_generator) = (true, is_async, is_generator);
+        self.in_static = false;
         let r = self.nested(f);
         (self.in_function, self.in_async, self.in_generator) = old;
         (self.labels, self.loops, self.switches) = (labels, loops, switches);
@@ -1541,7 +1630,10 @@ impl Parser<'_> {
                 Ok(to_name(&units).map_or(Key::Units(units), Key::Named))
             }
             T::Num => Ok(Key::Num(self.advance()?.num)),
-            T::BigInt => Ok(Key::Named(self.advance()?.name)),
+            T::BigInt => {
+                let n = crate::bigint::BigInt::parse(&self.advance()?.name).unwrap_or_default();
+                Ok(Key::Named(n.to_string_radix(10).into()))
+            }
             T::LBracket => {
                 self.advance()?;
                 let e = self.with_in(Self::assignment_checked)?;
@@ -1580,6 +1672,11 @@ impl Parser<'_> {
             }
             if !self.at(T::RBrace) {
                 self.expect(T::Comma)?;
+                if let Some(Prop::Spread(e)) = out.last_mut() {
+                    // No pattern has anything after its rest.
+                    let inner = std::mem::replace(e, Expr::Null);
+                    *e = Expr::Paren(Box::new(Expr::Paren(Box::new(inner))));
+                }
             }
         }
         Ok(Expr::Object(out))
@@ -1810,7 +1907,9 @@ impl Parser<'_> {
         }
         if self.at_word("async") {
             let next = self.peek()?;
-            if next.t == T::Name && !next.newline && &*next.name != "function" && !is_reserved(&next.name) {
+            // `for (async of list)` uses a variable of that name.
+            let of = &*next.name == "of" && self.lexer.peek_second().is_none_or(|t| t.t != T::Arrow);
+            if next.t == T::Name && !next.newline && !of && &*next.name != "function" && !is_reserved(&next.name) {
                 self.advance()?;
                 if &*self.tok.name == "await" || !self.is_binding() {
                     return self.unexpected();
@@ -1832,6 +1931,11 @@ impl Parser<'_> {
                     if matches!(&*callee, Expr::Ident(n, pos) if &**n == "async"
                         && self.lexer.source()[*pos as usize..].starts_with("async")) =>
                 {
+                    let text = &self.lexer.source()[start as usize..];
+                    let head = text.split('(').next().unwrap_or_default();
+                    if head.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+                        return self.unexpected();
+                    }
                     self.arrow(args, true, start)?
                 }
                 _ => return self.unexpected(),
@@ -1846,15 +1950,23 @@ impl Parser<'_> {
             self.cover = outer.or(self.cover);
             return Ok(left);
         };
+        // `(f) = function () {}` gives no name.
+        let nameless = matches!(&left, Expr::Paren(e) if matches!(**e, Expr::Ident(..)));
         let target = if op == AssignOp::Plain {
             self.cover = None;
             self.to_pattern(left)?
         } else {
             self.simple_target(left)?
         };
+        if matches!(op, AssignOp::Logical(_))
+            && matches!(&target, Pattern::Member(e) if !matches!(e, Expr::Member { .. }))
+        {
+            return self.fail("this cannot be assigned");
+        }
         let pos = self.advance()?.start;
         let value = self.assignment()?;
         self.cover = outer.or(self.cover);
+        let value = if nameless { Expr::Paren(Box::new(value)) } else { value };
         Ok(Expr::Assign(op, Box::new(target), Box::new(value), pos))
     }
 
@@ -1975,10 +2087,16 @@ impl Parser<'_> {
         self.with_in(|p| {
             let mut out = Vec::new();
             while !p.eat(T::RParen)? {
-                out.push(if p.eat(T::Ellipsis)? { Expr::Spread(Box::new(p.assignment()?)) } else { p.assignment()? });
+                let spread = p.eat(T::Ellipsis)?;
+                let mut e = p.assignment()?;
                 if !p.at(T::RParen) {
                     p.expect(T::Comma)?;
+                    if spread && p.at(T::RParen) {
+                        // Parameters have nothing after their rest.
+                        e = Expr::Paren(Box::new(Expr::Paren(Box::new(e))));
+                    }
                 }
+                out.push(if spread { Expr::Spread(Box::new(e)) } else { e });
             }
             Ok(out)
         })
@@ -2006,6 +2124,9 @@ impl Parser<'_> {
                 T::Dot => {
                     self.advance()?;
                     let key = self.member_name()?;
+                    if matches!((&e, &key), (Expr::Super, Key::Private(_))) {
+                        return self.unexpected();
+                    }
                     e = Expr::Member { object: Box::new(e), key, optional: false, pos };
                 }
                 T::Optional if calls => {
@@ -2037,7 +2158,8 @@ impl Parser<'_> {
                     }
                     e = Expr::Call { callee: Box::new(e), args, optional: false, pos };
                 }
-                T::Template if !chain => {
+                T::Template if chain => return self.unexpected(),
+                T::Template => {
                     let (quasis, values) = self.template()?;
                     e = Expr::Tagged(Box::new(e), quasis, values);
                 }
@@ -2079,9 +2201,12 @@ impl Parser<'_> {
             }
             return Ok(Expr::NewTarget);
         }
+        if self.at_word("import") && self.peek()?.t == T::LParen {
+            return self.unexpected();
+        }
         let callee = if self.at_word("new") { self.nested(Self::new_expression)? } else { self.primary()? };
         let callee = self.suffixes(callee, false)?;
-        if matches!(callee, Expr::ArrowParams(_) | Expr::Import(_)) {
+        if matches!(callee, Expr::ArrowParams(_)) {
             return self.unexpected();
         }
         if self.at(T::Optional) {
@@ -2164,9 +2289,13 @@ impl Parser<'_> {
                         }
                         self.expect(T::LParen)?;
                         let source = self.with_in(Self::assignment_checked)?;
-                        self.eat(T::Comma)?;
+                        let mut options = None;
+                        if self.eat(T::Comma)? && !self.at(T::RParen) {
+                            options = Some(Box::new(self.with_in(Self::assignment_checked)?));
+                            self.eat(T::Comma)?;
+                        }
                         self.expect(T::RParen)?;
-                        return Ok(Expr::Import(Box::new(source)));
+                        return Ok(Expr::Import(Box::new(source), options));
                     }
                     _ => return self.identifier(),
                 };
@@ -2362,7 +2491,7 @@ mod tests {
             "({a = 1})",
             "f({a = 1})",
             "1 = 2",
-            "a() = 1",
+            "'use strict'; a() = 1",
             "a++ = 1",
             "() + 1",
             "(a,)",

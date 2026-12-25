@@ -212,6 +212,7 @@ fn scripts_and_requests() {
         "<!doctype html><script src=/one.js></script><script defer src=/defer.js></script><script type=module>
          import {{ x, up }} from './m.js'; import * as all from '/m.js'; up(); console.log('module', x, all.x, import.meta.url.length > 9);
          const lazy = await import('./n.js'); console.log('lazy', lazy.default);
+         const data = await import('/json', {{ with: {{ type: 'json' }} }}); console.log('data', data.default.a, (await import('/json').catch(e => e.name)));
          const get = async (u, o) => {{ try {{ const r = await fetch(u, o); return [r.status, r.type, await r.text()].join(' '); }} catch (e) {{ return e.name; }} }};
          console.log('own', await get('/data'));
          console.log('posted', await get('/echo', {{ method: 'POST', body: new URLSearchParams({{ a: 'ű' }}) }}));
@@ -254,6 +255,7 @@ fn scripts_and_requests() {
         "m",
         "module 2 2 true",
         "lazy n",
+        "data 5 TypeError",
         "content",
         "own 200 basic data",
         "posted 200 basic application/x-www-form-urlencoded;charset=UTF-8 a=%C5%B1",

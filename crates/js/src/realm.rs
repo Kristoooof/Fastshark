@@ -29,12 +29,13 @@ names! {
     PREVENT_EXTENSIONS "preventExtensions" GET_OWN_PROPERTY_DESCRIPTOR "getOwnPropertyDescriptor"
     DEFINE_PROPERTY "defineProperty" EXEC "exec" FLAGS "flags" SOURCE "source" GLOBAL "global" UNICODE "unicode"
     PROMISE "promise" REJECT "reject" STATUS "status" REASON "reason" JOIN "join" ADD "add" SIZE "size" KEYS "keys"
-    URL "url" ARGUMENTS "arguments" CALLER "caller" SPARSE "\0length"
+    URL "url" ARGUMENTS "arguments" CALLER "caller" ERROR "error" SUPPRESSED "suppressed" SPARSE "\0length"
     ;
     ITERATOR "Symbol.iterator" ASYNC_ITERATOR "Symbol.asyncIterator" HAS_INSTANCE "Symbol.hasInstance"
     TO_PRIMITIVE "Symbol.toPrimitive" TO_STRING_TAG "Symbol.toStringTag" SPECIES "Symbol.species"
     IS_CONCAT_SPREADABLE "Symbol.isConcatSpreadable" UNSCOPABLES "Symbol.unscopables" MATCH "Symbol.match"
     MATCH_ALL "Symbol.matchAll" REPLACE "Symbol.replace" SEARCH "Symbol.search" SPLIT "Symbol.split"
+    DISPOSE "Symbol.dispose" ASYNC_DISPOSE "Symbol.asyncDispose"
 }
 
 /// Prototypes of built-in objects.
@@ -56,6 +57,9 @@ pub enum Proto {
     EvalError,
     UriError,
     AggregateError,
+    SuppressedError,
+    DisposableStack,
+    AsyncDisposableStack,
     Date,
     RegExp,
     Map,

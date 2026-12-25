@@ -483,18 +483,22 @@ pub fn effect(op: Op) -> Option<(usize, usize)> {
         SetGlobal(_) | InitGlobal(_) => (1, 0),
         ToList => (1, 1),
         GetIndexMethod | NameFunction(_) => (2, 2),
-        Delete | In | Instanceof | GetPrivate | HasPrivate | Append | AppendAll | DefineProp(_) | SetProto
+        Delete | In | Instanceof | GetPrivate | HasPrivate | Import | Append | AppendAll | DefineProp(_) | SetProto
         | CopyProps | InitFields | Eq | Ne => (2, 1),
         GetSuper | SetPrivate | AddPrivate | AddPrivateMethod(_) | DefineIndex | DefineMethod(..) | IterCloseUnder
         | IterCloseQuiet => (3, 1),
         SetSuper => (4, 1),
         NewArray(n) | Concat(n) => (n as usize, 1),
-        AppendHole | CopyRest | RequireObject | ToKey | Typeof | ForInStart | Import => (1, 1),
+        AppendHole | CopyRest | RequireObject | ToKey | Typeof | ForInStart | GetWith(_) | CheckResult
+        | ThrowReference => (1, 1),
         SuperCall(n) => (n as usize + 2, 1),
         SuperCallSpread => (3, 1),
         Class(..) | GetIterator | Iterate | GetAsyncIterator | WithFind(_) => (1, 2),
         SetFields => (3, 2),
-        IterStep | IterRest | IterCall | AsyncIterClose => (2, 3),
+        SuperBase => (3, 3),
+        BaseKey => (2, 2),
+        SetHome => (3, 3),
+        IterStep | IterRest | IterCall => (2, 3),
         IterClose => (2, 0),
         _ => return None,
     })

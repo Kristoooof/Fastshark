@@ -47,7 +47,7 @@ fn lexical_names(body: &[Stmt], out: &mut Vec<Name>) {
     for s in body {
         let s = if let StmtKind::ExportDeclaration(d) = &s.kind { d } else { s };
         match &s.kind {
-            StmtKind::Var(VarKind::Let | VarKind::Const, d) => d.iter().for_each(|(p, _)| bound_names(p, out)),
+            StmtKind::Var(k, d) if k.is_lexical() => d.iter().for_each(|(p, _)| bound_names(p, out)),
             StmtKind::Class(c) => out.extend(c.name.clone()),
             StmtKind::Function(f) => out.extend(f.name.clone()),
             _ => {}
@@ -190,7 +190,9 @@ impl Walk {
             }
             StmtKind::ForEach { head, object, body, .. } => {
                 let mut names = Vec::new();
-                if let ForHead::Declare(VarKind::Let | VarKind::Const, p) = head {
+                if let ForHead::Declare(k, p) = head
+                    && k.is_lexical()
+                {
                     bound_names(p, &mut names);
                 }
                 self.expr(object);
@@ -305,12 +307,11 @@ impl Walk {
             }
             Expr::Function(f) => self.function(f, f.name.as_ref()),
             Expr::Class(c) => self.class(c),
-            Expr::Unary(_, e)
-            | Expr::Paren(e)
-            | Expr::Chain(e)
-            | Expr::Spread(e)
-            | Expr::Await(e)
-            | Expr::Import(e) => self.expr(e),
+            Expr::Unary(_, e) | Expr::Paren(e) | Expr::Chain(e) | Expr::Spread(e) | Expr::Await(e) => self.expr(e),
+            Expr::Import(e, options) => {
+                self.expr(e);
+                options.iter().for_each(|e| self.expr(e));
+            }
             Expr::Update { target, .. } => self.pattern(target),
             Expr::Binary(_, a, b, _) | Expr::Logical(_, a, b) => {
                 self.expr(a);

@@ -10,6 +10,7 @@ mod array;
 mod basic;
 mod collections;
 mod date;
+mod dispose;
 pub(crate) mod function;
 mod iterator;
 mod json;
@@ -34,6 +35,7 @@ pub fn install(vm: &mut Vm) {
                     Proto::EvalError,
                     Proto::UriError,
                     Proto::AggregateError,
+                    Proto::SuppressedError,
                 ],
             ),
             (
@@ -86,6 +88,7 @@ pub fn install(vm: &mut Vm) {
         json::install(vm);
         date::install(vm);
         typed::install(vm);
+        dispose::install(vm);
         let global = Value::Obj(vm.global);
         vm.set_global_value("globalThis", global);
     });
@@ -159,6 +162,11 @@ impl Vm {
         self.heap.put(global, key, v, Flags::HIDDEN);
     }
 
+    pub(crate) fn global_value(&mut self, name: &str) -> Value {
+        let key = self.heap.key(name);
+        self.heap.find(self.global, key).map(|s| s.value).unwrap_or_default()
+    }
+
     /// A constructor for objects with prototype `proto`.
     pub fn constructor_for(&mut self, name: &str, length: u32, f: Native, proto: Obj) -> Obj {
         let c = self.native(name, length, f);
@@ -197,7 +205,7 @@ impl Vm {
     }
 
     /// Whether this is a built-in constructor with this prototype.
-    fn is_usual(&self, c: &Value, default: Proto) -> bool {
+    pub(crate) fn is_usual(&self, c: &Value, default: Proto) -> bool {
         let Value::Obj(c) = c else { return false };
         let p = Value::Obj(self.proto(default));
         matches!(self.heap.kind(*c), Kind::Native(_))

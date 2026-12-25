@@ -146,9 +146,6 @@ impl Walk {
                     let simple = matches!(param, Some(Pattern::Name(..)));
                     let from = if simple { self.vars.len() } else { from };
                     self.close(&names, from)?;
-                    if simple && names.iter().any(|n| loops_over(body, &n.0)) {
-                        return Err(twice(&names[0].0, s.pos));
-                    }
                 }
                 t.finalizer.iter().try_for_each(|f| self.block(f))?;
             }
@@ -160,32 +157,4 @@ impl Walk {
         }
         Ok(())
     }
-}
-
-/// Whether there is a `for (var name of …)` somewhere.
-fn loops_over(body: &[Stmt], name: &Name) -> bool {
-    let one = |s: &Stmt| loops_over(std::slice::from_ref(s), name);
-    body.iter().any(|s| match &s.kind {
-        StmtKind::ForEach { kind, head, body, .. } => {
-            let mut names = Vec::new();
-            if let (Each::Of | Each::AwaitOf, ForHead::Declare(VarKind::Var, p)) = (kind, head) {
-                bound_names(p, &mut names);
-            }
-            names.contains(name) || one(body)
-        }
-        StmtKind::If(_, a, b) => one(a) || b.as_ref().is_some_and(|b| one(b)),
-        StmtKind::For { body: b, .. }
-        | StmtKind::While(_, b)
-        | StmtKind::DoWhile(b, _)
-        | StmtKind::With(_, b)
-        | StmtKind::Labeled(_, b) => one(b),
-        StmtKind::Block(b) => loops_over(b, name),
-        StmtKind::Switch(_, cases) => cases.iter().any(|c| loops_over(&c.1, name)),
-        StmtKind::Try(t) => {
-            loops_over(&t.block, name)
-                || t.handler.as_ref().is_some_and(|h| loops_over(&h.1, name))
-                || t.finalizer.as_ref().is_some_and(|f| loops_over(f, name))
-        }
-        _ => false,
-    })
 }

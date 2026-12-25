@@ -56,8 +56,6 @@ pub fn install(vm: &mut Vm) {
     let f = vm.method(p, "values", 0, |vm, c| iterator(vm, c, IterKind::ArrayValues));
     vm.define_hidden(p, k::ITERATOR, Value::Obj(f));
     vm.array_values = Some(f);
-    let refuse = |vm: &mut Vm, _: Call| Err(vm.type_error("'callee' may not be accessed in strict mode functions"));
-    vm.refuses = Some(vm.native("", 0, refuse));
     let hidden = vm.alloc(None, Kind::Ordinary);
     for name in [
         "at",

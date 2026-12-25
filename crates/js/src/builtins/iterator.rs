@@ -117,6 +117,9 @@ fn generator(vm: &mut Vm, c: Call, mode: i32) -> Res {
         _ => {}
     }
     let v = vm.resume(g, mode, v)?;
+    if vm.stopped == Stop::Result {
+        return Ok(v);
+    }
     let done = vm.stopped != Stop::Yield;
     Ok(vm.step_object(v, done))
 }

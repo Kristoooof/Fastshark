@@ -103,9 +103,8 @@ impl Vm {
         if let Value::Obj(o) = v
             && matches!(self.heap.kind(o), Kind::Promise(_))
         {
-            let promise = self.proto(Proto::Promise);
-            let expected = self.heap.find(promise, k::CONSTRUCTOR).map(|s| s.value).unwrap_or_default();
-            if self.get(o, k::CONSTRUCTOR)?.strict_eq(&expected) {
+            let c = self.get(o, k::CONSTRUCTOR)?;
+            if self.is_usual(&c, Proto::Promise) {
                 return Ok(o);
             }
         }
@@ -188,7 +187,7 @@ impl Vm {
 
     // ---- async functions ----
 
-    fn resume_async(&mut self, g: Obj, mode: i32, v: Value) {
+    pub(crate) fn resume_async(&mut self, g: Obj, mode: i32, v: Value) {
         self.keep(Value::Obj(g));
         self.keep(v.clone());
         let r = self.resume(g, mode, v);
@@ -204,6 +203,9 @@ impl Vm {
         let promise = state.promise;
         if r.is_ok() && self.stopped == Stop::Await {
             return self.wait_for(g, r.unwrap_or_default());
+        }
+        if r.is_ok() && self.stopped == Stop::Ready {
+            return;
         }
         let Some(p) = promise else { return self.after_async_generator(g, r) };
         match r {

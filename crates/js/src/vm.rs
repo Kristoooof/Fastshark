@@ -6,6 +6,7 @@ use crate::bigint::BigInt;
 use crate::code::{Capture, Code, Const, Op, Source, Special};
 use crate::heap::{Flags, Heap, Marker, NO_SHAPE};
 use crate::jit::{Left, seen};
+use crate::module::Module;
 use crate::object::*;
 use crate::props::Descriptor;
 use crate::realm::{NAMES, Proto, SYMBOLS, k};
@@ -86,6 +87,10 @@ pub enum Stop {
     Yield,
     Await,
     Done,
+    /// Like `Yield`, with an object that has the value.
+    Result,
+    /// A module that can run now.
+    Ready,
 }
 
 pub enum Job {
@@ -97,27 +102,6 @@ pub enum Job {
         then: Value,
     },
     Call(Value, Vec<Value>),
-}
-
-/// A module and what it shares with others.
-pub struct Module {
-    pub url: String,
-    pub code: Rc<Unlinked>,
-    pub cells: HashMap<u32, CellId>,
-    pub namespace: Option<Obj>,
-    pub meta: Option<Obj>,
-    pub state: ModuleState,
-    /// Addresses of the modules it imports, by the name in the source.
-    pub requests: HashMap<String, String>,
-}
-
-#[derive(Clone, Debug)]
-pub enum ModuleState {
-    Loaded,
-    Linked,
-    Running,
-    Done(Option<Obj>),
-    Failed(Value),
 }
 
 /// Gets the address, the module that asks, and the promise to settle.
@@ -215,6 +199,10 @@ pub struct Vm {
     pub stopped: Stop,
     pub symbols: HashMap<Str, Key>,
     pub modules: Vec<Module>,
+    /// The module that has just been prepared.
+    pub(crate) ready: Option<Obj>,
+    /// How many modules ever had to wait.
+    pub(crate) waiting_modules: u64,
     /// Values the embedding program holds on to.
     pub held: Vec<Option<Value>>,
     /// Loads a module for `import()`: gets the address and the promise.
@@ -302,6 +290,8 @@ impl Vm {
             stopped: Stop::Done,
             symbols: HashMap::default(),
             modules: Vec::new(),
+            waiting_modules: 0,
+            ready: None,
             held: Vec::new(),
             importer: None,
             rejected: Vec::new(),
@@ -1082,16 +1072,7 @@ impl Vm {
                 }
             }
         }
-        for module in &self.modules {
-            module.cells.values().for_each(|c| m.cell(*c));
-            module.namespace.iter().chain(&module.meta).for_each(|o| m.object(*o));
-            trace_code(&module.code, &mut m);
-            match &module.state {
-                ModuleState::Done(Some(p)) => m.object(*p),
-                ModuleState::Failed(v) => m.value(v),
-                _ => {}
-            }
-        }
+        self.modules.iter().for_each(|x| x.trace(&mut m));
         if let Some(f) = self.trace_host {
             f(self, &mut m);
         }
@@ -1879,7 +1860,16 @@ impl Vm {
                 let mut v = $v;
                 let Some(frame) = self.frames.last() else { return Ok(v) };
                 if frame.new_target.is_some() && !matches!(v, Value::Obj(_)) {
-                    v = self.constructed(&linked.code, &v)?;
+                    v = match self.constructed(&linked.code, &v) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            // The function has ended; it cannot catch this.
+                            self.stack.truncate(self.base - 2);
+                            self.frames.pop();
+                            self.back_to_caller();
+                            return Err(e);
+                        }
+                    };
                 }
                 if frame_generator(self) {
                     self.stopped = Stop::Done;
@@ -2154,6 +2144,18 @@ impl Vm {
                     let (key, strict) = (linked.keys[i as usize], linked.code.strict);
                     self.scoped(&[v.clone(), o.clone()], |vm| vm.set_with_name(&o, key, v, strict))?;
                 }
+                Op::GetWith(i) => {
+                    let (o, key) = (self.pop(), linked.keys[i as usize]);
+                    let strict = linked.code.strict;
+                    let v = self.scoped(std::slice::from_ref(&o), |vm| vm.get_with_name(&o, key, strict))?;
+                    self.push(v);
+                }
+                Op::SetHome => {
+                    let n = self.stack.len();
+                    if let (f, Value::Obj(o)) = (self.stack[n - 1].clone(), self.stack[n - 3].clone()) {
+                        self.make_method(&f, o);
+                    }
+                }
                 Op::NewScope => {
                     let o = self.new_scope();
                     self.push(Value::Obj(o));
@@ -2399,23 +2401,97 @@ impl Vm {
                     })?;
                     self.push(Value::Bool(done));
                 }
+                Op::SuperBase => {
+                    // `this home key → this prototype key`
+                    let n = self.stack.len();
+                    if let Value::Obj(h) = self.stack[n - 2] {
+                        let p = self.scoped(&[], |vm| vm.get_proto(h))?;
+                        self.stack[n - 2] = p.map_or(Value::Null, Value::Obj);
+                    }
+                }
+                Op::ThrowReference => {
+                    return Err(self.reference_error("Invalid reference"));
+                }
+                Op::BaseKey => {
+                    let n = self.stack.len();
+                    if !matches!(self.stack[n - 1], Value::Num(_) | Value::Str(_) | Value::Sym(_)) {
+                        if self.stack[n - 2].is_nullish() {
+                            let what = self.display(&self.stack[n - 2].clone());
+                            return Err(self.type_error(&format!("Cannot read properties of {what}")));
+                        }
+                        let v = self.stack[n - 1].clone();
+                        let key = self.scoped(std::slice::from_ref(&v), |vm| -> Res {
+                            let key = vm.to_key(&v)?;
+                            Ok(vm.key_value(key))
+                        })?;
+                        self.stack[n - 1] = key;
+                    }
+                }
+                Op::Use(is_async) => {
+                    let (list, v) = (self.pop(), self.pop());
+                    self.scoped(&[list.clone(), v.clone()], |vm| -> Res<()> {
+                        let method = vm.dispose_method(&v, is_async)?;
+                        if let (Value::Obj(list), Some(m)) = (&list, method) {
+                            vm.push_resource(*list, v.clone(), m);
+                        }
+                        Ok(())
+                    })?;
+                }
+                Op::UseNext(t) => {
+                    let list = self.pop();
+                    let n = self.stack.len();
+                    let mut failed = match &self.stack[n - 1] {
+                        Value::Num(-1.0) => Some(self.stack[n - 2].clone()),
+                        _ => None,
+                    };
+                    let next = self.scoped(std::slice::from_ref(&list), |vm| -> Res<_> {
+                        let Value::Obj(list) = list else { return Ok(None) };
+                        Ok(vm.dispose_next(list, &mut failed))
+                    })?;
+                    if let Some(e) = failed {
+                        self.stack[n - 2] = e;
+                        self.stack[n - 1] = Value::Num(-1.0);
+                    }
+                    match next {
+                        Some(p) => self.push(p),
+                        None => self.pc = t as usize,
+                    }
+                }
+                Op::UseFailed => {
+                    let e = self.pop();
+                    let n = self.stack.len();
+                    let mut failed = match &self.stack[n - 1] {
+                        Value::Num(-1.0) => Some(self.stack[n - 2].clone()),
+                        _ => None,
+                    };
+                    self.suppress(e, &mut failed);
+                    self.stack[n - 2] = failed.unwrap_or_default();
+                    self.stack[n - 1] = Value::Num(-1.0);
+                }
+                Op::CheckResult => {
+                    if !matches!(self.top(), Value::Obj(_)) {
+                        return Err(self.type_error("iterator.return() did not return an object"));
+                    }
+                }
                 Op::GetSuper => {
                     let (key, home, this) = (self.pop(), self.pop(), self.pop());
                     let v = self.scoped(&[key.clone(), home.clone(), this.clone()], |vm| {
+                        let Value::Obj(p) = home else { return Err(vm.type_error("super has no properties here")) };
                         let key = vm.to_key(&key)?;
-                        let parent = home.as_obj().and_then(|h| vm.heap.proto(h));
-                        parent.map_or(Ok(Value::Undefined), |p| vm.get_with(p, key, &this))
+                        vm.get_with(p, key, &this)
                     })?;
                     self.push(v);
                 }
                 Op::SetSuper => {
                     let (v, key, home, this) = (self.pop(), self.pop(), self.pop(), self.pop());
+                    let strict = linked.code.strict;
                     self.scoped(&[v.clone(), key.clone(), home.clone(), this.clone()], |vm| {
+                        let Value::Obj(p) = home else { return Err(vm.type_error("super has no properties here")) };
                         let key = vm.to_key(&key)?;
-                        match home.as_obj().and_then(|h| vm.heap.proto(h)) {
-                            Some(p) => vm.set_with(p, key, v.clone(), &this).map(drop),
-                            None => Ok(()),
+                        if !vm.set_with(p, key, v.clone(), &this)? && strict {
+                            return Err(vm.type_error("Cannot assign to a read only property of super"));
                         }
+                        Ok(())
                     })?;
                     self.push(v);
                 }
@@ -2441,8 +2517,16 @@ impl Vm {
                 Op::AddPrivateMethod(kind) => {
                     let (f, key) = (self.pop(), self.pop());
                     if let (Value::Obj(o), Value::Sym(key)) = (self.top().clone(), key) {
-                        self.make_method(&f, o);
                         let old = self.heap.find(o, key).map(|s| s.value);
+                        let twice = match (&old, kind) {
+                            (None, _) => false,
+                            (Some(Value::Accessor(g, _)), crate::code::GETTER) => g.is_some(),
+                            (Some(Value::Accessor(_, s)), crate::code::SETTER) => s.is_some(),
+                            _ => true,
+                        };
+                        if twice {
+                            return Err(self.type_error("Cannot initialize private methods twice on the same object"));
+                        }
                         let v = match (kind, old) {
                             (crate::code::METHOD, _) => f,
                             (crate::code::GETTER, Some(Value::Accessor(_, s))) => Value::Accessor(f.as_obj(), s),
@@ -2566,7 +2650,10 @@ impl Vm {
                                 d
                             }
                         };
-                        vm.define(o, key, &d).map(drop)
+                        if !vm.define(o, key, &d)? {
+                            return Err(vm.type_error("Cannot define a method with this name"));
+                        }
+                        Ok(())
                     })?;
                 }
                 Op::SetProto => {
@@ -2614,7 +2701,7 @@ impl Vm {
                 }
                 Op::Regex(i) => {
                     let (body, flags) = &linked.code.regexes[i as usize];
-                    let r = self.new_regexp(&Str::new(body), &Str::new(flags))?;
+                    let r = self.new_regexp(&Str::from_source(body), &Str::new(flags))?;
                     self.push(Value::Obj(r));
                 }
                 Op::Concat(count) => {
@@ -3047,17 +3134,20 @@ impl Vm {
                         None => self.pc = t as usize,
                     }
                 }
-                Op::AsyncIterClose => {
+                Op::AsyncIterClose(t) => {
                     let n = self.stack.len();
                     let (i, next) = (self.stack[n - 2].clone(), self.stack[n - 1].clone());
-                    let mut r = Value::Undefined;
+                    let mut r = None;
                     if !next.is_undefined() {
                         r = self.scoped(&[], |vm| {
                             let f = vm.get_v(&i, k::RETURN)?;
-                            if f.is_nullish() { Ok(Value::Undefined) } else { vm.call(&f, i, &[]) }
+                            if f.is_nullish() { Ok(None) } else { vm.call(&f, i, &[]).map(Some) }
                         })?;
                     }
-                    self.push(r);
+                    if r.is_none() {
+                        self.pc = t as usize;
+                    }
+                    self.push(r.unwrap_or_default());
                 }
                 Op::ForInStart => {
                     let v = self.pop();
@@ -3085,15 +3175,32 @@ impl Vm {
                 }
 
                 // ---- Stopping in the middle ----
+                Op::FindProto => {
+                    let frame = self.frames.last().map(|f| (f.generator, f.function));
+                    if let Some((Some(g), f)) = frame {
+                        let p = match self.scoped(&[], |vm| vm.get(f, k::PROTOTYPE))? {
+                            Value::Obj(p) => p,
+                            _ if linked.code.is_async => self.proto(Proto::AsyncGenerator),
+                            _ => self.proto(Proto::Generator),
+                        };
+                        self.heap.set_proto(g, Some(p));
+                    }
+                }
+                Op::ModuleReady => {
+                    self.ready = self.frames.last().and_then(|f| f.generator);
+                    self.suspend(GeneratorState::Suspended, true);
+                    self.stopped = Stop::Ready;
+                    return Ok(Value::Undefined);
+                }
                 Op::InitialYield => {
                     self.suspend(GeneratorState::Start, false);
                     self.stopped = Stop::Yield;
                     return Ok(Value::Undefined);
                 }
-                Op::Yield => {
+                Op::Yield | Op::YieldResult => {
                     let v = self.pop();
                     self.suspend(GeneratorState::Suspended, false);
-                    self.stopped = Stop::Yield;
+                    self.stopped = if op == Op::Yield { Stop::Yield } else { Stop::Result };
                     return Ok(v);
                 }
                 Op::Await => {
@@ -3114,13 +3221,17 @@ impl Vm {
                     let n = self.stack.len();
                     let [i, next, v, mode] = [4, 3, 2, 1].map(|x| self.stack[n - x].clone());
                     let r = self.scoped(&[], |vm| vm.delegate(&i, &next, &v, &mode))?;
-                    self.stack[n - 2] = r;
+                    if r.is_empty() {
+                        // The inner iterator cannot return: do it here.
+                        self.stack[n - 1] = Value::Num(3.0);
+                    } else {
+                        self.stack[n - 2] = r;
+                    }
                 }
                 Op::DelegateResult(t) => {
                     let (mode, r) = (self.pop(), self.pop());
-                    if matches!(r, Value::Empty) {
-                        // The inner iterator cannot return: do it here.
-                        self.push(Value::Undefined);
+                    if matches!(mode, Value::Num(3.0)) {
+                        self.push(r);
                         self.push(Value::Bool(true));
                         continue;
                     }
@@ -3129,6 +3240,9 @@ impl Vm {
                             return Err(vm.type_error("Iterator result is not an object"));
                         }
                         let done = vm.get_v(&r, k::DONE)?.truthy();
+                        if !done && !linked.code.is_async {
+                            return Ok((r.clone(), false));
+                        }
                         Ok((vm.get_v(&r, k::VALUE)?, done))
                     })?;
                     self.push(step.0);
@@ -3139,8 +3253,9 @@ impl Vm {
                     }
                 }
                 Op::Import => {
-                    let v = self.pop();
-                    let p = self.scoped(std::slice::from_ref(&v), |vm| vm.import_dynamic(&v, linked.module))?;
+                    let (options, v) = (self.pop(), self.pop());
+                    let p = self
+                        .scoped(&[v.clone(), options.clone()], |vm| vm.import_dynamic(&v, &options, linked.module))?;
                     self.push(p);
                 }
                 Op::ImportMeta => {
@@ -3299,7 +3414,7 @@ impl Vm {
             _ => return Err(self.type_error("not a class")),
         };
         self.heap.put(c, k::LENGTH, Value::Num(f64::from(code.length)), Flags::CONFIGURABLE);
-        if !code.name.is_empty() {
+        {
             self.heap.put(c, k::NAME, Value::str(&code.name), Flags::CONFIGURABLE);
         }
         self.heap.put(c, k::PROTOTYPE, Value::Obj(proto), Flags::NONE);
@@ -3440,6 +3555,8 @@ impl Vm {
         let order = match (&a, &b) {
             (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
             (Value::BigInt(a), Value::BigInt(b)) => Some(a.cmp(b)),
+            (Value::BigInt(a), Value::Str(b)) => BigInt::from_text(b).map(|b| (**a).cmp(&b)),
+            (Value::Str(a), Value::BigInt(b)) => BigInt::from_text(a).map(|a| a.cmp(b)),
             (Value::BigInt(x), o) => {
                 let n = self.to_number(o)?;
                 compare_big(x, n)
@@ -3477,6 +3594,9 @@ impl Vm {
             | (Value::Bool(_), Value::Bool(_))
             | (Value::BigInt(_), Value::BigInt(_)) => a.strict_eq(b),
             (Value::Sym(_), _) | (_, Value::Sym(_)) => a.strict_eq(b),
+            (Value::BigInt(x), Value::Str(s)) | (Value::Str(s), Value::BigInt(x)) => {
+                BigInt::from_text(s).is_some_and(|b| **x == b)
+            }
             (Value::BigInt(x), o) | (o, Value::BigInt(x)) => {
                 let n = self.to_number(o)?;
                 compare_big(x, n) == Some(std::cmp::Ordering::Equal)

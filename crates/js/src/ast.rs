@@ -139,7 +139,8 @@ pub enum Expr {
     Spread(Box<Expr>),
     Yield(Option<Box<Expr>>, bool),
     Await(Box<Expr>),
-    Import(Box<Expr>),
+    /// With its options.
+    Import(Box<Expr>, Option<Box<Expr>>),
     /// Something for which the parentheses may matter.
     Paren(Box<Expr>),
     /// `(a, b)` in front of `=>`; never leaves the parser.
@@ -252,6 +253,15 @@ pub enum VarKind {
     Var,
     Let,
     Const,
+    Using,
+    AwaitUsing,
+}
+
+impl VarKind {
+    /// Whether it only exists in its block.
+    pub fn is_lexical(self) -> bool {
+        self != VarKind::Var
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
