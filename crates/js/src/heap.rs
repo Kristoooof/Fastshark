@@ -133,6 +133,8 @@ pub struct Object {
     is_proto: bool,
     /// The name, length and prototype of a function that nobody asked for yet.
     pub lazy: bool,
+    /// A list underneath, but `Array.isArray` must not say so.
+    pub disguised: bool,
     marked: bool,
     age: Age,
 }
@@ -411,6 +413,7 @@ impl Heap {
             (&raw mut (*to).frozen).write(false);
             (&raw mut (*to).is_proto).write(false);
             (&raw mut (*to).lazy).write(false);
+            (&raw mut (*to).disguised).write(false);
             (&raw mut (*to).marked).write(false);
             (&raw mut (*to).age).write(Age::New);
             self.debt += size_of::<Object>() + room * size_of::<Value>() + (*to).kind.size();

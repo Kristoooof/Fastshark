@@ -332,7 +332,9 @@ pub(crate) struct World {
     traits_changed: bool,
     parts: Vec<Part>,
     /// Rules that scripts put into `<style>` elements.
-    rules: HashMap<NodeId, String>,
+    rules: HashMap<NodeId, Vec<Box<str>>>,
+    /// Elements that hold the declarations of a rule.
+    rule_styles: HashSet<NodeId>,
     /// Sheets that scripts made, by their number, and the trees that use them.
     made: HashMap<u32, Arc<Stylesheet>>,
     adopted: HashMap<NodeId, Vec<u32>>,
@@ -505,6 +507,7 @@ fn run(
         sheets_changed: false,
         traits_changed: false,
         rules: HashMap::new(),
+        rule_styles: HashSet::new(),
         made: HashMap::new(),
         adopted: HashMap::new(),
         inline_sheets: HashMap::new(),
@@ -720,6 +723,7 @@ impl World {
             }
             Arc::make_mut(&mut self.session.state).forget(*n);
             self.rules.remove(n);
+            self.rule_styles.remove(n);
             self.images.remove(n);
             self.canvases.remove(n);
             self.films.remove(n);
@@ -834,7 +838,8 @@ impl World {
         let (doc, base) = (self.dom.doc.clone(), self.base());
         let mut old: Vec<Part> = std::mem::take(&mut self.parts);
         for n in doc.deep(Document::ROOT) {
-            let Some(source) = crate::page::sheet_source(&doc, n, &base, &self.url, self.rules.get(&n)) else {
+            let rules = self.rules.get(&n).map(|l| l.join("\n"));
+            let Some(source) = crate::page::sheet_source(&doc, n, &base, &self.url, rules) else {
                 continue;
             };
             let key = source.key();
@@ -2038,6 +2043,7 @@ fn input_type(k: &Key) -> &'static str {
 fn edited(vm: &mut Vm, n: NodeId, how: &str, data: Option<&str>) {
     let e = wrap(vm, n);
     let data = data.map_or(Value::Null, text_value);
+    let _ = hook(vm, "edited", std::slice::from_ref(&e));
     fire(vm, &e, "input", &[("bubbles", Value::Bool(true)), ("data", data), ("inputType", text_value(how))]);
 }
 

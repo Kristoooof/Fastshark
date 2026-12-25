@@ -80,6 +80,14 @@ fn lists() {
     compare("lists");
 }
 #[test]
+fn rules() {
+    compare("rules");
+}
+#[test]
+fn validity() {
+    compare("validity");
+}
+#[test]
 fn events() {
     compare("events");
 }

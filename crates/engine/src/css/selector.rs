@@ -298,6 +298,13 @@ impl<'a> Parser<'a> {
         self.pos > start
     }
 
+    /// A name that does not begin like a number.
+    fn ident(&mut self) -> Option<String> {
+        let rest = &self.src.as_bytes()[self.pos..];
+        let rest = rest.strip_prefix(b"-").unwrap_or(rest);
+        if rest.first().is_none_or(|b| b.is_ascii_digit()) { None } else { self.name() }
+    }
+
     fn name(&mut self) -> Option<String> {
         let mut s = String::new();
         while let Some(c) = self.peek() {
@@ -394,7 +401,7 @@ impl<'a> Parser<'a> {
         let start = self.pos;
         let mut out = Vec::new();
         if !self.eat('*')
-            && let Some(n) = self.name()
+            && let Some(n) = self.ident()
         {
             out.push(Simple::Tag(n.to_ascii_lowercase().into()));
             *spec += TAG;
@@ -411,12 +418,12 @@ impl<'a> Parser<'a> {
             match self.peek() {
                 Some('#') => {
                     self.pos += 1;
-                    out.push(Simple::Id(self.name()?.into()));
+                    out.push(Simple::Id(self.ident()?.into()));
                     *spec += ID;
                 }
                 Some('.') => {
                     self.pos += 1;
-                    out.push(Simple::Class(self.name()?.into()));
+                    out.push(Simple::Class(self.ident()?.into()));
                     *spec += CLASS;
                 }
                 Some('[') => {

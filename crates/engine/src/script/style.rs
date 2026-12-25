@@ -106,7 +106,8 @@ fn entries(text: &str) -> Vec<Entry> {
                 Some(i) if value[i + 1..].trim().eq_ignore_ascii_case("important") => (value[..i].trim(), true),
                 _ => (value, false),
             };
-            if !name.is_empty() {
+            let wins = important || !out.iter().any(|e| e.name == name && e.important);
+            if !name.is_empty() && wins {
                 out.retain(|e| e.name != name);
                 out.push(Entry { name, value: value.into(), important });
             }
@@ -122,6 +123,13 @@ fn text_of(all: &[Entry]) -> String {
 }
 
 /// Whether a browser would accept the value.
+/// Whether a declaration means something here.
+pub fn supports(name: &str, value: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    name.starts_with("--") && name.len() > 2 && !value.trim().is_empty()
+        || is_property(&lower) && !value.contains(['!', ';']) && is_valid(&lower, value.trim())
+}
+
 fn is_valid(name: &str, value: &str) -> bool {
     if name.starts_with("--") || value.contains("var(") {
         return true;
@@ -168,8 +176,62 @@ fn is_valid(name: &str, value: &str) -> bool {
             | "order"
             | "flex-grow"
             | "flex-shrink"
+            | "margin"
+            | "padding"
     );
     balanced && !value.contains([';', '{', '}']) && (!known || !parse_declaration(name, value).is_empty())
+}
+
+/// Lengths always have a unit when they are read back, fractions a 0 in front
+/// and addresses their quotes.
+fn tidy(name: &str, value: &str) -> String {
+    if name.starts_with("--") {
+        return value.into();
+    }
+    const LENGTHS: [&str; 10] =
+        ["width", "height", "top", "left", "right", "bottom", "margin", "padding", "gap", "border-radius"];
+    let is_length = LENGTHS.iter().any(|l| name.starts_with(l) || name.ends_with(l));
+    let mut out = String::with_capacity(value.len() + 4);
+    let (mut quote, mut depth, mut last) = (None, 0, ' ');
+    let mut rest = value;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        if let Some(q) = quote {
+            if c == q && last != '\\' {
+                quote = None;
+            }
+        } else if matches!(c, '"' | '\'') {
+            quote = Some(c);
+        } else if rest.len() > 4
+            && rest.as_bytes()[..4].eq_ignore_ascii_case(b"url(")
+            && let Some(end) = rest.find(')')
+        {
+            let inner = rest[4..end].trim();
+            if !inner.starts_with(['"', '\'']) {
+                out += &format!("url(\"{}\")", inner.replace('"', "\\\""));
+                rest = &rest[end + 1..];
+                last = ')';
+                continue;
+            }
+        } else {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            let starts = matches!(last, ' ' | ',' | '(' | '/' | '-' | '+');
+            if c == '.' && starts && after.starts_with(|c: char| c.is_ascii_digit()) {
+                out.push('0');
+            }
+            let alone = last == ' ' && after.chars().next().is_none_or(|c| c == ' ');
+            if c == '0' && is_length && depth == 0 && alone {
+                out += "0px";
+                rest = after;
+                last = 'x';
+                continue;
+            }
+        }
+        out.push(c);
+        last = c;
+        rest = after;
+    }
+    out
 }
 
 /// Longhands that a shorthand sets.
@@ -202,10 +264,7 @@ fn write(vm: &mut Vm, id: NodeId, name: &str, value: &str, important: bool) {
     let old = world(vm).doc().attr(id, "style").unwrap_or_default().to_string();
     let mut all = entries(&old);
     let value = value.trim();
-    // Lengths always have a unit when they are read back.
-    let is_length = ["width", "height", "top", "left", "right", "bottom", "margin", "padding", "gap", "border-radius"];
-    let is_length = is_length.iter().any(|l| name == *l || name.starts_with(l) || name.ends_with(l));
-    let value = if value == "0" && is_length { "0px" } else { value };
+    let value = &tidy(name, value);
     if value.is_empty() {
         all.retain(|e| e.name != name && !is_part(&e.name, name));
     } else if !is_valid(name, value) {
@@ -285,7 +344,18 @@ fn lookup(vm: &mut Vm, of: &Of, name: &str) -> String {
 }
 
 fn get(vm: &mut Vm, o: Obj, key: Key) -> Res<Option<Value>> {
-    if vm.is_symbol(key) || key.as_index().is_some() {
+    if let Some(i) = key.as_index() {
+        let Some(of) = target(vm, &Value::Obj(o)) else { return Ok(None) };
+        let name = match of {
+            Of::Inline(id) => {
+                let all = entries(world(vm).doc().attr(id, "style").unwrap_or_default());
+                all.into_iter().nth(i as usize).map(|e| e.name)
+            }
+            Of::Computed(..) => NAMES.split_ascii_whitespace().nth(i as usize).map(str::to_string),
+        };
+        return Ok(name.map(|n| text_value(&n)));
+    }
+    if vm.is_symbol(key) {
         return Ok(None);
     }
     let name = vm.key_value(key);
@@ -370,7 +440,11 @@ fn css_text(vm: &mut Vm, c: Call) -> Res {
 fn set_css_text(vm: &mut Vm, c: Call) -> Res {
     if let Of::Inline(id) = of(vm, c)? {
         let s = arg_text(vm, c, 0)?;
-        set_attr(vm, id, "style", Some(&s));
+        let known = |e: &Entry| e.name.starts_with("--") || is_property(&e.name) && is_valid(&e.name, &e.value);
+        let mut all = entries(&s);
+        all.retain(known);
+        all.iter_mut().for_each(|e| e.value = tidy(&e.name, &e.value));
+        set_attr(vm, id, "style", Some(&text_of(&all)));
     }
     Ok(Value::Undefined)
 }

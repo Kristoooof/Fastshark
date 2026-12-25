@@ -21,7 +21,7 @@ class DOMException extends Error {
   #name;
   constructor(message = '', name = 'Error') { super(message); this.#name = name; }
   get name() { return this.#name; }
-  get code() { return { IndexSizeError: 1, HierarchyRequestError: 3, InvalidCharacterError: 5, NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11, SyntaxError: 12, NamespaceError: 14, InvalidAccessError: 15, SecurityError: 18, NetworkError: 19, AbortError: 20, QuotaExceededError: 22, TimeoutError: 23, DataCloneError: 25 }[this.#name] || 0; }
+  get code() { return { IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, InvalidCharacterError: 5, NoModificationAllowedError: 7, NotFoundError: 8, InUseAttributeError: 10, InvalidModificationError: 13, TypeMismatchError: 17, URLMismatchError: 21, InvalidNodeTypeError: 24, NotSupportedError: 9, InvalidStateError: 11, SyntaxError: 12, NamespaceError: 14, InvalidAccessError: 15, SecurityError: 18, NetworkError: 19, AbortError: 20, QuotaExceededError: 22, TimeoutError: 23, DataCloneError: 25 }[this.#name] || 0; }
 }
 $.exception = (name, message) => new DOMException(message, name);
 
@@ -694,33 +694,80 @@ urlParts(Anchor.prototype);
 const Area = element('HTMLAreaElement', 'area', 'href:u target alt coords shape rel');
 urlParts(Area.prototype);
 
-const formOf = e => { const id = e.getAttribute('form'); return id ? doc.getElementById(id) : e.closest('form'); };
+const formOf = e => { const id = e.getAttribute('form'); if (id !== null && e.isConnected) { const f = e.getRootNode().getElementById(id); return f && f.localName === 'form' ? f : null; } return e.closest('form'); };
+// ---- What fields accept ----
+const DAY = 864e5, two = (n, k = 2) => String(n).padStart(k, '0');
+const dayOf = (y, m, d) => { const t = new Date(0); t.setUTCFullYear(y, m - 1, d); return t.getTime(); };
+const isDay = (y, m, d) => y > 0 && m > 0 && m < 13 && d > 0 && new Date(dayOf(y, m, d)).getUTCMonth() === m - 1;
+// Monday of the first week of a year, the one with its first Thursday.
+const firstWeek = y => { const t = dayOf(y, 1, 4); return t - (new Date(t).getUTCDay() + 6) % 7 * DAY; }, weeksIn = y => Math.round((firstWeek(y + 1) - firstWeek(y)) / DAY / 7);
+const clock = m => m && +m[1] < 24 && +m[2] < 60 && +(m[3] || 0) < 60 ? ((+m[1] * 60 + +m[2]) * 60 + +(m[3] || 0)) * 1000 + +(m[4] || '').padEnd(3, '0') : NaN;
+const clockText = t => { const s = Math.floor(t / 1000) % 60, ms = t % 1000; return `${two(Math.floor(t / 36e5))}:${two(Math.floor(t / 6e4) % 60)}${s || ms ? `:${two(s)}` : ''}${ms ? `.${two(ms, 3).replace(/0+$/, '')}` : ''}`; };
+const dayText = t => { const d = new Date(t); return `${two(d.getUTCFullYear(), 4)}-${two(d.getUTCMonth() + 1)}-${two(d.getUTCDate())}`; };
+// Text to number and back; what one step is, and where counting starts.
+const KINDS = {
+  number: { read: v => /^-?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(v) && !v.endsWith('.') && isFinite(v) ? +v : NaN, write: String, step: 1, scale: 1, base: 0 },
+  date: { read: v => { const m = /^(\d{4,6})-(\d\d)-(\d\d)$/.exec(v); return m && isDay(+m[1], +m[2], +m[3]) ? dayOf(+m[1], +m[2], +m[3]) : NaN; }, write: dayText, step: 1, scale: DAY, base: 0 },
+  month: { read: v => { const m = /^(\d{4,6})-(\d\d)$/.exec(v); return m && isDay(+m[1], +m[2], 1) ? (+m[1] - 1970) * 12 + +m[2] - 1 : NaN; }, write: n => `${two(1970 + Math.floor(n / 12), 4)}-${two((n % 12 + 12) % 12 + 1)}`, step: 1, scale: 1, base: 0 },
+  week: { read: v => { const m = /^(\d{4,6})-W(\d\d)$/.exec(v); return m && +m[1] > 0 && +m[2] > 0 && +m[2] <= weeksIn(+m[1]) ? firstWeek(+m[1]) + (+m[2] - 1) * 7 * DAY : NaN; }, write: t => { let y = new Date(t + 3 * DAY).getUTCFullYear(); return `${two(y, 4)}-W${two(Math.round((t - firstWeek(y)) / DAY / 7) + 1)}`; }, step: 1, scale: 7 * DAY, base: -3 * DAY },
+  time: { read: v => clock(/^(\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,3}))?)?$/.exec(v)), write: t => clockText((t % DAY + DAY) % DAY), step: 60, scale: 1000, base: 0 },
+  'datetime-local': { read: v => { const m = /^(\d{4,6}-\d\d-\d\d)[T ](\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,3}))?)?$/.exec(v); return m ? KINDS.date.read(m[1]) + clock([0, m[2], m[3], m[4], m[5]]) : NaN; }, write: t => `${dayText(t)}T${clockText((t % DAY + DAY) % DAY)}`, step: 60, scale: 1000, base: 0 },
+};
+KINDS.range = KINDS.number;
+const kindOf = e => e.localName === 'input' && Object.hasOwn(KINDS, e.type) ? KINDS[e.type] : null;
+const limit = (e, k, n) => { const v = e.getAttribute(n); return v === null ? NaN : k.read(v); };
+const stepOf = (e, k) => { const v = e.getAttribute('step'); if (v !== null && v.trim().toLowerCase() === 'any') return 0; const n = v === null ? NaN : KINDS.number.read(v.trim()); return (n > 0 ? n : k.step) * k.scale; };
+const stepBase = (e, k) => { for (const n of ['min', 'value']) { const v = limit(e, k, n); if (!isNaN(v)) return v; } return k.base; };
+const isEmail = v => /^[\w.!#$%&'*+\/=?^`{|}~-]+@[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?(?:\.[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?)*$/i.test(v);
+// What the value of a field is allowed to be, whatever was typed.
+const sane = (e, v) => {
+  const t = e.type, k = kindOf(e); if (t === 'email') { const l = v.replace(/[\r\n]/g, ''); return e.multiple ? l.split(',').map(x => x.trim()).join() : l.trim(); } if (t === 'url') return v.replace(/[\r\n]/g, '').trim(); if (t === 'color') return /^#[\da-f]{6}$/i.test(v) ? v.toLowerCase() : '#000000';
+  if (t === 'range') { let n = KINDS.number.read(v); const lo = limit(e, k, 'min'), hi = limit(e, k, 'max'), a = isNaN(lo) ? 0 : lo, b = isNaN(hi) ? 100 : hi, s = stepOf(e, k); if (isNaN(n)) n = b < a ? a : a + (b - a) / 2; n = Math.max(a, Math.min(b < a ? a : b, n)); if (s) { const f = stepBase(e, k), q = Math.round((n - f) / s); n = +(f + q * s).toFixed(10); if (n > b) n -= s; } return String(n); }
+  if (k) { const n = k.read(v); return isNaN(n) ? '' : t === 'datetime-local' ? k.write(n) : v; } return v;
+};
+const MAX_LENGTHS = /^(text|search|url|tel|email|password|textarea)$/;
+class ValidityState {
+  constructor(k, e) { if (k !== S) illegal(); hidden(this, S, e); }
+  get valueMissing() {
+    const e = this[S], t = e.type; if (t === 'radio') return !!e.name && radios(e).some(r => r.required) && !radios(e).some(r => r.checked); if (!e.hasAttribute('required')) return false; if (t === 'checkbox') return !e.checked;
+    if (e.localName === 'select') { const o = Array.prototype.filter.call(e.options, x => x.selected); return !o.length || !e.multiple && !(e.size > 1) && o[0] === e.options[0] && o[0].parentNode === e && o[0].value === ''; }
+    if (e.localName !== 'input' && e.localName !== 'textarea' || /^(hidden|range|color|submit|button|reset|image)$/.test(t)) return false; if (e.disabled || e.readOnly) return false; return t === 'file' ? !e.files.length : e.value === '';
+  }
+  get typeMismatch() { const e = this[S], v = e.value, t = e.type; if (!v || e.localName !== 'input') return false; return t === 'email' ? !(e.multiple ? v.split(',').every(isEmail) : isEmail(v)) : t === 'url' ? !$.url(v) : false; }
+  get patternMismatch() {
+    const e = this[S], p = e.localName === 'input' && /^(text|search|url|tel|email|password)$/.test(e.type) ? e.getAttribute('pattern') : null, v = p === null ? '' : e.value; if (!v) return false;
+    const x = cached(e, 'p' + p, () => { try { new RegExp(p, 'v'); return new RegExp(`^(?:${p})$`, 'v'); } catch { return null; } }); return !!x && !(e.type === 'email' && e.multiple ? v.split(',').every(y => x.test(y)) : x.test(v));
+  }
+  get tooLong() { const e = this[S], n = +e.getAttribute('maxlength'); return e.hasAttribute('maxlength') && n >= 0 && MAX_LENGTHS.test(e.type) && typed.has(e) && e.value.length > n; }
+  get tooShort() { const e = this[S], n = +e.getAttribute('minlength'), v = MAX_LENGTHS.test(e.type) && typed.has(e) ? e.value : ''; return v !== '' && n > 0 && v.length < n; }
+  get rangeUnderflow() { const e = this[S], k = kindOf(e); if (!k) return false; const v = k.read(e.value), a = limit(e, k, 'min'), b = limit(e, k, 'max'); return e.type === 'time' && a > b ? v < a && v > b : v < a; }
+  get rangeOverflow() { const e = this[S], k = kindOf(e); if (!k) return false; const v = k.read(e.value), a = limit(e, k, 'min'), b = limit(e, k, 'max'); return e.type === 'time' && a > b ? v < a && v > b : v > b; }
+  get stepMismatch() { const e = this[S], k = kindOf(e), s = k ? stepOf(e, k) : 0; if (!s) return false; const v = k.read(e.value); if (isNaN(v)) return false; const q = (v - stepBase(e, k)) / s; return Math.abs(q - Math.round(q)) > (k === KINDS.number ? 1e-9 * Math.max(1, Math.abs(q)) : 1e-6); }
+  get badInput() { const e = this[S], k = kindOf(e), v = k && e.type !== 'range' ? $.value(e) : ''; return v !== '' && isNaN(k.read(v)) && typed.has(e); }
+  get customError() { const e = this[S]; return !!(e[CACHE] && e[CACHE].invalid); }
+  get valid() { return !PROBLEMS.some(p => this[p]); }
+}
+const PROBLEMS = ['customError', 'badInput', 'valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch'];
+tagged(ValidityState); define('ValidityState', ValidityState);
+const typed = new WeakSet();
+const shownValue = (e, n) => { const v = e.getAttribute(n); return e.type === 'number' || e.type === 'range' ? v.replace('.', ',') : v; };
+const SAY = {
+  badInput: e => e.type === 'number' ? 'Írj be egy számot.' : 'Írj be egy érvényes értéket.', typeMismatch: e => e.type === 'email' ? 'Írj be egy e-mail-címet.' : 'Írj be egy webcímet.', patternMismatch: e => `A formátum nem megfelelő.${e.title ? ` ${e.title}` : ''}`,
+  valueMissing: e => e.type === 'checkbox' ? 'Pipáld be, ha folytatni szeretnéd.' : e.type === 'radio' ? 'Válassz egyet a lehetőségek közül.' : e.localName === 'select' ? 'Válassz egy elemet a listából.' : e.type === 'file' ? 'Válassz egy fájlt.' : 'Töltsd ki ezt a mezőt.',
+  tooLong: e => `Legfeljebb ${e.getAttribute('maxlength')} karakter lehet, most ${e.value.length}.`, tooShort: e => `Legalább ${e.getAttribute('minlength')} karakter kell, most ${e.value.length} van.`, rangeUnderflow: e => `Legalább ${shownValue(e, 'min')} legyen.`, rangeOverflow: e => `Legfeljebb ${shownValue(e, 'max')} lehet.`, stepMismatch: () => 'Ez az érték nem illik a megengedett lépésközhöz.',
+};
+const offBy = e => { if (e.hasAttribute('disabled')) return true; for (let f = e.closest('fieldset[disabled]'); f; f = f.parentElement && f.parentElement.closest('fieldset[disabled]')) { const l = Array.prototype.find.call(f.children, c => c.localName === 'legend'); if (!(l && l.contains(e)) && f !== e) return true; } return false; };
 const field = Base => class extends Base {
   get form() { return formOf(this); }
-  get labels() { const id = this.id; return doc.querySelectorAll('label').length ? Array.prototype.filter.call(doc.querySelectorAll('label'), l => l.contains(this) && !l.htmlFor || id && l.htmlFor === id) : []; }
-  get willValidate() { return !this.disabled; }
-  get validationMessage() { return this[CACHE] && this[CACHE].invalid || (this.validity.valid ? '' : 'Töltsd ki ezt a mezőt.'); }
-  setCustomValidity(m) { cached(this, 'invalid', () => ''); this[CACHE].invalid = String(m); }
-  get validity() {
-    const v = 'value' in this ? this.value : '', t = this.type, on = n => this.hasAttribute(n);
-    const r = {
-      customError: !!(this[CACHE] && this[CACHE].invalid),
-      valueMissing: on('required') && !this.disabled && (t === 'checkbox' ? !this.checked : t === 'radio' ? !radios(this).some(r => r.checked) : v === ''),
-      typeMismatch: v !== '' && (t === 'email' ? !/^[^\s@]+@[^\s@]+$/.test(v) : t === 'url' ? !$.url(v) : false),
-      patternMismatch: v !== '' && on('pattern') && !cached(this, 'p' + this.getAttribute('pattern'), () => { try { return new RegExp(`^(?:${this.getAttribute('pattern')})$`, 'u'); } catch { return /^/; } }).test(v),
-      tooLong: false,
-      tooShort: v !== '' && on('minlength') && v.length < +this.getAttribute('minlength'),
-      rangeUnderflow: v !== '' && on('min') && /number|range/.test(t) && +v < +this.getAttribute('min'),
-      rangeOverflow: v !== '' && on('max') && /number|range/.test(t) && +v > +this.getAttribute('max'),
-      stepMismatch: false, badInput: false,
-    };
-    r.valid = !Object.values(r).some(Boolean);
-    return r;
-  }
-  checkValidity() { const ok = this.disabled || this.validity.valid; if (!ok) dispatch(this, new Event('invalid', { cancelable: true })); return ok; }
-  reportValidity() { const ok = this.checkValidity(); if (!ok) { this.focus(); $.say(this.validationMessage); } return ok; }
+  get labels() { if (this.type === 'hidden') return null; const id = this.id; return listOf(NodeList, Array.prototype.filter.call(this.getRootNode().querySelectorAll('label'), l => l.contains(this) && !l.htmlFor || id && l.htmlFor === id)); }
+  get willValidate() { const n = this.localName; return !(n === 'fieldset' || n === 'output' || n === 'object' || /^(hidden|reset|button)$/.test(this.type) || (n === 'input' || n === 'textarea') && this.hasAttribute('readonly') || offBy(this) || this.closest('datalist')); }
+  get validity() { return cached(this, 'validity', () => new ValidityState(S, this)); }
+  get validationMessage() { if (!this.willValidate) return ''; const v = this.validity; for (const p of PROBLEMS) if (v[p]) return p === 'customError' ? this[CACHE].invalid : SAY[p](this); return ''; }
+  setCustomValidity(m) { need(arguments, 1); cached(this, 'invalid', () => ''); this[CACHE].invalid = `${m}`.replace(/\r\n?/g, '\n'); }
+  checkValidity() { return !this.willValidate || this.validity.valid || (dispatch(this, trust(new Event('invalid', { cancelable: true })), true), false); }
+  reportValidity() { if (!this.willValidate || this.validity.valid) return true; if (dispatch(this, trust(new Event('invalid', { cancelable: true })), true)) { this.focus(); $.say(this.validationMessage); } return false; }
 };
-const radios = e => Array.prototype.filter.call(doc.querySelectorAll('input'), r => r.type === 'radio' && r.name === e.name && r.form === e.form);
+const radios = e => Array.prototype.filter.call(e.getRootNode().querySelectorAll('input'), r => r.type === 'radio' && r.name === e.name && r.form === e.form);
 const TYPES = 'hidden text search tel url email password date month week time datetime-local number range color checkbox radio file submit image reset button';
 const typing = {
   get selectionStart() { return $.caret(this); }, set selectionStart(v) { $.setCaret(this, v); },
@@ -730,27 +777,33 @@ const typing = {
   select() { $.focus(this); $.setCaret(this, this.value.length, 0); },
   setRangeText(t, a = this.selectionStart, b = this.selectionEnd) { const v = this.value; this.value = v.slice(0, a) + t + v.slice(b); },
 };
+const stepBy = (e, n) => {
+  const k = kindOf(e), s = k ? stepOf(e, k) : 0; if (!s) throw new DOMException('This form element does not have an allowed value step.', 'InvalidStateError'); const lo = limit(e, k, 'min'), top = limit(e, k, 'max'), hi = isNaN(top) && k === KINDS.time ? DAY - 1 : top, f = stepBase(e, k); if (lo > hi) return;
+  let v = k.read(e.value); if (isNaN(v)) v = 0; const from = v, q = (v - f) / s, whole = Math.abs(q - Math.round(q)) < 1e-7; v = whole ? v + n * s : f + (n > 0 ? Math.ceil(q) : Math.floor(q)) * s; if (v < lo) v = f + Math.ceil((lo - f) / s - 1e-9) * s; if (v > hi) v = f + Math.floor((hi - f) / s + 1e-9) * s;
+  if (n > 0 && v < from || n < 0 && v > from) return; e.value = k.write(+v.toFixed(10));
+};
 const Input = element('HTMLInputElement', 'input', 'name placeholder accept alt autocomplete dirName formAction:u formMethod formTarget formNoValidate:b max min step pattern size:n src:u multiple:b readOnly:b required:b disabled:b maxLength:m minLength:m defaultValue:s:value defaultChecked:b:checked width:n height:n', class extends field(HTMLElement) {
   get type() { const t = (this.getAttribute('type') || 'text').toLowerCase(); return TYPES.split(' ').includes(t) ? t : 'text'; }
   set type(v) { this.setAttribute('type', v); }
-  get value() { const v = $.value(this); return v === '' && (this.type === 'checkbox' || this.type === 'radio') && !this.hasAttribute('value') ? 'on' : v; }
-  set value(v) { v = v === null ? '' : String(v); /^(checkbox|radio|hidden|submit|button|reset|image)$/.test(this.type) ? this.setAttribute('value', v) : $.setValue(this, v.replace(/[\r\n]/g, '')); }
+  get value() { const v = sane(this, $.value(this)); return v === '' && (this.type === 'checkbox' || this.type === 'radio') && !this.hasAttribute('value') ? 'on' : v; }
+  set value(v) { v = v === null ? '' : String(v); /^(checkbox|radio|hidden|submit|button|reset|image)$/.test(this.type) ? this.setAttribute('value', v) : (typed.delete(this), $.setValue(this, sane(this, v.replace(/[\r\n]/g, '')))); }
   get checked() { return $.flag(this, 'checked'); }
   set checked(v) { if (v && this.type === 'radio' && this.name) for (const r of radios(this)) if (r !== this) $.setFlag(r, 'checked', false); $.setFlag(this, 'checked', !!v); }
-  get valueAsNumber() { return this.value === '' ? NaN : this.type === 'number' || this.type === 'range' ? +this.value : Date.parse(this.value); }
-  set valueAsNumber(v) { this.value = isNaN(v) ? '' : v; }
-  get valueAsDate() { const t = Date.parse(this.value); return isNaN(t) ? null : new Date(t); }
+  get valueAsNumber() { const k = kindOf(this); return k ? k.read(this.value) : NaN; }
+  set valueAsNumber(v) { const k = kindOf(this); if (!k) throw new DOMException("Failed to set the 'valueAsNumber' property on 'HTMLInputElement': This input element does not support Number values.", 'InvalidStateError'); v = +v; if (Math.abs(v) === Infinity) throw new TypeError('The value provided is infinite.'); this.value = isNaN(v) ? '' : k.write(v); }
+  get valueAsDate() { const t = this.type; if (!/^(date|month|week|time)$/.test(t)) return null; const v = KINDS[t].read(this.value); return isNaN(v) ? null : new Date(t === 'month' ? dayOf(1970 + Math.floor(v / 12), (v % 12 + 12) % 12 + 1, 1) : v); }
+  set valueAsDate(d) { const t = this.type; if (!/^(date|month|week|time)$/.test(t)) throw new DOMException("Failed to set the 'valueAsDate' property on 'HTMLInputElement': This input element does not support Date values.", 'InvalidStateError'); if (d !== null && !(d instanceof Date)) throw new TypeError('The provided value is not a Date.'); const v = d === null ? NaN : d.getTime(); this.value = isNaN(v) ? '' : KINDS[t].write(t === 'month' ? (d.getUTCFullYear() - 1970) * 12 + d.getUTCMonth() : t === 'week' ? v - ((new Date(v).getUTCDay() + 6) % 7) * DAY - v % DAY : v); }
   get files() { return this.type === 'file' ? cached(this, 'files', () => Object.assign([], { item: () => null })) : null; }
   get list() { const id = this.getAttribute('list'); return id ? doc.getElementById(id) : null; }
-  stepUp(n = 1) { this.value = (+this.value || 0) + n * (+this.step || 1); }
-  stepDown(n = 1) { this.stepUp(-n); }
+  stepUp(n = 1) { stepBy(this, Math.trunc(n)); }
+  stepDown(n = 1) { stepBy(this, -Math.trunc(n)); }
   showPicker() {}
 });
 mix(Input, typing);
 const TextArea = element('HTMLTextAreaElement', 'textarea', 'name placeholder autocomplete rows:n cols:n wrap readOnly:b required:b disabled:b maxLength:m minLength:m', class extends field(HTMLElement) {
   get type() { return 'textarea'; }
-  get value() { return $.value(this); }
-  set value(v) { $.setValue(this, v === null ? '' : String(v)); }
+  get value() { return $.value(this).replace(/\r\n?/g, '\n'); }
+  set value(v) { typed.delete(this); $.setValue(this, v === null ? '' : String(v)); }
   get defaultValue() { return this.textContent; } set defaultValue(v) { this.textContent = v; }
   get textLength() { return this.value.length; }
 });
@@ -800,6 +853,8 @@ element('HTMLLabelElement', 'label', 'htmlFor:s:for', class extends HTMLElement 
 element('HTMLFieldSetElement', 'fieldset', 'name disabled:b', class extends field(HTMLElement) { get elements() { return this.querySelectorAll('input,select,textarea,button,fieldset,output,object'); } get type() { return 'fieldset'; } });
 element('HTMLLegendElement', 'legend', 'align');
 element('HTMLOutputElement', 'output', 'name', class extends field(HTMLElement) { get value() { return this.textContent; } set value(v) { this.textContent = v; } get type() { return 'output'; } });
+// Tells the fields that are not in order, and who did not object to a message.
+const problems = f => [...f.elements].filter(e => e.willValidate && !e.validity.valid).map(e => [e, dispatch(e, trust(new Event('invalid', { cancelable: true })), true)]);
 const Form = element('HTMLFormElement', 'form', 'name target enctype encoding:s:enctype acceptCharset:s:accept-charset autocomplete noValidate:b rel', class extends HTMLElement {
   get action() { const v = this.getAttribute('action'); const u = $.url(v || doc.URL, doc.baseURI); return u ? u[0] : v; }
   set action(v) { this.setAttribute('action', v); }
@@ -812,8 +867,8 @@ const Form = element('HTMLFormElement', 'form', 'name target enctype encoding:s:
   submit() { $.submit(this, this); }
   requestSubmit(by) { submitForm(this, by || null); }
   reset() { if (dispatch(this, new Event('reset', { bubbles: true, cancelable: true }))) $.reset(this); }
-  checkValidity() { return this.elements ? Array.prototype.filter.call(this.elements, e => e.checkValidity && !e.checkValidity()).length === 0 : true; }
-  reportValidity() { const bad = Array.prototype.find.call(this.elements, e => e.checkValidity && !e.checkValidity()); if (bad) bad.reportValidity(); return !bad; }
+  checkValidity() { return !problems(this).length; }
+  reportValidity() { const bad = problems(this), first = bad.find(x => x[1]); if (first) { first[0].focus(); $.say(first[0].validationMessage); } return !bad.length; }
   [Symbol.iterator]() { return this.elements[Symbol.iterator](); }
 });
 $.formNames(Form.prototype);
@@ -834,22 +889,159 @@ const factory = (name, make, proto) => { const f = { [name]: function (...a) { r
 factory('Image', (w, h) => { const i = doc.createElement('img'); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; }, Image_.prototype);
 factory('Option', (text, value, def, sel) => { const o = doc.createElement('option'); if (text !== undefined) o.text = text; if (value !== undefined) o.value = value; if (def) o.setAttribute('selected', ''); if (sel) o.selected = true; return o; }, Option.prototype);
 
-class CSSStyleSheet {
-  #e; #rules = null; #text = ''; #number = 0;
-  constructor(e) { this.#e = $.isNode(e) ? e : null; this.media = { mediaText: '', length: 0 }; this.type = 'text/css'; this.href = this.#e && this.#e.getAttribute('href'); this.title = null; this.disabled = false; this.parentStyleSheet = null; }
-  get ownerNode() { return this.#e; }
-  #all() { if (!this.#rules) this.#rules = $.splitRules(this.#e ? this.#e.textContent : this.#text); return this.#rules; }
-  #changed() { if (this.#e) $.sheetText(this.#e, this.#rules.join('\n')); else if (this.#number) $.makeSheet(this.#number, this.#rules ? this.cssText : this.#text); }
-  static number(s) { if (s.#e) throw new DOMException("Can't adopt non-constructed stylesheets.", 'NotAllowedError'); if (!s.#number) { s.#number = ++sheetCount; $.makeSheet(s.#number, s.#rules ? s.cssText : s.#text); } return s.#number; }
-  get cssText() { return this.#all().join('\n'); }
-  get cssRules() { const l = this.#all().map(t => { const i = t.indexOf('{'); const r = { cssText: t, selectorText: t[0] === '@' ? undefined : t.slice(0, i).trim(), type: t[0] === '@' ? 4 : 1, parentStyleSheet: this, cssRules: [], style: { cssText: t.slice(i + 1, t.lastIndexOf('}')).trim() } }; return r; }); l.item = i => l[i] || null; return l; }
-  get rules() { return this.cssRules; }
-  insertRule(t, i = 0) { const l = this.#all(); if (i > l.length) throw new DOMException('The index provided is larger than the maximum index.', 'IndexSizeError'); if (!$.splitRules(String(t)).length) throw new DOMException(`Failed to parse the rule '${t}'.`, 'SyntaxError'); l.splice(i, 0, String(t)); this.#changed(); return i; }
-  deleteRule(i) { this.#all().splice(i, 1); this.#changed(); }
-  addRule(s, t, i = this.#all().length) { this.insertRule(`${s}{${t}}`, i); return -1; }
-  removeRule(i = 0) { this.deleteRule(i); }
-  replaceSync(t) { this.#text = String(t); this.#rules = null; this.#changed(); }
-  replace(t) { this.replaceSync(t); return Promise.resolve(this); }
+// ---- Style sheets and their rules ----
+const RULE = Symbol('rule'), SHEET = Symbol('sheet');
+const listClass = name => { const C = { [name]: class { constructor() { illegal(); } item(i) { return this[i >>> 0] || null; } } }[name]; hidden(C.prototype, Symbol.iterator, Array.prototype.values); return C; };
+const CSSRuleList = listClass('CSSRuleList'), StyleSheetList = listClass('StyleSheetList');
+const listOf = (C, all) => $.disguise(Object.setPrototypeOf([...all], C.prototype));
+const slipIn = (l, i, x) => { for (let k = l.length; k > i; k--) l[k] = l[k - 1]; l[i] = x; }, takeOut = (l, i) => { const x = l[i]; for (let k = i; k < l.length - 1; k++) l[k] = l[k + 1]; l.length--; return x; };
+class MediaList {
+  constructor(k, text, changed) { if (k !== S) illegal(); hidden(this, S, { all: [], changed }); MediaList.read(this, text); }
+  static read(l, text) { const s = l[S]; for (let i = 0; i < s.all.length; i++) delete l[i]; s.all = splitTop(text).map(tidyMedia).filter(Boolean); s.all.forEach((x, i) => { l[i] = x; }); }
+  get mediaText() { return this[S].all.join(', '); } set mediaText(v) { MediaList.read(this, v === null ? '' : `${v}`); this[S].changed(); }
+  get length() { return this[S].all.length; } item(i) { const x = this[S].all[i >>> 0]; return x === undefined ? null : x; } toString() { return this.mediaText; }
+  appendMedium(m) { m = tidyMedia(`${m}`); const { all } = this[S]; if (!m || all.includes(m)) return; MediaList.read(this, [...all, m].join()); this[S].changed(); }
+  deleteMedium(m) { m = tidyMedia(`${m}`); const { all } = this[S]; if (!all.includes(m)) throw new DOMException(`Failed to delete '${m}'.`, 'NotFoundError'); MediaList.read(this, all.filter(x => x !== m).join()); this[S].changed(); }
+}
+hidden(MediaList.prototype, Symbol.iterator, Array.prototype.values);
+// Cuts at commas that are not inside of brackets or quotes.
+const splitTop = (t, at = ',') => { const out = []; let depth = 0, quote = '', from = 0; for (let i = 0; i < t.length; i++) { const c = t[i]; if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; } else if (c === '"' || c === "'") quote = c; else if ('([{'.includes(c)) depth++; else if (')]}'.includes(c)) depth--; else if (c === at && depth <= 0) { out.push(t.slice(from, i)); from = i + 1; } } out.push(t.slice(from)); return out; };
+const squeeze = t => t.trim().replace(/\s+/g, ' ');
+const tidyMedia = t => { t = squeeze(t); if (!t) return ''; const ok = /^(?:(?:not|only) )?[a-z][\w-]*(?: and (?:not )?\(.*\))*$/i.test(t) || /^(?:not )?\(.*\)(?: (?:and|or) (?:not )?\(.*\))*$/i.test(t); if (!ok) return 'not all'; return t.replace(/^[\w -]+?(?=$| and )/, x => x.toLowerCase()).replace(/\(\s*([\w-]+)\s*:\s*([^()]*?)\s*\)/g, (x, n, v) => `(${n.toLowerCase()}: ${v})`).replace(/^all and /, ''); };
+// A selector as browsers write it, or null.
+const tidySelector = t => {
+  t = `${t}`.trim(); if (!t || !$.isSelector(t)) return null; let out = '', i = 0; const parts = t.match(/"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|\\(?:[\da-f]{1,6}\s?|.)|\s*[>+~,]\s*|\s+|[()[\]]|[^\s>+~,()[\]"'\\]+/gis) || []; let box = 0, round = 0;
+  for (const p of parts) {
+    if (box) { if (p === ']') box--; out += p === ']' ? p : p.trim(); continue; } if (p === '[') { box++; out += p; continue; } if (p === '(') round++; if (p === ')') { round--; out = out.trimEnd(); }
+    const s = p.trim(); if (!s) out += out.endsWith('(') || out.endsWith(' ') ? '' : ' '; else if (s === ',') out = `${out.trimEnd()}, `; else if (/^[>+~]$/.test(s) && !/:nth-[\w-]*\([^)]*$/i.test(out)) out = out.trim() ? `${out.trimEnd()} ${s} ` : `${s} `; else out += /^[>+~]$/.test(s) ? p : p;
+  }
+  return out.trim().replace(/\[\s*([^\s=~|^$*\]]+)\s*([~|^$*]?=)\s*([^"'\s\]]+)\s*(?:([is])\s*)?\]/gi, (x, n, op, v, f) => `[${n}${op}"${v}"${f ? ` ${f}` : ''}]`).replace(/(^|[^:]):(before|after|first-line|first-letter)\b/gi, (x, a, n) => `${a}::${n.toLowerCase()}`).replace(/(^|[\s>+~(,])\*(?=[.#:[])/g, '$1');
+};
+// What stands between the outer brackets, and before them.
+const headOf = t => { const i = t.indexOf('{'); return i < 0 ? t.replace(/;\s*$/, '') : t.slice(0, i); }, bodyOf = t => { const i = t.indexOf('{'), j = t.lastIndexOf('}'); return i < 0 ? '' : t.slice(i + 1, j > i ? j : undefined); };
+class CSSRule {
+  constructor(k, text, sheet, parent) { if (k !== S) illegal(); hidden(this, RULE, { text, sheet, parent, own: false }); }
+  get type() { return 0; } get parentRule() { return this[RULE].parent; } get parentStyleSheet() { return this[RULE].parent ? this[RULE].parent.parentStyleSheet : this[RULE].sheet; }
+  get cssText() { return squeeze(this[RULE].text); } set cssText(v) {}
+}
+constants(CSSRule, { STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE: 4, FONT_FACE_RULE: 5, PAGE_RULE: 6, MARGIN_RULE: 9, NAMESPACE_RULE: 10, KEYFRAMES_RULE: 7, KEYFRAME_RULE: 8, COUNTER_STYLE_RULE: 11, SUPPORTS_RULE: 12, FONT_FEATURE_VALUES_RULE: 14 });
+// The rule is no longer what the source says, nor is anything around it.
+const ruleChanged = r => { for (let x = r; x; x = x[RULE].parent) x[RULE].own = true; const sheet = r.parentStyleSheet; if (sheet) CSSStyleSheet.changed(sheet); };
+const sourceOf = r => r[RULE].own ? r.cssText : r[RULE].text;
+// The declarations live in an element that is not part of any page.
+const RULE_OF = new WeakMap();
+const styleOfRule = r => { const o = r[RULE]; if (!o.style) { const e = doc.createElement('i'); e.style.cssText = bodyOf(o.text); o.style = e.style; o.holder = e; hidden(o.style, 'parentRule', r); RULE_OF.set(e, r); $.watchStyle(e); } return o.style; };
+$.ruleStyle = e => { const r = RULE_OF.get(e); if (r) ruleChanged(r); };
+const block = style => { const t = style.cssText; return t ? `{ ${t} }` : '{ }'; };
+const styled = (C, more) => { accessor(C.prototype, 'style', function () { return styleOfRule(this); }, function (v) { styleOfRule(this).cssText = v; }); return C; };
+const groupList = o => o.list || (o.list = listOf(CSSRuleList, $.splitRules(bodyOf(o.text)).map(t => ruleOf(t, o.sheet, o.self)).filter(Boolean)));
+class CSSGroupingRule extends CSSRule {
+  constructor(...a) { super(...a); this[RULE].self = this; }
+  get cssRules() { return groupList(this[RULE]); }
+  insertRule(t, i = 0) { need(arguments, 1); const o = this[RULE]; i = addRule(groupList(o), `${t}`, i >>> 0, o.sheet, this); ruleChanged(this); return i; }
+  deleteRule(i) { need(arguments, 1); dropRule(groupList(this[RULE]), i >>> 0); ruleChanged(this); }
+}
+const addRule = (l, t, i, sheet, parent) => {
+  if (i > l.length) throw new DOMException(`Failed to execute 'insertRule': The index provided (${i}) is larger than the maximum index (${l.length}).`, 'IndexSizeError'); if (/^\s*@(import|namespace|layer)[^{;]*$/i.test(t)) t += ';'; const all = $.splitRules(t); if (parent && all.length === 1 && /^@(import|namespace)/i.test(all[0])) throw new DOMException("Failed to execute 'insertRule': Failed to insert the rule.", 'HierarchyRequestError'); const r = all.length === 1 ? ruleOf(all[0], sheet, parent) : null; if (!r) throw new DOMException(`Failed to execute 'insertRule': Failed to parse the rule '${t}'.`, 'SyntaxError');
+  const early = x => x instanceof CSSImportRule || x instanceof CSSNamespaceRule, hier = () => { throw new DOMException("Failed to execute 'insertRule': Failed to insert the rule.", 'HierarchyRequestError'); };
+  if (early(r)) { if (parent || Array.prototype.slice.call(l, 0, i).some(x => !(x instanceof CSSImportRule || x instanceof CSSLayerStatementRule || x instanceof CSSNamespaceRule && r instanceof CSSNamespaceRule))) hier(); if (r instanceof CSSNamespaceRule && Array.prototype.some.call(l, x => !early(x))) throw new DOMException('Failed to insert the rule.', 'InvalidStateError'); } else if (l[i] && early(l[i]) && !(r instanceof CSSLayerStatementRule)) hier();
+  slipIn(l, i, r); return i;
+};
+const dropRule = (l, i) => { if (i >= l.length) throw new DOMException(`Failed to execute 'deleteRule': The index provided (${i}) is larger than the maximum index (${l.length - 1}).`, 'IndexSizeError'); const r = takeOut(l, i); r[RULE].parent = r[RULE].sheet = null; return r; };
+const inside = l => l.length ? `{\n${Array.prototype.map.call(l, r => `  ${r.cssText.replace(/\n/g, '\n  ')}`).join('\n')}\n}` : '{\n}';
+class CSSStyleRule extends CSSGroupingRule {
+  get type() { return 1; }
+  get selectorText() { const o = this[RULE]; return o.selector || (o.selector = tidySelector(headOf(o.text)) || squeeze(headOf(o.text))); } set selectorText(v) { const s = tidySelector(v); if (s) { styleOfRule(this); this[RULE].selector = s; ruleChanged(this); } }
+  get cssText() { return `${this.selectorText} ${block(styleOfRule(this))}`; } set cssText(v) {}
+}
+styled(CSSStyleRule);
+class CSSConditionRule extends CSSGroupingRule { get conditionText() { return squeeze(headOf(this[RULE].text).replace(/^@[\w-]+/, '')); } }
+class CSSMediaRule extends CSSConditionRule {
+  get type() { return 4; } get media() { const o = this[RULE]; return o.media || (o.media = new MediaList(S, headOf(o.text).replace(/^@media/i, ''), () => ruleChanged(this))); } set media(v) { this.media.mediaText = v; }
+  get conditionText() { return this.media.mediaText; } get matches() { return $.media(this.conditionText); } get cssText() { return `@media ${this.conditionText} ${inside(this.cssRules)}`; } set cssText(v) {}
+}
+class CSSSupportsRule extends CSSConditionRule { get type() { return 12; } get matches() { return $.supports(this.conditionText); } get cssText() { return `@supports ${this.conditionText} ${inside(this.cssRules)}`; } set cssText(v) {} }
+class CSSContainerRule extends CSSConditionRule { get containerName() { const m = /^(?!not\b|style\()([\w-]+)(?=\s|$)/i.exec(super.conditionText); return m ? m[1] : ''; } get containerQuery() { return super.conditionText.slice(this.containerName.length).trim(); } get cssText() { return `@container ${this.conditionText} ${inside(this.cssRules)}`; } set cssText(v) {} }
+class CSSLayerBlockRule extends CSSGroupingRule { get name() { return squeeze(headOf(this[RULE].text).replace(/^@layer/i, '')); } get cssText() { return `@layer ${this.name ? `${this.name} ` : ''}${inside(this.cssRules)}`; } set cssText(v) {} }
+class CSSLayerStatementRule extends CSSRule { get nameList() { return Object.freeze(squeeze(headOf(this[RULE].text).replace(/^@layer/i, '')).split(/\s*,\s*/)); } get cssText() { return `@layer ${this.nameList.join(', ')};`; } set cssText(v) {} }
+class CSSScopeRule extends CSSGroupingRule { get start() { const m = /^@scope\s*\(([^)]*)\)/i.exec(headOf(this[RULE].text)); return m ? m[1].trim() : null; } get end() { const m = /\bto\s*\(([^)]*)\)/i.exec(headOf(this[RULE].text)); return m ? m[1].trim() : null; } get cssText() { return `${squeeze(headOf(this[RULE].text))} ${inside(this.cssRules)}`; } set cssText(v) {} }
+class CSSStartingStyleRule extends CSSGroupingRule { get cssText() { return `@starting-style ${inside(this.cssRules)}`; } set cssText(v) {} }
+const keyText = t => { const l = `${t}`.split(',').map(x => { x = x.trim().toLowerCase(); if (x === 'from') return '0%'; if (x === 'to') return '100%'; const m = /^\+?(\d*\.?\d+(?:e[+-]?\d+)?)%$/.exec(x); return m && +m[1] <= 100 ? `${+m[1]}%` : null; }); return l.length && l.every(Boolean) ? l.join(', ') : null; };
+class CSSKeyframeRule extends CSSRule {
+  get type() { return 8; } get keyText() { const o = this[RULE]; return o.key || (o.key = keyText(headOf(o.text))); } set keyText(v) { const k = keyText(v); if (!k) throw new DOMException(`Failed to set the 'keyText' property on 'CSSKeyframeRule': The key '${v}' is invalid and cannot be parsed`, 'SyntaxError'); styleOfRule(this); this[RULE].key = k; ruleChanged(this); }
+  get cssText() { return `${this.keyText} ${block(styleOfRule(this))}`; } set cssText(v) {}
+}
+styled(CSSKeyframeRule);
+const frameOf = (t, o) => /\{/.test(t) && keyText(headOf(t)) ? new CSSKeyframeRule(S, t, o.sheet, o.self) : null;
+const findFrame = (r, k) => { k = keyText(k); const l = r.cssRules; if (k) for (let i = l.length; i--;) if (l[i].keyText === k) return i; return -1; };
+class CSSKeyframesRule extends CSSRule {
+  constructor(...a) {
+    super(...a); const o = this[RULE]; o.name = squeeze(headOf(o.text).replace(/^@(-webkit-)?keyframes/i, '')).replace(/^(["'])(.*)\1$/, '$2'); o.list = null;
+    return o.self = new Proxy(this, { get: (t, k, r) => typeof k === 'string' && /^\d+$/.test(k) ? t.cssRules[k] : Reflect.get(t, k, t), has: (t, k) => typeof k === 'string' && /^\d+$/.test(k) ? k in t.cssRules : Reflect.has(t, k), set: (t, k, v) => Reflect.set(t, k, v, t) });
+  }
+  get type() { return 7; } get length() { return this.cssRules.length; }
+  get name() { return this[RULE].name; } set name(v) { this.cssRules; this[RULE].name = `${v}`; ruleChanged(this); }
+  get cssRules() { const o = this[RULE]; return o.list || (o.list = listOf(CSSRuleList, $.splitRules(bodyOf(o.text)).map(t => frameOf(t, o)).filter(Boolean))); }
+  appendRule(t) { const all = $.splitRules(`${t}`), r = all.length === 1 ? frameOf(all[0], this[RULE]) : null; if (!r) return; const l = this.cssRules; l[l.length] = r; ruleChanged(this); }
+  deleteRule(k) { const i = findFrame(this, k); if (i >= 0) { const r = takeOut(this.cssRules, i); r[RULE].parent = r[RULE].sheet = null; ruleChanged(this); } } findRule(k) { const i = findFrame(this, k); return i < 0 ? null : this.cssRules[i]; }
+  get cssText() { const n = this.name; return `@keyframes ${/^-?[_a-zA-Z\u0080-\uFFFF][\w\u0080-\uFFFF-]*$/.test(n) && !/^(none|initial|inherit|unset|revert|default|revert-layer)$/i.test(n) ? n : JSON.stringify(n)} { \n${Array.prototype.map.call(this.cssRules, r => `  ${r.cssText}\n`).join('')}}`; } set cssText(v) {}
+}
+// `@font-face` and the like: names that no element knows.
+class CSSFontFaceDescriptors {
+  constructor(k, r) { if (k !== S) illegal(); const all = new Map(); for (const d of splitTop(bodyOf(r[RULE].text), ';')) { const i = d.indexOf(':'); if (i > 0) all.set(d.slice(0, i).trim().toLowerCase(), squeeze(d.slice(i + 1)).replace(/url\(\s*([^"'\s)][^)]*?)\s*\)/gi, 'url("$1")')); } hidden(this, S, { all, r }); [...all.keys()].forEach((n, i) => { this[i] = n; }); }
+  get length() { return this[S].all.size; } item(i) { return [...this[S].all.keys()][i] || ''; } getPropertyValue(n) { return this[S].all.get(`${n}`.toLowerCase()) || ''; } getPropertyPriority() { return ''; } get parentRule() { return this[S].r; }
+  setProperty(n, v) { const { all, r } = this[S]; v = `${v}`.trim(); if (v) all.set(`${n}`.toLowerCase(), v); else all.delete(`${n}`.toLowerCase()); ruleChanged(r); } removeProperty(n) { const v = this.getPropertyValue(n); this[S].all.delete(`${n}`.toLowerCase()); ruleChanged(this[S].r); return v; }
+  get cssText() { return [...this[S].all].map(p => `${p[0]}: ${p[1]};`).join(' '); }
+}
+for (const n of 'src font-family font-style font-weight font-stretch font-display unicode-range size-adjust ascent-override descent-override line-gap-override font-feature-settings font-variation-settings'.split(' ')) for (const k of new Set([n, n.replace(/-(\w)/g, (x, c) => c.toUpperCase())])) accessor(CSSFontFaceDescriptors.prototype, k, function () { return this.getPropertyValue(n); }, function (v) { this.setProperty(n, v); });
+const described = (name, at, type) => { const C = { [name]: class extends CSSRule { get type() { return type; } get style() { const o = this[RULE]; return o.style || (o.style = new CSSFontFaceDescriptors(S, this)); } get cssText() { return `${squeeze(headOf(this[RULE].text))} ${block(this.style)}`; } set cssText(v) {} } }[name]; return C; };
+const CSSFontFaceRule = described('CSSFontFaceRule', 'font-face', 5), CSSPageRule = described('CSSPageRule', 'page', 6), CSSCounterStyleRule = described('CSSCounterStyleRule', 'counter-style', 11), CSSPropertyRule = described('CSSPropertyRule', 'property', 0);
+accessor(CSSPageRule.prototype, 'selectorText', function () { return squeeze(headOf(this[RULE].text).replace(/^@page/i, '')); });
+for (const C of [CSSCounterStyleRule, CSSPropertyRule]) accessor(C.prototype, 'name', function () { return squeeze(headOf(this[RULE].text).replace(/^@[\w-]+/, '')); });
+getters(CSSPropertyRule.prototype, { syntax() { return this.style.getPropertyValue('syntax').replace(/^["']|["']$/g, ''); }, inherits() { return this.style.getPropertyValue('inherits') === 'true'; }, initialValue() { return this.style.getPropertyValue('initial-value') || null; } });
+class CSSImportRule extends CSSRule {
+  #parts() { const o = this[RULE]; if (!o.parts) { const m = /^@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)|"([^"]*)"|'([^']*)')\s*([^]*?);?\s*$/i.exec(o.text) || []; let rest = m[6] || '', layer = null, supports = null; rest = rest.replace(/^layer(\(([^)]*)\))?(?=\s|$)/i, (x, a, n) => { layer = n ? n.trim() : ''; return ''; }).trim().replace(/^supports\(((?:[^()]|\([^()]*\))*)\)/i, (x, c) => { supports = c.trim(); return ''; }); o.parts = { href: m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? '', layer, supports, media: new MediaList(S, rest, () => ruleChanged(this)) }; } return o.parts; }
+  get type() { return 3; } get href() { return this.#parts().href; } get layerName() { return this.#parts().layer; } get supportsText() { return this.#parts().supports; } get media() { return this.#parts().media; } set media(v) { this.media.mediaText = v; }
+  get styleSheet() { const o = this[RULE]; if (o.inner === undefined) { const u = $.url(this.href, o.sheet && o.sheet.href || doc.baseURI); o.inner = u ? CSSStyleSheet.make({ href: u[0], rule: this, up: o.sheet }) : null; } return o.inner; }
+  get cssText() { const p = this.#parts(), m = p.media.mediaText; return `@import url("${p.href}")${p.layer === null ? '' : p.layer ? ` layer(${p.layer})` : ' layer'}${p.supports === null ? '' : ` supports(${p.supports})`}${m ? ` ${m}` : ''};`; } set cssText(v) {}
+}
+class CSSNamespaceRule extends CSSRule { #m() { return /^@namespace\s+(?:([\w-]+)\s+)?(?:url\(\s*["']?([^"')]*)["']?\s*\)|["']([^"']*)["'])/i.exec(this[RULE].text) || []; } get type() { return 10; } get prefix() { return this.#m()[1] || ''; } get namespaceURI() { const m = this.#m(); return m[2] || m[3] || ''; } get cssText() { return `@namespace ${this.prefix ? `${this.prefix} ` : ''}url("${this.namespaceURI}");`; } set cssText(v) {} }
+const AT_RULES = { media: CSSMediaRule, supports: CSSSupportsRule, container: CSSContainerRule, scope: CSSScopeRule, 'starting-style': CSSStartingStyleRule, keyframes: CSSKeyframesRule, '-webkit-keyframes': CSSKeyframesRule, 'font-face': CSSFontFaceRule, page: CSSPageRule, 'counter-style': CSSCounterStyleRule, property: CSSPropertyRule, import: CSSImportRule, namespace: CSSNamespaceRule };
+const ruleOf = (t, sheet, parent) => {
+  const open = t.includes('{'); if (t[0] !== '@') return open && ((parent && parent instanceof CSSStyleRule) || $.isSelector(headOf(t))) ? new CSSStyleRule(S, t, sheet, parent) : null;
+  const name = /^@([\w-]+)/.exec(t); if (!name) return null; const n = name[1].toLowerCase(); if (n === 'layer') return open ? new CSSLayerBlockRule(S, t, sheet, parent) : new CSSLayerStatementRule(S, t, sheet, parent);
+  const C = Object.hasOwn(AT_RULES, n) ? AT_RULES[n] : null; if (!C || open === (C === CSSImportRule || C === CSSNamespaceRule) || parent && (C === CSSImportRule || C === CSSNamespaceRule)) return null; return new C(S, t, sheet, parent);
+};
+
+class StyleSheet {
+  constructor() { illegal(); }
+  get type() { return 'text/css'; } get href() { return this[SHEET].href; } get ownerNode() { return this[SHEET].node; } get parentStyleSheet() { return this[SHEET].up; } get title() { const { node } = this[SHEET]; return node && node.getAttribute('title') || null; }
+  get media() { const o = this[SHEET]; return o.media || (o.media = new MediaList(S, o.query || o.node && o.node.getAttribute('media') || '', () => { if (o.node) o.node.setAttribute('media', o.media.mediaText); else CSSStyleSheet.changed(this); })); } set media(v) { this.media.mediaText = v; }
+  get disabled() { return this[SHEET].disabled; } set disabled(v) { const o = this[SHEET]; if (o.disabled === !!v) return; o.disabled = !!v; CSSStyleSheet.told(this); }
+}
+class CSSStyleSheet extends StyleSheet {
+  constructor(o) { const s = Object.create(new.target.prototype); o = dictionary(o, 'options'); hidden(s, SHEET, { node: null, href: null, up: null, rule: null, made: true, text: '', list: null, number: 0, disabled: !!o.disabled, media: null, query: o.media === undefined ? '' : `${o.media}`, base: o.baseURL }); if (o.baseURL !== undefined && !$.url(`${o.baseURL}`, doc.baseURI)) throw new DOMException('Constructed style sheets must have a valid base URL', 'NotAllowedError'); return s; }
+  static make({ node = null, href = null, rule = null, up = null }) { const s = Object.create(CSSStyleSheet.prototype); hidden(s, SHEET, { node, href, up, rule, made: false, text: null, list: null, number: 0, disabled: false, media: null }); return s; }
+  // Everything the sheet says, for the engine.
+  static whole(s) { const o = s[SHEET]; if (o.disabled) return []; const all = o.list ? Array.prototype.map.call(o.list, sourceOf) : [CSSStyleSheet.source(s)], q = o.made && s.media.mediaText; return q ? [`@media ${q} {`, ...all, '}'] : all; }
+  static source(s) {
+    const o = s[SHEET]; if (o.text !== null) return o.text; if (!o.href) return o.text = o.node ? o.node.textContent : '';
+    if (partsOrigin(o.href) !== location.origin && !/^data:/i.test(o.href)) throw new DOMException("Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules", 'SecurityError');
+    const [error, status, , , , , , data] = $.requestNow(o.href, 'GET', [], null, 'same-origin', true, false, false); return o.text = error !== null || status >= 400 ? '' : $.decode(data, 'utf-8', false, true);
+  }
+  static told(s) { const o = s[SHEET]; if (o.made) { if (o.number) $.makeSheet(o.number, CSSStyleSheet.whole(s).join('\n')); } else if (o.node && o.node[CACHE] && o.node[CACHE].sheet === s) $.sheetText(o.node, CSSStyleSheet.whole(s)); }
+  static changed(s) { if (s[SHEET].rule) return; CSSStyleSheet.told(s); }
+  static number(s) { if (!(s instanceof CSSStyleSheet)) throw new TypeError("Failed to convert value to 'CSSStyleSheet'."); const o = s[SHEET]; if (!o.made) throw new DOMException("Can't adopt non-constructed stylesheets.", 'NotAllowedError'); if (!o.number) { o.number = ++sheetCount; $.makeSheet(o.number, CSSStyleSheet.whole(s).join('\n')); } return o.number; }
+  static list(s) { const o = s[SHEET]; return o.list || (o.list = listOf(CSSRuleList, $.splitRules(CSSStyleSheet.source(s)).map(t => ruleOf(t, s, null)).filter(r => r && !(o.made && r instanceof CSSImportRule)))); }
+  get ownerRule() { return this[SHEET].rule; } get cssRules() { return CSSStyleSheet.list(this); } get rules() { return this.cssRules; }
+  insertRule(t, i = 0) {
+    need(arguments, 1); const l = CSSStyleSheet.list(this), o = this[SHEET]; t = `${t}`; if (o.made && /^\s*@import/i.test(t)) throw new DOMException("Can't insert @import rules into a constructed stylesheet.", 'SyntaxError'); i = addRule(l, t, i >>> 0, this, null);
+    if (o.node && o.told && !o.disabled) $.sheetRule(o.node, i, sourceOf(l[i])); else { CSSStyleSheet.changed(this); o.told = true; } return i;
+  }
+  deleteRule(i) { need(arguments, 1); const o = this[SHEET]; dropRule(CSSStyleSheet.list(this), i >>> 0); if (o.node && o.told && !o.disabled) $.sheetRule(o.node, i >>> 0, null); else { CSSStyleSheet.changed(this); o.told = true; } }
+  addRule(s = 'undefined', t = 'undefined', i = this.cssRules.length) { this.insertRule(`${s} { ${t} }`, i); return -1; } removeRule(i = 0) { this.deleteRule(i); }
+  replaceSync(t) { need(arguments, 1); const o = this[SHEET]; if (!o.made) throw new DOMException("Can't call replaceSync on non-constructed CSSStyleSheets.", 'NotAllowedError'); if (o.list) for (const r of o.list) r[RULE].sheet = null; o.text = `${t}`; o.list = null; CSSStyleSheet.told(this); }
+  replace(t) { try { need(arguments, 1); const o = this[SHEET]; if (!o.made) throw new DOMException("Can't call replace on non-constructed CSSStyleSheets.", 'NotAllowedError'); this.replaceSync(t); return Promise.resolve(this); } catch (e) { return Promise.reject(e); } }
 }
 let sheetCount = 0;
 const adoptNow = (tree, list) => $.adopt(tree, list.map(CSSStyleSheet.number));
@@ -863,11 +1055,20 @@ const watched = (tree, list) => {
   for (const m of ['push', 'pop', 'splice', 'unshift', 'shift', 'reverse', 'sort']) hidden(list, m, function (...a) { const r = Array.prototype[m].apply(this, a); adoptNow(tree, this); return r; });
   return list;
 };
-const sheetsIn = tree => { const l = Array.prototype.map.call(tree.querySelectorAll('style,link[rel~=stylesheet]'), sheetOf); l.item = i => l[i] || null; return l; };
-const sheetOf = e => cached(e, 'sheet', () => new CSSStyleSheet(e));
-$.sheetReset = e => { if (e[CACHE]) delete e[CACHE].sheet; };
-element('HTMLStyleElement', 'style', 'media type', class extends HTMLElement { get sheet() { return this.isConnected ? sheetOf(this) : null; } get styleSheet() { return undefined; } get disabled() { return false; } set disabled(v) {} });
-element('HTMLLinkElement', 'link', 'href:u rel media type hreflang as crossOrigin disabled:b integrity referrerPolicy fetchPriority', class extends HTMLElement { get sheet() { return this.isConnected && /\bstylesheet\b/i.test(this.rel) ? sheetOf(this) : null; } get relList() { return cached(this, 'rel', () => new DOMTokenList(this, 'rel')); } set relList(v) { this.setAttribute('rel', v); } });
+const sheetsIn = tree => {
+  const l = cached(tree, 'sheets', () => listOf(StyleSheetList, [])), all = Array.prototype.map.call(tree.querySelectorAll('style,link[rel~=stylesheet i]'), e => e.sheet).filter(Boolean);
+  l.length = 0; all.forEach((x, i) => { l[i] = x; }); return l;
+};
+// The sheet of an element is another one as soon as its source changes.
+const sheetOf = e => {
+  const isLink = e.localName === 'link', source = isLink ? e.href : e.textContent, old = e[CACHE] && e[CACHE].sheet; if (old && old[SHEET].source === source) return old;
+  if (old) old[SHEET].node = null; const s = CSSStyleSheet.make({ node: e, href: isLink ? source : null }); s[SHEET].source = source; if (!isLink) s[SHEET].text = source; cached(e, 'sheet', () => s); return e[CACHE].sheet = s;
+};
+$.sheetReset = e => { const o = e[CACHE] && e[CACHE].sheet; if (o) { o[SHEET].node = null; delete e[CACHE].sheet; } $.sheetReady(e); };
+// Styles written into the page are there at once, but whoever waits is told.
+$.sheetReady = e => { if (e.isConnected && e.localName === 'style') $.task(() => dispatch(e, trust(new Event('load')), true)); };
+element('HTMLStyleElement', 'style', 'media type', class extends HTMLElement { get sheet() { return this.isConnected ? sheetOf(this) : null; } get disabled() { const s = this.sheet; return !!s && s.disabled; } set disabled(v) { const s = this.sheet; if (s) s.disabled = v; } });
+element('HTMLLinkElement', 'link', 'href:u rel media type hreflang as crossOrigin disabled:b integrity referrerPolicy fetchPriority', class extends HTMLElement { get sheet() { return this.isConnected && /\bstylesheet\b/i.test(this.rel) && !this.hasAttribute('disabled') ? sheetOf(this) : null; } get relList() { return cached(this, 'rel', () => new DOMTokenList(this, 'rel')); } set relList(v) { this.setAttribute('rel', v); } });
 element('HTMLScriptElement', 'script', 'src:u type noModule:b charset crossOrigin defer:b integrity referrerPolicy fetchPriority event htmlFor:s:for', class extends HTMLElement {
   get text() { return this.textContent; } set text(v) { this.textContent = v; }
   get async() { return this.hasAttribute('async') || !(this[CACHE] && this[CACHE].ordered) && !$.fromParser(this); }
@@ -1556,8 +1757,10 @@ expose(Node, NodeList, HTMLCollection, RadioNodeList, HTMLFormControlsCollection
 adoptable(Document); adoptable(ShadowRoot);
 $.install(Node.prototype, Element.prototype, Document.prototype, DocumentFragment.prototype, tags, ShadowRoot.prototype);
 const CSSStyleDeclaration = $.CSSStyleDeclaration;
+hidden(CSSStyleDeclaration.prototype, Symbol.iterator, Array.prototype.values);
 define('CSSStyleDeclaration', CSSStyleDeclaration);
-window.CSSStyleSheet.prototype[Symbol.toStringTag] = 'CSSStyleSheet';
+const RULE_CLASSES = [StyleSheet, CSSStyleSheet, StyleSheetList, MediaList, CSSRuleList, CSSRule, CSSGroupingRule, CSSStyleRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSScopeRule, CSSStartingStyleRule, CSSKeyframeRule, CSSKeyframesRule, CSSFontFaceDescriptors, CSSFontFaceRule, CSSPageRule, CSSCounterStyleRule, CSSPropertyRule, CSSImportRule, CSSNamespaceRule];
+expose(...RULE_CLASSES); RULE_CLASSES.forEach(c => tagged(c));
 
 // ---- Watching for changes ----
 
@@ -2804,7 +3007,7 @@ class MediaQueryList extends EventTarget { constructor(q) { super(); this.media 
 accessor(MediaQueryList.prototype, 'onchange', function () { return handlerOf(this, 'change'); }, function (f) { queries.add(this); if (!this[HANDLERS]) hidden(this, HANDLERS, {}); this[HANDLERS].onchange = f; });
 define('matchMedia', q => new MediaQueryList(String(q)));
 expose(MediaQueryList);
-define('CSS', { supports: (a, b) => $.supports(b === undefined ? String(a) : `(${a}: ${b})`), escape: s => String(s).replace(/[\0-\x1f\x7f]|^-?\d|^-$|[^\x80-\uffff\w-]/g, (c, i) => c === '\0' ? '\ufffd' : c < ' ' || c === '\x7f' || /\d/.test(c) ? (c.length > 1 ? '-' : '') + `\\${c.charCodeAt(c.length - 1).toString(16)} ` : '\\' + c) });
+define('CSS', { supports: (a, b) => b === undefined ? $.supports(`${a}`) : $.supportsValue(`${a}`, `${b}`), escape: s => String(s).replace(/[\0-\x1f\x7f]|^-?\d|^-$|[^\x80-\uffff\w-]/g, (c, i) => c === '\0' ? '\ufffd' : c < ' ' || c === '\x7f' || /\d/.test(c) ? (c.length > 1 ? '-' : '') + `\\${c.charCodeAt(c.length - 1).toString(16)} ` : '\\' + c) });
 Object.defineProperty(window.CSS, Symbol.toStringTag, { value: 'CSS' });
 
 class Storage { constructor() { illegal(); } }
@@ -2997,6 +3200,8 @@ const activate = (t, e) => {
     if (tag === 'select' || tag === 'textarea') { if (tag === 'select' && e.isTrusted) $.nextOption(n); return; }
   }
 };
+// Only what the user typed can be too long or too short.
+$.edited = e => { typed.add(e); };
 const submitForm = (f, by) => {
   if (!f.isConnected) return;
   if (!f.noValidate && !(by && by.formNoValidate) && !f.reportValidity()) return;

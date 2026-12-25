@@ -105,7 +105,7 @@ pub fn is_list(vm: &mut Vm, v: &Value) -> Res<bool> {
     let mut at = v.as_obj();
     while let Some(o) = at {
         at = match vm.heap.kind(o) {
-            Kind::Array(_) => return Ok(true),
+            Kind::Array(_) => return Ok(!vm.heap.get(o).disguised),
             Kind::Proxy(Some((t, _)), _) => Some(*t),
             Kind::Proxy(None, _) => return Err(vm.type_error("Cannot use a proxy that has been revoked")),
             _ => None,

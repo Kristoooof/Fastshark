@@ -546,10 +546,54 @@ fn computed(vm: &mut Vm, c: Call) -> Res {
 }
 
 fn sheet_text(vm: &mut Vm, c: Call) -> Res {
-    let (id, text) = (element(vm, c)?, arg_text(vm, c, 1)?);
+    let id = element(vm, c)?;
+    let v = vm.arg(c, 1);
+    let all = vm.array_items(&v).iter().map(|v| vm.display(v).into()).collect();
     let w = world(vm);
-    w.rules.insert(id, text);
+    w.rules.insert(id, all);
     w.sheets_moved(id);
+    NOTHING
+}
+
+/// `(element, place, rule)`: one more rule there, or with null one less.
+fn sheet_rule(vm: &mut Vm, c: Call) -> Res {
+    let (id, at) = (element(vm, c)?, number(vm, c, 1)? as usize);
+    let rule = if vm.arg(c, 2).is_nullish() { None } else { Some(arg_text(vm, c, 2)?) };
+    let w = world(vm);
+    let all = w.rules.entry(id).or_default();
+    match rule {
+        Some(r) if at <= all.len() => all.insert(at, r.into()),
+        None if at < all.len() => drop(all.remove(at)),
+        _ => {}
+    }
+    w.sheets_moved(id);
+    NOTHING
+}
+
+/// `(property, value)`
+fn supports_value(vm: &mut Vm, c: Call) -> Res {
+    let (name, value) = (arg_text(vm, c, 0)?, arg_text(vm, c, 1)?);
+    Ok(Value::Bool(style::supports(&name, &value)))
+}
+
+/// A list of the prelude that must not look like an array.
+fn disguise(vm: &mut Vm, c: Call) -> Res {
+    let v = vm.arg(c, 0);
+    if let Some(o) = v.as_obj() {
+        vm.heap.get_mut(o).disguised = true;
+    }
+    Ok(v)
+}
+
+fn is_selector(vm: &mut Vm, c: Call) -> Res {
+    let text = arg_text(vm, c, 0)?;
+    Ok(Value::Bool(world(vm).selector(&text).is_some()))
+}
+
+/// Changes of the `style` of this element are told to the prelude.
+fn watch_style(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    world(vm).rule_styles.insert(id);
     NOTHING
 }
 
@@ -1778,6 +1822,11 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("upgradeAll", 1, nodes::upgrade_all),
         ("declareShadows", 1, nodes::declare_shadows),
         ("splitRules", 1, split_rules),
+        ("sheetRule", 3, sheet_rule),
+        ("isSelector", 1, is_selector),
+        ("supportsValue", 2, supports_value),
+        ("disguise", 1, disguise),
+        ("watchStyle", 1, watch_style),
         ("media", 1, media),
         ("supports", 1, supports),
         ("viewport", 0, viewport),

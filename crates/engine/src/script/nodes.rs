@@ -61,7 +61,9 @@ pub fn wrap_or_null(vm: &mut Vm, id: Option<NodeId>) -> Value {
 pub fn list(vm: &mut Vm, nodes: &[NodeId], elements: bool) -> Value {
     let items = nodes.iter().map(|n| wrap(vm, *n)).collect();
     let proto = world(vm).lists[usize::from(elements)];
-    Value::Obj(vm.alloc(proto, Kind::Array(items)))
+    let l = vm.alloc(proto, Kind::Array(items));
+    vm.heap.get_mut(l).disguised = true;
+    Value::Obj(l)
 }
 
 impl World {
@@ -438,11 +440,16 @@ pub fn media_changed(vm: &mut Vm, id: NodeId, what: &str) {
 
 fn now_connected(vm: &mut Vm, all: &[NodeId]) -> Res<()> {
     let w = world(vm);
-    let (mut custom, mut scripts, mut films) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut custom, mut scripts, mut films, mut styles) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for root in all {
         for n in std::iter::once(*root).chain(w.dom.doc.deep(*root)) {
             match w.dom.doc.tag(n) {
-                Some("style" | "link" | "base") => w.sheets_moved(n),
+                Some(t @ ("style" | "link" | "base")) => {
+                    if t == "style" && w.listened.contains("load") {
+                        styles.push(n);
+                    }
+                    w.sheets_moved(n);
+                }
                 Some("slot") => w.slot_moved(n),
                 Some("script") => scripts.push(n),
                 Some("video" | "audio") => films.push(n),
@@ -454,6 +461,10 @@ fn now_connected(vm: &mut Vm, all: &[NodeId]) -> Res<()> {
     for n in custom {
         let e = wrap(vm, n);
         hook(vm, "customConnected", &[e, Value::Bool(true)])?;
+    }
+    for n in styles {
+        let e = wrap(vm, n);
+        hook(vm, "sheetReady", &[e])?;
     }
     for n in films {
         media_changed(vm, n, "in");
@@ -491,7 +502,15 @@ pub fn set_attr(vm: &mut Vm, id: NodeId, name: &str, value: Option<&str>) {
         w.listened.insert(event.into());
     }
     if matches!(tag.as_str(), "link" | "style" | "base") {
+        if name == "href" {
+            w.rules.remove(&id);
+        }
         w.sheets_moved(id);
+    }
+    if name == "style" && w.rule_styles.contains(&id) {
+        let e = wrap(vm, id);
+        let _ = hook(vm, "ruleStyle", &[e]);
+        return;
     }
     if tag == "img" && matches!(name, "src" | "srcset") {
         w.image_changed(id);

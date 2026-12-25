@@ -286,7 +286,8 @@ szálon (1%-ért 28 MB).
 - **Kész:** élő listák; a válaszok darabonként érkeznek a hálózattól a lapig (`net.rs` `Flow`, `sites.rs` `Current`): ha az oldal nem
   olvassa, a kiszolgáló vár, ha megszakítja, a kapcsolat is megszűnik. A szabvány szerinti `ReadableStream`, `WritableStream`,
   `TransformStream`, `fetch` (`Headers`, `Request`, `Response`, átirányítás, `Referer`, a más webhelyektől kapott engedélyek
-  megjegyzése), `XMLHttpRequest`, `EventSource`, `CompressionStream`, `navigator.userActivation`.
+  megjegyzése), `XMLHttpRequest`, `EventSource`, `CompressionStream`, `navigator.userActivation`. A stíluslapok szabályai
+  olvashatók és módosíthatók (`CSSRule` és társai, `MediaList`), az űrlapok minden szabálya ellenőrzött (`ValidityState`).
 - **Hiányzik még, külön lépésként:** `WebAssembly`, a `crypto.subtle` titkosító függvényei.
 - **WebGL** külön döntés: a videókártya nélkül lassú volna, a hardveres dekódolás folyamatára épülhet.
 
@@ -316,6 +317,7 @@ tartozó tanúsítványt kér.
 | `streams` | 1309 / 1448 |
 | `fetch/api` | 2054 / 2268 |
 | `xhr` és `eventsource` | 1251 / 1495 |
+| `html/semantics/forms/constraints` | 903 / 920 |
 
 **Feltétel:** a hivatalos nyelvi tesztcsomag (test262) elfogadott szabványra vonatkozó részének legalább 99,9%-a átmegy, és egy másik webhelyről
 beágyazott videólejátszó működik.

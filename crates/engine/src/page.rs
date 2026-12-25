@@ -359,15 +359,18 @@ pub enum SheetSource {
 }
 
 /// The stylesheet an element stands for. `rules` replace its own text.
-pub fn sheet_source(doc: &Document, n: NodeId, base: &Url, page: &Url, rules: Option<&String>) -> Option<SheetSource> {
+pub fn sheet_source(doc: &Document, n: NodeId, base: &Url, page: &Url, rules: Option<String>) -> Option<SheetSource> {
     let query = || MediaQuery::parse(doc.attr(n, "media").unwrap_or_default());
     match doc.tag(n)? {
-        "style" => Some(SheetSource::Inline(rules.cloned().unwrap_or_else(|| doc.text_content(n)), query())),
+        "style" => Some(SheetSource::Inline(rules.unwrap_or_else(|| doc.text_content(n)), query())),
         "link" => {
             let rel = doc.attr(n, "rel").unwrap_or_default().to_ascii_lowercase();
             let has = |r: &str| rel.split_ascii_whitespace().any(|x| x == r);
             if !has("stylesheet") || has("alternate") || doc.attr(n, "disabled").is_some() {
                 return None;
+            }
+            if let Some(rules) = rules {
+                return Some(SheetSource::Inline(rules, query()));
             }
             Some(SheetSource::Link(resolve(base, page, doc.attr(n, "href")?)?, query()))
         }
