@@ -313,43 +313,73 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Fills a rounded rectangle; `color` is asked per pixel for gradients.
-    fn fill_rounded(
-        &mut self,
-        r: Rect,
-        radii: [f32; 4],
-        hole: Option<(Rect, [f32; 4])>,
-        color: impl Fn(i32, i32) -> Color,
-    ) {
+    /// Fills a rounded rectangle, except for the hole.
+    fn fill_rounded(&mut self, r: Rect, radii: [f32; 4], hole: Option<(Rect, [f32; 4])>, ink: Ink) {
         let area = r.intersect(self.clip);
         if area.is_empty() {
             return;
         }
+        let layer = self.layer;
         for y in area.y0..area.y1 {
-            let start = ((y - self.top) * self.width) as usize;
-            for x in area.x0..area.x1 {
-                let mut cover = coverage(r, &radii, x, y);
-                if let Some((h, hr)) = &hole {
-                    cover *= 1.0 - coverage(*h, hr, x, y);
+            let (from, to) = whole_span(r, &radii, y);
+            let (from, to) = (from.clamp(area.x0, area.x1), to.clamp(area.x0, area.x1));
+            let row = self.row(y, area.x0, area.x1);
+            let soft = |row: &mut [u32], x0: i32, x1: i32, hole: &Option<(Rect, [f32; 4])>| {
+                for x in x0..x1 {
+                    let mut cover = coverage(r, &radii, x, y);
+                    if let Some((h, hr)) = hole {
+                        cover *= 1.0 - coverage(*h, hr, x, y);
+                    }
+                    if cover > 0.0 {
+                        let c = ink.at(x, y);
+                        let p = &mut row[(x - area.x0) as usize];
+                        *p = over(*p, c.0, (c.alpha() as f32 * cover + 0.5) as u32, layer);
+                    }
                 }
-                if cover <= 0.0 {
-                    continue;
+            };
+            let full = |row: &mut [u32], x0: i32, x1: i32| {
+                if x0 >= x1 {
+                    return;
                 }
-                let c = color(x, y);
-                let a = (c.alpha() as f32 * cover + 0.5) as u32;
-                let p = &mut self.pixels[start + x as usize];
-                *p = over(*p, c.0, a, self.layer);
+                let part = &mut row[(x0 - area.x0) as usize..(x1 - area.x0) as usize];
+                match &ink {
+                    Ink::Flat(c) if c.alpha() == 255 => part.fill(if layer { c.0 } else { c.0 & 0x00FF_FFFF }),
+                    Ink::Flat(c) => part.iter_mut().for_each(|p| *p = over(*p, c.0, c.alpha(), layer)),
+                    ink => part.iter_mut().zip(x0..).for_each(|(p, x)| {
+                        let c = ink.at(x, y);
+                        *p = over(*p, c.0, c.alpha(), layer);
+                    }),
+                }
+            };
+            if from >= to {
+                soft(row, area.x0, area.x1, &hole);
+                continue;
             }
+            soft(row, area.x0, from, &hole);
+            match &hole {
+                Some((h, hr)) if y >= h.y0 && y < h.y1 && h.x0 < h.x1 => {
+                    // Full, then the edge of the hole, nothing, and back.
+                    let (a, b) = (h.x0.clamp(from, to), h.x1.clamp(from, to));
+                    let (c, d) = whole_span(*h, hr, y);
+                    let (c, d) = if c < d { (c.clamp(a, b), d.clamp(a, b)) } else { (b, b) };
+                    full(row, from, a);
+                    soft(row, a, c, &hole);
+                    soft(row, d, b, &hole);
+                    full(row, b, to);
+                }
+                _ => full(row, from, to),
+            }
+            soft(row, to, area.x1, &hole);
         }
     }
 
     pub fn fill_round(&mut self, r: Rect, radius: f32, c: Color) {
-        self.fill_rounded(r, [radius; 4], None, |_, _| c);
+        self.fill_rounded(r, [radius; 4], None, Ink::Flat(c));
     }
 
     pub fn stroke_round(&mut self, r: Rect, radius: f32, width: i32, c: Color) {
         let hole = Rect { x0: r.x0 + width, y0: r.y0 + width, x1: r.x1 - width, y1: r.y1 - width };
-        self.fill_rounded(r, [radius; 4], Some((hole, [(radius - width as f32).max(0.0); 4])), |_, _| c);
+        self.fill_rounded(r, [radius; 4], Some((hole, [(radius - width as f32).max(0.0); 4])), Ink::Flat(c));
     }
 
     /// Anti-aliased line with round caps.
@@ -455,10 +485,14 @@ impl<'a> Canvas<'a> {
                 compose_row(row, src, (opacity * 256.0) as u32, layer);
                 continue;
             };
-            for (i, (d, s)) in row.iter_mut().zip(src).enumerate() {
+            let (from, to) = whole_span(*f, radii, py);
+            let from = (from - r.x0).clamp(0, r.x1 - r.x0) as usize;
+            let to = ((to - r.x0).max(0) as usize).clamp(from, row.len());
+            compose_row(&mut row[from..to], &src[from..to], (opacity * 256.0) as u32, layer);
+            for i in (0..from).chain(to..row.len()) {
                 let k = opacity * coverage(*f, radii, r.x0 + i as i32, py);
                 // Premultiplied source over destination.
-                *d = compose(*d, *s, (k * 256.0) as u32, layer);
+                row[i] = compose(row[i], src[i], (k * 256.0) as u32, layer);
             }
         }
     }
@@ -550,6 +584,35 @@ impl<'a> Canvas<'a> {
     }
 }
 
+/// What an area is filled with.
+enum Ink<'a> {
+    Flat(Color),
+    At(&'a dyn Fn(i32, i32) -> Color),
+}
+
+impl Ink<'_> {
+    fn at(&self, x: i32, y: i32) -> Color {
+        match self {
+            Ink::Flat(c) => *c,
+            Ink::At(f) => f(x, y),
+        }
+    }
+}
+
+/// The pixels of a row that lie inside of a rounded rectangle as a whole. No
+/// other ones need [`coverage`].
+fn whole_span(r: Rect, radii: &[f32; 4], y: i32) -> (i32, i32) {
+    if y < r.y0 || y >= r.y1 {
+        return (r.x0, r.x0);
+    }
+    let (top, bottom) = ((y - r.y0) as f32 + 0.5, (r.y1 - y) as f32 - 0.5);
+    let side = |above: f32, below: f32| {
+        let above = if top < above { above } else { 0.0 };
+        above.max(if bottom < below { below } else { 0.0 }).ceil().px()
+    };
+    (r.x0 + side(radii[0], radii[3]), r.x1 - side(radii[1], radii[2]))
+}
+
 /// How much of pixel (x, y) lies inside a rounded rectangle.
 fn coverage(r: Rect, radii: &[f32; 4], x: i32, y: i32) -> f32 {
     if !r.contains(x, y) {
@@ -605,9 +668,11 @@ fn clip_layer(b: &mut Bitmap, clip: &Clip, (x, y): (f32, f32), (w, h): (f32, f32
             };
             let radii = [radius.resolve(w) * k; 4];
             let width = b.width as usize;
-            for (i, p) in b.pixels.iter_mut().enumerate() {
-                let c = coverage(r, &radii, (i % width) as i32, (i / width) as i32);
-                *p = pixels::scale_alpha(*p, (c * 255.0) as u32);
+            for (y, row) in b.pixels.chunks_exact_mut(width.max(1)).enumerate() {
+                let (from, to) = whole_span(r, &radii, y as i32);
+                for (x, p) in (0..).zip(row).filter(|(x, _)| *x < from || *x >= to) {
+                    *p = pixels::scale_alpha(*p, (coverage(r, &radii, x, y as i32) * 255.0) as u32);
+                }
             }
         }
         Clip::Circle { radius, center } => {
@@ -1441,7 +1506,7 @@ impl Pass<'_> {
             self.stencil(canvas, mask, r, bg);
         } else {
             if bg.alpha() > 0 {
-                if round { canvas.fill_rounded(r, radii, None, |_, _| bg) } else { canvas.fill(r, bg) }
+                if round { canvas.fill_rounded(r, radii, None, Ink::Flat(bg)) } else { canvas.fill(r, bg) }
             }
             if let Some(l) = &s.layers {
                 self.layers(canvas, l, r, s, radii, opacity);
@@ -1473,7 +1538,9 @@ impl Pass<'_> {
                 shrink(3, widths[2], widths[3]),
             ];
             let c: [Color; 4] = std::array::from_fn(color);
-            canvas.fill_rounded(r, radii, Some((inner, inner_radii)), |x, y| c[side(r, widths, x, y)]);
+            let sides = |x, y| c[side(r, widths, x, y)];
+            let ink = if c == [c[0]; 4] { Ink::Flat(c[0]) } else { Ink::At(&sides) };
+            canvas.fill_rounded(r, radii, Some((inner, inner_radii)), ink);
             return;
         }
         let colors: [Color; 4] = std::array::from_fn(color);
@@ -1574,61 +1641,65 @@ impl Pass<'_> {
             };
             let shape_radii = radii.map(|v| if v > 0.0 { (v + grow as f32).max(0.0) } else { 0.0 });
             let sigma = s.blur * k / 2.0;
-            let reach = (sigma * 3.0).ceil().px();
+            let reach = (sigma * 3.0).ceil().px().max(1);
             let outer = Rect { x0: shape.x0 - reach, y0: shape.y0 - reach, x1: shape.x1 + reach, y1: shape.y1 + reach };
             // Outside for normal shadows, inside for inset ones.
             let area = if inset { r } else { outer }.intersect(canvas.clip);
             if area.is_empty() {
                 continue;
             }
-            // Strong blurs hide all detail, so the stencil can be smaller. It
-            // needs the surroundings of the visible part as well.
+            // Strong blurs hide all detail, so the stencil can be smaller.
             let z = (sigma / 3.0).floor().max(1.0);
-            // The dots of the stencil lie at the same places whatever is visible.
-            let snap = |a: i32, start: i32| a - (a - start) % z as i32;
-            let (left, top) = (snap(area.x0, outer.x0) - reach, snap(area.y0, outer.y0) - reach);
-            let origin = (left as f32, top as f32);
-            let size = |a: i32, b: i32| (((b + reach - a) as f32 / z).ceil() as usize + 1).max(2);
-            let (w, h) = (size(left, area.x1), size(top, area.y1));
-            let small = [
-                (shape.x0 as f32 - origin.0) / z,
-                (shape.y0 as f32 - origin.1) / z,
-                (shape.x1 as f32 - origin.0) / z,
-                (shape.y1 as f32 - origin.1) / z,
-            ];
+            // In the middle of long sides nothing changes, so the stencil
+            // leaves most of that out.
+            let edge = shape_radii.iter().fold(0.0, |a: f32, b| a.max(*b)).ceil().px() + 2 * reach + 2 * z as i32;
+            let spare = |len: i32| (len - 2 * edge).max(0) / z as i32 * z as i32;
+            let (cut_x, cut_y) = (spare(shape.x1 - shape.x0), spare(shape.y1 - shape.y0));
+            let (sw, sh) = ((shape.x1 - shape.x0 - cut_x).max(0), (shape.y1 - shape.y0 - cut_y).max(0));
+            let size = |len: i32| (((len + 2 * reach) as f32 / z).ceil() as usize + 1).max(2);
+            let (w, h) = (size(sw), size(sh));
+            let small = [reach, reach, reach + sw, reach + sh].map(|v| v as f32 / z);
             let small_radii = shape_radii.map(|v| v / z);
             let mut mask = vec![0u8; w * h];
             for (y, row) in mask.chunks_exact_mut(w).enumerate() {
                 for (x, m) in row.iter_mut().enumerate() {
-                    let c = coverage_at(small, &small_radii, x as f32 + 0.5, y as f32 + 0.5);
-                    *m = ((if inset { 1.0 - c } else { c }) * 255.0) as u8;
+                    *m = (coverage_at(small, &small_radii, x as f32 + 0.5, y as f32 + 0.5) * 255.0) as u8;
                 }
             }
             pixels::blur_channel(&mut mask, w, h, sigma / z);
-            let sample = |x: i32, y: i32| {
-                let at = |x: usize, y: usize| mask[y.min(h - 1) * w + x.min(w - 1)] as f32;
-                if z == 1.0 {
-                    return at((x - left) as usize, (y - top) as usize) as u32;
-                }
-                let u = ((x as f32 + 0.5 - origin.0) / z - 0.5).max(0.0);
-                let v = ((y as f32 + 0.5 - origin.1) / z - 0.5).max(0.0);
-                let (iu, iv) = (u as usize, v as usize);
-                let (fu, fv) = (u - iu as f32, v - iv as f32);
-                let row = |y: usize| at(iu, y) * (1.0 - fu) + at(iu + 1, y) * fu;
-                (row(iv) * (1.0 - fv) + row(iv + 1) * fv + 0.5) as u32
+            // Place in the stencil, and how much of the next dot is in it.
+            let place = |v: i32, cut: i32, n: usize| {
+                let v = if v <= reach + edge { v } else { (v - cut).max(reach + edge) };
+                let v = if z == 1.0 { v as f32 } else { (v as f32 + 0.5) / z - 0.5 }.clamp(0.0, (n - 1) as f32);
+                (v as usize, (v as usize + 1).min(n - 1), v.fract())
             };
+            let columns: Vec<_> = (area.x0..area.x1).map(|x| place(x - outer.x0, cut_x, w)).collect();
+            let mut line = vec![0u32; columns.len()];
+            let mut last = None;
+            let layer = canvas.layer;
             for y in area.y0..area.y1 {
-                for x in area.x0..area.x1 {
-                    let m = sample(x, y);
-                    if m == 0 {
-                        continue;
+                let at = place(y - outer.y0, cut_y, h);
+                if last.replace(at) != Some(at) {
+                    let (a, b) = (&mask[at.0 * w..][..w], &mask[at.1 * w..][..w]);
+                    for (out, (i, j, f)) in line.iter_mut().zip(&columns) {
+                        let row = |r: &[u8]| r[*i] as f32 * (1.0 - f) + r[*j] as f32 * f;
+                        let m = (row(a) * (1.0 - at.2) + row(b) * at.2 + 0.5) as u32;
+                        *out = if inset { 255 - m.min(255) } else { m } * color.alpha() / 255;
                     }
-                    let own = coverage(r, &radii, x, y);
-                    let cover = if inset { own } else { 1.0 - own };
-                    let a = (m * color.alpha()) as f32 / 255.0 * cover;
-                    let layer = canvas.layer;
-                    let p = canvas.pixel(x, y);
-                    *p = over(*p, color.0, a as u32, layer);
+                }
+                let (from, to) = whole_span(r, &radii, y);
+                let row = canvas.row(y, area.x0, area.x1);
+                let (a, b) = ((from - area.x0).clamp(0, row.len() as i32) as usize, (to - area.x0).max(0) as usize);
+                let (a, b) = (a, b.clamp(a, row.len()));
+                if inset {
+                    // Next to nothing is left in the middle of most boxes.
+                    let inner = row[a..b].iter_mut().zip(&line[a..b]).filter(|(_, m)| **m > 0);
+                    inner.for_each(|(p, m)| *p = over(*p, color.0, *m, layer));
+                }
+                for i in (0..a).chain(b..row.len()).filter(|i| line[*i] > 0) {
+                    let own = coverage(r, &radii, area.x0 + i as i32, y);
+                    let a = line[i] as f32 * if inset { own } else { 1.0 - own };
+                    row[i] = over(row[i], color.0, a as u32, layer);
                 }
             }
         }
@@ -1701,7 +1772,8 @@ impl Pass<'_> {
                         let area = Rect::new(x, y, t.0.round().px(), t.1.round().px());
                         let ramp = Ramp::new(g, area, s.color, opacity, self.scale);
                         let whole = area == r;
-                        canvas.fill_rounded(area, if whole { radii } else { [0.0; 4] }, None, |x, y| ramp.at(x, y));
+                        let ink = Ink::At(&|x, y| ramp.at(x, y));
+                        canvas.fill_rounded(area, if whole { radii } else { [0.0; 4] }, None, ink);
                     });
                     canvas.clip = old;
                 }

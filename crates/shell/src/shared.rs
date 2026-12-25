@@ -143,8 +143,9 @@ mod tests {
             Paper { memory: shared, id: 1, width: 4, height: 3, next: 0, stale: Default::default(), drawn: false };
         let mut wanted = [0u32; 12];
         let mut paint = |p: &mut Paper, part: Rect, color: u32| {
-            for y in part.y0..part.y1 {
-                (part.x0..part.x1).for_each(|x| wanted[(y * 4 + x) as usize] = color);
+            let seen = part.intersect(Rect::new(0, 0, 4, 3));
+            for y in seen.y0..seen.y1 {
+                (seen.x0..seen.x1).for_each(|x| wanted[(y * 4 + x) as usize] = color);
             }
             let half = p.draw(Some(&part.into()), |to, w, _, r| {
                 for y in r.y0..r.y1 {
