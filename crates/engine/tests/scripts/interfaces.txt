@@ -1,0 +1,74 @@
+aria = xbuttonnullfalse
+ariaEl = <div aria-pressed="true" aria-label="a"></div>null<div aria-label="a"></div>
+bbox g = [0,-1,30,10]
+bbox p = [0,-1,30,9.5]
+bbox v = true
+class set = zz
+classes = [true,true,true,false,true,""]
+ctm = [4,0,0,4,20,10]
+div = HIBA NotSupportedError
+fill = true
+form = true
+inverse = [10,5]
+labels = 1cim
+len = 43
+lens = [4,"5",200,100,1]
+lock r = 5
+lock1 = aexclusive
+lock2 = null
+lock3 = ok
+locks = [object LockManager]
+names = [object ElementInternals][object CustomStateSet]true
+noflag = HIBA TypeError
+notif = function
+perm = [object PermissionStatus]geolocation
+point = [5,4]
+points = [3,10,3]
+query = 11
+screen = [4,20,10]
+screenN = ["[object Screen]","[object ScreenOrientation]",24,"landscape-primary",0]
+setAttr = 7
+shadow = <b>s</b>
+spell = <p spellcheck="false"></p>falsetrue
+state = rgb(1, 2, 3)true1true
+state2 = false
+stop = 0.25
+transform = [2,2,2,10]
+twice = HIBA NotSupportedError
+valid = [false,true,"kell",false,true]
+valid2 = true
+value = [["n","v1"],["i","1"]]
+value2 = [["a","1"],["b","2"],["i","1"]]
+vv = [true,1,"[object VisualViewport]"]
+xp (//li)[2] = kettőx
+xp //*[local-name()="svg"]//*[@id="k"]/@r = 7
+xp //LI[1] = egy
+xp //b/ancestor::ul/li[1] = egy
+xp //b/parent::li = kettőx
+xp //li[1]/preceding::label = cim
+xp //li[2]/@class | //li[3]/@class = ["a b"]
+xp //li[2]/b = x
+xp //li[@class="a"] = ["egy"]
+xp //li[b="x"] = ["kettőx"]
+xp //li[contains(@class,"b")] = ["három"]
+xp //li[last()] = három
+xp //li[not(@class)] = ["kettőx"]
+xp //li[position()<3] = ["egy","kettőx"]
+xp //li[starts-with(.,"h")] = ["három"]
+xp //li[text()="egy"]/following-sibling::li = ["kettőx","három"]
+xp //ul[li] = ["egykettőxhárom"]
+xp /html/body/ul/li = ["egy","kettőx","három"]
+xp 1+2*3-4 div 2 = 5
+xp 7 mod 4 = 3 and not(false()) = true
+xp any = 4
+xp bad = HIBA SyntaxError
+xp concat("a",1,true()) = a1true
+xp count(//li) = 3
+xp it = 3
+xp normalize-space("  a  b ") = a b
+xp rel = egy
+xp string(//li[1]) = egy
+xp string-length("árvíz") = 5
+xp substring("12345",2,3) = 234
+xp sum(//input/@value) = 1
+xp translate("abc","ab","x") = xc

@@ -392,10 +392,12 @@ Kipróbálva, elvetve: profilvezérelt fordítás (PGO, 1–2%), nagyobb küszö
 - Az ikonok nem hiányoznak, csak a lassúság miatt későn jelennek meg.
 - A videóoldalon a hívások száma ugyanaz, mint a Chromiumban (4,4 millió), de a leghosszabb feladat 3–5 másodperc a 0,6
   helyett. Gépi kód nélkül a Chromium is csak 1,7 másodpercig futtat szkriptet: az értelmezőt kell gyorsítani.
-- Hiányzó webes felületek: a Chromium 159 1108 globális nevéből 643 nálunk nincs. Sok közülük ritka (VR, USB, WebGPU), de
-  kellenek például: `AudioContext`, WebGL, `trustedTypes`, `Permissions`, `visualViewport`, `navigator.userAgentData`,
-  `PerformanceEntry` és társai, `Notification`, `Touch`, `SVGAnimatedString`, valamint az űrlapelemek `form`,
-  `validity` és `checkValidity` tagjai.
+- Hiányzó webes felületek: a Chromium 159 1108 globális nevéből 643 nálunk nem volt meg. **Kész:** `performance` a
+  jelzőkkel, a figyelőkkel és a betöltés adataival, az események mezői az osztályon, `ElementInternals` és `:state()`,
+  minden `aria…` tulajdonság, az SVG hosszai, mátrixai, útvonalai és befoglalói, XPath, `visualViewport`, `Notification`
+  (mindig elutasítva), `navigator.locks` (egy lapon belül), engedélyek. Az érintőképernyőt már nem ígérjük.
+  **Hátravan:** `AudioContext`, WebGL, `trustedTypes`, `document.fonts` tartalma, a letöltött fájlok mérési adatai
+  (`resource`), a zárak a lapok között.
 
 ### 10. Videó II.: minden formátum
 AV1, 10 bites VP9 és HDR (a képernyőhöz igazított színekkel), MP3, FLAC, WAV és Ogg (Opus, Vorbis).

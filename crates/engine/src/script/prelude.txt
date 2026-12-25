@@ -1,4 +1,4 @@
-13798324994034683956 80
+9294643308558767517 80
 494 591 0 3 3 Object
 742 870 0 2 2 Object
 889 1002 0 4 4 Object
@@ -8,1030 +8,1129 @@
 1458 1571 0 1 1 TypeError
 1620 1700 0 2 0 #name
 1739 2271 0 0 0 #name
-2989 3519 0 2 2 TypeError String $ S
-4126 4213 0 0 0 S
-4288 4412 0 3 3 String
-4563 4949 0 4 4 undefined Object tagged define
-4971 5093 0 1 1 
-5253 5372 0 4 4 
-5870 6025 0 0 0 
-6029 6182 0 0 0 
-6305 6665 0 15 15 Object
-7704 8050 0 0 0 KEY_CODES
-10426 11402 0 3 3 LEADERS strong undefined window String LISTENERS hidden added $
-11405 11789 0 3 3 window LISTENERS
-11792 12164 0 1 1 S TypeError DOMException dispatch window
-12183 12820 0 1 1 Error String ErrorEvent dispatch window $
-12952 14437 0 6 6 LISTENERS HANDLERS handlerOf window undefined troubles report $
-14594 15582 0 2 2 $ doc window
-15606 16460 0 3 3 S shadyPath $ invoke
-16537 17682 0 4 4 $ shadyDispatch S LISTENERS invoke HANDLERS
-17771 18153 0 3 3 cached window Function $ report
-18173 18430 0 2 2 HANDLERS undefined $ compiled doc window
-18449 18935 0 2 2 accessor handlerOf HANDLERS hidden $ undefined added
-20040 20121 0 1 1 now
-20124 20211 0 1 1 now
-21141 22158 0 1 1 $ Array
-22161 22281 0 1 1 undefined String namespaceIn
-22284 22413 0 1 1 namespaceIn undefined String
-22416 22744 0 1 1 undefined String around1
-22812 22978 0 1 1 
-23000 23535 0 2 2 around1
-24207 24320 0 1 1 Array
-24606 24705 0 0 0 Array
-24708 24805 0 1 1 String
-25120 25303 0 1 1 toNode doc
-25400 25484 0 0 0 gather
-25488 25616 0 0 0 gather $
-25620 25749 0 2 2 need $ undefined
-25909 26128 0 0 0 gather
-26132 26298 0 0 0 gather
-26302 26544 0 0 0 gather
-26561 26750 0 1 1 Object
-27135 27520 0 3 3 need DOMException Math String $
-27523 27813 0 2 2 need DOMException
-27909 28013 0 0 0 $
-28016 28214 0 0 0 
-28217 28667 0 1 1 need DOMException doc $
-29799 29933 0 2 2 
-30210 30322 0 2 2 $
-30387 30694 0 0 0 queueMicrotask $ cached CACHE dispatch Event
-31483 31573 0 0 0 ATTR
-31638 31762 0 0 0 ATTR
-31765 31868 0 1 1 ATTR String $
-32279 32375 0 0 0 cached doc
-32376 32458 0 0 0 
-32616 32721 0 0 0 ATTR newAttr
-32724 32874 0 1 1 
-32877 33257 0 1 1 
-33260 33374 0 0 0 DOMException
-33414 33527 0 0 0 DOMException
-33585 33840 0 5 3 doc Object Attr hidden ATTR
-33907 34168 0 3 3 ATTR $ hidden Map newAttr
-34248 34429 0 2 2 ATTR
-34474 34705 0 1 1 String DOMException
-34790 34912 0 0 0 #e #a Set Boolean
-35329 35450 0 0 0 token #get #update
-35453 35542 0 0 0 token #update #get
-35545 35853 0 2 2 need token #get undefined #update
-35856 36088 0 2 2 need String token #get #update Set
-36091 36702 0 1 1 need #a TypeError String
-37342 38065 0 1 1 Proxy dashed camel undefined
-38081 38322 0 0 0 DOMException
-38340 38941 0 3 3 ATTR TypeError inUse $ attrOf partAttr hidden Map
-39059 39189 0 1 1 $ S attrOf
-39268 39355 0 2 2 need S
-39498 39760 0 1 1 need S DOMException
-39763 40045 0 2 2 need S DOMException
-40239 40468 0 1 1 $ S
-40495 40712 0 2 2 indexed undefined Reflect attributeNames S
-40716 40831 0 2 2 indexed attributeNames
-40835 40991 0 3 3 indexed attributeNames
-40995 41171 0 1 1 Reflect S Array String attributeNames
-41175 41616 0 2 2 S undefined indexed Reflect attributeNames
-41620 41785 0 2 2 indexed attributeNames Reflect
-41789 41948 0 3 3 indexed attributeNames Reflect
-41980 42098 0 4 0 
-42353 42487 0 0 0 
-42624 42704 0 4 0 Object
-42722 43277 0 3 3 String DOMException
-43310 43402 0 0 0 cached DOMTokenList
-43448 43664 0 0 0 cached Object NamedNodeMap S Proxy attributeMap
-43667 43959 0 1 1 $ attrOf
-43962 44147 0 2 2 $ attrOf undefined String
-44252 44660 0 1 1 ATTR TypeError DOMException partAttr $
-44725 44942 0 2 2 $ undefined
-44945 45055 0 2 2 $
-45058 45140 0 3 3 need $
-45217 45328 0 2 2 $
-45436 45517 0 0 0 cached DOMTokenList
-45608 45700 0 0 0 $
-45703 45807 0 0 0 $
-46010 46100 0 2 2 place $ String
-46103 46197 0 0 0 $ DOMRect
-46200 46298 0 0 0 $
-46352 46512 0 1 1 $
-46581 46741 0 2 2 undefined
-46744 46872 0 2 2 
-47166 48155 0 1 1 TypeError SHADOW_HOSTS DOMException $ CACHE
-48197 48319 0 1 1 $ String
-48482 48864 0 0 0 upgrading Object customs $ CACHE illegal
-49100 49354 0 1 1 doc String
-49402 49535 0 0 0 PointerEvent window clickOn
-49766 49940 0 0 0 parseInt isNaN
-49999 50160 0 0 0 
-50163 50290 0 1 1 
-50293 50426 0 0 0 
-50615 50715 0 0 0 Set
-50718 51596 0 0 0 DOMException POPOVERS dispatch ToggleEvent toggled
-51599 52204 0 0 0 DOMException POPOVERS dispatch ToggleEvent toggled
-52207 52447 0 1 1 POPOVERS
-52450 52605 0 0 0 
-52608 52732 0 1 1 undefined
-52844 53120 0 2 2 TOGGLES $ dispatch ToggleEvent
-53227 53489 0 1 1 POPOVERS
-54480 54708 0 0 0 
-54711 54800 0 0 0 
-54890 54988 0 0 0 DOMRect
-55678 55771 0 1 1 parseInt isNaN
-55778 55872 0 1 1 parseInt isNaN
-55879 56025 0 1 1 $ doc
-56186 56420 0 2 2 accessor READERS switchTo writeTo
-56438 56750 0 5 4 HTMLElement Object reflect tags tagged define
-56992 57371 0 1 1 accessor $ doc undefined String
-57601 57683 0 0 0 cached DOMTokenList
-57928 58128 0 1 1 
-58243 58333 0 3 3 Date
-58349 58447 0 3 3 Date dayOf
-58539 58625 0 1 1 dayOf Date DAY
-58713 58857 0 1 1 NaN
-58877 59087 0 1 1 Math two
-59105 59227 0 1 1 Date two
-59336 59431 0 1 1 isFinite NaN
-59494 59624 0 1 1 isDay dayOf NaN
-59691 59815 0 1 1 isDay NaN
-59946 60107 0 1 1 weeksIn firstWeek DAY NaN
-60116 60249 0 1 1 Date DAY two Math firstWeek
-60485 60658 0 1 1 KINDS clock NaN
-60805 60888 0 1 1 Object KINDS
-60904 60986 0 3 3 NaN
-61003 61209 0 2 2 NaN KINDS
-61228 61345 0 2 2 limit isNaN
-61363 61480 0 1 1 
-61562 62391 0 2 2 kindOf KINDS limit isNaN stepOf Math stepBase String
-62556 63274 0 0 0 S radios Array
-63277 63507 0 0 0 S isEmail $
-63510 63968 0 0 0 S cached RegExp
-63971 64153 0 0 0 S MAX_LENGTHS typed
-64156 64330 0 0 0 S MAX_LENGTHS typed
-64333 64548 0 0 0 S kindOf limit
-64551 64765 0 0 0 S kindOf limit
-64768 65063 0 0 0 S kindOf stepOf isNaN stepBase Math KINDS
-65066 65218 0 0 0 S kindOf $ isNaN typed
-65221 65302 0 0 0 S CACHE
-65642 65760 0 2 2 
-65788 65875 0 1 1 
-65891 65972 0 1 1 
-66074 66345 0 1 1 
-66358 66446 0 1 1 
-66458 66548 0 1 1 
-66776 67097 0 1 1 Array
-67113 68504 0 1 1 formOf listOf NodeList Array offBy cached ValidityState S PROBLEMS CACHE SAY need dispatch trust Event $
-68521 68663 0 1 1 Array
-69215 69349 0 3 1 
-69369 70092 0 2 2 kindOf stepOf DOMException limit isNaN KINDS DAY stepBase Math
-70451 70578 0 0 0 TYPES
-70629 70795 0 0 0 sane $
-70798 71029 0 1 1 String typed $ sane
-71084 71258 0 1 1 radios $
-71261 71345 0 0 0 kindOf NaN
-71348 71704 0 1 1 kindOf DOMException Math Infinity TypeError isNaN
-71707 71956 0 0 0 KINDS isNaN Date dayOf Math
-71959 72534 0 1 1 DOMException Date TypeError NaN isNaN KINDS DAY
-72537 72659 0 0 0 cached Object
-72662 72757 0 0 0 doc
-73207 73290 0 1 1 typed $ String
-73616 73744 0 0 0 
-73922 74010 0 0 0 
-74294 74436 0 0 0 $
-74439 74664 0 1 1 $
-74667 74778 0 0 0 Array
-75032 75387 0 0 0 cached $ HTMLOptionsCollection hidden accessor
-75437 75526 0 1 1 
-75529 75621 0 0 0 Array
-75675 75851 0 1 1 Array $
-75854 75938 0 0 0 
-75941 76052 0 1 1 Array String
-76055 76171 0 2 2 
-76174 76292 0 1 1 undefined childMethods
-76341 76462 0 1 1 Array
-76681 76826 0 0 0 doc
-76989 77092 0 0 0 
-77475 77628 0 1 1 dispatch trust Event
-77811 77931 0 0 0 $ doc
-77986 78117 0 0 0 
-78172 78261 0 0 0 $ HTMLFormControlsCollection
-78403 78506 0 0 0 dispatch Event $
-78562 78727 0 0 0 problems $
-79019 79163 0 0 0 parseInt $ isNaN
-79216 79364 0 0 0 parseInt $ isNaN
-79749 80136 0 0 0 Promise DOMException
-80157 80289 0 3 3 define
-80308 80436 0 2 2 doc undefined
-80475 80704 0 4 4 doc undefined
-80844 81037 0 1 1 illegal hidden Symbol Array
-81321 81428 0 2 2 
-81450 81574 0 3 3 S illegal hidden MediaList
-81584 81764 0 2 2 S splitTop tidyMedia Boolean
-81818 81905 0 1 1 MediaList S
-82071 82234 0 1 1 tidyMedia S MediaList
-82237 82469 0 1 1 tidyMedia S DOMException MediaList
-82620 83052 0 2 1 
-83124 83517 0 1 1 squeeze
-83585 84677 0 1 1 $
-84754 84843 0 1 1 
-84854 84971 0 1 1 undefined
-84991 85111 0 4 4 S illegal hidden RULE
-85186 85294 0 0 0 RULE
-85728 85870 0 1 1 RULE CSSStyleSheet
-86054 86286 0 1 1 RULE doc bodyOf hidden RULE_OF $
-86460 86610 0 2 2 accessor styleOfRule
-86630 86758 0 1 1 listOf CSSRuleList $ bodyOf ruleOf Boolean
-86914 87068 0 2 1 need RULE addRule groupList ruleChanged
-87071 87169 0 1 1 need dropRule groupList RULE ruleChanged
-87188 88548 0 5 5 DOMException $ ruleOf CSSImportRule CSSNamespaceRule Array CSSLayerStatementRule slipIn
-88567 88828 0 2 2 DOMException takeOut RULE
-88845 88965 0 1 1 Array
-89041 89178 0 0 0 RULE tidySelector headOf squeeze
-89179 89303 0 1 1 tidySelector styleOfRule RULE ruleChanged
-89474 89562 0 0 0 squeeze headOf RULE
-89638 89788 0 0 0 RULE MediaList S headOf ruleChanged
-89941 90022 0 0 0 inside
-90175 90259 0 0 0 inside
-90330 90450 0 0 0 
-90451 90543 0 0 0 
-90544 90629 0 0 0 inside
-90780 90874 0 0 0 inside
-90941 91056 0 0 0 Object squeeze headOf RULE
-91186 91298 0 0 0 headOf RULE
-91299 91406 0 0 0 headOf RULE
-91407 91495 0 0 0 squeeze headOf RULE inside
-91674 91974 0 1 1 Boolean
-92043 92133 0 0 0 RULE keyText headOf
-92134 92388 0 1 1 keyText DOMException styleOfRule RULE ruleChanged
-92524 92620 0 2 2 keyText headOf CSSKeyframeRule S
-92640 92772 0 2 2 keyText
-92817 93277 0 0 0 RULE squeeze headOf Proxy Reflect
-93470 93629 0 0 0 RULE listOf CSSRuleList $ bodyOf frameOf Boolean
-93632 93819 0 1 1 $ frameOf RULE ruleChanged
-93822 93980 0 1 1 findFrame takeOut RULE ruleChanged
-93981 94066 0 1 1 findFrame
-94069 94367 0 0 0 JSON Array
-94480 94850 0 2 2 S illegal Map splitTop bodyOf RULE squeeze hidden
-95102 95266 0 2 2 S ruleChanged
-95267 95400 0 1 1 S ruleChanged
-95403 95485 0 0 0 S
-95941 96265 0 3 3 CSSRule RULE CSSFontFaceDescriptors S squeeze headOf block
-96744 96824 0 0 0 squeeze headOf RULE
-96864 96950 0 0 0 
-97151 97753 0 0 0 RULE MediaList S ruleChanged
-98014 98253 0 0 0 RULE undefined $ doc CSSStyleSheet
-98256 98500 0 0 0 #parts
-98562 98693 0 0 0 RULE
-98835 98941 0 0 0 
-99370 100038 0 3 3 CSSStyleRule $ headOf S CSSLayerBlockRule CSSLayerStatementRule Object AT_RULES CSSImportRule CSSNamespaceRule
-100262 100358 0 0 0 SHEET
-100361 100610 0 0 0 SHEET MediaList S CSSStyleSheet
-100704 100822 0 1 1 SHEET CSSStyleSheet
-100868 101356 0 1 1 Object dictionary hidden SHEET undefined $ doc DOMException
-101366 101610 0 1 1 Object CSSStyleSheet hidden SHEET
-101668 101902 0 1 1 SHEET Array sourceOf CSSStyleSheet
-101912 102462 0 1 1 SHEET partsOrigin location DOMException $
-102472 102699 0 1 1 SHEET $ CSSStyleSheet CACHE
-102783 103138 0 1 1 CSSStyleSheet TypeError SHEET DOMException sheetCount $
-103148 103354 0 1 1 SHEET listOf CSSRuleList $ CSSStyleSheet ruleOf CSSImportRule
-103494 103931 0 2 1 need CSSStyleSheet SHEET DOMException addRule $ sourceOf
-103934 104165 0 1 1 need SHEET dropRule CSSStyleSheet $
-104168 104287 0 3 0 
-104332 104626 0 1 1 need SHEET DOMException RULE CSSStyleSheet
-104629 104898 0 1 1 need SHEET DOMException Promise
-105086 105355 0 1 1 accessor cached watched adoptNow CACHE
-105373 105606 0 2 2 hidden Array adoptNow
-105625 105888 0 1 1 cached listOf StyleSheetList Array Boolean
-105979 106384 0 1 1 CACHE SHEET CSSStyleSheet cached
-106401 106520 0 1 1 CACHE SHEET $
-106615 106728 0 1 1 $ dispatch trust Event
-107171 107304 0 0 0 sheetOf
-107305 107387 0 0 0 cached DOMTokenList
-107701 107815 0 0 0 CACHE $
-107818 107955 0 1 1 cached CACHE $
-108121 108391 0 1 1 $
-108394 108477 0 1 1 
-108945 109035 0 0 0 cached DOMTokenList
-109282 109609 0 3 3 $ nodeOf String undefined DOMException
-109629 109887 0 4 4 String cached $ OffscreenCanvas OffscreenCanvasRenderingContext2D CanvasRenderingContext2D S
-110132 110220 0 0 0 parseInt
-110277 110367 0 0 0 parseInt
-110426 110522 0 2 2 emptied
-110525 110621 0 1 1 emptied
-110701 110838 0 2 2 fileOf $
-110841 110975 0 3 3 fileOf $ Blob
-111026 111134 0 2 2 CTX doc
-111383 111577 0 1 0 fileOf DOMException Blob
-111580 111709 0 0 0 ImageBitmap S
-111734 112273 0 9 6 Math S illegal CTX doc ImageData $ nodeOf
-112442 113335 0 1 1 Blob URL doc DOMException sizeOf Number RangeError Math ImageBitmap S
-113358 114456 0 4 4 ArrayBuffer undefined DOMException Object Uint8ClampedArray
-114474 115461 0 1 1 Image_ DOMException HTMLCanvasElement OffscreenCanvas ImageBitmap ImageData HTMLVideoElement SVGElement TypeError
-115539 115649 0 2 2 TypeError
-115667 116198 0 3 3 undefined Symbol RangeError
-116219 116323 0 1 1 DOMException
-116345 117401 0 2 2 need noNegative radiiOf hidden
-117420 117536 0 1 1 LIST Path2D undefined $ String
-117539 117750 0 2 2 Path2D TypeError LIST undefined movedPath DOMMatrix
-117908 119466 0 2 2 ARITY Math
-119493 119604 0 3 3 S illegal
-119607 120155 0 2 2 isFinite TypeError DOMException $ String S
-120182 120302 0 4 4 S illegal
-120305 120430 0 1 1 DOMMatrix S
-120453 120900 0 3 3 S illegal Object
-121827 129791 0 1 1 S illegal Object CTX freshLook LOOK $ need Math DOMMatrix ready shaped Path2D isFinite LIST Number CanvasGradient finite DOMException undefined sizeOf CanvasPattern ImageBitmap TypeError nodeOf ImageData Uint8ClampedArray writes TextMetrics plain baseOf shareOf pathMethods accessor String BLENDS BASES parseFloat tagged expose
-129953 130079 0 1 1 Number isFinite TypeError
-130155 130348 0 1 1 LOOK HTMLCanvasElement $ getComputedStyle
-130366 130508 0 1 1 LOOK isRtl
-130582 130801 0 6 6 isFinite undefined $ CTX plain shareOf baseOf
-130872 131215 0 3 3 LOOK S CanvasGradient $ CTX
-131232 131559 0 4 4 Path2D $ CTX LIST undefined TypeError
-132006 132187 0 2 2 
-132217 132853 0 1 1 SAME $ DOMException undefined Number TypeError hidden S
-132863 133254 0 1 0 S undefined NAMES_2D SAME
-134083 134164 0 0 0 copyOf DOMMatrix
-134165 134246 0 0 0 copyOf DOMMatrix
-134299 134490 0 1 0 S DOMPoint
-134609 134831 0 0 0 NAMES_2D
-134834 134982 0 0 0 S
-135031 135170 0 1 1 DOMMatrix S times
-135173 135315 0 1 1 DOMMatrix S times
-135318 135431 0 3 0 self16
-135434 135639 0 6 0 self16
-135711 135949 0 3 0 undefined
-135952 136061 0 2 0 Math
-136064 136489 0 4 0 Math self16
-136492 136615 0 1 0 self16 Math
-136618 136741 0 1 0 self16 Math
-136812 137517 0 0 0 S Math NaN
-137535 137626 0 3 3 S times
-137643 137736 0 1 1 DOMMatrix S
-137758 138043 0 2 2 accessor DOMMatrixReadOnly S DOMMatrix SAME
-138670 138784 0 1 1 doc undefined
-139222 139415 0 0 0 
-139418 139623 0 1 1 undefined $ dispatch Event
-139749 139907 0 1 1 $ dispatch Event
-140047 140160 0 0 0 $
-140411 140513 0 0 0 doc
-140589 140673 0 0 0 doc
-140676 140784 0 0 0 doc
-140787 141041 0 1 0 doc
-141267 141395 0 1 0 doc
-141616 141727 0 0 0 Array
-141730 141849 0 0 0 Array
-141852 141982 0 1 0 doc
-142173 142287 0 0 0 Array
-144229 144311 0 0 0 
-146333 146491 0 0 0 cached Object DOMImplementation hidden S
-146494 146629 0 0 0 
-147083 147295 0 0 0 Date String
-147477 147637 0 0 0 
-147640 147808 0 1 1 doc
-148171 148295 0 0 0 $ seenFrom
-149636 150084 0 1 1 Event CustomEvent MouseEvent UIEvent window String DOMException
-150087 150235 0 1 1 need String $ newAttr
-150238 150437 0 2 2 need undefined String $ newAttr
-150521 150620 0 2 2 need $
-150678 150773 0 3 1 TreeWalker
-150776 150875 0 3 1 NodeIterator
-150878 151563 0 2 1 ATTR $ TypeError DOMException newAttr doc
-151566 152224 0 1 1 ATTR $ TypeError DOMException
-152227 152321 0 1 1 $ CSS NodeList
-152397 152531 0 2 2 
-152656 152994 0 1 1 String $ selection doc
-152997 153082 0 1 1 
-153705 153863 0 0 0 around Promise DOMException
-153866 153952 0 0 0 DOMException
-154216 154353 0 1 1 
-154372 155969 0 1 1 undefined Symbol Array Math TypeError
-156133 156531 0 1 1 TIMES undefined TypeError $ String
-156558 156995 0 3 3 KeyframeEffect S framesOf timesOf
-156998 157123 0 0 0 S
-157244 157819 0 0 0 S Math
-157822 157913 0 1 1 S timesOf again
-157956 158194 0 1 1 S $ moving begin
-158210 158860 0 1 1 S undefined kebab String $ moving
-158878 159002 0 0 0 Promise
-159044 159329 0 2 0 S promise undefined doc
-159372 159470 0 1 1 S
-159651 159749 0 0 0 S $
-159752 159851 0 0 0 S $
-159854 160026 0 1 1 S begin $
-160029 160180 0 0 0 doc S
-160183 160285 0 1 1 doc S
-160332 160424 0 1 1 S $
-160478 160726 0 0 0 S promise $ begin
-160729 160855 0 0 0 S $ begin
-160858 161003 0 0 0 S $
-161006 161210 0 0 0 S $ begin ended
-161213 161626 0 0 0 S $ moving DOMException promise dispatch AnimationPlaybackEvent doc
-161629 161967 0 0 0 S getComputedStyle kebab
-162033 162309 0 2 2 S $ dispatch AnimationPlaybackEvent doc
-162327 162683 0 2 2 moving S DOMException $ ended
-162840 163370 0 2 2 moving CSSAnimation CSSTransition Object S KeyframeEffect TIMES
-163409 163581 0 2 2 Animation KeyframeEffect String
-163627 163790 0 1 1 $ wrapMotion
-163955 164064 0 0 0 $ wrapMotion
-164528 164747 0 1 1 $ undefined String
-164750 165346 0 3 2 need nothing String DocumentType TypeError $
-165349 165478 0 3 3 need $ S
-165622 166241 0 2 2 $
-166263 166609 0 2 2 need String $ XML_TYPES TypeError readXml
-166634 166872 0 1 1 need $ ATTR TypeError
-167801 167907 0 1 1 Promise
-168180 168331 0 2 2 
-168350 168498 0 2 2 
-168521 168663 0 3 3 
-168666 168825 0 1 1 
-168828 169161 0 0 0 #test
-169164 169312 0 0 0 prevNode #test
-169315 169475 0 0 0 #test
-169478 169804 0 2 2 #test
-169945 170112 0 1 1 #test
-170282 170424 0 3 3 #w
-170427 170579 0 1 1 #w
-170582 170781 0 0 0 #before nextNode #test
-170784 170987 0 0 0 #before prevNode #test
-171072 171231 0 1 1 $
-171490 171768 0 4 4 comparePoints indexOf
-171787 171950 0 3 2 ATTR $ TypeError
-171970 172308 0 3 3 DOMException size
-172327 172525 0 2 2 needNode DOMException
-172665 172849 0 1 1 live roomy Math WeakRef $
-173346 174119 0 1 1 TypeError $ DOMException Object hidden RANGE
-174139 174297 0 5 4 Range Object hidden RANGE enlist
-174412 174570 0 0 0 RANGE
-174573 174702 0 2 2 need needNode needPoint setEnds
-174705 174829 0 2 2 need needNode needPoint setEnds
-174832 174930 0 1 1 parentOf setEnds indexOf
-174931 175031 0 1 1 parentOf setEnds indexOf
-175034 175129 0 1 1 parentOf setEnds indexOf
-175130 175227 0 1 1 parentOf setEnds indexOf
-175230 175363 0 1 0 RANGE rangeMoved
-175366 175505 0 1 1 parentOf RANGE indexOf rangeMoved
-175508 175684 0 1 1 needNode needPoint RANGE size rangeMoved
-175766 176504 0 2 2 need DOMException RANGE TypeError comparePoints
-176507 176865 0 2 2 needNode RANGE DOMException needPoint comparePoints
-176868 177129 0 2 2 needNode RANGE needPoint comparePoints
-177132 177414 0 1 1 needNode RANGE indexOf comparePoints
-177560 178358 0 1 1 needNode RANGE isText DOMException $ indexOf size rangeMoved
-178361 179142 0 1 1 needNode RANGE isText DOMException
-179145 179437 0 1 1 need RANGE doc $ String
-179440 179647 0 0 0 RANGE $ DOMRect rectList
-179650 180061 0 0 0 DOMRect Math
-180064 180455 0 0 0 RANGE isText afterPoint nextNode
-180725 180883 0 2 2 isData
-180901 181248 0 4 4 RANGE comparePoints rangeMoved
-181332 183335 0 2 2 RANGE doc isData $ comparePoints DOMException indexOf takeRange newRange size rangeMoved
-183424 183749 0 3 3 eachRange rangeMoved
-183765 183881 0 3 3 eachRange
-183897 184137 0 4 4 eachRange rangeMoved
-184155 184405 0 4 4 indexOf eachRange
-184652 184982 0 0 0 chosen RANGE $ dispatch doc trust Event
-185003 185123 0 1 1 chosen RANGE doc chose
-185138 185247 0 2 1 chosen chose
-185415 185622 0 1 1 need chosen DOMException
-185625 185735 0 0 0 chosen RANGE
-185736 185845 0 0 0 chosen RANGE
-185848 185957 0 0 0 chosen RANGE
-185958 186066 0 0 0 chosen RANGE
-186323 186413 0 0 0 chosen
-186416 186531 0 0 0 chosen
-186534 186769 0 1 1 need RANGE TypeError chosen inPage pick
-186772 187123 0 1 1 need RANGE TypeError chosen DOMException pick
-187186 187389 0 2 1 need undefined pick needNode needPoint inPage newRange
-187437 187535 0 0 0 needChosen pick newRange
-187536 187630 0 0 0 needChosen pick newRange
-187633 188023 0 2 1 need needNode inPage needChosen needPoint pick newRange comparePoints
-188026 188383 0 4 4 need needNode needPoint inPage comparePoints pick newRange
-188386 188577 0 1 1 need needNode needPoint inPage pick newRange $
-188580 188891 0 3 3 chosen RANGE $ String
-188970 189368 0 2 1 need needNode chosen RANGE indexOf comparePoints
-189371 189554 0 0 0 chosen RANGE StaticRange
-189557 189669 0 0 0 chosen RANGE $
-189691 189864 0 1 1 chosen DOMException RANGE
-189976 190108 0 4 4 S illegal hidden getters
-190111 190210 0 1 1 $ S
-190292 190401 0 1 1 String
-190484 190966 0 0 0 #all undefined DataTransferItem S Symbol hidden Proxy
-191005 191127 0 0 0 Set #all Object
-191130 191260 0 0 0 #all S hidden
-191263 191384 0 1 1 formatOf #all S
-191387 191603 0 2 2 formatOf #all DataTransferItem S String
-191606 191780 0 1 1 undefined #all formatOf
-191903 192295 0 1 1 $ selection doc DataTransfer trust window dispatch undefined
-192421 192835 0 4 4 chosen pick comparePoints RANGE newRange
-194775 195001 0 1 1 TypeError #f Object
-195004 196487 0 2 1 $ TypeError undefined #targets watching
-196490 196622 0 0 0 #targets watching $
-196705 197537 0 2 2 #targets MutationRecord notifying notifyLater
-197547 197693 0 1 1 #targets #f report
-197708 198093 0 8 8 watching MutationObserver notifying notifyLater
-198115 198248 0 0 0 notifying queueMicrotask watching MutationObserver
-198320 198570 0 3 3 String parseFloat
-198628 198832 0 2 1 #f undefined
-198835 198935 0 1 1 #seen intersecting $
-198938 199025 0 1 1 #seen intersecting
-199132 200512 0 1 1 doc DOMRect window margins #seen $ Math now #f report
-200599 200697 0 1 1 #seen resizing $
-200700 200783 0 1 1 #seen resizing
-200855 201484 0 1 1 #seen $ DOMRect window #f report
-202057 202168 0 2 2 report
-202186 202585 0 2 2 CACHE cached upgrading report callback
-202619 203379 0 3 3 TypeError DOMException customs $ doc upgrade callback waiting
-203424 203504 0 1 1 customs
-203507 203724 0 1 1 customs Promise waiting
-203727 203890 0 1 1 customs $ upgrade
-203999 204139 0 2 2 customs upgrade callback
-204161 204289 0 4 4 CACHE callback
-204462 204825 0 1 0 #l $ String Symbol Object
-205156 205281 0 2 2 #l String undefined #changed
-205284 205367 0 1 1 #l String
-205449 205551 0 2 2 #l String undefined
-205554 205789 0 2 2 #l String #changed
-205792 205883 0 0 0 #l #changed
-205886 205967 0 2 2 #l
-205970 206163 0 1 1 Object FormDataIterator hidden R #l undefined
-206614 206790 0 2 2 #p $ String undefined TypeError
-206800 206886 0 2 2 $ String undefined
-207245 207398 0 3 3 $ #p #q readParams
-207554 207789 0 2 2 accessor URL partOf undefined $ String TypeError setPart
-208230 208373 0 0 0 Object ancestors
-208394 208543 0 0 0 above around
-208556 208791 0 2 2 $ String doc DOMException runUrl
-208808 208893 0 1 1 eval decodeURIComponent report
-208909 209113 0 2 2 accessor Location $ undefined String go
-209769 210502 0 4 4 history TypeError $ undefined String doc DOMException current structuredClone states lastState
-210627 210821 0 2 2 current states undefined dispatch window trust PopStateEvent $
-210839 211038 0 1 1 $ dispatch window trust HashChangeEvent
-211390 211565 0 1 1 DOMException Object String
-211731 213172 0 2 2 $ NOT_CLONED refuse isPort DOMException Blob ImageBitmap File S keyRing hasWasm ImageData CTX DOMMatrixReadOnly DOMRectReadOnly DOMPoint EventTarget Event ReadableStream window
-213190 213891 0 2 2 Blob File DOMException $ keyRing ImageData ImageBitmap S DOMMatrix DOMRect DOMPoint
-213912 214561 0 1 1 Array undefined Set DOMException ArrayBuffer isPort ImageBitmap Object OffscreenCanvas ReadableStream WritableStream TransformStream
-214580 214702 0 1 1 ArrayBuffer $ ImageBitmap
-214728 215000 0 2 2 transferOf $ describer giveAway reviver
-215146 215336 0 2 2 transferOf isPort $ describer giveAway PORT
-215355 215477 0 1 1 MessagePort $ reviver
-215493 215628 0 1 1 ArrayBuffer Uint8Array
-215754 215944 0 2 2 Math
-215947 216027 0 2 2 $
-216085 216349 0 2 0 #label $ String RangeError #fatal #bom
-216467 217017 0 2 2 undefined Uint8Array Object view TypeError $ #id #label #fatal #bom
-217065 217330 0 1 1 Blob S view TextEncoder Uint8Array
-217347 217480 0 2 0 hidden S joinBytes String
-217556 217670 0 3 0 Blob S
-217935 218094 0 3 2 String Date
-218138 218224 0 0 0 
-218227 218436 0 2 2 $ S dispatch ProgressEvent
-218573 218685 0 1 1 #read $
-218688 218786 0 1 1 #read Array String
-218954 219199 0 1 1 $ String DOMException Uint8Array
-219217 219551 0 1 1 String Uint8Array DOMException $
-219669 219767 0 1 1 S illegal undefined
-219912 220053 0 1 1 AbortSignal S setTimeout abort DOMException
-220063 220537 0 1 1 AbortSignal S Set TypeError LEADERS hidden follow
-220626 220861 0 2 2 FOLLOWERS hidden Math WeakRef
-220945 221398 0 2 2 undefined DOMException FOLLOWERS strong dispatch trust Event
-221699 221866 0 0 0 Promise
-222097 222188 0 1 1 Promise
-222205 222399 0 2 2 undefined TypeError Reflect
-222420 222595 0 2 2 undefined TypeError
-222615 222747 0 2 2 undefined RangeError
-222764 222903 0 1 1 undefined TypeError
-222917 223051 0 2 2 Object R undefined TypeError
-223070 223155 0 3 3 own Promise
-223169 223368 0 3 3 Infinity RangeError
-223383 223477 0 1 1 Math
-223572 223740 0 1 1 Object undefined TypeError #n
-223857 224025 0 1 1 Object undefined TypeError #n
-224283 224457 0 1 1 ReadableStreamDefaultReader
-224475 224653 0 2 2 quiet
-224672 225000 0 2 2 Promise rsClose rsHas ReadableStreamBYOBReader undefined
-225019 225188 0 2 2 
-225208 225567 0 3 3 TypeError hidden R sLater sSettled refused
-225583 225883 0 1 1 TypeError quiet refused undefined
-225994 226166 0 4 4 undefined Promise
-226184 226394 0 3 3 promised
-226457 228087 0 6 6 ReadableStreamDefaultController sEmptied undefined rsError pulling rsHas ReadableStreamDefaultReader rsClose put promised take inner sBegin
-228244 228407 0 0 0 own ReadableStreamDefaultController TypeError
-228410 228581 0 1 1 own ReadableStreamDefaultController TypeError
-228748 228867 0 1 1 ArrayBuffer TypeError
-228888 234983 0 6 6 ReadableByteStreamController rsHas ReadableStreamDefaultReader ReadableStreamBYOBReader R undefined rsClose moved Math Uint8Array rsError pulling TypeError promised ArrayBuffer DataView window Object Symbol inner ReadableStreamBYOBRequest sBegin
-235214 235407 0 0 0 own ReadableByteStreamController TypeError
-235410 235799 0 1 1 own ReadableByteStreamController ArrayBuffer TypeError
-236000 236758 0 1 1 own ReadableStreamBYOBRequest TypeError Infinity Math RangeError moved
-236761 237517 0 1 1 own ReadableStreamBYOBRequest ArrayBuffer TypeError RangeError moved
-237558 237646 0 1 1 newReader own ReadableStream ReadableStreamDefaultReader
-237649 237740 0 0 0 ownLater ReadableStreamDefaultReader
-237743 237922 0 1 1 ownLater ReadableStreamDefaultReader TypeError rsCancel
-237925 238228 0 0 0 ownLater ReadableStreamDefaultReader TypeError sLater readFrom undefined
-238231 238322 0 0 0 own ReadableStreamDefaultReader letGo
-238360 238578 0 1 1 own ReadableStream ReadableByteStreamController TypeError newReader ReadableStreamBYOBReader
-238581 238669 0 0 0 ownLater ReadableStreamBYOBReader
-238672 238848 0 1 1 ownLater ReadableStreamBYOBReader TypeError rsCancel
-238851 239846 0 2 2 ownLater ReadableStreamBYOBReader ArrayBuffer TypeError dictionary undefined Math DataView RangeError sLater
-239849 239937 0 0 0 own ReadableStreamBYOBReader letGo
-239957 240208 0 5 1 Object ReadableStream hidden R setupDefault
-240232 240459 0 4 1 Object ReadableStream hidden R setupBytes
-240473 241782 0 2 2 newReader ReadableStreamDefaultReader sLater ReadableByteStreamController readableBytes readable readFrom queueMicrotask structuredClone R rsCancel undefined
-241797 244131 0 3 3 newReader ReadableStreamDefaultReader newWriter sLater Promise releaseWriter letGo undefined wsClosing wsAbort rsCancel wsClose TypeError readFrom sWriteTo queueMicrotask
-244158 245357 0 2 2 TypeError dictionary ReadableStream undefined hidden R method String RangeError highWater Math setupBytes sizing setupDefault
-245367 246491 0 1 1 Object TypeError Symbol undefined Reflect readable promised R Promise
-246568 246731 0 1 1 ownLater ReadableStream TypeError rsCancel
-246734 247015 0 1 1 own ReadableStream dictionary undefined ReadableStreamDefaultReader String TypeError ReadableStreamBYOBReader
-247018 247442 0 2 2 own ReadableStream Object TypeError WritableStream pipeOptions quiet pipe
-247445 247723 0 2 2 ownLater ReadableStream own WritableStream pipeOptions TypeError pipe
-247784 248768 0 1 1 own ReadableStream dictionary newReader ReadableStreamDefaultReader Object IteratorOfStream Promise undefined sLater readFrom queueMicrotask letGo rsCancel hidden R
-249013 249135 0 0 0 Object R Promise TypeError
-249137 249262 0 1 1 Object R Promise TypeError
-249288 249669 0 1 1 dictionary undefined Object AbortSignal TypeError
-249769 250202 0 2 2 Promise abort sLater undefined Object failing
-250220 250635 0 1 1 Promise TypeError wsClosing sLater put CLOSE
-250653 250801 0 2 2 notReady failed
-250818 251194 0 1 1 sEmptied undefined lost cleared promised
-251209 251361 0 1 1 undefined quiet
-251547 251676 0 2 2 sLater
-251695 251796 0 2 2 quiet refused
-251816 251921 0 2 2 quiet refused
-251941 252483 0 2 2 TypeError WritableStreamDefaultWriter hidden R wsClosing sLater sSettled refused
-252507 252651 0 1 1 TypeError notReady notClosed undefined
-252670 253436 0 2 2 cleared failing Promise TypeError wsClosing sLater put pressed
-253460 255202 0 7 7 Object undefined WritableStreamDefaultController AbortSignal S failed CLOSE take cleared promised refusedBy wsClosing pressed inner sBegin
-255354 255493 0 1 1 own WritableStreamDefaultController cleared failing
-255596 255687 0 0 0 ownLater WritableStreamDefaultWriter
-255690 255779 0 0 0 ownLater WritableStreamDefaultWriter
-255782 256036 0 0 0 own WritableStreamDefaultWriter TypeError
-256039 256216 0 1 1 ownLater WritableStreamDefaultWriter TypeError wsAbort
-256219 256470 0 0 0 ownLater WritableStreamDefaultWriter TypeError wsClosing wsClose
-256473 256634 0 1 1 ownLater WritableStreamDefaultWriter TypeError sWriteTo
-256637 256736 0 0 0 own WritableStreamDefaultWriter releaseWriter
-256764 257433 0 2 2 TypeError dictionary WritableStream hidden R method undefined RangeError sizing setupWritable highWater
-257510 257670 0 1 1 ownLater WritableStream TypeError wsAbort
-257673 257900 0 0 0 ownLater WritableStream TypeError wsClosing wsClose
-257990 260979 0 9 5 TransformStream TransformStreamDefaultController sLater WritableStream ReadableStream hidden R inner Object undefined cleared failing TypeError rsHas ReadableStreamDefaultReader promised setupWritable setupDefault
-261055 261160 0 0 0 own TransformStreamDefaultController R
-261407 262233 0 3 3 TypeError dictionary method undefined RangeError highWater sizing makeTransform
-262454 262880 0 3 3 makeTransform undefined Object R
-262901 263008 0 1 1 view TypeError
-263069 263344 0 2 0 TextDecoder chunkBytes
-263406 263740 0 0 0 TextEncoder
-263759 264272 0 2 2 filterClass String TypeError $ Array Uint8Array chunkBytes
-264414 264501 0 1 1 readableBytes
-265480 266195 0 2 2 File
-266203 266488 0 3 3 Blob TypeError wholeText File
-266491 266611 0 3 3 need #l wholeText FormData #value
-266612 266883 0 3 3 need wholeText FormData #value #l
-266953 267036 0 1 1 #l String
-267630 267802 0 1 1 TypeError
-267823 267939 0 1 1 byteText httpToken TypeError
-268025 268137 0 1 1 trimmed byteText TypeError
-268471 268684 0 2 2 FORBIDDEN
-268958 269076 0 1 1 SAFE essence
-269225 269325 0 1 1 hidden GUARD undefined Headers
-269335 270431 0 2 2 Object TypeError Symbol undefined Reflect byteText Map
-270441 270795 0 1 1 Map #l Array
-270831 271086 0 2 1 GUARD TypeError isForbidden
-271089 271406 0 2 2 need headerName headerValue #may GUARD isSafe #l
-271409 271700 0 1 1 need headerName #may GUARD Object SAFE #l
-271703 271849 0 1 1 need headerName #l
-271852 271939 0 1 1 need headerName #l
-271942 272367 0 2 2 need headerName headerValue #may GUARD isSafe #l
-272370 272454 0 0 0 #l
-272457 272687 0 2 2 need TypeError Headers
-272907 273184 0 1 1 Object Symbol R
-273289 273508 0 2 2 Object HeadersIterator hidden R Headers undefined
-273669 274746 0 1 1 undefined URLSearchParams TextEncoder Blob S FormData Array $ joinBytes view wholeText
-275192 275325 0 1 1 Uint8Array $
-275371 275486 0 1 1 
-275489 275606 0 0 0 
-275616 275896 0 2 2 $ Promise joinBytes
-275906 276546 0 1 1 R $ readableBytes undefined Promise
-276565 276960 0 1 1 newReader R ReadableStreamDefaultReader Promise readFrom joinBytes Uint8Array TypeError quiet rsCancel
-276978 277142 0 1 1 BODY ReadableStream R USED STREAM
-277163 277483 0 1 1 BODY STREAM ReadableStream Arriving streamOf USED newReader R ReadableStreamDefaultReader quiet rsCancel
-277501 277915 0 3 3 TypeError isTaken BODY STREAM ReadableStream Uint8Array bodyStream USED collect Arriving
-277932 278319 0 1 1 essence
-278642 279081 0 2 2 partsOf essence TypeError FormData URLSearchParams $
-279103 279797 0 1 1 getters bodyStream STREAM BODY USED ReadableStream R bodyParts Object consume isTaken TypeError streamOf Uint8Array TextDecoderStream
-279814 279894 0 1 1 hidden BODY STREAM USED
-279989 281139 0 2 2 $ FormData TypeError Uint8Array Math File
-281206 281447 0 1 1 isTaken TypeError BODY STREAM Uint8Array tee bodyStream R
-281463 281641 0 1 1 ReadableStream pack R TypeError
-281657 281857 0 3 3 TypeError
-282403 286840 0 2 2 need dictionary Object FACTS Request noBody $ doc TypeError undefined ENUMS oneOf location httpToken AbortSignal hidden S Headers GUARD BODY ReadableStream given isTaken STREAM bodyStream TransformStream USED
-286843 287129 0 0 0 twice Object Request noBody FACTS Headers GUARD AbortSignal hidden BODY
-287531 287764 0 3 3 Object Response noBody BODY GUARD hidden FACTS
-287785 288826 0 2 2 dictionary undefined byteText RangeError TypeError noBody Headers GUARD hidden FACTS NULL_STATUS given BODY
-288829 288911 0 0 0 FACTS
-288914 289068 0 0 0 twice FACTS Headers newResponse GUARD
-289078 289550 0 2 2 JSON undefined TypeError dictionary Response NULL_STATUS BODY TextEncoder
-289560 289664 0 0 0 newResponse Headers
-289674 290096 0 2 1 need $ doc TypeError RangeError newResponse Headers
-290396 290520 0 0 0 doc
-290618 290978 0 2 2 Boolean Math $ Uint8Array
-290994 292983 0 2 2 Request FACTS BODY ReadableStream quiet rsCancel R TypeError Uint8Array consume Promise $ Headers NULL_STATUS Arriving newResponse proven pagePolicy
-293568 293711 0 1 1 
-293731 293861 0 1 1 undefined
-294484 294699 0 1 1 doc #r DOMException #timeout #watch
-294747 294916 0 1 1 #state #sent wrongState #with
-294963 295388 0 1 1 doc #r #state DOMException wrongState #type
-295391 295538 0 4 1 dispatch trust ProgressEvent
-295541 295630 0 1 1 #state dispatch trust Event
-295633 295750 0 0 0 #id $ #turn clearTimeout #timer
-295753 295984 0 0 0 clearTimeout #timer #timeout #id setTimeout #stop #fail Math #began $
-295987 296403 0 1 1 #state #sent #answer NO_ANSWER #turn dispatch trust Event #loose #heard #fire #upload
-296406 297730 0 5 2 need byteText httpToken DOMException $ doc #timeout #type URL undefined #stop #sent #r #headers #answer NO_ANSWER #mime #state #move
-297733 298367 0 2 2 need byteText #state #sent wrongState trimmed httpToken DOMException isForbidden #headers
-298370 298588 0 1 1 need #state wrongState #mime mimeText
-298591 302388 0 1 1 #state #sent wrongState #headers #r DOMException #fail undefined $ pack XMLSerializer charsetIn #loose #size #upload LISTENERS HANDLERS #heard Object #with pagePolicy #turn #answer NO_ANSWER Uint8Array #move #fire joinBytes #began #id #stop clearTimeout #timer #watch
-302391 302644 0 0 0 #stop #turn #state #sent #fail #answer NO_ANSWER
-302647 302904 0 1 1 need byteText #answer trimmed
-302907 303264 0 0 0 #answer Map trimmed
-303267 303369 0 0 0 #mime mimeText
-303372 303495 0 0 0 $ charsetIn #mime
-303498 303644 0 0 0 #answer undefined $ #charset
-303647 303919 0 0 0 #type wrongState #state #words
-303922 304594 0 0 0 essence #kind #type #answer $ XML_TYPES #words #charset
-304597 305175 0 0 0 #type #answer #state undefined JSON $ Blob hidden #kind #document
-305178 305575 0 0 0 #type wrongState #answer #state undefined #document
-306019 306109 0 1 1 S illegal hidden PORT
-306119 306226 0 0 0 MessagePort S #other
-306236 306337 0 1 1 MessagePort S #id PORTS $
-306340 306807 0 0 0 #closed DOMException #other PORTS #id $ #waiting packed
-306810 307274 0 2 2 #closed transferOf DOMException #other #id $ packed unpacked structuredClone
-307277 307410 0 1 1 #closed #open $ #waiting
-307488 307621 0 0 0 #open #waiting
-307624 307747 0 0 0 #closed #id PORTS $
-307896 308005 0 1 1 HANDLERS hidden
-308180 308346 0 1 1 need String #id $ CHANNELS
-308349 308488 0 1 1 #id DOMException $ packed
-308491 308587 0 0 0 #id $ CHANNELS
-308723 309382 0 2 1 need $ String location doc DOMException partsOrigin #id WORKERS dispatch Event
-309385 309470 0 2 2 #id $ packed
-309473 309570 0 0 0 #id $ WORKERS
-309744 309850 0 2 2 unpacked MessageEvent
-309865 310829 0 3 3 early dispatch window trust arrived service $ PORTS unpacked CHANNELS undefined Object location WORKERS ErrorEvent
-310942 311398 0 2 2 String undefined partsOrigin DOMException
-311416 311547 0 3 3 dispatch window trust MessageEvent
-311571 311911 0 3 3 need $ receiverOf receive unpacked
-312014 312212 0 1 1 DOMException $
-312237 312434 0 3 3 FAR $ packed receiverOf
-312494 313929 0 2 1 farWindows Object hidden FAR farMethods $ String doc DOMException keepOut getters around farWindow window undefined Symbol
-313942 314047 0 3 3 farWindows farWindow
-314060 314141 0 4 4 receive unpacked farWindow
-314198 314292 0 0 0 dispatch window trust Event
-315031 315117 0 0 0 above around farWindow window
-315185 315402 0 2 2 Object window
-316394 316562 0 2 2 $ undefined
-316641 316785 0 2 2 scrollTo window
-317249 317330 0 2 2 $ call
-317355 317436 0 2 2 $ call
-317563 317784 0 1 1 TypeError Promise report
-317978 318190 0 1 1 TypeError frames lastFrame $
-318399 318525 0 1 1 setTimeout now Math
-318615 318728 0 2 1 Promise setTimeout
-318804 319004 0 2 2 $ TypeError String
-319241 319337 0 2 2 $ undefined String
-319645 320080 0 2 2 $ String doc undefined go window
-320153 320280 0 1 1 $ Object
-320639 320752 0 1 1 queries HANDLERS hidden
-320863 320943 0 2 2 undefined $
-320953 321185 0 1 1 String
-321438 321804 0 0 0 n TypeError k $ DOMException
-323050 323132 0 0 0 Object
-323284 323520 0 2 2 pack $ String doc TypeError
-323635 323719 0 0 0 Promise DOMException
-323728 323813 0 0 0 Promise DOMException
-323841 323933 0 0 0 Promise Object EventTarget
-324167 324257 0 2 2 $
-324592 325006 0 1 1 view Symbol DOMException TypeError $
-325009 325266 0 0 0 $ Array
-325406 326778 0 3 1 JSON String Object Error $ Array inspect Date RegExp Map Set
-326795 327252 0 1 1 String parseInt parseFloat inspect indent
-327743 327837 0 1 0 counts $
-327934 328020 0 1 0 $ now timers
-328022 328104 0 1 0 timers
-328464 328741 0 1 1 undefined languages Array String RangeError
-328860 329696 0 3 2 Object hidden S localeOf undefined Symbol
-330291 330574 0 3 3 String
-330593 330917 0 2 2 S undefined Date isNaN RangeError Object DATE_PARTS showDate showDay
-330977 331087 0 1 1 showNumber Number S
-331093 331444 0 1 1 
-331599 332411 0 1 1 S undefined Date dateText DATE_PARTS showDate Object
-332500 332640 0 0 0 S $
-332679 333112 0 2 2 String S Math
-333205 333511 0 1 1 S isHungarian Math
-333597 334620 0 2 2 String Object showNumber Math S isHungarian UNITS RangeError PAST FUTURE
-334622 334707 0 2 2 
-335023 335485 0 1 1 S String Symbol
-335552 335797 0 1 1 localeOf
-336477 336777 0 1 1 CLASSES MouseEvent PointerEvent window Event
-336854 337218 0 3 3 trust classOf window undefined DataTransfer clickOn dispatch
-337310 338277 0 2 2 S undefined radios dispatch changed activate popoverOf
-338295 338472 0 2 2 Event S dispatch
-338559 339641 0 2 2 $ doc runUrl submitForm
-339755 340151 0 2 2 trust SubmitEvent dispatch undefined $
-340163 340387 0 1 1 changedText Array submitForm
-340409 340592 0 1 1 CACHE dispatch trust Event
-340609 341053 0 2 2 changedText cached CACHE dispatch trust FocusEvent
-341087 341301 0 2 2 trust PromiseRejectionEvent dispatch window $ inspect
-341316 341490 0 1 1 frames Map report $
-341508 341697 0 0 0 resizing ResizeObserver $ intersecting IntersectionObserver frames
-341882 342235 0 1 1 doc Array
-342251 342458 0 2 2 doc nameOf
-342475 342569 0 1 1 
-342588 342734 0 1 1 
-342969 344665 0 0 0 PLAYING M trust BeforeUnloadEvent dispatch window $ Array doc wayTo nameOf flags isSecret toText
-344680 345292 0 1 1 atWay flags Array $ isSecret changed
-345419 346385 0 1 1 fromText window fill atWay $ Math scrollTo setTimeout
-346468 346705 0 0 0 dispatch window trust UIEvent queries MediaQueryListEvent
-346724 347064 0 1 1 dispatch doc trust Event window PageTransitionEvent
-347085 347268 0 5 5 dispatch window trust StorageEvent sessionStorage localStorage
-347831 348936 0 2 1 need $ String doc DOMException Set #url #id SOCKETS
-349256 349612 0 1 1 #state DOMException Blob S view String #waiting TextEncoder $ #id
-349615 350359 0 2 1 undefined DOMException TextEncoder String #state $ #id SOCKETS TELL
-350362 351171 0 4 4 #state #protocol dispatch trust Event MessageEvent #kind Blob partsOrigin #url #waiting Math SOCKETS #id $ window
-351304 351627 0 2 2 need $ String doc DOMException #url #with #open
-351828 351925 0 0 0 #state $ #id dispatch trust Event
-351928 352118 0 0 0 #state dispatch trust Event #timer setTimeout #open #wait
-352121 354181 0 0 0 TextDecoder #last $ TextEncoder MessageEvent #origin #state dispatch trust #wait #id #url #with #fail partsOrigin Event #again
-354530 354614 0 5 5 SOCKETS TELL
-354723 354844 0 1 1 $ failure
-354861 355417 0 1 1 undefined Array String failure JSON
-355462 356106 0 2 2 Array along NONE Blob File Object undefined
-356123 356500 0 2 2 along NONE Array $
-356524 356609 0 5 5 S illegal hidden
-356612 356694 0 0 0 S undefined $
-356695 356778 0 0 0 S undefined $
-356861 357056 0 1 1 keyOf S $
-357154 357242 0 2 1 IDBKeyRange S keyOf
-357252 357340 0 2 1 IDBKeyRange S keyOf
-357350 357598 0 4 2 keyOf $ failure IDBKeyRange S
-357664 357918 0 2 2 IDBKeyRange S undefined EVERYTHING keyOf
-358371 358535 0 3 3 S illegal hidden undefined
-358538 358686 0 0 0 S failure
-358689 358835 0 0 0 S failure
-359146 359248 0 3 2 S
-359374 359746 0 5 4 S illegal hidden Map
-359905 360027 0 0 0 strings S
-360030 360413 0 1 1 S String failure storeOf
-360416 360568 0 0 0 S failure abandon
-360571 360726 0 0 0 S failure
-360805 360942 0 2 2 S IDBObjectStore
-361005 361175 0 2 2 troubles dispatch trust Boolean threw
-361208 361466 0 3 3 S failure IDBRequest
-361486 361589 0 1 1 S failure
-361607 362522 0 2 2 S TRANSACTIONS $ loadStores settled undefined failure tell Event dropConnection leaveIfDone
-362638 363395 0 1 1 S now settled tell Event threw $ abandon failure pump finishUp
-363414 364091 0 1 1 S TRANSACTIONS $ abandon tell Event leaveIfDone settled undefined failure dropConnection
-364112 364435 0 1 1 S Map $ JSON
-364457 364558 0 1 1 S TRANSACTIONS dropConnection
-364583 364690 0 1 1 S CONNECTIONS $
-364735 365034 0 4 4 S illegal Object hidden Map loadStores CONNECTIONS
-365147 366172 0 3 1 S failure Set String TypeError IDBTransaction $ TRANSACTIONS
-366175 367087 0 2 1 S String failure pathOf JSON Array $ Map storeOf
-367090 367671 0 1 1 S String failure later $
-367674 367774 0 0 0 S leaveIfDone
-367859 367981 0 2 2 S IDBRequest
-368000 368183 0 1 1 S failure
-368266 368402 0 3 3 $ S undefined reviver
-368506 368594 0 0 0 S Array
-368597 369303 0 1 1 S String checked failure $
-369306 369405 0 1 1 TELL rangeOf S undefined
-369408 369509 0 1 1 TELL rangeOf $ undefined
-369512 369734 0 2 2 TELL rangeOf S $ undefined reviver
-369737 369831 0 2 2 TELL rangeOf $
-369834 369980 0 1 1 rangeOf S checked ask $
-370107 370378 0 3 3 S checked ask $
-370421 370608 0 3 3 S illegal hidden Map valueAt
-370866 371040 0 1 1 rangeOf S checked mustWrite ask $
-371043 371194 0 0 0 S checked mustWrite ask $ EVERYTHING
-371197 371573 0 1 1 S String failure IDBIndex
-371576 373018 0 3 2 S String checked failure pathOf undefined JSON Array $ EVERYTHING keysIn valueAt IDBRequest
-373021 373581 0 1 1 S String checked failure later $
-373618 373823 0 3 3 S illegal hidden valueAt
-373981 375857 0 4 4 S checked mustWrite failure undefined keyOf $ describer reviver along NONE ask Object keysIn
-375879 376048 0 6 6 S illegal hidden
-376262 376567 0 1 1 S undefined keyOf waits $ failure goOn
-376570 376738 0 1 1 TypeError waits goOn
-376741 376988 0 2 2 keyOf IDBIndex failure waits goOn
-376991 377652 0 1 1 S mustWrite waits failure store along NONE $ undefined
-377655 377986 0 0 0 S mustWrite waits failure ask $
-378034 378143 0 0 0 S
-378176 378438 0 1 1 S failure checked
-378453 379479 0 4 4 S $
-379494 379666 0 4 4 S seek
-379687 380034 0 4 2 rangeOf checked DIRECTIONS TypeError ask S seek IDBCursorWithValue IDBCursor
-380057 380506 0 2 2 need undefined Math Number TypeError IDBOpenDBRequest S hidden String OPENING $
-380509 380652 0 1 1 need IDBOpenDBRequest S OPENING $ String
-380655 380790 0 0 0 Promise $
-380881 382481 0 6 6 TRANSACTIONS S pump CONNECTIONS tell IDBVersionChangeEvent OPENING $ settled undefined failure Event IDBDatabase IDBTransaction Object threw abandon
-382500 382724 0 1 1 Object IDBObjectStore IDBIndex
-383140 383266 0 0 0 FULL ShadowRoot
-383286 383402 0 2 2 dispatch doc trust Event
-383418 383715 0 1 1 FULL $ Set Media bar fullEvent
-383735 384167 0 1 1 Promise $ fullEvent TypeError FULL cover
-384187 384319 0 0 0 FULL Promise $ TypeError
-384370 384748 0 1 1 FULL cover $
-384856 385087 0 2 2 FULL $
-385259 385342 0 2 2 S illegal TimeRanges hidden
-385505 385766 0 4 4 DOMException S
-385789 385894 0 3 3 S illegal MediaError hidden
-386111 386474 0 1 1 M hidden Map
-386673 386791 0 2 2 $ say
-386808 386928 0 3 3 DOMException
-387031 387113 0 2 2 $ bar
-387235 387733 0 2 2 clearInterval PLAYING setInterval say bar HTMLVideoElement M awake $
-387838 388268 0 1 1 M $ HTMLVideoElement FULL
-388285 389418 0 6 6 mediaOf HTMLVideoElement clearTimeout setTimeout bar Math isFinite FULL leaveFull enterFull
-389434 389648 0 2 2 $ detach Object
-389668 390114 0 1 1 mediaOf giveUp $ close say ticking choose
-390131 390820 0 2 2 queueMicrotask soon attach $ doc beginMedia unusable nextSource
-390841 391223 0 2 2 $ doc matchMedia beginMedia say
-391244 391578 0 2 2 SOURCES attach open soon $
-391593 391753 0 2 2 $ loud ticking
-391772 392269 0 3 3 $ say nextSource detach MediaError S ticking giveUp
-392349 392579 0 2 2 allowed $ ticking say nowPlaying
-392673 392807 0 4 4 mediaOf $ filmEvent
-392827 392942 0 6 6 filmTells bar
-392962 395454 0 6 6 say now unusable MediaError S giveUp $ HTMLVideoElement nowPlaying begins ticking soon grant
-395476 396096 0 2 2 $ report frame
-396161 396332 0 3 3 Object undefined String
-396371 396586 0 3 3 Object
-396587 396676 0 0 0 doc
-396823 397048 0 4 4 S illegal TextTrack Object TextTrackCueList
-397051 397208 0 1 1 
-397211 397420 0 1 1 DOMException
-398055 398191 0 1 1 mediaOf loud soon
-398242 398702 0 1 1 mediaOf isFinite TypeError DOMException loud soon
-398908 399016 0 0 0 mediaOf $
-399020 399198 0 0 0 mediaOf NaN $ Infinity
-399202 399308 0 0 0 mediaOf $
-399312 399753 0 1 1 mediaOf isFinite TypeError Math PLAYING $ soon
-399849 400293 0 1 1 mediaOf DOMException $ soon
-400356 400482 0 1 1 mediaOf soon
-400714 400819 0 0 0 mediaOf TimeRanges S $
-400823 401176 0 0 0 mediaOf isNaN TimeRanges S Infinity $
-401180 401267 0 0 0 TimeRanges S
-401371 401639 0 1 1 MediaSource TypeError mediaOf loadMedia
-401643 401725 0 0 0 cached TextTrackList
-401727 401807 0 0 0 cached TrackList
-401809 401889 0 0 0 cached TrackList
-401893 402043 0 3 1 TextTrack S
-402081 402198 0 0 0 Promise DOMException
-402310 402413 0 0 0 Promise DOMException
-402417 402522 0 0 0 cached DOMTokenList
-402626 403786 0 0 0 mediaOf allowed Promise DOMException loadMedia open $ ticking soon nowPlaying grant
-403790 404161 0 0 0 mediaOf $ ticking soon giveUp
-404734 404874 0 2 2 Object now
-404966 405047 0 0 0 mediaOf
-405049 405131 0 0 0 mediaOf
-405135 405297 0 0 0 mediaOf $ VideoPlaybackQuality
-405301 405390 0 0 0 
-405392 405483 0 0 0 
-405487 405779 0 1 1 TypeError mediaOf frameNumber watchFrames
-405933 406064 0 0 0 Promise DOMException
-406161 406625 0 2 2 mediaOf loadMedia bar $ M
-406703 406791 0 1 1 S illegal SourceBufferList
-406964 407112 0 2 2 Math
-407126 407215 0 2 2 DOMException
-407429 407656 0 0 0 hidden S NaN SourceBufferList
-407666 407806 0 1 1 need $ String
-407963 408490 0 1 1 S isNaN TypeError bad lengthen
-408493 409288 0 1 1 need S String TypeError MediaSource DOMException bad SourceBuffer $ lists
-409291 409644 0 1 1 S DOMException stop $ lists
-409647 410552 0 1 1 S bad $ say undefined mediaOf unusable MediaError soon TypeError
-410555 410889 0 2 2 S bad TypeError
-411032 411580 0 2 2 S Math bad $ Infinity
-411596 411871 0 1 1 S setList $ say
-411888 412251 0 3 3 S $ unusable Object NaN open say
-412268 412527 0 1 1 S stop Object NaN lists $ say
-412542 412654 0 1 1 S $ say
-412671 412779 0 2 2 S bad GONE BUSY
-412796 412944 0 1 1 S $ say
-412963 413056 0 1 1 $ S Infinity
-413085 413373 0 2 2 S jobs $ say
-413418 413602 0 4 4 S illegal SourceBuffer hidden Infinity
-413652 413836 0 0 0 S bad GONE TimeRanges $
-413875 414101 0 1 1 usable reopen $ S
-414153 414459 0 1 1 usable isFinite TypeError reopen setPlace
-414511 414826 0 1 1 usable TypeError setPlace
-414874 415182 0 1 1 usable TypeError setPlace
-415185 415265 0 0 0 cached TrackList
-415266 415346 0 0 0 cached TrackList
-415347 415429 0 0 0 cached TextTrackList
-415432 417050 0 1 1 need view TypeError usable S mediaOf bad reopen $ DOMException work say unusable MediaError isNaN Infinity now soon
-417053 417470 0 0 0 S bad GONE stop $ Infinity setPlace
-417473 418115 0 2 2 need usable S isNaN TypeError reopen work $ Infinity
-418118 418538 0 1 1 usable String TypeError MediaSource DOMException reopen $ S
-418748 418893 0 1 1 MediaSource makeUrl Blob SOURCES
-419133 419889 0 1 1 Promise TypeError $ String
-419892 420013 0 1 1 Promise
-420038 420267 0 1 0 String Object
-420680 420792 0 0 0 Promise DOMException
-421191 423746 0 1 1 hasWasm Promise $ Object SharedArrayBuffer view TypeError Uint8Array undefined Response trimmed
-424028 448222 0 0 0 DOMException Promise Uint8Array $ undefined Object SharedArrayBuffer view TypeError Number Math S illegal tagged Symbol atob Set joinBytes ArrayBuffer need TextEncoder JSON
-448383 448754 0 2 2 hidden window Object
-448773 457375 0 0 0 Promise indexedDB DOMException quiet Request Boolean Headers undefined newResponse Uint8Array Object FACTS GUARD dictionary String TypeError BODY isTaken consume Response Symbol S illegal hidden need AbortController fetch AbortSignal tagged
-457396 464390 0 0 0 Symbol Map EventTarget S illegal hidden need $ packed handlers Promise TypeError DOMException doc unpacked dispatch trust MessageEvent location dictionary String undefined oneOf accessor handlerOf HANDLERS Event tagged
-464951 472627 0 1 1 handlers Object window Symbol Event hidden need DOMException Promise dictionary Request TypeError undefined $ dispatch trust Response FACTS BODY isTaken consume Headers GUARD Uint8Array String quiet S illegal packed oneOf unpacked location service getters define tagged expose
-475189 475342 0 2 2 Object where place
-475666 476045 0 0 0 module TypeError $ String address doc DOMException
-476263 476350 0 0 0 early $
-476371 476522 0 1 1 eval $ begin report
+2989 3469 0 2 2 TypeError S String $
+4302 4389 0 0 0 S
+4464 4618 0 3 3 S String
+4797 5145 0 3 3 S illegal hidden Object getters tagged define
+5162 5256 0 2 2 
+5322 5812 0 4 4 S undefined getters Object tagged define
+5834 5956 0 1 1 
+6116 6238 0 4 4 S
+6736 6891 0 0 0 
+6895 7048 0 0 0 
+7171 7534 0 15 15 Object S
+8573 8919 0 0 0 KEY_CODES
+11295 12271 0 3 3 LEADERS strong undefined window String LISTENERS hidden added $
+12274 12658 0 3 3 window LISTENERS
+12661 13033 0 1 1 S TypeError DOMException dispatch window
+13052 13698 0 1 1 Error String ErrorEvent S dispatch window $
+13830 15315 0 6 6 LISTENERS HANDLERS handlerOf window undefined troubles report $
+15472 16460 0 2 2 $ doc window
+16484 17346 0 3 3 S shadyPath $ invoke
+17423 18568 0 4 4 $ shadyDispatch S LISTENERS invoke HANDLERS
+18657 19039 0 3 3 cached window Function $ report
+19059 19316 0 2 2 HANDLERS undefined $ compiled doc window
+19335 19821 0 2 2 accessor handlerOf HANDLERS hidden $ undefined added
+21491 21630 0 0 0 S
+21686 22485 0 2 1 TypeError String $ PAGE_TIMES DOMException undefined now S structuredClone
+24164 24279 0 1 1 need String
+24283 24438 0 2 2 need String undefined
+24665 24936 0 1 1 $ PerformanceObserverEntryList S report
+24955 25059 0 1 1 perfWatchers tellWatcher
+25202 25433 0 1 1 TypeError hidden S Set
+25436 26054 0 1 0 S TYPES_SEEN undefined TypeError Set allEntries NAVIGATION PAGE_TIMES tellWatcher perfWatchers
+26057 26145 0 0 0 perfWatchers S
+26441 26614 0 2 2 need PerformanceMark MEASURES measured
+26617 28881 0 3 3 need TypeError String MEASURES $ PAGE_TIMES DOMException undefined now structuredClone PerformanceMeasure S measured
+28884 29053 0 1 1 MEASURES undefined String
+29056 29231 0 1 1 MEASURES undefined String
+29335 29478 0 0 0 $
+30279 30402 0 0 0 k Math $ PAGE_TIMES
+31051 31353 0 0 0 painted doc now PerformancePaintTiming S MEASURES measured
+31628 32645 0 1 1 $ Array
+32648 32768 0 1 1 undefined String namespaceIn
+32771 32900 0 1 1 namespaceIn undefined String
+32903 33231 0 1 1 undefined String around1
+33299 33465 0 1 1 
+33487 34022 0 2 2 around1
+34694 34807 0 1 1 Array
+35093 35192 0 0 0 Array
+35195 35292 0 1 1 String
+35607 35790 0 1 1 toNode doc
+35887 35971 0 0 0 gather
+35975 36103 0 0 0 gather $
+36107 36236 0 2 2 need $ undefined
+36396 36615 0 0 0 gather
+36619 36785 0 0 0 gather
+36789 37031 0 0 0 gather
+37048 37237 0 1 1 Object
+37622 38007 0 3 3 need DOMException Math String $
+38010 38300 0 2 2 need DOMException
+38396 38500 0 0 0 $
+38503 38701 0 0 0 
+38704 39154 0 1 1 need DOMException doc $
+40286 40420 0 2 2 
+40697 40809 0 2 2 $
+40874 41181 0 0 0 queueMicrotask $ cached CACHE dispatch Event
+41970 42060 0 0 0 ATTR
+42125 42249 0 0 0 ATTR
+42252 42355 0 1 1 ATTR String $
+42766 42862 0 0 0 cached doc
+42863 42945 0 0 0 
+43103 43208 0 0 0 ATTR newAttr
+43211 43361 0 1 1 
+43364 43744 0 1 1 
+43747 43861 0 0 0 DOMException
+43901 44014 0 0 0 DOMException
+44072 44327 0 5 3 doc Object Attr hidden ATTR
+44394 44655 0 3 3 ATTR $ hidden Map newAttr
+44735 44916 0 2 2 ATTR
+44961 45192 0 1 1 String DOMException
+45277 45399 0 0 0 #e #a Set Boolean
+45816 45937 0 0 0 token #get #update
+45940 46029 0 0 0 token #update #get
+46032 46340 0 2 2 need token #get undefined #update
+46343 46575 0 2 2 need String token #get #update Set
+46578 47189 0 1 1 need #a TypeError String
+47829 48552 0 1 1 Proxy dashed camel undefined
+48568 48809 0 0 0 DOMException
+48827 49428 0 3 3 ATTR TypeError inUse $ attrOf partAttr hidden Map
+49546 49676 0 1 1 $ S attrOf
+49755 49842 0 2 2 need S
+49985 50247 0 1 1 need S DOMException
+50250 50532 0 2 2 need S DOMException
+50726 50955 0 1 1 $ S
+50982 51199 0 2 2 indexed undefined Reflect attributeNames S
+51203 51318 0 2 2 indexed attributeNames
+51322 51478 0 3 3 indexed attributeNames
+51482 51658 0 1 1 Reflect S Array String attributeNames
+51662 52103 0 2 2 S undefined indexed Reflect attributeNames
+52107 52272 0 2 2 indexed attributeNames Reflect
+52276 52435 0 3 3 indexed attributeNames Reflect
+52467 52585 0 4 0 
+52840 52974 0 0 0 
+53111 53191 0 4 0 Object
+53209 53764 0 3 3 String DOMException
+53797 53889 0 0 0 cached DOMTokenList
+53935 54151 0 0 0 cached Object NamedNodeMap S Proxy attributeMap
+54154 54446 0 1 1 $ attrOf
+54449 54634 0 2 2 $ attrOf undefined String
+54739 55147 0 1 1 ATTR TypeError DOMException partAttr $
+55212 55429 0 2 2 $ undefined
+55432 55542 0 2 2 $
+55545 55627 0 3 3 need $
+55704 55815 0 2 2 $
+55923 56004 0 0 0 cached DOMTokenList
+56095 56187 0 0 0 $
+56190 56294 0 0 0 $
+56497 56587 0 2 2 place $ String
+56590 56684 0 0 0 $ DOMRect
+56687 56785 0 0 0 $
+56839 56999 0 1 1 $
+57068 57228 0 2 2 undefined
+57231 57359 0 2 2 
+57653 58642 0 1 1 TypeError SHADOW_HOSTS DOMException $ CACHE
+58684 58806 0 1 1 $ String
+58969 59351 0 0 0 upgrading Object customs $ CACHE illegal
+59587 59841 0 1 1 doc String
+59889 60022 0 0 0 PointerEvent window clickOn
+60253 60427 0 0 0 parseInt isNaN
+60486 60647 0 0 0 
+60650 60777 0 1 1 
+60780 60913 0 0 0 
+61102 61980 0 0 0 DOMException POPOVERS dispatch ToggleEvent toggled
+61983 62588 0 0 0 DOMException POPOVERS dispatch ToggleEvent toggled
+62591 62831 0 1 1 POPOVERS
+62834 62989 0 0 0 
+62992 63116 0 1 1 undefined
+63228 63504 0 2 2 TOGGLES $ dispatch ToggleEvent
+63611 63873 0 1 1 POPOVERS
+64864 64953 0 0 0 
+65043 65141 0 0 0 DOMRect
+65786 65879 0 1 1 parseInt isNaN
+65886 65980 0 1 1 parseInt isNaN
+65987 66133 0 1 1 $ doc
+66294 66528 0 2 2 accessor READERS switchTo writeTo
+66546 66858 0 5 4 HTMLElement Object reflect tags tagged define
+67100 67479 0 1 1 accessor $ doc undefined String
+67709 67791 0 0 0 cached DOMTokenList
+68036 68236 0 1 1 
+68351 68441 0 3 3 Date
+68457 68555 0 3 3 Date dayOf
+68647 68733 0 1 1 dayOf Date DAY
+68821 68965 0 1 1 NaN
+68985 69195 0 1 1 Math two
+69213 69335 0 1 1 Date two
+69444 69539 0 1 1 isFinite NaN
+69602 69732 0 1 1 isDay dayOf NaN
+69799 69923 0 1 1 isDay NaN
+70054 70215 0 1 1 weeksIn firstWeek DAY NaN
+70224 70357 0 1 1 Date DAY two Math firstWeek
+70593 70766 0 1 1 KINDS clock NaN
+70913 70996 0 1 1 Object KINDS
+71012 71094 0 3 3 NaN
+71111 71317 0 2 2 NaN KINDS
+71336 71453 0 2 2 limit isNaN
+71471 71588 0 1 1 
+71670 72499 0 2 2 kindOf KINDS limit isNaN stepOf Math stepBase String
+72664 73382 0 0 0 S radios Array
+73385 73615 0 0 0 S isEmail $
+73618 74076 0 0 0 S cached RegExp
+74079 74261 0 0 0 S MAX_LENGTHS typed
+74264 74438 0 0 0 S MAX_LENGTHS typed
+74441 74656 0 0 0 S kindOf limit
+74659 74873 0 0 0 S kindOf limit
+74876 75171 0 0 0 S kindOf stepOf isNaN stepBase Math KINDS
+75174 75326 0 0 0 S kindOf $ isNaN typed
+75329 75410 0 0 0 S CACHE
+75750 75868 0 2 2 
+75896 75983 0 1 1 
+75999 76080 0 1 1 
+76182 76453 0 1 1 
+76466 76554 0 1 1 
+76566 76656 0 1 1 
+76884 77205 0 1 1 Array
+77221 78612 0 1 1 formOf listOf NodeList Array offBy cached ValidityState S PROBLEMS CACHE SAY need dispatch trust Event $
+78629 78771 0 1 1 Array
+79323 79457 0 3 1 
+79477 80200 0 2 2 kindOf stepOf DOMException limit isNaN KINDS DAY stepBase Math
+80559 80686 0 0 0 TYPES
+80737 80903 0 0 0 sane $
+80906 81137 0 1 1 String typed $ sane
+81192 81366 0 1 1 radios $
+81369 81453 0 0 0 kindOf NaN
+81456 81812 0 1 1 kindOf DOMException Math Infinity TypeError isNaN
+81815 82064 0 0 0 KINDS isNaN Date dayOf Math
+82067 82642 0 1 1 DOMException Date TypeError NaN isNaN KINDS DAY
+82645 82767 0 0 0 cached Object
+82770 82865 0 0 0 doc
+83315 83398 0 1 1 typed $ String
+83724 83852 0 0 0 
+84030 84118 0 0 0 
+84402 84544 0 0 0 $
+84547 84772 0 1 1 $
+84775 84886 0 0 0 Array
+85140 85495 0 0 0 cached $ HTMLOptionsCollection hidden accessor
+85545 85634 0 1 1 
+85637 85729 0 0 0 Array
+85783 85959 0 1 1 Array $
+85962 86046 0 0 0 
+86049 86160 0 1 1 Array String
+86163 86279 0 2 2 
+86282 86400 0 1 1 undefined childMethods
+86449 86570 0 1 1 Array
+86789 86934 0 0 0 doc
+87097 87200 0 0 0 
+87583 87736 0 1 1 dispatch trust Event
+87919 88039 0 0 0 $ doc
+88094 88225 0 0 0 
+88280 88369 0 0 0 $ HTMLFormControlsCollection
+88511 88614 0 0 0 dispatch Event $
+88670 88835 0 0 0 problems $
+89127 89271 0 0 0 parseInt $ isNaN
+89324 89472 0 0 0 parseInt $ isNaN
+89857 90244 0 0 0 Promise DOMException
+90265 90397 0 3 3 define
+90416 90544 0 2 2 doc undefined
+90583 90812 0 4 4 doc undefined
+90952 91145 0 1 1 illegal hidden Symbol Array
+91429 91536 0 2 2 
+91558 91682 0 3 3 S illegal hidden MediaList
+91692 91872 0 2 2 S splitTop tidyMedia Boolean
+91926 92013 0 1 1 MediaList S
+92179 92342 0 1 1 tidyMedia S MediaList
+92345 92577 0 1 1 tidyMedia S DOMException MediaList
+92728 93160 0 2 1 
+93232 93625 0 1 1 squeeze
+93693 94785 0 1 1 $
+94862 94951 0 1 1 
+94962 95079 0 1 1 undefined
+95099 95219 0 4 4 S illegal hidden RULE
+95294 95402 0 0 0 RULE
+95836 95978 0 1 1 RULE CSSStyleSheet
+96162 96394 0 1 1 RULE doc bodyOf hidden RULE_OF $
+96568 96718 0 2 2 accessor styleOfRule
+96738 96866 0 1 1 listOf CSSRuleList $ bodyOf ruleOf Boolean
+97022 97176 0 2 1 need RULE addRule groupList ruleChanged
+97179 97277 0 1 1 need dropRule groupList RULE ruleChanged
+97296 98656 0 5 5 DOMException $ ruleOf CSSImportRule CSSNamespaceRule Array CSSLayerStatementRule slipIn
+98675 98936 0 2 2 DOMException takeOut RULE
+98953 99073 0 1 1 Array
+99149 99286 0 0 0 RULE tidySelector headOf squeeze
+99287 99411 0 1 1 tidySelector styleOfRule RULE ruleChanged
+99582 99670 0 0 0 squeeze headOf RULE
+99746 99896 0 0 0 RULE MediaList S headOf ruleChanged
+100049 100130 0 0 0 inside
+100283 100367 0 0 0 inside
+100438 100558 0 0 0 
+100559 100651 0 0 0 
+100652 100737 0 0 0 inside
+100888 100982 0 0 0 inside
+101049 101164 0 0 0 Object squeeze headOf RULE
+101294 101406 0 0 0 headOf RULE
+101407 101514 0 0 0 headOf RULE
+101515 101603 0 0 0 squeeze headOf RULE inside
+101782 102082 0 1 1 Boolean
+102151 102241 0 0 0 RULE keyText headOf
+102242 102496 0 1 1 keyText DOMException styleOfRule RULE ruleChanged
+102632 102728 0 2 2 keyText headOf CSSKeyframeRule S
+102748 102880 0 2 2 keyText
+102925 103385 0 0 0 RULE squeeze headOf Proxy Reflect
+103578 103737 0 0 0 RULE listOf CSSRuleList $ bodyOf frameOf Boolean
+103740 103927 0 1 1 $ frameOf RULE ruleChanged
+103930 104088 0 1 1 findFrame takeOut RULE ruleChanged
+104089 104174 0 1 1 findFrame
+104177 104475 0 0 0 JSON Array
+104588 104958 0 2 2 S illegal Map splitTop bodyOf RULE squeeze hidden
+105210 105374 0 2 2 S ruleChanged
+105375 105508 0 1 1 S ruleChanged
+105511 105593 0 0 0 S
+106049 106373 0 3 3 CSSRule RULE CSSFontFaceDescriptors S squeeze headOf block
+106852 106932 0 0 0 squeeze headOf RULE
+106972 107058 0 0 0 
+107259 107861 0 0 0 RULE MediaList S ruleChanged
+108122 108361 0 0 0 RULE undefined $ doc CSSStyleSheet
+108364 108608 0 0 0 #parts
+108670 108801 0 0 0 RULE
+108943 109049 0 0 0 
+109478 110146 0 3 3 CSSStyleRule $ headOf S CSSLayerBlockRule CSSLayerStatementRule Object AT_RULES CSSImportRule CSSNamespaceRule
+110370 110466 0 0 0 SHEET
+110469 110718 0 0 0 SHEET MediaList S CSSStyleSheet
+110812 110930 0 1 1 SHEET CSSStyleSheet
+110976 111464 0 1 1 Object dictionary hidden SHEET undefined $ doc DOMException
+111474 111718 0 1 1 Object CSSStyleSheet hidden SHEET
+111776 112010 0 1 1 SHEET Array sourceOf CSSStyleSheet
+112020 112570 0 1 1 SHEET partsOrigin location DOMException $
+112580 112807 0 1 1 SHEET $ CSSStyleSheet CACHE
+112891 113246 0 1 1 CSSStyleSheet TypeError SHEET DOMException sheetCount $
+113256 113462 0 1 1 SHEET listOf CSSRuleList $ CSSStyleSheet ruleOf CSSImportRule
+113602 114039 0 2 1 need CSSStyleSheet SHEET DOMException addRule $ sourceOf
+114042 114273 0 1 1 need SHEET dropRule CSSStyleSheet $
+114276 114395 0 3 0 
+114440 114734 0 1 1 need SHEET DOMException RULE CSSStyleSheet
+114737 115006 0 1 1 need SHEET DOMException Promise
+115194 115463 0 1 1 accessor cached watched adoptNow CACHE
+115481 115714 0 2 2 hidden Array adoptNow
+115733 115996 0 1 1 cached listOf StyleSheetList Array Boolean
+116087 116492 0 1 1 CACHE SHEET CSSStyleSheet cached
+116509 116628 0 1 1 CACHE SHEET $
+116723 116836 0 1 1 $ dispatch trust Event
+117279 117412 0 0 0 sheetOf
+117413 117495 0 0 0 cached DOMTokenList
+117809 117923 0 0 0 CACHE $
+117926 118063 0 1 1 cached CACHE $
+118229 118499 0 1 1 $
+118502 118585 0 1 1 
+119053 119143 0 0 0 cached DOMTokenList
+119390 119717 0 3 3 $ nodeOf String undefined DOMException
+119737 119995 0 4 4 String cached $ OffscreenCanvas OffscreenCanvasRenderingContext2D CanvasRenderingContext2D S
+120240 120328 0 0 0 parseInt
+120385 120475 0 0 0 parseInt
+120534 120630 0 2 2 emptied
+120633 120729 0 1 1 emptied
+120809 120946 0 2 2 fileOf $
+120949 121083 0 3 3 fileOf $ Blob
+121134 121242 0 2 2 CTX doc
+121491 121685 0 1 0 fileOf DOMException Blob
+121688 121817 0 0 0 ImageBitmap S
+121842 122381 0 9 6 Math S illegal CTX doc ImageData $ nodeOf
+122550 123443 0 1 1 Blob URL doc DOMException sizeOf Number RangeError Math ImageBitmap S
+123466 124564 0 4 4 ArrayBuffer undefined DOMException Object Uint8ClampedArray
+124582 125569 0 1 1 Image_ DOMException HTMLCanvasElement OffscreenCanvas ImageBitmap ImageData HTMLVideoElement SVGElement TypeError
+125647 125757 0 2 2 TypeError
+125775 126306 0 3 3 undefined Symbol RangeError
+126327 126431 0 1 1 DOMException
+126453 127509 0 2 2 need noNegative radiiOf hidden
+127528 127644 0 1 1 LIST Path2D undefined $ String
+127647 127858 0 2 2 Path2D TypeError LIST undefined movedPath DOMMatrix
+128016 129574 0 2 2 ARITY Math
+129601 129712 0 3 3 S illegal
+129715 130263 0 2 2 isFinite TypeError DOMException $ String S
+130290 130410 0 4 4 S illegal
+130413 130538 0 1 1 DOMMatrix S
+130561 131008 0 3 3 S illegal Object
+131935 139899 0 1 1 S illegal Object CTX freshLook LOOK $ need Math DOMMatrix ready shaped Path2D isFinite LIST Number CanvasGradient finite DOMException undefined sizeOf CanvasPattern ImageBitmap TypeError nodeOf ImageData Uint8ClampedArray writes TextMetrics plain baseOf shareOf pathMethods accessor String BLENDS BASES parseFloat tagged expose
+140061 140187 0 1 1 Number isFinite TypeError
+140263 140456 0 1 1 LOOK HTMLCanvasElement $ getComputedStyle
+140474 140616 0 1 1 LOOK isRtl
+140690 140909 0 6 6 isFinite undefined $ CTX plain shareOf baseOf
+140980 141323 0 3 3 LOOK S CanvasGradient $ CTX
+141340 141667 0 4 4 Path2D $ CTX LIST undefined TypeError
+142114 142295 0 2 2 
+142325 142961 0 1 1 SAME $ DOMException undefined Number TypeError hidden S
+142971 143362 0 1 0 S undefined NAMES_2D SAME
+144191 144272 0 0 0 copyOf DOMMatrix
+144273 144354 0 0 0 copyOf DOMMatrix
+144407 144598 0 1 0 S DOMPoint
+144717 144939 0 0 0 NAMES_2D
+144942 145090 0 0 0 S
+145139 145278 0 1 1 DOMMatrix S times
+145281 145423 0 1 1 DOMMatrix S times
+145426 145539 0 3 0 self16
+145542 145747 0 6 0 self16
+145819 146057 0 3 0 undefined
+146060 146169 0 2 0 Math
+146172 146597 0 4 0 Math self16
+146600 146723 0 1 0 self16 Math
+146726 146849 0 1 0 self16 Math
+146920 147625 0 0 0 S Math NaN
+147643 147734 0 3 3 S times
+147751 147844 0 1 1 DOMMatrix S
+147866 148151 0 2 2 accessor DOMMatrixReadOnly S DOMMatrix SAME
+148778 148892 0 1 1 doc undefined
+149330 149523 0 0 0 
+149526 149731 0 1 1 undefined $ dispatch Event
+149857 150015 0 1 1 $ dispatch Event
+150155 150268 0 0 0 $
+150519 150621 0 0 0 doc
+150697 150781 0 0 0 doc
+150784 150892 0 0 0 doc
+150895 151149 0 1 0 doc
+151375 151503 0 1 0 doc
+151724 151835 0 0 0 Array
+151838 151957 0 0 0 Array
+151960 152090 0 1 0 doc
+152281 152395 0 0 0 Array
+154337 154419 0 0 0 
+156441 156599 0 0 0 cached Object DOMImplementation hidden S
+156602 156737 0 0 0 
+157191 157403 0 0 0 Date String
+157585 157745 0 0 0 
+157748 157916 0 1 1 doc
+158279 158403 0 0 0 $ seenFrom
+159744 160192 0 1 1 Event CustomEvent MouseEvent UIEvent window String DOMException
+160195 160343 0 1 1 need String $ newAttr
+160346 160545 0 2 2 need undefined String $ newAttr
+160629 160728 0 2 2 need $
+160786 160881 0 3 1 TreeWalker
+160884 160983 0 3 1 NodeIterator
+160986 161671 0 2 1 ATTR $ TypeError DOMException newAttr doc
+161674 162332 0 1 1 ATTR $ TypeError DOMException
+162335 162429 0 1 1 $ CSS NodeList
+162505 162639 0 2 2 
+162764 163102 0 1 1 String $ selection doc
+163105 163190 0 1 1 
+163813 163971 0 0 0 around Promise DOMException
+164235 164372 0 1 1 
+164391 165988 0 1 1 undefined Symbol Array Math TypeError
+166152 166550 0 1 1 TIMES undefined TypeError $ String
+166577 167014 0 3 3 KeyframeEffect S framesOf timesOf
+167017 167142 0 0 0 S
+167263 167838 0 0 0 S Math
+167841 167932 0 1 1 S timesOf again
+167975 168213 0 1 1 S $ moving begin
+168229 168879 0 1 1 S undefined kebab String $ moving
+168897 169021 0 0 0 Promise
+169063 169348 0 2 0 S promise undefined doc
+169391 169489 0 1 1 S
+169670 169768 0 0 0 S $
+169771 169870 0 0 0 S $
+169873 170045 0 1 1 S begin $
+170048 170199 0 0 0 doc S
+170202 170304 0 1 1 doc S
+170351 170443 0 1 1 S $
+170497 170745 0 0 0 S promise $ begin
+170748 170874 0 0 0 S $ begin
+170877 171022 0 0 0 S $
+171025 171229 0 0 0 S $ begin ended
+171232 171645 0 0 0 S $ moving DOMException promise dispatch AnimationPlaybackEvent doc
+171648 171986 0 0 0 S getComputedStyle kebab
+172052 172328 0 2 2 S $ dispatch AnimationPlaybackEvent doc
+172346 172702 0 2 2 moving S DOMException $ ended
+172859 173389 0 2 2 moving CSSAnimation CSSTransition Object S KeyframeEffect TIMES
+173428 173600 0 2 2 Animation KeyframeEffect String
+173646 173809 0 1 1 $ wrapMotion
+173974 174083 0 0 0 $ wrapMotion
+174547 174766 0 1 1 $ undefined String
+174769 175365 0 3 2 need nothing String DocumentType TypeError $
+175368 175497 0 3 3 need $ S
+175641 176260 0 2 2 $
+176282 176628 0 2 2 need String $ XML_TYPES TypeError readXml
+176653 176891 0 1 1 need $ ATTR TypeError
+177820 177926 0 1 1 Promise
+178199 178350 0 2 2 
+178369 178517 0 2 2 
+178540 178682 0 3 3 
+178685 178844 0 1 1 
+178847 179180 0 0 0 #test
+179183 179331 0 0 0 prevNode #test
+179334 179494 0 0 0 #test
+179497 179823 0 2 2 #test
+179964 180131 0 1 1 #test
+180301 180443 0 3 3 #w
+180446 180598 0 1 1 #w
+180601 180800 0 0 0 #before nextNode #test
+180803 181006 0 0 0 #before prevNode #test
+181091 181250 0 1 1 $
+181509 181787 0 4 4 comparePoints indexOf
+181806 181969 0 3 2 ATTR $ TypeError
+181989 182327 0 3 3 DOMException size
+182346 182544 0 2 2 needNode DOMException
+182684 182868 0 1 1 live roomy Math WeakRef $
+183365 184138 0 1 1 TypeError $ DOMException Object hidden RANGE
+184158 184316 0 5 4 Range Object hidden RANGE enlist
+184431 184589 0 0 0 RANGE
+184592 184721 0 2 2 need needNode needPoint setEnds
+184724 184848 0 2 2 need needNode needPoint setEnds
+184851 184949 0 1 1 parentOf setEnds indexOf
+184950 185050 0 1 1 parentOf setEnds indexOf
+185053 185148 0 1 1 parentOf setEnds indexOf
+185149 185246 0 1 1 parentOf setEnds indexOf
+185249 185382 0 1 0 RANGE rangeMoved
+185385 185524 0 1 1 parentOf RANGE indexOf rangeMoved
+185527 185703 0 1 1 needNode needPoint RANGE size rangeMoved
+185785 186523 0 2 2 need DOMException RANGE TypeError comparePoints
+186526 186884 0 2 2 needNode RANGE DOMException needPoint comparePoints
+186887 187148 0 2 2 needNode RANGE needPoint comparePoints
+187151 187433 0 1 1 needNode RANGE indexOf comparePoints
+187579 188377 0 1 1 needNode RANGE isText DOMException $ indexOf size rangeMoved
+188380 189161 0 1 1 needNode RANGE isText DOMException
+189164 189456 0 1 1 need RANGE doc $ String
+189459 189666 0 0 0 RANGE $ DOMRect rectList
+189669 190080 0 0 0 DOMRect Math
+190083 190474 0 0 0 RANGE isText afterPoint nextNode
+190744 190902 0 2 2 isData
+190920 191267 0 4 4 RANGE comparePoints rangeMoved
+191351 193354 0 2 2 RANGE doc isData $ comparePoints DOMException indexOf takeRange newRange size rangeMoved
+193443 193768 0 3 3 eachRange rangeMoved
+193784 193900 0 3 3 eachRange
+193916 194156 0 4 4 eachRange rangeMoved
+194174 194424 0 4 4 indexOf eachRange
+194671 195001 0 0 0 chosen RANGE $ dispatch doc trust Event
+195022 195142 0 1 1 chosen RANGE doc chose
+195157 195266 0 2 1 chosen chose
+195434 195641 0 1 1 need chosen DOMException
+195644 195754 0 0 0 chosen RANGE
+195755 195864 0 0 0 chosen RANGE
+195867 195976 0 0 0 chosen RANGE
+195977 196085 0 0 0 chosen RANGE
+196342 196432 0 0 0 chosen
+196435 196550 0 0 0 chosen
+196553 196788 0 1 1 need RANGE TypeError chosen inPage pick
+196791 197142 0 1 1 need RANGE TypeError chosen DOMException pick
+197205 197408 0 2 1 need undefined pick needNode needPoint inPage newRange
+197456 197554 0 0 0 needChosen pick newRange
+197555 197649 0 0 0 needChosen pick newRange
+197652 198042 0 2 1 need needNode inPage needChosen needPoint pick newRange comparePoints
+198045 198402 0 4 4 need needNode needPoint inPage comparePoints pick newRange
+198405 198596 0 1 1 need needNode needPoint inPage pick newRange $
+198599 198910 0 3 3 chosen RANGE $ String
+198989 199387 0 2 1 need needNode chosen RANGE indexOf comparePoints
+199390 199573 0 0 0 chosen RANGE StaticRange
+199576 199688 0 0 0 chosen RANGE $
+199710 199883 0 1 1 chosen DOMException RANGE
+199995 200127 0 4 4 S illegal hidden getters
+200130 200229 0 1 1 $ S
+200311 200420 0 1 1 String
+200503 200985 0 0 0 #all undefined DataTransferItem S Symbol hidden Proxy
+201024 201146 0 0 0 Set #all Object
+201149 201279 0 0 0 #all S hidden
+201282 201403 0 1 1 formatOf #all S
+201406 201622 0 2 2 formatOf #all DataTransferItem S String
+201625 201799 0 1 1 undefined #all formatOf
+201922 202314 0 1 1 $ selection doc DataTransfer trust window dispatch undefined
+202440 202854 0 4 4 chosen pick comparePoints RANGE newRange
+204794 205020 0 1 1 TypeError #f Object
+205023 206506 0 2 1 $ TypeError undefined #targets watching
+206509 206641 0 0 0 #targets watching $
+206724 207556 0 2 2 #targets MutationRecord notifying notifyLater
+207566 207712 0 1 1 #targets #f report
+207727 208112 0 8 8 watching MutationObserver notifying notifyLater
+208134 208267 0 0 0 notifying queueMicrotask watching MutationObserver
+208339 208589 0 3 3 String parseFloat
+208647 208851 0 2 1 #f undefined
+208854 208954 0 1 1 #seen intersecting $
+208957 209044 0 1 1 #seen intersecting
+209151 210531 0 1 1 doc DOMRect window margins #seen $ Math now #f report
+210829 210927 0 1 1 #seen resizing $
+210930 211013 0 1 1 #seen resizing
+211085 211784 0 1 1 #seen $ Object ResizeObserverSize S ResizeObserverEntry DOMRect window #f report
+212182 212293 0 2 2 report
+212311 212710 0 2 2 CACHE cached upgrading report callback
+212744 213504 0 3 3 TypeError DOMException customs $ doc upgrade callback waiting
+213549 213629 0 1 1 customs
+213632 213849 0 1 1 customs Promise waiting
+213852 214015 0 1 1 customs $ upgrade
+214124 214264 0 2 2 customs upgrade callback
+214286 214414 0 4 4 CACHE callback
+214587 214950 0 1 0 #l $ String Symbol Object
+215281 215406 0 2 2 #l String undefined #changed
+215409 215492 0 1 1 #l String
+215574 215676 0 2 2 #l String undefined
+215679 215914 0 2 2 #l String #changed
+215917 216008 0 0 0 #l #changed
+216011 216092 0 2 2 #l
+216095 216288 0 1 1 Object FormDataIterator hidden R #l undefined
+216739 216915 0 2 2 #p $ String undefined TypeError
+216925 217011 0 2 2 $ String undefined
+217370 217523 0 3 3 $ #p #q readParams
+217679 217914 0 2 2 accessor URL partOf undefined $ String TypeError setPart
+218355 218498 0 0 0 Object ancestors
+218519 218668 0 0 0 above around
+218681 218916 0 2 2 $ String doc DOMException runUrl
+218933 219018 0 1 1 eval decodeURIComponent report
+219034 219238 0 2 2 accessor Location $ undefined String go
+219894 220627 0 4 4 history TypeError $ undefined String doc DOMException current structuredClone states lastState
+220752 220946 0 2 2 current states undefined dispatch window trust PopStateEvent $
+220964 221163 0 1 1 $ dispatch window trust HashChangeEvent
+221515 221690 0 1 1 DOMException Object String
+221856 223297 0 2 2 $ NOT_CLONED refuse isPort DOMException Blob ImageBitmap File S keyRing hasWasm ImageData CTX DOMMatrixReadOnly DOMRectReadOnly DOMPoint EventTarget Event ReadableStream window
+223315 224016 0 2 2 Blob File DOMException $ keyRing ImageData ImageBitmap S DOMMatrix DOMRect DOMPoint
+224037 224686 0 1 1 Array undefined Set DOMException ArrayBuffer isPort ImageBitmap Object OffscreenCanvas ReadableStream WritableStream TransformStream
+224705 224827 0 1 1 ArrayBuffer $ ImageBitmap
+224853 225125 0 2 2 transferOf $ describer giveAway reviver
+225271 225461 0 2 2 transferOf isPort $ describer giveAway PORT
+225480 225602 0 1 1 MessagePort $ reviver
+225618 225753 0 1 1 ArrayBuffer Uint8Array
+225879 226069 0 2 2 Math
+226072 226152 0 2 2 $
+226210 226474 0 2 0 #label $ String RangeError #fatal #bom
+226592 227142 0 2 2 undefined Uint8Array Object view TypeError $ #id #label #fatal #bom
+227190 227455 0 1 1 Blob S view TextEncoder Uint8Array
+227472 227605 0 2 0 hidden S joinBytes String
+227681 227795 0 3 0 Blob S
+228060 228219 0 3 2 String Date
+228263 228349 0 0 0 
+228352 228561 0 2 2 $ S dispatch ProgressEvent
+228698 228810 0 1 1 #read $
+228813 228911 0 1 1 #read Array String
+229079 229324 0 1 1 $ String DOMException Uint8Array
+229342 229676 0 1 1 String Uint8Array DOMException $
+229794 229892 0 1 1 S illegal undefined
+230037 230178 0 1 1 AbortSignal S setTimeout abort DOMException
+230188 230662 0 1 1 AbortSignal S Set TypeError LEADERS hidden follow
+230751 230986 0 2 2 FOLLOWERS hidden Math WeakRef
+231070 231523 0 2 2 undefined DOMException FOLLOWERS strong dispatch trust Event
+231824 231991 0 0 0 Promise
+232222 232313 0 1 1 Promise
+232330 232524 0 2 2 undefined TypeError Reflect
+232545 232720 0 2 2 undefined TypeError
+232740 232872 0 2 2 undefined RangeError
+232889 233028 0 1 1 undefined TypeError
+233042 233176 0 2 2 Object R undefined TypeError
+233195 233280 0 3 3 own Promise
+233294 233493 0 3 3 Infinity RangeError
+233508 233602 0 1 1 Math
+233697 233865 0 1 1 Object undefined TypeError #n
+233982 234150 0 1 1 Object undefined TypeError #n
+234408 234582 0 1 1 ReadableStreamDefaultReader
+234600 234778 0 2 2 quiet
+234797 235125 0 2 2 Promise rsClose rsHas ReadableStreamBYOBReader undefined
+235144 235313 0 2 2 
+235333 235692 0 3 3 TypeError hidden R sLater sSettled refused
+235708 236008 0 1 1 TypeError quiet refused undefined
+236119 236291 0 4 4 undefined Promise
+236309 236519 0 3 3 promised
+236582 238212 0 6 6 ReadableStreamDefaultController sEmptied undefined rsError pulling rsHas ReadableStreamDefaultReader rsClose put promised take inner sBegin
+238369 238532 0 0 0 own ReadableStreamDefaultController TypeError
+238535 238706 0 1 1 own ReadableStreamDefaultController TypeError
+238873 238992 0 1 1 ArrayBuffer TypeError
+239013 245108 0 6 6 ReadableByteStreamController rsHas ReadableStreamDefaultReader ReadableStreamBYOBReader R undefined rsClose moved Math Uint8Array rsError pulling TypeError promised ArrayBuffer DataView window Object Symbol inner ReadableStreamBYOBRequest sBegin
+245339 245532 0 0 0 own ReadableByteStreamController TypeError
+245535 245924 0 1 1 own ReadableByteStreamController ArrayBuffer TypeError
+246125 246883 0 1 1 own ReadableStreamBYOBRequest TypeError Infinity Math RangeError moved
+246886 247642 0 1 1 own ReadableStreamBYOBRequest ArrayBuffer TypeError RangeError moved
+247683 247771 0 1 1 newReader own ReadableStream ReadableStreamDefaultReader
+247774 247865 0 0 0 ownLater ReadableStreamDefaultReader
+247868 248047 0 1 1 ownLater ReadableStreamDefaultReader TypeError rsCancel
+248050 248353 0 0 0 ownLater ReadableStreamDefaultReader TypeError sLater readFrom undefined
+248356 248447 0 0 0 own ReadableStreamDefaultReader letGo
+248485 248703 0 1 1 own ReadableStream ReadableByteStreamController TypeError newReader ReadableStreamBYOBReader
+248706 248794 0 0 0 ownLater ReadableStreamBYOBReader
+248797 248973 0 1 1 ownLater ReadableStreamBYOBReader TypeError rsCancel
+248976 249971 0 2 2 ownLater ReadableStreamBYOBReader ArrayBuffer TypeError dictionary undefined Math DataView RangeError sLater
+249974 250062 0 0 0 own ReadableStreamBYOBReader letGo
+250082 250333 0 5 1 Object ReadableStream hidden R setupDefault
+250357 250584 0 4 1 Object ReadableStream hidden R setupBytes
+250598 251907 0 2 2 newReader ReadableStreamDefaultReader sLater ReadableByteStreamController readableBytes readable readFrom queueMicrotask structuredClone R rsCancel undefined
+251922 254256 0 3 3 newReader ReadableStreamDefaultReader newWriter sLater Promise releaseWriter letGo undefined wsClosing wsAbort rsCancel wsClose TypeError readFrom sWriteTo queueMicrotask
+254283 255482 0 2 2 TypeError dictionary ReadableStream undefined hidden R method String RangeError highWater Math setupBytes sizing setupDefault
+255492 256616 0 1 1 Object TypeError Symbol undefined Reflect readable promised R Promise
+256693 256856 0 1 1 ownLater ReadableStream TypeError rsCancel
+256859 257140 0 1 1 own ReadableStream dictionary undefined ReadableStreamDefaultReader String TypeError ReadableStreamBYOBReader
+257143 257567 0 2 2 own ReadableStream Object TypeError WritableStream pipeOptions quiet pipe
+257570 257848 0 2 2 ownLater ReadableStream own WritableStream pipeOptions TypeError pipe
+257909 258893 0 1 1 own ReadableStream dictionary newReader ReadableStreamDefaultReader Object IteratorOfStream Promise undefined sLater readFrom queueMicrotask letGo rsCancel hidden R
+259138 259260 0 0 0 Object R Promise TypeError
+259262 259387 0 1 1 Object R Promise TypeError
+259413 259794 0 1 1 dictionary undefined Object AbortSignal TypeError
+259894 260327 0 2 2 Promise abort sLater undefined Object failing
+260345 260760 0 1 1 Promise TypeError wsClosing sLater put CLOSE
+260778 260926 0 2 2 notReady failed
+260943 261319 0 1 1 sEmptied undefined lost cleared promised
+261334 261486 0 1 1 undefined quiet
+261672 261801 0 2 2 sLater
+261820 261921 0 2 2 quiet refused
+261941 262046 0 2 2 quiet refused
+262066 262608 0 2 2 TypeError WritableStreamDefaultWriter hidden R wsClosing sLater sSettled refused
+262632 262776 0 1 1 TypeError notReady notClosed undefined
+262795 263561 0 2 2 cleared failing Promise TypeError wsClosing sLater put pressed
+263585 265327 0 7 7 Object undefined WritableStreamDefaultController AbortSignal S failed CLOSE take cleared promised refusedBy wsClosing pressed inner sBegin
+265479 265618 0 1 1 own WritableStreamDefaultController cleared failing
+265721 265812 0 0 0 ownLater WritableStreamDefaultWriter
+265815 265904 0 0 0 ownLater WritableStreamDefaultWriter
+265907 266161 0 0 0 own WritableStreamDefaultWriter TypeError
+266164 266341 0 1 1 ownLater WritableStreamDefaultWriter TypeError wsAbort
+266344 266595 0 0 0 ownLater WritableStreamDefaultWriter TypeError wsClosing wsClose
+266598 266759 0 1 1 ownLater WritableStreamDefaultWriter TypeError sWriteTo
+266762 266861 0 0 0 own WritableStreamDefaultWriter releaseWriter
+266889 267558 0 2 2 TypeError dictionary WritableStream hidden R method undefined RangeError sizing setupWritable highWater
+267635 267795 0 1 1 ownLater WritableStream TypeError wsAbort
+267798 268025 0 0 0 ownLater WritableStream TypeError wsClosing wsClose
+268115 271104 0 9 5 TransformStream TransformStreamDefaultController sLater WritableStream ReadableStream hidden R inner Object undefined cleared failing TypeError rsHas ReadableStreamDefaultReader promised setupWritable setupDefault
+271180 271285 0 0 0 own TransformStreamDefaultController R
+271532 272358 0 3 3 TypeError dictionary method undefined RangeError highWater sizing makeTransform
+272579 273005 0 3 3 makeTransform undefined Object R
+273026 273133 0 1 1 view TypeError
+273194 273469 0 2 0 TextDecoder chunkBytes
+273531 273865 0 0 0 TextEncoder
+273884 274397 0 2 2 filterClass String TypeError $ Array Uint8Array chunkBytes
+274539 274626 0 1 1 readableBytes
+275605 276579 0 2 2 $ File
+276587 276872 0 3 3 Blob TypeError wholeText File
+276875 276995 0 3 3 need #l wholeText FormData #value
+276996 277267 0 3 3 need wholeText FormData #value #l
+277337 277420 0 1 1 #l String
+278014 278186 0 1 1 TypeError
+278207 278323 0 1 1 byteText httpToken TypeError
+278409 278521 0 1 1 trimmed byteText TypeError
+278855 279068 0 2 2 FORBIDDEN
+279342 279460 0 1 1 SAFE essence
+279609 279709 0 1 1 hidden GUARD undefined Headers
+279719 280815 0 2 2 Object TypeError Symbol undefined Reflect byteText Map
+280825 281179 0 1 1 Map #l Array
+281215 281470 0 2 1 GUARD TypeError isForbidden
+281473 281790 0 2 2 need headerName headerValue #may GUARD isSafe #l
+281793 282084 0 1 1 need headerName #may GUARD Object SAFE #l
+282087 282233 0 1 1 need headerName #l
+282236 282323 0 1 1 need headerName #l
+282326 282751 0 2 2 need headerName headerValue #may GUARD isSafe #l
+282754 282838 0 0 0 #l
+282841 283071 0 2 2 need TypeError Headers
+283291 283568 0 1 1 Object Symbol R
+283673 283892 0 2 2 Object HeadersIterator hidden R Headers undefined
+284053 285130 0 1 1 undefined URLSearchParams TextEncoder Blob S FormData Array $ joinBytes view wholeText
+285576 285709 0 1 1 Uint8Array $
+285755 285870 0 1 1 
+285873 285990 0 0 0 
+286000 286280 0 2 2 $ Promise joinBytes
+286290 286930 0 1 1 R $ readableBytes undefined Promise
+286949 287344 0 1 1 newReader R ReadableStreamDefaultReader Promise readFrom joinBytes Uint8Array TypeError quiet rsCancel
+287362 287526 0 1 1 BODY ReadableStream R USED STREAM
+287547 287867 0 1 1 BODY STREAM ReadableStream Arriving streamOf USED newReader R ReadableStreamDefaultReader quiet rsCancel
+287885 288299 0 3 3 TypeError isTaken BODY STREAM ReadableStream Uint8Array bodyStream USED collect Arriving
+288316 288703 0 1 1 essence
+289026 289465 0 2 2 partsOf essence TypeError FormData URLSearchParams $
+289487 290181 0 1 1 getters bodyStream STREAM BODY USED ReadableStream R bodyParts Object consume isTaken TypeError streamOf Uint8Array TextDecoderStream
+290198 290278 0 1 1 hidden BODY STREAM USED
+290373 291523 0 2 2 $ FormData TypeError Uint8Array Math File
+291590 291831 0 1 1 isTaken TypeError BODY STREAM Uint8Array tee bodyStream R
+291847 292025 0 1 1 ReadableStream pack R TypeError
+292041 292241 0 3 3 TypeError
+292787 297224 0 2 2 need dictionary Object FACTS Request noBody $ doc TypeError undefined ENUMS oneOf location httpToken AbortSignal hidden S Headers GUARD BODY ReadableStream given isTaken STREAM bodyStream TransformStream USED
+297227 297513 0 0 0 twice Object Request noBody FACTS Headers GUARD AbortSignal hidden BODY
+297915 298148 0 3 3 Object Response noBody BODY GUARD hidden FACTS
+298169 299210 0 2 2 dictionary undefined byteText RangeError TypeError noBody Headers GUARD hidden FACTS NULL_STATUS given BODY
+299213 299295 0 0 0 FACTS
+299298 299452 0 0 0 twice FACTS Headers newResponse GUARD
+299462 299934 0 2 2 JSON undefined TypeError dictionary Response NULL_STATUS BODY TextEncoder
+299944 300048 0 0 0 newResponse Headers
+300058 300480 0 2 1 need $ doc TypeError RangeError newResponse Headers
+300780 300904 0 0 0 doc
+301002 301362 0 2 2 Boolean Math $ Uint8Array
+301378 303367 0 2 2 Request FACTS BODY ReadableStream quiet rsCancel R TypeError Uint8Array consume Promise $ Headers NULL_STATUS Arriving newResponse proven pagePolicy
+303952 304095 0 1 1 
+304115 304245 0 1 1 undefined
+304868 305083 0 1 1 doc #r DOMException #timeout #watch
+305131 305300 0 1 1 #state #sent wrongState #with
+305347 305772 0 1 1 doc #r #state DOMException wrongState #type
+305775 305922 0 4 1 dispatch trust ProgressEvent
+305925 306014 0 1 1 #state dispatch trust Event
+306017 306134 0 0 0 #id $ #turn clearTimeout #timer
+306137 306368 0 0 0 clearTimeout #timer #timeout #id setTimeout #stop #fail Math #began $
+306371 306787 0 1 1 #state #sent #answer NO_ANSWER #turn dispatch trust Event #loose #heard #fire #upload
+306790 308114 0 5 2 need byteText httpToken DOMException $ doc #timeout #type URL undefined #stop #sent #r #headers #answer NO_ANSWER #mime #state #move
+308117 308751 0 2 2 need byteText #state #sent wrongState trimmed httpToken DOMException isForbidden #headers
+308754 308972 0 1 1 need #state wrongState #mime mimeText
+308975 312772 0 1 1 #state #sent wrongState #headers #r DOMException #fail undefined $ pack XMLSerializer charsetIn #loose #size #upload LISTENERS HANDLERS #heard Object #with pagePolicy #turn #answer NO_ANSWER Uint8Array #move #fire joinBytes #began #id #stop clearTimeout #timer #watch
+312775 313028 0 0 0 #stop #turn #state #sent #fail #answer NO_ANSWER
+313031 313288 0 1 1 need byteText #answer trimmed
+313291 313648 0 0 0 #answer Map trimmed
+313651 313753 0 0 0 #mime mimeText
+313756 313879 0 0 0 $ charsetIn #mime
+313882 314028 0 0 0 #answer undefined $ #charset
+314031 314303 0 0 0 #type wrongState #state #words
+314306 314978 0 0 0 essence #kind #type #answer $ XML_TYPES #words #charset
+314981 315559 0 0 0 #type #answer #state undefined JSON $ Blob hidden #kind #document
+315562 315959 0 0 0 #type wrongState #answer #state undefined #document
+316403 316493 0 1 1 S illegal hidden PORT
+316503 316610 0 0 0 MessagePort S #other
+316620 316721 0 1 1 MessagePort S #id PORTS $
+316724 317191 0 0 0 #closed DOMException #other PORTS #id $ #waiting packed
+317194 317658 0 2 2 #closed transferOf DOMException #other #id $ packed unpacked structuredClone
+317661 317794 0 1 1 #closed #open $ #waiting
+317872 318005 0 0 0 #open #waiting
+318008 318131 0 0 0 #closed #id PORTS $
+318280 318389 0 1 1 HANDLERS hidden
+318564 318730 0 1 1 need String #id $ CHANNELS
+318733 318872 0 1 1 #id DOMException $ packed
+318875 318971 0 0 0 #id $ CHANNELS
+319107 319766 0 2 1 need $ String location doc DOMException partsOrigin #id WORKERS dispatch Event
+319769 319854 0 2 2 #id $ packed
+319857 319954 0 0 0 #id $ WORKERS
+320128 320234 0 2 2 unpacked MessageEvent
+320249 321213 0 3 3 early dispatch window trust arrived service $ PORTS unpacked CHANNELS undefined Object location WORKERS ErrorEvent
+321326 321782 0 2 2 String undefined partsOrigin DOMException
+321800 321931 0 3 3 dispatch window trust MessageEvent
+321955 322295 0 3 3 need $ receiverOf receive unpacked
+322398 322596 0 1 1 DOMException $
+322621 322818 0 3 3 FAR $ packed receiverOf
+322878 324313 0 2 1 farWindows Object hidden FAR farMethods $ String doc DOMException keepOut getters around farWindow window undefined Symbol
+324326 324431 0 3 3 farWindows farWindow
+324444 324525 0 4 4 receive unpacked farWindow
+324582 324676 0 0 0 dispatch window trust Event
+325415 325501 0 0 0 above around farWindow window
+325569 325786 0 2 2 Object window
+326778 326946 0 2 2 $ undefined
+327025 327169 0 2 2 scrollTo window
+327633 327714 0 2 2 $ call
+327739 327820 0 2 2 $ call
+327947 328168 0 1 1 TypeError Promise report
+328362 328574 0 1 1 TypeError frames lastFrame $
+328947 329035 0 1 1 setTimeout IdleDeadline S now
+329125 329238 0 2 1 Promise setTimeout
+329314 329514 0 2 2 $ TypeError String
+329751 329847 0 2 2 $ undefined String
+330155 330590 0 2 2 $ String doc undefined go window
+330663 330790 0 1 1 $ Object
+331149 331262 0 1 1 queries HANDLERS hidden
+331373 331453 0 2 2 undefined $
+331463 331695 0 1 1 String
+331948 332314 0 0 0 n TypeError k $ DOMException
+333560 333642 0 0 0 Object
+333794 334030 0 2 2 pack $ String doc TypeError
+334145 334229 0 0 0 Promise DOMException
+334238 334323 0 0 0 Promise DOMException
+334351 334443 0 0 0 Promise Object EventTarget
+334677 334767 0 2 2 $
+335102 335516 0 1 1 view Symbol DOMException TypeError $
+335519 335776 0 0 0 $ Array
+335916 337288 0 3 1 JSON String Object Error $ Array inspect Date RegExp Map Set
+337305 337762 0 1 1 String parseInt parseFloat inspect indent
+338253 338347 0 1 0 counts $
+338444 338530 0 1 0 $ now timers
+338532 338614 0 1 0 timers
+338974 339251 0 1 1 undefined languages Array String RangeError
+339370 340206 0 3 2 Object hidden S localeOf undefined Symbol
+340801 341084 0 3 3 String
+341103 341427 0 2 2 S undefined Date isNaN RangeError Object DATE_PARTS showDate showDay
+341487 341597 0 1 1 showNumber Number S
+341603 341954 0 1 1 
+342109 342921 0 1 1 S undefined Date dateText DATE_PARTS showDate Object
+343010 343150 0 0 0 S $
+343189 343622 0 2 2 String S Math
+343715 344021 0 1 1 S isHungarian Math
+344107 345130 0 2 2 String Object showNumber Math S isHungarian UNITS RangeError PAST FUTURE
+345132 345217 0 2 2 
+345533 345995 0 1 1 S String Symbol
+346062 346307 0 1 1 localeOf
+346987 347287 0 1 1 CLASSES MouseEvent PointerEvent window Event
+347364 347731 0 3 3 trust classOf S window undefined DataTransfer clickOn dispatch
+347823 348790 0 2 2 S undefined radios dispatch changed activate popoverOf
+348808 348985 0 2 2 Event S dispatch
+349072 350154 0 2 2 $ doc runUrl submitForm
+350268 350664 0 2 2 trust SubmitEvent dispatch undefined $
+350676 350900 0 1 1 changedText Array submitForm
+350922 351105 0 1 1 CACHE dispatch trust Event
+351122 351566 0 2 2 changedText cached CACHE dispatch trust FocusEvent
+351600 351814 0 2 2 trust PromiseRejectionEvent dispatch window $ inspect
+351829 352003 0 1 1 frames Map report $
+352021 352226 0 0 0 paintedNow resizing ResizeObserver $ intersecting IntersectionObserver frames
+352411 352764 0 1 1 doc Array
+352780 352987 0 2 2 doc nameOf
+353004 353098 0 1 1 
+353117 353263 0 1 1 
+353498 355194 0 0 0 PLAYING M trust BeforeUnloadEvent dispatch window $ Array doc wayTo nameOf flags isSecret toText
+355209 355821 0 1 1 atWay flags Array $ isSecret changed
+355948 356914 0 1 1 fromText window fill atWay $ Math scrollTo setTimeout
+356997 357234 0 0 0 dispatch window trust UIEvent queries MediaQueryListEvent
+357253 357902 0 1 1 PAGE_TIMES now dispatch doc trust Event window NAVIGATION measured PageTransitionEvent
+357923 358106 0 5 5 dispatch window trust StorageEvent sessionStorage localStorage
+358669 359774 0 2 1 need $ String doc DOMException Set #url #id SOCKETS
+360094 360450 0 1 1 #state DOMException Blob S view String #waiting TextEncoder $ #id
+360453 361197 0 2 1 undefined DOMException TextEncoder String #state $ #id SOCKETS TELL
+361200 362009 0 4 4 #state #protocol dispatch trust Event MessageEvent #kind Blob partsOrigin #url #waiting Math SOCKETS #id $ window
+362142 362465 0 2 2 need $ String doc DOMException #url #with #open
+362666 362763 0 0 0 #state $ #id dispatch trust Event
+362766 362956 0 0 0 #state dispatch trust Event #timer setTimeout #open #wait
+362959 365019 0 0 0 TextDecoder #last $ TextEncoder MessageEvent #origin #state dispatch trust #wait #id #url #with #fail partsOrigin Event #again
+365368 365452 0 5 5 SOCKETS TELL
+365561 365682 0 1 1 $ failure
+365699 366255 0 1 1 undefined Array String failure JSON
+366300 366944 0 2 2 Array along NONE Blob File Object undefined
+366961 367338 0 2 2 along NONE Array $
+367362 367447 0 5 5 S illegal hidden
+367450 367532 0 0 0 S undefined $
+367533 367616 0 0 0 S undefined $
+367699 367894 0 1 1 keyOf S $
+367992 368080 0 2 1 IDBKeyRange S keyOf
+368090 368178 0 2 1 IDBKeyRange S keyOf
+368188 368436 0 4 2 keyOf $ failure IDBKeyRange S
+368502 368756 0 2 2 IDBKeyRange S undefined EVERYTHING keyOf
+369209 369373 0 3 3 S illegal hidden undefined
+369376 369524 0 0 0 S failure
+369527 369673 0 0 0 S failure
+369984 370086 0 3 2 S
+370212 370584 0 5 4 S illegal hidden Map
+370743 370865 0 0 0 strings S
+370868 371251 0 1 1 S String failure storeOf
+371254 371406 0 0 0 S failure abandon
+371409 371564 0 0 0 S failure
+371643 371780 0 2 2 S IDBObjectStore
+371843 372013 0 2 2 troubles dispatch trust Boolean threw
+372046 372304 0 3 3 S failure IDBRequest
+372324 372427 0 1 1 S failure
+372445 373360 0 2 2 S TRANSACTIONS $ loadStores settled undefined failure tell Event dropConnection leaveIfDone
+373476 374233 0 1 1 S now settled tell Event threw $ abandon failure pump finishUp
+374252 374929 0 1 1 S TRANSACTIONS $ abandon tell Event leaveIfDone settled undefined failure dropConnection
+374950 375273 0 1 1 S Map $ JSON
+375295 375396 0 1 1 S TRANSACTIONS dropConnection
+375421 375528 0 1 1 S CONNECTIONS $
+375573 375872 0 4 4 S illegal Object hidden Map loadStores CONNECTIONS
+375985 377010 0 3 1 S failure Set String TypeError IDBTransaction $ TRANSACTIONS
+377013 377925 0 2 1 S String failure pathOf JSON Array $ Map storeOf
+377928 378509 0 1 1 S String failure later $
+378512 378612 0 0 0 S leaveIfDone
+378697 378819 0 2 2 S IDBRequest
+378838 379021 0 1 1 S failure
+379104 379240 0 3 3 $ S undefined reviver
+379344 379432 0 0 0 S Array
+379435 380141 0 1 1 S String checked failure $
+380144 380243 0 1 1 TELL rangeOf S undefined
+380246 380347 0 1 1 TELL rangeOf $ undefined
+380350 380572 0 2 2 TELL rangeOf S $ undefined reviver
+380575 380669 0 2 2 TELL rangeOf $
+380672 380818 0 1 1 rangeOf S checked ask $
+380945 381216 0 3 3 S checked ask $
+381259 381446 0 3 3 S illegal hidden Map valueAt
+381704 381878 0 1 1 rangeOf S checked mustWrite ask $
+381881 382032 0 0 0 S checked mustWrite ask $ EVERYTHING
+382035 382411 0 1 1 S String failure IDBIndex
+382414 383856 0 3 2 S String checked failure pathOf undefined JSON Array $ EVERYTHING keysIn valueAt IDBRequest
+383859 384419 0 1 1 S String checked failure later $
+384456 384661 0 3 3 S illegal hidden valueAt
+384819 386695 0 4 4 S checked mustWrite failure undefined keyOf $ describer reviver along NONE ask Object keysIn
+386717 386886 0 6 6 S illegal hidden
+387100 387405 0 1 1 S undefined keyOf waits $ failure goOn
+387408 387576 0 1 1 TypeError waits goOn
+387579 387826 0 2 2 keyOf IDBIndex failure waits goOn
+387829 388490 0 1 1 S mustWrite waits failure store along NONE $ undefined
+388493 388824 0 0 0 S mustWrite waits failure ask $
+388872 388981 0 0 0 S
+389014 389276 0 1 1 S failure checked
+389291 390317 0 4 4 S $
+390332 390504 0 4 4 S seek
+390525 390872 0 4 2 rangeOf checked DIRECTIONS TypeError ask S seek IDBCursorWithValue IDBCursor
+390895 391344 0 2 2 need undefined Math Number TypeError IDBOpenDBRequest S hidden String OPENING $
+391347 391490 0 1 1 need IDBOpenDBRequest S OPENING $ String
+391493 391628 0 0 0 Promise $
+391719 393319 0 6 6 TRANSACTIONS S pump CONNECTIONS tell IDBVersionChangeEvent OPENING $ settled undefined failure Event IDBDatabase IDBTransaction Object threw abandon
+393338 393562 0 1 1 Object IDBObjectStore IDBIndex
+393978 394104 0 0 0 FULL ShadowRoot
+394124 394240 0 2 2 dispatch doc trust Event
+394256 394553 0 1 1 FULL $ Set Media bar fullEvent
+394573 395005 0 1 1 Promise $ fullEvent TypeError FULL cover
+395025 395157 0 0 0 FULL Promise $ TypeError
+395208 395586 0 1 1 FULL cover $
+395694 395925 0 2 2 FULL $
+396097 396180 0 2 2 S illegal TimeRanges hidden
+396343 396604 0 4 4 DOMException S
+396627 396732 0 3 3 S illegal MediaError hidden
+396949 397312 0 1 1 M hidden Map
+397511 397629 0 2 2 $ say
+397646 397766 0 3 3 DOMException
+397869 397951 0 2 2 $ bar
+398073 398571 0 2 2 clearInterval PLAYING setInterval say bar HTMLVideoElement M awake $
+398676 399106 0 1 1 M $ HTMLVideoElement FULL
+399123 400256 0 6 6 mediaOf HTMLVideoElement clearTimeout setTimeout bar Math isFinite FULL leaveFull enterFull
+400272 400486 0 2 2 $ detach Object
+400506 400952 0 1 1 mediaOf giveUp $ close say ticking choose
+400969 401658 0 2 2 queueMicrotask soon attach $ doc beginMedia unusable nextSource
+401679 402061 0 2 2 $ doc matchMedia beginMedia say
+402082 402416 0 2 2 SOURCES attach open soon $
+402431 402591 0 2 2 $ loud ticking
+402610 403107 0 3 3 $ say nextSource detach MediaError S ticking giveUp
+403187 403417 0 2 2 allowed $ ticking say nowPlaying
+403511 403645 0 4 4 mediaOf $ filmEvent
+403665 403780 0 6 6 filmTells bar
+403800 406292 0 6 6 say now unusable MediaError S giveUp $ HTMLVideoElement nowPlaying begins ticking soon grant
+406314 406934 0 2 2 $ report frame
+406999 407170 0 3 3 Object undefined String
+407209 407424 0 3 3 Object
+407425 407514 0 0 0 doc
+407661 407886 0 4 4 S illegal TextTrack Object TextTrackCueList
+407889 408046 0 1 1 
+408049 408258 0 1 1 DOMException
+408893 409029 0 1 1 mediaOf loud soon
+409080 409540 0 1 1 mediaOf isFinite TypeError DOMException loud soon
+409746 409854 0 0 0 mediaOf $
+409858 410036 0 0 0 mediaOf NaN $ Infinity
+410040 410146 0 0 0 mediaOf $
+410150 410591 0 1 1 mediaOf isFinite TypeError Math PLAYING $ soon
+410687 411131 0 1 1 mediaOf DOMException $ soon
+411194 411320 0 1 1 mediaOf soon
+411552 411657 0 0 0 mediaOf TimeRanges S $
+411661 412014 0 0 0 mediaOf isNaN TimeRanges S Infinity $
+412018 412105 0 0 0 TimeRanges S
+412209 412477 0 1 1 MediaSource TypeError mediaOf loadMedia
+412481 412563 0 0 0 cached TextTrackList
+412565 412645 0 0 0 cached TrackList
+412647 412727 0 0 0 cached TrackList
+412731 412881 0 3 1 TextTrack S
+412919 413036 0 0 0 Promise DOMException
+413148 413251 0 0 0 Promise DOMException
+413255 413360 0 0 0 cached DOMTokenList
+413464 414624 0 0 0 mediaOf allowed Promise DOMException loadMedia open $ ticking soon nowPlaying grant
+414628 414999 0 0 0 mediaOf $ ticking soon giveUp
+415572 415712 0 2 2 Object now
+415804 415885 0 0 0 mediaOf
+415887 415969 0 0 0 mediaOf
+415973 416135 0 0 0 mediaOf $ VideoPlaybackQuality
+416139 416228 0 0 0 
+416230 416321 0 0 0 
+416325 416617 0 1 1 TypeError mediaOf frameNumber watchFrames
+416771 416902 0 0 0 Promise DOMException
+416999 417463 0 2 2 mediaOf loadMedia bar $ M
+417541 417629 0 1 1 S illegal SourceBufferList
+417802 417950 0 2 2 Math
+417964 418053 0 2 2 DOMException
+418267 418494 0 0 0 hidden S NaN SourceBufferList
+418504 418644 0 1 1 need $ String
+418801 419328 0 1 1 S isNaN TypeError bad lengthen
+419331 420126 0 1 1 need S String TypeError MediaSource DOMException bad SourceBuffer $ lists
+420129 420482 0 1 1 S DOMException stop $ lists
+420485 421390 0 1 1 S bad $ say undefined mediaOf unusable MediaError soon TypeError
+421393 421727 0 2 2 S bad TypeError
+421870 422418 0 2 2 S Math bad $ Infinity
+422434 422709 0 1 1 S setList $ say
+422726 423089 0 3 3 S $ unusable Object NaN open say
+423106 423365 0 1 1 S stop Object NaN lists $ say
+423380 423492 0 1 1 S $ say
+423509 423617 0 2 2 S bad GONE BUSY
+423634 423782 0 1 1 S $ say
+423801 423894 0 1 1 $ S Infinity
+423923 424211 0 2 2 S jobs $ say
+424256 424440 0 4 4 S illegal SourceBuffer hidden Infinity
+424490 424674 0 0 0 S bad GONE TimeRanges $
+424713 424939 0 1 1 usable reopen $ S
+424991 425297 0 1 1 usable isFinite TypeError reopen setPlace
+425349 425664 0 1 1 usable TypeError setPlace
+425712 426020 0 1 1 usable TypeError setPlace
+426023 426103 0 0 0 cached TrackList
+426104 426184 0 0 0 cached TrackList
+426185 426267 0 0 0 cached TextTrackList
+426270 427888 0 1 1 need view TypeError usable S mediaOf bad reopen $ DOMException work say unusable MediaError isNaN Infinity now soon
+427891 428308 0 0 0 S bad GONE stop $ Infinity setPlace
+428311 428953 0 2 2 need usable S isNaN TypeError reopen work $ Infinity
+428956 429376 0 1 1 usable String TypeError MediaSource DOMException reopen $ S
+429586 429731 0 1 1 MediaSource makeUrl Blob SOURCES
+429971 430727 0 1 1 Promise TypeError $ String
+430730 430851 0 1 1 Promise
+430876 431105 0 1 0 String Object
+431518 431630 0 0 0 Promise DOMException
+432029 434584 0 1 1 hasWasm Promise $ Object SharedArrayBuffer view TypeError Uint8Array undefined Response trimmed
+434866 459060 0 0 0 DOMException Promise Uint8Array $ undefined Object SharedArrayBuffer view TypeError Number Math S illegal tagged Symbol atob Set joinBytes ArrayBuffer need TextEncoder JSON
+459221 459592 0 2 2 hidden window Object
+459611 468213 0 0 0 Promise indexedDB DOMException quiet Request Boolean Headers undefined newResponse Uint8Array Object FACTS GUARD dictionary String TypeError BODY isTaken consume Response Symbol S illegal hidden need AbortController fetch AbortSignal tagged
+468234 475228 0 0 0 Symbol Map EventTarget S illegal hidden need $ packed handlers Promise TypeError DOMException doc unpacked dispatch trust MessageEvent location dictionary String undefined oneOf accessor handlerOf HANDLERS Event tagged
+475789 483465 0 1 1 handlers Object window Symbol Event hidden need DOMException Promise dictionary Request TypeError undefined $ dispatch trust Response FACTS BODY isTaken consume Headers GUARD Uint8Array String quiet S illegal packed oneOf unpacked location service getters define tagged expose
+484546 484645 0 1 1 undefined a
+484668 485010 0 4 4 accessor HTMLElement
+485286 485371 0 1 1 cached CACHE
+485510 485595 0 2 2 S illegal hidden Set
+485644 485766 0 0 0 S STATES
+485771 485872 0 1 1 String S #show
+485877 485968 0 1 1 S String #show
+486886 487122 0 1 1 S DOMException
+487155 487327 0 2 2 S illegal hidden OwnValidity NO_FAULTS CustomStateSet
+487490 487699 0 0 0 inForms listOf NodeList Array
+487704 487875 0 1 1 inForms need S FormData File undefined String
+487880 488369 0 3 0 inForms NO_FAULTS Object Boolean TypeError S OwnValidity String
+488563 488721 0 0 0 dispatch S trust Event
+488726 488823 0 0 0 $ S
+489140 489775 0 0 0 DOMException Array own ElementInternals S
+489863 490190 0 1 1 own S formOf offBy FormData
+490331 490745 0 2 2 sealed accessor S undefined getters
+490914 491194 0 1 1 boxOf
+491212 491355 0 1 1 Number isFinite
+491451 491711 0 0 0 S UNITS
+491764 491958 0 0 0 frameOf S Math
+491963 492066 0 0 0 #parts #whole PIXELS
+492071 492202 0 1 1 #parts #whole PIXELS
+492268 492365 0 1 1 S UNITS #parts
+492516 492598 0 2 2 S UNITS
+492603 492754 0 1 1 S #whole PIXELS UNITS
+493304 493395 0 1 1 
+493556 493676 0 1 1 parseFloat
+493820 494149 0 2 2 S illegal
+494343 494923 0 1 1 String Number SVGMatrix
+494944 495039 0 1 1 steps SVGMatrix
+495068 495251 0 5 1 SVGMatrix S illegal hidden
+495256 495336 0 1 1 S
+495341 495459 0 2 2 SVGMatrix S
+495464 495578 0 2 2 SVGMatrix S
+495583 495739 0 3 3 SVGMatrix S
+495744 495850 0 1 1 SVGMatrix S
+495851 495957 0 1 1 SVGMatrix S
+496247 497664 0 2 2 sealed getters S DOMException Object Symbol SVGTransform SVGMatrix
+497723 497897 0 1 1 
+498110 498339 0 1 1 SVGTransformList S steps SVGTransform
+498361 498540 0 1 1 Number
+498651 503001 0 1 1 SVGLength S String Math pointsOf PATHS undefined
+503084 504483 0 1 1 SVGGraphicsElement getComputedStyle boundsOf matrixOf doc parseFloat SVGLength S chain Math SVGRect
+504562 505380 0 1 1 boxOf SVGMatrix SVGLength S Math
+505399 505707 0 1 1 viewOf matrixOf SVGElement
+505862 506011 0 0 0 toRoot SVGMatrix
+506061 506178 0 0 0 cached SVGAnimatedTransformList S
+506239 506362 0 0 0 
+506472 506583 0 1 1 DOMMatrixReadOnly SVGPoint
+506799 507567 0 5 3 SVGGraphicsElement tags SVGElement window define tagged Object getters cached SVGAnimatedLength S
+507629 507760 0 0 0 chain far
+507765 508112 0 1 1 Math chain far SVGPoint
+508117 508392 0 1 1 chain
+508397 508826 0 1 1 parseFloat getComputedStyle chain far Math
+508831 508952 0 0 0 cached SVGAnimatedNumber S
+509125 509231 0 0 0 cached SVGAnimatedString S
+509365 509468 0 0 0 cached SVGAnimatedString S
+509764 509882 0 0 0 SVGPointList S pointsOf SVGPoint
+510502 510610 0 2 2 Math
+510611 510740 0 0 0 cached SVGAnimatedLength S
+510899 511217 0 0 0 a Boolean SVGLength S SVGLengthList
+511381 511472 0 2 2 window Object
+511548 511653 0 0 0 cached SVGAnimatedString S
+512157 512266 0 0 0 cached SVGAnimatedNumber S
+512621 512714 0 0 0 cached a SVGAnimatedLength S d
+512883 512975 0 0 0 cached SVGAnimatedRect S
+512977 513092 0 0 0 cached SVGAnimatedPreserveAspectRatio S
+513311 513513 0 0 0 SVGLength S DOMRect
+514265 514635 0 4 4 sealed Object EventTarget handlers S hidden LISTENERS getters
+514655 514741 0 2 1 Promise DOMException
+514983 515080 0 0 0 doc window
+515131 515375 0 1 1 EventTarget S window dispatch trust Event
+515864 516322 0 1 1 undefined Promise TypeError PermissionStatus S String hidden LISTENERS
+516544 516693 0 0 0 
+516874 517147 0 1 1 held
+517245 519185 0 3 3 undefined String Promise DOMException TypeError held Lock S turn $
+519191 519383 0 0 0 held Promise
+519645 519922 0 2 1 need Object String $ dispatch trust Event
+520036 520150 0 1 1 $ Promise
+521495 532275 0 2 2 DOMException Array String NaN isNaN Set Math Boolean undefined Object
+532303 532823 0 4 4 S illegal Array DOMException hidden
+532919 533108 0 2 2 S TypeError
+533947 534054 0 2 1 need XPathResult S
+534075 534182 0 2 1 need XPathExpression S xpathOf String
+534210 534322 0 4 2 need
+537128 537281 0 2 2 Object where place
+537605 537984 0 0 0 module TypeError $ String address doc DOMException
+538202 538289 0 0 0 early $
+538310 538461 0 1 1 eval $ begin report

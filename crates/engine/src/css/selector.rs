@@ -665,6 +665,11 @@ impl<'a> Parser<'a> {
                 };
                 Simple::Attr { name: name.into(), op: AttrOp::Exists, value: "".into(), ignore_case: false }
             }
+            "state" => {
+                let value = self.argument()?.trim().into();
+                let name = "data-fastshark-states".into();
+                Simple::Attr { name, op: AttrOp::Word, value, ignore_case: false }
+            }
             "required" => {
                 Simple::Attr { name: "required".into(), op: AttrOp::Exists, value: "".into(), ignore_case: false }
             }

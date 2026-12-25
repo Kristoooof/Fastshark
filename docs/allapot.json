@@ -1,6 +1,6 @@
 {
   "most": 10,
-  "dolog": "0.11.0: gyorsabb rajzolás, görgetés, kattintás, kevesebb memória; a betöltés még elmarad a Chromiumtól",
+  "dolog": "0.11.1: a YouTube videóoldala felépül; hiányzó webes felületek pótlása (mérés, komponensek, SVG, XPath)",
   "lepesek": [
     {
       "nev": "Alap",

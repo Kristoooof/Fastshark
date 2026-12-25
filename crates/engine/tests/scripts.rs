@@ -577,18 +577,34 @@ fn freezing() {
     }
 }
 
+/// A whole page, compared with what Chromium wrote.
+fn whole(name: &str) {
+    let read = |end: &str| std::fs::read_to_string(folder().join(format!("scripts/{name}.{end}"))).expect("file");
+    let got = console(&read("html")).join("\n");
+    let differs = |(g, w): &(&str, &str)| g != w;
+    let want = read("txt");
+    let wrong: Vec<_> = got.lines().zip(want.lines()).filter(differs).collect();
+    assert!(wrong.is_empty() && got.lines().count() == want.lines().count(), "got and want: {wrong:#?}");
+}
+
 /// Promises wait until the script that moves the focus has ended.
 #[test]
 fn order_of_jobs() {
-    let read = |n: &str| std::fs::read_to_string(folder().join("scripts").join(n)).expect("file");
-    let got = console(&read("jobs.html"));
-    assert_eq!(got.join("\n").trim(), read("jobs.txt").trim());
+    whole("jobs");
 }
 
 /// Functions out of an empty frame work for the objects of this page.
 #[test]
 fn borrowed_functions() {
-    let read = |n: &str| std::fs::read_to_string(folder().join("scripts").join(n)).expect("file");
-    let got = console(&read("borrowed.html"));
-    assert_eq!(got.join("\n").trim(), read("borrowed.txt").trim());
+    whole("borrowed");
+}
+
+#[test]
+fn interfaces() {
+    whole("interfaces");
+}
+
+#[test]
+fn timing() {
+    whole("timing");
 }
