@@ -23,6 +23,7 @@ pub(crate) mod regexp;
 mod string;
 pub(crate) mod temporal;
 pub(crate) mod typed;
+mod wasm;
 
 pub fn install(vm: &mut Vm) {
     vm.scoped(&[], |vm| {
@@ -98,6 +99,7 @@ pub fn install(vm: &mut Vm) {
         buffer::install(vm);
         typed::install(vm);
         dispose::install(vm);
+        wasm::install(vm);
         let global = Value::Obj(vm.global);
         vm.set_global_value("globalThis", global);
     });

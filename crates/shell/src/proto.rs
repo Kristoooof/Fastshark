@@ -65,6 +65,11 @@ pub enum ToSite {
     Report {
         id: u64,
     },
+    /// Wants a page from the service worker for its address.
+    Serve {
+        id: u64,
+        url: Url,
+    },
     /// Answered at once, unless the process is stuck.
     Ping,
     /// Only for tests: end at once, as if by a grave error.
@@ -79,7 +84,7 @@ pub enum ToSite {
 
 wire!(enum ToSite {
     Hello(h), Buffer { tab, id, width, height, handle }, NoBuffer { tab }, Port { port, parcel }, Sound { rate, handle }, Open(o), Cancel { tab }, Tab { tab, input },
-    Close { tab }, Reply { id, answer }, Socket { id, event }, Report { id }, Ping, Crash, TryEscape { file, address, other },
+    Close { tab }, Reply { id, answer }, Socket { id, event }, Report { id }, Serve { id, url }, Ping, Crash, TryEscape { file, address, other },
 });
 
 /// A message of a script, with the numbers of the ports that go along.
@@ -341,6 +346,11 @@ pub enum ToBrowser {
         id: u64,
         report: Report,
     },
+    /// The answer to `Serve`. Without a page the network has to do.
+    Served {
+        id: u64,
+        page: Option<Served>,
+    },
     Pong,
     /// Something will be heard, or nothing any more.
     Sound(bool),
@@ -352,7 +362,7 @@ pub enum ToBrowser {
 
 wire!(enum ToBrowser {
     Frame { tab, doc, buffer, half, changed, holes, clear }, Port { port, parcel }, Look { tab, doc, look }, Event { tab, doc, event }, Call { id, call },
-    Took { id, bytes }, Report { id, report }, Socket { id, action }, Pong, Sound(on), Confined(yes), Escaped(l),
+    Took { id, bytes }, Report { id, report }, Served { id, page }, Socket { id, action }, Pong, Sound(on), Confined(yes), Escaped(l),
 });
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -608,6 +618,16 @@ wire!(enum Answer {
     Head { url, redirected, status, status_text, headers, kind }, Data(b), End, Failed(s), Text(s), Stored(a),
     Names(n), Bytes(b), Number(n), Refused, Part { bytes, whole, total },
 });
+
+/// A document that a service worker has made.
+#[derive(Debug)]
+pub struct Served {
+    pub url: Url,
+    pub status: u16,
+    pub content_type: String,
+    pub body: Blob,
+}
+wire!(struct Served { url, status, content_type, body });
 
 /// Memory of one process, in bytes.
 #[derive(Clone, Debug, Default, PartialEq)]

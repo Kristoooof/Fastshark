@@ -208,7 +208,7 @@ fn fetch_code(engine: &Engine, site: &Site, page: &Url, url: &Url, module: bool,
             }
             return Ok(store::Fetched { body: r.body, fresh_for: Duration::from_secs(60), meta: ct });
         }
-        let r = engine.net.get(&Request {
+        let r = engine.get(&Request {
             url,
             kind: Kind::Script,
             referrer: Some(page),

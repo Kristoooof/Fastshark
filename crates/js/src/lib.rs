@@ -31,6 +31,7 @@ pub mod typed;
 pub mod unicode;
 pub mod value;
 pub mod vm;
+pub mod wasm;
 
 /// Why a script cannot run at all.
 #[derive(Clone, Debug, PartialEq, Eq)]

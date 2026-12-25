@@ -2236,17 +2236,21 @@ const trust = e => { e[S].trusted = true; return e; };
 
 // ---- Copies, bytes and texts ----
 
+// Ports are known by this, as they may come from a frame. It takes one out of its page.
+const PORT = $.shared('port'), isPort = v => typeof v === 'object' && v !== null && !!v[PORT];
 const NOT_CLONED = [Promise, WeakMap, WeakSet, WeakRef];
 const refuse = v => { throw new DOMException(`${typeof v === 'object' ? Object.prototype.toString.call(v) : typeof v === 'symbol' ? String(v) : v} could not be cloned.`, 'DataCloneError'); };
 // Says how to describe objects that are not part of the language. `ports` are
 // those that go along; `kept` collects what stays in this thread.
 const describer = (ports, kept) => v => {
   if (typeof v !== 'object' || $.isNode(v) || NOT_CLONED.some(c => v instanceof c)) refuse(v);
-  if (v instanceof MessagePort) { const i = ports.indexOf(v); if (i < 0) throw new DOMException('A MessagePort could not be cloned because it was not transferred.', 'DataCloneError'); return ['port', i]; }
+  if (isPort(v)) { const i = ports.indexOf(v); if (i < 0) throw new DOMException('A MessagePort could not be cloned because it was not transferred.', 'DataCloneError'); return ['port', i]; }
   if (kept && (v instanceof Blob || v instanceof DOMException || v instanceof ImageBitmap)) return ['#', kept.push(v) - 1];
   if (v instanceof File) return ['File', [v.type, v[S], v.name, v.lastModified]];
   if (v instanceof Blob) return ['Blob', [v.type, v[S]]];
   if (v instanceof DOMException) return ['DOMException', [v.message, v.name]];
+  if (keyRing && keyRing.used()) { const k = keyRing('pack')(v); if (k) return ['CryptoKey', k]; }
+  if (hasWasm) { const b = $.moduleBytes(v); if (b) return ['Module', b]; if (b === null) refuse(v); }
   if (v instanceof ImageData) return ['ImageData', [v.data, v.width, v.height]];
   if (v instanceof ImageBitmap) return ['ImageBitmap', v.width && v.height ? v[CTX].getContext('2d').getImageData(0, 0, v.width, v.height) : null];
   if (v instanceof DOMMatrixReadOnly) return ['DOMMatrix', [...v.toFloat64Array()]];
@@ -2261,12 +2265,14 @@ const reviver = (ports, kept) => (name, d) => {
     case 'Blob': return new Blob([d[1]], { type: d[0] });
     case 'File': return new File([d[1]], d[2], { type: d[0], lastModified: d[3] });
     case 'DOMException': return new DOMException(...d);
+    case 'Module': return $.moduleFrom(d);
+    case 'CryptoKey': return keyRing ? keyRing('unpack')(d) : null;
     case 'ImageData': return new ImageData(...d);
     case 'ImageBitmap': return d ? new ImageBitmap(S, d, 0, 0, d.width, d.height) : null;
     case 'DOMMatrix': return new DOMMatrix(d); case 'DOMRect': return new DOMRect(...d); case 'DOMPoint': return new DOMPoint(...d);
   }
 };
-const transferOf = o => { const list = Array.isArray(o) ? o : o && typeof o === 'object' && o.transfer !== undefined ? [...o.transfer] : []; if (new Set(list).size !== list.length) throw new DOMException('An ArrayBuffer is duplicated in the transfer list.', 'DataCloneError'); return list; };
+const transferOf = o => { const list = Array.isArray(o) ? o : o && typeof o === 'object' && o.transfer !== undefined ? [...o.transfer] : []; if (new Set(list).size !== list.length) throw new DOMException('An ArrayBuffer is duplicated in the transfer list.', 'DataCloneError'); if (list.some(o => !(o instanceof ArrayBuffer || isPort(o) || o instanceof ImageBitmap || Object.prototype.toString.call(o) === '[object ArrayBuffer]' || o instanceof OffscreenCanvas || o instanceof ReadableStream || o instanceof WritableStream || o instanceof TransformStream))) throw new DOMException('Value at index 0 does not have a transferable type.', 'DataCloneError'); return list; };
 const giveAway = list => { for (const o of list) if (o instanceof ArrayBuffer) $.detach(o); else if (o instanceof ImageBitmap) o.close(); };
 const structuredClone = (v, options) => {
   if (typeof v !== 'object' && typeof v !== 'function' && typeof v !== 'symbol' || v === null) return v;
@@ -2277,9 +2283,9 @@ const structuredClone = (v, options) => {
 define('structuredClone', structuredClone);
 // A message for another thread: the value, and the numbers of its ports.
 const packed = $.packed = (v, transfer) => {
-  const list = transferOf(transfer), ports = list.filter(o => o instanceof MessagePort);
+  const list = transferOf(transfer), ports = list.filter(isPort);
   const body = $.pack(v, describer(ports)); giveAway(list);
-  return [body, ports.map(p => p.send())];
+  return [body, ports.map(p => p[PORT]())];
 };
 const unpacked = ([body, ids]) => { const ports = ids.map(id => MessagePort.receive(id)); return [$.unpack(body, reviver(ports)), ports]; };
 
@@ -2983,6 +2989,7 @@ class Request {
       const u = $.url(`${input}`, doc.baseURI); if (!u) throw new TypeError(`Failed to parse URL from ${input}`); if (u[3] || u[4]) throw new TypeError(`Request cannot be constructed from a URL that includes credentials: ${input}`);
       f = { url: u[0], method: 'GET', mode: 'cors', credentials: 'same-origin', cache: 'default', redirect: 'follow', referrer: 'about:client', referrerPolicy: '', integrity: '', keepalive: false, duplex: 'half', isReloadNavigation: false, isHistoryNavigation: false, destination: '' };
     }
+    if (from && f.mode === 'navigate' && Object.keys(o).length) f.mode = 'same-origin';
     const v = {}; for (const k of ['body', 'cache', 'credentials', 'duplex', 'headers', 'integrity', 'keepalive', 'method', 'mode', 'priority', 'redirect', 'referrer', 'referrerPolicy', 'signal', 'window']) { const x = o[k]; if (x !== undefined) v[k] = Object.hasOwn(ENUMS, k) ? oneOf(x, k, ENUMS[k]) : x; }
     if (v.window !== undefined && v.window !== null) throw new TypeError("Failed to construct 'Request': 'window' can only be null."); if (v.mode === 'navigate') throw new TypeError("Failed to construct 'Request': Cannot construct a Request with a RequestInit whose mode member is set as 'navigate'.");
     if (v.referrer !== undefined) { const r = `${v.referrer}`; if (!r) f.referrer = ''; else { const u = $.url(r, doc.baseURI); if (!u) throw new TypeError(`Failed to construct 'Request': Referrer '${r}' is not a valid URL.`); f.referrer = u[0] === 'about:client' || u[1] !== location.origin ? 'about:client' : u[0]; } }
@@ -3036,7 +3043,7 @@ const fetch = async (input, o) => {
   return new Promise((ok, no) => {
     let a = null;
     const over = () => s.removeEventListener('abort', stop);
-    const id = $.request(f.url, f.method, Headers.all(f.headers).flat(), b, f.credentials, f.mode === 'cors', false, f.mode === 'same-origin', (kind, status, text, url, redirected, headers, how) => {
+    const id = $.request(f.url, f.method, Headers.all(f.headers).flat(), b, f.credentials, f.mode === 'cors', false, f.mode === 'same-origin' || f.mode === 'navigate', (kind, status, text, url, redirected, headers, how) => {
       if (kind === 'data') a.data(status);
       else if (kind === 'end') { over(); if (a) a.end(); }
       else if (kind === 'error') { over(); const e = new TypeError(a ? 'network error' : `Failed to fetch: ${status}`); if (a) a.fail(e); else no(e); }
@@ -3157,7 +3164,7 @@ const PORTS = new Map();
 class MessagePort extends EventTarget {
   // Either `other` is in this thread, or `id` stands for a way to another.
   #other = null; #id = 0; #open = false; #waiting = []; #closed = false;
-  constructor(k) { super(); if (k !== S) illegal(); }
+  constructor(k) { super(); if (k !== S) illegal(); hidden(this, PORT, () => this.send()); }
   static pair() { const a = new MessagePort(S), b = new MessagePort(S); a.#other = b; b.#other = a; return [a, b]; }
   static receive(id) { const p = new MessagePort(S); p.#id = id; PORTS.set(id, p); $.takePort(id); return p; }
   send() {
@@ -3211,6 +3218,8 @@ let early = $.worker ? [] : null;
 const arrived = (target, b) => { const [data, ports] = unpacked(b); return new MessageEvent('message', { data, ports }); };
 $.received = (kind, id, b) => {
   if (kind === 'me') { if (early) early.push(b); else dispatch(window, trust(arrived(window, b)), true); return; }
+  if (kind === 'service') return void service('deliver')(id, b);
+  if (kind === 'client') { $.fromClient(id, b); return; }
   if (kind === 'port') { const p = PORTS.get(id); if (p) { const [data, ports] = unpacked(b); p.take({ data, ports }); } return; }
   if (kind === 'channel') { const c = CHANNELS.get(id); if (c) { const e = arrived(c, b); e.origin === undefined || Object.defineProperty(e, 'origin', { value: location.origin }); dispatch(c, trust(e), true); } return; }
   const w = WORKERS.get(id); if (!w) return;
@@ -3347,11 +3356,10 @@ define('navigator', navigator); define('clientInformation', navigator);
 expose(Navigator); tagged(Navigator);
 
 class Crypto {
-  getRandomValues(a) { const b = view(a); if (!b) throw new TypeError('The provided value is not an integer array.'); if (b.length > 65536) throw new DOMException('The requested length exceeds 65536 bytes.', 'QuotaExceededError'); b.set($.random(b.length)); return a; }
+  getRandomValues(a) { const b = view(a); if (b && /Float|DataView/.test(a[Symbol.toStringTag])) throw new DOMException('The provided value is not an integer array.', 'TypeMismatchError'); if (!b) throw new TypeError('The provided value is not an integer array.'); if (b.length > 65536) throw new DOMException('The requested length exceeds 65536 bytes.', 'QuotaExceededError'); b.set($.random(b.length)); return a; }
   randomUUID() { const b = $.random(16); b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128; const h = Array.from(b, x => x.toString(16).padStart(2, '0')).join(''); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`; }
 }
 const crypto = new Crypto();
-crypto.subtle = { digest: (a, d) => { const r = $.digest(String(a && a.name || a).toUpperCase(), view(d)); return r ? Promise.resolve(r) : Promise.reject(new DOMException('Unrecognized name.', 'NotSupportedError')); } };
 define('crypto', crypto);
 expose(Crypto);
 
@@ -4028,7 +4036,7 @@ class IDBFactory {
     const r = new IDBOpenDBRequest(S, null, null); hidden(r, 'base', String(name)); OPENING.set($.dbOpen(String(name), version), r); return r;
   }
   deleteDatabase(name) { need(arguments, 1); const r = new IDBOpenDBRequest(S, null, null); OPENING.set($.dbDelete(String(name)), r); return r; }
-  databases() { return Promise.resolve($.dbNames().map(([name, version]) => ({ name, version }))); }
+  databases() { return Promise.resolve($.dbNames().filter(([name]) => name[0] !== '\0').map(([name, version]) => ({ name, version }))); }
   cmp(a, b) { need(arguments, 2); return $.dbCompare(keyOf(a), keyOf(b)); }
 }
 $.dbEvent = (kind, id, a, b, c, transaction) => {
@@ -4504,11 +4512,392 @@ getters(Navigator.prototype, { mediaCapabilities: () => capabilities, mediaSessi
 Navigator.prototype.requestMediaKeySystemAccess = () => Promise.reject(new DOMException('Unsupported keySystem or supportedConfigurations.', 'NotSupportedError'));
 [TimeRanges, MediaError, TextTrackCue, VTTCue, TextTrackCueList, TextTrack, TextTrackList, VideoPlaybackQuality, SourceBufferList, MediaSource, SourceBuffer, MediaCapabilities, MediaMetadata, MediaSession].forEach(c => { tagged(c); expose(c); });
 
+// ---- Modules in machine code ----
+
+// The engine has all of it, except what takes time or needs the network.
+let hasWasm = false;
+const wasmKit = W => {
+  hasWasm = true;
+  const make = (bytes, what) => new Promise((ok, no) => $.compileWasm(bytes, `WebAssembly.${what}()`, (m, e) => m ? ok(m) : no(e)));
+  const source = (b, what) => { const v = Object(b) === b && !(typeof SharedArrayBuffer === 'function' && b instanceof SharedArrayBuffer) ? view(b) : null; if (!v) throw new TypeError(`WebAssembly.${what}(): Argument 0 must be a buffer source`); return v.length ? v.slice() : new Uint8Array(); };
+  const wanted = (i, what) => { if (i !== undefined && Object(i) !== i) throw new TypeError(`WebAssembly.${what}(): Argument 1 must be an object`); return i; };
+  // An instance is only made in a turn of its own.
+  const both = async (m, i) => ({ module: await m, instance: new W.Instance(await m, i) });
+  const loaded = async (r, what) => {
+    r = await r; if (!(r instanceof Response)) throw new TypeError(`WebAssembly.${what}(): Argument 0 must be a Response or a Promise resolving to one`);
+    if (r.type === 'opaque' || r.type === 'opaqueredirect') throw new TypeError(`Failed to execute '${what}' on 'WebAssembly': An argument must be provided, which must be a CORS-same-origin Response`); if (!r.ok) throw new TypeError(`Failed to execute '${what}' on 'WebAssembly': HTTP status code is not ok`);
+    if (trimmed(r.headers.get('content-type') || '').toLowerCase() !== 'application/wasm') throw new TypeError(`Failed to execute '${what}' on 'WebAssembly': Incorrect response MIME type. Expected 'application/wasm'.`); return new Uint8Array(await r.arrayBuffer());
+  };
+  const all = {
+    compile(bytes) { return (async () => make(source(bytes, 'compile'), 'compile'))(); },
+    instantiate(from, imports) { return (async (f, i) => { if (Object(f) !== f) throw new TypeError('WebAssembly.instantiate(): Argument 0 must be a buffer source or a WebAssembly object'); wanted(i, 'instantiate'); if (f instanceof W.Module) { await null; return new W.Instance(f, i); } return both(make(source(f, 'instantiate'), 'instantiate'), i); })(from, imports); },
+    compileStreaming(from) { return (async f => make(await loaded(f, 'compileStreaming'), 'compileStreaming'))(from); },
+    instantiateStreaming(from, imports) { return (async (f, i) => { wanted(i, 'instantiateStreaming'); return both(make(await loaded(f, 'instantiateStreaming'), 'instantiateStreaming'), i); })(from, imports); },
+  };
+  for (const k in all) { const f = all[k]; Object.defineProperty(f, 'length', { value: 1 }); Object.defineProperty(W, k, { value: f, writable: true, enumerable: true, configurable: true }); }
+  return W;
+};
+{ const d = Object.getOwnPropertyDescriptor(window, 'WebAssembly'); if (d && d.get) Object.defineProperty(window, 'WebAssembly', { get: () => wasmKit(d.get.call(window)), set: v => { hidden(window, 'WebAssembly', v); }, configurable: true }); }
+
+// ---- Keys ----
+
+const keyKit = () => {
+  const USAGES = ['encrypt', 'decrypt', 'sign', 'verify', 'deriveKey', 'deriveBits', 'wrapKey', 'unwrapKey'], CURVES = { 'P-256': 32, 'P-384': 48, 'P-521': 66 }, HASHES = { 'SHA-1': 512, 'SHA-256': 512, 'SHA-384': 1024, 'SHA-512': 1024 };
+  const no = (name, why) => { throw new DOMException(why || 'The operation failed for an operation-specific reason', name); };
+  const run = (what, ...args) => new Promise((ok, bad) => { const end = r => typeof r === 'string' ? bad(new DOMException(r === 'DataError' ? 'The key data is not valid.' : 'The operation failed for an operation-specific reason', r)) : ok(r.map(b => new Uint8Array(b))), r = $.crypt(what, args, end); if (r !== undefined) end(r); });
+  const one = async (...a) => (await run(...a))[0];
+  // How the parts of an algorithm are read: `!` is needed, `?` is not.
+  const bytes = (v, k) => { const b = Object(v) === v && !(typeof SharedArrayBuffer === 'function' && (v instanceof SharedArrayBuffer || v.buffer instanceof SharedArrayBuffer)) ? view(v) : null; if (!b) throw new TypeError(`${k}: Not a BufferSource`); return b; };
+  const copied = (v, k) => { const b = bytes(v, k); return b.length ? b.slice() : new Uint8Array(); };
+  const whole = max => (v, k) => { v = +v; if (!Number.isFinite(v) || Math.trunc(v) < 0 || v > max) throw new TypeError(`${k}: Outside of numeric range`); return Math.trunc(v); };
+  const long = whole(0xFFFFFFFF), short = whole(0xFFFF), octet = whole(255), text = v => `${v}`, hash = v => normal('digest', v);
+  const big = (v, k) => { if (!(v instanceof Uint8Array)) throw new TypeError(`${k}: Not a Uint8Array`); return v.slice(); }, pub = (v, k) => { if (!(v instanceof CryptoKey)) throw new TypeError(`${k}: Not a CryptoKey`); return v; };
+  const none = {}, hashed = { 'hash!': hash }, curve = { 'namedCurve!': text }, sized = { 'length!': short }, mac = { 'hash!': hash, 'length?': long }, rsa = { 'modulusLength!': long, 'publicExponent!': big, 'hash!': hash }, peer = { 'public!': pub };
+  const iv = { 'iv!': copied }, count = { 'counter!': copied, 'length!': octet }, seal = { 'iv!': copied, 'additionalData?': copied, 'tagLength?': octet }, label = { 'label?': copied };
+  const all = (names, p) => Object.fromEntries(names.map(n => [n, p])), RSAS = ['RSASSA-PKCS1-v1_5', 'RSA-PSS', 'RSA-OAEP'], AESS = ['AES-CTR', 'AES-CBC', 'AES-GCM', 'AES-KW'];
+  const signs = { 'RSASSA-PKCS1-v1_5': none, 'RSA-PSS': { 'saltLength!': long }, ECDSA: hashed, HMAC: none, Ed25519: none }, seals = { 'RSA-OAEP': label, 'AES-CTR': count, 'AES-CBC': iv, 'AES-GCM': seal }, wraps = { 'AES-KW': none };
+  const makes = { ...all(RSAS, rsa), ...all(['ECDSA', 'ECDH'], curve), ...all(AESS, sized), HMAC: mac, Ed25519: none, X25519: none };
+  const TABLE = {
+    digest: all(Object.keys(HASHES), none), sign: signs, verify: signs, encrypt: seals, decrypt: seals, wrapKey: wraps, unwrapKey: wraps, generateKey: makes,
+    importKey: { ...all(RSAS, hashed), ...all(['ECDSA', 'ECDH'], curve), ...all([...AESS, 'HKDF', 'PBKDF2', 'Ed25519', 'X25519'], none), HMAC: mac },
+    deriveBits: { ECDH: peer, X25519: peer, HKDF: { 'hash!': hash, 'salt!': copied, 'info!': copied }, PBKDF2: { 'salt!': copied, 'iterations!': long, 'hash!': hash } }, 'get key length': { ...all(AESS, sized), HMAC: mac, HKDF: none, PBKDF2: none },
+  };
+  const lower = s => s.replace(/[A-Z]/g, c => c.toLowerCase());
+  const normal = (what, a) => {
+    if (Object(a) !== a) a = { name: `${a}` }; let { name } = a; if (name === undefined) throw new TypeError('Algorithm: name: Missing or not a string'); name = `${name}`;
+    const known = TABLE[what], own = Object.keys(known).find(n => lower(n) === lower(name)); if (!own) no('NotSupportedError', `Unrecognized name.`);
+    const out = { name: own }; for (const k of Object.keys(known[own]).sort()) { const n = k.slice(0, -1), v = a[n]; if (v !== undefined) out[n] = known[own][k](v, n); else if (k.endsWith('!')) throw new TypeError(`${own}: ${n}: Missing or not of the expected type`); } return out;
+  };
+  let raw;
+  class CryptoKey {
+    #raw; #type; #extractable; #algorithm; #usages;
+    static { raw = k => k.#raw; }
+    constructor(k, type, extractable, algorithm, usages, raw) { if (k !== S) illegal(); this.#type = type; this.#extractable = extractable; this.#algorithm = algorithm; this.#usages = USAGES.filter(u => usages.includes(u)); this.#raw = raw; }
+    get type() { return this.#type; } get extractable() { return this.#extractable; } get algorithm() { return this.#algorithm; } get usages() { return this.#usages; }
+  }
+  tagged(CryptoKey); for (const k of ['type', 'extractable', 'algorithm', 'usages']) Object.defineProperty(CryptoKey.prototype, k, { enumerable: true });
+  const ALLOWED = n => n === 'AES-KW' ? [['wrapKey', 'unwrapKey'], []] : n.startsWith('AES') ? [['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'], []] : n === 'HMAC' ? [['sign', 'verify'], []] : n === 'HKDF' || n === 'PBKDF2' ? [['deriveKey', 'deriveBits'], []] : n === 'RSA-OAEP' ? [['decrypt', 'unwrapKey'], ['encrypt', 'wrapKey']] : n === 'ECDH' || n === 'X25519' ? [['deriveKey', 'deriveBits'], []] : [['sign'], ['verify']];
+  const only = (usages, list) => { if (usages.some(u => !list.includes(u))) no('SyntaxError', 'Cannot create a key using the specified key usages.'); };
+  const usagesOf = l => { if (Object(l) !== l || typeof l[Symbol.iterator] !== 'function') throw new TypeError("The provided value cannot be converted to a sequence."); return [...l].map(u => { u = `${u}`; if (!USAGES.includes(u) && !/^(en|de)capsulate(Key|Bits)$/.test(u)) throw new TypeError(`The provided value '${u}' is not a valid enum value of type KeyUsage.`); return u; }); };
+  const formatOf = f => { f = `${f}`; if (!['raw', 'spki', 'pkcs8', 'jwk'].includes(f)) throw new TypeError(`The provided value '${f}' is not a valid enum value of type KeyFormat.`); return f; };
+  const curveOf = a => a.name === 'Ed25519' || a.name === 'X25519' ? a.name : a.namedCurve, kindOf = a => RSAS.includes(a.name) ? 'RSA' : curveOf(a);
+  const hashObject = h => ({ name: h.name });
+  const same = (u, v) => u.length === v.length && u.every((x, i) => x === v[i]);
+  const E3 = [3], E4 = [1, 0, 1], bare = b => { let i = 0; while (i < b.length && !b[i]) i++; return b.subarray(i); };
+  const generate = async (a, extractable, usages) => {
+    const [own, others] = ALLOWED(a.name), secret = a.name.startsWith('AES') || a.name === 'HMAC'; only(usages, [...own, ...others]);
+    if (secret) {
+      let bits = a.length, algorithm = { name: a.name, length: bits };
+      if (a.name === 'HMAC') { if (bits === undefined) bits = HASHES[a.hash.name]; if (!bits) no('OperationError'); algorithm = { name: 'HMAC', hash: hashObject(a.hash), length: bits }; } else if (![128, 192, 256].includes(bits)) no('OperationError', 'AES key length must be 128, 192 or 256 bits');
+      if (!usages.length) no('SyntaxError', 'Usages cannot be empty when creating a key.'); return new CryptoKey(S, 'secret', extractable, algorithm, usages, $.random(Math.ceil(bits / 8)));
+    }
+    let algorithm = { name: a.name }, key, open;
+    if (kindOf(a) === 'RSA') { const e = bare(a.publicExponent); if (!same(e, E3) && !same(e, E4) || same(e, E3)) no('OperationError'); if (![2048, 3072, 4096].includes(a.modulusLength)) no('OperationError'); algorithm = { name: a.name, modulusLength: a.modulusLength, publicExponent: a.publicExponent, hash: hashObject(a.hash) }; }
+    else if (a.namedCurve !== undefined) { if (!Object.hasOwn(CURVES, a.namedCurve)) no('NotSupportedError', 'Unrecognized namedCurve'); algorithm.namedCurve = a.namedCurve; }
+    const mine = usages.filter(u => own.includes(u)); if (!mine.length) no('SyntaxError', 'Usages cannot be empty when creating a key.');
+    if (kindOf(a) === 'RSA') { key = await one('rsa-make', a.modulusLength); open = await one('rsa-public', key); } else [key, open] = await run('curve-make', curveOf(a));
+    return { publicKey: new CryptoKey(S, 'public', true, algorithm, usages.filter(u => others.includes(u)), open), privateKey: new CryptoKey(S, 'private', extractable, algorithm, mine, key) };
+  };
+  const to64 = b => $.toBase64(b).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const from64 = (v, k) => { if (typeof v !== 'string' || !/^[\w-]*$/.test(v) || v.length % 4 === 1) no('DataError', `The JWK member "${k}" could not be base64url decoded or contained padding`); return Uint8Array.from(atob(v.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0)); };
+  const need64 = (j, k) => { if (j[k] === undefined) no('DataError', `The required JWK member "${k}" was missing`); return from64(j[k], k); };
+  const checked = (j, kty, use, extractable, usages) => {
+    if (j.kty !== kty) no('DataError', `The JWK "kty" member was not "${kty}"`); if (usages.length && j.use !== undefined && j.use !== use) no('DataError', 'The JWK "use" member was inconsistent with that specified by the Web Crypto call.');
+    if (j.key_ops !== undefined) { const l = [...j.key_ops]; if (new Set(l).size !== l.length || usages.some(u => !l.includes(u))) no('DataError', 'The JWK "key_ops" member was inconsistent with that specified by the Web Crypto call.'); if (j.use !== undefined && l.some(u => (/sign|verify/.test(u) ? 'sig' : 'enc') !== j.use)) no('DataError'); }
+    if (j.ext === false && extractable) no('DataError', 'The JWK "ext" member was inconsistent with that specified by the Web Crypto call.');
+  };
+  const algOf = (j, want) => { if (j.alg !== undefined && !want.includes(j.alg)) no('DataError', 'The JWK "alg" member was inconsistent with that specified by the Web Crypto call.'); };
+  const digits = h => h.name === 'SHA-1' ? '1' : h.name.slice(4), aesName = a => a.name.slice(4);
+  const jwkName = a => a.name === 'HMAC' ? 'HS' + digits(a.hash) : a.name === 'RSASSA-PKCS1-v1_5' ? 'RS' + digits(a.hash) : a.name === 'RSA-PSS' ? 'PS' + digits(a.hash) : a.name === 'RSA-OAEP' ? 'RSA-OAEP' + (a.hash.name === 'SHA-1' ? '' : '-' + digits(a.hash)) : undefined;
+  const importKey = async (format, data, a, extractable, usages) => {
+    const [own, others] = ALLOWED(a.name), { name } = a;
+    if (name === 'HKDF' || name === 'PBKDF2') { if (format !== 'raw') no('NotSupportedError', 'Unsupported import key format for algorithm'); only(usages, own); if (extractable) no('SyntaxError', 'KDF keys must set extractable=false'); return new CryptoKey(S, 'secret', false, { name }, usages, data); }
+    if (name.startsWith('AES') || name === 'HMAC') {
+      only(usages, own); let b = data;
+      if (format === 'jwk') { b = need64(data, 'k'); if (name === 'HMAC') { checked(data, 'oct', 'sig', extractable, usages); algOf(data, [jwkName(a)]); } else { if (data.kty === 'oct' && ![16, 24, 32].includes(b.length)) no('DataError', 'AES key data must be 128, 192 or 256 bits'); checked(data, 'oct', 'enc', extractable, usages); algOf(data, [`A${b.length * 8}${aesName(a)}`]); } }
+      else if (format !== 'raw') no('NotSupportedError', 'Unsupported import key format for algorithm');
+      let algorithm; if (name === 'HMAC') { let bits = b.length * 8; if (!bits) no('DataError', 'HMAC key data must not be empty'); if (a.length !== undefined) { if (a.length > bits || a.length <= bits - 8) no('DataError'); bits = a.length; if (bits % 8) { b = b.slice(); b[b.length - 1] &= 0xFF << 8 - bits % 8; } } algorithm = { name, hash: hashObject(a.hash), length: bits }; } else { if (![16, 24, 32].includes(b.length)) no('DataError', 'AES key data must be 128, 192 or 256 bits'); algorithm = { name, length: b.length * 8 }; }
+      if (!usages.length) no('SyntaxError', 'Usages cannot be empty when creating a key.'); return new CryptoKey(S, 'secret', extractable, algorithm, usages, b);
+    }
+    const kind = kindOf(a); if (kind !== 'RSA' && a.namedCurve !== undefined && !Object.hasOwn(CURVES, a.namedCurve)) no('NotSupportedError', 'Unrecognized namedCurve');
+    let isPrivate, key;
+    if (format === 'pkcs8' || format === 'spki') { isPrivate = format === 'pkcs8'; only(usages, isPrivate ? own : others); key = await one(isPrivate ? 'open-private' : 'open-public', kind, data); }
+    else if (format === 'raw') { if (kind === 'RSA') no('NotSupportedError', 'Unsupported import key format for algorithm'); isPrivate = false; only(usages, others); key = await one('curve-point', kind, data); }
+    else {
+      const j = data; isPrivate = j.d !== undefined; only(usages, isPrivate ? own : others); if (isPrivate && !usages.length) no('SyntaxError', 'Usages cannot be empty when creating a key.');
+      checked(j, kind === 'RSA' ? 'RSA' : kind.startsWith('P-') ? 'EC' : 'OKP', name === 'RSA-OAEP' || name === 'ECDH' || name === 'X25519' ? 'enc' : 'sig', extractable, usages);
+      if (kind === 'RSA') { algOf(j, [jwkName(a)]); if (j.oth !== undefined) no('NotSupportedError'); key = await one('rsa-join', ...(isPrivate ? ['n', 'e', 'd', 'p', 'q', 'dp', 'dq', 'qi'] : ['n', 'e']).map(k => need64(j, k))); await one(isPrivate ? 'rsa-public' : 'rsa-parts', key); if (!isPrivate && !bare(need64(j, 'n')).length) no('DataError'); }
+      else if (kind.startsWith('P-')) {
+        if (j.crv !== kind) no('DataError', 'The JWK "crv" member was inconsistent'); if (name === 'ECDSA') algOf(j, [{ 'P-256': 'ES256', 'P-384': 'ES384', 'P-521': 'ES512' }[kind]]); const x = need64(j, 'x'), y = need64(j, 'y'), n = CURVES[kind]; if (x.length !== n || y.length !== n) no('DataError');
+        const p = await one('curve-point', kind, joinBytes([new Uint8Array([4]), x, y])); if (isPrivate) { key = need64(j, 'd'); if (key.length !== n || !same(await one('curve-public', kind, key), p)) no('DataError'); } else key = p;
+      } else { if (j.crv !== kind) no('DataError', 'The JWK "crv" member was inconsistent'); if (name === 'Ed25519') algOf(j, ['Ed25519', 'EdDSA']); const x = need64(j, 'x'); if (x.length !== 32) no('DataError'); if (isPrivate) { key = need64(j, 'd'); if (key.length !== 32 || !same(await one('curve-public', kind, key), x)) no('DataError'); } else key = x; }
+    }
+    if (isPrivate && !usages.length) no('SyntaxError', 'Usages cannot be empty when creating a key.');
+    let algorithm = { name }; if (kind === 'RSA') { const l = await run('rsa-parts', key), [n, e] = isPrivate ? [l[1], l[2]] : l; algorithm = { name, modulusLength: n.length * 8 - Math.clz32(n[0]) + 24, publicExponent: e, hash: hashObject(a.hash) }; } else if (a.namedCurve !== undefined) algorithm.namedCurve = a.namedCurve;
+    return new CryptoKey(S, isPrivate ? 'private' : 'public', extractable, algorithm, usages, key);
+  };
+  const exportKey = async (format, key) => {
+    const a = key.algorithm, { name } = a, k = raw(key), kind = kindOf(a), secret = key.type === 'secret', unfit = () => no('InvalidAccessError', 'The key is not of the expected type'), copy = b => b.slice().buffer;
+    if (secret) { if (format === 'raw') return copy(k); if (format !== 'jwk') no('NotSupportedError', 'Unsupported export key format for algorithm'); return { alg: jwkName(a) || `A${a.length}${aesName(a)}`, ext: key.extractable, k: to64(k), key_ops: [...key.usages], kty: 'oct' }; }
+    if (format === 'raw') { if (kind === 'RSA') no('NotSupportedError', 'Unsupported export key format for algorithm'); if (key.type !== 'public') unfit(); return copy(k); }
+    if (format === 'spki') { if (key.type !== 'public') unfit(); return copy(await one('der-public', kind, k)); }
+    if (format === 'pkcs8') { if (key.type !== 'private') unfit(); return copy(await one('der-private', kind, k, kind === 'RSA' ? new Uint8Array() : await one('curve-public', kind, k))); }
+    const j = { key_ops: [...key.usages], ext: key.extractable };
+    if (kind === 'RSA') { const l = await run('rsa-parts', k); j.kty = 'RSA'; j.alg = jwkName(a); (key.type === 'private' ? ['', 'n', 'e', 'd', 'p', 'q', 'dp', 'dq', 'qi'] : ['n', 'e']).forEach((n, i) => { if (n) j[n] = to64(l[i]); }); return j; }
+    const p = key.type === 'private' ? await one('curve-public', kind, k) : k; j.crv = kind; if (kind.startsWith('P-')) { const n = CURVES[kind]; j.kty = 'EC'; j.x = to64(p.subarray(1, 1 + n)); j.y = to64(p.subarray(1 + n)); } else { j.kty = 'OKP'; j.x = to64(p); if (name === 'Ed25519') j.alg = 'Ed25519'; } if (key.type === 'private') j.d = to64(k); return j;
+  };
+  const crypt = async (sealing, a, key, data) => {
+    const k = raw(key), fail = () => no('OperationError');
+    if (a.name === 'RSA-OAEP') { if (key.type !== (sealing ? 'public' : 'private')) no('InvalidAccessError', 'The key is not of the expected type'); return one(sealing ? 'rsa-seal' : 'rsa-open', key.algorithm.hash.name, k, a.label || new Uint8Array(), data); }
+    if (a.name === 'AES-CTR') { if (a.counter.length !== 16 || !a.length || a.length > 128) fail(); return one('aes-ctr', k, a.counter, a.length, data); } if (a.name === 'AES-CBC') { if (a.iv.length !== 16) fail(); return one('aes-cbc', +sealing, k, a.iv, data); } if (a.name === 'AES-KW') return one('aes-kw', +sealing, k, data);
+    const t = a.tagLength === undefined ? 128 : a.tagLength; if (![32, 64, 96, 104, 112, 120, 128].includes(t) || !a.iv.length) fail(); return one('aes-gcm', +sealing, k, a.iv, a.additionalData || new Uint8Array(), t, data);
+  };
+  const signed = async (a, key, data) => {
+    const k = raw(key), own = key.algorithm; if (a.name === 'HMAC') return one('hmac', own.hash.name, k, data); if (key.type !== 'private') no('InvalidAccessError', 'The key is not of the expected type');
+    return kindOf(own) === 'RSA' ? one('rsa-sign', a.name, own.hash.name, a.saltLength || 0, k, data) : one('curve-sign', curveOf(own), a.hash ? a.hash.name : '', k, data);
+  };
+  const proves = async (a, key, sign, data) => {
+    const k = raw(key), own = key.algorithm; if (a.name === 'HMAC') return !!(await one('same', await signed(a, key, data), sign))[0]; if (key.type !== 'public') no('InvalidAccessError', 'The key is not of the expected type');
+    return !!(await (kindOf(own) === 'RSA' ? one('rsa-verify', a.name, own.hash.name, a.saltLength || 0, k, sign, data) : one('curve-verify', curveOf(own), a.hash ? a.hash.name : '', k, sign, data)))[0];
+  };
+  const derive = async (a, key, bits) => {
+    const k = raw(key);
+    if (a.public) {
+      const p = a.public, own = key.algorithm; if (key.type !== 'private' || p.type !== 'public' || p.algorithm.name !== own.name || p.algorithm.namedCurve !== own.namedCurve) no('InvalidAccessError', 'The public parameter is not fit for the key');
+      const b = await one('curve-agree', curveOf(own), k, raw(p)); if (bits === null) return b; const n = Math.ceil(bits / 8); if (n > b.length) no('OperationError', 'The length provided for the derived bits is too large'); const out = b.slice(0, n); if (bits % 8) out[n - 1] &= 0xFF << 8 - bits % 8; return out;
+    }
+    if (bits === null || bits % 8) no('OperationError', 'The length must be a multiple of 8'); if (a.name === 'PBKDF2') { if (!a.iterations) no('OperationError', 'PBKDF2 requires iterations > 0'); return one('pbkdf2', a.hash.name, k, a.salt, a.iterations, bits / 8); } return one('hkdf', a.hash.name, k, a.salt, a.info, bits / 8);
+  };
+  const lengthOf = a => { if (a.name === 'HKDF' || a.name === 'PBKDF2') return null; if (a.name === 'HMAC') { if (a.length === undefined) return HASHES[a.hash.name]; if (!a.length) throw new TypeError('HMAC length must not be 0'); return a.length; } if (![128, 192, 256].includes(a.length)) no('OperationError', 'AES key length must be 128, 192 or 256 bits'); return a.length; };
+  const fits = (a, key, usage) => { if (a.name !== key.algorithm.name) no('InvalidAccessError', 'key.algorithm does not match that of operation'); if (!key.usages.includes(usage)) no('InvalidAccessError', `key.usages does not permit this operation`); };
+  const keyed = k => { if (!(k instanceof CryptoKey)) throw new TypeError("parameter is not of type 'CryptoKey'."); return k; };
+  const first = (whats, a) => { let bad; for (const w of whats) try { return normal(w, a); } catch (e) { bad = bad || e; if (e.name !== 'NotSupportedError') throw e; } throw bad; };
+  const jwk = data => { if (Object(data) !== data || data instanceof ArrayBuffer || ArrayBuffer.isView(data)) throw new TypeError('Key data must be an object for JWK import'); const j = {}; for (const k of ['alg', 'crv', 'd', 'dp', 'dq', 'e', 'ext', 'k', 'key_ops', 'kty', 'n', 'oth', 'p', 'q', 'qi', 'use', 'x', 'y']) { const v = data[k]; if (v !== undefined) j[k] = k === 'ext' ? !!v : k === 'key_ops' || k === 'oth' ? [...v] : `${v}`; } return j; };
+  // Another page may have taken the bytes away in the meantime.
+  const taken = b => b.length ? b.slice() : new Uint8Array();
+  class SubtleCrypto {
+    constructor(k) { if (k !== S) illegal(); }
+    async digest(a, data) { need(arguments, 2); data = bytes(data, 'data'); const { name } = normal('digest', a); return (await one('digest', name, taken(data))).buffer; }
+    async encrypt(a, key, data) { need(arguments, 3); data = bytes(data, 'data'); keyed(key); a = normal('encrypt', a); fits(a, key, 'encrypt'); return (await crypt(true, a, key, taken(data))).buffer; }
+    async decrypt(a, key, data) { need(arguments, 3); data = bytes(data, 'data'); keyed(key); a = normal('decrypt', a); fits(a, key, 'decrypt'); return (await crypt(false, a, key, taken(data))).buffer; }
+    async sign(a, key, data) { need(arguments, 3); data = bytes(data, 'data'); keyed(key); a = normal('sign', a); fits(a, key, 'sign'); return (await signed(a, key, taken(data))).buffer; }
+    async verify(a, key, sign, data) { need(arguments, 4); sign = bytes(sign, 'signature'); data = bytes(data, 'data'); keyed(key); a = normal('verify', a); fits(a, key, 'verify'); return proves(a, key, taken(sign), taken(data)); }
+    async generateKey(a, extractable, usages) { need(arguments, 3); usages = usagesOf(usages); return generate(normal('generateKey', a), !!extractable, usages); }
+    async importKey(format, data, a, extractable, usages) { need(arguments, 5); format = formatOf(format); data = format === 'jwk' ? jwk(data) : bytes(data, 'keyData'); usages = usagesOf(usages); a = normal('importKey', a); return importKey(format, format === 'jwk' ? data : taken(data), a, !!extractable, usages); }
+    async exportKey(format, key) { need(arguments, 2); format = formatOf(format); keyed(key); if (/^(HKDF|PBKDF2)$/.test(key.algorithm.name)) no('NotSupportedError', 'The operation is not supported'); if (!key.extractable) no('InvalidAccessError', 'key is not extractable'); return exportKey(format, key); }
+    async deriveBits(a, key, length = null) { need(arguments, 2); keyed(key); if (length !== null) length = long(length, 'length'); a = normal('deriveBits', a); fits(a, key, 'deriveBits'); return (await derive(a, key, length)).buffer; }
+    async deriveKey(a, key, to, extractable, usages) { need(arguments, 5); keyed(key); usages = usagesOf(usages); a = normal('deriveBits', a); const kind = normal('importKey', to), n = normal('get key length', to); fits(a, key, 'deriveKey'); return importKey('raw', await derive(a, key, lengthOf(n)), kind, !!extractable, usages); }
+    async wrapKey(format, key, by, a) { need(arguments, 4); format = formatOf(format); keyed(key); keyed(by); a = first(['wrapKey', 'encrypt'], a); fits(a, by, 'wrapKey'); if (!key.extractable) no('InvalidAccessError', 'key is not extractable'); const k = await exportKey(format, key); return (await crypt(true, a, by, format === 'jwk' ? new TextEncoder().encode(JSON.stringify(k)) : new Uint8Array(k))).buffer; }
+    async unwrapKey(format, data, by, a, to, extractable, usages) {
+      need(arguments, 7); format = formatOf(format); data = bytes(data, 'wrappedKey'); keyed(by); usages = usagesOf(usages); a = first(['unwrapKey', 'decrypt'], a); to = normal('importKey', to); fits(a, by, 'unwrapKey'); let k = await crypt(false, a, by, taken(data));
+      if (format === 'jwk') { try { k = jwk(JSON.parse($.decode(k, 'utf-8', false))); } catch { no('DataError', 'The wrapped key is not valid JSON'); } } return importKey(format, k, to, !!extractable, usages);
+    }
+  }
+  tagged(SubtleCrypto);
+  return { CryptoKey, SubtleCrypto, subtle: new SubtleCrypto(S), pack: v => v instanceof CryptoKey ? [v.type, v.extractable, v.algorithm, v.usages, raw(v)] : null, unpack: d => new CryptoKey(S, ...d) };
+};
+let keyRing = null;
+
+// ---- Service workers and their store ----
+
+// Most pages need nothing of this, so it is only made when somebody asks.
+const onDemand = (make, names) => { let kit = null; const get = k => { if (!kit) { kit = make(); for (const n in kit) if (names.includes(n)) hidden(window, n, kit[n]); } return kit[k]; }; for (const k of names) Object.defineProperty(window, k, { get: () => get(k), set: v => { hidden(window, k, v); }, configurable: true, enumerable: false }); get.used = () => kit !== null; return get; };
+const cacheKit = () => {
+  let base = null;
+  const FOLDER = '\0caches';
+  const opened = () => base || (base = new Promise((ok, no) => {
+    const q = indexedDB.open(FOLDER, 1); q.onerror = () => { base = null; no(q.error); }; q.onsuccess = () => ok(q.result);
+    q.onupgradeneeded = () => { const d = q.result; d.createObjectStore('names', { autoIncrement: true }).createIndex('name', 'name'); const e = d.createObjectStore('entries', { autoIncrement: true }); e.createIndex('all', 'c'); e.createIndex('url', ['c', 'u']); e.createIndex('plain', ['c', 'p']); d.createObjectStore('bodies'); };
+  }));
+  const wait = q => new Promise((ok, no) => { q.onsuccess = () => ok(q.result); q.onerror = () => no(q.error); });
+  // Runs `f` with the tables; the result counts once everything is written.
+  const change = async (mode, f) => { const t = (await opened()).transaction(['names', 'entries', 'bodies'], mode), over = new Promise((ok, no) => { t.oncomplete = ok; t.onabort = () => no(t.error || new DOMException('The operation was aborted.', 'AbortError')); }); quiet(over); const x = await f(t.objectStore('names'), t.objectStore('entries'), t.objectStore('bodies')); if (mode === 'readwrite') await over; return x; };
+  const plain = u => u.replace(/#.*$/, ''), pathOf = u => plain(u).replace(/\?.*$/, '');
+  const toRequest = q => q instanceof Request ? q : new Request(q);
+  const pairs = h => { const l = []; for (let i = 0; i < h.length; i += 2) l.push([h[i], h[i + 1]]); return l; };
+  const fits = (e, q, o) => {
+    if (o.ignoreVary) return true; const h = pairs(e.r[5]), all = h.filter(([k]) => k === 'vary').flatMap(([, v]) => v.split(',')).map(v => v.trim().toLowerCase()).filter(Boolean);
+    const own = new Headers(pairs(e.h)); return all.every(k => k !== '*' && own.get(k) === q.headers.get(k));
+  };
+  // Numbers and contents of all that fits, in the order in which it came.
+  const find = async (entries, id, q, o) => {
+    const any = q === undefined; if (!any && q.method !== 'GET' && !o.ignoreMethod) return [];
+    const index = entries.index(any ? 'all' : o.ignoreSearch ? 'plain' : 'url'), key = any ? id : [id, o.ignoreSearch ? pathOf(q.url) : plain(q.url)];
+    const [keys, values] = await Promise.all([wait(index.getAllKeys(key)), wait(index.getAll(key))]);
+    return keys.map((k, i) => [k, values[i]]).filter(([, e]) => any || fits(e, q, o)).sort((a, b) => a[0] - b[0]);
+  };
+  const answerOf = async ([k, e], bodies) => { const [type, url, redirected, status, statusText, headers] = e.r, b = e.b ? await wait(bodies.get(k)) : null; return newResponse({ type, url, redirected, status, statusText, headers: new Headers(pairs(headers)) }, b ? new Uint8Array(b) : null, 'immutable'); };
+  const requestOf = e => { const q = new Request(e.u); Object.assign(q[FACTS], e.f, { url: e.u, method: e.m }); const h = new Headers(pairs(e.h)); h[GUARD] = 'immutable'; q[FACTS].headers = h; return q; };
+  const wishesOf = o => { o = dictionary(o, 'options'); return { ignoreSearch: !!o.ignoreSearch, ignoreMethod: !!o.ignoreMethod, ignoreVary: !!o.ignoreVary, cacheName: o.cacheName === undefined ? undefined : String(o.cacheName) }; };
+  const ready = async (id, q, a) => {
+    const f = a[FACTS], u = plain(q.url); if (!/^https?:/i.test(q.url)) throw new TypeError(`Failed to execute 'put' on 'Cache': Request scheme '${q.url.split(':')[0]}' is unsupported`);
+    if (q.method !== 'GET') throw new TypeError(`Failed to execute 'put' on 'Cache': Request method '${q.method}' is unsupported`); if (f.status === 206) throw new TypeError("Failed to execute 'put' on 'Cache': Partial response (status code 206) is unsupported");
+    if ((a.headers.get('vary') || '').split(',').some(v => v.trim() === '*')) throw new TypeError("Failed to execute 'put' on 'Cache': Vary header contains *"); if (a[BODY] !== null && isTaken(a)) throw new TypeError("Failed to execute 'put' on 'Cache': Response body is already used");
+    const b = a[BODY] === null ? null : await consume(a, Response, x => x), { mode, credentials, cache, redirect, referrer, referrerPolicy, integrity, destination } = q[FACTS];
+    return [{ c: id, u, p: pathOf(u), m: 'GET', h: Headers.raw(q.headers).flat(), f: { mode, credentials, cache, redirect, referrer, referrerPolicy, integrity, destination }, r: [f.type, f.url, f.redirected, f.status, f.statusText, Headers.raw(f.headers).flat()], b: b !== null }, b, q];
+  };
+  const store = all => change('readwrite', async (names, entries, bodies) => { for (const [e, b, q] of all) { for (const [k] of await find(entries, e.c, q, {})) { entries.delete(k); bodies.delete(k); } const k = await wait(entries.add(e)); if (b) bodies.add(b.byteLength === b.buffer.byteLength ? b.buffer : b.slice().buffer, k); } });
+  const ID = Symbol('cache');
+  class Cache {
+    constructor(k, id) { if (k !== S) illegal(); hidden(this, ID, id); }
+    async match(q, o) { need(arguments, 1); o = wishesOf(o); q = toRequest(q); return change('readonly', async (n, entries, bodies) => { const [first] = await find(entries, this[ID], q, o); return first && answerOf(first, bodies); }); }
+    async matchAll(q, o) { o = wishesOf(o); q = q === undefined ? q : toRequest(q); return change('readonly', async (n, entries, bodies) => Object.freeze(await Promise.all((await find(entries, this[ID], q, o)).map(e => answerOf(e, bodies))))); }
+    async add(q) { need(arguments, 1); return this.addAll([q]); }
+    async addAll(list) {
+      need(arguments, 1); const all = [...list].map(toRequest); for (const q of all) if (!/^https?:/i.test(q.url) || q.method !== 'GET') throw new TypeError("Failed to execute 'addAll' on 'Cache': Request scheme or method is unsupported");
+      const stop = new AbortController(); let got;
+      try { got = await Promise.all(all.map(async q => { const a = await fetch(q, { signal: q.signal.aborted ? q.signal : AbortSignal.any([q.signal, stop.signal]) }); if (a.type === 'error' || a.type !== 'opaque' && !a.ok || a.status === 206) throw new TypeError("Failed to execute 'addAll' on 'Cache': Request failed"); return ready(this[ID], q, a); })); } catch (e) { stop.abort(); throw e; }
+      for (let i = 0; i < got.length; i++) for (let j = 0; j < i; j++) if (got[i][0].u === got[j][0].u && fits(got[j][0], got[i][2], {})) throw new DOMException("Failed to execute 'addAll' on 'Cache': duplicate requests", 'InvalidStateError');
+      await store(got);
+    }
+    async put(q, a) { need(arguments, 2); q = toRequest(q); if (!(a instanceof Response)) throw new TypeError("Failed to execute 'put' on 'Cache': parameter 2 is not of type 'Response'."); await store([await ready(this[ID], q, a)]); }
+    async delete(q, o) { need(arguments, 1); o = wishesOf(o); q = toRequest(q); return change('readwrite', async (n, entries, bodies) => { const all = await find(entries, this[ID], q, o); for (const [k] of all) { entries.delete(k); bodies.delete(k); } return all.length > 0; }); }
+    async keys(q, o) { o = wishesOf(o); q = q === undefined ? q : toRequest(q); return change('readonly', async (n, entries) => Object.freeze((await find(entries, this[ID], q, o)).map(e => requestOf(e[1])))); }
+  }
+  const idOf = async (names, name) => wait(names.index('name').getKey(name));
+  class CacheStorage {
+    constructor(k) { if (k !== S) illegal(); }
+    async open(name) { need(arguments, 1); name = String(name); return new Cache(S, await change('readwrite', async names => await idOf(names, name) || wait(names.add({ name })))); }
+    async has(name) { need(arguments, 1); name = String(name); return change('readonly', async names => await idOf(names, name) !== undefined); }
+    async delete(name) { need(arguments, 1); name = String(name); return change('readwrite', async (names, entries, bodies) => { const id = await idOf(names, name); if (id === undefined) return false; names.delete(id); for (const k of await wait(entries.index('all').getAllKeys(id))) { entries.delete(k); bodies.delete(k); } return true; }); }
+    async keys() { return change('readonly', async names => (await wait(names.getAll())).map(n => n.name)); }
+    async match(q, o) {
+      need(arguments, 1); o = wishesOf(o); q = toRequest(q);
+      return change('readonly', async (names, entries, bodies) => { const all = await wait(names.getAllKeys()), called = await wait(names.getAll()); for (let i = 0; i < all.length; i++) if (o.cacheName === undefined || called[i].name === o.cacheName) { const [first] = await find(entries, all[i], q, o); if (first) return answerOf(first, bodies); } return undefined; });
+    }
+  }
+  tagged(Cache); tagged(CacheStorage);
+  return { Cache, CacheStorage, caches: new CacheStorage(S) };
+};
+const serviceKit = () => {
+  const OF = Symbol('service'), workers = new Map(), places = new Map();
+  class ServiceWorker extends EventTarget {
+    constructor(k, [id, url, state]) { super(); if (k !== S) illegal(); hidden(this, OF, { id, url, state }); }
+    get scriptURL() { return this[OF].url; } get state() { return this[OF].state; }
+    postMessage(m, transfer) { need(arguments, 1); $.toService(this[OF].id, packed(m, transfer)); }
+  }
+  handlers(ServiceWorker.prototype, 'statechange error');
+  const workerOf = l => { if (!l) return null; let w = workers.get(l[0]); if (!w) workers.set(l[0], w = new ServiceWorker(S, l)); return w; };
+  class NavigationPreloadManager { async enable() {} async disable() {} async setHeaderValue() {} async getState() { return { enabled: false, headerValue: 'true' }; } }
+  class ServiceWorkerRegistration extends EventTarget {
+    #preload;
+    constructor(k, id, scope) { super(); if (k !== S) illegal(); hidden(this, OF, { id, scope, slots: [null, null, null] }); }
+    get installing() { return this[OF].slots[0]; } get waiting() { return this[OF].slots[1]; } get active() { return this[OF].slots[2]; } get scope() { return this[OF].scope; }
+    get updateViaCache() { return 'imports'; } get navigationPreload() { return this.#preload || (this.#preload = new NavigationPreloadManager()); }
+    async unregister() { return $.unregister(this[OF].id); }
+    update() { return new Promise((ok, no) => $.updateService(this[OF].id, (name, why) => { look(); if (name) no(failed(name, why)); else ok(this); })); }
+    getNotifications() { return Promise.resolve([]); } showNotification() { return Promise.reject(new TypeError("Failed to execute 'showNotification' on 'ServiceWorkerRegistration': No notification permission has been granted for this origin.")); }
+  }
+  handlers(ServiceWorkerRegistration.prototype, 'updatefound');
+  const failed = (name, why) => name === 'TypeError' ? new TypeError(why) : new DOMException(why, name);
+  // Pages learn of every change with a message, so that they see one after the other. The workers themselves have to look.
+  let known = [], control = null, version = -1;
+  const apply = ([v, by, all]) => {
+    version = v; const fresh = !!$.worker && $.worker[3];
+    known = all.map(([id, scope, ...slots]) => { let g = places.get(id); if (!g) places.set(id, g = new ServiceWorkerRegistration(S, id, scope)); g[OF].slots = slots.map(l => { const w = workerOf(l); if (fresh && w) w[OF].state = l[2]; return w; }); return g; });
+    for (const g of places.values()) if (!known.includes(g)) g[OF].slots = [null, null, null]; control = by === null ? null : workers.get(by) || null;
+  };
+  const look = () => { if (version < 0 || $.worker && $.worker[3]) apply($.services()[0]); return [known, control, $.worker && $.worker[3] ? $.services()[1] : null]; };
+  const placeOf = (all, u) => all.filter(g => u.startsWith(g.scope)).sort((a, b) => b.scope.length - a.scope.length)[0];
+  class ServiceWorkerContainer extends EventTarget {
+    #ready; #waiting = []; #open = false;
+    constructor(k) { super(); if (k !== S) illegal(); hidden(this, OF, { by: look()[1], give: b => { if (this.#open) this.#take(b); else this.#waiting.push(b); }, wake: null }); if (doc.readyState !== 'loading') this.startMessages(); else doc.addEventListener('DOMContentLoaded', () => this.startMessages()); }
+    #take([w, b]) { const [data, ports] = unpacked(b); dispatch(this, trust(new MessageEvent('message', { data, ports, origin: location.origin, source: w })), true); }
+    get controller() { return look()[1]; }
+    get ready() { return this.#ready || (this.#ready = new Promise(ok => { const f = this[OF].wake = () => { const g = placeOf(look()[0], doc.URL); if (g && g.active && /^activ/.test(g.active.state)) { this[OF].wake = null; ok(g); } }; f(); })); }
+    register(script, o) {
+      if (!arguments.length) return Promise.reject(new TypeError("Failed to execute 'register' on 'ServiceWorkerContainer': 1 argument required, but only 0 present."));
+      return new Promise((ok, no) => {
+        o = dictionary(o, 'options'); const u = $.url(String(script), doc.baseURI), scope = o.scope === undefined ? null : $.url(String(o.scope), doc.baseURI); if (!u || o.scope !== undefined && !scope) throw new TypeError("Failed to register a ServiceWorker: The address is invalid.");
+        if (o.type !== undefined) oneOf(o.type, 'type', ['classic', 'module']); for (const p of [u, scope]) if (p && (!/^https?:/.test(p[0]) || /%2f|%5c/i.test(p[0].replace(/[?#].*$/, '')))) throw new TypeError("Failed to register a ServiceWorker: The URL protocol or path is not supported.");
+        $.registerService(plainOf(u[0]), scope && plainOf(scope[0]), o.type === 'module', (id, name, why) => { if (id === null) no(failed(name, `Failed to register a ServiceWorker for scope ('${scope ? scope[0] : u[0].replace(/[^/]*$/, '')}') with script ('${u[0]}'): ${why}`)); else { look(); ok(places.get(id)); } });
+      });
+    }
+    async getRegistration(u = '') { const p = $.url(String(u), doc.baseURI); if (!p) throw new TypeError('Invalid URL'); if (p[1] !== location.origin) throw new DOMException("Failed to get a ServiceWorkerRegistration: The origin of the provided documentURL does not match the current origin.", 'SecurityError'); return placeOf(look()[0], plainOf(p[0])); }
+    async getRegistrations() { return look()[0]; }
+    startMessages() { if (this.#open) return; this.#open = true; const all = this.#waiting; this.#waiting = []; all.forEach(b => this.#take(b)); }
+  }
+  const plainOf = u => u.replace(/#.*$/, '');
+  handlers(ServiceWorkerContainer.prototype, 'controllerchange messageerror');
+  accessor(ServiceWorkerContainer.prototype, 'onmessage', function () { return handlerOf(this, 'message'); }, function (f) { if (!this[HANDLERS]) hidden(this, HANDLERS, {}); this[HANDLERS].onmessage = f; $.listens('message'); this.startMessages(); });
+  let container = null; look();
+  $.serviceNews = (id, state, seen) => {
+    if (seen[0] <= version) return; apply(seen); const all = known, by = control, w = workers.get(id);
+    if (w && state) { w[OF].state = state; if (state === 'installing') { const g = all.find(g => g.installing === w); if (g) dispatch(g, trust(new Event('updatefound')), true); } else dispatch(w, trust(new Event('statechange')), true); }
+    if (container) { const c = container[OF]; if (c.by !== by) { c.by = by; dispatch(container, trust(new Event('controllerchange')), true); } if (c.wake) c.wake(); }
+  };
+  [ServiceWorker, NavigationPreloadManager, ServiceWorkerRegistration, ServiceWorkerContainer].forEach(c => tagged(c));
+  return { ServiceWorker, NavigationPreloadManager, ServiceWorkerRegistration, ServiceWorkerContainer, serviceWorker: () => container || (container = new ServiceWorkerContainer(S)), deliver: (id, b) => { const c = container || (container = new ServiceWorkerContainer(S)); look(); c[OF].give([workers.get(id) || null, b]); }, workerById: id => { look(); return workers.get(id) || null; }, look, places };
+};
+let service = null;
+if ($.secure) {
+  keyRing = onDemand(keyKit, ['CryptoKey', 'SubtleCrypto']); getters(Crypto.prototype, { subtle: () => keyRing('subtle') });
+  onDemand(cacheKit, ['Cache', 'CacheStorage', 'caches']); service = onDemand(serviceKit, ['ServiceWorker', 'NavigationPreloadManager', 'ServiceWorkerRegistration', 'ServiceWorkerContainer']);
+  if (!$.worker) getters(Navigator.prototype, { serviceWorker: () => service('serviceWorker')() });
+}
+$.serviceNews = () => {};
+
 // ---- Workers ----
+
+// The world of a service worker.
+const serveOthers = WorkerGlobalScope => {
+  class ServiceWorkerGlobalScope extends WorkerGlobalScope {}
+  handlers(ServiceWorkerGlobalScope.prototype, 'install activate fetch message messageerror push notificationclick notificationclose sync periodicsync');
+  Object.setPrototypeOf(window, ServiceWorkerGlobalScope.prototype); delete window.postMessage; delete window.close; delete window.name; delete window.XMLHttpRequest;
+  const LIFE = Symbol('life'), life = e => e[LIFE];
+  class ExtendableEvent extends Event {
+    constructor(type, o) { super(type, o); hidden(this, LIFE, { open: 0, bad: false, live: false, busy: false, done: null }); }
+    waitUntil(p) {
+      need(arguments, 1); const l = life(this); if (!l.live || !l.open && !l.busy) throw new DOMException("Failed to execute 'waitUntil' on 'ExtendableEvent': The event handler is already finished and no extend lifetime promises are outstanding.", 'InvalidStateError');
+      l.open++; const over = ok => { if (!ok) l.bad = true; Promise.resolve().then(() => { if (!--l.open && !l.busy) l.done(!l.bad); }); }; Promise.resolve(p).then(() => over(true), () => over(false));
+    }
+  }
+  class InstallEvent extends ExtendableEvent { async addRoutes() {} }
+  class FetchEvent extends ExtendableEvent {
+    #answer = null;
+    constructor(type, o) { super(type, o); o = dictionary(o, 'eventInitDict'); if (!(o.request instanceof Request)) throw new TypeError("Failed to construct 'FetchEvent': Failed to read the 'request' property from 'FetchEventInit': Required member is undefined."); const { request, clientId = '', resultingClientId = '', replacesClientId = '', preloadResponse = Promise.resolve(undefined), handled } = o; for (const [k, v] of Object.entries({ request, clientId, resultingClientId, replacesClientId, preloadResponse, handled: handled || new Promise(() => {}), isReload: false })) Object.defineProperty(this, k, { value: v, enumerable: true, configurable: true }); }
+    static answer(e) { return e.#answer; }
+    respondWith(p) { need(arguments, 1); if (!life(this).busy) throw new DOMException("Failed to execute 'respondWith' on 'FetchEvent': The event has already been responded to or dispatched.", 'InvalidStateError'); if (this.#answer) throw new DOMException("Failed to execute 'respondWith' on 'FetchEvent': The event has already been responded to.", 'InvalidStateError'); this.stopImmediatePropagation(); this.#answer = Promise.resolve(p); this.waitUntil(this.#answer); }
+  }
+  class ExtendableMessageEvent extends ExtendableEvent { constructor(type, o) { super(type, o); o = dictionary(o, 'eventInitDict'); const { data = null, origin = '', lastEventId = '', source = null, ports = [] } = o; for (const [k, v] of Object.entries({ data, origin, lastEventId, source, ports: Object.freeze([...ports]) })) Object.defineProperty(this, k, { value: v, enumerable: true, configurable: true }); } }
+  // Tells the event to everybody, and what came out of it once it is over.
+  const run = e => new Promise(ok => { const l = life(e); l.done = ok; l.live = l.busy = true; $.busy(true); dispatch(window, trust(e), true); $.jobs(); l.busy = false; if (!l.open) ok(!l.bad); }).then(ok => { life(e).live = false; $.busy(false); return ok; });
+  const whole = async (r, q) => {
+    if (!(r instanceof Response)) throw new TypeError('an object that was not a Response was passed to respondWith().'); const { type, url, redirected, status, statusText, headers } = r[FACTS];
+    if (type === 'error' || type === 'opaque' && q.mode !== 'no-cors' || type === 'opaqueredirect' && q.redirect !== 'manual') throw new TypeError(`a response of type '${type}' was passed to respondWith().`); if (r[BODY] !== null && isTaken(r)) throw new TypeError('the body of the response is already used.');
+    const b = r[BODY] === null ? null : await consume(r, Response, x => x); return [status, statusText, url || q.url, redirected, Headers.raw(headers).flat(), type, b];
+  };
+  $.serve = async (ticket, kind, url, method, headers, body, mode, destination, client, referrer) => {
+    if (kind !== 'fetch') { const ok = await run(kind === 'install' ? new InstallEvent('install') : new ExtendableEvent('activate')); $.served(ticket, ok ? [200, '', 'about:blank', false, [], '', null] : 'failed'); return; }
+    let handled, not; const h = new Headers(); for (let i = 0; i < headers.length; i += 2) h.append(headers[i], headers[i + 1]); h[GUARD] = 'immutable';
+    const request = new Request(url, { method, ...body && !/^(GET|HEAD)$/.test(method) ? { body: new Uint8Array(body) } : {} }); Object.assign(request[FACTS], { mode, destination, referrer, headers: h, redirect: mode === 'navigate' ? 'manual' : 'follow', credentials: mode === 'navigate' || mode === 'no-cors' ? 'include' : 'same-origin' });
+    const e = new FetchEvent('fetch', { request, cancelable: true, clientId: client ? String(client) : '', handled: new Promise((ok, no) => { handled = ok; not = no; }) }); quiet(e.handled);
+    const over = run(e), answer = FetchEvent.answer(e);
+    if (!answer) { $.served(ticket, e.defaultPrevented ? 'The service worker prevented the request.' : null); handled(); return; }
+    try { const all = await whole(await answer, request); $.served(ticket, all); handled(); } catch (x) { $.log('error', `The FetchEvent for "${url}" resulted in a network error response: ${x && x.message || x}`); $.served(ticket, `The service worker failed: ${x && x.message || x}`); not(x); }
+    await over;
+  };
+  const CLIENT = Symbol('client');
+  class Client { constructor(k, id, url, type) { if (k !== S) illegal(); hidden(this, CLIENT, id); Object.assign(this, { id: String(id), url, type, frameType: type === 'window' ? 'top-level' : 'none' }); } postMessage(m, transfer) { need(arguments, 1); $.toClient(this[CLIENT], packed(m, transfer)); } }
+  class WindowClient extends Client { get visibilityState() { return 'visible'; } get focused() { return false; } focus() { return Promise.reject(new DOMException('Not allowed to focus a window.', 'InvalidAccessError')); } navigate() { return Promise.reject(new TypeError('Cannot navigate this client.')); } }
+  const clientOf = ([id, url, , page]) => page ? new WindowClient(S, id, url, 'window') : new Client(S, id, url, 'worker');
+  class Clients {
+    constructor(k) { if (k !== S) illegal(); }
+    async get(id) { const c = $.clients().find(c => String(c[0]) === String(id)); return c && clientOf(c); }
+    async matchAll(o) { const { includeUncontrolled = false, type = 'window' } = dictionary(o, 'options'); oneOf(type, 'type', ['window', 'worker', 'sharedworker', 'all']); return Object.freeze($.clients().filter(c => (includeUncontrolled || c[2]) && (type === 'all' || type === (c[3] ? 'window' : 'worker'))).map(clientOf)); }
+    async claim() { $.claim(); }
+    openWindow() { return Promise.reject(new DOMException('Not allowed to open a window.', 'InvalidAccessError')); }
+  }
+  $.fromClient = (id, b) => { const [data, ports] = unpacked(b), c = $.clients().find(c => c[0] === id); void run(new ExtendableMessageEvent('message', { data, ports, origin: location.origin, source: c ? clientOf(c) : null })); };
+  const others = new Clients(S), own = () => { const [all, , id] = service('look')(); return [all.find(g => [g.installing, g.waiting, g.active].some(w => w && w === service('workerById')(id))), service('workerById')(id)]; };
+  getters(ServiceWorkerGlobalScope.prototype, { clients: () => others, registration: () => own()[0], serviceWorker: () => own()[1] });
+  define('skipWaiting', async () => { $.skipWaiting(); });
+  [ServiceWorkerGlobalScope, ExtendableEvent, InstallEvent, FetchEvent, ExtendableMessageEvent, Client, WindowClient, Clients].forEach(c => { tagged(c); expose(c); });
+};
 
 if ($.worker) {
   // A worker has no document. What scripts may see of the rest is listed here.
-  const keep = new Set('AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' '));
+  const keep = new Set('CryptoKey SubtleCrypto Cache CacheStorage caches ServiceWorker NavigationPreloadManager ServiceWorkerRegistration ServiceWorkerContainer AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' '));
   for (const k of Object.getOwnPropertyNames(window)) if (!$.before.has(k) && !keep.has(k) && !k.startsWith('IDB')) delete window[k];
   class WorkerGlobalScope extends EventTarget { constructor() { super(); illegal(); } }
   class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}
@@ -4516,7 +4905,7 @@ if ($.worker) {
   class WorkerNavigator {}
   handlers(WorkerGlobalScope.prototype, 'error languagechange offline online rejectionhandled unhandledrejection');
   handlers(DedicatedWorkerGlobalScope.prototype, 'message messageerror');
-  Object.setPrototypeOf(window, DedicatedWorkerGlobalScope.prototype);
+  if (!$.worker[3]) Object.setPrototypeOf(window, DedicatedWorkerGlobalScope.prototype);
   Object.setPrototypeOf(Navigator.prototype, WorkerNavigator.prototype);
   const [address, name, module] = $.worker, place = $.url(address, 'about:blank') || [address, '', '', '', '', '', '', '', '', ''];
   const where = new WorkerLocation();
@@ -4526,9 +4915,10 @@ if ($.worker) {
   define('postMessage', (m, transfer) => $.toParent(packed(m, transfer), false));
   define('close', () => { $.leave(); });
   define('importScripts', (...all) => { if (module) throw new TypeError("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts()."); for (const u of all.map(u => { const p = $.url(String(u), /^(blob|data):/.test(address) ? doc.baseURI : address); if (!p) throw new DOMException(`The URL '${u}' is invalid.`, 'SyntaxError'); return p[0]; })) $.importNow(u); });
-  [WorkerGlobalScope, DedicatedWorkerGlobalScope, WorkerLocation, WorkerNavigator].forEach(c => { tagged(c); expose(c); });
+  if ($.worker[3]) serveOthers(WorkerGlobalScope);
+  [WorkerGlobalScope, ...$.worker[3] ? [] : [DedicatedWorkerGlobalScope], WorkerLocation, WorkerNavigator].forEach(c => { tagged(c); expose(c); });
   const begin = () => { const all = early; early = null; for (const b of all) $.received('me', 0, b); };
-  $.importScript = u => { const f = (0, eval)('u => import(u)'); f(u).then(begin, x => { report(x); begin(); }); };
+  $.importScript = u => { const f = (0, eval)('u => import(u)'); f(u).then(() => { $.moduleBegan(false); begin(); }, x => { $.moduleBegan(true); report(x); begin(); }); };
   $.begun = begin;
 }
 })

@@ -288,7 +288,18 @@ szálon (1%-ért 28 MB).
   `TransformStream`, `fetch` (`Headers`, `Request`, `Response`, átirányítás, `Referer`, a más webhelyektől kapott engedélyek
   megjegyzése), `XMLHttpRequest`, `EventSource`, `CompressionStream`, `navigator.userActivation`. A stíluslapok szabályai
   olvashatók és módosíthatók (`CSSRule` és társai, `MediaList`), az űrlapok minden szabálya ellenőrzött (`ValidityState`).
-- **Hiányzik még, külön lépésként:** `WebAssembly`, a `crypto.subtle` titkosító függvényei.
+- **`<iframe>`:** az azonos eredetű keret ugyanabban a folyamatban, de külön „világban” él; minden más keret saját folyamatot és
+  a körülvevő webhelyhez kötött, külön sütiket és tárolót kap. A képet a böngésző rakja össze.
+- **Kijelölés:** a szkript látja és módosíthatja (`Selection`, `Range`), a vágólap `copy`/`cut` eseményeivel együtt.
+- **XML:** saját olvasó és író, névterek, `DOMParser`, `XMLSerializer`; az XHTML-, SVG- és XML-oldalak valódi XML-ként nyílnak meg.
+- **Service worker** (`services.rs`): a webhely folyamatában, saját szálon fut, és 20 tétlen másodperc után leáll. A böngésző csak
+  akkor kérdezi meg, ha a webhely valóban telepített ilyet. A `caches` tároló a saját adatbázisunkra épül.
+- **`crypto.subtle`** (`crypto.rs`): az összes szabványos művelet. Maguk a titkosítások abból a könyvtárból jönnek, amely a
+  kapcsolatokat is védi (`aws-lc`): saját titkosítót írni veszélyes volna.
+- **`WebAssembly`** (`crates/js/src/wasm`): saját beolvasó, ellenőrző, futtató és gépikód-készítő (a JavaScriptéhez hasonlóan a
+  Cranelift háttérre). Egy függvény csak az első hívásakor fordul le, a várhatóan következőket háttérszálak készítik; a modult és a
+  kódját egy webhely összes lapja és szála közösen használja. A memória határát a processzor őrzi, ezért futás közben nem kell
+  ellenőrizni. Hiányzik: a szemétgyűjtött típusok (WasmGC), a közös memóriájú szálak és a JSPI.
 - **WebGL** külön döntés: a videókártya nélkül lassú volna, a hardveres dekódolás folyamatára épülhet.
 
 **Mérés:** `test262` (a hivatalos tesztcsomag; a javaslatok nélkül 48 326 teszt), így futtatható:
@@ -318,9 +329,27 @@ tartozó tanúsítványt kér.
 | `fetch/api` | 2054 / 2268 |
 | `xhr` és `eventsource` | 1251 / 1495 |
 | `html/semantics/forms/constraints` | 903 / 920 |
+| `dom/ranges` | 37 988 / 37 998 |
+| `selection` | 33 682 / 33 913 |
+| `dom/nodes` | 12 572 / 13 939 (a többség elfogadás előtti javaslat) |
+| `service-workers/cache-storage` | 88 / 93 |
+| `WebCryptoAPI` (javaslatok nélkül) | 99% |
+| `wasm/core` | 186 587 / 188 426 (a hiány mind WasmGC) |
+| `wasm/jsapi` és `webapi` (javaslatokkal) | 1398 / 1575 |
 
 **Feltétel:** a hivatalos nyelvi tesztcsomag (test262) elfogadott szabványra vonatkozó részének legalább 99,9%-a átmegy, és egy másik webhelyről
 beágyazott videólejátszó működik.
+
+### 9/b. Második teljesítménykör
+
+Cél: a sebesség legalább a Chromiumé, a memória jóval alatta. A 0.9.2 kipróbálása után jelzett hibák, a kör után, ebben a
+sorrendben:
+
+- A rendes formátumú YouTube-videó pontosan 42 másodpercnél hibát ad.
+- A Steam oldala hosszú lefelé görgetésnél összeomlik (mérni: mennyi memória kell, és mi nő korlátlanul).
+- A betöltés gyorsult, de nem eléggé: megmérni, mennyit visz el ebből a kirajzolás.
+- Lassú a válasz a kattintásra (például a YouTube fogaskereke): a kattintástól a képig tartó idő mérése szakaszonként.
+- WebAssembly: gyors első fordítási fokozat a nagyon nagy programoknak (az esbuild 14 MB-ja 3,1 s, a Chromiumban 0,25 s).
 
 ### 10. Videó II.: minden formátum
 AV1, 10 bites VP9 és HDR (a képernyőhöz igazított színekkel), MP3, FLAC, WAV és Ogg (Opus, Vorbis).
@@ -395,8 +424,8 @@ tartja ébren.
 fájl nem tölthető fel; nincs HTTP-jelszóablak; a letöltés nem folytatható megszakadás után; külön elindított második
 ablak nem menti a sütiket.
 
-**Szkriptek:** nincs beágyazott oldal (`iframe`), WebGL, `SharedWorker`, service worker, `EventSource` és
-`transferControlToOffscreen`; más webhelyről engedéllyel (`crossorigin`) kért kép is lezárja a rajzvásznat; az élő
-listák (`childNodes`, `getElementsBy…`) pillanatfelvételek; a szkript nem látja, mit jelölt ki a felhasználó az oldalon;
-az `Intl` csak angolul és magyarul pontos; egy elrejtett dobozon belüli elem kiszámított
-stílusa (`getComputedStyle`) az alapérték; az előzményekhez mentett állapot az oldal újratöltésekor elvész.
+**Szkriptek:** nincs WebGL, `SharedWorker`, `transferControlToOffscreen`, szerkeszthető oldalrész (`contenteditable`), WasmGC, és a
+`window.open` nem ad vissza ablakot; más webhelyről engedéllyel (`crossorigin`) kért kép is lezárja a rajzvásznat; az `Intl`
+csak angolul és magyarul pontos; egy elrejtett dobozon belüli elem kiszámított stílusa (`getComputedStyle`) az alapérték; az
+előzményekhez mentett állapot az oldal újratöltésekor elvész. A nagyon nagy (10 MB feletti) WebAssembly-programok lassan
+indulnak: kell egy gyors első fordítási fokozat.

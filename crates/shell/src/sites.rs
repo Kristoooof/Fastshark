@@ -8,16 +8,17 @@
 use crate::frames::Arrival;
 use crate::os;
 use crate::proto::{
-    Answer, Call, FileJob, Hello, Kind, Open, Report, SocketAction, SocketEvent, TabInput, ToBrowser, ToSite,
+    Answer, Call, FileJob, Hello, Kind, Open, Report, Served, SocketAction, SocketEvent, TabInput, ToBrowser, ToSite,
 };
 use crate::shared::Picture;
 use crate::sound::Output;
+use crate::tab::Arrived;
 use crate::wire::{self, Blob};
 use fastshark_engine::depot::{FileAnswer, FileCall};
 use fastshark_engine::net::{self, Brake, Fetch, Flow, Request};
 use fastshark_engine::script::storage::{Storage, StoreAnswer, StoreCall};
 use fastshark_engine::socket::{self, Action, Connect, Line, Listener};
-use fastshark_engine::{Engine, STACK_SIZE, Url, cookies, store};
+use fastshark_engine::{Engine, STACK_SIZE, Url, cookies, services, store};
 use std::collections::{HashMap, HashSet};
 use std::io::BufReader;
 use std::path::PathBuf;
@@ -101,6 +102,8 @@ pub struct Site {
     /// Since when it has not answered.
     asked: Mutex<Option<Instant>>,
     reports: Mutex<HashMap<u64, SyncSender<Report>>>,
+    /// Who waits for a page of a service worker.
+    served: Mutex<HashMap<u64, SyncSender<Option<Served>>>>,
     /// Where the documents came from that it was given.
     origins: Mutex<HashSet<String>>,
     /// Bytes from WebSockets that it has not read yet.
@@ -290,6 +293,7 @@ impl Sites {
             gone: AtomicBool::new(false),
             asked: Mutex::new(None),
             reports: Mutex::default(),
+            served: Mutex::default(),
             origins: Mutex::default(),
             queued,
         });
@@ -308,6 +312,32 @@ impl Sites {
         };
         std::thread::Builder::new().name("site-in".into()).stack_size(1 << 20).spawn(move || ear.listen(from))?;
         Ok(site)
+    }
+
+    /// Asks the service worker for a page, if the site has any.
+    pub fn serve(&self, url: &Url, tab: u64, guest: Option<Guest>) -> Option<Arrived> {
+        if !services::is_allowed(url) || guest.as_ref().is_some_and(|g| g.alone) {
+            return None;
+        }
+        let origin = origin(url);
+        let place = guest.as_ref().map_or_else(|| origin.clone(), |g| format!("{origin}^{}", g.of));
+        let length = self.engine.depot.call(&place, FileCall::Length(services::FILE.into()));
+        if !matches!(length, FileAnswer::Number(1..)) {
+            return None;
+        }
+        let site = self.get_for(url, tab, guest).ok()?;
+        lock(&site.origins).insert(origin.clone());
+        let (id, (tx, rx)) = (self.next.fetch_add(1, Ordering::Relaxed), sync_channel(1));
+        lock(&site.served).insert(id, tx);
+        site.send(ToSite::Serve { id, url: url.clone() });
+        let page = rx.recv_timeout(Duration::from_secs(60));
+        lock(&site.served).remove(&id);
+        let page = page.ok()??;
+        // It may only speak for itself.
+        let mut at = if self::origin(&page.url) == origin { page.url } else { url.clone() };
+        at.set_fragment(url.fragment());
+        let body = Arc::new(page.body);
+        Some(Arrived { url: at, posted: false, status: page.status, content_type: page.content_type, body })
     }
 
     /// Hands a document over to its process.
@@ -430,6 +460,11 @@ impl Ear {
                 ToBrowser::Report { id, report } => {
                     if let Some(tx) = lock(&site.reports).remove(&id) {
                         let _ = tx.send(report);
+                    }
+                }
+                ToBrowser::Served { id, page } => {
+                    if let Some(tx) = lock(&site.served).remove(&id) {
+                        let _ = tx.send(page);
                     }
                 }
                 m => {

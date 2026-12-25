@@ -116,7 +116,7 @@ fn read_key(vm: &mut Vm, b: &mut &[u8], depth: u32) -> Option<Value> {
                 let (y, rest) = b.split_first()?;
                 *b = rest;
                 if *y == 0 {
-                    return Some(Value::Obj(vm.new_object(Proto::ArrayBuffer, Kind::Buffer(out))));
+                    return Some(Value::Obj(vm.new_object(Proto::ArrayBuffer, Kind::Buffer(out.into()))));
                 }
                 out.push(0);
             }
@@ -152,7 +152,7 @@ fn key(vm: &Vm, v: &Value) -> Key {
 }
 
 fn buffer(vm: &mut Vm, b: &[u8]) -> Value {
-    Value::Obj(vm.new_object(Proto::ArrayBuffer, Kind::Buffer(b.to_vec())))
+    Value::Obj(vm.new_object(Proto::ArrayBuffer, Kind::Buffer(b.to_vec().into())))
 }
 
 /// `[from, without it, to, without it]`
@@ -205,6 +205,7 @@ impl Drop for World {
         if let Some(t) = &self.tables {
             t.leave(self.number);
         }
+        self.engine.services.leave(&self.engine, self.number, &self.url);
     }
 }
 

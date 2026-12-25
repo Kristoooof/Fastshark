@@ -944,7 +944,7 @@ fn new_bytes(vm: &mut Vm, (bytes, _, failed): Decoded) -> Res {
         return Err(vm.syntax_error("the text is not valid"));
     }
     let n = bytes.len();
-    let b = vm.new_object(Proto::ArrayBuffer, Kind::Buffer(bytes));
+    let b = vm.new_object(Proto::ArrayBuffer, Kind::Buffer(bytes.into()));
     let t = vm.new_view(b, Element::U8, 0, Some(n));
     Ok(Value::Obj(vm.new_object(Proto::U8, Kind::Typed(t))))
 }

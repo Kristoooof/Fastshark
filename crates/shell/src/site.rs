@@ -5,8 +5,8 @@
 use crate::freeze;
 use crate::os;
 use crate::proto::{
-    self, Answer, Call, Cursor, FileJob, Framed, Frozen, Hello, Hole, Kind, Look, Mail, Open, Report, SocketAction,
-    SocketEvent, TabEvent, TabInput, ToBrowser, ToSite,
+    self, Answer, Call, Cursor, FileJob, Framed, Frozen, Hello, Hole, Kind, Look, Mail, Open, Report, Served,
+    SocketAction, SocketEvent, TabEvent, TabInput, ToBrowser, ToSite,
 };
 use crate::shared::Paper;
 use crate::sound::Ring;
@@ -30,7 +30,7 @@ use fastshark_engine::session::{Effect, Key, Modifiers, Session};
 use fastshark_engine::socket::{self, Action, Connect, Line, Listener};
 use fastshark_engine::state::{self, Control};
 use fastshark_engine::text::FontContext;
-use fastshark_engine::{Engine, Error, Navigation, Page, STACK_SIZE, State, Url, View, Viewport, page};
+use fastshark_engine::{Engine, Error, Navigation, Page, STACK_SIZE, State, Url, View, Viewport, page, services};
 use std::collections::HashMap;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -631,6 +631,17 @@ impl Site {
             }
             ToSite::Tab { tab, input } => self.input(tab, input),
             ToSite::Report { id } => self.client.send(&ToBrowser::Report { id, report: self.report() }),
+            ToSite::Serve { id, url } => {
+                let (engine, client) = (self.engine.clone(), self.client.clone());
+                let work = move || {
+                    let page = engine.services.open(&engine, &url).map(|f| {
+                        let r = services::document(&url, f);
+                        Served { url: r.url, status: r.status, content_type: r.content_type, body: Blob(r.body) }
+                    });
+                    client.send(&ToBrowser::Served { id, page });
+                };
+                let _ = std::thread::Builder::new().name("serve".into()).stack_size(1 << 20).spawn(work);
+            }
             ToSite::Ping => self.client.send(&ToBrowser::Pong),
             ToSite::Crash => crash(),
             ToSite::TryEscape { file, address, other } => {
@@ -1770,7 +1781,11 @@ fn try_escape(client: &Client, file: &str, address: &str, other: &Url) -> Vec<St
     let wait = Duration::from_secs(2);
     let connected = address.parse().is_ok_and(|a| std::net::TcpStream::connect_timeout(&a, wait).is_ok());
     check("hálózat", connected);
-    let started = std::env::current_exe().is_ok_and(|p| std::process::Command::new(p).arg("--version").spawn().is_ok());
+    let started = std::env::current_exe().is_ok_and(|p| {
+        // What it writes must not get between the messages.
+        let quiet = std::process::Stdio::null();
+        std::process::Command::new(p).arg("--version").stdout(quiet).spawn().is_ok()
+    });
     check("program indítása", started);
     check("gépi kód készítése kérés nélkül", os::may_run_any_memory());
     // This one is wanted: see `CODE` in the self-test.

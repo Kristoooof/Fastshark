@@ -16,6 +16,7 @@ mod names;
 mod nodes;
 mod pack;
 mod ranges;
+pub mod service;
 pub mod storage;
 mod style;
 #[cfg(test)]
@@ -224,7 +225,7 @@ pub(crate) struct Inbox {
 
 impl Inbox {
     /// Fails when the thread is gone.
-    fn send(&self, m: Msg) -> Result<(), ()> {
+    pub(crate) fn send(&self, m: Msg) -> Result<(), ()> {
         self.to.send((self.world, m)).map_err(drop)
     }
 }
@@ -249,6 +250,13 @@ impl Script {
     /// The page in a frame, which `Output::Inner` came from.
     pub fn inside(&self, frame: u64) -> Script {
         Script { inbox: self.inbox.clone(), stop: None, frame: Some(frame) }
+    }
+}
+
+impl Script {
+    /// Fails when the thread has ended.
+    pub(crate) fn tell(&self, m: Msg) -> bool {
+        self.inbox.send(m).is_ok()
     }
 }
 
@@ -350,6 +358,12 @@ pub(crate) enum Msg {
     Packed(worker::To, worker::Parcel),
     Socket(u64, socket::Event),
     Database(crate::database::Happened),
+    /// An event for a service worker, with the number for its answer.
+    Service(u64, Option<Box<crate::services::Event>>),
+    /// A service worker of this origin is in another state.
+    Services(u64, Option<crate::services::State>, Box<crate::services::Seen>),
+    /// Something in the background is ready, for this callback.
+    Done(usize, service::Make),
     /// The element, the number of its film, and what happened.
     Film(NodeId, u64, crate::media::player::Event),
 }
@@ -527,6 +541,10 @@ pub(crate) struct World {
     workers: HashMap<u64, Script>,
     sockets: HashMap<u64, Box<dyn socket::Line>>,
     /// The number a worker has in the thread that made it.
+    /// The script of this worker has not run yet.
+    worker_begins: bool,
+    /// Set for a service worker.
+    duty: Option<service::Duty>,
     parent: Option<(u64, Inbox)>,
     leaving: bool,
     /// Tells this thread apart from all others.
@@ -711,7 +729,9 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         files: setup.files.clone(),
         workers: HashMap::new(),
         sockets: HashMap::new(),
-        parent: setup.worker.as_ref().map(|o| (o.id, o.parent.clone())),
+        parent: setup.worker.as_ref().and_then(|o| Some((o.id, o.parent.clone()?))),
+        worker_begins: setup.worker.is_some(),
+        duty: setup.worker.as_ref().and_then(|o| o.service.clone()).map(service::Duty::new),
         leaving: false,
         number,
         tables: None,
@@ -723,6 +743,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
     if let Some(k) = w.page.xml {
         w.xml.insert(Document::ROOT, k.into());
     }
+    w.enter_services();
     vm.host = Some(Box::new(w));
     world(vm).note(Document::ROOT, true);
 }
@@ -733,7 +754,12 @@ fn run_prelude(vm: &mut Vm, worker: Option<&worker::Origin>) -> bool {
     let ok = vm.enter(|vm| {
         host::install(vm, dollar)?;
         if let Some(o) = worker {
-            let about = vec![text_value(o.url.as_str()), text_value(&o.name), Value::Bool(o.module)];
+            let about = vec![
+                text_value(o.url.as_str()),
+                text_value(&o.name),
+                Value::Bool(o.module),
+                Value::Bool(o.service.is_some()),
+            ];
             let about = Value::Obj(vm.new_array(about));
             nodes::put(vm, dollar, "worker", about);
         }
@@ -1365,9 +1391,13 @@ fn event_loop(vm: &mut Vm, messages: &Receiver<(u64, Msg)>) {
         let of = |r: u32| vm.host_of(r)?.downcast_ref::<World>()?.next_due();
         frames::open_worlds(vm).into_iter().filter_map(of).min()
     };
+    // Something that came while a service worker was about to go.
+    let mut kept = None;
     loop {
-        let wait = due(vm).map(|t| t.saturating_duration_since(Instant::now()));
+        let rest = world_ref(vm).and_then(|w| w.duty.as_ref()?.until());
+        let wait = due(vm).into_iter().chain(rest).min().map(|t| t.saturating_duration_since(Instant::now()));
         let first = match wait {
+            _ if kept.is_some() => kept.take(),
             Some(d) if d.is_zero() => messages.try_recv().ok(),
             Some(d) => match messages.recv_timeout(d) {
                 Ok(m) => Some(m),
@@ -1416,6 +1446,15 @@ fn event_loop(vm: &mut Vm, messages: &Receiver<(u64, Msg)>) {
             }
         }
         if world(vm).leaving {
+            return;
+        }
+        if let Some(d) = &world(vm).duty
+            && d.until().is_some_and(|t| t <= Instant::now())
+            && d.worker.clone().rests(|| {
+                kept = messages.try_recv().ok();
+                kept.is_some()
+            })
+        {
             return;
         }
     }
@@ -1704,6 +1743,13 @@ fn receive(vm: &mut Vm, m: Msg) {
                 report(vm, e);
             }
         }),
+        Msg::Service(ticket, e) => {
+            if let Some(e) = e {
+                service::event(vm, ticket, *e);
+            }
+        }
+        Msg::Services(id, state, seen) => service::changed(vm, id, state, *seen),
+        Msg::Done(callback, make) => service::done(vm, callback, make),
         Msg::Film(id, number, e) => media::happened(vm, id, number, e),
         Msg::Images => {
             world(vm).loading_images -= 1;

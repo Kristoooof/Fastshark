@@ -73,6 +73,16 @@ fn compare(name: &str) {
 }
 
 #[test]
+fn wasm() {
+    compare("modules_wasm");
+}
+
+#[test]
+fn keys() {
+    compare("keys");
+}
+
+#[test]
 fn names() {
     compare("names");
 }

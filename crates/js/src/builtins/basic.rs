@@ -151,7 +151,7 @@ fn new_error(vm: &mut Vm, c: Call) -> Res {
     make_error(vm, c, Proto::Error)
 }
 
-fn make_error(vm: &mut Vm, c: Call, proto: Proto) -> Res {
+pub fn make_error(vm: &mut Vm, c: Call, proto: Proto) -> Res {
     let e = vm.new_for(c, proto, Kind::Error)?;
     let first = usize::from(proto == Proto::AggregateError);
     let (message, options) = (vm.arg(c, first), vm.arg(c, first + 1));

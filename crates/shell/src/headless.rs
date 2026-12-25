@@ -68,7 +68,7 @@ impl Browser {
         self.next += 1;
         let id = self.next;
         let (w, h) = o.pixels()?;
-        let document = match internal::fetch(&self.sites, &Profile::default(), &url.clone().into()) {
+        let document = match internal::fetch(&self.sites, &Profile::default(), &url.clone().into(), id) {
             Ok(d) => d,
             Err(Error::Failed(why)) => return Err(why),
             Err(e) => internal::written(url, page::error_html(url, &e.to_string())),
@@ -273,7 +273,16 @@ fn serve() -> std::io::Result<u16> {
                 document.cookie = 'titok=1'; parent.postMessage(' belülről ' + document.cookie + ' ', '*'); \
                 onclick = () => { document.body.style.background = '#00a'; parent.postMessage(' kattintás ', '*') }</script>";
             let cookie = "<!doctype html><title>x</title><script>document.title = 'Süti: ' + document.cookie</script>";
+            let register = "<!doctype html><title>x</title><script>navigator.serviceWorker.register('/kisegito.js').then(\
+                () => navigator.serviceWorker.ready).then(() => { document.title = 'kész' }, e => { document.title = e })\
+                </script>";
+            let worker = "oninstall = e => e.waitUntil(caches.open('a').then(c => c.put('/halozat-nelkul', new Response(\
+                '<!doctype html><title>tárolt</title>', { headers: { 'content-type': 'text/html' } }))));\
+                onfetch = e => e.respondWith(caches.match(e.request).then(r => r || fetch(e.request)))";
+            let kind = if path == "/kisegito.js" { "text/javascript" } else { "text/html" };
             let body = match path {
+                "/beallit" => register,
+                "/kisegito.js" => worker,
                 "/kivul" => &around,
                 "/benn" => inside,
                 "/suti" => cookie,
@@ -281,7 +290,7 @@ fn serve() -> std::io::Result<u16> {
             };
             let _ = write!(
                 s,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
         }
@@ -319,6 +328,32 @@ fn frames_test(b: &mut Browser, o: &Options, port: u16, check: &mut impl FnMut(&
     check("a kattintás a kerethez jut", clicked);
     let alone = b.open(&url(&format!("localhost:{port}/suti"))?, o)?;
     check("a keret sütijét a webhely saját lapja nem látja", !alone.look.title.contains("titok"));
+    Ok(())
+}
+
+/// A page that its service worker keeps, so that no server is needed.
+fn services_test(b: &mut Browser, o: &Options, port: u16, check: &mut impl FnMut(&str, bool)) -> Result<(), String> {
+    let url = |s: &str| Url::parse(&format!("http://{s}")).map_err(|e| e.to_string());
+    let mut tab = b.open(&url(&format!("127.0.0.1:{port}/beallit"))?, o)?;
+    let end = Instant::now() + Duration::from_secs(30);
+    while tab.look.title != "kész" && Instant::now() < end {
+        let Ok(e) = b.events.recv_timeout(Duration::from_millis(100)) else { continue };
+        b.handle(e, &mut tab);
+    }
+    check("egy webhely telepíthet háttérszkriptet (service worker)", tab.look.title == "kész");
+    let old = tab.site.id;
+    tab.site.kill();
+    while !tab.site.is_gone() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(tab);
+    let kept = b.open(&url(&format!("127.0.0.1:{port}/halozat-nelkul"))?, o)?;
+    check(
+        "a tárolt lap kiszolgáló nélkül, új folyamatból is megnyílik",
+        kept.look.title == "tárolt" && kept.site.id != old,
+    );
+    let other = b.open(&url(&format!("localhost:{port}/halozat-nelkul"))?, o)?;
+    check("más webhelynek ebből semmi sem jut", other.look.title == "Próba");
     Ok(())
 }
 
@@ -411,5 +446,7 @@ pub fn self_test(engine: Engine, o: &Options) -> Result<(), String> {
     if !os::CONFINES {
         println!("[--]   a fájlokat, a hálózatot és a programokat ezen a rendszeren még semmi sem védi");
     }
+    // It ends the process of the first page.
+    services_test(&mut b, o, port, &mut check)?;
     if failed == 0 { Ok(()) } else { Err(format!("{failed} próba nem sikerült")) }
 }

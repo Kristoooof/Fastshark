@@ -404,10 +404,19 @@ impl Builder {
         if self.body.is_none() {
             let in_head_child = self.in_head && self.stack.len() > 2;
             if !in_head_child {
+                // Space before the content belongs to the head, or lies
+                // between it and the body.
+                let rest = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
+                let space = &text[..text.len() - rest.len()];
+                if let Some(o) = self.current().filter(|_| !space.is_empty() && self.head.is_some()) {
+                    let at = o.id;
+                    self.dom.insert_text(at, space, None);
+                }
                 if blank {
                     return;
                 }
                 self.ensure_body();
+                return self.text(rest);
             }
         }
         // Whitespace is allowed inside tables, everything else is moved out.

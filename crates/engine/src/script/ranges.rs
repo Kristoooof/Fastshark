@@ -225,7 +225,7 @@ pub fn copy(vm: &mut Vm, cut: bool) -> bool {
     }
     let text = super::hook(vm, "chosenText", &[]);
     match text {
-        Ok(Value::Str(s)) if s.len() > 0 => {
+        Ok(Value::Str(s)) if !s.is_empty() => {
             (world(vm).sink)(Output::Copy(s.to_text()));
             true
         }

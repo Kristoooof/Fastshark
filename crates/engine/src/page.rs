@@ -10,10 +10,11 @@ use crate::layout::Scrolls;
 use crate::layout::{Kept, Layout, Resources, image_source, layout, layout_again};
 use crate::media::sound::Mixer;
 use crate::motion::Animator;
-use crate::net::{Error, Kind, Net, Post, Request, Response};
+use crate::net::{Error, Fetch, Kind, Net, Post, Request, Response, Sink};
 use crate::script;
 use crate::script::{Preloaded, preload};
 use crate::select::Text;
+use crate::services::Who;
 use crate::state::State;
 use crate::store::{Fetched, Site, Store};
 use crate::style::StyleTree;
@@ -41,6 +42,7 @@ pub struct Engine {
     pub storage: Arc<crate::script::storage::Storage>,
     /// Files of databases.
     pub depot: Arc<crate::depot::Depot>,
+    pub services: crate::services::Services,
     /// All sound of this process.
     pub mixer: Arc<Mixer>,
     /// For threads that go on by themselves, see `shared`.
@@ -59,6 +61,18 @@ impl Engine {
         self.me.get()?.upgrade()
     }
 
+    /// Something that a page needs, from its service worker or the network.
+    pub fn get(&self, r: &Request) -> Result<Response, Error> {
+        let served = self.me().and_then(|me| self.services.get(&me, r));
+        served.unwrap_or_else(|| self.net.get(r))
+    }
+
+    /// The same for a script.
+    pub fn fetch(&self, who: Who, f: &Fetch, sink: &mut Sink) -> Result<(), String> {
+        let served = self.me().and_then(|me| self.services.fetch(&me, who, f, sink));
+        served.unwrap_or_else(|| self.net.fetch(f, sink))
+    }
+
     /// `image_budget` limits the decoded pixels kept in memory, in bytes.
     pub fn new(image_budget: usize) -> Engine {
         Engine::with_fonts(image_budget, FontContext::new())
@@ -72,6 +86,7 @@ impl Engine {
             net: Net::default(),
             storage: Arc::default(),
             depot: Arc::default(),
+            services: Default::default(),
             mixer: Mixer::new(None),
             me: OnceLock::new(),
         }
@@ -93,6 +108,8 @@ pub struct Page {
     pub encoding: &'static Encoding,
     /// The content type, if it is a kind of XML.
     pub xml: Option<&'static str>,
+    /// The same for something else that is shown inside of a page.
+    pub mime: Option<Box<str>>,
     pub base: Url,
     sheets: Sheets,
     /// Those of shadow trees, by their top.
@@ -216,10 +233,12 @@ pub fn open(engine: &Engine, mut r: Response) -> Result<Arc<Page>, Error> {
     let body = std::mem::take(&mut r.body);
     let (source, encoding) = to_html(&r, &body)?;
     let xml = xml_kind(&r);
+    let mime = r.content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    let mime = Some(mime).filter(|m| !matches!(&**m, "" | "text/html") && xml.is_none()).map(Into::into);
     if r.posted {
         // Answers to forms are personal: never shared, not even between tabs.
         let mut page = build(engine, r.url, &source, encoding, site, xml);
-        page.posted = true;
+        (page.posted, page.mime) = (true, mime);
         return Ok(Arc::new(page));
     }
     let key = r.url.to_string();
@@ -227,7 +246,7 @@ pub fn open(engine: &Engine, mut r: Response) -> Result<Arc<Page>, Error> {
         &key,
         &engine.store.counters,
         || Ok(Fetched { body, fresh_for: Duration::ZERO, meta: r }),
-        |_, r| Ok(build(engine, r.url, &source, encoding, site, xml)),
+        |_, r| Ok(Page { mime, ..build(engine, r.url, &source, encoding, site, xml) }),
     )
 }
 
@@ -507,6 +526,7 @@ fn build(
         refresh: refresh(&doc, &url, &base).map(|(s, u)| (s.min(86_400.0), u)),
         encoding,
         xml,
+        mime: None,
         title: doc.title().unwrap_or_default(),
         doc: Arc::new(doc),
         url,
@@ -536,7 +556,7 @@ fn load_sheet(engine: &Engine, site: &Site, page: &Url, base: &Url, source: &She
         SheetSource::Inline(css, _) => (Arc::new(Stylesheet::parse(css, Some(base))), base.clone()),
         SheetSource::Link(u, _) => {
             let fetch = || {
-                let r = engine.net.get(&subresource(u, Kind::Style, page, site))?;
+                let r = engine.get(&subresource(u, Kind::Style, page, site))?;
                 if r.status >= 400 {
                     return Err(format!("{}: {}", u, r.status).into());
                 }
@@ -674,6 +694,7 @@ impl Page {
             refresh: None,
             encoding: self.encoding,
             xml: self.xml,
+            mime: self.mime.clone(),
             base,
             sheets,
             shadows,
@@ -903,7 +924,7 @@ impl Page {
         parallel(&wanted, |(what, url)| {
             let fetch = |kind: Kind| {
                 move || {
-                    let r = engine.net.get(&subresource(url, kind, &self.url, &self.site))?;
+                    let r = engine.get(&subresource(url, kind, &self.url, &self.site))?;
                     Ok(Fetched { body: r.body, fresh_for: r.fresh_for, meta: () })
                 }
             };

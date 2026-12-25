@@ -125,7 +125,7 @@ fn is_element_name(s: &str) -> bool {
 }
 
 pub fn is_attribute_name(s: &str) -> bool {
-    !s.is_empty() && !s.contains(|c: char| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' ' | '/' | '>' | '=' | '\0'))
+    !s.is_empty() && !s.contains(['\t', '\n', '\x0C', '\r', ' ', '/', '>', '=', '\0'])
 }
 
 /// Checks a name against its namespace, as the standard wants it.
@@ -134,9 +134,8 @@ fn check(vm: &mut Vm, ns: &str, name: &str, element: bool) -> Res<(Option<String
         Some((p, l)) => (Some(p.to_string()), l.to_string()),
         None => (None, name.to_string()),
     };
-    let prefix_ok = prefix.as_deref().is_none_or(|p| {
-        !p.is_empty() && !p.contains(|c: char| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' ' | '/' | '>' | '\0'))
-    });
+    let prefix_ok =
+        prefix.as_deref().is_none_or(|p| !p.is_empty() && !p.contains(['\t', '\n', '\x0C', '\r', ' ', '/', '>', '\0']));
     let local_ok = if element { is_element_name(&local) } else { is_attribute_name(&local) };
     if !prefix_ok || !local_ok {
         return Err(exception(vm, "InvalidCharacterError", &format!("'{name}' is not a valid name.")));
@@ -261,7 +260,8 @@ fn xml_document(vm: &mut Vm, c: Call) -> Res {
 fn content_type(vm: &mut Vm, c: Call) -> Res {
     let id = node(vm, c, 0)?;
     let w = world(vm);
-    Ok(text_value(w.xml.get(&id).map_or("text/html", |k| k.as_str())))
+    let shown = w.page.mime.as_deref().filter(|_| id == Document::ROOT).unwrap_or("text/html");
+    Ok(text_value(w.xml.get(&id).map_or(shown, |k| k.as_str())))
 }
 
 /// `(node, document)`: `adoptNode`

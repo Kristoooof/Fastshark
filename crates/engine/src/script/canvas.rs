@@ -271,7 +271,7 @@ fn pixels(vm: &mut Vm, c: Call) -> Res {
         return Err(vm.range_error("Out of memory at ImageData creation"));
     }
     let bytes = canvas.read(x as i64, y as i64, w as u32, h as u32);
-    Ok(Value::Obj(vm.new_object(Proto::ArrayBuffer, Kind::Buffer(bytes))))
+    Ok(Value::Obj(vm.new_object(Proto::ArrayBuffer, Kind::Buffer(bytes.into()))))
 }
 
 /// `(canvas, bytes, width of a row, left, top, part)`
@@ -306,7 +306,7 @@ fn export(vm: &mut Vm, c: Call) -> Res {
     };
     let quality = if let Value::Num(q) = quality { q } else { 0.92 };
     let Some((kind, bytes)) = crate::image::encode(width, height, bytes, &kind, quality) else { return NOTHING };
-    let bytes = Value::Obj(vm.new_object(Proto::ArrayBuffer, Kind::Buffer(bytes)));
+    let bytes = Value::Obj(vm.new_object(Proto::ArrayBuffer, Kind::Buffer(bytes.into())));
     Ok(Value::Obj(vm.new_array(vec![text_value(kind), bytes])))
 }
 

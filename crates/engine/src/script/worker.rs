@@ -6,6 +6,7 @@
 use super::nodes::{arg_text, text_value};
 use super::{Inbox, Msg, Output, Setup, World, load, report, start, world};
 use crate::html;
+use crate::services::Worker;
 use fastshark_js::clone;
 use fastshark_js::object::{Kind, Native, Res};
 use fastshark_js::realm::Proto;
@@ -27,9 +28,26 @@ pub struct Origin {
     pub name: String,
     pub module: bool,
     pub id: u64,
-    pub(crate) parent: Inbox,
+    /// Missing for a service worker, which belongs to nobody.
+    pub(crate) parent: Option<Inbox>,
+    pub(crate) service: Option<Arc<Worker>>,
     /// The script, if the page made it itself.
     pub file: Option<Vec<u8>>,
+}
+
+impl Origin {
+    pub fn service(w: Arc<Worker>) -> Origin {
+        let file = (!w.module).then(|| w.text.as_bytes().to_vec());
+        Origin {
+            url: w.script.clone(),
+            name: String::new(),
+            module: w.module,
+            id: w.id,
+            parent: None,
+            file,
+            service: Some(w),
+        }
+    }
 }
 
 /// Where a message belongs in the thread that gets it.
@@ -43,6 +61,10 @@ pub enum To {
     Broken(u64),
     Port(u64),
     Channel(u64),
+    /// From a service worker, to a page.
+    Service(u64),
+    /// From a page, to a service worker.
+    Client(u64),
 }
 
 /// A message: a value, and the ports that go along.
@@ -128,7 +150,7 @@ pub fn unparcel(vm: &mut Vm, p: Parcel) -> Value {
 }
 
 pub fn buffer(vm: &mut Vm, b: Vec<u8>) -> Value {
-    Value::Obj(vm.new_object(Proto::ArrayBuffer, Kind::Buffer(b)))
+    Value::Obj(vm.new_object(Proto::ArrayBuffer, Kind::Buffer(b.into())))
 }
 
 /// Arguments for the hook `received`.
@@ -139,6 +161,8 @@ pub fn arguments(vm: &mut Vm, to: To, parcel: Parcel) -> [Value; 3] {
         To::Broken(n) => ("broken", n),
         To::Port(n) => ("port", n),
         To::Channel(n) => ("channel", n),
+        To::Service(n) => ("service", n),
+        To::Client(n) => ("client", n),
     };
     [text_value(kind), num(id), unparcel(vm, parcel)]
 }
@@ -148,6 +172,7 @@ pub fn begin(vm: &mut Vm, o: &Origin) {
     if o.module {
         let hook = super::hook(vm, "importScript", &[text_value(o.url.as_str())]);
         if let Err(e) = hook {
+            failed(vm);
             report(vm, e);
         }
         return;
@@ -157,7 +182,17 @@ pub fn begin(vm: &mut Vm, o: &Origin) {
         Some(f) => load::compile(o.url.as_str(), &String::from_utf8_lossy(f), false),
         None => load::external(&w.engine, &w.page.site, &w.url, &o.url, false),
     };
-    run_script(vm, code).unwrap_or_else(|e| report(vm, e));
+    if let Err(e) = run_script(vm, code) {
+        failed(vm);
+        report(vm, e);
+    }
+    super::service::began(vm);
+}
+
+fn failed(vm: &mut Vm) {
+    if let Some(d) = &mut world(vm).duty {
+        d.failed = true;
+    }
 }
 
 fn run_script(vm: &mut Vm, code: load::Loaded) -> Res<()> {
@@ -200,7 +235,7 @@ fn worker(vm: &mut Vm, c: Call) -> Res {
         history: 1,
         storage: w.storage.clone(),
         verify: false,
-        worker: Some(Origin { url, name, module, id, parent: w.inbox.clone(), file }),
+        worker: Some(Origin { url, name, module, id, parent: Some(w.inbox.clone()), file, service: None }),
         files: w.files.clone(),
         kept: None,
         around: None,
@@ -252,9 +287,14 @@ fn import_now(vm: &mut Vm, c: Call) -> Res {
     let address = arg_text(vm, c, 0)?;
     let w = world(vm);
     let Ok(url) = Url::parse(&address) else { return Err(vm.syntax_error("Invalid URL")) };
-    let code = match w.file(&url) {
-        Some((_, f)) => load::compile(&address, &String::from_utf8_lossy(&f), false),
-        None => load::external(&w.engine, &w.page.site, &w.url, &url, false),
+    let code = match (w.file(&url), &w.duty) {
+        (Some((_, f)), _) => load::compile(&address, &String::from_utf8_lossy(&f), false),
+        // Kept with the worker, which has to start without a network.
+        (None, Some(d)) => match d.worker.fetch_import(&w.engine, &w.page.site, &url) {
+            Ok(t) => load::compile(&address, &t, false),
+            Err(e) => Err(e),
+        },
+        (None, None) => load::external(&w.engine, &w.page.site, &w.url, &url, false),
     };
     vm.restart_clock();
     run_script(vm, code)?;
@@ -416,10 +456,11 @@ fn unpack(vm: &mut Vm, c: Call) -> Res {
 
 /// Takes the content of an `ArrayBuffer` away.
 fn detach(vm: &mut Vm, c: Call) -> Res {
-    if let Some(o) = vm.arg(c, 0).as_obj()
-        && let Kind::Buffer(b) = vm.heap.kind_mut(o)
-    {
-        *b = Vec::new();
+    if let Some(o) = vm.arg(c, 0).as_obj() {
+        if vm.is_fixed_buffer(o) {
+            return Err(vm.type_error("The memory of a WebAssembly module cannot be transferred"));
+        }
+        vm.detach(o);
     }
     NOTHING
 }

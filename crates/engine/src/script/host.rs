@@ -9,6 +9,7 @@ use crate::dom::{Document, NodeId};
 use crate::layout::image_source;
 use crate::net::{Answered, Brake, CacheMode, Credentials, Fetch, Fetched, Flow, Manner, Redirect, ReferrerPolicy};
 use crate::page::Navigation;
+use crate::services::Who;
 use crate::socket::{self, Action, Connect, Listener};
 use crate::state::{self, Control};
 
@@ -55,7 +56,7 @@ fn optional(vm: &mut Vm, c: Call, i: usize) -> Res<Option<f32>> {
 pub fn bytes_of(vm: &Vm, v: &Value) -> Option<Vec<u8>> {
     let o = v.as_obj()?;
     if let Kind::Buffer(b) = vm.heap.kind(o) {
-        return Some(b.clone());
+        return Some(b.to_vec());
     }
     let (buffer, element, offset, length) = vm.typed(o)?;
     let Kind::Buffer(b) = vm.heap.kind(buffer) else { return None };
@@ -63,7 +64,7 @@ pub fn bytes_of(vm: &Vm, v: &Value) -> Option<Vec<u8>> {
 }
 
 pub fn buffer(vm: &mut Vm, b: Vec<u8>) -> Value {
-    Value::Obj(vm.new_object(Proto::ArrayBuffer, Kind::Buffer(b)))
+    Value::Obj(vm.new_object(Proto::ArrayBuffer, Kind::Buffer(b.into())))
 }
 
 // ---- Addresses ----
@@ -1157,7 +1158,14 @@ fn log(vm: &mut Vm, c: Call) -> Res {
 }
 
 fn reload(vm: &mut Vm, _: Call) -> Res {
-    (world(vm).sink)(Output::Reload);
+    let w = world(vm);
+    if w.above.is_none() {
+        (w.sink)(Output::Reload);
+        return NOTHING;
+    }
+    let (referrer, reload) = (w.referrer.clone(), true);
+    let to = Navigation { referrer, reload, ..w.url.clone().into() };
+    frames::go_instead(vm, to);
     NOTHING
 }
 
@@ -1328,19 +1336,43 @@ impl Job {
         }
     }
 
-    fn run(self, engine: &crate::Engine) -> Result<Fetched, String> {
+    /// `client` is missing for a service worker, which gets no answers from
+    /// itself.
+    fn run(self, engine: &crate::Engine, client: Option<u64>) -> Result<Fetched, String> {
         if self.is_refused() {
             return Err("másik webhely".into());
         }
-        engine.net.fetch_whole(&self.fetch(Brake::default()))
+        let f = self.fetch(Brake::default());
+        let (mut head, mut body) = (None, Vec::new());
+        let served = client.zip(engine.me()).and_then(|(c, me)| {
+            engine.services.fetch(&me, Who::Client(c), &f, &mut |part| {
+                match part {
+                    Flow::Head(h) => head = Some(h),
+                    Flow::Data(d) => body = d,
+                }
+                true
+            })
+        });
+        match served {
+            Some(r) => r.and_then(|()| Ok(Fetched { body, ..*head.ok_or("nem jött válasz")? })),
+            None => engine.net.fetch_whole(&f),
+        }
     }
 
     /// Tells the page about every part as it arrives.
-    fn flow(self, engine: &crate::Engine, id: u64, tx: &super::Inbox, brake: &Brake, unread: &Unread) {
+    fn flow(
+        self,
+        engine: &crate::Engine,
+        client: Option<u64>,
+        id: u64,
+        tx: &super::Inbox,
+        brake: &Brake,
+        unread: &Unread,
+    ) {
         let result = if self.is_refused() {
             Err("másik webhely".into())
         } else {
-            engine.net.fetch(&self.fetch(brake.clone()), &mut |part| {
+            let mut sink = |part| {
                 if let Flow::Data(d) = &part {
                     let mut n = unread.bytes.lock().unwrap_or_else(PoisonError::into_inner);
                     while *n > MAX_UNREAD && !brake.is_pulled() {
@@ -1350,7 +1382,12 @@ impl Job {
                 }
                 let _ = tx.send(Msg::Flow { id, part: Ok(Some(part)) });
                 !brake.is_pulled()
-            })
+            };
+            let f = self.fetch(brake.clone());
+            match client {
+                Some(c) => engine.fetch(Who::Client(c), &f, &mut sink),
+                None => engine.net.fetch(&f, &mut sink),
+            }
         };
         let _ = tx.send(Msg::Flow { id, part: result.map(|()| None) });
     }
@@ -1386,8 +1423,8 @@ fn request(vm: &mut Vm, c: Call) -> Res {
         return Ok(num(id as f64));
     }
     let job = job(&w.url, &w.page.site.partition);
-    let engine = w.engine.clone();
-    w.background(move |tx| job.flow(&engine, id, &tx, &brake, &unread));
+    let (engine, client) = (w.engine.clone(), w.client());
+    w.background(move |tx| job.flow(&engine, client, id, &tx, &brake, &unread));
     Ok(num(id as f64))
 }
 
@@ -1505,7 +1542,7 @@ fn request_now(vm: &mut Vm, c: Call) -> Res {
     let w = world(vm);
     let result = match own_object(w, &url) {
         Some(r) => Ok(r),
-        None => job(&w.url, &w.page.site.partition).run(&w.engine),
+        None => job(&w.url, &w.page.site.partition).run(&w.engine, w.client()),
     };
     vm.restart_clock();
     let all = answer(vm, result);
@@ -1948,6 +1985,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
     vm.methods(o, super::media::NATIVES);
     vm.methods(o, super::frames::NATIVES);
     vm.methods(o, super::ranges::NATIVES);
+    vm.methods(o, super::service::NATIVES);
     vm.methods(o, super::names::NATIVES);
     let w = world(vm);
     let language = w.engine.net.language.clone().unwrap_or_else(|| "en-US".into());
@@ -1959,7 +1997,13 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("all", Value::Num(f64::from_bits(fastshark_js::value::ALL_BITS))),
         ("charset", text_value(w.page.encoding.name())),
         ("referrer", text_value(w.referrer.as_ref().map_or("", |r| r.as_str()))),
-        ("secure", Value::Bool(matches!(w.url.scheme(), "https" | "file") || w.url.host_str() == Some("localhost"))),
+        (
+            "secure",
+            Value::Bool(
+                matches!(w.url.scheme(), "https" | "file")
+                    || matches!(w.url.host_str(), Some("localhost" | "127.0.0.1")),
+            ),
+        ),
         ("origin", num(started.as_millis() as f64)),
         ("zone", text_value(&iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into()))),
         ("agent", text_value(&crate::net::user_agent())),

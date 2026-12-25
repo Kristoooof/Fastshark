@@ -12,6 +12,7 @@ mod layout;
 mod memory;
 
 pub(crate) use layout::words;
+pub(crate) use memory::seal;
 
 use crate::code::Op;
 use crate::heap::{Heap, Marker};

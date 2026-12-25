@@ -149,7 +149,7 @@ fn check_size(vm: &mut Vm, n: usize) -> Res<()> {
 
 pub fn allocate(vm: &mut Vm, n: usize) -> Res<Obj> {
     check_size(vm, n)?;
-    Ok(vm.new_object(Proto::ArrayBuffer, Kind::Buffer(vec![0; n])))
+    Ok(vm.new_object(Proto::ArrayBuffer, Kind::Buffer(vec![0; n].into())))
 }
 
 fn new_buffer(vm: &mut Vm, c: Call, shared: bool) -> Res {
@@ -173,7 +173,7 @@ fn new_buffer(vm: &mut Vm, c: Call, shared: bool) -> Res {
     if shared {
         *vm.heap.kind_mut(o) = Kind::Shared(Shared::new(n, max));
     } else {
-        *vm.heap.kind_mut(o) = Kind::Buffer(vec![0; n]);
+        *vm.heap.kind_mut(o) = Kind::Buffer(vec![0; n].into());
         if let Some(m) = max {
             vm.set_buffer_max(o, m);
         }
@@ -198,7 +198,7 @@ fn slice(vm: &mut Vm, c: Call, shared: bool) -> Res {
         let Some(n) = vm.buffer_len(o) else { return Err(detached(vm)) };
         let mut bytes = vm.copy_out(o, a.min(n), b.min(n));
         bytes.resize(b - a, 0);
-        let kind = if shared { Kind::Shared(Shared::new(b - a, None)) } else { Kind::Buffer(vec![0; b - a]) };
+        let kind = if shared { Kind::Shared(Shared::new(b - a, None)) } else { Kind::Buffer(vec![0; b - a].into()) };
         let new = vm.new_object(default, kind);
         vm.copy_in(new, 0, &bytes);
         return Ok(Value::Obj(new));
@@ -270,10 +270,13 @@ fn transfer(vm: &mut Vm, c: Call, keeps: bool) -> Res {
     if max.is_some_and(|m| n > m) {
         return Err(vm.range_error("Invalid array buffer length"));
     }
+    if vm.is_fixed_buffer(o) {
+        return Err(vm.type_error("The memory of a WebAssembly module cannot be transferred"));
+    }
     check_size(vm, n)?;
     let mut b = vm.detach(o);
     b.resize(n, 0);
-    let new = vm.new_object(Proto::ArrayBuffer, Kind::Buffer(b));
+    let new = vm.new_object(Proto::ArrayBuffer, Kind::Buffer(b.into()));
     if let Some(m) = max {
         vm.set_buffer_max(new, m);
     }

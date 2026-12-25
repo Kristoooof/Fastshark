@@ -886,6 +886,12 @@ fn fetch(
             if !known || up.scheme() == "https" && to.url.scheme() == "http" {
                 return Err("tiltott cím".into());
             }
+            let same = sites::key(&to.url) == sites::key(top);
+            let guest = (!same).then(|| Guest { of: partition.clone(), alone: false });
+            let served = if limits.alone || to.post.is_some() { None } else { sites.serve(&to.url, id, guest) };
+            if let Some(d) = served {
+                return place(sites, id, d, limits, up, top, partition);
+            }
             match page::request_for(&sites.engine.net, to, Some(&partition)) {
                 Ok(r) if !may_be_framed(&r.framing, &r.url, around) => internal::written(
                     &r.url,
@@ -899,6 +905,19 @@ fn fetch(
             }
         }
     };
+    place(sites, id, document, limits, up, top, partition)
+}
+
+/// Finds the process for a page in a frame.
+fn place(
+    sites: &Sites,
+    id: u64,
+    document: Arrived,
+    limits: Limits,
+    up: &Url,
+    top: &Url,
+    partition: String,
+) -> Result<Came, String> {
     if !limits.alone && sites::origin(&document.url) == sites::origin(up) {
         return Ok(Came::Here(document));
     }

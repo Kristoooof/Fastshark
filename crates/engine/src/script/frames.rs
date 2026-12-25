@@ -306,15 +306,31 @@ fn ask(vm: &mut Vm, node: NodeId, to: Navigation, text: Option<String>) {
     f.load = load;
     let (number, size) = (f.number, f.size);
     count(w, node, true);
+    let own_origin = !limits.alone && to.post.is_none() && text.is_none() && to.url.origin() == w.url.origin();
+    let served = own_origin && w.engine.services.expects(&w.engine, &to.url);
     if w.engine.net.remote.is_some() {
         let wish = Wish { number, load, to, text, name, limits, size };
-        return (w.sink)(Output::Frame(Box::new(wish)));
+        if !served {
+            return (w.sink)(Output::Frame(Box::new(wish)));
+        }
+        let (engine, sink) = (w.engine.clone(), w.sink.clone());
+        return w.background(move |tx| match engine.services.open(&engine, &wish.to.url) {
+            Some(f) => {
+                let answer = Answer::Here(crate::services::document(&wish.to.url, f));
+                let _ = tx.send(Msg::Input(Input::Framed(number, load, answer)));
+            }
+            None => sink(Output::Frame(Box::new(wish))),
+        });
     }
     // Without a browser there are only pages of the same origin.
     let (engine, own) = (w.engine.clone(), w.url.clone());
     w.background(move |tx| {
         let own = |u: &Url| u.origin() == own.origin() && !limits.alone;
-        let answer = page::request(&engine.net, &to).ok().filter(|r| own(&r.url));
+        let first = if served { engine.services.open(&engine, &to.url) } else { None };
+        let answer = match first {
+            Some(f) => Some(crate::services::document(&to.url, f)),
+            None => page::request(&engine.net, &to).ok().filter(|r| own(&r.url)),
+        };
         let _ = tx.send(Msg::Input(Input::Framed(number, load, answer.map_or(Answer::Failed, Answer::Here))));
     });
 }
@@ -452,6 +468,7 @@ impl World {
         self.films.clear();
         self.canvases.clear();
         self.kept = Default::default();
+        self.engine.services.leave(&self.engine, self.number, &self.url);
         self.visible = false;
         self.ended = true;
     }

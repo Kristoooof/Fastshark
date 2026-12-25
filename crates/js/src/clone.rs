@@ -446,7 +446,7 @@ impl Reader<'_> {
             tag::BUFFER => {
                 let n = self.count()?;
                 let b = self.take(n)?.to_vec();
-                vm.new_object(Proto::ArrayBuffer, Kind::Buffer(b))
+                vm.new_object(Proto::ArrayBuffer, Kind::Buffer(b.into()))
             }
             tag::TYPED | tag::VIEW => {
                 let element = match kind {

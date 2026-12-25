@@ -422,7 +422,7 @@ impl App {
             // Most often the document belongs to this process; it can start
             // while the server is thinking.
             let early = sites.get(&to.url, id);
-            let fetch = std::panic::AssertUnwindSafe(|| internal::fetch(&sites, &profile, &to));
+            let fetch = std::panic::AssertUnwindSafe(|| internal::fetch(&sites, &profile, &to, id));
             let document = match std::panic::catch_unwind(fetch) {
                 Ok(Ok(d)) => d,
                 Ok(Err(Error::Download(file))) => {

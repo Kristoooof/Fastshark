@@ -13,6 +13,11 @@ pub struct Code {
 
 const PAGE: usize = 4096;
 
+/// Makes memory executable, which is not writable any more then.
+pub(crate) fn seal(at: NonNull<u8>, bytes: usize) -> bool {
+    os::seal(at, bytes)
+}
+
 impl Code {
     pub fn new(code: &[u8]) -> Option<Code> {
         let bytes = code.len().next_multiple_of(PAGE).max(PAGE);

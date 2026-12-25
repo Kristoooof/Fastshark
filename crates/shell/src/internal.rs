@@ -30,10 +30,15 @@ pub fn written(url: &Url, html: String) -> Arrived {
 
 /// Fetches any address, including the built-in ones. Web pages cannot open
 /// those, so their commands (`?remove=…`) always come from the user.
-pub fn fetch(sites: &Sites, profile: &Profile, to: &Navigation) -> Result<Arrived, Error> {
+pub fn fetch(sites: &Sites, profile: &Profile, to: &Navigation, tab: u64) -> Result<Arrived, Error> {
     let engine = &*sites.engine;
     let url = &to.url;
     if url.scheme() != "fastshark" {
+        if to.post.is_none()
+            && let Some(d) = sites.serve(url, tab, None)
+        {
+            return Ok(d);
+        }
         let r = page::request(&engine.net, to)?;
         let body = Arc::new(Blob(r.body));
         return Ok(Arrived { url: r.url, posted: r.posted, status: r.status, content_type: r.content_type, body });
@@ -322,7 +327,7 @@ mod tests {
         let bad = Url::parse("https://a.com/?\"<b>").expect("url");
         p.set_bookmark(&bad, Some("<i>&\"")).expect("saved");
         let get = |u: &str| {
-            let page = fetch(&sites, &p, &Url::parse(u).expect("url").into()).map_err(|e| e.to_string())?;
+            let page = fetch(&sites, &p, &Url::parse(u).expect("url").into(), 0).map_err(|e| e.to_string())?;
             let html = String::from_utf8(page.body.0.clone()).expect("text");
             Ok::<_, String>(page::from_html(e, &page.url, &html))
         };

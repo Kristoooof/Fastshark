@@ -287,11 +287,28 @@ impl Vm {
         self.heap.put(buffer, k::SPARSE, Value::from(max), Flags::NONE);
     }
 
+    /// Nobody can take the content of this buffer away, as it is the memory of
+    /// a module.
+    pub(crate) fn fix_buffer(&mut self, buffer: Obj) {
+        self.heap.put(buffer, k::SPARSE, Value::Bool(true), Flags::NONE);
+    }
+
+    pub fn is_fixed_buffer(&self, buffer: Obj) -> bool {
+        matches!(self.heap.find(buffer, k::SPARSE).map(|s| s.value), Some(Value::Bool(_)))
+    }
+
+    /// Only the module itself may do that.
+    pub(crate) fn release_buffer(&mut self, buffer: Obj) -> crate::wasm::guard::Bytes {
+        self.heap.put(buffer, k::SPARSE, Value::Null, Flags::NONE);
+        let Kind::Buffer(b) = self.heap.kind_mut(buffer) else { return Default::default() };
+        std::mem::take(b)
+    }
+
     /// Takes the content of a buffer away.
     pub fn detach(&mut self, buffer: Obj) -> Vec<u8> {
         let mark = if self.is_resizable(buffer) { Value::Undefined } else { Value::Null };
         let Kind::Buffer(b) = self.heap.kind_mut(buffer) else { return Vec::new() };
-        let b = std::mem::take(b);
+        let b = std::mem::take(b).into_vec();
         self.heap.put(buffer, k::SPARSE, mark, Flags::NONE);
         b
     }

@@ -492,7 +492,7 @@ pub enum Kind {
     Names(Box<Names>),
     /// Target and handler, until it is revoked.
     Proxy(Option<(Obj, Obj)>, bool),
-    Buffer(Vec<u8>),
+    Buffer(crate::wasm::guard::Bytes),
     Shared(std::sync::Arc<crate::typed::Shared>),
     Temporal(Box<crate::builtins::temporal::Thing>),
     Typed(Box<Typed>),
@@ -502,6 +502,8 @@ pub enum Kind {
     Host(&'static HostClass, u64),
     /// Something small with values that only the engine sees.
     Slots(Tag, Vec<Value>),
+    /// A module, an instance, a memory…
+    Wasm(crate::wasm::run::Thing),
 }
 
 /// What an object with `Kind::Slots` is.
@@ -529,8 +531,9 @@ impl Kind {
             Kind::Function(c) => size_of::<Closure>() + c.captures.len() * 4,
             Kind::Native(_) => size_of::<NativeFunction>(),
             Kind::Map(t) | Kind::Set(t) => t.entries.capacity() * 72,
-            Kind::Buffer(b) => b.capacity(),
+            Kind::Buffer(b) => b.size(),
             Kind::Shared(s) => s.size(),
+            Kind::Wasm(t) => t.size(),
             Kind::Generator(_) => 256,
             Kind::Promise(_) => 96,
             _ => 32,
@@ -550,6 +553,7 @@ impl Kind {
                 trace_code(&c.code, m);
             }
             Kind::Native(n) => m.values(&n.data),
+            Kind::Wasm(t) => t.trace(m),
             Kind::Bound(b) => {
                 m.object(b.target);
                 m.value(&b.this);

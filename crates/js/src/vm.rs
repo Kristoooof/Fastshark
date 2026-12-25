@@ -219,6 +219,7 @@ pub struct Vm {
     native_depth: usize,
     /// Scripts called by built-in functions called by scripts…
     nested: usize,
+    pub(crate) wasm: Option<Box<crate::wasm::run::State>>,
     pub protos: Vec<Obj>,
     pub global: Obj,
     pub lexicals: HashMap<Key, (CellId, bool)>,
@@ -389,6 +390,7 @@ impl Vm {
             stack_limit: 0,
             temps: Vec::new(),
             native_depth: 0,
+            wasm: None,
             nested: 0,
             protos,
             global,
@@ -728,6 +730,10 @@ impl Vm {
             Some(Kind::Function(c)) => c.captures.as_ptr().cast(),
             _ => std::ptr::null(),
         }
+    }
+
+    pub(crate) fn stack_floor(&self) -> usize {
+        self.floor
     }
 
     /// Whether the thread has room for more calls inside of each other.
@@ -1390,8 +1396,10 @@ impl Vm {
                 *r = (Obj(u32::MAX), 0);
             }
         }
+        self.wasm.iter_mut().for_each(|w| w.begin());
         let m = self.marker(extra, false);
         let gone = self.heap.collect(m);
+        self.wasm.iter_mut().for_each(|w| w.end());
         let mut hosts = Vec::new();
         for r in gone {
             self.modules.iter_mut().filter(|m| m.realm == r).for_each(|m| m.forget());
@@ -1422,6 +1430,7 @@ impl Vm {
         m.values(&self.temps);
         m.values(extra);
         m.values(self.held.iter().flatten());
+        self.wasm.iter().for_each(|w| w.trace(&mut m));
         self.frames.iter().for_each(|f| f.trace(&mut m));
         self.protos.iter().for_each(|o| m.object(*o));
         m.object(self.global);

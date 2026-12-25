@@ -143,7 +143,7 @@ fn find() -> Option<Layout> {
     }
     let bytes: Vec<u8> = vec![1; 5];
     let at = bytes.as_ptr() as u64;
-    let buffer = Kind::Buffer(bytes);
+    let buffer = Kind::Buffer(bytes.into());
     let w = words::<Kind, 4>(&buffer);
     let same_place = w[(start + vec_ptr) as usize / 8] == at && w[(start + vec_len) as usize / 8] == 5;
     let view = Box::new(Typed { buffer: Obj(0), element: Element::U8, offset: 0, length: 0, declared: None });
