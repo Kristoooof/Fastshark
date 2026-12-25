@@ -4,7 +4,7 @@
 //! JavaScript. Values travel between them as bytes.
 
 use super::nodes::{arg_text, text_value};
-use super::{Msg, Output, Setup, World, load, report, start, world};
+use super::{Inbox, Msg, Output, Setup, World, load, report, start, world};
 use crate::html;
 use fastshark_js::clone;
 use fastshark_js::object::{Kind, Native, Res};
@@ -13,8 +13,7 @@ use fastshark_js::value::Value;
 use fastshark_js::vm::{Call, Vm};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, OnceLock, Mutex, MutexGuard, PoisonError};
 use url::Url;
 
 const NOTHING: Res = Ok(Value::Undefined);
@@ -28,7 +27,7 @@ pub struct Origin {
     pub name: String,
     pub module: bool,
     pub id: u64,
-    pub(crate) parent: Sender<Msg>,
+    pub(crate) parent: Inbox,
     /// The script, if the page made it itself.
     pub file: Option<Vec<u8>>,
 }
@@ -46,17 +45,36 @@ pub enum To {
     Channel(u64),
 }
 
+/// A message: a value, and the ports that go along.
+#[derive(Clone, Debug, Default)]
+pub struct Parcel {
+    pub bytes: Vec<u8>,
+    pub ports: Vec<u64>,
+}
+
+enum Owner {
+    Thread(Inbox),
+    /// Another process has it, so the browser takes its messages.
+    Outside,
+}
+
 struct Port {
     other: u64,
-    owner: Option<Sender<Msg>>,
-    waiting: Vec<Vec<u8>>,
+    owner: Option<Owner>,
+    waiting: Vec<Parcel>,
 }
+
+/// Takes messages for ports in other processes, by the number of the port.
+pub type Way = Box<dyn Fn(u64, Parcel) + Send + Sync>;
+
+/// Set once by a process that has ports elsewhere.
+pub static OUTSIDE: OnceLock<Way> = OnceLock::new();
 
 struct Channel {
     /// Site, origin and name.
     name: (String, String, String),
     id: u64,
-    owner: Sender<Msg>,
+    owner: Inbox,
 }
 
 /// Numbers cannot be guessed or made up by scripts: they only have objects.
@@ -90,12 +108,31 @@ fn bytes(vm: &Vm, c: Call, i: usize) -> Vec<u8> {
     super::host::bytes_of(vm, &vm.arg(c, i)).unwrap_or_default()
 }
 
-fn buffer(vm: &mut Vm, b: Vec<u8>) -> Value {
+/// What `packed` in the prelude made: the bytes and the numbers of the ports.
+pub fn parcel(vm: &Vm, v: &Value) -> Parcel {
+    let all = vm.array_items(v);
+    let ports = all.get(1).map(|p| vm.array_items(p)).unwrap_or_default();
+    let number = |v: &Value| if let Value::Num(n) = v { Some(*n as u64) } else { None };
+    Parcel {
+        bytes: all.first().and_then(|b| super::host::bytes_of(vm, b)).unwrap_or_default(),
+        ports: ports.iter().filter_map(number).collect(),
+    }
+}
+
+/// The same for a script that receives it.
+pub fn unparcel(vm: &mut Vm, p: Parcel) -> Value {
+    let ports = p.ports.iter().map(|n| num(*n)).collect();
+    let ports = Value::Obj(vm.new_array(ports));
+    let bytes = buffer(vm, p.bytes);
+    Value::Obj(vm.new_array(vec![bytes, ports]))
+}
+
+pub fn buffer(vm: &mut Vm, b: Vec<u8>) -> Value {
     Value::Obj(vm.new_object(Proto::ArrayBuffer, Kind::Buffer(b)))
 }
 
 /// Arguments for the hook `received`.
-pub fn arguments(vm: &mut Vm, to: To, bytes: Vec<u8>) -> [Value; 3] {
+pub fn arguments(vm: &mut Vm, to: To, parcel: Parcel) -> [Value; 3] {
     let (kind, id) = match to {
         To::Me => ("me", 0),
         To::Worker(n) => ("worker", n),
@@ -103,7 +140,7 @@ pub fn arguments(vm: &mut Vm, to: To, bytes: Vec<u8>) -> [Value; 3] {
         To::Port(n) => ("port", n),
         To::Channel(n) => ("channel", n),
     };
-    [text_value(kind), num(id), buffer(vm, bytes)]
+    [text_value(kind), num(id), unparcel(vm, parcel)]
 }
 
 /// Loads and runs the script of a worker.
@@ -166,6 +203,7 @@ fn worker(vm: &mut Vm, c: Call) -> Res {
         worker: Some(Origin { url, name, module, id, parent: w.inbox.clone(), file }),
         files: w.files.clone(),
         kept: None,
+        around: None,
     };
     let sink = w.sink.clone();
     let quiet = move |o: Output| {
@@ -180,7 +218,7 @@ fn worker(vm: &mut Vm, c: Call) -> Res {
 
 /// `(worker, bytes)`
 fn to_worker(vm: &mut Vm, c: Call) -> Res {
-    let (id, b) = (id(vm, c, 0), bytes(vm, c, 1));
+    let (id, b) = (id(vm, c, 0), parcel(vm, &vm.arg(c, 1)));
     if let Some(s) = world(vm).workers.get(&id) {
         let _ = s.inbox.send(Msg::Packed(To::Me, b));
     }
@@ -195,7 +233,7 @@ fn stop_worker(vm: &mut Vm, c: Call) -> Res {
 
 /// `(bytes, is an error)`, from a worker.
 fn to_parent(vm: &mut Vm, c: Call) -> Res {
-    let (b, broken) = (bytes(vm, c, 0), vm.arg(c, 1).truthy());
+    let (b, broken) = (parcel(vm, &vm.arg(c, 0)), vm.arg(c, 1).truthy());
     if let Some((id, parent)) = &world(vm).parent {
         let to = if broken { To::Broken(*id) } else { To::Worker(*id) };
         let _ = parent.send(Msg::Packed(to, b));
@@ -242,7 +280,7 @@ fn take_port(vm: &mut Vm, c: Call) -> Res {
         for b in p.waiting.drain(..) {
             let _ = inbox.send(Msg::Packed(To::Port(id), b));
         }
-        p.owner = Some(inbox);
+        p.owner = Some(Owner::Thread(inbox));
     }
     NOTHING
 }
@@ -264,17 +302,73 @@ fn close_port(vm: &mut Vm, c: Call) -> Res {
 }
 
 fn send_port(vm: &mut Vm, c: Call) -> Res {
-    let (id, b) = (id(vm, c, 0), bytes(vm, c, 1));
+    let (id, b) = (id(vm, c, 0), parcel(vm, &vm.arg(c, 1)));
     let mut p = post();
-    let Some(other) = p.ports.get(&id).map(|p| p.other) else { return NOTHING };
-    if let Some(o) = p.ports.get_mut(&other) {
+    if let Some(other) = p.ports.get(&id).map(|p| p.other) {
+        p.deliver(other, b);
+    }
+    NOTHING
+}
+
+impl Post {
+    fn deliver(&mut self, to: u64, b: Parcel) {
+        let Some(o) = self.ports.get_mut(&to) else { return };
         match &o.owner {
-            Some(s) => drop(s.send(Msg::Packed(To::Port(other), b))),
+            Some(Owner::Thread(s)) => drop(s.send(Msg::Packed(To::Port(to), b))),
+            Some(Owner::Outside) => {
+                self.leave(&b.ports);
+                if let Some(way) = OUTSIDE.get() {
+                    way(to, b);
+                }
+            }
             None if o.waiting.len() < MAX_WAITING => o.waiting.push(b),
             None => {}
         }
     }
-    NOTHING
+
+    /// These ports are on their way to another process.
+    fn leave(&mut self, ports: &[u64]) {
+        for id in ports {
+            let Some(p) = self.ports.get_mut(id) else { continue };
+            p.owner = Some(Owner::Outside);
+            for b in std::mem::take(&mut p.waiting) {
+                self.deliver(*id, b);
+            }
+        }
+    }
+}
+
+/// Hands ports over to the browser, before the message that they go with.
+pub fn ports_leave(ports: &[u64]) {
+    post().leave(ports);
+}
+
+/// Ports that came from another process, by the numbers that the browser gave
+/// them. Returns the numbers of their ends here.
+pub fn ports_arrive(ports: &[u64]) -> Vec<u64> {
+    let mut p = post();
+    let mut own = Vec::new();
+    for far in ports {
+        if p.ports.contains_key(far) {
+            continue;
+        }
+        let near = next_id();
+        p.ports.insert(*far, Port { other: near, owner: Some(Owner::Outside), waiting: Vec::new() });
+        p.ports.insert(near, Port { other: *far, owner: None, waiting: Vec::new() });
+        own.push(near);
+    }
+    own
+}
+
+/// Something that was sent to a port from another process.
+pub fn from_outside(port: u64, mut b: Parcel) {
+    b.ports = ports_arrive(&b.ports);
+    let mut p = post();
+    // Only those that were given away can be meant.
+    let other = p.ports.get(&port).filter(|p| matches!(p.owner, Some(Owner::Outside))).map(|p| p.other);
+    if let Some(other) = other {
+        p.deliver(other, b);
+    }
 }
 
 fn open_channel(vm: &mut Vm, c: Call) -> Res {
@@ -287,7 +381,7 @@ fn open_channel(vm: &mut Vm, c: Call) -> Res {
 }
 
 fn send_channel(vm: &mut Vm, c: Call) -> Res {
-    let (id, b) = (id(vm, c, 0), bytes(vm, c, 1));
+    let (id, b) = (id(vm, c, 0), parcel(vm, &vm.arg(c, 1)));
     let mut p = post();
     let Some(name) = p.channels.iter().find(|c| c.id == id).map(|c| c.name.clone()) else { return NOTHING };
     // Threads that ended are noticed here.

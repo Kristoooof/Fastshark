@@ -5,6 +5,7 @@ use super::{Msg, Output, World, fire, hook, listens, report, world};
 use crate::STACK_SIZE;
 use crate::dom::{Document, NodeId};
 use crate::net::{Credentials, Fetch, Kind, Request};
+use crate::html;
 use crate::page::{Engine, decode, resolve};
 use crate::store::{self, Site};
 use fastshark_js::code::{Code, Source};
@@ -84,6 +85,8 @@ pub struct Loader {
     imports: Vec<(String, String)>,
     /// Code stays shared as long as the page is open.
     codes: Vec<Arc<Code>>,
+    /// Scripts that ran in another page, which their nodes just leave.
+    pub ended: Vec<NodeId>,
     pub waiting: usize,
     pub settled: bool,
     pub scrolled: bool,
@@ -91,6 +94,11 @@ pub struct Loader {
     pub watch: bool,
     /// The deferred scripts have run.
     content_done: bool,
+    /// A script writes the page anew, and has not closed it yet; `Some(true)`
+    /// before the first piece.
+    open: Option<bool>,
+    /// It did so.
+    pub written: bool,
 }
 
 impl Loader {
@@ -361,6 +369,11 @@ pub fn begin(vm: &mut Vm) {
         };
         enqueue(vm, n, t, place);
     }
+    for n in doc.deep(Document::ROOT) {
+        if doc.tag(n) == Some("iframe") && doc.closest(n, "template").is_none() {
+            super::frames::connected(vm, n);
+        }
+    }
 }
 
 /// A script was put into the page, or got its address there.
@@ -391,16 +404,59 @@ pub fn script_connected(vm: &mut Vm, n: NodeId) {
     }
 }
 
+/// `document.open`: everything goes, and `write` begins a new page.
+pub fn open(vm: &mut Vm) {
+    let w = world(vm);
+    if w.ready != Ready::Complete || w.loader.open.is_some() {
+        return;
+    }
+    nodes::clear(vm, Document::ROOT);
+    let w = world(vm);
+    (w.ready, w.loader.open, w.loader.written) = (Ready::Loading, Some(true), true);
+    w.loader.content_done = false;
+    w.started = Instant::now();
+}
+
+/// `document.close`
+pub fn close(vm: &mut Vm) {
+    let w = world(vm);
+    if let Some(empty) = w.loader.open.take() {
+        // Even an empty page has its three elements.
+        if empty {
+            write_first(vm, "");
+        }
+        world(vm).wants_frame = true;
+    }
+}
+
+/// The first piece of a new page.
+fn write_first(vm: &mut Vm, html: &str) {
+    let new = html::parse(html);
+    let w = world(vm);
+    let to = w.dom.create_fragment();
+    w.dom.import(&new, Document::ROOT, to);
+    w.note(to, true);
+    let scripts: Vec<NodeId> = w.doc().descendants(to).filter(|n| w.doc().tag(*n) == Some("script")).collect();
+    w.loader.ordered.extend(scripts);
+    if let Err(e) = nodes::insert(vm, Document::ROOT, to, None) {
+        report(vm, e);
+    }
+}
+
 /// `document.write`: right after the running script.
 pub fn write(vm: &mut Vm, html: &str) {
+    if world(vm).loader.write_at.is_none() && world(vm).ready == Ready::Complete {
+        open(vm);
+    }
+    if let Some(first @ true) = &mut world(vm).loader.open {
+        *first = false;
+        return write_first(vm, html);
+    }
     let w = world(vm);
     let doc = w.dom.doc.clone();
     let at = w.loader.write_at.filter(|n| w.is_connected(*n));
     let parent = at.and_then(|n| doc.parent(n)).or_else(|| doc.find("body"));
     let Some(parent) = parent else { return };
-    if at.is_none() && w.ready == Ready::Complete {
-        nodes::clear(vm, parent);
-    }
     let f = nodes::parse(vm, parent, html, true);
     let w = world(vm);
     // External scripts written into the page hold up the ones that follow.
@@ -515,7 +571,7 @@ pub fn proceed(vm: &mut Vm) {
         }
     }
     let w = world(vm);
-    if !w.loader.queue.is_empty() || !w.loader.deferred.is_empty() {
+    if !w.loader.queue.is_empty() || !w.loader.deferred.is_empty() || w.loader.open.is_some() {
         return;
     }
     if w.ready == Ready::Loading {
@@ -531,6 +587,7 @@ pub fn proceed(vm: &mut Vm) {
     let calm = l.settled && l.waiting == 0 && w.loading_images == 0;
     if w.ready == Ready::Interactive && done && (calm || w.started.elapsed() > PATIENCE) {
         advance(vm, Ready::Complete);
+        super::frames::inner_finished(vm);
         (world(vm).sink)(Output::Loaded);
     }
 }
@@ -560,11 +617,11 @@ fn advance(vm: &mut Vm, to: Ready) {
 impl World {
     /// When to look at the state of loading again without being asked.
     pub fn patience(&self) -> Option<Instant> {
-        if self.parent.is_some() {
+        if self.worker || self.ended {
             return None;
         }
         let l = &self.loader;
-        let idle = l.queue.is_empty() && l.deferred.is_empty();
+        let idle = l.queue.is_empty() && l.deferred.is_empty() && l.open.is_none();
         let calm = l.settled && l.waiting == 0 && self.loading_images == 0;
         // `proceed` may have stopped to let the user in.
         let next = match self.ready {

@@ -63,6 +63,7 @@ pub struct Request<'a> {
     pub reload: bool,
 }
 
+#[derive(Clone, Debug)]
 pub struct Response {
     /// After redirects.
     pub url: Url,

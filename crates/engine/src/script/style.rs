@@ -309,10 +309,13 @@ fn read(text: &str, name: &str) -> String {
 }
 
 pub static STYLE: HostClass =
-    HostClass { name: "CSSStyleDeclaration", get: Some(get), set: Some(set), delete: None, keys: None, list: None };
+    HostClass { name: "CSSStyleDeclaration",
+        get: Some(|vm, o, key| vm.at_home(o, |vm| get(vm, o, key))),
+        set: Some(|vm, o, key, v| vm.at_home(o, |vm| set(vm, o, key, v))),
+        delete: None, keys: None, list: None };
 pub static COMPUTED: HostClass = HostClass {
     name: "CSSStyleDeclaration",
-    get: Some(get),
+    get: Some(|vm, o, key| vm.at_home(o, |vm| get(vm, o, key))),
     set: Some(refuse),
     delete: None,
     keys: Some(names),
@@ -331,7 +334,7 @@ enum Of {
 fn target(vm: &Vm, v: &Value) -> Option<Of> {
     match vm.heap.kind(v.as_obj()?) {
         Kind::Host(c, id) if std::ptr::eq(*c, &STYLE) => Some(Of::Inline(NodeId(*id as u32))),
-        Kind::Host(c, id) if std::ptr::eq(*c, &COMPUTED) => Some(Of::Computed(NodeId((*id >> 1) as u32), id & 1 == 1)),
+        Kind::Host(c, id) if std::ptr::eq(*c, &COMPUTED) => Some(Of::Computed(NodeId(*id as u32 >> 1), id & 1 == 1)),
         _ => None,
     }
 }
@@ -578,7 +581,7 @@ fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
     if name.starts_with("--") {
         return s.variable(name).unwrap_or_default().trim().into();
     }
-    let used = |vm: &mut Vm| world(vm).measure(id).map(|b| (b.w, b.h));
+    let used = |vm: &mut Vm| super::frames::laid_out(vm).measure(id).map(|b| (b.w, b.h));
     let side = |n: &str| ["top", "right", "bottom", "left"].iter().position(|s| *s == n);
     let four = |v: [String; 4]| {
         if v[1] != v[3] {

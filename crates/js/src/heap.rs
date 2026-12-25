@@ -175,6 +175,9 @@ pub struct Marker {
     /// Objects of the embedding program that live and die together.
     groups: Vec<Vec<Obj>>,
     group_of: HashMap<Obj, usize>,
+    /// What belongs to worlds that are only there for what still uses them,
+    /// by their number.
+    dormant: HashMap<u32, Marker>,
     /// `Heap::generation` while this is at work.
     pub generation: u32,
     /// Whether this is only about new objects.
@@ -187,6 +190,25 @@ impl Marker {
         let n = self.groups.len();
         self.group_of.extend(all.iter().map(|o| (*o, n)));
         self.groups.push(all);
+    }
+
+    /// `all` is alive if anything of this world is.
+    pub fn dormant(&mut self, world: u32, all: Marker) {
+        self.dormant.insert(world, all);
+    }
+
+    /// Something of this world is in use.
+    #[inline]
+    pub fn world(&mut self, world: u32) {
+        if !self.dormant.is_empty()
+            && let Some(m) = self.dormant.remove(&world)
+        {
+            self.objects.extend(m.objects);
+            self.cells.extend(m.cells);
+            self.shapes.extend(m.shapes);
+            self.keys.extend(m.keys);
+            m.groups.into_iter().for_each(|g| self.group(g));
+        }
     }
 
     pub fn value(&mut self, v: &Value) {
@@ -247,6 +269,12 @@ pub struct Heap {
     live: usize,
     /// Collect when long strings take more than this.
     texts: usize,
+}
+
+/// The world that an object of the embedding program belongs to: its number
+/// is the upper half of what the program keeps there.
+pub fn world_of(id: u64) -> u32 {
+    (id >> 32) as u32
 }
 
 const MIN_LIMIT: usize = 32 << 20;
@@ -361,6 +389,24 @@ impl Heap {
     /// not look there.
     pub fn keep(&mut self, o: Obj) {
         self.kept.push(o);
+    }
+
+    /// Lets two objects take each other's place, for everybody who has them.
+    pub fn exchange(&mut self, a: Obj, b: Obj) {
+        if a == b {
+            return;
+        }
+        // Both count as changed from here on.
+        let (x, y) = (std::ptr::from_mut(self.get_mut(a)), std::ptr::from_mut(self.get_mut(b)));
+        // SAFETY: they are different objects, and nothing moves the list of
+        // objects in between.
+        unsafe { std::mem::swap(&mut *x, &mut *y) };
+        // How old they are goes with the place.
+        let (x, y) = (self.get(a).age, self.get(b).age);
+        self.objects[a.0 as usize].as_mut().into_iter().for_each(|o| o.age = y);
+        self.objects[b.0 as usize].as_mut().into_iter().for_each(|o| o.age = x);
+        self.kept.extend([a, b]);
+        self.epoch = self.epoch.wrapping_add(1);
     }
 
     #[inline(always)]
@@ -993,7 +1039,8 @@ impl Heap {
     }
 
     /// Frees everything that cannot be reached from what `m` already holds.
-    pub fn collect(&mut self, mut m: Marker) {
+    /// Returns the worlds that nothing uses.
+    pub fn collect(&mut self, mut m: Marker) -> Vec<u32> {
         // Entries of weak maps live only as long as their keys.
         let mut weak: Vec<Obj> = Vec::new();
         loop {
@@ -1020,6 +1067,7 @@ impl Heap {
             }
         }
         self.sweep(&weak);
+        m.dormant.into_keys().collect()
     }
 
     fn trace(&mut self, m: &mut Marker, weak: &mut Vec<Obj>) {
@@ -1031,6 +1079,12 @@ impl Heap {
                 }
                 m.values(&object.slots);
                 object.kind.trace(m);
+                match &object.kind {
+                    Kind::Function(c) => m.world(c.code.realm),
+                    Kind::Native(n) => m.world(n.realm),
+                    Kind::Host(_, id) => m.world(world_of(*id)),
+                    _ => {}
+                }
                 if matches!(object.kind, Kind::Host(..))
                     && let Some(g) = m.group_of.get(&o)
                 {

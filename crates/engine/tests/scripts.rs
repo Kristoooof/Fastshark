@@ -1,7 +1,7 @@
 //! Scripts in pages, compared with what Chromium printed for the same files.
 
 use fastshark_engine::layout::changes::difference;
-use fastshark_engine::paint::{Canvas, Painter, Rect};
+use fastshark_engine::paint::{Canvas, Ground, Painter, Rect};
 use fastshark_engine::script::{self, Input, Output, Setup};
 use fastshark_engine::{Engine, Url, Viewport, page};
 use std::path::PathBuf;
@@ -32,6 +32,7 @@ fn console(html: &str) -> Vec<String> {
         worker: None,
         files: Default::default(),
         kept: None,
+        around: None,
     };
     let sink = move |o| drop(tx.lock().expect("sink").send(o));
     let script = script::start(engine, page, setup, Arc::new(sink)).expect("thread");
@@ -69,6 +70,11 @@ fn compare(name: &str) {
     }
     let extra: Vec<_> = got.iter().filter(|g| !g.contains(" = ")).cloned().collect();
     assert!(wrong.is_empty(), "\n{wrong}{}", extra.join("\n"));
+}
+
+#[test]
+fn frames() {
+    compare("frames");
 }
 
 #[test]
@@ -202,6 +208,7 @@ fn partial_painting() {
         worker: None,
         files: Default::default(),
         kept: None,
+        around: None,
     };
     let page = page::from_html(&engine, &url, &html);
     let sink = move |o| drop(tx.lock().expect("sink").send(o));
@@ -213,7 +220,7 @@ fn partial_painting() {
         let mut canvas = Canvas::new(pixels, width, height);
         canvas.clip = clip;
         let (fonts, images, layout) = (&engine.fonts, &engine.images, &v.layout);
-        Painter { fonts, images, layout, scale, hover: None, scrolls: &scrolls }.page(&mut canvas, 11.0, whole);
+        Painter { fonts, images, layout, scale, hover: None, scrolls: &scrolls }.page(&mut canvas, 11.0, whole, true);
     };
     let mut pixels = vec![0; (width * height) as usize];
     let (mut last, mut partial): (Option<fastshark_engine::View>, _) = (None, 0);
@@ -436,7 +443,7 @@ fn painting_at_once() {
             scrolls: &Default::default(),
         };
         let mut one = vec![0u32; w * h];
-        painter.page(&mut Canvas::new(&mut one, w as u32, h as u32), 13.0, Rect::new(0, 0, w as i32, h as i32));
+        painter.page(&mut Canvas::new(&mut one, w as u32, h as u32), 13.0, Rect::new(0, 0, w as i32, h as i32), true);
         if name == "plain" {
             assert!(one.contains(&0xFF_0000), "no picture");
         }
@@ -445,7 +452,7 @@ fn painting_at_once() {
             for y in clip.y0..clip.y1 {
                 many[y as usize * w..][clip.x0 as usize..clip.x1 as usize].fill(0x12_3456);
             }
-            painter.page_at_once(&mut many, (w as i32, h as i32), 13.0, clip);
+            painter.page_at_once(&mut many, (w as i32, h as i32), 13.0, clip, Ground::White);
             let bad = one.iter().zip(&many).filter(|(a, b)| a != b).count();
             let first = one.iter().zip(&many).position(|(a, b)| a != b).map(|i| (i % w, i / w));
             assert_eq!((bad, first), (0, None), "{name} {clip:?}");
@@ -480,6 +487,7 @@ fn freezing() {
             worker: None,
             files: Default::default(),
             kept,
+            around: None,
         };
         let page = page::from_html(&engine, &url, html);
         let sink = move |o| drop(tx.lock().expect("sink").send(o));

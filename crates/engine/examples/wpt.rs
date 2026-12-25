@@ -29,6 +29,7 @@ fn run(address: &str) -> Result<Vec<(bool, String)>, String> {
         worker: None,
         files: Default::default(),
         kept: None,
+        around: None,
     };
     let sink = move |o| drop(tx.lock().expect("sink").send(o));
     let script = script::start(engine, page, setup, Arc::new(sink)).ok_or("no thread")?;

@@ -508,6 +508,38 @@ impl DomBuilder {
         copy
     }
 
+    /// Copies a node of another document with all below it, also in shadow
+    /// trees. `pairs` gets the old and the new number of each.
+    pub fn adopt(&mut self, other: &Document, id: NodeId, pairs: &mut Vec<(NodeId, NodeId)>) -> NodeId {
+        let first = pairs.len();
+        // The copy waits below its parent, which is known by then.
+        let mut todo = vec![(id, None, false)];
+        while let Some((old, parent, shadow)) = todo.pop() {
+            let new = match (other.tag(old), other.text(old), other.comment(old)) {
+                (Some(tag), ..) => {
+                    let attrs: Vec<(String, String)> = other.attrs(old).map(|(k, v)| (k.into(), v.into())).collect();
+                    self.create_element(tag, &attrs)
+                }
+                (_, Some(t), _) => self.create_text(t),
+                (.., Some(t)) => self.create_comment(t),
+                _ => match parent.filter(|_| shadow) {
+                    Some(host) => self.attach_shadow(host),
+                    None => self.create_fragment(),
+                },
+            };
+            if let Some(p) = parent.filter(|_| !shadow) {
+                self.insert(p, new, None);
+            }
+            pairs.push((old, new));
+            // The last one goes in first, so that they come out in order.
+            let mut below: Vec<_> = other.children(old).map(|c| (c, Some(new), false)).collect();
+            below.extend(other.shadow_root(old).map(|r| (r, Some(new), true)));
+            todo.extend(below.into_iter().rev());
+        }
+        pairs[first].1
+    }
+
+
     /// Copies the children of a node of another document to the end of `to`.
     pub fn import(&mut self, other: &Document, from: NodeId, to: NodeId) {
         let mut open = vec![(from, to)];

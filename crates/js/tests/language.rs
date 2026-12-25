@@ -1,5 +1,7 @@
 //! Small programs with the value of their last expression.
 
+use fastshark_js::heap::Flags;
+use fastshark_js::object::Kind;
 use fastshark_js::value::Value;
 use fastshark_js::vm::Vm;
 
@@ -1273,4 +1275,67 @@ fn temporal_comes_late() {
         "object"
     );
     assert_eq!(run("Object.freeze(Temporal); typeof Temporal.Instant.from"), "function");
+}
+
+/// Runs a program in the world in use.
+fn run_there(vm: &mut Vm, src: &str) -> Value {
+    vm.enter(|vm| vm.run_script("test", src)).expect("runs")
+}
+
+#[test]
+fn worlds_end_with_their_last_object() {
+    static THING: fastshark_js::object::HostClass = fastshark_js::object::HostClass {
+        name: "Thing",
+        get: None,
+        set: None,
+        delete: None,
+        keys: None,
+        list: None,
+    };
+    let mut vm = Vm::new();
+    let old = vm.global;
+    // Somebody holds the window of a frame, which then gets another page.
+    let (first, second) = (vm.new_realm(), vm.new_realm());
+    let window = vm.global_of(first).expect("global");
+    let key = vm.heap.key("w");
+    vm.heap.put(old, key, Value::Obj(window), Flags::ALL);
+    let of_first = vm.in_realm(first, |vm| {
+        vm.host = Some(Box::new(first));
+        run_there(vm, "var a = 1; (function () { return a })")
+    });
+    vm.in_realm(second, |vm| run_there(vm, "var a = 2"));
+    vm.move_into(second, window);
+    assert_eq!(vm.global_of(second), Some(window));
+    assert_ne!(vm.global_of(first), Some(window));
+    let seen = run_there(&mut vm, "w.a");
+    assert_eq!(vm.display(&seen), "2");
+    // What was made before still finds its own.
+    let seen = vm.call(&of_first, Value::Undefined, &[]).expect("runs");
+    assert_eq!(vm.display(&seen), "1");
+    vm.close_realm(first);
+    let held = vm.hold(of_first);
+    vm.collect(&[]);
+    assert!(vm.host_of(first).is_some());
+    vm.release(held);
+    vm.enter(|_| ());
+    vm.collect(&[]);
+    assert!(vm.host_of(first).is_none());
+    // An object of the program keeps its world as well.
+    let third = vm.new_realm();
+    assert_eq!(third, first);
+    let thing = vm.in_realm(third, |vm| {
+        vm.host = Some(Box::new(third));
+        vm.alloc(None, Kind::Host(&THING, u64::from(third) << 32 | 5))
+    });
+    let held = vm.hold(Value::Obj(thing));
+    vm.close_realm(third);
+    vm.collect(&[]);
+    assert!(vm.host_of(third).is_some());
+    assert_eq!(vm.at_home(thing, |vm| vm.realm()), third);
+    vm.release(held);
+    vm.enter(|_| ());
+    vm.collect(&[]);
+    assert!(vm.host_of(third).is_none());
+    let seen = run_there(&mut vm, "w.a + 1");
+    assert_eq!(vm.display(&seen), "3");
 }

@@ -15,11 +15,14 @@ use std::rc::Rc;
 
 pub static LIST: HostClass = HostClass {
     name: "List",
-    get: Some(get),
+    get: Some(|vm, o, key| vm.at_home(o, |vm| get(vm, o, key))),
     set: None,
     delete: None,
-    keys: Some(keys),
-    list: Some(HostList { item, length }),
+    keys: Some(|vm, o| vm.at_home(o, |vm| keys(vm, o))),
+    list: Some(HostList {
+        item: |vm, o, i| vm.at_home(o, |vm| item(vm, o, i)),
+        length: |vm, o| vm.at_home(o, |vm| length(vm, o)),
+    }),
 };
 
 /// What is in a list.
@@ -96,7 +99,7 @@ pub fn live(vm: &mut Vm, root: NodeId, what: What, proto: Option<Obj>) -> Value 
         l.all.push(None);
         l.all.len() - 1
     });
-    let object = vm.alloc(proto, Kind::Host(&LIST, at as u64));
+    let object = vm.alloc(proto, Kind::Host(&LIST, nodes::here(vm, at as u32)));
     vm.heap.keep(object);
     let l = &mut world(vm).live;
     l.all[at] = Some(Live { object, root, what: key.1.clone(), from: 0, items: Vec::new() });
@@ -178,7 +181,7 @@ impl World {
 }
 
 fn place(vm: &Vm, o: Obj) -> usize {
-    if let Kind::Host(_, at) = vm.heap.kind(o) { *at as usize } else { usize::MAX }
+    if let Kind::Host(_, at) = vm.heap.kind(o) { *at as u32 as usize } else { usize::MAX }
 }
 
 /// The short way to `childNodes` and `children`.

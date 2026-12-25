@@ -73,6 +73,8 @@ pub struct Hit {
     pub node: Option<NodeId>,
     /// Scrollable boxes from the inside out, with their scroll range.
     pub scrollers: Vec<(NodeId, (f32, f32))>,
+    /// The frame there, and the place in the page that it shows.
+    pub frame: Option<(Arc<crate::frame::Surface>, (f32, f32))>,
 }
 
 #[derive(Debug)]
@@ -488,6 +490,12 @@ fn hit_own(f: &Fragment, at: (f32, f32), p: (f32, f32), out: &mut Hit) -> bool {
     let found = is_there && is_inside(f, at, p);
     if found {
         out.node = Some(f.node);
+        if let FragmentKind::Image(data, [x, y, w, h]) = &f.kind
+            && let Some(s) = data.inner_page()
+        {
+            let (px, py) = (p.0 - at.0 - x, p.1 - at.1 - y);
+            out.frame = (px >= 0.0 && py >= 0.0 && px < *w && py < *h).then(|| (s.clone(), (px, py)));
+        }
     }
     found
 }

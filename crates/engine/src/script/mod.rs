@@ -5,6 +5,7 @@
 mod affect;
 mod canvas;
 mod database;
+pub mod frames;
 mod host;
 mod lists;
 mod load;
@@ -17,7 +18,7 @@ pub mod storage;
 mod style;
 #[cfg(test)]
 mod tests;
-mod worker;
+pub mod worker;
 
 use crate::css::selector::{Pseudo, Selector, Traits};
 use crate::css::sheet::{MediaQuery, Stylesheet, Viewport};
@@ -76,6 +77,13 @@ pub enum Input {
     /// The tab was not looked at for long. The answer is `Output::Frozen`,
     /// unless the page has something important to do.
     Freeze,
+    /// About a page for a frame: its number, that of the load, and the answer.
+    Framed(u64, u64, frames::Answer),
+    /// A message for a window: the number of its frame or 0, who sent it, and
+    /// the origin of that.
+    Posted(u64, frames::Address, String, worker::Parcel),
+    /// The user went into the frame with this number.
+    IntoFrame(u64),
     /// Another tab of the site changed the storage.
     Stored {
         key: Option<String>,
@@ -160,6 +168,26 @@ pub enum Output {
     Frozen(Box<View>, f32, String),
     /// The load event has fired.
     Loaded,
+    /// What the page in a frame wants.
+    Inner(Arc<crate::frame::Surface>, Box<Output>),
+    /// A frame needs a page.
+    Frame(Box<frames::Wish>),
+    /// A frame that shows a page of another site has this size now.
+    FrameSize(u64, f32, f32),
+    FrameGone(u64),
+    /// The page in a frame has ended.
+    Ended,
+    /// A message for a window that is not here.
+    Post {
+        to: frames::Address,
+        /// The frame it comes from, or 0.
+        from: u64,
+        parcel: worker::Parcel,
+        /// Only for a page of this origin, or `*`.
+        origin: String,
+    },
+    /// Another page for a window that is not here.
+    Lead(u64, Navigation),
     /// A film has another picture.
     Film,
     /// The page wants the whole screen, or not any more.
@@ -170,15 +198,36 @@ pub enum Output {
 
 type Sink = Arc<dyn Fn(Output) + Send + Sync>;
 
+/// Where a page gets its messages. The pages in its frames share the thread,
+/// so each message says for which of them it is.
+#[derive(Clone)]
+pub(crate) struct Inbox {
+    to: Sender<(u64, Msg)>,
+    /// See `World::number`.
+    world: u64,
+}
+
+impl Inbox {
+    /// Fails when the thread is gone.
+    fn send(&self, m: Msg) -> Result<(), ()> {
+        self.to.send((self.world, m)).map_err(drop)
+    }
+}
+
 /// The window's end of a page with scripts. Dropping it ends them.
 pub struct Script {
-    inbox: Sender<Msg>,
+    inbox: Inbox,
     stop: Arc<AtomicBool>,
 }
 
 impl Script {
     pub fn send(&self, i: Input) {
         let _ = self.inbox.send(Msg::Input(i));
+    }
+
+    /// To the page in a frame, which `Output::Inner` came from.
+    pub fn send_inside(&self, frame: u64, i: Input) {
+        let _ = self.inbox.to.send((0, Msg::Inside(frame, i)));
     }
 }
 
@@ -206,6 +255,8 @@ pub struct Setup {
     pub files: Files,
     /// What the user had done before the page was frozen.
     pub kept: Option<String>,
+    /// Set if the page is in a frame of another one that is not here.
+    pub around: Option<frames::Around>,
 }
 
 /// Files that scripts made, with their type, by address. A page and its
@@ -218,13 +269,14 @@ pub fn is_needed(page: &Page) -> bool {
     // Animations need the event loop as well.
     page.moves()
         || doc.descendants(Document::ROOT).any(|n| {
-            matches!(doc.tag(n), Some("script" | "video" | "audio"))
+            matches!(doc.tag(n), Some("script" | "video" | "audio" | "iframe"))
                 || doc.attrs(n).any(|(k, _)| k.starts_with("on") && k.len() > 3)
         })
 }
 
 pub fn start(engine: Arc<Engine>, page: Arc<Page>, setup: Setup, sink: Sink) -> Option<Script> {
-    let (inbox, messages) = channel();
+    let (to, messages) = channel();
+    let inbox = Inbox { to, world: worker::next_id() };
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, flag) = (inbox.clone(), stop.clone());
     let work = move || {
@@ -262,8 +314,17 @@ pub(crate) enum Msg {
         part: Result<Option<Flow>, String>,
     },
     Images,
+    /// For the page in the frame with this number.
+    Inside(u64, Input),
+    /// A page for a frame is ready.
+    Framed {
+        number: u64,
+        load: u64,
+        page: Arc<Page>,
+        alias: Option<&'static str>,
+    },
     /// A message of a script in another thread.
-    Packed(worker::To, Vec<u8>),
+    Packed(worker::To, worker::Parcel),
     Socket(u64, socket::Event),
     Database(crate::database::Happened),
     /// The element, the number of its film, and what happened.
@@ -299,7 +360,20 @@ pub(crate) struct World {
     /// As it was laid out last.
     page: Arc<Page>,
     sink: Sink,
-    inbox: Sender<Msg>,
+    inbox: Inbox,
+    frames: HashMap<NodeId, frames::Frame>,
+    /// The frame it is in.
+    above: Option<frames::Above>,
+    /// The same if the browser looks after that.
+    around: Option<frames::Around>,
+    /// What the address looks like, for pages without one.
+    alias: Option<&'static str>,
+    /// A worker, and no page at all.
+    worker: bool,
+    /// The frame is gone, or shows another page.
+    ended: bool,
+    /// It has another size than before.
+    resized: bool,
 
     dom: DomBuilder,
     session: Session,
@@ -422,7 +496,7 @@ pub(crate) struct World {
     workers: HashMap<u64, Script>,
     sockets: HashMap<u64, Box<dyn socket::Line>>,
     /// The number a worker has in the thread that made it.
-    parent: Option<(u64, Sender<Msg>)>,
+    parent: Option<(u64, Inbox)>,
     leaving: bool,
     /// Tells this thread apart from all others.
     number: u64,
@@ -470,8 +544,8 @@ fn run(
     page: Arc<Page>,
     setup: Setup,
     sink: Sink,
-    inbox: Sender<Msg>,
-    messages: &Receiver<Msg>,
+    inbox: Inbox,
+    messages: &Receiver<(u64, Msg)>,
     stop: Arc<AtomicBool>,
 ) {
     let mut vm = Vm::new();
@@ -479,8 +553,32 @@ fn run(
     vm.zone = iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into());
     vm.language = engine.net.language.as_deref().and_then(|l| l.split([',', ';']).next()).unwrap_or("en-US").into();
     vm.interrupt = Some(stop);
+    vm.trace_host = Some(trace);
+    vm.collected = Some(collected);
+    vm.importer = Some(load::import);
+    set_up(&mut vm, engine, page, &setup, sink, inbox);
+    if !run_prelude(&mut vm, setup.worker.as_ref()) {
+        return;
+    }
+    vm.collect(&[]);
+    vm.heap.shrink();
+    match &setup.worker {
+        Some(o) => {
+            worker::begin(&mut vm, o);
+            if !o.module {
+                vm.enter(|vm| hook(vm, "begun", &[]).map(drop)).unwrap_or_default();
+            }
+        }
+        None => load::begin(&mut vm),
+    }
+    event_loop(&mut vm, messages);
+}
+
+/// Makes the data for the world in use.
+fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink: Sink, inbox: Inbox) {
     let dollar = vm.plain_object();
     vm.heap.make_unique(dollar);
+    let number = inbox.world;
     let page_moves = page.moves();
     let mut w = World {
         dom: DomBuilder::from(page.doc.clone()),
@@ -489,6 +587,13 @@ fn run(
         engine,
         sink,
         inbox,
+        frames: HashMap::new(),
+        above: None,
+        around: setup.around.clone(),
+        alias: None,
+        worker: setup.worker.is_some(),
+        ended: false,
+        resized: false,
         session: Session::default(),
         documents: HashSet::new(),
         contents: HashMap::new(),
@@ -539,8 +644,8 @@ fn run(
         visible: setup.visible,
         scroll: 0.0,
         scrolls: Scrolls::new(),
-        url: setup.url,
-        referrer: setup.referrer,
+        url: setup.url.clone(),
+        referrer: setup.referrer.clone(),
         history: setup.history,
         ready: load::Ready::Loading,
         loader: load::Loader::default(),
@@ -568,27 +673,28 @@ fn run(
         mouse: None,
         moved: false,
         looked: Instant::now(),
-        files: setup.files,
+        files: setup.files.clone(),
         workers: HashMap::new(),
         sockets: HashMap::new(),
         parent: setup.worker.as_ref().map(|o| (o.id, o.parent.clone())),
         leaving: false,
-        number: worker::next_id(),
+        number,
         tables: None,
-        storage: setup.storage,
-        thaw: setup.kept,
+        storage: setup.storage.clone(),
+        thaw: setup.kept.clone(),
     };
-    vm.hold(Value::Obj(dollar));
     let traits = w.page.traits();
     w.traits = traits;
     vm.host = Some(Box::new(w));
-    vm.trace_host = Some(trace);
-    vm.collected = Some(collected);
-    vm.importer = Some(load::import);
-    world(&mut vm).note(Document::ROOT, true);
+    world(vm).note(Document::ROOT, true);
+}
+
+/// Prepares the world in use for scripts. Returns false if that failed.
+fn run_prelude(vm: &mut Vm, worker: Option<&worker::Origin>) -> bool {
+    let dollar = world(vm).dollar;
     let ok = vm.enter(|vm| {
         host::install(vm, dollar)?;
-        if let Some(o) = &setup.worker {
+        if let Some(o) = worker {
             let about = vec![text_value(o.url.as_str()), text_value(&o.name), Value::Bool(o.module)];
             let about = Value::Obj(vm.new_array(about));
             nodes::put(vm, dollar, "worker", about);
@@ -599,27 +705,17 @@ fn run(
     });
     if let Err(e) = ok {
         let text = vm.display(&e);
-        (world(&mut vm).sink)(Output::Log { level: "error".into(), text: format!("prelude: {text}") });
-        return;
+        (world(vm).sink)(Output::Log { level: "error".into(), text: format!("prelude: {text}") });
+        return false;
     }
-    vm.collect(&[]);
-    vm.heap.shrink();
-    match &setup.worker {
-        Some(o) => {
-            worker::begin(&mut vm, o);
-            if !o.module {
-                vm.enter(|vm| hook(vm, "begun", &[]).map(drop)).unwrap_or_default();
-            }
-        }
-        None => load::begin(&mut vm),
-    }
-    event_loop(&mut vm, messages);
+    true
 }
 
 /// Which node objects belong together: those of one tree live as long as any
 /// of them does, and those of the page as long as the page.
-fn trace(vm: &Vm, m: &mut Marker) {
-    let Some(w) = world_ref(vm) else { return };
+fn trace(vm: &Vm, realm: u32, m: &mut Marker) {
+    let Some(w) = vm.host_of(realm).and_then(|h| h.downcast_ref::<World>()) else { return };
+    w.trace_frames(m);
     m.object(w.dollar);
     w.protos.values().for_each(|o| m.object(*o));
     w.customs.values().for_each(|c| m.object(c.0));
@@ -670,6 +766,14 @@ impl Wrappers {
 
 /// Forgets trees that nobody can reach any more.
 fn collected(vm: &mut Vm) {
+    for r in 0..vm.realms() {
+        if vm.host_of(r).is_some() {
+            vm.in_realm(r, clean_up);
+        }
+    }
+}
+
+fn clean_up(vm: &mut Vm) {
     let Some(w) = world_ref(vm) else { return };
     let dead: Vec<u32> = w.wrappers.iter().filter(|(_, o)| !vm.heap.is_live(*o)).map(|(n, _)| n).collect();
     let w = world(vm);
@@ -872,7 +976,7 @@ impl World {
     }
 
     /// Runs something that takes long, usually because of the network.
-    fn background(&self, f: impl FnOnce(Sender<Msg>) + Send + 'static) {
+    fn background(&self, f: impl FnOnce(Inbox) + Send + 'static) {
         let tx = self.inbox.clone();
         let _ = std::thread::Builder::new().name("page".into()).stack_size(2 * STACK_SIZE).spawn(move || f(tx));
     }
@@ -1199,7 +1303,7 @@ impl World {
     }
 
     fn needs_frame(&self) -> bool {
-        if self.parent.is_some() {
+        if self.worker || self.ended {
             return false;
         }
         self.visible && (self.wants_frame || self.changed || self.sheets_changed || !self.shown)
@@ -1213,9 +1317,16 @@ const FRAME: Duration = Duration::from_millis(16);
 /// A page that has not changed for this long gives back some memory.
 const REST_AFTER: Duration = Duration::from_secs(5);
 
-fn event_loop(vm: &mut Vm, messages: &Receiver<Msg>) {
+fn event_loop(vm: &mut Vm, messages: &Receiver<(u64, Msg)>) {
+    let due = |vm: &Vm| {
+        if vm.realms() <= 1 {
+            return world_ref(vm)?.next_due();
+        }
+        let of = |r: u32| vm.host_of(r)?.downcast_ref::<World>()?.next_due();
+        frames::open_worlds(vm).into_iter().filter_map(of).min()
+    };
     loop {
-        let wait = world(vm).next_due().map(|t| t.saturating_duration_since(Instant::now()));
+        let wait = due(vm).map(|t| t.saturating_duration_since(Instant::now()));
         let first = match wait {
             Some(d) if d.is_zero() => messages.try_recv().ok(),
             Some(d) => match messages.recv_timeout(d) {
@@ -1228,55 +1339,79 @@ fn event_loop(vm: &mut Vm, messages: &Receiver<Msg>) {
                 Err(_) => return,
             },
         };
-        let mut batch: VecDeque<Msg> = first.into_iter().chain(messages.try_iter().take(200)).collect();
-        while let Some(m) = batch.pop_front() {
+        let mut batch: VecDeque<(u64, Msg)> = first.into_iter().chain(messages.try_iter().take(200)).collect();
+        while let Some((to, m)) = batch.pop_front() {
             // Of many small movements only the last one counts.
-            let is_move = |m: &Msg| matches!(m, Msg::Input(Input::Mouse(Mouse { kind: MouseKind::Move, .. })));
-            let is_scroll = |m: &Msg| matches!(m, Msg::Input(Input::Scroll(..)));
-            if let Some(next) = batch.front()
-                && (is_move(&m) && is_move(next) || is_scroll(&m) && is_scroll(next))
-            {
+            let is_move = |i: &Input| matches!(i, Input::Mouse(Mouse { kind: MouseKind::Move, .. }));
+            let is_scroll = |i: &Input| matches!(i, Input::Scroll(..));
+            let is_old = match (&m, batch.front()) {
+                (Msg::Input(a), Some((n, Msg::Input(b)))) if *n == to => {
+                    is_move(a) && is_move(b) || is_scroll(a) && is_scroll(b)
+                }
+                (Msg::Inside(x, a), Some((_, Msg::Inside(y, b)))) if x == y => {
+                    is_move(a) && is_move(b) || is_scroll(a) && is_scroll(b)
+                }
+                _ => false,
+            };
+            if is_old {
                 continue;
             }
             if matches!(m, Msg::Stop) {
                 return;
             }
-            receive(vm, m);
-            settle(vm);
+            let (realm, m) = match m {
+                Msg::Inside(frame, i) => (frames::inside(vm, frame), Msg::Input(i)),
+                m => (frames::world_by_number(vm, to), m),
+            };
+            // The page may be gone in the meantime.
+            let Some(realm) = realm else { continue };
+            vm.in_realm(realm, |vm| {
+                receive(vm, m);
+                settle(vm);
+            });
         }
-        run_tasks(vm);
-        run_timers(vm);
-        let w = world(vm);
-        if w.needs_frame() && w.next_frame <= Instant::now() {
-            frame(vm);
+        for r in frames::open_worlds(vm) {
+            if !vm.is_closed(r) {
+                vm.in_realm(r, work);
+            }
         }
-        if world(vm).parent.is_none() {
-            load::proceed(vm);
-        }
-        settle(vm);
-        let w = world(vm);
-        if w.leaving {
+        if world(vm).leaving {
             return;
         }
-        match w.quiet {
-            Some(t) if t <= Instant::now() => {
-                w.rest();
-                w.quiet = None;
-                if vm.heap.is_worn() {
-                    vm.collect(&[]);
-                    vm.heap.shrink();
-                }
-                crate::release_memory();
+    }
+}
+
+/// Does what is due in the world in use.
+fn work(vm: &mut Vm) {
+    run_tasks(vm);
+    run_timers(vm);
+    let w = world(vm);
+    if w.needs_frame() && w.next_frame <= Instant::now() {
+        frame(vm);
+    }
+    if !world(vm).worker && !world(vm).ended {
+        load::proceed(vm);
+    }
+    settle(vm);
+    let w = world(vm);
+    match w.quiet {
+        Some(t) if t <= Instant::now() => {
+            w.rest();
+            w.quiet = None;
+            if vm.heap.is_worn() {
+                vm.collect(&[]);
+                vm.heap.shrink();
             }
-            None if !w.kept.is_empty() => w.quiet = Some(Instant::now() + REST_AFTER),
-            _ => {}
+            crate::release_memory();
         }
+        None if !w.kept.is_empty() => w.quiet = Some(Instant::now() + REST_AFTER),
+        _ => {}
     }
 }
 
 /// Reports promises that failed without anybody caring.
 fn settle(vm: &mut Vm) {
-    if vm.rejected.is_empty() {
+    if vm.rejected.is_empty() || world(vm).ended {
         return;
     }
     vm.enter(|vm| {
@@ -1314,7 +1449,7 @@ fn run_tasks(vm: &mut Vm) {
             call_back(vm, &f, &[]);
         });
         settle(vm);
-        if Instant::now() > until {
+        if Instant::now() > until || world(vm).ended {
             break;
         }
     }
@@ -1349,6 +1484,9 @@ fn run_timers(vm: &mut Vm) {
         });
         world(vm).depth = 0;
         settle(vm);
+        if world(vm).ended {
+            return;
+        }
     }
 }
 
@@ -1413,8 +1551,12 @@ fn frame(vm: &mut Vm) {
     w.next_frame = Instant::now() + FRAME;
     let time = w.started.elapsed().as_secs_f64() * 1000.0;
     let scrolled = std::mem::take(&mut w.loader.scrolled);
+    let resized = std::mem::take(&mut w.resized);
     animate(vm, time);
     vm.enter(|vm| {
+        if resized {
+            let _ = hook(vm, "resized", &[]);
+        }
         if scrolled && world(vm).listened.contains("scroll") {
             let doc = wrap(vm, Document::ROOT);
             fire(vm, &doc, "scroll", &[("bubbles", Value::Bool(true))]);
@@ -1441,6 +1583,9 @@ fn frame(vm: &mut Vm) {
         }
     });
     world(vm).show();
+    if world(vm).visible {
+        frames::fit(vm);
+    }
     rest_mouse(vm);
     let w = world(vm);
     let elapsed = w.next_frame.elapsed();
@@ -1481,8 +1626,9 @@ fn with_modifiers(m: Modifiers, init: &mut Vec<(&str, Value)>) {
 
 fn receive(vm: &mut Vm, m: Msg) {
     match m {
-        Msg::Stop => {}
+        Msg::Stop | Msg::Inside(..) => {}
         Msg::Input(i) => input(vm, i),
+        Msg::Framed { number, load, page, alias } => frames::arrived(vm, number, load, page, alias),
         Msg::Script { ticket, result } => load::arrived(vm, ticket, result),
         Msg::Module { url, result } => load::module_arrived(vm, url, result),
         Msg::Sheet { node, key, sheets } => {
@@ -1563,7 +1709,16 @@ fn images_arrived(vm: &mut Vm) {
 }
 
 fn input(vm: &mut Vm, i: Input) {
+    if matches!(i, Input::Visible(_) | Input::HistoryLength(_) | Input::Stored { .. }) {
+        frames::spread(vm, &i);
+    }
     match i {
+        Input::Framed(number, load, answer) => frames::answered(vm, number, load, answer),
+        Input::Posted(to, from, origin, parcel) => frames::posted(vm, to, from, &origin, parcel),
+        Input::IntoFrame(number) => vm.enter(|vm| {
+            let node = frames::element(vm, number);
+            move_focus(vm, node);
+        }),
         Input::Viewport(v, scale) => {
             let w = world(vm);
             if w.viewport == v && w.scale == scale {
@@ -1737,7 +1892,7 @@ fn is_focusable(doc: &Document, n: NodeId) -> bool {
         Some("input") => !disabled && doc.attr(n, "type").is_none_or(|t| !t.eq_ignore_ascii_case("hidden")),
         Some("select" | "textarea" | "button") => !disabled,
         Some("a" | "area") => doc.attr(n, "href").is_some() || doc.attr(n, "tabindex").is_some(),
-        Some("summary") => true,
+        Some("summary" | "iframe") => true,
         _ => doc.attr(n, "tabindex").is_some() || doc.attr(n, "contenteditable").is_some_and(|v| v != "false"),
     }
 }

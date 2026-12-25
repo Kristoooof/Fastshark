@@ -1,5 +1,6 @@
 //! What the prelude gets from Rust, under the name `$`.
 
+use super::frames;
 use super::nodes::{self, arg_text, node_of, text_value, wrap, wrap_or_null};
 use super::{DialogKind, Msg, Output, Timer, World, move_focus, style, world};
 use crate::css::sheet::{MediaQuery, Stylesheet, supports_text};
@@ -16,7 +17,7 @@ use fastshark_js::realm::Proto;
 use fastshark_js::value::{Key, Obj, Str, Value};
 use fastshark_js::vm::{Call, Vm};
 use std::cmp::Reverse;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use url::{Url, quirks};
@@ -147,8 +148,16 @@ fn format_query(vm: &mut Vm, c: Call) -> Res {
     Ok(text_value(&out.finish()))
 }
 
+/// A symbol that all pages of this thread have in common, as an object of one
+/// may get into the hands of another.
+fn shared(vm: &mut Vm, c: Call) -> Res {
+    let name = arg_text(vm, c, 0)?;
+    Ok(Value::Sym(vm.shared_symbol(&name)))
+}
+
 fn address(vm: &mut Vm, _: Call) -> Res {
-    Ok(text_value(world(vm).url.as_str()))
+    let w = world(vm);
+    Ok(text_value(w.alias.unwrap_or(w.url.as_str())))
 }
 
 /// Goes to an address, or only scrolls if it is a place in this page.
@@ -184,7 +193,40 @@ fn go_to(vm: &mut Vm, url: Url, replace: bool, new_tab: bool) {
     }
     let mut to: Navigation = url.into();
     to.referrer = Some(w.url.clone());
-    (w.sink)(Output::Navigate { to, replace, new_tab });
+    if new_tab || w.above.is_none() {
+        return (w.sink)(Output::Navigate { to, replace, new_tab });
+    }
+    frames::go_instead(vm, to);
+}
+
+/// Goes where a link or a form leads, in the window that it says.
+fn lead(vm: &mut Vm, by: NodeId, to: Navigation, new_tab: bool) {
+    let w = world(vm);
+    let doc = w.doc();
+    let default = || {
+        let base = doc.descendants(Document::ROOT).take(300).find(|n| doc.tag(*n) == Some("base"))?;
+        doc.attr(base, "target")
+    };
+    let target = doc.attr(by, "target").or_else(default).unwrap_or_default().to_string();
+    if new_tab {
+        return (w.sink)(Output::Navigate { to, replace: false, new_tab });
+    }
+    match target.to_ascii_lowercase().as_str() {
+        "_top" | "_parent" => frames::go_outside(vm, to, target.eq_ignore_ascii_case("_top")),
+        "" | "_self" => {
+            if to.post.is_none() {
+                return go_to(vm, to.url, false, false);
+            }
+            if world(vm).above.is_some() {
+                frames::go_instead(vm, to);
+            } else {
+                (world(vm).sink)(Output::Navigate { to, replace: false, new_tab: false });
+            }
+        }
+        "_blank" => (world(vm).sink)(Output::Navigate { to, replace: false, new_tab: true }),
+        _ if frames::go_by_name(vm, &target, to.clone()) => {}
+        _ => (world(vm).sink)(Output::Navigate { to, replace: false, new_tab: true }),
+    }
 }
 
 fn call_later(vm: &mut Vm, c: Call) -> Res {
@@ -212,11 +254,13 @@ fn open_tab(vm: &mut Vm, c: Call) -> Res {
     NOTHING
 }
 
+/// `(address, in a new tab, link)`
 fn follow(vm: &mut Vm, c: Call) -> Res {
     let u = arg_text(vm, c, 0)?;
     let new_tab = vm.arg(c, 1).truthy();
-    if let Ok(u) = Url::parse(&u) {
-        go_to(vm, u, false, new_tab);
+    let from = world(vm).url.clone();
+    if let (Ok(u), Some(link)) = (Url::parse(&u), node(vm, c, 2)) {
+        lead(vm, link, Navigation { referrer: Some(from), ..u.into() }, new_tab);
     }
     NOTHING
 }
@@ -252,9 +296,8 @@ fn submit(vm: &mut Vm, c: Call) -> Res {
     let base = w.base();
     let id = if w.is_connected(by) { by } else { form };
     if let Some((url, post)) = w.session.state.submit(&w.dom.doc, &base, w.page.encoding, id) {
-        let new_tab = w.doc().attr(form, "target") == Some("_blank");
         let to = Navigation { url, post: post.map(Arc::new), referrer: Some(w.url.clone()), reload: false };
-        (w.sink)(Output::Navigate { to, replace: false, new_tab });
+        lead(vm, form, to, false);
     }
     NOTHING
 }
@@ -505,6 +548,16 @@ fn write(vm: &mut Vm, c: Call) -> Res {
     NOTHING
 }
 
+fn open_document(vm: &mut Vm, _: Call) -> Res {
+    super::load::open(vm);
+    NOTHING
+}
+
+fn close_document(vm: &mut Vm, _: Call) -> Res {
+    super::load::close(vm);
+    NOTHING
+}
+
 fn ready(vm: &mut Vm, _: Call) -> Res {
     use super::load::Ready;
     Ok(text_value(match world(vm).ready {
@@ -533,7 +586,7 @@ fn form_names(vm: &mut Vm, c: Call) -> Res {
 fn style_of(vm: &mut Vm, c: Call) -> Res {
     let id = element(vm, c)?;
     let proto = world(vm).style_proto;
-    Ok(Value::Obj(vm.alloc(proto, Kind::Host(&style::STYLE, u64::from(id.0)))))
+    Ok(Value::Obj(vm.alloc(proto, Kind::Host(&style::STYLE, nodes::here(vm, id.0)))))
 }
 
 fn computed(vm: &mut Vm, c: Call) -> Res {
@@ -541,7 +594,7 @@ fn computed(vm: &mut Vm, c: Call) -> Res {
     let pseudo = arg_text(vm, c, 1)?;
     let before = pseudo.contains("before") || pseudo.contains("after");
     let proto = world(vm).style_proto;
-    let which = u64::from(id.0) << 1 | u64::from(before);
+    let which = nodes::here(vm, id.0 << 1 | u32::from(before));
     Ok(Value::Obj(vm.alloc(proto, Kind::Host(&style::COMPUTED, which))))
 }
 
@@ -676,20 +729,20 @@ fn supports(vm: &mut Vm, c: Call) -> Res {
 // ---- Sizes and scrolling ----
 
 fn viewport(vm: &mut Vm, _: Call) -> Res {
-    let w = world(vm);
+    let w = frames::laid_out(vm);
     let all = [w.viewport.width.round(), w.viewport.height.round(), w.scale];
     Ok(numbers(vm, &all))
 }
 
 fn bounds(vm: &mut Vm, c: Call) -> Res {
     let id = element(vm, c)?;
-    let [x0, y0, x1, y1] = world(vm).measure(id).map_or([0.0; 4], |a| a.rect);
+    let [x0, y0, x1, y1] = frames::laid_out(vm).measure(id).map_or([0.0; 4], |a| a.rect);
     Ok(numbers(vm, &[x0, y0, x1 - x0, y1 - y0]))
 }
 
 fn is_rendered(vm: &mut Vm, c: Call) -> Res {
     let id = element(vm, c)?;
-    Ok(Value::Bool(world(vm).measure(id).is_some()))
+    Ok(Value::Bool(frames::laid_out(vm).measure(id).is_some()))
 }
 
 /// The element that positions are relative to.
@@ -705,14 +758,14 @@ fn offset_parent_of(w: &mut World, id: NodeId) -> Option<NodeId> {
 
 fn offset_parent(vm: &mut Vm, c: Call) -> Res {
     let id = element(vm, c)?;
-    let w = world(vm);
+    let w = frames::laid_out(vm);
     let p = w.measure(id).and_then(|_| offset_parent_of(w, id)).filter(|_| w.doc().tag(id) != Some("body"));
     Ok(wrap_or_null(vm, p))
 }
 
 fn offsets(vm: &mut Vm, c: Call) -> Res {
     let id = element(vm, c)?;
-    let w = world(vm);
+    let w = frames::laid_out(vm);
     let Some(a) = w.measure(id) else { return Ok(numbers(vm, &[0.0; 4])) };
     let origin = match offset_parent_of(w, id) {
         Some(p) if w.doc().tag(p) != Some("body") || w.styles().get(p).is_some_and(|s| s.is_positioned()) => {
@@ -731,7 +784,7 @@ fn is_page(w: &World, id: NodeId) -> bool {
 
 fn client(vm: &mut Vm, c: Call) -> Res {
     let id = element(vm, c)?;
-    let w = world(vm);
+    let w = frames::laid_out(vm);
     let all = if is_page(w, id) {
         let l = w.view().layout;
         [0.0, 0.0, w.viewport.width, w.viewport.height, l.width.max(w.viewport.width), l.height]
@@ -750,7 +803,7 @@ fn client(vm: &mut Vm, c: Call) -> Res {
 /// Width and height of the content, of the box, and the padding before it.
 fn content_box(vm: &mut Vm, c: Call) -> Res {
     let id = element(vm, c)?;
-    let all = match world(vm).measure(id) {
+    let all = match frames::laid_out(vm).measure(id) {
         Some(a) => {
             let inside = |s: [f32; 4], x: usize, y: usize| s[x] + s[y];
             let w = a.w - inside(a.borders, 1, 3) - inside(a.padding, 1, 3);
@@ -764,7 +817,7 @@ fn content_box(vm: &mut Vm, c: Call) -> Res {
 
 fn scrolled(vm: &mut Vm, c: Call) -> Res {
     let id = node(vm, c, 0);
-    let w = world(vm);
+    let w = frames::laid_out(vm);
     let (x, y) = match id {
         Some(n) if !is_page(w, n) => w.scrolls.get(&n).copied().unwrap_or_default(),
         _ => (0.0, w.scroll),
@@ -792,7 +845,7 @@ fn scroll_box(w: &mut World, n: NodeId, x: Option<f32>, y: Option<f32>) {
 fn scroll_to(vm: &mut Vm, c: Call) -> Res {
     let id = node(vm, c, 0);
     let (x, y) = (optional(vm, c, 1)?, optional(vm, c, 2)?);
-    let w = world(vm);
+    let w = frames::laid_out(vm);
     match id {
         Some(n) if !is_page(w, n) => scroll_box(w, n, x, y),
         _ => {
@@ -840,7 +893,7 @@ fn scroll_into_view(vm: &mut Vm, c: Call) -> Res {
 
 fn element_at(vm: &mut Vm, c: Call) -> Res {
     let (x, y) = (number(vm, c, 0)? as f32, number(vm, c, 1)? as f32);
-    let w = world(vm);
+    let w = frames::laid_out(vm);
     if x < 0.0 || y < 0.0 || x > w.viewport.width || y > w.viewport.height {
         return Ok(Value::Null);
     }
@@ -1235,7 +1288,7 @@ struct Job {
 /// A request that is under way.
 pub struct Asked {
     /// The function that is told.
-    callback: usize,
+    pub callback: usize,
     brake: Brake,
     unread: Arc<Unread>,
 }
@@ -1287,7 +1340,7 @@ impl Job {
     }
 
     /// Tells the page about every part as it arrives.
-    fn flow(self, engine: &crate::Engine, id: u64, tx: &Sender<Msg>, brake: &Brake, unread: &Unread) {
+    fn flow(self, engine: &crate::Engine, id: u64, tx: &super::Inbox, brake: &Brake, unread: &Unread) {
         let result = if self.is_refused() {
             Err("másik webhely".into())
         } else {
@@ -1648,22 +1701,22 @@ fn digest(vm: &mut Vm, c: Call) -> Res {
 
 static LOCAL: HostClass = HostClass {
     name: "Storage",
-    get: Some(storage_get),
-    set: Some(storage_set),
-    delete: Some(storage_delete),
-    keys: Some(storage_keys),
+    get: Some(|vm, o, key| vm.at_home(o, |vm| storage_get(vm, o, key))),
+    set: Some(|vm, o, key, v| vm.at_home(o, |vm| storage_set(vm, o, key, v))),
+    delete: Some(|vm, o, key| vm.at_home(o, |vm| storage_delete(vm, o, key))),
+    keys: Some(|vm, o| vm.at_home(o, |vm| storage_keys(vm, o))),
     list: None,
 };
 
 fn new_storage(vm: &mut Vm, c: Call) -> Res {
     let proto = vm.arg(c, 0).as_obj();
     let session = vm.arg(c, 1).truthy();
-    Ok(Value::Obj(vm.alloc(proto, Kind::Host(&LOCAL, u64::from(session)))))
+    Ok(Value::Obj(vm.alloc(proto, Kind::Host(&LOCAL, nodes::here(vm, session.into())))))
 }
 
 fn area(vm: &mut Vm, o: &Value) -> Option<(super::storage::Shared, String)> {
     let session = match vm.heap.kind(o.as_obj()?) {
-        Kind::Host(c, s) if std::ptr::eq(*c, &LOCAL) => *s == 1,
+        Kind::Host(c, s) if std::ptr::eq(*c, &LOCAL) => *s as u32 == 1,
         _ => return None,
     };
     let w = world(vm);
@@ -1810,6 +1863,9 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("computed", 2, computed),
         ("sheetText", 2, sheet_text),
         ("adopt", 2, adopt),
+        ("openDocument", 0, open_document),
+        ("closeDocument", 0, close_document),
+        ("shared", 1, shared),
         ("makeSheet", 2, make_sheet),
         ("attachShadow", 1, nodes::attach_shadow),
         ("shadowRoot", 1, nodes::shadow_root),
@@ -1895,6 +1951,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
     vm.methods(o, super::worker::NATIVES);
     vm.methods(o, super::database::NATIVES);
     vm.methods(o, super::media::NATIVES);
+    vm.methods(o, super::frames::NATIVES);
     let w = world(vm);
     let language = w.engine.net.language.clone().unwrap_or_else(|| "en-US".into());
     let languages: Vec<Value> =

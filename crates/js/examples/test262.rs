@@ -166,7 +166,7 @@ fn agent_now(_: &mut Vm, _: Call) -> Result<Value, Value> {
 }
 
 fn host(vm: &mut Vm) -> &mut Host {
-    vm.host.as_mut().and_then(|h| h.downcast_mut()).expect("host")
+    vm.host_of_mut(0).and_then(|h| h.downcast_mut()).expect("host")
 }
 
 fn print(vm: &mut Vm, c: Call) -> Result<Value, Value> {

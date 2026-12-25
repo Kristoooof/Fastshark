@@ -6,7 +6,7 @@
 const window = globalThis;
 const { document: doc } = $;
 if ($.worker) $.before = new Set(Object.getOwnPropertyNames(window));
-const LISTENERS = Symbol('listeners'), HANDLERS = Symbol('handlers'), CACHE = Symbol('cache');
+const LISTENERS = $.shared('listeners'), HANDLERS = $.shared('handlers'), CACHE = $.shared('cache');
 const hidden = (o, name, value) => Object.defineProperty(o, name, { value, writable: true, configurable: true });
 const define = (name, value) => hidden(window, name, value);
 const expose = (...classes) => classes.forEach(c => define(c.name, c));
@@ -27,7 +27,7 @@ $.exception = (name, message) => new DOMException(message, name);
 
 // ---- Events ----
 
-const S = Symbol('state');
+const S = $.shared('state');
 class Event {
   constructor(type, init) {
     if (arguments.length === 0) throw new TypeError("Failed to construct 'Event': 1 argument required, but only 0 present.");
@@ -154,7 +154,7 @@ class EventTarget {
     if (l) { l.removed = true; t[LISTENERS][type] = list.filter(x => x !== l); }
   }
   dispatchEvent(e) {
-    if (!(e instanceof Event)) throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
+    if (!(e && typeof e === 'object' && e[S] && 'phase' in e[S])) throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
     if (e[S].busy) throw new DOMException('The event is already being dispatched.', 'InvalidStateError');
     e[S].trusted = false;
     return dispatch(this || window, e);
@@ -166,7 +166,7 @@ const report = error => {
   const e = new ErrorEvent('error', { message, error, cancelable: true, filename: '', lineno: 0, colno: 0 });
   const place = error instanceof Error && /\n\s+at (?:.*\()?(.*?):(\d+):(\d+)\)?/.exec(error.stack || '');
   if (place) [e.filename, e.lineno, e.colno] = [place[1], +place[2], +place[3]];
-  if (dispatch(window, e)) { if ($.worker) return $.toParent($.pack([message, e.filename, e.lineno, e.colno]), true); $.log('error', error instanceof Error ? 'Uncaught ' + (error.stack || message) : message); }
+  if (dispatch(window, e)) { if ($.worker) return $.toParent([$.pack([message, e.filename, e.lineno, e.colno]), []], true); $.log('error', error instanceof Error ? 'Uncaught ' + (error.stack || message) : message); }
 };
 
 // Whoever was registered first is called first.
@@ -890,7 +890,7 @@ factory('Image', (w, h) => { const i = doc.createElement('img'); if (w !== undef
 factory('Option', (text, value, def, sel) => { const o = doc.createElement('option'); if (text !== undefined) o.text = text; if (value !== undefined) o.value = value; if (def) o.setAttribute('selected', ''); if (sel) o.selected = true; return o; }, Option.prototype);
 
 // ---- Style sheets and their rules ----
-const RULE = Symbol('rule'), SHEET = Symbol('sheet');
+const RULE = $.shared('rule'), SHEET = $.shared('sheet');
 const listClass = name => { const C = { [name]: class { constructor() { illegal(); } item(i) { return this[i >>> 0] || null; } } }[name]; hidden(C.prototype, Symbol.iterator, Array.prototype.values); return C; };
 const CSSRuleList = listClass('CSSRuleList'), StyleSheetList = listClass('StyleSheetList');
 const listOf = (C, all) => $.disguise(Object.setPrototypeOf([...all], C.prototype));
@@ -1085,8 +1085,8 @@ element('HTMLSlotElement', 'slot', 'name', class extends HTMLElement {
   assign() {}
 });
 element('HTMLTemplateElement', 'template', '', class extends HTMLElement { get content() { return $.content(this); } });
-element('HTMLIFrameElement', 'iframe', 'src:u srcdoc name width height allow allowFullscreen:b loading referrerPolicy frameBorder scrolling', class extends HTMLElement { get contentWindow() { return null; } get contentDocument() { return null; } get sandbox() { return cached(this, 'sandbox', () => new DOMTokenList(this, 'sandbox')); } set sandbox(v) { this.setAttribute('sandbox', v); } });
-const CTX = Symbol('context'), LOOK = Symbol('look'), LIST = Symbol('steps');
+element('HTMLIFrameElement', 'iframe', 'src:u srcdoc name width height allow allowFullscreen:b loading referrerPolicy frameBorder scrolling', class extends HTMLElement { get contentWindow() { return $.frameWindow(this); } get contentDocument() { return $.frameDocument(this); } getSVGDocument() { return this.contentDocument; } get sandbox() { return cached(this, 'sandbox', () => new DOMTokenList(this, 'sandbox')); } set sandbox(v) { this.setAttribute('sandbox', v); } });
+const CTX = $.shared('context'), LOOK = $.shared('look'), LIST = $.shared('steps');
 const nodeOf = c => c instanceof OffscreenCanvas || c instanceof ImageBitmap ? c[CTX] : c;
 const fileOf = (c, type, quality) => {
   const r = $.export(nodeOf(c), String(type === undefined ? '' : type), typeof quality === 'number' ? quality : undefined);
@@ -1489,7 +1489,7 @@ class Document extends Node {
   get compatMode() { return $.quirks ? 'BackCompat' : 'CSS1Compat'; }
   get characterSet() { return $.charset; } get charset() { return $.charset; } get inputEncoding() { return $.charset; }
   get contentType() { return 'text/html'; }
-  get URL() { return this === doc ? location.href : 'about:blank'; } get documentURI() { return this.URL; }
+  get URL() { return this === doc ? $.address() : 'about:blank'; } get documentURI() { return this.URL; }
   get domain() { return location.hostname; } set domain(v) {}
   get referrer() { return $.referrer; }
   get lastModified() { const d = new Date(), p = n => String(n).padStart(2, '0'); return `${p(d.getMonth() + 1)}/${p(d.getDate())}/${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; }
@@ -1531,7 +1531,7 @@ class Document extends Node {
   getSelection() { return selection; }
   execCommand() { return false; } queryCommandSupported() { return false; } queryCommandEnabled() { return false; } queryCommandState() { return false; } queryCommandValue() { return ''; }
   write(...t) { $.write(t.join('')); } writeln(...t) { $.write(t.join('') + '\n'); }
-  open() { return this; } close() {}
+  open() { if (this === doc) $.openDocument(); return this; } close() { if (this === doc) $.closeDocument(); }
   exitFullscreen() { return leaveFull(); } webkitExitFullscreen() { leaveFull().catch(() => {}); } webkitCancelFullScreen() { this.webkitExitFullscreen(); } exitPointerLock() {} hasStorageAccess() { return Promise.resolve(true); }
   evaluate() { throw new DOMException('XPath is not supported.', 'NotSupportedError'); }
 }
@@ -1933,8 +1933,9 @@ class Location {
   constructor() { illegal(); }
   assign(u) { go(u); } replace(u) { go(u, true); } reload() { $.reload(); }
   toString() { return this.href; }
-  get ancestorOrigins() { return []; }
+  get ancestorOrigins() { return Object.assign(ancestors(), { item(i) { return this[i] || null; }, contains(o) { return this.includes(o); } }); }
 }
+const ancestors = () => { const l = above ? [...above[0].location.ancestorOrigins] : around.filter((_, i) => i % 2); if (above) l.unshift(above[0].origin); return l; };
 const go = (u, replace) => { const p = $.url(String(u), doc.baseURI); if (!p) throw new DOMException(`Failed to navigate: '${u}' is not a valid URL.`, 'SyntaxError'); if (p[2] === 'javascript:') return runUrl(p[0]); $.navigate(p[0], !!replace); };
 const runUrl = u => { try { (0, eval)(decodeURIComponent(u.slice(11))); } catch (x) { report(x); } };
 PARTS.forEach((part, i) => accessor(Location.prototype, part, () => $.url($.address())[i], part === 'origin' ? undefined : v => { const u = part === 'href' ? v : $.setUrl($.address(), part, String(v)); if (u) go(u); }));
@@ -2013,12 +2014,12 @@ const structuredClone = (v, options) => {
 };
 define('structuredClone', structuredClone);
 // A message for another thread: the value, and the numbers of its ports.
-const packed = (v, list) => {
-  const ports = list.filter(o => o instanceof MessagePort);
+const packed = $.packed = (v, transfer) => {
+  const list = transferOf(transfer), ports = list.filter(o => o instanceof MessagePort);
   const body = $.pack(v, describer(ports)); giveAway(list);
-  return $.pack([ports.map(p => p.send()), body]);
+  return [body, ports.map(p => p.send())];
 };
-const unpacked = b => { const [ids, body] = $.unpack(b), ports = ids.map(id => MessagePort.receive(id)); return [$.unpack(body, reviver(ports)), ports]; };
+const unpacked = ([body, ids]) => { const ports = ids.map(id => MessagePort.receive(id)); return [$.unpack(body, reviver(ports)), ports]; };
 
 const view = b => b instanceof ArrayBuffer ? new Uint8Array(b) : ArrayBuffer.isView(b) ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength) : null;
 class TextEncoder {
@@ -2070,7 +2071,7 @@ handlers(FileReader.prototype, 'load loadend loadstart error abort progress');
 define('atob', s => { const b = $.fromBase64(String(s)); if (!b) throw new DOMException("Failed to execute 'atob' on 'Window': The string to be decoded is not correctly encoded.", 'InvalidCharacterError'); return $.decode(new Uint8Array(b), 'latin1', false); });
 define('btoa', s => { s = String(s); const b = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c > 255) throw new DOMException("Failed to execute 'btoa' on 'Window': The string to be encoded contains characters outside of the Latin1 range.", 'InvalidCharacterError'); b[i] = c; } return $.toBase64(b); });
 
-const LEADERS = Symbol('leaders'), FOLLOWERS = Symbol('followers');
+const LEADERS = $.shared('leaders'), FOLLOWERS = $.shared('followers');
 class AbortSignal extends EventTarget {
   constructor(k) { super(); if (k !== S) illegal(); this.aborted = false; this.reason = undefined; }
   throwIfAborted() { if (this.aborted) throw this.reason; }
@@ -2099,7 +2100,7 @@ expose(AbortSignal, AbortController);
 
 // ---- Streams ----
 // Close to the steps of the standard, so that things happen in the same order.
-const R = Symbol('stream');
+const R = $.shared('stream');
 const sLater = () => { const l = { open: true }; l.promise = new Promise((ok, no) => { l.ok = v => { l.open = false; ok(v); }; l.no = e => { l.open = false; no(e); }; }); return l; };
 const sSettled = v => { const l = sLater(); l.ok(v); return l; };
 const refused = e => { const l = sLater(); l.no(e); quiet(l.promise); return l; };
@@ -2584,7 +2585,7 @@ const SAFE = {
   'content-type': v => SAFE.accept(v) && ['application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain'].includes(essence(v)),
 };
 const isSafe = (k, v) => Object.hasOwn(SAFE, k) && v.length <= 128 && SAFE[k](v);
-const GUARD = Symbol('guard');
+const GUARD = $.shared('guard');
 class Headers {
   #l = [];
   constructor(init) { hidden(this, GUARD, 'none'); if (init !== undefined) Headers.fill(this, init); }
@@ -2641,7 +2642,7 @@ const pack = b => {
   const v = view(b);
   return v ? [v.slice(), null] : [new TextEncoder().encode(wholeText(b)), 'text/plain;charset=UTF-8'];
 };
-const BODY = Symbol('body'), STREAM = Symbol('stream of the body'), USED = Symbol('used');
+const BODY = $.shared('body'), STREAM = $.shared('stream of the body'), USED = $.shared('used');
 // Whoever forgets an answer needs no more of it.
 const forgotten = new FinalizationRegistry(id => $.cancel(id));
 // The body of an answer while it arrives.
@@ -2712,7 +2713,7 @@ const ENUMS = {
   mode: ['navigate', 'same-origin', 'no-cors', 'cors'], credentials: ['omit', 'same-origin', 'include'], cache: ['default', 'no-store', 'reload', 'no-cache', 'force-cache', 'only-if-cached'], redirect: ['follow', 'error', 'manual'],
   referrerPolicy: ['', 'no-referrer', 'no-referrer-when-downgrade', 'same-origin', 'origin', 'strict-origin', 'origin-when-cross-origin', 'strict-origin-when-cross-origin', 'unsafe-url'], duplex: ['half'], priority: ['high', 'low', 'auto'],
 };
-const FACTS = Symbol('facts');
+const FACTS = $.shared('facts');
 class Request {
   constructor(input, init) {
     need(arguments, 1); const o = dictionary(init, 'init'), from = Object(input) === input && input[FACTS] && input instanceof Request ? input : null; noBody(this); let f;
@@ -2939,7 +2940,7 @@ class Worker extends EventTarget {
     this.#id = $.newWorker(p[0], o && o.type === 'module', o && o.name || '');
     if (this.#id) WORKERS.set(this.#id, this); else $.task(() => dispatch(this, new Event('error')));
   }
-  postMessage(m, transfer) { if (this.#id) $.toWorker(this.#id, packed(m, transferOf(transfer))); }
+  postMessage(m, transfer) { if (this.#id) $.toWorker(this.#id, packed(m, transfer)); }
   terminate() { if (this.#id) { $.stopWorker(this.#id); WORKERS.delete(this.#id); this.#id = 0; } }
 }
 handlers(Worker.prototype, 'message messageerror error');
@@ -2952,10 +2953,50 @@ $.received = (kind, id, b) => {
   if (kind === 'channel') { const c = CHANNELS.get(id); if (c) { const e = arrived(c, b); e.origin === undefined || Object.defineProperty(e, 'origin', { value: location.origin }); dispatch(c, trust(e), true); } return; }
   const w = WORKERS.get(id); if (!w) return;
   if (kind === 'worker') return void dispatch(w, trust(arrived(w, b)), true);
-  const [message, filename, lineno, colno] = $.unpack(b), e = new ErrorEvent('error', { message, filename, lineno, colno, cancelable: true });
+  const [message, filename, lineno, colno] = $.unpack(b[0]), e = new ErrorEvent('error', { message, filename, lineno, colno, cancelable: true });
   if (dispatch(w, e)) $.log('error', `${message} (${filename}:${lineno}:${colno})`);
 };
-define('postMessage', (m, target) => { const to = typeof target === 'object' && target ? target.targetOrigin : target; if (to && to !== '*' && to !== '/' && partsOrigin(to) !== location.origin) return; m = structuredClone(m); $.task(() => dispatch(window, trust(new MessageEvent('message', { data: m, origin: location.origin, source: window })), true)); });
+// To whom a message goes: any page, only one of the sender's own origin, or a certain one.
+const receiverOf = (target, own) => {
+  const to = String(target === undefined || target === null ? '/' : typeof target === 'object' ? target.targetOrigin === undefined ? '/' : target.targetOrigin : target);
+  if (to === '*') return to; if (to === '/') return own;
+  const origin = partsOrigin(to); if (!origin) throw new DOMException(`Failed to execute 'postMessage' on 'Window': Invalid target origin '${to}' in a call to 'postMessage'.`, 'SyntaxError');
+  return origin;
+};
+const receive = ([data, ports], origin, source) => { dispatch(window, trust(new MessageEvent('message', { data, ports, origin, source })), true); };
+define('postMessage', function postMessage(m, target, transfer) {
+  if (!arguments.length) need(arguments, 1);
+  const [source, origin, pack] = $.frameCaller(), to = receiverOf(target, origin), b = pack(m, target && typeof target === 'object' ? target : transfer);
+  if (to === '*' || to === $.frameOrigin()) $.task(() => receive(unpacked(b), origin, source));
+});
+
+// ---- Windows elsewhere ----
+
+const FAR = Symbol('far'), farWindows = new Map();
+const keepOut = what => { throw new DOMException(`Failed to read a named property '${what}' from 'Window': Blocked a frame with origin "${$.frameOrigin()}" from accessing a cross-origin frame.`, 'SecurityError'); };
+const farMethods = {
+  postMessage(m, target, transfer) { const [id, inner] = this[FAR]; $.framePost(id, inner, packed(m, target && typeof target === 'object' ? target : transfer), receiverOf(target, $.frameOrigin())); },
+  focus() {}, blur() {}, close() {},
+};
+const farWindow = (id, inner = 0) => {
+  const key = id + '/' + inner; let w = farWindows.get(key);
+  if (!w) {
+    w = Object.create(null); hidden(w, FAR, [id, inner]); farWindows.set(key, w);
+    for (const k in farMethods) hidden(w, k, farMethods[k]);
+    for (const k of ['window', 'self', 'frames']) Object.defineProperty(w, k, { get() { return this; }, configurable: true });
+    const go = u => { const p = $.url(String(u), doc.baseURI); if (!p) throw new DOMException(`Failed to navigate: '${u}' is not a valid URL.`, 'SyntaxError'); $.frameLead(id, p[0]); };
+    const place = Object.create(null); hidden(place, 'replace', go); Object.defineProperty(place, 'href', { set: go, get: () => keepOut('href') });
+    Object.defineProperty(w, 'location', { get: () => place, set: go });
+    getters(w, { closed: () => false, length: () => 0, opener: () => null, top: () => around.length ? farWindow(around[around.length - 2]) : window, parent: () => { const i = around.indexOf(id); return i >= 0 && i + 2 < around.length ? farWindow(around[i + 2]) : around.includes(id) ? farWindow(id) : window; } });
+    for (const k of ['document', 'name', 'localStorage', 'sessionStorage', 'history', 'navigator', 'frameElement', 'origin']) Object.defineProperty(w, k, { get: () => keepOut(k), set: () => keepOut(k) });
+    Object.defineProperty(w, 'then', { value: undefined }); Object.defineProperty(w, Symbol.toStringTag, { value: 'Object' });
+  }
+  return w;
+};
+$.remote = (id, _, w) => { const key = id + '/0'; if (w) { farWindows.set(key, w); return; } return farWindow(id); };
+$.posted = (id, inner, origin, b) => { receive(unpacked(b), origin, farWindow(id, inner)); };
+$.framed = name => { window.name = name; };
+$.leaves = () => { for (const t of ['pagehide', 'unload']) dispatch(window, trust(new Event(t)), true); };
 
 // ---- The window ----
 
@@ -2965,9 +3006,14 @@ handlers(Window.prototype, GLOBAL_EVENTS + ' afterprint beforeprint beforeunload
 Object.setPrototypeOf(window, Window.prototype);
 expose(Window);
 tagged(Window);
-for (const k of ['window', 'self', 'frames', 'parent', 'top']) Object.defineProperty(window, k, { value: window, writable: k !== 'window' && k !== 'top', configurable: !!$.worker || k !== 'window' && k !== 'top', enumerable: true });
+const around = $.frameAround(), above = $.frameAbove();
+for (const k of ['window', 'self', 'frames']) Object.defineProperty(window, k, { value: window, writable: k !== 'window', configurable: !!$.worker || k !== 'window', enumerable: true });
+Object.defineProperty(window, 'top', { get: () => above ? above[1] : around.length ? farWindow(around[around.length - 2]) : window, configurable: !!$.worker, enumerable: true });
+const changeable = (name, get) => Object.defineProperty(window, name, { get, set: v => { Object.defineProperty(window, name, { value: v, writable: true, configurable: true, enumerable: true }); }, configurable: true, enumerable: true });
+changeable('parent', () => above ? above[0] : around.length ? farWindow(around[0]) : window);
+changeable('length', () => $.frameList());
 define('document', doc);
-Object.assign(window, { name: '', closed: false, opener: null, length: 0, frameElement: null, status: '', origin: location.origin, isSecureContext: $.secure, crossOriginIsolated: false, external: {}, offscreenBuffering: true });
+Object.assign(window, { name: '', closed: false, opener: null, frameElement: above && above[2], status: '', origin: $.frameOrigin(), isSecureContext: $.secure, crossOriginIsolated: false, external: {}, offscreenBuffering: true });
 for (const k of ['locationbar', 'menubar', 'personalbar', 'scrollbars', 'statusbar', 'toolbar']) define(k, { visible: true });
 getters(window, {
   innerWidth: () => $.viewport()[0], innerHeight: () => $.viewport()[1], outerWidth: () => $.viewport()[0], outerHeight: () => $.viewport()[1] + 80, devicePixelRatio: () => $.viewport()[2],
@@ -3001,7 +3047,7 @@ define('alert', m => { $.dialog('alert', m === undefined ? '' : String(m), ''); 
 define('confirm', m => $.dialog('confirm', m === undefined ? '' : String(m), '') !== null);
 define('prompt', (m, v) => $.dialog('prompt', m === undefined ? '' : String(m), v === undefined ? '' : String(v)));
 define('print', () => {}); define('stop', () => {}); define('close', () => { $.close(); }); define('focus', () => {}); define('blur', () => {}); define('moveTo', () => {}); define('moveBy', () => {}); define('resizeTo', () => {}); define('resizeBy', () => {}); define('find', () => false);
-define('open', (u, target) => { const p = u ? $.url(String(u), doc.baseURI) : null; if (!p) return null; if (target === '_self' || target === '_top' || target === '_parent') { go(p[0]); return window; } $.openTab(p[0]); return null; });
+define('open', (u, target) => { const p = u ? $.url(String(u), doc.baseURI) : null; if (!p) return null; target = target === undefined ? '_blank' : String(target); if (target === '_self') { go(p[0]); return window; } if (target === '_top' || target === '_parent') { const w = target === '_top' ? window.top : window.parent; w.location = p[0]; return w; } if ($.frameTarget(target, p[0])) return window[target] || null; $.openTab(p[0]); return null; });
 const queries = new Set();
 class MediaQueryList extends EventTarget { constructor(q) { super(); this.media = q; this.last = $.media(q); Object.defineProperty(this, 'last', { enumerable: false }); } get matches() { return $.media(this.media); } addListener(f) { queries.add(this); super.addEventListener('change', f); } removeListener(f) { this.removeEventListener('change', f); } addEventListener(...a) { queries.add(this); super.addEventListener(...a); } }
 accessor(MediaQueryList.prototype, 'onchange', function () { return handlerOf(this, 'change'); }, function (f) { queries.add(this); if (!this[HANDLERS]) hidden(this, HANDLERS, {}); this[HANDLERS].onchange = f; });
@@ -3326,7 +3372,7 @@ const { WheelEvent, FocusEvent, InputEvent, ErrorEvent, ProgressEvent, Animation
 // ---- WebSocket ----
 
 eventClass('CloseEvent', Event, { wasClean: false, code: 0, reason: '' });
-const SOCKETS = new Map(), TELL = Symbol('tell');
+const SOCKETS = new Map(), TELL = $.shared('tell');
 class WebSocket extends EventTarget {
   #id; #state = 0; #protocol = ''; #waiting = 0; #url; #kind = 'blob';
   constructor(url, protocols = []) {
@@ -3771,7 +3817,7 @@ $.fullscreen = on => {
 
 // ---- Films and music ----
 
-const M = Symbol('media');
+const M = $.shared('media');
 class TimeRanges {
   constructor(key, all) { if (key !== S) illegal(TimeRanges); hidden(this, S, all); }
   get length() { return this[S].length / 2; }
@@ -4207,7 +4253,7 @@ if ($.worker) {
   ['href', 'origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'].forEach((k, i) => { if (!/name$|word$/.test(k) || k === 'hostname' || k === 'pathname') Object.defineProperty(where, k, { value: place[i], enumerable: true }); });
   if (address.startsWith('blob:')) Object.defineProperty(where, 'origin', { value: location.origin, enumerable: true });
   define('location', where); define('name', name);
-  define('postMessage', (m, transfer) => $.toParent(packed(m, transferOf(transfer)), false));
+  define('postMessage', (m, transfer) => $.toParent(packed(m, transfer), false));
   define('close', () => { $.leave(); });
   define('importScripts', (...all) => { if (module) throw new TypeError("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts()."); for (const u of all.map(u => { const p = $.url(String(u), /^(blob|data):/.test(address) ? doc.baseURI : address); if (!p) throw new DOMException(`The URL '${u}' is invalid.`, 'SyntaxError'); return p[0]; })) $.importNow(u); });
   [WorkerGlobalScope, DedicatedWorkerGlobalScope, WorkerLocation, WorkerNavigator].forEach(c => { tagged(c); expose(c); });

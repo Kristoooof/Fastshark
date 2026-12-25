@@ -10,6 +10,7 @@ use crate::css::property::{BorderStyle, Float, ObjectFit, Position};
 use crate::css::values::Lp;
 use crate::dom::NodeId;
 use crate::effects as pixels;
+use crate::frame::{Shown, Surface};
 use crate::image::{Bitmap, ImageCache};
 use crate::layout::{Child, Fragment, FragmentKind, Layout, Scrolls};
 use crate::media::{self, codec::Picture, player::Bar};
@@ -55,6 +56,9 @@ impl Rect {
             return self;
         }
         Rect { x0: self.x0.min(o.x0), y0: self.y0.min(o.y0), x1: self.x1.max(o.x1), y1: self.y1.max(o.y1) }
+    }
+    pub fn moved(self, x: i32, y: i32) -> Rect {
+        Rect { x0: self.x0 + x, y0: self.y0 + y, x1: self.x1 + x, y1: self.y1 + y }
     }
     pub fn is_empty(self) -> bool {
         self.x0 >= self.x1 || self.y0 >= self.y1
@@ -145,13 +149,49 @@ pub struct Canvas<'a> {
     layer: bool,
     /// Where films were drawn. They change more often than everything else.
     pub films: Vec<Rect>,
+    pub frames: Vec<Place>,
+    /// How many frames this is in.
+    depth: u32,
+}
+
+/// Frames within frames.
+const MAX_DEPTH: u32 = 12;
+
+/// Where a frame was drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    /// See [`crate::frame::Surface::number`].
+    pub number: u64,
+    /// Set if another process draws what is inside. Then the pixels there have
+    /// the coverage of what lies above in their upper eight bits.
+    pub remote: Option<u64>,
+    pub area: Rect,
+    /// The part that can be seen.
+    pub clip: Rect,
+}
+
+/// What is special about a picture.
+#[derive(Clone, Debug, Default)]
+pub struct Seen {
+    pub films: Vec<Rect>,
+    pub frames: Vec<Place>,
+}
+
+/// What there is below a page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ground {
+    White,
+    /// The same, and the pixels tell how much of them lies above of frames.
+    Counted,
+    /// Nothing: the pixels have the opacity of the page.
+    Clear,
 }
 
 impl<'a> Canvas<'a> {
     pub fn new(pixels: &'a mut [u32], width: u32, height: u32) -> Self {
         assert!(pixels.len() >= width as usize * height as usize);
         let (width, height) = (width as i32, height as i32);
-        Canvas { pixels, width, height, clip: Rect::new(0, 0, width, height), top: 0, layer: false, films: Vec::new() }
+        Canvas { pixels, width, height, clip: Rect::new(0, 0, width, height), top: 0, layer: false, films: Vec::new(), frames: Vec::new(), depth: 0 }
     }
 
     /// Narrows the clip and returns the old one, to be restored by the caller.
@@ -167,6 +207,16 @@ impl<'a> Canvas<'a> {
     fn row(&mut self, y: i32, x0: i32, x1: i32) -> &mut [u32] {
         let start = ((y - self.top) * self.width) as usize;
         &mut self.pixels[start + x0 as usize..start + x1 as usize]
+    }
+
+    /// Nothing lies above of these pixels so far. Only layers know about that.
+    fn open(&mut self, r: Rect) {
+        let r = r.intersect(self.clip);
+        if self.layer && !r.is_empty() {
+            for y in r.y0..r.y1 {
+                self.row(y, r.x0, r.x1).iter_mut().for_each(|p| *p &= 0x00FF_FFFF);
+            }
+        }
     }
 
     pub fn fill(&mut self, r: Rect, c: Color) {
@@ -611,8 +661,15 @@ const BAND: i32 = 150_000;
 
 impl Painter<'_> {
     /// The same as `page` for a whole picture, or the part of it in `clip`,
-    /// with several threads. Returns where films are.
-    pub fn page_at_once(&self, pixels: &mut [u32], (w, h): (i32, i32), scroll: f32, clip: Rect) -> Vec<Rect> {
+    /// with several threads. Returns where films and frames are.
+    pub fn page_at_once(
+        &self,
+        pixels: &mut [u32],
+        (w, h): (i32, i32),
+        scroll: f32,
+        clip: Rect,
+        ground: Ground,
+    ) -> Seen {
         let area = Rect::new(0, 0, w, h);
         let clip = clip.intersect(area);
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) as i32;
@@ -631,16 +688,24 @@ impl Painter<'_> {
                 height: h,
                 clip: part,
                 top: y0,
-                layer: false,
+                layer: ground != Ground::White,
                 films: Vec::new(),
+                frames: Vec::new(),
+                depth: 0,
             });
         }
         let work = |mut c: Canvas| {
-            self.page(&mut c, scroll, area);
-            c.films
+            if ground == Ground::Clear {
+                for y in c.clip.y0..c.clip.y1 {
+                    let (x0, x1) = (c.clip.x0, c.clip.x1);
+                    c.row(y, x0, x1).fill(0);
+                }
+            }
+            self.page(&mut c, scroll, area, ground != Ground::Clear);
+            Seen { films: c.films, frames: c.frames }
         };
         let last = bands.pop();
-        let mut films: Vec<Rect> = Vec::new();
+        let mut all = Seen::default();
         std::thread::scope(|s| {
             let start = |c| {
                 std::thread::Builder::new()
@@ -652,32 +717,44 @@ impl Painter<'_> {
             let mut own = last.map(work).unwrap_or_default();
             for t in others {
                 match t.map(std::thread::ScopedJoinHandle::join) {
-                    Ok(Ok(f)) => films.extend(f),
+                    Ok(Ok(f)) => {
+                        all.films.extend(f.films);
+                        all.frames.extend(f.frames);
+                    }
                     Ok(Err(e)) => std::panic::resume_unwind(e),
                     // No thread for it: the band stays as it was.
                     Err(_) => {}
                 }
             }
-            films.append(&mut own);
+            all.films.append(&mut own.films);
+            all.frames.append(&mut own.frames);
         });
         // A film may lie in several bands.
         let mut out: Vec<Rect> = Vec::new();
-        for f in films {
+        for f in all.films {
             match out.iter_mut().find(|o| (o.x0, o.x1) == (f.x0, f.x1) && (o.y1 == f.y0 || o.y0 == f.y1)) {
                 Some(o) => *o = o.union(f),
                 None => out.push(f),
             }
         }
-        out
+        let mut frames: Vec<Place> = Vec::new();
+        for f in all.frames {
+            match frames.iter_mut().find(|o| o.number == f.number) {
+                Some(o) => o.clip = o.clip.union(f.clip),
+                None => frames.push(f),
+            }
+        }
+        Seen { films: out, frames }
     }
 
     /// Paints the part of the page that starts `scroll` CSS pixels from the top
     /// into `area` of the canvas.
-    pub fn page(&self, canvas: &mut Canvas, scroll: f32, area: Rect) {
+    pub fn page(&self, canvas: &mut Canvas, scroll: f32, area: Rect, on_white: bool) {
         let layout = self.layout;
         let old = canvas.push_clip(area);
-        let white = Color::WHITE;
-        canvas.fill(area, white);
+        if on_white {
+            canvas.fill(area, Color::WHITE);
+        }
         canvas.fill(area, layout.background);
         let (x, y) = (area.x0 as f32, area.y0 as f32);
         // Snap scrolling to device pixels, or text would shimmer.
@@ -819,15 +896,24 @@ impl Pass<'_> {
         let (dx, dy) = (area.x0 as f32, area.y0 as f32);
         let (x, y) = (r.x / z - dx, r.y / z - dy);
         let pass = Pass { port: (self.port.0 / z - dy, self.port.1 / z - dy), scale: k, ..*self };
-        let mut films = false;
+        let (mut films, mut frames) = (false, Vec::new());
         let mut layer = layer(area, |c| {
             pass.stacking_context(c, f, x, y, 1.0, Vec::new());
             films = !c.films.is_empty();
+            frames = std::mem::take(&mut c.frames);
         });
         if films {
             // Where exactly is hard to tell under effects.
             canvas.films.push(canvas.clip);
         }
+        let frames: Vec<Place> = frames
+            .into_iter()
+            .filter(|_| matrix.is_none() && z == 1.0)
+            .map(|p| {
+                let area = p.area.moved(area.x0, area.y0);
+                Place { area, clip: p.clip.moved(area.x0 - p.area.x0, area.y0 - p.area.y0).intersect(canvas.clip), ..p }
+            })
+            .collect();
         for filter in s.filter.iter().flat_map(|l| l.iter()) {
             match filter {
                 Filter::Blur(sigma) => pixels::blur(&mut layer, sigma * k),
@@ -874,6 +960,11 @@ impl Pass<'_> {
                 let to_screen = [z, 0.0, 0.0, z, r.x, r.y];
                 canvas.transformed(&layer, effects::multiply(to_screen, effects::multiply(m, to_box)), r.opacity);
             }
+        }
+        for p in frames {
+            // What is above of it in here is lost, but not the page inside.
+            canvas.open(p.clip);
+            canvas.frames.push(p);
         }
     }
 
@@ -1048,6 +1139,9 @@ impl Pass<'_> {
                 if r.intersect(canvas.clip).is_empty() {
                     return;
                 }
+                if let Some(s) = data.inner_page() {
+                    return self.inner_page(canvas, s, r, opacity);
+                }
                 let t = fit_object(&f.style, (data.width as f32, data.height as f32), r, self.scale);
                 if let Some(surface) = data.surface() {
                     canvas.films.push(r.intersect(canvas.clip));
@@ -1106,6 +1200,44 @@ impl Pass<'_> {
                 }
             }
         }
+    }
+
+    /// Paints the page in a frame, or leaves room for it.
+    fn inner_page(&self, canvas: &mut Canvas, s: &Surface, r: Rect, opacity: f32) {
+        let clip = r.intersect(canvas.clip);
+        let mut place = Place { number: s.number, remote: None, area: r, clip };
+        match s.shown() {
+            Shown::Nothing => return,
+            Shown::Remote(id) => {
+                place.remote = Some(id);
+                canvas.open(clip);
+            }
+            Shown::Local(shot) if canvas.depth < MAX_DEPTH => {
+                let painter = Painter {
+                    fonts: self.fonts,
+                    images: self.images,
+                    layout: &shot.layout,
+                    scale: self.scale,
+                    hover: shot.hover,
+                    scrolls: &shot.scrolls,
+                };
+                canvas.depth += 1;
+                if opacity < 1.0 {
+                    let mut seen = Vec::new();
+                    let l = layer(clip, |c| {
+                        painter.page(c, shot.scroll, r.moved(-clip.x0, -clip.y0), false);
+                        seen.append(&mut c.films);
+                    });
+                    canvas.films.extend(seen.into_iter().map(|f| f.moved(clip.x0, clip.y0)));
+                    canvas.bitmap(&l, clip.x0, clip.y0, None, opacity);
+                } else {
+                    painter.page(canvas, shot.scroll, r, false);
+                }
+                canvas.depth -= 1;
+            }
+            Shown::Local(_) => return,
+        }
+        canvas.frames.push(place);
     }
 
     /// Controls of a film. `controls` in the prelude knows the same places.

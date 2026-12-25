@@ -29,6 +29,8 @@ pub struct ImageData {
 struct Live {
     /// A film instead of a drawing.
     film: Option<Arc<Surface>>,
+    /// A page in a frame.
+    frame: Option<Arc<crate::frame::Surface>>,
     now: Mutex<Option<Arc<Bitmap>>>,
     /// The same in the size it was last shown in.
     scaled: Mutex<Option<(Arc<Bitmap>, Arc<Bitmap>)>>,
@@ -115,6 +117,17 @@ impl ImageData {
         let mut d = ImageData::live(width, height);
         d.live = Some(Live { film: Some(surface), ..Live::default() });
         d
+    }
+
+    /// The place of a frame. It has no size of its own.
+    pub fn frame(surface: Arc<crate::frame::Surface>) -> ImageData {
+        let mut d = ImageData::live(300, 150);
+        d.live = Some(Live { frame: Some(surface), ..Live::default() });
+        d
+    }
+
+    pub fn inner_page(&self) -> Option<&Arc<crate::frame::Surface>> {
+        self.live.as_ref()?.frame.as_ref()
     }
 
     /// Where a film shows its pictures, if this is one.

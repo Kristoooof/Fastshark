@@ -223,6 +223,20 @@ pub fn open(engine: &Engine, mut r: Response) -> Result<Arc<Page>, Error> {
     )
 }
 
+/// The same for something that a script made. `like` tells whose it is.
+pub fn open_at(engine: &Engine, r: Response, like: &Url) -> Arc<Page> {
+    let html = to_html(&r, &r.body).map(|h| h.0).unwrap_or_else(|e| error_html(&r.url, &e.to_string()));
+    let mut page = build(engine, like.clone(), &html, encoding_rs::UTF_8, engine.store.site(like));
+    page.url = r.url;
+    Arc::new(page)
+}
+
+/// An answer that no server gave.
+pub fn made(url: Url, content_type: &str, body: Vec<u8>) -> Response {
+    let content_type = content_type.to_string();
+    Response { url, posted: false, status: 200, content_type, body, fresh_for: Duration::ZERO }
+}
+
 /// A page from markup that did not come from the network.
 pub fn from_html(engine: &Engine, url: &Url, source: &str) -> Arc<Page> {
     Arc::new(build(engine, url.clone(), source, encoding_rs::UTF_8, engine.store.site(url)))
@@ -328,6 +342,13 @@ pub fn resolve(base: &Url, page: &Url, href: &str) -> Option<Url> {
         u.set_scheme("https").ok()?;
     }
     u.set_fragment(None);
+    Some(u)
+}
+
+/// The same for a page, which may be opened at a certain place.
+pub fn resolve_place(base: &Url, page: &Url, href: &str) -> Option<Url> {
+    let mut u = resolve(base, page, href)?;
+    u.set_fragment(base.join(href.trim()).ok()?.fragment());
     Some(u)
 }
 

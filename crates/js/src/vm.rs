@@ -225,6 +225,8 @@ pub struct Vm {
     pub jobs: VecDeque<Job>,
     pub stopped: Stop,
     pub symbols: HashMap<Str, Key>,
+    /// Symbols of the embedding program that all worlds have in common.
+    common: HashMap<Box<str>, Key>,
     pub modules: Vec<Module>,
     /// The module that has just been prepared.
     pub(crate) ready: Option<Obj>,
@@ -241,10 +243,11 @@ pub struct Vm {
     ticks: u32,
     /// The time is up; nothing may catch the error.
     pub terminated: bool,
-    /// Data of the embedding program.
+    /// Data of the embedding program for the world in use.
     pub host: Option<Box<dyn Any>>,
     /// Tells what the embedding program holds on to, before collecting.
-    pub trace_host: Option<fn(&Vm, &mut Marker)>,
+    /// Once for every world with data.
+    pub trace_host: Option<fn(&Vm, u32, &mut Marker)>,
     /// Runs after collecting, with objects gone that nobody used.
     pub collected: Option<fn(&mut Vm)>,
     pub random: u64,
@@ -277,6 +280,8 @@ pub struct Vm {
     pub refuses: Option<Obj>,
     pub(crate) temporal: Option<Obj>,
     pub(crate) plain: crate::iterate::Plain,
+    /// Worlds that wait for a call into another one to return.
+    entered: Vec<u32>,
     pub regexes: crate::regex::Cache,
     /// What `RegExp.prototype` has at first, to notice changes.
     pub(crate) regexp_parts: crate::builtins::regexp::Parts,
@@ -316,6 +321,19 @@ pub(crate) struct Realm {
     array_species: Value,
     plain: crate::iterate::Plain,
     regexp_parts: crate::builtins::regexp::Parts,
+    /// See `Vm::host`.
+    host: Option<Box<dyn Any>>,
+    state: State,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum State {
+    #[default]
+    Open,
+    /// It ends when nothing uses it any more, see `Vm::close_realm`.
+    Closed,
+    /// The place is free.
+    Gone,
 }
 
 impl Realm {
@@ -378,6 +396,7 @@ impl Vm {
             jobs: VecDeque::new(),
             stopped: Stop::Done,
             symbols: HashMap::default(),
+            common: HashMap::default(),
             modules: Vec::new(),
             waiting_modules: 0,
             ready: None,
@@ -408,6 +427,7 @@ impl Vm {
             refuses: None,
             temporal: None,
             plain: Default::default(),
+            entered: Vec::new(),
             regexes: Default::default(),
             regexp_parts: Default::default(),
             last_match: Default::default(),
@@ -427,18 +447,154 @@ impl Vm {
     /// a frame of a page has.
     pub fn new_realm(&mut self) -> u32 {
         let (protos, global) = new_world(&mut self.heap);
-        let new = self.realms.len() as u32;
-        self.realms.push(Realm { protos, global: Some(global), ..Default::default() });
+        let realm = Realm { protos, global: Some(global), ..Default::default() };
+        let new = match self.realms.iter().position(|r| r.state == State::Gone) {
+            Some(i) => {
+                self.realms[i] = realm;
+                i as u32
+            }
+            None => {
+                self.realms.push(realm);
+                self.realms.len() as u32 - 1
+            }
+        };
         self.in_realm(new, crate::builtins::install);
         new
+    }
+
+    /// The symbol with this name that all worlds have in common. Scripts cannot
+    /// ask for it by name.
+    pub fn shared_symbol(&mut self, name: &str) -> Key {
+        if let Some(k) = self.common.get(name) {
+            return *k;
+        }
+        let k = self.heap.atoms.symbol(Str::new(name));
+        self.common.insert(name.into(), k);
+        k
+    }
+
+    /// The world in use. Numbers of worlds that are gone are given out again.
+    pub fn realm(&self) -> u32 {
+        self.realm
+    }
+
+    /// How many other worlds there are or were.
+    pub fn realms(&self) -> u32 {
+        self.realms.len() as u32
+    }
+
+    /// Nothing begins there any more. It stays until nobody uses anything of
+    /// it.
+    pub fn close_realm(&mut self, realm: u32) {
+        if let Some(r) = self.realms.get_mut(realm as usize)
+            && r.state == State::Open
+        {
+            r.state = State::Closed;
+        }
+    }
+
+    pub fn is_closed(&self, realm: u32) -> bool {
+        self.realms.get(realm as usize).is_none_or(|r| r.state != State::Open)
+    }
+
+    /// The data of the embedding program for a world.
+    pub fn host_of(&self, realm: u32) -> Option<&dyn Any> {
+        if realm == self.realm { self.host.as_deref() } else { self.realms.get(realm as usize)?.host.as_deref() }
+    }
+
+    pub fn host_of_mut(&mut self, realm: u32) -> Option<&mut (dyn Any + 'static)> {
+        if realm == self.realm {
+            self.host.as_deref_mut()
+        } else {
+            self.realms.get_mut(realm as usize)?.host.as_deref_mut()
+        }
+    }
+
+    pub fn global_of(&self, realm: u32) -> Option<Obj> {
+        if realm == self.realm { Some(self.global) } else { self.realms.get(realm as usize)?.global }
+    }
+
+    /// Makes `o` the global object of a world that has not run anything yet.
+    /// Whoever has it finds the new world there from now on. A world that had
+    /// it before gets the other one.
+    pub fn move_into(&mut self, realm: u32, o: Obj) {
+        if let Some(new) = self.global_of(realm) {
+            self.replace(o, new);
+        }
+    }
+
+    /// The world of the function that called the one that runs now.
+    pub fn caller(&self) -> u32 {
+        self.frames.iter().nth_back(1).map_or(self.realm, |f| f.code.realm)
+    }
+
+    /// Whoever has `o` finds `new` there from now on, and the other way round.
+    pub fn replace(&mut self, o: Obj, new: Obj) {
+        if o == new {
+            return;
+        }
+        self.heap.exchange(new, o);
+        // Both know themselves.
+        let key = self.heap.key("globalThis");
+        for g in [new, o] {
+            if matches!(self.heap.kind(g), Kind::Global) {
+                self.heap.put(g, key, Value::Obj(g), Flags::HIDDEN);
+            }
+        }
+        for r in 0..self.realms() {
+            let place = if r == self.realm { Some(&mut self.global) } else { self.realms[r as usize].global.as_mut() };
+            if let Some(g) = place {
+                *g = if *g == o {
+                    new
+                } else if *g == new {
+                    o
+                } else {
+                    *g
+                };
+            }
+        }
+    }
+
+    /// Runs `f` in the world that an object of the embedding program is from.
+    #[inline]
+    pub fn at_home<X>(&mut self, o: Obj, f: impl FnOnce(&mut Vm) -> X) -> X {
+        match self.heap.kind(o) {
+            Kind::Host(_, id) if crate::heap::world_of(*id) != self.realm => {
+                let home = crate::heap::world_of(*id);
+                self.in_realm(home, f)
+            }
+            _ => f(self),
+        }
+    }
+
+    /// Whether the object is one of the embedding program in another world.
+    #[inline]
+    fn is_abroad(&self, o: Obj) -> bool {
+        self.realms.len() > 1
+            && matches!(self.heap.kind(o), Kind::Host(_, id) if crate::heap::world_of(*id) != self.realm)
+    }
+
+    /// If a built-in function on the stack is about an object of another world,
+    /// which one that is.
+    #[cold]
+    fn abroad(&self, at: usize, argc: usize) -> Option<u32> {
+        let host = |v: &Value| match self.heap.kind(v.as_obj()?) {
+            Kind::Host(_, id) => Some(crate::heap::world_of(*id)),
+            _ => None,
+        };
+        let first = host(&self.stack[at + 1]);
+        let r = first.or_else(|| if argc > 0 { host(&self.stack[at + 2]) } else { None })?;
+        (r != self.realm && (r as usize) < self.realms.len()).then_some(r)
     }
 
     /// Runs `f` in another world.
     pub fn in_realm<X>(&mut self, realm: u32, f: impl FnOnce(&mut Vm) -> X) -> X {
         let old = self.realm;
+        self.entered.push(old);
         self.enter_realm(realm);
         let r = f(self);
         self.enter_realm(old);
+        self.entered.pop();
         r
     }
 
@@ -462,7 +618,10 @@ impl Vm {
             std::mem::swap(&mut self.array_species, &mut r.array_species);
             std::mem::swap(&mut self.plain, &mut r.plain);
             std::mem::swap(&mut self.regexp_parts, &mut r.regexp_parts);
+            std::mem::swap(&mut self.host, &mut r.host);
         }
+        // It lies open now.
+        self.realms[realm as usize].global = None;
         self.realm = realm;
     }
 
@@ -1225,8 +1384,22 @@ impl Vm {
     // ---- Collecting ----
 
     pub fn collect(&mut self, extra: &[Value]) {
+        // Those of other worlds would keep them alive.
+        for (r, p) in self.roots.iter_mut().zip(&self.protos) {
+            if r.0 != *p {
+                *r = (Obj(u32::MAX), 0);
+            }
+        }
         let m = self.marker(extra, false);
-        self.heap.collect(m);
+        let gone = self.heap.collect(m);
+        let mut hosts = Vec::new();
+        for r in gone {
+            self.modules.iter_mut().filter(|m| m.realm == r).for_each(|m| m.forget());
+            let r = &mut self.realms[r as usize];
+            hosts.push(r.host.take());
+            *r = Realm { state: State::Gone, ..Realm::default() };
+        }
+        drop(hosts);
         if let Some(f) = self.collected {
             f(self);
         }
@@ -1263,8 +1436,21 @@ impl Vm {
         }
         m.shapes(&self.roots.iter().filter(|r| r.0 != Obj(u32::MAX)).map(|r| r.1).collect::<Vec<u32>>());
         self.lexicals.values().for_each(|(c, _)| m.cell(*c));
-        self.realms.iter().for_each(|r| r.trace(&mut m));
-        self.symbols.values().for_each(|s| m.key(*s));
+        // Those that are closed live only as long as something of theirs does.
+        let mut asleep: HashMap<u32, Marker> = HashMap::default();
+        for (i, r) in self.realms.iter().enumerate() {
+            let i = i as u32;
+            let sleeps = r.state == State::Closed && !only_new && i != self.realm && !self.entered.contains(&i);
+            if sleeps {
+                let mut own = Marker::default();
+                (own.generation, own.only_new) = (m.generation, m.only_new);
+                r.trace(&mut own);
+                asleep.insert(i, own);
+            } else {
+                r.trace(&mut m);
+            }
+        }
+        self.symbols.values().chain(self.common.values()).for_each(|s| m.key(*s));
         self.rejected.iter().for_each(|o| m.object(*o));
         for j in &self.jobs {
             match j {
@@ -1282,12 +1468,15 @@ impl Vm {
                 }
             }
         }
-        self.modules.iter().for_each(|x| x.trace(&mut m));
+        self.modules.iter().for_each(|x| x.trace(asleep.get_mut(&x.realm).unwrap_or(&mut m)));
         self.waits.iter().for_each(|w| m.object(w.promise));
         self.symbol_objects.values().for_each(|o| m.object(*o));
         if let Some(f) = self.trace_host {
-            f(self, &mut m);
+            for r in (0..self.realms()).filter(|r| self.host_of(*r).is_some()) {
+                f(self, r, asleep.get_mut(&r).unwrap_or(&mut m));
+            }
         }
+        asleep.into_iter().for_each(|(i, own)| m.dormant(i, own));
         m
     }
 
@@ -1481,7 +1670,9 @@ impl Vm {
     /// Calls the function behind a property of `o`. Most of them are built in.
     pub(crate) fn ask_function(&mut self, g: Obj, o: Obj) -> Res {
         let run = match self.heap.kind(g) {
-            Kind::Native(n) if self.nested <= self.limits.native && n.realm == self.realm => {
+            Kind::Native(n)
+                if self.nested <= self.limits.native && n.realm == self.realm && !self.is_abroad(o) =>
+            {
                 if let Some(v) = n.quick.and_then(|q| q(self, o)) {
                     return Ok(v);
                 }
@@ -1536,7 +1727,11 @@ impl Vm {
                 }
                 self.native_depth += 1;
                 let temps = self.temps.len();
-                let r = run(self, Call { base: at + 2, argc, callee: f, new_target });
+                let call = Call { base: at + 2, argc, callee: f, new_target };
+                let r = match if self.realms.len() > 1 { self.abroad(at, argc) } else { None } {
+                    Some(home) => self.in_realm(home, |vm| run(vm, call)),
+                    None => run(self, call),
+                };
                 self.temps.truncate(temps);
                 self.native_depth -= 1;
                 self.stack.truncate(at);

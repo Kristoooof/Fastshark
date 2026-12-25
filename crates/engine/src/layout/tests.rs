@@ -415,7 +415,7 @@ fn damaged_pages_do_not_panic() {
                     scrolls: &scrolls,
                 };
                 let mut pixels = vec![0; 120 * 90];
-                painter.page(&mut Canvas::new(&mut pixels, 120, 90), 10.0, Rect::new(0, 0, 120, 90));
+                painter.page(&mut Canvas::new(&mut pixels, 120, 90), 10.0, Rect::new(0, 0, 120, 90), true);
                 assert!(pixels.iter().all(|p| p >> 24 == 0), "alpha leaked into the window");
             };
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(all)).is_err() {

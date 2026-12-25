@@ -315,7 +315,11 @@ impl Builder<'_> {
                 let data = state.drawings.get(&id).map(|d| d.0.clone());
                 BoxNode::new(id, style, BoxKind::Image { data, natural: (300.0, 54.0) })
             }
-            "iframe" | "object" | "embed" => sized(300.0, 150.0),
+            "iframe" => {
+                let data = state.drawings.get(&id).map(|d| d.0.clone());
+                BoxNode::new(id, style, BoxKind::Image { data, natural: (300.0, 150.0) })
+            }
+            "object" | "embed" => sized(300.0, 150.0),
             "input" => match self.doc.attr(id, "type").unwrap_or("text").to_ascii_lowercase().as_str() {
                 // Marked as a control: its lower edge sits on the baseline.
                 "checkbox" | "radio" => BoxNode { center_content: true, ..sized(13.0, 13.0) },

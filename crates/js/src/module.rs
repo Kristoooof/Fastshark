@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 pub struct Module {
     pub url: String,
+    /// See `Vm::in_realm`.
+    pub(crate) realm: u32,
     /// Missing for modules that only are data.
     pub code: Option<Rc<Unlinked>>,
     pub cells: HashMap<u32, CellId>,
@@ -54,6 +56,15 @@ impl Module {
         [self.namespace, self.meta, self.promise].into_iter().flatten().chain(body).for_each(|o| m.object(o));
         self.error.iter().for_each(|e| m.value(e));
         self.code.iter().for_each(|c| trace_code(c, m));
+    }
+
+    /// Its world is gone. Only its number stays.
+    pub(crate) fn forget(&mut self) {
+        (self.realm, self.code, self.namespace, self.meta) = (u32::MAX, None, None, None);
+        (self.error, self.promise, self.body) = (None, None, None);
+        self.url = String::new();
+        self.cells = HashMap::default();
+        self.requests = HashMap::default();
     }
 
     fn info(&self) -> Option<&ModuleInfo> {
@@ -119,6 +130,7 @@ impl Vm {
         let root = self.modules.len() as u32;
         self.modules.push(Module {
             url: url.into(),
+            realm: self.realm,
             code,
             cells: HashMap::default(),
             namespace: None,
@@ -137,7 +149,7 @@ impl Vm {
     }
 
     pub fn find_module(&self, url: &str) -> Option<u32> {
-        self.modules.iter().position(|m| m.url == url).map(|i| i as u32)
+        self.modules.iter().position(|m| m.url == url && m.realm == self.realm).map(|i| i as u32)
     }
 
     /// Which module `name` means inside of module `m`.

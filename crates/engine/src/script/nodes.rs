@@ -6,7 +6,7 @@ use crate::css::selector::{self, Selector};
 use crate::dom::{Document, Finder, Mark, NodeId};
 use crate::html;
 
-use fastshark_js::heap::Flags;
+use fastshark_js::heap::{Flags, world_of};
 use fastshark_js::object::{HostClass, Kind, Native, Quick, Res};
 use fastshark_js::value::{Key, Obj, Str, Value};
 use fastshark_js::vm::{Call, Vm};
@@ -16,7 +16,7 @@ pub static NODE: HostClass = HostClass { name: "Node", get: None, set: None, del
 
 pub fn node_of(vm: &Vm, v: &Value) -> Option<NodeId> {
     match vm.heap.kind(v.as_obj()?) {
-        Kind::Host(c, id) if std::ptr::eq(*c, &NODE) => Some(NodeId(*id as u32)),
+        Kind::Host(c, id) if std::ptr::eq(*c, &NODE) && world_of(*id) == vm.realm() => Some(NodeId(*id as u32)),
         _ => None,
     }
 }
@@ -24,6 +24,77 @@ pub fn node_of(vm: &Vm, v: &Value) -> Option<NodeId> {
 pub fn this(vm: &mut Vm, c: Call) -> Res<NodeId> {
     let v = vm.this(c);
     node_of(vm, &v).ok_or_else(|| vm.type_error("Illegal invocation"))
+}
+
+/// A node that is to be put into this page. One of another page moves here.
+fn arg_new(vm: &mut Vm, c: Call, i: usize) -> Res<NodeId> {
+    let v = vm.arg(c, i);
+    if let Some(o) = v.as_obj()
+        && matches!(vm.heap.kind(o), Kind::Host(c, id) if std::ptr::eq(*c, &NODE) && world_of(*id) != vm.realm())
+    {
+        move_here(vm, o);
+    }
+    arg_node(vm, c, i)
+}
+
+/// Moves a node of another world, with all that belongs to it, into the one
+/// in use. The objects that scripts have go on being those of the nodes.
+pub fn move_here(vm: &mut Vm, o: Obj) {
+    let Kind::Host(_, id) = vm.heap.kind(o) else { return };
+    let (from, node) = (world_of(*id), NodeId(*id as u32));
+    let (doc, listened, inline) = vm.in_realm(from, |vm| {
+        if world(vm).doc().parent(node).is_some() {
+            remove(vm, node);
+        }
+        let w = world(vm);
+        (w.dom.doc.clone(), w.listened.clone(), w.inline.clone())
+    });
+    if node == Document::ROOT || doc.host(node).is_some() {
+        return;
+    }
+    let mut pairs = Vec::new();
+    world(vm).dom.adopt(&doc, node, &mut pairs);
+    let mut known = Vec::new();
+    vm.in_realm(from, |vm| {
+        for (old, new) in &pairs {
+            let w = world(vm);
+            if let Some(o) = w.wrappers.get(old.0) {
+                w.wrappers.remove(old.0);
+                known.push((o, *new));
+            }
+            if let Some(inside) = w.contents.remove(old) {
+                let inside = wrap(vm, inside);
+                known.extend(inside.as_obj().map(|o| (o, *new)));
+            }
+            let w = world(vm);
+            if w.loader.started.contains(old) {
+                w.loader.ended.push(*new);
+            }
+        }
+        world(vm).free_unknown(node);
+    });
+    let started = vm.in_realm(from, |vm| std::mem::take(&mut world(vm).loader.ended));
+    let w = world(vm);
+    w.loader.started.extend(started);
+    w.listened.extend(listened);
+    w.inline.extend(inline);
+    for (o, new) in known {
+        if world(vm).doc().tag(new) == Some("template")
+            && !matches!(vm.heap.kind(o), Kind::Host(_, id) if pairs.iter().any(|p| p.0.0 == *id as u32))
+        {
+            // The content of a template.
+            move_here(vm, o);
+            if let Kind::Host(_, id) = vm.heap.kind(o) {
+                let inside = NodeId(*id as u32);
+                world(vm).contents.insert(new, inside);
+            }
+            continue;
+        }
+        let id = here(vm, new.0);
+        *vm.heap.kind_mut(o) = Kind::Host(&NODE, id);
+        world(vm).wrappers.insert(new.0, o);
+        vm.heap.keep(o);
+    }
 }
 
 fn arg_node(vm: &mut Vm, c: Call, i: usize) -> Res<NodeId> {
@@ -40,6 +111,11 @@ pub fn text_value(s: &str) -> Value {
     Value::Str(Str::new(s))
 }
 
+/// What an object of the world in use keeps: this and the number of the world.
+pub fn here(vm: &Vm, what: u32) -> u64 {
+    u64::from(vm.realm()) << 32 | u64::from(what)
+}
+
 /// The object of a node; always the same one.
 pub fn wrap(vm: &mut Vm, id: NodeId) -> Value {
     let w = world(vm);
@@ -47,7 +123,7 @@ pub fn wrap(vm: &mut Vm, id: NodeId) -> Value {
         return Value::Obj(o);
     }
     let proto = w.proto_of(id);
-    let o = vm.alloc(proto, Kind::Host(&NODE, u64::from(id.0)));
+    let o = vm.alloc(proto, Kind::Host(&NODE, here(vm, id.0)));
     world(vm).wrappers.insert(id.0, o);
     vm.heap.keep(o);
     Value::Obj(o)
@@ -331,6 +407,7 @@ pub fn remove(vm: &mut Vm, id: NodeId) {
         let mut focus = false;
         let mut slots = false;
         let mut films = Vec::new();
+        let mut frames = Vec::new();
         let mut full = false;
         for n in std::iter::once(id).chain(w.dom.doc.deep(id)) {
             let Some(tag) = w.dom.doc.tag(n) else { continue };
@@ -338,6 +415,9 @@ pub fn remove(vm: &mut Vm, id: NodeId) {
             full |= w.full && w.dom.doc.attr(n, "data-fastshark-fullscreen").is_some();
             sheets |= matches!(tag, "style" | "link");
             focus |= w.session.state.focus == Some(n);
+            if tag == "iframe" {
+                frames.push(n);
+            }
             if matches!(tag, "video" | "audio") && w.wrappers.get(n.0).is_some() {
                 films.push(n);
             }
@@ -360,6 +440,7 @@ pub fn remove(vm: &mut Vm, id: NodeId) {
             let _ = hook(vm, "customConnected", &[e, Value::Bool(false)]);
         }
         films.into_iter().for_each(|n| media_changed(vm, n, "out"));
+        frames.into_iter().for_each(|n| super::frames::disconnected(vm, n));
         if full {
             let _ = hook(vm, "fullscreen", &[Value::Bool(false)]);
         }
@@ -441,6 +522,7 @@ pub fn media_changed(vm: &mut Vm, id: NodeId, what: &str) {
 fn now_connected(vm: &mut Vm, all: &[NodeId]) -> Res<()> {
     let w = world(vm);
     let (mut custom, mut scripts, mut films, mut styles) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut frames = Vec::new();
     for root in all {
         for n in std::iter::once(*root).chain(w.dom.doc.deep(*root)) {
             match w.dom.doc.tag(n) {
@@ -453,6 +535,7 @@ fn now_connected(vm: &mut Vm, all: &[NodeId]) -> Res<()> {
                 Some("slot") => w.slot_moved(n),
                 Some("script") => scripts.push(n),
                 Some("video" | "audio") => films.push(n),
+                Some("iframe") => frames.push(n),
                 Some(t) if w.customs.contains_key(t) => custom.push(n),
                 _ => {}
             }
@@ -469,6 +552,7 @@ fn now_connected(vm: &mut Vm, all: &[NodeId]) -> Res<()> {
     for n in films {
         media_changed(vm, n, "in");
     }
+    frames.into_iter().for_each(|n| super::frames::connected(vm, n));
     for n in scripts {
         super::load::script_connected(vm, n);
     }
@@ -511,6 +595,9 @@ pub fn set_attr(vm: &mut Vm, id: NodeId, name: &str, value: Option<&str>) {
         let e = wrap(vm, id);
         let _ = hook(vm, "ruleStyle", &[e]);
         return;
+    }
+    if tag == "iframe" {
+        return super::frames::attribute(vm, id, name);
     }
     if tag == "img" && matches!(name, "src" | "srcset") {
         w.image_changed(id);
@@ -952,13 +1039,13 @@ fn has_child_nodes(vm: &mut Vm, c: Call) -> Res {
 }
 
 fn append_child(vm: &mut Vm, c: Call) -> Res {
-    let (id, child) = (this(vm, c)?, arg_node(vm, c, 0)?);
+    let (id, child) = (this(vm, c)?, arg_new(vm, c, 0)?);
     insert(vm, id, child, None)?;
     Ok(vm.arg(c, 0))
 }
 
 fn insert_before(vm: &mut Vm, c: Call) -> Res {
-    let (id, child) = (this(vm, c)?, arg_node(vm, c, 0)?);
+    let (id, child) = (this(vm, c)?, arg_new(vm, c, 0)?);
     let before = if vm.arg(c, 1).is_nullish() { None } else { Some(arg_node(vm, c, 1)?) };
     insert(vm, id, child, before)?;
     Ok(vm.arg(c, 0))
@@ -974,7 +1061,7 @@ fn remove_child(vm: &mut Vm, c: Call) -> Res {
 }
 
 fn replace_child(vm: &mut Vm, c: Call) -> Res {
-    let (id, new, old) = (this(vm, c)?, arg_node(vm, c, 0)?, arg_node(vm, c, 1)?);
+    let (id, new, old) = (this(vm, c)?, arg_new(vm, c, 0)?, arg_node(vm, c, 1)?);
     if world(vm).doc().parent(old) != Some(id) {
         return Err(exception(vm, "NotFoundError", "The node to be replaced is not a child of this node."));
     }
@@ -1449,7 +1536,7 @@ pub fn install(vm: &mut Vm, c: Call) -> Res {
 }
 
 fn set_body(vm: &mut Vm, c: Call) -> Res {
-    let (id, new) = (this(vm, c)?, arg_node(vm, c, 0)?);
+    let (id, new) = (this(vm, c)?, arg_new(vm, c, 0)?);
     let old = part(world(vm).doc(), id, &["body", "frameset"]);
     if let Some(old) = old.filter(|o| *o != new)
         && let Some(html) = world(vm).doc().parent(old)
@@ -1462,7 +1549,7 @@ fn set_body(vm: &mut Vm, c: Call) -> Res {
 
 /// `form.name` finds the field with that name.
 pub static FORM: HostClass =
-    HostClass { name: "Form", get: Some(form_field), set: None, delete: None, keys: None, list: None };
+    HostClass { name: "Form", get: Some(|vm, o, key| vm.at_home(o, |vm| form_field(vm, o, key))), set: None, delete: None, keys: None, list: None };
 
 fn form_field(vm: &mut Vm, o: Obj, key: Key) -> Res<Option<Value>> {
     if vm.is_symbol(key) || inherited(vm, o, key) {
@@ -1502,14 +1589,20 @@ pub fn inherited(vm: &Vm, o: Obj, key: Key) -> bool {
 
 /// Elements with an `id` are variables, unless there is one by that name.
 pub static NAMED: HostClass =
-    HostClass { name: "Named", get: Some(named), set: None, delete: None, keys: None, list: None };
+    HostClass { name: "Named", get: Some(|vm, o, key| vm.at_home(o, |vm| named(vm, o, key))), set: None, delete: None, keys: None, list: None };
 
 fn named(vm: &mut Vm, o: Obj, key: Key) -> Res<Option<Value>> {
-    if vm.is_symbol(key) || key.as_index().is_some() || inherited(vm, o, key) {
+    if vm.is_symbol(key) || inherited(vm, o, key) {
         return Ok(None);
+    }
+    if let Some(i) = key.as_index() {
+        return Ok(super::frames::by_key(vm, Some(i), ""));
     }
     let name = vm.key_value(key);
     let name = vm.display(&name);
+    if let Some(w) = super::frames::by_key(vm, None, &name) {
+        return Ok(Some(w));
+    }
     let found = world(vm).by_id(&name);
     Ok(found.map(|n| wrap(vm, n)))
 }
@@ -1517,7 +1610,7 @@ fn named(vm: &mut Vm, o: Obj, key: Key) -> Res<Option<Value>> {
 /// Puts an object with special properties between `o` and its prototype.
 pub fn slip_in(vm: &mut Vm, o: Obj, class: &'static HostClass) {
     let above = vm.heap.proto(o);
-    let between = vm.alloc(above, Kind::Host(class, 0));
+    let between = vm.alloc(above, Kind::Host(class, here(vm, 0)));
     vm.heap.set_proto(o, Some(between));
 }
 

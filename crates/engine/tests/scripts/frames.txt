@@ -1,0 +1,22 @@
+alone = "true,true,1,,true"
+an empty page at once = "9,complete,0,about:blank,about:blank,true,true"
+around = "true,true,true,true,1,true,true,true,first"
+its own world = "true,false,true,true,false"
+its own nodes = "true,false,true,true"
+size = "200,100,100,10,10px"
+nodes move in = "true,true,true,5,,<p>a<b id=\"in\">b</b></p>"
+and out = "true,,5,true,false,1"
+listeners go along = 33
+functions keep their world = "7,7,7,7"
+methods of the other world = "1,1,div,p,button"
+writing = "t,one,2"
+srcdoc = "text,loading,about:srcdoc,complete,CSS1Compat"
+port = "by port"
+messages = "{\"a\":[1,2],\"u\":\"about:srcdoc\",\"t\":true}|s|true [\"back\",\"hello\",true]|s|true"
+the window stays = "true,new,"
+gone = "1,,,0,3"
+javascript address = 1
+blob = "blob,blob"
+by markup = "l"
+frames in frames = "true,true,in,in,1,true"
+many = 5
