@@ -412,9 +412,18 @@ impl Vm {
     }
 
     pub fn step_object(&mut self, v: Value, done: bool) -> Value {
+        let (proto, root) = self.roots[Proto::Object as usize];
+        let (from, shape) = self.step_shape;
+        if proto == self.protos[Proto::Object as usize] && from == root && self.heap.is_shape(shape) {
+            let o = self.heap.alloc_with(shape, 2, || Kind::Ordinary);
+            self.heap.get_mut(o).slots.extend([v, Value::Bool(done)]);
+            return self.keep(Value::Obj(o));
+        }
         let o = self.plain_object();
+        let root = self.heap.get(o).shape;
         self.heap.put(o, k::VALUE, v, crate::heap::Flags::ALL);
         self.heap.put(o, k::DONE, Value::Bool(done), crate::heap::Flags::ALL);
+        self.step_shape = (root, self.heap.get(o).shape);
         Value::Obj(o)
     }
 

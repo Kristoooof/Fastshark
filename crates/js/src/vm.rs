@@ -50,6 +50,9 @@ pub struct Calls {
     this: Value,
     /// Its code, where it is on the stack, and the number of frames below.
     frame: Option<(CodeRef, usize, usize)>,
+    /// If it has no special wishes: the function, its code and the variables
+    /// it took along.
+    plain: Option<(Obj, CodeRef, *const u32)>,
 }
 
 /// A function that is not running at the moment.
@@ -201,7 +204,7 @@ impl Default for Limits {
             memory: 2 << 30,
             lazy_from: crate::parser::LAZY_FROM,
             thread_stack: 1 << 20,
-            hot: std::env::var("FASTSHARK_JIT_HOT").ok().and_then(|v| v.parse().ok()).unwrap_or(4000),
+            hot: std::env::var("FASTSHARK_JIT_HOT").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000),
         }
     }
 }
@@ -213,11 +216,13 @@ pub struct Vm {
     pub(crate) pc: usize,
     pub(crate) base: usize,
     /// Shapes of new objects, with the prototype each is for.
-    roots: [(Obj, u32); Proto::Count as usize],
+    pub(crate) roots: [(Obj, u32); Proto::Count as usize],
     makers: [Maker; MAKERS],
     /// Shapes of `arguments` in sloppy and in strict functions, and the
     /// generation they belong to.
     pub(crate) argument_shapes: [(u32, u32); 2],
+    /// The shape of what iterators give, and the one that it began with.
+    pub(crate) step_shape: (u32, u32),
     /// The same for what searching with a regular expression gives.
     pub(crate) match_shape: (u32, u32),
     pub(crate) places: Box<[crate::props::Place]>,
@@ -238,9 +243,9 @@ pub struct Vm {
     frame_limit: usize,
     stack_limit: usize,
     /// Objects that only a built-in function knows about.
-    temps: Vec<Value>,
+    pub(crate) temps: Vec<Value>,
     /// Built-in functions running right now, since the last script.
-    native_depth: usize,
+    pub(crate) native_depth: usize,
     /// Scripts called by built-in functions called by scripts…
     pub(crate) nested: usize,
     pub(crate) wasm: Option<Box<crate::wasm::run::State>>,
@@ -412,6 +417,7 @@ impl Vm {
             roots: [(Obj(u32::MAX), 0); Proto::Count as usize],
             makers: [Maker::default(); MAKERS],
             argument_shapes: [(0, NO_SHAPE); 2],
+            step_shape: (NO_SHAPE, NO_SHAPE),
             match_shape: (0, NO_SHAPE),
             places: vec![crate::props::Place::EMPTY; crate::props::PLACES].into(),
             retired: Vec::new(),
@@ -1146,6 +1152,7 @@ impl Vm {
 
     // ---- For built-in functions ----
 
+    #[inline]
     pub fn arg(&self, c: Call, i: usize) -> Value {
         if i < c.argc { self.stack[c.base + i].clone() } else { Value::Undefined }
     }
@@ -1154,6 +1161,7 @@ impl Vm {
         &self.stack[c.base..c.base + c.argc]
     }
 
+    #[inline]
     pub fn this(&self, c: Call) -> Value {
         self.stack[c.base - 1].clone()
     }
@@ -1210,6 +1218,7 @@ impl Vm {
     }
 
     /// Protects a value until the running built-in function returns.
+    #[inline]
     pub fn keep(&mut self, v: Value) -> Value {
         if self.native_depth > 0 && matches!(v, Value::Obj(_) | Value::Accessor(..)) {
             self.temps.push(v.clone());
@@ -1584,20 +1593,22 @@ impl Vm {
         let len = self.stack.len();
         if let Value::Obj(o) = f
             && let Kind::Function(c) = self.heap.kind(*o)
-            && let Some(l) = c.code.linked.get()
-            && l.simple
-            && l.realm == self.realm
-            && l.heat.is_ready()
+            && let Some(linked) = c.linked()
+            && linked.realm == self.realm
             && self.nested <= self.limits.native
             && self.has_depth()
+            && let has_machine = (linked.simple && linked.heat.is_ready())
+            && (has_machine || linked.plain && linked.beat_quietly())
         {
-            let linked = CodeRef::of(l);
             self.stack.push(f.clone());
             self.stack.push(this);
             self.stack.extend_from_slice(args);
             self.nested += 1;
             let depth = std::mem::take(&mut self.native_depth);
-            let r = self.quick_call(*o, linked, len, args.len(), None);
+            let r = match has_machine {
+                true => self.quick_call(*o, linked, len, args.len(), None),
+                false => self.call_plain(*o, linked, len, args.len()),
+            };
             self.native_depth = depth;
             self.nested -= 1;
             self.stack.truncate(len);
@@ -1624,7 +1635,22 @@ impl Vm {
         this: Value,
         work: impl FnOnce(&mut Vm, &mut Calls) -> Res<X>,
     ) -> Res<X> {
-        let mut c = Calls { f: f.clone(), this, frame: None };
+        let mut c = Calls { f: f.clone(), this, frame: None, plain: None };
+        if let Value::Obj(o) = f
+            && let Kind::Function(f) = self.heap.kind(*o)
+            && let Some(l) = f.linked()
+            && l.plain
+            && l.realm == self.realm
+            && (!l.loose || matches!(c.this, Value::Obj(_) | Value::Undefined | Value::Null))
+            && self.nested < self.limits.native
+            && self.has_depth()
+            && self.frames.len() + 1 < self.limits.frames
+        {
+            if l.loose && !matches!(c.this, Value::Obj(_)) {
+                c.this = Value::Obj(self.global);
+            }
+            c.plain = Some((*o, l, f.captures.as_ptr().cast()));
+        }
         let r = work(self, &mut c);
         self.end_calls(&mut c);
         r
@@ -1640,6 +1666,14 @@ impl Vm {
 
     /// One of many calls. The frame of the function stays for the next one.
     pub fn call_next(&mut self, c: &mut Calls, args: &[Value]) -> Res {
+        if let Some((f, linked, captures)) = c.plain
+            && c.frame.is_none()
+            && linked.heat.entry.get() == 0
+            && self.may_go_on()
+            && linked.beat_quietly()
+        {
+            return self.call_again(f, &c.this, linked, captures, args);
+        }
         self.tick()?;
         if c.frame.is_none() {
             let Value::Obj(o) = c.f else { return self.call(&c.f, c.this.clone(), args) };
@@ -1717,6 +1751,69 @@ impl Vm {
         let r = self.call_on_stack(args.len(), Some(new_target.unwrap_or(*o)));
         self.stack.truncate(len);
         r.map(|v| self.keep(v))
+    }
+
+    /// Calls a function without special wishes, once all of that is known.
+    fn call_again(&mut self, f: Obj, this: &Value, linked: CodeRef, captures: *const u32, args: &[Value]) -> Res {
+        let (at, stop, locals) = (self.stack.len(), self.frames.len(), linked.locals as usize);
+        if at > self.limits.stack {
+            return Err(self.too_deep());
+        }
+        if self.stack.capacity() - at < locals + 512 {
+            self.stack.reserve(locals + 1024);
+        }
+        let args = &args[..args.len().min(linked.params as usize)];
+        // SAFETY: there is room for all of it, as parameters are variables.
+        unsafe {
+            let to = self.stack.as_mut_ptr().add(at);
+            Value::Obj(f).put(to);
+            Value::copy_to(this, to.add(1));
+            for (i, v) in args.iter().enumerate() {
+                Value::copy_to(v, to.add(2 + i));
+            }
+            for i in args.len()..locals {
+                Value::Undefined.put(to.add(2 + i));
+            }
+            self.stack.set_len(at + 2 + locals);
+        }
+        if let Some(caller) = self.frames.last_mut() {
+            caller.pc = self.pc;
+        }
+        Frame::push_plain(&mut self.frames, linked, f, at + 2);
+        (self.pc, self.base) = (0, at + 2);
+        self.nested += 1;
+        let depth = std::mem::take(&mut self.native_depth);
+        let (mut code, mut captures) = (linked, captures);
+        let r = match self.quick(&mut code, &mut captures, stop) {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => self.run(stop),
+            Err(e) => self.unwind(e, stop).and_then(|()| self.run(stop)),
+        };
+        self.native_depth = depth;
+        self.nested -= 1;
+        match r {
+            Ok(v) => Ok(self.keep(v)),
+            Err(e) => Err(self.keep(e)),
+        }
+    }
+
+    /// Runs a function without special wishes that is on the stack at `at`, as
+    /// built-in functions do with those that they are given.
+    fn call_plain(&mut self, f: Obj, linked: CodeRef, at: usize, argc: usize) -> Res {
+        let stop = self.frames.len();
+        self.enter_simple(f, linked, at, argc, None)?;
+        if self.stack.capacity() - self.stack.len() < 512 {
+            self.stack.reserve(1024);
+        }
+        let (mut code, mut captures) = (linked, self.captures_ptr());
+        match self.quick(&mut code, &mut captures, stop) {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => self.run(stop),
+            Err(e) => {
+                self.unwind(e, stop)?;
+                self.run(stop)
+            }
+        }
     }
 
     fn call_on_stack(&mut self, argc: usize, new_target: Option<Obj>) -> Res {
@@ -2151,7 +2248,7 @@ impl Vm {
         self.stack.truncate(from);
     }
 
-    fn back_to_caller(&mut self) {
+    pub(crate) fn back_to_caller(&mut self) {
         (self.pc, self.base) = self.frames.last().map_or((0, 0), |f| (f.pc, f.base));
     }
 
@@ -2521,7 +2618,9 @@ impl Vm {
                 if self.stack.capacity() - self.stack.len() < 512 {
                     self.stack.reserve(1024);
                 }
-                self.quick(&mut linked, &mut upper, stop)?;
+                if let Some(v) = self.quick(&mut linked, &mut upper, stop)? {
+                    return Ok(v);
+                }
                 ops = linked.ops;
             }
             // SAFETY: every jump goes to an instruction, and the last one
@@ -4003,14 +4102,14 @@ impl Vm {
     pub(crate) fn make_closure(&mut self, linked: &Linked, i: u32) -> Obj {
         let i = i as usize;
         let child = match linked.children[i].get() {
-            Some(c) => c.clone(),
+            Some(c) => c,
             None => {
                 let c = self.link(&linked.code.children[i], linked.module);
-                linked.children[i].get_or_init(|| c).clone()
+                linked.children[i].get_or_init(|| c)
             }
         };
-        let code = child.code.clone();
-        let f = Closure::new(child, code.captures.len(), |i| match code.captures[i] {
+        let code = &child.code;
+        let f = Closure::new(child.clone(), code.captures.len(), |i| match code.captures[i] {
             Capture::Local(s) => self.local_cell(s),
             Capture::Up(u) => self.upper_cell(u),
         });

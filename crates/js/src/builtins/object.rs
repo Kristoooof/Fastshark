@@ -194,6 +194,16 @@ fn define_properties(vm: &mut Vm, c: Call) -> Res {
 fn list(vm: &mut Vm, c: Call, f: impl Fn(&mut Vm, Value, Value) -> Value, values: bool) -> Res {
     let v = vm.arg(c, 0);
     let o = vm.to_object(&v)?;
+    if let Some(names) = vm.heap.plain_names(o) {
+        // Nothing of the page runs here, so nothing changes in between.
+        let mut all = Vec::with_capacity(names.len());
+        for (i, key) in names.into_iter().enumerate() {
+            let v = if values { vm.heap.get(o).slots[i].clone() } else { Value::Undefined };
+            let name = vm.key_value(key);
+            all.push(f(vm, name, v));
+        }
+        return Ok(Value::Obj(vm.new_array(all)));
+    }
     let out = vm.new_array(Vec::new());
     for key in vm.own_keys(o)? {
         if vm.is_symbol(key) || !vm.get_own(o, key)?.is_some_and(|s| s.flags.has(Flags::ENUMERABLE)) {
@@ -402,14 +412,20 @@ fn has_own(vm: &mut Vm, c: Call) -> Res {
     let (o, key) = (vm.arg(c, 0), vm.arg(c, 1));
     let o = vm.to_object(&o)?;
     let key = vm.to_key(&key)?;
-    Ok(Value::Bool(vm.get_own(o, key)?.is_some()))
+    Ok(Value::Bool(match vm.has_plainly(o, key) {
+        Some(has) => has,
+        None => vm.get_own(o, key)?.is_some(),
+    }))
 }
 
 fn has_own_property(vm: &mut Vm, c: Call) -> Res {
     let key = vm.arg(c, 0);
     let key = vm.to_key(&key)?;
     let o = vm.this_object(c)?;
-    Ok(Value::Bool(vm.get_own(o, key)?.is_some()))
+    Ok(Value::Bool(match vm.has_plainly(o, key) {
+        Some(has) => has,
+        None => vm.get_own(o, key)?.is_some(),
+    }))
 }
 
 fn is_prototype_of(vm: &mut Vm, c: Call) -> Res {

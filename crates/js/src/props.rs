@@ -353,7 +353,11 @@ impl Vm {
             {
                 return Ok(true);
             }
-            if self.get_own(o, key)?.is_some() {
+            let has = match self.has_plainly(o, key) {
+                Some(has) => has,
+                None => self.get_own(o, key)?.is_some(),
+            };
+            if has {
                 return Ok(true);
             }
             if matches!(self.heap.kind(o), Kind::Typed(_)) && self.typed_key(key).is_some() {
@@ -376,7 +380,63 @@ impl Vm {
         self.assign(&Value::Obj(o), key, v, true)
     }
 
-    pub fn assign(&mut self, o: &Value, key: Key, v: Value, strict: bool) -> Res<()> {
+    /// `o[key] = v` for an ordinary object, if nothing further up has a say in
+    /// it. Otherwise nothing happens, and `v` comes back.
+    pub(crate) fn assign_plainly(&mut self, o: Obj, key: Key, v: Value) -> Result<(), Value> {
+        let object = self.heap.get(o);
+        let shape = object.shape;
+        if !matches!(object.kind, Kind::Ordinary) || object.lazy || shape == NO_SHAPE || key.as_index().is_some() {
+            return Err(v);
+        }
+        if let Some((slot, flags)) = self.heap.slot_in_shape(shape, key) {
+            if !flags.has(Flags::WRITABLE) || matches!(object.slots[slot], Value::Accessor(..)) {
+                return Err(v);
+            }
+            self.heap.get_mut(o).slots[slot] = v;
+            return Ok(());
+        }
+        // Prototypes get their methods like this. To look for them in the
+        // caches would mean that these have to be emptied.
+        if !object.extensible || self.heap.is_unique(shape) {
+            return Err(v);
+        }
+        let site = self.known_site(o, key).or_else(|| self.find_place(o, key));
+        if site.is_none_or(|s| s.slot != MISSING) {
+            return Err(v);
+        }
+        self.heap.put(o, key, v, Flags::ALL);
+        Ok(())
+    }
+
+    /// Whether an object has a property itself, where only looking tells.
+    pub(crate) fn has_plainly(&self, o: Obj, key: Key) -> Option<bool> {
+        if !self.is_regular(o, key) {
+            return None;
+        }
+        let shape = self.heap.get(o).shape;
+        Some(match shape {
+            NO_SHAPE => self.heap.entry_of(o, key).is_some(),
+            s => self.heap.slot_in_shape(s, key).is_some(),
+        })
+    }
+
+    pub fn assign(&mut self, o: &Value, key: Key, mut v: Value, strict: bool) -> Res<()> {
+        if let Value::Obj(x) = o {
+            match self.assign_plainly(*x, key, v) {
+                Ok(()) => return Ok(()),
+                Err(same) => v = same,
+            }
+            // A setter of the class.
+            let shape = self.heap.get(*x).shape;
+            if shape != NO_SHAPE
+                && !self.heap.is_unique(shape)
+                && (self.known_site(*x, key).is_some() || self.find_place(*x, key).is_some())
+                && let Some(Some(Value::Accessor(_, Some(f)))) = self.known_place(*x, key)
+            {
+                let f = Value::Obj(f.obj());
+                return self.call(&f, o.clone(), &[v]).map(drop);
+            }
+        }
         let done = match o {
             Value::Obj(x) => self.set_with(*x, key, v, o)?,
             v if v.is_nullish() => {
@@ -827,6 +887,19 @@ impl Vm {
             return Ok(());
         }
         let from = self.to_object(source)?;
+        if skip.is_empty() && self.heap.copy_all(from, to) {
+            return Ok(());
+        }
+        if from != to
+            && matches!(self.heap.kind(to), Kind::Ordinary)
+            && let Some(names) = self.heap.plain_names(from)
+        {
+            for (i, key) in names.into_iter().enumerate().filter(|k| !skip.contains(&k.1)) {
+                let v = self.heap.get(from).slots[i].clone();
+                self.heap.put(to, key, v, Flags::ALL);
+            }
+            return Ok(());
+        }
         for key in self.own_keys(from)? {
             if skip.contains(&key) {
                 continue;
@@ -1274,6 +1347,47 @@ impl Vm {
         }
         let v = self.stack[n - 1].clone();
         self.heap.add_cached(o, site.holder, v)
+    }
+
+    /// `o.name = v` if that is only about an ordinary property. Otherwise
+    /// nothing happens.
+    pub(crate) fn set_named_plainly(&mut self, linked: &Linked, i: u32, o: Obj, v: &Value) -> bool {
+        let key = linked.places[i as usize].key;
+        let shape = self.heap.get(o).shape;
+        if shape == NO_SHAPE || !self.is_regular(o, key) {
+            return false;
+        }
+        let epoch = self.heap.epoch;
+        if let Some((slot, flags)) = self.heap.slot_in_shape(shape, key) {
+            let is_plain = !matches!(self.heap.get(o).slots[slot], Value::Accessor(..));
+            if is_plain && flags.has(Flags::WRITABLE) {
+                self.heap.get_mut(o).slots[slot] = v.clone();
+                linked.places[i as usize].site.set(Site { shape, epoch, holder: u32::MAX, slot: slot as u32 });
+                return true;
+            }
+            return false;
+        }
+        if self.assign_plainly(o, key, v.clone()).is_err() {
+            return false;
+        }
+        let object = self.heap.get(o);
+        if object.shape != NO_SHAPE {
+            let (holder, slot) = (object.shape, object.slots.len() as u32 - 1);
+            linked.places[i as usize].site.set(Site { shape, epoch, holder, slot });
+        }
+        true
+    }
+
+    /// `key in o` where only looking tells.
+    pub(crate) fn has_quickly(&self, o: Obj, key: Key) -> Option<bool> {
+        let mut at = Some(o);
+        while let Some(o) = at {
+            if self.has_plainly(o, key)? {
+                return Some(true);
+            }
+            at = self.heap.proto(o);
+        }
+        Some(false)
     }
 
     pub(crate) fn set_named(&mut self, linked: &Linked, i: u32, target: &Value, v: Value) -> Res<()> {

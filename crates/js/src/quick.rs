@@ -13,6 +13,7 @@
 //! the start of the stack and `sp` are values, and nothing is written at `end`
 //! or above. The stack only moves while a built-in function runs.
 
+use crate::ast::FunctionKind;
 use crate::code::{Op, Special};
 use crate::convert::to_int32;
 use crate::jit::seen;
@@ -31,6 +32,8 @@ pub(crate) struct Quick {
     /// The function in which it stopped, and its variables from outside.
     left: Option<(CodeRef, *const u32)>,
     error: Option<Value>,
+    /// What the function that was called first has returned.
+    result: Option<Value>,
     /// Without optimization the jumps would be calls. Then the next
     /// instruction only is noted.
     next: Option<Now>,
@@ -54,10 +57,12 @@ enum Then {
     Stay,
     /// The slow way.
     Leave,
+    /// Whoever called gets the result.
+    Done,
     /// Something that is seldom needed, in a function of its own.
     Go(Handler),
 }
-use Then::{Go, Leave, Next, Stay};
+use Then::{Done, Go, Leave, Next, Stay};
 
 /// All instructions that are done here, then what is seldom needed of some.
 macro_rules! instructions {
@@ -89,9 +94,11 @@ macro_rules! instructions {
             Op::Typeof => type_of, Op::Instanceof => instance_of,
             Op::GetProp(0) => get_prop, Op::GetLocalProp(0, 0) => get_local_prop, Op::GetThisProp(0) => get_this_prop,
             Op::GetMethod(0) => get_method, Op::SetProp(0) => set_prop, Op::GetIndex => get_index,
-            Op::SetIndex => set_index, Op::Call(0) => call, Op::Return => give_back,
+            Op::SetIndex => set_index, Op::In => is_in, Op::BaseKey => base_key,
+            Op::GetGlobalOrUndefined(0) => get_global_or_undefined, Op::EndFinally(0) => end_finally,
+            Op::Rot3 => rot3, Op::Rot4 => rot4, Op::ToNumber => numeric2, Op::New(0) => make_new, Op::Call(0) => call, Op::Return => give_back,
             Op::ReturnUndefined => give_nothing;
-            prepare, miss_prop, miss_local_prop, miss_this_prop, miss_method, other_index, call_native, call_through
+            prepare, finish, finish_with, miss_prop, miss_local_prop, miss_this_prop, miss_method, other_index, set_other_index, miss_set_prop, add_other, call_rest, end_new, end_new_with, call_native, call_through
         }
     };
 }
@@ -267,6 +274,7 @@ impl Now {
                 }
                 Stay => self.go(),
                 Leave => self.run(by_op::leave),
+                Done => {}
                 Go(f) => self.run(f),
             }
         }
@@ -590,6 +598,18 @@ impl Now {
         Next
     }
 
+    #[inline(always)]
+    unsafe fn rot3(&mut self) -> Then {
+        unsafe { std::slice::from_raw_parts_mut(self.sp.sub(3), 3).rotate_right(1) };
+        Next
+    }
+
+    #[inline(always)]
+    unsafe fn rot4(&mut self) -> Then {
+        unsafe { std::slice::from_raw_parts_mut(self.sp.sub(4), 4).rotate_right(1) };
+        Next
+    }
+
     // ---- Variables ----
 
     #[inline(always)]
@@ -732,7 +752,32 @@ impl Now {
         }
     }
 
+    #[inline(always)]
+    unsafe fn get_global_or_undefined(&mut self) -> Then {
+        unsafe {
+            operands!(self, GetGlobalOrUndefined(i));
+            let from = self.vm().global_at(self.code(), i);
+            if from.is_null() { Leave } else { self.copy_seen(from) }
+        }
+    }
+
     // ---- Jumps ----
+
+    #[inline(always)]
+    unsafe fn end_finally(&mut self) -> Then {
+        unsafe {
+            operands!(self, EndFinally(table));
+            let Value::Num(kind) = *self.top(1) else { return Leave };
+            if kind < 0.0 {
+                return Leave;
+            }
+            self.sp = self.sp.sub(1);
+            if kind == 0.0 {
+                return self.pop();
+            }
+            self.jump_to(self.code().code.exits[table as usize][kind as usize - 1])
+        }
+    }
 
     #[inline(always)]
     unsafe fn jump(&mut self) -> Then {
@@ -836,8 +881,40 @@ impl Now {
 
     // ---- Operators ----
 
+    #[inline(always)]
+    unsafe fn add(&mut self) -> Then {
+        unsafe {
+            let (Value::Num(a), Value::Num(b)) = (self.top(2), self.top(1)) else { return Go(by_op::add_other) };
+            let sum = Value::Num(*a + *b);
+            self.sp = self.sp.sub(1);
+            sum.put(self.sp.sub(1));
+            Next
+        }
+    }
+
+    /// Texts, also with something that has only one way to become one.
+    unsafe fn add_other(&mut self) -> Then {
+        unsafe {
+            let (vm, a, b) = (self.vm(), self.top(2), self.top(1));
+            let is_simple = |v: &Value| {
+                matches!(v, Value::Str(_) | Value::Num(_) | Value::Bool(_) | Value::Undefined | Value::Null)
+                    && !v.is_all()
+            };
+            let has_text = matches!(a, Value::Str(_)) || matches!(b, Value::Str(_));
+            if !has_text || !is_simple(a) || !is_simple(b) {
+                return Leave;
+            }
+            let (Ok(x), Ok(y)) = (vm.to_str(a), vm.to_str(b)) else { return Leave };
+            if x.len() + y.len() > crate::value::MAX_STRING {
+                return Leave;
+            }
+            let Ok(sum) = vm.concat(&x, &y) else { return Leave };
+            self.code().heat.note(self.pc(), seen::OTHER);
+            self.instead(2, Value::Str(sum))
+        }
+    }
+
     of_numbers! {
-        add(a, b) => Value::Num(a + b);
         sub(a, b) => Value::Num(a - b);
         mul(a, b) => Value::Num(a * b);
         div(a, b) => Value::Num(a / b);
@@ -932,6 +1009,11 @@ impl Now {
     #[inline(always)]
     unsafe fn numeric(&mut self) -> Then {
         if let Value::Num(_) = unsafe { self.top(1) } { Next } else { Leave }
+    }
+
+    #[inline(always)]
+    unsafe fn numeric2(&mut self) -> Then {
+        unsafe { self.numeric() }
     }
 
     #[inline(always)]
@@ -1033,7 +1115,7 @@ impl Now {
                 let Some(l) = c.linked() else { return Err(Leave) };
                 let (first, o) = (c.captures.as_ptr().cast(), Value::Obj(*o));
                 let at = self.sp.sub(n);
-                if !self.may_enter(&l, at, &o) {
+                if !l.plain || !self.may_enter(&l, at, &o) {
                     return Err(Leave);
                 }
                 // What makes room is an object, if anything.
@@ -1093,13 +1175,45 @@ impl Now {
             self.store();
             let vm = self.vm();
             if !vm.set_cached(self.code(), i, vm.stack.len()) {
-                return Leave;
+                return Go(by_op::miss_set_prop);
             }
             // Below it is an object.
             self.sp = self.sp.sub(1);
             Value::move_to(self.sp, self.sp.sub(1));
             Next
         }
+    }
+
+    unsafe fn miss_set_prop(&mut self) -> Then {
+        unsafe {
+            operands!(self, SetProp(i));
+            let Value::Obj(o) = *self.top(2) else { return Leave };
+            if !self.vm().set_named_plainly(self.code(), i, o, self.top(1)) {
+                return Leave;
+            }
+            self.sp = self.sp.sub(1);
+            Value::move_to(self.sp, self.sp.sub(1));
+            Next
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn is_in(&mut self) -> Then {
+        unsafe {
+            let (key @ (Value::Str(_) | Value::Num(_) | Value::Sym(_)), Value::Obj(o)) = (self.top(2), self.top(1))
+            else {
+                return Leave;
+            };
+            let vm = self.vm();
+            let Ok(key) = vm.to_key(key) else { return Leave };
+            let Some(yes) = vm.has_quickly(*o, key) else { return Leave };
+            self.instead(2, Value::Bool(yes))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn base_key(&mut self) -> Then {
+        if let Value::Num(_) | Value::Str(_) | Value::Sym(_) = unsafe { self.top(1) } { Next } else { Leave }
     }
 
     #[inline(always)]
@@ -1160,11 +1274,31 @@ impl Now {
             }
             self.store();
             if !vm.set_element(vm.stack.len()) {
-                return Leave;
+                return Go(by_op::set_other_index);
             }
             // Below it are an object and a number.
             self.sp = self.sp.sub(2);
             Value::move_to(self.sp.add(1), self.sp.sub(1));
+            Next
+        }
+    }
+
+    /// The same with a name.
+    unsafe fn set_other_index(&mut self) -> Then {
+        unsafe {
+            let (Value::Obj(o), key @ (Value::Str(_) | Value::Sym(_))) = (self.top(3), self.top(2)) else {
+                return Leave;
+            };
+            let vm = self.vm();
+            let Ok(key) = vm.to_key(key) else { return Leave };
+            if vm.assign_plainly(*o, key, self.top(1).clone()).is_err() {
+                return Leave;
+            }
+            let v = self.sp.sub(1).read();
+            self.sp = self.sp.sub(1);
+            self.forget(2);
+            v.put(self.sp);
+            self.sp = self.sp.add(1);
             Next
         }
     }
@@ -1185,11 +1319,75 @@ impl Now {
                 _ => return Leave,
             };
             let Some(l) = c.linked() else { return Leave };
+            if !l.plain {
+                return Go(by_op::call_rest);
+            }
             if !self.may_enter(&l, at, &*at.add(1)) {
                 return Leave;
             }
             self.note_call(f);
             self.enter(f, l, c.captures.as_ptr().cast(), at, argc)
+        }
+    }
+
+    /// Calls a function that gets a list of the arguments after a certain one.
+    unsafe fn call_rest(&mut self) -> Then {
+        unsafe {
+            operands!(self, Call(argc));
+            let argc = argc as usize;
+            let at = self.sp.sub(argc + 2);
+            let Value::Obj(f) = *at else { return Leave };
+            let vm = self.vm();
+            let Kind::Function(c) = vm.heap.kind(f) else { return Leave };
+            let Some(l) = c.linked() else { return Leave };
+            let Some(slot) = l.code.rest.filter(|_| l.simple) else { return Leave };
+            let first = c.captures.as_ptr().cast();
+            if !self.may_enter(&l, at, &*at.add(1)) {
+                return Leave;
+            }
+            self.note_call(f);
+            let given = argc.min(l.params as usize);
+            let from = at.add(2 + given);
+            let mut items = Vec::with_capacity(argc - given);
+            for i in 0..argc - given {
+                items.push(from.add(i).read());
+            }
+            self.sp = from;
+            let list = vm.make_with(Proto::Array, || Kind::Array(items));
+            let then = self.enter(f, l, first, at, given);
+            Value::Obj(list).put(self.local(slot));
+            then
+        }
+    }
+
+    /// `new` for a function that needs nothing but an object.
+    #[inline(always)]
+    unsafe fn make_new(&mut self) -> Then {
+        unsafe {
+            operands!(self, New(argc));
+            let argc = argc as usize;
+            let at = self.sp.sub(argc + 1);
+            let Value::Obj(f) = *at else { return Leave };
+            let vm = self.vm();
+            let Kind::Function(c) = vm.heap.kind(f) else { return Leave };
+            let Some(l) = c.linked() else { return Leave };
+            let is_usual = l.makes && !l.has_rest && c.fields.is_none();
+            if !is_usual || l.code.kind == FunctionKind::DerivedConstructor || !self.may_run(&l, at) {
+                return Leave;
+            }
+            let first = c.captures.as_ptr().cast();
+            self.store();
+            let Ok(this) = vm.make_this(f) else { return Leave };
+            self.note_call(f);
+            self.code().heat.note(self.pc(), seen::OBJ);
+            std::ptr::copy(at.add(1), at.add(2), argc);
+            Value::Obj(this).put(at.add(1));
+            self.sp = self.sp.add(1);
+            let then = self.enter(f, l, first, at, argc);
+            if let Some(frame) = vm.frames.last_mut() {
+                frame.new_target = Some(f);
+            }
+            then
         }
     }
 
@@ -1208,13 +1406,17 @@ impl Now {
     /// special.
     #[inline(always)]
     unsafe fn may_enter(&self, l: &Linked, at: *mut Value, this: &Value) -> bool {
+        unsafe { (!l.loose || matches!(this, Value::Obj(_) | Value::Undefined | Value::Null)) && self.may_run(l, at) }
+    }
+
+    /// Whether there is room and time for a function of this world.
+    #[inline(always)]
+    unsafe fn may_run(&self, l: &Linked, at: *mut Value) -> bool {
         unsafe {
             let vm = self.vm();
-            l.plain
-                && l.realm == vm.realm
+            l.realm == vm.realm
                 && vm.quick.end - at as usize > (l.locals as usize + 256) * size_of::<Value>()
                 && vm.frames.len() + 1 < vm.limits.frames
-                && (!l.loose || matches!(this, Value::Obj(_) | Value::Undefined | Value::Null))
                 && vm.may_go_on()
                 && l.beat_quietly()
         }
@@ -1260,22 +1462,34 @@ impl Now {
             if std::ptr::fn_addr_eq(n.f, crate::builtins::function::CALL) {
                 return Go(by_op::call_through);
             }
-            let at = at.offset_from(vm.stack.as_ptr()) as usize;
+            let run = n.f;
+            let place = at.offset_from(vm.stack.as_ptr()) as usize;
             self.store();
-            if std::ptr::fn_addr_eq(n.f, crate::builtins::function::APPLY)
-                || vm.realms.len() > 1 && vm.abroad(at, argc).is_some()
+            if std::ptr::fn_addr_eq(run, crate::builtins::function::APPLY)
+                || vm.realms.len() > 1 && vm.abroad(place, argc).is_some()
+                || !vm.may_go_on()
             {
                 return Leave;
             }
             self.note_call(f);
             vm.pc = self.pc() + 1;
+            vm.native_depth += 1;
+            let temps = vm.temps.len();
             // It may call functions, which use all of this as well.
             let stop = vm.quick.stop;
-            let r = vm.run_built_in(f, at, argc, None);
+            let r = run(vm, crate::vm::Call { base: place + 2, argc, callee: f, new_target: None });
             vm.quick.stop = stop;
             vm.set_quick_end();
-            self.base = vm.stack.as_mut_ptr().add(vm.base);
+            vm.native_depth -= 1;
+            if vm.temps.len() > temps {
+                vm.temps.truncate(temps);
+            }
+            let start = vm.stack.as_mut_ptr();
+            self.base = start.add(vm.base);
             self.load();
+            while self.sp > start.add(place) {
+                self.forget(1);
+            }
             match r {
                 Ok(v) => {
                     self.seen(&v);
@@ -1300,7 +1514,7 @@ impl Now {
             let (f, g) = (*f, *g);
             let Kind::Function(c) = self.vm().heap.kind(g) else { return Leave };
             let Some(l) = c.linked() else { return Leave };
-            if argc == 0 || !self.may_enter(&l, at, &*at.add(2)) {
+            if argc == 0 || !l.plain || !self.may_enter(&l, at, &*at.add(2)) {
                 return Leave;
             }
             self.note_call(f);
@@ -1326,13 +1540,17 @@ impl Now {
         unsafe {
             let vm = self.vm();
             let n = vm.frames.len();
+            let Some(frame) = vm.frames.last() else { return Leave };
+            if frame.generator.is_some() || frame.args.is_some() {
+                return Leave;
+            }
+            if frame.new_target.is_some() {
+                return Go(if has_value { by_op::end_new_with } else { by_op::end_new });
+            }
             if n <= vm.quick.stop + 1 || n < 2 {
-                return Leave;
+                return Go(if has_value { by_op::finish_with } else { by_op::finish });
             }
-            let (frame, caller) = (&vm.frames[n - 1], &vm.frames[n - 2]);
-            if frame.new_target.is_some() || frame.generator.is_some() || frame.args.is_some() {
-                return Leave;
-            }
+            let caller = &vm.frames[n - 2];
             let Kind::Function(c) = vm.heap.kind(caller.function) else { return Leave };
             let (to, from) = (self.base.sub(2), self.sp.sub(1));
             if has_value {
@@ -1365,10 +1583,67 @@ impl Now {
     }
 }
 
+impl Now {
+    /// A constructor ends without a value: that is the new object.
+    unsafe fn end_new(&mut self) -> Then {
+        unsafe {
+            let Some(frame) = self.vm().frames.last_mut() else { return Leave };
+            if self.is_at_end() || self.code().code.kind == FunctionKind::DerivedConstructor {
+                return Leave;
+            }
+            frame.new_target = None;
+            self.copy(self.base.sub(1));
+            self.end(true)
+        }
+    }
+
+    unsafe fn end_new_with(&mut self) -> Then {
+        unsafe {
+            let Some(frame) = self.vm().frames.last_mut() else { return Leave };
+            if self.code().code.kind == FunctionKind::DerivedConstructor {
+                return Leave;
+            }
+            frame.new_target = None;
+            if !matches!(self.top(1), Value::Obj(_)) {
+                self.forget(1);
+                self.copy(self.base.sub(1));
+            }
+            self.end(true)
+        }
+    }
+
+    unsafe fn finish_with(&mut self) -> Then {
+        unsafe {
+            self.sp = self.sp.sub(1);
+            self.finish_as(self.sp.read())
+        }
+    }
+
+    unsafe fn finish(&mut self) -> Then {
+        unsafe { self.finish_as(Value::Undefined) }
+    }
+
+    /// The function that was called first ends.
+    unsafe fn finish_as(&mut self, v: Value) -> Then {
+        unsafe {
+            let vm = self.vm();
+            while self.sp > self.base.sub(2) {
+                self.forget(1);
+            }
+            self.store();
+            vm.frames.pop();
+            vm.back_to_caller();
+            vm.quick.result = Some(v);
+        }
+        Done
+    }
+}
+
 impl Vm {
     /// Does as many instructions as it can, from `self.pc` on. Returns in the
-    /// function that `code` and `captures` belong to then.
-    pub(crate) fn quick(&mut self, code: &mut CodeRef, captures: &mut *const u32, stop: usize) -> Res<()> {
+    /// function that `code` and `captures` belong to then, or with the result
+    /// if only `stop` frames are left.
+    pub(crate) fn quick(&mut self, code: &mut CodeRef, captures: &mut *const u32, stop: usize) -> Res<Option<Value>> {
         self.quick.stop = stop;
         self.set_quick_end();
         let start = self.stack.as_mut_ptr();
@@ -1389,10 +1664,13 @@ impl Vm {
                 now.run(ALL[usize::from(now.ip.cast::<u8>().read())]);
             }
         }
+        if self.quick.result.is_some() {
+            return Ok(self.quick.result.take());
+        }
         if let Some((c, u)) = self.quick.left.take() {
             (*code, *captures) = (c, u);
         }
-        self.quick.error.take().map_or(Ok(()), Err)
+        self.quick.error.take().map_or(Ok(None), Err)
     }
 
     /// Notes how much room there is.
@@ -1405,7 +1683,7 @@ impl Vm {
     /// Whether there is nothing else to do between two instructions, such as
     /// looking at the clock. If there is, that is not counted.
     #[inline(always)]
-    fn may_go_on(&mut self) -> bool {
+    pub(crate) fn may_go_on(&mut self) -> bool {
         if self.ticks & 63 == 63 || self.terminated || self.heap.is_nursery_full() {
             return false;
         }

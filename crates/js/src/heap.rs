@@ -856,6 +856,28 @@ impl Heap {
         true
     }
 
+    /// Makes an object without properties equal to another one. Does nothing
+    /// and returns false if there is more to it than ordinary properties.
+    pub fn copy_all(&mut self, from: Obj, to: Obj) -> bool {
+        let (a, b) = (self.get(from), self.get(to));
+        let is_new = b.slots.is_empty() && b.extensible && !b.is_proto && matches!(b.kind, Kind::Ordinary);
+        if !is_new || a.shape == NO_SHAPE || b.shape == NO_SHAPE || self.is_unique(a.shape) || self.is_unique(b.shape) {
+            return false;
+        }
+        let all_the_same = {
+            let (s, t) = (self.shape(a.shape), self.shape(b.shape));
+            s.proto == t.proto && s.table.borrow().keys[..s.len as usize].iter().all(|k| k.1 == Flags::ALL)
+        };
+        if !all_the_same || self.plain_names(from).is_none() {
+            return false;
+        }
+        let (shape, slots) = (a.shape, a.slots.clone());
+        self.debt += slots.len() * size_of::<Value>();
+        let object = self.get_mut(to);
+        (object.shape, object.slots) = (shape, slots);
+        true
+    }
+
     /// Creates or replaces a property.
     pub fn put(&mut self, o: Obj, key: Key, value: Value, flags: Flags) {
         let object = self.get(o);
