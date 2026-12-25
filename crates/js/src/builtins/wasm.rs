@@ -29,7 +29,7 @@ pub fn install(vm: &mut Vm) {
         Ok(Value::Undefined)
     });
     let global = vm.global;
-    vm.heap.put(global, key, Value::Accessor(Some(get), Some(set)), Flags::HIDDEN);
+    vm.heap.put(global, key, Value::accessor(Some(get), Some(set)), Flags::HIDDEN);
 }
 
 fn make(vm: &mut Vm) -> Obj {

@@ -36,7 +36,7 @@ pub fn install(vm: &mut Vm) {
     vm.heap.get_mut(refuse).extensible = false;
     vm.refuses = Some(refuse);
     for key in [k::CALLER, k::ARGUMENTS] {
-        vm.heap.put(p, key, Value::Accessor(Some(refuse), Some(refuse)), Flags::CONFIGURABLE);
+        vm.heap.put(p, key, Value::accessor(Some(refuse), Some(refuse)), Flags::CONFIGURABLE);
     }
     let f = vm.native("[Symbol.hasInstance]", 1, has_instance);
     vm.heap.put(p, k::HAS_INSTANCE, Value::Obj(f), Flags::NONE);

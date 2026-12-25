@@ -63,9 +63,8 @@ impl World {
             }
             if let Some(l) = all.get(&id) {
                 let more = Rc::make_mut(&mut names);
-                if l.iter().fold(true, |known, c| self.traits.subjects(*c, more) && known) {
-                    // Only those.
-                } else {
+                if !l.iter().all(|c| self.traits.subjects(*c, more)) {
+                    // It can be anyone.
                     self.dirty.trees.insert(id);
                     continue;
                 }

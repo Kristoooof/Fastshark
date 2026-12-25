@@ -72,6 +72,7 @@ pub mod seen {
     /// Elements: from a typed array. Properties: of a text.
     pub const TYPED: u8 = 128;
 
+    #[inline]
     pub fn of(v: &Value) -> u8 {
         match v {
             Value::Num(_) => NUM,

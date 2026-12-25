@@ -218,7 +218,7 @@ impl Marker {
             Value::Obj(o) => self.objects.push(*o),
             Value::Cell(c) => self.cells.push(*c),
             Value::Sym(k) => self.keys.push(*k),
-            Value::Accessor(g, s) => self.objects.extend(g.iter().chain(s)),
+            Value::Accessor(g, s) => self.objects.extend(g.iter().chain(s).map(|f| f.obj())),
             _ => {}
         }
     }

@@ -401,6 +401,21 @@ Kipróbálva, elvetve: profilvezérelt fordítás (PGO, 1–2%), nagyobb küszö
   **Hátravan:** `AudioContext`, WebGL, `trustedTypes`, `document.fonts` tartalma, a letöltött fájlok mérési adatai
   (`resource`), a zárak a lapok között.
 
+### 9/d. Az értelmező átépítése – 0.11.3
+
+- **Kész:** a gyakori utasítások külön kis függvények (`crates/js/src/quick.rs`), amelyek közvetlenül a következőre ugranak,
+  így az állapot végig processzorregiszterekben marad. Egy nagy ciklusban a fordító kifogyott belőlük, és minden lépés a
+  memóriára várt. A ritka eseteket továbbra is a `Vm::execute` intézi. Az egyszerű ciklusok elérték a V8 értelmezőjét, a
+  hívások még kb. másfél-kétszer annyiba kerülnek.
+- **Kész:** ami egy híváshoz kell, egymás mellett van (`Linked`), mert egy oldal több tízezer függvénye többnyire csak
+  párszor fut, és addig a hívás idejének fele a memóriára várás volt. Ez a ritkán futó kódot kétszeresére gyorsította.
+- **Kész:** egy változás után csak azoknak a leszármazottaknak számítjuk újra a stílusát, akiket a szabály megnevez
+  (`Cause`), és a közös stílusok megmaradnak a következő körre (`Known`). A YouTube videóoldalán 102 ezer helyett 13 ezer
+  elem; a Chromium 5,8 ezret számol.
+- Mérve, nem segít: kisebb utasítások és objektumok, ritkább szemétgyűjtés, mérésekhez igazított fordítás (3%).
+- A Chromium ugyanezen az oldalon szemétgyűjtésre 0,05, függvények fordítására 0,34, stílusra 0,2 másodpercet költ; nálunk
+  az első kettő kb. 0,6–0,6. **Hátravan:** ezek, a hívások, az objektumok készítése, és egy olcsó első gépi kód.
+
 ### 10. Videó II.: minden formátum
 AV1, 10 bites VP9 és HDR (a képernyőhöz igazított színekkel), MP3, FLAC, WAV és Ogg (Opus, Vorbis).
 **Feltétel:** minden formátum próbafájlja végigmegy és tekerhető, a hibás fájlok próbája egyiknél sem okoz összeomlást, és

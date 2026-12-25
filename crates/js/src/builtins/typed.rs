@@ -23,7 +23,7 @@ pub fn install(vm: &mut Vm) {
     if let Some(s) = vm.heap.find(p, key)
         && let Value::Accessor(Some(f), _) = s.value
     {
-        vm.known.insert(f, crate::jit::Known::TypedLen);
+        vm.known.insert(f.obj(), crate::jit::Known::TypedLen);
     }
     vm.getter(p, "byteLength", |vm, c| getter(vm, c, |v| v.len * v.e.size()));
     vm.getter(p, "byteOffset", |vm, c| getter(vm, c, |v| v.offset));

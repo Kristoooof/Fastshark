@@ -3,7 +3,24 @@
 use crate::bigint::BigInt;
 use std::cell::{Cell, UnsafeCell};
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroU32;
 use std::rc::Rc;
+
+/// A getter or setter. Takes no more room if it is missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fun(NonZeroU32);
+
+impl Fun {
+    pub fn obj(self) -> Obj {
+        Obj(self.0.get() - 1)
+    }
+}
+
+impl From<Obj> for Fun {
+    fn from(o: Obj) -> Fun {
+        Fun(NonZeroU32::MIN.saturating_add(o.0))
+    }
+}
 
 /// An object: a place in the heap of its page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -19,6 +36,8 @@ impl Obj {
     }
 }
 
+/// One word says what it is, and what is small comes right after it.
+#[repr(u32)]
 #[derive(Clone, Debug, Default)]
 pub enum Value {
     #[default]
@@ -34,7 +53,7 @@ pub enum Value {
     /// Scripts never see it.
     Empty,
     /// What a property with functions holds: getter and setter.
-    Accessor(Option<Obj>, Option<Obj>),
+    Accessor(Option<Fun>, Option<Fun>),
     /// Where a variable lives that an inner function uses. Never visible either.
     Cell(CellId),
 }
@@ -163,23 +182,33 @@ pub fn half_of(c: char) -> Option<u16> {
 pub const ALL_BITS: u64 = 0x7FF8_0000_0000_0A11;
 
 impl Value {
+    /// What a property with these functions holds.
+    pub fn accessor(get: Option<Obj>, set: Option<Obj>) -> Value {
+        Value::Accessor(get.map(Fun::from), set.map(Fun::from))
+    }
+
+    #[inline]
     pub fn is_all(&self) -> bool {
         matches!(self, Value::Num(n) if n.to_bits() == ALL_BITS)
     }
 
+    #[inline]
     pub fn is_undefined(&self) -> bool {
         matches!(self, Value::Undefined)
     }
 
     /// `null` or `undefined`
+    #[inline]
     pub fn is_nullish(&self) -> bool {
         matches!(self, Value::Undefined | Value::Null)
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         matches!(self, Value::Empty)
     }
 
+    #[inline]
     pub fn as_obj(&self) -> Option<Obj> {
         if let Value::Obj(o) = self { Some(*o) } else { None }
     }
@@ -471,6 +500,7 @@ impl Str {
         }
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -1002,6 +1032,7 @@ impl Atoms {
         self.all.len() - self.free.len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

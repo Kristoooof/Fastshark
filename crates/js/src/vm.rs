@@ -11,7 +11,7 @@ use crate::object::*;
 use crate::props::Descriptor;
 use crate::realm::{NAMES, Proto, SYMBOLS, k};
 use crate::value::HashMap;
-use crate::value::{Atoms, CellId, Key, MAX_STRING, Obj, Str, Value, long_texts};
+use crate::value::{Atoms, CellId, Fun, Key, MAX_STRING, Obj, Str, Value, long_texts};
 use std::any::Any;
 use std::cell::{Cell, OnceCell};
 use std::collections::VecDeque;
@@ -650,7 +650,7 @@ impl Vm {
             let o = next?;
             let found = match self.heap.find(o, key).map(|s| s.value) {
                 Some(Value::Obj(g)) => [Some(g), None],
-                Some(Value::Accessor(g, s)) => [g, s],
+                Some(Value::Accessor(g, s)) => [g, s].map(|f| f.map(Fun::obj)),
                 _ => [None; 2],
             };
             for g in found.into_iter().flatten() {
@@ -3149,12 +3149,13 @@ impl Vm {
                         if twice {
                             return Err(self.type_error("Cannot initialize private methods twice on the same object"));
                         }
+                        let own = f.as_obj().map(Fun::from);
                         let v = match (kind, old) {
                             (crate::code::METHOD, _) => f,
-                            (crate::code::GETTER, Some(Value::Accessor(_, s))) => Value::Accessor(f.as_obj(), s),
-                            (crate::code::GETTER, _) => Value::Accessor(f.as_obj(), None),
-                            (_, Some(Value::Accessor(g, _))) => Value::Accessor(g, f.as_obj()),
-                            (_, _) => Value::Accessor(None, f.as_obj()),
+                            (crate::code::GETTER, Some(Value::Accessor(_, s))) => Value::Accessor(own, s),
+                            (crate::code::GETTER, _) => Value::Accessor(own, None),
+                            (_, Some(Value::Accessor(g, _))) => Value::Accessor(g, own),
+                            (_, _) => Value::Accessor(None, own),
                         };
                         self.heap.put(o, key, v, Flags::NONE);
                     }

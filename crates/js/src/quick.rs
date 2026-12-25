@@ -84,7 +84,7 @@ macro_rules! instructions {
             Op::Not => not, Op::Lt => lt, Op::Le => le, Op::Gt => gt, Op::Ge => ge,
             Op::Add => add, Op::Sub => sub, Op::Mul => mul, Op::Div => div, Op::Rem => rem, Op::Neg => neg,
             Op::BitAnd => bit_and, Op::BitOr => bit_or, Op::BitXor => bit_xor, Op::BitNot => bit_not,
-            Op::Shl => shl, Op::Shr => shr, Op::UShr => ushr, Op::ToNumeric => to_numeric,
+            Op::Shl => shl, Op::Shr => shr, Op::UShr => ushr, Op::ToNumeric => numeric,
             Op::StepUp(0) => step_up, Op::StepDown(0) => step_down, Op::Step(0) => step,
             Op::Typeof => type_of, Op::Instanceof => instance_of,
             Op::GetProp(0) => get_prop, Op::GetLocalProp(0, 0) => get_local_prop, Op::GetThisProp(0) => get_this_prop,
@@ -168,6 +168,7 @@ fn quick_truth(v: &Value) -> bool {
         Value::Bool(b) => *b,
         Value::Undefined | Value::Null => false,
         Value::Obj(_) => true,
+        Value::Num(n) => *n != 0.0 && !n.is_nan(),
         v => v.truthy(),
     }
 }
@@ -177,7 +178,7 @@ fn quick_truth(v: &Value) -> bool {
 fn quick_same(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Obj(a), Value::Obj(b)) => a == b,
-        (Value::Num(x), Value::Num(y)) if x == y => true,
+        (Value::Num(x), Value::Num(y)) => x == y || x.is_nan() && a.strict_eq(b),
         (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
         (a, b) => a.strict_eq(b),
     }
@@ -190,8 +191,9 @@ fn quick_equal(a: &Value, b: &Value) -> Option<bool> {
     match (a, b) {
         (Undefined | Null, Undefined | Null) => Some(true),
         (Undefined | Null, Obj(_) | Str(_) | Bool(_)) | (Obj(_) | Str(_) | Bool(_), Undefined | Null) => Some(false),
-        (Num(a), Num(b)) if a == b => Some(true),
-        (Num(_), Num(_)) | (Obj(_), Obj(_)) | (Str(_), Str(_)) | (Bool(_), Bool(_)) => Some(a.strict_eq(b)),
+        (Num(x), Num(y)) => Some(x == y || x.is_nan() && a.strict_eq(b)),
+        (Obj(x), Obj(y)) => Some(x == y),
+        (Str(_), Str(_)) | (Bool(_), Bool(_)) => Some(a.strict_eq(b)),
         _ => None,
     }
 }
@@ -264,7 +266,7 @@ impl Now {
                     self.go();
                 }
                 Stay => self.go(),
-                Leave => self.leave(),
+                Leave => self.run(by_op::leave),
                 Go(f) => self.run(f),
             }
         }
@@ -928,7 +930,7 @@ impl Now {
     }
 
     #[inline(always)]
-    unsafe fn to_numeric(&mut self) -> Then {
+    unsafe fn numeric(&mut self) -> Then {
         if let Value::Num(_) = unsafe { self.top(1) } { Next } else { Leave }
     }
 

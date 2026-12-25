@@ -518,7 +518,7 @@ fn old_lookup(vm: &mut Vm, c: Call, getter: bool) -> Res {
     while let Some(o) = at {
         if let Some(s) = vm.get_own(o, key)? {
             let Value::Accessor(g, f) = s.value else { return Ok(Value::Undefined) };
-            return Ok(if getter { g } else { f }.map_or(Value::Undefined, Value::Obj));
+            return Ok(if getter { g } else { f }.map_or(Value::Undefined, |f| Value::Obj(f.obj())));
         }
         at = vm.get_proto(o)?;
     }

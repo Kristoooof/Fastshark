@@ -1508,13 +1508,13 @@ impl<'a, 'b> Builder<'a, 'b> {
         let current = (site.holder != u32::MAX && site.slot != MISSING).then(|| self.vm.heap.get(Obj(site.holder)));
         let mut quick = None;
         let getter = match current.and_then(|o| o.slots.get(site.slot as usize)) {
-            Some(v @ Js::Accessor(Some(f), _)) if self.quick(*f).is_some() => {
-                quick = self.quick(*f);
-                self.objects_used.push(*f);
+            Some(v @ Js::Accessor(Some(f), _)) if self.quick(f.obj()).is_some() => {
+                quick = self.quick(f.obj());
+                self.objects_used.push(f.obj());
                 Some(super::words::<Js, 2>(v)[0])
             }
-            Some(v @ Js::Accessor(Some(f), _)) if matches!(self.vm.known.get(f), Some(Known::TypedLen)) => {
-                self.objects_used.push(*f);
+            Some(v @ Js::Accessor(Some(f), _)) if matches!(self.vm.known.get(&f.obj()), Some(Known::TypedLen)) => {
+                self.objects_used.push(f.obj());
                 Some(super::words::<Js, 2>(v)[0])
             }
             _ => None,
@@ -1703,7 +1703,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let Some(holder) = (site.holder != u32::MAX).then(|| self.vm.heap.get(Obj(site.holder))) else { return false };
         match holder.slots.get(site.slot as usize) {
             Some(Js::Accessor(Some(f), _)) => {
-                !matches!(self.vm.known.get(f), Some(Known::TypedLen)) && self.quick(*f).is_none()
+                !matches!(self.vm.known.get(&f.obj()), Some(Known::TypedLen)) && self.quick(f.obj()).is_none()
             }
             _ => false,
         }

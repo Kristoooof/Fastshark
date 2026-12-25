@@ -5,7 +5,7 @@ use crate::code::FunctionShape;
 use crate::heap::{Flags, NO_SHAPE, Slot};
 use crate::object::*;
 use crate::realm::{Proto, k};
-use crate::value::{AtomKind, Key, Obj, Str, Value};
+use crate::value::{AtomKind, Fun, Key, Obj, Str, Value};
 use crate::vm::{LEXICAL, Vm};
 
 /// What to change about a property. Missing parts stay as they are.
@@ -90,7 +90,9 @@ impl Descriptor {
         match &old.value {
             Value::Accessor(g, s) => {
                 let is_data = self.value.is_some() || self.writable.is_some();
-                !is_data && self.get.is_none_or(|x| x == *g) && self.set.is_none_or(|x| x == *s)
+                !is_data
+                    && self.get.is_none_or(|x| x == g.map(Fun::obj))
+                    && self.set.is_none_or(|x| x == s.map(Fun::obj))
             }
             _ if self.is_accessor() => false,
             _ if old.flags.has(Flags::WRITABLE) => true,
@@ -250,7 +252,7 @@ impl Vm {
             },
         };
         match known {
-            Some(Value::Accessor(Some(g), _)) => return self.call(&Value::Obj(g), receiver.clone(), &[]),
+            Some(Value::Accessor(Some(g), _)) => return self.call(&Value::Obj(g.obj()), receiver.clone(), &[]),
             Some(Value::Accessor(None, _)) => return Ok(Value::Undefined),
             Some(v) => return Ok(self.keep(v)),
             None => {}
@@ -265,7 +267,7 @@ impl Vm {
             }
             if let Some(s) = self.get_own(o, key)? {
                 return match s.value {
-                    Value::Accessor(Some(g), _) => self.call(&Value::Obj(g), receiver.clone(), &[]),
+                    Value::Accessor(Some(g), _) => self.call(&Value::Obj(g.obj()), receiver.clone(), &[]),
                     Value::Accessor(None, _) => Ok(Value::Undefined),
                     v => Ok(self.keep(v)),
                 };
@@ -415,7 +417,7 @@ impl Vm {
             if let Some(s) = self.get_own(holder, key)? {
                 match s.value {
                     Value::Accessor(_, Some(f)) => {
-                        self.call(&Value::Obj(f), receiver.clone(), &[v])?;
+                        self.call(&Value::Obj(f.obj()), receiver.clone(), &[v])?;
                         return Ok(true);
                     }
                     Value::Accessor(..) => return Ok(false),
@@ -642,7 +644,7 @@ impl Vm {
                 .set(Flags::ENUMERABLE, d.enumerable == Some(true))
                 .set(Flags::CONFIGURABLE, d.configurable == Some(true));
             let v = if d.is_accessor() {
-                Value::Accessor(d.get.flatten(), d.set.flatten())
+                Value::accessor(d.get.flatten(), d.set.flatten())
             } else {
                 d.value.clone().unwrap_or_default()
             };
@@ -672,7 +674,7 @@ impl Vm {
         let value = if d.is_accessor() {
             flags = flags.set(Flags::WRITABLE, false);
             let (g, s) = if let Value::Accessor(g, s) = old.value { (g, s) } else { (None, None) };
-            Value::Accessor(d.get.unwrap_or(g), d.set.unwrap_or(s))
+            Value::Accessor(d.get.map_or(g, |f| f.map(Fun::from)), d.set.map_or(s, |f| f.map(Fun::from)))
         } else if d.value.is_some() || d.writable.is_some() {
             flags = match d.writable {
                 Some(w) => flags.set(Flags::WRITABLE, w),
@@ -869,7 +871,7 @@ impl Vm {
             let slots = &mut self.heap.get_mut(o).slots;
             slots.reserve_exact(3);
             slots.push(Value::from(n));
-            slots.push(if strict { Value::Accessor(self.refuses, self.refuses) } else { Value::Obj(function) });
+            slots.push(if strict { Value::accessor(self.refuses, self.refuses) } else { Value::Obj(function) });
             slots.push(s.value.clone());
             return Value::Obj(o);
         }
@@ -877,7 +879,7 @@ impl Vm {
         let o = self.heap.alloc(Some(proto), Kind::Arguments(args));
         self.heap.put(o, k::LENGTH, Value::from(n), Flags::HIDDEN);
         if strict {
-            self.heap.put(o, k::CALLEE, Value::Accessor(self.refuses, self.refuses), Flags::NONE);
+            self.heap.put(o, k::CALLEE, Value::accessor(self.refuses, self.refuses), Flags::NONE);
         } else {
             self.heap.put(o, k::CALLEE, Value::Obj(function), Flags::HIDDEN);
         }
@@ -1050,7 +1052,7 @@ impl Vm {
         } else {
             self.heap.get(Obj(site.holder))
         };
-        if let Value::Accessor(g, _) = &holder.slots[site.slot as usize] { *g } else { None }
+        if let Value::Accessor(g, _) = &holder.slots[site.slot as usize] { g.map(Fun::obj) } else { None }
     }
 
     /// The same for a global variable.
@@ -1126,7 +1128,7 @@ impl Vm {
         let v = if from.is_null() {
             match self.known_place(o, key) {
                 Some(Some(Value::Accessor(Some(g), _))) => {
-                    let g = *g;
+                    let g = g.obj();
                     self.set_pc(pc + 1);
                     self.ask_function(g, o)?
                 }
@@ -1556,7 +1558,7 @@ impl Vm {
         let (key, name) = self.private_name(key);
         let found = o.as_obj().and_then(|o| self.heap.find(o, key));
         match found.map(|s| s.value) {
-            Some(Value::Accessor(Some(g), _)) => self.call(&Value::Obj(g), o.clone(), &[]),
+            Some(Value::Accessor(Some(g), _)) => self.call(&Value::Obj(g.obj()), o.clone(), &[]),
             Some(Value::Accessor(None, _)) => Err(self.type_error(&format!("'#{name}' was defined without a getter"))),
             Some(v) => Ok(v),
             None => Err(self.type_error(&format!(
@@ -1573,7 +1575,7 @@ impl Vm {
             )));
         };
         match s.value {
-            Value::Accessor(_, Some(f)) => self.call(&Value::Obj(f), Value::Obj(o), &[v]).map(drop),
+            Value::Accessor(_, Some(f)) => self.call(&Value::Obj(f.obj()), Value::Obj(o), &[v]).map(drop),
             _ if s.flags.has(Flags::WRITABLE) => {
                 self.heap.store(o, key, v);
                 Ok(())

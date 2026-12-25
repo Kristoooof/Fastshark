@@ -139,7 +139,7 @@ impl Vm {
     pub fn accessor(&mut self, o: Obj, key: Key, name: &str, get: Native, set: Option<Native>) {
         let g = self.native(&format!("get {name}"), 0, get);
         let s = set.map(|s| self.native(&format!("set {name}"), 1, s));
-        self.heap.put(o, key, Value::Accessor(Some(g), s), Flags::CONFIGURABLE);
+        self.heap.put(o, key, Value::accessor(Some(g), s), Flags::CONFIGURABLE);
     }
 
     /// A name for properties that scripts never see.
@@ -158,7 +158,7 @@ impl Vm {
     pub fn quicken(&mut self, o: Obj, name: &str, quick: Quick) {
         let key = self.heap.key(name);
         if let Some(Value::Accessor(Some(g), _)) = self.heap.find(o, key).map(|s| s.value)
-            && let Kind::Native(n) = self.heap.kind_mut(g)
+            && let Kind::Native(n) = self.heap.kind_mut(g.obj())
         {
             n.quick = Some(quick);
         }

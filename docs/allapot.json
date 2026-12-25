@@ -1,6 +1,6 @@
 {
   "most": 10,
-  "dolog": "0.11.2: működik a Reddit és a YouTube videóoldala, sok új webes felület; most az értelmező átépítése jön",
+  "dolog": "0.11.3: új belső ciklus a JavaScripthez és jóval kevesebb stílusszámítás; most a hívások és a szemétgyűjtés jön",
   "lepesek": [
     {
       "nev": "Alap",
@@ -49,7 +49,7 @@
     },
     {
       "nev": "Teljesítmény II.",
-      "kesz": 70,
+      "kesz": 80,
       "suly": 12
     },
     {

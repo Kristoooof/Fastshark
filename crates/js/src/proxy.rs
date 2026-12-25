@@ -4,7 +4,7 @@ use crate::heap::{Flags, Slot};
 use crate::object::*;
 use crate::props::Descriptor;
 use crate::realm::{Proto, k};
-use crate::value::{HashSet, Key, Obj, Value};
+use crate::value::{Fun, HashSet, Key, Obj, Value};
 use crate::vm::Vm;
 
 impl Vm {
@@ -131,7 +131,7 @@ impl Vm {
             .set(Flags::ENUMERABLE, d.enumerable == Some(true))
             .set(Flags::CONFIGURABLE, d.configurable == Some(true));
         let value = if d.get.is_some() || d.set.is_some() {
-            Value::Accessor(d.get.flatten(), d.set.flatten())
+            Value::accessor(d.get.flatten(), d.set.flatten())
         } else {
             d.value.unwrap_or_default()
         };
@@ -360,7 +360,7 @@ impl Vm {
             ..Default::default()
         };
         match &s.value {
-            Value::Accessor(g, f) => (d.get, d.set) = (Some(*g), Some(*f)),
+            Value::Accessor(g, f) => (d.get, d.set) = (Some(g.map(Fun::obj)), Some(f.map(Fun::obj))),
             v => (d.value, d.writable) = (Some(v.clone()), Some(s.flags.has(Flags::WRITABLE))),
         }
         self.from_descriptor(&d)
