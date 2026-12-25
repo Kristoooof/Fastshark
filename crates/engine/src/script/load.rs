@@ -107,6 +107,10 @@ impl Loader {
         self.codes.push(c);
     }
 
+    pub fn codes(&self) -> &[Arc<Code>] {
+        &self.codes
+    }
+
     pub fn has_work(&self) -> bool {
         let ready = |j: Option<&Job>| j.is_some_and(|j| !matches!(j.state, State::Waiting));
         ready(self.queue.front()) || ready(self.deferred.front()) || self.free.iter().any(|j| ready(Some(j)))
@@ -173,7 +177,7 @@ fn shared(
     site.scripts.get(key, &engine.store.counters, fetch, build).map_err(|e| e.to_string())
 }
 
-pub fn external(engine: &Engine, site: &Site, page: &Url, url: &Url, module: bool) -> Loaded {
+pub fn external(engine: &Engine, site: &Arc<Site>, page: &Url, url: &Url, module: bool) -> Loaded {
     fetch_code(engine, site, page, url, module, false)
 }
 
@@ -182,9 +186,9 @@ fn is_json(content_type: &str) -> bool {
     matches!(&*t, "application/json" | "text/json") || t.ends_with("+json")
 }
 
-fn fetch_code(engine: &Engine, site: &Site, page: &Url, url: &Url, module: bool, json: bool) -> Loaded {
+fn fetch_code(engine: &Engine, site: &Arc<Site>, page: &Url, url: &Url, module: bool, json: bool) -> Loaded {
     let key = format!("{}{url}{}", if module { "module " } else { "" }, if json { "\0json" } else { "" });
-    shared(engine, site, &key, url.as_str(), module, || {
+    let code = shared(engine, site, &key, url.as_str(), module, || {
         // Modules of other sites need their permission, as in `fetch`.
         if module && matches!(url.scheme(), "http" | "https" | "data") {
             let r = engine.net.fetch_whole(&Fetch {
@@ -220,7 +224,9 @@ fn fetch_code(engine: &Engine, site: &Site, page: &Url, url: &Url, module: bool,
             return Err(format!("{url}: {} {}", r.status, r.content_type).into());
         }
         Ok(store::Fetched { body: r.body, fresh_for: r.fresh_for, meta: r.content_type })
-    })
+    })?;
+    super::habits::prepare(engine, site, super::host::storage_origin(page), &code);
+    Ok(code)
 }
 
 /// Scripts that were loaded before the page asked for them, so that they stay in

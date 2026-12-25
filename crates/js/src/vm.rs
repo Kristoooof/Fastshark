@@ -1238,6 +1238,7 @@ impl Vm {
     }
 
     fn link_now(&mut self, code: &Arc<Code>, module: Option<u32>) -> Rc<Linked> {
+        code.mark_used();
         let code = &code.full();
         let keys: Vec<Key> = code
             .names

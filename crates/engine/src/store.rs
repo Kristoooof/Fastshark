@@ -135,6 +135,7 @@ pub struct Site {
     pub sprites: Shelf<crate::dom::Document>,
     /// Compiled JavaScript. The engine never changes it, so tabs can share it.
     pub scripts: Shelf<fastshark_js::code::Code>,
+    pub habits: crate::script::habits::Habits,
     /// Icons written directly into the pages.
     pub vectors: crate::svg::Vectors,
 }
@@ -158,6 +159,7 @@ impl Store {
                 fonts: Shelf::default(),
                 sprites: Shelf::default(),
                 scripts: Shelf::default(),
+                habits: Default::default(),
                 vectors: Default::default(),
             })
         };

@@ -2,6 +2,8 @@
 //! so tabs can share it.
 
 use crate::ast::{FunctionKind, Name, Units};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Values an instruction can use without naming a variable.
@@ -654,6 +656,8 @@ pub struct Lazy {
     pub own: bool,
     /// All tabs that share the script share this as well.
     pub full: OnceLock<Arc<Code>>,
+    /// When it was called first, as a number that grows; 0 is never.
+    pub used: AtomicU32,
 }
 
 /// Which kind of `prototype` a function has.
@@ -697,6 +701,50 @@ impl Code {
         match &self.lazy {
             Some(l) => l.full.get_or_init(|| crate::compiler::compile_skipped(self, l)).clone(),
             None => self.clone(),
+        }
+    }
+
+    /// Notes the first call.
+    pub fn mark_used(&self) {
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        if let Some(l) = self.lazy.as_ref().filter(|l| l.used.load(Ordering::Relaxed) == 0) {
+            l.used.store(LAST.fetch_add(1, Ordering::Relaxed).saturating_add(1), Ordering::Relaxed);
+        }
+    }
+
+    /// Where the functions start that were called, in the order of that.
+    pub fn used(&self) -> Vec<u32> {
+        let (mut open, mut out): (Vec<&Code>, _) = (vec![self], Vec::new());
+        while let Some(c) = open.pop() {
+            open.extend(c.children.iter().map(|c| &**c));
+            if let Some(l) = &c.lazy {
+                open.extend(l.full.get().map(|c| &**c));
+                out.extend(Some(l.used.load(Ordering::Relaxed)).filter(|n| *n > 0).map(|n| (n, l.start)));
+            }
+        }
+        out.sort_unstable();
+        out.into_iter().map(|u| u.1).collect()
+    }
+
+    /// Makes the code of functions that start at these places ahead of their
+    /// first call. For a thread that has nothing better to do.
+    pub fn prepare(self: &Arc<Code>, starts: &[u32], go_on: impl Fn() -> bool) {
+        let wanted: HashSet<u32> = starts.iter().copied().collect();
+        let mut known: HashMap<u32, Vec<Arc<Code>>> = HashMap::new();
+        let mut open = vec![self.clone()];
+        for start in starts {
+            while let Some(c) = open.pop() {
+                open.extend(c.children.iter().cloned());
+                if let Some(l) = c.lazy.as_ref().filter(|l| wanted.contains(&l.start)) {
+                    known.entry(l.start).or_default().push(c.clone());
+                }
+            }
+            for c in known.remove(start).into_iter().flatten() {
+                if !go_on() {
+                    return;
+                }
+                open.push(c.full());
+            }
         }
     }
 

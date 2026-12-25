@@ -3337,7 +3337,7 @@ impl Compiler {
         // The names are with the code already.
         let skipped = Skipped { free: Vec::new(), ..*l };
         kinds.shrink_to_fit();
-        code.lazy = Some(Box::new(Lazy { skipped, start, kinds, own: own.is_some(), full }));
+        code.lazy = Some(Box::new(Lazy { skipped, start, kinds, own: own.is_some(), full, used: Default::default() }));
         code.finished()
     }
 
