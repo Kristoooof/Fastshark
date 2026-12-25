@@ -551,6 +551,11 @@ impl Net {
         };
         set("accept", accept);
         set("accept-language", self.language.as_deref().unwrap_or_default());
+        if url.host_str() == Some("fonts.googleapis.com") {
+            // It only gives variable fonts in the small format to browsers it
+            // knows, and large files for every width and weight to others.
+            set("user-agent", &format!("{} Firefox/140.0", user_agent()));
+        }
         set("cookie", &self.cookies.header(url, from).unwrap_or_default());
         set("referer", &r.referrer.and_then(|f| referer(f, url, Default::default())).unwrap_or_default());
         if let Some(e) = cached {
