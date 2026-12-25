@@ -325,6 +325,8 @@ struct StrData {
     text: UnsafeCell<Text>,
     /// 0 if nobody has asked yet.
     hash: Cell<u32>,
+    /// Where it may be among the names, plus one.
+    name: Cell<u32>,
 }
 
 #[derive(Debug)]
@@ -452,7 +454,7 @@ impl Default for Str {
 
 impl Str {
     fn make(text: Text) -> Str {
-        Str(Rc::new(StrData { text: UnsafeCell::new(text), hash: Cell::new(0) }))
+        Str(Rc::new(StrData { text: UnsafeCell::new(text), hash: Cell::new(0), name: Cell::new(0) }))
     }
 
     fn text(&self) -> &Text {
@@ -614,7 +616,7 @@ impl Str {
         // is alive here. Characters are never replaced by this.
         let old = unsafe { std::mem::replace(&mut *self.0.text.get(), Text::Flat(flat.counted())) };
         // Drops the halves, which may be a deep tree, like any other string.
-        drop(StrData { text: UnsafeCell::new(old), hash: Cell::new(0) });
+        drop(StrData { text: UnsafeCell::new(old), hash: Cell::new(0), name: Cell::new(0) });
         self.flat()
     }
 
@@ -950,6 +952,13 @@ impl Atoms {
     }
 
     pub fn key(&mut self, s: &Str) -> Key {
+        let place = s.0.name.get().wrapping_sub(1);
+        if let Some(Some(a)) = self.all.get(place as usize)
+            && a.text.ptr_eq(s)
+            && a.kind == AtomKind::Text
+        {
+            return Key(place);
+        }
         if let Some(i) = parse_index(s) {
             return Key(i | INDEX);
         }
@@ -958,6 +967,7 @@ impl Atoms {
         }
         s.flat();
         let k = self.add(s.clone(), AtomKind::Text);
+        s.0.name.set(k.0 + 1);
         self.by_text.insert(s.clone(), k.0);
         k
     }

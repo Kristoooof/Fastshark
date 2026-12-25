@@ -487,7 +487,7 @@ impl Heap {
 
     /// Whether enough has happened that looking for garbage pays off.
     pub fn is_worn(&self) -> bool {
-        self.grown + self.debt > 2 << 20
+        self.grown + self.debt > (self.live / 8).max(2 << 20)
     }
 
     /// Gives back what the tables have in reserve, once a page is set up.

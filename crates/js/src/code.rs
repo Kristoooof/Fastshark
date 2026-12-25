@@ -468,11 +468,16 @@ pub struct Source {
     pub text: Arc<str>,
     /// Where lines start, once somebody asked.
     lines: OnceLock<Vec<u32>>,
+    /// The number of characters before every so many bytes. All of a program
+    /// can be on one line.
+    marks: OnceLock<Vec<u32>>,
 }
+
+const MARK: usize = 4096;
 
 impl Source {
     pub fn new(name: &str, text: &str) -> Arc<Source> {
-        Arc::new(Source { name: name.into(), text: text.into(), lines: OnceLock::new() })
+        Arc::new(Source { name: name.into(), text: text.into(), lines: OnceLock::new(), marks: OnceLock::new() })
     }
 
     /// Line and column, from 1.
@@ -483,8 +488,19 @@ impl Source {
         });
         let line = lines.partition_point(|l| *l <= pos);
         let start = lines[line - 1] as usize;
-        let column = self.text.get(start..pos as usize).map_or(0, |t| t.chars().count());
-        (line, column + 1)
+        (line, self.characters(pos as usize) - self.characters(start) + 1)
+    }
+
+    /// How many characters begin before this byte.
+    fn characters(&self, at: usize) -> usize {
+        let text = self.text.as_bytes();
+        let count = |b: &[u8]| b.iter().filter(|b| **b & 0xC0 != 0x80).count();
+        let marks = self.marks.get_or_init(|| {
+            let before = |n: &mut u32, b| Some(std::mem::replace(n, *n + count(b) as u32));
+            text.chunks(MARK).scan(0, before).collect()
+        });
+        let at = at.min(text.len());
+        marks.get(at / MARK).map_or_else(|| count(text), |n| *n as usize + count(&text[at / MARK * MARK..at]))
     }
 }
 
