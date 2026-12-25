@@ -323,6 +323,13 @@ pub fn start(engine: Arc<Engine>, page: Arc<Page>, setup: Setup, sink: Sink) -> 
     Some(Script { inbox, stop: Some(stop), frame: None })
 }
 
+type Tags = ((u64, usize), crate::fast::HashSet<Box<str>>);
+
+/// While a page is being set up, most functions run a few times and never
+/// again. Machine code for them costs more than it saves, so for this time it
+/// takes so many times more rounds.
+const SETTING_UP: (Duration, u32) = (Duration::from_secs(5), 5);
+
 /// Everything that reaches the thread of a page.
 pub(crate) enum Msg {
     Input(Input),
@@ -552,8 +559,10 @@ pub(crate) struct World {
     number: u64,
     /// The databases of its origin, once it has asked for them.
     tables: Option<Arc<crate::database::Origin>>,
+    /// See `SETTING_UP`.
+    setting_up: bool,
     /// The names of all elements, and the state of the document they are from.
-    tags: Option<((u64, usize), crate::fast::HashSet<Box<str>>)>,
+    tags: Option<Tags>,
     storage: storage::Shared,
     /// What the user had done before the page was frozen.
     thaw: Option<String>,
@@ -614,6 +623,9 @@ fn run(
     }
     vm.collect(&[]);
     vm.heap.shrink();
+    if setup.worker.is_none() {
+        vm.limits.hot *= SETTING_UP.1;
+    }
     match &setup.worker {
         Some(o) => {
             worker::begin(&mut vm, o);
@@ -738,6 +750,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         leaving: false,
         number,
         tags: None,
+        setting_up: setup.worker.is_none(),
         tables: None,
         storage: setup.storage.clone(),
         thaw: setup.kept.clone(),
@@ -1476,6 +1489,11 @@ fn work(vm: &mut Vm) {
         load::proceed(vm);
     }
     settle(vm);
+    let w = world(vm);
+    if w.setting_up && w.started.elapsed() > SETTING_UP.0 {
+        w.setting_up = false;
+        vm.limits.hot = fastshark_js::vm::Limits::default().hot;
+    }
     let w = world(vm);
     match w.quiet {
         Some(t) if t <= Instant::now() => {

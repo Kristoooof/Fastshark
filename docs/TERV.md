@@ -360,7 +360,16 @@ Eddig kész (gyors fejlesztői fordítás, 2560×1440-es ablak; a gép zajos, az
 - [x] Stílus: egy menetben, előszűrt szabályokkal.
 - [x] A legutóbb használt függvények előre fordítása más szálon.
 - [x] `Map`/`Set`: a törölt helyek eltűnnek; megszűnt egy végtelen keresés, amely miatt a YouTube lejátszója néha el sem indult.
-- [ ] A YouTube betöltése még kb. 1,6-szor annyi idő, mint a Chromiumban. A szkriptek első futása a lemaradás nagy része.
+- [x] Új metódusnevek nem érvénytelenítik az összes megjegyzett örökölt helyet; gyors út a `for…in` (1600 → 232 ns),
+  `instanceof`, `typeof`, `apply`, `Object.assign`, `defineProperty`, `replace` és `slice.call(arguments)` műveleteknek.
+- [x] Betöltés közben ötször magasabb a gépi kód küszöbe: abban a szakaszban többe került, mint amennyit hozott.
+- [x] A YouTube betöltésének teljes processzorideje kb. 20%-kal kisebb, mint a 0.9.2-ben.
+- [ ] **A cél itt még nem teljesült:** a YouTube kezdőlapja 1,7 s alatt áll össze, a Chromiumban 0,95 s alatt. Az idő sok ezer,
+  egyszer futó függvényen oszlik el. A következő lépések, várható haszon szerint:
+  1. regiszteres utasításkészlet a mostani veremgép helyett (egy üres ciklus köre 58 ns, a V8 értelmezőjében 13),
+  2. beépített függvények olcsóbb hívása (`hasOwnProperty`: 120 ns, a V8-ban 24),
+  3. a belső függvények ne legyenek újra átolvasva az első futáskor,
+  4. süti, tárhely, adatbázis és kérésindítás várakozás nélkül (most betöltésenként kb. 70 ms).
 - [ ] WebAssembly: gyors első fordítási fokozat a nagyon nagy programoknak (az esbuild 14 MB-ja 3,1 s, a Chromiumban 0,25 s).
 
 Kipróbálva, elvetve: profilvezérelt fordítás (PGO, 1–2%), nagyobb küszöb a szemétgyűjtésnek (0%).

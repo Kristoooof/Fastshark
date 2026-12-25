@@ -1,6 +1,6 @@
 {
   "most": 10,
-  "dolog": "0.11: teljesítmény és memória; utána a 0.11.1 a jelzett hibákkal",
+  "dolog": "0.11.0: gyorsabb rajzolás, görgetés, kattintás, kevesebb memória; a betöltés még elmarad a Chromiumtól",
   "lepesek": [
     {
       "nev": "Alap",
@@ -49,7 +49,7 @@
     },
     {
       "nev": "Teljesítmény II.",
-      "kesz": 55,
+      "kesz": 70,
       "suly": 12
     },
     {

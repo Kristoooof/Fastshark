@@ -175,13 +175,14 @@ mod tests {
         paint(&mut p, Rect::new(3, 0, 1, 3), 3);
         paint(&mut p, Rect::new(-5, 2, 90, 90), 4);
         paint(&mut p, Rect::new(0, 0, 1, 1), 5);
-        // One row up, and something new in the last one.
+        // One row up, and something new in the last one. Before, there were
+        // 5 1 1 3, 1 2 2 3 and 4 4 4 4.
         let last = Rect::new(0, 2, 4, 1);
         let half = p.draw(Some(&last.into()), -1, |to, _, _, r| to[r.y0 as usize * 4..].fill(9));
-        assert_eq!(p.memory.pixels()[usize::from(half) * 12..][..12], [4, 4, 4, 4, 4, 4, 4, 4, 9, 9, 9, 9]);
+        assert_eq!(p.memory.pixels()[usize::from(half) * 12..][..12], [1, 2, 2, 3, 4, 4, 4, 4, 9, 9, 9, 9]);
         let half = p.draw(Some(&Rect::new(0, 0, 1, 1).into()), 1, |to, _, _, _| to[0] = 8);
-        assert_eq!(p.memory.pixels()[usize::from(half) * 12..][4..12], [4; 8]);
+        assert_eq!(p.memory.pixels()[usize::from(half) * 12..][4..12], [1, 2, 2, 3, 4, 4, 4, 4]);
         let half = p.draw(Some(&Rect::new(0, 0, 1, 1).into()), 0, |to, _, _, _| to[0] = 7);
-        assert_eq!(p.memory.pixels()[usize::from(half) * 12..][4..12], [4; 8]);
+        assert_eq!(p.memory.pixels()[usize::from(half) * 12..][4..12], [1, 2, 2, 3, 4, 4, 4, 4]);
     }
 }
