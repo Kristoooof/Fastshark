@@ -241,37 +241,30 @@ kiadható program van belőle. Ha közben kiderül, hogy a valódi YouTube-vide�
 | 70 kB-os szöveg átnézése `matchAll`-lal | 1020 ms | 0,8 ms |
 | 500 bekezdés között 60 módosítás, mindegyik után mérés | 62 ms | 16 ms |
 
-### 8. Teljesítmény – folyamatban
-A cél a Chromium sebessége, a kis memória megtartásával. Két szakasz:
+### 8. Teljesítmény ✔ (0.8.0 és 0.9.0), a cél egy része átkerült
+A cél a Chromium sebessége volt, a kis memória megtartásával.
 
-- **Értelmező:** az első futásokat mindig ez végzi, ezért ez számít a legtöbb oldalon.
-- **Saját fordító:** a sokat futó függvényekből gépi kód készül. Enélkül a számolós kód nem érheti utol a Chromiumot.
-  A webhelyek folyamata eddig egyáltalán nem futtathatott menet közben készített kódot; ezt a falat a fordító érinti.
-- **Megjelenítés:** kevesebb újraszámolás és újrarajzolás, több szálon rajzolás, gyorsabb indulás.
+- **Saját szkriptfordító:** a sokat futó függvényekből külön szálon gépi kód készül. A webhelyek folyamata csak ehhez kap engedélyt.
+- **Kétnemzedékes szemétgyűjtő:** a friss objektumokat külön, gyakran és gyorsan nézi át.
+- **Oldal:** a stílusok és az elrendezés részleges újraszámolása, megmaradó dobozok és szavak, gyors szelektorkeresés, a szkriptek
+  letöltése már a stíluslapok alatt.
+- **Rajzolás:** több szálon, sávokban (nagy oldalon 2–3-szor gyorsabb), és csak az, ami változott.
 
-**A 0.8.0-ban kész:** a saját szkriptfordító (külön szálon készíti a gépi kódot), a több szálas szkriptelemzés, a tulajdonságok és
-hívások gyorsítótára, gyors út az osztályoknak, a stílusok és az elrendezés részleges újraszámolása. A változatlan elemek dobozai
-megmaradnak, egy elem méretének lekérdezése nem méri végig az oldalt, és az ismételt `querySelector` nem keres újra.
+| Mérés (Linux, ugyanaz a gép) | 0.7.0 | 0.8.0 | 0.9.0 | Chromium |
+| --- | ---: | ---: | ---: | ---: |
+| 21 számolós JavaScript-próba, mértani átlag | 113 ms | 9,6 ms | **8,0 ms** | 2,6 ms (gépi kód nélkül 15,5 ms) |
+| YouTube kezdőlapja: a tartalom megjelenik | 4,1 s | 1,2–1,3 s | **1,2–1,3 s** | 0,7–0,8 s |
+| `sebesseg.html`: 13 oldalműveleti próba, mértani átlag | – | 47 ms | **44 ms** | 30 ms |
+| YouTube-lejátszó látható vezérlőkkel, processzor | – | 69% | **42%** | 26% |
+| YouTube kezdőlapja, 1 lap, memória | 296–314 MB | 265 MB | **252 MB** | |
+| 20 egyszerű lap, egy webhely | 23–24 MB | 23 MB | 25 MB | |
 
-| Mérés (Linux, ugyanaz a gép) | 0.7.0 | 0.8.0 | Chromium |
-| --- | ---: | ---: | ---: |
-| 21 számolós JavaScript-próba, mértani átlag | 113 ms | **9,6 ms** | 2,6 ms (gépi kód nélkül 15,5 ms) |
-| YouTube kezdőlapja: a tartalom megjelenik | 4,1 s | **1,2 s** | 0,7–0,8 s |
-| `sebesseg.html`: 13 oldalműveleti próba, mértani átlag | – | **47 ms** | 30 ms |
-| YouTube kezdőlapja, 1 lap, memória | 296–314 MB | **265 MB** | |
-| ugyanaz 5 lappal, közvetlenül betöltés után | 589–613 MB | 637 MB | |
-| 20 egyszerű lap, egy webhely | 23–24 MB | 23 MB | |
+**A feltétel nem teljesült:** a Chromiumnál a számolós JavaScript kb. 3-szor, a YouTube betöltése kb. 1,6-szor, az oldalműveletek kb.
+1,4-szer lassabbak. Egyetlen nagy szűk keresztmetszet nincs már, a hátrány sok kis dologból áll össze, ezért a gyorsítás a 9. lépésben
+folytatódik, a nyelvi javításokkal együtt. Az egyszerű lapok memóriája 2 MB-tal nőtt.
 
-A feltétel tehát **még nem teljesül**: a számolós JavaScript 3,7-szer, a YouTube betöltése kb. 1,7-szer lassabb. A memória egy helyen lett
-rosszabb: öt frissen betöltött YouTube-lapnál 4–8%-kal több, mert több szemét vár összeszedésre; ha a lapok nyugalomban vannak, a különbség
-2% körüli.
-
-**Ami hátravan,** a legnagyobb lemaradás szerint: a szétbontás (`[a, b] = …`) és a kiterítés (`...x`), a reguláris kifejezések, a függvények
-és objektumok létrehozása; az oldalon a fa bejárása (6-szoros), az események (5-szörös) és az osztálycsere (3-szoros); végül a videó
-vezérlőinek rajzolása és a több szálú rajzolás.
-
-**Feltétel:** a felmérés számolós próbáin a Fastshark átlagosan nem lassabb a gépi kódot is használó Chromiumnál, a YouTube
-kezdőlapja ugyanannyi idő alatt jelenik meg, és egyik memóriamérés sem romlik.
+**Kipróbálva és elvetve,** mert nem segített: mérésből tanuló fordítás (6–12%-kal lassabb lett), és a szkriptek előre fordítása külön
+szálon (1%-ért 28 MB).
 
 ### 8/b. Két kérés a lapokhoz ✔ (0.9.0)
 - **Memória a fülön:** ha az egér 2 másodpercig egy fülön áll, alatta megjelenik, mennyi memóriát fogyaszt az oldal; másodpercenként
