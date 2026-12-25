@@ -374,14 +374,46 @@ fn searching_agrees_with_asking() {
 /// Several threads paint the same picture as one.
 #[test]
 fn painting_at_once() {
-    let engine = Engine::new(1 << 24).shared();
-    for name in ["basics", "effects", "rtl", "forms"] {
+    let engine = Engine::new(1 << 26).shared();
+    let read = |name: &str| {
         let path = format!("{}/../../tests/pages/{name}.html", env!("CARGO_MANIFEST_DIR"));
-        let html = std::fs::read_to_string(path).expect("page");
+        std::fs::read_to_string(path).expect("page")
+    };
+    let mut pages: Vec<(String, String)> =
+        ["basics", "effects", "rtl", "forms"].map(|n| (n.to_string(), read(n))).into();
+    // Pictures that reach over the borders between the threads.
+    let picture = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='90' height='90'>\
+        <circle cx='45' cy='45' r='40' fill='red'/><path d='M0 0L90 90' stroke='blue'/></svg>";
+    let picture = picture.replace('<', "%3C").replace('>', "%3E").replace('#', "%23");
+    for (name, css) in [
+        ("plain", ""),
+        ("round", "border-radius:20px"),
+        ("cover", "object-fit:cover;height:300px"),
+        ("opacity", "opacity:.5"),
+        ("raised", "position:relative;z-index:2"),
+        ("turned", "transform:rotate(3deg)"),
+        ("moved", "transform:translate(3px,40px)"),
+        ("filter", "filter:blur(2px)"),
+        ("clipped", "clip-path:circle(40%)"),
+        ("shadow", "box-shadow:0 0 30px #0008;border:3px dashed green"),
+        ("layer", "will-change:transform;mix-blend-mode:multiply"),
+        ("mask", "mask-image:linear-gradient(#000,transparent)"),
+    ] {
+        let one = format!(
+            "<div style='overflow:hidden;border-radius:12px;position:relative;width:240px;display:inline-block;margin:9px'>\
+             <img src=\"{picture}\" style='width:240px;height:240px;display:block;{css}'>\
+             <div style=\"position:absolute;left:0;top:0;width:90px;height:230px;background:url({picture})\"></div>\
+             <b style='position:absolute;right:4px;bottom:4px;background:#0009;color:#fff'>12:34</b></div>",
+            picture = picture.replace('\'', "%27"),
+        );
+        pages.push((name.into(), format!("<body>{}", one.repeat(30))));
+    }
+    for (name, html) in pages {
         let url = Url::parse("https://pelda.hu/").expect("url");
         let page = page::from_html(&engine, &url, &html);
         let (w, h) = (1100, 1501);
         let viewport = Viewport { width: w as f32, height: h as f32 };
+        page.load_resources(&engine, viewport, &Default::default(), || {});
         let view = page.view(&engine, viewport, &Default::default());
         let painter = Painter {
             fonts: &engine.fonts,
@@ -393,14 +425,18 @@ fn painting_at_once() {
         };
         let mut one = vec![0u32; w * h];
         painter.page(&mut Canvas::new(&mut one, w as u32, h as u32), 13.0, Rect::new(0, 0, w as i32, h as i32));
+        if name == "plain" {
+            assert!(one.contains(&0xFF_0000), "no picture");
+        }
         for clip in [Rect::new(0, 0, w as i32, h as i32), Rect::new(70, 201, 900, 1177)] {
             let mut many = one.clone();
             for y in clip.y0..clip.y1 {
                 many[y as usize * w..][clip.x0 as usize..clip.x1 as usize].fill(0x12_3456);
             }
             painter.page_at_once(&mut many, (w as i32, h as i32), 13.0, clip);
-            let bad = one.iter().zip(&many).position(|(a, b)| a != b);
-            assert_eq!(bad.map(|i| (i % w, i / w)), None, "{name} {clip:?}");
+            let bad = one.iter().zip(&many).filter(|(a, b)| a != b).count();
+            let first = one.iter().zip(&many).position(|(a, b)| a != b).map(|i| (i % w, i / w));
+            assert_eq!((bad, first), (0, None), "{name} {clip:?}");
         }
     }
 }
@@ -415,7 +451,7 @@ fn freezing() {
              <section style='height:50px;overflow:auto'><div style=height:900px></div></section><script>{more}</script>"
         )
     };
-    let run = |html: &str, kept: Option<String>, freeze: bool| {
+    let run_after = |html: &str, kept: Option<String>, freeze: bool, history: usize| {
         let engine = Engine::new(1 << 20).shared();
         let url = Url::parse("https://pelda.hu/").expect("url");
         let (tx, rx) = channel();
@@ -426,7 +462,7 @@ fn freezing() {
             visible: true,
             url: url.clone(),
             referrer: None,
-            history: 1,
+            history,
             storage: Default::default(),
             verify: false,
             worker: None,
@@ -438,7 +474,7 @@ fn freezing() {
         let script = script::start(engine, page, setup, Arc::new(sink)).expect("thread");
         script.send(Input::Settled);
         loop {
-            match rx.recv_timeout(Duration::from_secs(5)) {
+            match rx.recv_timeout(Duration::from_secs(2)) {
                 Ok(Output::Log { text, .. }) if text == "ready" && freeze => {
                     script.send(Input::Visible(false));
                     script.send(Input::Freeze);
@@ -453,6 +489,7 @@ fn freezing() {
             }
         }
     };
+    let run = |html: &str, kept, freeze| run_after(html, kept, freeze, 1);
     let change = "const q = s => document.querySelector(s); q('#a').value = 'név'; q('[name=p]').value = 'titok';
         q('[type=checkbox]').checked = true; q('select').selectedIndex = 0; q('textarea').value = 'több\\nsor';
         q('p').innerHTML = '<b>vastag</b>'; q('section').scrollTop = 200; scrollTo(0, 1234);";
@@ -473,6 +510,18 @@ fn freezing() {
     let other = run("<p id=a>x</p><script>setTimeout(() => console.log('alive'), 600)</script>", Some(kept), false);
     assert_eq!(other.as_deref(), Some("alive"));
     // The page has something to lose.
-    let no = "onbeforeunload = e => e.preventDefault(); onload = () => setTimeout(() => console.log('ready'), 50)";
-    assert_eq!(run(&page(no), None, true), None);
+    let page = |on: &str| {
+        page(&format!(
+            "addEventListener('beforeunload', e => {{ {on} }}); onload = () => setTimeout(() => console.log('ready'), 50)"
+        ))
+    };
+    for (on, history, frozen) in [
+        ("e.preventDefault()", 2, false),
+        ("e.returnValue = 'x'", 2, false),
+        ("e.returnValue = ''", 2, true),
+        // Nobody has touched it.
+        ("e.preventDefault()", 1, true),
+    ] {
+        assert_eq!(run_after(&page(on), None, true, history).is_some(), frozen, "{on} {history}");
+    }
 }

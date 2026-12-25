@@ -114,6 +114,8 @@ eventClass('HashChangeEvent', Event, { oldURL: '', newURL: '' });
 eventClass('PopStateEvent', Event, { state: null });
 eventClass('PageTransitionEvent', Event, { persisted: false });
 eventClass('BeforeUnloadEvent', Event, {});
+// Any other event would be stopped by an empty text.
+Object.defineProperty(BeforeUnloadEvent.prototype, 'returnValue', { get() { return this[S].text || ''; }, set(v) { this[S].text = String(v); }, enumerable: true, configurable: true });
 eventClass('ProgressEvent', Event, { lengthComputable: false, loaded: 0, total: 0 });
 eventClass('MessageEvent', Event, { data: null, origin: '', lastEventId: '', source: null, ports: [] });
 eventClass('ErrorEvent', Event, { message: '', filename: '', lineno: 0, colno: 0, error: null });
@@ -2441,7 +2443,8 @@ const flags = e => Array.prototype.map.call(e.options, o => o.selected ? 1 : 0).
 $.freeze = (...boxes) => {
   for (const p of PLAYING) { const m = p[M]; if (!m.paused && !m.muted && m.volume > 0) return null; }
   const leave = trust(new BeforeUnloadEvent('beforeunload', { cancelable: true }));
-  if (!dispatch(window, leave)) return null;
+  const free = dispatch(window, leave) && leave.returnValue === '';
+  if (!free && $.active()) return null;
   const all = q => Array.prototype.slice.call(doc.querySelectorAll(q), 0, 5000);
   const found = (e, ...more) => { const way = wayTo(e); return way ? [[way, nameOf(e), ...more]] : []; };
   const fields = all('input,textarea,select,[contenteditable]').flatMap(e => {

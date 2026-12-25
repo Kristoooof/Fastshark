@@ -757,7 +757,8 @@ impl Pass<'_> {
         for r in &raised[..split] {
             self.raise(canvas, r);
         }
-        self.flow(canvas, f, x, y, opacity, split == 0);
+        // It was visible before it was moved to this place, which `flow` cannot know.
+        self.contents(canvas, f, x, y, opacity, split == 0);
         for r in &raised[split..] {
             self.raise(canvas, r);
         }
@@ -975,9 +976,12 @@ impl Pass<'_> {
 
     /// Paints `f` and its descendants that are in normal paint order.
     fn flow(&self, canvas: &mut Canvas, f: &Fragment, x: f32, y: f32, opacity: f32, own: bool) {
-        if !self.visible(f, x, y, canvas.clip) {
-            return;
+        if self.visible(f, x, y, canvas.clip) {
+            self.contents(canvas, f, x, y, opacity, own);
         }
+    }
+
+    fn contents(&self, canvas: &mut Canvas, f: &Fragment, x: f32, y: f32, opacity: f32, own: bool) {
         let is_box = f.is_box();
         let opacity = if is_box { opacity * f.style.opacity } else { opacity };
         if opacity <= 0.0 {
