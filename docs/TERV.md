@@ -381,6 +381,15 @@ Kipróbálva, elvetve: profilvezérelt fordítás (PGO, 1–2%), nagyobb küszö
 - A Steam oldala hosszú lefelé görgetésnél összeomlik. Egy helyi másolaton nem (280 MB, a Chromium 1106 MB); az összeomlás
   lapja és a profil `osszeomlas.txt` fájlja most már megmondja az okot.
 - Lassú a válasz a kattintásra (például a YouTube fogaskereke).
+- A 0.11.0 kipróbálása után: a YouTube videóoldalán a videón kívül semmi sem jelenik meg, a Reddit üres, a videó 43
+  másodpercnél hibát ad. Mérve: a videóoldal szkriptszála 12 másodpercig folyamatosan számol, addig csak a szürke váz
+  látszik (a 0.9.2-ben is); az ajánlók kérése 12,5 másodpercnél megy ki. A kezdőlapon ez nem látszik, ezért ezután a
+  videóoldalt is mérni kell.
+- A 0.11.0-ban a videóoldal ikonjai (tetszik, megosztás, menü) hiányoznak, a 0.9.2-ben megvannak.
+- Hiányzó webes felületek: a Chromium 159 1108 globális nevéből 643 nálunk nincs. Sok közülük ritka (VR, USB, WebGPU), de
+  kellenek például: `AudioContext`, WebGL, `trustedTypes`, `Permissions`, `visualViewport`, `navigator.userAgentData`,
+  `PerformanceEntry` és társai, `Notification`, `Touch`, `SVGAnimatedString`, valamint az űrlapelemek `form`,
+  `validity` és `checkValidity` tagjai.
 
 ### 10. Videó II.: minden formátum
 AV1, 10 bites VP9 és HDR (a képernyőhöz igazított színekkel), MP3, FLAC, WAV és Ogg (Opus, Vorbis).
