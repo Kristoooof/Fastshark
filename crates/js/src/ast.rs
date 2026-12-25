@@ -220,6 +220,8 @@ pub struct Skipped {
     pub module: bool,
     /// Functions inside of it are skipped as well from this length on.
     pub lazy_from: u32,
+    /// Those functions, see `parser::pack`.
+    pub inner: Option<std::sync::Arc<[u8]>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

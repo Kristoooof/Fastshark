@@ -31,6 +31,7 @@ struct Piece {
     body: Vec<Stmt>,
     evals: u32,
     last_eval: Option<u32>,
+    inner: Vec<u8>,
 }
 
 /// Where a statement stands.
@@ -97,14 +98,71 @@ struct Parser<'s> {
     known: HashMap<u32, Known>,
     /// What `contents` collects.
     noted: Option<Vec<(u32, Known)>>,
+    /// Skipped functions that may turn out to lie inside of another one, see
+    /// `pack`.
+    inner: Vec<u8>,
 }
 
 /// All that has to be known about a function that is skipped.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 struct Known {
     end: u32,
     evals: (bool, bool),
+    strict: bool,
     skipped: Skipped,
+}
+
+/// Adds a function that starts at `start` in a few bytes, because there are tens
+/// of thousands of them. What is inside of it is left out.
+fn pack(out: &mut Vec<u8>, start: u32, k: &Known) {
+    fn number(mut n: u32, out: &mut Vec<u8>) {
+        while n > 127 {
+            out.push(n as u8 | 128);
+            n >>= 7;
+        }
+        out.push(n as u8);
+    }
+    number(start, out);
+    number(k.end - start, out);
+    let flags = u32::from(k.evals.0) | u32::from(k.evals.1) << 1 | u32::from(k.strict) << 2;
+    number(flags | (k.skipped.free.len() as u32) << 3, out);
+    number(k.skipped.params, out);
+    number(k.skipped.length, out);
+    for n in &k.skipped.free {
+        number(n.len() as u32, out);
+        out.extend_from_slice(n.as_bytes());
+    }
+}
+
+fn unpack(bytes: &[u8], like: &Skipped, lexer: &mut Lexer) -> Option<HashMap<u32, Known>> {
+    let mut rest = bytes.iter();
+    let number = |rest: &mut std::slice::Iter<u8>| {
+        let (mut n, mut shift) = (0u32, 0);
+        loop {
+            let b = *rest.next()?;
+            n |= u32::from(b & 127) << shift;
+            shift += 7;
+            if b < 128 {
+                return Some(n);
+            }
+        }
+    };
+    let mut out = HashMap::default();
+    while !rest.as_slice().is_empty() {
+        let start = number(&mut rest)?;
+        let end = start + number(&mut rest)?;
+        let flags = number(&mut rest)?;
+        let (params, length) = (number(&mut rest)?, number(&mut rest)?);
+        let mut free = Vec::with_capacity(flags as usize >> 3);
+        for _ in 0..flags >> 3 {
+            let (n, all) = (number(&mut rest)? as usize, rest.as_slice());
+            free.push(lexer.intern(std::str::from_utf8(all.get(..n)?).ok()?).0);
+            rest = all[n..].iter();
+        }
+        let skipped = Skipped { free, params, length, module: like.module, lazy_from: like.lazy_from, inner: None };
+        out.insert(start, Known { end, evals: (flags & 1 != 0, flags & 2 != 0), strict: flags & 4 != 0, skipped });
+    }
+    Some(out)
 }
 
 /// Shorter functions are not worth the bookkeeping.
@@ -166,8 +224,8 @@ pub fn parse_with(src: &str, contents: &str) -> Result<Program> {
         let mut number = || w.next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
         let (start, end, evals, params, length) = (number(), number(), number(), number(), number());
         let free = w.filter(|n| !n.is_empty()).map(|n| p.lexer.intern(n).0).collect();
-        let skipped = Skipped { free, params, length, module: false, lazy_from };
-        p.known.insert(start, Known { end, evals: (evals & 1 != 0, evals & 2 != 0), skipped });
+        let skipped = Skipped { free, params, length, module: false, lazy_from, inner: None };
+        p.known.insert(start, Known { end, evals: (evals & 1 != 0, evals & 2 != 0), strict: true, skipped });
     }
     p.program(false)
 }
@@ -209,6 +267,9 @@ pub fn parse_skipped(src: &str, f: &Skipped, kind: FunctionKind, strict: bool, s
     p.around = Around { new_target: true, super_member: true, super_call: true, field: false };
     // It is never long enough for that, although the script may be.
     p.in_pieces = false;
+    if f.lazy_from != u32::MAX {
+        p.known = f.inner.as_ref().and_then(|i| unpack(i, f, &mut p.lexer)).unwrap_or_default();
+    }
     let mut f = match kind {
         FunctionKind::Normal => *p.function(false)?,
         FunctionKind::Arrow => match p.assignment()? {
@@ -258,6 +319,7 @@ fn parser(mut lexer: Lexer, module: bool) -> Result<Parser> {
         searched: 0,
         known: HashMap::default(),
         noted: None,
+        inner: Vec::new(),
     })
 }
 
@@ -471,7 +533,6 @@ impl Known {
         kind: FunctionKind,
         is_async: bool,
         is_generator: bool,
-        strict: bool,
         start: u32,
     ) -> Function {
         Function {
@@ -479,7 +540,7 @@ impl Known {
             kind,
             is_async,
             is_generator,
-            strict,
+            strict: self.strict,
             params: Vec::new(),
             rest: None,
             body: Vec::new(),
@@ -738,6 +799,7 @@ impl Parser<'_> {
         for p in done {
             self.evals += p.evals;
             self.last_eval = p.last_eval.or(self.last_eval);
+            self.inner.extend(p.inner);
             all.extend(p.body);
         }
         Some(all)
@@ -763,7 +825,7 @@ impl Parser<'_> {
             // Nothing after it has been read as part of a statement.
             None => p.last_end as usize == stop,
         };
-        fits.then_some(Piece { body: out, evals: p.evals, last_eval: p.last_eval })
+        fits.then_some(Piece { body: out, evals: p.evals, last_eval: p.last_eval, inner: p.inner })
     }
 
     fn block(&mut self) -> Result<Vec<Stmt>> {
@@ -1562,10 +1624,9 @@ impl Parser<'_> {
         start: u32,
     ) -> Result<Box<Function>> {
         if let Some(k) = self.known.remove(&start) {
-            let strict = self.strict;
             self.jump_to(k.end - 1)?;
             self.advance()?;
-            return Ok(Box::new(k.function(name, kind, is_async, is_generator, strict, start)));
+            return Ok(Box::new(k.function(name, kind, is_async, is_generator, start)));
         }
         self.in_new_function(is_async, is_generator, |p| {
             let is_method = kind != FunctionKind::Normal;
@@ -1576,7 +1637,7 @@ impl Parser<'_> {
                 field: false,
             };
             p.in_static = false;
-            let evals = p.evals;
+            let (evals, inside) = (p.evals, p.inner.len());
             p.expect(T::LParen)?;
             let mut params = Vec::new();
             let mut rest = None;
@@ -1623,7 +1684,7 @@ impl Parser<'_> {
                 evals: calls,
                 lazy: None,
             };
-            Ok(if p.evals == evals { p.skip(f) } else { f })
+            Ok(if p.evals == evals { p.skip(f, inside) } else { f })
         })
         .and_then(|f| {
             // The next token belongs to the surroundings again.
@@ -1638,22 +1699,29 @@ impl Parser<'_> {
         self.advance().map(drop)
     }
 
-    /// Lets go of what is only needed when the function is called.
-    fn skip(&mut self, mut f: Function) -> Function {
+    /// Lets go of what is only needed when the function is called. The functions
+    /// in it are in `inner` from `inside` on.
+    fn skip(&mut self, mut f: Function, inside: usize) -> Function {
         let (start, end) = f.source;
         if end - start < self.lazy_from || self.withs > 0 || start == self.wanted || self.runs_at_once(start) {
             return f;
         }
-        f.lazy = Some(Box::new(Skipped {
+        let inner = self.inner.get(inside..).filter(|i| !i.is_empty()).map(Into::into);
+        self.inner.truncate(inside);
+        let skipped = Skipped {
             free: crate::free::of(&f),
             params: f.params.len() as u32,
             length: f.params.iter().take_while(|p| p.default.is_none()).count() as u32,
             module: self.module,
             lazy_from: self.lazy_from,
-        }));
-        if let (Some(all), Some(s)) = (&mut self.noted, &f.lazy) {
-            all.push((start, Known { end, evals: f.evals, skipped: Skipped::clone(s) }));
+            inner: None,
+        };
+        let known = Known { end, evals: f.evals, strict: f.strict, skipped };
+        pack(&mut self.inner, start, &known);
+        if let Some(all) = &mut self.noted {
+            all.push((start, known.clone()));
         }
+        f.lazy = Some(Box::new(Skipped { inner, ..known.skipped }));
         (f.params, f.rest, f.body) = (Vec::new(), None, Vec::new());
         f
     }
@@ -1691,17 +1759,11 @@ impl Parser<'_> {
         }
         let no_in = self.no_in;
         let first = since(self.last_eval);
+        let inside = self.inner.len();
         if let Some(k) = self.known.remove(&start) {
             self.jump_to(k.end)?;
             self.last_end = k.end;
-            return Ok(Expr::Function(Box::new(k.function(
-                None,
-                FunctionKind::Arrow,
-                is_async,
-                false,
-                self.strict,
-                start,
-            ))));
+            return Ok(Expr::Function(Box::new(k.function(None, FunctionKind::Arrow, is_async, false, start))));
         }
         self.advance()?;
         let has_block = self.at(T::LBrace);
@@ -1730,7 +1792,7 @@ impl Parser<'_> {
                 evals: (first, p.last_eval.is_some()),
                 lazy: None,
             };
-            Ok(if p.evals == evals && !first { p.skip(f) } else { f })
+            Ok(if p.evals == evals && !first { p.skip(f, inside) } else { f })
         })?;
         if has_block {
             self.advance()?;
@@ -2554,6 +2616,27 @@ mod tests {
             StmtKind::Expr(e) => e,
             k => panic!("{k:?}"),
         }
+    }
+
+    #[test]
+    fn packed_functions() {
+        let src = "function a(x, y = () => { return x + árvíz }) { function* b(...r) { yield r }
+                   return { get c() { 'use strict'; return b + this.d + x }, e: async () => { await b } } }
+                   (function (q) { return function z() { return q + z + a } })(1)";
+        let mut p = parser(Lexer::new(src), false).expect("start");
+        (p.lazy_from, p.in_pieces, p.noted) = (1, false, Some(Vec::new()));
+        p.program(false).expect("valid");
+        let all = p.noted.take().expect("noted");
+        assert!(all.len() > 4 && all.iter().any(|k| k.1.strict) && all.iter().any(|k| k.1.skipped.free.len() > 1));
+        let like = Skipped { free: Vec::new(), params: 0, length: 0, module: false, lazy_from: 1, inner: None };
+        let mut bytes = Vec::new();
+        all.iter().for_each(|(start, k)| pack(&mut bytes, *start, k));
+        let back = unpack(&bytes, &like, &mut p.lexer).expect("whole");
+        assert_eq!(back.len(), all.len());
+        for (start, k) in &all {
+            assert_eq!(&back[start], k);
+        }
+        assert!((1..bytes.len()).filter(|n| unpack(&bytes[..*n], &like, &mut p.lexer).is_some()).count() < all.len());
     }
 
     #[test]
