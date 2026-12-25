@@ -48,6 +48,8 @@ fn parse_bookmarks(text: &str) -> Vec<Bookmark> {
     text.lines().filter_map(one).collect()
 }
 
+const CRASHES: &str = "osszeomlas.txt";
+
 impl Profile {
     pub fn default_dir() -> Option<PathBuf> {
         Some(dirs::data_local_dir()?.join("Fastshark"))
@@ -69,6 +71,21 @@ impl Profile {
             engine.depot = Arc::new(Depot::in_folder(dir.join("databases")));
         }
         Ok(Profile { dir: Some(dir), lock, bookmarks })
+    }
+
+    /// Keeps the last crashes in a file next to the cookies, so that they can
+    /// be reported. It never leaves the computer by itself.
+    pub fn note_crash(&self, host: &str, why: &str) {
+        let Some(dir) = &self.dir else { return };
+        let path = dir.join(CRASHES);
+        let old = fs::read_to_string(&path).unwrap_or_default();
+        let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+        let new = format!("{} {time} {host}: {why}", env!("CARGO_PKG_VERSION"));
+        let last = old.lines().rev().take(49).collect::<Vec<_>>().into_iter().rev();
+        let all: Vec<&str> = last.chain([new.as_str()]).collect();
+        if let Err(e) = write(&path, &(all.join("\n") + "\n")) {
+            eprintln!("fastshark: {CRASHES}: {e}");
+        }
     }
 
     /// Writes the cookies and what scripts stored, if they changed.

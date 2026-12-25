@@ -392,6 +392,19 @@ impl Child {
         // SAFETY: a handle to a process that this one started.
         unsafe { TerminateProcess(raw(&self.process), 1) };
     }
+
+    /// How it ended, if it did so by itself.
+    pub fn end(&mut self) -> Option<String> {
+        let mut code = 0;
+        // SAFETY: a handle to a process that this one started, and a number
+        // that outlives the call.
+        let ok = unsafe {
+            WaitForSingleObject(raw(&self.process), 0) == 0
+                && GetExitCodeProcess(raw(&self.process), &raw mut code) != 0
+        };
+        // Large ones are what the system says, such as 0xC0000005.
+        ok.then(|| if code > 0xFFFF { format!("kód 0x{code:08X}") } else { format!("kód {code}") })
+    }
 }
 
 impl Drop for Child {

@@ -463,6 +463,15 @@ pub fn main() -> ExitCode {
     let line = client.clone();
     let _ = worker::OUTSIDE.set(Box::new(move |port, p| line.send(&ToBrowser::Port { port, parcel: mail_of(p) })));
     let _ = fastshark_engine::RELEASE.set(os::release_memory);
+    let line = client.clone();
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| {
+        before(p);
+        // Whoever holds the line now may be the one that is broken.
+        if let Ok(mut out) = line.out.try_lock() {
+            let _ = wire::write(&mut *out, &ToBrowser::Broken(p.to_string()));
+        }
+    }));
     let (events, inbox) = channel();
     let tx = events.clone();
     // Lays out pages as well, which takes stack.

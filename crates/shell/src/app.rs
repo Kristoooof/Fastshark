@@ -555,6 +555,11 @@ impl App {
 
     fn crashed_tab(&mut self, index: usize) {
         let tab = &mut self.tabs[index];
+        tab.why = tab.site.as_ref().map(|s| s.why()).unwrap_or_default().replace('\n', " ");
+        if !tab.why.is_empty() {
+            let host = tab.url().and_then(|u| u.host_str()).unwrap_or_default().to_string();
+            self.profile.note_crash(&host, &tab.why);
+        }
         (tab.site, tab.opening, tab.loading) = (None, None, None);
         (tab.crashed, tab.dialog, tab.refresh, tab.frozen) = (true, None, None, None);
         // The process may have ended before anything was shown.
@@ -1123,6 +1128,8 @@ impl App {
         });
         let titles: Vec<_> = self.tabs.iter().map(|t| (t.title(), t.loading.is_some())).collect();
         let tab = &self.tabs[self.active];
+        let why: Vec<char> = tab.why.chars().collect();
+        let why: [String; 3] = std::array::from_fn(|i| why.iter().skip(i * 62).take(62).collect());
         let tip = self.tip.as_ref().and_then(|(id, text, _)| {
             let i = self.tabs.iter().position(|t| t.id == *id)?;
             Some((i, titles[i].0.as_str(), text.as_str()))
@@ -1151,6 +1158,7 @@ impl App {
             trouble: tab.crashed.then_some(chrome::Trouble {
                 title: "Ez az oldal összeomlott",
                 text: &["Csak ennek a webhelynek a lapjai álltak le,", "a többi lapod zavartalanul fut tovább."],
+                why: &why,
             }),
             frozen: tab.frozen.is_some(),
             tip,

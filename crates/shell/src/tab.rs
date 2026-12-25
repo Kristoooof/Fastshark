@@ -57,6 +57,8 @@ pub struct Tab {
     pub opening: Option<(Arc<Site>, Arrived)>,
     /// The process ended, and the page with it.
     pub crashed: bool,
+    /// Why, for the page that says so.
+    pub why: String,
     /// A film plays here.
     pub awake: bool,
     /// Title, scroll position and so on, as the page says.
@@ -91,6 +93,7 @@ impl Tab {
             site: None,
             opening: None,
             crashed: false,
+            why: String::new(),
             awake: false,
             look: Look::default(),
             scripted: false,

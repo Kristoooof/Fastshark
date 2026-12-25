@@ -99,6 +99,8 @@ pub struct Site {
     out: Sender<ToSite>,
     child: Mutex<os::Child>,
     gone: AtomicBool,
+    /// Why it ended, as far as anybody knows.
+    why: Mutex<String>,
     /// Since when it has not answered.
     asked: Mutex<Option<Instant>>,
     reports: Mutex<HashMap<u64, SyncSender<Report>>>,
@@ -139,6 +141,11 @@ impl Site {
 
     pub fn kill(&self) {
         lock(&self.child).kill();
+    }
+
+    /// Why it ended, in a few words.
+    pub fn why(&self) -> String {
+        lock(&self.why).clone()
     }
 
     /// Expects a sign of life.
@@ -291,6 +298,7 @@ impl Sites {
             out,
             child: Mutex::new(child),
             gone: AtomicBool::new(false),
+            why: Mutex::default(),
             asked: Mutex::new(None),
             reports: Mutex::default(),
             served: Mutex::default(),
@@ -433,9 +441,14 @@ impl Ear {
     fn listen(self, from: os::Reader) {
         let mut from = BufReader::with_capacity(8 << 10, from);
         let (mut since, mut count) = (Instant::now(), 0);
-        while let Ok(m) = wire::read_up_to::<ToBrowser>(&mut from, MAX_MESSAGE) {
+        let end = loop {
+            let m = match wire::read_up_to::<ToBrowser>(&mut from, MAX_MESSAGE) {
+                Ok(m) => m,
+                Err(e) => break e,
+            };
             let Some(site) = self.site.upgrade() else { return };
             match m {
+                ToBrowser::Broken(why) => *lock(&site.why) = why.chars().take(600).collect(),
                 ToBrowser::Call { id, call } => self.call(&site, id, call),
                 ToBrowser::Socket { id, action } => self.socket(&site, id, action),
                 ToBrowser::Took { id, bytes } => {
@@ -479,10 +492,23 @@ impl Ear {
                     (self.sink)(Event { site: self.id, what: What::Message(Box::new(m), ticket) });
                 }
             }
-        }
+        };
         lock(&self.currents).values().for_each(|c| c.stop());
         if let Some(site) = self.site.upgrade() {
             site.gone.store(true, Ordering::Relaxed);
+            // It closes the line a moment before it is gone.
+            let mut code = None;
+            for _ in 0..20 {
+                code = lock(&site.child).end();
+                if code.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let code = code.unwrap_or_else(|| format!("érthetetlen üzenet: {end}"));
+            let mut why = lock(&site.why);
+            *why = if why.is_empty() { code } else { format!("{why} ({code})") };
+            drop(why);
             // It may only have closed the line, or sent nonsense.
             site.kill();
             (self.sink)(Event { site: self.id, what: What::Gone });

@@ -361,11 +361,13 @@ pub enum ToBrowser {
     Confined(bool),
     /// What a test found out about the walls around the process.
     Escaped(Vec<String>),
+    /// Something in here is broken: what, and where in the program.
+    Broken(String),
 }
 
 wire!(enum ToBrowser {
     Frame { tab, doc, buffer, half, changed, holes, clear }, Port { port, parcel }, Look { tab, doc, look }, Event { tab, doc, event }, Call { id, call },
-    Took { id, bytes }, Report { id, report }, Served { id, page }, Socket { id, action }, Pong, Sound(on), Confined(yes), Escaped(l),
+    Took { id, bytes }, Report { id, report }, Served { id, page }, Socket { id, action }, Pong, Sound(on), Confined(yes), Escaped(l), Broken(why),
 });
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

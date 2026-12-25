@@ -142,6 +142,13 @@ impl Child {
     pub fn kill(&mut self) {
         let _ = self.process.kill();
     }
+
+    /// How it ended, if it did so by itself.
+    pub fn end(&mut self) -> Option<String> {
+        use std::os::unix::process::ExitStatusExt;
+        let s = self.process.try_wait().ok()??;
+        Some(s.signal().map_or_else(|| format!("kód {}", s.code().unwrap_or(-1)), |n| format!("jelzés {n}")))
+    }
 }
 
 impl Drop for Child {

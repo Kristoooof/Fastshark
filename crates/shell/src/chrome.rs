@@ -102,6 +102,8 @@ pub struct State<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Trouble<'a> {
+    /// Below the button, for whoever wants to report it.
+    pub why: &'a [String],
     pub title: &'a str,
     pub text: &'a [&'a str],
 }
@@ -612,6 +614,10 @@ impl Chrome {
             self.label(c, fonts, line, Rect { y0: y, y1: y + self.px(22.0), ..r }, t.faint, false);
         }
         self.push_button(c, fonts, t, self.again(), "Újratöltés", true, hover == Hit::Again);
+        for (i, line) in m.why.iter().enumerate() {
+            let y = self.again().y1 + self.px(18.0) + self.px(18.0) * i as i32;
+            self.label(c, fonts, line, Rect { y0: y, y1: y + self.px(18.0), x1: self.width, ..r }, t.faint, false);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
