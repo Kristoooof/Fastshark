@@ -413,10 +413,29 @@ fn tell_slots(vm: &mut Vm) {
     let _ = hook(vm, "slotsLater", &[]);
 }
 
+/// Tells custom elements that they left the document or came into it.
+fn customs_moved(vm: &mut Vm, gone: Vec<NodeId>, came: Vec<NodeId>) {
+    if gone.is_empty() && came.is_empty() {
+        return;
+    }
+    let lists = [gone, came].map(|l| {
+        let all = l.into_iter().map(|n| wrap(vm, n)).collect();
+        Value::Obj(vm.new_array(all))
+    });
+    let _ = hook(vm, "customMoved", &lists);
+}
+
 /// Takes a node out of its place.
 pub fn remove(vm: &mut Vm, id: NodeId) {
+    let custom = take_out(vm, id);
+    customs_moved(vm, custom, Vec::new());
+}
+
+/// The same without telling the custom elements that it returns.
+fn take_out(vm: &mut Vm, id: NodeId) -> Vec<NodeId> {
+    let mut custom = Vec::new();
     let w = world(vm);
-    let Some(parent) = w.doc().parent(id) else { return };
+    let Some(parent) = w.doc().parent(id) else { return custom };
     let around = (w.doc().prev(id), w.doc().next(id));
     let connected = w.is_connected(id);
     super::ranges::node_goes(vm, id, parent);
@@ -434,7 +453,6 @@ pub fn remove(vm: &mut Vm, id: NodeId) {
         w.children_changed(parent, &[]);
         let gone: Vec<NodeId> = std::iter::once(id).chain(w.dom.doc.deep(id)).collect();
         w.nodes_gone(gone);
-        let mut custom = Vec::new();
         let mut sheets = false;
         let mut focus = false;
         let mut slots = false;
@@ -467,10 +485,6 @@ pub fn remove(vm: &mut Vm, id: NodeId) {
             let doc = w.dom.doc.clone();
             w.session.focus(&doc, None);
         }
-        for n in custom {
-            let e = wrap(vm, n);
-            let _ = hook(vm, "customConnected", &[e, Value::Bool(false)]);
-        }
         films.into_iter().for_each(|n| media_changed(vm, n, "out"));
         frames.into_iter().for_each(|n| super::frames::disconnected(vm, n));
         if full {
@@ -479,6 +493,7 @@ pub fn remove(vm: &mut Vm, id: NodeId) {
     }
     tell_slots(vm);
     records(vm, parent, &[], &[id], around);
+    custom
 }
 
 /// Removes all children. Those no script knows about are gone for good.
@@ -566,11 +581,12 @@ pub fn insert(vm: &mut Vm, parent: NodeId, child: NodeId, before: Option<NodeId>
     if all.is_empty() {
         return Ok(());
     }
+    let mut gone = Vec::new();
     if doc.is_fragment(child) {
         all.iter().for_each(|n| world(vm).dom.detach(*n));
         records(vm, child, &[], &all, (None, None));
     } else if doc.parent(child).is_some() {
-        remove(vm, child);
+        gone = take_out(vm, child);
     }
     let w = world(vm);
     let previous = before.map_or_else(|| w.doc().last_child(parent), |b| w.doc().prev(b));
@@ -594,8 +610,10 @@ pub fn insert(vm: &mut Vm, parent: NodeId, child: NodeId, before: Option<NodeId>
     if connected {
         world(vm).changed = true;
         world(vm).children_changed(parent, &all);
-        now_connected(vm, &all)?;
+        now_connected(vm, &all, gone)?;
         tell_slots(vm);
+    } else {
+        customs_moved(vm, gone, Vec::new());
     }
     Ok(())
 }
@@ -606,7 +624,7 @@ pub fn media_changed(vm: &mut Vm, id: NodeId, what: &str) {
     let _ = hook(vm, "mediaChanged", &[e, text_value(what)]);
 }
 
-fn now_connected(vm: &mut Vm, all: &[NodeId]) -> Res<()> {
+fn now_connected(vm: &mut Vm, all: &[NodeId], gone: Vec<NodeId>) -> Res<()> {
     let w = world(vm);
     let (mut custom, mut scripts, mut films, mut styles) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut frames = Vec::new();
@@ -628,10 +646,7 @@ fn now_connected(vm: &mut Vm, all: &[NodeId]) -> Res<()> {
             }
         }
     }
-    for n in custom {
-        let e = wrap(vm, n);
-        hook(vm, "customConnected", &[e, Value::Bool(true)])?;
-    }
+    customs_moved(vm, gone, custom);
     for n in styles {
         let e = wrap(vm, n);
         hook(vm, "sheetReady", &[e])?;

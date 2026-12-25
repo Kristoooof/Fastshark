@@ -2257,7 +2257,13 @@ define('IntersectionObserverEntry', class IntersectionObserverEntry { get inters
 // ---- Custom elements ----
 
 const customs = new Map(), waiting = new Map(), upgrading = [];
-const callback = (e, name, ...args) => { if (typeof e[name] === 'function') try { e[name](...args); } catch (x) { report(x); } };
+// What a class had when it was defined counts, not what it gets later.
+const CALLBACKS = new Map();
+const callback = (e, name, ...args) => { const f = CALLBACKS.get(customs.get(e.localName))?.[name]; if (f) try { f.apply(e, args); } catch (x) { report(x); } };
+// Every element has its own list of what it still has to hear. Whoever changes
+// the document in between tells those that are concerned about all of theirs.
+const owe = (e, ...what) => cached(e, 'owed', () => []).push(what);
+const tellNow = e => { const l = e[CACHE].owed; while (l.length) callback(e, ...l.shift()); };
 const upgrade = (e, c) => {
   if (e[CACHE] && e[CACHE].upgraded) return;
   cached(e, 'upgraded', () => true);
@@ -2274,6 +2280,7 @@ class CustomElementRegistry {
     if (customs.has(name)) throw new DOMException(`the name "${name}" has already been used with this registry`, 'NotSupportedError');
     if (o && o.extends) return;
     customs.set(name, c);
+    const all = {}; for (const k of ['connectedCallback', 'disconnectedCallback', 'attributeChangedCallback']) { const f = c.prototype[k]; if (typeof f === 'function') all[k] = f; } CALLBACKS.set(c, all);
     $.custom(name, c.prototype, [...(c.observedAttributes || [])]);
     for (const e of $.deepTags(doc, name)) { upgrade(e, c); if (e.isConnected) callback(e, 'connectedCallback'); }
     const w = waiting.get(name);
@@ -2285,8 +2292,13 @@ class CustomElementRegistry {
   upgrade(root) { for (const [n, c] of customs) for (const e of $.deepTags(root, n)) upgrade(e, c); const c = customs.get(root.localName); if (c) upgrade(root, c); }
 }
 $.customCreated = e => { const c = customs.get(e.localName); if (c) upgrade(e, c); };
-$.customConnected = (e, on) => { const c = customs.get(e.localName); if (c) { upgrade(e, c); callback(e, on ? 'connectedCallback' : 'disconnectedCallback'); } };
-$.customAttribute = (e, name, old, value) => { if (e[CACHE] && e[CACHE].upgraded) callback(e, 'attributeChangedCallback', name, old, value, null); };
+$.customMoved = (gone, came) => {
+  for (const e of gone) if (e[CACHE] && e[CACHE].upgraded) owe(e, 'disconnectedCallback');
+  for (const e of came) owe(e, 'connectedCallback');
+  for (const e of gone) if (e[CACHE] && e[CACHE].owed) tellNow(e);
+  for (const e of came) { upgrade(e, customs.get(e.localName)); tellNow(e); }
+};
+$.customAttribute = (e, name, old, value) => { if (e[CACHE] && e[CACHE].upgraded) { owe(e, 'attributeChangedCallback', name, old, value, null); tellNow(e); } };
 expose(CustomElementRegistry);
 define('customElements', new CustomElementRegistry());
 

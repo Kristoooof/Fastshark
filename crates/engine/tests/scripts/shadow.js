@@ -41,3 +41,14 @@ check('dialogs', () => {
   const out = [], d = document.createElement('dialog'), tried = f => { try { f(); out.push('ok'); } catch (e) { out.push(e.name); } };
   tried(() => d.showModal()); document.body.append(d); tried(() => d.showModal()); tried(() => d.showModal()); tried(() => d.show()); d.close(); tried(() => d.show()); tried(() => d.showModal()); out.push(d.closedBy); d.closedBy = 'any'; out.push(d.getAttribute('closedby'), d.closedBy); d.requestClose('q'); out.push(d.open, d.returnValue); d.remove(); return out;
 });
+check('reactions', () => {
+  const out = [], note = (e, w) => out.push(w + ' ' + e.id + ' ' + e.isConnected + ' ' + (e.parentNode ? e.parentNode.id || e.parentNode.nodeName : '-'));
+  class In extends HTMLElement { connectedCallback() { note(this, 'in'); } disconnectedCallback() { note(this, 'out'); } }
+  customElements.define('re-in', In);
+  customElements.define('re-out', class extends HTMLElement { connectedCallback() { note(this, 'in'); if (this.done) return; this.done = true; const d = document.createElement('div'); d.id = 'made'; for (const c of [...this.children]) d.append(c); this.append(d); } disconnectedCallback() { note(this, 'out'); } });
+  In.prototype.connectedCallback = () => out.push('too late');
+  const h = document.createElement('div'); h.innerHTML = '<re-out id=a><re-in id=b></re-in><re-in id=c></re-in></re-out>'; out.push('before'); document.body.append(h);
+  out.push('move'); const m = h.querySelector('#made'); h.append(m); out.push('one'); m.append(m.firstChild); out.push('gone'); h.remove();
+  out.push('fragment'); const f = document.createDocumentFragment(); f.append(m); document.body.append(f); m.remove();
+  return out;
+});
