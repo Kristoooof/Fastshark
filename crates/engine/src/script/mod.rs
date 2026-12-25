@@ -12,6 +12,7 @@ pub use load::{Preloaded, preload};
 mod media;
 mod motion;
 mod nodes;
+mod pack;
 pub mod storage;
 mod style;
 #[cfg(test)]
@@ -24,7 +25,7 @@ use crate::dom::{Document, DomBuilder, NodeId};
 use crate::image::ImageData;
 use crate::layout::{Area, Kept, Scrolls, image_source};
 use crate::motion::Animator;
-use crate::net::Fetched;
+use crate::net::Flow;
 use crate::page::{Engine, Navigation, Page, Sheets, View, Wanted, resolve};
 use crate::session::{Effect, Key, Modifiers, Session};
 use crate::socket;
@@ -255,9 +256,10 @@ pub(crate) enum Msg {
         key: u64,
         sheets: Option<Sheets>,
     },
-    Fetched {
+    /// A part of an answer; `None` at the end.
+    Flow {
         id: u64,
-        result: Result<Fetched, String>,
+        part: Result<Option<Flow>, String>,
     },
     Images,
     /// A message of a script in another thread.
@@ -388,7 +390,7 @@ pub(crate) struct World {
     wants_frame: bool,
     next_frame: Instant,
     started: Instant,
-    requests: HashMap<u64, usize>,
+    requests: HashMap<u64, host::Asked>,
     /// Pictures whose `load` event was sent, with their address.
     images: HashMap<NodeId, Arc<str>>,
     loading_images: usize,
@@ -398,6 +400,9 @@ pub(crate) struct World {
     films: HashMap<NodeId, media::Film>,
     /// The user has clicked or typed here, or came by a link.
     active: bool,
+    packers: std::collections::BTreeMap<u64, pack::Packer>,
+    /// Of texts that arrive in parts.
+    decoders: std::collections::BTreeMap<u64, encoding_rs::Decoder>,
     /// When the user did so last.
     acted: Option<Instant>,
     /// An element covers the page.
@@ -549,6 +554,8 @@ fn run(
         canvases: HashMap::new(),
         films: HashMap::new(),
         active: setup.history > 1,
+        packers: Default::default(),
+        decoders: Default::default(),
         acted: None,
         full: false,
         pressed: None,
@@ -1491,16 +1498,7 @@ fn receive(vm: &mut Vm, m: Msg) {
                 });
             }
         }
-        Msg::Fetched { id, result } => {
-            if let Some(f) = world(vm).requests.remove(&id) {
-                let callback = vm.held.get(f).cloned().flatten().unwrap_or(Value::Undefined);
-                vm.enter(|vm| {
-                    vm.release(f);
-                    let args = host::answer(vm, result);
-                    call_back(vm, &callback, &args);
-                });
-            }
-        }
+        Msg::Flow { id, part } => host::flowed(vm, id, part),
         Msg::Packed(to, bytes) => vm.enter(|vm| {
             let args = worker::arguments(vm, to, bytes);
             if let Err(e) = hook(vm, "received", &args) {

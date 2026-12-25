@@ -8,9 +8,11 @@ use crate::socket::{Connect, Line, Listener};
 use crate::time;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::io::Read;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::task::Poll;
+use std::time::{Duration, Instant};
 use url::Url;
 
 /// Larger responses are refused instead of filling the memory.
@@ -100,7 +102,8 @@ impl Transport {
 /// reach the network or any file; the browser does it for them.
 pub trait Remote: Send + Sync {
     fn get(&self, r: &Request) -> Result<Response, Error>;
-    fn fetch(&self, f: &Fetch) -> Result<Fetched, String>;
+    /// As `Net::fetch`.
+    fn fetch(&self, f: &Fetch, sink: &mut Sink) -> Result<(), String>;
     fn cookies(&self, url: &Url) -> String;
     fn set_cookie(&self, text: &str, url: &Url);
     fn connect(&self, c: Connect, on: Listener) -> Box<dyn Line>;
@@ -120,22 +123,99 @@ pub struct Net {
     pub language: Option<String>,
     pub requests: AtomicU64,
     pub bytes: AtomicU64,
+    permissions: Mutex<std::collections::HashMap<String, Permission>>,
 }
+
+/// What arrives for a request of a script, one after the other.
+pub enum Flow {
+    /// Everything but the body.
+    Head(Box<Fetched>),
+    Data(Vec<u8>),
+}
+
+/// Takes what arrives. It may take its time, which slows the server down, and
+/// says whether it wants more.
+pub type Sink<'a> = dyn FnMut(Flow) -> bool + 'a;
+
+/// Stops a request from another thread.
+#[derive(Clone, Default)]
+pub struct Brake(Arc<BrakeState>);
+
+#[derive(Default)]
+struct BrakeState {
+    pulled: AtomicBool,
+    told: tokio::sync::Notify,
+    also: Mutex<Vec<Box<dyn Fn() + Send>>>,
+}
+
+impl Brake {
+    pub fn pull(&self) {
+        self.0.pulled.store(true, Ordering::SeqCst);
+        self.0.told.notify_one();
+        let also = std::mem::take(&mut *self.0.also.lock().unwrap_or_else(PoisonError::into_inner));
+        also.iter().for_each(|f| f());
+    }
+
+    pub fn is_pulled(&self) -> bool {
+        self.0.pulled.load(Ordering::SeqCst)
+    }
+
+    /// Does this as well when it is pulled, or now if that has happened.
+    pub fn also(&self, f: impl Fn() + Send + 'static) {
+        self.0.also.lock().unwrap_or_else(PoisonError::into_inner).push(Box::new(f));
+        if self.is_pulled() {
+            self.pull();
+        }
+    }
+
+    /// What comes out of `f`, unless this is pulled before.
+    async fn or<T>(&self, f: impl Future<Output = T>) -> Option<T> {
+        let stop = async {
+            while !self.is_pulled() {
+                self.0.told.notified().await;
+            }
+        };
+        let (mut f, mut stop) = (pin!(f), pin!(stop));
+        std::future::poll_fn(|cx| match f.as_mut().poll(cx) {
+            Poll::Ready(v) => Poll::Ready(Some(v)),
+            Poll::Pending => stop.as_mut().poll(cx).map(|()| None),
+        })
+        .await
+    }
+}
+
+/// The end of a request that nobody wants any more.
+pub const STOPPED: &str = "megszakítva";
 
 /// A body as it arrives.
 struct Body {
     response: reqwest::Response,
+    brake: Brake,
     handle: tokio::runtime::Handle,
     rest: bytes::Bytes,
+}
+
+impl Body {
+    /// The next part, `None` at the end.
+    fn next(&mut self) -> std::io::Result<Option<bytes::Bytes>> {
+        if !self.rest.is_empty() {
+            return Ok(Some(std::mem::take(&mut self.rest)));
+        }
+        let next = self.handle.block_on(self.brake.or(self.response.chunk()));
+        match next {
+            Some(Ok(b)) => Ok(b),
+            Some(Err(e)) => Err(std::io::Error::other(explain(&e))),
+            None => Err(std::io::Error::other(STOPPED)),
+        }
+    }
 }
 
 impl Read for Body {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         while self.rest.is_empty() {
-            match self.handle.block_on(async { self.response.chunk().await }) {
-                Ok(Some(b)) => self.rest = b,
-                Ok(None) => return Ok(0),
-                Err(e) => return Err(std::io::Error::other(explain(&e))),
+            match self.next()? {
+                Some(b) => self.rest = b,
+                None => return Ok(0),
             }
         }
         let n = out.len().min(self.rest.len());
@@ -161,6 +241,72 @@ pub enum Credentials {
     Include,
 }
 
+/// What a script wants to happen when the answer is somewhere else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Redirect {
+    #[default]
+    Follow,
+    Error,
+    /// It only learns that there was one.
+    Manual,
+}
+
+/// How much a script wants to do with the cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CacheMode {
+    #[default]
+    Default,
+    NoStore,
+    Reload,
+    NoCache,
+    ForceCache,
+    OnlyIfCached,
+}
+
+/// How much of its address a page tells to others.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReferrerPolicy {
+    NoReferrer,
+    NoReferrerWhenDowngrade,
+    SameOrigin,
+    Origin,
+    StrictOrigin,
+    OriginWhenCrossOrigin,
+    #[default]
+    StrictOriginWhenCrossOrigin,
+    UnsafeUrl,
+}
+
+impl ReferrerPolicy {
+    pub fn parse(s: &str) -> Option<ReferrerPolicy> {
+        use ReferrerPolicy as P;
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "no-referrer" => P::NoReferrer,
+            "no-referrer-when-downgrade" => P::NoReferrerWhenDowngrade,
+            "same-origin" => P::SameOrigin,
+            "origin" => P::Origin,
+            "strict-origin" => P::StrictOrigin,
+            "origin-when-cross-origin" => P::OriginWhenCrossOrigin,
+            "strict-origin-when-cross-origin" => P::StrictOriginWhenCrossOrigin,
+            "unsafe-url" => P::UnsafeUrl,
+            _ => return None,
+        })
+    }
+}
+
+/// The finer wishes of a script.
+#[derive(Clone, Debug, Default)]
+pub struct Manner {
+    pub redirect: Redirect,
+    pub cache: CacheMode,
+    pub policy: ReferrerPolicy,
+    /// Another address of the same origin to name instead of the page.
+    pub referrer: Option<Url>,
+    pub no_referrer: bool,
+    /// Other sites are asked for permission in any case.
+    pub asks: bool,
+}
+
 /// A request made by a script.
 pub struct Fetch<'a> {
     pub url: Url,
@@ -173,7 +319,8 @@ pub struct Fetch<'a> {
     /// The page of the script.
     pub page: &'a Url,
     pub partition: &'a str,
-    pub reload: bool,
+    pub manner: Manner,
+    pub brake: Brake,
 }
 
 pub struct Fetched {
@@ -183,8 +330,39 @@ pub struct Fetched {
     pub status_text: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
-    /// The script must not see anything of the answer.
-    pub opaque: bool,
+    pub kind: Answered,
+}
+
+/// How much a script may see of an answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Answered {
+    #[default]
+    Basic,
+    /// Another site allows it.
+    Cors,
+    /// Nothing at all.
+    Opaque,
+    /// Only that there was a redirect.
+    Redirect,
+}
+
+/// What another site has allowed for a while.
+struct Permission {
+    until: Instant,
+    methods: Vec<String>,
+    headers: Vec<String>,
+    with_cookies: bool,
+}
+
+impl Permission {
+    fn covers(&self, method: &str, names: &[&str]) -> bool {
+        let any = |l: &[String]| !self.with_cookies && l.iter().any(|x| x == "*");
+        let method_ok = matches!(method, "GET" | "HEAD" | "POST") || any(&self.methods);
+        (method_ok || self.methods.iter().any(|m| m == method))
+            && names.iter().all(|n| {
+                *n != "authorization" && any(&self.headers) || self.headers.iter().any(|h| h.eq_ignore_ascii_case(n))
+            })
+    }
 }
 
 impl Net {
@@ -283,11 +461,20 @@ impl Net {
             if r.kind == Kind::Document && is_file(&content_type, &header("content-disposition"), status) {
                 let name = file_name(&header("content-disposition"), &url);
                 let total = res.content_length();
-                let body = Body { response: res, handle: transport.runtime.handle().clone(), rest: Default::default() };
+                let body = Body {
+                    response: res,
+                    brake: Brake::default(),
+                    handle: transport.runtime.handle().clone(),
+                    rest: Default::default(),
+                };
                 return Err(Error::Download(self.downloads.start(url, &name, total, body)?));
             }
-            let body =
-                read(Body { response: res, handle: transport.runtime.handle().clone(), rest: Default::default() })?;
+            let body = read(Body {
+                response: res,
+                handle: transport.runtime.handle().clone(),
+                brake: Brake::default(),
+                rest: Default::default(),
+            })?;
             let e =
                 Entry { fresh_until, etag: header("etag"), last_modified: header("last-modified"), content_type, body };
             let useful = e.fresh_until > time::now() || !e.etag.is_empty() || !e.last_modified.is_empty();
@@ -337,7 +524,7 @@ impl Net {
         set("accept", accept);
         set("accept-language", self.language.as_deref().unwrap_or_default());
         set("cookie", &self.cookies.header(url, from).unwrap_or_default());
-        set("referer", &r.referrer.and_then(|f| referer(f, url)).unwrap_or_default());
+        set("referer", &r.referrer.and_then(|f| referer(f, url, Default::default())).unwrap_or_default());
         if let Some(e) = cached {
             set("if-none-match", &e.etag);
             set("if-modified-since", &e.last_modified);
@@ -384,10 +571,19 @@ fn is_forbidden(name: &str) -> bool {
 }
 
 /// Headers that need no permission from another site.
+fn is_unsafe(b: u8) -> bool {
+    b < 0x20 && b != b'\t' || b"\"():<>?@[\\]{}\x7F".contains(&b)
+}
+
+/// Whether a page may send this to any site without asking first.
 fn is_simple(name: &str, value: &str) -> bool {
     match name {
-        "accept" | "accept-language" | "content-language" => value.len() <= 128,
-        "content-type" => {
+        _ if value.len() > 128 => false,
+        "accept" => !value.bytes().any(is_unsafe),
+        "accept-language" | "content-language" => {
+            value.bytes().all(|b| b.is_ascii_alphanumeric() || b" *,-.;=".contains(&b))
+        }
+        "content-type" if !value.bytes().any(is_unsafe) => {
             let mime = value.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
             matches!(mime.as_str(), "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain")
         }
@@ -401,7 +597,9 @@ pub(crate) fn header_of(h: &HeaderMap, name: &str) -> String {
 
 /// Whether the other site lets the page see its answer.
 fn allows(h: &HeaderMap, origin: &str, with_cookies: bool) -> bool {
-    let allowed = header_of(h, "access-control-allow-origin");
+    let mut all = h.get_all("access-control-allow-origin").iter();
+    let (Some(allowed), None) = (all.next(), all.next()) else { return false };
+    let allowed = String::from_utf8_lossy(allowed.as_bytes());
     let allowed = allowed.trim();
     if with_cookies {
         return allowed == origin && header_of(h, "access-control-allow-credentials").trim() == "true";
@@ -451,7 +649,7 @@ impl Net {
                 ("accept-encoding", "identity".into()),
                 ("accept-language", self.language.clone().unwrap_or_default()),
                 ("cookie", self.cookies.header(&url, origin).unwrap_or_default()),
-                ("referer", referer(page, &url).unwrap_or_default()),
+                ("referer", referer(page, &url, Default::default()).unwrap_or_default()),
             ];
             for (n, v) in all {
                 if !v.is_empty()
@@ -479,7 +677,12 @@ impl Net {
                     return Ok(Piece { bytes: Default::default(), whole: false, total });
                 }
                 200 | 206 => {
-                    let body = Body { response: res, handle: t.runtime.handle().clone(), rest: Default::default() };
+                    let body = Body {
+                        response: res,
+                        brake: Brake::default(),
+                        handle: t.runtime.handle().clone(),
+                        rest: Default::default(),
+                    };
                     let bytes = read(body)?;
                     self.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                     let total = total(&header_of(&head, "content-range"));
@@ -491,24 +694,49 @@ impl Net {
         Err("túl sok átirányítás".into())
     }
 
+    /// The same as `fetch`, all at once.
+    pub fn fetch_whole(&self, f: &Fetch) -> Result<Fetched, String> {
+        let (mut head, mut body) = (None, Vec::new());
+        self.fetch(f, &mut |part| {
+            match part {
+                Flow::Head(h) => head = Some(h),
+                Flow::Data(d) => body.extend_from_slice(&d),
+            }
+            body.len() as u64 <= MAX_BODY
+        })?;
+        if body.len() as u64 > MAX_BODY {
+            return Err("túl nagy fájl".into());
+        }
+        let head = head.ok_or("nem jött válasz")?;
+        Ok(Fetched { body, ..*head })
+    }
+
     /// Requests of scripts, under the rules for talking to other sites.
-    pub fn fetch(&self, f: &Fetch) -> Result<Fetched, String> {
+    /// An error may also come after a part of the body.
+    pub fn fetch(&self, f: &Fetch, sink: &mut Sink) -> Result<(), String> {
+        let mut whole = |mut r: Fetched| {
+            let body = std::mem::take(&mut r.body);
+            if sink(Flow::Head(Box::new(r))) && !body.is_empty() {
+                sink(Flow::Data(body));
+            }
+            Ok(())
+        };
         let mut url = f.url.clone();
         url.set_fragment(None);
         if url.scheme() == "data" {
             let r = data(&url).ok_or("hibás data: cím")?;
-            return Ok(Fetched {
+            return whole(Fetched {
                 url,
                 redirected: false,
                 status: 200,
                 status_text: "OK".into(),
                 headers: vec![("content-type".into(), r.content_type)],
                 body: r.body,
-                opaque: false,
+                kind: Answered::Basic,
             });
         }
         if let Some(remote) = &self.remote {
-            return remote.fetch(f);
+            return remote.fetch(f, sink);
         }
         let mut origin = f.page.origin().ascii_serialization();
         let (mut method, mut body) = (f.method.clone(), f.body.clone());
@@ -520,9 +748,13 @@ impl Net {
             .collect();
         // Once another site was involved, the answers of the own one need a permission too.
         let mut left = false;
-        for hop in 0..20 {
+        let mode = f.manner.cache;
+        let mut policy_now = f.manner.policy;
+        let from = f.manner.referrer.as_ref().filter(|r| r.origin() == f.page.origin()).unwrap_or(f.page);
+        let from = (!f.manner.no_referrer).then_some(from);
+        for hop in 0..21 {
             if !matches!(url.scheme(), "http" | "https") {
-                return Err(format!("nem támogatott protokoll: {}", url.scheme()));
+                return Err(format!("tilos: nem támogatott protokoll: {}", url.scheme()));
             }
             if f.page.scheme() == "https" && url.scheme() == "http" {
                 url.set_scheme("https").map_err(|()| "titkosítatlan cím")?;
@@ -534,17 +766,25 @@ impl Net {
                 Credentials::SameOrigin => same,
                 Credentials::Include => true,
             };
-            let simple =
-                matches!(method.as_str(), "GET" | "HEAD" | "POST") && headers.iter().all(|(n, v)| is_simple(n, v));
-            if !same && !simple {
+            let simple = matches!(method.as_str(), "GET" | "HEAD" | "POST") && are_simple(&headers);
+            if !same && !f.cors && f.manner.redirect != Redirect::Follow {
+                return Err("tilos: átirányítás".into());
+            }
+            if !same && f.cors && hop > 0 && !(url.username().is_empty() && url.password().is_none()) {
+                return Err("tilos: név és jelszó a címben".into());
+            }
+            let named = from.and_then(|p| referer(p, &url, policy_now));
+            if !same && (!simple || f.manner.asks) {
                 if !f.cors {
-                    return Err("ehhez a másik webhely engedélye kellene".into());
+                    return Err("tilos: ehhez a másik webhely engedélye kellene".into());
                 }
-                self.ask_permission(&url, &origin, &method, &headers, with_cookies)?;
+                self.ask_permission(&url, &origin, &method, &headers, with_cookies, f.partition, named.as_deref())?;
             }
             // Answers for other origins carry their permission in headers that the cache does not keep.
             let cache = self.cache.as_ref().filter(|_| same && with_cookies && method == "GET" && headers.is_empty());
-            let cached = cache.and_then(|c| c.get(f.partition, url.as_str())).filter(|_| !f.reload);
+            let may_read = !matches!(mode, CacheMode::NoStore | CacheMode::Reload);
+            let cached = cache.and_then(|c| c.get(f.partition, url.as_str())).filter(|_| may_read);
+            let any = matches!(mode, CacheMode::ForceCache | CacheMode::OnlyIfCached);
             let from_cache = |e: Entry, url: Url| Fetched {
                 url,
                 redirected: hop > 0,
@@ -556,16 +796,23 @@ impl Net {
                     ("last-modified".into(), e.last_modified),
                 ],
                 body: e.body,
-                opaque: false,
+                kind: Answered::Basic,
             };
-            if let Some(e) = cached.as_ref().filter(|e| e.fresh_until > time::now()) {
-                return Ok(from_cache(e.clone(), url));
+            let fresh = |e: &&Entry| any || mode != CacheMode::NoCache && e.fresh_until > time::now();
+            if let Some(e) = cached.as_ref().filter(fresh) {
+                return whole(from_cache(e.clone(), url));
             }
+            if mode == CacheMode::OnlyIfCached {
+                return Err("nincs a gyorsítótárban".into());
+            }
+            // Those of the browser itself are left out if there is nothing to say.
+            const OWN: &[&str] =
+                &["accept-language", "referer", "origin", "cookie", "if-none-match", "if-modified-since"];
             let mut all = HeaderMap::new();
             let mut set = |name: &str, value: &str| {
                 if let (Ok(n), Ok(v)) =
-                    (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_bytes(value.as_bytes()))
-                    && !value.is_empty()
+                    (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_bytes(&header_bytes(value)))
+                    && (!value.is_empty() || !OWN.contains(&name))
                 {
                     all.insert(n, v);
                 }
@@ -573,7 +820,7 @@ impl Net {
             set("accept", "*/*");
             set("accept-language", self.language.as_deref().unwrap_or_default());
             headers.iter().for_each(|(n, v)| set(n, v));
-            set("referer", &referer(f.page, &url).unwrap_or_default());
+            set("referer", &named.unwrap_or_default());
             if !same || !matches!(method.as_str(), "GET" | "HEAD") {
                 set("origin", &origin);
             }
@@ -591,20 +838,46 @@ impl Net {
             let mut request = t.client.request(verb, url.clone()).headers(all);
             if let Some(b) = &body {
                 request = request.body(b.clone());
+            } else if matches!(method.as_str(), "POST" | "PUT") {
+                request = request.header("content-length", "0");
             }
-            let res = t.runtime.block_on(async { request.send().await }).map_err(|e| explain(&e))?;
+            let res = t.runtime.block_on(async { f.brake.or(request.send()).await });
+            let res = res.ok_or(STOPPED)?.map_err(|e| explain(&e))?;
             self.requests.fetch_add(1, Ordering::Relaxed);
             let status = res.status();
             let head = res.headers().clone();
+            let reason = match res.extensions().get::<hyper::ext::ReasonPhrase>() {
+                Some(r) => r.as_bytes().iter().map(|b| char::from(*b)).collect(),
+                None => status.canonical_reason().unwrap_or_default().to_string(),
+            };
             if with_cookies {
                 for c in head.get_all("set-cookie") {
                     self.cookies.set(&String::from_utf8_lossy(c.as_bytes()), &url, f.partition);
                 }
             }
             if !same && f.cors && !allows(&head, &origin, with_cookies) {
-                return Err("a másik webhely nem engedi, hogy ez az oldal lássa a válaszát".into());
+                return Err("tilos: a másik webhely nem engedi, hogy ez az oldal lássa a válaszát".into());
             }
             if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) && head.contains_key("location") {
+                match f.manner.redirect {
+                    Redirect::Follow => {}
+                    Redirect::Error => return Err("tilos: átirányítás".into()),
+                    Redirect::Manual => {
+                        return whole(Fetched {
+                            url,
+                            redirected: false,
+                            status: 0,
+                            status_text: String::new(),
+                            headers: Vec::new(),
+                            body: Vec::new(),
+                            kind: Answered::Redirect,
+                        });
+                    }
+                }
+                let told = header_of(&head, "referrer-policy");
+                if let Some(p) = told.split(',').filter_map(ReferrerPolicy::parse).next_back() {
+                    policy_now = p;
+                }
                 let next = url.join(header_of(&head, "location").trim()).map_err(|e| e.to_string())?;
                 if next.origin() != url.origin() {
                     // The next site must not learn secrets meant for this one.
@@ -613,8 +886,8 @@ impl Net {
                         origin = "null".into();
                     }
                 }
-                let to_get =
-                    status == 303 && method != "HEAD" || matches!(status.as_u16(), 301 | 302) && method == "POST";
+                let to_get = status == 303 && !matches!(method.as_str(), "GET" | "HEAD")
+                    || matches!(status.as_u16(), 301 | 302) && method == "POST";
                 if to_get {
                     (method, body) = ("GET".into(), None);
                     headers.retain(|(n, _)| !n.starts_with("content-"));
@@ -633,24 +906,7 @@ impl Net {
             if let (304, Some(mut e), Some(cache)) = (status.as_u16(), cached, cache) {
                 e.fresh_until = fresh_until;
                 cache.put(f.partition, url.as_str(), &e);
-                return Ok(from_cache(e, url));
-            }
-            let body = read(Body { response: res, handle, rest: Default::default() })?;
-            self.bytes.fetch_add(body.len() as u64, Ordering::Relaxed);
-            if let Some(cache) = cache
-                && status == 200
-                && p.store
-            {
-                let e = Entry {
-                    fresh_until,
-                    etag: header_of(&head, "etag"),
-                    last_modified: header_of(&head, "last-modified"),
-                    content_type: header_of(&head, "content-type"),
-                    body: body.clone(),
-                };
-                if fresh_until > time::now() || !e.etag.is_empty() || !e.last_modified.is_empty() {
-                    cache.put(f.partition, url.as_str(), &e);
-                }
+                return whole(from_cache(e, url));
             }
             let exposed = header_of(&head, "access-control-expose-headers").to_ascii_lowercase();
             let exposed: Vec<&str> = exposed.split(',').map(str::trim).collect();
@@ -661,24 +917,61 @@ impl Net {
                     && (same || basic || exposed.contains(&n) || !with_cookies && exposed.contains(&"*"))
             };
             let opaque = !same && !f.cors;
-            return Ok(Fetched {
-                url,
+            let head_only = Fetched {
+                url: url.clone(),
                 redirected: hop > 0,
                 status: if opaque { 0 } else { status.as_u16() },
-                status_text: status.canonical_reason().unwrap_or_default().into(),
+                status_text: reason,
                 headers: head
                     .iter()
                     .filter(|(n, _)| !opaque && visible(n.as_str()))
-                    .map(|(n, v)| (n.to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
+                    .map(|(n, v)| (n.to_string(), v.as_bytes().iter().map(|b| char::from(*b)).collect()))
                     .collect(),
-                body: if opaque { Vec::new() } else { body },
-                opaque,
-            });
+                body: Vec::new(),
+                kind: match () {
+                    () if opaque => Answered::Opaque,
+                    () if same => Answered::Basic,
+                    () => Answered::Cors,
+                },
+            };
+            if !sink(Flow::Head(Box::new(head_only))) {
+                return Ok(());
+            }
+            // A copy for the cache is made on the way.
+            let mut copy =
+                cache.filter(|_| status == 200 && p.store && mode != CacheMode::NoStore).map(|c| (c, Vec::new()));
+            let mut body = Body { response: res, brake: f.brake.clone(), handle, rest: Default::default() };
+            while let Some(b) = body.next().map_err(|e| e.to_string())? {
+                self.bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
+                if let Some((_, all)) = &mut copy {
+                    all.extend_from_slice(&b);
+                    if all.len() as u64 > MAX_BODY {
+                        copy = None;
+                    }
+                }
+                if !opaque && !sink(Flow::Data(b.into())) {
+                    return Ok(());
+                }
+            }
+            if let Some((cache, body)) = copy {
+                let e = Entry {
+                    fresh_until,
+                    etag: header_of(&head, "etag"),
+                    last_modified: header_of(&head, "last-modified"),
+                    content_type: header_of(&head, "content-type"),
+                    body,
+                };
+                if fresh_until > time::now() || !e.etag.is_empty() || !e.last_modified.is_empty() {
+                    cache.put(f.partition, url.as_str(), &e);
+                }
+            }
+            return Ok(());
         }
         Err("túl sok átirányítás".into())
     }
 
     /// Asks another site whether it wants to get such a request at all.
+    #[allow(clippy::too_many_arguments)]
     fn ask_permission(
         &self,
         url: &Url,
@@ -686,13 +979,34 @@ impl Net {
         method: &str,
         headers: &[(String, String)],
         with_cookies: bool,
+        partition: &str,
+        referrer: Option<&str>,
     ) -> Result<(), String> {
-        let mut names: Vec<&str> = headers.iter().filter(|(n, v)| !is_simple(n, v)).map(|(n, _)| n.as_str()).collect();
+        const NO: &str = "tilos: a másik webhely nem engedélyezi ezt a kérést";
+        // Many short values together are no longer harmless.
+        let large = headers.iter().filter(|(n, v)| is_simple(n, v)).map(|(_, v)| v.len()).sum::<usize>() > 1024;
+        let mut names: Vec<&str> =
+            headers.iter().filter(|(n, v)| large || !is_simple(n, v)).map(|(n, _)| n.as_str()).collect();
         names.sort_unstable();
+        names.dedup();
+        let key = format!("{partition}\n{origin}\n{with_cookies}\n{url}");
+        {
+            let mut all = self.permissions.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            all.retain(|_, p| p.until > now);
+            if all.get(&key).is_some_and(|p| p.covers(method, &names)) {
+                return Ok(());
+            }
+        }
         let mut all = HeaderMap::new();
         let list = names.join(",");
-        let pairs =
-            [("origin", origin), ("access-control-request-method", method), ("access-control-request-headers", &list)];
+        let pairs = [
+            ("accept", "*/*"),
+            ("origin", origin),
+            ("referer", referrer.unwrap_or_default()),
+            ("access-control-request-method", method),
+            ("access-control-request-headers", &list),
+        ];
         for (n, v) in pairs {
             if let Ok(v) = HeaderValue::from_str(v)
                 && !v.is_empty()
@@ -704,16 +1018,40 @@ impl Net {
         let request = t.client.request(reqwest::Method::OPTIONS, url.clone()).headers(all);
         let res = t.runtime.block_on(async { request.send().await }).map_err(|e| explain(&e))?;
         let h = res.headers();
-        let lists = |name: &str, what: &str| {
-            let v = header_of(h, name).to_ascii_lowercase();
-            v.split(',').map(str::trim).any(|x| x == what.to_ascii_lowercase() || x == "*" && !with_cookies)
+        // A list with something odd in it means nothing.
+        let list = |name: &str| -> Option<Vec<String>> {
+            let all: Vec<String> = h.get_all(name).iter().map(header_text).collect();
+            let all = all.join(",");
+            let parts = all.split(',').map(str::trim).filter(|p| !p.is_empty());
+            parts.map(|p| HeaderName::from_bytes(p.as_bytes()).ok().map(|_| p.to_string())).collect()
         };
-        let ok = res.status().is_success()
-            && allows(h, origin, with_cookies)
-            && (matches!(method, "GET" | "HEAD" | "POST") || lists("access-control-allow-methods", method))
-            && names.iter().all(|n| lists("access-control-allow-headers", n));
-        if ok { Ok(()) } else { Err("a másik webhely nem engedélyezi ezt a kérést".into()) }
+        let (methods, allowed) = (list("access-control-allow-methods"), list("access-control-allow-headers"));
+        let (Some(methods), Some(allowed)) = (methods, allowed) else { return Err(NO.into()) };
+        let seconds = header_of(h, "access-control-max-age").trim().parse().unwrap_or(5).min(7200);
+        let until = Instant::now() + Duration::from_secs(seconds);
+        let p = Permission { until, methods, headers: allowed, with_cookies };
+        if !res.status().is_success() || !allows(h, origin, with_cookies) || !p.covers(method, &names) {
+            return Err(NO.into());
+        }
+        let mut all = self.permissions.lock().unwrap_or_else(PoisonError::into_inner);
+        if seconds > 0 && all.len() < 1000 {
+            all.insert(key, p);
+        }
+        Ok(())
     }
+}
+
+fn header_text(v: &HeaderValue) -> String {
+    String::from_utf8_lossy(v.as_bytes()).into_owned()
+}
+
+fn are_simple(headers: &[(String, String)]) -> bool {
+    headers.iter().all(|(n, v)| is_simple(n, v)) && headers.iter().map(|(_, v)| v.len()).sum::<usize>() <= 1024
+}
+
+/// Scripts see every byte of a header as a character.
+fn header_bytes(v: &str) -> Vec<u8> {
+    v.chars().map(|c| u8::try_from(c).ok()).collect::<Option<_>>().unwrap_or_else(|| v.into())
 }
 
 pub fn user_agent() -> String {
@@ -747,6 +1085,8 @@ fn start() -> Result<Transport, String> {
         // Redirects are followed here, because each step has its own cookies.
         .redirect(reqwest::redirect::Policy::none())
         .referer(false)
+        // As everybody writes them; not all servers take them otherwise.
+        .http1_title_case_headers()
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(45))
         .pool_max_idle_per_host(6)
@@ -778,20 +1118,30 @@ fn answer(r: &Request, mut url: Url, status: u16, e: Entry) -> Response {
     }
 }
 
-/// The page tells its full address to its own site only, others learn just
-/// the origin, and nothing goes from encrypted pages to unencrypted ones.
-fn referer(from: &Url, to: &Url) -> Option<String> {
-    if !matches!(from.scheme(), "http" | "https") || from.scheme() == "https" && to.scheme() != "https" {
+/// What a page tells about where a request comes from.
+fn referer(from: &Url, to: &Url, policy: ReferrerPolicy) -> Option<String> {
+    use ReferrerPolicy as P;
+    if !matches!(from.scheme(), "http" | "https") {
         return None;
     }
-    if from.origin() != to.origin() {
-        return Some(from.origin().ascii_serialization() + "/");
+    let same = from.origin() == to.origin();
+    let downgrade = from.scheme() == "https" && to.scheme() != "https";
+    let origin = || Some(from.origin().ascii_serialization() + "/");
+    let whole = || {
+        let mut f = from.clone();
+        f.set_fragment(None);
+        let _ = f.set_username("");
+        let _ = f.set_password(None);
+        if f.as_str().len() > 4096 { origin() } else { Some(f.into()) }
+    };
+    match policy {
+        P::NoReferrer => None,
+        P::NoReferrerWhenDowngrade | P::StrictOriginWhenCrossOrigin | P::StrictOrigin if downgrade => None,
+        P::Origin | P::StrictOrigin => origin(),
+        P::SameOrigin if !same => None,
+        P::OriginWhenCrossOrigin | P::StrictOriginWhenCrossOrigin if !same => origin(),
+        _ => whole(),
     }
-    let mut f = from.clone();
-    f.set_fragment(None);
-    let _ = f.set_username("");
-    let _ = f.set_password(None);
-    Some(f.into())
 }
 
 fn is_file(content_type: &str, disposition: &str, status: u16) -> bool {
@@ -924,7 +1274,11 @@ fn data(url: &Url) -> Option<Response> {
         Some(t) => (t, base64(&raw)?),
         None => (meta, raw),
     };
-    let content_type = if content_type.is_empty() { "text/plain" } else { content_type }.to_string();
+    let content_type = if content_type.is_empty() || content_type.starts_with(';') {
+        format!("text/plain{}", if content_type.is_empty() { ";charset=US-ASCII" } else { content_type })
+    } else {
+        content_type.to_string()
+    };
     Some(Response { url: url.clone(), posted: false, status: 200, content_type, body, fresh_for: DEFAULT_FRESH })
 }
 
@@ -935,14 +1289,14 @@ mod tests {
     #[test]
     fn data_urls() {
         let get = |s: &str| data(&Url::parse(s).expect("url")).map(|r| (r.content_type, r.body));
-        assert_eq!(get("data:,a%20b"), Some(("text/plain".into(), b"a b".to_vec())));
+        assert_eq!(get("data:,a%20b"), Some(("text/plain;charset=US-ASCII".into(), b"a b".to_vec())));
         assert_eq!(get("data:text/css;base64,YXtifQ=="), Some(("text/css".into(), b"a{b}".to_vec())));
         assert_eq!(get("data:x;base64,!"), None);
     }
 
     #[test]
     fn referrers() {
-        let r = |a: &str, b: &str| referer(&Url::parse(a).expect("a"), &Url::parse(b).expect("b"));
+        let r = |a: &str, b: &str| referer(&Url::parse(a).expect("a"), &Url::parse(b).expect("b"), Default::default());
         assert_eq!(r("https://u:p@a.com/x?y#z", "https://a.com/").as_deref(), Some("https://a.com/x?y"));
         assert_eq!(r("https://a.com/x", "https://b.com/").as_deref(), Some("https://a.com/"));
         assert_eq!(r("https://a.com/x", "http://a.com/"), None);

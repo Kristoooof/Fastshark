@@ -6,7 +6,7 @@
 
 use crate::wire;
 use crate::wire::Blob;
-use fastshark_engine::net::{Credentials, Post};
+use fastshark_engine::net::{Answered, CacheMode, Credentials, Manner, Post, Redirect, ReferrerPolicy};
 use fastshark_engine::script::storage::{StoreAnswer, StoreCall};
 use fastshark_engine::script::{DialogKind, MouseKind};
 use fastshark_engine::session::{Key, Modifiers};
@@ -246,6 +246,12 @@ pub enum ToBrowser {
         id: u64,
         call: Call,
     },
+    /// The process has taken so many bytes of an answer to `Call::Fetch`, or
+    /// wants no more of it.
+    Took {
+        id: u64,
+        bytes: Option<u64>,
+    },
     Report {
         id: u64,
         report: Report,
@@ -261,7 +267,7 @@ pub enum ToBrowser {
 
 wire!(enum ToBrowser {
     Frame { tab, doc, buffer, half, changed }, Look { tab, doc, look }, Event { tab, doc, event }, Call { id, call },
-    Report { id, report }, Socket { id, action }, Pong, Sound(on), Confined(yes), Escaped(l),
+    Took { id, bytes }, Report { id, report }, Socket { id, action }, Pong, Sound(on), Confined(yes), Escaped(l),
 });
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -382,7 +388,7 @@ pub enum Call {
         credentials: Credentials,
         cors: bool,
         page: Url,
-        reload: bool,
+        manner: Manner,
     },
     Cookies {
         page: Url,
@@ -411,7 +417,7 @@ pub enum Call {
 }
 
 wire!(enum Call {
-    Get { url, kind, page, reload }, Fetch { url, method, headers, body, credentials, cors, page, reload },
+    Get { url, kind, page, reload }, Fetch { url, method, headers, body, credentials, cors, page, manner },
     Cookies { page }, SetCookie { page, text }, Store { tab, call }, File { origin, job },
     Part { url, page, from, length },
 });
@@ -442,15 +448,17 @@ pub enum Answer {
         body: Blob,
         fresh_for: std::time::Duration,
     },
-    Fetched {
+    /// What a `Fetch` gets first. Then come parts of the body and an end.
+    Head {
         url: Url,
         redirected: bool,
         status: u16,
         status_text: String,
         headers: Vec<(String, String)>,
-        body: Blob,
-        opaque: bool,
+        kind: Answered,
     },
+    Data(Blob),
+    End,
     Failed(String),
     Text(String),
     Part {
@@ -467,7 +475,7 @@ pub enum Answer {
 
 wire!(enum Answer {
     Got { url, status, content_type, body, fresh_for },
-    Fetched { url, redirected, status, status_text, headers, body, opaque }, Failed(s), Text(s), Stored(a),
+    Head { url, redirected, status, status_text, headers, kind }, Data(b), End, Failed(s), Text(s), Stored(a),
     Names(n), Bytes(b), Number(n), Refused, Part { bytes, whole, total },
 });
 
@@ -509,6 +517,44 @@ wire!(
         Alert,
         Confirm,
         Prompt,
+    }
+);
+wire!(struct Manner { redirect, cache, policy, referrer, no_referrer, asks });
+wire!(
+    enum CacheMode {
+        Default,
+        NoStore,
+        Reload,
+        NoCache,
+        ForceCache,
+        OnlyIfCached,
+    }
+);
+wire!(
+    enum ReferrerPolicy {
+        NoReferrer,
+        NoReferrerWhenDowngrade,
+        SameOrigin,
+        Origin,
+        StrictOrigin,
+        OriginWhenCrossOrigin,
+        StrictOriginWhenCrossOrigin,
+        UnsafeUrl,
+    }
+);
+wire!(
+    enum Answered {
+        Basic,
+        Cors,
+        Opaque,
+        Redirect,
+    }
+);
+wire!(
+    enum Redirect {
+        Follow,
+        Error,
+        Manual,
     }
 );
 wire!(
@@ -573,9 +619,9 @@ mod tests {
                     headers: vec![("a".into(), "b".into())],
                     body: Some(Blob(vec![1, 2, 3])),
                     credentials: Credentials::Include,
+                    manner: Manner { redirect: Redirect::Manual, referrer: Some(u.clone()), ..Default::default() },
                     cors: true,
                     page: u,
-                    reload: false,
                 },
             },
             ToBrowser::Report { id: 3, report: Report { shared: (4, 5), ..Default::default() } },

@@ -6,7 +6,7 @@ use crate::css::sheet::{MediaQuery, Stylesheet, supports_text};
 use crate::css::syntax::scan_until;
 use crate::dom::{Document, NodeId};
 use crate::layout::image_source;
-use crate::net::{Credentials, Fetch, Fetched};
+use crate::net::{Answered, Brake, CacheMode, Credentials, Fetch, Fetched, Flow, Manner, Redirect, ReferrerPolicy};
 use crate::page::Navigation;
 use crate::socket::{self, Action, Connect, Listener};
 use crate::state::{self, Control};
@@ -16,8 +16,8 @@ use fastshark_js::realm::Proto;
 use fastshark_js::value::{Key, Obj, Str, Value};
 use fastshark_js::vm::{Call, Vm};
 use std::cmp::Reverse;
-use std::sync::mpsc::channel;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use url::{Url, quirks};
 
@@ -61,7 +61,7 @@ pub fn bytes_of(vm: &Vm, v: &Value) -> Option<Vec<u8>> {
     b.get(offset..offset + length * element.size()).map(<[u8]>::to_vec)
 }
 
-fn buffer(vm: &mut Vm, b: Vec<u8>) -> Value {
+pub fn buffer(vm: &mut Vm, b: Vec<u8>) -> Value {
     Value::Obj(vm.new_object(Proto::ArrayBuffer, Kind::Buffer(b)))
 }
 
@@ -1132,7 +1132,33 @@ fn read_request(vm: &mut Vm, c: Call) -> Res<(Url, impl FnOnce(&Url, &str) -> Jo
         "include" => Credentials::Include,
         _ => Credentials::SameOrigin,
     };
-    let (cors, reload, same_origin) = (vm.arg(c, 5).truthy(), vm.arg(c, 6).truthy(), vm.arg(c, 7).truthy());
+    let (cors, same_origin) = (vm.arg(c, 5).truthy(), vm.arg(c, 7).truthy());
+    let mut manner = Manner::default();
+    let v = vm.arg(c, 9);
+    let wishes = vm.array_items(&v);
+    manner.asks = wishes.get(4).is_some_and(Value::truthy);
+    if let [redirect, cache, policy, referrer, ..] = &wishes[..] {
+        manner.redirect = match vm.display(redirect).as_str() {
+            "error" => Redirect::Error,
+            "manual" => Redirect::Manual,
+            _ => Redirect::Follow,
+        };
+        manner.cache = match vm.display(cache).as_str() {
+            "no-store" => CacheMode::NoStore,
+            "reload" => CacheMode::Reload,
+            "no-cache" => CacheMode::NoCache,
+            "force-cache" => CacheMode::ForceCache,
+            "only-if-cached" => CacheMode::OnlyIfCached,
+            _ => CacheMode::Default,
+        };
+        manner.policy = ReferrerPolicy::parse(&vm.display(policy)).unwrap_or_default();
+        let referrer = vm.display(referrer);
+        manner.no_referrer = referrer.is_empty();
+        manner.referrer = Url::parse(&referrer).ok();
+    }
+    if vm.arg(c, 6).truthy() {
+        manner.cache = CacheMode::NoStore;
+    }
     let target = url.clone();
     Ok((url, move |page: &Url, partition: &str| Job {
         url: target,
@@ -1141,8 +1167,8 @@ fn read_request(vm: &mut Vm, c: Call) -> Res<(Url, impl FnOnce(&Url, &str) -> Jo
         body,
         credentials,
         cors: cors || same_origin,
-        reload,
         same_origin,
+        manner,
         page: page.clone(),
         partition: partition.into(),
     }))
@@ -1156,28 +1182,84 @@ struct Job {
     body: Option<Vec<u8>>,
     credentials: Credentials,
     cors: bool,
-    reload: bool,
     same_origin: bool,
+    manner: Manner,
     page: Url,
     partition: String,
 }
 
+/// A request that is under way.
+pub struct Asked {
+    /// The function that is told.
+    callback: usize,
+    brake: Brake,
+    unread: Arc<Unread>,
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        self.brake.pull();
+        // Nobody may be between looking at the brake and going to sleep.
+        drop(self.unread.bytes.lock());
+        self.unread.room.notify_all();
+    }
+}
+
+/// Bytes that have arrived and that the page has not taken yet.
+#[derive(Default)]
+struct Unread {
+    bytes: Mutex<usize>,
+    room: Condvar,
+}
+
+/// With more than this the server has to wait.
+const MAX_UNREAD: usize = 2 << 20;
+
 impl Job {
-    fn run(self, engine: &crate::Engine) -> Result<Fetched, String> {
-        if self.same_origin && self.url.origin() != self.page.origin() {
-            return Err("másik webhely".into());
-        }
-        engine.net.fetch(&Fetch {
-            url: self.url,
-            method: self.method,
-            headers: self.headers,
-            body: self.body,
+    fn is_refused(&self) -> bool {
+        self.same_origin && self.url.origin() != self.page.origin() && self.url.scheme() != "data"
+    }
+
+    fn fetch(&self, brake: Brake) -> Fetch<'_> {
+        Fetch {
+            url: self.url.clone(),
+            method: self.method.clone(),
+            headers: self.headers.clone(),
+            body: self.body.clone(),
             credentials: self.credentials,
             cors: self.cors,
             page: &self.page,
             partition: &self.partition,
-            reload: self.reload,
-        })
+            manner: self.manner.clone(),
+            brake,
+        }
+    }
+
+    fn run(self, engine: &crate::Engine) -> Result<Fetched, String> {
+        if self.is_refused() {
+            return Err("másik webhely".into());
+        }
+        engine.net.fetch_whole(&self.fetch(Brake::default()))
+    }
+
+    /// Tells the page about every part as it arrives.
+    fn flow(self, engine: &crate::Engine, id: u64, tx: &Sender<Msg>, brake: &Brake, unread: &Unread) {
+        let result = if self.is_refused() {
+            Err("másik webhely".into())
+        } else {
+            engine.net.fetch(&self.fetch(brake.clone()), &mut |part| {
+                if let Flow::Data(d) = &part {
+                    let mut n = unread.bytes.lock().unwrap_or_else(PoisonError::into_inner);
+                    while *n > MAX_UNREAD && !brake.is_pulled() {
+                        n = unread.room.wait(n).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    *n += d.len();
+                }
+                let _ = tx.send(Msg::Flow { id, part: Ok(Some(part)) });
+                !brake.is_pulled()
+            })
+        };
+        let _ = tx.send(Msg::Flow { id, part: result.map(|()| None) });
     }
 }
 
@@ -1189,28 +1271,30 @@ fn own_object(w: &World, url: &Url) -> Option<Fetched> {
         redirected: false,
         status: 200,
         status_text: "OK".into(),
-        headers: vec![("content-type".into(), kind)],
+        headers: vec![("content-length".into(), body.len().to_string()), ("content-type".into(), kind)],
         body,
-        opaque: false,
+        kind: Answered::Basic,
     })
 }
 
 fn request(vm: &mut Vm, c: Call) -> Res {
     let (url, job) = read_request(vm, c)?;
     let f = vm.arg(c, 8);
-    let held = vm.hold(f);
+    let callback = vm.hold(f);
     let w = world(vm);
     let id = w.id();
-    w.requests.insert(id, held);
-    if let Some(r) = own_object(w, &url) {
-        let _ = w.inbox.send(Msg::Fetched { id, result: Ok(r) });
+    let (brake, unread) = (Brake::default(), Arc::new(Unread::default()));
+    w.requests.insert(id, Asked { callback, brake: brake.clone(), unread: unread.clone() });
+    if let Some(mut r) = own_object(w, &url) {
+        let body = std::mem::take(&mut r.body);
+        for part in [Some(Flow::Head(Box::new(r))), Some(Flow::Data(body)), None] {
+            let _ = w.inbox.send(Msg::Flow { id, part: Ok(part) });
+        }
         return Ok(num(id as f64));
     }
     let job = job(&w.url, &w.page.site.partition);
     let engine = w.engine.clone();
-    w.background(move |tx| {
-        let _ = tx.send(Msg::Fetched { id, result: job.run(&engine) });
-    });
+    w.background(move |tx| job.flow(&engine, id, &tx, &brake, &unread));
     Ok(num(id as f64))
 }
 
@@ -1280,10 +1364,47 @@ pub fn socket_event(vm: &mut Vm, id: u64, e: socket::Event) {
 
 fn cancel(vm: &mut Vm, c: Call) -> Res {
     let id = number(vm, c, 0)? as u64;
-    if let Some(held) = world(vm).requests.remove(&id) {
-        vm.release(held);
+    if let Some(a) = world(vm).requests.remove(&id) {
+        vm.release(a.callback);
     }
     NOTHING
+}
+
+/// `(request, bytes)`: the page has taken so many.
+fn took(vm: &mut Vm, c: Call) -> Res {
+    let (id, n) = (number(vm, c, 0)? as u64, number(vm, c, 1)? as usize);
+    if let Some(a) = world(vm).requests.get(&id) {
+        let mut bytes = a.unread.bytes.lock().unwrap_or_else(PoisonError::into_inner);
+        *bytes = bytes.saturating_sub(n);
+        a.unread.room.notify_all();
+    }
+    NOTHING
+}
+
+pub fn flowed(vm: &mut Vm, id: u64, part: Result<Option<Flow>, String>) {
+    let ends = !matches!(part, Ok(Some(_)));
+    let w = world(vm);
+    let Some(f) = w.requests.get(&id).map(|a| a.callback) else { return };
+    if ends {
+        w.requests.remove(&id);
+    }
+    let callback = vm.held.get(f).cloned().flatten().unwrap_or(Value::Undefined);
+    vm.enter(|vm| {
+        if ends {
+            vm.release(f);
+        }
+        let args = match part {
+            Ok(Some(Flow::Head(r))) => {
+                let mut all = vec![text_value("head")];
+                all.extend(head_of(vm, &r));
+                all
+            }
+            Ok(Some(Flow::Data(d))) => vec![text_value("data"), buffer(vm, d)],
+            Ok(None) => vec![text_value("end")],
+            Err(e) => vec![text_value("error"), text_value(&e)],
+        };
+        super::call_back(vm, &callback, &args);
+    });
 }
 
 fn request_now(vm: &mut Vm, c: Call) -> Res {
@@ -1298,23 +1419,36 @@ fn request_now(vm: &mut Vm, c: Call) -> Res {
     Ok(Value::Obj(vm.new_array(all)))
 }
 
-/// Arguments for the callback of a request.
-pub fn answer(vm: &mut Vm, r: Result<Fetched, String>) -> Vec<Value> {
+/// Status, its text, address, whether it is another one, headers, and the
+/// kind of answer.
+fn head_of(vm: &mut Vm, r: &Fetched) -> [Value; 6] {
+    let headers = r.headers.iter().flat_map(|(k, v)| [text_value(k), text_value(v)]).collect();
+    let headers = Value::Obj(vm.new_array(headers));
+    [
+        num(r.status),
+        text_value(&r.status_text),
+        text_value(r.url.as_str()),
+        Value::Bool(r.redirected),
+        headers,
+        text_value(match r.kind {
+            Answered::Basic => "basic",
+            Answered::Cors => "cors",
+            Answered::Opaque => "opaque",
+            Answered::Redirect => "opaqueredirect",
+        }),
+    ]
+}
+
+/// An error, or null, the head and the body.
+fn answer(vm: &mut Vm, r: Result<Fetched, String>) -> Vec<Value> {
     match r {
         Err(e) => vec![text_value(&e)],
-        Ok(r) => {
-            let headers = r.headers.iter().flat_map(|(k, v)| [text_value(k), text_value(v)]).collect();
-            let headers = Value::Obj(vm.new_array(headers));
-            vec![
-                Value::Null,
-                num(r.status),
-                text_value(&r.status_text),
-                text_value(r.url.as_str()),
-                Value::Bool(r.redirected),
-                headers,
-                buffer(vm, r.body),
-                Value::Bool(r.opaque),
-            ]
+        Ok(mut r) => {
+            let body = std::mem::take(&mut r.body);
+            let mut all = vec![Value::Null];
+            all.extend(head_of(vm, &r));
+            all.push(buffer(vm, body));
+            all
         }
     }
 }
@@ -1351,6 +1485,38 @@ fn encoding(vm: &mut Vm, c: Call) -> Res {
     Ok(e.map_or(Value::Null, |e| text_value(&e.name().to_ascii_lowercase())))
 }
 
+/// `(number or 0, encoding, keeps the mark, bytes, is the end)`: the text of
+/// this part, or null if it is broken and that matters, and the number.
+fn decode_part(vm: &mut Vm, c: Call) -> Res {
+    let (id, label) = (number(vm, c, 0)? as u64, arg_text(vm, c, 1)?);
+    let (fatal, keep, last) = (vm.arg(c, 2).truthy(), vm.arg(c, 3).truthy(), vm.arg(c, 5).truthy());
+    let v = vm.arg(c, 4);
+    let b = bytes_of(vm, &v).unwrap_or_default();
+    let w = world(vm);
+    let mut d = w.decoders.remove(&id).unwrap_or_else(|| {
+        let e = encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8);
+        if keep { e.new_decoder_without_bom_handling() } else { e.new_decoder_with_bom_removal() }
+    });
+    let mut text = String::with_capacity(d.max_utf8_buffer_length(b.len()).unwrap_or(0));
+    let (_, _, broken) = d.decode_to_string(&b, &mut text, last);
+    if broken && fatal {
+        return Ok(Value::Null);
+    }
+    let id = if last {
+        0
+    } else {
+        let id = if id == 0 { w.id() } else { id };
+        // Those that never came to an end.
+        while w.decoders.len() > 4096 {
+            w.decoders.pop_first();
+        }
+        w.decoders.insert(id, d);
+        id
+    };
+    let all = vec![text_value(&text), num(id as f64)];
+    Ok(Value::Obj(vm.new_array(all)))
+}
+
 fn decode(vm: &mut Vm, c: Call) -> Res {
     let v = vm.arg(c, 0);
     let b = bytes_of(vm, &v).unwrap_or_default();
@@ -1360,19 +1526,14 @@ fn decode(vm: &mut Vm, c: Call) -> Res {
         return Ok(Value::Str(Str::latin(b)));
     }
     let e = encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8);
-    let (text, _, broken) = e.decode(&b);
-    Ok(if broken && fatal { Value::Null } else { text_value(&text) })
-}
-
-/// How many of the bytes form complete characters.
-fn whole_text(vm: &mut Vm, c: Call) -> Res {
-    let v = vm.arg(c, 0);
-    let b = bytes_of(vm, &v).unwrap_or_default();
-    let n = match std::str::from_utf8(&b) {
-        Err(e) if e.error_len().is_none() => e.valid_up_to(),
-        _ => b.len(),
+    // Only where the standard says so does a mark at the start win.
+    let (text, broken) = if vm.arg(c, 3).truthy() {
+        let (text, _, broken) = e.decode(&b);
+        (text, broken)
+    } else {
+        e.decode_with_bom_removal(&b)
     };
-    Ok(num(n as f64))
+    Ok(if broken && fatal { Value::Null } else { text_value(&text) })
 }
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1655,7 +1816,12 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("cookie", 0, cookie),
         ("setCookie", 1, set_cookie),
         ("selectedText", 0, selected_text),
-        ("request", 9, request),
+        ("request", 10, request),
+        ("took", 2, took),
+        ("decodePart", 6, decode_part),
+        ("packer", 2, super::pack::new),
+        ("squeeze", 2, super::pack::add),
+        ("squeezed", 1, super::pack::end),
         ("requestNow", 8, request_now),
         ("cancel", 1, cancel),
         ("socket", 2, socket),
@@ -1665,8 +1831,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("revoke", 1, revoke),
         ("encode", 1, encode),
         ("encoding", 1, encoding),
-        ("decode", 3, decode),
-        ("wholeText", 1, whole_text),
+        ("decode", 4, decode),
         ("toBase64", 1, to_base64),
         ("fromBase64", 1, from_base64),
         ("random", 1, random),

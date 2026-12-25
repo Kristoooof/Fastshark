@@ -287,3 +287,112 @@ fn scripts_and_requests() {
     let _second = console(&e, open(&e, url));
     assert_eq!(scripts(), before);
 }
+
+/// A server whose answers come bit by bit. `/log` tells what it has noticed.
+fn drip(html: &'static str) -> Url {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("port");
+    let address = listener.local_addr().expect("address");
+    let log = Log::default();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream);
+                let lines = reader.by_ref().lines().map_while(Result::ok).take_while(|l| !l.is_empty());
+                let head: Vec<String> = lines.collect();
+                let path = head.first().and_then(|l| l.split(' ').nth(1)).unwrap_or_default().to_string();
+                let mut to = reader.into_inner();
+                let kind = match path.as_str() {
+                    "/" => "text/html",
+                    "/events" => "text/event-stream",
+                    _ => "text/plain",
+                };
+                let _ = write!(
+                    to,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                );
+                let note = |s: String| log.lock().expect("log").push(s);
+                let mut say = |s: &str| {
+                    let r = write!(to, "{:x}\r\n{s}\r\n", s.len()).and_then(|()| to.flush());
+                    if r.is_err() && !s.is_empty() {
+                        note(format!("gone{path}"));
+                    }
+                    r.is_ok()
+                };
+                let pause = || std::thread::sleep(std::time::Duration::from_millis(60));
+                match path.as_str() {
+                    "/" => drop(say(html)),
+                    "/log" => {
+                        let all = log.lock().expect("log").join(" ") + " ";
+                        say(&all);
+                    }
+                    "/slow" => (0..4).for_each(|i| {
+                        say(&format!("part{i} "));
+                        pause();
+                    }),
+                    "/large" => {
+                        let piece = "x".repeat(1 << 20);
+                        (0..40).take_while(|_| say(&piece)).for_each(|i| {
+                            if i == 39 {
+                                note("all".into());
+                            }
+                        });
+                    }
+                    "/endless" => while say(&"y".repeat(10_000)) {},
+                    "/events" => {
+                        let last = head
+                            .iter()
+                            .find_map(|h| h.to_ascii_lowercase().strip_prefix("last-event-id: ").map(str::to_string));
+                        note(format!("last:{}", last.unwrap_or_default()));
+                        say("retry: 50\nid: 5\nda");
+                        pause();
+                        say("ta: a\r\ndata: b\r\n\r\nevent: x\ndata\n\n: nothing\ndata: lost");
+                    }
+                    _ => {}
+                }
+                say("");
+            });
+        }
+    });
+    Url::parse(&format!("http://{address}/")).expect("url")
+}
+
+#[test]
+fn answers_bit_by_bit() {
+    let url = drip(
+        "<!doctype html><script type=module>
+         const wait = ms => new Promise(ok => setTimeout(ok, ms)), log = async () => (await fetch('/log')).text();
+         let r = await fetch('/slow'), s = r.body.getReader(), n = 0;
+         for (let x; !(x = await s.read()).done;) n++;
+         console.log('parts', n, r.bodyUsed);
+         console.log('text', await (await fetch('/slow')).text());
+         r = await fetch('/large'); await wait(500); console.log('waits', !(await log()).includes('all'));
+         n = 0; for await (const c of r.body) n += c.length; console.log('large', n);
+         console.log('whole', (await (await fetch('/large')).arrayBuffer()).byteLength);
+         const c = new AbortController(); r = await fetch('/endless', { signal: c.signal }); s = r.body.getReader(); await s.read();
+         c.abort(); for (let e; !e;) await s.read().catch(x => { e = x; console.log('stopped', x.name); });
+         r = await fetch('/endless'); await r.body.cancel(); await wait(300);
+         console.log('gone', (await log()).split('gone/endless').length - 1);
+         const x = new XMLHttpRequest(), l = []; x.open('GET', '/slow'); x.onprogress = () => l.push(x.responseText.length);
+         await new Promise(ok => { x.onload = ok; x.send(); }); console.log('xhr', l.length > 2, x.responseText.length);
+         const e = new EventSource('/events'), m = []; let turns = 0;
+         e.onmessage = v => m.push(v.data.replace('\\n', '/') + v.lastEventId); e.addEventListener('x', v => m.push('x' + v.data));
+         await new Promise(ok => { e.onerror = () => { if (++turns === 2) { e.close(); ok(); } }; });
+         console.log('events', m.join(), (await log()).match(/last:\\d*/g).join());
+         console.log('finished');</script>",
+    );
+    let e = Engine::new(0).shared();
+    let (out, _open) = console(&e, open(&e, url));
+    let want = [
+        "parts 4 true",
+        "text part0 part1 part2 part3 ",
+        "waits true",
+        "large 41943040",
+        "whole 41943040",
+        "stopped AbortError",
+        "gone 2",
+        "xhr true 24",
+        "events a/b5,x,a/b5,x last:,last:5",
+    ];
+    assert_eq!(out, want);
+}

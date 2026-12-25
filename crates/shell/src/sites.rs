@@ -13,7 +13,7 @@ use crate::shared::Picture;
 use crate::sound::Output;
 use crate::wire::{self, Blob};
 use fastshark_engine::depot::{FileAnswer, FileCall};
-use fastshark_engine::net::{self, Fetch, Request};
+use fastshark_engine::net::{self, Brake, Fetch, Flow, Request};
 use fastshark_engine::script::storage::{Storage, StoreAnswer, StoreCall};
 use fastshark_engine::socket::{self, Action, Connect, Line, Listener};
 use fastshark_engine::{Engine, STACK_SIZE, Url, cookies, store};
@@ -253,6 +253,7 @@ impl Sites {
             queued,
         });
         let ear = Ear {
+            currents: Currents::default(),
             site: Arc::downgrade(&site),
             id: site.id,
             engine: self.engine.clone(),
@@ -307,8 +308,43 @@ fn program() -> std::io::Result<PathBuf> {
     if cfg!(target_os = "linux") { Ok("/proc/self/exe".into()) } else { std::env::current_exe() }
 }
 
+/// An answer that a process gets in parts.
+#[derive(Default)]
+struct Current {
+    brake: Brake,
+    /// Bytes that it has not taken yet.
+    unread: Mutex<u64>,
+    room: Condvar,
+}
+
+/// So many of them make the server wait.
+const MAX_UNREAD: u64 = 4 << 20;
+/// Answers that arrive at the same time, for one process.
+const MAX_CURRENTS: usize = 1024;
+
+type Currents = Arc<Mutex<HashMap<u64, Arc<Current>>>>;
+
+impl Current {
+    fn stop(&self) {
+        self.brake.pull();
+        drop(lock(&self.unread));
+        self.room.notify_all();
+    }
+
+    /// Waits until there is room for more, and says whether anybody wants it.
+    fn sent(&self, bytes: usize) -> bool {
+        let mut n = lock(&self.unread);
+        *n += bytes as u64;
+        while *n > MAX_UNREAD && !self.brake.is_pulled() {
+            n = self.room.wait(n).unwrap_or_else(PoisonError::into_inner);
+        }
+        !self.brake.is_pulled()
+    }
+}
+
 /// Listens to one process.
 struct Ear {
+    currents: Currents,
     site: Weak<Site>,
     id: u64,
     engine: Arc<Engine>,
@@ -331,6 +367,18 @@ impl Ear {
             match m {
                 ToBrowser::Call { id, call } => self.call(&site, id, call),
                 ToBrowser::Socket { id, action } => self.socket(&site, id, action),
+                ToBrowser::Took { id, bytes } => {
+                    let current = lock(&self.currents).get(&id).cloned();
+                    match (current, bytes) {
+                        (Some(c), Some(n)) => {
+                            let mut unread = lock(&c.unread);
+                            *unread = unread.saturating_sub(n);
+                            c.room.notify_all();
+                        }
+                        (Some(c), None) => c.stop(),
+                        _ => {}
+                    }
+                }
                 ToBrowser::Sound(on) if self.patient => {
                     if on {
                         site.send(ToSite::Sound { rate: 0, handle: 0 });
@@ -356,6 +404,7 @@ impl Ear {
                 }
             }
         }
+        lock(&self.currents).values().for_each(|c| c.stop());
         if let Some(site) = self.site.upgrade() {
             site.gone.store(true, Ordering::Relaxed);
             // It may only have closed the line, or sent nonsense.
@@ -382,7 +431,11 @@ impl Ear {
             {
                 Answer::Refused
             }
-            Call::Get { .. } | Call::Fetch { .. } | Call::File { .. } | Call::Part { .. } => {
+            call @ Call::Fetch { .. } => match self.flow(site, id, call) {
+                None => return,
+                Some(a) => a,
+            },
+            Call::Get { .. } | Call::File { .. } | Call::Part { .. } => {
                 let ticket = self.calls.enter(MAX_CALLS);
                 // A closed page must not live on until some server answers.
                 let (engine, site) = (self.engine.clone(), Arc::downgrade(site));
@@ -401,6 +454,63 @@ impl Ear {
             _ => Answer::Refused,
         };
         site.send(ToSite::Reply { id, answer: quick });
+    }
+
+    /// Answers a request of a script part by part, or right away if it cannot.
+    fn flow(&self, site: &Arc<Site>, id: u64, call: Call) -> Option<Answer> {
+        let Call::Fetch { url, method, headers, body, credentials, cors, page, manner } = call else {
+            return Some(Answer::Refused);
+        };
+        let current = Arc::new(Current::default());
+        {
+            let mut all = lock(&self.currents);
+            if all.len() >= MAX_CURRENTS || all.contains_key(&id) {
+                return Some(Answer::Failed("túl sok egyidejű kérés".into()));
+            }
+            all.insert(id, current.clone());
+        }
+        // A server that takes its time must not keep others waiting for long.
+        let mut ticket = Some(self.calls.enter(MAX_CALLS));
+        let (engine, site, currents) = (self.engine.clone(), Arc::downgrade(site), self.currents.clone());
+        let work = move || {
+            let tell = |answer: Answer| match site.upgrade() {
+                Some(s) => s.send(ToSite::Reply { id, answer }),
+                None => current.stop(),
+            };
+            let partition = cookies::partition(&page);
+            let (body, brake) = (body.map(|b| b.0), current.brake.clone());
+            let page = &page;
+            let f = Fetch { url, method, headers, body, credentials, cors, page, partition: &partition, manner, brake };
+            let result = engine.net.fetch(&f, &mut |part| {
+                ticket = None;
+                match part {
+                    Flow::Head(h) => {
+                        let (url, redirected, status, status_text) = (h.url, h.redirected, h.status, h.status_text);
+                        tell(Answer::Head { url, redirected, status, status_text, headers: h.headers, kind: h.kind });
+                        !current.brake.is_pulled()
+                    }
+                    // A message has a limit.
+                    Flow::Data(d) if d.len() > 1 << 20 => d.chunks(1 << 20).all(|p| {
+                        tell(Answer::Data(Blob(p.to_vec())));
+                        current.sent(p.len())
+                    }),
+                    Flow::Data(d) => {
+                        let n = d.len();
+                        tell(Answer::Data(Blob(d)));
+                        current.sent(n)
+                    }
+                }
+            });
+            lock(&currents).remove(&id);
+            tell(result.map_or_else(Answer::Failed, |()| Answer::End));
+        };
+        match std::thread::Builder::new().name("request".into()).stack_size(1 << 20).spawn(work) {
+            Ok(_) => None,
+            Err(_) => {
+                lock(&self.currents).remove(&id);
+                Some(Answer::Failed("nincs elég erőforrás".into()))
+            }
+        }
     }
 
     /// Lines that end with the process, because they are kept in here.
@@ -504,23 +614,6 @@ fn ask_network(engine: &Engine, call: Call) -> Answer {
                     fresh_for: r.fresh_for,
                 },
                 Err(e) => Answer::Failed(e.to_string()),
-            }
-        }
-        Call::Fetch { url, method, headers, body, credentials, cors, page, reload } => {
-            let partition = cookies::partition(&page);
-            let body = body.map(|b| b.0);
-            let f = Fetch { url, method, headers, body, credentials, cors, page: &page, partition: &partition, reload };
-            match engine.net.fetch(&f) {
-                Ok(f) => Answer::Fetched {
-                    url: f.url,
-                    redirected: f.redirected,
-                    status: f.status,
-                    status_text: f.status_text,
-                    headers: f.headers,
-                    body: Blob(f.body),
-                    opaque: f.opaque,
-                },
-                Err(e) => Answer::Failed(e),
             }
         }
         Call::Part { url, page, from, length } => {

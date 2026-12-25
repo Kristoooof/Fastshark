@@ -404,6 +404,11 @@ fn acting(vm: &mut Vm, _: Call) -> Res {
 }
 
 /// Whether the user has done anything on this page.
+/// Whether the user has just pressed something.
+fn active_now(vm: &mut Vm, _: Call) -> Res {
+    Ok(Value::Bool(world(vm).acted.is_some_and(|t| t.elapsed().as_secs() < 5)))
+}
+
 fn active(vm: &mut Vm, _: Call) -> Res {
     Ok(Value::Bool(world(vm).active))
 }
@@ -422,6 +427,7 @@ pub const NATIVES: &[(&str, u32, Native)] = &[
     ("feedStarted", 2, feed_started),
     ("canPlay", 1, can),
     ("active", 0, active),
+    ("activeNow", 0, active_now),
     ("acting", 0, acting),
     ("filmBar", 8, film_bar),
     ("goFull", 1, go_full),

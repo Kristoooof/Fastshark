@@ -133,6 +133,7 @@ hidden(window, LISTENERS, {});
 hidden(window, HANDLERS, null);
 class EventTarget {
   addEventListener(type, callback, options) {
+    if (this && this[LEADERS] && !this.aborted) strong.set(this, true);
     if (callback === null || callback === undefined) return;
     const t = this || window, capture = typeof options === 'object' && options ? !!options.capture : !!options;
     const o = typeof options === 'object' && options ? options : {};
@@ -141,7 +142,7 @@ class EventTarget {
     const all = t[LISTENERS] || (hidden(t, LISTENERS, {}), t[LISTENERS]);
     const list = all[type] || (all[type] = []);
     if (list.some(l => l.callback === callback && l.capture === capture)) return;
-    const entry = { callback, capture, once: !!o.once, passive: !!o.passive, removed: false };
+    const entry = { callback, capture, once: !!o.once, passive: !!o.passive, removed: false, n: ++added };
     all[type] = [...list, entry]; // whoever goes through the old list is not disturbed
     $.listens(type);
     if (o.signal) o.signal.addEventListener('abort', () => t.removeEventListener(type, callback, capture), { once: true });
@@ -168,6 +169,8 @@ const report = error => {
   if (dispatch(window, e)) { if ($.worker) return $.toParent($.pack([message, e.filename, e.lineno, e.colno]), true); $.log('error', error instanceof Error ? 'Uncaught ' + (error.stack || message) : message); }
 };
 
+// Whoever was registered first is called first.
+let added = 0;
 // Counts what listeners threw.
 let troubles = 0;
 const invoke = (t, e, type, state, capture, trusted) => {
@@ -175,8 +178,20 @@ const invoke = (t, e, type, state, capture, trusted) => {
   const inline = !capture && (state.inline || t[HANDLERS]) ? handlerOf(t, type) : null;
   if (!list && !inline) return;
   state.current = t;
+  let waits = !!inline;
+  const named = () => {
+    waits = false;
+    try {
+      const r = e.type === 'error' && t === window ? inline.call(t, e.message, e.filename, e.lineno, e.colno, e.error) : typeof inline === 'function' ? inline.call(t, e) : undefined;
+      if (e.type === 'error' && t === window ? r === true : r === false) e.preventDefault();
+      if (e.type === 'beforeunload' && r !== undefined && r !== null) e.preventDefault();
+    } catch (x) { troubles++; if (e.type !== 'error') report(x); }
+    if (trusted) $.jobs();
+  };
+  const at = inline && t[HANDLERS] && t[HANDLERS][type] || 0;
   if (list) for (const l of list) {
     if (l.capture !== capture || l.removed) continue;
+    if (waits && l.n > at) { state.passive = false; named(); if (state.now) return; if (l.removed) continue; }
     if (l.once) t.removeEventListener(type, l.callback, l.capture);
     state.passive = l.passive;
     try {
@@ -188,14 +203,7 @@ const invoke = (t, e, type, state, capture, trusted) => {
     if (state.now) break;
   }
   state.passive = false;
-  if (inline && !state.now) {
-    try {
-      const r = e.type === 'error' && t === window ? inline.call(t, e.message, e.filename, e.lineno, e.colno, e.error) : inline.call(t, e);
-      if (e.type === 'error' && t === window ? r === true : r === false) e.preventDefault();
-      if (e.type === 'beforeunload' && r !== undefined && r !== null) e.preventDefault();
-    } catch (x) { troubles++; if (e.type !== 'error') report(x); }
-    if (trusted) $.jobs();
-  }
+  if (waits && !state.now) named();
 };
 
 // With shadow trees everybody on the way sees the event come from an element
@@ -287,6 +295,7 @@ const handlers = (proto, names) => {
     const name = 'on' + n;
     accessor(proto, name, function () { return handlerOf(this, n); }, function (f) {
       const all = this[HANDLERS] || (hidden(this, HANDLERS, {}), this[HANDLERS]);
+      if (f && !all[name]) all[n] = $.isNode(this) && all[name] === undefined && $.inline(this, name) ? 0 : ++added;
       all[name] = typeof f === 'function' || typeof f === 'object' && f ? f : null;
       $.listens(n);
     });
@@ -1688,7 +1697,8 @@ class URLSearchParams {
   set(k, v) { const i = this.#l.findIndex(p => p[0] === String(k)); if (i < 0) this.#l.push([String(k), String(v)]); else { this.#l[i][1] = String(v); this.#l = this.#l.filter((p, j) => j <= i || p[0] !== String(k)); } this.#changed(); }
   sort() { this.#l.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0); this.#changed(); }
   forEach(f, that) { for (const [k, v] of [...this.#l]) f.call(that, v, k, this); }
-  keys() { return this.#l.map(p => p[0]).values(); } values() { return this.#l.map(p => p[1]).values(); } entries() { return this.#l.map(p => [...p]).values(); }
+  #walk(f) { let i = 0; const o = Object.create(FormDataIterator); hidden(o, R, () => i < this.#l.length ? { value: f(this.#l[i++]), done: false } : { value: undefined, done: true }); return o; }
+  keys() { return this.#walk(p => p[0]); } values() { return this.#walk(p => p[1]); } entries() { return this.#walk(p => [...p]); }
   [Symbol.iterator]() { return this.entries(); }
   toString() { return $.formatQuery(this.#l); }
 }
@@ -1815,16 +1825,14 @@ class TextEncoder {
   decodeLength(b, n) { return $.decode(b.subarray(0, n), 'utf-8', false).length; }
 }
 class TextDecoder {
-  #label; #fatal; #bom; #rest = [];
+  #label; #fatal; #bom; #id = 0;
   constructor(label = 'utf-8', o = {}) { this.#label = $.encoding(String(label)); if (!this.#label) throw new RangeError(`Failed to construct 'TextDecoder': The encoding label provided ('${label}') is invalid.`); this.#fatal = !!o.fatal; this.#bom = !!o.ignoreBOM; }
   get encoding() { return this.#label; } get fatal() { return this.#fatal; } get ignoreBOM() { return this.#bom; }
   decode(b, o) {
-    let v = b === undefined ? new Uint8Array() : view(b);
-    if (this.#rest.length) { const all = new Uint8Array(this.#rest.length + v.length); all.set(this.#rest); all.set(v, this.#rest.length); v = all; this.#rest = []; }
-    if (o && o.stream && this.#label === 'utf-8') { const n = $.wholeText(v); this.#rest = [...v.subarray(n)]; v = v.subarray(0, n); }
-    const s = $.decode(v, this.#label, this.#fatal);
-    if (s === null) throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid.");
-    return s;
+    const v = b === undefined ? new Uint8Array() : Object.prototype.toString.call(b) === '[object SharedArrayBuffer]' ? new Uint8Array(b) : view(b), last = !(o && o.stream); if (!v) throw new TypeError("Failed to execute 'decode' on 'TextDecoder': parameter 1 is not of type 'ArrayBuffer'.");
+    const r = $.decodePart(this.#id, this.#label, this.#fatal, this.#bom, v, last); this.#id = r ? r[1] : 0;
+    if (!r) throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid.");
+    return r[0];
   }
 }
 const bytesOf = b => b[S];
@@ -1859,38 +1867,474 @@ handlers(FileReader.prototype, 'load loadend loadstart error abort progress');
 define('atob', s => { const b = $.fromBase64(String(s)); if (!b) throw new DOMException("Failed to execute 'atob' on 'Window': The string to be decoded is not correctly encoded.", 'InvalidCharacterError'); return $.decode(new Uint8Array(b), 'latin1', false); });
 define('btoa', s => { s = String(s); const b = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c > 255) throw new DOMException("Failed to execute 'btoa' on 'Window': The string to be encoded contains characters outside of the Latin1 range.", 'InvalidCharacterError'); b[i] = c; } return $.toBase64(b); });
 
-// A stream that has everything at once, or gets it piece by piece from a script.
-class ReadableStream {
-  #chunks = []; #waiting = []; #done = false; #error; #failed = false; #pull; #busy = false; locked = false;
-  constructor(source = {}) {
-    const c = {
-      enqueue: v => { const w = this.#waiting.shift(); if (w) w.ok({ value: v, done: false }); else this.#chunks.push(v); },
-      close: () => { this.#done = true; for (const w of this.#waiting.splice(0)) w.ok({ value: undefined, done: true }); },
-      error: e => { this.#failed = true; this.#error = e; for (const w of this.#waiting.splice(0)) w.no(e); },
-      get desiredSize() { return 1; },
-    };
-    this.#pull = source.pull ? () => { if (!this.#busy && !this.#done) { this.#busy = true; Promise.resolve(source.pull(c)).then(() => { this.#busy = false; if (this.#waiting.length) this.#pull(); }, c.error); } } : () => {};
-    if (source.start) Promise.resolve(source.start(c)).catch(c.error);
+const LEADERS = Symbol('leaders'), FOLLOWERS = Symbol('followers');
+class AbortSignal extends EventTarget {
+  constructor(k) { super(); if (k !== S) illegal(); this.aborted = false; this.reason = undefined; }
+  throwIfAborted() { if (this.aborted) throw this.reason; }
+  static abort(r) { const s = new AbortSignal(S); abort(s, r); return s; }
+  static timeout(ms) { const s = new AbortSignal(S); setTimeout(() => abort(s, new DOMException('signal timed out', 'TimeoutError')), ms); return s; }
+  static any(all) {
+    const s = new AbortSignal(S), l = new Set(); all = [...all]; for (const o of all) if (!(o instanceof AbortSignal)) throw new TypeError("Failed to execute 'any' on 'AbortSignal': Failed to convert value to 'AbortSignal'.");
+    for (const o of all) { if (o.aborted) { s.aborted = true; s.reason = o.reason; return s; } if (o[LEADERS]) o[LEADERS].forEach(x => l.add(x)); else l.add(o); }
+    hidden(s, LEADERS, l); for (const o of l) follow(o, s); return s;
   }
-  #read() {
-    if (this.#chunks.length) return Promise.resolve({ value: this.#chunks.shift(), done: false });
-    if (this.#failed) return Promise.reject(this.#error);
-    if (this.#done) return Promise.resolve({ value: undefined, done: true });
-    return new Promise((ok, no) => { this.#waiting.push({ ok, no }); this.#pull(); });
-  }
-  getReader() { if (this.locked) throw new TypeError('ReadableStream is locked'); this.locked = true; return { read: () => this.#read(), releaseLock: () => { this.locked = false; }, cancel: () => this.cancel(), closed: new Promise(() => {}) }; }
-  cancel() { this.#done = true; this.#chunks = []; return Promise.resolve(); }
-  tee() { const all = []; const r = this.getReader(); const make = () => { let i = 0; return new ReadableStream({ async pull(c) { while (all.length <= i) all.push(r.read()); const x = await all[i++]; x.done ? c.close() : c.enqueue(x.value); } }); }; return [make(), make()]; }
-  async pipeTo(w) { const r = this.getReader(), t = w.getWriter(); for (let x; !(x = await r.read()).done;) await t.write(x.value); await t.close(); }
-  pipeThrough(t) { this.pipeTo(t.writable); return t.readable; }
-  async *[Symbol.asyncIterator]() { const r = this.getReader(); for (let x; !(x = await r.read()).done;) yield x.value; }
 }
-class WritableStream { #s; constructor(s = {}) { this.#s = s; } getWriter() { const s = this.#s; return { ready: Promise.resolve(), write: async v => s.write && s.write(v), close: async () => s.close && s.close(), abort: async () => {}, releaseLock() {} }; } }
-class TransformStream { constructor(t = {}) { let c; this.readable = new ReadableStream({ start(x) { c = x; } }); this.writable = new WritableStream({ write: v => t.transform ? t.transform(v, c) : c.enqueue(v), close: async () => { if (t.flush) await t.flush(c); c.close(); } }); if (t.start) t.start(c); } }
-class TextDecoderStream extends TransformStream { constructor(l) { const d = new TextDecoder(l); super({ transform(v, c) { const s = d.decode(v, { stream: true }); if (s) c.enqueue(s); } }); } }
-class TextEncoderStream extends TransformStream { constructor() { super({ transform(v, c) { c.enqueue(new TextEncoder().encode(v)); } }); } }
-const streamOf = bytes => new ReadableStream({ start(c) { if (bytes.length) c.enqueue(bytes.slice()); c.close(); } });
-expose(TextEncoder, TextDecoder, Blob, File, FileReader, ReadableStream, WritableStream, TransformStream, TextDecoderStream, TextEncoderStream);
+// Those without listeners may be forgotten, and need no place either.
+const follow = (o, s) => {
+  let l = o[FOLLOWERS]; if (!l) hidden(o, FOLLOWERS, l = { all: [], next: 32 });
+  if (l.all.length >= l.next) { l.all = l.all.filter(r => r.deref()); l.next = Math.max(32, l.all.length * 2); } l.all.push(new WeakRef(s));
+};
+const strong = new Map();
+handlers(AbortSignal.prototype, 'abort');
+const abort = (s, r) => {
+  if (s.aborted) return; const reason = r === undefined ? new DOMException('signal is aborted without reason', 'AbortError') : r, l = [s];
+  if (s[FOLLOWERS]) for (const w of s[FOLLOWERS].all) { const f = w.deref(); if (f && !f.aborted) l.push(f); } for (const x of l) { x.aborted = true; x.reason = reason; } if (s[FOLLOWERS]) s[FOLLOWERS].all = [];
+  for (const x of l) { strong.delete(x); dispatch(x, trust(new Event('abort')), true); }
+};
+class AbortController { constructor() { this.signal = new AbortSignal(S); } abort(r) { abort(this.signal, r); } }
+expose(AbortSignal, AbortController);
+
+// ---- Streams ----
+// Close to the steps of the standard, so that things happen in the same order.
+const R = Symbol('stream');
+const sLater = () => { const l = { open: true }; l.promise = new Promise((ok, no) => { l.ok = v => { l.open = false; ok(v); }; l.no = e => { l.open = false; no(e); }; }); return l; };
+const sSettled = v => { const l = sLater(); l.ok(v); return l; };
+const refused = e => { const l = sLater(); l.no(e); quiet(l.promise); return l; };
+const quiet = p => { p.then(undefined, () => {}); return p; };
+const promised = f => { try { return new Promise(ok => ok(f())); } catch (e) { return Promise.reject(e); } };
+const method = (o, name) => { const f = o[name]; if (f === undefined) return undefined; if (typeof f !== 'function') throw new TypeError(`${name} is not a function`); return (...a) => Reflect.apply(f, o, a); };
+const dictionary = (o, what) => { if (o === undefined || o === null) return {}; if (typeof o !== 'object' && typeof o !== 'function') throw new TypeError(`${what} is not an object`); return o; };
+const highWater = (v, usual) => { if (v === undefined) return usual; v = +v; if (!(v >= 0)) throw new RangeError('Invalid highWaterMark'); return v; };
+const sizing = f => { if (f === undefined) return () => 1; if (typeof f !== 'function') throw new TypeError('size is not a function'); return v => f(v); };
+const own = (o, C) => { const r = Object(o) === o ? o[R] : undefined; if (!r || r.is !== C) throw new TypeError('Illegal invocation'); return r; };
+const ownLater = (o, C, f) => { try { return f(own(o, C)); } catch (e) { return Promise.reject(e); } };
+const put = (q, v, size) => { size = +size; if (!(size >= 0) || size === Infinity) throw new RangeError('The size of a chunk must be a finite, non-negative number'); q.items.push({ v, size }); q.total += size; };
+const take = q => { const { v, size } = q.items.shift(); q.total = Math.max(0, q.total - size); return v; };
+const sEmptied = q => { q.items = []; q.total = 0; };
+
+class ByteLengthQueuingStrategy { #n; constructor(o) { if (Object(o) !== o || o.highWaterMark === undefined) throw new TypeError("required member highWaterMark is undefined."); this.#n = +o.highWaterMark; } get highWaterMark() { return this.#n; } get size() { this.#n; return byteSize; } }
+class CountQueuingStrategy { #n; constructor(o) { if (Object(o) !== o || o.highWaterMark === undefined) throw new TypeError("required member highWaterMark is undefined."); this.#n = +o.highWaterMark; } get highWaterMark() { return this.#n; } get size() { this.#n; return countSize; } }
+const byteSize = { size: v => v.byteLength }.size, countSize = { size: () => 1 }.size;
+
+const rsHas = (s, C) => s.reader !== undefined && s.reader.is === C;
+const rsClose = s => {
+  s.state = 'closed'; const r = s.reader; if (!r) return;
+  r.closed.ok(); if (r.is === ReadableStreamDefaultReader) for (const q of r.requests.splice(0)) q.close();
+};
+const rsError = (s, e) => {
+  s.state = 'errored'; s.error = e; const r = s.reader; if (!r) return;
+  r.closed.no(e); quiet(r.closed.promise); for (const q of r.requests.splice(0)) q.error(e);
+};
+const rsCancel = (s, reason) => {
+  s.disturbed = true;
+  if (s.state === 'closed') return Promise.resolve(); if (s.state === 'errored') return Promise.reject(s.error);
+  rsClose(s); if (rsHas(s, ReadableStreamBYOBReader)) for (const q of s.reader.requests.splice(0)) q.close(undefined);
+  return s.controller.cancelled(reason).then(() => {});
+};
+const readFrom = (r, q) => { const s = r.stream; s.disturbed = true; if (s.state === 'closed') q.close(); else if (s.state === 'errored') q.error(s.error); else s.controller.wanted(q); };
+const newReader = (s, o, C) => {
+  if (s.reader) throw new TypeError('ReadableStreamDefaultReader constructor can only accept readable streams that are not yet locked to a reader');
+  const r = { is: C, stream: s, requests: [] }; hidden(o, R, r); s.reader = r;
+  r.closed = s.state === 'readable' ? sLater() : s.state === 'closed' ? sSettled() : refused(s.error);
+  return r;
+};
+const letGo = r => {
+  const s = r.stream, e = new TypeError('The reader was released');
+  if (s.state === 'readable') { r.closed.no(e); quiet(r.closed.promise); } else r.closed = refused(e);
+  s.controller.released(); s.reader = undefined; r.stream = undefined; for (const q of r.requests.splice(0)) q.error(e);
+};
+const inner = (C, r) => { const o = Object.create(C.prototype); hidden(o, R, r); return o; };
+const sBegin = (c, start, s, fail) => { const v = start ? start() : undefined; new Promise(ok => ok(v)).then(() => { c.started = true; c.next(); }, e => { c.started = true; fail(e); }); };
+const pulling = (c, wants, fail) => () => {
+  if (!wants()) return; if (c.busy) { c.again = true; return; } c.busy = true;
+  promised(c.pull).then(() => { c.busy = false; if (c.again) { c.again = false; c.next(); } }, fail);
+};
+
+// The controller of ordinary streams.
+const setupDefault = (s, start, pull, cancel, high, size) => {
+  const c = { is: ReadableStreamDefaultController, stream: s, queue: { items: [], total: 0 }, pull, cancel, high, size, started: false, closing: false, busy: false, again: false };
+  c.open = () => !c.closing && s.state === 'readable';
+  c.room = () => s.state === 'errored' ? null : s.state === 'closed' ? 0 : c.high - c.queue.total;
+  c.fail = e => { if (s.state !== 'readable') return; sEmptied(c.queue); c.pull = c.cancel = c.size = undefined; rsError(s, e); };
+  c.next = pulling(c, () => c.open() && c.started && (rsHas(s, ReadableStreamDefaultReader) && s.reader.requests.length > 0 || c.room() > 0), c.fail);
+  c.close = () => { if (!c.open()) return; c.closing = true; if (!c.queue.items.length) { c.pull = c.cancel = c.size = undefined; rsClose(s); } };
+  c.enqueue = v => {
+    if (!c.open()) return;
+    if (rsHas(s, ReadableStreamDefaultReader) && s.reader.requests.length) s.reader.requests.shift().chunk(v);
+    else try { put(c.queue, v, c.size(v)); } catch (e) { c.fail(e); throw e; }
+    c.next();
+  };
+  c.cancelled = reason => { sEmptied(c.queue); const f = c.cancel; c.pull = c.cancel = c.size = undefined; return promised(() => f(reason)); };
+  c.wanted = q => {
+    if (!c.queue.items.length) { s.reader.requests.push(q); c.next(); return; }
+    const v = take(c.queue); if (c.closing && !c.queue.items.length) { c.pull = c.cancel = c.size = undefined; rsClose(s); } else c.next(); q.chunk(v);
+  };
+  c.released = () => {};
+  s.controller = c; c.face = inner(ReadableStreamDefaultController, c);
+  sBegin(c, start && (() => start(c.face)), s, c.fail);
+  return c;
+};
+class ReadableStreamDefaultController {
+  constructor() { illegal(); }
+  get desiredSize() { return own(this, ReadableStreamDefaultController).room(); }
+  close() { const c = own(this, ReadableStreamDefaultController); if (!c.open()) throw new TypeError('The stream is not in a state that permits close'); c.close(); }
+  enqueue(v) { const c = own(this, ReadableStreamDefaultController); if (!c.open()) throw new TypeError('The stream is not in a state that permits enqueue'); c.enqueue(v); }
+  error(e) { own(this, ReadableStreamDefaultController).fail(e); }
+}
+
+// The controller of streams of bytes, which can write into memory of the reader.
+const moved = b => { if (!(b instanceof ArrayBuffer)) throw new TypeError('The buffer cannot be transferred'); return b.transfer(); };
+const setupBytes = (s, start, pull, cancel, high, auto) => {
+  const c = { is: ReadableByteStreamController, stream: s, queue: [], total: 0, pull, cancel, high, auto, started: false, closing: false, busy: false, again: false, pending: [], request: null };
+  const defaults = () => rsHas(s, ReadableStreamDefaultReader), byob = () => rsHas(s, ReadableStreamBYOBReader);
+  const drop = () => { if (c.request) { c.request[R].c = null; c.request[R].view = null; c.request = null; } };
+  const shift = () => { drop(); return c.pending.shift(); };
+  const add = (buffer, at, length) => { c.queue.push({ buffer, at, length }); c.total += length; };
+  const finished = () => { c.pull = c.cancel = undefined; rsClose(s); };
+  const drained = () => { if (!c.total && c.closing) finished(); else c.next(); };
+  const made = p => new p.C(moved(p.buffer), p.at, p.filled / p.unit);
+  const hand = p => {
+    if (p.kind === 'default') { const q = s.reader.requests.shift(); if (s.state === 'closed') q.close(); else q.chunk(made(p)); return; }
+    const v = made(p), q = s.reader.requests.shift(); if (s.state === 'closed') q.close(v); else q.chunk(v);
+  };
+  const fill = p => {
+    const most = Math.min(c.total, p.length - p.filled), end = p.filled + most, whole = end - end % p.unit; let left = most, ready = false;
+    if (whole >= p.least) { left = whole - p.filled; ready = true; }
+    while (left > 0) {
+      const h = c.queue[0], n = Math.min(left, h.length);
+      new Uint8Array(p.buffer, p.at + p.filled, n).set(new Uint8Array(h.buffer, h.at, n));
+      if (h.length === n) c.queue.shift(); else { h.at += n; h.length -= n; }
+      c.total -= n; p.filled += n; left -= n;
+    }
+    return ready;
+  };
+  const process = () => { const out = []; while (c.pending.length && c.total) if (fill(c.pending[0])) out.push(shift()); else break; return out; };
+  const loose = p => { if (p.filled > 0) add(p.buffer.slice(p.at, p.at + p.filled), 0, p.filled); shift(); };
+  c.room = () => s.state === 'errored' ? null : s.state === 'closed' ? 0 : c.high - c.total;
+  c.fail = e => { if (s.state !== 'readable') return; drop(); c.pending = []; c.queue = []; c.total = 0; c.pull = c.cancel = undefined; rsError(s, e); };
+  c.next = pulling(c, () => s.state === 'readable' && !c.closing && c.started && ((defaults() || byob()) && s.reader.requests.length > 0 || c.room() > 0), c.fail);
+  c.close = () => {
+    if (c.closing || s.state !== 'readable') return; if (c.total) { c.closing = true; return; }
+    const p = c.pending[0]; if (p && p.filled % p.unit) { const e = new TypeError('Insufficient bytes to fill elements in the given buffer'); c.fail(e); throw e; }
+    finished();
+  };
+  c.enqueue = v => {
+    if (c.closing || s.state !== 'readable') return;
+    const { byteOffset, byteLength } = v; if (v.buffer.detached) throw new TypeError('The buffer has been detached'); const b = moved(v.buffer), p = c.pending[0];
+    if (p) { if (p.buffer.detached) throw new TypeError('The buffer of the request has been detached'); drop(); p.buffer = moved(p.buffer); if (p.kind === 'none') loose(p); }
+    if (defaults()) {
+      const l = s.reader.requests; while (l.length && c.total) fromQueue(l.shift());
+      if (!l.length) add(b, byteOffset, byteLength); else { if (c.pending.length) shift(); l.shift().chunk(new Uint8Array(b, byteOffset, byteLength)); }
+    } else { add(b, byteOffset, byteLength); if (byob()) process().forEach(hand); }
+    c.next();
+  };
+  const fromQueue = q => { const h = c.queue.shift(); c.total -= h.length; drained(); q.chunk(new Uint8Array(h.buffer, h.at, h.length)); };
+  c.cancelled = reason => { drop(); c.pending = []; c.queue = []; c.total = 0; const f = c.cancel; c.pull = c.cancel = undefined; return promised(() => f(reason)); };
+  c.wanted = q => {
+    if (c.total) return fromQueue(q);
+    if (auto !== undefined) { let buffer; try { buffer = new ArrayBuffer(auto); } catch (e) { return q.error(e); } c.pending.push({ buffer, size: auto, at: 0, length: auto, filled: 0, least: 1, unit: 1, C: Uint8Array, kind: 'default' }); }
+    s.reader.requests.push(q); c.next();
+  };
+  c.wantedInto = (v, min, q) => {
+    const C = v instanceof DataView ? DataView : window[Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get.call(v)], unit = C.BYTES_PER_ELEMENT || 1;
+    const p = { at: v.byteOffset, length: v.byteLength, filled: 0, least: min * unit, unit, C, kind: 'byob' };
+    try { p.buffer = moved(v.buffer); } catch (e) { return q.error(e); } p.size = p.buffer.byteLength;
+    if (c.pending.length) { c.pending.push(p); s.reader.requests.push(q); return; }
+    if (s.state === 'closed') return q.close(new C(p.buffer, p.at, 0));
+    if (c.total) {
+      if (fill(p)) { const r = made(p); drained(); return q.chunk(r); }
+      if (c.closing) { const e = new TypeError('Insufficient bytes to fill elements in the given buffer'); c.fail(e); return q.error(e); }
+    }
+    c.pending.push(p); s.reader.requests.push(q); c.next();
+  };
+  c.released = () => { if (c.pending.length) { c.pending[0].kind = 'none'; c.pending.length = 1; } };
+  c.answered = n => {
+    const p = c.pending[0]; drop();
+    if (s.state === 'closed') {
+      if (p.kind === 'none') shift(); if (byob()) { const out = []; while (out.length < s.reader.requests.length) out.push(shift()); out.forEach(hand); }
+    } else {
+      p.filled += n;
+      if (p.kind === 'none') { loose(p); process().forEach(hand); }
+      else if (p.filled >= p.least) {
+        shift(); const rest = p.filled % p.unit; if (rest) { const end = p.at + p.filled; add(p.buffer.slice(end - rest, end), 0, rest); p.filled -= rest; }
+        const out = process(); hand(p); out.forEach(hand);
+      }
+    }
+    c.next();
+  };
+  c.asked = () => { const p = c.pending[0]; if (!c.request && p) c.request = inner(ReadableStreamBYOBRequest, { is: ReadableStreamBYOBRequest, c, view: new Uint8Array(p.buffer, p.at + p.filled, p.length - p.filled) }); return c.request; };
+  s.controller = c; c.face = inner(ReadableByteStreamController, c);
+  sBegin(c, start && (() => start(c.face)), s, c.fail);
+  return c;
+};
+class ReadableByteStreamController {
+  constructor() { illegal(); }
+  get byobRequest() { return own(this, ReadableByteStreamController).asked(); }
+  get desiredSize() { return own(this, ReadableByteStreamController).room(); }
+  close() { const c = own(this, ReadableByteStreamController); if (c.closing || c.stream.state !== 'readable') throw new TypeError('The stream is not in a state that permits close'); c.close(); }
+  enqueue(v) {
+    const c = own(this, ReadableByteStreamController); if (!ArrayBuffer.isView(v)) throw new TypeError('The chunk is not an ArrayBufferView');
+    if (!v.byteLength || !v.buffer.byteLength) throw new TypeError('The chunk is empty');
+    if (c.closing || c.stream.state !== 'readable') throw new TypeError('The stream is not in a state that permits enqueue'); c.enqueue(v);
+  }
+  error(e) { own(this, ReadableByteStreamController).fail(e); }
+}
+class ReadableStreamBYOBRequest {
+  constructor() { illegal(); }
+  get view() { return own(this, ReadableStreamBYOBRequest).view; }
+  respond(n) {
+    const r = own(this, ReadableStreamBYOBRequest); if (!arguments.length) throw new TypeError('1 argument required'); n = +n; if (!(n >= 0) || n === Infinity) throw new TypeError('bytesWritten is not a valid number'); n = Math.trunc(n);
+    if (!r.c) throw new TypeError('This request has been invalidated'); if (r.view.buffer.detached) throw new TypeError('The buffer has been detached');
+    const p = r.c.pending[0]; if (r.c.stream.state === 'closed') { if (n) throw new TypeError('bytesWritten must be 0 on a closed stream'); } else { if (!n) throw new TypeError('bytesWritten must be greater than 0'); if (p.filled + n > p.length) throw new RangeError('bytesWritten is out of range'); }
+    p.buffer = moved(p.buffer); r.c.answered(n);
+  }
+  respondWithNewView(v) {
+    const r = own(this, ReadableStreamBYOBRequest); if (!ArrayBuffer.isView(v)) throw new TypeError('The view is not an ArrayBufferView');
+    if (!r.c) throw new TypeError('This request has been invalidated'); if (v.buffer.detached) throw new TypeError('The buffer has been detached');
+    const p = r.c.pending[0], n = v.byteLength; if (r.c.stream.state === 'closed') { if (n) throw new TypeError('The view must be empty on a closed stream'); } else if (!n) throw new TypeError('The view must not be empty');
+    if (p.at + p.filled !== v.byteOffset || p.size !== v.buffer.byteLength || p.filled + n > p.length) throw new RangeError('The view does not belong to this request');
+    p.buffer = moved(v.buffer); r.c.answered(n);
+  }
+}
+class ReadableStreamDefaultReader {
+  constructor(s) { newReader(own(s, ReadableStream), this, ReadableStreamDefaultReader); }
+  get closed() { return ownLater(this, ReadableStreamDefaultReader, r => r.closed.promise); }
+  cancel(reason) { return ownLater(this, ReadableStreamDefaultReader, r => { if (!r.stream) throw new TypeError('This reader was released'); return rsCancel(r.stream, reason); }); }
+  read() { return ownLater(this, ReadableStreamDefaultReader, r => { if (!r.stream) throw new TypeError('This reader was released'); const l = sLater(); readFrom(r, { chunk: value => l.ok({ value, done: false }), close: () => l.ok({ value: undefined, done: true }), error: l.no }); return l.promise; }); }
+  releaseLock() { const r = own(this, ReadableStreamDefaultReader); if (r.stream) letGo(r); }
+}
+class ReadableStreamBYOBReader {
+  constructor(s) { s = own(s, ReadableStream); if (s.controller.is !== ReadableByteStreamController) throw new TypeError('Cannot use a BYOB reader with a non-byte stream'); newReader(s, this, ReadableStreamBYOBReader); }
+  get closed() { return ownLater(this, ReadableStreamBYOBReader, r => r.closed.promise); }
+  cancel(reason) { return ownLater(this, ReadableStreamBYOBReader, r => { if (!r.stream) throw new TypeError('This reader was released'); return rsCancel(r.stream, reason); }); }
+  read(v, o) {
+    return ownLater(this, ReadableStreamBYOBReader, r => {
+      if (!ArrayBuffer.isView(v)) throw new TypeError('The view is not an ArrayBufferView'); let { min } = dictionary(o, 'options'); min = min === undefined ? 1 : Math.trunc(+min);
+      if (!v.byteLength || !v.buffer.byteLength) throw new TypeError('This read request needs room for something'); if (v.buffer.detached) throw new TypeError('The buffer has been detached');
+      if (!(min > 0)) throw new TypeError('min must be greater than 0'); if (min > (v instanceof DataView ? v.byteLength : v.length)) throw new RangeError('min is larger than the view');
+      if (!r.stream) throw new TypeError('This reader was released');
+      const l = sLater(), s = r.stream, q = { chunk: value => l.ok({ value, done: false }), close: value => l.ok({ value, done: true }), error: l.no };
+      s.disturbed = true; if (s.state === 'errored') q.error(s.error); else s.controller.wantedInto(v, min, q); return l.promise;
+    });
+  }
+  releaseLock() { const r = own(this, ReadableStreamBYOBReader); if (r.stream) letGo(r); }
+}
+const readable = (start, pull = () => {}, cancel = () => {}, high = 1, size = () => 1) => { const o = Object.create(ReadableStream.prototype), s = { is: ReadableStream, state: 'readable' }; hidden(o, R, s); setupDefault(s, start, pull, cancel, high, size); return o; };
+const readableBytes = (start, pull = () => {}, cancel = () => {}, high = 0) => { const o = Object.create(ReadableStream.prototype), s = { is: ReadableStream, state: 'readable' }; hidden(o, R, s); setupBytes(s, start, pull, cancel, high); return o; };
+const tee = (s, apart) => {
+  const r = newReader(s, {}, ReadableStreamDefaultReader), gone = [false, false], reasons = [], all = sLater(); let busy = false, again = false;
+  const make = s.controller.is === ReadableByteStreamController ? readableBytes : readable;
+  const pull = () => {
+    if (busy) { again = true; return; } busy = true;
+    readFrom(r, {
+      chunk: v => queueMicrotask(() => {
+        again = false; let w = v; if (apart || make === readableBytes) try { if (!gone[0] && !gone[1]) w = apart ? structuredClone(v) : v.slice(); } catch (e) { out.forEach(o => o[R].controller.fail(e)); all.ok(rsCancel(s, e)); return; }
+        if (!gone[0]) out[0][R].controller.enqueue(v); if (!gone[1]) out[1][R].controller.enqueue(w); busy = false; if (again) pull();
+      }),
+      close: () => { busy = false; out.forEach((o, i) => { if (!gone[i]) o[R].controller.close(); }); if (!gone[0] || !gone[1]) all.ok(); },
+      error: () => { busy = false; },
+    });
+  };
+  const cancel = i => reason => { gone[i] = true; reasons[i] = reason; if (gone[1 - i]) all.ok(rsCancel(s, reasons)); return all.promise; };
+  const out = [0, 1].map(i => make(undefined, pull, cancel(i)));
+  r.closed.promise.then(undefined, e => { out.forEach(o => o[R].controller.fail(e)); if (!gone[0] || !gone[1]) all.ok(); });
+  return out;
+};
+const pipe = (s, d, o) => {
+  const { preventClose, preventAbort, preventCancel, signal } = o, r = newReader(s, {}, ReadableStreamDefaultReader), w = newWriter(d, {}), done = sLater(); let over = false, current = Promise.resolve();
+  s.disturbed = true;
+  const finish = (failed, e) => { releaseWriter(w); letGo(r); if (signal) signal.removeEventListener('abort', stopped); failed ? done.no(e) : done.ok(); };
+  const written = () => { const old = current; return current.then(() => old === current ? undefined : written()); };
+  const shut = (action, failed, e) => {
+    if (over) return; over = true;
+    const go = () => action ? action().then(() => finish(failed, e), x => finish(true, x)) : finish(failed, e);
+    if (d.state === 'writable' && !wsClosing(d)) written().then(go); else go();
+  };
+  const stopped = () => {
+    const e = signal.reason, all = []; if (!preventAbort) all.push(() => d.state === 'writable' ? wsAbort(d, e) : Promise.resolve()); if (!preventCancel) all.push(() => s.state === 'readable' ? rsCancel(s, e) : Promise.resolve());
+    shut(() => Promise.all(all.map(f => f())), true, e);
+  };
+  if (signal) { if (signal.aborted) { stopped(); return done.promise; } signal.addEventListener('abort', stopped); }
+  const errored = (x, p, f) => { if (x.state === 'errored') f(x.error); else p.then(undefined, f); }, closed = (x, p, f) => { if (x.state === 'closed') f(); else p.then(f, () => {}); };
+  errored(s, r.closed.promise, e => preventAbort ? shut(null, true, e) : shut(() => wsAbort(d, e), true, e));
+  errored(d, w.closed.promise, e => preventCancel ? shut(null, true, e) : shut(() => rsCancel(s, e), true, e));
+  closed(s, r.closed.promise, () => preventClose ? shut() : shut(() => wsClosing(d) || d.state === 'closed' ? Promise.resolve() : d.state === 'errored' ? Promise.reject(d.error) : wsClose(d)));
+  if (wsClosing(d) || d.state === 'closed') { const e = new TypeError('The destination is closed or closing'); preventCancel ? shut(null, true, e) : shut(() => rsCancel(s, e), true, e); }
+  const step = () => {
+    if (over) return;
+    w.ready.promise.then(() => { if (over) return; readFrom(r, { chunk: v => { current = Promise.resolve().then(() => sWriteTo(w, v)).then(undefined, () => {}); queueMicrotask(step); }, close: () => {}, error: () => {} }); }, () => {});
+  };
+  step();
+  return done.promise;
+};
+class ReadableStream {
+  constructor(source, strategy) {
+    if (source === null) throw new TypeError('underlyingSource must be an object'); source = dictionary(source, 'underlyingSource');
+    const s = { is: ReadableStream, state: 'readable', reader: undefined, error: undefined, disturbed: false }; hidden(this, R, s);
+    const { highWaterMark, size } = dictionary(strategy, 'strategy'); let auto = source.autoAllocateChunkSize; const cancel = method(source, 'cancel') || (() => {}), pull = method(source, 'pull') || (() => {}), start = method(source, 'start'); let { type } = source; if (type !== undefined && (type = String(type)) !== 'bytes') throw new TypeError(`Invalid type: ${type}`);
+    if (type) {
+      if (size !== undefined) throw new RangeError('The strategy for a byte stream cannot have a size function'); const high = highWater(highWaterMark, 0); if (auto !== undefined) { auto = Math.trunc(+auto); if (!(auto > 0)) throw new TypeError('autoAllocateChunkSize must be greater than 0'); }
+      setupBytes(s, start, () => pull(s.controller.face), cancel, high, auto);
+    } else { const f = sizing(size); setupDefault(s, start, () => pull(s.controller.face), cancel, highWater(highWaterMark, 1), f); }
+  }
+  static from(all) {
+    if (Object(all) !== all) throw new TypeError('The value is not iterable'); let f = all[Symbol.asyncIterator], sync = false; if (f === undefined || f === null) { f = all[Symbol.iterator]; sync = true; }
+    if (typeof f !== 'function') throw new TypeError('The value is not iterable'); const i = Reflect.apply(f, all, []); if (Object(i) !== i) throw new TypeError('The iterator is not an object'); const { next } = i;
+    const o = readable(undefined, () => promised(() => Reflect.apply(next, i, [])).then(r => { if (Object(r) !== r) throw new TypeError('The result of next() is not an object'); if (r.done) o[R].controller.close(); else { const v = r.value; return sync ? new Promise(ok => ok(v)).then(v => o[R].controller.enqueue(v)) : o[R].controller.enqueue(v); } }),
+      reason => { const g = i.return; if (g === undefined || g === null) return; if (typeof g !== 'function') throw new TypeError('return is not a function'); return promised(() => Reflect.apply(g, i, [reason])).then(r => { if (Object(r) !== r) throw new TypeError('The result of return() is not an object'); }); }, 0);
+    return o;
+  }
+  get locked() { return own(this, ReadableStream).reader !== undefined; }
+  cancel(reason) { return ownLater(this, ReadableStream, s => { if (s.reader) throw new TypeError('Cannot cancel a locked stream'); return rsCancel(s, reason); }); }
+  getReader(o) { own(this, ReadableStream); let { mode } = dictionary(o, 'options'); if (mode === undefined) return new ReadableStreamDefaultReader(this); if ((mode = String(mode)) !== 'byob') throw new TypeError(`Invalid mode: ${mode}`); return new ReadableStreamBYOBReader(this); }
+  pipeThrough(t, o) {
+    const s = own(this, ReadableStream); if (Object(t) !== t) throw new TypeError('The transform must be an object'); const to = t.readable; own(to, ReadableStream); const d = own(t.writable, WritableStream), p = pipeOptions(o);
+    if (s.reader) throw new TypeError('Cannot pipe a locked stream'); if (d.writer) throw new TypeError('Cannot pipe to a locked stream'); quiet(pipe(s, d, p)); return to;
+  }
+  pipeTo(to, o) { return ownLater(this, ReadableStream, s => { const d = own(to, WritableStream), p = pipeOptions(o); if (s.reader) throw new TypeError('Cannot pipe a locked stream'); if (d.writer) throw new TypeError('Cannot pipe to a locked stream'); return pipe(s, d, p); }); }
+  tee() { return tee(own(this, ReadableStream), false); }
+  values(o) {
+    const s = own(this, ReadableStream), { preventCancel } = dictionary(o, 'options'), r = newReader(s, {}, ReadableStreamDefaultReader), i = Object.create(IteratorOfStream); let last = null, over = false;
+    const next = () => { if (over) return Promise.resolve({ value: undefined, done: true }); const l = sLater(); readFrom(r, { chunk: v => queueMicrotask(() => l.ok({ value: v, done: false })), close: () => { over = true; letGo(r); l.ok({ value: undefined, done: true }); }, error: e => { over = true; letGo(r); l.no(e); } }); return l.promise; };
+    const end = value => { if (over) return Promise.resolve({ value, done: true }); over = true; let p; if (!preventCancel) { p = rsCancel(s, value); letGo(r); } else { letGo(r); p = Promise.resolve(); } return p.then(() => ({ value, done: true })); };
+    hidden(i, R, { next: () => last = last ? last.then(next, next) : next(), end: v => last = last ? last.then(() => end(v), () => end(v)) : end(v) }); return i;
+  }
+}
+hidden(ReadableStream.prototype, Symbol.asyncIterator, ReadableStream.prototype.values);
+const IteratorOfStream = Object.create(Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}.prototype)), Object.getOwnPropertyDescriptors({ next() { return Object(this) === this && this[R] ? this[R].next() : Promise.reject(new TypeError('Illegal invocation')); }, return(v) { return Object(this) === this && this[R] ? this[R].end(v) : Promise.reject(new TypeError('Illegal invocation')); } }));
+const pipeOptions = o => { o = dictionary(o, 'options'); const p = { preventAbort: !!o.preventAbort, preventCancel: !!o.preventCancel, preventClose: !!o.preventClose, signal: o.signal }; if (p.signal !== undefined && !(Object(p.signal) === p.signal && p.signal instanceof AbortSignal && Object.hasOwn(p.signal, 'aborted'))) throw new TypeError("member signal is not of type AbortSignal."); return p; };
+
+const CLOSE = Symbol('close');
+const wsClosing = s => !!(s.closing || s.closes);
+const wsAbort = (s, reason) => {
+  if (s.state === 'closed' || s.state === 'errored') return Promise.resolve(); abort(s.controller.signal, reason); if (s.state === 'closed' || s.state === 'errored') return Promise.resolve();
+  if (s.aborting) return s.aborting.promise; const was = s.state === 'erroring', l = sLater(); if (was) reason = undefined; Object.assign(l, { was, reason }); s.aborting = l; if (!was) failing(s, reason); return l.promise;
+};
+const wsClose = s => {
+  if (s.state === 'closed' || s.state === 'errored') return Promise.reject(new TypeError(`Cannot close a ${s.state} stream`)); if (wsClosing(s)) return Promise.reject(new TypeError('Cannot close an already-closing stream'));
+  const l = s.closing = sLater(); if (s.writer && s.pressed && s.state === 'writable') s.writer.ready.ok(); put(s.controller.queue, CLOSE, 0); s.controller.next(); return l.promise;
+};
+const failing = (s, e) => { s.state = 'erroring'; s.error = e; if (s.writer) notReady(s.writer, e); if (!s.writes && !s.closes && s.controller.started) failed(s); };
+const failed = s => {
+  s.state = 'errored'; sEmptied(s.controller.queue); for (const l of s.waiting.splice(0)) l.no(s.error); const a = s.aborting; s.aborting = undefined;
+  if (!a) return lost(s); if (a.was) { a.no(s.error); return lost(s); }
+  const f = s.controller.abort; cleared(s.controller); promised(() => f(a.reason)).then(() => { a.ok(); lost(s); }, e => { a.no(e); lost(s); });
+};
+const lost = s => { if (s.closing) { s.closing.no(s.error); s.closing = undefined; } if (s.writer) { s.writer.closed.no(s.error); quiet(s.writer.closed.promise); } };
+const refusedBy = (s, e) => { if (s.state === 'writable') failing(s, e); else failed(s); };
+const cleared = c => { c.write = c.close = c.abort = c.size = undefined; };
+const pressed = (s, on) => { if (s.writer && on !== s.pressed) { if (on) s.writer.ready = sLater(); else s.writer.ready.ok(); } s.pressed = on; };
+const notReady = (w, e) => { if (w.ready.open) { w.ready.no(e); quiet(w.ready.promise); } else w.ready = refused(e); };
+const notClosed = (w, e) => { if (w.closed.open) { w.closed.no(e); quiet(w.closed.promise); } else w.closed = refused(e); };
+const newWriter = (s, o) => {
+  if (s.writer) throw new TypeError('The stream is locked to another writer'); const w = { is: WritableStreamDefaultWriter, stream: s }; hidden(o, R, w); s.writer = w;
+  if (s.state === 'writable') { w.ready = !wsClosing(s) && s.pressed ? sLater() : sSettled(); w.closed = sLater(); } else if (s.state === 'erroring') { w.ready = refused(s.error); w.closed = sLater(); } else if (s.state === 'closed') { w.ready = sSettled(); w.closed = sSettled(); } else { w.ready = refused(s.error); w.closed = refused(s.error); }
+  return w;
+};
+const releaseWriter = w => { const e = new TypeError('The writer was released'); notReady(w, e); notClosed(w, e); w.stream.writer = undefined; w.stream = undefined; };
+const sWriteTo = (w, v) => {
+  const s = w.stream, c = s.controller; let size = 1; if (c.size) try { size = c.size(v); } catch (e) { if (s.state === 'writable') { cleared(c); failing(s, e); } }
+  if (s !== w.stream) return Promise.reject(new TypeError('The writer was released')); if (s.state === 'errored') return Promise.reject(s.error); if (wsClosing(s) || s.state === 'closed') return Promise.reject(new TypeError('The stream is closing or closed')); if (s.state === 'erroring') return Promise.reject(s.error);
+  const l = sLater(); s.waiting.push(l);
+  try { put(c.queue, v, size); } catch (e) { if (s.state === 'writable') { cleared(c); failing(s, e); } return l.promise; }
+  if (!wsClosing(s) && s.state === 'writable') pressed(s, c.room() <= 0); c.next(); return l.promise;
+};
+const setupWritable = (s, start, write, close, stop, high, size) => {
+  Object.assign(s, { state: 'writable', error: undefined, writer: undefined, writes: undefined, closing: undefined, closes: undefined, aborting: undefined, waiting: [], pressed: false });
+  const c = { is: WritableStreamDefaultController, stream: s, queue: { items: [], total: 0 }, signal: new AbortSignal(S), started: false, write, close, abort: stop, high, size }; s.controller = c;
+  c.room = () => c.high - c.queue.total;
+  c.next = () => {
+    if (!c.started || s.writes || s.closes && s.state !== 'erroring') return; if (s.state === 'erroring') { if (!s.closes) failed(s); return; } if (!c.queue.items.length) return; const { v } = c.queue.items[0];
+    if (v === CLOSE) {
+      s.closes = s.closing; s.closing = undefined; take(c.queue); const f = c.close; cleared(c);
+      promised(f).then(() => { s.closes.ok(); s.closes = undefined; if (s.state === 'erroring') { s.error = undefined; if (s.aborting) { s.aborting.ok(); s.aborting = undefined; } } s.state = 'closed'; if (s.writer) s.writer.closed.ok(); },
+        e => { s.closes.no(e); s.closes = undefined; if (s.aborting) { s.aborting.no(e); s.aborting = undefined; } refusedBy(s, e); });
+    } else {
+      s.writes = s.waiting.shift(); const f = c.write;
+      promised(() => f(v)).then(() => { s.writes.ok(); s.writes = undefined; const { state } = s; take(c.queue); if (!wsClosing(s) && state === 'writable') pressed(s, c.room() <= 0); c.next(); },
+        e => { if (s.state === 'writable') cleared(c); s.writes.no(e); s.writes = undefined; refusedBy(s, e); });
+    }
+  };
+  c.face = inner(WritableStreamDefaultController, c); pressed(s, c.room() <= 0);
+  sBegin(c, start && (() => start(c.face)), s, e => refusedBy(s, e));
+};
+class WritableStreamDefaultController {
+  constructor() { illegal(); }
+  get signal() { return own(this, WritableStreamDefaultController).signal; }
+  error(e) { const c = own(this, WritableStreamDefaultController); if (c.stream.state === 'writable') { cleared(c); failing(c.stream, e); } }
+}
+class WritableStreamDefaultWriter {
+  constructor(s) { newWriter(own(s, WritableStream), this); }
+  get closed() { return ownLater(this, WritableStreamDefaultWriter, w => w.closed.promise); }
+  get ready() { return ownLater(this, WritableStreamDefaultWriter, w => w.ready.promise); }
+  get desiredSize() { const w = own(this, WritableStreamDefaultWriter), s = w.stream; if (!s) throw new TypeError('This writer was released'); return s.state === 'errored' || s.state === 'erroring' ? null : s.state === 'closed' ? 0 : s.controller.room(); }
+  abort(reason) { return ownLater(this, WritableStreamDefaultWriter, w => { if (!w.stream) throw new TypeError('This writer was released'); return wsAbort(w.stream, reason); }); }
+  close() { return ownLater(this, WritableStreamDefaultWriter, w => { if (!w.stream) throw new TypeError('This writer was released'); if (wsClosing(w.stream)) throw new TypeError('Cannot close an already-closing stream'); return wsClose(w.stream); }); }
+  write(v) { return ownLater(this, WritableStreamDefaultWriter, w => { if (!w.stream) throw new TypeError('This writer was released'); return sWriteTo(w, v); }); }
+  releaseLock() { const w = own(this, WritableStreamDefaultWriter); if (w.stream) releaseWriter(w); }
+}
+class WritableStream {
+  constructor(sink, strategy) {
+    if (sink === null) throw new TypeError('underlyingSink must be an object'); sink = dictionary(sink, 'underlyingSink'); const s = { is: WritableStream }; hidden(this, R, s);
+    const { highWaterMark, size } = dictionary(strategy, 'strategy'), stop = method(sink, 'abort') || (() => {}), close = method(sink, 'close') || (() => {}), start = method(sink, 'start'), { type } = sink, write = method(sink, 'write') || (() => {}); if (type !== undefined) throw new RangeError('Invalid type is specified');
+    const f = sizing(size); setupWritable(s, start, v => write(v, s.controller.face), close, stop, highWater(highWaterMark, 1), f);
+  }
+  get locked() { return own(this, WritableStream).writer !== undefined; }
+  abort(reason) { return ownLater(this, WritableStream, s => { if (s.writer) throw new TypeError('Cannot abort a locked stream'); return wsAbort(s, reason); }); }
+  close() { return ownLater(this, WritableStream, s => { if (s.writer) throw new TypeError('Cannot close a locked stream'); if (wsClosing(s)) throw new TypeError('Cannot close an already-closing stream'); return wsClose(s); }); }
+  getWriter() { return new WritableStreamDefaultWriter(this); }
+}
+
+const makeTransform = (o, start, transform, flush, cancel, highIn = 1, sizeIn = () => 1, highOut = 0, sizeOut = () => 1) => {
+  const t = { is: TransformStream }, c = { is: TransformStreamDefaultController, t, transform, flush, cancel }, begun = sLater(), w = { is: WritableStream }, r = { is: ReadableStream, state: 'readable' }; let ending = null;
+  hidden(o, R, t); t.controller = c; c.face = inner(TransformStreamDefaultController, c); t.readable = Object.create(ReadableStream.prototype); hidden(t.readable, R, r); t.writable = Object.create(WritableStream.prototype); hidden(t.writable, R, w); t.change = undefined; t.pressed = undefined;
+  const press = on => { if (t.change) t.change.ok(); t.change = sLater(); t.pressed = on; }, clear = () => { c.transform = c.flush = c.cancel = undefined; };
+  t.unblock = () => { if (t.pressed) press(false); }; t.broken = e => { clear(); if (w.state === 'writable') { cleared(w.controller); failing(w, e); } t.unblock(); }; t.fail = e => { r.controller.fail(e); t.broken(e); };
+  c.enqueue = v => { const q = r.controller; if (!q.open()) throw new TypeError('Readable side is not in a state that permits enqueue'); try { q.enqueue(v); } catch (e) { t.broken(e); throw r.error; } const full = !(q.room() > 0) && !(rsHas(r, ReadableStreamDefaultReader) && r.reader.requests.length); if (full !== t.pressed) press(true); };
+  c.terminate = () => { r.controller.close(); t.broken(new TypeError('The transform stream has been terminated')); };
+  const run = v => { const f = c.transform; return promised(() => f(v, c.face)).then(undefined, e => { t.fail(e); throw e; }); };
+  setupWritable(w, () => begun.promise, v => t.pressed ? t.change.promise.then(() => { if (w.state === 'erroring') throw w.error; return run(v); }) : run(v),
+    () => { if (ending) return ending.promise; ending = sLater(); const f = c.flush; clear(); promised(() => f(c.face)).then(() => { if (r.state === 'errored') ending.no(r.error); else { r.controller.close(); ending.ok(); } }, e => { r.controller.fail(e); ending.no(e); }); return ending.promise; },
+    reason => { if (ending) return ending.promise; ending = sLater(); const f = c.cancel; clear(); promised(() => f(reason)).then(() => { if (r.state === 'errored') ending.no(r.error); else { r.controller.fail(reason); ending.ok(); } }, e => { r.controller.fail(e); ending.no(e); }); return ending.promise; }, highIn, sizeIn);
+  setupDefault(r, () => begun.promise, () => { press(false); return t.change.promise; },
+    reason => { if (ending) return ending.promise; ending = sLater(); const f = c.cancel; clear(); promised(() => f(reason)).then(() => { if (w.state === 'errored') ending.no(w.error); else { if (w.state === 'writable') { cleared(w.controller); failing(w, reason); } t.unblock(); ending.ok(); } }, e => { if (w.state === 'writable') { cleared(w.controller); failing(w, e); } t.unblock(); ending.no(e); }); return ending.promise; }, highOut, sizeOut);
+  press(true); begun.ok(start ? start(c.face) : undefined); return t;
+};
+class TransformStreamDefaultController {
+  constructor() { illegal(); }
+  get desiredSize() { return own(this, TransformStreamDefaultController).t.readable[R].controller.room(); }
+  enqueue(v) { own(this, TransformStreamDefaultController).enqueue(v); }
+  error(e) { own(this, TransformStreamDefaultController).t.fail(e); }
+  terminate() { own(this, TransformStreamDefaultController).terminate(); }
+}
+class TransformStream {
+  constructor(o, into, out) {
+    if (o === null) throw new TypeError('transformer must be an object'); o = dictionary(o, 'transformer'); into = dictionary(into, 'writableStrategy'); out = dictionary(out, 'readableStrategy');
+    const cancel = method(o, 'cancel') || (() => {}), flush = method(o, 'flush') || (() => {}); if (o.readableType !== undefined) throw new RangeError('Invalid readableType'); const start = method(o, 'start'), transform = method(o, 'transform') || ((v, c) => { c.enqueue(v); }); if (o.writableType !== undefined) throw new RangeError('Invalid writableType');
+    const outHigh = highWater(out.highWaterMark, 0), outSize = sizing(out.size), inHigh = highWater(into.highWaterMark, 1), inSize = sizing(into.size); makeTransform(this, start, transform, flush, cancel, inHigh, inSize, outHigh, outSize);
+  }
+  get readable() { return own(this, TransformStream).readable; }
+  get writable() { return own(this, TransformStream).writable; }
+}
+// Classes that are a transform inside, but do not inherit from it.
+const filterClass = (name, make, more) => {
+  const C = { [name]: class { #t = {}; constructor(...a) { const [transform, flush, facts] = make(...a); makeTransform(this.#t, undefined, transform, flush, () => {}); for (const k in facts) Object.defineProperty(this, k, { value: facts[k], enumerable: true, configurable: true }); } get readable() { return this.#t[R].readable; } get writable() { return this.#t[R].writable; } } }[name];
+  return C;
+};
+const chunkBytes = v => { const b = view(v); if (!b) throw new TypeError('The chunk is not of type BufferSource'); return b; };
+const TextDecoderStream = filterClass('TextDecoderStream', (label = 'utf-8', o = {}) => { const d = new TextDecoder(label, o), tell = (s, c) => { if (s) c.enqueue(s); }; return [(v, c) => tell(d.decode(chunkBytes(v), { stream: true }), c), c => tell(d.decode(), c), { encoding: d.encoding, fatal: d.fatal, ignoreBOM: d.ignoreBOM }]; });
+const TextEncoderStream = filterClass('TextEncoderStream', () => {
+  let half = ''; const e = new TextEncoder();
+  return [(v, c) => { v = half + `${v}`; half = ''; const last = v.charCodeAt(v.length - 1); if (last >= 0xD800 && last < 0xDC00) { half = v.slice(-1); v = v.slice(0, -1); } if (v) c.enqueue(e.encode(v)); }, c => { if (half) c.enqueue(e.encode(half)); }, { encoding: 'utf-8' }];
+});
+const packing = (name, how) => filterClass(name, format => {
+  format = String(format); if (!['gzip', 'deflate', 'deflate-raw'].includes(format)) throw new TypeError(`Unsupported compression format: '${format}'`); const id = $.packer(how, format), tell = (b, c) => { if (Array.isArray(b)) { tell(b[0], c); throw new TypeError(b[1]); } if (typeof b === 'string') throw new TypeError(b); if (b.byteLength) c.enqueue(new Uint8Array(b)); };
+  return [(v, c) => tell($.squeeze(id, chunkBytes(v)), c), c => tell($.squeezed(id), c)];
+});
+const CompressionStream = packing('CompressionStream', true), DecompressionStream = packing('DecompressionStream', false);
+const streamOf = bytes => readableBytes(c => { if (bytes.length) c.enqueue(bytes.slice()); c.close(); });
+expose(TextEncoder, TextDecoder, Blob, File, FileReader, ReadableStream, ReadableStreamDefaultReader, ReadableStreamBYOBReader, ReadableStreamDefaultController, ReadableByteStreamController, ReadableStreamBYOBRequest, WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController, TransformStream, TransformStreamDefaultController, ByteLengthQueuingStrategy, CountQueuingStrategy, TextDecoderStream, TextEncoderStream, CompressionStream, DecompressionStream);
+[ReadableStream, ReadableStreamDefaultReader, ReadableStreamBYOBReader, ReadableStreamDefaultController, ReadableByteStreamController, ReadableStreamBYOBRequest, WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController, TransformStream, TransformStreamDefaultController, ByteLengthQueuingStrategy, CountQueuingStrategy, TextDecoderStream, TextEncoderStream, CompressionStream, DecompressionStream].forEach(c => tagged(c));
 tagged(Blob); tagged(File);
 
 class FormData {
@@ -1906,9 +2350,9 @@ class FormData {
       else if (e.type === 'select-one' ? e.selectedIndex >= 0 : e.type !== 'fieldset' && e.type !== 'output') this.append(n, e.value);
     }
   }
-  static #value(v, name) { return v instanceof Blob ? v instanceof File && name === undefined ? v : new File([v], name === undefined ? 'blob' : name, { type: v.type }) : String(v); }
-  append(k, v, name) { this.#l.push([String(k), FormData.#value(v, name)]); }
-  set(k, v, name) { const i = this.#l.findIndex(p => p[0] === String(k)); if (i < 0) return this.append(k, v, name); this.#l[i] = [String(k), FormData.#value(v, name)]; this.#l = this.#l.filter((p, j) => j <= i || p[0] !== String(k)); }
+static #value(v, name, given) { if (!(v instanceof Blob)) { if (given) throw new TypeError("parameter 2 is not of type 'Blob'."); return wholeText(v); } return v instanceof File && !given ? v : new File([v], given ? wholeText(name) : 'blob', { type: v.type, lastModified: v.lastModified }); }
+  append(k, v, name) { need(arguments, 2); this.#l.push([wholeText(k), FormData.#value(v, name, arguments.length > 2)]); }
+set(k, v, name) { need(arguments, 2); k = wholeText(k); const x = [k, FormData.#value(v, name, arguments.length > 2)], i = this.#l.findIndex(p => p[0] === k); if (i < 0) this.#l.push(x); else { this.#l[i] = x; this.#l = this.#l.filter((p, j) => j <= i || p[0] !== k); } }
   delete(k) { this.#l = this.#l.filter(p => p[0] !== String(k)); }
   get(k) { const p = this.#l.find(p => p[0] === String(k)); return p ? p[1] : null; }
   getAll(k) { return this.#l.filter(p => p[0] === String(k)).map(p => p[1]); }
@@ -1922,159 +2366,322 @@ tagged(FormData);
 
 // ---- Requests ----
 
-class AbortSignal extends EventTarget {
-  constructor(k) { super(); if (k !== S) illegal(); this.aborted = false; this.reason = undefined; }
-  throwIfAborted() { if (this.aborted) throw this.reason; }
-  static abort(r) { const s = new AbortSignal(S); abort(s, r); return s; }
-  static timeout(ms) { const s = new AbortSignal(S); setTimeout(() => abort(s, new DOMException('signal timed out', 'TimeoutError')), ms); return s; }
-  static any(all) { const s = new AbortSignal(S); for (const o of all) { if (o.aborted) { abort(s, o.reason); break; } o.addEventListener('abort', () => abort(s, o.reason), { once: true }); } return s; }
-}
-handlers(AbortSignal.prototype, 'abort');
-const abort = (s, r) => { if (s.aborted) return; s.aborted = true; s.reason = r === undefined ? new DOMException('signal is aborted without reason', 'AbortError') : r; dispatch(s, new Event('abort')); };
-class AbortController { constructor() { this.signal = new AbortSignal(S); } abort(r) { abort(this.signal, r); } }
-expose(AbortSignal, AbortController);
 
-const headerName = n => { n = String(n).toLowerCase(); if (!/^[!#$%&'*+\-.^_`|~\da-z]+$/.test(n)) throw new TypeError(`Invalid name: ${n}`); return n; };
+// ---- Requests and answers ----
+const httpToken = /^[!#$%&'*+\-.^_`|~\da-zA-Z]+$/;
+const byteText = v => { v = `${v}`; if (/[^\0-\xFF]/.test(v)) throw new TypeError('Cannot convert the string to a ByteString because it contains a character greater than 255.'); return v; };
+const headerName = n => { n = byteText(n); if (!httpToken.test(n)) throw new TypeError(`Invalid name: ${n}`); return n.toLowerCase(); };
+const trimmed = v => v.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '');
+const headerValue = v => { v = trimmed(byteText(v)); if (/[\0\r\n]/.test(v)) throw new TypeError(`Invalid value: ${v}`); return v; };
+const FORBIDDEN = new Set('accept-charset accept-encoding access-control-request-headers access-control-request-method access-control-request-private-network connection content-length cookie cookie2 date dnt expect host keep-alive origin referer set-cookie te trailer transfer-encoding upgrade via'.split(' '));
+const isForbidden = (k, v) => FORBIDDEN.has(k) || k.startsWith('proxy-') || k.startsWith('sec-') || /^x-(http-method|http-method-override|method-override)$/.test(k) && v.split(',').some(m => /^(connect|trace|track)$/i.test(m.trim()));
+const essence = v => v.split(';')[0].trim().toLowerCase();
+const SAFE = {
+  accept: v => !/[\0-\x08\x10-\x1F"():<>?@[\\\]{}\x7F]/.test(v), 'accept-language': v => /^[\dA-Za-z *,\-.;=]*$/.test(v), 'content-language': v => /^[\dA-Za-z *,\-.;=]*$/.test(v),
+  'content-type': v => SAFE.accept(v) && ['application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain'].includes(essence(v)),
+};
+const isSafe = (k, v) => Object.hasOwn(SAFE, k) && v.length <= 128 && SAFE[k](v);
+const GUARD = Symbol('guard');
 class Headers {
-  #m = new Map();
-  constructor(init) { if (init) { if (init instanceof Headers || typeof init[Symbol.iterator] === 'function') for (const [k, v] of init) this.append(k, v); else for (const k of Object.keys(init)) this.append(k, init[k]); } }
-  append(k, v) { k = headerName(k); v = String(v).trim(); this.#m.set(k, this.#m.has(k) ? this.#m.get(k) + ', ' + v : v); }
-  set(k, v) { this.#m.set(headerName(k), String(v).trim()); }
-  get(k) { const v = this.#m.get(headerName(k)); return v === undefined ? null : v; }
-  has(k) { return this.#m.has(headerName(k)); } delete(k) { this.#m.delete(headerName(k)); }
-  getSetCookie() { return []; }
-  #all() { return [...this.#m].sort((a, b) => a[0] < b[0] ? -1 : 1); }
-  forEach(f, that) { for (const [k, v] of this.#all()) f.call(that, v, k, this); }
-  keys() { return this.#all().map(p => p[0]).values(); } values() { return this.#all().map(p => p[1]).values(); } entries() { return this.#all().values(); }
-  [Symbol.iterator]() { return this.entries(); }
+  #l = [];
+  constructor(init) { hidden(this, GUARD, 'none'); if (init !== undefined) Headers.fill(this, init); }
+  static fill(h, init) {
+    if (Object(init) !== init) throw new TypeError("Failed to construct 'Headers': The provided value is not of type '(record<ByteString, ByteString> or sequence<sequence<ByteString>>)'.");
+    const it = init[Symbol.iterator];
+    if (it !== undefined && it !== null) {
+      if (typeof it !== 'function') throw new TypeError('The object is not iterable'); const all = [];
+      for (const p of { [Symbol.iterator]: () => Reflect.apply(it, init, []) }) { if (Object(p) !== p) throw new TypeError('The provided value cannot be converted to a sequence'); const q = [...p]; if (q.length !== 2) throw new TypeError('Invalid value'); all.push([byteText(q[0]), byteText(q[1])]); }
+      for (const [k, v] of all) h.append(k, v); return;
+    }
+    const all = new Map(); for (const k of Reflect.ownKeys(init)) { const d = Reflect.getOwnPropertyDescriptor(init, k); if (d && d.enumerable) all.set(byteText(typeof k === 'symbol' ? (() => { throw new TypeError('Cannot convert a Symbol value to a string'); })() : k), byteText(init[k])); }
+    for (const [k, v] of all) h.append(k, v);
+  }
+  static all(h) {
+    const m = new Map(), out = []; for (const [k, v] of h.#l) if (k === 'set-cookie') m.set(k, m.has(k) ? [...m.get(k), v] : [v]); else m.set(k, m.has(k) ? `${m.get(k)}, ${v}` : v);
+    for (const k of [...m.keys()].sort()) { const v = m.get(k); if (Array.isArray(v)) for (const x of v) out.push([k, x]); else out.push([k, v]); } return out;
+  }
+  static raw(h) { return h.#l; }
+  #may(k, v = '') { const g = this[GUARD]; if (g === 'immutable') throw new TypeError('Headers are immutable'); return !((g === 'request' || g === 'request-no-cors') && isForbidden(k, v) || g === 'response' && (k === 'set-cookie' || k === 'set-cookie2')); }
+  append(k, v) {
+    need(arguments, 2); k = headerName(k); v = headerValue(v); if (!this.#may(k, v)) return;
+    if (this[GUARD] === 'request-no-cors') { const old = this.get(k); if (!isSafe(k, old === null ? v : `${old}, ${v}`)) return; this.#l = this.#l.filter(p => p[0] !== 'range'); }
+    this.#l.push([k, v]);
+  }
+  delete(k) { need(arguments, 1); k = headerName(k); if (!this.#may(k) || this[GUARD] === 'request-no-cors' && !Object.hasOwn(SAFE, k) && k !== 'range') return; this.#l = this.#l.filter(p => p[0] !== k); if (this[GUARD] === 'request-no-cors') this.#l = this.#l.filter(p => p[0] !== 'range'); }
+  get(k) { need(arguments, 1); k = headerName(k); const l = this.#l.filter(p => p[0] === k); return l.length ? l.map(p => p[1]).join(', ') : null; }
+  has(k) { need(arguments, 1); k = headerName(k); return this.#l.some(p => p[0] === k); }
+  set(k, v) {
+    need(arguments, 2); k = headerName(k); v = headerValue(v); if (!this.#may(k, v) || this[GUARD] === 'request-no-cors' && !isSafe(k, v)) return;
+    const i = this.#l.findIndex(p => p[0] === k); if (i < 0) this.#l.push([k, v]); else { this.#l[i] = [k, v]; this.#l = this.#l.filter((p, j) => j <= i || p[0] !== k); }
+    if (this[GUARD] === 'request-no-cors') this.#l = this.#l.filter(p => p[0] !== 'range');
+  }
+  getSetCookie() { return this.#l.filter(p => p[0] === 'set-cookie').map(p => p[1]); }
+  forEach(f, that) { need(arguments, 1); if (typeof f !== 'function') throw new TypeError("parameter 1 is not of type 'Function'."); for (let i = 0, l; i < (l = Headers.all(this)).length; i++) f.call(that, l[i][1], l[i][0], this); }
+  keys() { return walk(this, p => p[0]); } values() { return walk(this, p => p[1]); } entries() { return walk(this, p => p); }
 }
+hidden(Headers.prototype, Symbol.iterator, Headers.prototype.entries);
+const iteratorOf = name => Object.create(Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())), { next: { value: function next() { return this[R](); }, writable: true, enumerable: true, configurable: true }, [Symbol.toStringTag]: { value: `${name} Iterator`, configurable: true } });
+const HeadersIterator = iteratorOf('Headers'), FormDataIterator = iteratorOf('FormData');
+const walk = (h, f) => { let i = 0; const o = Object.create(HeadersIterator); hidden(o, R, () => { const l = Headers.all(h); return i < l.length ? { value: f(l[i++]), done: false } : { value: undefined, done: true }; }); return o; };
+
+const wholeText = b => { b = `${b}`; return b.isWellFormed() ? b : b.toWellFormed(); };
 // What to send for a value given as body, and its type.
 const pack = b => {
   if (b === undefined || b === null) return [null, null];
   if (b instanceof URLSearchParams) return [new TextEncoder().encode(b.toString()), 'application/x-www-form-urlencoded;charset=UTF-8'];
   if (b instanceof Blob) return [b[S], b.type || null];
   if (b instanceof FormData) {
-    const mark = '----fastshark' + Array.from($.random(12), x => x.toString(36)).join(''), q = s => s.replace(/\r?\n/g, '%0D%0A').replace(/"/g, '%22'), parts = [];
-    for (const [k, v] of b) v instanceof Blob ? parts.push(`--${mark}\r\nContent-Disposition: form-data; name="${q(k)}"; filename="${q(v.name)}"\r\nContent-Type: ${v.type || 'application/octet-stream'}\r\n\r\n`, v, '\r\n') : parts.push(`--${mark}\r\nContent-Disposition: form-data; name="${q(k)}"\r\n\r\n${v}\r\n`);
+    const mark = '----fastshark' + Array.from($.random(12), x => x.toString(36)).join(''), lines = s => s.replace(/\r\n|\r|\n/g, '\r\n'), q = s => s.replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/"/g, '%22'), parts = [];
+    for (const [k, v] of b) v instanceof Blob ? parts.push(`--${mark}\r\nContent-Disposition: form-data; name="${q(lines(k))}"; filename="${q(v.name)}"\r\nContent-Type: ${v.type || 'application/octet-stream'}\r\n\r\n`, v, '\r\n') : parts.push(`--${mark}\r\nContent-Disposition: form-data; name="${q(lines(k))}"\r\n\r\n${lines(v)}\r\n`);
     return [joinBytes([...parts, `--${mark}--\r\n`]), 'multipart/form-data; boundary=' + mark];
   }
   const v = view(b);
-  return v ? [v.slice(), null] : [new TextEncoder().encode(String(b)), 'text/plain;charset=UTF-8'];
+  return v ? [v.slice(), null] : [new TextEncoder().encode(wholeText(b)), 'text/plain;charset=UTF-8'];
 };
-const BODY = Symbol('body');
-class Body {
-  #used = false; #stream = null;
-  get bodyUsed() { return this.#used; }
-  get body() { return this[BODY] && (this.#stream || (this.#stream = streamOf(this[BODY]))); }
-  async #take() { if (this.#used) throw new TypeError('body stream already read'); this.#used = this[BODY] !== null; if (this[BODY] instanceof ReadableStream) { const all = []; for await (const c of this[BODY]) all.push(c); return joinBytes(all); } return this[BODY] || new Uint8Array(); }
-  async text() { return $.decode(await this.#take(), 'utf-8', false); }
-  async json() { return JSON.parse($.decode(await this.#take(), 'utf-8', false)); }
-  async arrayBuffer() { return (await this.#take()).slice().buffer; }
-  async bytes() { return (await this.#take()).slice(); }
-  async blob() { return new Blob([await this.#take()], { type: this.headers.get('content-type') || '' }); }
-  async formData() { const f = new FormData(); for (const [k, v] of new URLSearchParams(await this.text())) f.append(k, v); return f; }
-}
-class Request extends Body {
-  constructor(input, o = {}) {
-    super();
-    const from = input instanceof Request ? input : null, u = $.url(from ? from.url : String(input), doc.baseURI);
-    if (!u) throw new TypeError(`Failed to parse URL from ${input}`);
-    this.url = u[0];
-    const m = String(o.method || (from ? from.method : 'GET')), M = m.toUpperCase();
-    this.method = /^(GET|HEAD|POST|PUT|DELETE|OPTIONS)$/.test(M) ? M : m;
-    this.headers = new Headers(o.headers || (from ? from.headers : undefined));
-    for (const [k, v] of Object.entries({ mode: 'cors', credentials: 'same-origin', cache: 'default', redirect: 'follow', referrer: 'about:client', referrerPolicy: '', integrity: '', keepalive: false, signal: null })) this[k] = o[k] !== undefined ? o[k] : from ? from[k] : v;
-    if (!this.signal) this.signal = new AbortSignal(S);
-    const [body, type] = o.body !== undefined ? pack(o.body) : [from ? from[BODY] : null, null];
-    if (body && /^(GET|HEAD)$/.test(this.method)) throw new TypeError('Request with GET/HEAD method cannot have body.');
-    hidden(this, BODY, body);
-    if (type && !this.headers.has('content-type')) this.headers.set('content-type', type);
+const BODY = Symbol('body'), STREAM = Symbol('stream of the body'), USED = Symbol('used');
+// Whoever forgets an answer needs no more of it.
+const forgotten = new FinalizationRegistry(id => $.cancel(id));
+// The body of an answer while it arrives.
+class Arriving {
+  id; parts = []; over = false; failed = false; error; waiting = null; greedy = false; owner = {};
+  constructor(id) { this.id = id; forgotten.register(this.owner, id); }
+  data(b) { if (this.failed) return; this.parts.push(new Uint8Array(b)); if (this.greedy) $.took(this.id, b.byteLength); this.wake(); }
+  end() { this.over = true; this.wake(); }
+  fail(e) { if (this.over || this.failed) return; this.failed = true; this.error = e; this.parts = []; this.wake(); }
+  wake() { const f = this.waiting; if (f && (!this.greedy || this.over || this.failed)) { this.waiting = null; f(); } }
+  static async whole(a, owner) {
+    a.greedy = true; for (const p of a.parts) $.took(a.id, p.length); if (!a.over && !a.failed) await new Promise(ok => { a.waiting = ok; }); if (a.failed) throw a.error;
+    const l = a.parts; a.parts = []; return l.length === 1 ? l[0] : joinBytes(l);
   }
-  clone() { return new Request(this); }
-}
-class Response extends Body {
-  constructor(body = null, o = {}) {
-    super();
-    this.status = o.status === undefined ? 200 : o.status; this.statusText = o.statusText || ''; this.headers = new Headers(o.headers);
-    this.ok = this.status >= 200 && this.status < 300; this.type = 'default'; this.url = ''; this.redirected = false;
-    const [b, type] = body instanceof ReadableStream ? [body, null] : pack(body);
-    hidden(this, BODY, b);
-    if (type && !this.headers.has('content-type')) this.headers.set('content-type', type);
+  static open(a) {
+    const c = () => o[R].controller;
+    const give = () => { if (a.failed) c().fail(a.error); else if (a.parts.length) { const p = a.parts.shift(); $.took(a.id, p.length); c().enqueue(p); } else if (a.over) c().close(); };
+    const o = readableBytes(undefined, () => { if (a.failed || a.over || a.parts.length) give(); else return new Promise(ok => { a.waiting = () => { ok(); if (o[R].state === 'readable') give(); }; }); }, () => { a.failed = true; a.parts = []; $.cancel(a.id); });
+    const { waiting } = a; if (!waiting) a.waiting = () => { if (a.failed && o[R].state === 'readable') c().fail(a.error); };
+    return o;
   }
-  clone() { if (this.bodyUsed) throw new TypeError('Response body is already used'); const r = new Response(null, this); Object.assign(r, { type: this.type, url: this.url, redirected: this.redirected, status: this.status, ok: this.ok }); let b = this[BODY]; if (b instanceof ReadableStream) [this[BODY], b] = b.tee(); r[BODY] = b; return r; }
-  static json(v, o = {}) { const r = new Response(JSON.stringify(v), o); r.headers.set('content-type', 'application/json'); return r; }
-  static error() { const r = new Response(); Object.assign(r, { type: 'error', status: 0, ok: false }); return r; }
-  static redirect(u, status = 302) { return new Response(null, { status, headers: { location: String(u) } }); }
 }
+const collect = async o => {
+  const r = newReader(o[R], {}, ReadableStreamDefaultReader), all = [];
+  for (;;) { const v = await new Promise((ok, no) => readFrom(r, { chunk: ok, close: () => ok(all), error: no })); if (v === all) return joinBytes(all); if (!(v instanceof Uint8Array)) { const e = new TypeError('Received a chunk that is not a Uint8Array'); quiet(rsCancel(o[R], e)); throw e; } all.push(v); }
+};
+const isTaken = o => o[BODY] instanceof ReadableStream && (o[BODY][R].disturbed || o[BODY][R].reader) || o[USED] || !!(o[STREAM] && (o[STREAM][R].disturbed || o[STREAM][R].reader));
+const bodyStream = o => { const b = o[BODY]; if (b === null) return null; if (!o[STREAM]) { o[STREAM] = b instanceof ReadableStream ? b : b instanceof Arriving ? Arriving.open(b) : streamOf(b); if (o[USED]) { const r = newReader(o[STREAM][R], {}, ReadableStreamDefaultReader); quiet(rsCancel(o[STREAM][R])); void r; } } return o[STREAM]; };
+const consume = async (o, C, f) => {
+  if (!(o instanceof C)) throw new TypeError('Illegal invocation'); if (isTaken(o)) throw new TypeError('body stream already read');
+  const b = o[BODY], s = o[STREAM] || b instanceof ReadableStream; if (b === null) return f(new Uint8Array(), o); if (s) bodyStream(o); else o[USED] = true; return f(await (s ? collect(o[STREAM]) : b instanceof Arriving ? Arriving.whole(b, b.owner) : b), o);
+};
+const mimeOf = o => { const v = o.headers.get('content-type'); if (v === null) return ''; const l = v.split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/).map(x => x.trim()).filter(x => /^[^\s/;]+\/[^\s/;]+/.test(x)); if (!l.length) return ''; const m = l[l.length - 1], i = m.indexOf(';'); return i < 0 ? m.toLowerCase() : essence(m) + m.slice(i).replace(/;\s*([^=;]+)=/g, (x, n) => `;${n.trim().toLowerCase()}=`); };
+const bodyParts = {
+  text: b => $.decode(b, 'utf-8', false), json: b => JSON.parse($.decode(b, 'utf-8', false)), arrayBuffer: b => b.byteLength === b.buffer.byteLength ? b.buffer : b.slice().buffer, bytes: b => b.slice(), blob: (b, o) => { const x = new Blob([b]); hidden(x, 'kind', mimeOf(o)); return x; },
+  formData: (b, o) => {
+    const type = o.headers.get('content-type') || '', m = /^multipart\/form-data\s*;.*boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(type);
+    if (m) return partsOf(b, m[1] || m[2]); if (essence(type) !== 'application/x-www-form-urlencoded') throw new TypeError('Could not parse content as FormData.');
+    const f = new FormData(); for (const [k, v] of new URLSearchParams($.decode(b, 'utf-8', false))) f.append(k, v); return f;
+  },
+};
+const withBody = C => {
+  getters(C.prototype, { body() { return bodyStream(this); }, bodyUsed() { const o = this[STREAM] || this[BODY]; return !!(this[USED] || o instanceof ReadableStream && o[R].disturbed); } });
+  for (const k in bodyParts) Object.defineProperty(C.prototype, k, { value: { [k]() { return consume(this, C, bodyParts[k]); } }[k], writable: true, enumerable: true, configurable: true });
+  Object.defineProperty(C.prototype, 'textStream', { value: { textStream() { if (isTaken(this)) throw new TypeError('body stream already read'); return (this.body || streamOf(new Uint8Array())).pipeThrough(new TextDecoderStream()); } }.textStream, writable: true, enumerable: true, configurable: true });
+};
+const noBody = o => { hidden(o, BODY, null); hidden(o, STREAM, null); hidden(o, USED, false); };
+// The fields in a body of several parts. Every character stands for a byte.
+const partsOf = (b, mark) => {
+  const t = $.decode(b, 'latin1', false), f = new FormData(), bad = () => { throw new TypeError('Could not parse content as FormData.'); }, bytes = s => Uint8Array.from(s, c => c.charCodeAt(0)), text = s => $.decode(bytes(s), 'utf-8', false); mark = '--' + mark;
+  let at = t.indexOf(mark); if (at < 0) bad();
+  for (;;) {
+    at += mark.length; if (t.startsWith('--', at)) return f; while (t[at] === ' ' || t[at] === '\t') at++; if (!t.startsWith('\r\n', at)) bad();
+    const head = t.indexOf('\r\n\r\n', at), end = t.indexOf('\r\n' + mark, Math.max(at, head)); if (head < 0 || end < 0) bad();
+    const h = t.slice(at + 2, head), v = t.slice(head + 4, end), name = /content-disposition:[^\r\n]*[;\s]name="([^"]*)"/i.exec(h), file = /content-disposition:[^\r\n]*filename="([^"]*)"/i.exec(h), kind = /content-type:\s*([^\r\n]*)/i.exec(h); if (!name) bad();
+    const plain = s => text(s).replace(/%0A/gi, '\n').replace(/%0D/gi, '\r').replace(/%22/g, '"');
+    if (file) f.append(plain(name[1]), new File([bytes(v)], plain(file[1]), { type: kind ? kind[1] : 'text/plain' })); else f.append(plain(name[1]), text(v)); at = end + 2;
+  }
+};
+// Another body with the same content, for a copy.
+const twice = o => {
+  if (isTaken(o)) throw new TypeError('Body is already used'); const b = o[BODY]; if (b === null || !o[STREAM] && b instanceof Uint8Array) return b;
+  const [x, y] = tee(bodyStream(o)[R], true); o[STREAM] = x; o[BODY] = x; return y;
+};
+const given = b => { if (!(b instanceof ReadableStream)) return pack(b); if (b[R].disturbed || b[R].reader) throw new TypeError('The stream is locked or was read already'); return [b, null]; };
+const oneOf = (v, name, all) => { v = `${v}`; if (!all.includes(v)) throw new TypeError(`Failed to read the '${name}' property from 'RequestInit': The provided value '${v}' is not a valid enum value.`); return v; };
+const ENUMS = {
+  mode: ['navigate', 'same-origin', 'no-cors', 'cors'], credentials: ['omit', 'same-origin', 'include'], cache: ['default', 'no-store', 'reload', 'no-cache', 'force-cache', 'only-if-cached'], redirect: ['follow', 'error', 'manual'],
+  referrerPolicy: ['', 'no-referrer', 'no-referrer-when-downgrade', 'same-origin', 'origin', 'strict-origin', 'origin-when-cross-origin', 'strict-origin-when-cross-origin', 'unsafe-url'], duplex: ['half'], priority: ['high', 'low', 'auto'],
+};
+const FACTS = Symbol('facts');
+class Request {
+  constructor(input, init) {
+    need(arguments, 1); const o = dictionary(init, 'init'), from = Object(input) === input && input[FACTS] && input instanceof Request ? input : null; noBody(this); let f;
+    if (from) f = { ...from[FACTS] }; else {
+      const u = $.url(`${input}`, doc.baseURI); if (!u) throw new TypeError(`Failed to parse URL from ${input}`); if (u[3] || u[4]) throw new TypeError(`Request cannot be constructed from a URL that includes credentials: ${input}`);
+      f = { url: u[0], method: 'GET', mode: 'cors', credentials: 'same-origin', cache: 'default', redirect: 'follow', referrer: 'about:client', referrerPolicy: '', integrity: '', keepalive: false, duplex: 'half', isReloadNavigation: false, isHistoryNavigation: false, destination: '' };
+    }
+    const v = {}; for (const k of ['body', 'cache', 'credentials', 'duplex', 'headers', 'integrity', 'keepalive', 'method', 'mode', 'priority', 'redirect', 'referrer', 'referrerPolicy', 'signal', 'window']) { const x = o[k]; if (x !== undefined) v[k] = Object.hasOwn(ENUMS, k) ? oneOf(x, k, ENUMS[k]) : x; }
+    if (v.window !== undefined && v.window !== null) throw new TypeError("Failed to construct 'Request': 'window' can only be null."); if (v.mode === 'navigate') throw new TypeError("Failed to construct 'Request': Cannot construct a Request with a RequestInit whose mode member is set as 'navigate'.");
+    if (v.referrer !== undefined) { const r = `${v.referrer}`; if (!r) f.referrer = ''; else { const u = $.url(r, doc.baseURI); if (!u) throw new TypeError(`Failed to construct 'Request': Referrer '${r}' is not a valid URL.`); f.referrer = u[0] === 'about:client' || u[1] !== location.origin ? 'about:client' : u[0]; } }
+    for (const k of ['referrerPolicy', 'mode', 'credentials', 'cache', 'redirect']) if (v[k] !== undefined) f[k] = v[k];
+    if (f.cache === 'only-if-cached' && f.mode !== 'same-origin') throw new TypeError("Failed to construct 'Request': 'only-if-cached' can be set only with 'same-origin' mode");
+    if (v.integrity !== undefined) f.integrity = `${v.integrity}`; if (v.keepalive !== undefined) f.keepalive = !!v.keepalive;
+    if (v.method !== undefined) { const m = `${v.method}`; if (!httpToken.test(m)) throw new TypeError(`'${m}' is not a valid HTTP method.`); if (/^(connect|trace|track)$/i.test(m)) throw new TypeError(`'${m}' HTTP method is unsupported.`); f.method = /^(DELETE|GET|HEAD|OPTIONS|POST|PUT)$/i.test(m) ? m.toUpperCase() : m; }
+    let after = from ? from.signal : null; if (v.signal !== undefined) { after = v.signal; if (after !== null && !(after instanceof AbortSignal)) throw new TypeError("Failed to read the 'signal' property from 'RequestInit': Failed to convert value to 'AbortSignal'."); }
+    hidden(this, FACTS, f); f.signal = after ? AbortSignal.any([after]) : new AbortSignal(S);
+    const h = f.headers = new Headers(); h[GUARD] = 'request'; if (f.mode === 'no-cors') { if (!/^(GET|HEAD|POST)$/.test(f.method)) throw new TypeError(`'${f.method}' is unsupported in no-cors mode.`); h[GUARD] = 'request-no-cors'; }
+    if (v.headers !== undefined) Headers.fill(h, v.headers); else if (from) for (const [k, x] of Headers.raw(from.headers)) h.append(k, x);
+    const old = from ? from[BODY] : null, none = v.body === undefined || v.body === null; if ((!none || old !== null) && /^(GET|HEAD)$/.test(f.method)) throw new TypeError('Request with GET/HEAD method cannot have body.');
+    let b = null, type = null; if (!none) { if (v.body instanceof ReadableStream && f.keepalive) throw new TypeError('Keepalive requests cannot have a stream as body.'); [b, type] = given(v.body); if (type && !h.has('content-type')) h.append('content-type', type); }
+    if (b instanceof ReadableStream) { if (v.duplex === undefined) throw new TypeError("The `duplex` member must be specified for a request with a streaming body"); if (f.mode !== 'same-origin' && f.mode !== 'cors') throw new TypeError('If request is made from ReadableStream, mode should be "same-origin" or "cors"'); }
+    if (none && old !== null && v.body === undefined) { if (isTaken(from)) throw new TypeError('Cannot construct a Request with a Request object that has already been used.'); if (from[STREAM] || old instanceof ReadableStream) b = bodyStream(from).pipeThrough(new TransformStream()); else { b = old; from[USED] = true; } }
+    this[BODY] = b;
+  }
+  clone() { const b = twice(this), r = Object.create(Request.prototype); noBody(r); const f = { ...this[FACTS] }; f.headers = new Headers(Headers.raw(f.headers)); f.headers[GUARD] = this.headers[GUARD]; f.signal = AbortSignal.any([f.signal]); hidden(r, FACTS, f); r[BODY] = b; return r; }
+}
+getters(Request.prototype, Object.fromEntries(['method', 'url', 'headers', 'destination', 'referrer', 'referrerPolicy', 'mode', 'credentials', 'cache', 'redirect', 'integrity', 'keepalive', 'isReloadNavigation', 'isHistoryNavigation', 'signal', 'duplex'].map(k => [k, { [k]() { return this[FACTS][k]; } }[k]])));
+withBody(Request);
+const NULL_STATUS = [101, 103, 204, 205, 304];
+const newResponse = (f, body, guard) => { const r = Object.create(Response.prototype); noBody(r); r[BODY] = body; f.headers[GUARD] = guard; hidden(r, FACTS, { type: 'default', url: '', redirected: false, status: 200, statusText: '', ...f }); return r; };
+class Response {
+  constructor(body, init) {
+    const o = dictionary(init, 'init'); let { headers, status, statusText } = o; status = status === undefined ? 200 : +status & 0xFFFF; statusText = statusText === undefined ? '' : byteText(statusText);
+    if (status < 200 || status > 599) throw new RangeError(`Failed to construct 'Response': The status provided (${o.status}) is outside the range [200, 599].`); if (/[^\t\x20-\x7E\x80-\xFF]/.test(statusText)) throw new TypeError("Failed to construct 'Response': Invalid statusText");
+    noBody(this); const h = new Headers(); h[GUARD] = 'response'; if (headers !== undefined) Headers.fill(h, headers); hidden(this, FACTS, { type: 'default', url: '', redirected: false, status, statusText, headers: h });
+    if (body !== undefined && body !== null) { if (NULL_STATUS.includes(status)) throw new TypeError("Failed to construct 'Response': Response with null body status cannot have body"); const [b, type] = given(body); this[BODY] = b; if (type && !h.has('content-type')) h.append('content-type', type); }
+  }
+  get ok() { const { status } = this[FACTS]; return status >= 200 && status < 300; }
+  clone() { const b = twice(this), f = { ...this[FACTS] }; f.headers = new Headers(Headers.raw(f.headers)); return newResponse(f, b, this.headers[GUARD]); }
+  static json(v, init) { const t = JSON.stringify(v); if (t === undefined) throw new TypeError("Failed to execute 'json' on 'Response': The data is not JSON serializable"); const o = dictionary(init, 'init'), r = new Response(null, o); if (NULL_STATUS.includes(r.status)) throw new TypeError("Response with null body status cannot have body"); r[BODY] = new TextEncoder().encode(t); if (!r.headers.has('content-type')) r.headers.set('content-type', 'application/json'); return r; }
+  static error() { return newResponse({ type: 'error', status: 0, headers: new Headers() }, null, 'immutable'); }
+  static redirect(url, status = 302) { need(arguments, 1); const u = $.url(`${url}`, doc.baseURI); if (!u) throw new TypeError(`Failed to execute 'redirect' on 'Response': Invalid URL`); if (![301, 302, 303, 307, 308].includes(+status)) throw new RangeError("Failed to execute 'redirect' on 'Response': Invalid status code"); return newResponse({ status: +status, headers: new Headers([['location', u[0]]]) }, null, 'immutable'); }
+}
+getters(Response.prototype, Object.fromEntries(['type', 'url', 'redirected', 'status', 'statusText', 'headers'].map(k => [k, { [k]() { return this[FACTS][k]; } }[k]])));
+withBody(Response);
 expose(Headers, Request, Response);
 tagged(Headers); tagged(Request); tagged(Response);
-const fetch = (input, o) => new Promise((ok, no) => {
-  const r = new Request(input, o), s = r.signal;
-  if (s.aborted) return no(s.reason);
-  const id = $.request(r.url, r.method, [...r.headers].flat(), r[BODY], r.credentials, r.mode === 'cors', r.cache === 'reload' || r.cache === 'no-cache' || r.cache === 'no-store', r.mode === 'same-origin', (error, status, text, url, redirected, headers, body, opaque) => {
-    s.removeEventListener('abort', stop);
-    if (error !== null) return no(new TypeError(`Failed to fetch: ${error}`));
-    const list = []; for (let i = 0; i < headers.length; i += 2) list.push([headers[i], headers[i + 1]]);
-    const a = new Response(null, { status, statusText: text, headers: list });
-    a[BODY] = new Uint8Array(body);
-    Object.assign(a, { url, redirected, type: opaque ? 'opaque' : partsOrigin(url) === location.origin ? 'basic' : 'cors' });
-    ok(a);
+const pagePolicy = () => { const m = doc && doc.querySelector ? doc.querySelector('meta[name=referrer i]') : null; return m ? m.content : ''; };
+// Whether the content is what the page expects. Only the strongest kind counts.
+const proven = (wanted, b) => {
+  const l = wanted.trim().split(/\s+/).map(x => /^sha(256|384|512)-([\w+/=-]+)(\?.*)?$/i.exec(x)).filter(Boolean); if (!l.length) return true; const best = Math.max(...l.map(m => +m[1])), sum = $.toBase64(new Uint8Array($.digest(`SHA-${best}`, b)));
+  return l.some(m => +m[1] === best && m[2].replace(/-/g, '+').replace(/_/g, '/') === sum);
+};
+const fetch = async (input, o) => {
+  const r = new Request(input, o), f = r[FACTS], s = f.signal; if (s.aborted) { if (r[BODY] instanceof ReadableStream) quiet(rsCancel(r[BODY][R], s.reason)); throw s.reason; }
+  if (/^blob:/i.test(f.url) && f.method !== 'GET') throw new TypeError('Failed to fetch: only GET is possible here');
+  let b = r[BODY]; if (b !== null && !(b instanceof Uint8Array)) b = await consume(r, Request, x => x); if (s.aborted) throw s.reason;
+  return new Promise((ok, no) => {
+    let a = null;
+    const over = () => s.removeEventListener('abort', stop);
+    const id = $.request(f.url, f.method, Headers.all(f.headers).flat(), b, f.credentials, f.mode === 'cors', false, f.mode === 'same-origin', (kind, status, text, url, redirected, headers, how) => {
+      if (kind === 'data') a.data(status);
+      else if (kind === 'end') { over(); if (a) a.end(); }
+      else if (kind === 'error') { over(); const e = new TypeError(a ? 'network error' : `Failed to fetch: ${status}`); if (a) a.fail(e); else no(e); }
+      else {
+        const h = new Headers(); for (let i = 0; i < headers.length; i += 2) h.append(headers[i], headers[i + 1]);
+        const seen = how === 'basic' || how === 'cors', none = !seen || f.method === 'HEAD' || NULL_STATUS.includes(status); a = new Arriving(id);
+        const x = newResponse({ status, statusText: how === 'opaque' ? '' : text, headers: h, url: how === 'opaque' ? '' : url, redirected: seen && redirected, type: how }, none ? null : a, 'immutable');
+        if (!f.integrity || !seen) ok(x); else Arriving.whole(a).then(b => { if (!proven(f.integrity, b)) throw new TypeError('Failed to fetch: the content does not match its integrity'); if (!none) x[BODY] = b; ok(x); }).catch(no);
+      }
+    }, [f.redirect, f.cache, f.referrerPolicy || pagePolicy(), f.referrer]);
+    const stop = () => { $.cancel(id); if (a) a.fail(s.reason); else no(s.reason); };
+    s.addEventListener('abort', stop, { once: true });
   });
-  const stop = () => { $.cancel(id); no(s.reason); };
-  s.addEventListener('abort', stop, { once: true });
-});
+};
 const partsOrigin = u => ($.url(u) || [])[1];
 define('fetch', function (input, init) { return fetch(input, init); });
 
-class XMLHttpRequestEventTarget extends EventTarget {}
+class XMLHttpRequestEventTarget extends EventTarget { constructor(k) { if (k !== S) illegal(); super(); } }
 handlers(XMLHttpRequestEventTarget.prototype, 'loadstart progress abort error load timeout loadend');
 class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {}
+const NO_ANSWER = { status: 0, text: '', url: '', headers: [], data: new Uint8Array(), failed: true };
+const wrongState = why => new DOMException(why, 'InvalidStateError');
+const mimeText = v => { const m = /^\s*([!#$%&'*+\-.^_`|~\w]+\/[!#$%&'*+\-.^_`|~\w]+)\s*(;.*)?$/.exec(v); return m ? m[1].toLowerCase() + (m[2] || '') : null; };
+const charsetIn = v => { const m = /;\s*charset\s*=\s*(?:"([^"]*)"|([^;\s]*))/i.exec(v || ''); return m ? m[1] === undefined ? m[2] : m[1] : null; };
 class XMLHttpRequest extends XMLHttpRequestEventTarget {
-  #r = null; #headers = []; #answer = null; #id = 0; #mime = null; #timer = 0;
-  constructor() { super(); this.readyState = 0; this.status = 0; this.statusText = ''; this.responseURL = ''; this.responseType = ''; this.timeout = 0; this.withCredentials = false; this.upload = new XMLHttpRequestUpload(); }
-  #state(n) { this.readyState = n; dispatch(this, new Event('readystatechange')); }
-  #fire(type, n = 0) { dispatch(this, new ProgressEvent(type, { loaded: n, total: n, lengthComputable: n > 0 })); }
-  open(method, url, async = true) { const u = $.url(String(url), doc.baseURI); if (!u) throw new DOMException("Failed to execute 'open' on 'XMLHttpRequest': Invalid URL", 'SyntaxError'); this.abort(); this.#r = { method: String(method).toUpperCase(), url: u[0], async: async !== false }; this.#headers = []; this.#answer = null; this.status = 0; this.#state(1); }
-  setRequestHeader(k, v) { if (this.readyState !== 1) throw new DOMException("The object's state must be OPENED.", 'InvalidStateError'); this.#headers.push(headerName(k), String(v)); }
-  overrideMimeType(m) { this.#mime = m; }
+  #state = 0; #sent = false; #timeout = 0; #with = false; #type = ''; #r = null; #headers = []; #answer = NO_ANSWER; #mime = null; #id = 0; #timer = 0; #began = 0; #loose = true; #heard = false; #size = 0; #upload = new XMLHttpRequestUpload(S); #turn = 0;
+  constructor() { super(S); }
+  get readyState() { return this.#state; } get status() { return this.#answer.status; } get statusText() { return this.#answer.text; } get responseURL() { return this.#answer.url.split('#')[0]; } get upload() { return this.#upload; }
+  get timeout() { return this.#timeout; }
+  set timeout(v) { if (doc && this.#r && !this.#r.async) throw new DOMException('Timeouts cannot be set for synchronous requests made from a document.', 'InvalidAccessError'); this.#timeout = v >>> 0; this.#watch(); }
+  get withCredentials() { return this.#with; } set withCredentials(v) { if (this.#state > 1 || this.#sent) throw wrongState("The value may only be set if the object's state is UNSENT or OPENED."); this.#with = !!v; }
+  get responseType() { return this.#type; }
+  set responseType(v) { if (doc && this.#r && !this.#r.async && this.#state) throw new DOMException('The response type cannot be changed for synchronous requests made from a document.', 'InvalidAccessError'); if (this.#state > 2) throw wrongState("The response type cannot be set if the object's state is LOADING or DONE."); v = `${v}`; if (['', 'arraybuffer', 'blob', 'document', 'json', 'text'].includes(v)) this.#type = v; }
+  #fire(type, n = 0, total = 0, to = this) { dispatch(to, trust(new ProgressEvent(type, { loaded: n, total, lengthComputable: total > 0 })), true); }
+  #move(n) { this.#state = n; dispatch(this, trust(new Event('readystatechange')), true); }
+  #stop() { if (this.#id) $.cancel(this.#id); this.#id = 0; this.#turn++; clearTimeout(this.#timer); this.#timer = 0; }
+  #watch() { clearTimeout(this.#timer); this.#timer = 0; if (this.#timeout && this.#id) this.#timer = setTimeout(() => { if (this.#id) { this.#stop(); this.#fail('timeout'); } }, Math.max(0, this.#began + this.#timeout - $.now())); }
+  #fail(type) {
+    this.#state = 4; this.#sent = false; this.#answer = NO_ANSWER; const turn = this.#turn; dispatch(this, trust(new Event('readystatechange')), true); if (turn !== this.#turn) return;
+    if (!this.#loose) { this.#loose = true; if (this.#heard) { this.#fire(type, 0, 0, this.#upload); this.#fire('loadend', 0, 0, this.#upload); } } this.#fire(type); if (turn === this.#turn) this.#fire('loadend');
+  }
+  open(method, url, async = true, user, password) {
+    need(arguments, 2); method = byteText(method); if (!httpToken.test(method)) throw new DOMException(`Failed to execute 'open' on 'XMLHttpRequest': '${method}' is not a valid HTTP method.`, 'SyntaxError'); if (/^(connect|trace|track)$/i.test(method)) throw new DOMException(`Failed to execute 'open' on 'XMLHttpRequest': '${method}' HTTP method is unsupported.`, 'SecurityError');
+    if (/^(DELETE|GET|HEAD|OPTIONS|POST|PUT)$/i.test(method)) method = method.toUpperCase(); const u = $.url(`${url}`, doc.baseURI); if (!u) throw new DOMException("Failed to execute 'open' on 'XMLHttpRequest': Invalid URL", 'SyntaxError');
+    async = arguments.length < 3 || !!async; if (!async && doc && (this.#timeout || this.#type)) throw new DOMException("Failed to execute 'open' on 'XMLHttpRequest': Synchronous requests from a document must not set a timeout or a response type.", 'InvalidAccessError');
+    const full = new URL(u[0]); if (full.host) { if (user !== undefined && user !== null) full.username = user; if (password !== undefined && password !== null) full.password = password; }
+    this.#stop(); this.#sent = false; this.#r = { method, url: full.href, async }; this.#headers = []; this.#answer = NO_ANSWER; this.#mime = null; if (this.#state !== 1) this.#move(1);
+  }
+  setRequestHeader(k, v) {
+    need(arguments, 2); k = byteText(k); v = byteText(v); if (this.#state !== 1 || this.#sent) throw wrongState("Failed to execute 'setRequestHeader' on 'XMLHttpRequest': The object's state must be OPENED."); v = trimmed(v);
+    if (!httpToken.test(k) || /[\0\r\n]/.test(v)) throw new DOMException(`'${httpToken.test(k) ? v : k}' is not a valid HTTP header field ${httpToken.test(k) ? 'value' : 'name'}.`, 'SyntaxError'); k = k.toLowerCase(); if (isForbidden(k, v)) return;
+    const l = this.#headers, i = l.findIndex((x, j) => j % 2 === 0 && x === k); if (i < 0) l.push(k, v); else l[i + 1] += `, ${v}`;
+  }
+  overrideMimeType(m) { need(arguments, 1); m = `${m}`; if (this.#state > 2) throw wrongState("MimeType cannot be overridden when the state is LOADING or DONE."); this.#mime = mimeText(m) || 'application/octet-stream'; }
   send(body) {
-    if (this.readyState !== 1 || this.#id) throw new DOMException("The object's state must be OPENED.", 'InvalidStateError');
-    const get = /^(GET|HEAD)$/.test(this.#r.method), [b, type] = get ? [null, null] : pack(body);
-    if (type && !this.#headers.includes('content-type')) this.#headers.push('content-type', type);
-    const done = (error, status, text, url, redirected, headers, data) => {
-      this.#id = 0; clearTimeout(this.#timer);
-      if (error !== null) { this.status = 0; this.#state(4); this.#fire('error'); this.#fire('loadend'); return; }
-      this.status = status; this.statusText = text; this.responseURL = url;
-      this.#answer = { headers, data: new Uint8Array(data), value: undefined };
-      const n = data.byteLength;
-      if (this.#r.async) { this.#state(2); this.#state(3); this.#fire('progress', n); }
-      this.#state(4); this.#fire('load', n); this.#fire('loadend', n);
-    };
-    const args = [this.#r.url, this.#r.method, this.#headers, b, this.withCredentials ? 'include' : 'same-origin', true, false, false];
-    if (!this.#r.async) { done(...$.requestNow(...args)); if (!this.#answer) throw new DOMException(`Failed to execute 'send' on 'XMLHttpRequest': Failed to load '${this.#r.url}'.`, 'NetworkError'); return; }
-    this.#id = $.request(...args, done);
-    this.#fire('loadstart');
-    if (this.timeout > 0) this.#timer = setTimeout(() => { if (this.#id) { $.cancel(this.#id); this.#id = 0; this.#state(4); this.#fire('timeout'); this.#fire('loadend'); } }, this.timeout);
-  }
-  abort() { if (this.#id) { $.cancel(this.#id); this.#id = 0; clearTimeout(this.#timer); this.status = 0; this.#state(4); this.#fire('abort'); this.#fire('loadend'); this.readyState = 0; } }
-  getResponseHeader(k) { if (!this.#answer) return null; k = String(k).toLowerCase(); const h = this.#answer.headers, l = []; for (let i = 0; i < h.length; i += 2) if (h[i] === k) l.push(h[i + 1]); return l.length ? l.join(', ') : null; }
-  getAllResponseHeaders() { if (!this.#answer) return ''; const h = this.#answer.headers; let s = ''; for (let i = 0; i < h.length; i += 2) s += `${h[i]}: ${h[i + 1]}\r\n`; return s; }
-  #charset() { const m = /charset=["']?([^;"'\s]+)/i.exec(this.#mime || this.getResponseHeader('content-type') || ''); return m && $.encoding(m[1]) || 'utf-8'; }
-  get responseText() { if (this.responseType && this.responseType !== 'text') throw new DOMException("The value is only accessible if the object's 'responseType' is '' or 'text'", 'InvalidStateError'); return this.#answer ? this.#text() : ''; }
-  #text() { const a = this.#answer; return a.text === undefined ? a.text = $.decode(a.data, this.#charset(), false) : a.text; }
-  get response() {
-    const a = this.#answer;
-    if (!this.responseType || this.responseType === 'text') return this.responseText;
-    if (!a || this.readyState !== 4) return null;
-    if (a.value === undefined) switch (this.responseType) {
-      case 'json': try { a.value = JSON.parse(this.#text()); } catch { a.value = null; } break;
-      case 'arraybuffer': a.value = a.data.slice().buffer; break;
-      case 'blob': a.value = new Blob([a.data], { type: this.getResponseHeader('content-type') || '' }); break;
-      case 'document': a.value = $.newDocument(this.#text()); break;
+    if (this.#state !== 1 || this.#sent) throw wrongState("Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.");
+    let b = null, type = null; const l = this.#headers; if (/^blob:/i.test(this.#r.url) && this.#r.method !== 'GET') { if (!this.#r.async) throw new DOMException('Only GET is possible for blobs.', 'NetworkError'); this.#sent = true; this.#fail('error'); return; }
+    if (body !== undefined && body !== null && !/^(GET|HEAD)$/.test(this.#r.method)) {
+      const page = $.isNode(body) && body.nodeType === 9; [b, type] = pack(page ? new XMLSerializer().serializeToString(body) : body); if (page) type = 'text/html;charset=UTF-8';
+      const i = l.findIndex((x, j) => j % 2 === 0 && x === 'content-type'); if (i < 0) { if (type) l.push('content-type', type); } else if (page || type === 'text/plain;charset=UTF-8') { const c = charsetIn(l[i + 1]); if (c !== null && !/^utf-8$/i.test(c)) l[i + 1] = l[i + 1].replace(/(;\s*charset\s*=\s*)(?:"[^"]*"|[^;\s]*)/i, '$1UTF-8'); }
     }
-    return a.value === undefined ? null : a.value;
+    this.#loose = !b; this.#size = b ? b.length : 0; const up = this.#upload, heard = up[LISTENERS] || {}, named = up[HANDLERS] || {}; this.#heard = Object.keys(heard).some(k => heard[k].length) || Object.keys(named).some(k => named[k]);
+    this.#sent = true; const args = [this.#r.url, this.#r.method, l, b, this.#with ? 'include' : 'same-origin', true, false, false], more = ['follow', 'default', pagePolicy(), 'about:client', !this.#loose && this.#heard], turn = this.#turn;
+    if (!this.#r.async) {
+      const [error, status, text, url, , headers, , data] = $.requestNow(...args); this.#sent = false; if (error !== null) { this.#state = 4; this.#answer = NO_ANSWER; throw new DOMException(`Failed to execute 'send' on 'XMLHttpRequest': Failed to load '${this.#r.url}'.`, 'NetworkError'); }
+      this.#answer = { status, text, url, headers, data: new Uint8Array(data) }; this.#move(4); const n = data.byteLength; this.#fire('load', n, n); this.#fire('loadend', n, n); return;
+    }
+    this.#fire('loadstart'); if (!this.#loose && this.#heard) this.#fire('loadstart', 0, this.#size, up); if (this.#state !== 1 || !this.#sent || turn !== this.#turn) return;
+    // Every part as it arrives.
+    let parts = [], n = 0, total = 0, told = 0;
+    const join = () => { const a = this.#answer; if (parts.length) { a.data = joinBytes([a.data, ...parts.splice(0)]); a.words = undefined; } };
+    this.#began = $.now();
+    this.#id = $.request(...args, (kind, a, text, url, redirected, headers) => {
+      const id = this.#id, going = () => this.#id === id && id !== 0;
+      if (kind === 'head') {
+        if (!this.#loose) { this.#loose = true; if (this.#heard) for (const t of ['progress', 'load', 'loadend']) { this.#fire(t, this.#size, this.#size, up); if (!going()) return; } }
+        this.#answer = { status: a, text, url, headers, data: new Uint8Array() }; total = this.getResponseHeader('content-encoding') ? 0 : +this.getResponseHeader('content-length') || 0; this.#move(2);
+      } else if (kind === 'data') {
+        $.took(id, a.byteLength); parts.push(new Uint8Array(a)); n += a.byteLength; const now = $.now(); if (now - told < 50) return; told = now; join(); this.#move(3); if (going()) this.#fire('progress', n, total);
+      } else if (kind === 'error') { this.#stop(); this.#fail('error'); } else {
+        const more = parts.length; join(); if (more) { this.#move(3); if (!going()) return; } this.#fire('progress', n, total); if (!going()) return;
+        this.#id = 0; clearTimeout(this.#timer); this.#sent = false; const turn = this.#turn; this.#move(4); if (turn !== this.#turn || this.#state !== 4) return; this.#fire('load', n, total); if (turn === this.#turn) this.#fire('loadend', n, total);
+      }
+    }, more);
+    this.#watch();
   }
-  get responseXML() { return this.#answer && /xml|html/.test(this.getResponseHeader('content-type') || '') ? $.newDocument(this.#text()) : null; }
+  abort() {
+    this.#stop(); const turn = this.#turn; if (this.#state === 1 && this.#sent || this.#state === 2 || this.#state === 3) this.#fail('abort');
+    if (this.#state === 4 && turn === this.#turn) { this.#state = 0; this.#answer = NO_ANSWER; }
+  }
+  getResponseHeader(k) { need(arguments, 1); k = byteText(k).toLowerCase(); const h = this.#answer.headers, l = []; for (let i = 0; i < h.length; i += 2) if (h[i] === k && k !== 'set-cookie') l.push(trimmed(h[i + 1])); return l.length ? l.join(', ') : null; }
+  getAllResponseHeaders() { const h = this.#answer.headers, m = new Map(); for (let i = 0; i < h.length; i += 2) if (!h[i].startsWith('set-cookie')) m.set(h[i], m.has(h[i]) ? `${m.get(h[i])}, ${trimmed(h[i + 1])}` : trimmed(h[i + 1])); return [...m].sort((a, b) => a[0].toUpperCase() < b[0].toUpperCase() ? -1 : 1).map(p => `${p[0]}: ${p[1]}\r\n`).join(''); }
+  #kind() { return this.#mime || mimeText(this.getResponseHeader('content-type') || '') || 'text/xml'; }
+  #charset() { return $.encoding(charsetIn(this.#mime) || charsetIn(this.getResponseHeader('content-type')) || '') || null; }
+  #words() { const a = this.#answer; return a.words === undefined ? a.words = $.decode(a.data, this.#charset() || 'utf-8', false, true) : a.words; }
+  get responseText() { if (this.#type && this.#type !== 'text') throw wrongState("Failed to read the 'responseText' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'text'."); return this.#state > 2 ? this.#words() : ''; }
+  #document() {
+    const kind = essence(this.#kind()), xml = /^(text|application)\/xml$|\+xml$/.test(kind); if (!xml && (kind !== 'text/html' || !this.#type)) return null;
+    const a = this.#answer, d = new DOMParser().parseFromString(xml ? this.#words() : $.decode(a.data, this.#charset() || $.encoding((/<meta[^>]*charset=["']?([\w-]+)/i.exec($.decode(a.data.subarray(0, 1024), 'latin1', false)) || [])[1] || '') || 'utf-8', false, true), xml ? 'application/xml' : 'text/html'); return xml && d.querySelector('parsererror') ? null : d;
+  }
+  get response() {
+    if (!this.#type || this.#type === 'text') return this.responseText; const a = this.#answer; if (this.#state !== 4 || a.failed) return null;
+    if (a.value === undefined) switch (this.#type) {
+      case 'json': try { a.value = JSON.parse($.decode(a.data, 'utf-8', false)); } catch { a.value = null; } break;
+      case 'arraybuffer': a.value = a.data.slice().buffer; break;
+      case 'blob': a.value = new Blob([a.data]); hidden(a.value, 'kind', this.#kind()); break;
+      case 'document': a.value = this.#document(); break;
+    }
+    return a.value;
+  }
+  get responseXML() { if (this.#type && this.#type !== 'document') throw wrongState("Failed to read the 'responseXML' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'document'."); const a = this.#answer; if (this.#state !== 4 || a.failed) return null; return a.value === undefined ? a.value = a.data.length ? this.#document() : null : a.value; }
 }
 constants(XMLHttpRequest, { UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 });
 handlers(XMLHttpRequest.prototype, 'readystatechange');
@@ -2209,6 +2816,9 @@ define('localStorage', $.newStorage(Storage.prototype, false)); define('sessionS
 const agent = $.agent, languages = Object.freeze($.languages);
 class Navigator {}
 const navigator = new Navigator();
+class UserActivation { constructor() { illegal(); } get hasBeenActive() { return $.active(); } get isActive() { return $.activeNow(); } }
+tagged(UserActivation); expose(UserActivation);
+const activation = Object.create(UserActivation.prototype); getters(Navigator.prototype, { userActivation: () => activation });
 getters(Navigator.prototype, {
   userAgent: () => agent, appVersion: () => agent.replace(/^Mozilla\//, ''), appName: () => 'Netscape', appCodeName: () => 'Mozilla', product: () => 'Gecko', productSub: () => '20030107', vendor: () => '', vendorSub: () => '', platform: () => $.platform, oscpu: () => undefined,
   language: () => languages[0], languages: () => languages, onLine: () => true, cookieEnabled: () => true, doNotTrack: () => null, webdriver: () => false, pdfViewerEnabled: () => false,
@@ -2549,6 +3159,40 @@ class WebSocket extends EventTarget {
     }
   }
 }
+class EventSource extends EventTarget {
+  #url; #with; #state = 0; #id = 0; #last = ''; #wait = 3000; #timer = 0; #origin = '';
+  constructor(url, o) {
+    super(); need(arguments, 1); const u = $.url(String(url), doc.baseURI); if (!u) throw new DOMException(`Failed to construct 'EventSource': Cannot open an EventSource to '${url}'. The URL is invalid.`, 'SyntaxError');
+    this.#url = u[0]; this.#with = !!(o && o.withCredentials); this.#open();
+  }
+  get url() { return this.#url; } get withCredentials() { return this.#with; } get readyState() { return this.#state; }
+  close() { this.#state = 2; $.cancel(this.#id); clearTimeout(this.#timer); }
+  #fail() { this.#state = 2; $.cancel(this.#id); dispatch(this, trust(new Event('error')), true); }
+  #again() { if (this.#state === 2) return; this.#state = 0; dispatch(this, trust(new Event('error')), true); if (this.#state === 0) this.#timer = setTimeout(() => this.#open(), this.#wait); }
+  #open() {
+    const d = new TextDecoder(), head = ['accept', 'text/event-stream', 'cache-control', 'no-cache']; if (this.#last) head.push('last-event-id', $.decode(new TextEncoder().encode(this.#last), 'latin1', false));
+    let rest = '', data = [], type = '', id = this.#last;
+    const line = l => {
+      if (!l) { this.#last = id; if (data.length) { const e = new MessageEvent(type || 'message', { data: data.join('\n'), origin: this.#origin, lastEventId: id }); if (this.#state === 1) dispatch(this, trust(e), true); } data = []; type = ''; return; }
+      const i = l.indexOf(':'); if (!i) return; const name = i < 0 ? l : l.slice(0, i), v = i < 0 ? '' : l.slice(l[i + 1] === ' ' ? i + 2 : i + 1);
+      if (name === 'event') type = v; else if (name === 'data') data.push(v); else if (name === 'id') { if (!v.includes('\0')) id = v; } else if (name === 'retry' && /^\d+$/.test(v)) this.#wait = +v;
+    };
+    const now = this.#id = $.request(this.#url, 'GET', head, null, this.#with ? 'include' : 'same-origin', true, true, false, (kind, a, b, url, c, headers) => {
+      if (this.#state === 2 || now !== this.#id) return;
+      if (kind === 'head') {
+        let t = ''; for (let i = 0; i < headers.length; i += 2) if (headers[i] === 'content-type') t = headers[i + 1];
+        if (a !== 200 || !/^text\/event-stream\s*(;|$)/i.test(t)) { $.log('error', `EventSource's response has a status ${a} and a MIME type ("${t}") that does not fit. Aborting the connection.`); this.#fail(); return; }
+        this.#origin = partsOrigin(url); this.#state = 1; dispatch(this, trust(new Event('open')), true);
+      } else if (kind === 'data') {
+        $.took(now, a.byteLength); const t = d.decode(a, { stream: true }); rest += t;
+        const l = rest.split(/\r\n|\n|\r(?=[^])/); rest = l.pop(); for (const x of l) { if (this.#state === 2) return; line(x); }
+      } else if (kind === 'end') { if (rest.endsWith('\r')) line(rest.slice(0, -1)); this.#again(); } else if (a.startsWith('tilos')) { $.log('error', a); this.#fail(); } else this.#again();
+    });
+  }
+}
+constants(EventSource, { CONNECTING: 0, OPEN: 1, CLOSED: 2 });
+handlers(EventSource.prototype, 'open message error');
+tagged(EventSource); expose(EventSource);
 constants(WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
 handlers(WebSocket.prototype, 'open message error close');
 tagged(WebSocket); expose(WebSocket);
@@ -3343,7 +3987,7 @@ Navigator.prototype.requestMediaKeySystemAccess = () => Promise.reject(new DOMEx
 
 if ($.worker) {
   // A worker has no document. What scripts may see of the rest is listed here.
-  const keep = new Set('AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ReadableStream Request Response TextDecoder TextEncoder TextMetrics TransformStream URL URLSearchParams WebSocket Worker WritableStream XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' '));
+  const keep = new Set('AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' '));
   for (const k of Object.getOwnPropertyNames(window)) if (!$.before.has(k) && !keep.has(k) && !k.startsWith('IDB')) delete window[k];
   class WorkerGlobalScope extends EventTarget { constructor() { super(); illegal(); } }
   class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}

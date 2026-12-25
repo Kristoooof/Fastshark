@@ -1,6 +1,6 @@
 {
   "most": 9,
-  "dolog": "A 0.9.1 kész (nyelvi tesztek: 99,99%); az élő listák is, most a többi webes felület jön",
+  "dolog": "A fetch darabonként adja a választ (videókhoz, csevegésekhez); még hátravan: iframe, stíluslap-szabályok, űrlap-ellenőrzés, service worker",
   "lepesek": [
     {
       "nev": "Alap",
@@ -45,7 +45,7 @@
     {
       "nev": "JavaScript és webes felületek",
       "suly": 12,
-      "kesz": 60
+      "kesz": 68
     },
     {
       "nev": "Videó II.: minden formátum",

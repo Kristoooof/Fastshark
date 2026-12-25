@@ -179,7 +179,7 @@ fn fetch_code(engine: &Engine, site: &Site, page: &Url, url: &Url, module: bool,
     shared(engine, site, &key, url.as_str(), module, || {
         // Modules of other sites need their permission, as in `fetch`.
         if module && matches!(url.scheme(), "http" | "https" | "data") {
-            let r = engine.net.fetch(&Fetch {
+            let r = engine.net.fetch_whole(&Fetch {
                 url: url.clone(),
                 method: "GET".into(),
                 headers: Vec::new(),
@@ -188,7 +188,8 @@ fn fetch_code(engine: &Engine, site: &Site, page: &Url, url: &Url, module: bool,
                 cors: true,
                 page,
                 partition: &site.partition,
-                reload: false,
+                manner: Default::default(),
+                brake: Default::default(),
             })?;
             if r.status >= 400 {
                 return Err(format!("{url}: {}", r.status).into());

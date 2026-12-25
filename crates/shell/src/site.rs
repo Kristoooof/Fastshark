@@ -18,7 +18,7 @@ use fastshark_engine::layout::Scrolls;
 use fastshark_engine::layout::changes::difference;
 use fastshark_engine::media::file::Piece;
 use fastshark_engine::media::sound::{Device, Frame, Mixer, Speaker};
-use fastshark_engine::net::{self, Fetch, Fetched, Request, Response};
+use fastshark_engine::net::{self, Fetch, Fetched, Flow, Request, Response, STOPPED};
 use fastshark_engine::paint::{Canvas, Painter, Rect};
 use fastshark_engine::script::storage::{Storage, StoreAnswer, StoreCall};
 use fastshark_engine::script::{self, Input, Mouse, MouseKind, Output, Script, Setup};
@@ -49,6 +49,8 @@ const HIBERNATE_AFTER: Duration = Duration::from_secs(30);
 struct Client {
     out: Mutex<os::Writer>,
     waiting: Mutex<HashMap<u64, SyncSender<Answer>>>,
+    /// Those that get their answer in parts.
+    flows: Mutex<HashMap<u64, Sender<Answer>>>,
     next: AtomicU64,
     sockets: Mutex<HashMap<u64, Listener>>,
     speaker: Speakers,
@@ -92,6 +94,11 @@ impl Client {
     }
 
     fn answered(&self, id: u64, answer: Answer) {
+        let flow = self.flows.lock().unwrap_or_else(PoisonError::into_inner).get(&id).cloned();
+        if let Some(f) = flow {
+            let _ = f.send(answer);
+            return;
+        }
         let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
         if let Some(w) = waiting {
             let _ = w.send(answer);
@@ -196,23 +203,61 @@ impl net::Remote for Outside {
         }
     }
 
-    fn fetch(&self, f: &Fetch) -> Result<Fetched, String> {
-        let answer = self.0.call(Call::Fetch {
-            url: f.url.clone(),
-            method: f.method.clone(),
-            headers: f.headers.clone(),
-            body: f.body.clone().map(Blob),
-            credentials: f.credentials,
-            cors: f.cors,
-            page: f.page.clone(),
-            reload: f.reload,
+    fn fetch(&self, f: &Fetch, sink: &mut net::Sink) -> Result<(), String> {
+        let c = &self.0;
+        let id = c.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = channel();
+        c.flows.lock().unwrap_or_else(PoisonError::into_inner).insert(id, tx);
+        let forget = |c: &Client| drop(c.flows.lock().unwrap_or_else(PoisonError::into_inner).remove(&id));
+        c.send(&ToBrowser::Call {
+            id,
+            call: Call::Fetch {
+                url: f.url.clone(),
+                method: f.method.clone(),
+                headers: f.headers.clone(),
+                body: f.body.clone().map(Blob),
+                credentials: f.credentials,
+                cors: f.cors,
+                page: f.page.clone(),
+                manner: f.manner.clone(),
+            },
         });
-        match answer {
-            Answer::Fetched { url, redirected, status, status_text, headers, body, opaque } => {
-                Ok(Fetched { url, redirected, status, status_text, headers, body: body.0, opaque })
+        // Without the other end, waiting below ends as well.
+        let client = c.clone();
+        f.brake.also(move || drop(client.flows.lock().unwrap_or_else(PoisonError::into_inner).remove(&id)));
+        let stop = || {
+            forget(c);
+            c.send(&ToBrowser::Took { id, bytes: None });
+        };
+        loop {
+            let Ok(answer) = rx.recv() else {
+                stop();
+                return Err(STOPPED.into());
+            };
+            let goes_on = match answer {
+                Answer::Head { url, redirected, status, status_text, headers, kind } => {
+                    let body = Vec::new();
+                    sink(Flow::Head(Box::new(Fetched { url, redirected, status, status_text, headers, body, kind })))
+                }
+                Answer::Data(b) => {
+                    let n = b.0.len() as u64;
+                    let more = sink(Flow::Data(b.0));
+                    c.send(&ToBrowser::Took { id, bytes: Some(n) });
+                    more
+                }
+                end => {
+                    forget(c);
+                    return match end {
+                        Answer::End => Ok(()),
+                        Answer::Failed(why) => Err(why),
+                        _ => Err(REFUSED.into()),
+                    };
+                }
+            };
+            if !goes_on {
+                stop();
+                return Ok(());
             }
-            Answer::Failed(why) => Err(why),
-            _ => Err(REFUSED.into()),
         }
     }
 
@@ -365,6 +410,7 @@ pub fn main() -> ExitCode {
     let client = Arc::new(Client {
         out: Mutex::new(to),
         waiting: Mutex::default(),
+        flows: Mutex::default(),
         next: AtomicU64::new(1),
         sockets: Mutex::default(),
         speaker: Speakers::default(),

@@ -283,6 +283,11 @@ szálon (1%-ért 28 MB).
 - **Nyelv:** `using`, `Array.fromAsync`, `RegExp.escape`, átméretezhető `ArrayBuffer`, bájtok base64 alakja, `import … with`, `Atomics`.
 - **Oldal:** élő listák, `<iframe>` (a másik webhelyé külön folyamatban), a kijelölés láthatósága, `EventSource`, az űrlapok
   ellenőrzése, a stíluslapok szabályainak olvasása, `CompressionStream`, `navigator.userActivation`, service worker.
+- **Kész:** élő listák; a válaszok darabonként érkeznek a hálózattól a lapig (`net.rs` `Flow`, `sites.rs` `Current`): ha az oldal nem
+  olvassa, a kiszolgáló vár, ha megszakítja, a kapcsolat is megszűnik. A szabvány szerinti `ReadableStream`, `WritableStream`,
+  `TransformStream`, `fetch` (`Headers`, `Request`, `Response`, átirányítás, `Referer`, a más webhelyektől kapott engedélyek
+  megjegyzése), `XMLHttpRequest`, `EventSource`, `CompressionStream`, `navigator.userActivation`.
+- **Hiányzik még, külön lépésként:** `WebAssembly`, a `crypto.subtle` titkosító függvényei.
 - **WebGL** külön döntés: a videókártya nélkül lassú volna, a hardveres dekódolás folyamatára épülhet.
 
 **Mérés:** `test262` (a hivatalos tesztcsomag; a javaslatok nélkül 48 326 teszt), így futtatható:
@@ -301,6 +306,16 @@ bájtok base64 alakja, az iterátorok és halmazok segédfüggvényei, `Temporal
 
 A tesztek két valódi hibát is találtak, mindkettő weboldalakon is előjöhetett: a gépi kód eredménye a motor leállásakor kétszer
 szabadult fel (összeomlás lap bezárásakor), és egy hiányzó globális változó „hiányzó” maradt, ha később kapott értéket.
+
+**Webes felületek mérése:** a böngészőgyártók közös tesztcsomagjával (web-platform-tests), a saját kiszolgálóját elindítva:
+`cargo run --profile fast -p fastshark-engine --example wpt -- CÍM…`. A maradék nagy része iframe-et, `WebAssembly`-t vagy a tesztekhez
+tartozó tanúsítványt kér.
+
+| Mappa | átmegy |
+| --- | ---: |
+| `streams` | 1309 / 1448 |
+| `fetch/api` | 2054 / 2268 |
+| `xhr` és `eventsource` | 1251 / 1495 |
 
 **Feltétel:** a hivatalos nyelvi tesztcsomag (test262) elfogadott szabványra vonatkozó részének legalább 99,9%-a átmegy, és egy másik webhelyről
 beágyazott videólejátszó működik.
