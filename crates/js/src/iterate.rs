@@ -388,11 +388,10 @@ impl Vm {
             },
             _ => {
                 let (Kind::Map(t) | Kind::Set(t)) = self.heap.kind(o) else { return Ok(None) };
-                let found = (at..t.entries.len()).find_map(|i| Some((i, t.entries[i].clone()?)));
-                match found {
+                match t.next_from(at).map(|(n, e)| (n, e.clone())) {
                     None => None,
-                    Some((i, (key, v))) => {
-                        next = i + 1;
+                    Some((n, (key, v))) => {
+                        next = n;
                         Some(match kind {
                             IterKind::MapKeys | IterKind::SetValues => key,
                             IterKind::MapValues => v,

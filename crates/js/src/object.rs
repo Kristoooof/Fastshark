@@ -226,16 +226,23 @@ pub struct Promise {
     pub handled: bool,
 }
 
-/// The entries of a `Map` or `Set`, in the order in which they came.
+/// The entries of a `Map` or `Set`, in the order in which they came. Each has a
+/// number that never changes, by which iterators remember where they are. So
+/// what was deleted can be cleaned up at any time.
 #[derive(Default)]
 pub struct Table {
-    /// Numbers of entries, sorted into places by hash. Empty while there are
+    /// Places of entries, sorted into this list by hash. Empty while there are
     /// only a few.
     index: Vec<u32>,
     /// Places in the index that are not free, also of deleted entries.
     used: usize,
     pub entries: Vec<Option<(Value, Value)>>,
-    /// Counts clean-ups, which move entries.
+    /// Numbers of the entries, if they are not just one after the other.
+    numbers: Vec<u32>,
+    /// The number of the first entry.
+    base: usize,
+    /// Nothing is left before this place.
+    first: usize,
     pub live: usize,
 }
 
@@ -323,9 +330,18 @@ impl Table {
             return;
         }
         let k = if matches!(k, Value::Num(0.0)) { Value::Num(0.0) } else { k };
+        if let Some(last) = self.numbers.last() {
+            match last.checked_add(1) {
+                Some(n) => self.numbers.push(n),
+                // After four billion entries iterators may lose their place.
+                None => (self.numbers, self.base) = (Vec::new(), 0),
+            }
+        }
         self.entries.push(Some((k, v)));
         self.live += 1;
-        if self.entries.len() > FEW && (self.used + 1) * 4 > self.index.len() * 3 {
+        // There always has to be a free place, where a search ends.
+        let is_tight = !self.index.is_empty() && (self.used + 1) * 4 > self.index.len() * 3;
+        if is_tight || self.index.is_empty() && self.entries.len() > FEW {
             self.build_index();
         } else if !self.index.is_empty() {
             self.enter(self.entries.len() - 1);
@@ -339,25 +355,133 @@ impl Table {
         }
         self.entries[i] = None;
         self.live -= 1;
-        // Holes at the end can go without disturbing anybody who iterates.
-        while self.entries.last().is_some_and(Option::is_none) {
-            self.entries.pop();
+        while self.entries.get(self.first).is_some_and(Option::is_none) {
+            self.first += 1;
+        }
+        // Then the work is less than what filling the holes was.
+        if self.entries.len() > 2 * self.live + 16 {
+            self.compact();
         }
         true
     }
 
     pub fn clear(&mut self) {
-        self.index.clear();
-        self.used = 0;
-        self.entries.iter_mut().for_each(|e| *e = None);
-        self.live = 0;
+        let next = self.number(self.entries.len());
+        *self = Table { base: next, ..Table::default() };
     }
 
-    /// Removes the holes once nobody can be iterating.
-    pub fn compact(&mut self) {
-        if self.entries.len() > 32 && self.live * 4 < self.entries.len() {
-            self.entries.retain(Option::is_some);
-            self.build_index();
+    /// The number of the entry at a place, or of the next one to come.
+    fn number(&self, place: usize) -> usize {
+        match self.numbers.get(place) {
+            Some(n) => *n as usize,
+            None => self.numbers.last().map_or(self.base + place, |n| *n as usize + 1),
+        }
+    }
+
+    /// The first entry with this number or a later one, and the number to go
+    /// on with after it.
+    pub fn next_from(&self, number: usize) -> Option<(usize, &(Value, Value))> {
+        let place = if self.numbers.is_empty() {
+            number.saturating_sub(self.base)
+        } else {
+            self.numbers.partition_point(|n| (*n as usize) < number)
+        };
+        let place = place.max(self.first);
+        let (i, e) = self.entries.iter().enumerate().skip(place).find_map(|(i, e)| Some((i, e.as_ref()?)))?;
+        Some((self.number(i) + 1, e))
+    }
+
+    /// Removes the holes.
+    fn compact(&mut self) {
+        let holes = self.entries.len() - self.live;
+        if self.numbers.is_empty() && self.first == holes {
+            // As in a queue: the rest still has numbers one after the other.
+            self.base += holes;
+        } else if let Ok(end) = u32::try_from(self.number(self.entries.len())) {
+            let all = (0..self.entries.len()).filter(|i| self.entries[*i].is_some());
+            let mut numbers: Vec<u32> = all.map(|i| self.number(i) as u32).collect();
+            // The numbers at the end were given away already.
+            if numbers.last().is_none_or(|n| *n + 1 != end) {
+                numbers.push(end - 1);
+            }
+            self.numbers = numbers;
+        } else {
+            return;
+        }
+        let keep = self.numbers.len();
+        let last_is_hole = keep > self.live;
+        self.entries.retain(Option::is_some);
+        if last_is_hole {
+            self.entries.push(None);
+        }
+        if self.entries.capacity() > 4 * self.entries.len() + 16 {
+            self.entries.shrink_to(2 * self.entries.len());
+        }
+        self.first = 0;
+        self.build_index();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Random changes, compared with a plain list. Iterators that are on their
+    /// way see all that is left, and all that is new, once.
+    #[test]
+    fn tables() {
+        let mut seed = 5u64;
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        for round in 0..60 {
+            let (mut t, mut list, mut count) = (Table::default(), Vec::<(u64, u64)>::new(), 0);
+            // Iterators, with the number of the last change that they have seen.
+            let mut going = vec![(0usize, 0u64); 3];
+            let keys = [3, 12, 60, 900][round % 4];
+            for _ in 0..3000 {
+                let k = rnd(keys);
+                let v = |n: u64| Value::Num(n as f64);
+                match rnd(100) {
+                    0 if round % 3 == 0 => {
+                        t.clear();
+                        list.clear();
+                    }
+                    0..50 => {
+                        t.set(v(k), v(k + 1));
+                        if list.iter().all(|e| e.0 != k) {
+                            count += 1;
+                            list.push((k, count));
+                        }
+                    }
+                    50..80 => {
+                        let known = list.iter().position(|e| e.0 == k);
+                        assert_eq!(t.delete(&v(k)), known.map(|i| list.remove(i)).is_some());
+                    }
+                    80..90 if !list.is_empty() => {
+                        // The oldest one, as in many caches.
+                        let first = t.next_from(0).map(|(_, e)| e.0.clone()).expect("one");
+                        assert!(first.same_value_zero(&v(list.remove(0).0)) && t.delete(&first));
+                    }
+                    _ => {
+                        let g = rnd(3) as usize;
+                        let wanted = list.iter().find(|e| e.1 > going[g].1);
+                        let found = t.next_from(going[g].0);
+                        assert_eq!(found.is_some(), wanted.is_some());
+                        match (found, wanted) {
+                            (Some((n, e)), Some(w)) => {
+                                assert!(e.0.same_value_zero(&v(w.0)));
+                                going[g] = (n, w.1);
+                            }
+                            _ => going[g] = (0, 0),
+                        }
+                    }
+                }
+                assert_eq!((t.live, t.has(&v(k))), (list.len(), list.iter().any(|e| e.0 == k)));
+                assert!(t.entries.len() <= 2 * t.live + 18, "{} for {}", t.entries.len(), t.live);
+                assert!(t.index.is_empty() || t.index.contains(&FREE));
+            }
         }
     }
 }

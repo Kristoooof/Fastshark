@@ -220,13 +220,11 @@ fn for_each(vm: &mut Vm, c: Call, is_set: bool) -> Res {
     let (f, this) = (vm.callback(c, 0)?, vm.arg(c, 1));
     let mut i = 0;
     loop {
-        let entries = &table(vm, c, is_set)?.entries;
-        let Some(e) = entries.get(i) else { return Ok(Value::Undefined) };
-        i += 1;
-        if let Some((key, v)) = e.clone() {
-            let me = vm.this(c);
-            vm.call(&f, this.clone(), &[v, key, me])?;
-        }
+        let Some((next, (key, v))) = table(vm, c, is_set)?.next_from(i) else { return Ok(Value::Undefined) };
+        let (key, v) = (key.clone(), v.clone());
+        i = next;
+        let me = vm.this(c);
+        vm.call(&f, this.clone(), &[v, key, me])?;
     }
 }
 
@@ -330,13 +328,9 @@ fn holds(vm: &Vm, o: Obj, v: &Value) -> bool {
 /// The next member from place `i` on, while the set may change.
 fn next_member(vm: &Vm, o: Obj, i: &mut usize) -> Option<Value> {
     let Kind::Set(t) = vm.heap.kind(o) else { return None };
-    while let Some(e) = t.entries.get(*i) {
-        *i += 1;
-        if let Some((v, _)) = e {
-            return Some(v.clone());
-        }
-    }
-    None
+    let (next, (v, _)) = t.next_from(*i)?;
+    *i = next;
+    Some(v.clone())
 }
 
 fn new_set_of(vm: &mut Vm, copy: Option<Obj>) -> Obj {
