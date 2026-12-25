@@ -552,6 +552,8 @@ pub(crate) struct World {
     number: u64,
     /// The databases of its origin, once it has asked for them.
     tables: Option<Arc<crate::database::Origin>>,
+    /// The names of all elements, and the state of the document they are from.
+    tags: Option<((u64, usize), crate::fast::HashSet<Box<str>>)>,
     storage: storage::Shared,
     /// What the user had done before the page was frozen.
     thaw: Option<String>,
@@ -735,6 +737,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         duty: setup.worker.as_ref().and_then(|o| o.service.clone()).map(service::Duty::new),
         leaving: false,
         number,
+        tags: None,
         tables: None,
         storage: setup.storage.clone(),
         thaw: setup.kept.clone(),

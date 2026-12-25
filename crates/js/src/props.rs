@@ -931,6 +931,12 @@ impl Vm {
     /// What is known about a property of all objects of some shape: `Some` of
     /// nothing if they do not have it.
     fn known_place(&self, o: Obj, key: Key) -> Option<Option<&Value>> {
+        let site = self.known_site(o, key)?;
+        let holder = if site.holder == u32::MAX { o } else { Obj(site.holder) };
+        Some(if site.slot == MISSING { None } else { Some(&self.heap.get(holder).slots[site.slot as usize]) })
+    }
+
+    fn known_site(&self, o: Obj, key: Key) -> Option<Site> {
         let shape = self.heap.get(o).shape;
         let p = &self.places[place(shape, key)];
         if p.site.shape != shape
@@ -940,11 +946,7 @@ impl Vm {
         {
             return None;
         }
-        let holder = if p.site.holder == u32::MAX { o } else { Obj(p.site.holder) };
-        if holder != o && p.site.epoch != self.heap.epoch {
-            return None;
-        }
-        Some(if p.site.slot == MISSING { None } else { Some(&self.heap.get(holder).slots[p.site.slot as usize]) })
+        (p.site.holder == u32::MAX || p.site.epoch == self.heap.epoch).then_some(p.site)
     }
 
     /// Looks for a property, and remembers for all objects of this shape
@@ -1189,7 +1191,15 @@ impl Vm {
     pub(crate) fn get_named(&mut self, linked: &Linked, i: u32, v: &Value) -> Res {
         let key = linked.keys[i as usize];
         if let Value::Obj(o) = v {
-            self.remember(linked, i, *o, key);
+            if let Some(site) = self.remember(linked, i, *o, key) {
+                // Most often that was all there is to do.
+                let holder = if site.holder == u32::MAX { *o } else { Obj(site.holder) };
+                let v = &self.heap.get(holder).slots[site.slot as usize];
+                if !matches!(v, Value::Accessor(..)) {
+                    let v = v.clone();
+                    return Ok(self.keep(v));
+                }
+            }
         } else if let (Value::Str(_), false, None) = (v, key == k::LENGTH, key.as_index()) {
             self.remember_text(linked, i, key);
         }
@@ -1197,18 +1207,23 @@ impl Vm {
     }
 
     /// Notes where a property is found, if that holds for the whole shape.
-    fn remember(&mut self, linked: &Linked, i: u32, o: Obj, key: Key) {
+    /// Returns the place if there is one.
+    fn remember(&mut self, linked: &Linked, i: u32, o: Obj, key: Key) -> Option<Site> {
         if self.heap.get(o).shape == NO_SHAPE {
             if self.is_regular(o, key)
                 && let Some(slot) = self.heap.entry_of(o, key)
             {
                 linked.sites[i as usize].set(Site { shape: DICTIONARY, holder: o.0, slot, ..Site::EMPTY });
             }
-            return;
+            return None;
         }
-        if let Some(site) = self.find_place(o, key) {
-            linked.sites[i as usize].set(site);
-        }
+        // Another place in the source may have looked for the same.
+        let site = match self.known_site(o, key) {
+            Some(s) => s,
+            None => self.find_place(o, key)?,
+        };
+        linked.sites[i as usize].set(site);
+        (site.slot != MISSING).then_some(site)
     }
 
     /// `o v` are the last two of the first `n` values on the stack.
@@ -1242,6 +1257,17 @@ impl Vm {
             Value::Obj(o) if self.is_regular(*o, key) && !self.heap.get(*o).lazy => Some((*o, self.heap.get(*o).shape)),
             _ => None,
         };
+        // An ordinary property that is there already.
+        if let Some((o, shape)) = before.filter(|b| b.1 != NO_SHAPE)
+            && let Some((slot, flags)) = self.heap.slot_in_shape(shape, key)
+            && flags.has(Flags::WRITABLE)
+            && !matches!(self.heap.get(o).slots[slot], Value::Accessor(..))
+        {
+            self.heap.get_mut(o).slots[slot] = v;
+            let (generation, epoch) = (self.heap.generation, self.heap.epoch);
+            linked.sites[i as usize].set(Site { shape, generation, epoch, holder: u32::MAX, slot: slot as u32 });
+            return Ok(());
+        }
         self.scoped(&[target.clone(), v.clone()], |vm| vm.assign(target, key, v, strict))?;
         // Remember an own, writable property, or that one was added.
         if let Some((o, shape)) = before.filter(|b| b.1 != NO_SHAPE) {

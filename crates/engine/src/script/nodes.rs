@@ -1863,8 +1863,25 @@ pub fn changed_slots(vm: &mut Vm, _: Call) -> Res {
 /// Elements of the page with this name, also in shadow trees.
 pub fn deep_tags(vm: &mut Vm, c: Call) -> Res {
     let (root, name) = (arg_node(vm, c, 0)?, arg_text(vm, c, 1)?);
-    let doc = world(vm).doc();
-    // Pages with many elements of their own ask this for each of them.
+    // Pages with many elements of their own ask this for each of them, and
+    // most often there is none yet.
+    let w = world(vm);
+    let now = (w.dom.moves(), w.doc().len());
+    if w.tags.as_ref().is_none_or(|t| t.0 != now) {
+        let doc = w.doc();
+        let all = (0..doc.len() as u32).filter_map(|n| doc.tag(NodeId(n)));
+        let mut tags = crate::fast::HashSet::default();
+        for t in all {
+            if !tags.contains(t) {
+                tags.insert(t.into());
+            }
+        }
+        w.tags = Some((now, tags));
+    }
+    if w.tags.as_ref().is_some_and(|t| !t.1.contains(&*name)) {
+        return Ok(Value::Obj(vm.new_array(Vec::new())));
+    }
+    let doc = w.doc();
     let f = Finder::new(doc, Mark::Tag(&name));
     let all: Vec<NodeId> = if doc.has_shadows() {
         doc.deep(root).into_iter().filter(|n| f.has(*n)).collect()
