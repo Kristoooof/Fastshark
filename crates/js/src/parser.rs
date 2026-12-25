@@ -18,24 +18,19 @@ const MAX_CHAIN: u32 = 5000;
 /// For threads that read a part. Enough for the deepest nesting.
 const STACK: usize = 32 << 20;
 
-/// What a function around the code allows in it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Around {
-    pub new_target: bool,
-    /// `super.x`
-    pub super_member: bool,
-    /// `super()`
-    pub super_call: bool,
-    /// In the value of a field, where `arguments` means nothing.
-    pub field: bool,
-}
-
 /// The `#names` of a class.
 #[derive(Default)]
 struct Secrets {
     /// With the kind of its accessor, if it is one, and whether it is static.
     known: HashMap<Name, (Option<FunctionKind>, bool)>,
     used: Vec<(Name, u32)>,
+}
+
+/// What one thread has read.
+struct Piece {
+    body: Vec<Stmt>,
+    evals: u32,
+    last_eval: Option<u32>,
 }
 
 /// Where a statement stands.
@@ -77,6 +72,10 @@ struct Parser<'s> {
     last_pause: Option<u32>,
     /// Where the last variable with the name `await` is.
     last_await: Option<u32>,
+    /// Where this function calls `eval` last.
+    last_eval: Option<u32>,
+    /// How many of these calls there were, everywhere.
+    evals: u32,
     /// The last body began with "use strict".
     directive: bool,
     /// The classes around. Without any, nobody checks `#names`.
@@ -184,6 +183,8 @@ fn parser(mut lexer: Lexer, module: bool) -> Result<Parser> {
         in_static: false,
         last_pause: None,
         last_await: None,
+        last_eval: None,
+        evals: 0,
         directive: false,
         secrets: Vec::new(),
         trusted: false,
@@ -611,7 +612,7 @@ impl Parser<'_> {
         let from: Vec<usize> = std::iter::once(start).chain(cuts.iter().copied()).collect();
         let next = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
-        let done: Vec<OnceLock<Vec<Stmt>>> = cuts.iter().map(|_| OnceLock::new()).collect();
+        let done: Vec<OnceLock<Piece>> = cuts.iter().map(|_| OnceLock::new()).collect();
         let this = &*self;
         let work = || {
             loop {
@@ -632,7 +633,7 @@ impl Parser<'_> {
             }
             work();
         });
-        let done: Option<Vec<Vec<Stmt>>> = done.into_iter().map(OnceLock::into_inner).collect();
+        let done: Option<Vec<Piece>> = done.into_iter().map(OnceLock::into_inner).collect();
         let Some(done) = done else {
             // The guesses are bad here; reading it twice was enough.
             self.in_pieces = false;
@@ -641,11 +642,17 @@ impl Parser<'_> {
         self.lexer.start_at(stop as u32);
         self.tok = self.lexer.next_token().ok()?;
         self.last_end = stop as u32;
-        Some(done.into_iter().flatten().collect())
+        let mut all = Vec::new();
+        for p in done {
+            self.evals += p.evals;
+            self.last_eval = p.last_eval.or(self.last_eval);
+            all.extend(p.body);
+        }
+        Some(all)
     }
 
     /// The statements from `start`, if one of them ends at `stop`.
-    fn piece(&self, start: usize, stop: usize, end: Option<T>) -> Option<Vec<Stmt>> {
+    fn piece(&self, start: usize, stop: usize, end: Option<T>) -> Option<Piece> {
         let mut lexer = Lexer::new(self.lexer.source());
         lexer.start_at(start as u32);
         (lexer.strict, lexer.module) = (self.strict, self.module);
@@ -664,7 +671,7 @@ impl Parser<'_> {
             // Nothing after it has been read as part of a statement.
             None => p.last_end as usize == stop,
         };
-        fits.then_some(out)
+        fits.then_some(Piece { body: out, evals: p.evals, last_eval: p.last_eval })
     }
 
     fn block(&mut self) -> Result<Vec<Stmt>> {
@@ -1315,7 +1322,8 @@ impl Parser<'_> {
         f: impl FnOnce(&mut Self) -> Result<X>,
     ) -> Result<X> {
         let strict = self.strict;
-        let outer = (self.last_pause.take(), self.last_await.take(), self.around, self.in_static);
+        let outer =
+            (self.last_pause.take(), self.last_await.take(), self.last_eval.take(), self.around, self.in_static);
         let labels = std::mem::take(&mut self.labels);
         let loops = std::mem::take(&mut self.loops);
         let switches = std::mem::take(&mut self.switches);
@@ -1328,7 +1336,7 @@ impl Parser<'_> {
         (self.labels, self.loops, self.switches) = (labels, loops, switches);
         (self.cover, self.no_in) = (cover, no_in);
         (self.strict, self.lexer.strict) = (strict, strict);
-        (self.last_pause, self.last_await, self.around, self.in_static) = outer;
+        (self.last_pause, self.last_await, self.last_eval, self.around, self.in_static) = outer;
         r
     }
 
@@ -1384,6 +1392,7 @@ impl Parser<'_> {
                 field: false,
             };
             p.in_static = false;
+            let evals = p.evals;
             p.expect(T::LParen)?;
             let mut params = Vec::new();
             let mut rest = None;
@@ -1409,13 +1418,28 @@ impl Parser<'_> {
             if p.last_pause.is_some() {
                 return p.fail("parameters cannot wait");
             }
+            let first = p.last_eval.take().is_some();
             p.expect(T::LBrace)?;
             let body = p.body(T::RBrace)?;
             let strict = p.strict;
             p.check_function(name.as_ref(), &params, rest.as_ref(), &body, is_method)?;
             let end = p.tok.end;
             let source = (start, end);
-            Ok(p.skip(Function { name, kind, is_async, is_generator, strict, params, rest, body, source, lazy: None }))
+            let calls = (first, p.last_eval.is_some());
+            let f = Function {
+                name,
+                kind,
+                is_async,
+                is_generator,
+                strict,
+                params,
+                rest,
+                body,
+                source,
+                evals: calls,
+                lazy: None,
+            };
+            Ok(if p.evals == evals { p.skip(f) } else { f })
         })
         .and_then(|f| {
             // The next token belongs to the surroundings again.
@@ -1473,10 +1497,12 @@ impl Parser<'_> {
             return self.fail("invalid parameter");
         }
         let no_in = self.no_in;
+        let first = since(self.last_eval);
         self.advance()?;
         let has_block = self.at(T::LBrace);
         let f = self.in_new_function(is_async, false, |p| {
             p.directive = false;
+            let evals = p.evals;
             let body = if p.eat(T::LBrace)? {
                 p.body(T::RBrace)?
             } else {
@@ -1486,7 +1512,7 @@ impl Parser<'_> {
             };
             p.check_function(None, &list, rest.as_ref(), &body, true)?;
             let end = if has_block { p.tok.end } else { p.last_end };
-            Ok(p.skip(Function {
+            let f = Function {
                 name: None,
                 kind: FunctionKind::Arrow,
                 is_async,
@@ -1496,8 +1522,10 @@ impl Parser<'_> {
                 rest,
                 body,
                 source: (start, end),
+                evals: (first, p.last_eval.is_some()),
                 lazy: None,
-            }))
+            };
+            Ok(if p.evals == evals && !first { p.skip(f) } else { f })
         })?;
         if has_block {
             self.advance()?;
@@ -2001,6 +2029,12 @@ impl Parser<'_> {
                 }
                 T::LParen if calls => {
                     let args = self.arguments()?;
+                    if matches!(bare(&e), Expr::Ident(n, _) if &**n == "eval") {
+                        self.last_eval = Some(pos);
+                        self.evals += 1;
+                        e = Expr::Eval(Box::new(DirectEval { args, around: self.around, pos }));
+                        continue;
+                    }
                     e = Expr::Call { callee: Box::new(e), args, optional: false, pos };
                 }
                 T::Template if !chain => {

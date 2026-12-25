@@ -3,7 +3,7 @@
 //! functions of large pages never run.
 
 use crate::ast::*;
-use crate::compiler::{block_functions, var_names};
+use crate::compiler::{hoistable, var_names};
 use crate::parser::bound_names;
 use crate::value::HashSet;
 
@@ -15,6 +15,7 @@ struct Walk {
     scopes: Vec<HashSet<Name>>,
     seen: HashSet<Name>,
     free: Vec<Name>,
+    functions: bool,
 }
 
 /// The names in the order of their first use. Some may be too many, such as
@@ -23,6 +24,23 @@ pub fn of(f: &Function) -> Vec<Name> {
     let mut w = Walk::default();
     w.function(f, None);
     w.free
+}
+
+/// Names that each parameter uses while it gets its value, and whether there
+/// are functions among them.
+pub fn params(f: &Function) -> (Vec<Vec<Name>>, bool) {
+    let mut functions = false;
+    let mut one = |walk: &dyn Fn(&mut Walk)| {
+        let mut w = Walk::default();
+        walk(&mut w);
+        functions |= w.functions;
+        w.free
+    };
+    let mut out: Vec<Vec<Name>> = f.params.iter().map(|p| one(&|w| w.values(p))).collect();
+    if let Some(r) = &f.rest {
+        out.push(one(&|w| w.target(r)));
+    }
+    (out, functions)
 }
 
 fn lexical_names(body: &[Stmt], out: &mut Vec<Name>) {
@@ -54,7 +72,32 @@ impl Walk {
         self.scopes.pop();
     }
 
+    /// Only what is computed for a target, not its own names.
+    fn values(&mut self, e: &Element) {
+        self.target(&e.target);
+        e.default.iter().for_each(|d| self.expr(d));
+    }
+
+    fn target(&mut self, p: &Pattern) {
+        match p {
+            Pattern::Name(..) => {}
+            Pattern::Member(e) => self.expr(e),
+            Pattern::Array(items, rest) => {
+                items.iter().flatten().for_each(|e| self.values(e));
+                rest.iter().for_each(|r| self.target(r));
+            }
+            Pattern::Object(props, rest) => {
+                for (k, e) in props {
+                    self.key(k);
+                    self.values(e);
+                }
+                rest.iter().for_each(|r| self.target(r));
+            }
+        }
+    }
+
     fn function(&mut self, f: &Function, own: Option<&Name>) {
+        self.functions = true;
         let mut names: Vec<Name> = Vec::new();
         if f.kind != FunctionKind::Arrow {
             names.extend(OWN.map(Name::from));
@@ -67,7 +110,7 @@ impl Walk {
         var_names(&f.body, &mut names);
         lexical_names(&f.body, &mut names);
         if !f.strict {
-            block_functions(&f.body, true, &mut names);
+            names.extend(hoistable(&f.body, &[]).into_iter().map(|h| h.0));
         }
         self.inside(names, |w| {
             f.params.iter().for_each(|p| w.element(p));
@@ -192,6 +235,7 @@ impl Walk {
     }
 
     fn class(&mut self, c: &Class) {
+        self.functions = true;
         let hidden = |m: &Member| if let Key::Private(n) = &m.key { Some(format!("#{n}").into()) } else { None };
         let names = c.name.iter().cloned().chain(c.members.iter().filter_map(hidden)).collect();
         self.inside(names, |w| {
@@ -289,6 +333,8 @@ impl Walk {
                 self.own(&format!("#{n}"));
                 self.expr(e);
             }
+            // Functions with one are never left out.
+            Expr::Eval(e) => self.all(&e.args),
             Expr::Yield(e, _) => e.iter().for_each(|e| self.expr(e)),
         }
     }

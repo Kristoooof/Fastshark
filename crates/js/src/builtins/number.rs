@@ -72,6 +72,9 @@ pub fn install(vm: &mut Vm) {
         ("eval", 1, eval),
     ] {
         let f = vm.method(global, name, length, f);
+        if name == "eval" {
+            vm.eval = Some(f);
+        }
         if name.starts_with("parse") {
             let key = vm.heap.key(name);
             vm.define_hidden(c, key, Value::Obj(f));
@@ -509,7 +512,8 @@ fn unescape(vm: &mut Vm, c: Call) -> Res {
 fn eval(vm: &mut Vm, c: Call) -> Res {
     let v = vm.arg(c, 0);
     let Value::Str(s) = &v else { return Ok(v) };
-    vm.run_script("eval", &s.to_text())
+    let source = crate::code::Source::new("eval", &s.to_text());
+    vm.indirect_eval(&source)
 }
 
 // ---- BigInt ----

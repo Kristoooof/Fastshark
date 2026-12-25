@@ -8,7 +8,7 @@ use crate::SyntaxError;
 use crate::ast::*;
 use crate::code::*;
 use crate::parser::{bare, bound_names};
-use crate::value::HashMap;
+use crate::value::{HashMap, HashSet};
 use std::sync::Arc;
 
 type Result<X> = std::result::Result<X, SyntaxError>;
@@ -24,9 +24,13 @@ struct Binding {
 #[derive(Default)]
 struct Scope {
     names: HashMap<Name, Binding>,
+    /// The names of a function itself, not those of a block.
+    is_function: bool,
+    is_catch: bool,
     /// In a `switch` a declaration may be jumped over.
     uncertain: bool,
-    /// The variable that holds the object of a `with`.
+    /// The variable that holds the object of a `with`, or the one with the
+    /// variables that `eval` adds (`%vars…`).
     with: Option<Name>,
 }
 
@@ -71,13 +75,27 @@ struct Function_ {
     captures: HashMap<Name, u32>,
     capture_info: Vec<CaptureInfo>,
     depth: u32,
+    /// Functions in blocks that are visible in the whole function as well, by
+    /// where they start.
+    hoisted: HashSet<u32>,
+    /// The parameters are being compiled.
+    in_params: bool,
+    /// Simple parameters that `arguments` may have to follow.
+    own_params: u32,
+    writes_params: bool,
+    /// Something but this function might change `arguments`.
+    shares_arguments: bool,
 }
 
 struct Compiler {
     functions: Vec<Function_>,
+    /// Set in a program for a direct `eval`: where its `var` goes.
+    target: Option<Target>,
     source: Arc<Source>,
     /// Where the value of the last expression statement of a script goes.
     result: Option<u32>,
+    /// How many functions are around the statements that give it.
+    level: usize,
     /// Modules keep their variables to themselves.
     is_module: bool,
     /// Number of `with` statements around.
@@ -87,6 +105,16 @@ struct Compiler {
     /// Captured variables of the function that comes next, if it was skipped.
     preset: Vec<CaptureInfo>,
     preset_names: Vec<Name>,
+}
+
+/// Where the variables of a program for `eval` go.
+#[derive(Clone)]
+enum Target {
+    /// Nobody else sees them.
+    Own,
+    Global,
+    /// Those that are new become properties of this hidden object.
+    Object(Name),
 }
 
 enum Place {
@@ -135,6 +163,38 @@ pub fn compile_function(f: &Function, source: Arc<Source>) -> Result<Arc<Code>> 
     Ok(Arc::new(c.finish()))
 }
 
+/// A program for `eval`, which sees the variables in `scope`.
+pub fn compile_eval(p: &Program, source: Arc<Source>, scope: &EvalScope, count: usize) -> Result<Arc<Code>> {
+    let mut c = Compiler::new(source, false);
+    let end = c.source.text.len() as u32;
+    // Stands for everything around: its variables are those of the closure.
+    c.begin(new_code("".into(), FunctionKind::Arrow, scope.strict, c.source.clone(), (0, end)));
+    let level = |l: &Level| Scope {
+        names: l
+            .names
+            .iter()
+            .map(|(n, slot, kind, ready)| (n.clone(), Binding { slot: *slot, kind: *kind, ready: *ready }))
+            .collect(),
+        is_function: l.is_function,
+        is_catch: l.is_catch,
+        with: l.with.clone(),
+        ..Scope::default()
+    };
+    let outer = c.f();
+    outer.scopes = scope.levels.iter().map(level).collect();
+    (outer.captured, outer.code.local_names) = (vec![true; count], vec!["".into(); count]);
+    c.withs = scope.levels.iter().filter(|l| l.with.is_some()).count() as u32;
+    c.begin(new_code("".into(), FunctionKind::Arrow, p.strict, c.source.clone(), (0, end)));
+    c.level = 2;
+    c.emit(Op::Prologue);
+    let result = c.slot("%result");
+    c.result = Some(result);
+    c.eval_program(p, scope)?;
+    c.emit(Op::GetLocal(result));
+    c.emit(Op::Return);
+    Ok(Arc::new(c.finish()))
+}
+
 /// A function that was skipped at first. The variables it takes from outside
 /// have the places that its closures already use.
 pub fn compile_skipped(outer: &Code, l: &Lazy) -> Arc<Code> {
@@ -178,6 +238,7 @@ fn new_code(name: Name, kind: FunctionKind, strict: bool, source: Arc<Source>, r
         capture_names: Vec::new(),
         source,
         range,
+        scope: None,
         lazy: None,
         body: None,
     }
@@ -215,6 +276,8 @@ fn effect(op: Op) -> i32 {
         | Iterate
         | GetAsyncIterator
         | WithFind(_)
+        | NewScope
+        | DeleteGlobal(_)
         | IterNext(_)
         | IterStep
         | IterRest
@@ -230,6 +293,10 @@ fn effect(op: Op) -> i32 {
         | Mul | Div | Rem | Exp | BitAnd | BitOr | BitXor | Shl | Shr | UShr | Eq | Ne | StrictEq | StrictNe | Lt
         | Le | Gt | Ge | In | Instanceof | JumpIfFalse(_) | JumpIfTrue(_) | AndJump(_) | OrJump(_) | NullishJump(_)
         | JumpIfDefined(_) | InitFields | Return | Throw | SetFields | NewSpread | Resume(_) => -1,
+        SetWith(_) => -2,
+        AddVar(_) | GlobalFunction(..) => -1,
+        DirectEval(u32::MAX) => -3,
+        DirectEval(n) => -(n as i32) - 2,
         SetIndex | GetSuper | SetPrivate | AddPrivate | AddPrivateMethod(_) | DefineIndex | DefineMethod(..)
         | CallSpread | SuperCallSpread | IterClose | IterCloseUnder | IterCloseQuiet | EndFinally(_) => -2,
         SetSuper => -3,
@@ -329,32 +396,103 @@ fn var_names_of(s: &Stmt, out: &mut Vec<Name>) {
     }
 }
 
-/// Functions declared inside of blocks, which old scripts expect to see in
-/// the whole function.
-pub(crate) fn block_functions(body: &[Stmt], top: bool, out: &mut Vec<Name>) {
-    for s in body {
+/// Functions declared inside of blocks, which old scripts expect to see in the
+/// whole function: name and place. Left out are those that could not be a
+/// `var`, because something around them has the same name.
+pub(crate) fn hoistable(body: &[Stmt], params: &[Name]) -> Vec<(Name, u32)> {
+    let mut w = Hoist { around: vec![Vec::new()], out: Vec::new() };
+    let own = &mut w.around[0];
+    own.extend(params.iter().cloned());
+    body.iter().for_each(|s| lexical_of(s, false, own));
+    body.iter().for_each(|s| w.stmt(s, false));
+    w.out
+}
+
+struct Hoist {
+    around: Vec<Vec<Name>>,
+    out: Vec<(Name, u32)>,
+}
+
+fn lexical_of(s: &Stmt, functions: bool, out: &mut Vec<Name>) {
+    match &s.kind {
+        StmtKind::Var(VarKind::Var, _) => {}
+        StmtKind::Var(_, d) => d.iter().for_each(|(p, _)| bound_names(p, out)),
+        StmtKind::Class(c) => out.extend(c.name.clone()),
+        StmtKind::Function(f) if functions => out.extend(f.name.clone()),
+        StmtKind::Labeled(_, s) => lexical_of(s, functions, out),
+        _ => {}
+    }
+}
+
+impl Hoist {
+    fn block<'a>(&mut self, body: impl Iterator<Item = &'a Stmt> + Clone, mut own: Vec<Name>) {
+        body.clone().for_each(|s| lexical_of(s, true, &mut own));
+        self.around.push(own);
+        body.for_each(|s| self.stmt(s, true));
+        self.around.pop();
+    }
+
+    fn one(&mut self, s: &Stmt) {
+        self.block(std::iter::once(s), Vec::new());
+    }
+
+    fn stmt(&mut self, s: &Stmt, in_block: bool) {
         match &s.kind {
-            StmtKind::Function(f) if !top && !f.is_async && !f.is_generator => out.extend(f.name.clone()),
-            StmtKind::Block(b) => block_functions(b, false, out),
-            StmtKind::If(_, a, b) => {
-                block_functions(std::slice::from_ref(a), false, out);
-                b.iter().for_each(|b| block_functions(std::slice::from_ref(b), false, out));
+            StmtKind::Function(f) if in_block && !f.is_async && !f.is_generator => {
+                let n = self.around.len() - 1;
+                if let Some(name) = f.name.as_ref().filter(|x| !self.around[..n].iter().any(|a| a.contains(x))) {
+                    self.out.push((name.clone(), f.source.0));
+                }
             }
-            StmtKind::For { body, .. }
-            | StmtKind::ForEach { body, .. }
-            | StmtKind::While(_, body)
-            | StmtKind::DoWhile(body, _)
-            | StmtKind::With(_, body)
-            | StmtKind::Labeled(_, body) => block_functions(std::slice::from_ref(body), false, out),
-            StmtKind::Switch(_, cases) => cases.iter().for_each(|c| block_functions(&c.1, false, out)),
+            StmtKind::Block(b) => self.block(b.iter(), Vec::new()),
+            StmtKind::If(_, a, b) => {
+                self.one(a);
+                b.iter().for_each(|b| self.one(b));
+            }
+            StmtKind::For { init, body, .. } => {
+                let mut own = Vec::new();
+                init.iter().for_each(|i| lexical_of(i, false, &mut own));
+                self.around.push(own);
+                self.one(body);
+                self.around.pop();
+            }
+            StmtKind::ForEach { head, body, .. } => {
+                let mut own = Vec::new();
+                match head {
+                    ForHead::Declare(VarKind::Var, _) | ForHead::Assign(_) => {}
+                    ForHead::Declare(_, p) => bound_names(p, &mut own),
+                }
+                self.around.push(own);
+                self.one(body);
+                self.around.pop();
+            }
+            StmtKind::While(_, body) | StmtKind::DoWhile(body, _) | StmtKind::With(_, body) => self.one(body),
+            StmtKind::Labeled(_, body) => self.stmt(body, in_block),
+            StmtKind::Switch(_, cases) => self.block(cases.iter().flat_map(|c| &c.1), Vec::new()),
             StmtKind::Try(t) => {
-                block_functions(&t.block, false, out);
-                t.handler.iter().for_each(|h| block_functions(&h.1, false, out));
-                t.finalizer.iter().for_each(|f| block_functions(f, false, out));
+                self.block(t.block.iter(), Vec::new());
+                if let Some((p, body)) = &t.handler {
+                    let mut own = Vec::new();
+                    // `catch (f) { function f() {} }` is tolerated.
+                    if let Some(p) = p.as_ref().filter(|p| !matches!(p, Pattern::Name(..))) {
+                        bound_names(p, &mut own);
+                    }
+                    self.around.push(own);
+                    self.block(body.iter(), Vec::new());
+                    self.around.pop();
+                }
+                t.finalizer.iter().for_each(|f| self.block(f.iter(), Vec::new()));
             }
             _ => {}
         }
     }
+}
+
+fn unlabeled(mut s: &Stmt) -> &Stmt {
+    while let StmtKind::Labeled(_, b) = &s.kind {
+        s = b;
+    }
+    s
 }
 
 /// The declaration behind `export`.
@@ -366,8 +504,10 @@ impl Compiler {
     fn new(source: Arc<Source>, is_module: bool) -> Compiler {
         Compiler {
             functions: Vec::new(),
+            target: None,
             source,
             result: None,
+            level: 1,
             is_module,
             withs: 0,
             has_fields: Vec::new(),
@@ -386,17 +526,33 @@ impl Compiler {
         self.functions.push(Function_ {
             code,
             // The first one is for `this`, `arguments` and the own name.
-            scopes: vec![Scope::default(), Scope::default()],
+            scopes: vec![Scope::default(), Scope { is_function: true, ..Scope::default() }],
             control: Vec::new(),
             captured: Vec::new(),
             captures: HashMap::default(),
             capture_info: Vec::new(),
             depth: 0,
+            hoisted: HashSet::default(),
+            in_params: false,
+            own_params: 0,
+            writes_params: false,
+            shares_arguments: false,
         });
     }
 
     fn finish(&mut self) -> Code {
-        let Function_ { mut code, captured, capture_info, .. } = self.functions.pop().expect("inside a function");
+        let mut f = self.functions.pop().expect("inside a function");
+        let arguments = f.code.specials.iter().any(|s| s.0 == Special::Arguments);
+        if arguments && !f.code.strict && f.writes_params | f.shares_arguments {
+            // Of several with the same name, the last one counts.
+            let names = &f.code.local_names;
+            let is_last = |i: &u32| !names[*i as usize + 1..f.own_params as usize].contains(&names[*i as usize]);
+            f.code.mapped = (0..f.own_params).filter(is_last).collect();
+            for i in f.code.mapped.clone() {
+                f.captured[i as usize] = true;
+            }
+        }
+        let Function_ { mut code, captured, capture_info, .. } = f;
         code.locals = captured.len() as u32;
         code.captures = capture_info.iter().map(|c| c.capture).collect();
         let shared = |s: u32| captured[s as usize];
@@ -632,6 +788,46 @@ impl Compiler {
         self.land(end);
     }
 
+    /// Finds out once which object has the name, as the value that comes next
+    /// may change that: `→ object or undefined`. False if none can have it.
+    fn resolve(&mut self, name: &Name) -> bool {
+        let withs = self.withs_around(name);
+        if withs.is_empty() {
+            return false;
+        }
+        self.through_withs(&withs, name, &mut |_| {}, &mut |s| s.emit(Op::Undefined));
+        true
+    }
+
+    /// `object-or-undefined → object-or-undefined v`
+    fn get_resolved(&mut self, name: &Name, pos: u32) {
+        self.emit(Op::Dup);
+        let depth = self.depth();
+        let miss = self.jump(Op::JumpIfNullish(0));
+        let n = self.name(name);
+        self.emit(Op::GetProp(n));
+        let end = self.jump(Op::Jump(0));
+        self.land(miss);
+        self.set_depth(depth - 1);
+        self.get_plain(name, pos);
+        self.land(end);
+    }
+
+    /// `object-or-undefined v →`
+    fn set_resolved(&mut self, name: &Name, pos: u32) {
+        self.emit(Op::Swap);
+        let depth = self.depth();
+        let miss = self.jump(Op::JumpIfNullish(0));
+        self.emit(Op::Swap);
+        let n = self.name(name);
+        self.emit(Op::SetWith(n));
+        let end = self.jump(Op::Jump(0));
+        self.land(miss);
+        self.set_depth(depth - 1);
+        self.set_plain(name, pos);
+        self.land(end);
+    }
+
     fn get_variable(&mut self, name: &Name, pos: u32) {
         let withs = self.withs_around(name);
         if withs.is_empty() {
@@ -645,6 +841,9 @@ impl Compiler {
     }
 
     fn get_plain(&mut self, name: &Name, pos: u32) {
+        if &**name == "arguments" {
+            self.share_arguments();
+        }
         match self.lookup(name) {
             Place::Local(s, b) if b.ready => self.emit(Op::GetLocal(s)),
             Place::Local(s, _) => {
@@ -665,6 +864,22 @@ impl Compiler {
         }
     }
 
+    /// Somebody else may change `arguments` from here on.
+    fn share_arguments(&mut self) {
+        if let Some(f) = self.functions.iter_mut().rev().find(|f| !f.code.is_arrow()) {
+            f.shares_arguments = true;
+        }
+    }
+
+    /// Notes that a parameter gets another value.
+    fn note_write(&mut self, name: &Name) {
+        let own = |f: &&mut Function_| f.scopes.iter().any(|s| s.names.contains_key(name));
+        if let Some(f) = self.functions.iter_mut().rev().find(own) {
+            let slot = f.scopes.iter().rev().find_map(|s| s.names.get(name)).map(|b| b.slot);
+            f.writes_params |= slot.is_some_and(|s| s < f.own_params);
+        }
+    }
+
     /// Takes the value from the stack.
     fn set_variable(&mut self, name: &Name, pos: u32) {
         let withs = self.withs_around(name);
@@ -675,13 +890,13 @@ impl Compiler {
             // value object → nothing
             s.emit(Op::Swap);
             let n = s.name(name);
-            s.emit(Op::SetProp(n));
-            s.emit(Op::Pop);
+            s.emit(Op::SetWith(n));
         };
         self.through_withs(&withs, name, &mut hit, &mut |s| s.set_plain(name, pos));
     }
 
     fn set_plain(&mut self, name: &Name, pos: u32) {
+        self.note_write(name);
         let place = self.lookup(name);
         let kind = match &place {
             Place::Local(_, b) => b.kind,
@@ -792,7 +1007,7 @@ impl Compiler {
 
     fn hoist_functions(&mut self, body: &[Stmt], in_block: bool) -> Result<()> {
         let functions = || {
-            body.iter().filter_map(|s| match &declaration(s).kind {
+            body.iter().filter_map(|s| match &unlabeled(declaration(s)).kind {
                 StmtKind::Function(f) | StmtKind::ExportDefault(Expr::Function(f)) if f.name.is_some() => {
                     Some((s.pos, f))
                 }
@@ -810,39 +1025,132 @@ impl Compiler {
                 }
             }
         }
-        for (pos, f) in functions() {
-            let Some(name) = &f.name else { continue };
+        // Of several with one name, only the last one matters.
+        let last: HashMap<&Name, u32> = functions().filter_map(|(_, f)| Some((f.name.as_ref()?, f.source.0))).collect();
+        for (_, f) in functions() {
+            let Some(name) = f.name.as_ref().filter(|n| last.get(n) == Some(&f.source.0)) else { continue };
             self.declared_function(f)?;
-            match self.lookup(name) {
-                Place::Local(s, _) => self.emit(Op::SetLocal(s)),
-                _ => self.set_variable(name, pos),
+            match self.f().scopes.last().and_then(|s| s.names.get(name)).copied() {
+                Some(b) => self.emit(Op::SetLocal(b.slot)),
+                None => self.set_var(name, true),
             }
         }
         Ok(())
     }
 
-    fn program(&mut self, p: &Program) -> Result<()> {
-        let mut vars = Vec::new();
-        var_names(&p.body, &mut vars);
-        if !p.strict {
-            block_functions(&p.body, true, &mut vars);
+    /// Gives the variable of the whole function, or of the program, a value.
+    fn set_var(&mut self, name: &Name, is_function: bool) {
+        let is_program = self.functions.len() == self.level && !self.is_module && self.result.is_some();
+        let own = self.f().scopes.iter().rev().find(|s| s.is_function).and_then(|s| s.names.get(name)).copied();
+        if let Some(b) = own {
+            return self.emit(Op::SetLocal(b.slot));
         }
+        match self.target.clone().filter(|_| is_program) {
+            Some(Target::Object(o)) if !self.is_own_var(name) => {
+                self.get_plain(&o, 0);
+                self.emit(Op::Swap);
+                let n = self.name(name);
+                self.emit(Op::SetWith(n));
+            }
+            Some(Target::Global) | None if is_program => {
+                let n = self.name(name);
+                self.emit(if is_function { Op::GlobalFunction(n, self.target.is_some()) } else { Op::SetGlobal(n) });
+            }
+            _ => self.set_plain(name, 0),
+        }
+    }
+
+    /// Whether the function around an `eval` has declared the name itself.
+    fn is_own_var(&self, name: &Name) -> bool {
+        let scopes = &self.functions[0].scopes;
+        let Some(i) = scopes.iter().rposition(|s| s.is_function) else { return false };
+        let arguments = &**name == "arguments" && i > 0;
+        scopes[i].names.get(name).is_some_and(|b| b.kind == BindingKind::Var)
+            || arguments && scopes[i - 1].names.contains_key(name)
+    }
+
+    /// Names that `var` and functions declare: those that have to be possible,
+    /// and those of functions in blocks.
+    fn own_vars(&mut self, p: &Program) -> (Vec<Name>, Vec<Name>, Vec<Name>) {
+        let (mut vars, mut functions) = (Vec::new(), Vec::new());
+        var_names(&p.body, &mut vars);
         for s in &p.body {
-            if let StmtKind::Function(f) | StmtKind::ExportDefault(Expr::Function(f)) = &declaration(s).kind {
-                vars.extend(f.name.clone());
+            if let StmtKind::Function(f) | StmtKind::ExportDefault(Expr::Function(f)) = &unlabeled(declaration(s)).kind
+            {
+                functions.extend(f.name.clone());
             }
         }
+        let hoisted = if p.strict { Vec::new() } else { hoistable(&p.body, &[]) };
+        self.f().hoisted.extend(hoisted.iter().map(|h| h.1));
+        (vars, functions, hoisted.into_iter().map(|h| h.0).collect())
+    }
+
+    fn global_names(&mut self, vars: Vec<Name>, functions: Vec<Name>, hoisted: Vec<Name>) {
+        let mut seen = HashSet::default();
+        let mut out = Vec::new();
+        for (names, kind) in
+            [(functions, GlobalKind::Function), (vars, GlobalKind::Var), (hoisted, GlobalKind::Hoisted)]
+        {
+            out.extend(names.into_iter().filter(|n| seen.insert(n.clone())).map(|n| (n, kind)));
+        }
+        self.f().code.global_vars = out;
+    }
+
+    /// A program for `eval`: its variables may belong to a function around it.
+    fn eval_program(&mut self, p: &Program, scope: &EvalScope) -> Result<()> {
+        let (vars, functions, mut hoisted) = self.own_vars(p);
+        if p.strict {
+            self.target = Some(Target::Own);
+            for v in vars.iter().chain(&functions) {
+                self.declare(v, BindingKind::Var, 0)?;
+            }
+        } else {
+            let scopes = &self.functions[0].scopes;
+            let at = scopes.iter().rposition(|s| s.is_function).unwrap_or(0);
+            // A `let` in between must not be passed, except for the simple
+            // parameter of `catch`.
+            let is_taken = |n: &Name| {
+                let between = scopes[at + 1..].iter().any(|s| !s.is_catch && s.names.contains_key(n));
+                let own = scopes[at].names.get(n);
+                between
+                    || own.is_some_and(|b| matches!(b.kind, BindingKind::Let | BindingKind::Const))
+                    || scope.in_params && own.is_some() && &**n == "arguments"
+            };
+            if let Some(n) = vars.iter().chain(&functions).find(|n| is_taken(n)) {
+                return self.fail(0, format!("'{n}' has already been declared"));
+            }
+            hoisted.retain(|n| !is_taken(n));
+            let target = scopes[at].with.clone().map_or(Target::Global, Target::Object);
+            self.target = Some(target.clone());
+            match target {
+                Target::Object(o) => {
+                    for n in vars.iter().chain(&functions).chain(&hoisted) {
+                        if !self.is_own_var(n) {
+                            self.get_plain(&o, 0);
+                            let n = self.name(n);
+                            self.emit(Op::AddVar(n));
+                        }
+                    }
+                }
+                _ => self.global_names(vars, functions, hoisted),
+            }
+        }
+        self.declare_lexical(&p.body)?;
+        self.hoist_functions(&p.body, false)?;
+        self.statements(&p.body)
+    }
+
+    fn program(&mut self, p: &Program) -> Result<()> {
+        let (vars, functions, hoisted) = self.own_vars(p);
         if p.module {
             self.module_names(&p.body)?;
-            for v in &vars {
+            for v in vars.iter().chain(&functions) {
                 self.declare(v, BindingKind::Var, 0)?;
             }
             self.declare_lexical(&p.body)?;
             // Everything exported can be reached from other modules.
             self.module_exports(&p.body)?;
         } else {
-            let mut seen = std::collections::HashSet::new();
-            vars.retain(|v| seen.insert(v.clone()));
             for s in &p.body {
                 let (kind, names) = match &s.kind {
                     StmtKind::Var(k @ (VarKind::Let | VarKind::Const), d) => {
@@ -853,14 +1161,10 @@ impl Compiler {
                     StmtKind::Class(c) => (VarKind::Let, c.name.iter().cloned().collect()),
                     _ => continue,
                 };
-                for n in names {
-                    if !seen.insert(n.clone()) {
-                        return self.fail(s.pos, format!("'{n}' has already been declared"));
-                    }
-                    self.f().code.global_lexicals.push((n, kind == VarKind::Const));
-                }
+                let names = names.into_iter().map(|n| (n, kind == VarKind::Const));
+                self.f().code.global_lexicals.extend(names);
             }
-            self.f().code.global_vars = vars;
+            self.global_names(vars, functions, hoisted);
         }
         self.hoist_functions(&p.body, false)?;
         self.statements(&p.body)
@@ -968,11 +1272,30 @@ impl Compiler {
 
     // ---- Statements ----
 
+    /// The value of a program when nothing in the next statement has one.
+    fn clear_result(&mut self) {
+        if let Some(r) = self.result.filter(|_| self.functions.len() == self.level) {
+            self.emit(Op::Undefined);
+            self.emit(Op::SetLocal(r));
+        }
+    }
+
     fn statement(&mut self, s: &Stmt, labels: &mut Vec<Name>) -> Result<()> {
+        if let StmtKind::If(..)
+        | StmtKind::For { .. }
+        | StmtKind::ForEach { .. }
+        | StmtKind::While(..)
+        | StmtKind::DoWhile(..)
+        | StmtKind::With(..)
+        | StmtKind::Switch(..)
+        | StmtKind::Try(_) = s.kind
+        {
+            self.clear_result();
+        }
         match &s.kind {
             StmtKind::Empty | StmtKind::Import(..) | StmtKind::ExportNames(..) | StmtKind::ExportAll(..) => {}
-            StmtKind::Expr(e) => match (self.result, self.functions.len()) {
-                (Some(r), 1) => {
+            StmtKind::Expr(e) => match self.result.filter(|_| self.functions.len() == self.level) {
+                Some(r) => {
                     self.expr(e)?;
                     self.emit(Op::SetLocal(r));
                 }
@@ -983,6 +1306,13 @@ impl Compiler {
                     if let Some(v) = value
                         && self.bind_list(target, v, Bind::Declare(*kind))?
                     {
+                        continue;
+                    }
+                    if let (VarKind::Var, Some(v), Pattern::Name(n, at)) = (kind, value, target)
+                        && self.resolve(n)
+                    {
+                        self.named(v, n)?;
+                        self.set_resolved(n, *at);
                         continue;
                     }
                     match (value, target) {
@@ -997,23 +1327,11 @@ impl Compiler {
             StmtKind::Function(f) => {
                 // Already defined at the start of its block. Old scripts see
                 // it in the whole function from here on.
-                let strict = self.f().code.strict;
-                if let Some(n) = &f.name
-                    && !strict
-                    && self.f().scopes.len() > 2
-                    && let Place::Local(slot, b) = self.lookup(n)
-                    && b.kind == BindingKind::Let
+                if let Some(n) = f.name.as_ref().filter(|_| self.f().hoisted.contains(&f.source.0))
+                    && let Place::Local(slot, _) = self.lookup(n)
                 {
-                    let outer = self.f().scopes.iter().find_map(|s| s.names.get(n)).copied();
-                    let is_global = self.functions.len() == 1 && !self.is_module;
-                    if let Some(o) = outer.filter(|o| o.slot != slot && o.kind == BindingKind::Var) {
-                        self.emit(Op::GetLocal(slot));
-                        self.emit(Op::SetLocal(o.slot));
-                    } else if is_global {
-                        self.emit(Op::GetLocal(slot));
-                        let n = self.name(n);
-                        self.emit(Op::SetGlobal(n));
-                    }
+                    self.emit(Op::GetLocal(slot));
+                    self.set_var(n, false);
                 }
             }
             StmtKind::Class(c) => {
@@ -1386,7 +1704,7 @@ impl Compiler {
             skip = Some(self.jump(Op::Jump(0)));
             self.set_depth(depth + 1);
             self.add_handler(start, end, depth);
-            self.f().scopes.push(Scope::default());
+            self.f().scopes.push(Scope { is_catch: matches!(param, Some(Pattern::Name(..))), ..Scope::default() });
             match param {
                 Some(p) => {
                     let mut names = Vec::new();
@@ -1420,7 +1738,20 @@ impl Compiler {
         self.set_depth(depth + 2);
         self.f().control.push(Control::Value);
         self.f().control.push(Control::Value);
+        // Its value only counts if it does not end normally.
+        let result = self.result.filter(|_| self.functions.len() == self.level);
+        let kept = result.map(|r| {
+            let slot = self.slot("%kept");
+            self.emit(Op::GetLocal(r));
+            self.emit(Op::SetLocal(slot));
+            self.clear_result();
+            (r, slot)
+        });
         self.block(finalizer)?;
+        if let Some((r, slot)) = kept {
+            self.emit(Op::GetLocal(slot));
+            self.emit(Op::SetLocal(r));
+        }
         self.f().control.pop();
         self.f().control.pop();
         let table = self.f().code.exits.len();
@@ -1794,7 +2125,9 @@ impl Compiler {
         match e {
             Expr::Update { target, delta, pos, .. } => self.update(true, *delta, target, *pos, false),
             Expr::Assign(AssignOp::Plain, target, value, _) => {
-                if let Pattern::Name(n, _) = &**target {
+                if let Pattern::Name(n, _) = &**target
+                    && self.withs_around(n).is_empty()
+                {
                     self.named(value, n)?;
                     return self.bind(target, Bind::Assign);
                 }
@@ -1887,6 +2220,7 @@ impl Compiler {
             }
             Expr::Call { .. } | Expr::Member { .. } => self.chain_part(e, &mut Vec::new())?,
             Expr::Chain(e) => self.chain(e, false)?,
+            Expr::Eval(e) => self.direct_eval(e)?,
             Expr::New(callee, args, pos) => {
                 self.expr(callee)?;
                 if self.spread_args(args)? {
@@ -1957,12 +2291,25 @@ impl Compiler {
                 self.emit(Op::Delete);
             }
             (Unary::Delete, e) => {
-                // Variables stay; everything else is gone anyway.
-                let is_variable = matches!(e, Expr::Ident(..));
-                if !is_variable {
+                // Everything else is gone anyway.
+                let Expr::Ident(n, _) = e else {
                     self.effect_only(e)?;
-                }
-                self.emit(if is_variable { Op::False } else { Op::True });
+                    self.emit(Op::True);
+                    return Ok(());
+                };
+                let withs = self.withs_around(n);
+                let mut hit = |s: &mut Self| {
+                    s.string(n);
+                    s.emit(Op::Delete);
+                };
+                self.through_withs(&withs, n, &mut hit, &mut |s| {
+                    // Variables stay.
+                    if !matches!(s.lookup(n), Place::Global) {
+                        return s.emit(Op::False);
+                    }
+                    let n = s.name(n);
+                    s.emit(Op::DeleteGlobal(n));
+                });
             }
             (op, e) => {
                 self.expr(e)?;
@@ -1975,6 +2322,20 @@ impl Compiler {
     fn update(&mut self, prefix: bool, delta: f64, target: &Pattern, pos: u32, needed: bool) -> Result<()> {
         let step = Op::Step(delta as i8);
         match target {
+            Pattern::Name(n, at) if self.resolve(n) => {
+                self.get_resolved(n, *at);
+                self.emit(Op::ToNumeric);
+                if needed && !prefix {
+                    self.emit(Op::Dup);
+                    self.emit(Op::Rot3);
+                }
+                self.emit(step);
+                if needed && prefix {
+                    self.emit(Op::Dup);
+                    self.emit(Op::Rot3);
+                }
+                self.set_resolved(n, *at);
+            }
             Pattern::Name(n, at) => {
                 self.get_variable(n, *at);
                 self.emit(Op::ToNumeric);
@@ -2049,6 +2410,35 @@ impl Compiler {
 
     fn assign(&mut self, op: AssignOp, target: &Pattern, value: &Expr, pos: u32) -> Result<()> {
         match (op, target) {
+            (op, Pattern::Name(n, at)) if self.resolve(n) => {
+                let mut skip = None;
+                match op {
+                    AssignOp::Plain => self.named(value, n)?,
+                    AssignOp::Binary(b) => {
+                        self.get_resolved(n, *at);
+                        self.expr(value)?;
+                        self.at(pos);
+                        self.emit(binary(b));
+                    }
+                    AssignOp::Logical(l) => {
+                        self.get_resolved(n, *at);
+                        skip = Some(self.logical_jump(l));
+                        self.named(value, n)?;
+                    }
+                }
+                self.emit(Op::Dup);
+                self.emit(Op::Rot3);
+                self.set_resolved(n, *at);
+                if let Some(skip) = skip {
+                    let depth = self.depth();
+                    let end = self.jump(Op::Jump(0));
+                    self.land(skip);
+                    self.set_depth(depth + 1);
+                    self.emit(Op::Nip);
+                    self.land(end);
+                }
+                Ok(())
+            }
             (AssignOp::Plain, Pattern::Name(n, _)) => {
                 self.named(value, n)?;
                 self.emit(Op::Dup);
@@ -2142,6 +2532,17 @@ impl Compiler {
 
     fn chain_part(&mut self, e: &Expr, skips: &mut Vec<usize>) -> Result<()> {
         match e {
+            Expr::Member { object, key, optional: false, pos }
+                if !matches!(key, Key::Private(_)) && self.is_arguments(object) =>
+            {
+                // Reading from it changes nothing.
+                self.quiet_arguments();
+                if !matches!(key, Key::Named(_)) {
+                    self.key(key)?;
+                }
+                self.load(object, key, *pos);
+                Ok(())
+            }
             Expr::Paren(e) if !matches!(**e, Expr::Chain(_)) => self.chain_part(e, skips),
             Expr::Member { object, key, optional, pos } => {
                 if matches!(**object, Expr::Super) {
@@ -2166,13 +2567,25 @@ impl Compiler {
                 if *optional {
                     skips.push(self.jump(Op::JumpIfNoFunction(0)));
                 }
-                let spread = self.spread_args(args)?;
+                let applies = matches!(bare(callee), Expr::Member { key: Key::Named(n), .. } if &**n == "apply");
+                let spread = self.load_args(args, applies)?;
                 self.at(*pos);
                 self.emit(if spread { Op::CallSpread } else { Op::Call(args.len() as u32) });
                 Ok(())
             }
             e => self.expr(e),
         }
+    }
+
+    fn is_arguments(&self, e: &Expr) -> bool {
+        matches!(bare(e), Expr::Ident(n, _) if &**n == "arguments") && self.withs == 0
+    }
+
+    /// Loads `arguments` for somebody who will not change it.
+    fn quiet_arguments(&mut self) {
+        let shared: Vec<bool> = self.functions.iter().map(|f| f.shares_arguments).collect();
+        self.get_plain(&"arguments".into(), 0);
+        self.functions.iter_mut().zip(shared).for_each(|(f, s)| f.shares_arguments = s);
     }
 
     /// Loads a function and the `this` it is called with.
@@ -2194,9 +2607,16 @@ impl Compiler {
                 }
                 Expr::Ident(n, pos) if self.withs > 0 => {
                     let withs = self.withs_around(n);
+                    let (mut found, mut i) = (withs.iter(), 0);
                     let mut hit = |s: &mut Self| {
-                        let i = s.name(n);
-                        s.emit(Op::GetMethod(i));
+                        i = s.name(n);
+                        // The object with the variables of `eval` is a secret.
+                        if found.next().is_some_and(|w| w.starts_with("%vars")) {
+                            s.emit(Op::GetProp(i));
+                            s.emit(Op::Undefined);
+                        } else {
+                            s.emit(Op::GetMethod(i));
+                        }
                     };
                     self.through_withs(&withs, n, &mut hit, &mut |s| {
                         s.get_plain(n, *pos);
@@ -2244,8 +2664,15 @@ impl Compiler {
 
     /// Loads arguments; with `...` as one array, which the result tells.
     fn spread_args(&mut self, args: &[Expr]) -> Result<bool> {
+        self.load_args(args, false)
+    }
+
+    fn load_args(&mut self, args: &[Expr], applies: bool) -> Result<bool> {
         if !args.iter().any(|a| matches!(a, Expr::Spread(_))) {
-            args.iter().try_for_each(|a| self.expr(a))?;
+            for a in args {
+                // `f.apply(this, arguments)`
+                if applies && self.is_arguments(a) { self.quiet_arguments() } else { self.expr(a)? }
+            }
             return Ok(false);
         }
         if let [Expr::Spread(e)] = args {
@@ -2267,6 +2694,64 @@ impl Compiler {
             }
         }
         Ok(true)
+    }
+
+    fn direct_eval(&mut self, e: &DirectEval) -> Result<()> {
+        self.callee(&Expr::Ident("eval".into(), e.pos), &mut Vec::new())?;
+        let count = if self.spread_args(&e.args)? { u32::MAX } else { e.args.len() as u32 };
+        self.scope_closure(e.around);
+        self.at(e.pos);
+        self.emit(Op::DirectEval(count));
+        Ok(())
+    }
+
+    /// A function that is never called, but takes along every variable that
+    /// is visible here.
+    fn scope_closure(&mut self, around: Around) {
+        let own = [Special::This, Special::Function, Special::NewTarget, Special::Home];
+        let all = own.into_iter().chain((!around.field).then_some(Special::Arguments));
+        for s in all {
+            self.find(self.functions.len() - 1, &special_name(s).into(), true);
+        }
+        self.share_arguments();
+        self.functions.iter_mut().for_each(|f| f.writes_params = true);
+        let last = self.functions.len() - 1;
+        let in_params = self.functions[last].in_params;
+        let mut seen = HashSet::default();
+        let mut found: Vec<(usize, usize, Vec<Name>)> = Vec::new();
+        for (f, function) in self.functions.iter().enumerate().rev() {
+            for (i, s) in function.scopes.iter().enumerate().rev() {
+                let mut names: Vec<Name> = s.names.keys().filter(|n| seen.insert((*n).clone())).cloned().collect();
+                names.sort();
+                found.push((f, i, names));
+            }
+        }
+        found.reverse();
+        let strict = self.f().code.strict;
+        let mut code = new_code("".into(), FunctionKind::Arrow, strict, self.source.clone(), (0, 0));
+        let mut scope = EvalScope { around, strict, in_params, ..EvalScope::default() };
+        for (f, i, names) in found {
+            let mut level = Level::default();
+            for n in names {
+                let (capture, kind, ready) = match self.find(last, &n, true) {
+                    Place::Global => continue,
+                    Place::Local(s, b) => (Capture::Local(s), b.kind, b.ready),
+                    Place::Up(i, kind, ready) => (Capture::Up(i), kind, ready),
+                };
+                level.names.push((n.clone(), code.captures.len() as u32, kind, ready));
+                code.captures.push(capture);
+                code.capture_names.push(n);
+            }
+            let s = &self.functions[f].scopes[i];
+            (level.with, level.is_catch, level.is_function) = (s.with.clone(), s.is_catch, s.is_function);
+            if in_params && f == last {
+                // What is new here belongs outside of the parameters.
+                level.is_function = i == 0;
+            }
+            scope.levels.push(level);
+        }
+        code.scope = Some(Box::new(scope));
+        self.closure(code.finished());
     }
 
     fn super_call(&mut self, args: &[Expr], pos: u32) -> Result<()> {
@@ -2415,7 +2900,14 @@ impl Compiler {
         code.length = f.params.iter().take_while(|p| p.default.is_none()).count() as u32;
         code.params = f.params.len() as u32;
         if let Some(l) = &f.lazy {
-            return Ok(self.skipped(code, l, own));
+            if self.withs == 0 {
+                return Ok(self.skipped(code, l, own));
+            }
+            // What its names mean is only known here.
+            let all = Skipped { lazy_from: u32::MAX, ..Skipped::clone(l) };
+            let source = self.source.clone();
+            let full = crate::parser::parse_skipped(&source.text, &all, f.kind, f.strict, f.source.0)?;
+            return self.function_code(&full, Some(&code.name), own);
         }
         self.begin(code);
         let names = std::mem::take(&mut self.preset_names);
@@ -2425,10 +2917,19 @@ impl Compiler {
         function.capture_info = preset;
         function.code.capture_names = names;
         self.emit(Op::Prologue);
+        let mut bound = Vec::new();
+        f.params.iter().map(|p| &p.target).chain(&f.rest).for_each(|p| bound_names(p, &mut bound));
+        let is_simple =
+            f.rest.is_none() && f.params.iter().all(|p| p.default.is_none() && matches!(p.target, Pattern::Name(..)));
+        if is_simple && f.kind != FunctionKind::Arrow {
+            self.f().own_params = f.params.len() as u32;
+        }
+        // Parameters that others use before they have a value.
+        let late = if is_simple { Vec::new() } else { late_params(f) };
         // Parameters take the first places.
         for p in &f.params {
             match &p.target {
-                Pattern::Name(n, _) => {
+                Pattern::Name(n, _) if !late.contains(n) => {
                     let slot = self.slot(n);
                     let b = Binding { slot, kind: BindingKind::Var, ready: true };
                     self.f().scopes[1].names.insert(n.clone(), b);
@@ -2450,44 +2951,72 @@ impl Compiler {
             self.f().scopes[0].names.insert(n.clone(), b);
             self.f().code.specials.push((Special::Function, slot));
         }
-        let mut names = Vec::new();
-        for p in f.params.iter().map(|p| &p.target).chain(&f.rest) {
-            if !matches!(p, Pattern::Name(..)) || f.rest.as_ref() == Some(p) {
-                bound_names(p, &mut names);
+        let withs = self.withs;
+        if f.evals.0 && !f.strict {
+            self.f().scopes[0].with = Some(self.new_scope());
+        }
+        for n in &bound {
+            if late.contains(n) {
+                let slot = self.declare(n, BindingKind::Let, f.source.0)?;
+                self.emit(Op::Declare(slot));
+            } else if !self.f().scopes[1].names.contains_key(n) {
+                self.declare(n, BindingKind::Var, f.source.0)?;
             }
         }
-        for n in &names {
-            if self.f().scopes[1].names.contains_key(n) {
-                return self.fail(f.source.0, format!("parameter '{n}' is named twice"));
-            }
-            self.declare(n, BindingKind::Var, f.source.0)?;
-        }
+        self.f().in_params = true;
+        let how = |p: &Pattern| {
+            let mut names = Vec::new();
+            bound_names(p, &mut names);
+            Bind::Declare(if names.iter().any(|n| late.contains(n)) { VarKind::Let } else { VarKind::Var })
+        };
         for (i, p) in f.params.iter().enumerate() {
-            if p.default.is_none() && matches!(p.target, Pattern::Name(..)) {
+            let is_late = matches!(&p.target, Pattern::Name(n, _) if late.contains(n));
+            if p.default.is_none() && matches!(p.target, Pattern::Name(..)) && !is_late {
                 continue;
             }
             self.emit(Op::GetLocal(i as u32));
-            self.element(p, Bind::Declare(VarKind::Var))?;
+            self.element(p, how(&p.target))?;
         }
         if let Some(r) = &f.rest {
             let slot = self.slot("%rest");
             self.f().code.rest = Some(slot);
             self.emit(Op::GetLocal(slot));
-            self.bind(r, Bind::Declare(VarKind::Var))?;
+            self.bind(r, how(r))?;
         }
+        self.f().in_params = false;
         if f.is_generator {
             self.emit(Op::InitialYield);
         }
         let mut vars = Vec::new();
         var_names(&f.body, &mut vars);
         for s in &f.body {
-            if let StmtKind::Function(f) = &s.kind {
+            if let StmtKind::Function(f) = &unlabeled(s).kind {
                 vars.extend(f.name.clone());
             }
         }
+        if !is_simple && (f.evals.0 || has_functions(f)) && vars.iter().any(|v| bound.contains(v)) {
+            // Functions among the parameters do not see what the body does to
+            // a variable of the same name.
+            self.f().scopes[1].is_function = false;
+            self.f().scopes.push(Scope { is_function: true, ..Scope::default() });
+            for v in &vars {
+                if !self.f().scopes[2].names.contains_key(v) && bound.contains(v) {
+                    self.get_plain(v, 0);
+                    let slot = self.declare(v, BindingKind::Var, f.source.0)?;
+                    self.emit(Op::SetLocal(slot));
+                }
+            }
+        }
+        if f.evals.1 && !f.strict {
+            let hidden = self.new_scope();
+            if let Some(s) = self.f().scopes.last_mut() {
+                s.with = Some(hidden);
+            }
+        }
         for v in &vars {
-            // `var arguments` means the usual object.
-            if &**v == "arguments" && f.kind != FunctionKind::Arrow {
+            // `var arguments` means the usual object, a parameter itself.
+            let usual = &**v == "arguments" && f.kind != FunctionKind::Arrow;
+            if usual || self.f().scopes.last().is_some_and(|s| s.names.contains_key(v)) {
                 continue;
             }
             self.declare(v, BindingKind::Var, f.source.0)?;
@@ -2495,10 +3024,10 @@ impl Compiler {
         // Lexical names may hide the name of the function, but not parameters.
         self.declare_lexical(&f.body)?;
         if !f.strict {
-            let mut extra = Vec::new();
-            block_functions(&f.body, true, &mut extra);
-            for n in extra {
-                if !self.f().scopes[1].names.contains_key(&n) {
+            for (n, start) in hoistable(&f.body, &bound) {
+                self.f().hoisted.insert(start);
+                let usual = &*n == "arguments" && f.kind != FunctionKind::Arrow;
+                if !usual && !self.f().scopes.last().is_some_and(|s| s.names.contains_key(&n)) {
                     self.declare(&n, BindingKind::Var, 0)?;
                 }
             }
@@ -2506,7 +3035,21 @@ impl Compiler {
         self.hoist_functions(&f.body, false)?;
         self.statements(&f.body)?;
         self.emit(Op::ReturnUndefined);
+        self.withs = withs;
         Ok(self.finish())
+    }
+
+    /// An object for the variables that a direct `eval` adds, in a hidden
+    /// variable.
+    fn new_scope(&mut self) -> Name {
+        let hidden: Name = format!("%vars{}", self.withs).into();
+        self.withs += 1;
+        let slot = self.slot(&hidden);
+        let b = Binding { slot, kind: BindingKind::Var, ready: true };
+        self.f().scopes[0].names.insert(hidden.clone(), b);
+        self.emit(Op::NewScope);
+        self.emit(Op::SetLocal(slot));
+        hidden
     }
 
     /// Only what is needed to make closures of a function.
@@ -2777,6 +3320,7 @@ impl Compiler {
                         rest: None,
                         body: body.clone(),
                         source,
+                        evals: (false, false),
                         lazy: None,
                     };
                     self.emit(Op::Special(Special::This));
@@ -2800,6 +3344,24 @@ impl Compiler {
         self.emit(Op::ReturnUndefined);
         Ok(self.finish())
     }
+}
+
+/// Whether something among the parameters is a function or a class.
+fn has_functions(f: &Function) -> bool {
+    crate::free::params(f).1
+}
+
+/// Parameters that are used by themselves or by one before them.
+fn late_params(f: &Function) -> Vec<Name> {
+    let (used, _) = crate::free::params(f);
+    let mut out = Vec::new();
+    let targets: Vec<&Pattern> = f.params.iter().map(|p| &p.target).chain(&f.rest).collect();
+    for (i, used) in used.iter().enumerate() {
+        let mut later = Vec::new();
+        targets[i..].iter().for_each(|p| bound_names(p, &mut later));
+        out.extend(later.into_iter().filter(|n| f.evals.0 || used.contains(n)));
+    }
+    out
 }
 
 fn is_declaration(s: &Stmt) -> bool {
@@ -2837,6 +3399,7 @@ fn default_constructor(derived: bool, source: (u32, u32)) -> Function {
         rest: derived.then_some(Pattern::Name(args, source.0)),
         body,
         source,
+        evals: (false, false),
         lazy: None,
     }
 }

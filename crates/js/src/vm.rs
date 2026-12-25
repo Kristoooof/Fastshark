@@ -236,6 +236,8 @@ pub struct Vm {
     /// The built-in `next` of arrays, which loops need not really call.
     pub array_next: Option<Obj>,
     pub array_values: Option<Obj>,
+    /// The built-in `eval`.
+    pub(crate) eval: Option<Obj>,
     /// Always throws. Strict functions have it in place of `arguments.callee`.
     pub refuses: Option<Obj>,
     pub(crate) plain: crate::iterate::Plain,
@@ -313,6 +315,7 @@ impl Vm {
             random: seed | 1,
             array_next: None,
             array_values: None,
+            eval: None,
             refuses: None,
             plain: Default::default(),
             regexes: Default::default(),
@@ -855,7 +858,7 @@ impl Vm {
         self.error(Proto::SyntaxError, m)
     }
 
-    fn not_syntax(&mut self, e: &SyntaxError, source: &Source) -> Value {
+    pub(crate) fn not_syntax(&mut self, e: &SyntaxError, source: &Source) -> Value {
         let (line, column) = source.place(e.pos);
         self.syntax_error(&format!("{} ({}:{line}:{column})", e.message, source.name))
     }
@@ -938,36 +941,11 @@ impl Vm {
     }
 
     pub fn run_code(&mut self, code: &Arc<Code>) -> Res {
-        self.declare_globals(code)?;
+        self.declare_globals(code, false)?;
         let code = self.link(code, None);
         let f = self.closure_from(code);
         let this = Value::Obj(self.global);
         self.call(&Value::Obj(f), this, &[])
-    }
-
-    fn declare_globals(&mut self, code: &Code) -> Res<()> {
-        for (n, _) in &code.global_lexicals {
-            let key = self.heap.key(n);
-            if self.lexicals.contains_key(&key) {
-                return Err(self.syntax_error(&format!("'{n}' has already been declared")));
-            }
-        }
-        for n in &code.global_vars {
-            let key = self.heap.key(n);
-            if self.lexicals.contains_key(&key) {
-                return Err(self.syntax_error(&format!("'{n}' has already been declared")));
-            }
-            if self.get_own(self.global, key)?.is_none() {
-                self.heap.put(self.global, key, Value::Undefined, Flags::WRITABLE.set(Flags::ENUMERABLE, true));
-            }
-        }
-        for (n, constant) in &code.global_lexicals {
-            let key = self.heap.key(n);
-            self.heap.atoms.pin(key);
-            let cell = self.heap.new_cell(Value::Empty);
-            self.lexicals.insert(key, (cell, *constant));
-        }
-        Ok(())
     }
 
     pub fn closure_from(&mut self, code: Rc<Unlinked>) -> Obj {
@@ -976,7 +954,7 @@ impl Vm {
     }
 
     #[inline(always)]
-    fn function_of(&mut self, f: Box<Closure>) -> Obj {
+    pub(crate) fn function_of(&mut self, f: Box<Closure>) -> Obj {
         let c = &f.code.code;
         let p = match (c.is_async, c.is_generator) {
             (false, false) => Proto::Function,
@@ -1080,7 +1058,7 @@ impl Vm {
         self.protos.iter().for_each(|o| m.object(*o));
         m.object(self.global);
         self.known.keys().for_each(|o| m.object(*o));
-        [self.array_next, self.array_values, self.refuses].iter().flatten().for_each(|o| m.object(*o));
+        [self.array_next, self.array_values, self.eval, self.refuses].iter().flatten().for_each(|o| m.object(*o));
         if !only_new {
             self.retired.iter().for_each(|r| r.trace(&mut m));
         }
@@ -2171,6 +2149,60 @@ impl Vm {
                     })?;
                     self.push(Value::Bool(found));
                 }
+                Op::SetWith(i) => {
+                    let (v, o) = (self.pop(), self.pop());
+                    let (key, strict) = (linked.keys[i as usize], linked.code.strict);
+                    self.scoped(&[v.clone(), o.clone()], |vm| vm.set_with_name(&o, key, v, strict))?;
+                }
+                Op::NewScope => {
+                    let o = self.new_scope();
+                    self.push(Value::Obj(o));
+                }
+                Op::AddVar(i) => {
+                    let o = self.pop();
+                    self.add_var(&o, linked.keys[i as usize]);
+                }
+                Op::DirectEval(argc) => {
+                    let scope = self.pop();
+                    let argc = if argc == u32::MAX {
+                        let args = self.pop();
+                        let args = self.array_items(&args);
+                        let n = args.len();
+                        self.stack.extend(args);
+                        n
+                    } else {
+                        argc as usize
+                    };
+                    let at = self.stack.len() - argc - 2;
+                    if self.is_eval(&self.stack[at]) {
+                        let v = self.stack.get(at + 2).cloned().unwrap_or_default();
+                        self.stack.truncate(at);
+                        let v = match (&v, scope.as_obj()) {
+                            (Value::Str(s), Some(o)) => {
+                                self.scoped(std::slice::from_ref(&scope), |vm| vm.direct_eval(o, s))?
+                            }
+                            _ => v,
+                        };
+                        self.push(v);
+                        continue;
+                    }
+                    if !matches!(self.stack[at], Value::Obj(o) if self.heap.kind(o).is_callable()) {
+                        return Err(self.not_callable(&linked, at));
+                    }
+                    match self.begin_call(argc, None)? {
+                        Some(v) => self.push(v),
+                        None => reload!(),
+                    }
+                }
+                Op::DeleteGlobal(i) => {
+                    let key = linked.keys[i as usize];
+                    let gone = self.scoped(&[], |vm| vm.delete_global(key))?;
+                    self.push(Value::Bool(gone));
+                }
+                Op::GlobalFunction(i, in_eval) => {
+                    let (f, key) = (self.pop(), linked.keys[i as usize]);
+                    self.scoped(std::slice::from_ref(&f), |vm| vm.define_global_function(key, f.clone(), in_eval))?;
+                }
                 Op::GetGlobal(i) => {
                     let from = self.global_at(&linked, i);
                     if !from.is_null() {
@@ -3165,6 +3197,27 @@ impl Vm {
             let v = std::mem::take(&mut self.stack[at]);
             let c = self.heap.new_cell(v);
             self.stack[at] = Value::Cell(c);
+        }
+        if !code.mapped.is_empty() {
+            self.map_arguments(code);
+        }
+    }
+
+    /// `arguments[0]` and the first parameter become the same variable.
+    fn map_arguments(&mut self, code: &Code) {
+        let Some((_, slot)) = code.specials.iter().find(|s| s.0 == Special::Arguments) else { return };
+        let v = match self.local(*slot) {
+            Value::Cell(c) => self.heap.cell(*c).clone(),
+            v => v.clone(),
+        };
+        let Value::Obj(o) = v else { return };
+        for i in &code.mapped {
+            let c = self.local(*i).clone();
+            if let (Kind::Arguments(items), Value::Cell(_)) = (self.heap.kind_mut(o), &c)
+                && let Some(item) = items.get_mut(*i as usize)
+            {
+                *item = c;
+            }
         }
     }
 

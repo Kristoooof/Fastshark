@@ -121,6 +121,8 @@ pub enum Expr {
         optional: bool,
         pos: u32,
     },
+    /// A call of `eval` by its name, which can see the variables around it.
+    Eval(Box<DirectEval>),
     New(Box<Expr>, Vec<Expr>, u32),
     Member {
         object: Box<Expr>,
@@ -142,6 +144,25 @@ pub enum Expr {
     Paren(Box<Expr>),
     /// `(a, b)` in front of `=>`; never leaves the parser.
     ArrowParams(Vec<Expr>),
+}
+
+/// What a program inside of `eval` may use besides variables.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Around {
+    pub new_target: bool,
+    /// `super.x`
+    pub super_member: bool,
+    /// `super()`
+    pub super_call: bool,
+    /// In the value of a field, where `arguments` means nothing.
+    pub field: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectEval {
+    pub args: Vec<Expr>,
+    pub around: Around,
+    pub pos: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -182,6 +203,8 @@ pub struct Function {
     pub body: Vec<Stmt>,
     /// Range in the source, for `toString`.
     pub source: (u32, u32),
+    /// Whether the parameters and the body call `eval` directly.
+    pub evals: (bool, bool),
     /// Set if the parameters and the body were left out.
     pub lazy: Option<Box<Skipped>>,
 }

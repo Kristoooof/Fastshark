@@ -11,6 +11,7 @@ pub mod code;
 pub mod compiler;
 pub mod convert;
 mod early;
+mod eval;
 mod free;
 pub mod heap;
 mod iterate;

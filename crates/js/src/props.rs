@@ -105,7 +105,8 @@ impl Vm {
         match (&self.heap.get(o).kind, key.as_index()) {
             (Kind::Array(items) | Kind::Arguments(items), Some(i)) => {
                 if let Some(v) = items.get(i as usize).filter(|v| !v.is_empty()) {
-                    return Ok(Some(Slot { value: v.clone(), flags: self.element_flags(o) }));
+                    let value = crate::eval::unshared(self, v.clone());
+                    return Ok(Some(Slot { value, flags: self.element_flags(o) }));
                 }
             }
             (Kind::Array(items), None) if key == k::LENGTH => {
@@ -138,6 +139,10 @@ impl Vm {
                     let value = self.keep(value);
                     return Ok(Some(Slot { value, flags: Flags::ALL }));
                 }
+            }
+            (Kind::Arguments(_), _) => {
+                let found = self.heap.find(o, key);
+                return Ok(found.map(|s| Slot { value: crate::eval::unshared(self, s.value), flags: s.flags }));
             }
             _ => {}
         }
@@ -370,6 +375,10 @@ impl Vm {
 
     /// Changes an existing, writable property.
     fn store_own(&mut self, o: Obj, key: Key, v: Value) -> Res<bool> {
+        if let Some(c) = self.mapped_cell(o, key) {
+            self.heap.set_cell(c, v);
+            return Ok(true);
+        }
         match (self.heap.kind_mut(o), key.as_index()) {
             (Kind::Array(items) | Kind::Arguments(items), Some(i)) if (i as usize) < items.len() => {
                 items[i as usize] = v;
@@ -527,6 +536,15 @@ impl Vm {
         } else {
             old.value
         };
+        let mut value = value;
+        if let Some(c) = self.mapped_cell(o, key).filter(|_| !matches!(value, Value::Accessor(..))) {
+            if d.value.is_some() {
+                self.heap.set_cell(c, value.clone());
+            }
+            if flags.has(Flags::WRITABLE) {
+                value = Value::Cell(c);
+            }
+        }
         match (self.heap.kind(o), key.as_index()) {
             (Kind::Array(_), None) if key == k::LENGTH => {
                 let done = self.set_length(o, &value)?;
@@ -1199,7 +1217,10 @@ impl Vm {
         }
         match o {
             Value::Obj(o) => match self.heap.kind(*o) {
-                Kind::Array(items) | Kind::Arguments(items) => items.get(i).filter(|v| !v.is_empty()).cloned(),
+                Kind::Array(items) => items.get(i).filter(|v| !v.is_empty()).cloned(),
+                Kind::Arguments(items) => {
+                    items.get(i).filter(|v| !v.is_empty()).map(|v| crate::eval::unshared(self, v.clone()))
+                }
                 Kind::Typed(_) => self.typed_get(*o, i),
                 _ => None,
             },

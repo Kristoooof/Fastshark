@@ -74,6 +74,18 @@ pub enum Op {
 
     /// `o → o bool`: whether a name inside of `with (o)` means a property.
     WithFind(u32),
+    /// `o v →`: gives a property found by `WithFind` a value.
+    SetWith(u32),
+    /// `→ o`: an object for the variables that `eval` adds.
+    NewScope,
+    /// `o →`: adds a variable to it.
+    AddVar(u32),
+    /// `f this args… variables → v`
+    DirectEval(u32),
+    /// `delete name` for a global variable.
+    DeleteGlobal(u32),
+    /// `v →`: a function declared outside of functions; `true` in `eval`.
+    GlobalFunction(u32, bool),
     GetGlobal(u32),
     /// `typeof` does not mind missing variables.
     GetGlobalOrUndefined(u32),
@@ -446,6 +458,15 @@ impl Source {
     }
 }
 
+/// How a program declares a global name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlobalKind {
+    Var,
+    Function,
+    /// A function in a block, which is left out if there is a problem.
+    Hoisted,
+}
+
 /// Imports and exports of a module.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModuleInfo {
@@ -477,6 +498,8 @@ pub struct Code {
     pub capture_names: Vec<Name>,
     pub source: Arc<Source>,
     pub range: (u32, u32),
+    /// Set for the variables that a direct `eval` can see.
+    pub scope: Option<Box<EvalScope>>,
     /// Set if this only describes the function until its first call.
     pub lazy: Option<Box<Lazy>>,
     /// Missing in functions that only are described.
@@ -515,9 +538,11 @@ pub struct Body {
     pub positions: Vec<(u32, u32)>,
     /// Outside of functions: `var` and function names, and lexical names with
     /// whether they are constant.
-    pub global_vars: Vec<Name>,
+    pub global_vars: Vec<(Name, GlobalKind)>,
     pub global_lexicals: Vec<(Name, bool)>,
     pub module: Option<Box<ModuleInfo>>,
+    /// Parameters that `arguments` has in common with the variables.
+    pub mapped: Vec<u32>,
 }
 
 impl std::ops::Deref for Code {
@@ -557,6 +582,31 @@ pub enum BindingKind {
     Const,
     /// The name of a function expression: assignments have no effect.
     Own,
+}
+
+/// The variables around a direct `eval`, all of which its closure takes along.
+#[derive(Debug, Default)]
+pub struct EvalScope {
+    /// From the outside in.
+    pub levels: Vec<Level>,
+    pub around: crate::ast::Around,
+    pub strict: bool,
+    /// Among the parameters of a function that is not an arrow.
+    pub in_params: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Level {
+    /// Name, number of the captured variable, kind, and whether it has a value
+    /// for sure.
+    pub names: Vec<(Name, u32, BindingKind, bool)>,
+    /// The variable with the object of a `with`, or of the variables that
+    /// `eval` has added.
+    pub with: Option<Name>,
+    /// `var` in the program goes here.
+    pub is_function: bool,
+    /// The parameter of a `catch`.
+    pub is_catch: bool,
 }
 
 /// How to make the code of a function that nobody has called yet.
