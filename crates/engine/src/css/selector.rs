@@ -285,6 +285,7 @@ fn list(src: &str, depth: u32, forgiving: bool) -> Option<Vec<Selector>> {
             None => return None,
         }
         if end >= src.len() {
+            out.shrink_to_fit();
             return Some(out);
         }
         pos = end + 1;
@@ -419,6 +420,8 @@ impl<'a> Parser<'a> {
         }
         above.sort_by_key(|f| f.0);
         above.iter().for_each(|f| need(&mut needs.above, f.1));
+        parts.iter_mut().for_each(|p| p.1.shrink_to_fit());
+        parts.shrink_to_fit();
         Some(Selector { parts, specificity, pseudo, reach, needs })
     }
 

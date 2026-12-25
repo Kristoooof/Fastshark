@@ -274,7 +274,7 @@ pub enum Property {
         part: background::Part,
     },
     ObjectFit(ObjectFit),
-    ObjectPosition(Calc, Calc),
+    ObjectPosition(Box<(Calc, Calc)>),
     /// One of [`crate::svg::PROPERTIES`].
     Svg(&'static str, Arc<str>),
     FontFamily(Arc<str>),
@@ -320,9 +320,9 @@ pub enum Property {
     LineClamp(Option<u16>),
     Shadows(Arc<[effects::Shadow<Calc>]>),
     Filters(Arc<[effects::Filter<Calc>]>),
-    Transform(effects::TransformPart),
+    Transform(Box<effects::TransformPart>),
     Motion(super::motion::MotionPart),
-    ClipPath(Option<effects::Clip<Calc>>),
+    ClipPath(Option<Box<effects::Clip<Calc>>>),
     ClipText(bool),
     HideContent(bool),
     Float(Float),
@@ -358,6 +358,7 @@ pub enum LineHeightValue {
     Len(Calc),
 }
 
+/// Large style sheets have a hundred thousand of these.
 #[derive(Clone, Debug)]
 pub struct Declaration {
     pub property: Property,
@@ -828,7 +829,7 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         "object-fit" => Property::ObjectFit(ObjectFit::parse(k?)?),
         "object-position" => {
             let (x, y) = background::position(&w)?;
-            Property::ObjectPosition(x, y)
+            Property::ObjectPosition(Box::new((x, y)))
         }
         "font" => return font(v, out),
         "font-family" => family(v)?,
@@ -908,18 +909,23 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         "order" => Property::Order(number(one?)? as i32),
         "box-shadow" | "-webkit-box-shadow" => Property::Shadows(effects::shadows(v)?.into()),
         "filter" | "-webkit-filter" => Property::Filters(effects::filters(&w)?.into()),
-        "transform" | "-webkit-transform" => Property::Transform(effects::TransformPart::List(effects::transform(&w)?)),
-        "translate" | "rotate" | "scale" => Property::Transform(effects::single(name, &w)?),
+        "transform" | "-webkit-transform" => {
+            Property::Transform(Box::new(effects::TransformPart::List(effects::transform(&w)?)))
+        }
+        "translate" | "rotate" | "scale" => Property::Transform(Box::new(effects::single(name, &w)?)),
         "transform-origin" | "-webkit-transform-origin" => {
             let (x, y) = background::position(&w[..w.len().min(2)])?;
-            Property::Transform(effects::TransformPart::Origin(x, y))
+            Property::Transform(Box::new(effects::TransformPart::Origin(x, y)))
         }
-        "clip-path" | "-webkit-clip-path" => Property::ClipPath(effects::clip_path(&w)?),
+        "clip-path" | "-webkit-clip-path" => Property::ClipPath(effects::clip_path(&w)?.map(Box::new)),
         // Only used for hiding text from everything but screen readers.
         "clip" => match first {
             Cv::Func(n, _) if n == "rect" => {
                 let half = || Calc::Pct(50.0);
-                Property::ClipPath(Some(effects::Clip::Inset([half(), half(), half(), half()], Calc::Px(0.0))))
+                Property::ClipPath(Some(Box::new(effects::Clip::Inset(
+                    [half(), half(), half(), half()],
+                    Calc::Px(0.0),
+                ))))
             }
             _ => Property::ClipPath(None),
         },
@@ -1133,7 +1139,7 @@ impl Property {
                 *target = Some(Arc::new(layers));
             }
             Property::ObjectFit(v) => s.object_fit = *v,
-            Property::ObjectPosition(x, y) => s.object_position = (len(x), len(y)),
+            Property::ObjectPosition(p) => s.object_position = (len(&p.0), len(&p.1)),
             Property::Svg(name, v) => {
                 for list in [&mut s.svg, &mut s.svg_own] {
                     let mut props = list.as_deref().cloned().unwrap_or_default();

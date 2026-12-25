@@ -438,7 +438,7 @@ mod tests {
         for round in 0..60 {
             let (mut t, mut list, mut count) = (Table::default(), Vec::<(u64, u64)>::new(), 0);
             // Iterators, with the number of the last change that they have seen.
-            let mut going = vec![(0usize, 0u64); 3];
+            let mut going = [(0usize, 0u64); 3];
             let keys = [3, 12, 60, 900][round % 4];
             for _ in 0..3000 {
                 let k = rnd(keys);

@@ -571,6 +571,9 @@ pub struct Body {
     pub specials: Vec<(Special, u32)>,
     /// Instruction and position in the source, ascending.
     pub positions: Vec<(u32, u32)>,
+    /// The same once the function is finished: the differences to the entry
+    /// before, in as few bytes as they need.
+    places: Box<[u8]>,
     /// Outside of functions: `var` and function names, and lexical names with
     /// whether they are constant.
     pub global_vars: Vec<(Name, GlobalKind)>,
@@ -600,14 +603,67 @@ impl std::ops::DerefMut for Code {
 impl Body {
     /// Growing lists have room to spare, which nobody needs any more.
     fn shrink(&mut self) {
-        self.ops.shrink_to_fit();
-        self.consts.shrink_to_fit();
-        self.names.shrink_to_fit();
-        self.children.shrink_to_fit();
-        self.handlers.shrink_to_fit();
-        self.local_names.shrink_to_fit();
-        self.positions.shrink_to_fit();
+        fit(&mut self.ops);
+        fit(&mut self.consts);
+        fit(&mut self.names);
+        fit(&mut self.children);
+        fit(&mut self.handlers);
+        fit(&mut self.local_names);
+        if !self.positions.is_empty() {
+            self.places = pack(&std::mem::take(&mut self.positions));
+        }
     }
+}
+
+/// Without room for more. Allocators often leave a block as it is if it only
+/// gets a bit smaller, so what is left moves to a new one.
+fn fit<T>(v: &mut Vec<T>) {
+    if v.capacity() > v.len() {
+        let mut new = Vec::with_capacity(v.len());
+        new.append(v);
+        *v = new;
+    }
+}
+
+fn pack(all: &[(u32, u32)]) -> Box<[u8]> {
+    let mut out = Vec::with_capacity(all.len() * 3);
+    let mut put = |mut v: u32| {
+        while v >= 128 {
+            out.push(v as u8 | 128);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    };
+    let mut last = (0u32, 0u32);
+    for p in all {
+        let d = p.1.wrapping_sub(last.1) as i32;
+        put(p.0 - last.0);
+        put(((d << 1) ^ (d >> 31)) as u32);
+        last = *p;
+    }
+    out.as_slice().into()
+}
+
+/// The entries that `pack` made.
+fn unpack(places: &[u8]) -> impl Iterator<Item = (u32, u32)> {
+    let mut b = places.iter();
+    let mut get = move || {
+        let (mut v, mut shift) = (0u32, 0);
+        loop {
+            let n = *b.next()?;
+            v |= u32::from(n & 127) << shift;
+            shift += 7;
+            if n & 128 == 0 {
+                return Some(v);
+            }
+        }
+    };
+    let mut last = (0u32, 0u32);
+    std::iter::from_fn(move || {
+        let (pc, d) = (get()?, get()?);
+        last = (last.0 + pc, last.1.wrapping_add(d >> 1 ^ (d & 1).wrapping_neg()));
+        Some(last)
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -692,8 +748,7 @@ impl Code {
 
     /// Position in the source of the instruction at `pc`.
     pub fn position(&self, pc: usize) -> u32 {
-        let i = self.positions.partition_point(|p| p.0 as usize <= pc);
-        i.checked_sub(1).map_or(self.range.0, |i| self.positions[i].1)
+        unpack(&self.places).take_while(|p| p.0 as usize <= pc).last().map_or(self.range.0, |p| p.1)
     }
 
     /// The code that runs, made at the first call.
@@ -762,8 +817,21 @@ impl Code {
             + self.ops.len() * size_of::<Op>()
             + self.names.len() * 16
             + self.consts.len() * size_of::<Const>()
-            + self.positions.len() * 8
+            + self.places.len()
             + self.children.iter().map(|c| c.memory()).sum::<usize>()
             + self.lazy.as_ref().and_then(|l| l.full.get()).map_or(0, |c| c.memory())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positions() {
+        let all = [(0, 7), (1, 5), (1, 300_000), (90_000, 0), (90_001, u32::MAX), (90_300, 12)];
+        let packed = pack(&all);
+        assert_eq!(unpack(&packed).collect::<Vec<_>>(), all);
+        assert!(packed.len() < 30 && unpack(&pack(&[])).next().is_none());
     }
 }
