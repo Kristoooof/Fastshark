@@ -826,7 +826,6 @@ const element = (name, tagNames, list, extra, Base = HTMLElement) => {
   define(name, c);
   return c;
 };
-reflect(Element.prototype, 'ariaLabel:s:aria-label ariaExpanded:s:aria-expanded ariaHidden:s:aria-hidden role');
 reflect(HTMLElement.prototype, 'title lang dir accessKey inert:b nonce autofocus:b enterKeyHint inputMode');
 
 const urlParts = proto => {
@@ -4998,13 +4997,16 @@ const serveOthers = WorkerGlobalScope => {
 // ---- What else pages expect ----
 
 if (!$.worker) {
-  // Attributes with a name of their own.
-  for (const n of 'Atomic AutoComplete BrailleLabel BrailleRoleDescription Busy Checked ColCount ColIndex ColIndexText ColSpan Current Description Disabled HasPopup Invalid KeyShortcuts Level Live Modal MultiLine MultiSelectable Orientation Placeholder PosInSet Pressed ReadOnly Relevant Required RoleDescription RowCount RowIndex RowIndexText RowSpan Selected SetSize Sort ValueMax ValueMin ValueNow ValueText'.split(' ')) reflect(Element.prototype, `aria${n}:s:aria-${n.toLowerCase()}`);
-  // An element that is not there is `null`, as its text is.
-  for (const n of ['Label', 'Expanded', 'Hidden', ...'Atomic AutoComplete Busy Checked Current Description Disabled HasPopup Invalid Level Live Modal Orientation Placeholder PosInSet Pressed ReadOnly Required RoleDescription Selected SetSize Sort ValueMax ValueMin ValueNow ValueText'.split(' ')]) {
-    const a = 'aria-' + n.toLowerCase();
-    accessor(Element.prototype, 'aria' + n, function () { return this.getAttribute(a); }, function (v) { v === null || v === undefined ? this.removeAttribute(a) : this.setAttribute(a, v); });
-  }
+  // Parts that most pages never use are only made when somebody asks for one of
+  // their names.
+  const later = (make, all) => {
+    let made = false;
+    const run = () => { if (made) return; made = true; for (const [o, names] of all) for (const n of names) delete o[n]; make(); };
+    for (const [o, names] of all) for (const n of names) Object.defineProperty(o, n, { configurable: true, enumerable: o !== window, get() { run(); return (o === window ? window : this)[n]; }, set(v) { run(); const t = o === window ? window : this; Reflect.set(t, n, v, t); } });
+  };
+  // An attribute that is not there is `null` here.
+  const ARIA = 'Atomic AutoComplete BrailleLabel BrailleRoleDescription Busy Checked ColCount ColIndex ColIndexText ColSpan Current Description Disabled Expanded HasPopup Hidden Invalid KeyShortcuts Label Level Live Modal MultiLine MultiSelectable Orientation Placeholder PosInSet Pressed ReadOnly Relevant Required RoleDescription RowCount RowIndex RowIndexText RowSpan Selected SetSize Sort ValueMax ValueMin ValueNow ValueText'.split(' ');
+  for (const n of ['role', ...ARIA]) { const a = n === 'role' ? n : 'aria-' + n.toLowerCase(); accessor(Element.prototype, n === 'role' ? n : 'aria' + n, function () { return this.getAttribute(a); }, function (v) { v === null || v === undefined ? this.removeAttribute(a) : this.setAttribute(a, v); }); }
   const onOff = (name, attr, yes, no) => accessor(HTMLElement.prototype, name, function () { for (let e = this; e; e = e.parentElement) { const v = (e.getAttribute(attr) || '').toLowerCase(); if (v === no) return false; if (v === yes || e.hasAttribute(attr) && v === '') return true; } return true; }, function (v) { this.setAttribute(attr, v ? yes : no); });
   onOff('spellcheck', 'spellcheck', 'true', 'false'); onOff('translate', 'translate', 'yes', 'no');
   reflect(HTMLElement.prototype, 'autocapitalize');
@@ -5049,7 +5051,7 @@ if (!$.worker) {
     checkValidity() { return !this.willValidate || this.validity.valid || (dispatch(this[S].e, trust(new Event('invalid', { cancelable: true })), true), false); }
     reportValidity() { const ok = this.checkValidity(); if (!ok) $.say(this[S].message); return ok; }
   }
-  for (const k of ['role', ...Object.getOwnPropertyNames(Element.prototype).filter(k => k.startsWith('aria'))]) accessor(ElementInternals.prototype, k, function () { const v = this[S][k]; return v === undefined ? null : v; }, function (v) { this[S][k] = v; });
+  later(() => { for (const k of ['role', ...ARIA.map(n => 'aria' + n)]) accessor(ElementInternals.prototype, k, function () { const v = this[S][k]; return v === undefined ? null : v; }, function (v) { this[S][k] = v; }); }, [[ElementInternals.prototype, ['role', ...ARIA.map(n => 'aria' + n)]]]);
   hidden(HTMLElement.prototype, 'attachInternals', function () {
     const fail = w => { throw new DOMException(`Failed to execute 'attachInternals' on 'HTMLElement': ${w}`, 'NotSupportedError'); };
     if (!this.localName.includes('-')) fail('Unable to attach ElementInternals to non-custom elements.');
@@ -5062,6 +5064,8 @@ if (!$.worker) {
   tagged(CustomStateSet); tagged(ElementInternals); expose(CustomStateSet, ElementInternals);
 
   // ---- Drawings ----
+
+  const drawings = () => {
 
   const animated = (name, get) => { const c = sealed(name, ''); accessor(c.prototype, 'baseVal', function () { return get(this[S]); }, name === 'SVGAnimatedString' ? function (v) { this[S].e.setAttribute(this[S].a, v); } : name === 'SVGAnimatedNumber' || name === 'SVGAnimatedEnumeration' ? function (v) { this[S].e.setAttribute(this[S].a, v); } : undefined); getters(c.prototype, { animVal() { return this.baseVal; } }); return c; };
   const UNITS = ['', '', '%', 'em', 'ex', 'px', 'cm', 'mm', 'in', 'pt', 'pc'], PIXELS = [0, 1, 0, 16, 8, 1, 96 / 2.54, 9.6 / 2.54, 96, 96 / 72, 16];
@@ -5208,7 +5212,6 @@ if (!$.worker) {
     isPointInStroke(p) { const w = (parseFloat(getComputedStyle(this).strokeWidth) || 1) / 2; for (const l of chain(this)) for (let i = 1; i < l.length; i++) { const [a, b] = [l[i - 1], l[i]], k = far(a, b) ** 2, t = k ? Math.max(0, Math.min(1, ((p.x - a[0]) * (b[0] - a[0]) + (p.y - a[1]) * (b[1] - a[1])) / k)) : 0; if (Math.hypot(p.x - a[0] - t * (b[0] - a[0]), p.y - a[1] - t * (b[1] - a[1])) <= w) return true; } return false; }
     get pathLength() { return cached(this, 'svg pathLength', () => new SVGAnimatedNumber(S, { e: this, a: 'pathLength' })); }
   }
-  delete SVGElement.prototype.getBBox; delete SVGElement.prototype.getTotalLength; delete SVGElement.prototype.getComputedTextLength;
   getters(SVGElement.prototype, { className() { return cached(this, 'svg class', () => new SVGAnimatedString(S, { e: this, a: 'class' })); }, viewportElement() { return this.ownerSVGElement; } });
   const box = 'x y width height', G = SVGGeometryElement;
   const linked = { get href() { return cached(this, 'svg href', () => new SVGAnimatedString(S, { e: this, a: 'href' })); } };
@@ -5230,6 +5233,12 @@ if (!$.worker) {
   for (const c of [SVGSVGElement, window.SVGSymbolElement, window.SVGPatternElement, window.SVGMarkerElement, window.SVGViewElement]) if (c) getters(c.prototype, { viewBox() { return cached(this, 'svg viewBox', () => new SVGAnimatedRect(S, { e: this })); }, preserveAspectRatio() { return cached(this, 'svg par', () => new SVGAnimatedPreserveAspectRatio(S, { e: this })); } });
   Object.assign(SVGSVGElement.prototype, { createSVGPoint: () => new SVGPoint(), createSVGRect: () => new SVGRect(), createSVGMatrix: () => new SVGMatrix(), createSVGNumber: () => new SVGNumber(), createSVGLength: () => { const a = { value: '0' }; return new SVGLength(S, { e: { getAttribute: () => a.value, setAttribute: (k, v) => { a.value = v; }, getBoundingClientRect: () => new DOMRect() }, a: 'r', d: '0' }); }, createSVGTransform: () => new SVGTransform(S), createSVGTransformFromMatrix: m => new SVGTransform(S, 1, 0, m), getElementById(id) { return this.querySelector('#' + CSS.escape(id)); }, pauseAnimations() {}, unpauseAnimations() {}, animationsPaused: () => false, getCurrentTime: () => 0, setCurrentTime() {}, suspendRedraw: () => 0, unsuspendRedraw() {}, unsuspendRedrawAll() {}, forceRedraw() {}, deselectAll() {}, checkIntersection: () => false, checkEnclosure: () => false });
   for (const c of [SVGLength, SVGRect, SVGPoint, SVGMatrix, SVGNumber, SVGTransform, SVGPreserveAspectRatio, SVGGeometryElement, SVGTextContentElement, SVGTextPositioningElement, SVGGradientElement]) { tagged(c); expose(c); }
+
+  };
+  delete SVGElement.prototype.getBBox; delete SVGElement.prototype.getTotalLength; delete SVGElement.prototype.getComputedTextLength;
+  const DRAWN = 'Length Rect Point Matrix Number Transform PreserveAspectRatio GeometryElement TextContentElement TextPositioningElement GradientElement AnimatedString AnimatedLength AnimatedNumber AnimatedRect AnimatedPreserveAspectRatio AnimatedTransformList TransformList PointList LengthList SwitchElement'.split(' ').map(n => 'SVG' + n);
+  const having = (o, names) => [o && o.prototype || o, names.split(' ')];
+  later(drawings, [[window, DRAWN], having(SVGElement, 'className viewportElement'), having(SVGGraphicsElement, 'getBBox getCTM getScreenCTM transform nearestViewportElement farthestViewportElement href x y width height rx ry r cx cy x1 x2 y1 y2 points animatedPoints dx dy target textLength offset pathLength getTotalLength getPointAtLength isPointInFill isPointInStroke getComputedTextLength getNumberOfChars getSubStringLength fx fy refX refY markerWidth markerHeight'), having(SVGSVGElement, 'viewBox preserveAspectRatio createSVGPoint createSVGRect createSVGMatrix createSVGNumber createSVGLength createSVGTransform createSVGTransformFromMatrix getElementById')]);
 
   // ---- The device ----
 
@@ -5283,6 +5292,8 @@ if (!$.worker) {
   if (!('stackTraceLimit' in Error)) Error.stackTraceLimit = 10;
 
   // ---- XPath ----
+
+  later(() => {
 
   // Reads an expression into a tree of functions `(node, position, size) => value`.
   const xpathOf = (text, resolve) => {
@@ -5384,6 +5395,7 @@ if (!$.worker) {
   class XPathEvaluator {}
   for (const [k, f] of Object.entries(xpath)) { hidden(Document.prototype, k, f); hidden(XPathEvaluator.prototype, k, f); }
   [XPathResult, XPathExpression, XPathEvaluator].forEach(c => { tagged(c); expose(c); });
+  }, [[window, ['XPathResult', 'XPathExpression', 'XPathEvaluator']], [Document.prototype, ['evaluate', 'createExpression', 'createNSResolver']]]);
 }
 
 if ($.worker) {
