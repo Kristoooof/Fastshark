@@ -46,6 +46,36 @@ struct Node {
     kind: Kind,
 }
 
+/// The namespace of an element.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ns {
+    Html,
+    Svg,
+    Math,
+    None,
+    Other(Arc<str>),
+}
+
+/// What only few nodes have. The parser makes hardly any of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Odd {
+    /// An element whose name and namespace do not follow from its place.
+    Element { ns: Ns, prefix: Option<Box<str>>, local: Box<str> },
+    /// Counts as a comment otherwise.
+    Doctype { name: Box<str>, public: Box<str>, system: Box<str> },
+    /// The same; the comment has its text.
+    Instruction { target: Box<str> },
+    /// A text.
+    Cdata,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Odds {
+    nodes: BTreeMap<NodeId, Odd>,
+    /// Namespaces of attributes, by element and name.
+    attrs: BTreeMap<(NodeId, Box<str>), Arc<str>>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Attr {
     name: Span,
@@ -65,6 +95,7 @@ pub struct Document {
     /// fragment without a parent, so nobody gets in by accident.
     shadows: BTreeMap<NodeId, NodeId>,
     hosts: BTreeMap<NodeId, NodeId>,
+    odds: Arc<Odds>,
 }
 
 impl Document {
@@ -142,6 +173,29 @@ impl Document {
             Kind::Comment(s) => Some(self.str(s)),
             _ => None,
         }
+    }
+
+    /// Whether some element has a name or a namespace of its own.
+    pub fn has_odd(&self) -> bool {
+        self.odds.nodes.values().any(|o| matches!(o, Odd::Element { .. }))
+    }
+
+    pub fn odd(&self, id: NodeId) -> Option<&Odd> {
+        if self.odds.nodes.is_empty() { None } else { self.odds.nodes.get(&id) }
+    }
+
+    /// Attributes with a namespace.
+    fn names_of(&self, id: NodeId) -> Vec<(Box<str>, Arc<str>)> {
+        let all = self.odds.attrs.range((id, "".into())..).take_while(|(k, _)| k.0 == id);
+        all.map(|(k, ns)| (k.1.clone(), ns.clone())).collect()
+    }
+
+    /// The namespace that an attribute was given explicitly.
+    pub fn attribute_ns(&self, id: NodeId, name: &str) -> Option<&str> {
+        if self.odds.attrs.is_empty() {
+            return None;
+        }
+        self.odds.attrs.get(&(id, name.into())).map(|n| &**n)
     }
 
     pub fn is_fragment(&self, id: NodeId) -> bool {
@@ -377,6 +431,7 @@ impl DomBuilder {
                 free: NONE,
                 shadows: BTreeMap::new(),
                 hosts: BTreeMap::new(),
+                odds: Arc::default(),
             }),
             interned: HashMap::new(),
             changes: 0,
@@ -489,7 +544,16 @@ impl DomBuilder {
         {
             *attrs = self.edit().attrs.repeat(*attrs, *attr_count as usize);
         }
-        self.push(kind)
+        let copy = self.push(kind);
+        if let Some(o) = self.doc.odd(id).cloned() {
+            Arc::make_mut(&mut self.edit().odds).nodes.insert(copy, o);
+        }
+        if !self.doc.odds.attrs.is_empty() {
+            for (name, ns) in self.doc.names_of(id) {
+                Arc::make_mut(&mut self.edit().odds).attrs.insert((copy, name), ns);
+            }
+        }
+        copy
     }
 
     /// A copy with everything inside.
@@ -527,6 +591,7 @@ impl DomBuilder {
                     None => self.create_fragment(),
                 },
             };
+            self.copy_odd(other, old, new);
             if let Some(p) = parent.filter(|_| !shadow) {
                 self.insert(p, new, None);
             }
@@ -545,6 +610,7 @@ impl DomBuilder {
         while let Some((from, to)) = open.pop() {
             for c in other.children(from) {
                 let new = self.import_node(other, c);
+                self.copy_odd(other, c, new);
                 self.insert(to, new, None);
                 open.push((c, new));
             }
@@ -571,6 +637,52 @@ impl DomBuilder {
     pub fn create_comment(&mut self, text: &str) -> NodeId {
         let span = self.push_str(text);
         self.push(Kind::Comment(span))
+    }
+
+    pub fn create_odd_text(&mut self, text: &str, odd: Odd) -> NodeId {
+        let id = self.create_text(text);
+        Arc::make_mut(&mut self.edit().odds).nodes.insert(id, odd);
+        id
+    }
+
+    pub fn create_odd_comment(&mut self, text: &str, odd: Odd) -> NodeId {
+        let id = self.create_comment(text);
+        Arc::make_mut(&mut self.edit().odds).nodes.insert(id, odd);
+        id
+    }
+
+    /// An element of any namespace. Styles and the rest of the engine know the
+    /// ones of drawings by names in small letters.
+    pub fn create_named(&mut self, ns: Ns, prefix: Option<&str>, local: &str, attrs: &[(String, String)]) -> NodeId {
+        let small = local.to_ascii_lowercase();
+        let plain = ns == Ns::Html && prefix.is_none() && small == local;
+        let id = self.create_element(if matches!(ns, Ns::Svg | Ns::Math) { &small } else { local }, attrs);
+        if !plain {
+            let odd = Odd::Element { ns, prefix: prefix.map(Into::into), local: local.into() };
+            Arc::make_mut(&mut self.edit().odds).nodes.insert(id, odd);
+        }
+        id
+    }
+
+    pub fn name_attribute(&mut self, id: NodeId, name: &str, ns: &str) {
+        let key = (id, name.into());
+        if ns.is_empty() {
+            if self.doc.odds.attrs.contains_key(&key) {
+                Arc::make_mut(&mut self.edit().odds).attrs.remove(&key);
+            }
+        } else if self.doc.odds.attrs.get(&key).is_none_or(|n| **n != *ns) {
+            Arc::make_mut(&mut self.edit().odds).attrs.insert(key, ns.into());
+        }
+    }
+
+    /// What is special about a node goes along with its copy.
+    fn copy_odd(&mut self, from: &Document, old: NodeId, new: NodeId) {
+        if let Some(o) = from.odd(old).cloned() {
+            Arc::make_mut(&mut self.edit().odds).nodes.insert(new, o);
+        }
+        for (name, ns) in from.names_of(old) {
+            Arc::make_mut(&mut self.edit().odds).attrs.insert((new, name), ns);
+        }
     }
 
     pub fn create_fragment(&mut self) -> NodeId {
@@ -666,6 +778,14 @@ impl DomBuilder {
         self.detach(id);
         let all: Vec<NodeId> = std::iter::once(id).chain(self.doc.descendants(id)).collect();
         for n in all {
+            if self.doc.odd(n).is_some() {
+                Arc::make_mut(&mut self.edit().odds).nodes.remove(&n);
+            }
+            if !self.doc.odds.attrs.is_empty() {
+                for (name, _) in self.doc.names_of(n) {
+                    Arc::make_mut(&mut self.edit().odds).attrs.remove(&(n, name));
+                }
+            }
             if let Kind::Text(s) | Kind::Comment(s) = self.doc.node(n).kind {
                 self.waste += s.len as usize;
             }
@@ -700,6 +820,7 @@ impl DomBuilder {
             free: old.free,
             shadows: old.shadows.clone(),
             hosts: old.hosts.clone(),
+            odds: old.odds.clone(),
         };
         self.doc = Arc::new(doc);
         for (i, n) in old.nodes.iter().enumerate() {

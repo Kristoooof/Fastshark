@@ -12,6 +12,8 @@ pub struct Shot {
     pub scrolls: Scrolls,
     /// The link under the mouse.
     pub hover: Option<NodeId>,
+    /// What is selected.
+    pub marks: Vec<crate::paint::Mark>,
 }
 
 #[derive(Clone, Default)]

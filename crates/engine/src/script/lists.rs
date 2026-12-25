@@ -2,10 +2,11 @@
 //! `getElementsByTagName` and the like. Each is made once, and collects its
 //! nodes again only after something changed that matters to it.
 
+use super::names;
 use super::nodes::{self, arg_text, node_of, wrap};
 use super::{World, world};
 use crate::css::selector;
-use crate::dom::{Finder, Mark, NodeId};
+use crate::dom::{Finder, Mark, NodeId, Ns};
 use crate::fast::HashMap;
 use fastshark_js::heap::Flags;
 use fastshark_js::object::{HostClass, HostList, Kind, Quick, Res};
@@ -31,6 +32,8 @@ pub enum What {
     Nodes,
     Elements,
     Tag(Rc<str>),
+    /// A namespace, if it matters, and a name.
+    Named(Option<Rc<str>>, Rc<str>),
     Class(Rc<str>),
     /// What a selector finds.
     Matching(Rc<str>),
@@ -114,7 +117,7 @@ impl World {
     /// The number that changes whenever such a list may.
     fn state_for(&self, what: &What) -> u64 {
         1 + match what {
-            What::Nodes | What::Elements | What::Tag(_) => self.dom.moves(),
+            What::Nodes | What::Elements | What::Tag(_) | What::Named(..) => self.dom.moves(),
             What::Class(_) => self.dom.moves() + self.dom.classes(),
             What::Matching(_) | What::Controls => self.dom.changes(),
         }
@@ -126,6 +129,24 @@ impl World {
             What::Nodes => doc.children(root).collect(),
             What::Elements => doc.children(root).filter(|n| doc.is_element(*n)).collect(),
             What::Tag(tag) if &**tag == "*" => doc.descendants(root).filter(|n| doc.is_element(*n)).collect(),
+            What::Named(None, name) => {
+                let small = name.to_ascii_lowercase();
+                let html = !self.is_xml(self.owner_of(root));
+                let is_it = |n: &NodeId| {
+                    let own = self.qualified(*n);
+                    if html && matches!(self.ns(*n), Ns::Html) { own == small } else { own == **name }
+                };
+                doc.descendants(root).filter(|n| doc.is_element(*n) && is_it(n)).collect()
+            }
+            What::Named(Some(ns), name) => {
+                let is_it = |n: &NodeId| {
+                    let own = self.qualified(*n);
+                    let local = own.split_once(':').map_or(own.as_str(), |p| p.1);
+                    (&**name == "*" || local == &**name)
+                        && (&**ns == "*" || names::uri(&self.ns(*n)).unwrap_or_default() == &**ns)
+                };
+                doc.descendants(root).filter(|n| doc.is_element(*n) && is_it(n)).collect()
+            }
             What::Tag(tag) => {
                 let f = Finder::new(doc, Mark::Tag(tag));
                 doc.descendants(root).filter(|n| f.has(*n)).collect()
@@ -252,6 +273,14 @@ fn get(vm: &mut Vm, o: Obj, key: Key) -> Res<Option<Value>> {
         vm.heap.set_proto(l, Some(p));
     }
     Ok(Some(l))
+}
+
+/// `(root, namespace, local name)`: `getElementsByTagNameNS`
+pub fn by_names(vm: &mut Vm, c: Call) -> Res {
+    let root = vm.arg(c, 0);
+    let Some(root) = node_of(vm, &root) else { return Ok(Value::Undefined) };
+    let (ns, name) = (arg_text(vm, c, 1)?, arg_text(vm, c, 2)?);
+    Ok(live(vm, root, What::Named(Some(ns.into()), name.into()), None))
 }
 
 /// `$.live(root, selector, prototype)`; without a selector the fields

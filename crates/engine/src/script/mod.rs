@@ -12,8 +12,10 @@ mod load;
 pub use load::{Preloaded, preload};
 mod media;
 mod motion;
+mod names;
 mod nodes;
 mod pack;
+mod ranges;
 pub mod storage;
 mod style;
 #[cfg(test)]
@@ -28,6 +30,7 @@ use crate::layout::{Area, Kept, Scrolls, image_source};
 use crate::motion::Animator;
 use crate::net::Flow;
 use crate::page::{Engine, Navigation, Page, Sheets, View, Wanted, resolve};
+use crate::select::Spot;
 use crate::session::{Effect, Key, Modifiers, Session};
 use crate::socket;
 use crate::state::{self, Control};
@@ -62,6 +65,8 @@ pub enum Input {
         cut: bool,
     },
     SelectAll,
+    /// What the user has selected: where that began, and where it ends.
+    Selected(Option<(Spot, Spot)>),
     /// The user went to another entry of the history that belongs to this page.
     Went {
         url: Url,
@@ -148,6 +153,10 @@ pub enum Output {
     /// The page did not use this key; it may scroll.
     Unused(Key),
     Copy(String),
+    /// This should look selected now, or nothing.
+    Select(Option<(Spot, Spot)>),
+    /// The page wants the mouse for itself, so it must not select anything.
+    NoSelecting,
     Message(String),
     Close,
     /// The answer goes to the sender; `None` is "cancel".
@@ -392,6 +401,10 @@ pub(crate) struct World {
     dom: DomBuilder,
     session: Session,
     documents: HashSet<NodeId>,
+    /// Those of XML, with their content type.
+    xml: HashMap<NodeId, String>,
+    /// The document that nodes in no tree belong to, if it is another one.
+    owners: HashMap<NodeId, NodeId>,
     /// Contents of `<template>` elements.
     contents: HashMap<NodeId, NodeId>,
     wrappers: Wrappers,
@@ -408,6 +421,10 @@ pub(crate) struct World {
     ids: HashMap<String, NodeId>,
     selectors: HashMap<String, Arc<Vec<Selector>>>,
     observing: bool,
+    /// Scripts have ranges, which change with the document.
+    ranging: bool,
+    /// Scripts have attributes as objects.
+    attr_nodes: bool,
     /// Events somebody ever asked for; nothing else needs to be sent.
     listened: HashSet<String>,
     /// Names after `on` that appear as attributes.
@@ -610,6 +627,8 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         resized: false,
         session: Session::default(),
         documents: HashSet::new(),
+        xml: HashMap::new(),
+        owners: HashMap::new(),
         contents: HashMap::new(),
         wrappers: Wrappers::default(),
         found: Default::default(),
@@ -622,6 +641,8 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         ids: HashMap::new(),
         selectors: HashMap::new(),
         observing: false,
+        ranging: false,
+        attr_nodes: false,
         listened: HashSet::new(),
         inline: HashSet::new(),
         changed: false,
@@ -699,6 +720,9 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
     };
     let traits = w.page.traits();
     w.traits = traits;
+    if let Some(k) = w.page.xml {
+        w.xml.insert(Document::ROOT, k.into());
+    }
     vm.host = Some(Box::new(w));
     world(vm).note(Document::ROOT, true);
 }
@@ -848,6 +872,8 @@ impl World {
             self.canvases.remove(n);
             self.films.remove(n);
             self.documents.remove(n);
+            self.xml.remove(n);
+            self.owners.remove(n);
             self.inert = self.inert.filter(|i| i != n);
             self.loader.started.remove(n);
         }
@@ -1831,17 +1857,8 @@ fn input(vm: &mut Vm, i: Input) {
                 edited(vm, node, "insertFromPaste", Some(&text));
             }
         }),
-        Input::Copy { cut } => vm.enter(|vm| {
-            let w = world(vm);
-            let doc = w.dom.doc.clone();
-            if let Some(Some(text)) = w.session.copy(&doc, cut) {
-                w.state_changed();
-                (w.sink)(Output::Copy(text));
-                if let Some(n) = w.session.state.focus.filter(|_| cut) {
-                    edited(vm, n, "deleteByCut", None);
-                }
-            }
-        }),
+        Input::Copy { cut } => drop(vm.enter(|vm| ranges::copy(vm, cut))),
+        Input::Selected(s) => ranges::chosen(vm, s),
         Input::SelectAll => {
             if let Some(f) = &mut world(vm).session.field {
                 f.text.focus();
@@ -2026,6 +2043,9 @@ fn mouse(vm: &mut Vm, m: Mouse) {
                 if listens(vm, kind) && still(vm) {
                     allowed &= fire(vm, &e, kind, &init) || kind == "pointerdown";
                 }
+            }
+            if !allowed && m.button == 0 {
+                (world(vm).sink)(Output::NoSelecting);
             }
             if allowed && m.button == 0 {
                 on_film(vm, &m, t, "down");

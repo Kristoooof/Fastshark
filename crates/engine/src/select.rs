@@ -1,9 +1,10 @@
 //! The text of a laid out page: selecting, copying and searching.
 
-use crate::dom::NodeId;
+use crate::dom::{Document, NodeId};
 use crate::layout::{Fragment, FragmentKind, Layout, Scrolls};
 use crate::style::ComputedStyle;
 use crate::text::{PageFonts, Shaped, TextBackend};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// One word on the screen.
@@ -23,6 +24,10 @@ impl Word {
         &self.shaped.text
     }
 
+    pub fn is_selectable(&self) -> bool {
+        !self.style.unselectable
+    }
+
     fn is_rtl(&self) -> bool {
         self.shaped.text.chars().any(|c| crate::bidi::is_rtl(c) && !crate::bidi::is_control(c))
     }
@@ -35,6 +40,14 @@ pub struct Place {
     pub offset: usize,
 }
 
+/// A place in the document, as scripts name it: UTF-16 units in a text, or the
+/// number of a child of an element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spot {
+    pub node: NodeId,
+    pub offset: usize,
+}
+
 /// All visible words in document order, in coordinates of the visible area.
 pub struct Text {
     pub words: Vec<Word>,
@@ -44,11 +57,20 @@ struct Walk<'a> {
     scrolls: &'a Scrolls,
     out: Vec<Word>,
     /// The block the last word belonged to.
-    block: *const Fragment,
+    block: Option<&'a Fragment>,
 }
 
-impl Walk<'_> {
-    fn visit(&mut self, f: &Fragment, at: (f32, f32), port: (f32, f32), block: *const Fragment) {
+fn same(a: Option<&Fragment>, b: Option<&Fragment>) -> bool {
+    a.map(std::ptr::from_ref) == b.map(std::ptr::from_ref)
+}
+
+/// A block with room below it, after which an empty line follows.
+fn is_paragraph(f: &Fragment) -> bool {
+    f.style.margin[2].resolve(None).is_some_and(|m| m * 2.0 >= f.style.font_size)
+}
+
+impl<'a> Walk<'a> {
+    fn visit(&mut self, f: &'a Fragment, at: (f32, f32), port: (f32, f32), block: Option<&'a Fragment>) {
         if f.style.hidden {
             // Descendants may be visible again.
         } else if let FragmentKind::Text { words, .. } = &f.kind {
@@ -60,11 +82,12 @@ impl Walk<'_> {
                         let same_line = (p.y + p.h / 2.0 - (at.1 + f.h / 2.0)).abs() < (p.h.min(f.h) / 2.0).max(1.0);
                         // To the right of the last word, or to the left of it.
                         let apart = (x - p.x - p.shaped.width).abs().min((p.x - x - shaped.width).abs());
-                        match (same_line, self.block == block) {
+                        match (same_line, same(self.block, block)) {
                             (true, true) if apart < p.style.font_size * 0.12 => "",
                             (true, true) => " ",
                             (true, false) => "\t",
                             (false, true) => " ",
+                            (false, false) if self.block.is_some_and(is_paragraph) => "\n\n",
                             (false, false) => "\n",
                         }
                     }
@@ -77,10 +100,29 @@ impl Walk<'_> {
         let port = if f.style.scroll && f.is_box() { (at.1, at.1 + f.h) } else { port };
         for c in &f.children {
             let is_text = matches!(c.frag.kind, FragmentKind::Text { .. });
-            let block = if is_text { f as *const Fragment } else { &*c.frag as *const Fragment };
-            self.visit(&c.frag, f.place(c, at, 1.0, port, self.scrolls), port, block);
+            let block = if is_text { f } else { &*c.frag };
+            self.visit(&c.frag, f.place(c, at, 1.0, port, self.scrolls), port, Some(block));
         }
     }
+}
+
+/// Characters that are not white space.
+fn solid(s: &str) -> usize {
+    s.chars().filter(|c| !c.is_whitespace()).count()
+}
+
+/// The next node behind this one and all in it.
+fn after(doc: &Document, n: NodeId) -> Option<NodeId> {
+    doc.upwards(n).find_map(|n| doc.next(n))
+}
+
+fn deepest(doc: &Document, n: NodeId) -> NodeId {
+    std::iter::successors(Some(n), |n| doc.last_child(*n)).last().unwrap_or(n)
+}
+
+/// The node before this one, in the order of the document.
+fn before(doc: &Document, n: NodeId) -> Option<NodeId> {
+    doc.prev(n).map(|p| deepest(doc, p)).or_else(|| doc.parent(n))
 }
 
 /// Lower case without the accents of European languages, so that searching
@@ -111,11 +153,11 @@ fn fold(c: char, keep_accents: bool) -> char {
 
 impl Text {
     pub fn new(layout: &Layout, scroll: (f32, f32), scrolls: &Scrolls) -> Text {
-        let mut w = Walk { scrolls, out: Vec::new(), block: std::ptr::null() };
+        let mut w = Walk { scrolls, out: Vec::new(), block: None };
         let port = (0.0, layout.viewport.height);
-        w.visit(&layout.root, (-scroll.0, -scroll.1), port, std::ptr::null());
+        w.visit(&layout.root, (-scroll.0, -scroll.1), port, None);
         for c in &layout.fixed {
-            w.visit(&c.frag, (c.x, c.y), port, std::ptr::null());
+            w.visit(&c.frag, (c.x, c.y), port, None);
         }
         Text { words: w.out }
     }
@@ -156,6 +198,150 @@ impl Text {
         Some((Place::default(), Place { word, offset: self.words[word].shaped.text.len() }))
     }
 
+    /// The words of a text of the document.
+    fn of(&self, node: NodeId) -> impl DoubleEndedIterator<Item = (usize, &Word)> {
+        self.words.iter().enumerate().filter(move |(_, w)| w.node == node)
+    }
+
+    /// What a place is in the document. White space there does not all have
+    /// a place on the screen, so the other characters are counted.
+    pub fn spot(&self, p: Place, doc: &Document) -> Spot {
+        let w = &self.words[p.word.min(self.words.len() - 1)];
+        let Some(raw) = doc.text(w.node) else {
+            // Something that a stylesheet has put there.
+            let parent = doc.parent(w.node).unwrap_or(Document::ROOT);
+            let at = doc.children(parent).position(|c| c == w.node).unwrap_or(0);
+            return Spot { node: parent, offset: at + usize::from(p.offset > 0) };
+        };
+        let before: usize = self.of(w.node).take_while(|(i, _)| *i < p.word).map(|(_, w)| solid(w.text())).sum();
+        let inside = solid(w.text().get(..p.offset).unwrap_or_default());
+        // The end of a word lies right behind it, its start right before it.
+        let count = before + inside;
+        let mut seen = 0;
+        let mut at = 0;
+        for c in raw.chars() {
+            let is_solid = !c.is_whitespace();
+            if seen == count && (is_solid || inside > 0) {
+                break;
+            }
+            seen += usize::from(is_solid);
+            at += c.len_utf16();
+        }
+        Spot { node: w.node, offset: at }
+    }
+
+    /// Where something in the document is on the screen. `end`: it is the end
+    /// of something, so what follows does not belong to it.
+    pub fn place(&self, s: Spot, doc: &Document, end: bool) -> Option<Place> {
+        if let Some(raw) = doc.text(s.node)
+            && let Some(p) = self.in_text(s.node, raw, s.offset, end)
+        {
+            return Some(p);
+        }
+        let (mut first, mut last) = (HashMap::new(), HashMap::new());
+        for (i, w) in self.words.iter().enumerate() {
+            first.entry(w.node).or_insert(i);
+            last.insert(w.node, i);
+        }
+        let child = |n: usize| doc.children(s.node).nth(n);
+        if end {
+            // The last word before.
+            let mut at = match s.offset.checked_sub(1).and_then(child) {
+                Some(c) => Some(deepest(doc, c)),
+                None => before(doc, s.node),
+            };
+            while let Some(n) = at {
+                if let Some(i) = last.get(&n) {
+                    return Some(Place { word: *i, offset: self.words[*i].text().len() });
+                }
+                at = before(doc, n);
+            }
+        } else {
+            let mut at = child(s.offset).filter(|_| doc.text(s.node).is_none()).or_else(|| after(doc, s.node));
+            while let Some(n) = at {
+                if let Some(i) = first.get(&n) {
+                    return Some(Place { word: *i, offset: 0 });
+                }
+                at = doc.first_child(n).or_else(|| after(doc, n));
+            }
+        }
+        None
+    }
+
+    fn in_text(&self, node: NodeId, raw: &str, offset: usize, end: bool) -> Option<Place> {
+        let (mut units, mut count, mut after_space) = (0, 0, true);
+        for c in raw.chars() {
+            if units >= offset {
+                break;
+            }
+            units += c.len_utf16();
+            after_space = c.is_whitespace();
+            count += usize::from(!after_space);
+        }
+        let mut left = count;
+        let mut found = None;
+        for (word, w) in self.of(node) {
+            let n = solid(w.text());
+            // Between two words it is the end of one or the start of the next.
+            if left < n || left == n && (end || !after_space) {
+                let mut chars = w.text().char_indices();
+                let mut seen = 0;
+                let at = chars.find(|(_, c)| {
+                    let here = seen == left && (!c.is_whitespace() || end || left > 0);
+                    seen += usize::from(!c.is_whitespace());
+                    here
+                });
+                return Some(Place { word, offset: at.map_or(w.text().len(), |a| a.0) });
+            }
+            left -= n;
+            found = Some(Place { word, offset: w.text().len() });
+        }
+        found.filter(|_| end)
+    }
+
+    /// Where the cursor would be: a rectangle without a width.
+    pub fn caret(&self, p: Place, fonts: &PageFonts) -> [f32; 4] {
+        let w = &self.words[p.word];
+        [self.x(p, fonts), w.y, 0.0, w.h]
+    }
+
+    /// One character, word, line and so on further.
+    pub fn step(&self, p: Place, forwards: bool, unit: &str) -> Place {
+        let end = |word: usize| Place { word, offset: self.words[word].text().len() };
+        let start = |word: usize| Place { word, offset: 0 };
+        let last = self.words.len() - 1;
+        let same_line = |i: usize| (self.words[i].y - self.words[p.word].y).abs() < 1.0;
+        match (unit, forwards) {
+            ("word", true) if p == end(p.word) => end((p.word + 1).min(last)),
+            ("word", true) => end(p.word),
+            ("word", false) if p.offset == 0 => start(p.word.saturating_sub(1)),
+            ("word", false) => start(p.word),
+            ("lineboundary", true) => end((p.word..=last).take_while(|i| same_line(*i)).last().unwrap_or(p.word)),
+            ("lineboundary", false) => start((0..=p.word).rev().take_while(|i| same_line(*i)).last().unwrap_or(p.word)),
+            ("paragraph" | "paragraphboundary" | "sentence" | "sentenceboundary", true) => self.block_around(p).1,
+            ("paragraph" | "paragraphboundary" | "sentence" | "sentenceboundary", false) => self.block_around(p).0,
+            ("documentboundary", true) => end(last),
+            ("documentboundary", false) => start(0),
+            ("line", true) => match (p.word..=last).find(|i| !same_line(*i)) {
+                Some(i) => start(i),
+                None => end(last),
+            },
+            ("line", false) => (0..p.word).rev().find(|i| !same_line(*i)).map_or(start(0), start),
+            (_, true) => match self.words[p.word].text()[p.offset..].chars().next() {
+                Some(c) => Place { offset: p.offset + c.len_utf8(), ..p },
+                None if p.word == last => p,
+                None if self.words[p.word + 1].gap.is_empty() => self.step(start(p.word + 1), true, unit),
+                None => start(p.word + 1),
+            },
+            (_, false) => match self.words[p.word].text()[..p.offset].chars().next_back() {
+                Some(c) => Place { offset: p.offset - c.len_utf8(), ..p },
+                None if p.word == 0 => p,
+                None if self.words[p.word].gap.is_empty() => self.step(end(p.word - 1), false, unit),
+                None => end(p.word - 1),
+            },
+        }
+    }
+
     /// The word around a place, without punctuation.
     pub fn word_around(&self, p: Place) -> (Place, Place) {
         let text = &self.words[p.word].shaped.text;
@@ -168,15 +354,17 @@ impl Text {
 
     /// The paragraph around a place.
     pub fn block_around(&self, p: Place) -> (Place, Place) {
-        let start = (0..=p.word).rev().find(|i| *i == 0 || self.words[*i].gap == "\n").unwrap_or(0);
-        let next = (p.word + 1..self.words.len()).find(|i| self.words[*i].gap == "\n").unwrap_or(self.words.len());
+        let start = (0..=p.word).rev().find(|i| *i == 0 || self.words[*i].gap.starts_with('\n')).unwrap_or(0);
+        let next =
+            (p.word + 1..self.words.len()).find(|i| self.words[*i].gap.starts_with('\n')).unwrap_or(self.words.len());
         (Place { word: start, offset: 0 }, Place { word: next - 1, offset: self.words[next - 1].shaped.text.len() })
     }
 
     /// Rectangles `(x, y, w, h)` covering a range, one per word and gap.
     pub fn rects(&self, from: Place, to: Place, fonts: &PageFonts) -> Vec<[f32; 4]> {
         let mut out: Vec<[f32; 4]> = Vec::new();
-        for (i, w) in self.words.iter().enumerate().take(to.word + 1).skip(from.word) {
+        for (i, w) in self.words.iter().enumerate().take(to.word + 1).skip(from.word).filter(|(_, w)| w.is_selectable())
+        {
             let start = if i == from.word { from.offset } else { 0 };
             let end = if i == to.word { to.offset } else { w.shaped.text.len() };
             let (a, b) =
@@ -185,7 +373,9 @@ impl Text {
             // Spaces between the words of a line are part of the selection.
             let limit = w.style.font_size * 1.5;
             let near = |l: &[f32; 4]| (a - l[0] - l[2]).abs() < limit || (l[0] - b).abs() < limit;
-            if let Some(last) = out.last_mut().filter(|l| i > from.word && w.gap != "\n" && l[1] == w.y && near(l)) {
+            if let Some(last) =
+                out.last_mut().filter(|l| i > from.word && !w.gap.starts_with('\n') && l[1] == w.y && near(l))
+            {
                 let right = b.max(last[0] + last[2]);
                 last[0] = last[0].min(a);
                 last[2] = right - last[0];
@@ -199,8 +389,9 @@ impl Text {
 
     pub fn copy(&self, from: Place, to: Place) -> String {
         let mut out = String::new();
-        for (i, w) in self.words.iter().enumerate().take(to.word + 1).skip(from.word) {
-            if i > from.word {
+        for (i, w) in self.words.iter().enumerate().take(to.word + 1).skip(from.word).filter(|(_, w)| w.is_selectable())
+        {
+            if i > from.word && !out.is_empty() {
                 out.push_str(w.gap);
             }
             let a = if i == from.word { from.offset } else { 0 };
@@ -259,13 +450,24 @@ mod tests {
         let l = layout(&doc, &styles, &Resources::default(), v, &fonts);
         let t = Text::new(&l, (0.0, 0.0), &Scrolls::new());
         let (a, b) = t.all().expect("text");
-        assert_eq!(t.copy(a, b), "Árvíztűrő tükörfúrógép, és még egy árvíz.\nMásodik sor");
+        assert_eq!(t.copy(a, b), "Árvíztűrő tükörfúrógép, és még egy árvíz.\n\nMásodik sor");
         let found = |q: &str| t.find(q).iter().map(|(a, b)| t.copy(*a, *b)).collect::<Vec<_>>();
         assert_eq!(found("arviz"), ["Árvíz", "árvíz"]);
         assert_eq!(found("KÖRFÚ"), ["körfú"]);
         assert_eq!(found("még  egy").len() + found("még egy").len(), 1);
         assert_eq!(found("korfú"), Vec::<String>::new());
         assert!(found("  ").is_empty());
+        // Places in the document: every one of them comes back.
+        for (word, w) in t.words.iter().enumerate() {
+            for (offset, end) in [(0, false), (w.text().len(), true)] {
+                let s = t.spot(Place { word, offset }, &doc);
+                assert_eq!(t.place(s, &doc, end), Some(Place { word, offset }), "{:?} {s:?}", w.text());
+            }
+        }
+        let p2 = doc.descendants(Document::ROOT).filter(|n| doc.tag(*n) == Some("p")).nth(1).expect("p");
+        let (from, to) = (Spot { node: p2, offset: 0 }, Spot { node: p2, offset: 1 });
+        let (from, to) = (t.place(from, &doc, false).expect("start"), t.place(to, &doc, true).expect("end"));
+        assert_eq!(t.copy(from, to), "Második sor");
         // Clicking into the middle of a word and extending to all of it.
         let w = &t.words[1];
         let p = t.at(w.x + w.shaped.width / 2.0, w.y + 3.0, &fonts).expect("place");

@@ -1,7 +1,7 @@
 //! Selector parsing and matching.
 
 use super::syntax::{is_name_char, scan_until};
-use crate::dom::{Document, Mark, NodeId};
+use crate::dom::{Document, Mark, NodeId, Odd};
 use crate::fast::FastHasher;
 use crate::fast::{HashMap, HashSet};
 use crate::state::State;
@@ -72,6 +72,13 @@ enum Simple {
     Focus,
     FocusVisible,
     FocusWithin,
+    /// The language of the element is one of these.
+    Lang(Vec<String>),
+    /// `:dir(rtl)`
+    Dir(bool),
+    /// A field that shows its placeholder.
+    PlaceholderShown,
+    ReadOnly(bool),
     /// Valid, but needs state the engine does not have.
     Never,
 }
@@ -323,7 +330,7 @@ impl<'a> Parser<'a> {
                     if self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
                         self.pos += 1;
                     }
-                    s.push(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)?);
+                    s.push(from_hex(&hex));
                 }
             } else {
                 break;
@@ -519,9 +526,21 @@ impl<'a> Parser<'a> {
                     match c {
                         _ if c == q => break,
                         '\\' => {
-                            let c = self.peek()?;
-                            self.pos += c.len_utf8();
-                            s.push(c);
+                            let rest = self.src[self.pos..].chars().take(6);
+                            let hex: String = rest.take_while(char::is_ascii_hexdigit).collect();
+                            if hex.is_empty() {
+                                let c = self.peek()?;
+                                self.pos += c.len_utf8();
+                                if c != '\n' {
+                                    s.push(c);
+                                }
+                            } else {
+                                self.pos += hex.len();
+                                if self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                                    self.pos += 1;
+                                }
+                                s.push(from_hex(&hex));
+                            }
                         }
                         _ => s.push(c),
                     }
@@ -616,7 +635,7 @@ impl<'a> Parser<'a> {
                 return Some(());
             }
             "active" | "target" | "visited" | "indeterminate" | "invalid" | "user-invalid" | "autofill"
-            | "-webkit-autofill" | "placeholder-shown" | "open" | "default" | "playing" | "paused" => Simple::Never,
+            | "-webkit-autofill" | "default" | "playing" | "paused" => Simple::Never,
             "fullscreen" | "-webkit-full-screen" | "modal" | "popover-open" => {
                 let name = match name.as_str() {
                     "modal" => "data-fastshark-modal",
@@ -628,17 +647,40 @@ impl<'a> Parser<'a> {
             "required" => {
                 Simple::Attr { name: "required".into(), op: AttrOp::Exists, value: "".into(), ignore_case: false }
             }
-            "valid" | "optional" | "read-write" | "read-only" | "defined" | "in-range" => Simple::Not(Vec::new()),
-            "lang" | "dir" => {
-                self.argument()?;
-                Simple::Never
+            "optional" => {
+                let name = "required".into();
+                let s = Simple::Attr { name, op: AttrOp::Exists, value: "".into(), ignore_case: false };
+                Simple::Not(vec![Selector::of(s)])
             }
+            "open" => Simple::Attr { name: "open".into(), op: AttrOp::Exists, value: "".into(), ignore_case: false },
+            "placeholder-shown" => Simple::PlaceholderShown,
+            "read-only" | "read-write" => Simple::ReadOnly(name == "read-only"),
+            "valid" | "defined" | "in-range" => Simple::Not(Vec::new()),
+            "lang" => {
+                let all = self.argument()?;
+                let one = |l: &str| l.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+                let all: Vec<String> = all.split(',').map(one).collect();
+                if all.iter().any(|l| l.is_empty() || l.contains(char::is_whitespace)) {
+                    return None;
+                }
+                Simple::Lang(all)
+            }
+            "dir" => match self.argument()?.trim().to_ascii_lowercase().as_str() {
+                "rtl" => Simple::Dir(true),
+                "ltr" => Simple::Dir(false),
+                _ => Simple::Never,
+            },
             _ => return None,
         };
         out.push(simple);
         *spec += CLASS;
         Some(())
     }
+}
+
+/// The character of an escape. Those that do not exist have a sign of their own.
+fn from_hex(hex: &str) -> char {
+    u32::from_str_radix(hex, 16).ok().filter(|c| *c != 0).and_then(char::from_u32).unwrap_or('\u{FFFD}')
 }
 
 fn an_plus_b(s: &str) -> Option<(i32, i32)> {
@@ -693,6 +735,12 @@ impl Selector {
         if let Reach::Slotted(l) = &self.reach {
             l.iter().for_each(|s| s.note_all(t, SELF, &mut None));
         }
+    }
+
+    /// Something about the element alone.
+    fn of(s: Simple) -> Selector {
+        let parts = vec![(Combinator::Descendant, vec![s])];
+        Selector { parts, specificity: CLASS, pseudo: None, reach: Reach::Own, above: Above::default() }
     }
 
     /// `reach` is that of the rightmost part. Inside of a `:has()` everything
@@ -893,6 +941,15 @@ impl Simple {
             Simple::Attr { name, .. } => t.note(b'[', name, reach, inside),
             Simple::Empty => t.note(b':', "empty", reach, inside),
             Simple::Link => t.note(b'[', "href", reach, inside),
+            Simple::Lang(_) => ["lang", "xml:lang"].iter().for_each(|n| t.note(b'[', n, reach | BELOW, inside)),
+            Simple::Dir(_) => t.note(b'[', "dir", reach | BELOW, inside),
+            Simple::PlaceholderShown => {
+                ["value", "placeholder"].iter().for_each(|n| t.note(b'[', n, reach, inside));
+                t.note(b':', "state", reach, inside);
+            }
+            Simple::ReadOnly(_) => {
+                ["readonly", "disabled", "contenteditable", "type"].iter().for_each(|n| t.note(b'[', n, reach, inside));
+            }
             Simple::Checked => ["checked", "selected"].iter().for_each(|n| t.note(b'[', n, reach, inside)),
             Simple::Disabled(_) => t.note(b'[', "disabled", reach, inside),
             Simple::Hover | Simple::Focus | Simple::FocusVisible | Simple::FocusWithin => {
@@ -920,7 +977,10 @@ impl Simple {
 
     fn matches(&self, doc: &Document, node: NodeId, state: &State) -> bool {
         match self {
-            Simple::Tag(t) => doc.tag(node) == Some(t),
+            Simple::Tag(t) => {
+                doc.tag(node) == Some(t)
+                    || matches!(doc.odd(node), Some(Odd::Element { local, .. }) if local.eq_ignore_ascii_case(t))
+            }
             Simple::Id(id) => doc.attr(node, "id") == Some(id),
             Simple::Class(c) => doc.attr(node, "class").is_some_and(|v| has_class(v, c)),
             Simple::Attr { name, op, value, ignore_case } => {
@@ -953,6 +1013,48 @@ impl Simple {
                 Combinator::LaterSibling => std::iter::successors(doc.next_element(node), |n| doc.next_element(*n))
                     .any(|n| s.matches(doc, n, state)),
             }),
+            Simple::Lang(all) => {
+                let own = |n: NodeId| doc.attr(n, "xml:lang").or_else(|| doc.attr(n, "lang"));
+                let Some(l) = doc.upwards(node).find_map(own).filter(|l| !l.is_empty()) else { return false };
+                let l = l.to_ascii_lowercase();
+                all.iter().any(|w| w == "*" || AttrOp::Dash.test(&l, w.strip_prefix("*-").unwrap_or(w)))
+            }
+            Simple::Dir(rtl) => {
+                let own = |n: NodeId| match doc.attr(n, "dir")?.to_ascii_lowercase().as_str() {
+                    "rtl" => Some(true),
+                    "ltr" => Some(false),
+                    "auto" => {
+                        let text = doc.descendants(n).filter_map(|n| doc.text(n)).flat_map(str::chars);
+                        Some(crate::bidi::starts_rtl(text))
+                    }
+                    _ => None,
+                };
+                doc.upwards(node).find_map(own).unwrap_or(false) == *rtl
+            }
+            Simple::PlaceholderShown => {
+                matches!(doc.tag(node), Some("input" | "textarea"))
+                    && doc.attr(node, "placeholder").is_some()
+                    && state.value(doc, node).is_empty()
+            }
+            Simple::ReadOnly(yes) => {
+                let has = |n: &str| state.attr(doc, node, n).is_some();
+                let writes = match doc.tag(node) {
+                    Some("textarea") => !has("readonly") && !has("disabled"),
+                    Some("input") => {
+                        const NOT: &[&str] = &[
+                            "button", "submit", "reset", "checkbox", "radio", "file", "hidden", "image", "range",
+                            "color",
+                        ];
+                        let kind = doc.attr(node, "type").unwrap_or("text").to_ascii_lowercase();
+                        !has("readonly") && !has("disabled") && !NOT.contains(&&*kind)
+                    }
+                    _ => {
+                        let own = |n: NodeId| doc.attr(n, "contenteditable").map(|v| !v.eq_ignore_ascii_case("false"));
+                        doc.upwards(node).find_map(own).unwrap_or(false)
+                    }
+                };
+                writes != *yes
+            }
             Simple::Root => doc.parent(node) == Some(Document::ROOT),
             Simple::Scope => match state.scope {
                 Some(s) => s == node,

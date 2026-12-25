@@ -723,7 +723,8 @@ fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
         "border-bottom-left-radius" => lp(&s.radius[3]),
         "cursor" | "table-layout" | "clip" => "auto".into(),
         "pointer-events" => if s.untouchable { "none" } else { "auto" }.into(),
-        "user-select" | "-webkit-user-select" | "touch-action" => "auto".into(),
+        "user-select" | "-webkit-user-select" => if s.unselectable { "none" } else { "auto" }.into(),
+        "touch-action" => "auto".into(),
         "filter" | "box-shadow" | "clip-path" | "perspective" | "resize" | "will-change" | "appearance"
         | "text-shadow" | "backdrop-filter" | "mask-image" => "none".into(),
         n if n.starts_with("animation-") || n.starts_with("transition-") => s

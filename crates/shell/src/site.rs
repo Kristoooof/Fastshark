@@ -20,12 +20,12 @@ use fastshark_engine::layout::changes::difference;
 use fastshark_engine::media::file::Piece;
 use fastshark_engine::media::sound::{Device, Frame, Mixer, Speaker};
 use fastshark_engine::net::{self, Fetch, Fetched, Flow, Request, Response, STOPPED};
-use fastshark_engine::paint::{self, Canvas, Ground, Painter, Rect};
+use fastshark_engine::paint::{self, Canvas, Ground, Mark, Painter, Rect};
 use fastshark_engine::script::frames::{self as inner, Wish};
 use fastshark_engine::script::storage::{Storage, StoreAnswer, StoreCall};
 use fastshark_engine::script::worker::{self, Parcel};
 use fastshark_engine::script::{self, Input, Mouse, MouseKind, Output, Script, Setup};
-use fastshark_engine::select::{Place, Text};
+use fastshark_engine::select::{Place, Spot, Text};
 use fastshark_engine::session::{Effect, Key, Modifiers, Session};
 use fastshark_engine::socket::{self, Action, Connect, Line, Listener};
 use fastshark_engine::state::{self, Control};
@@ -350,6 +350,8 @@ struct Press {
     link: Option<(NodeId, Url)>,
     /// The mouse moved far enough to select text.
     dragged: bool,
+    /// Not if the page wants the mouse for itself.
+    selects: bool,
 }
 
 struct Tab {
@@ -370,7 +372,7 @@ struct Tab {
     /// Runs the scripts of the page, if it has any.
     script: Option<Script>,
     /// Where selecting started and where it is now.
-    selection: Option<(Place, Place)>,
+    selection: Option<(Spot, Spot)>,
     /// Text to look for, and the current match.
     find: Option<(String, usize)>,
     found: usize,
@@ -813,7 +815,7 @@ impl Site {
         match kind {
             MouseKind::Down => {
                 t.held = Some((surface.clone(), (x - at.0, y - at.1)));
-                t.selection = None;
+                t.select(None);
                 t.tell(Input::IntoFrame(surface.number));
             }
             MouseKind::Up => t.held = None,
@@ -906,19 +908,15 @@ impl Site {
                 }
             }
             TabInput::Copy { cut } => {
-                let text = match t.selected_text(&self.engine) {
-                    Some(text) if t.script.is_some() => Some(text),
-                    None if t.script.is_some() => {
-                        t.tell(Input::Copy { cut });
-                        None
+                if t.script.is_some() {
+                    return t.tell(Input::Copy { cut });
+                }
+                let text = match t.session.copy(&t.page.doc, cut) {
+                    Some(text) => {
+                        t.dirty = true;
+                        text
                     }
-                    selected => match t.session.copy(&t.page.doc, cut) {
-                        Some(text) => {
-                            t.dirty = true;
-                            text
-                        }
-                        None => selected,
-                    },
+                    None => t.selected_text(&self.engine),
                 };
                 if let Some(text) = text {
                     self.event(id, t, TabEvent::Copy(text));
@@ -930,7 +928,9 @@ impl Site {
                 } else if let Some(f) = &mut t.session.field {
                     f.text.focus();
                 } else if let Some((text, _)) = t.text(&self.engine) {
-                    t.selection = text.all();
+                    let doc = t.page.doc.clone();
+                    let all = text.all().map(|(a, b)| (text.spot(a, &doc), text.spot(b, &doc)));
+                    t.select(all);
                 }
                 t.dirty = true;
             }
@@ -1000,7 +1000,7 @@ impl Site {
                     // Also counts the clicks, and leaves fields without a selection.
                     t.start_selecting(&self.engine);
                     if t.control.is_some() {
-                        t.selection = None;
+                        t.select(None);
                     }
                     return t.send_mouse(kind, 0);
                 }
@@ -1008,7 +1008,7 @@ impl Site {
                 t.session.used(true);
                 match t.control.filter(|_| t.link.is_none()) {
                     Some((node, control)) => {
-                        t.selection = None;
+                        t.select(None);
                         let effect = t.session.operate(&t.page.doc, node, control);
                         t.focus((control == Control::Select).then_some(node));
                         self.follow_up(id, t, effect);
@@ -1028,9 +1028,6 @@ impl Site {
             (MouseKind::Up, 0) => {
                 let Some(p) = t.press.take() else { return };
                 t.send_mouse(kind, 0);
-                if t.selection.is_some_and(|(a, b)| a == b) {
-                    (t.selection, t.dirty) = (None, true);
-                }
                 // Scripts decide themselves whether a link is followed.
                 if let Some((node, url)) = p.link.filter(|_| !p.dragged && !scripted) {
                     self.click_link(id, t, node, url, false);
@@ -1141,6 +1138,18 @@ impl Site {
                 Some(TabEvent::Post { to, from, mail: mail_of(parcel), origin })
             }
             Output::Lead(id, to) => Some(TabEvent::Lead(id, to.url, to.post.map(Arc::unwrap_or_clone))),
+            Output::Select(s) => {
+                (t.selection, t.dirty) = (s, true);
+                None
+            }
+            Output::NoSelecting => {
+                if let Some(p) = &mut t.press {
+                    // The mouse goes on without selecting.
+                    p.selects = false;
+                }
+                t.select(None);
+                None
+            }
             Output::Repaint => {
                 t.dirty = true;
                 None
@@ -1197,12 +1206,13 @@ impl Site {
         let new: Vec<u64> = self.tabs.iter().filter(|(_, t)| is_new(t)).map(|(id, _)| *id).collect();
         for id in new {
             let Some(t) = self.tabs.get_mut(&id) else { continue };
+            let marks = t.marks(&self.engine);
             let (dirty, film, part) = (std::mem::take(&mut t.dirty), std::mem::take(&mut t.film), t.part);
             t.part = NOTHING;
             let (Some(inside), Some(v)) = (&t.inside, &t.view) else { continue };
             let hover = t.link.as_ref().map(|l| l.0);
             let (layout, scrolls) = (v.layout.clone(), t.scrolls.clone());
-            let shot = Shot { layout, scroll: t.scroll, scrolls, hover };
+            let shot = Shot { layout, scroll: t.scroll, scrolls, hover, marks };
             if !matches!(inside.surface.shown(), Shown::Remote(..)) {
                 inside.surface.show(Shown::Local(Arc::new(shot)));
             }
@@ -1517,15 +1527,47 @@ impl Tab {
         let near = (at.0 - mouse.0).abs() < 5.0 && (at.1 - mouse.1).abs() < 5.0;
         let n = if near && time.elapsed() < Duration::from_millis(450) { n % 3 + 1 } else { 1 };
         self.clicks = (Instant::now(), mouse, n);
-        self.press = Some(Press { at: mouse, link: self.link.clone(), dragged: n > 1 });
+        self.press = Some(Press { at: mouse, link: self.link.clone(), dragged: n > 1, selects: true });
         self.dirty = true;
         let Some((text, Some(place))) = self.text(engine) else { return };
-        self.selection = match (n, self.selection) {
-            (1, Some((from, _))) if self.modifiers.shift => Some((from, place)),
-            (1, _) => Some((place, place)),
-            (2, _) => Some(text.word_around(place)),
-            _ => Some(text.block_around(place)),
+        if !text.words[place.word].is_selectable() {
+            return self.select(None);
+        }
+        let doc = self.page.doc.clone();
+        let spot = |p: Place| text.spot(p, &doc);
+        let both = |(a, b): (Place, Place)| (spot(a), spot(b));
+        let new = match (n, self.selection) {
+            (1, Some((from, _))) if self.modifiers.shift => (from, spot(place)),
+            (1, _) => (spot(place), spot(place)),
+            (2, _) => both(text.word_around(place)),
+            _ => both(text.block_around(place)),
         };
+        self.select(Some(new));
+    }
+
+    /// Selects something for the user, and tells the scripts of the page.
+    fn select(&mut self, new: Option<(Spot, Spot)>) {
+        if self.selection != new {
+            (self.selection, self.dirty) = (new, true);
+            // A click alone only puts the cursor somewhere.
+            self.tell(Input::Selected(new));
+        }
+    }
+
+    /// What is selected, from the first place to the last one.
+    fn selected(&self, text: &Text) -> Option<(Place, Place)> {
+        let (a, b) = self.selection?;
+        let doc = &self.view.as_ref()?.page.doc;
+        let known = |s: Spot| (s.node.0 as usize) < doc.len() && doc.is_connected(s.node);
+        if a == b || !known(a) || !known(b) || text.words.is_empty() {
+            return None;
+        }
+        let (from, to) = (text.place(a, doc, false)?, text.place(b, doc, true)?);
+        if from < to {
+            return Some((from, to));
+        }
+        let (from, to) = (text.place(b, doc, false)?, text.place(a, doc, true)?);
+        (from < to).then_some((from, to))
     }
 
     fn drag(&mut self, engine: &Engine) {
@@ -1539,16 +1581,19 @@ impl Tab {
         if y < 0.0 || y > height {
             self.scroll_to(self.scroll + if y < 0.0 { y.max(-60.0) } else { (y - height).min(60.0) });
         }
-        let Some((_, Some(place))) = self.text(engine) else { return };
-        if let Some(s) = &mut self.selection {
-            s.1 = place;
+        if self.selection.is_none() || !self.press.as_ref().is_some_and(|p| p.selects) {
+            return;
         }
-        self.dirty = true;
+        let Some((text, Some(place))) = self.text(engine) else { return };
+        let to = text.spot(place, &self.page.doc);
+        self.select(self.selection.map(|s| (s.0, to)));
     }
 
     fn selected_text(&mut self, engine: &Engine) -> Option<String> {
-        let (a, b) = self.selection?;
-        Some(self.text(engine)?.0.copy(a.min(b), a.max(b))).filter(|s| !s.is_empty())
+        self.selection?;
+        let text = self.text(engine)?.0;
+        let (a, b) = self.selected(&text)?;
+        Some(text.copy(a, b)).filter(|s| !s.is_empty())
     }
 
     /// Goes `step` matches further and scrolls there.
@@ -1583,7 +1628,8 @@ impl Tab {
         if let Some((query, current)) = self.find.take()
             && let Some(m) = text.find(&query).get(current)
         {
-            self.selection = Some(*m);
+            let doc = self.page.doc.clone();
+            self.select(Some((text.spot(m.0, &doc), text.spot(m.1, &doc))));
         }
         (self.found, self.dirty) = (0, true);
     }
@@ -1591,7 +1637,7 @@ impl Tab {
     /// Finds out what has to be drawn again for a new layout. `drawn`: there
     /// is something new on a canvas.
     fn changed_to(&mut self, v: &View, drawn: bool) {
-        let marked = self.selection.is_some() || self.find.is_some();
+        let marked = self.selection.is_some_and(|(a, b)| a != b) || self.find.is_some();
         let old = self.view.as_ref().filter(|_| !self.dirty && !drawn && !marked);
         let scrolls = &self.scrolls;
         match old.and_then(|o| difference(&o.layout, &v.layout, self.scroll, self.scale, scrolls)) {
@@ -1635,12 +1681,20 @@ impl Tab {
             };
             self.dirty |= !seen.frames.iter().all(same);
         }
+        let marks = self.marks(engine);
+        paint::draw_marks(&mut canvas, &marks, (0, 0), self.scale);
+    }
+
+    /// Coloured areas over the text: what is selected or found.
+    fn marks(&mut self, engine: &Engine) -> Vec<Mark> {
+        let mut marks: Vec<Mark> = Vec::new();
         if self.selection.is_none() && self.find.is_none() {
-            return;
+            return marks;
         }
-        // Coloured areas over the text: `(rectangle, colour)`.
-        let mut marks: Vec<([f32; 4], Color)> = Vec::new();
+        let Some(v) = self.view.clone() else { return marks };
         let text = v.text(self.scroll, &self.scrolls);
+        let selected = self.selected(&text);
+        let height = self.viewport.height;
         v.with_fonts(engine, |fonts| {
             if let Some((query, current)) = &mut self.find {
                 let found = text.find(query);
@@ -1648,20 +1702,17 @@ impl Tab {
                 *current = (*current).min(found.len().saturating_sub(1));
                 for (i, (a, b)) in found.into_iter().enumerate() {
                     let w = &text.words[a.word];
-                    if w.y < self.viewport.height && w.y + w.h > 0.0 {
+                    if w.y < height && w.y + w.h > 0.0 {
                         let color = if i == *current { MATCH } else { OTHER_MATCH };
                         marks.extend(text.rects(a, b, fonts).into_iter().map(|r| (r, color)));
                     }
                 }
             }
-            if let Some((a, b)) = self.selection {
-                marks.extend(text.rects(a.min(b), a.max(b), fonts).into_iter().map(|r| (r, SELECTION)));
+            if let Some((a, b)) = selected {
+                marks.extend(text.rects(a, b, fonts).into_iter().map(|r| (r, SELECTION)));
             }
         });
-        let px = |v: f32| (v * self.scale).round() as i32;
-        for ([x, y, w, h], color) in marks {
-            canvas.fill(Rect { x0: px(x), y0: px(y), x1: px(x + w), y1: px(y) + px(h) }, color);
-        }
+        marks
     }
 }
 

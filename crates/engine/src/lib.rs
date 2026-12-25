@@ -36,6 +36,7 @@ pub mod style;
 pub mod svg;
 pub mod text;
 pub mod time;
+pub mod xml;
 
 pub use css::sheet::Viewport;
 pub use fastshark_js::jit::works as makes_machine_code;

@@ -157,6 +157,17 @@ pub struct Canvas<'a> {
 /// Frames within frames.
 const MAX_DEPTH: u32 = 12;
 
+/// A coloured area over the text: left, top, width and height.
+pub type Mark = ([f32; 4], Color);
+
+pub fn draw_marks(canvas: &mut Canvas, marks: &[Mark], at: (i32, i32), scale: f32) {
+    let px = |v: f32| (v * scale).round() as i32;
+    for ([x, y, w, h], color) in marks {
+        let r = Rect { x0: px(*x), y0: px(*y), x1: px(x + w), y1: px(*y) + px(*h) };
+        canvas.fill(r.moved(at.0, at.1), *color);
+    }
+}
+
 /// Where a frame was drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Place {
@@ -1252,6 +1263,9 @@ impl Pass<'_> {
                     canvas.bitmap(&l, clip.x0, clip.y0, None, opacity);
                 } else {
                     painter.page(canvas, shot.scroll, r, false);
+                    let old = canvas.push_clip(r);
+                    draw_marks(canvas, &shot.marks, (r.x0, r.y0), self.scale);
+                    canvas.clip = old;
                 }
                 canvas.depth -= 1;
             }

@@ -4,7 +4,7 @@ use crate::css::property::Display;
 use crate::css::selector::Traits;
 use crate::css::sheet::FontFace;
 use crate::css::sheet::{MediaQuery, Stylesheet, Viewport};
-use crate::dom::{Document, NodeId};
+use crate::dom::{Document, DomBuilder, NodeId};
 use crate::image::{ImageCache, ImageData};
 use crate::layout::Scrolls;
 use crate::layout::{Kept, Layout, Resources, image_source, layout, layout_again};
@@ -91,6 +91,8 @@ pub struct Page {
     pub refresh: Option<(f32, Url)>,
     /// Forms are sent in the encoding of the page.
     pub encoding: &'static Encoding,
+    /// The content type, if it is a kind of XML.
+    pub xml: Option<&'static str>,
     pub base: Url,
     sheets: Sheets,
     /// Those of shadow trees, by their top.
@@ -213,9 +215,10 @@ pub fn open(engine: &Engine, mut r: Response) -> Result<Arc<Page>, Error> {
     r.url.set_fragment(None);
     let body = std::mem::take(&mut r.body);
     let (source, encoding) = to_html(&r, &body)?;
+    let xml = xml_kind(&r);
     if r.posted {
         // Answers to forms are personal: never shared, not even between tabs.
-        let mut page = build(engine, r.url, &source, encoding, site);
+        let mut page = build(engine, r.url, &source, encoding, site, xml);
         page.posted = true;
         return Ok(Arc::new(page));
     }
@@ -224,14 +227,14 @@ pub fn open(engine: &Engine, mut r: Response) -> Result<Arc<Page>, Error> {
         &key,
         &engine.store.counters,
         || Ok(Fetched { body, fresh_for: Duration::ZERO, meta: r }),
-        |_, r| Ok(build(engine, r.url, &source, encoding, site)),
+        |_, r| Ok(build(engine, r.url, &source, encoding, site, xml)),
     )
 }
 
 /// The same for something that a script made. `like` tells whose it is.
 pub fn open_at(engine: &Engine, r: Response, like: &Url) -> Arc<Page> {
     let html = to_html(&r, &r.body).map(|h| h.0).unwrap_or_else(|e| error_html(&r.url, &e.to_string()));
-    let mut page = build(engine, like.clone(), &html, encoding_rs::UTF_8, engine.store.site(like));
+    let mut page = build(engine, like.clone(), &html, encoding_rs::UTF_8, engine.store.site(like), xml_kind(&r));
     page.url = r.url;
     Arc::new(page)
 }
@@ -252,7 +255,7 @@ pub fn made(url: Url, content_type: &str, body: Vec<u8>) -> Response {
 
 /// A page from markup that did not come from the network.
 pub fn from_html(engine: &Engine, url: &Url, source: &str) -> Arc<Page> {
-    Arc::new(build(engine, url.clone(), source, encoding_rs::UTF_8, engine.store.site(url)))
+    Arc::new(build(engine, url.clone(), source, encoding_rs::UTF_8, engine.store.site(url), None))
 }
 
 fn escape(s: &str) -> String {
@@ -274,16 +277,40 @@ pub fn error_html(url: &Url, why: &str) -> String {
     )
 }
 
+/// Whether an answer is a document of XML, and of which kind.
+fn xml_kind(r: &Response) -> Option<&'static str> {
+    let mime = r.content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    const KINDS: [&str; 4] = ["application/xhtml+xml", "image/svg+xml", "application/xml", "text/xml"];
+    KINDS.into_iter().find(|k| **k == *mime).or_else(|| mime.ends_with("+xml").then_some("application/xml"))
+}
+
+/// Reads XML. What is wrong with it becomes the document.
+fn read_xml(source: &str) -> Document {
+    let mut d = DomBuilder::new();
+    match crate::xml::parse(&mut d, Document::ROOT, source) {
+        Ok(()) => d.finish(),
+        Err(m) => {
+            let what = escape(m.what);
+            html::parse(&format!(
+                "<body><parsererror style='display:block;white-space:pre;border:2px solid #c77;padding:0 1em;margin:1em;\
+                 background:#fdd;color:black'><h3>Hibás XML-dokumentum</h3><div>error on line {}: {what}</div></parsererror>",
+                m.line
+            ))
+        }
+    }
+}
+
 /// Wraps other content types into a document.
 fn to_html(r: &Response, body: &[u8]) -> Result<(String, &'static Encoding), Error> {
     let mime = r.content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
     match mime.as_str() {
-        "" | "text/html" | "application/xhtml+xml" => {
+        "" | "text/html" => {
             if body.is_empty() && r.status >= 400 {
                 return Err(format!("A kiszolgáló hibát jelzett: {}", r.status).into());
             }
             Ok(decode(body, &r.content_type))
         }
+        _ if xml_kind(r).is_some() => Ok(decode(body, &r.content_type)),
         m if m.starts_with("image/") => Ok((
             format!(
                 "<!doctype html><title>{0}</title><body style='margin:0;background:#1a1a1a;text-align:center'>\
@@ -454,8 +481,15 @@ pub fn by_tree<'a>(
     (own, shadows)
 }
 
-fn build(engine: &Engine, url: Url, source: &str, encoding: &'static Encoding, site: Arc<Site>) -> Page {
-    let doc = html::parse(source);
+fn build(
+    engine: &Engine,
+    url: Url,
+    source: &str,
+    encoding: &'static Encoding,
+    site: Arc<Site>,
+    xml: Option<&'static str>,
+) -> Page {
+    let doc = if xml.is_some() { read_xml(source) } else { html::parse(source) };
     let base = doc
         .descendants(Document::ROOT)
         .find(|n| doc.tag(*n) == Some("base"))
@@ -472,6 +506,7 @@ fn build(engine: &Engine, url: Url, source: &str, encoding: &'static Encoding, s
         posted: false,
         refresh: refresh(&doc, &url, &base).map(|(s, u)| (s.min(86_400.0), u)),
         encoding,
+        xml,
         title: doc.title().unwrap_or_default(),
         doc: Arc::new(doc),
         url,
@@ -638,6 +673,7 @@ impl Page {
             posted: self.posted,
             refresh: None,
             encoding: self.encoding,
+            xml: self.xml,
             base,
             sheets,
             shadows,

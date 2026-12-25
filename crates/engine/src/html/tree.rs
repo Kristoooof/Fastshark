@@ -4,7 +4,7 @@
 
 use super::entities::decode_into;
 use super::tokenizer::{Token, Tokenizer};
-use crate::dom::{Document, DomBuilder, NodeId};
+use crate::dom::{Document, DomBuilder, NodeId, Odd};
 
 /// Same limit as Chromium: deeper markup is flattened, so later recursive
 /// passes have a bounded stack.
@@ -89,6 +89,31 @@ pub fn parse_fragment(context: &str, src: &str) -> (Document, NodeId) {
 }
 
 impl Builder {
+    fn doctype(&mut self, decl: &str) {
+        let doc = &self.dom.doc;
+        if doc.children(Document::ROOT).any(|n| doc.odd(n).is_some()) {
+            return;
+        }
+        let (name, rest) = decl.split_once(|c: char| c.is_ascii_whitespace()).unwrap_or((decl, ""));
+        let mut quoted = Vec::new();
+        let mut at = rest;
+        while let Some(i) = at.find(['"', '\'']) {
+            let end = at[i + 1..].find(&at[i..=i]).unwrap_or(at.len() - i - 1);
+            quoted.push(&at[i + 1..i + 1 + end]);
+            at = at.get(i + end + 2..).unwrap_or_default();
+        }
+        let is_system = rest.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("system"));
+        let (public, system) = match quoted[..] {
+            [s] if is_system => ("", s),
+            [p] => (p, ""),
+            [p, s, ..] => (p, s),
+            [] => ("", ""),
+        };
+        let name = name.to_ascii_lowercase().into();
+        let d = self.dom.create_odd_comment("", Odd::Doctype { name, public: public.into(), system: system.into() });
+        self.dom.insert(Document::ROOT, d, None);
+    }
+
     fn read(&mut self, src: &str) {
         let b = self;
         let mut tokens = Tokenizer::new(src);
@@ -96,8 +121,9 @@ impl Builder {
         while let Some(token) = tokens.next() {
             match token {
                 Token::Comment(text) => b.comment(text),
-                Token::Doctype { quirks } => {
+                Token::Doctype { quirks, decl } => {
                     if b.html.is_none() {
+                        b.doctype(decl);
                         b.dom.edit().quirks = quirks;
                     }
                 }

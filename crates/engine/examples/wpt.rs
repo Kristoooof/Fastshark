@@ -36,7 +36,7 @@ fn run(address: &str) -> Result<Vec<(bool, String)>, String> {
     script.send(Input::Settled);
     let (mut out, start, mut log) = (Vec::new(), Instant::now(), String::new());
     while start.elapsed() < Duration::from_secs(30) {
-        match rx.recv_timeout(Duration::from_secs(12)) {
+        match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Output::Log { text, .. }) => match text.strip_prefix("WPT ") {
                 Some("END") => return Ok(out),
                 Some(t) => out.push((t.starts_with("0 "), t[2..].replace('\n', " "))),
@@ -54,7 +54,7 @@ fn main() {
     let all: Vec<String> = std::env::args().skip(1).collect();
     let (next, good, bad) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|s| {
-        for _ in 0..6 {
+        for _ in 0..10 {
             s.spawn(|| {
                 while let Some(a) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let name = a.split('/').skip(3).collect::<Vec<_>>().join("/");

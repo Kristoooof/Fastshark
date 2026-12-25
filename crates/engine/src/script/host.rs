@@ -28,7 +28,7 @@ fn num(v: impl Into<f64>) -> Value {
     Value::Num(v.into())
 }
 
-fn numbers(vm: &mut Vm, all: &[f32]) -> Value {
+pub fn numbers(vm: &mut Vm, all: &[f32]) -> Value {
     let items = all.iter().map(|v| num(*v)).collect();
     Value::Obj(vm.new_array(items))
 }
@@ -1210,10 +1210,6 @@ fn set_cookie(vm: &mut Vm, c: Call) -> Res {
     NOTHING
 }
 
-fn selected_text(_: &mut Vm, _: Call) -> Res {
-    Ok(text_value(""))
-}
-
 // ---- Requests ----
 
 fn read_request(vm: &mut Vm, c: Call) -> Res<(Url, impl FnOnce(&Url, &str) -> Job + Send + use<>)> {
@@ -1920,7 +1916,6 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("historyLength", 0, history_length),
         ("cookie", 0, cookie),
         ("setCookie", 1, set_cookie),
-        ("selectedText", 0, selected_text),
         ("request", 10, request),
         ("took", 2, took),
         ("decodePart", 6, decode_part),
@@ -1952,6 +1947,8 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
     vm.methods(o, super::database::NATIVES);
     vm.methods(o, super::media::NATIVES);
     vm.methods(o, super::frames::NATIVES);
+    vm.methods(o, super::ranges::NATIVES);
+    vm.methods(o, super::names::NATIVES);
     let w = world(vm);
     let language = w.engine.net.language.clone().unwrap_or_else(|| "en-US".into());
     let languages: Vec<Value> =

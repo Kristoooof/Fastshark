@@ -7,6 +7,8 @@ use super::entities::decode_into;
 pub enum Token<'a> {
     Doctype {
         quirks: bool,
+        /// What follows the first word.
+        decl: &'a str,
     },
     Start {
         name: String,
@@ -173,7 +175,7 @@ impl<'a> Tokenizer<'a> {
                     .iter()
                     .any(|id| decl.contains(id))
                 || (decl.contains("html 4.01 transitional") && !decl.contains("http://"));
-            return Token::Doctype { quirks };
+            return Token::Doctype { quirks, decl: rest[9..end].trim_end_matches('>').trim() };
         }
         Token::Comment("")
     }

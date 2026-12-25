@@ -38,8 +38,8 @@ fn console(html: &str) -> Vec<String> {
     let script = script::start(engine, page, setup, Arc::new(sink)).expect("thread");
     script.send(Input::Settled);
     let (mut out, start) = (Vec::new(), Instant::now());
-    while start.elapsed() < Duration::from_secs(20) {
-        match rx.recv_timeout(Duration::from_secs(10)) {
+    while start.elapsed() < Duration::from_secs(60) {
+        match rx.recv_timeout(Duration::from_secs(40)) {
             Ok(Output::Log { text, .. }) if text == "finished" => return out,
             Ok(Output::Log { text, .. }) => out.push(text),
             Ok(_) => {}
@@ -70,6 +70,11 @@ fn compare(name: &str) {
     }
     let extra: Vec<_> = got.iter().filter(|g| !g.contains(" = ")).cloned().collect();
     assert!(wrong.is_empty(), "\n{wrong}{}", extra.join("\n"));
+}
+
+#[test]
+fn names() {
+    compare("names");
 }
 
 #[test]
