@@ -112,6 +112,22 @@ fn assign(vm: &mut Vm, c: Call) -> Res {
             continue;
         }
         let from = vm.to_object(&from)?;
+        if let Some(keys) = vm.heap.plain_names(from).filter(|_| from != to) {
+            // Setters of the target may change the source.
+            let shape = vm.heap.get(from).shape;
+            for (i, key) in keys.into_iter().enumerate() {
+                let object = vm.heap.get(from);
+                let v = if object.shape == shape {
+                    object.slots[i].clone()
+                } else if vm.get_own(from, key)?.is_some_and(|s| s.flags.has(Flags::ENUMERABLE)) {
+                    vm.get(from, key)?
+                } else {
+                    continue;
+                };
+                vm.put(to, key, v)?;
+            }
+            continue;
+        }
         for key in vm.own_keys(from)? {
             if vm.get_own(from, key)?.is_some_and(|s| s.flags.has(Flags::ENUMERABLE)) {
                 let v = vm.get(from, key)?;

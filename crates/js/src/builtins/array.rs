@@ -1002,6 +1002,15 @@ fn to_spliced(vm: &mut Vm, c: Call) -> Res {
 
 fn slice(vm: &mut Vm, c: Call) -> Res {
     let o = vm.this_object(c)?;
+    // The usual way to get the arguments of a function as a list.
+    if matches!(vm.heap.kind(o), Kind::Arguments(_))
+        && let (Value::Num(_) | Value::Undefined, Value::Undefined) = (vm.arg(c, 0), vm.arg(c, 1))
+        && let Some(items) = vm.direct_items(o).map(|i| i.to_vec())
+    {
+        let a = vm.arg(c, 0);
+        let a = vm.to_position(&a, items.len(), 0)?;
+        return Ok(Value::Obj(vm.new_array(items[a..].to_vec())));
+    }
     let n = vm.length(o)?;
     let (a, b) = (vm.arg(c, 0), vm.arg(c, 1));
     let a = vm.to_position(&a, n, 0)?;

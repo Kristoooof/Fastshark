@@ -52,6 +52,8 @@ pub struct Linked {
     pub sites: Vec<Cell<Site>>,
     pub children: Vec<OnceCell<Rc<Unlinked>>>,
     pub templates: RefCell<HashMap<u32, Obj>>,
+    /// The regular expressions in the source, compiled.
+    pub regexes: Vec<OnceCell<RegExp>>,
     pub realm: u32,
     /// Which script or module the code belongs to.
     pub module: Option<u32>,
@@ -576,6 +578,7 @@ pub struct HostClass {
     pub list: Option<HostList>,
 }
 
+#[derive(Clone)]
 pub struct RegExp {
     pub source: Str,
     pub flags: Str,
@@ -585,6 +588,8 @@ pub struct RegExp {
 /// The state of a `for … in` loop.
 pub struct Names {
     pub object: Obj,
+    /// As long as the object has this shape it has all of them.
+    pub shape: u32,
     pub keys: Vec<Key>,
     pub next: usize,
 }

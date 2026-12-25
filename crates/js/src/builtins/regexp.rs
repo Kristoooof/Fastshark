@@ -156,12 +156,16 @@ fn flag(vm: &mut Vm, c: Call, letter: char) -> Res {
 impl Vm {
     pub fn new_regexp(&mut self, source: &Str, flags: &Str) -> Res<Obj> {
         let r = self.make_regexp(source, flags)?;
-        let o = self.new_object(Proto::RegExp, Kind::RegExp(Box::new(r)));
-        self.heap.put(o, k::LAST_INDEX, Value::Num(0.0), Flags::WRITABLE);
-        Ok(o)
+        Ok(self.regexp_object(r))
     }
 
-    fn make_regexp(&mut self, source: &Str, flags: &Str) -> Res<RegExp> {
+    pub(crate) fn regexp_object(&mut self, r: RegExp) -> Obj {
+        let o = self.new_object(Proto::RegExp, Kind::RegExp(Box::new(r)));
+        self.heap.put(o, k::LAST_INDEX, Value::Num(0.0), Flags::WRITABLE);
+        o
+    }
+
+    pub(crate) fn make_regexp(&mut self, source: &Str, flags: &Str) -> Res<RegExp> {
         match self.regexes.get(source, flags) {
             Ok(program) => Ok(RegExp { source: source.clone(), flags: flags.clone(), program }),
             Err(e) => {
@@ -684,6 +688,20 @@ fn replace(vm: &mut Vm, c: Call) -> Res {
         let all = every_match(vm, o, &s)?;
         if all.is_empty() {
             return Ok(Value::Str(s));
+        }
+        // Most often some text takes the place of the matches as it is.
+        if !is_function && !has(&template, "$") {
+            let mut out = super::json::Out::default();
+            for f in &all {
+                let (start, end) = (f[0].unwrap_or(0), f[1].unwrap_or(0));
+                out.part(&s, last, start);
+                out.part(&template, 0, template.len());
+                last = end;
+                vm.fits(out.len())?;
+            }
+            out.part(&s, last, s.len());
+            vm.heap.debt += out.len();
+            return Ok(Value::Str(out.finish()));
         }
         for f in &all {
             let (start, end) = (f[0].unwrap_or(0), f[1].unwrap_or(0));

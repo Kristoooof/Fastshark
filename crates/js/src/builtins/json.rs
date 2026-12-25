@@ -496,7 +496,7 @@ fn raw_json(vm: &mut Vm, c: Call) -> Res {
 
 /// Text that has bytes until a character does not fit.
 #[derive(Default)]
-struct Out {
+pub(super) struct Out {
     latin: Vec<u8>,
     wide: Option<Vec<u16>>,
 }
@@ -506,6 +506,14 @@ impl Out {
         match &mut self.wide {
             None => self.latin.push(c),
             Some(w) => w.push(c.into()),
+        }
+    }
+
+    /// A part of another text.
+    pub(super) fn part(&mut self, s: &Str, from: usize, to: usize) {
+        match s.flat() {
+            Flat::Latin(b) => self.latin(b.get(from..to).unwrap_or_default()),
+            Flat::Wide(b) => b.get(from..to).unwrap_or_default().iter().for_each(|u| self.unit(*u)),
         }
     }
 
@@ -528,7 +536,7 @@ impl Out {
         }
     }
 
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.wide.as_ref().map_or(self.latin.len(), Vec::len)
     }
 
@@ -539,7 +547,7 @@ impl Out {
         }
     }
 
-    fn finish(&mut self) -> Str {
+    pub(super) fn finish(&mut self) -> Str {
         match self.wide.take() {
             None => Str::latin(std::mem::take(&mut self.latin)),
             Some(w) => Str::from_units(&w),

@@ -423,7 +423,17 @@ impl Vm {
     pub(crate) fn for_in(&mut self, v: &Value) -> Res {
         let mut keys = Vec::new();
         let object = if v.is_nullish() { self.plain_object() } else { self.to_object(v)? };
-        let mut seen = std::collections::HashSet::new();
+        let names = |vm: &mut Vm, shape, keys| {
+            let proto = vm.proto(Proto::Object);
+            Value::Obj(vm.alloc(Some(proto), Kind::Names(Box::new(Names { object, shape, keys, next: 0 }))))
+        };
+        if let Some(keys) = self.heap.plain_names(object)
+            && self.adds_no_names(self.heap.proto(object))
+        {
+            let shape = self.heap.get(object).shape;
+            return Ok(names(self, shape, keys));
+        }
+        let mut seen = crate::value::HashSet::default();
         let mut at = Some(object);
         while let Some(o) = at {
             let next = self.get_proto(o)?;
@@ -439,8 +449,35 @@ impl Vm {
             }
             at = next;
         }
-        let proto = self.proto(Proto::Object);
-        Ok(Value::Obj(self.alloc(Some(proto), Kind::Names(Box::new(Names { object, keys, next: 0 })))))
+        Ok(names(self, crate::heap::NO_SHAPE, keys))
+    }
+
+    /// Whether a loop over the names of an object sees nothing of these
+    /// prototypes.
+    fn adds_no_names(&mut self, proto: Option<Obj>) -> bool {
+        let Some(p) = proto else { return true };
+        // New names do not always begin a new epoch, but there are more then.
+        let up = |o: &Obj| self.heap.proto(*o);
+        let count = std::iter::successors(proto, up).take(1000).map(|o| self.heap.get(o).slots.len()).sum();
+        let now = (p, self.heap.epoch, self.heap.generation, count);
+        if self.quiet == Some(now) {
+            return true;
+        }
+        let mut at = proto;
+        while let Some(o) = at {
+            let object = self.heap.get(o);
+            if !matches!(object.kind, Kind::Ordinary) || object.shape == crate::heap::NO_SHAPE {
+                return false;
+            }
+            for (key, flags) in self.heap.keys(o) {
+                if flags.has(crate::heap::Flags::ENUMERABLE) && !self.is_symbol(key) {
+                    return false;
+                }
+            }
+            at = self.heap.proto(o);
+        }
+        self.quiet = Some(now);
+        true
     }
 
     pub(crate) fn for_in_next(&mut self, names: &Value) -> Res<Option<Value>> {
@@ -449,9 +486,10 @@ impl Vm {
             let Kind::Names(state) = self.heap.kind_mut(*n) else { return Ok(None) };
             let Some(key) = state.keys.get(state.next).copied() else { return Ok(None) };
             state.next += 1;
-            let object = state.object;
+            let (object, shape) = (state.object, state.shape);
             // Deleted in the meantime?
-            if self.has(object, key)? {
+            let is_same = shape != crate::heap::NO_SHAPE && self.heap.get(object).shape == shape;
+            if is_same || self.has(object, key)? {
                 return Ok(Some(self.key_value(key)));
             }
         }

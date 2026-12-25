@@ -269,6 +269,11 @@ pub struct Vm {
     /// `Array.prototype` or `Object.prototype` has elements: then missing ones
     /// of a list may exist after all.
     pub(crate) indexed_protos: bool,
+    /// What `typeof` gives, see `TYPES`.
+    type_names: Vec<Str>,
+    /// A prototype that adds nothing to loops over names, with the epoch, the
+    /// generation and the number of properties up from there.
+    pub(crate) quiet: Option<(Obj, u32, u32, usize)>,
     /// The built-in `eval`.
     pub(crate) eval: Option<Obj>,
     /// Objects that stand for symbols in weak collections.
@@ -424,6 +429,8 @@ impl Vm {
             realms: vec![Realm::default()],
             from_async: None,
             indexed_protos: false,
+            type_names: Vec::new(),
+            quiet: None,
             waits: Vec::new(),
             symbol_objects: HashMap::default(),
             may_block: true,
@@ -1270,6 +1277,7 @@ impl Vm {
             keys,
             children: code.children.iter().map(|_| OnceCell::new()).collect(),
             templates: Default::default(),
+            regexes: code.regexes.iter().map(|_| OnceCell::new()).collect(),
             realm: self.realm,
             module,
             heat: Default::default(),
@@ -1667,6 +1675,10 @@ impl Vm {
                 argc -= 1;
             } else if std::ptr::fn_addr_eq(n.f, crate::builtins::function::APPLY) {
                 let list = if argc > 1 { self.stack[at + 3].clone() } else { Value::Undefined };
+                if argc > 1 && self.spread_plain(at, argc, &list) {
+                    argc = self.stack.len() - at - 2;
+                    continue;
+                }
                 let args = if list.is_nullish() { Vec::new() } else { self.scoped(&[], |vm| vm.list(&list))? };
                 self.stack.resize(at + 3, Value::Undefined);
                 self.stack.remove(at);
@@ -1676,6 +1688,37 @@ impl Vm {
                 return Ok(argc);
             }
         }
+    }
+
+    /// Puts the values of a list without surprises in the place of `apply`'s
+    /// own arguments.
+    fn spread_plain(&mut self, at: usize, argc: usize, list: &Value) -> bool {
+        let Value::Obj(o) = list else { return false };
+        let Some(items) = self.direct_items(*o) else { return false };
+        let items = items.to_vec();
+        self.stack.truncate(self.stack.len() - argc + 1);
+        self.stack.remove(at);
+        self.stack.extend(items);
+        true
+    }
+
+    /// The elements of a list or of `arguments` without holes or anything else
+    /// that somebody could notice.
+    pub(crate) fn direct_items(&self, o: Obj) -> Option<&[Value]> {
+        let object = self.heap.get(o);
+        let items = match &object.kind {
+            Kind::Array(items) if object.shape != crate::heap::NO_SHAPE => items,
+            // Its length is an ordinary property, the first one.
+            Kind::Arguments(items)
+                if self.argument_shapes.contains(&(self.heap.generation, object.shape))
+                    && matches!(object.slots.first(), Some(Value::Num(n)) if *n == items.len() as f64) =>
+            {
+                items
+            }
+            _ => return None,
+        };
+        let is_odd = |v: &Value| matches!(v, Value::Empty | Value::Cell(_) | Value::Accessor(..));
+        (!items.iter().any(is_odd)).then_some(items)
     }
 
     /// Calls the function behind a property of `o`. Most of them are built in.
@@ -3196,8 +3239,14 @@ impl Vm {
                     self.push(Value::Obj(o));
                 }
                 Op::Regex(i) => {
-                    let (body, flags) = &linked.code.regexes[i as usize];
-                    let r = self.new_regexp(&Str::from_source(body), &Str::new(flags))?;
+                    let known = &linked.regexes[i as usize];
+                    if known.get().is_none() {
+                        let (body, flags) = &linked.code.regexes[i as usize];
+                        let r = self.make_regexp(&Str::from_source(body), &Str::new(flags))?;
+                        let _ = known.set(r);
+                    }
+                    let Some(r) = known.get().cloned() else { continue };
+                    let r = self.regexp_object(r);
                     self.push(Value::Obj(r));
                 }
                 Op::Concat(count) => {
@@ -3254,6 +3303,10 @@ impl Vm {
                 }
                 Op::Instanceof => {
                     let (f, o) = (self.pop(), self.pop());
+                    if let Some(yes) = self.quick_instance_of(&o, &f) {
+                        self.push(Value::Bool(yes));
+                        continue;
+                    }
                     let yes = self.scoped(&[f.clone(), o.clone()], |vm| vm.instance_of(&o, &f))?;
                     self.push(Value::Bool(yes));
                 }
@@ -3313,8 +3366,8 @@ impl Vm {
                 }
                 Op::Typeof => {
                     let v = self.pop();
-                    let s = self.type_of(&v);
-                    self.push(Value::str(s));
+                    let s = self.type_name(&v);
+                    self.push(s);
                 }
                 Op::Step(d) => match self.stack.last_mut() {
                     Some(Value::Num(n)) => *n += f64::from(d),
@@ -4119,6 +4172,52 @@ impl Vm {
         }
     }
 
+    /// The same as a value. Texts like these are compared all the time, so
+    /// they are the ones that constants in the source are as well.
+    pub fn type_name(&mut self, v: &Value) -> Value {
+        let s = self.type_of(v);
+        let i = TYPES.iter().position(|t| *t == s).unwrap_or(0);
+        if self.type_names.is_empty() {
+            self.type_names = TYPES
+                .iter()
+                .map(|t| {
+                    let k = self.heap.key(t);
+                    self.heap.atoms.pin(k);
+                    self.heap.atoms.text(k)
+                })
+                .collect();
+        }
+        Value::Str(self.type_names[i].clone())
+    }
+
+    /// `instanceof` for ordinary functions and objects, if it is known where
+    /// to look.
+    fn quick_instance_of(&self, v: &Value, f: &Value) -> Option<bool> {
+        let Value::Obj(f) = f else { return None };
+        if !matches!(self.heap.kind(*f), Kind::Function(_) | Kind::Native(_)) {
+            return None;
+        }
+        // Almost always the built-in one, which does the same as below.
+        match self.known_place(*f, k::HAS_INSTANCE)? {
+            Some(Value::Obj(o)) if matches!(self.heap.kind(*o), Kind::Native(_)) => {}
+            _ => return None,
+        }
+        let Some(Value::Obj(p)) = self.known_place(*f, k::PROTOTYPE)? else { return None };
+        let Value::Obj(o) = v else { return Some(false) };
+        let mut at = *o;
+        for _ in 0..1000 {
+            if matches!(self.heap.kind(at), Kind::Proxy(..)) {
+                return None;
+            }
+            match self.heap.proto(at) {
+                Some(x) if x == *p => return Some(true),
+                Some(x) => at = x,
+                None => return Some(false),
+            }
+        }
+        None
+    }
+
     pub fn instance_of(&mut self, v: &Value, f: &Value) -> Res<bool> {
         let Value::Obj(target) = f else {
             return Err(self.type_error("Right-hand side of 'instanceof' is not callable"));
@@ -4168,6 +4267,8 @@ impl Default for Vm {
         Vm::new()
     }
 }
+
+const TYPES: [&str; 8] = ["undefined", "object", "boolean", "number", "string", "symbol", "bigint", "function"];
 
 fn frame_generator(vm: &Vm) -> bool {
     vm.frames.last().is_some_and(|f| f.generator.is_some())

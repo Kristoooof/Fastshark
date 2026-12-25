@@ -276,11 +276,39 @@ impl Vm {
 
     // ---- Descriptors as objects ----
 
+    /// What an object literal with a value says, if nothing about it needs a
+    /// closer look.
+    fn plain_descriptor(&mut self, o: Obj) -> Option<Descriptor> {
+        let object = self.heap.get(o);
+        if self.heap.proto(o) != Some(self.proto(Proto::Object)) || !matches!(object.kind, Kind::Ordinary) {
+            return None;
+        }
+        let mut read = |key: Key| self.plain_value(o, key);
+        let (enumerable, configurable) = (read(k::ENUMERABLE)?, read(k::CONFIGURABLE)?);
+        let (value, writable) = (read(k::VALUE)?, read(k::WRITABLE)?);
+        let (get, set) = (read(k::GET)?, read(k::SET)?);
+        let odd = |f: &Option<Value>| f.as_ref().is_some_and(|f| !f.is_undefined() && !self.is_callable(f));
+        let has_accessor = get.is_some() || set.is_some();
+        let is_wrong = odd(&get) || odd(&set) || has_accessor && (value.is_some() || writable.is_some());
+        let d = Descriptor {
+            enumerable: enumerable.map(|v| v.truthy()),
+            configurable: configurable.map(|v| v.truthy()),
+            value,
+            writable: writable.map(|v| v.truthy()),
+            get: get.map(|f| f.as_obj()),
+            set: set.map(|f| f.as_obj()),
+        };
+        (!is_wrong).then_some(d)
+    }
+
     pub fn to_descriptor(&mut self, v: &Value) -> Res<Descriptor> {
         let Value::Obj(o) = v else {
             let what = self.display(v);
             return Err(self.type_error(&format!("Property description must be an object: {what}")));
         };
+        if let Some(d) = self.plain_descriptor(*o) {
+            return Ok(d);
+        }
         let mut read = |key: Key| -> Res<Option<Value>> {
             if self.has(*o, key)? { self.get(*o, key).map(Some) } else { Ok(None) }
         };

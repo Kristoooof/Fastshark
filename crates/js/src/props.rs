@@ -930,10 +930,22 @@ impl Vm {
     #[inline]
     /// What is known about a property of all objects of some shape: `Some` of
     /// nothing if they do not have it.
-    fn known_place(&self, o: Obj, key: Key) -> Option<Option<&Value>> {
+    pub(crate) fn known_place(&self, o: Obj, key: Key) -> Option<Option<&Value>> {
         let site = self.known_site(o, key)?;
         let holder = if site.holder == u32::MAX { o } else { Obj(site.holder) };
         Some(if site.slot == MISSING { None } else { Some(&self.heap.get(holder).slots[site.slot as usize]) })
+    }
+
+    /// The value of a property, or nothing if there is no such property.
+    /// `None` if there is more to it than looking, as with accessors.
+    pub(crate) fn plain_value(&mut self, o: Obj, key: Key) -> Option<Option<Value>> {
+        if self.known_site(o, key).is_none() {
+            self.find_place(o, key)?;
+        }
+        match self.known_place(o, key)? {
+            Some(Value::Accessor(..)) => None,
+            v => Some(v.cloned()),
+        }
     }
 
     fn known_site(&self, o: Obj, key: Key) -> Option<Site> {
@@ -1396,6 +1408,12 @@ impl Vm {
     }
 
     pub(crate) fn set_global(&mut self, linked: &Linked, i: u32, v: Value) -> Res<()> {
+        let site = linked.sites[i as usize].get();
+        if site.shape == LEXICAL {
+            // It can be changed, and has a value.
+            self.heap.set_cell(crate::value::CellId(site.holder), v);
+            return Ok(());
+        }
         let key = linked.keys[i as usize];
         if let Some((c, constant)) = self.lexicals.get(&key).copied() {
             let name = |vm: &Vm| vm.heap.atoms.text(key).to_text();
@@ -1408,6 +1426,7 @@ impl Vm {
                 return Err(self.type_error(&format!("Assignment to constant variable '{name}'.")));
             }
             self.heap.set_cell(c, v);
+            linked.sites[i as usize].set(Site { shape: LEXICAL, holder: c.0, ..Site::EMPTY });
             return Ok(());
         }
         let (global, strict) = (self.global, linked.code.strict);
