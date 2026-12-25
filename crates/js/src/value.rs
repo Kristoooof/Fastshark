@@ -551,30 +551,33 @@ impl Str {
 
     #[cold]
     fn put_together(&self) -> &Flat {
-        let mut parts: Vec<Str> = Vec::new();
-        let mut todo: Vec<Str> = Vec::new();
-        if let Text::Halves(_, a, b) = self.text() {
-            todo.extend([b.clone(), a.clone()]);
-        }
-        while let Some(s) = todo.pop() {
-            if let Text::Halves(_, a, b) = s.text() {
-                todo.extend([b.clone(), a.clone()]);
-                continue;
-            }
-            parts.push(s);
-        }
-        let len = self.len();
-        let flat = if parts.iter().all(|p| matches!(p.flat(), Flat::Latin(_))) {
-            let mut out = Vec::with_capacity(len);
-            for p in &parts {
-                if let Flat::Latin(b) = p.flat() {
-                    out.extend_from_slice(b);
+        /// Hands on the flat texts from left to right.
+        fn each<'a>(top: &'a Str, mut f: impl FnMut(&'a Flat)) {
+            let mut todo = vec![top];
+            while let Some(s) = todo.pop() {
+                match s.text() {
+                    Text::Halves(_, a, b) => todo.extend([b, a]),
+                    Text::Flat(t) => f(t),
                 }
             }
+        }
+        let mut is_latin = true;
+        each(self, |t| is_latin &= matches!(t, Flat::Latin(_)));
+        let len = self.len();
+        let flat = if is_latin {
+            let mut out = Vec::with_capacity(len);
+            each(self, |t| {
+                if let Flat::Latin(b) = t {
+                    out.extend_from_slice(b);
+                }
+            });
             Flat::Latin(out)
         } else {
-            let mut out = Vec::with_capacity(len);
-            parts.iter().for_each(|p| out.extend(p.units()));
+            let mut out: Vec<u16> = Vec::with_capacity(len);
+            each(self, |t| match t {
+                Flat::Latin(b) => out.extend(b.iter().map(|c| u16::from(*c))),
+                Flat::Wide(b) => out.extend_from_slice(b),
+            });
             Flat::Wide(out)
         };
         // SAFETY: references to the halves do not leave this module, and none

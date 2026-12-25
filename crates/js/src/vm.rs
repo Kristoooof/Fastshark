@@ -60,6 +60,30 @@ pub struct SavedFrame {
 }
 
 impl Frame {
+    /// Adds the frame of a function that was called in the usual way.
+    ///
+    /// Every field is written where it stays. To make the frame first and then
+    /// move it takes longer, because the processor cannot read back at once
+    /// what was written in smaller parts.
+    #[inline(always)]
+    pub(crate) fn push_plain(all: &mut Vec<Frame>, code: CodeRef, function: Obj, base: usize) {
+        if all.len() == all.capacity() {
+            all.reserve(16);
+        }
+        // SAFETY: there is room for one more, and it is complete afterwards.
+        unsafe {
+            let to = all.as_mut_ptr().add(all.len());
+            (&raw mut (*to).code).write(code);
+            (&raw mut (*to).pc).write(0);
+            (&raw mut (*to).base).write(base);
+            (&raw mut (*to).args).write(None);
+            (&raw mut (*to).function).write(function);
+            (&raw mut (*to).new_target).write(None);
+            (&raw mut (*to).generator).write(None);
+            all.set_len(all.len() + 1);
+        }
+    }
+
     /// Whether nothing is left to do here but to return what is being called.
     fn only_waits(&self) -> bool {
         use FunctionKind::{Arrow, Method, Normal};
@@ -245,6 +269,7 @@ pub struct Vm {
     pub platform: Option<Arc<Source>>,
     pub(crate) deadline: Option<Instant>,
     pub(crate) ticks: u32,
+    pub(crate) quick: crate::quick::Quick,
     /// The time is up; nothing may catch the error.
     pub terminated: bool,
     /// Data of the embedding program for the world in use.
@@ -419,6 +444,7 @@ impl Vm {
             platform: None,
             deadline: None,
             ticks: 0,
+            quick: Default::default(),
             terminated: false,
             host: None,
             trace_host: None,
@@ -1320,7 +1346,8 @@ impl Vm {
             realm: self.realm,
             count: Cell::new(0),
             next: Cell::new(self.limits.hot / 10),
-            plain: simple && code.rest.is_none(),
+            plain: (simple || plain && matches!(code.kind, FunctionKind::Getter | FunctionKind::Setter))
+                && code.rest.is_none(),
             simple,
             makes: plain
                 && matches!(

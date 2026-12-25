@@ -75,7 +75,8 @@ pub struct Linked {
     /// The interpreter takes notes in `heat`.
     pub is_warm: Cell<bool>,
     // From here on what is needed less often.
-    /// The same as `plain`, but there may be a list of further arguments.
+    /// The same as `plain`, but there may be a list of further arguments, and
+    /// it is not behind a property.
     pub simple: bool,
     /// `new` makes an ordinary object and calls it.
     pub makes: bool,
@@ -100,6 +101,13 @@ pub struct CodeRef(std::ptr::NonNull<Linked>);
 impl CodeRef {
     pub fn of(c: &Rc<Linked>) -> CodeRef {
         CodeRef(std::ptr::NonNull::from(&**c))
+    }
+
+    /// # Safety
+    /// It must be the code of a function that is running.
+    pub unsafe fn to(l: *const Linked) -> CodeRef {
+        // SAFETY: the caller's promise.
+        CodeRef(unsafe { std::ptr::NonNull::new_unchecked(l.cast_mut()) })
     }
 }
 

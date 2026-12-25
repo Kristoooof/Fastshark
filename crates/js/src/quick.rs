@@ -1,18 +1,167 @@
 //! The part of the interpreter that does the usual instructions.
 //!
-//! Where the next instruction is and where the stack ends stays in registers
-//! here. Whatever is not usual is left to `Vm::execute`, with everything as it
-//! was before the instruction. So nothing can fail here but built-in functions,
-//! and nothing else frees objects.
+//! Every instruction is a small function that ends by jumping to the next one.
+//! All that they need to know stays in registers that way: in one function
+//! with a loop the compiler runs out of them, and then every instruction waits
+//! for memory. Whatever is not usual is left to `Vm::execute`, with everything
+//! as it was before the instruction. So nothing can fail here but built-in
+//! functions, and nothing else frees objects.
+//!
+//! What all of this relies on, as `execute` and machine code do: the compiler
+//! gives every variable a place in the frame and every jump an instruction to
+//! go to, and it takes no more values from the stack than there are. Between
+//! the start of the stack and `sp` are values, and nothing is written at `end`
+//! or above. The stack only moves while a built-in function runs.
 
-use crate::code::Op;
+use crate::code::{Op, Special};
 use crate::convert::to_int32;
 use crate::jit::seen;
-use crate::object::{CodeRef, Kind, Res};
-use crate::value::{CellId, Value};
+use crate::object::{CodeRef, Kind, Linked, Res};
+use crate::realm::Proto;
+use crate::value::{CellId, Obj, Value};
 use crate::vm::{Frame, Vm};
 
-/// Whether a condition is met, for all but a few kinds.
+/// What the instructions leave in the `Vm`.
+#[derive(Default)]
+pub(crate) struct Quick {
+    /// Behind the last place for a value.
+    end: usize,
+    /// Frames of whoever called.
+    stop: usize,
+    /// The function in which it stopped, and its variables from outside.
+    left: Option<(CodeRef, *const u32)>,
+    error: Option<Value>,
+    /// Without optimization the jumps would be calls. Then the next
+    /// instruction only is noted.
+    next: Option<Now>,
+}
+
+/// Where the interpreter is. Taken apart it fits into registers.
+#[derive(Clone, Copy)]
+struct Now {
+    vm: *mut Vm,
+    ip: *const Op,
+    sp: *mut Value,
+    base: *mut Value,
+    linked: *const Linked,
+    upper: *const u32,
+}
+
+/// What comes after an instruction.
+enum Then {
+    Next,
+    /// `ip` says already where to go.
+    Stay,
+    /// The slow way.
+    Leave,
+    /// Something that is seldom needed, in a function of its own.
+    Go(Handler),
+}
+use Then::{Go, Leave, Next, Stay};
+
+/// All instructions that are done here, then what is seldom needed of some.
+macro_rules! instructions {
+    ($abi:literal) => {
+        type Handler = unsafe extern $abi fn(*mut Vm, *const Op, *mut Value, *mut Value, *const Linked, *const u32);
+        handlers! {
+            $abi;
+            Op::Nop => nop, Op::Const(0) => constant, Op::Int(0) => int, Op::Undefined => undefined,
+            Op::Null => null, Op::True => yes, Op::False => no,
+            Op::Special(Special::This) => special, Op::Closure(0) => closure, Op::Prologue => prologue,
+            Op::NewObject(0) => new_object, Op::MakeObject(0, 0) => make_object, Op::NewArray(0) => new_array,
+            Op::Pop => pop, Op::Dup => dup, Op::Dup2 => dup2, Op::Nip => nip, Op::Swap => swap,
+            Op::GetLocal(0) => get_local, Op::SetLocal(0) => set_local, Op::GetLocalCheck(0) => get_local_check,
+            Op::GetLocals(0, 0) => get_locals, Op::Declare(0) => declare, Op::DeclareCell(0) => declare_cell,
+            Op::CopyCell(0) => copy_cell, Op::GetCell(0) => get_cell, Op::GetCellCheck(0) => get_cell_check,
+            Op::SetCell(0) => set_cell, Op::GetUp(0) => get_up, Op::GetUpCheck(0) => get_up_check,
+            Op::SetUp(0) => set_up, Op::GetGlobal(0) => get_global,
+            Op::Jump(0) => jump, Op::Loop(0) => go_round, Op::JumpIfFalse(0) => jump_if_false,
+            Op::JumpIfTrue(0) => jump_if_true, Op::AndJump(0) => and_jump, Op::OrJump(0) => or_jump,
+            Op::NullishJump(0) => nullish_jump, Op::JumpIfDefined(0) => jump_if_defined,
+            Op::UnlessLt(0) => unless_lt, Op::UnlessLe(0) => unless_le, Op::UnlessGt(0) => unless_gt,
+            Op::UnlessGe(0) => unless_ge, Op::UnlessEq(0) => unless_eq, Op::UnlessNe(0) => unless_ne,
+            Op::StrictEq => strict_eq, Op::StrictNe => strict_ne, Op::Eq => loose_eq, Op::Ne => loose_ne,
+            Op::Not => not, Op::Lt => lt, Op::Le => le, Op::Gt => gt, Op::Ge => ge,
+            Op::Add => add, Op::Sub => sub, Op::Mul => mul, Op::Div => div, Op::Rem => rem, Op::Neg => neg,
+            Op::BitAnd => bit_and, Op::BitOr => bit_or, Op::BitXor => bit_xor, Op::BitNot => bit_not,
+            Op::Shl => shl, Op::Shr => shr, Op::UShr => ushr, Op::ToNumeric => to_numeric,
+            Op::StepUp(0) => step_up, Op::StepDown(0) => step_down, Op::Step(0) => step,
+            Op::Typeof => type_of, Op::Instanceof => instance_of,
+            Op::GetProp(0) => get_prop, Op::GetLocalProp(0, 0) => get_local_prop, Op::GetThisProp(0) => get_this_prop,
+            Op::GetMethod(0) => get_method, Op::SetProp(0) => set_prop, Op::GetIndex => get_index,
+            Op::SetIndex => set_index, Op::Call(0) => call, Op::Return => give_back,
+            Op::ReturnUndefined => give_nothing;
+            prepare, miss_prop, miss_local_prop, miss_this_prop, miss_method, other_index, call_native, call_through
+        }
+    };
+}
+
+macro_rules! handlers {
+    ($abi:literal; $($op:expr => $name:ident),+; $($slow:ident),+) => {
+        mod by_op {
+            use super::*;
+            handlers!(@ $abi, [] $($name)+);
+            handlers!(@ $abi, [#[cold] #[inline(never)]] $($slow)+);
+            /// SAFETY: as for the others.
+            pub(super) unsafe extern $abi fn leave(
+                vm: *mut Vm,
+                ip: *const Op,
+                sp: *mut Value,
+                base: *mut Value,
+                linked: *const Linked,
+                upper: *const u32,
+            ) {
+                unsafe { Now { vm, ip, sp, base, linked, upper }.leave() }
+            }
+        }
+        static ALL: [Handler; 256] = {
+            let mut all = [by_op::leave as Handler; 256];
+            let mut seen = [false; 256];
+            $(
+                // Rust does not promise where it keeps this number. If it was
+                // not in the first byte, two would be the same.
+                assert!(!seen[tag(&$op) as usize]);
+                seen[tag(&$op) as usize] = true;
+                all[tag(&$op) as usize] = by_op::$name;
+            )+
+            all
+        };
+    };
+    (@ $abi:literal, $more:tt $($name:ident)+) => { $(handlers!(% $abi, $more $name);)+ };
+    (% $abi:literal, [$($more:tt)*] $name:ident) => {
+        $($more)*
+        pub(super) unsafe extern $abi fn $name(
+            vm: *mut Vm,
+            ip: *const Op,
+            sp: *mut Value,
+            base: *mut Value,
+            linked: *const Linked,
+            upper: *const u32,
+        ) {
+            let mut s = Now { vm, ip, sp, base, linked, upper };
+            // SAFETY: only reached for its own instruction, from `Vm::quick`,
+            // where everything in `Now` is true.
+            unsafe {
+                let then = s.$name();
+                s.follow(then);
+            }
+        }
+    };
+}
+
+// Six arguments in registers, on Windows as well.
+#[cfg(target_arch = "x86_64")]
+instructions!("sysv64-unwind");
+#[cfg(not(target_arch = "x86_64"))]
+instructions!("C-unwind");
+
+/// Which instruction it is, as a number.
+const fn tag(op: &Op) -> u8 {
+    // SAFETY: inside of it. See `ALL` for what it is.
+    unsafe { std::ptr::from_ref(op).cast::<u8>().read() }
+}
+
+/// Whether a condition is met.
 #[inline(always)]
 fn quick_truth(v: &Value) -> bool {
     match v {
@@ -23,7 +172,7 @@ fn quick_truth(v: &Value) -> bool {
     }
 }
 
-/// `===` where that is not `document.all`.
+/// `===`
 #[inline(always)]
 fn quick_same(a: &Value, b: &Value) -> bool {
     match (a, b) {
@@ -47,668 +196,1208 @@ fn quick_equal(a: &Value, b: &Value) -> Option<bool> {
     }
 }
 
+/// The operands of the instruction that is being done.
+macro_rules! operands {
+    ($s:ident, $op:ident $args:tt) => {
+        let Op::$op $args = *$s.ip else { std::hint::unreachable_unchecked() };
+    };
+}
+
+/// Two numbers become one value.
+macro_rules! of_numbers {
+    ($($name:ident($a:ident, $b:ident) => $v:expr;)+) => {
+        $(
+            #[inline(always)]
+            unsafe fn $name(&mut self) -> Then {
+                unsafe {
+                    let (Value::Num($a), Value::Num($b)) = (self.top(2), self.top(1)) else { return Leave };
+                    let ($a, $b) = (*$a, *$b);
+                    self.sp = self.sp.sub(1);
+                    $v.put(self.sp.sub(1));
+                    Next
+                }
+            }
+        )+
+    };
+}
+
+/// Goes elsewhere unless this is true for two numbers.
+macro_rules! unless {
+    ($($name:ident: $op:ident($a:ident, $b:ident) => $v:expr;)+) => {
+        $(
+            #[inline(always)]
+            unsafe fn $name(&mut self) -> Then {
+                unsafe {
+                    operands!(self, $op(t));
+                    let (Value::Num($a), Value::Num($b)) = (self.top(2), self.top(1)) else { return Leave };
+                    let yes = $v;
+                    self.sp = self.sp.sub(2);
+                    if yes { Next } else { self.jump_to(t) }
+                }
+            }
+        )+
+    };
+}
+
+/// Puts a value there that is the same every time.
+macro_rules! fixed {
+    ($($name:ident => $v:expr;)+) => {
+        $(
+            #[inline(always)]
+            unsafe fn $name(&mut self) -> Then {
+                unsafe { self.push($v) }
+            }
+        )+
+    };
+}
+
+// SAFETY for all of it: see the top of this file.
+impl Now {
+    // ---- Going on ----
+
+    #[inline(always)]
+    unsafe fn follow(mut self, then: Then) {
+        unsafe {
+            match then {
+                Next => {
+                    self.ip = self.ip.add(1);
+                    self.go();
+                }
+                Stay => self.go(),
+                Leave => self.leave(),
+                Go(f) => self.run(f),
+            }
+        }
+    }
+
+    /// Does the instruction at `ip`, and all that follow.
+    #[inline(always)]
+    unsafe fn go(self) {
+        unsafe {
+            if cfg!(debug_assertions) {
+                debug_assert!(self.pc() < self.code().code.ops.len());
+                (*self.vm).quick.next = Some(self);
+                return;
+            }
+            self.run(ALL[usize::from(self.ip.cast::<u8>().read())]);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn run(self, f: Handler) {
+        unsafe { f(self.vm, self.ip, self.sp, self.base, self.linked, self.upper) }
+    }
+
+    /// `execute` goes on with the instruction at `ip`.
+    #[inline(never)]
+    unsafe fn leave(self) {
+        unsafe {
+            self.store();
+            let vm = self.vm();
+            vm.pc = self.pc();
+            vm.quick.left = Some((CodeRef::to(self.linked), self.upper));
+        }
+    }
+
+    // ---- What everything is made of ----
+
+    /// Nobody holds on to what this gives for longer than until the next one.
+    #[inline(always)]
+    unsafe fn vm<'a>(&self) -> &'a mut Vm {
+        unsafe { &mut *self.vm }
+    }
+
+    #[inline(always)]
+    unsafe fn code<'a>(&self) -> &'a Linked {
+        unsafe { &*self.linked }
+    }
+
+    #[inline(always)]
+    unsafe fn pc(&self) -> usize {
+        unsafe { self.ip.offset_from((*self.linked).ops) as usize }
+    }
+
+    /// Everybody else looks for it there.
+    #[inline(always)]
+    unsafe fn store(&self) {
+        unsafe {
+            let vm = self.vm();
+            vm.stack.set_len(self.sp.offset_from(vm.stack.as_ptr()) as usize);
+        }
+    }
+
+    /// Takes over what somebody else has done to the stack.
+    #[inline(always)]
+    unsafe fn load(&mut self) {
+        unsafe {
+            let vm = self.vm();
+            self.sp = vm.stack.as_mut_ptr().add(vm.stack.len());
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn seen(&self, at: *const Value) {
+        unsafe {
+            if self.code().is_warm.get() {
+                self.code().heat.note(self.pc(), seen::of(&*at));
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn is_at_end(&self) -> bool {
+        unsafe { self.sp as usize == (*self.vm).quick.end }
+    }
+
+    /// The value `n` below the top; 1 is the top itself.
+    #[inline(always)]
+    unsafe fn top<'a>(&self, n: usize) -> &'a Value {
+        unsafe { &*self.sp.sub(n) }
+    }
+
+    #[inline(always)]
+    unsafe fn local(&self, i: u32) -> *mut Value {
+        unsafe { self.base.add(i as usize) }
+    }
+
+    #[inline(always)]
+    unsafe fn push(&mut self, v: Value) -> Then {
+        unsafe {
+            if self.is_at_end() {
+                return Leave;
+            }
+            v.put(self.sp);
+            self.sp = self.sp.add(1);
+            Next
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn copy(&mut self, from: *const Value) -> Then {
+        unsafe {
+            if self.is_at_end() {
+                return Leave;
+            }
+            Value::copy_to(from, self.sp);
+            self.sp = self.sp.add(1);
+            Next
+        }
+    }
+
+    /// The same for something that is noted.
+    #[inline(always)]
+    unsafe fn copy_seen(&mut self, from: *const Value) -> Then {
+        unsafe {
+            self.seen(from);
+            self.copy(from)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn forget(&mut self, n: usize) {
+        for _ in 0..n {
+            unsafe {
+                self.sp = self.sp.sub(1);
+                if (*self.sp).owns() {
+                    self.sp.drop_in_place();
+                }
+            }
+        }
+    }
+
+    /// `v` takes the place of the last `n` values.
+    #[inline(always)]
+    unsafe fn instead(&mut self, n: usize, v: Value) -> Then {
+        unsafe {
+            self.forget(n);
+            v.put(self.sp);
+            self.sp = self.sp.add(1);
+            Next
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn jump_to(&mut self, t: u32) -> Then {
+        unsafe { self.ip = (*self.linked).ops.add(t as usize) };
+        Stay
+    }
+
+    #[inline(always)]
+    unsafe fn cell(&self, i: u32) -> Option<CellId> {
+        unsafe { if let Value::Cell(c) = &*self.local(i) { Some(*c) } else { None } }
+    }
+
+    #[inline(always)]
+    unsafe fn above(&self, i: u32) -> CellId {
+        unsafe { CellId(*self.upper.add(i as usize)) }
+    }
+
+    // ---- Values ----
+
+    fixed! {
+        undefined => Value::Undefined;
+        null => Value::Null;
+        yes => Value::Bool(true);
+        no => Value::Bool(false);
+    }
+
+    #[inline(always)]
+    unsafe fn nop(&mut self) -> Then {
+        Next
+    }
+
+    #[inline(always)]
+    unsafe fn int(&mut self) -> Then {
+        unsafe {
+            operands!(self, Int(i));
+            self.push(Value::Num(f64::from(i)))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn constant(&mut self) -> Then {
+        unsafe {
+            operands!(self, Const(i));
+            self.copy(&raw const self.code().consts[i as usize])
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn special(&mut self) -> Then {
+        unsafe {
+            operands!(self, Special(s));
+            if self.is_at_end() {
+                return Leave;
+            }
+            self.store();
+            let v = self.vm().special(s);
+            self.push(v)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn closure(&mut self) -> Then {
+        unsafe {
+            operands!(self, Closure(i));
+            if self.is_at_end() {
+                return Leave;
+            }
+            self.store();
+            let f = self.vm().make_closure(self.code(), i);
+            self.push(Value::Obj(f))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn prologue(&mut self) -> Then {
+        if unsafe { self.code().prepares } { Go(by_op::prepare) } else { Next }
+    }
+
+    unsafe fn prepare(&mut self) -> Then {
+        unsafe {
+            self.store();
+            self.vm().prologue(&self.code().code);
+        }
+        Next
+    }
+
+    #[inline(always)]
+    unsafe fn new_object(&mut self) -> Then {
+        unsafe {
+            operands!(self, NewObject(n));
+            if self.is_at_end() {
+                return Leave;
+            }
+            self.store();
+            let o = self.vm().make_with(Proto::Object, || Kind::Ordinary);
+            self.vm().heap.get_mut(o).slots.reserve_exact(n as usize);
+            self.push(Value::Obj(o))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn make_object(&mut self) -> Then {
+        unsafe {
+            operands!(self, MakeObject(n, i));
+            if self.is_at_end() {
+                return Leave;
+            }
+            self.store();
+            self.vm().make_object(self.code(), n as usize, i);
+            self.load();
+            Next
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn new_array(&mut self) -> Then {
+        unsafe {
+            operands!(self, NewArray(n));
+            if self.is_at_end() {
+                return Leave;
+            }
+            self.store();
+            let vm = self.vm();
+            let items = vm.stack.split_off(vm.stack.len() - n as usize);
+            let a = vm.make_with(Proto::Array, || Kind::Array(items));
+            self.load();
+            self.push(Value::Obj(a))
+        }
+    }
+
+    // ---- The stack ----
+
+    #[inline(always)]
+    unsafe fn pop(&mut self) -> Then {
+        unsafe { self.forget(1) };
+        Next
+    }
+
+    #[inline(always)]
+    unsafe fn dup(&mut self) -> Then {
+        unsafe { self.copy(self.sp.sub(1)) }
+    }
+
+    #[inline(always)]
+    unsafe fn dup2(&mut self) -> Then {
+        unsafe {
+            if self.vm().quick.end - self.sp as usize <= size_of::<Value>() {
+                return Leave;
+            }
+            self.copy(self.sp.sub(2));
+            self.copy(self.sp.sub(2))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn nip(&mut self) -> Then {
+        unsafe {
+            self.sp = self.sp.sub(1);
+            let to = self.sp.sub(1);
+            if (*to).owns() {
+                to.drop_in_place();
+            }
+            Value::move_to(self.sp, to);
+        }
+        Next
+    }
+
+    #[inline(always)]
+    unsafe fn swap(&mut self) -> Then {
+        unsafe { self.sp.sub(1).swap(self.sp.sub(2)) };
+        Next
+    }
+
+    // ---- Variables ----
+
+    #[inline(always)]
+    unsafe fn get_local(&mut self) -> Then {
+        unsafe {
+            operands!(self, GetLocal(i));
+            self.copy(self.local(i))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn get_locals(&mut self) -> Then {
+        unsafe {
+            operands!(self, GetLocals(a, b));
+            if self.vm().quick.end - self.sp as usize <= size_of::<Value>() {
+                return Leave;
+            }
+            Value::copy_to(self.local(a.into()), self.sp);
+            Value::copy_to(self.local(b.into()), self.sp.add(1));
+            self.sp = self.sp.add(2);
+            Next
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn get_local_check(&mut self) -> Then {
+        unsafe {
+            operands!(self, GetLocalCheck(i));
+            if (*self.local(i)).is_empty() { Leave } else { self.copy(self.local(i)) }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn set_local(&mut self) -> Then {
+        unsafe {
+            operands!(self, SetLocal(i));
+            self.sp = self.sp.sub(1);
+            let to = self.local(i);
+            if (*to).owns() {
+                to.drop_in_place();
+            }
+            Value::move_to(self.sp, to);
+            Next
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn declare(&mut self) -> Then {
+        unsafe {
+            operands!(self, Declare(i));
+            *self.local(i) = Value::Empty;
+            Next
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn declare_cell(&mut self) -> Then {
+        unsafe {
+            operands!(self, DeclareCell(i));
+            let c = self.vm().heap.new_cell(Value::Empty);
+            *self.local(i) = Value::Cell(c);
+            Next
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn copy_cell(&mut self) -> Then {
+        unsafe {
+            operands!(self, CopyCell(i));
+            let Some(c) = self.cell(i) else { return Leave };
+            let v = self.vm().heap.cell(c).clone();
+            *self.local(i) = Value::Cell(self.vm().heap.new_cell(v));
+            Next
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn get_cell(&mut self) -> Then {
+        unsafe {
+            operands!(self, GetCell(i));
+            let Some(c) = self.cell(i) else { return Leave };
+            self.copy_seen(self.vm().heap.cell(c))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn get_cell_check(&mut self) -> Then {
+        unsafe {
+            operands!(self, GetCellCheck(i));
+            let Some(c) = self.cell(i) else { return Leave };
+            let from = self.vm().heap.cell(c);
+            if from.is_empty() { Leave } else { self.copy_seen(from) }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn set_cell(&mut self) -> Then {
+        unsafe {
+            operands!(self, SetCell(i));
+            let Some(c) = self.cell(i) else { return Leave };
+            self.sp = self.sp.sub(1);
+            self.vm().heap.set_cell(c, self.sp.read());
+            Next
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn get_up(&mut self) -> Then {
+        unsafe {
+            operands!(self, GetUp(i));
+            self.copy_seen(self.vm().heap.cell(self.above(i)))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn get_up_check(&mut self) -> Then {
+        unsafe {
+            operands!(self, GetUpCheck(i));
+            let from = self.vm().heap.cell(self.above(i));
+            if from.is_empty() { Leave } else { self.copy_seen(from) }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn set_up(&mut self) -> Then {
+        unsafe {
+            operands!(self, SetUp(i));
+            self.sp = self.sp.sub(1);
+            self.vm().heap.set_cell(self.above(i), self.sp.read());
+            Next
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn get_global(&mut self) -> Then {
+        unsafe {
+            operands!(self, GetGlobal(i));
+            let from = self.vm().global_at(self.code(), i);
+            if from.is_null() { Leave } else { self.copy_seen(from) }
+        }
+    }
+
+    // ---- Jumps ----
+
+    #[inline(always)]
+    unsafe fn jump(&mut self) -> Then {
+        unsafe {
+            operands!(self, Jump(t));
+            self.jump_to(t)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn go_round(&mut self) -> Then {
+        unsafe {
+            operands!(self, Loop(t));
+            if self.vm().may_go_on() && self.code().beat_quietly() { self.jump_to(t) } else { Leave }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn jump_if_false(&mut self) -> Then {
+        unsafe {
+            operands!(self, JumpIfFalse(t));
+            let yes = quick_truth(self.top(1));
+            self.forget(1);
+            if yes { Next } else { self.jump_to(t) }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn jump_if_true(&mut self) -> Then {
+        unsafe {
+            operands!(self, JumpIfTrue(t));
+            let yes = quick_truth(self.top(1));
+            self.forget(1);
+            if yes { self.jump_to(t) } else { Next }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn jump_or_pop(&mut self, jump: bool, t: u32) -> Then {
+        unsafe { if jump { self.jump_to(t) } else { self.pop() } }
+    }
+
+    #[inline(always)]
+    unsafe fn and_jump(&mut self) -> Then {
+        unsafe {
+            operands!(self, AndJump(t));
+            self.jump_or_pop(!quick_truth(self.top(1)), t)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn or_jump(&mut self) -> Then {
+        unsafe {
+            operands!(self, OrJump(t));
+            self.jump_or_pop(quick_truth(self.top(1)), t)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn nullish_jump(&mut self) -> Then {
+        unsafe {
+            operands!(self, NullishJump(t));
+            self.jump_or_pop(!self.top(1).is_nullish(), t)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn jump_if_defined(&mut self) -> Then {
+        unsafe {
+            operands!(self, JumpIfDefined(t));
+            self.jump_or_pop(!self.top(1).is_undefined(), t)
+        }
+    }
+
+    unless! {
+        unless_lt: UnlessLt(a, b) => a < b;
+        unless_le: UnlessLe(a, b) => a <= b;
+        unless_gt: UnlessGt(a, b) => a > b;
+        unless_ge: UnlessGe(a, b) => a >= b;
+    }
+
+    #[inline(always)]
+    unsafe fn unless_eq(&mut self) -> Then {
+        unsafe {
+            operands!(self, UnlessEq(t));
+            let yes = quick_same(self.top(2), self.top(1));
+            self.forget(2);
+            if yes { Next } else { self.jump_to(t) }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn unless_ne(&mut self) -> Then {
+        unsafe {
+            operands!(self, UnlessNe(t));
+            let yes = quick_same(self.top(2), self.top(1));
+            self.forget(2);
+            if yes { self.jump_to(t) } else { Next }
+        }
+    }
+
+    // ---- Operators ----
+
+    of_numbers! {
+        add(a, b) => Value::Num(a + b);
+        sub(a, b) => Value::Num(a - b);
+        mul(a, b) => Value::Num(a * b);
+        div(a, b) => Value::Num(a / b);
+        rem(a, b) => Value::Num(crate::vm::number_math(Op::Rem, a, b));
+        lt(a, b) => Value::Bool(a < b);
+        le(a, b) => Value::Bool(a <= b);
+        gt(a, b) => Value::Bool(a > b);
+        ge(a, b) => Value::Bool(a >= b);
+        bit_and(a, b) => Value::Num(f64::from(to_int32(a) & to_int32(b)));
+        bit_or(a, b) => Value::Num(f64::from(to_int32(a) | to_int32(b)));
+        bit_xor(a, b) => Value::Num(f64::from(to_int32(a) ^ to_int32(b)));
+        shl(a, b) => Value::Num(f64::from(to_int32(a) << (to_int32(b) & 31)));
+        shr(a, b) => Value::Num(f64::from(to_int32(a) >> (to_int32(b) & 31)));
+        ushr(a, b) => Value::Num(f64::from(to_int32(a) as u32 >> (to_int32(b) & 31)));
+    }
+
+    #[inline(always)]
+    unsafe fn strict_eq(&mut self) -> Then {
+        unsafe { self.instead(2, Value::Bool(quick_same(self.top(2), self.top(1)))) }
+    }
+
+    #[inline(always)]
+    unsafe fn strict_ne(&mut self) -> Then {
+        unsafe { self.instead(2, Value::Bool(!quick_same(self.top(2), self.top(1)))) }
+    }
+
+    #[inline(always)]
+    unsafe fn loose_eq(&mut self) -> Then {
+        unsafe {
+            let Some(yes) = quick_equal(self.top(2), self.top(1)) else { return Leave };
+            self.instead(2, Value::Bool(yes))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn loose_ne(&mut self) -> Then {
+        unsafe {
+            let Some(yes) = quick_equal(self.top(2), self.top(1)) else { return Leave };
+            self.instead(2, Value::Bool(!yes))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn not(&mut self) -> Then {
+        unsafe { self.instead(1, Value::Bool(!quick_truth(self.top(1)))) }
+    }
+
+    /// Changes a number where it is.
+    #[inline(always)]
+    unsafe fn change(at: *mut Value, f: impl FnOnce(f64) -> f64) -> Then {
+        unsafe {
+            let Value::Num(n) = &*at else { return Leave };
+            Value::Num(f(*n)).put(at);
+        }
+        Next
+    }
+
+    #[inline(always)]
+    unsafe fn neg(&mut self) -> Then {
+        unsafe { Self::change(self.sp.sub(1), |n| -n) }
+    }
+
+    #[inline(always)]
+    unsafe fn bit_not(&mut self) -> Then {
+        unsafe { Self::change(self.sp.sub(1), |n| f64::from(!to_int32(n))) }
+    }
+
+    #[inline(always)]
+    unsafe fn step(&mut self) -> Then {
+        unsafe {
+            operands!(self, Step(d));
+            Self::change(self.sp.sub(1), |n| n + f64::from(d))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn step_up(&mut self) -> Then {
+        unsafe {
+            operands!(self, StepUp(i));
+            Self::change(self.local(i), |n| n + 1.0)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn step_down(&mut self) -> Then {
+        unsafe {
+            operands!(self, StepDown(i));
+            Self::change(self.local(i), |n| n - 1.0)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn to_numeric(&mut self) -> Then {
+        if let Value::Num(_) = unsafe { self.top(1) } { Next } else { Leave }
+    }
+
+    #[inline(always)]
+    unsafe fn type_of(&mut self) -> Then {
+        unsafe {
+            let v = self.vm().type_name(self.top(1));
+            self.instead(1, v)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn instance_of(&mut self) -> Then {
+        unsafe {
+            let Some(yes) = self.vm().quick_instance_of(self.top(2), self.top(1)) else { return Leave };
+            self.instead(2, Value::Bool(yes))
+        }
+    }
+
+    // ---- Properties ----
+
+    #[inline(always)]
+    unsafe fn get_prop(&mut self) -> Then {
+        unsafe {
+            operands!(self, GetProp(i));
+            let from = self.vm().cached_at(self.code(), i, self.top(1));
+            if from.is_null() {
+                return Go(by_op::miss_prop);
+            }
+            self.seen(from);
+            // Only objects are found there, which need no dropping.
+            Value::copy_to(from, self.sp.sub(1));
+            Next
+        }
+    }
+
+    unsafe fn miss_prop(&mut self) -> Then {
+        unsafe {
+            operands!(self, GetProp(i));
+            match self.look_up(i, self.top(1), 1) {
+                Ok(v) => self.instead(1, v),
+                Err(then) => then,
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn get_local_prop(&mut self) -> Then {
+        unsafe {
+            operands!(self, GetLocalProp(a, i));
+            let from = self.vm().cached_at(self.code(), i.into(), &*self.local(a.into()));
+            if from.is_null() { Go(by_op::miss_local_prop) } else { self.copy_seen(from) }
+        }
+    }
+
+    unsafe fn miss_local_prop(&mut self) -> Then {
+        unsafe {
+            operands!(self, GetLocalProp(a, i));
+            if self.is_at_end() {
+                return Leave;
+            }
+            match self.look_up(i.into(), &*self.local(a.into()), 0) {
+                Ok(v) => self.push(v),
+                Err(then) => then,
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn get_this_prop(&mut self) -> Then {
+        unsafe {
+            operands!(self, GetThisProp(i));
+            let from = self.vm().cached_at(self.code(), i, &*self.base.sub(1));
+            if from.is_null() { Go(by_op::miss_this_prop) } else { self.copy_seen(from) }
+        }
+    }
+
+    unsafe fn miss_this_prop(&mut self) -> Then {
+        unsafe {
+            operands!(self, GetThisProp(i));
+            if self.is_at_end() {
+                return Leave;
+            }
+            match self.look_up(i, &*self.base.sub(1), 0) {
+                Ok(v) => self.push(v),
+                Err(then) => then,
+            }
+        }
+    }
+
+    /// A property that is not where it was last time. If a function has to be
+    /// asked, that runs as if it was called, with its result in the place of
+    /// the last `n` values.
+    #[inline(always)]
+    unsafe fn look_up(&mut self, i: u32, o: &Value, n: usize) -> Result<Value, Then> {
+        unsafe {
+            let (vm, code) = (self.vm(), self.code());
+            if let Some(g) = vm.getter_at(code, i, o) {
+                let (Kind::Function(c), Value::Obj(o)) = (vm.heap.kind(g), o) else { return Err(Leave) };
+                let Some(l) = c.linked() else { return Err(Leave) };
+                let (first, o) = (c.captures.as_ptr().cast(), Value::Obj(*o));
+                let at = self.sp.sub(n);
+                if !self.may_enter(&l, at, &o) {
+                    return Err(Leave);
+                }
+                // What makes room is an object, if anything.
+                Value::Obj(g).put(at);
+                o.put(at.add(1));
+                self.sp = at.add(2);
+                return Err(self.enter(g, l, first, at, 0));
+            }
+            let Some(v) = vm.look_up(code, i, o) else { return Err(Leave) };
+            if let Value::Str(_) = o {
+                code.heat.note(self.pc(), seen::TYPED);
+            }
+            self.seen(&v);
+            Ok(v)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn get_method(&mut self) -> Then {
+        unsafe {
+            operands!(self, GetMethod(i));
+            if self.is_at_end() {
+                return Leave;
+            }
+            let from = self.vm().cached_at(self.code(), i, self.top(1));
+            if from.is_null() {
+                return Go(by_op::miss_method);
+            }
+            self.seen(from);
+            Value::move_to(self.sp.sub(1), self.sp);
+            Value::copy_to(from, self.sp.sub(1));
+            self.sp = self.sp.add(1);
+            Next
+        }
+    }
+
+    unsafe fn miss_method(&mut self) -> Then {
+        unsafe {
+            operands!(self, GetMethod(i));
+            let o = self.top(1);
+            let Some(f) = self.vm().look_up(self.code(), i, o) else { return Leave };
+            if let Value::Str(_) = o {
+                self.code().heat.note(self.pc(), seen::TYPED);
+            }
+            self.seen(&f);
+            Value::move_to(self.sp.sub(1), self.sp);
+            self.sp.sub(1).write(f);
+            self.sp = self.sp.add(1);
+            Next
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn set_prop(&mut self) -> Then {
+        unsafe {
+            operands!(self, SetProp(i));
+            self.store();
+            let vm = self.vm();
+            if !vm.set_cached(self.code(), i, vm.stack.len()) {
+                return Leave;
+            }
+            // Below it is an object.
+            self.sp = self.sp.sub(1);
+            Value::move_to(self.sp, self.sp.sub(1));
+            Next
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn get_index(&mut self) -> Then {
+        unsafe {
+            if let (Value::Obj(o), Value::Num(key)) = (self.top(2), self.top(1))
+                && let Kind::Array(items) = self.vm().heap.kind(*o)
+                && let Some(v) = items.get(*key as usize)
+                && *key as usize as f64 == *key
+                && !v.is_empty()
+            {
+                self.seen(v);
+                self.sp = self.sp.sub(1);
+                Value::copy_to(v, self.sp.sub(1));
+                return Next;
+            }
+            Go(by_op::other_index)
+        }
+    }
+
+    unsafe fn other_index(&mut self) -> Then {
+        unsafe {
+            let (vm, code, o, key) = (self.vm(), self.code(), self.top(2), self.top(1));
+            let v = if let Value::Num(_) = key {
+                let Some(v) = vm.element(o, key) else { return Leave };
+                if let Value::Obj(o) = o
+                    && let Kind::Typed(t) = vm.heap.kind(*o)
+                {
+                    code.heat.note_element(self.pc(), t.element);
+                }
+                v
+            } else {
+                let (Value::Obj(o), Value::Str(_) | Value::Sym(_)) = (o, key) else { return Leave };
+                let Ok(name) = vm.to_key(key) else { return Leave };
+                let from = vm.place_of(*o, name);
+                if from.is_null() {
+                    return Leave;
+                }
+                if let Value::Sym(_) = key {
+                    code.heat.note_symbol(self.pc());
+                }
+                (*from).clone()
+            };
+            self.seen(&v);
+            self.instead(2, v)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn set_index(&mut self) -> Then {
+        unsafe {
+            let (vm, code) = (self.vm(), self.code());
+            if code.is_warm.get()
+                && let Value::Obj(o) = self.top(3)
+                && let Kind::Typed(t) = vm.heap.kind(*o)
+            {
+                code.heat.note_element(self.pc(), t.element);
+            }
+            self.store();
+            if !vm.set_element(vm.stack.len()) {
+                return Leave;
+            }
+            // Below it are an object and a number.
+            self.sp = self.sp.sub(2);
+            Value::move_to(self.sp.add(1), self.sp.sub(1));
+            Next
+        }
+    }
+
+    // ---- Calls ----
+
+    #[inline(always)]
+    unsafe fn call(&mut self) -> Then {
+        unsafe {
+            operands!(self, Call(argc));
+            let argc = argc as usize;
+            let at = self.sp.sub(argc + 2);
+            let Value::Obj(f) = *at else { return Leave };
+            let vm = self.vm();
+            let c = match vm.heap.kind(f) {
+                Kind::Function(c) => c,
+                Kind::Native(_) => return Go(by_op::call_native),
+                _ => return Leave,
+            };
+            let Some(l) = c.linked() else { return Leave };
+            if !self.may_enter(&l, at, &*at.add(1)) {
+                return Leave;
+            }
+            self.note_call(f);
+            self.enter(f, l, c.captures.as_ptr().cast(), at, argc)
+        }
+    }
+
+    /// Notes who is called, for machine code.
+    #[inline(always)]
+    unsafe fn note_call(&self, f: Obj) {
+        unsafe {
+            let (vm, code) = (self.vm(), self.code());
+            if code.is_warm.get() && code.heat.note_call(self.pc(), f, &vm.heap) {
+                vm.heap.keep(f);
+            }
+        }
+    }
+
+    /// Whether a function that is on the stack at `at` can run without anything
+    /// special.
+    #[inline(always)]
+    unsafe fn may_enter(&self, l: &Linked, at: *mut Value, this: &Value) -> bool {
+        unsafe {
+            let vm = self.vm();
+            l.plain
+                && l.realm == vm.realm
+                && vm.quick.end - at as usize > (l.locals as usize + 256) * size_of::<Value>()
+                && vm.frames.len() + 1 < vm.limits.frames
+                && (!l.loose || matches!(this, Value::Obj(_) | Value::Undefined | Value::Null))
+                && vm.may_go_on()
+                && l.beat_quietly()
+        }
+    }
+
+    /// Goes on with that function, which `may_enter` has allowed.
+    #[inline(always)]
+    unsafe fn enter(&mut self, f: Obj, l: CodeRef, first: *const u32, at: *mut Value, argc: usize) -> Then {
+        unsafe {
+            let vm = self.vm();
+            if l.loose && !matches!(*at.add(1), Value::Obj(_)) {
+                Value::Obj(vm.global).put(at.add(1));
+            }
+            self.forget(argc.saturating_sub(l.params as usize));
+            self.base = at.add(2);
+            let top = self.base.add(l.locals as usize);
+            while self.sp < top {
+                Value::Undefined.put(self.sp);
+                self.sp = self.sp.add(1);
+            }
+            let pc = self.pc() + 1;
+            if let Some(caller) = vm.frames.last_mut() {
+                caller.pc = pc;
+            }
+            vm.base = self.base.offset_from(vm.stack.as_ptr()) as usize;
+            Frame::push_plain(&mut vm.frames, l, f, vm.base);
+            (self.linked, self.upper, self.ip) = (&raw const *l, first, l.ops);
+            Stay
+        }
+    }
+
+    unsafe fn call_native(&mut self) -> Then {
+        unsafe {
+            operands!(self, Call(argc));
+            let argc = argc as usize;
+            let at = self.sp.sub(argc + 2);
+            let vm = self.vm();
+            let Value::Obj(f) = *at else { return Leave };
+            let Kind::Native(n) = vm.heap.kind(f) else { return Leave };
+            if n.realm != vm.realm || vm.nested > vm.limits.native {
+                return Leave;
+            }
+            if std::ptr::fn_addr_eq(n.f, crate::builtins::function::CALL) {
+                return Go(by_op::call_through);
+            }
+            let at = at.offset_from(vm.stack.as_ptr()) as usize;
+            self.store();
+            if std::ptr::fn_addr_eq(n.f, crate::builtins::function::APPLY)
+                || vm.realms.len() > 1 && vm.abroad(at, argc).is_some()
+            {
+                return Leave;
+            }
+            self.note_call(f);
+            vm.pc = self.pc() + 1;
+            // It may call functions, which use all of this as well.
+            let stop = vm.quick.stop;
+            let r = vm.run_built_in(f, at, argc, None);
+            vm.quick.stop = stop;
+            vm.set_quick_end();
+            self.base = vm.stack.as_mut_ptr().add(vm.base);
+            self.load();
+            match r {
+                Ok(v) => {
+                    self.seen(&v);
+                    self.push(v)
+                }
+                Err(e) => {
+                    vm.quick.error = Some(e);
+                    self.ip = self.ip.add(1);
+                    Leave
+                }
+            }
+        }
+    }
+
+    /// `g.call(this, …)`: what `g` needs is one place further up.
+    unsafe fn call_through(&mut self) -> Then {
+        unsafe {
+            operands!(self, Call(argc));
+            let argc = argc as usize;
+            let at = self.sp.sub(argc + 2);
+            let (Value::Obj(f), Value::Obj(g)) = (&*at, &*at.add(1)) else { return Leave };
+            let (f, g) = (*f, *g);
+            let Kind::Function(c) = self.vm().heap.kind(g) else { return Leave };
+            let Some(l) = c.linked() else { return Leave };
+            if argc == 0 || !self.may_enter(&l, at, &*at.add(2)) {
+                return Leave;
+            }
+            self.note_call(f);
+            std::ptr::copy(at.add(1), at, argc + 1);
+            self.sp = self.sp.sub(1);
+            self.enter(g, l, c.captures.as_ptr().cast(), at, argc - 1)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn give_back(&mut self) -> Then {
+        unsafe { self.end(true) }
+    }
+
+    #[inline(always)]
+    unsafe fn give_nothing(&mut self) -> Then {
+        unsafe { self.end(false) }
+    }
+
+    /// The function ends, with the value on top as its result or without one.
+    #[inline(always)]
+    unsafe fn end(&mut self, has_value: bool) -> Then {
+        unsafe {
+            let vm = self.vm();
+            let n = vm.frames.len();
+            if n <= vm.quick.stop + 1 || n < 2 {
+                return Leave;
+            }
+            let (frame, caller) = (&vm.frames[n - 1], &vm.frames[n - 2]);
+            if frame.new_target.is_some() || frame.generator.is_some() || frame.args.is_some() {
+                return Leave;
+            }
+            let Kind::Function(c) = vm.heap.kind(caller.function) else { return Leave };
+            let (to, from) = (self.base.sub(2), self.sp.sub(1));
+            if has_value {
+                self.sp = from;
+            }
+            while self.sp > to {
+                self.forget(1);
+            }
+            if has_value {
+                Value::move_to(from, to);
+            } else {
+                Value::Undefined.put(to);
+            }
+            self.sp = to.add(1);
+            let (pc, code) = (caller.pc, caller.code);
+            vm.base = caller.base;
+            self.base = vm.stack.as_mut_ptr().add(vm.base);
+            (self.linked, self.upper) = (&raw const *code, c.captures.as_ptr().cast());
+            // It has nothing that needs dropping.
+            vm.frames.set_len(n - 1);
+            // The call comes just before.
+            self.ip = code.ops.add(pc);
+            if pc > 0 {
+                self.ip = self.ip.sub(1);
+                self.seen(to);
+                return Next;
+            }
+            Stay
+        }
+    }
+}
+
 impl Vm {
     /// Does as many instructions as it can, from `self.pc` on. Returns in the
-    /// function that `linked` and `upper` belong to then.
-    #[allow(clippy::cognitive_complexity, unused_unsafe)]
+    /// function that `code` and `captures` belong to then.
     pub(crate) fn quick(&mut self, code: &mut CodeRef, captures: &mut *const u32, stop: usize) -> Res<()> {
-        let (mut linked, mut upper) = (*code, *captures);
-        let mut ops = linked.ops;
-        let room = self.stack.capacity().min(self.limits.stack);
-        // SAFETY for all that follows: the compiler gives every variable a
-        // place in the frame, every jump an instruction to go to, and takes
-        // no more values from the stack than there are; `execute` and machine
-        // code rely on the same. Between `start` and `sp` are values, and
-        // nothing is written at `end` or above. The stack only moves while a
-        // built-in function runs.
-        let mut start = self.stack.as_mut_ptr();
-        let mut ip = unsafe { ops.add(self.pc) };
-        let mut sp = unsafe { start.add(self.stack.len()) };
-        let mut end = unsafe { start.add(room.max(self.stack.len())) };
-        let mut base = unsafe { start.add(self.base) };
-
-        macro_rules! pc {
-            () => {
-                unsafe { ip.offset_from(ops) as usize }
+        self.quick.stop = stop;
+        self.set_quick_end();
+        let start = self.stack.as_mut_ptr();
+        // SAFETY: all of that is inside of the stack, or of the code.
+        unsafe {
+            let now = Now {
+                vm: self,
+                ip: code.ops.add(self.pc),
+                sp: start.add(self.stack.len()),
+                base: start.add(self.base),
+                linked: &raw const **code,
+                upper: *captures,
             };
-        }
-        // Everybody else looks for it here.
-        macro_rules! store {
-            () => {
-                unsafe { self.stack.set_len(sp.offset_from(start) as usize) }
-            };
-        }
-        macro_rules! seen {
-            ($at:expr) => {
-                if linked.is_warm.get() {
-                    linked.heat.note(pc!(), seen::of(unsafe { &*$at }));
-                }
-            };
-        }
-        macro_rules! put {
-            ($v:expr) => {{
-                if sp == end {
-                    break;
-                }
-                unsafe {
-                    $v.put(sp);
-                    sp = sp.add(1);
-                }
-            }};
-        }
-        macro_rules! copy {
-            ($from:expr) => {{
-                let from: *const Value = unsafe { $from };
-                if sp == end {
-                    break;
-                }
-                unsafe {
-                    Value::copy_to(from, sp);
-                    sp = sp.add(1);
-                }
-            }};
-        }
-        // The value `$n` below the top; 1 is the top itself.
-        macro_rules! top {
-            ($n:expr) => {
-                unsafe { &*sp.sub($n) }
-            };
-        }
-        macro_rules! forget {
-            ($n:expr) => {
-                for _ in 0..$n {
-                    unsafe {
-                        sp = sp.sub(1);
-                        if (*sp).owns() {
-                            sp.drop_in_place();
-                        }
-                    }
-                }
-            };
-        }
-        macro_rules! jump {
-            ($t:expr) => {{
-                ip = unsafe { ops.add($t as usize) };
-                continue;
-            }};
-        }
-        macro_rules! upper {
-            ($i:expr) => {
-                unsafe { CellId(*upper.add($i as usize)) }
-            };
-        }
-        macro_rules! cell {
-            ($i:expr) => {
-                match unsafe { &*base.add($i as usize) } {
-                    Value::Cell(c) => *c,
-                    _ => break,
-                }
-            };
-        }
-        // The top becomes the value of a variable that others know as well.
-        macro_rules! set_cell {
-            ($c:expr) => {{
-                let c = $c;
-                unsafe {
-                    sp = sp.sub(1);
-                    self.heap.set_cell(c, sp.read());
-                }
-            }};
-        }
-        macro_rules! numbers {
-            ($a:ident, $b:ident, $v:expr) => {{
-                let (Value::Num($a), Value::Num($b)) = (top!(2), top!(1)) else { break };
-                let v = $v;
-                unsafe {
-                    sp = sp.sub(1);
-                    v.put(sp.sub(1));
-                }
-            }};
-        }
-        macro_rules! unless {
-            ($a:ident, $b:ident, $t:expr, $yes:expr) => {{
-                let (Value::Num($a), Value::Num($b)) = (top!(2), top!(1)) else { break };
-                let yes = $yes;
-                sp = unsafe { sp.sub(2) };
-                if !yes {
-                    jump!($t);
-                }
-            }};
-        }
-
-        // Whether a function can run without anything special.
-        macro_rules! may_enter {
-            ($l:ident, $at:expr, $this:expr) => {
-                $l.plain
-                    && $l.realm == self.realm
-                    && unsafe { end.offset_from($at) } > $l.locals as isize + 256
-                    && self.frames.len() + 1 < self.limits.frames
-                    && !($l.loose && !matches!($this, Value::Obj(_) | Value::Undefined | Value::Null))
-                    && self.may_go_on()
-                    && $l.beat_quietly()
-            };
-        }
-        // Goes on with a function that is on the stack at `$at`.
-        macro_rules! enter {
-            ($f:expr, $l:ident, $first:ident, $at:ident, $argc:expr) => {{
-                let this = unsafe { &mut *$at.add(1) };
-                if $l.loose && !matches!(this, Value::Obj(_)) {
-                    unsafe { Value::Obj(self.global).put(this) };
-                }
-                forget!(($argc as usize).saturating_sub($l.params as usize));
-                base = unsafe { $at.add(2) };
-                let top = unsafe { base.add($l.locals as usize) };
-                while sp < top {
-                    unsafe {
-                        Value::Undefined.put(sp);
-                        sp = sp.add(1);
-                    }
-                }
-                let pc = pc!() + 1;
-                if let Some(caller) = self.frames.last_mut() {
-                    caller.pc = pc;
-                }
-                self.base = unsafe { base.offset_from(start) as usize };
-                self.frames.push(Frame {
-                    code: $l,
-                    function: $f,
-                    pc: 0,
-                    base: self.base,
-                    new_target: None,
-                    args: None,
-                    generator: None,
-                });
-                (linked, upper, ops) = ($l, $first, $l.ops);
-                jump!(0);
-            }};
-        }
-        // The function behind a property of `$o` runs as if it was called.
-        // `$n` values make room for the result.
-        macro_rules! ask {
-            ($i:expr, $o:expr, $n:expr) => {{
-                let o: &Value = $o;
-                let Some(g) = self.getter_at(&linked, $i, o) else { break };
-                let Kind::Function(c) = self.heap.kind(g) else { break };
-                let Some(l) = c.linked() else { break };
-                let first = c.captures.as_ptr().cast();
-                let at = unsafe { sp.sub($n) };
-                if !may_enter!(l, at, o) {
-                    break;
-                }
-                let Value::Obj(o) = *o else { break };
-                // What makes room is an object, if anything.
-                unsafe {
-                    Value::Obj(g).put(at);
-                    Value::Obj(o).put(at.add(1));
-                    sp = at.add(2);
-                }
-                enter!(g, l, first, at, 0usize);
-            }};
-        }
-
-        loop {
-            debug_assert!(pc!() < linked.code.ops.len());
-            match unsafe { *ip } {
-                Op::GetLocal(i) => copy!(base.add(i as usize)),
-                Op::Int(i) => put!(Value::Num(f64::from(i))),
-                Op::GetUp(i) => {
-                    copy!(self.heap.cell(upper!(i)));
-                    seen!(sp.sub(1));
-                }
-                Op::GetUpCheck(i) => {
-                    let from = self.heap.cell(upper!(i));
-                    if from.is_empty() {
-                        break;
-                    }
-                    copy!(from);
-                    seen!(sp.sub(1));
-                }
-                Op::GetCell(i) => {
-                    copy!(self.heap.cell(cell!(i)));
-                    seen!(sp.sub(1));
-                }
-                Op::GetCellCheck(i) => {
-                    let from = self.heap.cell(cell!(i));
-                    if from.is_empty() {
-                        break;
-                    }
-                    copy!(from);
-                    seen!(sp.sub(1));
-                }
-                Op::SetLocal(i) => unsafe {
-                    sp = sp.sub(1);
-                    let to = base.add(i as usize);
-                    if (*to).owns() || (*sp).owns() {
-                        *to = sp.read();
-                    } else {
-                        Value::move_to(sp, to);
-                    }
-                },
-                Op::SetUp(i) => set_cell!(upper!(i)),
-                Op::SetCell(i) => set_cell!(cell!(i)),
-                Op::GetLocalCheck(i) => {
-                    let from = unsafe { base.add(i as usize) };
-                    if unsafe { &*from }.is_empty() {
-                        break;
-                    }
-                    copy!(from);
-                }
-                Op::GetLocals(a, b) => {
-                    if unsafe { end.offset_from(sp) } < 2 {
-                        break;
-                    }
-                    copy!(base.add(a as usize));
-                    copy!(base.add(b as usize));
-                }
-                Op::Const(i) => copy!(&raw const linked.consts[i as usize]),
-                Op::Undefined => put!(Value::Undefined),
-                Op::Null => put!(Value::Null),
-                Op::True => put!(Value::Bool(true)),
-                Op::False => put!(Value::Bool(false)),
-                Op::Pop => forget!(1),
-                Op::Dup => copy!(sp.sub(1)),
-                Op::Nip => unsafe {
-                    sp = sp.sub(1);
-                    let to = sp.sub(1);
-                    if (*to).owns() {
-                        to.drop_in_place();
-                    }
-                    Value::move_to(sp, to);
-                },
-                Op::Swap => unsafe { sp.sub(1).swap(sp.sub(2)) },
-                Op::Declare(i) => unsafe {
-                    let to = base.add(i as usize);
-                    if (*to).owns() {
-                        to.drop_in_place();
-                    }
-                    to.write(Value::Empty);
-                },
-                Op::Special(s) => {
-                    store!();
-                    put!(self.special(s));
-                }
-                Op::Closure(i) => {
-                    store!();
-                    put!(Value::Obj(self.make_closure(&linked, i)));
-                }
-                Op::Prologue => {
-                    if linked.prepares {
-                        store!();
-                        self.prologue(&linked.code);
-                    }
-                }
-
-                Op::Jump(t) => jump!(t),
-                Op::Loop(t) => {
-                    if !self.may_go_on() || !linked.beat_quietly() {
-                        break;
-                    }
-                    jump!(t);
-                }
-                Op::JumpIfFalse(t) => {
-                    let yes = quick_truth(top!(1));
-                    forget!(1);
-                    if !yes {
-                        jump!(t);
-                    }
-                }
-                Op::JumpIfTrue(t) => {
-                    let yes = quick_truth(top!(1));
-                    forget!(1);
-                    if yes {
-                        jump!(t);
-                    }
-                }
-                Op::AndJump(t) => {
-                    if !quick_truth(top!(1)) {
-                        jump!(t);
-                    }
-                    forget!(1);
-                }
-                Op::OrJump(t) => {
-                    if quick_truth(top!(1)) {
-                        jump!(t);
-                    }
-                    forget!(1);
-                }
-                Op::NullishJump(t) => {
-                    if !top!(1).is_nullish() {
-                        jump!(t);
-                    }
-                    forget!(1);
-                }
-                Op::JumpIfDefined(t) => {
-                    if !top!(1).is_undefined() {
-                        jump!(t);
-                    }
-                    forget!(1);
-                }
-                Op::UnlessLt(t) => unless!(a, b, t, a < b),
-                Op::UnlessLe(t) => unless!(a, b, t, a <= b),
-                Op::UnlessGt(t) => unless!(a, b, t, a > b),
-                Op::UnlessGe(t) => unless!(a, b, t, a >= b),
-                Op::UnlessEq(t) => {
-                    let yes = quick_same(top!(2), top!(1));
-                    forget!(2);
-                    if !yes {
-                        jump!(t);
-                    }
-                }
-                Op::UnlessNe(t) => {
-                    let yes = quick_same(top!(2), top!(1));
-                    forget!(2);
-                    if yes {
-                        jump!(t);
-                    }
-                }
-
-                Op::StrictEq => {
-                    let yes = quick_same(top!(2), top!(1));
-                    forget!(2);
-                    put!(Value::Bool(yes));
-                }
-                Op::StrictNe => {
-                    let yes = quick_same(top!(2), top!(1));
-                    forget!(2);
-                    put!(Value::Bool(!yes));
-                }
-                Op::Eq => {
-                    let Some(yes) = quick_equal(top!(2), top!(1)) else { break };
-                    forget!(2);
-                    put!(Value::Bool(yes));
-                }
-                Op::Ne => {
-                    let Some(yes) = quick_equal(top!(2), top!(1)) else { break };
-                    forget!(2);
-                    put!(Value::Bool(!yes));
-                }
-                Op::Not => {
-                    let yes = quick_truth(top!(1));
-                    forget!(1);
-                    put!(Value::Bool(!yes));
-                }
-                Op::Add => numbers!(a, b, Value::Num(a + b)),
-                Op::Sub => numbers!(a, b, Value::Num(a - b)),
-                Op::Mul => numbers!(a, b, Value::Num(a * b)),
-                Op::Lt => numbers!(a, b, Value::Bool(a < b)),
-                Op::Le => numbers!(a, b, Value::Bool(a <= b)),
-                Op::Gt => numbers!(a, b, Value::Bool(a > b)),
-                Op::Ge => numbers!(a, b, Value::Bool(a >= b)),
-                Op::Div => numbers!(a, b, Value::Num(a / b)),
-                Op::BitAnd => numbers!(a, b, Value::Num(f64::from(to_int32(*a) & to_int32(*b)))),
-                Op::BitOr => numbers!(a, b, Value::Num(f64::from(to_int32(*a) | to_int32(*b)))),
-                Op::BitXor => numbers!(a, b, Value::Num(f64::from(to_int32(*a) ^ to_int32(*b)))),
-                Op::Shl => numbers!(a, b, Value::Num(f64::from(to_int32(*a) << (to_int32(*b) & 31)))),
-                Op::Shr => numbers!(a, b, Value::Num(f64::from(to_int32(*a) >> (to_int32(*b) & 31)))),
-                Op::UShr => numbers!(a, b, Value::Num(f64::from(to_int32(*a) as u32 >> (to_int32(*b) & 31)))),
-                Op::BitNot => {
-                    let Value::Num(n) = (unsafe { &mut *sp.sub(1) }) else { break };
-                    *n = f64::from(!to_int32(*n));
-                }
-                Op::StepUp(i) => {
-                    let Value::Num(n) = (unsafe { &mut *base.add(i as usize) }) else { break };
-                    *n += 1.0;
-                }
-                Op::StepDown(i) => {
-                    let Value::Num(n) = (unsafe { &mut *base.add(i as usize) }) else { break };
-                    *n -= 1.0;
-                }
-                Op::Typeof => {
-                    let v = self.type_name(top!(1));
-                    forget!(1);
-                    put!(v);
-                }
-                Op::Instanceof => {
-                    let Some(yes) = self.quick_instance_of(top!(2), top!(1)) else { break };
-                    forget!(2);
-                    put!(Value::Bool(yes));
-                }
-                Op::ToNumeric => {
-                    let Value::Num(_) = top!(1) else { break };
-                }
-                Op::Step(d) => {
-                    let Value::Num(n) = (unsafe { &mut *sp.sub(1) }) else { break };
-                    *n += f64::from(d);
-                }
-
-                Op::GetGlobal(i) => {
-                    let from = self.global_at(&linked, i);
-                    if from.is_null() {
-                        break;
-                    }
-                    copy!(from);
-                    seen!(sp.sub(1));
-                }
-                Op::GetProp(i) => {
-                    let from = self.cached_at(&linked, i, top!(1));
-                    if from.is_null() {
-                        let Some(v) = self.look_up(&linked, i, top!(1)) else { ask!(i, top!(1), 1) };
-                        if let Value::Str(_) = top!(1) {
-                            linked.heat.note(pc!(), seen::TYPED);
-                        }
-                        forget!(1);
-                        put!(v);
-                    } else {
-                        // Only objects are found there, which need no dropping.
-                        unsafe { Value::copy_to(from, sp.sub(1)) };
-                    }
-                    seen!(sp.sub(1));
-                }
-                Op::GetLocalProp(a, i) => {
-                    let (i, o) = (u32::from(i), unsafe { &*base.add(a as usize) });
-                    let from = self.cached_at(&linked, i, o);
-                    if from.is_null() {
-                        let Some(v) = self.look_up(&linked, i, o) else { ask!(i, o, 0) };
-                        if let Value::Str(_) = o {
-                            linked.heat.note(pc!(), seen::TYPED);
-                        }
-                        put!(v);
-                    } else {
-                        copy!(from);
-                    }
-                    seen!(sp.sub(1));
-                }
-                Op::GetThisProp(i) => {
-                    let o = unsafe { &*base.sub(1) };
-                    let from = self.cached_at(&linked, i, o);
-                    if from.is_null() {
-                        let Some(v) = self.look_up(&linked, i, o) else { ask!(i, o, 0) };
-                        put!(v);
-                    } else {
-                        copy!(from);
-                    }
-                    seen!(sp.sub(1));
-                }
-                Op::GetMethod(i) => {
-                    let from = self.cached_at(&linked, i, top!(1));
-                    if from.is_null() {
-                        if sp == end {
-                            break;
-                        }
-                        let Some(f) = self.look_up(&linked, i, top!(1)) else { break };
-                        if let Value::Str(_) = top!(1) {
-                            linked.heat.note(pc!(), seen::TYPED);
-                        }
-                        unsafe {
-                            sp.write(sp.sub(1).replace(f));
-                            sp = sp.add(1);
-                        }
-                    } else {
-                        let Value::Obj(o) = top!(1) else { break };
-                        let o = *o;
-                        put!(Value::Obj(o));
-                        unsafe { Value::copy_to(from, sp.sub(2)) };
-                    }
-                    seen!(sp.sub(2));
-                }
-                Op::SetProp(i) => {
-                    store!();
-                    if !self.set_cached(&linked, i, self.stack.len()) {
-                        break;
-                    }
-                    unsafe {
-                        // Below it is an object.
-                        sp = sp.sub(1);
-                        Value::move_to(sp, sp.sub(1));
-                    }
-                }
-                Op::GetIndex => {
-                    let (o, Value::Num(key)) = (top!(2), top!(1)) else { break };
-                    if let Value::Obj(o) = o
-                        && let Kind::Array(items) = self.heap.kind(*o)
-                        && let Some(v) = items.get(*key as usize)
-                        && *key as usize as f64 == *key
-                        && !v.is_empty()
-                    {
-                        unsafe {
-                            Value::copy_to(v, sp.sub(2));
-                            sp = sp.sub(1);
-                        }
-                    } else {
-                        let Some(v) = self.element(o, top!(1)) else { break };
-                        if let Value::Obj(o) = o
-                            && let Kind::Typed(t) = self.heap.kind(*o)
-                        {
-                            linked.heat.note_element(pc!(), t.element);
-                        }
-                        forget!(2);
-                        put!(v);
-                    }
-                    seen!(sp.sub(1));
-                }
-                Op::SetIndex => {
-                    if let Value::Obj(o) = top!(3)
-                        && linked.is_warm.get()
-                        && let Kind::Typed(t) = self.heap.kind(*o)
-                    {
-                        linked.heat.note_element(pc!(), t.element);
-                    }
-                    store!();
-                    if !self.set_element(self.stack.len()) {
-                        break;
-                    }
-                    unsafe {
-                        // Below it are an object and a number.
-                        sp = sp.sub(2);
-                        Value::move_to(sp.add(1), sp.sub(1));
-                    }
-                }
-
-                Op::Call(argc) => {
-                    let mut argc = argc as usize;
-                    let at = unsafe { sp.sub(argc + 2) };
-                    let Value::Obj(f) = (unsafe { &*at }) else { break };
-                    let mut f = *f;
-                    let mut kind = self.heap.kind(f);
-                    let mut is_call = false;
-                    if let Kind::Native(n) = kind {
-                        if n.realm != self.realm || self.nested > self.limits.native {
-                            break;
-                        }
-                        is_call = std::ptr::fn_addr_eq(n.f, crate::builtins::function::CALL);
-                        if !is_call {
-                            let is_apply = std::ptr::fn_addr_eq(n.f, crate::builtins::function::APPLY);
-                            let n = unsafe { at.offset_from(start) as usize };
-                            store!();
-                            if is_apply || self.realms.len() > 1 && self.abroad(n, argc).is_some() {
-                                break;
-                            }
-                            if linked.is_warm.get() && linked.heat.note_call(pc!(), f, &self.heap) {
-                                self.heap.keep(f);
-                            }
-                            self.pc = pc!() + 1;
-                            let r = self.run_built_in(f, n, argc, None);
-                            // It may need a bigger stack.
-                            start = self.stack.as_mut_ptr();
-                            let room = self.stack.capacity().min(self.limits.stack);
-                            end = unsafe { start.add(room.max(self.stack.len())) };
-                            base = unsafe { start.add(self.base) };
-                            sp = unsafe { start.add(self.stack.len()) };
-                            let v = r?;
-                            put!(v);
-                            seen!(sp.sub(1));
-                            ip = unsafe { ip.add(1) };
-                            continue;
-                        }
-                        // `g.call(…)`: what `g` needs is one place further up.
-                        let Value::Obj(g) = (unsafe { &*at.add(1) }) else { break };
-                        if argc == 0 {
-                            break;
-                        }
-                        kind = self.heap.kind(*g);
-                        if !matches!(kind, Kind::Function(_)) {
-                            break;
-                        }
-                        f = *g;
-                    }
-                    let Kind::Function(c) = kind else { break };
-                    let Some(l) = c.linked() else { break };
-                    let first = c.captures.as_ptr().cast();
-                    if !may_enter!(l, at, unsafe { &*at.add(1 + usize::from(is_call)) }) {
-                        break;
-                    }
-                    if linked.is_warm.get() {
-                        let Value::Obj(f) = (unsafe { &*at }) else { break };
-                        if linked.heat.note_call(pc!(), *f, &self.heap) {
-                            self.heap.keep(*f);
-                        }
-                    }
-                    if is_call {
-                        unsafe {
-                            std::ptr::copy(at.add(1), at, argc + 1);
-                            sp = sp.sub(1);
-                        }
-                        argc -= 1;
-                    }
-                    enter!(f, l, first, at, argc);
-                }
-                Op::Return | Op::ReturnUndefined => {
-                    let n = self.frames.len();
-                    if n <= stop + 1 || n < 2 {
-                        break;
-                    }
-                    let (frame, caller) = (&self.frames[n - 1], &self.frames[n - 2]);
-                    if frame.new_target.is_some() || frame.generator.is_some() || frame.args.is_some() {
-                        break;
-                    }
-                    let (code, pc, below, f) = (caller.code, caller.pc, caller.base, caller.function);
-                    let Kind::Function(c) = self.heap.kind(f) else { break };
-                    let first = c.captures.as_ptr().cast();
-                    let v = if matches!(unsafe { *ip }, Op::Return) {
-                        unsafe {
-                            sp = sp.sub(1);
-                            sp.read()
-                        }
-                    } else {
-                        Value::Undefined
-                    };
-                    let to = unsafe { base.sub(2) };
-                    while sp > to {
-                        forget!(1);
-                    }
-                    self.frames.pop();
-                    unsafe {
-                        sp.write(v);
-                        sp = sp.add(1);
-                        base = start.add(below);
-                    }
-                    self.base = below;
-                    (linked, upper, ops) = (code, first, code.ops);
-                    // The call comes just before.
-                    ip = unsafe { ops.add(pc - usize::from(pc > 0)) };
-                    if pc == 0 {
-                        continue;
-                    }
-                    seen!(sp.sub(1));
-                }
-                _ => break,
+            now.run(ALL[usize::from(now.ip.cast::<u8>().read())]);
+            while cfg!(debug_assertions)
+                && let Some(now) = self.quick.next.take()
+            {
+                now.run(ALL[usize::from(now.ip.cast::<u8>().read())]);
             }
-            ip = unsafe { ip.add(1) };
         }
-        self.pc = pc!();
-        store!();
-        (*code, *captures) = (linked, upper);
-        Ok(())
+        if let Some((c, u)) = self.quick.left.take() {
+            (*code, *captures) = (c, u);
+        }
+        self.quick.error.take().map_or(Ok(()), Err)
+    }
+
+    /// Notes how much room there is.
+    #[inline(always)]
+    fn set_quick_end(&mut self) {
+        let room = self.stack.capacity().min(self.limits.stack).max(self.stack.len());
+        self.quick.end = self.stack.as_ptr() as usize + room * size_of::<Value>();
     }
 
     /// Whether there is nothing else to do between two instructions, such as
