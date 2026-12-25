@@ -96,6 +96,8 @@ macro_rules! instructions {
             Op::GetMethod(0) => get_method, Op::SetProp(0) => set_prop, Op::GetIndex => get_index,
             Op::SetIndex => set_index, Op::In => is_in, Op::BaseKey => base_key,
             Op::GetGlobalOrUndefined(0) => get_global_or_undefined, Op::EndFinally(0) => end_finally,
+            Op::WithFind(0) => with_find, Op::GetWith(0) => get_with, Op::Iterate => iterate,
+            Op::IterNext(0) => iter_next, Op::IterClose => iter_close,
             Op::Rot3 => rot3, Op::Rot4 => rot4, Op::ToNumber => numeric2, Op::New(0) => make_new, Op::Call(0) => call, Op::Return => give_back,
             Op::ReturnUndefined => give_nothing;
             prepare, finish, finish_with, miss_prop, miss_local_prop, miss_this_prop, miss_method, other_index, set_other_index, miss_set_prop, add_other, call_rest, end_new, end_new_with, call_native, call_through
@@ -1299,6 +1301,88 @@ impl Now {
             self.forget(2);
             v.put(self.sp);
             self.sp = self.sp.add(1);
+            Next
+        }
+    }
+
+    /// `o → o bool`: whether a name inside of `with (o)` means a property.
+    unsafe fn with_find(&mut self) -> Then {
+        unsafe {
+            operands!(self, WithFind(i));
+            let Value::Obj(o) = *self.top(1) else { return Leave };
+            let (vm, key) = (self.vm(), self.code().places[i as usize].key);
+            let Some(found) = vm.has_quickly(o, key) else { return Leave };
+            if found && vm.has_quickly(o, crate::realm::k::UNSCOPABLES) != Some(false) {
+                return Leave;
+            }
+            self.push(Value::Bool(found))
+        }
+    }
+
+    unsafe fn get_with(&mut self) -> Then {
+        unsafe {
+            operands!(self, GetWith(i));
+            let Value::Obj(o) = *self.top(1) else { return Leave };
+            let (vm, key) = (self.vm(), self.code().places[i as usize].key);
+            if vm.has_quickly(o, key) != Some(true) {
+                return Leave;
+            }
+            let from = vm.place_of(o, key);
+            if from.is_null() {
+                return Leave;
+            }
+            Value::copy_to(from, self.sp.sub(1));
+            Next
+        }
+    }
+
+    // ---- Lists ----
+
+    unsafe fn iterate(&mut self) -> Then {
+        unsafe {
+            let Value::Obj(o) = *self.top(1) else { return Leave };
+            if self.is_at_end() || !self.vm().is_plain_list(o) {
+                return Leave;
+            }
+            self.seen(&Value::Num(0.0));
+            self.push(Value::Num(0.0))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn iter_next(&mut self) -> Then {
+        unsafe {
+            operands!(self, IterNext(t));
+            if self.is_at_end() {
+                return Leave;
+            }
+            if !matches!(self.top(1), Value::Num(_)) {
+                self.code().heat.note(self.pc(), seen::TYPED);
+            }
+            self.store();
+            let vm = self.vm();
+            match vm.array_step(vm.stack.len()) {
+                Some(Some(v)) => {
+                    self.seen(&v);
+                    self.push(v)
+                }
+                Some(None) => {
+                    self.instead(1, Value::Undefined);
+                    self.jump_to(t)
+                }
+                None if self.top(1).is_undefined() => self.jump_to(t),
+                None => Leave,
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn iter_close(&mut self) -> Then {
+        unsafe {
+            if !matches!(self.top(1), Value::Undefined) {
+                return Leave;
+            }
+            self.forget(2);
             Next
         }
     }
