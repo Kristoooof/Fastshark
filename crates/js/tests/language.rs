@@ -1333,3 +1333,38 @@ fn worlds_end_with_their_last_object() {
     let seen = run_there(&mut vm, "w.a + 1");
     assert_eq!(vm.display(&seen), "3");
 }
+
+/// What was found in prototypes is remembered. Whatever makes it wrong has to
+/// be noticed, and in loops also by machine code.
+#[test]
+fn inherited_properties_that_change() {
+    let out = run(r#"
+        const log = [];
+        function look(o) { let n = 0; for (let i = 0; i < 9000; i++) n = o.what; return n; }
+        class A {} class B extends A {} class C extends B {}
+        const c = new C();
+        log.push(look(c)); A.prototype.what = 1; log.push(look(c)); B.prototype.what = 2; log.push(look(c));
+        c.what = 3; log.push(look(c)); delete c.what; log.push(look(c)); delete B.prototype.what; log.push(look(c));
+        Object.setPrototypeOf(B.prototype, { what: 4 }); log.push(look(c));
+        Object.defineProperty(C.prototype, 'what', { get() { return 5; }, configurable: true }); log.push(look(c));
+        Object.setPrototypeOf(C.prototype, null); delete C.prototype.what; log.push(look(c));
+        Object.prototype.what = 6; log.push(look({})); delete Object.prototype.what; log.push(look({}));
+        // A setter that turns up above objects which got the property as a new one.
+        class S {} let set = 0;
+        const make = () => { const s = new S(); s.late = 1; return Object.hasOwn(s, 'late'); };
+        for (let i = 0; i < 9000; i++) make();
+        log.push(make()); Object.defineProperty(S.prototype, 'late', { set() { set++; } }); log.push(make(), set);
+        // A variable that comes later, and one that hides an inherited one.
+        const known = () => typeof later; log.push(known()); globalThis.later = 1; log.push(known());
+        const own = () => { try { return toString.call([]); } catch (e) { return e.name; } };
+        log.push(own()); globalThis.toString = { call: () => 'mine' }; log.push(own());
+        // Methods with names that were already asked for in vain, between those that were not.
+        class M {} const m = new M(); const asks = () => [m.a, m.b, m.z && 1].join();
+        for (let i = 0; i < 300; i++) { asks(); M.prototype['x' + i] = i; }
+        M.prototype.b = 2; log.push(asks()); M.prototype.z = () => 1; log.push(asks(), m.x299);
+        const at = new M(), third = () => at[3];
+        log.push(third()); M.prototype[3] = 'three'; log.push(third());
+        log.join('|')
+    "#);
+    assert_eq!(out, "|1|2|3|2|1|4|5||6||true|false|1|undefined|number|[object Array]|mine|,2,|,2,1|299||three");
+}

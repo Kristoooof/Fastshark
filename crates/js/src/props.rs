@@ -953,6 +953,9 @@ impl Vm {
     /// where it is.
     fn find_place(&mut self, o: Obj, key: Key) -> Option<Site> {
         let site = self.search_place(o, key)?;
+        if site.holder != u32::MAX {
+            self.heap.seek(key);
+        }
         self.places[place(site.shape, key)] = Place { key, site };
         Some(site)
     }
@@ -1283,6 +1286,9 @@ impl Vm {
                     return Ok(());
                 }
                 let holder = if added { after } else { u32::MAX };
+                if added {
+                    self.heap.seek(key);
+                }
                 linked.sites[i as usize].set(Site { shape, generation, epoch, holder, slot: slot as u32 });
             }
         }

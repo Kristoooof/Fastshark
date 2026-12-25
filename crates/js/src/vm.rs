@@ -359,6 +359,7 @@ fn new_world(heap: &mut Heap) -> (Vec<Obj>, Obj) {
     }
     let global = heap.alloc(Some(object), Kind::Global);
     protos.iter().for_each(|p| heap.make_unique(*p));
+    protos.iter().for_each(|p| heap.mark_core(*p));
     heap.make_unique(global);
     (protos, global)
 }

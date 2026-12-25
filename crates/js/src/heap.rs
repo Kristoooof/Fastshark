@@ -131,6 +131,8 @@ pub struct Object {
     pub frozen: bool,
     /// Other objects inherit from it, so changes affect cached lookups.
     is_proto: bool,
+    /// One of the built-in prototypes, of which more is remembered.
+    is_core: bool,
     /// The name, length and prototype of a function that nobody asked for yet.
     pub lazy: bool,
     /// A list underneath, but `Array.isArray` must not say so.
@@ -250,6 +252,8 @@ pub struct Heap {
     pub atoms: Atoms,
     /// Changes whenever an inherited property might be found elsewhere.
     pub epoch: u32,
+    /// One bit for each key, see `seek`.
+    sought: Vec<u64>,
     /// Number of collections; shapes get new numbers afterwards.
     pub generation: u32,
     /// Bytes allocated since the last collection, roughly.
@@ -332,6 +336,7 @@ impl Heap {
             roots: HashMap::default(),
             atoms,
             epoch: 0,
+            sought: Vec::new(),
             generation: 1,
             debt: 0,
             grown: 0,
@@ -406,7 +411,7 @@ impl Heap {
         self.objects[a.0 as usize].as_mut().into_iter().for_each(|o| o.age = y);
         self.objects[b.0 as usize].as_mut().into_iter().for_each(|o| o.age = x);
         self.kept.extend([a, b]);
-        self.epoch = self.epoch.wrapping_add(1);
+        self.next_epoch();
     }
 
     #[inline(always)]
@@ -458,6 +463,7 @@ impl Heap {
             (&raw mut (*to).sealed).write(false);
             (&raw mut (*to).frozen).write(false);
             (&raw mut (*to).is_proto).write(false);
+            (&raw mut (*to).is_core).write(false);
             (&raw mut (*to).lazy).write(false);
             (&raw mut (*to).disguised).write(false);
             (&raw mut (*to).marked).write(false);
@@ -704,7 +710,8 @@ impl Heap {
         if self.proto(o) == proto {
             return;
         }
-        self.epoch = self.epoch.wrapping_add(1);
+        // Whoever has its shape gets another one below.
+        self.changed(o);
         if let Some(p) = proto {
             self.become_proto(p);
         }
@@ -746,8 +753,38 @@ impl Heap {
 
     fn changed(&mut self, o: Obj) {
         if self.get(o).is_proto {
-            self.epoch = self.epoch.wrapping_add(1);
+            self.next_epoch();
         }
+    }
+
+    /// Nothing that was found in prototypes, or not found, counts any more.
+    fn next_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.sought.fill(0);
+    }
+
+    /// Somebody remembers that an object does not have this itself, for the
+    /// rest of the epoch.
+    pub fn seek(&mut self, key: Key) {
+        if key.as_index().is_some() {
+            return; // these always count
+        }
+        let n = key.number() as usize;
+        if n / 64 >= self.sought.len() {
+            self.sought.resize((n / 64 + 1).next_power_of_two(), 0);
+        }
+        self.sought[n / 64] |= 1 << (n % 64);
+    }
+
+    fn is_sought(&self, key: Key) -> bool {
+        let n = key.number() as usize;
+        key.as_index().is_some() || self.sought.get(n / 64).is_some_and(|w| w >> (n % 64) & 1 == 1)
+    }
+
+    /// From now on everything that is added here counts as sought.
+    pub fn mark_core(&mut self, o: Obj) {
+        self.become_proto(o);
+        self.get_mut(o).is_core = true;
     }
 
     // ---- Named properties, without the special cases of arrays and others ----
@@ -831,13 +868,15 @@ impl Heap {
                     return;
                 }
                 None if object.slots.len() < MAX_SHAPED || matches!(object.kind, Kind::Global) => {
-                    let old = object.shape;
-                    let shape = self.extend(old, key, flags);
-                    self.changed(o);
-                    if shape == old {
-                        // Somebody may remember that it did not have this.
-                        self.epoch = self.epoch.wrapping_add(1);
+                    let (old, is_core) = (object.shape, object.is_core);
+                    let is_shared = object.is_proto || self.shape(old).unique;
+                    // Pages add thousands of methods to their prototypes. That
+                    // only matters where somebody remembers not to have found
+                    // one, or one further up.
+                    if is_core || is_shared && self.is_sought(key) {
+                        self.next_epoch();
                     }
+                    let shape = self.extend(old, key, flags);
                     self.debt += size_of::<Value>();
                     let object = self.get_mut(o);
                     object.shape = shape;
