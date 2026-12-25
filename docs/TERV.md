@@ -416,6 +416,30 @@ Kipróbálva, elvetve: profilvezérelt fordítás (PGO, 1–2%), nagyobb küszö
 - A Chromium ugyanezen az oldalon szemétgyűjtésre 0,05, függvények fordítására 0,34, stílusra 0,2 másodpercet költ; nálunk
   az első kettő kb. 0,6–0,6. **Hátravan:** ezek, a hívások, az objektumok készítése, és egy olcsó első gépi kód.
 
+### 9/e. Összehasonlító mérés: Fastshark, Chromium, Firefox
+
+Processzoridő ezredmásodpercben az oldal fő szálán, 12–13 másodperc alatt, a YouTube videóoldala, a Twitch és a Steam
+kezdőlapjának átlaga (két futás; a Reddit ellenőrző lapot adott, ezért kimaradt). A miénk mérésre fordított változat, a
+kiadott kb. 15–20%-kal gyorsabb.
+
+| Munka | Fastshark | Chromium | Firefox | Fastshark / Chromium |
+|---|---|---|---|---|
+| Szkriptek futása, beépített függvényekkel | 4403 | 1049 | 1311 | 4,2 |
+| Elrendezés | 527 | 124 | 188 | 4,2 |
+| Stílus | 523 | 161 | 118 | 3,3 |
+| Szemétgyűjtés | 416 | 75 | 164 | 5,6 |
+| Függvények fordítása | 596 | 280 | 221 | 2,1 |
+| Gépi kód készítése a fő szálon | 334 | 44 | 97 | 7,5 |
+| Minden más szál és folyamat | 6300 | 4500 | 10500 | 1,4 |
+
+Az egész böngésző memóriája 269, 436 és 757 MB, a teljes processzorideje 13,3, 7,1 és 13,9 másodperc.
+
+- **Kész:** a színátmenetek képpontonkénti színkeverése a rajzolás idejének kb. 90%-át vitte a YouTube-on; most előre
+  kiszámolt táblából jön.
+- Sorban: a JIT-szál (a Twitchen 2,7 másodperc) helyett olcsó első gépi kód, ahogy a V8 (Sparkplug) és a Firefox (Baseline)
+  teszi; a méretkérések (`getBoundingClientRect`, `clientWidth`) által kikényszerített stílus és elrendezés; a
+  szemétgyűjtés; a függvények fordítása.
+
 ### 10. Videó II.: minden formátum
 AV1, 10 bites VP9 és HDR (a képernyőhöz igazított színekkel), MP3, FLAC, WAV és Ogg (Opus, Vorbis).
 **Feltétel:** minden formátum próbafájlja végigmegy és tekerhető, a hibás fájlok próbája egyiknél sem okoz összeomlást, és

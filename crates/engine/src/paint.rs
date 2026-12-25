@@ -1837,9 +1837,17 @@ impl Pass<'_> {
 
 /// A gradient prepared for one box.
 struct Ramp {
+    /// Where the box is. Everything else is seen from there, so that the same
+    /// pixel of a box gets the same colour wherever that is painted.
+    origin: (i32, i32),
     kind: RampKind,
     repeating: bool,
     stops: Vec<(f32, Color)>,
+    /// The colours from the first stop to the last in small steps, and how
+    /// many there are for a distance of 1. Mixing colours for every pixel
+    /// takes many times as long.
+    table: Vec<Color>,
+    steps: f32,
 }
 
 enum RampKind {
@@ -1867,7 +1875,7 @@ impl Ramp {
                     _ => (0.0, 1.0),
                 };
                 let length = ((w * dx).abs() + (h * dy).abs()).max(1.0);
-                let (cx, cy) = (r.x0 as f32 + w / 2.0, r.y0 as f32 + h / 2.0);
+                let (cx, cy) = (w / 2.0, h / 2.0);
                 (RampKind::Linear { dir: (dx, dy), start: cx * dx + cy * dy - length / 2.0, length }, length)
             }
             Shape::Radial { circle, extent, center } => {
@@ -1888,12 +1896,11 @@ impl Ramp {
                     (Extent::ClosestCorner, false) => (near_x * root, near_y * root),
                     (Extent::FarthestCorner, false) => (far_x * root, far_y * root),
                 };
-                let center = (r.x0 as f32 + cx, r.y0 as f32 + cy);
-                (RampKind::Radial { center, radius: (rx.max(0.01), ry.max(0.01)) }, rx)
+                (RampKind::Radial { center: (cx, cy), radius: (rx.max(0.01), ry.max(0.01)) }, rx)
             }
             Shape::Conic { from, center } => {
                 let (cx, cy) = place(center);
-                (RampKind::Conic { center: (r.x0 as f32 + cx, r.y0 as f32 + cy), from: *from }, 1.0)
+                (RampKind::Conic { center: (cx, cy), from: *from }, 1.0)
             }
         };
         let css_length = (length / scale).max(0.01);
@@ -1912,11 +1919,21 @@ impl Ramp {
             let p = p.max(stops.last().map_or(f32::NEG_INFINITY, |s| s.0));
             stops.push((p, g.stops[i].0.unwrap_or(current).with_opacity(opacity)));
         }
-        Ramp { kind, repeating: g.repeating, stops }
+        let origin = (r.x0, r.y0);
+        let mut ramp = Ramp { origin, kind, repeating: g.repeating, stops, table: Vec::new(), steps: 0.0 };
+        let span = ramp.stops[last].0 - ramp.stops[0].0;
+        // Finer than the pixels, so that hard edges stay where they are.
+        let count = (length * span * 4.0).clamp(1024.0, 16384.0);
+        if span > 0.0 && f64::from(w) * f64::from(h) > f64::from(count) {
+            ramp.steps = count / span;
+            ramp.table =
+                (0..count as u32).map(|i| ramp.mixed(ramp.stops[0].0 + (i as f32 + 0.5) / ramp.steps)).collect();
+        }
+        ramp
     }
 
     fn at(&self, x: i32, y: i32) -> Color {
-        let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+        let (x, y) = ((x - self.origin.0) as f32 + 0.5, (y - self.origin.1) as f32 + 0.5);
         let mut t = match &self.kind {
             RampKind::Linear { dir, start, length } => (x * dir.0 + y * dir.1 - start) / length,
             RampKind::Radial { center, radius } => {
@@ -1932,6 +1949,15 @@ impl Ramp {
         if self.repeating && last > first {
             t = first + (t - first).rem_euclid(last - first);
         }
+        if t >= first && t < last && !self.table.is_empty() {
+            let i = ((t - first) * self.steps) as usize;
+            return self.table[i.min(self.table.len() - 1)];
+        }
+        self.mixed(t)
+    }
+
+    /// The colour at this place between the stops.
+    fn mixed(&self, t: f32) -> Color {
         let i = self.stops.partition_point(|s| s.0 <= t);
         if i == 0 {
             return self.stops[0].1;
@@ -2039,5 +2065,24 @@ mod tests {
         assert_eq!(r.at(0, 0).0 & 0xFF, 0);
         assert_eq!(r.at(255, 0).0 & 0xFF, 255);
         assert_eq!(r.at(128, 0).0 & 0xFF, 128);
+    }
+
+    #[test]
+    fn gradients_from_a_table_look_the_same() {
+        let c = [Some(Color(0xFFFF_2040)), Some(Color(0x2000_FF80)), Some(Color::BLACK), Some(Color::WHITE)];
+        let at = |p: f32| Some(Lp::Linear { px: 0.0, pct: p });
+        // The last two make a hard edge.
+        let stops = vec![(c[0], at(0.0)), (c[1], at(40.0)), (c[2], at(40.0)), (c[3], at(100.0))];
+        for (angle, repeating) in [(90.0, false), (37.0, true), (180.0, false)] {
+            let g = Gradient { shape: Shape::Angle(angle), repeating, stops: stops.clone() };
+            let r = Ramp::new(&g, Rect::new(0, 0, 700, 300), Color::BLACK, 1.0, 1.0);
+            assert!(!r.table.is_empty());
+            let exact = Ramp { table: Vec::new(), ..Ramp::new(&g, Rect::new(0, 0, 700, 300), Color::BLACK, 1.0, 1.0) };
+            let off = |a: Color, b: Color| (0..4).any(|i| (a.0 >> (i * 8) & 255).abs_diff(b.0 >> (i * 8) & 255) > 2);
+            let all = (0..300).flat_map(|y| (0..700).map(move |x| (x, y)));
+            let bad = all.filter(|(x, y)| off(r.at(*x, *y), exact.at(*x, *y))).count();
+            // Only right at an edge.
+            assert!(bad < 700, "{bad} pixels at {angle}");
+        }
     }
 }
