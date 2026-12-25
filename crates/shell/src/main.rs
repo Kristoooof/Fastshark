@@ -146,6 +146,8 @@ fn run() -> Result<(), String> {
         if urls.is_empty() {
             return Err("hiányzik a megnyitandó cím".into());
         }
+        // Only if asked for: measurements must not depend on earlier ones.
+        let _kept = args.profile.map(|d| profile::Profile::open(d, &mut engine)).transpose()?;
         return match (args.screenshot, args.bench) {
             (Some(path), _) => headless::screenshot(engine, &urls[0], &path, &page),
             (_, n) => headless::bench(engine, &urls, n.unwrap_or(1).max(1), &page),

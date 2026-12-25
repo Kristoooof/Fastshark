@@ -196,7 +196,8 @@ mod tests {
         // Short functions are compiled at once.
         let long = "let x = [1, 2, 3].map(v => v + 1);".repeat(300).replace("let x", "globalThis.x");
         let inner = format!("function d(){{{long}}}");
-        let text = format!("function a(){{{inner};{long};return d}} function b(){{{long}}} function c(){{{long}}} a()()");
+        let text =
+            format!("function a(){{{inner};{long};return d}} function b(){{{long}}} function c(){{{long}}} a()()");
         let compiled = || crate::script::load::compile("x", &text, false).expect("code");
         let (first, second) = (compiled(), compiled());
         let mut vm = fastshark_js::vm::Vm::new();
