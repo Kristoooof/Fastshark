@@ -147,9 +147,11 @@ mod tests {
         p.copy_part(1, &mut out, 5, area, Rect { x0: 9, y0: -9, x1: 99, y1: 99 });
         assert!(Picture::new(1, 0, 5).is_none() && Picture::new(1, 100_000, 100_000).is_none());
     }
+
     #[test]
     fn halves() {
-        let shared = os::Memory::new(bytes(4, 3).expect("size")).expect("memory");
+        // Only a site may write, see `Memory::open`.
+        let shared = os::Memory::both(bytes(4, 3).expect("size")).expect("memory");
         let mut p =
             Paper { memory: shared, id: 1, width: 4, height: 3, next: 0, stale: Default::default(), drawn: false };
         let mut wanted = [0u32; 12];
