@@ -1815,6 +1815,7 @@ pub fn attach_shadow(vm: &mut Vm, c: Call) -> Res {
     w.touch(id);
     // What was shown so far is gone, unless there will be slots for it.
     w.dirty.trees.insert(id);
+    w.dirty.moved = true;
     w.touched.insert(id);
     Ok(wrap(vm, root))
 }

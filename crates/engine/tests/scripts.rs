@@ -365,6 +365,56 @@ fn restyling_finds_everything() {
     assert_eq!(console(&html), ["true"]);
 }
 
+/// The same with trees of their own, the focus and what is around it.
+#[test]
+fn restyling_in_trees() {
+    let html = r##"<!doctype html><title>t</title><style>
+        :has(.a) > .b { color: red } section:has(p) i { color: blue } :has(> .c:not(.d)) .a { margin: 1px } div:has(.a .b) { padding: 1px }
+        .a:focus-within .b { width: 40px } .c:focus + .d { height: 9px } :focus-within > p { color: green } .b:has(:focus) i { color: pink }
+        :has([data-k]) .c { letter-spacing: 1px } :has(:is(.d, .e)) > i { color: teal } x-y:has(.a)::part(q) { width: 7px } .n { display: none }
+        div:has(p:empty) { border: 1px solid } :not(:focus-within) > .e { width: 30px } section:has(.a, i) .d { top: 1px } :has(+ .e) { left: 1px }
+        </style><body><div id=r></div><script>
+        let seed = 11;
+        const rnd = n => (seed = seed * 1103515245 + 12345 & 0x7fffffff, (seed >> 8) % n);
+        const pick = a => a[rnd(a.length)], names = ['a', 'b', 'c', 'd', 'e', 'n'];
+        const css = ':host(:focus-within) .a { color: red } :host(:has(.a)) i { width: 5px } :host(.b) ::slotted(.c) { color: lime } .a:has(.b) p { color: navy } :host(:focus) { height: 3px } slot:focus-within { color: gold } ::slotted(:focus) { width: 8px } :host { display: block }';
+        const make = depth => {
+          const e = document.createElement(pick(['div', 'p', 'section', 'i', 'button', 'x-y', 'x-y']));
+          for (let i = rnd(3); i > 0; i--) e.classList.add(pick(names));
+          if (rnd(3) == 0) e.tabIndex = 0;
+          if (rnd(4) == 0) e.slot = pick(['s', 't']);
+          if (depth < 4) for (let i = rnd(4); i > 0; i--) e.append(make(depth + 1));
+          if (e.localName == 'x-y') {
+            const t = e.attachShadow({ mode: 'open' });
+            t.innerHTML = '<style>' + css + '</style><i part=q>1</i><slot name=s></slot>' + (rnd(2) ? '<slot></slot>' : '');
+            if (depth < 3) t.append(make(depth + 2));
+          }
+          return e;
+        };
+        for (let i = 0; i < 6; i++) r.append(make(0));
+        const every = (n = r, out = []) => { for (const e of n.children) { out.push(e); every(e, out); if (e.shadowRoot) every(e.shadowRoot, out); } return out; };
+        for (let i = 0; i < 500; i++) {
+          const all = every(), e = pick(all), o = pick(all);
+          if (!e) { r.append(make(0)); continue }
+          switch (rnd(12)) {
+            case 0: case 1: e.classList.toggle(pick(names)); break;
+            case 2: case 3: case 4: rnd(4) ? e.focus() : document.activeElement?.blur(); break;
+            case 5: if (all.length < 300) e.append(make(2)); break;
+            case 6: if (all.length > 60) e.remove(); break;
+            case 7: e.slot = pick(['', 's', 't']); break;
+            case 8: if (!e.contains(o) && !o.contains(e) && !every({ children: [e] }).includes(o)) o.append(e); break;
+            case 9: rnd(2) ? e.dataset.k = 1 : delete e.dataset.k; break;
+            case 10: if (all.length < 300) e.before(make(3)); break;
+            case 11: e.shadowRoot && rnd(2) ? e.shadowRoot.lastChild.remove() : e.append('t'); break;
+          }
+          if (rnd(3)) r.offsetHeight;
+        }
+        console.log(r.offsetHeight > 0);
+        console.log('finished');
+        </script>"##;
+    assert_eq!(console(html), ["true"]);
+}
+
 /// Nodes that are new and not in the document yet, when somebody measures.
 #[test]
 fn loose_nodes_do_not_matter() {

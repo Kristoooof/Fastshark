@@ -530,7 +530,13 @@ impl StyleTree {
     pub fn compare(&self, whole: &StyleTree, doc: &Document) {
         let name = |n: NodeId| format!("{n:?} {:?} {:?}", doc.tag(n), doc.attrs(n).collect::<Vec<_>>());
         for n in (0..doc.len() as u32).map(NodeId) {
-            assert!(self.get(n) == whole.get(n), "style of {}", name(n));
+            if self.get(n) != whole.get(n) {
+                let (a, b) = (format!("{:?}", self.get(n)), format!("{:?}", whole.get(n)));
+                let at = a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count().saturating_sub(40);
+                let part = |s: &str| s.chars().skip(at).take(90).collect::<String>();
+                panic!("style of {}: {:?} should be {:?}", name(n), part(&a), part(&b));
+            }
+            assert_eq!(self.flat.slot_of(n), whole.flat.slot_of(n), "slot of {}", name(n));
             for p in [Pseudo::Before, Pseudo::After] {
                 assert!(self.pseudo(n, p) == whole.pseudo(n, p), "{p:?} of {}", name(n));
                 assert_eq!(self.generated(n, p), whole.generated(n, p), "text at {}", name(n));
@@ -722,6 +728,8 @@ pub struct Dirty {
     pub gone: HashSet<NodeId>,
     /// Only time has passed for these.
     pub moving: HashSet<motion::Key>,
+    /// Nodes came or went, or lie in other slots.
+    pub moved: bool,
 }
 
 impl Dirty {
@@ -880,8 +888,15 @@ pub fn update(
     if dirty.all || tree.has_counters {
         return None;
     }
+    if dirty.is_clean() && !dirty.moved {
+        return Some(Vec::new());
+    }
     let sheets = Sheets::new(scopes);
-    let flat = if doc.has_shadows() { Flat::new(doc) } else { Flat::default() };
+    let flat = match doc.has_shadows() {
+        true if dirty.moved => Flat::new(doc),
+        true => std::mem::take(&mut tree.flat),
+        false => Flat::default(),
+    };
     let root = doc.children(Document::ROOT).find(|n| doc.is_element(*n))?;
     let (mut c, root_parent) = sheets.cascade(scopes, doc, &flat, viewport, state);
     c.rem = tree.get(root)?.font_size;

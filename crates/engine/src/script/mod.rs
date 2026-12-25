@@ -480,6 +480,8 @@ pub(crate) struct World {
     last: Option<Last>,
     /// What may look different since then.
     dirty: Dirty,
+    /// Names of the elements that came or went since then.
+    came: crate::fast::HashSet<u64>,
     /// Elements with other content or attributes since the last layout.
     touched: HashSet<NodeId>,
     /// How often somebody wanted to know the size of something since the last
@@ -695,6 +697,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         styles: None,
         last: None,
         dirty: Dirty::default(),
+        came: Default::default(),
         touched: HashSet::new(),
         asked: 0,
         rearranged: Default::default(),
@@ -1126,7 +1129,10 @@ impl World {
     fn slots_changed(&mut self, host: NodeId) {
         let Some(root) = self.doc().shadow_root(host) else { return };
         let doc = self.dom.doc.clone();
+        self.dirty.moved = true;
         self.dirty.trees.insert(host);
+        // Some may not be shown any more, because no slot has them.
+        self.dirty.nodes.extend(doc.children(host));
         self.touched.insert(host);
         self.touched.extend(doc.descendants(root).filter(|n| doc.tag(*n) == Some("slot")));
         if !self.slotted.contains(&host) {

@@ -145,6 +145,9 @@ struct Anchor {
     is_host: bool,
     /// What it looks for.
     features: HashSet<u64>,
+    /// Only something with one of these can change whether it matches by coming
+    /// or going.
+    is_strict: bool,
 }
 
 impl Traits {
@@ -163,6 +166,10 @@ impl Traits {
 
     pub fn of(&self, feature: u64) -> u8 {
         self.reach.get(&feature).copied().unwrap_or(0)
+    }
+
+    pub fn has_anchors(&self) -> bool {
+        !self.anchors.is_empty()
     }
 
     pub fn depends_on_place(&self) -> bool {
@@ -217,16 +224,21 @@ impl Traits {
     }
 
     /// Elements whose `:has()` may look at one of `ids`, with the reach of each.
-    /// With a feature only those that look for it.
-    pub fn around(&self, doc: &Document, ids: &[NodeId], feature: Option<u64>) -> Vec<(NodeId, u8)> {
+    /// `features` are what has changed there, or what has come or gone.
+    pub fn around(&self, doc: &Document, ids: &[NodeId], features: Changed) -> Vec<(NodeId, u8)> {
         let (mut out, state) = (Vec::new(), State::default());
-        if self.anchors.is_empty() {
+        let is_wanted = |a: &Anchor| match features {
+            Changed::Feature(f) => a.features.contains(&f),
+            Changed::Nodes(all) => !a.is_strict || a.features.iter().any(|f| all.contains(f)),
+        };
+        let wanted: Vec<bool> = self.anchors.iter().map(is_wanted).collect();
+        if !wanted.contains(&true) {
             return out;
         }
         let mut look = |n: NodeId, places: &Places| {
             let mut test = |l: &Vec<u32>| {
-                for a in l.iter().map(|i| &self.anchors[*i as usize]) {
-                    if feature.is_none_or(|f| a.features.contains(&f)) && a.like.may_be(doc, n, &state) {
+                for a in l.iter().filter(|i| wanted[**i as usize]).map(|i| &self.anchors[*i as usize]) {
+                    if (!a.is_host || doc.shadow_root(n).is_some()) && a.like.may_be(doc, n, &state) {
                         out.push((n, a.reach));
                     }
                 }
@@ -301,6 +313,26 @@ impl Names {
 
     fn has<const N: usize>(&self, all: &[u16; N]) -> bool {
         all.iter().all(|n| *n == NOTHING || self.0[*n as usize / 64] >> (n % 64) & 1 == 1)
+    }
+}
+
+fn is_beside_of(c: &Combinator) -> bool {
+    matches!(c, Combinator::NextSibling | Combinator::LaterSibling)
+}
+
+/// See `Traits::around`.
+#[derive(Clone, Copy)]
+pub enum Changed<'a> {
+    Feature(u64),
+    /// Everything that `all_names_of` gives for the nodes.
+    Nodes(&'a HashSet<u64>),
+}
+
+/// The names by which selectors can find an element.
+pub fn all_names_of(doc: &Document, id: NodeId, mut f: impl FnMut(u64)) {
+    if doc.is_element(id) {
+        names_of(doc, id, &mut f);
+        doc.attrs(id).for_each(|(n, _)| f(feature(b'[', n)));
     }
 }
 
@@ -844,6 +876,12 @@ impl Selector {
         }
     }
 
+    /// Every part has a name of its own, and nothing depends on neighbours.
+    fn is_plain(&self) -> bool {
+        let named = |s: &Simple| matches!(s, Simple::Tag(_) | Simple::Class(_) | Simple::Id(_) | Simple::Attr { .. });
+        self.parts.iter().all(|(c, all)| !is_beside_of(c) && !all.is_empty() && all.iter().all(named))
+    }
+
     fn compound(all: Vec<Simple>) -> Selector {
         let parts = vec![(Combinator::Descendant, all)];
         Selector { parts, specificity: 0, pseudo: None, reach: Reach::Own, needs: Needs::default() }
@@ -859,7 +897,7 @@ impl Selector {
     /// goes to its list.
     fn note_all(&self, t: &mut Traits, reach: u8, inside: &mut Option<HashSet<u64>>) {
         for (i, (_, simple)) in self.parts.iter().enumerate() {
-            let is_beside = |c: &Combinator| matches!(c, Combinator::NextSibling | Combinator::LaterSibling);
+            let is_beside = is_beside_of;
             // From this part to the right.
             let way = self.parts[1..=i].iter().rev().map(|(c, _)| c);
             let mut here = 0;
@@ -898,7 +936,7 @@ impl Selector {
                 rest.retain(|s| matches!(s, Simple::Tag(_) | Simple::Id(_) | Simple::Class(_)));
                 let (like, features) = (Selector::compound(rest), HashSet::default());
                 let is_host = t.in_host || simple.iter().any(|s| matches!(s, Simple::Host(_)));
-                t.states.push(Anchor { like, reach: here, is_beside: false, is_host, features });
+                t.states.push(Anchor { like, reach: here, is_beside: false, is_host, features, is_strict: false });
             }
             if simple.iter().any(|s| matches!(s, Simple::Has(_))) {
                 let mut rest = simple.clone();
@@ -914,7 +952,9 @@ impl Selector {
                         // One in the other.
                         all.extend(&features);
                     }
-                    t.anchors.push(Anchor { like: like.clone(), reach: here, is_beside, is_host: false, features });
+                    let is_strict = l.iter().all(|(c, s)| !is_beside_of(c) && s.is_plain());
+                    let is_host = t.in_host;
+                    t.anchors.push(Anchor { like: like.clone(), reach: here, is_beside, is_host, features, is_strict });
                 }
             }
         }
@@ -1057,6 +1097,7 @@ impl Simple {
     /// Notes what this looks at, in a part with this reach.
     fn note(&self, t: &mut Traits, reach: u8, inside: &mut Option<HashSet<u64>>) {
         match self {
+            Simple::Tag(c) if inside.is_some() => t.note(b't', c, reach, inside),
             Simple::Class(c) => t.note(b'.', c, reach, inside),
             Simple::Id(c) => t.note(b'#', c, reach, inside),
             Simple::Attr { name, .. } => t.note(b'[', name, reach, inside),
