@@ -76,6 +76,10 @@ fn dom() {
     compare("dom");
 }
 #[test]
+fn lists() {
+    compare("lists");
+}
+#[test]
 fn events() {
     compare("events");
 }

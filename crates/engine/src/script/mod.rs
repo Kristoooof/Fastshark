@@ -6,6 +6,7 @@ mod affect;
 mod canvas;
 mod database;
 mod host;
+mod lists;
 mod load;
 pub use load::{Preloaded, preload};
 mod media;
@@ -308,7 +309,8 @@ pub(crate) struct World {
     /// number comes first.
     found: (u64, VecDeque<(Search, Vec<NodeId>)>),
     protos: HashMap<Box<str>, Obj>,
-    lists: [Option<Obj>; 2],
+    lists: [Option<Obj>; 3],
+    live: lists::Lists,
     style_proto: Option<Obj>,
     /// Custom elements with their prototype and the attributes they watch.
     customs: HashMap<String, (Obj, Vec<String>)>,
@@ -484,7 +486,8 @@ fn run(
         wrappers: Wrappers::default(),
         found: Default::default(),
         protos: HashMap::new(),
-        lists: [None; 2],
+        lists: [None; 3],
+        live: Default::default(),
         style_proto: None,
         customs: HashMap::new(),
         dollar,
@@ -661,6 +664,12 @@ fn collected(vm: &mut Vm) {
     for n in &dead {
         w.wrappers.remove(*n);
     }
+    if !w.live.is_empty() {
+        let mut live = std::mem::take(&mut w.live);
+        live.clean(|o| vm.heap.is_live(o));
+        world(vm).live = live;
+    }
+    let w = world(vm);
     let tops: HashSet<NodeId> = dead.iter().map(|n| w.owner(NodeId(*n))).filter(|t| *t != Document::ROOT).collect();
     let alive: HashSet<NodeId> = w.wrappers.iter().map(|(n, _)| w.owner(NodeId(n))).collect();
     for t in tops.difference(&alive) {

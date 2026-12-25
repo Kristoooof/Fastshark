@@ -346,8 +346,13 @@ for (const c of [NodeList, HTMLCollection]) {
   for (const k of [Symbol.iterator, 'values']) hidden(c.prototype, k, Array.prototype.values);
 }
 for (const k of ['forEach', 'keys', 'entries']) hidden(NodeList.prototype, k, Array.prototype[k]);
-class RadioNodeList extends NodeList {}
-$.lists(NodeList.prototype, HTMLCollection.prototype);
+class RadioNodeList extends NodeList {
+  get value() { const c = Array.prototype.find.call(this, x => x.checked); return c ? c.value : ''; }
+  set value(v) { for (const x of this) if (x.type === 'radio') x.checked = x.value === String(v); }
+}
+class HTMLFormControlsCollection extends HTMLCollection { namedItem(n) { return this[n] || null; } }
+class HTMLOptionsCollection extends HTMLCollection {}
+$.lists(NodeList.prototype, HTMLCollection.prototype, RadioNodeList.prototype);
 
 const toNode = x => $.isNode(x) ? x : doc.createTextNode(x);
 const gather = all => {
@@ -758,10 +763,12 @@ const Option = element('HTMLOptionElement', 'option', 'disabled:b defaultSelecte
 element('HTMLSelectElement', 'select', 'name multiple:b required:b disabled:b size:n autocomplete', class extends field(HTMLElement) {
   get type() { return this.multiple ? 'select-multiple' : 'select-one'; }
   get options() {
-    const l = this.querySelectorAll('option'), s = this;
-    hidden(l, 'add', (o, before) => s.add(o, before)); hidden(l, 'remove', i => s.remove(i));
-    accessor(l, 'selectedIndex', () => s.selectedIndex, v => { s.selectedIndex = v; });
-    return l;
+    return cached(this, 'options', () => {
+      const l = $.live(this, 'option', HTMLOptionsCollection.prototype), s = this;
+      hidden(l, 'add', (o, before) => s.add(o, before)); hidden(l, 'remove', i => s.remove(i));
+      accessor(l, 'selectedIndex', () => s.selectedIndex, v => { s.selectedIndex = v; });
+      return l;
+    });
   }
   get length() { return this.options.length; }
   set length(n) { const o = this.options; for (let i = o.length; i-- > n;) o[i].remove(); }
@@ -790,10 +797,7 @@ const Form = element('HTMLFormElement', 'form', 'name target enctype encoding:s:
   get method() { const m = (this.getAttribute('method') || 'get').toLowerCase(); return m === 'post' || m === 'dialog' ? m : 'get'; }
   set method(v) { this.setAttribute('method', v); }
   get elements() {
-    const l = $.controls(this);
-    for (const e of l) for (const n of [e.id, e.getAttribute('name')]) if (n && !(n in l)) { const same = l.filter(x => x.id === n || x.getAttribute('name') === n); hidden(l, n, same.length > 1 ? Object.assign(same, { get value() { const c = same.find(x => x.checked); return c ? c.value : ''; }, set value(v) { for (const x of same) x.checked = x.value === String(v); } }) : e); }
-    Object.setPrototypeOf(l, HTMLCollection.prototype);
-    return l;
+    return $.live(this, null, HTMLFormControlsCollection.prototype);
   }
   get length() { return this.elements.length; }
   submit() { $.submit(this, this); }
@@ -1222,8 +1226,8 @@ element('HTMLDialogElement', 'dialog', 'open:b', class extends HTMLElement {
 });
 element('HTMLDetailsElement', 'details', 'name', class extends HTMLElement { get open() { return $.flag(this, 'open'); } set open(v) { if (this.open !== !!v) { $.setFlag(this, 'open', !!v); this.toggleAttribute('open', !!v); $.task(() => dispatch(this, new Event('toggle'))); } } });
 const Table = element('HTMLTableElement', 'table', 'border cellPadding cellSpacing width align bgColor', class extends HTMLElement {
-  get rows() { return this.querySelectorAll(':scope > tr, :scope > thead > tr, :scope > tbody > tr, :scope > tfoot > tr'); }
-  get tBodies() { return this.querySelectorAll(':scope > tbody'); }
+  get rows() { return $.live(this, ':scope > tr, :scope > thead > tr, :scope > tbody > tr, :scope > tfoot > tr'); }
+  get tBodies() { return $.live(this, ':scope > tbody'); }
   get tHead() { return this.querySelector(':scope > thead'); } get tFoot() { return this.querySelector(':scope > tfoot'); } get caption() { return this.querySelector(':scope > caption'); }
   createTHead() { return this.tHead || this.insertBefore(doc.createElement('thead'), this.firstChild); }
   createTBody() { return this.appendChild(doc.createElement('tbody')); }
@@ -1233,12 +1237,12 @@ const Table = element('HTMLTableElement', 'table', 'border cellPadding cellSpaci
   deleteRow(i) { const r = this.rows; r[i < 0 ? r.length - 1 : i].remove(); }
 });
 element('HTMLTableSectionElement', 'thead tbody tfoot', '', class extends HTMLElement {
-  get rows() { return this.querySelectorAll(':scope > tr'); }
+  get rows() { return $.live(this, ':scope > tr'); }
   insertRow(i = -1) { const tr = doc.createElement('tr'); this.insertBefore(tr, i < 0 ? null : this.rows[i] || null); return tr; }
   deleteRow(i) { const r = this.rows; r[i < 0 ? r.length - 1 : i].remove(); }
 });
 element('HTMLTableRowElement', 'tr', '', class extends HTMLElement {
-  get cells() { return this.querySelectorAll(':scope > td, :scope > th'); }
+  get cells() { return $.live(this, ':scope > td, :scope > th'); }
   get rowIndex() { const t = this.closest('table'); return t ? Array.prototype.indexOf.call(t.rows, this) : -1; }
   get sectionRowIndex() { return this.parentNode ? Array.prototype.indexOf.call(this.parentNode.rows || [], this) : -1; }
   insertCell(i = -1) { const td = doc.createElement('td'); this.insertBefore(td, i < 0 ? null : this.cells[i] || null); return td; }
@@ -1256,7 +1260,7 @@ element('HTMLBodyElement', 'body', 'bgColor text link');
 element('HTMLDivElement', 'div', 'align'); element('HTMLSpanElement', 'span'); element('HTMLParagraphElement', 'p', 'align'); element('HTMLHeadingElement', 'h1 h2 h3 h4 h5 h6', 'align');
 element('HTMLUListElement', 'ul', 'type'); element('HTMLOListElement', 'ol', 'type start:n reversed:b'); element('HTMLLIElement', 'li', 'type value:n'); element('HTMLDListElement', 'dl'); element('HTMLMenuElement', 'menu');
 element('HTMLBRElement', 'br', 'clear'); element('HTMLHRElement', 'hr'); element('HTMLPreElement', 'pre listing xmp', 'width:n'); element('HTMLQuoteElement', 'q blockquote', 'cite:u'); element('HTMLModElement', 'ins del', 'cite:u dateTime');
-element('HTMLTimeElement', 'time', 'dateTime'); element('HTMLDataElement', 'data', 'value'); element('HTMLDataListElement', 'datalist', '', class extends HTMLElement { get options() { return this.querySelectorAll('option'); } });
+element('HTMLTimeElement', 'time', 'dateTime'); element('HTMLDataElement', 'data', 'value'); element('HTMLDataListElement', 'datalist', '', class extends HTMLElement { get options() { return $.live(this, 'option'); } });
 element('HTMLProgressElement', 'progress', '', class extends HTMLElement { get value() { return +this.getAttribute('value') || 0; } set value(v) { this.setAttribute('value', v); } get max() { return +this.getAttribute('max') || 1; } set max(v) { this.setAttribute('max', v); } get position() { return this.hasAttribute('value') ? this.value / this.max : -1; } });
 element('HTMLMeterElement', 'meter', 'low high optimum min', class extends HTMLElement { get value() { return +this.getAttribute('value') || 0; } set value(v) { this.setAttribute('value', v); } get max() { return +this.getAttribute('max') || 1; } set max(v) { this.setAttribute('max', v); } });
 element('HTMLPictureElement', 'picture'); element('HTMLMapElement', 'map', 'name'); element('HTMLObjectElement', 'object', 'data:u type name width height'); element('HTMLEmbedElement', 'embed', 'src:u type width height'); element('HTMLParamElement', 'param', 'name value'); element('HTMLFontElement', 'font', 'color face size'); element('HTMLMarqueeElement', 'marquee');
@@ -1292,15 +1296,15 @@ class Document extends Node {
   get currentScript() { return $.current(); }
   get scrollingElement() { return this.documentElement; }
   get images() { return this.getElementsByTagName('img'); } get forms() { return this.getElementsByTagName('form'); }
-  get links() { return this.querySelectorAll('a[href],area[href]'); } get scripts() { return this.getElementsByTagName('script'); }
-  get anchors() { return this.querySelectorAll('a[name]'); } get embeds() { return this.getElementsByTagName('embed'); } get plugins() { return this.embeds; }
+  get links() { return $.live(this, 'a[href],area[href]'); } get scripts() { return this.getElementsByTagName('script'); }
+  get anchors() { return $.live(this, 'a[name]'); } get embeds() { return this.getElementsByTagName('embed'); } get plugins() { return this.embeds; }
   get all() { return $.all; } // otherwise old pages take us for Internet Explorer
   get styleSheets() { return sheetsIn(this); }
   get fonts() { return fonts; }
   get fullscreenElement() { return fullElement(); } get webkitFullscreenElement() { return fullElement(); } get webkitCurrentFullScreenElement() { return fullElement(); } get webkitIsFullScreen() { return !!fullElement(); }
   get fullscreenEnabled() { return true; } get webkitFullscreenEnabled() { return true; } get fullscreen() { return !!fullElement(); } get pointerLockElement() { return null; } get pictureInPictureElement() { return null; }
   get designMode() { return 'off'; } set designMode(v) {} get dir() { return this.documentElement.dir; } set dir(v) { this.documentElement.dir = v; }
-  get children() { return Array.prototype.filter.call(this.childNodes, n => n.nodeType === 1); }
+  get children() { return $.live(this, ''); }
   createEvent(kind) { const c = { event: Event, events: Event, htmlevents: Event, customevent: CustomEvent, mouseevent: MouseEvent, mouseevents: MouseEvent, uievent: UIEvent, uievents: UIEvent, keyboardevent: window.KeyboardEvent, focusevent: window.FocusEvent, messageevent: window.MessageEvent }[String(kind).toLowerCase()]; if (!c) throw new DOMException(`The provided event type ('${kind}') is invalid.`, 'NotSupportedError'); return new c(''); }
   createAttribute(n) { return attribute(null, String(n).toLowerCase()); }
   createCDATASection(t) { return this.createTextNode(t); }
@@ -1310,7 +1314,7 @@ class Document extends Node {
   createNodeIterator(root, what = -1, filter = null) { return new NodeIterator(root, what, filter); }
   importNode(n, deep = false) { const c = n.cloneNode(deep); $.upgradeAll(c); return c; }
   adoptNode(n) { if (n.parentNode) n.parentNode.removeChild(n); return n; }
-  getElementsByName(n) { return this.querySelectorAll(`[name="${CSS.escape(n)}"]`); }
+  getElementsByName(n) { return $.live(this, `[name="${CSS.escape(n)}"]`, NodeList.prototype); }
   elementFromPoint(x, y) { return seenFrom(this, $.elementAt(+x, +y)); }
   elementsFromPoint(x, y) { const all = []; for (let e = this.elementFromPoint(x, y); e; e = e.parentElement) all.push(e); return all; }
   caretRangeFromPoint() { return null; } caretPositionFromPoint() { return null; }
@@ -1538,8 +1542,8 @@ class Selection {
 const selection = new Selection();
 
 expose(CDATASection, ProcessingInstruction);
-expose(Node, NodeList, HTMLCollection, RadioNodeList, CharacterData, Text, Comment, DocumentFragment, ShadowRoot, DocumentType, Attr, DOMTokenList, NamedNodeMap, DOMRect, DOMRectReadOnly, DOMPoint, Element, HTMLElement, SVGElement, SVGGraphicsElement, SVGSVGElement, MathMLElement, CSSStyleSheet, Document, HTMLDocument, XMLDocument, DOMImplementation, DOMParser, XMLSerializer, FontFace, NodeFilter, TreeWalker, NodeIterator, Range, Selection);
-[NodeList, HTMLCollection, Text, Comment, DocumentFragment, DOMTokenList, NamedNodeMap, DOMRect, Element, HTMLElement, SVGElement, SVGSVGElement, HTMLDocument, Document, Range, Selection].forEach(c => tagged(c));
+expose(Node, NodeList, HTMLCollection, RadioNodeList, HTMLFormControlsCollection, HTMLOptionsCollection, CharacterData, Text, Comment, DocumentFragment, ShadowRoot, DocumentType, Attr, DOMTokenList, NamedNodeMap, DOMRect, DOMRectReadOnly, DOMPoint, Element, HTMLElement, SVGElement, SVGGraphicsElement, SVGSVGElement, MathMLElement, CSSStyleSheet, Document, HTMLDocument, XMLDocument, DOMImplementation, DOMParser, XMLSerializer, FontFace, NodeFilter, TreeWalker, NodeIterator, Range, Selection);
+[NodeList, HTMLCollection, RadioNodeList, HTMLFormControlsCollection, HTMLOptionsCollection, Text, Comment, DocumentFragment, DOMTokenList, NamedNodeMap, DOMRect, Element, HTMLElement, SVGElement, SVGSVGElement, HTMLDocument, Document, Range, Selection].forEach(c => tagged(c));
 adoptable(Document); adoptable(ShadowRoot);
 $.install(Node.prototype, Element.prototype, Document.prototype, DocumentFragment.prototype, tags, ShadowRoot.prototype);
 const CSSStyleDeclaration = $.CSSStyleDeclaration;

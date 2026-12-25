@@ -311,6 +311,9 @@ impl Vm {
     }
 
     pub fn get_index(&mut self, o: Obj, i: usize) -> Res {
+        if let Some(v) = self.host_item(o, i as f64) {
+            return Ok(self.keep(v));
+        }
         if let Kind::Array(items) = self.heap.kind(o)
             && let Some(v) = items.get(i).filter(|v| !v.is_empty())
         {
@@ -319,6 +322,13 @@ impl Vm {
         }
         let key = self.index_key(i);
         self.get(o, key)
+    }
+
+    /// `o[i]` where `o` is a list of the embedding program that has it.
+    pub(crate) fn host_item(&mut self, o: Obj, i: f64) -> Option<Value> {
+        let Kind::Host(HostClass { list: Some(l), .. }, _) = self.heap.kind(o) else { return None };
+        let (item, at) = (l.item, i as u32);
+        if f64::from(at) == i { item(self, o, at) } else { None }
     }
 
     pub fn index_key(&mut self, i: usize) -> Key {
@@ -1075,6 +1085,15 @@ impl Vm {
     pub(crate) fn quick_miss(&mut self, linked: &Linked, pc: usize) -> Res<bool> {
         use crate::code::Op;
         if linked.code.ops[pc] == Op::GetIndex {
+            if let [.., Value::Obj(o), Value::Num(i)] = &self.stack[..]
+                && let Some(v) = self.host_item(*o, *i)
+            {
+                linked.heat.note(pc, crate::jit::seen::of(&v));
+                self.stack.truncate(self.stack.len() - 2);
+                self.set_pc(pc + 1);
+                self.stack.push(v);
+                return Ok(true);
+            }
             return self.quick_name(linked, pc);
         }
         let (o, i, taken) = match linked.code.ops[pc] {
@@ -1093,6 +1112,12 @@ impl Vm {
                     let g = *g;
                     self.set_pc(pc + 1);
                     self.ask_function(g, o)?
+                }
+                None if key == k::LENGTH
+                    && let Kind::Host(HostClass { list: Some(l), .. }, _) = self.heap.kind(o) =>
+                {
+                    let length = l.length;
+                    Value::from(length(self, o))
                 }
                 Some(Some(Value::Accessor(None, _))) | None => return Ok(false),
                 Some(v) => v.cloned().unwrap_or_default(),
@@ -1400,6 +1425,11 @@ impl Vm {
         if o.is_nullish() {
             let (what, name) = (self.display(o), self.display(key));
             return Err(self.type_error(&format!("Cannot read properties of {what} (reading '{name}')")));
+        }
+        if let (Value::Obj(o), Value::Num(i)) = (o, key)
+            && let Some(v) = self.host_item(*o, *i)
+        {
+            return Ok(self.keep(v));
         }
         let key = self.to_key(key)?;
         self.get_v(o, key)

@@ -1,5 +1,6 @@
 //! Nodes of the page as objects of JavaScript.
 
+use super::lists::{self, What};
 use super::{World, hook, world};
 use crate::css::selector::{self, Selector};
 use crate::dom::{Document, Finder, Mark, NodeId};
@@ -11,7 +12,7 @@ use fastshark_js::value::{Key, Obj, Str, Value};
 use fastshark_js::vm::{Call, Vm};
 use std::sync::Arc;
 
-pub static NODE: HostClass = HostClass { name: "Node", get: None, set: None, delete: None, keys: None };
+pub static NODE: HostClass = HostClass { name: "Node", get: None, set: None, delete: None, keys: None, list: None };
 
 pub fn node_of(vm: &Vm, v: &Value) -> Option<NodeId> {
     match vm.heap.kind(v.as_obj()?) {
@@ -317,6 +318,7 @@ pub fn remove(vm: &mut Vm, id: NodeId) {
     let around = (w.doc().prev(id), w.doc().next(id));
     let connected = w.is_connected(id);
     w.dom.detach(id);
+    w.left(parent, id);
     if connected {
         w.changed = true;
         w.children_changed(parent, &[]);
@@ -885,15 +887,12 @@ fn set_text_content_of(vm: &mut Vm, c: Call) -> Res {
 
 fn child_nodes(vm: &mut Vm, c: Call) -> Res {
     let id = this(vm, c)?;
-    let all: Vec<_> = world(vm).doc().children(id).collect();
-    Ok(list(vm, &all, false))
+    Ok(lists::live(vm, id, What::Nodes, None))
 }
 
 fn children(vm: &mut Vm, c: Call) -> Res {
     let id = this(vm, c)?;
-    let doc = world(vm).doc();
-    let all: Vec<_> = doc.children(id).filter(|n| doc.is_element(*n)).collect();
-    Ok(list(vm, &all, true))
+    Ok(lists::live(vm, id, What::Elements, None))
 }
 
 fn child_count(vm: &mut Vm, c: Call) -> Res {
@@ -1188,26 +1187,12 @@ fn closest(vm: &mut Vm, c: Call) -> Res {
 
 fn by_tag(vm: &mut Vm, c: Call) -> Res {
     let (id, tag) = (this(vm, c)?, arg_name(vm, c)?);
-    let doc = world(vm).doc();
-    let f = Finder::new(doc, Mark::Tag(&tag));
-    let hit = |n: &NodeId| if tag == "*" { doc.is_element(*n) } else { f.has(*n) };
-    let all: Vec<_> = doc.descendants(id).filter(hit).collect();
-    Ok(list(vm, &all, true))
+    Ok(lists::live(vm, id, What::Tag(tag.into()), None))
 }
 
 fn by_class(vm: &mut Vm, c: Call) -> Res {
     let (id, names) = (this(vm, c)?, arg_text(vm, c, 0)?);
-    let names: Vec<&str> = names.split_ascii_whitespace().collect();
-    let doc = world(vm).doc();
-    let first = Finder::new(doc, Mark::Class(names.first().copied().unwrap_or(" ")));
-    let has = |n: &NodeId| {
-        if !first.has(*n) {
-            return false;
-        }
-        names.len() == 1 || doc.attr(*n, "class").is_some_and(|c| names.iter().all(|x| selector::has_class(c, x)))
-    };
-    let all: Vec<_> = doc.descendants(id).filter(has).collect();
-    Ok(list(vm, &all, true))
+    Ok(lists::live(vm, id, What::Class(names.into()), None))
 }
 
 fn by_id(vm: &mut Vm, c: Call) -> Res {
@@ -1413,6 +1398,11 @@ pub fn install(vm: &mut Vm, c: Call) -> Res {
             if let Some((_, q)) = SHORT.iter().find(|s| s.0 == *name).and_then(|s| WALKS.iter().find(|w| w.0 == s.1)) {
                 vm.quicken(o, name, *q);
             }
+            match *name {
+                "childNodes" => vm.quicken(o, name, lists::NODES),
+                "children" => vm.quicken(o, name, lists::ELEMENTS),
+                _ => {}
+            }
         }
         methods.iter().for_each(|m| vm.methods(o, m));
     };
@@ -1452,7 +1442,8 @@ fn set_body(vm: &mut Vm, c: Call) -> Res {
 }
 
 /// `form.name` finds the field with that name.
-pub static FORM: HostClass = HostClass { name: "Form", get: Some(form_field), set: None, delete: None, keys: None };
+pub static FORM: HostClass =
+    HostClass { name: "Form", get: Some(form_field), set: None, delete: None, keys: None, list: None };
 
 fn form_field(vm: &mut Vm, o: Obj, key: Key) -> Res<Option<Value>> {
     if vm.is_symbol(key) || inherited(vm, o, key) {
@@ -1479,7 +1470,7 @@ fn form_field(vm: &mut Vm, o: Obj, key: Key) -> Res<Option<Value>> {
 }
 
 /// Whether the prototypes above have it, which then goes first.
-fn inherited(vm: &Vm, o: Obj, key: Key) -> bool {
+pub fn inherited(vm: &Vm, o: Obj, key: Key) -> bool {
     let mut at = vm.heap.proto(o);
     while let Some(p) = at {
         if vm.heap.has(p, key) {
@@ -1491,7 +1482,8 @@ fn inherited(vm: &Vm, o: Obj, key: Key) -> bool {
 }
 
 /// Elements with an `id` are variables, unless there is one by that name.
-pub static NAMED: HostClass = HostClass { name: "Named", get: Some(named), set: None, delete: None, keys: None };
+pub static NAMED: HostClass =
+    HostClass { name: "Named", get: Some(named), set: None, delete: None, keys: None, list: None };
 
 fn named(vm: &mut Vm, o: Obj, key: Key) -> Res<Option<Value>> {
     if vm.is_symbol(key) || key.as_index().is_some() || inherited(vm, o, key) {

@@ -346,6 +346,10 @@ pub struct DomBuilder {
     interned: HashMap<Box<str>, Span>,
     /// Grows with every change.
     changes: u64,
+    /// Grows whenever a node comes, goes or moves.
+    moves: u64,
+    /// Grows with every change of a `class`.
+    classes: u64,
     /// How often each `id` was given to an element, once somebody wants to
     /// know.
     ids: Option<HashMap<Box<str>, u32>>,
@@ -376,13 +380,15 @@ impl DomBuilder {
             }),
             interned: HashMap::new(),
             changes: 0,
+            moves: 0,
+            classes: 0,
             ids: None,
             waste: 0,
         }
     }
 
     pub fn from(doc: Arc<Document>) -> Self {
-        Self { doc, interned: HashMap::new(), changes: 0, ids: None, waste: 0 }
+        Self { doc, interned: HashMap::new(), changes: 0, moves: 0, classes: 0, ids: None, waste: 0 }
     }
 
     fn id_given(&mut self, id: &str) {
@@ -412,6 +418,14 @@ impl DomBuilder {
     /// The same number as before means the same document as before.
     pub fn changes(&self) -> u64 {
         self.changes
+    }
+
+    pub fn moves(&self) -> u64 {
+        self.moves
+    }
+
+    pub fn classes(&self) -> u64 {
+        self.classes
     }
 
     pub fn edit(&mut self) -> &mut Document {
@@ -575,8 +589,10 @@ impl DomBuilder {
 
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
         let Kind::Element { attrs, attr_count, .. } = self.doc.node(id).kind else { return };
-        if name == "id" {
-            self.id_given(value);
+        match name {
+            "id" => self.id_given(value),
+            "class" => self.classes += 1,
+            _ => {}
         }
         let count = attr_count as usize;
         let place = self.doc.attrs(id).position(|(n, _)| n == name);
@@ -606,6 +622,7 @@ impl DomBuilder {
 
     pub fn remove_attr(&mut self, id: NodeId, name: &str) {
         let Some(i) = self.doc.attrs(id).position(|(n, _)| n == name) else { return };
+        self.classes += u64::from(name == "class");
         let doc = self.edit();
         if let Kind::Element { attrs, attr_count, .. } = &mut doc.nodes.at(id.0 as usize).kind {
             doc.attrs.get_mut(*attrs, *attr_count as usize).copy_within(i + 1.., i);
@@ -677,6 +694,7 @@ impl DomBuilder {
 
     /// Adds the attributes that `id` does not have yet (`<html>`/`<body>` merging).
     pub fn merge_attrs(&mut self, id: NodeId, attrs: &[(String, String)]) {
+        self.classes += 1;
         let mut all: Vec<(String, String)> = self.doc.attrs(id).map(|(a, b)| (a.to_string(), b.to_string())).collect();
         let before = all.len();
         for (n, v) in attrs {
@@ -698,6 +716,7 @@ impl DomBuilder {
         if parent == NONE {
             return;
         }
+        self.moves += 1;
         let doc = self.edit();
         match prev {
             NONE => doc.nodes.at(parent as usize).first = next,
@@ -714,6 +733,7 @@ impl DomBuilder {
     /// Inserts `id` under `parent`, before `before` or at the end.
     pub fn insert(&mut self, parent: NodeId, id: NodeId, before: Option<NodeId>) {
         self.detach(id);
+        self.moves += 1;
         let next = before.map_or(NONE, |b| b.0);
         let prev = match before {
             Some(b) => self.doc.node(b).prev,

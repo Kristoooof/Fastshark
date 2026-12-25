@@ -140,6 +140,13 @@ impl Vm {
         self.heap.put(o, key, Value::Accessor(Some(g), s), Flags::CONFIGURABLE);
     }
 
+    /// A name for properties that scripts never see.
+    pub fn private_key(&mut self, name: &str) -> Key {
+        let key = self.heap.atoms.private(crate::value::Str::new(name));
+        self.heap.atoms.pin(key);
+        key
+    }
+
     pub fn getter(&mut self, o: Obj, name: &str, get: Native) {
         let key = self.heap.key(name);
         self.accessor(o, key, name, get, None);

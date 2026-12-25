@@ -1,0 +1,38 @@
+const box = document.body.appendChild(document.createElement('div'));
+box.innerHTML = '<p class="a b">1</p>t<p class=a name=n1>2</p><!--c--><b id=x>3</b>';
+check('same object', () => [box.childNodes === box.childNodes, box.children === box.children, box.getElementsByTagName('p') === box.getElementsByTagName('p'), box.querySelectorAll('p') === box.querySelectorAll('p')].join());
+check('names', () => [box.childNodes, box.children, box.getElementsByClassName('a'), box.querySelectorAll('p'), document.forms, document.getElementsByName('q')].map(String).join());
+const kids = box.children, nodes = box.childNodes, a = box.getElementsByClassName('a'), p = box.getElementsByTagName('p'), every = box.getElementsByTagName('*'), named = document.getElementsByName('n1'), fixed = box.querySelectorAll('p');
+const counts = () => [kids.length, nodes.length, a.length, p.length, every.length, named.length, fixed.length].join();
+check('at first', counts);
+check('one more', () => { const e = document.createElement('p'); e.className = 'a'; e.setAttribute('name', 'n1'); e.id = 'neu'; box.append(e); return counts() + (kids[3] === e) + (named[1] === e); });
+check('class goes', () => { kids[0].className = ''; return counts() + a[0].textContent; });
+check('class twice', () => { const l = box.getElementsByClassName('b a'); kids[0].className = 'a x b'; return [l.length, l[0] === kids[0], box.getElementsByClassName('').length].join(); });
+check('name goes', () => { kids[1].removeAttribute('name'); return named.length; });
+check('by name', () => [kids.x === kids[2], kids.namedItem('neu') === kids[3], 'x' in kids, 'none' in kids, kids.none, kids.namedItem('none'), a.item(0) === a[0], a.item(9), a[9], nodes.x].map(String).join());
+check('text', () => { nodes[1].data = 'long'; return counts(); });
+check('keys', () => Object.keys(kids).join() + '|' + Object.keys(nodes).join() + '|' + (2 in kids) + (7 in kids));
+check('each', () => { const out = []; for (const n of nodes) out.push(n.nodeName); nodes.forEach((n, i) => out.push(i)); return out.join(); });
+check('spread', () => [...kids].length + Array.from(p, e => e.textContent).join() + Array.prototype.map.call(kids, e => e.localName) + [...nodes.keys()] + [...nodes.entries()].length);
+check('while', () => { const to = document.createElement('div'); let n = 0; while (nodes.length) { to.appendChild(nodes[0]); n++; } return [n, counts(), to.childNodes.length].join(); });
+check('back to front', () => { box.innerHTML = '<i></i><i></i><i></i><u></u>'; const i = box.getElementsByTagName('i'); for (let k = i.length; k--;) i[k].remove(); return counts() + i.length; });
+check('skipping', () => { box.innerHTML = '<i></i><i></i><i></i><i></i>'; const i = box.getElementsByTagName('i'); for (let k = 0; k < i.length; k++) i[k].remove(); return i.length; });
+check('form', () => {
+  box.innerHTML = '<form><input name=a value=1><input type=radio name=r value=x><input type=radio name=r value=y checked><select name=s><option>1<option>2</select></form><input form=f>';
+  const f = box.firstChild, e = f.elements, o = f.s.options;
+  const out = [String(e), String(o), e === f.elements, o === f.s.options, e.length, e.a.value, String(e.r), e.r.value, e.r.length, e[3].name, e.namedItem('a') === e[0]];
+  e.r.value = 'x'; out.push(e.r[0].checked);
+  o.add(new Option('3', 'drei')); out.push(o.length, o[2].value, o.selectedIndex); o.remove(0); out.push(o.length, f.s.length); o.selectedIndex = 1; out.push(f.s.value);
+  e[0].remove(); out.push(e.length, f.length, String(e.a), document.forms.length > 0);
+  return out.join();
+});
+check('table', () => {
+  box.innerHTML = '<table><tbody><tr><td>1<td>2<tr><td>3</table>';
+  const t = box.firstChild, r = t.rows, c = r[0].cells, out = [String(r), r.length, c.length, t.tBodies.length, r === t.rows];
+  t.insertRow().insertCell().textContent = 'x'; out.push(r.length, r[2].cells[0].textContent); c[0].remove(); out.push(c.length); t.deleteRow(0); out.push(r.length, c.length);
+  return out.join();
+});
+check('document', () => { const l = document.links, n = l.length, i = document.images; box.innerHTML = '<a href=x></a><a></a><img>'; return [l.length - n, i.length, document.children.length, document.children[0] === document.documentElement, String(document.scripts)].join(); });
+check('illegal', () => { try { new NodeList(); } catch (e) { return e.name; } });
+check('in a fragment', () => { const f = document.createDocumentFragment(), l = f.childNodes, k = f.children; f.append('a', document.createElement('p')); const s = [l.length, k.length]; box.append(f); return [...s, l.length, k.length].join(); });
+check('kept alive', () => { let l = document.createElement('div'); l.append('x', 'y'); l = l.childNodes; for (let i = 0; i < 300000; i++) ({ i }); return l.length + l[1].data; });

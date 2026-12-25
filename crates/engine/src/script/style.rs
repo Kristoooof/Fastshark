@@ -250,9 +250,15 @@ fn read(text: &str, name: &str) -> String {
 }
 
 pub static STYLE: HostClass =
-    HostClass { name: "CSSStyleDeclaration", get: Some(get), set: Some(set), delete: None, keys: None };
-pub static COMPUTED: HostClass =
-    HostClass { name: "CSSStyleDeclaration", get: Some(get), set: Some(refuse), delete: None, keys: Some(names) };
+    HostClass { name: "CSSStyleDeclaration", get: Some(get), set: Some(set), delete: None, keys: None, list: None };
+pub static COMPUTED: HostClass = HostClass {
+    name: "CSSStyleDeclaration",
+    get: Some(get),
+    set: Some(refuse),
+    delete: None,
+    keys: Some(names),
+    list: None,
+};
 
 fn names(vm: &mut Vm, _: Obj) -> Vec<Key> {
     NAMES.split_ascii_whitespace().map(|n| vm.heap.key(n)).collect()

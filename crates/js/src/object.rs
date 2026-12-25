@@ -435,6 +435,12 @@ type Setter = fn(&mut Vm, Obj, Key, &Value) -> Res<bool>;
 type Deleter = fn(&mut Vm, Obj, Key) -> Res<bool>;
 
 /// Objects of the embedding program, such as elements of a page.
+/// The quick way into an object that is a list.
+pub struct HostList {
+    pub item: fn(&mut Vm, Obj, u32) -> Option<Value>,
+    pub length: fn(&mut Vm, Obj) -> usize,
+}
+
 pub struct HostClass {
     pub name: &'static str,
     /// Properties that come from outside. `None` means an ordinary one.
@@ -443,6 +449,7 @@ pub struct HostClass {
     pub set: Option<Setter>,
     pub delete: Option<Deleter>,
     pub keys: Option<fn(&mut Vm, Obj) -> Vec<Key>>,
+    pub list: Option<HostList>,
 }
 
 pub struct RegExp {

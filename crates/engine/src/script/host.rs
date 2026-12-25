@@ -406,7 +406,7 @@ fn inline(vm: &mut Vm, c: Call) -> Res {
 }
 
 fn lists(vm: &mut Vm, c: Call) -> Res {
-    let all = [vm.arg(c, 0).as_obj(), vm.arg(c, 1).as_obj()];
+    let all = [vm.arg(c, 0).as_obj(), vm.arg(c, 1).as_obj(), vm.arg(c, 2).as_obj()];
     world(vm).lists = all;
     NOTHING
 }
@@ -1447,6 +1447,7 @@ static LOCAL: HostClass = HostClass {
     set: Some(storage_set),
     delete: Some(storage_delete),
     keys: Some(storage_keys),
+    list: None,
 };
 
 fn new_storage(vm: &mut Vm, c: Call) -> Res {
@@ -1592,6 +1593,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("serialize", 1, serialize),
         ("content", 1, content),
         ("controls", 1, controls),
+        ("live", 3, super::lists::make),
         ("current", 0, current),
         ("fromParser", 1, from_parser),
         ("ordered", 2, ordered),
