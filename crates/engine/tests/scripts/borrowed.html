@@ -1,0 +1,15 @@
+<!doctype html><body><div id=d class=c>x</div><script>
+const l=[],t=(n,f)=>{let r;try{r=f()}catch(e){r='error '+e.name}l.push(n+' = '+r)};
+const f=document.createElement('iframe');document.body.append(f);const w=f.contentWindow,d=document.getElementById('d');
+t('replaceState',()=>{w.history.replaceState.call(history,{a:1},'','#a');return location.hash+JSON.stringify(history.state)});
+t('bound',()=>{Object.getPrototypeOf(w.history).pushState.bind(history)({b:1},'','#b');return location.hash+JSON.stringify(history.state)});
+t('getter',()=>JSON.stringify(Object.getOwnPropertyDescriptor(w.History.prototype,'state').get.call(history)));
+t('apply',()=>{Reflect.apply(w.History.prototype.replaceState,history,[2,'']);return history.state});
+t('frame itself',()=>w.location.href+w.history.state);
+t('classList',()=>{w.DOMTokenList.prototype.add.call(d.classList,'z');return d.className+w.Element.prototype.matches.call(d,'.z')});
+t('listener',()=>{let n=0;w.EventTarget.prototype.addEventListener.call(d,'q',()=>n++);d.dispatchEvent(new w.Event('q'));return n});
+t('nobody',()=>w.History.prototype.replaceState.call({},1,''));
+const own={go(){return this===window}};t('of the page',()=>own.go.call(w));
+addEventListener('message',e=>l.push('message = '+e.data+(e.source===window)));w.postMessage.call(window,'m','*');
+setTimeout(()=>{console.log(l.join('\n'));console.log('finished')},150);
+</script>

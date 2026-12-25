@@ -1,0 +1,13 @@
+<!doctype html><input id=a><input id=b><input id=c type=checkbox><form id=f onsubmit="return false"><button id=g>x</button></form><details id=d><summary>s</summary>t</details><div id=s style="height:50px;overflow:auto"><div style="height:500px"></div></div>
+<script>
+const l=[], q=n=>Promise.resolve().then(()=>l.push('feladat '+n)), on=(id,t,f)=>document.getElementById(id).addEventListener(t,f);
+on('a','focus',()=>{l.push('focus a');q('focus')});on('a','blur',()=>{l.push('blur a');q('blur')});
+on('b','focus',()=>{l.push('focus b');q('focus b')});
+on('c','click',()=>{l.push('click c');q('click')});on('c','change',()=>{l.push('change c');q('change')});
+on('f','submit',()=>{l.push('submit');q('submit')});on('g','click',()=>{l.push('click g');q('click g')});
+q('elore');a.focus();l.push('1');b.focus();l.push('2');c.click();l.push('3');g.click();l.push('4');
+a.dispatchEvent(new Event('focus'));l.push('5');
+Promise.resolve().then(()=>{l.push('belul');b.focus();a.focus();q('utana');l.push('belul vege')});
+setTimeout(()=>{l.push('ido');q('ido1');b.focus();l.push('ido vege');q('ido2')},20);
+setTimeout(()=>{console.log(l.join('\n'));console.log('finished')},150);
+</script>

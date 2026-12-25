@@ -354,8 +354,13 @@ fn now(vm: &mut Vm, _: Call) -> Res {
     Ok(num((t / 100.0).floor() / 10.0))
 }
 
+/// What promises wait for, after a listener has run. While scripts of the page
+/// are still busy, as after `focus()`, it has to wait for them.
 fn jobs(vm: &mut Vm, _: Call) -> Res {
-    vm.run_jobs();
+    let own = vm.frames.last().map(|f| f.code.code.source.clone());
+    if vm.frames.iter().all(|f| own.as_ref().is_some_and(|o| Arc::ptr_eq(o, &f.code.code.source))) {
+        vm.run_jobs();
+    }
     NOTHING
 }
 

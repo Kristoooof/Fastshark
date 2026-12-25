@@ -117,6 +117,8 @@ pub fn spawn(program: &Path) -> Result<(Child, Reader, Writer)> {
     let mut process = Command::new(program)
         .arg(SITE_PROCESS)
         .env_clear()
+        // For those who work on this: `FASTSHARK_JIT_HOT` and the like.
+        .envs(std::env::vars_os().filter(|v| v.0.as_encoded_bytes().starts_with(b"FASTSHARK_")))
         .stdin(Stdio::piped())
         .stdout(Stdio::from(OwnedFd::from(theirs)))
         .spawn()?;

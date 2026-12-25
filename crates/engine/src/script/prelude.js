@@ -2210,11 +2210,12 @@ class History {
   get length() { return $.historyLength(); }
   get state() { return current; }
   get scrollRestoration() { return 'auto'; } set scrollRestoration(v) {}
-  pushState(state, _, url) { changeState(state, url, false); }
-  replaceState(state, _, url) { changeState(state, url, true); }
+  pushState(state, _, url) { changeState(this, state, url, false); }
+  replaceState(state, _, url) { changeState(this, state, url, true); }
   back() { $.go(-1); } forward() { $.go(1); } go(n = 0) { n ? $.go(n | 0) : $.reload(); }
 }
-const changeState = (state, url, replace) => {
+const changeState = (own, state, url, replace) => {
+    if (own !== history) throw new TypeError('Illegal invocation');
     const p = $.url(url === undefined || url === null ? $.address() : String(url), doc.baseURI), here = $.url($.address());
     if (!p || p[1] !== here[1] || p[1] === 'null' && p[8] !== here[8]) throw new DOMException(`Failed to execute '${replace ? 'replaceState' : 'pushState'}' on 'History': A history state object with URL '${url}' cannot be created in a document with origin '${here[1]}'.`, 'SecurityError');
     current = structuredClone(state === undefined ? null : state);

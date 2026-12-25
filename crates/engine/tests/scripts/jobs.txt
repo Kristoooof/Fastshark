@@ -1,0 +1,35 @@
+focus a
+1
+blur a
+focus b
+2
+click c
+change c
+3
+click g
+submit
+4
+focus a
+5
+feladat elore
+feladat focus
+feladat blur
+feladat focus b
+feladat click
+feladat change
+feladat click g
+feladat submit
+feladat focus
+belul
+focus a
+belul vege
+feladat focus
+feladat utana
+ido
+blur a
+focus b
+ido vege
+feladat ido1
+feladat blur
+feladat focus b
+feladat ido2

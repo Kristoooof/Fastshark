@@ -117,6 +117,10 @@ impl Vm {
 
     /// Everything that waits for the running script to end.
     pub fn run_jobs(&mut self) {
+        // Jobs never run inside of each other.
+        if std::mem::replace(&mut self.in_jobs, true) {
+            return;
+        }
         while let Some(job) = self.jobs.pop_front() {
             self.poll_waits();
             if self.terminated {
@@ -128,6 +132,7 @@ impl Vm {
                 self.collect_some();
             }
         }
+        self.in_jobs = false;
     }
 
     /// Whether `then` would only look at the usual things.

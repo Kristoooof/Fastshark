@@ -1,0 +1,10 @@
+replaceState = #a{"a":1}
+bound = #b{"b":1}
+getter = {"b":1}
+apply = 2
+frame itself = about:blanknull
+classList = c ztrue
+listener = 1
+nobody = error TypeError
+of the page = false
+message = mtrue

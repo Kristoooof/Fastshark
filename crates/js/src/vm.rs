@@ -224,6 +224,7 @@ pub struct Vm {
     pub global: Obj,
     pub lexicals: HashMap<Key, (CellId, bool)>,
     pub jobs: VecDeque<Job>,
+    pub(crate) in_jobs: bool,
     pub stopped: Stop,
     pub symbols: HashMap<Str, Key>,
     /// Symbols of the embedding program that all worlds have in common.
@@ -240,6 +241,8 @@ pub struct Vm {
     /// Hears about every promise that fails without anybody listening.
     pub rejected: Vec<Obj>,
     pub limits: Limits,
+    /// Where the functions of the embedding program are from.
+    pub platform: Option<Arc<Source>>,
     pub(crate) deadline: Option<Instant>,
     ticks: u32,
     /// The time is up; nothing may catch the error.
@@ -402,6 +405,7 @@ impl Vm {
             global,
             lexicals: HashMap::default(),
             jobs: VecDeque::new(),
+            in_jobs: false,
             stopped: Stop::Done,
             symbols: HashMap::default(),
             common: HashMap::default(),
@@ -412,6 +416,7 @@ impl Vm {
             importer: None,
             rejected: Vec::new(),
             limits: Limits::default(),
+            platform: None,
             deadline: None,
             ticks: 0,
             terminated: false,
@@ -595,6 +600,41 @@ impl Vm {
         let first = host(&self.stack[at + 1]);
         let r = first.or_else(|| if argc > 0 { host(&self.stack[at + 2]) } else { None })?;
         (r != self.realm && (r as usize) < self.realms.len()).then_some(r)
+    }
+
+    /// Pages take functions like `replaceState` out of an empty frame and call
+    /// them for their own `history`. What counts then is the object, so the
+    /// same function of its world has to run.
+    #[cold]
+    fn counterpart(&mut self, f: Obj, at: usize) -> Option<Obj> {
+        let code = |vm: &Vm, f: Obj| match vm.heap.kind(f) {
+            Kind::Function(c) => Some((c.code.code.clone(), c.code.realm)),
+            _ => None,
+        };
+        let (wanted, realm) = code(self, f)?;
+        if !Arc::ptr_eq(&wanted.source, self.platform.as_ref()?) {
+            return None;
+        }
+        let name = self.name_of(f);
+        let name = String::from_utf16_lossy(&name.to_units());
+        let name = name.strip_prefix("get ").or_else(|| name.strip_prefix("set ")).unwrap_or(&name);
+        let key = self.heap.key(name);
+        let mut next = self.stack[at + 1].as_obj();
+        for _ in 0..20 {
+            let o = next?;
+            let found = match self.heap.find(o, key).map(|s| s.value) {
+                Some(Value::Obj(g)) => [Some(g), None],
+                Some(Value::Accessor(g, s)) => [g, s],
+                _ => [None; 2],
+            };
+            for g in found.into_iter().flatten() {
+                if code(self, g).is_some_and(|c| Arc::ptr_eq(&c.0, &wanted) && c.1 != realm) {
+                    return Some(g);
+                }
+            }
+            next = self.heap.proto(o);
+        }
+        None
     }
 
     /// Runs `f` in another world.
@@ -1830,6 +1870,14 @@ impl Vm {
         if let Some(p) = problem {
             self.stack.truncate(at);
             return Err(self.type_error(p));
+        }
+        // `f.call(…)` has led to the world of `f` already.
+        if new_target.is_none()
+            && (is_abroad || self.realms.len() > 1 && self.frames.last().is_some_and(|c| c.code.realm != self.realm))
+            && let Some(own) = self.counterpart(f, at)
+        {
+            self.stack[at] = Value::Obj(own);
+            return self.begin_function(own, argc, None);
         }
         if is_abroad {
             return self.call_abroad(linked.realm, argc, new_target);

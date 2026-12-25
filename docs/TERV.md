@@ -385,7 +385,13 @@ Kipróbálva, elvetve: profilvezérelt fordítás (PGO, 1–2%), nagyobb küszö
   másodpercnél hibát ad. Mérve: a videóoldal szkriptszála 12 másodpercig folyamatosan számol, addig csak a szürke váz
   látszik (a 0.9.2-ben is); az ajánlók kérése 12,5 másodpercnél megy ki. A kezdőlapon ez nem látszik, ezért ezután a
   videóoldalt is mérni kell.
-- A 0.11.0-ban a videóoldal ikonjai (tetszik, megosztás, menü) hiányoznak, a 0.9.2-ben megvannak.
+- **Kész:** a videóoldal azért maradt örökre a váznál, mert a YouTube egy üres keretből vett `replaceState` függvénnyel írja
+  át a saját címét, ha a videó azonosítója után még van valami (`&pp=`, `&t=`). Ez nálunk kivételt dobott. Most már az
+  objektum világa számít, nem a függvényé (`Vm::counterpart`).
+- **Kész:** a promise-ok nem futnak a még dolgozó szkript közben (például `focus()` után).
+- Az ikonok nem hiányoznak, csak a lassúság miatt későn jelennek meg.
+- A videóoldalon a hívások száma ugyanaz, mint a Chromiumban (4,4 millió), de a leghosszabb feladat 3–5 másodperc a 0,6
+  helyett. Gépi kód nélkül a Chromium is csak 1,7 másodpercig futtat szkriptet: az értelmezőt kell gyorsítani.
 - Hiányzó webes felületek: a Chromium 159 1108 globális nevéből 643 nálunk nincs. Sok közülük ritka (VR, USB, WebGPU), de
   kellenek például: `AudioContext`, WebGL, `trustedTypes`, `Permissions`, `visualViewport`, `navigator.userAgentData`,
   `PerformanceEntry` és társai, `Notification`, `Touch`, `SVGAnimatedString`, valamint az űrlapelemek `form`,

@@ -576,3 +576,19 @@ fn freezing() {
         assert_eq!(run_after(&page(on), None, true, history).is_some(), frozen, "{on} {history}");
     }
 }
+
+/// Promises wait until the script that moves the focus has ended.
+#[test]
+fn order_of_jobs() {
+    let read = |n: &str| std::fs::read_to_string(folder().join("scripts").join(n)).expect("file");
+    let got = console(&read("jobs.html"));
+    assert_eq!(got.join("\n").trim(), read("jobs.txt").trim());
+}
+
+/// Functions out of an empty frame work for the objects of this page.
+#[test]
+fn borrowed_functions() {
+    let read = |n: &str| std::fs::read_to_string(folder().join("scripts").join(n)).expect("file");
+    let got = console(&read("borrowed.html"));
+    assert_eq!(got.join("\n").trim(), read("borrowed.txt").trim());
+}

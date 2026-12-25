@@ -784,6 +784,7 @@ fn run_prelude(vm: &mut Vm, worker: Option<&worker::Origin>) -> bool {
             nodes::put(vm, dollar, "worker", about);
         }
         let Some(code) = prelude() else { return Ok(Value::Undefined) };
+        vm.platform = Some(code.source.clone());
         let f = vm.run_code(code)?;
         vm.call(&f, Value::Undefined, &[Value::Obj(dollar)])
     });
