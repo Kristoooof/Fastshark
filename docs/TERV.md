@@ -340,16 +340,38 @@ tartozó tanúsítványt kér.
 **Feltétel:** a hivatalos nyelvi tesztcsomag (test262) elfogadott szabványra vonatkozó részének legalább 99,9%-a átmegy, és egy másik webhelyről
 beágyazott videólejátszó működik.
 
-### 9/b. Második teljesítménykör
+### 9/b. Második teljesítménykör – 0.11
 
-Cél: a sebesség legalább a Chromiumé, a memória jóval alatta. A 0.9.2 kipróbálása után jelzett hibák, a kör után, ebben a
-sorrendben:
+Csak sebesség és memória. Cél: a sebesség legalább a Chromiumé, a memória jóval alatta.
 
-- A rendes formátumú YouTube-videó pontosan 42 másodpercnél hibát ad.
-- A Steam oldala hosszú lefelé görgetésnél összeomlik (mérni: mennyi memória kell, és mi nő korlátlanul).
-- A betöltés gyorsult, de nem eléggé: megmérni, mennyit visz el ebből a kirajzolás.
-- Lassú a válasz a kattintásra (például a YouTube fogaskereke): a kattintástól a képig tartó idő mérése szakaszonként.
-- WebAssembly: gyors első fordítási fokozat a nagyon nagy programoknak (az esbuild 14 MB-ja 3,1 s, a Chromiumban 0,25 s).
+Eddig kész (gyors fejlesztői fordítás, 2560×1440-es ablak; a gép zajos, az arány számít):
+
+| | 0.9.2 | most | Chromium |
+|---|---|---|---|
+| menü kinyitása kattintásra | 31–39 ms | 4–6 ms | 4–5 ms |
+| egy görgetés a YouTube csatornaoldalán | 31–49 ms | 18–24 ms | 14–19 ms |
+| az ablak teljes rajzolása, YouTube kezdőlap | 14,3 ms | 5,5 ms | – |
+| `Map` gyorsítótárként (100 000 csere) | 4438 ms | 60 ms | 11 ms |
+| YouTube kezdőlap memóriája, 1 fül | – | 243 MB | 388 MB |
+| 5 YouTube-fül | – | 595 MB | 1012 MB |
+| 20 egyszerű fül | – | 125 MB | 618 MB |
+
+- [x] Csak a változott részek rajzolása, a görgetés a kép eltolásával, készenléti szálak, a betűképek külön zárral.
+- [x] Stílus: egy menetben, előszűrt szabályokkal.
+- [x] A legutóbb használt függvények előre fordítása más szálon.
+- [x] `Map`/`Set`: a törölt helyek eltűnnek; megszűnt egy végtelen keresés, amely miatt a YouTube lejátszója néha el sem indult.
+- [ ] A YouTube betöltése még kb. 1,6-szor annyi idő, mint a Chromiumban. A szkriptek első futása a lemaradás nagy része.
+- [ ] WebAssembly: gyors első fordítási fokozat a nagyon nagy programoknak (az esbuild 14 MB-ja 3,1 s, a Chromiumban 0,25 s).
+
+Kipróbálva, elvetve: profilvezérelt fordítás (PGO, 1–2%), nagyobb küszöb a szemétgyűjtésnek (0%).
+
+### 9/c. A 0.9.2 kipróbálása után jelzett hibák – 0.11.1
+
+- A rendes formátumú YouTube-videó pontosan 42 másodpercnél hibát ad. A valódi lejátszó helyi filmmel 66 másodpercig hiba
+  nélkül ment, tehát valószínűleg a szerver nem ad tovább: a lap ellenőrző szkriptjét kell megnézni.
+- A Steam oldala hosszú lefelé görgetésnél összeomlik. Egy helyi másolaton nem (280 MB, a Chromium 1106 MB); az összeomlás
+  lapja és a profil `osszeomlas.txt` fájlja most már megmondja az okot.
+- Lassú a válasz a kattintásra (például a YouTube fogaskereke).
 
 ### 10. Videó II.: minden formátum
 AV1, 10 bites VP9 és HDR (a képernyőhöz igazított színekkel), MP3, FLAC, WAV és Ogg (Opus, Vorbis).

@@ -1,6 +1,6 @@
 {
   "most": 10,
-  "dolog": "0.10.0: iframe, service worker, WebAssembly, crypto.subtle kész; most a második teljesítménykör",
+  "dolog": "0.11: teljesítmény és memória; utána a 0.11.1 a jelzett hibákkal",
   "lepesek": [
     {
       "nev": "Alap",
@@ -49,7 +49,7 @@
     },
     {
       "nev": "Teljesítmény II.",
-      "kesz": 5,
+      "kesz": 55,
       "suly": 12
     },
     {

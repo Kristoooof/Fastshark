@@ -15,3 +15,13 @@ kódbeli megjegyzések angolok.
   sem hisz el, amit egy webhely folyamata (`site.rs`) állít; új kérésnél (`proto.rs`) ez is ellenőrzendő.
 - Megosztás csak egy webhelyen belül lehet (`store.rs`); webhelyek között adatvédelmi okból soha.
 - Ellenséges bemenet nem okozhat összeomlást: minden elemzőhöz tartozik ilyen teszt.
+
+## Munkamódszer
+
+A felhasználó ajándékai nyomán (`multica-ai/andrej-karpathy-skills`, `tirth8205/code-review-graph`):
+
+- A legkevesebb kód, ami megoldja a feladatot; csak ahhoz nyúlj, ami a kéréshez kell. Hibához előbb egy próba, amely
+  megmutatja, és addig dolgozz, amíg át nem megy.
+- Keresgélés helyett kódgráf: `code-review-graph build`, majd `query callers_of NÉV`, `query references_to NÉV`, `impact`.
+  Virtuális környezetbe telepítsd, a `CRG_DATA_DIR` mutasson a projekten kívülre, és az `install` parancsát ne futtasd (a
+  projekt beállításaiba és a git-horgokba ír). A `dead-code` a típusoknál téved, a függvényeknél hasznos.
