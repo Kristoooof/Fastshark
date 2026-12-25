@@ -1,6 +1,6 @@
 {
-  "most": 9,
-  "dolog": "0.9.2: darabonként érkező válaszok, stíluslap-szabályok, űrlap-ellenőrzés; hátravan: iframe, service worker",
+  "most": 10,
+  "dolog": "0.10.0: iframe, service worker, WebAssembly, crypto.subtle kész; most a második teljesítménykör",
   "lepesek": [
     {
       "nev": "Alap",
@@ -45,7 +45,12 @@
     {
       "nev": "JavaScript és webes felületek",
       "suly": 12,
-      "kesz": 97
+      "kesz": 100
+    },
+    {
+      "nev": "Teljesítmény II.",
+      "kesz": 5,
+      "suly": 12
     },
     {
       "nev": "Videó II.: minden formátum",

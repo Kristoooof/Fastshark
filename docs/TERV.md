@@ -279,7 +279,7 @@ szálon (1%-ért 28 MB).
   az eredet kapja vissza.
 - A várakozás a `--freeze-after MP` kapcsolóval állítható.
 
-### 9. JavaScript és webes felületek
+### 9. JavaScript és webes felületek ✔ (0.10.0)
 - **Nyelv:** `using`, `Array.fromAsync`, `RegExp.escape`, átméretezhető `ArrayBuffer`, bájtok base64 alakja, `import … with`, `Atomics`.
 - **Oldal:** élő listák, `<iframe>` (a másik webhelyé külön folyamatban), a kijelölés láthatósága, `EventSource`, az űrlapok
   ellenőrzése, a stíluslapok szabályainak olvasása, `CompressionStream`, `navigator.userActivation`, service worker.
