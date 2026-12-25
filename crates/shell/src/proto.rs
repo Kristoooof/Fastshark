@@ -42,6 +42,14 @@ pub enum ToSite {
         handle: u64,
     },
     Open(Box<Open>),
+    /// The beginning of a page that will come with `Open`, so that its files can
+    /// be loaded already.
+    Early {
+        tab: u64,
+        url: Url,
+        content_type: String,
+        start: Blob,
+    },
     /// Forget a page that is still loading.
     Cancel {
         tab: u64,
@@ -83,7 +91,7 @@ pub enum ToSite {
 }
 
 wire!(enum ToSite {
-    Hello(h), Buffer { tab, id, width, height, handle }, NoBuffer { tab }, Port { port, parcel }, Sound { rate, handle }, Open(o), Cancel { tab }, Tab { tab, input },
+    Hello(h), Buffer { tab, id, width, height, handle }, NoBuffer { tab }, Port { port, parcel }, Sound { rate, handle }, Open(o), Early { tab, url, content_type, start }, Cancel { tab }, Tab { tab, input },
     Close { tab }, Reply { id, answer }, Socket { id, event }, Report { id }, Serve { id, url }, Ping, Crash, TryEscape { file, address, other },
 });
 

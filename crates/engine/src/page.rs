@@ -10,7 +10,7 @@ use crate::layout::Scrolls;
 use crate::layout::{Kept, Layout, Resources, image_source, layout, layout_again};
 use crate::media::sound::Mixer;
 use crate::motion::Animator;
-use crate::net::{Error, Fetch, Kind, Net, Post, Request, Response, Sink};
+use crate::net::{Error, Fetch, Kind, Net, Peek, Post, Request, Response, Sink};
 use crate::script;
 use crate::script::{Preloaded, preload};
 use crate::select::Text;
@@ -239,17 +239,61 @@ pub fn request(net: &Net, to: &Navigation) -> Result<Response, Error> {
     request_for(net, to, None)
 }
 
+/// The same, see [`Net::get_watched`].
+pub fn request_watched(net: &Net, to: &Navigation, peek: Peek) -> Result<Response, Error> {
+    net.get_watched(&document(to, None), Some(peek))
+}
+
 /// The same for a page in a frame. `partition` belongs to the page of the tab.
 pub fn request_for(net: &Net, to: &Navigation, partition: Option<&str>) -> Result<Response, Error> {
-    // Documents are always asked for again; only equal bytes are shared.
-    net.get(&Request {
+    net.get(&document(to, partition))
+}
+
+/// Documents are always asked for again; only equal bytes are shared.
+fn document<'a>(to: &'a Navigation, partition: Option<&'a str>) -> Request<'a> {
+    Request {
         url: &to.url,
         kind: Kind::Document,
         referrer: to.referrer.as_ref(),
         partition,
         post: to.post.as_deref(),
         reload: to.reload,
-    })
+    }
+}
+
+/// Keeps in the store what was loaded ahead of time, and the store itself.
+pub struct Foreseen {
+    _site: Arc<Site>,
+    _sheets: Vec<Sheets>,
+    _scripts: Preloaded,
+}
+
+/// Loads the files that the beginning of a page mentions, while the rest of the
+/// page is still on its way.
+pub fn foresee(engine: &Engine, url: &Url, content_type: &str, start: &[u8]) -> Option<Foreseen> {
+    let mime = content_type.split(';').next().unwrap_or_default().trim();
+    if !mime.is_empty() && !mime.eq_ignore_ascii_case("text/html") {
+        return None;
+    }
+    let mut url = url.clone();
+    url.set_fragment(None);
+    let site = engine.store.site(&url);
+    let doc = html::parse(&decode(start, content_type).0);
+    let base = base_of(&doc, &url);
+    let _scripts = preload(engine, &site, &url, &base, &doc);
+    let all = doc.descendants(Document::ROOT);
+    let sources: Vec<SheetSource> =
+        all.filter_map(|n| sheet_source(&doc, n, &base, &url, None)).filter(|s| !s.is_inline()).collect();
+    let _sheets = parallel(&sources, |s| s.load(engine, &site, &url, &base));
+    Some(Foreseen { _site: site, _sheets, _scripts })
+}
+
+/// What relative addresses in a page refer to.
+fn base_of(doc: &Document, url: &Url) -> Url {
+    doc.descendants(Document::ROOT)
+        .find(|n| doc.tag(*n) == Some("base"))
+        .and_then(|n| url.join(doc.attr(n, "href")?).ok())
+        .unwrap_or_else(|| url.clone())
 }
 
 pub fn load(engine: &Engine, to: &Navigation) -> Result<Arc<Page>, Error> {
@@ -541,11 +585,7 @@ fn build(
     xml: Option<&'static str>,
 ) -> Page {
     let doc = if xml.is_some() { read_xml(source) } else { html::parse(source) };
-    let base = doc
-        .descendants(Document::ROOT)
-        .find(|n| doc.tag(*n) == Some("base"))
-        .and_then(|n| url.join(doc.attr(n, "href")?).ok())
-        .unwrap_or_else(|| url.clone());
+    let base = base_of(&doc, &url);
     let preloaded = preload(engine, &site, &url, &base, &doc);
     let all = doc.deep(Document::ROOT).into_iter();
     let sources: Vec<(NodeId, SheetSource)> =

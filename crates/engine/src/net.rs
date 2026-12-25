@@ -63,6 +63,9 @@ pub struct Request<'a> {
     pub reload: bool,
 }
 
+/// Gets the address after redirects, the type and the first bytes.
+pub type Peek<'a> = &'a dyn Fn(&Url, &str, &[u8]);
+
 #[derive(Clone, Debug)]
 pub struct Response {
     /// After redirects.
@@ -390,11 +393,17 @@ impl Net {
     }
 
     pub fn get(&self, r: &Request) -> Result<Response, Error> {
+        self.get_watched(r, None)
+    }
+
+    /// The same. `peek` sees the beginning of a document while the rest is still
+    /// on its way.
+    pub fn get_watched(&self, r: &Request, peek: Option<Peek>) -> Result<Response, Error> {
         if let Some(remote) = self.remote.as_ref().filter(|_| r.url.scheme() != "data") {
             return remote.get(r);
         }
         let answer = match r.url.scheme() {
-            "http" | "https" => self.http(r)?,
+            "http" | "https" => self.http(r, peek)?,
             "file" if r.referrer.is_some_and(|f| f.scheme() != "file") => {
                 return Err("webes oldal nem olvashat helyi fájlt".to_string().into());
             }
@@ -407,7 +416,7 @@ impl Net {
         Ok(answer)
     }
 
-    fn http(&self, r: &Request) -> Result<Response, Error> {
+    fn http(&self, r: &Request, peek: Option<Peek>) -> Result<Response, Error> {
         let mut url = r.url.clone();
         url.set_fragment(None);
         let mut post = r.post;
@@ -479,12 +488,16 @@ impl Net {
                 };
                 return Err(Error::Download(self.downloads.start(url, &name, total, body)?));
             }
-            let body = read(Body {
+            let body = Body {
                 response: res,
                 handle: transport.runtime.handle().clone(),
                 brake: Brake::default(),
                 rest: Default::default(),
-            })?;
+            };
+            let body = match peek.filter(|_| status == 200) {
+                Some(peek) => read_watched(body, |start| peek(&url, &content_type, start)),
+                None => read(body),
+            }?;
             let e =
                 Entry { fresh_until, etag: header("etag"), last_modified: header("last-modified"), content_type, body };
             let useful = e.fresh_until > time::now() || !e.etag.is_empty() || !e.last_modified.is_empty();
@@ -1109,6 +1122,22 @@ fn start() -> Result<Transport, String> {
         .build()
         .map_err(|e| explain(&e))?;
     Ok(Transport { runtime, client, upgrades: OnceLock::new() })
+}
+
+/// Shows what has arrived each time that it has doubled.
+fn read_watched(mut body: Body, peek: impl Fn(&[u8])) -> Result<Vec<u8>, String> {
+    let (mut out, mut next) = (Vec::new(), 4 << 10);
+    while let Some(b) = body.next().map_err(|e| e.to_string())? {
+        out.extend_from_slice(&b);
+        if out.len() as u64 > MAX_BODY {
+            return Err("túl nagy fájl".into());
+        }
+        if out.len() >= next && out.len() <= 1 << 20 {
+            peek(&out);
+            next = out.len() * 2;
+        }
+    }
+    Ok(out)
 }
 
 fn read(mut body: Body) -> Result<Vec<u8>, String> {

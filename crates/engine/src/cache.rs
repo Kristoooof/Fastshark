@@ -58,7 +58,9 @@ pub fn policy(cache_control: &str, expires: &str, vary: &str, last_modified: &st
         p.fresh = Some(((time::now() - m) / 10).clamp(0, 86_400));
     }
     // Answers that depend on cookies or language have to be asked for again.
-    let varies = vary.split(',').map(str::trim).any(|v| !v.is_empty() && !v.eq_ignore_ascii_case("accept-encoding"));
+    // The requests whose answers are kept never carry an `Origin`.
+    let same = |v: &str| ["", "accept-encoding", "origin"].iter().any(|k| v.eq_ignore_ascii_case(k));
+    let varies = !vary.split(',').all(|v| same(v.trim()));
     if always_ask || varies {
         p.fresh = Some(0);
     }
@@ -192,6 +194,8 @@ mod tests {
         assert_eq!(p("no-store, max-age=60", ""), Policy { store: false, fresh: Some(0) });
         assert_eq!(p("no-cache", ""), Policy { store: true, fresh: Some(0) });
         assert_eq!(p("max-age=60", "Cookie"), Policy { store: true, fresh: Some(0) });
+        assert_eq!(p("max-age=60", "Origin, Accept-Encoding"), Policy { store: true, fresh: Some(60) });
+        assert_eq!(p("max-age=60", "Origin, Accept-Language"), Policy { store: true, fresh: Some(0) });
         assert_eq!(p("", ""), Policy { store: true, fresh: None });
         assert_eq!(policy("", "0", "", "").fresh, Some(0));
         assert_eq!(policy("", "", "", "Sun, 06 Nov 1994 08:49:37 GMT").fresh, Some(86_400));

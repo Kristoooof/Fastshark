@@ -68,7 +68,9 @@ impl Browser {
         self.next += 1;
         let id = self.next;
         let (w, h) = o.pixels()?;
-        let document = match internal::fetch(&self.sites, &Profile::default(), &url.clone().into(), id) {
+        let early = self.sites.get(url, id);
+        let early = early.as_deref().ok();
+        let document = match internal::fetch(&self.sites, &Profile::default(), &url.clone().into(), id, early) {
             Ok(d) => d,
             Err(Error::Failed(why)) => return Err(why),
             Err(e) => internal::written(url, page::error_html(url, &e.to_string())),

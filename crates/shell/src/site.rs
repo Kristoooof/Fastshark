@@ -20,6 +20,7 @@ use fastshark_engine::layout::changes::{difference, place_of, scrolled};
 use fastshark_engine::media::file::Piece;
 use fastshark_engine::media::sound::{Device, Frame, Mixer, Speaker};
 use fastshark_engine::net::{self, Fetch, Fetched, Flow, Request, Response, STOPPED};
+use fastshark_engine::page::Foreseen;
 use fastshark_engine::paint::{self, Canvas, Ground, Mark, Painter, Parts, Rect};
 use fastshark_engine::script::frames::{self as inner, Wish};
 use fastshark_engine::script::storage::{Storage, StoreAnswer, StoreCall};
@@ -432,6 +433,8 @@ struct Inside {
     surface: Arc<Surface>,
 }
 
+type Early = Arc<Mutex<Vec<Foreseen>>>;
+
 struct Site {
     engine: Arc<Engine>,
     client: Arc<Client>,
@@ -439,6 +442,8 @@ struct Site {
     tabs: HashMap<u64, Tab>,
     /// Documents on their way: by tab.
     opening: HashMap<u64, Open>,
+    /// Files for pages that are still on their way.
+    early: HashMap<u64, (Url, Early)>,
     /// Where to draw the pages that can be seen.
     papers: HashMap<u64, Sheet>,
     next_dialog: u64,
@@ -521,6 +526,7 @@ impl Site {
             events,
             tabs: HashMap::new(),
             opening: HashMap::new(),
+            early: HashMap::new(),
             papers: HashMap::new(),
             next_dialog: 0,
             console: hello.console,
@@ -628,11 +634,14 @@ impl Site {
                 }
             }
             ToSite::Open(o) => self.open(*o),
+            ToSite::Early { tab, url, content_type, start } => self.foresee(tab, url, content_type, start.0),
             ToSite::Cancel { tab } => {
                 self.opening.remove(&tab);
+                self.early.remove(&tab);
             }
             ToSite::Close { tab } => {
                 self.opening.remove(&tab);
+                self.early.remove(&tab);
                 self.papers.remove(&tab);
                 self.drop_tab(tab);
             }
@@ -663,6 +672,19 @@ impl Site {
     }
 
     // ---- Documents ----
+
+    fn foresee(&mut self, tab: u64, url: Url, content_type: String, start: Vec<u8>) {
+        let e = self.early.entry(tab).or_insert_with(|| (url.clone(), Arc::default()));
+        if e.0 != url {
+            *e = (url.clone(), Arc::default());
+        }
+        let (engine, kept) = (self.engine.clone(), e.1.clone());
+        let work = move || {
+            let all = page::foresee(&engine, &url, &content_type, &start);
+            kept.lock().unwrap_or_else(PoisonError::into_inner).extend(all);
+        };
+        let _ = std::thread::Builder::new().name("early".into()).stack_size(STACK_SIZE).spawn(work);
+    }
 
     fn open(&mut self, mut o: Open) {
         let body = std::mem::take(&mut o.body);
@@ -701,6 +723,7 @@ impl Site {
             return;
         }
         let Some(o) = self.opening.remove(&id) else { return };
+        self.early.remove(&id);
         let mut t = Tab::new(doc, o.url.clone(), page.clone(), o.viewport, o.scale, o.visible);
         (t.view, t.scroll, t.framed) = (Some(view), o.scroll, o.around.is_some());
         t.mouse = self.tabs.get(&id).and_then(|t| t.mouse);

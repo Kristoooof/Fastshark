@@ -2,7 +2,7 @@
 
 use crate::os;
 use crate::profile::Profile;
-use crate::sites::Sites;
+use crate::sites::{Site, Sites};
 use crate::tab::Arrived;
 use crate::wire::Blob;
 use fastshark_engine::downloads::Download;
@@ -30,7 +30,14 @@ pub fn written(url: &Url, html: String) -> Arrived {
 
 /// Fetches any address, including the built-in ones. Web pages cannot open
 /// those, so their commands (`?remove=…`) always come from the user.
-pub fn fetch(sites: &Sites, profile: &Profile, to: &Navigation, tab: u64) -> Result<Arrived, Error> {
+/// `early` is the process that will most likely show the page.
+pub fn fetch(
+    sites: &Sites,
+    profile: &Profile,
+    to: &Navigation,
+    tab: u64,
+    early: Option<&Site>,
+) -> Result<Arrived, Error> {
     let engine = &*sites.engine;
     let url = &to.url;
     if url.scheme() != "fastshark" {
@@ -39,7 +46,12 @@ pub fn fetch(sites: &Sites, profile: &Profile, to: &Navigation, tab: u64) -> Res
         {
             return Ok(d);
         }
-        let r = page::request(&engine.net, to)?;
+        let peek = |url: &Url, content_type: &str, start: &[u8]| {
+            if let Some(s) = early {
+                sites.foresee(s, tab, url, content_type, start);
+            }
+        };
+        let r = page::request_watched(&engine.net, to, &peek)?;
         let body = Arc::new(Blob(r.body));
         return Ok(Arrived { url: r.url, posted: r.posted, status: r.status, content_type: r.content_type, body });
     }
@@ -327,7 +339,7 @@ mod tests {
         let bad = Url::parse("https://a.com/?\"<b>").expect("url");
         p.set_bookmark(&bad, Some("<i>&\"")).expect("saved");
         let get = |u: &str| {
-            let page = fetch(&sites, &p, &Url::parse(u).expect("url").into(), 0).map_err(|e| e.to_string())?;
+            let page = fetch(&sites, &p, &Url::parse(u).expect("url").into(), 0, None).map_err(|e| e.to_string())?;
             let html = String::from_utf8(page.body.0.clone()).expect("text");
             Ok::<_, String>(page::from_html(e, &page.url, &html))
         };

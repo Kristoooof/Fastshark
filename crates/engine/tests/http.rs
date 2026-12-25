@@ -397,3 +397,59 @@ fn answers_bit_by_bit() {
     ];
     assert_eq!(out, want);
 }
+
+/// Files at the top of a page are asked for before its end has arrived.
+#[test]
+fn files_of_half_a_page() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("port");
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().expect("address"))).expect("url");
+    let log = Log::default();
+    let seen = log.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let log = seen.clone();
+            std::thread::spawn(move || {
+                let mut lines = BufReader::new(stream.try_clone().expect("stream")).lines().map_while(Result::ok);
+                let line = lines.next().unwrap_or_default();
+                lines.take_while(|l| !l.is_empty()).for_each(drop);
+                let path = line.split(' ').nth(1).unwrap_or_default().to_string();
+                log.lock().expect("log").push(path.clone());
+                let head = |kind: &str, length: usize| {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nCache-Control: max-age=60\r\n\
+                         Content-Length: {length}\r\nConnection: close\r\n\r\n"
+                    )
+                };
+                if path != "/" {
+                    let (kind, body) =
+                        if path == "/a.css" { ("text/css", "p{color:red}") } else { ("text/javascript", "1") };
+                    let _ = write!(stream, "{}{body}", head(kind, body.len()));
+                    return;
+                }
+                let start = format!("<link rel=stylesheet href=/a.css><script src=/a.js></script>{}", " ".repeat(5000));
+                let end = "<p>end<script src=/b.js></script>";
+                let _ = write!(stream, "{}{start}", head("text/html", start.len() + end.len()));
+                // The end only comes when the others have been asked for.
+                let has_both = || log.lock().expect("log").len() >= 3;
+                let waited = (0..500).any(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    has_both()
+                });
+                let _ = write!(stream, "{}", if waited { end } else { "<p>no" });
+            });
+        }
+    });
+    let e = Engine::new(1 << 20).shared();
+    let kept = Mutex::new(Vec::new());
+    let peek = |url: &Url, kind: &str, start: &[u8]| {
+        kept.lock().expect("kept").extend(page::foresee(&e, url, kind, start));
+    };
+    let r = page::request_watched(&e.net, &url.into(), &peek).unwrap_or_else(|e| panic!("{e}"));
+    let p = page::open(&e, r).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(text(&p), "end");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let mut all = log.lock().expect("log").clone();
+    all.sort();
+    // Nothing was loaded twice.
+    assert_eq!(all, ["/", "/a.css", "/a.js", "/b.js"]);
+}

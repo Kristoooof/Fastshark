@@ -355,6 +355,16 @@ impl Sites {
         site.send(ToSite::Open(Box::new(o)));
     }
 
+    /// Tells a process how the page begins that it is about to get.
+    pub fn foresee(&self, site: &Site, tab: u64, url: &Url, content_type: &str, start: &[u8]) {
+        // Another process may be the one to show it.
+        if key(url) == site.key {
+            lock(&site.origins).insert(origin(url));
+            let (url, content_type, start) = (url.clone(), content_type.to_string(), Blob(start.to_vec()));
+            site.send(ToSite::Early { tab, url, content_type, start });
+        }
+    }
+
     /// Forgets what a closed tab kept.
     pub fn forget_tab(&self, tab: u64) {
         lock(&self.sessions).remove(&tab);
