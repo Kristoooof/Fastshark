@@ -107,10 +107,6 @@ impl Loader {
         self.codes.push(c);
     }
 
-    pub fn codes(&self) -> &[Arc<Code>] {
-        &self.codes
-    }
-
     pub fn has_work(&self) -> bool {
         let ready = |j: Option<&Job>| j.is_some_and(|j| !matches!(j.state, State::Waiting));
         ready(self.queue.front()) || ready(self.deferred.front()) || self.free.iter().any(|j| ready(Some(j)))

@@ -1926,9 +1926,7 @@ fn input(vm: &mut Vm, i: Input) {
         Input::HistoryLength(n) => world(vm).history = n,
         Input::Resources => images_arrived(vm),
         Input::Settled => {
-            let w = world(vm);
-            w.loader.settled = true;
-            habits::learn(&w.engine, &w.page.site, host::storage_origin(&w.url), w.loader.codes());
+            world(vm).loader.settled = true;
             images_arrived(vm);
         }
         Input::Freeze => freeze(vm),

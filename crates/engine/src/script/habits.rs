@@ -8,7 +8,7 @@ use crate::store::Site;
 use crate::{Engine, STACK_SIZE};
 use fastshark_js::code::Code;
 use std::hash::Hasher;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 const FILE: &str = "habits";
@@ -21,9 +21,18 @@ const MAX_FILE: usize = 1 << 20;
 
 type Known = Vec<(u64, Vec<u32>)>;
 
-/// The files that were read already, by origin.
+/// What is known about the scripts of a site.
 #[derive(Default)]
-pub struct Habits(Mutex<HashMap<String, Arc<Known>>>);
+pub struct Habits {
+    /// The files that were read already, by origin.
+    known: Mutex<HashMap<String, Arc<Known>>>,
+    /// Scripts in use, for origins that somebody watches.
+    watched: Mutex<HashMap<String, Vec<Weak<Code>>>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Only the same script has its functions at the same places.
 fn number_of(code: &Code) -> u64 {
@@ -39,7 +48,7 @@ fn is_large(code: &Code) -> bool {
 
 impl Habits {
     fn of(&self, engine: &Engine, origin: &str) -> Arc<Known> {
-        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut all = lock(&self.known);
         if let Some(k) = all.get(origin) {
             return k.clone();
         }
@@ -57,9 +66,11 @@ impl Habits {
     }
 }
 
-/// Compiles what `code` needed the last time, on another thread.
+/// Compiles what `code` needed the last time, on another thread, and finds out
+/// what it needs now.
 pub fn prepare(engine: &Engine, site: &Arc<Site>, origin: String, code: &Arc<Code>) {
     let Some(engine) = engine.me().filter(|_| is_large(code)) else { return };
+    watch(&engine, site, &origin, code);
     let (site, code) = (site.clone(), Arc::downgrade(code));
     let work = move || {
         let known = site.habits.of(&engine, &origin);
@@ -73,34 +84,55 @@ pub fn prepare(engine: &Engine, site: &Arc<Site>, origin: String, code: &Arc<Cod
     let _ = std::thread::Builder::new().name("prepare".into()).stack_size(STACK_SIZE).spawn(work);
 }
 
-/// Remembers a while from now what these scripts used until then.
-pub fn learn(engine: &Engine, site: &Arc<Site>, origin: String, codes: &[Arc<Code>]) {
-    let codes: Vec<_> = codes.iter().filter(|c| is_large(c)).map(Arc::downgrade).collect();
-    let Some(engine) = engine.me().filter(|_| !codes.is_empty()) else { return };
-    let site = Arc::downgrade(site);
+/// Looks after a while, and once more later, what the scripts of an origin
+/// used until then.
+fn watch(engine: &Arc<Engine>, site: &Arc<Site>, origin: &str, code: &Arc<Code>) {
+    let mut all = lock(&site.habits.watched);
+    let is_new = !all.contains_key(origin);
+    let codes = all.entry(origin.into()).or_default();
+    let code = Arc::downgrade(code);
+    if !codes.iter().any(|c| c.ptr_eq(&code)) {
+        codes.push(code);
+    }
+    drop(all);
+    if !is_new {
+        return;
+    }
+    let (engine, site, origin) = (Arc::downgrade(engine), Arc::downgrade(site), origin.to_string());
     let work = move || {
-        for wait in [6, 50] {
+        for wait in [8, 50] {
             std::thread::sleep(Duration::from_secs(wait));
-            let Some(site) = site.upgrade() else { return };
-            let old = site.habits.of(&engine, &origin);
-            let mut new = Known::new();
-            for c in codes.iter().filter_map(std::sync::Weak::upgrade) {
-                let (n, used) = (number_of(&c), c.used());
-                if !used.is_empty() && new.iter().all(|k| k.0 != n) {
-                    let before = old.iter().find(|k| k.0 == n).map_or(&[][..], |k| &k.1);
-                    new.push((n, merged(used, before)));
-                }
-            }
-            let is_new = new.iter().any(|k| !old.contains(k));
-            new.extend(old.iter().filter(|k| new.iter().all(|n| n.0 != k.0)).cloned().collect::<Vec<_>>());
-            if is_new {
-                let bytes = pack(&mut new);
-                engine.depot.call(&origin, FileCall::Replace(FILE.into(), bytes));
-                site.habits.0.lock().unwrap_or_else(PoisonError::into_inner).insert(origin.clone(), Arc::new(new));
-            }
+            let (Some(engine), Some(site)) = (engine.upgrade(), site.upgrade()) else { return };
+            learn(&engine, &site, &origin);
+        }
+        if let Some(site) = site.upgrade() {
+            lock(&site.habits.watched).remove(&origin);
         }
     };
     let _ = std::thread::Builder::new().name("learn".into()).stack_size(1 << 20).spawn(work);
+}
+
+/// Remembers what the scripts of an origin used so far.
+fn learn(engine: &Engine, site: &Site, origin: &str) {
+    let codes: Vec<_> =
+        lock(&site.habits.watched).get(origin).into_iter().flatten().filter_map(Weak::upgrade).collect();
+    let old = site.habits.of(engine, origin);
+    let mut new = Known::new();
+    for c in codes {
+        let (n, used) = (number_of(&c), c.used());
+        if !used.is_empty() && new.iter().all(|k| k.0 != n) {
+            let before = old.iter().find(|k| k.0 == n).map_or(&[][..], |k| &k.1);
+            new.push((n, merged(used, before)));
+        }
+    }
+    if new.iter().all(|k| old.contains(k)) {
+        return;
+    }
+    let others: Vec<_> = old.iter().filter(|k| new.iter().all(|n| n.0 != k.0)).cloned().collect();
+    new.extend(others);
+    let bytes = pack(&mut new);
+    engine.depot.call(origin, FileCall::Replace(FILE.into(), bytes));
+    lock(&site.habits.known).insert(origin.into(), Arc::new(new));
 }
 
 /// What was needed now, then what was needed only earlier.
@@ -194,7 +226,7 @@ mod tests {
     #[test]
     fn what_was_used_is_compiled_first() {
         // Short functions are compiled at once.
-        let long = "let x = [1, 2, 3].map(v => v + 1);".repeat(300).replace("let x", "globalThis.x");
+        let long = "let x = [1, 2, 3].map(v => v + 1);".repeat(600).replace("let x", "globalThis.x");
         let inner = format!("function d(){{{long}}}");
         let text =
             format!("function a(){{{inner};{long};return d}} function b(){{{long}}} function c(){{{long}}} a()()");
@@ -208,5 +240,20 @@ mod tests {
         let ready = |c: &Code| c.lazy.as_ref().is_some_and(|l| l.full.get().is_some());
         assert_eq!(second.children.iter().map(|c| ready(c)).collect::<Vec<_>>(), [true, false, false]);
         assert!(merged(vec![1, 2], &[2, 3]) == [1, 2, 3]);
+
+        // The same by way of the file, as when the program starts again.
+        let engine = Engine::new(1 << 20).shared();
+        let url = crate::Url::parse("https://a.hu/").expect("url");
+        let site = engine.store.site(&url);
+        prepare(&engine, &site, "https://a.hu".into(), &first);
+        learn(&engine, &site, "https://a.hu");
+        drop(site);
+        let (site, third) = (engine.store.site(&url), compiled());
+        prepare(&engine, &site, "https://a.hu".into(), &third);
+        let start = std::time::Instant::now();
+        while !ready(&third.children[0]) && start.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(third.children.iter().map(|c| ready(c)).collect::<Vec<_>>(), [true, false, false]);
     }
 }
