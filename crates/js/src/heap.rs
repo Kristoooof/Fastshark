@@ -97,6 +97,10 @@ impl Table {
 
 /// The layout of all objects that got the same properties in the same order.
 struct Shape {
+    /// Its number, by which objects and caches know it: the lower bits are its
+    /// place, and the others say how often that was used before. So the number
+    /// of one that is gone never means another one.
+    id: u32,
     proto: Option<Obj>,
     table: Rc<RefCell<Table>>,
     len: u32,
@@ -113,6 +117,14 @@ pub struct Dictionary {
     index: HashMap<Key, u32>,
     entries: Vec<Option<(Key, Flags, Value)>>,
     proto: Option<Obj>,
+}
+
+const PLACE_BITS: u32 = 24;
+/// Numbers above this mean something else, like `NO_SHAPE`.
+const LAST_USE: u32 = 0xFD;
+
+fn shape_place(id: u32) -> usize {
+    (id & ((1 << PLACE_BITS) - 1)) as usize
 }
 
 /// Marks an object with a dictionary; such objects are never cached.
@@ -555,25 +567,29 @@ impl Heap {
     // ---- Shapes ----
 
     fn shape(&self, id: u32) -> &Shape {
-        self.shapes[id as usize].as_ref().expect("shape is alive")
+        self.shapes[shape_place(id)].as_ref().expect("shape is alive")
     }
 
     fn shape_mut(&mut self, id: u32) -> &mut Shape {
-        self.shapes[id as usize].as_mut().expect("shape is alive")
+        self.shapes[shape_place(id)].as_mut().expect("shape is alive")
     }
 
-    fn add_shape(&mut self, s: Shape) -> u32 {
+    /// Whether this number still means a shape.
+    pub fn is_shape(&self, id: u32) -> bool {
+        self.shapes.get(shape_place(id)).is_some_and(|s| s.as_ref().is_some_and(|s| s.id == id))
+    }
+
+    fn add_shape(&mut self, mut s: Shape) -> u32 {
         self.debt += size_of::<Shape>();
-        match self.free_shapes.pop() {
-            Some(i) => {
-                self.shapes[i as usize] = Some(s);
-                i
-            }
-            None => {
-                self.shapes.push(Some(s));
-                self.shapes.len() as u32 - 1
-            }
+        let id = self.free_shapes.pop().unwrap_or(self.shapes.len() as u32);
+        // That many need more memory than a page may have.
+        assert!(id != 1 << PLACE_BITS, "too many shapes");
+        s.id = id;
+        match self.shapes.get_mut(shape_place(id)) {
+            Some(place) => *place = Some(s),
+            None => self.shapes.push(Some(s)),
         }
+        id
     }
 
     pub fn root_shape(&mut self, proto: Option<Obj>) -> u32 {
@@ -584,6 +600,7 @@ impl Heap {
             self.become_proto(p);
         }
         let s = self.add_shape(Shape {
+            id: 0,
             proto,
             table: Rc::default(),
             len: 0,
@@ -626,7 +643,8 @@ impl Heap {
         let len = t.keys.len() as u32;
         let table = Rc::new(RefCell::new(t));
         let next = HashMap::default();
-        let shape = self.add_shape(Shape { proto, table, len, parent: NO_SHAPE, next, unique: true, marked: false });
+        let shape =
+            self.add_shape(Shape { id: 0, proto, table, len, parent: NO_SHAPE, next, unique: true, marked: false });
         self.get_mut(o).shape = shape;
     }
 
@@ -652,7 +670,7 @@ impl Heap {
         };
         table.borrow_mut().push(key, flags);
         let next = HashMap::default();
-        let new = Shape { proto, table, len: len as u32 + 1, parent: id, next, unique: false, marked: false };
+        let new = Shape { id: 0, proto, table, len: len as u32 + 1, parent: id, next, unique: false, marked: false };
         let new = self.add_shape(new);
         self.shape_mut(id).next.insert((key, flags), new);
         new
@@ -813,6 +831,11 @@ impl Heap {
         if object.is_proto || !object.extensible || object.shape == shape {
             return false;
         }
+        // Nobody may have had it for a while.
+        if !self.is_shape(shape) {
+            return false;
+        }
+        let object = self.get_mut(o);
         object.shape = shape;
         object.slots.push(value);
         self.debt += size_of::<Value>();
@@ -1079,7 +1102,7 @@ impl Heap {
                 m.objects.extend(d.proto);
                 d.entries.iter().flatten().for_each(|(_, _, v)| m.value(v));
             }
-            None => m.objects.extend(shapes.get(o.shape as usize).and_then(|s| s.as_ref()?.proto)),
+            None => m.objects.extend(shapes.get(shape_place(o.shape)).and_then(|s| s.as_ref()?.proto)),
         }
     }
 
@@ -1150,8 +1173,8 @@ impl Heap {
             } else if let Some(shape) = m.shapes.pop() {
                 let mut shape = shape;
                 while shape != NO_SHAPE {
-                    let Some(Some(s)) = self.shapes.get_mut(shape as usize) else { break };
-                    if std::mem::replace(&mut s.marked, true) {
+                    let Some(Some(s)) = self.shapes.get_mut(shape_place(shape)) else { break };
+                    if s.id != shape || std::mem::replace(&mut s.marked, true) {
                         break;
                     }
                     m.objects.extend(s.proto);
@@ -1209,21 +1232,20 @@ impl Heap {
                 self.free_cells.push(i as u32);
             }
         }
-        let dead: Vec<u32> = (0..self.shapes.len() as u32)
-            .filter(|i| self.shapes[*i as usize].as_ref().is_some_and(|s| !s.marked))
-            .collect();
-        for i in dead {
-            self.shapes[i as usize] = None;
-            self.free_shapes.push(i);
+        for place in &mut self.shapes {
+            if let Some(s) = place.take_if(|s| !s.marked)
+                && s.id >> PLACE_BITS < LAST_USE
+            {
+                self.free_shapes.push(s.id + (1 << PLACE_BITS));
+            }
         }
         let shapes = &self.shapes;
-        let alive = |i: &u32| shapes[*i as usize].is_some();
+        let alive = |i: &u32| shapes[shape_place(*i)].as_ref().is_some_and(|s| s.id == *i);
         self.roots.retain(|_, s| alive(s));
         let stale: Vec<(u32, (Key, Flags))> = shapes
             .iter()
-            .enumerate()
-            .filter_map(|(i, s)| Some((i as u32, s.as_ref()?)))
-            .flat_map(|(i, s)| s.next.iter().filter(|(_, n)| !alive(n)).map(move |(k, _)| (i, *k)))
+            .flatten()
+            .flat_map(|s| s.next.iter().filter(|(_, n)| !alive(n)).map(move |(k, _)| (s.id, *k)))
             .collect();
         for (i, k) in stale {
             self.shape_mut(i).next.remove(&k);
@@ -1237,7 +1259,7 @@ impl Heap {
             }
         }
         self.atoms.sweep();
-        // Numbers of freed shapes are used again: nothing cached is valid.
+        // Numbers of names and objects are used again.
         self.generation = self.generation.wrapping_add(1);
         for l in [&mut self.new, &mut self.new_cells, &mut self.changed, &mut self.changed_cells] {
             l.clear();

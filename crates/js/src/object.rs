@@ -32,7 +32,6 @@ pub struct NativeFunction {
 #[derive(Clone, Copy, Debug)]
 pub struct Site {
     pub shape: u32,
-    pub generation: u32,
     /// Only checked for inherited properties.
     pub epoch: u32,
     pub holder: u32,
@@ -41,7 +40,7 @@ pub struct Site {
 
 impl Site {
     /// Like no object, not even one without a shape.
-    pub const EMPTY: Site = Site { shape: u32::MAX - 2, generation: 0, epoch: 0, holder: u32::MAX, slot: 0 };
+    pub const EMPTY: Site = Site { shape: u32::MAX - 2, epoch: 0, holder: u32::MAX, slot: 0 };
 }
 
 /// A place in the source that names a property or a global variable.
@@ -807,10 +806,8 @@ pub fn trace_linked(c: &Linked, m: &mut Marker) {
     }
     c.heat.trace(m);
     // What is known about properties stays known where it matters.
-    let current = |s: &Cell<Site>| {
-        let site = s.get();
-        (site.generation == m.generation && site.shape < Site::EMPTY.shape - 1).then_some(site)
-    };
+    // The numbers of those that are gone do no harm.
+    let current = |s: &Cell<Site>| Some(s.get()).filter(|s| s.shape < Site::EMPTY.shape - 1);
     let mut shapes = Vec::new();
     for op in &c.code.ops {
         if let crate::code::Op::SetProp(i) | crate::code::Op::DefineProp(i) | crate::code::Op::MakeObject(_, i) = op
@@ -821,11 +818,7 @@ pub fn trace_linked(c: &Linked, m: &mut Marker) {
         }
     }
     for Named { site: s, .. } in &c.places {
-        if let Some(mut site) = current(s) {
-            shapes.push(site.shape);
-            site.generation = m.generation.wrapping_add(1);
-            s.set(site);
-        }
+        shapes.extend(current(s).map(|s| s.shape));
     }
     m.shapes(&shapes);
 }

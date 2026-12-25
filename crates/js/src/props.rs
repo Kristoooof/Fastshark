@@ -45,11 +45,13 @@ pub const MISSING: u32 = u32::MAX;
 #[derive(Clone, Copy)]
 pub struct Place {
     key: Key,
+    /// `Heap::generation` then; names get other numbers.
+    generation: u32,
     site: Site,
 }
 
 impl Place {
-    pub const EMPTY: Place = Place { key: k::LENGTH, site: Site::EMPTY };
+    pub const EMPTY: Place = Place { key: k::LENGTH, generation: 0, site: Site::EMPTY };
 }
 
 pub const PLACES: usize = 2048;
@@ -953,11 +955,7 @@ impl Vm {
     fn known_site(&self, o: Obj, key: Key) -> Option<Site> {
         let shape = self.heap.get(o).shape;
         let p = &self.places[place(shape, key)];
-        if p.site.shape != shape
-            || p.key != key
-            || p.site.generation != self.heap.generation
-            || !self.is_regular(o, key)
-        {
+        if p.site.shape != shape || p.key != key || p.generation != self.heap.generation || !self.is_regular(o, key) {
             return None;
         }
         (p.site.holder == u32::MAX || p.site.epoch == self.heap.epoch).then_some(p.site)
@@ -970,7 +968,7 @@ impl Vm {
         if site.holder != u32::MAX {
             self.heap.seek(key);
         }
-        self.places[place(site.shape, key)] = Place { key, site };
+        self.places[place(site.shape, key)] = Place { key, generation: self.heap.generation, site };
         Some(site)
     }
 
@@ -985,8 +983,7 @@ impl Vm {
         if key == k::LENGTH && self.heap.proto(o) == Some(self.protos[crate::realm::Proto::Array as usize]) {
             return None;
         }
-        let mut site =
-            Site { shape, generation: self.heap.generation, epoch: self.heap.epoch, holder: u32::MAX, slot: 0 };
+        let mut site = Site { shape, epoch: self.heap.epoch, holder: u32::MAX, slot: 0 };
         let mut at = o;
         loop {
             let s = self.heap.get(at).shape;
@@ -1017,7 +1014,7 @@ impl Vm {
         let Value::Obj(o) = v else { return std::ptr::null() };
         let object = self.heap.get(*o);
         let site = linked.places[i as usize].site.get();
-        if object.shape != site.shape || site.generation != self.heap.generation {
+        if object.shape != site.shape {
             if site.shape == DICTIONARY && site.holder == o.0 {
                 return self.heap.entry_at(*o, linked.places[i as usize].key, site.slot);
             }
@@ -1042,7 +1039,7 @@ impl Vm {
         let Value::Obj(o) = v else { return None };
         let object = self.heap.get(*o);
         let site = linked.places[i as usize].site.get();
-        if object.shape != site.shape || site.generation != self.heap.generation {
+        if object.shape != site.shape {
             return None;
         }
         let holder = if site.holder == u32::MAX {
@@ -1162,7 +1159,7 @@ impl Vm {
         };
         let object = self.heap.get(*o);
         let site = linked.places[i as usize].site.get();
-        if object.shape != site.shape || site.generation != self.heap.generation {
+        if object.shape != site.shape {
             // The length of arrays is asked for all the time.
             if linked.places[i as usize].key == k::LENGTH
                 && let Value::Str(s) = v
@@ -1201,8 +1198,8 @@ impl Vm {
             return;
         }
         if let Some((slot, _)) = self.heap.slot_in_shape(object.shape, key) {
-            let (shape, generation, epoch) = (object.shape, self.heap.generation, self.heap.epoch);
-            linked.places[i as usize].site.set(Site { shape, generation, epoch, holder: u32::MAX, slot: slot as u32 });
+            let (shape, epoch) = (object.shape, self.heap.epoch);
+            linked.places[i as usize].site.set(Site { shape, epoch, holder: u32::MAX, slot: slot as u32 });
         }
     }
 
@@ -1261,7 +1258,7 @@ impl Vm {
         let Value::Obj(o) = self.stack[n - 2] else { return false };
         let site = linked.places[i as usize].site.get();
         let object = self.heap.get(o);
-        if object.shape != site.shape || site.generation != self.heap.generation {
+        if object.shape != site.shape {
             return false;
         }
         if site.holder == u32::MAX {
@@ -1293,8 +1290,8 @@ impl Vm {
             && !matches!(self.heap.get(o).slots[slot], Value::Accessor(..))
         {
             self.heap.get_mut(o).slots[slot] = v;
-            let (generation, epoch) = (self.heap.generation, self.heap.epoch);
-            linked.places[i as usize].site.set(Site { shape, generation, epoch, holder: u32::MAX, slot: slot as u32 });
+            let epoch = self.heap.epoch;
+            linked.places[i as usize].site.set(Site { shape, epoch, holder: u32::MAX, slot: slot as u32 });
             return Ok(());
         }
         self.scoped(&[target.clone(), v.clone()], |vm| vm.assign(target, key, v, strict))?;
@@ -1305,7 +1302,7 @@ impl Vm {
                 && let Some((slot, flags)) = self.heap.slot_in_shape(after, key)
                 && flags.has(Flags::WRITABLE)
             {
-                let (generation, epoch) = (self.heap.generation, self.heap.epoch);
+                let epoch = self.heap.epoch;
                 let added = after != shape;
                 if added && (slot + 1 != self.heap.get(o).slots.len() || self.heap.slot_in_shape(shape, key).is_some())
                 {
@@ -1315,7 +1312,7 @@ impl Vm {
                 if added {
                     self.heap.seek(key);
                 }
-                linked.places[i as usize].site.set(Site { shape, generation, epoch, holder, slot: slot as u32 });
+                linked.places[i as usize].site.set(Site { shape, epoch, holder, slot: slot as u32 });
             }
         }
         Ok(())
@@ -1329,7 +1326,7 @@ impl Vm {
         let o = self.make_with(crate::realm::Proto::Object, || Kind::Ordinary);
         let root = self.heap.get(o).shape;
         let values = self.stack.split_off(at);
-        if site.shape == root && site.generation == self.heap.generation {
+        if site.shape == root && self.heap.is_shape(site.holder) {
             let object = self.heap.get_mut(o);
             (object.shape, object.slots) = (site.holder, values);
             self.heap.debt += n * size_of::<Value>();
@@ -1339,8 +1336,8 @@ impl Vm {
             }
             let object = self.heap.get(o);
             if object.shape != NO_SHAPE && object.slots.len() == n {
-                let (generation, holder) = (self.heap.generation, object.shape);
-                linked.places[i as usize].site.set(Site { shape: root, generation, epoch: 0, holder, slot: n as u32 });
+                let holder = object.shape;
+                linked.places[i as usize].site.set(Site { shape: root, epoch: 0, holder, slot: n as u32 });
             }
         }
         self.stack.push(Value::Obj(o));
@@ -1360,11 +1357,7 @@ impl Vm {
         let site = linked.places[i as usize].site.get();
         let object = self.heap.get(o);
         let (shape, count) = (object.shape, object.slots.len());
-        if shape == site.shape
-            && site.generation == self.heap.generation
-            && site.slot as usize == count
-            && self.heap.add_cached(o, site.holder, v.clone())
-        {
+        if shape == site.shape && site.slot as usize == count && self.heap.add_cached(o, site.holder, v.clone()) {
             return Ok(());
         }
         let key = linked.places[i as usize].key;
@@ -1375,14 +1368,7 @@ impl Vm {
         self.heap.put(o, key, v, Flags::ALL);
         let object = self.heap.get(o);
         if shape != NO_SHAPE && object.shape != NO_SHAPE && object.slots.len() == count + 1 {
-            let generation = self.heap.generation;
-            linked.places[i as usize].site.set(Site {
-                shape,
-                generation,
-                epoch: 0,
-                holder: object.shape,
-                slot: count as u32,
-            });
+            linked.places[i as usize].site.set(Site { shape, epoch: 0, holder: object.shape, slot: count as u32 });
         }
         Ok(())
     }

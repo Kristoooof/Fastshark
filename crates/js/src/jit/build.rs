@@ -1404,8 +1404,11 @@ impl<'a, 'b> Builder<'a, 'b> {
 
     fn site(&self, i: u32) -> Option<Site> {
         let s = self.linked.places[i as usize].site.get();
-        let ok = s.shape < crate::heap::NO_SHAPE - 1 && s.generation == self.vm.heap.generation;
-        ok.then_some(s)
+        let heap = &self.vm.heap;
+        // Where nothing was found, or something was only added, that is not
+        // the number of an object.
+        let is_there = s.holder == u32::MAX || s.slot == MISSING || heap.is_live(Obj(s.holder));
+        (heap.is_shape(s.shape) && is_there).then_some(s)
     }
 
     fn check_shape(&mut self, at: Value, shape: u32, slow: Block) {
@@ -1605,7 +1608,7 @@ impl<'a, 'b> Builder<'a, 'b> {
     fn define_prop(&mut self, i: u32) {
         let n = self.stack.len();
         let (o, v) = (self.stack[n - 2], self.stack[n - 1]);
-        let (Some(site), true) = (self.site(i), matches!(o.ty(), Ty::Any | Ty::Obj)) else {
+        let (Some(site), true) = (self.site_to_write(i), matches!(o.ty(), Ty::Any | Ty::Obj)) else {
             self.step(2, 1);
             return;
         };
@@ -1628,6 +1631,13 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
         (self.locals, self.stack) = after;
+    }
+
+    /// The same for writing, where an object may get another shape.
+    fn site_to_write(&self, i: u32) -> Option<Site> {
+        let s = self.linked.places[i as usize].site.get();
+        let heap = &self.vm.heap;
+        (heap.is_shape(s.shape) && (s.holder == u32::MAX || heap.is_shape(s.holder))).then_some(s)
     }
 
     /// Adds a property to an object of a certain shape.
@@ -1784,7 +1794,7 @@ impl<'a, 'b> Builder<'a, 'b> {
     fn set_prop(&mut self, i: u32) {
         let n = self.stack.len();
         let (o, v) = (self.stack[n - 2], self.stack[n - 1]);
-        let site = self.site(i);
+        let site = self.site_to_write(i);
         let (Some(site), true) = (site, matches!(o.ty(), Ty::Any | Ty::Obj)) else {
             self.step(2, 1);
             return;

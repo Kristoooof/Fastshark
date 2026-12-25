@@ -1297,6 +1297,7 @@ fn worlds_end_with_their_last_object() {
         vm.host = Some(Box::new(first));
         run_there(vm, "var a = 1; (function () { return a })")
     });
+    let held = vm.hold(of_first.clone());
     vm.in_realm(second, |vm| run_there(vm, "var a = 2"));
     vm.move_into(second, window);
     assert_eq!(vm.global_of(second), Some(window));
@@ -1307,7 +1308,6 @@ fn worlds_end_with_their_last_object() {
     let seen = vm.call(&of_first, Value::Undefined, &[]).expect("runs");
     assert_eq!(vm.display(&seen), "1");
     vm.close_realm(first);
-    let held = vm.hold(of_first);
     vm.collect(&[]);
     assert!(vm.host_of(first).is_some());
     vm.release(held);
