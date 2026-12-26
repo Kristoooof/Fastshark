@@ -161,6 +161,11 @@ fn frames() {
 }
 
 #[test]
+fn old_parts() {
+    compare("regi");
+}
+
+#[test]
 fn dom() {
     compare("dom");
 }

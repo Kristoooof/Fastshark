@@ -625,10 +625,8 @@ impl Net {
         };
         set("accept", accept);
         set("accept-language", self.language.as_deref().unwrap_or_default());
-        if url.host_str() == Some("fonts.googleapis.com") {
-            // It only gives variable fonts in the small format to browsers it
-            // knows, and large files for every width and weight to others.
-            set("user-agent", &format!("{} {LIKE}", user_agent()));
+        if is_choosy(url) {
+            set("user-agent", &user_agent_for(url));
         }
         if !from.cross_site || from.safe_navigation {
             set("authorization", &self.logins.header(url));
@@ -1174,16 +1172,38 @@ const LIKE: &str = "Firefox/140.0";
 
 pub fn user_agent() -> String {
     static LIKE_KNOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let is_like = *LIKE_KNOWN.get_or_init(|| std::env::var_os(COMPATIBLE).is_some());
-    let os = if cfg!(target_os = "windows") {
-        "Windows NT 10.0; Win64; x64"
-    } else if cfg!(target_os = "macos") {
-        "Macintosh; Intel Mac OS X 10_15_7"
-    } else {
-        "X11; Linux x86_64"
-    };
-    let own = format!("Fastshark/{}", env!("CARGO_PKG_VERSION"));
-    if is_like { format!("Mozilla/5.0 ({os}; rv:140.0) {own} {LIKE}") } else { format!("Mozilla/5.0 ({os}) {own}") }
+    if *LIKE_KNOWN.get_or_init(|| std::env::var_os(COMPATIBLE).is_some()) {
+        return like_known();
+    }
+    format!("Mozilla/5.0 ({OS}) {OWN}")
+}
+
+fn like_known() -> String {
+    format!("Mozilla/5.0 ({OS}; rv:140.0) {OWN} {LIKE}")
+}
+
+const OWN: &str = concat!("Fastshark/", env!("CARGO_PKG_VERSION"));
+const OS: &str = if cfg!(target_os = "windows") {
+    "Windows NT 10.0; Win64; x64"
+} else if cfg!(target_os = "macos") {
+    "Macintosh; Intel Mac OS X 10_15_7"
+} else {
+    "X11; Linux x86_64"
+};
+
+/// Sites that give browsers they do not know something worse: YouTube old
+/// scripts with everything twice, the fonts large files for every width and
+/// weight instead of variable ones.
+fn is_choosy(url: &Url) -> bool {
+    const SITES: [&str; 4] = ["youtube.com", "youtube-nocookie.com", "googlevideo.com", "fonts.googleapis.com"];
+    let host = url.host_str().unwrap_or_default();
+    SITES.iter().any(|s| host.strip_suffix(s).is_some_and(|rest| rest.is_empty() || rest.ends_with('.')))
+}
+
+/// What a site, and the scripts of its pages, get to see.
+pub fn user_agent_for(url: &Url) -> String {
+    let own = user_agent();
+    if is_choosy(url) && !own.ends_with(LIKE) { like_known() } else { own }
 }
 
 fn start() -> Result<Transport, String> {
@@ -1448,6 +1468,18 @@ fn data(url: &Url) -> Option<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_choosy_sites_see_a_known_name() {
+        let like = |u: &str| user_agent_for(&Url::parse(u).unwrap()).ends_with(LIKE);
+        assert!(
+            like("https://www.youtube.com/watch") && like("https://youtube.com/") && like("https://a.googlevideo.com/")
+        );
+        assert!(
+            !like("https://notyoutube.com/") && !like("https://youtube.com.example/") && !like("https://example.com/")
+        );
+        assert!(user_agent_for(&Url::parse("https://youtube.com/").unwrap()).contains(OWN));
+    }
 
     #[test]
     fn logins() {

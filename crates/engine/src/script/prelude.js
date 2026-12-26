@@ -87,7 +87,10 @@ const keys = { ctrlKey: false, shiftKey: false, altKey: false, metaKey: false };
 const CustomEvent = eventClass('CustomEvent', Event, { detail: null }, {
   initCustomEvent(type, bubbles, cancelable, detail) { this.initEvent(type, bubbles, cancelable); this[S].detail = detail; },
 });
-const UIEvent = eventClass('UIEvent', Event, { view: null, detail: 0 }, { get which() { return 0; } });
+const UIEvent = eventClass('UIEvent', Event, { view: null, detail: 0 }, {
+  get which() { return 0; },
+  initUIEvent(type, bubbles, cancelable, view = null, detail = 0) { this.initEvent(type, bubbles, cancelable); Object.assign(this[S], { view, detail }); },
+});
 const MouseEvent = eventClass('MouseEvent', UIEvent, { screenX: 0, screenY: 0, clientX: 0, clientY: 0, button: 0, buttons: 0, relatedTarget: null, movementX: 0, movementY: 0, ...keys }, {
   ...modifiers,
   get x() { return this.clientX; }, get y() { return this.clientY; },
@@ -111,6 +114,10 @@ eventClass('KeyboardEvent', UIEvent, { key: '', code: '', location: 0, repeat: f
     if (this.type === 'keypress') return this.key === 'Enter' ? 13 : this.key.codePointAt(0) || 0;
     const c = /^(?:Key|Digit)(.)$/.exec(this.code), f = /^F(\d+)$/.exec(this.key);
     return KEY_CODES[this.key] || (c ? c[1].charCodeAt(0) : f ? 111 + +f[1] : this.key.length === 1 ? this.key.toUpperCase().charCodeAt(0) : 0);
+  },
+  initKeyboardEvent(type, bubbles, cancelable, view = null, key = '', location = 0, ctrl, alt, shift, meta) {
+    this.initUIEvent(type, bubbles, cancelable, view, 0);
+    Object.assign(this[S], { key, location, ctrlKey: !!ctrl, altKey: !!alt, shiftKey: !!shift, metaKey: !!meta });
   },
   get charCode() { return this.type === 'keypress' ? this.keyCode : 0; },
   get which() { return this.keyCode; },
@@ -314,7 +321,7 @@ const handlers = (proto, names) => {
     });
   }
 };
-const GLOBAL_EVENTS = 'abort beforetoggle command animationcancel animationend animationiteration animationstart auxclick beforeinput blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata gotpointercapture input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange selectstart stalled submit suspend timeupdate toggle transitioncancel transitionend transitionrun transitionstart volumechange waiting wheel';
+const GLOBAL_EVENTS = 'abort beforematch beforetoggle command contextlost contextrestored cuechange slotchange animationcancel animationend animationiteration animationstart auxclick beforeinput blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata gotpointercapture input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange selectstart stalled submit suspend timeupdate toggle transitioncancel transitionend transitionrun transitionstart volumechange waiting wheel';
 expose(DOMException, Event, EventTarget);
 tagged(DOMException); tagged(Event); tagged(EventTarget);
 
@@ -446,7 +453,7 @@ const namespaceIn = (n, p) => {
   }
   return null;
 };
-constants(Node, { ELEMENT_NODE: 1, ATTRIBUTE_NODE: 2, TEXT_NODE: 3, CDATA_SECTION_NODE: 4, PROCESSING_INSTRUCTION_NODE: 7, COMMENT_NODE: 8, DOCUMENT_NODE: 9, DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11, DOCUMENT_POSITION_DISCONNECTED: 1, DOCUMENT_POSITION_PRECEDING: 2, DOCUMENT_POSITION_FOLLOWING: 4, DOCUMENT_POSITION_CONTAINS: 8, DOCUMENT_POSITION_CONTAINED_BY: 16, DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: 32 });
+constants(Node, { ELEMENT_NODE: 1, ATTRIBUTE_NODE: 2, TEXT_NODE: 3, CDATA_SECTION_NODE: 4, ENTITY_REFERENCE_NODE: 5, ENTITY_NODE: 6, PROCESSING_INSTRUCTION_NODE: 7, COMMENT_NODE: 8, DOCUMENT_NODE: 9, DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11, NOTATION_NODE: 12, DOCUMENT_POSITION_DISCONNECTED: 1, DOCUMENT_POSITION_PRECEDING: 2, DOCUMENT_POSITION_FOLLOWING: 4, DOCUMENT_POSITION_CONTAINS: 8, DOCUMENT_POSITION_CONTAINED_BY: 16, DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: 32 });
 
 // Lists of nodes are arrays underneath, but do not show it.
 class NodeList {
@@ -818,12 +825,14 @@ const READERS = {
   n: attr => function () { const v = parseInt(this.getAttribute(attr)); return isNaN(v) ? 0 : v; },
   m: attr => function () { const v = parseInt(this.getAttribute(attr)); return isNaN(v) ? -1 : v; },
   u: attr => function () { const v = this.getAttribute(attr); if (v === null) return ''; const u = $.url(v.trim(), doc.baseURI); return u ? u[0] : v; },
+  c: attr => function () { const v = this.getAttribute(attr); return v === null ? null : /^use-credentials$/i.test(v) ? 'use-credentials' : 'anonymous'; },
 };
 const switchTo = attr => function (v) { this.toggleAttribute(attr, !!v); }, writeTo = attr => function (v) { this.setAttribute(attr, v); };
+const writeOrRemove = attr => function (v) { v === null || v === undefined ? this.removeAttribute(attr) : this.setAttribute(attr, v); };
 const reflect = (proto, list) => {
   for (const item of list.split(' ')) {
     const [name, kind = 's', attr = name.toLowerCase()] = item.split(':');
-    accessor(proto, name, READERS[kind](attr), kind === 'b' ? switchTo(attr) : writeTo(attr));
+    accessor(proto, name, READERS[kind](attr), kind === 'b' ? switchTo(attr) : kind === 'c' ? writeOrRemove(attr) : writeTo(attr));
   }
 };
 const element = (name, tagNames, list, extra, Base = HTMLElement) => {
@@ -842,7 +851,7 @@ const urlParts = proto => {
     accessor(proto, part, function () { const u = $.url(this.href, doc.baseURI); return u ? u[i + 1] : ''; }, part === 'origin' ? undefined : function (v) { const u = $.setUrl(this.href, part, String(v)); if (u) this.href = u; });
   });
 };
-const Anchor = element('HTMLAnchorElement', 'a', 'href:u target download rel hreflang type ping referrerPolicy name', class extends HTMLElement {
+const Anchor = element('HTMLAnchorElement', 'a', 'href:u target download rel hreflang type ping referrerPolicy name charset coords rev shape', class extends HTMLElement {
   get text() { return this.textContent; } set text(v) { this.textContent = v; }
   get relList() { return cached(this, 'rel', () => new DOMTokenList(this, 'rel')); } set relList(v) { this.setAttribute('rel', v); }
   toString() { return this.href; }
@@ -941,7 +950,7 @@ const stepBy = (e, n) => {
 };
 const fileList = l => { const a = [...l]; hidden(a, 'item', i => a[i] || null); return a; };
 const takeFiles = (e, l) => { cached(e, 'files', () => null); const f = e[CACHE].files = fileList(l); $.shown(e, 'chosen', f.length === 0 ? null : f.length === 1 ? f[0].name : `${f.length} fájl`); };
-const Input = element('HTMLInputElement', 'input', 'name placeholder accept alt autocomplete dirName formAction:u formMethod formTarget formNoValidate:b max min step pattern size:n src:u multiple:b readOnly:b required:b disabled:b maxLength:m minLength:m defaultValue:s:value defaultChecked:b:checked width:n height:n', class extends field(HTMLElement) {
+const Input = element('HTMLInputElement', 'input', 'name placeholder accept alt autocomplete dirName formAction:u formMethod formTarget formNoValidate:b max min step pattern size:n src:u multiple:b readOnly:b required:b disabled:b maxLength:m minLength:m align formEnctype useMap defaultValue:s:value defaultChecked:b:checked width:n height:n', class extends field(HTMLElement) {
   get type() { const t = (this.getAttribute('type') || 'text').toLowerCase(); return TYPES.split(' ').includes(t) ? t : 'text'; }
   set type(v) { this.setAttribute('type', v); }
   get value() { if (this.type === 'file') { const f = this.files[0]; return f ? 'C:\\fakepath\\' + f.name : ''; } const v = sane(this, $.value(this)); return v === '' && (this.type === 'checkbox' || this.type === 'radio') && !this.hasAttribute('value') ? 'on' : v; }
@@ -960,7 +969,7 @@ const Input = element('HTMLInputElement', 'input', 'name placeholder accept alt 
   showPicker() { if (this.disabled || this.readOnly) throw new DOMException("Failed to execute 'showPicker' on 'HTMLInputElement': HTMLInputElement::showPicker() cannot be used on immutable controls.", 'InvalidStateError'); if (!$.activeNow()) throw new DOMException("Failed to execute 'showPicker' on 'HTMLInputElement': HTMLInputElement::showPicker() requires a user gesture.", 'NotAllowedError'); showPanel(this); }
 });
 mix(Input, typing);
-const TextArea = element('HTMLTextAreaElement', 'textarea', 'name placeholder autocomplete rows:n cols:n wrap readOnly:b required:b disabled:b maxLength:m minLength:m', class extends field(HTMLElement) {
+const TextArea = element('HTMLTextAreaElement', 'textarea', 'name placeholder autocomplete dirName rows:n cols:n wrap readOnly:b required:b disabled:b maxLength:m minLength:m', class extends field(HTMLElement) {
   get type() { return 'textarea'; }
   get value() { return $.value(this).replace(/\r\n?/g, '\n'); }
   set value(v) { typed.delete(this); $.setValue(this, v === null ? '' : String(v)); known(this); }
@@ -968,7 +977,7 @@ const TextArea = element('HTMLTextAreaElement', 'textarea', 'name placeholder au
   get textLength() { return this.value.length; }
 });
 mix(TextArea, typing);
-element('HTMLButtonElement', 'button', 'name value disabled:b formAction:u formMethod formTarget formNoValidate:b', class extends field(HTMLElement) {
+element('HTMLButtonElement', 'button', 'name value disabled:b formAction:u formMethod formEnctype formTarget formNoValidate:b', class extends field(HTMLElement) {
   get type() { const t = (this.getAttribute('type') || '').toLowerCase(); return t === 'button' || t === 'reset' ? t : 'submit'; }
   set type(v) { this.setAttribute('type', v); }
 });
@@ -1034,7 +1043,7 @@ const Form = element('HTMLFormElement', 'form', 'name target enctype encoding:s:
 });
 $.formNames(Form.prototype);
 
-const Image_ = element('HTMLImageElement', 'img', 'alt src:u srcset sizes loading decoding crossOrigin useMap isMap:b referrerPolicy fetchPriority name align', class extends HTMLElement {
+const Image_ = element('HTMLImageElement', 'img', 'alt src:u srcset sizes loading decoding crossOrigin:c useMap isMap:b referrerPolicy fetchPriority name align border hspace:n vspace:n longDesc:u lowsrc:u', class extends HTMLElement {
   get width() { const v = parseInt(this.getAttribute('width')); return $.isRendered(this) ? this.offsetWidth : isNaN(v) ? this.naturalWidth : v; }
   set width(v) { this.setAttribute('width', v); }
   get height() { const v = parseInt(this.getAttribute('height')); return $.isRendered(this) ? this.offsetHeight : isNaN(v) ? this.naturalHeight : v; }
@@ -1229,8 +1238,8 @@ $.sheetReset = e => { const o = e[CACHE] && e[CACHE].sheet; if (o) { o[SHEET].no
 // Styles written into the page are there at once, but whoever waits is told.
 $.sheetReady = e => { if (e.isConnected && e.localName === 'style') $.task(() => dispatch(e, trust(new Event('load')), true)); };
 element('HTMLStyleElement', 'style', 'media type', class extends HTMLElement { get sheet() { return this.isConnected ? sheetOf(this) : null; } get disabled() { const s = this.sheet; return !!s && s.disabled; } set disabled(v) { const s = this.sheet; if (s) s.disabled = v; } });
-element('HTMLLinkElement', 'link', 'href:u rel media type hreflang as crossOrigin disabled:b integrity referrerPolicy fetchPriority', class extends HTMLElement { get sheet() { return this.isConnected && /\bstylesheet\b/i.test(this.rel) && !this.hasAttribute('disabled') ? sheetOf(this) : null; } get relList() { return cached(this, 'rel', () => new DOMTokenList(this, 'rel')); } set relList(v) { this.setAttribute('rel', v); } });
-element('HTMLScriptElement', 'script', 'src:u type noModule:b charset crossOrigin defer:b integrity referrerPolicy fetchPriority event htmlFor:s:for', class extends HTMLElement {
+element('HTMLLinkElement', 'link', 'href:u rel media type hreflang as crossOrigin:c disabled:b integrity referrerPolicy fetchPriority', class extends HTMLElement { get sheet() { return this.isConnected && /\bstylesheet\b/i.test(this.rel) && !this.hasAttribute('disabled') ? sheetOf(this) : null; } get relList() { return cached(this, 'rel', () => new DOMTokenList(this, 'rel')); } set relList(v) { this.setAttribute('rel', v); } });
+element('HTMLScriptElement', 'script', 'src:u type noModule:b charset crossOrigin:c defer:b integrity referrerPolicy fetchPriority event htmlFor:s:for', class extends HTMLElement {
   get text() { return this.textContent; } set text(v) { this.textContent = v; }
   get async() { return this.hasAttribute('async') || !(this[CACHE] && this[CACHE].ordered) && !$.fromParser(this); }
   set async(v) { cached(this, 'ordered', () => false); this[CACHE].ordered = !v; $.ordered(this, !v); this.toggleAttribute('async', !!v); }
@@ -1246,7 +1255,7 @@ element('HTMLSlotElement', 'slot', 'name', class extends HTMLElement {
   assign() {}
 });
 element('HTMLTemplateElement', 'template', '', class extends HTMLElement { get content() { return $.content(this); } });
-element('HTMLIFrameElement', 'iframe', 'src:u srcdoc name width height allow allowFullscreen:b loading referrerPolicy frameBorder scrolling', class extends HTMLElement { get contentWindow() { return $.frameWindow(this); } get contentDocument() { return $.frameDocument(this); } getSVGDocument() { return this.contentDocument; } get sandbox() { return cached(this, 'sandbox', () => new DOMTokenList(this, 'sandbox')); } set sandbox(v) { this.setAttribute('sandbox', v); } });
+element('HTMLIFrameElement', 'iframe', 'src:u srcdoc name width height allow allowFullscreen:b loading referrerPolicy frameBorder scrolling align marginWidth marginHeight longDesc:u', class extends HTMLElement { get contentWindow() { return $.frameWindow(this); } get contentDocument() { return $.frameDocument(this); } getSVGDocument() { return this.contentDocument; } get sandbox() { return cached(this, 'sandbox', () => new DOMTokenList(this, 'sandbox')); } set sandbox(v) { this.setAttribute('sandbox', v); } });
 const CTX = $.shared('context'), LOOK = $.shared('look'), LIST = $.shared('steps');
 const nodeOf = c => c instanceof OffscreenCanvas || c instanceof ImageBitmap ? c[CTX] : c;
 const fileOf = (c, type, quality) => {
@@ -1584,7 +1593,7 @@ for (const k in NAMES_2D) matrixField(k, NAMES_2D[k]);
 for (let i = 0; i < 16; i++) matrixField(`m${(i >> 2) + 1}${i % 4 + 1}`, i);
 [DOMMatrixReadOnly, DOMMatrix].forEach(c => { tagged(c); expose(c); });
 define('WebKitCSSMatrix', DOMMatrix);
-const Media = element('HTMLMediaElement', '', 'src:u preload autoplay:b loop:b controls:b crossOrigin defaultMuted:b:muted', class extends HTMLElement {});
+const Media = element('HTMLMediaElement', '', 'src:u preload autoplay:b loop:b controls:b crossOrigin:c defaultMuted:b:muted', class extends HTMLElement {});
 const HTMLVideoElement = element('HTMLVideoElement', 'video', 'poster:u width:n height:n playsInline:b', class extends Media {});
 const Audio = element('HTMLAudioElement', 'audio', '', class extends Media {});
 factory('Audio', src => { const a = doc.createElement('audio'); a.preload = 'auto'; if (src !== undefined) a.src = src; return a; }, Audio.prototype);
@@ -1651,12 +1660,13 @@ const order = b => {
   if (p && p.popover !== null) { const how = b.popoverTargetAction; p.togglePopover(how === 'toggle' ? undefined : how === 'show'); }
 };
 element('HTMLDetailsElement', 'details', 'name', class extends HTMLElement { get open() { return $.flag(this, 'open'); } set open(v) { if (this.open !== !!v) { $.setFlag(this, 'open', !!v); this.toggleAttribute('open', !!v); $.task(() => dispatch(this, new Event('toggle'))); } } });
-const Table = element('HTMLTableElement', 'table', 'border cellPadding cellSpacing width align bgColor', class extends HTMLElement {
+const Table = element('HTMLTableElement', 'table', 'border cellPadding cellSpacing width align bgColor frame rules summary', class extends HTMLElement {
   get rows() { return $.live(this, ':scope > tr, :scope > thead > tr, :scope > tbody > tr, :scope > tfoot > tr'); }
   get tBodies() { return $.live(this, ':scope > tbody'); }
   get tHead() { return this.querySelector(':scope > thead'); } get tFoot() { return this.querySelector(':scope > tfoot'); } get caption() { return this.querySelector(':scope > caption'); }
   createTHead() { return this.tHead || this.insertBefore(doc.createElement('thead'), this.firstChild); }
   createTBody() { return this.appendChild(doc.createElement('tbody')); }
+  deleteTHead() { this.tHead?.remove(); } deleteTFoot() { this.tFoot?.remove(); } deleteCaption() { this.caption?.remove(); }
   createTFoot() { return this.tFoot || this.appendChild(doc.createElement('tfoot')); }
   createCaption() { return this.caption || this.insertBefore(doc.createElement('caption'), this.firstChild); }
   insertRow(i = -1) { const r = this.rows, tr = doc.createElement('tr'); if (!r.length) (this.tBodies[0] || this.createTBody()).appendChild(tr); else if (i < 0 || i >= r.length) r[r.length - 1].parentNode.appendChild(tr); else r[i].before(tr); return tr; }
@@ -1682,7 +1692,7 @@ element('HTMLTableCellElement', 'td th', 'headers abbr scope width height', clas
 element('HTMLTableCaptionElement', 'caption'); element('HTMLTableColElement', 'col colgroup', 'span:n');
 element('HTMLHtmlElement', 'html', 'version'); element('HTMLHeadElement', 'head'); element('HTMLTitleElement', 'title', '', class extends HTMLElement { get text() { return this.textContent; } set text(v) { this.textContent = v; } });
 element('HTMLBaseElement', 'base', 'href:u target'); element('HTMLMetaElement', 'meta', 'name content httpEquiv:s:http-equiv media charset');
-element('HTMLBodyElement', 'body', 'bgColor text link');
+element('HTMLBodyElement', 'body', 'bgColor text link vLink aLink background');
 element('HTMLDivElement', 'div', 'align'); element('HTMLSpanElement', 'span'); element('HTMLParagraphElement', 'p', 'align'); element('HTMLHeadingElement', 'h1 h2 h3 h4 h5 h6', 'align');
 element('HTMLUListElement', 'ul', 'type'); element('HTMLOListElement', 'ol', 'type start:n reversed:b'); element('HTMLLIElement', 'li', 'type value:n'); element('HTMLDListElement', 'dl'); element('HTMLMenuElement', 'menu');
 element('HTMLBRElement', 'br', 'clear'); element('HTMLHRElement', 'hr'); element('HTMLPreElement', 'pre listing xmp', 'width:n'); element('HTMLQuoteElement', 'q blockquote', 'cite:u'); element('HTMLModElement', 'ins del', 'cite:u dateTime');
@@ -1723,7 +1733,8 @@ class Document extends Node {
   get scrollingElement() { return this.documentElement; }
   get images() { return this.getElementsByTagName('img'); } get forms() { return this.getElementsByTagName('form'); }
   get links() { return $.live(this, 'a[href],area[href]'); } get scripts() { return this.getElementsByTagName('script'); }
-  get anchors() { return $.live(this, 'a[name]'); } get embeds() { return this.getElementsByTagName('embed'); } get plugins() { return this.embeds; }
+  get anchors() { return $.live(this, 'a[name]'); } get embeds() { return this.getElementsByTagName('embed'); } get plugins() { return this.embeds; } get applets() { return $.live(this, ':not(*)'); }
+  clear() {} captureEvents() {} releaseEvents() {} // still there for old pages, and do nothing
   get all() { return $.all; } // otherwise old pages take us for Internet Explorer
   get styleSheets() { return sheetsIn(this); }
   get fonts() { return fonts; }
@@ -1770,6 +1781,7 @@ class Document extends Node {
   open() { if (this === doc) $.openDocument(); return this; } close() { if (this === doc) $.closeDocument(); }
   exitFullscreen() { return leaveFull(); } webkitExitFullscreen() { leaveFull().catch(() => {}); } webkitCancelFullScreen() { this.webkitExitFullscreen(); } exitPointerLock() {} hasStorageAccess() { return Promise.resolve(!around.length); } requestStorageAccess() { return around.length ? Promise.reject(new DOMException("requestStorageAccess not allowed", "NotAllowedError")) : Promise.resolve(); }
 }
+for (const [name, of] of [['bgColor', 'bgColor'], ['fgColor', 'text'], ['linkColor', 'link'], ['vlinkColor', 'vLink'], ['alinkColor', 'aLink']]) accessor(Document.prototype, name, function () { return this.body?.[of] ?? ''; }, function (v) { if (this.body) this.body[of] = v; });
 mix(Document, parentMethods);
 handlers(Document.prototype, GLOBAL_EVENTS + ' readystatechange visibilitychange fullscreenchange fullscreenerror pointerlockchange DOMContentLoaded');
 class HTMLDocument extends Document {}
@@ -3491,7 +3503,7 @@ $.scrolling = e => { clearTimeout(RESTING.get(e)); RESTING.set(e, setTimeout(() 
 const scrollTo = (x, y) => { let b; if (typeof x === 'object' && x) ({ left: x, top: y, behavior: b } = x); glide(null, x, y, b); };
 define('scrollTo', scrollTo); define('scroll', scrollTo);
 define('scrollBy', (x, y) => { let b; if (typeof x === 'object' && x) ({ left: x = 0, top: y = 0, behavior: b } = x); const [l, t] = goalOf(null); glide(null, l + (+x || 0), t + (+y || 0), b); });
-const screen = {}; getters(screen, { width: () => $.viewport()[0], height: () => $.viewport()[1] + 80, availWidth: () => $.viewport()[0], availHeight: () => $.viewport()[1] + 80 });
+const screen = {}; getters(screen, { width: () => $.viewport()[0], height: () => $.viewport()[1] + 80, availWidth: () => $.viewport()[0], availHeight: () => $.viewport()[1] + 80, availLeft: () => 0, availTop: () => 0 });
 Object.assign(screen, { colorDepth: 24, pixelDepth: 24, orientation: Object.assign(new EventTarget(), { type: 'landscape-primary', angle: 0 }) });
 define('screen', screen);
 const call = f => typeof f === 'function' ? f : (f = String(f), () => (0, eval)(f));

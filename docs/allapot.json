@@ -1,6 +1,6 @@
 {
   "most": 15,
-  "dolog": "0.12.1: valódi oldalak a Chromium mellett, vízszintes görgetés, jelszóablak",
+  "dolog": "0.12.2: a YouTube ellenőrzése átmegy; most a szkriptek gyorsítása",
   "lepesek": [
     {
       "nev": "Alap",

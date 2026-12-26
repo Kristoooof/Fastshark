@@ -509,6 +509,22 @@ hibát mutat meg, ezért minden kiadás előtt érdemes megismételni.
 - **Kezelés:** HTTP-jelszóablak, fájlok behúzása az oldalra.
 - **Hátravan ebből:** az SVG-képekben lévő szöveg (például a jelvényeken) nem látszik.
 
+### 9/i. A YouTube ellenőrző programja – 0.12.2
+
+A 9/f rész feltevése téves volt: a kiszolgáló elfogadja a Fastsharkot. Az ellenőrző program (BotGuard) minden oldalnál más, és
+néhány véletlenszerűen választott szabványos tulajdonságot is lekérdez egy `img` elemtől. Ha ebből egy is hiányzik, a kiszolgáló csak
+`websafeFallbackToken`-t ad `integrityToken` helyett.
+
+- **Mérés:** 54 megnyitásból nagyjából minden ötödik bukott el; a Chromiumban 18-ból egy sem. A gépi kód kikapcsolva is, a Firefox
+  nevével is ugyanígy.
+- **Ok:** hiányzott a `Node.ENTITY_REFERENCE_NODE` (és két társa), az `img.border`; a `crossOrigin` pedig üres szöveget adott `null` helyett.
+- **Javítás után:** 45 megnyitásból 45 igazi token. Hogy a 41 másodperces hibát ez teljesen megszünteti-e, azt valódi lejátszással kell
+  kipróbálni: innen a YouTube bejelentkezést kér a filmekhez.
+- **Módszer, ha újra előjön:** a feladványt el kell menteni, a youtube.com egy üres lapján visszajátszani, és a lekérdezett
+  tulajdonságok típusát a Chromiuméval összevetni. Csak a szabvány hiányzó részeit pótoljuk, a program becsapása nem cél.
+- **Azonosító:** a YouTube az ismeretlen böngészőnek régi (ES5), pótlókönyvtárakkal teli kódot ad. Ezért ott (`is_choosy`, `net.rs`) a saját
+  nevünk mellett a Firefoxé is szerepel, és a 2021-es változat jön.
+
 ### 10. Videó II.: minden formátum ✔ (0.12.0), VP8 nélkül
 AV1, 10 bites VP9 és HDR (a képernyőhöz igazított színekkel), MP3, FLAC, WAV és Ogg (Opus, Vorbis).
 **Feltétel:** minden formátum próbafájlja végigmegy és tekerhető, a hibás fájlok próbája egyiknél sem okoz összeomlást, és
@@ -571,7 +587,7 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 
 ## Ismert hiányok
 
-**YouTube:** a rendes videó kb. 41 másodperc után hibát dobhat (lásd a 9/f részt); a `--compat` kapcsolóval újra ki kell próbálni.
+**YouTube:** a 41 másodperc utáni hiba egyik oka megszűnt (lásd a 9/i részt); valódi gépen ellenőrizni kell.
 
 **Megjelenítés:** nincs `border-image`, `scroll-snap`, függőleges írás és 3D-s átalakítás; az SVG-képekben a szöveg nem látszik. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
 
