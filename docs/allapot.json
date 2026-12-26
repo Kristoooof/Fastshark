@@ -1,6 +1,6 @@
 {
   "most": 15,
-  "dolog": "Űrlapok: lenyíló listák, szövegkijelölés egérrel; fájlfeltöltés",
+  "dolog": "0.12.0 kiadása: formátumok, űrlapok, fájlfeltöltés, menü, hasábok",
   "lepesek": [
     {
       "nev": "Alap",
@@ -35,7 +35,7 @@
     {
       "nev": "Videó és hang",
       "suly": 12,
-      "kesz": 95
+      "kesz": 97
     },
     {
       "nev": "Teljesítmény",
@@ -49,13 +49,13 @@
     },
     {
       "nev": "Teljesítmény II.",
-      "kesz": 90,
+      "kesz": 92,
       "suly": 12
     },
     {
       "nev": "Videó II.: minden formátum",
       "suly": 6,
-      "kesz": 95
+      "kesz": 100
     },
     {
       "nev": "Videó III.: hardveres dekódolás",
@@ -65,22 +65,22 @@
     {
       "nev": "Videó IV.: hang és kényelem",
       "suly": 6,
-      "kesz": 65
+      "kesz": 70
     },
     {
       "nev": "CSS I.",
       "suly": 9,
-      "kesz": 80
+      "kesz": 85
     },
     {
       "nev": "CSS II.",
       "suly": 7,
-      "kesz": 0
+      "kesz": 20
     },
     {
       "nev": "Hétköznapi használat I.",
       "suly": 7,
-      "kesz": 85
+      "kesz": 90
     },
     {
       "nev": "Hétköznapi használat II.",

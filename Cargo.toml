@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/engine", "crates/js", "crates/shell"]
 
 [workspace.package]
-version = "0.11.4"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.90"
 publish = false

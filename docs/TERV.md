@@ -474,7 +474,27 @@ Chromiuméval. A mérés után további kb. 10% jött le a YouTube fő szálár�
 - **Google Drive:** a H.264-es és AAC-s fájlok lejátszása, a tekerés és a beágyazott lejátszó működik; a hiba okához egy nyilvánosan
   megosztott videó kell.
 
-### 10. Videó II.: minden formátum
+### 9/g. Az éjszakai kör a 10. és a 15. lépés között – 0.12.0
+
+- **Formátumok (10. lépés):** AV1 a gyors, kézzel írt gépi részekkel (egy 1080p-s kép 9 ms, mint a VP9-nél), 10 bites VP9, HDR (PQ és
+  HLG, a Chromiummal egyező színekkel), MP3, AAC, FLAC, WAV, Ogg (Opus, Vorbis, FLAC). A tekerés fél másodperc helyett 10–70 ms.
+  A közvetlenül megnyitott film és hangfájl saját lejátszóoldalt kap.
+- **Hang (12. lépés):** Web Audio 71 próbával, mind egyezik a Chromiummal; feliratok a `<track>` elemből.
+- **CSS I. (13. lépés):** egymásba ágyazott szabályok, `@container`, `:active`, `outline`, `text-shadow`, `cursor`, `mix-blend-mode`,
+  `backdrop-filter`, `background-attachment`, egy képként áttetsző dobozok, sima görgetés, a szaggatott és pontozott keretek.
+- **CSS II. (14. lépés):** többhasábos szöveg (`columns`, `column-span`, `break-inside`, a sorpárok együtt maradnak), `::placeholder`,
+  `accent-color`.
+- **Űrlapok (15. lépés):** minden mező úgy néz ki és úgy működik, mint a Chromiumban: lenyíló lista, csúszka, dátum, idő, szín, fájl,
+  `<progress>`, `<meter>`; a részeik CSS-ből formázhatók (`::-webkit-slider-thumb` és társai), az `appearance: none` pedig valóban elveszi a
+  megszokott kinézetet. A mezőkben egérrel és billentyűzettel is ki lehet jelölni, szavanként lépni és visszavonni.
+- **Fájlfeltöltés:** a rendszer saját ablakában választott fájlokat kapja meg az oldal, mappanevek nélkül, egyszerre legfeljebb 400 MB-ot.
+  Az ablakot csak friss kattintás vagy billentyű után nyithatja meg.
+- **Kezelés:** jobb gombos menü (hivatkozás, kép, szöveg, mező, lap), kép és hivatkozás mentése, lapok húzása, a legutóbbi lapok
+  visszaállítása (Ctrl+Shift+T, ha nincs bezárt lap); ezek csak akkor töltődnek be, amikor rájuk lépsz.
+- **Javított régi hibák:** a szkriptes oldal első képe után érkező háttérképek és ikonok nem rajzolódtak ki; a `<html>` oldalsó margója
+  hiányzott; Ctrl-lal lenyomott billentyűk nem jutottak el az oldalhoz; a videó egy ugyanolyan webhelyű keretben nem frissült.
+
+### 10. Videó II.: minden formátum ✔ (0.12.0), VP8 nélkül
 AV1, 10 bites VP9 és HDR (a képernyőhöz igazított színekkel), MP3, FLAC, WAV és Ogg (Opus, Vorbis).
 **Feltétel:** minden formátum próbafájlja végigmegy és tekerhető, a hibás fájlok próbája egyiknél sem okoz összeomlást, és
 az 1080p-s, 30 képes AV1 kihagyott kép nélkül megy.
@@ -486,23 +506,29 @@ folyamatából nem érhető el.
 **Feltétel:** 4K, 60 kép/s kihagyott kép nélkül egy hardveres dekóderrel rendelkező gépen, és a processzor terhelése 1080p-nél
 legfeljebb a mostani fele. Ezt csak valódi Windowsos gépen lehet kimérni.
 
-### 12. Videó IV.: hang és kényelem
+### 12. Videó IV.: hang és kényelem – részben kész (0.12.0)
+Hátravan: kép a képben, hangeszköz választása, `AudioWorklet`.
+
 Web Audio (`AudioContext`, a gyakori csomópontok), felirat a `<track>` elemből, kép a képben, hangeszköz választása.
 **Feltétel:** a Web Audio próbák kimenete megegyezik a Chromiuméval; a felirat a jó pillanatban jelenik meg; a kis ablak a
 lapváltás után is játszik.
 
-### 13. CSS I.: ami a legtöbb oldalon számít
+### 13. CSS I.: ami a legtöbb oldalon számít – nagyrészt kész (0.12.0)
+Hátravan: `@scope`, `border-image`, `scroll-snap`, vízszintes görgetés, a tartály egységei (`cqw` és társai).
+
 Egymásba ágyazott szabályok (`&`), `@container`, `@scope`, `:active`, `outline`, `text-shadow`, `cursor`, `user-select`,
 `mix-blend-mode`, `isolation`, `backdrop-filter`, egy képként áttetsző dobozok, `border-image`, `background-attachment`, `animation-play-state`,
 `scroll-behavior`, `scroll-snap`, vízszintes görgetés. A `CSS.supports` és az elrejtett elemek `getComputedStyle` válasza legyen igaz.
 **Feltétel:** a 2. lépés tíz oldala és tíz újabb, szkriptekkel együtt is 3%-on belül van a Chromiumhoz képest.
 
-### 14. CSS II.: a ritkábbak
+### 14. CSS II.: a ritkábbak – elkezdve (0.12.0)
 Többhasábos szöveg, függőleges írás, `subgrid`, 3D-s `transform`, `::first-letter`, `::first-line`, `::selection`, `::placeholder`,
 `accent-color`, változtatható betűk, automatikus elválasztás, görgetéshez kötött animáció.
 **Feltétel:** mindegyikhez tartozik próbaoldal, amely 1%-on belül egyezik a Chromiummal.
 
-### 15. Hétköznapi használat I.: űrlapok és lapok
+### 15. Hétköznapi használat I.: űrlapok és lapok – nagyrészt kész (0.12.0)
+Hátravan: HTTP-jelszóablak, folytatható letöltés, fájlok behúzása az oldalra.
+
 Rendes lenyíló lista, kijelölés egérrel a mezőkben, fájlfeltöltés, dátum- és színválasztó, jobb gombos menü, lapok húzása, a legutóbbi
 lapok visszaállítása, HTTP-jelszóablak, folytatható letöltés.
 **Feltétel:** egy levelező, egy fórum és egy webáruház minden alapművelete elvégezhető.
@@ -530,25 +556,19 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 
 ## Ismert hiányok
 
-**YouTube, valódi gépen kipróbálva (0.8.0):** a shorts végigmegy, a rendes videó viszont kb. fél perc után hibát dob. A JavaScript-lépés
-után újra kipróbáljuk; ha akkor is előjön, a pontos hibaüzenet kell hozzá. Gyanú: a lejátszó fél percnél kér új darabot vagy új engedélyt a
-kiszolgálótól, tehát a kérések és a hozzájuk tartozó szkript körül kell keresni.
+**YouTube:** a rendes videó kb. 41 másodperc után hibát dobhat (lásd a 9/f részt); a `--compat` kapcsolóval újra ki kell próbálni.
 
-**Megjelenítés:** nincs `:active`, beágyazott CSS-szabály (`&`), `@container`, többhasábos szöveg; a
-túl széles oldal vízszintesen nem görgethető. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik. Az áttetsző dobozok egymást fedő
-részei egyenként áttetszők, nem egy képként.
+**Megjelenítés:** a túl széles oldal vízszintesen nem görgethető; nincs `@scope`, `border-image`, `scroll-snap`, függőleges írás és
+3D-s átalakítás. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
 
-**Videó és hang:** nincs AV1, MP3, Ogg és HDR; ezekről a böngésző megmondja az oldalnak, hogy nem játssza le, így a YouTube
-más formátumot küld. Nincs hardveres dekódolás, ezért 4K-s és 60 képes 1440p-s filmet nem kér a YouTube-tól. Nincs Web Audio, felirat
-a `<track>` elemből, kép a képben, hangeszköz-választás és másolásvédett tartalom. A képernyőt lejátszás közben csak Windowson
-tartja ébren.
+**Videó és hang:** nincs VP8 és hardveres dekódolás, ezért 4K-s és 60 képes 1440p-s filmet nem kér a YouTube-tól. Nincs kép a képben,
+hangeszköz-választás, `AudioWorklet` és másolásvédett tartalom. A képernyőt lejátszás közben csak Windowson tartja ébren.
 
-**Kezelés:** a lenyíló listában kattintásra a következő elem jön; űrlapmezőben egérrel nem lehet szöveget kijelölni, és
-fájl nem tölthető fel; nincs HTTP-jelszóablak; a letöltés nem folytatható megszakadás után; külön elindított második
-ablak nem menti a sütiket.
+**Kezelés:** nincs HTTP-jelszóablak; a letöltés nem folytatható megszakadás után; fájlt csak a fájlválasztóval lehet átadni, behúzással
+nem; külön elindított második ablak nem menti a sütiket.
 
 **Szkriptek:** nincs WebGL, `SharedWorker`, `transferControlToOffscreen`, szerkeszthető oldalrész (`contenteditable`), WasmGC, és a
 `window.open` nem ad vissza ablakot; más webhelyről engedéllyel (`crossorigin`) kért kép is lezárja a rajzvásznat; az `Intl`
-csak angolul és magyarul pontos; egy elrejtett dobozon belüli elem kiszámított stílusa (`getComputedStyle`) az alapérték; az
+csak angolul és magyarul pontos; az
 előzményekhez mentett állapot az oldal újratöltésekor elvész. A nagyon nagy (10 MB feletti) WebAssembly-programok lassan
 indulnak: kell egy gyors első fordítási fokozat.
