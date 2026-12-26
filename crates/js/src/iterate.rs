@@ -489,6 +489,19 @@ impl Vm {
         true
     }
 
+    /// The next name, or nothing at the end, if the object looks as before.
+    pub(crate) fn for_in_quickly(&mut self, names: Obj) -> Option<Option<Value>> {
+        let Kind::Names(state) = self.heap.kind(names) else { return None };
+        let Some(key) = state.keys.get(state.next).copied() else { return Some(None) };
+        if state.shape == NO_SHAPE || self.heap.get(state.object).shape != state.shape {
+            return None;
+        }
+        if let Kind::Names(state) = self.heap.kind_mut(names) {
+            state.next += 1;
+        }
+        Some(Some(self.key_value(key)))
+    }
+
     pub(crate) fn for_in_next(&mut self, names: &Value) -> Res<Option<Value>> {
         let Value::Obj(n) = names else { return Ok(None) };
         loop {

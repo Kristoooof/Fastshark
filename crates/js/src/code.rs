@@ -250,8 +250,10 @@ pub enum Op {
     /// `f new.target args… → this`
     SuperCall(u32),
     SuperCallSpread,
-    /// `this f → this`: runs the field initializers of the class.
+    /// `this f → this undefined`: runs the field initializers of the class.
     InitFields,
+    /// `→ undefined`: the same for the class of the running constructor.
+    InitThis,
     Return,
     ReturnUndefined,
     Throw,

@@ -293,6 +293,7 @@ fn effect(op: Op) -> i32 {
         | ForInNext(_)
         | Yield
         | YieldResult
+        | InitThis
         | ImportMeta => 1,
         Dup2 => 2,
         Pop | Nip | SetLocal(_) | SetLocalCheck(_) | SetCell(_) | SetCellCheck(_) | SetUp(_) | SetUpCheck(_)
@@ -300,7 +301,7 @@ fn effect(op: Op) -> i32 {
         | Delete | GetPrivate | HasPrivate | Append | AppendAll | DefineProp(_) | SetProto | CopyProps | Add | Sub
         | Mul | Div | Rem | Exp | BitAnd | BitOr | BitXor | Shl | Shr | UShr | Eq | Ne | StrictEq | StrictNe | Lt
         | Le | Gt | Ge | In | Instanceof | JumpIfFalse(_) | JumpIfTrue(_) | AndJump(_) | OrJump(_) | NullishJump(_)
-        | JumpIfDefined(_) | InitFields | Import | Return | Throw | SetFields | NewSpread | Resume(_) => -1,
+        | JumpIfDefined(_) | Import | Return | Throw | SetFields | NewSpread | Resume(_) => -1,
         SetWith(_) => -2,
         AddVar(_) | GlobalFunction(..) | UseFailed => -1,
         DirectEval(u32::MAX) => -3,
@@ -3031,6 +3032,7 @@ impl Compiler {
         if self.has_fields.last() != Some(&false) {
             self.special(Special::Function);
             self.emit(Op::InitFields);
+            self.emit(Op::Pop);
         }
         Ok(())
     }
@@ -3179,6 +3181,10 @@ impl Compiler {
         function.capture_info = preset;
         function.code.capture_names = names;
         self.emit(Op::Prologue);
+        if f.kind == FunctionKind::Constructor && self.has_fields.last() != Some(&false) {
+            self.emit(Op::InitThis);
+            self.emit(Op::Pop);
+        }
         let mut bound = Vec::new();
         f.params.iter().map(|p| &p.target).chain(&f.rest).for_each(|p| bound_names(p, &mut bound));
         let is_simple =

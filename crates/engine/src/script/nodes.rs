@@ -11,6 +11,7 @@ use fastshark_js::heap::{Flags, world_of};
 use fastshark_js::object::{HostClass, Kind, Native, Quick, Res};
 use fastshark_js::value::{Key, Obj, Str, Value};
 use fastshark_js::vm::{Call, Vm};
+use std::rc::Rc;
 use std::sync::Arc;
 
 pub static NODE: HostClass = HostClass { name: "Node", get: None, set: None, delete: None, keys: None, list: None };
@@ -376,6 +377,82 @@ pub fn exception(vm: &mut Vm, name: &str, message: &str) -> Value {
 
 // ---- Changing the tree ----
 
+/// What a `MutationObserver` wants to know.
+pub struct Watch {
+    pub observer: u32,
+    pub what: u8,
+    /// Only these attributes.
+    pub names: Option<Box<[Box<str>]>>,
+}
+
+/// Bits of `Watch::what`, as the script puts them together.
+mod wants {
+    pub const ATTRIBUTES: u8 = 1;
+    pub const CHILDREN: u8 = 2;
+    pub const TEXT: u8 = 4;
+    pub const INSIDE: u8 = 8;
+    pub const OLD_ATTRIBUTES: u8 = 16;
+    pub const OLD_TEXT: u8 = 32;
+}
+
+impl World {
+    /// Without a node the observer is not interested in anything any more.
+    pub fn watch(&mut self, node: Option<NodeId>, w: Watch) {
+        self.watches.retain(|(n, x)| x.observer != w.observer || node.is_some_and(|node| *n != node));
+        match node {
+            Some(n) => self.watches.push((n, Rc::new(w))),
+            None => self.passing.values_mut().for_each(|l| l.retain(|x| x.observer != w.observer)),
+        }
+        self.observing = !self.watches.is_empty();
+    }
+
+    /// Everybody who looks at this node, or at something around it.
+    fn watchers(&self, id: NodeId) -> impl Iterator<Item = &Rc<Watch>> {
+        let mut around: Vec<NodeId> = vec![id];
+        while let Some(p) = self.doc().parent(around[around.len() - 1]) {
+            around.push(p);
+        }
+        let sees = move |n: NodeId, x: &Watch| n == id || x.what & wants::INSIDE != 0;
+        let near = around.clone();
+        let own = self.watches.iter().filter(move |(n, x)| near.contains(n) && sees(*n, x)).map(|(_, x)| x);
+        let gone = around.into_iter().filter(|_| !self.passing.is_empty()).filter_map(|n| self.passing.get(&n));
+        own.chain(gone.flatten())
+    }
+
+    /// The numbers of those who want to hear of such a change.
+    fn interested(&self, id: NodeId, what: u8, name: Option<&str>) -> Vec<Value> {
+        let old = if what == wants::ATTRIBUTES { wants::OLD_ATTRIBUTES } else { wants::OLD_TEXT };
+        let mut found: Vec<(u32, bool)> = Vec::new();
+        for x in self.watchers(id) {
+            if x.what & what == 0 || x.names.as_ref().is_some_and(|l| !l.iter().any(|n| Some(&**n) == name)) {
+                continue;
+            }
+            let wants_old = x.what & old != 0;
+            match found.iter_mut().find(|f| f.0 == x.observer) {
+                Some(f) => f.1 |= wants_old,
+                None => found.push((x.observer, wants_old)),
+            }
+        }
+        found.into_iter().map(|(n, old)| Value::Num(f64::from(n) * 2.0 + f64::from(u8::from(old)))).collect()
+    }
+}
+
+/// Tells observers about something that is no change of the tree.
+fn changed(vm: &mut Vm, id: NodeId, name: Option<&str>, old: Value) {
+    let what = if name.is_some() { wants::ATTRIBUTES } else { wants::TEXT };
+    let who = world(vm).interested(id, what, name);
+    if who.is_empty() {
+        return;
+    }
+    let (kind, name) = match name {
+        Some(n) => ("attributes", text_value(n)),
+        None => ("characterData", Value::Null),
+    };
+    let (node, who) = (wrap(vm, id), Value::Obj(vm.new_array(who)));
+    let args = [text_value(kind), node, Value::Null, Value::Null, Value::Null, Value::Null, name, old, who];
+    let _ = hook(vm, "mutated", &args);
+}
+
 pub fn records(
     vm: &mut Vm,
     target: NodeId,
@@ -384,6 +461,22 @@ pub fn records(
     at: (Option<NodeId>, Option<NodeId>),
 ) {
     if !world(vm).observing {
+        return;
+    }
+    let w = world(vm);
+    let who = w.interested(target, wants::CHILDREN, None);
+    if !removed.is_empty() {
+        let follow: Vec<Rc<Watch>> = w.watchers(target).filter(|x| x.what & wants::INSIDE != 0).cloned().collect();
+        if !follow.is_empty() {
+            for n in removed {
+                w.passing.insert(*n, follow.clone());
+            }
+            if who.is_empty() {
+                let _ = hook(vm, "notifyLater", &[]);
+            }
+        }
+    }
+    if who.is_empty() {
         return;
     }
     let args = [
@@ -395,6 +488,7 @@ pub fn records(
         wrap_or_null(vm, at.1),
         Value::Null,
         Value::Null,
+        Value::Obj(vm.new_array(who)),
     ];
     let _ = hook(vm, "mutated", &args);
 }
@@ -730,18 +824,7 @@ pub fn set_attr(vm: &mut Vm, id: NodeId, name: &str, value: Option<&str>) {
     let watched = w.customs.get(&tag as &str).is_some_and(|c| c.1.iter().any(|a| a == name));
     let old = old.map_or(Value::Null, |o| text_value(&o));
     if w.observing {
-        let e = wrap(vm, id);
-        let args = [
-            text_value("attributes"),
-            e,
-            Value::Null,
-            Value::Null,
-            Value::Null,
-            Value::Null,
-            text_value(name),
-            old.clone(),
-        ];
-        let _ = hook(vm, "mutated", &args);
+        changed(vm, id, Some(name), old.clone());
     }
     if watched {
         let e = wrap(vm, id);
@@ -790,18 +873,7 @@ pub fn change_text(vm: &mut Vm, id: NodeId, text: &str, change: (usize, usize, u
         style_changed(vm, p);
     }
     if world(vm).observing {
-        let e = wrap(vm, id);
-        let args = [
-            text_value("characterData"),
-            e,
-            Value::Null,
-            Value::Null,
-            Value::Null,
-            Value::Null,
-            Value::Null,
-            text_value(&old),
-        ];
-        let _ = hook(vm, "mutated", &args);
+        changed(vm, id, None, text_value(&old));
     }
 }
 

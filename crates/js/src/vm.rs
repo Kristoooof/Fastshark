@@ -616,7 +616,7 @@ impl Vm {
 
     /// Whether the object is one of the embedding program in another world.
     #[inline]
-    fn is_abroad(&self, o: Obj) -> bool {
+    pub(crate) fn is_abroad(&self, o: Obj) -> bool {
         self.realms.len() > 1
             && matches!(self.heap.kind(o), Kind::Host(_, id) if crate::heap::world_of(*id) != self.realm)
     }
@@ -1093,11 +1093,6 @@ impl Vm {
         if linked.code.kind != FunctionKind::DerivedConstructor {
             let this = self.make_this(target)?;
             self.stack[at + 1] = Value::Obj(this);
-            if let Kind::Function(c) = self.heap.kind(f)
-                && let Some(init) = c.fields
-            {
-                self.call(&Value::Obj(init), Value::Obj(this), &[])?;
-            }
         }
         self.quick_call(f, linked, at, argc, Some(target))
     }
@@ -1207,6 +1202,23 @@ impl Vm {
             self.temps.push(Value::Obj(o));
         }
         o
+    }
+
+    /// The last `n` values on the stack.
+    #[inline(always)]
+    pub(crate) fn take_top(&mut self, n: usize) -> Vec<Value> {
+        let at = self.stack.len() - n;
+        let mut out: Vec<Value> = Vec::with_capacity(n);
+        // SAFETY: there are that many, and there is room for them. One by one,
+        // see `Value::copy_to`.
+        unsafe {
+            self.stack.set_len(at);
+            for i in 0..n {
+                Value::move_to(self.stack.as_ptr().add(at + i), out.as_mut_ptr().add(i));
+            }
+            out.set_len(n);
+        }
+        out
     }
 
     pub fn new_array(&mut self, items: Vec<Value>) -> Obj {
@@ -1999,7 +2011,7 @@ impl Vm {
         let at = self.stack.len() - argc - 2;
         self.tick()?;
         let Kind::Function(c) = self.heap.kind(f) else { return Ok(None) };
-        let (linked, fields) = (c.code.clone(), c.fields);
+        let linked = c.code.clone();
         let code = &linked.code;
         let is_abroad = linked.realm != self.realm;
         let problem = match (new_target, code.kind) {
@@ -2034,11 +2046,7 @@ impl Vm {
         {
             let made = self.scoped(&[Value::Obj(n)], |vm| {
                 let proto = vm.proto_from(n, Proto::Object)?;
-                let o = Value::Obj(vm.alloc(Some(proto), Kind::Ordinary));
-                if let Some(init) = fields {
-                    vm.call(&Value::Obj(init), o.clone(), &[])?;
-                }
-                Ok(o)
+                Ok(Value::Obj(vm.alloc(Some(proto), Kind::Ordinary)))
             });
             match made {
                 Ok(o) => self.stack[at + 1] = o,
@@ -3293,7 +3301,7 @@ impl Vm {
                     }
                 }
                 Op::NewArray(n) => {
-                    let items = self.stack.split_off(self.stack.len() - n as usize);
+                    let items = self.take_top(n as usize);
                     let a = self.make_with(Proto::Array, || Kind::Array(items));
                     self.push(Value::Obj(a));
                 }
@@ -3717,15 +3725,18 @@ impl Vm {
                     self.stack.truncate(at);
                     self.push(this);
                 }
-                Op::InitFields => {
-                    let f = self.pop();
+                Op::InitFields | Op::InitThis => {
+                    let (f, this) = match op {
+                        Op::InitFields => (self.pop(), self.top().clone()),
+                        _ => (self.special(Special::Function), self.special(Special::This)),
+                    };
                     if let Value::Obj(f) = f
                         && let Kind::Function(c) = self.heap.kind(f)
                         && let Some(init) = c.fields
                     {
-                        let this = self.top().clone();
                         self.scoped(&[], |vm| vm.call(&Value::Obj(init), this, &[]))?;
                     }
+                    self.push(Value::Undefined);
                 }
                 Op::Return | Op::ReturnUndefined => {
                     let v = if op == Op::Return { self.pop() } else { Value::Undefined };
@@ -4157,7 +4168,7 @@ impl Vm {
         Ok((c, proto))
     }
 
-    fn make_method(&mut self, f: &Value, home: Obj) {
+    pub(crate) fn make_method(&mut self, f: &Value, home: Obj) {
         if let Value::Obj(f) = f
             && let Kind::Function(c) = self.heap.kind_mut(*f)
         {
@@ -4165,7 +4176,7 @@ impl Vm {
         }
     }
 
-    fn name_function(&mut self, f: &Value, key: &Value, kind: u8) {
+    pub(crate) fn name_function(&mut self, f: &Value, key: &Value, kind: u8) {
         let Value::Obj(f) = f else { return };
         let name = match key {
             Value::Sym(s) => {
@@ -4176,6 +4187,7 @@ impl Vm {
                     _ => Str::new("[").concat(&text).concat(&Str::new("]")),
                 }
             }
+            Value::Str(s) => s.clone(),
             v => Str::new(&self.display(v)),
         };
         let name = match kind {

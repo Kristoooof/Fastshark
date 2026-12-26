@@ -54,7 +54,7 @@ impl Place {
     pub const EMPTY: Place = Place { key: k::LENGTH, generation: 0, site: Site::EMPTY };
 }
 
-pub const PLACES: usize = 2048;
+pub const PLACES: usize = 8192;
 
 /// Shape in a `Site` for a certain object that has a dictionary: `holder`.
 /// `slot` is the number of the entry.
@@ -1025,6 +1025,67 @@ impl Vm {
         }
     }
 
+    /// Where the value of a property is, which may be an accessor. Null if
+    /// there is more to it than looking.
+    #[inline]
+    pub(crate) fn look(&mut self, o: Obj, key: Key) -> *const Value {
+        const NOTHING: &Value = &Value::Undefined;
+        let mut at = o;
+        loop {
+            if self.heap.get(at).shape != NO_SHAPE {
+                let site = match self.known_site(at, key) {
+                    Some(s) => s,
+                    None => match self.find_place(at, key) {
+                        Some(s) => s,
+                        None => return std::ptr::null(),
+                    },
+                };
+                return self.value_at(at, site);
+            }
+            if !self.is_regular(at, key) {
+                return std::ptr::null();
+            }
+            if let Some(i) = self.heap.entry_of(at, key) {
+                return self.heap.entry_at(at, key, i);
+            }
+            match self.heap.proto(at) {
+                Some(p) => at = p,
+                None => return NOTHING,
+            }
+        }
+    }
+
+    /// The value that a site of `o` is about.
+    #[inline]
+    fn value_at(&self, o: Obj, site: Site) -> *const Value {
+        const NOTHING: &Value = &Value::Undefined;
+        if site.slot == MISSING {
+            return NOTHING;
+        }
+        let holder = if site.holder == u32::MAX { o } else { Obj(site.holder) };
+        &self.heap.get(holder).slots[site.slot as usize]
+    }
+
+    /// The same for a place in the source, which remembers it.
+    #[inline]
+    pub(crate) fn look_for(&mut self, linked: &Linked, i: u32, o: Obj) -> *const Value {
+        let place = &linked.places[i as usize];
+        if self.heap.get(o).shape == NO_SHAPE {
+            self.remember(linked, i, o, place.key);
+            return self.look(o, place.key);
+        }
+        let site = match self.known_site(o, place.key) {
+            Some(s) => s,
+            None => match self.find_place(o, place.key) {
+                Some(s) => s,
+                None => return std::ptr::null(),
+            },
+        };
+        place.site.set(site);
+        self.value_at(o, site)
+    }
+
+    #[inline]
     fn known_site(&self, o: Obj, key: Key) -> Option<Site> {
         let shape = self.heap.get(o).shape;
         let p = &self.places[place(shape, key)];
@@ -1276,17 +1337,6 @@ impl Vm {
         }
     }
 
-    /// The value of a property that is not where it was last time, unless a
-    /// function has to be asked for it or something else is unusual.
-    pub(crate) fn look_up(&mut self, linked: &Linked, i: u32, v: &Value) -> Option<Value> {
-        if let Some(v) = self.cached(linked, i, v) {
-            return Some(v);
-        }
-        let Value::Obj(o) = v else { return None };
-        self.remember(linked, i, *o, linked.places[i as usize].key);
-        self.cached(linked, i, v)
-    }
-
     pub(crate) fn get_named(&mut self, linked: &Linked, i: u32, v: &Value) -> Res {
         let key = linked.places[i as usize].key;
         if let Value::Obj(o) = v {
@@ -1435,11 +1485,10 @@ impl Vm {
     /// A property of an object literal.
     /// An object with the values on top and the names from `i` on.
     pub(crate) fn make_object(&mut self, linked: &Linked, n: usize, i: u32) {
-        let at = self.stack.len() - n;
         let site = linked.places[i as usize].site.get();
         let o = self.make_with(crate::realm::Proto::Object, || Kind::Ordinary);
         let root = self.heap.get(o).shape;
-        let values = self.stack.split_off(at);
+        let values = self.take_top(n);
         if site.shape == root && self.heap.is_shape(site.holder) {
             let object = self.heap.get_mut(o);
             (object.shape, object.slots) = (site.holder, values);
@@ -1639,6 +1688,93 @@ impl Vm {
                 if let Kind::Array(items) = self.heap.kind_mut(o) {
                     if i == count { items.push(v) } else { items[i] = v }
                 }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a missing element is not found in a prototype either.
+    pub(crate) fn holes_are_empty(&self, o: Obj) -> bool {
+        !self.indexed_protos
+            && self.heap.get(o).shape != NO_SHAPE
+            && self.heap.proto(o) == Some(self.proto(crate::realm::Proto::Array))
+    }
+
+    // ---- What the interpreter does at once, if nothing is unusual ----
+
+    /// `define_cached`, unless the object is something else than usual.
+    pub(crate) fn define_quickly(&mut self, linked: &Linked, i: u32, o: Obj, v: &Value) -> bool {
+        let site = linked.places[i as usize].site.get();
+        let object = self.heap.get(o);
+        if object.shape == site.shape && site.slot as usize == object.slots.len() {
+            return self.heap.add_cached(o, site.holder, v.clone());
+        }
+        if !self.is_open(o, linked.places[i as usize].key) {
+            return false;
+        }
+        self.define_cached(linked, i, o, v.clone()).is_ok()
+    }
+
+    /// Whether a property can simply be added.
+    fn is_open(&self, o: Obj, key: Key) -> bool {
+        let object = self.heap.get(o);
+        matches!(object.kind, Kind::Ordinary) && object.extensible && !object.lazy && !self.heap.has(o, key)
+    }
+
+    pub(crate) fn define_method_quickly(&mut self, o: Obj, key: &Value, f: &Value, listed: bool) -> bool {
+        let key = match key {
+            Value::Str(s) => self.heap.atoms.key(s),
+            Value::Sym(key) => *key,
+            _ => return false,
+        };
+        if key.as_index().is_some() || !self.is_open(o, key) {
+            return false;
+        }
+        self.make_method(f, o);
+        self.heap.put(o, key, f.clone(), Flags::HIDDEN.set(Flags::ENUMERABLE, listed));
+        true
+    }
+
+    /// `{...from}`
+    pub(crate) fn copy_quickly(&mut self, from: Obj, to: Obj) -> bool {
+        if self.heap.copy_all(from, to) {
+            return true;
+        }
+        let object = self.heap.get(to);
+        if from == to || !matches!(object.kind, Kind::Ordinary) || !object.extensible {
+            return false;
+        }
+        let Some(names) = self.heap.plain_names(from) else { return false };
+        for (i, key) in names.into_iter().enumerate() {
+            let v = self.heap.get(from).slots[i].clone();
+            self.heap.put(to, key, v, Flags::ALL);
+        }
+        true
+    }
+
+    /// Where a private name is, or null.
+    #[inline]
+    pub(crate) fn private_at(&mut self, o: Obj, key: Key) -> *const Value {
+        let site = match self.known_site(o, key) {
+            Some(s) => s,
+            None if self.heap.get(o).shape != NO_SHAPE && self.heap.has(o, key) => match self.find_place(o, key) {
+                Some(s) => s,
+                None => return std::ptr::null(),
+            },
+            None => return std::ptr::null(),
+        };
+        if site.holder != u32::MAX { std::ptr::null() } else { &self.heap.get(o).slots[site.slot as usize] }
+    }
+
+    pub(crate) fn set_private_quickly(&mut self, o: Obj, key: Key, v: &Value) -> bool {
+        let object = self.heap.get(o);
+        if object.shape == NO_SHAPE {
+            return false;
+        }
+        match self.heap.slot_in_shape(object.shape, key) {
+            Some((i, flags)) if flags.has(Flags::WRITABLE) && !matches!(object.slots[i], Value::Accessor(..)) => {
+                self.heap.get_mut(o).slots[i] = v.clone();
                 true
             }
             _ => false,

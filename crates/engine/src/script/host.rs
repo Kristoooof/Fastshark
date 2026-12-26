@@ -1,18 +1,19 @@
 //! What the prelude gets from Rust, under the name `$`.
 
 use super::frames;
-use super::nodes::{self, arg_text, node_of, text_value, wrap, wrap_or_null};
+use super::nodes::{self, Watch, arg_text, node_of, text_value, wrap, wrap_or_null};
 use super::{DialogKind, Msg, Output, Timer, World, move_focus, style, world};
 use crate::css::sheet::{MediaQuery, Stylesheet, supports_text};
 use crate::css::syntax::scan_until;
 use crate::dom::{Document, NodeId};
-use crate::layout::image_source;
+use crate::layout::{Area, image_source};
 use crate::net::{Answered, Brake, CacheMode, Credentials, Fetch, Fetched, Flow, Manner, Redirect, ReferrerPolicy};
 use crate::page::Navigation;
 use crate::services::Who;
 use crate::socket::{self, Action, Connect, Listener};
 use crate::state::Control;
 
+use fastshark_js::heap::world_of;
 use fastshark_js::object::{HostClass, Kind, Native, Res};
 use fastshark_js::realm::Proto;
 use fastshark_js::value::{Key, Obj, Str, Value};
@@ -485,9 +486,21 @@ fn custom(vm: &mut Vm, c: Call) -> Res {
     NOTHING
 }
 
+/// `observe(number, node, what, names)`; without a node nothing is of interest
+/// any more.
 fn observe(vm: &mut Vm, c: Call) -> Res {
-    let on = vm.arg(c, 0).truthy();
-    world(vm).observing = on;
+    let (observer, what) = (number(vm, c, 0)? as u32, number(vm, c, 2)? as u8);
+    let (node, names) = (node_of(vm, &vm.arg(c, 1)), vm.arg(c, 3));
+    let names = match names {
+        Value::Obj(_) => Some(vm.array_items(&names).iter().map(|v| vm.display(v).into()).collect()),
+        _ => None,
+    };
+    world(vm).watch(node, Watch { observer, what, names });
+    NOTHING
+}
+
+fn heard(vm: &mut Vm, _: Call) -> Res {
+    world(vm).passing.clear();
     NOTHING
 }
 
@@ -815,19 +828,77 @@ fn client(vm: &mut Vm, c: Call) -> Res {
     Ok(numbers(vm, &all.map(f32::round)))
 }
 
-/// Width and height of the content, of the box, and the padding before it.
-fn content_box(vm: &mut Vm, c: Call) -> Res {
-    let id = element(vm, c)?;
-    let all = match frames::laid_out(vm).measure(id) {
-        Some(a) => {
-            let inside = |s: [f32; 4], x: usize, y: usize| s[x] + s[y];
-            let w = a.w - inside(a.borders, 1, 3) - inside(a.padding, 1, 3);
-            let h = a.h - inside(a.borders, 0, 2) - inside(a.padding, 0, 2);
-            [w.max(0.0), h.max(0.0), a.w, a.h, a.padding[3], a.padding[0]]
+/// Where an element is, which may be in another frame.
+fn measured(vm: &mut Vm, e: &Value) -> Option<Area> {
+    if let Some(n) = node_of(vm, e) {
+        return frames::laid_out(vm).measure(n);
+    }
+    match vm.heap.kind(e.as_obj()?) {
+        Kind::Host(c, id) if std::ptr::eq(*c, &nodes::NODE) && world_of(*id) != vm.realm() => {
+            let (n, r) = (NodeId(*id as u32), world_of(*id));
+            vm.host_of(r)?;
+            vm.in_realm(r, |vm| frames::laid_out(vm).measure(n))
         }
-        None => [0.0; 6],
-    };
-    Ok(numbers(vm, &all))
+        _ => None,
+    }
+}
+
+/// `newSizes(elements, sizes)`: for each whose content has another size than
+/// noted, its number, width and height of the content and of the box, and the
+/// padding before it.
+fn new_sizes(vm: &mut Vm, c: Call) -> Res {
+    let (elements, sizes) = (vm.array_items(&vm.arg(c, 0)), vm.array_items(&vm.arg(c, 1)));
+    let mut out = Vec::new();
+    for (i, e) in elements.iter().enumerate() {
+        let all = match measured(vm, e) {
+            Some(a) => {
+                let inside = |s: [f32; 4], x: usize, y: usize| s[x] + s[y];
+                let w = a.w - inside(a.borders, 1, 3) - inside(a.padding, 1, 3);
+                let h = a.h - inside(a.borders, 0, 2) - inside(a.padding, 0, 2);
+                [w.max(0.0), h.max(0.0), a.w, a.h, a.padding[3], a.padding[0]]
+            }
+            None => [0.0; 6],
+        };
+        let is_same =
+            |k: usize| matches!(sizes.get(2 * i + k), Some(Value::Num(n)) if num(all[k]).strict_eq(&Value::Num(*n)));
+        if !(is_same(0) && is_same(1)) {
+            out.push(Value::from(i));
+            out.extend(all.iter().map(|v| num(*v)));
+        }
+    }
+    Ok(Value::Obj(vm.new_array(out)))
+}
+
+/// `overlaps(elements, steps, left, top, right, bottom, thresholds)`: for each
+/// that has passed another number of thresholds than noted, its number, the
+/// new number of them, the part that is inside, and where it is.
+fn overlaps(vm: &mut Vm, c: Call) -> Res {
+    let (elements, steps) = (vm.array_items(&vm.arg(c, 0)), vm.array_items(&vm.arg(c, 1)));
+    let number_of = |v: &Value| if let Value::Num(n) = v { Some(*n) } else { None };
+    let limits: Vec<f64> = vm.array_items(&vm.arg(c, 6)).iter().filter_map(number_of).collect();
+    let mut root = [0.0; 4];
+    for (i, r) in root.iter_mut().enumerate() {
+        *r = number(vm, c, 2 + i)?;
+    }
+    let mut out = Vec::new();
+    for (i, e) in elements.iter().enumerate() {
+        let shown = measured(vm, e).map(|a| a.rect.map(f64::from));
+        let [x0, y0, x1, y1] = shown.unwrap_or_default();
+        let (x, y) = (x1.min(root[2]) - x0.max(root[0]), y1.min(root[3]) - y0.max(root[1]));
+        let hit = shown.is_some() && x >= 0.0 && y >= 0.0;
+        let area = (x1 - x0) * (y1 - y0);
+        let ratio = match hit {
+            true if area > 0.0 => x * y / area,
+            true => 1.0,
+            false => 0.0,
+        };
+        let step = if hit { limits.iter().filter(|l| ratio >= **l).count() as f64 } else { -1.0 };
+        if steps.get(i).and_then(number_of) != Some(step) {
+            out.push(Value::from(i));
+            out.extend([step, ratio, x0, y0, x1 - x0, y1 - y0].map(Value::Num));
+        }
+    }
+    Ok(Value::Obj(vm.new_array(out)))
 }
 
 fn scrolled(vm: &mut Vm, c: Call) -> Res {
@@ -1924,7 +1995,8 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("lists", 2, lists),
         ("create", 1, create),
         ("custom", 3, custom),
-        ("observe", 1, observe),
+        ("observe", 4, observe),
+        ("heard", 0, heard),
         ("hasToken", 3, has_token),
         ("parse", 3, parse),
         ("newDocument", 1, new_document),
@@ -1972,7 +2044,8 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("offsetParent", 1, offset_parent),
         ("offsets", 1, offsets),
         ("client", 1, client),
-        ("contentBox", 1, content_box),
+        ("newSizes", 2, new_sizes),
+        ("overlaps", 7, overlaps),
         ("scrolled", 1, scrolled),
         ("scrollTo", 3, scroll_to),
         ("tryScrolling", 1, try_scrolling),

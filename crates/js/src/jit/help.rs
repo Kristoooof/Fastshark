@@ -290,7 +290,7 @@ extern "C" fn add_to(vm: *mut Vm, pc: usize, slot: usize) -> i64 {
 
 extern "C" fn new_array(vm: *mut Vm, _: usize, n: usize) -> i64 {
     guarded(vm, |vm| {
-        let items = vm.stack.split_off(vm.stack.len() - n);
+        let items = vm.take_top(n);
         let a = vm.make_with(Proto::Array, || Kind::Array(items));
         vm.stack.push(Value::Obj(a));
         Ok(true)

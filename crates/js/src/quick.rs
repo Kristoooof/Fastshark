@@ -19,7 +19,7 @@ use crate::convert::to_int32;
 use crate::jit::seen;
 use crate::object::{CodeRef, Kind, Linked, Res};
 use crate::realm::Proto;
-use crate::value::{CellId, Obj, Value};
+use crate::value::{CellId, Obj, Str, Value};
 use crate::vm::{Frame, Vm};
 
 /// What the instructions leave in the `Vm`.
@@ -83,6 +83,15 @@ macro_rules! instructions {
             Op::Jump(0) => jump, Op::Loop(0) => go_round, Op::JumpIfFalse(0) => jump_if_false,
             Op::JumpIfTrue(0) => jump_if_true, Op::AndJump(0) => and_jump, Op::OrJump(0) => or_jump,
             Op::NullishJump(0) => nullish_jump, Op::JumpIfDefined(0) => jump_if_defined,
+            Op::JumpIfNullish(0) => jump_if_nullish, Op::JumpIfNoFunction(0) => jump_if_no_function,
+            Op::RequireObject => require_object, Op::ToKey => key_made,
+            Op::Append => append, Op::Regex(0) => regex, Op::NameFunction(0) => name_function,
+            Op::DefineProp(0) => define_prop, Op::DefineMethod(0, true) => define_method, Op::CopyProps => copy_props,
+            Op::GetPrivate => get_private, Op::SetPrivate => set_private, Op::AddPrivate => add_private,
+            Op::SuperBase => super_base, Op::GetSuper => get_super, Op::SuperCall(0) => super_call,
+            Op::BindThisLocal(0) => bind_this, Op::InitFields => init_fields, Op::InitThis => init_this,
+            Op::ForInNext(0) => for_in_next, Op::TakeItems(0, 0) => take_items, Op::ToList => list_made,
+            Op::Concat(0) => join, Op::CallSpread => call_spread,
             Op::UnlessLt(0) => unless_lt, Op::UnlessLe(0) => unless_le, Op::UnlessGt(0) => unless_gt,
             Op::UnlessGe(0) => unless_ge, Op::UnlessEq(0) => unless_eq, Op::UnlessNe(0) => unless_ne,
             Op::StrictEq => strict_eq, Op::StrictNe => strict_ne, Op::Eq => loose_eq, Op::Ne => loose_ne,
@@ -100,7 +109,7 @@ macro_rules! instructions {
             Op::IterNext(0) => iter_next, Op::IterClose => iter_close,
             Op::Rot3 => rot3, Op::Rot4 => rot4, Op::ToNumber => numeric2, Op::New(0) => make_new, Op::Call(0) => call, Op::Return => give_back,
             Op::ReturnUndefined => give_nothing;
-            prepare, finish, finish_with, miss_prop, miss_local_prop, miss_this_prop, miss_method, other_index, set_other_index, miss_set_prop, add_other, call_rest, end_new, end_new_with, call_native, call_through
+            prepare, finish, finish_with, miss_prop, miss_local_prop, miss_this_prop, miss_method, other_index, set_other_index, miss_set_prop, add_other, call_rest, end_new, end_new_with, call_native, call_through, ask_private
         }
     };
 }
@@ -550,7 +559,7 @@ impl Now {
             }
             self.store();
             let vm = self.vm();
-            let items = vm.stack.split_off(vm.stack.len() - n as usize);
+            let items = vm.take_top(n as usize);
             let a = vm.make_with(Proto::Array, || Kind::Array(items));
             self.load();
             self.push(Value::Obj(a))
@@ -847,6 +856,35 @@ impl Now {
     }
 
     #[inline(always)]
+    unsafe fn jump_if_nullish(&mut self) -> Then {
+        unsafe {
+            operands!(self, JumpIfNullish(t));
+            if !self.top(1).is_nullish() {
+                return Next;
+            }
+            self.sp = self.sp.sub(1);
+            self.jump_to(t)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn jump_if_no_function(&mut self) -> Then {
+        unsafe {
+            operands!(self, JumpIfNoFunction(t));
+            if !self.top(2).is_nullish() {
+                return Next;
+            }
+            self.forget(2);
+            self.jump_to(t)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn require_object(&mut self) -> Then {
+        if unsafe { self.top(1) }.is_nullish() { Leave } else { Next }
+    }
+
+    #[inline(always)]
     unsafe fn jump_if_defined(&mut self) -> Then {
         unsafe {
             operands!(self, JumpIfDefined(t));
@@ -1112,26 +1150,57 @@ impl Now {
     unsafe fn look_up(&mut self, i: u32, o: &Value, n: usize) -> Result<Value, Then> {
         unsafe {
             let (vm, code) = (self.vm(), self.code());
-            if let Some(g) = vm.getter_at(code, i, o) {
-                let (Kind::Function(c), Value::Obj(o)) = (vm.heap.kind(g), o) else { return Err(Leave) };
-                let Some(l) = c.linked() else { return Err(Leave) };
-                let (first, o) = (c.captures.as_ptr().cast(), Value::Obj(*o));
-                let at = self.sp.sub(n);
-                if !l.plain || !self.may_enter(&l, at, &o) {
-                    return Err(Leave);
-                }
-                // What makes room is an object, if anything.
-                Value::Obj(g).put(at);
-                o.put(at.add(1));
-                self.sp = at.add(2);
-                return Err(self.enter(g, l, first, at, 0));
-            }
-            let Some(v) = vm.look_up(code, i, o) else { return Err(Leave) };
-            if let Value::Str(_) = o {
+            let Value::Obj(o) = *o else {
+                // The length and the methods of texts.
+                let Some(v) = vm.cached(code, i, o) else { return Err(Leave) };
                 code.heat.note(self.pc(), seen::TYPED);
+                self.seen(&v);
+                return Ok(v);
+            };
+            let from = vm.look_for(code, i, o);
+            if from.is_null() {
+                let Some(v) = vm.cached(code, i, &Value::Obj(o)) else { return Err(Leave) };
+                self.seen(&v);
+                return Ok(v);
             }
-            self.seen(&v);
-            Ok(v)
+            match &*from {
+                Value::Accessor(Some(g), _) => Err(self.ask(g.obj(), o, n)),
+                Value::Accessor(None, _) => Err(Leave),
+                v => {
+                    self.seen(v);
+                    Ok(v.clone())
+                }
+            }
+        }
+    }
+
+    /// Calls a function without arguments. The result takes the place of the
+    /// last `n` values, which need no dropping.
+    #[inline(always)]
+    unsafe fn ask(&mut self, g: Obj, o: Obj, n: usize) -> Then {
+        unsafe {
+            let (vm, at) = (self.vm(), self.sp.sub(n));
+            let Kind::Function(c) = vm.heap.kind(g) else {
+                if !self.may_run_native(g, &Value::Obj(o), &Value::Null)
+                    || vm.quick.end - self.sp as usize <= 2 * size_of::<Value>()
+                {
+                    return Leave;
+                }
+                Value::Obj(g).put(at);
+                Value::Obj(o).put(at.add(1));
+                self.sp = at.add(2);
+                self.store();
+                return self.run_native(g, at, 0);
+            };
+            let Some(l) = c.linked() else { return Leave };
+            let (first, o) = (c.captures.as_ptr().cast(), Value::Obj(o));
+            if !l.plain || !self.may_enter(&l, at, &o) {
+                return Leave;
+            }
+            Value::Obj(g).put(at);
+            o.put(at.add(1));
+            self.sp = at.add(2);
+            self.enter(g, l, first, at, 0)
         }
     }
 
@@ -1157,11 +1226,22 @@ impl Now {
     unsafe fn miss_method(&mut self) -> Then {
         unsafe {
             operands!(self, GetMethod(i));
-            let o = self.top(1);
-            let Some(f) = self.vm().look_up(self.code(), i, o) else { return Leave };
-            if let Value::Str(_) = o {
-                self.code().heat.note(self.pc(), seen::TYPED);
-            }
+            let (vm, code, o) = (self.vm(), self.code(), self.top(1));
+            let found = match o {
+                Value::Obj(o) => Some(vm.look_for(code, i, *o)).filter(|f| !f.is_null()).map(|f| (*f).clone()),
+                _ => None,
+            };
+            let f = match found {
+                Some(Value::Accessor(..)) => return Leave,
+                Some(f) => f,
+                None => {
+                    let Some(f) = vm.cached(code, i, o) else { return Leave };
+                    if let Value::Str(_) = o {
+                        code.heat.note(self.pc(), seen::TYPED);
+                    }
+                    f
+                }
+            };
             self.seen(&f);
             Value::move_to(self.sp.sub(1), self.sp);
             self.sp.sub(1).write(f);
@@ -1190,12 +1270,52 @@ impl Now {
         unsafe {
             operands!(self, SetProp(i));
             let Value::Obj(o) = *self.top(2) else { return Leave };
-            if !self.vm().set_named_plainly(self.code(), i, o, self.top(1)) {
-                return Leave;
+            let (vm, code) = (self.vm(), self.code());
+            if !vm.set_named_plainly(code, i, o, self.top(1)) {
+                // Nobody looks at what a setter returns if the value itself is
+                // not needed any more.
+                if *self.ip.add(1) != Op::Pop || self.is_at_end() {
+                    return Leave;
+                }
+                let from = vm.look(o, code.places[i as usize].key);
+                if from.is_null() {
+                    return Leave;
+                }
+                let Value::Accessor(_, Some(f)) = &*from else { return Leave };
+                return self.tell(f.obj());
             }
             self.sp = self.sp.sub(1);
             Value::move_to(self.sp, self.sp.sub(1));
             Next
+        }
+    }
+
+    /// `o v → …`: calls a setter.
+    unsafe fn tell(&mut self, f: Obj) -> Then {
+        unsafe {
+            let (vm, at) = (self.vm(), self.sp.sub(2));
+            let enter = match vm.heap.kind(f) {
+                Kind::Function(c) => {
+                    let Some(l) = c.linked() else { return Leave };
+                    if !l.plain || !self.may_enter(&l, at, &*at) {
+                        return Leave;
+                    }
+                    Some((l, c.captures.as_ptr().cast()))
+                }
+                _ if self.may_run_native(f, &*at, &*at.add(1)) => None,
+                _ => return Leave,
+            };
+            Value::move_to(at.add(1), at.add(2));
+            Value::move_to(at, at.add(1));
+            Value::Obj(f).put(at);
+            self.sp = self.sp.add(1);
+            match enter {
+                Some((l, first)) => self.enter(f, l, first, at, 1),
+                None => {
+                    self.store();
+                    self.run_native(f, at, 1)
+                }
+            }
         }
     }
 
@@ -1219,6 +1339,274 @@ impl Now {
     }
 
     #[inline(always)]
+    unsafe fn key_made(&mut self) -> Then {
+        unsafe { self.base_key() }
+    }
+
+    // ---- Making objects ----
+
+    #[inline(always)]
+    unsafe fn define_prop(&mut self) -> Then {
+        unsafe {
+            operands!(self, DefineProp(i));
+            let Value::Obj(o) = *self.top(2) else { return Leave };
+            if !self.vm().define_quickly(self.code(), i, o, self.top(1)) {
+                return Leave;
+            }
+            self.forget(1);
+            Next
+        }
+    }
+
+    unsafe fn define_method(&mut self) -> Then {
+        unsafe {
+            operands!(self, DefineMethod(kind, listed));
+            let (Value::Obj(o), key @ (Value::Str(_) | Value::Sym(_)), f) = (self.top(3), self.top(2), self.top(1))
+            else {
+                return Leave;
+            };
+            if kind != crate::code::METHOD || !self.vm().define_method_quickly(*o, key, f, listed) {
+                return Leave;
+            }
+            self.forget(2);
+            Next
+        }
+    }
+
+    unsafe fn name_function(&mut self) -> Then {
+        unsafe {
+            operands!(self, NameFunction(kind));
+            self.vm().name_function(self.top(1), self.top(2), kind);
+            Next
+        }
+    }
+
+    unsafe fn copy_props(&mut self) -> Then {
+        unsafe {
+            let Value::Obj(to) = *self.top(2) else { return Leave };
+            match self.top(1) {
+                Value::Obj(from) if self.vm().copy_quickly(*from, to) => {}
+                Value::Undefined | Value::Null => {}
+                _ => return Leave,
+            }
+            self.sp = self.sp.sub(1);
+            Next
+        }
+    }
+
+    unsafe fn append(&mut self) -> Then {
+        unsafe {
+            let Value::Obj(a) = *self.top(2) else { return Leave };
+            let vm = self.vm();
+            let Kind::Array(items) = vm.heap.kind_mut(a) else { return Leave };
+            self.sp = self.sp.sub(1);
+            items.push(self.sp.read());
+            vm.heap.debt += size_of::<Value>();
+            Next
+        }
+    }
+
+    unsafe fn regex(&mut self) -> Then {
+        unsafe {
+            operands!(self, Regex(i));
+            let Some(r) = self.code().regexes[i as usize].get() else { return Leave };
+            if self.is_at_end() {
+                return Leave;
+            }
+            let o = self.vm().regexp_object(r.clone());
+            self.push(Value::Obj(o))
+        }
+    }
+
+    unsafe fn join(&mut self) -> Then {
+        unsafe {
+            operands!(self, Concat(n));
+            let n = n as usize;
+            let Some(s) = Str::join(std::slice::from_raw_parts(self.sp.sub(n), n)) else { return Leave };
+            self.instead(n, Value::Str(s))
+        }
+    }
+
+    // ---- Classes ----
+
+    #[inline(always)]
+    unsafe fn get_private(&mut self) -> Then {
+        unsafe {
+            let (Value::Obj(o), Value::Sym(key)) = (self.top(2), self.top(1)) else { return Leave };
+            let from = self.vm().private_at(*o, *key);
+            if from.is_null() {
+                return Leave;
+            }
+            if let Value::Accessor(..) = &*from {
+                return Go(by_op::ask_private);
+            }
+            self.seen(from);
+            self.sp = self.sp.sub(1);
+            Value::copy_to(from, self.sp.sub(1));
+            Next
+        }
+    }
+
+    unsafe fn ask_private(&mut self) -> Then {
+        unsafe {
+            let (Value::Obj(o), Value::Sym(key)) = (self.top(2), self.top(1)) else { return Leave };
+            let (o, from) = (*o, self.vm().private_at(*o, *key));
+            if from.is_null() {
+                return Leave;
+            }
+            let Value::Accessor(Some(g), _) = &*from else { return Leave };
+            self.ask(g.obj(), o, 2)
+        }
+    }
+
+    unsafe fn set_private(&mut self) -> Then {
+        unsafe {
+            let (Value::Obj(o), Value::Sym(key)) = (self.top(3), self.top(2)) else { return Leave };
+            if !self.vm().set_private_quickly(*o, *key, self.top(1)) {
+                return Leave;
+            }
+            Value::move_to(self.sp.sub(1), self.sp.sub(3));
+            self.sp = self.sp.sub(2);
+            Next
+        }
+    }
+
+    unsafe fn add_private(&mut self) -> Then {
+        unsafe {
+            let (Value::Obj(o), Value::Sym(key)) = (self.top(3), self.top(2)) else { return Leave };
+            let heap = &mut self.vm().heap;
+            if heap.has(*o, *key) {
+                return Leave;
+            }
+            heap.put(*o, *key, self.top(1).clone(), crate::heap::Flags::WRITABLE);
+            self.forget(2);
+            Next
+        }
+    }
+
+    /// `this home key → this prototype key`
+    #[inline(always)]
+    unsafe fn super_base(&mut self) -> Then {
+        unsafe {
+            let Value::Obj(home) = *self.top(2) else { return Next };
+            let heap = &self.vm().heap;
+            if let Kind::Proxy(..) = heap.kind(home) {
+                return Leave;
+            }
+            heap.proto(home).map_or(Value::Null, Value::Obj).put(self.sp.sub(2));
+            Next
+        }
+    }
+
+    /// `this prototype key → value`
+    unsafe fn get_super(&mut self) -> Then {
+        unsafe {
+            let (Value::Obj(p), key @ (Value::Str(_) | Value::Sym(_))) = (self.top(2), self.top(1)) else {
+                return Leave;
+            };
+            let vm = self.vm();
+            let Ok(key) = vm.to_key(key) else { return Leave };
+            let from = vm.look(*p, key);
+            if from.is_null() || matches!(*from, Value::Accessor(..)) {
+                return Leave;
+            }
+            self.instead(3, (*from).clone())
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn bind_this(&mut self) -> Then {
+        unsafe {
+            operands!(self, BindThisLocal(i));
+            let to = self.local(i);
+            if !(*to).is_empty() {
+                return Leave;
+            }
+            self.sp = self.sp.sub(1);
+            Value::move_to(self.sp, to);
+            Next
+        }
+    }
+
+    /// `this f → this undefined`
+    unsafe fn init_fields(&mut self) -> Then {
+        unsafe {
+            let (Value::Obj(this), Value::Obj(f)) = (self.top(2), self.top(1)) else { return Leave };
+            self.init(*this, *f, 1)
+        }
+    }
+
+    unsafe fn init_this(&mut self) -> Then {
+        unsafe {
+            let (Value::Obj(this), Some(frame)) = (&*self.base.sub(1), self.vm().frames.last()) else { return Leave };
+            self.init(*this, frame.function, 0)
+        }
+    }
+
+    /// Calls the function that adds the fields of the class to a new object,
+    /// if there is one. What it returns takes the place of `n` values.
+    #[inline(always)]
+    unsafe fn init(&mut self, this: Obj, class: Obj, n: usize) -> Then {
+        unsafe {
+            let Kind::Function(c) = self.vm().heap.kind(class) else { return Leave };
+            match c.fields {
+                Some(f) => self.ask(f, this, n),
+                None if self.is_at_end() => Leave,
+                None => self.instead(n, Value::Undefined),
+            }
+        }
+    }
+
+    /// `super(…)`: calls the parent for the object that `new` is about.
+    unsafe fn super_call(&mut self) -> Then {
+        unsafe {
+            operands!(self, SuperCall(argc));
+            let argc = argc as usize;
+            let at = self.sp.sub(argc + 2);
+            let (Value::Obj(f), Value::Obj(target)) = (&*at, &*at.add(1)) else { return Leave };
+            let Some(parent) = self.vm().heap.proto(*f) else { return Leave };
+            self.construct(parent, *target, at, argc)
+        }
+    }
+
+    /// Runs a constructor for an object that `target` makes. There is room for
+    /// `this` before the arguments.
+    #[inline(always)]
+    unsafe fn construct(&mut self, mut f: Obj, target: Obj, at: *mut Value, argc: usize) -> Then {
+        unsafe {
+            let vm = self.vm();
+            let (c, l) = loop {
+                let Kind::Function(c) = vm.heap.kind(f) else { return Leave };
+                let Some(l) = c.linked() else { return Leave };
+                // One that nobody has written only calls its parent.
+                if !l.code.forwards || c.fields.is_some() {
+                    break (c, l);
+                }
+                let Some(parent) = vm.heap.proto(f) else { return Leave };
+                f = parent;
+            };
+            if !l.makes || l.has_rest || !self.may_run(&l, at) {
+                return Leave;
+            }
+            let first = c.captures.as_ptr().cast();
+            let this = if l.code.kind == FunctionKind::DerivedConstructor {
+                Value::Empty
+            } else {
+                self.store();
+                let Ok(this) = vm.make_this(target) else { return Leave };
+                Value::Obj(this)
+            };
+            Value::Obj(f).put(at);
+            this.put(at.add(1));
+            let then = self.enter(f, l, first, at, argc);
+            if let Some(frame) = vm.frames.last_mut() {
+                frame.new_target = Some(target);
+            }
+            then
+        }
+    }
+
+    #[inline(always)]
     unsafe fn get_index(&mut self) -> Then {
         unsafe {
             if let (Value::Obj(o), Value::Num(key)) = (self.top(2), self.top(1))
@@ -1239,8 +1627,9 @@ impl Now {
     unsafe fn other_index(&mut self) -> Then {
         unsafe {
             let (vm, code, o, key) = (self.vm(), self.code(), self.top(2), self.top(1));
-            let v = if let Value::Num(_) = key {
-                let Some(v) = vm.element(o, key) else { return Leave };
+            let v = if let Value::Num(_) = key
+                && let Some(v) = vm.element(o, key)
+            {
                 if let Value::Obj(o) = o
                     && let Kind::Typed(t) = vm.heap.kind(*o)
                 {
@@ -1248,16 +1637,23 @@ impl Now {
                 }
                 v
             } else {
-                let (Value::Obj(o), Value::Str(_) | Value::Sym(_)) = (o, key) else { return Leave };
+                let (Value::Obj(o), Value::Str(_) | Value::Sym(_) | Value::Num(_)) = (o, key) else { return Leave };
+                if let (Value::Num(_), Kind::Array(_)) = (key, vm.heap.kind(*o))
+                    && vm.holes_are_empty(*o)
+                {
+                    self.seen(&Value::Undefined);
+                    return self.instead(2, Value::Undefined);
+                }
                 let Ok(name) = vm.to_key(key) else { return Leave };
-                let from = vm.place_of(*o, name);
-                if from.is_null() {
+                let from = vm.look(*o, name);
+                if from.is_null() || matches!(*from, Value::Accessor(..)) {
                     return Leave;
                 }
+                let v = (*from).clone();
                 if let Value::Sym(_) = key {
                     code.heat.note_symbol(self.pc());
                 }
-                (*from).clone()
+                v
             };
             self.seen(&v);
             self.instead(2, v)
@@ -1337,6 +1733,43 @@ impl Now {
     }
 
     // ---- Lists ----
+
+    unsafe fn for_in_next(&mut self) -> Then {
+        unsafe {
+            operands!(self, ForInNext(t));
+            let Value::Obj(names) = *self.top(1) else { return Leave };
+            if self.is_at_end() {
+                return Leave;
+            }
+            match self.vm().for_in_quickly(names) {
+                Some(Some(name)) => self.push(name),
+                Some(None) => self.jump_to(t),
+                None => Leave,
+            }
+        }
+    }
+
+    unsafe fn take_items(&mut self) -> Then {
+        unsafe {
+            operands!(self, TakeItems(n, t));
+            if self.vm().quick.end - self.sp as usize <= usize::from(n) * size_of::<Value>() {
+                return Leave;
+            }
+            self.store();
+            if !self.vm().take_items(n.into()) {
+                return self.jump_to(t);
+            }
+            self.load();
+            Next
+        }
+    }
+
+    unsafe fn list_made(&mut self) -> Then {
+        unsafe {
+            let Value::Obj(o) = *self.top(1) else { return Leave };
+            if self.vm().is_plain_list(o) { Next } else { Leave }
+        }
+    }
 
     unsafe fn iterate(&mut self) -> Then {
         unsafe {
@@ -1454,22 +1887,18 @@ impl Now {
             let Value::Obj(f) = *at else { return Leave };
             let vm = self.vm();
             let Kind::Function(c) = vm.heap.kind(f) else { return Leave };
-            let Some(l) = c.linked() else { return Leave };
-            let is_usual = l.makes && !l.has_rest && c.fields.is_none();
-            if !is_usual || l.code.kind == FunctionKind::DerivedConstructor || !self.may_run(&l, at) {
+            if self.is_at_end() || c.linked().is_none_or(|l| !l.makes) {
                 return Leave;
             }
-            let first = c.captures.as_ptr().cast();
-            self.store();
-            let Ok(this) = vm.make_this(f) else { return Leave };
             self.note_call(f);
             self.code().heat.note(self.pc(), seen::OBJ);
+            // Room for the object.
             std::ptr::copy(at.add(1), at.add(2), argc);
-            Value::Obj(this).put(at.add(1));
             self.sp = self.sp.add(1);
-            let then = self.enter(f, l, first, at, argc);
-            if let Some(frame) = vm.frames.last_mut() {
-                frame.new_target = Some(f);
+            let then = self.construct(f, f, at, argc);
+            if let Leave = then {
+                std::ptr::copy(at.add(2), at.add(1), argc);
+                self.sp = self.sp.sub(1);
             }
             then
         }
@@ -1532,6 +1961,61 @@ impl Now {
         }
     }
 
+    /// Whether a built-in function can run without anything special.
+    #[inline(always)]
+    unsafe fn may_run_native(&self, f: Obj, this: &Value, first: &Value) -> bool {
+        unsafe {
+            let vm = self.vm();
+            let elsewhere = |v: &Value| matches!(v, Value::Obj(o) if vm.is_abroad(*o));
+            let Kind::Native(n) = vm.heap.kind(f) else { return false };
+            n.realm == vm.realm
+                && !(vm.realms.len() > 1 && (elsewhere(this) || elsewhere(first)))
+                && vm.nested <= vm.limits.native
+                && !std::ptr::fn_addr_eq(n.f, crate::builtins::function::CALL)
+                && !std::ptr::fn_addr_eq(n.f, crate::builtins::function::APPLY)
+                && vm.may_go_on()
+        }
+    }
+
+    /// `f(…list)` for functions that need nothing special.
+    unsafe fn call_spread(&mut self) -> Then {
+        unsafe {
+            let (Value::Obj(f), Value::Obj(list)) = (self.top(3), self.top(1)) else { return Leave };
+            let (f, list) = (*f, *list);
+            let (vm, at) = (self.vm(), self.sp.sub(3));
+            let Kind::Array(items) = vm.heap.kind(list) else { return Leave };
+            let argc = items.len();
+            if vm.quick.end - self.sp as usize <= (argc + 1) * size_of::<Value>() {
+                return Leave;
+            }
+            let first = match vm.heap.kind(f) {
+                Kind::Function(c) => {
+                    let Some(l) = c.linked() else { return Leave };
+                    if !l.plain || !self.may_enter(&l, self.sp.add(argc), &*at.add(1)) {
+                        return Leave;
+                    }
+                    Some((l, c.captures.as_ptr().cast()))
+                }
+                _ if self.may_run_native(f, &*at.add(1), items.first().unwrap_or(&Value::Null)) => None,
+                _ => return Leave,
+            };
+            self.note_call(f);
+            self.sp = at.add(2);
+            let Kind::Array(items) = vm.heap.kind(list) else { return Leave };
+            for v in items {
+                v.clone().or_undefined().put(self.sp);
+                self.sp = self.sp.add(1);
+            }
+            match first {
+                Some((l, first)) => self.enter(f, l, first, at, argc),
+                None => {
+                    self.store();
+                    self.run_native(f, at, argc)
+                }
+            }
+        }
+    }
+
     unsafe fn call_native(&mut self) -> Then {
         unsafe {
             operands!(self, Call(argc));
@@ -1546,16 +2030,27 @@ impl Now {
             if std::ptr::fn_addr_eq(n.f, crate::builtins::function::CALL) {
                 return Go(by_op::call_through);
             }
-            let run = n.f;
             let place = at.offset_from(vm.stack.as_ptr()) as usize;
             self.store();
-            if std::ptr::fn_addr_eq(run, crate::builtins::function::APPLY)
+            if std::ptr::fn_addr_eq(n.f, crate::builtins::function::APPLY)
                 || vm.realms.len() > 1 && vm.abroad(place, argc).is_some()
                 || !vm.may_go_on()
             {
                 return Leave;
             }
             self.note_call(f);
+            self.run_native(f, at, argc)
+        }
+    }
+
+    /// Runs a built-in function that is allowed to, with its arguments on top.
+    #[inline(always)]
+    unsafe fn run_native(&mut self, f: Obj, at: *mut Value, argc: usize) -> Then {
+        unsafe {
+            let vm = self.vm();
+            let Kind::Native(n) = vm.heap.kind(f) else { return Leave };
+            let run = n.f;
+            let place = at.offset_from(vm.stack.as_ptr()) as usize;
             vm.pc = self.pc() + 1;
             vm.native_depth += 1;
             let temps = vm.temps.len();
@@ -1596,7 +2091,17 @@ impl Now {
             let at = self.sp.sub(argc + 2);
             let (Value::Obj(f), Value::Obj(g)) = (&*at, &*at.add(1)) else { return Leave };
             let (f, g) = (*f, *g);
-            let Kind::Function(c) = self.vm().heap.kind(g) else { return Leave };
+            let Kind::Function(c) = self.vm().heap.kind(g) else {
+                if argc == 0 || !self.may_run_native(g, &*at.add(2), if argc > 1 { &*at.add(3) } else { &Value::Null })
+                {
+                    return Leave;
+                }
+                self.note_call(f);
+                std::ptr::copy(at.add(1), at, argc + 1);
+                self.sp = self.sp.sub(1);
+                self.store();
+                return self.run_native(g, at, argc - 1);
+            };
             let Some(l) = c.linked() else { return Leave };
             if argc == 0 || !l.plain || !self.may_enter(&l, at, &*at.add(2)) {
                 return Leave;
@@ -1672,11 +2177,12 @@ impl Now {
     unsafe fn end_new(&mut self) -> Then {
         unsafe {
             let Some(frame) = self.vm().frames.last_mut() else { return Leave };
-            if self.is_at_end() || self.code().code.kind == FunctionKind::DerivedConstructor {
+            let Some(this) = self.finished_this() else { return Leave };
+            if self.is_at_end() {
                 return Leave;
             }
             frame.new_target = None;
-            self.copy(self.base.sub(1));
+            self.copy(this);
             self.end(true)
         }
     }
@@ -1684,15 +2190,31 @@ impl Now {
     unsafe fn end_new_with(&mut self) -> Then {
         unsafe {
             let Some(frame) = self.vm().frames.last_mut() else { return Leave };
-            if self.code().code.kind == FunctionKind::DerivedConstructor {
-                return Leave;
+            if !matches!(self.top(1), Value::Obj(_)) {
+                let is_derived = self.code().code.kind == FunctionKind::DerivedConstructor;
+                let Some(this) = self.finished_this().filter(|_| !is_derived || self.top(1).is_undefined()) else {
+                    return Leave;
+                };
+                self.forget(1);
+                self.copy(this);
             }
             frame.new_target = None;
-            if !matches!(self.top(1), Value::Obj(_)) {
-                self.forget(1);
-                self.copy(self.base.sub(1));
-            }
             self.end(true)
+        }
+    }
+
+    /// Where the new object is, unless `super()` was not called.
+    unsafe fn finished_this(&self) -> Option<*const Value> {
+        unsafe {
+            let code = &self.code().code;
+            if code.kind != FunctionKind::DerivedConstructor {
+                return Some(self.base.sub(1));
+            }
+            let this = match &*self.local(code.params) {
+                Value::Cell(c) => self.vm().heap.cell(*c),
+                v => v,
+            };
+            (!this.is_empty()).then_some(this)
         }
     }
 

@@ -49,6 +49,7 @@ use fastshark_js::vm::Vm;
 use nodes::{text_value, wrap};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -479,6 +480,10 @@ pub(crate) struct World {
     ids: HashMap<String, NodeId>,
     selectors: HashMap<String, Arc<Vec<Selector>>>,
     observing: bool,
+    /// What every `MutationObserver` wants to know about which node.
+    watches: Vec<(NodeId, Rc<nodes::Watch>)>,
+    /// The same for what was just taken out, until everybody has heard of it.
+    passing: HashMap<NodeId, Vec<Rc<nodes::Watch>>>,
     /// Scripts have ranges, which change with the document.
     ranging: bool,
     /// Scripts have attributes as objects.
@@ -727,6 +732,8 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         ids: HashMap::default(),
         selectors: HashMap::default(),
         observing: false,
+        watches: Vec::new(),
+        passing: HashMap::default(),
         ranging: false,
         attr_nodes: false,
         listened: HashSet::default(),
@@ -931,7 +938,8 @@ fn clean_up(vm: &mut Vm) {
     }
     let w = world(vm);
     let tops: HashSet<NodeId> = dead.iter().map(|n| w.owner(NodeId(*n))).filter(|t| *t != Document::ROOT).collect();
-    let alive: HashSet<NodeId> = w.wrappers.iter().map(|(n, _)| w.owner(NodeId(n))).collect();
+    let watched = w.watches.iter().map(|x| x.0).chain(w.passing.keys().copied());
+    let alive: HashSet<NodeId> = w.wrappers.iter().map(|(n, _)| NodeId(n)).chain(watched).map(|n| w.owner(n)).collect();
     for t in tops.difference(&alive) {
         w.free(*t);
     }

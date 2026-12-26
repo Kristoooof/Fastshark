@@ -36,3 +36,16 @@ check('scrolling', async () => {
   b.style.scrollBehavior = 'smooth'; b.scrollTop = 100; out.push(b.scrollTop); await wait(800); out.push(b.scrollTop, getComputedStyle(b).scrollBehavior); b.scrollTo({ top: 0, behavior: 'instant' }); out.push(b.scrollTop); sc.scrollIntoView({ behavior: 'smooth' }); out.push(b.scrollTop); await wait(1000); out.push(Math.round(b.scrollTop));
   b.scrollBy(0, -100); await wait(600); out.push(Math.round(b.scrollTop)); window.scrollBy({ top: 100, behavior: 'smooth' }); await wait(700); out.push(scrollY > 40); try { b.scrollTo({ top: 1, behavior: 'x' }); } catch (e) { out.push(e.name); } window.scrollTo(0, 0); d.remove(); document.onscroll = null; return out;
 });
+check('observers of what was taken out', async () => {
+  const a = document.createElement('div'), b = document.createElement('p'), c = document.createElement('i'), log = [];
+  a.append(b); b.append(c);
+  const see = (name, target, o) => { const m = new MutationObserver(l => l.forEach(r => log.push([name, r.type, r.target.localName, r.attributeName, r.oldValue]))); m.observe(target, o); return m; };
+  const all = see('all', a, { subtree: true, childList: true, attributes: true }), old = see('old', a, { subtree: true, attributeOldValue: true, attributeFilter: ['id'] });
+  const own = see('own', c, { attributes: true }), none = see('none', b, { childList: true });
+  c.id = 'x'; b.remove(); c.id = 'y'; c.title = 't'; b.append('z');
+  await 0; await new Promise(r => setTimeout(r));
+  c.id = 'later'; all.disconnect();
+  a.id = 'q'; own.observe(c, { characterData: true }); c.id = 'nobody';
+  await new Promise(r => setTimeout(r));
+  return [log, none.takeRecords().length, old.takeRecords().length];
+});

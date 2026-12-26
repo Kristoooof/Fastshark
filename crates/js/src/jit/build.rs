@@ -2891,7 +2891,6 @@ impl<'a, 'b> Builder<'a, 'b> {
             && let Some(l) = c.code.linked.get()
             && l.makes
             && l.realm == self.vm.realm
-            && c.fields.is_none()
             && l.code.rest.is_none()
         {
             let code = super::words::<_, 1>(&c.code)[0];

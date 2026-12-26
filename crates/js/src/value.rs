@@ -534,6 +534,25 @@ impl Str {
         }
     }
 
+    /// All of them as one short text. Only if nobody has to be asked how they
+    /// look, and there is no longer one that is better left in parts.
+    pub fn join(parts: &[Value]) -> Option<Str> {
+        const LONG: usize = 256;
+        let mut out = Vec::with_capacity(LONG);
+        for v in parts {
+            match v {
+                Value::Str(s) if s.len() + out.len() <= LONG => match s.flat() {
+                    Flat::Latin(b) => out.extend_from_slice(b),
+                    Flat::Wide(_) => return None,
+                },
+                Value::Num(n) => out.extend_from_slice(crate::convert::number_to_string(*n).as_bytes()),
+                Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+                _ => return None,
+            }
+        }
+        Some(Str::latin(out.as_slice()))
+    }
+
     /// Adds to a string that nobody else refers to. False if others do; the
     /// caller has checked the length.
     pub fn append(&mut self, o: &Str) -> bool {

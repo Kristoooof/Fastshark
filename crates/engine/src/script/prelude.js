@@ -2190,9 +2190,10 @@ expose(...RULE_CLASSES); RULE_CLASSES.forEach(c => tagged(c));
 // ---- Watching for changes ----
 
 class MutationRecord { constructor(r) { Object.assign(this, r); } }
-let watching = [], notifying = false;
+const watching = new Map();
+let notifying = false, observers = 0;
 class MutationObserver {
-  #f; #targets = []; records = [];
+  #f; #id = ++observers; #targets = []; records = [];
   constructor(f) { if (typeof f !== 'function') throw new TypeError("Failed to construct 'MutationObserver': parameter 1 is not of type 'Function'."); this.#f = f; Object.defineProperty(this, 'records', { enumerable: false }); }
   observe(target, o = {}) {
     if (!$.isNode(target)) throw new TypeError("Failed to execute 'observe' on 'MutationObserver': parameter 1 is not of type 'Node'.");
@@ -2200,71 +2201,65 @@ class MutationObserver {
     if (!attributes && (o.attributeOldValue || o.attributeFilter !== undefined)) throw new TypeError("Failed to execute 'observe' on 'MutationObserver': The options object may only set 'attributeOldValue' or 'attributeFilter' when 'attributes' is true or not present.");
     if (!text && o.characterDataOldValue) throw new TypeError("Failed to execute 'observe' on 'MutationObserver': The options object may only set 'characterDataOldValue' to true when 'characterData' is true or not present.");
     if (!attributes && !text && !o.childList) throw new TypeError("Failed to execute 'observe' on 'MutationObserver': The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.");
-    this.#targets = this.#targets.filter(t => t.target !== target);
-    this.#targets.push({ target, attributes, text, childList: !!o.childList, subtree: !!o.subtree, filter: o.attributeFilter && [...o.attributeFilter], old: !!o.attributeOldValue, oldText: !!o.characterDataOldValue });
-    if (!watching.includes(this)) watching.push(this);
-    $.observe(true);
+    this.#targets = this.#targets.filter(t => t !== target);
+    this.#targets.push(target);
+    watching.set(this.#id, this);
+    const what = attributes | !!o.childList << 1 | text << 2 | !!o.subtree << 3 | !!o.attributeOldValue << 4 | !!o.characterDataOldValue << 5;
+    $.observe(this.#id, target, what, o.attributeFilter ? [...o.attributeFilter].map(String) : null);
   }
-  disconnect() { this.#targets = []; this.records = []; watching = watching.filter(w => w !== this); $.observe(watching.length > 0); }
+  disconnect() { this.#targets = []; this.records = []; watching.delete(this.#id); $.observe(this.#id); }
   takeRecords() { const r = this.records; this.records = []; return r; }
-  static see(o, r) {
-    const t = o.#targets.find(t => (t.target === r.target || t.subtree && (t.target.contains(r.target) || t.gone && t.gone.some(n => n.contains(r.target)))) && (r.type === 'attributes' ? t.attributes && (!t.filter || t.filter.includes(r.attributeName)) : r.type === 'childList' ? t.childList : t.text));
-    if (t) o.records.push(new MutationRecord({ ...r, oldValue: r.type === 'attributes' ? t.old ? r.oldValue : null : t.oldText ? r.oldValue : null }));
-    // What was just taken out is watched until everybody has heard of it.
-    if (r.removedNodes.length) for (const t of o.#targets) if (t.subtree && (t.target === r.target || t.target.contains(r.target) || t.gone && t.gone.some(n => n.contains(r.target)))) { (t.gone || (t.gone = [])).push(...r.removedNodes); if (!notifying) notifyLater(); }
-    return !!t;
-  }
-  static deliver(o) { for (const t of o.#targets) t.gone = null; if (o.records.length) try { o.#f.call(o, o.takeRecords(), o); } catch (x) { report(x); } }
+  static deliver(o) { if (o.records.length) try { o.#f.call(o, o.takeRecords(), o); } catch (x) { report(x); } }
 }
-$.mutated = (type, target, added, removed, previousSibling, nextSibling, attributeName, oldValue) => {
-  const r = { type, target, addedNodes: added || [], removedNodes: removed || [], previousSibling, nextSibling, attributeName, attributeNamespace: null, oldValue };
-  let any = false;
-  for (const w of watching) any = MutationObserver.see(w, r) || any;
-  if (any && !notifying) notifyLater();
+// Only called if somebody wants to know. `who` has their numbers, twice, plus one for those who want the old value.
+$.mutated = (type, target, added, removed, previousSibling, nextSibling, attributeName, oldValue, who) => {
+  for (const w of who) {
+    const o = watching.get(w >> 1);
+    if (o) o.records.push(new MutationRecord({ type, target, addedNodes: added || [], removedNodes: removed || [], previousSibling, nextSibling, attributeName, attributeNamespace: null, oldValue: w & 1 ? oldValue : null }));
+  }
+  $.notifyLater();
 };
-const notifyLater = () => { notifying = true; queueMicrotask(() => { notifying = false; for (const w of [...watching]) MutationObserver.deliver(w); }); };
+$.notifyLater = () => { if (notifying) return; notifying = true; queueMicrotask(() => { notifying = false; $.heard(); for (const w of [...watching.values()]) MutationObserver.deliver(w); }); };
 const intersecting = new Set(), resizing = new Set();
 const margins = (s, h, w) => { const v = String(s || '0px').trim().split(/\s+/).map(x => [parseFloat(x) || 0, x.endsWith('%')]); const p = [v[0], v[1] || v[0], v[2] || v[0], v[3] || v[1] || v[0]]; return p.map(([n, pct], i) => pct ? n / 100 * (i % 2 ? w : h) : n); };
 class IntersectionObserver {
-  #f; #seen = new Map();
+  // The number of thresholds that every target has passed; -1 for none, -2 if nobody knows yet.
+  #f; #targets = []; #steps = [];
   constructor(f, o = {}) { this.#f = f; this.root = o.root || null; this.rootMargin = o.rootMargin || '0px'; this.thresholds = [].concat(o.threshold === undefined ? 0 : o.threshold).sort((a, b) => a - b); }
-  observe(e) { if (!this.#seen.has(e)) { this.#seen.set(e, -2); intersecting.add(this); $.frame(); } }
-  unobserve(e) { this.#seen.delete(e); if (!this.#seen.size) intersecting.delete(this); }
-  disconnect() { this.#seen.clear(); intersecting.delete(this); }
+  observe(e) { if (!this.#targets.includes(e)) { this.#targets.push(e); this.#steps.push(-2); intersecting.add(this); $.frame(); } }
+  unobserve(e) { const i = this.#targets.indexOf(e); if (i >= 0) { this.#targets.splice(i, 1); this.#steps.splice(i, 1); } if (!this.#targets.length) intersecting.delete(this); }
+  disconnect() { this.#targets = []; this.#steps = []; intersecting.delete(this); }
   takeRecords() { return []; }
   static check(o) {
     const root = o.root && o.root !== doc ? o.root.getBoundingClientRect() : new DOMRect(0, 0, window.innerWidth, window.innerHeight);
-    const m = margins(o.rootMargin, root.height, root.width), records = [];
+    const m = margins(o.rootMargin, root.height, root.width), records = [], targets = o.#targets;
     const r = { left: root.left - m[3], top: root.top - m[0], right: root.right + m[1], bottom: root.bottom + m[2] };
-    for (const [e, before] of o.#seen) {
-      const b = e.getBoundingClientRect(), shown = e.isConnected && $.isRendered(e);
-      const [x0, y0, x1, y1] = [Math.max(b.left, r.left), Math.max(b.top, r.top), Math.min(b.right, r.right), Math.min(b.bottom, r.bottom)];
-      const hit = shown && x1 >= x0 && y1 >= y0, area = b.width * b.height;
-      const ratio = hit ? area ? (x1 - x0) * (y1 - y0) / area : 1 : 0;
-      const step = hit ? o.thresholds.filter(t => ratio >= t).length : -1;
-      if (step === before) continue;
-      o.#seen.set(e, step);
-      if (before === -2 && step < 0 || before >= -1) records.push({ hit: step > 0, before }), records.pop();
-      records.push({ target: e, isIntersecting: hit && step > 0, intersectionRatio: ratio, boundingClientRect: b, intersectionRect: hit ? new DOMRect(x0, y0, x1 - x0, y1 - y0) : new DOMRect(), rootBounds: new DOMRect(r.left, r.top, r.right - r.left, r.bottom - r.top), time: now() });
+    const all = $.overlaps(targets, o.#steps, r.left, r.top, r.right, r.bottom, o.thresholds);
+    for (let k = 0; k < all.length; k += 7) {
+      const [i, step, ratio, x, y, w, h] = all.slice(k, k + 7), hit = step >= 0;
+      o.#steps[i] = step;
+      const b = new DOMRect(x, y, w, h), x0 = Math.max(b.left, r.left), y0 = Math.max(b.top, r.top);
+      const shared = hit ? new DOMRect(x0, y0, Math.min(b.right, r.right) - x0, Math.min(b.bottom, r.bottom) - y0) : new DOMRect();
+      records.push({ target: targets[i], isIntersecting: hit && step > 0, intersectionRatio: ratio, boundingClientRect: b, intersectionRect: shared, rootBounds: new DOMRect(r.left, r.top, r.right - r.left, r.bottom - r.top), time: now() });
     }
     if (records.length) try { o.#f.call(o, records, o); } catch (x) { report(x); }
   }
 }
 const ResizeObserverEntry = sealed('ResizeObserverEntry', 'target contentRect contentBoxSize borderBoxSize devicePixelContentBoxSize'), ResizeObserverSize = sealed('ResizeObserverSize', 'inlineSize blockSize');
 class ResizeObserver {
-  #f; #seen = new Map();
+  // Width and height of every target, one after the other.
+  #f; #targets = []; #sizes = [];
   constructor(f) { this.#f = f; }
-  observe(e) { if (!this.#seen.has(e)) { this.#seen.set(e, null); resizing.add(this); $.frame(); } }
-  unobserve(e) { this.#seen.delete(e); if (!this.#seen.size) resizing.delete(this); }
-  disconnect() { this.#seen.clear(); resizing.delete(this); }
+  observe(e) { if (!this.#targets.includes(e)) { this.#targets.push(e); this.#sizes.push(0, 0); resizing.add(this); $.frame(); } }
+  unobserve(e) { const i = this.#targets.indexOf(e); if (i >= 0) { this.#targets.splice(i, 1); this.#sizes.splice(2 * i, 2); } if (!this.#targets.length) resizing.delete(this); }
+  disconnect() { this.#targets = []; this.#sizes = []; resizing.delete(this); }
   static check(o) {
-    const records = [];
-    for (const [e, before] of o.#seen) {
-      const [w, h, bw, bh, x, y] = $.contentBox(e), key = w + ' ' + h;
-      if (key === before || before === null && !w && !h) continue;
-      o.#seen.set(e, key);
+    const records = [], all = $.newSizes(o.#targets, o.#sizes);
+    for (let k = 0; k < all.length; k += 7) {
+      const [i, w, h, bw, bh, x, y] = all.slice(k, k + 7);
+      o.#sizes[2 * i] = w; o.#sizes[2 * i + 1] = h;
       const size = (inlineSize, blockSize) => Object.freeze([new ResizeObserverSize(S, { inlineSize, blockSize })]);
-      records.push(new ResizeObserverEntry(S, { target: e, contentRect: new DOMRect(x, y, w, h), contentBoxSize: size(w, h), borderBoxSize: size(bw, bh), devicePixelContentBoxSize: size(w * window.devicePixelRatio, h * window.devicePixelRatio) }));
+      records.push(new ResizeObserverEntry(S, { target: o.#targets[i], contentRect: new DOMRect(x, y, w, h), contentBoxSize: size(w, h), borderBoxSize: size(bw, bh), devicePixelContentBoxSize: size(w * window.devicePixelRatio, h * window.devicePixelRatio) }));
     }
     if (records.length) try { o.#f.call(o, records, o); } catch (x) { report(x); }
   }

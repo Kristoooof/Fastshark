@@ -242,7 +242,7 @@ fn element(vm: &mut Vm, o: Obj, i: usize) -> Res<Option<Value>> {
         if !v.is_empty() {
             return Ok(Some(v.clone()));
         }
-        if holes_are_empty(vm, o) {
+        if vm.holes_are_empty(o) {
             return Ok(None);
         }
     }
@@ -250,18 +250,11 @@ fn element(vm: &mut Vm, o: Obj, i: usize) -> Res<Option<Value>> {
     if vm.has(o, key)? { vm.get(o, key).map(Some) } else { Ok(None) }
 }
 
-/// Whether a missing element is not found in a prototype either.
-fn holes_are_empty(vm: &Vm, o: Obj) -> bool {
-    !vm.indexed_protos
-        && vm.heap.get(o).shape != crate::heap::NO_SHAPE
-        && vm.heap.proto(o) == Some(vm.proto(Proto::Array))
-}
-
 /// All elements, if this is an ordinary list of `n`, where nobody notices
 /// that they are read.
 fn quick_items(vm: &Vm, o: Obj, n: usize) -> Option<&[Value]> {
     match vm.heap.kind(o) {
-        Kind::Array(items) if items.len() == n && (holes_are_empty(vm, o) || !items.iter().any(Value::is_empty)) => {
+        Kind::Array(items) if items.len() == n && (vm.holes_are_empty(o) || !items.iter().any(Value::is_empty)) => {
             Some(items)
         }
         _ => None,
