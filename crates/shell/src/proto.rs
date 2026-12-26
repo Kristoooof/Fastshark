@@ -309,6 +309,17 @@ wire!(enum TabInput {
     Freeze, Framed(n, l, a), Posted { to, from, origin, mail }, FrameFull(n, on), FrameClear(n, on),
 });
 
+/// What the user clicked on with the right button.
+#[derive(Clone, Debug, Default)]
+pub struct Under {
+    pub link: Option<Url>,
+    pub image: Option<Url>,
+    pub editable: bool,
+    /// Something is selected that can be copied.
+    pub selected: bool,
+}
+wire!(struct Under { link, image, editable, selected });
+
 /// A file that the user gives to a page.
 #[derive(Clone, Debug)]
 pub struct Given {
@@ -577,6 +588,8 @@ pub enum TabEvent {
         text: String,
         value: String,
     },
+    /// The right button was used, and the page has nothing of its own for that.
+    Menu(Under),
     /// It would like to have files.
     Choose {
         accept: String,
@@ -646,7 +659,7 @@ impl ToBrowser {
 
 wire!(enum TabEvent {
     Opened { scripted }, Refresh(s, u), Navigate { url, post, replace, new_tab }, Reload,
-    Entry { url, state, replace }, Go(n), Copy(s), Selected(s), Message(s), Dialog { id, kind, text, value }, Choose { accept, many },
+    Entry { url, state, replace }, Go(n), Copy(s), Selected(s), Message(s), Dialog { id, kind, text, value }, Choose { accept, many }, Menu(u),
     Log { level, text }, Stored { key, old, new }, Loaded, Fullscreen(on), Awake(on),
     Frozen(f), Frame(w), FrameSize(n, w, h), FrameGone(n), Post { to, from, mail, origin }, Lead(n, u, p), Pass(n, f), Left(f),
     Unscrolled(d),

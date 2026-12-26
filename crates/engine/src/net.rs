@@ -61,6 +61,8 @@ pub struct Request<'a> {
     pub post: Option<&'a Post>,
     /// Ask the server even if the copy at hand still looks fresh.
     pub reload: bool,
+    /// It becomes a file, whatever it is.
+    pub save: bool,
 }
 
 /// Gets the address after redirects, the type and the first bytes.
@@ -396,6 +398,18 @@ impl Net {
         self.get_watched(r, None)
     }
 
+    /// Saves something on a page to a file, in the background.
+    pub fn save(&self, url: &Url, page: Option<&Url>) -> Result<Arc<Download>, String> {
+        // With the cookies that something on that page would get.
+        let (kind, own) = (Kind::Image, page.map(partition));
+        let r = Request { url, kind, referrer: page, partition: own.as_deref(), post: None, reload: true, save: true };
+        match self.http(&r, None) {
+            Err(Error::Download(d)) => Ok(d),
+            Err(Error::Failed(e)) => Err(e),
+            Ok(_) => Err("nem fájl".into()),
+        }
+    }
+
     /// The same. `peek` sees the beginning of a document while the rest is still
     /// on its way.
     pub fn get_watched(&self, r: &Request, peek: Option<Peek>) -> Result<Response, Error> {
@@ -432,8 +446,11 @@ impl Net {
                 cross_site: cross_site || site != own,
                 safe_navigation: r.kind == Kind::Document && post.is_none() && site == own,
             };
-            let cached =
-                self.cache.as_ref().filter(|_| post.is_none() && !framed).and_then(|c| c.get(site, url.as_str()));
+            let cached = self
+                .cache
+                .as_ref()
+                .filter(|_| post.is_none() && !framed && !r.save)
+                .and_then(|c| c.get(site, url.as_str()));
             if let Some(e) = &cached
                 && !r.reload
                 && e.fresh_until > time::now()
@@ -474,7 +491,7 @@ impl Net {
                 return Ok(answer(r, url, 200, e));
             }
             let content_type = header("content-type");
-            if r.kind == Kind::Document && is_file(&content_type, &header("content-disposition"), status) {
+            if r.save || r.kind == Kind::Document && is_file(&content_type, &header("content-disposition"), status) {
                 if framed {
                     return Err("egy keret nem indíthat letöltést".to_string().into());
                 }

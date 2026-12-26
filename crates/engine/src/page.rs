@@ -258,6 +258,7 @@ fn document<'a>(to: &'a Navigation, partition: Option<&'a str>) -> Request<'a> {
         partition,
         post: to.post.as_deref(),
         reload: to.reload,
+        save: false,
     }
 }
 
@@ -622,7 +623,15 @@ fn build(
 }
 
 fn subresource<'a>(url: &'a Url, kind: Kind, page: &'a Url, site: &'a Site) -> Request<'a> {
-    Request { url, kind, referrer: Some(page), partition: Some(&site.partition), post: None, reload: false }
+    Request {
+        url,
+        kind,
+        referrer: Some(page),
+        partition: Some(&site.partition),
+        post: None,
+        reload: false,
+        save: false,
+    }
 }
 
 /// The sheet preceded by everything it imports.

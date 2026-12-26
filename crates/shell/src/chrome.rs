@@ -1,6 +1,7 @@
 //! The browser's own controls: tab strip, toolbar, scroll bar, link preview.
 //! Drawn with the engine's canvas, so there is no separate UI toolkit.
 
+use crate::menu::Menu;
 use fastshark_engine::css::color::Color;
 use fastshark_engine::paint::{Canvas, Rect};
 use fastshark_engine::session::TextField;
@@ -42,6 +43,8 @@ pub enum Hit {
     Dialog,
     ScrollBar,
     Page,
+    /// The open menu has the mouse, wherever that is.
+    Menu(Option<usize>),
     Nothing,
 }
 
@@ -98,6 +101,7 @@ pub struct State<'a> {
     pub frozen: bool,
     /// Below a tab: its number, title and use of memory.
     pub tip: Option<(usize, &'a str, &'a str)>,
+    pub menu: Option<&'a Menu>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -190,8 +194,10 @@ impl Chrome {
             && s.dialog.is_none()
             && s.trouble.is_none()
             && s.tip.is_none()
+            && s.menu.is_none()
             && !s.frozen;
-        let above = (s.link, s.find, s.notice, s.dialog, s.trouble, s.tip, s.frozen, dark);
+        let menu = s.menu.map(|m| (m.at, m.lines.len()));
+        let above = (s.link, s.find, s.notice, s.dialog, s.trouble, s.tip, s.frozen, dark, menu);
         let bars =
             (s.tabs, s.active, s.address, s.can_back, s.can_forward, s.loading, s.bookmarked, s.hover, dark, self.full);
         Looks {
@@ -519,6 +525,30 @@ impl Chrome {
         }
         if let Some((tab, title, text)) = s.tip.filter(|_| !self.full) {
             self.paint_tip(c, fonts, t, self.tab(tab, s.tabs.len()), title, text);
+        }
+        if let Some(m) = s.menu {
+            self.paint_menu(c, fonts, t, s.hover, m);
+        }
+    }
+
+    fn paint_menu(&self, c: &mut Canvas, fonts: &FontContext, t: &Theme, hover: Hit, m: &Menu) {
+        let window = (self.width, self.height);
+        self.panel(c, t, m.area(window, self.scale));
+        for (i, (r, line)) in m.places(window, self.scale).into_iter().zip(&m.lines).enumerate() {
+            let Some((name, _, can)) = line else {
+                let y = (r.y0 + r.y1) / 2;
+                c.fill(
+                    Rect { x0: r.x0 + self.px(10.0), x1: r.x1 - self.px(10.0), y0: y, y1: y + self.px(1.0).max(1) },
+                    t.line,
+                );
+                continue;
+            };
+            if hover == Hit::Menu(Some(i)) {
+                let r = Rect { x0: r.x0 + self.px(5.0), x1: r.x1 - self.px(5.0), ..r };
+                c.fill_round(r, 5.0 * self.scale, t.accent.with_opacity(0.22));
+            }
+            let color = if *can { t.text } else { t.faint.with_opacity(0.6) };
+            self.label(c, fonts, name, Rect { x0: r.x0 + self.px(16.0), x1: r.x1 - self.px(10.0), ..r }, color, false);
         }
     }
 

@@ -193,7 +193,8 @@ impl Worker {
             return Ok(t);
         }
         let (page, partition) = (&self.script, Some(&*site.partition));
-        let r = Request { url, kind: Kind::Script, referrer: Some(page), partition, post: None, reload: true };
+        let r =
+            Request { url, kind: Kind::Script, referrer: Some(page), partition, post: None, reload: true, save: false };
         let r = engine.net.get(&r).map_err(|e| e.to_string())?;
         if r.status >= 400 || r.content_type.starts_with("text/html") || r.body.len() > MAX_SCRIPT {
             return Err(format!("{url}: {} {}", r.status, r.content_type));

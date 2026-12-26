@@ -9,6 +9,7 @@ mod frames;
 mod freeze;
 mod headless;
 mod internal;
+mod menu;
 mod os;
 mod picker;
 mod profile;

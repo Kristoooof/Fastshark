@@ -161,7 +161,7 @@ impl Builder<'_> {
             // Only what the user chose, not what the page says.
             self.resources.state.attrs_of(id).any(|a| a == "chosen")
         });
-        let text = names.unwrap_or(if many { "Nincsenek fájlok kiválasztva" } else { "Nincs fájl kiválasztva" });
+        let text = names.unwrap_or(if many { "Nincs fájl" } else { "Nincs fájl kiválasztva" });
         let label = if many { "Fájlok kiválasztása" } else { "Fájl kiválasztása" };
         let mut items = Vec::new();
         if let Some(s) = self.styles.pseudo(id, Pseudo::Button).filter(|s| s.display != Display::None) {

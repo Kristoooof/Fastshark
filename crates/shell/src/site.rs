@@ -4,20 +4,20 @@
 
 use crate::freeze;
 use crate::os;
-use crate::proto::Given;
 use crate::proto::{
-    self, Answer, Call, Cursor, FileJob, Framed, Frozen, Hello, Hole, Kind, Look, Mail, Open, Report, Served,
-    SocketAction, SocketEvent, TabEvent, TabInput, ToBrowser, ToSite,
+    self, Answer, Call, Cursor, FileJob, Framed, Frozen, Given, Hello, Hole, Kind, Look, Mail, Open, Report, Served,
+    SocketAction, SocketEvent, TabEvent, TabInput, ToBrowser, ToSite, Under,
 };
 use crate::shared::Paper;
 use crate::sound::Ring;
 use crate::wire::{self, Blob};
 use fastshark_engine::css::color::Color;
 use fastshark_engine::depot::{Depot, FileAnswer, FileCall};
-use fastshark_engine::dom::NodeId;
+use fastshark_engine::dom::{Document, NodeId};
+use fastshark_engine::flat::outward;
 use fastshark_engine::frame::{Shot, Shown, Surface};
-use fastshark_engine::layout::Scrolls;
 use fastshark_engine::layout::changes::{difference, place_of, scrolled};
+use fastshark_engine::layout::{Scrolls, image_source};
 use fastshark_engine::media::file::Piece;
 use fastshark_engine::media::sound::{Device, Frame, Mixer, Speaker};
 use fastshark_engine::net::{self, Fetch, Fetched, Flow, Request, Response, STOPPED};
@@ -222,6 +222,13 @@ impl Speaker for Outside {
 
 const REFUSED: &str = "a böngésző nem engedte";
 
+const TOO_LONG: &str = "Ekkora adat egyben nem küldhető el.";
+
+/// Whether the browser would not take it, with some room for the rest.
+fn is_too_long(body: &[u8]) -> bool {
+    body.len() > crate::sites::MAX_MESSAGE as usize - (1 << 20)
+}
+
 impl net::Remote for Outside {
     fn get(&self, r: &Request) -> Result<Response, Error> {
         let kind = match r.kind {
@@ -248,6 +255,9 @@ impl net::Remote for Outside {
     }
 
     fn fetch(&self, f: &Fetch, sink: &mut net::Sink) -> Result<(), String> {
+        if f.body.as_ref().is_some_and(|b| is_too_long(b)) {
+            return Err(TOO_LONG.into());
+        }
         let c = &self.0;
         let id = c.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = channel();
@@ -1142,6 +1152,11 @@ impl Site {
                     self.click_link(id, t, node, url, true);
                 }
             }
+            (MouseKind::Up, 2) if !scripted => {
+                let on = t.link.as_ref().map(|l| l.0).or(t.session.state.hover).unwrap_or(Document::ROOT);
+                let under = t.under(on);
+                self.event(id, t, TabEvent::Menu(under));
+            }
             (MouseKind::Up, 0) => {
                 let Some(p) = t.press.take() else { return };
                 t.send_mouse(kind, 0);
@@ -1224,6 +1239,11 @@ impl Site {
                 }
                 None
             }
+            Output::Menu { on, selected } => {
+                let mut under = t.under(on);
+                under.selected |= selected;
+                Some(TabEvent::Menu(under))
+            }
             Output::Choose { accept, many } => {
                 if let Some(root) = t.inside.as_ref().and_then(|i| self.tabs.get_mut(&i.root.0)) {
                     root.choosing = Some(id);
@@ -1238,6 +1258,9 @@ impl Site {
                     None => t.dialogs.insert(self.next_dialog, answer),
                 };
                 Some(TabEvent::Dialog { id: self.next_dialog, kind, text, value })
+            }
+            Output::Navigate { to, .. } if to.post.as_ref().is_some_and(|p| is_too_long(&p.body)) => {
+                Some(TabEvent::Message(TOO_LONG.into()))
             }
             Output::Navigate { to, replace, new_tab } => Some(TabEvent::navigate(to, replace, new_tab)),
             Output::Reload => Some(TabEvent::Reload),
@@ -1535,6 +1558,21 @@ impl Tab {
         self.scroll = self.scroll.min(self.max_scroll());
         if self.script.is_none() && (resized || missing) {
             self.images_due = Some(Instant::now() + Duration::from_millis(if resized { 300 } else { 0 }));
+        }
+    }
+
+    /// What a menu can offer for an element.
+    fn under(&self, on: NodeId) -> Under {
+        let doc = &self.page.doc;
+        let address = |a: &str| self.page.base.join(a.trim()).ok();
+        let link = outward(doc, on).find(|n| matches!(doc.tag(*n), Some("a" | "area")));
+        let field = |n: NodeId| matches!(state::control(doc, n), Some(state::Control::Text { .. }));
+        let is_free = |n: NodeId| doc.attr(n, "contenteditable").is_some_and(|v| v != "false");
+        Under {
+            link: link.and_then(|n| address(doc.attr(n, "href")?)),
+            image: Some(on).filter(|n| doc.tag(*n) == Some("img")).and_then(|n| address(image_source(doc, n)?)),
+            editable: field(on) || outward(doc, on).any(is_free),
+            selected: self.selection.is_some(),
         }
     }
 

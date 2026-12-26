@@ -12,7 +12,15 @@ use std::time::{Duration, Instant};
 fn run(address: &str) -> Result<Vec<(bool, String)>, String> {
     let engine = Engine::new(64 << 20).shared();
     let url = Url::parse(address).map_err(|e| e.to_string())?;
-    let r = Request { url: &url, kind: Kind::Document, referrer: None, partition: None, post: None, reload: true };
+    let r = Request {
+        url: &url,
+        kind: Kind::Document,
+        referrer: None,
+        partition: None,
+        post: None,
+        reload: true,
+        save: false,
+    };
     let r = engine.net.get(&r).map_err(|e| e.to_string())?;
     let page = page::from_html(&engine, &r.url, &String::from_utf8_lossy(&r.body));
     let (tx, rx) = channel();

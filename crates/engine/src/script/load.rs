@@ -220,6 +220,7 @@ fn fetch_code(engine: &Engine, site: &Arc<Site>, page: &Url, url: &Url, module: 
             partition: Some(&site.partition),
             post: None,
             reload: false,
+            save: false,
         })?;
         if r.status >= 400 || r.content_type.starts_with("text/html") || r.content_type.starts_with("image/") {
             return Err(format!("{url}: {} {}", r.status, r.content_type).into());

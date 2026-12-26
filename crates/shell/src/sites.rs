@@ -27,8 +27,8 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-/// Longest message of a process: enough for sending a large form.
-const MAX_MESSAGE: u32 = 64 << 20;
+/// Longest message of a process: enough for sending a large file.
+pub const MAX_MESSAGE: u32 = 256 << 20;
 /// Requests of one process that are answered at the same time.
 const MAX_CALLS: usize = 256;
 /// WebSockets of one process.
@@ -778,7 +778,15 @@ fn ask_network(engine: &Engine, call: Call, partition: &str) -> Answer {
                 Kind::Font => net::Kind::Font,
                 Kind::Script => net::Kind::Script,
             };
-            let r = Request { url: &url, kind, referrer: Some(&page), partition: Some(partition), post: None, reload };
+            let r = Request {
+                url: &url,
+                kind,
+                referrer: Some(&page),
+                partition: Some(partition),
+                post: None,
+                reload,
+                save: false,
+            };
             match engine.net.get(&r) {
                 Ok(r) => Answer::Got {
                     url: r.url,

@@ -4,10 +4,11 @@ use crate::chrome::{self, Chrome, Hit, Overlays};
 use crate::frames::{self, Drawn, Frames, Wanted};
 use crate::freeze::{self, Still};
 use crate::internal;
+use crate::menu::{self, Act, Menu};
 use crate::os;
 use crate::picker;
 use crate::profile::Profile;
-use crate::proto::{Cursor, Frozen, Given, Look, Open, TabEvent, TabInput, ToBrowser, ToSite};
+use crate::proto::{Cursor, Frozen, Given, Look, Open, TabEvent, TabInput, ToBrowser, ToSite, Under};
 use crate::sites::{self, Screen, Settings, Site, Sites, What};
 use crate::tab::{Arrived, Dialog, Tab};
 use fastshark_engine::css::color::Color;
@@ -60,6 +61,8 @@ enum Event {
         kept: Option<Box<freeze::Kept>>,
         film: f32,
     },
+    /// Something is being saved, or not.
+    Saving(Result<Arc<Download>, String>),
     /// The user has chosen files for this document in a tab or frame.
     Picked {
         page: (u64, u64),
@@ -114,6 +117,8 @@ struct App {
     dragging: bool,
     /// Where the mouse began to select in the address bar.
     marking: Option<usize>,
+    /// The menu of the right mouse button.
+    menu: Option<Menu>,
     /// The window for choosing files is open.
     choosing: bool,
     zoom: f32,
@@ -204,6 +209,7 @@ pub fn run(
         closed: Vec::new(),
         dragging: false,
         marking: None,
+        menu: None,
         choosing: false,
         zoom: 1.0,
         clipboard: None,
@@ -316,6 +322,7 @@ impl App {
             self.frames.set_visible(t.id, false);
         }
         self.active = index.min(self.tabs.len() - 1);
+        self.menu = None;
         self.tab().rest_at = None;
         self.still = None;
         let (viewport, scale) = (self.viewport(), self.page_scale());
@@ -701,6 +708,11 @@ impl App {
                     self.event(index, TabEvent::Navigate { url: to.url, post, replace: false, new_tab: false });
                 }
             }
+            Wanted::Menu(id, under) => {
+                if id == self.tab().id {
+                    self.page_menu(under);
+                }
+            }
             Wanted::Choose { slot, doc, accept, many } => self.choose((slot, doc), accept, many),
             Wanted::Full(id, frame, on) => {
                 if on && id == self.tab().id && !self.tab().crashed {
@@ -793,6 +805,7 @@ impl App {
                     self.go(step as isize);
                 }
             }
+            TabEvent::Menu(under) if active && asked => self.page_menu(under),
             TabEvent::Choose { accept, many } => {
                 let page = (tab.id, tab.document);
                 if active && asked {
@@ -1110,7 +1123,9 @@ impl App {
     fn update_hover(&mut self) {
         let Some(chrome) = self.chrome() else { return };
         let (x, y) = (self.mouse.x as i32, self.mouse.y as i32);
-        let hit = if x < 0 || y < 0 {
+        let hit = if let Some(m) = &self.menu {
+            Hit::Menu(m.line_at((chrome.width, chrome.height), chrome.scale, x, y))
+        } else if x < 0 || y < 0 {
             Hit::Nothing
         } else {
             chrome.hit(x, y, self.tabs.len(), self.scroll_state(), self.overlays())
@@ -1254,6 +1269,7 @@ impl App {
             }),
             frozen: tab.frozen.is_some(),
             tip,
+            menu: self.menu.as_ref(),
         };
         let from = tab.url().and_then(|u| u.host_str()).unwrap_or_default();
         let question = format!("{} üzenete", if from.is_empty() { "Az oldal" } else { from });
@@ -1358,7 +1374,21 @@ impl App {
         self.update_hover();
         // The user is looking for something else now.
         (self.resting, self.tip) = (self.resting.map(|r| (r.0, Instant::now())), None);
+        if let Some(m) = &self.menu {
+            let Hit::Menu(Some(i)) = self.hover else { return self.close_menu() };
+            let act = m.lines[i].as_ref().map(|l| l.1.clone());
+            return self.choose_line(act, event_loop);
+        }
         match (button, self.hover) {
+            (MouseButton::Right, Hit::Tab(i) | Hit::CloseTab(i)) => {
+                let (id, others, closed) = (self.tabs[i].id, self.tabs.len() > 1, !self.closed.is_empty());
+                self.show_menu(menu::for_tab(id, others, closed));
+            }
+            (MouseButton::Right, Hit::Address | Hit::FindField) => {
+                self.press_field();
+                let selected = self.bar().is_some_and(|f| !f.selection().is_empty());
+                self.show_menu(menu::for_field(selected, true));
+            }
             (MouseButton::Back, _) => self.go(-1),
             (MouseButton::Forward, _) => self.go(1),
             (MouseButton::Middle, Hit::Tab(i) | Hit::CloseTab(i)) | (MouseButton::Left, Hit::CloseTab(i)) => {
@@ -1465,6 +1495,154 @@ impl App {
         chrome.address_at(&self.engine.fonts, &self.address, self.mouse.x as i32)
     }
 
+    fn show_menu(&mut self, lines: Vec<menu::Line>) {
+        let at = (self.mouse.x as i32 + 1, self.mouse.y as i32 + 1);
+        let tab = self.tab().id;
+        self.menu = Some(Menu { at, lines, tab });
+        self.update_hover();
+        self.look_again();
+    }
+
+    fn close_menu(&mut self) {
+        self.menu = None;
+        self.update_hover();
+        self.look_again();
+    }
+
+    fn page_menu(&mut self, under: Under) {
+        if self.tab().dialog.is_some() {
+            return;
+        }
+        let t = self.tab();
+        let lines = menu::for_page(under, t.can_go(-1), t.can_go(1), true);
+        self.show_menu(lines);
+    }
+
+    /// Puts the focus where the right button was used, but keeps what is
+    /// selected there.
+    fn press_field(&mut self) {
+        let is_address = self.hover == Hit::Address;
+        if is_address && !self.address.focused {
+            self.address.focus();
+        } else if !is_address {
+            self.address.focused = false;
+            if let Some(f) = self.find.as_mut().filter(|f| !f.field.focused) {
+                f.field.focus();
+            }
+        }
+    }
+
+    fn choose_line(&mut self, act: Option<Act>, event_loop: &ActiveEventLoop) {
+        let Some(menu) = self.menu.take() else { return };
+        self.look_again();
+        let index = |id: u64, tabs: &[Tab]| tabs.iter().position(|t| t.id == id);
+        if menu.tab != self.tab().id {
+            return;
+        }
+        let page = self.tab().url().filter(|u| u.scheme() != "fastshark").cloned();
+        match act {
+            Some(Act::Open(url)) => self.open_tab(Navigation { referrer: page, ..url.into() }, false),
+            Some(Act::Save(url)) => self.save(url, page),
+            Some(Act::Text(text)) => {
+                if let Some(b) = self.clipboard() {
+                    let _ = b.set_text(text);
+                }
+            }
+            Some(Act::Copy { cut }) => self.copy(cut),
+            Some(Act::Paste) => self.paste(),
+            Some(Act::All) => self.select_all(),
+            Some(Act::Go(by)) => self.go(by),
+            Some(Act::Reload) => self.reload_or_stop(),
+            Some(Act::Bookmark) => self.toggle_bookmark(),
+            Some(Act::CloseTab(id)) => {
+                if let Some(i) = index(id, &self.tabs) {
+                    self.close_tab(i, event_loop);
+                }
+            }
+            Some(Act::CloseOthers(id)) => {
+                while let Some(i) = self.tabs.iter().position(|t| t.id != id) {
+                    self.close_tab(i, event_loop);
+                }
+            }
+            Some(Act::Double(id)) => {
+                if let Some(url) = index(id, &self.tabs).and_then(|i| self.tabs[i].url().cloned()) {
+                    self.open_tab(url.into(), true);
+                }
+            }
+            Some(Act::Reopen) => {
+                if let Some(u) = self.closed.pop() {
+                    self.open_tab(u.into(), true);
+                }
+            }
+            None => {}
+        }
+        self.update_hover();
+    }
+
+    /// Saves a picture, or what a link leads to.
+    fn save(&mut self, url: Url, page: Option<Url>) {
+        let (engine, proxy) = (self.engine.clone(), self.proxy.clone());
+        let work = move || {
+            let _ = proxy.send_event(Event::Saving(engine.net.save(&url, page.as_ref())));
+        };
+        let _ = std::thread::Builder::new().name("save".into()).spawn(work);
+    }
+
+    fn copy(&mut self, cut: bool) {
+        let Some(f) = self.own_field() else { return self.page_input(TabInput::Copy { cut }) };
+        if f.selection().is_empty() {
+            return;
+        }
+        let text = f.selected().to_string();
+        if cut {
+            f.delete(true, false);
+            self.find_edited();
+        }
+        if let Some(b) = self.clipboard() {
+            let _ = b.set_text(text);
+        }
+    }
+
+    fn paste(&mut self) {
+        let text = self.clipboard().and_then(|c| c.get_text().ok()).unwrap_or_default();
+        match self.own_field() {
+            Some(f) => {
+                f.insert(&text);
+                self.find_edited();
+            }
+            None => self.page_input(TabInput::Paste(text)),
+        }
+    }
+
+    fn select_all(&mut self) {
+        match self.own_field() {
+            Some(f) => f.focus(),
+            None => self.page_input(TabInput::SelectAll),
+        }
+    }
+
+    /// The text field that is used now, if it is not one of the page.
+    fn own_field(&mut self) -> Option<&mut TextField> {
+        let asks = !self.address.focused && self.tab().dialog.as_ref().is_some_and(|d| d.kind == DialogKind::Prompt);
+        if asks { self.tab().dialog.as_mut().map(|d| &mut d.field) } else { self.bar() }
+    }
+
+    /// The menu takes all keys while it is open.
+    fn menu_key(&mut self, k: &Key, event_loop: &ActiveEventLoop) {
+        let Some(m) = &self.menu else { return };
+        let now = if let Hit::Menu(i) = self.hover { i } else { None };
+        match k {
+            Key::Named(NamedKey::ArrowDown) => self.hover = Hit::Menu(m.step(now, 1)),
+            Key::Named(NamedKey::ArrowUp) => self.hover = Hit::Menu(m.step(now, -1)),
+            Key::Named(NamedKey::Enter) => {
+                let act = now.and_then(|i| m.lines[i].as_ref()).map(|l| l.1.clone());
+                return self.choose_line(act, event_loop);
+            }
+            _ => return self.close_menu(),
+        }
+        self.look_again();
+    }
+
     /// The focused text field of the browser itself.
     fn bar(&mut self) -> Option<&mut TextField> {
         if self.address.focused {
@@ -1510,42 +1688,9 @@ impl App {
                 "+" | "=" => self.set_zoom(self.zoom * 1.1),
                 "-" => self.set_zoom(self.zoom / 1.1),
                 "0" => self.set_zoom(1.0),
-                "v" if self.bar().is_some() => {
-                    let text = self.clipboard().and_then(|c| c.get_text().ok()).unwrap_or_default();
-                    if let Some(f) = self.bar() {
-                        f.insert(&text);
-                    }
-                    self.find_edited();
-                }
-                "v" => {
-                    let text = self.clipboard().and_then(|c| c.get_text().ok()).unwrap_or_default();
-                    self.page_input(TabInput::Paste(text));
-                }
-                "c" | "x" => {
-                    let cut = c.eq_ignore_ascii_case("x");
-                    let Some(f) = self.bar() else {
-                        self.page_input(TabInput::Copy { cut });
-                        return true;
-                    };
-                    if f.selection().is_empty() {
-                        return true;
-                    }
-                    let text = f.selected().to_string();
-                    if cut {
-                        f.delete(true, false);
-                        self.find_edited();
-                    }
-                    if let Some(b) = self.clipboard() {
-                        let _ = b.set_text(text);
-                    }
-                }
-                "a" => {
-                    if let Some(f) = self.bar() {
-                        f.focus();
-                    } else {
-                        self.page_input(TabInput::SelectAll);
-                    }
-                }
+                "v" => self.paste(),
+                "c" | "x" => self.copy(c.eq_ignore_ascii_case("x")),
+                "a" => self.select_all(),
                 d => match d.parse::<usize>() {
                     Ok(9) => self.activate(count - 1),
                     Ok(n) if n <= count => self.activate(n - 1),
@@ -1593,17 +1738,19 @@ impl App {
             PhysicalKey::Code(c) => format!("{c:?}"),
             PhysicalKey::Unidentified(_) => String::new(),
         };
-        let text = e.text.as_ref().map(|t| t.to_string()).filter(|t| !t.chars().all(char::is_control));
+        // With Ctrl it is a command, not a letter.
+        let types = !self.command() || self.modifiers.alt_key();
+        let text = e.text.as_ref().map(|t| t.to_string()).filter(|t| types && !t.chars().all(char::is_control));
         session::Key { key, code, text, repeat: e.repeat, modifiers: self.modifiers() }
     }
 
     fn key(&mut self, e: &KeyEvent, event_loop: &ActiveEventLoop) {
+        if self.menu.is_some() {
+            return self.menu_key(&e.logical_key, event_loop);
+        }
         // AltGr reports Ctrl+Alt on Windows and must keep typing characters.
-        if self.command() && !self.modifiers.alt_key() {
-            if self.shortcut(&e.logical_key, event_loop) {
-                self.look_again();
-            }
-            return;
+        if self.command() && !self.modifiers.alt_key() && self.shortcut(&e.logical_key, event_loop) {
+            return self.look_again();
         }
         if let Key::Named(k) = &e.logical_key {
             match k {
@@ -1855,6 +2002,12 @@ impl ApplicationHandler<Event> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
         self.save_at.get_or_insert_with(|| Instant::now() + SAVE_AFTER);
         match event {
+            Event::Saving(Ok(file)) => {
+                self.notice = Some(Notice::Download(file));
+                self.notice_until = None;
+                self.look_again();
+            }
+            Event::Saving(Err(why)) => self.say("Nem menthető", &short(&why, 200)),
             Event::Picked { page, files } => self.picked(page, files),
             Event::Packed { tab, kept, film } => self.packed(tab, kept, film),
             Event::Downloading { tab, load, file } => self.downloading(tab, load, file, event_loop),
@@ -1966,7 +2119,7 @@ impl ApplicationHandler<Event> for App {
                     MouseButton::Right => 2,
                     _ => return,
                 };
-                if self.hover == Hit::Page {
+                if self.hover == Hit::Page && self.menu.is_none() {
                     self.page_mouse(MouseKind::Up, b);
                 }
             }
@@ -1978,6 +2131,8 @@ impl ApplicationHandler<Event> for App {
                 };
                 if self.command() {
                     self.set_zoom(self.zoom * if dy > 0.0 { 1.1 } else { 1.0 / 1.1 });
+                } else if self.menu.is_some() {
+                    self.close_menu();
                 } else if self.hover != Hit::Dialog {
                     let ((x, y), modifiers) = (self.page_point(), self.modifiers());
                     let id = self.tab().id;

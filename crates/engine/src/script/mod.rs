@@ -177,6 +177,12 @@ pub enum Output {
     /// The page wants the mouse for itself, so it must not select anything.
     NoSelecting,
     Message(String),
+    /// The right button was used on this, and no script has prevented it.
+    Menu {
+        on: NodeId,
+        /// Something is selected in the field there.
+        selected: bool,
+    },
     /// The page wants files of these kinds, one or several.
     Choose {
         accept: String,
@@ -2470,6 +2476,14 @@ fn mouse(vm: &mut Vm, m: Mouse) {
             if !allowed && m.button == 0 {
                 (world(vm).sink)(Output::NoSelecting);
             }
+            if allowed && m.button == 2 {
+                let doc = world(vm).dom.doc.clone();
+                let field = world(vm).session.field.as_ref().map(|f| f.node);
+                if matches!(state::control(&doc, t), Some(Control::Text { .. })) && field != Some(t) {
+                    move_focus(vm, Some(t));
+                    mark(vm, &m, false);
+                }
+            }
             if allowed && m.button == 0 {
                 on_film(vm, &m, t, "down");
                 let doc = world(vm).dom.doc.clone();
@@ -2528,8 +2542,12 @@ fn mouse(vm: &mut Vm, m: Mouse) {
                     }
                 }
                 _ => {
-                    if listens(vm, "contextmenu") {
-                        fire(vm, &e, "contextmenu", &init);
+                    let may = !listens(vm, "contextmenu") || fire(vm, &e, "contextmenu", &init);
+                    if may && m.button == 2 && still(vm) {
+                        let w = world(vm);
+                        let field = w.session.field.as_ref().filter(|f| f.node == t);
+                        let selected = field.is_some_and(|f| !f.text.selection().is_empty());
+                        (w.sink)(Output::Menu { on: t, selected });
                     }
                 }
             }

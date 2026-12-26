@@ -7,7 +7,7 @@
 //! only what the user really did is passed on.
 
 use crate::internal;
-use crate::proto::{Framed, Hole, Look, Mail, Open, TabEvent, TabInput, ToSite, Wish};
+use crate::proto::{Framed, Hole, Look, Mail, Open, TabEvent, TabInput, ToSite, Under, Wish};
 use crate::shared::Picture;
 use crate::sites::{self, Event, Guest, Site, Sites, What};
 use crate::tab::Arrived;
@@ -120,7 +120,13 @@ pub enum Wanted {
     /// The first is the frame that wants the whole screen, or gives it back.
     Full(u64, u64, bool),
     /// This frame with this document would like to have files.
-    Choose { slot: u64, doc: u64, accept: String, many: bool },
+    Choose {
+        slot: u64,
+        doc: u64,
+        accept: String,
+        many: bool,
+    },
+    Menu(u64, Under),
 }
 
 pub struct Frames {
@@ -404,6 +410,7 @@ impl Frames {
                 }
                 self.tell(slot, TabInput::Chosen(Vec::new()));
             }
+            TabEvent::Menu(u) if asked => return vec![Wanted::Menu(tab, u)],
             TabEvent::Copy(_) if asked => return vec![Wanted::Event(tab, e)],
             TabEvent::Fullscreen(on) => {
                 if asked || !on {

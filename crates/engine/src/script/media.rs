@@ -127,6 +127,7 @@ impl World {
                     partition: Some(&partition),
                     post: None,
                     reload: false,
+                    save: false,
                 };
                 Some(engine.net.get(&r).ok().map(|r| r.body))
             }
