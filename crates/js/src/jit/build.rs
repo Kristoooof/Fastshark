@@ -2317,6 +2317,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 | Op::GetGlobal(_)
                 | Op::GetIndex
                 | Op::GetUp(_)
+                | Op::GetUpFree(_)
                 | Op::GetUpCheck(_)
                 | Op::GetCell(_)
                 | Op::GetCellCheck(_)
@@ -2703,6 +2704,18 @@ impl<'a, 'b> Builder<'a, 'b> {
             Op::SetIndex => self.set_index(),
             Op::GetCell(i) | Op::GetCellCheck(i) => self.get_shared(|s| s.own_cell(i)),
             Op::GetUp(i) | Op::GetUpCheck(i) => self.get_shared(|s| s.upper(i)),
+            Op::GetUpFree(i) => {
+                self.get_shared(|s| s.upper(i));
+                self.instruction(Op::Undefined)?;
+            }
+            Op::UnlessLocal(a, t) => {
+                self.instruction(Op::GetLocal(a.into()))?;
+                return self.instruction(Op::JumpIfFalse(t));
+            }
+            Op::KeepLocal(i) => {
+                self.assign(i);
+                self.instruction(Op::GetLocal(i))?;
+            }
             Op::SetCell(i) | Op::SetCellCheck(i) => {
                 let at = self.own_cell(i);
                 self.set_shared(at, matches!(op, Op::SetCellCheck(_)));

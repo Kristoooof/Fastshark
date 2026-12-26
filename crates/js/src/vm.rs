@@ -1359,10 +1359,14 @@ impl Vm {
             Const::Units(u) => Value::Str(Str::from_units(u)),
             Const::BigInt(b) => Value::BigInt(Rc::new(BigInt::parse(b).unwrap_or_default())),
         });
+        let prepares =
+            !(code.specials.is_empty() && code.boxed.is_empty() && code.mapped.is_empty()) || code.module.is_some();
         let plain = !(code.is_async || code.is_generator || code.wants_arguments);
         let simple = plain && matches!(code.kind, FunctionKind::Normal | FunctionKind::Arrow | FunctionKind::Method);
         Rc::new(Linked {
             ops: code.ops.as_ptr(),
+            // SAFETY: there is one that returns after it.
+            first: unsafe { code.ops.as_ptr().add(usize::from(!prepares && code.ops.first() == Some(&Op::Prologue))) },
             places,
             consts: consts.collect(),
             params: code.params,
@@ -1383,8 +1387,7 @@ impl Vm {
             sees_args: code.wants_arguments
                 && !(code.is_async || code.is_generator || code.rest.is_some())
                 && matches!(code.kind, FunctionKind::Normal | FunctionKind::Method),
-            prepares: !(code.specials.is_empty() && code.boxed.is_empty() && code.mapped.is_empty())
-                || code.module.is_some(),
+            prepares,
             strict: code.strict,
             is_warm: Cell::new(false),
             code: code.clone(),
@@ -2819,6 +2822,19 @@ impl Vm {
                     self.heap.set_cell(c, v);
                 }
                 Op::GetUp(i) => push_from!(self.heap.cell(upper!(i))),
+                Op::GetUpFree(i) => {
+                    push_from!(self.heap.cell(upper!(i)));
+                    self.push(Value::Undefined);
+                }
+                Op::UnlessLocal(a, t) => {
+                    if !self.local(a.into()).truthy() {
+                        self.pc = t as usize;
+                    }
+                }
+                Op::KeepLocal(i) => {
+                    let at = self.base + i as usize;
+                    self.stack[at] = self.top().clone();
+                }
                 Op::SetUp(i) => {
                     let v = self.pop();
                     let c = upper!(i);

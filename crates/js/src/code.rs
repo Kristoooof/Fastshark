@@ -335,6 +335,12 @@ pub enum Op {
     /// A property of a variable.
     GetLocalProp(u16, u16),
     GetThisProp(u32),
+    /// `→ f undefined`: a function to call that belongs to nothing.
+    GetUpFree(u32),
+    /// Jumps if a variable is falsy.
+    UnlessLocal(u16, u32),
+    /// `v → v`: gives it to a variable as well.
+    KeepLocal(u32),
 }
 
 impl Op {
@@ -365,7 +371,8 @@ impl Op {
             | Op::UnlessGt(t)
             | Op::UnlessGe(t)
             | Op::UnlessEq(t)
-            | Op::UnlessNe(t) => Some(t),
+            | Op::UnlessNe(t)
+            | Op::UnlessLocal(_, t) => Some(t),
             _ => None,
         }
     }
@@ -391,6 +398,21 @@ pub fn optimize(code: &mut Code) {
             (Op::Nop, ..) => {
                 i += 1;
                 continue;
+            }
+            // `void 0` and the like.
+            (
+                Op::Int(_) | Op::Const(_) | Op::Undefined | Op::Null | Op::True | Op::False | Op::GetLocal(_) | Op::Dup,
+                Some(Op::Pop),
+                ..,
+            ) => {
+                place[i + 1] = out.len() as u32;
+                i += 2;
+                continue;
+            }
+            (Op::GetUp(a), Some(Op::Undefined), ..) => (Op::GetUpFree(a), 2),
+            (Op::GetLocal(a), Some(Op::JumpIfFalse(t)), ..) if small(a).is_some() => (Op::UnlessLocal(a as u16, t), 2),
+            (Op::SetLocal(a), Some(Op::GetLocal(b)), next, _) if a == b && !matches!(next, Some(Op::GetProp(_))) => {
+                (Op::KeepLocal(a), 2)
             }
             (Op::GetLocal(a), Some(Op::ToNumeric), Some(Op::Step(d)), Some(Op::SetLocal(b))) if a == b => {
                 (if d > 0 { Op::StepUp(a) } else { Op::StepDown(a) }, 4)

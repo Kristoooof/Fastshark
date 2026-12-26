@@ -80,6 +80,7 @@ macro_rules! instructions {
             Op::CopyCell(0) => copy_cell, Op::GetCell(0) => get_cell, Op::GetCellCheck(0) => get_cell_check,
             Op::SetCell(0) => set_cell, Op::GetUp(0) => get_up, Op::GetUpCheck(0) => get_up_check,
             Op::SetUp(0) => set_up, Op::GetGlobal(0) => get_global,
+            Op::GetUpFree(0) => get_up_free, Op::UnlessLocal(0, 0) => unless_local, Op::KeepLocal(0) => keep_local,
             Op::Jump(0) => jump, Op::Loop(0) => go_round, Op::JumpIfFalse(0) => jump_if_false,
             Op::JumpIfTrue(0) => jump_if_true, Op::AndJump(0) => and_jump, Op::OrJump(0) => or_jump,
             Op::NullishJump(0) => nullish_jump, Op::JumpIfDefined(0) => jump_if_defined,
@@ -456,10 +457,23 @@ impl Now {
     // ---- Values ----
 
     fixed! {
-        undefined => Value::Undefined;
         null => Value::Null;
         yes => Value::Bool(true);
         no => Value::Bool(false);
+    }
+
+    #[inline(always)]
+    unsafe fn undefined(&mut self) -> Then {
+        unsafe {
+            // `x === undefined` is one of the most frequent questions.
+            if let next @ (Op::UnlessEq(t) | Op::UnlessNe(t)) = *self.ip.add(1) {
+                let yes = self.top(1).is_undefined() == matches!(next, Op::UnlessEq(_));
+                self.forget(1);
+                self.ip = self.ip.add(1);
+                return if yes { Next } else { self.jump_to(t) };
+            }
+            self.push(Value::Undefined)
+        }
     }
 
     #[inline(always)]
@@ -732,6 +746,43 @@ impl Now {
         unsafe {
             operands!(self, GetUp(i));
             self.copy_seen(self.vm().heap.cell(self.above(i)))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn get_up_free(&mut self) -> Then {
+        unsafe {
+            operands!(self, GetUpFree(i));
+            if self.vm().quick.end - self.sp as usize <= size_of::<Value>() {
+                return Leave;
+            }
+            let from: *const Value = self.vm().heap.cell(self.above(i));
+            self.seen(from);
+            Value::copy_to(from, self.sp);
+            Value::Undefined.put(self.sp.add(1));
+            self.sp = self.sp.add(2);
+            Next
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn unless_local(&mut self) -> Then {
+        unsafe {
+            operands!(self, UnlessLocal(a, t));
+            if quick_truth(&*self.local(a.into())) { Next } else { self.jump_to(t) }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn keep_local(&mut self) -> Then {
+        unsafe {
+            operands!(self, KeepLocal(i));
+            let to = self.local(i);
+            if (*to).owns() {
+                to.drop_in_place();
+            }
+            Value::copy_to(self.sp.sub(1), to);
+            Next
         }
     }
 
@@ -1262,6 +1313,19 @@ impl Now {
             // Below it is an object.
             self.sp = self.sp.sub(1);
             Value::move_to(self.sp, self.sp.sub(1));
+            self.without_pop()
+        }
+    }
+
+    /// If the next instruction only takes the last value away, that is done at
+    /// once.
+    #[inline(always)]
+    unsafe fn without_pop(&mut self) -> Then {
+        unsafe {
+            if *self.ip.add(1) == Op::Pop {
+                self.forget(1);
+                self.ip = self.ip.add(1);
+            }
             Next
         }
     }
@@ -1680,7 +1744,7 @@ impl Now {
             // Below it are an object and a number.
             self.sp = self.sp.sub(2);
             Value::move_to(self.sp.add(1), self.sp.sub(1));
-            Next
+            self.without_pop()
         }
     }
 
@@ -2100,7 +2164,7 @@ impl Now {
             }
             vm.base = self.base.offset_from(vm.stack.as_ptr()) as usize;
             Frame::push_plain(&mut vm.frames, l, f, vm.base);
-            (self.linked, self.upper, self.ip) = (&raw const *l, first, l.ops);
+            (self.linked, self.upper, self.ip) = (&raw const *l, first, l.first);
             Stay
         }
     }
@@ -2311,7 +2375,7 @@ impl Now {
             if pc > 0 {
                 self.ip = self.ip.sub(1);
                 self.seen(to);
-                return Next;
+                return self.without_pop();
             }
             Stay
         }

@@ -55,6 +55,8 @@ pub struct Named {
 #[repr(C, align(64))]
 pub struct Linked {
     pub ops: *const crate::code::Op,
+    /// The first one that does something.
+    pub first: *const crate::code::Op,
     pub places: Box<[Named]>,
     pub consts: Box<[Value]>,
     pub params: u32,
