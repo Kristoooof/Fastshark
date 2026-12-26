@@ -1474,6 +1474,18 @@ impl World {
         }
     }
 
+    /// Moves the page sideways.
+    fn slide_to(&mut self, x: f32) {
+        let room = self.view().layout.room;
+        let (x, old) = (x.clamp(0.0, room), -crate::layout::left_of(&self.scrolls));
+        if x != old {
+            self.scrolls.insert(Document::ROOT, (x, 0.0));
+            self.show();
+            (self.sink)(Output::ScrollBox(Document::ROOT, (x, 0.0)));
+            self.scrolled(Document::ROOT);
+        }
+    }
+
     /// The page, or a box in it, shows another part of itself.
     fn scrolled(&mut self, what: NodeId) {
         if !self.loader.moved.contains(&what) {

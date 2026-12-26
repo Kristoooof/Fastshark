@@ -78,7 +78,14 @@ pub struct Fragment {
 }
 
 /// Scroll offsets of boxes inside the page.
+///
+/// How far the page itself has moved sideways is kept with `Document::ROOT`.
 pub type Scrolls = HashMap<NodeId, (f32, f32)>;
+
+/// Left end of the page in the visible area.
+pub fn left_of(scrolls: &Scrolls) -> f32 {
+    scrolls.get(&Document::ROOT).map_or(0.0, |s| -s.0)
+}
 
 /// Behind the text that is selected in a field.
 const SELECTED: Color = Color(0xFFA8_CDF5);
@@ -218,6 +225,8 @@ pub struct Layout {
     pub fixed: Vec<Child>,
     pub width: f32,
     pub height: f32,
+    /// How far the page can move sideways.
+    pub room: f32,
     /// Background of the whole canvas.
     pub background: Color,
     /// The element whose background went to the canvas.
@@ -251,7 +260,7 @@ impl Layout {
                 }
             })
             .collect();
-        hit_context(&self.root, (0.0, -scroll), (x, y), port, scrolls, fixed, &mut h);
+        hit_context(&self.root, (left_of(scrolls), -scroll), (x, y), port, scrolls, fixed, &mut h);
         h
     }
 
@@ -261,7 +270,7 @@ impl Layout {
         let mut out = Areas::default();
         let port = (0.0, self.viewport.height);
         let flat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-        measure(&self.root, (0.0, -scroll), flat, port, scrolls, None, None, &mut out);
+        measure(&self.root, (left_of(scrolls), -scroll), flat, port, scrolls, None, None, &mut out);
         for c in &self.fixed {
             measure(&c.frag, (c.x, c.y), flat, port, scrolls, None, None, &mut out);
         }
@@ -274,7 +283,7 @@ impl Layout {
         let mut out = Areas::default();
         let port = (0.0, self.viewport.height);
         let flat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-        measure(&self.root, (0.0, -scroll), flat, port, scrolls, Some((nodes, above)), None, &mut out);
+        measure(&self.root, (left_of(scrolls), -scroll), flat, port, scrolls, Some((nodes, above)), None, &mut out);
         for c in &self.fixed {
             measure(&c.frag, (c.x, c.y), flat, port, scrolls, Some((nodes, above)), None, &mut out);
         }
@@ -839,6 +848,11 @@ pub fn layout_again(
         children,
     );
     let (width, height) = wrap.content;
+    // The page hides what is too wide if `<html>` says so, or else `<body>`.
+    let hides = |tag: &str| doc.find(tag).and_then(|n| styles.get(n)).map_or((false, false), |s| (s.clip, s.scroll));
+    let (html, body) = (hides("html"), hides("body"));
+    let (clips, scrolls) = if html.0 { html } else { body };
+    let room = if clips && !scrolls { 0.0 } else { (width - viewport.width).max(0.0) };
     let mut kept = ctx.kept.take();
     kept.boxes = boxes;
     let layout = Layout {
@@ -847,6 +861,7 @@ pub fn layout_again(
         fixed,
         width,
         height,
+        room: if room < 1.0 { 0.0 } else { room },
         background,
         canvas,
         images: resources.images.clone(),

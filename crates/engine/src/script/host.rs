@@ -835,7 +835,7 @@ fn scrolled(vm: &mut Vm, c: Call) -> Res {
     let w = frames::laid_out(vm);
     let (x, y) = match id {
         Some(n) if !is_page(w, n) => w.scrolls.get(&n).copied().unwrap_or_default(),
-        _ => (0.0, w.scroll),
+        _ => (-crate::layout::left_of(&w.scrolls), w.scroll),
     };
     Ok(numbers(vm, &[x, y]))
 }
@@ -876,6 +876,9 @@ fn scroll_to(vm: &mut Vm, c: Call) -> Res {
         _ => {
             if let Some(y) = y {
                 w.scroll_to(y);
+            }
+            if let Some(x) = x {
+                w.slide_to(x);
             }
         }
     }

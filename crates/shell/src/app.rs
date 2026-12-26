@@ -682,6 +682,7 @@ impl App {
                     link: look.link.map(|l| short(&l, 500)),
                     scroll: safe(look.scroll),
                     height: safe(look.height),
+                    across: (safe(look.across.0), safe(look.across.1)),
                     ..look
                 };
                 let renamed = t.title() != title;
@@ -1310,6 +1311,7 @@ impl App {
             loading: tab.loading.is_some(),
             hover: self.hover,
             scroll,
+            across: if tab.crashed { (0.0, 0.0) } else { tab.look.across },
             link: self.frames.look(tab.id).unwrap_or(&tab.look).link.as_deref().filter(|_| self.hover == Hit::Page),
             bookmarked: tab.url().is_some_and(|u| self.profile.is_bookmarked(u)),
             find: self.find.as_ref().map(|f| {
@@ -1376,6 +1378,7 @@ impl App {
             }
             if before.thumb != looks.thumb {
                 parts.push(Rect { x0: area.x1 - chrome.bar_width(scroll).max(before.width), ..area });
+                parts.push(Rect { y0: area.y1 - chrome.bar_width((0.0, 2.0, 0.0)), ..area });
             }
             parts.extend(changed.iter().map(|p| p.moved(area.x0, area.y0).intersect(area)));
             parts.retain(|p| !p.is_empty());
@@ -2237,9 +2240,9 @@ impl ApplicationHandler<Event> for App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let k = self.page_scale();
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y * 90.0 / self.zoom,
-                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / k,
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x * 90.0 / self.zoom, y * 90.0 / self.zoom),
+                    MouseScrollDelta::PixelDelta(p) => (p.x as f32 / k, p.y as f32 / k),
                 };
                 if self.command() {
                     self.set_zoom(self.zoom * if dy > 0.0 { 1.1 } else { 1.0 / 1.1 });
@@ -2248,7 +2251,7 @@ impl ApplicationHandler<Event> for App {
                 } else if self.hover != Hit::Dialog {
                     let ((x, y), modifiers) = (self.page_point(), self.modifiers());
                     let id = self.tab().id;
-                    self.frames.input(id, TabInput::Wheel { n: 0, x, y, dy: -dy, modifiers });
+                    self.frames.input(id, TabInput::Wheel { n: 0, x, y, dx: -dx, dy: -dy, modifiers });
                     if let Some(s) = &self.tab().site {
                         s.ask();
                     }

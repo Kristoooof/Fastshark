@@ -978,6 +978,7 @@ impl Painter<'_> {
         let (x, y) = (area.x0 as f32, area.y0 as f32);
         // Snap scrolling to device pixels, or text would shimmer.
         let top = y - (scroll * self.scale).round();
+        let left = x + (crate::layout::left_of(self.scrolls) * self.scale).round();
         let pass = Pass {
             fonts: self.fonts,
             images: self.images,
@@ -992,7 +993,12 @@ impl Painter<'_> {
             && let Some(l) = &s.layers
         {
             let size = |v: f32| (v * self.scale).round().px();
-            let whole = Rect::new(area.x0, top.px(), size(layout.root.w), size(layout.height.max(layout.root.h)));
+            let whole = Rect::new(
+                left.px(),
+                top.px(),
+                size(layout.root.w.max(layout.width)),
+                size(layout.height.max(layout.root.h)),
+            );
             pass.layers(canvas, l, whole, s, [0.0; 4], 1.0);
         }
         let fixed = layout
@@ -1005,7 +1011,7 @@ impl Painter<'_> {
                 Raised { z, frag, x, y, opacity: frag.fade, clip, port: pass.port, flat: false, round: None }
             })
             .collect();
-        pass.stacking_context(canvas, &layout.root, x, top, 1.0, fixed);
+        pass.stacking_context(canvas, &layout.root, left, top, 1.0, fixed);
         canvas.clip = old;
     }
 }

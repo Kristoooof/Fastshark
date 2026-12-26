@@ -17,7 +17,7 @@ use fastshark_engine::dom::{Document, NodeId};
 use fastshark_engine::flat::outward;
 use fastshark_engine::frame::{Shot, Shown, Surface};
 use fastshark_engine::layout::changes::{difference, place_of, scrolled};
-use fastshark_engine::layout::{Scrolls, image_source};
+use fastshark_engine::layout::{Scrolls, image_source, left_of};
 use fastshark_engine::media::file::Piece;
 use fastshark_engine::media::sound::{Device, Frame, Mixer, Speaker};
 use fastshark_engine::net::{self, Fetch, Fetched, Flow, Request, Response, STOPPED};
@@ -961,13 +961,16 @@ impl Site {
         if self.pass_into(id, t, &i) == Some(true) {
             return true;
         }
-        let TabInput::Wheel { x, y, dy, modifiers, .. } = i else { return false };
+        let TabInput::Wheel { x, y, dx, dy, modifiers, .. } = i else { return false };
+        // With Shift, a plain wheel goes sideways.
+        let (dx, dy) = if modifiers.shift && dx == 0.0 { (dy, 0.0) } else { (dx, dy) };
         (t.mouse, t.modifiers) = (Some((x, y)), modifiers);
-        t.send_mouse(MouseKind::Wheel(0, dy as i32), 0);
-        t.scroll_inner(dy) || {
-            let old = t.scroll;
+        t.send_mouse(MouseKind::Wheel(dx as i32, dy as i32), 0);
+        t.scroll_inner(dx, dy) || {
+            let old = (t.scroll, left_of(&t.scrolls));
             t.scroll_to(t.scroll + dy);
-            t.scroll != old
+            t.slide_to(dx - left_of(&t.scrolls));
+            (t.scroll, left_of(&t.scrolls)) != old
         }
     }
 
@@ -1215,6 +1218,7 @@ impl Site {
                 if scroll != t.scroll {
                     t.scrolled(scroll);
                 }
+                t.slide_to(-left_of(&t.scrolls));
                 t.update_hover();
                 None
             }
@@ -1426,6 +1430,7 @@ impl Site {
                 cursor: inner.map_or(t.cursor, |i| i.0),
                 scroll: t.scroll,
                 height: t.view.as_ref().map_or(t.look.height, |v| v.layout.height),
+                across: (-left_of(&t.scrolls), t.view.as_ref().map_or(0.0, |v| v.layout.room)),
                 found: (t.find.as_ref().map_or(0, |f| f.1), t.found),
             };
             if look != t.look {
@@ -1551,6 +1556,7 @@ impl Tab {
         let missing = !view.missing.is_empty();
         self.view = Some(view);
         self.scroll = self.scroll.min(self.max_scroll());
+        self.slide_to(-left_of(&self.scrolls));
         if self.script.is_none() && (resized || missing) {
             self.images_due = Some(Instant::now() + Duration::from_millis(if resized { 300 } else { 0 }));
         }
@@ -1602,8 +1608,20 @@ impl Tab {
         self.dirty = self.shift.abs() as f32 > self.viewport.height * self.scale * 0.8;
     }
 
+    /// Moves the page sideways.
+    fn slide_to(&mut self, x: f32) {
+        let room = self.view.as_ref().map_or(0.0, |v| v.layout.room);
+        let x = x.clamp(0.0, room);
+        if x != -left_of(&self.scrolls) {
+            self.box_scrolled(Document::ROOT, (x, 0.0));
+            self.tell(Input::Scroll(self.scroll, self.scrolls.clone()));
+            self.update_hover();
+        }
+    }
+
     /// The contents of a box have moved.
     fn box_scrolled(&mut self, node: NodeId, to: (f32, f32)) {
+        self.dirty |= node == Document::ROOT;
         self.scrolls.insert(node, to);
         let simple = !self.dirty && self.films.is_empty() && self.places.is_empty();
         let v = self.view.as_ref().filter(|_| simple);
@@ -1624,13 +1642,11 @@ impl Tab {
 
     /// Scrolls the box under the mouse. Returns false if there is none that
     /// can move in this direction.
-    fn scroll_inner(&mut self, dy: f32) -> bool {
+    fn scroll_inner(&mut self, dx: f32, dy: f32) -> bool {
         let (Some(v), Some((x, y))) = (&self.view, self.mouse) else { return false };
         for (node, (max_x, max_y)) in v.layout.hit(x, y, self.scroll, &self.scrolls).scrollers {
             let (x, y) = self.scrolls.get(&node).copied().unwrap_or_default();
-            // Boxes that only overflow sideways also follow a plain wheel with Shift.
-            let sideways = self.modifiers.shift;
-            let new = if sideways { ((x + dy).clamp(0.0, max_x), y) } else { (x, (y + dy).clamp(0.0, max_y)) };
+            let new = ((x + dx).clamp(0.0, max_x), (y + dy).clamp(0.0, max_y));
             if new != (x, y) {
                 self.box_scrolled(node, new);
                 self.tell(Input::Scroll(self.scroll, self.scrolls.clone()));
@@ -1644,7 +1660,10 @@ impl Tab {
     /// Scrolls with the keyboard.
     fn page_key(&mut self, k: &Key) {
         let page = self.viewport.height * 0.9;
+        let left = -left_of(&self.scrolls);
         let to = match k.key.as_str() {
+            "ArrowRight" => return self.slide_to(left + 60.0),
+            "ArrowLeft" => return self.slide_to(left - 60.0),
             "ArrowDown" => self.scroll + 60.0,
             "ArrowUp" => self.scroll - 60.0,
             "PageDown" => self.scroll + page,

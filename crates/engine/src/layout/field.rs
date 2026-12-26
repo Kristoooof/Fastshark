@@ -77,7 +77,7 @@ pub fn find<'a>(l: &'a Layout, node: NodeId, scroll: f32, scrolls: &Scrolls) -> 
     }
     let port = (0.0, l.viewport.height);
     let fixed = || l.fixed.iter().find_map(|c| look(&c.frag, (c.x, c.y), port, node, scrolls));
-    look(&l.root, (0.0, -scroll), port, node, scrolls).or_else(fixed)
+    look(&l.root, (super::left_of(scrolls), -scroll), port, node, scrolls).or_else(fixed)
 }
 
 impl<'a> Lines<'a> {

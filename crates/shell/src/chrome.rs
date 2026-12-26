@@ -90,6 +90,8 @@ pub struct State<'a> {
     pub hover: Hit,
     /// `(scroll, page height)` in CSS pixels and the visible height.
     pub scroll: (f32, f32, f32),
+    /// How far the page has moved sideways, and how far it can.
+    pub across: (f32, f32),
     pub link: Option<&'a str>,
     pub bookmarked: bool,
     pub find: Option<Find<'a>>,
@@ -206,7 +208,7 @@ impl Chrome {
             size: (self.width, self.height, self.page_area().y0),
             page,
             bars: number_of(&bars),
-            thumb: number_of(&(thumb, s.hover == Hit::ScrollBar)),
+            thumb: number_of(&(thumb, s.hover == Hit::ScrollBar, self.across(s.across))),
             width: self.bar_width(s.scroll),
             // What is under the mouse only matters where there is something.
             above: if nothing { 0 } else { number_of(&(above, s.hover)) },
@@ -339,6 +341,20 @@ impl Chrome {
         let h = (visible / total * track).max(self.px(32.0) as f32).min(track);
         let y = top / (total - visible) * (track - h);
         Some(Rect::new(a.x1 - self.px(10.0), a.y0 + y as i32, self.px(8.0), h as i32))
+    }
+
+    /// The bar at the lower edge of a page that is too wide. It only shows
+    /// where one is.
+    fn across(&self, (left, room): (f32, f32)) -> Option<Rect> {
+        if room <= 0.0 || self.full {
+            return None;
+        }
+        let a = self.page_area();
+        let track = (a.x1 - a.x0 - self.px(12.0)).max(1) as f32;
+        let visible = track / self.scale;
+        let w = (visible / (visible + room) * track).max(self.px(32.0) as f32).min(track);
+        let x = (left / room).min(1.0) * (track - w);
+        Some(Rect::new(a.x0 + x as i32, a.y1 - self.px(10.0), w as i32, self.px(8.0)))
     }
 
     /// Room of the scroll bar at the right edge, if there is one.
@@ -509,6 +525,9 @@ impl Chrome {
         } else if let Some(r) = self.thumb(s.scroll) {
             let o = if s.hover == Hit::ScrollBar { 0.75 } else { 0.45 };
             c.fill_round(r, 4.0 * k, Color(0xFF70_7F87).with_opacity(o));
+        }
+        if let Some(r) = self.across(s.across).filter(|_| s.trouble.is_none()) {
+            c.fill_round(r, 4.0 * k, Color(0xFF70_7F87).with_opacity(0.45));
         }
         if s.frozen {
             self.paint_thaw(c, s.hover == Hit::Thaw, s.loading);

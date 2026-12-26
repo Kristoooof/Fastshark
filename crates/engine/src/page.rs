@@ -198,7 +198,7 @@ pub struct View {
 impl View {
     /// The words on the screen, for selecting and searching.
     pub fn text(&self, scroll: f32, scrolls: &Scrolls) -> Text {
-        Text::new(&self.layout, (0.0, scroll), scrolls)
+        Text::new(&self.layout, (-crate::layout::left_of(scrolls), scroll), scrolls)
     }
 
     pub fn with_fonts<T>(&self, engine: &Engine, f: impl FnOnce(&PageFonts) -> T) -> T {

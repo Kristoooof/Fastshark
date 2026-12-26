@@ -1,7 +1,7 @@
 //! What looks different between two layouts of a page. Parts that stayed the
 //! same are shared by both, so this is quick to find out.
 
-use super::{Child, Fragment, FragmentKind, Layout, Scrolls};
+use super::{Child, Fragment, FragmentKind, Layout, Scrolls, left_of};
 use crate::dom::NodeId;
 use crate::fast::HashMap;
 use crate::image::ImageData;
@@ -64,7 +64,8 @@ pub fn difference(old: &Layout, new: &Layout, scroll: f32, scale: f32, scrolls: 
     let mut w = Walk { scale, scrolls, parts: Parts::default(), screen, canvas, film: false, arrived };
     let port = (0.0, new.viewport.height * scale);
     let top = -(scroll * scale).round();
-    w.pair(&old.root, &new.root, (0.0, top), (0.0, top), port);
+    let left = (left_of(scrolls) * scale).round();
+    w.pair(&old.root, &new.root, (left, top), (left, top), port);
     // Windows and menus come and go, but the others keep their order.
     let at = |c: &Child| (c.x * scale, c.y * scale);
     let mut left = old.fixed.iter().peekable();
@@ -154,7 +155,7 @@ pub fn place_of(layout: &Layout, node: NodeId, scroll: f32, scale: f32, scrolls:
     let w = Walk { scale, scrolls, parts: Parts::default(), screen, canvas: None, film: false, arrived: None };
     let port = (0.0, layout.viewport.height * scale);
     let top = -(scroll * scale).round();
-    find(&layout.root, (0.0, top), port, node, &w)
+    find(&layout.root, ((left_of(scrolls) * scale).round(), top), port, node, &w)
         .or_else(|| layout.fixed.iter().find_map(|c| find(&c.frag, (c.x * scale, c.y * scale), port, node, &w)))
 }
 

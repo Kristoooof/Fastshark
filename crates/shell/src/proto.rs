@@ -240,6 +240,7 @@ pub enum TabInput {
         n: u64,
         x: f32,
         y: f32,
+        dx: f32,
         dy: f32,
         modifiers: Modifiers,
     },
@@ -305,7 +306,7 @@ pub enum TabInput {
 }
 
 wire!(enum TabInput {
-    Viewport(v, s), Visible(v), Mouse { n, kind, x, y, button, modifiers }, Wheel { n, x, y, dy, modifiers }, ScrollBy(y),
+    Viewport(v, s), Visible(v), Mouse { n, kind, x, y, button, modifiers }, Wheel { n, x, y, dx, dy, modifiers }, ScrollBy(y),
     Key(k), KeyUp(k), Paste(s), Copy { cut }, SelectAll, Went { url, state, scroll }, HistoryLength(n),
     Stored { key, old, new, url }, Find(s), FindStep(s), FindEnd, Selected, Answer { id, value }, Chosen(f), Dropped(x, y, f), Shown, Fullscreen(on),
     Freeze, Framed(n, l, a), Posted { to, from, origin, mail }, FrameFull(n, on), FrameClear(n, on),
@@ -540,10 +541,12 @@ pub struct Look {
     pub cursor: Cursor,
     pub scroll: f32,
     pub height: f32,
+    /// How far it has moved sideways, and how far it can.
+    pub across: (f32, f32),
     /// Number of the current match and of all.
     pub found: (usize, usize),
 }
-wire!(struct Look { title, link, cursor, scroll, height, found });
+wire!(struct Look { title, link, cursor, scroll, height, across, found });
 
 /// What is left of a page that is frozen.
 #[derive(Debug)]
