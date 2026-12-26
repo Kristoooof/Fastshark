@@ -1381,6 +1381,12 @@ impl<'a> Ctx<'a> {
     /// Min-content and max-content width of the contents alone.
     fn content_width(&self, b: &'a BoxNode) -> (f32, f32) {
         let s = &b.style;
+        // `100%` lets an image or a field shrink to nothing.
+        let shrinks = |v: &Size| matches!(v, Size::Len(l) if l.has_percent());
+        let can_shrink = shrinks(&s.max_width) || shrinks(&s.width);
+        if let Some(w) = b.natural {
+            return (if can_shrink { 0.0 } else { w }, w);
+        }
         match &b.kind {
             BoxKind::Block(children) => {
                 let (mut min, mut max, mut floats) = (0.0f32, 0.0f32, 0.0f32);
@@ -1406,9 +1412,7 @@ impl<'a> Ctx<'a> {
                     (Some(h), (nw, nh)) if *nh > 0.0 && !b.is_frame() => h * nw / nh,
                     _ => natural.0,
                 };
-                // `max-width: 100%` lets an image shrink to nothing.
-                let shrinks = |v: &Size| matches!(v, Size::Len(l) if l.has_percent());
-                (if shrinks(&s.max_width) || shrinks(&s.width) { 0.0 } else { w }, w)
+                (if can_shrink { 0.0 } else { w }, w)
             }
         }
     }

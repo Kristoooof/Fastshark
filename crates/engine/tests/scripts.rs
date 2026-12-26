@@ -171,6 +171,11 @@ fn layers() {
 }
 
 #[test]
+fn intrinsic() {
+    compare("intrinsic");
+}
+
+#[test]
 fn many_rules() {
     compare("many_rules");
 }

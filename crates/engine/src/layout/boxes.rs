@@ -26,6 +26,8 @@ pub struct BoxNode {
     pub has_floats: bool,
     /// What is edited, in the focused field.
     pub caret: Option<Edited>,
+    /// How wide a field is that does not say so, whatever it contains.
+    pub natural: Option<f32>,
 }
 
 pub enum BoxKind {
@@ -111,6 +113,7 @@ impl BoxNode {
             center_content: false,
             has_floats: false,
             caret: None,
+            natural: None,
         }
     }
 
@@ -263,6 +266,7 @@ impl Builder<'_> {
                 s.border_box = false;
                 b.style = Arc::new(s);
             }
+            b.natural = Some(w);
             b
         };
         Some(match self.doc.tag(id)? {
@@ -344,7 +348,7 @@ impl Builder<'_> {
                 {
                     return None;
                 }
-                "range" => self.range(id, style),
+                "range" => BoxNode { natural: Some(129.0), ..self.range(id, style) },
                 "color" => self.color(id, style),
                 "file" => clip(with_width(self.file(id, style), style.font_size * 18.9)),
                 k @ ("date" | "month" | "week" | "time" | "datetime-local") => self.date(id, style, k),
