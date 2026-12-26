@@ -525,9 +525,14 @@ néhány véletlenszerűen választott szabványos tulajdonságot is lekérdez e
 - **Azonosító:** a YouTube az ismeretlen böngészőnek régi (ES5), pótlókönyvtárakkal teli kódot ad. Ezért ott (`is_choosy`, `net.rs`) a saját
   nevünk mellett a Firefoxé is szerepel, és a 2021-es változat jön.
 
-**Visszajelzés a 0.12.2 után:** a hiba a felhasználónál megmaradt. Innen a `dQw4w9WgXcQ` azonosítójú film valóban lejátszható; a
-Fastsharkban 95 másodpercig hibátlan, igazi tokennel, a kiszolgáló végig 1-es (rendben) állapotot küld (UMP 58-as rész). A
-különbséget egy naplózó változat keresi, amely az Asztalra írja a kiszolgáló válaszait.
+**Visszajelzés a 0.12.2 után:** a hiba a felhasználónál megmaradt. A naplója szerint a kiszolgáló az első választól 2-es (függőben),
+kb. 60 másodpercnyi film után 3-as állapotot küld (UMP 58-as rész), a lejátszó pedig `ump.spsrejectfailure` hibával áll le. A token
+tehát nem elég: a kiszolgáló a mögötte lévő mérést is minősíti.
+
+**Időzóna – 0.12.3.** A védett folyamat nem tudta lekérdezni az időzónát, ezért minden oldal UTC-t látott, a naptár pedig rossz órát
+mutatott. 2026 decembere óta több böngészőnél is pontosan ezt a leállást okozza, ha az oldal UTC-t lát (Ladybird #17838,
+mirainc/youtube-attestation-repro). Most a böngésző adja át a zóna nevét, az eltolást a beépített adatbázisból számoljuk
+(`zones.rs`), és az önellenőrzés is nézi. Hogy a YouTube-hibát megszünteti-e, azt a felhasználó gépén kell látni.
 
 ### 9/j. Szkriptek gyorsítása: legfeljebb a Chromium idejének 1,5-szerese – folyamatban
 
@@ -601,7 +606,7 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 
 ## Ismert hiányok
 
-**YouTube:** a 41 másodperc utáni hiba egyik oka megszűnt (lásd a 9/i részt); valódi gépen ellenőrizni kell.
+**YouTube:** a kb. egy perc utáni leállás legvalószínűbb oka (rossz időzóna) a 0.12.3-ban javítva; valódi gépen ellenőrizni kell.
 
 **Megjelenítés:** nincs `border-image`, `scroll-snap`, függőleges írás és 3D-s átalakítás; az SVG-képekben a szöveg nem látszik. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
 

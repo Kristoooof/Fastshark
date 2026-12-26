@@ -307,6 +307,7 @@ impl Sites {
         })?;
         let _ = out.send(ToSite::Hello(Box::new(Hello {
             language: self.engine.net.language.clone(),
+            zone: fastshark_engine::time::zone().into(),
             fonts: self.engine.fonts.installed(),
             console: self.settings.console,
             patient: self.settings.patient,

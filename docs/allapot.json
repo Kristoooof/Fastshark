@@ -1,6 +1,6 @@
 {
   "most": 15,
-  "dolog": "YouTube-hiba keresése naplóval; közben a szkriptek gyorsítása",
+  "dolog": "0.12.3: időzóna javítva; most CSS, utána a Twitch-chat",
   "lepesek": [
     {
       "nev": "Alap",

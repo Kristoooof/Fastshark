@@ -95,11 +95,17 @@ jobs:
           "$BIN" --screenshot shots/basics.png --width 1100 --height 900 tests/pages/basics.html
           "$BIN" --bench-tabs 20 tests/pages/basics.html
           test -s shots/basics.png
+      # Sites cannot ask for it themselves. In UTC nobody would see a mistake.
+      - name: Another time zone
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: Set-TimeZone -Id "Central European Standard Time"
       - name: Walls between sites
         # From a folder of the user, where downloaded programs usually are.
         run: |
           cp "$BIN" "$HOME/fastshark-test${{ matrix.name == 'windows' && '.exe' || '' }}"
-          "$HOME/fastshark-test${{ matrix.name == 'windows' && '.exe' || '' }}" --self-test
+          "$HOME/fastshark-test${{ matrix.name == 'windows' && '.exe' || '' }}" --self-test | tee tests.txt
+          if [ "${{ matrix.name }}" = windows ]; then grep -q "Europe/" tests.txt; fi
       - name: Open a window
         timeout-minutes: 2
         run: |

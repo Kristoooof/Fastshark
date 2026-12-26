@@ -143,13 +143,15 @@ wire!(enum SocketEvent { Open(p), Text(t), Data(d), Sent(n), Closed { code, reas
 #[derive(Debug)]
 pub struct Hello {
     pub language: Option<String>,
+    /// The name of the time zone, which a site may not be able to find out.
+    pub zone: String,
     pub fonts: Vec<Installed>,
     /// Sends what scripts write to the console.
     pub console: bool,
     /// Pictures are decoded before the page is drawn, not after.
     pub patient: bool,
 }
-wire!(struct Hello { language, fonts, console, patient });
+wire!(struct Hello { language, zone, fonts, console, patient });
 wire!(struct Installed { path, index, families, name, style, weight, stretch, monospaced });
 
 /// A document for a tab.

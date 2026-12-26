@@ -488,6 +488,7 @@ fn date_text(vm: &Vm, t: f64, date: bool, time: bool) -> String {
         let o = vm.offset(t);
         let (sign, o) = (if o < 0.0 { '-' } else { '+' }, o.abs());
         out.push(format!("{h:02}:{mi:02}:{s:02} GMT{sign}{:02}{:02}", (o / 60.0).floor(), o % 60.0));
+        out.extend(super::zones::long_name(&vm.zone, &vm.language, (t / 1000.0) as i64).map(|n| format!("({n})")));
     }
     out.join(" ")
 }

@@ -265,7 +265,8 @@ fn serve() -> std::io::Result<u16> {
             let path = request.split_ascii_whitespace().nth(1).unwrap_or_default();
             let body = "<!doctype html><title>Próba</title><body style='background:#0a0'><p id=p>0</p>\
                 <script>let n = 0; onclick = () => { document.body.style.background = '#00a'; \
-                document.title = 'Él ' + ++n + ' ' + (document.cookie = 'k=1', document.cookie) }</script>";
+                const t = m => new Date(2026, m).getTimezoneOffset(), z = Intl.DateTimeFormat().resolvedOptions().timeZone; \
+                document.title = 'Él ' + ++n + ` ${z} ${t(0)} ${t(6)} ` + (document.cookie = 'k=1', document.cookie) }</script>";
             let around = format!(
                 "<!doctype html><title>Kívül</title><body style='margin:0'><script>onmessage = e => document.title += \
                  e.data + (e.origin === 'http://localhost:{port}')</script><iframe src='http://localhost:{port}/benn' \
@@ -414,6 +415,10 @@ pub fn self_test(engine: Engine, o: &Options) -> Result<(), String> {
     }
     check("a többi lap szkriptje közben fut, és rajzol", blue(&b, &first) && first.look.title.starts_with("Él 1"));
     check("a süti a böngészőn át működik", first.look.title.ends_with("k=1"));
+    // A site that knows less than the browser would contradict itself.
+    let away = |month| -fastshark_engine::time::zone_offset(month);
+    let zone = format!(" {} {} {} ", fastshark_engine::time::zone(), away(1_767_225_600), away(1_782_864_000));
+    check(&format!("az oldal is tudja az időzónát:{zone}"), first.look.title.contains(&zone));
 
     let again = b.open(&other, o);
     let alive = again.as_ref().is_ok_and(|t| t.look.title == "Próba" && t.site.id != victim.site.id);

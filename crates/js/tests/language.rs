@@ -794,7 +794,7 @@ fn numbers_and_dates() {
         ),
         (
             "String(new Date(0)) + '|' + new Date(0).toUTCString() + '|' + JSON.stringify(new Date(0))",
-            "Thu Jan 01 1970 00:00:00 GMT+0000|Thu, 01 Jan 1970 00:00:00 GMT|\"1970-01-01T00:00:00.000Z\"",
+            "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)|Thu, 01 Jan 1970 00:00:00 GMT|\"1970-01-01T00:00:00.000Z\"",
         ),
         (
             "(1234567.891).toLocaleString('en-US') + '|' + (1234567.891).toLocaleString('hu-HU') + '|' + (1234).toLocaleString('hu') + '|' + (5).toLocaleString('hu', {style: 'currency', currency: 'HUF'})",

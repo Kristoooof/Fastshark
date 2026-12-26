@@ -24,6 +24,7 @@ mod string;
 pub(crate) mod temporal;
 pub(crate) mod typed;
 mod wasm;
+pub mod zones;
 
 pub fn install(vm: &mut Vm) {
     vm.scoped(&[], |vm| {

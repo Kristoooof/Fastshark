@@ -9,8 +9,43 @@ pub fn now() -> i64 {
 
 /// Minutes that local time is ahead of UTC at a moment.
 pub fn zone_offset(t: i64) -> i32 {
+    fastshark_js::builtins::zones::offset(zone(), t).unwrap_or_else(|| system_offset(t))
+}
+
+fn system_offset(t: i64) -> i32 {
     use chrono::{Local, Offset, TimeZone};
     Local.timestamp_opt(t, 0).single().map_or(0, |d| d.offset().fix().local_minus_utc() / 60)
+}
+
+static ZONE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The name of the time zone, as `Europe/Budapest`.
+///
+/// A process without rights cannot find it out, so it has to be told by
+/// `set_zone`.
+pub fn zone() -> &'static str {
+    ZONE.get_or_init(|| {
+        let known = |z: &String| fastshark_js::builtins::zones::is_zone(z);
+        // Some set another one for a single program.
+        let own = std::env::var("TZ").ok().filter(|z| !z.is_empty() && known(z));
+        let system = || iana_time_zone::get_timezone().ok().filter(known);
+        own.or_else(system).unwrap_or_else(|| zone_like(system_offset(now())))
+    })
+}
+
+pub fn set_zone(name: String) {
+    let _ = ZONE.set(name);
+}
+
+/// A name for a zone of which only the distance is known. To say `UTC` would
+/// contradict the clock.
+fn zone_like(minutes: i32) -> String {
+    match minutes {
+        0 => "UTC".into(),
+        // The signs of these names are the other way round.
+        m if m % 60 == 0 => format!("Etc/GMT{:+}", -m / 60),
+        m => format!("{}{:02}:{:02}", if m < 0 { '-' } else { '+' }, m.abs() / 60, m.abs() % 60),
+    }
 }
 
 /// Days since 1970 of a calendar date.
@@ -76,6 +111,12 @@ pub fn parse(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_zones() {
+        let all = [0, 60, -300, 330].map(zone_like);
+        assert_eq!(all, ["UTC", "Etc/GMT-1", "Etc/GMT+5", "+05:30"]);
+    }
 
     #[test]
     fn dates() {

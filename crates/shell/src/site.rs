@@ -520,6 +520,7 @@ pub fn main() -> ExitCode {
     let Ok((mut from, to)) = os::pipes() else { return ExitCode::FAILURE };
     let confined = os::confine();
     let Ok(ToSite::Hello(hello)) = wire::read(&mut from) else { return ExitCode::FAILURE };
+    fastshark_engine::time::set_zone(hello.zone.clone());
     let client = Arc::new(Client {
         out: Mutex::new(to),
         waiting: Mutex::default(),
