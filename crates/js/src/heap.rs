@@ -151,7 +151,6 @@ pub struct Object {
     pub lazy: bool,
     /// A list underneath, but `Array.isArray` must not say so.
     pub disguised: bool,
-    marked: bool,
     age: Age,
     /// Values in the order of the shape.
     pub slots: Slots,
@@ -161,7 +160,6 @@ pub struct Object {
 
 struct Cell {
     value: Value,
-    marked: bool,
     age: Age,
 }
 
@@ -284,6 +282,9 @@ pub struct Heap {
     new_cells: Vec<u32>,
     changed: Vec<u32>,
     changed_cells: Vec<u32>,
+    /// Of objects and cells, for looking through what is new. All closed
+    /// in the meantime.
+    open: (Open, Open),
     /// New objects that something refers to which only full collections see.
     kept: Vec<Obj>,
     limit: usize,
@@ -304,22 +305,71 @@ const MIN_LIMIT: usize = 64 << 20;
 const NURSERY: usize = 1 << 20;
 const TEXT_ROOM: usize = 64 << 20;
 
-/// Objects that will be looked at soon. Waiting for memory takes most of the
-/// time of marking, so it is asked for a few objects ahead.
+/// One bit for each place in the heap: whether the collector still has to look
+/// there. To ask the object itself means to wait for it, and most of them were
+/// seen before or are not new.
+#[derive(Default)]
+struct Open(Vec<u64>);
+
+impl Open {
+    fn all(n: usize) -> Open {
+        Open(vec![u64::MAX; n.div_ceil(64)])
+    }
+
+    /// Opens these among `n`.
+    fn open(&mut self, all: &[u32], n: usize) {
+        self.0.resize(n.div_ceil(64).max(self.0.len()), 0);
+        all.iter().for_each(|i| self.0[*i as usize / 64] |= 1 << (i % 64));
+    }
+
+    fn has(&self, i: u32) -> bool {
+        self.0.get(i as usize / 64).is_some_and(|w| w >> (i % 64) & 1 == 1)
+    }
+
+    /// All that are still open among the first `n`.
+    fn rest(&self, n: usize) -> impl Iterator<Item = u32> {
+        let bits = |(i, w): (usize, &u64)| {
+            let mut w = *w;
+            std::iter::from_fn(move || {
+                let bit = (w != 0).then(|| w.trailing_zeros())?;
+                w &= w - 1;
+                Some(i as u32 * 64 + bit)
+            })
+        };
+        self.0.iter().enumerate().flat_map(bits).take_while(move |i| (*i as usize) < n)
+    }
+
+    /// Whether it was open. It is not any more.
+    #[inline(always)]
+    fn close(&mut self, i: u32) -> bool {
+        let Some(w) = self.0.get_mut(i as usize / 64) else { return false };
+        let was = *w >> (i % 64) & 1 == 1;
+        *w &= !(1 << (i % 64));
+        was
+    }
+}
+
+/// The next ones to look at. While the first of them come from memory, there
+/// is something to do for others.
 #[derive(Default)]
 struct Soon {
-    all: [Option<Obj>; 8],
+    all: [Option<u32>; 8],
     at: usize,
 }
 
 impl Soon {
     #[inline]
-    fn pop(&mut self, from: &mut Vec<Obj>, objects: &[Option<Object>]) -> Option<Obj> {
+    fn pop<X>(&mut self, mut next: impl FnMut() -> Option<u32>, open: &mut Open, places: &[X]) -> Option<u32> {
         // Once around, and the first one that went in.
         for _ in 0..=self.all.len() {
-            let new = from.pop();
-            if let Some(o) = new.and_then(|o| objects.get(o.0 as usize)) {
-                ask_for(o);
+            let new = loop {
+                match next() {
+                    Some(i) if !open.close(i) => {}
+                    n => break n,
+                }
+            };
+            if let Some(x) = new.and_then(|i| places.get(i as usize)) {
+                ask_for(x);
             }
             let old = std::mem::replace(&mut self.all[self.at], new);
             self.at = (self.at + 1) % self.all.len();
@@ -405,6 +455,7 @@ impl Heap {
             new_cells: Vec::new(),
             changed: Vec::new(),
             changed_cells: Vec::new(),
+            open: Default::default(),
             kept: Vec::new(),
             limit: MIN_LIMIT,
             live: 0,
@@ -526,7 +577,6 @@ impl Heap {
             (&raw mut (*to).is_core).write(false);
             (&raw mut (*to).lazy).write(false);
             (&raw mut (*to).disguised).write(false);
-            (&raw mut (*to).marked).write(false);
             (&raw mut (*to).age).write(Age::New);
             self.debt += size_of::<Object>() + (*to).slots.far() + (*to).kind.size();
         }
@@ -581,7 +631,7 @@ impl Heap {
 
     pub fn new_cell(&mut self, value: Value) -> CellId {
         self.debt += size_of::<Cell>();
-        let cell = Some(Cell { value, marked: false, age: Age::New });
+        let cell = Some(Cell { value, age: Age::New });
         match self.free_cells.pop() {
             Some(i) => {
                 self.cells[i as usize] = cell;
@@ -1158,19 +1208,18 @@ impl Heap {
                 m.value(&c.value);
             }
         }
-        let mut next = Soon::default();
+        let (mut open, mut open_cells) = std::mem::take(&mut self.open);
+        open.open(&self.new, self.objects.len());
+        open_cells.open(&self.new_cells, self.cells.len());
+        let (mut next, mut next_cells) = (Soon::default(), Soon::default());
         loop {
-            if let Some(o) = next.pop(&mut m.objects, &self.objects) {
-                let Some(Some(o)) = self.objects.get_mut(o.0 as usize) else { continue };
-                if o.age == Age::New && !std::mem::replace(&mut o.marked, true) {
-                    seen += 1;
-                    Self::look_into(&self.shapes, o, &mut m);
-                }
-            } else if let Some(c) = m.cells.pop() {
-                let Some(Some(c)) = self.cells.get_mut(c.0 as usize) else { continue };
-                if c.age == Age::New && !std::mem::replace(&mut c.marked, true) {
-                    m.value(&c.value);
-                }
+            if let Some(i) = next.pop(|| m.objects.pop().map(|o| o.0), &mut open, &self.objects) {
+                let Some(Some(o)) = self.objects.get(i as usize) else { continue };
+                seen += 1;
+                Self::look_into(&self.shapes, o, &mut m);
+            } else if let Some(i) = next_cells.pop(|| m.cells.pop().map(|c| c.0), &mut open_cells, &self.cells) {
+                let Some(Some(c)) = self.cells.get(i as usize) else { continue };
+                m.value(&c.value);
             } else {
                 break;
             }
@@ -1182,7 +1231,7 @@ impl Heap {
         for i in self.new.drain(..).rev() {
             let slot = &mut self.objects[i as usize];
             let Some(o) = slot else { continue };
-            if std::mem::replace(&mut o.marked, false) {
+            if !open.close(i) {
                 o.age = Age::Old;
                 stays += size_of::<Object>() + o.kind.size() + o.slots.far();
             } else {
@@ -1193,7 +1242,7 @@ impl Heap {
         for i in self.new_cells.drain(..).rev() {
             let slot = &mut self.cells[i as usize];
             let Some(c) = slot else { continue };
-            if std::mem::replace(&mut c.marked, false) {
+            if !open_cells.close(i) {
                 c.age = Age::Old;
                 stays += size_of::<Cell>();
             } else {
@@ -1201,6 +1250,7 @@ impl Heap {
                 self.free_cells.push(i);
             }
         }
+        self.open = (open, open_cells);
         // With something for the texts, which nobody counts one by one.
         self.grown += stays + stays / 4;
         self.debt = 0;
@@ -1235,13 +1285,22 @@ impl Heap {
     pub fn collect(&mut self, mut m: Marker) -> Vec<u32> {
         // Entries of weak maps live only as long as their keys.
         let mut weak: Vec<Obj> = Vec::new();
+        let mut open = (Open::all(self.objects.len()), Open::all(self.cells.len()));
+        // Nothing is there.
+        for i in &self.free {
+            open.0.close(*i);
+        }
+        for i in &self.free_cells {
+            open.1.close(*i);
+        }
+        let mut live = 0;
         loop {
-            self.trace(&mut m, &mut weak);
+            live += self.trace(&mut m, &mut weak, &mut open);
             for w in &weak {
                 if let Some(Some(o)) = self.objects.get(w.0 as usize)
                     && let Kind::WeakMap(map) = &o.kind
                 {
-                    let alive = |k: &Obj| self.objects[k.0 as usize].as_ref().is_some_and(|k| k.marked);
+                    let alive = |k: &Obj| !open.0.has(k.0);
                     map.iter().filter(|(k, _)| alive(k)).for_each(|(_, v)| {
                         let new = match v {
                             Value::Obj(v) => !alive(v),
@@ -1258,18 +1317,18 @@ impl Heap {
                 break;
             }
         }
-        self.sweep(&weak);
+        self.sweep(&weak, open, live);
         m.dormant.into_keys().collect()
     }
 
-    fn trace(&mut self, m: &mut Marker, weak: &mut Vec<Obj>) {
-        let mut next = Soon::default();
+    fn trace(&mut self, m: &mut Marker, weak: &mut Vec<Obj>, (open, open_cells): &mut (Open, Open)) -> usize {
+        let (mut next, mut next_cells) = (Soon::default(), Soon::default());
+        let mut live = 0;
         loop {
-            if let Some(o) = next.pop(&mut m.objects, &self.objects) {
-                let Some(Some(object)) = self.objects.get_mut(o.0 as usize) else { continue };
-                if std::mem::replace(&mut object.marked, true) {
-                    continue;
-                }
+            if let Some(i) = next.pop(|| m.objects.pop().map(|o| o.0), open, &self.objects) {
+                let o = Obj(i);
+                let Some(Some(object)) = self.objects.get_mut(i as usize) else { continue };
+                live += size_of::<Object>() + object.kind.size() + object.slots.far();
                 m.values(object.slots.iter());
                 object.kind.trace(m);
                 match &object.kind {
@@ -1312,24 +1371,22 @@ impl Heap {
                     }
                     shape = s.parent;
                 }
-            } else if let Some(c) = m.cells.pop() {
-                let Some(Some(cell)) = self.cells.get_mut(c.0 as usize) else { continue };
-                if !std::mem::replace(&mut cell.marked, true) {
-                    m.value(&cell.value);
-                }
+            } else if let Some(i) = next_cells.pop(|| m.cells.pop().map(|c| c.0), open_cells, &self.cells) {
+                let Some(Some(cell)) = self.cells.get_mut(i as usize) else { continue };
+                m.value(&cell.value);
             } else {
                 m.keys.drain(..).for_each(|k| self.atoms.mark(k));
-                return;
+                return live;
             }
         }
     }
 
-    fn sweep(&mut self, weak: &[Obj]) {
+    fn sweep(&mut self, weak: &[Obj], (open, open_cells): (Open, Open), live: usize) {
         for w in weak {
             let Some(mut kind) = self.objects[w.0 as usize].as_mut().map(|o| std::mem::take(&mut o.kind)) else {
                 continue;
             };
-            let alive = |k: &Obj| self.objects[k.0 as usize].as_ref().is_some_and(|k| k.marked);
+            let alive = |k: &Obj| !open.has(k.0);
             match &mut kind {
                 Kind::WeakMap(m) => m.retain(|k, _| alive(k)),
                 Kind::WeakSet(s) => s.retain(alive),
@@ -1338,23 +1395,23 @@ impl Heap {
             }
             self.get_mut(*w).kind = kind;
         }
-        let mut live = 0;
-        for (i, slot) in self.objects.iter_mut().enumerate() {
-            let Some(o) = slot else { continue };
-            if std::mem::replace(&mut o.marked, false) {
+        // Looking at all that stays would take longer than all the rest.
+        for i in open.rest(self.objects.len()) {
+            self.objects[i as usize] = None;
+            self.free.push(i);
+        }
+        for i in open_cells.rest(self.cells.len()) {
+            self.cells[i as usize] = None;
+            self.free_cells.push(i);
+        }
+        for i in self.new.drain(..).chain(self.changed.drain(..)) {
+            if let Some(o) = &mut self.objects[i as usize] {
                 o.age = Age::Old;
-                live += size_of::<Object>() + o.kind.size() + o.slots.far();
-            } else {
-                *slot = None;
-                self.free.push(i as u32);
             }
         }
-        for (i, slot) in self.cells.iter_mut().enumerate() {
-            let Some(c) = slot else { continue };
-            c.age = Age::Old;
-            if !std::mem::replace(&mut c.marked, false) {
-                *slot = None;
-                self.free_cells.push(i as u32);
+        for i in self.new_cells.drain(..).chain(self.changed_cells.drain(..)) {
+            if let Some(c) = &mut self.cells[i as usize] {
+                c.age = Age::Old;
             }
         }
         for place in &mut self.shapes {
@@ -1386,9 +1443,6 @@ impl Heap {
         self.atoms.sweep();
         // Numbers of names and objects are used again.
         self.generation = self.generation.wrapping_add(1);
-        for l in [&mut self.new, &mut self.new_cells, &mut self.changed, &mut self.changed_cells] {
-            l.clear();
-        }
         self.kept.clear();
         (self.debt, self.grown, self.soon) = (0, 0, NURSERY);
         self.limit = live.max(MIN_LIMIT);
