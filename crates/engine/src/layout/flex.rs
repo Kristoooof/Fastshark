@@ -267,7 +267,7 @@ impl<'a> Ctx<'a> {
                 (at(align, width, w + e.margin_h()), at(s.justify_content, h, ih + e.margin_v()))
             };
             let x = if mirrored { width - x - w - e.margin_h() } else { x };
-            r.pending.push(Pending { b: i, x, y });
+            r.pending.push(Pending { b: i, x, y, fade: 1.0 });
         }
         r
     }

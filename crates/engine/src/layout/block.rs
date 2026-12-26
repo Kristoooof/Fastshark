@@ -25,7 +25,7 @@ impl<'a> Ctx<'a> {
             if c.style.is_out_of_flow() {
                 let y = if at_top && collapse_top { y } else { y + gap.value() };
                 let x = if parent.style.rtl { self.static_right(c, width, height) } else { 0.0 };
-                r.pending.push(Pending { b: c, x, y });
+                r.pending.push(Pending { b: c, x, y, fade: 1.0 });
                 continue;
             }
             let e = Edges::new(&c.style, width);

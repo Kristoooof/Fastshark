@@ -546,7 +546,12 @@ impl<'a> Ctx<'a> {
             r.pending.extend(out.pending.iter().map(|q| Pending { x: q.x + cx, y: q.y + cy, ..*q }));
             r.children.push(Child { x: cx, y: cy, frag: out.frag });
         }
-        r.pending.extend(items.iter().filter(|i| i.style.is_out_of_flow()).map(|b| Pending { b, x: 0.0, y: 0.0 }));
+        r.pending.extend(items.iter().filter(|i| i.style.is_out_of_flow()).map(|b| Pending {
+            b,
+            x: 0.0,
+            y: 0.0,
+            fade: 1.0,
+        }));
         r.last_baseline = r.first_baseline;
         r.height = content_h;
         r

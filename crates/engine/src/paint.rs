@@ -938,7 +938,7 @@ impl Painter<'_> {
                 let Child { x: cx, y: cy, frag } = c;
                 let (z, clip) = (frag.style.z_index.unwrap_or(0), canvas.clip);
                 let (x, y) = (x + cx * self.scale, y + cy * self.scale);
-                Raised { z, frag, x, y, opacity: 1.0, clip, port: pass.port, flat: false, round: None }
+                Raised { z, frag, x, y, opacity: frag.fade, clip, port: pass.port, flat: false, round: None }
             })
             .collect();
         pass.stacking_context(canvas, &layout.root, x, top, 1.0, fixed);
@@ -963,6 +963,30 @@ pub fn is_context(f: &Fragment) -> bool {
 pub fn has_effects(f: &Fragment) -> bool {
     let s = &f.style;
     s.transform.is_some() || s.filter.is_some() || s.clip_path.is_some() || masks_content(f)
+}
+
+/// Whether something in this box may lie over something else in it, so that it
+/// can only become translucent as a whole.
+fn is_piled(f: &Fragment) -> bool {
+    fn look(f: &Fragment, boxes: &mut u32, texts: &mut bool) -> bool {
+        match f.kind {
+            FragmentKind::Text { .. } => *texts = true,
+            FragmentKind::Image(..) => *boxes += 1,
+            FragmentKind::Box => *boxes += u32::from(is_decorated(&f.style)),
+            FragmentKind::Anonymous => {}
+        }
+        *boxes > 1 || *boxes == 1 && *texts || f.children.iter().any(|c| look(&c.frag, boxes, texts))
+    }
+    f.style.opacity < 1.0 && look(f, &mut 0, &mut false)
+}
+
+/// Whether the box itself can be seen.
+fn is_decorated(s: &ComputedStyle) -> bool {
+    s.background_color().alpha() > 0
+        || s.layers.is_some()
+        || s.shadows.is_some()
+        || s.outline.is_some()
+        || s.borders() != [0.0; 4]
 }
 
 /// Masks on empty boxes are icons and take the short way in `decoration`.
@@ -1008,11 +1032,44 @@ impl Pass<'_> {
             pass.flow(canvas, r.frag, r.x, r.y, r.opacity, true);
         } else if has_effects(r.frag) && !self.stencil {
             pass.with_effects(canvas, r);
+        } else if is_piled(r.frag) && !self.stencil {
+            pass.faded(canvas, r.frag, (r.x, r.y), r.opacity);
         } else {
             pass.stacking_context(canvas, r.frag, r.x, r.y, r.opacity, Vec::new());
         }
         restore_corners(canvas, corners);
         canvas.clip = old;
+    }
+
+    /// Paints a box that is translucent as a whole.
+    fn faded(&self, canvas: &mut Canvas, f: &Fragment, (x, y): (f32, f32), opacity: f32) {
+        let k = self.scale;
+        let area = Rect {
+            x0: (x + f.ink[0] * k).floor().px() - 1,
+            y0: (y + f.ink[1] * k).floor().px() - 1,
+            x1: (x + f.ink[2] * k).ceil().px() + 1,
+            y1: (y + f.ink[3] * k).ceil().px() + 1,
+        };
+        let area = area.intersect(canvas.clip);
+        if area.is_empty() {
+            return;
+        }
+        let (dx, dy) = (area.x0 as f32, area.y0 as f32);
+        let pass = Pass { port: (self.port.0 - dy, self.port.1 - dy), ..*self };
+        let mut seen = Seen::default();
+        let own = f.style.opacity;
+        let l = layer(area, |c| {
+            // What it would do to each part of it comes at the end instead.
+            pass.stacking_context(c, f, x - dx, y - dy, 1.0 / own, Vec::new());
+            seen = Seen { films: std::mem::take(&mut c.films), frames: std::mem::take(&mut c.frames) };
+        });
+        canvas.bitmap(&l, area.x0, area.y0, None, opacity * own);
+        canvas.films.extend(seen.films.into_iter().map(|r| r.moved(area.x0, area.y0)));
+        for p in seen.frames {
+            let (clip, area) = (p.clip.moved(area.x0, area.y0), p.area.moved(area.x0, area.y0));
+            let below = if p.remote.is_some() { canvas.open(clip, true) } else { None };
+            canvas.frames.push(Place { below, clip, area, ..p });
+        }
     }
 
     /// Paints a box that is transformed, filtered, clipped or masked.
@@ -1024,8 +1081,11 @@ impl Pass<'_> {
         if let Some(m) = matrix.filter(|m| plain && m[1] == 0.0 && m[2] == 0.0 && m[0] == m[3] && m[0] > 0.0) {
             // Moving and uniform scaling need no detour and stay sharp.
             let pass = Pass { scale: k * m[0], ..*self };
-            pass.stacking_context(canvas, f, r.x + m[4] * k, r.y + m[5] * k, r.opacity, Vec::new());
-            return;
+            let at = (r.x + m[4] * k, r.y + m[5] * k);
+            if is_piled(f) {
+                return pass.faded(canvas, f, at, r.opacity);
+            }
+            return pass.stacking_context(canvas, f, at.0, at.1, r.opacity, Vec::new());
         }
         // Neither does moving alone, whatever comes on top of it.
         let moved = matrix.filter(|m| m[..4] == [1.0, 0.0, 0.0, 1.0]).map(|m| (m[4] * k, m[5] * k));
@@ -1078,7 +1138,7 @@ impl Pass<'_> {
         let pass = Pass { port: (self.port.0 / z - dy, self.port.1 / z - dy), scale: k, ..*self };
         let (mut films, mut frames) = (false, Vec::new());
         let mut layer = layer(area, |c| {
-            pass.stacking_context(c, f, x, y, 1.0, Vec::new());
+            pass.stacking_context(c, f, x, y, 1.0 / s.opacity.max(1e-4), Vec::new());
             films = !c.films.is_empty();
             frames = std::mem::take(&mut c.frames);
         });
@@ -1144,11 +1204,11 @@ impl Pass<'_> {
             }
         }
         match matrix {
-            None if z == 1.0 => canvas.bitmap(&layer, area.x0, area.y0, None, r.opacity),
+            None if z == 1.0 => canvas.bitmap(&layer, area.x0, area.y0, None, r.opacity * s.opacity),
             m => {
                 // Layer pixels → box → transformed box → screen.
                 let m = m.unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-                canvas.transformed(&layer, (area.x0, area.y0), to_screen(m), r.opacity);
+                canvas.transformed(&layer, (area.x0, area.y0), to_screen(m), r.opacity * s.opacity);
             }
         }
         for p in frames {
@@ -1189,6 +1249,7 @@ impl Pass<'_> {
                 let z = s.z();
                 if self.visible(&c.frag, cx, cy, clip) {
                     let flat = !is_context(&c.frag);
+                    let opacity = opacity * c.frag.fade;
                     let port = pass.port;
                     out.push(Raised {
                         z,

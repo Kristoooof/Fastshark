@@ -42,7 +42,7 @@ pub struct Resources<'a> {
     pub state: Arc<State>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Child {
     pub x: f32,
     pub y: f32,
@@ -50,8 +50,10 @@ pub struct Child {
 }
 
 /// A positioned box. Coordinates are relative to the parent's border box.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Fragment {
+    /// How opaque the boxes are together that it belongs to but does not lie in.
+    pub fade: f32,
     pub node: NodeId,
     pub style: Arc<ComputedStyle>,
     pub w: f32,
@@ -80,7 +82,7 @@ pub struct Hit {
     pub frame: Option<(Arc<crate::frame::Surface>, (f32, f32))>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum FragmentKind {
     /// Paints background and borders.
     Box,
@@ -110,7 +112,7 @@ impl Fragment {
             let end = c.frag.end();
             content = (content.0.max(c.x + end.0), content.1.max(c.y + end.1));
         }
-        Fragment { node, style: style.clone(), w, h, kind, children, ink, content, sticks }
+        Fragment { fade: 1.0, node, style: style.clone(), w, h, kind, children, ink, content, sticks }
     }
 
     /// Text and anonymous boxes borrow the style of the element around them,
@@ -618,6 +620,8 @@ struct Pending<'a> {
     b: &'a BoxNode,
     x: f32,
     y: f32,
+    /// How opaque those are together that it was in and is not any more.
+    fade: f32,
 }
 
 #[derive(Clone)]
@@ -1075,6 +1079,10 @@ impl<'a> Ctx<'a> {
             }
             mix(b, &mut inner.children, adopted);
         }
+        // Who leaves a translucent box stays as translucent.
+        if s.opacity < 1.0 && !b.anonymous {
+            pending.iter_mut().for_each(|p| p.fade *= s.opacity);
+        }
         let through = inner.through && h == 0.0 && !b.is_formatting_root();
         let kind = if b.anonymous { FragmentKind::Anonymous } else { FragmentKind::Box };
         Out {
@@ -1191,8 +1199,13 @@ impl<'a> Ctx<'a> {
             };
         let x = place(left, right, w, fw, 3, 1, p.x);
         let y = place(top, bottom, h, fh, 0, 2, p.y);
-        let nested = out.pending.iter().map(|n| Pending { x: n.x + x, y: n.y + y, ..*n }).collect();
-        (Child { x, y, frag: out.frag }, nested)
+        let nested = out.pending.iter().map(|n| Pending { x: n.x + x, y: n.y + y, fade: n.fade * p.fade, ..*n });
+        let nested = nested.collect();
+        let mut frag = out.frag;
+        if p.fade < 1.0 {
+            frag = Arc::new(Fragment { fade: p.fade, ..Fragment::clone(&frag) });
+        }
+        (Child { x, y, frag }, nested)
     }
 
     /// Min-content and max-content width, including margins.

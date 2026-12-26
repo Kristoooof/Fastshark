@@ -1040,12 +1040,12 @@ impl<'a> LineBuilder<'_, 'a> {
                 }
                 Kind::OutOfFlow(b) => {
                     if b.style.in_line {
-                        self.out.pending.push(Pending { b, x, y: self.y });
+                        self.out.pending.push(Pending { b, x, y: self.y, fade: 1.0 });
                     } else {
                         // As a block it would begin a line of its own.
                         let below = run.is_some() || placed.iter().any(Option::is_some);
                         blocks.push((self.out.pending.len(), below));
-                        self.out.pending.push(Pending { b, x: 0.0, y: self.y });
+                        self.out.pending.push(Pending { b, x: 0.0, y: self.y, fade: 1.0 });
                     }
                 }
                 Kind::Break(_) | Kind::Atomic(None, _) | Kind::Float(_) => {}
