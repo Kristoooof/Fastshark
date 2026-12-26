@@ -3690,6 +3690,11 @@ impl Vm {
 
                 // ---- Jumps ----
                 Op::Jump(t) => self.pc = t as usize,
+                Op::Choose(i) => {
+                    let choice = &linked.code.choices[i as usize];
+                    let place = self.stack.last().map_or(0, |v| choice.find(v));
+                    self.pc = choice.targets[place as usize] as usize;
+                }
                 Op::Loop(t) => {
                     self.pc = t as usize;
                     self.tick()?;

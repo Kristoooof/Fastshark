@@ -161,6 +161,11 @@ fn builtin() {
 }
 
 #[test]
+fn many_rules() {
+    compare("many_rules");
+}
+
+#[test]
 fn names() {
     compare("names");
 }

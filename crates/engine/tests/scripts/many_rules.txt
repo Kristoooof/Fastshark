@@ -1,0 +1,12 @@
+many rules = [400,79800,"0px","399px"]
+one more at the end = ["1000px","8px",80793]
+one in the middle loses = ["300px","299px"]
+one in the middle wins = ["5px","11px"]
+one at the start loses to all = [80788,"50px"]
+and wins at the end = [1200,"3px"]
+without it = [80788,"50px"]
+the same rule many times = ["9px","9px"]
+changed in place = [".r148","77px"]
+layers = "7px"
+media = "21px"
+while it grows = [80725,78602,74976,68922,60298,49175,35847]

@@ -2,6 +2,7 @@
 //! so tabs can share it.
 
 use crate::ast::{FunctionKind, Name, Units};
+use crate::value::{HashMap as Quick, Str, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -341,6 +342,8 @@ pub enum Op {
     UnlessLocal(u16, u32),
     /// `v → v`: gives it to a variable as well.
     KeepLocal(u32),
+    /// `v → v`: goes to where the entry in `choices` sends this value.
+    Choose(u32),
     /// `→ n`: how many arguments there are, without the object for them.
     ArgsLength,
     /// `key → v`: one of them.
@@ -388,6 +391,7 @@ pub fn optimize(code: &mut Code) {
     let mut entered = vec![false; n + 1];
     code.ops.iter_mut().filter_map(Op::target).for_each(|t| entered[*t as usize] = true);
     code.exits.iter().flatten().for_each(|t| entered[*t as usize] = true);
+    code.choices.iter_mut().flat_map(Choice::targets).for_each(|t| entered[*t as usize] = true);
     for h in &code.handlers {
         [h.start, h.end, h.target].iter().for_each(|t| entered[*t as usize] = true);
     }
@@ -450,6 +454,7 @@ pub fn optimize(code: &mut Code) {
     place[n] = out.len() as u32;
     out.iter_mut().filter_map(Op::target).for_each(|t| *t = place[*t as usize]);
     code.exits.iter_mut().flatten().for_each(|t| *t = place[*t as usize]);
+    code.choices.iter_mut().flat_map(Choice::targets).for_each(|t| *t = place[*t as usize]);
     for h in &mut code.handlers {
         (h.start, h.end, h.target) = (place[h.start as usize], place[h.end as usize], place[h.target as usize]);
     }
@@ -463,6 +468,88 @@ pub fn optimize(code: &mut Code) {
     });
     out.shrink_to_fit();
     code.ops = out;
+}
+
+/// Where a `switch` goes for each value, if all of them are known in advance.
+/// Comparing with one after the other takes long: some have hundreds.
+#[derive(Debug, Default)]
+pub struct Choice {
+    /// Everything the instruction may jump to; the first is for other values.
+    pub targets: Vec<u32>,
+    /// Small whole numbers from this one on: the place in `targets`.
+    first: i32,
+    whole: Box<[u16]>,
+    numbers: Quick<u64, u16>,
+    /// By the hash of the text.
+    texts: Quick<u32, (Name, u16)>,
+}
+
+impl Choice {
+    /// `None` if comparing one after the other is better, or if there is
+    /// something else than numbers and texts.
+    pub fn new(cases: &[Const]) -> Option<Choice> {
+        if cases.len() < 3 || cases.len() > 60_000 {
+            return None;
+        }
+        let mut c = Choice { targets: vec![0; cases.len() + 1], ..Choice::default() };
+        for (i, v) in cases.iter().enumerate() {
+            let place = i as u16 + 1;
+            match v {
+                // Both zeros are the same. The first case wins.
+                Const::Num(n) if !n.is_nan() => {
+                    c.numbers.entry((n + 0.0).to_bits()).or_insert(place);
+                }
+                Const::Num(_) => {}
+                Const::Str(s) => {
+                    let known = c.texts.entry(Str::new(s).quick_hash()).or_insert_with(|| (s.clone(), place));
+                    if known.0 != *s {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let small = |b: &u64| Some(f64::from_bits(*b)).filter(|n| n.fract() == 0.0 && n.abs() < 1e9).map(|n| n as i32);
+        let all: Vec<i32> = c.numbers.keys().filter_map(small).collect();
+        if let (Some(min), Some(max)) = (all.iter().min(), all.iter().max())
+            && (max - min) as usize <= all.len() * 8 + 32
+        {
+            c.first = *min;
+            c.whole = (*min..=*max).map(|n| *c.numbers.get(&f64::from(n).to_bits()).unwrap_or(&0)).collect();
+        }
+        Some(c)
+    }
+
+    /// Small whole numbers with their places, if there is nothing else.
+    pub fn small(&self) -> Option<impl Iterator<Item = (i32, u16)>> {
+        let known = self.whole.iter().filter(|p| **p > 0).count();
+        let all = known > 0 && known == self.numbers.len() && self.texts.is_empty();
+        all.then(|| (self.first..).zip(self.whole.iter().copied()).filter(|p| p.1 > 0))
+    }
+
+    fn targets(&mut self) -> impl Iterator<Item = &mut u32> {
+        self.targets.iter_mut()
+    }
+
+    /// The place in `targets` for a value.
+    #[inline]
+    pub fn find(&self, v: &Value) -> u16 {
+        match v {
+            Value::Num(n) => {
+                let whole = *n as i32;
+                if f64::from(whole) == *n
+                    && let Some(place) = self.whole.get(i64::from(whole).wrapping_sub(self.first.into()) as usize)
+                {
+                    return *place;
+                }
+                if self.numbers.is_empty() { 0 } else { self.numbers.get(&(n + 0.0).to_bits()).copied().unwrap_or(0) }
+            }
+            Value::Str(s) if !self.texts.is_empty() => {
+                self.texts.get(&s.quick_hash()).filter(|t| s.is(&t.0)).map_or(0, |t| t.1)
+            }
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -593,6 +680,7 @@ pub struct Body {
     pub handlers: Vec<Handler>,
     /// Targets of `EndFinally`.
     pub exits: Vec<Vec<u32>>,
+    pub choices: Vec<Choice>,
     pub templates: Vec<Vec<(Option<Units>, Units)>>,
     pub regexes: Vec<(Name, Name)>,
     /// Variables including parameters.

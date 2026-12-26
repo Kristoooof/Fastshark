@@ -1,6 +1,7 @@
 //! What machine code asks the rest of the engine for.
 
 use super::build::{ERROR, GO_ON};
+use crate::code::Choice;
 use crate::code::Op;
 use crate::convert::to_int32;
 use crate::heap::NO_SHAPE;
@@ -18,6 +19,7 @@ pub enum Helper {
     Retain,
     Release,
     Truthy,
+    Choose,
     Same,
     Wrap,
     Rem,
@@ -79,6 +81,7 @@ impl Helper {
         match self {
             Helper::Retain | Helper::Release => (&[I64, I64], None),
             Helper::Truthy => (&[I64, I64], Some(I64)),
+            Helper::Choose => (&[I64, I64, I64], Some(I64)),
             Helper::Same => (&[I64, I64, I64, I64], Some(I64)),
             Helper::Wrap => (&[F64], Some(I64)),
             Helper::Apply => (&[I64, F64], Some(F64)),
@@ -121,6 +124,7 @@ impl Helper {
             Helper::Retain => retain as *const () as usize,
             Helper::Release => release as *const () as usize,
             Helper::Truthy => truthy as *const () as usize,
+            Helper::Choose => choose as *const () as usize,
             Helper::Same => same as *const () as usize,
             Helper::Wrap => wrap as *const () as usize,
             Helper::Rem => rem as *const () as usize,
@@ -179,6 +183,11 @@ extern "C" fn release(a: u64, b: u64) {
 
 extern "C" fn truthy(a: u64, b: u64) -> i64 {
     borrow(a, b).truthy().into()
+}
+
+/// SAFETY: machine code hands over what lives as long as itself.
+extern "C" fn choose(choice: *const Choice, a: u64, b: u64) -> i64 {
+    unsafe { &*choice }.find(&borrow(a, b)).into()
 }
 
 extern "C" fn same(a: u64, b: u64, c: u64, d: u64) -> i64 {

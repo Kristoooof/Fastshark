@@ -1426,3 +1426,46 @@ fn inherited_properties_that_change() {
     "#);
     assert_eq!(out, "|1|2|3|2|1|4|5||6||true|false|1|undefined|number|[object Array]|mine|,2,|,2,1|299||three");
 }
+
+#[test]
+fn many_cases() {
+    check(&[
+        (
+            "function f(x) { switch (x) { case 1: return 'a'; case 2: case 3: return 'b'; default: return 'z'; case -4: return 'c';
+             case 1e10: return 'd'; case 1.5: return 'e'; case 'x': return 'f'; case 'é': return 'g'; case 0: return 'h'; case 1: return 'never' } }
+             [1, 2, 3, -4, 1e10, 1.5, 'x', 'é', 0, -0, NaN, '1', undefined, null, {}, 4, 2 ** 40, 1n, true].map(f).join('')",
+            "abbcdefghhzzzzzzzzz",
+        ),
+        (
+            "function f(x) { let s = ''; switch (x) { case 10: s += 1; case 11: s += 2; break; case 12: s += 3; default: s += 4; case 13: s += 5 } return s }
+             [10, 11, 12, 13, 14, '10'].map(f).join()",
+            "12,2,345,5,45,45",
+        ),
+        // Far apart, and nothing to fall back on.
+        (
+            "function f(x) { switch (x) { case 5103: return 1; case 5737: return 2; case 4201: return 3; case 9e8: return 4; case 2147483647: return 5; case -2147483648: return 6 } }
+             [5103, 5737, 4201, 9e8, 2147483647, -2147483648, 5104, -1].map(f).join()",
+            "1,2,3,4,5,6,,",
+        ),
+        // The cases have variables of their own, and `break` and `continue` mean different things.
+        (
+            "let out = []; for (let i = 0; i < 6; i++) { switch (i % 5) { case 0: let a = i; out.push(() => a); break; case 1: continue; case 2: { let a = 'in'; out.push(() => a) } case 3: out.push(() => 'x'); break; case 4: out.push(() => i) } out.push(() => '-') } out.map(f => f()).join('')",
+            "0-inx-x-4-5-",
+        ),
+        ("try { (x => { switch (x) { case 1: y; let y; case 2: case 3: case 4: } })(1) } catch (e) { e.name }", "ReferenceError"),
+        // Some that have to be worked out in between, in the order they are written.
+        (
+            "let log = ''; const t = (v, n) => (log += n, v); function f(x, o) { switch (x) { case 1: return 'a'; case 2: return 'b'; case 3: return 'c'; case t(4 + o, 'p'): return 'd';
+             default: return 'z'; case 5: return 'e'; case 6: return 'f'; case 7: return 'g'; case t(8, 'q'): return 'h'; case 9: return 'i' } }
+             [1, 3, 4, 5, 6, 7, 8, 9, 10].map(x => f(x, 0)).join('') + log + f(5, 1) + f(3, -1)",
+            "acdefghizpppppqpqpqdc",
+        ),
+        // Machine code has to do the same with whatever comes.
+        (
+            "function f(x) { switch (x) { case 1: return 1; case 2: return 2; case 3: return 3; case 40: return 4; case 41: return 5 } return 0 }
+             function g(x) { switch (x) { case 'a': return 1; case 'b': return 2; case 'c': return 3; case 7: return 4 } return 0 }
+             let n = 0; for (let i = 0; i < 3000; i++) { n += f(i % 50) + f(i / 2) + g('abcd'[i % 4]) + g(i % 9); if (i % 100 === 0) n += f('1') + f(-0) + f(NaN) + g(undefined) + f(4294967297) } n",
+            "6747",
+        ),
+    ]);
+}

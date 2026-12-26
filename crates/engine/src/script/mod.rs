@@ -29,13 +29,13 @@ pub mod worker;
 use crate::css::selector::{Cause, Pseudo, Selector, Traits};
 use crate::css::sheet::{MediaQuery, Stylesheet, Viewport};
 use crate::dom::{Document, DomBuilder, NodeId};
-use crate::fast::{HashMap, HashSet};
+use crate::fast::{FastHasher, HashMap, HashSet};
 use crate::image::ImageData;
 use crate::layout::field::{self, Edited, Lines};
 use crate::layout::{Area, Kept, Scrolls, image_source};
 use crate::motion::Animator;
 use crate::net::Flow;
-use crate::page::{Engine, Navigation, Page, Sheets, View, Wanted, resolve};
+use crate::page::{Engine, Navigation, Page, SheetSource, Sheets, View, Wanted, resolve};
 use crate::select::Spot;
 use crate::session::{Effect, Key, Modifiers, Session};
 use crate::socket;
@@ -49,6 +49,7 @@ use fastshark_js::vm::Vm;
 use nodes::{text_value, wrap};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
+use std::hash::Hasher;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -418,6 +419,26 @@ struct Part {
     node: NodeId,
     key: u64,
     sheets: Sheets,
+    /// What each of the sheets was made from, if they are pieces of one.
+    pieces: Vec<u64>,
+}
+
+/// Cuts a long list of rules into pieces. Where it is cut depends on the rules
+/// there, so that another rule in between only makes one piece a different one.
+fn pieces(rules: &[Box<str>]) -> Option<Vec<&[Box<str>]>> {
+    const FEW: usize = 64;
+    // These say something about what comes before or after them.
+    let is_special = |r: &str| ["@import", "@layer", "@charset", "@namespace"].iter().any(|s| r.starts_with(s));
+    if rules.len() <= FEW || rules.iter().any(|r| is_special(r)) {
+        return None;
+    }
+    let ends = |r: &str| {
+        let mut h = FastHasher::default();
+        h.write(r.as_bytes());
+        // The upper part is mixed best.
+        (h.finish() >> 40).is_multiple_of(FEW as u64)
+    };
+    Some(rules.split_inclusive(|r| ends(r)).collect())
 }
 
 struct Timer {
@@ -708,7 +729,11 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
     let page_moves = page.moves();
     let mut w = World {
         dom: DomBuilder::from(page.doc.clone()),
-        parts: page.parts().into_iter().map(|(node, key, sheets)| Part { node, key, sheets }).collect(),
+        parts: page
+            .parts()
+            .into_iter()
+            .map(|(node, key, sheets)| Part { node, key, sheets, pieces: Vec::new() })
+            .collect(),
         page,
         engine,
         sink,
@@ -1105,6 +1130,31 @@ impl World {
         let (doc, base) = (self.dom.doc.clone(), self.base());
         let mut old: Vec<Part> = std::mem::take(&mut self.parts);
         for n in doc.deep(Document::ROOT) {
+            if let Some(l) = self.rules.get(&n).filter(|_| doc.host(doc.top(n)).is_none())
+                && let Some(pieces) = pieces(l)
+                && let Some(SheetSource::Inline(_, query)) =
+                    crate::page::sheet_source(&doc, n, &base, &self.url, Some(String::new()))
+            {
+                let mut before = old.iter_mut().find(|p| p.node == n && !p.pieces.is_empty());
+                let mut part = Part { node: n, key: 0, sheets: Sheets::new(), pieces: Vec::new() };
+                for p in pieces {
+                    let source = SheetSource::Inline(p.join("\n"), query.clone());
+                    let key = source.key();
+                    // Each is used once: the same sheet may not be there twice.
+                    let known = before.as_mut().and_then(|b| {
+                        let i = b.pieces.iter().position(|k| *k == key)?;
+                        b.pieces.swap_remove(i);
+                        Some(b.sheets.swap_remove(i))
+                    });
+                    let made = || source.load(&self.engine, &self.page.site, &self.url, &base).into_iter().next();
+                    if let Some(sheet) = known.or_else(made) {
+                        part.sheets.push(sheet);
+                        part.pieces.push(key);
+                    }
+                }
+                self.parts.push(part);
+                continue;
+            }
             let rules = self.rules.get(&n).map(|l| l.join("\n"));
             let Some(source) = crate::page::sheet_source(&doc, n, &base, &self.url, rules) else {
                 continue;
@@ -1132,7 +1182,7 @@ impl World {
                     Sheets::new()
                 }
             };
-            self.parts.push(Part { node: n, key, sheets });
+            self.parts.push(Part { node: n, key, sheets, pieces: Vec::new() });
         }
     }
 

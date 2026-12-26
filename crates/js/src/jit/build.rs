@@ -21,7 +21,7 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I8, I32, I64};
 use cranelift_codegen::ir::{AbiParam, AliasRegion, Block, Function, InstBuilder, MemFlags, SigRef, Signature, Value};
 use cranelift_codegen::isa::{CallConv, TargetIsa};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 use std::collections::BTreeMap;
 
 /// How the code came back.
@@ -336,6 +336,11 @@ impl<'a, 'b> Builder<'a, 'b> {
                 }
             }
         }
+        for op in &self.ops[from..to] {
+            if let Op::Choose(i) = op {
+                self.linked.code.choices[*i as usize].targets.iter().for_each(|t| leads[*t as usize] = true);
+            }
+        }
         (leads, entries)
     }
 
@@ -573,6 +578,55 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.jump(pc)?;
         (self.locals, self.stack) = before;
         self.b.switch_to_block(on);
+        Ok(())
+    }
+
+    /// Goes to one of many places.
+    fn choose(&mut self, i: usize) -> Result<(), Failed> {
+        let linked = self.linked;
+        let choice = &linked.code.choices[i];
+        let top = self.stack.len() - 1;
+        let v = self.stack[top];
+        let other = self.b.create_block();
+        let mut blocks: Vec<(u32, Block)> = vec![(choice.targets[0], other)];
+        let mut on = Switch::new();
+        let mut entry = |s: &mut Self, key: u32, place: u16| {
+            let t = choice.targets[place as usize];
+            let known = blocks.iter().find(|b| b.0 == t).map(|b| b.1);
+            let block = known.unwrap_or_else(|| s.b.create_block());
+            if known.is_none() {
+                blocks.push((t, block));
+            }
+            if block != other {
+                on.set_entry(key.into(), block);
+            }
+        };
+        let by = if let Some(small) = choice.small().filter(|_| v.is_number()) {
+            small.for_each(|(n, place)| entry(self, n as u32, place));
+            if let V::Num(f) = v {
+                let n = self.b.ins().fcvt_to_sint_sat(I32, f);
+                let back = self.b.ins().fcvt_from_sint(F64, n);
+                let ok = self.b.ins().fcmp(FloatCC::Equal, f, back);
+                self.or_else(ok, other);
+                n
+            } else {
+                self.int(v)
+            }
+        } else {
+            (1..choice.targets.len()).for_each(|p| entry(self, p as u32, p as u16));
+            let (a, b) = self.words(v, self.home(top));
+            let zero = self.b.ins().iconst(I64, 0);
+            let at = self.b.ins().iconst(I64, std::ptr::from_ref(choice) as i64);
+            let place = self.call(Helper::Choose, &[at, a, b.unwrap_or(zero)]);
+            self.b.ins().ireduce(I32, place)
+        };
+        on.emit(&mut self.b, by, other);
+        for (t, block) in blocks {
+            self.b.switch_to_block(block);
+            let before = (self.locals.clone(), self.stack.clone());
+            self.jump(t as usize)?;
+            (self.locals, self.stack) = before;
+        }
         Ok(())
     }
 
@@ -2633,6 +2687,10 @@ impl<'a, 'b> Builder<'a, 'b> {
 
             Op::Jump(t) => {
                 self.jump(t as usize)?;
+                return Ok(false);
+            }
+            Op::Choose(i) => {
+                self.choose(i as usize)?;
                 return Ok(false);
             }
             Op::Loop(t) => {

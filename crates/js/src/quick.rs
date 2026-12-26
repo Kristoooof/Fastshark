@@ -125,7 +125,7 @@ macro_rules! instructions {
             Op::SuperBase => super_base, Op::BindThisLocal(0) => bind_this, Op::TakeItems(0, 0) => take_items,
             Op::ToList => list_made, Op::Concat(0) => join, Op::Instanceof => instance_of,
             Op::WithFind(0) => with_find, Op::GetWith(0) => get_with, Op::Iterate => iterate,
-            Op::IterClose => iter_close;
+            Op::IterClose => iter_close, Op::Choose(0) => choose;
             prepare, finish, finish_with, miss_prop, miss_local_prop, miss_this_prop, miss_method, other_index, set_other_index, miss_set_prop, add_other, call_rest, end_new, end_new_with, call_native, call_through, call_machine, call_bound, call_apply, ask_private, end_args, end_args_with
         }
     };
@@ -991,6 +991,16 @@ impl Now {
         unsafe {
             operands!(self, Loop(t));
             if self.vm().may_go_on() && self.code().beat_quietly() { self.jump_to(t) } else { Leave }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn choose(&mut self) -> Then {
+        unsafe {
+            operands!(self, Choose(i));
+            let choice = &self.code().code.choices[i as usize];
+            let place = choice.find(self.top(1));
+            self.jump_to(choice.targets[place as usize])
         }
     }
 

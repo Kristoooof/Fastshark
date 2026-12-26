@@ -1842,31 +1842,67 @@ impl Compiler {
         self.push_control(Control::Value);
         let all: Vec<Stmt> = cases.iter().flat_map(|c| c.1.iter()).filter(|s| is_declaration(s)).cloned().collect();
         self.enter(&all, true)?;
-        let mut starts = Vec::new();
-        for (test, _) in cases {
-            if let Some(t) = test {
-                self.emit(Op::Dup);
-                self.expr(t)?;
-                self.emit(Op::StrictEq);
-                starts.push(self.jump(Op::JumpIfTrue(0)));
-            } else {
-                starts.push(usize::MAX);
+        // Where each case is jumped to from.
+        enum From {
+            Jump(usize),
+            Choice(usize, usize),
+            Default,
+        }
+        let mut from: Vec<From> = Vec::with_capacity(cases.len());
+        while from.len() < cases.len() {
+            // Tests that are the same every time can be done in one step, up to
+            // the first one that has to be worked out.
+            let rest = &cases[from.len()..];
+            let known: Vec<_> =
+                rest.iter().map_while(|c| c.0.as_ref().map_or(Some(None), |t| known_case(t).map(Some))).collect();
+            let values: Vec<Const> = known.iter().flatten().cloned().collect();
+            if let Some(choice) = Choice::new(&values) {
+                let n = self.f().code.choices.len();
+                self.f().code.choices.push(choice);
+                self.emit(Op::Choose(n as u32));
+                self.f().code.choices[n].targets[0] = self.here() as u32;
+                let mut place = 0;
+                for k in known {
+                    place += usize::from(k.is_some());
+                    from.push(if k.is_some() { From::Choice(n, place) } else { From::Default });
+                }
+                continue;
+            }
+            for (test, _) in &rest[..known.len().max(1)] {
+                from.push(match test {
+                    Some(t) => {
+                        self.emit(Op::Dup);
+                        self.expr(t)?;
+                        self.emit(Op::StrictEq);
+                        From::Jump(self.jump(Op::JumpIfTrue(0)))
+                    }
+                    None => From::Default,
+                });
             }
         }
         let otherwise = self.jump(Op::Jump(0));
         let mut has_default = false;
-        for ((test, body), start) in cases.iter().zip(starts) {
-            if test.is_none() {
-                self.land(otherwise);
-                has_default = true;
-            } else {
-                self.land(start);
+        for ((_, body), from) in cases.iter().zip(from) {
+            match from {
+                From::Jump(at) => self.land(at),
+                From::Choice(n, place) => {
+                    let here = self.here() as u32;
+                    self.f().code.choices[n].targets[place] = here;
+                }
+                From::Default => {
+                    self.land(otherwise);
+                    has_default = true;
+                }
             }
             self.statements(body)?;
         }
         if !has_default {
             self.land(otherwise);
         }
+        self.end_switch()
+    }
+
+    fn end_switch(&mut self) -> Result<()> {
         self.leave();
         self.f().control.pop();
         self.emit(Op::Pop);
@@ -3766,5 +3802,18 @@ fn default_constructor(derived: bool, source: (u32, u32)) -> Function {
         source,
         evals: (false, false),
         lazy: None,
+    }
+}
+
+/// The value of a case of a `switch`, if it is a number or a text.
+fn known_case(e: &Expr) -> Option<Const> {
+    match e {
+        Expr::Num(n) => Some(Const::Num(*n)),
+        Expr::Unary(Unary::Minus, e) => match &**e {
+            Expr::Num(n) => Some(Const::Num(-n)),
+            _ => None,
+        },
+        Expr::Str(s) => Some(Const::Str(String::from_utf16(s).ok()?.into())),
+        _ => None,
     }
 }
