@@ -205,6 +205,10 @@ fn functions() {
         ("const f = (a, b) => a * b; f(3, 4)", "12"),
         // Prototypes that lose something, or have already.
         (
+            "Object.defineProperty(Array.prototype, '0', {value: 11, configurable: true}); var a = [], r = a[0]; delete Array.prototype[0]; r + '' + a[0]",
+            "11undefined",
+        ),
+        (
             "function A() {} A.prototype.x = 1; A.prototype.y = 2; A.prototype.z = 3; const a = new A; var r = ''; for (var i = 0; i < 9; i++) { r += a.x + '' + a.y + a.z + ';'; if (i == 3) delete A.prototype.y; if (i == 5) A.prototype.y = 7; if (i == 7) Object.prototype.y = 0, delete A.prototype.y } delete Object.prototype.y; r + Object.keys(A.prototype)",
             "123;123;123;123;1undefined3;1undefined3;173;173;103;x,z",
         ),

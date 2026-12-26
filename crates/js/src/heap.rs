@@ -1083,7 +1083,8 @@ impl Heap {
         }
         let object = self.get(o);
         if object.is_proto
-            && let Some((i, _)) = self.slot_in_shape(object.shape, key).filter(|_| object.dictionary.is_none())
+            && object.dictionary.is_none()
+            && let Some((i, _)) = self.slot_in_shape(object.shape, key)
         {
             // Everybody looks for something in there, so it stays in order.
             let (proto, mut t) = (self.proto(o), Table::default());
