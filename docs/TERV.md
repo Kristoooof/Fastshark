@@ -625,6 +625,15 @@ A Shortsok azért mennek hibátlanul, mert rövidebbek annál a kb. 60 másodper
   húzott görgetősáv: azonnali. Ha a Windowsban ki vannak kapcsolva az animációk, a görgetés is azonnali. A billentyűk is simán görgetnek.
 - Ami épp görög, az a célig megtartja a görgőt; a külső doboz csak utána kapja meg.
 
+### 9/r. WebGL alap
+
+- WebGL 1 videokártya nélkül (`script/webgl.js`, csak kérésre töltődik be): a GLSL-árnyalókból a saját szkriptmotorunk kódja lesz, a
+  háromszögeket mi töltjük ki. Megvan: pufferek, textúrák, kockatérkép, mélység, stencil, keverés, vágás, rajzolás textúrába,
+  `OES_standard_derivatives`, `OES_element_index_uint`. A gyártó neve az igazi: „Fastshark”.
+- 53 vizsgálat egyezik a Chromiummal (`tests/scripts/webgl.js`); a three.js jelenete szemre azonos; a Google Maps térképe megjelenik.
+- **Lassú:** egyszerű árnyalóval 400 × 300-ban 28 ms egy kép, a three.js nagy árnyalójával ~770 ms (a `main` nem fordul gépi kódra, oka
+  nyitott). Aki `failIfMajorPerformanceCaveat`-et kér, nem kap WebGL-t. Nincs: WebGL 2, élsimítás, kicsinyített textúraszintek.
+
 ### 9/j. Szkriptek gyorsítása: legfeljebb a Chromium idejének 1,5-szerese – folyamatban
 
 A felhasználó ötletei nyomán, a mostani futtatási munka után:

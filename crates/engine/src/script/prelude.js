@@ -1308,18 +1308,22 @@ element('HTMLSlotElement', 'slot', 'name', class extends HTMLElement {
 element('HTMLTemplateElement', 'template', '', class extends HTMLElement { get content() { return $.content(this); } });
 element('HTMLIFrameElement', 'iframe', 'src:u srcdoc name width height allow allowFullscreen:b loading referrerPolicy frameBorder scrolling align marginWidth marginHeight longDesc:u', class extends HTMLElement { get contentWindow() { return $.frameWindow(this); } get contentDocument() { return $.frameDocument(this); } getSVGDocument() { return this.contentDocument; } get sandbox() { return cached(this, 'sandbox', () => new DOMTokenList(this, 'sandbox')); } set sandbox(v) { this.setAttribute('sandbox', v); } });
 const CTX = $.shared('context'), LOOK = $.shared('look'), LIST = $.shared('steps');
-const nodeOf = c => c instanceof OffscreenCanvas || c instanceof ImageBitmap ? c[CTX] : c;
+const nodeOf = c => { const g = c && c[CACHE] && c[CACHE].context; if (g && g.flush2d) g.flush2d(); return c instanceof OffscreenCanvas || c instanceof ImageBitmap ? c[CTX] : c; };
 const fileOf = (c, type, quality) => {
   const r = $.export(nodeOf(c), String(type === undefined ? '' : type), typeof quality === 'number' ? quality : undefined);
   if (r === null) throw new DOMException("Failed to export the canvas: Tainted canvases may not be exported.", 'SecurityError');
   return r ? { type: r[0], bytes: r[1] } : null;
 };
 const contextOf = (c, node, kind, options) => {
-  if (String(kind) !== '2d') return null;
+  kind = String(kind); const old = c[CACHE] && c[CACHE].context, solid = /^(experimental-)?webgl$/.test(kind);
+  if (kind !== '2d' && !solid || old && !old.flush2d === solid) return null;
+  // Without a graphics card it is slow, which some pages would rather not have.
+  if (solid && !old && options && options.failIfMajorPerformanceCaveat) return null;
+  if (solid) return cached(c, 'context', () => { $.canvas(node); return webgl('make')(c, node, options); });
   return cached(c, 'context', () => { $.canvas(node); return new (c instanceof OffscreenCanvas ? OffscreenCanvasRenderingContext2D : CanvasRenderingContext2D)(S, c, node, options); });
 };
 // Another size, even the same again, resets everything.
-const emptied = c => { const g = c[CACHE] && c[CACHE].context; if (g) freshLook(g); };
+const emptied = c => { const g = c[CACHE] && c[CACHE].context; if (g) g.resized ? g.resized() : freshLook(g); };
 const HTMLCanvasElement = element('HTMLCanvasElement', 'canvas', '', class extends HTMLElement {
   get width() { const v = parseInt(this.getAttribute('width')); return v >= 0 ? v : 300; } set width(v) { this.setAttribute('width', v >>> 0); }
   get height() { const v = parseInt(this.getAttribute('height')); return v >= 0 ? v : 150; } set height(v) { this.setAttribute('height', v >>> 0); }
@@ -5404,6 +5408,11 @@ const trustKit = () => {
 };
 onDemand(trustKit, ['TrustedHTML', 'TrustedScript', 'TrustedScriptURL', 'TrustedTypePolicy', 'TrustedTypePolicyFactory', 'trustedTypes']);
 
+// ---- Drawings with depth ----
+
+eventClass('WebGLContextEvent', Event, { statusMessage: '' });
+const webgl = onDemand(() => $.webgl()({ $, S, hidden, sealed, getters, constants, tagged, illegal, need, sizeOf, doc, WebGLContextEvent }), ['WebGLRenderingContext', ...'Object Buffer Framebuffer Program Renderbuffer Shader Texture UniformLocation ActiveInfo ShaderPrecisionFormat'.split(' ').map(n => 'WebGL' + n)]);
+
 // ---- Patterns for addresses ----
 
 const patternKit = () => {
@@ -6640,7 +6649,7 @@ for (const o of [navigator, screen]) {
 }
 if ($.worker) {
   // A worker has no document. What scripts may see of the rest is listed here.
-  const keep = new Set('TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory trustedTypes URLPattern Intl CryptoKey SubtleCrypto Cache CacheStorage caches ServiceWorker NavigationPreloadManager ServiceWorkerRegistration ServiceWorkerContainer AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' '));
+  const keep = new Set('WebGLRenderingContext WebGLObject WebGLBuffer WebGLFramebuffer WebGLProgram WebGLRenderbuffer WebGLShader WebGLTexture WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory trustedTypes URLPattern Intl CryptoKey SubtleCrypto Cache CacheStorage caches ServiceWorker NavigationPreloadManager ServiceWorkerRegistration ServiceWorkerContainer AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' '));
   for (const k of Object.getOwnPropertyNames(window)) if (!$.before.has(k) && !keep.has(k) && !k.startsWith('IDB')) delete window[k];
   class WorkerGlobalScope extends EventTarget { constructor() { super(); illegal(); } }
   class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}

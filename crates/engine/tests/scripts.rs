@@ -912,3 +912,8 @@ fn url_pattern() {
 fn typed_om() {
     compare("typed_om");
 }
+
+#[test]
+fn webgl() {
+    compare("webgl");
+}

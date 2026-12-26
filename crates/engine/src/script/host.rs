@@ -14,14 +14,16 @@ use crate::services::Who;
 use crate::socket::{self, Action, Connect, Listener};
 use crate::state::Control;
 
+use fastshark_js::code::{Code, Source};
 use fastshark_js::heap::world_of;
 use fastshark_js::object::{HostClass, Kind, Native, Res};
 use fastshark_js::realm::Proto;
 use fastshark_js::value::{Key, Obj, Str, Value};
 use fastshark_js::vm::{Call, Vm};
+use fastshark_js::{compiler, parser};
 use std::cmp::Reverse;
 use std::sync::mpsc::channel;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use url::{Url, quirks};
 
@@ -791,6 +793,26 @@ fn screen(vm: &mut Vm, _: Call) -> Res {
         Some((w, h)) => Ok(numbers(vm, &[w.round(), h.round()])),
         None => Ok(Value::Null),
     }
+}
+
+/// The part of the prelude that hardly any page needs.
+fn webgl(vm: &mut Vm, _: Call) -> Res {
+    static CODE: OnceLock<Option<Arc<Code>>> = OnceLock::new();
+    let compile = || {
+        let source = Source::platform("webgl", include_str!("webgl.js"));
+        let code = parser::parse(&source.text, false).and_then(|p| compiler::compile(&p, source.clone()));
+        code.map_err(|e| eprintln!("webgl.js, line {}: {}", source.place(e.pos).0, e.message)).ok()
+    };
+    match CODE.get_or_init(compile) {
+        Some(code) => vm.run_code(code),
+        None => NOTHING,
+    }
+}
+
+/// `program(text)`: the value of a script that was made of a shader.
+fn program(vm: &mut Vm, c: Call) -> Res {
+    let text = arg_text(vm, c, 0)?;
+    vm.run_script("shader", &text)
 }
 
 /// `codeLike(name)`: under this name an object keeps the script that it stands
@@ -2127,6 +2149,8 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("loads", 1, loads),
         ("faces", 1, faces),
         ("codeLike", 1, code_like),
+        ("webgl", 0, webgl),
+        ("program", 1, program),
         ("finished", 1, super::interfaces::finished),
         ("box", 1, bounds),
         ("isRendered", 1, is_rendered),
