@@ -113,7 +113,7 @@ fn like(a: &Arc<ComputedStyle>, b: &Arc<ComputedStyle>) -> bool {
 
 /// Whether both paint the same themselves, without their children.
 fn alike(a: &Fragment, b: &Fragment, canvas: Option<NodeId>) -> bool {
-    let same = (a.node, a.w, a.h, a.fade) == (b.node, b.w, b.h, b.fade);
+    let same = (a.node, a.w, a.h, a.fade, a.over) == (b.node, b.w, b.h, b.fade, b.over);
     same && match (&a.kind, &b.kind) {
         (FragmentKind::Anonymous, FragmentKind::Anonymous) => true,
         (FragmentKind::Box, FragmentKind::Box) => like(&a.style, &b.style) || canvas == Some(a.node),

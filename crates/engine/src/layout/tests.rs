@@ -571,7 +571,7 @@ fn several_columns() {
 fn same(a: &Fragment, b: &Fragment) {
     let all = |f: &Fragment| {
         let style = matches!(f.kind, FragmentKind::Box).then(|| f.style.clone());
-        ((f.node, f.w, f.h, f.fade, f.ink, f.content), (f.glass, f.still, f.sticks, f.leaks), style)
+        ((f.node, f.w, f.h, (f.fade, f.over), f.ink, f.content), (f.glass, f.still, f.sticks, f.leaks), style)
     };
     assert_eq!(all(a), all(b));
     assert_eq!(a.children.len(), b.children.len());

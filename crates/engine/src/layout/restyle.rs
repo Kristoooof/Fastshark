@@ -44,7 +44,7 @@ impl Walk<'_> {
         }
         if let Some((i, _)) = own {
             let c = &self.changes[i];
-            if f.leaks && c.old.opacity != c.new.opacity {
+            if f.leaks && (c.old.opacity, c.old.z()) != (c.new.opacity, c.new.z()) {
                 return Err(());
             }
             self.found[i] |= f.is_box();
@@ -56,7 +56,7 @@ impl Walk<'_> {
         let style = own.as_ref().map_or(&f.style, |o| &o.1);
         let children = children.unwrap_or_else(|| f.children.clone());
         let made = Fragment::new(f.node, style, f.w, f.h, f.kind.clone(), children);
-        Ok(Some(Arc::new(Fragment { fade: f.fade, leaks: f.leaks, ..made })))
+        Ok(Some(Arc::new(Fragment { fade: f.fade, over: f.over, leaks: f.leaks, ..made })))
     }
 
     fn children(&mut self, all: &[Child]) -> Result<Option<Vec<Child>>, ()> {

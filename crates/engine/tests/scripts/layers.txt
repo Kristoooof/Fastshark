@@ -1,0 +1,10 @@
+fixed in a high box = "f"
+fixed in a low box = "other"
+fixed deep in a high box = "b"
+fixed in fixed = "f"
+the outermost counts = "other"
+without an order = "f"
+translucent box = "other"
+two fixed boxes = "f"
+flex item with an order = "f"
+order changes = ["other","f","other","f"]

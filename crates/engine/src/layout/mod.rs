@@ -60,6 +60,9 @@ pub struct Child {
 pub struct Fragment {
     /// How opaque the boxes are together that it belongs to but does not lie in.
     pub fade: f32,
+    /// The place in the order of the outermost box around that has one, if it
+    /// does not lie in that.
+    pub over: Option<i32>,
     pub node: NodeId,
     pub style: Arc<ComputedStyle>,
     pub w: f32,
@@ -141,6 +144,7 @@ impl Fragment {
         }
         Fragment {
             fade: 1.0,
+            over: None,
             node,
             style: style.clone(),
             w,
@@ -267,17 +271,25 @@ impl Layout {
         self.root.memory() + self.fixed.iter().map(|c| c.frag.memory()).sum::<usize>()
     }
 
+    /// The boxes that stay where they are, from the lowest to the highest among
+    /// those in the same place of the page.
+    pub fn fixed_in_order(&self) -> Vec<&Child> {
+        let mut all: Vec<_> = self.fixed.iter().collect();
+        all.sort_by_key(|c| c.frag.style.z());
+        all
+    }
+
     /// What is at a position of the visible area.
     pub fn hit(&self, x: f32, y: f32, scroll: f32, scrolls: &Scrolls) -> Hit {
         let mut h = Hit::default();
         let port = (0.0, self.viewport.height);
         let fixed = self
-            .fixed
-            .iter()
+            .fixed_in_order()
+            .into_iter()
             .map(|c| {
                 let Child { x, y, frag } = c;
                 Over {
-                    z: frag.style.z_index.unwrap_or(0),
+                    z: frag.over.unwrap_or(frag.style.z()),
                     frag,
                     at: (*x, *y),
                     port,
@@ -675,6 +687,14 @@ fn mix(b: &BoxNode, children: &mut Vec<Child>, adopted: Vec<(usize, Child)>) {
     children.extend(adopted.map(|(_, c)| c));
 }
 
+/// Whether nothing inside of this box can get between those outside.
+fn is_context(s: &ComputedStyle) -> bool {
+    s.is_positioned() && s.z_index.is_some()
+        || matches!(s.position, Position::Fixed | Position::Sticky)
+        || s.layer.is_some()
+        || s.opacity < 1.0
+}
+
 /// An out-of-flow box waiting for its containing block, at its static position.
 #[derive(Clone, Copy)]
 struct Pending<'a> {
@@ -683,6 +703,8 @@ struct Pending<'a> {
     y: f32,
     /// How opaque those are together that it was in and is not any more.
     fade: f32,
+    /// The same for `z-index`: the place of the outermost one that has any.
+    over: Option<i32>,
 }
 
 #[derive(Clone)]
@@ -1169,10 +1191,11 @@ impl<'a> Ctx<'a> {
             }
             mix(b, &mut inner.children, adopted);
         }
-        // Who leaves a translucent box stays as translucent.
-        let leaks = s.opacity < 1.0 && !b.anonymous && !pending.is_empty();
+        // Who leaves a translucent box stays as translucent, and in its place
+        // among the others.
+        let leaks = is_context(s) && !b.anonymous && !pending.is_empty();
         if leaks {
-            pending.iter_mut().for_each(|p| p.fade *= s.opacity);
+            pending.iter_mut().for_each(|p| (p.fade, p.over) = (p.fade * s.opacity, Some(s.z())));
         }
         let through = inner.through && h == 0.0 && !b.is_formatting_root();
         let kind = if b.anonymous { FragmentKind::Anonymous } else { FragmentKind::Box };
@@ -1290,11 +1313,17 @@ impl<'a> Ctx<'a> {
             };
         let x = place(left, right, w, fw, 3, 1, p.x);
         let y = place(top, bottom, h, fh, 0, 2, p.y);
-        let nested = out.pending.iter().map(|n| Pending { x: n.x + x, y: n.y + y, fade: n.fade * p.fade, ..*n });
+        let nested = out.pending.iter().map(|n| Pending {
+            x: n.x + x,
+            y: n.y + y,
+            fade: n.fade * p.fade,
+            over: p.over.or(n.over),
+            ..*n
+        });
         let nested = nested.collect();
         let mut frag = out.frag;
-        if p.fade < 1.0 {
-            frag = Arc::new(Fragment { fade: p.fade, ..Fragment::clone(&frag) });
+        if p.fade < 1.0 || p.over.is_some() {
+            frag = Arc::new(Fragment { fade: p.fade, over: p.over, ..Fragment::clone(&frag) });
         }
         (Child { x, y, frag }, nested)
     }

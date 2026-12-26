@@ -166,6 +166,11 @@ fn idl() {
 }
 
 #[test]
+fn layers() {
+    compare("layers");
+}
+
+#[test]
 fn many_rules() {
     compare("many_rules");
 }

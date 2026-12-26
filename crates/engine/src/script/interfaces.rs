@@ -91,7 +91,7 @@ fn arity(all: &str, name: &str) -> Option<u32> {
 pub fn finished(vm: &mut Vm, c: Call) -> Res {
     let Some(o) = vm.arg(c, 0).as_obj() else { return Ok(Value::Undefined) };
     let mut own = HashSet::default();
-    for i in 1..c.argc as usize {
+    for i in 1..c.argc {
         if let Value::Str(name) = vm.arg(c, i) {
             let key = vm.heap.atoms.key(&name);
             if o != vm.global || !one(vm, o, key) {

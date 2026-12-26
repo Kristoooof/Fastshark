@@ -551,6 +551,7 @@ impl<'a> Ctx<'a> {
             x: 0.0,
             y: 0.0,
             fade: 1.0,
+            over: None,
         }));
         r.last_baseline = r.first_baseline;
         r.height = content_h;

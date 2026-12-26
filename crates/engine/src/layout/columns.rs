@@ -153,7 +153,7 @@ fn part(f: &Arc<Fragment>, from: f32, to: f32, bottom: f32) -> Option<Arc<Fragme
     }
     let h = (if ends { f.h } else { bottom } - above).max(0.0);
     let mut out = Fragment::new(f.node, &Arc::new(s), f.w, h, f.kind.clone(), kids);
-    out.fade = f.fade;
+    (out.fade, out.over) = (f.fade, f.over);
     Some(Arc::new(out))
 }
 

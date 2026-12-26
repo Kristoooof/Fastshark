@@ -1241,11 +1241,11 @@ impl Painter<'_> {
             pass.layers(canvas, l, whole, s, [0.0; 4], 1.0);
         }
         let fixed = layout
-            .fixed
-            .iter()
+            .fixed_in_order()
+            .into_iter()
             .map(|c| {
                 let Child { x: cx, y: cy, frag } = c;
-                let (z, clip) = (frag.style.z_index.unwrap_or(0), canvas.clip);
+                let (z, clip) = (frag.over.unwrap_or(frag.style.z()), canvas.clip);
                 let (x, y) = (x + cx * self.scale, y + cy * self.scale);
                 Raised { z, frag, x, y, opacity: frag.fade, clip, port: pass.port, flat: false, round: None }
             })
