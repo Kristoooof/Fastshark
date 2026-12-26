@@ -567,6 +567,18 @@ A Shortsok azért mennek hibátlanul, mert rövidebbek annál a kb. 60 másodper
 - **Gemini:** 16 KB-nál hosszabb válaszfejlécek, ikonbetűk (`rlig`), `attr()` nagybetűs névvel, színátmenet maszk alatt.
 - **CSS:** `resolution`, `aspect-ratio`, `color`, `update`, `forced-colors` és hasonló média-lekérdezések.
 
+### 9/m. A 0.12.5 kipróbálása után – 0.12.6
+
+- **Steam nagy ablakban:** a 0.12.5 mérése 1180-as ablakban készült; 1920 × 1000-ben görgetéskor 300–450 ms-os megakadások
+  maradtak. A nagy, elmosott és kevert háttér képe minden új elrendezésnél érvényét vesztette, és egy szálon készült újra, ráadásul
+  2,7-szer akkorában. Most tartalom szerint hasonlítjuk össze (`is_same_picture`), több szálon készül, a maszkolt doboz képe pedig a
+  dobozig tart. A leghosszabb rajz 451 helyett 47 ms. **Méréshez mindig nagy ablakot is használj.**
+- **YouTube:** a lejátszó 24 helyben ellenőrizhető tulajdonsága (puffer, kvóta, kodekváltás, `waiting`, Range, óra, titkosítás, iframe,
+  WebAssembly, IndexedDB) a Chromiuméval egyezik, a leállás oka tehát nem ott van. A naplóban a kiszolgáló 58-as része `08 03 10 0a`:
+  elutasította az igazolást.
+- **Hordozható mód:** ha a program mellett van `fastshark-adatok` mappa, minden adat abba kerül. Az exében verzióadat és leíró
+  (manifest) is van. A Windows figyelmeztetését csak digitális aláírás szüntetné meg biztosan.
+
 ### 9/j. Szkriptek gyorsítása: legfeljebb a Chromium idejének 1,5-szerese – folyamatban
 
 A felhasználó ötletei nyomán, a mostani futtatási munka után:

@@ -1130,7 +1130,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fastshark"
-version = "0.12.5"
+version = "0.12.6"
 dependencies = [
  "arboard",
  "cpal",
@@ -1147,7 +1147,7 @@ dependencies = [
 
 [[package]]
 name = "fastshark-engine"
-version = "0.12.5"
+version = "0.12.6"
 dependencies = [
  "aws-lc-rs",
  "bytemuck",
@@ -1187,7 +1187,7 @@ dependencies = [
 
 [[package]]
 name = "fastshark-js"
-version = "0.12.5"
+version = "0.12.6"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
