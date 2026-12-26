@@ -6,6 +6,7 @@
 
 use crate::object::Kind;
 use crate::region::Region;
+use crate::slots::Slots;
 use crate::value::{AtomKind, Atoms, CellId, Key, Obj, Str, Value, long_texts};
 use std::cell::RefCell;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -133,12 +134,11 @@ fn shape_place(id: u32) -> usize {
 pub const NO_SHAPE: u32 = u32::MAX;
 const MAX_SHAPED: usize = 512;
 
+/// What is needed most, and the first properties, fit into the first of two
+/// lines of memory.
+#[repr(C, align(64))]
 pub struct Object {
     pub shape: u32,
-    /// Values in the order of the shape.
-    pub slots: Vec<Value>,
-    dictionary: Option<Box<Dictionary>>,
-    pub kind: Kind,
     pub extensible: bool,
     /// Elements of arrays: cannot be deleted, and cannot be changed.
     pub sealed: bool,
@@ -153,6 +153,10 @@ pub struct Object {
     pub disguised: bool,
     marked: bool,
     age: Age,
+    /// Values in the order of the shape.
+    pub slots: Slots,
+    dictionary: Option<Box<Dictionary>>,
+    pub kind: Kind,
 }
 
 struct Cell {
@@ -512,7 +516,7 @@ impl Heap {
         // written in parts.
         unsafe {
             (&raw mut (*to).shape).write(shape);
-            (&raw mut (*to).slots).write(Vec::with_capacity(room));
+            Slots::begin(&raw mut (*to).slots, room);
             (&raw mut (*to).dictionary).write(None);
             (&raw mut (*to).kind).write(kind());
             (&raw mut (*to).extensible).write(true);
@@ -524,7 +528,7 @@ impl Heap {
             (&raw mut (*to).disguised).write(false);
             (&raw mut (*to).marked).write(false);
             (&raw mut (*to).age).write(Age::New);
-            self.debt += size_of::<Object>() + room * size_of::<Value>() + (*to).kind.size();
+            self.debt += size_of::<Object>() + (*to).slots.far() + (*to).kind.size();
         }
         Obj(i)
     }
@@ -821,7 +825,7 @@ impl Heap {
         let keys = self.shaped_keys(o);
         let object = self.get_mut(o);
         let slots = std::mem::take(&mut object.slots);
-        let entries: Vec<_> = keys.into_iter().zip(slots).map(|((k, f), v)| Some((k, f, v))).collect();
+        let entries: Vec<_> = keys.into_iter().zip(slots.into_vec()).map(|((k, f), v)| Some((k, f, v))).collect();
         let index = entries.iter().flatten().enumerate().map(|(i, e)| (e.0, i as u32)).collect();
         object.dictionary = Some(Box::new(Dictionary { index, entries, proto }));
         object.shape = NO_SHAPE;
@@ -1143,7 +1147,7 @@ impl Heap {
             let Some(o) = slot else { continue };
             if std::mem::replace(&mut o.marked, false) {
                 o.age = Age::Old;
-                stays += size_of::<Object>() + o.kind.size() + o.slots.len() * size_of::<Value>();
+                stays += size_of::<Object>() + o.kind.size() + o.slots.far();
             } else {
                 *slot = None;
                 self.free.push(i);
@@ -1168,7 +1172,7 @@ impl Heap {
     }
 
     fn look_into(shapes: &[Option<Shape>], o: &Object, m: &mut Marker) {
-        m.values(&o.slots);
+        m.values(o.slots.iter());
         o.kind.trace(m);
         match &o.kind {
             // Only full collections find out about these.
@@ -1229,7 +1233,7 @@ impl Heap {
                 if std::mem::replace(&mut object.marked, true) {
                     continue;
                 }
-                m.values(&object.slots);
+                m.values(object.slots.iter());
                 object.kind.trace(m);
                 match &object.kind {
                     Kind::Function(c) => m.world(c.code.realm),
@@ -1302,7 +1306,7 @@ impl Heap {
             let Some(o) = slot else { continue };
             if std::mem::replace(&mut o.marked, false) {
                 o.age = Age::Old;
-                live += size_of::<Object>() + o.kind.size() + o.slots.capacity() * size_of::<Value>();
+                live += size_of::<Object>() + o.kind.size() + o.slots.far();
             } else {
                 *slot = None;
                 self.free.push(i as u32);

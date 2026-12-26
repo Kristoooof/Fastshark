@@ -405,7 +405,7 @@ fn result(vm: &mut Vm, o: Obj, s: &Str, f: &[Option<usize>]) -> Value {
     let (generation, shape) = vm.match_shape;
     if is_plain && generation == vm.heap.generation {
         let a = vm.heap.alloc_shaped(shape, Kind::Array(items));
-        vm.heap.get_mut(a).slots = vec![Value::from(f[0].unwrap_or(0)), Value::Str(s.clone()), Value::Undefined];
+        vm.heap.get_mut(a).slots = vec![Value::from(f[0].unwrap_or(0)), Value::Str(s.clone()), Value::Undefined].into();
         return vm.keep(Value::Obj(a));
     }
     let a = vm.new_array(items);

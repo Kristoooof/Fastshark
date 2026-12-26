@@ -416,7 +416,9 @@ impl Vm {
         let (from, shape) = self.step_shape;
         if proto == self.protos[Proto::Object as usize] && from == root && self.heap.is_shape(shape) {
             let o = self.heap.alloc_with(shape, 2, || Kind::Ordinary);
-            self.heap.get_mut(o).slots.extend([v, Value::Bool(done)]);
+            let slots = &mut self.heap.get_mut(o).slots;
+            slots.push(v);
+            slots.push(Value::Bool(done));
             return self.keep(Value::Obj(o));
         }
         let o = self.plain_object();

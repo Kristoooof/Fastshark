@@ -14,6 +14,7 @@ use crate::code::{Op, Special};
 use crate::object::{Element, Kind, Linked, Site};
 use crate::props::{DICTIONARY, MISSING};
 use crate::realm::k;
+use crate::slots::{NEAR, Slots};
 use crate::value::{Obj, Value as Js};
 use crate::vm::{LEXICAL, Vm};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -132,7 +133,7 @@ pub struct Exit {
     stack: Vec<V>,
 }
 
-struct Slots {
+struct Places {
     int: Option<Variable>,
     num: Option<Variable>,
 }
@@ -154,7 +155,7 @@ pub struct Builder<'a, 'b> {
     shapes: &'a mut BTreeMap<usize, Shape>,
     /// Set if one of these was too much.
     weaker: bool,
-    slots: Vec<Slots>,
+    slots: Vec<Places>,
     vm_ptr: Variable,
     frame: Variable,
     /// Distance of the frame from the start of the stack, in bytes.
@@ -447,7 +448,7 @@ impl<'a, 'b> Builder<'a, 'b> {
 
     fn slot(&mut self, i: usize, num: bool) -> Variable {
         while self.slots.len() <= i {
-            self.slots.push(Slots { int: None, num: None });
+            self.slots.push(Places { int: None, num: None });
         }
         let old = if num { self.slots[i].num } else { self.slots[i].int };
         if let Some(v) = old {
@@ -1536,7 +1537,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             let u = self.b.ins().iconst(I64, i64::from(l.undefined));
             return (u, u);
         }
-        let slots = self.b.ins().load(I64, mem(), holder, l.slots + l.vec_ptr);
+        let slots = self.slots_of(holder);
         let n = site.slot as i32 * 16;
         let (a, b) = (self.b.ins().load(I64, mem(), slots, n), self.b.ins().load(I64, mem(), slots, n + 8));
         if let Some(want) = getter {
@@ -1640,6 +1641,16 @@ impl<'a, 'b> Builder<'a, 'b> {
         (heap.is_shape(s.shape) && (s.holder == u32::MAX || heap.is_shape(s.holder))).then_some(s)
     }
 
+    /// Where the properties of the object at `at` are.
+    fn slots_of(&mut self, at: Value) -> Value {
+        let from = self.l.slots;
+        let room = self.b.ins().load(I32, mem(), at, from + Slots::ROOM as i32);
+        let is_near = self.b.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, room, NEAR as i64);
+        let near = self.b.ins().iadd_imm(at, i64::from(from) + Slots::DATA as i64);
+        let far = self.b.ins().load(I64, mem(), at, from + Slots::DATA as i32);
+        self.b.ins().select(is_near, near, far)
+    }
+
     /// Adds a property to an object of a certain shape.
     fn add_slot(&mut self, o: Value, site: Site, v: V, home_v: usize, slow: Block) {
         let at = self.object(o);
@@ -1656,22 +1667,23 @@ impl<'a, 'b> Builder<'a, 'b> {
             let extensible = self.b.ins().uload8(I32, mem(), at, l.extensible);
             let ok = self.b.ins().icmp_imm(IntCC::NotEqual, extensible, 0);
             self.or_else(ok, more);
-            let n = self.b.ins().load(I64, mem(), at, l.slots + l.vec_len);
-            let room = self.b.ins().load(I64, mem(), at, l.slots + l.vec_cap);
+            let n = self.b.ins().load(I32, mem(), at, l.slots + Slots::LEN as i32);
+            let room = self.b.ins().load(I32, mem(), at, l.slots + Slots::ROOM as i32);
             let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, n, room);
             self.or_else(ok, more);
             if let (Ty::Any, Some(b)) = (v.ty(), b) {
                 self.retain((a, b));
             }
-            let slots = self.b.ins().load(I64, mem(), at, l.slots + l.vec_ptr);
-            let i = self.b.ins().ishl_imm(n, 4);
+            let slots = self.slots_of(at);
+            let i = self.b.ins().uextend(I64, n);
+            let i = self.b.ins().ishl_imm(i, 4);
             let to = self.b.ins().iadd(slots, i);
             self.b.ins().store(mem(), a, to, 0);
             if let Some(b) = b {
                 self.b.ins().store(mem(), b, to, 8);
             }
             let n = self.b.ins().iadd_imm(n, 1);
-            self.b.ins().store(mem(), n, at, l.slots + l.vec_len);
+            self.b.ins().store(mem(), n, at, l.slots + Slots::LEN as i32);
             let shape = self.b.ins().iconst(I32, i64::from(site.holder));
             self.b.ins().store(mem(), shape, at, l.shape);
             self.tell_changed(v, at, l.age);
@@ -1838,7 +1850,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
         let at = self.object(x);
         self.check_shape(at, site.shape, slow);
-        let slots = self.b.ins().load(I64, mem(), at, self.l.slots + self.l.vec_ptr);
+        let slots = self.slots_of(at);
         let place = site.slot as i32 * 16;
         let old = self.b.ins().load(I64, mem(), slots, place);
         let tag = self.tag_of(old);

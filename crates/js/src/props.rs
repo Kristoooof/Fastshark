@@ -5,6 +5,7 @@ use crate::code::FunctionShape;
 use crate::heap::{Flags, NO_SHAPE, Slot};
 use crate::object::*;
 use crate::realm::{Proto, k};
+use crate::slots::Slots;
 use crate::value::{AtomKind, Fun, Key, Obj, Str, Value};
 use crate::vm::{LEXICAL, Vm};
 
@@ -1523,13 +1524,14 @@ impl Vm {
         let site = linked.places[i as usize].site.get();
         let o = self.make_with(crate::realm::Proto::Object, || Kind::Ordinary);
         let root = self.heap.get(o).shape;
-        let values = self.take_top(n);
+        let values = Slots::from_top(&mut self.stack, n);
         if site.shape == root && self.heap.is_shape(site.holder) {
+            self.heap.debt += values.far();
             let object = self.heap.get_mut(o);
             (object.shape, object.slots) = (site.holder, values);
-            self.heap.debt += n * size_of::<Value>();
         } else {
-            for (v, crate::object::Named { key, .. }) in values.into_iter().zip(&linked.places[i as usize..]) {
+            for (v, crate::object::Named { key, .. }) in values.into_vec().into_iter().zip(&linked.places[i as usize..])
+            {
                 self.heap.put(o, *key, v, Flags::ALL);
             }
             let object = self.heap.get(o);

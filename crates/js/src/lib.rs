@@ -28,6 +28,7 @@ mod quick;
 pub mod realm;
 pub mod regex;
 mod region;
+pub mod slots;
 pub mod typed;
 pub mod unicode;
 pub mod value;
