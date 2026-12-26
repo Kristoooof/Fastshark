@@ -30,6 +30,9 @@ pub fn date_text(kind: &str, value: &str) -> Option<String> {
         "datetime-local" => &[("éééé", ". "), ("hh", ". "), ("nn", ". "), ("óó", ":"), ("pp", "")],
         _ => return None,
     };
+    // Anything else is no date at all.
+    let is_date = value.chars().all(|c| c.is_ascii_digit() || "-T:W.".contains(c)) && value.len() < 40;
+    let value = if is_date { value } else { "" };
     let mut known = value.split(['-', 'T', ':', 'W']).filter(|p| !p.is_empty());
     Some(parts.iter().map(|(name, end)| format!("{}{end}", known.next().unwrap_or(name))).collect())
 }
@@ -263,5 +266,6 @@ mod tests {
         assert_eq!(text("month", "2026-02"), "2026. 02.");
         assert_eq!(text("week", "2026-W07"), "2026. 07. hét");
         assert_eq!(text("week", ""), "éééé. hh. hét");
+        assert_eq!(text("date", "<b>-x"), "éééé. hh. nn.");
     }
 }

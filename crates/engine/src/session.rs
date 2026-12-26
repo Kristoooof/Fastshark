@@ -49,6 +49,18 @@ impl TextField {
         self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
     }
 
+    /// The same with a dot for each character.
+    pub fn dots(&self) -> TextField {
+        let at = |i: usize| self.text[..i].chars().count() * '•'.len_utf8();
+        TextField {
+            text: "•".repeat(self.text.chars().count()),
+            cursor: at(self.cursor),
+            anchor: at(self.anchor),
+            focused: self.focused,
+            ..Default::default()
+        }
+    }
+
     pub fn selected(&self) -> &str {
         &self.text[self.selection()]
     }

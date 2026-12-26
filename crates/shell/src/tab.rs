@@ -39,6 +39,24 @@ pub struct Dialog {
     pub kind: DialogKind,
     pub text: String,
     pub field: TextField,
+    /// A server asks for a name and this password.
+    pub login: Option<(Url, TextField)>,
+}
+
+impl Dialog {
+    pub fn focus_password(&mut self, on: bool) {
+        if let Some((_, password)) = &mut self.login {
+            (self.field.focused, password.focused) = (!on, on);
+        }
+    }
+
+    /// The field that is written into.
+    pub fn focused(&mut self) -> &mut TextField {
+        match &mut self.login {
+            Some((_, password)) if password.focused => password,
+            _ => &mut self.field,
+        }
+    }
 }
 
 impl Entry {

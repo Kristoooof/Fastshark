@@ -567,6 +567,8 @@ impl App {
         if let Some(old) = tab.site.replace(new.clone()).filter(|old| !Arc::ptr_eq(old, &new)) {
             old.send(ToSite::Close { tab: id });
         }
+        let asks = (document.status == 401).then(|| self.engine.net.logins.take_question(&document.url)).flatten();
+        let login = asks.map(|realm| login_dialog(&document.url, &realm));
         let entry = &mut tab.history[tab.position];
         // Its picture stays until the page has drawn itself.
         if tab.frozen.take().is_none_or(|k| k.document != entry.document) {
@@ -581,7 +583,7 @@ impl App {
         } else {
             entry.to.post = None;
         }
-        (tab.crashed, tab.dialog, tab.refresh, tab.awake) = (false, None, None, false);
+        (tab.crashed, tab.dialog, tab.refresh, tab.awake) = (false, login, None, false);
         (tab.document, tab.scripted, tab.complete) = (doc, scripted, !scripted);
         tab.look = Look { scroll: entry.scroll, ..Look::default() };
         let start = entry.to.url.as_str() == internal::START;
@@ -856,7 +858,7 @@ impl App {
                 let mut field = TextField::default();
                 field.set(&short(&value, 10_000));
                 field.focus();
-                tab.dialog = Some(Dialog { id, kind, text: short(&text, 2000), field });
+                tab.dialog = Some(Dialog { id, kind, text: short(&text, 2000), field, login: None });
                 self.look_again();
             }
             TabEvent::Stored { key, old, new } => {
@@ -892,7 +894,12 @@ impl App {
 
     fn answer_dialog(&mut self, accept: bool) {
         let t = &mut self.tabs[self.active];
-        if let Some(d) = t.dialog.take() {
+        if let Some(d) = t.dialog.take_if(|d| d.login.is_some()) {
+            if let Some((url, password)) = d.login.filter(|_| accept) {
+                self.engine.net.logins.set(&url, &d.field.text, &password.text);
+                self.load(self.active, true);
+            }
+        } else if let Some(d) = t.dialog.take() {
             t.tell(TabInput::Answer { id: d.id, value: accept.then_some(d.field.text) });
         } else if let Some(s) = self.stuck() {
             if accept {
@@ -1302,12 +1309,14 @@ impl App {
             title: from,
             text: "Az oldal nem válaszol. Leállíthatod, vagy várhatsz még rá. A többi lapodat nem érinti.",
             field: None,
+            password: None,
             buttons: ("Leállítás", Some("Várok")),
         });
         let asked = tab.dialog.as_ref().map(|d| chrome::Dialog {
             title: &question,
             text: &d.text,
             field: (d.kind == DialogKind::Prompt).then_some(&d.field),
+            password: d.login.as_ref().map(|l| &l.1),
             buttons: ("OK", (d.kind != DialogKind::Alert).then_some("Mégse")),
         });
         let state = chrome::State { dialog: asked.or(stuck), ..state };
@@ -1423,6 +1432,12 @@ impl App {
             (MouseButton::Right, Hit::Page) => self.page_mouse(MouseKind::Down, 2),
             (MouseButton::Left, Hit::Thaw | Hit::Frozen) => self.thaw(),
             (MouseButton::Left, Hit::Again) => self.load(self.active, false),
+            (MouseButton::Left, Hit::Dialog) => {
+                let right = self.chrome().is_some_and(|c| self.mouse.x > f64::from(c.width) / 2.0);
+                if let Some(d) = &mut self.tab().dialog {
+                    d.focus_password(right);
+                }
+            }
             (MouseButton::Left, Hit::Accept) => self.answer_dialog(true),
             (MouseButton::Left, Hit::Cancel) => self.answer_dialog(false),
             (MouseButton::Left, Hit::Page) => {
@@ -1631,6 +1646,10 @@ impl App {
     }
 
     fn copy(&mut self, cut: bool) {
+        // Passwords stay in their field.
+        if self.tab().dialog.as_ref().and_then(|d| d.login.as_ref()).is_some_and(|l| l.1.focused) {
+            return;
+        }
         let Some(f) = self.own_field() else { return self.page_input(TabInput::Copy { cut }) };
         if f.selection().is_empty() {
             return;
@@ -1666,7 +1685,7 @@ impl App {
     /// The text field that is used now, if it is not one of the page.
     fn own_field(&mut self) -> Option<&mut TextField> {
         let asks = !self.address.focused && self.tab().dialog.as_ref().is_some_and(|d| d.kind == DialogKind::Prompt);
-        if asks { self.tab().dialog.as_mut().map(|d| &mut d.field) } else { self.bar() }
+        if asks { self.tab().dialog.as_mut().map(Dialog::focused) } else { self.bar() }
     }
 
     /// The menu takes all keys while it is open.
@@ -1749,12 +1768,18 @@ impl App {
         let Some(d) = &mut self.tab().dialog else { return };
         let prompt = d.kind == DialogKind::Prompt;
         match &e.logical_key {
+            // From the name to the password, and only then further.
+            Key::Named(NamedKey::Enter | NamedKey::Tab) if d.login.as_ref().is_some_and(|l| !l.1.focused) => {
+                d.focus_password(true);
+            }
+            Key::Named(NamedKey::Tab) => d.focus_password(false),
             Key::Named(NamedKey::Enter) => return self.answer_dialog(true),
             Key::Named(NamedKey::Escape) => return self.answer_dialog(false),
             Key::Named(NamedKey::Space) if !prompt => return self.answer_dialog(true),
             k => {
-                if !d.field.key(edit_key(k), held) {
-                    d.field.insert(e.text.as_deref().unwrap_or_default());
+                let field = d.focused();
+                if !field.key(edit_key(k), held) {
+                    field.insert(e.text.as_deref().unwrap_or_default());
                 }
             }
         }
@@ -2193,6 +2218,19 @@ impl ApplicationHandler<Event> for App {
             _ => {}
         }
     }
+}
+
+/// Asks for a name and a password, and says who wants to have them.
+fn login_dialog(url: &Url, realm: &str) -> Dialog {
+    let who = url.host_str().unwrap_or_default();
+    let mut text = format!("A(z) {who} nevet és jelszót kér ehhez: „{}”.", short(realm, 100));
+    if url.scheme() != "https" {
+        text += "\nA kapcsolat nem titkosított, más is elolvashatja.";
+    }
+    let mut field = TextField::default();
+    field.focus();
+    let login = Some((url.clone(), TextField::default()));
+    Dialog { id: 0, kind: DialogKind::Prompt, text, field, login }
 }
 
 /// Keys that text fields know, by the names that scripts have for them.

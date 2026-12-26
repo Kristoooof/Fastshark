@@ -119,8 +119,53 @@ pub trait Remote: Send + Sync {
     fn part(&self, url: &Url, page: &Url, from: u64, length: u64) -> Result<Piece, String>;
 }
 
+/// Names and passwords that servers ask for by themselves (HTTP Basic). They
+/// are forgotten when the browser ends.
+#[derive(Default)]
+pub struct Logins {
+    /// By origin, as they are sent.
+    known: Mutex<std::collections::HashMap<String, String>>,
+    /// The origins that have asked, with what they said about it.
+    asking: Mutex<std::collections::HashMap<String, String>>,
+}
+
+/// What a server wants to have a password for. `None` if it asks for something
+/// else, or in another way.
+fn realm(challenge: &str) -> Option<String> {
+    let at = challenge.to_ascii_lowercase().find("basic")?;
+    let rest = &challenge[at..];
+    let from = rest.to_ascii_lowercase().find("realm=")? + 6;
+    let value = rest[from..].trim_start_matches('"');
+    Some(value.split(['"', ',']).next().unwrap_or_default().chars().filter(|c| !c.is_control()).take(100).collect())
+}
+
+impl Logins {
+    fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn origin(url: &Url) -> String {
+        url.origin().ascii_serialization()
+    }
+
+    pub fn set(&self, url: &Url, name: &str, password: &str) {
+        let text = format!("Basic {}", encode_base64(format!("{name}:{password}").as_bytes()));
+        Logins::lock(&self.known).insert(Logins::origin(url), text);
+    }
+
+    /// Whether this server has asked since the last time.
+    pub fn take_question(&self, url: &Url) -> Option<String> {
+        Logins::lock(&self.asking).remove(&Logins::origin(url))
+    }
+
+    fn header(&self, url: &Url) -> String {
+        Logins::lock(&self.known).get(&Logins::origin(url)).cloned().unwrap_or_default()
+    }
+}
+
 #[derive(Default)]
 pub struct Net {
+    pub logins: Logins,
     pub remote: Option<Arc<dyn Remote>>,
     /// Started by the first request.
     transport: OnceLock<Result<Transport, String>>,
@@ -467,6 +512,14 @@ impl Net {
             for c in headers.get_all("set-cookie") {
                 self.cookies.set(&String::from_utf8_lossy(c.as_bytes()), &url, site);
             }
+            // Only the page in the address bar may ask: nobody could tell who a frame is.
+            if status == 401
+                && r.kind == Kind::Document
+                && !framed
+                && let Some(why) = realm(&header("www-authenticate"))
+            {
+                Logins::lock(&self.logins.asking).insert(Logins::origin(&url), why);
+            }
             if matches!(status, 301 | 302 | 303 | 307 | 308) && headers.contains_key("location") {
                 let mut next = url.join(header("location").trim()).map_err(|e| e.to_string())?;
                 if !matches!(next.scheme(), "http" | "https") {
@@ -576,6 +629,9 @@ impl Net {
             // It only gives variable fonts in the small format to browsers it
             // knows, and large files for every width and weight to others.
             set("user-agent", &format!("{} {LIKE}", user_agent()));
+        }
+        if !from.cross_site || from.safe_navigation {
+            set("authorization", &self.logins.header(url));
         }
         set("cookie", &self.cookies.header(url, from).unwrap_or_default());
         set("referer", &r.referrer.and_then(|f| referer(f, url, Default::default())).unwrap_or_default());
@@ -881,6 +937,9 @@ impl Net {
             if with_cookies {
                 let cross_site = partition(f.page) != partition(&url);
                 let from = Origin { partition: f.partition, cross_site, safe_navigation: false };
+                if !cross_site && !f.headers.iter().any(|h| h.0.eq_ignore_ascii_case("authorization")) {
+                    set("authorization", &self.logins.header(&url));
+                }
                 set("cookie", &self.cookies.header(&url, from).unwrap_or_default());
             }
             if let Some(e) = &cached {
@@ -1389,6 +1448,19 @@ fn data(url: &Url) -> Option<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logins() {
+        assert_eq!(realm("Basic realm=\"router\", charset=\"UTF-8\"").as_deref(), Some("router"));
+        assert_eq!(realm("Digest realm=\"x\", basic Realm=y").as_deref(), Some("y"));
+        assert_eq!((realm("Digest realm=\"x\""), realm("Basic"), realm("")), (None, None, None));
+        let (l, u) = (Logins::default(), Url::parse("http://a.hu/x").expect("url"));
+        l.set(&u, "név", "a:b");
+        assert_eq!(l.header(&u), "Basic bsOpdjphOmI=");
+        assert_eq!(l.header(&Url::parse("http://a.hu:81/x").expect("url")), "");
+        assert_eq!(l.header(&Url::parse("https://a.hu/x").expect("url")), "");
+        assert_eq!(l.take_question(&u), None);
+    }
 
     #[test]
     fn data_urls() {

@@ -118,6 +118,8 @@ pub struct Dialog<'a> {
     pub title: &'a str,
     pub text: &'a str,
     pub field: Option<&'a TextField>,
+    /// Next to it, and only dots are shown.
+    pub password: Option<&'a TextField>,
     /// The one that is suggested, and the other one.
     pub buttons: (&'a str, Option<&'a str>),
 }
@@ -704,8 +706,18 @@ impl Chrome {
         if let Some(f) = d.field {
             let b = line(4);
             let b = Rect { y0: b.y0 + self.px(4.0), y1: b.y0 + self.px(36.0), ..b };
-            c.fill_round(b, 6.0 * self.scale, t.field);
-            self.edit(c, fonts, t, f, Rect { x0: b.x0 + self.px(10.0), x1: b.x1 - self.px(10.0), ..b }, "");
+            let mut field = |b: Rect, f: &TextField, hint: &str| {
+                c.fill_round(b, 6.0 * self.scale, t.field);
+                self.edit(c, fonts, t, f, Rect { x0: b.x0 + self.px(10.0), x1: b.x1 - self.px(10.0), ..b }, hint);
+            };
+            match d.password {
+                Some(p) => {
+                    let middle = (b.x0 + b.x1) / 2;
+                    field(Rect { x1: middle - self.px(5.0), ..b }, f, "Név");
+                    field(Rect { x0: middle + self.px(5.0), ..b }, &p.dots(), "Jelszó");
+                }
+                None => field(b, f, ""),
+            }
         }
         let (accept, cancel) = d.buttons;
         self.push_button(c, fonts, t, self.dialog_button(0), accept, true, hover == Hit::Accept);
