@@ -4568,7 +4568,7 @@ const bad = (what, message) => new DOMException(`Failed to ${what}: ${message}`,
 const GONE = 'This SourceBuffer has been removed from the parent media source.', BUSY = "This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.";
 class MediaSource extends EventTarget {
   constructor() { super(); hidden(this, S, { e: null, state: 'closed', duration: NaN, all: [], live: null }); hidden(this, 'sourceBuffers', new SourceBufferList(S)); hidden(this, 'activeSourceBuffers', new SourceBufferList(S)); }
-  static isTypeSupported(t) { need(arguments, 1); return $.canPlay(String(t)) === 'probably' || /^(audio|video)\/(mp4|webm)\s*$/i.test(t) && false; }
+  static isTypeSupported(t) { need(arguments, 1); return $.canPlay(t = String(t)) === 'probably' && /^\s*((audio|video)\/(mp4|webm)\s*;|audio\/(mpeg|aac)\s*$)/i.test(t); }
   static get canConstructInDedicatedWorker() { return false; }
   get readyState() { return this[S].state; }
   get duration() { return this[S].duration; }
@@ -4585,7 +4585,8 @@ class MediaSource extends EventTarget {
     if (s.state !== 'open') throw bad(to, "The MediaSource's readyState is not 'open'.");
     if (s.all.length > 7) throw new DOMException(`Failed to ${to}: This MediaSource has reached the limit of SourceBuffer objects it can handle. No additional SourceBuffer objects may be added.`, 'QuotaExceededError');
     const b = new SourceBuffer(S, this, $.addFeed(s.e), type);
-    s.all.push(b); lists(this); return b;
+    // These say nothing about their time.
+    s.all.push(b); lists(this); if (/^\s*audio\/(mpeg|aac)/i.test(type)) b.mode = 'sequence'; return b;
   }
   removeSourceBuffer(b) {
     const s = this[S], i = s.all.indexOf(b); if (i < 0) throw new DOMException("Failed to execute 'removeSourceBuffer' on 'MediaSource': The SourceBuffer provided is not contained in this MediaSource.", 'NotFoundError');

@@ -38,6 +38,14 @@ enum Pictures {
         fresh: bool,
     },
     Vp9(Box<rusty_vp9::Vp9Decoder>),
+    Av1 {
+        decoder: rusty_av1d::Decoder,
+        /// Settings that some files only have at the beginning.
+        head: bytes::Bytes,
+        fresh: bool,
+        /// Memory of pictures nobody looks at any more.
+        pool: Vec<[Vec<u8>; 3]>,
+    },
 }
 
 pub struct VideoDecoder {
@@ -80,6 +88,16 @@ impl VideoDecoder {
                 Pictures::H264 { decoder: Box::default(), head, prefix, text: Vec::new(), fresh: true }
             }
             Codec::Vp9 => Pictures::Vp9(Box::new(rusty_vp9::Vp9Decoder::new())),
+            Codec::Av1 => {
+                let mut settings = rusty_av1d::Settings::new();
+                // A sample has to give its own picture, so nothing may wait
+                // for the next one; the threads share the parts of a picture.
+                settings.set_max_frame_delay(1);
+                settings.set_n_threads(std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 6)) as u32);
+                settings.set_frame_size_limit(MAX_PIXELS as u32);
+                let decoder = careful(|| rusty_av1d::Decoder::with_settings(&settings).map_err(|_| Broken))?;
+                Pictures::Av1 { decoder, head: t.setup.clone(), fresh: true, pool: Vec::new() }
+            }
             _ => return Err(Broken),
         };
         Ok(VideoDecoder { inner, colors: t.colors })
@@ -93,6 +111,10 @@ impl VideoDecoder {
                 *fresh = true;
             }
             Pictures::Vp9(d) => **d = rusty_vp9::Vp9Decoder::new(),
+            Pictures::Av1 { decoder, fresh, .. } => {
+                decoder.flush();
+                *fresh = true;
+            }
         }
     }
 
@@ -127,14 +149,40 @@ impl VideoDecoder {
                     }
                 }
             }
+            Pictures::Av1 { decoder, head, fresh, pool } => {
+                let data = if std::mem::take(fresh) { [&head[..], &s.data[..]].concat() } else { s.data.to_vec() };
+                if data.is_empty() {
+                    return Ok(None);
+                }
+                let mut last = None;
+                let mut sent = decoder.send_data(data.into(), None, None, None);
+                loop {
+                    match decoder.get_picture() {
+                        Ok(p) => last = Some(p),
+                        Err(rusty_av1d::Rav1dError::TryAgain) if sent.is_ok() => break,
+                        Err(rusty_av1d::Rav1dError::TryAgain) => {}
+                        Err(_) => return Err(Broken),
+                    }
+                    match sent {
+                        Ok(()) => {}
+                        Err(rusty_av1d::Rav1dError::TryAgain) => sent = decoder.send_pending_data(),
+                        Err(_) => return Err(Broken),
+                    }
+                }
+                last.map(|p| from_av1(&p, colors, pool.pop().unwrap_or_default())).transpose()
+            }
         })
     }
 
     /// Gives back a picture nobody looks at any more, to be used again.
     pub fn recycle(&mut self, p: Picture) {
-        if let Pictures::H264 { decoder, .. } = &mut self.inner {
-            let [y, u, v] = p.planes;
-            decoder.recycle_frame(YuvFrame { width: p.width, height: p.height, y, u, v });
+        match &mut self.inner {
+            Pictures::H264 { decoder, .. } => {
+                let [y, u, v] = p.planes;
+                decoder.recycle_frame(YuvFrame { width: p.width, height: p.height, y, u, v });
+            }
+            Pictures::Av1 { pool, .. } if pool.len() < 4 => pool.push(p.planes),
+            _ => {}
         }
     }
 }
@@ -149,6 +197,55 @@ fn from_h264(f: YuvFrame, colors: Colors) -> Result<Picture, Broken> {
     Ok(Picture { width: w, height: h, planes, strides: [w, half, half], shared: (1, 1), colors })
 }
 
+/// Numbers with more than eight bits, two bytes each, as nearly the same with
+/// eight: the screen has no more anyway.
+fn shorten(row: &[u8], bits: usize, out: &mut Vec<u8>) {
+    let shift = bits.clamp(9, 16) - 8;
+    let half = 1u32 << (shift - 1);
+    out.extend(
+        row.as_chunks::<2>().0.iter().map(|b| ((u32::from(u16::from_le_bytes(*b)) + half) >> shift).min(255) as u8),
+    );
+}
+
+fn from_av1(p: &rusty_av1d::Picture, colors: Colors, mut planes: [Vec<u8>; 3]) -> Result<Picture, Broken> {
+    use rusty_av1d::{PixelLayout, PlanarImageComponent as C, pixel::YUVRange};
+    let (w, h, bits) = (p.width() as usize, p.height() as usize, p.bit_depth());
+    if w * h > MAX_PIXELS {
+        return Err(Broken);
+    }
+    let shared = match p.pixel_layout() {
+        PixelLayout::I420 | PixelLayout::I400 => (1, 1),
+        PixelLayout::I422 => (1, 0),
+        PixelLayout::I444 => (0, 0),
+    };
+    let (cw, ch) = (w.div_ceil(1 << shared.0), h.div_ceil(1 << shared.1));
+    for ((plane, c), (w, h)) in planes.iter_mut().zip([C::Y, C::U, C::V]).zip([(w, h), (cw, ch), (cw, ch)]) {
+        plane.clear();
+        if c != C::Y && p.pixel_layout() == PixelLayout::I400 {
+            plane.resize(w * h, 128);
+            continue;
+        }
+        let (from, stride) = (p.plane(c), p.stride(c) as usize);
+        plane.reserve(w * h);
+        for y in 0..h {
+            let row = from.get(y * stride..).ok_or(Broken)?;
+            if bits > 8 {
+                shorten(row.get(..w * 2).ok_or(Broken)?, bits, plane);
+            } else {
+                plane.extend_from_slice(row.get(..w).ok_or(Broken)?);
+            }
+        }
+    }
+    // The film itself knows best, unless it says that it does not (2).
+    let known = |own: u8, file: Option<u8>| if own == 2 { file } else { Some(own) };
+    let colors = Colors {
+        matrix: known(p.matrix_coefficients() as u8, colors.matrix),
+        transfer: known(p.transfer_characteristic() as u8, colors.transfer),
+        full: p.color_range() == YUVRange::Full,
+    };
+    Ok(Picture { width: w, height: h, planes, strides: [w, cw, cw], shared, colors })
+}
+
 fn from_vp9(f: rusty_vp9::DecodedFrame, colors: Colors) -> Result<Picture, Broken> {
     let (w, h) = (f.width as usize, f.height as usize);
     if w * h > MAX_PIXELS {
@@ -157,11 +254,10 @@ fn from_vp9(f: rusty_vp9::DecodedFrame, colors: Colors) -> Result<Picture, Broke
     let mut planes: [Vec<u8>; 3] = f.planes.try_into().map_err(|_| Broken)?;
     let mut strides: [usize; 3] = f.strides.try_into().map_err(|_| Broken)?;
     if f.bit_depth > 8 {
-        // The screen only has eight bits anyway.
-        let shift = f.bit_depth - 8;
         for (p, s) in planes.iter_mut().zip(&mut strides) {
-            *p = p.as_chunks::<2>().0.iter().map(|b| (u16::from_le_bytes(*b) >> shift).min(255) as u8).collect();
-            *s /= 2;
+            let mut short = Vec::with_capacity(p.len() / 2);
+            shorten(p, f.bit_depth as usize, &mut short);
+            (*p, *s) = (short, *s / 2);
         }
     }
     let shared = (f.subsampling_x.min(1), f.subsampling_y.min(1));
@@ -176,6 +272,11 @@ fn from_vp9(f: rusty_vp9::DecodedFrame, colors: Colors) -> Result<Picture, Broke
 enum Sounds {
     Aac(Box<rusty_aac::AacDecoder>),
     Opus(Box<opus_pure::OpusDecoder>, Vec<f32>),
+    Mp3(Box<rusty_mp3::Mp3Decoder>),
+    Flac(Box<rusty_flac::FrameDecoder>, Vec<f32>),
+    Vorbis(Box<rusty_vorbis::decode::Decoder>, Vec<f32>),
+    /// Kind and bits of the numbers, rate and channels.
+    Pcm([u8; 2], u32, usize),
 }
 
 pub struct AudioDecoder {
@@ -209,6 +310,21 @@ impl AudioDecoder {
                     let d = opus_pure::OpusDecoder::new(OPUS_RATE as i32, 2).map_err(|_| Broken)?;
                     Sounds::Opus(Box::new(d), vec![0.0; OPUS_FRAMES * 2])
                 }
+                Codec::Mp3 => Sounds::Mp3(Box::default()),
+                Codec::Flac => {
+                    let info = rusty_flac::StreamInfo::parse(&t.setup).map_err(|_| Broken)?;
+                    Sounds::Flac(Box::new(rusty_flac::FrameDecoder::new(info).map_err(|_| Broken)?), Vec::new())
+                }
+                Codec::Vorbis => {
+                    let [a, b, c] = super::music::vorbis_parts(&t.setup).ok_or(Broken)?;
+                    let d = super::music::new_vorbis(a, b, c)?;
+                    let room = vec![0.0; d.max_frames_per_packet() * d.channels()];
+                    Sounds::Vorbis(Box::new(d), room)
+                }
+                Codec::Pcm => {
+                    let numbers = *t.setup.first_chunk().ok_or(Broken)?;
+                    Sounds::Pcm(numbers, t.size.0, t.size.1.clamp(1, 8) as usize)
+                }
                 _ => return Err(Broken),
             })
         })?;
@@ -225,6 +341,9 @@ impl AudioDecoder {
             Sounds::Opus(d, _) => {
                 let _ = d.reset_state();
             }
+            Sounds::Mp3(d) => **d = Default::default(),
+            Sounds::Vorbis(d, _) => d.reset(),
+            Sounds::Flac(..) | Sounds::Pcm(..) => {}
         }
     }
 
@@ -232,7 +351,31 @@ impl AudioDecoder {
         careful(|| match &mut self.inner {
             Sounds::Aac(d) => {
                 let a = d.decode(&s.data, None).map_err(|_| Broken)?;
-                Ok(Sound { rate: a.sample_rate, samples: stereo(&a.samples, a.channels.into()) })
+                Ok(Sound { rate: a.sample_rate, samples: stereo(&a.samples, a.channels.into(), &AAC) })
+            }
+            Sounds::Mp3(d) => {
+                d.push(&s.data);
+                // Each sample is a whole frame: it must not wait for the next.
+                d.flush();
+                let mut sound = Sound::default();
+                while let Ok(a) = d.next_frame() {
+                    sound.rate = a.sample_rate;
+                    sound.samples.extend(stereo(&a.samples, a.channels.into(), &AAC));
+                }
+                Ok(sound)
+            }
+            Sounds::Flac(d, out) => {
+                out.clear();
+                d.decode_frame_interleaved(&s.data, out).map_err(|_| Broken)?;
+                let info = d.streaminfo();
+                Ok(Sound { rate: info.sample_rate, samples: stereo(out, info.channels as usize, &WAVE) })
+            }
+            Sounds::Vorbis(d, out) => {
+                let n = d.decode_interleaved(&s.data, out).map_err(|_| Broken)? * d.channels();
+                Ok(Sound { rate: d.sample_rate(), samples: stereo(&out[..n], d.channels(), &VORBIS) })
+            }
+            Sounds::Pcm(numbers, rate, channels) => {
+                Ok(Sound { rate: *rate, samples: stereo(&from_pcm(&s.data, *numbers), *channels, &WAVE) })
             }
             Sounds::Opus(d, out) => {
                 let n = d.decode(&s.data, OPUS_FRAMES, out).map_err(|_| Broken)?;
@@ -243,19 +386,61 @@ impl AudioDecoder {
     }
 }
 
-/// Mixes any number of channels, in the order of AAC, down to two.
-fn stereo(all: &[f32], channels: usize) -> Vec<[f32; 2]> {
+fn from_pcm(b: &[u8], [kind, bits]: [u8; 2]) -> Vec<f32> {
+    fn all<const N: usize>(b: &[u8], one: impl Fn([u8; N]) -> f32) -> Vec<f32> {
+        b.as_chunks::<N>().0.iter().map(|b| one(*b)).collect()
+    }
+    // Both of the old ways of telephones: three bits say how loud, four are the number.
+    let steps = |v: u8| (i32::from(v >> 4 & 7), i32::from(v & 15));
+    let signed = |v: i32, positive: bool| if positive { v as f32 / 32_768.0 } else { v as f32 / -32_768.0 };
+    match (kind, bits) {
+        (1, 8) => all(b, |[b]| (f32::from(b) - 128.0) / 128.0),
+        (1, 16) => all(b, |b| f32::from(i16::from_le_bytes(b)) / 32_768.0),
+        (1, 24) => all(b, |[a, b, c]| i32::from_le_bytes([0, a, b, c]) as f32 / 2_147_483_648.0),
+        (1, _) => all(b, |b| i32::from_le_bytes(b) as f32 / 2_147_483_648.0),
+        (3, 32) => all(b, f32::from_le_bytes),
+        (3, _) => all(b, |b| f64::from_le_bytes(b) as f32),
+        (6, _) => all(b, |[b]| {
+            let (e, m) = steps(b ^ 0x55);
+            let v = if e == 0 { m << 4 | 8 } else { (m << 4 | 0x108) << (e - 1) };
+            signed(v, b & 0x80 != 0)
+        }),
+        _ => all(b, |[b]| {
+            let (e, m) = steps(!b);
+            signed(((m << 3 | 0x84) << e) - 0x84, b & 0x80 != 0)
+        }),
+    }
+}
+
+/// Which speaker each channel is for, for every number of channels from three
+/// on: Left, Right, Centre, those behind on either side, one Behind, and the
+/// Deep one.
+type Order = [&'static [u8]; 6];
+const AAC: Order = [b"CLR", b"CLRB", b"CLRlr", b"CLRlrD", b"CLRlrBD", b"CLRlrlrD"];
+const WAVE: Order = [b"LRC", b"LRlr", b"LRClr", b"LRCDlr", b"LRCDBlr", b"LRCDlrlr"];
+const VORBIS: Order = [b"LCR", b"LRlr", b"LCRlr", b"LCRlrD", b"LCRlrBD", b"LCRlrlrD"];
+
+/// Mixes any number of channels down to two.
+fn stereo(all: &[f32], channels: usize, order: &Order) -> Vec<[f32; 2]> {
     const LESS: f32 = std::f32::consts::FRAC_1_SQRT_2;
-    let one = |c: &[f32]| match *c {
-        [m] => [m, m],
-        [l, r] => [l, r],
-        // Centre, left, right, then what is behind, and the deep one last.
-        [c, l, r] => [l + c * LESS, r + c * LESS],
-        [c, l, r, b] => [l + (c + b) * LESS, r + (c + b) * LESS],
-        [c, l, r, bl, br, ..] => [l + (c + bl) * LESS, r + (c + br) * LESS],
-        [] => [0.0; 2],
+    match channels {
+        0 => return Vec::new(),
+        1 => return all.iter().map(|m| [*m; 2]).collect(),
+        2 => return all.as_chunks::<2>().0.to_vec(),
+        _ => {}
+    }
+    let speakers = order.get(channels - 3).copied().unwrap_or(b"LR");
+    let one = |c: &[f32]| {
+        c.iter().zip(speakers).fold([0.0; 2], |[l, r], (v, s)| match s {
+            b'L' => [l + v, r],
+            b'R' => [l, r + v],
+            b'l' => [l + v * LESS, r],
+            b'r' => [l, r + v * LESS],
+            b'D' => [l, r],
+            _ => [l + v * LESS, r + v * LESS],
+        })
     };
-    all.chunks_exact(channels.max(1)).map(one).collect()
+    all.chunks_exact(channels).map(one).collect()
 }
 
 #[cfg(test)]
@@ -266,6 +451,9 @@ mod tests {
     fn read(file: &[u8], step: usize) -> (Vec<Track>, Vec<Sample>, Option<i64>) {
         let mut r = Reader::detect(file).expect("known");
         let mut out = Vec::new();
+        if let Reader::Music(r) = &mut r {
+            r.set_size(Some(file.len() as u64));
+        }
         file.chunks(step).for_each(|c| r.push(c, &mut out).expect("valid"));
         let (mut tracks, mut samples, mut length) = (Vec::new(), Vec::new(), None);
         for p in out {
@@ -277,11 +465,65 @@ mod tests {
         (tracks, samples, length)
     }
 
-    const FILES: [&[u8]; 3] = [
+    const FILES: [&[u8]; 10] = [
         include_bytes!("../../tests/media/frag.mp4"),
         include_bytes!("../../tests/media/whole.mp4"),
         include_bytes!("../../tests/media/clip.webm"),
+        include_bytes!("../../tests/media/av1.mp4"),
+        include_bytes!("../../tests/media/av1.webm"),
+        include_bytes!("../../tests/media/clip.mp3"),
+        include_bytes!("../../tests/media/clip.aac"),
+        include_bytes!("../../tests/media/clip.flac"),
+        include_bytes!("../../tests/media/vorbis.ogg"),
+        include_bytes!("../../tests/media/opus.ogg"),
     ];
+
+    /// A second of 440 Hz in two channels, in any of the ways of a WAV file.
+    fn wave(kind: u16, bits: u16, number: impl Fn(f32) -> Vec<u8>) -> Vec<u8> {
+        let mut data = Vec::new();
+        for i in 0..8000 {
+            let v = (i as f32 * 440.0 * std::f32::consts::TAU / 8000.0).sin() / 2.0;
+            data.extend(number(v));
+            data.extend(number(-v));
+        }
+        let mut b = b"RIFF\0\0\0\0WAVELIST\x03\0\0\0abc\0fmt \x10\0\0\0".to_vec();
+        b.extend([kind, 2].iter().flat_map(|v| v.to_le_bytes()));
+        b.extend([8000, 16_000 * u32::from(bits / 8)].iter().flat_map(|v| v.to_le_bytes()));
+        b.extend([bits / 4, bits].iter().flat_map(|v| v.to_le_bytes()));
+        b.extend(b"data");
+        b.extend((data.len() as u32).to_le_bytes());
+        b.extend(data);
+        b
+    }
+
+    #[test]
+    fn every_kind_of_wave() {
+        let whole = |v: f32| (v * 2_147_483_648.0) as i32;
+        let telephone = |v: f32| {
+            // The nearest of the 256 numbers.
+            let far = |b: &u8, kind| ((from_pcm(&[*b], [kind, 8])[0] - v).abs() * 1e6) as u32;
+            [6, 7].map(|kind| (0..=255u8).min_by_key(|b| far(b, kind)).expect("some"))
+        };
+        for file in [
+            wave(1, 8, |v| vec![(v * 128.0 + 128.0) as u8]),
+            wave(1, 16, |v| whole(v).to_le_bytes()[2..].to_vec()),
+            wave(1, 24, |v| whole(v).to_le_bytes()[1..].to_vec()),
+            wave(1, 32, |v| whole(v).to_le_bytes().to_vec()),
+            wave(3, 32, |v| v.to_le_bytes().to_vec()),
+            wave(3, 64, |v| f64::from(v).to_le_bytes().to_vec()),
+            wave(6, 8, |v| vec![telephone(v)[0]]),
+            wave(7, 8, |v| vec![telephone(v)[1]]),
+        ] {
+            let (tracks, samples, length) = read(&file, 100);
+            let mut d = AudioDecoder::new(&tracks[0]).expect("decoder");
+            let all: Vec<_> = samples.iter().flat_map(|s| d.decode(s).expect("sound").samples).collect();
+            assert_eq!((tracks[0].size, all.len(), length), ((8000, 2), 8000, Some(1_000_000)));
+            for (i, [l, r]) in all.iter().enumerate() {
+                let v = (i as f32 * 440.0 * std::f32::consts::TAU / 8000.0).sin() / 2.0;
+                assert!((l - v).abs() < 0.02 && (r + v).abs() < 0.02, "{:?} {i}: {l} {r} {v}", tracks[0].setup);
+            }
+        }
+    }
 
     #[test]
     fn films_come_apart_and_play() {
@@ -306,8 +548,9 @@ mod tests {
                 } else {
                     let mut d = AudioDecoder::new(t).expect("decoder");
                     let sounds: Vec<_> = own.iter().map(|s| d.decode(s).expect("sound")).collect();
+                    let rate = sounds.last().map(|s| s.rate);
                     let n: usize = sounds.iter().map(|s| s.samples.len()).sum();
-                    assert!((95_000..101_000).contains(&n) && sounds[0].rate == 48_000, "{n}");
+                    assert!((95_000..101_000).contains(&n) && rate == Some(48_000), "{n}");
                     let loud = sounds.iter().flat_map(|s| &s.samples).map(|s| s[0].abs()).fold(0.0, f32::max);
                     assert!((0.08..0.2).contains(&loud), "{loud}");
                 }

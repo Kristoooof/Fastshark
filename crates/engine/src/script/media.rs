@@ -288,23 +288,64 @@ fn append(vm: &mut Vm, c: Call) -> Res {
     }))
 }
 
-/// Whether a codec, as in `codecs="…"`, can be played.
-fn plays(codec: &str) -> bool {
-    let mut parts = codec.trim().split('.');
-    match parts.next().unwrap_or_default().to_ascii_lowercase().as_str() {
-        "avc1" | "avc3" => {
-            // Profiles with eight bits and shared colours.
-            let profile = parts.next().and_then(|p| u8::from_str_radix(p.get(..2)?, 16).ok());
-            profile.is_none_or(|p| matches!(p, 66 | 77 | 88 | 100))
+/// The kinds of files, by what can be in them.
+#[derive(Clone, Copy, PartialEq)]
+enum Container {
+    Mp4,
+    Webm,
+    Ogg,
+    Mp3,
+    Wave,
+    /// These always have the same in them.
+    Aac,
+    Flac,
+}
+
+impl Container {
+    fn of(kind: &str) -> Option<Container> {
+        Some(match kind {
+            "video/mp4" | "audio/mp4" | "audio/x-m4a" | "video/x-m4v" | "audio/m4a" => Container::Mp4,
+            "video/webm" | "audio/webm" => Container::Webm,
+            "audio/ogg" | "video/ogg" | "application/ogg" => Container::Ogg,
+            "audio/mpeg" | "audio/mp3" | "audio/x-mp3" => Container::Mp3,
+            "audio/wav" | "audio/x-wav" => Container::Wave,
+            "audio/aac" => Container::Aac,
+            "audio/flac" => Container::Flac,
+            _ => return None,
+        })
+    }
+
+    /// Whether a codec, as in `codecs="…"`, can be played.
+    fn plays(self, codec: &str) -> bool {
+        let mut parts = codec.trim().split('.');
+        match (parts.next().unwrap_or_default(), self) {
+            ("avc1" | "avc3", Container::Mp4) => {
+                // Profiles with eight bits and shared colours.
+                let profile = parts.next().and_then(|p| u8::from_str_radix(p.get(..2)?, 16).ok());
+                profile.is_none_or(|p| matches!(p, 66 | 77 | 88 | 100))
+            }
+            ("vp9", Container::Mp4 | Container::Webm) => parts.next().is_none(),
+            ("vp09", Container::Mp4 | Container::Webm) => {
+                parts.next().is_none_or(|p| matches!(p, "00" | "01" | "02" | "03"))
+            }
+            ("av01", Container::Mp4 | Container::Webm) => {
+                let rest: Vec<&str> = parts.take(3).collect();
+                matches!(rest.as_slice(), ["0" | "1" | "2", level, "08" | "10" | "12"] if level.len() == 3)
+            }
+            ("mp4a", Container::Mp4) => {
+                let rest: Vec<&str> = parts.collect();
+                matches!(
+                    rest.as_slice(),
+                    ["40"] | ["40", "2" | "02" | "5" | "05" | "29"] | ["66" | "67" | "68" | "69" | "6B"]
+                )
+            }
+            ("opus" | "Opus", Container::Mp4 | Container::Webm | Container::Ogg)
+            | ("vorbis", Container::Webm | Container::Ogg)
+            | ("flac" | "fLaC", Container::Mp4 | Container::Ogg)
+            | ("mp3", Container::Mp4 | Container::Mp3)
+            | ("1", Container::Wave) => true,
+            _ => false,
         }
-        "vp9" => true,
-        "vp09" => parts.next().is_none_or(|p| p == "00"),
-        "mp4a" => {
-            let rest: Vec<&str> = parts.collect();
-            matches!(rest.as_slice(), ["40"] | ["40", "2" | "02" | "5" | "05" | "29"] | ["66" | "67" | "68"])
-        }
-        "opus" => true,
-        _ => false,
     }
 }
 
@@ -316,12 +357,7 @@ const MAX_PIXELS: f64 = 1920.0 * 1080.0 * 62.0;
 pub fn can_play(mime: &str) -> &'static str {
     let mut parts = mime.split(';');
     let kind = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
-    if !matches!(
-        kind.as_str(),
-        "video/mp4" | "audio/mp4" | "video/webm" | "audio/webm" | "audio/x-m4a" | "video/x-m4v" | "audio/m4a"
-    ) {
-        return "";
-    }
+    let Some(kind) = Container::of(&kind) else { return "" };
     // Pictures that are larger or come faster than they can be decoded.
     let limit = |name: &str, usual: f64| {
         let found =
@@ -342,8 +378,9 @@ pub fn can_play(mime: &str) -> &'static str {
     };
     // The list of codecs may contain semicolons only inside of quotes.
     match parts.find_map(param) {
+        None if matches!(kind, Container::Mp3 | Container::Aac | Container::Flac) => "probably",
         None => "maybe",
-        Some(l) if !l.is_empty() && l.split(',').all(plays) => "probably",
+        Some(l) if !l.is_empty() && l.split(',').all(|c| kind.plays(c)) => "probably",
         Some(_) => "",
     }
 }
@@ -446,12 +483,22 @@ mod tests {
         for (t, want) in [
             ("video/mp4", "maybe"),
             ("video/mp4; codecs=\"avc1.640028, mp4a.40.2\"", "probably"),
-            ("video/mp4; codecs=\"av01.0.08M.08\"", ""),
-            ("video/webm; codecs=\"vp09.02.51.10.01.09.16.09.00\"", ""),
+            ("video/mp4; codecs=\"av01.0.08M.08\"", "probably"),
+            ("video/mp4; codecs=\"av01\"", ""),
+            ("video/webm; codecs=\"vp09.02.51.10.01.09.16.09.00\"", "probably"),
+            ("video/webm; codecs=\"avc1.640028\"", ""),
+            ("audio/mpeg", "probably"),
+            ("audio/mpeg; codecs=\"mp4a.40.2\"", ""),
+            ("audio/ogg", "maybe"),
+            ("audio/ogg; codecs=\"vorbis\"", "probably"),
+            ("audio/webm; codecs=\"vorbis\"", "probably"),
+            ("audio/mp4; codecs=\"fLaC\"", "probably"),
+            ("audio/wav; codecs=\"1\"", "probably"),
+            ("audio/wav; codecs=\"2\"", ""),
             ("audio/webm;codecs=opus", "probably"),
             ("video/webm; codecs=\"vp9\"; width=640", "probably"),
             ("video/mp4; codecs=\"avc1.6E0028\"", ""),
-            ("video/ogg", ""),
+            ("video/ogg; codecs=\"theora\"", ""),
             ("video/webm; codecs=\"vp9\"; width=3840; height=2160; framerate=60", ""),
             ("video/webm; codecs=\"vp9\"; width=1920; height=1080; framerate=60", "probably"),
             ("video/webm; codecs=\"vp9\"; eotf=smpte2084", ""),

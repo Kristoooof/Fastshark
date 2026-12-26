@@ -51,9 +51,16 @@ jobs:
           rustup toolchain install "$RUST" --profile minimal --component clippy,rustfmt
           rustup default "$RUST"
           if [ "${{ matrix.name }}" = macos ]; then rustup target add x86_64-apple-darwin aarch64-apple-darwin; fi
+      # For the fast parts of the AV1 decoder.
+      - name: Assembler
+        run: |
+          case "${{ matrix.name }}" in
+            windows) choco install nasm -y --no-progress && echo 'C:\Program Files\NASM' >> "$GITHUB_PATH" ;;
+            macos) brew install nasm ;;
+          esac
       - name: Linux packages
         if: matrix.name == 'linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev libxkbcommon-x11-0 xvfb fonts-liberation fonts-dejavu-core
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq nasm libasound2-dev libxkbcommon-x11-0 xvfb fonts-liberation fonts-dejavu-core
       - name: Format and lints
         if: matrix.name == 'windows'
         run: |

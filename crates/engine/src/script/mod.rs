@@ -12,6 +12,7 @@ mod lists;
 mod load;
 pub use load::{Preloaded, preload};
 mod media;
+pub(crate) use media::can_play;
 mod motion;
 mod names;
 mod nodes;

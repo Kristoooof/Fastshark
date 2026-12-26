@@ -3,6 +3,7 @@
 Saját böngészőmotor Rustban. A terv és a következő lépés: `docs/TERV.md`. A dokumentáció és a felület magyar, a
 kódbeli megjegyzések angolok.
 
+- A fordításhoz NASM is kell (`apt-get install nasm`), az AV1-dekóder gyors részei miatt.
 - Fejlesztés közben: `cargo build --profile fast` (a `--release` percekig tart).
 - A böngésző saját szkriptje után (`prelude.js`): `cargo run -p fastshark-js --example contents crates/engine/src/script/prelude.js crates/engine/src/script/prelude.txt`.
 - Ellenőrzés: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.

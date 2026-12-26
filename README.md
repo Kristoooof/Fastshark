@@ -25,7 +25,7 @@ Linuxon X11 alatt szükséges a `libxkbcommon-x11-0` csomag, a hanghoz pedig a `
 
 ## Fordítás
 
-Rust 1.90 vagy újabb kell hozzá, Linuxon a `libasound2-dev` csomag is.
+Rust 1.90 vagy újabb kell hozzá, továbbá NASM (az AV1-dekóderhez), Linuxon a `libasound2-dev` csomag is.
 
 ```bash
 cargo run --profile fast

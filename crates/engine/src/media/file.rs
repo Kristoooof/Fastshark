@@ -10,6 +10,8 @@ use std::time::Duration;
 /// Bytes fetched at once, at first and later.
 const FIRST: u64 = 256 << 10;
 const PIECE: u64 = 1 << 20;
+/// Enough to have a whole page of an Ogg file in it.
+const LAST: u64 = 128 << 10;
 /// So much is fetched ahead, in time and in bytes.
 const AHEAD: i64 = 30_000_000;
 const BEHIND: i64 = 15_000_000;
@@ -98,6 +100,9 @@ fn run(player: &Filler, source: &mut Source) -> Option<()> {
     if let Reader::Mp4(r) = &mut reader {
         r.list_only = true;
     }
+    if let Reader::Music(r) = &mut reader {
+        r.set_size(source.total);
+    }
     let mut parts = Vec::new();
     reader.push(&first, &mut parts).ok()?;
     let mut at = first.len() as u64;
@@ -117,6 +122,10 @@ fn run(player: &Filler, source: &mut Source) -> Option<()> {
         reader.push(&b, &mut parts).ok()?;
     }
     let length = parts.iter().find_map(|p| if let Part::Start { duration, .. } = p { *duration } else { None });
+    let length = length.or_else(|| length_at_end(source, &reader));
+    if let Some(Part::Start { duration, .. }) = parts.iter_mut().find(|p| matches!(p, Part::Start { .. })) {
+        *duration = length;
+    }
     let index = if let Reader::Mp4(r) = &mut reader { r.take_index() } else { Vec::new() };
     if player.add(feed, parts).is_none() {
         return Some(());
@@ -126,6 +135,14 @@ fn run(player: &Filler, source: &mut Source) -> Option<()> {
     } else {
         listed(player, source, feed, index)
     }
+}
+
+/// Some files only say at their end how long they are.
+fn length_at_end(source: &mut Source, reader: &Reader) -> Option<i64> {
+    let Reader::Music(r) = reader else { return None };
+    r.length_at_end(None)?;
+    let end = source.get(source.total?.saturating_sub(LAST), LAST)?;
+    r.length_at_end(Some(&end))
 }
 
 /// How far to go, or `None` when nobody plays any more: the time to load from,
@@ -142,7 +159,7 @@ fn wait_for_need(player: &Filler, loaded: Option<i64>) -> Option<(i64, bool)> {
             Some(e) if e - now < AHEAD => return Some((e, false)),
             _ => {
                 player.forget(now - BEHIND, false);
-                std::thread::sleep(Duration::from_millis(500));
+                player.rest(Duration::from_millis(500));
             }
         }
     }
@@ -163,7 +180,7 @@ fn listed(player: &Filler, source: &mut Source, feed: u64, index: Vec<Place>) ->
                 if end.is_none() {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                player.rest(Duration::from_millis(500));
             }
         }
         let Some((time, elsewhere)) = wait_for_need(player, loaded) else { return Some(()) };
@@ -213,11 +230,13 @@ fn listed(player: &Filler, source: &mut Source, feed: u64, index: Vec<Place>) ->
 }
 
 /// Where a new part of a file in fragments begins.
-fn border(b: &[u8], webm: bool) -> Option<usize> {
-    if webm {
-        return b.windows(4).position(|w| w == [0x1F, 0x43, 0xB6, 0x75]);
+fn border(b: &[u8], reader: &Reader) -> Option<usize> {
+    match reader {
+        Reader::Webm(_) => b.windows(4).position(|w| w == [0x1F, 0x43, 0xB6, 0x75]),
+        Reader::Mp4(_) => b.windows(4).position(|w| w == b"moof").and_then(|i| i.checked_sub(4)),
+        // Finds it itself.
+        Reader::Music(_) => Some(0),
     }
-    b.windows(4).position(|w| w == b"moof").and_then(|i| i.checked_sub(4))
 }
 
 /// A file that has to be read in order.
@@ -229,7 +248,9 @@ fn stream(
     mut at: u64,
     length: Option<i64>,
 ) -> Option<()> {
-    let webm = matches!(reader, Reader::Webm(_));
+    let is_music = matches!(reader, Reader::Music(_));
+    // Where to go on reading until, because a jump landed too early.
+    let mut target = None;
     let mut loaded = Some(0);
     let mut done = false;
     loop {
@@ -239,22 +260,29 @@ fn stream(
                 if end.is_none() {
                     break Some((now, true));
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                player.rest(Duration::from_millis(500));
             }
+        } else if let Some(t) = target.filter(|t| loaded.is_none_or(|l| l < *t)) {
+            player.need().map(|_| (t, false))
         } else {
+            target = None;
             wait_for_need(player, loaded)
         };
         let Some((time, elsewhere)) = need else { return Some(()) };
-        if elsewhere && (time > 2_000_000 || done) {
+        if elsewhere && (time > 2_000_000 || done || loaded.is_none_or(|l| l > 2_000_000)) {
             player.finish(false);
             player.forget(0, true);
             // Guess the place from the time, and go back until it is before it.
             let share = length.map_or(0.0, |l| time as f64 / l.max(1) as f64).clamp(0.0, 1.0);
             let mut guess = (source.size().min(1 << 40) as f64 * share) as u64;
-            guess = guess.saturating_sub(PIECE);
+            // Sound takes much less room than pictures.
+            let step = if is_music { PIECE / 16 } else { PIECE };
+            guess = guess.saturating_sub(step);
+            let mut tries = 0;
             loop {
+                tries += 1;
                 let b = source.get(guess, PIECE)?;
-                let Some(i) = border(&b, webm) else {
+                let Some(i) = border(&b, &reader) else {
                     if guess == 0 {
                         return None;
                     }
@@ -264,16 +292,33 @@ fn stream(
                 at = guess + i as u64;
                 match &mut reader {
                     Reader::Mp4(r) => r.jump(at),
+                    Reader::Music(r) => r.jump(at),
                     r => r.reset(),
                 }
                 let mut parts = Vec::new();
                 reader.push(&b[i..], &mut parts).ok()?;
                 at += (b.len() - i) as u64;
-                let first = parts.iter().find_map(|p| if let Part::Sample(s) = p { Some(s.pts) } else { None });
+                let times = |p: &Part| if let Part::Sample(s) = p { Some(s.pts) } else { None };
+                let first = parts.iter().find_map(times);
                 if guess > 0 && first.is_none_or(|f| f > time) {
-                    guess = guess.saturating_sub(2 * PIECE);
+                    guess = guess.saturating_sub(2 * step * tries);
                     continue;
                 }
+                let last = parts.iter().rev().find_map(times);
+                // Much too early: as much further as this piece was long.
+                if let (Some(f), Some(l)) = (first, last)
+                    && l + 5_000_000 < time
+                    && l > f
+                    && tries < 8
+                {
+                    let more = (b.len() as f64 * (time - l) as f64 / (l - f) as f64) as u64;
+                    let next = (guess + PIECE).saturating_add(more).saturating_sub(step);
+                    if next > guess && next < source.size() {
+                        guess = next;
+                        continue;
+                    }
+                }
+                (loaded, target) = (last, Some(time));
                 player.add(feed, parts)?;
                 break;
             }
@@ -293,6 +338,11 @@ fn stream(
         }
         done = b.is_empty() || !ok || at >= source.size();
         if done {
+            if let Reader::Music(r) = &mut reader {
+                let mut parts = Vec::new();
+                r.finish(&mut parts);
+                player.add(feed, parts)?;
+            }
             player.finish(true);
         }
         player.tell(Event::Loaded(done));
@@ -339,16 +389,22 @@ mod tests {
         panic!("{all:?}");
     }
 
-    const FILES: [&[u8]; 3] = [
+    const FILES: [&[u8]; 8] = [
         include_bytes!("../../tests/media/frag.mp4"),
         include_bytes!("../../tests/media/whole.mp4"),
         include_bytes!("../../tests/media/clip.webm"),
+        include_bytes!("../../tests/media/av1.mp4"),
+        // Only sound from here on.
+        include_bytes!("../../tests/media/clip.mp3"),
+        include_bytes!("../../tests/media/clip.aac"),
+        include_bytes!("../../tests/media/clip.flac"),
+        include_bytes!("../../tests/media/vorbis.ogg"),
     ];
 
     #[test]
     fn films_play_in_time_to_the_end() {
         let mut all = Vec::new();
-        for file in FILES {
+        for (i, file) in FILES.into_iter().enumerate() {
             for ranges in [true, false] {
                 all.push(std::thread::spawn(move || {
                     let (p, rx, surface) = play(file, ranges);
@@ -361,6 +417,9 @@ mod tests {
                     let took = start.elapsed().as_secs_f64();
                     let s = p.snapshot();
                     assert!((0.8..1.7).contains(&took), "{took}");
+                    if i > 3 {
+                        return assert!(s.ended && p.buffered(None).len() == 1, "{i} {s:?}");
+                    }
                     assert!(s.ended && s.shown + s.dropped >= 45 && s.shown > 25, "{ranges} {s:?} {took}");
                     assert_eq!(surface.picture().map(|p| (p.width, p.height)), Some((160, 90)));
                 }));

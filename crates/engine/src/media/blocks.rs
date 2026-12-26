@@ -233,21 +233,29 @@ mod tests {
 
     #[test]
     fn blocks_come_back() {
-        let l = Layout::from_size_align(1 << 20, 8).expect("layout");
+        // A size that no film of another test has. They may also be using the
+        // blocks at the same moment, and then these are not kept.
+        let l = Layout::from_size_align((1 << 20) + 48, 8).expect("layout");
         let playing = Playing::new();
         // SAFETY: used as an allocator should be.
-        unsafe {
+        let same = (0..50).filter(|_| unsafe {
             let a = Blocks.alloc(l);
             a.write_bytes(7, l.size());
             Blocks.dealloc(a, l);
             let b = Blocks.alloc_zeroed(l);
-            assert_eq!((a, *b, *b.add(l.size() - 1)), (b, 0, 0));
+            assert_eq!((*b, *b.add(l.size() - 1)), (0, 0));
+            Blocks.dealloc(b, l);
+            a == b
+        });
+        assert!(same.count() > 0);
+        // SAFETY: as above.
+        unsafe {
             let all: Vec<*mut u8> = (0..40).map(|_| Blocks.alloc(l)).collect();
             all.into_iter().for_each(|p| Blocks.dealloc(p, l));
             assert!(KEPT.lock().expect("lock").bytes <= LIMIT);
-            Blocks.dealloc(b, l);
         }
         drop(playing);
-        assert_eq!(KEPT.lock().expect("lock").bytes, 0);
+        release();
+        assert!(KEPT.lock().expect("lock").all.iter().all(|b| b.1 != l.size()));
     }
 }

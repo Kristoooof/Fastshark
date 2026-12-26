@@ -414,6 +414,14 @@ fn to_html(r: &Response, body: &[u8]) -> Result<(String, &'static Encoding), Err
             ),
             encoding_rs::UTF_8,
         )),
+        _ if crate::net::is_film(&r.content_type) => Ok((
+            format!(
+                "<!doctype html><title>{0}</title><body style='margin:0;background:#000;height:100vh;display:flex'>\
+                 <video src=\"{0}\" controls autoplay style='margin:auto;max-width:100%;max-height:100%'></video>",
+                escape(r.url.as_str())
+            ),
+            encoding_rs::UTF_8,
+        )),
         m if m.starts_with("text/") || m.ends_with("json") || m.ends_with("javascript") || m.ends_with("xml") => {
             let (text, encoding) = decode(body, &r.content_type);
             let html = format!(

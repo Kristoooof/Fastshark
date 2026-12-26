@@ -403,14 +403,18 @@ fn entry(mut b: Bits, id: u32) -> Result<Option<Track>, Broken> {
     b.u32()?;
     let Some((name, mut b)) = b.next() else { return Err(Broken) };
     b.take(8)?;
-    let (codec, size, setup_name): (Codec, (u32, u32), &[u8; 4]) = match &name {
-        b"avc1" | b"avc3" | b"vp09" => {
+    let (mut codec, size, setup_name): (Codec, (u32, u32), &[u8; 4]) = match &name {
+        b"avc1" | b"avc3" | b"vp09" | b"av01" => {
             b.take(16)?;
             let size = (b.u16()?.into(), b.u16()?.into());
             b.take(50)?;
-            if &name == b"vp09" { (Codec::Vp9, size, b"vpcC") } else { (Codec::H264, size, b"avcC") }
+            match &name {
+                b"vp09" => (Codec::Vp9, size, b"vpcC"),
+                b"av01" => (Codec::Av1, size, b"av1C"),
+                _ => (Codec::H264, size, b"avcC"),
+            }
         }
-        b"mp4a" | b"Opus" => {
+        b"mp4a" | b"Opus" | b"fLaC" => {
             let version = b.u16()?;
             b.take(6)?;
             let channels = b.u16()?;
@@ -423,7 +427,11 @@ fn entry(mut b: Bits, id: u32) -> Result<Option<Track>, Broken> {
                 _ => 0,
             })?;
             let size = (rate, channels.into());
-            if &name == b"Opus" { (Codec::Opus, size, b"dOps") } else { (Codec::Aac, size, b"esds") }
+            match &name {
+                b"Opus" => (Codec::Opus, size, b"dOps"),
+                b"fLaC" => (Codec::Flac, size, b"dfLa"),
+                _ => (Codec::Aac, size, b"esds"),
+            }
         }
         _ => return Ok(None),
     };
@@ -437,15 +445,26 @@ fn entry(mut b: Bits, id: u32) -> Result<Option<Track>, Broken> {
                 s.version()?;
                 s.take(2)?;
                 let more = s.u8()?;
-                s.take(2)?;
-                colors = Colors { matrix: Some(s.u8()?), full: more & 1 != 0 };
+                s.u8()?;
+                colors = Colors { transfer: Some(s.u8()?), matrix: Some(s.u8()?), full: more & 1 != 0 };
             }
             Bytes::new()
         }
+        // Four bytes that repeat what the film says itself.
+        (Codec::Av1, s) => s.and_then(|s| s.0.get(4..)).map_or_else(Bytes::new, Bytes::copy_from_slice),
+        // Version, and the head of the block with the description.
+        (Codec::Flac, Some(mut s)) => {
+            s.take(8)?;
+            Bytes::copy_from_slice(s.take(34)?)
+        }
         (Codec::Aac, Some(mut s)) => {
             s.version()?;
-            match aac_setup(s)? {
-                Some(s) => Bytes::copy_from_slice(s),
+            match sound_setup(s)? {
+                Some((Codec::Mp3, _)) => {
+                    codec = Codec::Mp3;
+                    Bytes::new()
+                }
+                Some((_, s)) => Bytes::copy_from_slice(s),
                 None => return Ok(None),
             }
         }
@@ -465,8 +484,9 @@ fn entry(mut b: Bits, id: u32) -> Result<Option<Track>, Broken> {
     if let Some(mut c) = b.find(b"colr")
         && let Ok(b"nclx") = c.take(4)
     {
-        c.take(4)?;
-        colors = Colors { matrix: Some(c.u16()?.min(255) as u8), full: c.u8()? & 0x80 != 0 };
+        c.take(2)?;
+        let mut next = || Ok(Some(c.u16()?.min(255) as u8));
+        colors = Colors { transfer: next()?, matrix: next()?, full: c.u8()? & 0x80 != 0 };
     }
     let mut shown = size;
     if let Some(mut p) = b.find(b"pasp") {
@@ -479,8 +499,8 @@ fn entry(mut b: Bits, id: u32) -> Result<Option<Track>, Broken> {
 }
 
 /// Finds the description of the sound among those around it. `None` if it is
-/// something else than AAC.
-fn aac_setup(b: Bits<'_>) -> Result<Option<&[u8]>, Broken> {
+/// neither AAC nor MP3.
+fn sound_setup(b: Bits<'_>) -> Result<Option<(Codec, &[u8])>, Broken> {
     fn next<'a>(b: &mut Bits<'a>) -> Result<(u8, Bits<'a>), Broken> {
         let tag = b.u8()?;
         let mut n = 0usize;
@@ -510,11 +530,14 @@ fn aac_setup(b: Bits<'_>) -> Result<Option<&[u8]>, Broken> {
     let (4, mut config) = next(&mut es)? else { return Err(Broken) };
     let kind = config.u8()?;
     config.take(12)?;
+    if matches!(kind, 0x69 | 0x6B) {
+        return Ok(Some((Codec::Mp3, &[])));
+    }
     if !matches!(kind, 0x40 | 0x66 | 0x67 | 0x68) {
         return Ok(None);
     }
     let (5, setup) = next(&mut config)? else { return Err(Broken) };
-    Ok(Some(setup.0))
+    Ok(Some((Codec::Aac, setup.0)))
 }
 
 /// Samples of a file that lists them all at the beginning.

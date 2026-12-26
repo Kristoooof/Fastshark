@@ -494,7 +494,10 @@ impl Net {
                 brake: Brake::default(),
                 rest: Default::default(),
             };
+            // Whoever plays it fetches it, piece by piece.
+            let is_film = r.kind == Kind::Document && status < 400 && is_film(&content_type);
             let body = match peek.filter(|_| status == 200) {
+                _ if is_film => Ok(Vec::new()),
                 Some(peek) => read_watched(body, |start| peek(&url, &content_type, start)),
                 None => read(body),
             }?;
@@ -506,6 +509,7 @@ impl Net {
                 && status == 200
                 && p.store
                 && useful
+                && !is_film
             {
                 cache.put(site, url.as_str(), &e);
             }
@@ -1202,6 +1206,11 @@ fn referer(from: &Url, to: &Url, policy: ReferrerPolicy) -> Option<String> {
     }
 }
 
+/// A film or a sound that can be played here.
+pub(crate) fn is_film(content_type: &str) -> bool {
+    !crate::script::can_play(content_type).is_empty()
+}
+
 fn is_file(content_type: &str, disposition: &str, status: u16) -> bool {
     let mime = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
     let shown = mime.is_empty()
@@ -1212,7 +1221,8 @@ fn is_file(content_type: &str, disposition: &str, status: u16) -> bool {
         )
         || mime.ends_with("+xml")
         || mime.ends_with("+json")
-        || matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp");
+        || matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp")
+        || is_film(content_type);
     let attachment = disposition.trim_start().to_ascii_lowercase().starts_with("attachment");
     status < 400 && (attachment || !shown)
 }
@@ -1250,16 +1260,26 @@ fn file(url: &Url) -> Result<Response, String> {
     if !f.metadata().is_ok_and(|m| m.is_file()) {
         return Err(format!("{}: nem fájl", path.display()));
     }
-    let mut body = Vec::new();
-    f.take(MAX_BODY).read_to_end(&mut body).map_err(|e| e.to_string())?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
     let content_type = match ext.as_str() {
         "html" | "htm" | "xhtml" => "text/html",
         "css" => "text/css",
         "png" | "jpg" | "jpeg" | "gif" | "webp" => "image/*",
         "txt" | "md" | "rs" | "toml" | "json" | "js" | "xml" | "log" | "csv" => "text/plain",
+        "mp4" | "m4v" => "video/mp4",
+        "m4a" => "audio/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        "aac" => "audio/aac",
         _ => "application/octet-stream",
     };
+    let mut body = Vec::new();
+    if !is_film(content_type) {
+        f.take(MAX_BODY).read_to_end(&mut body).map_err(|e| e.to_string())?;
+    }
     Ok(Response {
         url: url.clone(),
         posted: false,
@@ -1375,5 +1395,7 @@ mod tests {
         assert!(!is_file("text/html; charset=utf-8", "", 200) && !is_file("image/png", "inline", 200));
         assert!(is_file("application/zip", "", 200) && is_file("text/html", "attachment; filename=a", 200));
         assert!(!is_file("application/octet-stream", "", 404));
+        assert!(!is_file("video/mp4", "", 206) && is_file("video/x-msvideo", "", 200));
+        assert!(is_file("audio/mpeg", "attachment", 200));
     }
 }

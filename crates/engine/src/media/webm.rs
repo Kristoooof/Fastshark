@@ -26,6 +26,7 @@ mod id {
     pub const COLOUR: u32 = 0x55B0;
     pub const MATRIX: u32 = 0x55B1;
     pub const RANGE: u32 = 0x55B9;
+    pub const TRANSFER: u32 = 0x55BA;
     pub const AUDIO: u32 = 0xE1;
     pub const RATE: u32 = 0xB5;
     pub const CHANNELS: u32 = 0x9F;
@@ -220,6 +221,10 @@ impl Reader {
                 Some(b"V_MPEG4/ISO/AVC") => Codec::H264,
                 Some(b"A_OPUS") => Codec::Opus,
                 Some(b"A_AAC") => Codec::Aac,
+                Some(b"V_AV1") => Codec::Av1,
+                Some(b"A_VORBIS") => Codec::Vorbis,
+                Some(b"A_FLAC") => Codec::Flac,
+                Some(b"A_MPEG/L3") => Codec::Mp3,
                 _ => continue,
             };
             let id = number(b, id::NUMBER).ok_or(Broken)?;
@@ -231,6 +236,7 @@ impl Reader {
                 shown = Some(other).filter(|s| s.0 > 0 && s.1 > 0 && number(&v, id::SHOWN_UNIT).unwrap_or(0) == 0);
                 if let Some(c) = find(&v, id::COLOUR) {
                     colors.matrix = number(&c, id::MATRIX).map(|m| m.min(255) as u8);
+                    colors.transfer = number(&c, id::TRANSFER).map(|m| m.min(255) as u8);
                     colors.full = number(&c, id::RANGE) == Some(2);
                 }
             }
@@ -240,7 +246,13 @@ impl Reader {
             }
             let usual = number(b, id::USUAL_DURATION).map_or(0, |n| (n / 1000).min(10_000_000) as i64);
             self.tracks.push(Info { id, codec, usual, held: None });
-            let setup = find(b, id::PRIVATE).unwrap_or_default().into();
+            let mut setup: Bytes = find(b, id::PRIVATE).unwrap_or_default().into();
+            // Only the part that describes the sound or the pictures.
+            match codec {
+                Codec::Av1 => setup = setup.slice(4.min(setup.len())..),
+                Codec::Flac => setup = setup.slice(8.min(setup.len())..),
+                _ => {}
+            }
             tracks.push(Track { id, codec, setup, size, shown: shown.unwrap_or(size), colors });
         }
         if tracks.is_empty() {

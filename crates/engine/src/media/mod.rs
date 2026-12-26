@@ -7,7 +7,9 @@ pub mod blocks;
 pub mod codec;
 pub mod draw;
 pub mod file;
+pub mod hdr;
 pub mod mp4;
+pub mod music;
 pub mod player;
 pub mod sound;
 pub mod track;
@@ -19,13 +21,18 @@ use bytes::Bytes;
 pub enum Codec {
     H264,
     Vp9,
+    Av1,
     Aac,
     Opus,
+    Mp3,
+    Flac,
+    Vorbis,
+    Pcm,
 }
 
 impl Codec {
     pub fn is_video(self) -> bool {
-        matches!(self, Codec::H264 | Codec::Vp9)
+        matches!(self, Codec::H264 | Codec::Vp9 | Codec::Av1)
     }
 }
 
@@ -34,6 +41,8 @@ impl Codec {
 pub struct Colors {
     /// `matrix_coefficients` as all standards number them; 2 is unknown.
     pub matrix: Option<u8>,
+    /// `transfer_characteristics`: 16 and 18 are much brighter than a page.
+    pub transfer: Option<u8>,
     /// Black is 0 and not 16.
     pub full: bool,
 }
@@ -88,6 +97,7 @@ fn micros(t: i64, scale: u32) -> i64 {
 pub enum Reader {
     Mp4(mp4::Reader),
     Webm(webm::Reader),
+    Music(music::Reader),
 }
 
 impl Reader {
@@ -96,7 +106,7 @@ impl Reader {
         match first {
             [0x1A, 0x45, 0xDF, 0xA3, ..] => Some(Reader::Webm(Default::default())),
             [_, _, _, _, b'f', b't', b'y', b'p', ..] => Some(Reader::Mp4(Default::default())),
-            _ => None,
+            _ => music::Reader::detect(first).map(Reader::Music),
         }
     }
 
@@ -104,6 +114,7 @@ impl Reader {
         match self {
             Reader::Mp4(r) => r.push(bytes, out),
             Reader::Webm(r) => r.push(bytes, out),
+            Reader::Music(r) => r.push(bytes, out),
         }
     }
 
@@ -112,6 +123,7 @@ impl Reader {
         match self {
             Reader::Mp4(r) => r.reset(),
             Reader::Webm(r) => r.reset(),
+            Reader::Music(r) => r.jump(0),
         }
     }
 }

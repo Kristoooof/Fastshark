@@ -104,6 +104,7 @@ fn draw_any(p: &Picture, to: Rect, clip: Rect, (pixels, width): (&mut [u32], usi
     let (cw, ch) = (p.width.div_ceil(1 << p.shared.0), p.height.div_ceil(1 << p.shared.1));
     let columns = [p.width, cw].map(|size| Steps::new(area.x0 - to.x0, area.x1 - to.x0, w, size));
     let ([fy, fr, fgu, fgv, fb], black) = factors(p);
+    let bright = super::hdr::Map::of(p.colors.transfer);
     let mut lines = [vec![0u16; n], vec![0; n], vec![0; n]];
     let mut mixed = Vec::with_capacity(p.width + 2);
     let mut last = None;
@@ -127,6 +128,9 @@ fn draw_any(p: &Picture, to: Rect, clip: Rect, (pixels, width): (&mut [u32], usi
             let g = ((y - u * fgu - v * fgv) >> 13).clamp(0, 255) as u32;
             let b = ((y + u * fb) >> 13).clamp(0, 255) as u32;
             *o = alpha | r << 16 | g << 8 | b;
+        }
+        if let Some(m) = bright {
+            m.apply(out);
         }
     }
 }

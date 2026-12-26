@@ -901,6 +901,14 @@ impl Filler {
         Some((now, end, seeking))
     }
 
+    /// Waits, but not when somebody jumps.
+    pub fn rest(&self, time: Duration) {
+        let Some(s) = self.0.upgrade() else { return };
+        let state = lock(&s.state);
+        let turn = state.video_turn;
+        drop(s.wake.wait_timeout_while(state, time, |s| !s.quit && s.video_turn == turn));
+    }
+
     /// Lets go of what was played, and of everything on a jump.
     pub fn forget(&self, before: i64, all: bool) {
         let Some(s) = self.0.upgrade() else { return };

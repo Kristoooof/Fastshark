@@ -1808,6 +1808,14 @@ impl Tab {
             (self.films, self.places, self.counted) = (seen.films, seen.frames, elsewhere);
         } else {
             self.counted |= elsewhere;
+            // A film that is new here, for example in a frame.
+            for f in seen.films {
+                if !self.films.iter().any(|o| o.intersect(f) == f) {
+                    self.films.push(f);
+                }
+            }
+            // Of those that move nothing is left where they were.
+            self.dirty |= self.films.len() > 100;
             // Something is somewhere else now, or new.
             let same = |p: &paint::Place| {
                 let old = self.places.iter().find(|o| o.number == p.number);
