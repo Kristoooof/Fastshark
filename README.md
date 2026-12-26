@@ -2,7 +2,7 @@
 
 Kis memóriaigényű böngésző saját, Rustban írt motorral. Nem Chromium-, WebKit- vagy Gecko-alapú.
 
-**Állapot: 0.12.0.** Modern CSS-t, webbetűket, SVG-t és képeket jelenít meg, és **saját motorral futtat
+**Állapot: 0.12.1.** Modern CSS-t, webbetűket, SVG-t és képeket jelenít meg, és **saját motorral futtat
 JavaScriptet** (nincs benne V8, SpiderMonkey vagy QuickJS). Be lehet vele jelentkezni, letölteni, könyvjelzőt menteni, az
 oldalon keresni és szöveget másolni. Nagy webalkalmazások is futnak benne: a **YouTube kezdőlapja betöltődik és
 kereshető**. Videót és hangot is lejátszik (H.264, VP9, AV1, HDR; AAC, Opus, MP3, FLAC, Vorbis), a mezőket, fájlfeltöltést és a jobb gombos menüt is ismeri. Minden webhely külön, korlátozott jogú folyamatban fut: ha az egyik

@@ -469,10 +469,43 @@ impl Builder<'_> {
         out: &mut Vec<Piece>,
     ) {
         self.pseudo(id, Pseudo::Before, open, out);
+        let mut parts = Vec::new();
         for c in self.styles.flat.children(self.doc, id) {
-            self.child(c, style, open, out);
+            if self.is_shown_part(c) {
+                parts.push(c);
+            } else if parts.is_empty() || !self.doc.text(c).is_some_and(is_blank) {
+                self.missing_table(id, style, &mut parts, open, out);
+                self.child(c, style, open, out);
+            }
         }
+        self.missing_table(id, style, &mut parts, open, out);
         self.pseudo(id, Pseudo::After, open, out);
+    }
+
+    fn is_shown_part(&self, c: NodeId) -> bool {
+        use Display::*;
+        self.styles.get(c).is_some_and(|s| matches!(s.display, TableRowGroup | TableRow | TableCell))
+    }
+
+    /// Rows and cells that are in no table get one of their own.
+    fn missing_table(
+        &self,
+        id: NodeId,
+        style: &Arc<ComputedStyle>,
+        parts: &mut Vec<NodeId>,
+        open: &[(NodeId, Arc<ComputedStyle>)],
+        out: &mut Vec<Piece>,
+    ) {
+        if parts.is_empty() {
+            return;
+        }
+        let mut s = style.child();
+        s.display = if open.is_empty() { Display::Table } else { Display::InlineTable };
+        let s = Arc::new(s);
+        let mut t = Table { captions: Vec::new(), rows: Vec::new() };
+        self.collect_rows_of(id, &s, std::mem::take(parts), &mut t);
+        let b = BoxNode { anonymous: true, ..BoxNode::new(id, &s, BoxKind::Table(t)) };
+        self.push_box(Arc::new(b), open, out);
     }
 
     /// One node in a box with this style.
@@ -617,10 +650,14 @@ impl Builder<'_> {
     }
 
     fn collect_rows(&self, id: NodeId, style: &Arc<ComputedStyle>, t: &mut Table) {
+        self.collect_rows_of(id, style, self.styles.flat.children(self.doc, id).collect(), t);
+    }
+
+    fn collect_rows_of(&self, id: NodeId, style: &Arc<ComputedStyle>, nodes: Vec<NodeId>, t: &mut Table) {
         // Cells directly inside a table share one anonymous row.
         let mut loose = false;
         let mut others = Vec::new();
-        for c in self.styles.flat.children(self.doc, id).map(Some).chain([None]) {
+        for c in nodes.into_iter().map(Some).chain([None]) {
             if let Some(c) = c.filter(|c| !self.is_table_part(*c)) {
                 others.push(c);
                 continue;

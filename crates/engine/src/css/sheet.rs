@@ -537,6 +537,27 @@ fn keyframes(body: &str) -> Keyframes {
     out
 }
 
+/// The value with whole addresses in each `url()`, if there is any.
+fn with_whole_urls(value: &str, base: &Url) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(at) = rest.find("url(") {
+        let (before, after) = rest.split_at(at + 4);
+        out.push_str(before);
+        let after = after.trim_start();
+        let quote = after.chars().next().filter(|c| matches!(c, '"' | '\''));
+        let inside = &after[quote.map_or(0, char::len_utf8)..];
+        let end = inside.find(quote.unwrap_or(')')).unwrap_or(inside.len());
+        let (url, tail) = (inside[..end].trim(), &inside[end..]);
+        let is_whole = url.starts_with(['#', '\\']) || url.starts_with("data:") || url.is_empty();
+        let new = if is_whole { None } else { base.join(url).ok() };
+        out.extend(quote);
+        out.push_str(new.as_ref().map_or(url, Url::as_str));
+        rest = tail;
+    }
+    (!out.is_empty()).then(|| out + rest)
+}
+
 /// Whether units such as `cqw` are used.
 fn measures(src: &str) -> bool {
     let is_unit = |at: usize| {
@@ -703,6 +724,17 @@ impl Stylesheet {
 
     fn resolve_urls(&mut self, base: &Url) {
         for d in self.rules.iter_mut().flat_map(|r| &mut r.declarations) {
+            // Nobody will know later where these came from.
+            if let Property::Custom(_, v) = &mut d.property
+                && let Some(new) = with_whole_urls(v, base)
+            {
+                *v = new.into();
+            }
+            if let Property::Unresolved(_, v) = &mut d.property
+                && let Some(new) = with_whole_urls(v, base)
+            {
+                *v = new.into();
+            }
             if let Property::Layers { part: Part::Images(images), .. } = &mut d.property {
                 for i in images {
                     if let Image::Url(u) = i

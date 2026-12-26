@@ -494,6 +494,21 @@ Chromiuméval. A mérés után további kb. 10% jött le a YouTube fő szálár�
 - **Javított régi hibák:** a szkriptes oldal első képe után érkező háttérképek és ikonok nem rajzolódtak ki; a `<html>` oldalsó margója
   hiányzott; Ctrl-lal lenyomott billentyűk nem jutottak el az oldalhoz; a videó egy ugyanolyan webhelyű keretben nem frissült.
 
+### 9/h. Valódi oldalak a Chromium mellett – 0.12.1
+
+Nyolc élő oldalt (nodejs.org, pub.dev, crates.io, hex.pm, Packagist, RubyGems, GitLab, NuGet) vetettünk össze képről képre. Ez olcsó és sok
+hibát mutat meg, ezért minden kiadás előtt érdemes megismételni.
+
+- **Vue-val készült oldalak:** a figyelők (`IntersectionObserver`, `MutationObserver` és még 40 osztály) nem mondták meg a nevüket
+  (`Symbol.toStringTag`), ezért a keretrendszer becsomagolta és elrontotta őket. A GitLab fájllistája emiatt maradt üres.
+- **Táblázatok:** a `display: table` nem táblázatos gyerekei közös cellába kerülnek, a táblázaton kívüli cellák pedig saját táblázatot kapnak.
+  A NuGet oldala enélkül teljesen üres volt.
+- **SVG:** `viewBox` nélkül nem nagyítódik a dobozzal. **Aláhúzás:** szín, stílus, vastagság, távolság.
+- **Egyebek:** `-webkit-text-fill-color`; `groove` és `ridge` keret, a fény és az árnyék színei; a listajelek helye; `ch`; a változókban álló
+  `url()` a saját stíluslapjához képest számít; a mezők szövege nem lóg a belső margóra; `@scope`; `cqw` és társai; vízszintes görgetés.
+- **Kezelés:** HTTP-jelszóablak, fájlok behúzása az oldalra.
+- **Hátravan ebből:** az SVG-képekben lévő szöveg (például a jelvényeken) nem látszik.
+
 ### 10. Videó II.: minden formátum ✔ (0.12.0), VP8 nélkül
 AV1, 10 bites VP9 és HDR (a képernyőhöz igazított színekkel), MP3, FLAC, WAV és Ogg (Opus, Vorbis).
 **Feltétel:** minden formátum próbafájlja végigmegy és tekerhető, a hibás fájlok próbája egyiknél sem okoz összeomlást, és
@@ -514,7 +529,7 @@ Web Audio (`AudioContext`, a gyakori csomópontok), felirat a `<track>` elemből
 lapváltás után is játszik.
 
 ### 13. CSS I.: ami a legtöbb oldalon számít – nagyrészt kész (0.12.0)
-Hátravan: `@scope`, `border-image`, `scroll-snap`, vízszintes görgetés, a tartály egységei (`cqw` és társai).
+Hátravan: `border-image`, `scroll-snap`.
 
 Egymásba ágyazott szabályok (`&`), `@container`, `@scope`, `:active`, `outline`, `text-shadow`, `cursor`, `user-select`,
 `mix-blend-mode`, `isolation`, `backdrop-filter`, egy képként áttetsző dobozok, `border-image`, `background-attachment`, `animation-play-state`,
@@ -527,7 +542,7 @@ Többhasábos szöveg, függőleges írás, `subgrid`, 3D-s `transform`, `::firs
 **Feltétel:** mindegyikhez tartozik próbaoldal, amely 1%-on belül egyezik a Chromiummal.
 
 ### 15. Hétköznapi használat I.: űrlapok és lapok – nagyrészt kész (0.12.0)
-Hátravan: HTTP-jelszóablak, folytatható letöltés, fájlok behúzása az oldalra.
+Hátravan: folytatható letöltés.
 
 Rendes lenyíló lista, kijelölés egérrel a mezőkben, fájlfeltöltés, dátum- és színválasztó, jobb gombos menü, lapok húzása, a legutóbbi
 lapok visszaállítása, HTTP-jelszóablak, folytatható letöltés.
@@ -558,14 +573,12 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 
 **YouTube:** a rendes videó kb. 41 másodperc után hibát dobhat (lásd a 9/f részt); a `--compat` kapcsolóval újra ki kell próbálni.
 
-**Megjelenítés:** a túl széles oldal vízszintesen nem görgethető; nincs `@scope`, `border-image`, `scroll-snap`, függőleges írás és
-3D-s átalakítás. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
+**Megjelenítés:** nincs `border-image`, `scroll-snap`, függőleges írás és 3D-s átalakítás; az SVG-képekben a szöveg nem látszik. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
 
 **Videó és hang:** nincs VP8 és hardveres dekódolás, ezért 4K-s és 60 képes 1440p-s filmet nem kér a YouTube-tól. Nincs kép a képben,
 hangeszköz-választás, `AudioWorklet` és másolásvédett tartalom. A képernyőt lejátszás közben csak Windowson tartja ébren.
 
-**Kezelés:** nincs HTTP-jelszóablak; a letöltés nem folytatható megszakadás után; fájlt csak a fájlválasztóval lehet átadni, behúzással
-nem; külön elindított második ablak nem menti a sütiket.
+**Kezelés:** a letöltés nem folytatható megszakadás után; külön elindított második ablak nem menti a sütiket.
 
 **Szkriptek:** nincs WebGL, `SharedWorker`, `transferControlToOffscreen`, szerkeszthető oldalrész (`contenteditable`), WasmGC, és a
 `window.open` nem ad vissza ablakot; más webhelyről engedéllyel (`crossorigin`) kért kép is lezárja a rajzvásznat; az `Intl`

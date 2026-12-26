@@ -1,6 +1,6 @@
 {
   "most": 15,
-  "dolog": "0.12.0 kiadása: formátumok, űrlapok, fájlfeltöltés, menü, hasábok",
+  "dolog": "0.12.1: valódi oldalak a Chromium mellett, vízszintes görgetés, jelszóablak",
   "lepesek": [
     {
       "nev": "Alap",
@@ -70,17 +70,17 @@
     {
       "nev": "CSS I.",
       "suly": 9,
-      "kesz": 85
+      "kesz": 93
     },
     {
       "nev": "CSS II.",
       "suly": 7,
-      "kesz": 20
+      "kesz": 25
     },
     {
       "nev": "Hétköznapi használat I.",
       "suly": 7,
-      "kesz": 90
+      "kesz": 96
     },
     {
       "nev": "Hétköznapi használat II.",
