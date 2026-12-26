@@ -17,7 +17,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::ProcessStatus::{
-    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2, QueryWorkingSet,
 };
 use windows_sys::Win32::System::SystemServices::HEAP_OPTIMIZE_RESOURCES_INFORMATION;
 use windows_sys::Win32::System::Threading::*;
@@ -439,20 +439,42 @@ pub fn confine() -> bool {
     ok != 0 && yes != 0
 }
 
-/// Memory that belongs to a process alone, in bytes.
+/// Memory that belongs to a process alone and is in use, in bytes: the number
+/// of the task manager. What is only set aside does not count.
 pub fn memory_of(id: u32) -> Option<usize> {
-    // SAFETY: asks for a handle by number.
-    let p = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id) };
-    if p.is_null() {
-        return None;
-    }
-    let p = owned(p);
-    let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+    let open = |rights| {
+        // SAFETY: asks for a handle by number.
+        let p = unsafe { OpenProcess(rights, 0, id) };
+        (!p.is_null()).then(|| owned(p))
+    };
+    let p = open(PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let mut m = PROCESS_MEMORY_COUNTERS_EX2::default();
     let size = size_of_val(&m) as u32;
     // SAFETY: the longer structure begins like the shorter one, and the size
     // tells which one it is.
     let ok = unsafe { GetProcessMemoryInfo(raw(&p), (&raw mut m).cast::<PROCESS_MEMORY_COUNTERS>(), size) };
-    (ok != 0).then_some(m.PrivateUsage)
+    if ok != 0 && m.PrivateWorkingSetSize > 0 {
+        return Some(m.PrivateWorkingSetSize);
+    }
+    count_pages(&open(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?)
+}
+
+/// The same for systems that do not know the number.
+fn count_pages(p: &OwnedHandle) -> Option<usize> {
+    const SHARED: usize = 1 << 8;
+    let mut pages = vec![0usize; 1 << 16];
+    for _ in 0..4 {
+        let size = u32::try_from(size_of_val(&*pages)).ok()?;
+        // SAFETY: the system writes no more than fits. The first number is how
+        // many follow.
+        if unsafe { QueryWorkingSet(raw(p), pages.as_mut_ptr().cast(), size) } != 0 {
+            let count = pages[0].min(pages.len() - 1);
+            return Some(pages[1..=count].iter().filter(|e| **e & SHARED == 0).count() * 4096);
+        }
+        // Some more may come meanwhile.
+        pages.resize(pages[0].max(pages.len()) * 5 / 4 + 1, 0);
+    }
+    None
 }
 
 /// The allocator of Windows is content with little.

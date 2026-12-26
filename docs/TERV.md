@@ -584,6 +584,18 @@ A Shortsok azért mennek hibátlanul, mert rövidebbek annál a kb. 60 másodper
 - **Hordozható mód:** ha a program mellett van `fastshark-adatok` mappa, minden adat abba kerül. Az exében verzióadat és leíró
   (manifest) is van. A Windows figyelmeztetését csak digitális aláírás szüntetné meg biztosan.
 
+### 9/n. Memóriaszámok és a YouTube igazolása – 0.12.7
+
+- **Memória:** a Windowson kiírt szám a lefoglalt (commit) memória volt, benne azzal is, amihez a program még nem nyúlt. Most a
+  Feladatkezelő száma: a folyamat saját, használatban lévő memóriája (`PrivateWorkingSetSize`, régebbi rendszeren lapszámlálás).
+- **YouTube, mérés (a felhasználó engedélyével):** ugyanaz a Google-féle igazoló szkript nálunk és a Chromiumban is hibátlanul lefut, a
+  token elkészül. A Google értékelése (titkosított) nálunk 62, a Chromiumban 65 bájt. A naplóban a lejátszó minden kérésben elküldi az
+  igazolást, a kiszolgáló mégsem fogadja el.
+- **Amit a szkript keres:** futásonként véletlen mintát vesz a Chrome beépített neveiből. A Chromium 986 nevéből nálunk 531 hiányzik
+  (WebGL, SVG-szűrők, WebRTC, beszéd, érzékelők…); a `NetworkInformation` és a `SpeechSynthesisEvent` minden futásban szerepelt.
+  Valószínű ok, de nem bizonyított. Üres neveket nem teszünk be: egy név csak a valódi működéssel együtt jöhet.
+- **Nyitott eltérés:** `files`, `getClientRects()`, `dataset` és `document.fonts` nálunk nem a szabványos típusú objektum.
+
 ### 9/j. Szkriptek gyorsítása: legfeljebb a Chromium idejének 1,5-szerese – folyamatban
 
 A felhasználó ötletei nyomán, a mostani futtatási munka után:
