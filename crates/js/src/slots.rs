@@ -132,6 +132,23 @@ impl Slots {
         Slots { len: all.len() as u32, room: all.capacity() as u32, data: Data { far: all.as_mut_ptr() } }
     }
 
+    /// Copies a value to the end, or takes it from where it is.
+    ///
+    /// # Safety
+    /// `from` is a value outside of this list.
+    #[inline(always)]
+    pub(crate) unsafe fn push_from(&mut self, from: *const Value, takes: bool) {
+        if self.len == self.room {
+            self.grow((self.room as usize * 2).max(NEAR * 2));
+        }
+        // SAFETY: there is room for one more, and the caller's promise.
+        unsafe {
+            let to = self.start_mut().add(self.len as usize);
+            if takes { Value::move_to(from, to) } else { Value::copy_to(from, to) }
+        }
+        self.len += 1;
+    }
+
     #[inline(always)]
     pub fn push(&mut self, v: Value) {
         if self.len == self.room {

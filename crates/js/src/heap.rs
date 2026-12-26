@@ -262,6 +262,9 @@ pub struct Heap {
     cells: Region<Option<Cell>>,
     free_cells: Vec<u32>,
     shapes: Vec<Option<Shape>>,
+    /// Only their numbers, or `NO_SHAPE`: to ask whether one is still there
+    /// takes much less memory that way.
+    alive_shapes: Vec<u32>,
     free_shapes: Vec<u32>,
     /// The empty shape for every prototype.
     roots: HashMap<Option<Obj>, u32>,
@@ -442,6 +445,7 @@ impl Heap {
             cells: Region::new(),
             free_cells: Vec::new(),
             shapes: Vec::new(),
+            alive_shapes: Vec::new(),
             free_shapes: Vec::new(),
             roots: HashMap::default(),
             atoms,
@@ -674,7 +678,7 @@ impl Heap {
 
     /// Whether this number still means a shape.
     pub fn is_shape(&self, id: u32) -> bool {
-        self.shapes.get(shape_place(id)).is_some_and(|s| s.as_ref().is_some_and(|s| s.id == id))
+        self.alive_shapes.get(shape_place(id)) == Some(&id)
     }
 
     fn add_shape(&mut self, mut s: Shape) -> u32 {
@@ -687,6 +691,8 @@ impl Heap {
             Some(place) => *place = Some(s),
             None => self.shapes.push(Some(s)),
         }
+        self.alive_shapes.resize(self.shapes.len(), NO_SHAPE);
+        self.alive_shapes[shape_place(id)] = id;
         id
     }
 
@@ -959,6 +965,27 @@ impl Heap {
             Some(d) => d.index.contains_key(&key),
             None => self.slot_in_shape(object.shape, key).is_some(),
         }
+    }
+
+    /// The same with a value that lies somewhere else and is copied, or taken
+    /// from there if `takes` is true.
+    ///
+    /// # Safety
+    /// `from` is a value outside of the heap.
+    #[inline(always)]
+    pub(crate) unsafe fn add_from(&mut self, o: Obj, shape: u32, from: *const Value, takes: bool) -> bool {
+        if !self.is_shape(shape) {
+            return false;
+        }
+        let object = self.get_mut(o);
+        if object.is_proto || !object.extensible || object.shape == shape {
+            return false;
+        }
+        object.shape = shape;
+        // SAFETY: the caller's promise.
+        unsafe { object.slots.push_from(from, takes) };
+        self.debt += size_of::<Value>();
+        true
     }
 
     /// Adds a property the way a cached assignment did before.
@@ -1416,10 +1443,11 @@ impl Heap {
             }
         }
         for place in &mut self.shapes {
-            if let Some(s) = place.take_if(|s| !s.marked)
-                && s.id >> PLACE_BITS < LAST_USE
-            {
-                self.free_shapes.push(s.id + (1 << PLACE_BITS));
+            if let Some(s) = place.take_if(|s| !s.marked) {
+                self.alive_shapes[shape_place(s.id)] = NO_SHAPE;
+                if s.id >> PLACE_BITS < LAST_USE {
+                    self.free_shapes.push(s.id + (1 << PLACE_BITS));
+                }
             }
         }
         let shapes = &self.shapes;

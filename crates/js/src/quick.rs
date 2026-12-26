@@ -94,17 +94,12 @@ macro_rules! instructions {
             Op::GetLocalCheck(0) => get_local_check, Op::GetLocals(0, 0) => get_locals, Op::Declare(0) => declare,
             Op::GetCell(0) => get_cell, Op::GetCellCheck(0) => get_cell_check, Op::SetCell(0) => set_cell,
             Op::GetUp(0) => get_up, Op::GetUpCheck(0) => get_up_check, Op::SetUp(0) => set_up,
-            Op::GetGlobal(0) => get_global, Op::ArgsLength => args_length, Op::ArgsItem => args_item,
-            Op::GetUpFree(0) => get_up_free, Op::UnlessLocal(0, 0) => unless_local, Op::KeepLocal(0) => keep_local,
-            Op::Jump(0) => jump, Op::Loop(0) => go_round, Op::JumpIfFalse(0) => jump_if_false,
-            Op::JumpIfTrue(0) => jump_if_true, Op::AndJump(0) => and_jump, Op::OrJump(0) => or_jump,
-            Op::NullishJump(0) => nullish_jump, Op::JumpIfDefined(0) => jump_if_defined,
+            Op::GetGlobal(0) => get_global, Op::GetUpFree(0) => get_up_free, Op::UnlessLocal(0, 0) => unless_local,
+            Op::KeepLocal(0) => keep_local, Op::Jump(0) => jump, Op::Loop(0) => go_round,
+            Op::JumpIfFalse(0) => jump_if_false, Op::JumpIfTrue(0) => jump_if_true, Op::AndJump(0) => and_jump,
+            Op::OrJump(0) => or_jump, Op::NullishJump(0) => nullish_jump, Op::JumpIfDefined(0) => jump_if_defined,
             Op::JumpIfNullish(0) => jump_if_nullish, Op::JumpIfNoFunction(0) => jump_if_no_function,
-            Op::RequireObject => require_object, Op::ToKey => key_made, Op::Append => append,
-            Op::NameFunction(0) => name_function, Op::DefineProp(0) => define_prop,
-            Op::DefineMethod(0, true) => define_method, Op::CopyProps => copy_props, Op::GetPrivate => get_private,
-            Op::SetPrivate => set_private, Op::SuperBase => super_base, Op::BindThisLocal(0) => bind_this,
-            Op::TakeItems(0, 0) => take_items, Op::ToList => list_made, Op::Concat(0) => join,
+            Op::RequireObject => require_object, Op::ToKey => key_made, Op::DefineProp(0) => define_prop,
             Op::UnlessLt(0) => unless_lt, Op::UnlessLe(0) => unless_le, Op::UnlessGt(0) => unless_gt,
             Op::UnlessGe(0) => unless_ge, Op::UnlessEq(0) => unless_eq, Op::UnlessNe(0) => unless_ne,
             Op::StrictEq => strict_eq, Op::StrictNe => strict_ne, Op::Eq => loose_eq, Op::Ne => loose_ne,
@@ -112,12 +107,10 @@ macro_rules! instructions {
             Op::Mul => mul, Op::Div => div, Op::Rem => rem, Op::Neg => neg, Op::BitAnd => bit_and,
             Op::BitOr => bit_or, Op::BitXor => bit_xor, Op::BitNot => bit_not, Op::Shl => shl, Op::Shr => shr,
             Op::UShr => ushr, Op::ToNumeric => numeric, Op::StepUp(0) => step_up, Op::StepDown(0) => step_down,
-            Op::Step(0) => step, Op::Instanceof => instance_of, Op::GetProp(0) => get_prop,
-            Op::GetLocalProp(0, 0) => get_local_prop, Op::GetThisProp(0) => get_this_prop,
-            Op::GetMethod(0) => get_method, Op::GetIndex => get_index, Op::BaseKey => base_key,
-            Op::GetGlobalOrUndefined(0) => get_global_or_undefined, Op::EndFinally(0) => end_finally,
-            Op::WithFind(0) => with_find, Op::GetWith(0) => get_with, Op::Iterate => iterate,
-            Op::IterClose => iter_close, Op::Rot3 => rot3, Op::Rot4 => rot4, Op::ToNumber => numeric2,
+            Op::Step(0) => step, Op::GetProp(0) => get_prop, Op::GetLocalProp(0, 0) => get_local_prop,
+            Op::GetThisProp(0) => get_this_prop, Op::GetMethod(0) => get_method, Op::GetIndex => get_index,
+            Op::BaseKey => base_key, Op::GetGlobalOrUndefined(0) => get_global_or_undefined,
+            Op::EndFinally(0) => end_finally, Op::Rot3 => rot3, Op::Rot4 => rot4, Op::ToNumber => numeric2,
             Op::Return => give_back;
             Op::Special(Special::This) => special, Op::NewObject(0) => new_object, Op::NewArray(0) => new_array,
             Op::DeclareCell(0) => declare_cell, Op::CopyCell(0) => copy_cell, Op::SetGlobal(0) => set_global,
@@ -125,7 +118,14 @@ macro_rules! instructions {
             Op::SuperCall(0) => super_call, Op::InitFields => init_fields, Op::InitThis => init_this,
             Op::ForInNext(0) => for_in_next, Op::CallSpread => call_spread, Op::Typeof => type_of,
             Op::SetProp(0) => set_prop, Op::SetIndex => set_index, Op::In => is_in, Op::IterNext(0) => iter_next,
-            Op::New(0) => make_new, Op::Call(0) => call, Op::ReturnUndefined => give_nothing;
+            Op::New(0) => make_new, Op::Call(0) => call, Op::ReturnUndefined => give_nothing,
+            Op::ArgsLength => args_length, Op::ArgsItem => args_item, Op::Append => append,
+            Op::NameFunction(0) => name_function, Op::DefineMethod(0, true) => define_method,
+            Op::CopyProps => copy_props, Op::GetPrivate => get_private, Op::SetPrivate => set_private,
+            Op::SuperBase => super_base, Op::BindThisLocal(0) => bind_this, Op::TakeItems(0, 0) => take_items,
+            Op::ToList => list_made, Op::Concat(0) => join, Op::Instanceof => instance_of,
+            Op::WithFind(0) => with_find, Op::GetWith(0) => get_with, Op::Iterate => iterate,
+            Op::IterClose => iter_close;
             prepare, finish, finish_with, miss_prop, miss_local_prop, miss_this_prop, miss_method, other_index, set_other_index, miss_set_prop, add_other, call_rest, end_new, end_new_with, call_native, call_through, call_machine, call_bound, call_apply, ask_private, end_args, end_args_with
         }
     };
@@ -139,6 +139,7 @@ macro_rules! handlers {
             $(handlers!(apart $abi, [] $wide);)+
             $(handlers!(apart $abi, [#[cold]] $slow);)+
             /// The function that was called first has ended.
+            #[inline(never)]
             pub(super) unsafe extern $abi fn done(
                 _: *mut Vm,
                 _: *const Op,
@@ -148,7 +149,10 @@ macro_rules! handlers {
                 _: *const u32,
             ) {
             }
-            /// SAFETY: as for the others.
+            /// SAFETY: as for the others. Were it part of them, each would have
+            /// to make room for what only this one needs.
+            #[cold]
+            #[inline(never)]
             pub(super) unsafe extern $abi fn leave(
                 vm: *mut Vm,
                 ip: *const Op,
@@ -604,6 +608,9 @@ impl Now {
     unsafe fn special(&mut self) -> Then {
         unsafe {
             operands!(self, Special(s));
+            if let Special::This = s {
+                return self.copy(self.base.sub(1));
+            }
             if self.is_at_end() {
                 return Leave;
             }
@@ -1425,16 +1432,28 @@ impl Now {
     unsafe fn set_prop(&mut self) -> Then {
         unsafe {
             operands!(self, SetProp(i));
-            self.store();
-            let vm = self.vm();
-            if !vm.set_cached(self.code(), i, vm.stack.len()) {
+            let Value::Obj(o) = *self.top(2) else { return Go(by_op::miss_set_prop) };
+            // Mostly nobody wants to know the value any more.
+            let is_last = self.is_next(tag(&Op::Pop));
+            if !self.vm().set_from(self.code(), i, o, self.sp.sub(1), is_last) {
                 return Go(by_op::miss_set_prop);
+            }
+            if is_last {
+                self.sp = self.sp.sub(2);
+                self.ip = self.ip.add(1);
+                return Next;
             }
             // Below it is an object.
             self.sp = self.sp.sub(1);
             Value::move_to(self.sp, self.sp.sub(1));
-            self.without_pop()
+            Next
         }
+    }
+
+    /// Whether the next instruction is this one.
+    #[inline(always)]
+    unsafe fn is_next(&self, op: u8) -> bool {
+        unsafe { self.ip.add(1).cast::<u8>().read() == op }
     }
 
     /// If the next instruction only takes the last value away, that is done at
@@ -1442,7 +1461,7 @@ impl Now {
     #[inline(always)]
     unsafe fn without_pop(&mut self) -> Then {
         unsafe {
-            if *self.ip.add(1) == Op::Pop {
+            if self.is_next(tag(&Op::Pop)) {
                 self.forget(1);
                 self.ip = self.ip.add(1);
             }
@@ -1458,7 +1477,7 @@ impl Now {
             if !vm.set_named_plainly(code, i, o, self.top(1)) {
                 // Nobody looks at what a setter returns if the value itself is
                 // not needed any more.
-                if *self.ip.add(1) != Op::Pop || self.is_at_end() {
+                if !self.is_next(tag(&Op::Pop)) || self.is_at_end() {
                     return Leave;
                 }
                 let from = vm.look(o, code.places[i as usize].key);
@@ -2315,7 +2334,7 @@ impl Now {
     /// `f.apply(this, list)`
     unsafe fn call_apply(&mut self) -> Then {
         unsafe {
-            if *self.ip != Op::Call(2) {
+            if !matches!(*self.ip, Op::Call(2)) {
                 return Leave;
             }
             // `apply f this list`, where the first one gives way.

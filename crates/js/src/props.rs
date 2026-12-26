@@ -1414,24 +1414,41 @@ impl Vm {
     #[inline]
     pub(crate) fn set_cached(&mut self, linked: &Linked, i: u32, n: usize) -> bool {
         let Value::Obj(o) = self.stack[n - 2] else { return false };
+        let v = &raw const self.stack[n - 1];
+        // SAFETY: a value on the stack, where it stays.
+        unsafe { self.set_from(linked, i, o, v, false) }
+    }
+
+    /// The same for a value that is copied, or taken from there if `takes` is
+    /// true and it worked.
+    ///
+    /// # Safety
+    /// `from` is a value outside of the heap.
+    #[inline(always)]
+    pub(crate) unsafe fn set_from(&mut self, linked: &Linked, i: u32, o: Obj, from: *const Value, takes: bool) -> bool {
         let site = linked.places[i as usize].site.get();
         let object = self.heap.get(o);
         if object.shape != site.shape {
             return false;
         }
-        if site.holder == u32::MAX {
-            let slot = &mut self.heap.get_mut(o).slots[site.slot as usize];
-            if matches!(slot, Value::Accessor(..)) {
-                return false;
-            }
-            *slot = self.stack[n - 1].clone();
-            return true;
+        if site.holder != u32::MAX {
+            return site.epoch == self.heap.epoch
+                && site.slot as usize == object.slots.len()
+                // SAFETY: the caller's promise.
+                && unsafe { self.heap.add_from(o, site.holder, from, takes) };
         }
-        if site.epoch != self.heap.epoch || site.slot as usize != object.slots.len() {
+        let slot = &mut self.heap.get_mut(o).slots[site.slot as usize];
+        if matches!(slot, Value::Accessor(..)) {
             return false;
         }
-        let v = self.stack[n - 1].clone();
-        self.heap.add_cached(o, site.holder, v)
+        // SAFETY: the same, and `slot` is one in the heap.
+        unsafe {
+            if slot.owns() {
+                std::ptr::drop_in_place(slot);
+            }
+            if takes { Value::move_to(from, slot) } else { Value::copy_to(from, slot) }
+        }
+        true
     }
 
     /// `o.name = v` if that is only about an ordinary property. Otherwise
@@ -1771,7 +1788,8 @@ impl Vm {
         let site = linked.places[i as usize].site.get();
         let object = self.heap.get(o);
         if object.shape == site.shape && site.slot as usize == object.slots.len() {
-            return self.heap.add_cached(o, site.holder, v.clone());
+            // SAFETY: whoever calls this has it on the stack.
+            return unsafe { self.heap.add_from(o, site.holder, v, false) };
         }
         if !self.is_open(o, linked.places[i as usize].key) {
             return false;
