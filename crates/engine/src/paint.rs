@@ -15,6 +15,7 @@ use crate::effects as pixels;
 use crate::fast::HashMap;
 use crate::frame::{Shown, Surface};
 use crate::image::{Bitmap, ImageCache, ImageData};
+use crate::layout::changes::is_same_picture;
 use crate::layout::{Child, Fragment, FragmentKind, Layout, Scrolls};
 use crate::media::player::{Bar, Line, Said};
 use crate::media::{self, codec::Picture};
@@ -402,6 +403,11 @@ impl<'a> Canvas<'a> {
             return;
         }
         let layer = self.layer;
+        // From left to right all rows are the same.
+        let line: Vec<Color> = match &ink {
+            Ink::Ramp(r) if r.same_in_columns => (area.x0..area.x1).map(|x| r.at(x, area.y0)).collect(),
+            _ => Vec::new(),
+        };
         for y in area.y0..area.y1 {
             let (from, to) = whole_span(r, &radii, y);
             let (from, to) = (from.clamp(area.x0, area.x1), to.clamp(area.x0, area.x1));
@@ -432,6 +438,10 @@ impl<'a> Canvas<'a> {
                     Ink::Flat(c) if c.alpha() == 255 => part.fill(if layer { c.0 } else { c.0 & 0x00FF_FFFF }),
                     Ink::Flat(c) if c.alpha() == 0 => {}
                     Ink::Flat(c) => part.iter_mut().for_each(|p| *p = over(*p, c.0, c.alpha(), layer)),
+                    _ if !line.is_empty() => {
+                        let line = &line[(x0 - area.x0) as usize..];
+                        part.iter_mut().zip(line).for_each(|(p, c)| *p = over(*p, c.0, c.alpha(), layer));
+                    }
                     ink => part.iter_mut().zip(x0..).for_each(|(p, x)| {
                         let c = ink.at(x, y);
                         *p = over(*p, c.0, c.alpha(), layer);
@@ -954,9 +964,19 @@ struct Stashed {
     all: Vec<Kept>,
 }
 
+type Pictures = HashMap<Arc<str>, Arc<ImageData>>;
+
+/// Whether more pictures have come than those for the backgrounds and masks
+/// in this box.
+fn has_same_images(f: &Fragment, a: &Pictures, b: &Pictures) -> bool {
+    let layers = f.style.layers.iter().chain(&f.style.mask);
+    let same = |u: &Arc<str>| a.get(u).map(Arc::as_ptr) == b.get(u).map(Arc::as_ptr);
+    layers.flat_map(|l| l.urls()).all(same) && f.children.iter().all(|c| has_same_images(&c.frag, a, b))
+}
+
 struct Kept {
     frag: Arc<Fragment>,
-    images: Arc<HashMap<Arc<str>, Arc<ImageData>>>,
+    images: Arc<Pictures>,
     scale: f32,
     /// Where it begins inside of a pixel.
     part: (f32, f32),
@@ -975,10 +995,14 @@ impl Stash {
         let mut s = self.lock();
         s.round += 1;
         s.all.sort_by_key(|k| std::cmp::Reverse(k.last));
-        s.all.truncate(30);
-        let mut room = 3 * size;
+        let (mut room, mut empty) = (3 * size, 0);
         s.all.retain(|k| {
             let own = k.bitmap.get().and_then(|b| b.as_ref()).map_or(0, |b| b.pixels.len());
+            // Most are seen only once, and must not drive out the others.
+            if own == 0 {
+                empty += 1;
+                return empty <= 30;
+            }
             let fits = own <= room;
             room = room.saturating_sub(own);
             fits
@@ -1082,6 +1106,17 @@ struct Raised<'f> {
     /// Its raised descendants stand in the same list.
     flat: bool,
     round: Option<Rc<Rounded>>,
+}
+
+impl Raised<'_> {
+    /// Where a blurred box begins inside of a pixel cannot be seen. So one
+    /// that moves slowly stays the same picture.
+    fn settled(&self, scale: f32) -> Self {
+        let is_soft = |f: &Filter| matches!(f, Filter::Blur(b) if b * scale >= 2.0);
+        let is_soft = self.frag.style.filter.iter().flat_map(|l| l.iter()).any(is_soft);
+        let place = |v: f32| if is_soft { v.round() } else { v };
+        Raised { x: place(self.x), y: place(self.y), round: self.round.clone(), ..*self }
+    }
 }
 
 /// Fewer pixels than this are not worth a thread.
@@ -1586,13 +1621,15 @@ impl Pass<'_> {
     /// The same as `with_effects`, with a picture from the last time if nothing
     /// has changed in the box.
     fn kept_effects(&self, canvas: &mut Canvas, r: &Raised) {
-        let Some(stash) = self.stash else { return self.with_effects(canvas, r) };
+        let Some(stash) = self.stash else { return self.with_effects(canvas, &r.settled(self.scale)) };
         let (f, k) = (r.frag, self.scale);
+        let r = &r.settled(k);
         let part = (r.x - r.x.floor(), r.y - r.y.floor());
         let near = |a: f32, b: f32| (a - b).abs() < 0.004;
         let same = |o: &Kept| {
-            Arc::ptr_eq(&o.frag, f)
-                && Arc::ptr_eq(&o.images, &self.layout.images)
+            o.frag.node == f.node
+                && is_same_picture(&o.frag, f)
+                && (Arc::ptr_eq(&o.images, &self.layout.images) || has_same_images(f, &o.images, &self.layout.images))
                 && o.scale == k
                 && near(o.part.0, part.0)
                 && near(o.part.1, part.1)
@@ -1613,6 +1650,13 @@ impl Pass<'_> {
             return;
         };
         kept.last = round;
+        // The next layout most often has the same one, and comparing is easier then.
+        if !Arc::ptr_eq(&kept.frag, f) {
+            kept.frag = f.clone();
+        }
+        if !Arc::ptr_eq(&kept.images, &self.layout.images) {
+            kept.images = self.layout.images.clone();
+        }
         let bitmap = kept.bitmap.clone();
         // Many things are painted only once.
         let is_new = kept.first == round && bitmap.get().is_none();
@@ -1631,11 +1675,29 @@ impl Pass<'_> {
             return self.with_effects(canvas, r);
         }
         let made = bitmap.get_or_init(|| {
-            let (dx, dy) = (area.x0 as f32, area.y0 as f32);
             let pass = Pass { stash: None, port: (f32::MIN, f32::MAX), window: (0.0, 0.0), ..*self };
-            let b = layer(area, |c| {
-                let (x, y) = (part.0 - dx, part.1 - dy);
-                pass.with_effects(c, &Raised { x, y, opacity: 1.0, clip: c.clip, round: None, ..*r });
+            let (z, frag, port, flat) = (r.z, r.frag, r.port, r.flat);
+            let make = |area: Rect| {
+                layer(area, |c| {
+                    let (x, y) = (part.0 - area.x0 as f32, part.1 - area.y0 as f32);
+                    let r = Raised { z, frag, x, y, opacity: 1.0, clip: c.clip, port, flat, round: None };
+                    pass.with_effects(c, &r);
+                })
+            };
+            // The other painters wait for it meanwhile.
+            let rows = area.y1 - area.y0;
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) as i32;
+            let count = (size as i32 / BAND).clamp(1, cores);
+            let band = |i: i32| Rect { y0: area.y0 + rows * i / count, y1: area.y0 + rows * (i + 1) / count, ..area };
+            let b = std::thread::scope(|s| {
+                let rest: Vec<_> = (1..count).map(|i| (i, s.spawn(move || make(band(i))))).collect();
+                let mut b = make(band(0));
+                for (i, t) in rest {
+                    let more = t.join().unwrap_or_else(|_| make(band(i)));
+                    b.pixels.extend(more.pixels);
+                    b.height += more.height;
+                }
+                b
             });
             // Without a picture that has just been asked for it is not worth much.
             (self.images.settled() == settled).then_some(b)
@@ -3067,6 +3129,8 @@ struct Ramp {
     repeating: bool,
     /// Straight up or down.
     same_in_rows: bool,
+    /// Straight to one side.
+    same_in_columns: bool,
     stops: Vec<(f32, Color)>,
     /// The colours from the first stop to the last in small steps, and how
     /// many there are for a distance of 1. Mixing colours for every pixel
@@ -3146,8 +3210,9 @@ impl Ramp {
         }
         let origin = (r.x0, r.y0);
         let same_in_rows = matches!(kind, RampKind::Linear { dir, .. } if dir.0.abs() < 1e-6);
+        let same_in_columns = matches!(kind, RampKind::Linear { dir, .. } if dir.1.abs() < 1e-6);
         let (table, repeating) = (Vec::new(), g.repeating);
-        let mut ramp = Ramp { origin, kind, repeating, same_in_rows, stops, table, steps: 0.0 };
+        let mut ramp = Ramp { origin, kind, repeating, same_in_rows, same_in_columns, stops, table, steps: 0.0 };
         let span = ramp.stops[last].0 - ramp.stops[0].0;
         // Finer than the pixels, so that hard edges stay where they are.
         let count = (length * span * 4.0).clamp(1024.0, 16384.0);
@@ -3162,7 +3227,8 @@ impl Ramp {
     fn at(&self, x: i32, y: i32) -> Color {
         // Without a hint of a slope from rounding.
         let x = if self.same_in_rows { 0 } else { x - self.origin.0 };
-        let (x, y) = (x as f32 + 0.5, (y - self.origin.1) as f32 + 0.5);
+        let y = if self.same_in_columns { 0 } else { y - self.origin.1 };
+        let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
         let mut t = match &self.kind {
             RampKind::Linear { dir, start, length } => (x * dir.0 + y * dir.1 - start) / length,
             RampKind::Radial { center, radius } => {

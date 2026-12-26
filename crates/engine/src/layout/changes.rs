@@ -129,6 +129,17 @@ fn alike(a: &Fragment, b: &Fragment, canvas: Option<NodeId>) -> bool {
     }
 }
 
+/// Whether both look the same with all that is in them, wherever they are.
+pub fn is_same_picture(a: &Arc<Fragment>, b: &Arc<Fragment>) -> bool {
+    Arc::ptr_eq(a, b)
+        || alike(a, b, None)
+            && a.children.len() == b.children.len()
+            && a.children
+                .iter()
+                .zip(&b.children)
+                .all(|(c, d)| (c.x, c.y, c.frag.over) == (d.x, d.y, d.frag.over) && is_same_picture(&c.frag, &d.frag))
+}
+
 /// How far the page moves on the screen when it is scrolled, in device pixels,
 /// and what has to be drawn again after that.
 pub fn scrolled(layout: &Layout, (from, to): (f32, f32), scale: f32, scrolls: &Scrolls) -> (i32, Parts) {

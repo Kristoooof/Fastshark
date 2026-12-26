@@ -173,7 +173,10 @@ pub fn recolor(b: &mut Bitmap, f: &Filter) {
 #[inline(always)]
 pub fn mix(below: [f32; 4], above: [f32; 4], how: Blend) -> [f32; 4] {
     // `map` of arrays is not put in place by the compiler, which counts here.
-    let each = |c: [f32; 3], f: &dyn Fn(f32) -> f32| [f(c[0]), f(c[1]), f(c[2])];
+    #[inline(always)]
+    fn each(c: [f32; 3], f: impl Fn(f32) -> f32) -> [f32; 3] {
+        [f(c[0]), f(c[1]), f(c[2])]
+    }
     let ([br, bg, bb, ba], [sr, sg, sb, sa]) = (below, above);
     if how == Blend::Plus {
         return std::array::from_fn(|i| (below[i] + above[i]).min(1.0));
@@ -187,12 +190,12 @@ pub fn mix(below: [f32; 4], above: [f32; 4], how: Blend) -> [f32; 4] {
         let d = l - light(c);
         let c = [c[0] + d, c[1] + d, c[2] + d];
         let (l, n, x) = (light(c), least(c), most(c));
-        let c = if n < 0.0 { each(c, &|v| l + (v - l) * l / (l - n)) } else { c };
-        if x > 1.0 { each(c, &|v| l + (v - l) * (1.0 - l) / (x - l)) } else { c }
+        let c = if n < 0.0 { each(c, |v| l + (v - l) * l / (l - n)) } else { c };
+        if x > 1.0 { each(c, |v| l + (v - l) * (1.0 - l) / (x - l)) } else { c }
     };
     let rich = |c: [f32; 3], s: f32| {
         let (n, x) = (least(c), most(c));
-        if x > n { each(c, &|v| (v - n) * s / (x - n)) } else { [0.0; 3] }
+        if x > n { each(c, |v| (v - n) * s / (x - n)) } else { [0.0; 3] }
     };
     let hard = |b: f32, s: f32| if s <= 0.5 { 2.0 * b * s } else { b + 2.0 * s - 1.0 - b * (2.0 * s - 1.0) };
     let one = |b: f32, s: f32| match how {

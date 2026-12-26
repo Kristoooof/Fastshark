@@ -142,6 +142,10 @@ impl Fragment {
             let end = c.frag.end();
             content = (content.0.max(c.x + end.0), content.1.max(c.y + end.1));
         }
+        // Nothing gets out of a mask.
+        if style.mask.as_ref().is_some_and(|m| m.has_image()) && !is_text {
+            ink = [0.0, 0.0, w, h];
+        }
         Fragment {
             fade: 1.0,
             over: None,
