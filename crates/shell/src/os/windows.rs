@@ -310,7 +310,7 @@ fn spawn_as(program: &Path, token: Option<&OwnedHandle>) -> Result<(Child, Reade
     // The settings of the user are none of its business.
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     let mut environment: Vec<u16> = Vec::new();
-    for name in ["SystemDrive", "SystemRoot", "windir"] {
+    for name in ["SystemDrive", "SystemRoot", "windir", fastshark_engine::net::COMPATIBLE] {
         if let Some(v) = std::env::var_os(name) {
             environment.extend(name.encode_utf16().chain("=".encode_utf16()).chain(v.encode_wide()).chain([0]));
         }

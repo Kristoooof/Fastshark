@@ -554,7 +554,7 @@ impl Net {
         if url.host_str() == Some("fonts.googleapis.com") {
             // It only gives variable fonts in the small format to browsers it
             // knows, and large files for every width and weight to others.
-            set("user-agent", &format!("{} Firefox/140.0", user_agent()));
+            set("user-agent", &format!("{} {LIKE}", user_agent()));
         }
         set("cookie", &self.cookies.header(url, from).unwrap_or_default());
         set("referer", &r.referrer.and_then(|f| referer(f, url, Default::default())).unwrap_or_default());
@@ -1087,7 +1087,14 @@ fn header_bytes(v: &str) -> Vec<u8> {
     v.chars().map(|c| u8::try_from(c).ok()).collect::<Option<_>>().unwrap_or_else(|| v.into())
 }
 
+/// Set for sites that give strangers less. The name stays in there, as with
+/// all browsers that say which of the known ones they are like.
+pub const COMPATIBLE: &str = "FASTSHARK_COMPAT";
+const LIKE: &str = "Firefox/140.0";
+
 pub fn user_agent() -> String {
+    static LIKE_KNOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let is_like = *LIKE_KNOWN.get_or_init(|| std::env::var_os(COMPATIBLE).is_some());
     let os = if cfg!(target_os = "windows") {
         "Windows NT 10.0; Win64; x64"
     } else if cfg!(target_os = "macos") {
@@ -1095,7 +1102,8 @@ pub fn user_agent() -> String {
     } else {
         "X11; Linux x86_64"
     };
-    format!("Mozilla/5.0 ({os}) Fastshark/{}", env!("CARGO_PKG_VERSION"))
+    let own = format!("Fastshark/{}", env!("CARGO_PKG_VERSION"));
+    if is_like { format!("Mozilla/5.0 ({os}; rv:140.0) {own} {LIKE}") } else { format!("Mozilla/5.0 ({os}) {own}") }
 }
 
 fn start() -> Result<Transport, String> {

@@ -46,6 +46,8 @@ Kapcsolók:
   --isolate                méréskor minden fül külön folyamat, és nem osztoznak semmin
   --console                kiírja, amit az oldal szkriptjei üzennek
   --no-js                  szkriptek nélkül
+  --compat                 ismert böngészőhöz hasonlóként mutatkozik be; akkor is, ha a program
+                           fájlnevében benne van, hogy kompat
   --wait MP                képernyőkép előtt ennyi nyugalmat vár a betöltés után (0,4)
   --freeze-after MP        ennyi idő után fagy le a háttérben lévő lap (600)
   --exit-after MP          az ablak ennyi másodperc után bezárul (teszthez)
@@ -62,6 +64,7 @@ struct Args {
     profile: Option<PathBuf>,
     isolate: bool,
     self_test: bool,
+    compatible: bool,
     console: bool,
     no_scripts: bool,
     wait: Option<f32>,
@@ -97,6 +100,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--isolate" => a.isolate = true,
             "--self-test" => a.self_test = true,
             "--console" => a.console = true,
+            "--compat" => a.compatible = true,
             "--wait" => a.wait = Some(number(value()?)?),
             "--no-js" => a.no_scripts = true,
             s if s.starts_with("--") => return Err(format!("ismeretlen kapcsoló: {s}")),
@@ -127,6 +131,11 @@ fn accept_language(locale: &str) -> String {
 
 fn run() -> Result<(), String> {
     let Some(args) = parse_args()? else { return Ok(()) };
+    let name = std::env::current_exe().ok().and_then(|p| Some(p.file_stem()?.to_string_lossy().to_lowercase()));
+    if args.compatible || name.is_some_and(|n| n.contains("kompat")) {
+        // SAFETY: no other thread is running yet.
+        unsafe { std::env::set_var(fastshark_engine::net::COMPATIBLE, "1") };
+    }
     let mut engine = Engine::new(IMAGE_BUDGET);
     engine.net.language = sys_locale::get_locale().map(|l| accept_language(&l));
     let urls: Vec<Url> = args.urls.iter().map(|u| internal::address_to_url(u)).collect();

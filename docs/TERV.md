@@ -440,6 +440,40 @@ Az egész böngésző memóriája 269, 436 és 757 MB, a teljes processzorideje 
   teszi; a méretkérések (`getBoundingClientRect`, `clientWidth`) által kikényszerített stílus és elrendezés; a
   szemétgyűjtés; a függvények fordítása.
 
+### 9/f. A második mérés és a 0.11.3 kipróbálása után – 0.11.4
+
+Ugyanaz a mérés, mint a 9/e-ben, a gyorsítások után (YouTube videóoldal, Twitch, Steam átlaga, ezredmásodperc a fő szálon):
+
+| Munka | 0.11.3 | 0.11.4 eleje | Chromium | arány |
+|---|---|---|---|---|
+| Szkriptek futása | 4403 | 3678 | 947 | 3,9 |
+| Függvények fordítása | 596 | 555 | 267 | 2,1 |
+| Elrendezés | 527 | 498 | 112 | 4,4 |
+| Stílus | 523 | 474 | 143 | 3,3 |
+| Szemétgyűjtés | 416 | 365 | 61 | 6,0 |
+| Gépi kód készítése a fő szálon | 334 | 145 | 38 | 3,8 |
+
+A teljes processzoridő a YouTube videóoldalán 15,9 helyett 10,1 másodperc (Chromium: 5,5), a Steam fő szála egy szinten van a
+Chromiuméval. A mérés után további kb. 10% jött le a YouTube fő száláról.
+
+- **Kész, sebesség:** olcsó visszahívások a beépített függvényekből, közvetlen utak a gyakori műveleteknek, a nevek a
+  szövegekben is megvannak, ötször később készül gépi kód, a takarítás előre kéri a memóriát és csak a megmaradó
+  objektumokat méri, az elemző 23%-kal gyorsabb, új stíluslapnál csak az érintett elemek stílusa számolódik újra.
+- **Kész, webkomponensek (Reddit):** a kattintás, a gépelés, a fókusz és a `:hover` átér az árnyékfák határán; a begépelt
+  szöveg eseménye eddig nem jutott ki a keresőmezőből. Minden elemnek saját sora van a hívásokból, mint a
+  szabványban, így áthelyezéskor senki sem kapja meg kétszer. `<dialog>` teljesen, `commandfor`, `popoverTargetElement`.
+- **Kész, elrendezés (YouTube):** függőleges flexboxban a belső margó kimaradt a magasságból, ezért csúsztak egymásra a sorok; a
+  „…” betűnként vág; gombok szélessége; `width:100%`-os cella; a `::before` nem számít az elem méretébe; `z-index` a flexbox
+  és a rács elemein; `isolation`, `will-change`, `contain`; `mask-composite`; `background-clip` és `-origin`; színátmenetes kitöltés
+  az SVG-ben; `font-variation-settings`, `font-stretch`, optikai méret.
+- **A YouTube 41 másodperces hibája:** a lejátszó ellenőrző programja (BotGuard) nálunk hiba nélkül lefut, és ugyanakkora választ
+  ad, mint a Chromiumban; hiányzó webes felületet nem keres. Más lejátszók leírása szerint a kiszolgáló nagyjából egy perc
+  filmet ad annak, akinek a jelét nem fogadja el, aztán leáll. A kiszolgáló a Fastshark nevét nem ismeri (név és
+  verzió nélküli, „ismeretlen eszköz”). A `--compat` kapcsolóval (vagy ha a program neve kompat) az azonosítóban a saját név mellett egy
+  ismert is szerepel, ahogy a legtöbb böngészőnél; hogy ez elég-e, azt valódi gépen kell kipróbálni.
+- **Google Drive:** a H.264-es és AAC-s fájlok lejátszása, a tekerés és a beágyazott lejátszó működik; a hiba okához egy nyilvánosan
+  megosztott videó kell.
+
 ### 10. Videó II.: minden formátum
 AV1, 10 bites VP9 és HDR (a képernyőhöz igazított színekkel), MP3, FLAC, WAV és Ogg (Opus, Vorbis).
 **Feltétel:** minden formátum próbafájlja végigmegy és tekerhető, a hibás fájlok próbája egyiknél sem okoz összeomlást, és

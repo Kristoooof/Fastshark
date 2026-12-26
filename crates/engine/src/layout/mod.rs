@@ -292,6 +292,7 @@ pub struct Area {
     pub is_box: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn measure(
     f: &Fragment,
     at: (f32, f32),
