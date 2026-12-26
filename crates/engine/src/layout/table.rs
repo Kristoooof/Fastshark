@@ -264,7 +264,8 @@ impl<'a> Ctx<'a> {
                     frag: c.frag.clone(),
                 };
                 let children = f.children.iter().map(moved).collect();
-                out.frag = Arc::new(Fragment::new(f.node, &f.style, f.w, f.h, FragmentKind::Box, children));
+                let new = Fragment::new(f.node, &f.style, f.w, f.h, FragmentKind::Box, children);
+                out.frag = Arc::new(Fragment { leaks: f.leaks, ..new });
                 out.pending.iter_mut().for_each(|p| p.y += dy);
             }
             let (x, y) = (xs[s.column], ys[s.row]);

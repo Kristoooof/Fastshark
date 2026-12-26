@@ -13,6 +13,7 @@ use crate::css::values::{Lp, UnitContext};
 use crate::dom::{Document, NodeId};
 use crate::fast::{HashMap, HashSet};
 use crate::flat::Flat;
+use crate::layout::restyle::Change;
 use crate::motion::{self, Animator};
 use crate::state::State;
 use crate::text::Axes;
@@ -440,6 +441,27 @@ impl ComputedStyle {
 
     /// Whether nothing changes for children that only take over what is
     /// inherited.
+    /// Whether a box looks different at most, but has the same size and place
+    /// and the same role for others.
+    pub fn is_placed_like(&self, o: &ComputedStyle) -> bool {
+        let role = |s: &ComputedStyle| (s.transform.is_some(), s.filter.is_some(), s.opacity < 1.0);
+        let layers = match (&self.layers, &o.layers) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.is_shifted(b),
+            (a, b) => a.is_some() == b.is_some(),
+        };
+        let alike = || ComputedStyle {
+            opacity: o.opacity,
+            transform: o.transform.clone(),
+            filter: o.filter.clone(),
+            shadows: o.shadows.clone(),
+            background: o.background,
+            border_color: o.border_color,
+            layers: o.layers.clone(),
+            ..self.clone()
+        };
+        role(self) == role(o) && layers && alike() == *o
+    }
+
     fn passes_on_the_same(&self, o: &ComputedStyle) -> bool {
         let is_shown = |s: &ComputedStyle| s.display != Display::None;
         is_shown(self) && is_shown(o) && self.child() == o.child()
@@ -767,6 +789,45 @@ impl StyleTree {
                 assert_eq!(self.generated(n, p), whole.generated(n, p), "text at {}", name(n));
             }
         }
+    }
+
+    /// Goes on with what is animated, where `moved` has only seen time pass.
+    /// Returns what is different, or `None` if that takes more than exchanging
+    /// a few styles.
+    pub fn advance(&self, doc: &Document, animator: &mut Animator, moved: &[motion::Key]) -> Option<Vec<Change>> {
+        let mut out = Vec::new();
+        for key @ (id, part) in moved {
+            let old = match part {
+                Some(p) => self.pseudo(*id, *p)?,
+                None => self.get(*id)?,
+            };
+            let new = animator.again(*key)?;
+            if **old == *new.style {
+                continue;
+            }
+            let is_quiet = part.is_some()
+                || (new.quiet || old.passes_on_the_same(&new.style))
+                    && self.flat.children(doc, *id).all(|c| self.get(c).is_none_or(|s| !s.asks_parent));
+            if !is_quiet || !old.is_placed_like(&new.style) {
+                return None;
+            }
+            out.push(Change { key: *key, old: old.clone(), new: new.style });
+        }
+        Some(out)
+    }
+
+    /// Puts another style in the place of one that was there.
+    pub fn exchange(&mut self, (id, part): motion::Key, new: Arc<ComputedStyle>) {
+        match part {
+            Some(p) => drop(self.pseudo.insert((id, p), new)),
+            None => self.styles[id.0 as usize] = Some(new),
+        }
+    }
+
+    /// Whether it belongs to a pseudo-element of this one.
+    pub fn is_one_of(&self, id: NodeId, style: &Arc<ComputedStyle>) -> bool {
+        let all = [Pseudo::Before, Pseudo::After];
+        all.iter().any(|p| self.pseudo(id, *p).is_some_and(|s| Arc::ptr_eq(s, style)))
     }
 
     fn clear(&mut self, doc: &Document, id: NodeId) {

@@ -1,0 +1,106 @@
+//! Animations mostly change how something looks, not where it lies. Then only
+//! the boxes themselves and those around them are made anew, without styles and
+//! layout: a page may have to do this for every picture.
+
+use super::{Child, Fragment, Layout, room};
+use crate::dom::{Document, NodeId};
+use crate::fast::HashSet;
+use crate::motion::Key;
+use crate::style::{ComputedStyle, StyleTree};
+use std::sync::Arc;
+
+/// An element, or a pseudo-element of it, with its style before and after.
+pub struct Change {
+    pub key: Key,
+    pub old: Arc<ComputedStyle>,
+    pub new: Arc<ComputedStyle>,
+}
+
+struct Walk<'a> {
+    changes: &'a [Change],
+    styles: &'a StyleTree,
+    above: HashSet<NodeId>,
+    found: Vec<bool>,
+}
+
+impl Walk<'_> {
+    /// `Err` if this is not the right way, and `None` if nothing changes.
+    fn fragment(&mut self, f: &Arc<Fragment>) -> Result<Option<Arc<Fragment>>, ()> {
+        let own = self.changes.iter().position(|c| Arc::ptr_eq(&c.old, &f.style));
+        match own {
+            Some(i) => {
+                let c = &self.changes[i];
+                if f.leaks && c.old.opacity != c.new.opacity {
+                    return Err(());
+                }
+                self.found[i] |= f.is_box();
+            }
+            None if !self.above.contains(&f.node) => return Ok(None),
+            // It may be made from the style of the element.
+            None if f.is_box()
+                && self.changes.iter().any(|c| c.key.0 == f.node)
+                && !self.styles.is_one_of(f.node, &f.style) =>
+            {
+                return Err(());
+            }
+            None => {}
+        }
+        let children = self.children(&f.children)?;
+        if own.is_none() && children.is_none() {
+            return Ok(None);
+        }
+        let style = own.map_or(&f.style, |i| &self.changes[i].new);
+        let children = children.unwrap_or_else(|| f.children.clone());
+        let made = Fragment::new(f.node, style, f.w, f.h, f.kind.clone(), children);
+        Ok(Some(Arc::new(Fragment { fade: f.fade, leaks: f.leaks, ..made })))
+    }
+
+    fn children(&mut self, all: &[Child]) -> Result<Option<Vec<Child>>, ()> {
+        let mut out: Option<Vec<Child>> = None;
+        for (i, c) in all.iter().enumerate() {
+            if let Some(frag) = self.fragment(&c.frag)? {
+                out.get_or_insert_with(|| all.to_vec())[i].frag = frag;
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl Layout {
+    /// The same layout with a few other styles, which may only differ as
+    /// [`ComputedStyle::is_placed_like`] says. `None` if it has to be done
+    /// from the start. `styles` still has the old ones.
+    pub fn restyled(&self, doc: &Document, styles: &StyleTree, changes: &[Change]) -> Option<Layout> {
+        let mut above: HashSet<NodeId> = HashSet::default();
+        above.insert(Document::ROOT);
+        for c in changes {
+            if self.canvas.as_ref().is_some_and(|(n, _)| *n == c.key.0) {
+                return None;
+            }
+            for up in std::iter::successors(Some(c.key.0), |n| styles.flat.parent(doc, *n)) {
+                if !above.insert(up) {
+                    break;
+                }
+            }
+        }
+        let mut w = Walk { changes, styles, above, found: vec![false; changes.len()] };
+        let root = w.fragment(&self.root).ok()?.unwrap_or_else(|| self.root.clone());
+        let fixed = w.children(&self.fixed).ok()?.unwrap_or_else(|| self.fixed.clone());
+        if w.found.contains(&false) {
+            return None;
+        }
+        let (width, height) = root.content;
+        Some(Layout {
+            viewport: self.viewport,
+            root,
+            fixed,
+            width,
+            height,
+            room: room(doc, styles, width, self.viewport),
+            background: self.background,
+            canvas: self.canvas.clone(),
+            images: self.images.clone(),
+            fonts: self.fonts.clone(),
+        })
+    }
+}

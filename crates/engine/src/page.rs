@@ -196,6 +196,11 @@ pub struct View {
 }
 
 impl View {
+    /// The same page with a layout that only looks a bit different.
+    pub fn with_layout(&self, l: Layout) -> View {
+        View { layout: Arc::new(l), missing: Arc::default(), ..self.clone() }
+    }
+
     /// The words on the screen, for selecting and searching.
     pub fn text(&self, scroll: f32, scrolls: &Scrolls) -> Text {
         Text::new(&self.layout, (-crate::layout::left_of(scrolls), scroll), scrolls)

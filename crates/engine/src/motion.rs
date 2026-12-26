@@ -411,6 +411,9 @@ struct Running {
     /// Between keyframes that do not say it themselves.
     easing: Easing,
     points: Vec<Point>,
+    /// The properties that it changes little by little, with the points that
+    /// say something about them, and whether there are others.
+    fields: (Vec<(&'static Field, Vec<usize>)>, bool),
     /// The style the points were made for.
     made_for: Option<Arc<Style>>,
     /// When it started; not known before the next picture.
@@ -532,6 +535,14 @@ impl Running {
             Point { at: k.at, easing: k.easing.clone(), names, style: Arc::new(s) }
         };
         self.points = self.frames.iter().map(make).collect();
+        let sets = |f: &Field, p: &Point| p.names.iter().any(|n| covers(n, f.name));
+        let points = |f: &'static Field| {
+            let all: Vec<usize> = (0..self.points.len()).filter(|i| sets(f, &self.points[*i])).collect();
+            (!all.is_empty()).then_some((f, all))
+        };
+        let done = |n: &str| FIELDS.iter().any(|f| covers(n, f.name));
+        let others = self.points.iter().any(|p| p.names.iter().any(|n| !done(n)));
+        self.fields = (FIELDS.iter().filter_map(points).collect(), others);
     }
 
     /// Puts what it does on top of a style. Returns whether children may see
@@ -546,9 +557,8 @@ impl Running {
             }
             return FIELDS[f].inherits;
         }
-        for f in FIELDS {
-            let sets = |p: &&Point| p.names.iter().any(|n| covers(n, f.name));
-            let all: Vec<&Point> = self.points.iter().filter(sets).collect();
+        for (f, all) in &self.fields.0 {
+            let all: Vec<&Point> = all.iter().map(|i| &self.points[*i]).collect();
             let (Some(first), Some(last)) = (all.first(), all.last()) else { continue };
             inherits |= f.inherits;
             let start = (0.0, &below, &self.easing);
@@ -571,7 +581,7 @@ impl Running {
         }
         // Everything else changes at once.
         let done = |n: &str| FIELDS.iter().any(|f| covers(n, f.name));
-        if self.points.iter().any(|p| p.names.iter().any(|n| !done(n))) {
+        if self.fields.1 {
             let near = self.points.iter().min_by(|a, b| (a.at - t).abs().total_cmp(&(b.at - t).abs()));
             let frame = near.and_then(|n| self.frames.iter().find(|f| f.at == n.at));
             for (name, value) in frame.iter().flat_map(|f| &f.values).filter(|(n, _)| !done(n)) {
@@ -673,6 +683,7 @@ impl Animator {
                     timing: timing.clone(),
                     easing: easing.clone(),
                     points: Vec::new(),
+                    fields: Default::default(),
                     made_for: None,
                     start: None,
                     hold: None,
@@ -769,6 +780,7 @@ impl Animator {
                 timing,
                 easing: Easing::Linear,
                 points: vec![point(0.0, previous), point(1.0, base)],
+                fields: Default::default(),
                 made_for: None,
                 start: None,
                 hold: None,
@@ -880,6 +892,10 @@ impl Animator {
         self.all.iter().map(|(k, l)| is_endless(l).then_some(k.0)).collect()
     }
 
+    pub fn has_notices(&self) -> bool {
+        !self.notices.is_empty()
+    }
+
     pub fn take_notices(&mut self) -> Vec<Notice> {
         std::mem::take(&mut self.notices)
     }
@@ -895,6 +911,7 @@ impl Animator {
             timing,
             easing: Easing::Linear,
             points: Vec::new(),
+            fields: Default::default(),
             made_for: None,
             start: None,
             hold: None,

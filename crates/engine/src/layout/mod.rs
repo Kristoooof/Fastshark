@@ -13,6 +13,7 @@ mod flex;
 mod float;
 mod grid;
 mod inline;
+pub mod restyle;
 mod table;
 
 use crate::css::background::Layers;
@@ -75,6 +76,8 @@ pub struct Fragment {
     pub still: bool,
     /// Something inside may stay where it is while the page scrolls.
     pub sticks: bool,
+    /// Boxes elsewhere have got its opacity.
+    pub leaks: bool,
 }
 
 /// Scroll offsets of boxes inside the page.
@@ -136,7 +139,21 @@ impl Fragment {
             let end = c.frag.end();
             content = (content.0.max(c.x + end.0), content.1.max(c.y + end.1));
         }
-        Fragment { fade: 1.0, node, style: style.clone(), w, h, kind, children, ink, content, glass, still, sticks }
+        Fragment {
+            fade: 1.0,
+            node,
+            style: style.clone(),
+            w,
+            h,
+            kind,
+            children,
+            ink,
+            content,
+            glass,
+            still,
+            sticks,
+            leaks: false,
+        }
     }
 
     /// Text and anonymous boxes borrow the style of the element around them,
@@ -848,11 +865,6 @@ pub fn layout_again(
         children,
     );
     let (width, height) = wrap.content;
-    // The page hides what is too wide if `<html>` says so, or else `<body>`.
-    let hides = |tag: &str| doc.find(tag).and_then(|n| styles.get(n)).map_or((false, false), |s| (s.clip, s.scroll));
-    let (html, body) = (hides("html"), hides("body"));
-    let (clips, scrolls) = if html.0 { html } else { body };
-    let room = if clips && !scrolls { 0.0 } else { (width - viewport.width).max(0.0) };
     let mut kept = ctx.kept.take();
     kept.boxes = boxes;
     let layout = Layout {
@@ -861,13 +873,23 @@ pub fn layout_again(
         fixed,
         width,
         height,
-        room: if room < 1.0 { 0.0 } else { room },
+        room: room(doc, styles, width, viewport),
         background,
         canvas,
         images: resources.images.clone(),
         fonts: resources.fonts.clone(),
     };
     (layout, kept)
+}
+
+/// How far a page of this width can move sideways.
+fn room(doc: &Document, styles: &StyleTree, width: f32, viewport: Viewport) -> f32 {
+    // The page hides what is too wide if `<html>` says so, or else `<body>`.
+    let hides = |tag: &str| doc.find(tag).and_then(|n| styles.get(n)).map_or((false, false), |s| (s.clip, s.scroll));
+    let (html, body) = (hides("html"), hides("body"));
+    let (clips, scrolls) = if html.0 { html } else { body };
+    let room = if clips && !scrolls { 0.0 } else { (width - viewport.width).max(0.0) };
+    if room < 1.0 { 0.0 } else { room }
 }
 
 fn relative_offset(s: &ComputedStyle, w: f32, h: Option<f32>) -> (f32, f32) {
@@ -1125,13 +1147,14 @@ impl<'a> Ctx<'a> {
             mix(b, &mut inner.children, adopted);
         }
         // Who leaves a translucent box stays as translucent.
-        if s.opacity < 1.0 && !b.anonymous {
+        let leaks = s.opacity < 1.0 && !b.anonymous && !pending.is_empty();
+        if leaks {
             pending.iter_mut().for_each(|p| p.fade *= s.opacity);
         }
         let through = inner.through && h == 0.0 && !b.is_formatting_root();
         let kind = if b.anonymous { FragmentKind::Anonymous } else { FragmentKind::Box };
         Out {
-            frag: Arc::new(Fragment::new(b.node, s, w, h, kind, inner.children)),
+            frag: Arc::new(Fragment { leaks, ..Fragment::new(b.node, s, w, h, kind, inner.children) }),
             top: Margin::new(e.margin[0]).join(inner.top),
             bottom: Margin::new(e.margin[2]).join(inner.bottom),
             through,

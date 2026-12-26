@@ -122,6 +122,11 @@ pub struct Layers {
 }
 
 impl Layers {
+    /// Only the positions of the pictures may be different.
+    pub fn is_shifted(&self, o: &Layers) -> bool {
+        Layers { positions: o.positions.clone(), ..self.clone() } == *o
+    }
+
     pub fn apply(&mut self, part: &Part, u: &UnitContext) {
         match part {
             Part::Images(v) => self.images = v.clone(),

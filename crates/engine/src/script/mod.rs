@@ -524,6 +524,8 @@ pub(crate) struct World {
     came: crate::fast::HashSet<u64>,
     /// Elements with other content or attributes since the last layout.
     touched: HashSet<NodeId>,
+    /// Elements whose style was exchanged in the finished layout.
+    restyled: HashSet<NodeId>,
     /// How often somebody wanted to know the size of something since the last
     /// layout.
     asked: u32,
@@ -755,6 +757,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         below: HashMap::default(),
         came: Default::default(),
         touched: HashSet::default(),
+        restyled: HashSet::default(),
         asked: 0,
         rearranged: Default::default(),
         kept: Kept::default(),
@@ -1298,6 +1301,7 @@ impl World {
         let styles = self.styles();
         let mut stale = HashSet::default();
         let doc = &self.dom.doc;
+        self.touched.extend(self.restyled.drain());
         for n in self.touched.drain().filter(|n| (n.0 as usize) < doc.len()) {
             for up in std::iter::successors(Some(n), |n| styles.flat.parent(doc, *n)) {
                 if !stale.insert(up) {
@@ -1338,6 +1342,40 @@ impl World {
         {
             self.load(self.page.wanted(self.viewport, &s));
         }
+    }
+
+    /// Shows what is animated a bit later, if nothing else has happened and it
+    /// only looks different. Everything else takes a layout.
+    fn advance(&mut self, moved: &[crate::motion::Key]) -> bool {
+        let is_clean = self.dirty.is_clean() && !self.dirty.sheets && !self.dirty.moved && self.touched.is_empty();
+        if !is_clean || self.changed || self.sheets_changed || moved.len() > 100 || self.animator.has_notices() {
+            return false;
+        }
+        let (Some(styles), Some(view)) = (&self.styles, &self.view) else { return false };
+        let doc = &self.dom.doc;
+        let Some(changes) = styles.advance(doc, &mut self.animator, moved) else { return false };
+        if changes.is_empty() {
+            return true;
+        }
+        let Some(layout) = view.layout.restyled(doc, styles, &changes) else { return false };
+        let is_elsewhere = changes.iter().any(|c| c.old.transform != c.new.transform);
+        self.view = Some(view.with_layout(layout));
+        self.styles = None;
+        let Some(last) = &mut self.last else { return false };
+        let tree = Arc::make_mut(&mut last.styles);
+        for c in changes {
+            tree.exchange(c.key, c.new);
+            // The next layout must not use what is left of the last one there.
+            self.restyled.insert(c.key.0);
+        }
+        self.styles = Some(last.styles.clone());
+        self.boxes = None;
+        self.shown = false;
+        // Watchers do not have to hear of every step.
+        if is_elsewhere && self.ticks.0.is_multiple_of(8) {
+            self.laid += 1;
+        }
+        true
     }
 
     /// For tests: doing everything from the start must give the same.
@@ -1803,7 +1841,7 @@ fn animate(vm: &mut Vm, time: f64) {
         return;
     }
     let moved = w.animator.tick(time);
-    if !moved.is_empty() {
+    if !moved.is_empty() && !w.advance(&moved) {
         w.touched.extend(moved.iter().map(|k| k.0));
         w.dirty.moving.extend(moved);
         (w.styles, w.view, w.boxes) = (None, None, None);

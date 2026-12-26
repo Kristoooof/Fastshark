@@ -561,3 +561,59 @@ fn several_columns() {
         assert!(of(bad, &format!("{four}{deep}x<br>y<p>z")).contains("m:0,0,200,"), "{bad}");
     }
 }
+
+fn same(a: &Fragment, b: &Fragment) {
+    let all = |f: &Fragment| {
+        let style = matches!(f.kind, FragmentKind::Box).then(|| f.style.clone());
+        ((f.node, f.w, f.h, f.fade, f.ink, f.content), (f.glass, f.still, f.sticks, f.leaks), style)
+    };
+    assert_eq!(all(a), all(b));
+    assert_eq!(a.children.len(), b.children.len());
+    for (a, b) in a.children.iter().zip(&b.children) {
+        assert_eq!((a.x, a.y), (b.x, b.y));
+        same(&a.frag, &b.frag);
+    }
+}
+
+/// Whether `#x` could be changed in the finished layout. That must be the same
+/// as a layout from the start.
+fn restyles(style: &str, from: &str, to: &str) -> bool {
+    let doc = html::parse(
+        "<!doctype html><p>a<div id=o><div id=x><b>text</b><i id=q>u</i></div><div id=s>s</div></div><p>end",
+    );
+    let v = Viewport { width: 200.0, height: 100.0 };
+    let make = |s: &str| {
+        let css = format!("#o{{width:150px}} #s{{position:sticky;top:0}} #x{{{s}}} {style}");
+        let styles = style::compute(&doc, &[Arc::new(Stylesheet::parse(&css, None))], v, &Default::default());
+        let l = layout(&doc, &styles, &Resources::default(), v, &Mono);
+        (styles, l)
+    };
+    let ((styles, before), (other, after)) = (make(from), make(to));
+    let node = doc.by_id("x").unwrap();
+    let c = restyle::Change {
+        key: (node, None),
+        old: styles.get(node).unwrap().clone(),
+        new: other.get(node).unwrap().clone(),
+    };
+    assert!(c.old.is_placed_like(&c.new), "{from} {to}");
+    let Some(l) = before.restyled(&doc, &styles, &[c]) else { return false };
+    assert_eq!((l.width, l.height, l.room), (after.width, after.height, after.room));
+    same(&l.root, &after.root);
+    assert_eq!(l.fixed.len(), after.fixed.len());
+    l.fixed.iter().zip(&after.fixed).for_each(|(a, b)| same(&a.frag, &b.frag));
+    true
+}
+
+#[test]
+fn other_looks_without_layout() {
+    for style in ["", "#x{display:flex}", "#x{position:absolute;left:90px}", "#x{position:fixed}", "#x{float:left}"] {
+        assert!(restyles(style, "transform:translate(10px)", "transform:translate(500px) rotate(10deg)"), "{style}");
+        assert!(restyles(style, "opacity:.2;background:red", "opacity:.7;background:blue"), "{style}");
+        assert!(restyles(style, "filter:blur(1px)", "filter:blur(9px)"), "{style}");
+    }
+    assert!(restyles("#o{display:flex}", "transform:scale(2)", "transform:scale(3)"));
+    assert!(restyles("#o{display:grid;overflow:hidden}", "box-shadow:0 0 1px red", "box-shadow:0 0 90px red"));
+    assert!(restyles("#q{position:absolute} #x{position:relative}", "opacity:.2", "opacity:.7"));
+    // Whoever leaves the box takes its opacity along.
+    assert!(!restyles("#q{position:absolute}", "opacity:.2", "opacity:.7"));
+}
