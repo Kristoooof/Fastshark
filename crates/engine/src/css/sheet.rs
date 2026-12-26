@@ -74,6 +74,18 @@ struct Place {
     layer_name: String,
     /// The selectors of the rule it is in.
     parents: Option<Vec<String>>,
+    /// These are the roots of an `@scope`, which ends at such elements.
+    scope: Option<String>,
+}
+
+/// The selectors of a rule in an `@scope`.
+fn scoped(prelude: &str, roots: &[String], limit: &str) -> Vec<String> {
+    let mut out = nested(&prelude.replace(":scope", "&"), roots);
+    if !limit.is_empty() {
+        let ends = roots.iter().map(|r| format!("{r} :is({limit}), {r} :is({limit}) *")).collect::<Vec<_>>().join(",");
+        out.iter_mut().filter(|s| !s.contains("::")).for_each(|s| *s += &format!(":not(:where({ends}))"));
+    }
+    out
 }
 
 /// Parsed sheet, shared by every tab that uses the same bytes.
@@ -609,8 +621,11 @@ impl Stylesheet {
             match prelude.strip_prefix('@') {
                 Some(at) => self.at_rule(at, body, place, depth),
                 None => {
-                    let selectors = nested(prelude, parents);
-                    let place = Place { parents: Some(selectors), ..place.clone() };
+                    let selectors = match &place.scope {
+                        Some(limit) => scoped(prelude, parents, limit),
+                        None => nested(prelude, parents),
+                    };
+                    let place = Place { parents: Some(selectors), scope: None, ..place.clone() };
                     self.inside(body, &place, depth + 1);
                 }
             }
@@ -638,6 +653,22 @@ impl Stylesheet {
                 if supports(&parse_values(&selector_support(args))) {
                     self.inside(body, place, depth + 1);
                 }
+            }
+            "scope" => {
+                let args = args.trim();
+                let list = |s: &str| {
+                    let s = s.trim().strip_prefix('(')?;
+                    let end = scan_until(s, 0, b")");
+                    Some((s[..end].trim().to_string(), s.get(end + 1..).unwrap_or_default().trim().to_string()))
+                };
+                let (roots, rest) = list(args).unwrap_or_default();
+                if roots.is_empty() || place.parents.is_some() {
+                    return self.inside(body, place, depth + 1);
+                }
+                let limit = rest.strip_prefix("to").and_then(list).unwrap_or_default().0;
+                // They do not make a selector stronger.
+                let parents = Some(vec![format!(":where({roots})")]);
+                self.inside(body, &Place { parents, scope: Some(limit), ..place.clone() }, depth + 1);
             }
             "layer" => {
                 let args = args.trim();
