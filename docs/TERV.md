@@ -630,9 +630,16 @@ A Shortsok azért mennek hibátlanul, mert rövidebbek annál a kb. 60 másodper
 - WebGL 1 videokártya nélkül (`script/webgl.js`, csak kérésre töltődik be): a GLSL-árnyalókból a saját szkriptmotorunk kódja lesz, a
   háromszögeket mi töltjük ki. Megvan: pufferek, textúrák, kockatérkép, mélység, stencil, keverés, vágás, rajzolás textúrába,
   `OES_standard_derivatives`, `OES_element_index_uint`. A gyártó neve az igazi: „Fastshark”.
-- 53 vizsgálat egyezik a Chromiummal (`tests/scripts/webgl.js`); a three.js jelenete szemre azonos; a Google Maps térképe megjelenik.
+- 53 vizsgálat egyezik a Chromiummal (`tests/scripts/webgl.js`); a three.js jelenete szemre azonos.
 - **Lassú:** egyszerű árnyalóval 400 × 300-ban 28 ms egy kép, a three.js nagy árnyalójával ~770 ms (a `main` nem fordul gépi kódra, oka
   nyitott). Aki `failIfMajorPerformanceCaveat`-et kér, nem kap WebGL-t. Nincs: WebGL 2, élsimítás, kicsinyített textúraszintek.
+
+### 9/s. Kisebb szabványos részek – 0.13.0
+
+- Új: `document.all` tartalma, `performance.eventCounts`, `CloseWatcher`, `bitmaprenderer`, `ClipboardItem` (szöveg másolása),
+  `startViewTransition` (áttűnés nélkül, azonnal vált), `SVGAngle`, `SVGAnimatedLengthList`, néhány esemény osztálya.
+- Hiányzó név: 421, ebből 164-et mindhárom nagy böngésző ismer. Nagy csoportok: WebGPU (~45), WebRTC (~25), WebCodecs (~12),
+  Navigation API (~8, csak teljesen érdemes: a lapok a jelenlétére építenek), médiafelvétel, beszéd, WebTransport, SharedWorker.
 
 ### 9/j. Szkriptek gyorsítása: legfeljebb a Chromium idejének 1,5-szerese – folyamatban
 

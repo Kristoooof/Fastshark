@@ -158,6 +158,10 @@ eventClass('AnimationPlaybackEvent', Event, { currentTime: null, timelineTime: n
 eventClass('MediaQueryListEvent', Event, { media: '', matches: false });
 eventClass('ToggleEvent', Event, { oldState: '', newState: '' });
 eventClass('CloseEvent', Event, { wasClean: false, code: 0, reason: '' });
+eventClass('ContentVisibilityAutoStateChangeEvent', Event, { skipped: false });
+eventClass('SecurityPolicyViolationEvent', Event, { documentURI: '', referrer: '', blockedURI: '', violatedDirective: '', effectiveDirective: '', originalPolicy: '', sourceFile: '', sample: '', disposition: 'enforce', statusCode: 0, lineNumber: 0, columnNumber: 0 });
+eventClass('DeviceOrientationEvent', Event, { alpha: null, beta: null, gamma: null, absolute: false });
+eventClass('DeviceMotionEvent', Event, { acceleration: null, accelerationIncludingGravity: null, rotationRate: null, interval: 0 });
 
 // The window is on the way of nearly every event.
 hidden(window, LISTENERS, {});
@@ -398,10 +402,16 @@ class PerformanceObserver {
   takeRecords() { const l = this[S].list; this[S].list = []; return l; }
   static get supportedEntryTypes() { return TYPES_SEEN; }
 }
+// How many events of the user there were.
+const COUNTS = new Map('auxclick beforeinput click compositionend compositionstart compositionupdate contextmenu dblclick dragend dragenter dragleave dragover dragstart drop gotpointercapture input keydown keypress keyup lostpointercapture mousedown mouseenter mouseleave mouseout mouseover mouseup pointercancel pointerdown pointerenter pointerleave pointerout pointerover pointerup touchcancel touchend touchstart'.split(' ').map(k => [k, 0]));
+const EventCounts = sealed('EventCounts', ''); getters(EventCounts.prototype, { size() { return this[S].size; } });
+for (const k of ['get', 'has', 'forEach', 'entries', 'keys', 'values']) EventCounts.prototype[k] = { [k](...a) { if (k === 'get' || k === 'has') return this[S][k](String(a[0])); return k === 'forEach' ? this[S].forEach((v, n) => a[0].call(a[1], v, n, this)) : this[S][k](); } }[k];
+hidden(EventCounts.prototype, Symbol.iterator, EventCounts.prototype.entries);
 class Performance extends EventTarget {
   constructor(k = undefined) { super(); if (k !== S) illegal(); }
   get timeOrigin() { return $.origin; }
   now() { return now(); }
+  get eventCounts() { return cached(this, 'eventCounts', () => new EventCounts(S, COUNTS)); } get interactionCount() { return ['click', 'keydown'].reduce((n, k) => n + COUNTS.get(k), 0); }
   mark(name, o = undefined) { need(arguments, 1); const m = new PerformanceMark(name, o); MEASURES.push(m); if (MEASURES.length > 20000) MEASURES.splice(0, 5000); measured(m); return m; }
   measure(name, from = undefined, to) {
     need(arguments, 1);
@@ -828,7 +838,17 @@ const toggled = (e, to) => {
   $.task(() => { TOGGLES.delete(e); dispatch(e, new ToggleEvent('toggle', { oldState: n.from, newState: n.to }), true); });
 };
 // The user clicked somewhere else, or pressed Escape. Returns whether that closed anything.
+// Things of the page that the user closes with Escape.
+const WATCHERS = [];
+class CloseWatcher extends EventTarget {
+  constructor(o = {}) { super(); hidden(this, S, { live: true }); WATCHERS.push(this); const { signal } = o || {}; if (signal) { if (signal.aborted) this.destroy(); else signal.addEventListener('abort', () => this.destroy(), { once: true }); } }
+  requestClose() { if (!this[S].live || this[S].busy) return; this[S].busy = true; const go = dispatch(this, new Event('cancel', { cancelable: true })); this[S].busy = false; if (go) this.close(); }
+  close() { if (!this[S].live) return; this.destroy(); dispatch(this, new Event('close')); }
+  destroy() { this[S].live = false; const i = WATCHERS.indexOf(this); if (i >= 0) WATCHERS.splice(i, 1); }
+}
+handlers(CloseWatcher.prototype, 'cancel close'); tagged(CloseWatcher); expose(CloseWatcher);
 $.dismiss = (at, x, y) => {
+  if (!at && WATCHERS.length) { WATCHERS[WATCHERS.length - 1].requestClose(); return true; }
   const way = []; for (let n = at; n; n = outwards(n)) if (n.nodeType === 1) { way.push(n); if (n.hasAttribute('popovertarget')) way.push(n.popoverTargetElement); if (n.hasAttribute('commandfor')) way.push(n.commandForElement); }
   for (const p of [...POPOVERS].reverse()) if (p.popover !== 'manual' && !way.includes(p)) { if (p.isConnected) p.hidePopover(); else POPOVERS.splice(POPOVERS.indexOf(p), 1); if (!at) return true; }
   const d = MODALS.findLast(d => d.isConnected);
@@ -1315,15 +1335,20 @@ const fileOf = (c, type, quality) => {
   return r ? { type: r[0], bytes: r[1] } : null;
 };
 const contextOf = (c, node, kind, options) => {
-  kind = String(kind); const old = c[CACHE] && c[CACHE].context, solid = /^(experimental-)?webgl$/.test(kind);
+  kind = String(kind); const old = c[CACHE] && c[CACHE].context;
+  if (kind === 'bitmaprenderer') return old ? old instanceof ImageBitmapRenderingContext ? old : null : cached(c, 'context', () => { $.canvas(node); return new ImageBitmapRenderingContext(S, { c, node }); });
+  if (old instanceof ImageBitmapRenderingContext) return null;
+  const solid = /^(experimental-)?webgl$/.test(kind);
   if (kind !== '2d' && !solid || old && !old.flush2d === solid) return null;
   // Without a graphics card it is slow, which some pages would rather not have.
   if (solid && !old && options && options.failIfMajorPerformanceCaveat) return null;
   if (solid) return cached(c, 'context', () => { $.canvas(node); return webgl('make')(c, node, options); });
   return cached(c, 'context', () => { $.canvas(node); return new (c instanceof OffscreenCanvas ? OffscreenCanvasRenderingContext2D : CanvasRenderingContext2D)(S, c, node, options); });
 };
+const ImageBitmapRenderingContext = sealed('ImageBitmapRenderingContext', ''); getters(ImageBitmapRenderingContext.prototype, { canvas() { return this[S].c; } });
+ImageBitmapRenderingContext.prototype.transferFromImageBitmap = { transferFromImageBitmap(b) { need(arguments, 1); const { c, node } = this[S]; c.width = c.width; if (b === null) return; if (!(b instanceof ImageBitmap)) throw new TypeError("Failed to execute 'transferFromImageBitmap' on 'ImageBitmapRenderingContext': parameter 1 is not of type 'ImageBitmap'."); if (!b.width) throw new DOMException("Failed to execute 'transferFromImageBitmap' on 'ImageBitmapRenderingContext': The input ImageBitmap has been detached", 'InvalidStateError'); const { width: w, height: h } = b; $.drawImage(node, b[CTX], 0, 0, w, h, 0, 0, w, h); b.close(); } }.transferFromImageBitmap;
 // Another size, even the same again, resets everything.
-const emptied = c => { const g = c[CACHE] && c[CACHE].context; if (g) g.resized ? g.resized() : freshLook(g); };
+const emptied = c => { const g = c[CACHE] && c[CACHE].context; if (g && !(g instanceof ImageBitmapRenderingContext)) g.resized ? g.resized() : freshLook(g); };
 const HTMLCanvasElement = element('HTMLCanvasElement', 'canvas', '', class extends HTMLElement {
   get width() { const v = parseInt(this.getAttribute('width')); return v >= 0 ? v : 300; } set width(v) { this.setAttribute('width', v >>> 0); }
   get height() { const v = parseInt(this.getAttribute('height')); return v >= 0 ? v : 150; } set height(v) { this.setAttribute('height', v >>> 0); }
@@ -3653,9 +3678,16 @@ getters(Navigator.prototype, {
   language: () => languages[0], languages: () => languages, onLine: () => true, cookieEnabled: () => true, doNotTrack: () => null, webdriver: () => false, pdfViewerEnabled: () => false,
   hardwareConcurrency: () => 4, deviceMemory: () => 4, maxTouchPoints: () => 0, plugins: () => PLUGINS[0], mimeTypes: () => PLUGINS[1],
 });
+class ClipboardItem {
+  constructor(o) { need(arguments, 1); const k = Object.keys(o); if (!k.length) throw new TypeError("Failed to construct 'ClipboardItem': Empty dictionary argument"); hidden(this, S, { o: { ...o }, types: Object.freeze(k) }); }
+  get types() { return this[S].types; }
+  async getType(t) { need(arguments, 1); t = String(t); if (!this[S].types.includes(t)) throw new DOMException("Failed to execute 'getType' on 'ClipboardItem': The type was not found", 'NotFoundError'); const v = await this[S].o[t]; return v instanceof Blob ? v : new Blob([v], { type: t }); }
+  static supports(t) { need(arguments, 1); return /^(text\/plain|text\/html|image\/png|image\/svg\+xml)$/.test(String(t)) || String(t).startsWith('web '); }
+}
+if ($.secure && !$.worker) { tagged(ClipboardItem); expose(ClipboardItem); }
 Object.assign(Navigator.prototype, {
   javaEnabled: () => false, sendBeacon(u, d = undefined) { const [b, t] = pack(d), p = $.url(String(u), doc.baseURI); if (!p) throw new TypeError('Invalid URL'); $.request(p[0], 'POST', t ? ['content-type', t] : [], b, 'include', false, false, false, () => {}); return true; }, vibrate: () => false,
-  clipboard: { writeText: t => { $.copy(String(t)); return Promise.resolve(); }, readText: () => Promise.reject(new DOMException('Read permission denied.', 'NotAllowedError')), write: () => Promise.reject(new DOMException('Write permission denied.', 'NotAllowedError')) },
+  clipboard: { writeText: t => { $.copy(String(t)); return Promise.resolve(); }, readText: () => Promise.reject(new DOMException('Read permission denied.', 'NotAllowedError')), async write(l) { need(arguments, 1); for (const i of l) { if (!(i instanceof ClipboardItem)) throw new TypeError("Failed to execute 'write' on 'Clipboard': The object is not a ClipboardItem."); if (i.types.includes('text/plain')) $.copy(await (await i.getType('text/plain')).text()); else throw new DOMException(`Type ${i.types[0]} not supported on write.`, 'NotAllowedError'); } } },
   permissions: { query: () => Promise.resolve(Object.assign(new EventTarget(), { state: 'denied', onchange: null })) },
   mediaDevices: Object.assign(new EventTarget(), { enumerateDevices: () => Promise.resolve([]), getUserMedia: () => Promise.reject(new DOMException('Permission denied', 'NotAllowedError')) }),
   storage: { estimate: () => Promise.resolve({ usage: 0, quota: 5 << 20 }), persist: () => Promise.resolve(false), persisted: () => Promise.resolve(false) },
@@ -3777,6 +3809,7 @@ const CLASSES = { click: PointerEvent, auxclick: PointerEvent, contextmenu: Poin
 const classOf = type => CLASSES[type] || (/^mouse/.test(type) ? MouseEvent : /^pointer/.test(type) ? PointerEvent : /^key/.test(type) ? window.KeyboardEvent : /^(focus|blur)/.test(type) ? window.FocusEvent : /^animation/.test(type) ? window.AnimationEvent : /^transition/.test(type) ? window.TransitionEvent : Event);
 // Sends an event and says whether the default action is allowed.
 $.fire = (target, type, init) => {
+  if (COUNTS.has(type)) COUNTS.set(type, COUNTS.get(type) + 1);
   const e = trust(new (classOf(type))(type, init));
   if (init && 'clientX' in init) e[S].view = window;
   if (init && init.pasted !== undefined) { const t = init.pasted; e.clipboardData = new DataTransfer(); e.clipboardData.setData('text/plain', t); }
@@ -5408,6 +5441,21 @@ const trustKit = () => {
 };
 onDemand(trustKit, ['TrustedHTML', 'TrustedScript', 'TrustedScriptURL', 'TrustedTypePolicy', 'TrustedTypePolicyFactory', 'trustedTypes']);
 
+// ---- Small things ----
+
+if (!$.worker) {
+  const HTMLAllCollection = sealed('HTMLAllCollection', ''), every = () => doc.getElementsByTagName('*'), named = n => { const l = [...every()].filter(e => e.id === n || /^(a|button|embed|form|frame|frameset|iframe|img|input|map|meta|object|select|textarea)$/.test(e.localName) && e.getAttribute('name') === n); return l.length < 2 ? l[0] || null : l; };
+  getters(HTMLAllCollection.prototype, { length: () => every().length }); Object.assign(HTMLAllCollection.prototype, { item: (k = undefined) => k === undefined ? null : /^\d+$/.test(k) ? every()[k] || null : named(String(k)), namedItem: n => named(String(n)) }); hidden(HTMLAllCollection.prototype, Symbol.iterator, () => every()[Symbol.iterator]()); Object.setPrototypeOf(Object($.all), HTMLAllCollection.prototype);
+  // Another state of the page, at once: moving pictures in between may always be left out.
+  const ViewTransition = sealed('ViewTransition', 'updateCallbackDone ready finished types'), ViewTransitionTypeSet = sealed('ViewTransitionTypeSet', ''); let running = null;
+  getters(ViewTransitionTypeSet.prototype, { size() { return this[S].size; } }); for (const k of ['add', 'delete', 'has', 'clear', 'forEach', 'entries', 'keys', 'values']) ViewTransitionTypeSet.prototype[k] = { [k](...a) { if (/^(add|delete|has)$/.test(k)) { need(a, 1); a[0] = String(a[0]); } const v = this[S][k](...a); return k === 'add' ? this : v; } }[k]; hidden(ViewTransitionTypeSet.prototype, Symbol.iterator, ViewTransitionTypeSet.prototype.values);
+  ViewTransition.prototype.skipTransition = { skipTransition() {} }.skipTransition;
+  hidden(Document.prototype, 'startViewTransition', { startViewTransition(o = undefined) {
+    const update = typeof o === 'function' ? o : o && o.update, types = new ViewTransitionTypeSet(S, new Set(o && o.types || [])), done = new Promise(go => $.task(go)).then(() => update ? update() : undefined).then(() => {});
+    const ready = done.then(() => { throw new DOMException('Transition was skipped', 'AbortError'); }), finished = done.then(() => { if (running === t) running = null; }), t = new ViewTransition(S, { updateCallbackDone: done, ready, finished, types }); ready.catch(() => {}); running = t; return t;
+  } }.startViewTransition); getters(Document.prototype, { activeViewTransition: () => running });
+}
+
 // ---- Drawings with depth ----
 
 eventClass('WebGLContextEvent', Event, { statusMessage: '' });
@@ -6085,17 +6133,21 @@ if (!$.worker) {
   shape('SVGGElement', 'g', ''); shape('SVGDefsElement', 'defs', ''); shape('SVGSwitchElement', 'switch', ''); shape('SVGUseElement', 'use', box, linked); shape('SVGImageElement', 'image', box, linked); shape('SVGForeignObjectElement', 'foreignObject', box);
   class SVGTextContentElement extends SVGGraphicsElement { getComputedTextLength() { const b = boundsOf(this); return b ? b.width : 0; } getNumberOfChars() { return this.textContent.trim().length; } getSubStringLength(a, n) { return this.getComputedTextLength() * n / Math.max(1, this.getNumberOfChars()); } get textLength() { return cached(this, 'svg textLength', () => new SVGAnimatedLength(S, { e: this, a: 'textLength', d: '0' })); } }
   class SVGTextPositioningElement extends SVGTextContentElement {}
-  for (const a of ['x', 'y', 'dx', 'dy']) getters(SVGTextPositioningElement.prototype, { [a]() { const e = this, l = (e.getAttribute(a) || '').trim().split(/[\s,]+/).filter(Boolean).map(d => new SVGLength(S, { e: { getAttribute: () => null, localName: '', ownerSVGElement: e.ownerSVGElement, setAttribute() {} }, a, d })), list = new SVGLengthList(S, { e, a, l }); return { baseVal: list, animVal: list }; } });
+  const SVGAnimatedLengthList = animated('SVGAnimatedLengthList', l => l);
+  for (const a of ['x', 'y', 'dx', 'dy']) getters(SVGTextPositioningElement.prototype, { [a]() { const e = this, l = (e.getAttribute(a) || '').trim().split(/[\s,]+/).filter(Boolean).map(d => new SVGLength(S, { e: { getAttribute: () => null, localName: '', ownerSVGElement: e.ownerSVGElement, setAttribute() {} }, a, d })), list = new SVGLengthList(S, { e, a, l }); return new SVGAnimatedLengthList(S, list); } });
   shape('SVGTextElement', 'text', '', {}, SVGTextPositioningElement); shape('SVGTSpanElement', 'tspan', '', {}, SVGTextPositioningElement);
   const inherits = (c, Base) => { if (window[c]) Object.setPrototypeOf(window[c].prototype, Base.prototype); };
   shape('SVGAElement', 'a', '', linked); getters(SVGAElement.prototype, { target() { return cached(this, 'svg target', () => new SVGAnimatedString(S, { e: this, a: 'target' })); } });
   class SVGGradientElement extends SVGElement {} Object.defineProperties(SVGGradientElement.prototype, Object.getOwnPropertyDescriptors(linked));
   shape('SVGLinearGradientElement', 'linearGradient', 'x1 y1 x2=100% y2', {}, SVGElement); shape('SVGRadialGradientElement', 'radialGradient', 'cx=50% cy=50% r=50% fx=50% fy=50%', {}, SVGElement); inherits('SVGLinearGradientElement', SVGGradientElement); inherits('SVGRadialGradientElement', SVGGradientElement);
   shape('SVGStopElement', 'stop', '', { get offset() { return cached(this, 'svg offset', () => new SVGAnimatedNumber(S, { e: this, a: 'offset' })); } }, SVGElement);
-  shape('SVGPatternElement', 'pattern', box, linked, SVGElement); shape('SVGMaskElement', 'mask', box, {}, SVGElement); shape('SVGMarkerElement', 'marker', 'refX refY markerWidth=3 markerHeight=3', {}, SVGElement);
+  shape('SVGPatternElement', 'pattern', box, linked, SVGElement); shape('SVGMaskElement', 'mask', box, {}, SVGElement); shape('SVGMarkerElement', 'marker', 'refX refY markerWidth=3 markerHeight=3', {
+    get orientAngle() { return cached(this, 'svg orientAngle', () => new SVGAnimatedAngle(S, new SVGAngle(S, { e: this, a: 'orient' }))); }, get orientType() { return cached(this, 'svg orientType', () => new SVGAnimatedEnumeration(S, { e: this, a: 'orient', all: ['auto', this.getAttribute('orient') === 'auto' ? '' : this.getAttribute('orient') ?? ''], d: '' })); }, get markerUnits() { return cached(this, 'svg markerUnits', () => new SVGAnimatedEnumeration(S, { e: this, a: 'markerUnits', all: ['userSpaceOnUse', 'strokeWidth'], d: 'strokeWidth' })); },
+    setOrientToAuto() { this.setAttribute('orient', 'auto'); }, setOrientToAngle(v) { need(arguments, 1); this.setAttribute('orient', v.valueAsString); },
+  }, SVGElement); constants(SVGMarkerElement, { SVG_MARKERUNITS_UNKNOWN: 0, SVG_MARKERUNITS_USERSPACEONUSE: 1, SVG_MARKERUNITS_STROKEWIDTH: 2, SVG_MARKER_ORIENT_UNKNOWN: 0, SVG_MARKER_ORIENT_AUTO: 1, SVG_MARKER_ORIENT_ANGLE: 2 });
   for (const [a, d] of [['x', '0'], ['y', '0'], ['width', '100%'], ['height', '100%']]) getters(SVGSVGElement.prototype, { [a]() { return cached(this, 'svg ' + a, () => new SVGAnimatedLength(S, { e: this, a, d })); } });
   for (const c of [SVGSVGElement, window.SVGSymbolElement, window.SVGPatternElement, window.SVGMarkerElement, window.SVGViewElement]) if (c) getters(c.prototype, { viewBox() { return cached(this, 'svg viewBox', () => new SVGAnimatedRect(S, { e: this })); }, preserveAspectRatio() { return cached(this, 'svg par', () => new SVGAnimatedPreserveAspectRatio(S, { e: this })); } });
-  Object.assign(SVGSVGElement.prototype, { createSVGPoint: () => new SVGPoint(), createSVGRect: () => new SVGRect(), createSVGMatrix: () => new SVGMatrix(), createSVGNumber: () => new SVGNumber(), createSVGLength: () => { const a = { value: '0' }; return new SVGLength(S, { e: { getAttribute: () => a.value, setAttribute: (k, v) => { a.value = v; }, getBoundingClientRect: () => new DOMRect() }, a: 'r', d: '0' }); }, createSVGTransform: () => new SVGTransform(S), createSVGTransformFromMatrix: m => new SVGTransform(S, 1, 0, m), getElementById(id) { return this.querySelector('#' + CSS.escape(id)); }, pauseAnimations() {}, unpauseAnimations() {}, animationsPaused: () => false, getCurrentTime: () => 0, setCurrentTime() {}, suspendRedraw: () => 0, unsuspendRedraw() {}, unsuspendRedrawAll() {}, forceRedraw() {}, deselectAll() {}, checkIntersection: () => false, checkEnclosure: () => false });
+  Object.assign(SVGSVGElement.prototype, { createSVGPoint: () => new SVGPoint(), createSVGRect: () => new SVGRect(), createSVGMatrix: () => new SVGMatrix(), createSVGNumber: () => new SVGNumber(), createSVGAngle: () => new SVGAngle(S, { v: '0' }), createSVGLength: () => { const a = { value: '0' }; return new SVGLength(S, { e: { getAttribute: () => a.value, setAttribute: (k, v) => { a.value = v; }, getBoundingClientRect: () => new DOMRect() }, a: 'r', d: '0' }); }, createSVGTransform: () => new SVGTransform(S), createSVGTransformFromMatrix: m => new SVGTransform(S, 1, 0, m), getElementById(id) { return this.querySelector('#' + CSS.escape(id)); }, pauseAnimations() {}, unpauseAnimations() {}, animationsPaused: () => false, getCurrentTime: () => 0, setCurrentTime() {}, suspendRedraw: () => 0, unsuspendRedraw() {}, unsuspendRedrawAll() {}, forceRedraw() {}, deselectAll() {}, checkIntersection: () => false, checkEnclosure: () => false });
   // An attribute may hold two numbers, of which the first one counts twice when it is alone.
   const partOf = ({ e, a, i }) => { const v = (e.getAttribute(a) || '').trim(); if (i === undefined || !v) return v; const l = v.split(/[\s,]+/); return l[i] ?? l[0]; };
   const putPart = (o, v) => { const { e, a, i } = o; if (i === undefined) return e.setAttribute(a, v); const l = [partOf({ e, a, i: 0 }) || o.d, partOf({ e, a, i: 1 }) || o.d]; l[i] = v; e.setAttribute(a, l.join(' ')); };
@@ -6109,6 +6161,12 @@ if (!$.worker) {
   accessor(SVGAnimatedBoolean.prototype, 'baseVal', function () { return this[S].e.getAttribute(this[S].a) === 'true'; }, function (v) { this[S].e.setAttribute(this[S].a, !!v); }); getters(SVGAnimatedBoolean.prototype, { animVal() { return this.baseVal; } });
   const SVGNumberList = listClass('SVGNumberList', n => String(n.value)), SVGStringList = listClass('SVGStringList', String);
   const SVGAnimatedNumberList = animated('SVGAnimatedNumberList', ({ e, a }) => new SVGNumberList(S, { e, a, l: (e.getAttribute(a) || '').trim().split(/[\s,]+/).filter(Boolean).map(v => { const n = new SVGNumber(); n.value = +v; return n; }) }));
+  const ANGLES = { '': [1, 1], deg: [2, 1], rad: [3, 180 / Math.PI], grad: [4, 0.9], turn: [5, 360] }, SVGAngle = sealed('SVGAngle', ''), SVGAnimatedAngle = animated('SVGAnimatedAngle', a => a), angleOf = o => { const m = /^\s*([-+]?[\d.]+(?:e[-+]?\d+)?)(deg|rad|grad|turn)?\s*$/i.exec(o.v ?? (o.e.getAttribute(o.a) || '')); return m ? [+m[1], (m[2] || '').toLowerCase()] : [0, '']; }, putAngle = (o, v) => { if (o.e) o.e.setAttribute(o.a, v); else o.v = v; };
+  constants(SVGAngle, { SVG_ANGLETYPE_UNKNOWN: 0, SVG_ANGLETYPE_UNSPECIFIED: 1, SVG_ANGLETYPE_DEG: 2, SVG_ANGLETYPE_RAD: 3, SVG_ANGLETYPE_GRAD: 4 });
+  getters(SVGAngle.prototype, { unitType() { return ANGLES[angleOf(this[S])[1]][0] % 5; } });
+  accessor(SVGAngle.prototype, 'value', function () { const [n, u] = angleOf(this[S]); return Math.fround(n * ANGLES[u][1]); }, function (v) { const u = angleOf(this[S])[1]; putAngle(this[S], +v / ANGLES[u][1] + u); }); accessor(SVGAngle.prototype, 'valueInSpecifiedUnits', function () { return angleOf(this[S])[0]; }, function (v) { putAngle(this[S], +v + angleOf(this[S])[1]); }); accessor(SVGAngle.prototype, 'valueAsString', function () { return angleOf(this[S]).join(''); }, function (v) { putAngle(this[S], String(v)); });
+  const unitOf = t => Object.keys(ANGLES)[t - 1] ?? (() => { throw new DOMException('Cannot set value with unknown or invalid units.', 'NotSupportedError'); })();
+  Object.assign(SVGAngle.prototype, { newValueSpecifiedUnits(t, v) { need(arguments, 2); putAngle(this[S], +v + unitOf(t)); }, convertToSpecifiedUnits(t) { need(arguments, 1); const u = unitOf(t); putAngle(this[S], this.value / ANGLES[u][1] + u); } });
   const SVGUnitTypes = sealed('SVGUnitTypes', ''); constants(SVGUnitTypes, { SVG_UNIT_TYPE_UNKNOWN: 0, SVG_UNIT_TYPE_USERSPACEONUSE: 1, SVG_UNIT_TYPE_OBJECTBOUNDINGBOX: 2 });
   const TYPES = { s: SVGAnimatedString, n: SVGAnimatedNumber, i: SVGAnimatedInteger, e: SVGAnimatedEnumeration, b: SVGAnimatedBoolean, l: SVGAnimatedNumberList };
   const typed = (c, list) => { for (const item of list.split(' ')) if (item) { const [name, rest] = item.split(':'), [t, d = '', x = '', i] = rest.split('/'), all = t === 'e' ? x.split(',') : null, a = all ? name : x || name; getters(c.prototype, { [name]() { return cached(this, 'svg ' + name, () => new TYPES[t](S, { e: this, a, d, all, i: i && +i })); } }); } };
@@ -6134,9 +6192,9 @@ if (!$.worker) {
 
   };
   delete SVGElement.prototype.getBBox; delete SVGElement.prototype.getTotalLength; delete SVGElement.prototype.getComputedTextLength;
-  const DRAWN = 'Length Rect Point Matrix Number Transform PreserveAspectRatio GeometryElement TextContentElement TextPositioningElement GradientElement AnimatedString AnimatedLength AnimatedNumber AnimatedRect AnimatedPreserveAspectRatio AnimatedTransformList TransformList PointList LengthList SwitchElement AnimatedInteger AnimatedEnumeration AnimatedBoolean AnimatedNumberList NumberList StringList UnitTypes ComponentTransferFunctionElement AnimationElement'.split(' ').map(n => 'SVG' + n);
+  const DRAWN = 'Length Rect Point Matrix Number Transform PreserveAspectRatio GeometryElement TextContentElement TextPositioningElement GradientElement AnimatedString AnimatedLength AnimatedNumber AnimatedRect AnimatedPreserveAspectRatio AnimatedTransformList TransformList PointList LengthList SwitchElement AnimatedInteger AnimatedEnumeration AnimatedBoolean AnimatedNumberList NumberList StringList UnitTypes ComponentTransferFunctionElement AnimationElement Angle AnimatedAngle AnimatedLengthList'.split(' ').map(n => 'SVG' + n);
   const having = (o, names) => [o && o.prototype || o, names.split(' ')];
-  later(drawings, [[window, DRAWN], having(SVGElement, 'className viewportElement'), having(SVGGraphicsElement, 'getBBox getCTM getScreenCTM transform nearestViewportElement farthestViewportElement href x y width height rx ry r cx cy x1 x2 y1 y2 points animatedPoints dx dy target textLength offset pathLength getTotalLength getPointAtLength isPointInFill isPointInStroke getComputedTextLength getNumberOfChars getSubStringLength fx fy refX refY markerWidth markerHeight'), having(SVGSVGElement, 'viewBox preserveAspectRatio createSVGPoint createSVGRect createSVGMatrix createSVGNumber createSVGLength createSVGTransform createSVGTransformFromMatrix getElementById'), ...Object.entries(FILTERS).map(([n, l]) => having(window[`SVGFE${n}Element`], [l.replace(/:\S*/g, ''), PLAIN_PART.test(n) ? '' : 'x y width height result', /Std|dDev/.test(l) ? 'setStdDeviation' : '', n === 'Image' ? 'preserveAspectRatio' : ''].filter(Boolean).join(' ')))]);
+  later(drawings, [[window, DRAWN], having(SVGElement, 'className viewportElement'), having(SVGGraphicsElement, 'getBBox getCTM getScreenCTM transform nearestViewportElement farthestViewportElement href x y width height rx ry r cx cy x1 x2 y1 y2 points animatedPoints dx dy target textLength offset pathLength getTotalLength getPointAtLength isPointInFill isPointInStroke getComputedTextLength getNumberOfChars getSubStringLength fx fy refX refY markerWidth markerHeight'), having(window.SVGMarkerElement, 'orientAngle orientType markerUnits setOrientToAuto setOrientToAngle'), having(SVGSVGElement, 'viewBox preserveAspectRatio createSVGPoint createSVGRect createSVGMatrix createSVGNumber createSVGAngle createSVGLength createSVGTransform createSVGTransformFromMatrix getElementById'), ...Object.entries(FILTERS).map(([n, l]) => having(window[`SVGFE${n}Element`], [l.replace(/:\S*/g, ''), PLAIN_PART.test(n) ? '' : 'x y width height result', /Std|dDev/.test(l) ? 'setStdDeviation' : '', n === 'Image' ? 'preserveAspectRatio' : ''].filter(Boolean).join(' ')))]);
 
   // ---- The device ----
 

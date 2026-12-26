@@ -917,3 +917,8 @@ fn typed_om() {
 fn webgl() {
     compare("webgl");
 }
+
+#[test]
+fn small_things() {
+    compare("small_things");
+}
