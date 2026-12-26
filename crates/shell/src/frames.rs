@@ -362,7 +362,7 @@ impl Frames {
                 let recent = f.wheel.take().is_some_and(|t| t.elapsed() < Duration::from_secs(1));
                 if recent && dy.is_finite() {
                     let up = f.up;
-                    self.tell(up, TabInput::ScrollBy(dy.clamp(-2000.0, 2000.0)));
+                    self.tell(up, TabInput::ScrollBy(dy.clamp(-2000.0, 2000.0), true));
                 }
             }
             e if !inner => return vec![Wanted::Event(slot, e)],

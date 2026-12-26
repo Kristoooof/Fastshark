@@ -247,10 +247,13 @@ pub enum TabInput {
         y: f32,
         dx: f32,
         dy: f32,
+        /// Whether it takes a moment. A finger on a pad moves the page itself.
+        smooth: bool,
         modifiers: Modifiers,
     },
-    /// The scroll bar was dragged.
-    ScrollBy(f32),
+    /// The scroll bar was dragged, or a frame is at its end and leaves the
+    /// wheel to the page around, which takes a moment.
+    ScrollBy(f32, bool),
     Key(Key),
     KeyUp(Key),
     Paste(String),
@@ -311,7 +314,7 @@ pub enum TabInput {
 }
 
 wire!(enum TabInput {
-    Viewport(v, s), Visible(v), Mouse { n, kind, x, y, button, modifiers }, Wheel { n, x, y, dx, dy, modifiers }, ScrollBy(y),
+    Viewport(v, s), Visible(v), Mouse { n, kind, x, y, button, modifiers }, Wheel { n, x, y, dx, dy, smooth, modifiers }, ScrollBy(y, s),
     Key(k), KeyUp(k), Paste(s), Copy { cut }, SelectAll, Went { url, state, scroll }, HistoryLength(n),
     Stored { key, old, new, url }, Find(s), FindStep(s), FindEnd, Selected, Answer { id, value }, Chosen(f), Dropped(x, y, f), Shown, Fullscreen(on),
     Freeze, Framed(n, l, a), Posted { to, from, origin, mail }, FrameFull(n, on), FrameClear(n, on),

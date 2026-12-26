@@ -574,7 +574,7 @@ A Shortsok azért mennek hibátlanul, mert rövidebbek annál a kb. 60 másodper
   2,7-szer akkorában. Most tartalom szerint hasonlítjuk össze (`is_same_picture`), több szálon készül, a maszkolt doboz képe pedig a
   dobozig tart. A leghosszabb rajz 451 ms helyett két mérésben 47–50 ms, egy harmadikban
   egyszer 143 ms (a háttér egyszeri újraépítése, oka nyitott). **Méréshez mindig nagy ablakot is használj.** (Az `akad.sh` ~250 ms-os szünetei a
-  mérőszkript kattintásai közti idő, nem megakadás.) A görgő egy lépésben ugrik 90 képpontot; a Chromium ezt simán végigviszi.
+  mérőszkript kattintásai közti idő, nem megakadás.)
 - **YouTube:** a lejátszó 24 helyben ellenőrizhető tulajdonságából 23 (puffer, kvóta, kodekváltás, `waiting`, Range, óra, titkosítás, iframe,
   WebAssembly, IndexedDB) a Chromiuméval egyezik (a `mediaCapabilities` nálunk igent mond a VP9-re, a próba-Chromiumban nem), így a leállás oka
   valószínűleg nem ott van. A naplóban a kiszolgáló 58-as része `08 03 10 0a`:
@@ -618,6 +618,12 @@ A Shortsok azért mennek hibátlanul, mert rövidebbek annál a kb. 60 másodper
   189-et mindhárom nagy böngésző ismer.
 - **Görgethető magasság:** a negatív alsó margó és a belső margó most a szabvány szerint számít.
 - **Következik:** WebGL, Navigation API, SharedWorker, beszéd, WebCodecs, WebRTC, WebTransport.
+
+### 9/q. Sima görgetés
+
+- A görgő egy lépése 100 képpont, és 0,1–0,2 mp alatt fut ki (`glide.rs`); a közben érkező lépések törés nélkül folytatják. Tapipad és
+  húzott görgetősáv: azonnali. Ha a Windowsban ki vannak kapcsolva az animációk, a görgetés is azonnali. A billentyűk is simán görgetnek.
+- Ami épp görög, az a célig megtartja a görgőt; a külső doboz csak utána kapja meg.
 
 ### 9/j. Szkriptek gyorsítása: legfeljebb a Chromium idejének 1,5-szerese – folyamatban
 

@@ -510,3 +510,12 @@ pub fn may_run_any_memory() -> bool {
         !at.is_null()
     }
 }
+
+/// Whether the user wants things to move that could do without.
+pub fn animates() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+    let mut on = 1i32;
+    // SAFETY: the answer is a number of four bytes.
+    let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
+    ok == 0 || on != 0
+}

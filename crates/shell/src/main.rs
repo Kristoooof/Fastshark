@@ -7,6 +7,7 @@ mod app;
 mod chrome;
 mod frames;
 mod freeze;
+mod glide;
 mod headless;
 mod internal;
 mod menu;

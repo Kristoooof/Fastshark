@@ -3,6 +3,7 @@
 //! files of its own; see `proto` for how it asks for things.
 
 use crate::freeze;
+use crate::glide::{self, Glide};
 use crate::os;
 use crate::proto::{
     self, Answer, Call, Cursor, FileJob, Framed, Frozen, Given, Hello, Hole, Kind, Look, Mail, Open, Report, Served,
@@ -429,6 +430,8 @@ struct Tab {
     scroll: f32,
     /// Scrolled boxes inside the page.
     scrolls: Scrolls,
+    /// Scrolling that is under way.
+    glide: Option<Glide>,
     session: Session,
     /// Runs the scripts of the page, if it has any.
     script: Option<Script>,
@@ -514,6 +517,8 @@ struct Site {
     /// Where to draw the pages that can be seen.
     papers: HashMap<u64, Sheet>,
     next_dialog: u64,
+    /// Something glides, which has to be drawn.
+    moved: bool,
     console: bool,
     confined: bool,
 }
@@ -603,6 +608,7 @@ impl Site {
             early: HashMap::new(),
             papers: HashMap::new(),
             next_dialog: 0,
+            moved: false,
             console: hello.console,
             confined,
         }
@@ -611,6 +617,9 @@ impl Site {
     fn run(&mut self, inbox: &Receiver<Event>) {
         loop {
             let next = self.tick();
+            if std::mem::take(&mut self.moved) {
+                self.show();
+            }
             let first = match next {
                 None => inbox.recv().ok(),
                 Some(at) => match inbox.recv_timeout(at.saturating_duration_since(Instant::now())) {
@@ -643,6 +652,10 @@ impl Site {
                 } else {
                     later(due);
                 }
+            }
+            if t.glide.is_some() {
+                self.moved = true;
+                t.glide_on(now).into_iter().for_each(&mut later);
             }
             match t.images_due {
                 Some(due) if due <= now => {
@@ -976,16 +989,14 @@ impl Site {
         if self.pass_into(id, t, &i) == Some(true) {
             return true;
         }
-        let TabInput::Wheel { x, y, dx, dy, modifiers, .. } = i else { return false };
+        let TabInput::Wheel { x, y, dx, dy, smooth, modifiers, .. } = i else { return false };
         // With Shift, a plain wheel goes sideways.
         let (dx, dy) = if modifiers.shift && dx == 0.0 { (dy, 0.0) } else { (dx, dy) };
         (t.mouse, t.modifiers) = (Some((x, y)), modifiers);
         t.send_mouse(MouseKind::Wheel(dx as i32, dy as i32), 0);
-        t.scroll_inner(dx, dy) || {
-            let old = (t.scroll, left_of(&t.scrolls));
-            t.user_scrolls_to(t.scroll + dy);
-            t.slide_to(dx - left_of(&t.scrolls));
-            (t.scroll, left_of(&t.scrolls)) != old
+        t.scroll_inner(dx, dy, smooth) || {
+            let old = t.goal(Document::ROOT);
+            t.user_scrolls_to((old.0 + dx, old.1 + dy), smooth)
         }
     }
 
@@ -1020,7 +1031,10 @@ impl Site {
                     self.event(id, t, TabEvent::Unscrolled(dy));
                 }
             }
-            TabInput::ScrollBy(dy) => t.user_scrolls_to(t.scroll + dy),
+            TabInput::ScrollBy(dy, smooth) => {
+                let (x, y) = t.goal(Document::ROOT);
+                t.user_scrolls_to((x, y + dy), smooth);
+            }
             TabInput::Key(k) if t.script.is_some() => t.tell(Input::Key(k)),
             TabInput::Key(k) => {
                 t.dirty |= t.session.used(false);
@@ -1488,6 +1502,7 @@ impl Tab {
             hidden_since: Instant::now(),
             scroll: 0.0,
             scrolls: Scrolls::default(),
+            glide: None,
             session: Session::default(),
             script: None,
             selection: None,
@@ -1591,10 +1606,86 @@ impl Tab {
     }
 
     /// Pages that show something above of themselves often do not want that.
-    fn user_scrolls_to(&mut self, y: f32) {
-        if !self.view.as_ref().is_some_and(|v| v.layout.locked) {
-            self.scroll_to(y);
+    fn user_scrolls_to(&mut self, to: (f32, f32), smooth: bool) -> bool {
+        let old = self.goal(Document::ROOT);
+        let Some(v) = &self.view else { return false };
+        let y = if v.layout.locked { old.1 } else { to.1.clamp(0.0, self.max_scroll()) };
+        let to = (to.0.clamp(0.0, v.layout.room), y);
+        if to != old {
+            self.go_to(Document::ROOT, to, smooth);
         }
+        to != old
+    }
+
+    /// Where a box is.
+    fn place(&self, node: NodeId) -> (f32, f32) {
+        if node == Document::ROOT {
+            return (-left_of(&self.scrolls), self.scroll);
+        }
+        self.scrolls.get(&node).copied().unwrap_or_default()
+    }
+
+    /// Where it will be soon.
+    fn goal(&self, node: NodeId) -> (f32, f32) {
+        self.glide.as_ref().filter(|g| g.node == node).map_or_else(|| self.place(node), |g| g.to)
+    }
+
+    fn go_to(&mut self, node: NodeId, to: (f32, f32), smooth: bool) {
+        let old = self.glide.take();
+        if !smooth || !self.visible {
+            self.put(node, to);
+            return self.update_hover();
+        }
+        let now = Instant::now();
+        self.glide = Some(Glide::new(node, self.place(node), to, old.as_ref().filter(|g| g.node == node), now));
+        self.glide_on(now);
+    }
+
+    fn put(&mut self, node: NodeId, (x, y): (f32, f32)) {
+        let old = self.place(node);
+        if node != Document::ROOT {
+            if old != (x, y) {
+                self.box_scrolled(node, (x, y));
+            }
+        } else {
+            let y = y.min(self.max_scroll());
+            if y != old.1 {
+                self.scrolled(y);
+            }
+            if x != old.0 {
+                self.box_scrolled(node, (x, 0.0));
+            }
+        }
+        if self.place(node) != old {
+            self.tell(Input::Scroll(self.scroll, self.scrolls.clone()));
+        }
+    }
+
+    /// Moves what glides a bit further. Returns when to go on.
+    fn glide_on(&mut self, now: Instant) -> Option<Instant> {
+        let g = self.glide.as_ref()?;
+        if g.due > now && self.visible {
+            return Some(g.due);
+        }
+        let (node, last, at) = (g.node, g.last, self.place(g.node));
+        // A script may have scrolled in the meantime.
+        if (at.0 - last.0).abs() > 1.0 || (at.1 - last.1).abs() > 1.0 {
+            self.glide = None;
+            return None;
+        }
+        let ((x, y), over) = if self.visible { g.at(now) } else { (g.to, true) };
+        // Text stays sharp between the pixels of the screen only at the end.
+        let whole = |v: f32| if over { v } else { (v * self.scale).round() / self.scale };
+        self.put(node, (whole(x), whole(y)));
+        if over {
+            self.glide = None;
+            self.update_hover();
+            return None;
+        }
+        let last = self.place(node);
+        let g = self.glide.as_mut()?;
+        (g.last, g.due) = (last, now + glide::STEP);
+        Some(g.due)
     }
 
     fn scroll_to(&mut self, y: f32) {
@@ -1673,17 +1764,19 @@ impl Tab {
 
     /// Scrolls the box under the mouse. Returns false if there is none that
     /// can move in this direction.
-    fn scroll_inner(&mut self, dx: f32, dy: f32) -> bool {
+    fn scroll_inner(&mut self, dx: f32, dy: f32, smooth: bool) -> bool {
         let (Some(v), Some((x, y))) = (&self.view, self.mouse) else { return false };
         for (node, (max_x, max_y)) in v.layout.hit(x, y, self.scroll, &self.scrolls).scrollers {
-            let (x, y) = self.scrolls.get(&node).copied().unwrap_or_default();
+            let (x, y) = self.goal(node);
             // Scripts may have scrolled in a direction that the user cannot.
             let go = |at: f32, by: f32, max: f32| if max > 0.0 { (at + by).clamp(0.0, max) } else { at };
             let new = (go(x, dx, max_x), go(y, dy, max_y));
             if new != (x, y) {
-                self.box_scrolled(node, new);
-                self.tell(Input::Scroll(self.scroll, self.scrolls.clone()));
-                self.update_hover();
+                self.go_to(node, new, smooth);
+                return true;
+            }
+            // What moves already keeps the wheel until it has arrived.
+            if self.glide.as_ref().is_some_and(|g| g.node == node) {
                 return true;
             }
         }
@@ -1693,20 +1786,20 @@ impl Tab {
     /// Scrolls with the keyboard.
     fn page_key(&mut self, k: &Key) {
         let page = self.viewport.height * 0.9;
-        let left = -left_of(&self.scrolls);
+        let (x, y) = self.goal(Document::ROOT);
         let to = match k.key.as_str() {
-            "ArrowRight" => return self.slide_to(left + 60.0),
-            "ArrowLeft" => return self.slide_to(left - 60.0),
-            "ArrowDown" => self.scroll + 60.0,
-            "ArrowUp" => self.scroll - 60.0,
-            "PageDown" => self.scroll + page,
-            "PageUp" => self.scroll - page,
-            " " => self.scroll + if k.modifiers.shift { -page } else { page },
-            "Home" => 0.0,
-            "End" => f32::MAX,
+            "ArrowRight" => (x + 60.0, y),
+            "ArrowLeft" => (x - 60.0, y),
+            "ArrowDown" => (x, y + 60.0),
+            "ArrowUp" => (x, y - 60.0),
+            "PageDown" => (x, y + page),
+            "PageUp" => (x, y - page),
+            " " => (x, y + if k.modifiers.shift { -page } else { page }),
+            "Home" => (x, 0.0),
+            "End" => (x, f32::MAX),
             _ => return,
         };
-        self.user_scrolls_to(to);
+        self.user_scrolls_to(to, true);
     }
 
     /// Sends the mouse to the scripts of the page.

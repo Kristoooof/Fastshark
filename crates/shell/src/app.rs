@@ -2202,7 +2202,7 @@ impl ApplicationHandler<Event> for App {
                     && let Some(c) = self.chrome()
                 {
                     let dy = c.drag_to_scroll((position.y - old.y) as f32, self.scroll_state());
-                    self.tab().tell(TabInput::ScrollBy(dy));
+                    self.tab().tell(TabInput::ScrollBy(dy, false));
                 } else if let Some((id, from)) = self.held {
                     // A click is never quite still.
                     if (position.x - from).abs() > 8.0 {
@@ -2249,9 +2249,13 @@ impl ApplicationHandler<Event> for App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let k = self.page_scale();
-                let (dx, dy) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (x * 90.0 / self.zoom, y * 90.0 / self.zoom),
-                    MouseScrollDelta::PixelDelta(p) => (p.x as f32 / k, p.y as f32 / k),
+                let (dx, dy, whole) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        // Parts of a step come from a pad.
+                        let whole = x.fract() == 0.0 && y.fract() == 0.0;
+                        (x * 100.0 / self.zoom, y * 100.0 / self.zoom, whole)
+                    }
+                    MouseScrollDelta::PixelDelta(p) => (p.x as f32 / k, p.y as f32 / k, false),
                 };
                 if self.command() {
                     self.set_zoom(self.zoom * if dy > 0.0 { 1.1 } else { 1.0 / 1.1 });
@@ -2260,7 +2264,10 @@ impl ApplicationHandler<Event> for App {
                 } else if self.hover != Hit::Dialog {
                     let ((x, y), modifiers) = (self.page_point(), self.modifiers());
                     let id = self.tab().id;
-                    self.frames.input(id, TabInput::Wheel { n: 0, x, y, dx: -dx, dy: -dy, modifiers });
+                    self.frames.input(
+                        id,
+                        TabInput::Wheel { n: 0, x, y, dx: -dx, dy: -dy, smooth: whole && os::animates(), modifiers },
+                    );
                     if let Some(s) = &self.tab().site {
                         s.ask();
                     }

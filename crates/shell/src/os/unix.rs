@@ -235,3 +235,9 @@ pub fn keep_awake(_: bool) {}
 pub fn may_run_any_memory() -> bool {
     true
 }
+
+/// Whether the user wants things to move that could do without. Only Windows
+/// has one place to ask.
+pub fn animates() -> bool {
+    true
+}
