@@ -525,6 +525,16 @@ néhány véletlenszerűen választott szabványos tulajdonságot is lekérdez e
 - **Azonosító:** a YouTube az ismeretlen böngészőnek régi (ES5), pótlókönyvtárakkal teli kódot ad. Ezért ott (`is_choosy`, `net.rs`) a saját
   nevünk mellett a Firefoxé is szerepel, és a 2021-es változat jön.
 
+### 9/j. Szkriptek gyorsítása: legfeljebb a Chromium idejének 1,5-szerese – folyamatban
+
+A felhasználó ötletei nyomán, a mostani futtatási munka után:
+
+- **Beolvasott szkriptek mentése lemezre.** Ismételt megnyitáskor a szkriptek beolvasása (YouTube: kb. 0,5 s, Twitch:
+  kb. 0,75 s) nagyrészt megspórolható. A böngésző adatmappájába, webhelyenként elkülönítve; betöltéskor ellenőrizni kell,
+  mint minden ellenséges bemenetet. Gépi kódot nem mentünk: memóriacímekhez kötött, és lemezről futtatni kockázatos.
+- **Több szál.** Egy oldal szkriptjei csak sorban futhatnak. Háttérszálra a beolvasás és a memóriatakarítás egy része
+  (YouTube: kb. 1,1 s) tehető.
+
 ### 10. Videó II.: minden formátum ✔ (0.12.0), VP8 nélkül
 AV1, 10 bites VP9 és HDR (a képernyőhöz igazított színekkel), MP3, FLAC, WAV és Ogg (Opus, Vorbis).
 **Feltétel:** minden formátum próbafájlja végigmegy és tekerhető, a hibás fájlok próbája egyiknél sem okoz összeomlást, és

@@ -203,6 +203,15 @@ fn functions() {
             "2y,3y,3y,1y,bound f,0,7",
         ),
         ("const f = (a, b) => a * b; f(3, 4)", "12"),
+        // Prototypes that lose something, or have already.
+        (
+            "function A() {} A.prototype.x = 1; A.prototype.y = 2; A.prototype.z = 3; const a = new A; var r = ''; for (var i = 0; i < 9; i++) { r += a.x + '' + a.y + a.z + ';'; if (i == 3) delete A.prototype.y; if (i == 5) A.prototype.y = 7; if (i == 7) Object.prototype.y = 0, delete A.prototype.y } delete Object.prototype.y; r + Object.keys(A.prototype)",
+            "123;123;123;123;1undefined3;1undefined3;173;173;103;x,z",
+        ),
+        (
+            "const p = {a: 1, b: 2, get c() { return this.d }}; delete p.a; const o = Object.create(p); o.d = 5; var r = []; for (var i = 0; i < 5; i++) { r.push(o.a, o.b, o.c); p.a = i } r.join() + Object.keys(p) + JSON.stringify(Object.getOwnPropertyDescriptor(p, 'b')) + (Object.getPrototypeOf(p) === Object.prototype)",
+            ",2,5,0,2,5,1,2,5,2,2,5,3,2,5b,c,a{\"value\":2,\"writable\":true,\"enumerable\":true,\"configurable\":true}true",
+        ),
         (
             "class P { #a = 1; b = this.#a + 1; get v() { return this.#a } set v(x) { this.#a = x } m() { return 'P' + this.b } static #s = 3; static t(o) { return #a in o ? o.#a : P.#s } #p() { return this.#a } q() { return this.#p() } } class Q extends P { c = super.m(); constructor(x) { super(); this.v = x; this.d = this.c + this.v } m() { return 'Q' + super.m() } } class R extends Q {} var r = []; for (var i = 0; i < 300; i++) { var o = new R(i); r = [o.b, o.c, o.d, o.m(), o.q(), P.t(o), P.t({}), Object.keys(o)] } r.join('|')",
             "2|P2|P2299|QP2|299|299|3|b,c,d",

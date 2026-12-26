@@ -1225,7 +1225,9 @@ impl Now {
                 self.seen(&v);
                 return Ok(v);
             };
-            let from = vm.look_for(code, i, o);
+            let is_length =
+                code.places[i as usize].key == crate::realm::k::LENGTH && matches!(vm.heap.kind(o), Kind::Array(_));
+            let from = if is_length { std::ptr::null() } else { vm.look_for(code, i, o) };
             if from.is_null() {
                 let Some(v) = vm.cached(code, i, &Value::Obj(o)) else { return Err(Leave) };
                 self.seen(&v);

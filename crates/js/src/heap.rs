@@ -674,10 +674,29 @@ impl Heap {
     /// prototype would leave a shape behind that nothing else ever has.
     pub fn make_unique(&mut self, o: Obj) {
         let object = self.get(o);
-        if object.dictionary.is_none() && !self.shape(object.shape).unique {
-            let proto = self.proto(o);
-            self.renew(o, proto, None);
+        match &object.dictionary {
+            None if !self.shape(object.shape).unique => {
+                let proto = self.proto(o);
+                self.renew(o, proto, None);
+            }
+            // Once more in order, others can remember where things are.
+            Some(d) if d.index.len() < MAX_SHAPED && matches!(object.kind, Kind::Ordinary | Kind::Function(_)) => {
+                self.settle(o);
+            }
+            _ => {}
         }
+    }
+
+    /// Turns a dictionary into a shape of its own.
+    fn settle(&mut self, o: Obj) {
+        let Some(d) = self.get_mut(o).dictionary.take() else { return };
+        let mut t = Table::default();
+        for (key, flags, value) in d.entries.into_iter().flatten() {
+            t.push(key, flags);
+            self.get_mut(o).slots.push(value);
+        }
+        self.give_shape(o, d.proto, t);
+        self.changed(o);
     }
 
     /// A new shape of its own, with another prototype or other flags.
@@ -689,6 +708,10 @@ impl Heap {
         for (i, (k, f)) in self.shaped_keys(o).into_iter().enumerate() {
             t.push(k, change.filter(|c| c.0 == i).map_or(f, |c| c.1));
         }
+        self.give_shape(o, proto, t);
+    }
+
+    fn give_shape(&mut self, o: Obj, proto: Option<Obj>, t: Table) {
         let len = t.keys.len() as u32;
         let table = Rc::new(RefCell::new(t));
         let next = HashMap::default();
@@ -1007,6 +1030,20 @@ impl Heap {
     pub fn remove(&mut self, o: Obj, key: Key) {
         if !self.has(o, key) {
             return;
+        }
+        let object = self.get(o);
+        if object.is_proto
+            && let Some((i, _)) = self.slot_in_shape(object.shape, key).filter(|_| object.dictionary.is_none())
+        {
+            // Everybody looks for something in there, so it stays in order.
+            let (proto, mut t) = (self.proto(o), Table::default());
+            let keys = self.shaped_keys(o).into_iter().filter(|(k, _)| *k != key);
+            keys.for_each(|(k, f)| t.push(k, f));
+            let mut values = std::mem::take(&mut self.get_mut(o).slots).into_vec();
+            values.remove(i);
+            values.into_iter().for_each(|v| self.get_mut(o).slots.push(v));
+            self.give_shape(o, proto, t);
+            return self.changed(o);
         }
         self.make_dictionary(o);
         self.changed(o);
