@@ -141,6 +141,11 @@ fn to_string(vm: &mut Vm, c: Call) -> Res {
     let Value::Obj(f) = this else { return Ok(Value::Undefined) };
     if let Kind::Function(closure) = vm.heap.kind(f) {
         let code = &closure.code.code;
+        // What the embedding program brings along is built in for the page.
+        if vm.platform.as_ref().is_some_and(|p| std::sync::Arc::ptr_eq(p, &code.source)) {
+            let name = vm.name_of(f);
+            return Ok(native_text(vm, &name.to_text()));
+        }
         let text = code.source.text.get(code.range.0 as usize..code.range.1 as usize).unwrap_or_default();
         return Ok(Value::Str(Str::from_source(text)));
     }
@@ -148,13 +153,17 @@ fn to_string(vm: &mut Vm, c: Call) -> Res {
         Some(Value::Str(s)) => s.to_text(),
         _ => String::new(),
     };
+    Ok(native_text(vm, &name))
+}
+
+fn native_text(vm: &mut Vm, name: &str) -> Value {
     // Only what could stand in a program.
     let word = name.trim_start_matches("get ").trim_start_matches("set ");
     let inner = word.strip_prefix("[Symbol.").and_then(|w| w.strip_suffix(']')).unwrap_or(word);
     let is_word = inner.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
         && !inner.starts_with(|c: char| c.is_ascii_digit());
-    let name = if is_word { name } else { String::new() };
-    Ok(vm.text(format!("function {name}() {{ [native code] }}")))
+    let name = if is_word { name } else { "" };
+    vm.text(format!("function {name}() {{ [native code] }}"))
 }
 
 fn has_instance(vm: &mut Vm, c: Call) -> Res {

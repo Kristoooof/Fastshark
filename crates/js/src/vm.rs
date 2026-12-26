@@ -259,7 +259,7 @@ pub struct Vm {
     pub stopped: Stop,
     pub symbols: HashMap<Str, Key>,
     /// Symbols of the embedding program that all worlds have in common.
-    common: HashMap<Box<str>, Key>,
+    pub(crate) common: HashMap<Box<str>, Key>,
     pub modules: Vec<Module>,
     /// The module that has just been prepared.
     pub(crate) ready: Option<Obj>,
@@ -274,6 +274,9 @@ pub struct Vm {
     pub limits: Limits,
     /// Where the functions of the embedding program are from.
     pub platform: Option<Arc<Source>>,
+    /// Some properties never change but have to look like getters. Reading them
+    /// stays as fast as it can be; the getters are in an object of this name.
+    pub faces: Option<Key>,
     pub(crate) deadline: Option<Instant>,
     pub(crate) ticks: u32,
     pub(crate) quick: crate::quick::Quick,
@@ -450,6 +453,7 @@ impl Vm {
             importer: None,
             rejected: Vec::new(),
             limits: Limits::default(),
+            faces: None,
             platform: None,
             deadline: None,
             ticks: 0,

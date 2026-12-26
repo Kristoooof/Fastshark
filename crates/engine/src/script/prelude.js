@@ -10,11 +10,14 @@ const LISTENERS = $.shared('listeners'), HANDLERS = $.shared('handlers'), CACHE 
 const hidden = (o, name, value) => Object.defineProperty(o, name, { value, writable: true, configurable: true });
 const define = (name, value) => hidden(window, name, value);
 const expose = (...classes) => classes.forEach(c => define(c.name, c));
-const getters = (proto, all) => { for (const k in all) Object.defineProperty(proto, k, { get: all[k], configurable: true, enumerable: true }); };
-const accessor = (proto, name, get, set) => Object.defineProperty(proto, name, { get, set, configurable: true, enumerable: true });
+const called = (f, name) => f && Object.defineProperty(f, 'name', { value: name, configurable: true });
+const getters = (proto, all) => { for (const k in all) Object.defineProperty(proto, k, { get: called(all[k], 'get ' + k), configurable: true, enumerable: true }); };
+const accessor = (proto, name, get, set) => Object.defineProperty(proto, name, { get: called(get, 'get ' + name), set: called(set, 'set ' + name), configurable: true, enumerable: true });
 const cached = (o, name, make) => { const c = o[CACHE] || (o[CACHE] = {}); return name in c ? c[name] : (c[name] = make()); };
 const tagged = (c, name = c.name) => Object.defineProperty(c.prototype, Symbol.toStringTag, { value: name, configurable: true });
 const constants = (c, all) => { for (const k in all) { const d = { value: all[k], enumerable: true }; Object.defineProperty(c, k, d); Object.defineProperty(c.prototype, k, d); } };
+// Reading these gives a value of ours, but pages may put another one there.
+const replaceable = (name, get) => Object.defineProperty(window, name, { get: called(get, 'get ' + name), set: v => { Object.defineProperty(window, name, { value: v, writable: true, configurable: true, enumerable: true }); }, configurable: true, enumerable: true });
 const illegal = c => { throw new TypeError(c ? `Failed to construct '${c.name}': Illegal constructor` : 'Illegal constructor'); };
 
 class DOMException extends Error {
@@ -418,7 +421,7 @@ if (!$.worker) {
 // The first picture of a page that shows something.
 let painted = !!$.worker;
 const paintedNow = () => { if (painted || !doc.body || !doc.body.firstElementChild) return; painted = true; const t = now(); for (const name of ['first-paint', 'first-contentful-paint']) { const e = new PerformancePaintTiming(S, { name, entryType: 'paint', startTime: t, duration: 0 }); MEASURES.push(e); measured(e); } };
-define('performance', performance);
+replaceable('performance', () => performance);
 tagged(Performance); tagged(PerformanceObserver); expose(Performance, PerformanceObserver);
 
 // ---- Nodes ----
@@ -2377,7 +2380,7 @@ const go = (u, replace) => { const p = $.url(String(u), doc.baseURI); if (!p) th
 const runUrl = u => { try { (0, eval)(decodeURIComponent(u.slice(11))); } catch (x) { report(x); } };
 PARTS.forEach((part, i) => accessor(Location.prototype, part, () => $.url($.address())[i], part === 'origin' ? undefined : v => { const u = part === 'href' ? v : $.setUrl($.address(), part, String(v)); if (u) go(u); }));
 const location = Object.create(Location.prototype);
-accessor(window, 'location', () => location, v => { location.href = v; });
+Object.defineProperty(window, 'location', { get: () => location, set: v => { location.href = v; }, configurable: !!$.worker, enumerable: true });
 expose(Location);
 let entries = [null], states = new Map(), lastState = 0;
 class History {
@@ -2852,7 +2855,7 @@ hidden(ReadableStream.prototype, Symbol.asyncIterator, ReadableStream.prototype.
 const IteratorOfStream = Object.create(Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}.prototype)), Object.getOwnPropertyDescriptors({ next() { return Object(this) === this && this[R] ? this[R].next() : Promise.reject(new TypeError('Illegal invocation')); }, return(v) { return Object(this) === this && this[R] ? this[R].end(v) : Promise.reject(new TypeError('Illegal invocation')); } }));
 const pipeOptions = o => { o = dictionary(o, 'options'); const p = { preventAbort: !!o.preventAbort, preventCancel: !!o.preventCancel, preventClose: !!o.preventClose, signal: o.signal }; if (p.signal !== undefined && !(Object(p.signal) === p.signal && p.signal instanceof AbortSignal && Object.hasOwn(p.signal, 'aborted'))) throw new TypeError("member signal is not of type AbortSignal."); return p; };
 
-const CLOSE = Symbol('close');
+const CLOSE = $.shared('close');
 const wsClosing = s => !!(s.closing || s.closes);
 const wsAbort = (s, reason) => {
   if (s.state === 'closed' || s.state === 'errored') return Promise.resolve(); abort(s.controller.signal, reason); if (s.state === 'closed' || s.state === 'errored') return Promise.resolve();
@@ -3422,7 +3425,7 @@ define('postMessage', function postMessage(m, target, transfer) {
 
 // ---- Windows elsewhere ----
 
-const FAR = Symbol('far'), farWindows = new Map();
+const FAR = $.shared('far'), farWindows = new Map();
 const keepOut = what => { throw new DOMException(`Failed to read a named property '${what}' from 'Window': Blocked a frame with origin "${$.frameOrigin()}" from accessing a cross-origin frame.`, 'SecurityError'); };
 const farMethods = {
   postMessage(m, target, transfer) { const [id, inner] = this[FAR]; $.framePost(id, inner, packed(m, target && typeof target === 'object' ? target : transfer), receiverOf(target, $.frameOrigin())); },
@@ -3457,16 +3460,19 @@ Object.setPrototypeOf(window, Window.prototype);
 expose(Window);
 tagged(Window);
 const around = $.frameAround(), above = $.frameAbove();
-for (const k of ['window', 'self', 'frames']) Object.defineProperty(window, k, { value: window, writable: k !== 'window', configurable: !!$.worker || k !== 'window', enumerable: true });
+// Everything uses these two, so they are plain values which only look like getters.
+const FACES = $.shared('faces'); $.faces(FACES);
+const fixed = (name, value, get) => { Object.defineProperty(window, name, { value, configurable: !!$.worker, enumerable: true }); (window[FACES] || hidden(window, FACES, Object.create(null))[FACES])[name] = Object.getOwnPropertyDescriptor(get, name).get; };
+fixed('window', window, { get window() { return window; } });
+replaceable('self', () => window); replaceable('frames', () => window);
 Object.defineProperty(window, 'top', { get: () => above ? above[1] : around.length ? farWindow(around[around.length - 2]) : window, configurable: !!$.worker, enumerable: true });
-const changeable = (name, get) => Object.defineProperty(window, name, { get, set: v => { Object.defineProperty(window, name, { value: v, writable: true, configurable: true, enumerable: true }); }, configurable: true, enumerable: true });
-changeable('parent', () => above ? above[0] : around.length ? farWindow(around[0]) : window);
-changeable('length', () => $.frameList());
-define('document', doc);
+replaceable('parent', () => above ? above[0] : around.length ? farWindow(around[0]) : window);
+replaceable('length', () => $.frameList());
+fixed('document', doc, { get document() { return doc; } });
 Object.assign(window, { name: '', closed: false, opener: null, frameElement: above && above[2], status: '', origin: $.frameOrigin(), isSecureContext: $.secure, crossOriginIsolated: false, external: {}, offscreenBuffering: true });
 for (const k of ['locationbar', 'menubar', 'personalbar', 'scrollbars', 'statusbar', 'toolbar']) define(k, { visible: true });
 getters(window, {
-  innerWidth: () => $.viewport()[0], innerHeight: () => $.viewport()[1], outerWidth: () => $.viewport()[0], outerHeight: () => $.viewport()[1] + 80, devicePixelRatio: () => $.viewport()[2],
+  innerWidth: () => $.viewport()[0], innerHeight: () => $.viewport()[1], outerWidth: () => inFrame() ? monitor()[0] : $.viewport()[0], outerHeight: () => inFrame() ? monitor()[1] : $.viewport()[1] + 80, devicePixelRatio: () => $.viewport()[2],
   scrollX: () => $.scrolled()[0], scrollY: () => $.scrolled()[1], pageXOffset: () => $.scrolled()[0], pageYOffset: () => $.scrolled()[1],
   screenX: () => 0, screenY: () => 0, screenLeft: () => 0, screenTop: () => 0, event: () => undefined,
 });
@@ -3498,9 +3504,10 @@ $.scrolling = e => { clearTimeout(RESTING.get(e)); RESTING.set(e, setTimeout(() 
 const scrollTo = (x, y) => { let b; if (typeof x === 'object' && x) ({ left: x, top: y, behavior: b } = x); glide(null, x, y, b); };
 define('scrollTo', scrollTo); define('scroll', scrollTo);
 define('scrollBy', (x, y) => { let b; if (typeof x === 'object' && x) ({ left: x = 0, top: y = 0, behavior: b } = x); const [l, t] = goalOf(null); glide(null, l + (+x || 0), t + (+y || 0), b); });
-const screen = {}; getters(screen, { width: () => $.viewport()[0], height: () => $.viewport()[1] + 80, availWidth: () => $.viewport()[0], availHeight: () => $.viewport()[1] + 80, availLeft: () => 0, availTop: () => 0 });
+const monitor = () => $.screen() || [$.viewport()[0], $.viewport()[1] + 80], inFrame = () => !!(above || around.length);
+const screen = {}; getters(screen, { width: () => monitor()[0], height: () => monitor()[1], availWidth: () => monitor()[0], availHeight: () => monitor()[1], availLeft: () => 0, availTop: () => 0 });
 Object.assign(screen, { colorDepth: 24, pixelDepth: 24, orientation: Object.assign(new EventTarget(), { type: 'landscape-primary', angle: 0 }) });
-define('screen', screen);
+replaceable('screen', () => screen);
 const call = f => typeof f === 'function' ? f : (f = String(f), () => (0, eval)(f));
 define('setTimeout', function setTimeout(f, ms, ...a) { return $.timer(call(f), +ms || 0, false, a); });
 define('setInterval', function setInterval(f, ms, ...a) { return $.timer(call(f), +ms || 0, true, a); });
@@ -3541,14 +3548,14 @@ define('localStorage', $.newStorage(Storage.prototype, false)); define('sessionS
 
 const agent = $.agent, languages = Object.freeze($.languages);
 class Navigator {}
-const navigator = new Navigator();
+const navigator = new Navigator(), PLUGINS = [{}, {}];
 class UserActivation { constructor() { illegal(); } get hasBeenActive() { return $.active(); } get isActive() { return $.activeNow(); } }
 tagged(UserActivation); expose(UserActivation);
 const activation = Object.create(UserActivation.prototype); getters(Navigator.prototype, { userActivation: () => activation });
 getters(Navigator.prototype, {
   userAgent: () => agent, appVersion: () => agent.replace(/^Mozilla\//, ''), appName: () => 'Netscape', appCodeName: () => 'Mozilla', product: () => 'Gecko', productSub: () => '20030107', vendor: () => '', vendorSub: () => '', platform: () => $.platform, oscpu: () => undefined,
   language: () => languages[0], languages: () => languages, onLine: () => true, cookieEnabled: () => true, doNotTrack: () => null, webdriver: () => false, pdfViewerEnabled: () => false,
-  hardwareConcurrency: () => 4, deviceMemory: () => 4, maxTouchPoints: () => 0, plugins: () => Object.assign([], { item: () => null, namedItem: () => null, refresh() {} }), mimeTypes: () => Object.assign([], { item: () => null, namedItem: () => null }),
+  hardwareConcurrency: () => 4, deviceMemory: () => 4, maxTouchPoints: () => 0, plugins: () => PLUGINS[0], mimeTypes: () => PLUGINS[1],
 });
 Object.assign(Navigator.prototype, {
   javaEnabled: () => false, sendBeacon(u, d) { const [b, t] = pack(d), p = $.url(String(u), doc.baseURI); if (!p) throw new TypeError('Invalid URL'); $.request(p[0], 'POST', t ? ['content-type', t] : [], b, 'include', false, false, false, () => {}); return true; }, vibrate: () => false,
@@ -3558,7 +3565,7 @@ Object.assign(Navigator.prototype, {
   geolocation: { getCurrentPosition: (ok, no) => { if (no) $.task(() => no({ code: 1, message: 'User denied Geolocation' })); }, watchPosition: () => 0, clearWatch() {} },
   storage: { estimate: () => Promise.resolve({ usage: 0, quota: 5 << 20 }), persist: () => Promise.resolve(false), persisted: () => Promise.resolve(false) },
 });
-define('navigator', navigator); define('clientInformation', navigator);
+getters(window, { navigator: () => navigator }); replaceable('clientInformation', () => navigator);
 expose(Navigator); tagged(Navigator);
 
 class Crypto {
@@ -3566,7 +3573,7 @@ class Crypto {
   randomUUID() { const b = $.random(16); b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128; const h = Array.from(b, x => x.toString(16).padStart(2, '0')).join(''); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`; }
 }
 const crypto = new Crypto();
-define('crypto', crypto);
+getters(window, { crypto: () => crypto });
 expose(Crypto);
 
 const counts = {}, timers = {};
@@ -4081,7 +4088,7 @@ const pathOf = p => { // Checks a key path and returns it as text for the file.
   if (Array.isArray(all) && !all.length) throw failure('SyntaxError', 'The keyPath argument contains an invalid key path.');
   return JSON.stringify(all);
 };
-const NONE = Symbol('none');
+const NONE = $.shared('none');
 const along = (v, path) => {
   if (Array.isArray(path)) { const out = []; for (const p of path) { const x = along(v, p); if (x === NONE) return NONE; out.push(x); } return out; }
   if (path === '') return v;
@@ -4705,7 +4712,7 @@ const fetchCues = async e => {
   try { const r = await fetch(u[0], s.e.crossOrigin === null ? { mode: 'same-origin' } : { credentials: s.e.crossOrigin === 'use-credentials' ? 'include' : 'same-origin' }); if (r.ok || u[1] === 'file:') l = readCues(new TextDecoder().decode(await r.arrayBuffer())); } catch { /* Told below. */ }
   if (s.src !== u[0]) return; e[READ] = l ? 2 : 3; if (l) for (const c of l) { c[S].track = e.track; s.cues.push(c); } s.cues.sort(inOrder); retold(e.track); $.task(() => say(e, l ? 'load' : 'error'));
 };
-const READ = Symbol();
+const READ = $.shared('read');
 // The tracks among the children of a film, in their order, and then those of
 // scripts.
 const findTracks = e => {
@@ -5173,7 +5180,7 @@ const cacheKit = () => {
     return [{ c: id, u, p: pathOf(u), m: 'GET', h: Headers.raw(q.headers).flat(), f: { mode, credentials, cache, redirect, referrer, referrerPolicy, integrity, destination }, r: [f.type, f.url, f.redirected, f.status, f.statusText, Headers.raw(f.headers).flat()], b: b !== null }, b, q];
   };
   const store = all => change('readwrite', async (names, entries, bodies) => { for (const [e, b, q] of all) { for (const [k] of await find(entries, e.c, q, {})) { entries.delete(k); bodies.delete(k); } const k = await wait(entries.add(e)); if (b) bodies.add(b.byteLength === b.buffer.byteLength ? b.buffer : b.slice().buffer, k); } });
-  const ID = Symbol('cache');
+  const ID = $.shared('cache');
   class Cache {
     constructor(k, id) { if (k !== S) illegal(); hidden(this, ID, id); }
     async match(q, o) { need(arguments, 1); o = wishesOf(o); q = toRequest(q); return change('readonly', async (n, entries, bodies) => { const [first] = await find(entries, this[ID], q, o); return first && answerOf(first, bodies); }); }
@@ -5206,7 +5213,7 @@ const cacheKit = () => {
   return { Cache, CacheStorage, caches: new CacheStorage(S) };
 };
 const serviceKit = () => {
-  const OF = Symbol('service'), workers = new Map(), places = new Map();
+  const OF = $.shared('service'), workers = new Map(), places = new Map();
   class ServiceWorker extends EventTarget {
     constructor(k, [id, url, state]) { super(); if (k !== S) illegal(); hidden(this, OF, { id, url, state }); }
     get scriptURL() { return this[OF].url; } get state() { return this[OF].state; }
@@ -5280,7 +5287,7 @@ const serveOthers = WorkerGlobalScope => {
   class ServiceWorkerGlobalScope extends WorkerGlobalScope {}
   handlers(ServiceWorkerGlobalScope.prototype, 'install activate fetch message messageerror push notificationclick notificationclose sync periodicsync');
   Object.setPrototypeOf(window, ServiceWorkerGlobalScope.prototype); delete window.postMessage; delete window.close; delete window.name; delete window.XMLHttpRequest;
-  const LIFE = Symbol('life'), life = e => e[LIFE];
+  const LIFE = $.shared('life'), life = e => e[LIFE];
   class ExtendableEvent extends Event {
     constructor(type, o) { super(type, o); hidden(this, LIFE, { open: 0, bad: false, live: false, busy: false, done: null }); }
     waitUntil(p) {
@@ -5313,7 +5320,7 @@ const serveOthers = WorkerGlobalScope => {
     try { const all = await whole(await answer, request); $.served(ticket, all); handled(); } catch (x) { $.log('error', `The FetchEvent for "${url}" resulted in a network error response: ${x && x.message || x}`); $.served(ticket, `The service worker failed: ${x && x.message || x}`); not(x); }
     await over;
   };
-  const CLIENT = Symbol('client');
+  const CLIENT = $.shared('client');
   class Client { constructor(k, id, url, type) { if (k !== S) illegal(); hidden(this, CLIENT, id); Object.assign(this, { id: String(id), url, type, frameType: type === 'window' ? 'top-level' : 'none' }); } postMessage(m, transfer) { need(arguments, 1); $.toClient(this[CLIENT], packed(m, transfer)); } }
   class WindowClient extends Client { get visibilityState() { return 'visible'; } get focused() { return false; } focus() { return Promise.reject(new DOMException('Not allowed to focus a window.', 'InvalidAccessError')); } navigate() { return Promise.reject(new TypeError('Cannot navigate this client.')); } }
   const clientOf = ([id, url, , page]) => page ? new WindowClient(S, id, url, 'window') : new Client(S, id, url, 'worker');
@@ -5620,10 +5627,18 @@ if (!$.worker) {
     static requestPermission(f) { if (typeof f === 'function') $.task(() => f('denied')); return Promise.resolve('denied'); }
   }
   handlers(Notification.prototype, 'click show error close'); tagged(Notification); expose(Notification);
-  for (const [name, o] of [['Screen', screen], ['ScreenOrientation', screen.orientation], ['PluginArray', navigator.plugins], ['MimeTypeArray', navigator.mimeTypes], ['Scheduler', window.scheduler]]) {
+  for (const [name, o] of [['Screen', screen], ['ScreenOrientation', screen.orientation], ['Scheduler', window.scheduler]]) {
     const c = sealed(name, ''); if (o instanceof EventTarget) { Object.setPrototypeOf(c.prototype, EventTarget.prototype); handlers(c.prototype, 'change'); }
-    if (name !== 'PluginArray' && name !== 'MimeTypeArray') { for (const k of Object.getOwnPropertyNames(o)) { const d = Object.getOwnPropertyDescriptor(o, k); if (!d.configurable) continue; delete o[k]; Object.defineProperty(c.prototype, k, 'value' in d && typeof d.value !== 'function' ? { get: () => d.value, enumerable: true, configurable: true } : d); } Object.setPrototypeOf(o, c.prototype); }
+    { for (const k of Object.getOwnPropertyNames(o)) { const d = Object.getOwnPropertyDescriptor(o, k); if (!d.configurable) continue; delete o[k]; Object.defineProperty(c.prototype, k, 'value' in d && typeof d.value !== 'function' ? { get: () => d.value, enumerable: true, configurable: true } : d); } Object.setPrototypeOf(o, c.prototype); }
   }
+  // There are none: what they were for is built in.
+  ['PluginArray', 'MimeTypeArray'].forEach((name, i) => {
+    const c = sealed(name, ''), of = o => { if (o !== PLUGINS[i]) throw new TypeError('Illegal invocation'); return o; };
+    Object.defineProperties(c.prototype, Object.getOwnPropertyDescriptors({ get length() { return of(this), 0; }, item() { need(arguments, 1); of(this); return null; }, namedItem() { need(arguments, 1); of(this); return null; } }));
+    if (!i) c.prototype.refresh = { refresh() { of(this); } }.refresh;
+    hidden(c.prototype, Symbol.iterator, Array.prototype.values); Object.setPrototypeOf(PLUGINS[i], c.prototype);
+  });
+  sealed('Plugin', ''); sealed('MimeType', '');
   Object.assign(ScreenOrientation.prototype, { lock: refused('screen.orientation.lock() is not available on this device.', 'NotSupportedError'), unlock() {} });
   for (const name of ['DOMRectList', 'DOMStringMap', 'FileList', 'FontFaceSet']) if (!window[name]) sealed(name, '');
   if (!('stackTraceLimit' in Error)) Error.stackTraceLimit = 10;
@@ -6068,9 +6083,15 @@ if (!$.worker) {
 
 // Frameworks tell by these names what is a plain object, which they may wrap.
 for (const k of 'AbortController AbortSignal Attr BroadcastChannel CDATASection CharacterData Crypto CustomElementRegistry DOMImplementation DOMParser DOMPoint DOMRectReadOnly DocumentType FileReader FontFace History IntersectionObserver IntersectionObserverEntry Location MathMLElement MediaQueryList MessageChannel MessagePort MutationObserver MutationRecord Node NodeIterator ProcessingInstruction ResizeObserver SVGGraphicsElement ShadowRoot Storage TextDecoder TextEncoder TreeWalker Worker XMLDocument XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload XMLSerializer'.split(' ')) if (window[k] && !Object.hasOwn(window[k].prototype, Symbol.toStringTag)) tagged(window[k], k);
+// Their properties belong to the one object there is, not to the prototype.
+const BRAND = $.shared('brand');
+for (const o of [navigator, screen]) {
+  hidden(o, BRAND, o === screen ? 'Screen' : 'Navigator'); const p = Object.getPrototypeOf(o), all = Object.getOwnPropertyDescriptors(p);
+  for (const k in all) if (all[k].get) { const { get } = all[k], is = o[BRAND]; Object.defineProperty(p, k, { get: Object.getOwnPropertyDescriptor({ get [k]() { if (typeof this !== 'object' || !this || this[BRAND] !== is) throw new TypeError('Illegal invocation'); return get.call(this); } }, k).get }); }
+}
 if ($.worker) {
   // A worker has no document. What scripts may see of the rest is listed here.
-  const keep = new Set('CryptoKey SubtleCrypto Cache CacheStorage caches ServiceWorker NavigationPreloadManager ServiceWorkerRegistration ServiceWorkerContainer AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' '));
+  const keep = new Set('Intl CryptoKey SubtleCrypto Cache CacheStorage caches ServiceWorker NavigationPreloadManager ServiceWorkerRegistration ServiceWorkerContainer AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' '));
   for (const k of Object.getOwnPropertyNames(window)) if (!$.before.has(k) && !keep.has(k) && !k.startsWith('IDB')) delete window[k];
   class WorkerGlobalScope extends EventTarget { constructor() { super(); illegal(); } }
   class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}

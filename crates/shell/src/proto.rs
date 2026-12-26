@@ -84,6 +84,8 @@ pub enum ToSite {
     Cookies,
     /// The user has cleared what pages had stored.
     Cleared,
+    /// The window is on a screen of this size now, in CSS pixels.
+    Screen(Option<(f32, f32)>),
     /// Only for tests: end at once, as if by a grave error.
     Crash,
     /// Only for tests: try what must not be possible.
@@ -96,7 +98,7 @@ pub enum ToSite {
 
 wire!(enum ToSite {
     Hello(h), Buffer { tab, id, width, height, handle }, NoBuffer { tab }, Port { port, parcel }, Sound { rate, handle }, Open(o), Early { tab, url, content_type, start }, Cancel { tab }, Tab { tab, input },
-    Close { tab }, Reply { id, answer }, Socket { id, event }, Report { id }, Serve { id, url }, Ping, Cookies, Cleared, Crash, TryEscape { file, address, other },
+    Close { tab }, Reply { id, answer }, Socket { id, event }, Report { id }, Serve { id, url }, Ping, Cookies, Cleared, Screen(size), Crash, TryEscape { file, address, other },
 });
 
 /// A message of a script, with the numbers of the ports that go along.
@@ -150,8 +152,9 @@ pub struct Hello {
     pub console: bool,
     /// Pictures are decoded before the page is drawn, not after.
     pub patient: bool,
+    pub screen: Option<(f32, f32)>,
 }
-wire!(struct Hello { language, zone, fonts, console, patient });
+wire!(struct Hello { language, zone, fonts, console, patient, screen });
 wire!(struct Installed { path, index, families, name, style, weight, stretch, monospaced });
 
 /// A document for a tab.

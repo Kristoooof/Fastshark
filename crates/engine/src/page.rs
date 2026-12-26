@@ -171,6 +171,17 @@ impl Chars {
     }
 }
 
+/// The size of the screen in CSS pixels, if anybody has said so.
+static SCREEN: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+
+pub fn set_screen(size: Option<(f32, f32)>) {
+    *SCREEN.lock().unwrap_or_else(PoisonError::into_inner) = size.filter(|s| s.0 >= 1.0 && s.1 >= 1.0);
+}
+
+pub fn screen() -> Option<(f32, f32)> {
+    *SCREEN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// A resource, by its address as it is written in the page.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Wanted {

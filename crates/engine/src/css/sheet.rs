@@ -166,6 +166,12 @@ pub enum MediaQuery {
     MinHeight(f32),
     MaxHeight(f32),
     Landscape(bool),
+    /// The width of the screen, or its height: from and to.
+    Screen {
+        tall: bool,
+        from: f32,
+        to: f32,
+    },
     Not(Box<MediaQuery>),
     All(Vec<MediaQuery>),
     Any(Vec<MediaQuery>),
@@ -188,6 +194,10 @@ impl MediaQuery {
             MediaQuery::MinHeight(h) => v.height >= *h,
             MediaQuery::MaxHeight(h) => v.height <= *h,
             MediaQuery::Landscape(l) => (v.width >= v.height) == *l,
+            MediaQuery::Screen { tall, from, to } => {
+                let (w, h) = crate::page::screen().unwrap_or((v.width, v.height + 80.0));
+                (*from..=*to).contains(&if *tall { h } else { w })
+            }
             MediaQuery::Not(q) => !q.matches(v),
             MediaQuery::All(q) => q.iter().all(|q| q.matches(v)),
             MediaQuery::Any(q) => q.iter().any(|q| q.matches(v)),
@@ -258,8 +268,23 @@ fn feature(v: &[Cv]) -> MediaQuery {
     let Some(value) = w.get(colon + 1) else { return MediaQuery::Const(false) };
     let len = |f: fn(f32) -> MediaQuery| media_length(value).map_or(MediaQuery::Const(false), f);
     match name.as_str() {
-        "min-width" | "min-device-width" => len(MediaQuery::MinWidth),
-        "max-width" | "max-device-width" => len(MediaQuery::MaxWidth),
+        "min-width" => len(MediaQuery::MinWidth),
+        "max-width" => len(MediaQuery::MaxWidth),
+        n if n.ends_with("device-width") || n.ends_with("device-height") => {
+            let Some(v) = media_length(value) else { return MediaQuery::Const(false) };
+            let (from, to) = match () {
+                () if n.starts_with("min-") => (v, f32::INFINITY),
+                () if n.starts_with("max-") => (0.0, v),
+                () => (v - 0.01, v + 0.01),
+            };
+            MediaQuery::Screen { tall: n.ends_with("height"), from, to }
+        }
+        "width" => media_length(value).map_or(MediaQuery::Const(false), |v| {
+            MediaQuery::All(vec![MediaQuery::MinWidth(v), MediaQuery::MaxWidth(v)])
+        }),
+        "height" => media_length(value).map_or(MediaQuery::Const(false), |v| {
+            MediaQuery::All(vec![MediaQuery::MinHeight(v), MediaQuery::MaxHeight(v)])
+        }),
         "min-height" => len(MediaQuery::MinHeight),
         "max-height" => len(MediaQuery::MaxHeight),
         "orientation" => MediaQuery::Landscape(value.is("landscape")),

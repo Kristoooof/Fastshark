@@ -1252,6 +1252,13 @@ impl App {
         }
     }
 
+    /// Pages may ask for the size of the screen, which can be another one now.
+    fn measure_screen(&self) {
+        let screen = self.window.as_ref().and_then(|(w, _)| w.current_monitor()).map(|m| m.size());
+        let k = self.page_scale();
+        self.sites.set_screen(screen.map(|s| (s.width as f32 / k, s.height as f32 / k)));
+    }
+
     /// Gives the process of the visible page something to draw on.
     fn fit(&mut self, chrome: &Chrome) {
         let a = chrome.page_area();
@@ -1262,6 +1269,7 @@ impl App {
         let id = self.tab().id;
         if self.told != Some((id, viewport, scale)) {
             self.told = Some((id, viewport, scale));
+            self.measure_screen();
             self.tab().tell_both(TabInput::Viewport(viewport, scale));
         }
         self.frames.set_scale(id, scale);
@@ -2087,6 +2095,7 @@ impl ApplicationHandler<Event> for App {
         match created {
             Ok(w) => {
                 self.window = Some(w);
+                self.measure_screen();
                 self.show_address();
                 self.look_again();
             }

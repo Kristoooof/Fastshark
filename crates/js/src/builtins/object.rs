@@ -341,9 +341,19 @@ fn get_descriptor(vm: &mut Vm, c: Call) -> Res {
     let o = vm.to_object(&o)?;
     let key = vm.to_key(&key)?;
     Ok(match vm.get_own(o, key)? {
-        Some(s) => vm.slot_descriptor(&s),
+        Some(s) => descriptor_of(vm, o, key, s),
         None => Value::Undefined,
     })
+}
+
+fn descriptor_of(vm: &mut Vm, o: Obj, key: crate::value::Key, mut s: crate::heap::Slot) -> Value {
+    if !s.flags.has(Flags::WRITABLE)
+        && let Some(faces) = vm.faces.and_then(|f| vm.heap.find(o, f)).and_then(|s| s.value.as_obj())
+        && let Some(getter) = vm.heap.find(faces, key).and_then(|s| s.value.as_obj())
+    {
+        s.value = Value::Accessor(Some(getter.into()), None);
+    }
+    vm.slot_descriptor(&s)
 }
 
 fn get_descriptors(vm: &mut Vm, c: Call) -> Res {
@@ -352,7 +362,7 @@ fn get_descriptors(vm: &mut Vm, c: Call) -> Res {
     let out = vm.plain_object();
     for key in vm.own_keys(o)? {
         if let Some(s) = vm.get_own(o, key)? {
-            let d = vm.slot_descriptor(&s);
+            let d = descriptor_of(vm, o, key, s);
             vm.heap.put(out, key, d, Flags::ALL);
         }
     }

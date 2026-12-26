@@ -532,7 +532,13 @@ tehát nem elég: a kiszolgáló a mögötte lévő mérést is minősíti.
 **Időzóna – 0.12.3.** A védett folyamat nem tudta lekérdezni az időzónát, ezért minden oldal UTC-t látott, a naptár pedig rossz órát
 mutatott. 2026 decembere óta több böngészőnél is pontosan ezt a leállást okozza, ha az oldal UTC-t lát (Ladybird #17838,
 mirainc/youtube-attestation-repro). Most a böngésző adja át a zóna nevét, az eltolást a beépített adatbázisból számoljuk
-(`zones.rs`), és az önellenőrzés is nézi. Hogy a YouTube-hibát megszünteti-e, azt a felhasználó gépén kell látni.
+(`zones.rs`), és az önellenőrzés is nézi. A felhasználónál ez önmagában nem volt elég.
+
+**Egy oldal, egy név – 0.12.4.** Az oldal és a `navigator` az ismert böngészőhöz hasonlító nevet látta, a szkriptek kérései (`fetch`, a
+filmrészletek, a websocket) viszont a sajátunkat vitték. A FreeTube #10192 szerint éppen az ilyen eltérés ront el jegyeket. Most a
+`user_agent_for` mindenhol az oldal címéből indul. Rendbe jött még: a beépített függvények nem mutatják a forrásukat, `Intl` a
+háttérszálakban, valódi képernyőméret, a `window`, `document`, `navigator` szabványos alakja (`tests/scripts/builtin.js`).
+A Shortsok azért mennek hibátlanul, mert rövidebbek annál a kb. 60 másodpercnyi filmnél, amelyet a kiszolgáló ellenőrzés nélkül is elküld.
 
 ### 9/k. A Twitch-chat és a görgethető dobozok – 0.12.4
 
@@ -617,7 +623,7 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 
 ## Ismert hiányok
 
-**YouTube:** a kb. egy perc utáni leállás legvalószínűbb oka (rossz időzóna) a 0.12.3-ban javítva; valódi gépen ellenőrizni kell.
+**YouTube:** a kb. egy perc utáni leállás legvalószínűbb oka az eltérő böngészőnév volt, a 0.12.4-ben javítva; valódi gépen ellenőrizni kell.
 
 **Megjelenítés:** nincs `border-image`, `scroll-snap`, függőleges írás és 3D-s átalakítás; az SVG-képekben a szöveg nem látszik. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
 

@@ -763,6 +763,21 @@ fn viewport(vm: &mut Vm, _: Call) -> Res {
     Ok(numbers(vm, &all))
 }
 
+/// The size of the screen, or nothing.
+fn screen(vm: &mut Vm, _: Call) -> Res {
+    match crate::page::screen() {
+        Some((w, h)) => Ok(numbers(vm, &[w.round(), h.round()])),
+        None => Ok(Value::Null),
+    }
+}
+
+/// `faces(name)`: under this name an object has the getters that some of its
+/// properties have to look like.
+fn faces(vm: &mut Vm, c: Call) -> Res {
+    vm.faces = Some(vm.to_key(&vm.arg(c, 0))?);
+    NOTHING
+}
+
 fn bounds(vm: &mut Vm, c: Call) -> Res {
     let id = element(vm, c)?;
     let [x0, y0, x1, y1] = frames::laid_out(vm).measure(id).map_or([0.0; 4], |a| a.rect);
@@ -2079,6 +2094,8 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("media", 1, media),
         ("supports", 1, supports),
         ("viewport", 0, viewport),
+        ("screen", 0, screen),
+        ("faces", 1, faces),
         ("box", 1, bounds),
         ("isRendered", 1, is_rendered),
         ("offsetParent", 1, offset_parent),

@@ -1,0 +1,20 @@
+const native = f => /^function [\w $]*\(\) \{ \[native code\] \}$/.test(Function.prototype.toString.call(f));
+check('functions of the browser hide their source', () => [setTimeout, fetch, btoa, performance.now, crypto.getRandomValues, Navigator, Element, Element.prototype.closest, URL, addEventListener, HTMLElement.prototype.click, Map, Promise].map(native));
+check('text of built-ins', () => [String(setTimeout), String(Navigator), String(Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent').get), String(document.createElement)]);
+check('own functions show theirs', () => String(function a(b) { return 1; }));
+const how = (o, k) => { const d = Object.getOwnPropertyDescriptor(o, k); return d && [typeof d.get, typeof d.set, 'value' in d, d.enumerable, d.configurable]; };
+for (const k of ['window', 'document', 'self', 'navigator', 'screen', 'performance', 'crypto', 'frames', 'location']) check('window.' + k, () => how(window, k));
+check('names of the getters', () => ['document', 'navigator', 'window'].map(k => Object.getOwnPropertyDescriptor(window, k).get.name));
+check('getters work', () => { const g = k => Object.getOwnPropertyDescriptor(window, k).get.call(window); return [g('document') === document, g('window') === window, g('navigator') === navigator]; });
+check('window stays', () => { try { window = 1; } catch (e) {} try { document = 2; } catch (e) {} try { navigator = 3; } catch (e) {} return [typeof window, typeof document, typeof navigator, delete window.document]; });
+check('strict', () => { 'use strict'; try { window.document = 1; return 'ok'; } catch (e) { return e.name; } });
+check('others can be replaced', () => { const s = self; self = 5; const v = [self, how(window, 'self')]; self = s; return v; });
+check('wrong this', () => ['userAgent', 'language', 'plugins', 'webdriver'].map(k => { try { return String(Object.getOwnPropertyDescriptor(Navigator.prototype, k).get.call({})); } catch (e) { return e.name; } }));
+check('screen of nobody', () => { try { return Object.getOwnPropertyDescriptor(Screen.prototype, 'width').get.call({}); } catch (e) { return e.name; } });
+check('plugins', () => [navigator.plugins instanceof PluginArray, navigator.plugins === navigator.plugins, Array.isArray(navigator.plugins), Object.prototype.toString.call(navigator.plugins), Object.prototype.toString.call(navigator.mimeTypes), typeof navigator.plugins.refresh, navigator.plugins.item(99), navigator.plugins.namedItem('x'), typeof Plugin, typeof MimeType]);
+check('nothing of the browser is in sight', () => [Object.getOwnPropertySymbols(window).filter(s => s !== Symbol.toStringTag).length, Object.getOwnPropertySymbols(navigator).length, Object.getOwnPropertySymbols(screen).length, Object.keys(navigator).length]);
+check('screen', () => [matchMedia(`(device-width: ${screen.width}px)`).matches, matchMedia(`(min-device-height: ${screen.height}px)`).matches, matchMedia(`(max-device-width: ${screen.width - 1}px)`).matches, matchMedia(`(width: ${innerWidth}px)`).matches, screen.width >= innerWidth]);
+check('in a worker', () => new Promise(f => {
+  const w = new Worker(URL.createObjectURL(new Blob([`postMessage([typeof Intl, new Intl.NumberFormat('en').format(1234.5), Intl.DateTimeFormat().resolvedOptions().timeZone, navigator.userAgent, typeof document, typeof window, self === globalThis, /native code/.test(setTimeout)])`])));
+  w.onmessage = e => { const [a, b, zone, agent, ...rest] = e.data; f([a, b, zone === Intl.DateTimeFormat().resolvedOptions().timeZone, agent === navigator.userAgent, ...rest]); };
+}));

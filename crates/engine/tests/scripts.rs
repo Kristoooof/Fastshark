@@ -156,6 +156,11 @@ fn scrolling() {
 }
 
 #[test]
+fn builtin() {
+    compare("builtin");
+}
+
+#[test]
 fn names() {
     compare("names");
 }

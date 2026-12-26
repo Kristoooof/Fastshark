@@ -112,6 +112,7 @@ impl Net {
         let cross_site = crate::cookies::partition(&http) != partition;
         let from = Origin { partition, cross_site, safe_navigation: false };
         let headers = [
+            ("user-agent", crate::net::user_agent_for(&c.page)),
             ("connection", "Upgrade".into()),
             ("upgrade", "websocket".into()),
             ("sec-websocket-version", "13".into()),

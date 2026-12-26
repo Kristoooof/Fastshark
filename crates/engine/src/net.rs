@@ -625,9 +625,11 @@ impl Net {
         };
         set("accept", accept);
         set("accept-language", self.language.as_deref().unwrap_or_default());
-        if is_choosy(url) {
-            set("user-agent", &user_agent_for(url));
-        }
+        // Everything that belongs to a page goes by the name its scripts see.
+        set(
+            "user-agent",
+            &user_agent_for(r.referrer.filter(|f| r.kind != Kind::Document && is_choosy(f)).unwrap_or(url)),
+        );
         if crate::cookies::is_trustworthy(url) {
             let framed = r.partition.is_some();
             let (dest, mode) = match r.kind {
@@ -797,6 +799,7 @@ impl Net {
             let origin = Origin { partition, cross_site, safe_navigation: false };
             let mut headers = HeaderMap::new();
             let all = [
+                ("user-agent", user_agent_for(page)),
                 ("accept", "*/*".to_string()),
                 ("range", format!("bytes={from}-{}", from.saturating_add(length - 1))),
                 ("accept-encoding", "identity".into()),
@@ -935,7 +938,7 @@ impl Net {
                 if !f.cors {
                     return Err("tilos: ehhez a másik webhely engedélye kellene".into());
                 }
-                self.ask_permission(&url, &origin, &method, &headers, with_cookies, f.partition, named.as_deref())?;
+                self.ask_permission(&url, &origin, &method, &headers, with_cookies, f, named.as_deref())?;
             }
             // Answers for other origins carry their permission in headers that the cache does not keep.
             let cache = self.cache.as_ref().filter(|_| same && with_cookies && method == "GET" && headers.is_empty());
@@ -974,6 +977,7 @@ impl Net {
                     all.insert(n, v);
                 }
             };
+            set("user-agent", &user_agent_for(f.page));
             set("accept", "*/*");
             set("accept-language", self.language.as_deref().unwrap_or_default());
             headers.iter().for_each(|(n, v)| set(n, v));
@@ -1148,7 +1152,7 @@ impl Net {
         method: &str,
         headers: &[(String, String)],
         with_cookies: bool,
-        partition: &str,
+        f: &Fetch,
         referrer: Option<&str>,
     ) -> Result<(), String> {
         const NO: &str = "tilos: a másik webhely nem engedélyezi ezt a kérést";
@@ -1158,6 +1162,8 @@ impl Net {
             headers.iter().filter(|(n, v)| large || !is_simple(n, v)).map(|(n, _)| n.as_str()).collect();
         names.sort_unstable();
         names.dedup();
+        let partition = f.partition;
+        let agent = user_agent_for(f.page);
         let key = format!("{partition}\n{origin}\n{with_cookies}\n{url}");
         {
             let mut all = self.permissions.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1170,6 +1176,7 @@ impl Net {
         let mut all = HeaderMap::new();
         let list = names.join(",");
         let pairs = [
+            ("user-agent", &*agent),
             ("accept", "*/*"),
             ("origin", origin),
             ("referer", referrer.unwrap_or_default()),

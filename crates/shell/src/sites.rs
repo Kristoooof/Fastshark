@@ -256,6 +256,15 @@ impl Sites {
         Sites { engine, settings, running, sessions: Arc::default(), next, sink }
     }
 
+    /// Tells everybody how large the screen is.
+    pub fn set_screen(&self, size: Option<(f32, f32)>) {
+        if size != fastshark_engine::page::screen() {
+            fastshark_engine::page::set_screen(size);
+            let live: Vec<_> = lock(&self.running).values().filter_map(Weak::upgrade).collect();
+            live.iter().for_each(|s| s.send(ToSite::Screen(size)));
+        }
+    }
+
     /// The process for a page, started if needed.
     pub fn get(&self, url: &Url, tab: u64) -> Result<Arc<Site>, String> {
         self.get_for(url, tab, None)
@@ -311,6 +320,7 @@ impl Sites {
             fonts: self.engine.fonts.installed(),
             console: self.settings.console,
             patient: self.settings.patient,
+            screen: fastshark_engine::page::screen(),
         })));
         let site = Arc::new(Site {
             id: self.next.fetch_add(1, Ordering::Relaxed),

@@ -521,6 +521,7 @@ pub fn main() -> ExitCode {
     let confined = os::confine();
     let Ok(ToSite::Hello(hello)) = wire::read(&mut from) else { return ExitCode::FAILURE };
     fastshark_engine::time::set_zone(hello.zone.clone());
+    fastshark_engine::page::set_screen(hello.screen);
     let client = Arc::new(Client {
         out: Mutex::new(to),
         waiting: Mutex::default(),
@@ -564,6 +565,7 @@ pub fn main() -> ExitCode {
             Ok(ToSite::Reply { id, answer }) => client.answered(id, answer),
             Ok(ToSite::Socket { id, event }) => client.heard(id, event),
             Ok(ToSite::Cookies) => client.cookies_changed(),
+            Ok(ToSite::Screen(size)) => fastshark_engine::page::set_screen(size),
             Ok(ToSite::Cleared) => client.stored().values().for_each(|m| m.forget()),
             Ok(m) => {
                 let _ = tx.send(Event::Browser(m));
@@ -738,7 +740,12 @@ impl Site {
                 let worked = try_escape(&self.client, &file, &address, &other);
                 self.client.send(&ToBrowser::Escaped(worked));
             }
-            ToSite::Hello(_) | ToSite::Reply { .. } | ToSite::Socket { .. } | ToSite::Cookies | ToSite::Cleared => {}
+            ToSite::Hello(_)
+            | ToSite::Reply { .. }
+            | ToSite::Socket { .. }
+            | ToSite::Cookies
+            | ToSite::Cleared
+            | ToSite::Screen(_) => {}
         }
     }
 

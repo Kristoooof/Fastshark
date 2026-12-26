@@ -851,7 +851,8 @@ impl Vm {
         if has_length {
             out.push(k::LENGTH);
         }
-        let rest = named.iter().filter(|(key, _)| key.as_index().is_none() && *key != k::SPARSE);
+        let rest =
+            named.iter().filter(|(key, _)| key.as_index().is_none() && *key != k::SPARSE && !self.is_shared(*key));
         out.extend(rest.map(|e| e.0));
         if matches!(self.heap.kind(o), Kind::Function(_)) {
             // These are made late, but were always there.
@@ -864,6 +865,11 @@ impl Vm {
             });
         }
         Ok(out)
+    }
+
+    /// Symbols of the embedding program are its own business.
+    fn is_shared(&self, key: Key) -> bool {
+        self.is_symbol(key) && self.common.values().any(|k| *k == key)
     }
 
     pub fn is_symbol(&self, key: Key) -> bool {
