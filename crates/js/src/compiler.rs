@@ -89,6 +89,33 @@ struct Function_ {
     writes_params: bool,
     /// Something but this function might change `arguments`.
     shares_arguments: bool,
+    /// Where `arguments` is only asked for its length or an element: the first
+    /// and the last instruction for that, and whether it is the length.
+    peeks: Vec<(usize, usize, bool)>,
+}
+
+impl Function_ {
+    /// If the function only asks how many arguments there are, or for single
+    /// ones, nobody has to make an object of them.
+    fn do_without_arguments(&mut self) {
+        let Some(at) = self.code.specials.iter().position(|s| s.0 == Special::Arguments) else { return };
+        let slot = self.code.specials[at].1;
+        let is_about = |op: &Op| matches!(op, Op::GetLocal(s) | Op::SetLocal(s) | Op::GetLocalCheck(s) if *s == slot);
+        let uses = self.code.ops.iter().filter(|op| is_about(op)).count();
+        let is_usual = !self.code.is_async && !self.code.is_generator && self.code.scope.is_none();
+        let may_change = !self.code.strict && self.writes_params || self.captured[slot as usize];
+        let has_eval = self.code.ops.iter().any(|op| matches!(op, Op::DirectEval(_)));
+        let fits = |p: &(usize, usize, bool)| self.code.ops[p.0] == Op::GetLocal(slot);
+        if uses != self.peeks.len() || !is_usual || may_change || has_eval || !self.peeks.iter().all(fits) {
+            return;
+        }
+        for (from, to, is_length) in &self.peeks {
+            self.code.ops[*from] = Op::Nop;
+            self.code.ops[*to] = if *is_length { Op::ArgsLength } else { Op::ArgsItem };
+        }
+        self.code.specials.remove(at);
+        self.code.wants_arguments = true;
+    }
 }
 
 struct Compiler {
@@ -546,6 +573,7 @@ impl Compiler {
             own_params: 0,
             writes_params: false,
             shares_arguments: false,
+            peeks: Vec::new(),
             using: Vec::new(),
             levels: Vec::new(),
         });
@@ -553,6 +581,7 @@ impl Compiler {
 
     fn finish(&mut self) -> Code {
         let mut f = self.functions.pop().expect("inside a function");
+        f.do_without_arguments();
         let arguments = f.code.specials.iter().any(|s| s.0 == Special::Arguments);
         if arguments && !f.code.strict && f.writes_params | f.shares_arguments {
             // Of several with the same name, the last one counts.
@@ -585,7 +614,7 @@ impl Compiler {
         }
         // Variables without a declaration instruction exist from the start.
         code.boxed = (0..captured.len() as u32).filter(|s| shared(*s) && !declared[*s as usize]).collect();
-        code.wants_arguments = code.specials.iter().any(|s| s.0 == Special::Arguments);
+        code.wants_arguments |= code.specials.iter().any(|s| s.0 == Special::Arguments);
         optimize(&mut code);
         let waits = code.ops.contains(&Op::Await);
         if let Some(m) = &mut code.module {
@@ -2795,11 +2824,17 @@ impl Compiler {
                 if !matches!(key, Key::Private(_)) && self.is_arguments(object) =>
             {
                 // Reading from it changes nothing.
+                let from = self.here();
                 self.quiet_arguments();
                 if !matches!(key, Key::Named(_)) {
                     self.key(key)?;
                 }
                 self.load(object, key, *pos);
+                let is_length = matches!(key, Key::Named(n) if &**n == "length");
+                if is_length || !matches!(key, Key::Named(_)) {
+                    let to = self.here() - 1;
+                    self.f().peeks.push((from, to, is_length));
+                }
                 Ok(())
             }
             Expr::Paren(e) if !matches!(**e, Expr::Chain(_)) => self.chain_part(e, skips),

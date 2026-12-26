@@ -480,9 +480,10 @@ pub fn effect(op: Op) -> Option<(usize, usize)> {
         | Regex(_)
         | Closure(_)
         | InitThis
+        | ArgsLength
         | ImportMeta => (0, 1),
         SetGlobal(_) | InitGlobal(_) => (1, 0),
-        ToList => (1, 1),
+        ToList | ArgsItem => (1, 1),
         GetIndexMethod | NameFunction(_) | InitFields => (2, 2),
         Delete | In | Instanceof | GetPrivate | HasPrivate | Import | Append | AppendAll | DefineProp(_) | SetProto
         | CopyProps | Eq | Ne => (2, 1),

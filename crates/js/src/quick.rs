@@ -80,6 +80,7 @@ macro_rules! instructions {
             Op::CopyCell(0) => copy_cell, Op::GetCell(0) => get_cell, Op::GetCellCheck(0) => get_cell_check,
             Op::SetCell(0) => set_cell, Op::GetUp(0) => get_up, Op::GetUpCheck(0) => get_up_check,
             Op::SetUp(0) => set_up, Op::GetGlobal(0) => get_global,
+            Op::ArgsLength => args_length, Op::ArgsItem => args_item,
             Op::GetUpFree(0) => get_up_free, Op::UnlessLocal(0, 0) => unless_local, Op::KeepLocal(0) => keep_local,
             Op::Jump(0) => jump, Op::Loop(0) => go_round, Op::JumpIfFalse(0) => jump_if_false,
             Op::JumpIfTrue(0) => jump_if_true, Op::AndJump(0) => and_jump, Op::OrJump(0) => or_jump,
@@ -110,7 +111,7 @@ macro_rules! instructions {
             Op::IterNext(0) => iter_next, Op::IterClose => iter_close,
             Op::Rot3 => rot3, Op::Rot4 => rot4, Op::ToNumber => numeric2, Op::New(0) => make_new, Op::Call(0) => call, Op::Return => give_back,
             Op::ReturnUndefined => give_nothing;
-            prepare, finish, finish_with, miss_prop, miss_local_prop, miss_this_prop, miss_method, other_index, set_other_index, miss_set_prop, add_other, call_rest, end_new, end_new_with, call_native, call_through, call_machine, call_bound, ask_private
+            prepare, finish, finish_with, miss_prop, miss_local_prop, miss_this_prop, miss_method, other_index, set_other_index, miss_set_prop, add_other, call_rest, end_new, end_new_with, call_native, call_through, call_machine, call_bound, call_apply, ask_private, end_args, end_args_with
         }
     };
 }
@@ -761,6 +762,22 @@ impl Now {
             Value::copy_to(from, self.sp);
             Value::Undefined.put(self.sp.add(1));
             self.sp = self.sp.add(2);
+            Next
+        }
+    }
+
+    unsafe fn args_length(&mut self) -> Then {
+        unsafe {
+            let Some(args) = self.vm().frames.last().and_then(|f| f.args.as_ref()) else { return Leave };
+            self.push(Value::Num(args.len() as f64))
+        }
+    }
+
+    unsafe fn args_item(&mut self) -> Then {
+        unsafe {
+            let Some(from) = self.vm().args_item(self.top(1)) else { return Leave };
+            self.seen(from);
+            Value::copy_to(from, self.sp.sub(1));
             Next
         }
     }
@@ -2189,8 +2206,35 @@ impl Now {
     unsafe fn call_spread(&mut self) -> Then {
         unsafe {
             let (Value::Obj(f), Value::Obj(list)) = (self.top(3), self.top(1)) else { return Leave };
-            let (f, list) = (*f, *list);
-            let (vm, at) = (self.vm(), self.sp.sub(3));
+            self.call_with(*f, self.sp.sub(3), self.sp.sub(2), *list)
+        }
+    }
+
+    /// `f.apply(this, list)`
+    unsafe fn call_apply(&mut self) -> Then {
+        unsafe {
+            if *self.ip != Op::Call(2) {
+                return Leave;
+            }
+            // `apply f this list`, where the first one gives way.
+            let (Value::Obj(f), Value::Obj(list)) = (self.top(3), self.top(1)) else { return Leave };
+            let (f, list, at) = (*f, *list, self.sp.sub(4));
+            // Holes in it may mean something else there.
+            if let Kind::Array(items) = self.vm().heap.kind(list)
+                && items.iter().any(Value::is_empty)
+            {
+                return Leave;
+            }
+            self.call_with(f, at, at.add(2), list)
+        }
+    }
+
+    /// Calls a function with a list of arguments, which is on top and has
+    /// `this` just below. The result comes to `at`.
+    #[inline(always)]
+    unsafe fn call_with(&mut self, f: Obj, at: *mut Value, this: *mut Value, list: Obj) -> Then {
+        unsafe {
+            let vm = self.vm();
             let Kind::Array(items) = vm.heap.kind(list) else { return Leave };
             let argc = items.len();
             if vm.quick.end - self.sp as usize <= (argc + 1) * size_of::<Value>() {
@@ -2200,15 +2244,19 @@ impl Now {
                 Kind::Function(c) => {
                     let Some(l) = c.linked() else { return Leave };
                     let fits = l.plain || l.simple && l.code.rest.is_some();
-                    if !fits || !self.may_enter(&l, self.sp.add(argc), &*at.add(1)) {
+                    if !fits || !self.may_enter(&l, self.sp.add(argc), &*this) {
                         return Leave;
                     }
                     Some((l, c.captures.as_ptr().cast()))
                 }
-                _ if self.may_run_native(f, &*at.add(1), items.first().unwrap_or(&Value::Null)) => None,
+                _ if self.may_run_native(f, &*this, items.first().unwrap_or(&Value::Null)) => None,
                 _ => return Leave,
             };
-            self.note_call(f);
+            if let Value::Obj(first) = *at {
+                self.note_call(first);
+            }
+            Value::Obj(f).put(at);
+            Value::move_to(this, at.add(1));
             self.sp = at.add(2);
             let Kind::Array(items) = vm.heap.kind(list) else { return Leave };
             for v in items {
@@ -2240,12 +2288,12 @@ impl Now {
             if std::ptr::fn_addr_eq(n.f, crate::builtins::function::CALL) {
                 return Go(by_op::call_through);
             }
+            if std::ptr::fn_addr_eq(n.f, crate::builtins::function::APPLY) {
+                return Go(by_op::call_apply);
+            }
             let place = at.offset_from(vm.stack.as_ptr()) as usize;
             self.store();
-            if std::ptr::fn_addr_eq(n.f, crate::builtins::function::APPLY)
-                || vm.realms.len() > 1 && vm.abroad(place, argc).is_some()
-                || !vm.may_go_on()
-            {
+            if vm.realms.len() > 1 && vm.abroad(place, argc).is_some() || !vm.may_go_on() {
                 return Leave;
             }
             self.note_call(f);
@@ -2340,8 +2388,11 @@ impl Now {
             let vm = self.vm();
             let n = vm.frames.len();
             let Some(frame) = vm.frames.last() else { return Leave };
-            if frame.generator.is_some() || frame.args.is_some() {
+            if frame.generator.is_some() {
                 return Leave;
+            }
+            if frame.args.is_some() {
+                return Go(if has_value { by_op::end_args_with } else { by_op::end_args });
             }
             if frame.new_target.is_some() {
                 return Go(if has_value { by_op::end_new_with } else { by_op::end_new });
@@ -2383,6 +2434,21 @@ impl Now {
 }
 
 impl Now {
+    /// The list of the arguments is not needed any more.
+    unsafe fn end_args(&mut self) -> Then {
+        unsafe {
+            self.vm().frames.last_mut().map(|f| f.args.take());
+            self.end(false)
+        }
+    }
+
+    unsafe fn end_args_with(&mut self) -> Then {
+        unsafe {
+            self.vm().frames.last_mut().map(|f| f.args.take());
+            self.end(true)
+        }
+    }
+
     /// A constructor ends without a value: that is the new object.
     unsafe fn end_new(&mut self) -> Then {
         unsafe {

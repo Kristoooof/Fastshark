@@ -341,6 +341,10 @@ pub enum Op {
     UnlessLocal(u16, u32),
     /// `v → v`: gives it to a variable as well.
     KeepLocal(u32),
+    /// `→ n`: how many arguments there are, without the object for them.
+    ArgsLength,
+    /// `key → v`: one of them.
+    ArgsItem,
 }
 
 impl Op {

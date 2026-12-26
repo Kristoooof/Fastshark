@@ -174,7 +174,43 @@ fn functions() {
         ("var g = function q() { q = 1; return typeof q }; g()", "function"),
         ("function f(a, b = a + 1, ...c) { return a + b + c.length } f(1) + f(1, 1, 1, 1)", "7"),
         ("(function () { return arguments.length + arguments[1] })(1, 2, 3)", "5"),
+        // The object is only made where somebody can tell the difference.
+        (
+            "function f(a) { var b = arguments.length > 1 && void 0 !== arguments[1] ? arguments[1] : 'x'; return a + b + arguments[7] + arguments['length'] + arguments[-1] } [f(1), f(1, 2), f(1, void 0, 3), f()].join()",
+            "1xundefined1undefined,NaN,1xundefined3undefined,undefinedxundefined0undefined",
+        ),
+        ("function f(a) { a = 5; return arguments[0] + arguments.length } f(1, 2)", "7"),
+        ("function f(a) { const g = () => arguments[0]; a = 5; return g() + arguments.length } f(1)", "6"),
+        ("function f() { return arguments[Symbol.iterator] === [].values } f()", "true"),
+        (
+            "Object.prototype[3] = 'p'; function f() { return arguments[3] } var r = f(1); delete Object.prototype[3]; r",
+            "p",
+        ),
+        (
+            "function f() { try { return arguments[0].x } finally { if (arguments.length > 1) return arguments[1] } } f({x: 1}, 2)",
+            "2",
+        ),
+        (
+            "class A { constructor() { this.n = arguments.length; this.a = arguments[1] } } class B extends A { constructor() { super(...arguments, 9) } } var b = new B(4, 5); [b.n, b.a].join()",
+            "3,5",
+        ),
+        (
+            "function f() { return this + [].join.call(arguments) } [f.apply('t', [1, 2]), f.apply('u'), f.apply('v', {length: 2, 0: 7}), f.apply('w', [, 3]), Math.max.apply(null, [1, 9, 3])].join(';')",
+            "t1,2;u;v7,;w,3;9",
+        ),
+        (
+            "function f(...l) { return l.length + this.x } const o = {x: 'y', f}; const b = f.bind(o, 1, 2); [b(), b(3), o.f(...[1, 2, 3]), f.apply(o, [1]), b.name, b.length, new (function (a) { this.a = a }.bind(null, 7))().a].join()",
+            "2y,3y,3y,1y,bound f,0,7",
+        ),
         ("const f = (a, b) => a * b; f(3, 4)", "12"),
+        (
+            "class P { #a = 1; b = this.#a + 1; get v() { return this.#a } set v(x) { this.#a = x } m() { return 'P' + this.b } static #s = 3; static t(o) { return #a in o ? o.#a : P.#s } #p() { return this.#a } q() { return this.#p() } } class Q extends P { c = super.m(); constructor(x) { super(); this.v = x; this.d = this.c + this.v } m() { return 'Q' + super.m() } } class R extends Q {} var r = []; for (var i = 0; i < 300; i++) { var o = new R(i); r = [o.b, o.c, o.d, o.m(), o.q(), P.t(o), P.t({}), Object.keys(o)] } r.join('|')",
+            "2|P2|P2299|QP2|299|299|3|b,c,d",
+        ),
+        (
+            "class A { x = (() => { throw 'no' })() } class B extends A { constructor() { try { super() } catch (e) { return {e} } } } var r = ''; for (var i = 0; i < 200; i++) r = new B().e; try { new A } catch (e) { r += e } class C extends A { constructor() {} } try { new C } catch (e) { r += e.name } r",
+            "nonoReferenceError",
+        ),
         ("const o = {x: 5, f() { return (() => this.x)() }}; o.f()", "5"),
         ("function F(x) { this.x = x } F.prototype.get = function () { return this.x }; new F(7).get()", "7"),
         ("function f({a, b: {c = 3} = {}}, [d, , e = 5] = [1]) { return [a, c, d, e].join() } f({a: 1})", "1,3,1,5"),

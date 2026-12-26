@@ -2826,6 +2826,28 @@ impl Vm {
                     push_from!(self.heap.cell(upper!(i)));
                     self.push(Value::Undefined);
                 }
+                Op::ArgsLength => {
+                    let n = self.frames.last().and_then(|f| f.args.as_ref()).map_or(0, |a| a.len());
+                    self.push(Value::from(n));
+                }
+                Op::ArgsItem => {
+                    let key = self.pop();
+                    let known = self.args_item(&key).cloned();
+                    let v = match known {
+                        Some(v) => v,
+                        None => self.scoped(std::slice::from_ref(&key), |vm| {
+                            // Something odd: now the object is needed.
+                            let Some(f) = vm.frames.last() else { return Ok(Value::Undefined) };
+                            let args = f.args.as_deref().unwrap_or_default().to_vec();
+                            let (function, strict) = (f.function, f.code.code.strict || f.code.code.odd_params);
+                            let o = vm.new_arguments(args, function, strict);
+                            let o = vm.keep(o);
+                            vm.get_computed(&o, &key)
+                        })?,
+                    };
+                    seen!(&v);
+                    self.push(v);
+                }
                 Op::UnlessLocal(a, t) => {
                     if !self.local(a.into()).truthy() {
                         self.pc = t as usize;
@@ -4050,6 +4072,18 @@ impl Vm {
                 self.new_arguments(args.into(), function, strict)
             }
         }
+    }
+
+    /// An argument of the running function, if only looking tells which one.
+    pub(crate) fn args_item(&self, key: &Value) -> Option<&Value> {
+        const NOTHING: &Value = &Value::Undefined;
+        let Value::Num(n) = key else { return None };
+        let i = *n as usize;
+        if i as f64 != *n {
+            return None;
+        }
+        let all = self.frames.last()?.args.as_deref()?;
+        all.get(i).or_else(|| (!self.indexed_protos && i < 1 << 30).then_some(NOTHING))
     }
 
     pub(crate) fn prologue(&mut self, code: &Code) {
