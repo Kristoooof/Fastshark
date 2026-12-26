@@ -80,6 +80,8 @@ pub struct Linked {
     /// `new` makes an ordinary object and calls it.
     pub makes: bool,
     pub has_rest: bool,
+    /// Needs nothing special but the list of its arguments.
+    pub sees_args: bool,
     pub strict: bool,
     pub code: Arc<Code>,
     pub children: Box<[OnceCell<Rc<Unlinked>>]>,

@@ -1217,12 +1217,12 @@ impl Vm {
         let [.., Value::Obj(o), key @ (Value::Sym(_) | Value::Str(_))] = &self.stack[..] else { return Ok(false) };
         let (o, key) = (*o, key.clone());
         let key = self.to_key(&key)?;
-        let at = self.place_of(o, key);
-        if at.is_null() {
-            return Ok(false);
-        }
-        // SAFETY: it is in the heap, and nothing has happened since.
-        let v = unsafe { (*at).clone() };
+        // SAFETY: if it is somewhere, it is in the heap, and nothing has
+        // happened since.
+        let v = match unsafe { self.look(o, key).as_ref() } {
+            None | Some(Value::Accessor(..)) => return Ok(false),
+            Some(v) => v.clone(),
+        };
         linked.heat.note(pc, crate::jit::seen::of(&v));
         self.stack.truncate(self.stack.len() - 2);
         self.set_pc(pc + 1);
@@ -1246,6 +1246,36 @@ impl Vm {
             }
             return self.quick_name(linked, pc);
         }
+        match linked.code.ops[pc] {
+            Op::GetMethod(i) => {
+                let Some(Value::Obj(o)) = self.stack.last() else { return Ok(false) };
+                let from = self.look_for(linked, i, *o);
+                // SAFETY: if it is somewhere, it is in the heap, and nothing
+                // has happened since.
+                let Some(f) = (unsafe { from.as_ref() }) else { return Ok(false) };
+                if let Value::Accessor(..) = f {
+                    return Ok(false);
+                }
+                let f = f.clone();
+                linked.heat.note(pc, crate::jit::seen::of(&f));
+                self.set_pc(pc + 1);
+                let at = self.stack.len() - 1;
+                self.stack.insert(at, f);
+                return Ok(true);
+            }
+            Op::SetProp(i) => {
+                let [.., Value::Obj(o), v] = &self.stack[..] else { return Ok(false) };
+                let (o, v) = (*o, v.clone());
+                if !self.set_named_plainly(linked, i, o, &v) {
+                    return Ok(false);
+                }
+                self.stack.truncate(self.stack.len() - 2);
+                self.set_pc(pc + 1);
+                self.stack.push(v);
+                return Ok(true);
+            }
+            _ => {}
+        }
         let (o, i, taken) = match linked.code.ops[pc] {
             Op::GetProp(i) => (self.stack.last(), i, true),
             Op::GetLocalProp(a, i) => (self.stack.get(self.base() + a as usize), i.into(), false),
@@ -1255,13 +1285,21 @@ impl Vm {
         let Some(Value::Obj(o)) = o else { return Ok(false) };
         let o = *o;
         let key = linked.places[i as usize].key;
-        let from = self.cached_at(linked, i, &Value::Obj(o));
-        let v = if from.is_null() {
-            match self.known_place(o, key) {
-                Some(Some(Value::Accessor(Some(g), _))) => {
+        let from = self.look_for(linked, i, o);
+        // SAFETY: if it is somewhere, it is in the heap, and nothing has
+        // happened since.
+        let v = {
+            match unsafe { from.as_ref() } {
+                Some(Value::Accessor(Some(g), _)) => {
                     let g = g.obj();
                     self.set_pc(pc + 1);
                     self.ask_function(g, o)?
+                }
+                None if key == k::LENGTH
+                    && let Kind::Array(items) = self.heap.kind(o)
+                    && self.heap.get(o).shape != NO_SHAPE =>
+                {
+                    Value::from(items.len())
                 }
                 None if key == k::LENGTH
                     && let Kind::Host(HostClass { list: Some(l), .. }, _) = self.heap.kind(o) =>
@@ -1269,12 +1307,9 @@ impl Vm {
                     let length = l.length;
                     Value::from(length(self, o))
                 }
-                Some(Some(Value::Accessor(None, _))) | None => return Ok(false),
-                Some(v) => v.cloned().unwrap_or_default(),
+                Some(Value::Accessor(None, _)) | None => return Ok(false),
+                Some(v) => v.clone(),
             }
-        } else {
-            // SAFETY: it is in the heap, and nothing has happened since.
-            unsafe { (*from).clone() }
         };
         linked.heat.note(pc, crate::jit::seen::of(&v));
         if taken {

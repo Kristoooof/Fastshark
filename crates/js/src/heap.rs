@@ -108,6 +108,8 @@ struct Shape {
     next: HashMap<(Key, Flags), u32>,
     /// Belongs to a single object, such as a prototype, and grows with it.
     unique: bool,
+    /// All properties are listed, can be changed, and have ordinary names.
+    plain: bool,
     marked: bool,
 }
 
@@ -649,6 +651,7 @@ impl Heap {
             parent: NO_SHAPE,
             next: HashMap::default(),
             unique: false,
+            plain: true,
             marked: false,
         });
         self.roots.insert(proto, s);
@@ -685,8 +688,17 @@ impl Heap {
         let len = t.keys.len() as u32;
         let table = Rc::new(RefCell::new(t));
         let next = HashMap::default();
-        let shape =
-            self.add_shape(Shape { id: 0, proto, table, len, parent: NO_SHAPE, next, unique: true, marked: false });
+        let shape = self.add_shape(Shape {
+            id: 0,
+            proto,
+            table,
+            len,
+            parent: NO_SHAPE,
+            next,
+            unique: true,
+            plain: false,
+            marked: false,
+        });
         self.get_mut(o).shape = shape;
     }
 
@@ -701,7 +713,7 @@ impl Heap {
         if let Some(n) = s.next.get(&(key, flags)) {
             return *n;
         }
-        let (proto, len) = (s.proto, s.len as usize);
+        let (proto, len, was_plain) = (s.proto, s.len as usize, s.plain);
         let table = if s.table.borrow().keys.len() == len {
             s.table.clone()
         } else {
@@ -712,7 +724,12 @@ impl Heap {
         };
         table.borrow_mut().push(key, flags);
         let next = HashMap::default();
-        let new = Shape { id: 0, proto, table, len: len as u32 + 1, parent: id, next, unique: false, marked: false };
+        let plain = was_plain
+            && flags == Flags::ALL
+            && key.as_index().is_none()
+            && !matches!(self.atoms.kind(key), AtomKind::Symbol);
+        let new =
+            Shape { id: 0, proto, table, len: len as u32 + 1, parent: id, next, unique: false, plain, marked: false };
         let new = self.add_shape(new);
         self.shape_mut(id).next.insert((key, flags), new);
         new
@@ -903,14 +920,12 @@ impl Heap {
     pub fn copy_all(&mut self, from: Obj, to: Obj) -> bool {
         let (a, b) = (self.get(from), self.get(to));
         let is_new = b.slots.is_empty() && b.extensible && !b.is_proto && matches!(b.kind, Kind::Ordinary);
-        if !is_new || a.shape == NO_SHAPE || b.shape == NO_SHAPE || self.is_unique(a.shape) || self.is_unique(b.shape) {
+        if !is_new || a.shape == NO_SHAPE || b.shape == NO_SHAPE || !matches!(a.kind, Kind::Ordinary) {
             return false;
         }
-        let all_the_same = {
-            let (s, t) = (self.shape(a.shape), self.shape(b.shape));
-            s.proto == t.proto && s.table.borrow().keys[..s.len as usize].iter().all(|k| k.1 == Flags::ALL)
-        };
-        if !all_the_same || self.plain_names(from).is_none() {
+        let (s, t) = (self.shape(a.shape), self.shape(b.shape));
+        let is_plain = s.plain && t.plain && s.proto == t.proto;
+        if !is_plain || a.slots.iter().any(|v| matches!(v, Value::Accessor(..))) {
             return false;
         }
         let (shape, slots) = (a.shape, a.slots.clone());

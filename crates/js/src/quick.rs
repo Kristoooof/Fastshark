@@ -16,7 +16,7 @@
 use crate::ast::FunctionKind;
 use crate::code::{Op, Special};
 use crate::convert::to_int32;
-use crate::jit::seen;
+use crate::jit::{Left, seen};
 use crate::object::{CodeRef, Kind, Linked, Res};
 use crate::realm::Proto;
 use crate::value::{CellId, Obj, Str, Value};
@@ -109,7 +109,7 @@ macro_rules! instructions {
             Op::IterNext(0) => iter_next, Op::IterClose => iter_close,
             Op::Rot3 => rot3, Op::Rot4 => rot4, Op::ToNumber => numeric2, Op::New(0) => make_new, Op::Call(0) => call, Op::Return => give_back,
             Op::ReturnUndefined => give_nothing;
-            prepare, finish, finish_with, miss_prop, miss_local_prop, miss_this_prop, miss_method, other_index, set_other_index, miss_set_prop, add_other, call_rest, end_new, end_new_with, call_native, call_through, ask_private
+            prepare, finish, finish_with, miss_prop, miss_local_prop, miss_this_prop, miss_method, other_index, set_other_index, miss_set_prop, add_other, call_rest, end_new, end_new_with, call_native, call_through, call_machine, call_bound, ask_private
         }
     };
 }
@@ -1638,7 +1638,10 @@ impl Now {
                 v
             } else {
                 let (Value::Obj(o), Value::Str(_) | Value::Sym(_) | Value::Num(_)) = (o, key) else { return Leave };
-                if let (Value::Num(_), Kind::Array(_)) = (key, vm.heap.kind(*o))
+                if let (Value::Num(n), Kind::Array(_)) = (key, vm.heap.kind(*o))
+                    && *n >= 0.0
+                    && *n < f64::from(i32::MAX)
+                    && n.fract() == 0.0
                     && vm.holes_are_empty(*o)
                 {
                     self.seen(&Value::Undefined);
@@ -1833,17 +1836,131 @@ impl Now {
             let c = match vm.heap.kind(f) {
                 Kind::Function(c) => c,
                 Kind::Native(_) => return Go(by_op::call_native),
+                Kind::Bound(_) => return Go(by_op::call_bound),
                 _ => return Leave,
             };
             let Some(l) = c.linked() else { return Leave };
             if !l.plain {
                 return Go(by_op::call_rest);
             }
+            if l.heat.entry.get() != 0 {
+                return Go(by_op::call_machine);
+            }
             if !self.may_enter(&l, at, &*at.add(1)) {
                 return Leave;
             }
             self.note_call(f);
             self.enter(f, l, c.captures.as_ptr().cast(), at, argc)
+        }
+    }
+
+    /// Calls what `bind` has made.
+    unsafe fn call_bound(&mut self) -> Then {
+        unsafe {
+            operands!(self, Call(argc));
+            let argc = argc as usize;
+            let at = self.sp.sub(argc + 2);
+            let (vm, Value::Obj(f)) = (self.vm(), &*at) else { return Leave };
+            let Kind::Bound(b) = vm.heap.kind(*f) else { return Leave };
+            let (target, more) = (b.target, b.args.len());
+            if vm.quick.end - self.sp as usize <= (more + 1) * size_of::<Value>() {
+                return Leave;
+            }
+            let enter = match vm.heap.kind(target) {
+                Kind::Function(c) => {
+                    let Some(l) = c.linked() else { return Leave };
+                    if !l.plain || !self.may_enter(&l, self.sp.add(more), &b.this) {
+                        return Leave;
+                    }
+                    Some((l, c.captures.as_ptr().cast()))
+                }
+                _ if self.may_run_native(
+                    target,
+                    &b.this,
+                    b.args.first().unwrap_or(if argc > 0 { &*at.add(2) } else { &Value::Null }),
+                ) =>
+                {
+                    None
+                }
+                _ => return Leave,
+            };
+            self.note_call(*f);
+            if (*at.add(1)).owns() {
+                at.add(1).drop_in_place();
+            }
+            for i in (0..argc).rev() {
+                Value::move_to(at.add(2 + i), at.add(2 + i + more));
+            }
+            at.add(1).write(b.this.clone());
+            for (i, v) in b.args.iter().enumerate() {
+                at.add(2 + i).write(v.clone());
+            }
+            Value::Obj(target).put(at);
+            self.sp = self.sp.add(more);
+            match enter {
+                Some((l, first)) => self.enter(target, l, first, at, argc + more),
+                None => {
+                    self.store();
+                    self.run_native(target, at, argc + more)
+                }
+            }
+        }
+    }
+
+    /// Calls a function that has machine code.
+    unsafe fn call_machine(&mut self) -> Then {
+        unsafe {
+            operands!(self, Call(argc));
+            let argc = argc as usize;
+            let at = self.sp.sub(argc + 2);
+            let Value::Obj(f) = *at else { return Leave };
+            let Kind::Function(c) = self.vm().heap.kind(f) else { return Leave };
+            let Some(l) = c.linked() else { return Leave };
+            if !l.suits(&*at.add(1)) || !self.has_room(&l, at) {
+                return Leave;
+            }
+            self.note_call(f);
+            let caller = *self;
+            self.enter(f, l, c.captures.as_ptr().cast(), at, argc);
+            self.run_ready(caller)
+        }
+    }
+
+    /// Runs the machine code of the function that has just been entered.
+    #[inline(always)]
+    unsafe fn run_ready(&mut self, caller: Now) -> Then {
+        unsafe {
+            self.store();
+            let vm = self.vm();
+            vm.pc = 0;
+            // It may call functions, which use all of this as well.
+            let stop = vm.quick.stop;
+            let left = vm.run_known(self.code());
+            vm.quick.stop = stop;
+            vm.set_quick_end();
+            let start = vm.stack.as_mut_ptr();
+            self.base = start.add(vm.base);
+            self.load();
+            match left {
+                Left::Done(v) => {
+                    self.forget(self.sp.offset_from(self.base.sub(2)) as usize);
+                    vm.frames.pop();
+                    vm.base = vm.frames.last().map_or(0, |f| f.base);
+                    (self.base, self.linked) = (start.add(vm.base), caller.linked);
+                    (self.upper, self.ip) = (caller.upper, caller.ip);
+                    self.seen(&v);
+                    self.push(v)
+                }
+                Left::Error(e) => {
+                    vm.quick.error = Some(e);
+                    self.ip = self.code().ops.add(vm.pc);
+                    Leave
+                }
+                Left::Refused | Left::GoOn => {
+                    self.ip = self.code().ops.add(vm.pc);
+                    Stay
+                }
+            }
         }
     }
 
@@ -1857,12 +1974,35 @@ impl Now {
             let vm = self.vm();
             let Kind::Function(c) = vm.heap.kind(f) else { return Leave };
             let Some(l) = c.linked() else { return Leave };
-            let Some(slot) = l.code.rest.filter(|_| l.simple) else { return Leave };
             let first = c.captures.as_ptr().cast();
+            if l.sees_args {
+                if !self.may_enter(&l, at, &*at.add(1)) {
+                    return Leave;
+                }
+                self.note_call(f);
+                let args: Box<[Value]> = (0..argc).map(|i| (*at.add(2 + i)).clone()).collect();
+                let then = self.enter(f, l, first, at, argc);
+                if let Some(frame) = vm.frames.last_mut() {
+                    frame.args = Some(args);
+                }
+                return then;
+            }
+            if l.code.rest.is_none() || !l.simple {
+                return Leave;
+            }
             if !self.may_enter(&l, at, &*at.add(1)) {
                 return Leave;
             }
             self.note_call(f);
+            self.enter_with_rest(f, l, first, at, argc)
+        }
+    }
+
+    /// `enter` for a function that gets a list of what comes after its other
+    /// parameters.
+    unsafe fn enter_with_rest(&mut self, f: Obj, l: CodeRef, first: *const u32, at: *mut Value, argc: usize) -> Then {
+        unsafe {
+            let (vm, Some(slot)) = (self.vm(), l.code.rest) else { return Leave };
             let given = argc.min(l.params as usize);
             let from = at.add(2 + given);
             let mut items = Vec::with_capacity(argc - given);
@@ -1919,19 +2059,23 @@ impl Now {
     /// special.
     #[inline(always)]
     unsafe fn may_enter(&self, l: &Linked, at: *mut Value, this: &Value) -> bool {
-        unsafe { (!l.loose || matches!(this, Value::Obj(_) | Value::Undefined | Value::Null)) && self.may_run(l, at) }
+        unsafe { l.suits(this) && self.may_run(l, at) }
     }
 
     /// Whether there is room and time for a function of this world.
     #[inline(always)]
     unsafe fn may_run(&self, l: &Linked, at: *mut Value) -> bool {
+        unsafe { self.has_room(l, at) && l.beat_quietly() }
+    }
+
+    #[inline(always)]
+    unsafe fn has_room(&self, l: &Linked, at: *mut Value) -> bool {
         unsafe {
             let vm = self.vm();
             l.realm == vm.realm
                 && vm.quick.end - at as usize > (l.locals as usize + 256) * size_of::<Value>()
                 && vm.frames.len() + 1 < vm.limits.frames
                 && vm.may_go_on()
-                && l.beat_quietly()
         }
     }
 
@@ -1991,7 +2135,8 @@ impl Now {
             let first = match vm.heap.kind(f) {
                 Kind::Function(c) => {
                     let Some(l) = c.linked() else { return Leave };
-                    if !l.plain || !self.may_enter(&l, self.sp.add(argc), &*at.add(1)) {
+                    let fits = l.plain || l.simple && l.code.rest.is_some();
+                    if !fits || !self.may_enter(&l, self.sp.add(argc), &*at.add(1)) {
                         return Leave;
                     }
                     Some((l, c.captures.as_ptr().cast()))
@@ -2007,7 +2152,8 @@ impl Now {
                 self.sp = self.sp.add(1);
             }
             match first {
-                Some((l, first)) => self.enter(f, l, first, at, argc),
+                Some((l, first)) if l.plain => self.enter(f, l, first, at, argc),
+                Some((l, first)) => self.enter_with_rest(f, l, first, at, argc),
                 None => {
                     self.store();
                     self.run_native(f, at, argc)

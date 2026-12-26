@@ -479,12 +479,13 @@ pub fn effect(op: Op) -> Option<(usize, usize)> {
         | Template(_)
         | Regex(_)
         | Closure(_)
+        | InitThis
         | ImportMeta => (0, 1),
         SetGlobal(_) | InitGlobal(_) => (1, 0),
         ToList => (1, 1),
-        GetIndexMethod | NameFunction(_) => (2, 2),
+        GetIndexMethod | NameFunction(_) | InitFields => (2, 2),
         Delete | In | Instanceof | GetPrivate | HasPrivate | Import | Append | AppendAll | DefineProp(_) | SetProto
-        | CopyProps | InitFields | Eq | Ne => (2, 1),
+        | CopyProps | Eq | Ne => (2, 1),
         GetSuper | SetPrivate | AddPrivate | AddPrivateMethod(_) | DefineIndex | DefineMethod(..) | IterCloseUnder
         | IterCloseQuiet => (3, 1),
         SetSuper => (4, 1),

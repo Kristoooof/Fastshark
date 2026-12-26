@@ -128,8 +128,8 @@ fn bind(vm: &mut Vm, c: Call) -> Res {
     let proto = vm.get_proto(target)?;
     let f = vm.alloc(proto, Kind::Bound(Box::new(bound)));
     vm.heap.put(f, k::LENGTH, Value::Num(length), Flags::CONFIGURABLE);
-    let name = vm.text(format!("bound {}", name.to_text()));
-    vm.heap.put(f, k::NAME, name, Flags::CONFIGURABLE);
+    let name = Str::latin(*b"bound ").concat(&name);
+    vm.heap.put(f, k::NAME, Value::Str(name), Flags::CONFIGURABLE);
     Ok(Value::Obj(f))
 }
 

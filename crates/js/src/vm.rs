@@ -217,6 +217,8 @@ pub struct Vm {
     pub(crate) base: usize,
     /// Shapes of new objects, with the prototype each is for.
     pub(crate) roots: [(Obj, u32); Proto::Count as usize],
+    /// How new regular expressions look: without anything, and complete.
+    pub(crate) regexp_shape: (u32, u32),
     makers: [Maker; MAKERS],
     /// Shapes of `arguments` in sloppy and in strict functions, and the
     /// generation they belong to.
@@ -415,6 +417,7 @@ impl Vm {
             pc: 0,
             base: 0,
             roots: [(Obj(u32::MAX), 0); Proto::Count as usize],
+            regexp_shape: (NO_SHAPE, NO_SHAPE),
             makers: [Maker::default(); MAKERS],
             argument_shapes: [(0, NO_SHAPE); 2],
             step_shape: (NO_SHAPE, NO_SHAPE),
@@ -1377,6 +1380,9 @@ impl Vm {
                 ),
             loose: !code.strict && code.kind != FunctionKind::Arrow,
             has_rest: code.rest.is_some(),
+            sees_args: code.wants_arguments
+                && !(code.is_async || code.is_generator || code.rest.is_some())
+                && matches!(code.kind, FunctionKind::Normal | FunctionKind::Method),
             prepares: !(code.specials.is_empty() && code.boxed.is_empty() && code.mapped.is_empty())
                 || code.module.is_some(),
             strict: code.strict,

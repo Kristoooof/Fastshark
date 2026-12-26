@@ -161,7 +161,15 @@ impl Vm {
 
     pub(crate) fn regexp_object(&mut self, r: RegExp) -> Obj {
         let o = self.new_object(Proto::RegExp, Kind::RegExp(Box::new(r)));
+        let (root, whole) = (self.heap.get(o).shape, self.regexp_shape);
+        if root == whole.0 && self.heap.is_shape(whole.1) {
+            let object = self.heap.get_mut(o);
+            object.shape = whole.1;
+            object.slots.push(Value::Num(0.0));
+            return o;
+        }
         self.heap.put(o, k::LAST_INDEX, Value::Num(0.0), Flags::WRITABLE);
+        self.regexp_shape = (root, self.heap.get(o).shape);
         o
     }
 

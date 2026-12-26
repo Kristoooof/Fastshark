@@ -240,6 +240,12 @@ impl Heat {
 }
 
 impl Linked {
+    /// Whether `this` can stay as it is, or becomes the global object.
+    #[inline(always)]
+    pub(crate) fn suits(&self, this: &Value) -> bool {
+        !self.loose || matches!(this, Value::Obj(_) | Value::Undefined | Value::Null)
+    }
+
     /// Whether machine code, or more notes, might be worth it now.
     #[inline]
     pub fn beat(&self) -> bool {
