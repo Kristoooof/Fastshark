@@ -755,7 +755,7 @@ fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
         "user-select" | "-webkit-user-select" => if s.unselectable { "none" } else { "auto" }.into(),
         "touch-action" => "auto".into(),
         "filter" | "box-shadow" | "clip-path" | "perspective" | "resize" | "will-change" | "appearance"
-        | "text-shadow" | "backdrop-filter" | "mask-image" => "none".into(),
+        | "text-shadow" | "mask-image" => "none".into(),
         n if n.starts_with("animation-") || n.starts_with("transition-") => s
             .motion
             .as_deref()
@@ -763,7 +763,16 @@ fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
             .unwrap_or_else(|| crate::css::motion::Motion::default().text(n).unwrap_or_default()),
         "transition" => "all 0s ease 0s".into(),
         "animation" => "none 0s ease 0s 1 normal none running".into(),
-        "unicode-bidi" | "font-variant" | "word-spacing" | "text-overflow" | "mix-blend-mode" => "normal".into(),
+        "mix-blend-mode" => s.blend.text().into(),
+        "backdrop-filter" | "-webkit-backdrop-filter" if s.backdrop.is_none() => "none".into(),
+        "backdrop-filter" | "-webkit-backdrop-filter" => {
+            s.backdrop.iter().flat_map(|l| l.iter()).map(|f| filter(f, s.color)).collect::<Vec<_>>().join(" ")
+        }
+        "background-attachment" => {
+            let fixed = |l: &std::sync::Arc<crate::css::background::Layers>| l.is_fixed(0);
+            if s.layers.as_ref().is_some_and(fixed) { "fixed" } else { "scroll" }.into()
+        }
+        "unicode-bidi" | "font-variant" | "word-spacing" | "text-overflow" => "normal".into(),
         "vertical-align" => "baseline".into(),
         _ => {
             if let Some(i) = side(name) {

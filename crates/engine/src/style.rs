@@ -183,7 +183,10 @@ pub struct ComputedStyle {
     pub z_index: Option<i32>,
     /// For each of a few properties whether it makes a stacking context, and
     /// whether it contains what is positioned.
-    pub contexts: u8,
+    pub contexts: u16,
+    pub blend: Blend,
+    /// What is done to what lies below of it.
+    pub backdrop: Option<Arc<[Filter]>>,
     /// Where the stacking context of a box that is not positioned lies.
     pub layer: Option<i32>,
     pub width: Size,
@@ -293,6 +296,8 @@ impl ComputedStyle {
                 opacity: 1.0,
                 z_index: None,
                 contexts: 0,
+                blend: Blend::Normal,
+                backdrop: None,
                 layer: None,
                 width: Size::Auto,
                 height: Size::Auto,
@@ -460,7 +465,9 @@ impl ComputedStyle {
             "container-name" => copy!(container_names),
             "opacity" => copy!(opacity),
             "z-index" => copy!(z_index),
-            "isolation" | "will-change" | "contain" | "mix-blend-mode" => copy!(contexts),
+            "isolation" | "will-change" | "contain" => copy!(contexts),
+            "mix-blend-mode" => copy!(contexts, blend),
+            "backdrop-filter" => copy!(contexts, backdrop),
             "width" => copy!(width),
             "height" => copy!(height),
             "min-width" => copy!(min_width),
@@ -542,7 +549,7 @@ impl ComputedStyle {
         self.is_positioned() || self.contains_fixed()
     }
     pub fn contains_fixed(&self) -> bool {
-        self.transform.is_some() || self.filter.is_some() || self.contexts & 0b1010_1010 != 0
+        self.transform.is_some() || self.filter.is_some() || self.contexts & 0b10_1010_1010 != 0
     }
 
     /// The order among overlapping boxes.
@@ -1626,7 +1633,7 @@ impl<'a> Cascade<'a> {
         if s.line_clamp.is_some() && matches!(s.display, Display::Flex | Display::InlineFlex) {
             s.display = Display::FlowRoot;
         }
-        if s.contexts & 0b0101_0101 != 0 {
+        if s.contexts & 0b01_0101_0101 != 0 {
             s.layer = Some(0);
         }
         // Items of flexboxes and grids need no position for this.

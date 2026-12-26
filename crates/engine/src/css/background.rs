@@ -67,6 +67,8 @@ pub enum Part {
     Origins(Vec<Area>),
     Clips(Vec<Area>),
     Composites(Vec<Composite>),
+    /// Whether each stays where it is while the page scrolls.
+    Fixed(Vec<bool>),
 }
 
 /// A part of a box.
@@ -115,6 +117,8 @@ pub struct Layers {
     origins: Vec<Area>,
     clips: Vec<Area>,
     composites: Vec<Composite>,
+    fixed: Vec<bool>,
+    pub is_mask: bool,
 }
 
 impl Layers {
@@ -137,6 +141,7 @@ impl Layers {
             Part::Origins(v) => self.origins = v.clone(),
             Part::Clips(v) => self.clips = v.clone(),
             Part::Composites(v) => self.composites = v.clone(),
+            Part::Fixed(v) => self.fixed = v.clone(),
         }
     }
 
@@ -161,8 +166,11 @@ impl Layers {
     pub fn repeat(&self, i: usize) -> (bool, bool) {
         pick(&self.repeats, i).unwrap_or((true, true))
     }
+    pub fn is_fixed(&self, i: usize) -> bool {
+        pick(&self.fixed, i).unwrap_or(false)
+    }
     pub fn origin(&self, i: usize) -> Area {
-        pick(&self.origins, i).unwrap_or(Area::Border)
+        pick(&self.origins, i).unwrap_or(if self.is_mask { Area::Border } else { Area::Padding })
     }
     pub fn clip(&self, i: usize) -> Area {
         pick(&self.clips, i).unwrap_or(Area::Border)
@@ -392,6 +400,7 @@ pub fn longhand(name: &str, v: &[Cv]) -> Option<Part> {
         "repeat" => Part::Repeats(layers().map(|w| repeat(&w)).collect::<Option<_>>()?),
         "origin" => Part::Origins(layers().map(|w| area(w.first()?)).collect::<Option<_>>()?),
         "clip" => Part::Clips(layers().map(|w| area(w.first()?)).collect::<Option<_>>()?),
+        "attachment" => Part::Fixed(layers().map(|w| Some(w.first()?.is("fixed"))).collect::<Option<_>>()?),
         "composite" => Part::Composites(layers().map(|w| composite(w.first()?)).collect::<Option<_>>()?),
         _ => return None,
     })
@@ -401,7 +410,7 @@ pub fn longhand(name: &str, v: &[Cv]) -> Option<Part> {
 pub fn shorthand(v: &[Cv], mask: bool, out: &mut Vec<Property>) -> Option<()> {
     let mut color = Some(Color::TRANSPARENT);
     let (mut images, mut sizes, mut positions, mut repeats) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut origins, mut clips, mut composites) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut origins, mut clips, mut composites, mut fixed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for layer in split_commas(v) {
         let (mut areas, mut how) = (Vec::new(), Composite::Add);
         let mut img = Image::None;
@@ -429,9 +438,10 @@ pub fn shorthand(v: &[Cv], mask: bool, out: &mut Vec<Property>) -> Option<()> {
                 color = c;
             }
         }
-        origins.push(areas.first().copied().unwrap_or(Area::Border));
+        origins.push(areas.first().copied().unwrap_or(if mask { Area::Border } else { Area::Padding }));
         clips.push(areas.last().copied().unwrap_or(Area::Border));
         composites.push(how);
+        fixed.push(words(layer).iter().any(|c| c.is("fixed")));
         images.push(img);
         sizes.push(if siz.is_empty() { Size::Length(None, None) } else { size(&siz)? });
         positions.push(if pos.is_empty() { (Calc::Pct(0.0), Calc::Pct(0.0)) } else { position(&pos)? });
@@ -441,7 +451,12 @@ pub fn shorthand(v: &[Cv], mask: bool, out: &mut Vec<Property>) -> Option<()> {
         out.push(Property::Background(color));
     }
     let parts = [Part::Images(images), Part::Sizes(sizes), Part::Positions(positions), Part::Repeats(repeats)];
-    for p in parts.into_iter().chain([Part::Origins(origins), Part::Clips(clips), Part::Composites(composites)]) {
+    for p in parts.into_iter().chain([
+        Part::Origins(origins),
+        Part::Clips(clips),
+        Part::Composites(composites),
+        Part::Fixed(fixed),
+    ]) {
         out.push(Property::Layers { mask, part: p });
     }
     Some(())

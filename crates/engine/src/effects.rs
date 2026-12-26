@@ -2,6 +2,7 @@
 //! hold premultiplied 0xAARRGGBB.
 
 use crate::css::effects::Filter;
+use crate::css::property::Blend;
 use crate::image::Bitmap;
 
 /// Three box blurs in a row are visually the same as a Gaussian blur.
@@ -125,6 +126,61 @@ pub fn recolor(b: &mut Bitmap, f: &Filter) {
         let ch = |i: usize| (m[i][0] * c[0] + m[i][1] * c[1] + m[i][2] * c[2] + offset * a + 0.5).clamp(0.0, a) as u32;
         *p = *p & 0xFF00_0000 | ch(0) << 16 | ch(1) << 8 | ch(2);
     }
+}
+
+/// Mixes a premultiplied pixel with the one below, both from 0 to 1.
+pub fn mix(below: [f32; 4], above: [f32; 4], how: Blend) -> [f32; 4] {
+    let ([br, bg, bb, ba], [sr, sg, sb, sa]) = (below, above);
+    if how == Blend::Plus {
+        return std::array::from_fn(|i| (below[i] + above[i]).min(1.0));
+    }
+    let plain = |c: f32, a: f32| if a > 0.0 { c / a } else { 0.0 };
+    let (b, s) = ([br, bg, bb].map(|c| plain(c, ba)), [sr, sg, sb].map(|c| plain(c, sa)));
+    let light = |c: [f32; 3]| 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+    let most = |c: [f32; 3]| c[0].max(c[1]).max(c[2]);
+    let least = |c: [f32; 3]| c[0].min(c[1]).min(c[2]);
+    let lit = |c: [f32; 3], l: f32| {
+        let c = c.map(|v| v + l - light(c));
+        let (l, n, x) = (light(c), least(c), most(c));
+        let c = if n < 0.0 { c.map(|v| l + (v - l) * l / (l - n)) } else { c };
+        if x > 1.0 { c.map(|v| l + (v - l) * (1.0 - l) / (x - l)) } else { c }
+    };
+    let rich = |c: [f32; 3], s: f32| {
+        let (n, x) = (least(c), most(c));
+        if x > n { c.map(|v| (v - n) * s / (x - n)) } else { [0.0; 3] }
+    };
+    let hard = |b: f32, s: f32| if s <= 0.5 { 2.0 * b * s } else { b + 2.0 * s - 1.0 - b * (2.0 * s - 1.0) };
+    let one = |b: f32, s: f32| match how {
+        Blend::Multiply => b * s,
+        Blend::Screen => b + s - b * s,
+        Blend::Overlay => hard(s, b),
+        Blend::Darken => b.min(s),
+        Blend::Lighten => b.max(s),
+        Blend::Dodge if b == 0.0 => 0.0,
+        Blend::Dodge if s >= 1.0 => 1.0,
+        Blend::Dodge => (b / (1.0 - s)).min(1.0),
+        Blend::Burn if b >= 1.0 => 1.0,
+        Blend::Burn if s <= 0.0 => 0.0,
+        Blend::Burn => 1.0 - ((1.0 - b) / s).min(1.0),
+        Blend::Hard => hard(b, s),
+        Blend::Soft if s <= 0.5 => b - (1.0 - 2.0 * s) * b * (1.0 - b),
+        Blend::Soft => {
+            let d = if b <= 0.25 { ((16.0 * b - 12.0) * b + 4.0) * b } else { b.sqrt() };
+            b + (2.0 * s - 1.0) * (d - b)
+        }
+        Blend::Difference => (b - s).abs(),
+        Blend::Exclusion => b + s - 2.0 * b * s,
+        _ => s,
+    };
+    let mixed = match how {
+        Blend::Hue => lit(rich(s, most(b) - least(b)), light(b)),
+        Blend::Saturation => lit(rich(b, most(s) - least(s)), light(b)),
+        Blend::Color => lit(s, light(b)),
+        Blend::Luminosity => lit(b, light(s)),
+        _ => std::array::from_fn(|i| one(b[i], s[i])),
+    };
+    let c = |i: usize| above[i] * (1.0 - ba) + below[i] * (1.0 - sa) + sa * ba * mixed[i];
+    [c(0), c(1), c(2), sa + ba - sa * ba]
 }
 
 /// Premultiplied pixel times `k`/255.

@@ -89,6 +89,26 @@ pub const POINTERS: [Pointer; 36] = [
     "zoom-out",
 ];
 
+keywords!(/** How colours are mixed with those below. */ Blend {
+    Normal = "normal",
+    Multiply = "multiply",
+    Screen = "screen",
+    Overlay = "overlay",
+    Darken = "darken",
+    Lighten = "lighten",
+    Dodge = "color-dodge",
+    Burn = "color-burn",
+    Hard = "hard-light",
+    Soft = "soft-light",
+    Difference = "difference",
+    Exclusion = "exclusion",
+    Hue = "hue",
+    Saturation = "saturation",
+    Color = "color",
+    Luminosity = "luminosity",
+    Plus = "plus-lighter",
+});
+
 /// A part of the line around a box.
 #[derive(Clone, Debug, PartialEq)]
 pub enum OutlinePart {
@@ -380,6 +400,8 @@ pub enum Property {
     Outline(OutlinePart),
     Pointer(Pointer),
     Glides(bool),
+    Blend(Blend),
+    Backdrop(Arc<[effects::Filter<Calc>]>),
     Container(Option<bool>),
     ContainerNames(Option<Arc<[Box<str>]>>),
     Filters(Arc<[effects::Filter<Calc>]>),
@@ -443,7 +465,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("list-style", &["list-style-type"]),
     ("text-decoration", &["text-decoration-line"]),
     ("overflow", &["overflow-x"]),
-    ("", &["display", "position", "box-sizing", "visibility", "pointer-events", "user-select", "-webkit-user-select", "opacity", "z-index", "isolation", "will-change", "contain", "mix-blend-mode", "width", "height", "min-width",
+    ("", &["display", "position", "box-sizing", "visibility", "pointer-events", "user-select", "-webkit-user-select", "opacity", "z-index", "isolation", "will-change", "contain", "mix-blend-mode", "backdrop-filter", "width", "height", "min-width",
            "min-height", "max-width", "max-height", "aspect-ratio", "border-radius", "border-collapse",
            "border-spacing", "color", "letter-spacing", "text-align", "text-indent", "text-transform", "white-space",
            "vertical-align", "overflow-wrap", "order", "justify-content", "align-items", "align-self",
@@ -872,7 +894,17 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             let contains = v.iter().any(|c| keyword(c).is_some_and(|k| names.contains(&&*k)));
             Property::Context(2, contains, contains)
         }
-        "mix-blend-mode" => Property::Context(3, k? != "normal", false),
+        "mix-blend-mode" => {
+            let b = Blend::parse(k?)?;
+            out.push(Property::Blend(b));
+            Property::Context(3, b != Blend::Normal, false)
+        }
+        "backdrop-filter" | "-webkit-backdrop-filter" => {
+            let l = effects::filters(&w)?;
+            let any = !l.is_empty();
+            out.push(Property::Backdrop(l.into()));
+            Property::Context(4, any, any)
+        }
         "z-index" => Property::ZIndex(if k == Some("auto") { None } else { Some(number(one?)? as i32) }),
         "width" | "inline-size" => Property::Width(size(one?)?),
         "height" | "block-size" => Property::Height(size(one?)?),
@@ -1301,7 +1333,7 @@ impl Property {
             Property::Opacity(v) => s.opacity = v.clamp(0.0, 1.0),
             Property::ZIndex(v) => s.z_index = *v,
             Property::Context(i, stacks, contains) => {
-                s.contexts = s.contexts & !(3 << (i * 2)) | (u8::from(*stacks) | u8::from(*contains) << 1) << (i * 2);
+                s.contexts = s.contexts & !(3 << (i * 2)) | (u16::from(*stacks) | u16::from(*contains) << 1) << (i * 2);
             }
             Property::Width(v) => s.width = size(v),
             Property::Height(v) => s.height = size(v),
@@ -1324,6 +1356,7 @@ impl Property {
             Property::Layers { mask, part } => {
                 let target = if *mask { &mut s.mask } else { &mut s.layers };
                 let mut layers = target.as_deref().cloned().unwrap_or_default();
+                layers.is_mask = *mask;
                 layers.apply(part, u);
                 *target = Some(Arc::new(layers));
             }
@@ -1420,6 +1453,11 @@ impl Property {
             }
             Property::Pointer(p) => s.pointer = p,
             Property::Glides(v) => s.glides = *v,
+            Property::Blend(b) => s.blend = *b,
+            Property::Backdrop(v) => {
+                let v: Vec<_> = v.iter().map(|f| effects::compute_filter(f, u)).collect();
+                s.backdrop = (!v.is_empty()).then(|| v.into());
+            }
             Property::Container(c) => s.container = *c,
             Property::ContainerNames(l) => s.container_names = l.clone(),
             Property::Outline(part) => {

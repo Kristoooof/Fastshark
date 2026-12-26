@@ -444,6 +444,8 @@ struct Tab {
     /// A film has another picture; the places of all films in the last one.
     film: bool,
     films: Vec<Rect>,
+    /// Boxes that can only be drawn whole.
+    glass: Vec<Rect>,
     /// What else is different, if not everything is.
     part: Parts,
     /// How far everything else has moved down since then, in device pixels.
@@ -1346,6 +1348,11 @@ impl Site {
             if std::mem::take(&mut t.film) {
                 t.films.iter().for_each(|f| t.part.add(*f));
             }
+            for g in &t.glass {
+                if t.part.iter().any(|p| !p.intersect(*g).is_empty()) {
+                    t.part.add(*g);
+                }
+            }
             let drawable = t.visible && (t.dirty || !t.part.is_empty());
             if let Some(sheet) = self.papers.get_mut(&id).filter(|p| drawable && !p.unseen) {
                 t.ensure_view(&self.engine);
@@ -1442,6 +1449,7 @@ impl Tab {
             dirty: true,
             film: false,
             films: Vec::new(),
+            glass: Vec::new(),
             part: Parts::default(),
             shift: 0,
             look: Look::default(),
@@ -1522,7 +1530,7 @@ impl Tab {
         let old = std::mem::replace(&mut self.scroll, y);
         // Films and frames keep their places in mind.
         let simple = !self.dirty && self.films.is_empty() && self.places.is_empty() && self.inside.is_none();
-        let Some(v) = self.view.as_ref().filter(|_| simple) else {
+        let Some(v) = self.view.as_ref().filter(|v| simple && !v.layout.root.still) else {
             self.dirty = true;
             return;
         };
@@ -1533,6 +1541,8 @@ impl Tab {
         self.shift += by;
         let before = std::mem::take(&mut self.part);
         before.iter().map(|p| p.moved(0, by)).chain(new.iter()).for_each(|p| self.part.add(p));
+        // Nobody knows which of these stay in their place.
+        self.glass.iter().flat_map(|g| [*g, g.moved(0, by)]).for_each(|g| self.part.add(g));
         self.dirty = self.shift.abs() as f32 > self.viewport.height * self.scale * 0.8;
     }
 
@@ -1809,16 +1819,19 @@ impl Tab {
         }
         if clip == area {
             (self.films, self.places, self.counted) = (seen.films, seen.frames, elsewhere);
+            self.glass = seen.glass;
         } else {
             self.counted |= elsewhere;
             // A film that is new here, for example in a frame.
-            for f in seen.films {
-                if !self.films.iter().any(|o| o.intersect(f) == f) {
-                    self.films.push(f);
+            for (l, new) in [(&mut self.films, seen.films), (&mut self.glass, seen.glass)] {
+                for f in new {
+                    if !l.iter().any(|o| o.intersect(f) == f) {
+                        l.push(f);
+                    }
                 }
             }
             // Of those that move nothing is left where they were.
-            self.dirty |= self.films.len() > 100;
+            self.dirty |= self.films.len() + self.glass.len() > 100;
             // Something is somewhere else now, or new.
             let same = |p: &paint::Place| {
                 let old = self.places.iter().find(|o| o.number == p.number);

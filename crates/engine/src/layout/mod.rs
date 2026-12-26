@@ -12,6 +12,7 @@ mod grid;
 mod inline;
 mod table;
 
+use crate::css::background::Layers;
 use crate::css::color::Color;
 use crate::css::effects;
 use crate::css::property::Display;
@@ -64,6 +65,10 @@ pub struct Fragment {
     pub ink: [f32; 4],
     /// Right and bottom end of the contents, for scrolling.
     pub content: (f32, f32),
+    /// Something in it changes what lies below, and needs all of that for it.
+    pub glass: bool,
+    /// Something in it looks different wherever the page is scrolled to.
+    pub still: bool,
     /// Something inside may stay where it is while the page scrolls.
     pub sticks: bool,
 }
@@ -103,7 +108,12 @@ impl Fragment {
         let mut content = (w, h);
         let is_text = matches!(kind, FragmentKind::Text { .. });
         let mut sticks = false;
+        let mut glass = style.backdrop.is_some() && !is_text;
+        let fixed = |l: &Arc<Layers>| (0..l.images.len()).any(|i| l.is_fixed(i));
+        let mut still = style.layers.as_ref().is_some_and(fixed) && !is_text;
         for c in &children {
+            glass |= c.frag.glass;
+            still |= c.frag.still;
             sticks |= c.frag.sticks || c.frag.style.position == Position::Sticky && c.frag.is_box();
             let i = c.frag.outer_ink();
             if !style.clip || is_text {
@@ -112,7 +122,7 @@ impl Fragment {
             let end = c.frag.end();
             content = (content.0.max(c.x + end.0), content.1.max(c.y + end.1));
         }
-        Fragment { fade: 1.0, node, style: style.clone(), w, h, kind, children, ink, content, sticks }
+        Fragment { fade: 1.0, node, style: style.clone(), w, h, kind, children, ink, content, glass, still, sticks }
     }
 
     /// Text and anonymous boxes borrow the style of the element around them,
