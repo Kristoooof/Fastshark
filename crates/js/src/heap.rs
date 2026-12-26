@@ -1135,6 +1135,31 @@ impl Heap {
         }
     }
 
+    /// Lets those properties be seen in lists that `which` picks.
+    pub fn list_members(&mut self, o: Obj, which: impl Fn(&Self, Key) -> bool) {
+        let flags = |f: Flags| f.set(Flags::ENUMERABLE, true);
+        if self.get(o).dictionary.is_some() {
+            for (k, f) in self.keys(o) {
+                if !f.has(Flags::ENUMERABLE)
+                    && which(self, k)
+                    && let Some(s) = self.find(o, k)
+                {
+                    self.put(o, k, s.value, flags(f));
+                }
+            }
+            return;
+        }
+        let (proto, keys, mut t) = (self.proto(o), self.shaped_keys(o), Table::default());
+        if keys.iter().all(|(k, f)| f.has(Flags::ENUMERABLE) || !which(self, *k)) {
+            return;
+        }
+        for (k, f) in keys {
+            t.push(k, if which(self, k) { flags(f) } else { f });
+        }
+        self.give_shape(o, proto, t);
+        self.changed(o);
+    }
+
     /// Numbers first, then names, then symbols, as the standard demands.
     pub fn keys(&self, o: Obj) -> Vec<(Key, Flags)> {
         let mut all = match &self.get(o).dictionary {

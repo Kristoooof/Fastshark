@@ -1,0 +1,60 @@
+AnimationEvent 1
+AnimationPlaybackEvent 1
+AudioProcessingEvent 2
+BeforeUnloadEvent 0
+CanvasRenderingContext2D 0 clip0 createConicGradient3 createImageData1 createLinearGradient4 createRadialGradient6 drawFocusIfNeeded1 drawImage3 fill0 fillText3 isPointInPath2 isPointInStroke2 setTransform0 stroke0 strokeText3
+Clipboard write1
+ClipboardEvent 1
+CloseEvent 1
+CommandEvent 1
+CompositionEvent 1
+CompressionStream 1
+CustomEvent 1
+DataTransfer setDragImage3
+DecompressionStream 1
+Document caretPositionFromPoint2 queryCommandIndeterm1 queryCommandState1 queryCommandValue1
+DragEvent 1
+Element animate1 getAnimations0 hasPointerCapture1 releasePointerCapture1 setPointerCapture1
+ElementInternals setValidity1
+ErrorEvent 1
+FocusEvent 1
+FontFace 2
+HTMLCanvasElement getContext1 toBlob1 toDataURL0
+HTMLDialogElement close0 requestClose0
+HTMLFormElement requestSubmit0
+HTMLMediaElement setMediaKeys1 setSinkId1
+HTMLSelectElement add1 remove0
+HTMLSlotElement assignedElements0 assignedNodes0
+HashChangeEvent 1
+IDBIndex count0 getAll0 getAllKeys0 openCursor0 openKeyCursor0
+IDBObjectStore count0 getAll0 getAllKeys0 openCursor0 openKeyCursor0
+IDBVersionChangeEvent 1
+InputEvent 1
+KeyboardEvent 1 initKeyboardEvent1
+MediaQueryListEvent 1
+MediaSession setActionHandler2 setCameraActive1 setMicrophoneActive1
+MessageEvent 1
+MimeTypeArray item1 namedItem1
+MouseEvent 1
+NavigationPreloadManager setHeaderValue1
+Navigator registerProtocolHandler2 requestMediaKeySystemAccess2 unregisterProtocolHandler2 vibrate1
+OfflineAudioContext suspend1
+OffscreenCanvasRenderingContext2D 0 clip0 createConicGradient3 createImageData1 createLinearGradient4 createRadialGradient6 drawImage3 fill0 fillText3 isPointInPath2 isPointInStroke2 setTransform0 stroke0 strokeText3
+PageTransitionEvent 1
+Performance setResourceTimingBufferSize1
+PluginArray item1 namedItem1
+PointerEvent 1
+PopStateEvent 1
+ProgressEvent 1
+SVGSVGElement checkEnclosure2 checkIntersection2 setCurrentTime1 suspendRedraw1 unsuspendRedraw1
+ScreenOrientation lock1
+ServiceWorkerRegistration showNotification1
+Storage getItem1 key1 removeItem1 setItem2
+StorageEvent 1
+SubmitEvent 1
+ToggleEvent 1
+TouchEvent 1
+TransitionEvent 1
+UIEvent 1 initUIEvent1
+WheelEvent 1
+window moveBy2 moveTo2 postMessage1 resizeBy2 resizeTo2 structuredClone1

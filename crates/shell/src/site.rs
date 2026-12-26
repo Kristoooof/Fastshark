@@ -805,6 +805,7 @@ impl Site {
         }
         let Some(o) = self.opening.remove(&id) else { return };
         self.early.remove(&id);
+        fastshark_engine::page::set_density(o.scale);
         let mut t = Tab::new(doc, o.url.clone(), page.clone(), o.viewport, o.scale, o.visible);
         (t.view, t.scroll, t.framed) = (Some(view), o.scroll, o.around.is_some());
         t.mouse = self.tabs.get(&id).and_then(|t| t.mouse);
@@ -876,6 +877,9 @@ impl Site {
 
 impl Site {
     fn input(&mut self, id: u64, i: TabInput) {
+        if let TabInput::Viewport(_, scale) = &i {
+            fastshark_engine::page::set_density(*scale);
+        }
         if let (TabInput::Viewport(v, scale), Some(o)) = (&i, self.opening.get_mut(&id)) {
             (o.viewport, o.scale) = (*v, *scale);
         }

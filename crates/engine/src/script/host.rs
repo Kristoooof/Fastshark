@@ -365,6 +365,24 @@ fn now(vm: &mut Vm, _: Call) -> Res {
     Ok(num((t / 100.0).floor() / 10.0))
 }
 
+/// `(number)`: what was loaded for the page after this one, as a flat list of
+/// number, address, kind, start, end, status and size.
+fn loads(vm: &mut Vm, c: Call) -> Res {
+    let after = number(vm, c, 0)? as u64;
+    let w = world(vm);
+    let time = |t: std::time::Instant| {
+        let t = t.saturating_duration_since(w.started).as_micros() as f64;
+        num(((t / 100.0).floor() / 10.0).max(0.1))
+    };
+    let all = w.page.site.loads(w.page.url.as_str(), after);
+    let list = all.iter().rev().flat_map(|l| {
+        let (number, size) = (num(l.number as f64), num(l.size as f64));
+        [number, text_value(&l.url), text_value(l.kind), time(l.start), time(l.end), num(l.status), size]
+    });
+    let list = list.collect();
+    Ok(Value::Obj(vm.new_array(list)))
+}
+
 /// What promises wait for, after a listener has run. While scripts of the page
 /// are still busy, as after `focus()`, it has to wait for them.
 fn jobs(vm: &mut Vm, _: Call) -> Res {
@@ -2095,7 +2113,9 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("supports", 1, supports),
         ("viewport", 0, viewport),
         ("screen", 0, screen),
+        ("loads", 1, loads),
         ("faces", 1, faces),
+        ("finished", 1, super::interfaces::finished),
         ("box", 1, bounds),
         ("isRendered", 1, is_rendered),
         ("offsetParent", 1, offset_parent),

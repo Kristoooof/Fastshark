@@ -3230,7 +3230,12 @@ impl Compiler {
 
     fn function_code(&mut self, f: &Function, name: Option<&Name>, own: Option<&Name>) -> Result<Code> {
         let name = f.name.as_ref().or(name).cloned().unwrap_or_else(|| "".into());
-        let mut code = new_code(name, f.kind, f.strict, self.source.clone(), f.source);
+        let is_class = f.name.as_ref().is_some_and(|n| n.starts_with(|c: char| c.is_ascii_uppercase()));
+        let kind = match f.kind {
+            FunctionKind::Normal if self.source.is_platform && !is_class => FunctionKind::Method,
+            k => k,
+        };
+        let mut code = new_code(name, kind, f.strict, self.source.clone(), f.source);
         (code.is_async, code.is_generator) = (f.is_async, f.is_generator);
         code.length = f.params.iter().take_while(|p| p.default.is_none()).count() as u32;
         code.params = f.params.len() as u32;

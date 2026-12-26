@@ -11,7 +11,7 @@
 
 use crate::net::Error;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -138,6 +138,58 @@ pub struct Site {
     pub habits: crate::script::habits::Habits,
     /// Icons written directly into the pages.
     pub vectors: crate::svg::Vectors,
+    /// What was loaded lately for the pages, which their scripts may ask for.
+    loads: Mutex<Loads>,
+}
+
+#[derive(Default)]
+struct Loads {
+    count: u64,
+    all: VecDeque<Load>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Load {
+    /// Counts all of the site.
+    pub number: u64,
+    pub page: String,
+    pub url: String,
+    /// What asked for it, as the standard names it.
+    pub kind: &'static str,
+    pub start: Instant,
+    pub end: Instant,
+    /// Nothing if it was here already.
+    pub status: u16,
+    pub size: usize,
+}
+
+impl Site {
+    /// More than this is forgotten.
+    const LOADS: usize = 2000;
+
+    pub fn loaded(&self, page: &Url, url: &Url, kind: &'static str, start: Instant, (status, size): (u16, usize)) {
+        if !matches!(url.scheme(), "http" | "https") {
+            return;
+        }
+        let mut l = self.loads.lock().unwrap_or_else(PoisonError::into_inner);
+        // Scripts are often loaded before somebody asks for them.
+        if status == 0 && l.all.iter().any(|l| l.url == url.as_str() && l.page == page.as_str()) {
+            return;
+        }
+        l.count += 1;
+        let number = l.count;
+        if l.all.len() >= Self::LOADS {
+            l.all.pop_front();
+        }
+        let (page, url) = (page.as_str().into(), url.as_str().into());
+        l.all.push_back(Load { number, page, url, kind, start, end: Instant::now(), status, size });
+    }
+
+    /// Those after the one with this number, for one page.
+    pub fn loads(&self, page: &str, after: u64) -> Vec<Load> {
+        let l = self.loads.lock().unwrap_or_else(PoisonError::into_inner);
+        l.all.iter().rev().take_while(|l| l.number > after).filter(|l| l.page == page).cloned().collect()
+    }
 }
 
 #[derive(Default)]
@@ -161,6 +213,7 @@ impl Store {
                 scripts: Shelf::default(),
                 habits: Default::default(),
                 vectors: Default::default(),
+                loads: Mutex::default(),
             })
         };
         let mut sites = lock(&self.sites);

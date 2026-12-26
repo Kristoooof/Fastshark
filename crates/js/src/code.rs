@@ -581,6 +581,9 @@ pub struct Handler {
 pub struct Source {
     pub name: String,
     pub text: Arc<str>,
+    /// It belongs to the browser and not to a page. Its functions cannot be
+    /// constructed, like native ones, unless their names begin like a class.
+    pub is_platform: bool,
     /// Where lines start, once somebody asked.
     lines: OnceLock<Vec<u32>>,
     /// The number of characters before every so many bytes. All of a program
@@ -592,7 +595,20 @@ const MARK: usize = 4096;
 
 impl Source {
     pub fn new(name: &str, text: &str) -> Arc<Source> {
-        Arc::new(Source { name: name.into(), text: text.into(), lines: OnceLock::new(), marks: OnceLock::new() })
+        Arc::new(Source {
+            name: name.into(),
+            text: text.into(),
+            is_platform: false,
+            lines: OnceLock::new(),
+            marks: OnceLock::new(),
+        })
+    }
+
+    /// Source of the browser itself.
+    pub fn platform(name: &str, text: &str) -> Arc<Source> {
+        let mut s = Source::new(name, text);
+        Arc::get_mut(&mut s).into_iter().for_each(|s| s.is_platform = true);
+        s
     }
 
     /// Line and column, from 1.

@@ -15,6 +15,7 @@ use fastshark_js::value::{Obj, Value};
 use fastshark_js::vm::Vm;
 use fastshark_js::{compiler, parser};
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt::Write;
 use std::sync::{Arc, Mutex};
@@ -189,6 +190,7 @@ fn is_json(content_type: &str) -> bool {
 
 fn fetch_code(engine: &Engine, site: &Arc<Site>, page: &Url, url: &Url, module: bool, json: bool) -> Loaded {
     let key = format!("{}{url}{}", if module { "module " } else { "" }, if json { "\0json" } else { "" });
+    let (start, got) = (Instant::now(), Cell::default());
     let code = shared(engine, site, &key, url.as_str(), module, || {
         // Modules of other sites need their permission, as in `fetch`.
         if module && matches!(url.scheme(), "http" | "https" | "data") {
@@ -207,6 +209,7 @@ fn fetch_code(engine: &Engine, site: &Arc<Site>, page: &Url, url: &Url, module: 
             if r.status >= 400 {
                 return Err(format!("{url}: {}", r.status).into());
             }
+            got.set((r.status, r.body.len()));
             let ct = r.headers.iter().find(|h| h.0 == "content-type").map(|h| h.1.clone()).unwrap_or_default();
             if json != is_json(&ct) {
                 return Err(format!("{url}: {ct}").into());
@@ -225,8 +228,11 @@ fn fetch_code(engine: &Engine, site: &Arc<Site>, page: &Url, url: &Url, module: 
         if r.status >= 400 || r.content_type.starts_with("text/html") || r.content_type.starts_with("image/") {
             return Err(format!("{url}: {} {}", r.status, r.content_type).into());
         }
+        got.set((r.status, r.body.len()));
         Ok(store::Fetched { body: r.body, fresh_for: r.fresh_for, meta: r.content_type })
-    })?;
+    });
+    site.loaded(page, url, "script", start, got.get());
+    let code = code?;
     super::habits::prepare(engine, site, super::host::storage_origin(page), &code);
     Ok(code)
 }

@@ -2,7 +2,7 @@
 //! functions, proxies and others special.
 
 use crate::code::FunctionShape;
-use crate::heap::{Flags, NO_SHAPE, Slot};
+use crate::heap::{Flags, Heap, NO_SHAPE, Slot};
 use crate::object::*;
 use crate::realm::{Proto, k};
 use crate::value::{AtomKind, Fun, Key, Obj, Str, Value};
@@ -792,6 +792,27 @@ impl Vm {
         }
         self.set_sparse(o, length, fixed);
         Ok(true)
+    }
+
+    /// Makes the attributes and operations of an interface look as they have to:
+    /// those of its prototype, and those of itself, can be listed.
+    pub fn list_members(&mut self, class: Obj) {
+        let fixed = [k::PROTOTYPE, k::LENGTH, k::NAME];
+        let is_name = |heap: &Heap, key: Key| heap.atoms.kind(key) != AtomKind::Symbol;
+        self.heap.list_members(class, |h, key| is_name(h, key) && !fixed.contains(&key));
+        if let Some(p) = self.heap.find(class, k::PROTOTYPE).and_then(|s| s.value.as_obj()) {
+            self.heap.list_members(p, |h, key| is_name(h, key) && key != k::CONSTRUCTOR);
+        }
+    }
+
+    /// Sets how many arguments a function has to get.
+    pub fn set_arity(&mut self, f: Obj, n: u32) {
+        self.materialize(f);
+        self.heap.put(f, k::LENGTH, Value::Num(f64::from(n)), Flags::CONFIGURABLE);
+    }
+
+    pub fn set_name(&mut self, f: Obj, name: Value) {
+        self.heap.put(f, k::NAME, name, Flags::CONFIGURABLE);
     }
 
     /// Creates a property without asking anybody.

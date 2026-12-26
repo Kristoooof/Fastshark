@@ -109,6 +109,56 @@ fn media_and_at_rules() {
     assert!(!m("print"));
     assert!(m("not print"));
     assert!(!m("(prefers-color-scheme: dark)"));
+    for yes in [
+        "(color)",
+        "(color: 8)",
+        "(min-color: 1)",
+        "(monochrome: 0)",
+        "(grid: 0)",
+        "(color-gamut: srgb)",
+        "(dynamic-range: standard)",
+        "(display-mode: browser)",
+        "(update: fast)",
+        "(overflow-block: scroll)",
+        "(forced-colors: none)",
+        "(prefers-reduced-motion: no-preference)",
+        "(prefers-contrast: no-preference)",
+        "(aspect-ratio: 4/3)",
+        "(aspect-ratio: 8 / 6)",
+        "(min-aspect-ratio: 1/1)",
+        "(aspect-ratio > 1)",
+        "(1 < aspect-ratio <= 4/3)",
+        "(resolution: 1dppx)",
+        "(min-resolution: 96dpi)",
+        "(resolution >= 1x)",
+        "(-webkit-min-device-pixel-ratio: 1)",
+        "(-webkit-device-pixel-ratio: 1)",
+        "(width = 800px)",
+        "(width: 800px)",
+        "(height > 500px) and (height < 601px)",
+        "not (monochrome)",
+    ] {
+        assert!(m(yes), "{yes}");
+    }
+    for no in [
+        "(prefers-reduced-motion)",
+        "(prefers-reduced-motion: reduce)",
+        "(monochrome)",
+        "(grid)",
+        "(color-gamut: p3)",
+        "(display-mode: standalone)",
+        "(max-aspect-ratio: 1/1)",
+        "(min-resolution: 1.5dppx)",
+        "(-webkit-min-device-pixel-ratio: 1.25)",
+        "(width < 800px)",
+        "(width = 801px)",
+        "(min-color: 9)",
+        "(min-hover: hover)",
+        "(min-width)",
+        "(nonsense: 1)",
+    ] {
+        assert!(!m(no), "{no}");
+    }
 
     let s = Stylesheet::parse(
         "@import url(a.css);/* } */ @media (min-width:900px){p{color:red}} a{color:blue !important;content:'}'}

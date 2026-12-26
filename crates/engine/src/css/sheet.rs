@@ -172,6 +172,17 @@ pub enum MediaQuery {
         from: f32,
         to: f32,
     },
+    /// How many times wider than high the page is, or the screen.
+    Ratio {
+        screen: bool,
+        from: f32,
+        to: f32,
+    },
+    /// Device pixels for one of the page.
+    Density {
+        from: f32,
+        to: f32,
+    },
     Not(Box<MediaQuery>),
     All(Vec<MediaQuery>),
     Any(Vec<MediaQuery>),
@@ -197,6 +208,15 @@ impl MediaQuery {
             MediaQuery::Screen { tall, from, to } => {
                 let (w, h) = crate::page::screen().unwrap_or((v.width, v.height + 80.0));
                 (*from..=*to).contains(&if *tall { h } else { w })
+            }
+            MediaQuery::Ratio { screen, from, to } => {
+                let known = crate::page::screen().filter(|_| *screen);
+                let (w, h) = known.unwrap_or((v.width, v.height));
+                w >= from * h - 0.01 && w <= to * h + 0.01
+            }
+            MediaQuery::Density { from, to } => {
+                let d = crate::page::density();
+                d >= from - 0.001 && d <= to + 0.001
             }
             MediaQuery::Not(q) => !q.matches(v),
             MediaQuery::All(q) => q.iter().all(|q| q.matches(v)),
@@ -261,82 +281,157 @@ fn feature(v: &[Cv]) -> MediaQuery {
         // Boolean context.
         return MediaQuery::Const(matches!(
             w.first().and_then(|c| c.ident()),
-            Some("color" | "width" | "height" | "hover" | "pointer" | "any-hover" | "any-pointer" | "scripting")
+            Some(
+                "color"
+                    | "width"
+                    | "height"
+                    | "aspect-ratio"
+                    | "device-width"
+                    | "device-height"
+                    | "orientation"
+                    | "resolution"
+                    | "hover"
+                    | "pointer"
+                    | "any-hover"
+                    | "any-pointer"
+                    | "scripting"
+                    | "update"
+                    | "color-gamut"
+                    | "dynamic-range"
+                    | "display-mode"
+                    | "overflow-block"
+                    | "overflow-inline"
+                    | "prefers-color-scheme"
+            )
         ));
     };
     let name = w.first().and_then(|c| c.ident()).unwrap_or_default().to_ascii_lowercase();
     let Some(value) = w.get(colon + 1) else { return MediaQuery::Const(false) };
-    let len = |f: fn(f32) -> MediaQuery| media_length(value).map_or(MediaQuery::Const(false), f);
-    match name.as_str() {
-        "min-width" => len(MediaQuery::MinWidth),
-        "max-width" => len(MediaQuery::MaxWidth),
-        n if n.ends_with("device-width") || n.ends_with("device-height") => {
-            let Some(v) = media_length(value) else { return MediaQuery::Const(false) };
-            let (from, to) = match () {
-                () if n.starts_with("min-") => (v, f32::INFINITY),
-                () if n.starts_with("max-") => (0.0, v),
-                () => (v - 0.01, v + 0.01),
-            };
-            MediaQuery::Screen { tall: n.ends_with("height"), from, to }
+    let base = name.trim_start_matches("-webkit-");
+    let (name, bound) = match (base.strip_prefix("min-"), base.strip_prefix("max-")) {
+        (Some(n), _) => (n, 1),
+        (_, Some(n)) => (n, -1),
+        _ => (base, 0),
+    };
+    if let Some(v) = measure(name, &w[colon + 1..]) {
+        let (from, to) = match bound {
+            1 => (v, f32::INFINITY),
+            -1 => (f32::NEG_INFINITY, v),
+            _ => (v, v),
+        };
+        return between(name, from, to);
+    }
+    if bound != 0 {
+        return MediaQuery::Const(false);
+    }
+    MediaQuery::Const(match name {
+        "orientation" => return MediaQuery::Landscape(value.is("landscape")),
+        "prefers-color-scheme" => value.is("light"),
+        "prefers-reduced-motion" | "prefers-contrast" | "prefers-reduced-transparency" | "prefers-reduced-data" => {
+            value.is("no-preference")
         }
-        "width" => media_length(value).map_or(MediaQuery::Const(false), |v| {
-            MediaQuery::All(vec![MediaQuery::MinWidth(v), MediaQuery::MaxWidth(v)])
-        }),
-        "height" => media_length(value).map_or(MediaQuery::Const(false), |v| {
-            MediaQuery::All(vec![MediaQuery::MinHeight(v), MediaQuery::MaxHeight(v)])
-        }),
-        "min-height" => len(MediaQuery::MinHeight),
-        "max-height" => len(MediaQuery::MaxHeight),
-        "orientation" => MediaQuery::Landscape(value.is("landscape")),
-        "prefers-color-scheme" => MediaQuery::Const(value.is("light")),
-        "prefers-reduced-motion" => MediaQuery::Const(value.is("reduce")),
-        "prefers-contrast" | "prefers-reduced-transparency" => MediaQuery::Const(value.is("no-preference")),
-        "hover" | "any-hover" => MediaQuery::Const(value.is("hover")),
-        "pointer" | "any-pointer" => MediaQuery::Const(value.is("fine")),
-        "scripting" => MediaQuery::Const(value.is("enabled")),
+        "forced-colors" | "inverted-colors" => value.is("none"),
+        "hover" | "any-hover" => value.is("hover"),
+        "pointer" | "any-pointer" => value.is("fine"),
+        "scripting" => value.is("enabled"),
+        "color-gamut" => value.is("srgb"),
+        "dynamic-range" | "video-dynamic-range" => value.is("standard"),
+        "display-mode" => value.is("browser"),
+        "update" => value.is("fast"),
+        "overflow-block" | "overflow-inline" => value.is("scroll"),
+        "scan" => value.is("progressive"),
+        _ => false,
+    })
+}
+
+/// The value of a feature that can be more or less.
+fn measure(name: &str, v: &[&Cv]) -> Option<f32> {
+    let number = |v: &Cv| if let Cv::Number(n) = v { Some(*n) } else { None };
+    let first = v.first()?;
+    match name {
+        "width" | "height" | "device-width" | "device-height" => media_length(first),
+        "aspect-ratio" | "device-aspect-ratio" => {
+            let below = if v.get(1).is_some_and(|c| **c == Cv::Slash) { number(v.get(2)?)? } else { 1.0 };
+            Some(number(first)? / below)
+        }
+        "resolution" => match first {
+            Cv::Dim(n, unit) => Some(match unit.to_ascii_lowercase().as_str() {
+                "dppx" | "x" => *n,
+                "dpi" => n / 96.0,
+                "dpcm" => n * 2.54 / 96.0,
+                _ => return None,
+            }),
+            Cv::Ident(i) if i.eq_ignore_ascii_case("infinite") => Some(f32::INFINITY),
+            _ => None,
+        },
+        "device-pixel-ratio" | "color" | "color-index" | "monochrome" | "grid" => number(first),
+        _ => None,
+    }
+}
+
+/// Whether such a feature lies in this range, with both ends.
+fn between(name: &str, from: f32, to: f32) -> MediaQuery {
+    let known = |v: f32| MediaQuery::Const((from..=to).contains(&v));
+    match name {
+        "width" => MediaQuery::All(vec![MediaQuery::MinWidth(from), MediaQuery::MaxWidth(to)]),
+        "height" => MediaQuery::All(vec![MediaQuery::MinHeight(from), MediaQuery::MaxHeight(to)]),
+        "device-width" | "device-height" => {
+            MediaQuery::Screen { tall: name == "device-height", from: from - 0.01, to: to + 0.01 }
+        }
+        "aspect-ratio" => MediaQuery::Ratio { screen: false, from, to },
+        "device-aspect-ratio" => MediaQuery::Ratio { screen: true, from, to },
+        "resolution" | "device-pixel-ratio" => MediaQuery::Density { from, to },
+        "color" => known(8.0),
+        "color-index" | "monochrome" | "grid" => known(0.0),
         _ => MediaQuery::Const(false),
     }
 }
 
 /// `(width >= 40em)` and `(400px <= width < 700px)`.
 fn range(w: &[&Cv]) -> MediaQuery {
-    let mut operands: Vec<&Cv> = Vec::new();
+    // Between the signs stands a name or a value.
+    let mut operands: Vec<Vec<&Cv>> = vec![Vec::new()];
     let mut ops: Vec<(bool, bool)> = Vec::new(); // (less, or_equal)
     for c in w {
         match c {
-            Cv::Delim('<') => ops.push((true, false)),
-            Cv::Delim('>') => ops.push((false, false)),
-            Cv::Delim('=') => {
-                if let Some(o) = ops.last_mut() {
-                    o.1 = true;
+            Cv::Delim('=') if operands.last().is_some_and(|o| o.is_empty()) && !ops.is_empty() => {
+                ops.last_mut().into_iter().for_each(|o| o.1 = true);
+            }
+            Cv::Delim(d @ ('<' | '>' | '=')) => {
+                ops.push((*d == '<', *d == '='));
+                operands.push(Vec::new());
+                if *d == '=' {
+                    // The same as both.
+                    return match (
+                        operands[0].first().and_then(|c| c.ident()),
+                        w.iter().position(|c| **c == Cv::Delim('=')),
+                    ) {
+                        (Some(n), Some(at)) => {
+                            measure(n, &w[at + 1..]).map_or(MediaQuery::Const(false), |v| between(n, v, v))
+                        }
+                        _ => MediaQuery::Const(false),
+                    };
                 }
             }
-            _ => operands.push(c),
+            _ => operands.last_mut().into_iter().for_each(|o| o.push(c)),
         }
     }
+    let name = |o: &[&Cv]| o.first().and_then(|c| c.ident()).map(|n| n.to_ascii_lowercase());
     let mut all = Vec::new();
     for (i, (less, eq)) in ops.iter().enumerate() {
-        let (Some(a), Some(b)) = (operands.get(i), operands.get(i + 1)) else { return MediaQuery::Const(false) };
+        let (a, b) = (&operands[i], &operands[i + 1]);
         // Normalize to `feature OP value`.
-        let (name, value, less) = match (a.ident(), b.ident()) {
-            (Some(n), _) => (n, media_length(b), *less),
-            (_, Some(n)) => (n, media_length(a), !less),
+        let (name, value, less) = match (name(a), name(b)) {
+            (Some(n), _) => (n, b, *less),
+            (_, Some(n)) => (n, a, !less),
             _ => return MediaQuery::Const(false),
         };
-        let Some(v) = value else { return MediaQuery::Const(false) };
-        let v = if *eq {
-            v
-        } else if less {
-            v - 0.01
+        let Some(v) = measure(&name, value) else { return MediaQuery::Const(false) };
+        let step = if *eq { 0.0 } else { 0.01 };
+        all.push(if less {
+            between(&name, f32::NEG_INFINITY, v - step)
         } else {
-            v + 0.01
-        };
-        all.push(match (name, less) {
-            ("width", true) => MediaQuery::MaxWidth(v),
-            ("width", false) => MediaQuery::MinWidth(v),
-            ("height", true) => MediaQuery::MaxHeight(v),
-            ("height", false) => MediaQuery::MinHeight(v),
-            _ => MediaQuery::Const(false),
+            between(&name, v + step, f32::INFINITY)
         });
     }
     MediaQuery::All(all)

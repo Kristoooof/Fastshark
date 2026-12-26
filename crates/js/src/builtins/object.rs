@@ -340,10 +340,26 @@ fn get_descriptor(vm: &mut Vm, c: Call) -> Res {
     let (o, key) = (vm.arg(c, 0), vm.arg(c, 1));
     let o = vm.to_object(&o)?;
     let key = vm.to_key(&key)?;
-    Ok(match vm.get_own(o, key)? {
+    Ok(match made(vm, o, key)? {
         Some(s) => descriptor_of(vm, o, key, s),
         None => Value::Undefined,
     })
+}
+
+/// The property itself. The platform makes some only when they are asked for:
+/// their getters are marked with the same name as the `faces` of others.
+fn made(vm: &mut Vm, o: Obj, key: crate::value::Key) -> Res<Option<crate::heap::Slot>> {
+    let slot = vm.get_own(o, key)?;
+    if let Some(Value::Accessor(Some(get), _)) = slot.as_ref().map(|s| &s.value)
+        && let Some(mark) = vm.faces
+        && let get = get.obj()
+        && vm.heap.has(get, mark)
+    {
+        // That may fail for a prototype, but the property is there then.
+        let _ = vm.call(&Value::Obj(get), Value::Obj(o), &[]);
+        return vm.get_own(o, key);
+    }
+    Ok(slot)
 }
 
 fn descriptor_of(vm: &mut Vm, o: Obj, key: crate::value::Key, mut s: crate::heap::Slot) -> Value {

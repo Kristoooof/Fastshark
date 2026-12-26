@@ -8,6 +8,7 @@ mod database;
 pub mod frames;
 pub mod habits;
 mod host;
+mod interfaces;
 mod lists;
 mod load;
 pub use load::{Preloaded, preload};
@@ -671,7 +672,7 @@ fn hook(vm: &mut Vm, name: &str, args: &[Value]) -> Res {
 fn prelude() -> Option<&'static Arc<fastshark_js::code::Code>> {
     static CODE: OnceLock<Option<Arc<fastshark_js::code::Code>>> = OnceLock::new();
     CODE.get_or_init(|| {
-        let source = fastshark_js::code::Source::new("fastshark", include_str!("prelude.js"));
+        let source = fastshark_js::code::Source::platform("fastshark", include_str!("prelude.js"));
         // Written by `cargo run -p fastshark-js --example contents`; a test
         // notices if that was forgotten.
         let ast = fastshark_js::parser::parse_with(&source.text, include_str!("prelude.txt"));
@@ -882,8 +883,12 @@ fn run_prelude(vm: &mut Vm, worker: Option<&worker::Origin>) -> bool {
         }
         let Some(code) = prelude() else { return Ok(Value::Undefined) };
         vm.platform = Some(code.source.clone());
+        let global = vm.global;
+        let before = interfaces::known(vm, global);
         let f = vm.run_code(code)?;
-        vm.call(&f, Value::Undefined, &[Value::Obj(dollar)])
+        let result = vm.call(&f, Value::Undefined, &[Value::Obj(dollar)]);
+        interfaces::finish(vm, global, &before);
+        result
     });
     if let Err(e) = ok {
         let text = vm.display(&e);

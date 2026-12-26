@@ -23,8 +23,9 @@ use crate::style::StyleTree;
 use crate::text::{FontContext, FontData, FontSet, PageFonts, WebFont};
 use crate::{STACK_SIZE, html, style};
 use encoding_rs::Encoding;
+use std::cell::Cell;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use url::Url;
@@ -180,6 +181,17 @@ pub fn set_screen(size: Option<(f32, f32)>) {
 
 pub fn screen() -> Option<(f32, f32)> {
     *SCREEN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Device pixels for one of the pages.
+static DENSITY: AtomicU32 = AtomicU32::new(1f32.to_bits());
+
+pub fn set_density(scale: f32) {
+    DENSITY.store(scale.to_bits(), Ordering::Relaxed);
+}
+
+pub fn density() -> f32 {
+    f32::from_bits(DENSITY.load(Ordering::Relaxed))
 }
 
 /// A resource, by its address as it is written in the page.
@@ -663,8 +675,10 @@ fn load_sheet(engine: &Engine, site: &Site, page: &Url, base: &Url, source: &She
     let (sheet, base) = match source {
         SheetSource::Inline(css, _) => (Arc::new(Stylesheet::parse(css, Some(base))), base.clone()),
         SheetSource::Link(u, _) => {
+            let (start, got) = (Instant::now(), Cell::default());
             let fetch = || {
                 let r = engine.get(&subresource(u, Kind::Style, page, site))?;
+                got.set((r.status, r.body.len()));
                 if r.status >= 400 {
                     return Err(format!("{}: {}", u, r.status).into());
                 }
@@ -676,7 +690,9 @@ fn load_sheet(engine: &Engine, site: &Site, page: &Url, base: &Url, source: &She
                 }
                 Ok(Stylesheet::parse(&decode(&body, &ct).0, Some(u)))
             };
-            match site.sheets.get(u.as_str(), &engine.store.counters, fetch, build) {
+            let result = site.sheets.get(u.as_str(), &engine.store.counters, fetch, build);
+            site.loaded(page, u, "link", start, got.get());
+            match result {
                 Ok(s) => (s, u.clone()),
                 Err(_) => return Vec::new(),
             }
@@ -1104,9 +1120,11 @@ impl Page {
         }
         let new = AtomicUsize::new(0);
         parallel(&wanted, |(what, url)| {
+            let (start, got) = (Instant::now(), &Cell::default());
             let fetch = |kind: Kind| {
                 move || {
                     let r = engine.get(&subresource(url, kind, &self.url, &self.site))?;
+                    got.set((r.status, r.body.len()));
                     Ok(Fetched { body: r.body, fresh_for: r.fresh_for, meta: () })
                 }
             };
@@ -1119,7 +1137,9 @@ impl Page {
                 l.version += 1;
             } else if let Wanted::Font(source) = what {
                 let build = |body, ()| FontData::new(body).ok_or_else(|| "ismeretlen betűformátum".to_string().into());
-                let Ok(data) = self.site.fonts.get(url.as_str(), counters, fetch(Kind::Font), build) else { return };
+                let result = self.site.fonts.get(url.as_str(), counters, fetch(Kind::Font), build);
+                self.site.loaded(&self.url, url, "css", start, got.get());
+                let Ok(data) = result else { return };
                 let rules = self.sheets.iter().flat_map(|(s, _)| &s.fonts).filter(|f| f.sources[0] == *source);
                 let mut l = lock(&self.loaded);
                 l.fonts.extend(rules.map(|f| (f.clone(), data.clone())));
@@ -1130,6 +1150,7 @@ impl Page {
             } else if let Wanted::Image(source) = what {
                 let build = |body, ()| ImageData::new(body).ok_or_else(|| "ismeretlen képformátum".to_string().into());
                 let image = self.site.images.get(url.as_str(), counters, fetch(Kind::Image), build);
+                self.site.loaded(&self.url, url, "img", start, got.get());
                 let mut l = lock(&self.loaded);
                 match image {
                     Ok(i) => drop(Arc::make_mut(&mut l.images).insert(source.clone(), i)),
