@@ -628,6 +628,32 @@ impl Net {
         if is_choosy(url) {
             set("user-agent", &user_agent_for(url));
         }
+        if crate::cookies::is_trustworthy(url) {
+            let framed = r.partition.is_some();
+            let (dest, mode) = match r.kind {
+                Kind::Document if framed => ("iframe", "navigate"),
+                Kind::Document => ("document", "navigate"),
+                Kind::Style => ("style", "no-cors"),
+                Kind::Script => ("script", "no-cors"),
+                Kind::Font => ("font", "cors"),
+                Kind::Image => ("image", "no-cors"),
+            };
+            let site = match r.referrer {
+                Some(f) => farther(site_of(f, r.url), site_of(f, url)),
+                // Nobody has sent the user there.
+                None if r.kind == Kind::Document && !framed && !from.cross_site => "none",
+                None => "cross-site",
+            };
+            set("sec-fetch-dest", dest);
+            set("sec-fetch-mode", mode);
+            set("sec-fetch-site", site);
+            if site == "none" {
+                set("sec-fetch-user", "?1");
+            }
+        }
+        if r.kind == Kind::Document {
+            set("upgrade-insecure-requests", "1");
+        }
         if !from.cross_site || from.safe_navigation {
             set("authorization", &self.logins.header(url));
         }
@@ -648,6 +674,24 @@ impl Net {
         // Timers are created with the request, so that has to happen inside.
         t.runtime.block_on(async { request.headers(headers).send().await }).map_err(|e| explain(&e))
     }
+}
+
+/// What a server learns about where a request comes from: `Sec-Fetch-Site`.
+/// With it, servers refuse what other sites try to do with them.
+fn site_of(from: &Url, to: &Url) -> &'static str {
+    if from.origin() == to.origin() {
+        "same-origin"
+    } else if from.scheme() == to.scheme() && crate::cookies::partition(from) == crate::cookies::partition(to) {
+        "same-site"
+    } else {
+        "cross-site"
+    }
+}
+
+/// After redirects the one counts that is the farthest away.
+fn farther(a: &'static str, b: &'static str) -> &'static str {
+    let far = |s| ["none", "same-origin", "same-site", "cross-site"].iter().position(|x| *x == s);
+    if far(a) > far(b) { a } else { b }
 }
 
 /// Headers a script may not set, because servers rely on them.
@@ -727,6 +771,7 @@ impl Net {
             return r.part(url, page, from, length);
         }
         let length = length.clamp(1, 16 << 20);
+        let first = url;
         let mut url = url.clone();
         url.set_fragment(None);
         if url.scheme() == "file" {
@@ -758,6 +803,9 @@ impl Net {
                 ("accept-language", self.language.clone().unwrap_or_default()),
                 ("cookie", self.cookies.header(&url, origin).unwrap_or_default()),
                 ("referer", referer(page, &url, Default::default()).unwrap_or_default()),
+                ("sec-fetch-dest", "video".into()),
+                ("sec-fetch-mode", "no-cors".into()),
+                ("sec-fetch-site", farther(site_of(page, first), site_of(page, &url)).into()),
             ];
             for (n, v) in all {
                 if !v.is_empty()
@@ -856,6 +904,7 @@ impl Net {
             .collect();
         // Once another site was involved, the answers of the own one need a permission too.
         let mut left = false;
+        let mut far = "none";
         let mode = f.manner.cache;
         let mut policy_now = f.manner.policy;
         let from = f.manner.referrer.as_ref().filter(|r| r.origin() == f.page.origin()).unwrap_or(f.page);
@@ -929,6 +978,12 @@ impl Net {
             set("accept-language", self.language.as_deref().unwrap_or_default());
             headers.iter().for_each(|(n, v)| set(n, v));
             set("referer", &named.unwrap_or_default());
+            if crate::cookies::is_trustworthy(&url) {
+                far = farther(far, site_of(f.page, &url));
+                set("sec-fetch-dest", "empty");
+                set("sec-fetch-mode", if f.cors { "cors" } else { "no-cors" });
+                set("sec-fetch-site", far);
+            }
             if !same || !matches!(method.as_str(), "GET" | "HEAD") {
                 set("origin", &origin);
             }
@@ -936,7 +991,10 @@ impl Net {
                 let cross_site = partition(f.page) != partition(&url);
                 let from = Origin { partition: f.partition, cross_site, safe_navigation: false };
                 if !cross_site && !f.headers.iter().any(|h| h.0.eq_ignore_ascii_case("authorization")) {
-                    set("authorization", &self.logins.header(&url));
+                    let login = self.logins.header(&url);
+                    if !login.is_empty() {
+                        set("authorization", &login);
+                    }
                 }
                 set("cookie", &self.cookies.header(&url, from).unwrap_or_default());
             }

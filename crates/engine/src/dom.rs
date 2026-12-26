@@ -412,6 +412,10 @@ pub struct DomBuilder {
     ids: Option<HashMap<Box<str>, u32>>,
     /// Bytes and attributes nothing refers to any more.
     waste: usize,
+    /// The names of each node, see `names`, and what is made of them; 0 if
+    /// nobody knows.
+    marks: Vec<u128>,
+    names: Vec<Box<[u64]>>,
 }
 
 impl Default for DomBuilder {
@@ -443,11 +447,23 @@ impl DomBuilder {
             classes: 0,
             ids: None,
             waste: 0,
+            marks: Vec::new(),
+            names: Vec::new(),
         }
     }
 
     pub fn from(doc: Arc<Document>) -> Self {
-        Self { doc, interned: HashMap::default(), changes: 0, moves: 0, classes: 0, ids: None, waste: 0 }
+        Self {
+            doc,
+            interned: HashMap::default(),
+            changes: 0,
+            moves: 0,
+            classes: 0,
+            ids: None,
+            waste: 0,
+            marks: Vec::new(),
+            names: Vec::new(),
+        }
     }
 
     fn id_given(&mut self, id: &str) {
@@ -519,6 +535,7 @@ impl DomBuilder {
             let id = doc.free;
             doc.free = doc.nodes[id as usize].next;
             *doc.nodes.at(id as usize) = node;
+            self.renamed(NodeId(id));
             return NodeId(id);
         }
         doc.nodes.push(node);
@@ -737,7 +754,26 @@ impl DomBuilder {
         self.compact();
     }
 
+    /// The names of every node as numbers, and one that is made of them all.
+    /// To find them takes a while, so it is only done again for those that
+    /// have changed.
+    pub fn names(&mut self, make: impl Fn(&Document, NodeId) -> (u128, Box<[u64]>)) -> (&[u128], &[Box<[u64]>]) {
+        self.marks.resize(self.doc.len(), 0);
+        self.names.resize(self.doc.len(), Box::default());
+        for (i, (m, n)) in self.marks.iter_mut().zip(&mut self.names).enumerate().filter(|(_, (m, _))| **m == 0) {
+            (*m, *n) = make(&self.doc, NodeId(i as u32));
+        }
+        (&self.marks, &self.names)
+    }
+
+    fn renamed(&mut self, id: NodeId) {
+        if let Some(m) = self.marks.get_mut(id.0 as usize) {
+            *m = 0;
+        }
+    }
+
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
+        self.renamed(id);
         let Kind::Element { attrs, attr_count, .. } = self.doc.node(id).kind else { return };
         match name {
             "id" => self.id_given(value),
@@ -773,6 +809,7 @@ impl DomBuilder {
     pub fn remove_attr(&mut self, id: NodeId, name: &str) {
         let Some(i) = self.doc.attrs(id).position(|(n, _)| n == name) else { return };
         self.classes += u64::from(name == "class");
+        self.renamed(id);
         let doc = self.edit();
         if let Kind::Element { attrs, attr_count, .. } = &mut doc.nodes.at(id.0 as usize).kind {
             doc.attrs.get_mut(*attrs, *attr_count as usize).copy_within(i + 1.., i);
@@ -868,6 +905,7 @@ impl DomBuilder {
         let tag = self.doc.tag(id).unwrap_or_default().to_string();
         let tmp = self.create_element(&tag, &all);
         let kind = self.doc.node(tmp).kind;
+        self.renamed(id);
         self.edit().nodes.at(id.0 as usize).kind = kind;
     }
 

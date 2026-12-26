@@ -537,7 +537,9 @@ mod tests {
         a.restart(5_000_000, 1.0);
         a.push(&[[0.25, 0.5]; 48_000]);
         assert_eq!(a.time(), None);
-        a.run(true);
+        // Both begin at once. The tape stands still, so whoever came later
+        // would find no room on it.
+        lock(&a.queue).running = true;
         b.restart(0, 1.0);
         b.push(&[[0.25, 0.0]; 48_000]);
         b.run(true);

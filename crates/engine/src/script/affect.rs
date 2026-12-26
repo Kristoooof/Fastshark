@@ -2,10 +2,11 @@
 //! the result all the time, so it matters that only that much is done again.
 
 use super::World;
-use crate::css::selector::{AROUND, BELOW, BESIDE, BESIDE_BELOW, Cause, Changed, SELF, all_names_of, feature};
+use crate::css::selector::{
+    AROUND, BELOW, BESIDE, BESIDE_BELOW, Cause, Changed, SELF, all_names_of, feature, list_names, mark,
+};
 use crate::dom::NodeId;
-use crate::fast::HashSet;
-use std::rc::Rc;
+use crate::fast::{HashMap, HashSet};
 
 /// What the user can do to an element, for selectors.
 const BY_USER: [(u8, &str); 6] =
@@ -44,32 +45,39 @@ impl World {
     }
 
     /// Finds those inside of elements that a change there may matter for.
+    ///
+    /// Often that is one of the first elements, with nearly the whole page
+    /// inside. So nobody goes through all of that, but looks for the names in
+    /// question first, and then whether such an element is in there.
     pub(super) fn settle_below(&mut self) {
         let all = std::mem::take(&mut self.below);
+        if all.is_empty() {
+            return;
+        }
         let doc = self.dom.doc.clone();
-        let mut open: Vec<(NodeId, Rc<HashSet<u64>>)> = Vec::new();
-        for id in all.keys().filter(|n| (n.0 as usize) < doc.len()) {
-            let up = |n: NodeId| doc.parent(n).or_else(|| doc.host(n));
-            let is_inside = std::iter::successors(up(*id), |n| up(*n)).any(|n| all.contains_key(&n));
-            if !is_inside && doc.is_connected(*id) {
-                open.push((*id, Rc::default()));
+        let mut wanted: HashMap<NodeId, HashSet<u64>> = HashMap::default();
+        for (id, causes) in all.iter().filter(|(n, _)| (n.0 as usize) < doc.len() && doc.is_connected(**n)) {
+            let mut names = HashSet::default();
+            if causes.iter().all(|c| self.traits.subjects(*c, &mut names)) {
+                wanted.insert(*id, names);
+            } else {
+                // It can be anyone.
+                self.dirty.trees.insert(*id);
             }
         }
-        while let Some((id, mut names)) = open.pop() {
-            let mut is_meant = false;
-            all_names_of(&doc, id, |n| is_meant |= names.contains(&n));
-            if is_meant {
+        let names: HashSet<u64> = wanted.values().flatten().copied().collect();
+        let marks = names.iter().fold(0, |m, n| m | mark(*n));
+        let up = |n: &NodeId| doc.parent(*n).or_else(|| doc.host(*n));
+        let mut own = Vec::new();
+        let (all_marks, all_names) = self.dom.names(list_names);
+        for (i, _) in all_marks.iter().enumerate().filter(|(_, m)| **m & marks != 0) {
+            own.clear();
+            own.extend(all_names[i].iter().filter(|n| names.contains(n)));
+            let is_meant = |n: NodeId| wanted.get(&n).is_some_and(|w| own.iter().any(|n| w.contains(n)));
+            let id = NodeId(i as u32);
+            if !own.is_empty() && std::iter::successors(up(&id), up).any(is_meant) {
                 self.dirty.nodes.insert(id);
             }
-            if let Some(l) = all.get(&id) {
-                let more = Rc::make_mut(&mut names);
-                if !l.iter().all(|c| self.traits.subjects(*c, more)) {
-                    // It can be anyone.
-                    self.dirty.trees.insert(id);
-                    continue;
-                }
-            }
-            open.extend(doc.shadow_root(id).into_iter().chain(doc.children(id)).map(|n| (n, names.clone())));
         }
     }
 

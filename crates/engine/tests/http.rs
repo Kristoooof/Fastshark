@@ -453,3 +453,51 @@ fn files_of_half_a_page() {
     // Nothing was loaded twice.
     assert_eq!(all, ["/", "/a.css", "/a.js", "/b.js"]);
 }
+
+/// Servers learn who asks and what for, and nothing that nobody has set.
+#[test]
+fn who_asks() {
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let notes = said.clone();
+    let note = move |r: &Request| {
+        let what = ["site", "mode", "dest", "user"].map(|n| r.header(&format!("sec-fetch-{n}")).to_string()).join(" ");
+        let empty = r.headers.iter().any(|h| h.trim_end().ends_with(':'));
+        let path = r.line.split(' ').nth(1).unwrap_or_default().to_string();
+        notes.lock().expect("notes").push(format!("{path} {}{}", what.trim(), if empty { " EMPTY" } else { "" }));
+        path
+    };
+    let again = note.clone();
+    let (other, _) = serve(move |r| {
+        again(r);
+        "200 OK\nAccess-Control-Allow-Origin: *\n\nx".into()
+    });
+    let (url, _) = serve(move |r| {
+        match note(r).as_str() {
+        "/" => format!(
+            "200 OK\nContent-Type: text/html\n\n<!doctype html><link rel=stylesheet href=/a.css><script src=/a.js></script>
+             <script type=module>await fetch('/own'); await fetch('{other}far'); await fetch('{other}blind', {{ mode: 'no-cors' }});
+             await fetch('/away'); console.log('finished')</script>"
+        ),
+        "/away" => format!("302 Found\nLocation: {other}moved"),
+        _ => "200 OK\n\n".into(),
+    }
+    });
+    let e = Arc::new(Engine::new(1 << 20));
+    let page = open(&e, url);
+    drop(console(&e, page));
+    let mut said = said.lock().expect("notes").clone();
+    said.sort();
+    let own = "same-origin";
+    // Ports do not matter for a site, but they do for an origin.
+    let expected = [
+        "/ none navigate document ?1".to_string(),
+        format!("/a.css {own} no-cors style"),
+        format!("/a.js {own} no-cors script"),
+        format!("/away {own} cors empty"),
+        "/blind same-site no-cors empty".into(),
+        "/far same-site cors empty".into(),
+        "/moved same-site cors empty".into(),
+        format!("/own {own} cors empty"),
+    ];
+    assert_eq!(said, expected);
+}

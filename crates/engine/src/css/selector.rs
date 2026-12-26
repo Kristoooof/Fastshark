@@ -403,6 +403,22 @@ pub fn all_names_of(doc: &Document, id: NodeId, mut f: impl FnMut(u64)) {
     }
 }
 
+/// One bit for every name, of which several share one, and another that says
+/// that somebody has looked. Two sets that have no bit in common have no name
+/// in common.
+pub const SEEN: u128 = 1 << 127;
+
+pub fn mark(name: u64) -> u128 {
+    1 << ((name >> 32) % 127)
+}
+
+/// All that `all_names_of` says, and their marks.
+pub fn list_names(doc: &Document, id: NodeId) -> (u128, Box<[u64]>) {
+    let mut all = Vec::new();
+    all_names_of(doc, id, |n| all.push(n));
+    (all.iter().fold(SEEN, |m, n| m | mark(*n)), all.into())
+}
+
 /// The names by which rules find an element: tag, id and classes.
 pub fn names_of(doc: &Document, id: NodeId, mut f: impl FnMut(u64)) {
     f(feature(b't', doc.tag(id).unwrap_or_default()));

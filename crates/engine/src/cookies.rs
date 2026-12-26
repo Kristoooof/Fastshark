@@ -67,7 +67,7 @@ pub fn partition(url: &Url) -> String {
     }
 }
 
-fn is_trustworthy(url: &Url) -> bool {
+pub fn is_trustworthy(url: &Url) -> bool {
     url.scheme() == "https" || matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
