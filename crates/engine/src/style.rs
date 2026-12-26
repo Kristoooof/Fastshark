@@ -1235,6 +1235,38 @@ pub fn update(
     Some(changed)
 }
 
+/// Styles for something that is inside of what is not shown, from the outside
+/// in; `known` are those that were worked out before.
+pub fn hidden_styles(
+    tree: &StyleTree,
+    doc: &Document,
+    scopes: &Scopes,
+    viewport: Viewport,
+    state: &State,
+    known: &mut HashMap<NodeId, Arc<ComputedStyle>>,
+    id: NodeId,
+) {
+    let mut way = Vec::new();
+    let mut at = Some(id).filter(|n| doc.is_element(*n));
+    let mut parent = None;
+    while let Some(n) = at {
+        parent = tree.get(n).or_else(|| known.get(&n)).cloned();
+        if parent.is_some() || way.len() > 10_000 {
+            break;
+        }
+        way.push(n);
+        at = tree.flat.parent(doc, n).or_else(|| doc.parent(n)).filter(|n| doc.is_element(*n));
+    }
+    let Some(mut parent) = parent else { return };
+    let mut sheets = Sheets::new(scopes, Known::default());
+    let (mut c, _) = sheets.cascade(scopes, doc, &tree.flat, viewport, state);
+    c.rem = tree.known.of.as_ref().map_or(16.0, |k| k.2);
+    for n in way.into_iter().rev() {
+        parent = c.element(n, &parent, false);
+        known.insert(n, parent.clone());
+    }
+}
+
 fn same(parent: &Arc<ComputedStyle>, m: &Matches, pseudo: Option<Pseudo>) -> Same {
     let kind = pseudo.map_or(0, |p| 1 + p as u32);
     // Between both lists, so that rule numbers cannot be confused.

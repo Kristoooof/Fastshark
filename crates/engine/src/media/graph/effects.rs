@@ -316,6 +316,7 @@ impl Compressor {
                 self.most = Some(most);
                 1.0 - (0.25 / most.max(0.5)).powf(1.0 / attack)
             };
+            #[allow(clippy::needless_range_loop)] // Two channels in step.
             for i in start..start + 32 {
                 let now = [sound[0][i], sound[1][i]];
                 self.delay[self.write] = now;

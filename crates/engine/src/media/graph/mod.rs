@@ -813,8 +813,7 @@ impl Node {
                     out.0 = vec![SILENCE; 2];
                     let pan = &params[0].out;
                     let one = sound.0.len() == 1;
-                    for i in 0..QUANTUM {
-                        let p = pan[i];
+                    for (i, &p) in pan.iter().enumerate() {
                         let x = if one {
                             (p + 1.0) / 2.0
                         } else if p <= 0.0 {
@@ -985,12 +984,15 @@ impl Playing {
 
 // ---- Heard at once ----
 
+/// Frames for the next round, and what turns them into another rate.
+type Rest = (VecDeque<Frame>, Option<(u32, Resampler)>);
+
 /// A graph that plays, as the mixer of the process sees it.
 pub struct Live {
     pub graph: Mutex<Graph>,
     running: AtomicBool,
     /// What is left of the last block.
-    rest: Mutex<(VecDeque<Frame>, Option<(u32, Resampler)>)>,
+    rest: Mutex<Rest>,
     /// Told about nodes that have ended and what scripts have to make.
     tell: Box<dyn Fn(Vec<u32>, Vec<Wish>) + Send + Sync>,
 }

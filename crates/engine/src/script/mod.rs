@@ -39,7 +39,7 @@ use crate::select::Spot;
 use crate::session::{Effect, Key, Modifiers, Session};
 use crate::socket;
 use crate::state::{self, Control};
-use crate::style::{Dirty, StyleTree};
+use crate::style::{ComputedStyle, Dirty, StyleTree};
 use crate::{STACK_SIZE, State, time};
 use fastshark_js::heap::Marker;
 use fastshark_js::object::Res;
@@ -543,6 +543,8 @@ pub(crate) struct World {
     canvases: HashMap<NodeId, crate::canvas::Canvas>,
     films: HashMap<NodeId, media::Film>,
     sounds: sound::Sounds,
+    /// Styles inside of what is not shown, and the styles they belong to.
+    unseen: (Option<Arc<StyleTree>>, HashMap<NodeId, Arc<ComputedStyle>>),
     /// Nobody is told about scrolling.
     trying: bool,
     /// The user has clicked or typed here, or came by a link.
@@ -754,6 +756,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         films: HashMap::default(),
         sounds: Default::default(),
         trying: false,
+        unseen: Default::default(),
         active: setup.history > 1,
         packers: Default::default(),
         decoders: Default::default(),
@@ -1349,6 +1352,23 @@ impl World {
     fn state_changed(&mut self) {
         (self.styles, self.view, self.boxes) = (None, None, None);
         self.shown = false;
+    }
+
+    /// The style of an element, also if it is not shown.
+    fn style_of(&mut self, id: NodeId) -> Option<Arc<ComputedStyle>> {
+        let styles = self.styles();
+        if let Some(s) = styles.get(id) {
+            return Some(s.clone());
+        }
+        self.refresh_page();
+        if !self.unseen.0.as_ref().is_some_and(|s| Arc::ptr_eq(s, &styles)) {
+            self.unseen = (Some(styles.clone()), HashMap::default());
+        }
+        let known = &mut self.unseen.1;
+        if !known.contains_key(&id) {
+            self.page.hidden_styles(&styles, self.viewport, &self.session.state, known, id);
+        }
+        known.get(&id).cloned()
     }
 
     /// Where an element is, if it is shown at all.

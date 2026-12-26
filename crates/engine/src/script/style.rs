@@ -5,6 +5,7 @@ use super::world;
 use crate::css::color::Color;
 use crate::css::effects::{Filter, Shadow};
 use crate::css::property::{Display, LineHeight, Size, parse_declaration};
+use crate::css::selector::Pseudo;
 use crate::css::syntax::scan_until;
 use crate::css::values::Lp;
 use crate::dom::NodeId;
@@ -14,7 +15,6 @@ use fastshark_js::object::{HostClass, Kind, Native, Res};
 use fastshark_js::realm::Proto;
 use fastshark_js::value::{Key, Obj, Value};
 use fastshark_js::vm::{Call, Vm};
-use std::sync::Arc;
 
 /// Properties by the names of CSS. Those the engine does not show yet are here
 /// as well, because pages set them and read them back.
@@ -572,13 +572,10 @@ fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
         return String::new();
     }
     let styles = world(vm).styles();
-    let s: Option<Arc<ComputedStyle>> =
-        if pseudo { styles.pseudo(id, crate::css::selector::Pseudo::Before).cloned() } else { styles.get(id).cloned() };
-    // Inside of something that is not shown there are no styles; the few that
-    // are asked for then come from the parent.
-    let hidden = s.is_none();
+    let hidden = if pseudo { styles.pseudo(id, Pseudo::Before).is_none() } else { styles.get(id).is_none() };
+    let s = if pseudo { styles.pseudo(id, Pseudo::Before).cloned() } else { world(vm).style_of(id) };
     let s = s.unwrap_or_else(|| ComputedStyle::initial().clone());
-    if hidden && name == "display" {
+    if hidden && pseudo && name == "display" {
         return "block".into();
     }
     if name.starts_with("--") {
@@ -603,7 +600,8 @@ fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
         (b[1] + b[3] + p(1) + p(3), b[0] + b[2] + p(0) + p(2))
     };
     let shown_as = |vm: &mut Vm| {
-        let up = styles.flat.parent(world(vm).doc(), id).and_then(|p| styles.get(p)).map(|p| p.display);
+        let up = styles.flat.parent(world(vm).doc(), id).filter(|p| *p != crate::dom::Document::ROOT);
+        let up = up.and_then(|p| world(vm).style_of(p)).map(|p| p.display);
         let is_item = matches!(up, Some(Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid));
         if is_item && !pseudo { s.display.blockified() } else { s.display }
     };
@@ -727,9 +725,7 @@ fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
                 .map(|t| t.own_matrix(w, h).unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]))
                 .map_or("none".into(), |m| format!("matrix({})", m.map(six).join(", ")))
         }
-        "content" => {
-            if pseudo && !hidden { styles.generated(id, crate::css::selector::Pseudo::Before) } else { "normal" }.into()
-        }
+        "content" => if pseudo && !hidden { styles.generated(id, Pseudo::Before) } else { "normal" }.into(),
         "width" | "height" => {
             let own = if name == "width" { &s.width } else { &s.height };
             let shown = !matches!(s.display, Display::None | Display::Contents) && !hidden && !pseudo;

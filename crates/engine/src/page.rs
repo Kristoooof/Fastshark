@@ -737,6 +737,18 @@ impl Page {
         style::update(tree, &self.doc, &self.scopes(v), v, state, dirty, Some(animator))
     }
 
+    /// See `style::hidden_styles`.
+    pub fn hidden_styles(
+        &self,
+        tree: &StyleTree,
+        v: Viewport,
+        state: &State,
+        known: &mut crate::fast::HashMap<NodeId, Arc<style::ComputedStyle>>,
+        id: NodeId,
+    ) {
+        style::hidden_styles(tree, &self.doc, &self.scopes(v), v, state, known, id);
+    }
+
     /// See `style::reached_by_sheets`.
     pub fn reached_by_sheets(&self, tree: &StyleTree, v: Viewport, state: &State) -> Option<Vec<NodeId>> {
         style::reached_by_sheets(tree, &self.doc, &self.scopes(v), v, state)
