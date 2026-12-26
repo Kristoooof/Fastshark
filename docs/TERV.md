@@ -551,6 +551,22 @@ A Shortsok azért mennek hibátlanul, mert rövidebbek annál a kb. 60 másodper
   `env()`, `round()`, rendszerszínek, a régi `-webkit-` nevek teljes sora; a `CSS.supports` a `selector()` alakra is igazat mond.
 - **Módszer:** a négy nagy oldal 14 367 deklarációjából azokat kerestük, amelyeket a Chromium ért, mi pedig eldobtunk.
 
+### 9/l. A 0.12.4 kipróbálása után – 0.12.5
+
+- **Steam-játékoldal:** videó alatt minden képkocka az egész képernyőt újrarajzolta egyetlen szálon, mert a videó egy
+  üveghatású dobozban (`backdrop-filter`) van. Most csak a videó helye készül újra (34 helyett kb. 1,5 ms), görgetéskor pedig
+  csak a szélek; a drága, változatlan dobozok képe megmarad (`Stash`), az elmosás gyorsabb. Az üveghatású részek
+  ráhagyással, több szálon rajzolódnak.
+- **YouTube:** a 0.12.4 (egységes böngészőnév) nem volt elég, a videók egy perc után továbbra is leállnak. A kutatás szerint a
+  kiszolgáló gyengének ítéli az ellenőrző program eredményét. A beépített részek alakját a szabványhoz igazítottuk
+  (felsorolhatóság, nevek, paraméterszám, konstruktorok: a Chromiummal közös 4860 tagból 1859 helyett kb. 75 tér el), és
+  valódi lett a letöltések időmérése. Innen nem ellenőrizhető, mert a YouTube robotellenőrzést mutat; álcázás és
+  hamisított igazolás nem lesz. Hiányzik még többek között a WebGL.
+- **Twitch:** a rögzített (`fixed`) dobozok a körülöttük lévő réteg sorrendjében jelennek meg (kártya a bal oldali
+  ajánlásokhoz), a hangcsúszka szélessége jó.
+- **Gemini:** 16 KB-nál hosszabb válaszfejlécek, ikonbetűk (`rlig`), `attr()` nagybetűs névvel, színátmenet maszk alatt.
+- **CSS:** `resolution`, `aspect-ratio`, `color`, `update`, `forced-colors` és hasonló média-lekérdezések.
+
 ### 9/j. Szkriptek gyorsítása: legfeljebb a Chromium idejének 1,5-szerese – folyamatban
 
 A felhasználó ötletei nyomán, a mostani futtatási munka után:
@@ -623,7 +639,7 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 
 ## Ismert hiányok
 
-**YouTube:** a kb. egy perc utáni leállás legvalószínűbb oka az eltérő böngészőnév volt, a 0.12.4-ben javítva; valódi gépen ellenőrizni kell.
+**YouTube:** a videók kb. egy perc után leállhatnak; az eltérő böngészőnév javítása (0.12.4) nem volt elég, az ok nem biztos (9/l).
 
 **Megjelenítés:** nincs `border-image`, `scroll-snap`, függőleges írás és 3D-s átalakítás; az SVG-képekben a szöveg nem látszik. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
 

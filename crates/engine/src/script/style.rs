@@ -2,6 +2,7 @@
 
 use super::nodes::{arg_text, set_attr, text_value};
 use super::world;
+use crate::css::background::{Extent, Gradient, Image, Shape};
 use crate::css::color::Color;
 use crate::css::effects::{Filter, Shadow};
 use crate::css::property::{Display, LineHeight, Size, parse_declaration};
@@ -546,8 +547,53 @@ fn color(c: Color) -> String {
     let (a, r, g, b) = (v >> 24, v >> 16 & 255, v >> 8 & 255, v & 255);
     match a {
         255 => format!("rgb({r}, {g}, {b})"),
-        a => format!("rgba({r}, {g}, {b}, {})", number((a as f32 / 255.0 * 1000.0).round() / 1000.0)),
+        a => {
+            // Two digits if they are enough to tell which one it is.
+            let part = a as f32 / 255.0;
+            let short = (part * 100.0).round() / 100.0;
+            let is_enough = (short * 255.0).round() as u32 == a;
+            let part = if is_enough { short } else { (part * 1000.0).round() / 1000.0 };
+            format!("rgba({r}, {g}, {b}, {})", number(part))
+        }
     }
+}
+
+fn gradient(g: &Gradient, own: Color) -> String {
+    let middle = |c: &(Lp, Lp)| [&c.0, &c.1].iter().all(|l| matches!(l, Lp::Linear { px: 0.0, pct: 50.0 }));
+    let at = |c: &(Lp, Lp)| if middle(c) { None } else { Some(format!("at {} {}", lp(&c.0), lp(&c.1))) };
+    let (kind, head) = match &g.shape {
+        Shape::Angle(180.0) => ("linear", vec![]),
+        Shape::Angle(a) => ("linear", vec![format!("{}deg", number(*a))]),
+        Shape::Corner(x, y) => {
+            let (x, y) = (if *x < 0.0 { "left" } else { "right" }, if *y < 0.0 { "top" } else { "bottom" });
+            ("linear", vec![format!("to {x} {y}")])
+        }
+        Shape::Radial { circle, extent, center } => {
+            // A length alone already says so.
+            let is_sized = matches!(extent, Extent::Size(..));
+            let round = (*circle && !is_sized).then(|| "circle".to_string());
+            let extent = match extent {
+                Extent::FarthestCorner => None,
+                Extent::ClosestSide => Some("closest-side".into()),
+                Extent::FarthestSide => Some("farthest-side".into()),
+                Extent::ClosestCorner => Some("closest-corner".into()),
+                Extent::Size(a, _) if *circle => Some(lp(a)),
+                Extent::Size(a, b) => Some(format!("{} {}", lp(a), lp(b))),
+            };
+            ("radial", [round, extent, at(center)].into_iter().flatten().collect())
+        }
+        Shape::Conic { from, center } => {
+            let from = (*from != 0.0).then(|| format!("from {}deg", number(*from)));
+            ("conic", [from, at(center)].into_iter().flatten().collect())
+        }
+    };
+    let stop = |(c, p): &(Option<Color>, Option<Lp>)| {
+        let c = color(c.unwrap_or(own));
+        p.as_ref().map_or(c.clone(), |p| format!("{c} {}", lp(p)))
+    };
+    let head = Some(head.join(" ")).filter(|h| !h.is_empty());
+    let all: Vec<_> = head.into_iter().chain(g.stops.iter().map(stop)).collect();
+    format!("{}{kind}-gradient({})", if g.repeating { "repeating-" } else { "" }, all.join(", "))
 }
 
 fn lp(l: &Lp) -> String {
@@ -649,8 +695,13 @@ fn computed(vm: &mut Vm, id: NodeId, part: Option<Pseudo>, name: &str) -> String
         }
         "background-color" => color(s.background_color()),
         "background-image" => {
-            let url = s.layers.iter().flat_map(|l| l.urls()).next();
-            url.map_or("none".into(), |u| format!("url(\"{u}\")"))
+            let one = |i: &Image| match i {
+                Image::None => "none".into(),
+                Image::Url(u) => format!("url(\"{u}\")"),
+                Image::Gradient(g) => gradient(g, s.color),
+            };
+            let all: Vec<_> = s.layers.iter().flat_map(|l| &l.images).map(one).collect();
+            if all.is_empty() { "none".into() } else { all.join(", ") }
         }
         "font-size" => px(s.font_size),
         "font-family" => s.font_family.to_string(),

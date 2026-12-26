@@ -1302,7 +1302,13 @@ pub fn is_decorated(s: &ComputedStyle) -> bool {
 fn masks_content(f: &Fragment) -> bool {
     f.style.mask.as_ref().is_some_and(|m| {
         let gradient = m.images.iter().any(|i| matches!(i, background::Image::Gradient(_)));
-        m.has_image() && (gradient || m.is_composed() || !f.children.is_empty() || !matches!(f.kind, FragmentKind::Box))
+        // Icons have one colour, and no picture of their own.
+        m.has_image()
+            && (gradient
+                || f.style.layers.is_some()
+                || m.is_composed()
+                || !f.children.is_empty()
+                || !matches!(f.kind, FragmentKind::Box))
     })
 }
 

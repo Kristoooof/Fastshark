@@ -181,6 +181,11 @@ fn attr_content() {
 }
 
 #[test]
+fn glow() {
+    compare("glow");
+}
+
+#[test]
 fn many_rules() {
     compare("many_rules");
 }
