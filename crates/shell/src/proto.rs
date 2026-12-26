@@ -280,6 +280,8 @@ pub enum TabInput {
     /// The files that `TabEvent::Choose` was about; none if the user did not
     /// want to.
     Chosen(Vec<Given>),
+    /// The user has let go of files here, in CSS pixels.
+    Dropped(f32, f32, Vec<Given>),
     /// The browser has taken over the last picture.
     Shown,
     /// The page has the whole screen now, or not.
@@ -305,7 +307,7 @@ pub enum TabInput {
 wire!(enum TabInput {
     Viewport(v, s), Visible(v), Mouse { n, kind, x, y, button, modifiers }, Wheel { n, x, y, dy, modifiers }, ScrollBy(y),
     Key(k), KeyUp(k), Paste(s), Copy { cut }, SelectAll, Went { url, state, scroll }, HistoryLength(n),
-    Stored { key, old, new, url }, Find(s), FindStep(s), FindEnd, Selected, Answer { id, value }, Chosen(f), Shown, Fullscreen(on),
+    Stored { key, old, new, url }, Find(s), FindStep(s), FindEnd, Selected, Answer { id, value }, Chosen(f), Dropped(x, y, f), Shown, Fullscreen(on),
     Freeze, Framed(n, l, a), Posted { to, from, origin, mail }, FrameFull(n, on), FrameClear(n, on),
 });
 

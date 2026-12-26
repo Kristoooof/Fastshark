@@ -15,3 +15,6 @@
 ["twice",false]
 ["day and time","2026-12-24T08:00",["input m","change m"]]
 ["read only",false]
+["ignored",0,["dragenter true","dragover true"]]
+["dropped",["a.txt","b.txt"],"text of b.txt","Files",["dragenter true","dragover true","drop true"]]
+["on a field",1,"C:\\fakepath\\c.txt",["input f","change f"]]

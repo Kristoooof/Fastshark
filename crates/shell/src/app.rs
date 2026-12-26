@@ -68,6 +68,12 @@ enum Event {
         page: (u64, u64),
         files: Result<Vec<Given>, String>,
     },
+    /// The same for files that were dropped at a place in a tab.
+    Dropped {
+        page: (u64, u64),
+        at: (f32, f32),
+        files: Result<Vec<Given>, String>,
+    },
 }
 
 /// Searching in the page.
@@ -121,6 +127,8 @@ struct App {
     held: Option<(u64, f64)>,
     /// The menu of the right mouse button.
     menu: Option<Menu>,
+    /// Files that were let go over the window; each comes for itself.
+    dropped: Vec<std::path::PathBuf>,
     /// The window for choosing files is open.
     choosing: bool,
     zoom: f32,
@@ -213,6 +221,7 @@ pub fn run(
         marking: None,
         held: None,
         menu: None,
+        dropped: Vec::new(),
         choosing: false,
         zoom: 1.0,
         clipboard: None,
@@ -1057,6 +1066,25 @@ impl App {
         if std::thread::Builder::new().name("files".into()).spawn(work).is_err() {
             self.choosing = false;
         }
+    }
+
+    /// Gives dropped files to the page below the mouse.
+    fn drop_files(&mut self) {
+        let paths = std::mem::take(&mut self.dropped);
+        if paths.is_empty() || self.tab().dialog.is_some() || self.tab().site.is_none() {
+            return;
+        }
+        let corner = self.window.as_ref().and_then(|(w, _)| w.inner_position().ok());
+        if let (Some((x, y)), Some(c)) = (picker::mouse(), corner) {
+            self.mouse = PhysicalPosition::new(f64::from(x - c.x), f64::from(y - c.y));
+        }
+        let (page, at) = ((self.tab().id, self.tab().document), self.page_point());
+        let proxy = self.proxy.clone();
+        let work = move || {
+            let files = picker::read_all(&paths);
+            let _ = proxy.send_event(Event::Dropped { page, at, files });
+        };
+        let _ = std::thread::Builder::new().name("files".into()).spawn(work);
     }
 
     fn picked(&mut self, page: (u64, u64), files: Result<Vec<Given>, String>) {
@@ -2076,6 +2104,15 @@ impl ApplicationHandler<Event> for App {
             }
             Event::Saving(Err(why)) => self.say("Nem menthető", &short(&why, 200)),
             Event::Picked { page, files } => self.picked(page, files),
+            Event::Dropped { page: (id, doc), at: (x, y), files } => match files {
+                Ok(files) => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| (t.id, t.document) == (id, doc)) {
+                        t.touched = Some(Instant::now());
+                        t.tell(TabInput::Dropped(x, y, files));
+                    }
+                }
+                Err(why) => self.say("Nem adható át", &why),
+            },
             Event::Packed { tab, kept, film } => self.packed(tab, kept, film),
             Event::Downloading { tab, load, file } => self.downloading(tab, load, file, event_loop),
             Event::Arrived { tab, load, document, site } => self.arrived(tab, load, document, site),
@@ -2098,6 +2135,7 @@ impl ApplicationHandler<Event> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.watch_full();
+        self.drop_files();
         if self.was_stuck && self.stuck().is_none() {
             self.was_stuck = false;
             self.look_again();
@@ -2134,6 +2172,7 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::ThemeChanged(_) => {
                 self.redraw();
             }
+            WindowEvent::DroppedFile(path) => self.dropped.push(path),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state == ElementState::Pressed => {
                 self.key(&event, event_loop);

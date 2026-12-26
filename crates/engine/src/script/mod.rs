@@ -73,6 +73,8 @@ pub enum Input {
     SelectAll,
     /// The files that a page has asked for.
     Chosen(Vec<Picked>),
+    /// The user has let go of files at this place.
+    Dropped(f32, f32, Vec<Picked>),
     /// What the user has selected: where that began, and where it ends.
     Selected(Option<(Spot, Spot)>),
     /// The user went to another entry of the history that belongs to this page.
@@ -2110,16 +2112,23 @@ fn input(vm: &mut Vm, i: Input) {
         Input::Selected(s) => ranges::chosen(vm, s),
         Input::Chosen(files) => drop(vm.enter(|vm| {
             vm.scoped(&[], |vm| {
-                let mut all = Vec::new();
-                for f in files {
-                    let bytes = host::buffer(vm, f.bytes);
-                    let parts = [text_value(&f.name), text_value(&f.kind), Value::Num(f.modified), bytes];
-                    all.push(Value::Obj(vm.new_array(parts.into())));
-                }
-                let all = Value::Obj(vm.new_array(all));
+                let all = file_list(vm, files);
                 hook(vm, "filesChosen", &[all])
             })
         })),
+        Input::Dropped(x, y, files) => {
+            let w = world(vm);
+            let doc = w.dom.doc.clone();
+            let hit = w.view().layout.hit(x, y, w.scroll, &w.scrolls).node;
+            let on = hit.and_then(|h| doc.upwards(h).find(|n| doc.is_element(*n)));
+            let Some(on) = on.or_else(|| doc.find("body")) else { return };
+            drop(vm.enter(|vm| {
+                vm.scoped(&[], |vm| {
+                    let args = [wrap(vm, on), Value::Num(x.into()), Value::Num(y.into()), file_list(vm, files)];
+                    hook(vm, "dropped", &args)
+                })
+            }));
+        }
         Input::SelectAll => {
             let w = world(vm);
             if let Some(f) = &mut w.session.field {
@@ -2155,6 +2164,17 @@ fn input(vm: &mut Vm, i: Input) {
             }
         }
     }
+}
+
+/// Name, type, time and contents of each file.
+fn file_list(vm: &mut Vm, files: Vec<Picked>) -> Value {
+    let mut all = Vec::new();
+    for f in files {
+        let bytes = host::buffer(vm, f.bytes);
+        let parts = [text_value(&f.name), text_value(&f.kind), Value::Num(f.modified), bytes];
+        all.push(Value::Obj(vm.new_array(parts.into())));
+    }
+    Value::Obj(vm.new_array(all))
 }
 
 /// Says how the page looks and what the user did to it.

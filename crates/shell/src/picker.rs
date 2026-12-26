@@ -98,12 +98,31 @@ fn read(path: &Path) -> std::io::Result<Given> {
 
 /// Asks, and waits for the answer. `Err` is for the user.
 pub fn choose(accept: &str, many: bool, window: isize) -> Result<Vec<Given>, String> {
-    let paths = ask(&endings(accept), many, window);
+    read_all(&ask(&endings(accept), many, window))
+}
+
+/// Reads what the user has chosen, or dropped on the page.
+pub fn read_all(paths: &[PathBuf]) -> Result<Vec<Given>, String> {
     let size = |p: &PathBuf| std::fs::metadata(p).map_or(0, |m| m.len());
     if paths.iter().map(size).sum::<u64>() > MOST {
         return Err(format!("Egyszerre legfeljebb {} MB adható át egy oldalnak.", MOST >> 20));
     }
     paths.iter().map(|p| read(p).map_err(|e| format!("{}: {e}", p.display()))).collect()
+}
+
+/// Where the mouse is on the screen. While something is dragged from another
+/// program, the window does not hear of it.
+pub fn mouse() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut p = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+        // SAFETY: it only writes to the point.
+        if unsafe { GetCursorPos(&mut p) } != 0 {
+            return Some((p.x, p.y));
+        }
+    }
+    None
 }
 
 #[cfg(windows)]

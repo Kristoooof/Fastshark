@@ -22,6 +22,12 @@ onload = async () => {
   await user('click 20 100'); await user('click 20 100'); out('twice', open());
   m.focus(); await user('type 202612240800'); say('day and time', m.value);
   d.readOnly = true; await user('click 20 10'); out('read only', open());
+  const box = document.createElement('div'), f = document.createElement('input'); box.style.cssText = 'position:absolute;left:0;top:300px;width:200px;height:60px'; f.type = 'file'; f.id = 'f'; f.style.top = '400px'; document.body.append(box, f);
+  const log = e => seen.push(e.type + ' ' + e.isTrusted); for (const t of ['dragenter', 'dragover', 'drop']) box.addEventListener(t, log);
+  await user('drop 50 320;a.txt'); say('ignored', 0);
+  let got; box.addEventListener('dragover', e => e.preventDefault()); box.addEventListener('drop', e => { e.preventDefault(); got = e.dataTransfer; });
+  await user('drop 50 320;a.txt b.txt'); say('dropped', [...got.files].map(f => f.name), await got.files[1].text(), got.types.join());
+  await user('drop 20 410;c.txt d.txt'); say('on a field', f.files.length, f.value);
   console.log('finished');
 };
 </script>

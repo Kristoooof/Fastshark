@@ -1070,14 +1070,9 @@ impl Site {
                     let _ = answer.send(value);
                 }
             }
+            TabInput::Dropped(x, y, files) => t.tell(Input::Dropped(x, y, picked(files))),
             TabInput::Chosen(files) => {
-                let one = |g: Given| script::Picked {
-                    name: g.name,
-                    kind: g.kind,
-                    modified: g.modified as f64,
-                    bytes: g.bytes.0,
-                };
-                let files = Input::Chosen(files.into_iter().map(one).collect());
+                let files = Input::Chosen(picked(files));
                 match t.choosing.take() {
                     Some(inner) => drop(self.tabs.get(&inner).map(|i| i.tell(files))),
                     None => t.tell(files),
@@ -1933,6 +1928,11 @@ impl Tab {
         });
         marks
     }
+}
+
+fn picked(files: Vec<Given>) -> Vec<script::Picked> {
+    let one = |g: Given| script::Picked { name: g.name, kind: g.kind, modified: g.modified as f64, bytes: g.bytes.0 };
+    files.into_iter().map(one).collect()
 }
 
 fn parcel_of(m: Mail) -> Parcel {

@@ -29,14 +29,20 @@ fn act(what: &str) -> impl Iterator<Item = Input> + use<> {
         [Input::Key(k.clone()), Input::KeyUp(k)]
     };
     let all: Vec<Input> = match how {
-        "files" => {
+        "files" | "drop" => {
             let file = |name: &str| Picked {
                 name: name.into(),
                 kind: "text/plain".into(),
                 modified: 1e12,
                 bytes: format!("text of {name}").into_bytes(),
             };
-            vec![Input::Chosen(with.split_whitespace().map(file).collect())]
+            let files = |with: &str| with.split_whitespace().map(file).collect();
+            if how == "files" {
+                return vec![Input::Chosen(files(with))].into_iter();
+            }
+            let (place, names) = with.split_once(';').expect("a place");
+            let (x, y) = place.split_once(' ').expect("two numbers");
+            vec![Input::Dropped(x.parse().expect("x"), y.parse().expect("y"), files(names))]
         }
         "click" | "double" | "triple" | "drag" => {
             let at: Vec<f32> = with.split(' ').map(|n| n.parse().expect("a number")).collect();

@@ -3749,7 +3749,16 @@ const chooseFiles = e => { if (!$.activeNow()) return; CHOOSING = e; $.chooseFil
 $.filesChosen = list => {
   const e = CHOOSING; CHOOSING = null; if (!e) return;
   if (!list.length) { dispatch(e, trust(new Event('cancel', { bubbles: true })), true); return; }
-  takeFiles(e, list.map(([name, type, lastModified, bytes]) => new File([bytes], name, { type, lastModified }))); changed(e, true);
+  takeFiles(e, filesFrom(list)); changed(e, true);
+};
+const filesFrom = list => list.map(([name, type, lastModified, bytes]) => new File([bytes], name, { type, lastModified }));
+// Files were let go over an element. It gets them if it says in `dragover`
+// that it wants them; a field for files always does.
+$.dropped = (e, x, y, list) => {
+  const data = new DataTransfer(), files = filesFrom(list); for (const f of files) data.items.add(f); data.effectAllowed = 'all';
+  const send = type => !dispatch(e, trust(new DragEvent(type, { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, screenX: x, screenY: y, dataTransfer: data })), true);
+  send('dragenter'); if (send('dragover')) { send('drop'); return; } send('dragleave');
+  const i = e.localName === 'label' ? e.control : e; if (i && i.localName === 'input' && i.type === 'file' && !i.disabled) { takeFiles(i, i.multiple ? files : files.slice(0, 1)); changed(i, true); }
 };
 const fireAt = (e, type) => { if (type === 'change') known(e); dispatch(e, trust(new Event(type, { bubbles: true, composed: type === 'input' })), true); };
 const setBy = (e, v) => { const old = e.value; e.value = v; if (e.value === old) return false; typed.add(e); return true; };
