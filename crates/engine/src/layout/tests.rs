@@ -417,8 +417,14 @@ fn damaged_pages_do_not_panic() {
                 let layout = run(&src).1;
                 let scrolls = Scrolls::from_iter([(NodeId(20), (5.0, 7.0))]);
                 layout.hit(50.0, 40.0, 3.0, &scrolls);
-                let painter =
-                    Painter { fonts: &fonts, images: &images, layout: &layout, scale: 1.5, scrolls: &scrolls };
+                let painter = Painter {
+                    fonts: &fonts,
+                    images: &images,
+                    layout: &layout,
+                    scale: 1.5,
+                    scrolls: &scrolls,
+                    stash: None,
+                };
                 let mut pixels = vec![0; 120 * 90];
                 painter.page(&mut Canvas::new(&mut pixels, 120, 90), 10.0, Rect::new(0, 0, 120, 90), true);
                 assert!(pixels.iter().all(|p| p >> 24 == 0), "alpha leaked into the window");

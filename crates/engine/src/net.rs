@@ -1295,6 +1295,9 @@ fn start() -> Result<Transport, String> {
         .http1_title_case_headers()
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(45))
+        // Some sites send tens of kilobytes about what their page may do.
+        .http2_max_header_list_size(256 << 10)
+        .http1_max_headers(512)
         .pool_max_idle_per_host(6)
         .pool_idle_timeout(Duration::from_secs(60))
         .build()

@@ -1,7 +1,7 @@
 //! Scripts in pages, compared with what Chromium printed for the same files.
 
 use fastshark_engine::layout::changes::{difference, scrolled};
-use fastshark_engine::paint::{Canvas, Ground, Painter, Rect};
+use fastshark_engine::paint::{self, Canvas, Ground, Painter, Rect};
 use fastshark_engine::script::{self, Input, Mouse, MouseKind, Output, Picked, Setup};
 use fastshark_engine::session::{Key, Modifiers};
 use fastshark_engine::{Engine, Url, Viewport, page};
@@ -322,10 +322,25 @@ fn partial_layout() {
 /// Only what changed is drawn again. That must look the same as all of it.
 #[test]
 fn partial_painting() {
+    draw_changes("<div id=r>", 9);
+}
+
+/// The same with boxes that show what is below in another way.
+#[test]
+fn partial_painting_with_glass() {
+    let root =
+        "<style>body{background:linear-gradient(45deg,red,blue)}.k,.b{backdrop-filter:blur(3px);background:#ffc3}
+        .c{backdrop-filter:invert(1)}.j{backdrop-filter:blur(9px)}</style><div id=r>";
+    draw_changes(root, 9);
+    draw_changes(&root.replace("<div id=r>", "<div id=r style='backdrop-filter:blur(2px)'>"), 11);
+}
+
+fn draw_changes(root: &str, seed: u32) {
     let engine = Engine::new(1 << 20).shared();
     let url = Url::from_file_path(folder().join("page.html")).expect("path");
     let play = "let i = 0; const go = () => { step(i); if (++i < 400) requestAnimationFrame(go); else end(); }; go();";
-    let html = CHANGES.replace("PLAY", play).replace("const seed = 7", "const seed = 9");
+    let html = CHANGES.replace("PLAY", play).replace("<div id=r>", root);
+    let html = html.replace("let seed = 7", &format!("let seed = {seed}"));
     let (tx, rx) = channel();
     let tx = Mutex::new(tx);
     let (width, height, scale) = (400u32, 300u32, 1.25);
@@ -349,43 +364,49 @@ fn partial_painting() {
     script.send(Input::Settled);
     let scrolls = Default::default();
     let whole = Rect::new(0, 0, width as i32, height as i32);
-    let paint = |v: &fastshark_engine::View, pixels: &mut [u32], clip: Rect, scroll: f32| {
-        let mut canvas = Canvas::new(pixels, width, height);
-        canvas.clip = clip;
+    let mut stash = paint::Stash::default();
+    stash.least = Duration::ZERO;
+    let paint = |v: &fastshark_engine::View, pixels: &mut [u32], clip: Rect, scroll: f32, keep: bool| {
         let (fonts, images, layout) = (&engine.fonts, &engine.images, &v.layout);
-        Painter { fonts, images, layout, scale, scrolls: &scrolls }.page(&mut canvas, scroll, whole, true);
+        let painter = Painter { fonts, images, layout, scale, scrolls: &scrolls, stash: keep.then_some(&stash) };
+        painter.page_at_once(pixels, (width as i32, height as i32), scroll, clip, Ground::White).glass
     };
     let mut pixels = vec![0; (width * height) as usize];
     let (mut last, mut partial): (Option<fastshark_engine::View>, _) = (None, 0);
-    let mut scroll = 11.0;
+    let (mut scroll, mut glass) = (11.0, Vec::new());
     loop {
         match rx.recv_timeout(Duration::from_secs(10)).expect("in time") {
             Output::Log { text, .. } if text == "finished" => break,
             Output::View(v, _) => {
                 let part = last.as_ref().and_then(|l| difference(&l.layout, &v.layout, scroll, scale, &scrolls));
                 partial += usize::from(part.is_some());
-                part.clone()
-                    .unwrap_or(whole.into())
-                    .iter()
-                    .for_each(|p| paint(&v, &mut pixels, p.intersect(whole), scroll));
+                let mut part = part.unwrap_or(whole.into());
+                part.spread(&glass);
+                part.iter()
+                    .for_each(|p| paint::renew(&mut glass, paint(&v, &mut pixels, p.intersect(whole), scroll, true)));
                 let mut fresh = vec![0; pixels.len()];
-                paint(&v, &mut fresh, whole, scroll);
+                paint(&v, &mut fresh, whole, scroll, false);
                 let wrong = |a: &[u32], b: &[u32]| {
-                    // Blurred edges are rounded, depending on how much of them is seen.
-                    let far = |a: u32, b: u32| (0..3).any(|i| (a >> (8 * i) & 255).abs_diff(b >> (8 * i) & 255) > 1);
+                    // Blurred edges are rounded, depending on how much of them is seen,
+                    // and what is kept of a box is rounded once more.
+                    let far = |a: u32, b: u32| (0..3).any(|i| (a >> (8 * i) & 255).abs_diff(b >> (8 * i) & 255) > 2);
                     let i = a.iter().zip(b).position(|(a, b)| far(*a, *b));
                     i.map(|i| (i as u32 % width, i as u32 / width))
                 };
                 assert_eq!(wrong(&pixels, &fresh), None, "{part:?} after {partial}");
                 // After scrolling most of it only moves.
                 let to = (partial * 37 % 90) as f32;
-                let (by, parts) = scrolled(&v.layout, (scroll, to), scale, &scrolls);
+                let (by, mut parts) = scrolled(&v.layout, (scroll, to), scale, &scrolls);
+                paint::slide(&mut glass, &parts.clone(), by, whole).into_iter().for_each(|r| parts.add(r));
+                parts.spread(&glass);
                 let n = pixels.len() - (by.unsigned_abs() * width) as usize;
                 let (up, down) = (pixels.len() - n, 0);
                 let (from, at) = if by < 0 { (up, down) } else { (down, up) };
                 pixels.copy_within(from..from + n, at);
-                parts.iter().for_each(|p| paint(&v, &mut pixels, p.intersect(whole), to));
-                paint(&v, &mut fresh, whole, to);
+                parts
+                    .iter()
+                    .for_each(|p| paint::renew(&mut glass, paint(&v, &mut pixels, p.intersect(whole), to, true)));
+                paint(&v, &mut fresh, whole, to, false);
                 assert_eq!(wrong(&pixels, &fresh), None, "scrolled from {scroll} to {to}: {parts:?}");
                 scroll = to;
                 last = Some(v);
@@ -643,6 +664,7 @@ fn painting_at_once() {
             layout: &view.layout,
             scale: 1.0,
             scrolls: &Default::default(),
+            stash: None,
         };
         let mut one = vec![0u32; w * h];
         painter.page(&mut Canvas::new(&mut one, w as u32, h as u32), 13.0, Rect::new(0, 0, w as i32, h as i32), true);
@@ -660,6 +682,67 @@ fn painting_at_once() {
             assert_eq!((bad, first), (0, None), "{name} {clip:?}");
         }
     }
+}
+
+/// While a film is running only its own place is painted, and nothing that lies
+/// below. Whatever is above must still be there.
+#[test]
+fn films_alone() {
+    let engine = Engine::new(1 << 20).shared();
+    let url = Url::from_file_path(folder().join("page.html")).expect("path");
+    let html = "<body style='background:linear-gradient(red,blue)'><div style='position:relative;backdrop-filter:blur(5px)'>
+        <video src=media/clip.webm autoplay muted style='display:block;width:200px;height:150px;background:green'></video>
+        <p style='position:absolute;left:20px;top:9px;background:#fff8'>above</p></div>
+        <b style='position:absolute;left:90px;top:80px;width:200px;height:40px;backdrop-filter:invert(1)'>glass</b>
+        <script>const v = document.querySelector('video');
+        const look = setInterval(() => {
+            if (v.currentTime > 0) { v.pause(); clearInterval(look); console.log('finished'); }
+        }, 5);</script>";
+    let (tx, rx) = channel();
+    let tx = Mutex::new(tx);
+    let setup = Setup {
+        viewport: Viewport { width: 400.0, height: 300.0 },
+        scale: 1.0,
+        visible: true,
+        url: url.clone(),
+        referrer: None,
+        history: 1,
+        storage: Default::default(),
+        verify: false,
+        worker: None,
+        files: Default::default(),
+        kept: None,
+        around: None,
+    };
+    let page = page::from_html(&engine, &url, html);
+    let sink = move |o| drop(tx.lock().expect("sink").send(o));
+    let script = script::start(engine.clone(), page, setup, Arc::new(sink)).expect("thread");
+    script.send(Input::Settled);
+    let (mut last, mut finished) = (None, false);
+    while !finished || last.is_none() {
+        match rx.recv_timeout(Duration::from_secs(20)).expect("in time") {
+            Output::Log { text, .. } if text == "finished" => finished = true,
+            Output::View(v, _) => last = Some(v),
+            _ => {}
+        }
+    }
+    let view = last.expect("a view");
+    let (fonts, images, layout) = (&engine.fonts, &engine.images, &view.layout);
+    let painter = Painter { fonts, images, layout, scale: 1.0, scrolls: &Default::default(), stash: None };
+    let whole = Rect::new(0, 0, 400, 300);
+    let paint = |pixels: &mut [u32], clip| painter.page_at_once(pixels, (400, 300), 0.0, clip, Ground::White);
+    let mut one = vec![0; 400 * 300];
+    let seen = paint(&mut one, whole);
+    assert_eq!(seen.films.len(), 1, "{seen:?}");
+    assert_eq!(seen.glass.iter().map(|g| g.over_film).collect::<Vec<_>>(), [false, true]);
+    let mut parts = paint::Parts::default();
+    parts.add_films(&seen.films, &seen.glass);
+    let mut again = one.clone();
+    for p in parts.iter() {
+        (p.y0..p.y1).for_each(|y| again[(y * 400 + p.x0) as usize..(y * 400 + p.x1) as usize].fill(0x12_3456));
+        paint(&mut again, p);
+    }
+    assert_eq!(one.iter().zip(&again).position(|(a, b)| a != b).map(|i| (i % 400, i / 400)), None, "{parts:?}");
 }
 
 /// A page that starts again gets back what the user had done.

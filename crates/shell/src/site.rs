@@ -458,7 +458,9 @@ struct Tab {
     film: bool,
     films: Vec<Rect>,
     /// Boxes that can only be drawn whole.
-    glass: Vec<Rect>,
+    glass: Vec<paint::Glass>,
+    /// Boxes that take long to paint.
+    stash: paint::Stash,
     /// What else is different, if not everything is.
     part: Parts,
     /// How far everything else has moved down since then, in device pixels.
@@ -637,6 +639,7 @@ impl Site {
                 let due = t.hidden_since + HIBERNATE_AFTER;
                 if due <= now {
                     t.view = None;
+                    t.stash = Default::default();
                 } else {
                     later(due);
                 }
@@ -1396,19 +1399,15 @@ impl Site {
             .collect();
         for (id, t) in self.tabs.iter_mut().filter(|(_, t)| t.inside.is_none()) {
             let (id, doc) = (*id, t.doc);
-            // Of a film that goes on only its own place has to be drawn.
-            if std::mem::take(&mut t.film) {
-                t.films.iter().for_each(|f| t.part.add(*f));
-            }
-            for g in &t.glass {
-                if t.part.iter().any(|p| !p.intersect(*g).is_empty()) {
-                    t.part.add(*g);
-                }
-            }
-            let drawable = t.visible && (t.dirty || !t.part.is_empty());
+            let drawable = t.visible && (t.dirty || t.film || !t.part.is_empty());
             if let Some(sheet) = self.papers.get_mut(&id).filter(|p| drawable && !p.unseen) {
                 t.ensure_view(&self.engine);
-                let (part, shift) = (std::mem::take(&mut t.part), std::mem::take(&mut t.shift));
+                let (mut part, shift) = (std::mem::take(&mut t.part), std::mem::take(&mut t.shift));
+                part.spread(&t.glass);
+                // Of a film that goes on only its own place has to be drawn.
+                if std::mem::take(&mut t.film) {
+                    part.add_films(&t.films, &t.glass);
+                }
                 let changed = if std::mem::take(&mut t.dirty) { None } else { Some(part) };
                 let paper = &mut sheet.paper;
                 let half =
@@ -1464,7 +1463,7 @@ impl Site {
             r.fonts += site.fonts.live().iter().map(|f| f.memory()).sum::<usize>();
         }
         r.fonts += self.engine.fonts.stats().2;
-        r.bitmaps = self.engine.images.stats().1;
+        r.bitmaps = self.engine.images.stats().1 + self.tabs.values().map(|t| t.stash.memory()).sum::<usize>();
         let c = &self.engine.store.counters;
         let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
         (r.shared, r.new) = ((n(&c.hits), n(&c.same_bytes)), n(&c.misses));
@@ -1504,6 +1503,7 @@ impl Tab {
             film: false,
             films: Vec::new(),
             glass: Vec::new(),
+            stash: Default::default(),
             part: Parts::default(),
             shift: 0,
             look: Look::default(),
@@ -1531,6 +1531,7 @@ impl Tab {
         if !self.visible {
             engine.images.forget();
             self.view = None;
+            self.stash = Default::default();
         }
         let pixels = Blob(pixels.iter().flat_map(|p| p.to_le_bytes()).collect());
         Frozen { width, height, pixels, film, done }
@@ -1605,8 +1606,8 @@ impl Tab {
     /// stay as it is.
     fn scrolled(&mut self, y: f32) {
         let old = std::mem::replace(&mut self.scroll, y);
-        // Films and frames keep their places in mind.
-        let simple = !self.dirty && self.films.is_empty() && self.places.is_empty() && self.inside.is_none();
+        // Frames keep their places in mind.
+        let simple = !self.dirty && self.places.is_empty() && self.inside.is_none();
         let Some(v) = self.view.as_ref().filter(|v| simple && !v.layout.root.still) else {
             self.dirty = true;
             return;
@@ -1618,8 +1619,15 @@ impl Tab {
         self.shift += by;
         let before = std::mem::take(&mut self.part);
         before.iter().map(|p| p.moved(0, by)).chain(new.iter()).for_each(|p| self.part.add(p));
-        // Nobody knows which of these stay in their place.
-        self.glass.iter().flat_map(|g| [*g, g.moved(0, by)]).for_each(|g| self.part.add(g));
+        let size = |v: f32| (v * self.scale).round() as i32;
+        let screen = Rect::new(0, 0, size(self.viewport.width), size(self.viewport.height));
+        for f in self.films.iter_mut().filter(|f| !new.covers(**f)) {
+            *f = f.moved(0, by).intersect(screen);
+        }
+        self.films.retain(|f| !f.is_empty());
+        for edge in paint::slide(&mut self.glass, &new, by, screen) {
+            self.part.add(edge);
+        }
         self.dirty = self.shift.abs() as f32 > self.viewport.height * self.scale * 0.8;
     }
 
@@ -1638,10 +1646,14 @@ impl Tab {
     fn box_scrolled(&mut self, node: NodeId, to: (f32, f32)) {
         self.dirty |= node == Document::ROOT;
         self.scrolls.insert(node, to);
-        let simple = !self.dirty && self.films.is_empty() && self.places.is_empty();
+        let simple = !self.dirty && self.places.is_empty();
         let v = self.view.as_ref().filter(|_| simple);
         match v.and_then(|v| place_of(&v.layout, node, self.scroll, self.scale, &self.scrolls)) {
-            Some(r) => self.part.add(r),
+            Some(r) => {
+                // They may have moved along, and are found again.
+                self.films.retain(|f| f.intersect(r) != *f);
+                self.part.add(r);
+            }
             None => self.dirty = true,
         }
     }
@@ -1897,6 +1909,7 @@ impl Tab {
             layout: &v.layout,
             scale: self.scale,
             scrolls: &self.scrolls,
+            stash: Some(&self.stash),
         };
         let size = (width as i32, height as i32);
         let ground = |counted: bool| match (self.framed, counted) {
@@ -1911,17 +1924,17 @@ impl Tab {
         }
         if clip == area {
             (self.films, self.places, self.counted) = (seen.films, seen.frames, elsewhere);
-            self.glass = seen.glass;
+            self.glass.clear();
+            paint::renew(&mut self.glass, seen.glass);
         } else {
             self.counted |= elsewhere;
             // A film that is new here, for example in a frame.
-            for (l, new) in [(&mut self.films, seen.films), (&mut self.glass, seen.glass)] {
-                for f in new {
-                    if !l.iter().any(|o| o.intersect(f) == f) {
-                        l.push(f);
-                    }
+            for f in seen.films {
+                if !self.films.iter().any(|o| o.intersect(f) == f) {
+                    self.films.push(f);
                 }
             }
+            paint::renew(&mut self.glass, seen.glass);
             // Of those that move nothing is left where they were.
             self.dirty |= self.films.len() + self.glass.len() > 100;
             // Something is somewhere else now, or new.

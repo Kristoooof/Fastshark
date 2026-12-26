@@ -5,8 +5,19 @@ use crate::css::effects::Filter;
 use crate::css::property::Blend;
 use crate::image::Bitmap;
 
-/// Three box blurs in a row are visually the same as a Gaussian blur.
+/// Blurs a picture with one byte per pixel.
 pub fn blur_channel(data: &mut [u8], w: usize, h: usize, sigma: f32) {
+    blur_all(data.as_chunks_mut::<1>().0, w, h, sigma);
+}
+
+pub fn blur(b: &mut Bitmap, sigma: f32) {
+    let mut data: Vec<[u8; 4]> = b.pixels.iter().map(|p| p.to_le_bytes()).collect();
+    blur_all(&mut data, b.width as usize, b.height as usize, sigma);
+    b.pixels.iter_mut().zip(data).for_each(|(p, d)| *p = u32::from_le_bytes(d));
+}
+
+/// Three box blurs in a row are visually the same as a Gaussian blur.
+fn blur_all<const N: usize>(data: &mut [[u8; N]], w: usize, h: usize, sigma: f32) {
     let size = ((sigma * 1.88 + 0.5).floor() as usize).max(1);
     if size < 2 || w == 0 || h == 0 {
         return;
@@ -15,69 +26,99 @@ pub fn blur_channel(data: &mut [u8], w: usize, h: usize, sigma: f32) {
     let shrink = (sigma / 3.0) as usize;
     if shrink >= 2 {
         let (sw, sh) = (w.div_ceil(shrink), h.div_ceil(shrink));
-        let mut small = vec![0u8; sw * sh];
-        for (y, row) in small.chunks_exact_mut(sw).enumerate() {
-            for (x, out) in row.iter_mut().enumerate() {
-                let rows = data[y * shrink * w..].chunks(w).take(shrink.min(h - y * shrink));
-                let (x0, x1) = (x * shrink, ((x + 1) * shrink).min(w));
-                let sum: u32 = rows.map(|r| r[x0..x1].iter().map(|v| *v as u32).sum::<u32>()).sum();
-                // Cells cut off at the edge continue with nothing.
-                *out = (sum / (shrink * shrink) as u32) as u8;
+        let mut small = vec![[0; N]; sw * sh];
+        let mut sums = vec![[0u32; N]; sw];
+        for (row, cells) in small.chunks_exact_mut(sw).zip(data.chunks(w * shrink)) {
+            sums.fill([0; N]);
+            for line in cells.chunks_exact(w) {
+                for (sum, cell) in sums.iter_mut().zip(line.chunks(shrink)) {
+                    cell.iter().for_each(|p| (0..N).for_each(|i| sum[i] += p[i] as u32));
+                }
             }
+            // Cells cut off at the edge continue with nothing.
+            let count = (shrink * shrink) as u32;
+            row.iter_mut().zip(&sums).for_each(|(out, sum)| *out = sum.map(|v| (v / count) as u8));
         }
-        blur_channel(&mut small, sw, sh, sigma / shrink as f32);
-        // Position of a pixel between the centres of the small ones, in 1/256.
-        let step = |i: usize, n: usize| {
-            let p = (((2 * i + 1) * 128) / shrink).saturating_sub(128);
-            let a = (p / 256).min(n - 1);
-            (a, (a + 1).min(n - 1), (p % 256) as u32)
-        };
-        let columns: Vec<_> = (0..w).map(|x| step(x, sw)).collect();
-        for (y, row) in data.chunks_exact_mut(w).enumerate().take(h) {
-            let (y0, y1, fy) = step(y, sh);
-            let (top, bottom) = (&small[y0 * sw..][..sw], &small[y1 * sw..][..sw]);
-            for (p, (x0, x1, fx)) in row.iter_mut().zip(&columns) {
-                let mix = |r: &[u8]| r[*x0] as u32 * (256 - fx) + r[*x1] as u32 * fx;
-                *p = ((mix(top) * (256 - fy) + mix(bottom) * fy + (1 << 15)) >> 16) as u8;
-            }
-        }
+        blur_all(&mut small, sw, sh, sigma / shrink as f32);
+        enlarge(&small, (sw, sh), data, w, |i| {
+            let p = ((2 * i + 1) * 128 / shrink).saturating_sub(128);
+            (p / 256, (p % 256) as u32)
+        });
         return;
     }
-    let mut other = vec![0u8; data.len()];
-    // Boxes of an even size sit half a pixel off, in turns to either side.
-    let boxes = if size.is_multiple_of(2) { [(size, 0), (size, 1), (size + 1, 0)] } else { [(size, 0); 3] };
-    for (size, shift) in boxes {
-        // Each pass also transposes, so rows are always the fast direction.
-        box_pass(data, &mut other, w, h, size, shift);
-        box_pass(&other, data, h, w, size, shift);
+    let mut other = vec![[0; N]; data.len()];
+    // Rows go past each other much faster than columns, so the picture is
+    // turned for the second half.
+    let pass = |data: &mut [[u8; N]], other: &mut [[u8; N]], w: usize, h: usize| {
+        // Boxes of an even size sit half a pixel off, in turns to either side.
+        let boxes = if size.is_multiple_of(2) { [(size, 0), (size, 1), (size + 1, 0)] } else { [(size, 0); 3] };
+        box_pass(data.as_flattened(), other.as_flattened_mut(), w * N, h, boxes[0]);
+        box_pass(other.as_flattened(), data.as_flattened_mut(), w * N, h, boxes[1]);
+        box_pass(data.as_flattened(), other.as_flattened_mut(), w * N, h, boxes[2]);
+        turn(other, data, w, h);
+    };
+    pass(data, &mut other, w, h);
+    pass(data, &mut other, h, w);
+}
+
+/// Every pixel becomes the mean of those above and below of it.
+fn box_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, (size, shift): (usize, usize)) {
+    let left = size / 2 - shift;
+    let right = size - left;
+    let (scale, half) = ((1u32 << 16) / size as u32, size as u16 / 2);
+    let mut sums = vec![half; w];
+    let line = |y: usize| &src[y * w..][..w];
+    for y in 0..right.min(h) {
+        sums.iter_mut().zip(line(y)).for_each(|(s, v)| *s += *v as u16);
+    }
+    for (y, row) in dst.chunks_exact_mut(w).enumerate().take(h) {
+        row.iter_mut().zip(&sums).for_each(|(d, s)| *d = ((*s as u32 * scale) >> 16) as u8);
+        if y + right < h {
+            sums.iter_mut().zip(line(y + right)).for_each(|(s, v)| *s += *v as u16);
+        }
+        if y >= left {
+            sums.iter_mut().zip(line(y - left)).for_each(|(s, v)| *s -= *v as u16);
+        }
     }
 }
 
-fn box_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, size: usize, shift: usize) {
-    let left = size / 2 - shift;
-    let right = size - left;
-    let scale = (1u32 << 16) / size as u32;
-    for (y, row) in src.chunks_exact(w).enumerate().take(h) {
-        let mut sum: u32 = row.iter().take(right).map(|v| *v as u32).sum();
-        for x in 0..w {
-            dst[x * h + y] = ((sum * scale + (1 << 15)) >> 16).min(255) as u8;
-            if x + right < w {
-                sum += row[x + right] as u32;
-            }
-            if x >= left {
-                sum -= row[x - left] as u32;
+/// Rows become columns.
+fn turn<const N: usize>(src: &[[u8; N]], dst: &mut [[u8; N]], w: usize, h: usize) {
+    const BLOCK: usize = 16;
+    for y0 in (0..h).step_by(BLOCK) {
+        for x0 in (0..w).step_by(BLOCK) {
+            for y in y0..(y0 + BLOCK).min(h) {
+                let row = &src[y * w..][..w];
+                (x0..(x0 + BLOCK).min(w)).for_each(|x| dst[x * h + y] = row[x]);
             }
         }
     }
 }
 
-pub fn blur(b: &mut Bitmap, sigma: f32) {
-    let (w, h) = (b.width as usize, b.height as usize);
-    for shift in [0, 8, 16, 24] {
-        let mut channel: Vec<u8> = b.pixels.iter().map(|p| (p >> shift) as u8).collect();
-        blur_channel(&mut channel, w, h, sigma);
-        for (p, c) in b.pixels.iter_mut().zip(channel) {
-            *p = *p & !(255 << shift) | (c as u32) << shift;
+/// Fills `to`, `w` pixels wide, from a smaller picture. `place` tells the pixel
+/// there for a row or column, and how much of the next one, in 1/256.
+pub fn enlarge<const N: usize>(
+    small: &[[u8; N]],
+    (sw, sh): (usize, usize),
+    to: &mut [[u8; N]],
+    w: usize,
+    place: impl Fn(usize) -> (usize, u32),
+) {
+    let step = |i: usize, n: usize| {
+        let (a, part) = place(i);
+        (a.min(n - 1), (a + 1).min(n - 1), part)
+    };
+    let columns: Vec<_> = (0..w).map(|x| step(x, sw)).collect();
+    let mut line = vec![[0u16; N]; sw];
+    for (y, row) in to.chunks_exact_mut(w).enumerate() {
+        let (y0, y1, part) = step(y, sh);
+        let (top, bottom) = (small[y0 * sw..][..sw].as_flattened(), small[y1 * sw..][..sw].as_flattened());
+        for (v, (a, b)) in line.as_flattened_mut().iter_mut().zip(top.iter().zip(bottom)) {
+            *v = *a as u16 * (256 - part) as u16 + *b as u16 * part as u16;
+        }
+        for (p, (x0, x1, part)) in row.iter_mut().zip(&columns) {
+            let (a, b) = (&line[*x0], &line[*x1]);
+            *p = std::array::from_fn(|i| ((a[i] as u32 * (256 - part) + b[i] as u32 * part + (1 << 15)) >> 16) as u8);
         }
     }
 }
@@ -122,32 +163,36 @@ pub fn recolor(b: &mut Bitmap, f: &Filter) {
     };
     for p in b.pixels.iter_mut().filter(|p| **p >> 24 != 0) {
         let a = (*p >> 24) as f32;
-        let c: [f32; 3] = [16, 8, 0].map(|s| (*p >> s & 255) as f32);
+        let c = [(*p >> 16 & 255) as f32, (*p >> 8 & 255) as f32, (*p & 255) as f32];
         let ch = |i: usize| (m[i][0] * c[0] + m[i][1] * c[1] + m[i][2] * c[2] + offset * a + 0.5).clamp(0.0, a) as u32;
         *p = *p & 0xFF00_0000 | ch(0) << 16 | ch(1) << 8 | ch(2);
     }
 }
 
 /// Mixes a premultiplied pixel with the one below, both from 0 to 1.
+#[inline(always)]
 pub fn mix(below: [f32; 4], above: [f32; 4], how: Blend) -> [f32; 4] {
+    // `map` of arrays is not put in place by the compiler, which counts here.
+    let each = |c: [f32; 3], f: &dyn Fn(f32) -> f32| [f(c[0]), f(c[1]), f(c[2])];
     let ([br, bg, bb, ba], [sr, sg, sb, sa]) = (below, above);
     if how == Blend::Plus {
         return std::array::from_fn(|i| (below[i] + above[i]).min(1.0));
     }
     let plain = |c: f32, a: f32| if a > 0.0 { c / a } else { 0.0 };
-    let (b, s) = ([br, bg, bb].map(|c| plain(c, ba)), [sr, sg, sb].map(|c| plain(c, sa)));
+    let (b, s) = ([plain(br, ba), plain(bg, ba), plain(bb, ba)], [plain(sr, sa), plain(sg, sa), plain(sb, sa)]);
     let light = |c: [f32; 3]| 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
     let most = |c: [f32; 3]| c[0].max(c[1]).max(c[2]);
     let least = |c: [f32; 3]| c[0].min(c[1]).min(c[2]);
     let lit = |c: [f32; 3], l: f32| {
-        let c = c.map(|v| v + l - light(c));
+        let d = l - light(c);
+        let c = [c[0] + d, c[1] + d, c[2] + d];
         let (l, n, x) = (light(c), least(c), most(c));
-        let c = if n < 0.0 { c.map(|v| l + (v - l) * l / (l - n)) } else { c };
-        if x > 1.0 { c.map(|v| l + (v - l) * (1.0 - l) / (x - l)) } else { c }
+        let c = if n < 0.0 { each(c, &|v| l + (v - l) * l / (l - n)) } else { c };
+        if x > 1.0 { each(c, &|v| l + (v - l) * (1.0 - l) / (x - l)) } else { c }
     };
     let rich = |c: [f32; 3], s: f32| {
         let (n, x) = (least(c), most(c));
-        if x > n { c.map(|v| (v - n) * s / (x - n)) } else { [0.0; 3] }
+        if x > n { each(c, &|v| (v - n) * s / (x - n)) } else { [0.0; 3] }
     };
     let hard = |b: f32, s: f32| if s <= 0.5 { 2.0 * b * s } else { b + 2.0 * s - 1.0 - b * (2.0 * s - 1.0) };
     let one = |b: f32, s: f32| match how {
@@ -177,7 +222,7 @@ pub fn mix(below: [f32; 4], above: [f32; 4], how: Blend) -> [f32; 4] {
         Blend::Saturation => lit(rich(b, most(s) - least(s)), light(b)),
         Blend::Color => lit(s, light(b)),
         Blend::Luminosity => lit(b, light(s)),
-        _ => std::array::from_fn(|i| one(b[i], s[i])),
+        _ => [one(b[0], s[0]), one(b[1], s[1]), one(b[2], s[2])],
     };
     let c = |i: usize| above[i] * (1.0 - ba) + below[i] * (1.0 - sa) + sa * ba * mixed[i];
     [c(0), c(1), c(2), sa + ba - sa * ba]

@@ -10,16 +10,19 @@ use crate::css::effects::{self, Clip, Filter, Matrix, Shadow};
 use crate::css::frame::{self, BorderImage};
 use crate::css::property::{Bars, Blend, BorderStyle, Float, LineStyle, ObjectFit, Position};
 use crate::css::values::Lp;
+use crate::dom::NodeId;
 use crate::effects as pixels;
+use crate::fast::HashMap;
 use crate::frame::{Shown, Surface};
-use crate::image::{Bitmap, ImageCache};
+use crate::image::{Bitmap, ImageCache, ImageData};
 use crate::layout::{Child, Fragment, FragmentKind, Layout, Scrolls};
 use crate::media::player::{Bar, Line, Said};
 use crate::media::{self, codec::Picture};
 use crate::style::ComputedStyle;
 use crate::text::{FontContext, Glyph, PageFonts, Shaped, TextBackend};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Pages can ask for any coordinate. Within these limits a few additions can
 /// never overflow, and nobody has a screen that big.
@@ -65,6 +68,12 @@ impl Rect {
         }
         Rect { x0: self.x0.min(o.x0), y0: self.y0.min(o.y0), x1: self.x1.max(o.x1), y1: self.y1.max(o.y1) }
     }
+    /// With `by` more on each side, unless it is empty.
+    fn grown(self, by: i32) -> Rect {
+        let by = if self.is_empty() { 0 } else { by };
+        Rect { x0: self.x0 - by, y0: self.y0 - by, x1: self.x1 + by, y1: self.y1 + by }
+    }
+
     pub fn moved(self, x: i32, y: i32) -> Rect {
         Rect { x0: self.x0 + x, y0: self.y0 + y, x1: self.x1 + x, y1: self.y1 + y }
     }
@@ -81,7 +90,42 @@ impl Rect {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Parts(Vec<Rect>);
 
+/// A box that changes the look of what is below of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Glass {
+    pub node: NodeId,
+    pub area: Rect,
+    /// How far away a pixel below still counts.
+    pub reach: i32,
+    pub over_film: bool,
+}
+
 impl Parts {
+    /// Adds what is different because of these changes in boxes that do
+    /// something to what is below of them.
+    pub fn spread(&mut self, glass: &[Glass]) {
+        // One may lie over another one.
+        for g in glass.iter().chain(glass) {
+            let more: Vec<_> = self.iter().map(|p| p.intersect(g.area).grown(g.reach).intersect(g.area)).collect();
+            more.into_iter().filter(|r| !self.covers(*r)).collect::<Vec<_>>().into_iter().for_each(|r| self.add(r));
+        }
+    }
+
+    /// Adds films that go on: whatever lies below of one stays the same.
+    pub fn add_films(&mut self, films: &[Rect], glass: &[Glass]) {
+        let mut all = Parts::default();
+        films.iter().for_each(|f| all.add(*f));
+        all.spread(&glass.iter().filter(|g| g.over_film).copied().collect::<Vec<_>>());
+        all.iter().for_each(|r| self.add_apart(r));
+    }
+
+    /// Adds an area that is not put together with others.
+    pub fn add_apart(&mut self, r: Rect) {
+        if !r.is_empty() && !self.covers(r) {
+            self.0.push(r);
+        }
+    }
+
     /// More of them cost more than they save.
     const MOST: usize = 8;
 
@@ -119,6 +163,32 @@ impl Parts {
 impl From<Rect> for Parts {
     fn from(r: Rect) -> Parts {
         Parts([r].into_iter().filter(|r| !r.is_empty()).collect())
+    }
+}
+
+/// Moves boxes that change what is below along with the page, apart from those
+/// that have to be drawn again anyway (`drawn`). Returns where they are cut off
+/// at another place now.
+pub fn slide(glass: &mut Vec<Glass>, drawn: &Parts, by: i32, screen: Rect) -> Vec<Rect> {
+    let mut edges = Vec::new();
+    for g in glass.iter_mut().filter(|g| !drawn.covers(g.area)) {
+        let r = g.area.moved(0, by);
+        // Nobody knows how far it goes on outside.
+        let y0 = if g.area.y0 <= screen.y0 { screen.y0 } else { r.y0 };
+        let y1 = if g.area.y1 >= screen.y1 { screen.y1 } else { r.y1 };
+        g.area = Rect { y0, y1, ..r }.intersect(screen);
+        let row = |y: i32| Rect { y0: y, y1: y + 1, ..g.area }.intersect(g.area);
+        edges.extend([row(screen.y0), row(screen.y1 - 1)].into_iter().filter(|r| !r.is_empty()));
+    }
+    glass.retain(|g| !g.area.is_empty());
+    edges
+}
+
+/// Puts what was just seen in the place of what was known.
+pub fn renew(known: &mut Vec<Glass>, seen: Vec<Glass>) {
+    for g in seen {
+        known.retain(|o| o.node != g.node || o.area.intersect(g.area).is_empty());
+        known.push(g);
     }
 }
 
@@ -204,7 +274,7 @@ pub struct Canvas<'a> {
     /// Where films were drawn. They change more often than everything else.
     pub films: Vec<Rect>,
     /// Boxes that change what is below.
-    glass: Vec<Rect>,
+    glass: Vec<Glass>,
     pub frames: Vec<Place>,
     /// How many frames this is in.
     depth: u32,
@@ -244,8 +314,7 @@ pub struct Place {
 #[derive(Clone, Debug, Default)]
 pub struct Seen {
     pub films: Vec<Rect>,
-    /// Boxes that change what is below: they can only be drawn whole.
-    pub glass: Vec<Rect>,
+    pub glass: Vec<Glass>,
     pub frames: Vec<Place>,
 }
 
@@ -707,11 +776,19 @@ fn layer(area: Rect, paint: impl FnOnce(&mut Canvas)) -> Bitmap {
 }
 
 /// Puts a pixel on another one whose colours it changes. Both are layers.
+#[inline(always)]
 fn mixed(below: u32, above: u32, how: Blend) -> u32 {
-    let apart = |p: u32| [16, 8, 0, 24].map(|s| (p >> s & 255) as f32 / 255.0);
+    let one = |p: u32| (p & 255) as f32 / 255.0;
+    let apart = |p: u32| [one(p >> 16), one(p >> 8), one(p), one(p >> 24)];
     let c = pixels::mix(apart(below), apart(above), how);
-    let [r, g, b, a] = c.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32);
-    a << 24 | r << 16 | g << 8 | b
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    byte(c[3]) << 24 | byte(c[0]) << 16 | byte(c[1]) << 8 | byte(c[2])
+}
+
+fn mix_row(row: &mut [u32], from: &[u32], solid: u32, mask: u32, mix: impl Fn(u32, u32) -> u32) {
+    for (to, s) in row.iter_mut().zip(from).filter(|(_, s)| **s != 0) {
+        *to = mix(*to | solid, *s) & mask;
+    }
 }
 
 /// Where the first tile begins, how large each is, and the distance from one to
@@ -737,57 +814,69 @@ fn tiling(how: frame::Fill, room: f32, size: f32) -> [f32; 3] {
     }
 }
 
+/// How many times smaller the picture for a blur is.
+fn blur_step(sigma: f32) -> usize {
+    (sigma / 3.0).floor().clamp(1.0, 16.0) as usize
+}
+
+/// How far away what is below of a box still changes its look.
+fn blur_reach(f: &Fragment, k: f32) -> i32 {
+    let filters = f.style.backdrop.iter().flat_map(|l| l.iter());
+    let one = |f: &Filter| match f {
+        Filter::Blur(v) if *v > 0.0 => (v * k * 3.0).ceil().min(1000.0) as i32 + 3 * blur_step(v * k) as i32,
+        _ => 0,
+    };
+    filters.map(one).sum::<i32>().min(1000)
+}
+
 /// Blurs a part of a picture without mixing in what is outside of it.
 fn blur_inside(b: &mut Bitmap, sigma: f32) {
     if sigma <= 0.0 || b.width == 0 || b.height == 0 {
         return;
     }
     // Strong blurs hide all detail, so a smaller picture will do.
-    let z = (sigma / 4.0).floor().clamp(1.0, 16.0) as usize;
+    let z = blur_step(sigma);
     let (w, h) = (b.width as usize, b.height as usize);
     let around = (sigma * 3.0 / z as f32).ceil() as usize;
     let (sw, sh) = (w.div_ceil(z) + 2 * around, h.div_ceil(z) + 2 * around);
-    let mut small = Bitmap { width: sw as u32, height: sh as u32, pixels: vec![0; sw * sh], opaque: false };
+    let mut small = Bitmap { width: sw as u32, height: sh as u32, pixels: Vec::with_capacity(sw * sh), opaque: false };
     let place = |i: usize, n: usize| {
         // The picture goes on as its mirror.
         let i = (i as i64 - around as i64).unsigned_abs() as usize * z;
         let i = i % (2 * n);
         if i >= n { 2 * n - 1 - i } else { i }
     };
-    for (y, row) in small.pixels.chunks_exact_mut(sw).enumerate() {
+    let columns: Vec<_> = (0..sw).map(|x| place(x, w)).collect();
+    for y in 0..sh {
         let from = &b.pixels[place(y, h) * w..][..w];
-        for (x, p) in row.iter_mut().enumerate() {
-            let at = place(x, w);
-            // The mean of some neighbours, or thin lines would flicker.
-            let part = &from[at..(at + z).min(w)];
-            *p = [0, 8, 16, 24]
-                .map(|s| (part.iter().map(|p| p >> s & 255).sum::<u32>() / part.len() as u32) << s)
-                .into_iter()
-                .fold(0, |a, b| a | b);
+        if z == 1 {
+            small.pixels.extend(columns.iter().map(|x| from[*x]));
+            continue;
         }
+        small.pixels.extend(columns.iter().map(|x| {
+            // The mean of some neighbours, or thin lines would flicker.
+            let part = &from[*x..(x + z).min(w)];
+            let sum = part.iter().fold([0; 4], |s: [u32; 4], p| {
+                let p = p.to_le_bytes();
+                std::array::from_fn(|i| s[i] + p[i] as u32)
+            });
+            u32::from_le_bytes(sum.map(|v| (v / part.len() as u32) as u8))
+        }));
     }
     pixels::blur(&mut small, sigma / z as f32);
-    let spot = |i: usize| {
+    if z == 1 {
+        for (to, from) in b.pixels.chunks_exact_mut(w).zip(small.pixels.chunks_exact(sw).skip(around)) {
+            to.copy_from_slice(&from[around..][..w]);
+        }
+        return;
+    }
+    let small: Vec<_> = small.pixels.iter().map(|p| p.to_le_bytes()).collect();
+    let mut large = vec![[0; 4]; w * h];
+    pixels::enlarge(&small, (sw, sh), &mut large, w, |i| {
         let v = (i as f32 + 0.5) / z as f32 - 0.5 + around as f32;
         (v as usize, (v.fract() * 256.0) as u32)
-    };
-    for (y, row) in b.pixels.chunks_exact_mut(w).enumerate() {
-        let (sy, fy) = if z == 1 { (y + around, 0) } else { spot(y) };
-        let (up, down) = (&small.pixels[sy * sw..][..sw], &small.pixels[(sy + 1).min(sh - 1) * sw..][..sw]);
-        for (x, p) in row.iter_mut().enumerate() {
-            let (sx, fx) = if z == 1 { (x + around, 0) } else { spot(x) };
-            let next = (sx + 1).min(sw - 1);
-            *p = [0, 8, 16, 24]
-                .map(|s| {
-                    let c = |p: u32| p >> s & 255;
-                    let a = c(up[sx]) * (256 - fx) + c(up[next]) * fx;
-                    let b = c(down[sx]) * (256 - fx) + c(down[next]) * fx;
-                    ((a * (256 - fy) + b * fy + (1 << 15)) >> 16) << s
-                })
-                .into_iter()
-                .fold(0, |a, b| a | b);
-        }
-    }
+    });
+    b.pixels.iter_mut().zip(large).for_each(|(p, l)| *p = u32::from_le_bytes(l));
 }
 
 fn premultiplied(rgb: u32, alpha: u32) -> u32 {
@@ -841,6 +930,65 @@ pub struct Painter<'a> {
     /// Device pixels per CSS pixel.
     pub scale: f32,
     pub scrolls: &'a Scrolls,
+    pub stash: Option<&'a Stash>,
+}
+
+/// Keeps pictures of boxes with expensive effects, for as long as those stay
+/// the same.
+pub struct Stash {
+    kept: Mutex<Stashed>,
+    /// Less time than this for one box is not worth the memory.
+    pub least: Duration,
+}
+
+impl Default for Stash {
+    fn default() -> Self {
+        Stash { kept: Mutex::default(), least: Duration::from_millis(1) }
+    }
+}
+
+#[derive(Default)]
+struct Stashed {
+    /// Counts what was painted.
+    round: u64,
+    all: Vec<Kept>,
+}
+
+struct Kept {
+    frag: Arc<Fragment>,
+    images: Arc<HashMap<Arc<str>, Arc<ImageData>>>,
+    scale: f32,
+    /// Where it begins inside of a pixel.
+    part: (f32, f32),
+    first: u64,
+    last: u64,
+    bitmap: Arc<OnceLock<Option<Bitmap>>>,
+}
+
+impl Stash {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Stashed> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Something new is painted, `size` pixels large.
+    fn next(&self, size: usize) {
+        let mut s = self.lock();
+        s.round += 1;
+        s.all.sort_by_key(|k| std::cmp::Reverse(k.last));
+        s.all.truncate(30);
+        let mut room = 3 * size;
+        s.all.retain(|k| {
+            let own = k.bitmap.get().and_then(|b| b.as_ref()).map_or(0, |b| b.pixels.len());
+            let fits = own <= room;
+            room = room.saturating_sub(own);
+            fits
+        });
+    }
+
+    pub fn memory(&self) -> usize {
+        let bitmaps = |k: &Kept| k.bitmap.get().and_then(|b| b.as_ref()).map_or(0, |b| b.pixels.len() * 4);
+        self.lock().all.iter().map(bitmaps).sum()
+    }
 }
 
 /// A painter with the settings of the box being painted.
@@ -851,6 +999,7 @@ struct Pass<'a> {
     layout: &'a Layout,
     scale: f32,
     scrolls: &'a Scrolls,
+    stash: Option<&'a Stash>,
     /// Vertical range of the surrounding scroll area, for sticky boxes.
     port: (f32, f32),
     /// Where the page begins that is seen.
@@ -924,7 +1073,7 @@ fn restore_corners(canvas: &mut Canvas, all: Vec<Corner>) {
 /// Collected out of paint order because of `z-index` or positioning.
 struct Raised<'f> {
     z: i32,
-    frag: &'f Fragment,
+    frag: &'f Arc<Fragment>,
     x: f32,
     y: f32,
     opacity: f32,
@@ -951,46 +1100,71 @@ impl Painter<'_> {
     ) -> Seen {
         let area = Rect::new(0, 0, w, h);
         let clip = clip.intersect(area);
+        if clip.is_empty() {
+            return Seen::default();
+        }
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) as i32;
         let rows = clip.y1 - clip.y0;
-        let glass = self.layout.root.glass || self.layout.fixed.iter().any(|c| c.frag.glass);
-        let count = if glass { 1 } else { ((clip.x1 - clip.x0) * rows / BAND).clamp(1, cores) };
+        // Boxes that show what is below in another way need some more of it, and
+        // may lie over each other.
+        if let Some(s) = self.stash {
+            s.next(w as usize * h as usize);
+        }
+        let (pass, at) = self.pass(area, scroll);
+        let mut around = pass.reach(&self.layout.root, at, Some(clip));
+        for c in &self.layout.fixed {
+            around = around.max(pass.reach(&c.frag, (c.x * self.scale, c.y * self.scale), Some(clip)));
+        }
+        let around = 2 * around;
+        let count = ((clip.x1 - clip.x0) * rows / BAND).min(rows / (around + 1)).clamp(1, cores);
         let mut rest = &mut pixels[(clip.y0 * w) as usize..(clip.y1.max(clip.y0) * w) as usize];
         let mut bands = Vec::new();
         for i in 0..count {
             let (y0, y1) = (clip.y0 + rows * i / count, clip.y0 + rows * (i + 1) / count);
             let (own, next) = rest.split_at_mut(((y1 - y0) * w) as usize);
             rest = next;
-            let part = Rect { y0, y1, ..clip };
-            bands.push(Canvas {
-                pixels: own,
+            bands.push((own, Rect { y0, y1, ..clip }));
+        }
+        let work = |own: &mut [u32], part: Rect| {
+            let clip = part.grown(around).intersect(area);
+            let mut more = if around > 0 { vec![0; ((clip.y1 - clip.y0) * w) as usize] } else { Vec::new() };
+            let mut c = Canvas {
+                pixels: if around > 0 { &mut more } else { &mut *own },
                 width: w,
                 height: h,
-                clip: part,
-                top: y0,
+                clip,
+                top: clip.y0,
                 layer: ground != Ground::White,
                 films: Vec::new(),
                 glass: Vec::new(),
                 frames: Vec::new(),
                 depth: 0,
-            });
-        }
-        let work = |mut c: Canvas| {
+            };
             if ground == Ground::Clear {
-                for y in c.clip.y0..c.clip.y1 {
-                    let (x0, x1) = (c.clip.x0, c.clip.x1);
-                    c.row(y, x0, x1).fill(0);
+                for y in clip.y0..clip.y1 {
+                    c.row(y, clip.x0, clip.x1).fill(0);
                 }
             }
             self.page(&mut c, scroll, area, ground != Ground::Clear);
-            Seen { films: c.films, glass: c.glass, frames: c.frames }
+            let mut seen = Seen { films: c.films, glass: c.glass, frames: c.frames };
+            if around > 0 {
+                for y in part.y0..part.y1 {
+                    let row = |top: i32| ((y - top) * w + part.x0) as usize..((y - top) * w + part.x1) as usize;
+                    own[row(part.y0)].copy_from_slice(&more[row(clip.y0)]);
+                }
+                seen.films.iter_mut().for_each(|f| *f = f.intersect(part));
+                seen.films.retain(|f| !f.is_empty());
+                seen.frames.iter_mut().for_each(|f| f.clip = f.clip.intersect(part));
+                seen.frames.retain(|f| !f.clip.is_empty());
+            }
+            seen
         };
         static CREW: Crew = Crew::new("paint");
-        let bands: Vec<_> = bands.into_iter().map(|c| Mutex::new((Some(c), Seen::default()))).collect();
+        let bands: Vec<_> = bands.into_iter().map(|b| Mutex::new((Some(b), Seen::default()))).collect();
         CREW.each(bands.len(), &|i| {
             let mut band = bands[i].lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(c) = band.0.take() {
-                band.1 = work(c);
+            if let Some((own, part)) = band.0.take() {
+                band.1 = work(own, part);
             }
         });
         let mut all = Seen::default();
@@ -1018,16 +1192,8 @@ impl Painter<'_> {
         Seen { films: out, glass: all.glass, frames }
     }
 
-    /// Paints the part of the page that starts `scroll` CSS pixels from the top
-    /// into `area` of the canvas.
-    pub fn page(&self, canvas: &mut Canvas, scroll: f32, area: Rect, on_white: bool) {
-        let layout = self.layout;
-        self.images.set_scale(self.scale);
-        let old = canvas.push_clip(area);
-        if on_white {
-            canvas.fill(area, Color::WHITE);
-        }
-        canvas.fill(area, layout.background);
+    /// The start of painting in `area`, and where the page begins.
+    fn pass(&self, area: Rect, scroll: f32) -> (Pass<'_>, (f32, f32)) {
         let (x, y) = (area.x0 as f32, area.y0 as f32);
         // Snap scrolling to device pixels, or text would shimmer.
         let top = y - (scroll * self.scale).round();
@@ -1035,14 +1201,34 @@ impl Painter<'_> {
         let pass = Pass {
             fonts: self.fonts,
             images: self.images,
-            layout,
+            layout: self.layout,
             scale: self.scale,
             scrolls: self.scrolls,
+            stash: self.stash,
             port: (area.y0 as f32, area.y1 as f32),
             window: (x, y),
             stencil: false,
         };
-        if let Some((_, s)) = &layout.canvas
+        (pass, (left, top))
+    }
+
+    /// Paints the part of the page that starts `scroll` CSS pixels from the top
+    /// into `area` of the canvas.
+    pub fn page(&self, canvas: &mut Canvas, scroll: f32, area: Rect, on_white: bool) {
+        let layout = self.layout;
+        self.images.set_scale(self.scale);
+        let old = canvas.push_clip(area);
+        let (x, y) = (area.x0 as f32, area.y0 as f32);
+        let (pass, (left, top)) = self.pass(area, scroll);
+        // While a film is running, often nothing else has to be painted.
+        let hidden = pass.film_covers(&layout.root, left, top, canvas.clip, false);
+        if !hidden && on_white {
+            canvas.fill(area, Color::WHITE);
+        }
+        if !hidden {
+            canvas.fill(area, layout.background);
+        }
+        if let Some((_, s)) = layout.canvas.as_ref().filter(|_| !hidden)
             && let Some(l) = &s.layers
         {
             let size = |v: f32| (v * self.scale).round().px();
@@ -1104,7 +1290,7 @@ fn is_piled(f: &Fragment) -> bool {
 }
 
 /// Whether the box itself can be seen.
-fn is_decorated(s: &ComputedStyle) -> bool {
+pub fn is_decorated(s: &ComputedStyle) -> bool {
     s.background_color().alpha() > 0
         || s.layers.is_some()
         || s.shadows.is_some()
@@ -1129,6 +1315,20 @@ impl Pass<'_> {
         raised.extend(fixed);
         raised.sort_by_key(|r| r.z);
         let split = raised.partition_point(|r| r.z < 0);
+        // Whatever lies below a film cannot be seen.
+        let seen = |r: &Raised| {
+            let is_plain = r.opacity >= 1.0 && r.round.is_none() && r.clip.intersect(clip) == clip;
+            is_plain && self.film_covers(r.frag, r.x, r.y, clip, r.flat)
+        };
+        if !self.stencil
+            && let Some(top) = raised.iter().rposition(seen)
+        {
+            for r in &raised[top..] {
+                self.raise(canvas, r);
+            }
+            canvas.clip = clip;
+            return;
+        }
         if split > 0 {
             // Below the content but above this element's own background.
             self.own(canvas, f, x, y, opacity * f.style.opacity);
@@ -1144,13 +1344,86 @@ impl Pass<'_> {
         canvas.clip = clip;
     }
 
+    /// Whether a film in this box hides all that lies below, in all of `clip`.
+    /// `flat`: raised boxes in it are painted at another time.
+    fn film_covers(&self, f: &Fragment, x: f32, y: f32, clip: Rect, flat: bool) -> bool {
+        let s = &f.style;
+        let is_box = f.is_box();
+        if clip.is_empty() || !self.visible(f, x, y, clip) {
+            return false;
+        }
+        if is_box && (s.opacity < 1.0 || s.blend != Blend::Normal || has_effects(f)) {
+            return false;
+        }
+        let rect = self.rect(f, x, y);
+        let round = || f.style.radius.iter().any(|r| r.resolve(f.w) > 0.0);
+        if let FragmentKind::Image(data, place) = &f.kind {
+            return !s.hidden
+                && !round()
+                && self
+                    .film_place(f, data, place, x, y)
+                    .is_some_and(|(r, t, _)| r.intersect(t).intersect(clip) == clip);
+        }
+        if is_box && s.clip && (round() || self.padding_rect(f, rect).intersect(clip) != clip) {
+            return false;
+        }
+        let pass = self.inside(f, rect);
+        f.children.iter().filter(|c| !(flat && is_raised(&c.frag))).any(|c| {
+            let (cx, cy) = f.place(c, (x, y), self.scale, pass.port, self.scrolls);
+            pass.film_covers(&c.frag, cx, cy, clip, flat)
+        })
+    }
+
+    /// How far around `clip` the picture has to be known because of boxes that
+    /// blur what is below. No `clip`: such a box may be anywhere.
+    fn reach(&self, f: &Fragment, (x, y): (f32, f32), clip: Option<Rect>) -> i32 {
+        if !f.glass || clip.is_some_and(|c| !self.visible(f, x, y, c) || self.film_covers(f, x, y, c, false)) {
+            return 0;
+        }
+        let rect = self.rect(f, x, y);
+        let clip = clip.filter(|_| !(f.is_box() && has_effects(f)));
+        let is_here = f.is_box() && clip.is_none_or(|c| !c.intersect(rect).is_empty());
+        let own = if is_here { blur_reach(f, self.scale) } else { 0 };
+        let pass = self.inside(f, rect);
+        let inner = f.children.iter().filter(|c| c.frag.glass).map(|c| {
+            let at = f.place(c, (x, y), self.scale, pass.port, self.scrolls);
+            pass.reach(&c.frag, at, clip)
+        });
+        inner.fold(own, i32::max)
+    }
+
+    /// The box of a film, where its picture is, and whether nothing else is
+    /// painted there. `None` if there is no picture.
+    fn film_place(
+        &self,
+        f: &Fragment,
+        data: &ImageData,
+        place: &[f32; 4],
+        x: f32,
+        y: f32,
+    ) -> Option<(Rect, Rect, bool)> {
+        let surface = data.surface()?;
+        surface.picture().filter(|_| surface.poster().is_none())?;
+        let [ix, iy, iw, ih] = *place;
+        let r = Rect {
+            x0: (x + ix * self.scale).snap().px(),
+            y0: (y + iy * self.scale).snap().px(),
+            x1: (x + (ix + iw) * self.scale).snap().px(),
+            y1: (y + (iy + ih) * self.scale).snap().px(),
+        };
+        let alone = surface.said().is_empty() && !surface.bar().is_some_and(|b| b.shown);
+        Some((r, fit_object(&f.style, (data.width as f32, data.height as f32), r, self.scale), alone))
+    }
+
     fn raise(&self, canvas: &mut Canvas, r: &Raised) {
         let s = &r.frag.style;
         if r.opacity * s.opacity <= 0.0 {
             return;
         }
         if !self.stencil && r.frag.is_box() {
-            if s.backdrop.is_some() {
+            let is_plain = r.opacity >= 1.0 && r.round.is_none() && r.clip.intersect(canvas.clip) == canvas.clip;
+            let is_hidden = || is_plain && self.film_covers(r.frag, r.x, r.y, canvas.clip, r.flat);
+            if s.backdrop.is_some() && !is_hidden() {
                 self.glass(canvas, r);
             }
             if s.blend != Blend::Normal {
@@ -1171,13 +1444,28 @@ impl Pass<'_> {
         };
         let rect = self.rect(f, r.x + moved.0, r.y + moved.1);
         let inside = Rect::new(0, 0, canvas.width, canvas.height);
-        let old = canvas.clip;
-        let area = rect.intersect(inside).intersect(r.clip);
-        if area.is_empty() || area.intersect(old).is_empty() {
+        // The boxes around may cut something off, but what lies below there still
+        // has a part in it.
+        let (old, whole) = (canvas.clip, rect.intersect(inside));
+        let mut area = whole.intersect(old);
+        if area.intersect(r.clip).is_empty() {
             return;
         }
-        canvas.glass.push(area);
-        let area = area.intersect(old);
+        let over_film = canvas.films.iter().any(|f| !f.intersect(whole).is_empty());
+        canvas.glass.push(Glass { node: f.node, area: whole, reach: blur_reach(f, k), over_film });
+        // Strong blurs work with squares, which should be the same each time.
+        let blurs = f.style.backdrop.iter().flat_map(|l| l.iter()).filter_map(|b| match b {
+            Filter::Blur(v) => Some(blur_step(v * k) as i32),
+            _ => None,
+        });
+        let step = blurs.max().unwrap_or(1);
+        area.x0 += (whole.x0 - area.x0).rem_euclid(step);
+        area.y0 += (whole.y0 - area.y0).rem_euclid(step);
+        if area.is_empty() {
+            return;
+        }
+        let radii = self.radii(f);
+        let frame = radii.iter().any(|r| *r > 0.0).then_some((rect, radii));
         let (w, h) = (area.x1 - area.x0, area.y1 - area.y0);
         let solid = if canvas.layer { 0 } else { 0xFF00_0000 };
         let mut pixels = Vec::with_capacity(w as usize * h as usize);
@@ -1191,9 +1479,9 @@ impl Pass<'_> {
                 other => pixels::recolor(&mut b, other),
             }
         }
-        let radii = self.radii(f);
-        let frame = radii.iter().any(|r| *r > 0.0).then_some((rect, radii));
+        canvas.clip = area.intersect(r.clip);
         canvas.bitmap(&b, area.x0, area.y0, frame, r.opacity * f.style.opacity);
+        canvas.clip = old;
     }
 
     /// Paints a box whose colours are mixed with those below.
@@ -1224,13 +1512,17 @@ impl Pass<'_> {
             pass.raise_plainly(c, &moved);
         });
         let is_layer = canvas.layer;
-        let apart = |p: u32| [16, 8, 0, 24].map(|s| (p >> s & 255) as f32 / 255.0);
+        let (solid, mask) = if is_layer { (0, u32::MAX) } else { (0xFF00_0000, 0x00FF_FFFF) };
         for (y, from) in (area.y0..).zip(l.pixels.chunks_exact(l.width.max(1) as usize)) {
-            for (to, s) in canvas.row(y, area.x0, area.x1).iter_mut().zip(from).filter(|(_, s)| **s != 0) {
-                let below = if is_layer { *to } else { *to | 0xFF00_0000 };
-                let c = pixels::mix(apart(below), apart(*s), f.style.blend);
-                let [r, g, b, a] = c.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32);
-                *to = if is_layer { a << 24 } else { 0 } | r << 16 | g << 8 | b;
+            let row = canvas.row(y, area.x0, area.x1);
+            // One loop for each of the most common ones is many times faster.
+            match f.style.blend {
+                Blend::Lighten => mix_row(row, from, solid, mask, |a, b| mixed(a, b, Blend::Lighten)),
+                Blend::Multiply => mix_row(row, from, solid, mask, |a, b| mixed(a, b, Blend::Multiply)),
+                Blend::Screen => mix_row(row, from, solid, mask, |a, b| mixed(a, b, Blend::Screen)),
+                Blend::Overlay => mix_row(row, from, solid, mask, |a, b| mixed(a, b, Blend::Overlay)),
+                Blend::Color => mix_row(row, from, solid, mask, |a, b| mixed(a, b, Blend::Color)),
+                how => mix_row(row, from, solid, mask, |a, b| mixed(a, b, how)),
             }
         }
     }
@@ -1242,7 +1534,7 @@ impl Pass<'_> {
         if r.flat {
             pass.flow(canvas, r.frag, r.x, r.y, r.opacity, true);
         } else if has_effects(r.frag) && !self.stencil {
-            pass.with_effects(canvas, r);
+            pass.kept_effects(canvas, r);
         } else if is_piled(r.frag) && !self.stencil {
             pass.faded(canvas, r.frag, (r.x, r.y), r.opacity);
         } else {
@@ -1277,12 +1569,97 @@ impl Pass<'_> {
         });
         canvas.bitmap(&l, area.x0, area.y0, None, opacity * own);
         canvas.films.extend(seen.films.into_iter().map(|r| r.moved(area.x0, area.y0)));
-        canvas.glass.extend(seen.glass.into_iter().map(|r| r.moved(area.x0, area.y0)));
+        canvas.glass.extend(seen.glass.into_iter().map(|g| Glass { area: g.area.moved(area.x0, area.y0), ..g }));
         for p in seen.frames {
             let (clip, area) = (p.clip.moved(area.x0, area.y0), p.area.moved(area.x0, area.y0));
             let below = if p.remote.is_some() { canvas.open(clip, true) } else { None };
             canvas.frames.push(Place { below, clip, area, ..p });
         }
+    }
+
+    /// The same as `with_effects`, with a picture from the last time if nothing
+    /// has changed in the box.
+    fn kept_effects(&self, canvas: &mut Canvas, r: &Raised) {
+        let Some(stash) = self.stash else { return self.with_effects(canvas, r) };
+        let (f, k) = (r.frag, self.scale);
+        let part = (r.x - r.x.floor(), r.y - r.y.floor());
+        let near = |a: f32, b: f32| (a - b).abs() < 0.004;
+        let same = |o: &Kept| {
+            Arc::ptr_eq(&o.frag, f)
+                && Arc::ptr_eq(&o.images, &self.layout.images)
+                && o.scale == k
+                && near(o.part.0, part.0)
+                && near(o.part.1, part.1)
+        };
+        let mut all = stash.lock();
+        let round = all.round;
+        let Some(kept) = all.all.iter_mut().find(|o| same(o)) else {
+            drop(all);
+            let start = Instant::now();
+            self.with_effects(canvas, r);
+            if start.elapsed() >= stash.least && self.is_steady(f) {
+                let mut all = stash.lock();
+                if !all.all.iter().any(same) {
+                    let (frag, images, bitmap) = (f.clone(), self.layout.images.clone(), Arc::default());
+                    all.all.push(Kept { frag, images, scale: k, part, first: round, last: round, bitmap });
+                }
+            }
+            return;
+        };
+        kept.last = round;
+        let bitmap = kept.bitmap.clone();
+        // Many things are painted only once.
+        let is_new = kept.first == round && bitmap.get().is_none();
+        drop(all);
+        let glow = f.style.filter_reach();
+        let ink = f.outer_ink();
+        let area = Rect {
+            x0: (part.0 + (ink[0] - glow) * k).floor().px() - 1,
+            y0: (part.1 + (ink[1] - glow) * k).floor().px() - 1,
+            x1: (part.0 + (ink[2] + glow) * k).ceil().px() + 1,
+            y1: (part.1 + (ink[3] + glow) * k).ceil().px() + 1,
+        };
+        let size = i64::from(area.x1 - area.x0) * i64::from(area.y1 - area.y0);
+        let settled = self.images.settled();
+        if is_new || settled.is_none() || size > 2 * i64::from(canvas.width) * i64::from(canvas.height) {
+            return self.with_effects(canvas, r);
+        }
+        let made = bitmap.get_or_init(|| {
+            let (dx, dy) = (area.x0 as f32, area.y0 as f32);
+            let pass = Pass { stash: None, port: (f32::MIN, f32::MAX), window: (0.0, 0.0), ..*self };
+            let b = layer(area, |c| {
+                let (x, y) = (part.0 - dx, part.1 - dy);
+                pass.with_effects(c, &Raised { x, y, opacity: 1.0, clip: c.clip, round: None, ..*r });
+            });
+            // Without a picture that has just been asked for it is not worth much.
+            (self.images.settled() == settled).then_some(b)
+        });
+        match made {
+            Some(b) => {
+                let (x, y) = (r.x.floor().px() + area.x0, r.y.floor().px() + area.y0);
+                canvas.bitmap(b, x, y, None, r.opacity);
+            }
+            None => {
+                stash.lock().all.retain(|o| !Arc::ptr_eq(&o.bitmap, &bitmap));
+                self.with_effects(canvas, r);
+            }
+        }
+    }
+
+    /// Whether it looks the same each time, wherever it is.
+    fn is_steady(&self, f: &Fragment) -> bool {
+        if f.glass || f.still || f.sticks || f.is_box() && f.style.moves {
+            return false;
+        }
+        let is_still = |l: &Arc<Layers>| {
+            !l.images.iter().any(|i| match i {
+                background::Image::Url(u) => self.layout.images.get(u).is_some_and(|d| d.is_live()),
+                _ => false,
+            })
+        };
+        !matches!(&f.kind, FragmentKind::Image(d, _) if d.is_live())
+            && f.style.layers.iter().chain(&f.style.mask).all(is_still)
+            && f.children.iter().all(|c| self.is_steady(&c.frag))
     }
 
     /// Paints a box that is transformed, filtered, clipped or masked.
@@ -1697,7 +2074,10 @@ impl Pass<'_> {
                 }
                 let t = fit_object(&f.style, (data.width as f32, data.height as f32), r, self.scale);
                 if let Some(surface) = data.surface() {
-                    canvas.films.push(r.intersect(canvas.clip));
+                    // Only the picture changes, not what is around it.
+                    let place = self.film_place(f, data, &[*ix, *iy, *iw, *ih], x, y);
+                    let changes = place.filter(|p| p.2).map_or(r, |p| p.1.intersect(r));
+                    canvas.films.push(changes.intersect(canvas.clip));
                     if let Some(b) = surface.poster() {
                         let t = fit_object(&f.style, (b.width as f32, b.height as f32), r, self.scale);
                         let size = |v: i32| v.max(0) as u32;
@@ -1840,6 +2220,7 @@ impl Pass<'_> {
                     layout: &shot.layout,
                     scale: self.scale,
                     scrolls: &shot.scrolls,
+                    stash: None,
                 };
                 canvas.depth += 1;
                 if opacity < 1.0 {

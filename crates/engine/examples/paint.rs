@@ -70,7 +70,7 @@ fn main() {
         };
         let scrolls = Default::default();
         let (fonts, images, layout) = (&engine.fonts, &engine.images, &v.layout);
-        let painter = Painter { fonts, images, layout, scale: 1.0, scrolls: &scrolls };
+        let painter = Painter { fonts, images, layout, scale: 1.0, scrolls: &scrolls, stash: None };
         let mut pixels = vec![0; (SIZE.0 * SIZE.1) as usize];
         let mut show = |name: &str, clip: Rect| {
             let mut times: Vec<f64> = Vec::new();

@@ -5,7 +5,7 @@ use super::{Child, Fragment, FragmentKind, Layout, Scrolls, left_of};
 use crate::dom::NodeId;
 use crate::fast::HashMap;
 use crate::image::ImageData;
-use crate::paint::{Parts, Rect, has_effects};
+use crate::paint::{Parts, Rect, has_effects, is_decorated};
 use crate::style::ComputedStyle;
 use std::sync::Arc;
 
@@ -85,6 +85,21 @@ pub fn difference(old: &Layout, new: &Layout, scroll: f32, scale: f32, scrolls: 
     Some(w.parts)
 }
 
+/// Whether there is anything to see of it. Many pages have empty boxes as
+/// large as the window over everything.
+fn paints(f: &Fragment) -> bool {
+    let s = &f.style;
+    if f.is_box() && s.opacity <= 0.0 {
+        return false;
+    }
+    let own = match f.kind {
+        FragmentKind::Anonymous => false,
+        FragmentKind::Box => is_decorated(s) || s.backdrop.is_some() || s.moves || has_effects(f),
+        FragmentKind::Text { .. } | FragmentKind::Image(..) => true,
+    };
+    own || f.children.iter().any(|c| paints(&c.frag))
+}
+
 fn has_film(f: &Fragment) -> bool {
     matches!(&f.kind, FragmentKind::Image(d, _) if d.surface().is_some())
         || f.children.iter().any(|c| has_film(&c.frag))
@@ -160,6 +175,9 @@ pub fn place_of(layout: &Layout, node: NodeId, scroll: f32, scale: f32, scrolls:
 
 impl Walk<'_> {
     fn add(&mut self, f: &Fragment, at: Place) {
+        if !paints(f) {
+            return;
+        }
         self.film |= has_film(f);
         let (i, k) = (f.outer_ink(), self.scale);
         // Glyphs reach a bit out of their boxes.

@@ -106,6 +106,11 @@ impl ImageData {
         ImageData { hurry, ..self }
     }
 
+    /// Whether its pixels may change.
+    pub fn is_live(&self) -> bool {
+        self.live.is_some()
+    }
+
     /// A drawing, empty at first.
     pub fn live(width: u32, height: u32) -> ImageData {
         let live = Some(Live::default());
@@ -351,6 +356,8 @@ struct State {
     pending: HashSet<Key>,
     queue: Vec<(Key, Arc<ImageData>)>,
     workers: usize,
+    /// How many bitmaps have come so far.
+    come: u64,
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -409,6 +416,12 @@ impl ImageCache {
         let mut s = self.lock();
         s.entries = Default::default();
         s.bytes = 0;
+    }
+
+    /// How many bitmaps have come so far, if none is on its way.
+    pub fn settled(&self) -> Option<u64> {
+        let s = self.lock();
+        s.pending.is_empty().then_some(s.come)
     }
 
     pub fn stats(&self) -> (usize, usize) {
@@ -499,6 +512,7 @@ impl ImageCache {
     fn insert(&self, image: &Arc<ImageData>, key: Key, bitmap: Option<Arc<Bitmap>>) {
         let mut s = self.lock();
         s.pending.remove(&key);
+        s.come += 1;
         s.bytes += bitmap.as_ref().map_or(0, |b| b.pixels.len() * 4);
         s.clock += 1;
         let last_used = s.clock;
