@@ -84,6 +84,30 @@ impl Vars {
     }
 }
 
+/// A line around a box that takes no room.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Outline {
+    pub width: f32,
+    pub style: BorderStyle,
+    /// The way the browser shows what has the focus.
+    pub is_auto: bool,
+    pub color: Option<Color>,
+    pub offset: f32,
+}
+
+impl Default for Outline {
+    fn default() -> Outline {
+        Outline { width: 3.0, style: BorderStyle::None, is_auto: false, color: None, offset: 0.0 }
+    }
+}
+
+impl Outline {
+    /// How far it reaches out of the box.
+    pub fn reach(&self) -> f32 {
+        if self.style == BorderStyle::None { 0.0 } else { (self.offset + self.width.max(3.0)).max(0.0) }
+    }
+}
+
 /// All computed values of one element. Identical siblings share one instance.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComputedStyle {
@@ -117,6 +141,8 @@ pub struct ComputedStyle {
     pub unselectable: bool,
     pub border_collapse: bool,
     pub border_spacing: f32,
+    pub text_shadows: Option<Arc<[Shadow]>>,
+    pub pointer: Pointer,
     /// Colours of the lines drawn by this element and its ancestors.
     pub underline_color: Option<Color>,
     pub strike_color: Option<Color>,
@@ -140,6 +166,7 @@ pub struct ComputedStyle {
     /// The user may scroll the clipped content.
     pub scroll: bool,
     pub shadows: Option<Arc<[Shadow]>>,
+    pub outline: Option<Arc<Outline>>,
     pub filter: Option<Arc<[Filter]>>,
     pub transform: Option<Arc<Transform>>,
     pub motion: Option<Arc<Motion>>,
@@ -231,6 +258,8 @@ impl ComputedStyle {
                 unselectable: false,
                 border_collapse: false,
                 border_spacing: 0.0,
+                text_shadows: None,
+                pointer: "auto",
                 underline_color: None,
                 strike_color: None,
                 vars: Arc::default(),
@@ -246,6 +275,7 @@ impl ComputedStyle {
                 line_clamp: None,
                 scroll: false,
                 shadows: None,
+                outline: None,
                 filter: None,
                 transform: None,
                 motion: None,
@@ -330,6 +360,8 @@ impl ComputedStyle {
             unselectable: self.unselectable,
             border_collapse: self.border_collapse,
             border_spacing: self.border_spacing,
+            text_shadows: self.text_shadows.clone(),
+            pointer: self.pointer,
             underline_color: self.underline_color,
             strike_color: self.strike_color,
             vars: self.vars.clone(),
@@ -369,6 +401,8 @@ impl ComputedStyle {
                 | "-webkit-user-select"
                 | "border-collapse"
                 | "border-spacing"
+                | "text-shadow"
+                | "cursor"
         );
         self.asks_parent |= !inherited && matches!(wide, Wide::Inherit);
         let src: &ComputedStyle = match wide {
@@ -407,6 +441,9 @@ impl ComputedStyle {
             "box-sizing" => copy!(border_box),
             "overflow-x" => copy!(clip, scroll),
             "box-shadow" => copy!(shadows),
+            "text-shadow" => copy!(text_shadows),
+            "cursor" => copy!(pointer),
+            "outline" => copy!(outline),
             "filter" => copy!(filter),
             "transform" => copy!(transform),
             "clip-path" => copy!(clip_path),
@@ -510,8 +547,10 @@ impl ComputedStyle {
     /// How far shadows and blurs reach out of the box.
     pub fn glow(&self) -> f32 {
         let shadows = self.shadows.iter().flat_map(|s| s.iter()).filter(|s| !s.inset).map(shadow_reach);
+        let texts = self.text_shadows.iter().flat_map(|s| s.iter()).map(shadow_reach);
+        let line = self.outline.as_ref().map_or(0.0, |o| o.reach());
         // Beyond this nothing is visible, but layers would need the room.
-        (shadows.fold(0.0, f32::max) + self.filter_reach()).min(2000.0)
+        (shadows.chain(texts).fold(line, f32::max) + self.filter_reach()).min(2000.0)
     }
 
     /// How far filters carry pixels.

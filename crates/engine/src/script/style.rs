@@ -615,7 +615,23 @@ fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
         "visibility" => if s.hidden { "hidden" } else { "visible" }.into(),
         "opacity" => number(s.opacity),
         "z-index" => s.z_index.map_or("auto".into(), |z| z.to_string()),
-        "color" | "fill" | "stroke" | "caret-color" | "outline-color" => color(s.color),
+        "color" | "fill" | "stroke" | "caret-color" => color(s.color),
+        "outline-color" => color(s.outline.as_ref().and_then(|o| o.color).unwrap_or(s.color)),
+        "outline-style" => match &s.outline {
+            Some(o) if o.is_auto => "auto",
+            Some(o) => o.style.text(),
+            None => "none",
+        }
+        .into(),
+        "outline-width" => px(s.outline.as_ref().map_or(3.0, |o| o.width)),
+        "outline-offset" => px(s.outline.as_ref().map_or(0.0, |o| o.offset)),
+        "cursor" => s.pointer.into(),
+        "text-shadow" if s.text_shadows.is_some() => {
+            let all = s.text_shadows.iter().flat_map(|l| l.iter());
+            let one =
+                |x: &Shadow| format!("{} {} {} {}", color(x.color.unwrap_or(s.color)), px(x.x), px(x.y), px(x.blur));
+            all.map(one).collect::<Vec<_>>().join(", ")
+        }
         "background-color" => color(s.background_color()),
         "background-image" => {
             let url = s.layers.iter().flat_map(|l| l.urls()).next();
@@ -729,7 +745,7 @@ fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
         "border-top-right-radius" => lp(&s.radius[1]),
         "border-bottom-right-radius" => lp(&s.radius[2]),
         "border-bottom-left-radius" => lp(&s.radius[3]),
-        "cursor" | "table-layout" | "clip" => "auto".into(),
+        "table-layout" | "clip" => "auto".into(),
         "pointer-events" => if s.untouchable { "none" } else { "auto" }.into(),
         "user-select" | "-webkit-user-select" => if s.unselectable { "none" } else { "auto" }.into(),
         "touch-action" => "auto".into(),

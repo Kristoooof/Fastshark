@@ -78,7 +78,9 @@ video { object-fit: contain }
 video:fullscreen { background: black }
 details:not([open])::details-content { content-visibility: hidden }
 summary { display: list-item }
-input:focus, textarea:focus, select:focus { box-shadow: 0 0 0 2px #0075ff }
+*:focus-visible { outline: auto 1px -webkit-focus-ring-color }
+input, textarea { cursor: text }
+a:any-link { cursor: pointer }
 /* Scripts run here, whatever the page thinks. */
 noscript { display: none !important }
 slot { display: contents }

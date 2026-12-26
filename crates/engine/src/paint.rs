@@ -6,7 +6,7 @@
 use crate::crew::Crew;
 use crate::css::background::{self, Composite, Extent, Gradient, Layers, Shape};
 use crate::css::color::Color;
-use crate::css::effects::{self, Clip, Filter, Matrix};
+use crate::css::effects::{self, Clip, Filter, Matrix, Shadow};
 use crate::css::property::{BorderStyle, Float, ObjectFit, Position};
 use crate::css::values::Lp;
 use crate::effects as pixels;
@@ -1289,11 +1289,87 @@ impl Pass<'_> {
                 pass.flow(canvas, &c.frag, cx, cy, opacity, true);
             }
         }
+        // Over the neighbours, too.
+        for c in f.children.iter().filter(|c| c.frag.style.outline.is_some() && !is_raised(&c.frag)) {
+            let (cx, cy) = f.place(c, (x, y), self.scale, pass.port, self.scrolls);
+            self.outline(canvas, &c.frag, cx, cy, opacity);
+        }
+        if f.style.outline.is_some() && is_raised(f) {
+            let inner = std::mem::replace(&mut canvas.clip, old);
+            self.outline(canvas, f, x, y, opacity);
+            canvas.clip = inner;
+        }
         if is_box && f.style.scroll && !self.stencil {
             self.scroll_bar(canvas, f, rect);
         }
         restore_corners(canvas, corners);
         canvas.clip = old;
+    }
+
+    fn text_shadow(
+        &self,
+        canvas: &mut Canvas,
+        f: &Fragment,
+        words: &[(f32, std::sync::Arc<Shaped>)],
+        s: &Shadow,
+        (x, y, base): (f32, f32, f32),
+        opacity: f32,
+    ) {
+        let k = self.scale;
+        let color = s.color.unwrap_or(f.style.color).with_opacity(opacity);
+        let (x, y, base) = (x + s.x * k, y + s.y * k, base + s.y * k);
+        if s.blur <= 0.0 {
+            words.iter().for_each(|(wx, w)| canvas.text(self.fonts, w, x + wx * k, base, k, color));
+            return;
+        }
+        let sigma = s.blur * k / 2.0;
+        // Letters may reach out of their line.
+        let slack = (sigma * 3.0 + f.style.font_size * k * 0.5).ceil().px();
+        let whole = Rect::new(x.floor().px(), y.floor().px(), (f.w * k).ceil().px() + 1, (f.h * k).ceil().px() + 1);
+        let whole = Rect { x0: whole.x0 - slack, y0: whole.y0 - slack, x1: whole.x1 + slack, y1: whole.y1 + slack };
+        let c = canvas.clip;
+        let near = Rect { x0: c.x0 - slack, y0: c.y0 - slack, x1: c.x1 + slack, y1: c.y1 + slack };
+        let area = whole.intersect(near);
+        if area.is_empty() || whole.intersect(c).is_empty() {
+            return;
+        }
+        let (dx, dy) = (area.x0 as f32, area.y0 as f32);
+        let mut l = layer(area, |c| {
+            words.iter().for_each(|(wx, w)| c.text(self.fonts, w, x - dx + wx * k, base - dy, k, color));
+        });
+        pixels::blur(&mut l, sigma);
+        canvas.bitmap(&l, area.x0, area.y0, None, 1.0);
+    }
+
+    fn outline(&self, canvas: &mut Canvas, f: &Fragment, x: f32, y: f32, opacity: f32) {
+        let s = &f.style;
+        let Some(o) = s.outline.as_ref().filter(|o| o.style != BorderStyle::None && o.width > 0.0) else { return };
+        if s.hidden || !f.is_box() || self.stencil {
+            return;
+        }
+        let opacity = opacity * s.opacity;
+        let r = self.rect(f, x, y);
+        let grown = |by: i32| Rect { x0: r.x0 - by, y0: r.y0 - by, x1: r.x1 + by, y1: r.y1 + by };
+        let radii = self.radii(f);
+        let round = |by: i32| radii.map(|v| if v > 0.5 { (v + by as f32).max(0.0) } else { 0.0 });
+        let offset = (o.offset * self.scale).round().px();
+        if o.is_auto {
+            // Can be seen on anything: a dark line and a light one.
+            let w = self.scale.round().max(1.0).px();
+            let radii = |by: i32| radii.map(|v| v.max(2.0 * self.scale) + by as f32);
+            for (from, to, c) in [(0, 2 * w, o.color.unwrap_or(Color(0xFF10_1010))), (2 * w, 3 * w, Color::WHITE)] {
+                let (inner, outer) = (offset - w + from, offset - w + to);
+                let hole = Some((grown(inner), radii(inner)));
+                canvas.fill_rounded(grown(outer), radii(outer), hole, Ink::Flat(c.with_opacity(opacity)));
+            }
+            return;
+        }
+        let w = (o.width.floor().max(1.0) * self.scale).round().max(1.0).px();
+        let c = o.color.unwrap_or(s.color).with_opacity(opacity);
+        let inner = grown(offset);
+        if inner.x1 >= inner.x0 && inner.y1 >= inner.y0 {
+            canvas.frame(grown(offset + w), round(offset + w), w, o.style, c);
+        }
     }
 
     /// A thin bar that shows how far an inner box is scrolled.
@@ -1375,6 +1451,11 @@ impl Pass<'_> {
                 let s = &f.style;
                 let c = if self.stencil { Color::BLACK } else { s.color.with_opacity(opacity) };
                 let base = y + baseline * self.scale;
+                if let Some(l) = s.text_shadows.as_ref().filter(|_| !self.stencil) {
+                    for shadow in l.iter().rev() {
+                        self.text_shadow(canvas, f, words, shadow, (x, y, base), opacity);
+                    }
+                }
                 for (wx, shaped) in words {
                     canvas.text(self.fonts, shaped, x + wx * self.scale, base, self.scale, c);
                 }
@@ -1640,6 +1721,14 @@ impl Pass<'_> {
             };
             if dark { c.mix(Color(c.0 & 0xFF00_0000), 0.33) } else { c }
         };
+        let style = s.border_style[0];
+        if matches!(style, BorderStyle::Dashed | BorderStyle::Dotted | BorderStyle::Double)
+            && s.border_style == [style; 4]
+            && widths == [widths[0]; 4]
+            && s.border_color == [s.border_color[0]; 4]
+        {
+            return canvas.frame(r, radii, widths[0], style, color(0));
+        }
         let inner = Rect { x0: r.x0 + widths[3], y0: r.y0 + widths[0], x1: r.x1 - widths[1], y1: r.y1 - widths[2] };
         if round {
             let shrink = |i: usize, a: i32, b: i32| (radii[i] - a.max(b) as f32).max(0.0);
@@ -1671,44 +1760,165 @@ impl Pass<'_> {
             canvas.mitred(r, inner, widths, colors);
             return;
         }
-        let strips = [
-            Rect { y1: inner.y0, ..r },
-            Rect { x0: inner.x1, y0: inner.y0, y1: inner.y1, ..r },
-            Rect { y0: inner.y1, ..r },
-            Rect { x1: inner.x0, y0: inner.y0, y1: inner.y1, ..r },
-        ];
-        for (i, strip) in strips.into_iter().enumerate() {
+        for (i, strip) in strips(r, inner).into_iter().enumerate() {
             let (w, c) = (widths[i], color(i));
             if w == 0 || c.alpha() == 0 {
                 continue;
             }
-            let horizontal = i == 0 || i == 2;
-            match s.border_style[i] {
-                BorderStyle::Dashed | BorderStyle::Dotted => {
-                    let on = if s.border_style[i] == BorderStyle::Dotted { w } else { w * 3 };
-                    let (a, b) = if horizontal { (strip.x0, strip.x1) } else { (strip.y0, strip.y1) };
-                    for p in (a..b).step_by((on * 2) as usize) {
-                        let end = (p + on).min(b);
-                        let dash = if horizontal {
-                            Rect { x0: p, x1: end, ..strip }
-                        } else {
-                            Rect { y0: p, y1: end, ..strip }
-                        };
-                        canvas.fill(dash, c);
+            let strip = match s.border_style[i] {
+                BorderStyle::Dashed | BorderStyle::Dotted if i % 2 == 1 => Rect { y0: r.y0, y1: r.y1, ..strip },
+                _ => strip,
+            };
+            canvas.edge(strip, i % 2 == 0, w, s.border_style[i], c);
+        }
+    }
+}
+
+/// The four sides between two rectangles: top, right, bottom and left.
+fn strips(r: Rect, inner: Rect) -> [Rect; 4] {
+    [
+        Rect { y1: inner.y0, ..r },
+        Rect { x0: inner.x1, y0: inner.y0, y1: inner.y1, ..r },
+        Rect { y0: inner.y1, ..r },
+        Rect { x1: inner.x0, y0: inner.y0, y1: inner.y1, ..r },
+    ]
+}
+
+/// How long dashes and the gaps between them are, so that they come out even.
+/// For dots the first is nothing.
+fn rhythm(style: BorderStyle, w: f32, length: f32, closed: bool) -> (f32, f32) {
+    // Thin dots are short dashes.
+    let (dash, gap) = match style {
+        BorderStyle::Dotted => (w, w),
+        _ if w < 3.0 => (3.0 * w, 2.0 * w),
+        _ => (2.0 * w, w),
+    };
+    let few = ((if closed { length } else { length + gap }) / (dash + gap)).floor();
+    let gap_for = |n: f32| (length - n * dash) / if closed { n } else { n - 1.0 };
+    let (wide, tight) = (gap_for(few), gap_for(few + 1.0));
+    let gap = if tight <= 0.0 || (wide - gap).abs() < (tight - gap).abs() { wide } else { tight };
+    (dash, if gap.is_finite() { gap.max(0.0) } else { length })
+}
+
+impl Canvas<'_> {
+    /// One side of a frame.
+    fn edge(&mut self, strip: Rect, horizontal: bool, w: i32, style: BorderStyle, c: Color) {
+        match style {
+            BorderStyle::Dashed | BorderStyle::Dotted => {
+                let (a, b) = if horizontal { (strip.x0, strip.x1) } else { (strip.y0, strip.y1) };
+                let (dash, gap) = rhythm(style, w as f32, (b - a) as f32, false);
+                let step = (dash + gap).max(1.0);
+                // Only those that can be seen: lines may be very long.
+                let seen = if horizontal { (self.clip.x0, self.clip.x1) } else { (self.clip.y0, self.clip.y1) };
+                let first = (((seen.0 - a) as f32 / step).floor() - 1.0).max(0.0) as i32;
+                for i in first.. {
+                    let p = a + (i as f32 * step).round().px();
+                    if p >= b.min(seen.1) {
+                        break;
+                    }
+                    let end = (p + dash.round().px()).min(b);
+                    let dash =
+                        if horizontal { Rect { x0: p, x1: end, ..strip } } else { Rect { y0: p, y1: end, ..strip } };
+                    if style == BorderStyle::Dotted && w > 3 {
+                        self.fill_round(dash, w as f32 / 2.0, c);
+                    } else {
+                        self.fill(dash, c);
                     }
                 }
-                BorderStyle::Double if w >= 3 => {
-                    let t = w / 3;
-                    let (a, b) = if horizontal {
-                        (Rect { y1: strip.y0 + t, ..strip }, Rect { y0: strip.y1 - t, ..strip })
-                    } else {
-                        (Rect { x1: strip.x0 + t, ..strip }, Rect { x0: strip.x1 - t, ..strip })
-                    };
-                    canvas.fill(a, c);
-                    canvas.fill(b, c);
-                }
-                _ => canvas.fill(strip, c),
             }
+            BorderStyle::Double if w >= 3 => {
+                let t = (w as f32 / 3.0).round().px();
+                let (a, b) = if horizontal {
+                    (Rect { y1: strip.y0 + t, ..strip }, Rect { y0: strip.y1 - t, ..strip })
+                } else {
+                    (Rect { x1: strip.x0 + t, ..strip }, Rect { x0: strip.x1 - t, ..strip })
+                };
+                self.fill(a, c);
+                self.fill(b, c);
+            }
+            _ => self.fill(strip, c),
+        }
+    }
+
+    /// A frame that is the same on all sides, `w` wide.
+    fn frame(&mut self, r: Rect, radii: [f32; 4], w: i32, style: BorderStyle, c: Color) {
+        let shrunk = |by: i32| Rect { x0: r.x0 + by, y0: r.y0 + by, x1: r.x1 - by, y1: r.y1 - by };
+        let less = |by: f32| radii.map(|v| (v - by).max(0.0));
+        let round = radii.iter().any(|v| *v > 0.5);
+        match style {
+            BorderStyle::Double if w >= 3 => {
+                let t = (w as f32 / 3.0).round().px();
+                for (from, to) in [(0, t), (w - t, w)] {
+                    let hole = Some((shrunk(to), less(to as f32)));
+                    self.fill_rounded(shrunk(from), less(from as f32), hole, Ink::Flat(c));
+                }
+            }
+            BorderStyle::Dashed | BorderStyle::Dotted if !round => {
+                let sides = [
+                    Rect { y1: r.y0 + w, ..r },
+                    Rect { x0: r.x1 - w, ..r },
+                    Rect { y0: r.y1 - w, ..r },
+                    Rect { x1: r.x0 + w, ..r },
+                ];
+                sides.into_iter().enumerate().for_each(|(i, s)| self.edge(s, i % 2 == 0, w, style, c));
+            }
+            BorderStyle::Dashed | BorderStyle::Dotted => {
+                // Along the middle of the line, clockwise from the end of the
+                // first corner.
+                let half = w as f32 / 2.0;
+                let [x0, y0, x1, y1] = [r.x0 as f32 + half, r.y0 as f32 + half, r.x1 as f32 - half, r.y1 as f32 - half];
+                let [a, b, c1, d] = less(half);
+                let quarter = std::f32::consts::FRAC_PI_2;
+                let lengths = [
+                    x1 - x0 - a - b,
+                    b * quarter,
+                    y1 - y0 - b - c1,
+                    c1 * quarter,
+                    x1 - x0 - c1 - d,
+                    d * quarter,
+                    y1 - y0 - d - a,
+                    a * quarter,
+                ];
+                let start = |i: usize| lengths[..i].iter().sum::<f32>();
+                let length = start(8);
+                let (dash, gap) = rhythm(style, w as f32, length, true);
+                let is_dots = style == BorderStyle::Dotted && w > 3;
+                let ink = |x: i32, y: i32| {
+                    let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+                    // The corner: its middle, how round it is, where it begins.
+                    let corner = if x < x0 + a && y < y0 + a {
+                        Some((x0 + a, y0 + a, a, 7, (y0 + a - y).atan2(x0 + a - x)))
+                    } else if x > x1 - b && y < y0 + b {
+                        Some((x1 - b, y0 + b, b, 1, (x - x1 + b).atan2(y0 + b - y)))
+                    } else if x > x1 - c1 && y > y1 - c1 {
+                        Some((x1 - c1, y1 - c1, c1, 3, (y - y1 + c1).atan2(x - x1 + c1)))
+                    } else if x < x0 + d && y > y1 - d {
+                        Some((x0 + d, y1 - d, d, 5, (x0 + d - x).atan2(y - y1 + d)))
+                    } else {
+                        None
+                    };
+                    let (along, off) = match corner {
+                        Some((mx, my, r, i, angle)) => (start(i) + angle * r, (x - mx).hypot(y - my) - r),
+                        None => {
+                            let sides = [
+                                (y - y0, start(0) + x - x0 - a),
+                                (x1 - x, start(2) + y - y0 - b),
+                                (y1 - y, start(4) + x1 - c1 - x),
+                                (x - x0, start(6) + y1 - d - y),
+                            ];
+                            let near = sides.into_iter().min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()));
+                            near.map_or((0.0, 0.0), |(off, along)| (along, off))
+                        }
+                    };
+                    let far = ((along - dash / 2.0).rem_euclid(dash + gap) - (dash + gap) / 2.0).abs();
+                    // `far` is zero in the middle of a gap.
+                    let from_dash = (dash + gap) / 2.0 - far;
+                    let inside = if is_dots { half - from_dash.hypot(off) } else { dash / 2.0 - from_dash };
+                    c.with_opacity((inside + 0.5).clamp(0.0, 1.0))
+                };
+                self.fill_rounded(r, radii, Some((shrunk(w), less(w as f32))), Ink::At(&ink));
+            }
+            _ => self.fill_rounded(r, radii, Some((shrunk(w), less(w as f32))), Ink::Flat(c)),
         }
     }
 }

@@ -69,6 +69,7 @@ enum Simple {
     /// The host or anything above it matches.
     HostContext(Vec<Selector>),
     Hover,
+    Active,
     Focus,
     FocusVisible,
     FocusWithin,
@@ -441,6 +442,62 @@ pub enum Reach {
 }
 
 /// Parses a selector list. Invalid lists yield `None`, as the whole rule is dropped.
+/// The selectors of a rule inside of another one, whose own selectors are
+/// `parents`. `&` stands for these; without it they are what is around.
+pub fn nested(src: &str, parents: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < src.len() {
+        let end = scan_until(src, pos, b",");
+        let one = src[pos..end].trim();
+        pos = end + 1;
+        // Where `&` stands, but not in quotes.
+        let (mut places, mut at) = (Vec::new(), 0);
+        let mut quote = None;
+        for (i, c) in one.bytes().enumerate().map(|(i, c)| (i, c as char)) {
+            if i < at {
+                continue;
+            }
+            match (quote, c) {
+                (_, '\\') => at = i + 2,
+                (Some(q), _) if c == q => quote = None,
+                (None, '"' | '\'') => quote = Some(c),
+                (None, '&') => places.push(i),
+                _ => {}
+            }
+        }
+        let is_relative = one.starts_with(['>', '+', '~']);
+        let is_plain = match places[..] {
+            [] => true,
+            // Only at the very front it is the same as what it stands for.
+            [0] => !one[1..].starts_with(|c: char| c.is_alphanumeric() || c == '&'),
+            _ => false,
+        };
+        if is_plain && parents.len() * (out.len() + 1) < 5000 {
+            for p in parents {
+                out.push(if places.is_empty() { format!("{p} {one}") } else { format!("{p}{}", &one[1..]) });
+            }
+            continue;
+        }
+        let all = format!(":is({})", parents.join(","));
+        let own = one.replace('&', &all);
+        out.push(if is_relative { format!("{all} {own}") } else { own });
+    }
+    out
+}
+
+/// The parts of a list of selectors.
+pub fn split(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < src.len() {
+        let end = scan_until(src, pos, b",");
+        out.push(src[pos..end].trim().to_string());
+        pos = end + 1;
+    }
+    out
+}
+
 pub fn parse_list(src: &str) -> Option<Vec<Selector>> {
     list(src, 0, false)
 }
@@ -766,6 +823,7 @@ impl<'a> Parser<'a> {
                 return Some(());
             }
             "hover" => Simple::Hover,
+            "active" => Simple::Active,
             "focus" => Simple::Focus,
             "focus-visible" => Simple::FocusVisible,
             "focus-within" => Simple::FocusWithin,
@@ -829,8 +887,8 @@ impl<'a> Parser<'a> {
                 out.push(Simple::Has(inner));
                 return Some(());
             }
-            "active" | "target" | "visited" | "indeterminate" | "invalid" | "user-invalid" | "autofill"
-            | "-webkit-autofill" | "default" | "playing" | "paused" => Simple::Never,
+            "target" | "visited" | "indeterminate" | "invalid" | "user-invalid" | "autofill" | "-webkit-autofill"
+            | "default" | "playing" | "paused" => Simple::Never,
             "fullscreen" | "-webkit-full-screen" | "modal" | "popover-open" => {
                 let name = match name.as_str() {
                     "modal" => "data-fastshark-modal",
@@ -1202,7 +1260,9 @@ impl Simple {
             Simple::Checked => ["checked", "selected"].iter().for_each(|n| t.note(b'[', n, reach, inside)),
             Simple::Disabled(_) => t.note(b'[', "disabled", reach, inside),
             // Those that are not in a `:has()` are in `states`.
-            Simple::Hover | Simple::Focus | Simple::FocusVisible | Simple::FocusWithin if inside.is_some() => {
+            Simple::Hover | Simple::Active | Simple::Focus | Simple::FocusVisible | Simple::FocusWithin
+                if inside.is_some() =>
+            {
                 t.note(b':', "state", reach, inside);
             }
             Simple::Not(l) | Simple::Is(l) => l.iter().for_each(|s| s.note_all(t, reach, inside)),
@@ -1220,7 +1280,7 @@ impl Simple {
 
     fn is_dynamic(&self) -> bool {
         match self {
-            Simple::Hover | Simple::Focus | Simple::FocusVisible | Simple::FocusWithin => true,
+            Simple::Hover | Simple::Active | Simple::Focus | Simple::FocusVisible | Simple::FocusWithin => true,
             Simple::Not(l) | Simple::Is(l) | Simple::Host(l) | Simple::HostContext(l) => {
                 l.iter().any(Selector::is_dynamic)
             }
@@ -1325,6 +1385,7 @@ impl Simple {
                 control && doc.attr(node, "disabled").is_some() == *want
             }
             Simple::Hover => contains(doc, node, state.hover),
+            Simple::Active => contains(doc, node, state.active),
             Simple::Focus => state.focus == Some(node),
             Simple::FocusVisible => {
                 let is_text = || matches!(crate::state::control(doc, node), Some(crate::state::Control::Text { .. }));

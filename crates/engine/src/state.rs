@@ -21,6 +21,8 @@ impl PartialEq for Drawing {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     pub hover: Option<NodeId>,
+    /// What the mouse button is held down on.
+    pub active: Option<NodeId>,
     pub focus: Option<NodeId>,
     /// The user clicked last, so a focused button needs no frame.
     pub by_mouse: bool,
@@ -79,7 +81,7 @@ impl State {
     pub fn forget(&mut self, id: NodeId) {
         self.attrs.retain(|(n, _), _| *n != id);
         self.drawings.remove(&id);
-        for f in [&mut self.hover, &mut self.focus] {
+        for f in [&mut self.hover, &mut self.active, &mut self.focus] {
             *f = f.filter(|n| *n != id);
         }
     }

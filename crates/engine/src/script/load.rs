@@ -81,6 +81,8 @@ pub struct Loader {
     pub current: Option<NodeId>,
     /// Where `document.write` goes on.
     write_at: Option<NodeId>,
+    /// The last that scripts of the head have written into the body.
+    shown: Option<NodeId>,
     modules: HashMap<String, Module>,
     roots: Vec<(String, Then)>,
     imports: Vec<(String, String)>,
@@ -475,6 +477,26 @@ pub fn write(vm: &mut Vm, html: &str) {
     // External scripts written into the page hold up the ones that follow.
     let new: Vec<NodeId> = w.doc().descendants(f).filter(|n| w.doc().tag(*n) == Some("script")).collect();
     w.loader.ordered.extend(new);
+    if doc.tag(parent) == Some("head") {
+        // The first thing that is to be seen ends the head: from there on
+        // everything is at the beginning of the body.
+        let is_quiet = |n: &NodeId| match w.doc().tag(*n) {
+            Some(t) => matches!(t, "script" | "style" | "link" | "meta" | "title" | "base" | "template" | "noscript"),
+            None => w.doc().text(*n).is_none_or(|t| t.trim().is_empty()),
+        };
+        let shown: Vec<NodeId> = w.doc().children(f).skip_while(is_quiet).collect();
+        if let (Some(body), Some(last)) = (doc.find("body"), shown.last().copied()) {
+            let after = w.loader.shown.filter(|n| w.doc().parent(*n) == Some(body));
+            let before = after.map_or_else(|| w.doc().children(body).next(), |n| w.doc().next(n));
+            w.loader.shown = Some(last);
+            for n in shown {
+                if let Err(e) = nodes::insert(vm, body, n, before) {
+                    report(vm, e);
+                }
+            }
+        }
+    }
+    let w = world(vm);
     let last = w.doc().last_child(f);
     let before = at.and_then(|n| w.doc().next(n));
     if last.is_some() && w.loader.write_at.is_some() {

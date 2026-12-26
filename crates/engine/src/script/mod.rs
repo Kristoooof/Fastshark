@@ -1108,7 +1108,8 @@ impl World {
                     self.attribute_changed(n, None, "", "");
                 }
                 // Those around the mouse and the focus change with them.
-                for (a, b) in [(l.state.hover, state.hover), (l.state.focus, state.focus)] {
+                let places = |s: &State| [s.hover, s.active, s.focus];
+                for (a, b) in places(&l.state).into_iter().zip(places(&state)) {
                     let doc = self.dom.doc.clone();
                     let up = |n: Option<NodeId>| {
                         n.into_iter().flat_map(|n| crate::flat::outward(&doc, n)).collect::<Vec<_>>()
@@ -2172,7 +2173,24 @@ fn point(vm: &mut Vm, m: &Mouse) -> Option<NodeId> {
     target
 }
 
+/// The button is held down on this now, for `:active`.
+fn hold_down(vm: &mut Vm, on: Option<NodeId>) {
+    let w = world(vm);
+    let old = w.session.state.active;
+    if old == on {
+        return;
+    }
+    let v = w.view();
+    if v.cost < Duration::from_millis(60) && v.page.reacts_to(old, on) {
+        Arc::make_mut(&mut w.session.state).active = on;
+        w.state_changed();
+    }
+}
+
 fn mouse(vm: &mut Vm, m: Mouse) {
+    if m.kind == MouseKind::Up {
+        hold_down(vm, None);
+    }
     world(vm).mouse = (m.kind != MouseKind::Leave).then_some(m);
     let Some(t) = point(vm, &m) else { return };
     let init = mouse_init(&m, m.clicks);
@@ -2198,6 +2216,9 @@ fn mouse(vm: &mut Vm, m: Mouse) {
         }
         MouseKind::Down => {
             world(vm).pressed = Some(t);
+            if m.button == 0 {
+                hold_down(vm, Some(t));
+            }
             let e = wrap(vm, t);
             let place = [m.x, m.y].map(|v| Value::Num(v.into()));
             let _ = hook(vm, "dismiss", &[e.clone(), place[0].clone(), place[1].clone()]);

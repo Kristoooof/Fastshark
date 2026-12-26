@@ -15,7 +15,7 @@ mod table;
 use crate::css::color::Color;
 use crate::css::effects;
 use crate::css::property::Display;
-use crate::css::property::{BorderStyle, Clear, Float, ListStyle, Position, Size};
+use crate::css::property::{BorderStyle, Clear, Float, ListStyle, Pointer, Position, Size};
 use crate::css::sheet::Viewport;
 use crate::css::values::Lp;
 use crate::dom::{Document, NodeId};
@@ -73,6 +73,7 @@ pub type Scrolls = HashMap<NodeId, (f32, f32)>;
 #[derive(Debug, Default)]
 pub struct Hit {
     pub node: Option<NodeId>,
+    pub pointer: Pointer,
     /// Scrollable boxes from the inside out, with their scroll range.
     pub scrollers: Vec<(NodeId, (f32, f32))>,
     /// The frame there, and the place in the page that it shows.
@@ -508,7 +509,7 @@ fn hit_own(f: &Fragment, at: (f32, f32), p: (f32, f32), out: &mut Hit) -> bool {
     let is_there = !f.style.hidden && !f.style.untouchable && !matches!(f.kind, FragmentKind::Anonymous);
     let found = is_there && is_inside(f, at, p);
     if found {
-        out.node = Some(f.node);
+        (out.node, out.pointer) = (Some(f.node), f.style.pointer);
         if let FragmentKind::Image(data, [x, y, w, h]) = &f.kind
             && let Some(s) = data.inner_page()
         {

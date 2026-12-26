@@ -1604,9 +1604,10 @@ impl Tab {
     }
 
     fn update_hover(&mut self) {
-        let (mut node, mut link, mut control, mut on_text) = (None, None, None, false);
+        let (mut node, mut link, mut control, mut on_text, mut wish) = (None, None, None, false, "");
         if let (Some(v), Some((x, y))) = (&self.view, self.mouse) {
-            node = v.layout.hit(x, y, self.scroll, &self.scrolls).node;
+            let hit = v.layout.hit(x, y, self.scroll, &self.scrolls);
+            (node, wish) = (hit.node, hit.pointer);
             link = node.and_then(|n| v.page.link(n).map(|u| (n, u)));
             on_text = node.is_some_and(|n| v.page.doc.tag(n).is_none());
             control = node.and_then(|n| state::control_at(&v.page.doc, n));
@@ -1622,7 +1623,9 @@ impl Tab {
             self.dirty = true;
         }
         self.control = control;
+        let drags = self.press.as_ref().is_some_and(|p| p.dragged && p.selects);
         self.cursor = match (&link, control) {
+            _ if Cursor::of(wish).is_some() && !drags => Cursor::of(wish).unwrap_or_default(),
             (None, Some((_, Control::Text { .. }))) => Cursor::Text,
             (Some(_), _) | (_, Some(_)) => Cursor::Hand,
             _ if on_text || self.press.as_ref().is_some_and(|p| p.dragged) => Cursor::Text,

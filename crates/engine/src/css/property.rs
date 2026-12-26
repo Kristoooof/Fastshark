@@ -48,6 +48,57 @@ keywords!(Display {
     TableColumn = "table-column" | "table-column-group",
 });
 keywords!(Position { Static = "static", Relative = "relative", Absolute = "absolute", Fixed = "fixed", Sticky = "sticky" | "-webkit-sticky" });
+/// How the mouse looks; the names are those of CSS.
+pub type Pointer = &'static str;
+pub const POINTERS: [Pointer; 36] = [
+    "auto",
+    "default",
+    "none",
+    "pointer",
+    "text",
+    "vertical-text",
+    "context-menu",
+    "help",
+    "progress",
+    "wait",
+    "cell",
+    "crosshair",
+    "alias",
+    "copy",
+    "move",
+    "no-drop",
+    "not-allowed",
+    "grab",
+    "grabbing",
+    "all-scroll",
+    "col-resize",
+    "row-resize",
+    "n-resize",
+    "e-resize",
+    "s-resize",
+    "w-resize",
+    "ne-resize",
+    "nw-resize",
+    "se-resize",
+    "sw-resize",
+    "ew-resize",
+    "ns-resize",
+    "nesw-resize",
+    "nwse-resize",
+    "zoom-in",
+    "zoom-out",
+];
+
+/// A part of the line around a box.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OutlinePart {
+    Width(Calc),
+    /// The browser decides how it looks if there is none.
+    Style(Option<BorderStyle>),
+    Color(Option<Color>),
+    Offset(Calc),
+}
+
 keywords!(BorderStyle { None = "none" | "hidden", Solid = "solid", Dashed = "dashed", Dotted = "dotted", Double = "double", Inset = "inset" | "groove", Outset = "outset" | "ridge" });
 keywords!(Bidi { Normal = "normal" | "embed" | "plaintext", Isolate = "isolate", Override = "bidi-override" | "isolate-override" });
 keywords!(TextAlign { Start = "start", End = "end", Left = "left", Right = "right", Center = "center", /* `<center>`: also moves block children. */ BlockCenter = "-webkit-center", Justify = "justify" });
@@ -325,6 +376,9 @@ pub enum Property {
     Ellipsis(bool),
     LineClamp(Option<u16>),
     Shadows(Arc<[effects::Shadow<Calc>]>),
+    TextShadows(Arc<[effects::Shadow<Calc>]>),
+    Outline(OutlinePart),
+    Pointer(Pointer),
     Filters(Arc<[effects::Filter<Calc>]>),
     Transform(Box<effects::TransformPart>),
     Motion(super::motion::MotionPart),
@@ -391,7 +445,7 @@ const GROUPS: &[(&str, &[&str])] = &[
            "border-spacing", "color", "letter-spacing", "text-align", "text-indent", "text-transform", "white-space",
            "vertical-align", "overflow-wrap", "order", "justify-content", "align-items", "align-self",
            "align-content", "content", "mask-image", "object-fit",
-           "box-shadow", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
+           "box-shadow", "text-shadow", "outline", "cursor", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
 ];
 
 fn wide(name: &str, w: Wide, out: &mut Vec<Property>) {
@@ -529,6 +583,14 @@ fn border_width(v: &Cv) -> Option<Calc> {
         Some(_) => None,
         None => length(v),
     }
+}
+
+fn outline_style(k: &str) -> Option<Option<BorderStyle>> {
+    if k == "auto" { Some(None) } else { BorderStyle::parse(k).map(Some) }
+}
+
+fn outline_color(c: &Cv) -> Option<Option<Color>> {
+    if c.is("invert") || c.is("-webkit-focus-ring-color") { Some(None) } else { color::parse(c) }
 }
 
 fn border(w: &[&Cv], sides: std::ops::Range<usize>, out: &mut Vec<Property>) -> Option<()> {
@@ -971,6 +1033,32 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         }
         "order" => Property::Order(number(one?)? as i32),
         "box-shadow" | "-webkit-box-shadow" => Property::Shadows(effects::shadows(v)?.into()),
+        "text-shadow" => Property::TextShadows(effects::shadows(v)?.into()),
+        "cursor" => {
+            // Pictures come first, and a name that always works is last.
+            let k = w.last().and_then(|c| keyword(c))?;
+            let k = k.strip_prefix("-webkit-").unwrap_or(&k);
+            Property::Pointer(POINTERS.iter().find(|p| **p == k)?)
+        }
+        "outline-width" => Property::Outline(OutlinePart::Width(border_width(one?)?)),
+        "outline-offset" => Property::Outline(OutlinePart::Offset(length(one?)?)),
+        "outline-color" => Property::Outline(OutlinePart::Color(outline_color(one?)?)),
+        "outline-style" => Property::Outline(OutlinePart::Style(outline_style(k?)?)),
+        "outline" => {
+            let (mut width, mut style, mut color) = (Calc::Px(3.0), Some(BorderStyle::None), None);
+            for c in &w {
+                if let Some(v) = border_width(c) {
+                    width = v;
+                } else if let Some(v) = keyword(c).and_then(|k| outline_style(&k)) {
+                    style = v;
+                } else {
+                    color = outline_color(c)?;
+                }
+            }
+            let parts = [OutlinePart::Width(width), OutlinePart::Style(style), OutlinePart::Color(color)];
+            out.extend(parts.map(Property::Outline));
+            return Some(());
+        }
         "filter" | "-webkit-filter" => Property::Filters(effects::filters(&w)?.into()),
         "transform" | "-webkit-transform" => {
             Property::Transform(Box::new(effects::TransformPart::List(effects::transform(&w)?)))
@@ -1290,6 +1378,20 @@ impl Property {
                 let visible = |s: &effects::Shadow| s.color.is_none_or(|c| c.alpha() > 0);
                 let v: Vec<_> = v.iter().map(|s| effects::compute_shadow(s, u)).filter(visible).collect();
                 s.shadows = (!v.is_empty()).then(|| v.into());
+            }
+            Property::TextShadows(v) => {
+                let v: Vec<_> = v.iter().map(|s| effects::compute_shadow(s, u)).collect();
+                s.text_shadows = (!v.is_empty()).then(|| v.into());
+            }
+            Property::Pointer(p) => s.pointer = p,
+            Property::Outline(part) => {
+                let o = Arc::make_mut(s.outline.get_or_insert_default());
+                match part {
+                    OutlinePart::Width(v) => o.width = len(v).resolve(0.0).max(0.0),
+                    OutlinePart::Offset(v) => o.offset = len(v).resolve(0.0),
+                    OutlinePart::Color(c) => o.color = *c,
+                    OutlinePart::Style(v) => (o.style, o.is_auto) = (v.unwrap_or(BorderStyle::Solid), v.is_none()),
+                }
             }
             Property::Filters(v) => {
                 let v: Vec<_> = v.iter().map(|f| effects::compute_filter(f, u)).collect();

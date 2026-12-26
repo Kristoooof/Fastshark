@@ -4,7 +4,7 @@ use super::background::{Image, Part};
 use super::motion::{Easing, Keyframe, Keyframes};
 use super::property::font_width;
 use super::property::{ContentPart, Declaration, Property, parse_declaration};
-use super::selector::{Names, Needs, Pseudo, Reach, Selector, Traits, parse_list};
+use super::selector::{Names, Needs, Pseudo, Reach, Selector, Traits, nested, parse_list, split};
 use super::syntax::{Cv, parse_values, scan_until, split_commas, strip_comments, words};
 use super::values::{Calc, UnitContext, length};
 use crate::fast::HashMap;
@@ -27,6 +27,16 @@ pub struct Rule {
 struct Media {
     query: MediaQuery,
     parent: Option<u32>,
+}
+
+/// What is around a rule in its sheet.
+#[derive(Clone, Default)]
+struct Place {
+    media: Option<u32>,
+    layer: Option<u16>,
+    layer_name: String,
+    /// The selectors of the rule it is in.
+    parents: Option<Vec<String>>,
 }
 
 /// Parsed sheet, shared by every tab that uses the same bytes.
@@ -481,7 +491,7 @@ impl Stylesheet {
     pub fn parse(src: &str, base: Option<&Url>) -> Stylesheet {
         let src = strip_comments(src.trim_start_matches('\u{feff}'));
         let mut s = Stylesheet { source_len: src.len(), ..Default::default() };
-        s.block(&src, None, None, "", 0);
+        s.block(&src, &Place::default(), 0);
         s.rules.shrink_to_fit();
         if let Some(base) = base {
             s.resolve_urls(base);
@@ -498,7 +508,8 @@ impl Stylesheet {
         i.min(u16::MAX as usize - 1) as u16
     }
 
-    fn block(&mut self, src: &str, media: Option<u32>, layer: Option<u16>, layer_name: &str, depth: u32) {
+    /// Rules one after the other.
+    fn block(&mut self, src: &str, place: &Place, depth: u32) {
         if depth > 16 {
             return;
         }
@@ -509,59 +520,99 @@ impl Stylesheet {
             // `<!--` and `-->` may wrap old inline sheets.
             let prelude = prelude.trim_start_matches("<!--").trim_start_matches("-->").trim();
             if src.as_bytes().get(end) != Some(&b'{') {
-                self.statement(prelude, media);
+                self.statement(prelude, place.media);
                 pos = end + 1;
                 continue;
             }
             let close = scan_until(src, end + 1, b"}");
             let body = &src[end + 1..close];
             pos = close + 1;
-            let Some(at) = prelude.strip_prefix('@') else {
-                self.style_rule(prelude, body, media, layer);
-                continue;
-            };
-            let split = at.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).unwrap_or(at.len());
-            let (name, args) = at.split_at(split);
-            match name.to_ascii_lowercase().as_str() {
-                "media" => {
-                    self.media.push(Media { query: MediaQuery::parse(args), parent: media });
-                    let id = self.media.len() as u32 - 1;
-                    self.block(body, Some(id), layer, layer_name, depth + 1);
-                }
-                "supports" => {
-                    if supports(&parse_values(&selector_support(args))) {
-                        self.block(body, media, layer, layer_name, depth + 1);
-                    }
-                }
-                "layer" => {
-                    let args = args.trim();
-                    let mut full = if args.is_empty() { format!("#{}", self.layers.len()) } else { args.to_string() };
-                    if !layer_name.is_empty() {
-                        full = format!("{layer_name}.{full}");
-                    }
-                    let id = self.layer(&full);
-                    self.block(body, media, Some(id), &full, depth + 1);
-                }
-                "property" => {
-                    let field = |name: &str| {
-                        let of = |d: &str| {
-                            d.split_once(':').filter(|(n, _)| n.trim() == name).map(|(_, v)| v.trim().to_string())
-                        };
-                        body.split(';').find_map(of)
-                    };
-                    self.registered.push(Registered {
-                        name: args.trim().into(),
-                        initial: field("initial-value").map(Into::into),
-                        inherits: field("inherits").as_deref() != Some("false"),
-                    });
-                }
-                "font-face" => self.fonts.extend(font_face(body)),
-                "keyframes" | "-webkit-keyframes" => {
-                    let name = args.trim().trim_matches(['"', '\'']);
-                    self.keyframes.push((name.into(), Arc::new(keyframes(body))));
-                }
-                _ => {} // @container… come later
+            match prelude.strip_prefix('@') {
+                Some(at) => self.at_rule(at, body, place, depth),
+                None => self.style_rule(prelude, body, place, depth),
             }
+        }
+    }
+
+    /// What is inside of a rule: declarations for the elements it is about,
+    /// and more rules.
+    fn inside(&mut self, src: &str, place: &Place, depth: u32) {
+        let Some(parents) = &place.parents else { return self.block(src, place, depth) };
+        if depth > 16 {
+            return;
+        }
+        if !src.contains('{') {
+            return self.rule(parents, src, place);
+        }
+        let (mut pos, mut own) = (0, 0);
+        while pos < src.len() {
+            let end = scan_until(src, pos, b"{;}");
+            let prelude = src[pos..end].trim();
+            // Values of custom properties may have braces.
+            if src.as_bytes().get(end) != Some(&b'{') || prelude.starts_with("--") && prelude.contains(':') {
+                pos = scan_until(src, pos, b";") + 1;
+                continue;
+            }
+            // In the order in which they are written.
+            self.rule(parents, &src[own..pos.min(src.len())], place);
+            let close = scan_until(src, end + 1, b"}");
+            let body = &src[end + 1..close];
+            match prelude.strip_prefix('@') {
+                Some(at) => self.at_rule(at, body, place, depth),
+                None => {
+                    let selectors = nested(prelude, parents);
+                    let place = Place { parents: Some(selectors), ..place.clone() };
+                    self.inside(body, &place, depth + 1);
+                }
+            }
+            pos = close + 1;
+            own = pos;
+        }
+        self.rule(parents, src.get(own..).unwrap_or_default(), place);
+    }
+
+    fn at_rule(&mut self, at: &str, body: &str, place: &Place, depth: u32) {
+        let split = at.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).unwrap_or(at.len());
+        let (name, args) = at.split_at(split);
+        match name.to_ascii_lowercase().as_str() {
+            "media" => {
+                self.media.push(Media { query: MediaQuery::parse(args), parent: place.media });
+                let media = Some(self.media.len() as u32 - 1);
+                self.inside(body, &Place { media, ..place.clone() }, depth + 1);
+            }
+            "supports" => {
+                if supports(&parse_values(&selector_support(args))) {
+                    self.inside(body, place, depth + 1);
+                }
+            }
+            "layer" => {
+                let args = args.trim();
+                let mut full = if args.is_empty() { format!("#{}", self.layers.len()) } else { args.to_string() };
+                if !place.layer_name.is_empty() {
+                    full = format!("{}.{full}", place.layer_name);
+                }
+                let layer = Some(self.layer(&full));
+                self.inside(body, &Place { layer, layer_name: full, ..place.clone() }, depth + 1);
+            }
+            "property" => {
+                let field = |name: &str| {
+                    let of = |d: &str| {
+                        d.split_once(':').filter(|(n, _)| n.trim() == name).map(|(_, v)| v.trim().to_string())
+                    };
+                    body.split(';').find_map(of)
+                };
+                self.registered.push(Registered {
+                    name: args.trim().into(),
+                    initial: field("initial-value").map(Into::into),
+                    inherits: field("inherits").as_deref() != Some("false"),
+                });
+            }
+            "font-face" => self.fonts.extend(font_face(body)),
+            "keyframes" | "-webkit-keyframes" => {
+                let name = args.trim().trim_matches(['"', '\'']);
+                self.keyframes.push((name.into(), Arc::new(keyframes(body))));
+            }
+            _ => {} // @container… come later
         }
     }
 
@@ -608,9 +659,27 @@ impl Stylesheet {
         }
     }
 
-    fn style_rule(&mut self, prelude: &str, body: &str, media: Option<u32>, layer: Option<u16>) {
-        // Nested rules are not supported yet: keep the plain declarations.
-        let Some(selectors) = parse_list(prelude) else { return };
+    fn style_rule(&mut self, prelude: &str, body: &str, place: &Place, depth: u32) {
+        if body.contains('{') {
+            // Rules in it mean the elements of this one.
+            let place = Place { parents: Some(split(prelude)), ..place.clone() };
+            return self.inside(body, &place, depth + 1);
+        }
+        if let Some(selectors) = parse_list(prelude) {
+            self.declare(selectors, body, place);
+        }
+    }
+
+    /// Declarations for the elements of these selectors.
+    fn rule(&mut self, selectors: &[String], body: &str, place: &Place) {
+        if !body.trim().is_empty()
+            && let Some(selectors) = parse_list(&selectors.join(","))
+        {
+            self.declare(selectors, body, place);
+        }
+    }
+
+    fn declare(&mut self, selectors: Vec<Selector>, body: &str, place: &Place) {
         let declarations = parse_declarations(body);
         if declarations.is_empty() {
             return;
@@ -626,7 +695,8 @@ impl Stylesheet {
             }
         }
         let has_important = declarations.iter().any(|d| d.important);
-        self.rules.push(Rule { selectors, declarations, media, layer: layer.unwrap_or(u16::MAX), has_important });
+        let (media, layer) = (place.media, place.layer.unwrap_or(u16::MAX));
+        self.rules.push(Rule { selectors, declarations, media, layer, has_important });
     }
 
     fn build_index(&mut self) {
