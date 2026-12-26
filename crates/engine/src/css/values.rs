@@ -15,6 +15,16 @@ pub enum Calc {
     Mul(Box<Calc>, f32),
     Min(Vec<Calc>),
     Max(Vec<Calc>),
+    /// To a multiple of the second.
+    Round(Rounding, Box<[Calc; 2]>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rounding {
+    Nearest,
+    Up,
+    Down,
+    ToZero,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,6 +72,7 @@ impl Calc {
             Calc::Num(_) => true,
             Calc::Sum(v) | Calc::Min(v) | Calc::Max(v) => v.iter().all(Calc::is_number),
             Calc::Mul(a, _) => a.is_number(),
+            Calc::Round(_, v) => v.iter().all(Calc::is_number),
             _ => false,
         }
     }
@@ -81,6 +92,19 @@ impl Calc {
             Calc::Mul(a, k) => a.eval(base) * k,
             Calc::Min(v) => v.iter().map(|c| c.eval(base)).fold(f32::INFINITY, f32::min),
             Calc::Max(v) => v.iter().map(|c| c.eval(base)).fold(f32::NEG_INFINITY, f32::max),
+            Calc::Round(how, v) => {
+                let (a, step) = (v[0].eval(base), v[1].eval(base).abs());
+                if step == 0.0 {
+                    return a;
+                }
+                let n = a / step;
+                step * match how {
+                    Rounding::Nearest => (n + 0.5).floor(),
+                    Rounding::Up => n.ceil(),
+                    Rounding::Down => n.floor(),
+                    Rounding::ToZero => n.trunc(),
+                }
+            }
         }
     }
 
@@ -108,6 +132,7 @@ impl Calc {
             Calc::Mul(a, k) => Calc::Mul(Box::new(a.absolute(u)), *k),
             Calc::Min(v) => Calc::Min(all(v)),
             Calc::Max(v) => Calc::Max(all(v)),
+            Calc::Round(how, v) => Calc::Round(*how, Box::new(v.each_ref().map(|c| c.absolute(u)))),
             other => other.clone(),
         }
     }
@@ -131,6 +156,12 @@ impl Calc {
                 (p * k, q * k)
             }
             Calc::Min(v) | Calc::Max(v) => {
+                if v.iter().any(|c| c.linear().is_none_or(|l| l.1 != 0.0)) {
+                    return None;
+                }
+                (self.eval(0.0), 0.0)
+            }
+            Calc::Round(_, v) => {
                 if v.iter().any(|c| c.linear().is_none_or(|l| l.1 != 0.0)) {
                     return None;
                 }
@@ -241,6 +272,28 @@ fn term(v: &Cv) -> Option<Calc> {
                     let l = list()?;
                     let [lo, val, hi] = <[Calc; 3]>::try_from(l).ok()?;
                     Some(Calc::Max(vec![lo, Calc::Min(vec![val, hi])]))
+                }
+                "round" => {
+                    let parts: Vec<&[Cv]> = split_commas(args).collect();
+                    let how = match words(parts.first()?)[..] {
+                        [Cv::Ident(k)] => Some(match k.as_str() {
+                            "nearest" => Rounding::Nearest,
+                            "up" => Rounding::Up,
+                            "down" => Rounding::Down,
+                            "to-zero" => Rounding::ToZero,
+                            _ => return None,
+                        }),
+                        _ => None,
+                    };
+                    let rest = &parts[usize::from(how.is_some())..];
+                    let step = rest.get(1).map_or(Some(Calc::Num(1.0)), |p| sum(p))?;
+                    Some(Calc::Round(how.unwrap_or(Rounding::Nearest), Box::new([sum(rest.first()?)?, step])))
+                }
+                // Nothing covers a part of the window here.
+                "env" => {
+                    let first = args.first()?.ident()?;
+                    let known = first.starts_with("safe-area-inset-") || first.starts_with("keyboard-inset-");
+                    if known { Some(Calc::Px(0.0)) } else { sum(split_commas(args).nth(1)?) }
                 }
                 _ => None,
             }

@@ -21,7 +21,7 @@ mod pack;
 mod ranges;
 pub mod service;
 pub mod storage;
-mod style;
+pub mod style;
 #[cfg(test)]
 mod tests;
 pub mod worker;
@@ -554,6 +554,8 @@ pub(crate) struct World {
     visible: bool,
     scroll: f32,
     scrolls: Scrolls,
+    /// Those that have moved because of the last layout.
+    pulled: Vec<NodeId>,
     url: Url,
     referrer: Option<Url>,
     history: usize,
@@ -778,6 +780,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         visible: setup.visible,
         scroll: 0.0,
         scrolls: Scrolls::default(),
+        pulled: Vec::new(),
         url: setup.url.clone(),
         referrer: setup.referrer.clone(),
         history: setup.history,
@@ -1293,7 +1296,24 @@ impl World {
             (self.styles, self.view) = (None, None);
             v = self.arrange();
         }
+        self.pull_back();
         v
+    }
+
+    /// Boxes whose contents have become shorter cannot be scrolled as far as
+    /// before.
+    fn pull_back(&mut self) {
+        let boxes: Vec<NodeId> = self.scrolls.keys().copied().filter(|n| *n != Document::ROOT).collect();
+        for n in boxes {
+            let Some(a) = self.measure(n).filter(|a| a.is_box) else { continue };
+            let (room, old) = (a.scroll_room(), self.scrolls[&n]);
+            let new = (old.0.min(room.0), old.1.min(room.1));
+            if new != old {
+                self.scrolls.insert(n, new);
+                self.pulled.push(n);
+                self.scrolled(n);
+            }
+        }
     }
 
     /// Works out styles and layout once.
@@ -1553,6 +1573,9 @@ impl World {
                 let drawn = self.publish_canvases();
                 self.moved = true;
                 (self.sink)(Output::View(v, drawn));
+                for n in std::mem::take(&mut self.pulled) {
+                    (self.sink)(Output::ScrollBox(n, self.scrolls.get(&n).copied().unwrap_or_default()));
+                }
             }
         }
     }

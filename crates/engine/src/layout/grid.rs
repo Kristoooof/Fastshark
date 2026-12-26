@@ -420,7 +420,7 @@ impl<'a> Ctx<'a> {
             .map(|p| {
                 let (min, max) = self.intrinsic(p.b);
                 // Scrollable items may be squeezed to nothing.
-                let min = if p.b.style.clip && p.b.style.width.is_auto() { 0.0 } else { min };
+                let min = if p.b.style.is_scroll_box() && p.b.style.width.is_auto() { 0.0 } else { min };
                 Want { start: p.column, span: p.columns, min, max }
             })
             .collect()
@@ -489,7 +489,7 @@ impl<'a> Ctx<'a> {
             let (_, w) = area(&xs, &widths, p.column, p.columns);
             let out = self.layout(p.b, space_in(p.b, w, None));
             let h = out.frag.h + Edges::new(&p.b.style, w).margin_v();
-            let min = if p.b.style.clip && p.b.style.height.is_auto() && p.rows > 1 { 0.0 } else { h };
+            let min = if p.b.style.is_scroll_box() && p.b.style.height.is_auto() && p.rows > 1 { 0.0 } else { h };
             row_wants.push(Want { start: p.row, span: p.rows, min, max: h });
         }
         // A minimum height leaves room to share out as well.

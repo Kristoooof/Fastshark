@@ -969,7 +969,7 @@ impl Site {
         t.send_mouse(MouseKind::Wheel(dx as i32, dy as i32), 0);
         t.scroll_inner(dx, dy) || {
             let old = (t.scroll, left_of(&t.scrolls));
-            t.scroll_to(t.scroll + dy);
+            t.user_scrolls_to(t.scroll + dy);
             t.slide_to(dx - left_of(&t.scrolls));
             (t.scroll, left_of(&t.scrolls)) != old
         }
@@ -1006,7 +1006,7 @@ impl Site {
                     self.event(id, t, TabEvent::Unscrolled(dy));
                 }
             }
-            TabInput::ScrollBy(dy) => t.scroll_to(t.scroll + dy),
+            TabInput::ScrollBy(dy) => t.user_scrolls_to(t.scroll + dy),
             TabInput::Key(k) if t.script.is_some() => t.tell(Input::Key(k)),
             TabInput::Key(k) => {
                 t.dirty |= t.session.used(false);
@@ -1578,6 +1578,13 @@ impl Tab {
         }
     }
 
+    /// Pages that show something above of themselves often do not want that.
+    fn user_scrolls_to(&mut self, y: f32) {
+        if !self.view.as_ref().is_some_and(|v| v.layout.locked) {
+            self.scroll_to(y);
+        }
+    }
+
     fn scroll_to(&mut self, y: f32) {
         let y = y.clamp(0.0, self.max_scroll());
         if y != self.scroll {
@@ -1647,7 +1654,9 @@ impl Tab {
         let (Some(v), Some((x, y))) = (&self.view, self.mouse) else { return false };
         for (node, (max_x, max_y)) in v.layout.hit(x, y, self.scroll, &self.scrolls).scrollers {
             let (x, y) = self.scrolls.get(&node).copied().unwrap_or_default();
-            let new = ((x + dx).clamp(0.0, max_x), (y + dy).clamp(0.0, max_y));
+            // Scripts may have scrolled in a direction that the user cannot.
+            let go = |at: f32, by: f32, max: f32| if max > 0.0 { (at + by).clamp(0.0, max) } else { at };
+            let new = (go(x, dx, max_x), go(y, dy, max_y));
             if new != (x, y) {
                 self.box_scrolled(node, new);
                 self.tell(Input::Scroll(self.scroll, self.scrolls.clone()));
@@ -1674,7 +1683,7 @@ impl Tab {
             "End" => f32::MAX,
             _ => return,
         };
-        self.scroll_to(to);
+        self.user_scrolls_to(to);
     }
 
     /// Sends the mouse to the scripts of the page.

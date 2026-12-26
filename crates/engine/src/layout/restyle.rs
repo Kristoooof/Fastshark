@@ -3,7 +3,7 @@
 //! layout: a page may have to do this for every picture.
 
 use super::boxes::blockify;
-use super::{Child, Fragment, Layout, room};
+use super::{Child, Fragment, Layout, hides, room};
 use crate::dom::{Document, NodeId};
 use crate::fast::HashSet;
 use crate::motion::Key;
@@ -101,6 +101,7 @@ impl Layout {
             width,
             height,
             room: room(doc, styles, width, self.viewport),
+            locked: hides(doc, styles, 1),
             background: self.background,
             canvas: self.canvas.clone(),
             images: self.images.clone(),

@@ -7,7 +7,8 @@ use crate::crew::Crew;
 use crate::css::background::{self, Composite, Extent, Gradient, Layers, Shape};
 use crate::css::color::Color;
 use crate::css::effects::{self, Clip, Filter, Matrix, Shadow};
-use crate::css::property::{Blend, BorderStyle, Float, LineStyle, ObjectFit, Position};
+use crate::css::frame::{self, BorderImage};
+use crate::css::property::{Bars, Blend, BorderStyle, Float, LineStyle, ObjectFit, Position};
 use crate::css::values::Lp;
 use crate::effects as pixels;
 use crate::frame::{Shown, Surface};
@@ -514,6 +515,26 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Fills a rectangle with tiles made of a part of a picture.
+    fn piece(&mut self, b: &Bitmap, part: [f32; 4], r: Rect, tiles: ([f32; 3], [f32; 3]), opacity: f32) {
+        let area = r.intersect(self.clip);
+        let layer = self.layer;
+        // The pixel of the picture for one of the page.
+        let find = |v: i32, [first, size, step]: [f32; 3], from: f32, to: f32| {
+            let at = (v as f32 + 0.5 - first).rem_euclid(step.max(1.0));
+            (at < size).then(|| (from + at / size * (to - from)).clamp(from, (to - 0.01).max(from)) as usize)
+        };
+        for y in area.y0..area.y1 {
+            let Some(sy) = find(y - r.y0, tiles.1, part[1], part[3]) else { continue };
+            for x in area.x0..area.x1 {
+                let Some(sx) = find(x - r.x0, tiles.0, part[0], part[2]) else { continue };
+                let Some(p) = b.pixels.get(sy * b.width as usize + sx) else { continue };
+                let to = self.pixel(x, y);
+                *to = compose(*to, *p, (opacity * 256.0) as u32, layer);
+            }
+        }
+    }
+
     /// Draws a layer, which lies at `(left, top)`, through an affine transform
     /// given in pixels.
     fn transformed(&mut self, b: &Bitmap, (left, top): (i32, i32), m: Matrix, opacity: f32) {
@@ -683,6 +704,37 @@ fn layer(area: Rect, paint: impl FnOnce(&mut Canvas)) -> Bitmap {
     canvas.layer = true;
     paint(&mut canvas);
     Bitmap { width: w, height: h, pixels, opaque: false }
+}
+
+/// Puts a pixel on another one whose colours it changes. Both are layers.
+fn mixed(below: u32, above: u32, how: Blend) -> u32 {
+    let apart = |p: u32| [16, 8, 0, 24].map(|s| (p >> s & 255) as f32 / 255.0);
+    let c = pixels::mix(apart(below), apart(above), how);
+    let [r, g, b, a] = c.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32);
+    a << 24 | r << 16 | g << 8 | b
+}
+
+/// Where the first tile begins, how large each is, and the distance from one to
+/// the next.
+fn tiling(how: frame::Fill, room: f32, size: f32) -> [f32; 3] {
+    let size = size.max(1.0);
+    match how {
+        frame::Fill::Stretch => [0.0, room, room],
+        frame::Fill::Repeat => {
+            // One is in the middle.
+            let before = ((room - size) / 2.0 / size).ceil();
+            [(room - size) / 2.0 - before * size, size, size]
+        }
+        frame::Fill::Round => {
+            let size = room / (room / size).round().max(1.0);
+            [0.0, size, size]
+        }
+        frame::Fill::Space => {
+            let n = (room / size).floor();
+            let gap = (room - n * size) / (n + 1.0);
+            if n < 1.0 { [0.0, 0.0, room] } else { [gap, size, size + gap] }
+        }
+    }
 }
 
 /// Blurs a part of a picture without mixing in what is outside of it.
@@ -1465,7 +1517,7 @@ impl Pass<'_> {
 
     /// Settings for the children of `f`.
     fn inside(&self, f: &Fragment, rect: Rect) -> Self {
-        let port = if f.style.scroll && f.is_box() { (rect.y0 as f32, rect.y1 as f32) } else { self.port };
+        let port = if f.style.moves && f.is_box() { (rect.y0 as f32, rect.y1 as f32) } else { self.port };
         Pass { port, ..*self }
     }
 
@@ -1607,17 +1659,19 @@ impl Pass<'_> {
 
     /// A thin bar that shows how far an inner box is scrolled.
     fn scroll_bar(&self, canvas: &mut Canvas, f: &Fragment, r: Rect) {
-        let (_, range) = f.scroll_range();
-        if range < 1.0 {
+        let (_, range) = f.user_range();
+        let bars = f.style.rare.as_ref().map_or(Bars::Auto, |r| r.bars);
+        if range < 1.0 || bars == Bars::None {
             return;
         }
         let offset = self.scrolls.get(&f.node).map_or(0.0, |s| s.1);
         let track = (r.y1 - r.y0) as f32;
         let size = (f.h / (f.h + range) * track).max(24.0 * self.scale).min(track);
-        let width = (6.0 * self.scale).px();
+        let width = (if bars == Bars::Thin { 4.0 } else { 6.0 } * self.scale).px();
         let y = r.y0 as f32 + offset / range * (track - size);
         let bar = Rect::new(r.x1 - width - 2, y.px(), width, size.px());
-        canvas.fill_round(bar, width as f32 / 2.0, Color(0x7070_7F87));
+        let color = f.style.bar_colors.map_or(Color(0x7070_7F87), |c| c.0);
+        canvas.fill_round(bar, width as f32 / 2.0, color);
     }
 
     fn own(&self, canvas: &mut Canvas, f: &Fragment, x: f32, y: f32, opacity: f32) {
@@ -1931,18 +1985,26 @@ impl Pass<'_> {
         } else {
             // The colour lies below the last image and has the same edges.
             let clip = s.layers.as_ref().map_or(background::Area::Border, |l| l.clip(l.images.len().max(1) - 1));
-            if bg.alpha() > 0 && clip != background::Area::Border {
+            let is_blended = s.layers.as_ref().is_some_and(|l| l.is_blended());
+            if is_blended && let Some(l) = &s.layers {
+                self.mixed_layers(canvas, l, r, s, radii, bg, opacity);
+            } else if bg.alpha() > 0 && clip != background::Area::Border {
                 let (r, radii) = self.part_of(r, s, radii, clip);
                 canvas.fill_rounded(r, radii, None, Ink::Flat(bg));
-            } else if bg.alpha() > 0 {
+            } else if bg.alpha() > 0 && !is_blended {
                 if round { canvas.fill_rounded(r, radii, None, Ink::Flat(bg)) } else { canvas.fill(r, bg) }
             }
-            if let Some(l) = &s.layers {
+            if let Some(l) = s.layers.as_ref().filter(|_| !is_blended) {
                 self.layers(canvas, l, r, s, radii, opacity);
             }
         }
 
         self.shadows(canvas, f, r, radii, opacity, true);
+        if let Some(b) = &s.frame
+            && self.border_image(canvas, b, s, r, opacity)
+        {
+            return;
+        }
         let widths = s.borders().map(|w| if w > 0.0 { (w * self.scale).round().max(1.0).px() } else { 0 });
         let style = s.border_style;
         // These are two frames, one in the other, which are lit from different sides.
@@ -2420,6 +2482,110 @@ impl Pass<'_> {
         let inner = Rect { x0: r.x0 + e[3].px(), y0: r.y0 + e[0].px(), x1: r.x1 - e[1].px(), y1: r.y1 - e[2].px() };
         let shrink = |i: usize, a: usize, b: usize| (radii[i] - e[a].max(e[b])).max(0.0);
         (inner, [shrink(0, 0, 3), shrink(1, 0, 1), shrink(2, 2, 1), shrink(3, 2, 3)])
+    }
+
+    /// Backgrounds whose colours are mixed with those below.
+    #[allow(clippy::too_many_arguments)]
+    fn mixed_layers(
+        &self,
+        canvas: &mut Canvas,
+        l: &Layers,
+        r: Rect,
+        s: &ComputedStyle,
+        radii: [f32; 4],
+        bg: Color,
+        opacity: f32,
+    ) {
+        let area = r.intersect(canvas.clip);
+        let (dx, dy) = (area.x0, area.y0);
+        let at = r.moved(-dx, -dy);
+        let pass = self.shifted(dx as f32, dy as f32);
+        let mut all = layer(area, |c| c.fill(at, bg));
+        for i in (0..l.images.len()).rev() {
+            let one = layer(area, |c| pass.layer(c, l, i, at, s, [0.0; 4], opacity));
+            for (to, from) in all.pixels.iter_mut().zip(&one.pixels).filter(|(_, p)| **p != 0) {
+                *to = mixed(*to, *from, l.blend(i));
+            }
+        }
+        canvas.bitmap(&all, dx, dy, Some((r, radii)), 1.0);
+    }
+
+    /// Paints the picture that stands for the border. Returns false if it is
+    /// not there.
+    fn border_image(&self, canvas: &mut Canvas, b: &BorderImage, s: &ComputedStyle, r: Rect, opacity: f32) -> bool {
+        let k = self.scale;
+        let borders = s.borders();
+        let out: [f32; 4] = std::array::from_fn(|i| match &b.outset[i] {
+            frame::Extent::Times(n) => n * borders[i] * k,
+            frame::Extent::Length(l) => l.resolve(0.0) * k,
+            frame::Extent::Auto => 0.0,
+        });
+        let area =
+            Rect { x0: r.x0 - out[3].px(), y0: r.y0 - out[0].px(), x1: r.x1 + out[1].px(), y1: r.y1 + out[2].px() };
+        let (w, h) = ((area.x1 - area.x0) as f32, (area.y1 - area.y0) as f32);
+        if w < 1.0 || h < 1.0 || w * h > 5e7 {
+            return true;
+        }
+        // The picture, and how many of its pixels are one of the page.
+        let (picture, dots) = match &b.source {
+            background::Image::None => return false,
+            background::Image::Gradient(g) => {
+                let whole = Rect::new(0, 0, w as i32, h as i32);
+                let ramp = Ramp::new(g, whole, s.color, 1.0, k);
+                (Arc::new(layer(whole, |c| c.fill_rounded(whole, [0.0; 4], None, Ink::Ramp(&ramp)))), k)
+            }
+            background::Image::Url(u) => {
+                let Some(data) = self.layout.images.get(u) else { return false };
+                let size = |v: f32| (v * k).round().max(1.0) as u32;
+                match self.images.get(data, size(data.width as f32), size(data.height as f32)) {
+                    Some(p) => (p, k),
+                    None => return true,
+                }
+            }
+        };
+        let (pw, ph) = (picture.width as f32, picture.height as f32);
+        let cut: [f32; 4] = std::array::from_fn(|i| {
+            let side = if i % 2 == 0 { ph } else { pw };
+            let (v, percent) = b.slice[i];
+            if percent { v / 100.0 * side } else { v * dots }.min(side)
+        });
+        let mut edge: [f32; 4] = std::array::from_fn(|i| match &b.width[i] {
+            frame::Extent::Times(n) => n * borders[i] * k,
+            frame::Extent::Length(l) => l.resolve(if i % 2 == 0 { h } else { w } / k) * k,
+            frame::Extent::Auto => cut[i],
+        });
+        let fit = (w / (edge[1] + edge[3]).max(1.0)).min(h / (edge[0] + edge[2]).max(1.0)).min(1.0);
+        edge.iter_mut().for_each(|e| *e = (*e * fit).round());
+        // Beginning and end of the three parts in each direction.
+        let from = ([0.0, cut[3], pw - cut[1], pw], [0.0, cut[0], ph - cut[2], ph]);
+        let to = ([0.0, edge[3], w - edge[1], w], [0.0, edge[0], h - edge[2], h]);
+        for y in 0..3 {
+            for x in 0..3 {
+                if (x, y) == (1, 1) && !b.middle {
+                    continue;
+                }
+                let part = [from.0[x], from.1[y], from.0[x + 1], from.1[y + 1]];
+                let (pw, ph) = (part[2] - part[0], part[3] - part[1]);
+                let place = Rect {
+                    x0: area.x0 + to.0[x].px(),
+                    y0: area.y0 + to.1[y].px(),
+                    x1: area.x0 + to.0[x + 1].px(),
+                    y1: area.y0 + to.1[y + 1].px(),
+                };
+                let (w, h) = ((place.x1 - place.x0) as f32, (place.y1 - place.y0) as f32);
+                if pw < 0.5 || ph < 0.5 || w < 1.0 || h < 1.0 {
+                    continue;
+                }
+                // Along the edges tiles keep their shape.
+                let scale = |edge: f32, cut: f32| if cut > 0.0 && edge > 0.0 { edge / cut } else { 1.0 };
+                let kx = if y == 0 { scale(edge[0], cut[0]) } else { scale(edge[2], cut[2]) };
+                let ky = if x == 0 { scale(edge[3], cut[3]) } else { scale(edge[1], cut[1]) };
+                let across = tiling(if x == 1 { b.fills[0] } else { frame::Fill::Stretch }, w, pw * kx);
+                let down = tiling(if y == 1 { b.fills[1] } else { frame::Fill::Stretch }, h, ph * ky);
+                canvas.piece(&picture, part, place, (across, down), opacity);
+            }
+        }
+        true
     }
 
     fn layers(&self, canvas: &mut Canvas, l: &Layers, r: Rect, s: &ComputedStyle, radii: [f32; 4], opacity: f32) {

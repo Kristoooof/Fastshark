@@ -63,9 +63,10 @@ will-change word-break word-spacing word-wrap writing-mode z-index zoom -webkit-
 -webkit-text-fill-color -webkit-text-size-adjust -webkit-text-stroke -webkit-transform -webkit-transition \
 -webkit-user-select -webkit-overflow-scrolling -webkit-animation";
 
-fn is_property(name: &str) -> bool {
+pub fn is_property(name: &str) -> bool {
     static ALL: std::sync::OnceLock<std::collections::HashSet<&str>> = std::sync::OnceLock::new();
     ALL.get_or_init(|| NAMES.split_ascii_whitespace().collect()).contains(name)
+        || crate::css::property::without_prefix(name) != name
 }
 
 /// `backgroundColor` and `background-color` are both fine.
@@ -125,9 +126,7 @@ fn text_of(all: &[Entry]) -> String {
 /// Whether a browser would accept the value.
 /// Whether a declaration means something here.
 pub fn supports(name: &str, value: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    name.starts_with("--") && name.len() > 2 && !value.trim().is_empty()
-        || is_property(&lower) && !value.contains(['!', ';']) && is_valid(&lower, value.trim())
+    !value.contains(['!', ';']) && crate::css::sheet::supports_declaration(name, value)
 }
 
 fn is_valid(name: &str, value: &str) -> bool {
@@ -681,14 +680,12 @@ fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
         }
         .into(),
         "box-sizing" => if s.border_box { "border-box" } else { "content-box" }.into(),
-        "overflow" | "overflow-x" | "overflow-y" => if s.scroll {
-            "auto"
-        } else if s.clip {
-            "hidden"
-        } else {
-            "visible"
-        }
-        .into(),
+        "overflow-x" => s.used_overflow()[0].text().into(),
+        "overflow-y" => s.used_overflow()[1].text().into(),
+        "overflow" => match s.used_overflow() {
+            [x, y] if x == y => x.text().into(),
+            [x, y] => format!("{} {}", x.text(), y.text()),
+        },
         "flex-direction" => s.flex_direction.text().into(),
         "flex-wrap" => s.flex_wrap.text().into(),
         "flex-grow" => number(s.flex_grow),

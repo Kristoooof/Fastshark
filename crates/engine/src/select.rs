@@ -97,7 +97,7 @@ impl<'a> Walk<'a> {
                 self.out.push(Word { node: f.node, x, y: at.1, h: f.h, shaped: shaped.clone(), style, gap });
             }
         }
-        let port = if f.style.scroll && f.is_box() { (at.1, at.1 + f.h) } else { port };
+        let port = if f.style.moves && f.is_box() { (at.1, at.1 + f.h) } else { port };
         for c in &f.children {
             let is_text = matches!(c.frag.kind, FragmentKind::Text { .. });
             let block = if is_text { f } else { &*c.frag };

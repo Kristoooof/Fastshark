@@ -3,6 +3,7 @@
 pub mod background;
 pub mod color;
 pub mod effects;
+pub mod frame;
 pub mod grid;
 pub mod motion;
 pub mod property;

@@ -117,7 +117,7 @@ impl BoxNode {
     /// Margins do not collapse through these.
     pub fn is_formatting_root(&self) -> bool {
         let s = &self.style;
-        s.clip
+        s.is_scroll_box()
             || s.columns.is_some()
             || s.spans_columns
             || s.is_out_of_flow()
@@ -440,6 +440,23 @@ impl Builder<'_> {
             small.font_size *= 0.75;
             let text = if open { "▼\u{A0}" } else { "▶\u{A0}" }.to_string();
             out.push(Piece::Inline(Item::Text { text, node: id, style: Arc::new(small), words: OnceLock::new() }));
+        }
+        if style.list_inside
+            && style.display == Display::ListItem
+            && let Some(mark) = self.marker(id, style)
+        {
+            let text = match style.list_style {
+                ListStyle::Disc => "•\u{A0}".into(),
+                ListStyle::Circle => "◦\u{A0}".into(),
+                ListStyle::Square => "▪\u{A0}".into(),
+                _ => mark,
+            };
+            let mut mark = style.child();
+            if matches!(style.list_style, ListStyle::Disc | ListStyle::Circle | ListStyle::Square) {
+                // As far from the text as in Chromium.
+                mark.letter_spacing = mark.font_size * 0.375;
+            }
+            out.push(Piece::Inline(Item::Text { text, node: id, style: Arc::new(mark), words: OnceLock::new() }));
         }
         self.content(id, style, &mut Vec::new(), &mut out);
         self.wrap(id, style, out)

@@ -20,7 +20,7 @@ use crate::css::background::Layers;
 use crate::css::color::Color;
 use crate::css::effects;
 use crate::css::property::Display;
-use crate::css::property::{BorderStyle, Clear, Float, ListStyle, Pointer, Position, Size};
+use crate::css::property::{BorderStyle, Clear, Float, ListStyle, Overflow, Pointer, Position, Size};
 use crate::css::sheet::Viewport;
 use crate::css::values::Lp;
 use crate::dom::{Document, NodeId};
@@ -196,11 +196,18 @@ impl Fragment {
         ((x - room.0).max(0.0), (y - room.1).max(0.0))
     }
 
+    /// How far the user can scroll the contents.
+    pub fn user_range(&self) -> (f32, f32) {
+        let (x, y) = self.scroll_range();
+        let locked = self.style.used_overflow().map(|o| matches!(o, Overflow::Hidden | Overflow::Clip));
+        (if locked[0] { 0.0 } else { x }, if locked[1] { 0.0 } else { y })
+    }
+
     /// Where child `c` appears when this box is at `(x, y)`: scrolling and
     /// `position: sticky` included. `k` is the scale of all coordinates and
     /// `port` the vertical range of the surrounding scroll area.
     pub fn place(&self, c: &Child, (x, y): (f32, f32), k: f32, port: (f32, f32), scrolls: &Scrolls) -> (f32, f32) {
-        let (sx, sy) = if self.style.scroll && self.is_box() {
+        let (sx, sy) = if self.style.moves && self.is_box() {
             scrolls.get(&self.node).copied().unwrap_or_default()
         } else {
             (0.0, 0.0)
@@ -244,6 +251,8 @@ pub struct Layout {
     pub height: f32,
     /// How far the page can move sideways.
     pub room: f32,
+    /// Only scripts may scroll the page up and down.
+    pub locked: bool,
     /// Background of the whole canvas.
     pub background: Color,
     /// The element whose background went to the canvas.
@@ -338,6 +347,15 @@ pub struct Area {
     pub is_box: bool,
 }
 
+impl Area {
+    /// How far the contents can be scrolled, by a script at least.
+    pub fn scroll_room(&self) -> (f32, f32) {
+        let b = &self.borders;
+        let room = |content: f32, size: f32| (content - size).max(0.0);
+        (room(self.content.0, self.w - b[1] - b[3]), room(self.content.1, self.h - b[0] - b[2]))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn measure(
     f: &Fragment,
@@ -393,7 +411,7 @@ fn measure(
             }
         }
     }
-    let port = if f.style.scroll && is_box { (at.1, at.1 + f.h) } else { port };
+    let port = if f.style.moves && is_box { (at.1, at.1 + f.h) } else { port };
     for c in &f.children {
         measure(
             &c.frag,
@@ -470,7 +488,7 @@ fn hit_context(
         || hit_flow(f, at, p, port, scrolls, below.is_empty(), out)
         || !below.is_empty() && (top(below, out) || hit_own(f, at, p, out));
     if found && f.style.scroll && f.is_box() && out.scrollers.last().is_none_or(|s| s.0 != f.node) {
-        out.scrollers.push((f.node, f.scroll_range()));
+        out.scrollers.push((f.node, f.user_range()));
     }
     found
 }
@@ -540,12 +558,12 @@ fn hit_flow(
     if f.style.clip && f.is_box() && !is_inside(f, at, p) {
         return false;
     }
-    let port = if f.style.scroll && f.is_box() { (at.1, at.1 + f.h) } else { port };
+    let port = if f.style.moves && f.is_box() { (at.1, at.1 + f.h) } else { port };
     let mut children = f.children.iter().rev().filter(|c| !crate::paint::is_raised(&c.frag));
     let found = children.any(|c| hit_flow(&c.frag, f.place(c, at, 1.0, port, scrolls), p, port, scrolls, true, out))
         || own && hit_own(f, at, p, out);
     if found && f.style.scroll && f.is_box() {
-        out.scrollers.push((f.node, f.scroll_range()));
+        out.scrollers.push((f.node, f.user_range()));
     }
     found
 }
@@ -874,6 +892,7 @@ pub fn layout_again(
         width,
         height,
         room: room(doc, styles, width, viewport),
+        locked: hides(doc, styles, 1),
         background,
         canvas,
         images: resources.images.clone(),
@@ -882,13 +901,17 @@ pub fn layout_again(
     (layout, kept)
 }
 
+/// Whether the page hides what is too large: sideways, or up and down. `<html>`
+/// has a say in it, or else `<body>`.
+fn hides(doc: &Document, styles: &StyleTree, axis: usize) -> bool {
+    let of = |tag: &str| doc.find(tag).and_then(|n| styles.get(n)).map(|s| s.used_overflow());
+    let said = ["html", "body"].into_iter().filter_map(of).find(|o| *o != [Overflow::Visible; 2]);
+    said.is_some_and(|o| matches!(o[axis], Overflow::Hidden | Overflow::Clip))
+}
+
 /// How far a page of this width can move sideways.
 fn room(doc: &Document, styles: &StyleTree, width: f32, viewport: Viewport) -> f32 {
-    // The page hides what is too wide if `<html>` says so, or else `<body>`.
-    let hides = |tag: &str| doc.find(tag).and_then(|n| styles.get(n)).map_or((false, false), |s| (s.clip, s.scroll));
-    let (html, body) = (hides("html"), hides("body"));
-    let (clips, scrolls) = if html.0 { html } else { body };
-    let room = if clips && !scrolls { 0.0 } else { (width - viewport.width).max(0.0) };
+    let room = if hides(doc, styles, 0) { 0.0 } else { (width - viewport.width).max(0.0) };
     if room < 1.0 { 0.0 } else { room }
 }
 
@@ -1114,7 +1137,7 @@ impl<'a> Ctx<'a> {
         }
         let baseline = |v: Option<f32>| v.map(|v| v + dy);
         let (first, last) = (baseline(inner.first_baseline), baseline(inner.last_baseline));
-        if let Some(m) = &b.marker {
+        if let Some(m) = b.marker.as_ref().filter(|_| !s.list_inside) {
             let mut c = self.marker(b, m, dx, dy, first);
             if b.style.rtl {
                 // On the other side of the contents.

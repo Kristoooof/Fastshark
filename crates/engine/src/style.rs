@@ -3,6 +3,7 @@
 use crate::css::background::Layers;
 use crate::css::color::Color;
 use crate::css::effects::{Clip, Filter, Matrix, Shadow, Transform};
+use crate::css::frame::BorderImage;
 use crate::css::grid::Line;
 use crate::css::motion::{Keyframes, Motion};
 use crate::css::property::*;
@@ -85,6 +86,33 @@ impl Vars {
     }
 }
 
+/// What only few boxes have.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rare {
+    pub bars: Bars,
+    pub contained: [bool; 2],
+    pub snap: Option<Snap>,
+    /// Which part of it comes to rest: 0 is the start, 1 the end.
+    pub snap_align: [Option<f32>; 2],
+    pub snap_stop: bool,
+    pub snap_padding: [Lp; 4],
+    pub snap_margin: [f32; 4],
+}
+
+impl Default for Rare {
+    fn default() -> Rare {
+        Rare {
+            bars: Bars::Auto,
+            contained: [false; 2],
+            snap: None,
+            snap_align: [None; 2],
+            snap_stop: false,
+            snap_padding: [Lp::ZERO; 4],
+            snap_margin: [0.0; 4],
+        }
+    }
+}
+
 /// Several columns: how many at most, how wide at least, and the line between
 /// them with its width, style and colour.
 #[derive(Clone, Debug, PartialEq)]
@@ -152,6 +180,10 @@ pub struct ComputedStyle {
     /// Lines of about equal length (`text-wrap: balance`).
     pub balance: bool,
     pub list_style: ListStyle,
+    /// The mark is a part of the first line.
+    pub list_inside: bool,
+    /// Colours of the thumb and the groove of scroll bars.
+    pub bar_colors: Option<(Color, Color)>,
     pub hidden: bool,
     /// The mouse goes through to what is below.
     pub untouchable: bool,
@@ -184,7 +216,12 @@ pub struct ComputedStyle {
     pub bidi: Bidi,
     pub position: Position,
     pub border_box: bool,
+    /// As written, sideways and up and down.
+    pub overflow: [Overflow; 2],
+    /// What is outside of the box cannot be seen.
     pub clip: bool,
+    /// Scripts may scroll the contents, and what is sticky sticks to it.
+    pub moves: bool,
     /// Lines that are too long end in "…".
     pub ellipsis: bool,
     pub line_clamp: Option<u16>,
@@ -192,6 +229,9 @@ pub struct ComputedStyle {
     pub scroll: bool,
     pub shadows: Option<Arc<[Shadow]>>,
     pub outline: Option<Arc<Outline>>,
+    /// A picture instead of the border.
+    pub frame: Option<Arc<BorderImage>>,
+    pub rare: Option<Arc<Rare>>,
     pub filter: Option<Arc<[Filter]>>,
     pub transform: Option<Arc<Transform>>,
     pub motion: Option<Arc<Motion>>,
@@ -300,6 +340,8 @@ impl ComputedStyle {
                 break_word: false,
                 balance: false,
                 list_style: ListStyle::Disc,
+                list_inside: false,
+                bar_colors: None,
                 hidden: false,
                 untouchable: false,
                 unselectable: false,
@@ -321,12 +363,16 @@ impl ComputedStyle {
                 bidi: Bidi::Normal,
                 position: Position::Static,
                 border_box: false,
+                overflow: [Overflow::Visible; 2],
                 clip: false,
+                moves: false,
                 ellipsis: false,
                 line_clamp: None,
                 scroll: false,
                 shadows: None,
                 outline: None,
+                frame: None,
+                rare: None,
                 filter: None,
                 transform: None,
                 motion: None,
@@ -420,6 +466,8 @@ impl ComputedStyle {
             break_word: self.break_word,
             balance: self.balance,
             list_style: self.list_style,
+            list_inside: self.list_inside,
+            bar_colors: self.bar_colors,
             hidden: self.hidden,
             untouchable: self.untouchable,
             unselectable: self.unselectable,
@@ -485,6 +533,8 @@ impl ComputedStyle {
                 | "white-space"
                 | "overflow-wrap"
                 | "list-style-type"
+                | "list-style-position"
+                | "scrollbar-color"
                 | "visibility"
                 | "pointer-events"
                 | "user-select"
@@ -493,6 +543,10 @@ impl ComputedStyle {
                 | "border-spacing"
                 | "text-shadow"
                 | "cursor"
+                | "direction"
+                | "accent-color"
+                | "-webkit-text-fill-color"
+                | "text-underline-offset"
         );
         self.asks_parent |= !inherited && matches!(wide, Wide::Inherit);
         let src: &ComputedStyle = match wide {
@@ -521,6 +575,11 @@ impl ComputedStyle {
             "white-space" => copy!(white_space),
             "overflow-wrap" => copy!(break_word),
             "list-style-type" => copy!(list_style),
+            "list-style-position" => copy!(list_inside),
+            "scrollbar-color" => copy!(bar_colors),
+            "border-image" => copy!(frame),
+            // Nobody takes over only some of these.
+            "scrollbar-width" | "scroll-snap-type" | "scroll-snap-align" | "overscroll-behavior" => copy!(rare),
             "visibility" => copy!(hidden),
             "pointer-events" => copy!(untouchable),
             "appearance" | "-webkit-appearance" => copy!(plain),
@@ -536,7 +595,14 @@ impl ComputedStyle {
             "display" => copy!(display),
             "position" => copy!(position),
             "box-sizing" => copy!(border_box),
-            "overflow-x" => copy!(clip, scroll),
+            "overflow-x" => {
+                self.overflow[0] = src.overflow[0];
+                self.settle_overflow();
+            }
+            "overflow-y" => {
+                self.overflow[1] = src.overflow[1];
+                self.settle_overflow();
+            }
             "box-shadow" => copy!(shadows),
             "text-shadow" => copy!(text_shadows),
             "cursor" => copy!(pointer),
@@ -602,6 +668,35 @@ impl ComputedStyle {
                 }
             }
         }
+    }
+
+    /// Computed `overflow-x` and `overflow-y`: next to one that makes a scroll
+    /// container the others do so as well.
+    pub fn used_overflow(&self) -> [Overflow; 2] {
+        use Overflow::{Auto, Clip, Visible};
+        if self.overflow.iter().all(|o| matches!(o, Visible | Clip)) {
+            return self.overflow;
+        }
+        self.overflow.map(|o| if o == Visible { Auto } else { o })
+    }
+
+    /// Whether its contents are a world of their own, as for the parts of
+    /// controls, which only have `clip`.
+    pub fn is_scroll_box(&self) -> bool {
+        self.moves || self.clip && self.overflow == [Overflow::Visible; 2]
+    }
+
+    pub fn settle_overflow(&mut self) {
+        use Overflow::{Auto, Clip, Scroll, Visible};
+        let used = self.used_overflow();
+        self.clip = used != [Visible; 2];
+        self.moves = !used.iter().all(|o| matches!(o, Visible | Clip));
+        self.scroll = used.iter().any(|o| matches!(o, Auto | Scroll));
+    }
+
+    /// The window does what the page or its body says about it.
+    fn leave_overflow_to_window(&mut self) {
+        (self.clip, self.moves, self.scroll) = (false, false, false);
     }
 
     /// Used border widths: zero without a style, whole pixels otherwise.
@@ -1709,6 +1804,9 @@ impl<'a> Cascade<'a> {
         if is_root || s.is_out_of_flow() || s.float != Float::None {
             s.in_line = s.display.is_inline();
             s.display = s.display.blockified();
+        }
+        if is_root || self.doc.tag(id) == Some("body") && parent.overflow == [Overflow::Visible; 2] {
+            s.leave_overflow_to_window();
         }
         let s = Arc::new(s);
         self.unique += 1;

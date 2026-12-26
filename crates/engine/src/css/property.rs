@@ -4,6 +4,7 @@
 use super::background;
 use super::color::{self, Color};
 use super::effects;
+use super::frame;
 use super::grid;
 use super::syntax::{Cv, parse_values, split_commas, trim, words};
 use super::values::{Calc, Lp, UnitContext, length, number};
@@ -47,6 +48,7 @@ keywords!(Display {
     TableCaption = "table-caption",
     TableColumn = "table-column" | "table-column-group",
 });
+keywords!(Overflow { Visible = "visible", Clip = "clip", Hidden = "hidden", Auto = "auto" | "overlay", Scroll = "scroll" });
 keywords!(Position { Static = "static", Relative = "relative", Absolute = "absolute", Fixed = "fixed", Sticky = "sticky" | "-webkit-sticky" });
 /// How the mouse looks; the names are those of CSS.
 pub type Pointer = &'static str;
@@ -118,6 +120,31 @@ pub enum ColumnPart {
     RuleStyle(BorderStyle),
     RuleColor(Option<Color>),
     Fills(bool),
+}
+
+keywords!(/** The bars of a box that can be scrolled. */ Bars { Auto = "auto", Thin = "thin", None = "none" });
+
+/// Something that few boxes have.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RarePart {
+    Bars(Bars),
+    /// `overscroll-behavior` sideways, and up and down: what is left of a
+    /// scroll does not go on to the box around.
+    Contained([Option<bool>; 2]),
+    Snap(Option<Snap>),
+    SnapAlign([Option<f32>; 2]),
+    SnapStop(bool),
+    SnapPadding(usize, Calc),
+    SnapMargin(usize, Calc),
+}
+
+/// Where the contents may come to rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Snap {
+    /// Sideways, and up and down.
+    pub axes: [bool; 2],
+    /// Not only when it is near.
+    pub always: bool,
 }
 
 /// A part of the line around a box.
@@ -326,10 +353,8 @@ pub enum Property {
     Display(Display),
     Position(Position),
     BorderBox(bool),
-    Clip {
-        clip: bool,
-        scroll: bool,
-    },
+    /// Sideways, and up and down.
+    Overflow([Option<Overflow>; 2]),
     Hidden(bool),
     Untouchable(bool),
     /// `user-select: none`
@@ -413,6 +438,10 @@ pub enum Property {
     Shadows(Arc<[effects::Shadow<Calc>]>),
     TextShadows(Arc<[effects::Shadow<Calc>]>),
     Outline(OutlinePart),
+    Frame(frame::FramePart),
+    Rare(RarePart),
+    ListInside(bool),
+    BarColors(Option<(Color, Color)>),
     Columns(ColumnPart),
     Accent(Option<Color>),
     LineColor(Option<Color>),
@@ -488,15 +517,15 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("flex", &["flex-grow", "flex-shrink", "flex-basis"]),
     ("flex-flow", &["flex-direction", "flex-wrap"]),
     ("gap", &["row-gap", "column-gap"]),
-    ("list-style", &["list-style-type"]),
+    ("list-style", &["list-style-type", "list-style-position"]),
     ("text-decoration", &["text-decoration-line", "text-decoration-color", "text-decoration-style", "text-decoration-thickness"]),
-    ("overflow", &["overflow-x"]),
+    ("overflow", &["overflow-x", "overflow-y"]),
     ("", &["display", "position", "box-sizing", "visibility", "pointer-events", "user-select", "-webkit-user-select", "opacity", "z-index", "isolation", "will-change", "contain", "mix-blend-mode", "backdrop-filter", "width", "height", "min-width",
            "min-height", "max-width", "max-height", "aspect-ratio", "border-radius", "border-collapse",
            "border-spacing", "color", "letter-spacing", "text-align", "text-indent", "text-transform", "white-space",
            "vertical-align", "overflow-wrap", "order", "justify-content", "align-items", "align-self",
            "align-content", "content", "mask-image", "object-fit",
-           "box-shadow", "text-underline-offset", "accent-color", "-webkit-text-fill-color", "text-shadow", "outline", "cursor", "columns", "column-span", "break-before", "break-inside", "appearance", "-webkit-appearance", "container-type", "container-name", "scroll-behavior", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
+           "box-shadow", "text-underline-offset", "accent-color", "-webkit-text-fill-color", "text-shadow", "outline", "cursor", "columns", "column-span", "break-before", "break-inside", "appearance", "-webkit-appearance", "container-type", "container-name", "scroll-behavior", "scrollbar-width", "scrollbar-color", "scroll-snap-type", "scroll-snap-align", "overscroll-behavior", "border-image", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
 ];
 
 fn wide(name: &str, w: Wide, out: &mut Vec<Property>) {
@@ -519,47 +548,70 @@ pub fn mixes_current_color(value: &str) -> bool {
 }
 
 /// Parses one declaration into longhands. Empty means unknown or invalid.
+/// Old names that pages still carry around, as the compatibility standard
+/// lists them.
+pub fn without_prefix(name: &str) -> &str {
+    let Some(n) = name.strip_prefix("-webkit-") else { return name };
+    match n {
+        "padding-start" => "padding-inline-start",
+        "padding-end" => "padding-inline-end",
+        "padding-before" => "padding-block-start",
+        "padding-after" => "padding-block-end",
+        "margin-start" => "margin-inline-start",
+        "margin-end" => "margin-inline-end",
+        "margin-before" => "margin-block-start",
+        "margin-after" => "margin-block-end",
+        "border-start" => "border-inline-start",
+        "border-end" => "border-inline-end",
+        "mask-box-image" => "mask-border",
+        n if n.starts_with("animation")
+            || n.starts_with("transition")
+            || n.starts_with("column")
+            || n.starts_with("flex")
+            || n.starts_with("border-") && n.ends_with("radius")
+            || n.starts_with("mask-") && n != "mask-composite"
+            || matches!(
+                n,
+                "order"
+                    | "align-items"
+                    | "align-self"
+                    | "align-content"
+                    | "justify-content"
+                    | "box-sizing"
+                    | "box-shadow"
+                    | "background-size"
+                    | "background-clip"
+                    | "background-origin"
+                    | "border-image"
+                    | "line-clamp"
+                    | "mask"
+                    | "filter"
+                    | "backdrop-filter"
+                    | "transform"
+                    | "transform-origin"
+                    | "transform-style"
+                    | "perspective"
+                    | "perspective-origin"
+                    | "backface-visibility"
+                    | "clip-path"
+                    | "opacity"
+                    | "appearance"
+                    | "user-select"
+                    | "text-decoration"
+                    | "text-size-adjust"
+                    | "writing-mode"
+                    | "shape-outside"
+            ) =>
+        {
+            n
+        }
+        _ => name,
+    }
+}
+
 pub fn parse_declaration(name: &str, value: &str) -> Vec<Property> {
     let mut out = Vec::new();
-    // Old prefixed names that pages still carry around.
-    let name = match name.strip_prefix("-webkit-") {
-        Some("padding-start") => "padding-inline-start",
-        Some("padding-end") => "padding-inline-end",
-        Some("margin-start") => "margin-inline-start",
-        Some("margin-end") => "margin-inline-end",
-        Some(
-            n @ ("column-count"
-            | "column-width"
-            | "columns"
-            | "column-gap"
-            | "column-rule"
-            | "column-rule-width"
-            | "column-rule-style"
-            | "column-rule-color"
-            | "column-fill"
-            | "column-span"
-            | "flex"
-            | "flex-grow"
-            | "flex-shrink"
-            | "flex-basis"
-            | "flex-direction"
-            | "flex-wrap"
-            | "flex-flow"
-            | "order"
-            | "align-items"
-            | "align-self"
-            | "align-content"
-            | "justify-content"
-            | "box-sizing"
-            | "background-size"
-            | "border-top-left-radius"
-            | "border-top-right-radius"
-            | "border-bottom-left-radius"
-            | "border-bottom-right-radius"
-            | "line-clamp"),
-        ) => n,
-        _ => name,
-    };
+    let name = without_prefix(name);
     if name.starts_with("--") {
         out.push(Property::Custom(name.into(), value.trim().into()));
         return out;
@@ -913,8 +965,9 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         "position" => Property::Position(Position::parse(k?)?),
         "box-sizing" => Property::BorderBox(k? == "border-box"),
         "overflow" | "overflow-x" | "overflow-y" => {
-            let scroll = w.iter().any(|c| c.is("auto") || c.is("scroll") || c.is("overlay"));
-            Property::Clip { clip: w.iter().any(|c| !c.is("visible")), scroll }
+            let x = Overflow::parse(&keyword(first)?)?;
+            let y = w.get(1).map_or(Some(x), |c| Overflow::parse(&keyword(c)?))?;
+            Property::Overflow([(name != "overflow-y").then_some(x), (name != "overflow-x").then_some(y)])
         }
         n if n.contains("animation") || n.contains("transition") => {
             let parts = super::motion::parse(n.strip_prefix("-webkit-").unwrap_or(n), v)?;
@@ -1004,7 +1057,10 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         "padding-inline-end" => Property::Padding(1, length(one?)?),
         "padding-block-start" => Property::Padding(0, length(one?)?),
         "padding-block-end" => Property::Padding(2, length(one?)?),
-        "border" => return border(&w, 0..4, out),
+        "border" => {
+            out.push(Property::Frame(frame::FramePart::Source(background::Image::None)));
+            return border(&w, 0..4, out);
+        }
         "border-width" => {
             let s = sides(w.iter().map(|c| border_width(c)).collect::<Option<Vec<_>>>()?)?;
             out.extend(s.into_iter().enumerate().map(|(i, s)| Property::BorderWidth(i, s)));
@@ -1024,6 +1080,78 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             let horizontal: Vec<&Cv> = w.iter().copied().take_while(|c| **c != Cv::Slash).collect();
             let s = sides(horizontal.into_iter().map(length).collect::<Option<Vec<_>>>()?)?;
             out.extend(s.into_iter().enumerate().map(|(i, s)| Property::Radius(i, s)));
+            return Some(());
+        }
+        "border-image" => {
+            out.extend(frame::shorthand(v)?.into_iter().map(Property::Frame));
+            return Some(());
+        }
+        n if n.starts_with("border-image-") => Property::Frame(frame::longhand(&n["border-image-".len()..], v)?),
+        "scrollbar-width" => Property::Rare(RarePart::Bars(Bars::parse(k?)?)),
+        "scrollbar-color" if k == Some("auto") => Property::BarColors(None),
+        "scrollbar-color" => {
+            let [thumb, track] = w[..] else { return None };
+            let of = |c| Some(color::parse(c)?.unwrap_or(Color::BLACK));
+            Property::BarColors(Some((of(thumb)?, of(track)?)))
+        }
+        "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" => {
+            let of = |c: &Cv| match keyword(c)?.as_str() {
+                "auto" => Some(false),
+                "contain" | "none" => Some(true),
+                _ => None,
+            };
+            let (x, y) = (of(first)?, of(w.get(1).unwrap_or(&first))?);
+            let axes = [(!name.ends_with("-y")).then_some(x), (!name.ends_with("-x")).then_some(y)];
+            Property::Rare(RarePart::Contained(axes))
+        }
+        "scroll-snap-type" => {
+            let axes = match keyword(first)?.as_str() {
+                "none" => {
+                    out.push(Property::Rare(RarePart::Snap(None)));
+                    return Some(());
+                }
+                "x" | "inline" => [true, false],
+                "y" | "block" => [false, true],
+                "both" => [true, true],
+                _ => return None,
+            };
+            let always = w.get(1).is_some_and(|c| c.is("mandatory"));
+            Property::Rare(RarePart::Snap(Some(Snap { axes, always })))
+        }
+        "scroll-snap-align" => {
+            // First up and down, then sideways.
+            let of = |c: &Cv| match keyword(c)?.as_str() {
+                "none" => Some(None),
+                "start" => Some(Some(0.0)),
+                "center" => Some(Some(0.5)),
+                "end" => Some(Some(1.0)),
+                _ => None,
+            };
+            let y = of(first)?;
+            Property::Rare(RarePart::SnapAlign([w.get(1).map_or(Some(y), |c| of(c))?, y]))
+        }
+        "scroll-snap-stop" => Property::Rare(RarePart::SnapStop(k? == "always")),
+        n if n.starts_with("scroll-margin") || n.starts_with("scroll-padding") => {
+            let (kind, side) = n["scroll-".len()..].split_at(if n.contains("margin") { 6 } else { 7 });
+            let of = |c: &Cv| if c.is("auto") && kind == "padding" { Some(Calc::Px(0.0)) } else { length(c) };
+            let l = w.iter().map(|c| of(c)).collect::<Option<Vec<_>>>()?;
+            let part = |i: usize, c: Calc| {
+                Property::Rare(if kind == "margin" { RarePart::SnapMargin(i, c) } else { RarePart::SnapPadding(i, c) })
+            };
+            let at: &[usize] = match side {
+                "" => {
+                    out.extend(sides(l)?.into_iter().enumerate().map(|(i, c)| part(i, c)));
+                    return Some(());
+                }
+                "-inline" => &[3, 1],
+                "-block" => &[0, 2],
+                "-top" | "-block-start" => &[0],
+                "-right" | "-inline-end" => &[1],
+                "-bottom" | "-block-end" => &[2],
+                "-left" | "-inline-start" => &[3],
+                _ => return None,
+            };
+            out.extend(at.iter().enumerate().map(|(n, i)| part(*i, l.get(n).unwrap_or(&l[0]).clone())));
             return Some(());
         }
         "border-collapse" => Property::BorderCollapse(k? == "collapse"),
@@ -1113,7 +1241,20 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         "overflow-wrap" | "word-wrap" => Property::BreakWord(k? != "normal"),
         "word-break" => Property::BreakWord(matches!(k?, "break-all" | "break-word")),
         "list-style-type" => Property::ListStyle(ListStyle::parse(k?)?),
-        "list-style" => Property::ListStyle(w.iter().filter_map(|c| ListStyle::parse(&keyword(c)?)).next_back()?),
+        "list-style-position" => Property::ListInside(match k? {
+            "inside" => true,
+            "outside" => false,
+            _ => return None,
+        }),
+        "list-style" => {
+            let style = w.iter().filter_map(|c| ListStyle::parse(&keyword(c)?)).next_back();
+            let is_known = |c: &&Cv| !matches!(keyword(c).as_deref(), Some(k) if !matches!(k, "inside" | "outside") && ListStyle::parse(k).is_none());
+            if !w.iter().all(is_known) {
+                return None;
+            }
+            out.push(Property::ListInside(w.iter().any(|c| c.is("inside"))));
+            Property::ListStyle(style.unwrap_or(ListStyle::Disc))
+        }
         "flex-direction" => Property::FlexDirection(FlexDirection::parse(k?)?),
         "flex-wrap" => Property::FlexWrap(FlexWrap::parse(k?)?),
         "flex-flow" => {
@@ -1444,7 +1585,10 @@ impl Property {
             Property::Display(v) => s.display = *v,
             Property::Position(v) => s.position = *v,
             Property::BorderBox(v) => s.border_box = *v,
-            Property::Clip { clip, scroll } => (s.clip, s.scroll) = (*clip, *scroll),
+            Property::Overflow(both) => {
+                both.iter().zip(&mut s.overflow).for_each(|(new, o)| *o = new.unwrap_or(*o));
+                s.settle_overflow();
+            }
             Property::Hidden(v) => s.hidden = *v,
             Property::Motion(p) => {
                 let mut m = s.motion.as_deref().cloned().unwrap_or_default();
@@ -1548,6 +1692,25 @@ impl Property {
             }
             Property::BreakWord(v) => s.break_word = *v,
             Property::ListStyle(v) => s.list_style = *v,
+            Property::ListInside(v) => s.list_inside = *v,
+            Property::BarColors(v) => s.bar_colors = *v,
+            // Every `border` takes the picture away, but few boxes have one.
+            Property::Frame(frame::FramePart::Source(background::Image::None)) => s.frame = None,
+            Property::Frame(part) => Arc::make_mut(s.frame.get_or_insert_default()).apply(part, u),
+            Property::Rare(part) => {
+                let r = Arc::make_mut(s.rare.get_or_insert_default());
+                match part {
+                    RarePart::Bars(b) => r.bars = *b,
+                    RarePart::Contained(v) => {
+                        v.iter().zip(&mut r.contained).for_each(|(new, c)| *c = new.unwrap_or(*c));
+                    }
+                    RarePart::Snap(v) => r.snap = *v,
+                    RarePart::SnapAlign(v) => r.snap_align = *v,
+                    RarePart::SnapStop(v) => r.snap_stop = *v,
+                    RarePart::SnapPadding(i, v) => r.snap_padding[*i] = len(v),
+                    RarePart::SnapMargin(i, v) => r.snap_margin[*i] = px(v),
+                }
+            }
             Property::FlexDirection(v) => s.flex_direction = *v,
             Property::FlexWrap(v) => s.flex_wrap = *v,
             Property::Grow(v) => s.flex_grow = *v,

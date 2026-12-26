@@ -324,7 +324,7 @@ impl<'a> Ctx<'a> {
         let max = specified(max_prop).unwrap_or(f32::INFINITY);
         // `min-width: auto` keeps items from shrinking below their content.
         let min = match min_prop {
-            Size::Auto if s.clip => edges,
+            Size::Auto if s.is_scroll_box() => edges,
             Size::Auto => {
                 let floor = if row {
                     self.content_width(b).0 + edges

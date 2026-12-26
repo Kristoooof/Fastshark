@@ -1,5 +1,6 @@
 //! Pages: everything loaded for one document, shared by all tabs showing it.
 
+use crate::css::background::Image;
 use crate::css::property::Display;
 use crate::css::selector::Traits;
 use crate::css::sheet::FontFace;
@@ -178,8 +179,10 @@ pub enum Wanted {
     Sprite(Arc<str>),
 }
 
-fn images_of(s: &style::ComputedStyle) -> impl Iterator<Item = &Arc<str>> {
-    [&s.layers, &s.mask].into_iter().flatten().flat_map(|l| l.urls())
+/// The addresses of the pictures around and behind a box.
+pub fn images_of(s: &style::ComputedStyle) -> impl Iterator<Item = &Arc<str>> {
+    let frame = s.frame.iter().filter_map(|f| if let Image::Url(u) = &f.source { Some(u) } else { None });
+    [&s.layers, &s.mask].into_iter().flatten().flat_map(|l| l.urls()).chain(frame)
 }
 
 /// What a tab shows.

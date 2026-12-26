@@ -70,7 +70,7 @@ fn parts_of(f: &Fragment, y: f32, out: &mut Vec<Piece>, tops: &mut Vec<f32>) {
                 continue;
             }
             FragmentKind::Image(..) => true,
-            _ => g.children.is_empty() || g.is_box() && (s.unbroken || s.clip || s.transform.is_some()),
+            _ => g.children.is_empty() || g.is_box() && (s.unbroken || s.is_scroll_box() || s.transform.is_some()),
         };
         tops.push(top);
         if whole || matches!(s.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid) && g.is_box()

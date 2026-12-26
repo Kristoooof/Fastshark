@@ -1,6 +1,7 @@
 //! Style sheets: rules, media queries, cascade layers and the rule index.
 
 use super::background::{Image, Part};
+use super::frame::FramePart;
 use super::motion::{Easing, Keyframe, Keyframes};
 use super::property::font_width;
 use super::property::{ContentPart, Declaration, Property, parse_declaration};
@@ -316,73 +317,77 @@ fn range(w: &[&Cv]) -> MediaQuery {
     MediaQuery::All(all)
 }
 
-/// Replaces `selector(…)` tests by conditions with a known answer.
-fn selector_support(args: &str) -> String {
-    let mut out = args.to_string();
-    while let Some(i) = out.find("selector(") {
-        let start = i + "selector(".len();
-        let end = scan_until(&out, start, b")");
-        let known = parse_list(&out[start..end]).is_some();
-        out.replace_range(i..(end + 1).min(out.len()), if known { "(color:red)" } else { "(color:-)" });
-    }
-    out
-}
-
 /// The condition of an `@supports` rule.
 pub fn supports_text(condition: &str) -> bool {
-    supports(&parse_values(condition))
+    supports(condition, 0)
 }
 
-fn supports(v: &[Cv]) -> bool {
-    let w = words(v);
+fn supports(src: &str, depth: u32) -> bool {
+    let mut rest = src.trim_start();
     let mut result: Option<bool> = None;
-    let (mut op_or, mut negate) = (false, false);
-    for c in w {
-        let value = match c {
-            Cv::Ident(k) => {
-                match k.to_ascii_lowercase().as_str() {
-                    "not" => negate = true,
-                    "or" => op_or = true,
-                    "and" => op_or = false,
-                    _ => return false,
-                }
-                continue;
+    let (mut or, mut not) = (false, false);
+    while !rest.is_empty() && depth < 32 {
+        let word = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).unwrap_or(rest.len());
+        let (name, after) = (rest[..word].to_ascii_lowercase(), &rest[word..]);
+        if !after.starts_with('(') || matches!(&*name, "not" | "and" | "or") {
+            match name.as_str() {
+                "not" => not = true,
+                "or" => or = true,
+                "and" => or = false,
+                _ => return false,
             }
-            Cv::Paren(inner) => {
-                let iw = words(inner);
-                match (iw.first().and_then(|c| c.ident()), iw.get(1)) {
-                    (Some(name), Some(Cv::Delim(':'))) => supports_declaration(name, &iw[2..]),
-                    _ => supports(inner),
-                }
-            }
+            rest = after.trim_start();
+            continue;
+        }
+        let end = scan_until(after, 1, b")");
+        let inside = after[1..end].trim();
+        let value = match name.as_str() {
+            "" => match inside.split_once(':') {
+                Some((n, v)) if !n.trim().contains([' ', '(']) => supports_declaration(n.trim(), v.trim()),
+                _ => supports(inside, depth + 1),
+            },
+            "selector" => parse_list(inside).is_some_and(|l| l.len() == 1),
+            "font-format" => matches!(inside, "woff2" | "woff" | "opentype" | "truetype"),
+            "font-tech" => matches!(inside, "variations" | "features-opentype"),
             _ => false,
         };
-        let value = value != std::mem::take(&mut negate);
+        let value = value != std::mem::take(&mut not);
         result = Some(match result {
             None => value,
-            Some(r) if op_or => r || value,
+            Some(r) if or => r || value,
             Some(r) => r && value,
         });
+        rest = after.get(end + 1..).unwrap_or_default().trim_start();
     }
     result.unwrap_or(false)
 }
 
-fn supports_declaration(name: &str, value: &[&Cv]) -> bool {
-    if name.starts_with("--") {
+/// Whether a declaration would do something here.
+pub fn supports_declaration(name: &str, value: &str) -> bool {
+    /// They change nothing that could be seen with a mouse on a screen.
+    const NEEDLESS: [&str; 7] = [
+        "touch-action",
+        "overflow-anchor",
+        "-webkit-tap-highlight-color",
+        "-webkit-font-smoothing",
+        "text-rendering",
+        "orphans",
+        "widows",
+    ];
+    let name = name.to_ascii_lowercase();
+    let value = value.rsplit_once('!').filter(|v| v.1.trim() == "important").map_or(value, |v| v.0).trim();
+    if name.starts_with("--") && name.len() > 2 {
         return true;
     }
-    if value.iter().any(|c| c.is("subgrid") || c.is("masonry")) {
+    let is_new = |c: &Cv| c.is("subgrid") || c.is("masonry");
+    if value.is_empty() || parse_values(value).iter().any(is_new) {
         return false;
     }
-    let text = match value {
-        [Cv::Ident(k)] => k.clone(),
-        [Cv::Number(n)] => n.to_string(),
-        [Cv::Dim(n, u)] => format!("{n}{u}"),
-        [Cv::Percent(n)] => format!("{n}%"),
-        // Rarely anything but colour functions; an optimistic answer is best.
-        _ => return matches!(name, "color" | "background" | "background-color" | "width"),
-    };
-    !parse_declaration(name, &text).is_empty()
+    let is_wide =
+        matches!(value.to_ascii_lowercase().as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer");
+    NEEDLESS.contains(&&*name)
+        || is_wide && crate::script::style::is_property(&name)
+        || !parse_declaration(&name, value).is_empty()
 }
 
 /// Parses the inside of `{ … }` or a `style` attribute.
@@ -671,7 +676,7 @@ impl Stylesheet {
                 self.inside(body, &Place { container, ..place.clone() }, depth + 1);
             }
             "supports" => {
-                if supports(&parse_values(&selector_support(args))) {
+                if supports_text(args) {
                     self.inside(body, place, depth + 1);
                 }
             }
@@ -735,14 +740,17 @@ impl Stylesheet {
             {
                 *v = new.into();
             }
-            if let Property::Layers { part: Part::Images(images), .. } = &mut d.property {
-                for i in images {
-                    if let Image::Url(u) = i
-                        && !u.starts_with("data:")
-                        && let Ok(full) = base.join(u)
-                    {
-                        *i = Image::Url(full.as_str().into());
-                    }
+            let images = match &mut d.property {
+                Property::Layers { part: Part::Images(images), .. } => &mut images[..],
+                Property::Frame(FramePart::Source(image)) => std::slice::from_mut(image),
+                _ => &mut [],
+            };
+            for i in images {
+                if let Image::Url(u) = i
+                    && !u.starts_with("data:")
+                    && let Ok(full) = base.join(u)
+                {
+                    *i = Image::Url(full.as_str().into());
                 }
             }
         }

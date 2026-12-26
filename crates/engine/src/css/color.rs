@@ -164,7 +164,14 @@ pub fn named(name: &str) -> Option<Color> {
         "linktext" => return Some(Color(0xFF00_00EE)),
         "graytext" => return Some(Color(0xFF80_8080)),
         "highlight" => return Some(Color(0xFF00_78D7)),
-        "highlighttext" => return Some(Color::WHITE),
+        "selecteditem" => return Some(Color(0xFF19_67D2)),
+        "highlighttext" | "selecteditemtext" => return Some(Color::WHITE),
+        "mark" => return Some(Color(0xFFFF_FF00)),
+        "marktext" => return Some(Color::BLACK),
+        "visitedtext" => return Some(Color(0xFF55_1A8B)),
+        "activetext" => return Some(Color(0xFFFF_0000)),
+        "accentcolor" => return Some(Color(0xFF00_75FF)),
+        "accentcolortext" => return Some(Color::WHITE),
         _ => {}
     }
     let i = NAMED.binary_search_by(|(n, _)| (*n).cmp(name)).ok()?;

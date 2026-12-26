@@ -151,6 +151,11 @@ fn keys() {
 }
 
 #[test]
+fn scrolling() {
+    compare("scrolling");
+}
+
+#[test]
 fn names() {
     compare("names");
 }

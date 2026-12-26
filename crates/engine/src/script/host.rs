@@ -3,6 +3,7 @@
 use super::frames;
 use super::nodes::{self, Watch, arg_text, node_of, text_value, wrap, wrap_or_null};
 use super::{DialogKind, Msg, Output, Timer, World, move_focus, style, world};
+use crate::css::property::Overflow;
 use crate::css::sheet::{MediaQuery, Stylesheet, supports_text};
 use crate::css::syntax::scan_until;
 use crate::dom::{Document, NodeId};
@@ -750,8 +751,8 @@ fn media(vm: &mut Vm, c: Call) -> Res {
 
 fn supports(vm: &mut Vm, c: Call) -> Res {
     let q = arg_text(vm, c, 0)?;
-    let q = if q.trim_start().starts_with('(') || q.contains('(') && !q.contains(':') { q } else { format!("({q})") };
-    Ok(Value::Bool(supports_text(&q)))
+    // A declaration may stand there without its brackets.
+    Ok(Value::Bool(supports_text(&q) || supports_text(&format!("({q})"))))
 }
 
 // ---- Sizes and scrolling ----
@@ -905,7 +906,12 @@ fn scrolled(vm: &mut Vm, c: Call) -> Res {
     let id = node(vm, c, 0);
     let w = frames::laid_out(vm);
     let (x, y) = match id {
-        Some(n) if !is_page(w, n) => w.scrolls.get(&n).copied().unwrap_or_default(),
+        Some(n) if !is_page(w, n) => {
+            if w.scrolls.contains_key(&n) {
+                w.view(); // the contents may be shorter now
+            }
+            w.scrolls.get(&n).copied().unwrap_or_default()
+        }
         _ => (-crate::layout::left_of(&w.scrolls), w.scroll),
     };
     Ok(numbers(vm, &[x, y]))
@@ -913,13 +919,15 @@ fn scrolled(vm: &mut Vm, c: Call) -> Res {
 
 pub fn scroll_box(w: &mut World, n: NodeId, x: Option<f32>, y: Option<f32>) {
     let Some(a) = w.measure(n).filter(|a| a.is_box) else { return };
-    let scrolls = w.styles().get(n).is_some_and(|s| s.scroll || s.clip);
+    let scrolls = w.styles().get(n).is_some_and(|s| s.moves);
     if !scrolls {
         return;
     }
-    let room = (a.content.0 - (a.w - a.borders[1] - a.borders[3]), a.content.1 - (a.h - a.borders[0] - a.borders[2]));
+    let room = a.scroll_room();
+    let fixed = w.styles().get(n).map(|s| s.overflow.map(|o| o == Overflow::Clip)).unwrap_or_default();
+    let (x, y) = (x.filter(|_| !fixed[0]), y.filter(|_| !fixed[1]));
     let old = w.scrolls.get(&n).copied().unwrap_or_default();
-    let new = (x.unwrap_or(old.0).clamp(0.0, room.0.max(0.0)), y.unwrap_or(old.1).clamp(0.0, room.1.max(0.0)));
+    let new = (x.unwrap_or(old.0).clamp(0.0, room.0), y.unwrap_or(old.1).clamp(0.0, room.1));
     if new != old {
         w.scrolls.insert(n, new);
         if w.trying {
@@ -960,7 +968,7 @@ fn into_view(w: &mut World, id: NodeId, place: f32, nearest: bool) {
     // Boxes around it first, from the inside out.
     let doc = w.dom.doc.clone();
     for p in std::iter::successors(doc.parent_element(id), |n| doc.parent_element(*n)) {
-        if w.styles().get(p).is_some_and(|s| s.scroll)
+        if w.styles().get(p).is_some_and(|s| s.moves)
             && !is_page(w, p)
             && let (Some(a), Some(b)) = (w.measure(id), w.measure(p))
         {

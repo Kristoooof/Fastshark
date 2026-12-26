@@ -72,7 +72,7 @@ pub fn find<'a>(l: &'a Layout, node: NodeId, scroll: f32, scrolls: &Scrolls) -> 
         if f.node == node && f.is_box() {
             return Some((f, at));
         }
-        let port = if f.style.scroll && f.is_box() { (at.1, at.1 + f.h) } else { port };
+        let port = if f.style.moves && f.is_box() { (at.1, at.1 + f.h) } else { port };
         f.children.iter().find_map(|c| look(&c.frag, f.place(c, at, 1.0, port, scrolls), port, node, scrolls))
     }
     let port = (0.0, l.viewport.height);

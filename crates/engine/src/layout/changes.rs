@@ -29,8 +29,7 @@ type Pictures = HashMap<Arc<str>, Arc<ImageData>>;
 
 /// Whether a background or mask is there now which was not before.
 fn gets(s: &ComputedStyle, (old, new): (&Pictures, &Pictures)) -> bool {
-    let mut urls = [&s.layers, &s.mask].into_iter().flatten().flat_map(|l| l.urls());
-    urls.any(|u| new.contains_key(u) && !old.contains_key(u))
+    crate::page::images_of(s).any(|u| new.contains_key(u) && !old.contains_key(u))
 }
 
 type Place = (f32, f32);
@@ -148,7 +147,7 @@ pub fn place_of(layout: &Layout, node: NodeId, scroll: f32, scale: f32, scrolls:
         if f.is_box() && has_effects(f) {
             return None;
         }
-        let port = if f.style.scroll && f.is_box() { (at.1, at.1 + f.h * w.scale) } else { port };
+        let port = if f.style.moves && f.is_box() { (at.1, at.1 + f.h * w.scale) } else { port };
         f.children.iter().find_map(|c| find(&c.frag, f.place(c, at, w.scale, port, w.scrolls), port, node, w))
     }
     let screen = Rect::new(0, 0, 0, 0);
@@ -174,7 +173,7 @@ impl Walk<'_> {
     /// Finds what does not move along with the page.
     fn slide(&mut self, f: &Fragment, at: Place, to: Place, by: f32, port: Place) {
         // What sticks inside of a scrolling box moves along with that.
-        if !f.sticks || f.is_box() && f.style.scroll {
+        if !f.sticks || f.is_box() && f.style.moves {
             return;
         }
         for c in &f.children {
@@ -209,7 +208,7 @@ impl Walk<'_> {
             // Also what seems to be elsewhere may get to the screen by them.
             (self.parts, self.screen) = (Parts::default(), Rect::new(-1_000_000, -1_000_000, 2_000_000, 2_000_000));
         }
-        let port = if b.style.scroll && b.is_box() { (at.1, at.1 + b.h * self.scale) } else { port };
+        let port = if b.style.moves && b.is_box() { (at.1, at.1 + b.h * self.scale) } else { port };
         // What has come or gone is most often in one place.
         let same = |(c, d): &(&Child, &Child)| c.frag.node == d.frag.node;
         let (old, new) = (&a.children, &b.children);

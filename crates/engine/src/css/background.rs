@@ -2,7 +2,7 @@
 //! use the same syntax and types.
 
 use super::color::{self, Color};
-use super::property::Property;
+use super::property::{Blend, Property};
 use super::syntax::{Cv, split_commas, words};
 use super::values::{Calc, Lp, UnitContext, length};
 use std::sync::Arc;
@@ -63,7 +63,11 @@ pub enum Part {
     Images(Vec<Image>),
     Sizes(Vec<Size<Calc>>),
     Positions(Vec<(Calc, Calc)>),
+    PositionsX(Vec<Calc>),
+    PositionsY(Vec<Calc>),
     Repeats(Vec<(bool, bool)>),
+    /// How each is mixed with those below and with the colour.
+    Blends(Vec<Blend>),
     Origins(Vec<Area>),
     Clips(Vec<Area>),
     Composites(Vec<Composite>),
@@ -118,6 +122,7 @@ pub struct Layers {
     clips: Vec<Area>,
     composites: Vec<Composite>,
     fixed: Vec<bool>,
+    blends: Vec<Blend>,
     pub is_mask: bool,
 }
 
@@ -142,12 +147,20 @@ impl Layers {
                     .collect();
             }
             Part::Positions(v) => self.positions = v.iter().map(|(a, b)| (a.compute(u), b.compute(u))).collect(),
+            Part::PositionsX(v) => self.set_positions(v.len(), |i, p| p.0 = v[i % v.len()].compute(u)),
+            Part::PositionsY(v) => self.set_positions(v.len(), |i, p| p.1 = v[i % v.len()].compute(u)),
             Part::Repeats(v) => self.repeats = v.clone(),
+            Part::Blends(v) => self.blends = v.clone(),
             Part::Origins(v) => self.origins = v.clone(),
             Part::Clips(v) => self.clips = v.clone(),
             Part::Composites(v) => self.composites = v.clone(),
             Part::Fixed(v) => self.fixed = v.clone(),
         }
+    }
+
+    fn set_positions(&mut self, n: usize, set: impl Fn(usize, &mut (Lp, Lp))) {
+        self.positions = (0..n.max(self.positions.len())).map(|i| self.position(i)).collect();
+        self.positions.iter_mut().enumerate().for_each(|(i, p)| set(i, p));
     }
 
     pub fn has_image(&self) -> bool {
@@ -182,6 +195,12 @@ impl Layers {
     }
     pub fn composite(&self, i: usize) -> Composite {
         pick(&self.composites, i).unwrap_or(Composite::Add)
+    }
+    pub fn blend(&self, i: usize) -> Blend {
+        pick(&self.blends, i).unwrap_or(Blend::Normal)
+    }
+    pub fn is_blended(&self) -> bool {
+        (0..self.images.len()).any(|i| self.images[i] != Image::None && self.blend(i) != Blend::Normal)
     }
     /// Whether several images only make sense together.
     pub fn is_composed(&self) -> bool {
@@ -368,6 +387,24 @@ pub fn position(w: &[&Cv]) -> Option<(Calc, Calc)> {
     Some((x.unwrap_or(pct(50.0)), y.unwrap_or(pct(50.0))))
 }
 
+/// The position in one direction, written as one in both.
+fn one_way<'a>(w: &[&'a Cv], sides: [&str; 2]) -> Option<Vec<&'a Cv>> {
+    static CENTER: std::sync::LazyLock<Cv> = std::sync::LazyLock::new(|| Cv::Ident("center".into()));
+    let is_side = |c: &Cv| c.is("center") || sides.iter().any(|s| c.is(s));
+    let across = sides[0] == "left";
+    Some(match w {
+        [a] if is_side(a) || length(a).is_some() => {
+            if across {
+                vec![a, &CENTER]
+            } else {
+                vec![&CENTER, a]
+            }
+        }
+        [a, b] if is_side(a) && length(b).is_some() => vec![a, b, &CENTER],
+        _ => return None,
+    })
+}
+
 fn size(w: &[&Cv]) -> Option<Size<Calc>> {
     let one = |c: &Cv| if c.is("auto") { Some(None) } else { length(c).map(Some) };
     match w {
@@ -402,6 +439,13 @@ pub fn longhand(name: &str, v: &[Cv]) -> Option<Part> {
         "image" => Part::Images(layers().map(|w| w.first().and_then(|c| image(c)).unwrap_or(Image::None)).collect()),
         "size" => Part::Sizes(layers().map(|w| size(&w)).collect::<Option<_>>()?),
         "position" => Part::Positions(layers().map(|w| position(&w)).collect::<Option<_>>()?),
+        "position-x" => Part::PositionsX(
+            layers().map(|w| Some(position(&one_way(&w, ["left", "right"])?)?.0)).collect::<Option<_>>()?,
+        ),
+        "position-y" => Part::PositionsY(
+            layers().map(|w| Some(position(&one_way(&w, ["top", "bottom"])?)?.1)).collect::<Option<_>>()?,
+        ),
+        "blend-mode" => Part::Blends(layers().map(|w| Blend::parse(w.first()?.ident()?)).collect::<Option<_>>()?),
         "repeat" => Part::Repeats(layers().map(|w| repeat(&w)).collect::<Option<_>>()?),
         "origin" => Part::Origins(layers().map(|w| area(w.first()?)).collect::<Option<_>>()?),
         "clip" => Part::Clips(layers().map(|w| area(w.first()?)).collect::<Option<_>>()?),
@@ -461,6 +505,7 @@ pub fn shorthand(v: &[Cv], mask: bool, out: &mut Vec<Property>) -> Option<()> {
         Part::Clips(clips),
         Part::Composites(composites),
         Part::Fixed(fixed),
+        Part::Blends(Vec::new()),
     ]) {
         out.push(Property::Layers { mask, part: p });
     }
