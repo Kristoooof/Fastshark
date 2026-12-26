@@ -367,6 +367,12 @@ impl Builder<'_> {
                         label(&value, false)
                     };
                     b.caret = focused.then_some(edited);
+                    // The text does not reach into the padding.
+                    let mut s = style.child();
+                    (s.display, s.clip) = (Display::Block, true);
+                    (b.style, b.center_content) = (Arc::new(s), false);
+                    let inner = BoxKind::Block(vec![Arc::new(b)]);
+                    let b = BoxNode { center_content: true, ..BoxNode::new(id, style, inner) };
                     let columns = self.number(id, "size").unwrap_or(20.0).clamp(1.0, 500.0);
                     clip(with_width(b, columns * style.font_size * 0.6625))
                 }

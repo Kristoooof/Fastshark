@@ -36,7 +36,7 @@ nobr { white-space: nowrap }
 mark { background: #ff0; color: #000 }
 center { text-align: -webkit-center }
 a:link { color: #0000ee; text-decoration: underline }
-hr { border: 1px inset #808080; margin: .5em auto; color: #808080 }
+hr { border: 1px inset; margin: .5em auto; color: #808080 }
 abbr[title] { text-decoration: underline }
 q::before { content: "\201C" }
 q::after { content: "\201D" }
@@ -49,7 +49,7 @@ th { font-weight: bold; text-align: center }
 caption { display: table-caption; text-align: center }
 col, colgroup { display: table-column }
 
-fieldset { margin: 0 2px; border: 2px groove #c0c0c0; padding: .35em .75em .625em; min-width: min-content }
+fieldset { margin: 0 2px; border: 2px groove #efefef; padding: .35em .75em .625em; min-width: min-content }
 legend { padding: 0 2px }
 input, button, select, textarea { display: inline-block; font: 13.3333px Arial, sans-serif; letter-spacing: 0;
   color: #000; text-align: start; text-indent: 0; text-transform: none; line-height: normal }
@@ -117,7 +117,7 @@ input[type=radio] { margin: 3px 3px 0 5px }
   input::-webkit-slider-thumb { width: 16px; height: 16px; border-radius: 50%; background: #0075ff }
 }
 input[type=image] { padding: 0; border: none; background: none }
-iframe { border: 2px inset #808080 }
+iframe { border: 2px inset }
 img, svg, video, canvas, iframe, object, embed { display: inline-block }
 video { object-fit: contain }
 :not(:root):fullscreen { position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important;

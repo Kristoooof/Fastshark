@@ -286,7 +286,7 @@ fn collapsed_borders_overlap() {
 #[test]
 fn lists_have_markers() {
     assert_eq!(lines("<ul style='margin:0'><li>a</ul>"), "40,0:1");
-    assert_eq!(boxes("<ul style='margin:0'><li id=l>a</ul>"), "l:31,4,3,3 l:40,0,160,10");
+    assert_eq!(boxes("<ul style='margin:0'><li id=l>a</ul>"), "l:27,4,3,3 l:40,0,160,10");
     assert_eq!(lines("<ol style='margin:0' start=9><li>a<li>b</ol>"), "40,0:1 10,0:3 40,10:1 0,10:4");
 }
 

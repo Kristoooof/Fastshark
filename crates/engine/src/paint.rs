@@ -1944,26 +1944,61 @@ impl Pass<'_> {
 
         self.shadows(canvas, f, r, radii, opacity, true);
         let widths = s.borders().map(|w| if w > 0.0 { (w * self.scale).round().max(1.0).px() } else { 0 });
+        let style = s.border_style;
+        // These are two frames, one in the other, which are lit from different sides.
+        if style.iter().any(|b| matches!(b, BorderStyle::Groove | BorderStyle::Ridge)) {
+            let half = |outer: bool| {
+                style.map(|b| match b {
+                    BorderStyle::Groove if outer => BorderStyle::Inset,
+                    BorderStyle::Groove => BorderStyle::Outset,
+                    BorderStyle::Ridge if outer => BorderStyle::Outset,
+                    BorderStyle::Ridge => BorderStyle::Inset,
+                    b => b,
+                })
+            };
+            let (out, rest) = (widths.map(|w| w - w / 2), widths.map(|w| w / 2));
+            let inner = Rect { x0: r.x0 + out[3], y0: r.y0 + out[0], x1: r.x1 - out[1], y1: r.y1 - out[2] };
+            self.borders(canvas, s, r, radii, out, half(true), opacity);
+            let radii = std::array::from_fn(|i| (radii[i] - out[i] as f32).max(0.0));
+            return self.borders(canvas, s, inner, radii, rest, half(false), opacity);
+        }
+        self.borders(canvas, s, r, radii, widths, style, opacity);
+    }
+
+    /// The frame of a box.
+    #[allow(clippy::too_many_arguments)]
+    fn borders(
+        &self,
+        canvas: &mut Canvas,
+        s: &ComputedStyle,
+        r: Rect,
+        radii: [f32; 4],
+        widths: [i32; 4],
+        style: [BorderStyle; 4],
+        opacity: f32,
+    ) {
+        let round = radii.iter().any(|r| *r > 0.5);
         if widths == [0; 4] {
             return;
         }
         let color = |i: usize| {
-            let c = s.border_color[i].unwrap_or(s.color).with_opacity(opacity);
+            let lit_up = matches!(style[i], BorderStyle::Inset | BorderStyle::Outset);
+            // Light and shadow would look odd in the colour of the text.
+            let usual = if lit_up { Color(0xFFEE_EEEE) } else { s.color };
+            let c = s.border_color[i].unwrap_or(usual).with_opacity(opacity);
             // Inset and outset fake a light source at the top left.
-            let dark = match s.border_style[i] {
-                BorderStyle::Inset => i == 0 || i == 3,
-                BorderStyle::Outset => i == 1 || i == 2,
-                _ => false,
-            };
-            if dark { c.mix(Color(c.0 & 0xFF00_0000), 0.33) } else { c }
+            match style[i] {
+                BorderStyle::Inset => lit(c, i == 1 || i == 2),
+                BorderStyle::Outset => lit(c, i == 0 || i == 3),
+                _ => c,
+            }
         };
-        let style = s.border_style[0];
-        if matches!(style, BorderStyle::Dashed | BorderStyle::Dotted | BorderStyle::Double)
-            && s.border_style == [style; 4]
+        if matches!(style[0], BorderStyle::Dashed | BorderStyle::Dotted | BorderStyle::Double)
+            && style == [style[0]; 4]
             && widths == [widths[0]; 4]
             && s.border_color == [s.border_color[0]; 4]
         {
-            return canvas.frame(r, radii, widths[0], style, color(0));
+            return canvas.frame(r, radii, widths[0], style[0], color(0));
         }
         let inner = Rect { x0: r.x0 + widths[3], y0: r.y0 + widths[0], x1: r.x1 - widths[1], y1: r.y1 - widths[2] };
         if round {
@@ -1982,8 +2017,7 @@ impl Pass<'_> {
         }
         let colors: [Color; 4] = std::array::from_fn(color);
         let solid = (0..4).all(|i| {
-            widths[i] == 0
-                || !matches!(s.border_style[i], BorderStyle::Dashed | BorderStyle::Dotted | BorderStyle::Double)
+            widths[i] == 0 || !matches!(style[i], BorderStyle::Dashed | BorderStyle::Dotted | BorderStyle::Double)
         });
         let sides: Vec<usize> = (0..4).filter(|i| widths[*i] > 0).collect();
         if solid
@@ -2001,13 +2035,33 @@ impl Pass<'_> {
             if w == 0 || c.alpha() == 0 {
                 continue;
             }
-            let strip = match s.border_style[i] {
+            let strip = match style[i] {
                 BorderStyle::Dashed | BorderStyle::Dotted if i % 2 == 1 => Rect { y0: r.y0, y1: r.y1, ..strip },
                 _ => strip,
             };
-            canvas.edge(strip, i % 2 == 0, w, s.border_style[i], c);
+            canvas.edge(strip, i % 2 == 0, w, style[i], c);
         }
     }
+}
+
+/// A colour in the light, or in the shadow, the way Chromium has it.
+fn lit(c: Color, light: bool) -> Color {
+    let [r, g, b, a] = c.channels();
+    let most = r.max(g).max(b);
+    let times = |[r, g, b]: [f32; 3], k: f32| [r, g, b].map(|v| (v * k).clamp(0.0, 1.0));
+    let lighter = |c: [f32; 3]| match c.into_iter().fold(0.0, f32::max) {
+        0.0 => [0.33; 3],
+        m => times(c, (m + 0.33).min(1.0) / m),
+    };
+    let rgb = [r, g, b];
+    let out = match () {
+        // Shadows would not be seen on these.
+        () if most <= 32.5 / 255.0 && light => lighter(lighter(rgb)),
+        () if light && most > 0.9 => rgb,
+        () if most <= 32.5 / 255.0 || light => lighter(rgb),
+        () => times(rgb, (most - 0.33).max(0.0) / most),
+    };
+    Color::rgba(out[0], out[1], out[2], a)
 }
 
 /// The four sides between two rectangles: top, right, bottom and left.

@@ -132,7 +132,7 @@ pub enum OutlinePart {
 
 keywords!(LineStyle { Solid = "solid", Double = "double", Dotted = "dotted", Dashed = "dashed", Wavy = "wavy" });
 
-keywords!(BorderStyle { None = "none" | "hidden", Solid = "solid", Dashed = "dashed", Dotted = "dotted", Double = "double", Inset = "inset" | "groove", Outset = "outset" | "ridge" });
+keywords!(BorderStyle { None = "none" | "hidden", Solid = "solid", Dashed = "dashed", Dotted = "dotted", Double = "double", Inset = "inset", Outset = "outset", Groove = "groove", Ridge = "ridge" });
 keywords!(Bidi { Normal = "normal" | "embed" | "plaintext", Isolate = "isolate", Override = "bidi-override" | "isolate-override" });
 keywords!(TextAlign { Start = "start", End = "end", Left = "left", Right = "right", Center = "center", /* `<center>`: also moves block children. */ BlockCenter = "-webkit-center", Justify = "justify" });
 keywords!(TextTransform { None = "none", Upper = "uppercase", Lower = "lowercase", Capitalize = "capitalize" });

@@ -602,6 +602,20 @@ impl ComputedStyle {
     }
 
     /// The generic family alone; any fallback list turns the special size off.
+    /// How wide a zero is, for lengths that count in letters. The font itself
+    /// may not be there yet, so this goes by its name.
+    fn zero_width(&self) -> f32 {
+        let first = self.font_family.split(',').next().unwrap_or_default().trim().to_ascii_lowercase();
+        let has = |l: &[&str]| l.iter().any(|n| first.contains(n));
+        match () {
+            () if has(&["consolas"]) => 0.55,
+            () if has(&["mono", "courier", "menlo", "code", "monaco"]) => 0.6,
+            () if has(&["times", "garamond"]) || first == "serif" => 0.5,
+            () if has(&["inter", "verdana", "georgia"]) => 0.63,
+            () => 0.556,
+        }
+    }
+
     pub fn is_monospace(&self) -> bool {
         &*self.font_family == "monospace"
     }
@@ -1694,6 +1708,18 @@ impl<'a> Cascade<'a> {
             LOOK => plain != Some(true) && !shaped,
             _ => plain != Some(true),
         };
+        // The usual frame takes two pixels, but only one is painted. Pages that
+        // choose the room inside do not know that.
+        let pads = |d: &Declaration| matches!(d.property, Property::Padding(..));
+        let is_framed = |m: &Match| {
+            let r = &ua.rules[m.rule as usize];
+            r.layer == LOOK && r.declarations.iter().any(pads)
+        };
+        let extra = has_controls
+            && !shaped
+            && plain != Some(true)
+            && m.ua.iter().any(is_framed)
+            && (inline.iter().any(pads) || m.author.iter().any(|m| sheets(m).iter().any(pads)));
         let mut order: Vec<&Property> = Vec::with_capacity(32);
         let normal = |sheet: &'a Stylesheet, m: &Match, order: &mut Vec<&'a Property>| {
             let r = &sheet.rules[m.rule as usize];
@@ -1756,11 +1782,18 @@ impl<'a> Cascade<'a> {
         if s.default_size && s.is_monospace() != parent.is_monospace() {
             s.font_size *= if s.is_monospace() { MONOSPACE_SCALE } else { 1.0 / MONOSPACE_SCALE };
         }
-        u.em = s.font_size;
+        (u.em, u.zero) = (s.font_size, s.zero_width());
         props.iter().filter(|p| !p.comes_first()).for_each(|p| p.apply(&mut s, parent, &u));
         // `-webkit-line-clamp` comes with the flexbox of 2009, used as a block.
         if s.line_clamp.is_some() && matches!(s.display, Display::Flex | Display::InlineFlex) {
             s.display = Display::FlowRoot;
+        }
+        if extra {
+            for p in &mut s.padding {
+                if let Lp::Linear { px, .. } = p {
+                    *px += 1.0;
+                }
+            }
         }
         // Without a number or a width there is only one, whatever else was said.
         if s.columns.as_ref().is_some_and(|c| c.width.is_none() && c.count.is_none_or(|n| n == 1)) {

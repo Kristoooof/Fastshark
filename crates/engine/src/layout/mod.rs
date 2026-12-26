@@ -1344,8 +1344,10 @@ impl<'a> Ctx<'a> {
         let baseline = baseline.unwrap_or(y + m.ascent);
         let mut style = b.marker_style();
         if text.is_empty() {
-            // Same proportions as in Chromium.
-            let size = ((m.ascent * 2.0 / 3.0 + 1.0) / 2.0).round();
+            // Same proportions as in Chromium, which counts in whole numbers.
+            let ascent = m.ascent.round() as i32;
+            let offset = ascent * 2 / 3;
+            let size = ((offset + 1) / 2) as f32;
             let color = Some(style.color);
             match style.list_style {
                 ListStyle::Circle => {
@@ -1358,8 +1360,8 @@ impl<'a> Ctx<'a> {
                 style.radius = [const { Lp::Linear { px: 0.0, pct: 50.0 } }; 4];
             }
             let frag = Fragment::new(b.node, &Arc::new(style), size, size, FragmentKind::Box, Vec::new());
-            let top = baseline - (m.ascent * 0.36 + size / 2.0).round();
-            return Child { x: x - 3.0 * size, y: top, frag: Arc::new(frag) };
+            let top = baseline - (ascent - 3 * (ascent - offset) / 2) as f32;
+            return Child { x: x - (offset + 8) as f32, y: top, frag: Arc::new(frag) };
         }
         // In right-to-left lists the number comes first from the right.
         let parts = match text.strip_suffix(".\u{A0}").filter(|_| b.style.rtl) {

@@ -63,7 +63,7 @@ fn segments(word: &str) -> Vec<&str> {
             let cjk = (is_ideographic(p) || is_ideographic(c))
                 && !no_line_start(c)
                 && !matches!(p, '（' | '「' | '『' | '【' | '〈' | '《');
-            if hyphen || cjk || p == '\u{200B}' {
+            if hyphen || cjk || p == '\u{200B}' || matches!(p, '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200A}') {
                 out.push(&word[start..i]);
                 start = i;
             }
