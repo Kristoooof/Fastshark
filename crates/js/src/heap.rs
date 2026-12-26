@@ -293,10 +293,52 @@ pub fn world_of(id: u64) -> u32 {
     (id >> 32) as u32
 }
 
-const MIN_LIMIT: usize = 32 << 20;
+const MIN_LIMIT: usize = 64 << 20;
 /// Little enough to stay in the cache of a processor core.
 const NURSERY: usize = 1 << 20;
 const TEXT_ROOM: usize = 64 << 20;
+
+/// Objects that will be looked at soon. Waiting for memory takes most of the
+/// time of marking, so it is asked for a few objects ahead.
+#[derive(Default)]
+struct Soon {
+    all: [Option<Obj>; 8],
+    at: usize,
+}
+
+impl Soon {
+    #[inline]
+    fn pop(&mut self, from: &mut Vec<Obj>, objects: &[Option<Object>]) -> Option<Obj> {
+        // Once around, and the first one that went in.
+        for _ in 0..=self.all.len() {
+            let new = from.pop();
+            if let Some(o) = new.and_then(|o| objects.get(o.0 as usize)) {
+                ask_for(o);
+            }
+            let old = std::mem::replace(&mut self.all[self.at], new);
+            self.at = (self.at + 1) % self.all.len();
+            if old.is_some() {
+                return old;
+            }
+        }
+        None
+    }
+}
+
+/// Tells the processor that this will be needed.
+#[inline(always)]
+fn ask_for<X>(x: &X) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: this only is a hint.
+    unsafe {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        let at = std::ptr::from_ref(x).cast::<i8>();
+        _mm_prefetch::<_MM_HINT_T0>(at);
+        _mm_prefetch::<_MM_HINT_T0>(at.wrapping_add(64));
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = x;
+}
 
 impl Heap {
     /// Size of a cell, and where its value is.
@@ -1060,8 +1102,9 @@ impl Heap {
                 m.value(&c.value);
             }
         }
+        let mut next = Soon::default();
         loop {
-            if let Some(o) = m.objects.pop() {
+            if let Some(o) = next.pop(&mut m.objects, &self.objects) {
                 let Some(Some(o)) = self.objects.get_mut(o.0 as usize) else { continue };
                 if o.age == Age::New && !std::mem::replace(&mut o.marked, true) {
                     seen += 1;
@@ -1106,7 +1149,7 @@ impl Heap {
         self.grown += stays + stays / 4;
         self.debt = 0;
         // The work has to be worth it.
-        self.soon = (seen * 32).clamp(NURSERY, MIN_LIMIT);
+        self.soon = (seen * 32).clamp(NURSERY, 32 << 20);
     }
 
     fn look_into(shapes: &[Option<Shape>], o: &Object, m: &mut Marker) {
@@ -1164,8 +1207,9 @@ impl Heap {
     }
 
     fn trace(&mut self, m: &mut Marker, weak: &mut Vec<Obj>) {
+        let mut next = Soon::default();
         loop {
-            if let Some(o) = m.objects.pop() {
+            if let Some(o) = next.pop(&mut m.objects, &self.objects) {
                 let Some(Some(object)) = self.objects.get_mut(o.0 as usize) else { continue };
                 if std::mem::replace(&mut object.marked, true) {
                     continue;
