@@ -1000,6 +1000,7 @@ element('HTMLSelectElement', 'select', 'name multiple:b required:b disabled:b si
   remove(i) { if (i === undefined) childMethods.remove.call(this); else if (this.options[i]) this.options[i].remove(); }
   item(i) { return this.options[i] || null; }
   namedItem(n) { return Array.prototype.find.call(this.options, o => o.id === n || o.getAttribute('name') === n) || null; }
+  showPicker() { if (!$.activeNow()) throw new DOMException("Failed to execute 'showPicker' on 'HTMLSelectElement': HTMLSelectElement::showPicker() requires a user gesture.", 'NotAllowedError'); $.openChoice(this); }
   [Symbol.iterator]() { return this.options[Symbol.iterator](); }
 });
 element('HTMLOptGroupElement', 'optgroup', 'label disabled:b');
@@ -3688,6 +3689,51 @@ const clickOn = (t, e) => {
 };
 const changed = (e, trusted) => { for (const t of ['input', 'change']) { const x = new Event(t, { bubbles: true, composed: t === 'input' }); x[S].trusted = trusted; dispatch(e, x, trusted); } };
 $.chosen = e => changed(e, true);
+
+// ---- The list of a `<select>` ----
+
+// It is an element of the page, but only the mouse and the keyboard of the
+// user reach it: scripts are not told what happens in there.
+let CHOICE = null;
+const pickOption = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'selectedIndex').set, attachRoot = Element.prototype.attachShadow;
+const closeChoice = () => { if (!CHOICE) return; const { host } = CHOICE; CHOICE = null; $.choice(null); host.remove(); for (const t of ['scroll', 'resize', 'blur']) window.removeEventListener(t, leaveChoice, true); };
+const leaveChoice = e => { if (CHOICE && e.target !== CHOICE.host) closeChoice(); };
+$.openChoice = s => {
+  const again = CHOICE && CHOICE.s === s; closeChoice(); if (again || s.multiple || s.size > 1 || s.disabled || !s.options.length) return;
+  const r = s.getBoundingClientRect(), look = getComputedStyle(s), host = doc.createElement('div'), root = attachRoot.call(host, { mode: 'closed' }), list = doc.createElement('div'), css = doc.createElement('style'), items = [];
+  const solid = c => /^rgba\(.*, 0\)$/.test(c) ? '' : c, ground = solid(look.backgroundColor) || '#fff';
+  css.textContent = `:host{all:initial!important;position:fixed!important;left:0!important;top:0!important;z-index:2147483647!important;display:block!important}.l{box-sizing:border-box;position:absolute;overflow:auto;border:1px solid #767676;box-shadow:0 3px 10px #0005;cursor:default;user-select:none;white-space:pre}.i{padding:0 10px 0 6px;line-height:1.55;min-height:1.55em}.g{font-weight:bold}.n{padding-left:20px}.x{opacity:.45}.o{background:#1967d2!important;color:#fff!important}`;
+  list.className = 'l'; list.style.cssText = `min-width:${r.width}px;background:${ground};color:${look.color};font:${look.fontStyle} ${look.fontWeight} ${look.fontSize} ${look.fontFamily}`;
+  const line = (text, name, o) => { const i = doc.createElement('div'); i.className = 'i ' + name; i.textContent = text || ' '; list.append(i); if (o) { const c = getComputedStyle(o); if (solid(c.backgroundColor)) i.style.background = c.backgroundColor; if (c.color !== look.color) i.style.color = c.color; } return i; };
+  const add = (o, inner, off) => { if (getComputedStyle(o).display === 'none' || o.hidden) return; const no = off || o.disabled; items.push({ o, no, e: line(o.label || o.text, (inner ? 'n' : '') + (no ? ' x' : ''), o) }); };
+  for (const c of s.children) if (c.localName === 'option') add(c); else if (c.localName === 'optgroup' && getComputedStyle(c).display !== 'none') { line(c.label, 'g' + (c.disabled ? ' x' : '')); for (const o of c.children) if (o.localName === 'option') add(o, true, c.disabled); } else if (c.localName === 'hr') { const h = line('', ''); h.style.cssText = 'min-height:0;height:1px;margin:4px 0;background:#ccc'; }
+  if (!items.length) return;
+  // In front of everything: inside of what is in front already.
+  let up = doc.documentElement; for (let p = s; p; p = p.parentNode || p.host) if (p === FULL.e || p.nodeType === 1 && (p.localName === 'dialog' && p.open || p.hasAttribute('popover'))) { up = p; break; }
+  root.append(css, list); up.append(host);
+  const below = window.innerHeight - r.bottom - 4, above = r.top - 4, high = list.offsetHeight, down = high <= below || below >= above, room = Math.max(60, Math.min(down ? below : above, 520)), h = Math.min(high, room), at = host.getBoundingClientRect();
+  Object.assign(list.style, { maxHeight: room + 'px', left: Math.max(0, Math.min(r.left, window.innerWidth - list.offsetWidth)) - at.left + 'px', top: (down ? r.bottom : r.top - h) - at.top + 'px' });
+  CHOICE = { s, host, list, items, now: -1, typed: '', when: 0 }; $.choice(host); point(items.findIndex(i => i.o === s.options[s.selectedIndex]), true);
+  for (const t of ['scroll', 'resize', 'blur']) window.addEventListener(t, leaveChoice, true);
+};
+const point = (i, show) => {
+  const c = CHOICE, old = c.items[c.now], it = c.items[i]; if (!it || i === c.now) return; if (old) old.e.classList.remove('o'); c.now = i; it.e.classList.add('o');
+  if (show) { const { list } = c, y = it.e.offsetTop; if (y < list.scrollTop) $.scrollTo(list, undefined, y); else if (y + it.e.offsetHeight > list.scrollTop + list.clientHeight) $.scrollTo(list, undefined, y + it.e.offsetHeight - list.clientHeight); }
+};
+const takeOption = () => { const { s, items, now } = CHOICE, it = items[now]; closeChoice(); if (!it || it.no) return; const i = Array.prototype.indexOf.call(s.options, it.o); if (i >= 0 && i !== s.selectedIndex) { pickOption.call(s, i); changed(s, true); } };
+// Whether the page must not see it.
+$.choiceMouse = (e, kind) => {
+  if (!e) { const { s } = CHOICE; closeChoice(); return s; }
+  const i = CHOICE.items.findIndex(i => i.e === e || i.e.contains(e)); if (i >= 0 && !CHOICE.items[i].no) { point(i); if (kind === 'up' && CHOICE.moved) takeOption(); }
+  if (kind !== 'up' && CHOICE) CHOICE.moved = true; return null;
+};
+$.choiceKey = (key, text) => {
+  const c = CHOICE, n = c.items.length, step = (from, by) => { for (let i = from; i >= 0 && i < n; i += by) if (!c.items[i].no) { point(i, true); return; } };
+  if (key === 'ArrowDown' || key === 'ArrowRight') step(c.now + 1, 1); else if (key === 'ArrowUp' || key === 'ArrowLeft') step(c.now - 1, -1); else if (key === 'Home' || key === 'PageUp') step(0, 1); else if (key === 'End' || key === 'PageDown') step(n - 1, -1);
+  else if (key === 'Enter' || key === 'Tab' || key === ' ' && !c.typed) takeOption(); else if (key === 'Escape') closeChoice();
+  else if (text) { const t = now(); c.typed = (t - c.when > 1000 ? '' : c.typed) + text.toLowerCase(); c.when = t; const i = c.items.findIndex(i => !i.no && i.e.textContent.trim().toLowerCase().startsWith(c.typed)); if (i >= 0) point(i, true); }
+  return true;
+};
 // The default action of a click.
 const activate = (t, e) => {
   // What is shown inside of a link or button belongs to it, no matter whose
@@ -3712,7 +3758,7 @@ const activate = (t, e) => {
       return;
     }
     if (tag === 'summary' && n.parentNode && n.parentNode.localName === 'details') { n.parentNode.open = !n.parentNode.open; return; }
-    if (tag === 'select' || tag === 'textarea') { if (tag === 'select' && e.isTrusted) $.nextOption(n); return; }
+    if (tag === 'select' || tag === 'textarea') { return; }
   }
 };
 // Only what the user typed can be too long or too short.

@@ -11,7 +11,7 @@ use crate::net::{Answered, Brake, CacheMode, Credentials, Fetch, Fetched, Flow, 
 use crate::page::Navigation;
 use crate::services::Who;
 use crate::socket::{self, Action, Connect, Listener};
-use crate::state::{self, Control};
+use crate::state::Control;
 
 use fastshark_js::object::{HostClass, Kind, Native, Res};
 use fastshark_js::realm::Proto;
@@ -1051,17 +1051,11 @@ fn selected(vm: &mut Vm, c: Call) -> Res {
     Ok(num(i.map_or(-1.0, |i| i as f64)))
 }
 
-fn next_option(vm: &mut Vm, c: Call) -> Res {
-    let id = element(vm, c)?;
-    let w = world(vm);
-    let doc = w.dom.doc.clone();
-    if state::control(&doc, id) != Some(Control::Select) {
-        return NOTHING;
-    }
-    Arc::make_mut(&mut w.session.state).select_next(&doc, id, 1);
-    w.state_changed();
-    let e = wrap(vm, id);
-    super::hook(vm, "chosen", &[e])
+/// The list of options that is open now.
+fn choice(vm: &mut Vm, c: Call) -> Res {
+    let id = node(vm, c, 0);
+    world(vm).choice = id;
+    NOTHING
 }
 
 fn reset(vm: &mut Vm, c: Call) -> Res {
@@ -1953,7 +1947,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("flag", 2, flag),
         ("setFlag", 3, set_flag),
         ("selected", 1, selected),
-        ("nextOption", 1, next_option),
+        ("choice", 1, choice),
         ("reset", 1, reset),
         ("caret", 2, caret),
         ("setCaret", 3, set_caret),

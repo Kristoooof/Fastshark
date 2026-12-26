@@ -304,7 +304,7 @@ pub fn is_needed(page: &Page) -> bool {
     // Animations need the event loop as well.
     page.moves()
         || doc.descendants(Document::ROOT).any(|n| {
-            matches!(doc.tag(n), Some("script" | "video" | "audio" | "iframe"))
+            matches!(doc.tag(n), Some("script" | "video" | "audio" | "iframe" | "select"))
                 || doc.attrs(n).any(|(k, _)| k.starts_with("on") && k.len() > 3)
         })
 }
@@ -545,6 +545,8 @@ pub(crate) struct World {
     sounds: sound::Sounds,
     /// Styles inside of what is not shown, and the styles they belong to.
     unseen: (Option<Arc<StyleTree>>, HashMap<NodeId, Arc<ComputedStyle>>),
+    /// The list of a `<select>`, while it is open.
+    choice: Option<NodeId>,
     /// Nobody is told about scrolling.
     trying: bool,
     /// The user has clicked or typed here, or came by a link.
@@ -756,6 +758,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         films: HashMap::default(),
         sounds: Default::default(),
         trying: false,
+        choice: None,
         unseen: Default::default(),
         active: setup.history > 1,
         packers: Default::default(),
@@ -2256,6 +2259,27 @@ fn mouse(vm: &mut Vm, m: Mouse) {
     }
     world(vm).mouse = (m.kind != MouseKind::Leave).then_some(m);
     let Some(t) = point(vm, &m) else { return };
+    if let Some(list) = world(vm).choice {
+        let doc = world(vm).dom.doc.clone();
+        let is_inside = crate::flat::outward(&doc, t).any(|n| n == list);
+        let kind = match m.kind {
+            MouseKind::Down => "down",
+            MouseKind::Up => "up",
+            _ => "move",
+        };
+        if is_inside {
+            let e = wrap(vm, t);
+            let _ = hook(vm, "choiceMouse", &[e, text_value(kind)]);
+            return;
+        }
+        if m.kind == MouseKind::Down {
+            // A second click on the field itself only closes it.
+            let field = hook(vm, "choiceMouse", &[Value::Null]).ok();
+            if field.and_then(|v| nodes::node_of(vm, &v)) == Some(t) {
+                return;
+            }
+        }
+    }
     let init = mouse_init(&m, m.clicks);
     let still = |vm: &mut Vm| world(vm).is_connected(t);
     match m.kind {
@@ -2301,6 +2325,9 @@ fn mouse(vm: &mut Vm, m: Mouse) {
                 // A label hands the focus on when it is clicked.
                 if to.is_some() || doc.closest(t, "label").is_none() {
                     move_focus(vm, to);
+                }
+                if let Some((n, Control::Select)) = state::control_at(&doc, t) {
+                    open_choice(vm, n);
                 }
             }
         }
@@ -2405,7 +2432,20 @@ fn key_init(k: &Key) -> Vec<(&'static str, Value)> {
     init
 }
 
+fn open_choice(vm: &mut Vm, id: NodeId) {
+    let e = wrap(vm, id);
+    if let Err(e) = hook(vm, "openChoice", &[e]) {
+        report(vm, e);
+    }
+}
+
 fn key(vm: &mut Vm, k: &Key) {
+    if world(vm).choice.is_some() {
+        let text = k.text.as_deref().map_or(Value::Null, text_value);
+        if hook(vm, "choiceKey", &[text_value(&k.key), text]).is_ok_and(|v| v.truthy()) {
+            return;
+        }
+    }
     let target = focused(vm);
     let init = key_init(k);
     if listens(vm, "keydown") && !fire(vm, &target, "keydown", &init) {
@@ -2428,6 +2468,11 @@ fn key(vm: &mut Vm, k: &Key) {
         let pressable = matches!(tag, "button" | "summary")
             || matches!(control, Some(Control::Submit | Control::Reset))
             || tag == "input" && k.key == " ";
+        if tag == "select"
+            && (matches!(k.key.as_str(), "Enter" | " " | "F4") || k.modifiers.alt && k.key == "ArrowDown")
+        {
+            return open_choice(vm, f);
+        }
         if k.key == "Enter" && (tag == "a" || pressable) || k.key == " " && pressable {
             let e = wrap(vm, f);
             let init = ["bubbles", "cancelable", "composed"].map(|k| (k, Value::Bool(true)));

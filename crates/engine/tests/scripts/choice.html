@@ -1,0 +1,20 @@
+<!doctype html><meta charset=utf-8><style>*{margin:0}select{position:absolute;left:10px;top:10px;width:120px;height:20px}</style>
+<select id=s><option>one<option value=2>two<optgroup label=more><option disabled>three<option>four</optgroup><option hidden>none<option>five</select><p style="margin-top:200px">p</p>
+<script>
+const out = (...t) => console.log(JSON.stringify(t)), wait = ms => new Promise(r => setTimeout(r, ms)), s = document.querySelector('select');
+const user = async what => { console.log('user ' + what); await wait(120); };
+for (const t of ['input', 'change']) s.addEventListener(t, e => out(t, s.value, e.isTrusted, e.bubbles));
+let seen = []; for (const t of ['mousedown', 'mouseup', 'click', 'keydown']) document.addEventListener(t, e => seen.push(t + ' ' + e.target.localName));
+const told = () => { out(...seen); seen = []; }, open = () => document.documentElement.lastElementChild.localName === 'div';
+onload = async () => {
+  await user('click 60 20'); out('open', open(), s.selectedIndex); told();
+  await user('click 60 58'); out('chosen', open(), s.value); told();
+  await user('click 60 20'); await user('click 60 20'); out('closed again', open(), s.value); seen = [];
+  await user('click 60 20');  await user('click 60 78'); out('a label does nothing', open(), s.value); await user('click 60 98'); out('nor a disabled one', open(), s.value); await user('press Escape'); out('escape', open(), s.value); told();
+  await user('press Enter'); await user('press ArrowDown'); out('not yet', s.value); await user('press Enter'); out('keys', open(), s.value); told();
+  await user('press Enter'); await user('type fi'); await user('press Enter'); out('typed', open(), s.value);
+  await user('click 60 20'); await user('click 300 205'); out('elsewhere', open(), s.value); seen = [];
+  s.addEventListener('mousedown', e => e.preventDefault(), { once: true }); await user('click 60 20'); out('prevented', open()); s.showPicker(); out('asked for', open()); s.disabled = true;
+  console.log('finished');
+};
+</script>

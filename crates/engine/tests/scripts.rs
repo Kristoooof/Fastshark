@@ -196,6 +196,12 @@ fn typing_into_components() {
     whole("typing");
 }
 
+/// The mouse and the keys in an open list are not for the page.
+#[test]
+fn choosing() {
+    whole("choice");
+}
+
 /// Sound has to wait for the user.
 #[test]
 fn no_sound_unasked() {
