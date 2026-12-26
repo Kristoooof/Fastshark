@@ -528,3 +528,36 @@ fn positioned_boxes_lie_in_document_order() {
     assert_eq!(on_top("block"), "da");
     assert_eq!(on_top("flex"), "ba");
 }
+
+#[test]
+fn several_columns() {
+    let of = |style: &str, inside: &str| {
+        boxes(&format!("<style>#m{{column-gap:20px;{style}}}</style><div id=m>{inside}</div>"))
+    };
+    let four = "<p id=a>a<p id=b>b<p id=c>c<p id=d>d";
+    // Alike, or one after the other.
+    assert_eq!(of("columns:2", four), "a:0,0,90,10 b:0,10,90,10 c:110,0,90,10 d:110,10,90,10 m:0,0,200,20");
+    let filled = "a:0,0,90,10 b:0,10,90,10 c:0,20,90,10 d:110,0,90,10 m:0,0,200,30";
+    assert_eq!(of("columns:2;height:30px;column-fill:auto", four), filled);
+    // As many as fit.
+    assert_eq!(of("columns:80px", "<p id=a>a<p id=b>b"), "a:0,0,90,10 b:110,0,90,10 m:0,0,200,10");
+    assert_eq!(of("columns:80px 1", "<p id=a>a<p id=b>b"), "a:0,0,200,10 b:0,10,200,10 m:0,0,200,20");
+    // No column begins with a margin.
+    let margins = of("columns:2", "<p id=a>a<p id=b style='margin-top:30px'>b");
+    assert_eq!(margins, "a:0,0,90,10 b:110,0,90,10 m:0,0,200,10");
+    // A box in two parts, and one that must not be.
+    let long = "<div id=a STYLE>x<br>x<br>x<br>x</div>";
+    assert_eq!(of("columns:2", &long.replace("STYLE", "")), "a:0,0,90,20 a:110,0,90,20 m:0,0,200,20");
+    let whole = long.replace("STYLE", "style='break-inside:avoid'");
+    assert_eq!(of("columns:2", &whole), "a:0,0,90,40 m:0,0,200,40");
+    let span = "<p id=a>a<p id=b>b<p id=c style='column-span:all'>c<p id=d>d";
+    assert_eq!(of("columns:2", span), "a:0,0,90,10 b:110,0,90,10 c:0,10,200,10 d:0,20,90,10 m:0,0,200,30");
+    let first = "<p id=a>a<p id=b style='break-before:column'>b<p id=c>c";
+    assert!(of("columns:3;column-fill:auto;height:50px", first).contains("b:73.33"), "{first}");
+    // Nothing of this may take for ever.
+    for bad in ["columns:1000", "columns:0px", "columns:1e9px 1000", "columns:3;column-gap:-9px", "columns:2;height:0"]
+    {
+        let deep = "<div style='columns:2'>".repeat(12);
+        assert!(of(bad, &format!("{four}{deep}x<br>y<p>z")).contains("m:0,0,200,"), "{bad}");
+    }
+}

@@ -109,6 +109,17 @@ keywords!(/** How colours are mixed with those below. */ Blend {
     Plus = "plus-lighter",
 });
 
+/// Something about several columns.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ColumnPart {
+    Count(Option<u16>),
+    Width(Option<Calc>),
+    RuleWidth(Calc),
+    RuleStyle(BorderStyle),
+    RuleColor(Option<Color>),
+    Fills(bool),
+}
+
 /// A part of the line around a box.
 #[derive(Clone, Debug, PartialEq)]
 pub enum OutlinePart {
@@ -400,6 +411,11 @@ pub enum Property {
     Shadows(Arc<[effects::Shadow<Calc>]>),
     TextShadows(Arc<[effects::Shadow<Calc>]>),
     Outline(OutlinePart),
+    Columns(ColumnPart),
+    Accent(Option<Color>),
+    SpansColumns(bool),
+    StartsColumn(bool),
+    Unbroken(bool),
     Pointer(Pointer),
     Glides(bool),
     Blend(Blend),
@@ -472,7 +488,7 @@ const GROUPS: &[(&str, &[&str])] = &[
            "border-spacing", "color", "letter-spacing", "text-align", "text-indent", "text-transform", "white-space",
            "vertical-align", "overflow-wrap", "order", "justify-content", "align-items", "align-self",
            "align-content", "content", "mask-image", "object-fit",
-           "box-shadow", "text-shadow", "outline", "cursor", "appearance", "-webkit-appearance", "container-type", "container-name", "scroll-behavior", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
+           "box-shadow", "accent-color", "text-shadow", "outline", "cursor", "columns", "column-span", "break-before", "break-inside", "appearance", "-webkit-appearance", "container-type", "container-name", "scroll-behavior", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
 ];
 
 fn wide(name: &str, w: Wide, out: &mut Vec<Property>) {
@@ -504,7 +520,17 @@ pub fn parse_declaration(name: &str, value: &str) -> Vec<Property> {
         Some("margin-start") => "margin-inline-start",
         Some("margin-end") => "margin-inline-end",
         Some(
-            n @ ("flex"
+            n @ ("column-count"
+            | "column-width"
+            | "columns"
+            | "column-gap"
+            | "column-rule"
+            | "column-rule-width"
+            | "column-rule-style"
+            | "column-rule-color"
+            | "column-fill"
+            | "column-span"
+            | "flex"
             | "flex-grow"
             | "flex-shrink"
             | "flex-basis"
@@ -775,6 +801,17 @@ fn font(v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
     out.push(Property::FontAxes(Axes::default()));
     out.push(Property::LineHeight(lh));
     Some(())
+}
+
+fn column_count(v: &Cv) -> Option<Option<u16>> {
+    if v.is("auto") {
+        return Some(None);
+    }
+    number(v).filter(|n| *n >= 1.0 && n.fract() == 0.0).map(|n| Some(n.min(1000.0) as u16))
+}
+
+fn column_width(v: &Cv) -> Option<Option<Calc>> {
+    if v.is("auto") { Some(None) } else { length(v).map(Some) }
 }
 
 fn gap(v: &Cv) -> Option<Calc> {
@@ -1109,6 +1146,49 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             };
             out.extend([Property::ContainerNames(container_names(names)?), Property::Container(kind)]);
             return Some(());
+        }
+        "accent-color" if k == Some("auto") => Property::Accent(None),
+        "accent-color" => Property::Accent(color::parse(one?)?),
+        "column-count" => Property::Columns(ColumnPart::Count(column_count(one?)?)),
+        "column-width" => Property::Columns(ColumnPart::Width(column_width(one?)?)),
+        "columns" => {
+            let (mut count, mut width) = (None, None);
+            for c in &w {
+                if c.is("auto") {
+                } else if let Some(n) = column_count(c) {
+                    count = n;
+                } else {
+                    width = column_width(c)?;
+                }
+            }
+            out.extend([ColumnPart::Count(count), ColumnPart::Width(width)].map(Property::Columns));
+            return Some(());
+        }
+        "column-rule-width" => Property::Columns(ColumnPart::RuleWidth(border_width(one?)?)),
+        "column-rule-color" => Property::Columns(ColumnPart::RuleColor(color::parse(one?)?)),
+        "column-rule-style" => Property::Columns(ColumnPart::RuleStyle(BorderStyle::parse(k?)?)),
+        "column-rule" => {
+            let (mut width, mut style, mut color) = (Calc::Px(3.0), BorderStyle::None, None);
+            for c in &w {
+                if let Some(v) = border_width(c) {
+                    width = v;
+                } else if let Some(v) = keyword(c).and_then(|k| BorderStyle::parse(&k)) {
+                    style = v;
+                } else {
+                    color = color::parse(c)?;
+                }
+            }
+            let parts = [ColumnPart::RuleWidth(width), ColumnPart::RuleStyle(style), ColumnPart::RuleColor(color)];
+            out.extend(parts.map(Property::Columns));
+            return Some(());
+        }
+        "column-fill" => Property::Columns(ColumnPart::Fills(k? == "auto")),
+        "column-span" => Property::SpansColumns(k? == "all"),
+        "break-before" | "-webkit-column-break-before" => {
+            Property::StartsColumn(matches!(k?, "column" | "always" | "all"))
+        }
+        "break-inside" | "-webkit-column-break-inside" | "page-break-inside" => {
+            Property::Unbroken(matches!(k?, "avoid" | "avoid-column"))
         }
         "outline-width" => Property::Outline(OutlinePart::Width(border_width(one?)?)),
         "outline-offset" => Property::Outline(OutlinePart::Offset(length(one?)?)),
@@ -1450,7 +1530,7 @@ impl Property {
             Property::AlignSelf(v) => s.align_self = *v,
             Property::AlignContent(v) => s.align_content = *v,
             Property::RowGap(v) => s.row_gap = len(v),
-            Property::ColumnGap(v) => s.column_gap = len(v),
+            Property::ColumnGap(v) => (s.column_gap, s.has_gap) = (len(v), true),
             Property::Content(v) => s.content = v.clone(),
             Property::Counters { increment: false, list } => s.counter_reset = Some(list.clone()),
             Property::Counters { increment: true, list } => s.counter_increment = Some(list.clone()),
@@ -1475,6 +1555,21 @@ impl Property {
             }
             Property::Container(c) => s.container = *c,
             Property::ContainerNames(l) => s.container_names = l.clone(),
+            Property::Accent(v) => s.accent = *v,
+            Property::SpansColumns(v) => s.spans_columns = *v,
+            Property::StartsColumn(v) => s.starts_column = *v,
+            Property::Unbroken(v) => s.unbroken = *v,
+            Property::Columns(part) => {
+                let c = Arc::make_mut(s.columns.get_or_insert_default());
+                match part {
+                    ColumnPart::Count(n) => c.count = *n,
+                    ColumnPart::Width(w) => c.width = w.as_ref().map(|w| len(w).resolve(0.0).max(0.0)),
+                    ColumnPart::RuleWidth(w) => c.rule.0 = len(w).resolve(0.0).max(0.0),
+                    ColumnPart::RuleStyle(v) => c.rule.1 = *v,
+                    ColumnPart::RuleColor(v) => c.rule.2 = *v,
+                    ColumnPart::Fills(v) => c.fills = *v,
+                }
+            }
             Property::Outline(part) => {
                 let o = Arc::make_mut(s.outline.get_or_insert_default());
                 match part {

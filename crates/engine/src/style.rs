@@ -84,6 +84,23 @@ impl Vars {
     }
 }
 
+/// Several columns: how many at most, how wide at least, and the line between
+/// them with its width, style and colour.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Columns {
+    pub count: Option<u16>,
+    pub width: Option<f32>,
+    pub rule: (f32, BorderStyle, Option<Color>),
+    /// One column is filled after the other, not all alike.
+    pub fills: bool,
+}
+
+impl Default for Columns {
+    fn default() -> Columns {
+        Columns { count: None, width: None, rule: (0.0, BorderStyle::None, None), fills: false }
+    }
+}
+
 /// A line around a box that takes no room.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outline {
@@ -143,6 +160,8 @@ pub struct ComputedStyle {
     pub border_spacing: f32,
     pub text_shadows: Option<Arc<[Shadow]>>,
     pub pointer: Pointer,
+    /// What controls have instead of blue.
+    pub accent: Option<Color>,
     /// Colours of the lines drawn by this element and its ancestors.
     pub underline_color: Option<Color>,
     pub strike_color: Option<Color>,
@@ -175,6 +194,14 @@ pub struct ComputedStyle {
     pub container: Option<bool>,
     /// It scrolls slowly when a script asks for it.
     pub glides: bool,
+    /// Only with a number or a width of columns.
+    pub columns: Option<Arc<Columns>>,
+    pub spans_columns: bool,
+    pub starts_column: bool,
+    /// It must not be divided between columns.
+    pub unbroken: bool,
+    /// The distance between columns was given.
+    pub has_gap: bool,
     /// A control without its usual look.
     pub plain: bool,
     pub container_names: Option<Arc<[Box<str>]>>,
@@ -270,6 +297,7 @@ impl ComputedStyle {
                 border_spacing: 0.0,
                 text_shadows: None,
                 pointer: "auto",
+                accent: None,
                 underline_color: None,
                 strike_color: None,
                 vars: Arc::default(),
@@ -293,6 +321,11 @@ impl ComputedStyle {
                 container: None,
                 glides: false,
                 plain: false,
+                columns: None,
+                spans_columns: false,
+                starts_column: false,
+                unbroken: false,
+                has_gap: false,
                 container_names: None,
                 clip_text: false,
                 hide_content: false,
@@ -378,6 +411,7 @@ impl ComputedStyle {
             border_spacing: self.border_spacing,
             text_shadows: self.text_shadows.clone(),
             pointer: self.pointer,
+            accent: self.accent,
             underline_color: self.underline_color,
             strike_color: self.strike_color,
             vars: self.vars.clone(),
@@ -450,6 +484,11 @@ impl ComputedStyle {
             "visibility" => copy!(hidden),
             "pointer-events" => copy!(untouchable),
             "appearance" | "-webkit-appearance" => copy!(plain),
+            "accent-color" => copy!(accent),
+            "columns" | "column-count" | "column-width" | "column-rule" | "column-fill" => copy!(columns),
+            "column-span" => copy!(spans_columns),
+            "break-before" => copy!(starts_column),
+            "break-inside" => copy!(unbroken),
             "user-select" | "-webkit-user-select" => copy!(unselectable),
             "border-collapse" => copy!(border_collapse),
             "border-spacing" => copy!(border_spacing),
@@ -1676,6 +1715,10 @@ impl<'a> Cascade<'a> {
         // `-webkit-line-clamp` comes with the flexbox of 2009, used as a block.
         if s.line_clamp.is_some() && matches!(s.display, Display::Flex | Display::InlineFlex) {
             s.display = Display::FlowRoot;
+        }
+        // Without a number or a width there is only one, whatever else was said.
+        if s.columns.as_ref().is_some_and(|c| c.width.is_none() && c.count.is_none_or(|n| n == 1)) {
+            s.columns = None;
         }
         if s.contexts & 0b01_0101_0101 != 0 {
             s.layer = Some(0);

@@ -118,6 +118,8 @@ impl BoxNode {
     pub fn is_formatting_root(&self) -> bool {
         let s = &self.style;
         s.clip
+            || s.columns.is_some()
+            || s.spans_columns
             || s.is_out_of_flow()
             || self.center_content
             || s.float != Float::None
@@ -342,7 +344,7 @@ impl Builder<'_> {
                 "color" => self.color(id, style),
                 "file" => clip(with_width(self.file(id, style), style.font_size * 18.9)),
                 k @ ("date" | "month" | "week" | "time" | "datetime-local") => self.date(id, style, k),
-                "checkbox" | "radio" => BoxNode { center_content: true, ..sized(13.0, 13.0) },
+                "checkbox" | "radio" => self.tick(id, style),
                 "image" => sized(0.0, 0.0),
                 "submit" => label(self.doc.attr(id, "value").unwrap_or("Submit"), false),
                 "reset" => label(self.doc.attr(id, "value").unwrap_or("Reset"), false),

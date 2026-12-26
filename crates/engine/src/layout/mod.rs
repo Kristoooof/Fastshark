@@ -6,6 +6,7 @@
 mod block;
 mod boxes;
 pub mod changes;
+mod columns;
 mod controls;
 pub mod field;
 mod flex;
@@ -1010,6 +1011,7 @@ impl<'a> Ctx<'a> {
         let root = space.alone || b.is_formatting_root() || space.forced_h.is_some() || space.forced_w.is_some();
         let origin = if root { (0.0, 0.0) } else { (space.origin.0 + e.left(), space.origin.1 + e.top()) };
         let mut inner = match &b.kind {
+            BoxKind::Block(_) | BoxKind::Inline(_) if s.columns.is_some() => self.in_columns(b, cw, ch),
             BoxKind::Block(children) => {
                 let top = !root && e.top() == 0.0;
                 let bottom = !root && e.border[2] + e.padding[2] == 0.0 && definite.is_none() && min_h == 0.0;
@@ -1273,7 +1275,7 @@ impl<'a> Ctx<'a> {
                 }
             }
             None => {
-                let (min, max) = self.content_width(b);
+                let (min, max) = Ctx::columns_intrinsic(s, self.content_width(b));
                 (min + extra, max + extra)
             }
         };

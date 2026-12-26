@@ -34,6 +34,14 @@ pub fn date_text(kind: &str, value: &str) -> Option<String> {
     Some(parts.iter().map(|(name, end)| format!("{}{end}", known.next().unwrap_or(name))).collect())
 }
 
+/// Gives a part with the usual blue the colour that the page wants.
+fn tint(s: &mut ComputedStyle) {
+    if let Some(c) = s.accent.filter(|_| s.background == Some(BLUE)) {
+        s.background = Some(c);
+        s.border_color.iter_mut().filter(|b| **b == Some(BLUE)).for_each(|b| *b = Some(c));
+    }
+}
+
 impl Builder<'_> {
     /// How far a slider, a `<progress>` or a `<meter>` is, from 0 to 1.
     fn share(&self, id: NodeId) -> f32 {
@@ -92,16 +100,26 @@ impl Builder<'_> {
         Arc::new(BoxNode::new(id, &bar, BoxKind::Block(kids)))
     }
 
+    /// A box to tick, or one of several of which one is chosen.
+    pub fn tick(&self, id: NodeId, style: &Arc<ComputedStyle>) -> BoxNode {
+        let mut s = ComputedStyle::clone(style);
+        tint(&mut s);
+        // Its lower edge sits on the baseline.
+        let kind = BoxKind::Image { data: None, natural: (13.0, 13.0) };
+        BoxNode { center_content: true, ..BoxNode::new(id, &Arc::new(s), kind) }
+    }
+
     pub fn range(&self, id: NodeId, style: &Arc<ComputedStyle>) -> BoxNode {
         let share = self.share(id);
         let mut kids = Vec::new();
         let mut above = 0.0;
         if !style.plain {
-            kids.push(self.usual_bar(id, style, share, BLUE));
+            kids.push(self.usual_bar(id, style, share, style.accent.unwrap_or(BLUE)));
             above = -16.0;
         }
         let place = |s: &mut ComputedStyle| {
             let w = if let Size::Len(l) = &s.width { l.resolve(0.0) } else { 0.0 };
+            tint(s);
             s.margin[3] = Size::Len(Lp::Linear { px: -share * w, pct: share * 100.0 });
             if above != 0.0 {
                 s.margin[0] = len(above);
@@ -116,7 +134,7 @@ impl Builder<'_> {
 
     pub fn gauge(&self, id: NodeId, style: &Arc<ComputedStyle>) -> BoxNode {
         let share = self.share(id);
-        let color = if self.doc.tag(id) == Some("meter") { self.verdict(id) } else { BLUE };
+        let color = if self.doc.tag(id) == Some("meter") { self.verdict(id) } else { style.accent.unwrap_or(BLUE) };
         let bar = if style.plain {
             let filled = |s: &mut ComputedStyle| s.width = percent(share * 100.0);
             let filled = self.part(id, Pseudo::Filled, filled, BoxKind::Block(Vec::new()));

@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="hu"><meta charset="utf-8"><title>Hasábok</title>
+<style>
+body { font: 14px/20px Arial, sans-serif; margin: 10px; width: 760px }
+.a { columns: 3; column-rule: 1px solid #c33 }
+.b { column-width: 220px; column-gap: 30px; background: #eef; padding: 8px; margin-top: 10px }
+.b li { break-inside: avoid }
+.c { column-count: 2; column-gap: 10px; margin-top: 10px }
+.c div { background: #cde; margin-bottom: 6px; padding: 6px; border: 1px solid #456; border-radius: 6px }
+h3 { column-span: all; margin: 6px 0; background: #fd8 }
+.d { columns: 2; height: 60px; column-fill: auto; margin-top: 10px; background: #efe }
+p { margin: 0 0 8px }
+</style>
+<div class="a"><p>Az első bekezdés elég hosszú ahhoz, hogy több sorba törjön, és így a hasábok között is meg kelljen osztani a sorait, ahogy egy újságban szokás.</p><p>A második bekezdés rövidebb.</p><p>A harmadik megint több sorból áll, hogy legyen mit elosztani a három hasáb között, és látszódjon, hogy a magasságuk nagyjából egyforma.</p></div>
+<ol class="b"><li>Első hivatkozás, egy sor</li><li>Második hivatkozás, amely már biztosan két sorba törik a hasábban</li><li>Harmadik</li><li>Negyedik, <a href="#">egy linkkel</a></li><li>Ötödik, amely szintén két sorba törik, mert elég hosszú ehhez</li><li>Hatodik</li><li>Hetedik</li></ol>
+<div class="c"><div>Egy doboz<br>két sorral</div><div>Kettő</div><h3>Cím mindkét hasáb fölött</h3><div>Három<br>három<br>három<br>három</div><div>Négy</div></div>
+<div class="d">Ez a doboz hatvan képpont magas, és a hasábjai sorban telnek meg: előbb az első, és csak utána a második. A szöveg ezért az elsőben három sort foglal el, a többi pedig a másodikba kerül át.</div>
+</html>
