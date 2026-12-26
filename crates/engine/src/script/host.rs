@@ -293,11 +293,19 @@ fn push_state(vm: &mut Vm, c: Call) -> Res {
 
 fn submit(vm: &mut Vm, c: Call) -> Res {
     let (Some(form), Some(by)) = (node(vm, c, 0), node(vm, c, 1)) else { return NOTHING };
+    let packed = match bytes_of(vm, &vm.arg(c, 2)) {
+        Some(body) => Some((body, arg_text(vm, c, 3)?)),
+        None => None,
+    };
     let w = world(vm);
     w.refresh_page();
     let base = w.base();
     let id = if w.is_connected(by) { by } else { form };
     if let Some((url, post)) = w.session.state.submit(&w.dom.doc, &base, w.page.encoding, id) {
+        let post = match packed {
+            Some((body, content_type)) => Some(crate::net::Post { content_type, body }),
+            None => post,
+        };
         let to = Navigation { url, post: post.map(Arc::new), referrer: Some(w.url.clone()), reload: false };
         lead(vm, form, to, false);
     }
@@ -1050,6 +1058,29 @@ fn selected(vm: &mut Vm, c: Call) -> Res {
     let mut options = doc.descendants(id).filter(|n| doc.tag(*n) == Some("option"));
     let i = chosen.and_then(|s| options.position(|o| o == s));
     Ok(num(i.map_or(-1.0, |i| i as f64)))
+}
+
+/// What a field shows that is not its value.
+fn shown(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let name = if arg_text(vm, c, 1)? == "draft" { "draft" } else { "chosen" };
+    let v = if matches!(vm.arg(c, 2), Value::Null) { None } else { Some(arg_text(vm, c, 2)?) };
+    let w = world(vm);
+    let state = Arc::make_mut(&mut w.session.state);
+    match v {
+        Some(v) => state.set(id, name, Some(v)),
+        None => state.unset(id, name),
+    }
+    w.state_changed();
+    NOTHING
+}
+
+/// Asks the user for files; they come with `Input::Chosen`.
+fn choose_files(vm: &mut Vm, c: Call) -> Res {
+    let accept = arg_text(vm, c, 0)?;
+    let many = vm.arg(c, 1).truthy();
+    (world(vm).sink)(Output::Choose { accept, many });
+    NOTHING
 }
 
 /// The list of options that is open now.
@@ -1872,7 +1903,9 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("openTab", 1, open_tab),
         ("follow", 3, follow),
         ("pushState", 3, push_state),
-        ("submit", 2, submit),
+        ("submit", 4, submit),
+        ("shown", 3, shown),
+        ("chooseFiles", 2, choose_files),
         ("timer", 4, timer),
         ("clear", 1, clear),
         ("task", 1, task),

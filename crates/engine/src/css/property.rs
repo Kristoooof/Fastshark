@@ -321,6 +321,8 @@ pub enum Property {
     Untouchable(bool),
     /// `user-select: none`
     Unselectable(bool),
+    /// The usual look of a control is not wanted.
+    Plain(bool),
     Opacity(f32),
     ZIndex(Option<i32>),
     /// Which of `CONTEXTS`, whether it makes a stacking context, and whether it
@@ -470,7 +472,7 @@ const GROUPS: &[(&str, &[&str])] = &[
            "border-spacing", "color", "letter-spacing", "text-align", "text-indent", "text-transform", "white-space",
            "vertical-align", "overflow-wrap", "order", "justify-content", "align-items", "align-self",
            "align-content", "content", "mask-image", "object-fit",
-           "box-shadow", "text-shadow", "outline", "cursor", "container-type", "container-name", "scroll-behavior", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
+           "box-shadow", "text-shadow", "outline", "cursor", "appearance", "-webkit-appearance", "container-type", "container-name", "scroll-behavior", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
 ];
 
 fn wide(name: &str, w: Wide, out: &mut Vec<Property>) {
@@ -876,6 +878,7 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         }
         "visibility" => Property::Hidden(k? != "visible"),
         "pointer-events" => Property::Untouchable(k? == "none"),
+        "appearance" | "-webkit-appearance" => Property::Plain(k? == "none"),
         "user-select" | "-webkit-user-select" => Property::Unselectable(k? == "none"),
         "opacity" => Property::Opacity(match one? {
             Cv::Percent(p) => p / 100.0,
@@ -1274,6 +1277,17 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
 
 impl Property {
     /// Properties other declarations of the same element depend on.
+    /// Whether controls lose their usual frame by it.
+    pub fn shapes_controls(&self) -> bool {
+        use Property::*;
+        match self {
+            BorderWidth(..) | BorderStyle(..) | BorderColor(..) | Radius(..) | Background(_) => true,
+            Layers { mask, .. } => !mask,
+            Unresolved(name, _) => name.starts_with("border") || name.starts_with("background"),
+            _ => false,
+        }
+    }
+
     pub fn comes_first(&self) -> bool {
         matches!(
             self,
@@ -1330,6 +1344,7 @@ impl Property {
             }
             Property::Untouchable(v) => s.untouchable = *v,
             Property::Unselectable(v) => s.unselectable = *v,
+            Property::Plain(v) => s.plain = *v,
             Property::Opacity(v) => s.opacity = v.clamp(0.0, 1.0),
             Property::ZIndex(v) => s.z_index = *v,
             Property::Context(i, stacks, contains) => {

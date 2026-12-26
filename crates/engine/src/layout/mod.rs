@@ -6,6 +6,7 @@
 mod block;
 mod boxes;
 pub mod changes;
+mod controls;
 pub mod field;
 mod flex;
 mod float;
@@ -796,8 +797,15 @@ pub fn layout_again(
     };
     let mut out = ctx.layout(&root, Space::new(viewport.width, Some(viewport.height)));
     let offset = out.top.value();
-    let mut children = vec![Child { x: 0.0, y: offset, frag: out.frag.clone() }];
-    out.pending.iter_mut().for_each(|p| p.y += offset);
+    let [left, right] = [3, 1].map(|i: usize| root.style.margin[i].resolve(Some(viewport.width)));
+    let free = (viewport.width - out.frag.w).max(0.0);
+    let left = match (left, right) {
+        (Some(l), _) => l,
+        (None, Some(r)) => free - r,
+        (None, None) => free / 2.0,
+    };
+    let mut children = vec![Child { x: left, y: offset, frag: out.frag.clone() }];
+    out.pending.iter_mut().for_each(|p| (p.x, p.y) = (p.x + left, p.y + offset));
 
     // Whatever found no positioned ancestor refers to the initial containing block.
     let mut fixed = Vec::new();

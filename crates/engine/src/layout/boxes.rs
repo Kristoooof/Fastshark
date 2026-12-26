@@ -100,7 +100,7 @@ impl BoxNode {
         matches!(&self.kind, BoxKind::Image { data: Some(d), .. } if d.inner_page().is_some())
     }
 
-    fn new(node: NodeId, style: &Arc<ComputedStyle>, kind: BoxKind) -> Self {
+    pub fn new(node: NodeId, style: &Arc<ComputedStyle>, kind: BoxKind) -> Self {
         BoxNode {
             node,
             style: style.clone(),
@@ -160,7 +160,7 @@ impl Builder<'_> {
         }
     }
 
-    fn number(&self, id: NodeId, name: &str) -> Option<f32> {
+    pub fn number(&self, id: NodeId, name: &str) -> Option<f32> {
         self.doc.attr(id, name)?.trim().trim_end_matches("px").parse().ok().filter(|v: &f32| v.is_finite())
     }
 
@@ -233,6 +233,8 @@ impl Builder<'_> {
                     | "input"
                     | "textarea"
                     | "select"
+                    | "progress"
+                    | "meter"
             )
         )
     }
@@ -244,8 +246,8 @@ impl Builder<'_> {
         let sized = |w: f32, h: f32| BoxNode::new(id, style, BoxKind::Image { data: None, natural: (w, h) });
         let label = |text: &str, placeholder: bool| {
             let mut s = style.child();
-            if placeholder {
-                s.color = crate::css::color::Color(0xFF75_7575);
+            if placeholder && let Some(p) = self.styles.pseudo(id, Pseudo::Placeholder) {
+                s = p.child();
             }
             let item = Item::Text { text: text.to_string(), node: id, style: Arc::new(s), words: OnceLock::new() };
             let mut b = BoxNode::new(id, style, BoxKind::Inline(vec![item]));
@@ -329,6 +331,17 @@ impl Builder<'_> {
             "object" | "embed" => sized(300.0, 150.0),
             "input" => match self.doc.attr(id, "type").unwrap_or("text").to_ascii_lowercase().as_str() {
                 // Marked as a control: its lower edge sits on the baseline.
+                // Without its usual look it is a box like any other.
+                "checkbox" | "radio"
+                    if style.plain
+                        || crate::style::parts(self.doc, id).iter().any(|p| self.styles.pseudo(id, *p).is_some()) =>
+                {
+                    return None;
+                }
+                "range" => self.range(id, style),
+                "color" => self.color(id, style),
+                "file" => clip(with_width(self.file(id, style), style.font_size * 18.9)),
+                k @ ("date" | "month" | "week" | "time" | "datetime-local") => self.date(id, style, k),
                 "checkbox" | "radio" => BoxNode { center_content: true, ..sized(13.0, 13.0) },
                 "image" => sized(0.0, 0.0),
                 "submit" => label(self.doc.attr(id, "value").unwrap_or("Submit"), false),
@@ -376,11 +389,8 @@ impl Builder<'_> {
                 }
                 clip(b)
             }
-            "select" => {
-                let selected = state.selected(self.doc, id);
-                let text = selected.map(|n| self.doc.text_content(n)).unwrap_or_default();
-                label(&format!("{} ▾", text.trim()), false)
-            }
+            "select" => self.list(id, style),
+            "progress" | "meter" => self.gauge(id, style),
             _ => return None,
         })
     }

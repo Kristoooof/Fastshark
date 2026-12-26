@@ -1,0 +1,26 @@
+<!doctype html><meta charset=utf-8><style>*{margin:0;font:16px Arial,Liberation Sans}input{position:absolute;left:0}</style>
+<form><input id=r name=r type=range style="top:0;width:216px;height:20px"><input id=n name=n type=number value=5 step=2 min=1 style="top:30px"><input id=d name=d type=date value=2026-02-28 style="top:60px">
+<input id=t name=t type=time style="top:90px"><input id=c name=c type=color value=#ff0000 style="top:120px"><input id=f name=f type=file multiple accept=.txt style="top:150px"></form>
+<script>
+const wait = ms => new Promise(r => setTimeout(r, ms)), q = s => document.querySelector(s), out = (...t) => console.log(JSON.stringify(t));
+const user = async what => { console.log('user ' + what); await wait(130); };
+let seen = []; for (const k of ['input', 'change', 'cancel']) addEventListener(k, e => seen.push(k + ' ' + e.target.id + ' ' + e.isTrusted + ' ' + e.bubbles + ' ' + e.composed), true);
+const say = (what, ...t) => { out(what, ...t, [...new Set(seen)]); seen = []; };
+onload = async () => {
+  const [r, n, d, t, c, f] = ['#r', '#n', '#d', '#t', '#c', '#f'].map(q);
+  await user('click 28 10'); say('slider', r.value, document.activeElement === r);
+  await user('drag 28 10 128 10'); say('dragged', r.value);
+  await user('drag 128 10 900 300'); say('to the end', r.value);
+  await user('press ArrowLeft'); say('left', r.value); await user('press Home'); say('home', r.value); await user('press ArrowUp'); say('up', r.value);
+  r.step = 25; r.value = 30; say('steps', r.value);
+  n.focus(); await user('press ArrowUp'); say('number', n.value); await user('press ArrowDown'); await user('press ArrowDown'); await user('press ArrowDown'); say('at the end', n.value);
+  out(c.value, f.value, f.files.length, f.files.item(0)); 
+  try { f.value = 'x'; } catch (e) { out(e.name); }
+  await user('click 20 160'); await user('files a.txt b.txt'); say('files', f.files.length, f.value, [...f.files].map(x => [x.name, x.type, x.size, x instanceof File])); out(await f.files[1].text());
+  const l = [...new FormData(q('form'))].map(([k, v]) => [k, v.name || v]); out(l);
+  await user('click 20 160'); await user('files '); say('none', f.files.length);
+  q('form').reset(); say('reset', f.files.length, f.value, r.value, n.value);
+  const o = new DataTransfer(); o.items.add(new File(['x'], 'dropped.txt')); f.files = o.files; say('set', f.value); f.value = ''; say('cleared', f.files.length);
+  console.log('finished');
+};
+</script>

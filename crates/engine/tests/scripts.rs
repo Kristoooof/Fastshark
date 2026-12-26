@@ -2,7 +2,7 @@
 
 use fastshark_engine::layout::changes::{difference, scrolled};
 use fastshark_engine::paint::{Canvas, Ground, Painter, Rect};
-use fastshark_engine::script::{self, Input, Mouse, MouseKind, Output, Setup};
+use fastshark_engine::script::{self, Input, Mouse, MouseKind, Output, Picked, Setup};
 use fastshark_engine::session::{Key, Modifiers};
 use fastshark_engine::{Engine, Url, Viewport, page};
 use std::path::PathBuf;
@@ -29,6 +29,15 @@ fn act(what: &str) -> impl Iterator<Item = Input> + use<> {
         [Input::Key(k.clone()), Input::KeyUp(k)]
     };
     let all: Vec<Input> = match how {
+        "files" => {
+            let file = |name: &str| Picked {
+                name: name.into(),
+                kind: "text/plain".into(),
+                modified: 1e12,
+                bytes: format!("text of {name}").into_bytes(),
+            };
+            vec![Input::Chosen(with.split_whitespace().map(file).collect())]
+        }
         "click" | "double" | "triple" | "drag" => {
             let at: Vec<f32> = with.split(' ').map(|n| n.parse().expect("a number")).collect();
             let mouse = |kind, buttons, i: usize, clicks| {
@@ -217,6 +226,12 @@ fn choosing() {
 #[test]
 fn editing_fields() {
     whole("fields");
+}
+
+#[test]
+fn using_controls() {
+    whole("controls");
+    whole("dates");
 }
 
 /// Sound has to wait for the user.

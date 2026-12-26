@@ -71,6 +71,8 @@ pub enum Input {
         cut: bool,
     },
     SelectAll,
+    /// The files that a page has asked for.
+    Chosen(Vec<Picked>),
     /// What the user has selected: where that began, and where it ends.
     Selected(Option<(Spot, Spot)>),
     /// The user went to another entry of the history that belongs to this page.
@@ -129,6 +131,17 @@ pub struct Mouse {
     pub modifiers: Modifiers,
 }
 
+/// A file that the user gives to a page.
+#[derive(Clone, Debug)]
+pub struct Picked {
+    pub name: String,
+    /// Its media type, if that is known.
+    pub kind: String,
+    /// In milliseconds since 1970.
+    pub modified: f64,
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogKind {
     Alert,
@@ -164,6 +177,11 @@ pub enum Output {
     /// The page wants the mouse for itself, so it must not select anything.
     NoSelecting,
     Message(String),
+    /// The page wants files of these kinds, one or several.
+    Choose {
+        accept: String,
+        many: bool,
+    },
     Close,
     /// The answer goes to the sender; `None` is "cancel".
     Dialog {
@@ -550,6 +568,8 @@ pub(crate) struct World {
     choice: Option<NodeId>,
     /// The mouse selects text in the focused field; what it began with.
     marking: Option<std::ops::Range<usize>>,
+    /// The mouse holds a slider.
+    sliding: bool,
     /// Nobody is told about scrolling.
     trying: bool,
     /// The user has clicked or typed here, or came by a link.
@@ -763,6 +783,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         trying: false,
         choice: None,
         marking: None,
+        sliding: false,
         unseen: Default::default(),
         active: setup.history > 1,
         packers: Default::default(),
@@ -1943,7 +1964,9 @@ fn receive(vm: &mut Vm, m: Msg) {
 /// Sends `load` or `error` to the pictures that are ready now.
 fn images_arrived(vm: &mut Vm) {
     let w = world(vm);
-    if w.view.as_ref().is_some_and(View::is_outdated) {
+    // Without a view, the first picture of the page is still shown, which was
+    // made without all these.
+    if w.view.as_ref().map_or(w.page.version() > 0, View::is_outdated) {
         w.state_changed();
     }
     let doc = w.dom.doc.clone();
@@ -2079,6 +2102,18 @@ fn input(vm: &mut Vm, i: Input) {
         }),
         Input::Copy { cut } => drop(vm.enter(|vm| ranges::copy(vm, cut))),
         Input::Selected(s) => ranges::chosen(vm, s),
+        Input::Chosen(files) => drop(vm.enter(|vm| {
+            vm.scoped(&[], |vm| {
+                let mut all = Vec::new();
+                for f in files {
+                    let bytes = host::buffer(vm, f.bytes);
+                    let parts = [text_value(&f.name), text_value(&f.kind), Value::Num(f.modified), bytes];
+                    all.push(Value::Obj(vm.new_array(parts.into())));
+                }
+                let all = Value::Obj(vm.new_array(all));
+                hook(vm, "filesChosen", &[all])
+            })
+        })),
         Input::SelectAll => {
             let w = world(vm);
             if let Some(f) = &mut w.session.field {
@@ -2364,6 +2399,12 @@ fn mouse(vm: &mut Vm, m: Mouse) {
     if m.kind == MouseKind::Up {
         hold_down(vm, None);
         world(vm).marking = None;
+        if std::mem::take(&mut world(vm).sliding) {
+            let _ = hook(vm, "slide", &[Value::Null, Value::Num(m.x.into()), text_value("up")]);
+        }
+    }
+    if m.kind == MouseKind::Move && world(vm).sliding {
+        let _ = hook(vm, "slide", &[Value::Null, Value::Num(m.x.into()), text_value("move")]);
     }
     if m.kind == MouseKind::Move && m.buttons & 1 != 0 && world(vm).marking.is_some() {
         mark(vm, &m, true);
@@ -2443,6 +2484,13 @@ fn mouse(vm: &mut Vm, m: Mouse) {
                     Some((n, Control::Text { .. })) if field == Some(n) => {
                         (world(vm).sink)(Output::NoSelecting);
                         mark(vm, &m, m.modifiers.shift);
+                    }
+                    _ if doc.tag(t) == Some("input") => {
+                        (world(vm).sink)(Output::NoSelecting);
+                        let e = wrap(vm, t);
+                        let args = [e.clone(), Value::Num(m.x.into()), text_value("down")];
+                        world(vm).sliding = hook(vm, "slide", &args).is_ok_and(|v| v.truthy());
+                        let _ = hook(vm, "fieldMouse", &[e]);
                     }
                     _ => {}
                 }
@@ -2578,13 +2626,24 @@ fn key(vm: &mut Vm, k: &Key) {
     let w = world(vm);
     let doc = w.dom.doc.clone();
     let focus = w.session.state.focus;
+    if let Some(f) = focus.filter(|f| doc.tag(*f) == Some("input") && !k.modifiers.ctrl) {
+        let e = wrap(vm, f);
+        let text = k.text.as_deref().map_or(Value::Null, text_value);
+        if hook(vm, "fieldKey", &[e, text_value(&k.key), text]).is_ok_and(|v| v.truthy()) {
+            return;
+        }
+    }
+    let w = world(vm);
     // Buttons and links react to the keyboard as well.
     if let Some(f) = focus.filter(|_| w.session.field.is_none()) {
         let tag = doc.tag(f).unwrap_or_default();
         let control = state::control_at(&doc, f).filter(|(n, _)| *n == f).map(|c| c.1);
         let pressable = matches!(tag, "button" | "summary")
             || matches!(control, Some(Control::Submit | Control::Reset))
-            || tag == "input" && k.key == " ";
+            || tag == "input" && k.key == " "
+            || tag == "input"
+                && k.key == "Enter"
+                && doc.attr(f, "type").is_some_and(|t| t.eq_ignore_ascii_case("file"));
         if tag == "select"
             && (matches!(k.key.as_str(), "Enter" | " " | "F4") || k.modifiers.alt && k.key == "ArrowDown")
         {

@@ -5,8 +5,9 @@ use crate::frames::{self, Drawn, Frames, Wanted};
 use crate::freeze::{self, Still};
 use crate::internal;
 use crate::os;
+use crate::picker;
 use crate::profile::Profile;
-use crate::proto::{Cursor, Frozen, Look, Open, TabEvent, TabInput, ToBrowser, ToSite};
+use crate::proto::{Cursor, Frozen, Given, Look, Open, TabEvent, TabInput, ToBrowser, ToSite};
 use crate::sites::{self, Screen, Settings, Site, Sites, What};
 use crate::tab::{Arrived, Dialog, Tab};
 use fastshark_engine::css::color::Color;
@@ -59,6 +60,11 @@ enum Event {
         kept: Option<Box<freeze::Kept>>,
         film: f32,
     },
+    /// The user has chosen files for this document in a tab or frame.
+    Picked {
+        page: (u64, u64),
+        files: Result<Vec<Given>, String>,
+    },
 }
 
 /// Searching in the page.
@@ -108,6 +114,8 @@ struct App {
     dragging: bool,
     /// Where the mouse began to select in the address bar.
     marking: Option<usize>,
+    /// The window for choosing files is open.
+    choosing: bool,
     zoom: f32,
     clipboard: Option<arboard::Clipboard>,
     /// Tab, size and scale that a page was told last.
@@ -196,6 +204,7 @@ pub fn run(
         closed: Vec::new(),
         dragging: false,
         marking: None,
+        choosing: false,
         zoom: 1.0,
         clipboard: None,
         told: None,
@@ -692,6 +701,7 @@ impl App {
                     self.event(index, TabEvent::Navigate { url: to.url, post, replace: false, new_tab: false });
                 }
             }
+            Wanted::Choose { slot, doc, accept, many } => self.choose((slot, doc), accept, many),
             Wanted::Full(id, frame, on) => {
                 if on && id == self.tab().id && !self.tab().crashed {
                     if self.full.is_some() {
@@ -781,6 +791,14 @@ impl App {
             TabEvent::Go(step) => {
                 if active {
                     self.go(step as isize);
+                }
+            }
+            TabEvent::Choose { accept, many } => {
+                let page = (tab.id, tab.document);
+                if active && asked {
+                    self.choose(page, accept, many);
+                } else {
+                    tab.tell(TabInput::Chosen(Vec::new()));
                 }
             }
             TabEvent::Copy(text) => {
@@ -973,6 +991,44 @@ impl App {
             self.load(i, true);
         }
         self.tabs.iter().filter(|t| t.loading.is_none()).filter_map(|t| t.refresh.as_ref().map(|r| r.0)).min()
+    }
+
+    /// Lets the user choose files for a page, without waiting for that here.
+    fn choose(&mut self, page: (u64, u64), accept: String, many: bool) {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if std::mem::replace(&mut self.choosing, true) {
+            return self.give(page, Vec::new());
+        }
+        let handle = self.window.as_ref().and_then(|(w, _)| Some(w.window_handle().ok()?.as_raw()));
+        let window = match handle {
+            Some(RawWindowHandle::Win32(w)) => w.hwnd.get(),
+            _ => 0,
+        };
+        let proxy = self.proxy.clone();
+        let work = move || {
+            let files = picker::choose(&accept, many, window);
+            let _ = proxy.send_event(Event::Picked { page, files });
+        };
+        if std::thread::Builder::new().name("files".into()).spawn(work).is_err() {
+            self.choosing = false;
+        }
+    }
+
+    fn picked(&mut self, page: (u64, u64), files: Result<Vec<Given>, String>) {
+        self.choosing = false;
+        let files = files.unwrap_or_else(|e| {
+            self.say("Nem adható át", &e);
+            Vec::new()
+        });
+        self.give(page, files);
+    }
+
+    fn give(&mut self, (id, doc): (u64, u64), files: Vec<Given>) {
+        match self.tabs.iter().find(|t| t.id == id) {
+            Some(t) if t.document == doc => t.tell(TabInput::Chosen(files)),
+            Some(_) => {}
+            None => self.frames.tell_page(id, doc, TabInput::Chosen(files)),
+        }
     }
 
     // ---- Page view ----
@@ -1799,6 +1855,7 @@ impl ApplicationHandler<Event> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
         self.save_at.get_or_insert_with(|| Instant::now() + SAVE_AFTER);
         match event {
+            Event::Picked { page, files } => self.picked(page, files),
             Event::Packed { tab, kept, film } => self.packed(tab, kept, film),
             Event::Downloading { tab, load, file } => self.downloading(tab, load, file, event_loop),
             Event::Arrived { tab, load, document, site } => self.arrived(tab, load, document, site),

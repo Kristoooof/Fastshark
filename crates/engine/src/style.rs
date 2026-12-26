@@ -175,6 +175,8 @@ pub struct ComputedStyle {
     pub container: Option<bool>,
     /// It scrolls slowly when a script asks for it.
     pub glides: bool,
+    /// A control without its usual look.
+    pub plain: bool,
     pub container_names: Option<Arc<[Box<str>]>>,
     /// The background shows only through the text.
     pub clip_text: bool,
@@ -290,6 +292,7 @@ impl ComputedStyle {
                 clip_path: None,
                 container: None,
                 glides: false,
+                plain: false,
                 container_names: None,
                 clip_text: false,
                 hide_content: false,
@@ -446,6 +449,7 @@ impl ComputedStyle {
             "list-style-type" => copy!(list_style),
             "visibility" => copy!(hidden),
             "pointer-events" => copy!(untouchable),
+            "appearance" | "-webkit-appearance" => copy!(plain),
             "user-select" | "-webkit-user-select" => copy!(unselectable),
             "border-collapse" => copy!(border_collapse),
             "border-spacing" => copy!(border_spacing),
@@ -681,20 +685,21 @@ impl StyleTree {
                 panic!("style of {}: {:?} should be {:?}", name(n), part(&a), part(&b));
             }
             assert_eq!(self.flat.slot_of(n), whole.flat.slot_of(n), "slot of {}", name(n));
-            for p in [Pseudo::Before, Pseudo::After] {
+            for p in parts(doc, n) {
+                let p = *p;
                 assert!(self.pseudo(n, p) == whole.pseudo(n, p), "{p:?} of {}", name(n));
                 assert_eq!(self.generated(n, p), whole.generated(n, p), "text at {}", name(n));
             }
         }
     }
 
-    fn clear(&mut self, id: NodeId) {
+    fn clear(&mut self, doc: &Document, id: NodeId) {
         if let Some(s) = self.styles.get_mut(id.0 as usize)
             && s.take().is_some()
         {
-            for p in [Pseudo::Before, Pseudo::After] {
-                self.pseudo.remove(&(id, p));
-                self.generated.remove(&(id, p));
+            for p in parts(doc, id) {
+                self.pseudo.remove(&(id, *p));
+                self.generated.remove(&(id, *p));
             }
         }
     }
@@ -704,7 +709,7 @@ impl StyleTree {
         let mut open = vec![id];
         while let Some(n) = open.pop() {
             if self.get(n).is_some() {
-                self.clear(n);
+                self.clear(doc, n);
                 open.extend(flat.children(doc, n));
             }
         }
@@ -733,6 +738,9 @@ impl StyleTree {
             + self.unique * (size_of::<ComputedStyle>() + 16)
     }
 }
+
+/// Number of the layer `look` in that sheet, the first of them.
+const LOOK: u16 = 0;
 
 fn user_agent_sheet() -> &'static Stylesheet {
     static SHEET: OnceLock<Stylesheet> = OnceLock::new();
@@ -978,7 +986,7 @@ pub fn compute_again(
         }
         if style.display != Display::None {
             counters.visit(doc, &flat, id, above.unwrap_or(Document::ROOT), &style);
-            for p in [Pseudo::Before, Pseudo::After] {
+            for p in parts(doc, id).iter().copied() {
                 let old = previous.and_then(|t| t.pseudo(id, p));
                 let s = match before.filter(|_| is_same && !is_checked || quiet.contains(&id)) {
                     Some(_) if moves(Some(p)) => {
@@ -1059,13 +1067,30 @@ pub fn reached_by_sheets(
     let has_keyframes = few.document.iter().any(|s| !s.keyframes.is_empty());
     let moves = |s: Option<&Arc<ComputedStyle>>| s.is_some_and(|s| s.motion.is_some());
     let is_reached = |n: &NodeId| {
-        has_keyframes && (moves(tree.get(*n)) || PSEUDOS.iter().any(|p| moves(tree.pseudo(*n, *p))))
+        has_keyframes && (moves(tree.get(*n)) || parts(doc, *n).iter().any(|p| moves(tree.pseudo(*n, *p))))
             || c.find_rules(*n).iter().any(|(_, m)| !m.author.is_empty())
     };
     Some(doc.deep(Document::ROOT).into_iter().filter(|n| doc.is_element(*n)).filter(is_reached).collect())
 }
 
-const PSEUDOS: [Pseudo; 2] = [Pseudo::Before, Pseudo::After];
+/// The pseudo-elements that an element may have.
+pub fn parts(doc: &Document, id: NodeId) -> &'static [Pseudo] {
+    const USUAL: [Pseudo; 2] = [Pseudo::Before, Pseudo::After];
+    match doc.tag(id) {
+        Some("input") => match doc.attr(id, "type").unwrap_or_default().to_ascii_lowercase().as_str() {
+            "range" => &[Pseudo::Track, Pseudo::Thumb, Pseudo::Bar, Pseudo::Filled],
+            "file" => &[Pseudo::Button],
+            "color" => &[Pseudo::Swatch],
+            "date" | "month" | "week" | "time" | "datetime-local" => &[Pseudo::Placeholder, Pseudo::Opener],
+            "checkbox" | "radio" => &USUAL,
+            _ => &[Pseudo::Placeholder],
+        },
+        Some("textarea") => &[Pseudo::Placeholder],
+        Some("select") => &[Pseudo::Opener],
+        Some("progress" | "meter") => &[Pseudo::Bar, Pseudo::Filled],
+        _ => &USUAL,
+    }
+}
 
 /// Brings the styles up to date where something is dirty, without looking at
 /// the rest. Returns the elements that look different, or `None` if that is not
@@ -1099,7 +1124,7 @@ pub fn update(
     c.rem = rem;
     tree.styles.resize(doc.len(), None);
     for n in &dirty.gone {
-        tree.clear(*n);
+        tree.clear(doc, *n);
     }
     // From the top down, so that nothing is done twice.
     let depth = |id: NodeId| {
@@ -1184,7 +1209,7 @@ pub fn update(
             if id == root && c.rem != style.font_size || style.uses_counters() {
                 return None;
             }
-            for p in [Pseudo::Before, Pseudo::After] {
+            for p in parts(doc, id).iter().copied() {
                 let old = tree.pseudo.remove(&(id, p));
                 let text = tree.generated.remove(&(id, p));
                 if style.display == Display::None {
@@ -1425,7 +1450,9 @@ impl<'a> Cascade<'a> {
                 let rule = &sheet.rules[r as usize];
                 let sel = &rule.selectors[s as usize];
                 if sheet.applies(rule, self.viewport) && sel.matches(doc, id, state) && self.fits(sheet, rule, id) {
-                    let (layer, specificity, order) = (rule.layer, sel.specificity, order as u32);
+                    // In the sheet of the browser, layers only have names.
+                    let layer = if index == u32::MAX { u16::MAX } else { rule.layer };
+                    let (specificity, order) = (sel.specificity, order as u32);
                     let i = place(&mut all, pseudo);
                     let out = if index == u32::MAX { &mut all[i].1.ua } else { &mut all[i].1.author };
                     out.push(Match { context: 1, layer, specificity, order, sheet: index, rule: r });
@@ -1438,7 +1465,7 @@ impl<'a> Cascade<'a> {
             run(&self.sheets[*s as usize], i, *s);
         }
         if doc.has_shadows() {
-            for p in [None, Some(Pseudo::Before), Some(Pseudo::After), Some(Pseudo::DetailsContent)] {
+            for p in [None, Some(Pseudo::DetailsContent)].into_iter().chain(parts(doc, id).iter().map(|p| Some(*p))) {
                 let mut more = Vec::new();
                 self.collect_crossing(id, tree, p, &mut more);
                 if !more.is_empty() {
@@ -1543,7 +1570,7 @@ impl<'a> Cascade<'a> {
             return Some(s.0.clone());
         }
         let mut s = self.cascade(parent.child(), &m, &[], &[], parent);
-        if p != Pseudo::DetailsContent {
+        if matches!(p, Pseudo::Before | Pseudo::After) {
             s.content.as_ref()?;
         }
         if s.is_out_of_flow() || s.float != Float::None {
@@ -1565,12 +1592,29 @@ impl<'a> Cascade<'a> {
         parent: &ComputedStyle,
     ) -> ComputedStyle {
         let ua = user_agent_sheet();
+        // The usual look of controls lies in a layer of its own.
+        let is_plain = |d: &Declaration| match &d.property {
+            Property::Plain(p) => Some(*p),
+            _ => None,
+        };
+        let sheets = |m: &Match| &self.sheets[m.sheet as usize].rules[m.rule as usize].declarations;
+        let plain = inline.iter().rev().find_map(is_plain);
+        let plain = plain.or_else(|| m.author.iter().rev().find_map(|m| sheets(m).iter().rev().find_map(is_plain)));
+        let has_controls = m.ua.iter().any(|m| ua.rules[m.rule as usize].layer != u16::MAX);
+        let shapes = |d: &Declaration| d.property.shapes_controls();
+        let shaped =
+            has_controls && (inline.iter().any(shapes) || m.author.iter().any(|m| sheets(m).iter().any(shapes)));
+        let is_wanted = |m: &&Match| match ua.rules[m.rule as usize].layer {
+            u16::MAX => true,
+            LOOK => plain != Some(true) && !shaped,
+            _ => plain != Some(true),
+        };
         let mut order: Vec<&Property> = Vec::with_capacity(32);
         let normal = |sheet: &'a Stylesheet, m: &Match, order: &mut Vec<&'a Property>| {
             let r = &sheet.rules[m.rule as usize];
             order.extend(r.declarations.iter().filter(|d| !d.important).map(|d| &d.property));
         };
-        m.ua.iter().for_each(|m| normal(ua, m, &mut order));
+        m.ua.iter().filter(is_wanted).for_each(|m| normal(ua, m, &mut order));
         let mut props: Vec<&Property> = order;
         props.extend(hints);
         let mut author = Vec::new();

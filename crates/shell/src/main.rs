@@ -10,6 +10,7 @@ mod freeze;
 mod headless;
 mod internal;
 mod os;
+mod picker;
 mod profile;
 mod proto;
 mod shared;

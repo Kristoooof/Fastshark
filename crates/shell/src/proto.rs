@@ -277,6 +277,9 @@ pub enum TabInput {
         id: u64,
         value: Option<String>,
     },
+    /// The files that `TabEvent::Choose` was about; none if the user did not
+    /// want to.
+    Chosen(Vec<Given>),
     /// The browser has taken over the last picture.
     Shown,
     /// The page has the whole screen now, or not.
@@ -302,9 +305,19 @@ pub enum TabInput {
 wire!(enum TabInput {
     Viewport(v, s), Visible(v), Mouse { n, kind, x, y, button, modifiers }, Wheel { n, x, y, dy, modifiers }, ScrollBy(y),
     Key(k), KeyUp(k), Paste(s), Copy { cut }, SelectAll, Went { url, state, scroll }, HistoryLength(n),
-    Stored { key, old, new, url }, Find(s), FindStep(s), FindEnd, Selected, Answer { id, value }, Shown, Fullscreen(on),
+    Stored { key, old, new, url }, Find(s), FindStep(s), FindEnd, Selected, Answer { id, value }, Chosen(f), Shown, Fullscreen(on),
     Freeze, Framed(n, l, a), Posted { to, from, origin, mail }, FrameFull(n, on), FrameClear(n, on),
 });
+
+/// A file that the user gives to a page.
+#[derive(Clone, Debug)]
+pub struct Given {
+    pub name: String,
+    pub kind: String,
+    pub modified: u64,
+    pub bytes: Blob,
+}
+wire!(struct Given { name, kind, modified, bytes });
 
 /// An area by its upper left and lower right corner.
 pub type Corners = ((i32, i32), (i32, i32));
@@ -564,6 +577,11 @@ pub enum TabEvent {
         text: String,
         value: String,
     },
+    /// It would like to have files.
+    Choose {
+        accept: String,
+        many: bool,
+    },
     Log {
         level: String,
         text: String,
@@ -628,7 +646,7 @@ impl ToBrowser {
 
 wire!(enum TabEvent {
     Opened { scripted }, Refresh(s, u), Navigate { url, post, replace, new_tab }, Reload,
-    Entry { url, state, replace }, Go(n), Copy(s), Selected(s), Message(s), Dialog { id, kind, text, value },
+    Entry { url, state, replace }, Go(n), Copy(s), Selected(s), Message(s), Dialog { id, kind, text, value }, Choose { accept, many },
     Log { level, text }, Stored { key, old, new }, Loaded, Fullscreen(on), Awake(on),
     Frozen(f), Frame(w), FrameSize(n, w, h), FrameGone(n), Post { to, from, mail, origin }, Lead(n, u, p), Pass(n, f), Left(f),
     Unscrolled(d),
@@ -920,6 +938,7 @@ mod tests {
                     done: Blob(vec![1]),
                 }),
             },
+            ToBrowser::Event { tab: 1, doc: 2, event: TabEvent::Choose { accept: ".a".into(), many: true } },
             ToBrowser::Call { id: 9, call: Call::Cookies { page: u.clone() } },
             ToBrowser::Call {
                 id: 9,

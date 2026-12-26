@@ -167,7 +167,10 @@ pub fn control(doc: &Document, id: NodeId) -> Option<Control> {
             "radio" => Control::Radio,
             "submit" | "image" => Control::Submit,
             "reset" => Control::Reset,
-            "button" | "hidden" | "file" | "color" | "range" => return None,
+            "button" | "hidden" | "file" | "color" | "range" | "date" | "month" | "week" | "time"
+            | "datetime-local" => {
+                return None;
+            }
             _ => Control::Text { multiline: false },
         },
         _ => return None,
@@ -315,10 +318,17 @@ impl State {
         for n in doc.descendants(Document::ROOT).filter(|n| form_of(doc, *n) == Some(form)) {
             let Some(name) = doc.attr(n, "name").filter(|n| !n.is_empty()) else { continue };
             let fieldset = doc.closest(n, "fieldset").is_some_and(|f| doc.attr(f, "disabled").is_some());
-            let hidden = doc.attr(n, "type").is_some_and(|t| t.eq_ignore_ascii_case("hidden"));
+            let is = |kind: &str| doc.attr(n, "type").is_some_and(|t| t.eq_ignore_ascii_case(kind));
+            let hidden = is("hidden");
             let value = match control(doc, n) {
                 _ if fieldset || doc.attr(n, "disabled").is_some() => continue,
                 _ if hidden && doc.tag(n) == Some("input") => self.value(doc, n),
+                None if doc.tag(n) == Some("input") && !is("button") => match self.value(doc, n) {
+                    v if v.is_empty() && is("range") => "50".into(),
+                    v if v.is_empty() && is("color") => "#000000".into(),
+                    _ if is("file") => self.attr(doc, n, "chosen").unwrap_or_default().to_string(),
+                    v => v,
+                },
                 Some(Control::Text { .. }) => self.value(doc, n),
                 Some(Control::Check | Control::Radio) => {
                     if self.attr(doc, n, "checked").is_none() {

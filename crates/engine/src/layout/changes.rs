@@ -3,6 +3,8 @@
 
 use super::{Child, Fragment, FragmentKind, Layout, Scrolls};
 use crate::dom::NodeId;
+use crate::fast::HashMap;
+use crate::image::ImageData;
 use crate::paint::{Parts, Rect, has_effects};
 use crate::style::ComputedStyle;
 use std::sync::Arc;
@@ -19,6 +21,16 @@ struct Walk<'a> {
     canvas: Option<NodeId>,
     /// A film is among them, whose place others keep in mind.
     film: bool,
+    /// The pictures of both layouts, if more of them are there now.
+    arrived: Option<(&'a Pictures, &'a Pictures)>,
+}
+
+type Pictures = HashMap<Arc<str>, Arc<ImageData>>;
+
+/// Whether a background or mask is there now which was not before.
+fn gets(s: &ComputedStyle, (old, new): (&Pictures, &Pictures)) -> bool {
+    let mut urls = [&s.layers, &s.mask].into_iter().flatten().flat_map(|l| l.urls());
+    urls.any(|u| new.contains_key(u) && !old.contains_key(u))
 }
 
 type Place = (f32, f32);
@@ -41,10 +53,15 @@ pub fn difference(old: &Layout, new: &Layout, scroll: f32, scale: f32, scrolls: 
     if old.viewport != new.viewport || old.background != new.background || !(same_canvas && same_fonts && same_size) {
         return None;
     }
+    let more = !Arc::ptr_eq(&old.images, &new.images) && new.images.keys().any(|u| !old.images.contains_key(u));
+    let arrived = more.then_some((&*old.images, &*new.images));
+    if arrived.is_some_and(|a| new.canvas.as_ref().is_some_and(|c| gets(&c.1, a))) {
+        return None;
+    }
     let canvas = new.canvas.as_ref().map(|c| c.0);
     let px = |v: f32| (v * scale).ceil().clamp(0.0, 1e6) as i32 + 1;
     let screen = Rect::new(0, 0, px(new.viewport.width), px(new.viewport.height));
-    let mut w = Walk { scale, scrolls, parts: Parts::default(), screen, canvas, film: false };
+    let mut w = Walk { scale, scrolls, parts: Parts::default(), screen, canvas, film: false, arrived };
     let port = (0.0, new.viewport.height * scale);
     let top = -(scroll * scale).round();
     w.pair(&old.root, &new.root, (0.0, top), (0.0, top), port);
@@ -104,7 +121,7 @@ pub fn scrolled(layout: &Layout, (from, to): (f32, f32), scale: f32, scrolls: &S
     let by = after - before;
     let px = |v: f32| (v * scale).ceil().clamp(0.0, 1e6) as i32 + 1;
     let screen = Rect::new(0, 0, px(layout.viewport.width), px(layout.viewport.height));
-    let mut w = Walk { scale, scrolls, parts: Parts::default(), screen, canvas: None, film: false };
+    let mut w = Walk { scale, scrolls, parts: Parts::default(), screen, canvas: None, film: false, arrived: None };
     let shift = by.clamp(-1e6, 1e6) as i32;
     w.parts.add(Rect { y1: shift, ..screen }.intersect(screen));
     w.parts.add(Rect { y0: screen.y1 + shift - 1, ..screen }.intersect(screen));
@@ -134,7 +151,7 @@ pub fn place_of(layout: &Layout, node: NodeId, scroll: f32, scale: f32, scrolls:
         f.children.iter().find_map(|c| find(&c.frag, f.place(c, at, w.scale, port, w.scrolls), port, node, w))
     }
     let screen = Rect::new(0, 0, 0, 0);
-    let w = Walk { scale, scrolls, parts: Parts::default(), screen, canvas: None, film: false };
+    let w = Walk { scale, scrolls, parts: Parts::default(), screen, canvas: None, film: false, arrived: None };
     let port = (0.0, layout.viewport.height * scale);
     let top = -(scroll * scale).round();
     find(&layout.root, (0.0, top), port, node, &w)
@@ -176,10 +193,10 @@ impl Walk<'_> {
     }
 
     fn pair(&mut self, a: &Arc<Fragment>, b: &Arc<Fragment>, at: Place, to: Place, port: Place) {
-        if at == to && Arc::ptr_eq(a, b) {
+        if at == to && Arc::ptr_eq(a, b) && self.arrived.is_none() {
             return;
         }
-        if at != to || !alike(a, b, self.canvas) {
+        if at != to || !alike(a, b, self.canvas) || self.arrived.is_some_and(|i| gets(&b.style, i)) {
             self.add(a, at);
             self.add(b, to);
             return;

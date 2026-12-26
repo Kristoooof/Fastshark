@@ -21,6 +21,18 @@ pub enum Pseudo {
     After,
     /// The part of `<details>` below the summary.
     DetailsContent,
+    Placeholder,
+    /// The groove of a slider.
+    Track,
+    Thumb,
+    /// What a `<progress>` or `<meter>` fills, and how far it is.
+    Bar,
+    Filled,
+    /// The button for choosing a file.
+    Button,
+    Swatch,
+    /// The mark on a field that opens something.
+    Opener,
     /// Known to browsers but not rendered here. The selector stays valid, which
     /// matters for lists such as `*, ::before, ::backdrop { … }`.
     Other,
@@ -729,16 +741,16 @@ impl<'a> Parser<'a> {
                 self.argument();
                 Some(Pseudo::Other)
             }
-            "backdrop"
-            | "marker"
-            | "placeholder"
-            | "selection"
-            | "first-line"
-            | "first-letter"
-            | "file-selector-button"
-            | "view-transition"
-            | "grammar-error"
-            | "spelling-error" => Some(Pseudo::Other),
+            "backdrop" | "marker" | "selection" | "first-line" | "first-letter" | "view-transition"
+            | "grammar-error" | "spelling-error" => Some(Pseudo::Other),
+            "placeholder" | "-webkit-input-placeholder" => Some(Pseudo::Placeholder),
+            "-webkit-slider-runnable-track" => Some(Pseudo::Track),
+            "-webkit-slider-thumb" => Some(Pseudo::Thumb),
+            "-webkit-progress-bar" | "-webkit-meter-bar" => Some(Pseudo::Bar),
+            "-webkit-progress-value" | "-webkit-meter-optimum-value" => Some(Pseudo::Filled),
+            "file-selector-button" | "-webkit-file-upload-button" => Some(Pseudo::Button),
+            "-webkit-color-swatch" => Some(Pseudo::Swatch),
+            "-webkit-calendar-picker-indicator" | "picker-icon" => Some(Pseudo::Opener),
             // The standard makes every `-webkit-` pseudo-element valid.
             n if n.starts_with("-webkit-") => Some(Pseudo::Other),
             _ => None,

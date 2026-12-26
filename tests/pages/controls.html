@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="hu"><meta charset="utf-8"><title>Vezérlők</title>
+<style>
+body { font: 16px Arial, sans-serif; margin: 12px }
+p { margin: 8px 0 }
+.a { appearance: none; width: 200px; height: 6px; border-radius: 3px; background: #ddd }
+.a::-webkit-slider-thumb { appearance: none; width: 18px; height: 18px; border-radius: 50%; background: #c0392b; border: 2px solid #fff; box-shadow: 0 0 3px #000 }
+.b { -webkit-appearance: none; width: 200px; background: transparent }
+.b::-webkit-slider-runnable-track { height: 8px; background: linear-gradient(to right, #27ae60, #f1c40f); border-radius: 4px }
+.b::-webkit-slider-thumb { -webkit-appearance: none; height: 20px; width: 10px; margin-top: -6px; background: #333; border-radius: 3px }
+.c { appearance: none; width: 20px; height: 20px; border: 2px solid #8e44ad; border-radius: 4px; vertical-align: middle; display: inline-grid; place-content: center; margin: 0 }
+.c::before { content: ""; width: 10px; height: 10px; transform: scale(0); background: #8e44ad }
+.c:checked::before { transform: scale(1) }
+.t { appearance: none; width: 44px; height: 24px; border-radius: 12px; background: #bbb; position: relative; margin: 0; vertical-align: middle }
+.t::after { content: ""; position: absolute; left: 2px; top: 2px; width: 20px; height: 20px; border-radius: 50%; background: #fff }
+.t:checked { background: #2ecc71 } .t:checked::after { left: 22px }
+.p { appearance: none; width: 200px; height: 10px; border: 1px solid #333 }
+.p::-webkit-progress-bar { background: #eee } .p::-webkit-progress-value { background: #e67e22 }
+.f { width: 300px } .f::file-selector-button { background: #2980b9; color: #fff; border: 0; padding: 6px 12px; border-radius: 6px; margin-right: 10px }
+.h::placeholder { color: #e74c3c; font-style: italic; opacity: 1 }
+.s { appearance: none; border: 1px solid #16a085; border-radius: 8px; padding: 6px 12px; background: #e8f8f5; font-size: 16px; width: 160px }
+</style>
+<p><input type="range" class="a" value="30"> <input type="range" class="b" value="70">
+<p><input type="checkbox" class="c" checked> <input type="checkbox" class="c"> <input type="checkbox" class="t"> <input type="checkbox" class="t" checked>
+<p><progress class="p" value="35" max="100"></progress> <meter min="0" max="10" low="3" high="7" optimum="9" value="2"></meter> <meter min="0" max="10" low="3" high="7" optimum="9" value="5"></meter>
+<p><input class="h" placeholder="név"> <textarea class="h" placeholder="üzenet" rows="2"></textarea>
+<p><select class="s"><option>Budapest</select> <input type="checkbox"> <input type="checkbox" checked> <input type="radio"> <input type="radio" checked> <button disabled>nem</button>
+<p><input type="color" value="#3498db" style="width:60px;height:40px;padding:0;border:0"> <input type="range" min="0" max="10" value="0"> <input type="range" min="0" max="10" value="10" style="width:80px">
+</html>

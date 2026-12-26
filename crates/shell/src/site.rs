@@ -4,6 +4,7 @@
 
 use crate::freeze;
 use crate::os;
+use crate::proto::Given;
 use crate::proto::{
     self, Answer, Call, Cursor, FileJob, Framed, Frozen, Hello, Hole, Kind, Look, Mail, Open, Report, Served,
     SocketAction, SocketEvent, TabEvent, TabInput, ToBrowser, ToSite,
@@ -437,6 +438,8 @@ struct Tab {
     clicks: (Instant, (f32, f32), u32),
     /// Questions of the page that wait for the user.
     dialogs: HashMap<u64, Sender<Option<String>>>,
+    /// The page inside of this one that wants files.
+    choosing: Option<u64>,
     /// After resizing, other images may be visible.
     images_due: Option<Instant>,
     /// Needs to be drawn.
@@ -1057,6 +1060,19 @@ impl Site {
                     let _ = answer.send(value);
                 }
             }
+            TabInput::Chosen(files) => {
+                let one = |g: Given| script::Picked {
+                    name: g.name,
+                    kind: g.kind,
+                    modified: g.modified as f64,
+                    bytes: g.bytes.0,
+                };
+                let files = Input::Chosen(files.into_iter().map(one).collect());
+                match t.choosing.take() {
+                    Some(inner) => drop(self.tabs.get(&inner).map(|i| i.tell(files))),
+                    None => t.tell(files),
+                }
+            }
             TabInput::Shown => {}
             TabInput::Freeze if t.script.is_some() => t.tell(Input::Freeze),
             TabInput::Freeze => {
@@ -1207,6 +1223,12 @@ impl Site {
                     None => t.page_key(&key),
                 }
                 None
+            }
+            Output::Choose { accept, many } => {
+                if let Some(root) = t.inside.as_ref().and_then(|i| self.tabs.get_mut(&i.root.0)) {
+                    root.choosing = Some(id);
+                }
+                Some(TabEvent::Choose { accept, many })
             }
             Output::Dialog { kind, text, value, answer } => {
                 self.next_dialog += 1;
@@ -1445,6 +1467,7 @@ impl Tab {
             press: None,
             clicks: (Instant::now(), (-100.0, -100.0), 0),
             dialogs: HashMap::new(),
+            choosing: None,
             images_due: None,
             dirty: true,
             film: false,

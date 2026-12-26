@@ -119,6 +119,8 @@ pub enum Wanted {
     Leave(u64, Navigation),
     /// The first is the frame that wants the whole screen, or gives it back.
     Full(u64, u64, bool),
+    /// This frame with this document would like to have files.
+    Choose { slot: u64, doc: u64, accept: String, many: bool },
 }
 
 pub struct Frames {
@@ -209,6 +211,13 @@ impl Frames {
     fn tab_of(&self, site: u64, slot: u64, doc: u64) -> Option<u64> {
         self.slot(slot).filter(|s| s.site.id == site && s.doc == doc)?;
         Some(self.all.get(&slot).map_or(slot, |f| f.tab))
+    }
+
+    /// Tells a frame, if it still shows this document.
+    pub fn tell_page(&self, slot: u64, doc: u64, i: TabInput) {
+        if self.slot(slot).is_some_and(|s| s.doc == doc) {
+            self.tell(slot, i);
+        }
     }
 
     fn tell(&self, slot: u64, i: TabInput) {
@@ -388,6 +397,12 @@ impl Frames {
                     };
                 }
                 return vec![Wanted::Redraw(tab)];
+            }
+            TabEvent::Choose { accept, many } => {
+                if asked {
+                    return vec![Wanted::Choose { slot, doc, accept, many }];
+                }
+                self.tell(slot, TabInput::Chosen(Vec::new()));
             }
             TabEvent::Copy(_) if asked => return vec![Wanted::Event(tab, e)],
             TabEvent::Fullscreen(on) => {

@@ -53,21 +53,69 @@ fieldset { margin: 0 2px; border: 2px groove #c0c0c0; padding: .35em .75em .625e
 legend { padding: 0 2px }
 input, button, select, textarea { display: inline-block; font: 13.3333px Arial, sans-serif; letter-spacing: 0;
   color: #000; text-align: start; text-indent: 0; text-transform: none; line-height: normal }
-input, textarea { background: #fff; border: 1px solid #767676; border-radius: 2px;
-  padding: 2px 3px; white-space: pre }
-textarea { font-family: monospace; padding: 2px; border-radius: 0; white-space: pre-wrap; overflow: auto }
-select { background: #fff; border: 1px solid #767676; border-radius: 5px; padding: 1px 6px; white-space: pre;
+input, textarea { background: #fff; border: 2px inset #767676;
+  padding: 1px 2px; white-space: pre; cursor: text }
+textarea { font-family: monospace; border: 1px solid #767676; padding: 2px; white-space: pre-wrap;
+  overflow: auto }
+::placeholder { color: #757575 }
+select { background: #efefef; border: 1px solid #767676; padding: 1px 4px; white-space: pre;
   box-sizing: border-box }
-button, input:is([type=submit], [type=button], [type=reset]) { background: #efefef; border: 1px solid #767676;
-  border-radius: 3px; padding: 2px 7px; text-align: center; white-space: pre; box-sizing: border-box }
+select::picker-icon { width: 10px; height: 10px; margin-left: 3px; background: currentColor; mask: center / contain no-repeat
+  url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='M1.4 3.1L5 6.7l3.6-3.6' fill='none' stroke='%23000' stroke-width='2'/%3E%3C/svg%3E") }
+input[type=range] { width: 129px; height: 16px; margin: 2px; padding: 0; border: none; border-radius: 0; background: none;
+  cursor: default }
+input::-webkit-slider-runnable-track { display: block; flex: 1; min-width: 0; box-sizing: border-box }
+input::-webkit-slider-thumb { display: block; box-sizing: border-box }
+input[type=color] { width: 50px; height: 27px; box-sizing: border-box; padding: 5px 4px; background: #efefef;
+  border: 1px solid #000; cursor: default }
+input::-webkit-color-swatch { display: block; height: 100%; box-sizing: border-box; border: 1px solid #777 }
+input[type=file] { border: none; border-radius: 0; padding: 0; background: none; cursor: default; white-space: pre }
+input::file-selector-button { display: inline-block; background: #efefef; border: 2px outset #767676;
+  padding: 1px 6px; margin-right: 4px; color: #000; box-sizing: border-box; white-space: pre }
+input:is([type=date], [type=month], [type=week], [type=time], [type=datetime-local]) { font-family: monospace;
+  padding: 0 2px; cursor: default }
+input::-webkit-calendar-picker-indicator { display: block; width: 13px; height: 13px; margin-left: 20px; cursor: pointer;
+  background: currentColor; mask: center / contain no-repeat
+  url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 13 13'%3E%3Cpath d='M1.5 2.5h10v9h-10zM1.5 4h10M4 1v2M9 1v2' fill='none' stroke='%23000' stroke-width='1.4'/%3E%3C/svg%3E") }
+input[type=time]::-webkit-calendar-picker-indicator { mask-image:
+  url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 13 13'%3E%3Cpath d='M6.500 1a5.500 5.500 0 1 0 .01 0zM6.500 3.500v3.200l2 1.500' fill='none' stroke='%23000' stroke-width='1.300'/%3E%3C/svg%3E") }
+progress, meter { display: inline-block; box-sizing: border-box; height: 1em; vertical-align: -.2em }
+progress { width: 10em }
+meter { width: 5em }
+:is(progress, meter)::-webkit-progress-bar { display: block; height: 100%; box-sizing: border-box; background: gray }
+:is(progress, meter)::-webkit-progress-value { display: block; height: 100%; box-sizing: border-box; background: green }
+button, input:is([type=submit], [type=button], [type=reset]) { background: #efefef; border: 2px outset #767676;
+  padding: 1px 6px; text-align: center; white-space: pre; box-sizing: border-box }
 button { white-space: normal }
-button:disabled, input:disabled, select:disabled, textarea:disabled { color: #808080 }
-input:is([type=checkbox], [type=radio]) { width: 13px; height: 13px; border: 1px solid #767676; border-radius: 2px;
-  margin: 3px 3px 3px 4px; padding: 0; box-sizing: border-box }
-input[type=radio] { border-radius: 50% }
-input[type=checkbox]:checked { border-color: #0075ff; background: #0075ff center / contain
-  url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 13 13'%3E%3Cpath d='M3 6.8l2.4 2.4L10 4.2' fill='none' stroke='%23fff' stroke-width='1.8'/%3E%3C/svg%3E") }
-input[type=radio]:checked { border-color: #0075ff; background: radial-gradient(circle, #0075ff 3.3px, #fff 3.9px) }
+input:disabled, textarea:disabled { color: #545454; background: #efefef4d; border-color: #7676764d }
+button:disabled, select:disabled, input:is([type=submit], [type=button], [type=reset]):disabled,
+input:disabled::file-selector-button { color: #1010104d; border-color: #7676764d }
+input:is([type=checkbox], [type=radio]) { width: 13px; height: 13px; margin: 3px 3px 3px 4px; padding: 0; border: none;
+  border-radius: 0; background: none; box-sizing: border-box; cursor: default }
+input[type=radio] { margin: 3px 3px 0 5px }
+/* What a page takes away when it says anything about the background or the border. */
+@layer look {
+  input:not([type=range], [type=checkbox], [type=radio], [type=file], [type=image], [type=color]) { border: 1px solid #767676;
+    border-radius: 2px; padding: 2px 3px }
+  input:is([type=date], [type=month], [type=week], [type=time], [type=datetime-local]) { padding: 1px 3px }
+  input[type=color] { border-color: #767676; border-radius: 3px }
+  select { background: #fff; border-radius: 2px }
+  button, input:is([type=submit], [type=button], [type=reset]) { border: 1px solid #767676; border-radius: 3px;
+    padding: 2px 7px }
+  input::file-selector-button { border: 1px solid #767676; border-radius: 3px; padding: 2px 7px }
+  input:disabled, textarea:disabled { border-color: #7676764d }
+  button:disabled, select:disabled, input:is([type=submit], [type=button], [type=reset]):disabled,
+  input:disabled::file-selector-button { border-color: #7676764d }
+}
+/* What `appearance: none` takes away. */
+@layer native {
+  input:is([type=checkbox], [type=radio]) { border: 1px solid #767676; border-radius: 2px; background: #fff }
+  input[type=radio] { border-radius: 50% }
+  input[type=checkbox]:checked { border-color: #0075ff; background: #0075ff center / contain
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 13 13'%3E%3Cpath d='M3 6.8l2.4 2.4L10 4.2' fill='none' stroke='%23fff' stroke-width='1.8'/%3E%3C/svg%3E") }
+  input[type=radio]:checked { border-color: #0075ff; background: radial-gradient(circle, #0075ff 3.3px, #fff 3.9px) }
+  input::-webkit-slider-thumb { width: 16px; height: 16px; border-radius: 50%; background: #0075ff }
+}
 input[type=image] { padding: 0; border: none; background: none }
 iframe { border: 2px inset #808080 }
 img, svg, video, canvas, iframe, object, embed { display: inline-block }
@@ -79,7 +127,6 @@ video:fullscreen { background: black }
 details:not([open])::details-content { content-visibility: hidden }
 summary { display: list-item }
 *:focus-visible { outline: auto 1px -webkit-focus-ring-color }
-input, textarea { cursor: text }
 a:any-link { cursor: pointer }
 /* Scripts run here, whatever the page thinks. */
 noscript { display: none !important }
