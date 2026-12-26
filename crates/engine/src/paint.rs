@@ -13,7 +13,8 @@ use crate::effects as pixels;
 use crate::frame::{Shown, Surface};
 use crate::image::{Bitmap, ImageCache};
 use crate::layout::{Child, Fragment, FragmentKind, Layout, Scrolls};
-use crate::media::{self, codec::Picture, player::Bar};
+use crate::media::player::{Bar, Line, Said};
+use crate::media::{self, codec::Picture};
 use crate::style::ComputedStyle;
 use crate::text::{FontContext, Glyph, PageFonts, Shaped, TextBackend};
 use std::rc::Rc;
@@ -1349,7 +1350,14 @@ impl Pass<'_> {
                         canvas.film(&p, t, frame, opacity);
                         canvas.clip = old;
                     }
-                    if let Some(b) = surface.bar().filter(|b| b.shown) {
+                    let said = surface.said();
+                    let bar = surface.bar().filter(|b| b.shown);
+                    if !said.is_empty() {
+                        let old = canvas.push_clip(r);
+                        self.said(canvas, r, &said, if bar.is_some() { 40.0 * self.scale } else { 0.0 });
+                        canvas.clip = old;
+                    }
+                    if let Some(b) = bar {
                         let old = canvas.push_clip(r);
                         self.bar(canvas, r, &b);
                         canvas.clip = old;
@@ -1385,6 +1393,60 @@ impl Pass<'_> {
                     if let Some(c) = s.strike_color {
                         line(-m.x_height / 2.0, c);
                     }
+                }
+            }
+        }
+    }
+
+    /// What is said in a film, above the lowest `taken` pixels.
+    fn said(&self, canvas: &mut Canvas, r: Rect, all: &[Said], taken: f32) {
+        let (w, h) = ((r.x1 - r.x0) as f32, (r.y1 - r.y0) as f32);
+        // Like in Chromium: a twentieth of the height, and some room around.
+        let size = (h * 0.05).max(8.0);
+        let high = size * 1.2;
+        let mut style = ComputedStyle::initial().child();
+        (style.font_family, style.font_size) = ("sans-serif".into(), size / self.scale);
+        let style = std::sync::Arc::new(style);
+        let space = self.fonts.shape(" ", &style).width * self.scale;
+        let mut low = r.y1 as f32 - taken - h * 0.01;
+        for s in all.iter().rev() {
+            let size = (s.size / 100.0).clamp(0.0, 1.0) * w;
+            let anchor = r.x0 as f32 + (s.position / 100.0).clamp(0.0, 1.0) * w;
+            let left = (anchor - size * s.align).clamp(r.x0 as f32, (r.x1 as f32 - size).max(r.x0 as f32));
+            // Lines, as far as words fit.
+            let mut lines: Vec<(Vec<_>, f32)> = Vec::new();
+            for line in s.text.lines() {
+                lines.push((Vec::new(), 0.0));
+                for word in line.split_whitespace() {
+                    let shaped = self.fonts.shape(word, &style);
+                    let wide = shaped.width * self.scale;
+                    if lines.last().is_some_and(|l| !l.0.is_empty() && l.1 + space + wide > size) {
+                        lines.push((Vec::new(), 0.0));
+                    }
+                    let Some((words, end)) = lines.last_mut() else { continue };
+                    let at = if words.is_empty() { 0.0 } else { *end + space };
+                    words.push((shaped, at));
+                    *end = at + wide;
+                }
+            }
+            let tall = high * lines.len() as f32;
+            let top = match s.line {
+                None => {
+                    low -= tall;
+                    low
+                }
+                Some(Line::Number(n)) if n < 0 => r.y1 as f32 - taken + n as f32 * high - (tall - high),
+                Some(Line::Number(n)) => r.y0 as f32 + n as f32 * high,
+                Some(Line::Percent(p)) => r.y0 as f32 + p / 100.0 * h,
+            };
+            let top = top.min(r.y1 as f32 - taken - tall).max(r.y0 as f32);
+            for (i, (words, wide)) in lines.iter().enumerate() {
+                let x = left + (size - wide) * s.align;
+                let y = top + i as f32 * high;
+                let ground = Rect::new(x.px(), y.px(), wide.ceil() as i32, (y + high).px() - y.px());
+                canvas.fill(ground, Color(0xCC00_0000));
+                for (shaped, at) in words {
+                    canvas.text(self.fonts, shaped, x + at, y + high * 0.8, self.scale, Color::WHITE);
                 }
             }
         }

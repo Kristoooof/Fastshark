@@ -9,7 +9,7 @@ use crate::image::{Bitmap, ImageData};
 use crate::media::draw::draw;
 use crate::media::file::{self, Piece};
 use crate::media::graph::Tap;
-use crate::media::player::{Bar, Event, Player, Refusal, Surface};
+use crate::media::player::{Bar, Event, Line, Player, Refusal, Said, Surface};
 use crate::paint::Rect;
 use crate::state::Drawing;
 
@@ -432,6 +432,32 @@ fn film_bar(vm: &mut Vm, c: Call) -> Res {
     NOTHING
 }
 
+/// `(element, [text, line, position, size, align, …])`: what is said now. A
+/// line is a percentage, or 1000 more than its number.
+fn film_text(vm: &mut Vm, c: Call) -> Res {
+    let all = vm.array_items(&vm.arg(c, 1));
+    let num = |v: &Value| if let Value::Num(n) = v { *n } else { f64::NAN };
+    let one = |[text, line, position, size, align]: &[Value; 5]| Said {
+        text: vm.display(text),
+        line: match num(line) {
+            n if n.is_nan() => None,
+            n if (0.0..=100.0).contains(&n) => Some(Line::Percent(n as f32)),
+            n => Some(Line::Number((n - 1000.0).clamp(-99.0, 99.0) as i32)),
+        },
+        position: num(position) as f32,
+        size: num(size) as f32,
+        align: num(align) as f32,
+    };
+    let said: Vec<Said> = all.as_chunks::<5>().0.iter().map(one).collect();
+    let Some(id) = node_of(vm, &vm.arg(c, 0)) else { return NOTHING };
+    let w = world(vm);
+    if let Some(f) = w.films.get(&id) {
+        *f.surface.said.lock().unwrap_or_else(PoisonError::into_inner) = said;
+        (w.sink)(Output::Film);
+    }
+    NOTHING
+}
+
 /// Asks for the whole screen, or gives it back.
 fn go_full(vm: &mut Vm, c: Call) -> Res {
     let on = vm.arg(c, 0).truthy();
@@ -485,6 +511,7 @@ pub const NATIVES: &[(&str, u32, Native)] = &[
     ("activeNow", 0, active_now),
     ("acting", 0, acting),
     ("filmBar", 8, film_bar),
+    ("filmText", 2, film_text),
     ("goFull", 1, go_full),
     ("isFull", 1, is_full),
     ("awake", 1, awake),

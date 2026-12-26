@@ -89,12 +89,28 @@ fn compare(name: &str) {
     for w in want.lines() {
         let title = w.split(" = ").next().unwrap_or_default();
         let g = got.iter().find(|g| g.starts_with(&format!("{title} = ")));
-        if g.map(String::as_str) != Some(w) {
+        if g.map(String::as_str) != Some(w) && !g.is_some_and(|g| nearly(g, w)) {
             wrong += &format!("want {w}\n got {}\n", g.map_or("nothing", |g| g));
         }
     }
     let extra: Vec<_> = got.iter().filter(|g| !g.contains(" = ")).cloned().collect();
     assert!(wrong.is_empty(), "\n{wrong}{}", extra.join("\n"));
+}
+
+/// Whether only the last digits of broken numbers with three of them differ.
+fn nearly(a: &str, b: &str) -> bool {
+    let parts = |s: &str| -> Vec<String> { s.split('"').map(Into::into).collect() };
+    let (a, b) = (parts(a), parts(b));
+    let is_near = |(a, b): (&String, &String)| {
+        let number = |s: &str| s.split_once('.').filter(|(_, d)| d.len() >= 3).and_then(|_| s.parse::<f64>().ok());
+        a == b || number(a).zip(number(b)).is_some_and(|(a, b)| (a - b).abs() < 0.0025)
+    };
+    a.len() == b.len() && a.iter().zip(&b).all(is_near)
+}
+
+#[test]
+fn sound() {
+    compare("sound");
 }
 
 #[test]

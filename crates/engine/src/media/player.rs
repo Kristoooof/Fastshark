@@ -53,11 +53,32 @@ pub struct Bar {
     pub is_sound: bool,
 }
 
+/// Something that is said now, to be read over the film.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Said {
+    pub text: String,
+    /// The line, counted from the end if it is negative, or a part of the
+    /// height; without one it is as low as possible.
+    pub line: Option<Line>,
+    /// Where it is from the left and how wide it may be, both of 100.
+    pub position: f32,
+    pub size: f32,
+    /// 0 is left and 1 right.
+    pub align: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Line {
+    Number(i32),
+    Percent(f32),
+}
+
 /// The picture that is on the page now.
 #[derive(Default)]
 pub struct Surface {
     now: Mutex<Option<Arc<Picture>>>,
     pub bar: Mutex<Option<Bar>>,
+    pub said: Mutex<Vec<Said>>,
     /// Another picture until the film begins.
     poster: Mutex<Option<Arc<ImageData>>>,
     begun: AtomicBool,
@@ -80,6 +101,10 @@ impl Surface {
 
     pub fn poster(&self) -> Option<Arc<ImageData>> {
         if self.begun.load(Ordering::Relaxed) { None } else { lock(&self.poster).clone() }
+    }
+
+    pub fn said(&self) -> Vec<Said> {
+        lock(&self.said).clone()
     }
 
     pub fn bar(&self) -> Option<Bar> {

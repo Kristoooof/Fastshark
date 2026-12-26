@@ -597,10 +597,12 @@ pub fn insert(vm: &mut Vm, parent: NodeId, child: NodeId, before: Option<NodeId>
         }
     }
     let connected = w.is_connected(parent);
-    let is_source =
-        matches!(w.doc().tag(parent), Some("video" | "audio")) && all.iter().any(|n| w.doc().tag(*n) == Some("source"));
-    if is_source {
-        media_changed(vm, parent, "source");
+    if matches!(w.doc().tag(parent), Some("video" | "audio")) {
+        for what in ["source", "track"] {
+            if all.iter().any(|n| world(vm).doc().tag(*n) == Some(what)) {
+                media_changed(vm, parent, what);
+            }
+        }
     }
     if world(vm).doc().tag(parent) == Some("style") {
         style_changed(vm, parent);
@@ -717,6 +719,12 @@ pub fn set_attr(vm: &mut Vm, id: NodeId, name: &str, value: Option<&str>) {
     }
     if matches!(tag.as_str(), "video" | "audio") && (name == "src" && value.is_some() || name == "controls") {
         media_changed(vm, id, name);
+    }
+    if tag == "track"
+        && name == "src"
+        && let Some(p) = world(vm).doc().parent(id).filter(|p| world(vm).films.contains_key(p))
+    {
+        media_changed(vm, p, "track");
     }
     let w = world(vm);
     let watched = w.customs.get(&tag as &str).is_some_and(|c| c.1.iter().any(|a| a == name));

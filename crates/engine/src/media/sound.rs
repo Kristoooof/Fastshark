@@ -552,4 +552,43 @@ mod tests {
         let all = lock(&tape.1);
         assert_eq!(all[2300], [0.5, 0.5]);
     }
+
+    #[test]
+    fn scripts_play_along() {
+        use crate::media::graph::{Graph, Kind, LISTENER, Live, OUTPUT};
+        let tape = Arc::new(Tape(AtomicU64::new(0), Mutex::default()));
+        let m = Mixer::new(Some(Box::new(Shop(tape.clone()))));
+        let live = Arc::new(Live::new(Graph::new(48_000.0, 2), |_, _| {}));
+        let (tap, film) = {
+            let mut g = live.lock();
+            let tone = g.add("constant", 0, 0, 0.0).expect("node");
+            let film = g.add("film", 0, 0, 0.0).expect("node");
+            g.node(tone).expect("node").params[0].set(0.25, 0.0);
+            g.connect(tone, 0, OUTPUT, 0, false);
+            g.connect(film, 0, OUTPUT, 0, false);
+            g.start(tone, 0.0, 0.0, None);
+            assert!(tone > LISTENER);
+            let Some(Kind::Film(t)) = g.node(film).map(|n| &n.kind) else { panic!("no film") };
+            (t.clone(), film)
+        };
+        let weak = Arc::downgrade(&live);
+        m.join(weak);
+        // The sound of a film goes through the graph, and only there.
+        let v = m.voice();
+        v.set_tap(tap);
+        v.restart(0, 1.0);
+        v.push(&[[0.5, 0.125]; 48_000]);
+        live.run(true);
+        v.run(true);
+        let start = Instant::now();
+        while live.lock().frame < 3000 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(lock(&tape.1)[2300], [0.75, 0.375]);
+        live.lock().disconnect(film, None, None, None, false);
+        live.run(false);
+        drop(live);
+    }
 }
