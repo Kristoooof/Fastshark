@@ -1,0 +1,15 @@
+plain = 140
+margin above zero = 155
+margin below zero = 140
+through other boxes = 142
+larger than the box = 120
+row = 140
+column = 145
+grid = 145
+middle of a row = 165
+somewhere else = 140
+out of a child = 160
+float = 147
+moved = 140
+padding of a child = 148
+hidden = 155

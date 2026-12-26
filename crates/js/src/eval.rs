@@ -109,6 +109,12 @@ impl Vm {
         matches!(f, Value::Obj(o) if self.eval == Some(*o))
     }
 
+    /// What `eval` runs for a value.
+    pub(crate) fn code_text(&self, v: Value) -> Value {
+        let text = v.as_obj().zip(self.code_like).and_then(|(o, k)| self.heap.find(o, k));
+        text.map_or(v, |s| s.value.clone())
+    }
+
     /// Runs a program as part of a function. `scope` holds its variables.
     pub(crate) fn direct_eval(&mut self, scope: Obj, text: &Str) -> Res {
         let Kind::Function(c) = self.heap.kind(scope) else { return Ok(Value::Undefined) };

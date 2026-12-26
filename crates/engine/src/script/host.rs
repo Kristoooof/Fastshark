@@ -793,6 +793,13 @@ fn screen(vm: &mut Vm, _: Call) -> Res {
     }
 }
 
+/// `codeLike(name)`: under this name an object keeps the script that it stands
+/// for.
+fn code_like(vm: &mut Vm, c: Call) -> Res {
+    vm.code_like = Some(vm.to_key(&vm.arg(c, 0))?);
+    NOTHING
+}
+
 /// `faces(name)`: under this name an object has the getters that some of its
 /// properties have to look like.
 fn faces(vm: &mut Vm, c: Call) -> Res {
@@ -2119,6 +2126,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("screen", 0, screen),
         ("loads", 1, loads),
         ("faces", 1, faces),
+        ("codeLike", 1, code_like),
         ("finished", 1, super::interfaces::finished),
         ("box", 1, bounds),
         ("isRendered", 1, is_rendered),

@@ -1,0 +1,12 @@
+// Patterns for addresses.
+const parts = ['protocol', 'username', 'password', 'hostname', 'port', 'pathname', 'search', 'hash'];
+const show = f => { let p; try { p = f(); } catch (e) { return e.name; } return parts.map(k => p[k]).join(' | ') + ' ' + p.hasRegExpGroups; };
+for (const a of [['https://example.com/books/:id'], ['https://*.example.com/*'], ['/books/:id(\\d+)', 'https://a.org'], ['http{s}?://{:sub.}?example.com/'], ['https://example.com:8080/a?q=*#x'], ['https://example.com:443/'], ['data\\:foo*'], ['?q=:v', 'https://a.org/x/y'], ['#h', 'https://a.org/x?y'], ['b/c', 'https://a.org/x/y'], ['/a{/b}*'], ['https://u:p@h.com/'], ['/:a', 'https://a.org'], [{ pathname: '/a/:b/*' }], [{ pathname: '/foo/:bar?' }], [{ pathname: '{/:x}+' }], [{ pathname: '/:a:b' }], [{ pathname: '/a(.*)' }], [{ pathname: '/a/{b}?c' }], [{ hostname: '{*.}?a.com', protocol: 'http' }], [{ pathname: '/é' }], [{ hostname: 'bad host' }], [{ pathname: '/(' }], [{ pathname: '/:a/:a' }], [{ port: '80', protocol: 'http' }], [{ port: 'x' }], [{ pathname: 'c', baseURL: 'https://a.org/x/y' }], [{ search: '?a', hash: '#b' }], [], ['relative'], ['https://[::1]/a'], ['a:b'], [{ pathname: '/:a-:b.:c' }], [{ pathname: '/{:a}b' }], [{ pathname: '/*/*' }], [{ protocol: ':x', pathname: 'a/:b' }]])
+  check(JSON.stringify(a), () => show(() => new URLPattern(...a)));
+const all = (p, i, b) => { const r = p.exec(i, b); return r && parts.filter(k => Object.keys(r[k].groups).length).map(k => k + JSON.stringify(r[k].input) + JSON.stringify(r[k].groups)).join(' ') + ' ' + JSON.stringify(r.inputs); };
+check('groups', () => { const p = new URLPattern({ pathname: '/books/:id/:page?' }); return ['https://a.org/books/12', 'https://a.org/books/12/3', 'https://a.org/books', 'nothing'].map(u => all(p, u)); });
+check('with a base', () => all(new URLPattern('/a/*', 'https://a.org'), 'a/b/c', 'https://a.org/'));
+check('parts to try', () => { const p = new URLPattern({ hostname: ':sub.a.org' }); return [all(p, { hostname: 'x.a.org' }), p.test({ hostname: 'x.y.a.org' }), p.test({}), p.test()]; });
+check('letters', () => [new URLPattern({ pathname: '/Ab' }).test('https://a/ab'), new URLPattern({ pathname: '/Ab' }, { ignoreCase: true }).test('https://a/ab')]);
+check('repeated', () => all(new URLPattern({ pathname: '/a/:rest+' }), 'https://a.org/a/b/c/d'));
+check('numbers', () => all(new URLPattern({ pathname: '/(\\d+)/(.*)' }), 'https://a.org/12/x/y'));

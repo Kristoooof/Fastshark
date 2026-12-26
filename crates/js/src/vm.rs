@@ -277,6 +277,8 @@ pub struct Vm {
     /// Some properties never change but have to look like getters. Reading them
     /// stays as fast as it can be; the getters are in an object of this name.
     pub faces: Option<Key>,
+    /// Where objects that stand for the text of a script keep it, for `eval`.
+    pub code_like: Option<Key>,
     pub(crate) deadline: Option<Instant>,
     pub(crate) ticks: u32,
     pub(crate) quick: crate::quick::Quick,
@@ -454,6 +456,7 @@ impl Vm {
             rejected: Vec::new(),
             limits: Limits::default(),
             faces: None,
+            code_like: None,
             platform: None,
             deadline: None,
             ticks: 0,
@@ -3024,6 +3027,7 @@ impl Vm {
                     let at = self.stack.len() - argc - 2;
                     if self.is_eval(&self.stack[at]) {
                         let v = self.stack.get(at + 2).cloned().unwrap_or_default();
+                        let v = self.code_text(v);
                         self.stack.truncate(at);
                         let v = match (&v, scope.as_obj()) {
                             (Value::Str(s), Some(o)) => {

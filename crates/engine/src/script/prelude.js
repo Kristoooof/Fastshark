@@ -5371,6 +5371,428 @@ if ($.secure) {
 }
 $.serviceNews = () => {};
 
+// ---- Text that a page vouches for ----
+
+const CODE = $.shared('code'); $.codeLike(CODE);
+const trustKit = () => {
+  const [TrustedHTML, TrustedScript, TrustedScriptURL] = ['TrustedHTML', 'TrustedScript', 'TrustedScriptURL'].map(n => { const c = sealed(n, ''); Object.assign(c.prototype, { toString() { return this[S]; }, toJSON() { return this[S]; } }); return c; });
+  const make = { createHTML: TrustedHTML, createScript: TrustedScript, createScriptURL: TrustedScriptURL };
+  const trusted = (c, v) => { const o = new c(S, v); if (c === TrustedScript) hidden(o, CODE, v); return o; };
+  const TrustedTypePolicy = sealed('TrustedTypePolicy', 'name'), TrustedTypePolicyFactory = sealed('TrustedTypePolicyFactory', '');
+  for (const k in make) TrustedTypePolicy.prototype[k] = { [k](input, ...more) {
+    need(arguments, 1); const { name, rules } = this[S];
+    if (!rules[k]) throw new TypeError(`Failed to execute '${k}' on 'TrustedTypePolicy': Policy ${name}'s TrustedTypePolicyOptions did not specify a '${k}' member.`);
+    const v = rules[k](String(input), ...more); return trusted(make[k], v === null || v === undefined ? '' : String(v));
+  } }[k];
+  Object.setPrototypeOf(TrustedTypePolicyFactory.prototype, EventTarget.prototype); handlers(TrustedTypePolicyFactory.prototype, 'beforecreatepolicy');
+  const isHandler = n => /^on[a-z]/.test(n) && 'on' + n.slice(2) in HTMLElement.prototype, is = (tag, all) => all.split(' ').includes(tag);
+  const factory = new TrustedTypePolicyFactory(S, { standard: null }); hidden(factory, LISTENERS, {});
+  Object.assign(TrustedTypePolicyFactory.prototype, {
+    createPolicy(name, o = {}) {
+      need(arguments, 1); name = String(name); const rules = {};
+      for (const k in make) { const f = o === null ? undefined : o[k]; if (f === undefined || f === null) continue; if (typeof f !== 'function') throw new TypeError(`Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Failed to read the '${k}' property from 'TrustedTypePolicyOptions': The given value is not a function.`); rules[k] = f; }
+      if (name === 'default' && this[S].standard) throw new TypeError("Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Policy with name \"default\" already exists.");
+      const p = new TrustedTypePolicy(S, { name, rules }); if (name === 'default') this[S].standard = p; return p;
+    },
+    isHTML: v => v instanceof TrustedHTML && S in v, isScript: v => v instanceof TrustedScript && S in v, isScriptURL: v => v instanceof TrustedScriptURL && S in v,
+    getAttributeType(tag, name, ns = undefined) { need(arguments, 2); tag = String(tag).toLowerCase(); name = String(name).toLowerCase(); return isHandler(name) ? 'TrustedScript' : tag === 'iframe' && name === 'srcdoc' ? 'TrustedHTML' : tag === 'script' && name === 'src' || tag === 'embed' && name === 'src' || tag === 'object' && /^(data|codebase)$/.test(name) ? 'TrustedScriptURL' : null; },
+    getPropertyType(tag, name) { need(arguments, 2); tag = String(tag).toLowerCase(); name = String(name); return is(name, 'innerHTML outerHTML') || tag === 'iframe' && name === 'srcdoc' ? 'TrustedHTML' : tag === 'script' && is(name, 'text innerText textContent') ? 'TrustedScript' : tag === 'script' && name === 'src' || tag === 'embed' && name === 'src' || tag === 'object' && is(name, 'data codeBase') ? 'TrustedScriptURL' : null; },
+  });
+  const none = [trusted(TrustedHTML, ''), trusted(TrustedScript, '')];
+  getters(TrustedTypePolicyFactory.prototype, { emptyHTML: () => none[0], emptyScript: () => none[1], defaultPolicy() { return this[S].standard; } });
+  return { TrustedHTML, TrustedScript, TrustedScriptURL, TrustedTypePolicy, TrustedTypePolicyFactory, trustedTypes: factory };
+};
+onDemand(trustKit, ['TrustedHTML', 'TrustedScript', 'TrustedScriptURL', 'TrustedTypePolicy', 'TrustedTypePolicyFactory', 'trustedTypes']);
+
+// ---- Patterns for addresses ----
+
+const patternKit = () => {
+  const PARTS = ['protocol', 'username', 'password', 'hostname', 'port', 'pathname', 'search', 'hash'], PORTS = { http: '80', https: '443', ws: '80', wss: '443', ftp: '21', file: '' };
+  const wrong = m => { throw new TypeError(`Failed to construct 'URLPattern': ${m}`); };
+  const FIRST = /[$_\p{ID_Start}]/u, LATER = /[$_\u200c\u200d\p{ID_Continue}]/u, sign = (t, i) => i < t.length ? String.fromCodePoint(t.codePointAt(i)) : '';
+  // The words of a pattern. Where it is not clear yet what belongs together, mistakes are only marked.
+  const words = (t, loose) => {
+    const out = []; let i = 0;
+    const add = (type, value, to) => { out.push({ type, value, at: i }); i = to; }, bad = (m, c, to) => { if (!loose) wrong(m); add('bad', c, to); };
+    while (i < t.length) {
+      const c = sign(t, i), n = i + c.length;
+      if (c === '*' || c === '{' || c === '}') add(c, c, n);
+      else if (c === '+' || c === '?') add('mod', c, n);
+      else if (c === '\\') { const e = sign(t, n); if (e) add('esc', e, n + e.length); else bad('Trailing escape character', c, n); }
+      else if (c === ':') { let j = n; for (let d; (d = sign(t, j)) && (j === n ? FIRST : LATER).test(d); ) j += d.length; if (j === n) bad(`Missing parameter name at index ${i}`, c, n); else add('name', t.slice(n, j), j); }
+      else if (c === '(') {
+        let depth = 1, j = n;
+        while (j < t.length && depth) {
+          const d = t[j]; if (d > '\x7f' || j === n && d === '?') break;
+          if (d === '\\') { if (j + 1 >= t.length || t[j + 1] > '\x7f') break; j += 2; continue; }
+          if (d === ')') depth--; else if (d === '(') { if (t[j + 1] !== '?') break; depth++; }
+          j++;
+        }
+        if (depth || j - 1 === n) bad(`Invalid group at index ${i}`, c, n); else add('re', t.slice(n, j - 1), j);
+      } else add('char', c, n);
+    }
+    out.push({ type: 'end', value: '', at: t.length }); return out;
+  };
+  const quote = t => t.replace(/[.+*?^${}()[\]|/\\]/g, '\\$&'), escaped = t => t.replace(/[+*?:{}()\\]/g, '\\$&'), segmentOf = o => `[^${quote(o.delimiter)}]+?`;
+  const parse = (t, o, encode) => {
+    const w = words(t), parts = [], seen = new Set(), segment = segmentOf(o); let i = 0, next = 0, pending = '';
+    const at = type => w[i] && w[i].type === type ? w[i++] : null, modifier = () => at('mod') || at('*');
+    const flush = () => { if (pending) parts.push({ type: 'fixed', value: encode(pending), mod: '', name: '', prefix: '', suffix: '' }); pending = ''; };
+    const text = () => { let r = '', x; while ((x = at('char') || at('esc'))) r += x.value; return r; };
+    const add = (prefix, name, re, suffix, m) => {
+      const mod = m ? m.value : ''; if (!name && !re && !mod) { pending += prefix; return; }
+      flush(); if (!name && !re) { if (prefix) parts.push({ type: 'fixed', value: encode(prefix), mod, name: '', prefix: '', suffix: '' }); return; }
+      const v = !re ? segment : re.type === '*' ? '.*' : re.value, type = v === segment ? 'segment' : v === '.*' ? 'full' : 'regexp', n = name ? name.value : String(next++);
+      if (seen.has(n)) wrong(`Duplicate group name '${n}'`); seen.add(n); parts.push({ type, value: type === 'regexp' ? v : '', mod, name: n, prefix: encode(prefix), suffix: encode(suffix) });
+    };
+    for (;;) {
+      const c = at('char'), name = at('name'), re = at('re') || (name ? null : at('*'));
+      if (name || re) { let p = c ? c.value : ''; if (p && p !== o.prefix) { pending += p; p = ''; } flush(); add(p, name, re, '', modifier()); continue; }
+      const f = c || at('esc'); if (f) { pending += f.value; continue; }
+      if (at('{')) { const p = text(), n = at('name'), r = at('re') || (n ? null : at('*')), s = text(); if (!at('}')) wrong('Missing closing brace'); add(p, n, r, s, modifier()); continue; }
+      flush(); if (!at('end')) wrong(`Unexpected '${w[i].value}' at index ${w[i].at}`); return parts;
+    }
+  };
+  const compile = (t, encode, o, flags) => {
+    const parts = parse(t, o, encode), names = []; let r = '^', s = '';
+    for (const p of parts) {
+      if (p.type === 'fixed') { r += p.mod ? `(?:${quote(p.value)})${p.mod}` : quote(p.value); continue; }
+      names.push(p.name); const v = p.type === 'segment' ? segmentOf(o) : p.type === 'full' ? '.*' : p.value, [a, b] = [quote(p.prefix), quote(p.suffix)], once = p.mod === '' || p.mod === '?';
+      r += !a && !b ? once ? `(${v})${p.mod}` : `((?:${v})${p.mod})` : once ? `(?:${a}(${v})${b})${p.mod}` : `(?:${a}((?:${v})(?:${b}${a}(?:${v}))*)${b})${p.mod === '*' ? '?' : ''}`;
+    }
+    parts.forEach((p, i) => {
+      if (p.type === 'fixed') { s += p.mod ? `{${escaped(p.value)}}${p.mod}` : escaped(p.value); return; }
+      const own = !/^\d/.test(p.name), last = parts[i - 1], next = parts[i + 1]; let group = p.suffix !== '' || p.prefix !== '' && p.prefix !== o.prefix;
+      if (!group && own && p.type === 'segment' && !p.mod && next && !next.prefix && !next.suffix) group = next.type === 'fixed' ? LATER.test(sign(next.value, 0)) : /^\d/.test(next.name);
+      if (!group && !p.prefix && last && last.type === 'fixed' && o.prefix && last.value.endsWith(o.prefix)) group = true;
+      s += (group ? '{' : '') + escaped(p.prefix) + (own ? ':' + p.name : '');
+      s += p.type === 'regexp' ? `(${p.value})` : p.type === 'segment' ? own ? '' : `(${segmentOf(o)})` : !own && (!last || last.type === 'fixed' || last.mod || group || p.prefix) ? '*' : '(.*)';
+      if (p.type === 'segment' && own && p.suffix && LATER.test(sign(p.suffix, 0))) s += '\\';
+      s += escaped(p.suffix) + (group ? '}' : '') + p.mod;
+    });
+    let re; try { re = new RegExp(r + '$', flags); } catch (e) { wrong(`The pattern '${t}' has an invalid regular expression`); }
+    return { text: s, re, names, custom: parts.some(p => p.type === 'regexp') };
+  };
+  const via = (k, v) => { const u = new URL('https://d.invalid/'); u[k] = v; return u[k]; };
+  const ENCODE = {
+    protocol: v => { try { return v && new URL(v + '://d.invalid/').protocol.slice(0, -1); } catch (e) { return wrong(`Invalid protocol '${v}'`); } },
+    username: v => v && via('username', v), password: v => v && via('password', v),
+    hostname: v => { if (!v || /^[[\]0-9a-f:]*$/i.test(v) && /[[\]:]/.test(v)) return v.toLowerCase(); if (/[\0\t\n\r #/:<>?@[\\\]^|%]/.test(v)) wrong(`Invalid hostname '${v}'`); try { return new URL(`https://${v}/`).hostname; } catch (e) { return wrong(`Invalid hostname '${v}'`); } },
+    port: v => { if (!/^\d*$/.test(v) || +v > 65535) wrong(`Invalid port '${v}'`); return v && String(+v); },
+    pathname: v => { if (!v) return v; const slash = v[0] === '/', p = via('pathname', slash ? v : '/-' + v); return slash ? p : p.slice(2); },
+    opaque: v => { try { return v && new URL('data:' + v).pathname; } catch (e) { return wrong(`Invalid pathname '${v}'`); } },
+    search: v => v && via('search', v).slice(1), hash: v => v && via('hash', v).slice(1),
+  };
+  const PLAIN = { delimiter: '', prefix: '' }, HOST = { delimiter: '.', prefix: '' }, PATH = { delimiter: '/', prefix: '/' };
+  const isSpecial = c => Object.keys(PORTS).some(s => c.re.test(s));
+  // Takes an address apart that is a pattern as a whole.
+  const split = t => {
+    const w = words(t, true), r = {}; let i = 0, start = 0, step = 1, state = 'init', depth = 0, brackets = 0, special = false;
+    const is = (k, v) => !!w[k] && w[k].value === v && /^(char|esc|bad)$/.test(w[k].type), query = () => is(i, '?') || w[i].value === '?' && (i === 0 || !/^(name|re|\}|\*)$/.test(w[i - 1].type));
+    const back = s => { i = start; step = 0; if (s) state = s; };
+    const go = (to, skip) => {
+      if (!/^(init|authority|done)$/.test(state)) r[state] = t.slice(w[start].at, w[i].at);
+      if (state !== 'init' && to !== 'done') {
+        const early = /^(protocol|authority|username|password)$/.test(state), host = early || /^(hostname|port)$/.test(state);
+        if (early && /^(port|pathname|search|hash)$/.test(to) && r.hostname === undefined) r.hostname = '';
+        if (host && /^(search|hash)$/.test(to) && r.pathname === undefined) r.pathname = special ? '/' : '';
+        if ((host || state === 'pathname') && to === 'hash' && r.search === undefined) r.search = '';
+      }
+      state = to; i += skip; start = i; step = 0;
+    };
+    const rest = path => { if (path && is(i, '/')) go('pathname', 0); else if (query()) go('search', 1); else if (is(i, '#')) go('hash', 1); };
+    for (; i < w.length; i += step) {
+      step = 1;
+      if (w[i].type === 'end') {
+        if (state === 'init') { back(); if (is(i, '#')) go('hash', 1); else if (query()) go('search', 1); else go('pathname', 0); continue; }
+        if (state === 'authority') { back('hostname'); continue; }
+        go('done', 0); break;
+      }
+      if (w[i].type === '{') { depth++; continue; }
+      if (depth) { if (w[i].type !== '}') continue; depth--; }
+      if (state === 'init') { if (is(i, ':')) back('protocol'); }
+      else if (state === 'protocol') { if (is(i, ':')) { special = isSpecial(compile(t.slice(w[start].at, w[i].at), ENCODE.protocol, PLAIN, 'v')); const slashes = is(i + 1, '/') && is(i + 2, '/'); go(slashes || special ? 'authority' : 'pathname', slashes ? 3 : 1); } }
+      else if (state === 'authority') { if (is(i, '@')) back('username'); else if (is(i, '/') || query() || is(i, '#')) back('hostname'); }
+      else if (state === 'username') { if (is(i, ':')) go('password', 1); else if (is(i, '@')) go('hostname', 1); }
+      else if (state === 'password') { if (is(i, '@')) go('hostname', 1); }
+      else if (state === 'hostname') { if (is(i, '[')) brackets++; else if (is(i, ']')) brackets--; else if (is(i, ':') && !brackets) go('port', 1); else rest(true); }
+      else if (state === 'port') rest(true); else if (state === 'pathname') rest(false); else if (state === 'search' && is(i, '#')) go('hash', 1);
+    }
+    if (r.hostname !== undefined && r.port === undefined) r.port = ''; return r;
+  };
+  // Fills in from the base address what comes before the first part that is given.
+  const complete = (init, isPattern) => {
+    const r = {}, given = k => init[k] !== undefined, keep = v => isPattern ? escaped(v) : v; let base = null;
+    if (given('baseURL')) {
+      try { base = new URL(String(init.baseURL)); } catch (e) { wrong(`Invalid baseURL '${init.baseURL}'.`); }
+      const missing = (...k) => !k.some(given);
+      if (missing('protocol')) r.protocol = keep(base.protocol.slice(0, -1));
+      if (!isPattern && missing('protocol', 'hostname', 'port', 'username')) { r.username = base.username; if (missing('password')) r.password = base.password; }
+      if (missing('protocol', 'hostname')) r.hostname = keep(base.hostname);
+      if (missing('protocol', 'hostname', 'port')) r.port = base.port;
+      if (missing('protocol', 'hostname', 'port', 'pathname')) r.pathname = keep(base.pathname);
+      if (missing('protocol', 'hostname', 'port', 'pathname', 'search')) r.search = keep(base.search.slice(1));
+      if (missing('protocol', 'hostname', 'port', 'pathname', 'search', 'hash')) r.hash = keep(base.hash.slice(1));
+    }
+    for (const k of PARTS) if (given(k)) r[k] = String(init[k]);
+    if (given('protocol')) r.protocol = r.protocol.replace(/:$/, ''); if (given('search')) r.search = r.search.replace(/^\?/, ''); if (given('hash')) r.hash = r.hash.replace(/^#/, '');
+    if (given('pathname') && base && !(r.pathname[0] === '/' || isPattern && /^(\\\/|\{\/)/.test(r.pathname))) { const p = keep(base.pathname), at = p.lastIndexOf('/'); if (at >= 0) r.pathname = p.slice(0, at + 1) + r.pathname; }
+    if (!isPattern) for (const k in r) if (given(k)) r[k] = ENCODE[k === 'pathname' && r.protocol && !(r.protocol in PORTS) ? 'opaque' : k](r[k]);
+    return r;
+  };
+  class URLPattern {
+    constructor(input = {}, base = undefined, options = undefined) {
+      if (base !== null && typeof base === 'object') { options = base; base = undefined; }
+      let init;
+      if (typeof input === 'object' && input !== null) { if (base !== undefined) wrong('A baseURL is not allowed when input is a dictionary.'); init = input; }
+      else { init = split(String(input)); if (base === undefined && init.protocol === undefined) wrong('A base URL must be provided for a relative constructor string.'); if (base !== undefined) init.baseURL = String(base); }
+      const v = complete(init, true), flags = options && options.ignoreCase ? 'vi' : 'v', all = {};
+      for (const k of PARTS) if (v[k] === undefined) v[k] = '*'; if (v.protocol in PORTS && PORTS[v.protocol] === v.port) v.port = '';
+      for (const k of PARTS) all[k] = k === 'hostname' ? compile(v[k], ENCODE[k], HOST, 'v') : k === 'pathname' ? isSpecial(all.protocol) ? compile(v[k], ENCODE[k], PATH, flags) : compile(v[k], ENCODE.opaque, PLAIN, flags) : compile(v[k], ENCODE[k], PLAIN, k === 'search' || k === 'hash' ? flags : 'v');
+      hidden(this, S, all);
+    }
+    exec(input = {}, base = undefined) {
+      const inputs = [input]; let v;
+      if (typeof input === 'object' && input !== null) { if (base !== undefined) throw new TypeError("Failed to execute 'exec' on 'URLPattern': A baseURL is not allowed when input is a dictionary."); try { v = complete(input, false); } catch (e) { return null; } }
+      else { inputs[0] = String(input); if (base !== undefined) inputs.push(String(base)); let u; try { u = new URL(inputs[0], base); } catch (e) { return null; } v = { protocol: u.protocol.slice(0, -1), username: u.username, password: u.password, hostname: u.hostname, port: u.port, pathname: u.pathname, search: u.search.slice(1), hash: u.hash.slice(1) }; }
+      const out = { inputs };
+      for (const k of PARTS) { const c = this[S][k], text = v[k] ?? '', m = c.re.exec(text); if (!m) return null; const groups = {}; c.names.forEach((n, i) => { groups[n] = m[i + 1]; }); out[k] = { input: text, groups }; }
+      return out;
+    }
+    test(input = {}, base = undefined) { return this.exec(input, base) !== null; }
+    get hasRegExpGroups() { return PARTS.some(k => this[S][k].custom); }
+  }
+  for (const k of PARTS) getters(URLPattern.prototype, { [k]() { return this[S][k].text; } });
+  tagged(URLPattern); return { URLPattern };
+};
+onDemand(patternKit, ['URLPattern']);
+
+// ---- Cookies one by one ----
+
+const cookieKit = () => {
+  class CookieChangeEvent extends Event { constructor(type, o = {}) { super(type, o); const { changed = [], deleted = [] } = o || {}; getters(this, { changed: () => changed, deleted: () => deleted }); } }
+  const CookieStore = sealed('CookieStore', ''); Object.setPrototypeOf(CookieStore.prototype, EventTarget.prototype); handlers(CookieStore.prototype, 'change');
+  const store = new CookieStore(S, {}); hidden(store, LISTENERS, {});
+  const all = () => doc.cookie.split('; ').filter(Boolean).map(c => { const i = c.indexOf('='); return i < 0 ? { name: '', value: c } : { name: c.slice(0, i), value: c.slice(i + 1) }; });
+  const wanted = (o, what) => { if (o !== null && typeof o === 'object') { if (o.name === undefined && o.url === undefined && what === 'get') throw new TypeError("Failed to execute 'get' on 'CookieStore': CookieStoreGetOptions must not be empty"); if (o.url !== undefined && $.url(String(o.url), doc.baseURI)?.[0].split('#')[0] !== doc.URL.split('#')[0]) throw new TypeError(`Failed to execute '${what}' on 'CookieStore': URL must match the document URL`); return o.name; } return o; };
+  const put = async (what, o) => {
+    const fail = m => { throw new TypeError(`Failed to execute '${what}' on 'CookieStore': ${m}`); }, { name, value, expires = null, domain = null, path = '/', sameSite = 'strict', partitioned = false } = o;
+    if (/[;\x00-\x08\x0a-\x1f\x7f=]/.test(name)) fail(name.includes('=') ? "Cookie name cannot contain '='" : 'Cookie name contains invalid characters'); if (/[;\x00-\x08\x0a-\x1f\x7f]/.test(value)) fail("Cookie value contains invalid characters"); if (!name && value.includes('=')) fail("Cookie value cannot contain '=' if the name is empty"); if (!name && !value) fail('Cookie name and value both cannot be empty');
+    if (domain !== null && String(domain).startsWith('.')) fail('Cookie domain cannot start with "."'); if (!String(path).startsWith('/')) fail('Cookie path must start with "/"');
+    const before = all(); doc.cookie = `${name}=${value}; path=${path}; samesite=${sameSite}` + ($.secure ? '; secure' : '') + (domain === null ? '' : `; domain=${domain}`) + (expires === null ? '' : `; expires=${new Date(+expires).toUTCString()}`) + (partitioned ? '; partitioned' : '');
+    const was = before.find(c => c.name === name), now = all().find(c => c.name === name);
+    if (now ? !was || was.value !== now.value : was) $.task(() => dispatch(store, trust(new CookieChangeEvent('change', now ? { changed: [now] } : { deleted: [{ name }] })), true));
+  };
+  Object.assign(CookieStore.prototype, {
+    async get(o) { need(arguments, 1); const n = wanted(o, 'get'), l = all(); return (n === undefined ? l[0] : l.find(c => c.name === String(n))) || null; },
+    async getAll(o = undefined) { const n = wanted(o, 'getAll'), l = all(); return n === undefined ? l : l.filter(c => c.name === String(n)); },
+    async set(o, value = undefined) { need(arguments, 1); return put('set', o !== null && typeof o === 'object' ? { ...o, name: String(o.name), value: String(o.value) } : { name: String(o), value: String(value) }); },
+    async delete(o) { need(arguments, 1); const { name, domain = null, path = '/' } = o !== null && typeof o === 'object' ? o : { name: o }; return put('delete', { name: String(name), value: 'x', domain, path, expires: 0 }); },
+  });
+  tagged(CookieChangeEvent); return { CookieChangeEvent, CookieStore, cookieStore: store };
+};
+if ($.secure && !$.worker) onDemand(cookieKit, ['CookieChangeEvent', 'CookieStore', 'cookieStore']);
+
+// ---- Values of styles as objects ----
+
+const valueKit = () => {
+  // The units by what they measure, with how many of the first one they are.
+  const UNITS = { length: { px: 1, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6, in: 96, pt: 4 / 3, pc: 16 }, angle: { deg: 1, grad: 0.9, rad: 180 / Math.PI, turn: 360 }, time: { s: 1, ms: 0.001 }, frequency: { hz: 1, khz: 1000 }, resolution: { dppx: 1, x: 1, dpi: 1 / 96, dpcm: 2.54 / 96 }, flex: { fr: 1 }, percent: { percent: 1 }, number: { number: 1 } };
+  const RELATIVE = 'em rem ex rex ch rch ic ric cap rcap lh rlh vw svw lvw dvw vh svh lvh dvh vi svi lvi dvi vb svb lvb dvb vmin svmin lvmin dvmin vmax svmax lvmax dvmax cqw cqh cqi cqb cqmin cqmax'.split(' '), KINDS = {};
+  for (const k in UNITS) for (const u in UNITS[k]) KINDS[u] = [k, UNITS[k][u]]; for (const u of RELATIVE) KINDS[u] = ['length', 0];
+  const BASE = { length: 'px', angle: 'deg', time: 's', frequency: 'hz', resolution: 'dppx', flex: 'fr', percent: 'percent', number: 'number' };
+  const dom = (m, name = 'SyntaxError') => { throw new DOMException(m, name); }, no = (m, C = TypeError) => { throw new C(m); }, round = v => String(+v.toPrecision(6) === 0 ? 0 : +v.toPrecision(6));
+  class CSSStyleValue {
+    constructor() { if (new.target === CSSStyleValue) illegal(CSSStyleValue); }
+    toString() { return this[S].text; }
+    static parse(name, text) { need(arguments, 2); return parsed(this, name, text, 'parse')[0]; }
+    static parseAll(name, text) { need(arguments, 2); return parsed(this, name, text, 'parseAll'); }
+  }
+  const plain = text => { const v = Object.create(CSSStyleValue.prototype); hidden(v, S, { text }); return v; };
+  const amount = v => typeof v === 'number' ? new CSSUnitValue(v, 'number') : v instanceof CSSNumericValue ? v : no('The given value is not a CSSNumericValue.');
+  // The powers of what is measured, of which plain numbers have none.
+  const kindOf = v => {
+    if (v instanceof CSSUnitValue) { const k = KINDS[v.unit][0]; return k === 'number' ? {} : { [k]: 1 }; }
+    if (v instanceof CSSMathNegate) return kindOf(v.value); if (v instanceof CSSMathInvert) { const t = kindOf(v.value), r = {}; for (const k in t) r[k] = -t[k]; return r; }
+    if (v instanceof CSSMathProduct) { const r = {}; for (const x of v.values) { const t = kindOf(x); for (const k in t) if (!(r[k] = (r[k] || 0) + t[k])) delete r[k]; } return r; }
+    const all = v instanceof CSSMathClamp ? [v.lower, v.value, v.upper] : [...v.values]; return all.map(kindOf).reduce(together);
+  };
+  // What the sum of two is; percentages adapt to the other.
+  const together = (a, b) => {
+    if (!a || !b) return null; const { hint: h, ...f } = a, { hint: g, ...e } = b, same = (x, y) => Object.keys(x).length === Object.keys(y).length && Object.keys(x).every(k => x[k] === y[k]); if (same(f, e)) return h || !g ? a : b; if (h && g && h !== g) return null;
+    const free = t => { const { percent = 0, ...r } = t, k = Object.keys(r); return [percent, r, k]; }, [p, x, k] = free(f), [q, y, l] = free(e); if (!p && !q) return null;
+    const hint = h || g || k[0] || l[0]; if (!hint) return null; const full = (r, n) => { const o = { ...r }; if (n) o[hint] = (o[hint] || 0) + n; return o; }; return same(full(x, p), full(y, q)) ? { ...full(x, p), hint } : null;
+  };
+  const checked = (v, l) => { if (!l.map(kindOf).reduce(together)) no('Incompatible types'); return v; };
+  class CSSNumericValue extends CSSStyleValue {
+    constructor() { if (new.target === CSSNumericValue) illegal(CSSNumericValue); super(); }
+    add(...v) { const all = [this, ...v.map(amount)]; if (all.every(x => x instanceof CSSUnitValue && x.unit === this.unit)) return new CSSUnitValue(all.reduce((n, x) => n + x.value, 0), this.unit); return new CSSMathSum(...flat(all, CSSMathSum)); }
+    sub(...v) { return this.add(...v.map(x => minus(amount(x)))); }
+    mul(...v) {
+      const all = [this, ...v.map(amount)];
+      if (all.every(x => x instanceof CSSUnitValue)) { const other = all.filter(x => x.unit !== 'number'); if (other.length < 2) return new CSSUnitValue(all.reduce((n, x) => n * x.value, 1), other.length ? other[0].unit : 'number'); }
+      return new CSSMathProduct(...flat(all, CSSMathProduct));
+    }
+    div(...v) { return this.mul(...v.map(x => under(amount(x)))); }
+    min(...v) { return extreme([this, ...v.map(amount)], CSSMathMin, Math.min); }
+    max(...v) { return extreme([this, ...v.map(amount)], CSSMathMax, Math.max); }
+    equals(...v) { return v.every(x => alike(this, amount(x))); }
+    to(unit) {
+      unit = String(unit).toLowerCase(); const k = KINDS[unit]; if (!k) dom("Failed to execute 'to' on 'CSSNumericValue': Invalid unit for conversion");
+      const s = sumOf(this); if (!s || s.length !== 1) no("Failed to execute 'to' on 'CSSNumericValue': Cannot convert to a single unit"); const r = asUnit(s[0]), n = r && converted(r, unit); return n || no(`Failed to execute 'to' on 'CSSNumericValue': Cannot convert to ${unit}`);
+    }
+    toSum(...units) {
+      const s = sumOf(this), bad = () => no("Failed to execute 'toSum' on 'CSSNumericValue': Invalid value for conversion"); if (!s) bad(); let l = s.map(asUnit); if (l.some(x => !x)) bad();
+      if (!units.length) return new CSSMathSum(...l.sort((a, b) => a.unit < b.unit ? -1 : 1));
+      const out = units.map(u => { const n = new CSSUnitValue(0, u); let v = 0; l = l.filter(x => { const c = converted(x, n.unit); if (c) v += c.value; return !c; }); return new CSSUnitValue(v, u); }); if (l.length) bad(); return new CSSMathSum(...out);
+    }
+    type() { const { hint, ...t } = kindOf(this); return hint ? { ...t, percentHint: hint } : t; }
+    toString() { return written(this, false, false); }
+    static parse(text) { need(arguments, 1); const v = numberFrom(String(text)); return v || dom("Failed to execute 'parse' on 'CSSNumericValue': Invalid math expression"); }
+  }
+  class CSSUnitValue extends CSSNumericValue {
+    constructor(value, unit) { need(arguments, 2); super(); const u = String(unit).toLowerCase(); if (!KINDS[u]) no(`Failed to construct 'CSSUnitValue': Invalid unit: ${unit}`); value = +value; if (!isFinite(value)) no("Failed to construct 'CSSUnitValue': The provided double value is non-finite."); hidden(this, S, { value, unit: u }); }
+    get value() { return this[S].value; } set value(v) { v = +v; if (!isFinite(v)) no("Failed to set the 'value' property on 'CSSUnitValue': The provided double value is non-finite."); this[S].value = v; }
+    get unit() { return this[S].unit; }
+  }
+  const CSSNumericArray = sealed('CSSNumericArray', ''); getters(CSSNumericArray.prototype, { length() { return this[S].length; } }); hidden(CSSNumericArray.prototype, Symbol.iterator, Array.prototype.values);
+  const listed = l => { const o = new CSSNumericArray(S, l); l.forEach((v, i) => Object.defineProperty(o, i, { value: v, enumerable: true, configurable: true })); return o; };
+  class CSSMathValue extends CSSNumericValue { constructor() { if (new.target === CSSMathValue) illegal(CSSMathValue); super(); } get operator() { return OPERATORS.get(Object.getPrototypeOf(this)); } }
+  const several = v => { if (!v.length) dom("Arguments can't be empty"); return v.map(amount); };
+  class CSSMathSum extends CSSMathValue { constructor(...v) { const l = several(v); super(); hidden(this, S, listed(l)); checked(this, l); } get values() { return this[S]; } }
+  class CSSMathProduct extends CSSMathValue { constructor(...v) { const l = several(v); super(); hidden(this, S, listed(l)); } get values() { return this[S]; } }
+  class CSSMathMin extends CSSMathValue { constructor(...v) { const l = several(v); super(); hidden(this, S, listed(l)); checked(this, l); } get values() { return this[S]; } }
+  class CSSMathMax extends CSSMathValue { constructor(...v) { const l = several(v); super(); hidden(this, S, listed(l)); checked(this, l); } get values() { return this[S]; } }
+  class CSSMathNegate extends CSSMathValue { constructor(v) { need(arguments, 1); super(); hidden(this, S, amount(v)); } get value() { return this[S]; } }
+  class CSSMathInvert extends CSSMathValue { constructor(v) { need(arguments, 1); super(); hidden(this, S, amount(v)); } get value() { return this[S]; } }
+  class CSSMathClamp extends CSSMathValue { constructor(a, b, c) { need(arguments, 3); super(); const l = [a, b, c].map(amount); hidden(this, S, l); checked(this, l); } get lower() { return this[S][0]; } get value() { return this[S][1]; } get upper() { return this[S][2]; } }
+  const OPERATORS = new Map([[CSSMathSum, 'sum'], [CSSMathProduct, 'product'], [CSSMathMin, 'min'], [CSSMathMax, 'max'], [CSSMathNegate, 'negate'], [CSSMathInvert, 'invert'], [CSSMathClamp, 'clamp']].map(([c, n]) => [c.prototype, n]));
+  const flat = (l, C) => l.flatMap(v => v instanceof C ? [...v.values] : [v]);
+  const minus = v => v instanceof CSSMathNegate ? v.value : v instanceof CSSUnitValue ? new CSSUnitValue(-v.value, v.unit) : new CSSMathNegate(v);
+  const under = v => { if (v instanceof CSSMathInvert) return v.value; if (v instanceof CSSUnitValue && v.unit === 'number') { if (!v.value) no("Can't divide by zero", RangeError); return new CSSUnitValue(1 / v.value, 'number'); } return new CSSMathInvert(v); };
+  const extreme = (l, C, f) => l.every(x => x instanceof CSSUnitValue && x.unit === l[0].unit) ? new CSSUnitValue(f(...l.map(x => x.value)), l[0].unit) : new C(...flat(l, C));
+  const alike = (a, b) => { if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false; if (a instanceof CSSUnitValue) return a.value === b.value && a.unit === b.unit; const l = v => v instanceof CSSMathClamp ? [v.lower, v.value, v.upper] : v.values ? [...v.values] : [v.value], [x, y] = [l(a), l(b)]; return x.length === y.length && x.every((v, i) => alike(v, y[i])); };
+  const written = (v, inner, bare) => {
+    if (v instanceof CSSUnitValue) return round(v.value) + (v.unit === 'percent' ? '%' : v.unit === 'number' ? '' : v.unit);
+    const all = l => l.map(x => written(x, true, true)).join(', '); if (v instanceof CSSMathMin) return `min(${all([...v.values])})`; if (v instanceof CSSMathMax) return `max(${all([...v.values])})`; if (v instanceof CSSMathClamp) return `clamp(${all([v.lower, v.value, v.upper])})`;
+    const [a, b] = bare ? ['', ''] : inner ? ['(', ')'] : ['calc(', ')'];
+    if (v instanceof CSSMathNegate) return `${a}-${written(v.value, true, false)}${b}`; if (v instanceof CSSMathInvert) return `${a}1 / ${written(v.value, true, false)}${b}`;
+    const [C, plus, less] = v instanceof CSSMathSum ? [CSSMathNegate, ' + ', ' - '] : [CSSMathInvert, ' * ', ' / '];
+    return a + [...v.values].map((x, i) => i ? x instanceof C ? less + written(x.value, true, false) : plus + written(x, true, false) : written(x, true, false)).join('') + b;
+  };
+  // Sums of numbers with units, each a number and the powers of its units.
+  const sumOf = v => {
+    if (v instanceof CSSUnitValue) { const u = v[S].unit, [k, n] = KINDS[u]; return [[v.value * (n || 1), k === 'number' ? {} : { [n ? BASE[k] : u]: 1 }]]; }
+    const key = m => Object.keys(m).sort().map(k => k + m[k]).join(), inner = v => sumOf(v);
+    if (v instanceof CSSMathSum) { const out = []; for (const x of v.values) { const s = inner(x); if (!s) return null; for (const [n, m] of s) { const o = out.find(o => key(o[1]) === key(m)); if (o) o[0] += n; else out.push([n, m]); } } return out; }
+    if (v instanceof CSSMathNegate) { const s = inner(v.value); return s && s.map(([n, m]) => [-n, m]); }
+    if (v instanceof CSSMathInvert) { const s = inner(v.value); return s && s.length === 1 ? [[1 / s[0][0], Object.fromEntries(Object.entries(s[0][1]).map(([k, n]) => [k, -n]))]] : null; }
+    if (v instanceof CSSMathProduct) { let out = [[1, {}]]; for (const x of v.values) { const s = inner(x); if (!s) return null; out = out.flatMap(([n, m]) => s.map(([p, q]) => { const r = { ...m }; for (const k in q) if (!(r[k] = (r[k] || 0) + q[k])) delete r[k]; return [n * p, r]; })); } return out; }
+    const l = (v instanceof CSSMathClamp ? [v.lower, v.value, v.upper] : [...v.values]).map(inner); if (l.some(s => !s || s.length !== 1 || key(s[0][1]) !== key(l[0][0][1]))) return null; const n = l.map(s => s[0][0]);
+    return [[v instanceof CSSMathMin ? Math.min(...n) : v instanceof CSSMathMax ? Math.max(...n) : Math.max(n[0], Math.min(n[1], n[2])), l[0][0][1]]];
+  };
+  const asUnit = ([n, m]) => { const k = Object.keys(m); return !k.length ? new CSSUnitValue(n, 'number') : k.length === 1 && m[k[0]] === 1 ? new CSSUnitValue(n, k[0]) : null; };
+  const converted = (v, unit) => { const u = v[S].unit; if (u === unit) return new CSSUnitValue(v.value, unit); const [a, b] = [KINDS[u], KINDS[unit]]; return a[0] === b[0] && a[1] && b[1] ? new CSSUnitValue(v.value * a[1] / b[1], unit) : null; };
+  // Reads a number, or something to calculate.
+  const numberFrom = text => {
+    const w = text.toLowerCase().match(/[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:%|[a-z]+)?|[a-z-]+\(|[-+*/(),]|\s+|./g) || []; let i = 0; const skip = () => { while (w[i] && !w[i].trim()) i++; };
+    const single = () => {
+      skip(); const t = w[i++]; if (t === undefined) return null; const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%|[a-z]+)?$/.exec(t); if (m) { const u = m[2] === '%' ? 'percent' : m[2] || 'number'; return KINDS[u] ? new CSSUnitValue(+m[1], u) : null; }
+      const end = v => { skip(); return v && w[i++] === ')' ? v : null; }; if (t === '(' || t === 'calc(') return end(sum());
+      if (/^(min|max|clamp)\($/.test(t)) { const l = []; do { const v = sum(); if (!v) return null; l.push(v); skip(); } while (w[i] === ',' && ++i); return end(t === 'min(' ? new CSSMathMin(...l) : t === 'max(' ? new CSSMathMax(...l) : l.length === 3 ? new CSSMathClamp(...l) : null); }
+      return null;
+    };
+    const product = () => { const l = [single()]; for (;;) { const at = i; skip(); if (w[i] !== '*' && w[i] !== '/') { i = at; break; } const d = w[i++] === '/', v = single(); if (!v) return null; l.push(d ? under(v) : v); } return l[0] && (l.length > 1 ? l.every(x => x instanceof CSSUnitValue) ? l[0].mul(...l.slice(1)) : new CSSMathProduct(...l) : l[0]); };
+    const sum = () => { const l = [product()]; for (;;) { const at = i; skip(); if (w[i] !== '+' && w[i] !== '-' || i === at) { i = at; break; } const m = w[i++] === '-', v = product(); if (!v) return null; l.push(m ? new CSSMathNegate(v) : v); } return l[0] && (l.length > 1 ? new CSSMathSum(...l) : l[0]); };
+    skip(); const calculated = /^(calc\(|\()$/.test(w[i] || ''); let v; try { v = single(); } catch (e) { return null; } skip(); if (i < w.length || !v) return null; return calculated && v instanceof CSSUnitValue ? new CSSMathSum(v) : v;
+  };
+  class CSSKeywordValue extends CSSStyleValue { constructor(v) { need(arguments, 1); super(); if (String(v) === '') no("Failed to construct 'CSSKeywordValue': CSSKeywordValue does not support empty strings"); hidden(this, S, { value: String(v) }); } get value() { return this[S].value; } set value(v) { if (String(v) === '') no("Failed to set the 'value' property on 'CSSKeywordValue': CSSKeywordValue does not support empty strings"); this[S].value = String(v); } toString() { return CSS.escape(this[S].value); } }
+  class CSSVariableReferenceValue { constructor(variable, fallback = null) { need(arguments, 1); if (!String(variable).startsWith('--')) no("Failed to construct 'CSSVariableReferenceValue': Invalid custom property name"); hidden(this, S, { variable: String(variable), fallback }); } get variable() { return this[S].variable; } set variable(v) { if (!String(v).startsWith('--')) no("Failed to set the 'variable' property on 'CSSVariableReferenceValue': Invalid custom property name"); this[S].variable = String(v); } get fallback() { return this[S].fallback; } }
+  class CSSUnparsedValue extends CSSStyleValue {
+    constructor(l) { need(arguments, 1); super(); const all = [...l].map(v => v instanceof CSSVariableReferenceValue ? v : String(v)); hidden(this, S, all); all.forEach((v, i) => Object.defineProperty(this, i, { value: v, writable: true, enumerable: true, configurable: true })); }
+    get length() { return this[S].length; }
+    toString() { let t = ''; for (const v of this) t += typeof v === 'string' ? v : `${/[\w%-]$/.test(t) ? '/**/' : ''}var(${v.variable}${v.fallback ? ',' + v.fallback : ''})`; return t; }
+  }
+  hidden(CSSUnparsedValue.prototype, Symbol.iterator, Array.prototype.values);
+  const pieces = text => { const out = []; let rest = text; for (;;) { const m = /(^|[^\w-])var\(\s*(--[^\s,)]+)\s*/i.exec(rest); if (!m) break; const from = m.index + m[1].length; let j = m.index + m[0].length, depth = 1, k = j; for (; k < rest.length && depth; k++) depth += rest[k] === '(' ? 1 : rest[k] === ')' ? -1 : 0; if (from) out.push(rest.slice(0, from)); const more = rest.slice(j, k - 1); out.push(new CSSVariableReferenceValue(m[2], more[0] === ',' ? new CSSUnparsedValue(pieces(more.slice(1))) : null)); rest = rest.slice(k); } if (rest) out.push(rest); return out; };
+  class CSSImageValue extends CSSStyleValue { constructor() { super(); illegal(CSSImageValue); } }
+  class CSSTransformComponent { constructor() { if (new.target === CSSTransformComponent) illegal(CSSTransformComponent); } get is2D() { return this[S].flat; } set is2D(v) { this[S].flat = !!v; } toMatrix() { return new DOMMatrix(String(this)); } }
+  const kindIs = (v, k, percent) => { const t = Object.keys(kindOf(v)); return k === 'number' ? !t.length : t.length === 1 && (t[0] === k || percent && t[0] === 'percent') || percent && t.includes('hint') && t.includes(k); };
+  const must = (v, k, name, percent) => { v = amount(v); if (!kindIs(v, k, percent)) no(`Must pass ${k === 'length' ? 'length or percentage' : k === 'angle' ? 'an angle' : 'a number'} to ${name} of ${name}`); return v; };
+  const fields = (C, all) => { for (const [k, kind, percent] of all) accessor(C.prototype, k, function () { return this[S][k]; }, function (v) { this[S][k] = must(v, kind, C.name, percent); }); };
+  class CSSTranslate extends CSSTransformComponent { constructor(x, y, z = undefined) { need(arguments, 2); super(); hidden(this, S, { x: must(x, 'length', 'X', true), y: must(y, 'length', 'Y', true), z: z === undefined ? new CSSUnitValue(0, 'px') : must(z, 'length', 'Z'), flat: z === undefined }); } toString() { const { x, y, z, flat } = this[S]; return flat ? `translate(${x}, ${y})` : `translate3d(${x}, ${y}, ${z})`; } }
+  class CSSRotate extends CSSTransformComponent { constructor(...a) { if (a.length !== 1 && a.length < 4) no(`Failed to construct 'CSSRotate': ${a.length ? 'Invalid number of arguments' : '1 argument required, but only 0 present.'}`); super(); const one = a.length === 1, n = one ? [0, 0, 1] : a.slice(0, 3); hidden(this, S, { x: must(n[0], 'number'), y: must(n[1], 'number'), z: must(n[2], 'number'), angle: must(one ? a[0] : a[3], 'angle'), flat: one }); } toString() { const { x, y, z, angle, flat } = this[S]; return flat ? `rotate(${angle})` : `rotate3d(${x}, ${y}, ${z}, ${angle})`; } }
+  class CSSScale extends CSSTransformComponent { constructor(x, y, z = undefined) { need(arguments, 2); super(); hidden(this, S, { x: must(x, 'number'), y: must(y, 'number'), z: z === undefined ? new CSSUnitValue(1, 'number') : must(z, 'number'), flat: z === undefined }); } toString() { const { x, y, z, flat } = this[S]; return flat ? `scale(${x}, ${y})` : `scale3d(${x}, ${y}, ${z})`; } }
+  class CSSSkew extends CSSTransformComponent { constructor(ax, ay) { need(arguments, 2); super(); hidden(this, S, { ax: must(ax, 'angle'), ay: must(ay, 'angle'), flat: true }); } toString() { const { ax, ay } = this[S]; return ay instanceof CSSUnitValue && !ay.value ? `skew(${ax})` : `skew(${ax}, ${ay})`; } }
+  class CSSSkewX extends CSSTransformComponent { constructor(ax) { need(arguments, 1); super(); hidden(this, S, { ax: must(ax, 'angle'), flat: true }); } toString() { return `skewX(${this[S].ax})`; } }
+  class CSSSkewY extends CSSTransformComponent { constructor(ay) { need(arguments, 1); super(); hidden(this, S, { ay: must(ay, 'angle'), flat: true }); } toString() { return `skewY(${this[S].ay})`; } }
+  class CSSPerspective extends CSSTransformComponent { constructor(length) { need(arguments, 1); super(); hidden(this, S, { length: must(length, 'length'), flat: false }); } toString() { return `perspective(${this[S].length})`; } }
+  class CSSMatrixComponent extends CSSTransformComponent { constructor(matrix, o = {}) { need(arguments, 1); super(); hidden(this, S, { matrix: DOMMatrix.fromMatrix(matrix), flat: o && o.is2D !== undefined ? !!o.is2D : matrix.is2D }); } get matrix() { return this[S].matrix; } set matrix(m) { this[S].matrix = DOMMatrix.fromMatrix(m); } toMatrix() { return DOMMatrix.fromMatrix(this[S].matrix); } toString() { return String(this[S].matrix); } }
+  for (const C of [CSSSkew, CSSSkewX, CSSSkewY, CSSPerspective]) Object.defineProperty(C.prototype, 'is2D', { get: called(function () { return this[S].flat; }, 'get is2D'), set: called(function () {}, 'set is2D'), configurable: true });
+  fields(CSSTranslate, [['x', 'length', 1], ['y', 'length', 1], ['z', 'length']]); fields(CSSRotate, [['x', 'number'], ['y', 'number'], ['z', 'number'], ['angle', 'angle']]); fields(CSSScale, [['x', 'number'], ['y', 'number'], ['z', 'number']]); fields(CSSSkew, [['ax', 'angle'], ['ay', 'angle']]); fields(CSSSkewX, [['ax', 'angle']]); fields(CSSSkewY, [['ay', 'angle']]); fields(CSSPerspective, [['length', 'length']]);
+  class CSSTransformValue extends CSSStyleValue {
+    constructor(l) { need(arguments, 1); super(); const all = [...l]; if (!all.length) no("Failed to construct 'CSSTransformValue': CSSTransformValue must have at least one component"); if (!all.every(c => c instanceof CSSTransformComponent)) no("Failed to construct 'CSSTransformValue': Failed to convert value to 'CSSTransformComponent'."); hidden(this, S, all); all.forEach((v, i) => Object.defineProperty(this, i, { value: v, writable: true, enumerable: true, configurable: true })); }
+    get length() { return this[S].length; } get is2D() { return [...this].every(c => c.is2D); }
+    toMatrix() { return [...this].reduce((m, c) => m.multiplySelf(c.toMatrix()), new DOMMatrix()); } toString() { return [...this].join(' '); }
+  }
+  hidden(CSSTransformValue.prototype, Symbol.iterator, Array.prototype.values);
+  const parts = t => { const out = []; let depth = 0, from = 0; for (let i = 0; i <= t.length; i++) { const c = t[i]; if (c === '(') depth++; else if (c === ')') depth--; else if ((c === ',' && !depth) || i === t.length) { out.push(t.slice(from, i).trim()); from = i + 1; } } return out; };
+  const transformFrom = text => {
+    const out = []; let rest = text.trim();
+    while (rest) {
+      const m = /^([a-z0-9]+)\(/i.exec(rest); if (!m) return null; let k = m[0].length, depth = 1; for (; k < rest.length && depth; k++) depth += rest[k] === '(' ? 1 : rest[k] === ')' ? -1 : 0;
+      const a = parts(rest.slice(m[0].length, k - 1)).map(numberFrom), n = m[1].toLowerCase(), zero = new CSSUnitValue(0, 'px'), one = new CSSUnitValue(1, 'number'); if (a.some(v => !v)) return null; rest = rest.slice(k).trim();
+      const MAKE = { translate: () => new CSSTranslate(a[0], a[1] || zero), translatex: () => new CSSTranslate(a[0], zero), translatey: () => new CSSTranslate(zero, a[0]), translatez: () => new CSSTranslate(zero, zero, a[0]), translate3d: () => new CSSTranslate(...a), scale: () => new CSSScale(a[0], a[1] || a[0]), scalex: () => new CSSScale(a[0], one), scaley: () => new CSSScale(one, a[0]), scalez: () => new CSSScale(one, one, a[0]), scale3d: () => new CSSScale(...a), rotate: () => new CSSRotate(a[0]), rotatex: () => new CSSRotate(1, 0, 0, a[0]), rotatey: () => new CSSRotate(0, 1, 0, a[0]), rotatez: () => new CSSRotate(0, 0, 1, a[0]), rotate3d: () => new CSSRotate(...a), skew: () => new CSSSkew(a[0], a[1] || new CSSUnitValue(0, 'deg')), skewx: () => new CSSSkewX(a[0]), skewy: () => new CSSSkewY(a[0]), perspective: () => new CSSPerspective(a[0]), matrix: () => new CSSMatrixComponent(new DOMMatrix(a.map(v => v.value))), matrix3d: () => new CSSMatrixComponent(new DOMMatrix(a.map(v => v.value)), { is2D: false }) };
+      if (!MAKE[n]) return null; try { out.push(MAKE[n]()); } catch (e) { return null; }
+    }
+    return out.length ? new CSSTransformValue(out) : null;
+  };
+  const LISTS = /^(background-(image|position|size|repeat|attachment|clip|origin|blend-mode)|mask-(image|position|size|repeat|clip|origin|composite|mode)|transition-(property|duration|delay|timing-function|behavior)|animation-(name|duration|delay|timing-function|direction|fill-mode|iteration-count|play-state|composition))$/;
+  const object = (name, text) => {
+    if (name.startsWith('--')) return new CSSUnparsedValue(pieces(text)); if (/(^|[^\w-])var\(/i.test(text)) return new CSSUnparsedValue(pieces(text));
+    if (name === 'transform' && text !== 'none') { const t = transformFrom(text); if (t) return t; } const n = numberFrom(text); if (n) return n;
+    if (/^-?[a-z_][\w-]*$/i.test(text) && !(/color$|^(fill|stroke)$/.test(name) && !/^(currentcolor|inherit|initial|unset|revert|revert-layer|auto|none|transparent)$/i.test(text))) return new CSSKeywordValue(text);
+    const v = plain(text); return /^url\(/i.test(text) ? Object.setPrototypeOf(v, CSSImageValue.prototype) : v;
+  };
+  const known = name => { name = String(name); if (!name.startsWith('--')) name = name.toLowerCase(); return name; };
+  const parsed = (C, name, text, what) => {
+    name = known(name); text = String(text).trim(); const isOwn = name.startsWith('--');
+    if (!isOwn && !$.supportsValue(name, 'inherit')) no(`Failed to execute '${what}' on 'CSSStyleValue': Invalid property name`); if (!isOwn && !$.supportsValue(name, text)) no(`Failed to execute '${what}' on 'CSSStyleValue': The value provided ('${text}') could not be parsed as a '${name}'.`);
+    return isOwn || !LISTS.test(name) || /var\(/.test(text) ? [object(name, text)] : parts(text).map(t => object(name, t));
+  };
+  // The values of a rule, of an attribute, or as they are computed.
+  const textOf = (m, name, what) => { name = known(name); if (!name.startsWith('--') && !$.supportsValue(name, 'inherit')) no(`Failed to execute '${what}' on 'StylePropertyMapReadOnly': Invalid propertyName: ${name}`); return [name, m[S]().getPropertyValue(name).trim()]; };
+  class StylePropertyMapReadOnly {
+    constructor() { illegal(); }
+    get(name) { need(arguments, 1); const [n, t] = textOf(this, name, 'get'); return t ? object(n, LISTS.test(n) && !/var\(/.test(t) ? parts(t)[0] : t) : undefined; }
+    getAll(name) { need(arguments, 1); const [n, t] = textOf(this, name, 'getAll'); return !t ? [] : LISTS.test(n) && !/var\(/.test(t) ? parts(t).map(x => object(n, x)) : [object(n, t)]; }
+    has(name) { need(arguments, 1); return textOf(this, name, 'has')[1] !== ''; }
+    get size() { return this[S]().length; }
+    entries() { return [...this[S]()].map(n => [n, this.getAll(n)]).values(); } keys() { return [...this[S]()].values(); } values() { return [...this[S]()].map(n => this.getAll(n)).values(); }
+    forEach(f, self = undefined) { need(arguments, 1); for (const [k, v] of this.entries()) f.call(self, v, k, this); }
+  }
+  hidden(StylePropertyMapReadOnly.prototype, Symbol.iterator, StylePropertyMapReadOnly.prototype.entries);
+  class StylePropertyMap extends StylePropertyMapReadOnly {
+    set(name, ...v) {
+      need(arguments, 2); name = known(name); const bad = m => no(`Failed to execute 'set' on 'StylePropertyMap': ${m}`), text = v.join(', '); if (!name.startsWith('--') && !$.supportsValue(name, 'inherit')) bad(`Invalid propertyName: ${name}`);
+      if (v.length > 1 && !LISTS.test(name)) bad('Invalid type for property'); if (!name.startsWith('--') && !$.supportsValue(name, text)) bad('Invalid type for property'); this[S]().setProperty(name, text);
+    }
+    append(name, ...v) { need(arguments, 2); name = known(name); if (!LISTS.test(name)) no("Failed to execute 'append' on 'StylePropertyMap': Property does not support multiple values"); this.set(name, ...this.getAll(name), ...v); }
+    delete(name) { need(arguments, 1); this[S]().removeProperty(known(name)); }
+    clear() { this[S]().cssText = ''; }
+  }
+  const mapOf = (C, style) => { const m = Object.create(C.prototype); hidden(m, S, style); return m; };
+  const all = { CSSStyleValue, CSSNumericValue, CSSUnitValue, CSSNumericArray, CSSMathValue, CSSMathSum, CSSMathProduct, CSSMathMin, CSSMathMax, CSSMathNegate, CSSMathInvert, CSSMathClamp, CSSKeywordValue, CSSVariableReferenceValue, CSSUnparsedValue, CSSImageValue, CSSTransformComponent, CSSTranslate, CSSRotate, CSSScale, CSSSkew, CSSSkewX, CSSSkewY, CSSPerspective, CSSMatrixComponent, CSSTransformValue, StylePropertyMapReadOnly, StylePropertyMap };
+  for (const k in all) tagged(all[k], k); return { ...all, mapOf };
+};
+if (!$.worker) {
+  const values = onDemand(valueKit, 'CSSStyleValue CSSNumericValue CSSUnitValue CSSNumericArray CSSMathValue CSSMathSum CSSMathProduct CSSMathMin CSSMathMax CSSMathNegate CSSMathInvert CSSMathClamp CSSKeywordValue CSSVariableReferenceValue CSSUnparsedValue CSSImageValue CSSTransformComponent CSSTranslate CSSRotate CSSScale CSSSkew CSSSkewX CSSSkewY CSSPerspective CSSMatrixComponent CSSTransformValue StylePropertyMapReadOnly StylePropertyMap'.split(' '));
+  Object.assign(Element.prototype, { computedStyleMap() { return cached(this, 'computedStyleMap', () => values('mapOf')(values('StylePropertyMapReadOnly'), () => getComputedStyle(this))); } });
+  for (const C of [HTMLElement, SVGElement]) getters(C.prototype, { attributeStyleMap() { return cached(this, 'attributeStyleMap', () => values('mapOf')(values('StylePropertyMap'), () => this.style)); } });
+  getters(CSSStyleRule.prototype, { styleMap() { return cached(this, 'styleMap', () => values('mapOf')(values('StylePropertyMap'), () => this.style)); } });
+  for (const u of 'number percent cap ch em ex ic lh rcap rch rem rex ric rlh vw vh vi vb vmin vmax svw svh svi svb svmin svmax lvw lvh lvi lvb lvmin lvmax dvw dvh dvi dvb dvmin dvmax cqw cqh cqi cqb cqmin cqmax cm mm Q in pt pc px deg grad rad turn s ms Hz kHz dpi dpcm dppx x fr'.split(' ')) window.CSS[u] = { [u](v) { need(arguments, 1); return new (values('CSSUnitValue'))(v, u); } }[u];
+}
+
 // ---- Workers ----
 
 // The world of a service worker.
@@ -6218,7 +6640,7 @@ for (const o of [navigator, screen]) {
 }
 if ($.worker) {
   // A worker has no document. What scripts may see of the rest is listed here.
-  const keep = new Set('Intl CryptoKey SubtleCrypto Cache CacheStorage caches ServiceWorker NavigationPreloadManager ServiceWorkerRegistration ServiceWorkerContainer AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' '));
+  const keep = new Set('TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory trustedTypes URLPattern Intl CryptoKey SubtleCrypto Cache CacheStorage caches ServiceWorker NavigationPreloadManager ServiceWorkerRegistration ServiceWorkerContainer AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' '));
   for (const k of Object.getOwnPropertyNames(window)) if (!$.before.has(k) && !keep.has(k) && !k.startsWith('IDB')) delete window[k];
   class WorkerGlobalScope extends EventTarget { constructor() { super(); illegal(); } }
   class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}

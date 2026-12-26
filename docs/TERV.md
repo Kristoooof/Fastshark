@@ -608,6 +608,17 @@ A Shortsok azért mennek hibátlanul, mert rövidebbek annál a kb. 60 másodper
   saját hangjai), WebCodecs, WebRTC, WebTransport.
 - **Még üres mögötte:** `FontFace` nem tölt be betűt, `document.fonts.check()` mindig igaz.
 
+### 9/p. Google-bejelentkezés és újabb szabványos részek – 0.12.9
+
+- **Bejelentkezés:** az e-mail-cím után a Google „nem biztonságos böngésző” üzenettel utasít vissza. A bejelentkező oldalon ugyanaz az
+  igazoló program fut, mint a YouTube-on: az automatizálás jeleit (nálunk nincsenek) és véletlen böngészőneveket keres. Az ok ezért
+  valószínűleg közös. A Google előírása szerint a böngésző a saját nevén mutatkozzon be, más böngészőnek ne adja ki magát.
+- **Új, működő részek:** Trusted Types (az `eval` is elfogadja; a CSP-beli kikényszerítés még nincs meg), URLPattern, CookieStore (a `change`
+  csak a lap saját módosításaira szól), CSS Typed OM. Csak akkor készülnek el, ha egy lap kéri őket. Hiányzó név: 447, ebből
+  189-et mindhárom nagy böngésző ismer.
+- **Görgethető magasság:** a negatív alsó margó és a belső margó most a szabvány szerint számít.
+- **Következik:** WebGL, Navigation API, SharedWorker, beszéd, WebCodecs, WebRTC, WebTransport.
+
 ### 9/j. Szkriptek gyorsítása: legfeljebb a Chromium idejének 1,5-szerese – folyamatban
 
 A felhasználó ötletei nyomán, a mostani futtatási munka után:

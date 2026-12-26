@@ -73,6 +73,9 @@ pub struct Fragment {
     pub ink: [f32; 4],
     /// Right and bottom end of the contents, for scrolling.
     pub content: (f32, f32),
+    /// Bottom end of what lies in the usual order, with its margin and the
+    /// padding below.
+    pub flow: f32,
     /// Something in it changes what lies below, and needs all of that for it.
     pub glass: bool,
     /// Something in it looks different wherever the page is scrolled to.
@@ -157,6 +160,7 @@ impl Fragment {
             children,
             ink,
             content,
+            flow: 0.0,
             glass,
             still,
             sticks,
@@ -194,13 +198,13 @@ impl Fragment {
     }
 
     pub fn scroll_range(&self) -> (f32, f32) {
-        let (b, p) = (self.style.borders(), &self.style.padding);
-        let (mut x, mut y) = (0.0f32, 0.0f32);
+        let b = self.style.borders();
+        let (mut x, mut y) = (0.0f32, self.flow);
         for c in &self.children {
             let e = c.frag.end();
             (x, y) = (x.max(c.x + e.0), y.max(c.y + e.1));
         }
-        let room = (self.w - b[1], self.h - b[2] - p[2].resolve(self.w));
+        let room = (self.w - b[1], self.h - b[2]);
         ((x - room.0).max(0.0), (y - room.1).max(0.0))
     }
 
@@ -1114,6 +1118,13 @@ impl<'a> Ctx<'a> {
             inner.height = inner.height.max(self.floats.borrow().bottom(Clear::Both));
         }
         let auto_h = inner.height + e.vertical();
+        let lowest = match &b.kind {
+            BoxKind::Grid(_) | BoxKind::Flex(_) => {
+                let end = |c: &Child| c.y + c.frag.h + c.frag.style.margin[2].resolve(Some(cw)).unwrap_or(0.0);
+                inner.children.iter().map(end).fold(0.0, f32::max)
+            }
+            _ => inner.height,
+        };
         let h = match space.forced_h {
             Some(h) => h.max(e.vertical()),
             None => {
@@ -1201,10 +1212,11 @@ impl<'a> Ctx<'a> {
         if leaks {
             pending.iter_mut().for_each(|p| (p.fade, p.over) = (p.fade * s.opacity, Some(s.z())));
         }
+        let flow = lowest + dy + e.padding[2];
         let through = inner.through && h == 0.0 && !b.is_formatting_root();
         let kind = if b.anonymous { FragmentKind::Anonymous } else { FragmentKind::Box };
         Out {
-            frag: Arc::new(Fragment { leaks, ..Fragment::new(b.node, s, w, h, kind, inner.children) }),
+            frag: Arc::new(Fragment { leaks, flow, ..Fragment::new(b.node, s, w, h, kind, inner.children) }),
             top: Margin::new(e.margin[0]).join(inner.top),
             bottom: Margin::new(e.margin[2]).join(inner.bottom),
             through,

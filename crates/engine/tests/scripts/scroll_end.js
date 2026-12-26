@@ -1,0 +1,8 @@
+// How far boxes can be scrolled: margins and padding at the end count for what lies in the usual order only.
+document.head.insertAdjacentHTML('beforeend', '<style>.s{overflow:auto;width:200px;height:100px;padding:10px 10px 30px;position:relative}.c{height:90px}</style>');
+const box = (style, inside) => { const e = document.createElement('div'); e.className = 's'; e.style.cssText = style; e.innerHTML = inside; document.body.append(e); const h = e.scrollHeight; e.remove(); return h; }, c = s => `<div class=c style="${s}"></div>`;
+for (const [name, style, inside] of [
+  ['plain', '', c('')], ['margin above zero', '', c('margin-bottom:25px')], ['margin below zero', '', c('margin-bottom:-20px')], ['through other boxes', 'height:auto;min-height:100px', `<div><div>${c('height:132px;margin-bottom:-32px')}</div></div>`], ['larger than the box', 'padding:0', c('height:120px;margin-bottom:-40px')],
+  ['row', 'display:flex', c('width:20px;margin-bottom:-20px')], ['column', 'display:flex;flex-direction:column', c('flex:none;margin-bottom:15px')], ['grid', 'display:grid', c('margin-bottom:15px')], ['middle of a row', 'display:flex;align-items:center', c('width:20px;height:150px')],
+  ['somewhere else', '', c('height:20px') + c('position:absolute;top:0;height:120px;width:9px')], ['out of a child', '', `<div style="height:20px">${c('height:150px')}</div>`], ['float', '', c('float:left;width:9px;height:95px;margin-bottom:12px')], ['moved', '', c('position:relative;top:40px')], ['padding of a child', '', `<div style="padding-bottom:9px;margin-bottom:9px">${c('')}</div>`], ['hidden', 'overflow:hidden', c('margin-bottom:25px')],
+]) check(name, () => box(style, inside));

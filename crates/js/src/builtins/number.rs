@@ -541,7 +541,7 @@ fn unescape(vm: &mut Vm, c: Call) -> Res {
 
 /// Always outside of functions: code cannot see the variables around it.
 fn eval(vm: &mut Vm, c: Call) -> Res {
-    let v = vm.arg(c, 0);
+    let v = vm.code_text(vm.arg(c, 0));
     let Value::Str(s) = &v else { return Ok(v) };
     let source = crate::code::Source::new("eval", &s.to_source());
     vm.indirect_eval(&source)

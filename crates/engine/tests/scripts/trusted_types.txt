@@ -1,0 +1,7 @@
+kinds = ["[object TrustedTypePolicyFactory]","[object TrustedTypePolicy]","mine","[object TrustedHTML]","<b>x","[\"1\"]",true,0]
+what is what = [true,false,false,true,false,"","",null]
+mistakes = ["TypeError","TypeError: Failed to execute 'createHTML' on 'TrustedTypePolicy': Policy a's TrustedTypePolicyOptions did not specify a 'createHTML' member.","TypeError: Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Failed to read the 'createHTML' property from 'TrustedTypePolicyOptions': The given value is not a function.","TypeError"]
+eval = [2,"undefined",3,"object",7]
+in the page = ["<i>a</i><b>c</b>","data:,1",5,"<p>q</p>","u"]
+where = ["TrustedScriptURL","TrustedScript","TrustedHTML",null,"TrustedHTML","TrustedScript",null]
+standard = [true,"TypeError"]

@@ -892,3 +892,23 @@ fn timing() {
 fn browser_types() {
     compare("browser_types");
 }
+
+#[test]
+fn scroll_end() {
+    compare("scroll_end");
+}
+
+#[test]
+fn trusted_types() {
+    compare("trusted_types");
+}
+
+#[test]
+fn url_pattern() {
+    compare("url_pattern");
+}
+
+#[test]
+fn typed_om() {
+    compare("typed_om");
+}
