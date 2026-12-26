@@ -125,6 +125,11 @@ impl World {
 
     fn collect_for(&mut self, root: NodeId, what: &What) -> Vec<NodeId> {
         let doc = self.doc();
+        // Most elements have quite another name, and to find out exactly what
+        // they are called takes much longer.
+        let may_be = |n: NodeId, name: &str| {
+            doc.is_element(n) && (doc.odd(n).is_some() || doc.tag(n).is_some_and(|t| t.eq_ignore_ascii_case(name)))
+        };
         match what {
             What::Nodes => doc.children(root).collect(),
             What::Elements => doc.children(root).filter(|n| doc.is_element(*n)).collect(),
@@ -136,7 +141,7 @@ impl World {
                     let own = self.qualified(*n);
                     if html && matches!(self.ns(*n), Ns::Html) { own == small } else { own == **name }
                 };
-                doc.descendants(root).filter(|n| doc.is_element(*n) && is_it(n)).collect()
+                doc.descendants(root).filter(|n| may_be(*n, &small) && is_it(n)).collect()
             }
             What::Named(Some(ns), name) => {
                 let is_it = |n: &NodeId| {
@@ -145,7 +150,7 @@ impl World {
                     (&**name == "*" || local == &**name)
                         && (&**ns == "*" || names::uri(&self.ns(*n)).unwrap_or_default() == &**ns)
                 };
-                doc.descendants(root).filter(|n| doc.is_element(*n) && is_it(n)).collect()
+                doc.descendants(root).filter(|n| (&**name == "*" || may_be(*n, name)) && is_it(n)).collect()
             }
             What::Tag(tag) => {
                 let f = Finder::new(doc, Mark::Tag(tag));

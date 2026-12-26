@@ -1792,15 +1792,15 @@ impl Now {
                 return Leave;
             }
             let first = c.upper();
-            let this = if l.code.kind == FunctionKind::DerivedConstructor {
-                Value::Empty
+            // Each is written at once, see `Value::put`.
+            if l.code.kind == FunctionKind::DerivedConstructor {
+                Value::Empty.put(at.add(1));
             } else {
                 self.store();
                 let Ok(this) = vm.make_this(target) else { return Leave };
-                Value::Obj(this)
-            };
+                Value::Obj(this).put(at.add(1));
+            }
             Value::Obj(f).put(at);
-            this.put(at.add(1));
             let then = self.enter(f, l, first, at, argc);
             if let Some(frame) = vm.frames.last_mut() {
                 frame.new_target = Some(target);
@@ -2515,10 +2515,18 @@ impl Now {
             if frame.args.is_some() {
                 return Go(if has_value { by_op::end_args_with } else { by_op::end_args });
             }
-            if frame.new_target.is_some() {
-                return Go(if has_value { by_op::end_new_with } else { by_op::end_new });
+            let is_last = n <= vm.quick.stop + 1 || n < 2;
+            let is_new = frame.new_target.is_some();
+            // An object is the result, as of any other function.
+            if is_new && !(has_value && !is_last && matches!(self.top(1), Value::Obj(_))) {
+                if has_value {
+                    return Go(by_op::end_new_with);
+                }
+                if is_last || self.code().code.kind == FunctionKind::DerivedConstructor {
+                    return Go(by_op::end_new);
+                }
             }
-            if n <= vm.quick.stop + 1 || n < 2 {
+            if is_last {
                 return Go(if has_value { by_op::finish_with } else { by_op::finish });
             }
             let caller = &vm.frames[n - 2];
@@ -2532,6 +2540,9 @@ impl Now {
             }
             if has_value {
                 Value::move_to(from, to);
+            } else if is_new {
+                // It is an object, and stays where it was until now.
+                Value::move_to(to.add(1), to);
             } else {
                 Value::Undefined.put(to);
             }

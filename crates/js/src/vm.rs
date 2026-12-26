@@ -1072,7 +1072,12 @@ impl Vm {
         if let Some(caller) = self.frames.last_mut() {
             caller.pc = self.pc;
         }
-        self.frames.push(Frame { code: linked, function: f, pc: 0, base, new_target, args: None, generator: None });
+        Frame::push_plain(&mut self.frames, linked, f, base);
+        if new_target.is_some()
+            && let Some(frame) = self.frames.last_mut()
+        {
+            frame.new_target = new_target;
+        }
         (self.pc, self.base) = (0, base);
         Ok(())
     }
