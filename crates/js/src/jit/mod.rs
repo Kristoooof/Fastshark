@@ -270,6 +270,7 @@ impl Linked {
     fn forget_machine(&self) -> Option<Rc<Machine>> {
         self.next.set(0);
         self.heat.entry.set(0);
+        self.is_ready.set(false);
         self.heat.machine.borrow_mut().take()
     }
 }
@@ -479,6 +480,7 @@ impl Vm {
                 if m.entries.first() == Some(&0) {
                     heat.room.set(m.room * 16);
                     heat.entry.set(m.code.start() as usize);
+                    linked.is_ready.set(true);
                 }
                 m
             }

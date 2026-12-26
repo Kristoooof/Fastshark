@@ -1364,7 +1364,7 @@ impl Now {
                 return self.run_native(g, at, 0);
             };
             let Some(l) = c.linked() else { return Leave };
-            let (first, o) = (c.captures.as_ptr().cast(), Value::Obj(o));
+            let (first, o) = (c.upper(), Value::Obj(o));
             if !l.plain || !self.may_enter(&l, at, &o) {
                 return Leave;
             }
@@ -1484,7 +1484,7 @@ impl Now {
                     if !l.plain || !self.may_enter(&l, at, &*at) {
                         return Leave;
                     }
-                    Some((l, c.captures.as_ptr().cast()))
+                    Some((l, c.upper()))
                 }
                 _ if self.may_run_native(f, &*at, &*at.add(1)) => None,
                 _ => return Leave,
@@ -1772,7 +1772,7 @@ impl Now {
             if !l.makes || l.has_rest || !self.may_run(&l, at) {
                 return Leave;
             }
-            let first = c.captures.as_ptr().cast();
+            let first = c.upper();
             let this = if l.code.kind == FunctionKind::DerivedConstructor {
                 Value::Empty
             } else {
@@ -2026,14 +2026,14 @@ impl Now {
             if !l.plain {
                 return Go(by_op::call_rest);
             }
-            if l.heat.entry.get() != 0 {
+            if l.is_ready.get() {
                 return Go(by_op::call_machine);
             }
             if !self.may_enter(&l, at, &*at.add(1)) {
                 return Leave;
             }
             self.note_call(f);
-            self.enter(f, l, c.captures.as_ptr().cast(), at, argc)
+            self.enter(f, l, c.upper(), at, argc)
         }
     }
 
@@ -2055,7 +2055,7 @@ impl Now {
                     if !l.plain || !self.may_enter(&l, self.sp.add(more), &b.this) {
                         return Leave;
                     }
-                    Some((l, c.captures.as_ptr().cast()))
+                    Some((l, c.upper()))
                 }
                 _ if self.may_run_native(
                     target,
@@ -2104,7 +2104,7 @@ impl Now {
             }
             self.note_call(f);
             let caller = *self;
-            self.enter(f, l, c.captures.as_ptr().cast(), at, argc);
+            self.enter(f, l, c.upper(), at, argc);
             self.run_ready(caller)
         }
     }
@@ -2157,7 +2157,7 @@ impl Now {
             let vm = self.vm();
             let Kind::Function(c) = vm.heap.kind(f) else { return Leave };
             let Some(l) = c.linked() else { return Leave };
-            let first = c.captures.as_ptr().cast();
+            let first = c.upper();
             if l.sees_args {
                 if !self.may_enter(&l, at, &*at.add(1)) {
                     return Leave;
@@ -2283,7 +2283,7 @@ impl Now {
             }
             vm.base = self.base.offset_from(vm.stack.as_ptr()) as usize;
             Frame::push_plain(&mut vm.frames, l, f, vm.base);
-            (self.linked, self.upper, self.ip) = (&raw const *l, first, l.first);
+            (self.linked, self.upper, self.ip) = (&raw const *l, first, l.ops.add(l.first as usize));
             Stay
         }
     }
@@ -2349,7 +2349,7 @@ impl Now {
                     if !fits || !self.may_enter(&l, self.sp.add(argc), &*this) {
                         return Leave;
                     }
-                    Some((l, c.captures.as_ptr().cast()))
+                    Some((l, c.upper()))
                 }
                 _ if self.may_run_native(f, &*this, items.first().unwrap_or(&Value::Null)) => None,
                 _ => return Leave,
@@ -2469,7 +2469,7 @@ impl Now {
             self.note_call(f);
             std::ptr::copy(at.add(1), at, argc + 1);
             self.sp = self.sp.sub(1);
-            self.enter(g, l, c.captures.as_ptr().cast(), at, argc - 1)
+            self.enter(g, l, c.upper(), at, argc - 1)
         }
     }
 
@@ -2520,7 +2520,7 @@ impl Now {
             let (pc, code) = (caller.pc, caller.code);
             vm.base = caller.base;
             self.base = vm.stack.as_mut_ptr().add(vm.base);
-            (self.linked, self.upper) = (&raw const *code, c.captures.as_ptr().cast());
+            (self.linked, self.upper) = (&raw const *code, c.upper());
             // It has nothing that needs dropping.
             vm.frames.set_len(n - 1);
             // The call comes just before.

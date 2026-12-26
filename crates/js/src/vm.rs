@@ -810,7 +810,7 @@ impl Vm {
     /// Where the running function finds the variables of outer ones.
     pub(crate) fn captures_ptr(&self) -> *const u32 {
         match self.frames.last().map(|f| self.heap.kind(f.function)) {
-            Some(Kind::Function(c)) => c.captures.as_ptr().cast(),
+            Some(Kind::Function(c)) => c.upper(),
             _ => std::ptr::null(),
         }
     }
@@ -1372,22 +1372,24 @@ impl Vm {
         let prepares =
             !(code.specials.is_empty() && code.boxed.is_empty() && code.mapped.is_empty()) || code.module.is_some();
         let plain = !(code.is_async || code.is_generator || code.wants_arguments);
-        let simple = plain && matches!(code.kind, FunctionKind::Normal | FunctionKind::Arrow | FunctionKind::Method);
+        let is_short = code.params <= u32::from(u16::MAX);
+        let simple =
+            plain && is_short && matches!(code.kind, FunctionKind::Normal | FunctionKind::Arrow | FunctionKind::Method);
         Rc::new(Linked {
             ops: code.ops.as_ptr(),
-            // SAFETY: there is one that returns after it.
-            first: unsafe { code.ops.as_ptr().add(usize::from(!prepares && code.ops.first() == Some(&Op::Prologue))) },
+            first: u8::from(!prepares && code.ops.first() == Some(&Op::Prologue)),
             places,
             consts: consts.collect(),
-            params: code.params,
+            params: code.params as u16,
             locals: code.locals,
             realm: self.realm,
             count: Cell::new(0),
             next: Cell::new(self.limits.hot / 10),
-            plain: (simple || plain && matches!(code.kind, FunctionKind::Getter | FunctionKind::Setter))
+            plain: (simple || plain && is_short && matches!(code.kind, FunctionKind::Getter | FunctionKind::Setter))
                 && code.rest.is_none(),
             simple,
             makes: plain
+                && is_short
                 && matches!(
                     code.kind,
                     FunctionKind::Normal | FunctionKind::Constructor | FunctionKind::DerivedConstructor
@@ -1395,11 +1397,13 @@ impl Vm {
             loose: !code.strict && code.kind != FunctionKind::Arrow,
             has_rest: code.rest.is_some(),
             sees_args: code.wants_arguments
+                && is_short
                 && !(code.is_async || code.is_generator || code.rest.is_some())
                 && matches!(code.kind, FunctionKind::Normal | FunctionKind::Method),
             prepares,
             strict: code.strict,
             is_warm: Cell::new(false),
+            is_ready: Cell::new(false),
             code: code.clone(),
             children: code.children.iter().map(|_| OnceCell::new()).collect(),
             templates: Default::default(),
@@ -1450,7 +1454,7 @@ impl Vm {
             (false, true) => Proto::GeneratorFunction,
             (true, true) => Proto::AsyncGeneratorFunction,
         };
-        let f = self.make_with(p, || Kind::Function(f));
+        let f = self.make_with(p, || Kind::Function(f.into()));
         self.heap.get_mut(f).lazy = true;
         self.keep(Value::Obj(f));
         f
@@ -1680,7 +1684,7 @@ impl Vm {
             if l.loose && !matches!(c.this, Value::Obj(_)) {
                 c.this = Value::Obj(self.global);
             }
-            c.plain = Some((*o, l, f.captures.as_ptr().cast()));
+            c.plain = Some((*o, l, f.upper()));
         }
         let r = work(self, &mut c);
         self.end_calls(&mut c);
@@ -1699,7 +1703,7 @@ impl Vm {
     pub fn call_next(&mut self, c: &mut Calls, args: &[Value]) -> Res {
         if let Some((f, linked, captures)) = c.plain
             && c.frame.is_none()
-            && linked.heat.entry.get() == 0
+            && !linked.is_ready.get()
             && self.may_go_on()
             && linked.beat_quietly()
         {
@@ -1835,8 +1839,8 @@ impl Vm {
         let at = self.stack.len() - argc - 2;
         let Value::Obj(f) = self.stack[at] else { return None };
         let Kind::Function(c) = self.heap.kind(f) else { return None };
-        let l = c.linked().filter(|l| l.plain && l.heat.entry.get() == 0 && l.realm == self.realm)?;
-        let mut captures = c.captures.as_ptr().cast();
+        let l = c.linked().filter(|l| l.plain && !l.is_ready.get() && l.realm == self.realm)?;
+        let mut captures = c.upper();
         if !l.suits(&self.stack[at + 1]) || !self.may_go_on() || !l.beat_quietly() {
             return None;
         }

@@ -55,11 +55,8 @@ pub struct Named {
 #[repr(C, align(64))]
 pub struct Linked {
     pub ops: *const crate::code::Op,
-    /// The first one that does something.
-    pub first: *const crate::code::Op,
     pub places: Box<[Named]>,
     pub consts: Box<[Value]>,
-    pub params: u32,
     pub locals: u32,
     pub realm: u32,
     /// How often it ran.
@@ -67,15 +64,21 @@ pub struct Linked {
     /// How often it has to run until something changes: there might be machine
     /// code, or it should be made.
     pub next: Cell<u32>,
+    /// Of a function with more of them, nothing is `simple`.
+    pub params: u16,
+    /// The first instruction that does something.
+    pub first: u8,
     /// A call needs nothing but its arguments and a frame.
     pub plain: bool,
     /// `this` always becomes an object.
     pub loose: bool,
-    /// Something has to be done before the first instruction.
-    pub prepares: bool,
     /// The interpreter takes notes in `heat`.
     pub is_warm: Cell<bool>,
+    /// There is machine code that starts at the beginning.
+    pub is_ready: Cell<bool>,
     // From here on what is needed less often.
+    /// Something has to be done before the first instruction.
+    pub prepares: bool,
     /// The same as `plain`, but there may be a list of further arguments, and
     /// it is not behind a property.
     pub simple: bool,
@@ -95,6 +98,9 @@ pub struct Linked {
     /// What machine code there is.
     pub heat: crate::jit::Heat,
 }
+
+/// All that a call looks at comes at once.
+const _: () = assert!(std::mem::offset_of!(Linked, prepares) <= 64);
 
 /// The code of a function that is running. The function is on the stack or in
 /// its frame all the time, and keeps the code alive.
@@ -166,15 +172,51 @@ impl std::ops::Deref for Captures {
 
 pub struct Closure {
     pub code: Rc<Unlinked>,
-    /// The way to `code.linked` for calls, null before the first one.
-    linked: Cell<*const Linked>,
     pub captures: Captures,
     pub home: Option<Obj>,
     /// Initializes the fields of new objects of this class.
     pub fields: Option<Obj>,
 }
 
-impl Closure {
+/// A closure, and before it what every call needs. That way nobody has to wait
+/// for the closure itself.
+pub struct Function {
+    /// The way to `code.linked` for calls, null before the first one.
+    linked: Cell<*const Linked>,
+    first: *const CellId,
+    closure: Box<Closure>,
+}
+
+impl std::ops::Deref for Function {
+    type Target = Closure;
+    #[inline(always)]
+    fn deref(&self) -> &Closure {
+        &self.closure
+    }
+}
+
+impl std::ops::DerefMut for Function {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Closure {
+        &mut self.closure
+    }
+}
+
+impl From<Box<Closure>> for Function {
+    #[inline(always)]
+    fn from(closure: Box<Closure>) -> Function {
+        let linked = Cell::new(closure.code.linked.get().map_or(std::ptr::null(), Rc::as_ptr));
+        Function { linked, first: closure.captures.first, closure }
+    }
+}
+
+impl Function {
+    /// The first of the variables that it has taken along.
+    #[inline(always)]
+    pub fn upper(&self) -> *const u32 {
+        self.first.cast()
+    }
+
     /// The code, if it is ready to run.
     #[inline(always)]
     pub fn linked(&self) -> Option<CodeRef> {
@@ -190,7 +232,9 @@ impl Closure {
         self.linked.set(Rc::as_ptr(l));
         Some(CodeRef::of(l))
     }
+}
 
+impl Closure {
     /// A function with `count` variables, each of which `get` finds.
     #[inline(always)]
     pub fn new(code: Rc<Unlinked>, count: usize, mut get: impl FnMut(usize) -> CellId) -> Box<Closure> {
@@ -199,8 +243,6 @@ impl Closure {
         // SAFETY: every field is written, right where it stays. Copying parts
         // of it around would take longer than all the rest.
         unsafe {
-            let linked = code.linked.get().map_or(std::ptr::null(), Rc::as_ptr);
-            (&raw mut (*to).linked).write(Cell::new(linked));
             (&raw mut (*to).code).write(code);
             (&raw mut (*to).home).write(None);
             (&raw mut (*to).fields).write(None);
@@ -229,7 +271,7 @@ impl Closure {
         let code = Rc::new(Unlinked { code: empty, realm: 0, module: None, linked: OnceCell::new() });
         let c = Closure::new(code, 0, |_| CellId(0));
         let address = std::ptr::from_ref(&*c) as u64;
-        let kind = Kind::Function(c);
+        let kind = Kind::Function(c.into());
         let words = crate::jit::words::<Kind, 4>(&kind);
         let at = words.iter().position(|w| *w == address)?;
         Some((words[0] as u8, at as i32 * 8))
@@ -666,7 +708,7 @@ pub enum Kind {
     /// Elements; everything else is a property.
     Array(Vec<Value>),
     Arguments(Vec<Value>),
-    Function(Box<Closure>),
+    Function(Function),
     Native(Box<NativeFunction>),
     Bound(Box<Bound>),
     Error,
