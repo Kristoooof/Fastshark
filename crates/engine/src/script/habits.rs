@@ -7,6 +7,7 @@ use crate::fast::{FastHasher, HashMap};
 use crate::store::Site;
 use crate::{Engine, STACK_SIZE};
 use fastshark_js::code::Code;
+use std::collections::VecDeque;
 use std::hash::Hasher;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -14,10 +15,13 @@ use std::time::Duration;
 const FILE: &str = "habits";
 const MAGIC: &[u8; 4] = b"FSh1";
 /// Smaller scripts are not worth it.
-const MIN_LENGTH: usize = 30_000;
+const MIN_LENGTH: usize = 1_000;
 const MAX_FUNCTIONS: usize = 30_000;
-const MAX_SCRIPTS: usize = 60;
-const MAX_FILE: usize = 1 << 20;
+/// Some sites are made of hundreds of small ones.
+const MAX_SCRIPTS: usize = 1000;
+const MAX_FILE: usize = 2 << 20;
+/// Threads that compile in advance.
+const HELPERS: usize = 2;
 
 type Known = Vec<(u64, Vec<u32>)>;
 
@@ -28,7 +32,11 @@ pub struct Habits {
     known: Mutex<HashMap<String, Arc<Known>>>,
     /// Scripts in use, for origins that somebody watches.
     watched: Mutex<HashMap<String, Vec<Weak<Code>>>>,
+    /// What is to be done in advance, and how many threads are at it.
+    work: Mutex<(VecDeque<Work>, usize)>,
 }
+
+type Work = Box<dyn FnOnce() + Send>;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -47,6 +55,32 @@ fn is_large(code: &Code) -> bool {
 }
 
 impl Habits {
+    /// Does something on another thread, after what was there before.
+    fn later(site: &Arc<Site>, work: Work) {
+        let mut all = lock(&site.habits.work);
+        all.0.push_back(work);
+        if all.1 >= HELPERS {
+            return;
+        }
+        all.1 += 1;
+        drop(all);
+        let mine = site.clone();
+        let run = move || {
+            loop {
+                let mut all = lock(&mine.habits.work);
+                let Some(work) = all.0.pop_front() else {
+                    all.1 -= 1;
+                    return;
+                };
+                drop(all);
+                work();
+            }
+        };
+        if std::thread::Builder::new().name("prepare".into()).stack_size(STACK_SIZE).spawn(run).is_err() {
+            lock(&site.habits.work).1 -= 1;
+        }
+    }
+
     fn of(&self, engine: &Engine, origin: &str) -> Arc<Known> {
         let mut all = lock(&self.known);
         if let Some(k) = all.get(origin) {
@@ -71,8 +105,9 @@ impl Habits {
 pub fn prepare(engine: &Engine, site: &Arc<Site>, origin: String, code: &Arc<Code>) {
     let Some(engine) = engine.me().filter(|_| is_large(code)) else { return };
     watch(&engine, site, &origin, code);
-    let (site, code) = (site.clone(), Arc::downgrade(code));
+    let (of, code) = (Arc::downgrade(site), Arc::downgrade(code));
     let work = move || {
+        let Some(site) = of.upgrade() else { return };
         let known = site.habits.of(&engine, &origin);
         let Some(code) = code.upgrade().filter(|_| !known.is_empty()) else { return };
         let n = number_of(&code);
@@ -81,7 +116,7 @@ pub fn prepare(engine: &Engine, site: &Arc<Site>, origin: String, code: &Arc<Cod
             code.prepare(starts, || Arc::strong_count(&code) > 1);
         }
     };
-    let _ = std::thread::Builder::new().name("prepare".into()).stack_size(STACK_SIZE).spawn(work);
+    Habits::later(site, Box::new(work));
 }
 
 /// Looks after a while, and once more later, what the scripts of an origin
@@ -100,7 +135,7 @@ fn watch(engine: &Arc<Engine>, site: &Arc<Site>, origin: &str, code: &Arc<Code>)
     }
     let (engine, site, origin) = (Arc::downgrade(engine), Arc::downgrade(site), origin.to_string());
     let work = move || {
-        for wait in [8, 50] {
+        for wait in [4, 12, 45] {
             std::thread::sleep(Duration::from_secs(wait));
             let (Some(engine), Some(site)) = (engine.upgrade(), site.upgrade()) else { return };
             learn(&engine, &site, &origin);
