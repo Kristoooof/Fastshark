@@ -572,10 +572,12 @@ A Shortsok azért mennek hibátlanul, mert rövidebbek annál a kb. 60 másodper
 - **Steam nagy ablakban:** a 0.12.5 mérése 1180-as ablakban készült; 1920 × 1000-ben görgetéskor 300–450 ms-os megakadások
   maradtak. A nagy, elmosott és kevert háttér képe minden új elrendezésnél érvényét vesztette, és egy szálon készült újra, ráadásul
   2,7-szer akkorában. Most tartalom szerint hasonlítjuk össze (`is_same_picture`), több szálon készül, a maszkolt doboz képe pedig a
-  dobozig tart. A leghosszabb rajz 451 helyett 47 ms. **Méréshez mindig nagy ablakot is használj.** (Az `akad.sh` ~250 ms-os szünetei a
+  dobozig tart. A leghosszabb rajz 451 ms helyett két mérésben 47–50 ms, egy harmadikban
+  egyszer 143 ms (a háttér egyszeri újraépítése, oka nyitott). **Méréshez mindig nagy ablakot is használj.** (Az `akad.sh` ~250 ms-os szünetei a
   mérőszkript kattintásai közti idő, nem megakadás.) A görgő egy lépésben ugrik 90 képpontot; a Chromium ezt simán végigviszi.
-- **YouTube:** a lejátszó 24 helyben ellenőrizhető tulajdonsága (puffer, kvóta, kodekváltás, `waiting`, Range, óra, titkosítás, iframe,
-  WebAssembly, IndexedDB) a Chromiuméval egyezik, a leállás oka tehát nem ott van. A naplóban a kiszolgáló 58-as része `08 03 10 0a`:
+- **YouTube:** a lejátszó 24 helyben ellenőrizhető tulajdonságából 23 (puffer, kvóta, kodekváltás, `waiting`, Range, óra, titkosítás, iframe,
+  WebAssembly, IndexedDB) a Chromiuméval egyezik (a `mediaCapabilities` nálunk igent mond a VP9-re, a próba-Chromiumban nem), így a leállás oka
+  valószínűleg nem ott van. A naplóban a kiszolgáló 58-as része `08 03 10 0a`:
   elutasította az igazolást.
 - **Nyitott eltérés:** idegen `this`-szel hívott DOM-függvény a Chromiumban mindig `TypeError`; nálunk 2756-ból 807 nem dob hibát.
   A javítás (a hívás elején a prototípuslánc ellenőrzése) minden DOM-hívást érint, ezért előbb a költségét kell megmérni.
