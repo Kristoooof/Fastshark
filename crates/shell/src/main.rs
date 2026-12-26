@@ -44,7 +44,8 @@ Használat:
 Kapcsolók:
   --width N, --height N    az oldal mérete CSS-képpontban (1280 × 800)
   --scale N                képpontsűrűség (1)
-  --profile MAPPA          a sütik, könyvjelzők és a gyorsítótár helye
+  --profile MAPPA          a sütik, könyvjelzők és a gyorsítótár helye; enélkül a program melletti
+                           fastshark-adatok mappa, ha van ilyen
   --isolate                méréskor minden fül külön folyamat, és nem osztoznak semmin
   --console                kiírja, amit az oldal szkriptjei üzennek
   --no-js                  szkriptek nélkül

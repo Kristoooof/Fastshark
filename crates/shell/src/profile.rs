@@ -57,8 +57,11 @@ const TABS: &str = "tabs.txt";
 const MOST_TABS: usize = 200;
 
 impl Profile {
+    /// The folder with this name next to the program, if there is one: then all
+    /// of it can be carried around. Otherwise the usual place of the system.
     pub fn default_dir() -> Option<PathBuf> {
-        Some(dirs::data_local_dir()?.join("Fastshark"))
+        let beside = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("fastshark-adatok")));
+        beside.filter(|d| d.is_dir()).or_else(|| Some(dirs::data_local_dir()?.join("Fastshark")))
     }
 
     pub fn open(dir: PathBuf, engine: &mut Engine) -> Result<Profile, String> {
