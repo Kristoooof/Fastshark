@@ -25,7 +25,7 @@ fn colors() {
 
 #[test]
 fn calc() {
-    let u = UnitContext { em: 10.0, rem: 16.0, vw: 1000.0, vh: 500.0 };
+    let u = UnitContext::new(10.0, 16.0, 1000.0, 500.0);
     let get = |s: &str| length(&parse_values(s)[0]).map(|c| c.compute(&u));
     assert_eq!(get("calc(100% - 2 * 1em)"), Some(Lp::Linear { px: -20.0, pct: 100.0 }));
     assert_eq!(get("calc((10px + 5px) / 3)"), Some(Lp::px(5.0)));
@@ -151,7 +151,7 @@ fn hostile_css_does_not_panic() {
 fn backgrounds() {
     use super::background::*;
     let layers = |css: &str| {
-        let u = UnitContext { em: 10.0, rem: 16.0, vw: 1000.0, vh: 500.0 };
+        let u = UnitContext::new(10.0, 16.0, 1000.0, 500.0);
         let mut l = Layers::default();
         for p in super::sheet::parse_declarations(css) {
             if let Property::Layers { part, .. } = &p.property {

@@ -440,7 +440,7 @@ mod tests {
 
     #[test]
     fn matrices() {
-        let u = UnitContext { em: 16.0, rem: 16.0, vw: 0.0, vh: 0.0 };
+        let u = UnitContext::new(16.0, 16.0, 0.0, 0.0);
         let matrix = |css: &str| {
             let mut t = Transform::default();
             t.apply(&TransformPart::List(transform(&words(&parse_values(css))).expect("valid")), &u);

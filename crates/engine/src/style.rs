@@ -1338,10 +1338,17 @@ pub fn hidden_styles(
     }
 }
 
-fn same(parent: &Arc<ComputedStyle>, m: &Matches, pseudo: Option<Pseudo>) -> Same {
+fn same(parent: &Arc<ComputedStyle>, m: &Matches, pseudo: Option<Pseudo>, room: (f32, f32)) -> Same {
     let kind = pseudo.map_or(0, |p| 1 + p as u32);
     // Between both lists, so that rule numbers cannot be confused.
-    let between = Match { context: 0, layer: 0, specificity: u32::MAX, order: 0, sheet: u32::MAX, rule: kind };
+    let between = Match {
+        context: 0,
+        layer: 0,
+        specificity: room.0.to_bits(),
+        order: room.1.to_bits(),
+        sheet: u32::MAX,
+        rule: kind,
+    };
     let all = m.ua.iter().chain([&between]).chain(&m.author).copied().collect();
     (Arc::as_ptr(parent) as usize, all)
 }
@@ -1421,7 +1428,7 @@ impl<'a> Cascade<'a> {
             None::<Arc<Keyframes>>
         };
         let (vw, vh) = (self.viewport.width, self.viewport.height);
-        let u = UnitContext { em: base.font_size, rem: self.rem, vw, vh };
+        let u = UnitContext::new(base.font_size, self.rem, vw, vh);
         match animator {
             Some(a) => a.style(key, base, parent, old, &find, u),
             None => motion::at_rest(base, parent, &find, u),
@@ -1462,6 +1469,19 @@ impl<'a> Cascade<'a> {
     fn fits(&self, sheet: &Stylesheet, rule: &Rule, id: NodeId) -> bool {
         let up = std::iter::successors(self.flat.parent(self.doc, id), |n| self.flat.parent(self.doc, *n));
         sheet.is_contained(rule, up.filter_map(|n| self.state.rooms.get(&n)))
+    }
+
+    /// Size of the container around an element, for each direction the nearest
+    /// one that can tell.
+    fn room(&self, id: NodeId) -> (f32, f32) {
+        let window = (self.viewport.width, self.viewport.height);
+        if self.state.rooms.is_empty() {
+            return window;
+        }
+        let up = std::iter::successors(self.flat.parent(self.doc, id), |n| self.flat.parent(self.doc, *n));
+        let around = || up.clone().filter_map(|n| self.state.rooms.get(&n));
+        let height = around().find(|r| r.has_height).map_or(window.1, |r| r.size.height);
+        (around().next().map_or(window.0, |r| r.size.width), height)
     }
 
     /// The rules for an element and each of its pseudo-elements.
@@ -1571,7 +1591,8 @@ impl<'a> Cascade<'a> {
         let inline = self.doc.attr(id, "style").map(parse_declarations).unwrap_or_default();
         let quirk_table = self.doc.quirks && self.doc.tag(id) == Some("table");
         let sharable = hints.is_empty() && inline.is_empty() && !is_root && !quirk_table;
-        let key = sharable.then(|| same(parent, &m, None));
+        let room = self.room(id);
+        let key = sharable.then(|| same(parent, &m, None, room));
         if let Some(s) = key.as_ref().and_then(|k| self.shared.borrow().get(k).map(|s| s.0.clone())) {
             return s;
         }
@@ -1586,7 +1607,7 @@ impl<'a> Cascade<'a> {
             base.white_space = i.white_space;
             base.text_align = i.text_align;
         }
-        let mut s = self.cascade(base, &m, &hints, &inline, parent);
+        let mut s = self.cascade(base, &m, &hints, &inline, parent, room);
         if is_root || s.is_out_of_flow() || s.float != Float::None {
             s.in_line = s.display.is_inline();
             s.display = s.display.blockified();
@@ -1604,11 +1625,12 @@ impl<'a> Cascade<'a> {
         if m.ua.is_empty() && m.author.is_empty() {
             return None;
         }
-        let key = same(parent, &m, Some(p));
+        let room = self.room(id);
+        let key = same(parent, &m, Some(p), room);
         if let Some(s) = self.shared.borrow().get(&key) {
             return Some(s.0.clone());
         }
-        let mut s = self.cascade(parent.child(), &m, &[], &[], parent);
+        let mut s = self.cascade(parent.child(), &m, &[], &[], parent, room);
         if matches!(p, Pseudo::Before | Pseudo::After) {
             s.content.as_ref()?;
         }
@@ -1629,6 +1651,7 @@ impl<'a> Cascade<'a> {
         hints: &[Property],
         inline: &[Declaration],
         parent: &ComputedStyle,
+        room: (f32, f32),
     ) -> ComputedStyle {
         let ua = user_agent_sheet();
         // The usual look of controls lies in a layer of its own.
@@ -1704,8 +1727,8 @@ impl<'a> Cascade<'a> {
             });
             props = mixed.iter().map(|p| &**p).collect();
         }
-        let mut u =
-            UnitContext { em: parent.font_size, rem: self.rem, vw: self.viewport.width, vh: self.viewport.height };
+        let mut u = UnitContext::new(parent.font_size, self.rem, self.viewport.width, self.viewport.height);
+        (u.cw, u.ch) = room;
         props.iter().filter(|p| p.comes_first()).for_each(|p| p.apply(&mut s, parent, &u));
         if s.default_size && s.is_monospace() != parent.is_monospace() {
             s.font_size *= if s.is_monospace() { MONOSPACE_SCALE } else { 1.0 / MONOSPACE_SCALE };

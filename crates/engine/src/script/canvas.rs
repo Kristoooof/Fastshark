@@ -330,7 +330,7 @@ fn set_font(vm: &mut Vm, c: Call) -> Res {
         }
     };
     let mut s = ComputedStyle::clone(ComputedStyle::initial());
-    let u = UnitContext { em: parent.font_size, rem: 16.0, vw: w.viewport.width, vh: w.viewport.height };
+    let u = UnitContext::new(parent.font_size, 16.0, w.viewport.width, w.viewport.height);
     all.iter().for_each(|d| d.property.apply(&mut s, &parent, &u));
     s.letter_spacing = spacing;
     let size = s.font_size;
@@ -380,7 +380,7 @@ fn matrix_of(vm: &mut Vm, c: Call) -> Res {
     let [d] = all.as_slice() else { return Ok(Value::Null) };
     let initial = ComputedStyle::initial();
     let mut s = ComputedStyle::clone(initial);
-    d.property.apply(&mut s, initial, &UnitContext { em: 16.0, rem: 16.0, vw: 0.0, vh: 0.0 });
+    d.property.apply(&mut s, initial, &UnitContext::new(16.0, 16.0, 0.0, 0.0));
     let m = s.matrix(0.0, 0.0).unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
     let all = m.map(|v| Value::Num(v.to_string().parse().unwrap_or(v.into())));
     Ok(Value::Obj(vm.new_array(all.to_vec())))

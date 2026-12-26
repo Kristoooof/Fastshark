@@ -190,7 +190,7 @@ fn pick<T: Clone>(v: &[T], i: usize) -> Option<T> {
 
 /// Lengths inside gradients rarely use font units; those take the default size.
 fn stop_length(v: &Cv) -> Option<Lp> {
-    let u = UnitContext { em: 16.0, rem: 16.0, vw: 0.0, vh: 0.0 };
+    let u = UnitContext::new(16.0, 16.0, 0.0, 0.0);
     length(v).map(|c| c.compute(&u))
 }
 
@@ -240,7 +240,7 @@ fn gradient(name: &str, args: &[Cv]) -> Option<Gradient> {
     let half = || (Lp::Linear { px: 0.0, pct: 50.0 }, Lp::Linear { px: 0.0, pct: 50.0 });
     let center = || match at {
         Some(i) => {
-            let u = UnitContext { em: 16.0, rem: 16.0, vw: 0.0, vh: 0.0 };
+            let u = UnitContext::new(16.0, 16.0, 0.0, 0.0);
             position(&first[i + 1..]).map(|(a, b)| (a.compute(&u), b.compute(&u)))
         }
         None => Some(half()),

@@ -575,7 +575,7 @@ impl Running {
             let near = self.points.iter().min_by(|a, b| (a.at - t).abs().total_cmp(&(b.at - t).abs()));
             let frame = near.and_then(|n| self.frames.iter().find(|f| f.at == n.at));
             for (name, value) in frame.iter().flat_map(|f| &f.values).filter(|(n, _)| !done(n)) {
-                let u = UnitContext { em: out.font_size, rem: 16.0, vw: 0.0, vh: 0.0 };
+                let u = UnitContext::new(out.font_size, 16.0, 0.0, 0.0);
                 parse_declaration(name, value).iter().for_each(|p| p.apply(out, &below, &u));
                 inherits = true;
             }

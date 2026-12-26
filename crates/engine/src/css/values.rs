@@ -28,6 +28,11 @@ pub enum Unit {
     Vh,
     Vmin,
     Vmax,
+    /// Hundredths of the size of the container around.
+    Cqw,
+    Cqh,
+    Cqmin,
+    Cqmax,
 }
 
 /// What relative units refer to.
@@ -37,6 +42,16 @@ pub struct UnitContext {
     pub rem: f32,
     pub vw: f32,
     pub vh: f32,
+    /// Size of the container around.
+    pub cw: f32,
+    pub ch: f32,
+}
+
+impl UnitContext {
+    /// Where there is nothing around but the window, which has this size.
+    pub fn new(em: f32, rem: f32, vw: f32, vh: f32) -> UnitContext {
+        UnitContext { em, rem, vw, vh, cw: vw, ch: vh }
+    }
 }
 
 impl Calc {
@@ -80,6 +95,10 @@ impl Calc {
                     Unit::Vh => u.vh / 100.0,
                     Unit::Vmin => u.vw.min(u.vh) / 100.0,
                     Unit::Vmax => u.vw.max(u.vh) / 100.0,
+                    Unit::Cqw => u.cw / 100.0,
+                    Unit::Cqh => u.ch / 100.0,
+                    Unit::Cqmin => u.cw.min(u.ch) / 100.0,
+                    Unit::Cqmax => u.cw.max(u.ch) / 100.0,
                 },
             ),
             Calc::Sum(v) => Calc::Sum(all(v)),
@@ -171,6 +190,10 @@ fn unit(v: f32, u: &str) -> Option<Calc> {
         "vh" | "dvh" | "svh" | "lvh" | "vb" => Calc::Unit(v, Unit::Vh),
         "vmin" => Calc::Unit(v, Unit::Vmin),
         "vmax" => Calc::Unit(v, Unit::Vmax),
+        "cqw" | "cqi" => Calc::Unit(v, Unit::Cqw),
+        "cqh" | "cqb" => Calc::Unit(v, Unit::Cqh),
+        "cqmin" => Calc::Unit(v, Unit::Cqmin),
+        "cqmax" => Calc::Unit(v, Unit::Cqmax),
         "pt" => Calc::Px(v * 4.0 / 3.0),
         "pc" => Calc::Px(v * 16.0),
         "in" => Calc::Px(v * 96.0),

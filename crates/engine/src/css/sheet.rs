@@ -81,6 +81,8 @@ struct Place {
 pub struct Stylesheet {
     pub rules: Vec<Rule>,
     media: Vec<Media>,
+    /// Some lengths are parts of the size of a container.
+    measures: bool,
     containers: Vec<Container>,
     /// `@import`ed URLs with their media query.
     pub imports: Vec<(String, MediaQuery)>,
@@ -182,7 +184,7 @@ impl MediaQuery {
 
 fn media_length(v: &Cv) -> Option<f32> {
     // Relative units in media queries refer to the initial font size.
-    let u = UnitContext { em: 16.0, rem: 16.0, vw: 0.0, vh: 0.0 };
+    let u = UnitContext::new(16.0, 16.0, 0.0, 0.0);
     length(v).map(|c: Calc| c.compute(&u).resolve(0.0))
 }
 
@@ -523,11 +525,21 @@ fn keyframes(body: &str) -> Keyframes {
     out
 }
 
+/// Whether units such as `cqw` are used.
+fn measures(src: &str) -> bool {
+    let is_unit = |at: usize| {
+        let end = src.get(at + 2..).unwrap_or_default();
+        let after = src[..at].ends_with(|c: char| c.is_ascii_digit() || c == '.');
+        after && ["w", "h", "i", "b", "min", "max"].iter().any(|u| end.starts_with(u))
+    };
+    src.match_indices("cq").any(|(at, _)| is_unit(at))
+}
+
 impl Stylesheet {
     /// `base` is what relative addresses inside the sheet refer to.
     pub fn parse(src: &str, base: Option<&Url>) -> Stylesheet {
         let src = strip_comments(src.trim_start_matches('\u{feff}'));
-        let mut s = Stylesheet { source_len: src.len(), ..Default::default() };
+        let mut s = Stylesheet { source_len: src.len(), measures: measures(&src), ..Default::default() };
         s.block(&src, &Place::default(), 0);
         s.rules.shrink_to_fit();
         if let Some(base) = base {
@@ -784,7 +796,7 @@ impl Stylesheet {
 
     /// Whether rules in here depend on the size of elements.
     pub fn has_containers(&self) -> bool {
-        !self.containers.is_empty()
+        !self.containers.is_empty() || self.measures
     }
 
     /// Whether the elements around fit, given from the inside out.
