@@ -808,6 +808,9 @@ impl Sheets {
 pub struct Dirty {
     /// Everything.
     pub all: bool,
+    /// The document has other sheets, which may concern few elements. Somebody
+    /// has to find out which, see `reached_by_sheets`.
+    pub sheets: bool,
     pub nodes: HashSet<NodeId>,
     /// With everything inside.
     pub trees: HashSet<NodeId>,
@@ -966,6 +969,46 @@ pub fn compute_again(
     tree.flat = flat;
     (tree, changed)
 }
+
+/// The elements that rules of sheets match which the document did not have
+/// when `tree` was made, or has not any more. `None` if that is not enough to
+/// know. Pages add small sheets all the time.
+pub fn reached_by_sheets(
+    tree: &StyleTree,
+    doc: &Document,
+    scopes: &Scopes,
+    viewport: Viewport,
+    state: &State,
+) -> Option<Vec<NodeId>> {
+    let (old, _, _) = tree.known.of.as_ref().filter(|k| k.1 == viewport)?;
+    let holds = |l: &[Arc<Stylesheet>], s: &Arc<Stylesheet>| l.iter().any(|o| Arc::ptr_eq(o, s));
+    let new = &scopes.document;
+    let stay = |a: &[Arc<Stylesheet>], b: &[Arc<Stylesheet>]| -> Vec<usize> {
+        a.iter().filter(|s| holds(b, s)).map(|s| Arc::as_ptr(s) as usize).collect()
+    };
+    // The others have to stay in the same order.
+    if stay(old, new) != stay(new, old) {
+        return None;
+    }
+    let changed: Vec<Arc<Stylesheet>> =
+        old.iter().filter(|s| !holds(new, s)).chain(new.iter().filter(|s| !holds(old, s))).cloned().collect();
+    if changed.iter().any(|s| !s.registered.is_empty()) {
+        return None;
+    }
+    let few = Scopes { document: changed, ..Default::default() };
+    let mut sheets = Sheets::new(&few, Known::default());
+    let flat = if doc.has_shadows() { Flat::new(doc) } else { Flat::default() };
+    let (mut c, _) = sheets.cascade(&few, doc, &flat, viewport, state);
+    let has_keyframes = few.document.iter().any(|s| !s.keyframes.is_empty());
+    let moves = |s: Option<&Arc<ComputedStyle>>| s.is_some_and(|s| s.motion.is_some());
+    let is_reached = |n: &NodeId| {
+        has_keyframes && (moves(tree.get(*n)) || PSEUDOS.iter().any(|p| moves(tree.pseudo(*n, *p))))
+            || c.find_rules(*n).iter().any(|(_, m)| !m.author.is_empty())
+    };
+    Some(doc.deep(Document::ROOT).into_iter().filter(|n| doc.is_element(*n)).filter(is_reached).collect())
+}
+
+const PSEUDOS: [Pseudo; 2] = [Pseudo::Before, Pseudo::After];
 
 /// Brings the styles up to date where something is dirty, without looking at
 /// the rest. Returns the elements that look different, or `None` if that is not

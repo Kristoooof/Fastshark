@@ -684,7 +684,7 @@ fn made_changed(w: &mut World, root: NodeId) {
             w.touch(host);
         }
         None => {
-            w.dirty.all = true;
+            w.dirty.sheets = true;
             w.changed = true;
         }
     }

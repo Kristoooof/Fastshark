@@ -729,6 +729,11 @@ impl Page {
         style::update(tree, &self.doc, &self.scopes(v), v, state, dirty, Some(animator))
     }
 
+    /// See `style::reached_by_sheets`.
+    pub fn reached_by_sheets(&self, tree: &StyleTree, v: Viewport, state: &State) -> Option<Vec<NodeId>> {
+        style::reached_by_sheets(tree, &self.doc, &self.scopes(v), v, state)
+    }
+
     pub fn styles_again(
         &self,
         v: Viewport,

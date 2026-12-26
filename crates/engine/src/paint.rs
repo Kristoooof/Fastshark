@@ -23,11 +23,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// never overflow, and nobody has a screen that big.
 trait ToPixel {
     fn px(self) -> i32;
+    /// Rounds a place. Halves always go the same way, so that nothing changes
+    /// its shape while it is scrolled past the edge.
+    fn snap(self) -> f32;
 }
 
 impl ToPixel for f32 {
     fn px(self) -> i32 {
         self.clamp(-1e7, 1e7) as i32
+    }
+    fn snap(self) -> f32 {
+        (self + 0.5).floor()
     }
 }
 
@@ -550,10 +556,10 @@ impl<'a> Canvas<'a> {
         if alpha == 0 {
             return;
         }
-        let y = y.round().px();
+        let y = y.snap().px();
         // Quarter pixel positions keep the spacing even at small sizes.
         let place = |g: &Glyph| {
-            let quarter = ((x + g.x * scale) * 4.0).round();
+            let quarter = ((x + g.x * scale) * 4.0).snap();
             let px = (quarter / 4.0).floor().px();
             (px, (quarter - px as f32 * 4.0) as u8)
         };
@@ -682,10 +688,10 @@ fn clip_layer(b: &mut Bitmap, clip: &Clip, (x, y): (f32, f32), (w, h): (f32, f32
         Clip::Inset(sides, radius) => {
             let s: [f32; 4] = std::array::from_fn(|i| sides[i].resolve(if i % 2 == 0 { h } else { w }) * k);
             let r = Rect {
-                x0: (x + s[3]).round().px(),
-                y0: (y + s[0]).round().px(),
-                x1: (x + w * k - s[1]).round().px(),
-                y1: (y + h * k - s[2]).round().px(),
+                x0: (x + s[3]).snap().px(),
+                y0: (y + s[0]).snap().px(),
+                x1: (x + w * k - s[1]).snap().px(),
+                y1: (y + h * k - s[2]).snap().px(),
             };
             let radii = [radius.resolve(w) * k; 4];
             let width = b.width as usize;
@@ -1231,10 +1237,10 @@ impl Pass<'_> {
 
     fn rect(&self, f: &Fragment, x: f32, y: f32) -> Rect {
         Rect {
-            x0: x.round().px(),
-            y0: y.round().px(),
-            x1: (x + f.w * self.scale).round().px(),
-            y1: (y + f.h * self.scale).round().px(),
+            x0: x.snap().px(),
+            y0: y.snap().px(),
+            x1: (x + f.w * self.scale).snap().px(),
+            y1: (y + f.h * self.scale).snap().px(),
         }
     }
 
@@ -1314,10 +1320,10 @@ impl Pass<'_> {
             FragmentKind::Image(data, [ix, iy, iw, ih]) => {
                 self.decoration(canvas, f, x, y, opacity);
                 let r = Rect {
-                    x0: (x + ix * self.scale).round().px(),
-                    y0: (y + iy * self.scale).round().px(),
-                    x1: (x + (ix + iw) * self.scale).round().px(),
-                    y1: (y + (iy + ih) * self.scale).round().px(),
+                    x0: (x + ix * self.scale).snap().px(),
+                    y0: (y + iy * self.scale).snap().px(),
+                    x1: (x + (ix + iw) * self.scale).snap().px(),
+                    y1: (y + (iy + ih) * self.scale).snap().px(),
                 };
                 if r.intersect(canvas.clip).is_empty() {
                     return;
@@ -1369,8 +1375,8 @@ impl Pass<'_> {
                     let m = PageFonts { context: self.fonts, set: self.layout.fonts.as_ref() }.metrics(s);
                     let thick = (m.underline_size * self.scale).round().max(1.0).px();
                     let mut line = |offset: f32, c: Color| {
-                        let ly = (base + offset * self.scale).round().px();
-                        let (x0, x1) = (x.round().px(), (x + f.w * self.scale).round().px());
+                        let ly = (base + offset * self.scale).snap().px();
+                        let (x0, x1) = (x.snap().px(), (x + f.w * self.scale).snap().px());
                         canvas.fill(Rect::new(x0, ly, x1 - x0, thick), c.with_opacity(opacity));
                     };
                     if let Some(c) = underline {
@@ -1806,7 +1812,7 @@ impl Pass<'_> {
         let (y0, ny) = range(repeat.1, from.y0, oy, th, area.y0, area.y1);
         for y in 0..ny {
             for x in 0..nx {
-                f((x0 + x as f32 * tw).round().px(), (y0 + y as f32 * th).round().px());
+                f((x0 + x as f32 * tw).snap().px(), (y0 + y as f32 * th).snap().px());
             }
         }
     }

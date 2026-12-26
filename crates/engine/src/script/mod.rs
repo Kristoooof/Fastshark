@@ -1085,6 +1085,15 @@ impl World {
         }
         let state = self.session.state.clone();
         let last = self.last.take().filter(|l| l.viewport == self.viewport);
+        if std::mem::take(&mut self.dirty.sheets)
+            && !self.dirty.all
+            && let Some(l) = &last
+        {
+            match self.page.reached_by_sheets(&l.styles, self.viewport, &state) {
+                Some(all) => self.dirty.nodes.extend(all),
+                None => self.dirty.all = true,
+            }
+        }
         let s = match last {
             Some(l) if !self.dirty.all => {
                 for n in l.state.differences(&state) {
@@ -1176,7 +1185,7 @@ impl World {
         self.sheets_changed = true;
         match self.doc().host(self.doc().top(near)) {
             Some(host) => drop(self.dirty.trees.insert(host)),
-            None => self.dirty.all = true,
+            None => self.dirty.sheets = true,
         }
     }
 
@@ -1804,7 +1813,7 @@ fn receive(vm: &mut Vm, m: Msg) {
                 w.traits_changed = true;
                 match w.doc().host(w.doc().top(node)) {
                     Some(host) => drop(w.dirty.trees.insert(host)),
-                    None => w.dirty.all = true,
+                    None => w.dirty.sheets = true,
                 }
             }
             if world(vm).is_connected(node) {

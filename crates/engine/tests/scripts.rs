@@ -215,6 +215,13 @@ const CHANGES: &str = r#"<!doctype html><style>
             () => { const t = pick().firstChild; if (t && t.nodeType === 3) t.data = 'other '.repeat(rnd(20)); },
             () => { const e = pick(); if ('value' in e) { e.value = 'typed ' + rnd(100); e.focus(); } },
             () => { pick().insertAdjacentHTML('beforeend', '<p>a<b>b</b><p class=e>c'); },
+            () => {
+                const l = document.querySelectorAll('style.x'), c = 'abcdefghijklmnop'[rnd(16)];
+                if (l.length > 3) { l[rnd(l.length)].remove(); return; }
+                const e = document.createElement('style'), at = ['head > style', 'style.x'][rnd(2)];
+                e.className = 'x'; e.textContent = [`.${c}{padding-left:${rnd(9)}px}`, `.${c} > b{color:blue}`, `.${c}::after{content:"${c}"}`, '@media (min-width:9px){li{margin-top:2px}}'][rnd(4)];
+                (document.querySelector(at) || document.querySelector('style')).after(e);
+            },
         ];
         const step = i => {
             steps[rnd(steps.length)]();
@@ -284,7 +291,9 @@ fn partial_painting() {
                 let mut fresh = vec![0; pixels.len()];
                 paint(&v, &mut fresh, whole, scroll);
                 let wrong = |a: &[u32], b: &[u32]| {
-                    let i = a.iter().zip(b).position(|(a, b)| a != b);
+                    // Blurred edges are rounded, depending on how much of them is seen.
+                    let far = |a: u32, b: u32| (0..3).any(|i| (a >> (8 * i) & 255).abs_diff(b >> (8 * i) & 255) > 1);
+                    let i = a.iter().zip(b).position(|(a, b)| far(*a, *b));
                     i.map(|i| (i as u32 % width, i as u32 / width))
                 };
                 assert_eq!(wrong(&pixels, &fresh), None, "{part:?} after {partial}");
