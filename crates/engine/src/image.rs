@@ -250,8 +250,25 @@ fn svg_size(bytes: &[u8]) -> Option<(f32, f32)> {
     Some((s.width(), s.height()))
 }
 
+/// A drawing of ours with another size of what it is drawn on.
+fn resized(bytes: &[u8], w: f32, h: f32) -> Vec<u8> {
+    let text = String::from_utf8_lossy(bytes);
+    // They come before all other attributes, see `svg::serialize`.
+    let (Some(a), Some(b)) = (text.find(" width=\""), text.find(" height=\"")) else { return bytes.to_vec() };
+    let end = text[b + 9..].find('"').map_or(b, |e| b + 9 + e + 1);
+    format!("{} width=\"{w}\" height=\"{h}\"{}", &text[..a], &text[end..]).into_bytes()
+}
+
 /// `scale`: how large one of its units is, if that does not depend on the size.
 fn draw_svg(bytes: &[u8], w: u32, h: u32, scale: Option<f32>) -> Option<Bitmap> {
+    let sized;
+    let bytes = match scale {
+        Some(k) => {
+            sized = resized(bytes, w as f32 / k, h as f32 / k);
+            &sized[..]
+        }
+        None => bytes,
+    };
     let tree = parse_svg(bytes)?;
     let mut map = tiny_skia::Pixmap::new(w, h)?;
     let (mut sx, mut sy) = (w as f32 / tree.size().width(), h as f32 / tree.size().height());

@@ -226,9 +226,6 @@ pub fn serialize(doc: &Document, styles: &StyleTree, resources: &Resources, id: 
         "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"{}\" height=\"{}\"",
         size.0, size.1
     );
-    if doc.attr(id, "viewbox").is_none() {
-        let _ = write!(w.out, " viewBox=\"0 0 {} {}\"", size.0, size.1);
-    }
     w.attributes(page, id, true);
     w.out.push('>');
     doc.children(id).for_each(|c| w.node(page, c, 0));

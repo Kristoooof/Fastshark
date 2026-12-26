@@ -470,35 +470,46 @@ impl Builder<'_> {
     ) {
         self.pseudo(id, Pseudo::Before, open, out);
         for c in self.styles.flat.children(self.doc, id) {
-            if let Some(t) = self.doc.text(c) {
-                let text = t.to_string();
-                out.push(Piece::Inline(Item::Text { text, node: c, style: style.clone(), words: OnceLock::new() }));
-                continue;
-            }
-            let Some(s) = self.styles.get(c) else { continue };
-            match s.display {
-                Display::None | Display::TableColumn => {}
-                Display::Contents => self.content(c, s, open, out),
-                _ if self.doc.tag(c) == Some("br") => out.push(Piece::Inline(Item::Break(s.clear))),
-                _ if self.doc.tag(c) == Some("wbr") => {
-                    out.push(Piece::Inline(Item::Text {
-                        text: "\u{200B}".into(),
-                        node: c,
-                        style: s.clone(),
-                        words: OnceLock::new(),
-                    }));
-                }
-                Display::Inline if !self.is_special(c) => {
-                    out.push(Piece::Inline(Item::Open { node: c, style: s.clone() }));
-                    open.push((c, s.clone()));
-                    self.content(c, s, open, out);
-                    open.pop();
-                    out.push(Piece::Inline(Item::Close { style: s.clone() }));
-                }
-                d => self.push_box(self.element(c, s, d), open, out),
-            }
+            self.child(c, style, open, out);
         }
         self.pseudo(id, Pseudo::After, open, out);
+    }
+
+    /// One node in a box with this style.
+    fn child(
+        &self,
+        c: NodeId,
+        style: &Arc<ComputedStyle>,
+        open: &mut Vec<(NodeId, Arc<ComputedStyle>)>,
+        out: &mut Vec<Piece>,
+    ) {
+        if let Some(t) = self.doc.text(c) {
+            let text = t.to_string();
+            out.push(Piece::Inline(Item::Text { text, node: c, style: style.clone(), words: OnceLock::new() }));
+            return;
+        }
+        let Some(s) = self.styles.get(c) else { return };
+        match s.display {
+            Display::None | Display::TableColumn => {}
+            Display::Contents => self.content(c, s, open, out),
+            _ if self.doc.tag(c) == Some("br") => out.push(Piece::Inline(Item::Break(s.clear))),
+            _ if self.doc.tag(c) == Some("wbr") => {
+                out.push(Piece::Inline(Item::Text {
+                    text: "\u{200B}".into(),
+                    node: c,
+                    style: s.clone(),
+                    words: OnceLock::new(),
+                }));
+            }
+            Display::Inline if !self.is_special(c) => {
+                out.push(Piece::Inline(Item::Open { node: c, style: s.clone() }));
+                open.push((c, s.clone()));
+                self.content(c, s, open, out);
+                open.pop();
+                out.push(Piece::Inline(Item::Close { style: s.clone() }));
+            }
+            d => self.push_box(self.element(c, s, d), open, out),
+        }
     }
 
     fn push_box(&self, b: Arc<BoxNode>, open: &[(NodeId, Arc<ComputedStyle>)], out: &mut Vec<Piece>) {
@@ -608,7 +619,23 @@ impl Builder<'_> {
     fn collect_rows(&self, id: NodeId, style: &Arc<ComputedStyle>, t: &mut Table) {
         // Cells directly inside a table share one anonymous row.
         let mut loose = false;
-        for c in self.styles.flat.children(self.doc, id) {
+        let mut others = Vec::new();
+        for c in self.styles.flat.children(self.doc, id).map(Some).chain([None]) {
+            if let Some(c) = c.filter(|c| !self.is_table_part(*c)) {
+                others.push(c);
+                continue;
+            }
+            // What is no part of a table shares a cell.
+            if let Some(cell) = self.anonymous_cell(id, style, &mut others) {
+                if !loose {
+                    t.rows.push(loose_row(id, style));
+                }
+                if let Some(r) = t.rows.last_mut() {
+                    r.cells.push(cell);
+                }
+                loose = true;
+            }
+            let Some(c) = c else { break };
             let Some(s) = self.styles.get(c) else { continue };
             match s.display {
                 Display::None | Display::TableColumn => continue,
@@ -621,9 +648,7 @@ impl Builder<'_> {
                 }
                 _ => {
                     if !loose {
-                        let mut anon = style.child();
-                        anon.display = Display::TableRow;
-                        t.rows.push(Row { node: id, style: Arc::new(anon), cells: Vec::new() });
+                        t.rows.push(loose_row(id, style));
                     }
                     if let Some(r) = t.rows.last_mut() {
                         r.cells.push(self.cell(c, s));
@@ -637,8 +662,16 @@ impl Builder<'_> {
     }
 
     fn collect_cells(&self, row: NodeId, out: &mut Row) {
-        for c in self.styles.flat.children(self.doc, row) {
-            if let Some(s) = self.styles.get(c)
+        let style = out.style.clone();
+        let mut others = Vec::new();
+        for c in self.styles.flat.children(self.doc, row).map(Some).chain([None]) {
+            if let Some(c) = c.filter(|c| !self.is_table_part(*c)) {
+                others.push(c);
+                continue;
+            }
+            out.cells.extend(self.anonymous_cell(row, &style, &mut others));
+            if let Some(c) = c
+                && let Some(s) = self.styles.get(c)
                 && !matches!(s.display, Display::None | Display::TableColumn)
             {
                 out.cells.push(self.cell(c, s));
@@ -646,11 +679,46 @@ impl Builder<'_> {
         }
     }
 
+    fn is_table_part(&self, c: NodeId) -> bool {
+        use Display::*;
+        self.styles.get(c).is_some_and(|s| {
+            matches!(s.display, None | TableColumn | TableRowGroup | TableCaption | TableRow | TableCell)
+        })
+    }
+
+    /// One cell for nodes that belong into a table, but are no cells.
+    fn anonymous_cell(&self, id: NodeId, style: &Arc<ComputedStyle>, nodes: &mut Vec<NodeId>) -> Option<Cell> {
+        let mut s = style.child();
+        s.display = Display::Block;
+        let s = Arc::new(s);
+        let mut out = Vec::new();
+        for c in nodes.drain(..) {
+            // White space alone needs none.
+            if self.doc.text(c).is_none_or(|t| !out.is_empty() || !is_blank(t)) {
+                self.child(c, &s, &mut Vec::new(), &mut out);
+            }
+        }
+        let kind = self.wrap(id, &s, out);
+        let is_empty = match &kind {
+            BoxKind::Block(b) => b.is_empty(),
+            _ => false,
+        };
+        let b = BoxNode { anonymous: true, ..BoxNode::new(id, &s, kind) };
+        (!is_empty).then(|| Cell { b: Arc::new(b), colspan: 1, rowspan: 1 })
+    }
+
     fn cell(&self, id: NodeId, s: &Arc<ComputedStyle>) -> Cell {
         let span = |name: &str, max: f32| self.number(id, name).unwrap_or(1.0).clamp(1.0, max) as usize;
         let display = if s.display == Display::TableCell { Display::Block } else { s.display.blockified() };
         Cell { b: self.element(id, s, display), colspan: span("colspan", 1000.0), rowspan: span("rowspan", 1000.0) }
     }
+}
+
+/// A row for cells that are in none.
+fn loose_row(id: NodeId, style: &ComputedStyle) -> Row {
+    let mut anon = style.child();
+    anon.display = Display::TableRow;
+    Row { node: id, style: Arc::new(anon), cells: Vec::new() }
 }
 
 fn blockify(s: &Arc<ComputedStyle>) -> Arc<ComputedStyle> {
