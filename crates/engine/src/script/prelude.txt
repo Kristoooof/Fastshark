@@ -1,4 +1,4 @@
-8840650601184895465 80
+1377005779193551682 80
 494 591 0 3 3 Object
 742 870 0 2 2 Object
 889 1002 0 4 4 Object
@@ -1084,7 +1084,8 @@
 526785 527062 0 2 1 need Object String $ dispatch trust Event
 527176 527290 0 1 1 $ Promise
 528540 541726 0 0 0 DOMException Array String NaN isNaN Set Math Boolean undefined Object S illegal hidden TypeError constants need Document tagged expose
-544433 544586 0 2 2 Object where place
-544910 545289 0 0 0 module TypeError $ String address doc DOMException
-545507 545594 0 0 0 early $
-545615 545766 0 1 1 eval $ begin report
+541920 583724 0 0 0 Map Float32Array DOMException Number TypeError Math FinalizationRegistry $ S hidden need undefined Array illegal RangeError EventTarget getters Object accessor String handlers Infinity Event WeakMap HTMLMediaElement WeakRef ArrayBuffer Promise report say Set window performance dispatch trust tagged expose
+586805 586958 0 2 2 Object where place
+587282 587661 0 0 0 module TypeError $ String address doc DOMException
+587879 587966 0 0 0 early $
+587987 588138 0 1 1 eval $ begin report

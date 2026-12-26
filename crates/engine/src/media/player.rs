@@ -711,6 +711,10 @@ impl Player {
         });
     }
 
+    pub fn set_tap(&self, t: Arc<super::graph::Tap>) {
+        self.0.voice.set_tap(t);
+    }
+
     pub fn set_volume(&self, v: f32) {
         self.0.voice.set_volume(v);
     }

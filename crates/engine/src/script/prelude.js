@@ -5474,6 +5474,337 @@ if (!$.worker) {
   for (const [k, f] of Object.entries(xpath)) { hidden(Document.prototype, k, f); hidden(XPathEvaluator.prototype, k, f); }
   [XPathResult, XPathExpression, XPathEvaluator].forEach(c => { tagged(c); expose(c); });
   }, [[window, ['XPathResult', 'XPathExpression', 'XPathEvaluator']], [Document.prototype, ['evaluate', 'createExpression', 'createNSResolver']]]);
+
+  // ---- Sound that scripts make ----
+
+  later(() => {
+  const SOUNDS = new Map(), MODES = ['max', 'clamped-max', 'explicit'], F32 = Float32Array;
+  const no = (name, m) => new DOMException(m, name);
+  const float = (v, to) => { v = +v; if (!Number.isFinite(v)) throw new TypeError(`Failed to ${to}: The provided float value is non-finite.`); return Math.fround(v); };
+  const double = (v, to) => { v = +v; if (!Number.isFinite(v)) throw new TypeError(`Failed to ${to}: The provided double value is non-finite.`); return v; };
+  const lost = new FinalizationRegistry(([c, n]) => $.soundLose(c, n)), lostClips = new FinalizationRegistry(n => $.soundKept(n, true));
+  const long = v => { v = Math.trunc(+v); return Number.isFinite(v) ? v : 0; };
+  const range = (what, v, low, high) => no('IndexSizeError', `The ${what} provided (${v}) is outside the range [${low}, ${high}].`);
+
+  class AudioBuffer {
+    constructor(o) {
+      if (o === S) { const [, clip, rate, count, length] = arguments; hidden(this, S, { clip, data: null, rate, count, length }); lostClips.register(this, clip, this[S]); return; }
+      const to = "construct 'AudioBuffer'"; need(arguments, 1);
+      if (o === null || typeof o !== 'object') throw new TypeError(`Failed to ${to}: The provided value is not of type 'AudioBufferOptions'.`);
+      for (const k of ['length', 'sampleRate']) if (o[k] === undefined) throw new TypeError(`Failed to ${to}: Failed to read the '${k}' property from 'AudioBufferOptions': Required member is undefined.`);
+      const count = o.numberOfChannels === undefined ? 1 : long(o.numberOfChannels), length = long(o.length), rate = float(o.sampleRate, to);
+      if (count < 1 || count > 32) throw no('NotSupportedError', `Failed to ${to}: The number of channels provided (${count}) is outside the range [1, 32].`);
+      if (length < 1) throw no('NotSupportedError', `Failed to ${to}: The number of frames provided (${length}) is less than or equal to the minimum bound (0).`);
+      if (rate < 3000 || rate > 768000) throw no('NotSupportedError', `Failed to ${to}: The sample rate provided (${rate}) is outside the range [3000, 768000].`);
+      hidden(this, S, { clip: 0, data: Array.from({ length: count }, () => new F32(length)), rate, count, length });
+    }
+    get length() { return this[S].length; } get duration() { return this[S].length / this[S].rate; } get sampleRate() { return this[S].rate; } get numberOfChannels() { return this[S].count; }
+    getChannelData(i) {
+      need(arguments, 1); const s = this[S]; i = long(i);
+      if (i < 0 || i >= s.count) throw no('IndexSizeError', `Failed to execute 'getChannelData' on 'AudioBuffer': channel index (${i}) exceeds number of channels (${s.count})`);
+      return dataOf(this)[i];
+    }
+    copyFromChannel(to, i, from = 0) { need(arguments, 2); to.set(this.getChannelData(i).subarray(from >>> 0, (from >>> 0) + to.length)); }
+    copyToChannel(from, i, to = 0) { need(arguments, 2); const d = this.getChannelData(i); to >>>= 0; if (to < d.length) d.set(from.subarray(0, d.length - to), to); }
+  }
+  // Only what somebody looks at is there twice.
+  const dataOf = b => { const s = b[S]; if (!s.data) { s.data = $.soundKept(s.clip).map(x => new F32(x)); $.soundKept(s.clip, true); lostClips.unregister(s); s.clip = 0; } return s.data; };
+  const withClip = (b, f) => { const s = b[S], n = s.clip || $.soundKeep(s.rate, s.data); f(n); if (!s.clip) $.soundKept(n, true); };
+
+  class AudioParam {
+    constructor(k, ctx, node, i, [name, value, min = -3.4028234663852886e38, max = 3.4028234663852886e38, rate = 'a-rate', fixed = false]) { if (k !== S) illegal(); hidden(this, S, { ctx, node, i, name, value: Math.fround(value), min: Math.fround(min), max: Math.fround(max), rate, fixed }); }
+    #do(what, v, t, more) { const s = this[S]; return $.soundParam(s.ctx[S].id, s.node, s.i, what, v, t, more); }
+    #when(t, to, what = 'Time') { t = double(t, to); if (t < 0) throw new RangeError(`Failed to ${to}: ${what} must be a finite non-negative number: ${t}`); return t; }
+    #plan(to, what, v, t, more) { if (!this.#do(what, v, t, more)) throw no('NotSupportedError', `Failed to ${to}: ${what === 'curve' ? 'setValueCurveAtTime' : 'event'}(..., ${t}) overlaps with another event`); return this; }
+    get value() { return this.#do('value'); } set value(v) { this.#do('now', float(v, "set the 'value' property on 'AudioParam'")); }
+    get automationRate() { return this[S].rate; } set automationRate(v) { const s = this[S]; if (v !== 'a-rate' && v !== 'k-rate' || v === s.rate) return; if (s.fixed) throw no('InvalidStateError', `Failed to set the 'automationRate' property on 'AudioParam': ${s.name}.automationRate is fixed and cannot be changed to "${v}"`); s.rate = v; this.#do('slow', +(v === 'k-rate')); }
+    get defaultValue() { return this[S].value; } get minValue() { return this[S].min; } get maxValue() { return this[S].max; }
+    setValueAtTime(v, t) { need(arguments, 2); const to = "execute 'setValueAtTime' on 'AudioParam'"; return this.#plan(to, 'set', float(v, to), this.#when(t, to)); }
+    linearRampToValueAtTime(v, t) { need(arguments, 2); const to = "execute 'linearRampToValueAtTime' on 'AudioParam'"; return this.#plan(to, 'linear', float(v, to), this.#when(t, to)); }
+    exponentialRampToValueAtTime(v, t) { need(arguments, 2); const to = "execute 'exponentialRampToValueAtTime' on 'AudioParam'"; v = float(v, to); if (!v) throw new RangeError(`Failed to ${to}: The float target value provided (0) should not be in the range (-1.40130e-45, 1.40130e-45).`); return this.#plan(to, 'exponential', v, this.#when(t, to)); }
+    setTargetAtTime(v, t, tau) { need(arguments, 3); const to = "execute 'setTargetAtTime' on 'AudioParam'"; return this.#plan(to, 'target', float(v, to), this.#when(t, to), this.#when(tau, to, 'Time constant')); }
+    setValueCurveAtTime(l, t, d) { need(arguments, 3); const to = "execute 'setValueCurveAtTime' on 'AudioParam'"; l = F32.from(l); if (l.length < 2) throw no('InvalidStateError', `Failed to ${to}: The curve length provided (${l.length}) is less than the minimum bound (2).`); t = this.#when(t, to); d = double(d, to); if (d <= 0) throw new RangeError(`Failed to ${to}: Duration must be a finite positive number: ${d}`); return this.#plan(to, 'curve', l, t, d); }
+    cancelScheduledValues(t) { need(arguments, 1); this.#do('cancel', 0, this.#when(t, "execute 'cancelScheduledValues' on 'AudioParam'")); return this; }
+    cancelAndHoldAtTime(t) { need(arguments, 1); this.#do('hold', 0, this.#when(t, "execute 'cancelAndHoldAtTime' on 'AudioParam'")); return this; }
+  }
+
+  class AudioNode extends EventTarget {
+    constructor(k) { super(); if (k !== S) illegal(); }
+    get context() { return this[S].ctx; } get numberOfInputs() { return this[S].ins; } get numberOfOutputs() { return this[S].outs; }
+    get channelCount() { return this[S].count; } set channelCount(v) {
+      const s = this[S], to = `Failed to set the 'channelCount' property on 'AudioNode': `; v = long(v); if (v === s.count) return;
+      if (s.fixed) throw no(s.fixed, to + (s.fixed === 'InvalidStateError' ? `The channelCount of this node cannot be changed from ${s.count}` : `The channelCount provided (${v}) is not supported by this node.`));
+      if (v < 1 || v > (s.free ? 32 : s.most || 32)) throw no(s.most && s.kind === 'output' ? 'IndexSizeError' : 'NotSupportedError', to + `The channel count provided (${v}) is outside the range [1, ${s.most || 32}].`);
+      s.count = v; $.soundSet(s.ctx[S].id, s.id, 'count', v);
+    }
+    get channelCountMode() { return this[S].mode; } set channelCountMode(v) { const s = this[S]; if (!MODES.includes(v) || v === s.mode) return; if (s.fixed || s.most && v === 'max' && s.kind !== 'output') throw no(s.fixed || 'NotSupportedError', `Failed to set the 'channelCountMode' property on 'AudioNode': The provided value '${v}' is not an allowed value for ChannelCountMode`); s.mode = v; $.soundSet(s.ctx[S].id, s.id, 'mode', v); }
+    get channelInterpretation() { return this[S].plainly ? 'discrete' : 'speakers'; } set channelInterpretation(v) { const s = this[S]; if (v !== 'speakers' && v !== 'discrete') return; if (s.kind === 'split' && v === 'speakers') throw no('InvalidStateError', "Failed to set the 'channelInterpretation' property on 'AudioNode': ChannelSplitter: channelInterpretation cannot be changed from 'discrete'"); s.plainly = v === 'discrete'; $.soundSet(s.ctx[S].id, s.id, 'plainly', +s.plainly); }
+    connect(to, output = 0, input = 0) {
+      need(arguments, 1); const s = this[S], what = "Failed to execute 'connect' on 'AudioNode': "; output = long(output); input = long(input);
+      const p = to instanceof AudioParam; if (!p && !(to instanceof AudioNode)) throw new TypeError(what + 'Overload resolution failed.');
+      if (to[S].ctx !== s.ctx) throw no('InvalidAccessError', what + `cannot connect to an ${p ? 'AudioParam' : 'AudioNode'} belonging to a different audio context.`);
+      if (output < 0 || output >= s.outs) throw no('IndexSizeError', what + `output index (${output}) exceeds number of outputs (${s.outs}).`);
+      if (!p && (input < 0 || input >= to[S].ins)) throw no('IndexSizeError', what + `input index (${input}) exceeds number of inputs (${to[S].ins}).`);
+      const t = to[S]; p ? $.soundLink(s.ctx[S].id, s.id, output, t.node, t.i, true) : $.soundLink(s.ctx[S].id, s.id, output, t.id, input, false);
+      return p ? undefined : to;
+    }
+    disconnect(to, output, input) {
+      const s = this[S], c = s.ctx[S].id, what = "Failed to execute 'disconnect' on 'AudioNode': ";
+      if (!arguments.length) { $.soundUnlink(c, s.id, null, null, null, false); return; }
+      if (typeof to === 'number') { to = long(to); if (to < 0 || to >= s.outs) throw no('IndexSizeError', what + `output index (${to}) is out of range.`); $.soundUnlink(c, s.id, to, null, null, false); return; }
+      const p = to instanceof AudioParam; if (!p && !(to instanceof AudioNode)) throw new TypeError(what + 'Overload resolution failed.');
+      output = output === undefined ? null : long(output); input = input === undefined ? null : long(input);
+      if (output !== null && (output < 0 || output >= s.outs)) throw no('IndexSizeError', what + `The output provided (${output}) is outside the range [0, ${s.outs - 1}].`);
+      if (!p && input !== null && (input < 0 || input >= to[S].ins)) throw no('IndexSizeError', what + `The input provided (${input}) is outside the range [0, ${to[S].ins - 1}].`);
+      if (!$.soundUnlink(c, s.id, output, p ? to[S].node : to[S].id, p ? to[S].i : input, p)) throw no('InvalidAccessError', what + (p ? 'the given AudioParam is not connected.' : 'the given destination is not connected.'));
+    }
+  }
+  const TINY = 1541.273681640625, HALF = 'half the rate', LOW = 'and below zero';
+  // Kind for the engine, inputs, outputs, channels and how they are mixed,
+  // what may not be changed, and the parameters in their order.
+  const setUp = (node, ctx, o, [kind, ins, outs, params = [], more = {}], ...numbers) => {
+    const name = node.constructor.name, c = ctx[S], id = $.soundNode(c.id, kind, ...numbers, ...[0, 0, 0].slice(numbers.length));
+    hidden(node, S, { ctx, id, kind, ins, outs, count: 2, mode: 'max', plainly: false, ...more });
+    for (const p of params) {
+      const [n, v, low, high, rate, fixed] = p, half = ctx.sampleRate / 2, a = new AudioParam(S, ctx, id, params.indexOf(p), [`${name}.${n}`, v, low === LOW ? -half : low, high === HALF ? half : high, rate, fixed]);
+      node[S][n] = a;
+      if (o && o[n] !== undefined) a.value = float(o[n], `construct '${name}'`);
+    }
+    lost.register(node, [c.id, id]);
+    if (o) { for (const k of ['channelCount', 'channelCountMode', 'channelInterpretation']) if (o[k] !== undefined) node[k] = o[k]; }
+    return node;
+  };
+  const known = (a, c) => { const n = c.name; if (!a.length) throw new TypeError(`Failed to construct '${n}': 1 argument required, but only 0 present.`); if (!(a[0] instanceof BaseAudioContext)) throw new TypeError(`Failed to construct '${n}': parameter 1 is not of type 'BaseAudioContext'.`); return a[1] || {}; };
+  const paramsOf = (c, ...names) => getters(c.prototype, Object.fromEntries(names.map(n => [n, function () { return this[S][n]; }])));
+  const property = (c, k, check) => accessor(c.prototype, k, function () { return this[S][k]; }, function (v) { const s = this[S]; v = check.call(this, v); if (v === undefined) return; s[k] = v; $.soundSet(s.ctx[S].id, s.id, k, typeof v === 'boolean' ? +v : v); });
+  const oneOf = (...all) => v => all.includes(v = String(v)) ? v : undefined;
+  const take = (node, o, ...names) => { for (const n of names) if (o[n] !== undefined) node[n] = o[n]; };
+
+  class AudioDestinationNode extends AudioNode { constructor(k, ctx, count) { super(k); hidden(this, S, { ctx, id: 0, kind: 'output', ins: 1, outs: 0, count, mode: 'explicit', plainly: false, most: ctx instanceof OfflineAudioContext ? count : 2, free: ctx instanceof OfflineAudioContext }); } get maxChannelCount() { return this[S].most; } }
+  class AudioListener {
+    constructor(k, ctx) { if (k !== S) illegal(); hidden(this, S, {}); ['positionX', 'positionY', 'positionZ', 'forwardX', 'forwardY', 'forwardZ', 'upX', 'upY', 'upZ'].forEach((n, i) => { this[S][n] = new AudioParam(S, ctx, 1, i, ['AudioListener.' + n, i === 5 ? -1 : +(i === 7)]); }); }
+    setPosition(x, y, z) { need(arguments, 3); this.positionX.value = x; this.positionY.value = y; this.positionZ.value = z; }
+    setOrientation(x, y, z, a, b, c) { need(arguments, 6); this.forwardX.value = x; this.forwardY.value = y; this.forwardZ.value = z; this.upX.value = a; this.upY.value = b; this.upZ.value = c; }
+  }
+  paramsOf(AudioListener, 'positionX', 'positionY', 'positionZ', 'forwardX', 'forwardY', 'forwardZ', 'upX', 'upY', 'upZ');
+
+  class GainNode extends AudioNode { constructor(ctx) { const o = known(arguments, GainNode); super(S); setUp(this, ctx, o, ['gain', 1, 1, [['gain', 1]]]); } }
+  paramsOf(GainNode, 'gain');
+  class DelayNode extends AudioNode {
+    constructor(ctx) {
+      const o = known(arguments, DelayNode), to = "Failed to construct 'DelayNode': "; super(S); const most = o.maxDelayTime === undefined ? 1 : double(o.maxDelayTime, "construct 'DelayNode'");
+      if (most <= 0 || most >= 180) throw no('NotSupportedError', to + `The max delay time provided (${most}) is outside the range (0, 180).`);
+      setUp(this, ctx, o, ['delay', 1, 1, [['delayTime', 0, 0, most]]], 0, 0, most);
+    }
+  }
+  paramsOf(DelayNode, 'delayTime');
+
+  class AudioScheduledSourceNode extends AudioNode {
+    start(when = 0) { begin(this, when, 0, null, "execute 'start' on 'AudioScheduledSourceNode'"); }
+    stop(when = 0) {
+      const s = this[S], to = "execute 'stop' on 'AudioScheduledSourceNode'"; when = double(when, to);
+      if (!s.begun) throw no('InvalidStateError', `Failed to ${to}: cannot call stop without calling start first.`);
+      if (when < 0) throw new RangeError(`Failed to ${to}: The stop time provided (${when}) is less than the minimum bound (0).`);
+      $.soundGo(s.ctx[S].id, s.id, false, when);
+    }
+  }
+  handlers(AudioScheduledSourceNode.prototype, 'ended');
+  const begin = (node, when, offset, duration, to) => {
+    const s = node[S], c = s.ctx[S]; when = double(when, to);
+    if (when < 0) throw new RangeError(`Failed to ${to}: The start time provided (${when}) is less than the minimum bound (0).`);
+    if (s.begun) throw no('InvalidStateError', `Failed to ${to}: cannot call start more than once.`);
+    s.begun = true; if (s.clip) s.clip();
+    // Whoever listens to its end has to be there then.
+    c.busy.set(s.id, node); $.soundGo(c.id, s.id, true, when, offset, duration); c.wake();
+  };
+  const wave = o => o instanceof PeriodicWave;
+  class OscillatorNode extends AudioScheduledSourceNode {
+    constructor(ctx) { const o = known(arguments, OscillatorNode); super(S); setUp(this, ctx, o, ['oscillator', 0, 1, [['frequency', 440, LOW, HALF], ['detune', 0, -153600, 153600]], { type: 'sine' }]); if (wave(o.periodicWave)) this.setPeriodicWave(o.periodicWave); else if (o.type !== undefined) { if (o.type === 'custom') throw no('InvalidStateError', "Failed to construct 'OscillatorNode': A PeriodicWave must be specified if the type is set to \"custom\""); this.type = o.type; } }
+    get type() { return this[S].type; } set type(v) { const s = this[S]; if (v === 'custom') throw no('InvalidStateError', "Failed to set the 'type' property on 'OscillatorNode': 'type' cannot be set directly to 'custom'.  Use setPeriodicWave() to create a custom Oscillator type."); if (!['sine', 'square', 'sawtooth', 'triangle'].includes(v)) return; s.type = v; $.soundSet(s.ctx[S].id, s.id, 'type', v); }
+    setPeriodicWave(w) { need(arguments, 1); if (!wave(w)) throw new TypeError("Failed to execute 'setPeriodicWave' on 'OscillatorNode': parameter 1 is not of type 'PeriodicWave'."); const s = this[S]; s.type = 'custom'; $.soundData(s.ctx[S].id, s.id, 'wave', w[S].re, w[S].im, +w[S].normal); }
+  }
+  paramsOf(OscillatorNode, 'frequency', 'detune');
+  class PeriodicWave {
+    constructor(ctx) {
+      const o = known(arguments, PeriodicWave), to = "Failed to construct 'PeriodicWave': "; let re = o.real && F32.from(o.real), im = o.imag && F32.from(o.imag);
+      if (re && im && re.length !== im.length) throw no('IndexSizeError', to + `length of real array (${re.length}) and length of imaginary array (${im.length}) must match.`);
+      const n = re ? re.length : im ? im.length : 2; if (n < 2) throw no('IndexSizeError', to + `length of the ${re ? 'real' : 'imaginary'} array (${n}) is less than the minimum bound (2).`);
+      if (!re && !im) im = new F32([0, 1]); hidden(this, S, { re: re || new F32(n), im: im || new F32(n), normal: !o.disableNormalization });
+    }
+  }
+  class ConstantSourceNode extends AudioScheduledSourceNode { constructor(ctx) { const o = known(arguments, ConstantSourceNode); super(S); setUp(this, ctx, o, ['constant', 0, 1, [['offset', 1]]]); } }
+  paramsOf(ConstantSourceNode, 'offset');
+  class AudioBufferSourceNode extends AudioScheduledSourceNode {
+    constructor(ctx) { const o = known(arguments, AudioBufferSourceNode); super(S); setUp(this, ctx, o, ['clip', 0, 1, [['playbackRate', 1, undefined, undefined, 'k-rate', true], ['detune', 0, undefined, undefined, 'k-rate', true]], { buffer: null, loop: false, loopStart: 0, loopEnd: 0 }]); take(this, o, 'buffer', 'loop', 'loopStart', 'loopEnd'); }
+    get buffer() { return this[S].buffer; } set buffer(b) {
+      const s = this[S], to = "Failed to set the 'buffer' property on 'AudioBufferSourceNode': "; if (b !== null && !(b instanceof AudioBuffer)) throw new TypeError(to + "Failed to convert value to 'AudioBuffer'.");
+      if (b && s.had) throw no('InvalidStateError', to + 'Cannot set buffer to non-null after it has been already been set to a non-null buffer'); s.had ||= !!b; s.buffer = b;
+      // What it sounds like is what is in it when it begins.
+      s.clip = () => { if (s.buffer) withClip(s.buffer, n => $.soundData(s.ctx[S].id, s.id, 'clip', n)); else $.soundData(s.ctx[S].id, s.id, 'clip', null); }; if (s.begun) s.clip();
+    }
+    start(when = 0, offset, duration) {
+      const to = "execute 'start' on 'AudioBufferSourceNode'", at = offset === undefined ? 0 : double(offset, to), l = duration === undefined ? null : double(duration, to);
+      for (const [n, v] of [['offset', at], ['duration', l]]) if (v < 0) throw new RangeError(`Failed to ${to}: The ${n} provided (${v}) is less than the minimum bound (0).`);
+      begin(this, when, at, l, to);
+    }
+  }
+  paramsOf(AudioBufferSourceNode, 'playbackRate', 'detune');
+  for (const [k, n, f] of [['loop', 'looped', v => !!v], ['loopStart', 'loopStart', v => +v], ['loopEnd', 'loopEnd', v => +v]]) accessor(AudioBufferSourceNode.prototype, k, function () { return this[S][k]; }, function (v) { const s = this[S]; s[k] = f(v); $.soundSet(s.ctx[S].id, s.id, n, +s[k]); });
+
+  const tones = (node, name, a) => {
+    const to = `Failed to execute 'getFrequencyResponse' on '${name}': `; if (a.length < 3) throw new TypeError(to + `3 arguments required, but only ${a.length} present.`);
+    if (a[0].length !== a[1].length || a[0].length !== a[2].length) throw no('InvalidAccessError', to + `The magResponse length must match frequencyHz length`);
+    const [m, p] = $.soundRead(node[S].ctx[S].id, node[S].id, 'response', F32.from(a[0])); a[1].set(new F32(m)); a[2].set(new F32(p));
+  };
+  class BiquadFilterNode extends AudioNode { constructor(ctx) { const o = known(arguments, BiquadFilterNode); super(S); setUp(this, ctx, o, ['filter', 1, 1, [['frequency', 350, 0, HALF], ['detune', 0, -153600, 153600], ['Q', 1], ['gain', 0, undefined, TINY]], { type: 'lowpass' }]); take(this, o, 'type'); } getFrequencyResponse(f, m, p) { tones(this, 'BiquadFilterNode', arguments); } }
+  paramsOf(BiquadFilterNode, 'frequency', 'detune', 'Q', 'gain'); property(BiquadFilterNode, 'type', oneOf('lowpass', 'highpass', 'bandpass', 'lowshelf', 'highshelf', 'peaking', 'notch', 'allpass'));
+  class IIRFilterNode extends AudioNode {
+    constructor(ctx, o) {
+      need(arguments, 2); known(arguments, IIRFilterNode); super(S); const to = "Failed to construct 'IIRFilterNode': ", b = Array.from(o.feedforward, Number), a = Array.from(o.feedback, Number);
+      for (const [n, l] of [['feedforward', b], ['feedback', a]]) if (!l.length || l.length > 20) throw no('NotSupportedError', to + `The number of ${n} coefficients provided (${l.length}) is outside the range [1, 20].`);
+      if (!a[0]) throw no('InvalidStateError', to + 'First feedback coefficient cannot be zero.'); if (b.every(v => !v)) throw no('InvalidStateError', to + 'At least one feedforward coefficient must be non-zero.');
+      setUp(this, ctx, o, ['iir', 1, 1]); $.soundData(ctx[S].id, this[S].id, 'iir', b.map(v => v / a[0]), a.map(v => v / a[0]));
+    }
+    getFrequencyResponse(f, m, p) { tones(this, 'IIRFilterNode', arguments); }
+  }
+  class WaveShaperNode extends AudioNode {
+    constructor(ctx) { const o = known(arguments, WaveShaperNode); super(S); setUp(this, ctx, o, ['shaper', 1, 1, [], { curve: null, oversample: 'none' }]); take(this, o, 'curve', 'oversample'); }
+    get curve() { return this[S].curve; } set curve(v) { const s = this[S]; if (v !== null) { v = F32.from(v); if (v.length < 2) throw no('InvalidAccessError', `Failed to set the 'curve' property on 'WaveShaperNode': The curve length provided (${v.length}) is less than the minimum bound (2).`); } s.curve = v; $.soundData(s.ctx[S].id, s.id, 'curve', v || new F32(0)); }
+  }
+  property(WaveShaperNode, 'oversample', oneOf('none', '2x', '4x'));
+  class DynamicsCompressorNode extends AudioNode { constructor(ctx) { const o = known(arguments, DynamicsCompressorNode), k = ['k-rate', true]; super(S); setUp(this, ctx, o, ['compressor', 1, 1, [['threshold', -24, -100, 0, ...k], ['knee', 30, 0, 40, ...k], ['ratio', 12, 1, 20, ...k], ['attack', 0.003, 0, 1, ...k], ['release', 0.25, 0, 1, ...k]], { mode: 'clamped-max', most: 2 }]); } get reduction() { return $.soundRead(this[S].ctx[S].id, this[S].id, 'reduction') || 0; } }
+  paramsOf(DynamicsCompressorNode, 'threshold', 'knee', 'ratio', 'attack', 'release');
+  class ConvolverNode extends AudioNode {
+    constructor(ctx) { const o = known(arguments, ConvolverNode); super(S); setUp(this, ctx, o, ['room', 1, 1, [], { mode: 'clamped-max', most: 2, buffer: null, normalize: !o.disableNormalization }]); take(this, o, 'buffer'); }
+    get normalize() { return this[S].normalize; } set normalize(v) { this[S].normalize = !!v; }
+    get buffer() { return this[S].buffer; } set buffer(b) {
+      const s = this[S], to = "Failed to set the 'buffer' property on 'ConvolverNode': "; if (b !== null && !(b instanceof AudioBuffer)) throw new TypeError(to + "Failed to convert value to 'AudioBuffer'.");
+      if (b && b.sampleRate !== s.ctx.sampleRate) throw no('NotSupportedError', to + `The buffer sample rate of ${b.sampleRate} does not match the context rate of ${s.ctx.sampleRate} Hz.`);
+      if (b && ![1, 2, 4].includes(b.numberOfChannels)) throw no('NotSupportedError', to + 'The buffer must have 1, 2, or 4 channels, not ' + b.numberOfChannels + '.');
+      s.buffer = b; if (b) withClip(b, n => $.soundData(s.ctx[S].id, s.id, 'room', n, s.normalize)); else $.soundData(s.ctx[S].id, s.id, 'room', null);
+    }
+  }
+  class StereoPannerNode extends AudioNode { constructor(ctx) { const o = known(arguments, StereoPannerNode); super(S); setUp(this, ctx, o, ['side', 1, 1, [['pan', 0, -1, 1]], { mode: 'clamped-max', most: 2 }]); } }
+  paramsOf(StereoPannerNode, 'pan');
+  class PannerNode extends AudioNode {
+    constructor(ctx) { const o = known(arguments, PannerNode); super(S); setUp(this, ctx, o, ['place', 1, 1, [['positionX', 0], ['positionY', 0], ['positionZ', 0], ['orientationX', 1], ['orientationY', 0], ['orientationZ', 0]], { mode: 'clamped-max', most: 2, panningModel: 'equalpower', distanceModel: 'inverse', refDistance: 1, maxDistance: 10000, rolloffFactor: 1, coneInnerAngle: 360, coneOuterAngle: 360, coneOuterGain: 0 }]); take(this, o, 'panningModel', 'distanceModel', 'refDistance', 'maxDistance', 'rolloffFactor', 'coneInnerAngle', 'coneOuterAngle', 'coneOuterGain'); }
+    setPosition(x, y, z) { need(arguments, 3); this.positionX.value = x; this.positionY.value = y; this.positionZ.value = z; }
+    setOrientation(x, y, z) { need(arguments, 3); this.orientationX.value = x; this.orientationY.value = y; this.orientationZ.value = z; }
+  }
+  paramsOf(PannerNode, 'positionX', 'positionY', 'positionZ', 'orientationX', 'orientationY', 'orientationZ');
+  property(PannerNode, 'panningModel', oneOf('equalpower', 'HRTF')); property(PannerNode, 'distanceModel', oneOf('linear', 'inverse', 'exponential'));
+  for (const [k, ok] of [['refDistance', v => v >= 0], ['maxDistance', v => v > 0], ['rolloffFactor', v => v >= 0]]) property(PannerNode, k, v => { v = double(v, `set the '${k}' property on 'PannerNode'`); if (!ok(v)) throw new RangeError(`Failed to set the '${k}' property on 'PannerNode': The ${k} provided (${v}) is ${k === 'maxDistance' ? 'less than or equal to' : 'less than'} the minimum bound (0).`); return v; });
+  for (const k of ['coneInnerAngle', 'coneOuterAngle']) property(PannerNode, k, v => double(v, `set the '${k}' property on 'PannerNode'`));
+  property(PannerNode, 'coneOuterGain', v => { v = double(v, "set the 'coneOuterGain' property on 'PannerNode'"); if (v < 0 || v > 1) throw no('InvalidStateError', `Failed to set the 'coneOuterGain' property on 'PannerNode': The value provided (${v}) is outside the range [0, 1].`); return v; });
+
+  class AnalyserNode extends AudioNode {
+    constructor(ctx) { const o = known(arguments, AnalyserNode); super(S); setUp(this, ctx, o, ['analyser', 1, 1, [], { fftSize: 2048, minDecibels: -100, maxDecibels: -30, smoothingTimeConstant: 0.8 }]); const { minDecibels: a = -100, maxDecibels: b = -30 } = o; if (a >= b) throw range('minDecibels', a, -Infinity, b); if (a >= -30) take(this, o, 'maxDecibels', 'minDecibels'); else take(this, o, 'minDecibels', 'maxDecibels'); take(this, o, 'fftSize', 'smoothingTimeConstant'); }
+    get frequencyBinCount() { return this[S].fftSize / 2; }
+    #read(what) { return new F32($.soundRead(this[S].ctx[S].id, this[S].id, what)[0]); }
+    getFloatFrequencyData(a) { need(arguments, 1); const d = this.#read('tones'); a.set(d.subarray(0, a.length)); }
+    getFloatTimeDomainData(a) { need(arguments, 1); const d = this.#read('shape'); a.set(d.subarray(0, a.length)); }
+    getByteFrequencyData(a) { need(arguments, 1); const d = this.#read('tones'), { minDecibels: low, maxDecibels: high } = this[S], k = 255 / (high - low), n = Math.min(d.length, a.length); for (let i = 0; i < n; i++) { const v = k * (d[i] - low); a[i] = v > 0 ? v < 255 ? v : 255 : 0; } }
+    getByteTimeDomainData(a) { need(arguments, 1); const d = this.#read('shape'), n = Math.min(d.length, a.length); for (let i = 0; i < n; i++) { const v = 128 * (1 + d[i]); a[i] = v > 0 ? v < 255 ? v : 255 : 0; } }
+  }
+  property(AnalyserNode, 'fftSize', v => { v = long(v); if (v < 32 || v > 32768 || v & v - 1) throw no('IndexSizeError', `Failed to set the 'fftSize' property on 'AnalyserNode': The value provided (${v}) is ${v < 32 || v > 32768 ? 'outside the range [32, 32768]' : 'not a power of two'}.`); return v; });
+  property(AnalyserNode, 'minDecibels', function (v) { v = double(v, "set the 'minDecibels' property on 'AnalyserNode'"); if (v >= this[S].maxDecibels) throw no('IndexSizeError', `Failed to set the 'minDecibels' property on 'AnalyserNode': The minDecibels provided (${v}) is greater than or equal to the maximum bound (${this[S].maxDecibels}).`); return v; });
+  property(AnalyserNode, 'maxDecibels', function (v) { v = double(v, "set the 'maxDecibels' property on 'AnalyserNode'"); if (v <= this[S].minDecibels) throw no('IndexSizeError', `Failed to set the 'maxDecibels' property on 'AnalyserNode': The maxDecibels provided (${v}) is less than or equal to the minimum bound (${this[S].minDecibels}).`); return v; });
+  property(AnalyserNode, 'smoothingTimeConstant', v => { v = double(v, "set the 'smoothingTimeConstant' property on 'AnalyserNode'"); if (v < 0 || v > 1) throw no('IndexSizeError', `Failed to set the 'smoothingTimeConstant' property on 'AnalyserNode': The smoothing value provided (${v}) is outside the range [0, 1].`); return v; });
+  const many = (o, k, name, usual) => { const n = o[k] === undefined ? usual : long(o[k]); if (n < 1 || n > 32) throw no('IndexSizeError', `Failed to construct '${name}': The number of ${k === 'numberOfInputs' ? 'inputs' : 'outputs'} provided (${n}) is outside the range [1, 32].`); return n; };
+  class ChannelSplitterNode extends AudioNode { constructor(ctx) { const o = known(arguments, ChannelSplitterNode), n = many(o, 'numberOfOutputs', 'ChannelSplitterNode', 6); super(S); setUp(this, ctx, o, ['split', 1, n, [], { count: n, mode: 'explicit', plainly: true, fixed: 'InvalidStateError' }], n); } }
+  class ChannelMergerNode extends AudioNode { constructor(ctx) { const o = known(arguments, ChannelMergerNode), n = many(o, 'numberOfInputs', 'ChannelMergerNode', 6); super(S); setUp(this, ctx, o, ['merge', n, 1, [], { count: 1, mode: 'explicit', fixed: 'InvalidStateError' }], n); } }
+  class ScriptProcessorNode extends AudioNode { constructor(k, ctx, size, a, b) { super(k); setUp(this, ctx, null, ['script', 1, 1, [], { count: a, mode: 'explicit', fixed: 'NotSupportedError', size, given: b }], a, b, size); ctx[S].busy.set(this[S].id, this); } get bufferSize() { return this[S].size; } }
+  handlers(ScriptProcessorNode.prototype, 'audioprocess');
+  class AudioProcessingEvent extends Event { #o; constructor(t, o = {}) { super(t, o); this.#o = o; } get playbackTime() { return this.#o.playbackTime; } get inputBuffer() { return this.#o.inputBuffer; } get outputBuffer() { return this.#o.outputBuffer; } }
+  class OfflineAudioCompletionEvent extends Event { #b; constructor(t, o) { need(arguments, 2); super(t, o); this.#b = o.renderedBuffer; } get renderedBuffer() { return this.#b; } }
+  const HEARD = new WeakMap();
+  class MediaElementAudioSourceNode extends AudioNode {
+    constructor(ctx, o) {
+      need(arguments, 2); known(arguments, MediaElementAudioSourceNode); const e = o.mediaElement, to = "Failed to construct 'MediaElementAudioSourceNode': "; if (!(e instanceof HTMLMediaElement)) throw new TypeError(to + "Failed to read the 'mediaElement' property from 'MediaElementAudioSourceOptions': Failed to convert value to 'HTMLMediaElement'.");
+      if (HEARD.has(e)) throw no('InvalidStateError', "Failed to execute 'createMediaElementSource' on 'AudioContext': HTMLMediaElement already connected previously to a different MediaElementSourceNode."); super(S);
+      setUp(this, ctx, null, ['film', 0, 1, [], { element: e }]); HEARD.set(e, this); $.soundFilm(ctx[S].id, this[S].id, e);
+    }
+    get mediaElement() { return this[S].element; }
+  }
+
+  class BaseAudioContext extends EventTarget {
+    constructor(k, rate, channels, live) {
+      super(); if (k !== S) illegal(); const [id, own] = $.soundNew(rate, channels, live);
+      hidden(this, S, { id, rate: own, state: 'suspended', busy: new Map(), wake() {}, wished: [] }); SOUNDS.set(id, new WeakRef(this)); lost.register(this, [id, null]);
+      this[S].output = new AudioDestinationNode(S, this, channels); this[S].listener = new AudioListener(S, this);
+    }
+    get destination() { return this[S].output; } get sampleRate() { return this[S].rate; } get currentTime() { return this[S].time ?? $.soundTime(this[S].id); } get listener() { return this[S].listener; } get state() { return this[S].state; } get renderQuantumSize() { return 128; }
+    createBuffer(channels, length, sampleRate) { need(arguments, 3); return new AudioBuffer({ numberOfChannels: channels, length, sampleRate }); }
+    createPeriodicWave(real, imag, o = {}) { need(arguments, 2); return new PeriodicWave(this, { ...o, real, imag }); }
+    createDelay(maxDelayTime = 1) { return new DelayNode(this, { maxDelayTime }); }
+    createIIRFilter(feedforward, feedback) { need(arguments, 2); return new IIRFilterNode(this, { feedforward, feedback }); }
+    createChannelSplitter(numberOfOutputs = 6) { return new ChannelSplitterNode(this, { numberOfOutputs }); } createChannelMerger(numberOfInputs = 6) { return new ChannelMergerNode(this, { numberOfInputs }); }
+    createScriptProcessor(size = 0, a = 2, b = 2) {
+      const to = "Failed to execute 'createScriptProcessor' on 'BaseAudioContext': "; size = long(size); a = long(a); b = long(b);
+      if (size && ![256, 512, 1024, 2048, 4096, 8192, 16384].includes(size)) throw no('IndexSizeError', to + `buffer size (${size}) must be 0 or a power of two between 256 and 16384.`);
+      if (!a && !b) throw no('IndexSizeError', to + 'number of input channels and output channels cannot both be zero.'); if (a < 0 || b < 0 || a > 32 || b > 32) throw no('IndexSizeError', to + `number of channels is outside the range [0, 32].`);
+      return new ScriptProcessorNode(S, this, size || 1024, a, b);
+    }
+    decodeAudioData(data, ok, bad) {
+      const to = "Failed to execute 'decodeAudioData' on 'BaseAudioContext': "; if (!(data instanceof ArrayBuffer)) return Promise.reject(new TypeError(to + "parameter 1 is not of type 'ArrayBuffer'."));
+      if (data.detached) return Promise.reject(no('DataCloneError', to + 'Cannot decode detached ArrayBuffer'));
+      const s = this[S]; data = data.transfer();
+      const p = new Promise((good, fail) => $.soundDecode(data, s.rate, (clip, count, length) => { if (!clip) { fail(no('EncodingError', 'Unable to decode audio data')); return; } good(new AudioBuffer(S, clip, s.rate, count, length)); }));
+      const called = f => typeof f === 'function' && (v => { try { f(v); } catch (x) { report(x); } }); if (ok || bad) p.then(called(ok) || undefined, called(bad) || undefined); return p;
+    }
+  }
+  handlers(BaseAudioContext.prototype, 'statechange');
+  for (const [k, C] of Object.entries({ Analyser: AnalyserNode, BiquadFilter: BiquadFilterNode, BufferSource: AudioBufferSourceNode, ConstantSource: ConstantSourceNode, Convolver: ConvolverNode, DynamicsCompressor: DynamicsCompressorNode, Gain: GainNode, Oscillator: OscillatorNode, Panner: PannerNode, StereoPanner: StereoPannerNode, WaveShaper: WaveShaperNode })) hidden(BaseAudioContext.prototype, 'create' + k, { ['create' + k]() { return new C(this); } }['create' + k]);
+  const turn = (ctx, state) => { const s = ctx[S]; if (s.state === state) return; s.state = state; say(ctx, 'statechange'); };
+  // A page that nobody has touched must be quiet.
+  const WAITING = new Set(); let watched = false;
+  const listen = () => { if (watched) return; watched = true; for (const t of ['click', 'keydown', 'mousedown', 'pointerup']) window.addEventListener(t, () => { if (WAITING.size && $.active()) for (const c of [...WAITING]) c[S].wake(); }, true); };
+  class AudioContext extends BaseAudioContext {
+    constructor(o = {}) {
+      const rate = o && o.sampleRate; if (rate !== undefined && !(rate >= 3000 && rate <= 768000)) throw no('NotSupportedError', `Failed to construct 'AudioContext': The hardware sample rate provided (${rate}) is outside the range [3000, 768000].`);
+      super(S, rate === undefined ? 0 : +rate, 2, true); const s = this[S]; s.wants = true;
+      s.wake = () => { if (s.state === 'closed' || s.state === 'running' && s.on || !s.wants) return; if (!$.active()) { WAITING.add(this); listen(); return; } WAITING.delete(this); s.on = true; $.soundRun(s.id, true); $.task(() => { if (!s.on || s.state === 'closed') return; const l = s.wished.splice(0); for (const f of l) f(); turn(this, 'running'); }); };
+      s.wake();
+    }
+    get baseLatency() { return 0.01; } get outputLatency() { return this[S].state === 'running' ? 0.09 : 0; } get sinkId() { return ''; }
+    getOutputTimestamp() { const t = this.currentTime; return { contextTime: Math.max(0, t - this.outputLatency), performanceTime: performance.now() }; }
+    resume() { const s = this[S]; if (s.state === 'closed') return Promise.reject(no('InvalidStateError', "Failed to execute 'resume' on 'AudioContext': Cannot resume a closed AudioContext.")); s.wants = true; if (s.state === 'running') return Promise.resolve(); return new Promise(ok => { s.wished.push(ok); s.on = false; s.wake(); }); }
+    suspend() { const s = this[S]; if (s.state === 'closed') return Promise.reject(no('InvalidStateError', "Failed to execute 'suspend' on 'AudioContext': Cannot suspend a closed AudioContext.")); s.wants = s.on = false; WAITING.delete(this); $.soundRun(s.id, false); return new Promise(ok => $.task(() => { ok(); if (!s.on) turn(this, 'suspended'); })); }
+    close() { const s = this[S]; if (s.state === 'closed') return Promise.reject(no('InvalidStateError', "Failed to execute 'close' on 'AudioContext': Cannot close a closed AudioContext.")); s.time = this.currentTime; s.on = false; WAITING.delete(this); s.busy.clear(); $.soundLose(s.id, null); return new Promise(ok => $.task(() => { ok(); turn(this, 'closed'); })); }
+    createMediaElementSource(mediaElement) { need(arguments, 1); return new MediaElementAudioSourceNode(this, { mediaElement }); }
+  }
+  handlers(AudioContext.prototype, 'error sinkchange');
+  class OfflineAudioContext extends BaseAudioContext {
+    constructor(channels, length, rate) {
+      const to = "Failed to construct 'OfflineAudioContext': "; if (channels !== null && typeof channels === 'object') ({ numberOfChannels: channels = 1, length, sampleRate: rate } = channels); else need(arguments, 3);
+      channels = long(channels); length = long(length); rate = +rate;
+      if (channels < 1 || channels > 32) throw no('NotSupportedError', to + `The number of channels provided (${channels}) is outside the range [1, 32].`); if (length < 1) throw no('NotSupportedError', to + `The number of frames provided (${length}) is less than the minimum bound (1).`);
+      if (!(rate >= 3000 && rate <= 768000)) throw no('NotSupportedError', to + `The sample rate provided (${rate}) is outside the range [3000, 768000].`);
+      super(S, rate, channels, false); Object.assign(this[S], { length, channels });
+    }
+    get length() { return this[S].length; }
+    startRendering() {
+      const s = this[S]; if (s.begun) return Promise.reject(no('InvalidStateError', "Failed to execute 'startRendering' on 'OfflineAudioContext': cannot call startRendering more than once")); s.begun = true; $.task(() => turn(this, 'running'));
+      return new Promise(ok => $.soundRender(s.id, s.length, clip => { s.time = $.soundTime(s.id); const b = new AudioBuffer(S, clip, s.rate, s.channels, s.length); s.busy.clear(); turn(this, 'closed'); ok(b); $.task(() => dispatch(this, trust(new OfflineAudioCompletionEvent('complete', { renderedBuffer: b })), true)); }));
+    }
+    suspend() { return Promise.reject(no('InvalidStateError', "Failed to execute 'suspend' on 'OfflineAudioContext': cannot suspend this context")); }
+    resume() { return Promise.reject(no('InvalidStateError', "Failed to execute 'resume' on 'OfflineAudioContext': cannot resume a context that has not started")); }
+  }
+  handlers(OfflineAudioContext.prototype, 'complete');
+  $.soundEvent = (id, n, time, sound) => {
+    const r = SOUNDS.get(id), c = r && r.deref(); if (!c) { SOUNDS.delete(id); return; }
+    const s = c[S], node = s.busy.get(n); if (!node) { if (sound) $.soundData(id, n, 'answer', []); return; }
+    if (!sound) { s.busy.delete(n); say(node, 'ended'); return; }
+    const x = node[S], buffer = l => { const b = new AudioBuffer({ numberOfChannels: Math.max(1, l.length), length: x.size, sampleRate: s.rate }); l.forEach((d, i) => b.getChannelData(i).set(new F32(d))); return b; };
+    const out = buffer(Array.from({ length: x.given }, () => new ArrayBuffer(x.size * 4))), all = out[S].data;
+    dispatch(node, trust(new AudioProcessingEvent('audioprocess', { playbackTime: time, inputBuffer: buffer(sound), outputBuffer: out })), true);
+    $.soundData(id, n, 'answer', all.slice(0, x.given));
+  };
+  [AudioBuffer, AudioParam, AudioNode, AudioDestinationNode, AudioListener, GainNode, DelayNode, AudioScheduledSourceNode, OscillatorNode, PeriodicWave, ConstantSourceNode, AudioBufferSourceNode, BiquadFilterNode, IIRFilterNode, WaveShaperNode, DynamicsCompressorNode, ConvolverNode, StereoPannerNode, PannerNode, AnalyserNode, ChannelSplitterNode, ChannelMergerNode, ScriptProcessorNode, AudioProcessingEvent, OfflineAudioCompletionEvent, MediaElementAudioSourceNode, BaseAudioContext, AudioContext, OfflineAudioContext].forEach(c => {
+    const all = Object.getOwnPropertyDescriptors(c.prototype); delete all.constructor; for (const k in all) all[k].enumerable = true;
+    Object.defineProperties(c.prototype, all); tagged(c); expose(c);
+  });
+  }, [[window, 'AudioBuffer AudioParam AudioNode AudioDestinationNode AudioListener GainNode DelayNode AudioScheduledSourceNode OscillatorNode PeriodicWave ConstantSourceNode AudioBufferSourceNode BiquadFilterNode IIRFilterNode WaveShaperNode DynamicsCompressorNode ConvolverNode StereoPannerNode PannerNode AnalyserNode ChannelSplitterNode ChannelMergerNode ScriptProcessorNode AudioProcessingEvent OfflineAudioCompletionEvent MediaElementAudioSourceNode BaseAudioContext AudioContext OfflineAudioContext'.split(' ')]]);
 }
 
 if ($.worker) {

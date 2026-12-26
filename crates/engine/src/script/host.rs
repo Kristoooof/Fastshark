@@ -1990,6 +1990,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
     vm.methods(o, super::worker::NATIVES);
     vm.methods(o, super::database::NATIVES);
     vm.methods(o, super::media::NATIVES);
+    vm.methods(o, super::sound::NATIVES);
     vm.methods(o, super::frames::NATIVES);
     vm.methods(o, super::ranges::NATIVES);
     vm.methods(o, super::service::NATIVES);

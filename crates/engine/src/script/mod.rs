@@ -12,6 +12,7 @@ mod lists;
 mod load;
 pub use load::{Preloaded, preload};
 mod media;
+mod sound;
 pub(crate) use media::can_play;
 mod motion;
 mod names;
@@ -379,6 +380,9 @@ pub(crate) enum Msg {
     Done(usize, service::Make),
     /// The element, the number of its film, and what happened.
     Film(NodeId, u64, crate::media::player::Event),
+    /// Of a graph of Web Audio: nodes that have ended, and what scripts
+    /// have to make.
+    Sound(u64, Vec<u32>, Vec<crate::media::graph::Wish>),
 }
 
 /// A stylesheet with the element it comes from.
@@ -538,6 +542,7 @@ pub(crate) struct World {
     loose_images: Vec<NodeId>,
     canvases: HashMap<NodeId, crate::canvas::Canvas>,
     films: HashMap<NodeId, media::Film>,
+    sounds: sound::Sounds,
     /// The user has clicked or typed here, or came by a link.
     active: bool,
     packers: std::collections::BTreeMap<u64, pack::Packer>,
@@ -745,6 +750,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         loose_images: Vec::new(),
         canvases: HashMap::default(),
         films: HashMap::default(),
+        sounds: Default::default(),
         active: setup.history > 1,
         packers: Default::default(),
         decoders: Default::default(),
@@ -929,6 +935,7 @@ impl World {
             self.images.remove(n);
             self.canvases.remove(n);
             self.films.remove(n);
+            self.sounds.taps.remove(n);
             self.documents.remove(n);
             self.xml.remove(n);
             self.owners.remove(n);
@@ -1845,6 +1852,7 @@ fn receive(vm: &mut Vm, m: Msg) {
         Msg::Services(id, state, seen) => service::changed(vm, id, state, *seen),
         Msg::Done(callback, make) => service::done(vm, callback, make),
         Msg::Film(id, number, e) => media::happened(vm, id, number, e),
+        Msg::Sound(id, ended, wishes) => sound::happened(vm, id, ended, wishes),
         Msg::Images => {
             world(vm).loading_images -= 1;
             images_arrived(vm);

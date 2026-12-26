@@ -8,6 +8,7 @@ use crate::dom::NodeId;
 use crate::image::{Bitmap, ImageData};
 use crate::media::draw::draw;
 use crate::media::file::{self, Piece};
+use crate::media::graph::Tap;
 use crate::media::player::{Bar, Event, Player, Refusal, Surface};
 use crate::paint::Rect;
 use crate::state::Drawing;
@@ -42,9 +43,20 @@ impl World {
         let sink = self.sink.clone();
         let player = Player::new(&self.engine.mixer, surface.clone(), tell, move || sink(Output::Film));
         player.set_visible(self.visible);
+        if let Some(t) = self.sounds.taps.get(&id) {
+            player.set_tap(t.clone());
+        }
         self.drop_film(id);
         self.films.insert(id, Film { player, surface, number, foreign: false });
         self.film_controls(id);
+    }
+
+    /// Its sound goes to a script from now on.
+    pub(super) fn tap_film(&mut self, id: NodeId, tap: Arc<Tap>) {
+        if let Some(f) = self.films.get(&id) {
+            f.player.set_tap(if f.foreign { Arc::default() } else { tap.clone() });
+        }
+        self.sounds.taps.insert(id, tap);
     }
 
     pub(super) fn drop_film(&mut self, id: NodeId) {
@@ -99,6 +111,10 @@ impl World {
         let origin = self.url.origin();
         let Some(f) = self.films.get_mut(&id) else { return };
         f.foreign = !matches!(url.scheme(), "blob" | "data") && url.origin() != origin;
+        if f.foreign && self.sounds.taps.contains_key(&id) {
+            // Nor may a page listen to what is not its own.
+            f.player.set_tap(Default::default());
+        }
         let filler = f.player.filler();
         let (engine, page, partition) = (self.engine.clone(), self.url.clone(), self.page.site.partition.clone());
         let own = match url.scheme() {

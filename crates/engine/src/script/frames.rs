@@ -466,6 +466,7 @@ impl World {
         (self.workers, self.sockets) = Default::default();
         (self.styles, self.view, self.boxes, self.last) = (None, None, None, None);
         self.films.clear();
+        self.sounds = Default::default();
         self.canvases.clear();
         self.kept = Default::default();
         self.engine.services.leave(&self.engine, self.number, &self.url);

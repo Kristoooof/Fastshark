@@ -7,6 +7,7 @@ pub mod blocks;
 pub mod codec;
 pub mod draw;
 pub mod file;
+pub mod graph;
 pub mod hdr;
 pub mod mp4;
 pub mod music;

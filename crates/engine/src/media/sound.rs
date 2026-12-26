@@ -2,6 +2,7 @@
 //! films of the process mixed together. What is being heard is also the clock
 //! that pictures follow.
 
+use super::graph::Tap;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
@@ -74,6 +75,8 @@ struct Queue {
     last: Option<i64>,
     /// Volume of the last frame, to change it without a click.
     level: f32,
+    /// Where a script wants to have it instead of the loudspeaker.
+    tap: Option<Arc<Tap>>,
 }
 
 /// The sound of one film.
@@ -88,9 +91,16 @@ const PERIOD: Duration = Duration::from_millis(25);
 /// The device is closed after so much silence, so the computer can sleep.
 const IDLE: Duration = Duration::from_secs(3);
 
+/// Makes sound only when it is needed.
+pub trait Instrument: Send + Sync {
+    /// Adds to the frames, unless it does not play now.
+    fn play(&self, out: &mut [Frame], rate: u32) -> bool;
+}
+
 #[derive(Default)]
 struct Room {
     voices: Vec<Weak<Voice>>,
+    instruments: Vec<Weak<dyn Instrument>>,
     device: Option<Arc<dyn Device>>,
     /// The thread is there.
     working: bool,
@@ -114,6 +124,16 @@ impl Mixer {
         let v = Arc::new(Voice { queue: Mutex::new(queue), mixer: self.clone() });
         lock(&self.room).voices.push(Arc::downgrade(&v));
         v
+    }
+
+    /// From now on this plays along whenever it runs.
+    pub fn join(self: &Arc<Self>, i: Weak<dyn Instrument>) {
+        lock(&self.room).instruments.push(i);
+    }
+
+    /// Something may have begun to play.
+    pub fn wake(self: &Arc<Self>) {
+        self.work();
     }
 
     fn device(&self) -> Arc<dyn Device> {
@@ -172,8 +192,11 @@ impl Mixer {
             let ahead = (AHEAD.as_secs_f64() * f64::from(d.rate())) as u64;
             let until = taken + ahead.max(3 * d.chunk()).min(16 << 10);
             at = at.max(taken);
+            let instruments: Vec<_>;
             let voices: Vec<_> = {
                 let mut room = lock(&self.room);
+                room.instruments.retain(|v| v.strong_count() > 0);
+                instruments = room.instruments.iter().filter_map(Weak::upgrade).collect();
                 room.voices.retain(|v| v.strong_count() > 0);
                 room.voices.iter().filter_map(Weak::upgrade).collect()
             };
@@ -183,6 +206,9 @@ impl Mixer {
             for v in &voices {
                 any |= v.add(at, &mut out, d.rate());
             }
+            for i in &instruments {
+                any |= i.play(&mut out, d.rate());
+            }
             if any {
                 last = Instant::now();
             }
@@ -191,7 +217,7 @@ impl Mixer {
             }
             d.write(at, &out);
             at = until.max(at);
-            drop(voices);
+            drop((voices, instruments));
             let mut room = lock(&self.room);
             if last.elapsed() > IDLE {
                 (room.working, room.device) = (false, None);
@@ -225,9 +251,13 @@ impl Voice {
             while q.marks.len() > 64 {
                 q.marks.pop_front();
             }
-            for (o, f) in out.iter_mut().zip(q.frames.drain(..n)) {
+            let sound = q.frames.drain(..n).map(|f| {
                 q.level += (goal - q.level).clamp(-0.002, 0.002);
-                *o = [o[0] + f[0] * q.level, o[1] + f[1] * q.level];
+                f.map(|v| v * q.level)
+            });
+            match &q.tap {
+                Some(t) => t.push(sound),
+                None => out.iter_mut().zip(sound).for_each(|(o, f)| *o = [o[0] + f[0], o[1] + f[1]]),
             }
             q.time += (n as f64 * q.speed * 1e6 / f64::from(rate)) as i64;
         }
@@ -267,6 +297,10 @@ impl Voice {
         if on {
             self.mixer.work();
         }
+    }
+
+    pub fn set_tap(&self, t: Arc<Tap>) {
+        lock(&self.queue).tap = Some(t);
     }
 
     pub fn set_volume(&self, v: f32) {
