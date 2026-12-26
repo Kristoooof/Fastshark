@@ -55,7 +55,7 @@ input, button, select, textarea { display: inline-block; font: 13.3333px Arial, 
   color: #000; text-align: start; text-indent: 0; text-transform: none; line-height: normal }
 input, textarea { background: #fff; border: 1px solid #767676; border-radius: 2px;
   padding: 2px 3px; white-space: pre }
-textarea { font-family: monospace; padding: 2px; border-radius: 0; white-space: pre-wrap }
+textarea { font-family: monospace; padding: 2px; border-radius: 0; white-space: pre-wrap; overflow: auto }
 select { background: #fff; border: 1px solid #767676; border-radius: 5px; padding: 1px 6px; white-space: pre;
   box-sizing: border-box }
 button, input:is([type=submit], [type=button], [type=reset]) { background: #efefef; border: 1px solid #767676;

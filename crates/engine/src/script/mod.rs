@@ -31,6 +31,7 @@ use crate::css::sheet::{MediaQuery, Stylesheet, Viewport};
 use crate::dom::{Document, DomBuilder, NodeId};
 use crate::fast::{HashMap, HashSet};
 use crate::image::ImageData;
+use crate::layout::field::{self, Edited, Lines};
 use crate::layout::{Area, Kept, Scrolls, image_source};
 use crate::motion::Animator;
 use crate::net::Flow;
@@ -304,7 +305,7 @@ pub fn is_needed(page: &Page) -> bool {
     // Animations need the event loop as well.
     page.moves()
         || doc.descendants(Document::ROOT).any(|n| {
-            matches!(doc.tag(n), Some("script" | "video" | "audio" | "iframe" | "select"))
+            matches!(doc.tag(n), Some("script" | "video" | "audio" | "iframe" | "select" | "input" | "textarea"))
                 || doc.attrs(n).any(|(k, _)| k.starts_with("on") && k.len() > 3)
         })
 }
@@ -547,6 +548,8 @@ pub(crate) struct World {
     unseen: (Option<Arc<StyleTree>>, HashMap<NodeId, Arc<ComputedStyle>>),
     /// The list of a `<select>`, while it is open.
     choice: Option<NodeId>,
+    /// The mouse selects text in the focused field; what it began with.
+    marking: Option<std::ops::Range<usize>>,
     /// Nobody is told about scrolling.
     trying: bool,
     /// The user has clicked or typed here, or came by a link.
@@ -759,6 +762,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         sounds: Default::default(),
         trying: false,
         choice: None,
+        marking: None,
         unseen: Default::default(),
         active: setup.history > 1,
         packers: Default::default(),
@@ -2076,8 +2080,11 @@ fn input(vm: &mut Vm, i: Input) {
         Input::Copy { cut } => drop(vm.enter(|vm| ranges::copy(vm, cut))),
         Input::Selected(s) => ranges::chosen(vm, s),
         Input::SelectAll => {
-            if let Some(f) = &mut world(vm).session.field {
-                f.text.focus();
+            let w = world(vm);
+            if let Some(f) = &mut w.session.field {
+                f.text.select_all();
+                w.session.edited();
+                w.state_changed();
             }
         }
         Input::Went { url, state } => {
@@ -2253,9 +2260,113 @@ fn hold_down(vm: &mut Vm, on: Option<NodeId>) {
     }
 }
 
+/// The lines of the focused field, for `f`, and whether it is a secret.
+fn with_lines<T>(vm: &mut Vm, f: impl FnOnce(&Lines, &str, bool) -> T) -> Option<T> {
+    let w = world(vm);
+    let field = w.session.field.as_ref()?;
+    let (node, text) = (field.node, field.text.text.clone());
+    let is_secret = w.doc().attr(node, "type").is_some_and(|t| t.eq_ignore_ascii_case("password"));
+    let v = w.view();
+    let shown = Edited::new(&text, 0, 0, is_secret).shown;
+    let (b, at) = field::find(&v.layout, node, w.scroll, &w.scrolls)?;
+    let inside = |i: usize| b.style.borders()[i] + b.style.padding[i].resolve(b.w);
+    let origin = (at.0 + inside(3), at.1 + inside(0));
+    let y = at.1 - w.scrolls.get(&node).map_or(0.0, |s| s.1);
+    let x = at.0 - w.scrolls.get(&node).map_or(0.0, |s| s.0);
+    let lines = |fonts: &crate::text::PageFonts| {
+        f(&Lines::new(&b.children, (x, y), &shown, origin, &b.style, fonts), &text, is_secret)
+    };
+    Some(v.with_fonts(&w.engine, lines))
+}
+
+/// Moves the cursor of the focused field to a point on the screen.
+fn mark(vm: &mut Vm, m: &Mouse, extend: bool) {
+    let place = |l: &Lines, text: &str, is_secret: bool| Edited::back(text, l.place(m.x, m.y), is_secret);
+    let Some(at) = with_lines(vm, place) else { return };
+    let w = world(vm);
+    let Some(f) = &mut w.session.field else { return };
+    let clicks = if extend { 0 } else { m.clicks };
+    let all = 0..f.text.text.len();
+    let first = match clicks {
+        2 => f.text.word_around(at),
+        3.. if f.text.multiline => {
+            let start = f.text.text[..at].rfind('\n').map_or(0, |i| i + 1);
+            start..f.text.text[at..].find('\n').map_or(all.end, |i| at + i + 1)
+        }
+        3.. => all,
+        _ => at..at,
+    };
+    if clicks > 1 {
+        f.text.go(first.start, false);
+        f.text.go(first.end, true);
+    } else {
+        // Whole words stay selected on both sides of where it began.
+        let kept = w.marking.clone().filter(|r| extend && !r.is_empty());
+        if let Some(r) = kept {
+            let word = f.text.word_around(at);
+            f.text.go(if at < r.start { r.end } else { r.start }, false);
+            f.text.go(if at < r.start { word.start } else { word.end.max(r.end) }, true);
+        } else {
+            f.text.go(at, extend);
+        }
+    }
+    if !extend {
+        w.marking = Some(first);
+    }
+    w.session.edited();
+    w.state_changed();
+    keep_in_view(vm);
+}
+
+/// Scrolls a field so that its cursor can be seen.
+fn keep_in_view(vm: &mut Vm) {
+    let Some(caret) = world(vm).session.field.as_ref().filter(|f| f.text.multiline).map(|f| f.text.cursor) else {
+        return;
+    };
+    let Some((_, y, h)) = with_lines(vm, |l, _, _| l.at(caret)) else { return };
+    let w = world(vm);
+    let Some(n) = w.session.field.as_ref().map(|f| f.node) else { return };
+    let Some(a) = w.measure(n) else { return };
+    let (top, bottom) = (a.rect[1] + a.borders[0], a.rect[3] - a.borders[2]);
+    let old = w.scrolls.get(&n).copied().unwrap_or_default().1;
+    let by = if y < top { y - top - a.padding[0] } else { (y + h - bottom + a.padding[2]).max(0.0) };
+    if by != 0.0 {
+        host::scroll_box(w, n, None, Some(old + by));
+    }
+}
+
+/// Lines on the screen are not those of the text.
+fn step_line(vm: &mut Vm, k: &Key) -> bool {
+    let Some((caret, true)) = world(vm).session.field.as_ref().map(|f| (f.text.cursor, f.text.multiline)) else {
+        return false;
+    };
+    let to = with_lines(vm, |l, text, _| {
+        let (x, y, h) = l.at(caret);
+        match k.key.as_str() {
+            "ArrowUp" if l.is_first(y) => 0,
+            "ArrowDown" if l.is_last(y) => text.len(),
+            "ArrowUp" => l.place(x, y - h / 2.0),
+            "ArrowDown" => l.place(x, y + h * 1.5),
+            "Home" => l.place(-1e4, y + h / 2.0),
+            _ => l.place(1e5, y + h / 2.0),
+        }
+    });
+    let w = world(vm);
+    let (Some(to), Some(f)) = (to, &mut w.session.field) else { return false };
+    f.text.go(to, k.modifiers.shift);
+    w.session.edited();
+    w.state_changed();
+    keep_in_view(vm);
+    true
+}
+
 fn mouse(vm: &mut Vm, m: Mouse) {
     if m.kind == MouseKind::Up {
         hold_down(vm, None);
+        world(vm).marking = None;
+    }
+    if m.kind == MouseKind::Move && m.buttons & 1 != 0 && world(vm).marking.is_some() {
+        mark(vm, &m, true);
     }
     world(vm).mouse = (m.kind != MouseKind::Leave).then_some(m);
     let Some(t) = point(vm, &m) else { return };
@@ -2326,8 +2437,14 @@ fn mouse(vm: &mut Vm, m: Mouse) {
                 if to.is_some() || doc.closest(t, "label").is_none() {
                     move_focus(vm, to);
                 }
-                if let Some((n, Control::Select)) = state::control_at(&doc, t) {
-                    open_choice(vm, n);
+                let field = world(vm).session.field.as_ref().map(|f| f.node);
+                match state::control_at(&doc, t) {
+                    Some((n, Control::Select)) => open_choice(vm, n),
+                    Some((n, Control::Text { .. })) if field == Some(n) => {
+                        (world(vm).sink)(Output::NoSelecting);
+                        mark(vm, &m, m.modifiers.shift);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -2482,7 +2599,14 @@ fn key(vm: &mut Vm, k: &Key) {
     }
     if k.key == "Tab" {
         let next = next_focusable(&doc, focus, k.modifiers.shift);
-        return move_focus(vm, next);
+        move_focus(vm, next);
+        let w = world(vm);
+        if let Some(f) = w.session.field.as_mut().filter(|f| !f.text.multiline) {
+            f.text.select_all();
+            w.session.edited();
+            w.state_changed();
+        }
+        return;
     }
     if let Some(f) = focus
         && world(vm).session.field.is_some()
@@ -2502,9 +2626,14 @@ fn key(vm: &mut Vm, k: &Key) {
             return;
         }
     }
+    if matches!(k.key.as_str(), "ArrowUp" | "ArrowDown" | "Home" | "End") && !k.modifiers.ctrl && step_line(vm, k) {
+        return;
+    }
     let w = world(vm);
     let effect = w.session.key(&doc, k);
     w.state_changed();
+    keep_in_view(vm);
+    let w = world(vm);
     match effect {
         Effect::None => (w.sink)(Output::Unused(k.clone())),
         Effect::Done | Effect::Reset(_) => {}

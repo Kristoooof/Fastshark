@@ -6,6 +6,7 @@
 mod block;
 mod boxes;
 pub mod changes;
+pub mod field;
 mod flex;
 mod float;
 mod grid;
@@ -27,6 +28,7 @@ use crate::style::{ComputedStyle, StyleTree};
 use crate::svg::Vectors;
 use crate::text::{FontSet, Shaped, TextBackend};
 use boxes::{BoxKind, BoxNode};
+use field::Lines;
 use float::Floats;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -75,6 +77,9 @@ pub struct Fragment {
 
 /// Scroll offsets of boxes inside the page.
 pub type Scrolls = HashMap<NodeId, (f32, f32)>;
+
+/// Behind the text that is selected in a field.
+const SELECTED: Color = Color(0xFFA8_CDF5);
 
 /// What is under a point of the page.
 #[derive(Debug, Default)]
@@ -1030,21 +1035,26 @@ impl<'a> Ctx<'a> {
             inner.first_baseline = inner.first_baseline.map(|v| v + dy);
             inner.last_baseline = inner.last_baseline.map(|v| v + dy);
         }
-        if let Some(before) = &b.caret {
-            let line = before.rsplit('\n').next().unwrap_or_default();
-            let x = self.text.shape(line, s).width;
+        if let Some(c) = &b.caret {
+            let first = inner.children.first().map_or(0.0, |c| c.y);
+            let lines = Lines::new(&inner.children, (0.0, 0.0), &c.shown, (0.0, first), s, self.text);
+            let (x, y, _) = lines.at(c.caret);
             let m = self.text.metrics(s);
-            let row = before.matches('\n').count() as f32;
-            let label = inner.children.first().map_or((0.0, 0.0), |c| (c.x, c.y));
             // Long text slides to the left to keep the cursor in view.
-            let slide = (x - cw + 2.0).max(0.0);
+            let slide = if c.shown.contains('\n') { 0.0 } else { (x - cw + 2.0).max(0.0) };
+            let bar = |[x, y, w, h]: [f32; 4], color: Color| {
+                let mut style = ComputedStyle::initial().child();
+                style.background = Some(color);
+                let f = Fragment::new(b.node, &Arc::new(style), w, h, FragmentKind::Box, Vec::new());
+                Child { x: x - slide, y, frag: Arc::new(f) }
+            };
+            let range = c.caret.min(c.anchor)..c.caret.max(c.anchor);
+            // Below of the letters, or in front of all.
+            let below: Vec<Child> = lines.areas(&range).into_iter().map(|a| bar(a, SELECTED)).collect();
+            let cursor = range.is_empty().then(|| bar([x, y, 1.0, m.ascent + m.descent], s.color));
             inner.children.iter_mut().for_each(|c| c.x -= slide);
-            let mut style = ComputedStyle::initial().child();
-            style.background = Some(s.color);
-            let h = m.ascent + m.descent;
-            let line_h = if row > 0.0 { inner.height / (before.matches('\n').count() + 1) as f32 } else { h };
-            let bar = Fragment::new(b.node, &Arc::new(style), 1.0, h, FragmentKind::Box, Vec::new());
-            inner.children.push(Child { x: x - slide, y: label.1 + row * line_h.max(h), frag: Arc::new(bar) });
+            inner.children.splice(0..0, below);
+            inner.children.extend(cursor);
         }
         let (dx, dy) = (e.left(), e.top());
         for c in &mut inner.children {

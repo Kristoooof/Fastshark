@@ -1,0 +1,34 @@
+<!doctype html><meta charset=utf-8><style>*{margin:0;font:16px Arial,Liberation Sans}input,textarea{display:block;width:300px;box-sizing:border-box;padding:0;border:0}textarea{height:60px;width:200px;resize:none}</style>
+<input id=a value="alma körte szilva"><input id=p type=password value="titok"><textarea id=t>első sor
+hosszabb sor, amely biztosan több sorba törik, mert széles
+
+vége</textarea>
+<script>
+const wait = ms => new Promise(r => setTimeout(r, ms)), q = s => document.querySelector(s);
+const user = async what => { console.log('user ' + what); await wait(130); };
+const say = (what, e) => console.log(what + ' ' + JSON.stringify([e.value.slice(e.selectionStart, e.selectionEnd), e.selectionStart, e.selectionEnd, e.value.length]));
+onload = async () => {
+  const [a, p, t] = ['#a', '#p', '#t'].map(q);
+  await user('click 36 9'); say('click', a);
+  await user('drag 1 9 80 9'); say('drag', a);
+  await user('click 200 9'); await user('drag 80 9 40 9'); say('back', a);
+  await user('double 60 9'); say('double', a);
+  await user('triple 60 9'); say('triple', a);
+  await user('type x'); say('typed over', a);
+  await user('press Control+z'); say('undone', a);
+  await user('press End'); await user('press Control+Shift+ArrowLeft'); say('word', a);
+  await user('press Backspace'); say('gone', a);
+  await user('press Home'); await user('press Shift+ArrowRight'); await user('press Shift+ArrowRight'); say('two', a);
+  await user('press ArrowRight'); say('right end', a);
+  await user('press Control+Delete'); say('word gone', a);
+  await user('press Tab'); say('tab', p);
+  await user('press ArrowLeft'); await user('press Shift+ArrowRight'); say('secret', p);
+  const y = t.getBoundingClientRect().top; t.focus(); t.setSelectionRange(3, 3);
+  await user('press ArrowDown'); say('down', t); await user('press ArrowDown'); say('wrapped', t); await user('press Home'); say('home', t); await user('press Shift+ArrowUp'); say('up', t);
+  await user('press ArrowUp'); await user('press ArrowUp'); await user('press ArrowUp'); say('top', t);
+  await user('press Control+End'); say('last', t); console.log(t.scrollTop > 10); await user('press ArrowUp'); say('empty line', t);
+  t.scrollTop = 0; await wait(50); await user('click 60 ' + (y + 27)); say('click', t); await user('double 20 ' + (y + 27)); say('double', t);
+  a.focus(); a.setSelectionRange(1, 3, 'backward'); say('set', a); await user('press Shift+ArrowLeft'); say('direction', a); a.select(); say('all', a); a.value = 'új'; say('value', a);
+  console.log('finished');
+};
+</script>

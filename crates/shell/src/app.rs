@@ -106,6 +106,8 @@ struct App {
     closed: Vec<Url>,
     /// The scroll bar is held.
     dragging: bool,
+    /// Where the mouse began to select in the address bar.
+    marking: Option<usize>,
     zoom: f32,
     clipboard: Option<arboard::Clipboard>,
     /// Tab, size and scale that a page was told last.
@@ -193,6 +195,7 @@ pub fn run(
         resend: None,
         closed: Vec::new(),
         dragging: false,
+        marking: None,
         zoom: 1.0,
         clipboard: None,
         told: None,
@@ -1004,7 +1007,7 @@ impl App {
     }
 
     fn release(&mut self) {
-        self.dragging = false;
+        (self.dragging, self.marking) = (false, None);
         if std::mem::take(&mut self.pressed) {
             self.page_mouse(MouseKind::Up, 0);
         }
@@ -1342,10 +1345,12 @@ impl App {
             (MouseButton::Left, Hit::Reload) => self.reload_or_stop(),
             (MouseButton::Left, Hit::Address) => {
                 if self.address.focused {
-                    self.address.all_selected = false;
+                    let (at, shift) = (self.address_place(), self.modifiers.shift_key());
+                    self.address.go(at, shift);
                 } else {
                     self.address.focus();
                 }
+                self.marking = Some(self.address_place());
             }
             (MouseButton::Left, Hit::ScrollBar) => self.dragging = true,
             _ => {}
@@ -1396,6 +1401,12 @@ impl App {
     fn set_zoom(&mut self, zoom: f32) {
         self.zoom = zoom.clamp(0.3, 5.0);
         self.look_again();
+    }
+
+    /// The place in the address under the mouse.
+    fn address_place(&self) -> usize {
+        let Some(chrome) = self.chrome() else { return self.address.text.len() };
+        chrome.address_at(&self.engine.fonts, &self.address, self.mouse.x as i32)
     }
 
     /// The focused text field of the browser itself.
@@ -1460,12 +1471,12 @@ impl App {
                         self.page_input(TabInput::Copy { cut });
                         return true;
                     };
-                    if !f.all_selected {
+                    if f.selection().is_empty() {
                         return true;
                     }
-                    let text = f.text.clone();
+                    let text = f.selected().to_string();
                     if cut {
-                        f.delete(true);
+                        f.delete(true, false);
                         self.find_edited();
                     }
                     if let Some(b) = self.clipboard() {
@@ -1491,17 +1502,18 @@ impl App {
     }
 
     fn dialog_key(&mut self, e: &KeyEvent) {
+        let held = self.modifiers();
         let Some(d) = &mut self.tab().dialog else { return };
         let prompt = d.kind == DialogKind::Prompt;
         match &e.logical_key {
             Key::Named(NamedKey::Enter) => return self.answer_dialog(true),
             Key::Named(NamedKey::Escape) => return self.answer_dialog(false),
             Key::Named(NamedKey::Space) if !prompt => return self.answer_dialog(true),
-            Key::Named(NamedKey::Backspace) => d.field.delete(false),
-            Key::Named(NamedKey::Delete) => d.field.delete(true),
-            Key::Named(NamedKey::ArrowLeft) => d.field.step(false),
-            Key::Named(NamedKey::ArrowRight) => d.field.step(true),
-            _ => d.field.insert(e.text.as_deref().unwrap_or_default()),
+            k => {
+                if !d.field.key(edit_key(k), held) {
+                    d.field.insert(e.text.as_deref().unwrap_or_default());
+                }
+            }
         }
         self.look_again();
     }
@@ -1556,6 +1568,7 @@ impl App {
         }
         let searching = !self.address.focused;
         let shift = self.modifiers.shift_key();
+        let held = self.modifiers();
         if let Some(a) = self.bar() {
             match &e.logical_key {
                 Key::Named(NamedKey::Enter) if searching => return self.find_step(if shift { -1 } else { 1 }),
@@ -1568,15 +1581,9 @@ impl App {
                     self.show_address();
                     self.address.focused = false;
                 }
-                Key::Named(NamedKey::ArrowLeft) => a.step(false),
-                Key::Named(NamedKey::ArrowRight) => a.step(true),
-                Key::Named(NamedKey::Home) => (a.cursor, a.all_selected) = (0, false),
-                Key::Named(NamedKey::End) => (a.cursor, a.all_selected) = (a.text.len(), false),
                 k => {
-                    match k {
-                        Key::Named(NamedKey::Backspace) => a.delete(false),
-                        Key::Named(NamedKey::Delete) => a.delete(true),
-                        _ => a.insert(e.text.as_deref().unwrap_or_default()),
+                    if !a.key(edit_key(k), held) {
+                        a.insert(e.text.as_deref().unwrap_or_default());
                     }
                     self.find_edited();
                 }
@@ -1868,6 +1875,11 @@ impl ApplicationHandler<Event> for App {
                 {
                     let dy = c.drag_to_scroll((position.y - old.y) as f32, self.scroll_state());
                     self.tab().tell(TabInput::ScrollBy(dy));
+                } else if let Some(from) = self.marking.filter(|_| (position.x - old.x).abs() >= 1.0) {
+                    let at = self.address_place();
+                    self.address.go(from, false);
+                    self.address.go(at, true);
+                    self.look_again();
                 } else {
                     let before = self.hover;
                     self.update_hover();
@@ -1920,5 +1932,19 @@ impl ApplicationHandler<Event> for App {
             }
             _ => {}
         }
+    }
+}
+
+/// Keys that text fields know, by the names that scripts have for them.
+fn edit_key(k: &Key) -> &str {
+    match k {
+        Key::Named(NamedKey::ArrowLeft) => "ArrowLeft",
+        Key::Named(NamedKey::ArrowRight) => "ArrowRight",
+        Key::Named(NamedKey::Home) => "Home",
+        Key::Named(NamedKey::End) => "End",
+        Key::Named(NamedKey::Backspace) => "Backspace",
+        Key::Named(NamedKey::Delete) => "Delete",
+        Key::Character(c) => c,
+        _ => "",
     }
 }

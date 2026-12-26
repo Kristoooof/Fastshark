@@ -749,9 +749,22 @@ impl Chrome {
         if a.focused {
             c.stroke_round(field, 7.0 * k, self.px(2.0).max(1), t.accent);
         }
-        let inner = Rect { x0: field.x0 + self.px(12.0), x1: self.bookmark().x0, ..field };
-        self.edit(c, fonts, t, a, inner, "Keresés vagy webcím");
+        self.edit(c, fonts, t, a, self.address_text(), "Keresés vagy webcím");
         self.bookmark_icon(c, t, s.bookmarked, s.hover == Hit::Bookmark);
+    }
+
+    fn address_text(&self) -> Rect {
+        let field = self.field();
+        Rect { x0: field.x0 + self.px(12.0), x1: self.bookmark().x0, ..field }
+    }
+
+    /// The place in the address that is nearest to a point.
+    pub fn address_at(&self, fonts: &FontContext, a: &TextField, x: i32) -> usize {
+        let (inner, style) = (self.address_text(), self.font(false));
+        let to = |at: usize| (fonts.shape(&a.text[..at], &style).width * self.scale) as i32;
+        let shift = if a.focused { (to(a.cursor) - (inner.x1 - inner.x0) + 2).max(0) } else { 0 };
+        let places = a.text.char_indices().map(|c| c.0).chain([a.text.len()]);
+        places.min_by_key(|p| (inner.x0 - shift + to(*p) - x).abs()).unwrap_or(0)
     }
 
     /// The contents of a text field.
@@ -764,19 +777,21 @@ impl Chrome {
             self.label(c, fonts, hint, inner, t.faint, false);
         }
         let style = self.font(false);
-        let to_cursor = (fonts.shape(&a.text[..a.cursor], &style).width * k) as i32;
+        let to = |at: usize| (fonts.shape(&a.text[..at], &style).width * k) as i32;
+        let to_cursor = to(a.cursor);
         // Keep the cursor in view when the text is longer than the field.
         let shift = if a.focused { (to_cursor - (inner.x1 - inner.x0) + 2).max(0) } else { 0 };
         let old = c.push_clip(inner);
         let text = Rect { x0: inner.x0 - shift, ..inner };
         let (middle, half) = ((inner.y0 + inner.y1) / 2, self.px(9.0));
         let (y0, y1) = (middle - half, middle + half);
-        if a.focused && a.all_selected {
-            let w = (fonts.shape(&a.text, &style).width * k) as i32;
-            c.fill(Rect { x0: text.x0, y0, x1: text.x0 + w, y1 }, t.accent.with_opacity(0.3));
+        let selected = a.selection();
+        if a.focused && !selected.is_empty() {
+            let (x0, x1) = (text.x0 + to(selected.start), text.x0 + to(selected.end));
+            c.fill(Rect { x0, y0, x1, y1 }, t.accent.with_opacity(0.3));
         }
         self.label(c, fonts, &a.text, text, t.text, false);
-        if a.focused && !a.all_selected {
+        if a.focused && selected.is_empty() {
             c.fill(Rect::new(text.x0 + to_cursor, y0, self.px(1.0).max(1), y1 - y0), t.text);
         }
         c.clip = old;
@@ -799,12 +814,12 @@ mod tests {
         a.insert("ű\n");
         assert_eq!((a.text.as_str(), a.cursor), ("ű", 2));
         a.insert("x");
-        a.step(false);
-        a.delete(false);
+        a.key("ArrowLeft", Default::default());
+        a.delete(false, false);
         assert_eq!((a.text.as_str(), a.cursor), ("x", 0));
-        a.delete(false);
-        a.delete(true);
-        a.delete(true);
+        a.delete(false, false);
+        a.delete(true, false);
+        a.delete(true, false);
         assert_eq!(a.text, "");
     }
 

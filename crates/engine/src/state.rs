@@ -29,6 +29,8 @@ pub struct State {
     pub by_mouse: bool,
     /// Byte position of the text cursor in the focused field.
     pub caret: usize,
+    /// The other end of what is selected there.
+    pub anchor: usize,
     /// What `:scope` means while a script searches.
     pub scope: Option<NodeId>,
     /// Sizes of the elements that rules ask for with `@container`, as the last
@@ -68,7 +70,7 @@ impl State {
     /// Elements that differ between two states.
     pub fn differences(&self, other: &State) -> Vec<NodeId> {
         let mut out = Vec::new();
-        if self.caret != other.caret {
+        if (self.caret, self.anchor) != (other.caret, other.anchor) {
             out.extend(self.focus);
         }
         if self.by_mouse != other.by_mouse {

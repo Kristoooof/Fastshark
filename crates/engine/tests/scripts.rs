@@ -3,7 +3,7 @@
 use fastshark_engine::layout::changes::{difference, scrolled};
 use fastshark_engine::paint::{Canvas, Ground, Painter, Rect};
 use fastshark_engine::script::{self, Input, Mouse, MouseKind, Output, Setup};
-use fastshark_engine::session::Key;
+use fastshark_engine::session::{Key, Modifiers};
 use fastshark_engine::{Engine, Url, Viewport, page};
 use std::path::PathBuf;
 use std::sync::mpsc::channel;
@@ -18,17 +18,29 @@ fn folder() -> PathBuf {
 fn act(what: &str) -> impl Iterator<Item = Input> + use<> {
     let (how, with) = what.split_once(' ').expect("an action");
     let key = |key: &str, text: Option<String>| {
-        let k = Key { key: key.into(), code: String::new(), text, repeat: false, modifiers: Default::default() };
+        let mut modifiers = Modifiers::default();
+        let mut key = key;
+        while let Some((held, rest)) = key.split_once('+') {
+            (modifiers.shift, modifiers.ctrl) =
+                (modifiers.shift || held == "Shift", modifiers.ctrl || held == "Control");
+            key = rest;
+        }
+        let k = Key { key: key.into(), code: String::new(), text, repeat: false, modifiers };
         [Input::Key(k.clone()), Input::KeyUp(k)]
     };
     let all: Vec<Input> = match how {
-        "click" => {
+        "click" | "double" | "triple" | "drag" => {
             let at: Vec<f32> = with.split(' ').map(|n| n.parse().expect("a number")).collect();
-            let mouse = |kind, buttons| {
+            let mouse = |kind, buttons, i: usize, clicks| {
                 let modifiers = Default::default();
-                Input::Mouse(Mouse { kind, x: at[0], y: at[1], button: 0, buttons, clicks: 1, modifiers })
+                Input::Mouse(Mouse { kind, x: at[i], y: at[i + 1], button: 0, buttons, clicks, modifiers })
             };
-            vec![mouse(MouseKind::Move, 0), mouse(MouseKind::Down, 1), mouse(MouseKind::Up, 0)]
+            let count = 1 + u32::from(how == "double") + 2 * u32::from(how == "triple");
+            let end = at.len() - 2;
+            let press = |n| {
+                [mouse(MouseKind::Down, 1, 0, n), mouse(MouseKind::Move, 1, end, n), mouse(MouseKind::Up, 0, end, n)]
+            };
+            [mouse(MouseKind::Move, 0, 0, 0)].into_iter().chain((1..=count).flat_map(press)).collect()
         }
         "type" => with.chars().flat_map(|c| key(&c.to_string(), Some(c.to_string()))).collect(),
         _ => key(with, None).into(),
@@ -200,6 +212,11 @@ fn typing_into_components() {
 #[test]
 fn choosing() {
     whole("choice");
+}
+
+#[test]
+fn editing_fields() {
+    whole("fields");
 }
 
 /// Sound has to wait for the user.

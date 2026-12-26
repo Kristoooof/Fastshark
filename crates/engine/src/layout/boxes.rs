@@ -1,6 +1,8 @@
 //! Box tree construction: anonymous boxes, form controls, lists and tables.
 
 use super::Resources;
+use super::field::Edited;
+use crate::css::property::LineHeight;
 use crate::css::property::{Clear, Display, Float, ListStyle, WhiteSpace};
 use crate::css::selector::Pseudo;
 use crate::dom::{Document, NodeId};
@@ -22,8 +24,8 @@ pub struct BoxNode {
     pub center_content: bool,
     /// Holds floats that reach out of this box into its surroundings.
     pub has_floats: bool,
-    /// Text in front of the cursor, in the focused field.
-    pub caret: Option<String>,
+    /// What is edited, in the focused field.
+    pub caret: Option<Edited>,
 }
 
 pub enum BoxKind {
@@ -334,10 +336,10 @@ impl Builder<'_> {
                 "button" => label(self.doc.attr(id, "value").unwrap_or(" "), false),
                 kind => {
                     let mut value = state.value(self.doc, id);
-                    let mut before = value.get(..state.caret).unwrap_or(&value).to_string();
-                    if kind == "password" {
-                        value = "•".repeat(value.chars().count());
-                        before = "•".repeat(before.chars().count());
+                    let is_secret = kind == "password";
+                    let edited = Edited::new(&value, state.caret, state.anchor, is_secret);
+                    if is_secret {
+                        value.clone_from(&edited.shown);
                     }
                     let mut b = if value.is_empty() {
                         // The no-break space keeps empty fields one line tall.
@@ -345,14 +347,14 @@ impl Builder<'_> {
                     } else {
                         label(&value, false)
                     };
-                    b.caret = focused.then_some(before);
+                    b.caret = focused.then_some(edited);
                     let columns = self.number(id, "size").unwrap_or(20.0).clamp(1.0, 500.0);
                     clip(with_width(b, columns * style.font_size * 0.6625))
                 }
             },
             "textarea" => {
                 let text = state.value(self.doc, id);
-                let before = text.get(..state.caret).unwrap_or(&text).to_string();
+                let edited = Edited::new(&text, state.caret, state.anchor, false);
                 let b = match text.as_str() {
                     "" => label(self.doc.attr(id, "placeholder").unwrap_or("\u{A0}"), true),
                     t => label(t, false),
@@ -360,11 +362,16 @@ impl Builder<'_> {
                 let (cols, rows) = (self.number(id, "cols").unwrap_or(20.0), self.number(id, "rows").unwrap_or(2.0));
                 let mut b = with_width(b, cols * style.font_size * 0.6 + 15.0);
                 b.center_content = false;
-                b.caret = focused.then_some(before);
+                b.caret = focused.then_some(edited);
                 if b.style.height.is_auto() {
                     let mut s = ComputedStyle::clone(&b.style);
-                    s.min_height =
-                        crate::css::property::Size::Len(crate::css::values::Lp::px(rows * s.font_size * 1.15));
+                    let line = match s.line_height {
+                        LineHeight::Normal => s.font_size * 1.15,
+                        LineHeight::Factor(f) => f * s.font_size,
+                        LineHeight::Px(p) => p,
+                    };
+                    s.height = crate::css::property::Size::Len(crate::css::values::Lp::px(rows * line.round()));
+                    s.border_box = false;
                     b.style = Arc::new(s);
                 }
                 clip(b)

@@ -929,8 +929,8 @@ const TYPES = 'hidden text search tel url email password date month week time da
 const typing = {
   get selectionStart() { return $.caret(this); }, set selectionStart(v) { $.setCaret(this, v); },
   get selectionEnd() { return $.caret(this, true); }, set selectionEnd(v) { $.setCaret(this, v); },
-  get selectionDirection() { return 'none'; },
-  setSelectionRange(a, b) { $.setCaret(this, b, a); },
+  get selectionDirection() { return $.caret(this, false, true) ? 'backward' : 'forward'; }, set selectionDirection(v) { this.setSelectionRange(this.selectionStart, this.selectionEnd, v); },
+  setSelectionRange(a, b, way) { a = Math.min(a >>> 0, b >>> 0); if (way === 'backward') $.setCaret(this, a, b); else $.setCaret(this, b, a); },
   select() { $.focus(this); $.setCaret(this, this.value.length, 0); },
   setRangeText(t, a = this.selectionStart, b = this.selectionEnd) { const v = this.value; this.value = v.slice(0, a) + t + v.slice(b); },
 };

@@ -832,7 +832,7 @@ fn scrolled(vm: &mut Vm, c: Call) -> Res {
     Ok(numbers(vm, &[x, y]))
 }
 
-fn scroll_box(w: &mut World, n: NodeId, x: Option<f32>, y: Option<f32>) {
+pub fn scroll_box(w: &mut World, n: NodeId, x: Option<f32>, y: Option<f32>) {
     let Some(a) = w.measure(n).filter(|a| a.is_box) else { return };
     let scrolls = w.styles().get(n).is_some_and(|s| s.scroll || s.clip);
     if !scrolls {
@@ -1005,7 +1005,8 @@ fn set_value(vm: &mut Vm, c: Call) -> Res {
     }
     if let Some(f) = w.session.field.as_mut().filter(|f| f.node == id) {
         f.text.set(v.as_deref().unwrap_or_default());
-        Arc::make_mut(&mut w.session.state).caret = f.text.cursor;
+        let state = Arc::make_mut(&mut w.session.state);
+        (state.caret, state.anchor) = (f.text.cursor, f.text.anchor);
     }
     w.state_changed();
     NOTHING
@@ -1084,32 +1085,32 @@ fn byte_at(s: &str, unit: usize) -> usize {
 
 fn caret(vm: &mut Vm, c: Call) -> Res {
     let id = element(vm, c)?;
-    let end = vm.arg(c, 1).truthy();
+    let (end, direction) = (vm.arg(c, 1).truthy(), vm.arg(c, 2).truthy());
     let w = world(vm);
     let at = match &w.session.field {
-        Some(f) if f.node == id && f.text.all_selected => {
-            if end {
-                units(&f.text.text, f.text.text.len())
-            } else {
-                0
-            }
+        f if direction => {
+            return Ok(Value::Bool(f.as_ref().is_some_and(|f| f.node == id && f.text.cursor < f.text.anchor)));
         }
-        Some(f) if f.node == id => units(&f.text.text, f.text.cursor),
+        Some(f) if f.node == id => {
+            let range = f.text.selection();
+            units(&f.text.text, if end { range.end } else { range.start })
+        }
         _ => w.session.state.value(&w.dom.doc, id).encode_utf16().count(),
     };
     Ok(num(at as f64))
 }
 
-/// Partial selections are not shown yet; all or nothing is.
 fn set_caret(vm: &mut Vm, c: Call) -> Res {
     let id = element(vm, c)?;
     let end = number(vm, c, 1)?.max(0.0) as usize;
     let start = optional(vm, c, 2)?.map(|s| s.max(0.0) as usize);
     let w = world(vm);
     if let Some(f) = w.session.field.as_mut().filter(|f| f.node == id) {
-        f.text.cursor = byte_at(&f.text.text, end);
-        f.text.all_selected = start == Some(0) && f.text.cursor == f.text.text.len() && !f.text.text.is_empty();
-        Arc::make_mut(&mut w.session.state).caret = f.text.cursor;
+        let (start, end) = (start.map(|s| byte_at(&f.text.text, s)), byte_at(&f.text.text, end));
+        f.text.go(start.unwrap_or(end), false);
+        f.text.go(end, true);
+        let state = Arc::make_mut(&mut w.session.state);
+        (state.caret, state.anchor) = (f.text.cursor, f.text.anchor);
         w.state_changed();
     }
     NOTHING

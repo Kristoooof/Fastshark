@@ -1,6 +1,6 @@
 {
-  "most": 10,
-  "dolog": "0.11.4 kiadása: gyorsítás, webkomponensek, YouTube-elrendezés; utána az új videóformátumok",
+  "most": 15,
+  "dolog": "Űrlapok: lenyíló listák, szövegkijelölés egérrel; fájlfeltöltés",
   "lepesek": [
     {
       "nev": "Alap",
@@ -55,7 +55,7 @@
     {
       "nev": "Videó II.: minden formátum",
       "suly": 6,
-      "kesz": 0
+      "kesz": 95
     },
     {
       "nev": "Videó III.: hardveres dekódolás",
@@ -65,12 +65,12 @@
     {
       "nev": "Videó IV.: hang és kényelem",
       "suly": 6,
-      "kesz": 0
+      "kesz": 65
     },
     {
       "nev": "CSS I.",
       "suly": 9,
-      "kesz": 0
+      "kesz": 80
     },
     {
       "nev": "CSS II.",
@@ -80,7 +80,7 @@
     {
       "nev": "Hétköznapi használat I.",
       "suly": 7,
-      "kesz": 0
+      "kesz": 30
     },
     {
       "nev": "Hétköznapi használat II.",
