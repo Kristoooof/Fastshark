@@ -525,6 +525,10 @@ néhány véletlenszerűen választott szabványos tulajdonságot is lekérdez e
 - **Azonosító:** a YouTube az ismeretlen böngészőnek régi (ES5), pótlókönyvtárakkal teli kódot ad. Ezért ott (`is_choosy`, `net.rs`) a saját
   nevünk mellett a Firefoxé is szerepel, és a 2021-es változat jön.
 
+**Visszajelzés a 0.12.2 után:** a hiba a felhasználónál megmaradt. Innen a `dQw4w9WgXcQ` azonosítójú film valóban lejátszható; a
+Fastsharkban 95 másodpercig hibátlan, igazi tokennel, a kiszolgáló végig 1-es (rendben) állapotot küld (UMP 58-as rész). A
+különbséget egy naplózó változat keresi, amely az Asztalra írja a kiszolgáló válaszait.
+
 ### 9/j. Szkriptek gyorsítása: legfeljebb a Chromium idejének 1,5-szerese – folyamatban
 
 A felhasználó ötletei nyomán, a mostani futtatási munka után:
