@@ -203,6 +203,15 @@ fn functions() {
             "2y,3y,3y,1y,bound f,0,7",
         ),
         ("const f = (a, b) => a * b; f(3, 4)", "12"),
+        // Global variables of all kinds, again and again from the same place.
+        (
+            "var g = 0; let h = 0; k = 0; function f() { g = g + 1; h = h + 1; k = k + 1; undefined = 5; NaN = 1 } for (var i = 0; i < 99; i++) f(); Object.defineProperty(this, 'k', {writable: false}); f(); var r = [g, h, k]; Object.defineProperty(this, 'k', {get() { return 'q' }, set(v) { g = v }, configurable: true}); f(); r.push(g, k); delete this.k; try { f(); r.push(k) } catch (e) { r.push(e.name) } r.join() + undefined",
+            "100,100,99,q1,q,ReferenceErrorundefined",
+        ),
+        (
+            "'use strict'; var c = 1; const d = 2; function f(x) { c = x; if (x > 40) d = x } var r = ''; for (var i = 0; i < 50; i++) try { f(i) } catch (e) { r = e.name + c } r",
+            "TypeError49",
+        ),
         // Prototypes that lose something, or have already.
         (
             "Object.defineProperty(Array.prototype, '0', {value: 11, configurable: true}); var a = [], r = a[0]; delete Array.prototype[0]; r + '' + a[0]",

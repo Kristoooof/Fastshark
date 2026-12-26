@@ -79,7 +79,7 @@ macro_rules! instructions {
             Op::GetLocals(0, 0) => get_locals, Op::Declare(0) => declare, Op::DeclareCell(0) => declare_cell,
             Op::CopyCell(0) => copy_cell, Op::GetCell(0) => get_cell, Op::GetCellCheck(0) => get_cell_check,
             Op::SetCell(0) => set_cell, Op::GetUp(0) => get_up, Op::GetUpCheck(0) => get_up_check,
-            Op::SetUp(0) => set_up, Op::GetGlobal(0) => get_global,
+            Op::SetUp(0) => set_up, Op::GetGlobal(0) => get_global, Op::SetGlobal(0) => set_global,
             Op::ArgsLength => args_length, Op::ArgsItem => args_item,
             Op::GetUpFree(0) => get_up_free, Op::UnlessLocal(0, 0) => unless_local, Op::KeepLocal(0) => keep_local,
             Op::Jump(0) => jump, Op::Loop(0) => go_round, Op::JumpIfFalse(0) => jump_if_false,
@@ -436,6 +436,18 @@ impl Now {
             v.put(self.sp);
             self.sp = self.sp.add(1);
             Next
+        }
+    }
+
+    /// The same with a copy of a value that is noted and lies somewhere in the
+    /// heap. It never goes through a register or a variable in parts, for
+    /// which the processor would have to wait.
+    #[inline(always)]
+    unsafe fn instead_seen(&mut self, n: usize, from: *const Value) -> Then {
+        unsafe {
+            self.seen(from);
+            self.forget(n);
+            self.copy(from)
         }
     }
 
@@ -840,6 +852,17 @@ impl Now {
         }
     }
 
+    unsafe fn set_global(&mut self) -> Then {
+        unsafe {
+            operands!(self, SetGlobal(i));
+            if !self.vm().set_global_quickly(self.code(), i, self.top(1)) {
+                return Leave;
+            }
+            self.forget(1);
+            Next
+        }
+    }
+
     // ---- Jumps ----
 
     #[inline(always)]
@@ -1160,10 +1183,7 @@ impl Now {
     unsafe fn miss_prop(&mut self) -> Then {
         unsafe {
             operands!(self, GetProp(i));
-            match self.look_up(i, self.top(1), 1) {
-                Ok(v) => self.instead(1, v),
-                Err(then) => then,
-            }
+            self.look_up(i, self.top(1), 1)
         }
     }
 
@@ -1182,10 +1202,7 @@ impl Now {
             if self.is_at_end() {
                 return Leave;
             }
-            match self.look_up(i.into(), &*self.local(a.into()), 0) {
-                Ok(v) => self.push(v),
-                Err(then) => then,
-            }
+            self.look_up(i.into(), &*self.local(a.into()), 0)
         }
     }
 
@@ -1204,10 +1221,7 @@ impl Now {
             if self.is_at_end() {
                 return Leave;
             }
-            match self.look_up(i, &*self.base.sub(1), 0) {
-                Ok(v) => self.push(v),
-                Err(then) => then,
-            }
+            self.look_up(i, &*self.base.sub(1), 0)
         }
     }
 
@@ -1215,31 +1229,28 @@ impl Now {
     /// asked, that runs as if it was called, with its result in the place of
     /// the last `n` values.
     #[inline(always)]
-    unsafe fn look_up(&mut self, i: u32, o: &Value, n: usize) -> Result<Value, Then> {
+    unsafe fn look_up(&mut self, i: u32, o: &Value, n: usize) -> Then {
         unsafe {
             let (vm, code) = (self.vm(), self.code());
             let Value::Obj(o) = *o else {
                 // The length and the methods of texts.
-                let Some(v) = vm.cached(code, i, o) else { return Err(Leave) };
+                let Some(v) = vm.cached(code, i, o) else { return Leave };
                 code.heat.note(self.pc(), seen::TYPED);
                 self.seen(&v);
-                return Ok(v);
+                return self.instead(n, v);
             };
             let is_length =
                 code.places[i as usize].key == crate::realm::k::LENGTH && matches!(vm.heap.kind(o), Kind::Array(_));
             let from = if is_length { std::ptr::null() } else { vm.look_for(code, i, o) };
             if from.is_null() {
-                let Some(v) = vm.cached(code, i, &Value::Obj(o)) else { return Err(Leave) };
+                let Some(v) = vm.cached(code, i, &Value::Obj(o)) else { return Leave };
                 self.seen(&v);
-                return Ok(v);
+                return self.instead(n, v);
             }
             match &*from {
-                Value::Accessor(Some(g), _) => Err(self.ask(g.obj(), o, n)),
-                Value::Accessor(None, _) => Err(Leave),
-                v => {
-                    self.seen(v);
-                    Ok(v.clone())
-                }
+                Value::Accessor(Some(g), _) => self.ask(g.obj(), o, n),
+                Value::Accessor(None, _) => Leave,
+                _ => self.instead_seen(n, from),
             }
         }
     }
@@ -1314,7 +1325,7 @@ impl Now {
             };
             self.seen(&f);
             Value::move_to(self.sp.sub(1), self.sp);
-            self.sp.sub(1).write(f);
+            f.put(self.sp.sub(1));
             self.sp = self.sp.add(1);
             Next
         }
@@ -1735,11 +1746,10 @@ impl Now {
                 if from.is_null() || matches!(*from, Value::Accessor(..)) {
                     return Leave;
                 }
-                let v = (*from).clone();
                 if let Value::Sym(_) = key {
                     code.heat.note_symbol(self.pc());
                 }
-                v
+                return self.instead_seen(2, from);
             };
             self.seen(&v);
             self.instead(2, v)

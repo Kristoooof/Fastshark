@@ -1189,9 +1189,15 @@ impl Vm {
 
     #[inline(always)]
     pub(crate) fn make_with(&mut self, p: Proto, kind: impl FnOnce() -> Kind) -> Obj {
+        self.make_with_room(p, 0, kind)
+    }
+
+    /// The same with room for some properties, if that is known already.
+    #[inline(always)]
+    pub(crate) fn make_with_room(&mut self, p: Proto, room: usize, kind: impl FnOnce() -> Kind) -> Obj {
         let (proto, root) = self.roots[p as usize];
         if proto == self.protos[p as usize] {
-            return self.heap.alloc_with(root, 0, kind);
+            return self.heap.alloc_with(root, room, kind);
         }
         let proto = self.protos[p as usize];
         let o = self.heap.alloc(Some(proto), kind());

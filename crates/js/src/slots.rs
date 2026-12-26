@@ -61,22 +61,24 @@ impl Slots {
         }
     }
 
-    /// The last `n` values of a list.
+    /// Moves the last `n` values of a list to where there is nothing yet.
     #[inline(always)]
-    pub(crate) fn from_top(all: &mut Vec<Value>, n: usize) -> Slots {
-        let mut out = Slots::with_capacity(n);
+    pub(crate) fn fill(&mut self, all: &mut Vec<Value>, n: usize) {
+        assert!(self.len == 0 && all.len() >= n);
+        if self.room < n as u32 {
+            self.grow(n);
+        }
         let at = all.len() - n;
         // SAFETY: there are that many, and there is room for them. One by
         // one, see `Value::copy_to`.
         unsafe {
             all.set_len(at);
-            let to = out.start_mut();
+            let to = self.start_mut();
             for i in 0..n {
                 Value::move_to(all.as_ptr().add(at + i), to.add(i));
             }
         }
-        out.len = n as u32;
-        out
+        self.len = n as u32;
     }
 
     #[inline(always)]
@@ -241,8 +243,10 @@ mod tests {
         assert!(s[5].is_nullish() && s.far() > 0);
         s.shrink_to_fit();
         let mut all: Vec<Value> = s.into_vec();
-        let top = Slots::from_top(&mut all, 3);
-        assert_eq!((all.len(), top.len(), top.far()), (37, 3, 0));
-        assert_eq!(Slots::from_top(&mut all, 20).len(), 20);
+        let (mut few, mut many) = (Slots::new(), Slots::new());
+        few.fill(&mut all, 3);
+        assert_eq!((all.len(), few.len(), few.far()), (37, 3, 0));
+        many.fill(&mut all, 20);
+        assert_eq!((all.len(), many.len()), (17, 20));
     }
 }

@@ -5,7 +5,6 @@ use crate::code::FunctionShape;
 use crate::heap::{Flags, NO_SHAPE, Slot};
 use crate::object::*;
 use crate::realm::{Proto, k};
-use crate::slots::Slots;
 use crate::value::{AtomKind, Fun, Key, Obj, Str, Value};
 use crate::vm::{LEXICAL, Vm};
 
@@ -1522,16 +1521,17 @@ impl Vm {
     /// An object with the values on top and the names from `i` on.
     pub(crate) fn make_object(&mut self, linked: &Linked, n: usize, i: u32) {
         let site = linked.places[i as usize].site.get();
-        let o = self.make_with(crate::realm::Proto::Object, || Kind::Ordinary);
+        let o = self.make_with_room(crate::realm::Proto::Object, n, || Kind::Ordinary);
         let root = self.heap.get(o).shape;
-        let values = Slots::from_top(&mut self.stack, n);
         if site.shape == root && self.heap.is_shape(site.holder) {
-            self.heap.debt += values.far();
+            // Everything is written right where it stays: to move it takes
+            // longer than all the rest.
             let object = self.heap.get_mut(o);
-            (object.shape, object.slots) = (site.holder, values);
+            object.shape = site.holder;
+            object.slots.fill(&mut self.stack, n);
         } else {
-            for (v, crate::object::Named { key, .. }) in values.into_vec().into_iter().zip(&linked.places[i as usize..])
-            {
+            let values = self.stack.split_off(self.stack.len() - n);
+            for (v, crate::object::Named { key, .. }) in values.into_iter().zip(&linked.places[i as usize..]) {
                 self.heap.put(o, *key, v, Flags::ALL);
             }
             let object = self.heap.get(o);
@@ -1607,6 +1607,30 @@ impl Vm {
         self.scoped(&[], |vm| vm.get(global, key))
     }
 
+    /// The same for an ordinary variable whose place is known. Otherwise
+    /// nothing happens.
+    #[inline]
+    pub(crate) fn set_global_quickly(&mut self, linked: &Linked, i: u32, v: &Value) -> bool {
+        let place = &linked.places[i as usize];
+        let (site, key, global) = (place.site.get(), place.key, self.global);
+        if site.shape == LEXICAL {
+            self.heap.set_cell(crate::value::CellId(site.holder), v.clone());
+            return true;
+        }
+        let is_own = site.shape == self.heap.get(global).shape && site.holder == u32::MAX && site.slot != MISSING;
+        // Whoever has read it does not know whether it can be changed.
+        let can_change = |f: Flags| f.has(Flags::WRITABLE);
+        if !is_own || !self.heap.slot_in_shape(site.shape, key).is_some_and(|(_, f)| can_change(f)) {
+            return false;
+        }
+        let to = &mut self.heap.get_mut(global).slots[site.slot as usize];
+        if matches!(to, Value::Accessor(..)) {
+            return false;
+        }
+        *to = v.clone();
+        true
+    }
+
     pub(crate) fn set_global(&mut self, linked: &Linked, i: u32, v: Value) -> Res<()> {
         let site = linked.places[i as usize].site.get();
         if site.shape == LEXICAL {
@@ -1645,7 +1669,9 @@ impl Vm {
                 return Err(vm.reference_error(&format!("{name} is not defined")));
             }
             vm.assign(&Value::Obj(global), key, v.clone(), strict)
-        })
+        })?;
+        self.remember(linked, i, global, key);
+        Ok(())
     }
 
     // ---- Computed names ----
