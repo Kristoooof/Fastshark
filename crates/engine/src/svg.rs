@@ -4,11 +4,11 @@
 use crate::css::color;
 use crate::css::syntax::parse_values;
 use crate::dom::{Document, NodeId};
+use crate::fast::{HashMap, HashSet};
 use crate::image::ImageData;
 use crate::layout::Resources;
 use crate::style::StyleTree;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -218,7 +218,7 @@ struct Source<'a> {
 
 /// Markup of a standalone SVG document. `size` replaces its own dimensions.
 pub fn serialize(doc: &Document, styles: &StyleTree, resources: &Resources, id: NodeId, size: (f32, f32)) -> String {
-    let mut w = Writer { styles, resources, out: String::new(), ids: HashSet::new(), wanted: Vec::new() };
+    let mut w = Writer { styles, resources, out: String::new(), ids: HashSet::default(), wanted: Vec::new() };
     let page = Source { doc, file: "" };
     let _ = write!(
         w.out,
@@ -371,7 +371,8 @@ mod tests {
         let v = Viewport { width: 100.0, height: 100.0 };
         let styles = style::compute(&doc, &[Arc::new(Stylesheet::parse(css, None))], v, &Default::default());
         let sprite = Arc::new(html::parse("<svg><symbol id=far><path d='M7 7'/></symbol></svg>"));
-        let resources = Resources { sprites: Arc::new([("s.svg".into(), sprite)].into()), ..Default::default() };
+        let resources =
+            Resources { sprites: Arc::new(HashMap::from_iter([("s.svg".into(), sprite)])), ..Default::default() };
         serialize(&doc, &styles, &resources, doc.find("svg").expect("svg"), (24.0, 24.0))
     }
 

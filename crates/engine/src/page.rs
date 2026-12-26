@@ -5,6 +5,7 @@ use crate::css::selector::Traits;
 use crate::css::sheet::FontFace;
 use crate::css::sheet::{MediaQuery, Stylesheet, Viewport};
 use crate::dom::{Document, DomBuilder, NodeId};
+use crate::fast::{HashMap, HashSet};
 use crate::image::{ImageCache, ImageData};
 use crate::layout::Scrolls;
 use crate::layout::{Kept, Layout, Resources, image_source, layout, layout_again};
@@ -21,7 +22,6 @@ use crate::style::StyleTree;
 use crate::text::{FontContext, FontData, FontSet, PageFonts, WebFont};
 use crate::{STACK_SIZE, html, style};
 use encoding_rs::Encoding;
-use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
@@ -961,7 +961,7 @@ impl Page {
     /// What the visible parts of the page need and nobody has asked for yet.
     pub(crate) fn wanted(&self, v: Viewport, styles: &StyleTree) -> Vec<(Wanted, Url)> {
         let mut wanted = self.wanted_fonts(v, styles);
-        let mut seen: HashSet<&str> = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::default();
         let mut image = |source: &str, seen: bool| {
             if seen {
                 return;

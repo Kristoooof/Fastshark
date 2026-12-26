@@ -13,7 +13,7 @@ use crate::css::values::{Calc, Lp, UnitContext};
 use crate::dom::NodeId;
 use crate::style::ComputedStyle;
 
-use std::collections::HashMap;
+use crate::fast::HashMap;
 use std::sync::Arc;
 
 type Style = ComputedStyle;

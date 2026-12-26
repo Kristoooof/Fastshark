@@ -2,7 +2,7 @@
 //! slots have what was put into the host.
 
 use crate::dom::{Document, NodeId};
-use std::collections::HashMap;
+use crate::fast::HashMap;
 
 /// Which nodes lie in which slot. Empty for pages without shadow trees.
 #[derive(Clone, Debug, Default)]
@@ -13,7 +13,7 @@ pub struct Flat {
 
 /// The slots of a shadow tree by name; only the first one of a name counts.
 fn slots_in(doc: &Document, root: NodeId) -> HashMap<&str, NodeId> {
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for n in doc.descendants(root).filter(|n| doc.tag(*n) == Some("slot")) {
         out.entry(doc.attr(n, "name").unwrap_or_default()).or_insert(n);
     }

@@ -1076,15 +1076,17 @@ impl Heap {
                 break;
             }
         }
-        let mut freed = 0;
+        // Only what stays counts. Most does not, and looking at how large it
+        // was takes as long as freeing it.
+        let mut stays = 0;
         // Backwards, so that places are used again in the order they lie.
         for i in self.new.drain(..).rev() {
             let slot = &mut self.objects[i as usize];
             let Some(o) = slot else { continue };
             if std::mem::replace(&mut o.marked, false) {
                 o.age = Age::Old;
+                stays += size_of::<Object>() + o.kind.size() + o.slots.len() * size_of::<Value>();
             } else {
-                freed += size_of::<Object>() + o.kind.size() + o.slots.len() * size_of::<Value>();
                 *slot = None;
                 self.free.push(i);
             }
@@ -1094,13 +1096,14 @@ impl Heap {
             let Some(c) = slot else { continue };
             if std::mem::replace(&mut c.marked, false) {
                 c.age = Age::Old;
+                stays += size_of::<Cell>();
             } else {
-                freed += size_of::<Cell>();
                 *slot = None;
                 self.free_cells.push(i);
             }
         }
-        self.grown += self.debt.saturating_sub(freed);
+        // With something for the texts, which nobody counts one by one.
+        self.grown += stays + stays / 4;
         self.debt = 0;
         // The work has to be worth it.
         self.soon = (seen * 32).clamp(NURSERY, MIN_LIMIT);

@@ -448,7 +448,7 @@ mod tests {
         let context = FontContext::new();
         let fonts = PageFonts { context: &context, set: None };
         let l = layout(&doc, &styles, &Resources::default(), v, &fonts);
-        let t = Text::new(&l, (0.0, 0.0), &Scrolls::new());
+        let t = Text::new(&l, (0.0, 0.0), &Scrolls::default());
         let (a, b) = t.all().expect("text");
         assert_eq!(t.copy(a, b), "Árvíztűrő tükörfúrógép, és még egy árvíz.\n\nMásodik sor");
         let found = |q: &str| t.find(q).iter().map(|(a, b)| t.copy(*a, *b)).collect::<Vec<_>>();

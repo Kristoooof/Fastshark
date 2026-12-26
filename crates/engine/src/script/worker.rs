@@ -5,6 +5,7 @@
 
 use super::nodes::{arg_text, text_value};
 use super::{Inbox, Msg, Output, Setup, World, load, report, start, world};
+use crate::fast::HashMap;
 use crate::html;
 use crate::services::Worker;
 use fastshark_js::clone;
@@ -12,7 +13,6 @@ use fastshark_js::object::{Kind, Native, Res};
 use fastshark_js::realm::Proto;
 use fastshark_js::value::Value;
 use fastshark_js::vm::{Call, Vm};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use url::Url;

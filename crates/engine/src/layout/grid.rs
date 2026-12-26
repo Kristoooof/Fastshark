@@ -4,7 +4,7 @@ use super::boxes::{BoxKind, BoxNode};
 use super::{Child, Ctx, Edges, Inner, Pending, Space, relative_offset};
 use crate::css::grid::{Areas, Breadth, Count, Item, Line, Track, Tracks};
 use crate::css::property::Align;
-use std::collections::HashMap;
+use crate::fast::HashMap;
 use std::sync::Arc;
 
 /// Hostile styles must not allocate grids of any size.

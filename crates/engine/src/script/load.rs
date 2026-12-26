@@ -4,6 +4,7 @@ use super::nodes::{self, text_value, wrap};
 use super::{Msg, Output, World, fire, hook, listens, report, world};
 use crate::STACK_SIZE;
 use crate::dom::{Document, NodeId};
+use crate::fast::{HashMap, HashSet};
 use crate::html;
 use crate::net::{Credentials, Fetch, Kind, Request};
 use crate::page::{Engine, decode, resolve};
@@ -14,7 +15,7 @@ use fastshark_js::value::{Obj, Value};
 use fastshark_js::vm::Vm;
 use fastshark_js::{compiler, parser};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::fmt::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -757,7 +758,7 @@ pub fn module_arrived(vm: &mut Vm, url: String, result: Loaded) {
 
 /// Whether a module and all it needs arrived, or cannot.
 fn is_complete(l: &Loader, url: &str) -> Option<Result<u32, String>> {
-    let (mut todo, mut seen) = (vec![url], HashSet::new());
+    let (mut todo, mut seen) = (vec![url], HashSet::default());
     let mut id = None;
     while let Some(u) = todo.pop() {
         if !seen.insert(u) {

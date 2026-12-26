@@ -2,9 +2,9 @@
 //! document itself stays unchanged, so other tabs can keep sharing it.
 
 use crate::dom::{Document, NodeId};
+use crate::fast::HashMap;
 use crate::image::ImageData;
 use crate::net::Post;
-use std::collections::HashMap;
 use std::sync::Arc;
 use url::Url;
 

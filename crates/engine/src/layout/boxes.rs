@@ -4,10 +4,10 @@ use super::Resources;
 use crate::css::property::{Clear, Display, Float, ListStyle, WhiteSpace};
 use crate::css::selector::Pseudo;
 use crate::dom::{Document, NodeId};
+use crate::fast::{HashMap, HashSet};
 use crate::image::ImageData;
 use crate::style::{ComputedStyle, StyleTree};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 pub struct BoxNode {

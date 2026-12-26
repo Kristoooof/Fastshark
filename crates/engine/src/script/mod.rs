@@ -27,6 +27,7 @@ pub mod worker;
 use crate::css::selector::{Cause, Pseudo, Selector, Traits};
 use crate::css::sheet::{MediaQuery, Stylesheet, Viewport};
 use crate::dom::{Document, DomBuilder, NodeId};
+use crate::fast::{HashMap, HashSet};
 use crate::image::ImageData;
 use crate::layout::{Area, Kept, Scrolls, image_source};
 use crate::motion::Animator;
@@ -44,7 +45,7 @@ use fastshark_js::value::{Obj, Value};
 use fastshark_js::vm::Vm;
 use nodes::{text_value, wrap};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -660,7 +661,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         engine,
         sink,
         inbox,
-        frames: HashMap::new(),
+        frames: HashMap::default(),
         above: None,
         around: setup.around.clone(),
         alias: None,
@@ -668,33 +669,33 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         ended: false,
         resized: false,
         session: Session::default(),
-        documents: HashSet::new(),
-        xml: HashMap::new(),
-        owners: HashMap::new(),
-        contents: HashMap::new(),
+        documents: HashSet::default(),
+        xml: HashMap::default(),
+        owners: HashMap::default(),
+        contents: HashMap::default(),
         wrappers: Wrappers::default(),
         found: Default::default(),
-        protos: HashMap::new(),
+        protos: HashMap::default(),
         lists: [None; 3],
         live: Default::default(),
         style_proto: None,
-        customs: HashMap::new(),
+        customs: HashMap::default(),
         dollar,
-        ids: HashMap::new(),
-        selectors: HashMap::new(),
+        ids: HashMap::default(),
+        selectors: HashMap::default(),
         observing: false,
         ranging: false,
         attr_nodes: false,
-        listened: HashSet::new(),
-        inline: HashSet::new(),
+        listened: HashSet::default(),
+        inline: HashSet::default(),
         changed: false,
         sheets_changed: false,
         traits_changed: false,
-        rules: HashMap::new(),
-        rule_styles: HashSet::new(),
-        made: HashMap::new(),
-        adopted: HashMap::new(),
-        inline_sheets: HashMap::new(),
+        rules: HashMap::default(),
+        rule_styles: HashSet::default(),
+        made: HashMap::default(),
+        adopted: HashMap::default(),
+        inline_sheets: HashMap::default(),
         slotted: Vec::new(),
         slots_told: false,
         inert: None,
@@ -703,7 +704,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         dirty: Dirty::default(),
         below: HashMap::default(),
         came: Default::default(),
-        touched: HashSet::new(),
+        touched: HashSet::default(),
         asked: 0,
         rearranged: Default::default(),
         kept: Kept::default(),
@@ -723,13 +724,13 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         scale: setup.scale,
         visible: setup.visible,
         scroll: 0.0,
-        scrolls: Scrolls::new(),
+        scrolls: Scrolls::default(),
         url: setup.url.clone(),
         referrer: setup.referrer.clone(),
         history: setup.history,
         ready: load::Ready::Loading,
         loader: load::Loader::default(),
-        timers: HashMap::new(),
+        timers: HashMap::default(),
         due: BinaryHeap::new(),
         next_id: 0,
         depth: 0,
@@ -737,12 +738,12 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         wants_frame: false,
         next_frame: Instant::now(),
         started: Instant::now(),
-        requests: HashMap::new(),
-        images: HashMap::new(),
+        requests: HashMap::default(),
+        images: HashMap::default(),
         loading_images: 0,
         loose_images: Vec::new(),
-        canvases: HashMap::new(),
-        films: HashMap::new(),
+        canvases: HashMap::default(),
+        films: HashMap::default(),
         active: setup.history > 1,
         packers: Default::default(),
         decoders: Default::default(),
@@ -754,8 +755,8 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         moved: false,
         looked: Instant::now(),
         files: setup.files.clone(),
-        workers: HashMap::new(),
-        sockets: HashMap::new(),
+        workers: HashMap::default(),
+        sockets: HashMap::default(),
         parent: setup.worker.as_ref().and_then(|o| Some((o.id, o.parent.clone()?))),
         worker_begins: setup.worker.is_some(),
         duty: setup.worker.as_ref().and_then(|o| o.service.clone()).map(service::Duty::new),
@@ -818,7 +819,7 @@ fn trace(vm: &Vm, realm: u32, m: &mut Marker) {
         // `wrap` has told about them.
         return;
     }
-    let mut groups: HashMap<NodeId, Vec<Obj>> = HashMap::new();
+    let mut groups: HashMap<NodeId, Vec<Obj>> = HashMap::default();
     for (n, o) in w.wrappers.iter() {
         groups.entry(w.owner(NodeId(n))).or_default().push(o);
     }
@@ -1195,7 +1196,7 @@ impl World {
             return v.clone();
         }
         let styles = self.styles();
-        let mut stale = HashSet::new();
+        let mut stale = HashSet::default();
         let doc = &self.dom.doc;
         for n in self.touched.drain().filter(|n| (n.0 as usize) < doc.len()) {
             for up in std::iter::successors(Some(n), |n| styles.flat.parent(doc, *n)) {
@@ -1851,7 +1852,7 @@ fn images_arrived(vm: &mut Vm) {
     let all = doc.deep(Document::ROOT).into_iter().filter(|n| doc.tag(*n) == Some("img"));
     let mut ready = Vec::new();
     let loose = std::mem::take(&mut w.loose_images);
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     for n in all.chain(loose.iter().copied()).filter(|n| seen.insert(*n)) {
         let Some(src) = image_source(&doc, n) else { continue };
         if w.images.get(&n).is_some_and(|s| **s == *src) {

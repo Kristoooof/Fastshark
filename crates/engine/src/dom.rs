@@ -4,9 +4,10 @@
 //! nodes refer to each other by 32 bit indices. A node is 40 bytes, repeated
 //! strings (tag names, class lists) are stored once per document.
 
+use crate::fast::{HashMap, HashSet};
 use crate::shared::{Pieces, Runs};
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -436,7 +437,7 @@ impl DomBuilder {
                 delegates: HashSet::default(),
                 odds: Arc::default(),
             }),
-            interned: HashMap::new(),
+            interned: HashMap::default(),
             changes: 0,
             moves: 0,
             classes: 0,
@@ -446,7 +447,7 @@ impl DomBuilder {
     }
 
     pub fn from(doc: Arc<Document>) -> Self {
-        Self { doc, interned: HashMap::new(), changes: 0, moves: 0, classes: 0, ids: None, waste: 0 }
+        Self { doc, interned: HashMap::default(), changes: 0, moves: 0, classes: 0, ids: None, waste: 0 }
     }
 
     fn id_given(&mut self, id: &str) {
@@ -466,7 +467,7 @@ impl DomBuilder {
     /// many than too few.
     pub fn with_id(&mut self, id: &str) -> u32 {
         if self.ids.is_none() {
-            self.ids = Some(HashMap::new());
+            self.ids = Some(HashMap::default());
             let doc = self.doc.clone();
             (0..doc.len() as u32).filter_map(|n| doc.attr(NodeId(n), "id")).for_each(|i| self.id_given(i));
         }

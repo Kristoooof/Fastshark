@@ -19,6 +19,7 @@ use crate::css::property::{BorderStyle, Clear, Float, ListStyle, Position, Size}
 use crate::css::sheet::Viewport;
 use crate::css::values::Lp;
 use crate::dom::{Document, NodeId};
+use crate::fast::{HashMap, HashSet};
 use crate::image::ImageData;
 use crate::state::State;
 use crate::style::{ComputedStyle, StyleTree};
@@ -27,7 +28,6 @@ use crate::text::{FontSet, Shaped, TextBackend};
 use boxes::{BoxKind, BoxNode};
 use float::Floats;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Everything a page has loaded besides its styles.
@@ -761,7 +761,7 @@ pub fn layout_again(
     text: &dyn TextBackend,
     before: Option<(&Kept, &HashSet<NodeId>)>,
 ) -> (Layout, Kept) {
-    let kept = before.map_or_else(HashMap::new, |b| b.0.boxes.take());
+    let kept = before.map_or_else(HashMap::default, |b| b.0.boxes.take());
     let builder = boxes::Builder { doc, styles, resources, boxes: RefCell::new(kept), stale: before.map(|b| b.1) };
     let root = builder.root();
     let boxes = builder.boxes;

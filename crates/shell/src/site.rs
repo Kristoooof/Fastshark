@@ -1424,7 +1424,7 @@ impl Tab {
             visible,
             hidden_since: Instant::now(),
             scroll: 0.0,
-            scrolls: Scrolls::new(),
+            scrolls: Scrolls::default(),
             session: Session::default(),
             script: None,
             selection: None,

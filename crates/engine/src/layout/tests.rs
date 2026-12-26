@@ -415,7 +415,7 @@ fn damaged_pages_do_not_panic() {
         for src in inputs {
             let all = || {
                 let layout = run(&src).1;
-                let scrolls = Scrolls::from([(NodeId(20), (5.0, 7.0))]);
+                let scrolls = Scrolls::from_iter([(NodeId(20), (5.0, 7.0))]);
                 layout.hit(50.0, 40.0, 3.0, &scrolls);
                 let painter =
                     Painter { fonts: &fonts, images: &images, layout: &layout, scale: 1.5, scrolls: &scrolls };
