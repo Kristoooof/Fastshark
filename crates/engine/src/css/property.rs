@@ -1495,7 +1495,10 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
                     parts.push(match c {
                         Cv::Str(t) => ContentPart::Text(t.as_str().into()),
                         Cv::Slash => break, // alternative text
-                        Cv::Func(n, a) if n == "attr" => ContentPart::Attr(words(a).first()?.ident()?.into()),
+                        Cv::Func(n, a) if n == "attr" => {
+                            // Names of attributes are always small in HTML.
+                            ContentPart::Attr(words(a).first()?.ident()?.to_ascii_lowercase().into())
+                        }
                         Cv::Func(n, a) if n == "counter" || n == "counters" => {
                             let a = words(a);
                             let style = a.last().and_then(|c| ListStyle::parse(c.ident()?));

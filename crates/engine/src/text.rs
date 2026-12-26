@@ -911,6 +911,8 @@ impl Inner {
                 .direction(direction)
                 .size(size)
                 .variations(face.variations())
+                // Icons often only have these.
+                .features([("rlig", 1u16)])
                 .build();
             shaper.add_str(run);
             shaper.shape_with(|cluster| {

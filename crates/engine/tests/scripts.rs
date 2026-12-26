@@ -176,6 +176,11 @@ fn intrinsic() {
 }
 
 #[test]
+fn attr_content() {
+    compare("attr_content");
+}
+
+#[test]
 fn many_rules() {
     compare("many_rules");
 }

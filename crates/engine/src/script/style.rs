@@ -330,13 +330,16 @@ fn names(vm: &mut Vm, _: Obj) -> Vec<Key> {
 
 enum Of {
     Inline(NodeId),
-    Computed(NodeId, bool),
+    Computed(NodeId, Option<Pseudo>),
 }
 
 fn target(vm: &Vm, v: &Value) -> Option<Of> {
     match vm.heap.kind(v.as_obj()?) {
         Kind::Host(c, id) if std::ptr::eq(*c, &STYLE) => Some(Of::Inline(NodeId(*id as u32))),
-        Kind::Host(c, id) if std::ptr::eq(*c, &COMPUTED) => Some(Of::Computed(NodeId(*id as u32 >> 1), id & 1 == 1)),
+        Kind::Host(c, id) if std::ptr::eq(*c, &COMPUTED) => Some(Of::Computed(
+            NodeId(*id as u32 >> 2),
+            [None, Some(Pseudo::Before), Some(Pseudo::After)].get((id & 3) as usize).copied().flatten(),
+        )),
         _ => None,
     }
 }
@@ -566,13 +569,20 @@ fn size(s: &Size, none: &str) -> String {
     }
 }
 
-fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
+fn computed(vm: &mut Vm, id: NodeId, part: Option<Pseudo>, name: &str) -> String {
     if !world(vm).is_connected(id) {
         return String::new();
     }
     let styles = world(vm).styles();
-    let hidden = if pseudo { styles.pseudo(id, Pseudo::Before).is_none() } else { styles.get(id).is_none() };
-    let s = if pseudo { styles.pseudo(id, Pseudo::Before).cloned() } else { world(vm).style_of(id) };
+    let pseudo = part.is_some();
+    let own = part.map(|p| styles.pseudo(id, p).cloned());
+    let hidden = own.as_ref().map_or(styles.get(id).is_none(), |o| o.is_none());
+    let text = part.filter(|_| !hidden).map(|p| styles.generated(id, p).to_string());
+    // What is not there would still inherit.
+    let s = own.flatten().or_else(|| {
+        let s = world(vm).style_of(id)?;
+        Some(if pseudo { std::sync::Arc::new(s.child()) } else { s })
+    });
     let s = s.unwrap_or_else(|| ComputedStyle::initial().clone());
     if hidden && pseudo && name == "display" {
         return "block".into();
@@ -722,7 +732,11 @@ fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
                 .map(|t| t.own_matrix(w, h).unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]))
                 .map_or("none".into(), |m| format!("matrix({})", m.map(six).join(", ")))
         }
-        "content" => if pseudo && !hidden { styles.generated(id, Pseudo::Before) } else { "normal" }.into(),
+        "content" => match text {
+            Some(t) => format!("\"{}\"", t.replace('\\', "\\\\").replace('"', "\\\"")),
+            None if pseudo => "none".into(),
+            None => "normal".into(),
+        },
         "width" | "height" => {
             let own = if name == "width" { &s.width } else { &s.height };
             let shown = !matches!(s.display, Display::None | Display::Contents) && !hidden && !pseudo;

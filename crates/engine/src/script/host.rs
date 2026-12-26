@@ -639,9 +639,13 @@ fn style_of(vm: &mut Vm, c: Call) -> Res {
 fn computed(vm: &mut Vm, c: Call) -> Res {
     let id = element(vm, c)?;
     let pseudo = arg_text(vm, c, 1)?;
-    let before = pseudo.contains("before") || pseudo.contains("after");
+    let part = match pseudo.trim_start_matches(':') {
+        "before" => 1,
+        "after" => 2,
+        _ => 0,
+    };
     let proto = world(vm).style_proto;
-    let which = nodes::here(vm, id.0 << 1 | u32::from(before));
+    let which = nodes::here(vm, id.0 << 2 | part);
     Ok(Value::Obj(vm.alloc(proto, Kind::Host(&style::COMPUTED, which))))
 }
 
