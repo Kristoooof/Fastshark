@@ -188,3 +188,62 @@ fn font_faces() {
     assert_eq!(f.ranges, [(0, 0xFF), (0x400, 0x4FF)]);
     assert!(format!("{:?}", s.rules[0].declarations).contains("https://a.com/css/i.png"));
 }
+
+#[test]
+fn lengths_with_functions() {
+    use super::values::length;
+    let u = UnitContext::new(10.0, 16.0, 1000.0, 500.0);
+    let of = |s: &str| length(super::syntax::parse_values(s).first()?).map(|c| c.compute(&u).resolve(90.0));
+    assert_eq!(of("round(up, 101px, 25px)"), Some(125.0));
+    assert_eq!(of("round(100%, 20px)"), Some(100.0));
+    assert_eq!(of("round(down, 5em, 20px)"), Some(40.0));
+    assert_eq!(of("round(to-zero, -35px, 20px)"), Some(-20.0));
+    assert_eq!(of("round(up, 5px, 0px)"), Some(5.0));
+    assert_eq!(of("env(safe-area-inset-top, 20px)"), Some(0.0));
+    assert_eq!(of("calc(env(nothing, 7px) + 1px)"), Some(8.0));
+    for bad in ["env(nothing)", "round()", "round(up)", "round(sideways, 1px, 2px)", "env()", "env(,)"] {
+        assert_eq!(of(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn border_images() {
+    use super::frame::*;
+    let all = |css: &str| {
+        let u = UnitContext::new(10.0, 16.0, 1000.0, 500.0);
+        let mut b = BorderImage::default();
+        let d = super::sheet::parse_declarations(css);
+        for p in &d {
+            let Property::Frame(part) = &p.property else { panic!("{p:?}") };
+            b.apply(part, &u);
+        }
+        (!d.is_empty()).then_some(b)
+    };
+    let b = all("border-image: url(a.png) 10 20% fill / 1px auto / 2 round space").expect("all parts");
+    assert_eq!((b.slice, b.middle), ([(10.0, false), (20.0, true), (10.0, false), (20.0, true)], true));
+    assert_eq!((&b.width[0], &b.width[1]), (&Extent::Length(Lp::px(1.0)), &Extent::Auto));
+    assert_eq!((&b.outset[3], b.fills), (&Extent::Times(2.0), [Fill::Round, Fill::Space]));
+    assert_eq!(all("border-image-slice: 1; border-image-repeat: repeat").expect("longhands").fills, [Fill::Repeat; 2]);
+    for bad in
+        ["10 space / 1", "url(a) -1", "url(a) 1 2 3 4 5", "url(a) 1 / 2 / 3 / foo", "stretch round space", "/ / /"]
+    {
+        assert_eq!(all(&format!("border-image: {bad}")), None, "{bad}");
+    }
+}
+
+#[test]
+fn background_details() {
+    use super::background::*;
+    let u = UnitContext::new(10.0, 16.0, 1000.0, 500.0);
+    let mut l = Layers::default();
+    let css = "background: url(a), url(b); background-position-x: right 4px, 10px; background-position-y: center;
+               background-blend-mode: screen, normal";
+    for p in super::sheet::parse_declarations(css) {
+        if let Property::Layers { part, .. } = &p.property {
+            l.apply(part, &u);
+        }
+    }
+    assert_eq!(l.position(0), (Lp::Linear { px: -4.0, pct: 100.0 }, Lp::Linear { px: 0.0, pct: 50.0 }));
+    assert_eq!(l.position(1).0, Lp::px(10.0));
+    assert_eq!((l.blend(0), l.blend(1), l.is_blended()), (Blend::Screen, Blend::Normal, true));
+}

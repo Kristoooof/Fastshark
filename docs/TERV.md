@@ -534,6 +534,17 @@ mutatott. 2026 decembere óta több böngészőnél is pontosan ezt a leállást
 mirainc/youtube-attestation-repro). Most a böngésző adja át a zóna nevét, az eltolást a beépített adatbázisból számoljuk
 (`zones.rs`), és az önellenőrzés is nézi. Hogy a YouTube-hibát megszünteti-e, azt a felhasználó gépén kell látni.
 
+### 9/k. A Twitch-chat és a görgethető dobozok – 0.12.4
+
+- **Ok:** az `overflow-x` és az `overflow-y` egymást írta felül, a szkripttel görgetett `overflow: hidden` dobozok tartalma pedig nem
+  mozdult. A chat ezért sosem ért az utolsó üzenethez. Most a két irány külön él, a rövidülő tartalom visszahúzza a görgetést, és a
+  zárolt oldal (`body { overflow: hidden }`) kerékkel nem mozdul.
+- **Ranglista:** a bitek és ajándék-előfizetések futó sávja mellett a 0.12.2-ben minden próbán szétestek a stílusok; a 0.12.4-ben egyszer
+  sem. Hogy a nap javításai közül melyik oldotta meg, azt nem derítettük ki.
+- **Új CSS:** `border-image`, `background-blend-mode`, `background-position-x/y`, `list-style-position`, `scrollbar-width` és `-color`,
+  `env()`, `round()`, rendszerszínek, a régi `-webkit-` nevek teljes sora; a `CSS.supports` a `selector()` alakra is igazat mond.
+- **Módszer:** a négy nagy oldal 14 367 deklarációjából azokat kerestük, amelyeket a Chromium ért, mi pedig eldobtunk.
+
 ### 9/j. Szkriptek gyorsítása: legfeljebb a Chromium idejének 1,5-szerese – folyamatban
 
 A felhasználó ötletei nyomán, a mostani futtatási munka után:
@@ -564,7 +575,7 @@ Web Audio (`AudioContext`, a gyakori csomópontok), felirat a `<track>` elemből
 lapváltás után is játszik.
 
 ### 13. CSS I.: ami a legtöbb oldalon számít – nagyrészt kész (0.12.0)
-Hátravan: `border-image`, `scroll-snap`.
+Hátravan: `scroll-snap` (az értékeit már értjük, a görgetés még nem áll be hozzájuk).
 
 Egymásba ágyazott szabályok (`&`), `@container`, `@scope`, `:active`, `outline`, `text-shadow`, `cursor`, `user-select`,
 `mix-blend-mode`, `isolation`, `backdrop-filter`, egy képként áttetsző dobozok, `border-image`, `background-attachment`, `animation-play-state`,

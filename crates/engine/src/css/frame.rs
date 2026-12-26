@@ -152,6 +152,9 @@ pub fn shorthand(v: &[Cv]) -> Option<Vec<FramePart>> {
         }
         last_fills = is_fill.is_some();
     }
+    if parts.len() > 3 {
+        return None;
+    }
     let part = |i: usize| parts.get(i).filter(|p| !p.is_empty());
     let usual = |n: f32| std::array::from_fn(|_| Extent::Times(n));
     Some(vec![
