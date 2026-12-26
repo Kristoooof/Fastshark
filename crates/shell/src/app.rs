@@ -117,6 +117,8 @@ struct App {
     dragging: bool,
     /// Where the mouse began to select in the address bar.
     marking: Option<usize>,
+    /// The tab that the mouse holds, and where it began.
+    held: Option<(u64, f64)>,
     /// The menu of the right mouse button.
     menu: Option<Menu>,
     /// The window for choosing files is open.
@@ -209,6 +211,7 @@ pub fn run(
         closed: Vec::new(),
         dragging: false,
         marking: None,
+        held: None,
         menu: None,
         choosing: false,
         zoom: 1.0,
@@ -238,12 +241,17 @@ pub fn run(
     }
     app.activate(0);
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
-    app.profile.save(&app.engine);
+    app.save_all();
     app.engine.net.downloads.stop();
     app.failure.map_or(Ok(()), Err)
 }
 
 impl App {
+    fn save_all(&self) {
+        self.profile.save(&self.engine);
+        self.profile.save_tabs(self.tabs.iter().filter_map(Tab::url).filter(|u| u.scheme() != "fastshark"));
+    }
+
     fn next(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
@@ -308,10 +316,24 @@ impl App {
         tab.rest_at = Some(Instant::now() + self.freeze_after);
         self.tabs.push(tab);
         let index = self.tabs.len() - 1;
+        self.load(index, false);
         if activate {
             self.activate(index);
         }
-        self.load(index, false);
+    }
+
+    /// Brings back the tabs of the last time. Each is loaded when it is seen
+    /// for the first time.
+    fn restore(&mut self) {
+        let first = self.tabs.len();
+        for url in self.profile.take_before() {
+            let mut tab = Tab::new(self.next());
+            tab.push(url.into());
+            self.tabs.push(tab);
+        }
+        if self.tabs.len() > first {
+            self.activate(first);
+        }
     }
 
     fn activate(&mut self, index: usize) {
@@ -323,6 +345,9 @@ impl App {
         }
         self.active = index.min(self.tabs.len() - 1);
         self.menu = None;
+        if self.tab().is_unopened() {
+            self.load(self.active, false);
+        }
         self.tab().rest_at = None;
         self.still = None;
         let (viewport, scale) = (self.viewport(), self.page_scale());
@@ -1076,7 +1101,7 @@ impl App {
     }
 
     fn release(&mut self) {
-        (self.dragging, self.marking) = (false, None);
+        (self.dragging, self.marking, self.held) = (false, None, None);
         if std::mem::take(&mut self.pressed) {
             self.page_mouse(MouseKind::Up, 0);
         }
@@ -1382,7 +1407,7 @@ impl App {
         match (button, self.hover) {
             (MouseButton::Right, Hit::Tab(i) | Hit::CloseTab(i)) => {
                 let (id, others, closed) = (self.tabs[i].id, self.tabs.len() > 1, !self.closed.is_empty());
-                self.show_menu(menu::for_tab(id, others, closed));
+                self.show_menu(menu::for_tab(id, others, closed, self.profile.has_before()));
             }
             (MouseButton::Right, Hit::Address | Hit::FindField) => {
                 self.press_field();
@@ -1424,7 +1449,10 @@ impl App {
                     self.open_tab(internal::downloads_url().into(), true);
                 }
             }
-            (MouseButton::Left, Hit::Tab(i)) => self.activate(i),
+            (MouseButton::Left, Hit::Tab(i)) => {
+                self.held = Some((self.tabs[i].id, self.mouse.x));
+                self.activate(i);
+            }
             (MouseButton::Left, Hit::NewTab) => self.open_tab(internal::start_url().into(), true),
             (MouseButton::Left, Hit::Back) => self.go(-1),
             (MouseButton::Left, Hit::Forward) => self.go(1),
@@ -1493,6 +1521,19 @@ impl App {
     fn address_place(&self) -> usize {
         let Some(chrome) = self.chrome() else { return self.address.text.len() };
         chrome.address_at(&self.engine.fonts, &self.address, self.mouse.x as i32)
+    }
+
+    /// Puts a tab where the mouse is.
+    fn drag_tab(&mut self, id: u64) {
+        let (Some(from), Some(chrome)) = (self.tabs.iter().position(|t| t.id == id), self.chrome()) else { return };
+        let to = chrome.place_of_tab(self.mouse.x as i32, self.tabs.len());
+        if to != from {
+            let active = self.tab().id;
+            let tab = self.tabs.remove(from);
+            self.tabs.insert(to, tab);
+            self.active = self.tabs.iter().position(|t| t.id == active).unwrap_or(0);
+            self.look_again();
+        }
     }
 
     fn show_menu(&mut self, lines: Vec<menu::Line>) {
@@ -1574,6 +1615,7 @@ impl App {
                     self.open_tab(u.into(), true);
                 }
             }
+            Some(Act::Restore) => self.restore(),
             None => {}
         }
         self.update_hover();
@@ -1667,7 +1709,7 @@ impl App {
             Key::Character(c) => match c.to_lowercase().as_str() {
                 "t" if self.modifiers.shift_key() => match self.closed.pop() {
                     Some(u) => self.open_tab(u.into(), true),
-                    None => return false,
+                    None => self.restore(),
                 },
                 "f" => self.open_find(),
                 "d" => self.toggle_bookmark(),
@@ -2037,7 +2079,7 @@ impl ApplicationHandler<Event> for App {
         }
         if self.save_at.is_some_and(|t| t <= Instant::now()) {
             self.save_at = None;
-            self.profile.save(&self.engine);
+            self.save_all();
         }
         let next = [
             self.save_at,
@@ -2085,6 +2127,12 @@ impl ApplicationHandler<Event> for App {
                 {
                     let dy = c.drag_to_scroll((position.y - old.y) as f32, self.scroll_state());
                     self.tab().tell(TabInput::ScrollBy(dy));
+                } else if let Some((id, from)) = self.held {
+                    // A click is never quite still.
+                    if (position.x - from).abs() > 8.0 {
+                        self.held = Some((id, f64::INFINITY));
+                        self.drag_tab(id);
+                    }
                 } else if let Some(from) = self.marking.filter(|_| (position.x - old.x).abs() >= 1.0) {
                     let at = self.address_place();
                     self.address.go(from, false);

@@ -23,6 +23,8 @@ pub enum Act {
     CloseOthers(u64),
     Double(u64),
     Reopen,
+    /// All tabs of the last time.
+    Restore,
 }
 
 /// A line; without an action it is a gap between two groups.
@@ -82,13 +84,14 @@ pub fn for_page(u: Under, can_back: bool, can_forward: bool, can_paste: bool) ->
     out
 }
 
-pub fn for_tab(id: u64, others: bool, closed: bool) -> Vec<Line> {
+pub fn for_tab(id: u64, others: bool, closed: bool, before: bool) -> Vec<Line> {
     vec![
         line("Lap megkettőzése", Act::Double(id)),
         None,
         line("Lap bezárása", Act::CloseTab(id)),
         Some(("A többi lap bezárása", Act::CloseOthers(id), others)),
         Some(("Bezárt lap újranyitása", Act::Reopen, closed)),
+        Some(("Legutóbbi lapok visszaállítása", Act::Restore, before)),
     ]
 }
 
@@ -172,7 +175,7 @@ mod tests {
 
     #[test]
     fn places() {
-        let m = Menu { at: (790, 590), lines: for_tab(1, false, true), tab: 1 };
+        let m = Menu { at: (790, 590), lines: for_tab(1, false, true, false), tab: 1 };
         let a = m.area((800, 600), 1.0);
         assert!(a.x1 <= 800 && a.y1 <= 600 && a.x0 >= 0 && a.y0 >= 0);
         assert_eq!(m.line_at((800, 600), 1.0, a.x0 + 5, a.y0 + 10), Some(0));

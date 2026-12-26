@@ -232,6 +232,12 @@ impl Chrome {
         }
     }
 
+    /// The place among the tabs for one that is dragged to here.
+    pub fn place_of_tab(&self, x: i32, count: usize) -> usize {
+        let first = self.tab(0, count);
+        ((x - first.x0).max(0) / (first.x1 - first.x0).max(1)).min(count as i32 - 1) as usize
+    }
+
     fn close(&self, tab: Rect) -> Option<Rect> {
         // Narrow tabs have no room for it.
         (tab.x1 - tab.x0 > self.px(70.0))

@@ -21,6 +21,10 @@ pub struct Profile {
     /// lock and does not write cookies, or the two would overwrite each other.
     lock: Option<fs::File>,
     bookmarks: Mutex<Vec<Bookmark>>,
+    /// The tabs of the last time.
+    before: Mutex<Vec<Url>>,
+    /// What was written about the tabs of this time.
+    tabs: Mutex<String>,
 }
 
 /// Replaces the file in one step, so a crash cannot leave half of it.
@@ -49,6 +53,8 @@ fn parse_bookmarks(text: &str) -> Vec<Bookmark> {
 }
 
 const CRASHES: &str = "osszeomlas.txt";
+const TABS: &str = "tabs.txt";
+const MOST_TABS: usize = 200;
 
 impl Profile {
     pub fn default_dir() -> Option<PathBuf> {
@@ -70,7 +76,9 @@ impl Profile {
         if lock.is_some() {
             engine.depot = Arc::new(Depot::in_folder(dir.join("databases")));
         }
-        Ok(Profile { dir: Some(dir), lock, bookmarks })
+        let before = read(TABS).lines().filter_map(|l| Url::parse(l).ok()).take(MOST_TABS).collect();
+        let before = Mutex::new(before);
+        Ok(Profile { dir: Some(dir), lock, bookmarks, before, tabs: Mutex::default() })
     }
 
     /// Keeps the last crashes in a file next to the cookies, so that they can
@@ -99,6 +107,30 @@ impl Profile {
                 eprintln!("fastshark: {name}: a mentés nem sikerült: {e}");
             }
         }
+    }
+
+    pub fn has_before(&self) -> bool {
+        !self.before.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+    }
+
+    /// The tabs of the last time; they are only given out once.
+    pub fn take_before(&self) -> Vec<Url> {
+        std::mem::take(&mut self.before.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Remembers the open tabs for the next time.
+    pub fn save_tabs<'a>(&self, tabs: impl Iterator<Item = &'a Url>) {
+        let (Some(dir), Some(_)) = (&self.dir, &self.lock) else { return };
+        let text: String = tabs.take(MOST_TABS).map(|u| format!("{u}\n")).collect();
+        let mut last = self.tabs.lock().unwrap_or_else(PoisonError::into_inner);
+        // Without any tab, those of the last time are still worth more.
+        if text.is_empty() || *last == text {
+            return;
+        }
+        if let Err(e) = write(&dir.join(TABS), &text) {
+            eprintln!("fastshark: {TABS}: a mentés nem sikerült: {e}");
+        }
+        *last = text;
     }
 
     pub fn bookmarks(&self) -> MutexGuard<'_, Vec<Bookmark>> {
@@ -140,6 +172,8 @@ mod tests {
         p.set_bookmark(&u, Some("Egy\tcím\n")).expect("saved");
         e.net.cookies.set("a=1; Max-Age=1000", &u, "a.com");
         p.save(&e);
+        p.save_tabs([&u, &u].into_iter());
+        p.save_tabs(std::iter::empty());
         let mut second = Engine::new(0);
         let q = Profile::open(dir.clone(), &mut second).expect("profile");
         assert!(q.lock.is_none() && q.is_bookmarked(&u) && q.bookmarks()[0].title == "Egy cím");
@@ -148,6 +182,7 @@ mod tests {
         drop((p, q));
         let mut third = Engine::new(0);
         let r = Profile::open(dir.clone(), &mut third).expect("profile");
+        assert_eq!((r.has_before(), r.take_before(), r.has_before()), (true, vec![u.clone(), u.clone()], false));
         assert_eq!(third.net.cookies.sites(), [("a.com".to_string(), 1)]);
         r.set_bookmark(&u, None).expect("saved");
         assert!(!r.is_bookmarked(&u));

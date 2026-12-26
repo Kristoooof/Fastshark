@@ -144,6 +144,12 @@ impl Tab {
         self.history.get(self.position).map(|e| &e.to.url)
     }
 
+    /// Nobody has looked at it yet, since it came back from the last time.
+    pub fn is_unopened(&self) -> bool {
+        let nothing = self.site.is_none() && self.opening.is_none() && self.frozen.is_none();
+        nothing && self.loading.is_none() && !self.crashed && self.url().is_some()
+    }
+
     pub fn title(&self) -> String {
         if !self.look.title.is_empty() {
             return self.look.title.clone();
