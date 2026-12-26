@@ -80,7 +80,8 @@ pub struct Vectors(Mutex<HashMap<[u8; 32], Weak<ImageData>>>);
 
 impl Vectors {
     /// `moves` tells that the next picture will be another one.
-    pub fn get(&self, source: String, moves: bool) -> Option<Arc<ImageData>> {
+    /// `free`: it shows more of itself in a larger box, instead of a larger picture.
+    pub fn get(&self, source: String, moves: bool, free: bool) -> Option<Arc<ImageData>> {
         let key = Sha256::digest(&source).into();
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(i) = all.get(&key).and_then(Weak::upgrade) {
@@ -89,7 +90,7 @@ impl Vectors {
         if all.len() >= 256 && all.len().is_power_of_two() {
             all.retain(|_, i| i.strong_count() > 0);
         }
-        let i = Arc::new(ImageData::new(source.into_bytes())?.hurried(moves));
+        let i = Arc::new(ImageData::new(source.into_bytes())?.hurried(moves).free(free));
         all.insert(key, Arc::downgrade(&i));
         Some(i)
     }

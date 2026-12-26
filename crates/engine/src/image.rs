@@ -6,7 +6,7 @@ use image::{DynamicImage, ImageDecoder, ImageReader, Limits, imageops};
 use resvg::{tiny_skia, usvg};
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
 /// A compressed image with known dimensions.
@@ -23,6 +23,8 @@ pub struct ImageData {
     live: Option<Live>,
     /// A picture of something that moves: there is no time to wait for it.
     hurry: bool,
+    /// One of its units is always a CSS pixel, however large the box is.
+    free: bool,
 }
 
 #[derive(Debug, Default)]
@@ -70,6 +72,7 @@ impl ImageData {
                 height,
                 live: None,
                 hurry: false,
+                free: false,
             });
         }
         let mut d = reader(&bytes)?.into_decoder().ok()?;
@@ -91,7 +94,12 @@ impl ImageData {
             height,
             live: None,
             hurry: false,
+            free: false,
         })
+    }
+
+    pub fn free(self, free: bool) -> ImageData {
+        ImageData { free, ..self }
     }
 
     pub fn hurried(self, hurry: bool) -> ImageData {
@@ -109,6 +117,7 @@ impl ImageData {
             height,
             live,
             hurry: false,
+            free: false,
         }
     }
 
@@ -188,9 +197,9 @@ impl ImageData {
         format!("data:image/{mime};base64,{}", crate::net::encode_base64(&self.bytes))
     }
 
-    fn decode(&self, w: u32, h: u32) -> Option<Bitmap> {
+    fn decode(&self, w: u32, h: u32, scale: f32) -> Option<Bitmap> {
         if self.vector {
-            return draw_svg(&self.bytes, w, h);
+            return draw_svg(&self.bytes, w, h, self.free.then_some(scale));
         }
         let mut d = reader(&self.bytes)?.into_decoder().ok()?;
         let orientation = d.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -241,7 +250,8 @@ fn svg_size(bytes: &[u8]) -> Option<(f32, f32)> {
     Some((s.width(), s.height()))
 }
 
-fn draw_svg(bytes: &[u8], w: u32, h: u32) -> Option<Bitmap> {
+/// `scale`: how large one of its units is, if that does not depend on the size.
+fn draw_svg(bytes: &[u8], w: u32, h: u32, scale: Option<f32>) -> Option<Bitmap> {
     let tree = parse_svg(bytes)?;
     let mut map = tiny_skia::Pixmap::new(w, h)?;
     let (mut sx, mut sy) = (w as f32 / tree.size().width(), h as f32 / tree.size().height());
@@ -249,7 +259,9 @@ fn draw_svg(bytes: &[u8], w: u32, h: u32) -> Option<Bitmap> {
     // Drawings keep their proportions unless they ask to be stretched.
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
     let ratio = head.split_once("preserveAspectRatio=\"").and_then(|(_, r)| r.split('"').next()).unwrap_or_default();
-    if !ratio.contains("none") {
+    if let Some(k) = scale {
+        (sx, sy) = (k, k);
+    } else if !ratio.contains("none") {
         let k = if ratio.contains("slice") { sx.max(sy) } else { sx.min(sy) };
         let at = |min: &str, max: &str, room: f32| {
             if ratio.contains(min) {
@@ -333,11 +345,27 @@ pub struct ImageCache {
     budget: usize,
     /// Called on a worker thread after a background decode.
     wake: Mutex<Option<Wake>>,
+    /// Device pixels of a CSS pixel, as bits of an `f32`.
+    scale: AtomicU32,
 }
 
 impl ImageCache {
     pub fn new(budget: usize) -> Arc<Self> {
-        Arc::new(ImageCache { state: Mutex::default(), ready: Condvar::new(), budget, wake: Mutex::new(None) })
+        Arc::new(ImageCache {
+            state: Mutex::default(),
+            ready: Condvar::new(),
+            budget,
+            wake: Mutex::new(None),
+            scale: AtomicU32::new(1f32.to_bits()),
+        })
+    }
+
+    fn scale(&self) -> f32 {
+        f32::from_bits(self.scale.load(Ordering::Relaxed))
+    }
+
+    pub fn set_scale(&self, scale: f32) {
+        self.scale.store(scale.to_bits(), Ordering::Relaxed);
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -391,7 +419,7 @@ impl ImageCache {
         let small = u64::from(w) * u64::from(h) <= 256 * 256;
         let Some(wake) = wake.filter(|_| !(img.hurry && small)) else {
             drop(s);
-            let decode = std::panic::AssertUnwindSafe(|| img.decode(w, h));
+            let decode = std::panic::AssertUnwindSafe(|| img.decode(w, h, self.scale()));
             let b = std::panic::catch_unwind(decode).ok().flatten().map(Arc::new);
             self.insert(img, key, b.clone());
             return b;
@@ -422,7 +450,7 @@ impl ImageCache {
         if img.live.is_some() {
             return img.current_at(w, h);
         }
-        let decode = || img.decode(w, h);
+        let decode = || img.decode(w, h, self.scale());
         let b = std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).ok().flatten().map(Arc::new);
         self.insert(img, (img.id, w, h), b.clone());
         b
@@ -434,7 +462,8 @@ impl ImageCache {
             // Newest first: that is what the user is looking at.
             if let Some((key, img)) = s.queue.pop() {
                 drop(s);
-                let bitmap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| img.decode(key.1, key.2)));
+                let bitmap =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| img.decode(key.1, key.2, self.scale())));
                 self.insert(&img, key, bitmap.ok().flatten().map(Arc::new));
                 wake();
                 s = self.lock();

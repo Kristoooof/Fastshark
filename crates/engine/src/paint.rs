@@ -7,7 +7,7 @@ use crate::crew::Crew;
 use crate::css::background::{self, Composite, Extent, Gradient, Layers, Shape};
 use crate::css::color::Color;
 use crate::css::effects::{self, Clip, Filter, Matrix, Shadow};
-use crate::css::property::{Blend, BorderStyle, Float, ObjectFit, Position};
+use crate::css::property::{Blend, BorderStyle, Float, LineStyle, ObjectFit, Position};
 use crate::css::values::Lp;
 use crate::effects as pixels;
 use crate::frame::{Shown, Surface};
@@ -970,6 +970,7 @@ impl Painter<'_> {
     /// into `area` of the canvas.
     pub fn page(&self, canvas: &mut Canvas, scroll: f32, area: Rect, on_white: bool) {
         let layout = self.layout;
+        self.images.set_scale(self.scale);
         let old = canvas.push_clip(area);
         if on_white {
             canvas.fill(area, Color::WHITE);
@@ -1681,7 +1682,7 @@ impl Pass<'_> {
             }
             FragmentKind::Text { words, baseline } => {
                 let s = &f.style;
-                let c = if self.stencil { Color::BLACK } else { s.color.with_opacity(opacity) };
+                let c = if self.stencil { Color::BLACK } else { s.letters.unwrap_or(s.color).with_opacity(opacity) };
                 let base = y + baseline * self.scale;
                 if let Some(l) = s.text_shadows.as_ref().filter(|_| !self.stencil) {
                     for shadow in l.iter().rev() {
@@ -1694,14 +1695,17 @@ impl Pass<'_> {
                 let underline = s.underline_color;
                 if underline.is_some() || s.strike_color.is_some() {
                     let m = PageFonts { context: self.fonts, set: self.layout.fonts.as_ref() }.metrics(s);
-                    let thick = (m.underline_size * self.scale).round().max(1.0).px();
+                    let (look, width) = s.lines;
+                    // Without a word about it, a tenth of the letters.
+                    let thick = (width.unwrap_or(s.font_size / 10.0) * self.scale + 0.01).floor().max(1.0).px();
                     let mut line = |offset: f32, c: Color| {
                         let ly = (base + offset * self.scale).snap().px();
                         let (x0, x1) = (x.snap().px(), (x + f.w * self.scale).snap().px());
-                        canvas.fill(Rect::new(x0, ly, x1 - x0, thick), c.with_opacity(opacity));
+                        text_line(canvas, Rect::new(x0, ly, x1 - x0, thick), look, c.with_opacity(opacity));
                     };
                     if let Some(c) = underline {
-                        line(m.underline_offset, c);
+                        // An offset is measured from the baseline.
+                        line(s.underline_offset.unwrap_or(m.underline_offset), c);
                     }
                     if let Some(c) = s.strike_color {
                         line(-m.x_height / 2.0, c);
@@ -2163,6 +2167,34 @@ fn side(r: Rect, w: [i32; 4], x: i32, y: i32) -> usize {
 }
 
 /// Where `object-fit` puts an image inside its box.
+/// A line below or through some text.
+fn text_line(canvas: &mut Canvas, r: Rect, look: LineStyle, c: Color) {
+    let thick = r.y1 - r.y0;
+    let mut pieces = |long: i32, gap: i32| {
+        let first = r.x0.max(canvas.clip.x0 - (canvas.clip.x0 - r.x0).rem_euclid(long + gap));
+        for x in (first..r.x1.min(canvas.clip.x1)).step_by((long + gap) as usize) {
+            canvas.fill(Rect { x0: x, x1: (x + long).min(r.x1), ..r }, c);
+        }
+    };
+    match look {
+        LineStyle::Solid => canvas.fill(r, c),
+        LineStyle::Dotted => pieces(thick, thick),
+        LineStyle::Dashed => pieces(3 * thick, 2 * thick),
+        LineStyle::Double => {
+            canvas.fill(r, c);
+            canvas.fill(Rect { y0: r.y1 + thick, y1: r.y1 + 2 * thick, ..r }, c);
+        }
+        LineStyle::Wavy => {
+            let (t, high) = (thick as f32, 1.5 * thick as f32);
+            let y = |x: i32| r.y0 as f32 + t + high * (x as f32 / (2.0 * t)).sin();
+            let (from, to) = (r.x0.max(canvas.clip.x0 - 2), r.x1.min(canvas.clip.x1 + 2));
+            for x in from..to {
+                canvas.line((x as f32, y(x)), (x as f32 + 1.0, y(x + 1)), t, c);
+            }
+        }
+    }
+}
+
 fn fit_object(s: &ComputedStyle, natural: (f32, f32), r: Rect, scale: f32) -> Rect {
     let (w, h) = ((r.x1 - r.x0) as f32, (r.y1 - r.y0) as f32);
     let (nw, nh) = natural;

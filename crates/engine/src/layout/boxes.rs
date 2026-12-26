@@ -302,7 +302,11 @@ impl Builder<'_> {
                     let size = if vw > 0.0 && vh > 0.0 { (vw, vh) } else { natural };
                     let moves = |n: NodeId| self.styles.get(n).is_some_and(|s| s.motion.is_some());
                     let moves = moves(id) || self.doc.descendants(id).any(moves);
-                    v.get(crate::svg::serialize(self.doc, self.styles, self.resources, id, size), moves)
+                    v.get(
+                        crate::svg::serialize(self.doc, self.styles, self.resources, id, size),
+                        moves,
+                        view.len() != 4,
+                    )
                 });
                 BoxNode::new(id, style, BoxKind::Image { data, natural })
             }

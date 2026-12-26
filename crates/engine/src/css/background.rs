@@ -448,7 +448,7 @@ pub fn shorthand(v: &[Cv], mask: bool, out: &mut Vec<Property>) -> Option<()> {
         repeats.push(if rep.is_empty() { (true, true) } else { repeat(&rep)? });
     }
     if !mask {
-        out.push(Property::Background(color));
+        out.extend([Property::Background(color), Property::ClipText(false)]);
     }
     let parts = [Part::Images(images), Part::Sizes(sizes), Part::Positions(positions), Part::Repeats(repeats)];
     for p in parts.into_iter().chain([

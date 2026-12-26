@@ -642,7 +642,7 @@ impl Animator {
         let style = match out {
             Some(mut s) => {
                 if s.underline {
-                    s.underline_color = Some(s.color);
+                    s.underline_color = Some(s.line_color.unwrap_or(s.color));
                 }
                 Arc::new(s)
             }

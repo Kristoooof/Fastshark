@@ -130,6 +130,8 @@ pub enum OutlinePart {
     Offset(Calc),
 }
 
+keywords!(LineStyle { Solid = "solid", Double = "double", Dotted = "dotted", Dashed = "dashed", Wavy = "wavy" });
+
 keywords!(BorderStyle { None = "none" | "hidden", Solid = "solid", Dashed = "dashed", Dotted = "dotted", Double = "double", Inset = "inset" | "groove", Outset = "outset" | "ridge" });
 keywords!(Bidi { Normal = "normal" | "embed" | "plaintext", Isolate = "isolate", Override = "bidi-override" | "isolate-override" });
 keywords!(TextAlign { Start = "start", End = "end", Left = "left", Right = "right", Center = "center", /* `<center>`: also moves block children. */ BlockCenter = "-webkit-center", Justify = "justify" });
@@ -413,6 +415,12 @@ pub enum Property {
     Outline(OutlinePart),
     Columns(ColumnPart),
     Accent(Option<Color>),
+    LineColor(Option<Color>),
+    LineLook(LineStyle),
+    /// Automatic if there is none.
+    LineWidth(Option<Calc>),
+    UnderlineOffset(Option<Calc>),
+    Letters(Option<Color>),
     SpansColumns(bool),
     StartsColumn(bool),
     Unbroken(bool),
@@ -481,14 +489,14 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("flex-flow", &["flex-direction", "flex-wrap"]),
     ("gap", &["row-gap", "column-gap"]),
     ("list-style", &["list-style-type"]),
-    ("text-decoration", &["text-decoration-line"]),
+    ("text-decoration", &["text-decoration-line", "text-decoration-color", "text-decoration-style", "text-decoration-thickness"]),
     ("overflow", &["overflow-x"]),
     ("", &["display", "position", "box-sizing", "visibility", "pointer-events", "user-select", "-webkit-user-select", "opacity", "z-index", "isolation", "will-change", "contain", "mix-blend-mode", "backdrop-filter", "width", "height", "min-width",
            "min-height", "max-width", "max-height", "aspect-ratio", "border-radius", "border-collapse",
            "border-spacing", "color", "letter-spacing", "text-align", "text-indent", "text-transform", "white-space",
            "vertical-align", "overflow-wrap", "order", "justify-content", "align-items", "align-self",
            "align-content", "content", "mask-image", "object-fit",
-           "box-shadow", "accent-color", "text-shadow", "outline", "cursor", "columns", "column-span", "break-before", "break-inside", "appearance", "-webkit-appearance", "container-type", "container-name", "scroll-behavior", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
+           "box-shadow", "text-underline-offset", "accent-color", "-webkit-text-fill-color", "text-shadow", "outline", "cursor", "columns", "column-span", "break-before", "break-inside", "appearance", "-webkit-appearance", "container-type", "container-name", "scroll-behavior", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
 ];
 
 fn wide(name: &str, w: Wide, out: &mut Vec<Property>) {
@@ -1062,9 +1070,29 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         "unicode-bidi" => Property::Bidi(Bidi::parse(k?)?),
         "text-align" => Property::TextAlign(TextAlign::parse(k?)?),
         "text-indent" => Property::TextIndent(length(first)?),
-        "text-decoration" | "text-decoration-line" | "-webkit-text-decoration" => {
+        "text-decoration-line" => {
             Property::Underline(w.iter().any(|c| c.is("underline")), w.iter().any(|c| c.is("line-through")))
         }
+        "text-decoration" | "-webkit-text-decoration" => {
+            let (mut color, mut look, mut width) = (None, LineStyle::Solid, None);
+            for c in &w {
+                if let Some(l) = keyword(c).and_then(|k| LineStyle::parse(&k)) {
+                    look = l;
+                } else if let Some(c) = color::parse(c) {
+                    color = c;
+                } else if let Some(l) = length(c) {
+                    width = Some(l);
+                }
+            }
+            let lines = (w.iter().any(|c| c.is("underline")), w.iter().any(|c| c.is("line-through")));
+            out.extend([Property::Underline(lines.0, lines.1), Property::LineColor(color)]);
+            out.extend([Property::LineLook(look), Property::LineWidth(width)]);
+            return Some(());
+        }
+        "text-decoration-color" => Property::LineColor(color::parse(one?)?),
+        "text-decoration-style" => Property::LineLook(LineStyle::parse(k?)?),
+        "text-decoration-thickness" => Property::LineWidth(one.and_then(length)),
+        "text-underline-offset" => Property::UnderlineOffset(one.and_then(length)),
         "text-transform" => Property::TextTransform(TextTransform::parse(k?)?),
         "white-space" => Property::WhiteSpace(WhiteSpace::parse(k?)?),
         "text-wrap" | "text-wrap-mode" | "text-wrap-style" => match k? {
@@ -1149,6 +1177,7 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         }
         "accent-color" if k == Some("auto") => Property::Accent(None),
         "accent-color" => Property::Accent(color::parse(one?)?),
+        "-webkit-text-fill-color" => Property::Letters(color::parse(one?)?),
         "column-count" => Property::Columns(ColumnPart::Count(column_count(one?)?)),
         "column-width" => Property::Columns(ColumnPart::Width(column_width(one?)?)),
         "columns" => {
@@ -1556,6 +1585,12 @@ impl Property {
             Property::Container(c) => s.container = *c,
             Property::ContainerNames(l) => s.container_names = l.clone(),
             Property::Accent(v) => s.accent = *v,
+            Property::LineColor(v) => s.line_color = *v,
+            Property::LineLook(v) => s.line_look = *v,
+            // Parts of the size of the letters.
+            Property::LineWidth(v) => s.line_width = v.as_ref().map(|v| len(v).resolve(s.font_size).max(0.0)),
+            Property::UnderlineOffset(v) => s.underline_offset = v.as_ref().map(|v| len(v).resolve(s.font_size)),
+            Property::Letters(v) => s.letters = *v,
             Property::SpansColumns(v) => s.spans_columns = *v,
             Property::StartsColumn(v) => s.starts_column = *v,
             Property::Unbroken(v) => s.unbroken = *v,

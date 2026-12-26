@@ -160,11 +160,16 @@ pub struct ComputedStyle {
     pub border_spacing: f32,
     pub text_shadows: Option<Arc<[Shadow]>>,
     pub pointer: Pointer,
+    /// What letters have instead of `color`.
+    pub letters: Option<Color>,
     /// What controls have instead of blue.
     pub accent: Option<Color>,
     /// Colours of the lines drawn by this element and its ancestors.
     pub underline_color: Option<Color>,
     pub strike_color: Option<Color>,
+    /// How those lines look, and how thick they are.
+    pub lines: (LineStyle, Option<f32>),
+    pub underline_offset: Option<f32>,
     vars: Arc<Vars>,
     /// SVG properties, including inherited ones.
     pub svg: Option<Arc<crate::svg::Props>>,
@@ -242,6 +247,10 @@ pub struct ComputedStyle {
     pub svg_own: Option<Arc<crate::svg::Props>>,
     pub underline: bool,
     pub line_through: bool,
+    /// What this element says about its own lines.
+    pub line_color: Option<Color>,
+    pub line_look: LineStyle,
+    pub line_width: Option<f32>,
     pub vertical_align: VerticalAlign,
     pub flex_direction: FlexDirection,
     pub flex_wrap: FlexWrap,
@@ -298,8 +307,11 @@ impl ComputedStyle {
                 text_shadows: None,
                 pointer: "auto",
                 accent: None,
+                letters: None,
                 underline_color: None,
                 strike_color: None,
+                lines: (LineStyle::Solid, None),
+                underline_offset: None,
                 vars: Arc::default(),
                 svg: None,
                 display: Display::Inline,
@@ -357,6 +369,9 @@ impl ComputedStyle {
                 svg_own: None,
                 underline: false,
                 line_through: false,
+                line_color: None,
+                line_look: LineStyle::Solid,
+                line_width: None,
                 vertical_align: VerticalAlign::Baseline,
                 flex_direction: FlexDirection::Row,
                 flex_wrap: FlexWrap::NoWrap,
@@ -412,8 +427,11 @@ impl ComputedStyle {
             text_shadows: self.text_shadows.clone(),
             pointer: self.pointer,
             accent: self.accent,
+            letters: self.letters,
             underline_color: self.underline_color,
             strike_color: self.strike_color,
+            lines: self.lines,
+            underline_offset: self.underline_offset,
             vars: self.vars.clone(),
             svg: self.svg.clone(),
             ..ComputedStyle::clone(Self::initial())
@@ -485,6 +503,7 @@ impl ComputedStyle {
             "pointer-events" => copy!(untouchable),
             "appearance" | "-webkit-appearance" => copy!(plain),
             "accent-color" => copy!(accent),
+            "-webkit-text-fill-color" => copy!(letters),
             "columns" | "column-count" | "column-width" | "column-rule" | "column-fill" => copy!(columns),
             "column-span" => copy!(spans_columns),
             "break-before" => copy!(starts_column),
@@ -527,6 +546,10 @@ impl ComputedStyle {
             "mask-image" => copy!(mask),
             "object-fit" => copy!(object_fit),
             "text-decoration-line" => copy!(underline, line_through),
+            "text-decoration-color" => copy!(line_color),
+            "text-decoration-style" => copy!(line_look),
+            "text-decoration-thickness" => copy!(line_width),
+            "text-underline-offset" => copy!(underline_offset),
             "vertical-align" => copy!(vertical_align),
             "flex-direction" => copy!(flex_direction),
             "flex-wrap" => copy!(flex_wrap),
@@ -1753,17 +1776,21 @@ impl<'a> Cascade<'a> {
                 s.layer = s.z_index;
             }
         }
+        let color = s.line_color.unwrap_or(s.color);
         if s.underline {
-            s.underline_color = Some(s.color);
+            s.underline_color = Some(color);
         }
         if s.line_through {
-            s.strike_color = Some(s.color);
+            s.strike_color = Some(color);
+        }
+        if s.underline || s.line_through {
+            s.lines = (s.line_look, s.line_width);
         }
         // Lines are not drawn through atomic inline boxes or out of flow content.
         if s.is_out_of_flow() || matches!(s.display, Display::InlineBlock | Display::InlineFlex | Display::InlineTable)
         {
-            s.underline_color = s.underline.then_some(s.color);
-            s.strike_color = s.line_through.then_some(s.color);
+            s.underline_color = s.underline.then_some(color);
+            s.strike_color = s.line_through.then_some(color);
         }
         s
     }
