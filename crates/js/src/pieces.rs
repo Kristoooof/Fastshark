@@ -19,34 +19,31 @@ enum Open {
     Template,
 }
 
-/// Cuts in `src` from `start` to the `}` that closes what is open there, or to
-/// the end of the text. The last one is where that is; all others seem to be
-/// between statements.
-pub fn cuts(src: &str, start: usize) -> Vec<usize> {
+enum Step {
+    Opens,
+    Closes,
+    /// Behind a semicolon or a closing brace.
+    Ends(u8),
+}
+
+/// Tells `f` about all brackets outside of texts and comments, until it
+/// returns false.
+fn walk(src: &str, start: usize, mut f: impl FnMut(Step, usize) -> bool) {
     let b = src.as_bytes();
     let at = |i: usize| b.get(i).copied().unwrap_or(0);
     let mut open: Vec<Open> = Vec::new();
-    let mut cuts = Vec::new();
-    let mut next = start + PIECE;
     // The last character that was no space, and where it was.
     let (mut last, mut last_at) = (b';', start);
     let mut i = start;
-    // Since when something has been open.
-    let mut deep_from = start;
     while i < b.len() {
+        let from = i;
         while IS_PLAIN[at(i) as usize] {
             i += 1;
         }
-        if i > start && IS_PLAIN[b[i - 1] as usize] {
+        if i > from {
             (last, last_at) = (b[i - 1], i - 1);
         }
         let Some(&c) = b.get(i) else { break };
-        if open.is_empty() {
-            deep_from = i;
-        } else if cuts.is_empty() && i - deep_from > LONG * 2 {
-            // One statement with nearly everything in it: better to cut there.
-            return Vec::new();
-        }
         match c {
             b' ' | b'\n' | b'\t' | b'\r' => {
                 i += 1;
@@ -55,58 +52,117 @@ pub fn cuts(src: &str, start: usize) -> Vec<usize> {
             b'"' | b'\'' => i = end_of_text(b, i + 1, c),
             b'`' => {
                 let (end, is_open) = end_of_template(b, i + 1);
+                i = end;
                 if is_open {
                     open.push(Open::Template);
                     last = b'{';
-                    i = end;
                     continue;
                 }
-                i = end;
             }
             b'/' if at(i + 1) == b'/' => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
+                i = memchr::memchr(b'\n', &b[i..]).map_or(b.len(), |n| i + n);
                 continue;
             }
             b'/' if at(i + 1) == b'*' => {
-                i = src.as_bytes()[i + 2..].windows(2).position(|w| w == b"*/").map_or(b.len(), |n| i + n + 4);
+                i = memchr::memmem::find(&b[i + 2..], b"*/").map_or(b.len(), |n| i + n + 4);
                 continue;
             }
             b'/' if starts_regex(b, last, last_at) => i = end_of_regex(b, i + 1),
             b'(' | b'[' | b'{' => {
                 open.push(Open::Bracket);
+                if !f(Step::Opens, i) {
+                    return;
+                }
                 i += 1;
             }
             b')' | b']' | b'}' => match open.pop() {
                 Some(Open::Template) => {
                     let (end, is_open) = end_of_template(b, i + 1);
+                    i = end;
                     if is_open {
                         open.push(Open::Template);
                         last = b'{';
-                        i = end;
                         continue;
                     }
-                    i = end;
                 }
-                Some(Open::Bracket) => i += 1,
-                None => {
-                    cuts.push(i);
-                    return cuts;
+                o => {
+                    if !f(Step::Closes, i) {
+                        return;
+                    }
+                    if o.is_none() {
+                        return;
+                    }
+                    i += 1;
                 }
             },
-            b';' => {
-                i += 1;
-            }
             _ => i += 1,
         }
         (last, last_at) = (c, i - 1);
-        if matches!(c, b';' | b'}') && open.is_empty() && i >= next && begins_statement(&b[i..], c) {
-            cuts.push(i);
-            next = i + PIECE;
+        if matches!(c, b';' | b'}') && open.is_empty() && !f(Step::Ends(c), i) {
+            return;
         }
     }
-    cuts.push(b.len());
+}
+
+/// Where the bodies start that are worth cutting, for a long text.
+pub fn large(src: &str) -> Vec<usize> {
+    let (mut open, mut out) = (Vec::new(), Vec::new());
+    walk(src, 0, |s, i| {
+        match s {
+            Step::Opens => open.push(i),
+            Step::Closes => {
+                if let Some(from) = open.pop()
+                    && i - from > LONG
+                {
+                    out.push(from + 1);
+                }
+            }
+            Step::Ends(_) => {}
+        }
+        true
+    });
+    out
+}
+
+/// Cuts in `src` from `start` to the `}` that closes what is open there, or to
+/// the end of the text. The last one is where that is; all others seem to be
+/// between statements.
+pub fn cuts(src: &str, start: usize) -> Vec<usize> {
+    let b = src.as_bytes();
+    let (mut cuts, mut next) = (Vec::new(), start + PIECE);
+    // How much is open, and since when anything is.
+    let (mut depth, mut deep_from, mut gave_up, mut closed) = (0usize, start, false, false);
+    walk(src, start, |s, i| {
+        match s {
+            Step::Opens => {
+                if depth == 0 {
+                    deep_from = i;
+                } else if cuts.is_empty() && i - deep_from > LONG * 2 {
+                    // One statement with nearly everything in it: better to cut there.
+                    gave_up = true;
+                }
+                depth += 1;
+            }
+            Step::Closes if depth == 0 => {
+                cuts.push(i);
+                closed = true;
+            }
+            Step::Closes => depth -= 1,
+            Step::Ends(c) => {
+                if i >= next && begins_statement(&b[i..], c) {
+                    cuts.push(i);
+                    next = i + PIECE;
+                }
+            }
+        }
+        !gave_up && !closed
+    });
+    if gave_up {
+        return Vec::new();
+    }
+    if !closed {
+        cuts.push(b.len());
+    }
     cuts
 }
 

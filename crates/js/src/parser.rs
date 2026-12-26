@@ -6,8 +6,8 @@ use crate::lexer::{Lexer, T, Token, to_name};
 use crate::pieces;
 use crate::value::HashMap;
 use crate::{early, regex};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 type Result<X> = std::result::Result<X, SyntaxError>;
 
@@ -91,6 +91,8 @@ struct Parser<'s> {
     lazy_from: u32,
     /// Long texts are read by several threads.
     in_pieces: bool,
+    /// Where long bodies start, once somebody has looked.
+    large: OnceLock<Arc<[usize]>>,
     /// Bytes that were looked at for that, which must not get out of hand when
     /// blocks are inside of blocks.
     searched: usize,
@@ -316,6 +318,7 @@ fn parser(mut lexer: Lexer, module: bool) -> Result<Parser> {
         wanted: u32::MAX,
         lazy_from: LAZY_FROM,
         in_pieces: true,
+        large: OnceLock::new(),
         searched: 0,
         known: HashMap::default(),
         noted: None,
@@ -384,7 +387,7 @@ fn is_strict_reserved(n: &str) -> bool {
 fn describe(t: &Token) -> String {
     match t.t {
         T::Eof => "end of script".into(),
-        T::Name => format!("'{}'", t.name),
+        T::Name => format!("'{}'", &*t.name),
         T::Num | T::BigInt => "number".into(),
         T::Str => "string".into(),
         T::Template => "template".into(),
@@ -698,7 +701,7 @@ impl Parser<'_> {
         if t.is_word && &*t.name == "await" {
             self.last_await = Some(t.start);
         }
-        Ok((t.name, t.start))
+        Ok((t.name.into(), t.start))
     }
 
     // ---- Statements ----
@@ -753,9 +756,14 @@ impl Parser<'_> {
         if !is_long || !is_free || !self.in_pieces {
             return None;
         }
-        let cuts = pieces::cuts(self.lexer.source(), start);
-        let stop = cuts.last().copied().unwrap_or(start + 2 * pieces::LONG);
+        // Looking for cuts takes a while, so only where there can be some.
         let source = self.lexer.source();
+        let large = self.large.get_or_init(|| pieces::large(source).into());
+        if end != T::Eof && !large.contains(&(self.last_end as usize)) {
+            return None;
+        }
+        let cuts = pieces::cuts(source, start);
+        let stop = cuts.last().copied().unwrap_or(start + 2 * pieces::LONG);
         self.searched += stop - start;
         self.in_pieces &= self.searched < source.len() * 4;
         let closes = if end == T::Eof { stop == source.len() } else { source.as_bytes().get(stop) == Some(&b'}') };
@@ -816,6 +824,7 @@ impl Parser<'_> {
             (self.strict, self.in_function, self.in_async, self.in_generator);
         (p.withs, p.wanted, p.lazy_from) = (self.withs, self.wanted, self.lazy_from);
         (p.around, p.in_static, p.trusted) = (self.around, self.in_static, self.trusted);
+        p.large = self.large.clone();
         let mut out = Vec::new();
         while (p.tok.start as usize) < stop && !p.at(T::Eof) {
             out.push(p.statement(Spot::List).ok()?);
@@ -868,7 +877,7 @@ impl Parser<'_> {
             T::Name => return self.labeled(spot),
             _ => return self.expression_statement(),
         }
-        let name = self.tok.name.clone();
+        let name = Name::from(self.tok.name.clone());
         match &*name {
             "var" => {
                 let v = self.variables(VarKind::Var)?;
@@ -956,7 +965,7 @@ impl Parser<'_> {
             "break" | "continue" => {
                 let is_break = &*name == "break";
                 self.advance()?;
-                let label = (self.at(T::Name) && !self.tok.newline).then(|| self.tok.name.clone());
+                let label = (self.at(T::Name) && !self.tok.newline).then(|| Name::from(self.tok.name.clone()));
                 match &label {
                     Some(l) if self.labels.iter().any(|(n, is_loop)| n == l && (is_break || *is_loop)) => {
                         self.advance()?;
@@ -1003,7 +1012,7 @@ impl Parser<'_> {
         if !self.is_binding() || self.peek()?.t != T::Colon {
             return self.expression_statement();
         }
-        let label = self.advance()?.name;
+        let label = Name::from(self.advance()?.name);
         self.advance()?;
         if self.labels.iter().any(|l| l.0 == label) {
             return self.fail(format!("label '{label}' is used twice"));
@@ -1122,7 +1131,7 @@ impl Parser<'_> {
         let pos = self.tok.start;
         let mut init = None;
         if !self.at(T::Semicolon) {
-            let word = self.tok.name.clone();
+            let word = Name::from(self.tok.name.clone());
             let starts_let = self.at_word("let");
             let starts_async = self.at_word("async") && self.peek()?.t == T::Name;
             let kind = match &*word {
@@ -1256,7 +1265,9 @@ impl Parser<'_> {
         let t = self.expect(T::Str)?;
         let kind = if self.at_word("with") { self.attributes()? } else { None };
         self.semicolon()?;
-        let Some(name) = to_name(&t.units) else { return self.fail("invalid module name") };
+        let Some(name) = to_name(t.units.as_deref().unwrap_or_default()) else {
+            return self.fail("invalid module name");
+        };
         // See `module::request_parts`.
         Ok(kind.map_or(name.clone(), |k| format!("{name}\0{k}").into()))
     }
@@ -1270,7 +1281,7 @@ impl Parser<'_> {
         while !self.eat(T::RBrace)? {
             let key = self.module_name()?;
             self.expect(T::Colon)?;
-            let value = to_name(&self.expect(T::Str)?.units).unwrap_or_default();
+            let value = to_name(self.expect(T::Str)?.units.as_deref().unwrap_or_default()).unwrap_or_default();
             if all.contains(&key) {
                 return self.fail(format!("'{key}' is named twice"));
             }
@@ -1292,8 +1303,8 @@ impl Parser<'_> {
     fn module_name(&mut self) -> Result<Name> {
         let t = self.advance()?;
         match t.t {
-            T::Name => Ok(t.name),
-            T::Str => to_name(&t.units).map_or_else(|| self.fail("invalid name"), Ok),
+            T::Name => Ok(t.name.into()),
+            T::Str => to_name(t.units.as_deref().unwrap_or_default()).map_or_else(|| self.fail("invalid name"), Ok),
             _ => self.fail("unexpected token"),
         }
     }
@@ -1802,14 +1813,14 @@ impl Parser<'_> {
 
     fn property_key(&mut self) -> Result<Key> {
         match self.tok.t {
-            T::Name => Ok(Key::Named(self.advance()?.name)),
+            T::Name => Ok(Key::Named(Name::from(self.advance()?.name))),
             T::Str => {
-                let units = self.advance()?.units;
+                let units = self.advance()?.units.unwrap_or_default();
                 Ok(to_name(&units).map_or(Key::Units(units), Key::Named))
             }
             T::Num => Ok(Key::Num(self.advance()?.num)),
             T::BigInt => {
-                let n = crate::bigint::BigInt::parse(&self.advance()?.name).unwrap_or_default();
+                let n = crate::bigint::BigInt::parse(&Name::from(self.advance()?.name)).unwrap_or_default();
                 Ok(Key::Named(n.to_string_radix(10).into()))
             }
             T::LBracket => {
@@ -2022,7 +2033,7 @@ impl Parser<'_> {
     }
 
     fn class_key(&mut self) -> Result<Key> {
-        if self.at(T::Private) { Ok(Key::Private(self.advance()?.name)) } else { self.property_key() }
+        if self.at(T::Private) { Ok(Key::Private(Name::from(self.advance()?.name))) } else { self.property_key() }
     }
 
     // ---- Expressions ----
@@ -2097,7 +2108,7 @@ impl Parser<'_> {
                 if !self.at(T::Arrow) {
                     return self.unexpected();
                 }
-                return self.arrow(vec![Expr::Ident(param.name, param.start)], true, start);
+                return self.arrow(vec![Expr::Ident(param.name.into(), param.start)], true, start);
             }
         }
         let outer = self.cover.take();
@@ -2171,7 +2182,7 @@ impl Parser<'_> {
     fn binary_expression(&mut self, min: u8) -> Result<Expr> {
         let mut left = if self.at(T::Private) {
             let t = self.advance()?;
-            let name = t.name;
+            let name = Name::from(t.name);
             self.use_secret(&name, t.start)?;
             if !self.at_word("in") || self.no_in || min > 8 {
                 return self.unexpected();
@@ -2350,11 +2361,12 @@ impl Parser<'_> {
 
     fn member_name(&mut self) -> Result<Key> {
         match self.tok.t {
-            T::Name => Ok(Key::Named(self.advance()?.name)),
+            T::Name => Ok(Key::Named(Name::from(self.advance()?.name))),
             T::Private => {
                 let t = self.advance()?;
-                self.use_secret(&t.name, t.start)?;
-                Ok(Key::Private(t.name))
+                let name = Name::from(t.name);
+                self.use_secret(&name, t.start)?;
+                Ok(Key::Private(name))
             }
             _ => self.unexpected(),
         }
@@ -2398,7 +2410,7 @@ impl Parser<'_> {
     fn template(&mut self) -> Result<(Vec<Quasi>, Vec<Expr>)> {
         let (mut quasis, mut values) = (Vec::new(), Vec::new());
         loop {
-            let Some((quasi, last)) = self.tok.quasi.take() else { return self.unexpected() };
+            let Some((quasi, last)) = self.tok.quasi.take().map(|q| *q) else { return self.unexpected() };
             quasis.push(quasi);
             self.advance()?;
             if last {
@@ -2416,8 +2428,8 @@ impl Parser<'_> {
         let start = self.tok.start;
         match self.tok.t {
             T::Num => Ok(Expr::Num(self.advance()?.num)),
-            T::Str => Ok(Expr::Str(self.advance()?.units)),
-            T::BigInt => Ok(Expr::BigInt(self.advance()?.name)),
+            T::Str => Ok(Expr::Str(self.advance()?.units.unwrap_or_default())),
+            T::BigInt => Ok(Expr::BigInt(Name::from(self.advance()?.name))),
             T::Template => {
                 let (quasis, values) = self.template()?;
                 if quasis.iter().any(|q| q.0.is_none()) {
@@ -2440,9 +2452,9 @@ impl Parser<'_> {
             T::LBracket => self.array(),
             T::LParen => self.parenthesized(),
             T::Name if self.tok.escaped => self.identifier(),
-            T::Name if !self.tok.is_word => Ok(Expr::Ident(self.advance()?.name, start)),
+            T::Name if !self.tok.is_word => Ok(Expr::Ident(Name::from(self.advance()?.name), start)),
             T::Name => {
-                let name = self.tok.name.clone();
+                let name = Name::from(self.tok.name.clone());
                 let constant = match &*name {
                     "function" => return Ok(Expr::Function(self.function(false)?)),
                     "async" if self.async_function()? => return Ok(Expr::Function(self.function(false)?)),
@@ -2496,7 +2508,7 @@ impl Parser<'_> {
         if t.is_word && &*t.name == "await" {
             self.last_await = Some(t.start);
         }
-        Ok(Expr::Ident(t.name, t.start))
+        Ok(Expr::Ident(t.name.into(), t.start))
     }
 
     fn array(&mut self) -> Result<Expr> {

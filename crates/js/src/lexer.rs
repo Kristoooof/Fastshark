@@ -46,6 +46,20 @@ const BY_FIRST: [[u8; 7]; 128] = {
     all
 };
 
+/// Signs that no longer one begins with.
+const ALONE: [Option<T>; 256] = {
+    let mut all = [None; 256];
+    let mut i = 0;
+    while i < SIGNS {
+        let b = PUNCTUATION[i].0.as_bytes();
+        if b.len() == 1 && BY_FIRST[b[0] as usize][1] == 0 {
+            all[b[0] as usize] = Some(PUNCTUATION[i].1);
+        }
+        i += 1;
+    }
+    all
+};
+
 /// What a character of ASCII can be part of.
 const NAME: u8 = 1;
 const SPACE: u8 = 2;
@@ -127,6 +141,23 @@ pub const WORDS: &[&str] = &[
     "yield",
 ];
 
+/// The text of a token. Most have none, which should cost nothing.
+#[derive(Clone, Debug, Default)]
+pub struct Word(Option<Name>);
+
+impl std::ops::Deref for Word {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.0.as_deref().unwrap_or_default()
+    }
+}
+
+impl From<Word> for Name {
+    fn from(w: Word) -> Name {
+        w.0.unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Token {
     pub t: T,
@@ -135,15 +166,15 @@ pub struct Token {
     /// A line ended between the previous token and this one.
     pub newline: bool,
     /// Text of a name, or the digits of a big integer.
-    pub name: Name,
+    pub name: Word,
     /// It is one of `WORDS`.
     pub is_word: bool,
     pub num: f64,
-    pub units: Units,
+    pub units: Option<Units>,
     /// Written with escapes, so it cannot be a keyword.
     pub escaped: bool,
     /// Pieces of a template; `true` after the last one.
-    pub quasi: Option<(Quasi, bool)>,
+    pub quasi: Option<Box<(Quasi, bool)>>,
 }
 
 pub struct Lexer<'s> {
@@ -156,7 +187,6 @@ pub struct Lexer<'s> {
     pub octal: Option<u32>,
     /// Whether they are words.
     names: HashMap<Name, bool>,
-    empty: (Name, Units),
 }
 
 fn is_line_end(c: char) -> bool {
@@ -185,15 +215,7 @@ fn push(out: &mut Vec<u16>, code: u32) {
 
 impl<'s> Lexer<'s> {
     pub fn new(src: &'s str) -> Self {
-        let mut l = Lexer {
-            src,
-            pos: 0,
-            strict: false,
-            module: false,
-            octal: None,
-            names: HashMap::default(),
-            empty: ("".into(), [].into()),
-        };
+        let mut l = Lexer { src, pos: 0, strict: false, module: false, octal: None, names: HashMap::default() };
         if src.starts_with("#!") {
             l.skip_line();
         }
@@ -285,10 +307,10 @@ impl<'s> Lexer<'s> {
             start: start as u32,
             end: self.pos as u32,
             newline,
-            name: self.empty.0.clone(),
+            name: Word::default(),
             is_word: false,
             num: 0.0,
-            units: self.empty.1.clone(),
+            units: None,
             escaped: false,
             quasi: None,
         }
@@ -311,12 +333,29 @@ impl<'s> Lexer<'s> {
     }
 
     pub fn next_token(&mut self) -> Result<Token, SyntaxError> {
-        let newline = self.skip_space()?;
+        // Most of the time there is nothing to skip, or one space.
+        let newline = match self.src.as_bytes().get(self.pos..) {
+            Some([b'!'..=b'.' | b'0'..=b';' | b'='..=b'~', ..]) if self.pos > 0 => false,
+            Some([b' ', b'!'..=b',' | b'0'..=b';' | b'='..=b'~', ..]) if self.pos > 0 => {
+                self.pos += 1;
+                false
+            }
+            _ => self.skip_space()?,
+        };
         let start = self.pos;
+        let first = self.byte(0);
+        if let Some(t) = ALONE[first as usize] {
+            self.pos += 1;
+            return Ok(self.token(t, start, newline));
+        }
+        if KINDS[first as usize] == NAME && !first.is_ascii_digit() {
+            let ((name, is_word), escaped) = self.name()?;
+            return Ok(Token { name: Word(Some(name)), escaped, is_word, ..self.token(T::Name, start, newline) });
+        }
         let Some(c) = self.peek() else { return Ok(self.token(T::Eof, start, newline)) };
         if is_name_start(c) || c == '\\' {
             let ((name, is_word), escaped) = self.name()?;
-            return Ok(Token { name, escaped, is_word, ..self.token(T::Name, start, newline) });
+            return Ok(Token { name: Word(Some(name)), escaped, is_word, ..self.token(T::Name, start, newline) });
         }
         if c.is_ascii_digit() || c == '.' && self.byte(1).is_ascii_digit() {
             return self.number(start, newline);
@@ -325,7 +364,7 @@ impl<'s> Lexer<'s> {
             '"' | '\'' => {
                 self.pos += 1;
                 let units = self.string(c)?;
-                return Ok(Token { units, ..self.token(T::Str, start, newline) });
+                return Ok(Token { units: Some(units), ..self.token(T::Str, start, newline) });
             }
             '`' => {
                 self.pos += 1;
@@ -337,7 +376,7 @@ impl<'s> Lexer<'s> {
                     return self.fail("unexpected #");
                 }
                 let ((name, _), _) = self.name()?;
-                return Ok(Token { name, ..self.token(T::Private, start, newline) });
+                return Ok(Token { name: Word(Some(name)), ..self.token(T::Private, start, newline) });
             }
             _ => {}
         }
@@ -507,7 +546,7 @@ impl<'s> Lexer<'s> {
                 }
             }
         };
-        let quasi = Some(((value.map(Into::into), raw.into()), last));
+        let quasi = Some(Box::new(((value.map(Into::into), raw.into()), last)));
         Ok(Token { quasi, ..self.token(T::Template, start, newline) })
     }
 
@@ -619,7 +658,7 @@ impl<'s> Lexer<'s> {
         }
         if whole && self.byte(0) == b'n' {
             self.pos += 1;
-            return self.end_number(Token { name: text.into(), ..self.token(T::BigInt, start, newline) });
+            return self.end_number(Token { name: Word(Some(text.into())), ..self.token(T::BigInt, start, newline) });
         }
         if radix == 10 {
             num = text.parse().unwrap_or(f64::NAN);
