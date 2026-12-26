@@ -594,7 +594,19 @@ A Shortsok azért mennek hibátlanul, mert rövidebbek annál a kb. 60 másodper
 - **Amit a szkript keres:** futásonként véletlen mintát vesz a Chrome beépített neveiből. A Chromium 986 nevéből nálunk 531 hiányzik
   (WebGL, SVG-szűrők, WebRTC, beszéd, érzékelők…); a `NetworkInformation` és a `SpeechSynthesisEvent` minden futásban szerepelt.
   Valószínű ok, de nem bizonyított. Üres neveket nem teszünk be: egy név csak a valódi működéssel együtt jöhet.
-- **Nyitott eltérés:** `files`, `getClientRects()`, `dataset` és `document.fonts` nálunk nem a szabványos típusú objektum.
+
+### 9/o. A felhasználó Chrome- és Fastshark-naplója – 0.12.8
+
+- **Nem a név az ok:** tiszta Firefox-azonosítóval (csak tesztváltozatban) is `58:0803100a` jött. A Chrome ugyanarra a videóra
+  az első kéréstől `0801`-et (rendben) kap. A Chrome be volt jelentkezve, a Fastshark nem, ez a két mérés közti eltérés.
+- **A motor jól futtatja az igazolót:** elmentett programmal, hálózat nélkül a két motor ugyanannyi (58) kivételt dob, és mindkettőben
+  elkészül az eredmény. A megfigyelt különbség: a programban keresett 7 név hiányzik nálunk.
+- **Javítva:** az `Animation` nem volt közzétéve (a YouTube kódja `ReferenceError`-t dobott); szabványos típust kapott a `FileList`,
+  `DOMRectList`, `DOMStringMap`, `FontFaceSet`, `DataTransferItemList`, `Geolocation`; új a `DOMPointReadOnly`, a `DOMQuad`, a szűrők teljes
+  SVG-felülete és az SVG-animációs elemek osztályai. Hiányzó név: 531 helyett 483; ebből 225-öt a Chrome, a Firefox és a Safari is ismer.
+- **Sorrend a továbbiakhoz** (mind valódi működéssel): WebGL, Navigation API, CSS Typed OM, URLPattern, SharedWorker, beszéd (Windows
+  saját hangjai), WebCodecs, WebRTC, WebTransport.
+- **Még üres mögötte:** `FontFace` nem tölt be betűt, `document.fonts.check()` mindig igaz.
 
 ### 9/j. Szkriptek gyorsítása: legfeljebb a Chromium idejének 1,5-szerese – folyamatban
 

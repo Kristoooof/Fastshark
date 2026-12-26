@@ -69,6 +69,13 @@ const sealed = (name, fields, Base) => {
   tagged(c, name); define(name, c);
   return c;
 };
+// Lists that only the browser makes, which cannot be changed.
+const madeList = name => {
+  const c = sealed(name, ''), of = new WeakMap(), p = c.prototype;
+  getters(p, { length() { if (!of.has(this)) throw new TypeError('Illegal invocation'); return of.get(this).length; } });
+  Object.assign(p, { item(i) { need(arguments, 1); return this[i >>> 0] || null; } }); hidden(p, Symbol.iterator, Array.prototype.values);
+  return l => { const o = Object.create(p); l.forEach((v, i) => Object.defineProperty(o, i, { value: v, enumerable: true, configurable: true })); of.set(o, l); return o; };
+};
 const picked = (o, names) => { const out = {}; for (const k of names.split(' ')) out[k] = o[k]; return out; };
 
 // Event classes that only add some fields.
@@ -632,7 +639,8 @@ class DOMTokenList {
 for (let i = 0; i < 32; i++) Object.defineProperty(DOMTokenList.prototype, i, { get() { return this.item(i) === null ? undefined : this.item(i); }, configurable: true, enumerable: true });
 
 const camel = s => s.replace(/-([a-z])/g, (_, c) => c.toUpperCase()), dashed = s => s.replace(/[A-Z]/g, c => '-' + c.toLowerCase());
-const dataset = e => new Proxy({}, {
+const DOMStringMap = sealed('DOMStringMap', '');
+const dataset = e => new Proxy(Object.create(DOMStringMap.prototype), {
   get(t, k) { if (typeof k !== 'string') return t[k]; const v = e.getAttribute('data-' + dashed(k)); return v === null ? t[k] : v; },
   set(_, k, v) { e.setAttribute('data-' + dashed(k), v); return true; },
   has(_, k) { return typeof k === 'string' && e.hasAttribute('data-' + dashed(k)); },
@@ -678,7 +686,26 @@ class DOMRectReadOnly {
   static fromRect(r = {}) { return new this(r.x, r.y, r.width, r.height); }
 }
 class DOMRect extends DOMRectReadOnly {}
-class DOMPoint { constructor(x = 0, y = 0, z = 0, w = 1) { Object.assign(this, { x, y, z, w }); } }
+const rectList = madeList('DOMRectList');
+class DOMPointReadOnly {
+  constructor(x = 0, y = 0, z = 0, w = 1) { hidden(this, S, { x: +x, y: +y, z: +z, w: +w }); }
+  matrixTransform(m) { return DOMMatrixReadOnly.fromMatrix(m).transformPoint(this); }
+  toJSON() { const { x, y, z, w } = this; return { x, y, z, w }; }
+  static fromPoint(p = {}) { return new this(p.x, p.y, p.z, p.w); }
+}
+for (const k of ['x', 'y', 'z', 'w']) getters(DOMPointReadOnly.prototype, { [k]() { return this[S][k]; } });
+class DOMPoint extends DOMPointReadOnly { static fromPoint(p = {}) { return new this(p.x, p.y, p.z, p.w); } }
+for (const k of ['x', 'y', 'z', 'w']) accessor(DOMPoint.prototype, k, function () { return this[S][k]; }, function (v) { this[S][k] = +v; });
+// Four points, of which none has to be straight above another.
+class DOMQuad {
+  constructor(...p) { hidden(this, S, [0, 1, 2, 3].map(i => DOMPoint.fromPoint(p[i]))); }
+  getBounds() { const c = k => this[S].map(p => p[k]), x = c('x'), y = c('y'), [l, t] = [Math.min(...x), Math.min(...y)]; return new DOMRect(l, t, Math.max(...x) - l, Math.max(...y) - t); }
+  toJSON() { const [p1, p2, p3, p4] = this[S]; return { p1, p2, p3, p4 }; }
+  static fromRect({ x = 0, y = 0, width = 0, height = 0 } = {}) { return new DOMQuad({ x, y }, { x: x + width, y }, { x: x + width, y: y + height }, { x, y: y + height }); }
+  static fromQuad({ p1, p2, p3, p4 } = {}) { return new DOMQuad(p1, p2, p3, p4); }
+}
+[0, 1, 2, 3].forEach(i => getters(DOMQuad.prototype, { ['p' + (i + 1)]() { return this[S][i]; } }));
+[DOMPointReadOnly, DOMQuad].forEach(c => { tagged(c); expose(c); });
 
 const place = (e, where, make) => {
   switch (String(where).toLowerCase()) {
@@ -714,7 +741,7 @@ class Element extends Node {
   insertAdjacentText(w, t) { place(this, w, () => doc.createTextNode(t)); }
   insertAdjacentHTML(w, html) { place(this, w, context => $.parse(context, String(html))); }
   getBoundingClientRect() { const r = $.box(this); return new DOMRect(r[0], r[1], r[2], r[3]); }
-  getClientRects() { const r = this.getBoundingClientRect(); return $.isRendered(this) ? [r] : []; }
+  getClientRects() { const r = this.getBoundingClientRect(); return rectList($.isRendered(this) ? [r] : []); }
   checkVisibility() { return $.isRendered(this); }
   scrollIntoView(o = undefined) { const up = scrollersOf(this, o ? o.behavior : undefined); $.tryScrolling(up.length > 0); $.scrollIntoView(this, o === false || o && o.block === 'end' ? 1 : o && (o.block === 'center') ? 0.5 : 0, !!(o && o.block === 'nearest')); if (!up.length) return; const to = up.map(([p]) => placeOf(p)); for (const [p, from] of up) $.scrollTo(p, ...from); $.tryScrolling(false); up.forEach(([p, from, slow], i) => slow ? glideFrom(p, from, to[i]) : $.scrollTo(p, ...to[i])); }
   scrollIntoViewIfNeeded() { $.scrollIntoView(this, 0.5, true); }
@@ -971,7 +998,7 @@ const stepBy = (e, n) => {
   let v = k.read(e.value); if (isNaN(v)) v = 0; const from = v, q = (v - f) / s, whole = Math.abs(q - Math.round(q)) < 1e-7; v = whole ? v + n * s : f + (n > 0 ? Math.ceil(q) : Math.floor(q)) * s; if (v < lo) v = f + Math.ceil((lo - f) / s - 1e-9) * s; if (v > hi) v = f + Math.floor((hi - f) / s + 1e-9) * s;
   if (n > 0 && v < from || n < 0 && v > from) return; e.value = k.write(+v.toFixed(10));
 };
-const fileList = l => { const a = [...l]; hidden(a, 'item', i => a[i] || null); return a; };
+const listOfFiles = madeList('FileList'), fileList = l => listOfFiles([...l]);
 const takeFiles = (e, l) => { cached(e, 'files', () => null); const f = e[CACHE].files = fileList(l); $.shown(e, 'chosen', f.length === 0 ? null : f.length === 1 ? f[0].name : `${f.length} fájl`); };
 const Input = element('HTMLInputElement', 'input', 'name placeholder accept alt autocomplete dirName formAction:u formMethod formTarget formNoValidate:b max min step pattern size:n src:u multiple:b readOnly:b required:b disabled:b maxLength:m minLength:m align formEnctype useMap defaultValue:s:value defaultChecked:b:checked width:n height:n', class extends HTMLElement {
   get type() { const t = (this.getAttribute('type') || 'text').toLowerCase(); return TYPES.split(' ').includes(t) ? t : 'text'; }
@@ -1728,8 +1755,24 @@ element('HTMLTimeElement', 'time', 'dateTime'); element('HTMLDataElement', 'data
 element('HTMLProgressElement', 'progress', '', class extends HTMLElement { get value() { return +this.getAttribute('value') || 0; } set value(v) { this.setAttribute('value', v); } get max() { return +this.getAttribute('max') || 1; } set max(v) { this.setAttribute('max', v); } get position() { return this.hasAttribute('value') ? this.value / this.max : -1; } });
 element('HTMLMeterElement', 'meter', 'low high optimum min', class extends HTMLElement { get value() { return +this.getAttribute('value') || 0; } set value(v) { this.setAttribute('value', v); } get max() { return +this.getAttribute('max') || 1; } set max(v) { this.setAttribute('max', v); } });
 element('HTMLPictureElement', 'picture'); element('HTMLMapElement', 'map', 'name'); element('HTMLObjectElement', 'object', 'data:u type name width height'); element('HTMLEmbedElement', 'embed', 'src:u type width height'); element('HTMLParamElement', 'param', 'name value'); element('HTMLFontElement', 'font', 'color face size'); element('HTMLMarqueeElement', 'marquee');
+element('HTMLDirectoryElement', 'dir', 'compact:b'); element('HTMLFrameSetElement', 'frameset', 'cols rows'); element('HTMLFrameElement', 'frame', 'name scrolling src:u frameBorder longDesc:u noResize:b marginHeight marginWidth');
 const Unknown = element('HTMLUnknownElement', '');
 for (const n of 'Path:path Circle:circle Rect:rect Line:line Polygon:polygon Polyline:polyline Ellipse:ellipse G:g Defs:defs Use:use Text:text TSpan:tspan Image:image Symbol:symbol LinearGradient:lineargradient RadialGradient:radialgradient Stop:stop ClipPath:clippath Mask:mask Pattern:pattern Filter:filter ForeignObject:foreignobject A:a View:view Marker:marker TextPath:textpath Title:title Desc:desc Style:style Script:script Animate:animate AnimateTransform:animatetransform Metadata:metadata'.split(' ')) { const [a, b] = n.split(':'); element(`SVG${a}Element`, 'svg:' + b, '', null, SVGGraphicsElement); }
+// The parts of filters, with the types of their attributes: a name, the kind,
+// what it is when it is not there, and how the attribute is called.
+const CHANNEL = 'e/A/R,G,B,A', FUNC = 'type:e/identity/identity,table,discrete,linear,gamma tableValues:l slope:n/1 intercept:n amplitude:n/1 exponent:n/1 offset:n';
+const FILTERS = {
+  Blend: 'in1:s//in in2:s mode:e/normal/normal,multiply,screen,darken,lighten,overlay,color-dodge,color-burn,hard-light,soft-light,difference,exclusion,hue,saturation,color,luminosity', ColorMatrix: 'in1:s//in type:e/matrix/matrix,saturate,hueRotate,luminanceToAlpha values:l', ComponentTransfer: 'in1:s//in',
+  Composite: 'in2:s in1:s//in operator:e/over/over,in,out,atop,xor,arithmetic k1:n k2:n k3:n k4:n', ConvolveMatrix: 'in1:s//in orderX:i/3/order/0 orderY:i/3/order/1 kernelMatrix:l divisor:n/1 bias:n targetX:i targetY:i edgeMode:e/duplicate/duplicate,wrap,none kernelUnitLengthX:n//kernelUnitLength/0 kernelUnitLengthY:n//kernelUnitLength/1 preserveAlpha:b',
+  DiffuseLighting: 'in1:s//in surfaceScale:n/1 diffuseConstant:n/1 kernelUnitLengthX:n//kernelUnitLength/0 kernelUnitLengthY:n//kernelUnitLength/1', DisplacementMap: `in1:s//in in2:s scale:n xChannelSelector:${CHANNEL} yChannelSelector:${CHANNEL}`,
+  DropShadow: 'dx:n/2 dy:n/2 stdDeviationX:n/2/stdDeviation/0 stdDeviationY:n/2/stdDeviation/1 in1:s//in', Flood: '', GaussianBlur: 'in1:s//in stdDeviationX:n//stdDeviation/0 stdDeviationY:n//stdDeviation/1', Image: 'href:s', Merge: '', Morphology: 'in1:s//in operator:e/erode/erode,dilate radiusX:n//radius/0 radiusY:n//radius/1',
+  Offset: 'in1:s//in dx:n dy:n', SpecularLighting: 'in1:s//in surfaceScale:n/1 specularConstant:n/1 specularExponent:n/1 kernelUnitLengthX:n//kernelUnitLength/0 kernelUnitLengthY:n//kernelUnitLength/1', Tile: 'in1:s//in', Turbulence: 'baseFrequencyX:n//baseFrequency/0 baseFrequencyY:n//baseFrequency/1 numOctaves:i/1 seed:n stitchTiles:e/noStitch/stitch,noStitch type:e/turbulence/fractalNoise,turbulence',
+  // These belong to one of the others and have no area of their own.
+  MergeNode: 'in1:s//in', DistantLight: 'azimuth:n elevation:n', PointLight: 'x:n y:n z:n', SpotLight: 'x:n y:n z:n pointsAtX:n pointsAtY:n pointsAtZ:n specularExponent:n/1 limitingConeAngle:n', FuncR: FUNC, FuncG: FUNC, FuncB: FUNC, FuncA: FUNC,
+};
+const PLAIN_PART = /^(MergeNode|DistantLight|PointLight|SpotLight|Func.)$/;
+for (const n in FILTERS) element(`SVGFE${n}Element`, 'svg:fe' + n.toLowerCase(), '', null, SVGElement);
+for (const n of ['AnimateMotion', 'Set', 'MPath']) element(`SVG${n}Element`, 'svg:' + n.toLowerCase(), '', null, SVGElement);
 tags['svg:svg'] = SVGSVGElement.prototype;
 Object.assign(tags, { '*': HTMLElement.prototype, '?': Unknown.prototype, 'svg:*': SVGElement.prototype, 'math:*': MathMLElement.prototype, '#text': Text.prototype, '#comment': Comment.prototype, '#fragment': DocumentFragment.prototype, '#shadow': ShadowRoot.prototype, '#doctype': DocumentType.prototype, '#instruction': ProcessingInstruction.prototype, '#cdata': CDATASection.prototype, '#element': Element.prototype, '#unknown': HTMLElement.prototype });
 
@@ -1844,14 +1887,8 @@ const timesOf = o => {
   if ($.easing(String(t.easing)) === null) throw new TypeError(`'${t.easing}' is not a valid value for easing`);
   return t;
 };
-class KeyframeEffect {
-  constructor(target, frames = undefined, options) {
-    if (target instanceof KeyframeEffect) { const o = target[S]; this[S] = { ...o }; this.target = target.target; this.pseudoElement = target.pseudoElement; return; }
-    this[S] = { frames: framesOf(frames), times: timesOf(options), of: null };
-    this.target = target; this.pseudoElement = options && options.pseudoElement || null; this.composite = options && options.composite || 'replace';
-  }
-  getKeyframes() { return this[S].frames.map(f => ({ computedOffset: f.offset, easing: 'linear', composite: 'auto', ...f })); }
-  setKeyframes(f) { this[S].frames = framesOf(f); again(this[S].of); }
+class AnimationEffect {
+  constructor() { if (new.target === AnimationEffect) illegal(AnimationEffect); }
   getTiming() { return { ...this[S].times }; }
   getComputedTiming() {
     const t = this[S].times, a = this[S].of, duration = +t.duration || 0, active = duration && t.iterations ? duration * t.iterations : 0, now = a ? a.currentTime : null;
@@ -1859,6 +1896,16 @@ class KeyframeEffect {
     return { ...t, fill: t.fill === 'auto' ? 'none' : t.fill, duration, activeDuration: active, endTime: Math.max(0, t.delay + active + t.endDelay), localTime: now, progress: on ? local / duration % 1 : null, currentIteration: on ? Math.floor(local / duration) : null };
   }
   updateTiming(o) { this[S].times = timesOf({ ...this[S].times, ...o }); again(this[S].of); }
+}
+class KeyframeEffect extends AnimationEffect {
+  constructor(target, frames = undefined, options) {
+    super();
+    if (target instanceof KeyframeEffect) { const o = target[S]; this[S] = { ...o }; this.target = target.target; this.pseudoElement = target.pseudoElement; return; }
+    this[S] = { frames: framesOf(frames), times: timesOf(options), of: null };
+    this.target = target; this.pseudoElement = options && options.pseudoElement || null; this.composite = options && options.composite || 'replace';
+  }
+  getKeyframes() { return this[S].frames.map(f => ({ computedOffset: f.offset, easing: 'linear', composite: 'auto', ...f })); }
+  setKeyframes(f) { this[S].frames = framesOf(f); again(this[S].of); }
 }
 const moving = new Map();
 const again = a => { if (a && a[S].id && a.playState !== 'finished') { const t = a.currentTime, p = a.playState; $.motion(a[S].id, 'cancel', 0); moving.delete(a[S].id); a[S].id = 0; begin(a); if (t) a.currentTime = t; if (p === 'paused') a.pause(); } };
@@ -1921,9 +1968,10 @@ hidden(Element.prototype, 'animate', { animate(frames, options) { const a = new 
 hidden(Element.prototype, 'getAnimations', { getAnimations(o) { const all = [this]; if (o && o.subtree) all.push(...this.querySelectorAll('*')); return all.flatMap(e => $.motions(e).map(m => wrapMotion(e, m))); } }.getAnimations);
 hidden(Document.prototype, 'getAnimations', { getAnimations() { return $.motions(null).map(m => wrapMotion(m[3], m)); } }.getAnimations);
 hidden(ShadowRoot.prototype, 'getAnimations', { getAnimations() { return [...this.querySelectorAll('*')].flatMap(e => $.motions(e).map(m => wrapMotion(e, m))); } }.getAnimations);
-class DocumentTimeline { get currentTime() { return performance.now(); } get phase() { return 'active'; } }
+class AnimationTimeline { constructor() { if (new.target === AnimationTimeline) illegal(AnimationTimeline); } get currentTime() { return performance.now(); } }
+class DocumentTimeline extends AnimationTimeline {}
 hidden(doc, 'timeline', new DocumentTimeline());
-[KeyframeEffect, CSSAnimation, CSSTransition, DocumentTimeline].forEach(c => { tagged(c); expose(c); });
+[AnimationEffect, KeyframeEffect, Animation, CSSAnimation, CSSTransition, AnimationTimeline, DocumentTimeline].forEach(c => { tagged(c); expose(c); });
 
 class XMLDocument extends Document { constructor() { illegal(); } }
 const nothing = v => v === null || v === undefined ? null : String(v);
@@ -1951,7 +1999,8 @@ class XMLSerializer { serializeToString(n) { need(arguments, 1); if (!$.isNode(n
 for (const [c, all] of [[Element, ['after', 'append', 'before', 'prepend', 'remove', 'replaceChildren', 'replaceWith', 'slot']], [Document, ['append', 'fullscreen', 'prepend', 'replaceChildren']], [DocumentFragment, ['append', 'prepend', 'replaceChildren']], [CharacterData, ['after', 'before', 'remove', 'replaceWith']], [DocumentType, ['after', 'before', 'remove', 'replaceWith']]]) Object.defineProperty(c.prototype, Symbol.unscopables, { value: Object.assign(Object.create(null), Object.fromEntries(all.map(k => [k, true]))), configurable: true });
 tags['#xml'] = XMLDocument.prototype;
 tags['#document'] = HTMLDocument.prototype;
-const fonts = Object.assign(new EventTarget(), { status: 'loaded', size: 0, check: () => true, load: () => Promise.resolve([]), add() {}, delete() {}, clear() {}, forEach() {}, has: () => false, [Symbol.iterator]: () => [].values() });
+const FontFaceSet = sealed('FontFaceSet', ''); Object.setPrototypeOf(FontFaceSet.prototype, EventTarget.prototype);
+const fonts = Object.assign(Object.setPrototypeOf(new EventTarget(), FontFaceSet.prototype), { status: 'loaded', size: 0, check: () => true, load: () => Promise.resolve([]), add() {}, delete() {}, clear() {}, forEach() {}, has: () => false, [Symbol.iterator]: () => [].values() });
 fonts.ready = Promise.resolve(fonts);
 class FontFace { constructor(family) { this.family = family; this.status = 'loaded'; this.loaded = Promise.resolve(this); } load() { return this.loaded; } }
 
@@ -2070,7 +2119,7 @@ class Range extends AbstractRange {
   }
   createContextualFragment(html) { need(arguments, 1); const { a } = this[RANGE]; let e = a.nodeType === 1 ? a : a.nodeType === 9 || a.nodeType === 11 ? null : a.parentElement; if (!e || e.localName === 'html') e = doc.body || doc.createElement('body'); return $.parse(e, String(html), true); }
   getClientRects() { const s = this[RANGE], l = $.rectsOf(s.a, s.i, s.b, s.j), out = []; for (let i = 0; i < l.length; i += 4) out.push(new DOMRect(l[i], l[i + 1], l[i + 2], l[i + 3])); return rectList(out); }
-  getBoundingClientRect() { const l = this.getClientRects(); if (!l.length) return new DOMRect(); let [x0, y0, x1, y1] = [1 / 0, 1 / 0, -1 / 0, -1 / 0]; const all = l.filter(r => r.width || r.height); if (!all.length) return l[0]; for (const r of all) { x0 = Math.min(x0, r.left); y0 = Math.min(y0, r.top); x1 = Math.max(x1, r.right); y1 = Math.max(y1, r.bottom); } return new DOMRect(x0, y0, x1 - x0, y1 - y0); }
+  getBoundingClientRect() { const l = [...this.getClientRects()]; if (!l.length) return new DOMRect(); let [x0, y0, x1, y1] = [1 / 0, 1 / 0, -1 / 0, -1 / 0]; const all = l.filter(r => r.width || r.height); if (!all.length) return l[0]; for (const r of all) { x0 = Math.min(x0, r.left); y0 = Math.min(y0, r.top); x1 = Math.max(x1, r.right); y1 = Math.max(y1, r.bottom); } return new DOMRect(x0, y0, x1 - x0, y1 - y0); }
   toString() {
     const { a, i, b, j } = this[RANGE]; if (a === b && isText(a)) return a.data.slice(i, j);
     let out = isText(a) ? a.data.slice(i) : ''; const last = afterPoint(b, j);
@@ -2080,7 +2129,6 @@ class Range extends AbstractRange {
   detach() {}
 }
 constants(Range, { START_TO_START: 0, START_TO_END: 1, END_TO_END: 2, END_TO_START: 3 });
-const rectList = l => { hidden(l, 'item', i => l[i >>> 0] || null); return l; };
 // The first node after a point, in the order of the document.
 const afterPoint = (n, i) => { const c = isData(n) ? null : n.childNodes[i]; if (c) return c; for (; n; n = n.parentNode) if (n.nextSibling) return n.nextSibling; return null; };
 const setEnds = (r, n, i, start) => {
@@ -2175,12 +2223,19 @@ class DataTransferItem {
   getAsString(f) { if (typeof f === 'function' && this.kind === 'string') $.task(() => f(this[S])); } getAsFile() { return this.kind === 'file' ? this[S] : null; }
 }
 const formatOf = f => { f = String(f).toLowerCase(); return f === 'text' ? 'text/plain' : f === 'url' ? 'text/uri-list' : f; };
+const DataTransferItemList = sealed('DataTransferItemList', '');
+getters(DataTransferItemList.prototype, { length() { return this[S].all.length; } });
+Object.assign(DataTransferItemList.prototype, {
+  add(v, type = undefined) { need(arguments, 1); const { all, of } = this[S]; if (typeof v === 'string' || type !== undefined) of.setData(type, v); else all.push(new DataTransferItem(S, 'file', v.type, v)); return all[all.length - 1]; },
+  remove(i) { need(arguments, 1); this[S].all.splice(i, 1); }, clear() { this[S].all.length = 0; },
+});
+hidden(DataTransferItemList.prototype, Symbol.iterator, function () { return this[S].all.values(); });
 class DataTransfer {
   #all = []; dropEffect = 'none'; effectAllowed = 'none';
-  constructor() { const all = this.#all, t = this, list = { add(v, type = undefined) { if (typeof v === 'string' || type !== undefined) t.setData(type, v); else all.push(new DataTransferItem(S, 'file', v.type, v)); return all[all.length - 1]; }, remove(i = undefined) { all.splice(i, 1); }, clear() { all.length = 0; }, [Symbol.iterator]: () => all.values() }; hidden(this, 'list', new Proxy(list, { get: (o, k) => k === 'length' ? all.length : typeof k === 'string' && /^\d+$/.test(k) ? all[k] : o[k] })); }
+  constructor() { hidden(this, 'list', new Proxy(new DataTransferItemList(S, { all: this.#all, of: this }), { get: (o, k) => typeof k === 'string' && /^\d+$/.test(k) ? o[S].all[k] : Reflect.get(o, k, o) })); }
   get items() { return this.list; }
   get types() { const l = [...new Set(this.#all.map(i => i.kind === 'file' ? 'Files' : i.type))]; return Object.freeze(l); }
-  get files() { const l = this.#all.filter(i => i.kind === 'file').map(i => i[S]); hidden(l, 'item', i => l[i] || null); return l; }
+  get files() { const l = this.#all.filter(i => i.kind === 'file').map(i => i[S]); return fileList(l); }
   getData(f) { f = formatOf(f); const i = this.#all.find(i => i.kind === 'string' && i.type === f); return i ? i[S] : ''; }
   setData(f, v) { f = formatOf(f); const at = this.#all.findIndex(i => i.kind === 'string' && i.type === f), n = new DataTransferItem(S, 'string', f, String(v)); if (at < 0) this.#all.push(n); else this.#all[at] = n; }
   clearData(f = undefined) { if (f === undefined) this.#all.length = 0; else { f = formatOf(f); const at = this.#all.findIndex(i => i.type === f); if (at >= 0) this.#all.splice(at, 1); } }
@@ -3599,7 +3654,6 @@ Object.assign(Navigator.prototype, {
   clipboard: { writeText: t => { $.copy(String(t)); return Promise.resolve(); }, readText: () => Promise.reject(new DOMException('Read permission denied.', 'NotAllowedError')), write: () => Promise.reject(new DOMException('Write permission denied.', 'NotAllowedError')) },
   permissions: { query: () => Promise.resolve(Object.assign(new EventTarget(), { state: 'denied', onchange: null })) },
   mediaDevices: Object.assign(new EventTarget(), { enumerateDevices: () => Promise.resolve([]), getUserMedia: () => Promise.reject(new DOMException('Permission denied', 'NotAllowedError')) }),
-  geolocation: { getCurrentPosition: (ok, no) => { if (no) $.task(() => no({ code: 1, message: 'User denied Geolocation' })); }, watchPosition: () => 0, clearWatch() {} },
   storage: { estimate: () => Promise.resolve({ usage: 0, quota: 5 << 20 }), persist: () => Promise.resolve(false), persisted: () => Promise.resolve(false) },
 });
 getters(window, { navigator: () => navigator }); replaceable('clientInformation', () => navigator);
@@ -5383,7 +5437,7 @@ if (!$.worker) {
   const later = (make, all) => {
     let made = false;
     const run = () => { if (made) return; made = true; for (const [o, names] of all) for (const n of names) delete o[n]; make(); for (const [o, names] of all) $.finished(o, ...names); };
-    for (const [o, names] of all) for (const n of names) Object.defineProperty(o, n, { configurable: true, enumerable: o !== window, get: hidden(function () { run(); return (o === window ? window : this)[n]; }, FACES, true), set(v) { run(); const t = o === window ? window : this; Reflect.set(t, n, v, t); } });
+    for (const [o, names] of all) for (const n of names) Object.defineProperty(o, n, { configurable: true, enumerable: o !== window, get: hidden(function () { run(); return o === window ? window[n] : this === o ? undefined : this[n]; }, FACES, true), set(v) { run(); const t = o === window ? window : this; Reflect.set(t, n, v, t); } });
   };
   // An attribute that is not there is `null` here.
   const ARIA = 'Atomic AutoComplete BrailleLabel BrailleRoleDescription Busy Checked ColCount ColIndex ColIndexText ColSpan Current Description Disabled Expanded HasPopup Hidden Invalid KeyShortcuts Label Level Live Modal MultiLine MultiSelectable Orientation Placeholder PosInSet Pressed ReadOnly Relevant Required RoleDescription RowCount RowIndex RowIndexText RowSpan Selected SetSize Sort ValueMax ValueMin ValueNow ValueText'.split(' ');
@@ -5575,8 +5629,6 @@ if (!$.worker) {
   getters(SVGGraphicsElement.prototype, { transform() { return cached(this, 'transform', () => new SVGAnimatedTransformList(S, { e: this, a: 'transform' })); }, nearestViewportElement() { return this.ownerSVGElement; }, farthestViewportElement() { let s = this.ownerSVGElement; while (s && s.ownerSVGElement) s = s.ownerSVGElement; return s; } });
   hidden(SVGMatrix.prototype, 'constructor', SVGMatrix);
   hidden(SVGPoint.prototype, 'matrixTransform', { matrixTransform(m) { const p = DOMMatrixReadOnly.fromMatrix(m).transformPoint(this); return new SVGPoint(p.x, p.y); } }.matrixTransform);
-  hidden(DOMPoint.prototype, 'matrixTransform', { matrixTransform(m) { return DOMMatrixReadOnly.fromMatrix(m).transformPoint(this); } }.matrixTransform);
-  DOMPoint.fromPoint = (p = {}) => new DOMPoint(p.x, p.y, p.z, p.w);
   const shape = (name, tag, lengths, more = {}, Base = SVGGraphicsElement) => {
     const c = tags['svg:' + tag.toLowerCase()] === SVGElement.prototype || !window[name] ? { [name]: class extends Base {} }[name] : window[name];
     if (c !== window[name]) { define(name, c); tagged(c, name); }
@@ -5613,13 +5665,47 @@ if (!$.worker) {
   for (const [a, d] of [['x', '0'], ['y', '0'], ['width', '100%'], ['height', '100%']]) getters(SVGSVGElement.prototype, { [a]() { return cached(this, 'svg ' + a, () => new SVGAnimatedLength(S, { e: this, a, d })); } });
   for (const c of [SVGSVGElement, window.SVGSymbolElement, window.SVGPatternElement, window.SVGMarkerElement, window.SVGViewElement]) if (c) getters(c.prototype, { viewBox() { return cached(this, 'svg viewBox', () => new SVGAnimatedRect(S, { e: this })); }, preserveAspectRatio() { return cached(this, 'svg par', () => new SVGAnimatedPreserveAspectRatio(S, { e: this })); } });
   Object.assign(SVGSVGElement.prototype, { createSVGPoint: () => new SVGPoint(), createSVGRect: () => new SVGRect(), createSVGMatrix: () => new SVGMatrix(), createSVGNumber: () => new SVGNumber(), createSVGLength: () => { const a = { value: '0' }; return new SVGLength(S, { e: { getAttribute: () => a.value, setAttribute: (k, v) => { a.value = v; }, getBoundingClientRect: () => new DOMRect() }, a: 'r', d: '0' }); }, createSVGTransform: () => new SVGTransform(S), createSVGTransformFromMatrix: m => new SVGTransform(S, 1, 0, m), getElementById(id) { return this.querySelector('#' + CSS.escape(id)); }, pauseAnimations() {}, unpauseAnimations() {}, animationsPaused: () => false, getCurrentTime: () => 0, setCurrentTime() {}, suspendRedraw: () => 0, unsuspendRedraw() {}, unsuspendRedrawAll() {}, forceRedraw() {}, deselectAll() {}, checkIntersection: () => false, checkEnclosure: () => false });
+  // An attribute may hold two numbers, of which the first one counts twice when it is alone.
+  const partOf = ({ e, a, i }) => { const v = (e.getAttribute(a) || '').trim(); if (i === undefined || !v) return v; const l = v.split(/[\s,]+/); return l[i] ?? l[0]; };
+  const putPart = (o, v) => { const { e, a, i } = o; if (i === undefined) return e.setAttribute(a, v); const l = [partOf({ e, a, i: 0 }) || o.d, partOf({ e, a, i: 1 }) || o.d]; l[i] = v; e.setAttribute(a, l.join(' ')); };
+  const numeric = (name, whole) => { const c = sealed(name, ''), get = function () { const o = this[S], v = parseFloat(partOf(o)); return isNaN(v) ? +o.d || 0 : whole ? Math.trunc(v) : v; }; accessor(c.prototype, 'baseVal', get, function (v) { putPart(this[S], whole ? v | 0 : +v); }); getters(c.prototype, { animVal: get }); return c; };
+  const SVGAnimatedInteger = numeric('SVGAnimatedInteger', true);
+  accessor(SVGAnimatedNumber.prototype, 'baseVal', function () { const o = this[S], v = partOf(o), n = parseFloat(v); return isNaN(n) ? +o.d || 0 : v.endsWith('%') ? n / 100 : n; }, function (v) { putPart(this[S], +v); });
+  const SVGAnimatedEnumeration = sealed('SVGAnimatedEnumeration', '');
+  accessor(SVGAnimatedEnumeration.prototype, 'baseVal', function () { const { e, a, all, d } = this[S], i = all.indexOf(e.getAttribute(a)); return (i < 0 ? all.indexOf(d) : i) + 1; }, function (v) { const { e, a, all } = this[S], n = v & 0xFFFF; if (!n || n > all.length) throw new TypeError(`Failed to set the 'baseVal' property on 'SVGAnimatedEnumeration': The enumeration value provided is ${n ? 'larger than the largest allowed value' : '0, which is not settable'}.`); e.setAttribute(a, all[n - 1]); });
+  getters(SVGAnimatedEnumeration.prototype, { animVal() { return this.baseVal; } });
+  const SVGAnimatedBoolean = sealed('SVGAnimatedBoolean', '');
+  accessor(SVGAnimatedBoolean.prototype, 'baseVal', function () { return this[S].e.getAttribute(this[S].a) === 'true'; }, function (v) { this[S].e.setAttribute(this[S].a, !!v); }); getters(SVGAnimatedBoolean.prototype, { animVal() { return this.baseVal; } });
+  const SVGNumberList = listClass('SVGNumberList', n => String(n.value)), SVGStringList = listClass('SVGStringList', String);
+  const SVGAnimatedNumberList = animated('SVGAnimatedNumberList', ({ e, a }) => new SVGNumberList(S, { e, a, l: (e.getAttribute(a) || '').trim().split(/[\s,]+/).filter(Boolean).map(v => { const n = new SVGNumber(); n.value = +v; return n; }) }));
+  const SVGUnitTypes = sealed('SVGUnitTypes', ''); constants(SVGUnitTypes, { SVG_UNIT_TYPE_UNKNOWN: 0, SVG_UNIT_TYPE_USERSPACEONUSE: 1, SVG_UNIT_TYPE_OBJECTBOUNDINGBOX: 2 });
+  const TYPES = { s: SVGAnimatedString, n: SVGAnimatedNumber, i: SVGAnimatedInteger, e: SVGAnimatedEnumeration, b: SVGAnimatedBoolean, l: SVGAnimatedNumberList };
+  const typed = (c, list) => { for (const item of list.split(' ')) if (item) { const [name, rest] = item.split(':'), [t, d = '', x = '', i] = rest.split('/'), all = t === 'e' ? x.split(',') : null, a = all ? name : x || name; getters(c.prototype, { [name]() { return cached(this, 'svg ' + name, () => new TYPES[t](S, { e: this, a, d, all, i: i && +i })); } }); } };
+  class SVGComponentTransferFunctionElement extends SVGElement {} constants(SVGComponentTransferFunctionElement, { SVG_FECOMPONENTTRANSFER_TYPE_UNKNOWN: 0, SVG_FECOMPONENTTRANSFER_TYPE_IDENTITY: 1, SVG_FECOMPONENTTRANSFER_TYPE_TABLE: 2, SVG_FECOMPONENTTRANSFER_TYPE_DISCRETE: 3, SVG_FECOMPONENTTRANSFER_TYPE_LINEAR: 4, SVG_FECOMPONENTTRANSFER_TYPE_GAMMA: 5 });
+  typed(SVGComponentTransferFunctionElement, FUNC);
+  for (const n in FILTERS) {
+    if (n.startsWith('Func')) { inherits(`SVGFE${n}Element`, SVGComponentTransferFunctionElement); continue; }
+    const area = PLAIN_PART.test(n) ? '' : 'x=0% y=0% width=100% height=100%', c = shape(`SVGFE${n}Element`, 'fe' + n, area, {}, SVGElement);
+    typed(c, FILTERS[n] + (area ? ' result:s' : ''));
+    for (const k of (FILTERS[n].match(/\b\w+(?=X:n\/2?\/stdDeviation)/g) || [])) c.prototype.setStdDeviation = { setStdDeviation(x, y) { need(arguments, 2); this.setAttribute(k, `${+x} ${+y}`); } }.setStdDeviation;
+    for (const [k, prefix, all] of [['mode', 'SVG_FEBLEND_MODE_'], ['operator', n === 'Composite' ? 'SVG_FECOMPOSITE_OPERATOR_' : 'SVG_MORPHOLOGY_OPERATOR_'], ['edgeMode', 'SVG_EDGEMODE_'], ['xChannelSelector', 'SVG_CHANNEL_'], ['type', n === 'Turbulence' ? 'SVG_TURBULENCE_TYPE_' : 'SVG_FECOLORMATRIX_TYPE_'], ['stitchTiles', 'SVG_STITCHTYPE_']]) {
+      const m = new RegExp(`\\b${k}:e/[^/]*/(\\S+)`).exec(FILTERS[n]); if (!m) continue;
+      constants(c, Object.fromEntries(['unknown', ...m[1].split(',')].map((v, i) => [prefix + v.replace(/-/g, '_').toUpperCase(), i])));
+    }
+  }
+  getters(SVGFEImageElement.prototype, { preserveAspectRatio() { return cached(this, 'svg par', () => new SVGAnimatedPreserveAspectRatio(S, { e: this })); } });
+  // The clock of animations inside of drawings does not run here.
+  class SVGAnimationElement extends SVGElement { get targetElement() { const h = this.getAttribute('href') || this.getAttribute('xlink:href'); return h ? h[0] === '#' ? doc.getElementById(h.slice(1)) : null : this.parentElement; } }
+  for (const n of ['Animate', 'AnimateMotion', 'AnimateTransform', 'Set']) inherits(`SVG${n}Element`, SVGAnimationElement);
+  Object.defineProperties(SVGMPathElement.prototype, Object.getOwnPropertyDescriptors(linked));
+  tagged(SVGComponentTransferFunctionElement); tagged(SVGAnimationElement); expose(SVGComponentTransferFunctionElement, SVGAnimationElement);
   for (const c of [SVGLength, SVGRect, SVGPoint, SVGMatrix, SVGNumber, SVGTransform, SVGPreserveAspectRatio, SVGGeometryElement, SVGTextContentElement, SVGTextPositioningElement, SVGGradientElement]) { tagged(c); expose(c); }
 
   };
   delete SVGElement.prototype.getBBox; delete SVGElement.prototype.getTotalLength; delete SVGElement.prototype.getComputedTextLength;
-  const DRAWN = 'Length Rect Point Matrix Number Transform PreserveAspectRatio GeometryElement TextContentElement TextPositioningElement GradientElement AnimatedString AnimatedLength AnimatedNumber AnimatedRect AnimatedPreserveAspectRatio AnimatedTransformList TransformList PointList LengthList SwitchElement'.split(' ').map(n => 'SVG' + n);
+  const DRAWN = 'Length Rect Point Matrix Number Transform PreserveAspectRatio GeometryElement TextContentElement TextPositioningElement GradientElement AnimatedString AnimatedLength AnimatedNumber AnimatedRect AnimatedPreserveAspectRatio AnimatedTransformList TransformList PointList LengthList SwitchElement AnimatedInteger AnimatedEnumeration AnimatedBoolean AnimatedNumberList NumberList StringList UnitTypes ComponentTransferFunctionElement AnimationElement'.split(' ').map(n => 'SVG' + n);
   const having = (o, names) => [o && o.prototype || o, names.split(' ')];
-  later(drawings, [[window, DRAWN], having(SVGElement, 'className viewportElement'), having(SVGGraphicsElement, 'getBBox getCTM getScreenCTM transform nearestViewportElement farthestViewportElement href x y width height rx ry r cx cy x1 x2 y1 y2 points animatedPoints dx dy target textLength offset pathLength getTotalLength getPointAtLength isPointInFill isPointInStroke getComputedTextLength getNumberOfChars getSubStringLength fx fy refX refY markerWidth markerHeight'), having(SVGSVGElement, 'viewBox preserveAspectRatio createSVGPoint createSVGRect createSVGMatrix createSVGNumber createSVGLength createSVGTransform createSVGTransformFromMatrix getElementById')]);
+  later(drawings, [[window, DRAWN], having(SVGElement, 'className viewportElement'), having(SVGGraphicsElement, 'getBBox getCTM getScreenCTM transform nearestViewportElement farthestViewportElement href x y width height rx ry r cx cy x1 x2 y1 y2 points animatedPoints dx dy target textLength offset pathLength getTotalLength getPointAtLength isPointInFill isPointInStroke getComputedTextLength getNumberOfChars getSubStringLength fx fy refX refY markerWidth markerHeight'), having(SVGSVGElement, 'viewBox preserveAspectRatio createSVGPoint createSVGRect createSVGMatrix createSVGNumber createSVGLength createSVGTransform createSVGTransformFromMatrix getElementById'), ...Object.entries(FILTERS).map(([n, l]) => having(window[`SVGFE${n}Element`], [l.replace(/:\S*/g, ''), PLAIN_PART.test(n) ? '' : 'x y width height result', /Std|dDev/.test(l) ? 'setStdDeviation' : '', n === 'Image' ? 'preserveAspectRatio' : ''].filter(Boolean).join(' ')))]);
 
   // ---- The device ----
 
@@ -5635,6 +5721,9 @@ if (!$.worker) {
   const PERMISSIONS = 'accelerometer ambient-light-sensor background-fetch background-sync bluetooth camera captured-surface-control clipboard-read clipboard-sanitized-write clipboard-write display-capture fullscreen geolocation gyroscope idle-detection keyboard-lock local-fonts local-network-access magnetometer microphone midi nfc notifications payment-handler periodic-background-sync persistent-storage pointer-lock push screen-wake-lock speaker-selection storage-access top-level-storage-access window-management'.split(' ');
   holder('Permissions', [Navigator, 'permissions'], { query(d) { if (!d || typeof d !== 'object' || d.name === undefined) return Promise.reject(new TypeError("Failed to execute 'query' on 'Permissions': The provided value is not of type 'PermissionDescriptor'.")); if (!PERMISSIONS.includes(String(d.name))) return Promise.reject(new TypeError(`Failed to execute 'query' on 'Permissions': Failed to read the 'name' property from 'PermissionDescriptor': The provided value '${d.name}' is not a valid enum value of type PermissionName.`)); const s = new PermissionStatus(S, { name: String(d.name), state: /^(clipboard-write|clipboard-sanitized-write|accelerometer|gyroscope|background-sync)$/.test(d.name) ? 'granted' : 'denied' }); hidden(s, LISTENERS, {}); return Promise.resolve(s); } });
   holder('MediaDevices', [Navigator, 'mediaDevices'], { enumerateDevices: () => Promise.resolve([]), getUserMedia: refused('getUserMedia', 'Permission denied'), getDisplayMedia: refused('getDisplayMedia', 'Permission denied'), getSupportedConstraints: () => ({ aspectRatio: true, deviceId: true, facingMode: true, frameRate: true, height: true, width: true, sampleRate: true, echoCancellation: true }) }, 'devicechange');
+  const GeolocationPositionError = sealed('GeolocationPositionError', 'code message'); constants(GeolocationPositionError, { PERMISSION_DENIED: 1, POSITION_UNAVAILABLE: 2, TIMEOUT: 3 });
+  const nowhere = no => { if (typeof no === 'function') $.task(() => no(new GeolocationPositionError(S, { code: 1, message: 'User denied Geolocation' }))); };
+  let watches = 0; holder('Geolocation', [Navigator, 'geolocation'], { getCurrentPosition(ok, no = undefined) { need(arguments, 1); nowhere(no); }, watchPosition(ok, no = undefined) { need(arguments, 1); nowhere(no); return ++watches; }, clearWatch(n) { need(arguments, 1); } });
   holder('StorageManager', [Navigator, 'storage'], storage); holder('Clipboard', [Navigator, 'clipboard'], clipboard);
   const held = new Map();
   const turn = name => { const h = held.get(name); if (!h) return; while (h.wait.length) { const w = h.wait[0]; if (h.now.length && !(w.mode === 'shared' && h.now.every(x => x.mode === 'shared'))) break; h.wait.shift(); w.run(); } if (!h.now.length && !h.wait.length) held.delete(name); };
@@ -5678,7 +5767,6 @@ if (!$.worker) {
   });
   sealed('Plugin', ''); sealed('MimeType', '');
   Object.assign(ScreenOrientation.prototype, { lock: refused('lock', 'screen.orientation.lock() is not available on this device.', 'NotSupportedError'), unlock() {} });
-  for (const name of ['DOMRectList', 'DOMStringMap', 'FileList', 'FontFaceSet']) if (!window[name]) sealed(name, '');
   if (!('stackTraceLimit' in Error)) Error.stackTraceLimit = 10;
 
   // ---- XPath ----

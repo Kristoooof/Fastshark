@@ -887,3 +887,8 @@ fn interfaces() {
 fn timing() {
     whole("timing");
 }
+
+#[test]
+fn browser_types() {
+    compare("browser_types");
+}
