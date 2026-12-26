@@ -758,7 +758,7 @@ fn loose_row(id: NodeId, style: &ComputedStyle) -> Row {
     Row { node: id, style: Arc::new(anon), cells: Vec::new() }
 }
 
-fn blockify(s: &Arc<ComputedStyle>) -> Arc<ComputedStyle> {
+pub(super) fn blockify(s: &Arc<ComputedStyle>) -> Arc<ComputedStyle> {
     let d = s.display.blockified();
     if d == s.display {
         return s.clone();

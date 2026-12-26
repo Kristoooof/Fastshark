@@ -824,10 +824,10 @@ impl StyleTree {
         }
     }
 
-    /// Whether it belongs to a pseudo-element of this one.
+    /// Whether this is the style of the element or of what is generated in it.
     pub fn is_one_of(&self, id: NodeId, style: &Arc<ComputedStyle>) -> bool {
-        let all = [Pseudo::Before, Pseudo::After];
-        all.iter().any(|p| self.pseudo(id, *p).is_some_and(|s| Arc::ptr_eq(s, style)))
+        let all = [self.get(id), self.pseudo(id, Pseudo::Before), self.pseudo(id, Pseudo::After)];
+        all.into_iter().flatten().any(|s| Arc::ptr_eq(s, style))
     }
 
     fn clear(&mut self, doc: &Document, id: NodeId) {

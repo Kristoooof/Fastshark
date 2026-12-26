@@ -613,6 +613,7 @@ fn other_looks_without_layout() {
     }
     assert!(restyles("#o{display:flex}", "transform:scale(2)", "transform:scale(3)"));
     assert!(restyles("#o{display:grid;overflow:hidden}", "box-shadow:0 0 1px red", "box-shadow:0 0 90px red"));
+    assert!(restyles("#o{display:flex} #x{display:inline-block}", "transform:scale(2)", "transform:scale(3)"));
     assert!(restyles("#q{position:absolute} #x{position:relative}", "opacity:.2", "opacity:.7"));
     // Whoever leaves the box takes its opacity along.
     assert!(!restyles("#q{position:absolute}", "opacity:.2", "opacity:.7"));

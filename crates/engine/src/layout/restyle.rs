@@ -2,6 +2,7 @@
 //! the boxes themselves and those around them are made anew, without styles and
 //! layout: a page may have to do this for every picture.
 
+use super::boxes::blockify;
 use super::{Child, Fragment, Layout, room};
 use crate::dom::{Document, NodeId};
 use crate::fast::HashSet;
@@ -27,29 +28,32 @@ impl Walk<'_> {
     /// `Err` if this is not the right way, and `None` if nothing changes.
     fn fragment(&mut self, f: &Arc<Fragment>) -> Result<Option<Arc<Fragment>>, ()> {
         let own = self.changes.iter().position(|c| Arc::ptr_eq(&c.old, &f.style));
-        match own {
-            Some(i) => {
-                let c = &self.changes[i];
-                if f.leaks && c.old.opacity != c.new.opacity {
-                    return Err(());
-                }
-                self.found[i] |= f.is_box();
-            }
-            None if !self.above.contains(&f.node) => return Ok(None),
-            // It may be made from the style of the element.
-            None if f.is_box()
-                && self.changes.iter().any(|c| c.key.0 == f.node)
-                && !self.styles.is_one_of(f.node, &f.style) =>
-            {
+        let is_near = own.is_some() || self.above.contains(&f.node);
+        if !is_near {
+            return Ok(None);
+        }
+        let mut own = own.map(|i| (i, self.changes[i].new.clone()));
+        if own.is_none() && f.is_box() && !self.styles.is_one_of(f.node, &f.style) {
+            // Its style was made from that of the element, mostly this way.
+            let is_made = |c: &Change| c.key.0 == f.node && *blockify(&c.old) == *f.style;
+            if let Some(i) = self.changes.iter().position(is_made) {
+                own = Some((i, blockify(&self.changes[i].new)));
+            } else if self.changes.iter().any(|c| c.key.0 == f.node) {
                 return Err(());
             }
-            None => {}
+        }
+        if let Some((i, _)) = own {
+            let c = &self.changes[i];
+            if f.leaks && c.old.opacity != c.new.opacity {
+                return Err(());
+            }
+            self.found[i] |= f.is_box();
         }
         let children = self.children(&f.children)?;
         if own.is_none() && children.is_none() {
             return Ok(None);
         }
-        let style = own.map_or(&f.style, |i| &self.changes[i].new);
+        let style = own.as_ref().map_or(&f.style, |o| &o.1);
         let children = children.unwrap_or_else(|| f.children.clone());
         let made = Fragment::new(f.node, style, f.w, f.h, f.kind.clone(), children);
         Ok(Some(Arc::new(Fragment { fade: f.fade, leaks: f.leaks, ..made })))
