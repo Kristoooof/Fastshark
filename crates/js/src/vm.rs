@@ -840,6 +840,10 @@ impl Vm {
             return Ok(false);
         }
         self.pc = pc + 1;
+        if !is_new && let Some(v) = self.call_waiting(pc, argc) {
+            self.push(v?);
+            return Ok(true);
+        }
         let mut argc = argc;
         let mut noted = false;
         if !is_new
@@ -1816,6 +1820,56 @@ impl Vm {
             Ok(v) => Ok(self.keep(v)),
             Err(e) => Err(self.keep(e)),
         }
+    }
+
+    /// Calls a function without special wishes and without machine code, for
+    /// machine code. `None` if it takes more than that.
+    #[inline]
+    fn call_waiting(&mut self, pc: usize, argc: usize) -> Option<Res> {
+        let at = self.stack.len() - argc - 2;
+        let Value::Obj(f) = self.stack[at] else { return None };
+        let Kind::Function(c) = self.heap.kind(f) else { return None };
+        let l = c.linked().filter(|l| l.plain && l.heat.entry.get() == 0 && l.realm == self.realm)?;
+        let mut captures = c.captures.as_ptr().cast();
+        if !l.suits(&self.stack[at + 1]) || !self.may_go_on() || !l.beat_quietly() {
+            return None;
+        }
+        let caller = self.frames.last_mut()?;
+        caller.pc = self.pc;
+        let caller = caller.code;
+        if caller.heat.note_call(pc, f, &self.heap) {
+            self.heap.keep(f);
+        }
+        if l.loose && !matches!(self.stack[at + 1], Value::Obj(_)) {
+            self.stack[at + 1] = Value::Obj(self.global);
+        }
+        let (base, old, stop) = (at + 2, self.base, self.frames.len());
+        if argc > l.params as usize {
+            self.stack.truncate(base + l.params as usize);
+        }
+        if self.stack.capacity() < base + l.locals as usize + 512 {
+            self.stack.reserve(l.locals as usize + 1024);
+        }
+        let top = base + l.locals as usize;
+        // SAFETY: there is room for them.
+        unsafe {
+            let start = self.stack.as_mut_ptr();
+            (self.stack.len()..top).for_each(|i| Value::Undefined.put(start.add(i)));
+            self.stack.set_len(top);
+        }
+        Frame::push_plain(&mut self.frames, l, f, base);
+        (self.pc, self.base) = (0, base);
+        let mut code = l;
+        let r = match self.quick(&mut code, &mut captures, stop) {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => self.run(stop),
+            Err(e) => self.unwind(e, stop).and_then(|()| self.run(stop)),
+        };
+        if let Ok(v) = &r {
+            (self.pc, self.base) = (pc + 1, old);
+            caller.heat.note(pc, seen::of(v));
+        }
+        Some(r)
     }
 
     /// Runs a function without special wishes that is on the stack at `at`, as
