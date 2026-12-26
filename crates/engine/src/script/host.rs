@@ -1784,9 +1784,7 @@ fn decode(vm: &mut Vm, c: Call) -> Res {
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn to_base64(vm: &mut Vm, c: Call) -> Res {
-    let v = vm.arg(c, 0);
-    let b = bytes_of(vm, &v).unwrap_or_default();
+fn encoded(b: &[u8]) -> Value {
     let mut out = Vec::with_capacity(b.len().div_ceil(3) * 4);
     for p in b.chunks(3) {
         let n = u32::from(p[0]) << 16 | u32::from(*p.get(1).unwrap_or(&0)) << 8 | u32::from(*p.get(2).unwrap_or(&0));
@@ -1794,28 +1792,62 @@ fn to_base64(vm: &mut Vm, c: Call) -> Res {
             out.push(if i <= p.len() { BASE64[(n >> (18 - 6 * i) & 63) as usize] } else { b'=' });
         }
     }
-    Ok(Value::Str(Str::latin(out)))
+    Value::Str(Str::latin(out))
 }
 
-fn from_base64(vm: &mut Vm, c: Call) -> Res {
-    let s = arg_text(vm, c, 0)?;
+fn to_base64(vm: &mut Vm, c: Call) -> Res {
+    let v = vm.arg(c, 0);
+    Ok(encoded(&bytes_of(vm, &v).unwrap_or_default()))
+}
+
+/// `btoa`, or nothing if there are other characters than bytes.
+fn text_to_base64(vm: &mut Vm, c: Call) -> Res {
+    let Value::Str(s) = vm.arg(c, 0) else { return Ok(Value::Null) };
+    let bytes: Option<Vec<u8>> = s.units().map(|u| u8::try_from(u).ok()).collect();
+    Ok(bytes.map_or(Value::Null, |b| encoded(&b)))
+}
+
+/// What each character stands for, or more than 63 for none.
+const DIGITS: [u8; 256] = {
+    let (mut all, mut i) = ([255; 256], 0);
+    while i < 64 {
+        all[BASE64[i] as usize] = i as u8;
+        i += 1;
+    }
+    all
+};
+
+fn decoded(s: &str) -> Option<Vec<u8>> {
     let s: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     let end = s.iter().rposition(|b| *b != b'=').map_or(0, |i| i + 1);
     let padding = s.len() - end;
     if padding > 2 || padding > 0 && !s.len().is_multiple_of(4) || end % 4 == 1 {
-        return Ok(Value::Null);
+        return None;
     }
     let (mut out, mut n, mut bits) = (Vec::with_capacity(end * 3 / 4), 0u32, 0);
     for b in &s[..end] {
-        let Some(v) = BASE64.iter().position(|x| x == b) else { return Ok(Value::Null) };
-        n = n << 6 | v as u32;
+        let v = DIGITS[*b as usize];
+        if v > 63 {
+            return None;
+        }
+        n = n << 6 | u32::from(v);
         bits += 6;
         if bits >= 8 {
             bits -= 8;
             out.push((n >> bits) as u8);
         }
     }
-    Ok(buffer(vm, out))
+    Some(out)
+}
+
+fn from_base64(vm: &mut Vm, c: Call) -> Res {
+    let Some(b) = decoded(&arg_text(vm, c, 0)?) else { return Ok(Value::Null) };
+    Ok(buffer(vm, b))
+}
+
+/// `atob`, or nothing if it is no such text.
+fn text_from_base64(vm: &mut Vm, c: Call) -> Res {
+    Ok(decoded(&arg_text(vm, c, 0)?).map_or(Value::Null, |b| Value::Str(Str::latin(b))))
 }
 
 fn random(vm: &mut Vm, c: Call) -> Res {
@@ -2093,6 +2125,8 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("decode", 4, decode),
         ("toBase64", 1, to_base64),
         ("fromBase64", 1, from_base64),
+        ("textToBase64", 1, text_to_base64),
+        ("textFromBase64", 1, text_from_base64),
         ("random", 1, random),
         ("digest", 2, digest),
         ("newStorage", 2, new_storage),

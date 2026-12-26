@@ -2512,8 +2512,8 @@ class FileReader extends EventTarget {
 }
 constants(FileReader, { EMPTY: 0, LOADING: 1, DONE: 2 });
 handlers(FileReader.prototype, 'load loadend loadstart error abort progress');
-define('atob', s => { const b = $.fromBase64(String(s)); if (!b) throw new DOMException("Failed to execute 'atob' on 'Window': The string to be decoded is not correctly encoded.", 'InvalidCharacterError'); return $.decode(new Uint8Array(b), 'latin1', false); });
-define('btoa', s => { s = String(s); const b = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c > 255) throw new DOMException("Failed to execute 'btoa' on 'Window': The string to be encoded contains characters outside of the Latin1 range.", 'InvalidCharacterError'); b[i] = c; } return $.toBase64(b); });
+define('atob', s => { const b = $.textFromBase64(String(s)); if (b === null) throw new DOMException("Failed to execute 'atob' on 'Window': The string to be decoded is not correctly encoded.", 'InvalidCharacterError'); return b; });
+define('btoa', s => { const b = $.textToBase64(String(s)); if (b === null) throw new DOMException("Failed to execute 'btoa' on 'Window': The string to be encoded contains characters outside of the Latin1 range.", 'InvalidCharacterError'); return b; });
 
 const LEADERS = $.shared('leaders'), FOLLOWERS = $.shared('followers');
 class AbortSignal extends EventTarget {

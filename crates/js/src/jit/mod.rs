@@ -619,6 +619,8 @@ impl Vm {
         if heat.wrong.get() > MAX_WRONG {
             let old = linked.forget_machine();
             self.retired.extend(old);
+            // The notes are nearly complete, so the next one is not far away.
+            linked.count.set(self.limits.hot - self.limits.hot / 50);
         }
     }
 }
