@@ -37,6 +37,8 @@ pub(crate) struct Quick {
     /// Without optimization the jumps would be calls. Then the next
     /// instruction only is noted.
     next: Option<Now>,
+    /// Where `Way` leads, if that is more than it can say.
+    way: Option<(Now, Handler)>,
 }
 
 /// Where the interpreter is. Taken apart it fits into registers.
@@ -48,6 +50,16 @@ struct Now {
     base: *mut Value,
     linked: *const Linked,
     upper: *const u32,
+}
+
+/// The same for whoever did the work of an instruction elsewhere. This fits
+/// into two registers.
+#[repr(C)]
+struct Way {
+    /// Null if it is another function now, or something else comes next. Then
+    /// it is in `Quick::way`.
+    ip: *const Op,
+    sp: *mut Value,
 }
 
 /// What comes after an instruction.
@@ -64,64 +76,78 @@ enum Then {
 }
 use Then::{Done, Go, Leave, Next, Stay};
 
-/// All instructions that are done here, then what is seldom needed of some.
+/// All instructions that are done here. First those that end with a jump by
+/// themselves. The compiler makes a call of it instead as soon as something on
+/// the stack is lent to a function that it does not see through, and then all
+/// of them return one after the other in the end, which takes longer than what
+/// they do. For those, which come next, `apart` keeps the work out of the way.
+/// The last ones are what is seldom needed of some.
 macro_rules! instructions {
     ($abi:literal) => {
         type Handler = unsafe extern $abi fn(*mut Vm, *const Op, *mut Value, *mut Value, *const Linked, *const u32);
         handlers! {
             $abi;
-            Op::Nop => nop, Op::Const(0) => constant, Op::Int(0) => int, Op::Undefined => undefined,
-            Op::Null => null, Op::True => yes, Op::False => no,
-            Op::Special(Special::This) => special, Op::Closure(0) => closure, Op::Prologue => prologue,
-            Op::NewObject(0) => new_object, Op::MakeObject(0, 0) => make_object, Op::NewArray(0) => new_array,
-            Op::Pop => pop, Op::Dup => dup, Op::Dup2 => dup2, Op::Nip => nip, Op::Swap => swap,
-            Op::GetLocal(0) => get_local, Op::SetLocal(0) => set_local, Op::GetLocalCheck(0) => get_local_check,
-            Op::GetLocals(0, 0) => get_locals, Op::Declare(0) => declare, Op::DeclareCell(0) => declare_cell,
-            Op::CopyCell(0) => copy_cell, Op::GetCell(0) => get_cell, Op::GetCellCheck(0) => get_cell_check,
-            Op::SetCell(0) => set_cell, Op::GetUp(0) => get_up, Op::GetUpCheck(0) => get_up_check,
-            Op::SetUp(0) => set_up, Op::GetGlobal(0) => get_global, Op::SetGlobal(0) => set_global,
-            Op::ArgsLength => args_length, Op::ArgsItem => args_item,
+            Op::Nop => nop, Op::Const(0) => constant, Op::Int(0) => int, Op::Undefined => undefined, Op::Null => null,
+            Op::True => yes, Op::False => no, Op::Closure(0) => closure, Op::Prologue => prologue,
+            Op::MakeObject(0, 0) => make_object, Op::Pop => pop, Op::Dup => dup, Op::Dup2 => dup2, Op::Nip => nip,
+            Op::Swap => swap, Op::GetLocal(0) => get_local, Op::SetLocal(0) => set_local,
+            Op::GetLocalCheck(0) => get_local_check, Op::GetLocals(0, 0) => get_locals, Op::Declare(0) => declare,
+            Op::GetCell(0) => get_cell, Op::GetCellCheck(0) => get_cell_check, Op::SetCell(0) => set_cell,
+            Op::GetUp(0) => get_up, Op::GetUpCheck(0) => get_up_check, Op::SetUp(0) => set_up,
+            Op::GetGlobal(0) => get_global, Op::ArgsLength => args_length, Op::ArgsItem => args_item,
             Op::GetUpFree(0) => get_up_free, Op::UnlessLocal(0, 0) => unless_local, Op::KeepLocal(0) => keep_local,
             Op::Jump(0) => jump, Op::Loop(0) => go_round, Op::JumpIfFalse(0) => jump_if_false,
             Op::JumpIfTrue(0) => jump_if_true, Op::AndJump(0) => and_jump, Op::OrJump(0) => or_jump,
             Op::NullishJump(0) => nullish_jump, Op::JumpIfDefined(0) => jump_if_defined,
             Op::JumpIfNullish(0) => jump_if_nullish, Op::JumpIfNoFunction(0) => jump_if_no_function,
-            Op::RequireObject => require_object, Op::ToKey => key_made,
-            Op::Append => append, Op::Regex(0) => regex, Op::NameFunction(0) => name_function,
-            Op::DefineProp(0) => define_prop, Op::DefineMethod(0, true) => define_method, Op::CopyProps => copy_props,
-            Op::GetPrivate => get_private, Op::SetPrivate => set_private, Op::AddPrivate => add_private,
-            Op::SuperBase => super_base, Op::GetSuper => get_super, Op::SuperCall(0) => super_call,
-            Op::BindThisLocal(0) => bind_this, Op::InitFields => init_fields, Op::InitThis => init_this,
-            Op::ForInNext(0) => for_in_next, Op::TakeItems(0, 0) => take_items, Op::ToList => list_made,
-            Op::Concat(0) => join, Op::CallSpread => call_spread,
+            Op::RequireObject => require_object, Op::ToKey => key_made, Op::Append => append,
+            Op::NameFunction(0) => name_function, Op::DefineProp(0) => define_prop,
+            Op::DefineMethod(0, true) => define_method, Op::CopyProps => copy_props, Op::GetPrivate => get_private,
+            Op::SetPrivate => set_private, Op::SuperBase => super_base, Op::BindThisLocal(0) => bind_this,
+            Op::TakeItems(0, 0) => take_items, Op::ToList => list_made, Op::Concat(0) => join,
             Op::UnlessLt(0) => unless_lt, Op::UnlessLe(0) => unless_le, Op::UnlessGt(0) => unless_gt,
             Op::UnlessGe(0) => unless_ge, Op::UnlessEq(0) => unless_eq, Op::UnlessNe(0) => unless_ne,
             Op::StrictEq => strict_eq, Op::StrictNe => strict_ne, Op::Eq => loose_eq, Op::Ne => loose_ne,
-            Op::Not => not, Op::Lt => lt, Op::Le => le, Op::Gt => gt, Op::Ge => ge,
-            Op::Add => add, Op::Sub => sub, Op::Mul => mul, Op::Div => div, Op::Rem => rem, Op::Neg => neg,
-            Op::BitAnd => bit_and, Op::BitOr => bit_or, Op::BitXor => bit_xor, Op::BitNot => bit_not,
-            Op::Shl => shl, Op::Shr => shr, Op::UShr => ushr, Op::ToNumeric => numeric,
-            Op::StepUp(0) => step_up, Op::StepDown(0) => step_down, Op::Step(0) => step,
-            Op::Typeof => type_of, Op::Instanceof => instance_of,
-            Op::GetProp(0) => get_prop, Op::GetLocalProp(0, 0) => get_local_prop, Op::GetThisProp(0) => get_this_prop,
-            Op::GetMethod(0) => get_method, Op::SetProp(0) => set_prop, Op::GetIndex => get_index,
-            Op::SetIndex => set_index, Op::In => is_in, Op::BaseKey => base_key,
+            Op::Not => not, Op::Lt => lt, Op::Le => le, Op::Gt => gt, Op::Ge => ge, Op::Add => add, Op::Sub => sub,
+            Op::Mul => mul, Op::Div => div, Op::Rem => rem, Op::Neg => neg, Op::BitAnd => bit_and,
+            Op::BitOr => bit_or, Op::BitXor => bit_xor, Op::BitNot => bit_not, Op::Shl => shl, Op::Shr => shr,
+            Op::UShr => ushr, Op::ToNumeric => numeric, Op::StepUp(0) => step_up, Op::StepDown(0) => step_down,
+            Op::Step(0) => step, Op::Instanceof => instance_of, Op::GetProp(0) => get_prop,
+            Op::GetLocalProp(0, 0) => get_local_prop, Op::GetThisProp(0) => get_this_prop,
+            Op::GetMethod(0) => get_method, Op::GetIndex => get_index, Op::BaseKey => base_key,
             Op::GetGlobalOrUndefined(0) => get_global_or_undefined, Op::EndFinally(0) => end_finally,
             Op::WithFind(0) => with_find, Op::GetWith(0) => get_with, Op::Iterate => iterate,
-            Op::IterNext(0) => iter_next, Op::IterClose => iter_close,
-            Op::Rot3 => rot3, Op::Rot4 => rot4, Op::ToNumber => numeric2, Op::New(0) => make_new, Op::Call(0) => call, Op::Return => give_back,
-            Op::ReturnUndefined => give_nothing;
+            Op::IterClose => iter_close, Op::Rot3 => rot3, Op::Rot4 => rot4, Op::ToNumber => numeric2,
+            Op::Return => give_back;
+            Op::Special(Special::This) => special, Op::NewObject(0) => new_object, Op::NewArray(0) => new_array,
+            Op::DeclareCell(0) => declare_cell, Op::CopyCell(0) => copy_cell, Op::SetGlobal(0) => set_global,
+            Op::Regex(0) => regex, Op::AddPrivate => add_private, Op::GetSuper => get_super,
+            Op::SuperCall(0) => super_call, Op::InitFields => init_fields, Op::InitThis => init_this,
+            Op::ForInNext(0) => for_in_next, Op::CallSpread => call_spread, Op::Typeof => type_of,
+            Op::SetProp(0) => set_prop, Op::SetIndex => set_index, Op::In => is_in, Op::IterNext(0) => iter_next,
+            Op::New(0) => make_new, Op::Call(0) => call, Op::ReturnUndefined => give_nothing;
             prepare, finish, finish_with, miss_prop, miss_local_prop, miss_this_prop, miss_method, other_index, set_other_index, miss_set_prop, add_other, call_rest, end_new, end_new_with, call_native, call_through, call_machine, call_bound, call_apply, ask_private, end_args, end_args_with
         }
     };
 }
 
 macro_rules! handlers {
-    ($abi:literal; $($op:expr => $name:ident),+; $($slow:ident),+) => {
+    ($abi:literal; $($op:expr => $name:ident),+; $($wide_op:expr => $wide:ident),+; $($slow:ident),+) => {
         mod by_op {
             use super::*;
-            handlers!(@ $abi, [] $($name)+);
-            handlers!(@ $abi, [#[cold] #[inline(never)]] $($slow)+);
+            $(handlers!(% $abi, $name);)+
+            $(handlers!(apart $abi, [] $wide);)+
+            $(handlers!(apart $abi, [#[cold]] $slow);)+
+            /// The function that was called first has ended.
+            pub(super) unsafe extern $abi fn done(
+                _: *mut Vm,
+                _: *const Op,
+                _: *mut Value,
+                _: *mut Value,
+                _: *const Linked,
+                _: *const u32,
+            ) {
+            }
             /// SAFETY: as for the others.
             pub(super) unsafe extern $abi fn leave(
                 vm: *mut Vm,
@@ -144,12 +170,53 @@ macro_rules! handlers {
                 seen[tag(&$op) as usize] = true;
                 all[tag(&$op) as usize] = by_op::$name;
             )+
+            $(
+                assert!(!seen[tag(&$wide_op) as usize]);
+                seen[tag(&$wide_op) as usize] = true;
+                all[tag(&$wide_op) as usize] = by_op::$wide;
+            )+
             all
         };
     };
-    (@ $abi:literal, $more:tt $($name:ident)+) => { $(handlers!(% $abi, $more $name);)+ };
-    (% $abi:literal, [$($more:tt)*] $name:ident) => {
+    (apart $abi:literal, [$($more:tt)*] $name:ident) => {
         $($more)*
+        pub(super) unsafe extern $abi fn $name(
+            vm: *mut Vm,
+            ip: *const Op,
+            sp: *mut Value,
+            base: *mut Value,
+            linked: *const Linked,
+            upper: *const u32,
+        ) {
+            #[inline(never)]
+            unsafe extern $abi fn work(
+                vm: *mut Vm,
+                ip: *const Op,
+                sp: *mut Value,
+                base: *mut Value,
+                linked: *const Linked,
+                upper: *const u32,
+            ) -> Way {
+                let before = Now { vm, ip, sp, base, linked, upper };
+                let mut s = before;
+                // SAFETY: as below.
+                unsafe {
+                    let then = s.$name();
+                    s.way(then, &before)
+                }
+            }
+            // SAFETY: as below. Nothing may be on the stack here.
+            unsafe {
+                let way = work(vm, ip, sp, base, linked, upper);
+                if !way.ip.is_null() {
+                    Now { vm, ip: way.ip, sp: way.sp, base, linked, upper }.go();
+                } else if let Some((now, next)) = (*vm).quick.way {
+                    now.run(next);
+                }
+            }
+        }
+    };
+    (% $abi:literal, $name:ident) => {
         pub(super) unsafe extern $abi fn $name(
             vm: *mut Vm,
             ip: *const Op,
@@ -290,6 +357,29 @@ impl Now {
                 Done => {}
                 Go(f) => self.run(f),
             }
+        }
+    }
+
+    /// The same for somebody who goes on for this one, which began at `before`.
+    #[inline(always)]
+    unsafe fn way(mut self, then: Then, before: &Now) -> Way {
+        unsafe {
+            if let Next = then {
+                self.ip = self.ip.add(1);
+            }
+            let next = match then {
+                Next | Stay => {
+                    if (self.base, self.linked, self.upper) == (before.base, before.linked, before.upper) {
+                        return Way { ip: self.ip, sp: self.sp };
+                    }
+                    ALL[usize::from(self.ip.cast::<u8>().read())]
+                }
+                Leave => by_op::leave,
+                Done => by_op::done,
+                Go(f) => f,
+            };
+            (*self.vm).quick.way = Some((self, next));
+            Way { ip: std::ptr::null(), sp: self.sp }
         }
     }
 
