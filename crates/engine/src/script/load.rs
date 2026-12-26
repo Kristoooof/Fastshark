@@ -93,6 +93,8 @@ pub struct Loader {
     pub waiting: usize,
     pub settled: bool,
     pub scrolled: bool,
+    /// What has scrolled since the last picture.
+    pub moved: Vec<NodeId>,
     /// Somebody began to watch the layout.
     pub watch: bool,
     /// The deferred scripts have run.

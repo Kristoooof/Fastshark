@@ -543,6 +543,8 @@ pub(crate) struct World {
     canvases: HashMap<NodeId, crate::canvas::Canvas>,
     films: HashMap<NodeId, media::Film>,
     sounds: sound::Sounds,
+    /// Nobody is told about scrolling.
+    trying: bool,
     /// The user has clicked or typed here, or came by a link.
     active: bool,
     packers: std::collections::BTreeMap<u64, pack::Packer>,
@@ -751,6 +753,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         canvases: HashMap::default(),
         films: HashMap::default(),
         sounds: Default::default(),
+        trying: false,
         active: setup.history > 1,
         packers: Default::default(),
         decoders: Default::default(),
@@ -1405,14 +1408,21 @@ impl World {
         if y != self.scroll {
             self.scroll = y;
             self.boxes = None;
+            if self.trying {
+                return;
+            }
             // The window must know the page is long enough.
             self.show();
             (self.sink)(Output::Scroll(y));
-            self.scrolled();
+            self.scrolled(Document::ROOT);
         }
     }
 
-    fn scrolled(&mut self) {
+    /// The page, or a box in it, shows another part of itself.
+    fn scrolled(&mut self, what: NodeId) {
+        if !self.loader.moved.contains(&what) {
+            self.loader.moved.push(what);
+        }
         self.ticks.1 = false;
         self.boxes = None;
         self.wants_frame = true;
@@ -1770,9 +1780,19 @@ fn frame(vm: &mut Vm) {
         if resized {
             let _ = hook(vm, "resized", &[]);
         }
-        if scrolled && world(vm).listened.contains("scroll") {
-            let doc = wrap(vm, Document::ROOT);
-            fire(vm, &doc, "scroll", &[("bubbles", Value::Bool(true))]);
+        let moved = std::mem::take(&mut world(vm).loader.moved);
+        let (listens, ends) = ["scroll", "scrollend"].map(|n| world(vm).listened.contains(n)).into();
+        for n in moved.into_iter().filter(|_| listens || ends) {
+            if n != Document::ROOT && !world(vm).is_connected(n) {
+                continue;
+            }
+            let e = wrap(vm, n);
+            if listens {
+                fire(vm, &e, "scroll", &[("bubbles", Value::Bool(n == Document::ROOT))]);
+            }
+            if ends {
+                let _ = hook(vm, "scrolling", &[e]);
+            }
         }
         if let Err(e) = hook(vm, "runFrame", &[Value::Num(time)]) {
             report(vm, e);
@@ -1986,17 +2006,8 @@ fn input(vm: &mut Vm, i: Input) {
             let page = w.scroll != y;
             (w.scroll, w.scrolls) = (y, scrolls);
             w.boxes = None;
-            if page {
-                w.scrolled();
-            }
-            if !moved.is_empty() {
-                w.scrolled();
-                vm.enter(|vm| {
-                    for n in moved {
-                        let e = wrap(vm, n);
-                        fire(vm, &e, "scroll", &[]);
-                    }
-                });
+            for n in page.then_some(Document::ROOT).into_iter().chain(moved) {
+                w.scrolled(n);
             }
         }
         Input::Mouse(m) => {

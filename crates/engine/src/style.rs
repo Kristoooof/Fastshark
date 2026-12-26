@@ -173,6 +173,8 @@ pub struct ComputedStyle {
     pub clip_path: Option<Arc<Clip>>,
     /// Rules may ask for its width, and for its height if this is true.
     pub container: Option<bool>,
+    /// It scrolls slowly when a script asks for it.
+    pub glides: bool,
     pub container_names: Option<Arc<[Box<str>]>>,
     /// The background shows only through the text.
     pub clip_text: bool,
@@ -284,6 +286,7 @@ impl ComputedStyle {
                 motion: None,
                 clip_path: None,
                 container: None,
+                glides: false,
                 container_names: None,
                 clip_text: false,
                 hide_content: false,
@@ -453,6 +456,7 @@ impl ComputedStyle {
             "transform" => copy!(transform),
             "clip-path" => copy!(clip_path),
             "container-type" => copy!(container),
+            "scroll-behavior" => copy!(glides),
             "container-name" => copy!(container_names),
             "opacity" => copy!(opacity),
             "z-index" => copy!(z_index),

@@ -626,6 +626,7 @@ fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
         "outline-width" => px(s.outline.as_ref().map_or(3.0, |o| o.width)),
         "outline-offset" => px(s.outline.as_ref().map_or(0.0, |o| o.offset)),
         "cursor" => s.pointer.into(),
+        "scroll-behavior" => if s.glides { "smooth" } else { "auto" }.into(),
         "container-type" => match s.container {
             None => "normal",
             Some(false) => "inline-size",

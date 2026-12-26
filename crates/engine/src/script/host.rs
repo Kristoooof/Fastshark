@@ -843,10 +843,20 @@ fn scroll_box(w: &mut World, n: NodeId, x: Option<f32>, y: Option<f32>) {
     let new = (x.unwrap_or(old.0).clamp(0.0, room.0.max(0.0)), y.unwrap_or(old.1).clamp(0.0, room.1.max(0.0)));
     if new != old {
         w.scrolls.insert(n, new);
+        if w.trying {
+            w.boxes = None;
+            return;
+        }
         w.show();
         (w.sink)(Output::ScrollBox(n, new));
-        w.scrolled();
+        w.scrolled(n);
     }
+}
+
+/// Whether scrolling only finds out where it would lead.
+fn try_scrolling(vm: &mut Vm, c: Call) -> Res {
+    world(vm).trying = vm.arg(c, 0).truthy();
+    NOTHING
 }
 
 fn scroll_to(vm: &mut Vm, c: Call) -> Res {
@@ -1934,6 +1944,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("contentBox", 1, content_box),
         ("scrolled", 1, scrolled),
         ("scrollTo", 3, scroll_to),
+        ("tryScrolling", 1, try_scrolling),
         ("scrollIntoView", 3, scroll_into_view),
         ("elementAt", 2, element_at),
         ("innerText", 1, inner_text),

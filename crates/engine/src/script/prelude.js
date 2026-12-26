@@ -690,10 +690,10 @@ class Element extends Node {
   getBoundingClientRect() { const r = $.box(this); return new DOMRect(r[0], r[1], r[2], r[3]); }
   getClientRects() { const r = this.getBoundingClientRect(); return $.isRendered(this) ? [r] : []; }
   checkVisibility() { return $.isRendered(this); }
-  scrollIntoView(o) { $.scrollIntoView(this, o === false || o && o.block === 'end' ? 1 : o && (o.block === 'center') ? 0.5 : 0, !!(o && o.block === 'nearest')); }
+  scrollIntoView(o) { const up = scrollersOf(this, o ? o.behavior : undefined); $.tryScrolling(up.length > 0); $.scrollIntoView(this, o === false || o && o.block === 'end' ? 1 : o && (o.block === 'center') ? 0.5 : 0, !!(o && o.block === 'nearest')); if (!up.length) return; const to = up.map(([p]) => placeOf(p)); for (const [p, from] of up) $.scrollTo(p, ...from); $.tryScrolling(false); up.forEach(([p, from, slow], i) => slow ? glideFrom(p, from, to[i]) : $.scrollTo(p, ...to[i])); }
   scrollIntoViewIfNeeded() { $.scrollIntoView(this, 0.5, true); }
-  scrollTo(x, y) { if (typeof x === 'object' && x) ({ left: x, top: y } = x); if (x !== undefined) this.scrollLeft = x; if (y !== undefined) this.scrollTop = y; }
-  scrollBy(x, y) { if (typeof x === 'object' && x) ({ left: x = 0, top: y = 0 } = x); this.scrollLeft += x; this.scrollTop += y; }
+  scrollTo(x, y) { let b; if (typeof x === 'object' && x) ({ left: x, top: y, behavior: b } = x); glide(this, x, y, b); }
+  scrollBy(x, y) { let b; if (typeof x === 'object' && x) ({ left: x = 0, top: y = 0, behavior: b } = x); const [l, t] = goalOf(this); glide(this, l + (+x || 0), t + (+y || 0), b); }
   setPointerCapture() {} releasePointerCapture() {} hasPointerCapture() { return false; }
   requestPointerLock() {}
   requestFullscreen() { return enterFull(this); } webkitRequestFullscreen() { enterFull(this).catch(() => {}); } webkitRequestFullScreen() { this.webkitRequestFullscreen(); }
@@ -788,8 +788,8 @@ const outwards = n => $.hasShadows() ? $.slotOf(n) || n.parentNode || $.host(n) 
 const isInside = (n, around) => { for (; n; n = outwards(n)) if (n === around) return true; return false; };
 for (const [k, i] of Object.entries({ offsetLeft: 0, offsetTop: 1, offsetWidth: 2, offsetHeight: 3 })) getters(HTMLElement.prototype, { [k]() { return $.offsets(this)[i]; } });
 for (const [k, i] of Object.entries({ clientLeft: 0, clientTop: 1, clientWidth: 2, clientHeight: 3, scrollWidth: 4, scrollHeight: 5 })) getters(Element.prototype, { [k]() { return $.client(this)[i]; } });
-accessor(Element.prototype, 'scrollLeft', function () { return $.scrolled(this)[0]; }, function (v) { $.scrollTo(this, +v || 0, undefined); });
-accessor(Element.prototype, 'scrollTop', function () { return $.scrolled(this)[1]; }, function (v) { $.scrollTo(this, undefined, +v || 0); });
+accessor(Element.prototype, 'scrollLeft', function () { return $.scrolled(this)[0]; }, function (v) { glide(this, v, undefined); });
+accessor(Element.prototype, 'scrollTop', function () { return $.scrolled(this)[1]; }, function (v) { glide(this, undefined, v); });
 handlers(HTMLElement.prototype, GLOBAL_EVENTS);
 class SVGElement extends Element {
   get dataset() { return cached(this, 'dataset', () => dataset(this)); }
@@ -3459,9 +3459,34 @@ getters(window, {
   scrollX: () => $.scrolled()[0], scrollY: () => $.scrolled()[1], pageXOffset: () => $.scrolled()[0], pageYOffset: () => $.scrolled()[1],
   screenX: () => 0, screenY: () => 0, screenLeft: () => 0, screenTop: () => 0, event: () => undefined,
 });
-const scrollTo = (x, y) => { if (typeof x === 'object' && x) ({ left: x, top: y } = x); $.scrollTo(null, x === undefined ? undefined : +x || 0, y === undefined ? undefined : +y || 0); };
+// Scrolling that takes a while: where each box is on its way to.
+const GLIDES = new Map(), placeOf = e => $.scrolled(e), goalOf = e => { const g = GLIDES.get(e); return g ? g.to : placeOf(e); };
+const glides = (e, how) => how === 'smooth' || how !== 'instant' && getComputedStyle(e || doc.documentElement).scrollBehavior === 'smooth';
+const glide = (e, x, y, how) => {
+  if (e && (e === doc.documentElement || e === doc.scrollingElement)) e = null;
+  x = x === undefined ? undefined : +x || 0; y = y === undefined ? undefined : +y || 0; GLIDES.delete(e);
+  if (!glides(e, how)) { $.scrollTo(e, x, y); return; }
+  const from = placeOf(e); $.tryScrolling(true); $.scrollTo(e, x, y); const to = placeOf(e); $.scrollTo(e, ...from); $.tryScrolling(false); glideFrom(e, from, to);
+};
+const glideFrom = (e, from, to) => {
+  const [dx, dy] = [to[0] - from[0], to[1] - from[1]], far = Math.max(Math.abs(dx), Math.abs(dy)); if (!far) return;
+  const g = { to, last: from, start: 0 }, time = Math.min(Math.sqrt(far), 43) / 0.06; GLIDES.set(e, g);
+  const step = t => {
+    if (GLIDES.get(e) !== g) return; const now = placeOf(e);
+    // Somebody else has scrolled in the meantime.
+    if (Math.abs(now[0] - g.last[0]) > 1 || Math.abs(now[1] - g.last[1]) > 1) { GLIDES.delete(e); return; }
+    g.start ||= t - 16; const p = Math.min(1, (t - g.start) / time), k = p * p * (3 - 2 * p);
+    $.scrollTo(e, from[0] + dx * k, from[1] + dy * k); g.last = placeOf(e); if (p < 1) frame(step); else GLIDES.delete(e);
+  };
+  frame(step);
+};
+// The boxes around an element that would glide, with their places.
+const scrollersOf = (e, how) => { const out = [null]; for (let p = e.parentElement; p && p !== doc.body && p !== doc.documentElement; p = p.parentElement) out.push(p); const slow = out.map(p => glides(p, how)); return slow.includes(true) ? out.map((p, i) => [p, placeOf(p), slow[i]]) : []; };
+const RESTING = new Map();
+$.scrolling = e => { clearTimeout(RESTING.get(e)); RESTING.set(e, setTimeout(() => { RESTING.delete(e); if (GLIDES.has(e === doc ? null : e)) $.scrolling(e); else dispatch(e, trust(new Event('scrollend', { bubbles: e === doc }))); }, 100)); };
+const scrollTo = (x, y) => { let b; if (typeof x === 'object' && x) ({ left: x, top: y, behavior: b } = x); glide(null, x, y, b); };
 define('scrollTo', scrollTo); define('scroll', scrollTo);
-define('scrollBy', (x, y) => { if (typeof x === 'object' && x) ({ left: x = 0, top: y = 0 } = x); scrollTo(window.scrollX + (x || 0), window.scrollY + (y || 0)); });
+define('scrollBy', (x, y) => { let b; if (typeof x === 'object' && x) ({ left: x = 0, top: y = 0, behavior: b } = x); const [l, t] = goalOf(null); glide(null, l + (+x || 0), t + (+y || 0), b); });
 const screen = {}; getters(screen, { width: () => $.viewport()[0], height: () => $.viewport()[1] + 80, availWidth: () => $.viewport()[0], availHeight: () => $.viewport()[1] + 80 });
 Object.assign(screen, { colorDepth: 24, pixelDepth: 24, orientation: Object.assign(new EventTarget(), { type: 'landscape-primary', angle: 0 }) });
 define('screen', screen);

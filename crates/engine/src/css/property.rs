@@ -379,6 +379,7 @@ pub enum Property {
     TextShadows(Arc<[effects::Shadow<Calc>]>),
     Outline(OutlinePart),
     Pointer(Pointer),
+    Glides(bool),
     Container(Option<bool>),
     ContainerNames(Option<Arc<[Box<str>]>>),
     Filters(Arc<[effects::Filter<Calc>]>),
@@ -447,7 +448,7 @@ const GROUPS: &[(&str, &[&str])] = &[
            "border-spacing", "color", "letter-spacing", "text-align", "text-indent", "text-transform", "white-space",
            "vertical-align", "overflow-wrap", "order", "justify-content", "align-items", "align-self",
            "align-content", "content", "mask-image", "object-fit",
-           "box-shadow", "text-shadow", "outline", "cursor", "container-type", "container-name", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
+           "box-shadow", "text-shadow", "outline", "cursor", "container-type", "container-name", "scroll-behavior", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
 ];
 
 fn wide(name: &str, w: Wide, out: &mut Vec<Property>) {
@@ -1058,6 +1059,11 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             let k = k.strip_prefix("-webkit-").unwrap_or(&k);
             Property::Pointer(POINTERS.iter().find(|p| **p == k)?)
         }
+        "scroll-behavior" => match k? {
+            "smooth" => Property::Glides(true),
+            "auto" => Property::Glides(false),
+            _ => return None,
+        },
         "container-type" => Property::Container(container_type(k?)?),
         "container-name" => Property::ContainerNames(container_names(&w)?),
         "container" => {
@@ -1413,6 +1419,7 @@ impl Property {
                 s.text_shadows = (!v.is_empty()).then(|| v.into());
             }
             Property::Pointer(p) => s.pointer = p,
+            Property::Glides(v) => s.glides = *v,
             Property::Container(c) => s.container = *c,
             Property::ContainerNames(l) => s.container_names = l.clone(),
             Property::Outline(part) => {
