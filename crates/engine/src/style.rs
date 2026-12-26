@@ -7,7 +7,7 @@ use crate::css::grid::Line;
 use crate::css::motion::{Keyframes, Motion};
 use crate::css::property::*;
 use crate::css::selector::{self, Names, Pseudo, Reach, Selector, has_class};
-use crate::css::sheet::{Stylesheet, Viewport, parse_declarations};
+use crate::css::sheet::{Rule, Stylesheet, Viewport, parse_declarations};
 use crate::css::syntax::scan_until;
 use crate::css::values::{Lp, UnitContext};
 use crate::dom::{Document, NodeId};
@@ -171,6 +171,9 @@ pub struct ComputedStyle {
     pub transform: Option<Arc<Transform>>,
     pub motion: Option<Arc<Motion>>,
     pub clip_path: Option<Arc<Clip>>,
+    /// Rules may ask for its width, and for its height if this is true.
+    pub container: Option<bool>,
+    pub container_names: Option<Arc<[Box<str>]>>,
     /// The background shows only through the text.
     pub clip_text: bool,
     pub hide_content: bool,
@@ -280,6 +283,8 @@ impl ComputedStyle {
                 transform: None,
                 motion: None,
                 clip_path: None,
+                container: None,
+                container_names: None,
                 clip_text: false,
                 hide_content: false,
                 opacity: 1.0,
@@ -447,6 +452,8 @@ impl ComputedStyle {
             "filter" => copy!(filter),
             "transform" => copy!(transform),
             "clip-path" => copy!(clip_path),
+            "container-type" => copy!(container),
+            "container-name" => copy!(container_names),
             "opacity" => copy!(opacity),
             "z-index" => copy!(z_index),
             "isolation" | "will-change" | "contain" | "mix-blend-mode" => copy!(contexts),
@@ -1344,6 +1351,12 @@ impl<'a> Cascade<'a> {
         self.found.1.iter().find(|m| m.0 == pseudo).map(|m| m.1.clone()).unwrap_or_default()
     }
 
+    /// Whether what is around an element has the size that a rule wants.
+    fn fits(&self, sheet: &Stylesheet, rule: &Rule, id: NodeId) -> bool {
+        let up = std::iter::successors(self.flat.parent(self.doc, id), |n| self.flat.parent(self.doc, *n));
+        sheet.is_contained(rule, up.filter_map(|n| self.state.rooms.get(&n)))
+    }
+
     /// The rules for an element and each of its pseudo-elements.
     fn find_rules(&mut self, id: NodeId) -> Vec<(Option<Pseudo>, Matches)> {
         let above = self.above(id);
@@ -1368,7 +1381,7 @@ impl<'a> Cascade<'a> {
             sheet.candidates(&keys, &own, &above, |r, s, pseudo| {
                 let rule = &sheet.rules[r as usize];
                 let sel = &rule.selectors[s as usize];
-                if sheet.applies(rule, self.viewport) && sel.matches(doc, id, state) {
+                if sheet.applies(rule, self.viewport) && sel.matches(doc, id, state) && self.fits(sheet, rule, id) {
                     let (layer, specificity, order) = (rule.layer, sel.specificity, order as u32);
                     let i = place(&mut all, pseudo);
                     let out = if index == u32::MAX { &mut all[i].1.ua } else { &mut all[i].1.author };
@@ -1415,7 +1428,11 @@ impl<'a> Cascade<'a> {
                 for (r, s) in &sheet.crossing {
                     let rule = &sheet.rules[*r as usize];
                     let sel = &rule.selectors[*s as usize];
-                    if sel.pseudo == pseudo && sheet.applies(rule, self.viewport) && matches(sel) {
+                    if sel.pseudo == pseudo
+                        && sheet.applies(rule, self.viewport)
+                        && matches(sel)
+                        && self.fits(sheet, rule, id)
+                    {
                         let (layer, specificity, order) = (rule.layer, sel.specificity, order as u32);
                         out.push(Match { context, layer, specificity, order, sheet: *index, rule: *r });
                     }

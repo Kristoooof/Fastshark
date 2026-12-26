@@ -602,13 +602,13 @@ fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
         let p = |i: usize| s.padding[i].resolve(0.0);
         (b[1] + b[3] + p(1) + p(3), b[0] + b[2] + p(0) + p(2))
     };
+    let shown_as = |vm: &mut Vm| {
+        let up = styles.flat.parent(world(vm).doc(), id).and_then(|p| styles.get(p)).map(|p| p.display);
+        let is_item = matches!(up, Some(Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid));
+        if is_item && !pseudo { s.display.blockified() } else { s.display }
+    };
     match name {
-        "display" => {
-            let up = styles.flat.parent(world(vm).doc(), id).and_then(|p| styles.get(p)).map(|p| p.display);
-            let is_item = matches!(up, Some(Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid));
-            let d = if is_item && !pseudo { s.display.blockified() } else { s.display };
-            d.text().into()
-        }
+        "display" => shown_as(vm).text().into(),
         "position" => s.position.text().into(),
         "float" => s.float.text().into(),
         "clear" => s.clear.text().into(),
@@ -626,6 +626,13 @@ fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
         "outline-width" => px(s.outline.as_ref().map_or(3.0, |o| o.width)),
         "outline-offset" => px(s.outline.as_ref().map_or(0.0, |o| o.offset)),
         "cursor" => s.pointer.into(),
+        "container-type" => match s.container {
+            None => "normal",
+            Some(false) => "inline-size",
+            Some(true) => "size",
+        }
+        .into(),
+        "container-name" => s.container_names.as_ref().map_or("none".into(), |l| l.join(" ")),
         "text-shadow" if s.text_shadows.is_some() => {
             let all = s.text_shadows.iter().flat_map(|l| l.iter());
             let one =
@@ -725,7 +732,8 @@ fn computed(vm: &mut Vm, id: NodeId, pseudo: bool, name: &str) -> String {
         "width" | "height" => {
             let own = if name == "width" { &s.width } else { &s.height };
             let shown = !matches!(s.display, Display::None | Display::Contents) && !hidden && !pseudo;
-            match used(vm).filter(|_| shown && (s.display != Display::Inline)) {
+            let shown = shown && shown_as(vm) != Display::Inline;
+            match used(vm).filter(|_| shown) {
                 Some((w, h)) => {
                     let (x, y) = if s.border_box { (0.0, 0.0) } else { edges(&s) };
                     px(if name == "width" { w - x } else { h - y }.max(0.0))

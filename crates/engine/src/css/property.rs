@@ -379,6 +379,8 @@ pub enum Property {
     TextShadows(Arc<[effects::Shadow<Calc>]>),
     Outline(OutlinePart),
     Pointer(Pointer),
+    Container(Option<bool>),
+    ContainerNames(Option<Arc<[Box<str>]>>),
     Filters(Arc<[effects::Filter<Calc>]>),
     Transform(Box<effects::TransformPart>),
     Motion(super::motion::MotionPart),
@@ -445,7 +447,7 @@ const GROUPS: &[(&str, &[&str])] = &[
            "border-spacing", "color", "letter-spacing", "text-align", "text-indent", "text-transform", "white-space",
            "vertical-align", "overflow-wrap", "order", "justify-content", "align-items", "align-self",
            "align-content", "content", "mask-image", "object-fit",
-           "box-shadow", "text-shadow", "outline", "cursor", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
+           "box-shadow", "text-shadow", "outline", "cursor", "container-type", "container-name", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
 ];
 
 fn wide(name: &str, w: Wide, out: &mut Vec<Property>) {
@@ -583,6 +585,22 @@ fn border_width(v: &Cv) -> Option<Calc> {
         Some(_) => None,
         None => length(v),
     }
+}
+
+fn container_type(k: &str) -> Option<Option<bool>> {
+    match k {
+        "normal" | "scroll-state" => Some(None),
+        "inline-size" => Some(Some(false)),
+        "size" => Some(Some(true)),
+        _ => None,
+    }
+}
+
+fn container_names(w: &[&Cv]) -> Option<Option<Arc<[Box<str>]>>> {
+    if matches!(w, [c] if c.is("none")) {
+        return Some(None);
+    }
+    w.iter().map(|c| c.ident().map(Into::into)).collect::<Option<Vec<_>>>().map(|v| Some(v.into()))
 }
 
 fn outline_style(k: &str) -> Option<Option<BorderStyle>> {
@@ -1040,6 +1058,17 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             let k = k.strip_prefix("-webkit-").unwrap_or(&k);
             Property::Pointer(POINTERS.iter().find(|p| **p == k)?)
         }
+        "container-type" => Property::Container(container_type(k?)?),
+        "container-name" => Property::ContainerNames(container_names(&w)?),
+        "container" => {
+            let (names, kind) = w.split_at(w.iter().position(|c| **c == Cv::Slash).unwrap_or(w.len()));
+            let kind = match kind {
+                [_, c] => container_type(&keyword(c)?)?,
+                _ => None,
+            };
+            out.extend([Property::ContainerNames(container_names(names)?), Property::Container(kind)]);
+            return Some(());
+        }
         "outline-width" => Property::Outline(OutlinePart::Width(border_width(one?)?)),
         "outline-offset" => Property::Outline(OutlinePart::Offset(length(one?)?)),
         "outline-color" => Property::Outline(OutlinePart::Color(outline_color(one?)?)),
@@ -1384,6 +1413,8 @@ impl Property {
                 s.text_shadows = (!v.is_empty()).then(|| v.into());
             }
             Property::Pointer(p) => s.pointer = p,
+            Property::Container(c) => s.container = *c,
+            Property::ContainerNames(l) => s.container_names = l.clone(),
             Property::Outline(part) => {
                 let o = Arc::make_mut(s.outline.get_or_insert_default());
                 match part {

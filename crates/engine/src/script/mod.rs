@@ -1213,6 +1213,38 @@ impl World {
         {
             return v.clone();
         }
+        let mut v = self.arrange();
+        // Rules may ask how large something is; what they say then may make it
+        // another size. Pages that never come to rest get the last answer.
+        for _ in 0..4 {
+            let Some(rooms) = self.styles.as_ref().and_then(|s| self.page.rooms(s, &v.layout)) else { break };
+            let old = &self.session.state.rooms;
+            let is_new = |n: &&NodeId| old.get(*n) != rooms.get(*n);
+            let changed: Vec<NodeId> = rooms.keys().chain(old.keys()).filter(is_new).copied().collect();
+            if changed.is_empty() {
+                break;
+            }
+            let doc = self.dom.doc.clone();
+            for n in changed.into_iter().filter(|n| (n.0 as usize) < doc.len()) {
+                let mut open = vec![n];
+                while let Some(n) = open.pop() {
+                    open.extend(doc.children(n).filter(|n| doc.is_element(*n)));
+                    open.extend(doc.shadow_root(n));
+                    if doc.is_element(n) {
+                        self.dirty.nodes.insert(n);
+                        self.touched.insert(n);
+                    }
+                }
+            }
+            Arc::make_mut(&mut self.session.state).rooms = rooms;
+            (self.styles, self.view) = (None, None);
+            v = self.arrange();
+        }
+        v
+    }
+
+    /// Works out styles and layout once.
+    fn arrange(&mut self) -> View {
         let styles = self.styles();
         let mut stale = HashSet::default();
         let doc = &self.dom.doc;

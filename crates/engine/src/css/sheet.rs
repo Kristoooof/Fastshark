@@ -18,6 +18,8 @@ pub struct Rule {
     pub declarations: Vec<Declaration>,
     /// Index into [`Stylesheet::media`].
     media: Option<u32>,
+    /// Index into [`Stylesheet::containers`].
+    container: Option<u32>,
     /// Cascade layer; unlayered rules win and use `u16::MAX`.
     pub layer: u16,
     pub has_important: bool,
@@ -29,10 +31,45 @@ struct Media {
     parent: Option<u32>,
 }
 
+/// The size of an element that rules for what is in it may ask for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Room {
+    pub size: Viewport,
+    /// Its height may be asked for as well.
+    pub has_height: bool,
+    pub names: Arc<[Box<str>]>,
+}
+
+/// An `@container` rule.
+#[derive(Debug)]
+struct Container {
+    name: Option<Box<str>>,
+    query: MediaQuery,
+    needs_height: bool,
+    parent: Option<u32>,
+}
+
+impl Container {
+    fn parse(src: &str, parent: Option<u32>) -> Container {
+        let src = src.trim();
+        let end = src.find(|c: char| !super::syntax::is_name_char(c)).unwrap_or(src.len());
+        let (name, rest) = src.split_at(end);
+        // `not (…)` begins with a word as well.
+        let is_name = !name.is_empty() && !name.eq_ignore_ascii_case("not") && !rest.starts_with('(');
+        let (name, rest) = if is_name { (Some(name.into()), rest) } else { (None, src) };
+        let rest = rest.to_ascii_lowercase().replace("inline-size", "width").replace("block-size", "height");
+        let needs_height = ["height", "orientation", "aspect-ratio"].iter().any(|w| rest.contains(w));
+        // Questions about styles have no answer yet.
+        let query = if rest.contains("style(") { MediaQuery::Const(false) } else { MediaQuery::parse(&rest) };
+        Container { name, query, needs_height, parent }
+    }
+}
+
 /// What is around a rule in its sheet.
 #[derive(Clone, Default)]
 struct Place {
     media: Option<u32>,
+    container: Option<u32>,
     layer: Option<u16>,
     layer_name: String,
     /// The selectors of the rule it is in.
@@ -44,6 +81,7 @@ struct Place {
 pub struct Stylesheet {
     pub rules: Vec<Rule>,
     media: Vec<Media>,
+    containers: Vec<Container>,
     /// `@import`ed URLs with their media query.
     pub imports: Vec<(String, MediaQuery)>,
     layers: Vec<String>,
@@ -215,8 +253,7 @@ fn feature(v: &[Cv]) -> MediaQuery {
         "prefers-contrast" | "prefers-reduced-transparency" => MediaQuery::Const(value.is("no-preference")),
         "hover" | "any-hover" => MediaQuery::Const(value.is("hover")),
         "pointer" | "any-pointer" => MediaQuery::Const(value.is("fine")),
-        // There is no script engine yet, so pages may show their fallback.
-        "scripting" => MediaQuery::Const(value.is("none")),
+        "scripting" => MediaQuery::Const(value.is("enabled")),
         _ => MediaQuery::Const(false),
     }
 }
@@ -580,6 +617,11 @@ impl Stylesheet {
                 let media = Some(self.media.len() as u32 - 1);
                 self.inside(body, &Place { media, ..place.clone() }, depth + 1);
             }
+            "container" => {
+                self.containers.push(Container::parse(args, place.container));
+                let container = Some(self.containers.len() as u32 - 1);
+                self.inside(body, &Place { container, ..place.clone() }, depth + 1);
+            }
             "supports" => {
                 if supports(&parse_values(&selector_support(args))) {
                     self.inside(body, place, depth + 1);
@@ -612,7 +654,7 @@ impl Stylesheet {
                 let name = args.trim().trim_matches(['"', '\'']);
                 self.keyframes.push((name.into(), Arc::new(keyframes(body))));
             }
-            _ => {} // @container… come later
+            _ => {}
         }
     }
 
@@ -695,8 +737,8 @@ impl Stylesheet {
             }
         }
         let has_important = declarations.iter().any(|d| d.important);
-        let (media, layer) = (place.media, place.layer.unwrap_or(u16::MAX));
-        self.rules.push(Rule { selectors, declarations, media, layer, has_important });
+        let (media, container, layer) = (place.media, place.container, place.layer.unwrap_or(u16::MAX));
+        self.rules.push(Rule { selectors, declarations, media, container, layer, has_important });
     }
 
     fn build_index(&mut self) {
@@ -736,6 +778,27 @@ impl Stylesheet {
                 return false;
             }
             m = media.parent;
+        }
+        true
+    }
+
+    /// Whether rules in here depend on the size of elements.
+    pub fn has_containers(&self) -> bool {
+        !self.containers.is_empty()
+    }
+
+    /// Whether the elements around fit, given from the inside out.
+    pub fn is_contained<'r>(&self, rule: &Rule, rooms: impl Iterator<Item = &'r Room> + Clone) -> bool {
+        let mut c = rule.container;
+        while let Some(i) = c {
+            let own = &self.containers[i as usize];
+            let is_meant = |r: &&Room| {
+                own.name.as_ref().is_none_or(|n| r.names.contains(n)) && (r.has_height || !own.needs_height)
+            };
+            if !rooms.clone().find(is_meant).is_some_and(|r| own.query.matches(r.size)) {
+                return false;
+            }
+            c = own.parent;
         }
         true
     }

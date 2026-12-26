@@ -3,7 +3,7 @@
 use crate::css::property::Display;
 use crate::css::selector::Traits;
 use crate::css::sheet::FontFace;
-use crate::css::sheet::{MediaQuery, Stylesheet, Viewport};
+use crate::css::sheet::{MediaQuery, Room, Stylesheet, Viewport};
 use crate::dom::{Document, DomBuilder, NodeId};
 use crate::fast::{HashMap, HashSet};
 use crate::image::{ImageCache, ImageData};
@@ -861,8 +861,16 @@ impl Page {
         // may have, and a bug in here must not take the browser down.
         let result = std::thread::scope(|s| {
             let work = || {
-                let styles = self.styles(v, state);
-                self.arrange(engine, v, state, &styles)
+                let (mut state, mut left) = (state.clone(), 4);
+                loop {
+                    let styles = self.styles(v, &state);
+                    let view = self.arrange(engine, v, &state, &styles);
+                    match self.rooms(&styles, &view.layout).filter(|r| left > 0 && *r != state.rooms) {
+                        Some(r) => Arc::make_mut(&mut state).rooms = r,
+                        None => return view,
+                    }
+                    left -= 1;
+                }
             };
             let thread = std::thread::Builder::new().name("layout".into()).stack_size(STACK_SIZE).spawn_scoped(s, work);
             thread.ok().and_then(|t| t.join().ok())
@@ -872,6 +880,31 @@ impl Page {
             layouts.push((key, Arc::downgrade(&view.layout)));
         }
         view
+    }
+
+    /// How large the elements are that rules may ask for. `None` if none does.
+    pub fn rooms(&self, styles: &StyleTree, layout: &Layout) -> Option<crate::fast::HashMap<NodeId, Room>> {
+        if !self.all_sheets().any(|(s, _)| s.has_containers()) {
+            return None;
+        }
+        let all: Vec<_> = styles.iter().filter(|(_, s)| s.container.is_some()).collect();
+        let nodes: Vec<NodeId> = all.iter().map(|(n, _)| *n).collect();
+        let mut above = HashSet::default();
+        for n in &nodes {
+            let mut way = std::iter::successors(Some(*n), |n| styles.flat.parent(&self.doc, *n));
+            // The rest of the way is known then.
+            while way.next().is_some_and(|n| above.insert(n)) {}
+        }
+        let above: Vec<NodeId> = above.into_iter().collect();
+        let areas = layout.boxes_of(&nodes, &above, 0.0, &Default::default());
+        let one = |(n, s): (NodeId, &Arc<style::ComputedStyle>)| {
+            let a = areas.get(&n)?;
+            let around = |i: usize, j: usize| a.borders[i] + a.borders[j] + a.padding[i] + a.padding[j];
+            let size = Viewport { width: a.w - around(1, 3), height: a.h - around(0, 2) };
+            let names = s.container_names.clone().unwrap_or_default();
+            Some((n, Room { size, has_height: s.container == Some(true), names }))
+        };
+        Some(all.into_iter().filter_map(one).collect())
     }
 
     /// Lays the page out with styles that are known already.

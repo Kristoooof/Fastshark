@@ -1,6 +1,7 @@
 //! What the user did to a page: hovering, focus and edited form fields. The
 //! document itself stays unchanged, so other tabs can keep sharing it.
 
+use crate::css::sheet::Room;
 use crate::dom::{Document, NodeId};
 use crate::fast::HashMap;
 use crate::image::ImageData;
@@ -30,6 +31,9 @@ pub struct State {
     pub caret: usize,
     /// What `:scope` means while a script searches.
     pub scope: Option<NodeId>,
+    /// Sizes of the elements that rules ask for with `@container`, as the last
+    /// layout had them.
+    pub rooms: HashMap<NodeId, Room>,
     /// Attributes that differ from the document; `None` means removed.
     attrs: HashMap<(NodeId, &'static str), Option<String>>,
     pub drawings: HashMap<NodeId, Drawing>,
@@ -40,7 +44,11 @@ const EDITS: [&str; 4] = ["value", "checked", "selected", "open"];
 
 impl State {
     pub fn is_default(&self) -> bool {
-        self.hover.is_none() && self.focus.is_none() && self.attrs.is_empty() && self.drawings.is_empty()
+        self.hover.is_none()
+            && self.focus.is_none()
+            && self.attrs.is_empty()
+            && self.drawings.is_empty()
+            && self.rooms.is_empty()
     }
 
     pub fn attr<'a>(&'a self, doc: &'a Document, id: NodeId, name: &str) -> Option<&'a str> {
