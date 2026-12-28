@@ -644,6 +644,8 @@ pub(crate) struct World {
     codecs: HashMap<u64, Sender<codecs::Job>>,
     /// Files of the site that this page is working on.
     held_files: Vec<database::Held>,
+    /// Text that scripts have marked, from the lowest to the topmost.
+    marked: Vec<crate::select::Marked>,
     /// Reads aloud for this page.
     speaker: Option<Box<dyn crate::speech::Speaker>>,
     /// The number a worker has in the thread that made it.
@@ -863,6 +865,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         sockets: HashMap::default(),
         codecs: HashMap::default(),
         held_files: Vec::new(),
+        marked: Vec::new(),
         speaker: None,
         parent: setup.worker.as_ref().and_then(|o| Some((o.id, o.parent.clone()?))),
         worker_begins: setup.worker.is_some(),
@@ -1408,10 +1411,15 @@ impl World {
         let same = version == Some(self.page.version());
         let before = (same && !self.kept.is_empty()).then_some((&self.kept, &stale));
         let state = &self.session.state;
-        let (v, kept) = self.page.arrange_again(&self.engine, self.viewport, state, &styles, before);
+        let (mut v, kept) = self.page.arrange_again(&self.engine, self.viewport, state, &styles, before);
         self.kept = kept;
         if let Some(l) = &mut self.last {
             l.version = v.version();
+        }
+        if !self.marked.is_empty()
+            && let Some(l) = Arc::get_mut(&mut v.layout)
+        {
+            l.lit = Some(Arc::new(self.page.light(l, &styles, self.viewport, state, &self.marked)));
         }
         self.quiet = None;
         self.asked = 0;
@@ -1443,7 +1451,13 @@ impl World {
     /// only looks different. Everything else takes a layout.
     fn advance(&mut self, moved: &[crate::motion::Key]) -> bool {
         let is_clean = self.dirty.is_clean() && !self.dirty.sheets && !self.dirty.moved && self.touched.is_empty();
-        if !is_clean || self.changed || self.sheets_changed || moved.len() > 100 || self.animator.has_notices() {
+        if !is_clean
+            || !self.marked.is_empty()
+            || self.changed
+            || self.sheets_changed
+            || moved.len() > 100
+            || self.animator.has_notices()
+        {
             return false;
         }
         let (Some(styles), Some(view)) = (&self.styles, &self.view) else { return false };

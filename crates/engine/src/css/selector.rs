@@ -6,6 +6,7 @@ use crate::fast::FastHasher;
 use crate::fast::{HashMap, HashSet};
 use crate::state::State;
 use std::hash::Hasher;
+use std::sync::{Mutex, PoisonError};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Combinator {
@@ -33,9 +34,47 @@ pub enum Pseudo {
     Swatch,
     /// The mark on a field that opens something.
     Opener,
+    /// Text that a script marks, by the number of its name, see `name_of_highlight`.
+    Highlight(u16),
     /// Known to browsers but not rendered here. The selector stays valid, which
     /// matters for lists such as `*, ::before, ::backdrop { … }`.
     Other,
+}
+
+impl Pseudo {
+    /// `::highlight(name)`. Only so many names are known.
+    pub fn highlight(name: &str) -> Pseudo {
+        static NAMES: Mutex<Vec<Box<str>>> = Mutex::new(Vec::new());
+        let mut all = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+        let i = all.iter().position(|n| **n == *name).unwrap_or_else(|| {
+            if all.len() < 4096 && name.len() < 1000 {
+                all.push(name.into());
+                all.len() - 1
+            } else {
+                usize::MAX
+            }
+        });
+        u16::try_from(i).map_or(Pseudo::Other, Pseudo::Highlight)
+    }
+
+    /// A different number for each.
+    pub fn number(self) -> u32 {
+        match self {
+            Pseudo::Before => 0,
+            Pseudo::After => 1,
+            Pseudo::DetailsContent => 2,
+            Pseudo::Placeholder => 3,
+            Pseudo::Track => 4,
+            Pseudo::Thumb => 5,
+            Pseudo::Bar => 6,
+            Pseudo::Filled => 7,
+            Pseudo::Button => 8,
+            Pseudo::Swatch => 9,
+            Pseudo::Opener => 10,
+            Pseudo::Other => 11,
+            Pseudo::Highlight(n) => 12 + u32::from(n),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -748,8 +787,8 @@ impl<'a> Parser<'a> {
             "before" => Some(Pseudo::Before),
             "after" => Some(Pseudo::After),
             "details-content" => Some(Pseudo::DetailsContent),
+            "highlight" => Some(self.argument().map_or(Pseudo::Other, Pseudo::highlight)),
             "cue"
-            | "highlight"
             | "view-transition-group"
             | "view-transition-old"
             | "view-transition-new"

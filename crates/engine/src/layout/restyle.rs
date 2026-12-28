@@ -106,6 +106,7 @@ impl Layout {
             canvas: self.canvas.clone(),
             images: self.images.clone(),
             fonts: self.fonts.clone(),
+            lit: None,
         })
     }
 }

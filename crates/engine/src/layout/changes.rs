@@ -47,6 +47,9 @@ pub fn difference(old: &Layout, new: &Layout, scroll: f32, scale: f32, scrolls: 
         (None, None) => true,
         _ => false,
     };
+    if old.lit != new.lit {
+        return None;
+    }
     // The background of the page may cover all of its height.
     let same_size = old.canvas.is_none() || (old.width, old.height) == (new.width, new.height);
     if old.viewport != new.viewport || old.background != new.background || !(same_canvas && same_fonts && same_size) {

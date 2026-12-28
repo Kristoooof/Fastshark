@@ -4,6 +4,7 @@ use super::frames;
 use super::nodes::{self, Watch, arg_text, node_of, text_value, wrap, wrap_or_null};
 use super::{DialogKind, Msg, Output, Timer, World, move_focus, style, world};
 use crate::css::property::Overflow;
+use crate::css::selector::Pseudo;
 use crate::css::sheet::{MediaQuery, Stylesheet, supports_text};
 use crate::css::syntax::scan_until;
 use crate::dom::{Document, NodeId};
@@ -1091,6 +1092,28 @@ fn caret_from(vm: &mut Vm, c: Call) -> Res {
     let Some(s) = place.map(|p| text.spot(p, doc)) else { return Ok(Value::Null) };
     let node = wrap_or_null(vm, Some(s.node));
     Ok(Value::Obj(vm.new_array(vec![node, num(s.offset as f64)])))
+}
+
+/// `[name, first node, offset, last node, offset, …]`: the text that is marked.
+fn mark(vm: &mut Vm, c: Call) -> Res {
+    const MAX_MARKS: usize = 20_000;
+    let list = vm.array_items(&vm.arg(c, 0));
+    let mut new = Vec::new();
+    for l in list.as_chunks::<5>().0.iter().take(MAX_MARKS) {
+        let name = vm.to_str(&l[0])?.to_text();
+        let spot = |n: &Value, o: &Value| {
+            let offset = if let Value::Num(o) = o { *o as usize } else { 0 };
+            node_of(vm, n).map(|node| crate::select::Spot { node, offset })
+        };
+        if let (Some(from), Some(to)) = (spot(&l[1], &l[2]), spot(&l[3], &l[4])) {
+            new.push(crate::select::Marked { how: Pseudo::highlight(&name), from, to });
+        }
+    }
+    let w = world(vm);
+    if w.marked != new {
+        (w.marked, w.view, w.changed) = (new, None, true);
+    }
+    NOTHING
 }
 
 /// The largest thing on the screen: element, size, and whether it is a picture.
@@ -2249,6 +2272,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("elementAt", 2, element_at),
         ("caretFrom", 3, caret_from),
         ("largest", 0, largest),
+        ("mark", 1, mark),
         ("innerText", 1, inner_text),
         ("value", 1, value),
         ("setValue", 2, set_value),

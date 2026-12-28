@@ -1,6 +1,7 @@
 //! The text of a laid out page: selecting, copying and searching.
 
 use crate::css::property::Display;
+use crate::css::selector::Pseudo;
 use crate::dom::{Document, NodeId};
 use crate::layout::{Fragment, FragmentKind, Layout, Scrolls};
 use crate::style::ComputedStyle;
@@ -19,7 +20,32 @@ pub struct Word {
     style: Arc<ComputedStyle>,
     /// What separates it from the word before.
     gap: &'static str,
+    /// The box it is in, and its number there.
+    home: (usize, usize),
 }
+
+/// A part of the document that a script marks, for `::highlight(…)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Marked {
+    pub how: Pseudo,
+    pub from: Spot,
+    pub to: Spot,
+}
+
+/// A part of a word with another look.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Light {
+    pub from: usize,
+    pub to: usize,
+    /// How far it goes on behind the word, up to the next one; to the left if
+    /// it is below 0.
+    pub more: f32,
+    pub look: Arc<ComputedStyle>,
+}
+
+/// These from the lowest to the topmost: by the address of the box and the
+/// number of the word in it.
+pub type Lit = HashMap<(usize, usize), Vec<Light>>;
 
 impl Word {
     pub fn text(&self) -> &str {
@@ -76,8 +102,9 @@ impl<'a> Walk<'a> {
         if f.style.hidden {
             // Descendants may be visible again.
         } else if let FragmentKind::Text { words, .. } = &f.kind {
-            for (x, shaped) in words {
+            for (i, (x, shaped)) in words.iter().enumerate() {
                 let x = at.0 + x;
+                let home = (std::ptr::from_ref(f) as usize, i);
                 let gap = match self.out.last() {
                     None => "",
                     Some(p) => {
@@ -96,7 +123,7 @@ impl<'a> Walk<'a> {
                 };
                 self.block = block;
                 let style = f.style.clone();
-                self.out.push(Word { node: f.node, x, y: at.1, h: f.h, shaped: shaped.clone(), style, gap });
+                self.out.push(Word { node: f.node, x, y: at.1, h: f.h, shaped: shaped.clone(), style, gap, home });
             }
         }
         let port = if f.style.moves && f.is_box() { (at.1, at.1 + f.h) } else { port };
@@ -268,6 +295,41 @@ impl Text {
     pub fn all(&self) -> Option<(Place, Place)> {
         let word = self.words.len().checked_sub(1)?;
         Some((Place::default(), Place { word, offset: self.words[word].shaped.text.len() }))
+    }
+
+    /// The parts of words that are marked. `styles` says how elements look there.
+    pub fn lit(
+        &self,
+        doc: &Document,
+        marked: &[Marked],
+        styles: impl FnOnce(&[(NodeId, Pseudo)]) -> crate::fast::HashMap<(NodeId, Pseudo), Arc<ComputedStyle>>,
+    ) -> Lit {
+        let mut parts = Vec::new();
+        for m in marked {
+            let (Some(a), Some(b)) = (self.place(m.from, doc, false), self.place(m.to, doc, true)) else { continue };
+            for word in a.word..=b.word.min(self.words.len() - 1) {
+                let w = &self.words[word];
+                let from = if word == a.word { a.offset } else { 0 };
+                let to = if word == b.word { b.offset } else { w.text().len() };
+                let Some(of) = doc.parent(w.node).filter(|_| from < to) else { continue };
+                let next =
+                    self.words.get(word + 1).filter(|n| word < b.word && n.gap == " " && (n.y - w.y).abs() < w.h / 2.0);
+                let more = next.map_or(0.0, |n| {
+                    let (right, left) = (n.x - w.x - w.shaped.width, n.x + n.shaped.width - w.x);
+                    if right >= 0.0 { right } else { left.min(0.0) }
+                });
+                parts.push((w.home, (from, to, more), (of, m.how)));
+            }
+        }
+        let wanted: Vec<_> = parts.iter().map(|p| p.2).collect();
+        let styles = styles(&wanted);
+        let mut out = Lit::new();
+        for (home, (from, to, more), key) in parts {
+            if let Some(s) = styles.get(&key) {
+                out.entry(home).or_default().push(Light { from, to, more, look: s.clone() });
+            }
+        }
+        out
     }
 
     /// The words of a text of the document.

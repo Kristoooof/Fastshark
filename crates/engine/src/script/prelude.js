@@ -2254,7 +2254,7 @@ const chose = () => {
   if (!chosen.quiet) { const s = chosen.range && chosen.range[RANGE]; if (!s) $.select(); else if (chosen.back) $.select(s.b, s.j, s.a, s.i); else $.select(s.a, s.i, s.b, s.j); }
   if (!chosen.told) { chosen.told = true; $.task(() => { chosen.told = false; dispatch(doc, trust(new Event('selectionchange')), true); }); }
 };
-const rangeMoved = s => { if (chosen.range && chosen.range[RANGE] === s) { if (s.a.getRootNode() !== doc) chosen.range = null; chose(); } };
+const rangeMoved = s => { if (lights.used()) lights('later')(); if (chosen.range && chosen.range[RANGE] === s) { if (s.a.getRootNode() !== doc) chosen.range = null; chose(); } };
 const pick = (r, back = false) => { if (chosen.range === r && !r) return; chosen.range = r; chosen.back = back; chose(); };
 const inPage = n => n.getRootNode({ composed: true }) === doc;
 class Selection {
@@ -4084,7 +4084,7 @@ $.runFrame = time => {
   if (frames.size) { const all = frames; frames = new Map(); for (const [id, f] of all) if (all.has(id)) { try { f(time); } catch (x) { report(x); } $.jobs(); } }
 };
 $.afterLayout = () => {
-  paintedNow(); lookForLargest(); if (ANSWERED.length) $.task(() => answered(true));
+  if (lights.used()) lights('send')(); paintedNow(); lookForLargest(); if (ANSWERED.length) $.task(() => answered(true));
   for (const o of [...resizing]) { ResizeObserver.check(o); $.jobs(); }
   for (const o of [...intersecting]) { IntersectionObserver.check(o); $.jobs(); }
   return frames.size > 0;
@@ -4164,7 +4164,7 @@ $.thaw = text => {
   step();
 };
 
-$.watchesLayout = () => intersecting.size > 0 || resizing.size > 0 || !painted || !touched || ANSWERED.length > 0;
+$.watchesLayout = () => intersecting.size > 0 || resizing.size > 0 || !painted || !touched || ANSWERED.length > 0 || lights.used();
 $.resized = () => {
   dispatch(window, trust(new UIEvent('resize')), true);
   for (const q of queries) { const m = q.matches; if (m !== q[S].last) { q[S].last = m; dispatch(q, new MediaQueryListEvent('change', { media: q.media, matches: m }), true); } }
@@ -5807,6 +5807,35 @@ const fileKit = () => {
 };
 const files = onDemand(fileKit, $.secure ? ['FileSystemHandle', 'FileSystemFileHandle', 'FileSystemDirectoryHandle', 'FileSystemWritableFileStream', ...$.worker && !$.worker[3] && !$.worker[4] ? ['FileSystemSyncAccessHandle'] : []] : []);
 if ($.secure) Object.defineProperty(navigator.storage, 'getDirectory', { value: { getDirectory() { return files('open')(); } }.getDirectory, writable: true, enumerable: true, configurable: true });
+
+// ---- Text that scripts mark ----
+
+const lightKit = () => {
+  const NAMES = new Map(); let waits = false, sent = 0;
+  // All that is marked, from the lowest to the topmost; ranges may have moved since.
+  const layers = () => [...NAMES].map(([name, h], i) => [h[S].priority, i, name, h]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const send = () => { const l = []; for (const [, , name, h] of layers()) for (const r of h[S].all) if (!r.collapsed && inPage(r.startContainer)) l.push(name, r.startContainer, r.startOffset, r.endContainer, r.endOffset); if (l.length || sent) $.mark(l); sent = l.length; };
+  const later = () => { if (waits) return; waits = true; Promise.resolve().then(() => { waits = false; send(); }); };
+  const like = (C, of, names) => { for (const k of names) C.prototype[k] = { [k](...a) { return of(this)[k](...a); } }[k]; C.prototype.forEach = { forEach(f, self = undefined) { need(arguments, 1); of(this).forEach((v, k) => f.call(self, v, k, this)); } }.forEach; getters(C.prototype, { size() { return of(this).size; } }); };
+  const rangeOnly = r => { if (!(r instanceof AbstractRange)) throw new TypeError("Failed to execute 'add' on 'Highlight': parameter 1 is not of type 'AbstractRange'."); return r; };
+  class Highlight {
+    constructor(...ranges) { hidden(this, S, { all: new Set(ranges.map(rangeOnly)), priority: 0, type: 'highlight' }); }
+    get priority() { return this[S].priority; } set priority(v) { this[S].priority = v | 0; later(); }
+    get type() { return this[S].type; } set type(v) { if (/^(highlight|spelling-error|grammar-error)$/.test(v)) this[S].type = String(v); }
+    add(r) { need(arguments, 1); this[S].all.add(rangeOnly(r)); later(); return this; } delete(r) { need(arguments, 1); const x = this[S].all.delete(r); later(); return x; } clear() { this[S].all.clear(); later(); }
+  }
+  like(Highlight, h => h[S].all, ['has', 'entries', 'keys', 'values']); hidden(Highlight.prototype, Symbol.iterator, Highlight.prototype.values); tagged(Highlight);
+  class HighlightRegistry {
+    constructor(k = undefined) { if (k !== S) illegal(); }
+    set(name, h) { need(arguments, 2); if (!(h instanceof Highlight)) throw new TypeError("Failed to execute 'set' on 'HighlightRegistry': parameter 2 is not of type 'Highlight'."); NAMES.set(String(name), h); later(); return this; }
+    delete(name) { need(arguments, 1); const x = NAMES.delete(String(name)); later(); return x; } clear() { NAMES.clear(); later(); }
+    highlightsFromPoint(x, y) { need(arguments, 2); const hits = r => { const q = r instanceof Range ? r : doc.createRange(); if (q !== r) { q.setStart(r.startContainer, r.startOffset); q.setEnd(r.endContainer, r.endOffset); } return [...q.getClientRects()].some(b => x >= b.left && x < b.right && y >= b.top && y < b.bottom); }; return layers().reverse().map(([, , , highlight]) => ({ highlight, ranges: [...highlight[S].all].filter(hits) })).filter(o => o.ranges.length); }
+  }
+  like(HighlightRegistry, () => NAMES, ['get', 'has', 'entries', 'keys', 'values']); hidden(HighlightRegistry.prototype, Symbol.iterator, HighlightRegistry.prototype.entries); tagged(HighlightRegistry);
+  return { Highlight, HighlightRegistry, highlights: new HighlightRegistry(S), later, send };
+};
+const lights = onDemand(lightKit, ['Highlight', 'HighlightRegistry']);
+if (!$.worker) getters(CSS, { highlights: () => lights('highlights') });
 
 // ---- Patterns for addresses ----
 

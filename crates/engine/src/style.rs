@@ -1531,8 +1531,33 @@ pub fn hidden_styles(
     }
 }
 
+/// How text in these elements looks where a script marks it; nothing for those
+/// that no rule is about.
+pub fn highlights(
+    tree: &StyleTree,
+    doc: &Document,
+    scopes: &Scopes,
+    viewport: Viewport,
+    state: &State,
+    wanted: impl IntoIterator<Item = (NodeId, Pseudo)>,
+) -> HashMap<(NodeId, Pseudo), Arc<ComputedStyle>> {
+    let mut sheets = Sheets::new(scopes, Known::default());
+    let (mut c, _) = sheets.cascade(scopes, doc, &tree.flat, viewport, state);
+    c.rem = tree.known.of.as_ref().map_or(16.0, |k| k.2);
+    let mut out = HashMap::default();
+    for (id, p) in wanted {
+        if !out.contains_key(&(id, p))
+            && let Some(parent) = tree.get(id)
+            && let Some(s) = c.pseudo(id, p, parent)
+        {
+            out.insert((id, p), s);
+        }
+    }
+    out
+}
+
 fn same(parent: &Arc<ComputedStyle>, m: &Matches, pseudo: Option<Pseudo>, room: (f32, f32)) -> Same {
-    let kind = pseudo.map_or(0, |p| 1 + p as u32);
+    let kind = pseudo.map_or(0, |p| 1 + p.number());
     // Between both lists, so that rule numbers cannot be confused.
     let between = Match {
         context: 0,

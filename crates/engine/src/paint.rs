@@ -19,6 +19,7 @@ use crate::layout::changes::is_same_picture;
 use crate::layout::{Child, Fragment, FragmentKind, Layout, Scrolls};
 use crate::media::player::{Bar, Line, Said};
 use crate::media::{self, codec::Picture};
+use crate::select::Lit;
 use crate::style::ComputedStyle;
 use crate::text::{FontContext, Glyph, PageFonts, Shaped, TextBackend};
 use std::rc::Rc;
@@ -2191,8 +2192,13 @@ impl Pass<'_> {
                         self.text_shadow(canvas, f, words, shadow, (x, y, base), opacity);
                     }
                 }
-                for (wx, shaped) in words {
-                    canvas.text(self.fonts, shaped, x + wx * self.scale, base, self.scale, c);
+                match &self.layout.lit {
+                    Some(l) if !self.stencil => self.lit(canvas, f, l, (x, y, base), c, opacity),
+                    _ => {
+                        for (wx, shaped) in words {
+                            canvas.text(self.fonts, shaped, x + wx * self.scale, base, self.scale, c);
+                        }
+                    }
                 }
                 let underline = s.underline_color;
                 if underline.is_some() || s.strike_color.is_some() {
@@ -2212,6 +2218,74 @@ impl Pass<'_> {
                     if let Some(c) = s.strike_color {
                         line(-m.x_height / 2.0, c);
                     }
+                }
+            }
+        }
+    }
+
+    /// The words of a text, some of which a script has marked.
+    fn lit(&self, canvas: &mut Canvas, f: &Fragment, lit: &Lit, (x, y, base): (f32, f32, f32), c: Color, opacity: f32) {
+        let FragmentKind::Text { words, .. } = &f.kind else { return };
+        let s = &f.style;
+        let fonts = PageFonts { context: self.fonts, set: self.layout.fonts.as_ref() };
+        let home = |i: usize| lit.get(&(std::ptr::from_ref(f) as usize, i)).map_or(&[][..], |l| l);
+        let is_rtl = |t: &str| t.chars().any(|c| crate::bidi::is_rtl(c) && !crate::bidi::is_control(c));
+        // How far a place in a word is from its start.
+        let far = |shaped: &Shaped, at: usize| match at {
+            0 => 0.0,
+            at if at >= shaped.text.len() => shaped.width,
+            at => fonts.shape(shaped.text.get(..at).unwrap_or_default(), s).width,
+        };
+        let edge = |i: usize, at: usize, more: f32| {
+            let (wx, shaped) = &words[i];
+            let d = far(shaped, at);
+            let d = if is_rtl(&shaped.text) { shaped.width - d } else { d };
+            (x + (wx + d + more) * self.scale).snap().px()
+        };
+        let part = |i: usize, from: usize, to: usize, more: f32| {
+            let (a, b) = (edge(i, from, 0.0), edge(i, to, 0.0));
+            let (x0, x1, end) = (a.min(b), a.max(b), edge(i, to, more));
+            Rect { x0: x0.min(end), y0: y.snap().px(), x1: x1.max(end), y1: (y + f.h * self.scale).snap().px() }
+        };
+        // The background lies below all letters, and goes on between words.
+        let layers = (0..words.len()).map(|i| home(i).len()).max().unwrap_or(0);
+        for layer in 0..layers {
+            for l in (0..words.len()).filter_map(|i| Some((i, home(i).get(layer)?))) {
+                let (i, l) = l;
+                canvas.fill(part(i, l.from, l.to, l.more), l.look.background_color().with_opacity(opacity));
+            }
+        }
+        let m = fonts.metrics(s);
+        for (i, (wx, shaped)) in words.iter().enumerate() {
+            let own = home(i);
+            let at = x + wx * self.scale;
+            if own.is_empty() {
+                canvas.text(self.fonts, shaped, at, base, self.scale, c);
+                continue;
+            }
+            let mut edges: Vec<usize> = own.iter().flat_map(|l| [l.from, l.to]).chain([0, shaped.text.len()]).collect();
+            edges.sort_unstable();
+            edges.dedup();
+            for e in edges.windows(2) {
+                let over = || own.iter().rev().filter(|l| l.from <= e[0] && l.to >= e[1]);
+                let color = over().find(|l| l.look.color != s.color).map_or(c, |l| l.look.color.with_opacity(opacity));
+                let r = part(i, e[0], e[1], 0.0);
+                // Letters may reach out of the word, but not into the next part.
+                let (low, high) = (canvas.clip.x0.min(r.x0), canvas.clip.x1.max(r.x1));
+                let left = if e[0] == 0 { low } else { r.x0 };
+                let right = if e[1] >= shaped.text.len() { high } else { r.x1 };
+                let room = if is_rtl(&shaped.text) { (r.x0, r.x1) } else { (left, right) };
+                let old = canvas.push_clip(Rect { x0: room.0, y0: i32::MIN / 2, x1: room.1, y1: i32::MAX / 2 });
+                canvas.text(self.fonts, shaped, at, base, self.scale, color);
+                canvas.clip = old;
+                for l in over().filter(|l| l.look.underline_color != s.underline_color) {
+                    let Some(c) = l.look.underline_color else { continue };
+                    let thick =
+                        (l.look.lines.1.unwrap_or(s.font_size / 10.0) * self.scale + 0.01).floor().max(1.0).px();
+                    let ly = base + l.look.underline_offset.unwrap_or(m.underline_offset) * self.scale;
+                    let r = part(i, e[0], e[1], if e[1] == l.to { l.more } else { 0.0 });
+                    let line = Rect::new(r.x0, ly.snap().px(), r.x1 - r.x0, thick);
+                    text_line(canvas, line, l.look.lines.0, c.with_opacity(opacity));
                 }
             }
         }

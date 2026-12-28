@@ -784,6 +784,21 @@ impl Page {
         style::update(tree, &self.doc, &self.scopes(v), v, state, dirty, Some(animator))
     }
 
+    /// Finds the words that a script marks, and how they look.
+    pub fn light(
+        &self,
+        layout: &Layout,
+        tree: &StyleTree,
+        v: Viewport,
+        state: &State,
+        marked: &[crate::select::Marked],
+    ) -> crate::select::Lit {
+        let text = Text::new(layout, (0.0, 0.0), &Scrolls::default());
+        text.lit(&self.doc, marked, |wanted| {
+            style::highlights(tree, &self.doc, &self.scopes(v), v, state, wanted.iter().copied())
+        })
+    }
+
     /// See `style::hidden_styles`.
     pub fn hidden_styles(
         &self,

@@ -270,6 +270,8 @@ pub struct Layout {
     /// The element whose background went to the canvas.
     pub canvas: Option<(NodeId, Arc<ComputedStyle>)>,
     pub images: Arc<HashMap<Arc<str>, Arc<ImageData>>>,
+    /// Text that scripts have marked.
+    pub lit: Option<Arc<crate::select::Lit>>,
     /// Keeps the fonts of the shaped text loaded.
     pub fonts: Option<Arc<FontSet>>,
 }
@@ -927,6 +929,7 @@ pub fn layout_again(
         canvas,
         images: resources.images.clone(),
         fonts: resources.fonts.clone(),
+        lit: None,
     };
     (layout, kept)
 }

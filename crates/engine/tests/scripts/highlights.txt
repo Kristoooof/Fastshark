@@ -1,0 +1,7 @@
+a highlight = ["Highlight",2,0,"highlight",true,true,2,true,false,1,3,"spelling-error",["l"],1,0]
+the registry = ["HighlightRegistry",0,true,true,true,false,"undefined",1,["a"],["a",true,true]]
+under a point = [1,true,1,0]
+static ranges = 1
+errors = ["TypeError","TypeError","TypeError","TypeError","TypeError","TypeError"]
+members = ["add,clear,constructor,delete,entries,forEach,has,keys,priority,size,type,values","clear,constructor,delete,entries,forEach,get,has,highlightsFromPoint,keys,set,size,values",true]
+done = [true,false,0]

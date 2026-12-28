@@ -956,3 +956,8 @@ fn carets() {
 fn site_files() {
     compare("site_files");
 }
+
+#[test]
+fn highlights() {
+    compare("highlights");
+}
