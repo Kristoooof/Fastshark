@@ -28,4 +28,4 @@ jobs:
       - run: Install-WindowsFeature -Name Server-Media-Foundation
       - run: cargo build --profile fast -p fastshark --locked
       - shell: bash
-        run: target/fast/fastshark.exe --self-test 2>&1 | tail -40; target/fast/fastshark.exe --video-report > r.txt 2>&1; sed "s|^|[--] |" r.txt
+        run: for i in 1 2 3; do target/fast/fastshark.exe --self-test 2>&1 | grep -a "vissza\|H.264\|fastshark:"; date; done; target/fast/fastshark.exe --video-report > r.txt 2>&1; sed "s|^|[--] |" r.txt

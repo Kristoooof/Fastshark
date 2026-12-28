@@ -758,7 +758,7 @@ fn are_right(all: &[(i64, Picture)], size: (u32, u32)) -> usize {
 fn there_and_back(trial: &Trial, kind: Codec, size: (u32, u32), count: usize) -> Result<usize, String> {
     use hard::{Coder, Machine};
     let at = |step: &'static str| move |_: Broken| step.to_string();
-    let mut maker = trial.make(20, kind, size).ok_or_else(|| trial.desk.why())?;
+    let mut maker = trial.make(20, kind, size).ok_or_else(|| format!("a kódoló nem nyílik, {}", trial.desk.why()))?;
     let mut all = Vec::new();
     for i in 0..count {
         let new = maker.encode(i as i64 * 1000, &picture(size, i), i == count / 2);
@@ -766,7 +766,7 @@ fn there_and_back(trial: &Trial, kind: Codec, size: (u32, u32), count: usize) ->
     }
     all.extend(maker.finish().map_err(at("a kódolás végén"))?);
     let (mut out, mut text) = (Vec::new(), None);
-    let mut line = trial.open(21, kind, size).ok_or_else(|| trial.desk.why())?;
+    let mut line = trial.open(21, kind, size).ok_or_else(|| format!("a dekóder nem nyílik, {}", trial.desk.why()))?;
     for (i, p) in all.iter().enumerate() {
         if kind == Codec::H264 && !p.setup.is_empty() && text.is_none() {
             text = NalText::new(&p.setup).ok();
@@ -825,10 +825,15 @@ pub fn try_out(check: &mut impl FnMut(&str, bool)) -> String {
     check("a videók külön folyamatban is jók", right == samples.len() && right > 20);
     let trial = Trial::new(true);
     for (kind, name) in [(Codec::Vp9, "VP9"), (Codec::H264, "H.264")] {
+        let start = std::time::Instant::now();
         match there_and_back(&trial, kind, size, 24) {
             Ok(n) => check(&format!("oda-vissza kódolva is jók ({name})"), n == 24),
             Err(why) => {
-                println!("[--]   {name}: ezen a rendszeren nem próbálható ({why}: {})", trial.desk.why());
+                let (took, walls) = (start.elapsed().as_millis(), WALL.load(Ordering::Relaxed));
+                println!(
+                    "[--]   {name}: ezen a rendszeren nem próbálható ({why}: {}), {took} ms, {walls}. fal",
+                    trial.desk.why()
+                );
                 // The same without the walls tells whether they are to blame.
                 let free = coding(kind, size, (4_000_000, 30), true).map(|c| c.name());
                 println!("[--]   {name}, elzárás nélkül: kódol: {free:?}");
