@@ -5,6 +5,7 @@
 //! process says about itself: which site it is for was decided when it was
 //! started, and every request is held against that.
 
+use crate::film::{self, Desk};
 use crate::frames::Arrival;
 use crate::os;
 use crate::proto::{
@@ -115,6 +116,7 @@ pub struct Site {
     origins: Mutex<HashSet<String>>,
     /// Bytes from WebSockets that it has not read yet.
     queued: Arc<AtomicUsize>,
+    films: OnceLock<Arc<Desk>>,
 }
 
 impl Site {
@@ -130,6 +132,17 @@ impl Site {
             self.send(say(h));
         }
         handle.is_some()
+    }
+
+    /// The same for those who say it themselves.
+    fn share(&self, m: &os::Memory, say: &mut dyn FnMut(u64)) {
+        let child = lock(&self.child);
+        child.share(m).into_iter().for_each(say);
+    }
+
+    /// The process that helps with films, and who does the work there.
+    pub fn film(&self) -> Option<(u32, String)> {
+        self.films.get()?.at_work()
     }
 
     pub fn tab(&self, tab: u64, input: TabInput) {
@@ -270,6 +283,11 @@ impl Sites {
         }
     }
 
+    fn has_films(&self) -> bool {
+        let (on, soft) = film::mode();
+        on && (soft || !self.settings.patient)
+    }
+
     /// The process for a page, started if needed.
     pub fn get(&self, url: &Url, tab: u64) -> Result<Arc<Site>, String> {
         self.get_for(url, tab, None)
@@ -303,7 +321,7 @@ impl Sites {
 
     fn start(&self, key: String, guest: Option<Guest>) -> std::io::Result<Arc<Site>> {
         let program = program()?;
-        let (child, from, mut to) = os::spawn(&program)?;
+        let (child, from, mut to) = os::spawn(&program, os::Role::Site)?;
         let (out, messages) = channel::<ToSite>();
         // Writing waits when the process is busy; the window must not.
         let queued = Arc::new(AtomicUsize::new(0));
@@ -326,6 +344,7 @@ impl Sites {
             console: self.settings.console,
             patient: self.settings.patient,
             screen: fastshark_engine::page::screen(),
+            films: self.has_films(),
         })));
         let site = Arc::new(Site {
             id: self.next.fetch_add(1, Ordering::Relaxed),
@@ -340,6 +359,7 @@ impl Sites {
             served: Mutex::default(),
             origins: Mutex::default(),
             queued,
+            films: OnceLock::new(),
         });
         let ear = Ear {
             currents: Currents::default(),
@@ -355,6 +375,7 @@ impl Sites {
             sound: OnceLock::new(),
             isolated: self.settings.isolate,
             patient: self.settings.patient,
+            films: self.has_films(),
         };
         std::thread::Builder::new().name("site-in".into()).stack_size(1 << 20).spawn(move || ear.listen(from))?;
         Ok(site)
@@ -426,11 +447,12 @@ impl Sites {
     /// Bytes used by the browser and all its processes.
     pub fn memory(&self) -> usize {
         let own = os::memory_of(std::process::id()).unwrap_or(0);
-        own + self.live().iter().filter_map(|s| os::memory_of(s.process())).sum::<usize>()
+        let of = |s: &Arc<Site>| [Some(s.process()), s.film().map(|f| f.0)];
+        own + self.live().iter().flat_map(of).flatten().filter_map(os::memory_of).sum::<usize>()
     }
 }
 
-fn program() -> std::io::Result<PathBuf> {
+pub fn program() -> std::io::Result<PathBuf> {
     // A program that was replaced by an update must not be mixed with this one.
     if cfg!(target_os = "linux") { Ok("/proc/self/exe".into()) } else { std::env::current_exe() }
 }
@@ -486,6 +508,7 @@ struct Ear {
     patient: bool,
     /// Each tab has its own process.
     isolated: bool,
+    films: bool,
 }
 
 impl Ear {
@@ -503,6 +526,8 @@ impl Ear {
                 ToBrowser::Call { id, call } => self.call(&site, id, call),
                 ToBrowser::Socket { id, action } => self.socket(&site, id, action),
                 ToBrowser::Speech { id, action } => self.speech(&site, id, action),
+                ToBrowser::Film { id, action } if self.films => self.film(&site).act(id, action),
+                ToBrowser::Film { .. } => {}
                 ToBrowser::Took { id, bytes } => {
                     let current = lock(&self.currents).get(&id).cloned();
                     match (current, bytes) {
@@ -723,6 +748,23 @@ impl Ear {
         if let Some(l) = all.get(&id) {
             l.act(act);
         }
+    }
+
+    fn film<'s>(&self, site: &'s Arc<Site>) -> &'s Arc<Desk> {
+        site.films.get_or_init(|| {
+            let (one, other) = (Arc::downgrade(site), Arc::downgrade(site));
+            let tell = move |id, event| {
+                if let Some(s) = one.upgrade() {
+                    s.send(ToSite::Film { id, event });
+                }
+            };
+            let share = move |m: &os::Memory, say: &mut dyn FnMut(u64)| {
+                if let Some(s) = other.upgrade() {
+                    s.share(m, say);
+                }
+            };
+            Desk::new(Box::new(tell), Box::new(share), film::mode().1)
+        })
     }
 
     fn speech(&self, site: &Arc<Site>, id: u64, action: Option<speech::Action>) {

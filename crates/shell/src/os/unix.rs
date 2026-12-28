@@ -1,4 +1,4 @@
-use super::{Reader, SITE_PROCESS, Writer};
+use super::{Reader, Role, Writer};
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::{mm, net};
 use std::fs::File;
@@ -69,6 +69,11 @@ impl Memory {
         Memory::map(f, bytes)
     }
 
+    /// The same memory a second time, for tries within one process.
+    pub fn twin(&self) -> Option<Memory> {
+        Memory::map(self.file.try_clone().ok()?, self.bytes)
+    }
+
     fn map(file: OwnedFd, bytes: usize) -> Option<Memory> {
         let access = mm::ProtFlags::READ | mm::ProtFlags::WRITE;
         // SAFETY: a new mapping at a place that the system chooses.
@@ -82,6 +87,29 @@ impl Memory {
         // SAFETY: inside of the mapping. The other side may write at the same
         // time; then a picture is torn, but any bits are a valid number.
         unsafe { std::ptr::copy_nonoverlapping(self.at.add(at).cast_const(), to.as_mut_ptr(), to.len()) }
+    }
+
+    /// Copies bytes from position `at`, as far as there are any.
+    pub fn read_bytes(&self, at: usize, to: &mut Vec<u8>, n: usize) {
+        to.clear();
+        if at.checked_add(n).is_none_or(|end| end > self.bytes) {
+            return;
+        }
+        to.reserve(n);
+        // SAFETY: inside of the view, and there is room for so many. The other
+        // side may write at the same time; any bits are a valid number.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.at.cast::<u8>().add(at).cast_const(), to.as_mut_ptr(), n);
+            to.set_len(n);
+        }
+    }
+
+    /// The other way round.
+    pub fn write_bytes(&mut self, at: usize, from: &[u8]) {
+        if at.checked_add(from.len()).is_some_and(|end| end <= self.bytes) {
+            // SAFETY: inside of the view, which this side may write to.
+            unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), self.at.cast::<u8>().add(at), from.len()) }
+        }
     }
 
     /// Numbers that both sides may change at any time.
@@ -112,10 +140,10 @@ pub struct Child {
     side: UnixStream,
 }
 
-pub fn spawn(program: &Path) -> Result<(Child, Reader, Writer)> {
+pub fn spawn(program: &Path, role: Role) -> Result<(Child, Reader, Writer)> {
     let (ours, theirs) = UnixStream::pair()?;
     let mut process = Command::new(program)
-        .arg(SITE_PROCESS)
+        .arg(role.argument())
         .env_clear()
         // For those who work on this: `FASTSHARK_JIT_HOT` and the like.
         .envs(std::env::vars_os().filter(|v| v.0.as_encoded_bytes().starts_with(b"FASTSHARK_")))

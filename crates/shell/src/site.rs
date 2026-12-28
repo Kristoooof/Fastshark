@@ -2,6 +2,7 @@
 //! runs their scripts and draws the visible one. It has no window, network or
 //! files of its own; see `proto` for how it asks for things.
 
+use crate::film;
 use crate::freeze;
 use crate::glide::{self, Glide};
 use crate::os;
@@ -21,6 +22,7 @@ use fastshark_engine::layout::changes::{difference, place_of, scrolled};
 use fastshark_engine::layout::{Scrolls, image_source, left_of};
 use fastshark_engine::media::file::Piece;
 use fastshark_engine::media::sound::{Device, Frame, Mixer, Speaker};
+use fastshark_engine::media::{Codec, hard};
 use fastshark_engine::net::{self, Fetch, Fetched, Flow, Request, Response, STOPPED};
 use fastshark_engine::page::Foreseen;
 use fastshark_engine::paint::{self, Canvas, Ground, Mark, Painter, Parts, Rect};
@@ -74,6 +76,8 @@ struct Client {
     sockets: Mutex<HashMap<u64, Listener>>,
     /// Pages that let something be read aloud.
     speakers: Mutex<HashMap<u64, speech::Tell>>,
+    /// Films that the graphics card helps with, and how much memory each has.
+    films: Mutex<HashMap<u64, (Sender<film::Heard>, usize)>>,
     cookies: Mutex<Cookies>,
     /// What pages have stored, for good and by tab.
     stored: Mutex<HashMap<Option<u64>, Arc<Mirror>>>,
@@ -125,6 +129,38 @@ impl Client {
         if let Some(l) = self.sockets.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
             (l.tell)(e);
         }
+    }
+
+    fn filmed(&self, id: u64, e: film::Event) {
+        let all = self.films.lock().unwrap_or_else(PoisonError::into_inner);
+        // On some systems it has to be taken, whoever wants it.
+        let memory =
+            |size| if let film::Event::Ready { handle, .. } = e { os::Memory::open(handle, size) } else { None };
+        let Some((f, size)) = all.get(&id) else { return drop(memory(0)) };
+        let is_memory = matches!(e, film::Event::Ready { .. });
+        let _ = f.send(if is_memory { film::Heard::Memory(memory(*size)) } else { film::Heard::Event(e) });
+    }
+
+    /// Asks for help with a film.
+    fn film(self: &Arc<Self>, kind: Codec, size: (u32, u32)) -> Option<Box<dyn hard::Machine>> {
+        if !film::is_sane(size.0, size.1) {
+            return None;
+        }
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = channel();
+        self.films.lock().unwrap_or_else(PoisonError::into_inner).insert(id, (tx, film::shared_size(size.0, size.1)));
+        let client = self.clone();
+        let send = move |action: Option<film::Action>| {
+            if action.is_none() {
+                client.films.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            }
+            client.send(&ToBrowser::Film { id, action });
+        };
+        let r = film::Remote::open(kind, size, Box::new(send), rx);
+        if r.is_none() {
+            self.films.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+        }
+        Some(Box::new(r?))
     }
 
     fn spoken(&self, id: u64, e: speech::Event) {
@@ -580,6 +616,7 @@ pub fn main() -> ExitCode {
         next: AtomicU64::new(1),
         sockets: Mutex::default(),
         speakers: Mutex::default(),
+        films: Mutex::default(),
         cookies: Mutex::default(),
         stored: Mutex::default(),
         speaker: Speakers::default(),
@@ -589,6 +626,10 @@ pub fn main() -> ExitCode {
     let line = client.clone();
     let _ = worker::OUTSIDE.set(Box::new(move |port, p| line.send(&ToBrowser::Port { port, parcel: mail_of(p) })));
     let _ = fastshark_engine::RELEASE.set(os::release_memory);
+    if hello.films {
+        let line = client.clone();
+        let _ = hard::MACHINES.set(Box::new(move |kind, size| line.film(kind, size)));
+    }
     let line = client.clone();
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
@@ -617,6 +658,10 @@ pub fn main() -> ExitCode {
             Ok(ToSite::Reply { id, answer }) => client.answered(id, answer),
             Ok(ToSite::Socket { id, event }) => client.heard(id, event),
             Ok(ToSite::Speech { id, event }) => client.spoken(id, event),
+            // Elsewhere memory has to be taken in the order in which it came.
+            Ok(ToSite::Film { id, event }) if cfg!(windows) || !matches!(event, film::Event::Ready { .. }) => {
+                client.filmed(id, event);
+            }
             Ok(ToSite::Cookies) => client.cookies_changed(),
             Ok(ToSite::Screen(size)) => fastshark_engine::page::set_screen(size),
             Ok(ToSite::Cleared) => client.stored().values().for_each(|m| m.forget()),
@@ -818,6 +863,7 @@ impl Site {
                 let worked = try_escape(&self.client, &file, &address, &other);
                 self.client.send(&ToBrowser::Escaped(worked));
             }
+            ToSite::Film { id, event } => self.client.filmed(id, event),
             ToSite::Hello(_)
             | ToSite::Reply { .. }
             | ToSite::Socket { .. }

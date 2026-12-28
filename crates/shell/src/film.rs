@@ -1,0 +1,860 @@
+//! Films with the help of the graphics card. Its driver is large, was not
+//! written for hostile files and needs more rights than a site may have, so it
+//! only runs in a process of its own: one for each site that shows a film.
+//!
+//! The site sends samples to the browser, which hands them on. Pictures come
+//! back in memory that all three see. Neither the site nor that process is
+//! trusted: what one says is checked before the other hears it, and memory only
+//! ever holds the pictures of one film of one site.
+
+use crate::os::{self, Role};
+use crate::wire;
+use crate::wire::Blob;
+use fastshark_engine::media::codec::{MAX_PIXELS, Picture};
+use fastshark_engine::media::{Broken, Codec, hard};
+use std::collections::{HashMap, VecDeque};
+use std::io::BufReader;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+/// Pictures of a film that are on their way at the same time.
+const SLOTS: usize = 3;
+/// Films of one site at the same time.
+const MAX_FILMS: usize = 8;
+/// Longest sample, or packet of an encoder.
+const MAX_SAMPLE: usize = 16 << 20;
+/// Samples that nobody has worked on yet.
+const MAX_WAITING: usize = 16;
+/// The process ends when there was no film for so long.
+const REST: Duration = Duration::from_secs(20);
+/// It is not started again after so many mistakes.
+const MAX_FAILURES: u32 = 3;
+/// A site does not wait longer than this for an answer.
+const PATIENCE: Duration = Duration::from_secs(4);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a site wants.
+#[derive(Debug)]
+pub enum Action {
+    /// See [`number`] for the codec.
+    Open {
+        codec: u8,
+        width: u32,
+        height: u32,
+    },
+    Sample {
+        pts: i64,
+        data: Blob,
+    },
+    /// The picture in this slot has been copied.
+    Free(u8),
+    /// All pictures that are still in there.
+    Drain,
+    Reset,
+}
+wire!(enum Action { Open { codec, width, height }, Sample { pts, data }, Free(s), Drain, Reset });
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// The memory as the site can open it, and who does the work.
+    Ready {
+        handle: u64,
+        name: String,
+    },
+    Refused,
+    Picture {
+        slot: u8,
+        pts: i64,
+        width: u32,
+        height: u32,
+    },
+    /// A sample, `Drain` or `Reset` is dealt with.
+    Done,
+    /// Nothing more will come.
+    Failed,
+}
+wire!(enum Event { Ready { handle, name }, Refused, Picture { slot, pts, width, height }, Done, Failed });
+
+/// From the browser to the process of the film.
+#[derive(Debug)]
+enum ToFilm {
+    /// `soft`: also without a graphics card, for tests.
+    Open {
+        id: u64,
+        codec: u8,
+        width: u32,
+        height: u32,
+        soft: bool,
+        handle: u64,
+    },
+    Do(u64, Action),
+    Close(u64),
+}
+wire!(enum ToFilm { Open { id, codec, width, height, soft, handle }, Do(id, action), Close(id) });
+
+#[derive(Debug)]
+enum FromFilm {
+    Confined(bool),
+    Said(u64, Event),
+}
+wire!(
+    enum FromFilm {
+        Confined(yes),
+        Said(id, event),
+    }
+);
+
+pub fn number(c: Codec) -> Option<u8> {
+    match c {
+        Codec::H264 => Some(0),
+        Codec::Vp9 => Some(1),
+        Codec::Av1 => Some(2),
+        _ => None,
+    }
+}
+
+fn codec(n: u8) -> Option<Codec> {
+    [Codec::H264, Codec::Vp9, Codec::Av1].get(usize::from(n)).copied()
+}
+
+/// Bytes of the brightness and of one colour of a picture.
+fn parts(width: u32, height: u32) -> (usize, usize) {
+    let (w, h) = (width as usize, height as usize);
+    (w * h, w.div_ceil(2) * h.div_ceil(2))
+}
+
+fn slot_size(width: u32, height: u32) -> usize {
+    let (y, c) = parts(width, height);
+    (y + 2 * c).next_multiple_of(64)
+}
+
+/// Whether there can be a film of this size.
+pub fn is_sane(width: u32, height: u32) -> bool {
+    let sides = 16..=8192;
+    sides.contains(&width) && sides.contains(&height) && width as usize * height as usize <= MAX_PIXELS
+}
+
+/// Whether films may get help here, and whether our own decoder may play the
+/// part of the graphics card, to try the way there: `FASTSHARK_FILM=1`.
+pub fn mode() -> (bool, bool) {
+    let soft = std::env::var_os("FASTSHARK_FILM").is_some_and(|v| v == "1");
+    (cfg!(windows) || soft, soft)
+}
+
+// ---- In the browser ----
+
+type Tell = Box<dyn Fn(u64, Event) + Send + Sync>;
+type Share = Box<dyn Fn(&os::Memory, &mut dyn FnMut(u64)) + Send + Sync>;
+
+struct Film {
+    codec: u8,
+    size: (u32, u32),
+    memory: os::Memory,
+    waiting: usize,
+    /// Slots with a picture that the site has not copied yet.
+    full: [bool; SLOTS],
+}
+
+struct Process {
+    number: u32,
+    child: os::Child,
+    out: Sender<ToFilm>,
+}
+
+#[derive(Default)]
+struct State {
+    process: Option<Process>,
+    started: u32,
+    failures: u32,
+    /// Codecs that the machine does not know.
+    unknown: Vec<u8>,
+    films: HashMap<u64, Film>,
+    /// Counts up whenever a film ends, for the one who waits for silence.
+    ends: u64,
+    /// Who does the work, for the page about memory.
+    name: Option<String>,
+}
+
+/// The films of one site.
+pub struct Desk {
+    state: Mutex<State>,
+    /// To the site.
+    tell: Tell,
+    /// Shares memory with the site and lets the caller say so.
+    share: Share,
+    soft: bool,
+    unconfined: AtomicBool,
+}
+
+impl Desk {
+    pub fn new(tell: Tell, share: Share, soft: bool) -> Arc<Desk> {
+        Arc::new(Desk { state: Mutex::default(), tell, share, soft, unconfined: AtomicBool::new(false) })
+    }
+
+    /// The process and who does the work in it.
+    pub fn at_work(&self) -> Option<(u32, String)> {
+        let s = lock(&self.state);
+        Some((s.process.as_ref()?.child.id(), s.name.clone().unwrap_or_default()))
+    }
+
+    fn kill(&self) {
+        lock(&self.state).process.iter_mut().for_each(|p| p.child.kill());
+    }
+
+    /// Something that a site asks for. Without an action, the film is over.
+    pub fn act(self: &Arc<Desk>, id: u64, action: Option<Action>) {
+        let mut s = lock(&self.state);
+        let Some(action) = action else {
+            self.close(&mut s, id);
+            return;
+        };
+        if let Action::Open { codec, width, height } = action {
+            if s.films.contains_key(&id) || self.open(&mut s, id, codec, width, height).is_none() {
+                (self.tell)(id, Event::Refused);
+            }
+            return;
+        }
+        let Some(f) = s.films.get_mut(&id) else { return };
+        let is_good = match &action {
+            Action::Sample { data, .. } => {
+                f.waiting += 1;
+                data.0.len() <= MAX_SAMPLE
+            }
+            Action::Drain | Action::Reset => {
+                f.waiting += 1;
+                true
+            }
+            // Twice would let the other side write into what is still read.
+            Action::Free(i) => f.full.get_mut(usize::from(*i)).is_some_and(std::mem::take),
+            Action::Open { .. } => false,
+        };
+        if !is_good || f.waiting > MAX_WAITING {
+            self.close(&mut s, id);
+            (self.tell)(id, Event::Failed);
+            return;
+        }
+        if let Some(p) = &s.process {
+            let _ = p.out.send(ToFilm::Do(id, action));
+        }
+    }
+
+    fn open(self: &Arc<Desk>, s: &mut State, id: u64, codec: u8, width: u32, height: u32) -> Option<()> {
+        self::codec(codec)?;
+        if !is_sane(width, height)
+            || s.films.len() >= MAX_FILMS
+            || s.failures >= MAX_FAILURES
+            || s.unknown.contains(&codec)
+        {
+            return None;
+        }
+        if s.process.is_none() {
+            s.started += 1;
+            s.process = self.start(s.started);
+            s.failures += u32::from(s.process.is_none());
+        }
+        let p = s.process.as_ref()?;
+        let memory = os::Memory::both(slot_size(width, height) * SLOTS)?;
+        let handle = p.child.share(&memory)?;
+        p.out.send(ToFilm::Open { id, codec, width, height, soft: self.soft, handle }).ok()?;
+        s.films.insert(id, Film { codec, size: (width, height), memory, waiting: 0, full: [false; SLOTS] });
+        Some(())
+    }
+
+    fn close(self: &Arc<Desk>, s: &mut State, id: u64) {
+        if s.films.remove(&id).is_none() {
+            return;
+        }
+        if let Some(p) = &s.process {
+            let _ = p.out.send(ToFilm::Close(id));
+        }
+        if !s.films.is_empty() {
+            return;
+        }
+        s.ends += 1;
+        let (desk, ends) = (Arc::downgrade(self), s.ends);
+        let wait = move || {
+            std::thread::sleep(REST);
+            if let Some(d) = desk.upgrade() {
+                let mut s = lock(&d.state);
+                if s.ends == ends && s.films.is_empty() {
+                    s.process = None;
+                }
+            }
+        };
+        let _ = std::thread::Builder::new().name("film-rest".into()).stack_size(64 << 10).spawn(wait);
+    }
+
+    fn start(self: &Arc<Desk>, number: u32) -> Option<Process> {
+        let program = crate::sites::program().ok()?;
+        let (child, from, mut to) = os::spawn(&program, Role::Film)
+            .inspect_err(|e| eprintln!("fastshark: a videók folyamata nem indítható el: {e}"))
+            .ok()?;
+        let (out, messages) = channel::<ToFilm>();
+        let write = move || {
+            for m in messages {
+                if wire::write(&mut to, &m).is_err() {
+                    return;
+                }
+            }
+        };
+        let thread = |name: &str| std::thread::Builder::new().name(name.into()).stack_size(256 << 10);
+        thread("film-out").spawn(write).ok()?;
+        let desk = Arc::downgrade(self);
+        let read = move || {
+            let mut from = BufReader::with_capacity(4 << 10, from);
+            while let Ok(m) = wire::read_up_to::<FromFilm>(&mut from, 1 << 16) {
+                let Some(d) = desk.upgrade() else { return };
+                match m {
+                    FromFilm::Confined(yes) => d.unconfined.store(!yes, Ordering::Relaxed),
+                    FromFilm::Said(id, e) => d.heard(number, id, e),
+                }
+            }
+            if let Some(d) = desk.upgrade() {
+                d.gone(number);
+            }
+        };
+        thread("film-in").spawn(read).ok()?;
+        Some(Process { number, child, out })
+    }
+
+    /// Whether the walls around the process hold.
+    pub fn is_confined(&self) -> bool {
+        !self.unconfined.load(Ordering::Relaxed)
+    }
+
+    fn heard(self: &Arc<Desk>, number: u32, id: u64, e: Event) {
+        let mut s = lock(&self.state);
+        if s.process.as_ref().is_none_or(|p| p.number != number) {
+            return;
+        }
+        let Some(f) = s.films.get_mut(&id) else { return };
+        let (w, h) = f.size;
+        match e {
+            Event::Ready { name, .. } => {
+                (self.share)(&f.memory, &mut |handle| (self.tell)(id, Event::Ready { handle, name: String::new() }));
+                s.name = Some(name.chars().filter(|c| !c.is_control()).take(80).collect());
+            }
+            Event::Picture { slot, width, height, .. } => {
+                let is_free = f.full.get_mut(usize::from(slot)).is_some_and(|full| !std::mem::replace(full, true));
+                if is_free && (1..=w).contains(&width) && (1..=h).contains(&height) {
+                    (self.tell)(id, e);
+                } else {
+                    self.close(&mut s, id);
+                    (self.tell)(id, Event::Failed);
+                }
+            }
+            Event::Done => {
+                f.waiting = f.waiting.saturating_sub(1);
+                (self.tell)(id, e);
+            }
+            Event::Refused | Event::Failed => {
+                if e == Event::Refused {
+                    let codec = f.codec;
+                    s.unknown.push(codec);
+                }
+                self.close(&mut s, id);
+                (self.tell)(id, e);
+            }
+        }
+    }
+
+    /// The process has ended, and nobody asked it to.
+    fn gone(&self, number: u32) {
+        let mut s = lock(&self.state);
+        if s.process.as_ref().is_none_or(|p| p.number != number) {
+            return;
+        }
+        s.process = None;
+        s.failures += 1;
+        for id in std::mem::take(&mut s.films).into_keys() {
+            (self.tell)(id, Event::Failed);
+        }
+    }
+}
+
+// ---- In the process of a site ----
+
+/// A film that somebody else takes apart.
+pub struct Remote {
+    /// To the browser. Nothing means the end.
+    send: Box<dyn Fn(Option<Action>) + Send>,
+    events: Receiver<Heard>,
+    memory: os::Memory,
+    size: (u32, u32),
+    waiting: usize,
+}
+
+/// `Ready` comes with the memory itself.
+pub enum Heard {
+    Memory(Option<os::Memory>),
+    Event(Event),
+}
+
+/// Bytes that a film of this size shares.
+pub fn shared_size(width: u32, height: u32) -> usize {
+    slot_size(width, height) * SLOTS
+}
+
+impl Remote {
+    pub fn open(
+        kind: Codec,
+        (width, height): (u32, u32),
+        send: Box<dyn Fn(Option<Action>) + Send>,
+        events: Receiver<Heard>,
+    ) -> Option<Remote> {
+        let codec = number(kind).filter(|_| is_sane(width, height))?;
+        send(Some(Action::Open { codec, width, height }));
+        match events.recv_timeout(PATIENCE) {
+            Ok(Heard::Memory(Some(memory))) => Some(Remote { send, events, memory, size: (width, height), waiting: 0 }),
+            _ => {
+                send(None);
+                None
+            }
+        }
+    }
+
+    /// Deals with what has come, and waits until no more than `left` things
+    /// are under way.
+    fn listen(&mut self, left: usize, out: &mut Vec<(i64, Picture)>) -> Result<(), Broken> {
+        loop {
+            let e = if self.waiting > left {
+                self.events.recv_timeout(PATIENCE).map_err(|_| Broken)?
+            } else {
+                let Ok(e) = self.events.try_recv() else { return Ok(()) };
+                e
+            };
+            match e {
+                Heard::Event(Event::Picture { slot, pts, width, height }) => {
+                    let p = self.copy(slot, width, height).ok_or(Broken)?;
+                    (self.send)(Some(Action::Free(slot)));
+                    out.push((pts, p));
+                }
+                Heard::Event(Event::Done) => self.waiting = self.waiting.saturating_sub(1),
+                _ => return Err(Broken),
+            }
+        }
+    }
+
+    fn copy(&self, slot: u8, width: u32, height: u32) -> Option<Picture> {
+        let (w, h) = self.size;
+        if usize::from(slot) >= SLOTS || width == 0 || height == 0 || width > w || height > h {
+            return None;
+        }
+        let at = usize::from(slot) * slot_size(w, h);
+        let (y, c) = parts(width, height);
+        let mut planes = [Vec::new(), Vec::new(), Vec::new()];
+        for (p, (from, n)) in planes.iter_mut().zip([(0, y), (y, c), (y + c, c)]) {
+            self.memory.read_bytes(at + from, p, n);
+            if p.len() != n {
+                return None;
+            }
+        }
+        let (width, height) = (width as usize, height as usize);
+        let half = width.div_ceil(2);
+        Some(Picture { width, height, planes, strides: [width, half, half], shared: (1, 1), ..Picture::default() })
+    }
+
+    fn ask(&mut self, a: Action) {
+        self.waiting += 1;
+        (self.send)(Some(a));
+    }
+}
+
+impl hard::Machine for Remote {
+    fn decode(&mut self, pts: i64, data: Vec<u8>, out: &mut Vec<(i64, Picture)>) -> Result<(), Broken> {
+        if data.len() > MAX_SAMPLE {
+            return Err(Broken);
+        }
+        self.ask(Action::Sample { pts, data: Blob(data) });
+        // One is being decoded, and the next one waits for it.
+        self.listen(2, out)
+    }
+
+    fn finish(&mut self, out: &mut Vec<(i64, Picture)>) -> Result<(), Broken> {
+        self.ask(Action::Drain);
+        self.listen(0, out)
+    }
+
+    fn reset(&mut self) {
+        self.ask(Action::Reset);
+        // If that fails, so will the next sample.
+        let _ = self.listen(0, &mut Vec::new());
+    }
+}
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        (self.send)(None);
+    }
+}
+
+// ---- Trying it ----
+
+/// A site and a browser in one, with one film.
+struct Trial {
+    desk: Arc<Desk>,
+    lines: Arc<Mutex<HashMap<u64, Sender<Heard>>>>,
+}
+
+impl Trial {
+    fn new(soft: bool) -> Trial {
+        let lines = Arc::new(Mutex::new(HashMap::<u64, Sender<Heard>>::new()));
+        let twins = Arc::new(Mutex::new(None));
+        let (all, twin, keep) = (lines.clone(), twins.clone(), twins);
+        let tell = move |id, e| {
+            let h = if let Event::Ready { .. } = e { Heard::Memory(lock(&twin).take()) } else { Heard::Event(e) };
+            if let Some(l) = lock(&all).get(&id) {
+                let _ = l.send(h);
+            }
+        };
+        let share = move |m: &os::Memory, say: &mut dyn FnMut(u64)| {
+            *lock(&keep) = m.twin();
+            say(0);
+        };
+        Trial { desk: Desk::new(Box::new(tell), Box::new(share), soft), lines }
+    }
+
+    fn open(&self, id: u64, kind: Codec, size: (u32, u32)) -> Option<Remote> {
+        let (tx, rx) = channel();
+        lock(&self.lines).insert(id, tx);
+        let desk = self.desk.clone();
+        Remote::open(kind, size, Box::new(move |a| desk.act(id, a)), rx)
+    }
+}
+
+/// A short film: each picture has a brightness of its own.
+fn film(size: (u32, u32), count: usize) -> Option<Vec<Vec<u8>>> {
+    use fastshark_engine::media::encode::{Planes, VideoEncoder};
+    let (w, h) = (size.0 as usize, size.1 as usize);
+    let mut e = VideoEncoder::new(4e6, 30.0, true).ok()?;
+    let one = |i: usize| {
+        let mut data = vec![shade(i); Planes::size(w, h)];
+        data[w * h..].fill(100);
+        e.encode(i as i64, &Planes { width: w, height: h, data }, false).ok()
+    };
+    Some((0..count).filter_map(one).flatten().map(|p| p.data).collect())
+}
+
+fn shade(i: usize) -> u8 {
+    40 + (i * 23 % 160) as u8
+}
+
+/// Tries the way to the process for films and back. `check` hears what should
+/// be so, and the answer is what the machine of the user can do.
+pub fn try_out(check: &mut impl FnMut(&str, bool)) -> String {
+    use hard::Machine;
+    let size = (640, 360);
+    let samples = film(size, 24).unwrap_or_default();
+    let trial = Trial::new(true);
+    let mut right = 0;
+    let mut out = Vec::new();
+    if let Some(mut r) = trial.open(1, Codec::Vp9, size) {
+        for (i, s) in samples.iter().enumerate() {
+            if r.decode(i as i64, s.clone(), &mut out).is_err() {
+                break;
+            }
+        }
+        let _ = r.finish(&mut out);
+        let is_right = |(i, (pts, p)): (usize, &(i64, Picture))| {
+            let near = |v: u8, o: u8| v.abs_diff(o) < 5;
+            let middle = p.planes[0].get(180 * 640 + 320).copied().unwrap_or_default();
+            *pts == i as i64
+                && (p.width, p.height) == (640, 360)
+                && near(middle, shade(i))
+                && near(p.planes[1][99], 100)
+        };
+        right = out.iter().enumerate().filter(|p| is_right(*p)).count();
+        // Whatever a site sends, only its own film may stop.
+        let mut nonsense = trial.open(2, Codec::Vp9, size);
+        for i in 0..20u8 {
+            let bytes: Vec<u8> = (0..999u32).map(|k| (k * 7919 >> (i % 9)) as u8 ^ i).collect();
+            if nonsense.as_mut().is_some_and(|n| n.decode(0, bytes, &mut Vec::new()).is_err()) {
+                nonsense = None;
+            }
+        }
+        r.reset();
+        let again = samples.first().is_some_and(|s| r.decode(7, s.clone(), &mut out).is_ok());
+        let again = again && r.finish(&mut out).is_ok() && out.last().is_some_and(|p| p.0 == 7);
+        check("egy hibás videó mellett a másik megy tovább", again);
+        trial.desk.kill();
+        let _ = r.decode(8, Vec::new(), &mut out);
+        let ends = r.decode(8, Vec::new(), &mut out).is_err() || r.finish(&mut out).is_err();
+        check("a videófolyamat összeomlását a lejátszó észreveszi", ends);
+    }
+    check("a videók külön folyamatban is jók", right == samples.len() && right > 20);
+    if os::CONFINES {
+        check("és az is el van zárva", trial.desk.is_confined());
+    }
+    what_it_can()
+}
+
+/// What the graphics card of the machine does.
+pub fn what_it_can() -> String {
+    use hard::Machine;
+    let size = (1920, 1080);
+    let trial = Trial::new(false);
+    let known: Vec<&str> = [(Codec::H264, "H.264"), (Codec::Vp9, "VP9"), (Codec::Av1, "AV1")]
+        .into_iter()
+        .zip(1..)
+        .filter_map(|((k, name), id)| trial.open(id, k, size).map(|_| name))
+        .collect();
+    let Some((_, name)) = trial.desk.at_work().filter(|_| !known.is_empty()) else {
+        return "hardveres videó: ezen a gépen nincs".into();
+    };
+    let mut said = format!("hardveres videó: {name}: {}", known.join(", "));
+    if let (Some(mut r), Some(samples)) = (trial.open(9, Codec::Vp9, size), film(size, 30)) {
+        let (start, mut out) = (std::time::Instant::now(), Vec::new());
+        let ok = samples.iter().zip(0..).all(|(s, i)| r.decode(i, s.clone(), &mut out).is_ok());
+        if ok && r.finish(&mut out).is_ok() && !out.is_empty() {
+            let each = start.elapsed().as_secs_f64() * 1000.0 / out.len() as f64;
+            said += &format!(" (VP9, 1080p: {each:.1} ms képenként)");
+        }
+    }
+    said
+}
+
+// ---- In the process of the films ----
+
+/// A picture where the decoder has it.
+pub enum Raw<'r> {
+    /// Brightness and colours in planes, and the bytes from row to row.
+    Planes([&'r [u8]; 3], [usize; 3]),
+    /// Both colours by turns in one plane. `wide`: two bytes for each number.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Pairs { bright: &'r [u8], colors: &'r [u8], stride: usize, wide: bool },
+}
+
+/// Where a backend leaves its pictures: with the time, width and height.
+/// `false` if nobody wants any more.
+pub type Show<'s> = dyn FnMut(i64, u32, u32, Raw) -> bool + 's;
+
+/// What decodes in there.
+pub trait Backend {
+    fn name(&self) -> String;
+    fn push(&mut self, pts: i64, data: &[u8], show: &mut Show) -> Result<(), Broken>;
+    fn drain(&mut self, show: &mut Show) -> Result<(), Broken>;
+    fn reset(&mut self) -> Result<(), Broken>;
+}
+
+/// Our own decoder, so that the way there and back can be tried everywhere.
+struct Own(fastshark_engine::media::codec::VideoDecoder);
+
+impl Own {
+    fn open(kind: Codec, size: (u32, u32)) -> Option<Box<dyn Backend>> {
+        let (setup, colors) = Default::default();
+        let t = fastshark_engine::media::Track { id: 0, codec: kind, setup, size, shown: size, colors };
+        let d = fastshark_engine::media::codec::VideoDecoder::new(&t).ok()?;
+        Some(Box::new(Own(d)))
+    }
+}
+
+impl Backend for Own {
+    fn name(&self) -> String {
+        "saját".into()
+    }
+
+    fn push(&mut self, pts: i64, data: &[u8], show: &mut Show) -> Result<(), Broken> {
+        let s = fastshark_engine::media::Sample {
+            track: 0,
+            dts: pts,
+            pts,
+            duration: 0,
+            key: false,
+            data: data.to_vec().into(),
+        };
+        if let Some(p) = self.0.decode(&s)? {
+            let planes = p.planes.each_ref().map(|p| &p[..]);
+            show(pts, p.width as u32, p.height as u32, Raw::Planes(planes, p.strides));
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self, _: &mut Show) -> Result<(), Broken> {
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<(), Broken> {
+        self.0.reset();
+        Ok(())
+    }
+}
+
+fn backend(kind: Codec, size: (u32, u32), soft: bool) -> Option<Box<dyn Backend>> {
+    os::film_decoder(kind, size, soft).or_else(|| Own::open(kind, size).filter(|_| soft && kind != Codec::H264))
+}
+
+/// Writes a picture down in the form that sites expect. `None` if it is not
+/// whole.
+fn write_down(m: &mut os::Memory, at: usize, width: u32, height: u32, raw: &Raw) -> Option<()> {
+    let (w, h) = (width as usize, height as usize);
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let (y, c) = parts(width, height);
+    let row = |p: &'_ [u8], stride: usize, i: usize, n: usize| -> Option<std::ops::Range<usize>> {
+        let from = i.checked_mul(stride)?;
+        (from + n <= p.len()).then_some(from..from + n)
+    };
+    match raw {
+        Raw::Planes(planes, strides) => {
+            for ((p, s), (to, w, h)) in planes.iter().zip(strides).zip([(0, w, h), (y, cw, ch), (y + c, cw, ch)]) {
+                for i in 0..h {
+                    m.write_bytes(at + to + i * w, &p[row(p, *s, i, w)?]);
+                }
+            }
+        }
+        Raw::Pairs { bright, colors, stride, wide: false } => {
+            for i in 0..h {
+                m.write_bytes(at + i * w, &bright[row(bright, *stride, i, w)?]);
+            }
+            let (mut us, mut vs) = (vec![0; cw], vec![0; cw]);
+            for i in 0..ch {
+                let both = colors[row(colors, *stride, i, cw * 2)?].as_chunks::<2>().0;
+                for ((u, v), b) in us.iter_mut().zip(&mut vs).zip(both) {
+                    (*u, *v) = (b[0], b[1]);
+                }
+                m.write_bytes(at + y + i * cw, &us);
+                m.write_bytes(at + y + c + i * cw, &vs);
+            }
+        }
+        Raw::Pairs { bright, colors, stride, wide: true } => {
+            // Ten bits in the upper part of sixteen; the screen has eight.
+            let short = |b: [u8; 2]| ((u32::from(u16::from_le_bytes(b)) + 128) >> 8).min(255) as u8;
+            let mut line = vec![0; w];
+            for i in 0..h {
+                let from = bright[row(bright, *stride, i, w * 2)?].as_chunks::<2>().0;
+                line.iter_mut().zip(from).for_each(|(o, b)| *o = short(*b));
+                m.write_bytes(at + i * w, &line);
+            }
+            let (mut us, mut vs) = (vec![0; cw], vec![0; cw]);
+            for i in 0..ch {
+                let both = colors[row(colors, *stride, i, cw * 4)?].as_chunks::<4>().0;
+                for ((u, v), b) in us.iter_mut().zip(&mut vs).zip(both) {
+                    (*u, *v) = (short([b[0], b[1]]), short([b[2], b[3]]));
+                }
+                m.write_bytes(at + y + i * cw, &us);
+                m.write_bytes(at + y + c + i * cw, &vs);
+            }
+        }
+    }
+    Some(())
+}
+
+/// One film: a thread of its own.
+struct Work {
+    id: u64,
+    size: (u32, u32),
+    memory: os::Memory,
+    jobs: Receiver<Action>,
+    /// Those that came while a slot was needed.
+    late: VecDeque<Action>,
+    free: Vec<u8>,
+    out: Arc<Mutex<os::Writer>>,
+}
+
+impl Work {
+    fn say(&self, e: Event) {
+        if wire::write(&mut *lock(&self.out), &FromFilm::Said(self.id, e)).is_err() {
+            std::process::exit(0);
+        }
+    }
+
+    /// Hands a picture over. `false` if nobody wants it any more.
+    fn show(&mut self, pts: i64, width: u32, height: u32, raw: &Raw) -> bool {
+        if width == 0 || height == 0 || width > self.size.0 || height > self.size.1 {
+            return false;
+        }
+        let slot = loop {
+            if let Some(s) = self.free.pop() {
+                break s;
+            }
+            match self.jobs.recv() {
+                Ok(Action::Free(s)) => self.free.push(s),
+                Ok(a) => self.late.push_back(a),
+                Err(_) => return false,
+            }
+        };
+        let at = usize::from(slot) * slot_size(self.size.0, self.size.1);
+        if write_down(&mut self.memory, at, width, height, raw).is_none() {
+            return false;
+        }
+        self.say(Event::Picture { slot, pts, width, height });
+        true
+    }
+
+    fn run(mut self, kind: Codec, soft: bool) {
+        let Some(mut b) = backend(kind, self.size, soft) else { return self.say(Event::Refused) };
+        self.say(Event::Ready { handle: 0, name: b.name() });
+        loop {
+            let next = self.late.pop_front().or_else(|| self.jobs.recv().ok());
+            let Some(a) = next else { return };
+            let mut ok = true;
+            let mut show = |pts, w, h, raw: Raw| {
+                ok = ok && self.show(pts, w, h, &raw);
+                ok
+            };
+            let r = match a {
+                Action::Sample { pts, data } => b.push(pts, &data.0, &mut show),
+                Action::Drain => b.drain(&mut show),
+                Action::Reset => b.reset(),
+                Action::Free(s) => {
+                    self.free.push(s);
+                    continue;
+                }
+                Action::Open { .. } => Err(Broken),
+            };
+            if r.is_err() || !ok {
+                return self.say(Event::Failed);
+            }
+            self.say(Event::Done);
+        }
+    }
+}
+
+pub fn main() -> ExitCode {
+    let Ok((from, to)) = os::pipes() else { return ExitCode::FAILURE };
+    let out = Arc::new(Mutex::new(to));
+    if wire::write(&mut *lock(&out), &FromFilm::Confined(os::confine())).is_err() {
+        return ExitCode::FAILURE;
+    }
+    let mut from = BufReader::with_capacity(64 << 10, from);
+    let mut films: HashMap<u64, Sender<Action>> = HashMap::new();
+    while let Ok(m) = wire::read::<ToFilm>(&mut from) {
+        match m {
+            ToFilm::Open { id, codec, width, height, soft, handle } => {
+                let memory = os::Memory::open(handle, slot_size(width, height) * SLOTS);
+                let (Some(kind), Some(memory)) = (self::codec(codec), memory) else { return ExitCode::FAILURE };
+                let (tx, jobs) = channel();
+                let free = (0..SLOTS as u8).collect();
+                let late = VecDeque::new();
+                let line = out.clone();
+                let w = Work { id, size: (width, height), memory, jobs, late, free, out: out.clone() };
+                let thread = std::thread::Builder::new().name("film".into()).stack_size(4 << 20);
+                if thread
+                    .spawn(move || {
+                        let run = std::panic::AssertUnwindSafe(|| w.run(kind, soft));
+                        if std::panic::catch_unwind(run).is_err() {
+                            let _ = wire::write(&mut *lock(&line), &FromFilm::Said(id, Event::Failed));
+                        }
+                    })
+                    .is_err()
+                {
+                    return ExitCode::FAILURE;
+                }
+                films.insert(id, tx);
+            }
+            ToFilm::Do(id, a) => {
+                if let Some(f) = films.get(&id) {
+                    let _ = f.send(a);
+                }
+            }
+            ToFilm::Close(id) => drop(films.remove(&id)),
+        }
+    }
+    // The browser is gone, or wants this to end.
+    ExitCode::SUCCESS
+}

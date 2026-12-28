@@ -1,4 +1,4 @@
-use super::{Reader, SITE_PROCESS, Writer};
+use super::{Reader, Role, Writer};
 use std::fs::File;
 use std::io::{Error, Result};
 use std::os::windows::ffi::OsStrExt;
@@ -56,6 +56,14 @@ impl Memory {
         Memory::map(handle as HANDLE, bytes, FILE_MAP_READ | FILE_MAP_WRITE)
     }
 
+    /// The same memory a second time, for tries within one process.
+    pub fn twin(&self) -> Option<Memory> {
+        let (mut h, access) = (null_mut(), FILE_MAP_READ | FILE_MAP_WRITE);
+        // SAFETY: valid handles, and a place for the new one.
+        let ok = unsafe { DuplicateHandle(GetCurrentProcess(), self.file, GetCurrentProcess(), &mut h, access, 0, 0) };
+        if ok == 0 { None } else { Memory::map(h, self.bytes, access) }
+    }
+
     fn map(file: HANDLE, bytes: usize, access: FILE_MAP) -> Option<Memory> {
         if file.is_null() {
             return None;
@@ -76,6 +84,29 @@ impl Memory {
         // SAFETY: inside of the view. The other side may write at the same
         // time; then a picture is torn, but any bits are a valid number.
         unsafe { std::ptr::copy_nonoverlapping(self.at.add(at).cast_const(), to.as_mut_ptr(), to.len()) }
+    }
+
+    /// Copies bytes from position `at`, as far as there are any.
+    pub fn read_bytes(&self, at: usize, to: &mut Vec<u8>, n: usize) {
+        to.clear();
+        if at.checked_add(n).is_none_or(|end| end > self.bytes) {
+            return;
+        }
+        to.reserve(n);
+        // SAFETY: inside of the view, and there is room for so many. The other
+        // side may write at the same time; any bits are a valid number.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.at.cast::<u8>().add(at).cast_const(), to.as_mut_ptr(), n);
+            to.set_len(n);
+        }
+    }
+
+    /// The other way round.
+    pub fn write_bytes(&mut self, at: usize, from: &[u8]) {
+        if at.checked_add(from.len()).is_some_and(|end| end <= self.bytes) {
+            // SAFETY: inside of the view, which this side may write to.
+            unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), self.at.cast::<u8>().add(at), from.len()) }
+        }
     }
 
     /// Numbers that both sides may change at any time.
@@ -275,37 +306,47 @@ impl Drop for Attributes {
     }
 }
 
-/// No code made at runtime, except by a thread that asks for it, as the one
-/// for scripts does for the moment it needs. No old ways to slip something in, no programs or
-/// libraries from other computers.
-const MITIGATIONS: u64 = {
+/// No old ways to slip something in, no programs or libraries from other
+/// computers. For sites also no code made at runtime, except by a thread that
+/// asks for it, as the one for scripts does for the moment it needs. What the
+/// makers of graphics cards add does that, and is not signed by Microsoft.
+const fn mitigations(role: Role) -> u64 {
     const ON: u64 = 1;
-    (ON << 24) // strict checks of handles
-        | (ON << 32) // no input methods, hooks and the like
-        | (3 << 36) // no code made at runtime by threads that did not ask
+    let all = (ON << 32) // no input methods, hooks and the like
         | (ON << 52) // no libraries from other computers
         | (ON << 56) // none that untrusted programs wrote
-        | (ON << 44) // only those that Microsoft has signed
-        | (ON << 60) // and those of the system first
-};
+        | (ON << 60); // those of the system first
+    match role {
+        Role::Site => {
+            all | (ON << 24) // strict checks of handles
+                | (3 << 36) // no code made at runtime by threads that did not ask
+                | (ON << 44) // only libraries that Microsoft has signed
+        }
+        Role::Film => all,
+    }
+}
 
-pub fn spawn(program: &Path) -> Result<(Child, Reader, Writer)> {
+pub fn spawn(program: &Path, role: Role) -> Result<(Child, Reader, Writer)> {
     // Without the walls it would still work; the process tells the browser,
     // and the browser the user.
-    let confined = powerless_token().and_then(|t| spawn_as(program, Some(&t)));
+    let confined = powerless_token().and_then(|t| spawn_as(program, role, Some(&t)));
     confined.or_else(|e| {
         eprintln!("fastshark: a jogok korlátozása nem sikerült: {e}");
-        spawn_as(program, None)
+        if role == Role::Film {
+            // It is only there because of the walls.
+            return Err(e);
+        }
+        spawn_as(program, role, None)
     })
 }
 
-fn spawn_as(program: &Path, token: Option<&OwnedHandle>) -> Result<(Child, Reader, Writer)> {
+fn spawn_as(program: &Path, role: Role, token: Option<&OwnedHandle>) -> Result<(Child, Reader, Writer)> {
     let (their_in, our_out) = pipe(true)?;
     let (our_in, their_out) = pipe(false)?;
     let file: Vec<u16> = program.as_os_str().encode_wide().chain([0]).collect();
     // Quotes cannot be part of a file name.
     let mut line: Vec<u16> = "\"".encode_utf16().chain(program.as_os_str().encode_wide()).collect();
-    line.extend(format!("\" {SITE_PROCESS}\0").encode_utf16());
+    line.extend(format!("\" {}\0", role.argument()).encode_utf16());
 
     // The settings of the user are none of its business.
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
@@ -323,7 +364,8 @@ fn spawn_as(program: &Path, token: Option<&OwnedHandle>) -> Result<(Child, Reade
     let mut list = Attributes::new(3)?;
     list.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
     // Old systems know only some of them; the rest still counts.
-    let _ = list.set(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, &MITIGATIONS);
+    let mitigations = mitigations(role);
+    let _ = list.set(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, &mitigations);
     let _ = list.set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &no_children);
 
     let mut start = STARTUPINFOEXW::default();

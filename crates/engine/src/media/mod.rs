@@ -9,6 +9,7 @@ pub mod draw;
 pub mod encode;
 pub mod file;
 pub mod graph;
+pub mod hard;
 pub mod hdr;
 pub mod mp4;
 pub mod music;

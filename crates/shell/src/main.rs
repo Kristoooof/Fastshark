@@ -5,6 +5,7 @@
 
 mod app;
 mod chrome;
+mod film;
 mod frames;
 mod freeze;
 mod glide;
@@ -184,8 +185,12 @@ fn run() -> Result<(), String> {
 fn main() -> ExitCode {
     os::save_memory();
     fastshark_engine::media::blocks::save_memory();
-    if std::env::args_os().nth(1).is_some_and(|a| a == os::SITE_PROCESS) {
+    let is_for = |r: os::Role| std::env::args_os().nth(1).is_some_and(|a| a == r.argument());
+    if is_for(os::Role::Site) {
         return site::main();
+    }
+    if is_for(os::Role::Film) {
+        return film::main();
     }
     #[cfg(windows)]
     // SAFETY: plain system call without pointers. It fails harmlessly when the

@@ -4,6 +4,7 @@
 //! touches the outside world, it has to ask for (`Call`), and the browser
 //! decides by what it knows itself, not by what the process claims.
 
+use crate::film;
 use crate::wire;
 use crate::wire::Blob;
 use fastshark_engine::net::{Answered, CacheMode, Credentials, Manner, Post, Redirect, ReferrerPolicy};
@@ -19,6 +20,10 @@ use std::sync::Arc;
 /// From the browser to the process of a site.
 #[derive(Debug)]
 pub enum ToSite {
+    Film {
+        id: u64,
+        event: film::Event,
+    },
     Hello(Box<Hello>),
     /// Where to draw a page: two pictures of this size, in shared memory.
     Buffer {
@@ -103,6 +108,7 @@ pub enum ToSite {
 }
 
 wire!(enum ToSite {
+    Film { id, event },
     Hello(h), Buffer { tab, id, width, height, handle }, NoBuffer { tab }, Port { port, parcel }, Sound { rate, handle }, Open(o), Early { tab, url, content_type, start }, Cancel { tab }, Tab { tab, input },
     Close { tab }, Reply { id, answer }, Socket { id, event }, Speech { id, event }, Report { id }, Serve { id, url }, Ping, Cookies, Cleared, Screen(size), Crash, TryEscape { file, address, other },
 });
@@ -182,8 +188,10 @@ pub struct Hello {
     /// Pictures are decoded before the page is drawn, not after.
     pub patient: bool,
     pub screen: Option<(f32, f32)>,
+    /// The graphics card may help with films.
+    pub films: bool,
 }
-wire!(struct Hello { language, zone, fonts, console, patient, screen });
+wire!(struct Hello { language, zone, fonts, console, patient, screen, films });
 wire!(struct Installed { path, index, families, name, style, weight, stretch, monospaced });
 
 /// A document for a tab.
@@ -379,6 +387,12 @@ pub type Corners = ((i32, i32), (i32, i32));
 /// From the process of a site to the browser.
 #[derive(Debug)]
 pub enum ToBrowser {
+    /// A film that the graphics card may help with. Without an action it is
+    /// over.
+    Film {
+        id: u64,
+        action: Option<film::Action>,
+    },
     /// A picture is ready in one half of the shared memory.
     Frame {
         tab: u64,
@@ -450,6 +464,7 @@ pub enum ToBrowser {
 }
 
 wire!(enum ToBrowser {
+    Film { id, action },
     Frame { tab, doc, buffer, half, changed, holes, clear }, Port { port, parcel }, Look { tab, doc, look }, Event { tab, doc, event }, Call { id, call },
     Took { id, bytes }, Report { id, report }, Served { id, page }, Socket { id, action }, Speech { id, action }, Pong, Sound(on), Confined(yes), Escaped(l), Broken(why),
 });

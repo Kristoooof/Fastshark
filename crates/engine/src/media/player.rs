@@ -1,7 +1,8 @@
 //! Plays one film. One thread decodes ahead, another shows each picture when
 //! its time has come. Neither waits for the scripts of the page.
 
-use super::codec::{AudioDecoder, Picture, VideoDecoder};
+use super::codec::{AudioDecoder, Picture};
+use super::hard::Decoder;
 use super::sound::{Mixer, Resampler, Stretcher, Voice};
 use super::track::{TrackBuffer, common};
 use super::{Broken, Part, Reader, Sample};
@@ -233,6 +234,13 @@ impl State {
         self.video_done || self.frames.len() >= PICTURES || self.frames[i].pts <= self.sure
     }
 
+    /// Decodes from the last key on what comes next.
+    fn begin_again(&mut self) {
+        self.video_turn += 1;
+        (self.sure, self.video_done) = (i64::MIN, false);
+        self.frames.clear();
+    }
+
     fn feed(&mut self, id: u64) -> Option<&mut Feed> {
         self.feeds.iter_mut().find(|f| f.id == id)
     }
@@ -383,6 +391,10 @@ impl Shared {
                     drop(s);
                     w.video(&self, sample, info, from, pool);
                 }
+                Job::Finish(from) => {
+                    drop(s);
+                    w.finish(&self, from);
+                }
                 Job::Audio(sample, info, from) => {
                     drop(s);
                     w.audio(&self, sample, info, from);
@@ -455,13 +467,21 @@ enum Job {
     /// A sample, what its decoder needs if it is another one, and the time
     /// from which on it counts.
     Video(Sample, Option<super::Track>, i64),
+    /// No more samples: the pictures that the decoder still has.
+    Finish(i64),
     Audio(Sample, Option<super::Track>, i64),
 }
 
 /// What the decoding thread knows for itself.
 #[derive(Default)]
 struct Work {
-    video: Option<(u64, VideoDecoder)>,
+    video: Option<(u64, Decoder)>,
+    /// Times and lengths of samples whose pictures have not come yet.
+    lengths: Vec<(i64, i64)>,
+    /// It gave all it had, and has to begin again for more.
+    is_drained: bool,
+    /// The graphics card has failed; our own decoder does the rest.
+    no_machines: bool,
     video_turn: u64,
     /// The next sample, and the time that has to be reached.
     video_at: Option<(i64, i64)>,
@@ -488,7 +508,8 @@ impl Work {
             p.voice.restart(now, s.speed);
         }
         if self.video_turn != s.video_turn {
-            (self.video_turn, self.video_at) = (s.video_turn, None);
+            (self.video_turn, self.video_at, self.is_drained) = (s.video_turn, None, false);
+            self.lengths.clear();
             self.video.iter_mut().for_each(|d| d.1.reset());
         }
         if s.failed {
@@ -525,7 +546,7 @@ impl Work {
         }
         if s.visible && s.frames.len() < PICTURES {
             let at = self.video_at;
-            let mut job = None;
+            let (mut job, mut again, mut is_over) = (None, false, false);
             if let Some(t) = s.video() {
                 let mut at = at;
                 if at.is_none() {
@@ -543,6 +564,8 @@ impl Work {
                 match found {
                     // A hole: wait until it is filled.
                     Some((_, from, x)) if x.dts > from.max(now) + 1_500_000 => {}
+                    // It has to begin again at a key.
+                    Some(_) if self.is_drained => again = true,
                     Some((k, from, x)) => {
                         self.video_at = Some((k + 1, from));
                         let info = self.video.as_ref().is_none_or(|d| d.0 != x.track);
@@ -550,9 +573,20 @@ impl Work {
                         job = Some(Job::Video(x, info, from));
                     }
                     None => {
-                        s.video_done = finished;
+                        is_over = finished;
+                        s.video_done &= finished;
                     }
                 }
+            }
+            if again {
+                s.begin_again();
+                return self.plan(p, s);
+            }
+            if is_over {
+                if self.video.as_ref().is_some_and(|d| d.1.is_hard()) && !self.is_drained {
+                    return Job::Finish(self.video_at.map_or(now, |a| a.1));
+                }
+                s.video_done = true;
             }
             if let Some(j) = job {
                 s.video_done = false;
@@ -572,31 +606,71 @@ impl Work {
         }
     }
 
+    /// Another way, from the last key before the place in the film.
+    fn without_machines(&mut self, p: &Shared) {
+        (self.no_machines, self.video) = (true, None);
+        let mut s = lock(&p.state);
+        s.begin_again();
+        p.wake.notify_all();
+    }
+
+    fn finish(&mut self, p: &Shared, from: i64) {
+        let Some((_, d)) = &mut self.video else { return };
+        let Ok(rest) = d.finish() else { return self.without_machines(p) };
+        self.is_drained = true;
+        self.put(p, rest, from);
+    }
+
+    /// Hands pictures over that are not all before `from`.
+    fn put(&mut self, p: &Shared, all: Vec<(i64, Picture)>, from: i64) {
+        let mut s = lock(&p.state);
+        let is_now = s.video_turn == self.video_turn;
+        for (pts, picture) in all {
+            let at = self.lengths.iter().position(|l| l.0 == pts);
+            let end = at.map_or(i64::MAX, |i| pts + self.lengths.swap_remove(i).1);
+            if !is_now || end <= from {
+                s.pool.push(picture);
+                continue;
+            }
+            let new = Shown { pts, picture: Arc::new(picture) };
+            let at = s.frames.iter().position(|f| f.pts > new.pts).unwrap_or(s.frames.len());
+            s.frames.insert(at, new);
+        }
+        p.wake.notify_all();
+    }
+
     fn video(&mut self, p: &Shared, x: Sample, info: Option<super::Track>, from: i64, pool: Vec<Picture>) {
         if let Some(t) = info {
-            self.video = VideoDecoder::new(&t).ok().map(|d| (x.track, d));
+            // The old one may still have some.
+            let rest = self.video.as_mut().map(|d| d.1.finish());
+            self.put(p, rest.and_then(Result::ok).unwrap_or_default(), from);
+            self.lengths.clear();
+            self.video = Decoder::new(&t, !self.no_machines).ok().map(|d| (x.track, d));
         }
         let Some((_, d)) = &mut self.video else { return self.failed(p) };
         pool.into_iter().for_each(|f| d.recycle(f));
-        let picture = match d.decode(&x) {
-            Ok(f) => f,
+        let is_hard = d.is_hard();
+        // Some samples never show anything.
+        if self.lengths.len() > 64 {
+            self.lengths.remove(0);
+        }
+        self.lengths.push((x.pts, x.duration));
+        let pictures = match d.decode(&x) {
+            Ok(all) => all,
+            Err(Broken) if is_hard => return self.without_machines(p),
             Err(Broken) => return self.failed(p),
         };
         self.errors = 0;
-        let mut s = lock(&p.state);
-        if s.video_turn == self.video_turn {
-            s.sure = x.dts + x.duration;
-            p.wake.notify_all();
+        {
+            let mut s = lock(&p.state);
+            if s.video_turn == self.video_turn {
+                // Machines give them in the order in which they are shown.
+                let last = pictures.last().map(|p| p.0);
+                s.sure = if is_hard { last.unwrap_or(s.sure) } else { x.dts + x.duration };
+                p.wake.notify_all();
+            }
         }
-        let Some(picture) = picture else { return };
-        if s.video_turn != self.video_turn || x.pts + x.duration <= from {
-            s.pool.push(picture);
-            return;
-        }
-        let new = Shown { pts: x.pts, picture: Arc::new(picture) };
-        let at = s.frames.iter().position(|f| f.pts > new.pts).unwrap_or(s.frames.len());
-        s.frames.insert(at, new);
-        p.wake.notify_all();
+        self.put(p, pictures, from);
     }
 
     fn audio(&mut self, p: &Shared, x: Sample, info: Option<super::Track>, from: i64) {

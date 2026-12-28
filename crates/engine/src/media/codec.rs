@@ -29,13 +29,7 @@ pub fn careful<T>(f: impl FnOnce() -> Result<T, Broken>) -> Result<T, Broken> {
 enum Pictures {
     H264 {
         decoder: Box<rusty_h264_decoder::Decoder>,
-        /// Settings that some files only have at the beginning.
-        head: Vec<u8>,
-        /// Bytes that say how long each part of a sample is.
-        prefix: usize,
-        /// A sample with the marks the decoder looks for.
-        text: Vec<u8>,
-        fresh: bool,
+        text: H264Text,
     },
     Vp9(Box<rusty_vp9::Vp9Decoder>),
     Av1 {
@@ -77,16 +71,52 @@ fn h264_setup(b: &[u8]) -> Result<(Vec<u8>, usize), Broken> {
     Ok((out, prefix))
 }
 
+/// Samples the way decoders of H.264 read them: with a mark before each part
+/// instead of its length.
+pub struct H264Text {
+    /// Settings that some files only have at the beginning.
+    head: Vec<u8>,
+    /// Bytes that say how long each part of a sample is.
+    prefix: usize,
+    text: Vec<u8>,
+    fresh: bool,
+}
+
+impl H264Text {
+    pub fn new(setup: &[u8]) -> Result<H264Text, Broken> {
+        let (head, prefix) = h264_setup(setup)?;
+        Ok(H264Text { head, prefix, text: Vec::new(), fresh: true })
+    }
+
+    /// The next one gets the settings again.
+    pub fn restart(&mut self) {
+        self.fresh = true;
+    }
+
+    pub fn whole(&mut self, sample: &[u8]) -> Result<&[u8], Broken> {
+        self.text.clear();
+        if std::mem::take(&mut self.fresh) {
+            self.text.extend_from_slice(&self.head);
+        }
+        let mut rest = sample;
+        while let Some((n, tail)) = rest.split_at_checked(self.prefix) {
+            let n = n.iter().fold(0usize, |v, b| v << 8 | usize::from(*b));
+            let (unit, tail) = tail.split_at_checked(n).ok_or(Broken)?;
+            self.text.extend(MARK);
+            self.text.extend_from_slice(unit);
+            rest = tail;
+        }
+        Ok(&self.text)
+    }
+}
+
 impl VideoDecoder {
     pub fn new(t: &Track) -> Result<VideoDecoder, Broken> {
         if t.size.0 as usize * t.size.1 as usize > MAX_PIXELS {
             return Err(Broken);
         }
         let inner = match t.codec {
-            Codec::H264 => {
-                let (head, prefix) = h264_setup(&t.setup)?;
-                Pictures::H264 { decoder: Box::default(), head, prefix, text: Vec::new(), fresh: true }
-            }
+            Codec::H264 => Pictures::H264 { decoder: Box::default(), text: H264Text::new(&t.setup)? },
             Codec::Vp9 => Pictures::Vp9(Box::new(rusty_vp9::Vp9Decoder::new())),
             Codec::Av1 => {
                 let mut settings = rusty_av1d::Settings::new();
@@ -106,9 +136,9 @@ impl VideoDecoder {
     /// Forgets everything before; the next sample has to be a key.
     pub fn reset(&mut self) {
         match &mut self.inner {
-            Pictures::H264 { decoder, fresh, .. } => {
+            Pictures::H264 { decoder, text } => {
                 **decoder = rusty_h264_decoder::Decoder::new();
-                *fresh = true;
+                text.restart();
             }
             Pictures::Vp9(d) => **d = rusty_vp9::Vp9Decoder::new(),
             Pictures::Av1 { decoder, fresh, .. } => {
@@ -122,20 +152,8 @@ impl VideoDecoder {
     pub fn decode(&mut self, s: &Sample) -> Result<Option<Picture>, Broken> {
         let colors = self.colors;
         careful(|| match &mut self.inner {
-            Pictures::H264 { decoder, head, prefix, text, fresh } => {
-                text.clear();
-                if std::mem::take(fresh) {
-                    text.extend_from_slice(head);
-                }
-                let mut rest = &s.data[..];
-                while let Some((n, tail)) = rest.split_at_checked(*prefix) {
-                    let n = n.iter().fold(0usize, |v, b| v << 8 | usize::from(*b));
-                    let (unit, tail) = tail.split_at_checked(n).ok_or(Broken)?;
-                    text.extend(MARK);
-                    text.extend_from_slice(unit);
-                    rest = tail;
-                }
-                let f = decoder.decode(text).map_err(|_| Broken)?;
+            Pictures::H264 { decoder, text } => {
+                let f = decoder.decode(text.whole(&s.data)?).map_err(|_| Broken)?;
                 f.map(|f| from_h264(f, colors)).transpose()
             }
             Pictures::Vp9(d) => {

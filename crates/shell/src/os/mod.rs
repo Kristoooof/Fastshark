@@ -10,10 +10,13 @@ mod windows;
 #[cfg(windows)]
 pub use windows::*;
 #[cfg(windows)]
+mod film;
+#[cfg(windows)]
 mod voice;
 #[cfg(all(windows, test))]
 pub use voice::quiet_mouth;
 
+use fastshark_engine::media::Codec;
 use fastshark_engine::speech::Speech;
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -32,8 +35,34 @@ pub fn speech() -> Option<Arc<dyn Speech>> {
     None
 }
 
-/// First argument of a program that is started for a site.
-pub const SITE_PROCESS: &str = "--site-process";
+/// The decoder of the graphics card, or with `soft` that of the system.
+pub fn film_decoder(kind: Codec, size: (u32, u32), soft: bool) -> Option<Box<dyn crate::film::Backend>> {
+    #[cfg(windows)]
+    return film::open(kind, size, soft);
+    #[cfg(not(windows))]
+    {
+        let _ = (kind, size, soft);
+        None
+    }
+}
+
+/// What a process is started for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Site,
+    /// Speaks with the graphics card for one site.
+    Film,
+}
+
+impl Role {
+    /// The first argument of the program then.
+    pub const fn argument(self) -> &'static str {
+        match self {
+            Role::Site => "--site-process",
+            Role::Film => "--film-process",
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

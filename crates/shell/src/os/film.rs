@@ -1,0 +1,469 @@
+//! The decoders of Windows, which let the graphics card do the work.
+//!
+//! The libraries are only loaded when they are needed, and by the process for
+//! films alone: some editions of Windows do not have them.
+
+use crate::film::{Backend, Raw, Show};
+use fastshark_engine::media::{Broken, Codec};
+use std::ffi::c_void;
+use std::mem::{ManuallyDrop, transmute};
+use std::ptr::null_mut;
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::core::{GUID, HRESULT, Interface, Result, s, w};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+
+type Out<T> = *mut Option<T>;
+type CreateDevice = unsafe extern "system" fn(
+    *mut c_void,
+    D3D_DRIVER_TYPE,
+    HMODULE,
+    D3D11_CREATE_DEVICE_FLAG,
+    *const c_void,
+    u32,
+    u32,
+    Out<ID3D11Device>,
+    *mut c_void,
+    Out<ID3D11DeviceContext>,
+) -> HRESULT;
+type EnumTransforms = unsafe extern "system" fn(
+    GUID,
+    i32,
+    *const MFT_REGISTER_TYPE_INFO,
+    *const MFT_REGISTER_TYPE_INFO,
+    *mut *mut Option<IMFActivate>,
+    *mut u32,
+) -> HRESULT;
+
+/// What is used of the libraries.
+#[derive(Clone, Copy)]
+struct Api {
+    startup: unsafe extern "system" fn(u32, u32) -> HRESULT,
+    create_type: unsafe extern "system" fn(Out<IMFMediaType>) -> HRESULT,
+    create_sample: unsafe extern "system" fn(Out<IMFSample>) -> HRESULT,
+    create_buffer: unsafe extern "system" fn(u32, Out<IMFMediaBuffer>) -> HRESULT,
+    create_manager: unsafe extern "system" fn(*mut u32, Out<IMFDXGIDeviceManager>) -> HRESULT,
+    find: EnumTransforms,
+    create_device: CreateDevice,
+}
+
+impl Api {
+    fn load() -> Option<Api> {
+        let library = |name: windows::core::PCWSTR| {
+            // SAFETY: a name that ends in zero, only looked for in the folder
+            // of the system. The library stays until the process ends.
+            let l = unsafe { LoadLibraryExW(name.0, null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+            (!l.is_null()).then_some(l)
+        };
+        let (platform, graphics) = (library(w!("mfplat.dll"))?, library(w!("d3d11.dll"))?);
+        macro_rules! get {
+            ($from:expr, $name:literal) => {
+                // SAFETY: the field has the type that the documentation gives
+                // the function with this name.
+                unsafe { transmute(GetProcAddress($from, s!($name).0)?) }
+            };
+        }
+        Some(Api {
+            startup: get!(platform, "MFStartup"),
+            create_type: get!(platform, "MFCreateMediaType"),
+            create_sample: get!(platform, "MFCreateSample"),
+            create_buffer: get!(platform, "MFCreateMemoryBuffer"),
+            create_manager: get!(platform, "MFCreateDXGIDeviceManager"),
+            find: get!(platform, "MFTEnumEx"),
+            create_device: get!(graphics, "D3D11CreateDevice"),
+        })
+    }
+
+    fn media_type(&self) -> Result<IMFMediaType> {
+        let mut t = None;
+        // SAFETY: a place for the result.
+        unsafe { (self.create_type)(&mut t) }.ok()?;
+        t.ok_or_else(nothing)
+    }
+
+    /// A sample with a copy of these bytes.
+    fn sample(&self, pts: i64, data: &[u8]) -> Result<IMFSample> {
+        let (mut sample, mut buffer) = (None, None);
+        // SAFETY: places for the results; the buffer has the size of the data.
+        unsafe {
+            (self.create_sample)(&mut sample).ok()?;
+            (self.create_buffer)(data.len() as u32, &mut buffer).ok()?;
+            let (sample, buffer) = (sample.ok_or_else(nothing)?, buffer.ok_or_else(nothing)?);
+            let mut at = null_mut();
+            buffer.Lock(&mut at, None, None)?;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), at, data.len());
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(data.len() as u32)?;
+            sample.AddBuffer(&buffer)?;
+            // In tenths of a microsecond.
+            sample.SetSampleTime(pts.saturating_mul(10))?;
+            Ok(sample)
+        }
+    }
+
+    /// All transforms of a kind, the best ones first.
+    fn transforms(&self, kind: GUID, flags: i32, input: GUID, output: Option<GUID>) -> Vec<IMFActivate> {
+        let video = |sub| MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: sub };
+        let (input, output) = (video(input), output.map(video));
+        let (mut list, mut count) = (null_mut(), 0);
+        let to = output.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+        // SAFETY: valid descriptions, and places for the results.
+        if unsafe { (self.find)(kind, flags, &input, to, &mut list, &mut count) }.is_err() || list.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: an array of this length, whose entries are taken over. The
+        // memory of the array itself belongs to whoever called.
+        unsafe {
+            let all = (0..count as usize).filter_map(|i| list.add(i).read()).collect();
+            CoTaskMemFree(Some(list.cast()));
+            all
+        }
+    }
+}
+
+fn nothing() -> windows::core::Error {
+    windows::core::Error::from(windows::Win32::Foundation::E_POINTER)
+}
+
+/// The graphics card, as far as films need it.
+struct Card {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    manager: IMFDXGIDeviceManager,
+    name: String,
+}
+
+impl Card {
+    fn open(api: &Api) -> Result<Card> {
+        let (mut device, mut context) = (None, None);
+        // SAFETY: the usual device, and places for the results.
+        unsafe {
+            (api.create_device)(
+                null_mut(),
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                std::ptr::null(),
+                0,
+                D3D11_SDK_VERSION,
+                &mut device,
+                null_mut(),
+                &mut context,
+            )
+            .ok()?;
+            let (device, context) = (device.ok_or_else(nothing)?, context.ok_or_else(nothing)?);
+            // The decoder has threads of its own.
+            let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+            let (mut manager, mut token) = (None, 0);
+            (api.create_manager)(&mut token, &mut manager).ok()?;
+            let manager: IMFDXGIDeviceManager = manager.ok_or_else(nothing)?;
+            manager.ResetDevice(&device, token)?;
+            let about = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()?.Description;
+            let end = about.iter().position(|c| *c == 0).unwrap_or(about.len());
+            Ok(Card { device, context, manager, name: String::from_utf16_lossy(&about[..end]) })
+        }
+    }
+
+    /// Whether the card itself knows the codec, not only a program for it.
+    fn decodes(&self, kind: Codec) -> bool {
+        let profile = match kind {
+            Codec::H264 => D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
+            Codec::Vp9 => D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0,
+            Codec::Av1 => D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0,
+            _ => return false,
+        };
+        let Ok(d) = self.device.cast::<ID3D11VideoDevice>() else { return false };
+        // SAFETY: a valid profile and format.
+        unsafe { d.CheckVideoDecoderFormat(&profile, DXGI_FORMAT_NV12) }.is_ok_and(|yes| yes.as_bool())
+    }
+}
+
+/// `None` if the machine cannot do it, or with `soft` not even Windows.
+pub fn open(kind: Codec, size: (u32, u32), soft: bool) -> Option<Box<dyn Backend>> {
+    // SAFETY: once for each thread; ends with the process.
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let api = Api::load()?;
+    // SAFETY: the version these descriptions are for. Without network.
+    unsafe { (api.startup)(MF_VERSION, MFSTARTUP_LITE) }.ok().ok()?;
+    let card = Card::open(&api).ok().filter(|c| c.decodes(kind));
+    if card.is_none() && !soft {
+        return None;
+    }
+    let sub = match kind {
+        Codec::H264 => MFVideoFormat_H264,
+        Codec::Vp9 => MFVideoFormat_VP90,
+        Codec::Av1 => MFVideoFormat_AV1,
+        _ => return None,
+    };
+    let flags = MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0;
+    let all = api.transforms(MFT_CATEGORY_VIDEO_DECODER, flags, sub, None);
+    let card = card.map(std::rc::Rc::new);
+    let made = all.iter().find_map(|a| Decoder::new(api, a, card.clone(), sub, size, soft).ok());
+    made.map(|d| Box::new(d) as Box<dyn Backend>)
+}
+
+struct Decoder {
+    api: Api,
+    transform: IMFTransform,
+    card: Option<std::rc::Rc<Card>>,
+    /// A place that the processor can read, and what fits into it.
+    copy: Option<(ID3D11Texture2D, u32, u32, DXGI_FORMAT)>,
+    /// What comes out: left, top, width and height of what is seen, and the
+    /// size of the whole.
+    seen: [u32; 4],
+    whole: (u32, u32),
+    is_wide: bool,
+    /// Without it the decoder wants a place for each picture.
+    gives_samples: bool,
+    room: u32,
+    soft: bool,
+    name: String,
+}
+
+fn both(a: u32, b: u32) -> u64 {
+    u64::from(a) << 32 | u64::from(b)
+}
+
+impl Decoder {
+    fn new(
+        api: Api,
+        a: &IMFActivate,
+        card: Option<std::rc::Rc<Card>>,
+        sub: GUID,
+        (w, h): (u32, u32),
+        soft: bool,
+    ) -> Result<Decoder> {
+        // SAFETY: calls to objects of the system in the documented order, with
+        // results that are checked.
+        unsafe {
+            let transform: IMFTransform = a.ActivateObject()?;
+            let is_aware = transform.GetAttributes().and_then(|a| a.GetUINT32(&MF_SA_D3D11_AWARE)).unwrap_or(0) != 0;
+            let card = card.filter(|_| is_aware);
+            if let Some(c) = &card {
+                transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, c.manager.as_raw() as usize)?;
+            } else if !soft {
+                return Err(nothing());
+            }
+            let t = api.media_type()?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            t.SetGUID(&MF_MT_SUBTYPE, &sub)?;
+            t.SetUINT64(&MF_MT_FRAME_SIZE, both(w, h))?;
+            t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, both(1, 1))?;
+            t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_MixedInterlaceOrProgressive.0 as u32)?;
+            transform.SetInputType(0, &t, 0)?;
+            let name = card.as_ref().map_or("Windows".into(), |c| c.name.clone());
+            let mut d = Decoder {
+                api,
+                transform,
+                card,
+                copy: None,
+                seen: [0; 4],
+                whole: (w, h),
+                is_wide: false,
+                gives_samples: false,
+                room: 0,
+                soft,
+                name,
+            };
+            d.choose_output()?;
+            d.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            d.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            Ok(d)
+        }
+    }
+
+    /// Takes the one form of picture that is understood here.
+    fn choose_output(&mut self) -> Result<()> {
+        for i in 0..32 {
+            // SAFETY: asks for types until there are no more, and gives one of
+            // them back.
+            unsafe {
+                let t = self.transform.GetOutputAvailableType(0, i)?;
+                let sub = t.GetGUID(&MF_MT_SUBTYPE)?;
+                if sub != MFVideoFormat_NV12 && sub != MFVideoFormat_P010 {
+                    continue;
+                }
+                self.transform.SetOutputType(0, &t, 0)?;
+                self.is_wide = sub == MFVideoFormat_P010;
+                let size = t.GetUINT64(&MF_MT_FRAME_SIZE)?;
+                self.whole = ((size >> 32) as u32, size as u32);
+                let mut area = [0u8; size_of::<MFVideoArea>()];
+                self.seen = match t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None) {
+                    Ok(()) => {
+                        // Two offsets, of which the second half counts, and
+                        // the size.
+                        let n = |i: usize| i32::from_le_bytes([area[i], area[i + 1], area[i + 2], area[i + 3]]);
+                        [n(0) >> 16, n(4) >> 16, n(8), n(12)].map(|v| v.max(0) as u32)
+                    }
+                    Err(_) => [0, 0, self.whole.0, self.whole.1],
+                };
+                let info = self.transform.GetOutputStreamInfo(0)?;
+                let gives = MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0;
+                self.gives_samples = info.dwFlags & gives as u32 != 0;
+                self.room = info.cbSize;
+            }
+            return Ok(());
+        }
+        Err(nothing())
+    }
+
+    /// Everything that is ready.
+    fn pull(&mut self, show: &mut Show) -> std::result::Result<(), Broken> {
+        let mut changes = 0;
+        loop {
+            let own = if self.gives_samples {
+                None
+            } else {
+                let room = vec![0; self.room.min(64 << 20) as usize];
+                Some(self.api.sample(0, &room).map_err(|_| Broken)?)
+            };
+            let mut out = [MFT_OUTPUT_DATA_BUFFER { pSample: ManuallyDrop::new(own), ..Default::default() }];
+            let mut status = 0;
+            // SAFETY: one stream with one place for a sample.
+            let r = unsafe { self.transform.ProcessOutput(0, &mut out, &mut status) };
+            let [o] = out;
+            let (sample, events) = (ManuallyDrop::into_inner(o.pSample), ManuallyDrop::into_inner(o.pEvents));
+            drop(events);
+            match r {
+                Ok(()) => {
+                    if let Some(s) = sample {
+                        self.hand_over(&s, show)?;
+                    }
+                }
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE && changes < 8 => {
+                    changes += 1;
+                    self.choose_output().map_err(|_| Broken)?;
+                }
+                Err(_) => return Err(Broken),
+            }
+        }
+    }
+
+    fn hand_over(&mut self, s: &IMFSample, show: &mut Show) -> std::result::Result<(), Broken> {
+        // SAFETY: a sample of the decoder.
+        let (pts, buffer) = unsafe { (s.GetSampleTime().unwrap_or(0) / 10, s.GetBufferByIndex(0)) };
+        let buffer = buffer.map_err(|_| Broken)?;
+        let shown = match (buffer.cast::<IMFDXGIBuffer>(), self.card.clone()) {
+            (Ok(b), Some(card)) => self.from_card(&card, &b, pts, show),
+            _ if self.soft => self.from_memory(s, pts, show),
+            // Then our own decoder is as good.
+            _ => return Err(Broken),
+        };
+        if shown.map_err(|_| Broken)? { Ok(()) } else { Err(Broken) }
+    }
+
+    /// `rows`: of the whole, before the colours begin.
+    fn give(&self, all: &[u8], stride: usize, rows: usize, pts: i64, show: &mut Show) -> bool {
+        let [left, top, w, h] = self.seen.map(|v| v as usize);
+        let one = if self.is_wide { 2 } else { 1 };
+        // Colours are shared by two pixels in each direction.
+        let (left, top) = (left & !1, top & !1);
+        let Some((bright, colors)) = all.split_at_checked(stride * rows) else { return false };
+        let bright = bright.get(top * stride + left * one..);
+        let colors = colors.get(top / 2 * stride + left * one..);
+        let (Some(bright), Some(colors)) = (bright, colors) else { return false };
+        show(pts, w as u32, h as u32, Raw::Pairs { bright, colors, stride, wide: self.is_wide })
+    }
+
+    fn from_card(&mut self, card: &Card, b: &IMFDXGIBuffer, pts: i64, show: &mut Show) -> Result<bool> {
+        // SAFETY: calls to objects of the system whose results are checked; the
+        // mapped memory has as many rows as the format says and is only read
+        // before it is given back.
+        unsafe {
+            let mut at = null_mut();
+            b.GetResource(&ID3D11Texture2D::IID, &mut at)?;
+            let from = ID3D11Texture2D::from_raw(at);
+            let index = b.GetSubresourceIndex()?;
+            let mut about = D3D11_TEXTURE2D_DESC::default();
+            from.GetDesc(&mut about);
+            if ![DXGI_FORMAT_NV12, DXGI_FORMAT_P010].contains(&about.Format) {
+                return Err(nothing());
+            }
+            self.is_wide = about.Format == DXGI_FORMAT_P010;
+            let wanted = (about.Width, about.Height, about.Format);
+            if self.copy.as_ref().is_none_or(|c| (c.1, c.2, c.3) != wanted) {
+                let place = D3D11_TEXTURE2D_DESC {
+                    Width: about.Width,
+                    Height: about.Height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: about.Format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut new = None;
+                card.device.CreateTexture2D(&place, None, Some(&mut new))?;
+                self.copy = Some((new.ok_or_else(nothing)?, wanted.0, wanted.1, wanted.2));
+            }
+            let Some((to, ..)) = &self.copy else { return Ok(false) };
+            card.context.CopySubresourceRegion(to, 0, 0, 0, 0, &from, index, None);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            card.context.Map(to, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            let (stride, rows) = (m.RowPitch as usize, about.Height as usize);
+            let all = std::slice::from_raw_parts(m.pData.cast::<u8>().cast_const(), stride * (rows + rows / 2));
+            let ok = self.give(all, stride, rows, pts, show);
+            card.context.Unmap(to, 0);
+            Ok(ok)
+        }
+    }
+
+    fn from_memory(&self, s: &IMFSample, pts: i64, show: &mut Show) -> Result<bool> {
+        // SAFETY: the memory has the length that the call says, and is only
+        // read while it is locked.
+        unsafe {
+            let b = s.ConvertToContiguousBuffer()?;
+            let (mut at, mut n) = (null_mut(), 0);
+            b.Lock(&mut at, None, Some(&mut n))?;
+            let all = std::slice::from_raw_parts(at.cast_const(), n as usize);
+            let stride = self.whole.0 as usize * if self.is_wide { 2 } else { 1 };
+            let ok = self.give(all, stride, self.whole.1 as usize, pts, show);
+            b.Unlock()?;
+            Ok(ok)
+        }
+    }
+}
+
+impl Backend for Decoder {
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn push(&mut self, pts: i64, data: &[u8], show: &mut Show) -> std::result::Result<(), Broken> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let s = self.api.sample(pts, data).map_err(|_| Broken)?;
+        // SAFETY: a whole sample for the only stream.
+        let give = |t: &IMFTransform| unsafe { t.ProcessInput(0, &s, 0) };
+        if let Err(e) = give(&self.transform) {
+            if e.code() != MF_E_NOTACCEPTING {
+                return Err(Broken);
+            }
+            self.pull(show)?;
+            give(&self.transform).map_err(|_| Broken)?;
+        }
+        self.pull(show)
+    }
+
+    fn drain(&mut self, show: &mut Show) -> std::result::Result<(), Broken> {
+        // SAFETY: messages without data.
+        unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }.map_err(|_| Broken)?;
+        self.pull(show)?;
+        // SAFETY: as above.
+        unsafe { self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) }.map_err(|_| Broken)
+    }
+
+    fn reset(&mut self) -> std::result::Result<(), Broken> {
+        // SAFETY: a message without data.
+        unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) }.map_err(|_| Broken)
+    }
+}
