@@ -133,6 +133,10 @@ impl Api {
     }
 }
 
+fn code(e: &windows::core::Error) -> String {
+    format!("0x{:08X}", e.code().0)
+}
+
 fn nothing() -> windows::core::Error {
     windows::core::Error::from(windows::Win32::Foundation::E_POINTER)
 }
@@ -190,13 +194,14 @@ impl Card {
     }
 }
 
-fn ready() -> Option<Api> {
+fn ready() -> std::result::Result<Api, String> {
     // SAFETY: once for each thread; ends with the process.
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let api = Api::load()?;
+    let api = Api::load().ok_or("a Windows médiakönyvtára hiányzik")?;
     // SAFETY: the version these descriptions are for. Without network.
-    unsafe { (api.startup)(MF_VERSION, MFSTARTUP_LITE) }.ok().ok()?;
-    Some(api)
+    let started = unsafe { (api.startup)(MF_VERSION, MFSTARTUP_LITE) }.ok();
+    started.map_err(|e| format!("a Windows médiakönyvtára nem indul: {}", code(&e)))?;
+    Ok(api)
 }
 
 fn format_of(kind: Codec) -> Option<GUID> {
@@ -209,18 +214,23 @@ fn format_of(kind: Codec) -> Option<GUID> {
 }
 
 /// `None` if the machine cannot do it, or with `soft` not even Windows.
-pub fn open(kind: Codec, size: (u32, u32), soft: bool) -> Option<Box<dyn Backend>> {
+pub fn open(kind: Codec, size: (u32, u32), soft: bool) -> std::result::Result<Box<dyn Backend>, String> {
     let api = ready()?;
-    let card = Card::open(&api).ok().filter(|c| c.decodes(kind));
-    if card.is_none() && !soft {
-        return None;
-    }
-    let sub = format_of(kind)?;
+    let card = Card::open(&api).map_err(|e| format!("a videókártya nem érhető el: {}", code(&e)));
+    let card = card.and_then(|c| if c.decodes(kind) { Ok(c) } else { Err(format!("{}: nem tudja", c.name)) });
+    let card = if soft { card.ok() } else { Some(card?) };
+    let sub = format_of(kind).ok_or("ismeretlen")?;
     let flags = MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0;
     let all = api.transforms(MFT_CATEGORY_VIDEO_DECODER, flags, sub, None);
     let card = card.map(std::rc::Rc::new);
-    let made = all.iter().find_map(|a| Decoder::new(api, a, card.clone(), sub, size, soft).ok());
-    made.map(|d| Box::new(d) as Box<dyn Backend>)
+    let mut why = String::from("a Windowsban nincs hozzá dekóder");
+    for a in &all {
+        match Decoder::new(api, a, card.clone(), sub, size, soft) {
+            Ok(d) => return Ok(Box::new(d)),
+            Err(e) => why = format!("a Windows dekódere nem indul: {}", code(&e)),
+        }
+    }
+    Err(why)
 }
 
 struct Decoder {
@@ -487,14 +497,25 @@ impl Backend for Decoder {
 // ---- The other way round ----
 
 /// See [`open`]. `how`: bits and pictures per second.
-pub fn encoder(kind: Codec, size: (u32, u32), how: (u32, u32), soft: bool) -> Option<Box<dyn Coding>> {
-    let (api, sub) = (ready()?, format_of(kind)?);
+pub fn encoder(
+    kind: Codec,
+    size: (u32, u32),
+    how: (u32, u32),
+    soft: bool,
+) -> std::result::Result<Box<dyn Coding>, String> {
+    let (api, sub) = (ready()?, format_of(kind).ok_or("ismeretlen")?);
     let soft = if soft { MFT_ENUM_FLAG_SYNCMFT.0 } else { 0 };
     let flags = MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0 | soft;
     let all = api.transforms(MFT_CATEGORY_VIDEO_ENCODER, flags, MFVideoFormat_NV12, Some(sub));
     let card = Card::open(&api).ok().map(std::rc::Rc::new);
-    let made = all.iter().find_map(|a| Encoder::new(api, a, card.clone(), sub, size, how).ok());
-    made.map(|e| Box::new(e) as Box<dyn Coding>)
+    let mut why = String::from("nincs hozzá kódoló");
+    for a in &all {
+        match Encoder::new(api, a, card.clone(), sub, size, how) {
+            Ok(e) => return Ok(Box::new(e)),
+            Err(e) => why = format!("a kódoló nem indul: {}", code(&e)),
+        }
+    }
+    Err(why)
 }
 
 struct Encoder {

@@ -453,7 +453,7 @@ pub fn self_test(engine: Engine, o: &Options) -> Result<(), String> {
     if !os::CONFINES {
         println!("[--]   a fájlokat, a hálózatot és a programokat ezen a rendszeren még semmi sem védi");
     }
-    println!("[--]   {}", crate::film::try_out(&mut check));
+    crate::film::try_out(&mut check).lines().for_each(|l| println!("[--]   {l}"));
     // It ends the process of the first page.
     services_test(&mut b, o, port, &mut check)?;
     if failed == 0 { Ok(()) } else { Err(format!("{failed} próba nem sikerült")) }

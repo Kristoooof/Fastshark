@@ -103,6 +103,12 @@ pub fn fetch(
             data_page(engine)
         }
         "memory" => memory_page(sites),
+        "video" => format!(
+            "<!doctype html><html lang=hu><title>Videó</title><style>body{{font:15px/1.5 system-ui;max-width:900px;\
+             margin:40px auto;padding:0 24px;color:#1d2b33}}</style><h1>Videó</h1><p>{}</p><p>Amit a videókártya nem tud, \
+             azt a Fastshark a saját dekódereivel játssza le.</p>",
+            escape(&crate::film::what_it_can()).replace('\n', "<br>")
+        ),
         _ => return Err("Nincs ilyen beépített oldal.".to_string().into()),
     };
     Ok(written(&address, html))
@@ -303,6 +309,12 @@ fn memory_page(sites: &Sites) -> String {
         let _ = write!(rows, "<tr><td>{}<td>{}<td>{}", escape(name), r.pages, mb(used));
         for v in [r.documents + r.styles, r.layouts, r.images + r.bitmaps, r.fonts] {
             let _ = write!(rows, "<td>{}", mb(v));
+        }
+        if let Some((id, by)) = site.film() {
+            let used = of(id);
+            total += used;
+            let by = if by.is_empty() { String::new() } else { format!(" – {}", escape(&by)) };
+            let _ = write!(rows, "<tr><td>&nbsp;&nbsp;↳ videó{by}<td><td>{}<td><td><td><td>", mb(used));
         }
     }
     let n = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);

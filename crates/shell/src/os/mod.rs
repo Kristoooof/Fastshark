@@ -36,13 +36,13 @@ pub fn speech() -> Option<Arc<dyn Speech>> {
 }
 
 /// The decoder of the graphics card, or with `soft` that of the system.
-pub fn film_decoder(kind: Codec, size: (u32, u32), soft: bool) -> Option<Box<dyn crate::film::Backend>> {
+pub fn film_decoder(kind: Codec, size: (u32, u32), soft: bool) -> Result<Box<dyn crate::film::Backend>, String> {
     #[cfg(windows)]
     return film::open(kind, size, soft);
     #[cfg(not(windows))]
     {
         let _ = (kind, size, soft);
-        None
+        Err("csak Windowson van".into())
     }
 }
 
@@ -52,13 +52,13 @@ pub fn film_encoder(
     size: (u32, u32),
     how: (u32, u32),
     soft: bool,
-) -> Option<Box<dyn crate::film::Coding>> {
+) -> Result<Box<dyn crate::film::Coding>, String> {
     #[cfg(windows)]
     return film::encoder(kind, size, how, soft);
     #[cfg(not(windows))]
     {
         let _ = (kind, size, how, soft);
-        None
+        Err("csak Windowson van".into())
     }
 }
 

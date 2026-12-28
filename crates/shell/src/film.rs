@@ -82,7 +82,8 @@ pub enum Event {
         handle: u64,
         name: String,
     },
-    Refused,
+    /// With the reason.
+    Refused(String),
     Picture {
         slot: u8,
         pts: i64,
@@ -100,7 +101,7 @@ pub enum Event {
     /// Nothing more will come.
     Failed,
 }
-wire!(enum Event { Ready { handle, name }, Refused, Picture { slot, pts, width, height }, Packet { pts, key, data }, Done, Failed });
+wire!(enum Event { Ready { handle, name }, Refused(why), Picture { slot, pts, width, height }, Packet { pts, key, data }, Done, Failed });
 
 /// What a film is for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -203,6 +204,8 @@ struct State {
     failures: u32,
     /// Codecs that the machine does not know.
     unknown: Vec<(u8, bool)>,
+    /// Why the last one was refused.
+    why: String,
     films: HashMap<u64, Film>,
     /// Counts up whenever a film ends, for the one who waits for silence.
     ends: u64,
@@ -224,6 +227,11 @@ pub struct Desk {
 impl Desk {
     pub fn new(tell: Tell, share: Share, soft: bool) -> Arc<Desk> {
         Arc::new(Desk { state: Mutex::default(), tell, share, soft, unconfined: AtomicBool::new(false) })
+    }
+
+    /// Why the last film was refused.
+    fn why(&self) -> String {
+        lock(&self.state).why.clone()
     }
 
     /// The process and who does the work in it.
@@ -252,7 +260,7 @@ impl Desk {
         };
         if let Some(what) = what {
             if s.films.contains_key(&id) || self.open(&mut s, id, what).is_none() {
-                (self.tell)(id, Event::Refused);
+                (self.tell)(id, Event::Refused(String::new()));
             }
             return;
         }
@@ -393,10 +401,11 @@ impl Desk {
                 f.waiting = f.waiting.saturating_sub(1);
                 (self.tell)(id, e);
             }
-            Event::Refused | Event::Failed => {
-                if e == Event::Refused {
+            Event::Refused(_) | Event::Failed => {
+                if let Event::Refused(why) = &e {
                     let new = (f.what.codec, is_made);
                     s.unknown.push(new);
+                    s.why = why.chars().take(200).collect();
                 }
                 self.close(&mut s, id);
                 (self.tell)(id, e);
@@ -742,7 +751,7 @@ pub fn try_out(check: &mut impl FnMut(&str, bool)) -> String {
     for (kind, name) in [(Codec::Vp9, "VP9"), (Codec::H264, "H.264")] {
         match there_and_back(&trial, kind, size, 24) {
             Some(n) => check(&format!("oda-vissza kódolva is jók ({name})"), n == 24),
-            None => println!("[--]   {name}: ezen a rendszeren nincs hozzá kódoló"),
+            None => println!("[--]   {name}: ezen a rendszeren nem próbálható ({})", trial.desk.why()),
         }
     }
     if os::CONFINES {
@@ -751,37 +760,48 @@ pub fn try_out(check: &mut impl FnMut(&str, bool)) -> String {
     what_it_can()
 }
 
-/// What the graphics card of the machine does.
+/// What the graphics card of the machine does, one line for each.
 pub fn what_it_can() -> String {
     use hard::Machine;
+    const KNOWN: [(Codec, &str); 3] = [(Codec::H264, "H.264"), (Codec::Vp9, "VP9"), (Codec::Av1, "AV1")];
+    if !mode().0 {
+        return "hardveres videó: ezen a rendszeren nincs".into();
+    }
     let size = (1920, 1080);
     let trial = Trial::new(false);
-    let known: Vec<&str> = [(Codec::H264, "H.264"), (Codec::Vp9, "VP9"), (Codec::Av1, "AV1")]
-        .into_iter()
-        .zip(1..)
-        .filter_map(|((k, name), id)| trial.open(id, k, size).map(|_| name))
-        .collect();
-    let Some((_, name)) = trial.desk.at_work().filter(|_| !known.is_empty()) else {
-        return "hardveres videó: ezen a gépen nincs".into();
-    };
-    let mut said = format!("hardveres videó: {name}: {}", known.join(", "));
-    if let (Some(mut r), Some(samples)) = (trial.open(9, Codec::Vp9, size), film(size, 30)) {
-        let (start, mut out) = (std::time::Instant::now(), Vec::new());
-        let ok = samples.iter().zip(0..).all(|(s, i)| r.decode(i, s.clone(), &mut out).is_ok());
-        if ok && r.finish(&mut out).is_ok() && !out.is_empty() {
-            let each = start.elapsed().as_secs_f64() * 1000.0 / out.len() as f64;
-            said += &format!(" (VP9, 1080p: {each:.1} ms képenként)");
-        }
+    let mut said = Vec::new();
+    let mut name = None;
+    for ((kind, codec), id) in KNOWN.into_iter().zip(1..) {
+        let line = trial.open(id, kind, size);
+        name = trial.desk.at_work().map(|w| w.1).filter(|n| !n.is_empty()).or(name);
+        said.push(match line {
+            None => format!("{codec} lejátszása: nem ({})", trial.desk.why()),
+            Some(mut r) => {
+                let samples = if kind == Codec::Vp9 { film(size, 30).unwrap_or_default() } else { Vec::new() };
+                let (start, mut out) = (std::time::Instant::now(), Vec::new());
+                let ok = samples.iter().zip(0..).all(|(s, i)| r.decode(i, s.clone(), &mut out).is_ok());
+                if ok && r.finish(&mut out).is_ok() && !out.is_empty() {
+                    let each = start.elapsed().as_secs_f64() * 1000.0 / out.len() as f64;
+                    format!("{codec} lejátszása: igen (1080p: {each:.1} ms képenként)")
+                } else if samples.is_empty() {
+                    format!("{codec} lejátszása: igen")
+                } else {
+                    format!("{codec} lejátszása: elindul, de hibázik")
+                }
+            }
+        });
     }
-    let makes: Vec<&str> = [(Codec::H264, "H.264"), (Codec::Av1, "AV1")]
-        .into_iter()
-        .zip(30..)
-        .filter_map(|((k, name), id)| trial.make(id, k, size).map(|_| name))
-        .collect();
-    if !makes.is_empty() {
-        said += &format!("; kódol: {}", makes.join(", "));
+    for ((kind, codec), id) in [KNOWN[0], KNOWN[2]].into_iter().zip(10..) {
+        let is_there = trial.make(id, kind, size).is_some();
+        said.push(if is_there {
+            format!("{codec} felvétele: igen")
+        } else {
+            format!("{codec} felvétele: nem ({})", trial.desk.why())
+        });
     }
-    said
+    let wall = if trial.desk.is_confined() { "" } else { "a videófolyamat nincs elzárva" };
+    said.insert(0, format!("videókártya: {} {wall}", name.unwrap_or("nem érhető el".into())));
+    said.join("\n")
 }
 
 // ---- In the process of the films ----
@@ -837,12 +857,12 @@ impl Coding for OwnCoding {
     }
 }
 
-fn coding(kind: Codec, size: (u32, u32), (bits, pictures): (u32, u32), soft: bool) -> Option<Box<dyn Coding>> {
+fn coding(kind: Codec, size: (u32, u32), (bits, pictures): (u32, u32), soft: bool) -> Result<Box<dyn Coding>, String> {
     let own = || {
         let e = VideoEncoder::new(bits.into(), pictures.into(), true).ok().filter(|_| soft && kind == Codec::Vp9)?;
         Some(Box::new(OwnCoding(e, (size.0 as usize, size.1 as usize))) as Box<dyn Coding>)
     };
-    os::film_encoder(kind, size, (bits, pictures), soft).or_else(own)
+    os::film_encoder(kind, size, (bits, pictures), soft).or_else(|why| own().ok_or(why))
 }
 
 /// Our own decoder, so that the way there and back can be tried everywhere.
@@ -888,8 +908,9 @@ impl Backend for Own {
     }
 }
 
-fn backend(kind: Codec, size: (u32, u32), soft: bool) -> Option<Box<dyn Backend>> {
-    os::film_decoder(kind, size, soft).or_else(|| Own::open(kind, size).filter(|_| soft && kind != Codec::H264))
+fn backend(kind: Codec, size: (u32, u32), soft: bool) -> Result<Box<dyn Backend>, String> {
+    let own = |why| Own::open(kind, size).filter(|_| soft && kind != Codec::H264).ok_or(why);
+    os::film_decoder(kind, size, soft).or_else(own)
 }
 
 /// Writes a picture down in the form that sites expect. `None` if it is not
@@ -990,7 +1011,10 @@ impl Work {
     }
 
     fn make(mut self, kind: Codec, how: (u32, u32), soft: bool) {
-        let Some(mut b) = coding(kind, self.size, how, soft) else { return self.say(Event::Refused) };
+        let mut b = match coding(kind, self.size, how, soft) {
+            Ok(b) => b,
+            Err(why) => return self.say(Event::Refused(why)),
+        };
         self.say(Event::Ready { handle: 0, name: b.name() });
         let (y, c) = parts(self.size.0, self.size.1);
         let mut planes = Vec::new();
@@ -1014,7 +1038,10 @@ impl Work {
     }
 
     fn run(mut self, kind: Codec, soft: bool) {
-        let Some(mut b) = backend(kind, self.size, soft) else { return self.say(Event::Refused) };
+        let mut b = match backend(kind, self.size, soft) {
+            Ok(b) => b,
+            Err(why) => return self.say(Event::Refused(why)),
+        };
         self.say(Event::Ready { handle: 0, name: b.name() });
         loop {
             let next = self.late.pop_front().or_else(|| self.jobs.recv().ok());
