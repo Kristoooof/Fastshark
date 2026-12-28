@@ -689,29 +689,38 @@ fn are_right(all: &[(i64, Picture)], size: (u32, u32)) -> usize {
 }
 
 /// Makes a film and takes it apart again. The pictures that are right, or
-/// nothing if one of both ways is not there.
-fn there_and_back(trial: &Trial, kind: Codec, size: (u32, u32), count: usize) -> Option<usize> {
+/// where it ended.
+fn there_and_back(trial: &Trial, kind: Codec, size: (u32, u32), count: usize) -> Result<usize, String> {
     use hard::{Coder, Machine};
-    let mut maker = trial.make(20, kind, size)?;
+    let at = |step: &'static str| move |_: Broken| step.to_string();
+    let mut maker = trial.make(20, kind, size).ok_or_else(|| trial.desk.why())?;
     let mut all = Vec::new();
     for i in 0..count {
-        all.extend(maker.encode(i as i64 * 1000, &picture(size, i), i == count / 2).ok()?);
+        let new = maker.encode(i as i64 * 1000, &picture(size, i), i == count / 2);
+        all.extend(new.map_err(|_| format!("a kódolásnál, a(z) {i}. képnél"))?);
     }
-    all.extend(maker.finish().ok()?);
+    all.extend(maker.finish().map_err(at("a kódolás végén"))?);
     let (mut out, mut text) = (Vec::new(), None);
-    let mut line = trial.open(21, kind, size)?;
-    for p in all {
+    let mut line = trial.open(21, kind, size).ok_or_else(|| trial.desk.why())?;
+    for (i, p) in all.iter().enumerate() {
         if kind == Codec::H264 && !p.setup.is_empty() && text.is_none() {
             text = H264Text::new(&p.setup).ok();
         }
         let data = match &mut text {
-            Some(t) => t.whole(&p.data).ok()?.to_vec(),
-            None => p.data,
+            Some(t) => t.whole(&p.data).map_err(at("a darabolásnál"))?.to_vec(),
+            None => p.data.clone(),
         };
-        line.decode(p.pts, data, &mut out).ok()?;
+        let r = line.decode(p.pts, data, &mut out);
+        r.map_err(|_| format!("a lejátszásnál, a(z) {i}. mintánál a {}-ből", all.len()))?;
     }
-    line.finish(&mut out).ok()?;
-    Some(are_right(&out, size))
+    line.finish(&mut out).map_err(at("a lejátszás végén"))?;
+    let right = are_right(&out, size);
+    if right != count {
+        let some: Vec<_> =
+            out.iter().take(3).map(|(t, p)| (*t, p.width, p.height, p.planes[0].first().copied())).collect();
+        println!("[--]   {} minta, {} kép, jó: {right}, az első: {some:?}", all.len(), out.len());
+    }
+    Ok(right)
 }
 
 /// Tries the way to the process for films and back. `check` hears what should
@@ -752,9 +761,9 @@ pub fn try_out(check: &mut impl FnMut(&str, bool)) -> String {
     let trial = Trial::new(true);
     for (kind, name) in [(Codec::Vp9, "VP9"), (Codec::H264, "H.264")] {
         match there_and_back(&trial, kind, size, 24) {
-            Some(n) => check(&format!("oda-vissza kódolva is jók ({name})"), n == 24),
-            None => {
-                println!("[--]   {name}: ezen a rendszeren nem próbálható ({})", trial.desk.why());
+            Ok(n) => check(&format!("oda-vissza kódolva is jók ({name})"), n == 24),
+            Err(why) => {
+                println!("[--]   {name}: ezen a rendszeren nem próbálható ({why})");
                 // The same without the walls tells whether they are to blame.
                 let free = coding(kind, size, (4_000_000, 30), true).map(|c| c.name());
                 println!("[--]   {name}, elzárás nélkül: kódol: {free:?}");
@@ -812,7 +821,10 @@ pub fn what_it_can() -> String {
         });
     }
     let wall = if trial.desk.is_confined() { "" } else { "a videófolyamat nincs elzárva" };
-    said.insert(0, format!("videókártya: {} {wall}", name.unwrap_or("nem érhető el".into())));
+    said.insert(
+        0,
+        format!("videóegység (a processzorban vagy a videókártyán): {} {wall}", name.unwrap_or("nem érhető el".into())),
+    );
     said.join("\n")
 }
 

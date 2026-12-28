@@ -10,10 +10,10 @@ use std::ffi::c_void;
 use std::mem::{ManuallyDrop, transmute};
 use std::ptr::null_mut;
 use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory1};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Variant::VARIANT;
@@ -38,6 +38,7 @@ type CreateDevice = unsafe extern "system" fn(
     *mut c_void,
     Out<ID3D11DeviceContext>,
 ) -> HRESULT;
+type CreateFactory = unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT;
 type EnumTransforms = unsafe extern "system" fn(
     GUID,
     i32,
@@ -57,6 +58,7 @@ struct Api {
     create_manager: CreateManager,
     find: EnumTransforms,
     create_device: CreateDevice,
+    create_factory: CreateFactory,
 }
 
 impl Api {
@@ -68,6 +70,7 @@ impl Api {
             (!l.is_null()).then_some(l)
         };
         let (platform, graphics) = (library(w!("mfplat.dll"))?, library(w!("d3d11.dll"))?);
+        let screens = library(w!("dxgi.dll"))?;
         macro_rules! get {
             ($from:expr, $name:literal, $what:ty) => {
                 // SAFETY: the field has the type that the documentation gives
@@ -83,6 +86,7 @@ impl Api {
             create_manager: get!(platform, "MFCreateDXGIDeviceManager", CreateManager),
             find: get!(platform, "MFTEnumEx", EnumTransforms),
             create_device: get!(graphics, "D3D11CreateDevice", CreateDevice),
+            create_factory: get!(screens, "CreateDXGIFactory1", CreateFactory),
         })
     }
 
@@ -146,7 +150,29 @@ fn nothing() -> windows::core::Error {
     windows::core::Error::from(windows::Win32::Foundation::E_POINTER)
 }
 
-/// The graphics card, as far as films need it.
+/// Everything in the machine that may know films: cards, and what many
+/// processors have built in. The latter come first: their pictures are in the
+/// memory of the processor already, and a large card can go on sleeping.
+fn adapters(api: &Api) -> Result<Vec<IDXGIAdapter1>> {
+    // SAFETY: places for the results; asks until there are no more.
+    unsafe {
+        let mut at = null_mut();
+        (api.create_factory)(&IDXGIFactory1::IID, &mut at).ok()?;
+        let factory = IDXGIFactory1::from_raw(at);
+        let mut all = Vec::new();
+        for i in 0..16 {
+            let Ok(a) = factory.EnumAdapters1(i) else { break };
+            let about = a.GetDesc1()?;
+            if about.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
+                all.push((about.DedicatedVideoMemory, a));
+            }
+        }
+        all.sort_by_key(|a| a.0);
+        Ok(all.into_iter().map(|a| a.1).collect())
+    }
+}
+
+/// One of them, as far as films need it.
 struct Card {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -155,13 +181,13 @@ struct Card {
 }
 
 impl Card {
-    fn open(api: &Api) -> Result<Card> {
+    fn open(api: &Api, adapter: &IDXGIAdapter1) -> Result<Card> {
         let (mut device, mut context) = (None, None);
-        // SAFETY: the usual device, and places for the results.
+        // SAFETY: an adapter of the system, and places for the results.
         unsafe {
             (api.create_device)(
-                null_mut(),
-                D3D_DRIVER_TYPE_HARDWARE,
+                adapter.as_raw(),
+                D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                 std::ptr::null(),
@@ -179,14 +205,14 @@ impl Card {
             (api.create_manager)(&mut token, &mut manager).ok()?;
             let manager: IMFDXGIDeviceManager = manager.ok_or_else(nothing)?;
             manager.ResetDevice(&device, token)?;
-            let about = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()?.Description;
+            let about = adapter.GetDesc1()?.Description;
             let end = about.iter().position(|c| *c == 0).unwrap_or(about.len());
             Ok(Card { device, context, manager, name: String::from_utf16_lossy(&about[..end]) })
         }
     }
 
     /// Whether the card itself knows the codec, not only a program for it.
-    fn decodes(&self, kind: Codec) -> bool {
+    fn decodes(&self, kind: Codec, (w, h): (u32, u32)) -> bool {
         let profile = match kind {
             Codec::H264 => D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
             Codec::Vp9 => D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0,
@@ -194,8 +220,14 @@ impl Card {
             _ => return false,
         };
         let Ok(d) = self.device.cast::<ID3D11VideoDevice>() else { return false };
-        // SAFETY: a valid profile and format.
-        unsafe { d.CheckVideoDecoderFormat(&profile, DXGI_FORMAT_NV12) }.is_ok_and(|yes| yes.as_bool())
+        let about =
+            D3D11_VIDEO_DECODER_DESC { Guid: profile, SampleWidth: w, SampleHeight: h, OutputFormat: DXGI_FORMAT_NV12 };
+        // SAFETY: a valid profile, format and size. Older ones only know films
+        // up to some size.
+        unsafe {
+            d.CheckVideoDecoderFormat(&profile, DXGI_FORMAT_NV12).is_ok_and(|yes| yes.as_bool())
+                && d.GetVideoDecoderConfigCount(&about).is_ok_and(|n| n > 0)
+        }
     }
 }
 
@@ -221,16 +253,41 @@ fn format_of(kind: Codec) -> Option<GUID> {
 /// `None` if the machine cannot do it, or with `soft` not even Windows.
 pub fn open(kind: Codec, size: (u32, u32), soft: bool) -> std::result::Result<Box<dyn Backend>, String> {
     let api = ready()?;
-    let card = Card::open(&api).map_err(|e| format!("a videókártya nem érhető el: {}", code(&e)));
-    let card = card.and_then(|c| if c.decodes(kind) { Ok(c) } else { Err(format!("{}: nem tudja", c.name)) });
-    let card = if soft { card.ok() } else { Some(card?) };
+    let adapters = adapters(&api).unwrap_or_default();
+    let mut why = String::from("a Windowsban nincs hozzá dekóder");
+    if adapters.is_empty() {
+        why = "a gépben nincs hozzá való egység".into();
+    }
     let sub = format_of(kind).ok_or("ismeretlen")?;
     let flags = MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0;
     let all = api.transforms(MFT_CATEGORY_VIDEO_DECODER, flags, sub, None);
-    let card = card.map(std::rc::Rc::new);
-    let mut why = String::from("a Windowsban nincs hozzá dekóder");
-    for a in &all {
-        match Decoder::new(api, a, card.clone(), sub, size, soft) {
+    let mut names = Vec::new();
+    for adapter in &adapters {
+        let card = match Card::open(&api, adapter) {
+            Ok(c) => std::rc::Rc::new(c),
+            Err(e) => {
+                why = format!("a videókártya nem érhető el: {}", code(&e));
+                continue;
+            }
+        };
+        if !card.decodes(kind, size) {
+            names.push(card.name.clone());
+            continue;
+        }
+        for a in &all {
+            match Decoder::new(api, a, Some(card.clone()), sub, size, soft) {
+                Ok(d) => return Ok(Box::new(d)),
+                Err(e) => why = format!("{}: a Windows dekódere nem indul, {e}", card.name),
+            }
+            // SAFETY: nobody uses it any more; the next try gets a new one.
+            let _ = unsafe { a.ShutdownObject() };
+        }
+    }
+    if !names.is_empty() {
+        why = format!("{why}; nem tudja: {}", names.join(", "));
+    }
+    for a in all.iter().filter(|_| soft) {
+        match Decoder::new(api, a, None, sub, size, soft) {
             Ok(d) => return Ok(Box::new(d)),
             Err(e) => why = format!("a Windows dekódere nem indul, {e}"),
         }
@@ -515,13 +572,19 @@ pub fn encoder(
     let soft = if soft { MFT_ENUM_FLAG_SYNCMFT.0 } else { 0 };
     let flags = MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0 | soft;
     let all = api.transforms(MFT_CATEGORY_VIDEO_ENCODER, flags, MFVideoFormat_NV12, Some(sub));
-    let card = Card::open(&api).ok().map(std::rc::Rc::new);
+    let cards = adapters(&api).unwrap_or_default();
+    let cards: Vec<_> = cards.iter().filter_map(|a| Card::open(&api, a).ok()).map(std::rc::Rc::new).collect();
     let mut why = String::from("nincs hozzá kódoló");
-    for a in &all {
-        match Encoder::new(api, a, card.clone(), sub, size, how) {
+    // Each belongs to one maker, and only gets along with what that has made.
+    // Some take pictures without any.
+    let with = || cards.iter().cloned().map(Some).chain([None]);
+    for (a, card) in all.iter().flat_map(|a| with().map(move |c| (a, c))) {
+        match Encoder::new(api, a, card, sub, size, how) {
             Ok(e) => return Ok(Box::new(e)),
             Err(e) => why = format!("a kódoló nem indul, {e}"),
         }
+        // SAFETY: nobody uses it any more; the next try gets a new one.
+        let _ = unsafe { a.ShutdownObject() };
     }
     Err(why)
 }

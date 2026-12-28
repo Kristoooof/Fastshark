@@ -105,7 +105,7 @@ pub fn fetch(
         "memory" => memory_page(sites),
         "video" => format!(
             "<!doctype html><html lang=hu><title>Videó</title><style>body{{font:15px/1.5 system-ui;max-width:900px;\
-             margin:40px auto;padding:0 24px;color:#1d2b33}}</style><h1>Videó</h1><p>{}</p><p>Amit a videókártya nem tud, \
+             margin:40px auto;padding:0 24px;color:#1d2b33}}</style><h1>Videó</h1><p>{}</p><p>Amit a gép videóegysége nem tud, \
              azt a Fastshark a saját dekódereivel játssza le.</p>",
             escape(&crate::film::what_it_can()).replace('\n', "<br>")
         ),

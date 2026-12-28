@@ -711,9 +711,10 @@ az 1080p-s, 30 képes AV1 kihagyott kép nélkül megy.
 - **Külön folyamat** (`film.rs`): minden webhely, amely videót mutat, kap egyet; 20 mp nyugalom után véget ér. Ugyanúgy el van zárva, mint a
   webhelyeké, csak a videókártya kezelőjének könyvtárait engedi be. A webhely a böngészőn át küldi a mintákat, a képek közös memóriában
   jönnek vissza. A böngésző egyik félnek sem hisz: a méretet, a helyek sorrendjét és a mennyiséget is ellenőrzi.
-- **Dekódolás** (`os/film.rs`): a Windows dekódere H.264-hez, VP9-hez és AV1-hez, Direct3D 11-gyel, ha maga a kártya is tudja, és a videó
-  nagyobb 640×480-nál. Bármi hiba esetén a lejátszó a legközelebbi kulcskockától a saját dekóderrel folytatja.
-- **Kódolás**: a kártya H.264- és AV1-kódolója a `VideoEncoder`-hez; a `MediaRecorder` MP4-be is ír (H.264 és Opus, saját író).
+- **Dekódolás** (`os/film.rs`): a Windows dekódere H.264-hez, VP9-hez és AV1-hez, Direct3D 11-gyel. Minden
+  egységet végignéz, elsőként a processzorba építettet (Intel, AMD): onnan olcsóbb visszaolvasni a képet, és a nagy kártya pihenhet.
+  Csak 640×480 felett, és ha az egység az adott méretet is tudja. Bármi hiba esetén a lejátszó a legközelebbi kulcskockától a saját dekóderrel folytatja.
+- **Kódolás**: az egységek H.264- és AV1-kódolója a `VideoEncoder`-hez; a `MediaRecorder` MP4-be is ír (H.264 és Opus, saját író).
   Kódoló nélküli gépen az MP4-et nem ígérjük, ott marad a saját VP9.
 - **Mit tud a gép:** `fastshark://video`, vagy `fastshark --self-test`. Kikapcsolás: `--no-hardware`. Linuxon a teljes út a saját
   dekóderrel próbálható: `FASTSHARK_FILM=1`.
