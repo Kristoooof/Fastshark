@@ -922,3 +922,18 @@ fn webgl() {
 fn small_things() {
     compare("small_things");
 }
+
+#[test]
+fn reading_aloud() {
+    compare("reading_aloud");
+}
+
+#[test]
+fn codecs() {
+    compare("codecs");
+}
+
+#[test]
+fn shared_worker() {
+    compare("shared_worker");
+}

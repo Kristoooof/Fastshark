@@ -12,6 +12,7 @@ use crate::net::{Answered, Brake, CacheMode, Credentials, Fetch, Fetched, Flow, 
 use crate::page::Navigation;
 use crate::services::Who;
 use crate::socket::{self, Action, Connect, Listener};
+use crate::speech;
 use crate::state::Control;
 
 use fastshark_js::code::{Code, Source};
@@ -1618,6 +1619,62 @@ fn request(vm: &mut Vm, c: Call) -> Res {
     Ok(num(id as f64))
 }
 
+/// `(what, number, text, voice, rate, pitch, volume)`: whether there is anybody
+/// who could speak.
+fn speech(vm: &mut Vm, c: Call) -> Res {
+    use speech::{Action as A, Say};
+    let act = match arg_text(vm, c, 0)?.as_str() {
+        "say" => A::Say(Say {
+            id: number(vm, c, 1)? as u32,
+            text: arg_text(vm, c, 2)?,
+            voice: arg_text(vm, c, 3)?,
+            rate: number(vm, c, 4)? as f32,
+            pitch: number(vm, c, 5)? as f32,
+            volume: number(vm, c, 6)? as f32,
+        }),
+        "stop" => A::Stop,
+        "pause" => A::Pause,
+        "resume" => A::Resume,
+        _ => A::Voices,
+    };
+    let w = world(vm);
+    if w.speaker.is_none()
+        && let Some(s) = &w.engine.speech
+    {
+        let inbox = Mutex::new(w.inbox.clone());
+        let tell = move |e| {
+            let _ = inbox.lock().unwrap_or_else(PoisonError::into_inner).send(Msg::Speech(e));
+        };
+        w.speaker = Some(s.open(Box::new(tell)));
+    }
+    let speaker = w.speaker.as_ref();
+    speaker.into_iter().for_each(|s| s.act(act.clone()));
+    Ok(Value::Bool(speaker.is_some()))
+}
+
+pub fn speech_event(vm: &mut Vm, e: speech::Event) {
+    use speech::Event as E;
+    vm.enter(|vm| {
+        let n = |v: u32| num(f64::from(v));
+        let args = match e {
+            E::Voices(all) => {
+                let mut flat = Vec::with_capacity(all.len() * 3);
+                for v in all {
+                    flat.extend([text_value(&v.name), text_value(&v.language), Value::Bool(v.is_default)]);
+                }
+                vec![text_value("voices"), Value::Obj(vm.new_array(flat))]
+            }
+            E::Started(id) => vec![text_value("start"), n(id)],
+            E::Word(id, at, length) => vec![text_value("word"), n(id), n(at), n(length)],
+            E::Ended(id) => vec![text_value("end"), n(id)],
+            E::Failed(id) => vec![text_value("error"), n(id)],
+        };
+        if let Err(e) = super::hook(vm, "speechEvent", &args) {
+            super::report(vm, e);
+        }
+    });
+}
+
 /// `(address, protocols)`: the number of the connection.
 fn socket(vm: &mut Vm, c: Call) -> Res {
     let Ok(url) = Url::parse(&arg_text(vm, c, 0)?) else { return Err(vm.type_error("Invalid URL")) };
@@ -2196,6 +2253,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("squeezed", 1, super::pack::end),
         ("requestNow", 8, request_now),
         ("cancel", 1, cancel),
+        ("speech", 1, speech),
         ("socket", 2, socket),
         ("socketSend", 2, socket_send),
         ("socketClose", 3, socket_close),
@@ -2216,6 +2274,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
     ];
     vm.methods(o, all);
     vm.methods(o, super::canvas::NATIVES);
+    vm.methods(o, super::codecs::NATIVES);
     vm.methods(o, super::motion::NATIVES);
     vm.methods(o, super::worker::NATIVES);
     vm.methods(o, super::database::NATIVES);

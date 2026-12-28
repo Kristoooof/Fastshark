@@ -1140,6 +1140,7 @@ dependencies = [
  "rustix 1.1.7",
  "softbuffer",
  "sys-locale",
+ "windows",
  "windows-sys 0.61.2",
  "winit",
  "winresource",

@@ -33,6 +33,7 @@ pub mod services;
 pub mod session;
 mod shared;
 pub mod socket;
+pub mod speech;
 pub mod state;
 pub mod store;
 pub mod style;

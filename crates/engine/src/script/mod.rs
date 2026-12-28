@@ -4,6 +4,7 @@
 
 mod affect;
 mod canvas;
+mod codecs;
 mod database;
 pub mod frames;
 pub mod habits;
@@ -54,7 +55,7 @@ use std::hash::Hasher;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -401,6 +402,9 @@ pub(crate) enum Msg {
     /// A message of a script in another thread.
     Packed(worker::To, worker::Parcel),
     Socket(u64, socket::Event),
+    Speech(crate::speech::Event),
+    /// From a decoder of the page, by its number.
+    Decoded(u64, Box<codecs::Done>),
     Database(crate::database::Happened),
     /// An event for a service worker, with the number for its answer.
     Service(u64, Option<Box<crate::services::Event>>),
@@ -631,7 +635,15 @@ pub(crate) struct World {
     looked: Instant,
     files: Files,
     workers: HashMap<u64, Script>,
+    /// Those that other pages may use as well.
+    shared_workers: Vec<Arc<worker::Shared>>,
+    /// This is one of them.
+    shared: Option<Weak<worker::Shared>>,
     sockets: HashMap<u64, Box<dyn socket::Line>>,
+    /// Films and sound that scripts take apart.
+    codecs: HashMap<u64, Sender<codecs::Job>>,
+    /// Reads aloud for this page.
+    speaker: Option<Box<dyn crate::speech::Speaker>>,
     /// The number a worker has in the thread that made it.
     /// The script of this worker has not run yet.
     worker_begins: bool,
@@ -844,7 +856,11 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         looked: Instant::now(),
         files: setup.files.clone(),
         workers: HashMap::default(),
+        shared_workers: Vec::new(),
+        shared: setup.worker.as_ref().and_then(|o| o.shared.clone()),
         sockets: HashMap::default(),
+        codecs: HashMap::default(),
+        speaker: None,
         parent: setup.worker.as_ref().and_then(|o| Some((o.id, o.parent.clone()?))),
         worker_begins: setup.worker.is_some(),
         duty: setup.worker.as_ref().and_then(|o| o.service.clone()).map(service::Duty::new),
@@ -877,6 +893,7 @@ fn run_prelude(vm: &mut Vm, worker: Option<&worker::Origin>) -> bool {
                 text_value(&o.name),
                 Value::Bool(o.module),
                 Value::Bool(o.service.is_some()),
+                Value::Bool(o.shared.is_some()),
             ];
             let about = Value::Obj(vm.new_array(about));
             nodes::put(vm, dollar, "worker", about);
@@ -2084,6 +2101,8 @@ fn receive(vm: &mut Vm, m: Msg) {
             }
         }),
         Msg::Socket(id, e) => host::socket_event(vm, id, e),
+        Msg::Speech(e) => host::speech_event(vm, e),
+        Msg::Decoded(id, d) => codecs::decoded(vm, id, *d),
         Msg::Database(h) => vm.enter(|vm| {
             if let Err(e) = hook(vm, "dbEvent", &database::arguments(h)) {
                 report(vm, e);

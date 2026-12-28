@@ -47,6 +47,8 @@ pub struct Engine {
     pub services: crate::services::Services,
     /// All sound of this process.
     pub mixer: Arc<Mixer>,
+    /// The voices of the system, if there are any.
+    pub speech: Option<Arc<dyn crate::speech::Speech>>,
     /// For threads that go on by themselves, see `shared`.
     me: OnceLock<Weak<Engine>>,
 }
@@ -90,6 +92,7 @@ impl Engine {
             depot: Arc::default(),
             services: Default::default(),
             mixer: Mixer::new(None),
+            speech: None,
             me: OnceLock::new(),
         }
     }

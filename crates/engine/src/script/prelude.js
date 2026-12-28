@@ -1328,7 +1328,7 @@ element('HTMLSlotElement', 'slot', 'name', class extends HTMLElement {
 element('HTMLTemplateElement', 'template', '', class extends HTMLElement { get content() { return $.content(this); } });
 element('HTMLIFrameElement', 'iframe', 'src:u srcdoc name width height allow allowFullscreen:b loading referrerPolicy frameBorder scrolling align marginWidth marginHeight longDesc:u', class extends HTMLElement { get contentWindow() { return $.frameWindow(this); } get contentDocument() { return $.frameDocument(this); } getSVGDocument() { return this.contentDocument; } get sandbox() { return cached(this, 'sandbox', () => new DOMTokenList(this, 'sandbox')); } set sandbox(v) { this.setAttribute('sandbox', v); } });
 const CTX = $.shared('context'), LOOK = $.shared('look'), LIST = $.shared('steps');
-const nodeOf = c => { const g = c && c[CACHE] && c[CACHE].context; if (g && g.flush2d) g.flush2d(); return c instanceof OffscreenCanvas || c instanceof ImageBitmap ? c[CTX] : c; };
+const nodeOf = c => { const g = c && c[CACHE] && c[CACHE].context; if (g && g.flush2d) g.flush2d(); return c instanceof OffscreenCanvas || c instanceof ImageBitmap ? c[CTX] : codecs.used() && c instanceof codecs('VideoFrame') ? codecs('canvasOf')(c) : c; };
 const fileOf = (c, type, quality) => {
   const r = $.export(nodeOf(c), String(type === undefined ? '' : type), typeof quality === 'number' ? quality : undefined);
   if (r === null) throw new DOMException("Failed to export the canvas: Tainted canvases may not be exported.", 'SecurityError');
@@ -1412,6 +1412,7 @@ const sizeOf = i => {
     if (!i.width || !i.height) { if (i instanceof ImageBitmap) return null; throw new DOMException('The image argument is a canvas element with a width or height of 0.', 'InvalidStateError'); }
     return [i.width, i.height];
   }
+  const f = codecs.used() && i instanceof codecs('VideoFrame') ? i : null; if (f) { if (!f.displayWidth) throw new DOMException("The image argument is a VideoFrame that is closed.", 'InvalidStateError'); return [f.displayWidth, f.displayHeight]; }
   if (i instanceof HTMLVideoElement) return i.readyState >= 2 && i.videoWidth ? [i.videoWidth, i.videoHeight] : null;
   if (i instanceof SVGElement) return null;
   throw new TypeError("The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'");
@@ -3512,10 +3513,25 @@ class Worker extends EventTarget {
 }
 handlers(Worker.prototype, 'message messageerror error');
 expose(MessagePort, MessageChannel, BroadcastChannel, Worker);
+const sharedKit = () => {
+  class SharedWorker extends EventTarget {
+    constructor(url, o = {}) {
+      super(); need(arguments, 1); const { name = '', type = 'classic' } = typeof o === 'object' && o ? o : { name: o };
+      const p = $.url(String(url), doc.baseURI); if (!p) throw new DOMException(`Failed to construct 'SharedWorker': Invalid URL.`, 'SyntaxError');
+      if (!/^(blob|data):/.test(p[0]) && p[1] !== partsOrigin(doc.URL)) throw new DOMException(`Failed to construct 'SharedWorker': Script at '${p[0]}' cannot be accessed from origin '${partsOrigin(doc.URL)}'.`, 'SecurityError');
+      const [near, far] = $.newPorts(), id = $.newSharedWorker(p[0], type === 'module', String(name), far); hidden(this, S, { port: MessagePort.receive(near) });
+      if (id > 0) WORKERS.set(id, this); else $.task(() => dispatch(this, trust(new Event('error')), true));
+    }
+    get port() { return this[S].port; }
+  }
+  handlers(SharedWorker.prototype, 'error'); tagged(SharedWorker); return { SharedWorker };
+};
 let early = $.worker ? [] : null;
 const arrived = (target, b) => { const [data, ports] = unpacked(b); return new MessageEvent('message', { data, ports }); };
 $.received = (kind, id, b) => {
   if (kind === 'me') { if (early) early.push(b); else dispatch(window, trust(arrived(window, b)), true); return; }
+  if (kind === 'connect') { if (early) return void early.push(b); const port = MessagePort.receive(b[1][0]); dispatch(window, trust(new MessageEvent('connect', { data: null, ports: [port], source: port })), true); return; }
+  if (kind === 'unstarted') { const w = WORKERS.get(id); WORKERS.delete(id); if (w) dispatch(w, trust(new Event('error')), true); return; }
   if (kind === 'service') return void service('deliver')(id, b);
   if (kind === 'client') { $.fromClient(id, b); return; }
   if (kind === 'port') { const p = PORTS.get(id); if (p) { const [data, ports] = unpacked(b); p.take({ data, ports }); } return; }
@@ -4616,10 +4632,10 @@ const ticking = (e, m) => {
   else if (!m.seeking) PLAYING.delete(e);
   bar(e); if (e[CACHE] && e[CACHE].textTracks) captions(e);
   // Films, but not the small ones that decorate a page.
-  const now = [...PLAYING].some(p => p instanceof HTMLVideoElement && !p[M].paused && !(p[M].muted && p.loop));
-  if (now !== awake) { awake = now; $.awake(now); }
+  stayAwake();
 };
-let awake = false;
+let awake = false; const LOCKS = new Set();
+const stayAwake = () => { const now = LOCKS.size > 0 || [...PLAYING].some(p => p instanceof HTMLVideoElement && !p[M].paused && !(p[M].muted && p.loop)); if (now !== awake) { awake = now; $.awake(now); } };
 // The controls that `controls` asks for. How they look is in paint.rs.
 const bar = e => {
   const m = e[M]; if (!m || !m.film) return;
@@ -5441,6 +5457,60 @@ const trustKit = () => {
 };
 onDemand(trustKit, ['TrustedHTML', 'TrustedScript', 'TrustedScriptURL', 'TrustedTypePolicy', 'TrustedTypePolicyFactory', 'trustedTypes']);
 
+// ---- Reading aloud ----
+
+const speechKit = () => {
+  const SpeechSynthesisVoice = sealed('SpeechSynthesisVoice', 'voiceURI name lang localService default');
+  const SpeechSynthesisEvent = eventClass('SpeechSynthesisEvent', Event, { utterance: null, charIndex: 0, charLength: 0, elapsedTime: 0, name: '' }), SpeechSynthesisErrorEvent = eventClass('SpeechSynthesisErrorEvent', SpeechSynthesisEvent, { error: '' });
+  class SpeechSynthesisUtterance extends EventTarget { constructor(text = '') { super(); hidden(this, S, { text: String(text), lang: '', voice: null, volume: 1, rate: 1, pitch: 1 }); } }
+  for (const k of ['text', 'lang']) accessor(SpeechSynthesisUtterance.prototype, k, function () { return this[S][k]; }, function (v) { this[S][k] = String(v); });
+  accessor(SpeechSynthesisUtterance.prototype, 'voice', function () { return this[S].voice; }, function (v) { if (v !== null && v !== undefined && !(v instanceof SpeechSynthesisVoice)) throw new TypeError("Failed to set the 'voice' property on 'SpeechSynthesisUtterance': Failed to convert value to 'SpeechSynthesisVoice'."); this[S].voice = v ?? null; });
+  for (const [k, from, to] of [['volume', 0, 1], ['rate', 0.1, 10], ['pitch', 0, 2]]) accessor(SpeechSynthesisUtterance.prototype, k, function () { return this[S][k]; }, function (v) { v = +v; if (!isFinite(v)) throw new TypeError(`Failed to set the '${k}' property on 'SpeechSynthesisUtterance': The provided float value is non-finite.`); this[S][k] = Math.fround(Math.min(to, Math.max(from, v))); });
+  handlers(SpeechSynthesisUtterance.prototype, 'start end error pause resume mark boundary');
+  const SpeechSynthesis = sealed('SpeechSynthesis', ''); Object.setPrototypeOf(SpeechSynthesis.prototype, EventTarget.prototype); handlers(SpeechSynthesis.prototype, 'voiceschanged');
+  // The voices, as soon as they are known. The first of the queue is being read.
+  let voices = null, queue = [], count = 0, paused = false; const all = new SpeechSynthesis(S, {}); hidden(all, LISTENERS, {}); if (!$.speech('voices')) voices = [];
+  const tell = (q, type, more = {}, C = SpeechSynthesisEvent) => dispatch(q.u, trust(new C(type, { utterance: q.u, elapsedTime: q.since ? (now() - q.since) / 1000 : 0, ...more })), true), fail = (q, error) => tell(q, 'error', { error }, SpeechSynthesisErrorEvent);
+  const near = (a, b) => a.toLowerCase().replace(/_/g, '-') === b.toLowerCase().replace(/_/g, '-'), first = l => l.split(/[-_]/)[0].toLowerCase();
+  const go = () => {
+    const q = queue[0]; if (!q || q.id || !voices) return; const { text, lang, voice, volume, rate, pitch } = q.u[S], l = lang || doc.documentElement?.lang || '';
+    const v = voices.find(v => voice && v.name === voice.name) || l && (voices.find(v => near(v.lang, l)) || voices.find(v => first(v.lang) === first(l))) || voices.find(v => v.default) || voices[0];
+    q.id = ++count; if (v) $.speech('say', q.id, text, v.name, rate, pitch, volume); else $.task(() => { if (queue[0] === q) { queue.shift(); fail(q, 'synthesis-unavailable'); go(); } });
+  };
+  $.speechEvent = (kind, id, at, length) => {
+    if (kind === 'voices') { voices = []; for (let i = 0; i < id.length; i += 3) voices.push(new SpeechSynthesisVoice(S, { voiceURI: id[i], name: id[i], lang: id[i + 1], localService: true, default: id[i + 2] })); if (voices.length) dispatch(all, trust(new Event('voiceschanged')), true); go(); return; }
+    const q = queue[0]; if (!q || q.id !== id) return; if (kind === 'start') { q.since = now(); tell(q, 'start'); }
+    else if (kind === 'word') tell(q, 'boundary', { name: 'word', charIndex: at, charLength: length }); else { queue.shift(); if (kind === 'end') tell(q, 'end', { charIndex: q.u[S].text.length }); else fail(q, 'synthesis-failed'); go(); }
+  };
+  getters(SpeechSynthesis.prototype, { pending: () => queue.length > 1 || queue.length === 1 && !queue[0].id, speaking: () => queue.length > 0 && !!queue[0].id, paused: () => paused });
+  Object.assign(SpeechSynthesis.prototype, {
+    getVoices: () => voices ? [...voices] : [],
+    speak(u) { need(arguments, 1); if (!(u instanceof SpeechSynthesisUtterance)) throw new TypeError("Failed to execute 'speak' on 'SpeechSynthesis': parameter 1 is not of type 'SpeechSynthesisUtterance'."); const q = { u, id: 0, since: 0 }; if (!activation.hasBeenActive) { $.task(() => fail(q, 'not-allowed')); return; } queue.push(q); go(); },
+    cancel() { const old = queue; queue = []; if (old.length) $.speech('stop'); old.forEach(q => $.task(() => fail(q, q.since ? 'interrupted' : 'canceled'))); },
+    pause() { if (paused) return; paused = true; $.speech('pause'); const q = queue[0]; if (q && q.since) $.task(() => tell(q, 'pause')); }, resume() { if (!paused) return; paused = false; $.speech('resume'); const q = queue[0]; if (q && q.since) $.task(() => tell(q, 'resume')); },
+  });
+  tagged(SpeechSynthesisUtterance); return { SpeechSynthesis, SpeechSynthesisUtterance, SpeechSynthesisVoice, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, speechSynthesis: all };
+};
+if (!$.worker) onDemand(speechKit, ['SpeechSynthesis', 'SpeechSynthesisUtterance', 'SpeechSynthesisVoice', 'SpeechSynthesisEvent', 'SpeechSynthesisErrorEvent', 'speechSynthesis']);
+
+if (!$.worker) onDemand(sharedKit, ['SharedWorker']);
+
+// ---- Keeping the screen on ----
+
+if ($.secure && !$.worker) {
+  const WakeLock = sealed('WakeLock', ''), WakeLockSentinel = sealed('WakeLockSentinel', 'released type'); Object.setPrototypeOf(WakeLockSentinel.prototype, EventTarget.prototype); handlers(WakeLockSentinel.prototype, 'release');
+  const end = l => { if (l[S].released) return; l[S].released = true; LOCKS.delete(l); stayAwake(); dispatch(l, trust(new Event('release')), true); };
+  Object.assign(WakeLockSentinel.prototype, { async release() { end(this); } });
+  WakeLock.prototype.request = { async request(type = 'screen') {
+    if (String(type) !== 'screen') throw new TypeError(`Failed to execute 'request' on 'WakeLock': The provided value '${type}' is not a valid enum value of type WakeLockType.`);
+    if (!$.visible()) throw new DOMException("Failed to execute 'request' on 'WakeLock': The requesting page is not visible", 'NotAllowedError');
+    const l = new WakeLockSentinel(S, { released: false, type: 'screen' }); hidden(l, LISTENERS, {}); LOCKS.add(l); stayAwake(); return l;
+  } }.request;
+  // Nobody looks at a page in the background.
+  doc.addEventListener('visibilitychange', () => { if (!$.visible()) [...LOCKS].forEach(end); });
+  const locks = new WakeLock(S, {}); getters(Navigator.prototype, { wakeLock: () => locks });
+}
+
 // ---- Small things ----
 
 if (!$.worker) {
@@ -5460,6 +5530,133 @@ if (!$.worker) {
 
 eventClass('WebGLContextEvent', Event, { statusMessage: '' });
 const webgl = onDemand(() => $.webgl()({ $, S, hidden, sealed, getters, constants, tagged, illegal, need, sizeOf, doc, WebGLContextEvent }), ['WebGLRenderingContext', ...'Object Buffer Framebuffer Program Renderbuffer Shader Texture UniformLocation ActiveInfo ShaderPrecisionFormat'.split(' ').map(n => 'WebGL' + n)]);
+
+// ---- Films and sound taken apart ----
+
+const codecKit = () => {
+  const no = (m, name) => { throw new DOMException(m, name); }, bytes = (v, what) => { const b = view(v); if (!b) throw new TypeError(`${what}: The provided value is not of type '([AllowShared] ArrayBuffer or [AllowShared] ArrayBufferView)'.`); return b; }, int = v => Math.trunc(+v) || 0;
+  const must = (o, names, what) => { for (const k of names) if (!o || o[k] === undefined) throw new TypeError(`Failed to construct '${what}': Failed to read the '${k}' property from '${what}Init': Required member is undefined.`); };
+  const chunk = name => {
+    const C = { [name]: class { constructor(o) { need(arguments, 1); must(o, ['data', 'timestamp', 'type'], name); if (o.type !== 'key' && o.type !== 'delta') throw new TypeError(`Failed to construct '${name}': Failed to read the 'type' property from '${name}Init': The provided value '${o.type}' is not a valid enum value of type ${name}Type.`); hidden(this, S, { type: o.type, timestamp: int(o.timestamp), duration: o.duration === undefined || o.duration === null ? null : int(o.duration), data: bytes(o.data, `Failed to construct '${name}'`).slice() }); } } }[name];
+    getters(C.prototype, { type() { return this[S].type; }, timestamp() { return this[S].timestamp; }, duration() { return this[S].duration; }, byteLength() { return this[S].data.length; } });
+    C.prototype.copyTo = { copyTo(d) { need(arguments, 1); const b = bytes(d, `Failed to execute 'copyTo' on '${name}'`); if (b.length < this[S].data.length) throw new TypeError(`Failed to execute 'copyTo' on '${name}': destination is not large enough.`); b.set(this[S].data); } }.copyTo; tagged(C, name); return C;
+  };
+  const EncodedVideoChunk = chunk('EncodedVideoChunk'), EncodedAudioChunk = chunk('EncodedAudioChunk');
+
+  const NUMBERS = { primaries: { bt709: 1, bt470bg: 5, smpte170m: 6, bt2020: 9, smpte432: 12 }, transfer: { bt709: 1, smpte170m: 6, linear: 8, 'iec61966-2-1': 13, pq: 16, hlg: 18 }, matrix: { rgb: 0, bt709: 1, bt470bg: 5, smpte170m: 6, 'bt2020-ncl': 9 } }, nameOf = (k, n) => Object.keys(NUMBERS[k]).find(x => NUMBERS[k][x] === n) || null;
+  class VideoColorSpace { constructor(o = {}) { const v = {}; for (const k of ['primaries', 'transfer', 'matrix']) { const x = o && o[k]; if (x !== undefined && x !== null && !(x in NUMBERS[k])) throw new TypeError(`Failed to construct 'VideoColorSpace': The provided value '${x}' is not a valid enum value.`); v[k] = x ?? null; } v.fullRange = o && o.fullRange !== undefined && o.fullRange !== null ? !!o.fullRange : null; hidden(this, S, v); } toJSON() { const { fullRange, matrix, primaries, transfer } = this[S]; return { fullRange, matrix, primaries, transfer }; } }
+  getters(VideoColorSpace.prototype, { primaries() { return this[S].primaries; }, transfer() { return this[S].transfer; }, matrix() { return this[S].matrix; }, fullRange() { return this[S].fullRange; } }); tagged(VideoColorSpace);
+
+  // The planes of a picture: how much smaller they are, as powers of two, and bytes for each place.
+  const Y = [0, 0, 1], PLANES = { I420: [Y, [1, 1, 1], [1, 1, 1]], I420A: [Y, [1, 1, 1], [1, 1, 1], Y], I422: [Y, [1, 0, 1], [1, 0, 1]], I444: [Y, Y, Y], NV12: [Y, [1, 1, 2]], RGBA: [[0, 0, 4]], RGBX: [[0, 0, 4]], BGRA: [[0, 0, 4]], BGRX: [[0, 0, 4]] };
+  const half = (v, s) => v + (1 << s) - 1 >> s, planesOf = (format, w, h) => { let at = 0; return PLANES[format].map(([sx, sy, n]) => { const p = { at, sx, sy, n, row: half(w, sx) * n, rows: half(h, sy) }; at += p.row * p.rows; return p; }); }, sum = l => l.reduce((n, p) => n + p.row * p.rows, 0);
+  const SRGB = { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'rgb', fullRange: true }, rgba = s => {
+    const { w, h, format, data } = s;
+    if (/^(RGB|BGR)/.test(format)) { const out = new Uint8ClampedArray(data), swap = format[0] === 'B', solid = format[3] === 'X'; if (swap || solid) for (let i = 0; i < out.length; i += 4) { if (swap) [out[i], out[i + 2]] = [out[i + 2], out[i]]; if (solid) out[i + 3] = 255; } return out; }
+    let flat = data; const [y, u, v, a] = planesOf(format, w, h); if (format === 'NV12') { flat = new Uint8Array(data.length); flat.set(data.subarray(0, u.at)); const n = u.row * u.rows / 2; for (let i = 0; i < n; i++) { flat[u.at + i] = data[u.at + 2 * i]; flat[u.at + n + i] = data[u.at + 2 * i + 1]; } } void y;
+    const c = s.color, out = new Uint8ClampedArray($.colored(flat, w, h, u.sx, u.sy, NUMBERS.matrix[c.matrix] ?? 2, NUMBERS.transfer[c.transfer] ?? 2, !!c.fullRange)); if (a) for (let i = 0; i < w * h; i++) out[4 * i + 3] = data[a.at + i]; void v; return out;
+  };
+  const rectOf = (r, what) => { const [x, y, w, h] = ['x', 'y', 'width', 'height'].map(k => +r[k] || 0); if (x < 0 || y < 0 || w <= 0 || h <= 0) throw new TypeError(`${what}: visibleRect is not valid.`); return { x, y, w, h }; };
+  class VideoFrame {
+    constructor(source, o = undefined) {
+      need(arguments, 1); const what = "Failed to construct 'VideoFrame'"; if (source === S) { hidden(this, S, o); return; }
+      const time = d => o && o.timestamp !== undefined ? int(o.timestamp) : d, long = d => o && o.duration !== undefined ? int(o.duration) : d; let s;
+      if (view(source)) {
+        must(o, ['codedHeight', 'codedWidth', 'format', 'timestamp'], 'VideoFrame'); const { format, codedWidth: w, codedHeight: h } = o; if (!PLANES[format]) throw new TypeError(`${what}: The provided value '${format}' is not a valid enum value of type VideoPixelFormat.`); if (!(w > 0 && h > 0) || w > 16384 || h > 16384) throw new TypeError(`${what}: Invalid coded size.`);
+        const b = bytes(source, what), all = planesOf(format, w, h), data = new Uint8Array(sum(all)); let from = 0;
+        all.forEach((p, i) => { const l = o.layout && o.layout[i], stride = l ? l.stride : p.row; let at = l ? l.offset : from; if (stride < p.row || at + stride * (p.rows - 1) + p.row > b.length) throw new TypeError(`${what}: data is not large enough.`); for (let y = 0; y < p.rows; y++, at += stride) data.set(b.subarray(at, at + p.row), p.at + y * p.row); from += p.row * p.rows; });
+        s = { format, data, w, h, color: { ...new VideoColorSpace(o.colorSpace || (/^(RGB|BGR)/.test(format) ? SRGB : { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false }))[S] }, time: time(0), long: long(null) }; s.vis = { x: 0, y: 0, w, h }; [s.dw, s.dh] = [w, h];
+      } else if (source instanceof VideoFrame) { const f = live(source, what); s = { ...f, time: time(f.time), long: long(f.long) }; }
+      else {
+        const size = sizeOf(source); if (!size) no(`${what}: The image source is not usable.`, 'InvalidStateError'); if ((!o || o.timestamp === undefined) && !(source instanceof HTMLVideoElement)) throw new TypeError(`${what}: VideoFrames can't be constructed from ${source instanceof HTMLCanvasElement ? 'HTMLCanvasElement' : 'this source'}s without a timestamp.`);
+        const [w, h] = size, c = doc.createElement('canvas'); c.width = w; c.height = h; const x = c.getContext('2d'); x.drawImage(source, 0, 0, w, h); const d = x.getImageData(0, 0, w, h).data; s = { format: o && o.alpha === 'discard' ? 'RGBX' : 'RGBA', data: new Uint8Array(d.buffer), w, h, vis: { x: 0, y: 0, w, h }, dw: w, dh: h, color: { ...SRGB }, time: time(source instanceof HTMLVideoElement ? Math.round(source.currentTime * 1e6) : 0), long: long(null) };
+      }
+      if (o && o.visibleRect) { s.vis = rectOf(o.visibleRect, what); if (s.vis.x + s.vis.w > s.w || s.vis.y + s.vis.h > s.h) throw new TypeError(`${what}: visibleRect is not valid.`); [s.dw, s.dh] = [s.vis.w, s.vis.h]; }
+      if (o && o.displayWidth !== undefined && o.displayHeight !== undefined) [s.dw, s.dh] = [int(o.displayWidth), int(o.displayHeight)]; s.open = true; s.canvas = null; hidden(this, S, s);
+    }
+    get format() { return this[S].open ? this[S].format : null; } get codedWidth() { return this[S].open ? this[S].w : 0; } get codedHeight() { return this[S].open ? this[S].h : 0; }
+    get codedRect() { const s = this[S]; return s.open ? new DOMRectReadOnly(0, 0, s.w, s.h) : null; } get visibleRect() { const { open, vis: v } = this[S]; return open ? new DOMRectReadOnly(v.x, v.y, v.w, v.h) : null; }
+    get displayWidth() { return this[S].open ? this[S].dw : 0; } get displayHeight() { return this[S].open ? this[S].dh : 0; } get timestamp() { return this[S].time; } get duration() { return this[S].long; } get colorSpace() { return this[S].open ? new VideoColorSpace(this[S].color) : new VideoColorSpace(); } get rotation() { return 0; } get flip() { return false; }
+    metadata() { live(this, "Failed to execute 'metadata' on 'VideoFrame'"); return {}; }
+    allocationSize(o = {}) { return laidOut(this, o, "Failed to execute 'allocationSize' on 'VideoFrame'").size; }
+    async copyTo(d, o = {}) { need(arguments, 1); const what = "Failed to execute 'copyTo' on 'VideoFrame'", { all, size, from, w, h } = laidOut(this, o, what), b = bytes(d, what); if (b.length < size) throw new TypeError(`${what}: destination is not large enough.`); void h; const data = from.data, own = planesOf(from.format, from.w, from.h); all.forEach((p, i) => { const q = own[i]; void w; for (let y = 0; y < p.rows; y++) { const at = q.at + ((p.y >> q.sy) + y) * q.row + (p.x >> q.sx) * q.n; b.set(data.subarray(at, at + p.row), p.offset + y * p.stride); } }); return all.map(({ offset, stride }) => ({ offset, stride })); }
+    clone() { return new VideoFrame(S, { ...live(this, "Failed to execute 'clone' on 'VideoFrame'") }); }
+    close() { const s = this[S]; s.open = false; s.data = s.canvas = null; }
+  }
+  const live = (f, what) => f[S].open ? f[S] : no(`${what}: VideoFrame is closed.`, 'InvalidStateError');
+  const laidOut = (f, o, what) => {
+    const s = live(f, what), format = o.format || s.format; let from = s; if (format !== s.format) { if (!/^(RGB|BGR)[AX]$/.test(format)) no(`${what}: This pixel format conversion is not supported.`, 'NotSupportedError'); const d = rgba(s); if (format[0] === 'B') for (let i = 0; i < d.length; i += 4) [d[i], d[i + 2]] = [d[i + 2], d[i]]; from = { format, data: new Uint8Array(d.buffer), w: s.w, h: s.h }; }
+    const r = o.rect ? rectOf(o.rect, what) : s.vis; if (r.x + r.w > s.w || r.y + r.h > s.h) throw new TypeError(`${what}: rect exceeds the coded size.`); let at = 0, size = 0;
+    const all = PLANES[format].map(([sx, sy, n], i) => { if ((r.x | r.y) & 1 && (sx || sy)) throw new TypeError(`${what}: rect is not sample-aligned.`); const row = half(r.w, sx) * n, rows = half(r.h, sy), l = o.layout && o.layout[i], p = { x: r.x, y: r.y, row, rows, offset: l ? l.offset : at, stride: l ? l.stride : row }; if (p.stride < row) throw new TypeError(`${what}: layout stride is too small.`); at += row * rows; size = Math.max(size, p.offset + p.stride * rows); return p; }); return { all, size, from, w: r.w, h: r.h };
+  };
+  tagged(VideoFrame);
+  // A canvas with the picture, for all that can draw one.
+  const canvasOf = f => {
+    const s = live(f, "Failed to execute 'drawImage'"); if (s.canvas) return s.canvas; const make = (w, h) => { const c = doc.createElement('canvas'); c.width = w; c.height = h; $.canvas(c); return c; }, c = make(s.vis.w, s.vis.h); $.putPixels(c, rgba(s), s.w, -s.vis.x, -s.vis.y, [s.vis.x, s.vis.y, s.vis.x + s.vis.w, s.vis.y + s.vis.h]);
+    if (s.dw === s.vis.w && s.dh === s.vis.h) return s.canvas = c; const d = make(s.dw, s.dh); $.drawImage(d, c, 0, 0, s.vis.w, s.vis.h, 0, 0, s.dw, s.dh); return s.canvas = d;
+  };
+
+  // Sound is kept as numbers from -1 to 1, each channel by itself.
+  const SOUNDS = { u8: [1, (v, i) => (v.getUint8(i) - 128) / 128, (v, i, x) => v.setUint8(i, Math.min(255, Math.max(0, Math.round(x * 128 + 128))))], s16: [2, (v, i) => v.getInt16(i, true) / 32768, (v, i, x) => v.setInt16(i, Math.min(32767, Math.max(-32768, Math.round(x * 32768))), true)], s32: [4, (v, i) => v.getInt32(i, true) / 2147483648, (v, i, x) => v.setInt32(i, Math.min(2147483647, Math.max(-2147483648, Math.round(x * 2147483648))), true)], f32: [4, (v, i) => v.getFloat32(i, true), (v, i, x) => v.setFloat32(i, x, true)] };
+  const soundOf = f => { const m = /^(u8|s16|s32|f32)(-planar)?$/.exec(f); return m && [...SOUNDS[m[1]], !!m[2]]; };
+  class AudioData {
+    constructor(o, k = undefined) {
+      if (o === S) { hidden(this, S, k); return; } need(arguments, 1); const what = "Failed to construct 'AudioData'"; must(o, ['data', 'format', 'numberOfChannels', 'numberOfFrames', 'sampleRate', 'timestamp'], 'AudioData'); const f = soundOf(o.format); if (!f) throw new TypeError(`${what}: The provided value '${o.format}' is not a valid enum value of type AudioSampleFormat.`);
+      const [size, read, , planar] = f, n = int(o.numberOfFrames), c = int(o.numberOfChannels), b = bytes(o.data, what); if (n <= 0) throw new TypeError(`${what}: numberOfFrames must be greater than 0.`); if (c <= 0) throw new TypeError(`${what}: numberOfChannels must be greater than 0.`); if (!(o.sampleRate > 0)) throw new TypeError(`${what}: sampleRate must be greater than 0.`); if (b.length < n * c * size) throw new TypeError(`${what}: data is too small.`);
+      const v = new DataView(b.buffer, b.byteOffset, b.byteLength); hidden(this, S, { open: true, format: o.format, rate: +o.sampleRate, n, time: int(o.timestamp), all: Array.from({ length: c }, (_, k) => Float64Array.from({ length: n }, (_, i) => read(v, (planar ? k * n + i : i * c + k) * size))) });
+    }
+    get format() { return this[S].open ? this[S].format : null; } get sampleRate() { return this[S].open ? this[S].rate : 0; } get numberOfFrames() { return this[S].open ? this[S].n : 0; } get numberOfChannels() { return this[S].open ? this[S].all.length : 0; } get duration() { const s = this[S]; return s.open ? Math.trunc(s.n * 1e6 / s.rate) : 0; } get timestamp() { return this[S].time; }
+    #part(o, what) { const s = this[S]; if (!s.open) no(`${what}: AudioData is closed.`, 'InvalidStateError'); if (!o || o.planeIndex === undefined) throw new TypeError(`${what}: Failed to read the 'planeIndex' property from 'AudioDataCopyToOptions': Required member is undefined.`); const f = soundOf(o.format || s.format), [size, , , planar] = f, from = int(o.frameOffset), count = o.frameCount === undefined ? s.n - from : int(o.frameCount), i = int(o.planeIndex); if (i >= (planar ? s.all.length : 1)) throw new RangeError(`${what}: Invalid planeIndex.`); if (from >= s.n) throw new RangeError(`${what}: Frame offset exceeds audio data frames (${s.n}).`); if (count > s.n - from) throw new RangeError(`${what}: Frame count exceeds audio data frames (${s.n}).`); return { f, from, count, i, planes: planar ? [s.all[i]] : s.all, size: count * size * (planar ? 1 : s.all.length) }; }
+    allocationSize(o) { need(arguments, 1); return this.#part(o, "Failed to execute 'allocationSize' on 'AudioData'").size; }
+    copyTo(d, o) { need(arguments, 2); const what = "Failed to execute 'copyTo' on 'AudioData'", b = bytes(d, what), { f: [size, , write], from, count, planes, size: all } = this.#part(o, what); if (b.length < all) throw new RangeError(`${what}: Destination size is too small.`); const v = new DataView(b.buffer, b.byteOffset, b.byteLength), c = planes.length; for (let k = 0; k < c; k++) for (let i = 0; i < count; i++) write(v, (i * c + k) * size, planes[k][from + i]); }
+    clone() { if (!this[S].open) no("Failed to execute 'clone' on 'AudioData': AudioData is closed.", 'InvalidStateError'); return new AudioData(S, { ...this[S] }); }
+    close() { this[S].open = false; this[S].all = null; }
+  }
+  tagged(AudioData);
+
+  const DECODERS = new Map(), own = (o, names) => { const r = {}; for (const k of names) if (o[k] !== undefined) r[k] = o[k]; return r; };
+  // How to open a decoder for this, or nothing.
+  const setupOf = (kind, c, what) => {
+    if (!c || c.codec === undefined) throw new TypeError(`${what}: Failed to read the 'codec' property from '${kind}DecoderConfig': Required member is undefined.`); if (kind === 'Audio') for (const k of ['numberOfChannels', 'sampleRate']) if (c[k] === undefined) throw new TypeError(`${what}: Failed to read the '${k}' property from 'AudioDecoderConfig': Required member is undefined.`);
+    const codec = String(c.codec), d = c.description === undefined ? null : bytes(c.description, what); if (!codec.trim()) throw new TypeError(`${what}: Invalid codec; codec is required.`); const name = codec.split('.')[0], plays = t => $.canPlay(t) === 'probably';
+    if (kind === 'Video') { if (c.codedWidth === 0 || c.codedHeight === 0) throw new TypeError(`${what}: Invalid codedSize.`); return /^(avc1|avc3|vp09|av01)\.\S+$/.test(codec) && plays(`video/mp4; codecs="${codec}"`) ? [name, name === 'av01' && d ? d.subarray(4) : d, int(c.codedWidth), int(c.codedHeight)] : null; }
+    if (!(c.sampleRate > 0)) throw new TypeError(`${what}: Invalid sampleRate; sampleRate must be greater than 0.`); if (!(c.numberOfChannels > 0)) throw new TypeError(`${what}: Invalid numberOfChannels.`); if (c.numberOfChannels > 2) return null;
+    const aac = name === 'mp4a'; if (!(aac ? d && plays(`audio/mp4; codecs="${codec}"`) : name === codec && /^(opus|mp3|flac|vorbis)$/.test(codec)) || /^(flac|vorbis)$/.test(name) && !d) return null; return [name, name === 'flac' ? d.subarray(8) : d, int(c.sampleRate), int(c.numberOfChannels)];
+  };
+  // Colours as the name of the codec has them, for films that do not say: primaries, transfer, matrix and range.
+  const colorsOf = codec => { const p = codec.split('.'), at = { vp09: 5, av01: 6 }[p[0]]; return at ? [0, 1, 2, 3].map(i => p[at + i] === undefined ? +(i < 3) : +p[at + i]) : [2, 2, 2, 0]; };
+  const decoder = (kind, Chunk) => {
+    const name = kind + 'Decoder', config = kind === 'Video' ? ['codec', 'codedWidth', 'codedHeight', 'displayAspectWidth', 'displayAspectHeight', 'colorSpace', 'hardwareAcceleration', 'optimizeForLatency', 'description'] : ['codec', 'sampleRate', 'numberOfChannels', 'description'];
+    const fresh = (s, why = new DOMException('Aborted due to reset()', 'AbortError')) => { if (s.id) { $.closeDecoder(s.id); DECODERS.delete(s.id); } s.id = 0; s.waiting = 0; s.held = []; s.times = new Map(); s.needsKey = true; for (const f of s.flushes.values()) f.no(why); s.flushes = new Map(); };
+    const end = (s, e) => { if (s.state === 'closed') return; fresh(s, e); s.state = 'closed'; if (e) try { s.error.call(undefined, e); } catch (x) { report(x); } };
+    const C = { [name]: class extends EventTarget {
+      constructor(o) { super(); need(arguments, 1); for (const k of ['error', 'output']) if (!o || typeof o[k] !== 'function') throw new TypeError(`Failed to construct '${name}': Failed to read the '${k}' property from '${name}Init': ${!o || o[k] === undefined ? 'Required member is undefined' : 'The given value is not a function'}.`); hidden(this, S, { me: this, output: o.output, error: o.error, state: 'unconfigured', id: 0, waiting: 0, held: [], times: new Map(), flushes: new Map(), count: 0, needsKey: true }); }
+      get state() { return this[S].state; } get decodeQueueSize() { return this[S].waiting; }
+      configure(c) {
+        need(arguments, 1); const s = this[S], what = `Failed to execute 'configure' on '${name}'`, setup = setupOf(kind, c, what); if (s.state === 'closed') no(`${what}: Cannot call 'configure' on a closed codec.`, 'InvalidStateError'); fresh(s); s.state = 'configured'; s.config = { ...c };
+        // Films that show pictures in another order need some patience.
+        s.patience = /^avc[13]\.(?!42)/.test(c.codec) && !c.optimizeForLatency ? 4 : 0; const id = setup ? $.newDecoder(setup[0], setup[1] || new Uint8Array(0), setup[2], setup[3]) : 0; if (!id) { $.task(() => end(s, new DOMException('Unsupported configuration. Check isConfigSupported() prior to calling configure().', 'NotSupportedError'))); return; } s.id = id; DECODERS.set(id, s);
+      }
+      decode(c) { need(arguments, 1); const s = this[S], what = `Failed to execute 'decode' on '${name}'`; if (!(c instanceof Chunk)) throw new TypeError(`${what}: parameter 1 is not of type '${Chunk.name}'.`); if (s.state !== 'configured') no(`${what}: Cannot call 'decode' on ${s.state === 'closed' ? 'a closed' : 'an unconfigured'} codec.`, 'InvalidStateError'); const { type, timestamp, duration, data } = c[S]; if (s.needsKey && type !== 'key') no(`${what}: A key frame is required after configure() or flush().${/^avc/.test(s.config.codec) ? ' If you\'re using AVC formatted H.264 you must fill out the description field in the VideoDecoderConfig.' : ''}`, 'DataError'); s.needsKey = false; if (!s.id) return; s.waiting++; s.times.set(timestamp, duration); $.decoderData(s.id, timestamp, data); }
+      flush() { const s = this[S]; if (s.state !== 'configured') return Promise.reject(new DOMException(`Failed to execute 'flush' on '${name}': Cannot call 'flush' on ${s.state === 'closed' ? 'a closed' : 'an unconfigured'} codec.`, 'InvalidStateError')); s.needsKey = true; const n = ++s.count, p = promise(); s.flushes.set(n, p); if (s.id) $.decoderFlush(s.id, n); return p.promise; }
+      reset() { const s = this[S]; if (s.state === 'closed') no(`Failed to execute 'reset' on '${name}': Cannot call 'reset' on a closed codec.`, 'InvalidStateError'); fresh(s); s.state = 'unconfigured'; }
+      close() { const s = this[S]; if (s.state === 'closed') no(`Failed to execute 'close' on '${name}': Cannot call 'close' on a closed codec.`, 'InvalidStateError'); end(s); }
+      static async isConfigSupported(c) { need(arguments, 1); const setup = setupOf(kind, c, `Failed to execute 'isConfigSupported' on '${name}'`); return { supported: !!setup, config: { ...own(c, config), ...kind === 'Video' ? { hardwareAcceleration: c.hardwareAcceleration ?? 'no-preference', rotation: c.rotation ?? 0, flip: !!c.flip } : {} } }; }
+    } }[name];
+    C[S] = { end }; handlers(C.prototype, 'dequeue'); tagged(C, name); return C;
+  };
+  const VideoDecoder = decoder('Video', EncodedVideoChunk), AudioDecoder = decoder('Audio', EncodedAudioChunk);
+  $.decoded = (id, kind, time, data, a, b, sx, sy, matrix, transfer, full) => {
+    const s = DECODERS.get(id); if (!s) return; const give = o => { try { s.output.call(undefined, o); } catch (e) { report(e); } }, some = n => { while (s.held.length > n) { s.held.sort((x, y) => x[S].time - y[S].time); give(s.held.shift()); } };
+    if (kind === 'broken') return VideoDecoder[S].end(s, new DOMException('Decoding error.', 'EncodingError')); if (kind === 'flushed') { some(0); const f = s.flushes.get(time); s.flushes.delete(time); if (f) f.ok(); return; }
+    s.waiting--; dispatch(s.me, trust(new Event('dequeue')), true); if (kind === 'nothing' || !DECODERS.has(id)) return; const long = s.times.get(time) ?? null; s.times.delete(time);
+    if (kind === 'sound') { const f = new Float32Array(data), n = f.length / 2, c = Math.min(2, s.config.numberOfChannels); if (n) give(new AudioData(S, { open: true, format: 'f32', rate: a, n, time, all: Array.from({ length: c }, (_, k) => Float64Array.from({ length: n }, (_, i) => f[2 * i + k])) })); return; }
+    const c = s.config, w = a, h = b, given = c.colorSpace || {}, usual = colorsOf(c.codec), pick = (k, n, i) => given[k] || nameOf(k, n) || nameOf(k, usual[i]), ratio = c.displayAspectWidth && c.displayAspectHeight ? c.displayAspectWidth / c.displayAspectHeight : 0;
+    s.held.push(new VideoFrame(S, { open: true, canvas: null, format: sx ? sy ? 'I420' : 'I422' : 'I444', data: new Uint8Array(data), w, h, vis: { x: 0, y: 0, w, h }, dw: ratio ? Math.round(h * ratio) : w, dh: h, time, long, color: { primaries: pick('primaries', 2, 0), transfer: pick('transfer', transfer, 1), matrix: pick('matrix', matrix, 2), fullRange: given.fullRange ?? (full || !!usual[3]) } })); some(s.patience);
+  };
+  return { EncodedVideoChunk, EncodedAudioChunk, VideoColorSpace, VideoFrame, AudioData, VideoDecoder, AudioDecoder, canvasOf };
+};
+const codecs = onDemand(codecKit, ['EncodedVideoChunk', 'EncodedAudioChunk', 'VideoColorSpace', 'VideoFrame', 'AudioData', ...$.secure ? ['VideoDecoder', 'AudioDecoder'] : []]);
 
 // ---- Patterns for addresses ----
 
@@ -6707,7 +6904,7 @@ for (const o of [navigator, screen]) {
 }
 if ($.worker) {
   // A worker has no document. What scripts may see of the rest is listed here.
-  const keep = new Set('WebGLRenderingContext WebGLObject WebGLBuffer WebGLFramebuffer WebGLProgram WebGLRenderbuffer WebGLShader WebGLTexture WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory trustedTypes URLPattern Intl CryptoKey SubtleCrypto Cache CacheStorage caches ServiceWorker NavigationPreloadManager ServiceWorkerRegistration ServiceWorkerContainer AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' '));
+  const keep = new Set('EncodedVideoChunk EncodedAudioChunk VideoColorSpace VideoFrame AudioData VideoDecoder AudioDecoder WebGLRenderingContext WebGLObject WebGLBuffer WebGLFramebuffer WebGLProgram WebGLRenderbuffer WebGLShader WebGLTexture WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory trustedTypes URLPattern Intl CryptoKey SubtleCrypto Cache CacheStorage caches ServiceWorker NavigationPreloadManager ServiceWorkerRegistration ServiceWorkerContainer AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' '));
   for (const k of Object.getOwnPropertyNames(window)) if (!$.before.has(k) && !keep.has(k) && !k.startsWith('IDB')) delete window[k];
   class WorkerGlobalScope extends EventTarget { constructor() { super(); illegal(); } }
   class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}
@@ -6726,8 +6923,9 @@ if ($.worker) {
   define('close', () => { $.leave(); });
   define('importScripts', (...all) => { if (module) throw new TypeError("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts()."); for (const u of all.map(u => { const p = $.url(String(u), /^(blob|data):/.test(address) ? doc.baseURI : address); if (!p) throw new DOMException(`The URL '${u}' is invalid.`, 'SyntaxError'); return p[0]; })) $.importNow(u); });
   if ($.worker[3]) serveOthers(WorkerGlobalScope);
-  [WorkerGlobalScope, ...$.worker[3] ? [] : [DedicatedWorkerGlobalScope], WorkerLocation, WorkerNavigator].forEach(c => { tagged(c); expose(c); });
-  const begin = () => { const all = early; early = null; for (const b of all) $.received('me', 0, b); };
+  if ($.worker[4]) { class SharedWorkerGlobalScope extends WorkerGlobalScope {} handlers(SharedWorkerGlobalScope.prototype, 'connect'); Object.setPrototypeOf(window, SharedWorkerGlobalScope.prototype); delete window.postMessage; tagged(SharedWorkerGlobalScope); expose(SharedWorkerGlobalScope); }
+  [WorkerGlobalScope, ...$.worker[3] || $.worker[4] ? [] : [DedicatedWorkerGlobalScope], WorkerLocation, WorkerNavigator].forEach(c => { tagged(c); expose(c); });
+  const begin = () => { const all = early; early = null; for (const b of all) $.received($.worker[4] ? 'connect' : 'me', 0, b); };
   $.importScript = u => { const f = (0, eval)('u => import(u)'); f(u).then(() => { $.moduleBegan(false); begin(); }, x => { $.moduleBegan(true); report(x); begin(); }); };
   $.begun = begin;
 }

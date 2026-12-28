@@ -1,0 +1,5 @@
+two users of one worker = ["SharedWorker","MessagePort","hello 1",[1,1,"one",null,true,1,"undefined","[object SharedWorkerGlobalScope]"],"hello 2",false,2]
+another name = "hello 1"
+another type = ["error","Event"]
+bad addresses = ["TypeError","SyntaxError","SecurityError","TypeError"]
+members = ["constructor,onerror,port","TypeError"]

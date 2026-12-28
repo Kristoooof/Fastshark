@@ -4,7 +4,7 @@
 //! JavaScript. Values travel between them as bytes.
 
 use super::nodes::{arg_text, text_value};
-use super::{Inbox, Msg, Output, Setup, World, load, report, start, world};
+use super::{Inbox, Msg, Output, Script, Setup, World, load, report, start, world};
 use crate::fast::HashMap;
 use crate::html;
 use crate::services::Worker;
@@ -14,7 +14,7 @@ use fastshark_js::realm::Proto;
 use fastshark_js::value::Value;
 use fastshark_js::vm::{Call, Vm};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use url::Url;
 
 const NOTHING: Res = Ok(Value::Undefined);
@@ -31,6 +31,8 @@ pub struct Origin {
     /// Missing for a service worker, which belongs to nobody.
     pub(crate) parent: Option<Inbox>,
     pub(crate) service: Option<Arc<Worker>>,
+    /// Set if several pages use it, who keep it alive.
+    pub(crate) shared: Option<Weak<Shared>>,
     /// The script, if the page made it itself.
     pub file: Option<Vec<u8>>,
 }
@@ -45,6 +47,7 @@ impl Origin {
             id: w.id,
             parent: None,
             file,
+            shared: None,
             service: Some(w),
         }
     }
@@ -65,6 +68,11 @@ pub enum To {
     Service(u64),
     /// From a page, to a service worker.
     Client(u64),
+    /// Another page uses this shared worker, and talks to it through the port
+    /// that comes along.
+    Connect,
+    /// The script of a shared worker could not be started.
+    Unstarted(u64),
 }
 
 /// A message: a value, and the ports that go along.
@@ -163,6 +171,8 @@ pub fn arguments(vm: &mut Vm, to: To, parcel: Parcel) -> [Value; 3] {
         To::Channel(n) => ("channel", n),
         To::Service(n) => ("service", n),
         To::Client(n) => ("client", n),
+        To::Connect => ("connect", 0),
+        To::Unstarted(n) => ("unstarted", n),
     };
     [text_value(kind), num(id), unparcel(vm, parcel)]
 }
@@ -190,6 +200,9 @@ pub fn begin(vm: &mut Vm, o: &Origin) {
 }
 
 fn failed(vm: &mut Vm) {
+    if let Some(s) = world(vm).shared.as_ref().and_then(Weak::upgrade) {
+        s.end(true);
+    }
     if let Some(d) = &mut world(vm).duty {
         d.failed = true;
     }
@@ -208,20 +221,94 @@ fn run_script(vm: &mut Vm, code: load::Loaded) -> Res<()> {
     }
 }
 
+/// A worker for all pages of an origin that ask for it. It ends with the last
+/// of them.
+pub struct Shared {
+    /// Site, origin, address and name.
+    key: [String; 4],
+    module: bool,
+    script: OnceLock<Script>,
+    /// The pages, with their numbers for it.
+    clients: Mutex<Vec<(Inbox, u64)>>,
+}
+
+fn all_shared() -> MutexGuard<'static, Vec<Weak<Shared>>> {
+    static ALL: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
+    ALL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Shared {
+    /// Nobody new gets it from now on.
+    fn end(&self, is_broken: bool) {
+        all_shared().retain(|w| w.upgrade().is_some_and(|s| !std::ptr::eq(&*s, self)));
+        if is_broken {
+            for (page, id) in self.clients.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
+                let _ = page.send(Msg::Packed(To::Unstarted(id), Parcel::default()));
+            }
+        }
+    }
+}
+
+/// `(address, module, name, port)`: the number of the worker for this page, 0
+/// if there is none, or -1 if it is there with another type.
+fn shared_worker(vm: &mut Vm, c: Call) -> Res {
+    let (address, module, name) = (arg_text(vm, c, 0)?, vm.arg(c, 1).truthy(), arg_text(vm, c, 2)?);
+    let port = id(vm, c, 3);
+    let w = world(vm);
+    let key = [w.page.site.partition.to_string(), w.url.origin().ascii_serialization(), address.clone(), name.clone()];
+    let mut all = all_shared();
+    all.retain(|s| s.strong_count() > 0);
+    let old = all.iter().filter_map(Weak::upgrade).find(|s| s.key == key);
+    let shared = match old {
+        Some(s) if s.module != module => return Ok(Value::Num(-1.0)),
+        Some(s) => s,
+        None => {
+            let new = Shared { key, module, script: OnceLock::new(), clients: Mutex::default() };
+            let new = Arc::new(new);
+            let Some(s) = begin_worker(w, &address, module, name, next_id(), Some(Arc::downgrade(&new))) else {
+                return Ok(num(0));
+            };
+            let _ = new.script.set(s);
+            all.push(Arc::downgrade(&new));
+            new
+        }
+    };
+    drop(all);
+    let id = next_id();
+    shared.clients.lock().unwrap_or_else(PoisonError::into_inner).push((w.inbox.clone(), id));
+    if let Some(s) = shared.script.get() {
+        let _ = s.inbox.send(Msg::Packed(To::Connect, Parcel { bytes: Vec::new(), ports: vec![port] }));
+    }
+    w.shared_workers.push(shared);
+    Ok(num(id))
+}
+
 /// `(address, module, name)`: the number of the worker, or 0.
 fn worker(vm: &mut Vm, c: Call) -> Res {
     let (address, module, name) = (arg_text(vm, c, 0)?, vm.arg(c, 1).truthy(), arg_text(vm, c, 2)?);
-    let w = world(vm);
-    let Ok(url) = Url::parse(&address) else { return Ok(num(0)) };
+    let id = next_id();
+    let Some(s) = begin_worker(world(vm), &address, module, name, id, None) else { return Ok(num(0)) };
+    world(vm).workers.insert(id, s);
+    Ok(num(id))
+}
+
+fn begin_worker(
+    w: &World,
+    address: &str,
+    module: bool,
+    name: String,
+    id: u64,
+    shared: Option<Weak<Shared>>,
+) -> Option<Script> {
+    let url = Url::parse(address).ok()?;
     let own = matches!(url.scheme(), "blob" | "data");
-    if !own && url.origin() != w.url.origin() || w.workers.len() >= MAX_WORKERS {
-        return Ok(num(0));
+    if !own && url.origin() != w.url.origin() || w.workers.len() + w.shared_workers.len() >= MAX_WORKERS {
+        return None;
     }
     let file = w.file(&url).map(|(_, b)| b);
     if url.scheme() == "blob" && file.is_none() {
-        return Ok(num(0));
+        return None;
     }
-    let id = next_id();
     // Requests of a script without an address of its own count as the page's.
     let base = if own { w.url.clone() } else { url.clone() };
     let empty = Arc::new(html::parse(""));
@@ -235,7 +322,16 @@ fn worker(vm: &mut Vm, c: Call) -> Res {
         history: 1,
         storage: w.storage.clone(),
         verify: false,
-        worker: Some(Origin { url, name, module, id, parent: Some(w.inbox.clone()), file, service: None }),
+        worker: Some(Origin {
+            url,
+            name,
+            module,
+            id,
+            parent: shared.is_none().then(|| w.inbox.clone()),
+            file,
+            shared,
+            service: None,
+        }),
         files: w.files.clone(),
         kept: None,
         around: None,
@@ -246,9 +342,7 @@ fn worker(vm: &mut Vm, c: Call) -> Res {
             sink(o);
         }
     };
-    let Some(s) = start(w.engine.clone(), page, setup, Arc::new(quiet)) else { return Ok(num(0)) };
-    world(vm).workers.insert(id, s);
-    Ok(num(id))
+    start(w.engine.clone(), page, setup, Arc::new(quiet))
 }
 
 /// `(worker, bytes)`
@@ -279,6 +373,9 @@ fn to_parent(vm: &mut Vm, c: Call) -> Res {
 /// A worker has nothing more to do.
 fn leave(vm: &mut Vm, _: Call) -> Res {
     world(vm).leaving = true;
+    if let Some(s) = world(vm).shared.as_ref().and_then(Weak::upgrade) {
+        s.end(false);
+    }
     NOTHING
 }
 
@@ -474,6 +571,7 @@ impl World {
 
 pub const NATIVES: &[(&str, u32, Native)] = &[
     ("newWorker", 3, worker),
+    ("newSharedWorker", 4, shared_worker),
     ("toWorker", 2, to_worker),
     ("stopWorker", 1, stop_worker),
     ("toParent", 2, to_parent),

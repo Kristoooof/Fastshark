@@ -18,6 +18,7 @@ use fastshark_engine::depot::{FileAnswer, FileCall};
 use fastshark_engine::net::{self, Brake, Fetch, Flow, Request};
 use fastshark_engine::script::storage::{Storage, StoreAnswer, StoreCall};
 use fastshark_engine::socket::{self, Action, Connect, Line, Listener};
+use fastshark_engine::speech;
 use fastshark_engine::{Engine, STACK_SIZE, Url, cookies, services, store};
 use std::collections::{HashMap, HashSet};
 use std::io::BufReader;
@@ -33,6 +34,10 @@ pub const MAX_MESSAGE: u32 = 256 << 20;
 const MAX_CALLS: usize = 256;
 /// WebSockets of one process.
 const MAX_SOCKETS: usize = 256;
+/// Pages of one process that let something be read aloud.
+const MAX_SPEAKERS: usize = 64;
+/// UTF-16 units in one piece, as in other browsers.
+const MAX_SPEECH: usize = 32767;
 /// Messages of one process that wait for the window.
 const MAX_WAITING: usize = 256;
 /// Messages per second, above which a process is slowed down.
@@ -346,6 +351,7 @@ impl Sites {
             waiting: Gate::new(),
             sessions: self.sessions.clone(),
             sockets: Mutex::default(),
+            speakers: Mutex::default(),
             sound: OnceLock::new(),
             isolated: self.settings.isolate,
             patient: self.settings.patient,
@@ -474,6 +480,7 @@ struct Ear {
     waiting: Arc<Gate>,
     sessions: Sessions,
     sockets: Mutex<HashMap<u64, Box<dyn Line>>>,
+    speakers: Mutex<HashMap<u64, Box<dyn speech::Speaker>>>,
     sound: OnceLock<Output>,
     /// Nobody listens.
     patient: bool,
@@ -495,6 +502,7 @@ impl Ear {
                 ToBrowser::Broken(why) => *lock(&site.why) = why.chars().take(600).collect(),
                 ToBrowser::Call { id, call } => self.call(&site, id, call),
                 ToBrowser::Socket { id, action } => self.socket(&site, id, action),
+                ToBrowser::Speech { id, action } => self.speech(&site, id, action),
                 ToBrowser::Took { id, bytes } => {
                     let current = lock(&self.currents).get(&id).cloned();
                     match (current, bytes) {
@@ -715,6 +723,38 @@ impl Ear {
         if let Some(l) = all.get(&id) {
             l.act(act);
         }
+    }
+
+    fn speech(&self, site: &Arc<Site>, id: u64, action: Option<speech::Action>) {
+        let mut all = lock(&self.speakers);
+        let Some(mut action) = action else {
+            all.remove(&id);
+            return;
+        };
+        let Some(voices) = self.engine.speech.as_ref().filter(|_| !self.patient) else {
+            site.send(ToSite::Speech { id, event: speech::Event::Voices(Vec::new()) });
+            return;
+        };
+        if let speech::Action::Say(s) = &mut action {
+            let bad = |v: f32| !v.is_finite();
+            if s.text.encode_utf16().count() > MAX_SPEECH || bad(s.rate) || bad(s.pitch) || bad(s.volume) {
+                site.send(ToSite::Speech { id, event: speech::Event::Failed(s.id) });
+                return;
+            }
+        }
+        if !all.contains_key(&id) {
+            if all.len() >= MAX_SPEAKERS {
+                return;
+            }
+            let weak = Arc::downgrade(site);
+            let tell = move |event| {
+                if let Some(site) = weak.upgrade() {
+                    site.send(ToSite::Speech { id, event });
+                }
+            };
+            all.insert(id, voices.open(Box::new(tell)));
+        }
+        all[&id].act(action);
     }
 
     fn store(&self, tab: Option<u64>, call: StoreCall) -> StoreAnswer {

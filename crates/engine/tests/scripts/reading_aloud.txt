@@ -1,0 +1,6 @@
+kinds = ["SpeechSynthesis>SpeechSynthesis>EventTarget>Object","SpeechSynthesisUtterance>SpeechSynthesisUtterance>EventTarget>Object","TypeError","TypeError",true]
+what is said = ["abc","",null,1,1,1,null,""]
+limits = [1,10,0,0.5,"0.10",1.5,"TypeError","TypeError"]
+state = [false,false,false,null,"TypeError","TypeError"]
+events = ["SpeechSynthesisErrorEvent>SpeechSynthesisErrorEvent>SpeechSynthesisEvent>Event>Object",true,3,2,"word",1.5,"canceled",0]
+members = ["cancel,constructor,getVoices,onvoiceschanged,pause,paused,pending,resume,speak,speaking","constructor,lang,onboundary,onend,onerror,onmark,onpause,onresume,onstart,pitch,rate,text,voice,volume","constructor,default,lang,localService,name,voiceURI"]

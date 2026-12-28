@@ -19,6 +19,8 @@ mod shared;
 mod site;
 mod sites;
 mod sound;
+#[cfg(any(windows, test))]
+mod speech;
 mod tab;
 mod wire;
 
@@ -142,6 +144,7 @@ fn run() -> Result<(), String> {
     }
     let mut engine = Engine::new(IMAGE_BUDGET);
     engine.net.language = sys_locale::get_locale().map(|l| accept_language(&l));
+    engine.speech = os::speech();
     let urls: Vec<Url> = args.urls.iter().map(|u| internal::address_to_url(u)).collect();
     let page = headless::Options {
         width: args.width.unwrap_or(1280.0),

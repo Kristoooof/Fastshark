@@ -11,6 +11,7 @@ use fastshark_engine::script::frames::{Address, Around, Limits};
 use fastshark_engine::script::storage::{StoreAnswer, StoreCall};
 use fastshark_engine::script::{DialogKind, MouseKind};
 use fastshark_engine::session::{Key, Modifiers};
+use fastshark_engine::speech::{self, Say, Voice};
 use fastshark_engine::text::Installed;
 use fastshark_engine::{Navigation, Url, Viewport};
 use std::sync::Arc;
@@ -61,6 +62,11 @@ pub enum ToSite {
     Close {
         tab: u64,
     },
+    /// News from what is read aloud.
+    Speech {
+        id: u64,
+        event: speech::Event,
+    },
     /// Something happened to a WebSocket of this process.
     Socket {
         id: u64,
@@ -98,7 +104,7 @@ pub enum ToSite {
 
 wire!(enum ToSite {
     Hello(h), Buffer { tab, id, width, height, handle }, NoBuffer { tab }, Port { port, parcel }, Sound { rate, handle }, Open(o), Early { tab, url, content_type, start }, Cancel { tab }, Tab { tab, input },
-    Close { tab }, Reply { id, answer }, Socket { id, event }, Report { id }, Serve { id, url }, Ping, Cookies, Cleared, Screen(size), Crash, TryEscape { file, address, other },
+    Close { tab }, Reply { id, answer }, Socket { id, event }, Speech { id, event }, Report { id }, Serve { id, url }, Ping, Cookies, Cleared, Screen(size), Crash, TryEscape { file, address, other },
 });
 
 /// A message of a script, with the numbers of the ports that go along.
@@ -120,6 +126,29 @@ pub enum FileJob {
     Remove(String),
 }
 wire!(enum FileJob { Names, Length(n), Read { name, from, length }, Append(n, b), Replace(n, b), Remove(n) });
+
+type SpeechAction = speech::Action;
+type SpeechEvent = speech::Event;
+wire!(struct Voice { name, language, is_default });
+wire!(struct Say { id, text, voice, rate, pitch, volume });
+wire!(
+    enum SpeechAction {
+        Voices,
+        Say(s),
+        Stop,
+        Pause,
+        Resume,
+    }
+);
+wire!(
+    enum SpeechEvent {
+        Voices(l),
+        Started(id),
+        Word(id, at, n),
+        Ended(id),
+        Failed(id),
+    }
+);
 
 /// What a script does with a WebSocket.
 #[derive(Debug)]
@@ -386,6 +415,11 @@ pub enum ToBrowser {
         id: u64,
         call: Call,
     },
+    /// Reads something aloud. Without an action nobody wants that any more.
+    Speech {
+        id: u64,
+        action: Option<speech::Action>,
+    },
     /// The process has taken so many bytes of an answer to `Call::Fetch`, or
     /// wants no more of it.
     Took {
@@ -414,7 +448,7 @@ pub enum ToBrowser {
 
 wire!(enum ToBrowser {
     Frame { tab, doc, buffer, half, changed, holes, clear }, Port { port, parcel }, Look { tab, doc, look }, Event { tab, doc, event }, Call { id, call },
-    Took { id, bytes }, Report { id, report }, Served { id, page }, Socket { id, action }, Pong, Sound(on), Confined(yes), Escaped(l), Broken(why),
+    Took { id, bytes }, Report { id, report }, Served { id, page }, Socket { id, action }, Speech { id, action }, Pong, Sound(on), Confined(yes), Escaped(l), Broken(why),
 });
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

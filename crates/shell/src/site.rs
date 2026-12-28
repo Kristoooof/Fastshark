@@ -31,6 +31,7 @@ use fastshark_engine::script::{self, Input, Mouse, MouseKind, Output, Script, Se
 use fastshark_engine::select::{Place, Spot, Text};
 use fastshark_engine::session::{Effect, Key, Modifiers, Session};
 use fastshark_engine::socket::{self, Action, Connect, Line, Listener};
+use fastshark_engine::speech;
 use fastshark_engine::state::{self, Control};
 use fastshark_engine::text::FontContext;
 use fastshark_engine::{Engine, Error, Navigation, Page, STACK_SIZE, State, Url, View, Viewport, page, services};
@@ -69,6 +70,8 @@ struct Client {
     flows: Mutex<HashMap<u64, Sender<Answer>>>,
     next: AtomicU64,
     sockets: Mutex<HashMap<u64, Listener>>,
+    /// Pages that let something be read aloud.
+    speakers: Mutex<HashMap<u64, speech::Tell>>,
     cookies: Mutex<Cookies>,
     /// What pages have stored, for good and by tab.
     stored: Mutex<HashMap<Option<u64>, Arc<Mirror>>>,
@@ -119,6 +122,12 @@ impl Client {
         };
         if let Some(l) = self.sockets.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
             (l.tell)(e);
+        }
+    }
+
+    fn spoken(&self, id: u64, e: speech::Event) {
+        if let Some(tell) = self.speakers.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
+            tell(e);
         }
     }
 
@@ -360,6 +369,33 @@ impl net::Remote for Outside {
     }
 }
 
+impl speech::Speech for Outside {
+    fn open(&self, tell: speech::Tell) -> Box<dyn speech::Speaker> {
+        let id = self.0.next.fetch_add(1, Ordering::Relaxed);
+        self.0.speakers.lock().unwrap_or_else(PoisonError::into_inner).insert(id, tell);
+        Box::new(Voice { client: self.0.clone(), id })
+    }
+}
+
+/// Speaks through the browser.
+struct Voice {
+    client: Arc<Client>,
+    id: u64,
+}
+
+impl speech::Speaker for Voice {
+    fn act(&self, a: speech::Action) {
+        self.client.send(&ToBrowser::Speech { id: self.id, action: Some(a) });
+    }
+}
+
+impl Drop for Voice {
+    fn drop(&mut self) {
+        self.client.speakers.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.id);
+        self.client.send(&ToBrowser::Speech { id: self.id, action: None });
+    }
+}
+
 /// A WebSocket that the browser holds.
 struct Wire {
     client: Arc<Client>,
@@ -535,6 +571,7 @@ pub fn main() -> ExitCode {
         flows: Mutex::default(),
         next: AtomicU64::new(1),
         sockets: Mutex::default(),
+        speakers: Mutex::default(),
         cookies: Mutex::default(),
         stored: Mutex::default(),
         speaker: Speakers::default(),
@@ -571,6 +608,7 @@ pub fn main() -> ExitCode {
         match wire::read(&mut from) {
             Ok(ToSite::Reply { id, answer }) => client.answered(id, answer),
             Ok(ToSite::Socket { id, event }) => client.heard(id, event),
+            Ok(ToSite::Speech { id, event }) => client.spoken(id, event),
             Ok(ToSite::Cookies) => client.cookies_changed(),
             Ok(ToSite::Screen(size)) => fastshark_engine::page::set_screen(size),
             Ok(ToSite::Cleared) => client.stored().values().for_each(|m| m.forget()),
@@ -592,6 +630,7 @@ impl Site {
         engine.storage = Arc::new(Storage::remote(move |c| line.store(None, c)));
         let line = client.clone();
         engine.depot = Arc::new(Depot::remote(move |origin, c| line.file(origin, c)));
+        engine.speech = Some(Arc::new(Outside(client.clone())));
         engine.mixer = Mixer::new(Some(Box::new(Outside(client.clone()))));
         if !hello.patient {
             let wake = Mutex::new(events.clone());
@@ -759,6 +798,7 @@ impl Site {
             ToSite::Hello(_)
             | ToSite::Reply { .. }
             | ToSite::Socket { .. }
+            | ToSite::Speech { .. }
             | ToSite::Cookies
             | ToSite::Cleared
             | ToSite::Screen(_) => {}

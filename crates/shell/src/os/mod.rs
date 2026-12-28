@@ -9,14 +9,28 @@ pub use unix::*;
 mod windows;
 #[cfg(windows)]
 pub use windows::*;
+#[cfg(windows)]
+mod voice;
+#[cfg(all(windows, test))]
+pub use voice::quiet_mouth;
 
+use fastshark_engine::speech::Speech;
 use std::io::{Read, Write};
+use std::sync::Arc;
 
 pub type Reader = Box<dyn Read + Send>;
 pub type Writer = Box<dyn Write + Send>;
 
 /// Whether processes of sites are kept from files, network and so on.
 pub const CONFINES: bool = cfg!(windows);
+
+/// Reads aloud with the voices of the system. Only Windows has them always.
+pub fn speech() -> Option<Arc<dyn Speech>> {
+    #[cfg(windows)]
+    return Some(Arc::new(crate::speech::Voices::new(voice::mouth)));
+    #[cfg(not(windows))]
+    None
+}
 
 /// First argument of a program that is started for a site.
 pub const SITE_PROCESS: &str = "--site-process";
