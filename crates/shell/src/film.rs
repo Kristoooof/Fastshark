@@ -771,6 +771,10 @@ pub fn try_out(check: &mut impl FnMut(&str, bool)) -> String {
             Err(why) => {
                 println!("[--]   {name}: ezen a rendszeren nem próbálható ({why}: {})", trial.desk.why());
                 // The same without the walls tells whether they are to blame.
+                #[cfg(windows)]
+                for v in 0..8u8 { os::film::VARIANT.store(v, Ordering::Relaxed); println!("[--]   valtozat {v}: {}", direct(kind, size)); }
+                #[cfg(windows)]
+                os::film::VARIANT.store(0, Ordering::Relaxed);
                 let free = coding(kind, size, (4_000_000, 30), true).map(|c| c.name());
                 println!("[--]   {name}, elzárás nélkül: kódol: {free:?}");
             }
@@ -1151,4 +1155,22 @@ pub fn main() -> ExitCode {
     }
     // The browser is gone, or wants this to end.
     ExitCode::SUCCESS
+}
+
+#[cfg(windows)]
+fn direct(kind: Codec, size: (u32, u32)) -> String {
+    let run = || -> Result<String, String> {
+        let mut c = coding(kind, size, (4_000_000, 30), true)?;
+        let mut all: Vec<Vec<u8>> = Vec::new();
+        for i in 0..40 { c.push(i as i64 * 33_333, false, &picture(size, i).data, &mut |_, _, d| all.push(d))?; }
+        c.drain(&mut |_, _, d| all.push(d))?;
+        let mut b = backend(kind, size, true)?;
+        let mut n = 0;
+        for (i, d) in all.iter().enumerate() {
+            b.push(i as i64 * 33_333, d, &mut |_, _, _, _| { n += 1; true }).map_err(|e| format!("{i}. minta, {n} kep utan: {e}"))?;
+        }
+        b.drain(&mut |_, _, _, _| { n += 1; true }).map_err(|e| format!("vege, {n} kep utan: {e}"))?;
+        Ok(format!("{} csomag, {n} kep, elso {:02x?}", all.len(), &all[0][..40.min(all[0].len())]))
+    };
+    run().unwrap_or_else(|e| e)
 }
