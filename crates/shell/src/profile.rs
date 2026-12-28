@@ -1,5 +1,6 @@
-//! What survives a restart: cookies, bookmarks and the disk cache.
+//! What survives a restart: cookies, bookmarks, history and the disk cache.
 
+use crate::history::History;
 use fastshark_engine::cache::Cache;
 use fastshark_engine::depot::Depot;
 use fastshark_engine::{Engine, Url};
@@ -21,6 +22,7 @@ pub struct Profile {
     /// lock and does not write cookies, or the two would overwrite each other.
     lock: Option<fs::File>,
     bookmarks: Mutex<Vec<Bookmark>>,
+    history: Mutex<History>,
     /// The tabs of the last time.
     before: Mutex<Vec<Url>>,
     /// What was written about the tabs of this time.
@@ -54,6 +56,7 @@ fn parse_bookmarks(text: &str) -> Vec<Bookmark> {
 
 const CRASHES: &str = "osszeomlas.txt";
 const TABS: &str = "tabs.txt";
+const HISTORY: &str = "history.txt";
 const MOST_TABS: usize = 200;
 
 impl Profile {
@@ -74,6 +77,7 @@ impl Profile {
         engine.net.cache = Cache::new(dir.join("cache"));
         engine.net.downloads.dir = dirs::download_dir().or_else(|| Some(dirs::home_dir()?.join("Downloads")));
         let bookmarks = Mutex::new(parse_bookmarks(&read("bookmarks.txt")));
+        let history = Mutex::new(History::load(&read(HISTORY)));
         let lock = lock.try_lock().is_ok().then_some(lock);
         // Two programs writing to the same files would destroy them.
         if lock.is_some() {
@@ -81,7 +85,7 @@ impl Profile {
         }
         let before = read(TABS).lines().filter_map(|l| Url::parse(l).ok()).take(MOST_TABS).collect();
         let before = Mutex::new(before);
-        Ok(Profile { dir: Some(dir), lock, bookmarks, before, tabs: Mutex::default() })
+        Ok(Profile { dir: Some(dir), lock, bookmarks, history, before, tabs: Mutex::default() })
     }
 
     /// Keeps the last crashes in a file next to the cookies, so that they can
@@ -99,10 +103,14 @@ impl Profile {
         }
     }
 
-    /// Writes the cookies and what scripts stored, if they changed.
+    /// Writes the cookies, the history and what scripts stored, if they changed.
     pub fn save(&self, engine: &Engine) {
         let (Some(dir), Some(_)) = (&self.dir, &self.lock) else { return };
-        let all = [("cookies.txt", engine.net.cookies.to_save()), ("storage.txt", engine.storage.to_save())];
+        let all = [
+            ("cookies.txt", engine.net.cookies.to_save()),
+            ("storage.txt", engine.storage.to_save()),
+            (HISTORY, self.history().unsaved()),
+        ];
         for (name, text) in all {
             if let Some(text) = text
                 && let Err(e) = write(&dir.join(name), &text)
@@ -134,6 +142,10 @@ impl Profile {
             eprintln!("fastshark: {TABS}: a mentés nem sikerült: {e}");
         }
         *last = text;
+    }
+
+    pub fn history(&self) -> MutexGuard<'_, History> {
+        self.history.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn bookmarks(&self) -> MutexGuard<'_, Vec<Bookmark>> {

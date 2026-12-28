@@ -6,7 +6,7 @@ use crate::sites::{Site, Sites};
 use crate::tab::Arrived;
 use crate::wire::Blob;
 use fastshark_engine::downloads::Download;
-use fastshark_engine::{Engine, Error, Navigation, Url, page};
+use fastshark_engine::{Engine, Error, Navigation, Url, page, time};
 use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -16,6 +16,10 @@ pub const START: &str = "fastshark://start";
 
 pub fn start_url() -> Url {
     Url::parse(START).expect("constant address")
+}
+
+pub fn history_url() -> Url {
+    Url::parse("fastshark://history").expect("constant address")
 }
 
 pub fn downloads_url() -> Url {
@@ -101,6 +105,23 @@ pub fn fetch(
             }
             profile.save(engine);
             data_page(engine)
+        }
+        "history" => {
+            let mut query = String::new();
+            for (k, v) in commands {
+                match k.as_ref() {
+                    "q" => query = v.into_owned(),
+                    "remove" => {
+                        if let Ok(u) = Url::parse(&v) {
+                            profile.history().remove(Some(&u));
+                        }
+                    }
+                    "all" => profile.history().remove(None),
+                    _ => {}
+                }
+            }
+            profile.save(engine);
+            history_page(profile, &query)
         }
         "memory" => memory_page(sites),
         "video" => format!(
@@ -198,6 +219,68 @@ fn downloads_page(engine: &Engine) -> String {
         let _ = write!(out, "<tr><td>{}<td>{}<td>{link}", escape(&d.name()), escape(&progress(d)));
     }
     out + "</table>"
+}
+
+/// `2026. 12. 28.`, or how people call it.
+fn day(t: i64, now: i64) -> (i64, String) {
+    let local = |t: i64| t + i64::from(time::zone_offset(t));
+    let number = local(t).div_euclid(86_400);
+    let name = match local(now).div_euclid(86_400) - number {
+        0 => "Ma".into(),
+        1 => "Tegnap".into(),
+        _ => {
+            let (y, m, d, ..) = time::calendar(local(t));
+            format!("{y}. {m}. {d}.")
+        }
+    };
+    (number, name)
+}
+
+fn history_page(profile: &Profile, query: &str) -> String {
+    const MOST: usize = 500;
+    let mut out = format!(
+        "{LIST_STYLE}<title>Előzmények</title><h1>Előzmények</h1><form><input name=q value=\"{}\" \
+         placeholder='Keresés a címekben és az oldalak nevében' style='width:100%;box-sizing:border-box;padding:9px 12px;\
+         font:inherit;border:1px solid #c3ced4;border-radius:6px'></form>",
+        escape(query)
+    );
+    let (history, now) = (profile.history(), time::now());
+    let (mut last, mut count) = (None, 0);
+    for v in history.find(query).take(MOST) {
+        count += 1;
+        let (number, name) = day(v.time, now);
+        if last.replace(number) != Some(number) {
+            out.push_str(if count > 1 { "</table>" } else { "" });
+            let _ = write!(out, "<h2>{name}</h2><table>");
+        }
+        let (.., hour, minute) = time::calendar(v.time + i64::from(time::zone_offset(v.time)));
+        let title = if v.title.is_empty() { v.url.as_str() } else { &v.title };
+        let _ = write!(
+            out,
+            "<tr><td style='white-space:nowrap;width:50px;color:#54666f'>{:02}:{:02}<td style='white-space:normal'>\
+             <a href=\"{}\">{}</a><br><small>{}</small><td><a href=\"{}\">Törlés</a>",
+            hour,
+            minute,
+            escape(v.url.as_str()),
+            escape(title),
+            escape(&v.url.as_str().chars().take(90).collect::<String>()),
+            command("history", "remove", v.url.as_str())
+        );
+    }
+    match (count, query.is_empty()) {
+        (0, true) => out.push_str(
+            "<p style='margin-top:24px'>Még nincs semmi. Amit megnyitsz, itt lesz; a gépedről nem kerül sehová.</p>",
+        ),
+        (0, false) => out.push_str("<p style='margin-top:24px'>Nincs találat.</p>"),
+        _ => {
+            let _ = write!(
+                out,
+                "</table><p style='margin-top:16px'><a href=\"{}\">Az összes előzmény törlése</a></p>",
+                command("history", "all", "1")
+            );
+        }
+    }
+    out
 }
 
 fn data_page(engine: &Engine) -> String {

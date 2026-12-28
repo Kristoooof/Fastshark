@@ -12,6 +12,7 @@ mod frames;
 mod freeze;
 mod glide;
 mod headless;
+mod history;
 mod internal;
 mod menu;
 mod os;

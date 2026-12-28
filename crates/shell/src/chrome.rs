@@ -43,6 +43,8 @@ pub enum Hit {
     Dialog,
     ScrollBar,
     Page,
+    /// A page below the address that the user may mean.
+    Suggestion(usize),
     /// The open menu has the mouse, wherever that is.
     Menu(Option<usize>),
     Nothing,
@@ -104,6 +106,9 @@ pub struct State<'a> {
     /// Below a tab: its number, title and use of memory.
     pub tip: Option<(usize, &'a str, &'a str)>,
     pub menu: Option<&'a Menu>,
+    /// Titles and addresses that the user may mean, and the one that is
+    /// chosen.
+    pub suggested: (&'a [(String, String)], Option<usize>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -149,6 +154,8 @@ pub struct Notice<'a> {
 pub struct Overlays {
     pub find: bool,
     pub notice: bool,
+    /// Lines below the address.
+    pub suggested: usize,
     /// Whether there is a dialog, with a cancel button.
     pub dialog: Option<bool>,
     /// There is a message instead of the page.
@@ -199,9 +206,10 @@ impl Chrome {
             && s.trouble.is_none()
             && s.tip.is_none()
             && s.menu.is_none()
+            && s.suggested.0.is_empty()
             && !s.frozen;
         let menu = s.menu.map(|m| (m.at, m.lines.len()));
-        let above = (s.link, s.find, s.notice, s.dialog, s.trouble, s.tip, s.frozen, dark, menu);
+        let above = (s.link, s.find, s.notice, s.dialog, s.trouble, s.tip, s.frozen, dark, menu, s.suggested);
         let bars =
             (s.tabs, s.active, s.address, s.can_back, s.can_forward, s.loading, s.bookmarked, s.hover, dark, self.full);
         Looks {
@@ -264,6 +272,13 @@ impl Chrome {
             x1: (self.width - self.px(10.0)).max(self.px(116.0)),
             y1: self.px(HEIGHT - 5.0),
         }
+    }
+
+    /// A line below the address field.
+    fn suggestion(&self, i: usize) -> Rect {
+        let (f, h) = (self.field(), self.px(34.0));
+        let y = f.y1 + self.px(9.0) + h * i as i32;
+        Rect { y0: y, y1: y + h, ..f }
     }
 
     /// The bookmark button inside the address field.
@@ -371,6 +386,9 @@ impl Chrome {
     }
 
     pub fn hit(&self, x: i32, y: i32, tabs: usize, scroll: (f32, f32, f32), over: Overlays) -> Hit {
+        if let Some(i) = (0..over.suggested).find(|i| self.suggestion(*i).contains(x, y)) {
+            return Hit::Suggestion(i);
+        }
         if let Some(can_cancel) = over.dialog.filter(|_| y >= self.page_area().y0) {
             return match () {
                 () if self.dialog_button(0).contains(x, y) => Hit::Accept,
@@ -553,8 +571,33 @@ impl Chrome {
         if let Some((tab, title, text)) = s.tip.filter(|_| !self.full) {
             self.paint_tip(c, fonts, t, self.tab(tab, s.tabs.len()), title, text);
         }
+        if !s.suggested.0.is_empty() && !self.full {
+            self.paint_suggestions(c, fonts, t, s);
+        }
         if let Some(m) = s.menu {
             self.paint_menu(c, fonts, t, s.hover, m);
+        }
+    }
+
+    fn paint_suggestions(&self, c: &mut Canvas, fonts: &FontContext, t: &Theme, s: &State) {
+        let (all, chosen) = s.suggested;
+        let (first, last) = (self.suggestion(0), self.suggestion(all.len() - 1));
+        let edge = self.px(5.0);
+        self.panel(c, t, Rect { y0: first.y0 - edge, y1: last.y1 + edge, ..first });
+        for (i, (title, address)) in all.iter().enumerate() {
+            let r = self.suggestion(i);
+            let inner = Rect { x0: r.x0 + edge, x1: r.x1 - edge, ..r };
+            if chosen == Some(i) || s.hover == Hit::Suggestion(i) {
+                let o = if chosen == Some(i) { 0.28 } else { 0.14 };
+                c.fill_round(inner, 5.0 * self.scale, t.accent.with_opacity(o));
+            }
+            let r = Rect { x0: r.x0 + self.px(14.0), x1: r.x1 - self.px(14.0), ..r };
+            let title = if title.is_empty() { address } else { title };
+            // The address always keeps some room.
+            let half = Rect { x1: r.x0 + (r.x1 - r.x0) * 3 / 5, ..r };
+            let w = self.label(c, fonts, title, half, t.text, false).min(half.x1 - half.x0);
+            let rest = Rect { x0: r.x0 + w + self.px(14.0), ..r };
+            self.label(c, fonts, address, rest, t.accent, false);
         }
     }
 

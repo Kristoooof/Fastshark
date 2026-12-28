@@ -1,6 +1,6 @@
 {
   "most": 15,
-  "dolog": "0.18.3 kész: hardveres videó, valódi gépen kimérve; utána a többi hiányzó felület",
+  "dolog": "0.19.0: szerkeszthető oldalrészek, kép a képben, előzmények; utána a többi hiányzó felület",
   "lepesek": [
     {
       "nev": "Alap",
@@ -65,7 +65,7 @@
     {
       "nev": "Videó IV.: hang és kényelem",
       "suly": 6,
-      "kesz": 70
+      "kesz": 82
     },
     {
       "nev": "CSS I.",
@@ -85,7 +85,7 @@
     {
       "nev": "Hétköznapi használat II.",
       "suly": 7,
-      "kesz": 0
+      "kesz": 20
     }
   ]
 }

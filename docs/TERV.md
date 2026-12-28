@@ -736,7 +736,11 @@ az 1080p-s, 30 képes AV1 kihagyott kép nélkül megy.
 1080p-nél legfeljebb a mostani fele, és 1080p, 30 kép/s felvétel kihagyott kép nélkül. Ezt csak valódi Windowsos gépen lehet kimérni.
 
 ### 12. Videó IV.: hang és kényelem – részben kész (0.12.0)
-Hátravan: kép a képben, hangeszköz választása, `AudioWorklet`.
+Hátravan: hangeszköz választása, `AudioWorklet`.
+
+**Kép a képben** ✔ (0.19.0; `small.rs`): a videó külön, mindig felül lévő kis ablakban megy tovább, más lapra váltva is. A webhely folyamata rajzolja,
+ugyanazzal a közös memóriával, mint a lapokat; ablakot csak a felhasználó kattintása után kap. A jobbgombos menüből bármely oldalon indítható
+(Shift+jobb gomb akkor is a mi menünket hozza, ha az oldal a sajátját tenné ki).
 
 Web Audio (`AudioContext`, a gyakori csomópontok), felirat a `<track>` elemből, kép a képben, hangeszköz választása.
 **Feltétel:** a Web Audio próbák kimenete megegyezik a Chromiuméval; a felirat a jó pillanatban jelenik meg; a kis ablak a
@@ -760,7 +764,15 @@ Rendes lenyíló lista, kijelölés egérrel a mezőkben, fájlfeltöltés, dát
 lapok visszaállítása, HTTP-jelszóablak, folytatható letöltés.
 **Feltétel:** egy levelező, egy fórum és egy webáruház minden alapművelete elvégezhető.
 
-### 16. Hétköznapi használat II.: ami egy böngészőtől elvárható
+### 15/b. Szerkeszthető oldalrész ✔ (0.19.0)
+A `contenteditable` és a `designMode` (a `prelude.js` „Text of the page that the user can change” része): kurzor, mozgás a billentyűkkel, írás, törlés,
+bekezdések és listák, beillesztés, kivágás, visszavonás, félkövér és társai, `beforeinput` és `input`, valamint az `execCommand` ezekhez tartozó parancsai.
+A próbák betűre egyeznek a Chromiummal (`tests/scripts/editing.js`), és valódi billentyűkkel ugyanazt adja a Quill, a ProseMirror, a Slate és a Lexical is.
+Hátravan: az árnyékfában (shadow DOM) lévő szerkesztők, húzás egérrel, egyes `execCommand`-parancsok (szín, igazítás, lista).
+
+### 16. Hétköznapi használat II.: ami egy böngészőtől elvárható – elkezdve (0.19.0)
+**Előzmények** ✔ (`history.rs`, Ctrl+H): kereshető, egyenként és egyben törölhető, legfeljebb 5000 oldal, csak a gépen; a címsor ezekből ajánl.
+
 Reklám- és követésszűrő, jelszavak titkosított mentése, előzmények keresése, nyomtatás PDF-be, önfrissítés, beállítások oldala. A
 szűrő a memórián és a sebességen is sokat segít, mert amit nem tölt le, azt nem is futtatja.
 **Feltétel:** egy hétig fő böngészőként használható.
@@ -787,12 +799,12 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 
 **Megjelenítés:** nincs `border-image`, `scroll-snap`, függőleges írás és 3D-s átalakítás; az SVG-képekben a szöveg nem látszik. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
 
-**Videó és hang:** hardveres dekóder nélküli gépen 4K-s és 60 képes 1440p-s filmet nem kér a YouTube-tól. Nincs kép a képben,
+**Videó és hang:** hardveres dekóder nélküli gépen 4K-s és 60 képes 1440p-s filmet nem kér a YouTube-tól. Nincs
 hangeszköz-választás és másolásvédett tartalom. A képernyőt lejátszás közben csak Windowson tartja ébren.
 
 **Kezelés:** a letöltés nem folytatható megszakadás után; külön elindított második ablak nem menti a sütiket.
 
-**Szkriptek:** a WebGL lassú és csak 1-es, nincs WebGPU, WebRTC, `transferControlToOffscreen`, szerkeszthető oldalrész (`contenteditable`), WasmGC, és a
+**Szkriptek:** a WebGL lassú és csak 1-es, nincs WebGPU, WebRTC, `transferControlToOffscreen`, WasmGC, és a
 `window.open` nem ad vissza ablakot; más webhelyről engedéllyel (`crossorigin`) kért kép is lezárja a rajzvásznat; az `Intl`
 csak angolul és magyarul pontos. A nagyon nagy (10 MB feletti) WebAssembly-programok lassan
 indulnak: kell egy gyors első fordítási fokozat.

@@ -3,6 +3,7 @@
 use crate::chrome::{self, Chrome, Hit, Overlays};
 use crate::frames::{self, Drawn, Frames, Wanted};
 use crate::freeze::{self, Still};
+use crate::history::Visit;
 use crate::internal;
 use crate::menu::{self, Act, Menu};
 use crate::os;
@@ -89,6 +90,8 @@ enum Notice {
     Download(Arc<Download>),
 }
 
+/// The process with the film, the page or frame, its tab, and the size.
+type SmallWish = (Arc<Site>, (u64, u64), u64, (u32, u32));
 type Surface = softbuffer::Surface<OwnedDisplayHandle, Arc<Window>>;
 
 struct App {
@@ -103,11 +106,14 @@ struct App {
     window: Option<(Arc<Window>, Surface)>,
     /// A film in a window of its own, and one that wants it.
     small: Option<SmallWindow>,
-    small_wanted: Option<(Arc<Site>, (u64, u64), u64, (u32, u32))>,
+    small_wanted: Option<SmallWish>,
     /// The user has just asked for it here.
     small_asked: Option<Instant>,
     /// The page or frame that the menu is about.
     menu_from: u64,
+    /// Pages that the user may mean by what is typed as address, how they are
+    /// shown, and the one that was chosen with the keyboard.
+    suggested: (Vec<Visit>, Vec<(String, String)>, Option<usize>),
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
@@ -214,6 +220,7 @@ pub fn run(
         small_wanted: None,
         small_asked: None,
         menu_from: 0,
+        suggested: Default::default(),
         tabs: Vec::new(),
         active: 0,
         next_id: 0,
@@ -388,6 +395,7 @@ impl App {
             _ => String::new(),
         };
         self.address.set(&text);
+        self.suggested = Default::default();
         if text.is_empty() {
             self.address.focus();
         }
@@ -612,6 +620,7 @@ impl App {
         tab.look = Look { scroll: entry.scroll, ..Look::default() };
         entry.state = 0;
         let start = entry.to.url.as_str() == internal::START;
+        self.profile.history().add(&entry.to.url, fastshark_engine::time::now());
         tab.is_here(doc);
         if index == self.active {
             (self.pressed, self.since) = (false, Instant::now());
@@ -713,6 +722,9 @@ impl App {
                     ..look
                 };
                 let renamed = t.title() != title;
+                if renamed && let Some(u) = t.url() {
+                    self.profile.history().name(u, &t.look.title);
+                }
                 if index == self.active {
                     if renamed {
                         self.show_title();
@@ -898,6 +910,9 @@ impl App {
                 // Anything else would show a false address.
                 if url.as_str().len() > MAX_ADDRESS || !tab.url().is_some_and(|now| same_origin(now, &url)) {
                     return;
+                }
+                if !replace {
+                    self.profile.history().add(&url, fastshark_engine::time::now());
                 }
                 let to = Navigation { url, ..tab.history[tab.position].to.clone() };
                 tab.same_page(to, state, replace, saved);
@@ -1190,6 +1205,7 @@ impl App {
         Overlays {
             find: self.find.is_some(),
             notice: self.notice.is_some(),
+            suggested: if self.address.focused { self.suggested.1.len() } else { 0 },
             dialog,
             trouble: t.crashed,
             frozen: t.frozen.is_some(),
@@ -1414,6 +1430,7 @@ impl App {
             frozen: tab.frozen.is_some(),
             tip,
             menu: self.menu.as_ref(),
+            suggested: if self.address.focused { (&self.suggested.1, self.suggested.2) } else { (&[], None) },
         };
         let from = tab.url().and_then(|u| u.host_str()).unwrap_or_default();
         let question = format!("{} üzenete", if from.is_empty() { "Az oldal" } else { from });
@@ -1582,6 +1599,7 @@ impl App {
                 self.activate(i);
             }
             (MouseButton::Left, Hit::NewTab) => self.open_tab(internal::start_url().into(), true),
+            (MouseButton::Left, Hit::Suggestion(i)) => self.take_suggestion(i),
             (MouseButton::Left, Hit::Back) => self.go(-1),
             (MouseButton::Left, Hit::Forward) => self.go(1),
             (MouseButton::Left, Hit::Reload) => self.reload_or_stop(),
@@ -1829,7 +1847,48 @@ impl App {
         self.find.as_mut().map(|f| &mut f.field).filter(|f| f.focused)
     }
 
+    /// Looks for pages that the user may mean.
+    fn suggest(&mut self) {
+        let visits = self.profile.history().suggest(&self.address.text, fastshark_engine::time::now(), 7);
+        let show = |v: &Visit| {
+            let a = v.url.as_str().trim_start_matches("https://").trim_start_matches("www.").trim_end_matches('/');
+            (short(&v.title, 120), short(a, 120))
+        };
+        let shown = visits.iter().map(show).collect();
+        self.suggested = (visits, shown, None);
+    }
+
+    /// Goes through the pages below the address. `false` if the key is not for
+    /// them.
+    fn suggestion_key(&mut self, k: &Key) -> bool {
+        let (n, now) = (self.suggested.1.len(), self.suggested.2);
+        if n == 0 || !self.address.focused {
+            return false;
+        }
+        match k {
+            Key::Named(NamedKey::ArrowDown) => {
+                self.suggested.2 = now.map_or(Some(0), |i| Some(i + 1)).filter(|i| *i < n);
+            }
+            Key::Named(NamedKey::ArrowUp) => self.suggested.2 = now.map_or(Some(n - 1), |i| i.checked_sub(1)),
+            Key::Named(NamedKey::Escape) => self.suggested = Default::default(),
+            Key::Named(NamedKey::Enter) if now.is_some() => self.take_suggestion(now.unwrap_or_default()),
+            _ => return false,
+        }
+        true
+    }
+
+    fn take_suggestion(&mut self, i: usize) {
+        if let Some(v) = self.suggested.0.get(i).cloned() {
+            self.suggested = Default::default();
+            self.address.focused = false;
+            self.navigate(v.url.into());
+        }
+    }
+
     fn find_edited(&mut self) {
+        if self.address.focused {
+            self.suggest();
+        }
         if !self.address.focused && self.bar().is_some() {
             self.find_changed();
         }
@@ -1850,6 +1909,7 @@ impl App {
                 "f" => self.open_find(),
                 "d" => self.toggle_bookmark(),
                 "j" => self.open_tab(internal::downloads_url().into(), true),
+                "h" => self.open_tab(internal::history_url().into(), true),
                 "t" => self.open_tab(internal::start_url().into(), true),
                 "w" => self.close_tab(self.active, event_loop),
                 "l" => {
@@ -1956,6 +2016,9 @@ impl App {
         let searching = !self.address.focused;
         let shift = self.modifiers.shift_key();
         let held = self.modifiers();
+        if self.suggestion_key(&e.logical_key) {
+            return self.look_again();
+        }
         if let Some(a) = self.bar() {
             match &e.logical_key {
                 Key::Named(NamedKey::Enter) if searching => return self.find_step(if shift { -1 } else { 1 }),
