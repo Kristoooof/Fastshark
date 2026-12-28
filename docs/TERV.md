@@ -650,6 +650,8 @@ A Shortsok azért mennek hibátlanul, mert rövidebbek annál a kb. 60 másodper
   meglévő saját dekódolókkal. Kódolók nincsenek.
 - **Mérések**: `largest-contentful-paint`, `event`, `first-input`, szerveridők. A `caretPositionFromPoint` és a `caretRangeFromPoint` valódi
   helyet ad, eddig mindig `null` volt. Az IndexedDB-ben van `getAllRecords`.
+- Memória 20 egyszerű lappal (Linux): 0.12.7: 114 MB, 0.13.0: 122 MB, 0.14.0: 120 MB. Teendő: a 0.12.8–0.13.0-ban hozzáadott felületek is
+  csak akkor jöjjenek létre, amikor egy lap kéri őket (`onDemand`).
 - A mintákat Chromium adta; a közös workerét és a rekordokét helyi http-címről, mert `file:` címről másképp viselkedik.
 
 ### 9/j. Szkriptek gyorsítása: legfeljebb a Chromium idejének 1,5-szerese – folyamatban
