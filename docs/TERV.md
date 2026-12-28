@@ -717,6 +717,9 @@ az 1080p-s, 30 képes AV1 kihagyott kép nélkül megy.
 - **Dekódolás, a Windowson át** (`os/film.rs`): H.264 és VP8, valamint tartalékként a többi is. Minden
   egységet végignéz, elsőként a processzorba építettet (Intel, AMD): onnan olcsóbb visszaolvasni a képet, és a nagy kártya pihenhet.
   Csak 640×480 felett, és ha az egység az adott méretet is tudja. Bármi hiba esetén a lejátszó a legközelebbi kulcskockától a saját dekóderrel folytatja.
+- **A felvétel folyamata** (0.18.2) külön van a lejátszásétól, mert a gyártók kódolói a teljes elzárásban nem indulnak. Először ott próbáljuk,
+  utána enyhébb jogokkal: 1. semmit sem írhat, és a felhasználó saját fájljait nem olvassa; 2. semmit sem írhat. Ennél többet webhely miatt sosem kap.
+  Csak nyers képet lát, amelynek nincs elrontható fejléce; filmet kibontani itt nem lehet. A hálózatot ez a két szint nem zárja el.
 - **Kódolás**: az egységek H.264- és AV1-kódolója a `VideoEncoder`-hez; a `MediaRecorder` MP4-be is ír (H.264 és Opus, saját író).
   Kódoló nélküli gépen az MP4-et nem ígérjük, ott marad a saját VP9.
 - **Tartalék:** mindegyikhez van saját dekóder is. Új a H.265 (`h265.rs`, 8–12 bit) és a VP8; mindkettő 1080p-n is kihagyás nélkül megy a

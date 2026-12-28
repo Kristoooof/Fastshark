@@ -528,11 +528,16 @@ impl Remote {
     ) -> Option<Remote> {
         let codec = number(kind).filter(|_| is_sane(width, height))?;
         send(Some(Action::Open { codec, width, height }));
-        Remote::wait((width, height), send, events)
+        Remote::wait((width, height), PATIENCE, send, events)
     }
 
-    fn wait(size: (u32, u32), send: Box<dyn Fn(Option<Action>) + Send>, events: Receiver<Heard>) -> Option<Remote> {
-        match events.recv_timeout(PATIENCE) {
+    fn wait(
+        size: (u32, u32),
+        patience: Duration,
+        send: Box<dyn Fn(Option<Action>) + Send>,
+        events: Receiver<Heard>,
+    ) -> Option<Remote> {
+        match events.recv_timeout(patience) {
             Ok(Heard::Memory(Some(memory))) => {
                 Some(Remote { send, events, memory, size, waiting: 0, packets: Vec::new() })
             }
@@ -632,7 +637,8 @@ impl Maker {
         let (width, height) = (w.size.0 & !1, w.size.1 & !1);
         let codec = number(w.codec).filter(|_| is_sane(width, height))?;
         send(Some(Action::Make { codec, width, height, bits: w.bits, pictures: w.pictures }));
-        Remote::wait((width, height), send, events).map(|line| Maker { line, codec: w.codec, next: 0 })
+        // Several walls may have to be tried.
+        Remote::wait((width, height), PATIENCE * 2, send, events).map(|line| Maker { line, codec: w.codec, next: 0 })
     }
 
     /// Waits until no more than `left` pictures are under way.
