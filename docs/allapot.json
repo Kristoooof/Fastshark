@@ -1,6 +1,6 @@
 {
   "most": 15,
-  "dolog": "0.18.3: átlapolt 4K-lejátszás és H.264-felvétel; utána a mérés valódi gépen és a többi hiányzó felület",
+  "dolog": "0.18.3 kész: hardveres videó, valódi gépen kimérve; utána a többi hiányzó felület",
   "lepesek": [
     {
       "nev": "Alap",
@@ -60,7 +60,7 @@
     {
       "nev": "Videó III.: hardveres dekódolás és kódolás",
       "suly": 7,
-      "kesz": 92
+      "kesz": 98
     },
     {
       "nev": "Videó IV.: hang és kényelem",

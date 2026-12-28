@@ -707,7 +707,7 @@ AV1, 10 bites VP9 és HDR (a képernyőhöz igazított színekkel), MP3, FLAC, W
 **Feltétel:** minden formátum próbafájlja végigmegy és tekerhető, a hibás fájlok próbája egyiknél sem okoz összeomlást, és
 az 1080p-s, 30 képes AV1 kihagyott kép nélkül megy.
 
-### 11. Videó III.: hardveres dekódolás és kódolás Windowson – elkészült (0.18.0), a mérés hátravan
+### 11. Videó III.: hardveres dekódolás és kódolás Windowson ✔ (0.18.3)
 - **Külön folyamat** (`film.rs`): minden webhely, amely videót mutat, kap egyet; 20 mp nyugalom után véget ér. Ugyanúgy el van zárva, mint a
   webhelyeké, csak a videókártya kezelőjének könyvtárait engedi be. A webhely a böngészőn át küldi a mintákat, a képek közös memóriában
   jönnek vissza. A böngésző egyik félnek sem hisz: a méretet, a helyek sorrendjét és a mennyiséget is ellenőrzi.
@@ -728,10 +728,11 @@ az 1080p-s, 30 képes AV1 kihagyott kép nélkül megy.
 - **Mit tud a gép:** `fastshark://video`; részletesen, a lehetséges akadályokkal: `fastshark://video-proba` vagy `--video-report`. Kikapcsolás: `--no-hardware`. Linuxon a teljes út a saját
   dekóderrel próbálható: `FASTSHARK_FILM=1`.
 
-- **Mérés valódi gépen** (Intel UHD és RTX 4060): a H.265, a VP9 és az AV1 mindkettőn képpontra egyezik, elzárva is. A VP9 1080p-ben 5,3 ms, 4K-ban
-  19,8 ms volt képenként az Intelen (0.18.2); azóta a dekódolás és a visszaolvasás átlapolódik (`copies`), ennek mérése hátravan.
+- **Mérés valódi gépen** (Intel UHD és RTX 4060, 0.18.3): a H.265, a VP9 és az AV1 mindkettőn képpontra egyezik, elzárva is. A VP9 képenként
+  3,6 ms 1080p-ben és 9,6 ms 4K-ban az Intelen (átlapolás előtt 5,3 és 19,8). H.264-felvétel 1080p-ben: Intel 16 ms, a Windows szoftveres
+  kódolója 6 ms képenként. Az NVIDIA kódolója elzárás nélkül sem indul (0x8000FFFF), az AV1-felvétel kimarad.
 
-**Feltétel (részben kimérve):** 4K, 60 kép/s kihagyott kép nélkül egy hardveres dekóderrel rendelkező gépen, a processzor terhelése
+**Feltétel (a sebesség kimérve; a processzor terhelése és a kihagyott képek hosszabb lejátszásnál még nem):** 4K, 60 kép/s kihagyott kép nélkül egy hardveres dekóderrel rendelkező gépen, a processzor terhelése
 1080p-nél legfeljebb a mostani fele, és 1080p, 30 kép/s felvétel kihagyott kép nélkül. Ezt csak valódi Windowsos gépen lehet kimérni.
 
 ### 12. Videó IV.: hang és kényelem – részben kész (0.12.0)
