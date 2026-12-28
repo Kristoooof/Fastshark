@@ -6,6 +6,7 @@ use super::worker::{buffer, next_id};
 use super::{Msg, world};
 use crate::media::codec::{AudioDecoder, Picture, Sound, VideoDecoder};
 use crate::media::encode::{AudioEncoder, Packet, Planes, VideoEncoder};
+use crate::media::hard::{self, Coder, Wish};
 use crate::media::sound::Frame;
 use crate::media::{Broken, Codec, Colors, Sample, Track, draw};
 use crate::paint::Rect;
@@ -100,8 +101,18 @@ fn encode(new: Encoder, jobs: &Receiver<Job>, tell: &dyn Fn(Done) -> bool) {
         let made = match (job, &mut encoder) {
             (Job::Picture(pts, p, key), Encoder::Pictures(e)) => e.encode(pts, &p, key),
             (Job::Sound(pts, s), Encoder::Sounds(e)) => e.encode(pts, &s),
+            (Job::Picture(pts, p, key), Encoder::Hard(wish, coder)) => {
+                if coder.is_none() {
+                    *coder = hard::CODERS.get().and_then(|open| open(*wish));
+                }
+                coder.as_mut().ok_or(Broken).and_then(|c| c.encode(pts, &p, key))
+            }
             (Job::Flush(n), e) => {
-                let rest = if let Encoder::Sounds(e) = e { e.finish() } else { Ok(Vec::new()) };
+                let rest = match e {
+                    Encoder::Sounds(e) => e.finish(),
+                    Encoder::Hard(_, Some(c)) => c.finish(),
+                    _ => Ok(Vec::new()),
+                };
                 let rest = rest.map_or(Done::Broken, Done::Packets);
                 if matches!(rest, Done::Broken) || !tell(rest) || !tell(Done::Flushed(n)) {
                     return;
@@ -121,14 +132,39 @@ fn encode(new: Encoder, jobs: &Receiver<Job>, tell: &dyn Fn(Done) -> bool) {
 enum Encoder {
     Pictures(Box<VideoEncoder>),
     Sounds(Box<AudioEncoder>),
+    /// That of the graphics card, opened with the first picture.
+    Hard(Wish, Option<Box<dyn Coder>>),
+}
+
+/// Those that only the graphics card can write.
+fn hard_codec(name: &str) -> Option<Codec> {
+    match name {
+        "avc1" => Some(Codec::H264),
+        "av01" => Some(Codec::Av1),
+        _ => None,
+    }
+}
+
+fn can_encode(vm: &mut Vm, c: Call) -> Res {
+    let name = arg_text(vm, c, 0)?;
+    Ok(Value::Bool(hard_codec(&name).is_some_and(hard::can_encode)))
 }
 
 /// `(is it for pictures, bits per second, pictures per second or rate,
-/// somebody waits or channels)`: the number of the encoder and what it adds
+/// somebody waits or channels, codec, width, height)`: the number of the encoder and what it adds
 /// before the sound, or nothing.
 fn open_encoder(vm: &mut Vm, c: Call) -> Res {
     let (bits, rate, more) = (number(vm, c, 1), number(vm, c, 2), number(vm, c, 3));
-    let new = if vm.arg(c, 0).truthy() {
+    let hard = match vm.arg(c, 4) {
+        Value::Undefined => None,
+        _ => hard_codec(&arg_text(vm, c, 4)?),
+    };
+    let new = if let Some(codec) = hard {
+        let size = (number(vm, c, 5) as u32, number(vm, c, 6) as u32);
+        let wish =
+            Wish { codec, size, bits: bits.clamp(10_000.0, 1e8) as u32, pictures: rate.clamp(1.0, 240.0) as u32 };
+        Ok((Encoder::Hard(wish, None), 0))
+    } else if vm.arg(c, 0).truthy() {
         VideoEncoder::new(bits, rate, more != 0.0).map(|e| (Encoder::Pictures(Box::new(e)), 0))
     } else {
         AudioEncoder::new(rate as u32, more as usize, bits)
@@ -274,7 +310,8 @@ pub fn decoded(vm: &mut Vm, id: u64, d: Done) {
             Done::Packets(l) => {
                 let mut all = Vec::new();
                 for p in l {
-                    all.extend([num(p.pts as f64), Value::Bool(p.key), buffer(vm, p.data)]);
+                    let setup = if p.setup.is_empty() { Value::Undefined } else { buffer(vm, p.setup) };
+                    all.extend([num(p.pts as f64), Value::Bool(p.key), buffer(vm, p.data), setup]);
                 }
                 args.extend([text_value("packets"), Value::Obj(vm.new_array(all))]);
             }
@@ -356,7 +393,8 @@ pub const NATIVES: &[(&str, u32, Native)] = &[
     ("newDecoder", 4, open),
     ("pictureAbout", 1, picture_about),
     ("pictureFrame", 3, picture_frame),
-    ("newEncoder", 4, open_encoder),
+    ("newEncoder", 7, open_encoder),
+    ("canEncode", 1, can_encode),
     ("encoderData", 7, encoder_data),
     ("decoderData", 3, data),
     ("decoderFlush", 2, flush),

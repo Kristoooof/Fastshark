@@ -141,11 +141,12 @@ impl Client {
         let _ = f.send(if is_memory { film::Heard::Memory(memory(*size)) } else { film::Heard::Event(e) });
     }
 
-    /// Asks for help with a film.
-    fn film(self: &Arc<Self>, kind: Codec, size: (u32, u32)) -> Option<Box<dyn hard::Machine>> {
-        if !film::is_sane(size.0, size.1) {
-            return None;
-        }
+    /// A line to somebody who helps with a film of this size.
+    #[allow(clippy::type_complexity)]
+    fn film_line(
+        self: &Arc<Self>,
+        size: (u32, u32),
+    ) -> (Box<dyn Fn(Option<film::Action>) + Send>, Receiver<film::Heard>) {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = channel();
         self.films.lock().unwrap_or_else(PoisonError::into_inner).insert(id, (tx, film::shared_size(size.0, size.1)));
@@ -156,11 +157,18 @@ impl Client {
             }
             client.send(&ToBrowser::Film { id, action });
         };
-        let r = film::Remote::open(kind, size, Box::new(send), rx);
-        if r.is_none() {
-            self.films.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
-        }
-        Some(Box::new(r?))
+        (Box::new(send), rx)
+    }
+
+    fn film(self: &Arc<Self>, kind: Codec, size: (u32, u32)) -> Option<Box<dyn hard::Machine>> {
+        let (send, events) = film::is_sane(size.0, size.1).then(|| self.film_line(size))?;
+        Some(Box::new(film::Remote::open(kind, size, send, events)?))
+    }
+
+    fn film_maker(self: &Arc<Self>, w: hard::Wish) -> Option<Box<dyn hard::Coder>> {
+        let size = (w.size.0 & !1, w.size.1 & !1);
+        let (send, events) = film::is_sane(size.0, size.1).then(|| self.film_line(size))?;
+        Some(Box::new(film::Maker::open(w, send, events)?))
     }
 
     fn spoken(&self, id: u64, e: speech::Event) {
@@ -629,6 +637,8 @@ pub fn main() -> ExitCode {
     if hello.films {
         let line = client.clone();
         let _ = hard::MACHINES.set(Box::new(move |kind, size| line.film(kind, size)));
+        let line = client.clone();
+        let _ = hard::CODERS.set(Box::new(move |wish| line.film_maker(wish)));
     }
     let line = client.clone();
     let before = std::panic::take_hook();

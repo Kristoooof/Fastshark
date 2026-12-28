@@ -13,6 +13,8 @@ pub struct Packet {
     pub pts: i64,
     pub key: bool,
     pub data: Vec<u8>,
+    /// What a decoder needs before, if that is new and does not lie in the data.
+    pub setup: Vec<u8>,
 }
 
 /// Rows without anything between them, one plane after the other: brightness,
@@ -123,7 +125,7 @@ impl VideoEncoder {
             self.inner.push_frame([y, u, v], [w, cw, cw], w as u32, h as u32).map_err(|_| Broken)?;
             let mut out = Vec::new();
             while let Ok(d) = self.inner.next_packet() {
-                out.push(Packet { pts, key: d.keyframe, data: d.data });
+                out.push(Packet { pts, key: d.keyframe, data: d.data, setup: Vec::new() });
             }
             Ok(out)
         })
@@ -189,7 +191,7 @@ impl AudioEncoder {
             data.truncate(n);
             let pts = self.pts.unwrap_or(0);
             self.pts = Some(pts + 20_000);
-            out.push(Packet { pts, key: true, data });
+            out.push(Packet { pts, key: true, data, setup: Vec::new() });
         }
         Ok(out)
     }

@@ -1,9 +1,10 @@
-//! Films taken apart by the graphics card, if there is a way to it. Everything
-//! else, and whatever goes wrong there, is left to our own decoders.
+//! Films taken apart, and made, by the graphics card, if there is a way to it.
+//! Everything else, and whatever goes wrong there, is left to our own decoders.
 
 use super::codec::{H264Text, Picture, VideoDecoder};
+use super::encode::{Packet, Planes};
 use super::{Broken, Codec, Sample, Track};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// A decoder that somebody else has.
 pub trait Machine: Send {
@@ -90,5 +91,97 @@ impl Decoder {
         if let Inner::Own(d) = &mut self.0 {
             d.recycle(p);
         }
+    }
+}
+
+/// What an encoder is wanted for.
+#[derive(Clone, Copy, Debug)]
+pub struct Wish {
+    pub codec: Codec,
+    pub size: (u32, u32),
+    /// Per second.
+    pub bits: u32,
+    pub pictures: u32,
+}
+
+/// An encoder that somebody else has. Packets may come some pictures later.
+pub trait Coder: Send {
+    fn encode(&mut self, pts: i64, p: &Planes, key: bool) -> Result<Vec<Packet>, Broken>;
+    fn finish(&mut self) -> Result<Vec<Packet>, Broken>;
+}
+
+type OpenCoder = dyn Fn(Wish) -> Option<Box<dyn Coder>> + Send + Sync;
+
+pub static CODERS: OnceLock<Box<OpenCoder>> = OnceLock::new();
+
+/// Whether there is an encoder. Finding out takes a moment the first time.
+pub fn can_encode(codec: Codec) -> bool {
+    static KNOWN: Mutex<Vec<(Codec, bool)>> = Mutex::new(Vec::new());
+    let Some(open) = CODERS.get() else { return false };
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(k) = known.iter().find(|k| k.0 == codec) {
+        return k.1;
+    }
+    let yes = open(Wish { codec, size: (1280, 720), bits: 2_500_000, pictures: 30 }).is_some();
+    known.push((codec, yes));
+    yes
+}
+
+/// Turns what an encoder of H.264 writes, with a mark before each part, into
+/// what files have: a length before each. Settings stand apart, in the form of
+/// an `avcC` box, if there are any.
+pub fn from_marks(b: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let marks: Vec<usize> = (0..b.len().saturating_sub(2)).filter(|i| b[*i..*i + 3] == [0, 0, 1]).collect();
+    let (mut data, mut all, mut pictures) = (Vec::with_capacity(b.len()), Vec::new(), Vec::new());
+    for (i, at) in marks.iter().enumerate() {
+        let mut part = &b[at + 3..marks.get(i + 1).copied().unwrap_or(b.len())];
+        while let [rest @ .., 0] = part {
+            part = rest;
+        }
+        match part.first().map(|k| k & 31) {
+            Some(7) => all.push(part),
+            Some(8) => pictures.push(part),
+            // What only marks the beginning, or fills.
+            None | Some(9 | 12) => {}
+            _ => {
+                data.extend((part.len() as u32).to_be_bytes());
+                data.extend(part);
+            }
+        }
+    }
+    let mut setup = Vec::new();
+    if let (Some([_, profile, limits, level, ..]), false) = (all.first().copied(), pictures.is_empty()) {
+        setup.extend([1, *profile, *limits, *level, 0xFF, 0xE0 | all.len().min(31) as u8]);
+        let list = |l: &[&[u8]], out: &mut Vec<u8>| {
+            for p in l {
+                out.extend((p.len() as u16).to_be_bytes());
+                out.extend(*p);
+            }
+        };
+        list(&all[..all.len().min(31)], &mut setup);
+        setup.push(pictures.len().min(255) as u8);
+        list(&pictures[..pictures.len().min(255)], &mut setup);
+    }
+    (data, setup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marks_and_lengths() {
+        let b =
+            [&[0, 0, 0, 1, 9, 16, 0, 0, 0, 1, 0x67, 77, 0, 31, 5][..], &[0, 0, 0, 1, 0x68, 1, 2, 0, 0, 1, 0x65, 9, 0]]
+                .concat();
+        let (data, setup) = from_marks(&b);
+        assert_eq!(data, [0, 0, 0, 2, 0x65, 9]);
+        assert_eq!(setup, [1, 77, 0, 31, 0xFF, 0xE1, 0, 5, 0x67, 77, 0, 31, 5, 1, 0, 3, 0x68, 1, 2]);
+        // And back again.
+        let mut t = H264Text::new(&setup).expect("good settings");
+        let whole = t.whole(&data).expect("a sample").to_vec();
+        assert_eq!(from_marks(&whole), (data, setup));
+        assert_eq!(from_marks(&[0, 0, 1]), Default::default());
+        assert_eq!(from_marks(&[7; 9]), Default::default());
     }
 }

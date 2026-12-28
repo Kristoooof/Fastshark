@@ -1,9 +1,10 @@
-//! The decoders of Windows, which let the graphics card do the work.
+//! The decoders and encoders of Windows, which let the graphics card do the
+//! work.
 //!
 //! The libraries are only loaded when they are needed, and by the process for
 //! films alone: some editions of Windows do not have them.
 
-use crate::film::{Backend, Raw, Show};
+use crate::film::{Backend, Coding, Give, Raw, Show};
 use fastshark_engine::media::{Broken, Codec};
 use std::ffi::c_void;
 use std::mem::{ManuallyDrop, transmute};
@@ -15,10 +16,16 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, HRESULT, Interface, Result, s, w};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 
 type Out<T> = *mut Option<T>;
+type Function = unsafe extern "system" fn() -> isize;
+type Startup = unsafe extern "system" fn(u32, u32) -> HRESULT;
+type Create<T> = unsafe extern "system" fn(Out<T>) -> HRESULT;
+type CreateBuffer = unsafe extern "system" fn(u32, Out<IMFMediaBuffer>) -> HRESULT;
+type CreateManager = unsafe extern "system" fn(*mut u32, Out<IMFDXGIDeviceManager>) -> HRESULT;
 type CreateDevice = unsafe extern "system" fn(
     *mut c_void,
     D3D_DRIVER_TYPE,
@@ -43,11 +50,11 @@ type EnumTransforms = unsafe extern "system" fn(
 /// What is used of the libraries.
 #[derive(Clone, Copy)]
 struct Api {
-    startup: unsafe extern "system" fn(u32, u32) -> HRESULT,
-    create_type: unsafe extern "system" fn(Out<IMFMediaType>) -> HRESULT,
-    create_sample: unsafe extern "system" fn(Out<IMFSample>) -> HRESULT,
-    create_buffer: unsafe extern "system" fn(u32, Out<IMFMediaBuffer>) -> HRESULT,
-    create_manager: unsafe extern "system" fn(*mut u32, Out<IMFDXGIDeviceManager>) -> HRESULT,
+    startup: Startup,
+    create_type: Create<IMFMediaType>,
+    create_sample: Create<IMFSample>,
+    create_buffer: CreateBuffer,
+    create_manager: CreateManager,
     find: EnumTransforms,
     create_device: CreateDevice,
 }
@@ -62,20 +69,20 @@ impl Api {
         };
         let (platform, graphics) = (library(w!("mfplat.dll"))?, library(w!("d3d11.dll"))?);
         macro_rules! get {
-            ($from:expr, $name:literal) => {
+            ($from:expr, $name:literal, $what:ty) => {
                 // SAFETY: the field has the type that the documentation gives
                 // the function with this name.
-                unsafe { transmute(GetProcAddress($from, s!($name).0)?) }
+                unsafe { transmute::<Function, $what>(GetProcAddress($from, s!($name).0)?) }
             };
         }
         Some(Api {
-            startup: get!(platform, "MFStartup"),
-            create_type: get!(platform, "MFCreateMediaType"),
-            create_sample: get!(platform, "MFCreateSample"),
-            create_buffer: get!(platform, "MFCreateMemoryBuffer"),
-            create_manager: get!(platform, "MFCreateDXGIDeviceManager"),
-            find: get!(platform, "MFTEnumEx"),
-            create_device: get!(graphics, "D3D11CreateDevice"),
+            startup: get!(platform, "MFStartup", Startup),
+            create_type: get!(platform, "MFCreateMediaType", Create<IMFMediaType>),
+            create_sample: get!(platform, "MFCreateSample", Create<IMFSample>),
+            create_buffer: get!(platform, "MFCreateMemoryBuffer", CreateBuffer),
+            create_manager: get!(platform, "MFCreateDXGIDeviceManager", CreateManager),
+            find: get!(platform, "MFTEnumEx", EnumTransforms),
+            create_device: get!(graphics, "D3D11CreateDevice", CreateDevice),
         })
     }
 
@@ -183,23 +190,32 @@ impl Card {
     }
 }
 
-/// `None` if the machine cannot do it, or with `soft` not even Windows.
-pub fn open(kind: Codec, size: (u32, u32), soft: bool) -> Option<Box<dyn Backend>> {
+fn ready() -> Option<Api> {
     // SAFETY: once for each thread; ends with the process.
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let api = Api::load()?;
     // SAFETY: the version these descriptions are for. Without network.
     unsafe { (api.startup)(MF_VERSION, MFSTARTUP_LITE) }.ok().ok()?;
+    Some(api)
+}
+
+fn format_of(kind: Codec) -> Option<GUID> {
+    match kind {
+        Codec::H264 => Some(MFVideoFormat_H264),
+        Codec::Vp9 => Some(MFVideoFormat_VP90),
+        Codec::Av1 => Some(MFVideoFormat_AV1),
+        _ => None,
+    }
+}
+
+/// `None` if the machine cannot do it, or with `soft` not even Windows.
+pub fn open(kind: Codec, size: (u32, u32), soft: bool) -> Option<Box<dyn Backend>> {
+    let api = ready()?;
     let card = Card::open(&api).ok().filter(|c| c.decodes(kind));
     if card.is_none() && !soft {
         return None;
     }
-    let sub = match kind {
-        Codec::H264 => MFVideoFormat_H264,
-        Codec::Vp9 => MFVideoFormat_VP90,
-        Codec::Av1 => MFVideoFormat_AV1,
-        _ => return None,
-    };
+    let sub = format_of(kind)?;
     let flags = MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0;
     let all = api.transforms(MFT_CATEGORY_VIDEO_DECODER, flags, sub, None);
     let card = card.map(std::rc::Rc::new);
@@ -350,8 +366,8 @@ impl Decoder {
         let (pts, buffer) = unsafe { (s.GetSampleTime().unwrap_or(0) / 10, s.GetBufferByIndex(0)) };
         let buffer = buffer.map_err(|_| Broken)?;
         let shown = match (buffer.cast::<IMFDXGIBuffer>(), self.card.clone()) {
-            (Ok(b), Some(card)) => self.from_card(&card, &b, pts, show),
-            _ if self.soft => self.from_memory(s, pts, show),
+            (Ok(b), Some(card)) => self.show_card(&card, &b, pts, show),
+            _ if self.soft => self.show_memory(s, pts, show),
             // Then our own decoder is as good.
             _ => return Err(Broken),
         };
@@ -371,7 +387,7 @@ impl Decoder {
         show(pts, w as u32, h as u32, Raw::Pairs { bright, colors, stride, wide: self.is_wide })
     }
 
-    fn from_card(&mut self, card: &Card, b: &IMFDXGIBuffer, pts: i64, show: &mut Show) -> Result<bool> {
+    fn show_card(&mut self, card: &Card, b: &IMFDXGIBuffer, pts: i64, show: &mut Show) -> Result<bool> {
         // SAFETY: calls to objects of the system whose results are checked; the
         // mapped memory has as many rows as the format says and is only read
         // before it is given back.
@@ -416,7 +432,7 @@ impl Decoder {
         }
     }
 
-    fn from_memory(&self, s: &IMFSample, pts: i64, show: &mut Show) -> Result<bool> {
+    fn show_memory(&self, s: &IMFSample, pts: i64, show: &mut Show) -> Result<bool> {
         // SAFETY: the memory has the length that the call says, and is only
         // read while it is locked.
         unsafe {
@@ -465,5 +481,241 @@ impl Backend for Decoder {
     fn reset(&mut self) -> std::result::Result<(), Broken> {
         // SAFETY: a message without data.
         unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) }.map_err(|_| Broken)
+    }
+}
+
+// ---- The other way round ----
+
+/// See [`open`]. `how`: bits and pictures per second.
+pub fn encoder(kind: Codec, size: (u32, u32), how: (u32, u32), soft: bool) -> Option<Box<dyn Coding>> {
+    let (api, sub) = (ready()?, format_of(kind)?);
+    let soft = if soft { MFT_ENUM_FLAG_SYNCMFT.0 } else { 0 };
+    let flags = MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0 | soft;
+    let all = api.transforms(MFT_CATEGORY_VIDEO_ENCODER, flags, MFVideoFormat_NV12, Some(sub));
+    let card = Card::open(&api).ok().map(std::rc::Rc::new);
+    let made = all.iter().find_map(|a| Encoder::new(api, a, card.clone(), sub, size, how).ok());
+    made.map(|e| Box::new(e) as Box<dyn Coding>)
+}
+
+struct Encoder {
+    api: Api,
+    transform: IMFTransform,
+    /// Those of graphics cards say when they want something and when they have
+    /// something. That of Windows is asked.
+    events: Option<IMFMediaEventGenerator>,
+    settings: Option<ICodecAPI>,
+    /// Pictures that it wants.
+    wanted: u32,
+    size: (usize, usize),
+    /// How long a picture is shown, in tenths of a microsecond.
+    length: i64,
+    gives_samples: bool,
+    room: u32,
+    /// Both colours by turns.
+    pairs: Vec<u8>,
+    name: String,
+    _card: Option<std::rc::Rc<Card>>,
+}
+
+impl Encoder {
+    fn new(
+        api: Api,
+        a: &IMFActivate,
+        card: Option<std::rc::Rc<Card>>,
+        sub: GUID,
+        (w, h): (u32, u32),
+        (bits, pictures): (u32, u32),
+    ) -> Result<Encoder> {
+        // SAFETY: calls to objects of the system in the documented order, with
+        // results that are checked.
+        unsafe {
+            let transform: IMFTransform = a.ActivateObject()?;
+            let about = transform.GetAttributes().ok();
+            let is = |k: &GUID| about.as_ref().and_then(|a| a.GetUINT32(k).ok()).unwrap_or(0) != 0;
+            let events = is(&MF_TRANSFORM_ASYNC).then(|| transform.cast::<IMFMediaEventGenerator>()).transpose()?;
+            if let (Some(_), Some(a)) = (&events, &about) {
+                a.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+            }
+            let card = card.filter(|_| is(&MF_SA_D3D11_AWARE));
+            if let Some(c) = &card {
+                transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, c.manager.as_raw() as usize)?;
+            }
+            // What is not known is left as it is.
+            let settings = transform.cast::<ICodecAPI>().ok();
+            let set = |k: &GUID, v: VARIANT| settings.as_ref().is_some_and(|s| s.SetValue(k, &v).is_ok());
+            set(&CODECAPI_AVEncCommonRateControlMode, (eAVEncCommonRateControlMode_CBR.0 as u32).into());
+            set(&CODECAPI_AVEncCommonMeanBitRate, bits.into());
+            set(&CODECAPI_AVEncMPVDefaultBPictureCount, 0u32.into());
+            set(&CODECAPI_AVEncMPVGOPSize, (pictures * 4).into());
+            set(&CODECAPI_AVLowLatencyMode, true.into());
+            let describe = |sub: &GUID| -> Result<IMFMediaType> {
+                let t = api.media_type()?;
+                t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                t.SetGUID(&MF_MT_SUBTYPE, sub)?;
+                t.SetUINT64(&MF_MT_FRAME_SIZE, both(w, h))?;
+                t.SetUINT64(&MF_MT_FRAME_RATE, both(pictures, 1))?;
+                t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, both(1, 1))?;
+                t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                Ok(t)
+            };
+            let to = describe(&sub)?;
+            to.SetUINT32(&MF_MT_AVG_BITRATE, bits)?;
+            if sub == MFVideoFormat_H264 {
+                to.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
+            }
+            // First what comes out, then what goes in.
+            transform.SetOutputType(0, &to, 0)?;
+            transform.SetInputType(0, &describe(&MFVideoFormat_NV12)?, 0)?;
+            let info = transform.GetOutputStreamInfo(0)?;
+            let gives = MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0;
+            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            let name = if events.is_some() { card.as_ref().map(|c| c.name.clone()) } else { None };
+            Ok(Encoder {
+                api,
+                transform,
+                events,
+                settings,
+                wanted: 0,
+                size: (w as usize, h as usize),
+                length: 10_000_000 / i64::from(pictures),
+                gives_samples: info.dwFlags & gives as u32 != 0,
+                room: info.cbSize.max(1 << 20),
+                pairs: Vec::new(),
+                name: name.unwrap_or("Windows".into()),
+                _card: card,
+            })
+        }
+    }
+
+    /// One packet, if there is any.
+    fn take(&mut self, give: &mut Give) -> std::result::Result<bool, Broken> {
+        for _ in 0..4 {
+            let own = if self.gives_samples {
+                None
+            } else {
+                let room = vec![0; self.room.min(64 << 20) as usize];
+                Some(self.api.sample(0, &room).map_err(|_| Broken)?)
+            };
+            let mut out = [MFT_OUTPUT_DATA_BUFFER { pSample: ManuallyDrop::new(own), ..Default::default() }];
+            let mut status = 0;
+            // SAFETY: one stream with one place for a sample.
+            let r = unsafe { self.transform.ProcessOutput(0, &mut out, &mut status) };
+            let [o] = out;
+            let (sample, events) = (ManuallyDrop::into_inner(o.pSample), ManuallyDrop::into_inner(o.pEvents));
+            drop(events);
+            match r {
+                Ok(()) => {
+                    if let Some(s) = sample {
+                        let (pts, key, data) = read(&s).map_err(|_| Broken)?;
+                        give(pts, key, data);
+                    }
+                    return Ok(true);
+                }
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(false),
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    // It only wants to say more about the same thing.
+                    // SAFETY: gives back what it has offered.
+                    unsafe {
+                        let t = self.transform.GetOutputAvailableType(0, 0).map_err(|_| Broken)?;
+                        self.transform.SetOutputType(0, &t, 0).map_err(|_| Broken)?;
+                    }
+                }
+                Err(_) => return Err(Broken),
+            }
+        }
+        Err(Broken)
+    }
+
+    /// Deals with what it says, until `done` says so. Without `wait` only with
+    /// what it has said already.
+    fn listen(
+        &mut self,
+        wait: bool,
+        give: &mut Give,
+        done: impl Fn(&Encoder, MF_EVENT_TYPE) -> bool,
+    ) -> std::result::Result<(), Broken> {
+        let Some(events) = self.events.clone() else { return Ok(()) };
+        loop {
+            let how = if wait { Default::default() } else { MF_EVENT_FLAG_NO_WAIT };
+            // SAFETY: asks for the next event and for what it is.
+            let kind = match unsafe { events.GetEvent(how) } {
+                Ok(e) => MF_EVENT_TYPE(unsafe { e.GetType() }.map_err(|_| Broken)? as i32),
+                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
+                Err(_) => return Err(Broken),
+            };
+            if kind == METransformNeedInput {
+                self.wanted += 1;
+            } else if kind == METransformHaveOutput {
+                self.take(give)?;
+            } else if kind == MEError {
+                return Err(Broken);
+            }
+            if done(self, kind) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Time, whether it is a key, and bytes.
+fn read(s: &IMFSample) -> Result<(i64, bool, Vec<u8>)> {
+    // SAFETY: a sample of the encoder; its memory has the length that the call
+    // says, and is only read while it is locked.
+    unsafe {
+        let key = s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
+        let b = s.ConvertToContiguousBuffer()?;
+        let (mut at, mut n) = (null_mut(), 0);
+        b.Lock(&mut at, None, Some(&mut n))?;
+        let data = std::slice::from_raw_parts(at.cast_const(), n as usize).to_vec();
+        b.Unlock()?;
+        Ok((s.GetSampleTime()? / 10, key, data))
+    }
+}
+
+impl Coding for Encoder {
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn push(&mut self, pts: i64, key: bool, planes: &[u8], give: &mut Give) -> std::result::Result<(), Broken> {
+        let (w, h) = self.size;
+        let (bright, colors) = planes.split_at_checked(w * h).ok_or(Broken)?;
+        let (us, vs) = colors.split_at_checked(w * h / 4).ok_or(Broken)?;
+        self.pairs.clear();
+        self.pairs.extend_from_slice(bright);
+        self.pairs.extend(us.iter().zip(vs).flat_map(|(u, v)| [*u, *v]));
+        if self.events.is_some() && self.wanted == 0 {
+            self.listen(true, give, |e, _| e.wanted > 0)?;
+        }
+        if key && let Some(s) = &self.settings {
+            // SAFETY: a number for a setting. Without it there is a key every
+            // few seconds anyway.
+            let _ = unsafe { s.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32)) };
+        }
+        let s = self.api.sample(pts, &self.pairs).map_err(|_| Broken)?;
+        // SAFETY: a whole picture for the only stream.
+        let r = unsafe { s.SetSampleDuration(self.length).and_then(|()| self.transform.ProcessInput(0, &s, 0)) };
+        r.map_err(|_| Broken)?;
+        if self.events.is_some() {
+            self.wanted -= 1;
+            return self.listen(false, give, |_, _| false);
+        }
+        while self.take(give)? {}
+        Ok(())
+    }
+
+    fn drain(&mut self, give: &mut Give) -> std::result::Result<(), Broken> {
+        // SAFETY: messages without data.
+        let tell = |t: &IMFTransform, m| unsafe { t.ProcessMessage(m, 0) }.map_err(|_| Broken);
+        tell(&self.transform, MFT_MESSAGE_NOTIFY_END_OF_STREAM)?;
+        tell(&self.transform, MFT_MESSAGE_COMMAND_DRAIN)?;
+        if self.events.is_some() {
+            self.listen(true, give, |_, kind| kind == METransformDrainComplete)?;
+            self.wanted = 0;
+        } else {
+            while self.take(give)? {}
+        }
+        tell(&self.transform, MFT_MESSAGE_NOTIFY_START_OF_STREAM)
     }
 }

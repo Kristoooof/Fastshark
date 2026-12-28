@@ -61,6 +61,12 @@ jobs:
       - name: Linux packages
         if: matrix.name == 'linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq nasm libasound2-dev libxkbcommon-x11-0 xvfb fonts-liberation fonts-dejavu-core
+      # Servers do not have the codecs of ordinary Windows.
+      - name: Codecs of Windows
+        if: matrix.name == 'windows'
+        continue-on-error: true
+        shell: pwsh
+        run: Install-WindowsFeature -Name Server-Media-Foundation
       - name: Format and lints
         if: matrix.name == 'windows'
         run: |

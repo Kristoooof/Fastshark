@@ -46,6 +46,22 @@ pub fn film_decoder(kind: Codec, size: (u32, u32), soft: bool) -> Option<Box<dyn
     }
 }
 
+/// The same the other way round. `how`: bits and pictures per second.
+pub fn film_encoder(
+    kind: Codec,
+    size: (u32, u32),
+    how: (u32, u32),
+    soft: bool,
+) -> Option<Box<dyn crate::film::Coding>> {
+    #[cfg(windows)]
+    return film::encoder(kind, size, how, soft);
+    #[cfg(not(windows))]
+    {
+        let _ = (kind, size, how, soft);
+        None
+    }
+}
+
 /// What a process is started for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
