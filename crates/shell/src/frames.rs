@@ -371,10 +371,10 @@ impl Frames {
                     self.tell(f.up, TabInput::Framed(f.number, f.asked, Framed::Loaded));
                 }
             }
-            TabEvent::Navigate { url, post, new_tab, .. } => {
+            TabEvent::Navigate { url, post, new_tab, saved, .. } => {
                 if new_tab {
                     return if asked {
-                        vec![Wanted::Event(tab, TabEvent::Navigate { url, post, replace: false, new_tab })]
+                        vec![Wanted::Event(tab, TabEvent::Navigate { url, post, replace: false, new_tab, saved })]
                     } else {
                         Vec::new()
                     };
@@ -548,7 +548,7 @@ impl Frames {
                     visible,
                     scroll: 0.0,
                     referrer: a.referrer,
-                    history: 1,
+                    history: 1.into(),
                     scripts: !a.limits.no_scripts,
                     kept: Blob::default(),
                     around: Some(around),

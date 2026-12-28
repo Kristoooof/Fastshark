@@ -227,7 +227,7 @@ impl Worker {
             visible: true,
             url: self.script.clone(),
             referrer: None,
-            history: 1,
+            history: 1.into(),
             storage: Default::default(),
             verify: false,
             worker: Some(worker::Origin::service(self.clone())),

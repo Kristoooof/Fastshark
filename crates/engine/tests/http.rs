@@ -170,7 +170,7 @@ fn console(e: &Arc<Engine>, page: Arc<Page>) -> (Vec<String>, Script) {
         visible: true,
         url: page.url.clone(),
         referrer: None,
-        history: 1,
+        history: 1.into(),
         storage: Default::default(),
         verify: true,
         worker: None,

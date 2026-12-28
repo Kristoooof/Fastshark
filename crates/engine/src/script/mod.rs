@@ -84,7 +84,8 @@ pub enum Input {
     /// The user went to another entry of the history that belongs to this page.
     Went {
         url: Url,
-        state: u64,
+        /// See [`Saved`].
+        key: String,
     },
     /// The page has the whole screen now, or not.
     Fullscreen(bool),
@@ -173,7 +174,10 @@ pub enum Output {
         url: Url,
         state: u64,
         replace: bool,
+        saved: Saved,
     },
+    /// For the current entry of the history.
+    Saved(Saved),
     Go(isize),
     /// The page did not use this key; it may scroll.
     Unused(Key),
@@ -304,6 +308,47 @@ impl Drop for Script {
     }
 }
 
+/// What a script keeps in an entry of the history: names that no other entry
+/// has, and bytes that only the page can read. The key stays when the page is
+/// replaced.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Saved {
+    pub key: String,
+    pub id: String,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Past {
+    pub url: Url,
+    pub saved: Saved,
+    /// It belongs to the same page as the current one.
+    pub same: bool,
+}
+
+/// The history of the tab as far as a page may know it.
+#[derive(Clone, Debug, Default)]
+pub struct History {
+    pub length: usize,
+    /// Entries around the current one, all of the same origin.
+    pub past: Vec<Past>,
+    /// The current one among them.
+    pub at: usize,
+    /// 0 for a new entry, 1 for one in place of another, 2 for an old one, and
+    /// 3 if it was loaded again.
+    pub kind: u8,
+    /// The one before, if it is among them.
+    pub from: Option<usize>,
+    /// The one that this has replaced, if that was of the same origin.
+    pub replaced: Option<Past>,
+}
+
+impl From<usize> for History {
+    fn from(length: usize) -> History {
+        History { length, ..History::default() }
+    }
+}
+
 pub struct Setup {
     pub viewport: Viewport,
     pub scale: f32,
@@ -311,7 +356,7 @@ pub struct Setup {
     /// The address with its fragment.
     pub url: Url,
     pub referrer: Option<Url>,
-    pub history: usize,
+    pub history: History,
     /// `sessionStorage` of the tab.
     pub storage: storage::Shared,
     /// Checks every layout against one made from the start. For tests.
@@ -585,6 +630,8 @@ pub(crate) struct World {
     url: Url,
     referrer: Option<Url>,
     history: usize,
+    /// Until the page has asked for it.
+    past: History,
     ready: load::Ready,
     loader: load::Loader,
 
@@ -744,6 +791,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
     vm.heap.make_unique(dollar);
     let number = inbox.world;
     let page_moves = page.moves();
+    let is_visited = setup.history.length > 1;
     let mut w = World {
         dom: DomBuilder::from(page.doc.clone()),
         parts: page
@@ -825,7 +873,8 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         pulled: Vec::new(),
         url: setup.url.clone(),
         referrer: setup.referrer.clone(),
-        history: setup.history,
+        history: setup.history.length,
+        past: setup.history.clone(),
         ready: load::Ready::Loading,
         loader: load::Loader::default(),
         timers: HashMap::default(),
@@ -848,7 +897,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         marking: None,
         sliding: false,
         unseen: Default::default(),
-        active: setup.history > 1,
+        active: is_visited,
         packers: Default::default(),
         decoders: Default::default(),
         acted: None,
@@ -2309,11 +2358,9 @@ fn input(vm: &mut Vm, i: Input) {
                 w.state_changed();
             }
         }
-        Input::Went { url, state } => {
-            let w = world(vm);
-            let old = std::mem::replace(&mut w.url, url).to_string();
+        Input::Went { url, key } => {
             vm.enter(|vm| {
-                if let Err(e) = hook(vm, "pop", &[Value::Num(state as f64), text_value(&old)]) {
+                if let Err(e) = hook(vm, "pop", &[text_value(&key), text_value(url.as_str())]) {
                     report(vm, e);
                 }
             });

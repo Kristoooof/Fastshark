@@ -425,8 +425,9 @@ impl App {
             && same(&old, &url)
         {
             // Still the same page, even if a form led to it.
-            current.same_page(to, 0, false);
-            current.tell(TabInput::Went { url: url.clone(), state: 0, scroll: None });
+            current.same_page(to, 0, false, Default::default());
+            let key = current.history[current.position].saved.key.clone();
+            current.tell(TabInput::Went { url: url.clone(), key, scroll: None });
             self.show_address();
             return;
         }
@@ -444,9 +445,9 @@ impl App {
         let e = &t.history[t.position];
         if e.document != 0 && e.document == t.document && t.site.is_some() {
             // Still the same page.
-            let (url, state, scroll) = (e.to.url.clone(), e.state, Some(e.scroll));
+            let (url, key, scroll) = (e.to.url.clone(), e.saved.key.clone(), Some(e.scroll));
             t.loading = None;
-            t.tell(TabInput::Went { url, state, scroll });
+            t.tell(TabInput::Went { url, key, scroll });
             self.look_again();
             return;
         }
@@ -474,6 +475,9 @@ impl App {
         let tab = &mut self.tabs[index];
         let Some(entry) = tab.history.get(tab.position) else { return };
         let to = Navigation { reload, ..entry.to.clone() };
+        if reload {
+            tab.leaves(3);
+        }
         tab.loading = Some(load);
         tab.refresh = None;
         if let Some((s, _)) = tab.opening.take() {
@@ -554,7 +558,7 @@ impl App {
             visible,
             scroll: entry.scroll,
             referrer: entry.to.referrer.clone(),
-            history: tab.history.len(),
+            history: tab.past(&document.url),
             scripts: true,
             kept,
             around: None,
@@ -583,7 +587,6 @@ impl App {
         if tab.frozen.take().is_none_or(|k| k.document != entry.document) {
             self.still = self.still.take().filter(|s| s.tab != id);
         }
-        (entry.document, entry.state) = (doc, 0);
         let fragment = entry.to.url.fragment().map(str::to_string);
         entry.to.url = document.url.clone();
         entry.to.url.set_fragment(fragment.as_deref());
@@ -595,7 +598,9 @@ impl App {
         (tab.crashed, tab.dialog, tab.refresh, tab.awake) = (false, login, None, false);
         (tab.document, tab.scripted, tab.complete) = (doc, scripted, !scripted);
         tab.look = Look { scroll: entry.scroll, ..Look::default() };
+        entry.state = 0;
         let start = entry.to.url.as_str() == internal::START;
+        tab.is_here(doc);
         if index == self.active {
             (self.pressed, self.since) = (false, Instant::now());
             if !self.address.focused || !start {
@@ -742,7 +747,10 @@ impl App {
                 if let Some(index) = by_id(&self.tabs, id) {
                     self.tabs[index].touched = Some(Instant::now());
                     let post = to.post.map(Arc::unwrap_or_clone);
-                    self.event(index, TabEvent::Navigate { url: to.url, post, replace: false, new_tab: false });
+                    self.event(
+                        index,
+                        TabEvent::Navigate { url: to.url, post, replace: false, new_tab: false, saved: Vec::new() },
+                    );
                 }
             }
             Wanted::Menu(id, under) => {
@@ -780,7 +788,7 @@ impl App {
         // Right after a click or key the page may do more than on its own.
         let asked = tab.touched.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
         match event {
-            TabEvent::Navigate { url, post, replace, new_tab } => {
+            TabEvent::Navigate { url, post, replace, new_tab, saved } => {
                 if url.as_str().len() > MAX_ADDRESS {
                     return;
                 }
@@ -798,7 +806,7 @@ impl App {
                 if !self.is_allowed(index, &url) {
                     return;
                 }
-                let to = Navigation { referrer: from, post: post.map(Arc::new), ..url.into() };
+                let to = Navigation { referrer: from, post: post.map(Arc::new), saved, ..url.into() };
                 if new_tab {
                     return self.open_tab(to, false);
                 }
@@ -807,8 +815,7 @@ impl App {
                 }
                 let tab = &mut self.tabs[index];
                 if replace {
-                    let e = &mut tab.history[tab.position];
-                    (e.to, e.answer, e.document, e.scroll) = (to, None, 0, 0.0);
+                    tab.instead(to);
                 } else {
                     tab.push(to);
                 }
@@ -824,13 +831,14 @@ impl App {
                 }
             }
             TabEvent::Reload if asked || tab.may_wander() => self.load(index, true),
-            TabEvent::Entry { url, state, replace } => {
+            TabEvent::Saved(s) => tab.save(s),
+            TabEvent::Entry { url, state, replace, saved } => {
                 // Anything else would show a false address.
                 if url.as_str().len() > MAX_ADDRESS || !tab.url().is_some_and(|now| same_origin(now, &url)) {
                     return;
                 }
                 let to = Navigation { url, ..tab.history[tab.position].to.clone() };
-                tab.same_page(to, state, replace);
+                tab.same_page(to, state, replace, saved);
                 tab.tell(TabInput::HistoryLength(tab.history.len()));
                 if active && !self.address.focused {
                     self.show_address();
@@ -2071,7 +2079,7 @@ fn short(s: &str, n: usize) -> String {
 }
 
 /// Scripts may change the address as long as it stays with their origin.
-fn same_origin(a: &Url, b: &Url) -> bool {
+pub fn same_origin(a: &Url, b: &Url) -> bool {
     match a.scheme() {
         "http" | "https" => a.origin() == b.origin(),
         _ => a.scheme() == b.scheme() && a.path() == b.path(),

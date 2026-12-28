@@ -31,7 +31,7 @@ fn run(address: &str) -> Result<Vec<(bool, String)>, String> {
         visible: true,
         url: r.url,
         referrer: None,
-        history: 1,
+        history: 1.into(),
         storage: Default::default(),
         verify: false,
         worker: None,

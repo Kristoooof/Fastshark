@@ -1144,7 +1144,7 @@ const Form = element('HTMLFormElement', 'form', 'name target enctype encoding:s:
     return $.live(this, null, HTMLFormControlsCollection.prototype);
   }
   get length() { return this.elements.length; }
-  submit() { $.submit(this, this); }
+  submit() { sends(this, this); }
   requestSubmit(by) { submitForm(this, by || null); }
   reset() { if (dispatch(this, new Event('reset', { bubbles: true, cancelable: true }))) { for (const e of this.elements) if (e.type === 'file') takeFiles(e, []); $.reset(this); } }
   checkValidity() { return !problems(this).length; }
@@ -2521,14 +2521,14 @@ tagged(URL); tagged(URLSearchParams);
 
 class Location {
   constructor() { illegal(); }
-  assign(u) { go(u); } replace(u) { go(u, true); } reload() { $.reload(); }
+  assign(u) { go(u); } replace(u) { go(u, true); } reload() { reloads(); }
   toString() { return this.href; }
   get ancestorOrigins() { return Object.assign(ancestors(), { item(i) { return this[i] || null; }, contains(o) { return this.includes(o); } }); }
 }
 const ancestors = () => { const l = above ? [...above[0].location.ancestorOrigins] : around.filter((_, i) => i % 2); if (above) l.unshift(above[0].origin); return l; };
-const go = (u, replace) => { const p = $.url(String(u), doc.baseURI); if (!p) throw new DOMException(`Failed to navigate: '${u}' is not a valid URL.`, 'SyntaxError'); if (p[2] === 'javascript:') return runUrl(p[0]); $.navigate(p[0], !!replace); };
+const go = (u, replace) => { const p = $.url(String(u), doc.baseURI); if (!p) throw new DOMException(`Failed to navigate: '${u}' is not a valid URL.`, 'SyntaxError'); if (p[2] === 'javascript:') return runUrl(p[0]); goTo({ url: p[0], replace: !!replace }); };
 const runUrl = u => { try { (0, eval)(decodeURIComponent(u.slice(11))); } catch (x) { report(x); } };
-PARTS.forEach((part, i) => /^(username|password)$/.test(part) || accessor(Location.prototype, part, () => $.url($.address())[i], part === 'origin' ? undefined : v => { const u = part === 'href' ? v : $.setUrl($.address(), part, String(v)); if (u) go(u); }));
+PARTS.forEach((part, i) => /^(username|password)$/.test(part) || accessor(Location.prototype, part, () => $.url($.address())[i], part === 'origin' ? undefined : v => { const u = part === 'href' ? v : $.setUrl($.address(), part, String(v)); if (u && (part !== 'hash' || u !== $.address())) go(u); }));
 const location = Object.create(Location.prototype);
 {
   // Nobody may put anything else in the place of these.
@@ -2538,35 +2538,81 @@ const location = Object.create(Location.prototype);
 }
 Object.defineProperty(window, 'location', { get: () => location, set: v => { location.href = v; }, configurable: !!$.worker, enumerable: true });
 expose(Location);
-let entries = [null], states = new Map(), lastState = 0;
+// ---- Entries of the history ----
+
+// What the browser keeps for each: a key, an id, and as bytes `h` for `history.state` and `n` for `navigation`.
+// `is`: the object that scripts get.
+const newName = () => { const b = $.random(16); b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128; return Array.from(b, (x, i) => (/^(4|6|8|10)$/.test(i) ? '-' : '') + x.toString(16).padStart(2, '0')).join(''); };
+const stateOf = r => { if (r.b) { const b = r.b; r.b = null; try { [r.h, r.n] = $.unpack(b, reviver([])) || []; } catch {} } return r; };
+const savedBytes = r => $.pack([stateOf(r).h ?? null, r.n], describer([]));
+const keepOf = r => [r.key, r.id, savedBytes(r)];
+const PLACES = [], CAME = { kind: 0, from: -1, old: null }; let HERE = 0;
+{
+  const l = $.worker ? [] : $.past(); if (l.length > 3) { [HERE, CAME.kind, CAME.from] = l; for (let i = 3; i < l.length; i += 5) PLACES.push({ url: l[i], key: l[i + 1], id: l[i + 2], b: l[i + 3].byteLength ? l[i + 3] : null, h: null, n: undefined, same: l[i + 4], is: null }); if (CAME.kind === 1 && PLACES.length > 1 && PLACES.at(-1).key === PLACES[HERE].key && PLACES.length - 1 > HERE) CAME.old = PLACES.pop(); }
+  if (!PLACES.length) PLACES.push({ url: $.address(), key: newName(), id: newName(), b: null, h: null, n: undefined, same: true, is: null });
+  if (NAVIGATION) NAVIGATION[S].type = ['navigate', 'navigate', 'back_forward', 'reload'][CAME.kind];
+}
+const stateHere = () => stateOf(PLACES[HERE]).h ?? null;
+// Puts a new entry behind the current one or in its place. Returns those that are gone.
+const putPlace = (r, replace) => { if (replace) { const [old] = PLACES.splice(HERE, 1, r); return [old]; } const gone = PLACES.splice(HERE + 1); PLACES.push(r); HERE++; if (PLACES.length > 200) { gone.push(PLACES.shift()); HERE--; } return gone; };
+const newPlace = (url, h, n, replace) => ({ url, key: replace ? PLACES[HERE].key : newName(), id: newName(), b: null, h, n, same: true, is: null });
+const noHash = u => u.split('#')[0], byHash = u => u.includes('#') && noHash(u) === noHash($.address());
+
+// Another address for this page, once nothing stands in the way. `o` is as in `attempt`.
+const settle = (o, tell) => {
+  const { url, replace } = o, old = PLACES[HERE], r = newPlace(url, o.h === undefined ? null : o.h, o.n, replace), gone = putPlace(r, replace);
+  if (o.isHash) { if (url === $.address()) $.saveEntry(keepOf(r)); else $.navigate(url, replace, keepOf(r)); } else $.pushState(url, 0, replace, keepOf(r));
+  tell(old, r, gone); if (o.isHash) dispatch(window, trust(new PopStateEvent('popstate', { state: null })), true);
+};
+// All ways to another place go through here. What `o` says: `type`, `url`, `n` and `h` for the new states, `isHash` or `isState` if the
+// page stays, `user`, `by`, `form`, `file`, `info`, `to` for an old entry, and `ask` with the promises. `leave` really goes there.
+const attempt = (o, leave) => { if (navigations.used()) navigations('begin')(o, leave); else if (o.isHash || o.isState) settle(o, () => {}); else leave(); };
+const stateFor = o => ['', '', $.pack([null, o.n], describer([]))];
+const goTo = (o, leave) => {
+  o.replace = !!o.replace || o.url === $.address(); o.type = o.replace ? 'replace' : 'push'; o.isHash = byHash(o.url);
+  attempt(o, leave || (() => $.navigate(o.url, o.replace, stateFor(o))));
+};
+const reloads = (o = {}) => attempt({ ...o, type: 'reload', url: $.address() }, () => { if ('n' in o) { PLACES[HERE].n = o.n; $.saveEntry(keepOf(PLACES[HERE])); } $.reload(); });
+// Those that a script has asked for.
+const TRIPS = new Set();
+const travel = (n, o = {}) => { const to = PLACES[HERE + n]; if (!to || to.same) { if (to) TRIPS.add(to.key); $.go(n); } else attempt({ ...o, type: 'traverse', url: to.url, to }, () => $.go(n)); };
+const sends = (f, by, body = undefined, type) => {
+  const p = navigations.used() && /^(_self)?$/i.test(by !== f && by.getAttribute('formtarget') || f.getAttribute('target') || '') ? $.submitTo(f, by) : null; if (!p) return $.submit(f, by, body, type);
+  goTo({ url: p[0], by, form: p[1] ? new FormData(f, by === f ? undefined : by) : null }, () => $.submit(f, by, body, type));
+};
+const follows = (u, apart, a, e) => {
+  const o = { url: u, by: a, user: e.isTrusted, file: a.hasAttribute('download') ? a.getAttribute('download') : null }; if (apart || !/^(_self)?$/i.test(a.getAttribute('target') || '')) return $.follow(u, apart, a);
+  goTo(o, () => $.follow(u, false, a, stateFor(o)));
+};
 class History {
   constructor() { illegal(); }
   get length() { return $.historyLength(); }
-  get state() { return current; }
+  get state() { return stateHere(); }
   get scrollRestoration() { return 'auto'; } set scrollRestoration(v) {}
   pushState(state, _, url = undefined) { changeState(this, state, url, false); }
   replaceState(state, _, url = undefined) { changeState(this, state, url, true); }
-  back() { $.go(-1); } forward() { $.go(1); } go(n = 0) { n ? $.go(n | 0) : $.reload(); }
+  back() { travel(-1); } forward() { travel(1); } go(n = 0) { n |= 0; n ? travel(n) : reloads(); }
 }
 const changeState = (own, state, url, replace) => {
     if (own !== history) throw new TypeError('Illegal invocation');
     const p = $.url(url === undefined || url === null ? $.address() : String(url), doc.baseURI), here = $.url($.address());
     if (!p || p[1] !== here[1] || p[1] === 'null' && p[8] !== here[8]) throw new DOMException(`Failed to execute '${replace ? 'replaceState' : 'pushState'}' on 'History': A history state object with URL '${url}' cannot be created in a document with origin '${here[1]}'.`, 'SecurityError');
-    current = structuredClone(state === undefined ? null : state);
-    states.set(++lastState, current);
-    if (states.size > 100) states.delete(states.keys().next().value);
-    $.pushState(p[0], lastState, replace);
+    attempt({ type: replace ? 'replace' : 'push', replace, url: p[0], isState: true, h: structuredClone(state === undefined ? null : state) });
 };
-let current = null;
 const history = Object.create(History.prototype);
 getters(window, { history: () => history });
 expose(History);
-$.pop = (id, oldUrl) => {
-  current = states.get(id) === undefined ? null : states.get(id);
-  dispatch(window, trust(new PopStateEvent('popstate', { state: current })), true);
-  $.hashChanged(oldUrl);
+// The user, or a script, has gone to another entry of this page.
+$.pop = (key, url) => {
+  const i = PLACES.findIndex(r => r.key === key), to = PLACES[i];
+  if (i === HERE) { $.arrive(url); return; }
+  const arrive = tell => {
+    const old = PLACES[HERE], from = $.arrive(url); if (to) HERE = i; const r = to || { ...newPlace(url, null, undefined, false), key }, gone = to ? [] : putPlace(r, false); tell(old, r, gone);
+    const rest = () => { dispatch(window, trust(new PopStateEvent('popstate', { state: stateHere() })), true); $.hashChanged(from); }; if (navigations.used()) $.task(rest); else rest();
+  };
+  const isTrip = TRIPS.delete(key); if (navigations.used()) navigations('arrives')({ isTrip, type: to ? 'traverse' : 'push', url, to, isHash: !to, user: activation.isActive }, arrive, i - HERE); else arrive(() => {});
 };
-$.hashChanged = oldURL => { const newURL = $.address(); if (oldURL !== newURL && oldURL.split('#')[0] === newURL.split('#')[0]) dispatch(window, trust(new HashChangeEvent('hashchange', { oldURL, newURL })), true); };
+$.hashChanged = (oldURL, newURL = $.address()) => { if (oldURL !== newURL && oldURL.split('#')[0] === newURL.split('#')[0]) dispatch(window, trust(new HashChangeEvent('hashchange', { oldURL, newURL })), true); };
 const trust = e => { e[S].trusted = true; return e; };
 
 // ---- Copies, bytes and texts ----
@@ -4034,7 +4080,7 @@ const activate = (t, e) => {
       const u = $.url(n.getAttribute('href').trim(), doc.baseURI);
       if (!u) return;
       if (u[2] === 'javascript:') return runUrl(u[0]);
-      return $.follow(u[0], n.target === '_blank' || e.ctrlKey || e.metaKey || e.button === 1, n);
+      return follows(u[0], n.target === '_blank' || e.ctrlKey || e.metaKey || e.button === 1, n, e);
     }
     if (tag === 'button' || tag === 'input') {
       if (n.disabled) return;
@@ -4060,8 +4106,8 @@ const submitForm = (f, by) => {
   if (f.method === 'dialog') { const d = f.closest('dialog'); if (d) d.close(by && by.value || undefined); return; }
   const own = (n, m) => by && by.getAttribute && by.hasAttribute(n) ? by.getAttribute(n) : f.getAttribute(m) || '';
   // Files are only here, and `formdata` may add more.
-  if (own('formmethod', 'method').trim().toLowerCase() === 'post' && own('formenctype', 'enctype').trim().toLowerCase() === 'multipart/form-data') { const [body, type] = pack(new FormData(f, by || undefined)); $.submit(f, by || f, body, type); return; }
-  $.submit(f, by || f);
+  if (own('formmethod', 'method').trim().toLowerCase() === 'post' && own('formenctype', 'enctype').trim().toLowerCase() === 'multipart/form-data') { const [body, type] = pack(new FormData(f, by || undefined)); sends(f, by || f, body, type); return; }
+  sends(f, by || f);
 };
 $.enter = e => {
   const f = e.form;
@@ -5836,6 +5882,101 @@ const lightKit = () => {
 };
 const lights = onDemand(lightKit, ['Highlight', 'HighlightRegistry']);
 if (!$.worker) getters(CSS, { highlights: () => lights('highlights') });
+
+// ---- Going from place to place ----
+
+const navigationKit = () => {
+  const own = {}, no = (m, name) => new DOMException(m, name), handled = p => { quiet(p); return p; };
+  const faceOf = r => r.is || (r.is = new NavigationHistoryEntry(S, r)), copyOf = v => v === undefined ? undefined : structuredClone(v);
+  class NavigationHistoryEntry extends EventTarget {
+    constructor(k = undefined, r) { if (k !== S) illegal(); super(); hidden(this, S, r); }
+    get key() { return this[S].key; } get id() { return this[S].id; } get url() { return this[S].url; } get index() { return PLACES.indexOf(this[S]); } get sameDocument() { return this[S].same; } getState() { return copyOf(stateOf(this[S]).n); }
+  }
+  handlers(NavigationHistoryEntry.prototype, 'dispose');
+  const plain = (name, fields) => { const c = sealed(name, fields); delete window[name]; own[name] = c; return c; };
+  const NavigationDestination = plain('NavigationDestination', 'url key id index sameDocument'); NavigationDestination.prototype.getState = { getState() { return copyOf(this[S].n()); } }.getState;
+  const NavigationTransition = plain('NavigationTransition', 'navigationType from to committed finished'), NavigationActivation = plain('NavigationActivation', 'entry from navigationType');
+  class NavigationCurrentEntryChangeEvent extends Event { constructor(t, o) { need(arguments, 2); if (!o || !(o.from instanceof NavigationHistoryEntry)) throw new TypeError("Failed to construct 'NavigationCurrentEntryChangeEvent': Failed to read the 'from' property from 'NavigationCurrentEntryChangeEventInit': Required member is undefined."); super(t, o); this[S].from = o.from; this[S].navigationType = o.navigationType ?? null; } }
+  getters(NavigationCurrentEntryChangeEvent.prototype, { navigationType() { return this[S].navigationType; }, from() { return this[S].from; } });
+  const FACTS = { navigationType: 'push', canIntercept: false, userInitiated: false, hashChange: false, formData: null, downloadRequest: null, info: undefined, hasUAVisualTransition: false, sourceElement: null };
+  class NavigateEvent extends Event {
+    constructor(t, o) {
+      need(arguments, 2); const bad = (k, c) => { throw new TypeError(`Failed to construct 'NavigateEvent': Failed to read the '${k}' property from 'NavigateEventInit': Failed to convert value to '${c}'.`); };
+      if (!o || !(o.destination instanceof NavigationDestination)) bad('destination', 'NavigationDestination'); if (!(o.signal instanceof AbortSignal)) bad('signal', 'AbortSignal'); super(t, o); const s = this[S]; for (const k in FACTS) s[k] = o[k] === undefined ? FACTS[k] : o[k]; s.destination = o.destination; s.signal = o.signal;
+    }
+    intercept(o = {}) {
+      const s = this[S], to = "Failed to execute 'intercept' on 'NavigateEvent': "; if (!s.trusted) throw no(to + 'intercept() may only be called on a trusted event.', 'SecurityError'); if (!s.canIntercept) throw no(to + `A navigation with URL '${s.destination.url}' cannot be intercepted by a page with origin '${location.origin}' and URL '${location.href}'.`, 'SecurityError'); if (!s.busy) throw no(to + 'intercept() may only be called while the navigate event is being dispatched.', 'InvalidStateError'); if (s.prevented) throw no(to + 'intercept() may not be called if the event has been canceled.', 'InvalidStateError');
+      const { handler, precommitHandler, focusReset, scroll } = dictionary(o, 'options'); for (const [k, v] of [['focusReset', focusReset], ['scroll', scroll]]) if (v !== undefined && v !== 'after-transition' && v !== 'manual') throw new TypeError(to + `Failed to read the '${k}' property from 'NavigationInterceptOptions': The provided value '${v}' is not a valid enum value.`);
+      if (precommitHandler !== undefined && !s.cancelable) throw no(to + 'A precommitHandler cannot be used with a non-cancelable event.', 'InvalidStateError'); s.taken = true; s.after ||= []; s.before ||= []; if (handler) s.after.push(handler); if (precommitHandler) s.before.push(precommitHandler); if (focusReset) s.focusReset = focusReset; if (scroll) s.scroll = scroll;
+    }
+    scroll() { const s = this[S]; if (!s.taken || !s.isThere || s.hasScrolled) throw no("Failed to execute 'scroll' on 'NavigateEvent': scroll() may only be called on an intercepted event after it has been committed.", 'InvalidStateError'); scrolled(s); }
+  }
+  for (const k of [...Object.keys(FACTS), 'destination', 'signal']) getters(NavigateEvent.prototype, { [k]() { return this[S][k]; } });
+  class NavigationPrecommitController {
+    constructor(k = undefined, g) { if (k !== S) illegal(); hidden(this, S, g); }
+    redirect(url, o = {}) {
+      need(arguments, 1); const g = this[S], to = "Failed to execute 'redirect' on 'NavigationPrecommitController': ", p = $.url(String(url), doc.baseURI); if (g.isThere || g.isOver) throw no(to + 'The navigation has already been committed.', 'InvalidStateError'); if (!/push|replace/.test(g.o.type)) throw no(to + 'Only push and replace navigations can be redirected.', 'InvalidStateError'); if (!p) throw no(to + `Invalid URL '${url}'.`, 'SyntaxError'); if (!mayBecome(p)) throw no(to + 'The URL belongs to another origin.', 'SecurityError');
+      const { state, history: how, info } = o || {}; g.o.url = p[0]; g.o.isHash = false; g.e[S].destination[S].url = p[0]; if (state !== undefined) g.o.n = structuredClone(state); if (info !== undefined) g.e[S].info = info; if (how === 'push' || how === 'replace') { g.o.type = g.e[S].navigationType = how; g.o.replace = how === 'replace'; }
+    }
+    addHandler(f) { need(arguments, 1); if (this[S].isThere || this[S].isOver) throw no("Failed to execute 'addHandler' on 'NavigationPrecommitController': The navigation has already been committed.", 'InvalidStateError'); this[S].e[S].after.push(f); }
+  }
+  // Whether this page may take on an address, as with `pushState`.
+  const mayBecome = p => { const h = $.url($.address()); return p[2] === h[2] && p[5] === h[5] && p[3] === h[3] && p[4] === h[4] && (/^https?:$/.test(h[2]) || h[2] === 'file:' && p[8] === h[8] || p[8] === h[8] && p[9] === h[9]); };
+
+  let going = null, transition = null; const ASKED = new Map();
+  const tell = (type, more = {}) => dispatch(navigation, trust(Object.assign(new Event(type), more)), true);
+  const changed = (type, from) => dispatch(navigation, trust(new NavigationCurrentEntryChangeEvent('currententrychange', { navigationType: type, from })), true);
+  // What to do when the current entry is another one.
+  const told = g => (old, r, gone) => {
+    g.isThere = true; g.e[S].isThere = true; changed(g.o.type, faceOf(old)); for (const x of gone) if (x.is && x !== old) dispatch(x.is, trust(new Event('dispose')), true); if (g.o.replace && old.is && old !== r) dispatch(old.is, trust(new Event('dispose')), true);
+    if (g.o.ask) g.o.ask.committed.ok(faceOf(r)); if (transition && transition.g === g) transition.committed.ok();
+  };
+  const scrolled = s => { s.hasScrolled = true; if (s.navigationType === 'reload' || s.navigationType === 'traverse') return; const name = $.url(location.href)[10].slice(1), e = name && doc.getElementById(decodeURIComponent(name)); if (e) e.scrollIntoView(); else window.scrollTo(0, 0); };
+  const ends = g => { g.isOver = true; if (going === g) going = null; };
+  const fails = (g, reason) => {
+    if (g.isOver) return; ends(g); g.stop.abort(reason); dispatch(navigation, trust(new ErrorEvent('navigateerror', { error: reason, message: String(reason && reason.message || reason) })), true); const { ask } = g.o; if (ask) { ask.committed.no(reason); ask.finished.no(reason); }
+    if (transition && transition.g === g) { const t = transition; transition = null; t.committed.no(reason); t.finished.no(reason); }
+  };
+  const succeeds = g => {
+    if (g.isOver) return; ends(g); const s = g.e[S]; if (s.taken) { if (s.focusReset !== 'manual' && g.focus === doc.activeElement && g.focus && g.focus !== doc.body) g.focus.blur(); if (s.scroll !== 'manual' && !s.hasScrolled) scrolled(s); }
+    tell('navigatesuccess'); const { ask } = g.o; if (transition && transition.g === g) { const t = transition; transition = null; t.finished.ok(); } if (ask) ask.finished.ok(navigation.currentEntry);
+  };
+  // `arrive` takes on the new entry and calls what it is given; `leave` goes to another page.
+  const run = (o, arrive, leave) => {
+    if (going) fails(going, no('Navigation was aborted', 'AbortError')); const p = $.url(o.url), { to } = o, stays = !!(o.isHash || o.isState || arrive), stop = new AbortController();
+    const destination = new NavigationDestination(S, { url: o.url, key: to ? to.key : '', id: to ? to.id : '', index: to ? PLACES.indexOf(to) : -1, sameDocument: stays, n: () => to ? stateOf(to).n : o.type === 'reload' && !('n' in o) ? stateOf(PLACES[HERE]).n : o.n });
+    const e = trust(new NavigateEvent('navigate', { cancelable: o.type !== 'traverse' || !arrive || !!o.user || !!o.isTrip, navigationType: o.type, destination, canIntercept: mayBecome(p) && (o.type !== 'traverse' || stays), userInitiated: !!o.user, hashChange: !!o.isHash && o.url !== $.address(), signal: stop.signal, formData: o.form || null, downloadRequest: o.file ?? null, info: o.info, sourceElement: o.by || null }));
+    const g = { o, e, stop, isThere: false, isOver: false, focus: doc.activeElement }, s = e[S]; going = g; dispatch(navigation, e, true); if (g.isOver) return;
+    if (s.prevented) { if (arrive && leave) leave(); return fails(g, no('Navigation was aborted', 'AbortError')); }
+    const commit = () => { if (g.isOver) return; if (arrive) arrive(told(g)); else if (o.type === 'reload') { const r = PLACES[HERE]; if ('n' in o) { r.n = o.n; $.saveEntry(keepOf(r)); } told(g)(r, r, []); } else settle(o, told(g)); };
+    if (!s.taken) { if (!stays) { leave(); if (o.file !== null && o.file !== undefined) ends(g); return; } commit(); Promise.resolve().then(() => succeeds(g)); return; }
+    transition = { g, committed: promise(), finished: promise() }; transition.is = new NavigationTransition(S, { navigationType: o.type, from: faceOf(PLACES[HERE]), to: destination, committed: transition.committed.promise, finished: transition.finished.promise });
+    const call = async (f, ...a) => f(...a), rest = () => { commit(); if (!g.isOver) Promise.all(s.after.map(f => call(f))).then(() => succeeds(g), x => fails(g, x)); };
+    if (!s.before.length) return rest(); const c = new NavigationPrecommitController(S, g); Promise.all(s.before.map(f => call(f, c))).then(rest, x => fails(g, x));
+  };
+
+  const asks = f => { const committed = promise(), finished = promise(), r = { committed: handled(committed.promise), finished: handled(finished.promise) }, bad = e => { committed.no(e); finished.no(e); }; try { f({ committed, finished }, bad); } catch (e) { bad(e); } return r; };
+  const toKey = (key, o) => asks((ask, bad) => { const i = PLACES.findIndex(r => r.key === key); if (i < 0) return bad(no('Invalid key', 'InvalidStateError')); if (i === HERE) { ask.committed.ok(faceOf(PLACES[i])); ask.finished.ok(faceOf(PLACES[i])); return; } const more = { ask, info: o && o.info }; if (PLACES[i].same) ASKED.set(key, more); travel(i - HERE, more); });
+  class Navigation extends EventTarget {
+    constructor(k = undefined) { if (k !== S) illegal(); super(); }
+    get currentEntry() { return faceOf(PLACES[HERE]); } get transition() { return transition && transition.is; } get activation() { return activated; } get canGoBack() { return HERE > 0; } get canGoForward() { return HERE < PLACES.length - 1; }
+    entries() { return PLACES.map(faceOf); }
+    updateCurrentEntry(o) { need(arguments, 1); if (!o || o.state === undefined) throw new TypeError("Failed to execute 'updateCurrentEntry' on 'Navigation': Failed to read the 'state' property from 'NavigationUpdateCurrentEntryOptions': Required member is undefined."); const r = stateOf(PLACES[HERE]); r.n = structuredClone(o.state); $.saveEntry(keepOf(r)); changed(null, faceOf(r)); }
+    navigate(url, o = {}) {
+      need(arguments, 1); const { state, info, history: how = 'auto' } = dictionary(o, 'options'); if (!/^(auto|push|replace)$/.test(how)) throw new TypeError(`Failed to execute 'navigate' on 'Navigation': Failed to read the 'history' property from 'NavigationNavigateOptions': The provided value '${how}' is not a valid enum value of type NavigationHistoryBehavior.`);
+      return asks((ask, bad) => { const p = $.url(String(url), doc.baseURI); if (!p) return bad(no(`Invalid URL '${url}'`, 'SyntaxError')); if (how === 'push' && (p[2] === 'javascript:' || p[0] === $.address())) return bad(no("A \"push\" navigation was explicitly requested, but only a \"replace\" navigation is possible.", 'NotSupportedError')); const n = copyOf(state); if (p[2] === 'javascript:') return runUrl(p[0]); goTo({ url: p[0], n, info, ask, replace: how === 'replace' }); });
+    }
+    reload(o = {}) { const { info } = dictionary(o, 'options'); return asks(ask => reloads({ info, ask, ...o && o.state !== undefined ? { n: structuredClone(o.state) } : {} })); }
+    traverseTo(key, o = {}) { need(arguments, 1); return toKey(String(key), o); }
+    back(o = {}) { return HERE ? toKey(PLACES[HERE - 1].key, o) : asks((_, bad) => bad(no('Cannot go back', 'InvalidStateError'))); }
+    forward(o = {}) { return HERE < PLACES.length - 1 ? toKey(PLACES[HERE + 1].key, o) : asks((_, bad) => bad(no('Cannot go forward', 'InvalidStateError'))); }
+  }
+  handlers(Navigation.prototype, 'navigate navigatesuccess navigateerror currententrychange');
+  [Navigation, NavigationHistoryEntry, NavigateEvent, NavigationCurrentEntryChangeEvent, NavigationPrecommitController].forEach(c => tagged(c));
+  const navigation = new Navigation(S), before = CAME.kind === 1 ? CAME.old : CAME.from >= 0 ? PLACES[CAME.from] : null, activated = new NavigationActivation(S, { entry: faceOf(PLACES[HERE]), from: before && faceOf(before), navigationType: ['push', 'replace', 'traverse', 'reload'][CAME.kind] });
+  return { Navigation, NavigationHistoryEntry, NavigateEvent, NavigationCurrentEntryChangeEvent, NavigationPrecommitController, ...own, navigation, begin: (o, leave) => run(o, null, leave), arrives: (o, arrive, step) => { const more = o.to && ASKED.get(o.to.key); if (more) { ASKED.delete(o.to.key); Object.assign(o, more); } run(o, arrive, () => $.go(-step)); } };
+};
+const navigations = onDemand(navigationKit, $.worker ? [] : ['Navigation', 'NavigationHistoryEntry', 'NavigateEvent', 'NavigationCurrentEntryChangeEvent', 'NavigationPrecommitController', 'NavigationDestination', 'NavigationTransition', 'NavigationActivation', 'navigation']);
 
 // ---- Patterns for addresses ----
 

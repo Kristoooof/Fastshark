@@ -259,11 +259,13 @@ pub struct Navigation {
     /// The page with the link or form; `None` when the user typed the address.
     pub referrer: Option<Url>,
     pub reload: bool,
+    /// What a script wants to find in the new entry of the history.
+    pub saved: Vec<u8>,
 }
 
 impl From<Url> for Navigation {
     fn from(url: Url) -> Navigation {
-        Navigation { url, post: None, referrer: None, reload: false }
+        Navigation { url, post: None, referrer: None, reload: false, saved: Vec::new() }
     }
 }
 
@@ -731,7 +733,13 @@ impl Page {
     /// Where submitting the form around `id` leads.
     pub fn submit(&self, state: &State, id: NodeId) -> Option<Navigation> {
         let (url, post) = state.submit(&self.doc, &self.base, self.encoding, id)?;
-        Some(Navigation { url, post: post.map(Arc::new), referrer: Some(self.url.clone()), reload: false })
+        Some(Navigation {
+            url,
+            post: post.map(Arc::new),
+            referrer: Some(self.url.clone()),
+            reload: false,
+            saved: Vec::new(),
+        })
     }
 
     /// Address a link points to.

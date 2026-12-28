@@ -319,7 +319,7 @@ fn begin_worker(
         visible: true,
         url: base,
         referrer: None,
-        history: 1,
+        history: 1.into(),
         storage: w.storage.clone(),
         verify: false,
         worker: Some(Origin {

@@ -91,7 +91,7 @@ impl Browser {
             visible: true,
             scroll: 0.0,
             referrer: None,
-            history: 1,
+            history: 1.into(),
             scripts: !o.no_scripts,
             kept: Default::default(),
             around: None,

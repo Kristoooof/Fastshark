@@ -2,7 +2,7 @@
 
 use fastshark_engine::layout::changes::{difference, scrolled};
 use fastshark_engine::paint::{self, Canvas, Ground, Painter, Rect};
-use fastshark_engine::script::{self, Input, Mouse, MouseKind, Output, Picked, Setup};
+use fastshark_engine::script::{self, History, Input, Mouse, MouseKind, Output, Past, Picked, Saved, Setup};
 use fastshark_engine::session::{Key, Modifiers};
 use fastshark_engine::{Engine, Url, Viewport, page};
 use std::path::PathBuf;
@@ -70,13 +70,18 @@ fn console(html: &str) -> Vec<String> {
     let page = page::from_html(&engine, &url, html);
     let (tx, rx) = channel();
     let tx = Mutex::new(tx);
+    let name = "00000000-0000-4000-8000-00000000000";
+    let saved = Saved { key: format!("{name}1"), id: format!("{name}2"), data: Vec::new() };
+    let mut places = vec![(url.clone(), saved.key.clone())];
+    let past = vec![Past { url: url.clone(), saved, same: true }];
+    let history = History { length: 1, past, ..History::default() };
     let setup = Setup {
         viewport: Viewport { width: 800.0, height: 600.0 },
         scale: 1.0,
         visible: true,
         url,
         referrer: None,
-        history: 1,
+        history,
         storage: Default::default(),
         verify: true,
         worker: None,
@@ -88,12 +93,26 @@ fn console(html: &str) -> Vec<String> {
     let script = script::start(engine, page, setup, Arc::new(sink)).expect("thread");
     script.send(Input::Settled);
     let (mut out, start) = (Vec::new(), Instant::now());
+    let mut here = 0;
     while start.elapsed() < Duration::from_secs(60) {
         match rx.recv_timeout(Duration::from_secs(40)) {
             Ok(Output::Log { text, .. }) if text == "finished" => return out,
             // The page wants the user to do something.
             Ok(Output::Log { text, .. }) if text.starts_with("user ") => act(&text[5..]).for_each(|i| script.send(i)),
             Ok(Output::Log { text, .. }) => out.push(text),
+            // A small history, as the browser has it.
+            Ok(Output::Entry { url, replace, saved, .. }) => {
+                places.truncate(here + usize::from(!replace));
+                here = places.len();
+                places.push((url, saved.key));
+            }
+            Ok(Output::Go(n)) => {
+                if let Some(at) = here.checked_add_signed(n).filter(|at| *at < places.len()) {
+                    here = at;
+                    let (url, key) = places[at].clone();
+                    script.send(Input::Went { url, key });
+                }
+            }
             Ok(_) => {}
             Err(_) => break,
         }
@@ -375,7 +394,7 @@ fn draw_changes(root: &str, seed: u32) {
         visible: true,
         url: url.clone(),
         referrer: None,
-        history: 1,
+        history: 1.into(),
         storage: Default::default(),
         verify: false,
         worker: None,
@@ -731,7 +750,7 @@ fn films_alone() {
         visible: true,
         url: url.clone(),
         referrer: None,
-        history: 1,
+        history: 1.into(),
         storage: Default::default(),
         verify: false,
         worker: None,
@@ -800,7 +819,7 @@ fn freezing() {
             visible: true,
             url: url.clone(),
             referrer: None,
-            history,
+            history: history.into(),
             storage: Default::default(),
             verify: false,
             worker: None,
@@ -960,4 +979,9 @@ fn site_files() {
 #[test]
 fn highlights() {
     compare("highlights");
+}
+
+#[test]
+fn navigation() {
+    compare("navigation");
 }

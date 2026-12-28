@@ -2,7 +2,7 @@
 
 use super::frames;
 use super::nodes::{self, Watch, arg_text, node_of, text_value, wrap, wrap_or_null};
-use super::{DialogKind, Msg, Output, Timer, World, move_focus, style, world};
+use super::{DialogKind, Msg, Output, Saved, Timer, World, move_focus, style, world};
 use crate::css::property::Overflow;
 use crate::css::selector::Pseudo;
 use crate::css::sheet::{MediaQuery, Stylesheet, supports_text};
@@ -167,14 +167,45 @@ fn address(vm: &mut Vm, _: Call) -> Res {
     Ok(text_value(w.alias.unwrap_or(w.url.as_str())))
 }
 
+/// `[key, id, bytes]` for a new entry of the history.
+fn saved_from(vm: &mut Vm, v: &Value) -> Saved {
+    let all = vm.array_items(v);
+    let text = |vm: &mut Vm, i: usize| all.get(i).map(|v| vm.display(v)).unwrap_or_default();
+    let (key, id) = (text(vm, 0), text(vm, 1));
+    Saved { key, id, data: all.get(2).and_then(|v| bytes_of(vm, v)).unwrap_or_default() }
+}
+
+/// What a script has put into the current entry.
+fn save_entry(vm: &mut Vm, c: Call) -> Res {
+    let saved = saved_from(vm, &vm.arg(c, 0));
+    (world(vm).sink)(Output::Saved(saved));
+    NOTHING
+}
+
+/// The entries of the history next to this one with pages of the same origin:
+/// `[number of this one, how it came here, number of the one before or -1,
+/// address, key, id, bytes, whether it is the same page, …]`. What this one has
+/// replaced is the last.
+fn past(vm: &mut Vm, _: Call) -> Res {
+    let h = std::mem::take(&mut world(vm).past);
+    let from = h.from.map_or(-1.0, |n| n as f64);
+    let mut out = vec![num(h.at as f64), num(h.kind), num(from)];
+    for p in h.past.into_iter().chain(h.replaced) {
+        out.extend([text_value(p.url.as_str()), text_value(&p.saved.key), text_value(&p.saved.id)]);
+        out.push(buffer(vm, p.saved.data));
+        out.push(Value::Bool(p.same));
+    }
+    Ok(Value::Obj(vm.new_array(out)))
+}
+
 /// Goes to an address, or only scrolls if it is a place in this page.
-fn go_to(vm: &mut Vm, url: Url, replace: bool, new_tab: bool) {
+fn go_to(vm: &mut Vm, url: Url, replace: bool, new_tab: bool, saved: Saved) {
     let w = world(vm);
     let without = |u: &Url| u.as_str().split('#').next().unwrap_or_default().to_string();
     if !new_tab && url.fragment().is_some() && without(&url) == without(&w.url) {
         let old = std::mem::replace(&mut w.url, url.clone()).to_string();
         if old != url.as_str() {
-            (w.sink)(Output::Entry { url: url.clone(), state: 0, replace });
+            (w.sink)(Output::Entry { url: url.clone(), state: 0, replace, saved });
         }
         let name = url.fragment().unwrap_or_default().to_string();
         let decoded = String::from_utf8_lossy(&crate::net::percent_decode(&name)).into_owned();
@@ -192,7 +223,7 @@ fn go_to(vm: &mut Vm, url: Url, replace: bool, new_tab: bool) {
             vm.get(dollar, key)
         };
         if let Ok(f) = hook {
-            let call = vm.native_with("", 0, call_later, vec![f, text_value(&old)]);
+            let call = vm.native_with("", 0, call_later, vec![f, text_value(&old), text_value(url.as_str())]);
             let held = vm.hold(Value::Obj(call));
             world(vm).tasks.push_back(held);
         }
@@ -200,6 +231,7 @@ fn go_to(vm: &mut Vm, url: Url, replace: bool, new_tab: bool) {
     }
     let mut to: Navigation = url.into();
     to.referrer = Some(w.url.clone());
+    to.saved = saved.data;
     if new_tab || w.above.is_none() {
         return (w.sink)(Output::Navigate { to, replace, new_tab });
     }
@@ -207,7 +239,7 @@ fn go_to(vm: &mut Vm, url: Url, replace: bool, new_tab: bool) {
 }
 
 /// Goes where a link or a form leads, in the window that it says.
-fn lead(vm: &mut Vm, by: NodeId, to: Navigation, new_tab: bool) {
+fn lead(vm: &mut Vm, by: NodeId, to: Navigation, new_tab: bool, saved: Saved) {
     let w = world(vm);
     let doc = w.doc();
     let default = || {
@@ -222,7 +254,7 @@ fn lead(vm: &mut Vm, by: NodeId, to: Navigation, new_tab: bool) {
         "_top" | "_parent" => frames::go_outside(vm, to, target.eq_ignore_ascii_case("_top")),
         "" | "_self" => {
             if to.post.is_none() {
-                return go_to(vm, to.url, false, false);
+                return go_to(vm, to.url, false, false, saved);
             }
             if world(vm).above.is_some() {
                 frames::go_instead(vm, to);
@@ -248,7 +280,8 @@ fn navigate(vm: &mut Vm, c: Call) -> Res {
     let u = arg_text(vm, c, 0)?;
     let replace = vm.arg(c, 1).truthy();
     if let Ok(u) = Url::parse(&u) {
-        go_to(vm, u, replace, false);
+        let saved = saved_from(vm, &vm.arg(c, 2));
+        go_to(vm, u, replace, false, saved);
     }
     NOTHING
 }
@@ -256,7 +289,7 @@ fn navigate(vm: &mut Vm, c: Call) -> Res {
 fn open_tab(vm: &mut Vm, c: Call) -> Res {
     let u = arg_text(vm, c, 0)?;
     if let Ok(u) = Url::parse(&u) {
-        go_to(vm, u, false, true);
+        go_to(vm, u, false, true, Saved::default());
     }
     NOTHING
 }
@@ -267,7 +300,8 @@ fn follow(vm: &mut Vm, c: Call) -> Res {
     let new_tab = vm.arg(c, 1).truthy();
     let from = world(vm).url.clone();
     if let (Ok(u), Some(link)) = (Url::parse(&u), node(vm, c, 2)) {
-        lead(vm, link, Navigation { referrer: Some(from), ..u.into() }, new_tab);
+        let saved = saved_from(vm, &vm.arg(c, 3));
+        lead(vm, link, Navigation { referrer: Some(from), ..u.into() }, new_tab, saved);
     }
     NOTHING
 }
@@ -279,22 +313,47 @@ pub fn follow_link(vm: &mut Vm, n: NodeId, new_tab: bool) {
     let link = crate::flat::outward(doc, n).find(|n| doc.tag(*n) == Some("a"));
     let href = link.and_then(|a| doc.attr(a, "href")).map(|h| h.trim().to_string());
     if let Some(u) = href.and_then(|h| w.base().join(&h).ok()).filter(|u| u.scheme() != "javascript") {
-        go_to(vm, u, false, new_tab);
+        go_to(vm, u, false, new_tab, Saved::default());
     }
 }
 
 fn push_state(vm: &mut Vm, c: Call) -> Res {
     let (u, state) = (arg_text(vm, c, 0)?, number(vm, c, 1)? as u64);
     let replace = vm.arg(c, 2).truthy();
+    let saved = saved_from(vm, &vm.arg(c, 3));
     if let Ok(url) = Url::parse(&u) {
         let w = world(vm);
         w.url = url.clone();
         if !replace {
             w.history += 1;
         }
-        (w.sink)(Output::Entry { url, state, replace });
+        (w.sink)(Output::Entry { url, state, replace, saved });
     }
     NOTHING
+}
+
+/// Where a form leads, and whether its contents are sent in the body.
+fn submit_to(vm: &mut Vm, c: Call) -> Res {
+    let (Some(form), Some(by)) = (node(vm, c, 0), node(vm, c, 1)) else { return Ok(Value::Null) };
+    let w = world(vm);
+    w.refresh_page();
+    let base = w.base();
+    let id = if w.is_connected(by) { by } else { form };
+    let Some((url, post)) = w.session.state.submit(&w.dom.doc, &base, w.page.encoding, id) else {
+        return Ok(Value::Null);
+    };
+    Ok(Value::Obj(vm.new_array(vec![text_value(url.as_str()), Value::Bool(post.is_some())])))
+}
+
+/// The page has another address from now on. Returns the one before.
+fn arrive(vm: &mut Vm, c: Call) -> Res {
+    let u = arg_text(vm, c, 0)?;
+    let w = world(vm);
+    let old = text_value(w.url.as_str());
+    if let Ok(u) = Url::parse(&u) {
+        w.url = u;
+    }
+    Ok(old)
 }
 
 fn submit(vm: &mut Vm, c: Call) -> Res {
@@ -312,8 +371,15 @@ fn submit(vm: &mut Vm, c: Call) -> Res {
             Some((body, content_type)) => Some(crate::net::Post { content_type, body }),
             None => post,
         };
-        let to = Navigation { url, post: post.map(Arc::new), referrer: Some(w.url.clone()), reload: false };
-        lead(vm, form, to, false);
+        let to = Navigation {
+            url,
+            post: post.map(Arc::new),
+            referrer: Some(w.url.clone()),
+            reload: false,
+            saved: Vec::new(),
+        };
+        let saved = saved_from(vm, &vm.arg(c, 4));
+        lead(vm, form, to, false, saved);
     }
     NOTHING
 }
@@ -2292,6 +2358,10 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("reload", 0, reload),
         ("close", 0, close),
         ("go", 1, go),
+        ("saveEntry", 1, save_entry),
+        ("past", 0, past),
+        ("arrive", 1, arrive),
+        ("submitTo", 2, submit_to),
         ("dialog", 3, dialog),
         ("visible", 0, visible),
         ("historyLength", 0, history_length),

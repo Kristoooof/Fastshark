@@ -9,7 +9,7 @@ use crate::wire::Blob;
 use fastshark_engine::net::{Answered, CacheMode, Credentials, Manner, Post, Redirect, ReferrerPolicy};
 use fastshark_engine::script::frames::{Address, Around, Limits};
 use fastshark_engine::script::storage::{StoreAnswer, StoreCall};
-use fastshark_engine::script::{DialogKind, MouseKind};
+use fastshark_engine::script::{DialogKind, History, MouseKind, Past, Saved};
 use fastshark_engine::session::{Key, Modifiers};
 use fastshark_engine::speech::{self, Say, Voice};
 use fastshark_engine::text::Installed;
@@ -203,7 +203,7 @@ pub struct Open {
     /// Where the user was when leaving the page earlier.
     pub scroll: f32,
     pub referrer: Option<Url>,
-    pub history: usize,
+    pub history: History,
     pub scripts: bool,
     /// What the user had done before the page was frozen.
     pub kept: Blob,
@@ -215,6 +215,9 @@ wire!(struct Open {
     tab, doc, url, posted, status, content_type, body, viewport, scale, visible, scroll, referrer, history, scripts,
     kept, around,
 });
+wire!(struct Saved { key, id, data });
+wire!(struct Past { url, saved, same });
+wire!(struct History { length, past, at, kind, from, replaced });
 wire!(struct Around { own, outer, name, alone });
 
 /// A frame that asks for a page.
@@ -293,7 +296,7 @@ pub enum TabInput {
     /// Another entry of the history that belongs to the same page.
     Went {
         url: Url,
-        state: u64,
+        key: String,
         scroll: Option<f32>,
     },
     HistoryLength(usize),
@@ -344,7 +347,7 @@ pub enum TabInput {
 
 wire!(enum TabInput {
     Viewport(v, s), Visible(v), Mouse { n, kind, x, y, button, modifiers }, Wheel { n, x, y, dx, dy, smooth, modifiers }, ScrollBy(y, s),
-    Key(k), KeyUp(k), Paste(s), Copy { cut }, SelectAll, Went { url, state, scroll }, HistoryLength(n),
+    Key(k), KeyUp(k), Paste(s), Copy { cut }, SelectAll, Went { url, key, scroll }, HistoryLength(n),
     Stored { key, old, new, url }, Find(s), FindStep(s), FindEnd, Selected, Answer { id, value }, Chosen(f), Dropped(x, y, f), Shown, Fullscreen(on),
     Freeze, Framed(n, l, a), Posted { to, from, origin, mail }, FrameFull(n, on), FrameClear(n, on),
 });
@@ -617,13 +620,18 @@ pub enum TabEvent {
         post: Option<Post>,
         replace: bool,
         new_tab: bool,
+        /// See `Navigation::saved`.
+        saved: Vec<u8>,
     },
     Reload,
     Entry {
         url: Url,
         state: u64,
         replace: bool,
+        saved: Saved,
     },
+    /// See [`fastshark_engine::script::Output::Saved`].
+    Saved(Saved),
     Go(i32),
     Copy(String),
     /// Text for the search bar.
@@ -705,8 +713,8 @@ impl ToBrowser {
 }
 
 wire!(enum TabEvent {
-    Opened { scripted }, Refresh(s, u), Navigate { url, post, replace, new_tab }, Reload,
-    Entry { url, state, replace }, Go(n), Copy(s), Selected(s), Message(s), Dialog { id, kind, text, value }, Choose { accept, many }, Menu(u),
+    Opened { scripted }, Refresh(s, u), Navigate { url, post, replace, new_tab, saved }, Reload,
+    Entry { url, state, replace, saved }, Saved(s), Go(n), Copy(s), Selected(s), Message(s), Dialog { id, kind, text, value }, Choose { accept, many }, Menu(u),
     Log { level, text }, Stored { key, old, new }, Loaded, Fullscreen(on), Awake(on),
     Frozen(f), Frame(w), FrameSize(n, w, h), FrameGone(n), Post { to, from, mail, origin }, Lead(n, u, p), Pass(n, f), Left(f),
     Unscrolled(d),
@@ -932,7 +940,8 @@ wire!(
 
 impl TabEvent {
     pub fn navigate(to: Navigation, replace: bool, new_tab: bool) -> TabEvent {
-        TabEvent::Navigate { url: to.url, post: to.post.map(|p| Post::clone(&p)), replace, new_tab }
+        let post = to.post.map(|p| Post::clone(&p));
+        TabEvent::Navigate { url: to.url, post, replace, new_tab, saved: to.saved }
     }
 }
 

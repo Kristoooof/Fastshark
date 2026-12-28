@@ -436,17 +436,20 @@ fn get_all(vm: &mut Vm, c: Call) -> Res {
 
 // ---- Files of a site ----
 
+/// Site and origin, and the number of the file there.
+type FileKey = ([String; 2], u64);
+
 /// A file that somebody works on, by its site, origin and number, and whether
 /// nobody else may. It ends with the page.
 #[derive(PartialEq)]
 pub struct Held {
-    key: ([String; 2], u64),
+    key: FileKey,
     alone: bool,
 }
 
 /// All of the process. A site is never in two of them.
-fn all_held() -> MutexGuard<'static, Vec<(([String; 2], u64), bool)>> {
-    static ALL: Mutex<Vec<(([String; 2], u64), bool)>> = Mutex::new(Vec::new());
+fn all_held() -> MutexGuard<'static, Vec<(FileKey, bool)>> {
+    static ALL: Mutex<Vec<(FileKey, bool)>> = Mutex::new(Vec::new());
     ALL.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

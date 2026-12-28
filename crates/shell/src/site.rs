@@ -1120,9 +1120,9 @@ impl Site {
                 }
                 t.dirty = true;
             }
-            TabInput::Went { url, state, scroll } => {
+            TabInput::Went { url, key, scroll } => {
                 t.url = url.clone();
-                t.tell(Input::Went { url, state });
+                t.tell(Input::Went { url, key });
                 match scroll {
                     Some(y) => t.scroll_to(y),
                     None => t.scroll_to_fragment(&self.engine),
@@ -1332,10 +1332,11 @@ impl Site {
             }
             Output::Navigate { to, replace, new_tab } => Some(TabEvent::navigate(to, replace, new_tab)),
             Output::Reload => Some(TabEvent::Reload),
-            Output::Entry { url, state, replace } => {
+            Output::Entry { url, state, replace, saved } => {
                 t.url = url.clone();
-                (!inner).then_some(TabEvent::Entry { url, state, replace })
+                (!inner).then_some(TabEvent::Entry { url, state, replace, saved })
             }
+            Output::Saved(s) => (!inner).then_some(TabEvent::Saved(s)),
             Output::Go(step) => Some(TabEvent::Go(step.clamp(-1000, 1000) as i32)),
             Output::Copy(text) => Some(TabEvent::Copy(text)),
             Output::Message(text) => Some(TabEvent::Message(text)),

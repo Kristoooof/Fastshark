@@ -494,7 +494,7 @@ fn show(vm: &mut Vm, node: NodeId, page: Arc<Page>, alias: Option<&'static str>)
         visible,
         url,
         referrer: Some(w.url.clone()),
-        history: w.history,
+        history: w.history.into(),
         storage: w.storage.clone(),
         verify: w.verify,
         worker: None,

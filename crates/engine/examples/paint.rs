@@ -34,7 +34,7 @@ fn view(engine: &Arc<Engine>, address: &str, time: Duration) -> Result<View, Str
         visible: true,
         url: r.url,
         referrer: None,
-        history: 1,
+        history: 1.into(),
         storage: Default::default(),
         verify: false,
         worker: None,
