@@ -29,8 +29,9 @@ pub fn careful<T>(f: impl FnOnce() -> Result<T, Broken>) -> Result<T, Broken> {
 enum Pictures {
     H264 {
         decoder: Box<rusty_h264_decoder::Decoder>,
-        text: H264Text,
+        text: NalText,
     },
+    Vp8(Box<vp8_decoder::Decoder>),
     Vp9(Box<rusty_vp9::Vp9Decoder>),
     Av1 {
         decoder: rusty_av1d::Decoder,
@@ -71,9 +72,31 @@ fn h264_setup(b: &[u8]) -> Result<(Vec<u8>, usize), Broken> {
     Ok((out, prefix))
 }
 
-/// Samples the way decoders of H.264 read them: with a mark before each part
+fn h265_setup(b: &[u8]) -> Result<(Vec<u8>, usize), Broken> {
+    if b.is_empty() {
+        return Ok((Vec::new(), 4));
+    }
+    let prefix = usize::from(b.get(21).ok_or(Broken)? & 3) + 1;
+    let number =
+        |at: usize| b.get(at..at + 2).and_then(|b| b.first_chunk()).map(|n| usize::from(u16::from_be_bytes(*n)));
+    let mut out = Vec::new();
+    let mut at = 23;
+    for _ in 0..*b.get(22).ok_or(Broken)? {
+        let count = number(at + 1).ok_or(Broken)?;
+        at += 3;
+        for _ in 0..count {
+            let n = number(at).ok_or(Broken)?;
+            out.extend(MARK);
+            out.extend(b.get(at + 2..at + 2 + n).ok_or(Broken)?);
+            at += 2 + n;
+        }
+    }
+    Ok((out, prefix))
+}
+
+/// Samples the way decoders of H.264 and H.265 read them: with a mark before each part
 /// instead of its length.
-pub struct H264Text {
+pub struct NalText {
     /// Settings that some files only have at the beginning.
     head: Vec<u8>,
     /// Bytes that say how long each part of a sample is.
@@ -82,10 +105,16 @@ pub struct H264Text {
     fresh: bool,
 }
 
-impl H264Text {
-    pub fn new(setup: &[u8]) -> Result<H264Text, Broken> {
+impl NalText {
+    pub fn new(setup: &[u8]) -> Result<NalText, Broken> {
         let (head, prefix) = h264_setup(setup)?;
-        Ok(H264Text { head, prefix, text: Vec::new(), fresh: true })
+        Ok(NalText { head, prefix, text: Vec::new(), fresh: true })
+    }
+
+    /// The same with an `hvcC` box.
+    pub fn h265(setup: &[u8]) -> Result<NalText, Broken> {
+        let (head, prefix) = h265_setup(setup)?;
+        Ok(NalText { head, prefix, text: Vec::new(), fresh: true })
     }
 
     /// The next one gets the settings again.
@@ -116,7 +145,8 @@ impl VideoDecoder {
             return Err(Broken);
         }
         let inner = match t.codec {
-            Codec::H264 => Pictures::H264 { decoder: Box::default(), text: H264Text::new(&t.setup)? },
+            Codec::H264 => Pictures::H264 { decoder: Box::default(), text: NalText::new(&t.setup)? },
+            Codec::Vp8 => Pictures::Vp8(Box::new(vp8_decoder::Decoder::new())),
             Codec::Vp9 => Pictures::Vp9(Box::new(rusty_vp9::Vp9Decoder::new())),
             Codec::Av1 => {
                 let mut settings = rusty_av1d::Settings::new();
@@ -140,6 +170,7 @@ impl VideoDecoder {
                 **decoder = rusty_h264_decoder::Decoder::new();
                 text.restart();
             }
+            Pictures::Vp8(d) => d.reset(),
             Pictures::Vp9(d) => **d = rusty_vp9::Vp9Decoder::new(),
             Pictures::Av1 { decoder, fresh, .. } => {
                 decoder.flush();
@@ -156,6 +187,7 @@ impl VideoDecoder {
                 let f = decoder.decode(text.whole(&s.data)?).map_err(|_| Broken)?;
                 f.map(|f| from_h264(f, colors)).transpose()
             }
+            Pictures::Vp8(d) => d.decode(&s.data).map_err(|_| Broken)?.map(|p| from_vp8(&p, colors)).transpose(),
             Pictures::Vp9(d) => {
                 let mut last = None;
                 d.push(&s.data, None).map_err(|_| Broken)?;
@@ -262,6 +294,25 @@ fn from_av1(p: &rusty_av1d::Picture, colors: Colors, mut planes: [Vec<u8>; 3]) -
         full: p.color_range() == YUVRange::Full,
     };
     Ok(Picture { width: w, height: h, planes, strides: [w, cw, cw], shared, colors })
+}
+
+fn from_vp8(p: &vp8_decoder::Picture, colors: Colors) -> Result<Picture, Broken> {
+    let (w, h) = (p.width as usize, p.height as usize);
+    if w * h > MAX_PIXELS {
+        return Err(Broken);
+    }
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let copy = |from: &[u8], stride: usize, w: usize, h: usize| {
+        let mut out = Vec::with_capacity(w * h);
+        for y in 0..h {
+            out.extend_from_slice(from.get(y * stride..).and_then(|r| r.get(..w)).ok_or(Broken)?);
+        }
+        Ok(out)
+    };
+    let colored = [p.u, p.v].map(|c| copy(c, p.uv_stride, cw, ch));
+    let [u, v] = colored;
+    let planes = [copy(p.y, p.y_stride, w, h)?, u?, v?];
+    Ok(Picture { width: w, height: h, planes, strides: [w, cw, cw], shared: (1, 1), colors })
 }
 
 fn from_vp9(f: rusty_vp9::DecodedFrame, colors: Colors) -> Result<Picture, Broken> {
@@ -463,6 +514,7 @@ fn stereo(all: &[f32], channels: usize, order: &Order) -> Vec<[f32; 2]> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::hard::Decoder;
     use super::super::{Part, Reader};
     use super::*;
 
@@ -483,12 +535,15 @@ mod tests {
         (tracks, samples, length)
     }
 
-    const FILES: [&[u8]; 10] = [
+    const FILES: [&[u8]; 13] = [
         include_bytes!("../../tests/media/frag.mp4"),
         include_bytes!("../../tests/media/whole.mp4"),
         include_bytes!("../../tests/media/clip.webm"),
         include_bytes!("../../tests/media/av1.mp4"),
         include_bytes!("../../tests/media/av1.webm"),
+        include_bytes!("../../tests/media/h265.mp4"),
+        include_bytes!("../../tests/media/h265-10.mp4"),
+        include_bytes!("../../tests/media/vp8.webm"),
         include_bytes!("../../tests/media/clip.mp3"),
         include_bytes!("../../tests/media/clip.aac"),
         include_bytes!("../../tests/media/clip.flac"),
@@ -554,8 +609,16 @@ mod tests {
             for t in &tracks {
                 let mut own: Vec<_> = samples.iter().filter(|s| s.track == t.id).cloned().collect();
                 if t.codec.is_video() {
-                    let mut d = VideoDecoder::new(t).expect("decoder");
-                    let pictures: Vec<_> = own.iter().filter_map(|s| d.decode(s).expect("picture")).collect();
+                    let mut d = Decoder::new(t, false).expect("decoder");
+                    let mut all: Vec<_> = own.iter().flat_map(|s| d.decode(s).expect("picture")).collect();
+                    all.extend(d.finish().expect("the rest"));
+                    let mut times: Vec<_> = own.iter().map(|s| s.pts).collect();
+                    let mut seen: Vec<_> = all.iter().map(|p| p.0).collect();
+                    assert!(!d.is_late() || seen.is_sorted());
+                    times.sort_unstable();
+                    seen.sort_unstable();
+                    assert_eq!(times, seen);
+                    let pictures: Vec<_> = all.into_iter().map(|p| p.1).collect();
                     assert_eq!((t.size, pictures.len()), ((160, 90), 50), "{:?}", t.codec);
                     assert!(pictures.iter().all(|p| (p.width, p.height) == (160, 90)));
                     own.sort_by_key(|s| s.pts);
@@ -596,13 +659,13 @@ mod tests {
                 let Some(mut r) = Reader::detect(&b) else { continue };
                 let mut out = Vec::new();
                 let _ = b.chunks(1 + next() % 5000).try_for_each(|c| r.push(c, &mut out));
-                let mut decoders: Vec<(u64, VideoDecoder)> = Vec::new();
+                let mut decoders: Vec<(u64, Decoder)> = Vec::new();
                 let mut ears: Vec<(u64, AudioDecoder)> = Vec::new();
                 for p in out.into_iter().take(40) {
                     match p {
                         Part::Start { tracks, .. } => {
                             for t in tracks {
-                                decoders.extend(VideoDecoder::new(&t).ok().map(|d| (t.id, d)));
+                                decoders.extend(Decoder::new(&t, false).ok().map(|d| (t.id, d)));
                                 ears.extend(AudioDecoder::new(&t).ok().map(|d| (t.id, d)));
                             }
                         }

@@ -10,7 +10,7 @@
 use crate::os::{self, Role};
 use crate::wire;
 use crate::wire::Blob;
-use fastshark_engine::media::codec::{H264Text, MAX_PIXELS, Picture};
+use fastshark_engine::media::codec::{MAX_PIXELS, NalText, Picture};
 use fastshark_engine::media::encode::{Packet, Planes, VideoEncoder};
 use fastshark_engine::media::{Broken, Codec, hard};
 use std::collections::{HashMap, VecDeque};
@@ -146,12 +146,14 @@ pub fn number(c: Codec) -> Option<u8> {
         Codec::H264 => Some(0),
         Codec::Vp9 => Some(1),
         Codec::Av1 => Some(2),
+        Codec::H265 => Some(3),
+        Codec::Vp8 => Some(4),
         _ => None,
     }
 }
 
 fn codec(n: u8) -> Option<Codec> {
-    [Codec::H264, Codec::Vp9, Codec::Av1].get(usize::from(n)).copied()
+    [Codec::H264, Codec::Vp9, Codec::Av1, Codec::H265, Codec::Vp8].get(usize::from(n)).copied()
 }
 
 /// Bytes of the brightness and of one colour of a picture.
@@ -710,7 +712,7 @@ fn there_and_back(trial: &Trial, kind: Codec, size: (u32, u32), count: usize) ->
     let mut line = trial.open(21, kind, size).ok_or_else(|| trial.desk.why())?;
     for (i, p) in all.iter().enumerate() {
         if kind == Codec::H264 && !p.setup.is_empty() && text.is_none() {
-            text = H264Text::new(&p.setup).ok();
+            text = NalText::new(&p.setup).ok();
         }
         let data = match &mut text {
             Some(t) => t.whole(&p.data).map_err(at("a darabolásnál"))?.to_vec(),
@@ -771,16 +773,14 @@ pub fn try_out(check: &mut impl FnMut(&str, bool)) -> String {
             Err(why) => {
                 println!("[--]   {name}: ezen a rendszeren nem próbálható ({why}: {})", trial.desk.why());
                 // The same without the walls tells whether they are to blame.
-                #[cfg(windows)]
-                for v in 0..8u8 { os::film::VARIANT.store(v, Ordering::Relaxed); println!("[--]   valtozat {v}: {}", direct(kind, size)); }
-                #[cfg(windows)]
-                os::film::VARIANT.store(0, Ordering::Relaxed);
                 let free = coding(kind, size, (4_000_000, 30), true).map(|c| c.name());
                 println!("[--]   {name}, elzárás nélkül: kódol: {free:?}");
             }
         }
     }
-    for (kind, name) in [(Codec::H264, "H.264"), (Codec::Vp9, "VP9"), (Codec::Av1, "AV1")] {
+    for (kind, name) in
+        [(Codec::H264, "H.264"), (Codec::H265, "H.265"), (Codec::Av1, "AV1"), (Codec::Vp9, "VP9"), (Codec::Vp8, "VP8")]
+    {
         let inside = trial.open(40, kind, size).map(|_| trial.desk.at_work().map(|w| w.1).unwrap_or_default());
         let free = backend(kind, size, true).map(|b| b.name());
         println!("[--]   {name} dekódere: {:?} ({}), elzárás nélkül: {free:?}", inside, trial.desk.why());
@@ -794,7 +794,8 @@ pub fn try_out(check: &mut impl FnMut(&str, bool)) -> String {
 /// What the graphics card of the machine does, one line for each.
 pub fn what_it_can() -> String {
     use hard::Machine;
-    const KNOWN: [(Codec, &str); 3] = [(Codec::H264, "H.264"), (Codec::Vp9, "VP9"), (Codec::Av1, "AV1")];
+    const KNOWN: [(Codec, &str); 5] =
+        [(Codec::H264, "H.264"), (Codec::H265, "H.265"), (Codec::Av1, "AV1"), (Codec::Vp9, "VP9"), (Codec::Vp8, "VP8")];
     if !mode().0 {
         return "hardveres videó: ezen a rendszeren nincs".into();
     }
@@ -943,7 +944,7 @@ impl Backend for Own {
 }
 
 fn backend(kind: Codec, size: (u32, u32), soft: bool) -> Result<Box<dyn Backend>, String> {
-    let own = |why| Own::open(kind, size).filter(|_| soft && kind != Codec::H264).ok_or(why);
+    let own = |why| Own::open(kind, size).filter(|_| soft && !matches!(kind, Codec::H264 | Codec::H265)).ok_or(why);
     os::film_decoder(kind, size, soft).or_else(own)
 }
 
@@ -1155,22 +1156,4 @@ pub fn main() -> ExitCode {
     }
     // The browser is gone, or wants this to end.
     ExitCode::SUCCESS
-}
-
-#[cfg(windows)]
-fn direct(kind: Codec, size: (u32, u32)) -> String {
-    let run = || -> Result<String, String> {
-        let mut c = coding(kind, size, (4_000_000, 30), true)?;
-        let mut all: Vec<Vec<u8>> = Vec::new();
-        for i in 0..40 { c.push(i as i64 * 33_333, false, &picture(size, i).data, &mut |_, _, d| all.push(d))?; }
-        c.drain(&mut |_, _, d| all.push(d))?;
-        let mut b = backend(kind, size, true)?;
-        let mut n = 0;
-        for (i, d) in all.iter().enumerate() {
-            b.push(i as i64 * 33_333, d, &mut |_, _, _, _| { n += 1; true }).map_err(|e| format!("{i}. minta, {n} kep utan: {e}"))?;
-        }
-        b.drain(&mut |_, _, _, _| { n += 1; true }).map_err(|e| format!("vege, {n} kep utan: {e}"))?;
-        Ok(format!("{} csomag, {n} kep, elso {:02x?}", all.len(), &all[0][..40.min(all[0].len())]))
-    };
-    run().unwrap_or_else(|e| e)
 }

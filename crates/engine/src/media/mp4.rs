@@ -404,11 +404,13 @@ fn entry(mut b: Bits, id: u32) -> Result<Option<Track>, Broken> {
     let Some((name, mut b)) = b.next() else { return Err(Broken) };
     b.take(8)?;
     let (mut codec, size, setup_name): (Codec, (u32, u32), &[u8; 4]) = match &name {
-        b"avc1" | b"avc3" | b"vp09" | b"av01" => {
+        b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"vp08" | b"vp09" | b"av01" => {
             b.take(16)?;
             let size = (b.u16()?.into(), b.u16()?.into());
             b.take(50)?;
             match &name {
+                b"hvc1" | b"hev1" => (Codec::H265, size, b"hvcC"),
+                b"vp08" => (Codec::Vp8, size, b"vpcC"),
                 b"vp09" => (Codec::Vp9, size, b"vpcC"),
                 b"av01" => (Codec::Av1, size, b"av1C"),
                 _ => (Codec::H264, size, b"avcC"),
@@ -438,9 +440,10 @@ fn entry(mut b: Bits, id: u32) -> Result<Option<Track>, Broken> {
     let setup = b.find(setup_name);
     let mut colors = Colors::default();
     let setup = match (codec, setup) {
-        (Codec::H264, Some(s)) => Bytes::copy_from_slice(s.0),
+        (Codec::H264 | Codec::H265, Some(s)) => Bytes::copy_from_slice(s.0),
         (Codec::H264, None) if &name == b"avc3" => Bytes::new(),
-        (Codec::Vp9, s) => {
+        (Codec::H265, None) if &name == b"hev1" => Bytes::new(),
+        (Codec::Vp8 | Codec::Vp9, s) => {
             if let Some(mut s) = s {
                 s.version()?;
                 s.take(2)?;

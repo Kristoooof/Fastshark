@@ -48,9 +48,6 @@ type EnumTransforms = unsafe extern "system" fn(
     *mut u32,
 ) -> HRESULT;
 
-pub static VARIANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-fn variant(bit: u8) -> bool { VARIANT.load(std::sync::atomic::Ordering::Relaxed) & bit != 0 }
-
 /// What is used of the libraries.
 #[derive(Clone, Copy)]
 struct Api {
@@ -62,7 +59,6 @@ struct Api {
     find: EnumTransforms,
     create_device: CreateDevice,
     create_factory: CreateFactory,
-    create_aligned: unsafe extern "system" fn(u32, u32, Out<IMFMediaBuffer>) -> HRESULT,
 }
 
 impl Api {
@@ -91,7 +87,6 @@ impl Api {
             find: get!(platform, "MFTEnumEx", EnumTransforms),
             create_device: get!(graphics, "D3D11CreateDevice", CreateDevice),
             create_factory: get!(screens, "CreateDXGIFactory1", CreateFactory),
-            create_aligned: get!(platform, "MFCreateAlignedMemoryBuffer", unsafe extern "system" fn(u32, u32, Out<IMFMediaBuffer>) -> HRESULT),
         })
     }
 
@@ -108,7 +103,7 @@ impl Api {
         // SAFETY: places for the results; the buffer has the size of the data.
         unsafe {
             (self.create_sample)(&mut sample).ok()?;
-            if variant(1) { (self.create_aligned)(data.len() as u32, 63, &mut buffer).ok()?; } else { (self.create_buffer)(data.len() as u32, &mut buffer).ok()?; }
+            (self.create_buffer)(data.len() as u32, &mut buffer).ok()?;
             let (sample, buffer) = (sample.ok_or_else(nothing)?, buffer.ok_or_else(nothing)?);
             let mut at = null_mut();
             buffer.Lock(&mut at, None, None)?;
@@ -117,8 +112,21 @@ impl Api {
             buffer.SetCurrentLength(data.len() as u32)?;
             sample.AddBuffer(&buffer)?;
             // In tenths of a microsecond.
-            if !(variant(4) && pts == i64::MIN) { sample.SetSampleTime(pts.max(0).saturating_mul(10))?; }
-            if variant(4) && pts == i64::MIN { buffer.SetCurrentLength(0)?; }
+            sample.SetSampleTime(pts.saturating_mul(10))?;
+            Ok(sample)
+        }
+    }
+
+    /// An empty place for so many bytes. If it looked full, the decoder would
+    /// not take it.
+    fn room(&self, bytes: u32) -> Result<IMFSample> {
+        let (mut sample, mut buffer) = (None, None);
+        // SAFETY: places for the results.
+        unsafe {
+            (self.create_sample)(&mut sample).ok()?;
+            (self.create_buffer)(bytes.min(64 << 20), &mut buffer).ok()?;
+            let (sample, buffer) = (sample.ok_or_else(nothing)?, buffer.ok_or_else(nothing)?);
+            sample.AddBuffer(&buffer)?;
             Ok(sample)
         }
     }
@@ -223,6 +231,8 @@ impl Card {
             Codec::H264 => D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
             Codec::Vp9 => D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0,
             Codec::Av1 => D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0,
+            Codec::H265 => D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
+            Codec::Vp8 => D3D11_DECODER_PROFILE_VP8_VLD,
             _ => return false,
         };
         let Ok(d) = self.device.cast::<ID3D11VideoDevice>() else { return false };
@@ -252,6 +262,8 @@ fn format_of(kind: Codec) -> Option<GUID> {
         Codec::H264 => Some(MFVideoFormat_H264),
         Codec::Vp9 => Some(MFVideoFormat_VP90),
         Codec::Av1 => Some(MFVideoFormat_AV1),
+        Codec::H265 => Some(MFVideoFormat_HEVC),
+        Codec::Vp8 => Some(MFVideoFormat_VP80),
         _ => None,
     }
 }
@@ -338,7 +350,10 @@ impl Decoder {
         // results that are checked.
         unsafe {
             let transform: IMFTransform = at("létrehozás", a.ActivateObject())?;
-            if variant(2) { if let Ok(a) = transform.GetAttributes() { let _ = a.SetUINT32(&CODECAPI_AVLowLatencyMode, 1); } }
+            if let Ok(a) = transform.GetAttributes() {
+                // No waiting for pictures that could come before.
+                let _ = a.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
+            }
             let is_aware = transform.GetAttributes().and_then(|a| a.GetUINT32(&MF_SA_D3D11_AWARE)).unwrap_or(0) != 0;
             let card = card.filter(|_| is_aware);
             if let Some(c) = &card {
@@ -421,14 +436,8 @@ impl Decoder {
     /// Everything that is ready.
     fn pull(&mut self, show: &mut Show) -> std::result::Result<(), String> {
         let mut changes = 0;
-        let mut trail = String::new();
         loop {
-            let own = if self.gives_samples {
-                None
-            } else {
-                let room = vec![0; self.room.min(64 << 20) as usize];
-                Some(at("hely", self.api.sample(i64::MIN, &room))?)
-            };
+            let own = if self.gives_samples { None } else { Some(at("hely", self.api.room(self.room))?) };
             let mut out = [MFT_OUTPUT_DATA_BUFFER { pSample: ManuallyDrop::new(own), ..Default::default() }];
             let mut status = 0;
             // SAFETY: one stream with one place for a sample.
@@ -436,7 +445,6 @@ impl Decoder {
             let [o] = out;
             let (sample, events) = (ManuallyDrop::into_inner(o.pSample), ManuallyDrop::into_inner(o.pEvents));
             drop(events);
-            trail += &format!("[{} st={status:x} own={:x} room={} gives={} whole={:?}] ", r.as_ref().map_or_else(code, |()| "ok".into()), o.dwStatus, self.room, self.gives_samples, self.whole);
             match r {
                 Ok(()) => {
                     if let Some(s) = sample {
@@ -448,7 +456,7 @@ impl Decoder {
                     changes += 1;
                     at("új kimenet", self.choose_output())?;
                 }
-                Err(e) => return at(&format!("kép kérése {trail}"), Err(e)),
+                Err(e) => return at("kép kérése", Err(e)),
             }
         }
     }
@@ -707,12 +715,7 @@ impl Encoder {
     /// One packet, if there is any.
     fn take(&mut self, give: &mut Give) -> std::result::Result<bool, String> {
         for _ in 0..4 {
-            let own = if self.gives_samples {
-                None
-            } else {
-                let room = vec![0; self.room.min(64 << 20) as usize];
-                Some(at("hely", self.api.sample(i64::MIN, &room))?)
-            };
+            let own = if self.gives_samples { None } else { Some(at("hely", self.api.room(self.room))?) };
             let mut out = [MFT_OUTPUT_DATA_BUFFER { pSample: ManuallyDrop::new(own), ..Default::default() }];
             let mut status = 0;
             // SAFETY: one stream with one place for a sample.

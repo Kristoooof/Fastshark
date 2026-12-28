@@ -583,7 +583,7 @@ impl Work {
                 return self.plan(p, s);
             }
             if is_over {
-                if self.video.as_ref().is_some_and(|d| d.1.is_hard()) && !self.is_drained {
+                if self.video.as_ref().is_some_and(|d| d.1.is_late()) && !self.is_drained {
                     return Job::Finish(self.video_at.map_or(now, |a| a.1));
                 }
                 s.video_done = true;
@@ -616,7 +616,11 @@ impl Work {
 
     fn finish(&mut self, p: &Shared, from: i64) {
         let Some((_, d)) = &mut self.video else { return };
-        let Ok(rest) = d.finish() else { return self.without_machines(p) };
+        let is_foreign = d.is_foreign();
+        let rest = match d.finish() {
+            Err(Broken) if is_foreign => return self.without_machines(p),
+            rest => rest.unwrap_or_default(),
+        };
         self.is_drained = true;
         self.put(p, rest, from);
     }
@@ -649,7 +653,7 @@ impl Work {
         }
         let Some((_, d)) = &mut self.video else { return self.failed(p) };
         pool.into_iter().for_each(|f| d.recycle(f));
-        let is_hard = d.is_hard();
+        let (is_late, is_foreign) = (d.is_late(), d.is_foreign());
         // Some samples never show anything.
         if self.lengths.len() > 64 {
             self.lengths.remove(0);
@@ -657,7 +661,7 @@ impl Work {
         self.lengths.push((x.pts, x.duration));
         let pictures = match d.decode(&x) {
             Ok(all) => all,
-            Err(Broken) if is_hard => return self.without_machines(p),
+            Err(Broken) if is_foreign => return self.without_machines(p),
             Err(Broken) => return self.failed(p),
         };
         self.errors = 0;
@@ -665,8 +669,8 @@ impl Work {
             let mut s = lock(&p.state);
             if s.video_turn == self.video_turn {
                 // Machines give them in the order in which they are shown.
-                let last = pictures.last().map(|p| p.0);
-                s.sure = if is_hard { last.unwrap_or(s.sure) } else { x.dts + x.duration };
+                let last = pictures.iter().map(|p| p.0).max();
+                s.sure = if is_late { last.unwrap_or(s.sure) } else { x.dts + x.duration };
                 p.wake.notify_all();
             }
         }

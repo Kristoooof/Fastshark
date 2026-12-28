@@ -217,7 +217,9 @@ impl Reader {
             let find = |b: &'_ [u8], id: u32| children(b).find(|(i, _)| *i == id).map(|(_, b)| b.to_vec());
             let number = |b: &[u8], id: u32| find(b, id).map(|b| uint(&b));
             let codec = match find(b, id::CODEC).as_deref() {
+                Some(b"V_VP8") => Codec::Vp8,
                 Some(b"V_VP9") => Codec::Vp9,
+                Some(b"V_MPEGH/ISO/HEVC") => Codec::H265,
                 Some(b"V_MPEG4/ISO/AVC") => Codec::H264,
                 Some(b"A_OPUS") => Codec::Opus,
                 Some(b"A_AAC") => Codec::Aac,

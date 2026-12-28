@@ -10,7 +10,7 @@ mod windows;
 #[cfg(windows)]
 pub use windows::*;
 #[cfg(windows)]
-pub mod film;
+mod film;
 #[cfg(windows)]
 mod voice;
 #[cfg(all(windows, test))]

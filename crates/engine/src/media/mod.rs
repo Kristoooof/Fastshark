@@ -9,6 +9,7 @@ pub mod draw;
 pub mod encode;
 pub mod file;
 pub mod graph;
+pub mod h265;
 pub mod hard;
 pub mod hdr;
 pub mod mp4;
@@ -24,6 +25,8 @@ use bytes::Bytes;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Codec {
     H264,
+    H265,
+    Vp8,
     Vp9,
     Av1,
     Aac,
@@ -36,7 +39,7 @@ pub enum Codec {
 
 impl Codec {
     pub fn is_video(self) -> bool {
-        matches!(self, Codec::H264 | Codec::Vp9 | Codec::Av1)
+        matches!(self, Codec::H264 | Codec::H265 | Codec::Vp8 | Codec::Vp9 | Codec::Av1)
     }
 }
 

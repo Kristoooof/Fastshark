@@ -218,6 +218,7 @@ fn number(vm: &Vm, c: Call, i: usize) -> f64 {
 fn open(vm: &mut Vm, c: Call) -> Res {
     let codec = match arg_text(vm, c, 0)?.as_str() {
         "avc1" | "avc3" => Codec::H264,
+        "vp8" | "vp08" => Codec::Vp8,
         "vp09" => Codec::Vp9,
         "av01" => Codec::Av1,
         "mp4a" => Codec::Aac,

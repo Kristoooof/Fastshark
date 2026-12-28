@@ -1,8 +1,9 @@
 //! Films taken apart, and made, by the graphics card, if there is a way to it.
 //! Everything else, and whatever goes wrong there, is left to our own decoders.
 
-use super::codec::{H264Text, Picture, VideoDecoder};
+use super::codec::{NalText, Picture, VideoDecoder};
 use super::encode::{Packet, Planes};
+use super::h265::H265;
 use super::{Broken, Codec, Sample, Track};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -27,7 +28,7 @@ const ENOUGH: u32 = 640 * 480;
 
 enum Inner {
     Own(Box<VideoDecoder>),
-    Hard { machine: Box<dyn Machine>, text: Option<H264Text>, head: Option<bytes::Bytes>, track: Track },
+    Hard { machine: Box<dyn Machine>, text: Option<NalText>, head: Option<bytes::Bytes>, track: Track, own: bool },
 }
 
 /// Either of both.
@@ -38,22 +39,40 @@ impl Decoder {
         let pays = t.size.0.saturating_mul(t.size.1) > ENOUGH;
         let machines = MACHINES.get().filter(|_| may_be_hard && pays);
         if let Some(machine) = machines.and_then(|open| open(t.codec, t.size)) {
-            let text = (t.codec == Codec::H264).then(|| H264Text::new(&t.setup)).transpose()?;
-            let head = (t.codec == Codec::Av1).then(|| t.setup.clone());
-            return Ok(Decoder(Inner::Hard { machine, text, head, track: t.clone() }));
+            return Decoder::with(machine, t, false);
+        }
+        if t.codec == Codec::H265 {
+            return Decoder::with(Box::<H265>::default(), t, true);
         }
         VideoDecoder::new(t).map(|d| Decoder(Inner::Own(Box::new(d))))
     }
 
-    pub fn is_hard(&self) -> bool {
+    fn with(machine: Box<dyn Machine>, t: &Track, own: bool) -> Result<Decoder, Broken> {
+        let text = match t.codec {
+            Codec::H264 => Some(NalText::new(&t.setup)?),
+            Codec::H265 => Some(NalText::h265(&t.setup)?),
+            _ => None,
+        };
+        let head = (t.codec == Codec::Av1).then(|| t.setup.clone());
+        Ok(Decoder(Inner::Hard { machine, text, head, track: t.clone(), own }))
+    }
+
+    /// Whether pictures come in the order in which they are shown, and maybe
+    /// later than their samples.
+    pub fn is_late(&self) -> bool {
         matches!(self.0, Inner::Hard { .. })
+    }
+
+    /// Whether our own decoder could do it as well.
+    pub fn is_foreign(&self) -> bool {
+        matches!(self.0, Inner::Hard { own: false, .. })
     }
 
     /// The pictures that are ready now, with their times.
     pub fn decode(&mut self, s: &Sample) -> Result<Vec<(i64, Picture)>, Broken> {
         match &mut self.0 {
             Inner::Own(d) => Ok(d.decode(s)?.map(|p| (s.pts, p)).into_iter().collect()),
-            Inner::Hard { machine, text, head, track } => {
+            Inner::Hard { machine, text, head, track, .. } => {
                 let data = match text {
                     Some(t) => t.whole(&s.data)?.to_vec(),
                     None => [&head.take().unwrap_or_default()[..], &s.data[..]].concat(),
@@ -79,9 +98,9 @@ impl Decoder {
     pub fn reset(&mut self) {
         match &mut self.0 {
             Inner::Own(d) => d.reset(),
-            Inner::Hard { machine, text, head, track } => {
+            Inner::Hard { machine, text, head, track, .. } => {
                 machine.reset();
-                text.iter_mut().for_each(H264Text::restart);
+                text.iter_mut().for_each(NalText::restart);
                 *head = (track.codec == Codec::Av1).then(|| track.setup.clone());
             }
         }
@@ -193,7 +212,7 @@ mod tests {
         assert_eq!(data, [0, 0, 0, 2, 0x65, 9]);
         assert_eq!(setup, [1, 77, 0, 31, 0xFF, 0xE1, 0, 5, 0x67, 77, 0, 31, 5, 1, 0, 3, 0x68, 1, 2]);
         // And back again.
-        let mut t = H264Text::new(&setup).expect("good settings");
+        let mut t = NalText::new(&setup).expect("good settings");
         let whole = t.whole(&data).expect("a sample").to_vec();
         assert_eq!(from_marks(&whole), (data, setup));
         assert_eq!(from_marks(&[0, 0, 1]), Default::default());

@@ -414,6 +414,11 @@ impl Container {
                 let profile = parts.next().and_then(|p| u8::from_str_radix(p.get(..2)?, 16).ok());
                 profile.is_none_or(|p| matches!(p, 66 | 77 | 88 | 100))
             }
+            // Main and Main 10, and those that know no more.
+            ("hvc1" | "hev1", Container::Mp4) => {
+                parts.next().is_none_or(|p| matches!(p.trim_start_matches(['A', 'B', 'C']), "1" | "2" | "3"))
+            }
+            ("vp8" | "vp08", Container::Webm) => true,
             ("vp9", Container::Mp4 | Container::Webm) => parts.next().is_none(),
             ("vp09", Container::Mp4 | Container::Webm) => {
                 parts.next().is_none_or(|p| matches!(p, "00" | "01" | "02" | "03"))
@@ -454,6 +459,8 @@ fn hard_codec(mime: &str) -> Option<Codec> {
     let is = |names: &[&str]| names.iter().any(|n| mime.contains(n));
     match () {
         () if is(&["avc1", "avc3"]) => Some(Codec::H264),
+        () if is(&["hvc1", "hev1"]) => Some(Codec::H265),
+        () if is(&["vp08", "vp8"]) => Some(Codec::Vp8),
         () if is(&["vp09", "vp9"]) => Some(Codec::Vp9),
         () if is(&["av01"]) => Some(Codec::Av1),
         () => None,
