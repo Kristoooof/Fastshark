@@ -140,9 +140,9 @@ impl Site {
         child.share(m).into_iter().for_each(say);
     }
 
-    /// The process that helps with films, and who does the work there.
-    pub fn film(&self) -> Option<(u32, String)> {
-        self.films.get()?.at_work()
+    /// The processes that help with films, and who does the work there.
+    pub fn film(&self) -> Vec<(u32, String)> {
+        self.films.get().map(|f| f.at_work()).unwrap_or_default()
     }
 
     pub fn tab(&self, tab: u64, input: TabInput) {
@@ -447,8 +447,8 @@ impl Sites {
     /// Bytes used by the browser and all its processes.
     pub fn memory(&self) -> usize {
         let own = os::memory_of(std::process::id()).unwrap_or(0);
-        let of = |s: &Arc<Site>| [Some(s.process()), s.film().map(|f| f.0)];
-        own + self.live().iter().flat_map(of).flatten().filter_map(os::memory_of).sum::<usize>()
+        let of = |s: &Arc<Site>| s.film().into_iter().map(|f| f.0).chain([s.process()]);
+        own + self.live().iter().flat_map(of).filter_map(os::memory_of).sum::<usize>()
     }
 }
 

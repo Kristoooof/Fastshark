@@ -273,6 +273,81 @@ fn powerless_token() -> Result<OwnedHandle> {
     Ok(owned(token))
 }
 
+/// One of the names that every system has.
+fn known(kind: WELL_KNOWN_SID_TYPE) -> Result<[u64; 9]> {
+    let mut sid = [0; 9];
+    let mut size = size_of_val(&sid) as u32;
+    // SAFETY: room for the longest name there can be.
+    check(unsafe { CreateWellKnownSid(kind, null_mut(), sid.as_mut_ptr().cast(), &mut size) })?;
+    Ok(sid)
+}
+
+/// What a token says about itself. The names in it point into the result.
+fn about(token: &OwnedHandle, what: TOKEN_INFORMATION_CLASS) -> Result<Vec<u64>> {
+    let mut size = 0;
+    // SAFETY: only asks for the size; the call "fails" by design.
+    unsafe { GetTokenInformation(raw(token), what, null_mut(), 0, &mut size) };
+    let mut to = vec![0u64; (size as usize).div_ceil(8).max(1)];
+    let room = to.len() as u32 * 8;
+    // SAFETY: the memory has the size that was asked for.
+    check(unsafe { GetTokenInformation(raw(token), what, to.as_mut_ptr().cast(), room, &mut size) })?;
+    Ok(to)
+}
+
+/// An identity that may change nothing of the user and has no privileges. With
+/// `is_narrow` it also only reaches what every user of the machine may see, so
+/// none of the user's own files.
+fn limited_token(is_narrow: bool) -> Result<OwnedHandle> {
+    let wanted = TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT;
+    let mut own = null_mut();
+    // SAFETY: a place for the handle.
+    check(unsafe { OpenProcessToken(GetCurrentProcess(), wanted, &mut own) })?;
+    let own = owned(own);
+    let (admins, users, all) = (known(WinBuiltinAdministratorsSid)?, known(WinBuiltinUsersSid)?, known(WinWorldSid)?);
+    let (limited, low, system) = (known(WinRestrictedCodeSid)?, known(WinLowLabelSid)?, known(WinLocalSystemSid)?);
+    let (session, user) = (about(&own, TokenLogonSid)?, about(&own, TokenUser)?);
+    let entry = |s: *const u64| SID_AND_ATTRIBUTES { Sid: s.cast_mut().cast(), Attributes: 0 };
+    // SAFETY: the system has filled both in; there is one such session.
+    let (session, user) = unsafe {
+        let s = &*session.as_ptr().cast::<TOKEN_GROUPS>();
+        if s.GroupCount == 0 {
+            return Err(Error::other("nincs munkamenet"));
+        }
+        (s.Groups[0].Sid, (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid)
+    };
+    let without = [entry(admins.as_ptr())];
+    let only = [entry(users.as_ptr()), entry(all.as_ptr()), entry(limited.as_ptr()), entry(session.cast())];
+    let count = if is_narrow { only.len() as u32 } else { 0 };
+    let mut token = null_mut();
+    // SAFETY: lists with as many names as is said.
+    check(unsafe {
+        let only = if is_narrow { only.as_ptr() } else { null() };
+        CreateRestrictedToken(raw(&own), DISABLE_MAX_PRIVILEGE, 1, without.as_ptr(), 0, null(), count, only, &mut token)
+    })?;
+    let token = owned(token);
+    let label = TOKEN_MANDATORY_LABEL {
+        Label: SID_AND_ATTRIBUTES { Sid: low.as_ptr().cast_mut().cast(), Attributes: 0x20 }, // SE_GROUP_INTEGRITY
+    };
+    // What it makes is also for itself.
+    let mut list = [0u64; 64];
+    let acl = list.as_mut_ptr().cast::<ACL>();
+    const EVERYTHING: u32 = 0x1000_0000; // GENERIC_ALL
+    // SAFETY: the list has room for three short names, and all of them live
+    // until the calls are over.
+    unsafe {
+        check(InitializeAcl(acl, size_of_val(&list) as u32, ACL_REVISION))?;
+        for sid in [user, system.as_ptr().cast_mut().cast(), limited.as_ptr().cast_mut().cast()] {
+            check(AddAccessAllowedAce(acl, ACL_REVISION, EVERYTHING, sid))?;
+        }
+        let default = TOKEN_DEFAULT_DACL { DefaultDacl: acl };
+        let size = size_of_val(&default) as u32;
+        check(SetTokenInformation(raw(&token), TokenDefaultDacl, (&raw const default).cast(), size))?;
+        let size = size_of_val(&label) as u32;
+        check(SetTokenInformation(raw(&token), TokenIntegrityLevel, (&raw const label).cast(), size))?;
+    }
+    Ok(token)
+}
+
 /// The attribute list of a new process.
 struct Attributes(Vec<u64>);
 
@@ -306,14 +381,6 @@ impl Drop for Attributes {
     }
 }
 
-/// What is left out in a trial: the rules for libraries, the empty
-/// environment, the ban on children and the limits of the job, and the identity
-/// without rights.
-pub const LOOSE: u8 = 1;
-pub const TOLD: u8 = 2;
-pub const FREE: u8 = 4;
-pub const NAMED: u8 = 8;
-
 /// No old ways to slip something in, no programs or libraries from other
 /// computers. For sites also no code made at runtime, except by a thread that
 /// asks for it, as the one for scripts does for the moment it needs. What the
@@ -330,20 +397,19 @@ const fn mitigations(role: Role) -> u64 {
                 | (3 << 36) // no code made at runtime by threads that did not ask
                 | (ON << 44) // only libraries that Microsoft has signed
         }
-        Role::Trial(how) if how & LOOSE != 0 => 0,
-        Role::Film | Role::Trial(_) => all,
+        Role::Film | Role::Maker(_) => all,
     }
 }
 
 pub fn spawn(program: &Path, role: Role) -> Result<(Child, Reader, Writer)> {
-    if let Role::Trial(how) = role
-        && how & NAMED != 0
-    {
-        return spawn_as(program, role, None);
-    }
     // Without the walls it would still work; the process tells the browser,
     // and the browser the user.
-    let confined = powerless_token().and_then(|t| spawn_as(program, role, Some(&t)));
+    let token = match role {
+        Role::Maker(3) => return spawn_as(program, role, None),
+        Role::Maker(n @ 1..) => limited_token(n == 1),
+        _ => powerless_token(),
+    };
+    let confined = token.and_then(|t| spawn_as(program, role, Some(&t)));
     confined.or_else(|e| {
         eprintln!("fastshark: a jogok korlátozása nem sikerült: {e}");
         if role != Role::Site {
@@ -370,12 +436,6 @@ fn spawn_as(program: &Path, role: Role, token: Option<&OwnedHandle>) -> Result<(
             environment.extend(name.encode_utf16().chain("=".encode_utf16()).chain(v.encode_wide()).chain([0]));
         }
     }
-    let is_trial = |what: u8| matches!(role, Role::Trial(how) if how & what != 0);
-    if is_trial(TOLD) {
-        for (name, v) in std::env::vars_os().filter(|(n, _)| !n.is_empty()) {
-            environment.extend(name.encode_wide().chain("=".encode_utf16()).chain(v.encode_wide()).chain([0]));
-        }
-    }
     environment.extend([0, 0]);
     let folder: Vec<u16> = root.encode_wide().chain([0]).collect();
 
@@ -386,9 +446,7 @@ fn spawn_as(program: &Path, role: Role, token: Option<&OwnedHandle>) -> Result<(
     // Old systems know only some of them; the rest still counts.
     let mitigations = mitigations(role);
     let _ = list.set(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, &mitigations);
-    if !is_trial(FREE) {
-        let _ = list.set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &no_children);
-    }
+    let _ = list.set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &no_children);
 
     let mut start = STARTUPINFOEXW::default();
     start.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
@@ -418,7 +476,7 @@ fn spawn_as(program: &Path, role: Role, token: Option<&OwnedHandle>) -> Result<(
     let (process, thread) = (owned(made.hProcess), owned(made.hThread));
     let child = |job| Child { process, _job: job, id: made.dwProcessId };
     // It has not run a single instruction yet.
-    let j = job().ok().filter(|_| !is_trial(FREE)).filter(|j| {
+    let j = job().ok().filter(|j| {
         // SAFETY: two valid handles.
         unsafe { AssignProcessToJobObject(raw(j), made.hProcess) != 0 }
     });

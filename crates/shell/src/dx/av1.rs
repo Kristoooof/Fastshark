@@ -653,7 +653,7 @@ impl Av1 {
             (on(s.intra_edge), 1),
             (on(s.inter_intra), 1),
             (on(s.masked), 1),
-            (on(s.warped), 1),
+            (on(h.warped), 1),
             (on(s.dual_filter), 1),
             (on(s.joint), 1),
             (on(h.screen_content), 1),

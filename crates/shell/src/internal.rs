@@ -317,7 +317,7 @@ fn memory_page(sites: &Sites) -> String {
         for v in [r.documents + r.styles, r.layouts, r.images + r.bitmaps, r.fonts] {
             let _ = write!(rows, "<td>{}", mb(v));
         }
-        if let Some((id, by)) = site.film() {
+        for (id, by) in site.film() {
             let used = of(id);
             total += used;
             let by = if by.is_empty() { String::new() } else { format!(" – {}", escape(&by)) };

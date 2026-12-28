@@ -8,6 +8,7 @@ use fastshark_engine::media::Codec;
 use std::ptr::null_mut;
 use std::rc::Rc;
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC};
 use windows::core::{GUID, HRESULT, Interface, Result};
@@ -54,6 +55,8 @@ pub struct Direct {
     /// Whether this one is there to find out whether the machine gets it
     /// right.
     is_trial: bool,
+    /// Steps so far, to say where something went wrong.
+    count: u32,
 }
 
 type Said<T> = std::result::Result<T, String>;
@@ -69,12 +72,41 @@ pub fn try_out(card: &Rc<Card>, kind: Codec, is_deep: bool) -> Said<()> {
     dx::compare(kind, clip, &mut d)
 }
 
+/// How long pictures of this size take.
+pub fn measure(card: &Rc<Card>, size: (u32, u32)) -> String {
+    const COUNT: usize = 24;
+    let go = || -> Said<String> {
+        let film = crate::film::film(size, COUNT).ok_or("nincs próbafilm")?;
+        let mut d = Direct::open(card.clone(), Codec::Vp9, true)?;
+        let mut memory = crate::os::Memory::both(crate::film::shared_size(size.0, size.1)).ok_or("nincs memória")?;
+        let (mut seen, mut copying) = (0, Duration::ZERO);
+        let mut start = Instant::now();
+        for (i, s) in film.iter().enumerate() {
+            // The first ones only make everything ready.
+            if i == 4 {
+                (seen, copying, start) = (0, Duration::ZERO, Instant::now());
+            }
+            d.push(i as i64, s, &mut |_, w, h, raw| {
+                let from = Instant::now();
+                seen += 1;
+                let ok = crate::film::write_down(&mut memory, 0, w, h, &raw).is_some();
+                copying += from.elapsed();
+                ok
+            })?;
+        }
+        let each = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(seen.max(1));
+        let all = start.elapsed();
+        Ok(format!("{:.1} ms képenként, ebből másolás {:.1} ms", each(all), each(copying)))
+    };
+    go().unwrap_or_else(|e| e)
+}
+
 impl Direct {
     fn open(card: Rc<Card>, kind: Codec, is_trial: bool) -> Said<Direct> {
         let front = dx::front(kind).ok_or("ismeretlen")?;
         let device = at("videóegység", card.device.cast::<ID3D11VideoDevice>())?;
         let context = at("videóegység", card.context.cast::<ID3D11VideoContext>())?;
-        Ok(Direct { card, kind, front, device, context, made: None, is_trial })
+        Ok(Direct { card, kind, front, device, context, made: None, is_trial, count: 0 })
     }
 
     pub fn new(card: Rc<Card>, kind: Codec, (w, h): (u32, u32)) -> Said<Direct> {
@@ -219,7 +251,7 @@ impl Direct {
                     Ok(()) => break,
                     Err(e) if e.code() == PENDING && tries < 200 => {
                         tries += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        std::thread::sleep(Duration::from_millis(1));
                     }
                     Err(e) => return at("kezdés", Err(e)),
                 }
@@ -262,13 +294,14 @@ impl Direct {
 
     fn go(&mut self, steps: Vec<Step>, show: &mut Show) -> Said<()> {
         for s in steps {
+            self.count += 1;
             match s {
                 Step::Form(f) => {
                     self.trust(f.is_deep)?;
                     self.made = None;
                     self.made = Some(self.make(f).map_err(|e| format!("{f:?}: {}", code(&e)))?);
                 }
-                Step::Decode(j) => self.decode(*j)?,
+                Step::Decode(j) => self.decode(*j).map_err(|e| format!("{e} ({}. lépés)", self.count))?,
                 Step::Show { place, pts, seen } => self.show(place, pts, seen, show)?,
             }
         }

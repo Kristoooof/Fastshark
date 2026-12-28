@@ -75,16 +75,20 @@ pub fn film_encoder(
     }
 }
 
+/// The weakest walls that a site may cause.
+pub const LAST_WALL: u8 = if cfg!(windows) { 2 } else { 0 };
+
 /// What a process is started for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Site,
     /// Speaks with the graphics card for one site.
     Film,
-    /// The same with other walls, to find out which one is in the way of a
-    /// driver. Never for a site. See `os/windows.rs` for the numbers.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    Trial(u8),
+    /// The same, but makes films. Drivers want to know more of the machine for
+    /// that, so there are weaker walls as well; it only ever sees pictures
+    /// without any form. 0 is as strong as the others, 3 is only there to
+    /// look for mistakes.
+    Maker(u8),
 }
 
 impl Role {
@@ -92,7 +96,7 @@ impl Role {
     pub const fn argument(self) -> &'static str {
         match self {
             Role::Site => "--site-process",
-            Role::Film | Role::Trial(_) => "--film-process",
+            Role::Film | Role::Maker(_) => "--film-process",
         }
     }
 }

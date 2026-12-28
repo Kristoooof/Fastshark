@@ -50,6 +50,17 @@ type EnumTransforms = unsafe extern "system" fn(
     *mut u32,
 ) -> HRESULT;
 
+type EnumFor = unsafe extern "system" fn(
+    GUID,
+    i32,
+    *const MFT_REGISTER_TYPE_INFO,
+    *const MFT_REGISTER_TYPE_INFO,
+    *mut c_void,
+    *mut *mut Option<IMFActivate>,
+    *mut u32,
+) -> HRESULT;
+type CreateAttributes = unsafe extern "system" fn(Out<IMFAttributes>, u32) -> HRESULT;
+
 /// What is used of the libraries.
 #[derive(Clone, Copy)]
 struct Api {
@@ -58,7 +69,10 @@ struct Api {
     create_sample: Create<IMFSample>,
     create_buffer: CreateBuffer,
     create_manager: CreateManager,
+    create_attributes: CreateAttributes,
     find: EnumTransforms,
+    /// Not in old versions of Windows 10.
+    find_for: Option<EnumFor>,
     create_device: CreateDevice,
     create_factory: CreateFactory,
 }
@@ -86,7 +100,10 @@ impl Api {
             create_sample: get!(platform, "MFCreateSample", Create<IMFSample>),
             create_buffer: get!(platform, "MFCreateMemoryBuffer", CreateBuffer),
             create_manager: get!(platform, "MFCreateDXGIDeviceManager", CreateManager),
+            create_attributes: get!(platform, "MFCreateAttributes", CreateAttributes),
             find: get!(platform, "MFTEnumEx", EnumTransforms),
+            // SAFETY: as above.
+            find_for: unsafe { GetProcAddress(platform, s!("MFTEnum2").0).map(|f| transmute::<Function, EnumFor>(f)) },
             create_device: get!(graphics, "D3D11CreateDevice", CreateDevice),
             create_factory: get!(screens, "CreateDXGIFactory1", CreateFactory),
         })
@@ -133,14 +150,42 @@ impl Api {
         }
     }
 
-    /// All transforms of a kind, the best ones first.
-    fn transforms(&self, kind: GUID, flags: i32, input: GUID, output: Option<GUID>) -> Vec<IMFActivate> {
+    /// All transforms of a kind, the best ones first. Those of a card only come
+    /// to life when they were asked for with it.
+    fn transforms(
+        &self,
+        kind: GUID,
+        flags: i32,
+        input: GUID,
+        output: Option<GUID>,
+        card: Option<&Card>,
+    ) -> Vec<IMFActivate> {
         let video = |sub| MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: sub };
         let (input, output) = (video(input), output.map(video));
         let (mut list, mut count) = (null_mut(), 0);
         let to = output.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
-        // SAFETY: valid descriptions, and places for the results.
-        if unsafe { (self.find)(kind, flags, &input, to, &mut list, &mut count) }.is_err() || list.is_null() {
+        let r = if let Some(card) = card {
+            let Some(find) = self.find_for else { return Vec::new() };
+            let mut id = [0; 8];
+            id[..4].copy_from_slice(&card.id.0.to_le_bytes());
+            id[4..].copy_from_slice(&card.id.1.to_le_bytes());
+            let mut about = None;
+            // SAFETY: a place for the result, then valid descriptions and
+            // places for the results.
+            unsafe {
+                if (self.create_attributes)(&mut about, 1).is_err() {
+                    return Vec::new();
+                }
+                let Some(about) = about.filter(|a| a.SetBlob(&MFT_ENUM_ADAPTER_LUID, &id).is_ok()) else {
+                    return Vec::new();
+                };
+                find(kind, flags, &input, to, about.as_raw(), &mut list, &mut count)
+            }
+        } else {
+            // SAFETY: valid descriptions, and places for the results.
+            unsafe { (self.find)(kind, flags, &input, to, &mut list, &mut count) }
+        };
+        if r.is_err() || list.is_null() {
             return Vec::new();
         }
         // SAFETY: an array of this length, whose entries are taken over. The
@@ -179,12 +224,15 @@ fn adapters(api: &Api) -> Result<Vec<IDXGIAdapter1>> {
         for i in 0..16 {
             let Ok(a) = factory.EnumAdapters1(i) else { break };
             let about = a.GetDesc1()?;
-            if about.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
-                all.push((about.DedicatedVideoMemory, a));
+            // Screens of another kind can make the same one appear twice.
+            let kind = (about.VendorId, about.DeviceId, about.SubSysId, about.Revision);
+            let is_new = all.iter().all(|(_, k, _)| *k != kind);
+            if about.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 && is_new {
+                all.push((about.DedicatedVideoMemory, kind, a));
             }
         }
         all.sort_by_key(|a| a.0);
-        Ok(all.into_iter().map(|a| a.1).collect())
+        Ok(all.into_iter().map(|a| a.2).collect())
     }
 }
 
@@ -303,7 +351,7 @@ pub fn open(kind: Codec, size: (u32, u32), soft: bool) -> std::result::Result<Bo
     }
     let sub = format_of(kind).ok_or("ismeretlen")?;
     let flags = MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0;
-    let all = api.transforms(MFT_CATEGORY_VIDEO_DECODER, flags, sub, None);
+    let all = api.transforms(MFT_CATEGORY_VIDEO_DECODER, flags, sub, None, None);
     if all.is_empty() {
         why.push("a Windowsban nincs hozzá dekóder".into());
     }
@@ -597,24 +645,39 @@ pub fn encoder(
     soft: bool,
 ) -> std::result::Result<Box<dyn Coding>, String> {
     let (api, sub) = (ready()?, format_of(kind).ok_or("ismeretlen")?);
-    let soft = if soft { MFT_ENUM_FLAG_SYNCMFT.0 } else { 0 };
-    let flags = MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0 | soft;
-    let all = api.transforms(MFT_CATEGORY_VIDEO_ENCODER, flags, MFVideoFormat_NV12, Some(sub));
-    let cards = cards(&api).0;
     let mut why = Vec::new();
-    // Each belongs to one maker, and only gets along with what that has made.
-    // Some take pictures without any.
-    let with = || cards.iter().cloned().map(Some).chain([None]);
-    for (a, card) in all.iter().flat_map(|a| with().map(move |c| (a, c))) {
-        match Encoder::new(api, a, card, sub, size, how) {
+    for (a, card) in encoders(&api, sub, &cards(&api).0, soft) {
+        match Encoder::new(api, &a, card, sub, size, how) {
             Ok(e) => return Ok(Box::new(e)),
-            Err(e) => why.push(format!("{}: nem indul, {e}", title(a))),
+            Err(e) => why.push(format!("{}: nem indul, {e}", title(&a))),
         }
         // SAFETY: nobody uses it any more; the next try gets a new one.
         let _ = unsafe { a.ShutdownObject() };
     }
     why.dedup();
     Err(if why.is_empty() { "nincs hozzá kódoló".into() } else { why.join("; ") })
+}
+
+/// All that could do it, each with the card it belongs to.
+fn encoders(api: &Api, sub: GUID, cards: &[Rc<Card>], soft: bool) -> Vec<(IMFActivate, Option<Rc<Card>>)> {
+    let find = |flags: MFT_ENUM_FLAG, card: Option<&Card>| {
+        let flags = flags.0 | MFT_ENUM_FLAG_SORTANDFILTER.0;
+        api.transforms(MFT_CATEGORY_VIDEO_ENCODER, flags, MFVideoFormat_NV12, Some(sub), card)
+    };
+    let mut all = Vec::new();
+    for card in cards {
+        all.extend(find(MFT_ENUM_FLAG_HARDWARE, Some(card)).into_iter().map(|a| (a, Some(card.clone()))));
+    }
+    // Where Windows does not know what belongs together, that has to be tried.
+    if all.is_empty() {
+        for a in find(MFT_ENUM_FLAG_HARDWARE, None) {
+            all.extend(cards.iter().cloned().map(Some).chain([None]).map(|c| (a.clone(), c)));
+        }
+    }
+    if soft {
+        all.extend(find(MFT_ENUM_FLAG_SYNCMFT, None).into_iter().map(|a| (a, None)));
+    }
+    all
 }
 
 /// What its maker calls it.
@@ -636,32 +699,38 @@ pub fn report(all: bool) -> Vec<String> {
     let (cards, mut out) = cards(&api);
     for card in cards.iter().filter(|_| all) {
         for (kind, name) in [(Codec::H265, "H.265"), (Codec::Av1, "AV1"), (Codec::Vp9, "VP9")] {
-            for is_deep in [false, true] {
-                let start = std::time::Instant::now();
-                let said = match super::dx::try_out(card, kind, is_deep) {
-                    Ok(()) => format!("jó ({:.0} ms)", start.elapsed().as_secs_f64() * 1000.0),
-                    Err(e) => e,
-                };
-                out.push(format!("{}, {name}, {} bit: {said}", card.name, if is_deep { 10 } else { 8 }));
-            }
+            let said = [false, true].map(|is_deep| match super::dx::try_out(card, kind, is_deep) {
+                Ok(()) => "jó".into(),
+                Err(e) => e,
+            });
+            out.push(format!("{}, {name}: 8 bit: {}, 10 bit: {}", card.name, said[0], said[1]));
+        }
+        for size in [(1920, 1080), (3840, 2160)] {
+            out.push(format!("{}, VP9, {}x{}: {}", card.name, size.0, size.1, super::dx::measure(card, size)));
         }
     }
     for (kind, name) in [(Codec::H264, "H.264"), (Codec::Av1, "AV1")] {
         let Some(sub) = format_of(kind) else { continue };
-        let flags = MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0;
-        let found = api.transforms(MFT_CATEGORY_VIDEO_ENCODER, flags, MFVideoFormat_NV12, Some(sub));
+        let found = encoders(&api, sub, &cards, true);
         if found.is_empty() {
             out.push(format!("{name} kódoló: nincs"));
         }
-        for a in &found {
-            for card in cards.iter().cloned().map(Some).chain([None]) {
-                let with = card.as_ref().map_or("kártya nélkül".into(), |c| c.name.clone());
-                let r = Encoder::new(api, a, card, sub, (1280, 720), (4_000_000, 30));
-                let said = r.map_or_else(|e| e, |_| "indul".into());
-                out.push(format!("{name} kódoló, {}, {with}: {said}", title(a)));
-                // SAFETY: nobody uses it any more; the next try gets a new one.
-                let _ = unsafe { a.ShutdownObject() };
-            }
+        for (a, card) in found {
+            let with = card.as_ref().map_or("kártya nélkül".into(), |c| c.name.clone());
+            let size = (1920, 1080);
+            let r = Encoder::new(api, &a, card, sub, size, (8_000_000, 30)).and_then(|mut e| {
+                let (start, mut packets, mut bytes) = (std::time::Instant::now(), 0, 0);
+                let mut give = |_, _, data: Vec<u8>| (packets, bytes) = (packets + 1, bytes + data.len());
+                for i in 0..30 {
+                    e.push(i * 33_333, i == 0, &crate::film::picture(size, i as usize).data, &mut give)?;
+                }
+                e.drain(&mut give)?;
+                let each = start.elapsed().as_secs_f64() * 1000.0 / 30.0;
+                Ok(format!("30 képből {packets} csomag, {bytes} bájt, {each:.1} ms képenként"))
+            });
+            out.push(format!("{name} kódoló, {}, {with}: {}", title(&a), r.unwrap_or_else(|e| e)));
+            // SAFETY: nobody uses it any more.
+            let _ = unsafe { a.ShutdownObject() };
         }
     }
     out
