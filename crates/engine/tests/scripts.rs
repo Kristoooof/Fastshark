@@ -757,7 +757,16 @@ fn films_alone() {
     let whole = Rect::new(0, 0, 400, 300);
     let paint = |pixels: &mut [u32], clip| painter.page_at_once(pixels, (400, 300), 0.0, clip, Ground::White);
     let mut one = vec![0; 400 * 300];
-    let seen = paint(&mut one, whole);
+    let mut seen = paint(&mut one, whole);
+    // The picture that was on its way when the film stopped may still come.
+    for _ in 0..50 {
+        std::thread::sleep(Duration::from_millis(60));
+        let before = std::mem::replace(&mut one, vec![0; 400 * 300]);
+        seen = paint(&mut one, whole);
+        if one == before {
+            break;
+        }
+    }
     assert_eq!(seen.films.len(), 1, "{seen:?}");
     assert_eq!(seen.glass.iter().map(|g| g.over_film).collect::<Vec<_>>(), [false, true]);
     let mut parts = paint::Parts::default();
@@ -936,4 +945,9 @@ fn codecs() {
 #[test]
 fn shared_worker() {
     compare("shared_worker");
+}
+
+#[test]
+fn carets() {
+    compare("carets");
 }

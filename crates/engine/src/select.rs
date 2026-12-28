@@ -1,5 +1,6 @@
 //! The text of a laid out page: selecting, copying and searching.
 
+use crate::css::property::Display;
 use crate::dom::{Document, NodeId};
 use crate::layout::{Fragment, FragmentKind, Layout, Scrolls};
 use crate::style::ComputedStyle;
@@ -8,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// One word on the screen.
+#[derive(Clone)]
 pub struct Word {
     pub node: NodeId,
     pub x: f32,
@@ -151,6 +153,69 @@ fn fold(c: char, keep_accents: bool) -> char {
     TABLE.iter().find(|(s, _)| s.contains(c)).map_or(c, |(_, a)| *a)
 }
 
+/// The part of a box that is in the visible area.
+fn seen(b: [f32; 4], view: (f32, f32)) -> f32 {
+    ((b[2].min(view.0) - b[0].max(0.0)).max(0.0) * (b[3].min(view.1) - b[1].max(0.0)).max(0.0)).round()
+}
+
+/// The largest picture or block of text in the visible area, with how much of
+/// it is there and whether it is a picture.
+pub fn largest(layout: &Layout, scroll: (f32, f32), scrolls: &Scrolls) -> Option<(NodeId, f32, bool)> {
+    type Blocks = Vec<(NodeId, [f32; 4])>;
+    struct Look<'a> {
+        scrolls: &'a Scrolls,
+        view: (f32, f32),
+        best: Option<(NodeId, f32, bool)>,
+        blocks: Blocks,
+    }
+    impl Look<'_> {
+        fn better(&mut self, node: NodeId, area: f32, is_picture: bool) {
+            // What fills everything is only a background.
+            if area > self.best.map_or(0.0, |b| b.1) && area < self.view.0 * self.view.1 {
+                self.best = Some((node, area, is_picture));
+            }
+        }
+
+        fn visit(&mut self, f: &Fragment, at: (f32, f32), port: (f32, f32)) {
+            if f.is_box() && f.style.opacity == 0.0 {
+                return;
+            }
+            let is_block = f.is_box() && f.style.display != Display::Inline;
+            if is_block {
+                self.blocks.push((f.node, [f32::MAX, f32::MAX, f32::MIN, f32::MIN]));
+            }
+            match &f.kind {
+                FragmentKind::Image(i, [x, y, w, h]) if !f.style.hidden => {
+                    let (x, y) = (at.0 + x, at.1 + y);
+                    // A small picture does not count more when it is stretched.
+                    let own = (i.width as f32 * i.height as f32 / (w * h).max(1.0)).min(1.0);
+                    self.better(f.node, (seen([x, y, x + w, y + h], self.view) * own).round(), true);
+                }
+                FragmentKind::Text { words, .. } if !f.style.hidden && !words.is_empty() => {
+                    if let Some((_, b)) = self.blocks.last_mut() {
+                        *b = [b[0].min(at.0), b[1].min(at.1), b[2].max(at.0 + f.w), b[3].max(at.1 + f.h)];
+                    }
+                }
+                _ => {}
+            }
+            let port = if f.style.moves && f.is_box() { (at.1, at.1 + f.h) } else { port };
+            for c in &f.children {
+                self.visit(&c.frag, f.place(c, at, 1.0, port, self.scrolls), port);
+            }
+            if is_block && let Some((n, b)) = self.blocks.pop() {
+                self.better(n, seen(b, self.view), false);
+            }
+        }
+    }
+    let view = (layout.viewport.width, layout.viewport.height);
+    let mut l = Look { scrolls, view, best: None, blocks: Vec::new() };
+    l.visit(&layout.root, (-scroll.0, -scroll.1), (0.0, view.1));
+    for c in &layout.fixed {
+        l.visit(&c.frag, (c.x, c.y), (0.0, view.1));
+    }
+    l.best
+}
+
 impl Text {
     pub fn new(layout: &Layout, scroll: (f32, f32), scrolls: &Scrolls) -> Text {
         let mut w = Walk { scrolls, out: Vec::new(), block: None };
@@ -191,6 +256,13 @@ impl Text {
         let near = |o: &usize| (self.x(Place { word, offset: *o }, fonts) - x).abs();
         let offset = offsets.min_by(|a, b| near(a).total_cmp(&near(b)))?;
         Some(Place { word, offset })
+    }
+
+    /// The same, but only among the words that belong to certain nodes.
+    pub fn at_in(&self, x: f32, y: f32, fonts: &PageFonts, belongs: impl Fn(NodeId) -> bool) -> Option<Place> {
+        let own: Vec<usize> = (0..self.words.len()).filter(|i| belongs(self.words[*i].node)).collect();
+        let few = Text { words: own.iter().map(|i| self.words[*i].clone()).collect() };
+        few.at(x, y, fonts).map(|p| Place { word: own[p.word], ..p })
     }
 
     pub fn all(&self) -> Option<(Place, Place)> {

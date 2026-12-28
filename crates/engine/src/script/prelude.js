@@ -375,14 +375,19 @@ const PerformanceObserverEntryList = sealed('PerformanceObserverEntryList', '');
 Object.assign(PerformanceObserverEntryList.prototype, { getEntries() { return ordered([...this[S]]); }, ...searching });
 const tellWatcher = o => { if (o.waits || !o.list.length) return; o.waits = true; $.task(() => { o.waits = false; const l = o.list; o.list = []; if (l.length) try { o.f.call(o.self, new PerformanceObserverEntryList(S, l), o.self, { droppedEntriesCount: 0 }); } catch (x) { report(x); } }); };
 const measured = e => { for (const o of perfWatchers) if (o.types.has(e.entryType)) { o.list.push(e); tellWatcher(o); } };
-const TYPES_SEEN = Object.freeze($.worker ? ['mark', 'measure', 'resource'] : ['mark', 'measure', 'navigation', 'paint', 'resource']);
+const TYPES_SEEN = Object.freeze($.worker ? ['mark', 'measure', 'resource'] : ['event', 'first-input', 'largest-contentful-paint', 'mark', 'measure', 'navigation', 'paint', 'resource']);
+// Only observers get these, not `getEntries`.
+const QUIET = [], quietly = e => { if (e.entryType !== 'event' || e.duration >= 104 && QUIET.length < 200) QUIET.push(e); for (const o of perfWatchers) if (o.types.has(e.entryType) && (e.entryType !== 'event' || e.duration >= o.least)) { o.list.push(e); tellWatcher(o); } };
 // What was loaded for the page. Of other sites only the times can be known.
 const LOADED = []; let lastLoad = 0, mostLoads = 250;
-const addLoad = (name, initiatorType, start, first, end, status, encoded, decoded) => {
+const PerformanceServerTiming = sealed('PerformanceServerTiming', 'name duration description'); Object.assign(PerformanceServerTiming.prototype, { toJSON() { return picked(this, 'name duration description'); } });
+// What a server says about its own work: `name;dur=1.5;desc="…", name…`.
+const serverTimes = text => Object.freeze(text ? (text.match(/(?:"(?:[^"\\]|\\.)*"|[^,"])+/g) || []).map(t => { const [name, ...rest] = (t.match(/(?:"(?:[^"\\]|\\.)*"|[^;"])+/g) || []).map(trimmed), of = {}; for (const r of rest) { const at = r.indexOf('='), k = trimmed(at < 0 ? r : r.slice(0, at)).toLowerCase(), v = at < 0 ? '' : trimmed(r.slice(at + 1)); if (!(k in of)) of[k] = v[0] === '"' ? v.slice(1, -1).replace(/\\(.)/g, '$1') : v; } return new PerformanceServerTiming(S, { name, duration: parseFloat(of.dur) || 0, description: of.desc || '' }); }).filter(t => t.name) : []);
+const addLoad = (name, initiatorType, start, first, end, status, encoded, decoded, told = '') => {
   if (!/^https?:/.test(name)) return; const own = ($.url(name) || [])[1] === ($.url($.address()) || [])[1], times = own ? start : 0;
   const e = new PerformanceResourceTiming(S, {
     name, entryType: 'resource', startTime: start, duration: end - start, initiatorType, nextHopProtocol: own ? protocolOf(name) : '', workerStart: 0, redirectStart: 0, redirectEnd: 0, fetchStart: start, domainLookupStart: times, domainLookupEnd: times, connectStart: times, connectEnd: times,
-    secureConnectionStart: own && name.startsWith('https') ? start : 0, requestStart: times, responseStart: own ? first || end : 0, responseEnd: end, transferSize: own && status ? encoded + 300 : 0, encodedBodySize: own ? encoded : 0, decodedBodySize: own ? decoded : 0, responseStatus: own ? status || 200 : 0, serverTiming: [], more: LOADING_TIMES.split(' '),
+    secureConnectionStart: own && name.startsWith('https') ? start : 0, requestStart: times, responseStart: own ? first || end : 0, responseEnd: end, transferSize: own && status ? encoded + 300 : 0, encodedBodySize: own ? encoded : 0, decodedBodySize: own ? decoded : 0, responseStatus: own ? status || 200 : 0, serverTiming: own ? serverTimes(told) : [], more: LOADING_TIMES.split(' '),
   });
   if (LOADED.length < mostLoads) LOADED.push(e); measured(e);
 };
@@ -390,11 +395,13 @@ const freshLoads = () => { const l = $.loads(lastLoad); for (let i = 0; i < l.le
 let gathering = false;
 const gatherOn = () => { if (gathering) return; gathering = true; setTimeout(() => { gathering = false; if (![...perfWatchers].some(o => o.types.has('resource'))) return; freshLoads(); gatherOn(); }, 500); };
 class PerformanceObserver {
-  constructor(f) { if (typeof f !== 'function') throw new TypeError("Failed to construct 'PerformanceObserver': parameter 1 is not of type 'Function'."); hidden(this, S, { f, self: this, types: new Set(), list: [], waits: false }); }
+  constructor(f) { if (typeof f !== 'function') throw new TypeError("Failed to construct 'PerformanceObserver': parameter 1 is not of type 'Function'."); hidden(this, S, { f, self: this, types: new Set(), list: [], waits: false, least: 104 }); }
   observe(o = {}) {
     const s = this[S], known = t => TYPES_SEEN.includes(t);
     if (o.entryTypes === undefined && o.type === undefined) throw new TypeError("Failed to execute 'observe' on 'PerformanceObserver': An observe() call must include either entryTypes or type arguments.");
-    if (o.entryTypes !== undefined) s.types = new Set([...o.entryTypes].filter(known)); else if (known(o.type)) { s.types.add(o.type); if (o.buffered) { s.list.push(...allEntries().filter(e => e.entryType === o.type && (e !== NAVIGATION || PAGE_TIMES.loadEventEnd))); tellWatcher(s); } }
+    if (o.entryTypes !== undefined) s.types = new Set([...o.entryTypes].filter(known)); else if (known(o.type)) { s.types.add(o.type); if (o.durationThreshold !== undefined) s.least = Math.max(16, +o.durationThreshold || 0); if (o.buffered) { s.list.push(...QUIET.filter(e => e.entryType === o.type && (e.entryType !== 'event' || e.duration >= s.least)), ...allEntries().filter(e => e.entryType === o.type && (e !== NAVIGATION || PAGE_TIMES.loadEventEnd))); tellWatcher(s); } }
+    // Otherwise only those that somebody listens to are sent.
+    if (s.types.has('event') || s.types.has('first-input')) for (const t of COUNTS.keys()) $.listens(t);
     if (s.types.has('resource')) { if (!o.buffered) freshLoads(); gatherOn(); }
     if (s.types.size) perfWatchers.add(s);
   }
@@ -454,6 +461,29 @@ if (!$.worker) {
 // The first picture of a page that shows something.
 let painted = !!$.worker;
 const paintedNow = () => { if (painted || !doc.body || !doc.body.firstElementChild) return; painted = true; const t = now(); for (const name of ['first-paint', 'first-contentful-paint']) { const e = new PerformancePaintTiming(S, { name, entryType: 'paint', startTime: t, duration: 0 }); MEASURES.push(e); measured(e); } };
+// The largest thing on the screen, until the user does something.
+const LargestContentfulPaint = $.worker ? null : sealed('LargestContentfulPaint', 'renderTime loadTime size id url element paintTime presentationTime', PerformanceEntry);
+let largest = 0, looked = -1e9, touched = !!$.worker, looksAgain = false;
+const lookForLargest = () => {
+  if (touched || !painted) return; if (now() - looked < 200) { if (!looksAgain) { looksAgain = true; setTimeout(() => { looksAgain = false; lookForLargest(); }, 200); } return; } looked = now(); const l = $.largest(); if (!l || !(l[1] > largest)) return; const [element, size, isPicture] = l; largest = size;
+  const url = isPicture ? element.currentSrc || '' : '', loaded = url && LOADED.find(e => e.name === url), own = { name: '', entryType: 'largest-contentful-paint', startTime: looked, duration: 0, renderTime: looked, loadTime: loaded ? loaded[S].responseEnd : isPicture ? looked : 0, size, id: element.id || '', url, paintTime: looked, presentationTime: looked, more: ['renderTime', 'loadTime', 'size', 'id', 'url', 'paintTime', 'presentationTime'] };
+  Object.defineProperty(own, 'element', { get: () => element.isConnected ? element : null }); quietly(new LargestContentfulPaint(S, own));
+};
+// How long the page takes to answer the user, up to the next picture.
+const PerformanceEventTiming = $.worker ? null : sealed('PerformanceEventTiming', 'processingStart processingEnd cancelable interactionId target', PerformanceEntry);
+let ANSWERED = [], interaction = 0, firstDown = null, hadFirst = false;
+const answered = isShown => {
+  const all = ANSWERED, shown = now(); if (!all.length) return; ANSWERED = [];
+  for (const [e, s] of all) {
+    // Without a new picture the answer was there with the next one of the screen.
+    const end = isShown ? shown : e.to + 16;
+    const t = s.type, times = { startTime: s.timeStamp, duration: Math.max(8, Math.round((end - s.timeStamp) / 8) * 8), processingStart: e.from, processingEnd: e.to, cancelable: s.cancelable, interactionId: e.id, more: ['processingStart', 'processingEnd', 'cancelable', 'interactionId'] }, make = entryType => { const own = { name: t, entryType, ...times }, target = s.target; Object.defineProperty(own, 'target', { get: () => target && target.isConnected ? target : null }); return new PerformanceEventTiming(S, own); };
+    if (times.duration >= 16) quietly(make('event')); if (hadFirst) continue;
+    // A finger or button that goes down counts once it comes up again.
+    if (t === 'pointerdown') firstDown = make('first-input'); else if (t === 'pointerup' && firstDown) { hadFirst = true; quietly(firstDown); } else if (/^(keydown|click|mousedown)$/.test(t) && !firstDown) { hadFirst = true; quietly(make('first-input')); }
+  }
+};
+const timed = (e, from) => { const t = e.type; if (t === 'pointerdown' || t === 'keydown') interaction += 7; if (!ANSWERED.length) setTimeout(() => answered(false), 100); ANSWERED.push([{ from, to: now(), id: /^(pointer(down|up)|click|key(down|up))$/.test(t) ? interaction : 0 }, e[S]]); };
 replaceable('performance', () => performance);
 tagged(Performance); tagged(PerformanceObserver); expose(Performance, PerformanceObserver);
 
@@ -581,6 +611,15 @@ const seenFrom = (tree, e) => {
   for (; e; e = $.host(e.getRootNode())) if (e.getRootNode() === tree) return e;
   return null;
 };
+// The place in a text that is closest to a point, or in a field.
+const caretFrom = (tree, x, y) => {
+  if (!isFinite(x) || !isFinite(y)) throw new TypeError('The provided double value is non-finite.'); const e = tree.elementFromPoint(x, y); if (!e) return null;
+  if (!/^(input|textarea)$/.test(e.localName)) return $.caretFrom(e, x, y) || [e, 0];
+  const c = getComputedStyle(e), box = e.getBoundingClientRect(), to = x - box.left - parseFloat(c.borderLeftWidth) - parseFloat(c.paddingLeft) + e.scrollLeft, m = doc.createElement('canvas').getContext('2d'); m.font = `${c.fontStyle} ${c.fontWeight} ${c.fontSize} ${c.fontFamily}`;
+  const text = e.value, at = i => m.measureText(text.slice(0, i)).width; let i = 0; while (i < text.length && (at(i) + at(i + 1)) / 2 < to) i++; return [e, i];
+};
+const CaretPosition = sealed('CaretPosition', 'offsetNode offset');
+Object.assign(CaretPosition.prototype, { getClientRect() { const { offsetNode: n, offset } = this[S]; if (!n.isConnected || n.value !== undefined) return null; const r = doc.createRange(); r.setStart(n, offset); r.collapse(true); return r.getBoundingClientRect(); } });
 // Slots tell when something else lies in them.
 $.slotsLater = () => queueMicrotask(() => {
   for (const s of $.changedSlots()) {
@@ -1867,7 +1906,8 @@ class Document extends Node {
   getElementsByName(n) { return $.live(this, `[name="${CSS.escape(n)}"]`, NodeList.prototype); }
   elementFromPoint(x, y) { return seenFrom(this, $.elementAt(+x, +y)); }
   elementsFromPoint(x, y) { const all = []; for (let e = this.elementFromPoint(x, y); e; e = e.parentElement) all.push(e); return all; }
-  caretRangeFromPoint() { return null; } caretPositionFromPoint() { return null; }
+  caretRangeFromPoint(x = 0, y = 0) { const p = caretFrom(this, +x, +y); if (!p) return null; const r = this.createRange(); if (p[0].localName === 'input' || p[0].localName === 'textarea') r.selectNode(p[0]), r.collapse(true); else r.setStart(...p); return r; }
+  caretPositionFromPoint(x, y) { need(arguments, 2); const p = caretFrom(this, +x, +y); return p && new CaretPosition(S, { offsetNode: p[0], offset: p[1] }); }
   getSelection() { return selection; }
   execCommand(name) {
     switch (String(name).toLowerCase()) {
@@ -3340,14 +3380,14 @@ const fetch = async (input, o) => {
   let b = r[BODY]; if (b !== null && !(b instanceof Uint8Array)) b = await consume(r, Request, x => x); if (s.aborted) throw s.reason;
   return new Promise((ok, no) => {
     let a = null; const start = now(), told = { first: 0, status: 0, size: 0, encoded: 0 };
-    const over = () => { s.removeEventListener('abort', stop); addLoad(f.url, 'fetch', start, told.first, now(), told.status, told.encoded || told.size, told.size); };
+    const over = () => { s.removeEventListener('abort', stop); addLoad(f.url, 'fetch', start, told.first, now(), told.status, told.encoded || told.size, told.size, told.timing); };
     const id = $.request(f.url, f.method, Headers.all(f.headers).flat(), b, f.credentials, f.mode === 'cors', false, f.mode === 'same-origin' || f.mode === 'navigate', (kind, status, text, url, redirected, headers, how) => {
       if (kind === 'data') { told.size += status.byteLength; a.data(status); }
       else if (kind === 'end') { over(); if (a) a.end(); }
       else if (kind === 'error') { over(); const e = new TypeError(a ? 'network error' : `Failed to fetch: ${status}`); if (a) a.fail(e); else no(e); }
       else {
         const h = new Headers(); for (let i = 0; i < headers.length; i += 2) h.append(headers[i], headers[i + 1]);
-        told.first = now(); told.status = status; told.encoded = +h.get('content-length') || 0;
+        told.first = now(); told.status = status; told.encoded = +h.get('content-length') || 0; told.timing = h.get('server-timing') || '';
         const seen = how === 'basic' || how === 'cors', none = !seen || f.method === 'HEAD' || NULL_STATUS.includes(status); a = new Arriving(id);
         const x = newResponse({ status, statusText: how === 'opaque' ? '' : text, headers: h, url: how === 'opaque' ? '' : url, redirected: seen && redirected, type: how }, none ? null : a, 'immutable');
         if (!f.integrity || !seen) ok(x); else Arriving.whole(a).then(b => { if (!proven(f.integrity, b)) throw new TypeError('Failed to fetch: the content does not match its integrity'); if (!none) x[BODY] = b; ok(x); }).catch(no);
@@ -3414,7 +3454,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     // Every part as it arrives.
     let parts = [], n = 0, total = 0, told = 0;
     const join = () => { const a = this.#answer; if (parts.length) { a.data = joinBytes([a.data, ...parts.splice(0)]); a.words = undefined; } };
-    this.#began = $.now(); let first = 0; const start = this.#began, name = this.#r.url, over = () => { const a = this.#answer; addLoad(name, 'xmlhttprequest', start, first, now(), a.status, +this.getResponseHeader('content-length') || n, n); };
+    this.#began = $.now(); let first = 0; const start = this.#began, name = this.#r.url, over = () => { const a = this.#answer; addLoad(name, 'xmlhttprequest', start, first, now(), a.status, +this.getResponseHeader('content-length') || n, n, this.getResponseHeader('server-timing')); };
     this.#id = $.request(...args, (kind, a, text, url, redirected, headers) => {
       const id = this.#id, going = () => this.#id === id && id !== 0;
       if (kind === 'head') {
@@ -3825,12 +3865,11 @@ const CLASSES = { click: PointerEvent, auxclick: PointerEvent, contextmenu: Poin
 const classOf = type => CLASSES[type] || (/^mouse/.test(type) ? MouseEvent : /^pointer/.test(type) ? PointerEvent : /^key/.test(type) ? window.KeyboardEvent : /^(focus|blur)/.test(type) ? window.FocusEvent : /^animation/.test(type) ? window.AnimationEvent : /^transition/.test(type) ? window.TransitionEvent : Event);
 // Sends an event and says whether the default action is allowed.
 $.fire = (target, type, init) => {
-  if (COUNTS.has(type)) COUNTS.set(type, COUNTS.get(type) + 1);
+  const isCounted = COUNTS.has(type); if (isCounted) COUNTS.set(type, COUNTS.get(type) + 1); if (type === 'scroll' || /^(key|pointer)down$/.test(type)) touched = true;
   const e = trust(new (classOf(type))(type, init));
   if (init && 'clientX' in init) e[S].view = window;
   if (init && init.pasted !== undefined) { const t = init.pasted; e.clipboardData = new DataTransfer(); e.clipboardData.setData('text/plain', t); }
-  if (type === 'click') return clickOn(target, e);
-  return dispatch(target, e, true);
+  const from = isCounted ? now() : 0; try { return type === 'click' ? clickOn(target, e) : dispatch(target, e, true); } finally { if (isCounted && !$.worker) timed(e, from); }
 };
 // Boxes change before the handlers run, and back if one of them objects.
 const clickOn = (t, e) => {
@@ -4043,7 +4082,7 @@ $.runFrame = time => {
   if (frames.size) { const all = frames; frames = new Map(); for (const [id, f] of all) if (all.has(id)) { try { f(time); } catch (x) { report(x); } $.jobs(); } }
 };
 $.afterLayout = () => {
-  paintedNow();
+  paintedNow(); lookForLargest(); if (ANSWERED.length) $.task(() => answered(true));
   for (const o of [...resizing]) { ResizeObserver.check(o); $.jobs(); }
   for (const o of [...intersecting]) { IntersectionObserver.check(o); $.jobs(); }
   return frames.size > 0;
@@ -4123,7 +4162,7 @@ $.thaw = text => {
   step();
 };
 
-$.watchesLayout = () => intersecting.size > 0 || resizing.size > 0;
+$.watchesLayout = () => intersecting.size > 0 || resizing.size > 0 || !painted || !touched || ANSWERED.length > 0;
 $.resized = () => {
   dispatch(window, trust(new UIEvent('resize')), true);
   for (const q of queries) { const m = q.matches; if (m !== q[S].last) { q[S].last = m; dispatch(q, new MediaQueryListEvent('change', { media: q.media, matches: m }), true); } }
@@ -4532,6 +4571,14 @@ const openCursor = (o, q, d = 'next', full) => {
   const range = rangeOf(q); checked(o); if (!DIRECTIONS.includes(d)) throw new TypeError(`The provided value '${d}' is not a valid enum value of type IDBCursorDirection.`);
   let c; const r = ask(o[S].t, o, () => seek(c, 1, null)); c = new (full ? IDBCursorWithValue : IDBCursor)(S, o, range, d, r, full); return r;
 };
+const IDBRecord = sealed('IDBRecord', 'key primaryKey value');
+hidden(Source.prototype, 'getAllRecords', { getAllRecords(o = {}) {
+  const { query, count = 0, direction = 'next' } = o || {}, range = rangeOf(query), n = count >>> 0; if (!DIRECTIONS.includes(direction)) throw new TypeError(`Failed to execute 'getAllRecords' on '${this[Symbol.toStringTag]}': Failed to read the 'direction' property from 'IDBGetAllOptions': The provided value '${direction}' is not a valid enum value of type IDBCursorDirection.`);
+  const { t, at } = this[S]; checked(this); return ask(t, this, () => {
+    const l = $.dbFind(t.db.name, t[S].id, ...at, range, null, null, direction.startsWith('prev'), direction.endsWith('unique'), n), out = [], keys = []; for (let i = 0; i < l.length; i += 2) keys.push(l[i + 1]);
+    $.dbGetAll(t.db.name, t[S].id, at[0], keys).forEach((b, i) => out.push(new IDBRecord(S, { key: $.dbUnkey(l[2 * i]), primaryKey: $.dbUnkey(keys[i]), value: b === undefined ? undefined : $.unpack(b, reviver([])) }))); return out;
+  });
+} }.getAllRecords);
 class IDBFactory {
   open(name, version = undefined) {
     need(arguments, 1); if (version !== undefined) { version = Math.trunc(+version); if (!(version >= 1 && version <= Number.MAX_SAFE_INTEGER)) throw new TypeError(version === 0 ? 'The version provided must not be 0.' : "Value is outside the 'unsigned long long' value range."); }

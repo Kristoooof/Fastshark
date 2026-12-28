@@ -1,6 +1,6 @@
 {
   "most": 15,
-  "dolog": "0.12.5: Steam-lassulás, Gemini, Twitch, YouTube-eltérések; utána a szkriptek gyorsítása",
+  "dolog": "0.14.0: felolvasás, közös worker, dekódolók a szkripteknek, mérések; utána a többi hiányzó felület",
   "lepesek": [
     {
       "nev": "Alap",

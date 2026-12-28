@@ -1,0 +1,7 @@
+positions = [["hello world",0],["hello world",6],["hello world",11],["bold",2]]
+beside the text = [["hello world",11],null]
+fields = [["input",0],["input",6]]
+ranges = [true,6,true,null]
+the class = ["CaretPosition","DOMRect",0,"constructor,getClientRect,offset,offsetNode","TypeError","TypeError"]
+records = ["IDBRecord",[[1,1,1],[2,2,2],[3,3,3]],[[3,3,3],[2,2,2]],[["a",2,2],["b",1,1],["b",3,3]],[["a",2,2],["b",1,1]],[["b",1,1],["b",3,3]],"TypeError"]
+done = "undefined"

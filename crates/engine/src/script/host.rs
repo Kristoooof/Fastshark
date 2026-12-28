@@ -1079,6 +1079,32 @@ fn element_at(vm: &mut Vm, c: Call) -> Res {
     Ok(wrap_or_null(vm, found))
 }
 
+/// `(element, x, y)`: the text in it that is closest to a point, and where in it.
+fn caret_from(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let (x, y) = (number(vm, c, 1)? as f32, number(vm, c, 2)? as f32);
+    let w = frames::laid_out(vm);
+    let v = w.view();
+    let doc = w.doc();
+    let text = v.text(w.scroll, &w.scrolls);
+    let place = v.with_fonts(&w.engine, |f| text.at_in(x, y, f, |n| doc.upwards(n).any(|n| n == id)));
+    let Some(s) = place.map(|p| text.spot(p, doc)) else { return Ok(Value::Null) };
+    let node = wrap_or_null(vm, Some(s.node));
+    Ok(Value::Obj(vm.new_array(vec![node, num(s.offset as f64)])))
+}
+
+/// The largest thing on the screen: element, size, and whether it is a picture.
+fn largest(vm: &mut Vm, _: Call) -> Res {
+    let w = world(vm);
+    let v = w.view();
+    let scroll = (-crate::layout::left_of(&w.scrolls), w.scroll);
+    let Some((n, size, is_picture)) = crate::select::largest(&v.layout, scroll, &w.scrolls) else {
+        return Ok(Value::Null);
+    };
+    let node = wrap_or_null(vm, Some(n));
+    Ok(Value::Obj(vm.new_array(vec![node, num(size), Value::Bool(is_picture)])))
+}
+
 /// The text as it is shown: without hidden parts, with the breaks between blocks.
 fn inner_text(vm: &mut Vm, c: Call) -> Res {
     use crate::css::property::{Display, WhiteSpace};
@@ -2221,6 +2247,8 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("tryScrolling", 1, try_scrolling),
         ("scrollIntoView", 3, scroll_into_view),
         ("elementAt", 2, element_at),
+        ("caretFrom", 3, caret_from),
+        ("largest", 0, largest),
         ("innerText", 1, inner_text),
         ("value", 1, value),
         ("setValue", 2, set_value),

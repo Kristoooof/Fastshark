@@ -641,6 +641,17 @@ A Shortsok azért mennek hibátlanul, mert rövidebbek annál a kb. 60 másodper
 - Hiányzó név: 421, ebből 164-et mindhárom nagy böngésző ismer. Nagy csoportok: WebGPU (~45), WebRTC (~25), WebCodecs (~12),
   Navigation API (~8, csak teljesen érdemes: a lapok a jelenlétére építenek), médiafelvétel, beszéd, WebTransport, SharedWorker.
 
+### 9/t. Felolvasás, közös worker, dekódolók a szkripteknek – 0.14.0
+- **Felolvasás** (`speechSynthesis`): a Windows saját hangjaival, a böngésző folyamatában (`speech.rs`, `os/voice.rs`); a lapok sorban
+  beszélnek, és egy lap csak a sajátját állíthatja le. Linuxon nincs hang, ott üres a lista.
+- **`SharedWorker`**: egy webhely lapjai közösen használják, az utolsóval együtt áll le (`script/worker.rs`). Csak egy folyamaton belül közös.
+- **`navigator.wakeLock`**: ébren tartja a képernyőt, amíg a lap látszik (csak Windowson van hatása).
+- **WebCodecs-dekódolók** (`script/codecs.rs`): `VideoDecoder`, `AudioDecoder`, `VideoFrame`, `AudioData`; mindegyik külön szálon, a
+  meglévő saját dekódolókkal. Kódolók nincsenek.
+- **Mérések**: `largest-contentful-paint`, `event`, `first-input`, szerveridők. A `caretPositionFromPoint` és a `caretRangeFromPoint` valódi
+  helyet ad, eddig mindig `null` volt. Az IndexedDB-ben van `getAllRecords`.
+- A mintákat Chromium adta; a közös workerét és a rekordokét helyi http-címről, mert `file:` címről másképp viselkedik.
+
 ### 9/j. Szkriptek gyorsítása: legfeljebb a Chromium idejének 1,5-szerese – folyamatban
 
 A felhasználó ötletei nyomán, a mostani futtatási munka után:
@@ -722,7 +733,7 @@ hangeszköz-választás, `AudioWorklet` és másolásvédett tartalom. A képern
 
 **Kezelés:** a letöltés nem folytatható megszakadás után; külön elindított második ablak nem menti a sütiket.
 
-**Szkriptek:** nincs WebGL, `SharedWorker`, `transferControlToOffscreen`, szerkeszthető oldalrész (`contenteditable`), WasmGC, és a
+**Szkriptek:** a WebGL lassú és csak 1-es, nincs WebGPU, WebRTC, Navigation API, `transferControlToOffscreen`, szerkeszthető oldalrész (`contenteditable`), WasmGC, és a
 `window.open` nem ad vissza ablakot; más webhelyről engedéllyel (`crossorigin`) kért kép is lezárja a rajzvásznat; az `Intl`
 csak angolul és magyarul pontos; az
 előzményekhez mentett állapot az oldal újratöltésekor elvész. A nagyon nagy (10 MB feletti) WebAssembly-programok lassan
