@@ -1,2 +1,2 @@
-elobb = 19
-utana = 10,19,ala
+elobb = 2
+utana = 1,2,ala
