@@ -422,6 +422,8 @@ impl Drop for Wire {
 
 enum Event {
     Browser(ToSite),
+    /// Pictures that move have another frame.
+    Moved,
     Loaded {
         tab: u64,
         doc: u64,
@@ -498,6 +500,8 @@ struct Tab {
     films: Vec<Rect>,
     /// Boxes that can only be drawn whole.
     glass: Vec<paint::Glass>,
+    /// How many films and glasses there were when all was painted.
+    known_films: usize,
     /// Boxes that take long to paint.
     stash: paint::Stash,
     /// What else is different, if not everything is.
@@ -637,6 +641,10 @@ impl Site {
             engine.images.decode_in_background(move || {
                 let _ = wake.lock().unwrap_or_else(PoisonError::into_inner).send(Event::Changed);
             });
+            let wake = Mutex::new(events.clone());
+            engine.images.move_pictures(move || {
+                let _ = wake.lock().unwrap_or_else(PoisonError::into_inner).send(Event::Moved);
+            });
         }
         Site {
             engine: engine.shared(),
@@ -728,6 +736,7 @@ impl Site {
                     t.dirty = true;
                 }
             }
+            Event::Moved => self.tabs.values_mut().filter(|t| t.visible).for_each(|t| t.film = true),
             Event::Script { tab, doc, output } => {
                 if self.tabs.get(&tab).is_some_and(|t| t.doc == doc) {
                     self.output(tab, *output);
@@ -1563,6 +1572,7 @@ impl Tab {
             film: false,
             films: Vec::new(),
             glass: Vec::new(),
+            known_films: 0,
             stash: Default::default(),
             part: Parts::default(),
             shift: 0,
@@ -2064,6 +2074,7 @@ impl Tab {
             (self.films, self.places, self.counted) = (seen.films, seen.frames, elsewhere);
             self.glass.clear();
             paint::renew(&mut self.glass, seen.glass);
+            self.known_films = self.films.len() + self.glass.len();
         } else {
             self.counted |= elsewhere;
             // A film that is new here, for example in a frame.
@@ -2074,7 +2085,7 @@ impl Tab {
             }
             paint::renew(&mut self.glass, seen.glass);
             // Of those that move nothing is left where they were.
-            self.dirty |= self.films.len() + self.glass.len() > 100;
+            self.dirty |= self.films.len() + self.glass.len() > self.known_films + 100;
             // Something is somewhere else now, or new.
             let same = |p: &paint::Place| {
                 let old = self.places.iter().find(|o| o.number == p.number);

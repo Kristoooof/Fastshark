@@ -2176,6 +2176,9 @@ impl Pass<'_> {
                     }
                 } else if let Some(b) = self.images.get(data, (t.x1 - t.x0).max(0) as u32, (t.y1 - t.y0).max(0) as u32)
                 {
+                    if data.moves() {
+                        canvas.films.push(r.intersect(canvas.clip));
+                    }
                     let radii = self.radii(f);
                     let frame = radii.iter().any(|r| *r > 0.0).then_some((r, radii));
                     let old = canvas.push_clip(r);
@@ -3156,6 +3159,9 @@ impl Pass<'_> {
                 let frame = round.then_some((r, radii));
                 let old = canvas.push_clip(r);
                 let clip = canvas.clip;
+                if data.moves() && !clip.is_empty() {
+                    canvas.films.push(clip);
+                }
                 Self::tiles(from, r, clip, t, l.repeat(i), |x, y| canvas.bitmap(&b, x, y, frame, opacity));
                 canvas.clip = old;
             }

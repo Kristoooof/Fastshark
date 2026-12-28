@@ -18,6 +18,7 @@ pub mod downloads;
 mod effects;
 pub mod fast;
 pub mod flat;
+mod flipbook;
 pub mod frame;
 pub mod html;
 pub mod image;
