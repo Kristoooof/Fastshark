@@ -698,6 +698,8 @@ pub(crate) struct World {
     codecs: HashMap<u64, Sender<codecs::Job>>,
     /// Files of the site that this page is working on.
     held_files: Vec<database::Held>,
+    /// Pictures that streams have taken from canvases, by the stream.
+    watched_canvases: HashMap<u64, Arc<crate::image::Bitmap>>,
     /// Text that scripts have marked, from the lowest to the topmost.
     marked: Vec<crate::select::Marked>,
     /// Reads aloud for this page.
@@ -921,6 +923,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         sockets: HashMap::default(),
         codecs: HashMap::default(),
         held_files: Vec::new(),
+        watched_canvases: HashMap::default(),
         marked: Vec::new(),
         speaker: None,
         parent: setup.worker.as_ref().and_then(|o| Some((o.id, o.parent.clone()?))),

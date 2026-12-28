@@ -7,9 +7,10 @@ use super::{Msg, Output, World, world};
 use crate::dom::NodeId;
 use crate::image::{Bitmap, ImageData};
 use crate::media::draw::draw;
+use crate::media::encode::Planes;
 use crate::media::file::{self, Piece};
 use crate::media::graph::Tap;
-use crate::media::player::{Bar, Event, Line, Player, Refusal, Said, Surface};
+use crate::media::player::{Bar, Event, Line, Player, Refusal, Said, Snapshot, Surface};
 use crate::paint::Rect;
 use crate::state::Drawing;
 
@@ -17,7 +18,7 @@ use fastshark_js::object::{Native, Res};
 use fastshark_js::value::Value;
 use fastshark_js::vm::{Call, Vm};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
 
 const NOTHING: Res = Ok(Value::Undefined);
@@ -29,6 +30,34 @@ pub struct Film {
     number: u64,
     /// Another site has made it.
     foreign: bool,
+    /// Pictures that a script brings, one after the other.
+    live: Option<Live>,
+}
+
+#[derive(Default)]
+struct Live {
+    size: (u32, u32),
+    /// How long it has played, without the time since then.
+    before: Duration,
+    since: Option<Instant>,
+    shown: u64,
+}
+
+impl Live {
+    fn snapshot(&self) -> Snapshot {
+        let time = (self.before + self.since.map_or(Duration::ZERO, |s| s.elapsed())).as_micros() as i64;
+        Snapshot {
+            time,
+            duration: None,
+            ready: 4,
+            size: self.size,
+            seeking: false,
+            ended: false,
+            shown: self.shown,
+            dropped: 0,
+            on_page: (self.size.0 > 0).then_some(time),
+        }
+    }
 }
 
 impl World {
@@ -47,7 +76,7 @@ impl World {
             player.set_tap(t.clone());
         }
         self.drop_film(id);
-        self.films.insert(id, Film { player, surface, number, foreign: false });
+        self.films.insert(id, Film { player, surface, number, foreign: false, live: None });
         self.film_controls(id);
     }
 
@@ -99,7 +128,7 @@ impl World {
     pub(super) fn film_picture(&self, id: NodeId) -> Option<(Arc<Bitmap>, (f64, f64), bool)> {
         let f = self.films.get(&id)?;
         let p = f.surface.picture()?;
-        let (w, h) = f.player.snapshot().size;
+        let (w, h) = f.live.as_ref().map_or_else(|| f.player.snapshot().size, |l| l.size);
         let mut pixels = vec![0; w as usize * h as usize];
         let all = Rect::new(0, 0, w as i32, h as i32);
         draw(&p, all, all, (&mut pixels, w as usize), 0xFF00_0000);
@@ -191,6 +220,38 @@ fn film<T>(vm: &mut Vm, c: Call, f: impl FnOnce(&Player) -> T) -> Option<T> {
     world(vm).films.get(&id).map(|x| f(&x.player))
 }
 
+/// `(element, planes, width, height)`: the next picture of a stream, or none if
+/// it only has sound.
+fn live(vm: &mut Vm, c: Call) -> Res {
+    let Some(id) = node_of(vm, &vm.arg(c, 0)) else { return NOTHING };
+    let picture = bytes_of(vm, &vm.arg(c, 1)).and_then(|data| {
+        let side = |i| if let Value::Num(n) = vm.arg(c, i) { n as usize } else { 0 };
+        Planes { width: side(2), height: side(3), data }.picture()
+    });
+    let w = world(vm);
+    let Some(f) = w.films.get_mut(&id) else { return NOTHING };
+    let mut events = Vec::new();
+    if f.live.is_none() {
+        events.push(Event::Ready(4));
+    }
+    let l = f.live.get_or_insert_default();
+    if let Some(p) = picture {
+        let size = (p.width as u32, p.height as u32);
+        if l.size != size {
+            l.size = size;
+            events.insert(0, Event::Size(size.0, size.1));
+        }
+        l.shown += 1;
+        f.surface.show(p);
+        (w.sink)(Output::Film);
+    }
+    let number = f.number;
+    for e in events {
+        let _ = w.inbox.send(Msg::Film(id, number, e));
+    }
+    NOTHING
+}
+
 fn new(vm: &mut Vm, c: Call) -> Res {
     if let Some(id) = node_of(vm, &vm.arg(c, 0)) {
         world(vm).new_film(id);
@@ -217,6 +278,15 @@ fn open(vm: &mut Vm, c: Call) -> Res {
 /// `(element, what, number)`
 fn control(vm: &mut Vm, c: Call) -> Res {
     let (what, v) = (arg_text(vm, c, 1)?, number(vm, c, 2));
+    let id = node_of(vm, &vm.arg(c, 0));
+    if let Some(l) = id.and_then(|id| world(vm).films.get_mut(&id)?.live.as_mut()) {
+        match what.as_str() {
+            "play" => l.since = l.since.or_else(|| Some(Instant::now())),
+            "pause" => l.before += l.since.take().map_or(Duration::ZERO, |s| s.elapsed()),
+            _ => {}
+        }
+        return NOTHING;
+    }
     film(vm, c, |p| match what.as_str() {
         "play" => p.play(),
         "pause" => p.pause(),
@@ -237,6 +307,8 @@ fn state(vm: &mut Vm, c: Call) -> Res {
     let Some((s, offset)) = film(vm, c, |p| (p.snapshot(), feed.and_then(|f| p.offset(f)))) else {
         return Ok(Value::Null);
     };
+    let live = node_of(vm, &vm.arg(c, 0)).and_then(|id| world(vm).films.get(&id)?.live.as_ref().map(Live::snapshot));
+    let s = live.unwrap_or(s);
     let num = |v: f64| Value::Num(v);
     let all = vec![
         seconds(s.time),
@@ -497,6 +569,7 @@ fn active(vm: &mut Vm, _: Call) -> Res {
 
 pub const NATIVES: &[(&str, u32, Native)] = &[
     ("newFilm", 1, new),
+    ("filmLive", 4, live),
     ("endFilm", 1, end),
     ("openFilm", 2, open),
     ("film", 3, control),

@@ -95,6 +95,12 @@ impl Surface {
         lock(&self.now).clone()
     }
 
+    /// Something that comes from elsewhere.
+    pub fn show(&self, p: Picture) {
+        *lock(&self.now) = Some(Arc::new(p));
+        self.begun.store(true, Ordering::Relaxed);
+    }
+
     pub fn set_poster(&self, image: Option<Arc<ImageData>>) {
         *lock(&self.poster) = image;
     }

@@ -8,7 +8,7 @@ use crate::dom::NodeId;
 use crate::media::codec::AudioDecoder;
 use crate::media::graph::effects::{Clip, Echo, Filter, Wave, response};
 use crate::media::graph::param::{Event, Param, What};
-use crate::media::graph::{Block, Graph, Kind, Live, Mode, Piece, QUANTUM, Tap, Wish, Works, basic};
+use crate::media::graph::{Block, Cable, Graph, Kind, Live, Mode, Piece, QUANTUM, Tap, Wish, Works, basic};
 use crate::media::sound::Resampler;
 use crate::media::{Part, Reader};
 
@@ -30,6 +30,9 @@ const MOST: usize = 1 << 28;
 
 #[derive(Default)]
 pub struct Sounds {
+    /// Ways out of the graphs, and who listens there.
+    cables: HashMap<u64, Arc<Cable>>,
+    ears: HashMap<u64, Arc<Tap>>,
     graphs: HashMap<u64, Arc<Live>>,
     clips: HashMap<u64, Arc<Clip>>,
     /// Where the sound of films goes instead of the loudspeaker.
@@ -548,8 +551,56 @@ fn film(vm: &mut Vm, c: Call) -> Res {
     NOTHING
 }
 
+/// `(graph, sink)`: the number of what comes out there.
+fn cable(vm: &mut Vm, c: Call) -> Res {
+    let Some(g) = graph(vm, c) else { return Ok(Value::Num(0.0)) };
+    let cable = match g.lock().node(index(vm, c, 1) as u32).map(|n| &n.kind) {
+        Some(Kind::Sink(c)) => c.clone(),
+        _ => return Ok(Value::Num(0.0)),
+    };
+    let id = super::worker::next_id();
+    world(vm).sounds.cables.insert(id, cable);
+    Ok(Value::Num(id as f64))
+}
+
+/// `(cable, graph, node)`: the sound goes on to that node. `(cable)`: the
+/// number of an ear, for 48000 frames per second.
+fn listen(vm: &mut Vm, c: Call) -> Res {
+    let id = number(vm, c, 0) as u64;
+    let Some(cable) = world(vm).sounds.cables.get(&id).cloned() else { return Ok(Value::Num(0.0)) };
+    if perhaps(vm, c, 1).is_none() {
+        let (ear, tap) = (super::worker::next_id(), Arc::new(Tap::default()));
+        cable.listen(&tap, 48_000);
+        world(vm).sounds.ears.insert(ear, tap);
+        return Ok(Value::Num(ear as f64));
+    }
+    let other = number(vm, c, 1) as u64;
+    if let Some(g) = world(vm).sounds.graphs.get(&other).cloned() {
+        let mut g = g.lock();
+        let rate = g.rate as u32;
+        if let Some(Kind::Film(tap)) = g.node(index(vm, c, 2) as u32).map(|n| &n.kind) {
+            cable.listen(tap, rate);
+        }
+    }
+    NOTHING
+}
+
+/// `(ear)`: what it has heard since the last time; `(ear, true)`: it is not
+/// needed any more.
+fn hear(vm: &mut Vm, c: Call) -> Res {
+    let (id, is_last) = (number(vm, c, 0) as u64, vm.arg(c, 1).truthy());
+    let ears = &mut world(vm).sounds.ears;
+    let tap = if is_last { ears.remove(&id) } else { ears.get(&id).cloned() };
+    let Some(tap) = tap else { return NOTHING };
+    let bytes = tap.take().iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+    Ok(buffer(vm, bytes))
+}
+
 pub const NATIVES: &[(&str, u32, Native)] = &[
     ("soundNew", 3, new),
+    ("soundCable", 2, cable),
+    ("soundListen", 3, listen),
+    ("soundHear", 2, hear),
     ("soundNode", 5, node),
     ("soundLink", 6, link),
     ("soundUnlink", 6, unlink),

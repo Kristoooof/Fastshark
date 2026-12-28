@@ -5009,7 +5009,7 @@ Object.defineProperties(Media.prototype, Object.getOwnPropertyDescriptors({
   get seekable() { const m = mediaOf(this), d = this.duration; if (m.ready < 1 || isNaN(d)) return new TimeRanges(S, []); if (m.source && m.source[S].live) return new TimeRanges(S, m.source[S].live); if (d === Infinity) { const b = $.filmBuffered(this); return new TimeRanges(S, b.length ? [0, b[b.length - 1]] : []); } return new TimeRanges(S, [0, d]); },
   get played() { const t = this.currentTime; return new TimeRanges(S, t ? [0, t] : []); },
   get currentSrc() { return mediaOf(this).src; },
-  get srcObject() { return mediaOf(this).object; }, set srcObject(v) { if (v !== null && !(v instanceof MediaSource)) throw new TypeError("Failed to set the 'srcObject' property on 'HTMLMediaElement': The provided value is not of type '(MediaSourceHandle or MediaStream)'."); mediaOf(this).object = v; loadMedia(this); },
+  get srcObject() { return mediaOf(this).object; }, set srcObject(v) { if (v !== null && !(v instanceof MediaSource) && !(streams.used() && v instanceof streams('MediaStream'))) throw new TypeError("Failed to set the 'srcObject' property on 'HTMLMediaElement': The provided value is not of type '(MediaSourceHandle or MediaStream)'."); mediaOf(this).object = v; loadMedia(this); },
   get textTracks() { return cached(this, 'textTracks', () => new TextTrackList()); }, get audioTracks() { return cached(this, 'audioTracks', () => new TrackList()); }, get videoTracks() { return cached(this, 'videoTracks', () => new TrackList()); },
   addTextTrack(kind, label = '', language = '') { if (!['subtitles', 'captions', 'descriptions', 'chapters', 'metadata'].includes(kind)) throw new TypeError(`Failed to execute 'addTextTrack' on 'HTMLMediaElement': The provided value '${kind}' is not a valid enum value of type TextTrackKind.`); const t = new TextTrack(S, kind, String(label), String(language)), l = this.textTracks; t[S].e = this; l[l.length++] = t; $.task(() => dispatch(l, trust(new TrackEvent('addtrack', { track: t })), true)); return t; },
   get mediaKeys() { return null; }, setMediaKeys() { return Promise.reject(new DOMException('Encrypted media is not supported.', 'NotSupportedError')); },
@@ -5113,6 +5113,7 @@ handlers(MediaSource.prototype, 'sourceopen sourceended sourceclose');
 const lengthen = (source, v) => { const s = source[S]; if (v === s.duration) return; const top = Math.max(0, ...s.all.map(b => { const r = b.buffered; return r.length ? r.end(r.length - 1) : 0; })); if (v < top - 0.05) throw bad("set the 'duration' property on 'MediaSource'", 'Setting duration below highest presentation timestamp of any buffered coded frames is disallowed. Instead, first do asynchronous remove(newDuration, oldDuration) on all sourceBuffers, where newDuration < oldDuration.'); s.duration = v; $.film(s.e, 'duration', v === Infinity ? -1 : v); };
 const lists = source => { const all = source[S].all; for (const l of [source.sourceBuffers, source.activeSourceBuffers]) { const type = all.length > l.length ? 'addsourcebuffer' : 'removesourcebuffer'; if (all.length === l.length) continue; setList(l, all); $.task(() => say(l, type)); } };
 const attach = (e, m, source) => {
+  if (!(source instanceof MediaSource)) { open(e, m); streams('shows')(e, m, source); return; }
   const s = source[S];
   if (s.state !== 'closed') { const turn = m.turn; $.task(() => { if (m.turn === turn) unusable(e, m, 'MEDIA_ELEMENT_ERROR: Unable to attach MediaSource'); }); return; }
   m.source = source; Object.assign(s, { e, state: 'open', duration: NaN }); open(e, m); $.task(() => { if (s.e === e) say(source, 'sourceopen'); });
@@ -5741,17 +5742,57 @@ const codecKit = () => {
     C[S] = { end }; handlers(C.prototype, 'dequeue'); tagged(C, name); return C;
   };
   const VideoDecoder = decoder('Video', EncodedVideoChunk), AudioDecoder = decoder('Audio', EncodedAudioChunk);
+  // The other way round. Only VP9 and Opus can be made here.
+  const makes = (kind, c, what) => {
+    const need_ = k => { if (!c || c[k] === undefined) throw new TypeError(`${what}: Failed to read the '${k}' property from '${kind}EncoderConfig': Required member is undefined.`); }; for (const k of kind === 'Video' ? ['codec', 'height', 'width'] : ['codec', 'numberOfChannels', 'sampleRate']) need_(k); const codec = String(c.codec); if (!codec.trim()) throw new TypeError(`${what}: Invalid codec; codec is required.`);
+    if (kind === 'Video') { const w = int(c.width), h = int(c.height); if (w <= 0 || h <= 0) throw new TypeError(`${what}: Invalid width or height.`); if (c.bitrate !== undefined && !(c.bitrate > 0)) throw new TypeError(`${what}: Invalid bitrate.`); return /^vp09\.00\.\d\d\.08(\.|$)/.test(codec) && $.canPlay(`video/mp4; codecs="${codec}"`) === 'probably' && w * h <= 4096 * 2304 && c.alpha !== 'keep' && c.scalabilityMode === undefined; }
+    if (!(c.sampleRate > 0)) throw new TypeError(`${what}: Invalid sample rate.`); if (!(c.numberOfChannels > 0)) throw new TypeError(`${what}: Invalid channel number.`); return codec === 'opus' && c.numberOfChannels <= 2 && c.sampleRate >= 8000 && c.sampleRate <= 384000 && (c.bitrate === undefined || c.bitrate >= 6000 && c.bitrate <= 510000);
+  };
+  // For Ogg, WebM and decoders.
+  const opusHead = (channels, delay, rate) => { const b = new Uint8Array(19), v = new DataView(b.buffer); b.set([...'OpusHead'].map(c => c.charCodeAt(0))); b[8] = 1; b[9] = channels; v.setUint16(10, delay, true); v.setUint32(12, rate, true); return b; };
+  const planesFrom = f => {
+    const { w, h, vis, dw, dh, format, color } = f[S], whole = vis.x === 0 && vis.y === 0 && vis.w === w && vis.h === h; return (tw, th) => { if (format === 'I420' && whole && w === tw && h === th && /^(smpte170m|bt470bg)$/.test(color.matrix) && !color.fullRange) return [f[S].data, true]; if (whole && w === tw && h === th && dw === w && dh === h) return [rgba(f[S]), false]; const c = doc.createElement('canvas'); c.width = tw; c.height = th; const x = c.getContext('2d'); x.drawImage(f, 0, 0, tw, th); return [x.getImageData(0, 0, tw, th).data, false]; };
+  };
+  const encoder = kind => {
+    const name = kind + 'Encoder', isVideo = kind === 'Video', Data = isVideo ? VideoFrame : AudioData, Chunk = isVideo ? EncodedVideoChunk : EncodedAudioChunk, defaults = isVideo ? { alpha: 'discard', bitrateMode: 'variable', contentHint: '', hardwareAcceleration: 'no-preference', latencyMode: 'quality' } : { bitrateMode: 'variable' }, names = isVideo ? ['alpha', 'bitrate', 'bitrateMode', 'codec', 'contentHint', 'displayHeight', 'displayWidth', 'framerate', 'hardwareAcceleration', 'height', 'latencyMode', 'scalabilityMode', 'width'] : ['bitrate', 'bitrateMode', 'codec', 'numberOfChannels', 'sampleRate'];
+    const fresh = (s, why = new DOMException('Aborted due to reset()', 'AbortError')) => { if (s.id) { $.closeDecoder(s.id); DECODERS.delete(s.id); } s.id = 0; s.waiting = 0; s.times = new Map(); s.told = false; for (const f of s.flushes.values()) f.no(why); s.flushes = new Map(); };
+    const end = (s, e) => { if (s.state === 'closed') return; fresh(s, e); s.state = 'closed'; if (e) try { s.error.call(undefined, e); } catch (x) { report(x); } };
+    const about = s => { const c = s.config; return isVideo ? { codec: c.codec, codedHeight: c.height, codedWidth: c.width, colorSpace: { fullRange: false, matrix: 'smpte170m', primaries: 'bt709', transfer: 'iec61966-2-1' }, ...c.displayWidth && c.displayHeight ? { displayAspectHeight: c.displayHeight, displayAspectWidth: c.displayWidth } : {}, flip: false, hardwareAcceleration: 'no-preference', rotation: 0 } : { codec: 'opus', description: opusHead(c.numberOfChannels, s.delay, c.sampleRate).buffer, numberOfChannels: c.numberOfChannels, sampleRate: c.sampleRate }; };
+    const C = { [name]: class extends EventTarget {
+      constructor(o) { super(); need(arguments, 1); for (const k of ['error', 'output']) if (!o || typeof o[k] !== 'function') throw new TypeError(`Failed to construct '${name}': Failed to read the '${k}' property from '${name}Init': ${!o || o[k] === undefined ? 'Required member is undefined' : 'The given value is not a function'}.`); hidden(this, S, { me: this, output: o.output, error: o.error, state: 'unconfigured', id: 0, waiting: 0, times: new Map(), flushes: new Map(), count: 0, told: false, takes }); }
+      get state() { return this[S].state; } get encodeQueueSize() { return this[S].waiting; }
+      configure(c) {
+        need(arguments, 1); const s = this[S], what = `Failed to execute 'configure' on '${name}'`, ok = makes(kind, c, what); if (s.state === 'closed') no(`${what}: Cannot call 'configure' on a closed codec.`, 'InvalidStateError'); const old = s.id; s.state = 'configured'; s.config = { ...c }; if (old) { $.closeDecoder(old); DECODERS.delete(old); } fresh(s);
+        const made = ok && (isVideo ? $.newEncoder(true, +c.bitrate || c.width * c.height * 2.5, +c.framerate || 30, +(c.latencyMode === 'realtime')) : $.newEncoder(false, +c.bitrate || 64000 * c.numberOfChannels, c.sampleRate, c.numberOfChannels)); if (!made) { $.task(() => end(s, new DOMException('Unsupported configuration. Check isConfigSupported() prior to calling configure().', 'NotSupportedError'))); return; } [s.id, s.delay] = made; DECODERS.set(s.id, s);
+      }
+      encode(d, o = undefined) {
+        need(arguments, 1); const s = this[S], what = `Failed to execute 'encode' on '${name}'`; if (!(d instanceof Data)) throw new TypeError(`${what}: parameter 1 is not of type '${Data.name}'.`); if (s.state !== 'configured') no(`${what}: Cannot call 'encode' on ${s.state === 'closed' ? 'a closed' : 'an unconfigured'} codec.`, 'InvalidStateError'); if (!d[S].open) throw new TypeError(`${what}: Cannot encode closed ${isVideo ? 'frame' : 'data'}.`); if (!s.id) return; s.waiting++;
+        if (isVideo) { const { width: w, height: h } = s.config, [b, isPlanes] = planesFrom(d)(w, h); s.times.set(d.timestamp, d.duration); $.encoderData(s.id, d.timestamp, b, w, h, !!(o && o.keyFrame), isPlanes); return; }
+        const { all, n } = d[S], f = new Float32Array(2 * n), l = all[0], r = all[1] || l, one = s.config.numberOfChannels === 1 && all[1]; for (let i = 0; i < n; i++) { f[2 * i] = one ? (l[i] + r[i]) / 2 : l[i]; f[2 * i + 1] = r[i]; } $.encoderData(s.id, d.timestamp, f);
+      }
+      flush() { const s = this[S]; if (s.state !== 'configured') return Promise.reject(new DOMException(`Failed to execute 'flush' on '${name}': Cannot call 'flush' on ${s.state === 'closed' ? 'a closed' : 'an unconfigured'} codec.`, 'InvalidStateError')); const n = ++s.count, p = promise(); s.flushes.set(n, p); if (s.id) $.decoderFlush(s.id, n); return p.promise; }
+      reset() { const s = this[S]; if (s.state === 'closed') no(`Failed to execute 'reset' on '${name}': Cannot call 'reset' on a closed codec.`, 'InvalidStateError'); fresh(s); s.state = 'unconfigured'; }
+      close() { const s = this[S]; if (s.state === 'closed') no(`Failed to execute 'close' on '${name}': Cannot call 'close' on a closed codec.`, 'InvalidStateError'); end(s); }
+      static async isConfigSupported(c) { need(arguments, 1); const supported = makes(kind, c, `Failed to execute 'isConfigSupported' on '${name}'`), all = { ...defaults, ...own(c, names) }, config = {}; for (const k of names) if (all[k] !== undefined) config[k] = all[k]; return { config, supported }; }
+    } }[name];
+    const takes = (s, kind, a) => {
+      if (kind === 'broken') return end(s, new DOMException('Encoding error.', 'EncodingError')); if (kind === 'flushed') { const f = s.flushes.get(a); s.flushes.delete(a); if (f) f.ok(); return; }
+      if (s.waiting) { s.waiting--; dispatch(s.me, trust(new Event('dequeue')), true); } for (let i = 0; i < a.length && DECODERS.has(s.id); i += 3) { const [time, key, data] = [a[i], a[i + 1], a[i + 2]], more = s.told ? {} : { decoderConfig: about(s) }; s.told = true; const long = isVideo ? s.times.get(time) ?? undefined : 20000; s.times.delete(time); try { s.output.call(undefined, new Chunk({ type: key ? 'key' : 'delta', timestamp: time, duration: long, data }), more); } catch (e) { report(e); } }
+    };
+    handlers(C.prototype, 'dequeue'); tagged(C, name); return C;
+  };
+  const VideoEncoder = encoder('Video'), AudioEncoder = encoder('Audio');
   $.decoded = (id, kind, time, data, a, b, sx, sy, matrix, transfer, full) => {
-    const s = DECODERS.get(id); if (!s) return; const give = o => { try { s.output.call(undefined, o); } catch (e) { report(e); } }, some = n => { while (s.held.length > n) { s.held.sort((x, y) => x[S].time - y[S].time); give(s.held.shift()); } };
+    const s = DECODERS.get(id); if (!s) return; if (s.takes) return void s.takes(s, kind, time); const give = o => { try { s.output.call(undefined, o); } catch (e) { report(e); } }, some = n => { while (s.held.length > n) { s.held.sort((x, y) => x[S].time - y[S].time); give(s.held.shift()); } };
     if (kind === 'broken') return VideoDecoder[S].end(s, new DOMException('Decoding error.', 'EncodingError')); if (kind === 'flushed') { some(0); const f = s.flushes.get(time); s.flushes.delete(time); if (f) f.ok(); return; }
     s.waiting--; dispatch(s.me, trust(new Event('dequeue')), true); if (kind === 'nothing' || !DECODERS.has(id)) return; const long = s.times.get(time) ?? null; s.times.delete(time);
     if (kind === 'sound') { const f = new Float32Array(data), n = f.length / 2, c = Math.min(2, s.config.numberOfChannels); if (n) give(new AudioData(S, { open: true, format: 'f32', rate: a, n, time, all: Array.from({ length: c }, (_, k) => Float64Array.from({ length: n }, (_, i) => f[2 * i + k])) })); return; }
     const c = s.config, w = a, h = b, given = c.colorSpace || {}, usual = colorsOf(c.codec), pick = (k, n, i) => given[k] || nameOf(k, n) || nameOf(k, usual[i]), ratio = c.displayAspectWidth && c.displayAspectHeight ? c.displayAspectWidth / c.displayAspectHeight : 0;
     s.held.push(new VideoFrame(S, { open: true, canvas: null, format: sx ? sy ? 'I420' : 'I422' : 'I444', data: new Uint8Array(data), w, h, vis: { x: 0, y: 0, w, h }, dw: ratio ? Math.round(h * ratio) : w, dh: h, time, long, color: { primaries: pick('primaries', 2, 0), transfer: pick('transfer', transfer, 1), matrix: pick('matrix', matrix, 2), fullRange: given.fullRange ?? (full || !!usual[3]) } })); some(s.patience);
   };
-  return { EncodedVideoChunk, EncodedAudioChunk, VideoColorSpace, VideoFrame, AudioData, VideoDecoder, AudioDecoder, canvasOf };
+  return { EncodedVideoChunk, EncodedAudioChunk, VideoColorSpace, VideoFrame, AudioData, VideoDecoder, AudioDecoder, VideoEncoder, AudioEncoder, canvasOf, opusHead, coders: DECODERS };
 };
-const codecs = onDemand(codecKit, ['EncodedVideoChunk', 'EncodedAudioChunk', 'VideoColorSpace', 'VideoFrame', 'AudioData', ...$.secure ? ['VideoDecoder', 'AudioDecoder'] : []]);
+const codecs = onDemand(codecKit, ['EncodedVideoChunk', 'EncodedAudioChunk', 'VideoColorSpace', 'VideoFrame', 'AudioData', ...$.secure ? ['VideoDecoder', 'AudioDecoder', 'VideoEncoder', 'AudioEncoder'] : []]);
 
 // ---- Files of a site ----
 
@@ -5977,6 +6018,96 @@ const navigationKit = () => {
   return { Navigation, NavigationHistoryEntry, NavigateEvent, NavigationCurrentEntryChangeEvent, NavigationPrecommitController, ...own, navigation, begin: (o, leave) => run(o, null, leave), arrives: (o, arrive, step) => { const more = o.to && ASKED.get(o.to.key); if (more) { ASKED.delete(o.to.key); Object.assign(o, more); } run(o, arrive, () => $.go(-step)); } };
 };
 const navigations = onDemand(navigationKit, $.worker ? [] : ['Navigation', 'NavigationHistoryEntry', 'NavigateEvent', 'NavigationCurrentEntryChangeEvent', 'NavigationPrecommitController', 'NavigationDestination', 'NavigationTransition', 'NavigationActivation', 'navigation']);
+
+// ---- Streams of pictures and sound ----
+
+const streamKit = () => {
+  const no = (m, name) => new DOMException(m, name), ids = () => crypto.randomUUID(); let watchers = 0;
+  class MediaStreamTrack extends EventTarget {
+    constructor(k = undefined, s) { if (k !== S) illegal(); super(); hidden(this, S, { id: ids(), enabled: true, state: 'live', hint: '', homes: new Set(), ...s }); }
+    get kind() { return this[S].kind; } get id() { return this[S].id; } get label() { return this[S].from.label; } get enabled() { return this[S].enabled; } set enabled(v) { this[S].enabled = !!v; } get muted() { return false; } get readyState() { return this[S].state; }
+    get contentHint() { return this[S].hint; } set contentHint(v) { v = String(v); if (['', ...this.kind === 'video' ? ['motion', 'detail', 'text'] : ['speech', 'speech-recognition', 'music']].includes(v)) this[S].hint = v; }
+    clone() { const { kind, from, enabled, hint, state } = this[S]; return new this.constructor(S, { kind, from, enabled, hint, state }); }
+    stop() { const s = this[S]; if (s.state === 'ended') return; s.state = 'ended'; for (const f of [...s.homes]) f(); }
+    getSettings() { return this[S].from.settings(); } getCapabilities() { return this[S].from.settings(); } getConstraints() { return {}; } applyConstraints() { return Promise.resolve(); }
+  }
+  handlers(MediaStreamTrack.prototype, 'ended mute unmute');
+  class CanvasCaptureMediaStreamTrack extends MediaStreamTrack { get canvas() { return this[S].from.canvas; } requestFrame() { this[S].from.take(true); } }
+  // What several tracks may have in common: `ears` are called with each picture.
+  const fromCanvas = (canvas, rate) => {
+    const key = ++watchers, label = ids(), ears = new Set(); let timer = 0, last = null;
+    const from = { canvas, label, ears, get last() { return last; }, settings: () => ({ aspectRatio: canvas.width / canvas.height, deviceId: label, frameRate: rate ?? 60, height: canvas.height, resizeMode: 'none', width: canvas.width }),
+      take(forced) { const l = $.canvasTake(canvas, key); if (l) last = l; if ((l || forced) && last) for (const f of [...ears]) f(last); },
+      listen(f) { ears.add(f); from.take(false); if (last) f(last); if (!timer && rate !== 0) timer = setInterval(() => from.take(false), Math.max(16, 1000 / (rate ?? 30))); return () => { ears.delete(f); if (!ears.size) { clearInterval(timer); timer = 0; $.canvasTake(null, key); last = null; } }; } };
+    return from;
+  };
+  const captured = (canvas, rate, count) => {
+    const to = "Failed to execute 'captureStream' on 'HTMLCanvasElement': "; if (count && rate !== undefined) { rate = +rate; if (!isFinite(rate)) throw new TypeError(to + 'The provided double value is non-finite.'); if (rate < 0) throw no(to + 'Given frame rate is not supported.', 'NotSupportedError'); }
+    if ($.canvasTake(canvas, ++watchers) === false) throw no(to + 'Canvas is not origin-clean.', 'SecurityError'); $.canvasTake(null, watchers); return new MediaStream([new CanvasCaptureMediaStreamTrack(S, { kind: 'video', from: fromCanvas(canvas, rate) })]);
+  };
+  const audible = (cable, rate, keeps) => { const label = 'MediaStreamAudioDestinationNode'; return new MediaStreamTrack(S, { kind: 'audio', from: { label, cable, keeps, settings: () => ({ autoGainControl: false, channelCount: 2, deviceId: label, echoCancellation: false, latency: 0.01, noiseSuppression: false, sampleRate: rate, sampleSize: 16 }) } }); };
+
+  class MediaStreamTrackEvent extends Event { constructor(t, o) { need(arguments, 2); if (!o || !(o.track instanceof MediaStreamTrack)) throw new TypeError("Failed to construct 'MediaStreamTrackEvent': Failed to read the 'track' property from 'MediaStreamTrackEventInit': Required member is undefined."); super(t, o); this[S].track = o.track; } get track() { return this[S].track; } }
+  class MediaStream extends EventTarget {
+    constructor(from = undefined) { super(); hidden(this, S, { id: ids(), all: new Set(), wasActive: false }); hidden(this, HOME, () => { const s = this[S], is = this.active; if (is !== s.wasActive) { s.wasActive = is; $.task(() => dispatch(this, trust(new Event(is ? 'active' : 'inactive')), true)); } }); const l = from === undefined ? [] : from instanceof MediaStream ? from.getTracks() : from; for (const t of l) { if (!(t instanceof MediaStreamTrack)) throw new TypeError("Failed to construct 'MediaStream': Failed to convert value to 'MediaStreamTrack'."); joins(this, t); } this[S].wasActive = this.active; }
+    get id() { return this[S].id; } get active() { return [...this[S].all].some(t => t[S].state === 'live'); } getTracks() { return [...this[S].all]; } getAudioTracks() { return this.getTracks().filter(t => t.kind === 'audio'); } getVideoTracks() { return this.getTracks().filter(t => t.kind === 'video'); } getTrackById(id) { need(arguments, 1); return this.getTracks().find(t => t.id === String(id)) || null; }
+    addTrack(t) { need(arguments, 1); trackOnly(t, 'addTrack'); joins(this, t); this[HOME](); } removeTrack(t) { need(arguments, 1); trackOnly(t, 'removeTrack'); this[S].all.delete(t); t[S].homes.delete(this[HOME]); this[HOME](); } clone() { return new MediaStream(this.getTracks().map(t => t.clone())); }
+  }
+  const HOME = Symbol(), joins = (m, t) => { m[S].all.add(t); t[S].homes.add(m[HOME]); }, trackOnly = (t, f) => { if (!(t instanceof MediaStreamTrack)) throw new TypeError(`Failed to execute '${f}' on 'MediaStream': parameter 1 is not of type 'MediaStreamTrack'.`); };
+  handlers(MediaStream.prototype, 'active addtrack inactive removetrack');
+  class BlobEvent extends Event { constructor(t, o) { need(arguments, 2); if (!o || !(o.data instanceof Blob)) throw new TypeError("Failed to construct 'BlobEvent': Failed to read the 'data' property from 'BlobEventInit': Required member is undefined."); super(t, o); this[S].data = o.data; this[S].timecode = +o.timecode || 0; } get data() { return this[S].data; } get timecode() { return this[S].timecode; } }
+
+  // A WebM file that is written while it grows, so its parts do not know their length.
+  const bytes = (...l) => { const all = l.map(x => typeof x === 'number' ? [x] : typeof x === 'string' ? [...x].map(c => c.charCodeAt(0)) : x), b = new Uint8Array(all.reduce((n, x) => n + x.length, 0)); let at = 0; for (const x of all) { b.set(x, at); at += x.length; } return b; };
+  const number = (v, least = 1) => { const l = []; do { l.unshift(v % 256); v = Math.floor(v / 256); } while (v || l.length < least); return l; }, idOf = id => number(id), size = n => [0x10 | n / 2 ** 24 & 15, n >> 16 & 255, n >> 8 & 255, n & 255], part = (id, ...l) => { const b = bytes(...l); return bytes(idOf(id), size(b.length), b); }, UNKNOWN = [1, 255, 255, 255, 255, 255, 255, 255], float64 = v => new Uint8Array(new DataView(new Float64Array([v]).buffer).buffer).slice().reverse();
+  const film = (video, audio) => bytes(part(0x1A45DFA3, part(0x4286, 1), part(0x42F7, 1), part(0x42F2, 4), part(0x42F3, 8), part(0x4282, 'webm'), part(0x4287, 4), part(0x4285, 2)), idOf(0x18538067), UNKNOWN, part(0x1549A966, part(0x2AD7B1, number(1000000)), part(0x4D80, 'Fastshark'), part(0x5741, 'Fastshark')),
+    part(0x1654AE6B, ...video ? [part(0xAE, part(0xD7, 1), part(0x73C5, 1), part(0x83, 1), part(0x9C, 0), part(0x86, 'V_VP9'), part(0xE0, part(0xB0, number(video[0])), part(0xBA, number(video[1])), part(0x55B0, part(0x55B1, 6), part(0x55B9, 1), part(0x55BA, 13), part(0x55BB, 1))))] : [], ...audio ? [part(0xAE, part(0xD7, 2), part(0x73C5, 2), part(0x83, 2), part(0x86, 'A_OPUS'), part(0x56AA, number(Math.round(audio / 48000 * 1e9))), part(0x56BB, number(80000000)), part(0x63A2, codecs('opusHead')(2, audio, 48000)), part(0xE1, part(0xB5, float64(48000)), part(0x9F, 2)))] : []));
+
+  const kindOf = t => { const m = /^\s*(video|audio)\/webm\s*(?:;\s*codecs\s*=\s*(?:"([^"]*)"|([^;\s]*))\s*)?;?\s*$/i.exec(t); if (!m) return null; const l = (m[2] ?? m[3] ?? '').split(',').map(c => c.trim().toLowerCase()).filter(Boolean); return l.every(c => c === 'opus' || c === 'vp9' && m[1].toLowerCase() === 'video') && new Set(l).size === l.length ? { is: m[1].toLowerCase(), codecs: l } : null; };
+  class MediaRecorder extends EventTarget {
+    constructor(stream, o = undefined) {
+      need(arguments, 1); const to = "Failed to construct 'MediaRecorder': "; if (!(stream instanceof MediaStream)) throw new TypeError(to + "parameter 1 is not of type 'MediaStream'."); super(); o = dictionary(o, 'options'); const mime = o.mimeType === undefined ? '' : String(o.mimeType); if (mime && !kindOf(mime)) throw no(to + `Failed to initialize native MediaRecorder the type provided (${mime}) is not supported.`, 'NotSupportedError');
+      const all = o.bitsPerSecond === undefined ? 0 : +o.bitsPerSecond, sound = all ? Math.min(128000, all * .1) : 128000; hidden(this, S, { stream, mime, said: mime, state: 'inactive', video: +(o.videoBitsPerSecond ?? (all ? all - sound : 2500000)), audio: +(o.audioBitsPerSecond ?? sound), run: null });
+    }
+    static isTypeSupported(t) { need(arguments, 1); t = String(t); return !t || !!kindOf(t); }
+    get stream() { return this[S].stream; } get mimeType() { return this[S].said; } get state() { return this[S].state; } get videoBitsPerSecond() { return this[S].video; } get audioBitsPerSecond() { return this[S].audio; } get audioBitrateMode() { return 'variable'; }
+    start(slice = undefined) { const s = this[S], to = "Failed to execute 'start' on 'MediaRecorder': "; if (s.state !== 'inactive') throw no(to + `The MediaRecorder's state is '${s.state}'.`, 'InvalidStateError'); const live = s.stream.getTracks().filter(t => t.readyState === 'live'), want = kindOf(s.mime || 'video/webm'); if (!live.length || want.is === 'audio' && live.some(t => t.kind === 'video')) throw no(to + 'The MediaRecorder cannot start because there are no audio or video tracks available.', live.length ? 'NotSupportedError' : 'NotSupportedError'); record(this, s, live, slice === undefined ? 0 : Math.max(10, +slice || 0)); }
+    stop() { const s = this[S]; if (s.state !== 'inactive') s.run.stop(); }
+    pause() { const s = this[S]; if (s.state === 'inactive') throw no("Failed to execute 'pause' on 'MediaRecorder': The MediaRecorder's state is 'inactive'.", 'InvalidStateError'); if (s.state === 'paused') return; s.state = 'paused'; s.run.rest(true); this[TELLS]('pause'); }
+    resume() { const s = this[S]; if (s.state === 'inactive') throw no("Failed to execute 'resume' on 'MediaRecorder': The MediaRecorder's state is 'inactive'.", 'InvalidStateError'); if (s.state === 'recording') return; s.state = 'recording'; s.run.rest(false); this[TELLS]('resume'); }
+    requestData() { const s = this[S]; if (s.state === 'inactive') throw no("Failed to execute 'requestData' on 'MediaRecorder': The MediaRecorder's state is 'inactive'.", 'InvalidStateError'); s.run.give(); }
+    [TELLS](type) { $.task(() => dispatch(this, trust(new Event(type)), true)); }
+  }
+  const record = (me, s, live, slice) => {
+    const picture = live.find(t => t.kind === 'video'), voice = live.find(t => t.kind === 'audio'); s.state = 'recording'; s.mime = `${picture ? 'video' : 'audio'}/webm;codecs=${[picture && 'vp9', voice && 'opus'].filter(Boolean).join()}`;
+    const ends = []; let parts = [], begun = false, dims = null, delay = 0, cluster = -1, lost = 0, restAt = 0, since = now(), isOver = false, eye = null, ear = null, early = [], heard = 0, busy = 0;
+    const time = () => (restAt || now()) - since - lost, broken = m => { if (isOver) return; const x = no(m, 'UnknownError'); $.task(() => dispatch(me, trust(new ErrorEvent('error', { error: x, message: m })), true)); stop(); };
+    const write = (track, at, key, data) => { at = Math.max(0, Math.round(at / 1000)); if (cluster < 0 || at - cluster > 30000 || at < cluster || key && track === 1 && at > cluster) { cluster = at; parts.push(bytes(idOf(0x1F43B675), UNKNOWN, part(0xE7, number(at)))); } const d = at - cluster; parts.push(bytes(0xA3, size(data.byteLength + 4), 0x80 | track, d >> 8 & 255, d & 255, key ? 128 : 0, new Uint8Array(data))); };
+    // The beginning says how large the pictures are, so it waits for the first.
+    const puts = (...a) => { if (!begun) { if (picture && !dims) { early.push(a); return; } begun = true; parts.push(film(dims, voice && delay)); for (const x of early) write(...x); early = []; } write(...a); };
+    const maker = (track, isVideo, ...more) => { const made = $.newEncoder(isVideo, ...more); if (!made) return null; const flushed = promise(); let waiting = 0; codecs('coders').set(made[0], { takes: (_, kind, a) => { if (kind === 'broken') { flushed.ok(); broken('The encoder has failed.'); return; } if (kind === 'flushed') { flushed.ok(); return; } if (waiting) waiting--; for (let i = 0; i < a.length; i += 3) puts(track, a[i], a[i + 1], a[i + 2]); } }); return { delay: made[1], get waiting() { return waiting; }, put(...d) { waiting++; $.encoderData(made[0], ...d); }, flush() { $.decoderFlush(made[0], 1); return flushed.promise; }, close() { $.closeDecoder(made[0]); codecs('coders').delete(made[0]); } }; };
+    if (voice) { ear = maker(2, false, s.audio, 48000, 2); if (ear) { delay = ear.delay; const cable = voice[S].from.cable, n = $.soundListen(cable); let at = -1;
+      const hear = () => { const b = $.soundHear(n); if (!b || !b.byteLength || restAt) return; const f = new Float32Array(b); if (!voice.enabled) f.fill(0); if (at < 0) at = Math.max(0, time() * 1000 - f.length / 2 / .048); ear.put(at, f); at += f.length / 2 / .048; }, t = setInterval(hear, 40); ends.push(() => { hear(); clearInterval(t); $.soundHear(n, true); }); } }
+    if (picture) { eye = maker(1, true, s.video, 30, 1); if (eye) { let last = -1; ends.push(picture[S].from.listen(([planes, w, h]) => { if (restAt || eye.waiting > 2) return; const at = Math.max(last + 1000, Math.round(time() * 1000)); if (dims && (dims[0] !== w || dims[1] !== h)) return; dims ||= [w, h]; last = at; eye.put(at, picture.enabled ? planes : new Uint8Array(planes.byteLength).fill(16, 0, w * h).fill(128, w * h), w, h, false, true); })); } }
+    const give = () => { const data = new Blob(parts, { type: s.mime }), timecode = performance.timeOrigin + now(); parts = []; $.task(() => dispatch(me, trust(new BlobEvent('dataavailable', { data, timecode })), true)); };
+    const stop = () => { if (isOver) return; isOver = true; s.state = 'inactive'; clearInterval(clock); for (const f of ends) f(); for (const t of live) t[S].homes.delete(gone); Promise.all([eye, ear].map(e => e && e.flush())).then(() => { for (const e of [eye, ear]) if (e) e.close(); if (!begun && early.length) { begun = true; parts.push(film(dims, voice && delay)); } give(); me[TELLS]('stop'); }); };
+    const gone = () => { if (live.every(t => t.readyState === 'ended')) stop(); }; for (const t of live) t[S].homes.add(gone); const clock = slice ? setInterval(() => { if (!restAt) give(); }, slice) : 0; void heard; void busy;
+    s.run = { give, stop, rest(on) { if (on) restAt = now(); else { lost += now() - restAt; restAt = 0; } } }; $.task(() => { s.said = s.mime; }); me[TELLS]('start');
+  };
+  handlers(MediaRecorder.prototype, 'dataavailable error pause resume start stop');
+
+  // A stream in a `<video>` or `<audio>`.
+  const shows = (e, m, stream) => {
+    const turn = m.turn, picture = e instanceof HTMLVideoElement && stream.getVideoTracks()[0], voice = stream.getAudioTracks()[0], ends = [], left = () => m.turn !== turn || !m.film; let any = false;
+    if (picture) { const off = picture[S].from.listen(([planes, w, h]) => { if (left()) { off_(); return; } if (any && m.paused) return; $.filmLive(e, planes, w, h); if (!any && !m.paused) $.film(e, 'play', 0); any = true; }), off_ = () => { off && off(); }; ends.push(off); } else { $.filmLive(e); if (!m.paused) $.film(e, 'play', 0); }
+    if (voice && voice[S].from.cable) { const c = new AudioContext(), n = new GainNode(c), src = c.createMediaStreamSource(stream); src.connect(n).connect(c.destination); const t = setInterval(() => { if (left()) { clearInterval(t); c.close(); return; } n.gain.value = m.muted || m.paused || !voice.enabled ? 0 : m.volume; }, 100); ends.push(() => { clearInterval(t); c.close(); }); }
+    const over = () => { if (stream.active) return; for (const f of ends.splice(0)) f(); }; for (const t of stream.getTracks()) t[S].homes.add(over);
+  };
+  [MediaStreamTrack, CanvasCaptureMediaStreamTrack, MediaStreamTrackEvent, MediaStream, BlobEvent, MediaRecorder].forEach(c => tagged(c));
+  return { MediaStreamTrack, CanvasCaptureMediaStreamTrack, MediaStreamTrackEvent, MediaStream, BlobEvent, MediaRecorder, captured, audible, shows };
+};
+const TELLS = Symbol(), streams = onDemand(streamKit, $.worker ? [] : ['MediaStreamTrack', 'CanvasCaptureMediaStreamTrack', 'MediaStreamTrackEvent', 'MediaStream', 'BlobEvent', 'MediaRecorder']);
+if (!$.worker) HTMLCanvasElement.prototype.captureStream = { captureStream(rate = undefined) { return streams('captured')(this, rate, arguments.length); } }.captureStream;
 
 // ---- Patterns for addresses ----
 
@@ -7124,6 +7255,17 @@ if (!$.worker) {
   class AudioProcessingEvent extends Event { #o; constructor(t, o = {}) { super(t, o); this.#o = o; } get playbackTime() { return this.#o.playbackTime; } get inputBuffer() { return this.#o.inputBuffer; } get outputBuffer() { return this.#o.outputBuffer; } }
   class OfflineAudioCompletionEvent extends Event { #b; constructor(t, o) { need(arguments, 2); super(t, o); this.#b = o.renderedBuffer; } get renderedBuffer() { return this.#b; } }
   const HEARD = new WeakMap();
+  class MediaStreamAudioDestinationNode extends AudioNode {
+    constructor(ctx) { const o = known(arguments, MediaStreamAudioDestinationNode), to = "Failed to construct 'MediaStreamAudioDestinationNode': "; if (!(ctx instanceof AudioContext)) throw new TypeError(to + "parameter 1 is not of type 'AudioContext'."); super(S); setUp(this, ctx, o, ['sink', 1, 0, [], { count: 2, mode: 'explicit' }]); const s = this[S], c = ctx[S], M = streams('MediaStream'); s.stream = new M([streams('audible')($.soundCable(c.id, s.id), ctx.sampleRate, this)]); c.busy.set(s.id, this); }
+    get stream() { return this[S].stream; }
+  }
+  class MediaStreamAudioSourceNode extends AudioNode {
+    constructor(ctx, o) {
+      need(arguments, 2); known(arguments, MediaStreamAudioSourceNode); const to = "Failed to construct 'MediaStreamAudioSourceNode': ", stream = o && o.mediaStream; if (!streams.used() || !(stream instanceof streams('MediaStream'))) throw new TypeError(to + "Failed to read the 'mediaStream' property from 'MediaStreamAudioSourceOptions': Failed to convert value to 'MediaStream'."); const t = stream.getAudioTracks()[0]; if (!t) throw no('InvalidStateError', to + 'MediaStream has no audio track');
+      super(S); setUp(this, ctx, null, ['film', 0, 1, [], { given: stream }]); $.soundListen(t[S].from.cable, ctx[S].id, this[S].id); ctx[S].busy.set(this[S].id, this);
+    }
+    get mediaStream() { return this[S].given; }
+  }
   class MediaElementAudioSourceNode extends AudioNode {
     constructor(ctx, o) {
       need(arguments, 2); known(arguments, MediaElementAudioSourceNode); const e = o.mediaElement, to = "Failed to construct 'MediaElementAudioSourceNode': "; if (!(e instanceof HTMLMediaElement)) throw new TypeError(to + "Failed to read the 'mediaElement' property from 'MediaElementAudioSourceOptions': Failed to convert value to 'HTMLMediaElement'.");
@@ -7177,6 +7319,7 @@ if (!$.worker) {
     resume() { const s = this[S]; if (s.state === 'closed') return Promise.reject(no('InvalidStateError', "Failed to execute 'resume' on 'AudioContext': Cannot resume a closed AudioContext.")); s.wants = true; if (s.state === 'running') return Promise.resolve(); return new Promise(ok => { s.wished.push(ok); s.on = false; s.wake(); }); }
     suspend() { const s = this[S]; if (s.state === 'closed') return Promise.reject(no('InvalidStateError', "Failed to execute 'suspend' on 'AudioContext': Cannot suspend a closed AudioContext.")); s.wants = s.on = false; WAITING.delete(this); $.soundRun(s.id, false); return new Promise(ok => $.task(() => { ok(); if (!s.on) turn(this, 'suspended'); })); }
     close() { const s = this[S]; if (s.state === 'closed') return Promise.reject(no('InvalidStateError', "Failed to execute 'close' on 'AudioContext': Cannot close a closed AudioContext.")); s.time = this.currentTime; s.on = false; WAITING.delete(this); s.busy.clear(); $.soundLose(s.id, null); return new Promise(ok => $.task(() => { ok(); turn(this, 'closed'); })); }
+    createMediaStreamDestination() { return new MediaStreamAudioDestinationNode(this); } createMediaStreamSource(mediaStream) { need(arguments, 1); return new MediaStreamAudioSourceNode(this, { mediaStream }); }
     createMediaElementSource(mediaElement) { need(arguments, 1); return new MediaElementAudioSourceNode(this, { mediaElement }); }
   }
   handlers(AudioContext.prototype, 'error sinkchange');
@@ -7242,11 +7385,11 @@ if (!$.worker) {
     dispatch(node, trust(new AudioProcessingEvent('audioprocess', { playbackTime: time, inputBuffer: buffer(sound), outputBuffer: out })), true);
     $.soundData(id, n, 'answer', all.slice(0, x.given));
   };
-  [AudioBuffer, AudioParam, AudioNode, AudioDestinationNode, AudioListener, GainNode, DelayNode, AudioScheduledSourceNode, OscillatorNode, PeriodicWave, ConstantSourceNode, AudioBufferSourceNode, BiquadFilterNode, IIRFilterNode, WaveShaperNode, DynamicsCompressorNode, ConvolverNode, StereoPannerNode, PannerNode, AnalyserNode, ChannelSplitterNode, ChannelMergerNode, ScriptProcessorNode, AudioProcessingEvent, OfflineAudioCompletionEvent, MediaElementAudioSourceNode, BaseAudioContext, AudioContext, OfflineAudioContext, ...Object.values(worklets)].forEach(c => {
+  [AudioBuffer, AudioParam, AudioNode, AudioDestinationNode, AudioListener, GainNode, DelayNode, AudioScheduledSourceNode, OscillatorNode, PeriodicWave, ConstantSourceNode, AudioBufferSourceNode, BiquadFilterNode, IIRFilterNode, WaveShaperNode, DynamicsCompressorNode, ConvolverNode, StereoPannerNode, PannerNode, AnalyserNode, ChannelSplitterNode, ChannelMergerNode, ScriptProcessorNode, AudioProcessingEvent, OfflineAudioCompletionEvent, MediaElementAudioSourceNode, MediaStreamAudioDestinationNode, MediaStreamAudioSourceNode, BaseAudioContext, AudioContext, OfflineAudioContext, ...Object.values(worklets)].forEach(c => {
     const all = Object.getOwnPropertyDescriptors(c.prototype); delete all.constructor; for (const k in all) all[k].enumerable = true;
     Object.defineProperties(c.prototype, all); tagged(c); expose(c);
   });
-  }, [[window, 'AudioBuffer AudioParam AudioNode AudioDestinationNode AudioListener GainNode DelayNode AudioScheduledSourceNode OscillatorNode PeriodicWave ConstantSourceNode AudioBufferSourceNode BiquadFilterNode IIRFilterNode WaveShaperNode DynamicsCompressorNode ConvolverNode StereoPannerNode PannerNode AnalyserNode ChannelSplitterNode ChannelMergerNode ScriptProcessorNode AudioProcessingEvent OfflineAudioCompletionEvent MediaElementAudioSourceNode BaseAudioContext AudioContext OfflineAudioContext'.split(' ').concat($.secure ? ['Worklet', 'AudioWorklet', 'AudioParamMap', 'AudioWorkletNode'] : [])]]);
+  }, [[window, 'AudioBuffer AudioParam AudioNode AudioDestinationNode AudioListener GainNode DelayNode AudioScheduledSourceNode OscillatorNode PeriodicWave ConstantSourceNode AudioBufferSourceNode BiquadFilterNode IIRFilterNode WaveShaperNode DynamicsCompressorNode ConvolverNode StereoPannerNode PannerNode AnalyserNode ChannelSplitterNode ChannelMergerNode ScriptProcessorNode AudioProcessingEvent OfflineAudioCompletionEvent MediaElementAudioSourceNode MediaStreamAudioDestinationNode MediaStreamAudioSourceNode BaseAudioContext AudioContext OfflineAudioContext'.split(' ').concat($.secure ? ['Worklet', 'AudioWorklet', 'AudioParamMap', 'AudioWorkletNode'] : [])]]);
 }
 
 for (const c of [URLSearchParams, FormData, Headers]) hidden(c.prototype, Symbol.iterator, c.prototype.entries);
@@ -7260,7 +7403,7 @@ for (const o of [navigator, screen]) {
 }
 if ($.worker) {
   // A worker has no document. What scripts may see of the rest is listed here.
-  const keep = new Set('FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream FileSystemSyncAccessHandle EncodedVideoChunk EncodedAudioChunk VideoColorSpace VideoFrame AudioData VideoDecoder AudioDecoder WebGLRenderingContext WebGLObject WebGLBuffer WebGLFramebuffer WebGLProgram WebGLRenderbuffer WebGLShader WebGLTexture WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory trustedTypes URLPattern Intl CryptoKey SubtleCrypto Cache CacheStorage caches ServiceWorker NavigationPreloadManager ServiceWorkerRegistration ServiceWorkerContainer AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' '));
+  const keep = new Set('VideoEncoder AudioEncoder FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream FileSystemSyncAccessHandle EncodedVideoChunk EncodedAudioChunk VideoColorSpace VideoFrame AudioData VideoDecoder AudioDecoder WebGLRenderingContext WebGLObject WebGLBuffer WebGLFramebuffer WebGLProgram WebGLRenderbuffer WebGLShader WebGLTexture WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory trustedTypes URLPattern Intl CryptoKey SubtleCrypto Cache CacheStorage caches ServiceWorker NavigationPreloadManager ServiceWorkerRegistration ServiceWorkerContainer AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' '));
   for (const k of Object.getOwnPropertyNames(window)) if (!$.before.has(k) && !keep.has(k) && !k.startsWith('IDB')) delete window[k];
   class WorkerGlobalScope extends EventTarget { constructor() { super(); illegal(); } }
   class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}

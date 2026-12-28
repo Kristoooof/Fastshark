@@ -5,7 +5,9 @@ use super::nodes::{arg_text, text_value};
 use super::worker::{buffer, next_id};
 use super::{Msg, world};
 use crate::media::codec::{AudioDecoder, Picture, Sound, VideoDecoder};
-use crate::media::{Codec, Colors, Sample, Track, draw};
+use crate::media::encode::{AudioEncoder, Packet, Planes, VideoEncoder};
+use crate::media::sound::Frame;
+use crate::media::{Broken, Codec, Colors, Sample, Track, draw};
 use crate::paint::Rect;
 use bytes::Bytes;
 use fastshark_js::object::{Native, Res};
@@ -20,6 +22,9 @@ const MAX_DECODERS: usize = 32;
 pub enum Job {
     /// When it is shown, and its bytes.
     Data(i64, Bytes),
+    /// A picture to encode, and whether it has to be a key.
+    Picture(i64, Planes, bool),
+    Sound(i64, Vec<Frame>),
     /// All before is done.
     Flush(u32),
 }
@@ -27,6 +32,8 @@ pub enum Job {
 pub enum Done {
     Picture(i64, Picture),
     Sound(i64, Sound),
+    /// From an encoder, all that came of one piece.
+    Packets(Vec<Packet>),
     /// A piece that had nothing to show.
     Nothing,
     Flushed(u32),
@@ -68,6 +75,7 @@ fn work(t: &Track, jobs: &Receiver<Job>, tell: &dyn Fn(Done) -> bool) {
     while let Ok(job) = jobs.recv() {
         let done = match job {
             Job::Flush(n) => Done::Flushed(n),
+            Job::Picture(..) | Job::Sound(..) => Done::Broken,
             Job::Data(pts, data) => {
                 let data = if is_marked { with_lengths(&data).into() } else { data };
                 let s = Sample { track: t.id, dts: pts, pts, duration: 0, key: false, data };
@@ -83,6 +91,86 @@ fn work(t: &Track, jobs: &Receiver<Job>, tell: &dyn Fn(Done) -> bool) {
             return;
         }
     }
+}
+
+/// The same for encoders.
+fn encode(new: Encoder, jobs: &Receiver<Job>, tell: &dyn Fn(Done) -> bool) {
+    let mut encoder = new;
+    while let Ok(job) = jobs.recv() {
+        let made = match (job, &mut encoder) {
+            (Job::Picture(pts, p, key), Encoder::Pictures(e)) => e.encode(pts, &p, key),
+            (Job::Sound(pts, s), Encoder::Sounds(e)) => e.encode(pts, &s),
+            (Job::Flush(n), e) => {
+                let rest = if let Encoder::Sounds(e) = e { e.finish() } else { Ok(Vec::new()) };
+                let rest = rest.map_or(Done::Broken, Done::Packets);
+                if matches!(rest, Done::Broken) || !tell(rest) || !tell(Done::Flushed(n)) {
+                    return;
+                }
+                continue;
+            }
+            _ => Err(Broken),
+        };
+        let done = made.map_or(Done::Broken, Done::Packets);
+        let is_over = matches!(done, Done::Broken);
+        if !tell(done) || is_over {
+            return;
+        }
+    }
+}
+
+enum Encoder {
+    Pictures(Box<VideoEncoder>),
+    Sounds(Box<AudioEncoder>),
+}
+
+/// `(is it for pictures, bits per second, pictures per second or rate,
+/// somebody waits or channels)`: the number of the encoder and what it adds
+/// before the sound, or nothing.
+fn open_encoder(vm: &mut Vm, c: Call) -> Res {
+    let (bits, rate, more) = (number(vm, c, 1), number(vm, c, 2), number(vm, c, 3));
+    let new = if vm.arg(c, 0).truthy() {
+        VideoEncoder::new(bits, rate, more != 0.0).map(|e| (Encoder::Pictures(Box::new(e)), 0))
+    } else {
+        AudioEncoder::new(rate as u32, more as usize, bits)
+            .map(|e| (e.delay(), e))
+            .map(|(d, e)| (Encoder::Sounds(Box::new(e)), d))
+    };
+    let Ok((new, delay)) = new else { return NOTHING };
+    let w = world(vm);
+    if w.codecs.len() >= MAX_DECODERS {
+        return NOTHING;
+    }
+    let (id, inbox, (tx, rx)) = (next_id(), w.inbox.clone(), channel());
+    let run = move || encode(new, &rx, &|d| inbox.send(Msg::Decoded(id, Box::new(d))).is_ok());
+    if std::thread::Builder::new().name("codec".into()).stack_size(4 << 20).spawn(run).is_err() {
+        return NOTHING;
+    }
+    w.codecs.insert(id, tx);
+    Ok(Value::Obj(vm.new_array(vec![Value::Num(id as f64), Value::Num(delay as f64)])))
+}
+
+/// `(encoder, time, bytes, width, height, key, whether they are planes)`: a
+/// picture, or `(encoder, time, numbers)`: sound with two channels.
+fn encoder_data(vm: &mut Vm, c: Call) -> Res {
+    let bytes = super::host::bytes_of(vm, &vm.arg(c, 2)).unwrap_or_default();
+    let (id, pts) = (number(vm, c, 0), number(vm, c, 1) as i64);
+    let (width, height) = (number(vm, c, 3) as usize, number(vm, c, 4) as usize);
+    let job = if width == 0 {
+        let one = |b: &[u8; 8]| {
+            let [l, r] = [[b[0], b[1], b[2], b[3]], [b[4], b[5], b[6], b[7]]];
+            [f32::from_le_bytes(l), f32::from_le_bytes(r)]
+        };
+        Job::Sound(pts, bytes.as_chunks::<8>().0.iter().map(one).collect())
+    } else {
+        let planes = if vm.arg(c, 6).truthy() {
+            Planes { width, height, data: bytes }
+        } else {
+            Planes::from_rgba(&bytes, width, height).unwrap_or(Planes { width, height, data: Vec::new() })
+        };
+        Job::Picture(pts, planes, vm.arg(c, 5).truthy())
+    };
+    give(vm, id, job);
+    NOTHING
 }
 
 fn number(vm: &Vm, c: Call, i: usize) -> f64 {
@@ -183,6 +271,13 @@ pub fn decoded(vm: &mut Vm, id: u64, d: Done) {
                 let bytes = s.samples.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
                 args.extend([text_value("sound"), num(pts as f64), buffer(vm, bytes), num(s.rate.into())]);
             }
+            Done::Packets(l) => {
+                let mut all = Vec::new();
+                for p in l {
+                    all.extend([num(p.pts as f64), Value::Bool(p.key), buffer(vm, p.data)]);
+                }
+                args.extend([text_value("packets"), Value::Obj(vm.new_array(all))]);
+            }
             Done::Nothing => args.push(text_value("nothing")),
             Done::Flushed(n) => args.extend([text_value("flushed"), num(n.into())]),
             Done::Broken => {
@@ -222,6 +317,8 @@ fn colored(vm: &mut Vm, c: Call) -> Res {
 
 pub const NATIVES: &[(&str, u32, Native)] = &[
     ("newDecoder", 4, open),
+    ("newEncoder", 4, open_encoder),
+    ("encoderData", 7, encoder_data),
     ("decoderData", 3, data),
     ("decoderFlush", 2, flush),
     ("closeDecoder", 1, close),

@@ -1,0 +1,8 @@
+from a canvas = ["MediaStream",36,true,1,true,0,true,null,"CanvasCaptureMediaStreamTrack","video",true,false,"live","",true,64,25,"NotSupportedError"]
+tracks = [true,true,true,true,false,true,1,"ended","live",false,true,"Event",0,"text","text",true,false]
+kinds of files = [true,true,true,true,true,false,false,false,false]
+recording = ["inactive","video/webm;codecs=vp9",500000,"MediaStream","recording","InvalidStateError","paused","inactive",1,[26,69,223,163],64,48,["start Event recording","pause Event paused","resume Event recording","BlobEvent video/webm;codecs=vp9","stop Event inactive"]]
+in an element = [true,4,64,null,false,true,6,13,["loadedmetadata","loadeddata","canplay","playing"],false]
+from sound = ["MediaStreamAudioDestinationNode",1,0,2,"explicit","MediaStream",true,"audio","MediaStreamTrack","live","MediaStreamAudioSourceNode",true,0,1,"InvalidStateError","TypeError","TypeError"]
+errors = ["TypeError","NotSupportedError","NotSupportedError","InvalidStateError","undefined","TypeError","TypeError","TypeError","TypeError","TypeError"]
+members = ["active,addTrack,clone,constructor,getAudioTracks,getTrackById,getTracks,getVideoTracks,id,onactive,onaddtrack,oninactive,onremovetrack,removeTrack","canvas,constructor,requestFrame","audioBitrateMode,audioBitsPerSecond,constructor,mimeType,ondataavailable,onerror,onpause,onresume,onstart,onstop,pause,requestData,resume,start,state,stop,stream,videoBitsPerSecond","constructor,data,timecode","constructor,stream","constructor,mediaStream","constructor,track"]

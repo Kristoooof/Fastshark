@@ -6,7 +6,7 @@ use rusty_h264_common::YuvFrame;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// Larger pictures are refused.
-const MAX_PIXELS: usize = 4096 * 2304;
+pub const MAX_PIXELS: usize = 4096 * 2304;
 
 /// One picture of a film: brightness and two colour differences, each with
 /// eight bits.
@@ -22,7 +22,7 @@ pub struct Picture {
     pub colors: Colors,
 }
 
-fn careful<T>(f: impl FnOnce() -> Result<T, Broken>) -> Result<T, Broken> {
+pub fn careful<T>(f: impl FnOnce() -> Result<T, Broken>) -> Result<T, Broken> {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(Err(Broken))
 }
 

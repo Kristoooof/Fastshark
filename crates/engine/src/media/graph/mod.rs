@@ -11,7 +11,7 @@ use param::Param;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::f32::consts::{FRAC_PI_2, SQRT_2};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 pub const QUANTUM: usize = 128;
 pub type Block = [f32; QUANTUM];
@@ -111,6 +111,11 @@ pub struct Wish {
 pub struct Tap(Mutex<VecDeque<Frame>>);
 
 impl Tap {
+    /// Everything that is there.
+    pub fn take(&self) -> Vec<Frame> {
+        lock(&self.0).drain(..).collect()
+    }
+
     pub fn push(&self, frames: impl Iterator<Item = Frame>) {
         let mut q = lock(&self.0);
         if q.is_empty() {
@@ -138,6 +143,32 @@ pub struct Piece {
 /// Gives a piece to a script: the channels of each output, and whether there
 /// is more to come without an input. Nothing if it has failed.
 pub type Works = Box<dyn FnMut(Piece) -> Option<(Vec<Vec<Block>>, bool)> + Send>;
+
+/// Takes sound out of a graph, to all that listen: each with its own rate.
+pub struct Cable {
+    rate: u32,
+    ears: Mutex<Vec<(Weak<Tap>, Resampler)>>,
+}
+
+impl Cable {
+    pub fn new(rate: u32) -> Cable {
+        Cable { rate, ears: Mutex::default() }
+    }
+
+    pub fn listen(&self, tap: &Arc<Tap>, rate: u32) {
+        lock(&self.ears).push((Arc::downgrade(tap), Resampler::new(self.rate, rate)));
+    }
+
+    fn push(&self, sound: &[Frame]) {
+        lock(&self.ears).retain_mut(|(tap, other)| {
+            let Some(tap) = tap.upgrade() else { return false };
+            let mut out = Vec::new();
+            other.push(sound, &mut out);
+            tap.push(out.into_iter());
+            true
+        });
+    }
+}
 
 pub enum Kind {
     Output,
@@ -170,6 +201,7 @@ pub enum Kind {
     Film(Arc<Tap>),
     /// Channels of the outputs, or none if there are as many as come in.
     Worklet(Vec<usize>, Option<Works>),
+    Sink(Arc<Cable>),
 }
 
 pub struct Node {
@@ -329,6 +361,10 @@ impl Graph {
             "film" => {
                 inputs = 0;
                 (Kind::Film(Arc::default()), vec![])
+            }
+            "sink" => {
+                (outputs, count, mode) = (0, 2, Mode::Explicit);
+                (Kind::Sink(Arc::new(Cable::new(rate as u32))), vec![])
             }
             "worklet" => {
                 (inputs, outputs) = (a, b);
@@ -642,7 +678,7 @@ impl Node {
             Kind::Room(e, _) => e.as_ref().map_or(0, |e| e.blocks()) + 1,
             Kind::Filter(..) | Kind::Iir(..) => (rate as usize / QUANTUM) * 5,
             Kind::Compressor(_) => 10,
-            Kind::Script { .. } | Kind::Worklet(..) => usize::MAX - 1,
+            Kind::Script { .. } | Kind::Worklet(..) | Kind::Sink(_) => usize::MAX - 1,
             _ => 1,
         }
     }
@@ -960,6 +996,12 @@ impl Node {
                     }
                     None => *works = None,
                 }
+                return;
+            }
+            Kind::Sink(cable) => {
+                let two = sound.mixed(2, false);
+                let frames: Vec<Frame> = (0..QUANTUM).map(|i| [two[0][i], two[1][i]]).collect();
+                cable.push(&frames);
                 return;
             }
             Kind::Film(tap) => {

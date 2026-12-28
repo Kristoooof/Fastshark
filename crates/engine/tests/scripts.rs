@@ -990,3 +990,13 @@ fn navigation() {
 fn sound_worklet() {
     compare("sound_worklet");
 }
+
+#[test]
+fn encoders() {
+    compare("encoders");
+}
+
+#[test]
+fn streams_of_media() {
+    compare("streams_of_media");
+}

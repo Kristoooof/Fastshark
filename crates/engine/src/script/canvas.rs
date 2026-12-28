@@ -11,6 +11,7 @@ use crate::css::values::UnitContext;
 use crate::dom::NodeId;
 use crate::image::Bitmap;
 use crate::layout::image_source;
+use crate::media::encode::Planes;
 use crate::page::resolve;
 use crate::state::Drawing;
 use crate::style::ComputedStyle;
@@ -286,6 +287,32 @@ fn put_pixels(vm: &mut Vm, c: Call) -> Res {
     NOTHING
 }
 
+/// `(canvas, watcher)`: its picture as planes, with width and height, or
+/// nothing if the same watcher has seen it already. `false` if it is secret.
+/// Without a canvas the watcher is gone.
+fn take(vm: &mut Vm, c: Call) -> Res {
+    let key = number(vm, c, 1) as u64;
+    let id = node_of(vm, &vm.arg(c, 0));
+    let w = world(vm);
+    let Some(canvas) = id.and_then(|id| w.canvases.get(&id)) else {
+        w.watched_canvases.remove(&key);
+        return Ok(Value::Null);
+    };
+    if canvas.tainted {
+        return Ok(Value::Bool(false));
+    }
+    let Some(b) = canvas.picture().cloned() else { return Ok(Value::Null) };
+    // As long as it is held here, whoever draws on it has to make a copy.
+    if w.watched_canvases.get(&key).is_some_and(|old| Arc::ptr_eq(old, &b)) {
+        return Ok(Value::Null);
+    }
+    w.watched_canvases.insert(key, b.clone());
+    let Some(p) = Planes::from_pixels(&b.pixels, b.width as usize, b.height as usize) else { return Ok(Value::Null) };
+    let planes = super::host::buffer(vm, p.data);
+    let size = [b.width, b.height].map(|n| Value::Num(n.into()));
+    Ok(Value::Obj(vm.new_array([planes].into_iter().chain(size).collect())))
+}
+
 /// `(canvas, type, quality)`: the file and its type, or `null` if secret.
 fn export(vm: &mut Vm, c: Call) -> Res {
     let id = node_of(vm, &vm.arg(c, 0));
@@ -387,6 +414,7 @@ fn matrix_of(vm: &mut Vm, c: Call) -> Res {
 }
 
 pub const NATIVES: &[(&str, u32, Native)] = &[
+    ("canvasTake", 2, take),
     ("canvas", 1, start),
     ("paint", 2, paint),
     ("dash", 2, set_dash),
