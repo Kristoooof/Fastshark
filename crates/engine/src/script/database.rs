@@ -9,7 +9,7 @@ use fastshark_js::object::{Kind, Native, Res};
 use fastshark_js::realm::Proto;
 use fastshark_js::value::{Str, Value};
 use fastshark_js::vm::{Call, Vm};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const NOTHING: Res = Ok(Value::Undefined);
 const MAX_DEPTH: u32 = 500;
@@ -434,7 +434,63 @@ fn get_all(vm: &mut Vm, c: Call) -> Res {
     Ok(Value::Obj(vm.new_array(out)))
 }
 
+// ---- Files of a site ----
+
+/// A file that somebody works on, by its site, origin and number, and whether
+/// nobody else may. It ends with the page.
+#[derive(PartialEq)]
+pub struct Held {
+    key: ([String; 2], u64),
+    alone: bool,
+}
+
+/// All of the process. A site is never in two of them.
+fn all_held() -> MutexGuard<'static, Vec<(([String; 2], u64), bool)>> {
+    static ALL: Mutex<Vec<(([String; 2], u64), bool)>> = Mutex::new(Vec::new());
+    ALL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut all = all_held();
+        if let Some(i) = all.iter().position(|h| h.0 == self.key && h.1 == self.alone) {
+            all.swap_remove(i);
+        }
+    }
+}
+
+fn held(vm: &mut Vm, c: Call) -> Held {
+    let id = if let Value::Num(n) = vm.arg(c, 0) { n as u64 } else { 0 };
+    let w = world(vm);
+    let site = [w.page.site.partition.to_string(), w.url.origin().ascii_serialization()];
+    Held { key: (site, id), alone: vm.arg(c, 1).truthy() }
+}
+
+/// `(number, alone)`: whether the page got it.
+fn file_lock(vm: &mut Vm, c: Call) -> Res {
+    let new = std::mem::ManuallyDrop::new(held(vm, c));
+    let mut all = all_held();
+    let is_free = !all.iter().any(|h| h.0 == new.key && (h.1 || new.alone));
+    if is_free {
+        all.push((new.key.clone(), new.alone));
+        drop(all);
+        world(vm).held_files.push(std::mem::ManuallyDrop::into_inner(new));
+    }
+    Ok(Value::Bool(is_free))
+}
+
+fn file_unlock(vm: &mut Vm, c: Call) -> Res {
+    let old = std::mem::ManuallyDrop::new(held(vm, c));
+    let list = &mut world(vm).held_files;
+    if let Some(i) = list.iter().position(|h| *h == *old) {
+        list.swap_remove(i);
+    }
+    NOTHING
+}
+
 pub const NATIVES: &[(&str, u32, Native)] = &[
+    ("fileLock", 2, file_lock),
+    ("fileUnlock", 2, file_unlock),
     ("dbKey", 1, to_key),
     ("dbUnkey", 1, from_key),
     ("dbCompare", 2, compare),

@@ -642,6 +642,8 @@ pub(crate) struct World {
     sockets: HashMap<u64, Box<dyn socket::Line>>,
     /// Films and sound that scripts take apart.
     codecs: HashMap<u64, Sender<codecs::Job>>,
+    /// Files of the site that this page is working on.
+    held_files: Vec<database::Held>,
     /// Reads aloud for this page.
     speaker: Option<Box<dyn crate::speech::Speaker>>,
     /// The number a worker has in the thread that made it.
@@ -860,6 +862,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         shared: setup.worker.as_ref().and_then(|o| o.shared.clone()),
         sockets: HashMap::default(),
         codecs: HashMap::default(),
+        held_files: Vec::new(),
         speaker: None,
         parent: setup.worker.as_ref().and_then(|o| Some((o.id, o.parent.clone()?))),
         worker_begins: setup.worker.is_some(),

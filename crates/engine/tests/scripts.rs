@@ -951,3 +951,8 @@ fn shared_worker() {
 fn carets() {
     compare("carets");
 }
+
+#[test]
+fn site_files() {
+    compare("site_files");
+}

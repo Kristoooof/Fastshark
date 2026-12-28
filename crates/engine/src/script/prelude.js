@@ -2584,6 +2584,7 @@ const describer = (ports, kept) => v => {
   if (v instanceof File) return ['File', [v.type, v[S], v.name, v.lastModified]];
   if (v instanceof Blob) return ['Blob', [v.type, v[S]]];
   if (v instanceof DOMException) return ['DOMException', [v.message, v.name]];
+  if (files.used()) { const k = files('pack')(v); if (k) return ['FileHandle', k]; }
   if (keyRing && keyRing.used()) { const k = keyRing('pack')(v); if (k) return ['CryptoKey', k]; }
   if (hasWasm) { const b = $.moduleBytes(v); if (b) return ['Module', b]; if (b === null) refuse(v); }
   if (v instanceof ImageData) return ['ImageData', [v.data, v.width, v.height]];
@@ -2601,6 +2602,7 @@ const reviver = (ports, kept) => (name, d) => {
     case 'File': return new File([d[1]], d[2], { type: d[0], lastModified: d[3] });
     case 'DOMException': return new DOMException(...d);
     case 'Module': return $.moduleFrom(d);
+    case 'FileHandle': return files('unpack')(d);
     case 'CryptoKey': return keyRing ? keyRing('unpack')(d) : null;
     case 'ImageData': return new ImageData(...d);
     case 'ImageBitmap': return d ? new ImageBitmap(S, d, 0, 0, d.width, d.height) : null;
@@ -5705,6 +5707,107 @@ const codecKit = () => {
 };
 const codecs = onDemand(codecKit, ['EncodedVideoChunk', 'EncodedAudioChunk', 'VideoColorSpace', 'VideoFrame', 'AudioData', ...$.secure ? ['VideoDecoder', 'AudioDecoder'] : []]);
 
+// ---- Files of a site ----
+
+const fileKit = () => {
+  // Entries know the number of their folder; the outermost one is 0. The contents lie apart.
+  const wait = q => new Promise((ok, no) => { q.onsuccess = () => ok(q.result); q.onerror = () => no(q.error); }), no = (m, name) => { throw new DOMException(m, name); };
+  let base = null; const opened = () => base || (base = new Promise((ok, bad) => {
+    const q = indexedDB.open('\0files', 1); q.onerror = () => { base = null; bad(q.error); }; q.onsuccess = () => ok(q.result);
+    q.onupgradeneeded = () => { const e = q.result.createObjectStore('entries', { autoIncrement: true }); e.createIndex('in', 'p'); e.createIndex('name', ['p', 'n'], { unique: true }); q.result.createObjectStore('bodies'); };
+  }));
+  const change = async (mode, f) => { const t = (await opened()).transaction(['entries', 'bodies'], mode), over = new Promise((ok, bad) => { t.oncomplete = ok; t.onabort = () => bad(t.error || new DOMException('The operation was aborted.', 'AbortError')); }); quiet(over); let x; try { x = await f(t.objectStore('entries'), t.objectStore('bodies')); } catch (e) { try { t.abort(); } catch {} throw e; } if (mode === 'readwrite') await over; return x; };
+  const GONE = 'A requested file or directory could not be found at the time an operation was processed.', OTHER = 'The path supplied exists, but was not an entry of requested type.', BUSY = 'Access Handles cannot be created if there is another open Access Handle or Writable stream associated with the same file.';
+  const there = async (entries, h) => h[S].id === 0 ? { k: 'directory' } : await wait(entries.get(h[S].id)) || no(GONE, 'NotFoundError');
+  const nameOf = (n, to) => { n = String(n); if (!n || n === '.' || n === '..' || /[/\\]/.test(n)) throw new TypeError(`${to}: Name is not allowed.`); return n; };
+  const drop = async (entries, bodies, id) => { for (const k of await wait(entries.index('in').getAllKeys(id))) await drop(entries, bodies, k); if (!$.fileLock(id, true)) no('An attempt was made to modify an object where modifications are not allowed.', 'NoModificationAllowedError'); $.fileUnlock(id, true); entries.delete(id); bodies.delete(id); };
+  const remove = async (id, recursive) => change('readwrite', async (entries, bodies) => { if (id === 0) { for (const k of await wait(entries.index('in').getAllKeys(0))) await drop(entries, bodies, k); return; } if (!recursive && await wait(entries.index('in').count(id))) no('The object can not be modified in this way.', 'InvalidModificationError'); await drop(entries, bodies, id); });
+  const KINDS = { txt: 'text/plain', html: 'text/html', htm: 'text/html', css: 'text/css', js: 'text/javascript', mjs: 'text/javascript', json: 'application/json', xml: 'text/xml', csv: 'text/csv', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml', pdf: 'application/pdf', zip: 'application/zip', mp3: 'audio/mpeg', mp4: 'video/mp4', webm: 'video/webm', wasm: 'application/wasm' };
+
+  class FileSystemHandle {
+    constructor(k = undefined, v) { if (k !== S) illegal(); hidden(this, S, v); }
+    get kind() { return this[S].kind; } get name() { return this[S].name; }
+    async isSameEntry(o) { need(arguments, 1); if (!(o instanceof FileSystemHandle)) throw new TypeError("Failed to execute 'isSameEntry' on 'FileSystemHandle': parameter 1 is not of type 'FileSystemHandle'."); return this[S].id === o[S].id; }
+    async queryPermission() { return 'granted'; } async requestPermission() { return 'granted'; }
+    async remove(o = {}) { await change('readonly', entries => there(entries, this)); await remove(this[S].id, !!(o && o.recursive)); }
+  }
+  const handleOf = (id, e) => new (e.k === 'file' ? FileSystemFileHandle : FileSystemDirectoryHandle)(S, { id, kind: e.k, name: e.n });
+  const dataOf = h => change('readonly', async (entries, bodies) => { const e = await there(entries, h), b = await wait(bodies.get(h[S].id)); return [e, new Uint8Array(b || 0)]; });
+  // New contents of a file; its time is that of the writing.
+  const keep = (id, data) => { data = data.slice(); return change('readwrite', async (entries, bodies) => { const e = await wait(entries.get(id)); if (!e) no(GONE, 'NotFoundError'); e.t = Date.now(); entries.put(e, id); bodies.put(data.buffer, id); }); };
+  // Bytes that grow without being copied each time.
+  class Room {
+    constructor(b) { this.all = b.slice(); this.size = b.length; }
+    get data() { return this.all.subarray(0, this.size); }
+    cut(n) { if (n > this.all.length) { const b = new Uint8Array(Math.max(n, this.all.length * 2)); b.set(this.data); this.all = b; } else if (n < this.size) this.all.fill(0, n, this.size); this.size = n; }
+    put(b, at) { if (at + b.length > this.size) this.cut(at + b.length); this.all.set(b, at); }
+  }
+
+  class FileSystemFileHandle extends FileSystemHandle {
+    async move(to, name = undefined) {
+      need(arguments, 1); const what = "Failed to execute 'move' on 'FileSystemFileHandle'", isFolder = to instanceof FileSystemDirectoryHandle; if (!isFolder) name = to; if (name !== undefined) name = nameOf(name, what); const s = this[S];
+      if (!$.fileLock(s.id, true)) no(BUSY, 'NoModificationAllowedError');
+      try { await change('readwrite', async (entries, bodies) => { const e = await there(entries, this); if (isFolder) { await there(entries, to); e.p = to[S].id; } e.n = name === undefined ? e.n : name; const old = await wait(entries.index('name').getKey([e.p, e.n])); if (old !== undefined && old !== s.id) { if ((await wait(entries.get(old))).k !== 'file') no(OTHER, 'TypeMismatchError'); await drop(entries, bodies, old); } await wait(entries.put(e, s.id)); s.name = e.n; }); } finally { $.fileUnlock(s.id, true); }
+    }
+    async getFile() { await LEAVING.get(this[S].id); const [e, b] = await dataOf(this); return new File([b], e.n, { lastModified: e.t, type: KINDS[(/\.([^.]+)$/.exec(e.n) || [])[1]?.toLowerCase()] || '' }); }
+    async createWritable(o = {}) {
+      const { id } = this[S], alone = !!o && o.mode === 'exclusive'; const [, b] = await dataOf(this); if (!$.fileLock(id, alone)) no(BUSY, 'NoModificationAllowedError');
+      const s = { room: new Room(o && o.keepExistingData ? b : new Uint8Array(0)), at: 0 }, free = () => { if (s.room) { s.room = null; $.fileUnlock(id, alone); } }, number = (v, what) => { if (v === undefined || v === null) no(`Invalid params passed. ${what}`, 'SyntaxError'); return Math.max(0, Math.trunc(+v)); };
+      const write = async c => {
+        const raw = typeof c === 'string' || c instanceof Blob || view(c); if (!raw) { if (!c || typeof c !== 'object') throw new TypeError("Failed to execute 'write' on 'UnderlyingSinkBase': The provided value is not of type '(ArrayBuffer or ArrayBufferView or Blob or USVString or WriteParams)'."); if (c.type === 'seek') { s.at = number(c.position, 'seek requires a position argument'); return; } if (c.type === 'truncate') { const n = number(c.size, 'truncate requires a size argument'); s.room.cut(n); s.at = Math.min(s.at, n); return; } if (c.type !== 'write') throw new TypeError(`Failed to execute 'write' on 'UnderlyingSinkBase': Failed to read the 'type' property from 'WriteParams': The provided value '${c.type}' is not a valid enum value of type WriteCommandType.`); if (c.data === undefined || c.data === null) no('Invalid params passed. write requires a data argument', 'SyntaxError'); if (c.position !== undefined && c.position !== null) s.at = number(c.position); c = c.data; }
+        const b = c instanceof Blob ? new Uint8Array(await c.arrayBuffer()) : view(c) || new TextEncoder().encode(String(c)); s.room.put(b, s.at); s.at += b.length;
+      };
+      // After an error nobody closes it.
+      return new FileSystemWritableFileStream(S, { async write(c) { try { await write(c); } catch (e) { free(); throw e; } }, async close() { try { await keep(id, s.room.data); } finally { free(); } }, abort() { free(); } }, alone ? 'exclusive' : 'siloed');
+    }
+  }
+  class FileSystemWritableFileStream extends WritableStream {
+    constructor(k = undefined, sink, mode) { if (k !== S) illegal(); super(sink); hidden(this, S, mode); }
+    get mode() { return this[S]; }
+    async write(data) { need(arguments, 1); const w = this.getWriter(); try { await w.write(data); } finally { w.releaseLock(); } }
+    async seek(position) { need(arguments, 1); return this.write({ type: 'seek', position }); }
+    async truncate(size) { need(arguments, 1); return this.write({ type: 'truncate', size }); }
+  }
+  class FileSystemDirectoryHandle extends FileSystemHandle {
+    async #get(name, o, kind, to) {
+      name = nameOf(name, `Failed to execute '${to}' on 'FileSystemDirectoryHandle'`); const p = this[S].id, create = !!(o && o.create);
+      return change(create ? 'readwrite' : 'readonly', async (entries, bodies) => { await there(entries, this); const id = await wait(entries.index('name').getKey([p, name])); if (id !== undefined) { const e = await wait(entries.get(id)); if (e.k !== kind) no(OTHER, 'TypeMismatchError'); return handleOf(id, e); } if (!create) no(GONE, 'NotFoundError'); const e = { p, n: name, k: kind, t: Date.now() }, n = await wait(entries.add(e)); if (kind === 'file') bodies.put(new ArrayBuffer(0), n); return handleOf(n, e); });
+    }
+    async getFileHandle(name, o = undefined) { need(arguments, 1); return this.#get(name, o, 'file', 'getFileHandle'); }
+    async getDirectoryHandle(name, o = undefined) { need(arguments, 1); return this.#get(name, o, 'directory', 'getDirectoryHandle'); }
+    async removeEntry(name, o = undefined) { need(arguments, 1); name = nameOf(name, "Failed to execute 'removeEntry' on 'FileSystemDirectoryHandle'"); const id = await change('readonly', async entries => { await there(entries, this); return wait(entries.index('name').getKey([this[S].id, name])); }); if (id === undefined) no(GONE, 'NotFoundError'); await remove(id, !!(o && o.recursive)); }
+    async resolve(h) { need(arguments, 1); if (!(h instanceof FileSystemHandle)) throw new TypeError("Failed to execute 'resolve' on 'FileSystemDirectoryHandle': parameter 1 is not of type 'FileSystemHandle'."); return change('readonly', async entries => { const way = []; for (let id = h[S].id; id !== this[S].id;) { const e = id && await wait(entries.get(id)); if (!e) return null; way.unshift(e.n); id = e.p; } return way; }); }
+    entries() { return walk(this, h => [h.name, h]); } keys() { return walk(this, h => h.name); } values() { return walk(this, h => h); }
+  }
+  const walk = (dir, f) => { let all = null, i = 0; const it = Object.create(WALK); hidden(it, S, async () => { all ||= await change('readonly', async entries => { await there(entries, dir); const index = entries.index('in'), id = dir[S].id, [k, v] = await Promise.all([wait(index.getAllKeys(id)), wait(index.getAll(id))]); return k.map((k, i) => handleOf(k, v[i])).sort((a, b) => a.name < b.name ? -1 : 1); }); return i < all.length ? { value: f(all[i++]), done: false } : { value: undefined, done: true }; }); return it; };
+  const WALK = Object.create(Object.getPrototypeOf(Object.getPrototypeOf((async function* () {}).prototype)), { next: { value: function next() { return this[S](); }, writable: true, enumerable: true, configurable: true } }); hidden(WALK, Symbol.toStringTag, 'FileSystemDirectoryHandle AsyncIterator');
+  hidden(FileSystemDirectoryHandle.prototype, Symbol.asyncIterator, FileSystemDirectoryHandle.prototype.entries);
+
+  const own = {}; if ($.worker && !$.worker[3] && !$.worker[4]) {
+    // Everything happens at once in memory, and is written when it is flushed.
+    class FileSystemSyncAccessHandle {
+      constructor(k = undefined, v) { if (k !== S) illegal(); hidden(this, S, v); }
+      #open(to) { const s = this[S]; if (!s.open) no(`Failed to execute '${to}' on 'FileSystemSyncAccessHandle': The access handle was already closed.`, 'InvalidStateError'); return s; }
+      read(b, o = undefined) { need(arguments, 1); const s = this.#open('read'), to = view(b), at = o && o.at !== undefined ? +o.at : s.at, part = s.room.data.subarray(at, at + to.length); to.set(part); s.at = at + part.length; return part.length; }
+      write(b, o = undefined) { need(arguments, 1); const s = this.#open('write'), from = view(b), at = o && o.at !== undefined ? +o.at : s.at; s.room.put(from, at); s.at = at + from.length; s.isNew = true; return from.length; }
+      getSize() { return this.#open('getSize').room.size; } truncate(n) { need(arguments, 1); const s = this.#open('truncate'); n = Math.max(0, Math.trunc(+n)); s.room.cut(n); s.at = Math.min(s.at, n); s.isNew = true; }
+      flush() { const s = this.#open('flush'); if (s.isNew) { s.isNew = false; s.over = keep(s.id, s.room.data).catch(report); } }
+      // The next one may be opened right away, but only sees what was written.
+      close() { const s = this[S]; if (!s.open) return; this.flush(); s.open = false; s.room = null; const over = s.over.then(() => { LEAVING.delete(s.id); $.fileUnlock(s.id, true); }); LEAVING.set(s.id, over); }
+    }
+    tagged(FileSystemSyncAccessHandle); own.FileSystemSyncAccessHandle = FileSystemSyncAccessHandle;
+    FileSystemFileHandle.prototype.createSyncAccessHandle = { async createSyncAccessHandle() {
+      const { id } = this[S]; await LEAVING.get(id); if (!$.fileLock(id, true)) no(BUSY, 'NoModificationAllowedError');
+      try { const [, b] = await dataOf(this); return new FileSystemSyncAccessHandle(S, { id, open: true, room: new Room(b), at: 0, isNew: false, over: Promise.resolve() }); } catch (e) { $.fileUnlock(id, true); throw e; }
+    } }.createSyncAccessHandle;
+  }
+  const LEAVING = new Map();
+  [FileSystemHandle, FileSystemFileHandle, FileSystemDirectoryHandle, FileSystemWritableFileStream].forEach(c => tagged(c));
+  return { FileSystemHandle, FileSystemFileHandle, FileSystemDirectoryHandle, FileSystemWritableFileStream, ...own, open: async () => { try { await opened(); } catch { no('Security error when calling GetDirectory', 'SecurityError'); } return new FileSystemDirectoryHandle(S, { id: 0, kind: 'directory', name: '' }); }, pack: v => v instanceof FileSystemHandle ? [v[S].id, v[S].kind, v[S].name] : null, unpack: ([id, k, n]) => handleOf(id, { k, n }) };
+};
+const files = onDemand(fileKit, $.secure ? ['FileSystemHandle', 'FileSystemFileHandle', 'FileSystemDirectoryHandle', 'FileSystemWritableFileStream', ...$.worker && !$.worker[3] && !$.worker[4] ? ['FileSystemSyncAccessHandle'] : []] : []);
+if ($.secure) Object.defineProperty(navigator.storage, 'getDirectory', { value: { getDirectory() { return files('open')(); } }.getDirectory, writable: true, enumerable: true, configurable: true });
+
 // ---- Patterns for addresses ----
 
 const patternKit = () => {
@@ -6951,7 +7054,7 @@ for (const o of [navigator, screen]) {
 }
 if ($.worker) {
   // A worker has no document. What scripts may see of the rest is listed here.
-  const keep = new Set('EncodedVideoChunk EncodedAudioChunk VideoColorSpace VideoFrame AudioData VideoDecoder AudioDecoder WebGLRenderingContext WebGLObject WebGLBuffer WebGLFramebuffer WebGLProgram WebGLRenderbuffer WebGLShader WebGLTexture WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory trustedTypes URLPattern Intl CryptoKey SubtleCrypto Cache CacheStorage caches ServiceWorker NavigationPreloadManager ServiceWorkerRegistration ServiceWorkerContainer AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' '));
+  const keep = new Set('FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream FileSystemSyncAccessHandle EncodedVideoChunk EncodedAudioChunk VideoColorSpace VideoFrame AudioData VideoDecoder AudioDecoder WebGLRenderingContext WebGLObject WebGLBuffer WebGLFramebuffer WebGLProgram WebGLRenderbuffer WebGLShader WebGLTexture WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory trustedTypes URLPattern Intl CryptoKey SubtleCrypto Cache CacheStorage caches ServiceWorker NavigationPreloadManager ServiceWorkerRegistration ServiceWorkerContainer AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' '));
   for (const k of Object.getOwnPropertyNames(window)) if (!$.before.has(k) && !keep.has(k) && !k.startsWith('IDB')) delete window[k];
   class WorkerGlobalScope extends EventTarget { constructor() { super(); illegal(); } }
   class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}
