@@ -6,9 +6,10 @@
 
 use crate::css::color::Color;
 use crate::css::effects::{Filter, Shadow, Transform};
-use crate::css::motion::{Direction, Easing, Keyframes, Timing, covers};
+use crate::css::motion::{By, Direction, Easing, Keyframes, Timing, covers};
 use crate::css::property::{LineHeight, Size, parse_declaration};
 use crate::css::selector::Pseudo;
+use crate::css::timeline::{Axis, Edge, Inset};
 use crate::css::values::{Calc, Lp, UnitContext};
 use crate::dom::NodeId;
 use crate::style::ComputedStyle;
@@ -424,6 +425,19 @@ struct Running {
     seen: (Phase, f64),
     /// Nothing will happen any more.
     done: bool,
+    /// Something else than time moves it.
+    by: Option<Driver>,
+    /// Its timeline does not go anywhere at the moment.
+    idle: bool,
+}
+
+/// What moves an animation instead of time.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Driver {
+    /// As a style says it, seen from the element.
+    Css(By),
+    /// The box that is scrolled, or the element that comes into view.
+    Script { node: NodeId, view: Option<Inset>, axis: Axis, from: Edge, to: Edge },
 }
 
 /// Something scripts may want to hear about.
@@ -449,9 +463,15 @@ pub struct Animator {
     notices: Vec<Notice>,
 }
 
+/// The length of an animation that takes what its timeline gives.
+const USUAL: f64 = 1000.0;
+
 impl Running {
     fn length(&self) -> f64 {
-        if self.timing.duration <= 0.0 || self.timing.count <= 0.0 {
+        if self.timing.duration <= 0.0 && self.by.is_some() && self.timing.count > 0.0 {
+            // Without a word about it, all of the timeline.
+            USUAL * f64::from(self.timing.count)
+        } else if self.timing.duration <= 0.0 || self.timing.count <= 0.0 {
             0.0
         } else {
             f64::from(self.timing.duration) * f64::from(self.timing.count)
@@ -474,8 +494,12 @@ impl Running {
     /// The phase, the number of the repetition, and how far that is before
     /// easing. `None` when there is no effect.
     fn progress(&self, now: f64) -> (Phase, f64, Option<f32>) {
+        if self.idle {
+            return (Phase::Before, 0.0, None);
+        }
         let local = self.local(now) - f64::from(self.timing.delay);
-        let (length, duration) = (self.length(), f64::from(self.timing.duration.max(0.0)));
+        let own = f64::from(self.timing.duration.max(0.0));
+        let (length, duration) = (self.length(), if own == 0.0 && self.by.is_some() { USUAL } else { own });
         let start = f64::from(self.timing.start.max(0.0));
         let count = f64::from(self.timing.count.max(0.0));
         let backwards = self.rate < 0.0;
@@ -514,7 +538,7 @@ impl Running {
 
     /// Whether time changes anything about it.
     fn is_moving(&self) -> bool {
-        self.hold.is_none() && !self.done
+        self.hold.is_none() && !self.done && self.by.is_none()
     }
 
     /// Computes the keyframes for an element.
@@ -543,6 +567,17 @@ impl Running {
         let done = |n: &str| FIELDS.iter().any(|f| covers(n, f.name));
         let others = self.points.iter().any(|p| p.names.iter().any(|n| !done(n)));
         self.fields = (FIELDS.iter().filter_map(points).collect(), others);
+    }
+
+    /// Bits of `ComputedStyle::contexts`: as long as something of these is
+    /// animated the element lies in a layer of its own, whatever its value is.
+    fn layer(&self) -> u16 {
+        const CONTAINS: [&str; 5] = ["transform", "translate", "rotate", "scale", "filter"];
+        let own = |names: &[&str]| match self.origin {
+            Origin::Transition(f) => names.contains(&FIELDS[f].name),
+            _ => self.points.iter().any(|p| p.names.iter().any(|n| names.contains(&&**n))),
+        };
+        if own(&CONTAINS) { 3 << 10 } else { u16::from(own(&["opacity"])) << 10 }
     }
 
     /// Puts what it does on top of a style. Returns whether children may see
@@ -644,7 +679,9 @@ impl Animator {
         for r in self.all.get_mut(&key)? {
             r.prepare(base, parent, u);
             if r.progress(self.now).2.is_some() {
-                inherits |= r.apply(out.get_or_insert_with(|| Style::clone(base)), self.now);
+                let out = out.get_or_insert_with(|| Style::clone(base));
+                inherits |= r.apply(out, self.now);
+                out.contexts |= r.layer();
             } else {
                 inherits |= !matches!(r.origin, Origin::Transition(f) if !FIELDS[f].inherits) && r.done;
             }
@@ -690,8 +727,14 @@ impl Animator {
                     rate: 1.0,
                     seen: (Phase::Before, 0.0),
                     done: false,
+                    by: None,
+                    idle: false,
                 },
             };
+            let by = motion.and_then(|m| m.by(name)).map(Driver::Css);
+            if r.by != by {
+                (r.idle, r.hold, r.start, r.by) = (by.is_some(), None, None, by);
+            }
             if r.timing != *timing {
                 (r.timing, r.done) = (timing.clone(), false);
             }
@@ -700,6 +743,7 @@ impl Animator {
             }
             r.easing = easing;
             match (paused, r.hold) {
+                _ if r.by.is_some() => {}
                 (true, None) => r.hold = Some(r.local(self.now)),
                 (false, Some(at)) => {
                     r.hold = None;
@@ -787,6 +831,8 @@ impl Animator {
                 rate: 1.0,
                 seen: (Phase::Before, 0.0),
                 done: false,
+                by: None,
+                idle: false,
             };
             self.notice(key, "transitionrun", &r);
             list.push(r);
@@ -900,6 +946,40 @@ impl Animator {
         std::mem::take(&mut self.notices)
     }
 
+    // ---- Moved by something else than time ----
+
+    /// Those that wait for [`drive`](Self::drive).
+    pub fn driven(&self) -> Vec<(u64, Key, Driver)> {
+        let own = |(k, l): (&Key, &Vec<Running>)| {
+            l.iter().filter_map(|r| Some((r.id, *k, r.by.clone()?))).collect::<Vec<_>>()
+        };
+        self.all.iter().flat_map(own).collect()
+    }
+
+    /// How far it is on its timeline: 0 at the beginning, 1 at the end; nothing
+    /// if that leads nowhere. Returns the element if it looks different now.
+    pub fn drive(&mut self, id: u64, at: Option<f64>) -> Option<Key> {
+        let (key, r) = self.find(id)?;
+        let end = r.end();
+        // The very end still belongs to it.
+        let place = at.filter(|_| end.is_finite()).map(|p| if p == 1.0 { end * (1.0 - 1e-9) } else { p * end });
+        if r.hold == place && r.idle == place.is_none() {
+            return None;
+        }
+        (r.hold, r.idle) = (place, place.is_none());
+        Some(key)
+    }
+
+    pub fn set_driver(&mut self, id: u64, by: Option<Driver>) {
+        if let Some((_, r)) = self.find(id) {
+            (r.idle, r.hold, r.start, r.by) = (by.is_some(), None, None, by);
+        }
+    }
+
+    pub fn driver(&mut self, id: u64) -> Option<Driver> {
+        self.find(id)?.1.by.clone()
+    }
+
     // ---- For scripts ----
 
     pub fn start(&mut self, key: Key, frames: Keyframes, timing: Timing) -> u64 {
@@ -918,6 +998,8 @@ impl Animator {
             rate: 1.0,
             seen: (Phase::Before, 0.0),
             done: false,
+            by: None,
+            idle: false,
         };
         let list = self.all.entry(key).or_default();
         let at = list.iter().position(|r| matches!(r.origin, Origin::Transition(_))).unwrap_or(list.len());
@@ -933,6 +1015,11 @@ impl Animator {
     pub fn state(&mut self, id: u64) -> Option<(f64, &'static str)> {
         let now = self.now;
         let (_, r) = self.find(id)?;
+        if r.by.is_some() {
+            // In percent, or nothing.
+            let place = r.hold.filter(|_| !r.idle).map_or(f64::NAN, |h| h / r.end() * 100.0);
+            return Some((place, "running"));
+        }
         let state = match (r.hold, r.done) {
             (_, true) => "finished",
             (Some(_), _) => "paused",

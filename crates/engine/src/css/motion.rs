@@ -1,6 +1,8 @@
 //! Values of `animation` and `transition`.
 
 use super::syntax::{Cv, split_commas, words};
+use super::timeline::{self, Axis, Edge, Inset, Scroller, Timeline};
+use super::values::UnitContext;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -214,6 +216,49 @@ pub enum MotionPart {
     ChangeDurations(Vec<f32>),
     ChangeDelays(Vec<f32>),
     ChangeEasings(Vec<Easing>),
+    Timelines(Vec<Timeline>),
+    /// Where they begin on the timeline, and where they end.
+    Ranges(Option<Vec<Edge>>, Option<Vec<Edge>>),
+    /// Names of timelines for others: by scrolling, or by being in view.
+    Offered(bool, Vec<Box<str>>),
+    OfferedAxes(bool, Vec<Axis>),
+    OfferedInsets(Vec<Inset>),
+}
+
+impl MotionPart {
+    /// Without units that depend on the element.
+    pub fn absolute(self, u: &UnitContext) -> MotionPart {
+        let edges = |l: Option<Vec<Edge>>| {
+            let one = |e: Edge| Edge { at: e.at.map(|c| c.absolute(u)), ..e };
+            l.map(|l| l.into_iter().map(one).collect())
+        };
+        let inset = |i: Inset| i.map(|c| c.map(|c| c.absolute(u)));
+        match self {
+            MotionPart::Ranges(a, b) => MotionPart::Ranges(edges(a), edges(b)),
+            MotionPart::OfferedInsets(l) => MotionPart::OfferedInsets(l.into_iter().map(inset).collect()),
+            MotionPart::Timelines(l) => MotionPart::Timelines(
+                l.into_iter()
+                    .map(|t| if let Timeline::View(a, i) = t { Timeline::View(a, inset(i)) } else { t })
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+}
+
+/// What moves an animation instead of time, and between which places.
+#[derive(Clone, Debug, PartialEq)]
+pub struct By {
+    pub timeline: Timeline,
+    pub from: Edge,
+    pub to: Edge,
+}
+
+/// A timeline that an element has for others.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Offer {
+    Scroll(Axis),
+    View(Axis, Inset),
 }
 
 /// Computed values. Shorter lists repeat.
@@ -231,6 +276,13 @@ pub struct Motion {
     change_durations: Vec<f32>,
     change_delays: Vec<f32>,
     change_easings: Vec<Easing>,
+    timelines: Vec<Timeline>,
+    starts: Vec<Edge>,
+    ends: Vec<Edge>,
+    /// Names, those by scrolling first.
+    offered: [Vec<Box<str>>; 2],
+    offered_axes: [Vec<Axis>; 2],
+    offered_insets: Vec<Inset>,
 }
 
 fn pick<T: Clone>(list: &[T], i: usize) -> Option<T> {
@@ -238,6 +290,7 @@ fn pick<T: Clone>(list: &[T], i: usize) -> Option<T> {
 }
 
 impl Motion {
+    /// The part has no units any more, see [`MotionPart::absolute`].
     pub fn apply(&mut self, part: &MotionPart) {
         match part.clone() {
             MotionPart::Names(v) => self.names = v,
@@ -252,6 +305,14 @@ impl Motion {
             MotionPart::ChangeDurations(v) => self.change_durations = v,
             MotionPart::ChangeDelays(v) => self.change_delays = v,
             MotionPart::ChangeEasings(v) => self.change_easings = v,
+            MotionPart::Timelines(v) => self.timelines = v,
+            MotionPart::Ranges(a, b) => {
+                self.starts = a.unwrap_or_else(|| std::mem::take(&mut self.starts));
+                self.ends = b.unwrap_or_else(|| std::mem::take(&mut self.ends));
+            }
+            MotionPart::Offered(view, v) => self.offered[usize::from(view)] = v,
+            MotionPart::OfferedAxes(view, v) => self.offered_axes[usize::from(view)] = v,
+            MotionPart::OfferedInsets(v) => self.offered_insets = v,
         }
     }
 
@@ -268,6 +329,24 @@ impl Motion {
             };
             (&**n, t, pick(&self.paused, i).unwrap_or(false))
         })
+    }
+
+    /// What moves that animation, if it is not time.
+    pub fn by(&self, name: &str) -> Option<By> {
+        let i = self.names.iter().position(|n| &**n == name)?;
+        let timeline = pick(&self.timelines, i).filter(|t| *t != Timeline::Auto)?;
+        let edge = |l: &[Edge]| pick(l, i).unwrap_or_default();
+        Some(By { timeline, from: edge(&self.starts), to: edge(&self.ends) })
+    }
+
+    /// The timeline with this name that the element has for others.
+    pub fn offer(&self, name: &str) -> Option<Offer> {
+        let at = |k: usize| {
+            let i = self.offered[k].iter().rposition(|n| &**n == name)?;
+            Some((i, pick(&self.offered_axes[k], i).unwrap_or_default()))
+        };
+        let view = || at(1).map(|(i, a)| Offer::View(a, pick(&self.offered_insets, i).unwrap_or_default()));
+        view().or_else(|| at(0).map(|(_, a)| Offer::Scroll(a)))
     }
 
     /// How a CSS animation goes from one keyframe to the next.
@@ -318,6 +397,27 @@ impl Motion {
                 list(&self.counts, "1", |n| if n.is_finite() { n.to_string() } else { "infinite".into() })
             }
             "animation-play-state" => list(&self.paused, "running", |p| if *p { "paused" } else { "running" }.into()),
+            "animation-timeline" => list(&self.timelines, "auto", |t| match t {
+                Timeline::Auto => "auto".into(),
+                Timeline::None => "none".into(),
+                Timeline::Named(n) => n.to_string(),
+                Timeline::Scroll(s, a) => {
+                    let who = match s {
+                        Scroller::Nearest => "",
+                        Scroller::Root => "root",
+                        Scroller::Itself => "self",
+                    };
+                    let axis = if *a == Axis::Block { "" } else { a.name() };
+                    format!("scroll({})", [who, axis].join(" ").trim())
+                }
+                Timeline::View(a, _) => format!("view({})", if *a == Axis::Block { "" } else { a.name() }),
+            }),
+            "scroll-timeline-name" | "view-timeline-name" => {
+                list(&self.offered[usize::from(name.starts_with('v'))], "none", |n| n.to_string())
+            }
+            "scroll-timeline-axis" | "view-timeline-axis" => {
+                list(&self.offered_axes[usize::from(name.starts_with('v'))], "block", |a| a.name().into())
+            }
             "transition-property" => list(&self.properties, "all", |n| n.to_string()),
             "transition-duration" => list(&self.change_durations, "0s", time),
             "transition-delay" => list(&self.change_delays, "0s", time),
@@ -403,7 +503,40 @@ pub fn parse(property: &str, v: &[Cv]) -> Option<Vec<MotionPart>> {
         split_commas(v).map(|p| if let [one] = words(p)[..] { f(one) } else { None }).collect()
     }
     use MotionPart as P;
+    let dashed = |v: &Cv| name(v).filter(|n| n.starts_with("--") || &**n == "none");
+    let axis = |v: &Cv| Axis::parse(v.ident()?);
+    let is_view = property.starts_with("view-");
     let one = match property {
+        "animation-timeline" => P::Timelines(timeline::timelines(v)?),
+        "animation-range-start" => P::Ranges(Some(timeline::edges(v, false)?), None),
+        "animation-range-end" => P::Ranges(None, Some(timeline::edges(v, true)?)),
+        "animation-range" => {
+            let (a, b) = timeline::ranges(v)?;
+            P::Ranges(Some(a), Some(b))
+        }
+        "scroll-timeline-name" | "view-timeline-name" => P::Offered(is_view, each(v, dashed)?),
+        "scroll-timeline-axis" | "view-timeline-axis" => P::OfferedAxes(is_view, each(v, axis)?),
+        "view-timeline-inset" => P::OfferedInsets(timeline::insets(v)?),
+        "scroll-timeline" | "view-timeline" => {
+            let (mut names, mut axes, mut insets) = (vec![], vec![], vec![]);
+            for part in split_commas(v) {
+                let l = words(part);
+                names.push(dashed(l.first()?)?);
+                let (own, rest) = match l.get(1).and_then(|w| axis(w)) {
+                    Some(a) => (a, &l[2..]),
+                    None => (Axis::Block, &l[1..]),
+                };
+                axes.push(own);
+                if !rest.is_empty() && !is_view {
+                    return None;
+                }
+                let rest: Vec<Cv> = rest.iter().flat_map(|c| [(*c).clone(), Cv::Space]).collect();
+                insets.push(if rest.is_empty() { Inset::default() } else { timeline::insets(&rest)?.pop()? });
+            }
+            let mut all = vec![P::Offered(is_view, names), P::OfferedAxes(is_view, axes)];
+            all.extend(is_view.then_some(P::OfferedInsets(insets)));
+            return Some(all);
+        }
         "animation-name" => P::Names(each(v, name)?),
         "animation-duration" => P::Durations(each(v, |v| if v.is("auto") { Some(0.0) } else { time(v) })?),
         "animation-delay" => P::Delays(each(v, time)?),
@@ -482,6 +615,8 @@ pub fn parse(property: &str, v: &[Cv]) -> Option<Vec<MotionPart>> {
                 P::Directions(ways),
                 P::Fills(fills),
                 P::Paused(stops),
+                P::Timelines(Vec::new()),
+                P::Ranges(Some(Vec::new()), Some(Vec::new())),
             ]);
         }
         _ => return None,

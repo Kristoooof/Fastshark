@@ -1,0 +1,13 @@
+scroll = [0,0.25,1,"scroll()"]
+view = [0,0,0.5,1,1]
+ranges = [["entry",0.2,0.5,1,1],["exit",0,0,0.2,0.6],["contain",0,0,1,1],["cover 25% cover 75%",0,0,0.7,1],["entry-crossing 0% exit-crossing 100%",0.1,0.25,0.6,0.8],["entry 50px exit 50%",0,0,0.7,1]]
+an inset = [0.07,0.43,0.79,0.22]
+names = [0.25,"--one",1]
+a name of its own = [0.5,"--t"]
+nothing to scroll = [1,1]
+from scripts = ["ScrollTimeline","block",true,"25percent","25percent",0.25,true,"running","ViewTimeline",true,true,"block","300px","500px",0.5,"25percent","entry","0percent","contain"]
+of a style = ["CSSAnimation","ScrollTimeline",true,"50percent","ViewTimeline"]
+what is valid = [true,false,true,false,true,true,false,true,true,false,true]
+errors = ["TypeError","TypeError","TypeError",true,"TypeError","TypeError","TypeError"]
+members = ["axis,constructor,source","constructor,endOffset,startOffset,subject"]
+done = "undefined"

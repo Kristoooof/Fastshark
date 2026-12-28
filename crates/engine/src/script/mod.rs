@@ -1507,6 +1507,16 @@ impl World {
         }
     }
 
+    /// Shows what has moved.
+    fn went_on(&mut self, moved: Vec<crate::motion::Key>) {
+        if !moved.is_empty() && !self.advance(&moved) {
+            self.touched.extend(moved.iter().map(|k| k.0));
+            self.dirty.moving.extend(moved);
+            (self.styles, self.view, self.boxes) = (None, None, None);
+            self.shown = false;
+        }
+    }
+
     /// Shows what is animated a bit later, if nothing else has happened and it
     /// only looks different. Everything else takes a layout.
     fn advance(&mut self, moved: &[crate::motion::Key]) -> bool {
@@ -2013,12 +2023,7 @@ fn animate(vm: &mut Vm, time: f64) {
         return;
     }
     let moved = w.animator.tick(time);
-    if !moved.is_empty() && !w.advance(&moved) {
-        w.touched.extend(moved.iter().map(|k| k.0));
-        w.dirty.moving.extend(moved);
-        (w.styles, w.view, w.boxes) = (None, None, None);
-        w.shown = false;
-    }
+    w.went_on(moved);
     w.ticks.0 = w.ticks.0.wrapping_add(1);
     if w.ticks.1 || w.ticks.0.is_multiple_of(32) {
         w.ticks.1 = w.is_motion_unseen();
@@ -2101,6 +2106,7 @@ fn frame(vm: &mut Vm) {
             }
         }
     });
+    world(vm).drive();
     world(vm).show();
     if world(vm).visible {
         frames::fit(vm);

@@ -10,6 +10,7 @@ pub mod property;
 pub mod selector;
 pub mod sheet;
 pub mod syntax;
+pub mod timeline;
 pub mod values;
 
 #[cfg(test)]

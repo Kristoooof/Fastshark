@@ -1027,3 +1027,8 @@ fn chosen_again() {
         setTimeout(() => { console.log(all()); onresize = () => setTimeout(() => { console.log(all()); console.log('finished'); }, 200); console.log('user size 400 300'); }, 200);</script>";
     assert_eq!(console(page), ["plain.avif 120,clear.avif 137", "clear.avif 120,clear.avif 69"]);
 }
+
+#[test]
+fn scroll_motion() {
+    compare("scroll_motion");
+}

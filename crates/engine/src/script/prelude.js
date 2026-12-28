@@ -1983,16 +1983,24 @@ const begin = a => {
   const s = a[S], e = s.effect; if (!e || !e.target) return;
   const t = e[S].times, frames = e[S].frames.map(f => { const all = []; for (const k in f) if (!['offset', 'easing', 'composite', 'computedOffset'].includes(k) && f[k] !== null && f[k] !== undefined) all.push(kebab(k), String(f[k])); return [f.offset, f.easing ? String(f.easing) : null, all]; });
   s.id = $.animate(e.target, e.pseudoElement, frames, [+t.delay, +t.endDelay, t.duration === 'auto' ? 0 : +t.duration, +t.iterations, +t.iterationStart], String(t.direction), String(t.fill), String(t.easing));
-  moving.set(s.id, a); if (s.rate !== 1) $.motion(s.id, 'rate', s.rate);
+  moving.set(s.id, a); if (s.rate !== 1) $.motion(s.id, 'rate', s.rate); drives(a);
 };
+// What moves an animation instead of time.
+const drives = a => { const s = a[S], t = s.timeline, by = t instanceof ScrollTimeline ? t[S] : null; if (!s.id || !by && !s.driven) return; s.driven = !!by; $.motionBy(s.id, by ? [by.node, by.view, by.axis, by.inset, s.from || 'normal', s.to || 'normal'] : null); };
+const rangeText = (v, what) => { if (v === undefined || v === null) return 'normal'; const t = typeof v === 'object' && 'rangeName' in v ? `${v.rangeName} ${v.offset === undefined ? '' : v.offset}`.trim() : String(v); if (!$.rangeFits(t, 'edge')) throw new TypeError(`Failed to set the '${what}' property on 'Animation': '${t}' is not a valid value.`); return t; };
+const edgeOf = t => { if (!t || t === 'normal') return 'normal'; const m = /^([a-z-]+)?\s*(.*)$/.exec(t); return { rangeName: m[1] || 'none', offset: m[2] ? CSSNumericValue.parse(m[2]) : CSS.percent(0) }; };
+const percent = v => v === null ? null : CSS.percent(v);
 const promise = () => { const p = {}; p.promise = new Promise((ok, no) => { p.ok = ok; p.no = no; }); p.promise.catch(() => {}); return p; };
 class Animation extends EventTarget {
   constructor(effect = null, timeline) { super(); this[S] = { effect, id: 0, rate: 1, state: 'idle', time: null, finished: promise(), timeline: timeline === undefined ? doc.timeline : timeline }; if (effect && effect[S]) effect[S].of = this; this.id = ''; this.replaceState = 'active'; }
   get effect() { return this[S].effect; } set effect(e) { const o = this[S]; if (o.id) this.cancel(); o.effect = e; if (e) e[S].of = this; }
-  get timeline() { return this[S].timeline; }
+  get timeline() { const s = this[S]; if (s.styled) { const d = $.motionDriver(s.id); if (d === null) return doc.timeline; if (!d) return null; const [view, node, axis] = d, o = s.timeline; if (o instanceof ScrollTimeline && o[S].node === node && o[S].view === view && o[S].axis === axis) return o; s.timeline = view ? new ViewTimeline({ subject: node, axis }) : new ScrollTimeline({ source: node, axis }); } return s.timeline; }
+  set timeline(t) { this[S].timeline = t; this[S].styled = false; drives(this); }
+  get rangeStart() { return edgeOf(this[S].from); } set rangeStart(v) { this[S].from = rangeText(v, 'rangeStart'); drives(this); }
+  get rangeEnd() { return edgeOf(this[S].to); } set rangeEnd(v) { this[S].to = rangeText(v, 'rangeEnd'); drives(this); }
   get ready() { return Promise.resolve(this); } get finished() { return this[S].finished.promise; } get pending() { return false; }
   get playState() { const s = this[S], r = s.id && $.motionState(s.id); return r ? r[1] : s.state; }
-  get currentTime() { const s = this[S], r = s.id && $.motionState(s.id); return r ? r[0] : s.time; }
+  get currentTime() { const s = this[S], r = s.id && $.motionState(s.id); return r ? r[2] ? percent(r[0]) : r[0] : s.time; }
   set currentTime(t) { const s = this[S]; if (t === null) return; if (!s.id) { begin(this); if (s.id) $.motion(s.id, 'pause', 0); } $.motion(s.id, 'time', +t); s.time = +t; }
   get startTime() { const t = this.currentTime; return t === null || this.playState !== 'running' ? null : doc.timeline.currentTime - t / this[S].rate; }
   set startTime(t) { if (t !== null) this.currentTime = (doc.timeline.currentTime - t) * this[S].rate; }
@@ -2029,19 +2037,34 @@ handlers(Animation.prototype, 'finish cancel remove');
 class CSSAnimation extends Animation {} class CSSTransition extends Animation {}
 const wrapMotion = (e, [id, kind, name]) => {
   let a = moving.get(id); if (a) return a;
-  a = new (kind === 'animation' ? CSSAnimation : CSSTransition)(null); Object.assign(a[S], { id, state: 'running' });
+  a = new (kind === 'animation' ? CSSAnimation : CSSTransition)(null); Object.assign(a[S], { id, state: 'running', styled: kind === 'animation' });
   Object.defineProperty(a, kind === 'animation' ? 'animationName' : 'transitionProperty', { value: name, enumerable: true });
   const effect = Object.create(KeyframeEffect.prototype); effect[S] = { frames: [], times: { ...TIMES }, of: a }; effect.target = e; effect.pseudoElement = null; a[S].effect = effect;
   moving.set(id, a); return a;
 };
-hidden(Element.prototype, 'animate', { animate(frames, options) { const a = new Animation(new KeyframeEffect(this, frames, options)); if (options && options.id) a.id = String(options.id); a.play(); return a; } }.animate);
+hidden(Element.prototype, 'animate', { animate(frames, options) { const o = options && typeof options === 'object' ? options : {}, a = new Animation(new KeyframeEffect(this, frames, options), o.timeline); if (o.rangeStart !== undefined) a[S].from = rangeText(o.rangeStart, 'rangeStart'); if (o.rangeEnd !== undefined) a[S].to = rangeText(o.rangeEnd, 'rangeEnd'); if (options && options.id) a.id = String(options.id); a.play(); return a; } }.animate);
 hidden(Element.prototype, 'getAnimations', { getAnimations(o) { const all = [this]; if (o && o.subtree) all.push(...this.querySelectorAll('*')); return all.flatMap(e => $.motions(e).map(m => wrapMotion(e, m))); } }.getAnimations);
 hidden(Document.prototype, 'getAnimations', { getAnimations() { return $.motions(null).map(m => wrapMotion(m[3], m)); } }.getAnimations);
 hidden(ShadowRoot.prototype, 'getAnimations', { getAnimations() { return [...this.querySelectorAll('*')].flatMap(e => $.motions(e).map(m => wrapMotion(e, m))); } }.getAnimations);
-class AnimationTimeline { constructor() { if (new.target === AnimationTimeline) illegal(AnimationTimeline); } get currentTime() { return performance.now(); } }
+class AnimationTimeline { constructor() { if (new.target === AnimationTimeline) illegal(AnimationTimeline); } get currentTime() { const s = this[S]; if (!s) return performance.now(); const p = s.node && $.timelineAt(s.node, s.view, s.axis, s.inset); return p ? CSS.percent(p[0] * 100) : null; } get duration() { return this[S] ? CSS.percent(100) : null; } }
 class DocumentTimeline extends AnimationTimeline {}
+class ScrollTimeline extends AnimationTimeline {
+  constructor(o = {}, k = undefined) {
+    super(); if (k === S) { this[S] = o; return; } const { source, axis = 'block' } = o || {}; if (source !== undefined && source !== null && !(source instanceof Element)) throw new TypeError("Failed to construct 'ScrollTimeline': Failed to read the 'source' property from 'ScrollTimelineOptions': Failed to convert value to 'Element'."); axisOnly(axis, 'ScrollTimeline'); this[S] = { node: source === undefined ? doc.scrollingElement : source, view: false, axis, inset: 'auto' };
+  }
+  get source() { return this[S].view ? scrollerOf(this[S].node) : this[S].node; } get axis() { return this[S].axis; }
+}
+const scrollerOf = e => { if (!e || !e.isConnected) return null; for (e = e.parentElement; e && e !== doc.body; e = e.parentElement) if (!/^((visible|clip) ?)*$/.test(getComputedStyle(e).overflow)) return e; return doc.scrollingElement; };
+const axisOnly = (a, name) => { if (!/^(block|inline|x|y)$/.test(a)) throw new TypeError(`Failed to construct '${name}': Failed to read the 'axis' property from '${name}Options': The provided value '${a}' is not a valid enum value of type ScrollAxis.`); };
+class ViewTimeline extends ScrollTimeline {
+  constructor(o) {
+    if (!arguments.length) throw new TypeError("Failed to construct 'ViewTimeline': 1 argument required, but only 0 present."); const { subject, axis = 'block', inset = 'auto' } = o || {}; if (subject === undefined) throw new TypeError("Failed to construct 'ViewTimeline': Missing subject in ViewTimelineOptions"); if (!(subject instanceof Element)) throw new TypeError("Failed to construct 'ViewTimeline': Failed to read the 'subject' property from 'ViewTimelineOptions': Failed to convert value to 'Element'."); axisOnly(axis, 'ViewTimeline'); const t = Array.isArray(inset) ? inset.join(' ') : String(inset); if (!$.rangeFits(t, 'inset')) throw new TypeError("Failed to construct 'ViewTimeline': Invalid inset"); super({ node: subject, view: true, axis, inset: t }, S);
+  }
+  get subject() { return this[S].node; }
+  #end(i) { const s = this[S], p = s.node && $.timelineAt(s.node, true, s.axis, s.inset); return p ? CSS.px(p[i]) : null; } get startOffset() { return this.#end(1); } get endOffset() { return this.#end(2); }
+}
 hidden(doc, 'timeline', new DocumentTimeline());
-[AnimationEffect, KeyframeEffect, Animation, CSSAnimation, CSSTransition, AnimationTimeline, DocumentTimeline].forEach(c => { tagged(c); expose(c); });
+[AnimationEffect, KeyframeEffect, Animation, CSSAnimation, CSSTransition, AnimationTimeline, DocumentTimeline, ScrollTimeline, ViewTimeline].forEach(c => { tagged(c); expose(c); });
 
 class XMLDocument extends Document { constructor() { illegal(); } }
 const nothing = v => v === null || v === undefined ? null : String(v);

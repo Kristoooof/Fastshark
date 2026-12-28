@@ -457,6 +457,29 @@ impl Area {
     }
 }
 
+impl Layout {
+    /// Left, top, width and height of an element from the corner of the box
+    /// around it that is scrolled (or of the page), as if nothing was scrolled
+    /// or transformed. `above` are the elements around it.
+    pub fn plain_place(&self, id: NodeId, scroller: NodeId, above: &[NodeId]) -> Option<[f32; 4]> {
+        fn find(f: &Fragment, at: (f32, f32), id: NodeId, scroller: NodeId, above: &[NodeId]) -> Option<[f32; 4]> {
+            if f.node == id && f.is_box() {
+                return Some([at.0, at.1, f.w, f.h]);
+            }
+            let is_way = matches!(f.kind, FragmentKind::Anonymous) || above.contains(&f.node);
+            if !is_way {
+                return None;
+            }
+            let b = f.style.borders();
+            let at = if f.node == scroller && f.is_box() { (-b[3], -b[0]) } else { at };
+            f.children.iter().find_map(|c| find(&c.frag, (at.0 + c.x, at.1 + c.y), id, scroller, above))
+        }
+        let fixed = self.fixed.iter().map(|c| (&c.frag, (c.x, c.y)));
+        let all = std::iter::once((&self.root, (0.0, 0.0))).chain(fixed);
+        all.into_iter().find_map(|(f, at)| find(f, at, id, scroller, above))
+    }
+}
+
 /// A box that lies above the ordinary ones, in the order of the painter.
 struct Over<'f> {
     z: i32,

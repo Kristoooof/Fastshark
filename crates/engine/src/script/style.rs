@@ -20,6 +20,8 @@ use fastshark_js::vm::{Call, Vm};
 /// Properties by the names of CSS. Those the engine does not show yet are here
 /// as well, because pages set them and read them back.
 const NAMES: &str = "align-content align-items align-self all animation animation-delay animation-direction \
+animation-range animation-range-end animation-range-start animation-timeline scroll-timeline scroll-timeline-axis \
+scroll-timeline-name view-timeline view-timeline-axis view-timeline-inset view-timeline-name \
 animation-duration animation-fill-mode animation-iteration-count animation-name animation-play-state \
 animation-timing-function appearance aspect-ratio backdrop-filter backface-visibility background \
 background-attachment background-blend-mode background-clip background-color background-image background-origin \
@@ -818,7 +820,7 @@ fn computed(vm: &mut Vm, id: NodeId, part: Option<Pseudo>, name: &str) -> String
         "touch-action" => "auto".into(),
         "filter" | "box-shadow" | "clip-path" | "perspective" | "resize" | "will-change" | "text-shadow"
         | "mask-image" => "none".into(),
-        n if n.starts_with("animation-") || n.starts_with("transition-") => s
+        n if n.starts_with("animation-") || n.starts_with("transition-") || n.contains("-timeline-") => s
             .motion
             .as_deref()
             .and_then(|m| m.text(n))

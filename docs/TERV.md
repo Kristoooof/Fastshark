@@ -692,12 +692,14 @@ AV1, 10 bites VP9 és HDR (a képernyőhöz igazított színekkel), MP3, FLAC, W
 **Feltétel:** minden formátum próbafájlja végigmegy és tekerhető, a hibás fájlok próbája egyiknél sem okoz összeomlást, és
 az 1080p-s, 30 képes AV1 kihagyott kép nélkül megy.
 
-### 11. Videó III.: hardveres dekódolás Windowson
-A Windows saját dekódere H.264-hez, VP9-hez és AV1-hez, ha a gépben van ilyen; különben marad a mostani. A webhelyek
-folyamata zárt marad: a dekódolás külön, szintén korlátozott folyamatba kerül, mert a videókártya kezelője a webhelyek
-folyamatából nem érhető el.
-**Feltétel:** 4K, 60 kép/s kihagyott kép nélkül egy hardveres dekóderrel rendelkező gépen, és a processzor terhelése 1080p-nél
-legfeljebb a mostani fele. Ezt csak valódi Windowsos gépen lehet kimérni.
+### 11. Videó III.: hardveres dekódolás és kódolás Windowson
+**Dekódolás:** a Windows saját dekódere H.264-hez, VP9-hez és AV1-hez, ha a gépben van ilyen; különben marad a mostani.
+**Kódolás:** a videókártya H.264- és (ha van) AV1-kódolója a `VideoEncoder`-hez és a `MediaRecorder`-hez, amely most a processzoron csak kb.
+640×360-ig folyamatos; ezzel MP4-be is lehetne felvenni. Kódoló nélküli gépen marad a saját VP9.
+A webhelyek folyamata zárt marad: mindkettő külön, szintén korlátozott folyamatba kerül, mert a videókártya kezelője a webhelyek
+folyamatából nem érhető el. Ami onnan jön, azt a böngésző ugyanúgy ellenőrzi, mint a webhelyekét.
+**Feltétel:** 4K, 60 kép/s kihagyott kép nélkül egy hardveres dekóderrel rendelkező gépen, a processzor terhelése 1080p-nél
+legfeljebb a mostani fele, és 1080p, 30 kép/s felvétel kihagyott kép nélkül. Ezt csak valódi Windowsos gépen lehet kimérni.
 
 ### 12. Videó IV.: hang és kényelem – részben kész (0.12.0)
 Hátravan: kép a képben, hangeszköz választása, `AudioWorklet`.
@@ -753,7 +755,7 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 
 **Megjelenítés:** nincs `border-image`, `scroll-snap`, függőleges írás és 3D-s átalakítás; az SVG-képekben a szöveg nem látszik. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
 
-**Videó és hang:** nincs VP8 és hardveres dekódolás, ezért 4K-s és 60 képes 1440p-s filmet nem kér a YouTube-tól. Nincs kép a képben,
+**Videó és hang:** nincs VP8, hardveres dekódolás és kódolás, ezért 4K-s és 60 képes 1440p-s filmet nem kér a YouTube-tól. Nincs kép a képben,
 hangeszköz-választás és másolásvédett tartalom. A képernyőt lejátszás közben csak Windowson tartja ébren.
 
 **Kezelés:** a letöltés nem folytatható megszakadás után; külön elindított második ablak nem menti a sütiket.

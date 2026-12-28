@@ -746,7 +746,7 @@ impl ComputedStyle {
         self.is_positioned() || self.contains_fixed()
     }
     pub fn contains_fixed(&self) -> bool {
-        self.transform.is_some() || self.filter.is_some() || self.contexts & 0b10_1010_1010 != 0
+        self.transform.is_some() || self.filter.is_some() || self.contexts & 0b1010_1010_1010 != 0
     }
 
     /// The order among overlapping boxes.
@@ -1983,7 +1983,7 @@ impl<'a> Cascade<'a> {
         if s.columns.as_ref().is_some_and(|c| c.width.is_none() && c.count.is_none_or(|n| n == 1)) {
             s.columns = None;
         }
-        if s.contexts & 0b01_0101_0101 != 0 {
+        if s.contexts & 0b0101_0101_0101 != 0 {
             s.layer = Some(0);
         }
         // Items of flexboxes and grids need no position for this.

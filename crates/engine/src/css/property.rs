@@ -969,7 +969,7 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             let y = w.get(1).map_or(Some(x), |c| Overflow::parse(&keyword(c)?))?;
             Property::Overflow([(name != "overflow-y").then_some(x), (name != "overflow-x").then_some(y)])
         }
-        n if n.contains("animation") || n.contains("transition") => {
+        n if n.contains("animation") || n.contains("transition") || n.contains("-timeline") => {
             let parts = super::motion::parse(n.strip_prefix("-webkit-").unwrap_or(n), v)?;
             out.extend(parts.into_iter().map(Property::Motion));
             return Some(());
@@ -1595,7 +1595,7 @@ impl Property {
             Property::Hidden(v) => s.hidden = *v,
             Property::Motion(p) => {
                 let mut m = s.motion.as_deref().cloned().unwrap_or_default();
-                m.apply(p);
+                m.apply(&p.clone().absolute(u));
                 s.motion = Some(Arc::new(m));
             }
             Property::Untouchable(v) => s.untouchable = *v,
