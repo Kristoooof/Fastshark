@@ -4,11 +4,13 @@
 //! The libraries are only loaded when they are needed, and by the process for
 //! films alone: some editions of Windows do not have them.
 
-use crate::film::{Backend, Coding, Give, Raw, Show};
+use super::dx::Direct;
+use crate::film::{Backend, Coding, Give, Show};
 use fastshark_engine::media::Codec;
 use std::ffi::c_void;
 use std::mem::{ManuallyDrop, transmute};
 use std::ptr::null_mut;
+use std::rc::Rc;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -152,15 +154,15 @@ impl Api {
 }
 
 /// Says at which step something went wrong.
-fn at<T>(step: &str, r: Result<T>) -> std::result::Result<T, String> {
+pub fn at<T>(step: &str, r: Result<T>) -> std::result::Result<T, String> {
     r.map_err(|e| format!("{step}: {}", code(&e)))
 }
 
-fn code(e: &windows::core::Error) -> String {
+pub fn code(e: &windows::core::Error) -> String {
     format!("0x{:08X}", e.code().0)
 }
 
-fn nothing() -> windows::core::Error {
+pub fn nothing() -> windows::core::Error {
     windows::core::Error::from(windows::Win32::Foundation::E_POINTER)
 }
 
@@ -187,11 +189,13 @@ fn adapters(api: &Api) -> Result<Vec<IDXGIAdapter1>> {
 }
 
 /// One of them, as far as films need it.
-struct Card {
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
+pub struct Card {
+    pub device: ID3D11Device,
+    pub context: ID3D11DeviceContext,
     manager: IMFDXGIDeviceManager,
-    name: String,
+    pub name: String,
+    /// Tells it from others with the same name.
+    pub id: (u32, i32),
 }
 
 impl Card {
@@ -219,9 +223,11 @@ impl Card {
             (api.create_manager)(&mut token, &mut manager).ok()?;
             let manager: IMFDXGIDeviceManager = manager.ok_or_else(nothing)?;
             manager.ResetDevice(&device, token)?;
-            let about = adapter.GetDesc1()?.Description;
+            let about = adapter.GetDesc1()?;
+            let id = (about.AdapterLuid.LowPart, about.AdapterLuid.HighPart);
+            let about = about.Description;
             let end = about.iter().position(|c| *c == 0).unwrap_or(about.len());
-            Ok(Card { device, context, manager, name: String::from_utf16_lossy(&about[..end]) })
+            Ok(Card { device, context, manager, name: String::from_utf16_lossy(&about[..end]), id })
         }
     }
 
@@ -268,55 +274,57 @@ fn format_of(kind: Codec) -> Option<GUID> {
     }
 }
 
-/// `None` if the machine cannot do it, or with `soft` not even Windows.
+/// Those that can be opened, and why the others cannot.
+fn cards(api: &Api) -> (Vec<Rc<Card>>, Vec<String>) {
+    let (mut all, mut why) = (Vec::new(), Vec::new());
+    for a in adapters(api).unwrap_or_default() {
+        match Card::open(api, &a) {
+            Ok(c) => all.push(Rc::new(c)),
+            Err(e) => why.push(format!("a videókártya nem érhető el: {}", code(&e))),
+        }
+    }
+    if all.is_empty() && why.is_empty() {
+        why.push("a gépben nincs hozzá való egység".into());
+    }
+    (all, why)
+}
+
+/// An error if the machine cannot do it, or with `soft` not even Windows.
 pub fn open(kind: Codec, size: (u32, u32), soft: bool) -> std::result::Result<Box<dyn Backend>, String> {
     let api = ready()?;
-    let adapters = adapters(&api).unwrap_or_default();
-    let mut why = String::from("a Windowsban nincs hozzá dekóder");
-    if adapters.is_empty() {
-        why = "a gépben nincs hozzá való egység".into();
+    let (cards, mut why) = cards(&api);
+    if crate::dx::front(kind).is_some() {
+        for card in &cards {
+            match Direct::new(card.clone(), kind, size) {
+                Ok(d) => return Ok(Box::new(d)),
+                Err(e) => why.push(format!("{}: {e}", card.name)),
+            }
+        }
     }
     let sub = format_of(kind).ok_or("ismeretlen")?;
     let flags = MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0;
     let all = api.transforms(MFT_CATEGORY_VIDEO_DECODER, flags, sub, None);
-    let mut names = Vec::new();
-    for adapter in &adapters {
-        let card = match Card::open(&api, adapter) {
-            Ok(c) => std::rc::Rc::new(c),
-            Err(e) => {
-                why = format!("a videókártya nem érhető el: {}", code(&e));
-                continue;
-            }
-        };
-        if !card.decodes(kind, size) {
-            names.push(card.name.clone());
-            continue;
-        }
-        for a in &all {
-            match Decoder::new(api, a, Some(card.clone()), sub, size, soft) {
-                Ok(d) => return Ok(Box::new(d)),
-                Err(e) => why = format!("{}: a Windows dekódere nem indul, {e}", card.name),
-            }
-            // SAFETY: nobody uses it any more; the next try gets a new one.
-            let _ = unsafe { a.ShutdownObject() };
-        }
+    if all.is_empty() {
+        why.push("a Windowsban nincs hozzá dekóder".into());
     }
-    if !names.is_empty() {
-        why = format!("{why}; nem tudja: {}", names.join(", "));
-    }
-    for a in all.iter().filter(|_| soft) {
-        match Decoder::new(api, a, None, sub, size, soft) {
+    let able = cards.into_iter().filter(|c| c.decodes(kind, size)).map(Some);
+    for (a, card) in able.chain(soft.then_some(None)).flat_map(|c| all.iter().map(move |a| (a, c.clone()))) {
+        let name = card.as_ref().map_or("Windows".into(), |c| c.name.clone());
+        match Decoder::new(api, a, card, sub, size, soft) {
             Ok(d) => return Ok(Box::new(d)),
-            Err(e) => why = format!("a Windows dekódere nem indul, {e}"),
+            Err(e) => why.push(format!("{name}: a Windows dekódere nem indul, {e}")),
         }
+        // SAFETY: nobody uses it any more; the next try gets a new one.
+        let _ = unsafe { a.ShutdownObject() };
     }
-    Err(why)
+    why.dedup();
+    Err(why.join("; "))
 }
 
 struct Decoder {
     api: Api,
     transform: IMFTransform,
-    card: Option<std::rc::Rc<Card>>,
+    card: Option<Rc<Card>>,
     /// A place that the processor can read, and what fits into it.
     copy: Option<(ID3D11Texture2D, u32, u32, DXGI_FORMAT)>,
     /// What comes out: left, top, width and height of what is seen, and the
@@ -341,7 +349,7 @@ impl Decoder {
     fn new(
         api: Api,
         a: &IMFActivate,
-        card: Option<std::rc::Rc<Card>>,
+        card: Option<Rc<Card>>,
         sub: GUID,
         (w, h): (u32, u32),
         soft: bool,
@@ -478,17 +486,8 @@ impl Decoder {
         }
     }
 
-    /// `rows`: of the whole, before the colours begin.
     fn give(&self, all: &[u8], stride: usize, rows: usize, pts: i64, show: &mut Show) -> bool {
-        let [left, top, w, h] = self.seen.map(|v| v as usize);
-        let one = if self.is_wide { 2 } else { 1 };
-        // Colours are shared by two pixels in each direction.
-        let (left, top) = (left & !1, top & !1);
-        let Some((bright, colors)) = all.split_at_checked(stride * rows) else { return false };
-        let bright = bright.get(top * stride + left * one..);
-        let colors = colors.get(top / 2 * stride + left * one..);
-        let (Some(bright), Some(colors)) = (bright, colors) else { return false };
-        show(pts, w as u32, h as u32, Raw::Pairs { bright, colors, stride, wide: self.is_wide })
+        crate::dx::give(all, stride, rows, self.seen, self.is_wide, pts, show)
     }
 
     fn show_card(&mut self, card: &Card, b: &IMFDXGIBuffer, pts: i64, show: &mut Show) -> Result<bool> {
@@ -601,21 +600,71 @@ pub fn encoder(
     let soft = if soft { MFT_ENUM_FLAG_SYNCMFT.0 } else { 0 };
     let flags = MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0 | soft;
     let all = api.transforms(MFT_CATEGORY_VIDEO_ENCODER, flags, MFVideoFormat_NV12, Some(sub));
-    let cards = adapters(&api).unwrap_or_default();
-    let cards: Vec<_> = cards.iter().filter_map(|a| Card::open(&api, a).ok()).map(std::rc::Rc::new).collect();
-    let mut why = String::from("nincs hozzá kódoló");
+    let cards = cards(&api).0;
+    let mut why = Vec::new();
     // Each belongs to one maker, and only gets along with what that has made.
     // Some take pictures without any.
     let with = || cards.iter().cloned().map(Some).chain([None]);
     for (a, card) in all.iter().flat_map(|a| with().map(move |c| (a, c))) {
         match Encoder::new(api, a, card, sub, size, how) {
             Ok(e) => return Ok(Box::new(e)),
-            Err(e) => why = format!("a kódoló nem indul, {e}"),
+            Err(e) => why.push(format!("{}: nem indul, {e}", title(a))),
         }
         // SAFETY: nobody uses it any more; the next try gets a new one.
         let _ = unsafe { a.ShutdownObject() };
     }
-    Err(why)
+    why.dedup();
+    Err(if why.is_empty() { "nincs hozzá kódoló".into() } else { why.join("; ") })
+}
+
+/// What its maker calls it.
+fn title(a: &IMFActivate) -> String {
+    let mut to = [0; 128];
+    let mut n = 0;
+    // SAFETY: a place for the text and for its length.
+    let r = unsafe { a.GetString(&MFT_FRIENDLY_NAME_Attribute, &mut to, Some(&mut n)) };
+    if r.is_ok() { String::from_utf16_lossy(&to[..(n as usize).min(to.len())]) } else { "kódoló".into() }
+}
+
+/// Everything about this machine that could matter, one line for each thing.
+/// `all`: not only the encoders.
+pub fn report(all: bool) -> Vec<String> {
+    let api = match ready() {
+        Ok(a) => a,
+        Err(e) => return vec![e],
+    };
+    let (cards, mut out) = cards(&api);
+    for card in cards.iter().filter(|_| all) {
+        for (kind, name) in [(Codec::H265, "H.265"), (Codec::Av1, "AV1"), (Codec::Vp9, "VP9")] {
+            for is_deep in [false, true] {
+                let start = std::time::Instant::now();
+                let said = match super::dx::try_out(card, kind, is_deep) {
+                    Ok(()) => format!("jó ({:.0} ms)", start.elapsed().as_secs_f64() * 1000.0),
+                    Err(e) => e,
+                };
+                out.push(format!("{}, {name}, {} bit: {said}", card.name, if is_deep { 10 } else { 8 }));
+            }
+        }
+    }
+    for (kind, name) in [(Codec::H264, "H.264"), (Codec::Av1, "AV1")] {
+        let Some(sub) = format_of(kind) else { continue };
+        let flags = MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0;
+        let found = api.transforms(MFT_CATEGORY_VIDEO_ENCODER, flags, MFVideoFormat_NV12, Some(sub));
+        if found.is_empty() {
+            out.push(format!("{name} kódoló: nincs"));
+        }
+        for a in &found {
+            for card in cards.iter().cloned().map(Some).chain([None]) {
+                let with = card.as_ref().map_or("kártya nélkül".into(), |c| c.name.clone());
+                let r = Encoder::new(api, a, card, sub, (1280, 720), (4_000_000, 30));
+                let said = r.map_or_else(|e| e, |_| "indul".into());
+                out.push(format!("{name} kódoló, {}, {with}: {said}", title(a)));
+                // SAFETY: nobody uses it any more; the next try gets a new one.
+                let _ = unsafe { a.ShutdownObject() };
+            }
+        }
+    }
+    out
 }
 
 struct Encoder {
@@ -635,14 +684,14 @@ struct Encoder {
     /// Both colours by turns.
     pairs: Vec<u8>,
     name: String,
-    _card: Option<std::rc::Rc<Card>>,
+    _card: Option<Rc<Card>>,
 }
 
 impl Encoder {
     fn new(
         api: Api,
         a: &IMFActivate,
-        card: Option<std::rc::Rc<Card>>,
+        card: Option<Rc<Card>>,
         sub: GUID,
         (w, h): (u32, u32),
         (bits, pictures): (u32, u32),

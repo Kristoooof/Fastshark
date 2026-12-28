@@ -10,6 +10,8 @@ mod windows;
 #[cfg(windows)]
 pub use windows::*;
 #[cfg(windows)]
+mod dx;
+#[cfg(windows)]
 mod film;
 #[cfg(windows)]
 mod voice;
@@ -46,6 +48,17 @@ pub fn film_decoder(kind: Codec, size: (u32, u32), soft: bool) -> Result<Box<dyn
     }
 }
 
+/// See `film::report`.
+pub fn film_report(all: bool) -> Vec<String> {
+    #[cfg(windows)]
+    return film::report(all);
+    #[cfg(not(windows))]
+    {
+        let _ = all;
+        vec!["csak Windowson van".into()]
+    }
+}
+
 /// The same the other way round. `how`: bits and pictures per second.
 pub fn film_encoder(
     kind: Codec,
@@ -68,6 +81,10 @@ pub enum Role {
     Site,
     /// Speaks with the graphics card for one site.
     Film,
+    /// The same with other walls, to find out which one is in the way of a
+    /// driver. Never for a site. See `os/windows.rs` for the numbers.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Trial(u8),
 }
 
 impl Role {
@@ -75,7 +92,7 @@ impl Role {
     pub const fn argument(self) -> &'static str {
         match self {
             Role::Site => "--site-process",
-            Role::Film => "--film-process",
+            Role::Film | Role::Trial(_) => "--film-process",
         }
     }
 }

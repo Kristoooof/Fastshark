@@ -1,0 +1,298 @@
+//! Hands the parts of films to the machine itself. What they are is found out
+//! in `crate::dx`.
+
+use super::film::{Card, at, code, nothing};
+use crate::dx::{self, Form, Front, Job, Step};
+use crate::film::{Backend, Show};
+use fastshark_engine::media::Codec;
+use std::ptr::null_mut;
+use std::rc::Rc;
+use std::sync::{Mutex, PoisonError};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC};
+use windows::core::{GUID, HRESULT, Interface, Result};
+
+/// The driver is still at work on the pictures before.
+const PENDING: HRESULT = HRESULT(0x8000_000A_u32 as i32);
+/// Nothing is secret between the program and the driver.
+const NO_SECRET: GUID = GUID::from_u128(0x1b81bed0_a0c7_11d3_b984_00c04f2e73c5);
+
+fn profile(kind: Codec, is_deep: bool) -> Option<GUID> {
+    Some(match (kind, is_deep) {
+        (Codec::Vp9, false) => D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0,
+        (Codec::Vp9, true) => D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2,
+        (Codec::H265, false) => D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
+        (Codec::H265, true) => D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10,
+        (Codec::Av1, _) => D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0,
+        _ => return None,
+    })
+}
+
+fn format(is_deep: bool) -> DXGI_FORMAT {
+    if is_deep { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 }
+}
+
+/// Everything that depends on the size of the pictures.
+struct Made {
+    form: Form,
+    decoder: ID3D11VideoDecoder,
+    /// All places, one behind the other, and how the decoder reaches each.
+    places: ID3D11Texture2D,
+    views: Vec<ID3D11VideoDecoderOutputView>,
+    /// Where the processor can read one of them.
+    copy: ID3D11Texture2D,
+    rows: u32,
+}
+
+pub struct Direct {
+    card: Rc<Card>,
+    kind: Codec,
+    front: Box<dyn Front>,
+    device: ID3D11VideoDevice,
+    context: ID3D11VideoContext,
+    made: Option<Made>,
+    /// Whether this one is there to find out whether the machine gets it
+    /// right.
+    is_trial: bool,
+}
+
+type Said<T> = std::result::Result<T, String>;
+
+/// What the trials have shown: which card, codec and bits.
+type Tried = Vec<((u32, i32), Codec, bool, Said<()>)>;
+static TRIED: Mutex<Tried> = Mutex::new(Vec::new());
+
+/// Lets the machine take a short film apart whose pictures are known.
+pub fn try_out(card: &Rc<Card>, kind: Codec, is_deep: bool) -> Said<()> {
+    let clip = dx::clip(kind, is_deep).ok_or("ismeretlen")?;
+    let mut d = Direct::open(card.clone(), kind, true)?;
+    dx::compare(kind, clip, &mut d)
+}
+
+impl Direct {
+    fn open(card: Rc<Card>, kind: Codec, is_trial: bool) -> Said<Direct> {
+        let front = dx::front(kind).ok_or("ismeretlen")?;
+        let device = at("videóegység", card.device.cast::<ID3D11VideoDevice>())?;
+        let context = at("videóegység", card.context.cast::<ID3D11VideoContext>())?;
+        Ok(Direct { card, kind, front, device, context, made: None, is_trial })
+    }
+
+    pub fn new(card: Rc<Card>, kind: Codec, (w, h): (u32, u32)) -> Said<Direct> {
+        let d = Direct::open(card, kind, false)?;
+        let guid = profile(kind, false).ok_or("ismeretlen")?;
+        if d.config(&guid, w, h, false).is_err() {
+            return Err("ezt a formátumot vagy méretet nem tudja".into());
+        }
+        d.trust(false)?;
+        Ok(d)
+    }
+
+    fn trust(&self, is_deep: bool) -> Said<()> {
+        if self.is_trial {
+            return Ok(());
+        }
+        // Others wait meanwhile: the answer will be theirs as well.
+        let mut tried = TRIED.lock().unwrap_or_else(PoisonError::into_inner);
+        let about = (self.card.id, self.kind, is_deep);
+        if let Some(known) = tried.iter().find(|t| (t.0, t.1, t.2) == about) {
+            return known.3.clone();
+        }
+        let new = try_out(&self.card, self.kind, is_deep);
+        tried.push((about.0, about.1, about.2, new.clone()));
+        new
+    }
+
+    /// The way of speaking in which whole parts of films are handed over.
+    fn config(
+        &self,
+        guid: &GUID,
+        w: u32,
+        h: u32,
+        is_deep: bool,
+    ) -> Result<(D3D11_VIDEO_DECODER_DESC, D3D11_VIDEO_DECODER_CONFIG)> {
+        let format = format(is_deep);
+        let about = D3D11_VIDEO_DECODER_DESC { Guid: *guid, SampleWidth: w, SampleHeight: h, OutputFormat: format };
+        let mut found = None;
+        // SAFETY: valid descriptions, and places for the results.
+        unsafe {
+            if !self.device.CheckVideoDecoderFormat(guid, format)?.as_bool() {
+                return Err(nothing());
+            }
+            for i in 0..self.device.GetVideoDecoderConfigCount(&about)?.min(64) {
+                let mut c = D3D11_VIDEO_DECODER_CONFIG::default();
+                self.device.GetVideoDecoderConfig(&about, i, &mut c)?;
+                if c.ConfigBitstreamRaw == 1 && (found.is_none() || c.guidConfigBitstreamEncryption == NO_SECRET) {
+                    found = Some(c);
+                }
+            }
+        }
+        Ok((about, found.ok_or_else(nothing)?))
+    }
+
+    fn make(&self, form: Form) -> Result<Made> {
+        let guid = profile(self.kind, form.is_deep).ok_or_else(nothing)?;
+        let (about, config) = self.config(&guid, form.width, form.height, form.is_deep)?;
+        let whole = if self.kind == Codec::Vp9 { 64 } else { 128 };
+        let (w, h) = (form.width.next_multiple_of(whole), form.height.next_multiple_of(whole));
+        let mut place = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: form.places.into(),
+            Format: about.OutputFormat,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_DECODER.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        // SAFETY: valid descriptions, and places for the results.
+        unsafe {
+            let decoder = self.device.CreateVideoDecoder(&about, &config)?;
+            let (mut places, mut copy) = (None, None);
+            self.card.device.CreateTexture2D(&place, None, Some(&mut places))?;
+            let places = places.ok_or_else(nothing)?;
+            let mut views = Vec::new();
+            for i in 0..form.places.into() {
+                let how = D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC {
+                    DecodeProfile: guid,
+                    ViewDimension: D3D11_VDOV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VDOV { ArraySlice: i } },
+                };
+                let mut view = None;
+                self.device.CreateVideoDecoderOutputView(&places, &how, Some(&mut view))?;
+                views.push(view.ok_or_else(nothing)?);
+            }
+            place.ArraySize = 1;
+            place.Usage = D3D11_USAGE_STAGING;
+            place.BindFlags = 0;
+            place.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            self.card.device.CreateTexture2D(&place, None, Some(&mut copy))?;
+            Ok(Made { form, decoder, places, views, copy: copy.ok_or_else(nothing)?, rows: h })
+        }
+    }
+
+    fn put(
+        &self,
+        d: &ID3D11VideoDecoder,
+        kind: D3D11_VIDEO_DECODER_BUFFER_TYPE,
+        data: &[u8],
+    ) -> Said<D3D11_VIDEO_DECODER_BUFFER_DESC> {
+        let (mut size, mut to) = (0, null_mut());
+        // SAFETY: the driver gives memory of the size that it says, which is
+        // given back before anything else happens.
+        unsafe {
+            at("átadás", self.context.GetDecoderBuffer(d, kind, &mut size, &mut to))?;
+            let fits = data.len() <= size as usize && !to.is_null();
+            if fits {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), to.cast(), data.len());
+            }
+            at("átadás", self.context.ReleaseDecoderBuffer(d, kind))?;
+            if !fits {
+                return Err(format!("a kép túl nagy: {} > {size}", data.len()));
+            }
+        }
+        Ok(D3D11_VIDEO_DECODER_BUFFER_DESC { BufferType: kind, DataSize: data.len() as u32, ..Default::default() })
+    }
+
+    fn decode(&self, mut j: Job) -> Said<()> {
+        let m = self.made.as_ref().ok_or("hiányzó méret")?;
+        let view = m.views.get(usize::from(j.target)).ok_or("hiányzó hely")?;
+        if j.from.iter().any(|p| *p == j.target || usize::from(*p) >= m.views.len()) {
+            return Err("hiányzó kép".into());
+        }
+        // Drivers read a little further than the film goes.
+        let more = j.data.len().next_multiple_of(128) - j.data.len();
+        j.data.resize(j.data.len() + more, 0);
+        if self.kind != Codec::Av1 {
+            // The last part: its size stands before two more bytes.
+            let from = j.parts.len().checked_sub(6).ok_or("üres kép")?;
+            let size = j.parts[from..].first_chunk_mut::<4>().ok_or("üres kép")?;
+            *size = (u32::from_le_bytes(*size) + more as u32).to_le_bytes();
+        }
+        let mut tries = 0;
+        // SAFETY: objects of the system that belong together, in the documented
+        // order.
+        unsafe {
+            loop {
+                match self.context.DecoderBeginFrame(&m.decoder, view, 0, None) {
+                    Ok(()) => break,
+                    Err(e) if e.code() == PENDING && tries < 200 => {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(e) => return at("kezdés", Err(e)),
+                }
+            }
+        }
+        let put = |kind, data: &[u8]| self.put(&m.decoder, kind, data);
+        let all = || {
+            let mut list = vec![put(D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, &j.about)?];
+            if let Some(w) = &j.weights {
+                list.push(put(D3D11_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX, w)?);
+            }
+            list.push(put(D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, &j.data)?);
+            list.push(put(D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL, &j.parts)?);
+            // SAFETY: as above; the list describes what has been handed over.
+            at("kibontás", unsafe { self.context.SubmitDecoderBuffers(&m.decoder, &list) })
+        };
+        let done = all();
+        // SAFETY: as above. What has begun is ended in any case.
+        let end = unsafe { self.context.DecoderEndFrame(&m.decoder) };
+        done.and(at("befejezés", end))
+    }
+
+    fn show(&self, place: u8, pts: i64, [left, top, w, h]: [u32; 4], show: &mut Show) -> Said<()> {
+        let m = self.made.as_ref().ok_or("hiányzó méret")?;
+        // SAFETY: the mapped memory has as many rows as the format says and is
+        // only read before it is given back.
+        let ok = unsafe {
+            let context = &self.card.context;
+            context.CopySubresourceRegion(&m.copy, 0, 0, 0, 0, &m.places, place.into(), None);
+            let mut to = D3D11_MAPPED_SUBRESOURCE::default();
+            at("kép olvasása", context.Map(&m.copy, 0, D3D11_MAP_READ, 0, Some(&mut to)))?;
+            let (stride, rows) = (to.RowPitch as usize, m.rows as usize);
+            let all = std::slice::from_raw_parts(to.pData.cast::<u8>().cast_const(), stride * (rows + rows / 2));
+            let ok = dx::give(all, stride, rows, [left, top, w, h], m.form.is_deep, pts, show);
+            context.Unmap(&m.copy, 0);
+            ok
+        };
+        if ok { Ok(()) } else { Err(format!("a kép mérete: {:?}, {w}x{h}", m.form)) }
+    }
+
+    fn go(&mut self, steps: Vec<Step>, show: &mut Show) -> Said<()> {
+        for s in steps {
+            match s {
+                Step::Form(f) => {
+                    self.trust(f.is_deep)?;
+                    self.made = None;
+                    self.made = Some(self.make(f).map_err(|e| format!("{f:?}: {}", code(&e)))?);
+                }
+                Step::Decode(j) => self.decode(*j)?,
+                Step::Show { place, pts, seen } => self.show(place, pts, seen, show)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Backend for Direct {
+    fn name(&self) -> String {
+        self.card.name.clone()
+    }
+
+    fn push(&mut self, pts: i64, data: &[u8], show: &mut Show) -> Said<()> {
+        let steps = self.front.feed(pts, data)?;
+        self.go(steps, show)
+    }
+
+    fn drain(&mut self, show: &mut Show) -> Said<()> {
+        let steps = self.front.finish();
+        self.go(steps, show)
+    }
+
+    fn reset(&mut self) -> Said<()> {
+        self.front.reset();
+        Ok(())
+    }
+}

@@ -126,18 +126,22 @@ enum ToFilm {
     },
     Do(u64, Action),
     Close(u64),
+    /// Asks what the machine can do. `true`: not only about encoders.
+    Report(bool),
 }
-wire!(enum ToFilm { Open { id, what, soft, handle }, Do(id, action), Close(id) });
+wire!(enum ToFilm { Open { id, what, soft, handle }, Do(id, action), Close(id), Report(all) });
 
 #[derive(Debug)]
 enum FromFilm {
     Confined(bool),
     Said(u64, Event),
+    Report(Vec<String>),
 }
 wire!(
     enum FromFilm {
         Confined(yes),
         Said(id, event),
+        Report(lines),
     }
 );
 
@@ -157,7 +161,7 @@ fn codec(n: u8) -> Option<Codec> {
 }
 
 /// Bytes of the brightness and of one colour of a picture.
-fn parts(width: u32, height: u32) -> (usize, usize) {
+pub fn parts(width: u32, height: u32) -> (usize, usize) {
     let (w, h) = (width as usize, height as usize);
     (w * h, w.div_ceil(2) * h.div_ceil(2))
 }
@@ -367,6 +371,7 @@ impl Desk {
                 match m {
                     FromFilm::Confined(yes) => d.unconfined.store(!yes, Ordering::Relaxed),
                     FromFilm::Said(id, e) => d.heard(number, id, e),
+                    FromFilm::Report(_) => {}
                 }
             }
             if let Some(d) = desk.upgrade() {
@@ -839,6 +844,51 @@ pub fn what_it_can() -> String {
     said.join("\n")
 }
 
+/// Everything about the machine, for whoever looks for a mistake: first behind
+/// the usual walls, then without some of them. Only our own clips are played
+/// there.
+pub fn report() -> String {
+    let trials = [
+        ("a szokásos elzárással", Role::Film),
+        #[cfg(windows)]
+        ("a programkönyvtárak szabályai nélkül", Role::Trial(os::LOOSE)),
+        #[cfg(windows)]
+        ("teljes környezettel", Role::Trial(os::TOLD)),
+        #[cfg(windows)]
+        ("a folyamat korlátai nélkül", Role::Trial(os::FREE)),
+        #[cfg(windows)]
+        ("ez a három együtt", Role::Trial(os::LOOSE | os::TOLD | os::FREE)),
+        #[cfg(windows)]
+        ("csak a saját jogaival", Role::Trial(os::NAMED)),
+        #[cfg(windows)]
+        ("elzárás nélkül", Role::Trial(os::LOOSE | os::TOLD | os::FREE | os::NAMED)),
+    ];
+    let ask = |role: Role| -> Option<Vec<String>> {
+        let (mut child, from, mut to) = os::spawn(&crate::sites::program().ok()?, role).ok()?;
+        wire::write(&mut to, &ToFilm::Report(role == Role::Film)).ok()?;
+        let (tell, answer) = channel();
+        let read = move || {
+            let mut from = BufReader::new(from);
+            while let Ok(m) = wire::read_up_to::<FromFilm>(&mut from, 1 << 20) {
+                if let FromFilm::Report(lines) = m {
+                    let _ = tell.send(lines);
+                    return;
+                }
+            }
+        };
+        std::thread::Builder::new().name("film-report".into()).spawn(read).ok()?;
+        let lines = answer.recv_timeout(Duration::from_secs(20)).ok();
+        child.kill();
+        lines
+    };
+    let mut out = vec![format!("Fastshark {}", env!("CARGO_PKG_VERSION"))];
+    for (name, role) in trials {
+        out.push(format!("\n== {name}"));
+        out.extend(ask(role).unwrap_or(vec!["nincs válasz".into()]));
+    }
+    out.join("\n")
+}
+
 // ---- In the process of the films ----
 
 /// A picture where the decoder has it.
@@ -950,7 +1000,7 @@ fn backend(kind: Codec, size: (u32, u32), soft: bool) -> Result<Box<dyn Backend>
 
 /// Writes a picture down in the form that sites expect. `None` if it is not
 /// whole.
-fn write_down(m: &mut os::Memory, at: usize, width: u32, height: u32, raw: &Raw) -> Option<()> {
+pub fn write_down(m: &mut os::Memory, at: usize, width: u32, height: u32, raw: &Raw) -> Option<()> {
     let (w, h) = (width as usize, height as usize);
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let (y, c) = parts(width, height);
@@ -1152,6 +1202,9 @@ pub fn main() -> ExitCode {
                 }
             }
             ToFilm::Close(id) => drop(films.remove(&id)),
+            ToFilm::Report(all) => {
+                let _ = wire::write(&mut *lock(&out), &FromFilm::Report(os::film_report(all)));
+            }
         }
     }
     // The browser is gone, or wants this to end.

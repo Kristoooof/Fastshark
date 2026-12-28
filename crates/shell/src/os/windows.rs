@@ -306,6 +306,14 @@ impl Drop for Attributes {
     }
 }
 
+/// What is left out in a trial: the rules for libraries, the empty
+/// environment, the ban on children and the limits of the job, and the identity
+/// without rights.
+pub const LOOSE: u8 = 1;
+pub const TOLD: u8 = 2;
+pub const FREE: u8 = 4;
+pub const NAMED: u8 = 8;
+
 /// No old ways to slip something in, no programs or libraries from other
 /// computers. For sites also no code made at runtime, except by a thread that
 /// asks for it, as the one for scripts does for the moment it needs. What the
@@ -322,17 +330,23 @@ const fn mitigations(role: Role) -> u64 {
                 | (3 << 36) // no code made at runtime by threads that did not ask
                 | (ON << 44) // only libraries that Microsoft has signed
         }
-        Role::Film => all,
+        Role::Trial(how) if how & LOOSE != 0 => 0,
+        Role::Film | Role::Trial(_) => all,
     }
 }
 
 pub fn spawn(program: &Path, role: Role) -> Result<(Child, Reader, Writer)> {
+    if let Role::Trial(how) = role
+        && how & NAMED != 0
+    {
+        return spawn_as(program, role, None);
+    }
     // Without the walls it would still work; the process tells the browser,
     // and the browser the user.
     let confined = powerless_token().and_then(|t| spawn_as(program, role, Some(&t)));
     confined.or_else(|e| {
         eprintln!("fastshark: a jogok korlátozása nem sikerült: {e}");
-        if role == Role::Film {
+        if role != Role::Site {
             // It is only there because of the walls.
             return Err(e);
         }
@@ -356,6 +370,12 @@ fn spawn_as(program: &Path, role: Role, token: Option<&OwnedHandle>) -> Result<(
             environment.extend(name.encode_utf16().chain("=".encode_utf16()).chain(v.encode_wide()).chain([0]));
         }
     }
+    let is_trial = |what: u8| matches!(role, Role::Trial(how) if how & what != 0);
+    if is_trial(TOLD) {
+        for (name, v) in std::env::vars_os().filter(|(n, _)| !n.is_empty()) {
+            environment.extend(name.encode_wide().chain("=".encode_utf16()).chain(v.encode_wide()).chain([0]));
+        }
+    }
     environment.extend([0, 0]);
     let folder: Vec<u16> = root.encode_wide().chain([0]).collect();
 
@@ -366,7 +386,9 @@ fn spawn_as(program: &Path, role: Role, token: Option<&OwnedHandle>) -> Result<(
     // Old systems know only some of them; the rest still counts.
     let mitigations = mitigations(role);
     let _ = list.set(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, &mitigations);
-    let _ = list.set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &no_children);
+    if !is_trial(FREE) {
+        let _ = list.set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &no_children);
+    }
 
     let mut start = STARTUPINFOEXW::default();
     start.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
@@ -396,7 +418,7 @@ fn spawn_as(program: &Path, role: Role, token: Option<&OwnedHandle>) -> Result<(
     let (process, thread) = (owned(made.hProcess), owned(made.hThread));
     let child = |job| Child { process, _job: job, id: made.dwProcessId };
     // It has not run a single instruction yet.
-    let j = job().ok().filter(|j| {
+    let j = job().ok().filter(|_| !is_trial(FREE)).filter(|j| {
         // SAFETY: two valid handles.
         unsafe { AssignProcessToJobObject(raw(j), made.hProcess) != 0 }
     });

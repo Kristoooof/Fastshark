@@ -5,6 +5,8 @@
 
 mod app;
 mod chrome;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod dx;
 mod film;
 mod frames;
 mod freeze;
@@ -44,6 +46,7 @@ Használat:
   fastshark --screenshot KÉP.png CÍM         oldal kirajzolása képfájlba, ablak nélkül
   fastshark --bench-tabs N CÍM...            N fül megnyitása és a memória mérése
   fastshark --self-test                      a webhelyek elszigetelésének próbája
+  fastshark --video-report                   mit tud a gép videóegysége, részletesen
 
 Kapcsolók:
   --width N, --height N    az oldal mérete CSS-képpontban (1280 × 800)
@@ -72,6 +75,7 @@ struct Args {
     profile: Option<PathBuf>,
     isolate: bool,
     self_test: bool,
+    video_report: bool,
     compatible: bool,
     console: bool,
     no_hardware: bool,
@@ -108,6 +112,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--profile" => a.profile = Some(value()?.into()),
             "--isolate" => a.isolate = true,
             "--self-test" => a.self_test = true,
+            "--video-report" => a.video_report = true,
             "--console" => a.console = true,
             "--no-hardware" => a.no_hardware = true,
             "--compat" => a.compatible = true,
@@ -163,6 +168,10 @@ fn run() -> Result<(), String> {
         isolate: args.isolate,
         patience: (args.wait.unwrap_or(0.4) * 1000.0) as u64,
     };
+    if args.video_report {
+        println!("{}", film::report());
+        return Ok(());
+    }
     if args.self_test {
         return headless::self_test(engine, &page);
     }

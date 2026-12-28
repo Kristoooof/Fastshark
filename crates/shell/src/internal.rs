@@ -106,8 +106,15 @@ pub fn fetch(
         "video" => format!(
             "<!doctype html><html lang=hu><title>Videó</title><style>body{{font:15px/1.5 system-ui;max-width:900px;\
              margin:40px auto;padding:0 24px;color:#1d2b33}}</style><h1>Videó</h1><p>{}</p><p>Amit a gép videóegysége nem tud, \
-             azt a Fastshark a saját dekódereivel játssza le.</p>",
+             azt a Fastshark a saját dekódereivel játssza le.</p><p><a href=\"fastshark://video-proba\">Részletes próba</a> \
+             (fél percig is eltarthat)</p>",
             escape(&crate::film::what_it_can()).replace('\n', "<br>")
+        ),
+        "video-proba" => format!(
+            "<!doctype html><html lang=hu><title>Videópróba</title><style>body{{font:15px/1.5 system-ui;max-width:1100px;\
+             margin:40px auto;padding:0 24px;color:#1d2b33}}pre{{white-space:pre-wrap;font:13px/1.45 monospace}}</style>\
+             <h1>Videópróba</h1><pre>{}</pre>",
+            escape(&crate::film::report())
         ),
         _ => return Err("Nincs ilyen beépített oldal.".to_string().into()),
     };
