@@ -17,6 +17,8 @@ pub enum Calc {
     Max(Vec<Calc>),
     /// To a multiple of the second.
     Round(Rounding, Box<[Calc; 2]>),
+    /// Only the layout knows.
+    Anchor(Arc<super::anchor::Anchor>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +90,7 @@ impl Calc {
             Calc::Num(v) | Calc::Px(v) => *v,
             Calc::Pct(p) => p / 100.0 * base,
             Calc::Unit(..) => 0.0,
+            Calc::Anchor(a) => a.or.as_ref().map_or(0.0, |c| c.eval(base)),
             Calc::Sum(v) => v.iter().map(|c| c.eval(base)).sum(),
             Calc::Mul(a, k) => a.eval(base) * k,
             Calc::Min(v) => v.iter().map(|c| c.eval(base)).fold(f32::INFINITY, f32::min),
@@ -133,8 +136,36 @@ impl Calc {
             Calc::Min(v) => Calc::Min(all(v)),
             Calc::Max(v) => Calc::Max(all(v)),
             Calc::Round(how, v) => Calc::Round(*how, Box::new(v.each_ref().map(|c| c.absolute(u)))),
+            Calc::Anchor(a) => Calc::Anchor(Arc::new(super::anchor::Anchor {
+                or: a.or.as_ref().map(|c| c.absolute(u)),
+                ..super::anchor::Anchor::clone(a)
+            })),
             other => other.clone(),
         }
+    }
+
+    pub fn has_anchors(&self) -> bool {
+        match self {
+            Calc::Anchor(_) => true,
+            Calc::Sum(v) | Calc::Min(v) | Calc::Max(v) => v.iter().any(Calc::has_anchors),
+            Calc::Mul(a, _) => a.has_anchors(),
+            Calc::Round(_, v) => v.iter().any(Calc::has_anchors),
+            _ => false,
+        }
+    }
+
+    /// With something else instead of the anchors; nothing if one is unknown.
+    pub fn with_anchors(&self, f: &dyn Fn(&super::anchor::Anchor) -> Option<Calc>) -> Option<Calc> {
+        let all = |v: &[Calc]| v.iter().map(|c| c.with_anchors(f)).collect::<Option<Vec<_>>>();
+        Some(match self {
+            Calc::Anchor(a) => f(a)?,
+            Calc::Sum(v) => Calc::Sum(all(v)?),
+            Calc::Min(v) => Calc::Min(all(v)?),
+            Calc::Max(v) => Calc::Max(all(v)?),
+            Calc::Mul(a, k) => Calc::Mul(Box::new(a.with_anchors(f)?), *k),
+            Calc::Round(how, v) => Calc::Round(*how, Box::new([v[0].with_anchors(f)?, v[1].with_anchors(f)?])),
+            other => other.clone(),
+        })
     }
 
     /// `(px, pct)` when the expression is linear in the percentage base.
@@ -142,7 +173,7 @@ impl Calc {
         Some(match self {
             Calc::Num(v) | Calc::Px(v) => (*v, 0.0),
             Calc::Pct(p) => (0.0, *p),
-            Calc::Unit(..) => return None,
+            Calc::Unit(..) | Calc::Anchor(_) => return None,
             Calc::Sum(v) => {
                 let mut acc = (0.0, 0.0);
                 for c in v {
@@ -289,6 +320,7 @@ fn term(v: &Cv) -> Option<Calc> {
                     let step = rest.get(1).map_or(Some(Calc::Num(1.0)), |p| sum(p))?;
                     Some(Calc::Round(how.unwrap_or(Rounding::Nearest), Box::new([sum(rest.first()?)?, step])))
                 }
+                "anchor" | "anchor-size" => super::anchor::function(name, args, &sum),
                 // Nothing covers a part of the window here.
                 "env" => {
                     let first = args.first()?.ident()?;

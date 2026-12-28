@@ -1434,6 +1434,15 @@ impl World {
             (self.styles, self.view) = (None, None);
             v = self.arrange();
         }
+        if !v.layout.follows.is_empty() {
+            let now = (self.scroll, self.scrolls.clone());
+            if self.session.state.scrolls != now {
+                Arc::make_mut(&mut self.session.state).scrolls = now;
+                self.touched.extend(v.layout.follows.iter());
+                self.view = None;
+                v = self.arrange();
+            }
+        }
         self.pull_back();
         v
     }
@@ -1570,6 +1579,10 @@ impl World {
                 Arc::new(whole)
             }
         };
+        // Where a box had room before is part of the answer then.
+        if self.kept.has_tried() {
+            return;
+        }
         let whole = self.page.arrange(&self.engine, self.viewport, &self.session.state, &styles);
         let (a, b) = (v.layout.boxes(0.0, &self.scrolls), whole.layout.boxes(0.0, &self.scrolls));
         assert_eq!(a.len(), b.len(), "number of boxes");
@@ -1721,6 +1734,9 @@ impl World {
         self.wants_frame = true;
         self.moved = true;
         self.loader.scrolled = true;
+        if self.view.as_ref().is_some_and(|v| !v.layout.follows.is_empty()) {
+            self.touched.extend(self.view.take().iter().flat_map(|v| v.layout.follows.clone()));
+        }
     }
 
     /// Hands the page over to be drawn, if it looks different.
@@ -2107,6 +2123,7 @@ fn frame(vm: &mut Vm) {
         }
     });
     world(vm).drive();
+    world(vm).kept.show();
     world(vm).show();
     if world(vm).visible {
         frames::fit(vm);

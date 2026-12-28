@@ -1,6 +1,7 @@
 //! Property declarations: parsing, shorthand expansion and application to a
 //! [`ComputedStyle`].
 
+use super::anchor::has_edges;
 use super::background;
 use super::color::{self, Color};
 use super::effects;
@@ -136,6 +137,7 @@ pub enum RarePart {
     SnapStop(bool),
     SnapPadding(usize, Calc),
     SnapMargin(usize, Calc),
+    Tether(super::anchor::TetherPart),
 }
 
 /// Where the contents may come to rest.
@@ -173,6 +175,8 @@ keywords!(Align {
     Start = "flex-start" | "start" | "self-start" | "left",
     End = "flex-end" | "end" | "self-end" | "right",
     Center = "center",
+    /* Of the box it is tied to. */
+    AnchorCenter = "anchor-center",
     Baseline = "baseline",
     SpaceBetween = "space-between",
     SpaceAround = "space-around",
@@ -525,7 +529,7 @@ const GROUPS: &[(&str, &[&str])] = &[
            "border-spacing", "color", "letter-spacing", "text-align", "text-indent", "text-transform", "white-space",
            "vertical-align", "overflow-wrap", "order", "justify-content", "align-items", "align-self",
            "align-content", "content", "mask-image", "object-fit",
-           "box-shadow", "text-underline-offset", "accent-color", "-webkit-text-fill-color", "text-shadow", "outline", "cursor", "columns", "column-span", "break-before", "break-inside", "appearance", "-webkit-appearance", "container-type", "container-name", "scroll-behavior", "scrollbar-width", "scrollbar-color", "scroll-snap-type", "scroll-snap-align", "overscroll-behavior", "border-image", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
+           "box-shadow", "text-underline-offset", "accent-color", "-webkit-text-fill-color", "text-shadow", "outline", "cursor", "columns", "column-span", "break-before", "break-inside", "appearance", "-webkit-appearance", "container-type", "container-name", "scroll-behavior", "scrollbar-width", "scrollbar-color", "scroll-snap-type", "scroll-snap-align", "overscroll-behavior", "anchor-name", "border-image", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
 ];
 
 fn wide(name: &str, w: Wide, out: &mut Vec<Property>) {
@@ -902,6 +906,9 @@ fn logical_border(rest: &str) -> Option<(&'static [usize], &str)> {
 fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
     let w = words(v);
     let first = *w.first()?;
+    if has_edges(v) && !(matches!(name, "top" | "right" | "bottom" | "left") || name.starts_with("inset")) {
+        return None;
+    }
     let kw = keyword(first);
     let k = kw.as_deref();
     let one = if w.len() == 1 { Some(first) } else { None };
@@ -1103,6 +1110,11 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             let (x, y) = (of(first)?, of(w.get(1).unwrap_or(&first))?);
             let axes = [(!name.ends_with("-y")).then_some(x), (!name.ends_with("-x")).then_some(y)];
             Property::Rare(RarePart::Contained(axes))
+        }
+        n if n.starts_with("anchor-") || n.starts_with("position-") || n == "inset-area" => {
+            let parts = super::anchor::parse(n, v)?;
+            out.extend(parts.into_iter().map(|p| Property::Rare(RarePart::Tether(p))));
+            return Some(());
         }
         "scroll-snap-type" => {
             let axes = match keyword(first)?.as_str() {
@@ -1712,6 +1724,7 @@ impl Property {
                     RarePart::SnapStop(v) => r.snap_stop = *v,
                     RarePart::SnapPadding(i, v) => r.snap_padding[*i] = len(v),
                     RarePart::SnapMargin(i, v) => r.snap_margin[*i] = px(v),
+                    RarePart::Tether(p) => Arc::make_mut(r.tether.get_or_insert_default()).apply(p),
                 }
             }
             Property::FlexDirection(v) => s.flex_direction = *v,

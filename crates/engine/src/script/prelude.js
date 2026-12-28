@@ -848,14 +848,14 @@ class HTMLElement extends Element {
   get draggable() { return this.getAttribute('draggable') === 'true'; }
   set draggable(v) { this.setAttribute('draggable', !!v); }
   get offsetParent() { return $.offsetParent(this); }
-  showPopover() {
+  showPopover(o = undefined) {
     if (this.popover === null) throw new DOMException("Failed to execute 'showPopover' on 'HTMLElement': Not supported on elements that do not have a valid value for the 'popover' attribute.", 'NotSupportedError');
     if (POPOVERS.includes(this)) return;
     if (!this.isConnected) throw new DOMException("Failed to execute 'showPopover' on 'HTMLElement': Invalid on disconnected popover elements.", 'InvalidStateError');
     if (!dispatch(this, new ToggleEvent('beforetoggle', { cancelable: true, oldState: 'closed', newState: 'open' }), true)) return;
     // One that closes by itself makes room for the next, unless it is inside.
     if (this.popover === 'auto') for (const p of [...POPOVERS]) if (p.popover === 'auto' && !isInside(this, p)) p.hidePopover();
-    POPOVERS.push(this); this.setAttribute('data-fastshark-popover', ''); toggled(this, 'open');
+    POPOVERS.push(this); const by = o && o.source; this.setAttribute('data-fastshark-popover', by instanceof Element ? $.numberOf(by) : ''); toggled(this, 'open');
   }
   hidePopover() {
     if (this.popover === null) throw new DOMException("Failed to execute 'hidePopover' on 'HTMLElement': Not supported on elements that do not have a valid value for the 'popover' attribute.", 'NotSupportedError');
@@ -864,7 +864,7 @@ class HTMLElement extends Element {
     dispatch(this, new ToggleEvent('beforetoggle', { oldState: 'open', newState: 'closed' }), true);
     POPOVERS.splice(POPOVERS.indexOf(this), 1); this.removeAttribute('data-fastshark-popover'); toggled(this, 'closed');
   }
-  togglePopover(o = undefined) { const open = POPOVERS.includes(this), want = typeof o === 'object' && o ? o.force : o; if (open && want !== true) this.hidePopover(); else if (!open && want !== false) this.showPopover(); return POPOVERS.includes(this); }
+  togglePopover(o = undefined) { const open = POPOVERS.includes(this), want = typeof o === 'object' && o ? o.force : o; if (open && want !== true) this.hidePopover(); else if (!open && want !== false) this.showPopover(typeof o === 'object' ? o : undefined); return POPOVERS.includes(this); }
   get popover() { const v = this.getAttribute('popover'); return v === null ? null : /^(auto|)$/i.test(v) ? 'auto' : /^hint$/i.test(v) ? 'hint' : 'manual'; }
   set popover(v) { if (v === null || v === undefined) this.removeAttribute('popover'); else this.setAttribute('popover', v); }
 }
@@ -1201,20 +1201,28 @@ const tidySelector = t => {
 const headOf = t => { const i = t.indexOf('{'); return i < 0 ? t.replace(/;\s*$/, '') : t.slice(0, i); }, bodyOf = t => { const i = t.indexOf('{'), j = t.lastIndexOf('}'); return i < 0 ? '' : t.slice(i + 1, j > i ? j : undefined); };
 class CSSRule {
   constructor(k = undefined, text, sheet, parent) { if (k !== S) illegal(); hidden(this, RULE, { text, sheet, parent, own: false }); }
-  get type() { return 0; } get parentRule() { return this[RULE].parent; } get parentStyleSheet() { return this[RULE].parent ? this[RULE].parent.parentStyleSheet : this[RULE].sheet; }
-  get cssText() { return squeeze(this[RULE].text); } set cssText(v) {}
+  get type() { const f = factOf(this, 'type'); return f ? f.call(this) : 0; } get parentRule() { return this[RULE].parent; } get parentStyleSheet() { return this[RULE].parent ? this[RULE].parent.parentStyleSheet : this[RULE].sheet; }
+  get cssText() { const f = factOf(this, 'cssText'); return f ? f.call(this) : squeeze(this[RULE].text); } set cssText(v) {}
 }
+// What each kind of rule answers; only the common class has the accessors.
+const RULE_FACTS = new Map(), factOf = (r, k) => { for (let p = Object.getPrototypeOf(r); p; p = Object.getPrototypeOf(p)) { const f = RULE_FACTS.get(p); if (f && f[k]) return f[k]; } return null; };
 constants(CSSRule, { STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE: 4, FONT_FACE_RULE: 5, PAGE_RULE: 6, MARGIN_RULE: 9, NAMESPACE_RULE: 10, KEYFRAMES_RULE: 7, KEYFRAME_RULE: 8, COUNTER_STYLE_RULE: 11, SUPPORTS_RULE: 12, FONT_FEATURE_VALUES_RULE: 14 });
 // The rule is no longer what the source says, nor is anything around it.
 const ruleChanged = r => { for (let x = r; x; x = x[RULE].parent) x[RULE].own = true; const sheet = r.parentStyleSheet; if (sheet) CSSStyleSheet.changed(sheet); };
 const sourceOf = r => r[RULE].own ? r.cssText : r[RULE].text;
 // The declarations live in an element that is not part of any page.
 const RULE_OF = new WeakMap();
-const styleOfRule = r => { const o = r[RULE]; if (!o.style) { const e = doc.createElement('i'); e.style.cssText = bodyOf(o.text); o.style = e.style; o.holder = e; hidden(o.style, 'parentRule', r); RULE_OF.set(e, r); $.watchStyle(e); } return o.style; };
-$.ruleStyle = e => { const r = RULE_OF.get(e); if (r) ruleChanged(r); };
+const styleOfRule = r => { const o = r[RULE]; if (!o.style) { const e = doc.createElement('i'), t = bodyOf(o.text); e.style.cssText = r instanceof CSSNestedDeclarations ? o.text : t.includes('{') ? firstOf($.splitRules(t, true)) : t; if (r instanceof CSSPositionTryRule) onlyPlaces(e.style); o.style = e.style; o.holder = e; hidden(o.style, 'parentRule', r); RULE_OF.set(e, r); $.watchStyle(e); } return o.style; };
+$.ruleStyle = e => { const r = RULE_OF.get(e); if (!r) return; if (r instanceof CSSPositionTryRule) onlyPlaces(e.style); ruleChanged(r); };
+// What a style rule says before the rules in it.
+const firstOf = all => all.length && all[0][0] === ';' ? all[0].slice(1) : '';
+const TRY_WORDS = /^((min-|max-)?(width|height|inline-size|block-size)|top|right|bottom|left|(inset|margin)(-.+)?|(align|justify|place)-self|position-(anchor|area))$/;
+const onlyPlaces = s => { for (let i = s.length; i--;) if (!TRY_WORDS.test(s[i])) s.removeProperty(s[i]); };
+const isNested = r => { for (; r; r = r[RULE].parent) if (r instanceof CSSStyleRule) return true; return false; };
 const block = style => { const t = style.cssText; return t ? `{ ${t} }` : '{ }'; };
 const styled = (C, more) => { accessor(C.prototype, 'style', function () { return styleOfRule(this); }, function (v) { styleOfRule(this).cssText = v; }); return C; };
-const groupList = o => o.list || (o.list = listOf(CSSRuleList, $.splitRules(bodyOf(o.text)).map(t => ruleOf(t, o.sheet, o.self)).filter(Boolean)));
+const groupList = o => { if (o.list) return o.list; const inner = isNested(o.self), all = $.splitRules(bodyOf(o.text), inner); if (o.self instanceof CSSStyleRule && all.length && all[0][0] === ';') all.shift(); return o.list = listOf(CSSRuleList, all.map(t => t[0] === ';' ? declarationsOf(t.slice(1), o.sheet, o.self) : ruleOf(t, o.sheet, o.self)).filter(Boolean)); };
+const declarationsOf = (t, sheet, parent) => { const r = new CSSNestedDeclarations(S, t.trim(), sheet, parent); return styleOfRule(r).length ? r : null; };
 class CSSGroupingRule extends CSSRule {
   constructor(...a) { super(...a); this[RULE].self = this; }
   get cssRules() { return groupList(this[RULE]); }
@@ -1222,7 +1230,7 @@ class CSSGroupingRule extends CSSRule {
   deleteRule(i) { need(arguments, 1); dropRule(groupList(this[RULE]), i >>> 0); ruleChanged(this); }
 }
 const addRule = (l, t, i, sheet, parent) => {
-  if (i > l.length) throw new DOMException(`Failed to execute 'insertRule': The index provided (${i}) is larger than the maximum index (${l.length}).`, 'IndexSizeError'); if (/^\s*@(import|namespace|layer)[^{;]*$/i.test(t)) t += ';'; const all = $.splitRules(t); if (parent && all.length === 1 && /^@(import|namespace)/i.test(all[0])) throw new DOMException("Failed to execute 'insertRule': Failed to insert the rule.", 'HierarchyRequestError'); const r = all.length === 1 ? ruleOf(all[0], sheet, parent) : null; if (!r) throw new DOMException(`Failed to execute 'insertRule': Failed to parse the rule '${t}'.`, 'SyntaxError');
+  if (i > l.length) throw new DOMException(`Failed to execute 'insertRule': The index provided (${i}) is larger than the maximum index (${l.length}).`, 'IndexSizeError'); if (/^\s*@(import|namespace|layer)[^{;]*$/i.test(t)) t += ';'; const all = $.splitRules(t); if (parent && all.length === 1 && /^@(import|namespace)/i.test(all[0])) throw new DOMException("Failed to execute 'insertRule': Failed to insert the rule.", 'HierarchyRequestError'); const r = all.length === 1 && all[0].includes('{') ? ruleOf(all[0], sheet, parent) : all.length && all[0][0] === '@' ? ruleOf(all[0], sheet, parent) : isNested(parent) ? declarationsOf(t, sheet, parent) : null; if (!r) throw new DOMException(`Failed to execute 'insertRule': Failed to parse the rule '${t}'.`, 'SyntaxError');
   const early = x => x instanceof CSSImportRule || x instanceof CSSNamespaceRule, hier = () => { throw new DOMException("Failed to execute 'insertRule': Failed to insert the rule.", 'HierarchyRequestError'); };
   if (early(r)) { if (parent || Array.prototype.slice.call(l, 0, i).some(x => !(x instanceof CSSImportRule || x instanceof CSSLayerStatementRule || x instanceof CSSNamespaceRule && r instanceof CSSNamespaceRule))) hier(); if (r instanceof CSSNamespaceRule && Array.prototype.some.call(l, x => !early(x))) throw new DOMException('Failed to insert the rule.', 'InvalidStateError'); } else if (l[i] && early(l[i]) && !(r instanceof CSSLayerStatementRule)) hier();
   slipIn(l, i, r); return i;
@@ -1231,10 +1239,12 @@ const dropRule = (l, i) => { if (i >= l.length) throw new DOMException(`Failed t
 const inside = l => l.length ? `{\n${Array.prototype.map.call(l, r => `  ${r.cssText.replace(/\n/g, '\n  ')}`).join('\n')}\n}` : '{\n}';
 class CSSStyleRule extends CSSGroupingRule {
   get type() { return 1; }
-  get selectorText() { const o = this[RULE]; return o.selector || (o.selector = tidySelector(headOf(o.text)) || squeeze(headOf(o.text))); } set selectorText(v) { const s = tidySelector(v); if (s) { styleOfRule(this); this[RULE].selector = s; ruleChanged(this); } }
-  get cssText() { return `${this.selectorText} ${block(styleOfRule(this))}`; } set cssText(v) {}
+  get selectorText() { const o = this[RULE]; if (!o.selector) { o.selector = tidySelector(headOf(o.text)) || squeeze(headOf(o.text)); if (isNested(o.parent)) o.selector = splitTop(o.selector).map(x => x.includes('&') ? x.trim() : `& ${x.trim()}`).join(', '); } return o.selector; } set selectorText(v) { const s = tidySelector(v); if (s) { styleOfRule(this); this[RULE].selector = s; ruleChanged(this); } }
+  get cssText() { const l = this.cssRules, own = styleOfRule(this); return `${this.selectorText} ${l.length ? own.length ? `{\n  ${own.cssText}\n${inside(l).slice(2)}` : inside(l) : block(own)}`; } set cssText(v) {}
 }
 styled(CSSStyleRule);
+class CSSNestedDeclarations extends CSSRule { get cssText() { return styleOfRule(this).cssText; } set cssText(v) {} }
+styled(CSSNestedDeclarations);
 class CSSConditionRule extends CSSGroupingRule { get conditionText() { return squeeze(headOf(this[RULE].text).replace(/^@[\w-]+/, '')); } }
 class CSSMediaRule extends CSSConditionRule {
   get type() { return 4; } get media() { const o = this[RULE]; return o.media || (o.media = new MediaList(S, headOf(o.text).replace(/^@media/i, ''), () => ruleChanged(this))); } set media(v) { this.media.mediaText = v; }
@@ -1279,6 +1289,39 @@ const CSSFontFaceRule = described('CSSFontFaceRule', 'font-face', 5), CSSPageRul
 accessor(CSSPageRule.prototype, 'selectorText', function () { return squeeze(headOf(this[RULE].text).replace(/^@page/i, '')); });
 for (const C of [CSSCounterStyleRule, CSSPropertyRule]) accessor(C.prototype, 'name', function () { return squeeze(headOf(this[RULE].text).replace(/^@[\w-]+/, '')); });
 getters(CSSPropertyRule.prototype, { syntax() { return this.style.getPropertyValue('syntax').replace(/^["']|["']$/g, ''); }, inherits() { return this.style.getPropertyValue('inherits') === 'true'; }, initialValue() { return this.style.getPropertyValue('initial-value') || null; } });
+class CSSPositionTryDescriptors extends $.CSSStyleDeclaration {}
+for (const n of 'top right bottom left width height inline-size block-size inset inset-block inset-block-start inset-block-end inset-inline inset-inline-start inset-inline-end margin margin-top margin-right margin-bottom margin-left margin-block margin-block-start margin-block-end margin-inline margin-inline-start margin-inline-end min-width min-height min-inline-size min-block-size max-width max-height max-inline-size max-block-size align-self justify-self place-self position-anchor position-area'.split(' ')) for (const k of new Set([n, n.replace(/-(\w)/g, (x, c) => c.toUpperCase())])) accessor(CSSPositionTryDescriptors.prototype, k, function () { return this.getPropertyValue(n); }, function (v) { this.setProperty(n, v); });
+class CSSPositionTryRule extends CSSRule { get name() { return squeeze(headOf(this[RULE].text).replace(/^@[\w-]+/, '')); } get style() { const o = this[RULE]; return o.typed || (o.typed = Object.setPrototypeOf(styleOfRule(this), CSSPositionTryDescriptors.prototype)); } set style(v) { this.style.cssText = v; } get cssText() { return `@position-try ${this.name} ${block(this.style)}`; } set cssText(v) {} }
+// Rules whose declarations no element knows.
+const saidIn = (r, n) => { const o = r[RULE]; if (!o.parts) o.parts = new Map(splitTop(bodyOf(o.text), ';').map(d => { const i = d.indexOf(':'); return i > 0 ? [d.slice(0, i).trim().toLowerCase(), squeeze(d.slice(i + 1))] : null; }).filter(Boolean)); return o.parts.get(n) || ''; };
+const families = t => splitTop(t).map(x => { x = squeeze(x); const m = /^(["'])(.*)\1$/.exec(x); return m && /^[a-z_][\w-]*$/i.test(m[2]) ? m[2] : m ? `"${m[2]}"` : x; }).join(', ');
+const colorText = c => { const e = doc.createElement('i'); e.style.color = c; return e.style.color || c; };
+class CSSFontPaletteValuesRule extends CSSRule {
+  get name() { return squeeze(headOf(this[RULE].text).replace(/^@[\w-]+/, '')); } get fontFamily() { return families(saidIn(this, 'font-family')); } get basePalette() { return saidIn(this, 'base-palette'); }
+  get overrideColors() { return splitTop(saidIn(this, 'override-colors')).map(squeeze).filter(Boolean).map(x => { const i = x.indexOf(' '); return `${x.slice(0, i)} ${colorText(x.slice(i + 1))}`; }).join(', '); }
+  get cssText() { const l = [['font-family', this.fontFamily], ['base-palette', this.basePalette], ['override-colors', this.overrideColors]].filter(p => p[1]).map(p => `${p[0]}: ${p[1]};`).join(' '); return `@font-palette-values ${this.name} { ${l}${l ? ' ' : ''}}`; } set cssText(v) {}
+}
+class CSSViewTransitionRule extends CSSRule {
+  get navigation() { return saidIn(this, 'navigation').toLowerCase(); } get types() { const o = this[RULE]; return o.types || (o.types = Object.freeze(saidIn(this, 'types').split(' ').filter(x => x && x !== 'none'))); }
+  get cssText() { const t = this.types.join(' '); return `@view-transition { ${this.navigation ? `navigation: ${this.navigation}; ` : ''}${t ? `types: ${t}; ` : ''}}`; } set cssText(v) {}
+}
+const FEATURES = { annotation: 1, ornaments: 1, stylistic: 1, swash: 1, 'character-variant': 2, styleset: 99 };
+class CSSFontFeatureValuesMap {
+  constructor(k, all, most, changed) { if (k !== S) illegal(); hidden(this, S, { all, most, changed }); }
+  get size() { return this[S].all.size; } get(n) { return this[S].all.get(`${n}`); } has(n) { return this[S].all.has(`${n}`); } entries() { return this[S].all.entries(); } keys() { return this[S].all.keys(); } values() { return this[S].all.values(); } forEach(f, o) { this[S].all.forEach((v, k) => f.call(o, v, k, this)); }
+  set(n, v) { const s = this[S], l = (Array.isArray(v) ? v : [v]).map(x => x >>> 0); if (!l.length || l.length > s.most) throw new DOMException("Failed to execute 'set' on 'CSSFontFeatureValuesMap': Invalid number of values.", 'InvalidAccessError'); s.all.set(`${n}`, l); s.changed(); return this; } delete(n) { const r = this[S].all.delete(`${n}`); this[S].changed(); return r; } clear() { this[S].all.clear(); this[S].changed(); }
+}
+hidden(CSSFontFeatureValuesMap.prototype, Symbol.iterator, CSSFontFeatureValuesMap.prototype.entries);
+class CSSFontFeatureValuesRule extends CSSRule {
+  get type() { return 14; } get fontFamily() { const o = this[RULE]; return o.family || (o.family = families(headOf(o.text).replace(/^@[\w-]+/, ''))); } set fontFamily(v) { this[RULE].family = families(`${v}`); ruleChanged(this); }
+  get cssText() { const all = Object.keys(FEATURES).map(k => [k, featuresOf(this, k)]).filter(p => p[1].size).map(p => `@${p[0]} { ${[...p[1]].map(([n, v]) => `${n}: ${v.join(' ')}; `).join('')}} `).join(''); return `@font-feature-values ${this.fontFamily} { ${all}}`; } set cssText(v) {}
+}
+const featuresOf = (r, kind) => {
+  const o = r[RULE], sets = o.sets || (o.sets = {}); if (sets[kind]) return sets[kind]; const all = new Map(), most = FEATURES[kind];
+  for (const t of $.splitRules(bodyOf(o.text))) if (squeeze(headOf(t)).toLowerCase() === `@${kind}`) for (const d of splitTop(bodyOf(t), ';')) { const i = d.indexOf(':'), v = i > 0 ? squeeze(d.slice(i + 1)).split(' ') : []; if (v.length && v.length <= most && v.every(x => /^\d+$/.test(x))) all.set(d.slice(0, i).trim(), v.map(Number)); }
+  return sets[kind] = new CSSFontFeatureValuesMap(S, all, most, () => ruleChanged(r));
+};
+for (const k in FEATURES) accessor(CSSFontFeatureValuesRule.prototype, k.replace(/-(\w)/g, (x, c) => c.toUpperCase()), function () { return featuresOf(this, k); });
 class CSSImportRule extends CSSRule {
   #parts() { const o = this[RULE]; if (!o.parts) { const m = /^@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)|"([^"]*)"|'([^']*)')\s*([^]*?);?\s*$/i.exec(o.text) || []; let rest = m[6] || '', layer = null, supports = null; rest = rest.replace(/^layer(\(([^)]*)\))?(?=\s|$)/i, (x, a, n) => { layer = n ? n.trim() : ''; return ''; }).trim().replace(/^supports\(((?:[^()]|\([^()]*\))*)\)/i, (x, c) => { supports = c.trim(); return ''; }); o.parts = { href: m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? '', layer, supports, media: new MediaList(S, rest, () => ruleChanged(this)) }; } return o.parts; }
   get type() { return 3; } get href() { return this.#parts().href; } get layerName() { return this.#parts().layer; } get supportsText() { return this.#parts().supports; } get media() { return this.#parts().media; } set media(v) { this.media.mediaText = v; }
@@ -1286,7 +1329,7 @@ class CSSImportRule extends CSSRule {
   get cssText() { const p = this.#parts(), m = p.media.mediaText; return `@import url("${p.href}")${p.layer === null ? '' : p.layer ? ` layer(${p.layer})` : ' layer'}${p.supports === null ? '' : ` supports(${p.supports})`}${m ? ` ${m}` : ''};`; } set cssText(v) {}
 }
 class CSSNamespaceRule extends CSSRule { #m() { return /^@namespace\s+(?:([\w-]+)\s+)?(?:url\(\s*["']?([^"')]*)["']?\s*\)|["']([^"']*)["'])/i.exec(this[RULE].text) || []; } get type() { return 10; } get prefix() { return this.#m()[1] || ''; } get namespaceURI() { const m = this.#m(); return m[2] || m[3] || ''; } get cssText() { return `@namespace ${this.prefix ? `${this.prefix} ` : ''}url("${this.namespaceURI}");`; } set cssText(v) {} }
-const AT_RULES = { media: CSSMediaRule, supports: CSSSupportsRule, container: CSSContainerRule, scope: CSSScopeRule, 'starting-style': CSSStartingStyleRule, keyframes: CSSKeyframesRule, '-webkit-keyframes': CSSKeyframesRule, 'font-face': CSSFontFaceRule, page: CSSPageRule, 'counter-style': CSSCounterStyleRule, property: CSSPropertyRule, import: CSSImportRule, namespace: CSSNamespaceRule };
+const AT_RULES = { media: CSSMediaRule, supports: CSSSupportsRule, container: CSSContainerRule, scope: CSSScopeRule, 'starting-style': CSSStartingStyleRule, keyframes: CSSKeyframesRule, '-webkit-keyframes': CSSKeyframesRule, 'font-face': CSSFontFaceRule, page: CSSPageRule, 'counter-style': CSSCounterStyleRule, 'position-try': CSSPositionTryRule, 'font-feature-values': CSSFontFeatureValuesRule, 'font-palette-values': CSSFontPaletteValuesRule, 'view-transition': CSSViewTransitionRule, property: CSSPropertyRule, import: CSSImportRule, namespace: CSSNamespaceRule };
 const ruleOf = (t, sheet, parent) => {
   const open = t.includes('{'); if (t[0] !== '@') return open && ((parent && parent instanceof CSSStyleRule) || $.isSelector(headOf(t))) ? new CSSStyleRule(S, t, sheet, parent) : null;
   const name = /^@([\w-]+)/.exec(t); if (!name) return null; const n = name[1].toLowerCase(); if (n === 'layer') return open ? new CSSLayerBlockRule(S, t, sheet, parent) : new CSSLayerStatementRule(S, t, sheet, parent);
@@ -1772,12 +1815,12 @@ const order = b => {
   if (what) {
     if (!dispatch(t, trust(new CommandEvent('command', { cancelable: true, composed: true, source: b, command: what })), true)) return;
     const [verb, on] = what.split('-');
-    if (on === 'popover' && t.popover !== null) t.togglePopover(verb === 'toggle' ? undefined : verb === 'show');
+    if (on === 'popover' && t.popover !== null) t.togglePopover({ source: b, force: verb === 'toggle' ? undefined : verb === 'show' });
     else if (t.localName === 'dialog') { if (what === 'show-modal') { if (!t.open && t.isConnected) t.showModal(); } else if (what === 'close') t.close(b.getAttribute('value') === null ? undefined : b.value); else if (what === 'request-close') t.requestClose(b.getAttribute('value') === null ? undefined : b.value); }
   }
   if (b.hasAttribute('commandfor')) return;
   const p = b.popoverTargetElement;
-  if (p && p.popover !== null) { const how = b.popoverTargetAction; p.togglePopover(how === 'toggle' ? undefined : how === 'show'); }
+  if (p && p.popover !== null) { const how = b.popoverTargetAction; p.togglePopover({ source: b, force: how === 'toggle' ? undefined : how === 'show' }); }
 };
 element('HTMLDetailsElement', 'details', 'name', class extends HTMLElement { get open() { return $.flag(this, 'open'); } set open(v) { if (this.open !== !!v) { $.setFlag(this, 'open', !!v); this.toggleAttribute('open', !!v); $.task(() => dispatch(this, new Event('toggle'))); } } });
 const fitting = (e, name) => { if (e === null || e === undefined) return; if (!(e instanceof HTMLElement)) throw new TypeError("Failed to convert value to 'HTMLElement'."); if (e.localName !== name) throw new DOMException(`Not a ${name} element.`, 'HierarchyRequestError'); };
@@ -2360,7 +2403,8 @@ $.install(Node.prototype, Element.prototype, Document.prototype, DocumentFragmen
 const CSSStyleDeclaration = $.CSSStyleDeclaration;
 hidden(CSSStyleDeclaration.prototype, Symbol.iterator, Array.prototype.values);
 define('CSSStyleDeclaration', CSSStyleDeclaration);
-const RULE_CLASSES = [StyleSheet, CSSStyleSheet, StyleSheetList, MediaList, CSSRuleList, CSSRule, CSSGroupingRule, CSSStyleRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSScopeRule, CSSStartingStyleRule, CSSKeyframeRule, CSSKeyframesRule, CSSFontFaceDescriptors, CSSFontFaceRule, CSSPageRule, CSSCounterStyleRule, CSSPropertyRule, CSSImportRule, CSSNamespaceRule];
+const RULE_CLASSES = [CSSNestedDeclarations, CSSPositionTryRule, CSSPositionTryDescriptors, CSSFontFeatureValuesRule, CSSFontPaletteValuesRule, CSSViewTransitionRule, StyleSheet, CSSStyleSheet, StyleSheetList, MediaList, CSSRuleList, CSSRule, CSSGroupingRule, CSSStyleRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSScopeRule, CSSStartingStyleRule, CSSKeyframeRule, CSSKeyframesRule, CSSFontFaceDescriptors, CSSFontFaceRule, CSSPageRule, CSSCounterStyleRule, CSSPropertyRule, CSSImportRule, CSSNamespaceRule];
+for (const C of RULE_CLASSES) if (C.prototype instanceof CSSRule) { const f = {}; for (const k of ['type', 'cssText']) { const d = Object.getOwnPropertyDescriptor(C.prototype, k); if (d) { f[k] = d.get; delete C.prototype[k]; } } RULE_FACTS.set(C.prototype, f); }
 expose(...RULE_CLASSES); RULE_CLASSES.forEach(c => tagged(c));
 
 // ---- Watching for changes ----

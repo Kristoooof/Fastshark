@@ -107,6 +107,7 @@ impl Layout {
             images: self.images.clone(),
             fonts: self.fonts.clone(),
             lit: None,
+            follows: self.follows.clone(),
         })
     }
 }

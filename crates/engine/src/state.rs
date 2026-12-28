@@ -5,6 +5,7 @@ use crate::css::sheet::Room;
 use crate::dom::{Document, NodeId};
 use crate::fast::HashMap;
 use crate::image::ImageData;
+use crate::layout::Scrolls;
 use crate::net::Post;
 use std::sync::Arc;
 use url::Url;
@@ -36,6 +37,9 @@ pub struct State {
     /// Sizes of the elements that rules ask for with `@container`, as the last
     /// layout had them.
     pub rooms: HashMap<NodeId, Room>,
+    /// Where the page and the boxes in it are scrolled to, as long as the place
+    /// of something else depends on it.
+    pub scrolls: (f32, Scrolls),
     /// Attributes that differ from the document; `None` means removed.
     attrs: HashMap<(NodeId, &'static str), Option<String>>,
     pub drawings: HashMap<NodeId, Drawing>,

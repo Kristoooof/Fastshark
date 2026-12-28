@@ -1,5 +1,6 @@
 //! Computed styles and the cascade.
 
+use crate::css::anchor::{self, Tether};
 use crate::css::background::Layers;
 use crate::css::color::Color;
 use crate::css::effects::{Clip, Filter, Matrix, Shadow, Transform};
@@ -97,6 +98,7 @@ pub struct Rare {
     pub snap_stop: bool,
     pub snap_padding: [Lp; 4],
     pub snap_margin: [f32; 4],
+    pub tether: Option<Arc<Tether>>,
 }
 
 impl Default for Rare {
@@ -109,6 +111,7 @@ impl Default for Rare {
             snap_stop: false,
             snap_padding: [Lp::ZERO; 4],
             snap_margin: [0.0; 4],
+            tether: None,
         }
     }
 }
@@ -491,6 +494,10 @@ impl ComputedStyle {
     /// inherited.
     /// Whether a box looks different at most, but has the same size and place
     /// and the same role for others.
+    pub fn tether(&self) -> Option<&Tether> {
+        self.rare.as_ref()?.tether.as_deref()
+    }
+
     pub fn is_placed_like(&self, o: &ComputedStyle) -> bool {
         let role = |s: &ComputedStyle| (s.transform.is_some(), s.filter.is_some(), s.opacity < 1.0);
         let layers = match (&self.layers, &o.layers) {
@@ -579,7 +586,9 @@ impl ComputedStyle {
             "scrollbar-color" => copy!(bar_colors),
             "border-image" => copy!(frame),
             // Nobody takes over only some of these.
-            "scrollbar-width" | "scroll-snap-type" | "scroll-snap-align" | "overscroll-behavior" => copy!(rare),
+            "scrollbar-width" | "scroll-snap-type" | "scroll-snap-align" | "overscroll-behavior" | "anchor-name" => {
+                copy!(rare)
+            }
             "visibility" => copy!(hidden),
             "pointer-events" => copy!(untouchable),
             "appearance" | "-webkit-appearance" => copy!(plain),
@@ -1297,9 +1306,11 @@ pub fn reached_by_sheets(
     let flat = if doc.has_shadows() { Flat::new(doc) } else { Flat::default() };
     let (mut c, _) = sheets.cascade(&few, doc, &flat, viewport, state);
     let has_keyframes = few.document.iter().any(|s| !s.keyframes.is_empty());
+    let has_tries = few.document.iter().any(|s| !s.tries.is_empty());
     let moves = |s: Option<&Arc<ComputedStyle>>| s.is_some_and(|s| s.motion.is_some());
     let is_reached = |n: &NodeId| {
-        has_keyframes && (moves(tree.get(*n)) || parts(doc, *n).iter().any(|p| moves(tree.pseudo(*n, *p))))
+        has_tries && tree.get(*n).is_some_and(|s| s.tether().is_some_and(|t| !t.tries.is_empty()))
+            || has_keyframes && (moves(tree.get(*n)) || parts(doc, *n).iter().any(|p| moves(tree.pseudo(*n, *p))))
             || c.find_rules(*n).iter().any(|(_, m)| !m.author.is_empty())
     };
     Some(doc.deep(Document::ROOT).into_iter().filter(|n| doc.is_element(*n)).filter(is_reached).collect())
@@ -1620,8 +1631,33 @@ impl Counters {
 }
 
 impl<'a> Cascade<'a> {
-    /// Adds what animations do to a style.
+    /// Adds what animations do to a style, and where else the box may go.
     fn moved(
+        &self,
+        animator: &mut Option<&mut Animator>,
+        key: motion::Key,
+        base: Arc<ComputedStyle>,
+        parent: &Arc<ComputedStyle>,
+        old: Option<&Arc<ComputedStyle>>,
+    ) -> Arc<ComputedStyle> {
+        let new = self.animated(animator, key, base, parent, old);
+        if new.tether().is_none_or(|t| t.tries.is_empty()) {
+            return new;
+        }
+        let u = UnitContext::new(new.font_size, self.rem, self.viewport.width, self.viewport.height);
+        let rule = |name: &str, s: &mut ComputedStyle| {
+            let hit = self.sheets.iter().rev().flat_map(|s| s.tries.iter().rev()).find(|(n, _)| **n == *name);
+            for (name, value) in hit.iter().flat_map(|(_, l)| l.iter()) {
+                let resolved = if value.contains("var(") { new.resolve_vars(value) } else { None };
+                let text = resolved.as_deref().unwrap_or(value);
+                parse_declaration(name, text).iter().for_each(|p| p.apply(s, parent, &u));
+            }
+            hit.is_some()
+        };
+        anchor::with_options(new.clone(), &rule)
+    }
+
+    fn animated(
         &self,
         animator: &mut Option<&mut Animator>,
         key: motion::Key,

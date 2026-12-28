@@ -1032,3 +1032,13 @@ fn chosen_again() {
 fn scroll_motion() {
     compare("scroll_motion");
 }
+
+#[test]
+fn anchors() {
+    compare("anchors");
+}
+
+#[test]
+fn nested_rules() {
+    compare("nested_rules");
+}

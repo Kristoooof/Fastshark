@@ -108,12 +108,17 @@ pub struct Stylesheet {
     dynamic: Vec<(u32, u16)>,
     pub fonts: Vec<FontFace>,
     pub keyframes: Vec<(Box<str>, Arc<Keyframes>)>,
+    /// `@position-try` rules with their declarations.
+    pub tries: Vec<(Box<str>, Declarations)>,
     /// Something in here moves by itself or when it changes.
     pub moves: bool,
     /// Registered custom properties.
     pub registered: Vec<Registered>,
     pub traits: Traits,
 }
+
+/// Names and values as they are written.
+pub type Declarations = Vec<(Box<str>, Box<str>)>;
 
 /// An `@property` rule.
 #[derive(Clone, Debug, PartialEq)]
@@ -839,6 +844,15 @@ impl Stylesheet {
                 });
             }
             "font-face" => self.fonts.extend(font_face(body)),
+            "position-try" => {
+                let one = |d: &str| {
+                    let (name, value) = d.split_once(':')?;
+                    let (name, value) = (name.trim().to_ascii_lowercase(), value.trim());
+                    let is_good = super::anchor::may_try(&name) && !value.ends_with("!important");
+                    is_good.then(|| (name.into(), value.into()))
+                };
+                self.tries.push((args.trim().into(), body.split(';').filter_map(one).collect()));
+            }
             "keyframes" | "-webkit-keyframes" => {
                 let name = args.trim().trim_matches(['"', '\'']);
                 self.keyframes.push((name.into(), Arc::new(keyframes(body))));

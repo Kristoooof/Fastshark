@@ -3,6 +3,7 @@
 //! The box tree is temporary. Only the fragment tree survives, which is
 //! immutable and reference counted, so tabs of equal width can share it.
 
+mod anchor;
 mod block;
 mod boxes;
 pub mod changes;
@@ -33,7 +34,7 @@ use crate::text::{FontSet, Shaped, TextBackend};
 use boxes::{BoxKind, BoxNode};
 use field::Lines;
 use float::Floats;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 /// Everything a page has loaded besides its styles.
@@ -274,6 +275,8 @@ pub struct Layout {
     pub lit: Option<Arc<crate::select::Lit>>,
     /// Keeps the fonts of the shaped text loaded.
     pub fonts: Option<Arc<FontSet>>,
+    /// Boxes that lie elsewhere when something is scrolled.
+    pub follows: Vec<NodeId>,
 }
 
 impl Layout {
@@ -777,6 +780,15 @@ struct Ctx<'a> {
     /// Results of the last layout, and which elements they are wrong for.
     before: Option<(&'a Kept, &'a HashSet<NodeId>)>,
     kept: RefCell<Kept>,
+    doc: &'a Document,
+    styles: &'a StyleTree,
+    /// Where the page and the boxes in it are scrolled to.
+    scrolls: &'a (f32, Scrolls),
+    /// Boxes whose place depends on that.
+    follows: RefCell<Vec<NodeId>>,
+    /// How many more places may be tried for them. Such boxes inside of each
+    /// other would take exponential time.
+    tries: Cell<u32>,
 }
 
 type KeptKey = (NodeId, Display, [u32; 5]);
@@ -796,11 +808,27 @@ struct KeptOut {
 pub struct Kept {
     outs: HashMap<KeptKey, KeptOut>,
     intrinsic: HashMap<(NodeId, Display), (f32, f32)>,
+    /// Which of the places that a box may have is good, and which one was when
+    /// the user saw it last.
+    trying: Tried,
+    tried: Tried,
     /// What the boxes are made of.
     boxes: RefCell<HashMap<NodeId, boxes::KeptBox>>,
 }
 
+type Tried = HashMap<NodeId, (Arc<ComputedStyle>, usize)>;
+
 impl Kept {
+    /// Whether a box has more than one place where it may be.
+    pub fn has_tried(&self) -> bool {
+        !self.tried.is_empty()
+    }
+
+    /// What there is now is shown to the user.
+    pub fn show(&mut self) {
+        self.tried.clone_from(&self.trying);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.outs.is_empty()
     }
@@ -898,7 +926,16 @@ pub fn layout_again(
         intrinsic: RefCell::default(),
         floats: RefCell::default(),
         before,
-        kept: RefCell::default(),
+        kept: RefCell::new(before.map_or_else(Kept::default, |(k, _)| Kept {
+            trying: k.trying.clone(),
+            tried: k.tried.clone(),
+            ..Kept::default()
+        })),
+        doc,
+        styles,
+        scrolls: &resources.state.scrolls,
+        follows: RefCell::default(),
+        tries: Cell::new(2000),
     };
     let mut out = ctx.layout(&root, Space::new(viewport.width, Some(viewport.height)));
     let offset = out.top.value();
@@ -915,11 +952,50 @@ pub fn layout_again(
     // Whatever found no positioned ancestor refers to the initial containing block.
     let mut fixed = Vec::new();
     let mut queue = std::mem::take(&mut out.pending);
-    while let Some(p) = queue.pop() {
+    // Those that lie next to others come after them.
+    let mut tied = Vec::new();
+    let (down, across) = (ctx.scrolls.0, left_of(&ctx.scrolls.1));
+    loop {
+        let (p, place) = match queue.pop() {
+            Some(p) if anchor::is_tied(&p.b.style) => {
+                let list = if p.b.style.position == Position::Fixed { &mut fixed } else { &mut children };
+                tied.push((p, list.len()));
+                list.push(Child {
+                    x: 0.0,
+                    y: 0.0,
+                    frag: Arc::new(Fragment::new(p.b.node, &p.b.style, 0.0, 0.0, FragmentKind::Anonymous, Vec::new())),
+                });
+                continue;
+            }
+            Some(p) => (p, None),
+            None => match tied.pop() {
+                Some((p, i)) => (p, Some(i)),
+                None => break,
+            },
+        };
         let is_fixed = p.b.style.position == Position::Fixed;
-        let (c, nested) = ctx.place_out_of_flow(p, viewport.width, viewport.height);
+        // Dialogs and popovers lie above the page and do not know where they
+        // would be in it.
+        let on_top = || TOP.iter().any(|a| doc.attr(p.b.node, a).is_some());
+        let p = if is_fixed && p.b.own && on_top() { Pending { x: 0.0, y: 0.0, ..p } } else { p };
+        let (c, nested) = if place.is_some() {
+            let v = viewport.height;
+            let (page, over) = if is_fixed { ((across, -down), (0.0, 0.0)) } else { ((0.0, 0.0), (-across, down)) };
+            let port = if is_fixed { (0.0, v) } else { (down, down + v) };
+            let near = [
+                anchor::Near { boxes: &children, at: page, port, moves: is_fixed },
+                anchor::Near { boxes: &fixed, at: over, port, moves: !is_fixed },
+            ];
+            ctx.place_tied(p, viewport.width, v, &near)
+        } else {
+            ctx.place_out_of_flow(p, viewport.width, viewport.height)
+        };
         queue.extend(nested);
-        if is_fixed { fixed.push(c) } else { children.push(c) }
+        let list = if is_fixed { &mut fixed } else { &mut children };
+        match place {
+            Some(i) => list[i] = c,
+            None => list.push(c),
+        }
     }
     fixed.reverse();
     children[1..].reverse();
@@ -958,9 +1034,13 @@ pub fn layout_again(
         images: resources.images.clone(),
         fonts: resources.fonts.clone(),
         lit: None,
+        follows: ctx.follows.take(),
     };
     (layout, kept)
 }
+
+/// Attributes that the scripts of the browser set.
+const TOP: [&str; 2] = ["data-fastshark-popover", "data-fastshark-modal"];
 
 /// Whether the page hides what is too large: sideways, or up and down. `<html>`
 /// has a say in it, or else `<body>`.
@@ -984,6 +1064,23 @@ fn relative_offset(s: &ComputedStyle, w: f32, h: Option<f32>) -> (f32, f32) {
     let x = get(3, Some(w)).or_else(|| get(1, Some(w)).map(|v| -v)).unwrap_or(0.0);
     let y = get(0, h).or_else(|| get(2, h).map(|v| -v)).unwrap_or(0.0);
     (x, y)
+}
+
+/// Puts a box out of the flow in its place, and what left it in turn.
+fn settle<'a>(p: Pending<'a>, out: Out<'a>, (x, y): (f32, f32)) -> (Child, Vec<Pending<'a>>) {
+    let nested = out.pending.iter().map(|n| Pending {
+        x: n.x + x,
+        y: n.y + y,
+        fade: n.fade * p.fade,
+        over: p.over.or(n.over),
+        ..*n
+    });
+    let nested = nested.collect();
+    let mut frag = out.frag;
+    if p.fade < 1.0 || p.over.is_some() {
+        frag = Arc::new(Fragment { fade: p.fade, over: p.over, ..Fragment::clone(&frag) });
+    }
+    (Child { x, y, frag }, nested)
 }
 
 impl<'a> Ctx<'a> {
@@ -1225,17 +1322,31 @@ impl<'a> Ctx<'a> {
                 !own
             });
             let ranks = ranks_of(b, &queue);
-            let mut adopted = Vec::with_capacity(queue.len());
-            for (p, rank) in queue.into_iter().zip(ranks) {
+            let mut adopted: Vec<(usize, Child)> = Vec::with_capacity(queue.len());
+            // Those that lie next to others come after them.
+            let mut all: Vec<_> = queue.into_iter().zip(ranks).enumerate().collect();
+            all.sort_by_key(|(_, (p, _))| anchor::is_tied(&p.b.style));
+            let mut places = Vec::with_capacity(all.len());
+            for (i, (p, rank)) in all {
+                places.push(i);
                 let (bl, bt) = (e.border[3], e.border[0]);
                 let shifted = Pending { x: p.x - bl, y: p.y - bt, ..p };
-                let (mut c, nested) = self.place_out_of_flow(shifted, w - bl - e.border[1], h - bt - e.border[2]);
+                let (pw, ph) = (w - bl - e.border[1], h - bt - e.border[2]);
+                let (mut c, nested) = if anchor::is_tied(&p.b.style) {
+                    let done: Vec<Child> = adopted.iter().map(|(_, c)| c.clone()).collect();
+                    let near = |boxes| anchor::Near { boxes, at: (-bl, -bt), port: (f32::MIN, f32::MAX), moves: false };
+                    self.place_tied(shifted, pw, ph, &[near(&inner.children), near(&done)])
+                } else {
+                    self.place_out_of_flow(shifted, pw, ph)
+                };
                 c.x += bl;
                 c.y += bt;
                 pending.extend(nested.into_iter().map(|n| Pending { x: n.x + bl, y: n.y + bt, ..n }));
                 adopted.push((rank, c));
             }
-            mix(b, &mut inner.children, adopted);
+            let mut adopted: Vec<_> = places.into_iter().zip(adopted).collect();
+            adopted.sort_by_key(|(i, _)| *i);
+            mix(b, &mut inner.children, adopted.into_iter().map(|(_, a)| a).collect());
         }
         // Who leaves a translucent box stays as translucent, and in its place
         // among the others.
@@ -1360,19 +1471,7 @@ impl<'a> Ctx<'a> {
             };
         let x = place(left, right, w, fw, 3, 1, p.x);
         let y = place(top, bottom, h, fh, 0, 2, p.y);
-        let nested = out.pending.iter().map(|n| Pending {
-            x: n.x + x,
-            y: n.y + y,
-            fade: n.fade * p.fade,
-            over: p.over.or(n.over),
-            ..*n
-        });
-        let nested = nested.collect();
-        let mut frag = out.frag;
-        if p.fade < 1.0 || p.over.is_some() {
-            frag = Arc::new(Fragment { fade: p.fade, over: p.over, ..Fragment::clone(&frag) });
-        }
-        (Child { x, y, frag }, nested)
+        settle(p, out, (x, y))
     }
 
     /// Min-content and max-content width, including margins.

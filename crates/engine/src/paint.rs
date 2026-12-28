@@ -2882,11 +2882,20 @@ impl Pass<'_> {
             // leaves most of that out.
             let edge = shape_radii.iter().fold(0.0, |a: f32, b| a.max(*b)).ceil().px() + 2 * reach + 2 * z as i32;
             let spare = |len: i32| (len - 2 * edge).max(0) / z as i32 * z as i32;
-            let (cut_x, cut_y) = (spare(shape.x1 - shape.x0), spare(shape.y1 - shape.y0));
+            let (mut cut_x, mut cut_y) = (spare(shape.x1 - shape.x0), spare(shape.y1 - shape.y0));
             let (sw, sh) = ((shape.x1 - shape.x0 - cut_x).max(0), (shape.y1 - shape.y0 - cut_y).max(0));
-            let size = |len: i32| (((len + 2 * reach) as f32 / z).ceil() as usize + 1).max(2);
-            let (w, h) = (size(sw), size(sh));
-            let small = [reach, reach, reach + sw, reach + sh].map(|v| v as f32 / z);
+            let size = |len: i32| ((len as f32 / z).ceil() as usize + 1).max(2);
+            let (mut w, mut h) = (size(sw + 2 * reach), size(sh + 2 * reach));
+            let mut from = (outer.x0, outer.y0);
+            let mut stencil = [reach, reach, reach + sw, reach + sh];
+            // Of a shape with huge corners only what can be seen is made.
+            let seen = Rect { x0: area.x0 - reach, y0: area.y0 - reach, x1: area.x1 + reach, y1: area.y1 + reach };
+            let (seen_w, seen_h) = (size(seen.x1 - seen.x0), size(seen.y1 - seen.y0));
+            if seen_w * seen_h < w * h {
+                (w, h, cut_x, cut_y, from) = (seen_w, seen_h, 0, 0, (seen.x0, seen.y0));
+                stencil = [shape.x0 - from.0, shape.y0 - from.1, shape.x1 - from.0, shape.y1 - from.1];
+            }
+            let small = stencil.map(|v| v as f32 / z);
             let small_radii = shape_radii.map(|v| v / z);
             let mut mask = vec![0u8; w * h];
             for (y, row) in mask.chunks_exact_mut(w).enumerate() {
@@ -2901,12 +2910,12 @@ impl Pass<'_> {
                 let v = if z == 1.0 { v as f32 } else { (v as f32 + 0.5) / z - 0.5 }.clamp(0.0, (n - 1) as f32);
                 (v as usize, (v as usize + 1).min(n - 1), v.fract())
             };
-            let columns: Vec<_> = (area.x0..area.x1).map(|x| place(x - outer.x0, cut_x, w)).collect();
+            let columns: Vec<_> = (area.x0..area.x1).map(|x| place(x - from.0, cut_x, w)).collect();
             let mut line = vec![0u32; columns.len()];
             let mut last = None;
             let layer = canvas.layer;
             for y in area.y0..area.y1 {
-                let at = place(y - outer.y0, cut_y, h);
+                let at = place(y - from.1, cut_y, h);
                 if last.replace(at) != Some(at) {
                     let (a, b) = (&mask[at.0 * w..][..w], &mask[at.1 * w..][..w]);
                     for (out, (i, j, f)) in line.iter_mut().zip(&columns) {

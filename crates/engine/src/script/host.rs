@@ -816,21 +816,44 @@ fn make_sheet(vm: &mut Vm, c: Call) -> Res {
 }
 
 /// Cuts a sheet into its rules.
+/// `(text, inside of a style rule)`. There, declarations between the rules come
+/// as well, with a `;` in front.
 fn split_rules(vm: &mut Vm, c: Call) -> Res {
     let text = arg_text(vm, c, 0)?;
+    let with_own = vm.arg(c, 1).truthy();
     let text = crate::css::syntax::strip_comments(&text);
-    let (mut out, mut pos) = (Vec::new(), 0);
+    let (mut out, mut pos, mut own) = (Vec::new(), 0, String::new());
     while pos < text.len() {
         let end = scan_until(&text, pos, b"{;");
+        let is_block = text.as_bytes().get(end) == Some(&b'{');
+        let start = text.get(pos..end).unwrap_or_default().trim_start();
+        if with_own && !start.starts_with('@') {
+            // Values of custom properties may have braces.
+            let is_custom = start.starts_with("--") && start.contains(':');
+            if !is_block || is_custom {
+                let end = if is_custom { scan_until(&text, pos, b";") } else { end };
+                own += text.get(pos..end).unwrap_or_default();
+                own.push(';');
+                pos = end + 1;
+                continue;
+            }
+        }
         if end >= text.len() {
             break;
         }
-        let end = if text.as_bytes()[end] == b'{' { scan_until(&text, end + 1, b"}") } else { end };
+        let end = if is_block { scan_until(&text, end + 1, b"}") } else { end };
         let rule = text.get(pos..(end + 1).min(text.len())).unwrap_or_default().trim();
         if !rule.is_empty() && rule != ";" {
+            let before = std::mem::take(&mut own);
+            if before.contains(':') {
+                out.push(text_value(&format!(";{before}")));
+            }
             out.push(text_value(rule));
         }
         pos = end + 1;
+    }
+    if own.contains(':') {
+        out.push(text_value(&format!(";{own}")));
     }
     Ok(Value::Obj(vm.new_array(out)))
 }
@@ -1078,6 +1101,11 @@ pub fn scroll_box(w: &mut World, n: NodeId, x: Option<f32>, y: Option<f32>) {
 fn try_scrolling(vm: &mut Vm, c: Call) -> Res {
     world(vm).trying = vm.arg(c, 0).truthy();
     NOTHING
+}
+
+/// The number of a node, which tells the layout what a popover belongs to.
+fn number_of(vm: &mut Vm, c: Call) -> Res {
+    Ok(node(vm, c, 0).map_or(Value::Null, |n| Value::Num(f64::from(n.0))))
 }
 
 fn scroll_to(vm: &mut Vm, c: Call) -> Res {
@@ -2317,7 +2345,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("deepTags", 2, nodes::deep_tags),
         ("upgradeAll", 1, nodes::upgrade_all),
         ("declareShadows", 1, nodes::declare_shadows),
-        ("splitRules", 1, split_rules),
+        ("splitRules", 2, split_rules),
         ("sheetRule", 3, sheet_rule),
         ("isSelector", 1, is_selector),
         ("supportsValue", 2, supports_value),
@@ -2335,6 +2363,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("finished", 1, super::interfaces::finished),
         ("box", 1, bounds),
         ("isRendered", 1, is_rendered),
+        ("numberOf", 1, number_of),
         ("offsetParent", 1, offset_parent),
         ("offsets", 1, offsets),
         ("client", 1, client),

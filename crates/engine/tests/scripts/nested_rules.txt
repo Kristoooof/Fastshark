@@ -1,0 +1,14 @@
+rule 0 = [["CSSStyleRule",1,[["CSSStyleRule",1,[]],["CSSNestedDeclarations",0,"left: 2px;"],["CSSMediaRule",4,[["CSSNestedDeclarations",0,"right: 3px;"]]],["CSSNestedDeclarations",0,"bottom: 4px;"]]],".a { color: red; & .b { top: 1px; } left: 2px; @media print { right: 3px; } bottom: 4px; }"]
+rule 1 = [["CSSStyleRule",1,[["CSSMediaRule",4,[["CSSNestedDeclarations",0,"width: 7px;"],["CSSStyleRule",1,[]],["CSSNestedDeclarations",0,"height: 5px;"]]]]],".c { @media screen { width: 7px; & .d { height: 3px; } height: 5px; } }"]
+rule 2 = [["CSSPositionTryRule",0,"top: 5px; left: anchor(--a right);"],"@position-try --x { top: 5px; left: anchor(--a right); }"]
+rule 3 = [["CSSFontFeatureValuesRule",14,""],"@font-feature-values One, \"Two x\" { @styleset { nice: 12; } }"]
+rule 4 = [["CSSFontPaletteValuesRule",0,""],"@font-palette-values --p { font-family: Bixa; base-palette: 1; override-colors: 0 red; }"]
+rule 5 = [["CSSViewTransitionRule",0,""],"@view-transition { navigation: auto; types: a b; }"]
+declarations after a rule = ["rgb(255, 0, 0)","2px","4px","7px","5px","9px",true,1,5,"8px","rgb(0, 0, 255)","3px","rgb(255, 0, 0)"]
+position try = ["--x",3,"5px",false,"anchor(--a right)","9px","@position-try --x { top: 5px; left: anchor(--a right); width: 9px; }",true,true]
+features = ["One, \"Two x\"",1,[],[12],0,"@font-feature-values One, \"Two x\" { @stylistic { new: 3; } @styleset { nice: 12; } }"]
+palette = ["--p","Bixa","1","0 red"]
+transition = ["auto",["a","b"],true]
+members = ["constructor,style","constructor,name,style","annotation,characterVariant,constructor,fontFamily,ornaments,styleset,stylistic,swash","basePalette,constructor,fontFamily,name,overrideColors","constructor,navigation,types"]
+descriptors = "align-self,alignSelf,block-size,blockSize,bottom,constructor,height,inline-size,inlineSize,inset,inset-block,inset-block-end,inset-block-start,inset-inline,inset-inline-end,inset-inline-start,insetBlock,insetBlockEnd,insetBlockStart,insetInline,insetInlineEnd,insetInlineStart,justify-self,justifySelf,left,margin,margin-block,margin-block-end,margin-block-start,margin-bottom,margin-inline,margin-inline-end,margin-inline-start,margin-left,margin-right,margin-top,marginBlock,marginBlockEnd,marginBlockStart,marginBottom,marginInline,marginInlineEnd,marginInlineStart,marginLeft,marginRight,marginTop,max-block-size,max-height,max-inline-size,max-width,maxBlockSize,maxHeight,maxInlineSize,maxWidth,min-block-size,min-height,min-inline-size,min-width,minBlockSize,minHeight,minInlineSize,minWidth,place-self,placeSelf,position-anchor,position-area,positionAnchor,positionArea,right,top,width"
+done = "undefined"

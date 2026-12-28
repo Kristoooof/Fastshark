@@ -1,5 +1,6 @@
 //! CSS: syntax, selectors, property values and style sheets.
 
+pub mod anchor;
 pub mod background;
 pub mod color;
 pub mod effects;
