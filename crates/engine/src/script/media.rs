@@ -11,6 +11,7 @@ use crate::media::encode::Planes;
 use crate::media::file::{self, Piece};
 use crate::media::graph::Tap;
 use crate::media::player::{Bar, Event, Line, Player, Refusal, Said, Snapshot, Surface};
+use crate::media::{Codec, hard};
 use crate::paint::Rect;
 use crate::state::Drawing;
 
@@ -443,6 +444,25 @@ const MAX_PIXELS: f64 = 1920.0 * 1080.0 * 62.0;
 
 /// How sure it is that this type can be played: an empty text, `maybe` or
 /// `probably`.
+/// What the graphics card can take apart, if it knows the codec.
+const MOST_PIXELS: f64 = 4096.0 * 2304.0 * 60.0;
+
+/// The kind of pictures that a type speaks of.
+fn hard_codec(mime: &str) -> Option<Codec> {
+    let is = |names: &[&str]| names.iter().any(|n| mime.contains(n));
+    match () {
+        () if is(&["avc1", "avc3"]) => Some(Codec::H264),
+        () if is(&["vp09", "vp9"]) => Some(Codec::Vp9),
+        () if is(&["av01"]) => Some(Codec::Av1),
+        () => None,
+    }
+}
+
+/// Whether the graphics card takes films of this type apart.
+fn is_hard(vm: &mut Vm, c: Call) -> Res {
+    Ok(Value::Bool(hard_codec(&arg_text(vm, c, 0)?).is_some_and(hard::can_decode)))
+}
+
 pub fn can_play(mime: &str) -> &'static str {
     let mut parts = mime.split(';');
     let kind = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
@@ -454,7 +474,11 @@ pub fn can_play(mime: &str) -> &'static str {
         found.and_then(|(_, v)| v.trim().trim_matches('"').parse::<f64>().ok()).unwrap_or(usual)
     };
     let (width, height, rate) = (limit("width", 0.0), limit("height", 0.0), limit("framerate", 30.0));
-    if width * height * rate > MAX_PIXELS || width > 4096.0 || height > 4096.0 || rate > 120.0 {
+    let many = width * height * rate;
+    if many > MOST_PIXELS || width > 4096.0 || height > 4096.0 || rate > 120.0 {
+        return "";
+    }
+    if many > MAX_PIXELS && !hard_codec(mime).is_some_and(hard::can_decode) {
         return "";
     }
     let eotf = mime.split(';').filter_map(|p| p.split_once('=')).find(|(n, _)| n.trim().eq_ignore_ascii_case("eotf"));
@@ -581,6 +605,7 @@ pub const NATIVES: &[(&str, u32, Native)] = &[
     ("feedFull", 3, feed_full),
     ("feedStarted", 2, feed_started),
     ("canPlay", 1, can),
+    ("isHard", 1, is_hard),
     ("active", 0, active),
     ("activeNow", 0, active_now),
     ("acting", 0, acting),

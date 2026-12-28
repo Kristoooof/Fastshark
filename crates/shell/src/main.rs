@@ -53,6 +53,7 @@ Kapcsolók:
   --isolate                méréskor minden fül külön folyamat, és nem osztoznak semmin
   --console                kiírja, amit az oldal szkriptjei üzennek
   --no-js                  szkriptek nélkül
+  --no-hardware            a videókat mindig a saját dekóderek játsszák le, nem a videókártya
   --compat                 ismert böngészőhöz hasonlóként mutatkozik be; akkor is, ha a program
                            fájlnevében benne van, hogy kompat
   --wait MP                képernyőkép előtt ennyi nyugalmat vár a betöltés után (0,4)
@@ -73,6 +74,7 @@ struct Args {
     self_test: bool,
     compatible: bool,
     console: bool,
+    no_hardware: bool,
     no_scripts: bool,
     wait: Option<f32>,
     freeze_after: Option<f32>,
@@ -107,6 +109,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--isolate" => a.isolate = true,
             "--self-test" => a.self_test = true,
             "--console" => a.console = true,
+            "--no-hardware" => a.no_hardware = true,
             "--compat" => a.compatible = true,
             "--wait" => a.wait = Some(number(value()?)?),
             "--no-js" => a.no_scripts = true,
@@ -142,6 +145,10 @@ fn run() -> Result<(), String> {
     if args.compatible || name.is_some_and(|n| n.contains("kompat")) {
         // SAFETY: no other thread is running yet.
         unsafe { std::env::set_var(fastshark_engine::net::COMPATIBLE, "1") };
+    }
+    if args.no_hardware {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("FASTSHARK_FILM", "0") };
     }
     let mut engine = Engine::new(IMAGE_BUDGET);
     engine.net.language = sys_locale::get_locale().map(|l| accept_language(&l));

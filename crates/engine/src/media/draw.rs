@@ -77,7 +77,27 @@ fn factors(p: &Picture) -> ([i32; 5], i32) {
 
 /// Draws a picture that fills `to`, but only inside of `clip`, which lies in
 /// the pixels. They get `alpha` on top of the colour.
-pub fn draw(p: &Picture, to: Rect, clip: Rect, out: (&mut [u32], usize), alpha: u32) {
+pub fn draw(p: &Picture, to: Rect, clip: Rect, (pixels, width): (&mut [u32], usize), alpha: u32) {
+    // A whole screen with four times the usual pixels takes one core too long.
+    const ENOUGH: usize = 1 << 20;
+    let (w, h) = ((clip.x1 - clip.x0).max(0) as usize, (clip.y1 - clip.y0).max(0) as usize);
+    let parts = (w * h / ENOUGH).min(std::thread::available_parallelism().map_or(1, |n| n.get().min(6)));
+    if parts < 3 || clip.y0 < 0 {
+        return draw_part(p, to, clip, (pixels, width), alpha);
+    }
+    let rows = h.div_ceil(parts);
+    let Some(below) = pixels.get_mut(clip.y0 as usize * width..) else { return };
+    std::thread::scope(|s| {
+        for (i, own) in below.chunks_mut(rows * width).enumerate().take(parts) {
+            let top = clip.y0 + (i * rows) as i32;
+            let end = (top + rows as i32).min(clip.y1);
+            let part = Rect { y0: 0, y1: end - top, ..clip };
+            s.spawn(move || draw_part(p, to.moved(0, -top), part, (own, width), alpha));
+        }
+    });
+}
+
+fn draw_part(p: &Picture, to: Rect, clip: Rect, out: (&mut [u32], usize), alpha: u32) {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") {
         // SAFETY: the processor can do it.
@@ -162,6 +182,23 @@ mod tests {
         assert_eq!((out[2 * 40], out[10 * 40], out[3 * 40 + 30]), (0xFF_FFFF, 0xFF_FFFF, 0xFF_FFFF));
         let white = drawn(&plain(1, 1, [235, 128, 128]), Rect::new(0, 0, 40, 40), Rect::new(0, 0, 40, 40));
         assert!(white.iter().all(|p| *p == 0xFF_FFFF));
+    }
+
+    /// Large pictures are drawn by several at once, without anybody seeing it.
+    #[test]
+    fn parts_fit_together() {
+        let (w, h) = (2200, 1700);
+        let ramp = |w: usize, h: usize| (0..w * h).map(|i| (i % w * 7 + i / w * 3) as u8).collect::<Vec<_>>();
+        let planes = [ramp(300, 200), ramp(150, 100), ramp(150, 100)];
+        let p =
+            Picture { width: 300, height: 200, planes, strides: [300, 150, 150], shared: (1, 1), ..Picture::default() };
+        for clip in [Rect::new(0, 0, w, h), Rect::new(7, 13, w - 30, h - 13)] {
+            let to = Rect::new(-9, -5, w + 40, h + 21);
+            let (mut one, mut many) = (vec![5u32; (w * h) as usize], vec![5u32; (w * h) as usize]);
+            draw_part(&p, to, clip, (&mut one, w as usize), 0xFF00_0000);
+            draw(&p, to, clip, (&mut many, w as usize), 0xFF00_0000);
+            assert!(one == many);
+        }
     }
 
     #[test]

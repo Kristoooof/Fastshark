@@ -707,14 +707,19 @@ AV1, 10 bites VP9 és HDR (a képernyőhöz igazított színekkel), MP3, FLAC, W
 **Feltétel:** minden formátum próbafájlja végigmegy és tekerhető, a hibás fájlok próbája egyiknél sem okoz összeomlást, és
 az 1080p-s, 30 képes AV1 kihagyott kép nélkül megy.
 
-### 11. Videó III.: hardveres dekódolás és kódolás Windowson
-**Dekódolás:** a Windows saját dekódere H.264-hez, VP9-hez és AV1-hez, ha a gépben van ilyen; különben marad a mostani.
-**Kódolás:** a videókártya H.264- és (ha van) AV1-kódolója a `VideoEncoder`-hez és a `MediaRecorder`-hez, amely most a processzoron csak kb.
-640×360-ig folyamatos; ezzel MP4-be is lehetne felvenni. Kódoló nélküli gépen marad a saját VP9.
-A webhelyek folyamata zárt marad: mindkettő külön, szintén korlátozott folyamatba kerül, mert a videókártya kezelője a webhelyek
-folyamatából nem érhető el. Ami onnan jön, azt a böngésző ugyanúgy ellenőrzi, mint a webhelyekét.
-**Feltétel:** 4K, 60 kép/s kihagyott kép nélkül egy hardveres dekóderrel rendelkező gépen, a processzor terhelése 1080p-nél
-legfeljebb a mostani fele, és 1080p, 30 kép/s felvétel kihagyott kép nélkül. Ezt csak valódi Windowsos gépen lehet kimérni.
+### 11. Videó III.: hardveres dekódolás és kódolás Windowson – elkészült (0.18.0), a mérés hátravan
+- **Külön folyamat** (`film.rs`): minden webhely, amely videót mutat, kap egyet; 20 mp nyugalom után véget ér. Ugyanúgy el van zárva, mint a
+  webhelyeké, csak a videókártya kezelőjének könyvtárait engedi be. A webhely a böngészőn át küldi a mintákat, a képek közös memóriában
+  jönnek vissza. A böngésző egyik félnek sem hisz: a méretet, a helyek sorrendjét és a mennyiséget is ellenőrzi.
+- **Dekódolás** (`os/film.rs`): a Windows dekódere H.264-hez, VP9-hez és AV1-hez, Direct3D 11-gyel, ha maga a kártya is tudja, és a videó
+  nagyobb 640×480-nál. Bármi hiba esetén a lejátszó a legközelebbi kulcskockától a saját dekóderrel folytatja.
+- **Kódolás**: a kártya H.264- és AV1-kódolója a `VideoEncoder`-hez; a `MediaRecorder` MP4-be is ír (H.264 és Opus, saját író).
+  Kódoló nélküli gépen az MP4-et nem ígérjük, ott marad a saját VP9.
+- **Mit tud a gép:** `fastshark://video`, vagy `fastshark --self-test`. Kikapcsolás: `--no-hardware`. Linuxon a teljes út a saját
+  dekóderrel próbálható: `FASTSHARK_FILM=1`.
+
+**Feltétel (még nincs kimérve):** 4K, 60 kép/s kihagyott kép nélkül egy hardveres dekóderrel rendelkező gépen, a processzor terhelése
+1080p-nél legfeljebb a mostani fele, és 1080p, 30 kép/s felvétel kihagyott kép nélkül. Ezt csak valódi Windowsos gépen lehet kimérni.
 
 ### 12. Videó IV.: hang és kényelem – részben kész (0.12.0)
 Hátravan: kép a képben, hangeszköz választása, `AudioWorklet`.
@@ -768,7 +773,7 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 
 **Megjelenítés:** nincs `border-image`, `scroll-snap`, függőleges írás és 3D-s átalakítás; az SVG-képekben a szöveg nem látszik. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
 
-**Videó és hang:** nincs VP8, hardveres dekódolás és kódolás, ezért 4K-s és 60 képes 1440p-s filmet nem kér a YouTube-tól. Nincs kép a képben,
+**Videó és hang:** nincs VP8; hardveres dekóder nélküli gépen 4K-s és 60 képes 1440p-s filmet nem kér a YouTube-tól. Nincs kép a képben,
 hangeszköz-választás és másolásvédett tartalom. A képernyőt lejátszás közben csak Windowson tartja ébren.
 
 **Kezelés:** a letöltés nem folytatható megszakadás után; külön elindított második ablak nem menti a sütiket.

@@ -1,6 +1,6 @@
 {
   "most": 15,
-  "dolog": "0.17.0: görgetéshez kötött mozgás, horgonyzás, beállás; utána a többi hiányzó felület",
+  "dolog": "0.18.0: hardveres videó Windowson; utána a mérés valódi gépen és a többi hiányzó felület",
   "lepesek": [
     {
       "nev": "Alap",
@@ -60,7 +60,7 @@
     {
       "nev": "Videó III.: hardveres dekódolás és kódolás",
       "suly": 7,
-      "kesz": 0
+      "kesz": 85
     },
     {
       "nev": "Videó IV.: hang és kényelem",

@@ -5258,7 +5258,7 @@ class MediaCapabilities {
     const o = c && (c.video || c.audio); if (!o || !c.type) return Promise.reject(new TypeError("Failed to execute 'decodingInfo' on 'MediaCapabilities': The configuration dictionary has neither |video| nor |audio| specified and needs at least one of them."));
     const v = c.video, size = v ? `;width=${v.width};height=${v.height};framerate=${v.framerate}` : '';
     const ok = !c.keySystemConfiguration && [[c.video, size], [c.audio, '']].every(([x, more]) => !x || $.canPlay(String(x.contentType) + more) === 'probably') && !(v && (v.hdrMetadataType || v.transferFunction && v.transferFunction !== 'srgb'));
-    return Promise.resolve({ supported: ok, smooth: ok, powerEfficient: false, keySystemAccess: null, configuration: c });
+    return Promise.resolve({ supported: ok, smooth: ok, powerEfficient: ok && !!v && v.width * v.height > 640 * 480 && $.isHard(String(v.contentType)), keySystemAccess: null, configuration: c });
   }
   encodingInfo(c) { return Promise.resolve({ supported: false, smooth: false, powerEfficient: false, configuration: c }); }
 }

@@ -172,10 +172,12 @@ pub fn is_sane(width: u32, height: u32) -> bool {
 }
 
 /// Whether films may get help here, and whether our own decoder may play the
-/// part of the graphics card, to try the way there: `FASTSHARK_FILM=1`.
+/// part of the graphics card, to try the way there: `FASTSHARK_FILM=1`. With
+/// `0` nobody helps.
 pub fn mode() -> (bool, bool) {
-    let soft = std::env::var_os("FASTSHARK_FILM").is_some_and(|v| v == "1");
-    (cfg!(windows) || soft, soft)
+    let said = std::env::var_os("FASTSHARK_FILM");
+    let is = |v: &str| said.as_deref().is_some_and(|s| s == v);
+    ((cfg!(windows) || is("1")) && !is("0"), is("1"))
 }
 
 // ---- In the browser ----

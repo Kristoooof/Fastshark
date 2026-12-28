@@ -116,13 +116,26 @@ pub static CODERS: OnceLock<Box<OpenCoder>> = OnceLock::new();
 
 /// Whether there is an encoder. Finding out takes a moment the first time.
 pub fn can_encode(codec: Codec) -> bool {
-    static KNOWN: Mutex<Vec<(Codec, bool)>> = Mutex::new(Vec::new());
+    static KNOWN: Known = Mutex::new(Vec::new());
     let Some(open) = CODERS.get() else { return false };
-    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    remember(&KNOWN, codec, || open(Wish { codec, size: (1280, 720), bits: 2_500_000, pictures: 30 }).is_some())
+}
+
+/// The same for a decoder, with the largest usual pictures.
+pub fn can_decode(codec: Codec) -> bool {
+    static KNOWN: Known = Mutex::new(Vec::new());
+    let Some(open) = MACHINES.get() else { return false };
+    remember(&KNOWN, codec, || open(codec, (3840, 2160)).is_some())
+}
+
+type Known = Mutex<Vec<(Codec, bool)>>;
+
+fn remember(known: &Known, codec: Codec, find: impl Fn() -> bool) -> bool {
+    let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(k) = known.iter().find(|k| k.0 == codec) {
         return k.1;
     }
-    let yes = open(Wish { codec, size: (1280, 720), bits: 2_500_000, pictures: 30 }).is_some();
+    let yes = find();
     known.push((codec, yes));
     yes
 }
