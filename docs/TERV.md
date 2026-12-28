@@ -665,6 +665,18 @@ A Shortsok azért mennek hibátlanul, mert rövidebbek annál a kb. 60 másodper
 - **`AudioWorklet`**: a szkript saját szálon fut; a hangszál 128 mintánként vár rá, élőben legfeljebb 40 ms-ot (`script/sound.rs`).
 - Memória: üres lapnál nincs mérhető növekedés, mert minden csak használatkor jön létre.
 
+### 9/v. Mozgó képek, AVIF, képválasztás, felvétel – 0.16.0
+- **Animált GIF, WebP és PNG** (`flipbook.rs`): eddig mindegyiknek csak az első kockája látszott. Egy szál lapoz minden képet, de csak
+  azt, amelyet két másodpercen belül kirajzoltak; a kicsik kockáit megjegyzi (képenként 512 KB). 120 különböző hangulatjel: egy mag 2%-a.
+- **AVIF-képek** (`media/still.rs`) a saját AV1-dekóderrel: csempés, átlátszó, forgatott is. Az `Accept` fejlécben nem kérjük, mert a
+  WebP kibontása olcsóbb.
+- **`<picture>`, `srcset`, `sizes`** (`srcset.rs`): eddig mindig az alap kép látszott, sokszor a kicsi. A választás a Chromiumé.
+- **Kicsinyítés**: saját, gyorsabb szűrő (`image.rs`, `smaller`).
+- **Kódolók** (`media/encode.rs`): VP9 és Opus; rájuk épül a `VideoEncoder`, `AudioEncoder` és a `MediaRecorder` (saját WebM-író a
+  preludéban). A VP9 egy szálon 640×360-nál kb. 25 ms képenként, 720p-nél kb. 78 ms: ott a felvétel kihagy képeket.
+- **Folyamok**: `canvas.captureStream`, `createMediaStreamDestination`/`Source`, `video.srcObject`. Kamera és mikrofon nincs.
+- **`ImageDecoder`**: képek kockánként a szkripteknek.
+
 ### 9/j. Szkriptek gyorsítása: legfeljebb a Chromium idejének 1,5-szerese – folyamatban
 
 A felhasználó ötletei nyomán, a mostani futtatási munka után:

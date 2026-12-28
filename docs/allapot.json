@@ -1,6 +1,6 @@
 {
   "most": 15,
-  "dolog": "0.15.0: Navigation API, saját fájltár, szövegkiemelés, AudioWorklet; utána a többi hiányzó felület",
+  "dolog": "0.16.0: animált képek, AVIF, képválasztás, médiafelvétel; utána a többi hiányzó felület",
   "lepesek": [
     {
       "nev": "Alap",

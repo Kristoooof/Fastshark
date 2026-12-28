@@ -1019,9 +1019,11 @@ fn chosen_pictures() {
 /// A window of another size may need another file.
 #[test]
 fn chosen_again() {
-    let page = "<!doctype html><picture><source media='(max-width: 500px)' srcset=media/clear.avif><img src=media/plain.avif></picture>
-        <img srcset='media/plain.avif 100w, media/clear.avif 700w' sizes=100vw><script>
+    // What is there from the beginning is loaded by whoever shows the page.
+    let page = "<!doctype html><body><script>
+        document.body.innerHTML = `<picture><source media='(max-width: 500px)' srcset=media/clear.avif><img src=media/plain.avif></picture>
+            <img srcset='media/plain.avif 100w, media/clear.avif 700w' sizes=100vw>`;
         const all = () => [...document.images].map(i => i.currentSrc.split('/').pop() + ' ' + i.offsetWidth).join();
-        onload = () => setTimeout(() => { console.log(all()); onresize = () => setTimeout(() => { console.log(all()); console.log('finished'); }, 200); console.log('user size 400 300'); }, 200);</script>";
+        setTimeout(() => { console.log(all()); onresize = () => setTimeout(() => { console.log(all()); console.log('finished'); }, 200); console.log('user size 400 300'); }, 200);</script>";
     assert_eq!(console(page), ["plain.avif 120,clear.avif 137", "clear.avif 120,clear.avif 69"]);
 }
