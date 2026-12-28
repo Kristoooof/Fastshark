@@ -721,13 +721,17 @@ az 1080p-s, 30 képes AV1 kihagyott kép nélkül megy.
   utána enyhébb jogokkal: 1. semmit sem írhat, és a felhasználó saját fájljait nem olvassa; 2. semmit sem írhat. Ennél többet webhely miatt sosem kap.
   Csak nyers képet lát, amelynek nincs elrontható fejléce; filmet kibontani itt nem lehet. A hálózatot ez a két szint nem zárja el.
 - **Kódolás**: az egységek H.264- és AV1-kódolója a `VideoEncoder`-hez; a `MediaRecorder` MP4-be is ír (H.264 és Opus, saját író).
-  Kódoló nélküli gépen az MP4-et nem ígérjük, ott marad a saját VP9.
+  Használat előtt minden kódoló készít nyolc képet, amelyet a saját dekóderünk ellenőriz. Ha egy gépen nincs jó hardveres kódoló, a Windows
+  szoftveres H.264-kódolója veszi át (0.18.3); ahol az sincs (N kiadás), az MP4-et nem ígérjük, és marad a saját VP9.
 - **Tartalék:** mindegyikhez van saját dekóder is. Új a H.265 (`h265.rs`, 8–12 bit) és a VP8; mindkettő 1080p-n is kihagyás nélkül megy a
   processzoron. A hang mindig szoftveres: az asztali gépekben nincs hozzá külön egység, és a processzornak alig munka.
 - **Mit tud a gép:** `fastshark://video`; részletesen, a lehetséges akadályokkal: `fastshark://video-proba` vagy `--video-report`. Kikapcsolás: `--no-hardware`. Linuxon a teljes út a saját
   dekóderrel próbálható: `FASTSHARK_FILM=1`.
 
-**Feltétel (még nincs kimérve):** 4K, 60 kép/s kihagyott kép nélkül egy hardveres dekóderrel rendelkező gépen, a processzor terhelése
+- **Mérés valódi gépen** (Intel UHD és RTX 4060): a H.265, a VP9 és az AV1 mindkettőn képpontra egyezik, elzárva is. A VP9 1080p-ben 5,3 ms, 4K-ban
+  19,8 ms volt képenként az Intelen (0.18.2); azóta a dekódolás és a visszaolvasás átlapolódik (`copies`), ennek mérése hátravan.
+
+**Feltétel (részben kimérve):** 4K, 60 kép/s kihagyott kép nélkül egy hardveres dekóderrel rendelkező gépen, a processzor terhelése
 1080p-nél legfeljebb a mostani fele, és 1080p, 30 kép/s felvétel kihagyott kép nélkül. Ezt csak valódi Windowsos gépen lehet kimérni.
 
 ### 12. Videó IV.: hang és kényelem – részben kész (0.12.0)
