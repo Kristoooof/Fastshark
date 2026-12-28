@@ -179,6 +179,8 @@ pub enum Output {
     /// A film wants a small window of its own, with its size, or none does.
     Small(Option<(Arc<crate::media::player::Surface>, (u32, u32))>),
     SmallPaused(bool),
+    /// Where the cursor is in a text of the page that can be changed.
+    Caret(Option<([f32; 4], crate::css::color::Color)>),
     Scroll(f32),
     ScrollBox(NodeId, (f32, f32)),
     Navigate {
@@ -2445,6 +2447,8 @@ fn input(vm: &mut Vm, i: Input) {
                 w.session.edited();
                 w.state_changed();
                 edited(vm, node, "insertFromPaste", Some(&text));
+            } else {
+                let _ = hook(vm, "editPaste", &[text_value(&text)]);
             }
         }),
         Input::Copy { cut } => drop(vm.enter(|vm| ranges::copy(vm, cut))),
@@ -2474,6 +2478,8 @@ fn input(vm: &mut Vm, i: Input) {
                 f.text.select_all();
                 w.session.edited();
                 w.state_changed();
+            } else {
+                vm.enter(|vm| hook(vm, "editAll", &[]).map(drop)).unwrap_or_default();
             }
         }
         Input::Went { url, key } => {
@@ -2877,6 +2883,12 @@ fn mouse(vm: &mut Vm, m: Mouse) {
                         world(vm).sliding = hook(vm, "slide", &args).is_ok_and(|v| v.truthy());
                         let _ = hook(vm, "fieldMouse", &[e]);
                     }
+                    _ if m.clicks < 2 => {
+                        let e = wrap(vm, t);
+                        let at = [m.x, m.y].map(|v| Value::Num(v.into()));
+                        let [x, y] = at;
+                        let _ = hook(vm, "editMouse", &[e, x, y, Value::Bool(m.modifiers.shift)]);
+                    }
                     _ => {}
                 }
             }
@@ -3056,6 +3068,15 @@ fn key(vm: &mut Vm, k: &Key) {
             w.state_changed();
         }
         return;
+    }
+    if world(vm).session.field.is_none() {
+        let text = k.text.as_deref().map_or(Value::Null, text_value);
+        let m = k.modifiers;
+        let held = [m.ctrl || m.meta, m.shift, m.alt].map(Value::Bool);
+        let args: Vec<_> = [text_value(&k.key), text].into_iter().chain(held).collect();
+        if hook(vm, "editKey", &args).is_ok_and(|v| v.truthy()) {
+            return;
+        }
     }
     if let Some(f) = focus
         && world(vm).session.field.is_some()

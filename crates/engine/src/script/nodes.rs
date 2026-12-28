@@ -874,12 +874,13 @@ pub fn change_text(vm: &mut Vm, id: NodeId, text: &str, change: (usize, usize, u
         return;
     }
     w.dom.set_text(id, text);
-    super::ranges::text_changed(vm, id, change);
-    let w = world(vm);
     w.touch(id);
     if let Some(p) = w.doc().parent(id).filter(|_| w.changed) {
         w.children_changed(p, &[]);
     }
+    // This may lay the page out, which has to know of the change by then.
+    super::ranges::text_changed(vm, id, change);
+    let w = world(vm);
     if let Some(p) = w.doc().parent(id).filter(|p| w.dom.doc.tag(*p) == Some("style")) {
         style_changed(vm, p);
     }

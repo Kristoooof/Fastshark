@@ -524,6 +524,8 @@ struct Tab {
     script: Option<Script>,
     /// Where selecting started and where it is now.
     selection: Option<(Spot, Spot)>,
+    /// The cursor in a text of the page, from the corner of the page.
+    caret: Option<([f32; 4], Color)>,
     /// Text to look for, and the current match.
     find: Option<(String, usize)>,
     found: usize,
@@ -1218,7 +1220,7 @@ impl Site {
                 }
             }
             TabInput::SelectAll => {
-                if t.in_script_field() {
+                if t.in_script_field() || t.edits() {
                     t.tell(Input::SelectAll);
                 } else if let Some(f) = &mut t.session.field {
                     f.text.focus();
@@ -1469,6 +1471,10 @@ impl Site {
                 (t.selection, t.dirty) = (s, true);
                 None
             }
+            Output::Caret(c) => {
+                (t.caret, t.dirty) = (c, true);
+                None
+            }
             Output::NoSelecting => {
                 if let Some(p) = &mut t.press {
                     // The mouse goes on without selecting.
@@ -1697,6 +1703,7 @@ impl Tab {
             session: Session::default(),
             script: None,
             selection: None,
+            caret: None,
             find: None,
             found: 0,
             mouse: None,
@@ -2064,6 +2071,18 @@ impl Tab {
         }
     }
 
+    /// Whether the focus is in a text of the page that can be changed.
+    fn edits(&self) -> bool {
+        self.session.state.focus.is_some_and(|f| self.is_free(f))
+    }
+
+    /// Whether this belongs to such a text.
+    fn is_free(&self, n: NodeId) -> bool {
+        let doc = &self.page.doc;
+        let set = |n: NodeId| doc.attr(n, "contenteditable").map(|v| !v.eq_ignore_ascii_case("false"));
+        self.script.is_some() && doc.upwards(n).find_map(set).unwrap_or(false)
+    }
+
     /// Whether the scripts of the page look after a focused text field.
     fn in_script_field(&self) -> bool {
         let Some(focus) = self.session.state.focus.filter(|_| self.script.is_some()) else { return false };
@@ -2088,6 +2107,10 @@ impl Tab {
         let n = if near && time.elapsed() < Duration::from_millis(450) { n % 3 + 1 } else { 1 };
         self.clicks = (Instant::now(), mouse, n);
         self.press = Some(Press { at: mouse, link: self.link.clone(), dragged: n > 1, selects: true });
+        if n == 1 && self.session.state.hover.is_some_and(|h| self.is_free(h)) {
+            // The scripts know better where the cursor belongs.
+            return;
+        }
         let Some((text, Some(place))) = self.text(engine) else { return };
         if !text.words[place.word].is_selectable() {
             return self.select(None);
@@ -2262,6 +2285,9 @@ impl Tab {
     /// Coloured areas over the text: what is selected or found.
     fn marks(&mut self, engine: &Engine) -> Vec<Mark> {
         let mut marks: Vec<Mark> = Vec::new();
+        if let Some(([x, y, w, h], color)) = self.caret {
+            marks.push(([x + left_of(&self.scrolls), y - self.scroll, w, h], color));
+        }
         if self.selection.is_none() && self.find.is_none() {
             return marks;
         }

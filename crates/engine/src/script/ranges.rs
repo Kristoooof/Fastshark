@@ -2,6 +2,7 @@
 
 use super::nodes::{self, arg_text, node_of, wrap};
 use super::{Output, frames, host, world};
+use crate::css::color::Color;
 use crate::dom::NodeId;
 use crate::select::{Place, Spot, Text};
 use fastshark_js::object::{Native, Res};
@@ -116,6 +117,34 @@ fn rects_of(vm: &mut Vm, c: Call) -> Res {
     Ok(host::numbers(vm, &all))
 }
 
+/// `(text, offset)`: where the cursor would be, its height, and how many
+/// lines further down; nothing if the text cannot be seen.
+fn caret_in(vm: &mut Vm, c: Call) -> Res {
+    let Some(s) = spot(vm, c, 0) else { return NOTHING };
+    let w = frames::laid_out(vm);
+    let doc = w.dom.doc.clone();
+    let Some(raw) = doc.text(s.node).filter(|_| w.is_connected(s.node)) else { return NOTHING };
+    let v = w.view();
+    let text = v.text(w.scroll, &w.scrolls);
+    let found = v.with_fonts(&w.engine, |fonts| text.caret_in(s.node, raw, s.offset, fonts));
+    let Some(([x, y, _, h], lines)) = found else { return NOTHING };
+    Ok(host::numbers(vm, &[x, y, h, lines as f32]))
+}
+
+/// `(left, top, height, red, green, blue, alpha)`, from the corner of the
+/// page: the cursor in a text of the page, or none.
+fn show_caret(vm: &mut Vm, c: Call) -> Res {
+    let n = |vm: &Vm, i| if let Value::Num(n) = vm.arg(c, i) { n as f32 } else { 0.0 };
+    let caret = matches!(vm.arg(c, 0), Value::Num(_)).then(|| {
+        let [r, g, b, a] = [3, 4, 5, 6].map(|i| n(vm, i).clamp(0.0, 255.0) as u32);
+        ([n(vm, 0), n(vm, 1), 1.5, n(vm, 2)], Color(a << 24 | r << 16 | g << 8 | b))
+    });
+    let w = world(vm);
+    w.show();
+    (w.sink)(Output::Caret(caret));
+    NOTHING
+}
+
 fn text_between(vm: &mut Vm, c: Call) -> Res {
     let (Some(a), Some(b)) = (spot(vm, c, 0), spot(vm, c, 2)) else { return NOTHING };
     let text = laid_out(vm, a, b, |text, from, to, _| text.copy(from, to));
@@ -224,6 +253,9 @@ pub fn copy(vm: &mut Vm, cut: bool) -> bool {
         return true;
     }
     let text = super::hook(vm, "chosenText", &[]);
+    if cut {
+        let _ = super::hook(vm, "editCut", &[]);
+    }
     match text {
         Ok(Value::Str(s)) if !s.is_empty() => {
             (world(vm).sink)(Output::Copy(s.to_text()));
@@ -249,5 +281,7 @@ pub const NATIVES: &[(&str, u32, Native)] = &[
     ("rectsOf", 4, rects_of),
     ("textBetween", 4, text_between),
     ("select", 4, select),
+    ("caretIn", 2, caret_in),
+    ("showCaret", 7, show_caret),
     ("step", 4, step),
 ];

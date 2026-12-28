@@ -1058,3 +1058,15 @@ fn snapping() {
 fn small_film() {
     compare("small_film");
 }
+
+/// Text of the page that the user can change.
+#[test]
+fn editing() {
+    compare("editing");
+}
+
+/// The text with the selection changes.
+#[test]
+fn moved_text() {
+    compare("moved_text");
+}

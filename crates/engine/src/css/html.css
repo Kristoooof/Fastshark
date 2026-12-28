@@ -55,6 +55,8 @@ input, button, select, textarea { display: inline-block; font: 13.3333px Arial, 
   color: #000; text-align: start; text-indent: 0; text-transform: none; line-height: normal }
 input, textarea { background: #fff; border: 2px inset #767676;
   padding: 1px 2px; white-space: pre; cursor: text }
+[contenteditable]:not([contenteditable=false i]) { overflow-wrap: break-word }
+[contenteditable=plaintext-only i] { white-space: pre-wrap }
 textarea { font-family: monospace; border: 1px solid #767676; padding: 2px; white-space: pre-wrap;
   overflow: auto }
 ::placeholder { color: #757575 }

@@ -1,0 +1,2 @@
+elobb = 19
+utana = 10,19,ala

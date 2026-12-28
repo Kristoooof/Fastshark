@@ -135,7 +135,7 @@ eventClass('KeyboardEvent', UIEvent, { key: '', code: '', location: 0, repeat: f
 });
 constants(window.KeyboardEvent, { DOM_KEY_LOCATION_STANDARD: 0, DOM_KEY_LOCATION_LEFT: 1, DOM_KEY_LOCATION_RIGHT: 2, DOM_KEY_LOCATION_NUMPAD: 3 });
 eventClass('FocusEvent', UIEvent, { relatedTarget: null });
-eventClass('InputEvent', UIEvent, { data: null, inputType: '', isComposing: false, dataTransfer: null }, { getTargetRanges() { return []; } });
+eventClass('InputEvent', UIEvent, { data: null, inputType: '', isComposing: false, dataTransfer: null }, { getTargetRanges() { return this[S].ranges || []; } });
 eventClass('CompositionEvent', UIEvent, { data: '' });
 eventClass('TouchEvent', UIEvent, { touches: [], targetTouches: [], changedTouches: [], ...keys });
 eventClass('ClipboardEvent', Event, { clipboardData: null });
@@ -844,9 +844,9 @@ class HTMLElement extends Element {
   set hidden(v) { this.toggleAttribute('hidden', !!v); }
   get tabIndex() { const v = parseInt(this.getAttribute('tabindex')); return isNaN(v) ? (/^(A|BUTTON|INPUT|SELECT|TEXTAREA|SUMMARY|IFRAME)$/.test(this.tagName) ? 0 : -1) : v; }
   set tabIndex(v) { this.setAttribute('tabindex', v); }
-  get contentEditable() { return this.getAttribute('contenteditable') === null ? 'inherit' : this.getAttribute('contenteditable') === 'false' ? 'false' : 'true'; }
-  set contentEditable(v) { v === 'inherit' ? this.removeAttribute('contenteditable') : this.setAttribute('contenteditable', v); }
-  get isContentEditable() { const e = this.closest('[contenteditable]'); return !!e && e.getAttribute('contenteditable') !== 'false'; }
+  get contentEditable() { const v = this.getAttribute('contenteditable'); return v === null ? 'inherit' : /^(false|plaintext-only)$/i.test(v) ? v.toLowerCase() : /^(true)?$/i.test(v) ? 'true' : 'inherit'; }
+  set contentEditable(v) { v = String(v).toLowerCase(); if (v === 'inherit') this.removeAttribute('contenteditable'); else if (/^(true|false|plaintext-only)$/.test(v)) this.setAttribute('contenteditable', v); else throw new DOMException(`Failed to set the 'contentEditable' property on 'HTMLElement': The value provided ('${v}') is not one of 'true', 'false', 'plaintext-only', or 'inherit'.`, 'SyntaxError'); }
+  get isContentEditable() { return !!hostOf(this); }
   get draggable() { return this.getAttribute('draggable') === 'true'; }
   set draggable(v) { this.setAttribute('draggable', !!v); }
   get offsetParent() { return $.offsetParent(this); }
@@ -1925,7 +1925,7 @@ class Document extends Node {
   get fonts() { return fonts; }
   get fullscreenElement() { return fullElement(); } get webkitFullscreenElement() { return fullElement(); } get webkitCurrentFullScreenElement() { return fullElement(); } get webkitIsFullScreen() { return !!fullElement(); }
   get fullscreenEnabled() { return true; } get webkitFullscreenEnabled() { return true; } get fullscreen() { return !!fullElement(); } get pointerLockElement() { return null; } get pictureInPictureElement() { return smallElement(this); } get pictureInPictureEnabled() { return true; } exitPictureInPicture() { return SMALL.e ? new Promise(ok => { SMALL.leaving.push(ok); $.small(null); leaveSmall(); }) : Promise.reject(new DOMException("Failed to execute 'exitPictureInPicture' on 'Document': There is no Picture-in-Picture element in this document.", 'InvalidStateError')); }
-  get designMode() { return 'off'; } set designMode(v) {} get dir() { return this.documentElement.dir; } set dir(v) { this.documentElement.dir = v; }
+  get designMode() { return this === doc && EDIT.design ? 'on' : 'off'; } set designMode(v) { if (this === doc) EDIT.design = /^on$/i.test(v); } get dir() { return this.documentElement.dir; } set dir(v) { this.documentElement.dir = v; }
   get children() { return $.live(this, ''); }
   createEvent(kind) { const c = { event: Event, events: Event, htmlevents: Event, customevent: CustomEvent, mouseevent: MouseEvent, mouseevents: MouseEvent, uievent: UIEvent, uievents: UIEvent, keyboardevent: window.KeyboardEvent, focusevent: window.FocusEvent, messageevent: window.MessageEvent }[String(kind).toLowerCase()]; if (!c) throw new DOMException(`The provided event type ('${kind}') is invalid.`, 'NotSupportedError'); return new c(''); }
   createAttribute(n) { need(arguments, 1); n = String(n); $.checkName(n); return newAttr(null, $.isXml(this) ? n : n.toLowerCase(), null, '', this); }
@@ -1954,15 +1954,18 @@ class Document extends Node {
   caretRangeFromPoint(x = 0, y = 0) { const p = caretFrom(this, +x, +y); if (!p) return null; const r = this.createRange(); if (p[0].localName === 'input' || p[0].localName === 'textarea') r.selectNode(p[0]), r.collapse(true); else r.setStart(...p); return r; }
   caretPositionFromPoint(x, y) { need(arguments, 2); const p = caretFrom(this, +x, +y); return p && new CaretPosition(S, { offsetNode: p[0], offset: p[1] }); }
   getSelection() { return selection; }
-  execCommand(name) {
+  execCommand(name, ui = undefined, value) {
     switch (String(name).toLowerCase()) {
       case 'copy': case 'cut': return $.acting() ? $.copyNow(String(name).toLowerCase() === 'cut') : false;
       case 'selectall': selection.selectAllChildren(doc.body); return true;
       case 'unselect': selection.removeAllRanges(); return true;
+      case 'defaultparagraphseparator': case 'stylewithcss': return true;
     }
-    return false;
+    return command(String(name).toLowerCase(), value);
   }
-  queryCommandSupported(name) { return /^(copy|cut|selectall|unselect)$/i.test(name); } queryCommandEnabled(name) { return this.queryCommandSupported(name); } queryCommandIndeterm() { return false; } queryCommandState() { return false; } queryCommandValue() { return ''; }
+  queryCommandSupported(name) { name = String(name).toLowerCase(); return /^(copy|cut|selectall|unselect|defaultparagraphseparator|stylewithcss)$/.test(name) || name in EDITS; }
+  queryCommandEnabled(name) { name = String(name).toLowerCase(); return name in EDITS ? !!editing() : this.queryCommandSupported(name); } queryCommandIndeterm() { return false; }
+  queryCommandState(name) { const h = editing(); name = String(name).toLowerCase(); return !!h && name in DRESSES && !!looks(h, name); } queryCommandValue() { return ''; }
   write(...t) { $.write(t.join('')); } writeln(...t) { $.write(t.join('') + '\n'); }
   open() { if (this === doc) $.openDocument(); return this; } close() { if (this === doc) $.closeDocument(); }
   exitFullscreen() { return leaveFull(); } webkitExitFullscreen() { leaveFull().catch(() => {}); } webkitCancelFullScreen() { this.webkitExitFullscreen(); } exitPointerLock() {} hasStorageAccess() { return Promise.resolve(!around.length); } requestStorageAccess() { return around.length ? Promise.reject(new DOMException("requestStorageAccess not allowed", "NotAllowedError")) : Promise.resolve(); }
@@ -2320,6 +2323,7 @@ const chosen = { range: null, back: false, told: false, quiet: false };
 // Tells the window, and a little later whoever listens.
 const chose = () => {
   if (!chosen.quiet) { const s = chosen.range && chosen.range[RANGE]; if (!s) $.select(); else if (chosen.back) $.select(s.b, s.j, s.a, s.i); else $.select(s.a, s.i, s.b, s.j); }
+  if (EDIT.shown || hostOf(chosen.range && chosen.range[RANGE].b)) editMoved();
   if (!chosen.told) { chosen.told = true; $.task(() => { chosen.told = false; dispatch(doc, trust(new Event('selectionchange')), true); }); }
 };
 const rangeMoved = s => { if (lights.used()) lights('later')(); if (chosen.range && chosen.range[RANGE] === s) { if (s.a.getRootNode() !== doc) chosen.range = null; chose(); } };
@@ -4195,6 +4199,7 @@ $.focusMoved = (from, to) => {
   if (to && 'selectionStart' in to) { cached(to, 'typed', () => to.value); to[CACHE].typed = to.value; }
   const send = (t, type, related, bubbles) => { if (t) dispatch(t, trust(new FocusEvent(type, { relatedTarget: related, bubbles, composed: true })), true); };
   send(from, 'blur', to, false); send(from, 'focusout', to, true); send(to, 'focus', from, false); send(to, 'focusin', from, true);
+  editFocus($.focused());
 };
 $.error = report;
 $.rejection = (promise, reason) => { const e = trust(new PromiseRejectionEvent('unhandledrejection', { promise, reason, cancelable: true })); if (dispatch(window, e)) $.log('error', 'Uncaught (in promise) ' + inspect(reason)); };
@@ -4207,8 +4212,355 @@ $.afterLayout = () => {
   if (lights.used()) lights('send')(); paintedNow(); lookForLargest(); if (ANSWERED.length) $.task(() => answered(true));
   for (const o of [...resizing]) { ResizeObserver.check(o); $.jobs(); }
   for (const o of [...intersecting]) { IntersectionObserver.check(o); $.jobs(); }
+  if (EDIT.shown) showCaret();
   return frames.size > 0;
 };
+
+// ---- Text of the page that the user can change ----
+
+const EDIT = { undo: [], redo: [], last: null, shown: '', x: null, own: false, scripted: false, design: false };
+const isPlain = n => n.getAttribute('contenteditable').toLowerCase() === 'plaintext-only';
+// The outermost element around a node that can be changed as a whole.
+const hostOf = n => {
+  let host = null;
+  for (let e = n && (n.nodeType === 1 ? n : n.parentElement); e; e = e.parentElement) {
+    const v = e.getAttribute('contenteditable');
+    if (v === null) continue; if (v.toLowerCase() === 'false') return host; host = e;
+  }
+  return host || (EDIT.design && n && n.ownerDocument === doc ? doc.body : null);
+};
+const isAtom = n => n.nodeType === 1 && (/^(img|video|audio|canvas|svg|iframe|input|button|select|textarea|hr|object|embed)$/.test(n.localName) || /^false$/i.test(n.getAttribute('contenteditable') || ''));
+const isBreak = n => n.nodeType === 1 && n.localName === 'br';
+const isBlock = n => !/^(inline|contents|none|ruby)/.test(getComputedStyle(n).display);
+const blockAt = (host, n) => { let e = n.nodeType === 1 && !isBreak(n) && !isAtom(n) ? n : n.parentElement; while (e !== host && !isBlock(e)) e = e.parentElement; return e; };
+const lengthOf = n => n.nodeType === 1 ? $.count(n) : n.data.length;
+// The next text, line break or thing in a tree; only what is seen counts.
+const leaf = (root, n, i, ahead) => {
+  for (let steps = 0; steps < 1e5; steps++) {
+    let c = n.nodeType === 1 ? n.childNodes[ahead ? i : i - 1] : null;
+    if (n.nodeType === 3 && steps === 0 && (ahead ? i < n.length : i > 0)) return n;
+    while (c) {
+      if (isAtom(c) || isBreak(c)) return c;
+      if (c.nodeType === 3) { if (c.length && (/[^ \t\n\r\f]/.test(c.data) || $.caretIn(c, 0))) return c; break; }
+      const inside = c.nodeType === 1 && (ahead ? c.firstChild : c.lastChild);
+      if (!inside) break; n = c; c = inside;
+    }
+    if (c) n = c;
+    if (n === root) return null;
+    let next = c && c.parentNode === n ? c : n;
+    while (!(ahead ? next.nextSibling : next.previousSibling)) { next = next.parentNode; if (!next || next === root) return null; }
+    n = next.parentNode; i = indexOf(next) + (ahead ? 1 : 0);
+  }
+  return null;
+};
+// Where the cursor is: left, top and height in the window.
+const caretRect = (host, n, i) => {
+  const of = (t, k) => { const r = $.caretIn(t, k); if (!r) return null; if (!r[3]) return r; const e = blockAt(host, t); return [insideOf(e)[0], r[1] + r[3] * lineOf(e), r[2]]; };
+  const edge = (e, right) => { const r = e.getBoundingClientRect(); return [right ? r.right : r.left, r.top, r.height]; };
+  if (n.nodeType === 3) { const r = of(n, i); if (r) return r; [n, i] = [n.parentNode, indexOf(n)]; }
+  const block = blockAt(host, n), next = leaf(block, n, i, true);
+  let breaks = 0, at = leaf(block, n, i, false);
+  for (; at && isBreak(at); at = leaf(block, at.parentNode, indexOf(at), false)) breaks++;
+  if (next && !isBreak(next) && (breaks || !at)) return isAtom(next) ? edge(next, false) : of(next, 0) || edge(block, false);
+  const [x, y] = insideOf(block), h = lineOf(block);
+  if (!at) return [x, y + breaks * h, h];
+  const r = (isAtom(at) ? edge(at, true) : of(at, at.length)) || [x, y, h];
+  return breaks ? [x, r[1] + breaks * Math.max(h, r[2]), r[2]] : r;
+};
+const insideOf = e => {
+  const r = e.getBoundingClientRect(), c = getComputedStyle(e), n = k => parseFloat(c[k]) || 0, left = r.left + n('borderLeftWidth') + n('paddingLeft'), right = r.right - n('borderRightWidth') - n('paddingRight');
+  const end = /^(right|end)$/.test(c.textAlign) !== (c.direction === 'rtl' && c.textAlign === 'start');
+  return [c.textAlign === 'center' ? (left + right) / 2 : end ? right : left, r.top + n('borderTopWidth') + n('paddingTop')];
+};
+const lineOf = e => { const c = getComputedStyle(e); return parseFloat(c.lineHeight) || 1.2 * parseFloat(c.fontSize) || 16; };
+// Whose text the user changes now, and where the cursor is.
+const editing = () => {
+  const s = chosen.range && chosen.range[RANGE]; if (!s) return null;
+  const host = hostOf(chosen.back ? s.a : s.b); if (!host || !(s.a === s.b || hostOf(chosen.back ? s.b : s.a) === host)) return null;
+  const f = $.focused(); return f === host || f && host.contains(f) || host === doc.body ? host : null;
+};
+const spotNow = () => { const s = chosen.range[RANGE]; return chosen.back ? [s.a, s.i] : [s.b, s.j]; };
+const showCaret = () => {
+  const host = editing(); let now = '';
+  if (host && chosen.range.collapsed) {
+    const [n, i] = spotNow(), r = caretRect(host, n, i), c = getComputedStyle(n.nodeType === 1 ? n : n.parentElement).caretColor, [red, green, blue, a = 1] = (c.match(/[\d.]+/g) || [0, 0, 0]).map(Number);
+    now = [r[0] + window.scrollX, r[1] + window.scrollY, r[2], red, green, blue, a * 255];
+  }
+  if (String(now) === EDIT.shown) return;
+  EDIT.shown = String(now); now ? $.showCaret(...now) : $.showCaret();
+};
+const caretInView = host => {
+  const [n, i] = spotNow(), r = caretRect(host, n, i);
+  for (let e = n.nodeType === 1 ? n : n.parentElement; e; e = e.parentElement) if (e.scrollHeight > e.clientHeight && /auto|scroll|hidden/.test(getComputedStyle(e).overflowY)) { const b = e.getBoundingClientRect(); if (r[1] < b.top) e.scrollTop -= b.top - r[1]; else if (r[1] + r[2] > b.bottom) e.scrollTop += r[1] + r[2] - b.bottom + 4; break; }
+  const now = caretRect(host, n, i); if (now[1] < 0) window.scrollBy(0, now[1] - 20); else if (now[1] + now[2] > innerHeight) window.scrollBy(0, now[1] + now[2] - innerHeight + 20);
+};
+const putCaret = (n, i, extend) => { if (extend && chosen.range) selection.extend(n, i); else selection.collapse(n, i); };
+
+// ---- Moving the cursor ----
+
+const graphemes = /\r\n|\P{M}(?:\p{M}|\u200d\P{M}|[\ufe0f\u{1f3fb}-\u{1f3ff}])*|./gsu;
+const charEnd = (t, i) => { graphemes.lastIndex = 0; const m = t.slice(i, i + 40).match(graphemes); return i + (m ? m[0].length : 0); };
+const charStart = (t, i) => { const from = Math.max(0, i - 40), m = t.slice(from, i).match(graphemes); return i - (m ? m[m.length - 1].length : 0); };
+const nextTo = (host, n, i, ahead) => {
+  if (n.nodeType !== 1) { if (n.nodeType === 3 && (ahead ? i < n.length : i > 0)) return [n, ahead ? charEnd(n.data, i) : charStart(n.data, i)]; return n === host ? null : [n.parentNode, indexOf(n) + (ahead ? 1 : 0)]; }
+  const c = n.childNodes[ahead ? i : i - 1];
+  if (!c) return n === host ? null : [n.parentNode, indexOf(n) + (ahead ? 1 : 0)];
+  if (c.nodeType === 3) return [c, ahead ? 0 : c.length];
+  return c.nodeType !== 1 || isAtom(c) || isBreak(c) ? [n, ahead ? i + 1 : i - 1] : [c, ahead ? 0 : lengthOf(c)];
+};
+const canStay = (host, n, i) => {
+  if (n.nodeType === 3) return !!$.caretIn(n, i);
+  const before = n.childNodes[i - 1], after = n.childNodes[i], block = blockAt(host, n);
+  if (before && isAtom(before) || after && isAtom(after)) return true;
+  if (after && isBreak(after)) { const b = leaf(block, n, i, false); return !b || isBreak(b); }
+  if (before && isBreak(before)) { const a = leaf(block, n, i, true); return !!a && isBreak(a); }
+  return i === 0 && !leaf(block, block, 0, true);
+};
+const oneStep = (host, n, i, ahead) => {
+  const from = caretRect(host, n, i);
+  for (let to = [n, i], k = 0; k < 1e4; k++) {
+    to = nextTo(host, ...to, ahead); if (!to) return null;
+    if (!canStay(host, ...to)) continue;
+    const r = caretRect(host, ...to); if (Math.abs(r[0] - from[0]) > 0.3 || Math.abs(r[1] - from[1]) > 2) return to;
+  }
+  return null;
+};
+const kindOfChar = c => !c ? 0 : /[\p{L}\p{N}_'\u2019]/u.test(c) ? 1 : /\s/.test(c) ? 0 : 2;
+const wordStep = (host, n, i, ahead) => {
+  let at = [n, i], seen = 0;
+  for (let k = 0; k < 500; k++) {
+    const to = oneStep(host, ...at, ahead); if (!to) return at;
+    const [t, j] = ahead ? [to[0], to[1] - 1] : to, c = t.nodeType === 3 ? t.data[ahead ? j : j] : null, kind = kindOfChar(c);
+    if (seen && kind !== seen || c === null && k) return at;
+    if (kind) seen = kind; at = to; if (c === null) return at;
+  }
+  return at;
+};
+// The place closest to a point of the window.
+const spotAt = (host, x, y) => {
+  const b = host.getBoundingClientRect(); x = Math.min(Math.max(x, b.left + 1), b.right - 1); y = Math.min(Math.max(y, b.top + 1), b.bottom - 1);
+  let e = $.elementAt(x, y); if (!e || !host.contains(e) || isBreak(e)) e = host;
+  // What lies over the text, such as a hint, is not in it.
+  for (let a = e; a !== host; a = a.parentElement) if (/^(absolute|fixed)$/.test(getComputedStyle(a).position) && a.closest('[contenteditable=false i]')) e = a.parentElement;
+  while (isAtom(e) && e !== host) { const r = e.getBoundingClientRect(); return [e.parentNode, indexOf(e) + (x > (r.left + r.right) / 2 ? 1 : 0)]; }
+  while (e !== host && !isBlock(e)) e = e.parentElement;
+  for (;;) {
+    let best = null, least = Infinity;
+    for (const c of e.children) if (!isAtom(c) && !isBreak(c) && isBlock(c)) { const r = c.getBoundingClientRect(); if (!r.height) continue; const d = Math.max(r.top - y, y - r.bottom, 0) * 1e4 + Math.max(r.left - x, x - r.right, 0); if (d < least) [best, least] = [c, d]; }
+    if (!best) break; e = best;
+  }
+  let p = $.caretFrom(e, x, y), r = p && caretRect(host, ...p);
+  // Empty lines have no words.
+  if (!p || y < r[1] || y > r[1] + r[2]) for (const c of e.querySelectorAll('br')) { const to = [c.parentNode, indexOf(c)]; if (!canStay(host, ...to)) continue; const q = caretRect(host, ...to), far = v => Math.max(v[1] - y, y - v[1] - v[2], 0); if (!p || far(q) < far(r)) [p, r] = [to, q]; }
+  return p || [e, 0];
+};
+const lineStep = (host, n, i, ahead) => {
+  const r = caretRect(host, n, i), x = EDIT.x ?? r[0]; let best = null;
+  for (let d = r[2] / 2; d < r[2] * 8 && !best; d += Math.max(4, r[2] / 3)) {
+    const y = ahead ? r[1] + r[2] + d : r[1] - d, b = host.getBoundingClientRect(); if (y < b.top - r[2] || y > b.bottom + r[2]) break;
+    const p = spotAt(host, x, y), q = caretRect(host, ...p); if (ahead ? q[1] > r[1] + r[2] / 2 : q[1] < r[1] - r[2] / 2) best = p;
+  }
+  EDIT.x = x; return best || hostEdge(host, ahead);
+};
+const hostEdge = (host, end) => { const l = leaf(host, host, end ? lengthOf(host) : 0, !end); return !l ? [host, 0] : l.nodeType === 3 ? [l, end ? l.length : 0] : [l.parentNode, indexOf(l) + (end && !isBreak(l) ? 1 : 0)]; };
+// The same place, but in the text next to it.
+const nearText = (host, n, i, ahead) => { if (n.nodeType === 3 || canStay(host, n, i)) return [n, i]; const l = leaf(host, n, i, ahead) || leaf(host, n, i, !ahead); return !l || l.nodeType !== 3 ? [n, i] : [l, !!(l.compareDocumentPosition(n) & 2) === true || !ahead && n.contains(l) ? l.length : 0]; };
+const lineEdge = (host, n, i, end) => {
+  let at = [n, i]; const y = caretRect(host, n, i);
+  for (let k = 0; k < 5000; k++) { const to = oneStep(host, ...at, end); if (!to) break; const r = caretRect(host, ...to); if (Math.abs(r[1] - y[1]) > Math.max(4, y[2] / 2)) break; at = to; }
+  return at;
+};
+
+// ---- Changing the text ----
+
+const collapses = n => !/^(pre|break-spaces)/.test(getComputedStyle(n.nodeType === 1 ? n : n.parentElement).whiteSpace) || getComputedStyle(n.nodeType === 1 ? n : n.parentElement).whiteSpace === 'pre-line';
+// A block without anything in it would have no height.
+const keepLine = block => {
+  if (leaf(block, block, 0, true)) return;
+  let e = block; while (e.lastElementChild && !isAtom(e.lastElementChild)) e = e.lastElementChild;
+  for (const c of [...e.childNodes]) if (c.nodeType === 3) c.remove(); e.append(doc.createElement('br'));
+};
+const removeRange = (host, r) => {
+  const { a, i, b, j } = r[RANGE], one = blockAt(host, a), two = blockAt(host, b);
+  r.deleteContents();
+  if (one !== two && one.isConnected && two.isConnected && !two.contains(one)) join(host, one, two);
+  let n = a, k = i; if (!host.contains(n)) [n, k] = [host, 0];
+  if (n.nodeType === 3 && !n.length && n.isConnected) { const p = n.parentNode; k = indexOf(n); n.remove(); n = p; }
+  const block = blockAt(host, n); if (!leaf(block, block, 0, true)) { keepLine(block); const br = block.querySelector('br'); [n, k] = br ? [br.parentNode, indexOf(br)] : [block, 0]; }
+  tidySpaces(n, k); putCaret(n, k);
+};
+// Puts the content of a block behind that of the one before it.
+const join = (host, one, two) => {
+  const last = leaf(one, one, lengthOf(one), false); if (last && isBreak(last)) last.remove();
+  const at = [one, lengthOf(one)], end = leaf(one, ...at, false);
+  if (one.contains(two)) { two.replaceWith(...two.childNodes); }
+  else { let up = two.parentNode; one.append(...two.childNodes); two.remove(); while (up && up !== host && !up.contains(one) && !leaf(up, up, 0, true)) { const p = up.parentNode; up.remove(); up = p; } }
+  const first = leaf(one, ...at, true); if (!first && end) return [end.nodeType === 3 ? end : end.parentNode, end.nodeType === 3 ? end.length : indexOf(end) + 1];
+  if (first && isBreak(first) && end) first.remove(); keepLine(one);
+  return end && end.nodeType === 3 ? [end, end.length] : at;
+};
+// Spaces at the edge of a line are only seen if they may not break.
+const tidySpaces = (n, i) => {
+  if (n.nodeType !== 3 || !collapses(n)) return;
+  const t = n.data; if (i > 0 && t[i - 1] === ' ' && (i === t.length || t[i] === ' ')) n.replaceData(i - 1, 1, '\u00a0'); else if (i === 0 && t[0] === ' ') n.replaceData(0, 1, '\u00a0');
+};
+const putText = (host, text) => {
+  if (!chosen.range.collapsed) removeRange(host, chosen.range);
+  let [n, i] = spotNow();
+  if (n.nodeType !== 3) {
+    const before = n.childNodes[i - 1], after = n.childNodes[i];
+    if (before && before.nodeType === 3) [n, i] = [before, before.length];
+    else if (after && after.nodeType === 3) [n, i] = [after, 0];
+    else {
+      const block = blockAt(host, n), t = doc.createTextNode('');
+      if (after && isBreak(after) && !leaf(block, n, i + 1, true)) { const b = leaf(block, n, i, false); if (!b || isBreak(b)) after.remove(); }
+      n.insertBefore(t, n.childNodes[i] || null); [n, i] = [t, 0];
+    }
+  }
+  const all = n.data, end = i === all.length && !(n.nextSibling && n.nextSibling.nodeType === 3);
+  if (collapses(n)) {
+    text = text.replace(/[ \u00a0]+/g, (s, at) => [...s].map((c, k) => (at + k === 0 ? i === 0 || /\s/.test(all[i - 1]) : k > 0) || at + k === text.length - 1 && (end || all[i] === ' ') ? '\u00a0' : ' ').join(''));
+    // The one before was only so to be seen at the end.
+    if (i > 1 && all[i - 1] === '\u00a0' && !/\s/.test(all[i - 2]) && !/^\s/.test(text)) n.replaceData(i - 1, 1, ' ');
+    if (all[i] === '\u00a0' && all[i + 1] && !/\s/.test(all[i + 1]) && !/\s$/.test(text)) n.replaceData(i, 1, ' ');
+  }
+  n.replaceData(i, 0, text); putCaret(n, i + text.length);
+};
+const putBreak = host => {
+  if (!chosen.range.collapsed) removeRange(host, chosen.range);
+  let [n, i] = spotNow(); const br = doc.createElement('br');
+  if (n.nodeType === 3 && !collapses(n) && isPlain(host.closest('[contenteditable]') || host)) { n.replaceData(i, 0, '\n'); putCaret(n, i + 1); return; }
+  if (n.nodeType === 3) { if (i === 0) [n, i] = [n.parentNode, indexOf(n)]; else { if (i < n.length) n.splitText(i); [n, i] = [n.parentNode, indexOf(n) + 1]; } }
+  n.insertBefore(br, n.childNodes[i] || null);
+  if (!leaf(blockAt(host, n), n, i + 1, true)) n.insertBefore(doc.createElement('br'), n.childNodes[i + 1] || null);
+  const next = n.childNodes[i + 1]; next && next.nodeType === 3 ? putCaret(next, 0) : putCaret(n, i + 1);
+};
+const putParagraph = host => {
+  if (!chosen.range.collapsed) removeRange(host, chosen.range);
+  const [n, i] = spotNow(); let block = blockAt(host, n);
+  if (block.localName === 'li' && !leaf(block, block, 0, true) | (leaf(block, block, 0, true) && isBreak(leaf(block, block, 0, true)) && !leaf(block, block, 1, true))) {
+    // An empty point ends the list.
+    const list = block.parentNode, rest = doc.createRange(), div = doc.createElement('div'); rest.setStartAfter(block); rest.setEnd(list, lengthOf(list));
+    const tail = rest.cloneContents().firstElementChild ? list.cloneNode(false) : null; if (tail) tail.append(rest.extractContents());
+    list.after(div); if (tail) div.after(tail); block.remove(); if (!list.firstElementChild) list.remove(); keepLine(div); putCaret(div, 0); return;
+  }
+  const r = doc.createRange(); r.setStart(n, i);
+  let next;
+  if (block === host || /^(td|th)$/.test(block.localName)) {
+    let top = n; while (top !== block && top.parentNode !== block) top = top.parentNode;
+    let last = top === block ? block.childNodes[i] : top; while (last && last.nextSibling && !(last.nextSibling.nodeType === 1 && !isBreak(last.nextSibling) && !isAtom(last.nextSibling) && isBlock(last.nextSibling))) last = last.nextSibling;
+    if (last) r.setEndAfter(last); else r.setEnd(block, lengthOf(block));
+    const has = leaf(block, n, i, false), rest = r.extractContents(); next = doc.createElement('div'); next.append(rest);
+    const before = r.startContainer === block ? block.childNodes[r.startOffset] : null; let at = r.startContainer; while (at !== block && at.parentNode !== block) at = at.parentNode;
+    if (!has) { const first = doc.createElement('div'); first.append(doc.createElement('br')); if (at === block) block.insertBefore(first, before || null); else at.after(first); first.after(next); }
+    else if (at === block) block.insertBefore(next, before || null); else at.after(next);
+  } else {
+    r.setEnd(block, lengthOf(block)); const rest = r.extractContents(); next = block.cloneNode(false); next.removeAttribute('id'); next.append(rest); block.after(next);
+    if (/^h\d$/.test(block.localName) && !next.textContent) { const div = doc.createElement('div'); next.replaceWith(div); next = div; }
+    keepLine(block);
+  }
+  for (const w = doc.createTreeWalker(next, 4); w.nextNode();) if (!w.currentNode.length) { w.currentNode.remove(); w.currentNode = next; }
+  keepLine(next); const first = leaf(next, next, 0, true); if (first.nodeType === 3) tidySpaces(first, 0);
+  first.nodeType === 3 ? putCaret(first, 0) : putCaret(first.parentNode, indexOf(first));
+  if (host.contains(n) && n.nodeType === 3) tidySpaces(n, Math.min(i, n.length));
+};
+const removeStep = (host, ahead, step) => {
+  if (!chosen.range.collapsed) return removeRange(host, chosen.range);
+  const [n, i] = spotNow(), block = blockAt(host, n), near = leaf(block, n, i, ahead);
+  if (!near || ahead && isBreak(near) && !leaf(block, near.parentNode, indexOf(near) + 1, true)) {
+    // At the edge of a block: it and the next one become one.
+    const far = near ? leaf(host, near.parentNode, indexOf(near) + 1, true) : leaf(host, block === host ? n : block.parentNode, block === host ? i : indexOf(block) + (ahead ? 1 : 0), ahead);
+    if (!far) return; const other = isAtom(far) ? blockAt(host, far.parentNode) : blockAt(host, far); if (other === block) return;
+    if (isAtom(far) && other === host) { far.remove(); return; }
+    putCaret(...(ahead ? join(host, block, other) : join(host, other, block))); return;
+  }
+  if (step === oneStep && (isAtom(near) || isBreak(near))) { const p = near.parentNode, k = indexOf(near); near.remove(); const b = blockAt(host, p); if (!leaf(b, b, 0, true)) keepLine(b); putCaret(p, k); return; }
+  const to = step(host, n, i, ahead); if (!to) return;
+  const [a, b] = ahead ? [[n, i], to] : [to, [n, i]]; removeRange(host, newRange(...a, ...b));
+};
+const DRESSES = { bold: ['b', /^(b|strong)$/], italic: ['i', /^(i|em)$/], underline: ['u', /^u$/], strikethrough: ['s', /^(s|strike|del)$/] };
+const looks = (host, name) => { for (let e = spotNow()[0]; e && e !== host; e = e.parentNode) if (e.nodeType === 1 && DRESSES[name][1].test(e.localName)) return e; return null; };
+const dress = (host, name) => {
+  const r = chosen.range; if (r.collapsed) return; const on = looks(host, name), texts = [];
+  const w = doc.createTreeWalker(r.commonAncestorContainer, 4); if (r.commonAncestorContainer.nodeType === 3) texts.push(r.commonAncestorContainer); else while (w.nextNode()) if (r.intersectsNode(w.currentNode)) texts.push(w.currentNode);
+  let { a, i, b, j } = r[RANGE]; let first = null, last = null;
+  for (let t of texts) {
+    if (t === b && j < t.length) t.splitText(j); if (t === a && i > 0) { if (i >= t.length) continue; t = t.splitText(i); }
+    if (!t.length) continue; let e = null; for (let p = t.parentNode; p && p !== host; p = p.parentNode) if (DRESSES[name][1].test(p.localName)) { e = p; break; }
+    if (on && e) { const before = e.cloneNode(false), x = doc.createRange(); x.setStart(e, 0); x.setEndBefore(t.parentNode === e ? t : t.parentNode); before.append(x.extractContents()); if (before.textContent) e.before(before); const rest = e.cloneNode(false); let top = t; while (top.parentNode !== e) top = top.parentNode; while (top.nextSibling) rest.append(top.nextSibling); e.replaceWith(top); if (rest.textContent) top.after(rest); }
+    else if (!on && !e) { const x = doc.createElement(DRESSES[name][0]); t.replaceWith(x); x.append(t); }
+    first ||= t; last = t;
+  }
+  if (first) selection.setBaseAndExtent(first, 0, last, last.length);
+};
+
+// ---- What the user has asked for ----
+
+const pathTo = (host, n, i) => { const p = [i]; for (; n !== host; n = n.parentNode) p.unshift(indexOf(n)); return p; };
+const wayBack = (host, p) => { let n = host; for (let k = 0; k < p.length - 1; k++) { if (!n.childNodes[p[k]]) return [n, 0]; n = n.childNodes[p[k]]; } return [n, Math.min(p[p.length - 1], lengthOf(n))]; };
+const snapshot = host => { const s = chosen.range && chosen.range[RANGE]; return { host, nodes: [...host.childNodes].map(n => n.cloneNode(true)), from: s && host.contains(s.a) ? pathTo(host, s.a, s.i) : [0], to: s && host.contains(s.b) ? pathTo(host, s.b, s.j) : [0] }; };
+const restore = (from, to) => {
+  let s; do s = from.pop(); while (s && !s.host.isConnected); if (!s) return;
+  to.push(snapshot(s.host)); s.host.replaceChildren(...s.nodes); selection.setBaseAndExtent(...wayBack(s.host, s.from), ...wayBack(s.host, s.to)); EDIT.last = null;
+};
+const inputEvent = (type, how, data, more) => { const e = trust(new InputEvent(type, { bubbles: true, composed: true, cancelable: type === 'beforeinput', inputType: how, data, ...more })); if (type === 'beforeinput') e[S].ranges = more && more.ranges || (chosen.range ? selection.getComposedRanges() : []); return e; };
+const change = (host, how, data, act, more = {}) => {
+  // Scripts that give a command know of it already.
+  if (!EDIT.scripted && !dispatch(host, inputEvent('beforeinput', how, data, more), true)) { showCaret(); return true; }
+  if (!chosen.range || editing() !== host) return true;
+  const typing = how === 'insertText' && EDIT.last && EDIT.last[0] === host && now() - EDIT.last[1] < 1500 && chosen.range.collapsed;
+  if (!/^history/.test(how)) { if (!typing) { EDIT.undo.push(snapshot(host)); if (EDIT.undo.length > 60) EDIT.undo.shift(); } EDIT.redo.length = 0; EDIT.last = how === 'insertText' ? [host, now()] : null; }
+  EDIT.own = true; try { act(host); } finally { EDIT.own = false; }
+  dispatch(host, inputEvent('input', how, data, more), true);
+  if (editing() === host) caretInView(host); EDIT.x = null; showCaret(); return true;
+};
+const EDITS = {
+  inserttext: (h, v) => change(h, 'insertText', v, () => putText(h, v)),
+  insertparagraph: h => isPlain(h.closest('[contenteditable]') || h) ? EDITS.insertlinebreak(h) : change(h, 'insertParagraph', null, putParagraph),
+  insertlinebreak: h => change(h, 'insertLineBreak', null, putBreak),
+  delete: h => change(h, 'deleteContentBackward', null, () => removeStep(h, false, oneStep)),
+  forwarddelete: h => change(h, 'deleteContentForward', null, () => removeStep(h, true, oneStep)),
+  bold: h => change(h, 'formatBold', null, () => dress(h, 'bold')), italic: h => change(h, 'formatItalic', null, () => dress(h, 'italic')), underline: h => change(h, 'formatUnderline', null, () => dress(h, 'underline')), strikethrough: h => change(h, 'formatStrikeThrough', null, () => dress(h, 'strikethrough')),
+  undo: h => change(h, 'historyUndo', null, () => restore(EDIT.undo, EDIT.redo)), redo: h => change(h, 'historyRedo', null, () => restore(EDIT.redo, EDIT.undo)),
+  inserthtml: (h, v) => change(h, 'insertHTML', v, () => { if (!chosen.range.collapsed) removeRange(h, chosen.range); const f = chosen.range.createContextualFragment(v), last = f.lastChild; if (!last) return; chosen.range.insertNode(f); last.nodeType === 3 ? putCaret(last, last.length) : putCaret(last.parentNode, indexOf(last) + 1); }),
+};
+const pasteText = (h, text) => { text.split(/\r\n|\r|\n/).forEach((l, i) => { if (i) isPlain(h.closest('[contenteditable]') || h) || !collapses(h) ? putBreak(h) : putParagraph(h); if (l) putText(h, l); }); };
+$.editKey = (key, text, ctrl, shift, alt) => {
+  const host = editing(); if (!host) return false;
+  const move = (step, ahead) => {
+    let to; const s = chosen.range[RANGE];
+    if (!shift && !chosen.range.collapsed && step === oneStep) to = nearText(host, ...(ahead ? [s.b, s.j] : [s.a, s.i]), !ahead); else to = step(host, ...spotNow(), ahead);
+    if (step !== lineStep) EDIT.x = null; EDIT.last = null; if (to) putCaret(...to, shift); caretInView(host); showCaret(); return true;
+  };
+  switch (key) {
+    case 'ArrowLeft': case 'ArrowRight': return move(ctrl ? wordStep : oneStep, key === 'ArrowRight');
+    case 'ArrowUp': case 'ArrowDown': return move(lineStep, key === 'ArrowDown');
+    case 'Home': case 'End': return move(ctrl ? (h, n, i, end) => hostEdge(h, end) : lineEdge, key === 'End');
+    case 'Backspace': case 'Delete': { const ahead = key === 'Delete'; return ctrl ? change(host, ahead ? 'deleteWordForward' : 'deleteWordBackward', null, () => removeStep(host, ahead, wordStep)) : EDITS[ahead ? 'forwarddelete' : 'delete'](host); }
+    case 'Enter': return EDITS[shift ? 'insertlinebreak' : 'insertparagraph'](host);
+  }
+  if (ctrl && !alt) {
+    const c = { b: 'bold', i: 'italic', u: 'underline', z: shift ? 'redo' : 'undo', y: 'redo' }[key.toLowerCase()];
+    return c ? EDITS[c](host) : false;
+  }
+  return text ? EDITS.inserttext(host, text) : false;
+};
+$.editPaste = text => { const h = editing(); if (h) { const t = new DataTransfer(); t.setData('text/plain', text); change(h, 'insertFromPaste', isPlain(h.closest('[contenteditable]') || h) ? text : null, () => pasteText(h, text), { dataTransfer: t }); } };
+$.editCut = () => { const h = editing(); if (h && !chosen.range.collapsed) change(h, 'deleteByCut', null, () => removeRange(h, chosen.range)); };
+$.editAll = () => { const h = hostOf($.focused()); if (h) selection.selectAllChildren(h); };
+$.editMouse = (target, x, y, shift) => {
+  const host = hostOf(target); if (!host) return false;
+  EDIT.x = null; EDIT.last = null; putCaret(...spotAt(host, x, y), shift); showCaret(); return true;
+};
+// With the focus comes a cursor, if it is not there yet.
+const editFocus = to => { const h = to && hostOf(to); if (h && h === to && !(chosen.range && h.contains(chosen.range.startContainer))) putCaret(...hostEdge(h, false)); showCaret(); };
+// The selection is somewhere else. In a text that can be changed it takes the focus along.
+const editMoved = () => {
+  const s = chosen.range && chosen.range[RANGE], h = s && hostOf(s.b), f = $.focused();
+  if (h && !EDIT.own && h !== doc.body && f !== h && !(f && h.contains(f))) h.focus({ preventScroll: true });
+  if (!EDIT.own) showCaret();
+};
+const command = (name, value) => { const h = editing(), c = EDITS[name]; if (!h || !c) return false; EDIT.scripted = true; try { return !!c(h, value == null ? '' : String(value)); } finally { EDIT.scripted = false; } };
 
 // ---- Tabs that are frozen ----
 

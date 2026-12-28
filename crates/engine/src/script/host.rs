@@ -1195,7 +1195,14 @@ fn caret_from(vm: &mut Vm, c: Call) -> Res {
     let v = w.view();
     let doc = w.doc();
     let text = v.text(w.scroll, &w.scrolls);
-    let place = v.with_fonts(&w.engine, |f| text.at_in(x, y, f, |n| doc.upwards(n).any(|n| n == id)));
+    let set = |n: NodeId| doc.attr(n, "contenteditable").map(|v| !v.eq_ignore_ascii_case("false"));
+    let is_free = doc.upwards(id).find_map(set).unwrap_or(false);
+    let belongs = |n: NodeId| {
+        // Not what stands apart in a text that can be changed.
+        let mut way = doc.upwards(n).take_while(|n| *n != id);
+        doc.upwards(n).any(|n| n == id) && !(is_free && way.any(|n| set(n) == Some(false)))
+    };
+    let place = v.with_fonts(&w.engine, |f| text.at_in(x, y, f, belongs));
     let Some(s) = place.map(|p| text.spot(p, doc)) else { return Ok(Value::Null) };
     let node = wrap_or_null(vm, Some(s.node));
     Ok(Value::Obj(vm.new_array(vec![node, num(s.offset as f64)])))

@@ -1,6 +1,6 @@
 //! The text of a laid out page: selecting, copying and searching.
 
-use crate::css::property::Display;
+use crate::css::property::{Display, WhiteSpace};
 use crate::css::selector::Pseudo;
 use crate::dom::{Document, NodeId};
 use crate::layout::{Fragment, FragmentKind, Layout, Scrolls};
@@ -337,6 +337,80 @@ impl Text {
         self.words.iter().enumerate().filter(move |(_, w)| w.node == node)
     }
 
+    /// Follows the characters of a text on the screen: for each, how many
+    /// UTF-16 units come before it, and the place behind it; spaces have none.
+    fn trace(&self, node: NodeId, raw: &str) -> Vec<(usize, char, Option<Place>)> {
+        let mut words = self.of(node).peekable();
+        let (mut at, mut units) = (None::<(usize, &str, usize)>, 0);
+        let mut out = Vec::with_capacity(raw.len());
+        for c in raw.chars() {
+            let mut place = None;
+            if !matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C') {
+                if at.is_none_or(|(_, text, o)| o >= text.len())
+                    && let Some((i, w)) = words.next()
+                {
+                    at = Some((i, w.text(), 0));
+                }
+                if let Some((word, text, o)) = &mut at
+                    && let Some(n) = text.get(*o..).and_then(|t| t.chars().next())
+                    // These may be left out.
+                    && (c != '\u{200B}' || n == c)
+                {
+                    *o += n.len_utf8();
+                    place = Some(Place { word: *word, offset: *o });
+                }
+            }
+            out.push((units, c, place));
+            units += c.len_utf16();
+        }
+        out
+    }
+
+    /// Where the cursor is between two characters of a text: a rectangle
+    /// without a width, and how many lines further down, if there is nothing
+    /// that shows it.
+    pub fn caret_in(&self, node: NodeId, raw: &str, offset: usize, fonts: &PageFonts) -> Option<([f32; 4], usize)> {
+        let all = self.trace(node, raw);
+        let split = all.iter().position(|t| t.0 >= offset).unwrap_or(all.len());
+        let (before, rest) = all.split_at(split);
+        let last = before.iter().rposition(|t| t.2.is_some());
+        let gap = &before[last.map_or(0, |i| i + 1)..];
+        // Right before a character it is where that one begins.
+        let next = rest.first().and_then(|t| t.2).filter(|p| {
+            !gap.is_empty() || last.is_none() || {
+                let own = self.words[p.word].text();
+                own.chars().next().is_some_and(|c| c.len_utf8() == p.offset)
+                    && last
+                        .and_then(|i| before[i].2)
+                        .is_some_and(|l| (self.words[l.word].y - self.words[p.word].y).abs() > 1.0)
+            }
+        });
+        if let Some(p) = next {
+            return Some((self.caret(Place { offset: 0, ..p }, fonts), 0));
+        }
+        let coming = rest.iter().find_map(|t| t.2).map(|p| Place { offset: 0, ..p });
+        let p = last.and_then(|i| before[i].2).or(coming)?;
+        let w = &self.words[p.word];
+        let mut c = self.caret(p, fonts);
+        let keeps = matches!(w.style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
+        if last.is_none() && !keeps {
+            return Some((c, 0));
+        }
+        let lines = if keeps { gap.iter().filter(|t| t.1 == '\n').count() } else { 0 };
+        let spaces = gap.iter().rev().take_while(|t| t.1 != '\n').count();
+        let one = fonts.shape(" ", &w.style).width;
+        if last.is_none() {
+            // Before the first word, which has them before it.
+            let all = rest.iter().take_while(|t| t.2.is_none()).count();
+            c[0] -= all as f32 * one;
+        } else if keeps {
+            c[0] += if lines > 0 { 0.0 } else { spaces as f32 * one };
+        } else if let Some(n) = coming.map(|n| &self.words[n.word]).filter(|n| spaces > 0 && (n.y - w.y).abs() < 1.0) {
+            c[0] = c[0].max(n.x.min(c[0] + one));
+        }
+        Some((c, lines))
+    }
+
     /// What a place is in the document. White space there does not all have
     /// a place on the screen, so the other characters are counted.
     pub fn spot(&self, p: Place, doc: &Document) -> Spot {
@@ -347,6 +421,16 @@ impl Text {
             let at = doc.children(parent).position(|c| c == w.node).unwrap_or(0);
             return Spot { node: parent, offset: at + usize::from(p.offset > 0) };
         };
+        let all = self.trace(w.node, raw);
+        let exact = if p.offset == 0 {
+            let first = |q: Place| q.word == p.word;
+            all.iter().find(|t| t.2.is_some_and(first)).map(|t| t.0)
+        } else {
+            all.iter().find(|t| t.2 == Some(p)).map(|t| t.0 + t.1.len_utf16())
+        };
+        if let Some(offset) = exact {
+            return Spot { node: w.node, offset };
+        }
         let before: usize = self.of(w.node).take_while(|(i, _)| *i < p.word).map(|(_, w)| solid(w.text())).sum();
         let inside = solid(w.text().get(..p.offset).unwrap_or_default());
         // The end of a word lies right behind it, its start right before it.
