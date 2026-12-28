@@ -654,6 +654,17 @@ A Shortsok azért mennek hibátlanul, mert rövidebbek annál a kb. 60 másodper
   csak akkor jöjjenek létre, amikor egy lap kéri őket (`onDemand`).
 - A mintákat Chromium adta; a közös workerét és a rekordokét helyi http-címről, mert `file:` címről másképp viselkedik.
 
+### 9/u. Navigation API, saját fájlok, szövegkiemelés, AudioWorklet – 0.15.0
+- **Navigation API**: minden út (`go`, link, űrlap, `pushState`, vissza/előre) az `attempt` függvényen megy át; amíg egy lap nem kéri a
+  `navigation`-t, semmibe sem kerül. A böngésző (`tab.rs`) minden bejegyzéshez kulcsot, azonosítót és az elmentett állapotot őrzi
+  (bejegyzésenként 4 MB, laponként 32 MB), és egy lapnak csak a vele azonos eredetű, szomszédos bejegyzéseket adja oda. Ettől a
+  `history.state` újratöltés után is megmarad. A felhasználó „vissza” gombja másik oldalra nem küld `navigate` eseményt.
+- **Saját fájltár** (OPFS, `navigator.storage.getDirectory`): az IndexedDB-re épül; munkás-szálban `createSyncAccessHandle` is van, a
+  zárolás a folyamat egészére érvényes (`database.rs`, `Held`). Minden kiírás a teljes fájlt menti, nagy fájlnál ez lassú.
+- **Szövegkiemelés** (`CSS.highlights`, `::highlight(név)`): háttér, betűszín, aláhúzás (`select.rs`, `paint.rs`).
+- **`AudioWorklet`**: a szkript saját szálon fut; a hangszál 128 mintánként vár rá, élőben legfeljebb 40 ms-ot (`script/sound.rs`).
+- Memória: üres lapnál nincs mérhető növekedés, mert minden csak használatkor jön létre.
+
 ### 9/j. Szkriptek gyorsítása: legfeljebb a Chromium idejének 1,5-szerese – folyamatban
 
 A felhasználó ötletei nyomán, a mostani futtatási munka után:
@@ -731,12 +742,11 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 **Megjelenítés:** nincs `border-image`, `scroll-snap`, függőleges írás és 3D-s átalakítás; az SVG-képekben a szöveg nem látszik. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
 
 **Videó és hang:** nincs VP8 és hardveres dekódolás, ezért 4K-s és 60 képes 1440p-s filmet nem kér a YouTube-tól. Nincs kép a képben,
-hangeszköz-választás, `AudioWorklet` és másolásvédett tartalom. A képernyőt lejátszás közben csak Windowson tartja ébren.
+hangeszköz-választás és másolásvédett tartalom. A képernyőt lejátszás közben csak Windowson tartja ébren.
 
 **Kezelés:** a letöltés nem folytatható megszakadás után; külön elindított második ablak nem menti a sütiket.
 
-**Szkriptek:** a WebGL lassú és csak 1-es, nincs WebGPU, WebRTC, Navigation API, `transferControlToOffscreen`, szerkeszthető oldalrész (`contenteditable`), WasmGC, és a
+**Szkriptek:** a WebGL lassú és csak 1-es, nincs WebGPU, WebRTC, `transferControlToOffscreen`, szerkeszthető oldalrész (`contenteditable`), WasmGC, és a
 `window.open` nem ad vissza ablakot; más webhelyről engedéllyel (`crossorigin`) kért kép is lezárja a rajzvásznat; az `Intl`
-csak angolul és magyarul pontos; az
-előzményekhez mentett állapot az oldal újratöltésekor elvész. A nagyon nagy (10 MB feletti) WebAssembly-programok lassan
+csak angolul és magyarul pontos. A nagyon nagy (10 MB feletti) WebAssembly-programok lassan
 indulnak: kell egy gyors első fordítási fokozat.
