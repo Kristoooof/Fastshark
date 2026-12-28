@@ -3,6 +3,7 @@
 
 use crate::flipbook::Motion;
 use crate::media::player::Surface;
+use crate::media::still;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits, imageops};
 use resvg::{tiny_skia, usvg};
 use std::collections::{HashMap, HashSet};
@@ -85,6 +86,10 @@ impl ImageData {
                 free: false,
             });
         }
+        if still::is_avif(&bytes) {
+            let (width, height) = still::size(&bytes)?;
+            return Some(ImageData::still(bytes, width, height));
+        }
         let mut d = reader(&bytes)?.into_decoder().ok()?;
         let (mut width, mut height) = d.dimensions();
         use image::metadata::Orientation as O;
@@ -95,9 +100,14 @@ impl ImageData {
         if width == 0 || height == 0 {
             return None;
         }
+        Some(ImageData::still(bytes, width, height))
+    }
+
+    /// A file with pixels.
+    fn still(mut bytes: Vec<u8>, width: u32, height: u32) -> ImageData {
         bytes.shrink_to_fit();
         let motion = crate::flipbook::moves(&bytes).then(Motion::default);
-        Some(ImageData {
+        ImageData {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             bytes,
             vector: false,
@@ -107,7 +117,7 @@ impl ImageData {
             motion,
             hurry: false,
             free: false,
-        })
+        }
     }
 
     pub fn free(self, free: bool) -> ImageData {
@@ -126,6 +136,18 @@ impl ImageData {
     /// Whether it changes by itself, but nothing around it.
     pub fn moves(&self) -> bool {
         self.motion.is_some()
+    }
+
+    /// The pixels as the file has them, with alpha apart from the colours.
+    pub(crate) fn straight(&self) -> Option<image::RgbaImage> {
+        if still::is_avif(&self.bytes) {
+            return still::decode(&self.bytes);
+        }
+        let mut d = reader(&self.bytes)?.into_decoder().ok()?;
+        let orientation = d.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+        let mut img = DynamicImage::from_decoder(d).ok()?;
+        img.apply_orientation(orientation);
+        Some(img.into_rgba8())
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
@@ -228,11 +250,7 @@ impl ImageData {
         if self.vector {
             return draw_svg(&self.bytes, w, h, self.free.then_some(scale));
         }
-        let mut d = reader(&self.bytes)?.into_decoder().ok()?;
-        let orientation = d.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-        let mut img = DynamicImage::from_decoder(d).ok()?;
-        img.apply_orientation(orientation);
-        Some(finished(img.into_rgba8(), w, h))
+        Some(finished(self.straight()?, w, h))
     }
 }
 

@@ -14,6 +14,7 @@ pub mod mp4;
 pub mod music;
 pub mod player;
 pub mod sound;
+pub mod still;
 pub mod track;
 pub mod webm;
 

@@ -1385,7 +1385,7 @@ fn is_file(content_type: &str, disposition: &str, status: u16) -> bool {
         )
         || mime.ends_with("+xml")
         || mime.ends_with("+json")
-        || matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp")
+        || matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif")
         || is_film(content_type);
     let attachment = disposition.trim_start().to_ascii_lowercase().starts_with("attachment");
     status < 400 && (attachment || !shown)

@@ -315,8 +315,47 @@ fn colored(vm: &mut Vm, c: Call) -> Res {
     Ok(buffer(vm, rgba))
 }
 
+/// `(file)`: how many frames it has and how often they are shown, or -1 for
+/// without an end. Nothing if it cannot be read.
+fn picture_about(vm: &mut Vm, c: Call) -> Res {
+    let bytes = super::host::bytes_of(vm, &vm.arg(c, 0)).unwrap_or_default();
+    if crate::image::ImageData::new(bytes.clone()).is_none() {
+        return NOTHING;
+    }
+    let Some((n, times)) = crate::flipbook::about(&bytes.into()) else { return NOTHING };
+    let all = vec![Value::Num(n as f64), Value::Num(times.map_or(-1.0, f64::from))];
+    Ok(Value::Obj(vm.new_array(all)))
+}
+
+/// `(file, number, callback)`: a frame as bytes in the order of `BGRA`, width,
+/// height, when it begins, how long it stays, and whether nothing shines
+/// through.
+fn picture_frame(vm: &mut Vm, c: Call) -> Res {
+    let bytes: Bytes = super::host::bytes_of(vm, &vm.arg(c, 0)).unwrap_or_default().into();
+    let (index, f) = (number(vm, c, 1) as usize, vm.arg(c, 2));
+    let callback = vm.hold(f);
+    world(vm).later(callback, move || {
+        let one = || Some((crate::image::ImageData::new(bytes.to_vec())?.straight()?, 0, 0));
+        let read = || if crate::flipbook::moves(&bytes) { crate::flipbook::frame(&bytes, index) } else { one() };
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).ok().flatten();
+        Box::new(move |vm| {
+            let Some((p, time, long)) = got else { return vec![Value::Bool(false)] };
+            let (w, h) = p.dimensions();
+            let mut data = p.into_raw();
+            let is_solid = data.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
+            data.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+            let data = buffer(vm, data);
+            let n = |v: f64| Value::Num(v);
+            vec![data, n(w.into()), n(h.into()), n(time as f64), n(long as f64), Value::Bool(is_solid)]
+        })
+    });
+    NOTHING
+}
+
 pub const NATIVES: &[(&str, u32, Native)] = &[
     ("newDecoder", 4, open),
+    ("pictureAbout", 1, picture_about),
+    ("pictureFrame", 3, picture_frame),
     ("newEncoder", 4, open_encoder),
     ("encoderData", 7, encoder_data),
     ("decoderData", 3, data),

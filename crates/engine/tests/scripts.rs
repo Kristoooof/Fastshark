@@ -1000,3 +1000,8 @@ fn encoders() {
 fn streams_of_media() {
     compare("streams_of_media");
 }
+
+#[test]
+fn pictures_apart() {
+    compare("pictures_apart");
+}

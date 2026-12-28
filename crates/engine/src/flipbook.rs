@@ -133,6 +133,34 @@ fn open(b: Bytes) -> Option<(Frames<'static>, Option<u32>)> {
     })
 }
 
+/// How many frames a file has, and how often they are shown; nothing for
+/// without an end.
+pub fn about(b: &Bytes) -> Option<(usize, Option<u32>)> {
+    if !moves(b) {
+        return Some((1, Some(1)));
+    }
+    let read = || open(b.clone()).map(|(frames, times)| (frames.take_while(Result::is_ok).count(), times));
+    catch_unwind(AssertUnwindSafe(read)).ok().flatten().filter(|a| a.0 > 0)
+}
+
+/// A single frame, when it begins and how long it stays, in microseconds.
+pub fn frame(b: &Bytes, index: usize) -> Option<(image::RgbaImage, i64, i64)> {
+    let read = || {
+        let mut time = 0;
+        for (i, f) in open(b.clone())?.0.enumerate() {
+            let f = f.ok()?;
+            let (n, d) = f.delay().numer_denom_ms();
+            let long = i64::from(n) * 1000 / i64::from(d.max(1));
+            if i == index {
+                return Some((f.into_buffer(), time, long));
+            }
+            time += long;
+        }
+        None
+    };
+    catch_unwind(AssertUnwindSafe(read)).ok().flatten()
+}
+
 /// A file that is open at one of its pages.
 struct Book {
     image: Weak<ImageData>,

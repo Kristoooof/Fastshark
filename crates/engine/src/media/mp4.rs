@@ -10,50 +10,50 @@ const MAX_SAMPLES: usize = 4 << 20;
 
 /// Reads numbers; everything past the end is an error.
 #[derive(Clone, Copy)]
-struct Bits<'a>(&'a [u8]);
+pub(super) struct Bits<'a>(pub(super) &'a [u8]);
 
 impl<'a> Bits<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], Broken> {
+    pub(super) fn take(&mut self, n: usize) -> Result<&'a [u8], Broken> {
         let (a, b) = self.0.split_at_checked(n).ok_or(Broken)?;
         self.0 = b;
         Ok(a)
     }
-    fn u8(&mut self) -> Result<u8, Broken> {
+    pub(super) fn u8(&mut self) -> Result<u8, Broken> {
         Ok(self.take(1)?[0])
     }
-    fn u16(&mut self) -> Result<u16, Broken> {
+    pub(super) fn u16(&mut self) -> Result<u16, Broken> {
         Ok(u16::from_be_bytes(*self.take(2)?.first_chunk().ok_or(Broken)?))
     }
-    fn u32(&mut self) -> Result<u32, Broken> {
+    pub(super) fn u32(&mut self) -> Result<u32, Broken> {
         Ok(u32::from_be_bytes(*self.take(4)?.first_chunk().ok_or(Broken)?))
     }
-    fn u64(&mut self) -> Result<u64, Broken> {
+    pub(super) fn u64(&mut self) -> Result<u64, Broken> {
         Ok(u64::from_be_bytes(*self.take(8)?.first_chunk().ok_or(Broken)?))
     }
     /// Version and flags at the start of many boxes.
-    fn version(&mut self) -> Result<(u8, u32), Broken> {
+    pub(super) fn version(&mut self) -> Result<(u8, u32), Broken> {
         let v = self.u32()?;
         Ok(((v >> 24) as u8, v & 0xFF_FFFF))
     }
     /// 64 bits in later versions.
-    fn long(&mut self, version: u8) -> Result<u64, Broken> {
+    pub(super) fn long(&mut self, version: u8) -> Result<u64, Broken> {
         if version == 0 { Ok(self.u32()?.into()) } else { self.u64() }
     }
     /// The next box: its name and content.
-    fn next(&mut self) -> Option<([u8; 4], Bits<'a>)> {
+    pub(super) fn next(&mut self) -> Option<([u8; 4], Bits<'a>)> {
         let (size, name, head) = head(self.0)?;
         let size = if size == 0 { self.0.len() } else { usize::try_from(size).ok()? };
         let whole = self.0.get(..size)?;
         self.0 = &self.0[size..];
         Some((name, Bits(whole.get(head..)?)))
     }
-    fn boxes(mut self) -> impl Iterator<Item = ([u8; 4], Bits<'a>)> {
+    pub(super) fn boxes(mut self) -> impl Iterator<Item = ([u8; 4], Bits<'a>)> {
         std::iter::from_fn(move || self.next())
     }
-    fn find(self, name: &[u8; 4]) -> Option<Bits<'a>> {
+    pub(super) fn find(self, name: &[u8; 4]) -> Option<Bits<'a>> {
         self.boxes().find(|(n, _)| n == name).map(|(_, b)| b)
     }
-    fn path(self, names: &[&[u8; 4]]) -> Option<Bits<'a>> {
+    pub(super) fn path(self, names: &[&[u8; 4]]) -> Option<Bits<'a>> {
         names.iter().try_fold(self, |b, n| b.find(n))
     }
 }

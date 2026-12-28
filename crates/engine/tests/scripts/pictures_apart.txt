@@ -1,0 +1,7 @@
+gif = ["image/gif",true,0,"ImageDecoder","ImageTrackList","ImageTrack",1,0,true,4,"Infinity",true,[true,0,200000,80,60,[8,0,0,8]],[true,200000,200000,80,60,[0,8,0,8]],[true,600000,200000,80,60,[8,8,0,8]],[true,400000,200000,80,60,[0,0,8,8]],"ok undefined","RangeError","InvalidStateError",0]
+webp = ["image/webp",true,0,"ImageDecoder","ImageTrackList","ImageTrack",1,0,true,20,"Infinity",true,[true,0,40000,56,56,[1,3,6,8]],[true,40000,40000,56,56,[1,3,6,8]],[true,120000,40000,56,56,[0,0,0,0]],[true,80000,40000,56,56,[0,0,0,0]],"ok undefined","RangeError","InvalidStateError",0]
+avif = ["image/avif",true,0,"ImageDecoder","ImageTrackList","ImageTrack",1,0,false,1,"0",true,[true,0,null,120,90,[8,0,0,8]],"ok undefined","RangeError","InvalidStateError",0]
+from a stream = [false,"ok undefined",true,400000]
+types = [true,true,true,true,true,false,false]
+errors = ["TypeError","TypeError","TypeError","TypeError","InvalidStateError","InvalidStateError"]
+members = ["close,complete,completed,constructor,decode,reset,tracks,type","animated,constructor,frameCount,repetitionCount,selected","constructor,length,ready,selectedIndex,selectedTrack"]
