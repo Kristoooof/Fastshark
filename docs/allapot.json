@@ -1,6 +1,6 @@
 {
   "most": 15,
-  "dolog": "0.18.0: hardveres videó Windowson, H.265 és VP8; utána a mérés valódi gépen és a többi hiányzó felület",
+  "dolog": "0.18.1: VP9, H.265 és AV1 közvetlenül a videóegységnek; utána a felvétel és a mérés valódi gépen és a többi hiányzó felület",
   "lepesek": [
     {
       "nev": "Alap",

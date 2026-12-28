@@ -711,14 +711,17 @@ az 1080p-s, 30 képes AV1 kihagyott kép nélkül megy.
 - **Külön folyamat** (`film.rs`): minden webhely, amely videót mutat, kap egyet; 20 mp nyugalom után véget ér. Ugyanúgy el van zárva, mint a
   webhelyeké, csak a videókártya kezelőjének könyvtárait engedi be. A webhely a böngészőn át küldi a mintákat, a képek közös memóriában
   jönnek vissza. A böngésző egyik félnek sem hisz: a méretet, a helyek sorrendjét és a mennyiséget is ellenőrzi.
-- **Dekódolás** (`os/film.rs`): a Windows dekódere H.264-hez, H.265-höz, AV1-hez, VP9-hez és VP8-hoz, Direct3D 11-gyel. Minden
+- **Dekódolás, közvetlenül** (0.18.1; `dx/`, `os/dx.rs`): a VP9, a H.265 és az AV1 fejléceit mi olvassuk, és a kocka adatait a videóegység
+  kezelőjének adjuk (DXVA). Így nem kell hozzá a Windows külön letölthető bővítménye, amelyet az elzárt folyamat nem is érne el. Első használat
+  előtt a gép kibont egy 14 képes próbafilmet; ha nem ugyanaz jön ki, mint a saját dekóderünkből, azt a formátumot nem bízzuk rá.
+- **Dekódolás, a Windowson át** (`os/film.rs`): H.264 és VP8, valamint tartalékként a többi is. Minden
   egységet végignéz, elsőként a processzorba építettet (Intel, AMD): onnan olcsóbb visszaolvasni a képet, és a nagy kártya pihenhet.
   Csak 640×480 felett, és ha az egység az adott méretet is tudja. Bármi hiba esetén a lejátszó a legközelebbi kulcskockától a saját dekóderrel folytatja.
 - **Kódolás**: az egységek H.264- és AV1-kódolója a `VideoEncoder`-hez; a `MediaRecorder` MP4-be is ír (H.264 és Opus, saját író).
   Kódoló nélküli gépen az MP4-et nem ígérjük, ott marad a saját VP9.
 - **Tartalék:** mindegyikhez van saját dekóder is. Új a H.265 (`h265.rs`, 8–12 bit) és a VP8; mindkettő 1080p-n is kihagyás nélkül megy a
   processzoron. A hang mindig szoftveres: az asztali gépekben nincs hozzá külön egység, és a processzornak alig munka.
-- **Mit tud a gép:** `fastshark://video`, vagy `fastshark --self-test`. Kikapcsolás: `--no-hardware`. Linuxon a teljes út a saját
+- **Mit tud a gép:** `fastshark://video`; részletesen, a lehetséges akadályokkal: `fastshark://video-proba` vagy `--video-report`. Kikapcsolás: `--no-hardware`. Linuxon a teljes út a saját
   dekóderrel próbálható: `FASTSHARK_FILM=1`.
 
 **Feltétel (még nincs kimérve):** 4K, 60 kép/s kihagyott kép nélkül egy hardveres dekóderrel rendelkező gépen, a processzor terhelése

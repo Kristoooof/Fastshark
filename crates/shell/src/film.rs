@@ -865,7 +865,9 @@ pub fn report() -> String {
     ];
     let ask = |role: Role| -> Option<Vec<String>> {
         let (mut child, from, mut to) = os::spawn(&crate::sites::program().ok()?, role).ok()?;
-        wire::write(&mut to, &ToFilm::Report(role == Role::Film)).ok()?;
+        // Decoders only with all walls and without any.
+        let all = trials.first().is_some_and(|t| t.1 == role) || trials.last().is_some_and(|t| t.1 == role);
+        wire::write(&mut to, &ToFilm::Report(all)).ok()?;
         let (tell, answer) = channel();
         let read = move || {
             let mut from = BufReader::new(from);
