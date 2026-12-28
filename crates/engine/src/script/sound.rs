@@ -7,8 +7,8 @@ use super::{Msg, World, world};
 use crate::dom::NodeId;
 use crate::media::codec::AudioDecoder;
 use crate::media::graph::effects::{Clip, Echo, Filter, Wave, response};
-use crate::media::graph::param::{Event, What};
-use crate::media::graph::{Graph, Kind, Live, Mode, Tap, Wish, basic};
+use crate::media::graph::param::{Event, Param, What};
+use crate::media::graph::{Block, Graph, Kind, Live, Mode, Piece, QUANTUM, Tap, Wish, Works, basic};
 use crate::media::sound::Resampler;
 use crate::media::{Part, Reader};
 
@@ -16,10 +16,14 @@ use fastshark_js::object::{Native, Res};
 use fastshark_js::value::Value;
 use fastshark_js::vm::{Call, Vm};
 use std::collections::HashMap;
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 const NOTHING: Res = Ok(Value::Undefined);
+
+/// The channels of each output, and whether there is more to come.
+pub type Answer = Option<(Vec<Vec<Block>>, bool)>;
 
 /// More than this many frames are no sound but a mistake.
 const MOST: usize = 1 << 28;
@@ -245,6 +249,17 @@ fn data(vm: &mut Vm, c: Call) -> Res {
         }
         _ => None,
     };
+    if what == "worklet" {
+        let (numbers, counts) = (floats(vm, &a), doubles(vm, &b));
+        let works = works(vm, id, n as u64, perhaps(vm, c, 6).is_some());
+        let mut g = g.lock();
+        if let Some(node) = g.node(id) {
+            let param = |p: &[f32; 4]| Param::new(p[0].clamp(p[1], p[2].max(p[1])), (p[1], p[2]), p[3] != 0.0);
+            node.params = numbers.as_chunks::<4>().0.iter().map(param).collect();
+            node.kind = Kind::Worklet(counts.iter().map(|n| (*n as usize).clamp(1, 32)).collect(), works);
+        }
+        return NOTHING;
+    }
     if what == "answer" {
         let sound = vm.array_items(&a).iter().map(|v| floats(vm, v)).collect();
         g.lock().answer(id, sound);
@@ -259,6 +274,57 @@ fn data(vm: &mut Vm, c: Call) -> Res {
         _ => {}
     }
     NOTHING
+}
+
+/// How a node asks the script that makes its sound. When that is heard at
+/// once, everybody else must not wait long for it.
+fn works(vm: &mut Vm, node: u32, worker: u64, is_live: bool) -> Option<Works> {
+    let inbox = world(vm).workers.get(&worker)?.inbox();
+    let most = Duration::from_millis(if is_live { 40 } else { 10_000 });
+    let mut late = 0;
+    Some(Box::new(move |piece| {
+        let (outputs, (tx, rx)) = (piece.outputs.clone(), channel());
+        inbox.send(Msg::Quantum(node, Box::new(piece), tx)).ok()?;
+        match rx.recv_timeout(most) {
+            Ok(answer) => {
+                late = 0;
+                answer
+            }
+            // Silence, unless it never comes back.
+            Err(RecvTimeoutError::Timeout) if late < 50 => {
+                late += 1;
+                Some((outputs.iter().map(|_| Vec::new()).collect(), true))
+            }
+            Err(_) => None,
+        }
+    }))
+}
+
+/// A piece for a script in this thread.
+pub fn quantum(vm: &mut Vm, node: u32, p: Piece) -> Answer {
+    vm.enter(|vm| {
+        let numbers = |vm: &mut Vm, l: Vec<usize>| {
+            Value::Obj(vm.new_array(l.into_iter().map(|n| Value::Num(n as f64)).collect()))
+        };
+        let bytes = |l: &mut dyn Iterator<Item = f32>| l.flat_map(f32::to_le_bytes).collect::<Vec<u8>>();
+        let inputs = numbers(vm, p.inputs.iter().map(Vec::len).collect());
+        let sound = super::worker::buffer(vm, bytes(&mut p.inputs.iter().flatten().flatten().copied()));
+        let params = numbers(vm, p.params.iter().map(Vec::len).collect());
+        let values = super::worker::buffer(vm, bytes(&mut p.params.iter().flatten().copied()));
+        let outputs = numbers(vm, p.outputs.clone());
+        let args = [Value::Num(node.into()), Value::Num(p.frame as f64), inputs, sound, params, values, outputs];
+        let answer = match super::hook(vm, "quantum", &args) {
+            Ok(v) => vm.array_items(&v),
+            Err(e) => {
+                super::report(vm, e);
+                return None;
+            }
+        };
+        let made = floats(vm, answer.first()?);
+        let mut blocks = made.as_chunks::<QUANTUM>().0.iter().copied();
+        let sound = p.outputs.iter().map(|n| blocks.by_ref().take(*n).collect()).collect();
+        Some((sound, answer.get(1).is_some_and(Value::truthy)))
+    })
 }
 
 /// `(graph, node, begin, when, offset, duration)`

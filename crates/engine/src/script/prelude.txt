@@ -1,4 +1,4 @@
-9739205240257681507 80
+8238785051742965039 80
 494 581 0 2 2 Object
 598 695 0 3 3 Object
 712 843 0 2 2 called hidden window
@@ -1221,9 +1221,15 @@
 722762 722888 0 1 0 undefined $ Promise
 723725 724283 0 2 2 sealed PLUGINS TypeError Object need hidden Symbol Array
 724599 737809 0 0 0 DOMException Array String NaN isNaN Set Math Boolean undefined Object S illegal hidden TypeError constants need Document tagged expose
-738003 779915 0 0 0 Map Float32Array DOMException Number TypeError Math FinalizationRegistry $ S hidden need undefined Array illegal RangeError EventTarget getters Object accessor String handlers Infinity Event WeakMap HTMLMediaElement WeakRef ArrayBuffer Promise report say Set window performance dispatch trust tagged expose
-781758 781898 0 0 0 BRAND is TypeError get
-785011 785164 0 2 2 Object where place
-785500 785879 0 0 0 module TypeError $ String address doc DOMException
-786409 786522 0 0 0 early $
-786543 786694 0 1 1 eval $ begin report
+738003 784942 0 0 0 Map Float32Array DOMException Number TypeError Math FinalizationRegistry $ S hidden need undefined Array illegal RangeError EventTarget getters Object accessor String handlers Infinity Event WeakMap HTMLMediaElement WeakRef ArrayBuffer Promise report say Set window performance dispatch trust doc promise packed WORKERS ErrorEvent Symbol dictionary MessageChannel tagged expose
+786874 787014 0 0 0 BRAND is TypeError get
+790127 790280 0 2 2 Object where place
+790616 790995 0 0 0 module TypeError $ String address doc DOMException
+791685 791796 0 2 2 DOMException
+792662 792743 0 0 0 making illegal hidden S
+792795 793600 0 1 1 Set undefined TypeError String no
+793620 794398 0 2 2 need String TypeError no KNOWN wants LISTED tell
+794857 795477 0 3 3 before unpacked load tell String making MADE KNOWN LISTED report
+795495 796313 0 7 7 frame MADE Float32Array Object Array ArrayBuffer report tell
+796335 796448 0 0 0 early $
+796469 796620 0 1 1 eval $ begin report

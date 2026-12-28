@@ -33,6 +33,8 @@ pub struct Origin {
     pub(crate) service: Option<Arc<Worker>>,
     /// Set if several pages use it, who keep it alive.
     pub(crate) shared: Option<Weak<Shared>>,
+    /// Frames per second if it makes sound, or else 0.
+    pub sound: f32,
     /// The script, if the page made it itself.
     pub file: Option<Vec<u8>>,
 }
@@ -48,6 +50,7 @@ impl Origin {
             parent: None,
             file,
             shared: None,
+            sound: 0.0,
             service: Some(w),
         }
     }
@@ -265,7 +268,7 @@ fn shared_worker(vm: &mut Vm, c: Call) -> Res {
         None => {
             let new = Shared { key, module, script: OnceLock::new(), clients: Mutex::default() };
             let new = Arc::new(new);
-            let Some(s) = begin_worker(w, &address, module, name, next_id(), Some(Arc::downgrade(&new))) else {
+            let Some(s) = begin_worker(w, &address, module, name, next_id(), Some(Arc::downgrade(&new)), 0.0) else {
                 return Ok(num(0));
             };
             let _ = new.script.set(s);
@@ -287,8 +290,18 @@ fn shared_worker(vm: &mut Vm, c: Call) -> Res {
 fn worker(vm: &mut Vm, c: Call) -> Res {
     let (address, module, name) = (arg_text(vm, c, 0)?, vm.arg(c, 1).truthy(), arg_text(vm, c, 2)?);
     let id = next_id();
-    let Some(s) = begin_worker(world(vm), &address, module, name, id, None) else { return Ok(num(0)) };
+    let Some(s) = begin_worker(world(vm), &address, module, name, id, None, 0.0) else { return Ok(num(0)) };
     world(vm).workers.insert(id, s);
+    Ok(num(id))
+}
+
+/// `(frames per second)`: a thread for scripts that make sound. They come later.
+fn sound_worker(vm: &mut Vm, c: Call) -> Res {
+    let Value::Num(rate) = vm.arg(c, 0) else { return Ok(num(0)) };
+    let (id, w) = (next_id(), world(vm));
+    let address = "data:text/javascript,";
+    let Some(s) = begin_worker(w, address, false, String::new(), id, None, rate as f32) else { return Ok(num(0)) };
+    w.workers.insert(id, s);
     Ok(num(id))
 }
 
@@ -299,13 +312,14 @@ fn begin_worker(
     name: String,
     id: u64,
     shared: Option<Weak<Shared>>,
+    sound: f32,
 ) -> Option<Script> {
     let url = Url::parse(address).ok()?;
     let own = matches!(url.scheme(), "blob" | "data");
     if !own && url.origin() != w.url.origin() || w.workers.len() + w.shared_workers.len() >= MAX_WORKERS {
         return None;
     }
-    let file = w.file(&url).map(|(_, b)| b);
+    let file = if sound > 0.0 { Some(Vec::new()) } else { w.file(&url).map(|(_, b)| b) };
     if url.scheme() == "blob" && file.is_none() {
         return None;
     }
@@ -329,6 +343,7 @@ fn begin_worker(
             id,
             parent: shared.is_none().then(|| w.inbox.clone()),
             file,
+            sound,
             shared,
             service: None,
         }),
@@ -571,6 +586,7 @@ impl World {
 
 pub const NATIVES: &[(&str, u32, Native)] = &[
     ("newWorker", 3, worker),
+    ("newSoundWorker", 1, sound_worker),
     ("newSharedWorker", 4, shared_worker),
     ("toWorker", 2, to_worker),
     ("stopWorker", 1, stop_worker),

@@ -7197,6 +7197,42 @@ if (!$.worker) {
     resume() { return Promise.reject(no('InvalidStateError', "Failed to execute 'resume' on 'OfflineAudioContext': cannot resume a context that has not started")); }
   }
   handlers(OfflineAudioContext.prototype, 'complete');
+
+  // Scripts that make sound, in a thread of their own.
+  const worklets = {};
+  if ($.secure && !$.worker) {
+    class Worklet { constructor(k = undefined, ctx) { if (k !== S) illegal(); hidden(this, S, { ctx, id: 0, known: new Map(), waits: new Map(), count: 0, nodes: new Map() }); }
+      async addModule(url, o = undefined) {
+        need(arguments, 1); const s = this[S], p = $.url(String(url), doc.baseURI); void o; if (!p) throw no('SyntaxError', "Failed to execute 'addModule' on 'Worklet': The URL is invalid."); if (!home(s)) throw no('AbortError', 'The worklet could not be started.');
+        const n = ++s.count, over = promise(); s.waits.set(n, over); $.toWorker(s.id, packed({ add: p[0], n })); return over.promise;
+      }
+    }
+    // Its thread, once somebody needs it.
+    const home = s => {
+      if (s.id) return s.id; s.id = $.newSoundWorker(s.ctx.sampleRate); if (!s.id) return 0; const t = new EventTarget(); WORKERS.set(s.id, t);
+      t.addEventListener('message', ({ data: d }) => { if (d.name !== undefined) s.known.set(d.name, d.params); else if (d.broken) { const r = s.nodes.get(d.broken), e = r && r.deref(); if (e) { s.ctx[S].busy.delete(d.broken); dispatch(e, trust(new ErrorEvent('processorerror')), true); } } else { const w = s.waits.get(d.n); s.waits.delete(d.n); if (!w) return; if (!d.why) return void w.ok(); const [name, m] = d.why; w.no(/^(\w*Error)$/.test(name) && name !== 'AbortError' && typeof window[name] === 'function' ? new window[name](m) : no(name, m)); } }); return s.id;
+    };
+    class AudioWorklet extends Worklet {}
+    class AudioParamMap { constructor(k = undefined, m) { if (k !== S) illegal(); hidden(this, S, m); } get size() { return this[S].size; } get(n) { need(arguments, 1); return this[S].get(String(n)); } has(n) { need(arguments, 1); return this[S].has(String(n)); } entries() { return this[S].entries(); } keys() { return this[S].keys(); } values() { return this[S].values(); } forEach(f, self = undefined) { need(arguments, 1); this[S].forEach((v, k) => f.call(self, v, k, this)); } }
+    hidden(AudioParamMap.prototype, Symbol.iterator, AudioParamMap.prototype.entries);
+    class AudioWorkletNode extends AudioNode {
+      constructor(ctx, name, more = undefined) {
+        need(arguments, 2); known([ctx], AudioWorkletNode); super(S); name = String(name); const to = "Failed to construct 'AudioWorkletNode': ", o = dictionary(more, 'options'), { numberOfInputs: a = 1, numberOfOutputs: b = 1, outputChannelCount: counts, parameterData = {}, processorOptions } = o, let_ = ctx[S].worklet && ctx[S].worklet[S];
+        const listed = let_ && let_.known.get(name); if (!listed) throw no('InvalidStateError', to + `AudioWorkletNode cannot be created: The node name '${name}' is not defined in AudioWorkletGlobalScope.`); if (!a && !b) throw no('NotSupportedError', to + 'AudioWorkletNode cannot be created: Number of inputs and number of outputs cannot both be zero.');
+        const each = counts === undefined ? [] : [...counts].map(long); if (counts !== undefined) { if (each.some(n => n < 1 || n > 32)) throw no('NotSupportedError', to + 'AudioWorkletNode cannot be created: Channel count must be between 1 and 32.'); if (each.length !== b) throw no('IndexSizeError', to + 'AudioWorkletNode cannot be created: Length of specified "outputChannelCount" does not match the given number of outputs.'); }
+        setUp(this, ctx, o, ['worklet', a, b], a, b); const s = this[S], id = s.id, channel = new MessageChannel(), c = ctx[S]; s.port = channel.port1; s.map = new AudioParamMap(S, new Map(listed.map((p, i) => [p.name, new AudioParam(S, ctx, id, i, [`${name}.${p.name}`, p.value, p.min, p.max, p.rate])])));
+        const usual = !counts && !(a === 1 && b === 1) ? Array(b).fill(1) : each; for (const k in parameterData) float(parameterData[k], "construct 'AudioWorkletNode'");
+        // It hears of the node before the first sound comes.
+        const own = { numberOfInputs: a, numberOfOutputs: b }; if (counts !== undefined) own.outputChannelCount = each; if (o.parameterData !== undefined) own.parameterData = { ...parameterData }; if (processorOptions !== undefined) own.processorOptions = processorOptions;
+        $.toWorker(let_.id, packed({ make: name, node: id, own, port: channel.port2 }, [channel.port2])); $.soundData(c.id, id, 'worklet', F32.from(listed.flatMap(p => [p.name in parameterData ? parameterData[p.name] : p.value, p.min, p.max, +(p.rate === 'k-rate')])), usual, let_.id, ctx instanceof OfflineAudioContext ? undefined : 1);
+        let_.nodes.set(id, new WeakRef(this)); c.busy.set(id, this); c.wake();
+      }
+      get port() { return this[S].port; } get parameters() { return this[S].map; }
+    }
+    handlers(AudioWorkletNode.prototype, 'processorerror');
+    getters(BaseAudioContext.prototype, { audioWorklet() { return this[S].worklet || (this[S].worklet = new AudioWorklet(S, this)); } });
+    Object.assign(worklets, { Worklet, AudioWorklet, AudioParamMap, AudioWorkletNode });
+  }
   $.soundEvent = (id, n, time, sound) => {
     const r = SOUNDS.get(id), c = r && r.deref(); if (!c) { SOUNDS.delete(id); return; }
     const s = c[S], node = s.busy.get(n); if (!node) { if (sound) $.soundData(id, n, 'answer', []); return; }
@@ -7206,11 +7242,11 @@ if (!$.worker) {
     dispatch(node, trust(new AudioProcessingEvent('audioprocess', { playbackTime: time, inputBuffer: buffer(sound), outputBuffer: out })), true);
     $.soundData(id, n, 'answer', all.slice(0, x.given));
   };
-  [AudioBuffer, AudioParam, AudioNode, AudioDestinationNode, AudioListener, GainNode, DelayNode, AudioScheduledSourceNode, OscillatorNode, PeriodicWave, ConstantSourceNode, AudioBufferSourceNode, BiquadFilterNode, IIRFilterNode, WaveShaperNode, DynamicsCompressorNode, ConvolverNode, StereoPannerNode, PannerNode, AnalyserNode, ChannelSplitterNode, ChannelMergerNode, ScriptProcessorNode, AudioProcessingEvent, OfflineAudioCompletionEvent, MediaElementAudioSourceNode, BaseAudioContext, AudioContext, OfflineAudioContext].forEach(c => {
+  [AudioBuffer, AudioParam, AudioNode, AudioDestinationNode, AudioListener, GainNode, DelayNode, AudioScheduledSourceNode, OscillatorNode, PeriodicWave, ConstantSourceNode, AudioBufferSourceNode, BiquadFilterNode, IIRFilterNode, WaveShaperNode, DynamicsCompressorNode, ConvolverNode, StereoPannerNode, PannerNode, AnalyserNode, ChannelSplitterNode, ChannelMergerNode, ScriptProcessorNode, AudioProcessingEvent, OfflineAudioCompletionEvent, MediaElementAudioSourceNode, BaseAudioContext, AudioContext, OfflineAudioContext, ...Object.values(worklets)].forEach(c => {
     const all = Object.getOwnPropertyDescriptors(c.prototype); delete all.constructor; for (const k in all) all[k].enumerable = true;
     Object.defineProperties(c.prototype, all); tagged(c); expose(c);
   });
-  }, [[window, 'AudioBuffer AudioParam AudioNode AudioDestinationNode AudioListener GainNode DelayNode AudioScheduledSourceNode OscillatorNode PeriodicWave ConstantSourceNode AudioBufferSourceNode BiquadFilterNode IIRFilterNode WaveShaperNode DynamicsCompressorNode ConvolverNode StereoPannerNode PannerNode AnalyserNode ChannelSplitterNode ChannelMergerNode ScriptProcessorNode AudioProcessingEvent OfflineAudioCompletionEvent MediaElementAudioSourceNode BaseAudioContext AudioContext OfflineAudioContext'.split(' ')]]);
+  }, [[window, 'AudioBuffer AudioParam AudioNode AudioDestinationNode AudioListener GainNode DelayNode AudioScheduledSourceNode OscillatorNode PeriodicWave ConstantSourceNode AudioBufferSourceNode BiquadFilterNode IIRFilterNode WaveShaperNode DynamicsCompressorNode ConvolverNode StereoPannerNode PannerNode AnalyserNode ChannelSplitterNode ChannelMergerNode ScriptProcessorNode AudioProcessingEvent OfflineAudioCompletionEvent MediaElementAudioSourceNode BaseAudioContext AudioContext OfflineAudioContext'.split(' ').concat($.secure ? ['Worklet', 'AudioWorklet', 'AudioParamMap', 'AudioWorkletNode'] : [])]]);
 }
 
 for (const c of [URLSearchParams, FormData, Headers]) hidden(c.prototype, Symbol.iterator, c.prototype.entries);
@@ -7245,6 +7281,32 @@ if ($.worker) {
   if ($.worker[3]) serveOthers(WorkerGlobalScope);
   if ($.worker[4]) { class SharedWorkerGlobalScope extends WorkerGlobalScope {} handlers(SharedWorkerGlobalScope.prototype, 'connect'); Object.setPrototypeOf(window, SharedWorkerGlobalScope.prototype); delete window.postMessage; tagged(SharedWorkerGlobalScope); expose(SharedWorkerGlobalScope); }
   [WorkerGlobalScope, ...$.worker[3] || $.worker[4] ? [] : [DedicatedWorkerGlobalScope], WorkerLocation, WorkerNavigator].forEach(c => { tagged(c); expose(c); });
+  if ($.worker[5]) {
+    // A thread for scripts that make sound knows little else.
+    const rate = $.worker[5], KNOWN = new Map(), LISTED = new Map(), MADE = new Map(), no = (name, m) => new DOMException(`Failed to execute 'registerProcessor' on 'AudioWorkletGlobalScope': ${m}`, name), tell = m => $.toParent(packed(m), false); let frame = 0, making = null;
+    const few = new Set('AudioWorkletGlobalScope AudioWorkletProcessor ByteLengthQueuingStrategy CountQueuingStrategy DOMException Event EventTarget MessageEvent MessagePort QuotaExceededError ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader TransformStream TransformStreamDefaultController WebAssembly WorkletGlobalScope WritableStream WritableStreamDefaultController WritableStreamDefaultWriter console'.split(' '));
+    for (const k of Object.getOwnPropertyNames(window)) if (!$.before.has(k) && !few.has(k)) delete window[k];
+    class WorkletGlobalScope { constructor() { illegal(); } } class AudioWorkletGlobalScope extends WorkletGlobalScope {}
+    class AudioWorkletProcessor { constructor() { if (!making) illegal(); hidden(this, S, making); making = null; } get port() { return this[S]; } }
+    const wants = l => { const names = new Set(); return [...l || []].map(p => { if (!p || p.name === undefined) throw new TypeError("Failed to execute 'registerProcessor' on 'AudioWorkletGlobalScope': Failed to read the 'name' property from 'AudioParamDescriptor': Required member is undefined."); const { defaultValue: v = 0, minValue: min = -3.4028234663852886e38, maxValue: max = 3.4028234663852886e38, automationRate: rate = 'a-rate' } = p, name = String(p.name); if (names.has(name)) throw no('NotSupportedError', `Found a duplicate name '${name}' in parameterDescriptors() from the AudioWorkletProcessor definition.`); names.add(name); if (!(min <= v && v <= max)) throw no('InvalidStateError', `The default value of '${name}' is outside of its range.`); return { name, value: +v, min: +min, max: +max, rate }; }); };
+    const own = { registerProcessor(name, C) {
+      need(arguments, 2); name = String(name); if (typeof C !== 'function') throw new TypeError("Failed to execute 'registerProcessor' on 'AudioWorkletGlobalScope': parameter 2 is not of type 'Function'."); if (!name) throw no('NotSupportedError', 'The processor name cannot be empty.'); if (KNOWN.has(name)) throw no('NotSupportedError', `An AudioWorkletProcessor with name:"${name}" is already registered.`);
+      if (!C.prototype || typeof C.prototype !== 'object') throw new TypeError("Failed to execute 'registerProcessor' on 'AudioWorkletGlobalScope': The \"prototype\" of the class is not an object."); const params = wants(C.parameterDescriptors); KNOWN.set(name, C); LISTED.set(name, params.map(p => p.name)); tell({ name, params });
+    } };
+    define('registerProcessor', own.registerProcessor); getters(window, { currentFrame: () => frame, currentTime: () => frame / rate, sampleRate: () => rate, renderQuantumSize: () => 128 });
+    Object.setPrototypeOf(window, AudioWorkletGlobalScope.prototype); [WorkletGlobalScope, AudioWorkletGlobalScope, AudioWorkletProcessor].forEach(c => { tagged(c); expose(c); });
+    const load = (0, eval)('u => import(u)'), before = $.received;
+    $.received = (kind, id, b) => {
+      if (kind !== 'me') return before(kind, id, b); const [d] = unpacked(b); if (d.add) { load(d.add).then(() => tell({ n: d.n }), x => { const [, m] = /SyntaxError: (.*)/.exec(x && x.message) || []; tell({ n: d.n, why: m ? ['SyntaxError', m] : /^Failed to fetch/.test(x && x.message) ? ['AbortError', "Unable to load a worklet's module."] : [x && x.name || 'Error', String(x && x.message || x)] }); }); return; }
+      making = d.port; try { MADE.set(d.node, { p: new (KNOWN.get(d.make))(d.own), names: LISTED.get(d.make) }); } catch (x) { report(x); tell({ broken: d.node }); } making = null;
+    };
+    $.quantum = (node, now, inputs, sound, sizes, values, outputs) => {
+      frame = now; const m = MADE.get(node); if (!m) return []; let at = 0; const cut = (b, n) => { const f = new Float32Array(b, at, n); at += 4 * n; return f; }, frozen = l => Object.freeze(l);
+      const ins = frozen(inputs.map(n => frozen(Array.from({ length: n }, () => cut(sound, 128))))); at = 0; const { p, names } = m, params = {}; sizes.forEach((n, i) => { params[names[i]] = cut(values, n); }); at = 0;
+      const all = new ArrayBuffer(512 * outputs.reduce((a, b) => a + b, 0)), outs = frozen(outputs.map(n => frozen(Array.from({ length: n }, () => cut(all, 128)))));
+      try { const goes = p.process(ins, outs, params); return [new Float32Array(all), !!goes]; } catch (x) { MADE.delete(node); report(x); tell({ broken: node }); return []; }
+    };
+  }
   const begin = () => { const all = early; early = null; for (const b of all) $.received($.worker[4] ? 'connect' : 'me', 0, b); };
   $.importScript = u => { const f = (0, eval)('u => import(u)'); f(u).then(() => { $.moduleBegan(false); begin(); }, x => { $.moduleBegan(true); report(x); begin(); }); };
   $.begun = begin;

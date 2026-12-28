@@ -279,6 +279,10 @@ pub struct Script {
 }
 
 impl Script {
+    pub(crate) fn inbox(&self) -> Inbox {
+        self.inbox.clone()
+    }
+
     pub fn send(&self, i: Input) {
         let _ = match self.frame {
             Some(f) => self.inbox.send(Msg::Inside(f, i)),
@@ -462,6 +466,9 @@ pub(crate) enum Msg {
     /// Of a graph of Web Audio: nodes that have ended, and what scripts
     /// have to make.
     Sound(u64, Vec<u32>, Vec<crate::media::graph::Wish>),
+    /// For a script that makes sound: its node, what comes in, and where the
+    /// answer goes.
+    Quantum(u32, Box<crate::media::graph::Piece>, Sender<sound::Answer>),
 }
 
 /// A stylesheet with the element it comes from.
@@ -949,6 +956,7 @@ fn run_prelude(vm: &mut Vm, worker: Option<&worker::Origin>) -> bool {
                 Value::Bool(o.module),
                 Value::Bool(o.service.is_some()),
                 Value::Bool(o.shared.is_some()),
+                Value::Num(o.sound.into()),
             ];
             let about = Value::Obj(vm.new_array(about));
             nodes::put(vm, dollar, "worker", about);
@@ -2168,6 +2176,10 @@ fn receive(vm: &mut Vm, m: Msg) {
         }),
         Msg::Socket(id, e) => host::socket_event(vm, id, e),
         Msg::Speech(e) => host::speech_event(vm, e),
+        Msg::Quantum(node, piece, answer) => {
+            let made = sound::quantum(vm, node, *piece);
+            let _ = answer.send(made);
+        }
         Msg::Decoded(id, d) => codecs::decoded(vm, id, *d),
         Msg::Database(h) => vm.enter(|vm| {
             if let Err(e) = hook(vm, "dbEvent", &database::arguments(h)) {

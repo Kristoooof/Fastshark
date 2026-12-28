@@ -124,10 +124,29 @@ impl Tap {
     }
 }
 
+/// One block for a script that works with sound in a thread of its own.
+pub struct Piece {
+    pub frame: u64,
+    /// The channels of each input.
+    pub inputs: Vec<Vec<Block>>,
+    /// One value for all of the block, or one for each frame.
+    pub params: Vec<Vec<f32>>,
+    /// How many channels each output has.
+    pub outputs: Vec<usize>,
+}
+
+/// Gives a piece to a script: the channels of each output, and whether there
+/// is more to come without an input. Nothing if it has failed.
+pub type Works = Box<dyn FnMut(Piece) -> Option<(Vec<Vec<Block>>, bool)> + Send>;
+
 pub enum Kind {
     Output,
     Gain,
-    Delay { rings: Vec<Vec<f32>>, at: usize, longest: usize },
+    Delay {
+        rings: Vec<Vec<f32>>,
+        at: usize,
+        longest: usize,
+    },
     Tone(Arc<Wave>, f64),
     Constant,
     Clip(Box<Playing>),
@@ -141,8 +160,16 @@ pub enum Kind {
     Analyser(Box<Analyser>),
     Split,
     Merge,
-    Script { size: usize, heard: Vec<Vec<f32>>, ready: VecDeque<Vec<Vec<f32>>>, now: Vec<Vec<f32>>, at: usize },
+    Script {
+        size: usize,
+        heard: Vec<Vec<f32>>,
+        ready: VecDeque<Vec<Vec<f32>>>,
+        now: Vec<Vec<f32>>,
+        at: usize,
+    },
     Film(Arc<Tap>),
+    /// Channels of the outputs, or none if there are as many as come in.
+    Worklet(Vec<usize>, Option<Works>),
 }
 
 pub struct Node {
@@ -302,6 +329,10 @@ impl Graph {
             "film" => {
                 inputs = 0;
                 (Kind::Film(Arc::default()), vec![])
+            }
+            "worklet" => {
+                (inputs, outputs) = (a, b);
+                (Kind::Worklet(Vec::new(), None), vec![])
             }
             _ => return None,
         };
@@ -471,7 +502,7 @@ impl Graph {
             }
             let is_source = n.inputs.is_empty();
             let is_done = if is_source {
-                n.when.ended || n.when.start.is_none() && !matches!(n.kind, Kind::Film(_))
+                n.when.ended || n.when.start.is_none() && !matches!(n.kind, Kind::Film(_) | Kind::Worklet(..))
             } else {
                 n.inputs.iter().all(Vec::is_empty) && n.quiet > n.tail(self.rate)
             };
@@ -611,7 +642,7 @@ impl Node {
             Kind::Room(e, _) => e.as_ref().map_or(0, |e| e.blocks()) + 1,
             Kind::Filter(..) | Kind::Iir(..) => (rate as usize / QUANTUM) * 5,
             Kind::Compressor(_) => 10,
-            Kind::Script { .. } => usize::MAX - 1,
+            Kind::Script { .. } | Kind::Worklet(..) => usize::MAX - 1,
             _ => 1,
         }
     }
@@ -906,6 +937,30 @@ impl Node {
                     let time = time + (QUANTUM + *size) as f64 / f64::from(rate);
                     wishes.push(Wish { node: id, time, sound });
                 }
+            }
+            Kind::Worklet(counts, works) => {
+                self.out.iter_mut().for_each(|o| o.0.clear());
+                let mut all = vec![sound.0];
+                all.extend(inputs.into_iter().skip(1).map(|b| b.0));
+                all.truncate(self.inputs.len());
+                let is_silent = all.iter().all(Vec::is_empty);
+                let outputs = match &counts[..] {
+                    [] => vec![all.first().map_or(1, |c| c.len().max(1)); self.out.len()],
+                    c => c.to_vec(),
+                };
+                let value = |p: &Param| if p.steady { vec![p.out[0]] } else { p.out.to_vec() };
+                let piece = Piece { frame, inputs: all, params: self.params.iter().map(value).collect(), outputs };
+                let Some(f) = works else { return };
+                match f(piece) {
+                    Some((sound, goes_on)) => {
+                        for (o, s) in self.out.iter_mut().zip(sound) {
+                            o.0 = s;
+                        }
+                        self.when.ended |= !goes_on && is_silent;
+                    }
+                    None => *works = None,
+                }
+                return;
             }
             Kind::Film(tap) => {
                 let mut q = lock(&tap.0);

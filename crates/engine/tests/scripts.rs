@@ -985,3 +985,8 @@ fn highlights() {
 fn navigation() {
     compare("navigation");
 }
+
+#[test]
+fn sound_worklet() {
+    compare("sound_worklet");
+}
