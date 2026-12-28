@@ -8,7 +8,7 @@ use crate::css::selector::Pseudo;
 use crate::css::sheet::{MediaQuery, Stylesheet, supports_text};
 use crate::css::syntax::scan_until;
 use crate::dom::{Document, NodeId};
-use crate::layout::{Area, image_source};
+use crate::layout::{Area, image_density, image_source};
 use crate::net::{Answered, Brake, CacheMode, Credentials, Fetch, Fetched, Flow, Manner, Redirect, ReferrerPolicy};
 use crate::page::Navigation;
 use crate::services::Who;
@@ -1427,16 +1427,25 @@ fn focused(vm: &mut Vm, _: Call) -> Res {
     Ok(wrap_or_null(vm, n))
 }
 
+/// The address of the file that a picture shows.
+fn image_address(vm: &mut Vm, c: Call) -> Res {
+    let id = element(vm, c)?;
+    let w = world(vm);
+    let found = image_source(w.doc(), id, w.viewport).and_then(|s| super::resolve(&w.base(), &w.url, s));
+    Ok(text_value(found.as_ref().map_or("", Url::as_str)))
+}
+
 /// `[complete, width, height]` of a picture.
 fn image(vm: &mut Vm, c: Call) -> Res {
     let id = element(vm, c)?;
     let w = world(vm);
-    let Some(src) = image_source(w.doc(), id) else {
+    let dots = f64::from(image_density(w.doc(), id, w.viewport));
+    let Some(src) = image_source(w.doc(), id, w.viewport) else {
         let items = vec![Value::Bool(true), num(0.0), num(0.0)];
         return Ok(Value::Obj(vm.new_array(items)));
     };
     let (done, x, y) = match w.page.image(src) {
-        Some(i) => (true, i.width as f64, i.height as f64),
+        Some(i) => (true, (f64::from(i.width) / dots).round(), (f64::from(i.height) / dots).round()),
         None => (w.page.image_failed(src), 0.0, 0.0),
     };
     let items = vec![Value::Bool(done), num(x), num(y)];
@@ -2352,6 +2361,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("focus", 2, focus),
         ("focused", 0, focused),
         ("image", 1, image),
+        ("imageAddress", 1, image_address),
         ("say", 1, say),
         ("copy", 1, copy),
         ("log", 2, log),

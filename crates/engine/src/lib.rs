@@ -35,6 +35,7 @@ pub mod session;
 mod shared;
 pub mod socket;
 pub mod speech;
+mod srcset;
 pub mod state;
 pub mod store;
 pub mod style;

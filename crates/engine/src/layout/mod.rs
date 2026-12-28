@@ -820,13 +820,17 @@ impl Edges {
 }
 
 /// Address of the picture in an `<img>`.
-pub fn image_source(doc: &Document, id: NodeId) -> Option<&str> {
+pub fn image_source(doc: &Document, id: NodeId, v: Viewport) -> Option<&str> {
     if doc.tag(id) == Some("video") {
         return doc.attr(id, "poster").filter(|s| !s.trim().is_empty());
     }
-    let src = doc.attr(id, "src").filter(|s| !s.trim().is_empty());
-    // Without `src`, any candidate of `srcset` is better than nothing.
-    src.or_else(|| doc.attr(id, "srcset")?.split_ascii_whitespace().next())
+    crate::srcset::choose(doc, id, v, crate::page::density()).map(|c| c.0)
+}
+
+/// How many pixels of that file lie on one of the page.
+pub fn image_density(doc: &Document, id: NodeId, v: Viewport) -> f32 {
+    let found = crate::srcset::choose(doc, id, v, crate::page::density());
+    found.filter(|_| doc.tag(id) == Some("img")).map_or(1.0, |c| c.1.max(0.001))
 }
 
 /// The size a `<canvas>` has according to its attributes.
@@ -861,7 +865,8 @@ pub fn layout_again(
     before: Option<(&Kept, &HashSet<NodeId>)>,
 ) -> (Layout, Kept) {
     let kept = before.map_or_else(HashMap::default, |b| b.0.boxes.take());
-    let builder = boxes::Builder { doc, styles, resources, boxes: RefCell::new(kept), stale: before.map(|b| b.1) };
+    let builder =
+        boxes::Builder { doc, styles, resources, viewport, boxes: RefCell::new(kept), stale: before.map(|b| b.1) };
     let root = builder.root();
     let boxes = builder.boxes;
     let ctx = Ctx {

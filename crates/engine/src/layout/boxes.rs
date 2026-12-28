@@ -142,6 +142,7 @@ pub struct Builder<'a> {
     pub doc: &'a Document,
     pub styles: &'a StyleTree,
     pub resources: &'a Resources<'a>,
+    pub viewport: crate::Viewport,
     /// Boxes of the last layout. Those of elements in `stale`, or with one of
     /// those inside, are wrong now.
     pub boxes: RefCell<HashMap<NodeId, KeptBox>>,
@@ -270,21 +271,24 @@ impl Builder<'_> {
             b
         };
         Some(match self.doc.tag(id)? {
-            "img" => match super::image_source(self.doc, id).and_then(|s| self.resources.images.get(s)) {
-                Some(i) => {
-                    let natural = (i.width as f32, i.height as f32);
-                    BoxNode::new(id, style, BoxKind::Image { data: Some(i.clone()), natural })
-                }
-                None => {
-                    // Not loaded (yet): keep the announced size, else show the text.
-                    let alt = self.doc.attr(id, "alt").unwrap_or_default();
-                    match (self.number(id, "width"), self.number(id, "height")) {
-                        (Some(w), Some(h)) => sized(w, h),
-                        _ if alt.is_empty() => sized(0.0, 0.0),
-                        _ => return Some(label(alt, false)),
+            "img" => {
+                match super::image_source(self.doc, id, self.viewport).and_then(|s| self.resources.images.get(s)) {
+                    Some(i) => {
+                        let dots = super::image_density(self.doc, id, self.viewport);
+                        let natural = (i.width as f32 / dots, i.height as f32 / dots);
+                        BoxNode::new(id, style, BoxKind::Image { data: Some(i.clone()), natural })
+                    }
+                    None => {
+                        // Not loaded (yet): keep the announced size, else show the text.
+                        let alt = self.doc.attr(id, "alt").unwrap_or_default();
+                        match (self.number(id, "width"), self.number(id, "height")) {
+                            (Some(w), Some(h)) => sized(w, h),
+                            _ if alt.is_empty() => sized(0.0, 0.0),
+                            _ => return Some(label(alt, false)),
+                        }
                     }
                 }
-            },
+            }
             "svg" => {
                 let view: Vec<f32> = self
                     .doc
@@ -321,7 +325,9 @@ impl Builder<'_> {
             }
             "video" => {
                 let film = state.drawings.get(&id).map(|d| d.0.clone());
-                let poster = super::image_source(self.doc, id).and_then(|s| self.resources.images.get(s)).cloned();
+                let poster = super::image_source(self.doc, id, self.viewport)
+                    .and_then(|s| self.resources.images.get(s))
+                    .cloned();
                 if let Some(s) = film.as_ref().and_then(|f| f.surface()) {
                     s.set_poster(poster.clone());
                 }

@@ -1736,7 +1736,7 @@ impl World {
         if self.is_connected(id) && self.doc().attr(id, "loading").is_some_and(|l| l.eq_ignore_ascii_case("lazy")) {
             return;
         }
-        let Some(src) = image_source(self.doc(), id).map(str::to_string) else { return };
+        let Some(src) = image_source(self.doc(), id, self.viewport).map(str::to_string) else { return };
         if !self.loose_images.contains(&id) {
             self.loose_images.push(id);
         }
@@ -2219,7 +2219,7 @@ fn images_arrived(vm: &mut Vm) {
     let loose = std::mem::take(&mut w.loose_images);
     let mut seen = HashSet::default();
     for n in all.chain(loose.iter().copied()).filter(|n| seen.insert(*n)) {
-        let Some(src) = image_source(&doc, n) else { continue };
+        let Some(src) = image_source(&doc, n, w.viewport) else { continue };
         if w.images.get(&n).is_some_and(|s| **s == *src) {
             continue;
         }
@@ -2266,6 +2266,13 @@ fn input(vm: &mut Vm, i: Input) {
                 return;
             }
             (w.viewport, w.scale) = (v, scale);
+            // Other files may be the right ones now.
+            let doc = w.dom.doc.clone();
+            let chosen = |n: &NodeId| {
+                let is_in = doc.parent(*n).is_some_and(|p| doc.tag(p) == Some("picture"));
+                doc.tag(*n) == Some("img") && (is_in || doc.attr(*n, "srcset").is_some())
+            };
+            w.touched.extend(doc.deep(Document::ROOT).into_iter().filter(chosen));
             w.state_changed();
             vm.enter(|vm| hook(vm, "resized", &[]).map(drop)).unwrap_or_default();
         }

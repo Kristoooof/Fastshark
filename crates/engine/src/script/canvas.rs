@@ -253,7 +253,7 @@ fn picture(w: &mut World, id: NodeId) -> Option<(Arc<Bitmap>, (f64, f64), bool)>
     if w.doc().tag(id) == Some("video") {
         return w.film_picture(id);
     }
-    let src = image_source(w.doc(), id)?.to_string();
+    let src = image_source(w.doc(), id, w.viewport)?.to_string();
     let image = w.page.image(&src)?;
     let foreign = resolve(&w.base(), &w.url, &src)
         .is_none_or(|u| !matches!(u.scheme(), "data" | "blob") && u.origin() != w.url.origin());

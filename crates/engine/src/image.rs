@@ -458,6 +458,7 @@ struct State {
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
+type Moved = (Option<Wake>, Option<Sender<Arc<ImageData>>>);
 
 /// Decoded bitmaps of all tabs, evicted least recently used first.
 pub struct ImageCache {
@@ -468,7 +469,7 @@ pub struct ImageCache {
     wake: Mutex<Option<Wake>>,
     /// Called when pictures that move have another frame, and the way to the
     /// thread that shows them, if there is one.
-    moved: Mutex<(Option<Wake>, Option<Sender<Arc<ImageData>>>)>,
+    moved: Mutex<Moved>,
     /// Device pixels of a CSS pixel, as bits of an `f32`.
     scale: AtomicU32,
 }

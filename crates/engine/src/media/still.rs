@@ -40,6 +40,9 @@ enum About {
     Other,
 }
 
+/// Pictures, how many are in a row, and the size of all together.
+type Tiles = (Vec<Picture>, usize, (u32, u32));
+
 struct File<'a> {
     bytes: &'a [u8],
     inner: &'a [u8],
@@ -238,7 +241,7 @@ impl<'a> File<'a> {
 
     /// The pieces that make an item: itself, or the tiles of a grid with their
     /// number in a row, and its size.
-    fn tiles(&self, i: &Item) -> Result<(Vec<Picture>, usize, (u32, u32)), Broken> {
+    fn tiles(&self, i: &Item) -> Result<Tiles, Broken> {
         if i.kind != *b"grid" {
             let p = self.film(i)?;
             let size = (p.width as u32, p.height as u32);
@@ -268,7 +271,7 @@ impl<'a> File<'a> {
 
 /// Puts tiles next to each other; `paint` makes the pixels of one.
 fn put<T: Copy + Default>(
-    (tiles, columns, (w, h)): (Vec<Picture>, usize, (u32, u32)),
+    (tiles, columns, (w, h)): Tiles,
     paint: impl Fn(&Picture) -> Vec<T>,
 ) -> Result<Vec<T>, Broken> {
     let (w, h) = (w as usize, h as usize);
@@ -387,7 +390,8 @@ mod tests {
             for i in 0..file.len() {
                 let mut bad = file.to_vec();
                 bad[i] ^= 0x55;
-                (size(&bad), size(&file[..i]));
+                size(&bad);
+                size(&file[..i]);
                 // The boxes come first; the picture itself takes longer.
                 if i < 420 || i % 37 == 0 {
                     decode(&bad);

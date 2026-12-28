@@ -1161,7 +1161,7 @@ const Image_ = element('HTMLImageElement', 'img', 'alt src:u srcset sizes loadin
   get naturalWidth() { return $.image(this)[1]; }
   get naturalHeight() { return $.image(this)[2]; }
   get complete() { return $.image(this)[0]; }
-  get currentSrc() { return this.src; }
+  get currentSrc() { return $.imageAddress(this); }
   get x() { return this.getBoundingClientRect().left + window.scrollX; } get y() { return this.getBoundingClientRect().top + window.scrollY; }
   decode() { return this.complete ? this.naturalWidth ? Promise.resolve() : Promise.reject(new DOMException('The source image cannot be decoded.', 'EncodingError')) : new Promise((ok, no) => { this.addEventListener('load', () => ok(), { once: true }); this.addEventListener('error', () => no(new DOMException('The source image cannot be decoded.', 'EncodingError')), { once: true }); }); }
 });

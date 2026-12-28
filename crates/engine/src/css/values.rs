@@ -108,7 +108,7 @@ impl Calc {
         }
     }
 
-    fn absolute(&self, u: &UnitContext) -> Calc {
+    pub fn absolute(&self, u: &UnitContext) -> Calc {
         let all = |v: &[Calc]| v.iter().map(|c| c.absolute(u)).collect();
         match self {
             Calc::Unit(v, unit) => Calc::Px(

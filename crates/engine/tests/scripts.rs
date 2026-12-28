@@ -57,6 +57,11 @@ fn act(what: &str) -> impl Iterator<Item = Input> + use<> {
             };
             [mouse(MouseKind::Move, 0, 0, 0)].into_iter().chain((1..=count).flat_map(press)).collect()
         }
+        "size" => {
+            let (w, h) = with.split_once(' ').expect("two numbers");
+            let v = Viewport { width: w.parse().expect("width"), height: h.parse().expect("height") };
+            vec![Input::Viewport(v, 1.0)]
+        }
         "type" => with.chars().flat_map(|c| key(&c.to_string(), Some(c.to_string()))).collect(),
         _ => key(with, None).into(),
     };
@@ -1004,4 +1009,19 @@ fn streams_of_media() {
 #[test]
 fn pictures_apart() {
     compare("pictures_apart");
+}
+
+#[test]
+fn chosen_pictures() {
+    compare("chosen_pictures");
+}
+
+/// A window of another size may need another file.
+#[test]
+fn chosen_again() {
+    let page = "<!doctype html><picture><source media='(max-width: 500px)' srcset=media/clear.avif><img src=media/plain.avif></picture>
+        <img srcset='media/plain.avif 100w, media/clear.avif 700w' sizes=100vw><script>
+        const all = () => [...document.images].map(i => i.currentSrc.split('/').pop() + ' ' + i.offsetWidth).join();
+        onload = () => setTimeout(() => { console.log(all()); onresize = () => setTimeout(() => { console.log(all()); console.log('finished'); }, 200); console.log('user size 400 300'); }, 200);</script>";
+    assert_eq!(console(page), ["plain.avif 120,clear.avif 137", "clear.avif 120,clear.avif 69"]);
 }

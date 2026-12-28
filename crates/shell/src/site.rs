@@ -1650,7 +1650,9 @@ impl Tab {
         let is_free = |n: NodeId| doc.attr(n, "contenteditable").is_some_and(|v| v != "false");
         Under {
             link: link.and_then(|n| address(doc.attr(n, "href")?)),
-            image: Some(on).filter(|n| doc.tag(*n) == Some("img")).and_then(|n| address(image_source(doc, n)?)),
+            image: Some(on)
+                .filter(|n| doc.tag(*n) == Some("img"))
+                .and_then(|n| address(image_source(doc, n, self.viewport)?)),
             editable: field(on) || outward(doc, on).any(is_free),
             selected: self.selection.is_some(),
         }

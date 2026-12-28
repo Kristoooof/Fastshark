@@ -802,8 +802,19 @@ pub fn set_attr(vm: &mut Vm, id: NodeId, name: &str, value: Option<&str>) {
     if tag == "iframe" {
         return super::frames::attribute(vm, id, name);
     }
-    if tag == "img" && matches!(name, "src" | "srcset") {
+    if tag == "img" && matches!(name, "src" | "srcset" | "sizes") {
         w.image_changed(id);
+    }
+    // It decides about a picture next to it.
+    if tag == "source" {
+        let doc = w.doc();
+        let picture = doc.parent(id).filter(|p| doc.tag(*p) == Some("picture"));
+        let shown = picture.and_then(|p| doc.children(p).find(|n| doc.tag(*n) == Some("img")));
+        if let Some(i) = shown {
+            w.touched.insert(i);
+            w.changed = true;
+            w.image_changed(i);
+        }
     }
     if tag == "canvas" && matches!(name, "width" | "height") {
         w.canvas_resized(id);

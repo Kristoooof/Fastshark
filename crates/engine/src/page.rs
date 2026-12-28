@@ -1105,7 +1105,7 @@ impl Page {
         let mut sprites = Vec::new();
         for (n, s) in styles.iter().filter(|(_, s)| s.display != Display::None) {
             if matches!(self.doc.tag(n), Some("img" | "video"))
-                && let Some(src) = image_source(&self.doc, n)
+                && let Some(src) = image_source(&self.doc, n, v)
             {
                 image(src, !seen.insert(src));
             }

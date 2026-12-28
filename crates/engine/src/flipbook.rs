@@ -354,7 +354,7 @@ mod tests {
         let image = Arc::new(ImageData::new(file).expect("a picture"));
         let motion = image.motion.as_ref().expect("it moves");
         let (tx, rx) = std::sync::mpsc::channel();
-        assert_eq!(motion.ask(4, 3).1, true);
+        assert!(motion.ask(4, 3).1);
         tx.send(image.clone()).expect("sent");
         let seen = Mutex::new(Vec::new());
         let all = &seen;
