@@ -433,8 +433,9 @@ fn end(vm: &mut Vm, realm: u32) {
         if vm.is_closed(realm) {
             return;
         }
-        if world(vm).listened.iter().any(|l| matches!(l.as_str(), "unload" | "pagehide")) {
-            let _ = vm.enter(|vm| hook(vm, "leaves", &[]));
+        if world(vm).listened.iter().any(|l| matches!(l.as_str(), "unload" | "pagehide" | "pageswap")) {
+            let swaps = Value::Bool(world(vm).listened.contains("pageswap"));
+            let _ = vm.enter(|vm| hook(vm, "leaves", &[swaps]));
         }
         let inner: Vec<u32> = world(vm)
             .frames

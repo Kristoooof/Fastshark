@@ -69,6 +69,21 @@ fn size(a: &Size, b: &Size, t: f32) -> Option<Size> {
     }
 }
 
+/// The same where `interpolate-size` allows it to end at the automatic size.
+fn size_or_auto(a: &Size, b: &Size, t: f32, may: bool) -> Option<Size> {
+    let parts = |s: &Size| match s {
+        Size::Len(l) => Some((l.clone(), 0.0)),
+        Size::Mix(l, k) => Some((l.clone(), *k)),
+        Size::Auto if may => Some((Lp::ZERO, 1.0)),
+        _ => None,
+    };
+    if a == b || !matches!((a, b), (Size::Auto | Size::Mix(..), _) | (_, Size::Auto | Size::Mix(..))) {
+        return size(a, b, t);
+    }
+    let ((la, ka), (lb, kb)) = (parts(a)?, parts(b)?);
+    Some(Size::Mix(lp(&la, &lb, t)?, ka + (kb - ka) * t))
+}
+
 fn color(a: Color, b: Color, t: f32) -> Color {
     let ([r, g, b0, a0], [r1, g1, b1, a1]) = (a.channels(), b.channels());
     let alpha = (a0 + (a1 - a0) * t).clamp(0.0, 1.0);
@@ -239,6 +254,26 @@ macro_rules! plain {
     };
 }
 
+macro_rules! sized {
+    ($name:literal, $path:ident) => {
+        Field {
+            name: $name,
+            inherits: false,
+            same: |a, b| a.$path == b.$path,
+            mix: |s, a, b, t| match size_or_auto(&a.$path, &b.$path, t, s.mixes_auto) {
+                Some(v) => {
+                    s.$path = v;
+                    true
+                }
+                None => {
+                    s.$path = if t < 0.5 { a.$path.clone() } else { b.$path.clone() };
+                    false
+                }
+            },
+        }
+    };
+}
+
 macro_rules! svg {
     ($name:literal) => {
         Field {
@@ -290,8 +325,8 @@ static FIELDS: &[Field] = &[
     },
     Field { name: "box-shadow", inherits: false, same: |a, b| a.shadows == b.shadows, mix: shadows },
     plain!("filter", false, filter, filter),
-    plain!("width", false, size, width),
-    plain!("height", false, size, height),
+    sized!("width", width),
+    sized!("height", height),
     plain!("min-width", false, size, min_width),
     plain!("min-height", false, size, min_height),
     plain!("max-width", false, size, max_width),

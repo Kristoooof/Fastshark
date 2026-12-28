@@ -260,6 +260,7 @@ impl Builder<'_> {
             b.center_content = true;
             b
         };
+        let fitted = style.rare.as_ref().is_some_and(|r| r.fitted);
         let with_width = |mut b: BoxNode, w: f32| {
             if b.style.width.is_auto() {
                 let mut s = ComputedStyle::clone(&b.style);
@@ -384,7 +385,7 @@ impl Builder<'_> {
                     let inner = BoxKind::Block(vec![Arc::new(b)]);
                     let b = BoxNode { center_content: true, ..BoxNode::new(id, style, inner) };
                     let columns = self.number(id, "size").unwrap_or(20.0).clamp(1.0, 500.0);
-                    clip(with_width(b, columns * style.font_size * 0.6625))
+                    if fitted { clip(b) } else { clip(with_width(b, columns * style.font_size * 0.6625)) }
                 }
             },
             "textarea" => {
@@ -395,10 +396,10 @@ impl Builder<'_> {
                     t => label(t, false),
                 };
                 let (cols, rows) = (self.number(id, "cols").unwrap_or(20.0), self.number(id, "rows").unwrap_or(2.0));
-                let mut b = with_width(b, cols * style.font_size * 0.6 + 15.0);
+                let mut b = if fitted { b } else { with_width(b, cols * style.font_size * 0.6 + 15.0) };
                 b.center_content = false;
                 b.caret = focused.then_some(edited);
-                if b.style.height.is_auto() {
+                if b.style.height.is_auto() && !fitted {
                     let mut s = ComputedStyle::clone(&b.style);
                     let line = match s.line_height {
                         LineHeight::Normal => s.font_size * 1.15,

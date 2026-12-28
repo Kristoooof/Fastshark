@@ -493,6 +493,8 @@ fn is_for_window(kind: &str) -> bool {
             | "online"
             | "offline"
             | "pagehide"
+            | "pagereveal"
+            | "pageswap"
             | "pageshow"
     )
 }
@@ -1108,10 +1110,21 @@ fn number_of(vm: &mut Vm, c: Call) -> Res {
     Ok(node(vm, c, 0).map_or(Value::Null, |n| Value::Num(f64::from(n.0))))
 }
 
+/// `(element or nothing for the page, x, y, how it comes to rest)`: 0 not at
+/// all, 1 at the nearest place, 2 at the next one in this direction.
 fn scroll_to(vm: &mut Vm, c: Call) -> Res {
     let id = node(vm, c, 0);
-    let (x, y) = (optional(vm, c, 1)?, optional(vm, c, 2)?);
+    let (mut x, mut y) = (optional(vm, c, 1)?, optional(vm, c, 2)?);
+    let how = optional(vm, c, 3)?.unwrap_or(0.0) as u8;
     let w = frames::laid_out(vm);
+    if how > 0 {
+        let n = id.filter(|n| !is_page(w, *n)).unwrap_or(Document::ROOT);
+        let old = w.place_of(n);
+        let to = (x.unwrap_or(old.0), y.unwrap_or(old.1));
+        let new = w.at_rest(n, to, how > 1);
+        x = if new.0 == to.0 { x } else { Some(new.0) };
+        y = if new.1 == to.1 { y } else { Some(new.1) };
+    }
     match id {
         Some(n) if !is_page(w, n) => scroll_box(w, n, x, y),
         _ => {
@@ -2370,7 +2383,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("newSizes", 2, new_sizes),
         ("overlaps", 7, overlaps),
         ("scrolled", 1, scrolled),
-        ("scrollTo", 3, scroll_to),
+        ("scrollTo", 4, scroll_to),
         ("tryScrolling", 1, try_scrolling),
         ("scrollIntoView", 3, scroll_into_view),
         ("elementAt", 2, element_at),

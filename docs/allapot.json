@@ -1,6 +1,6 @@
 {
   "most": 15,
-  "dolog": "0.16.0: animált képek, AVIF, képválasztás, médiafelvétel; utána a többi hiányzó felület",
+  "dolog": "0.17.0: görgetéshez kötött mozgás, horgonyzás, beállás; utána a többi hiányzó felület",
   "lepesek": [
     {
       "nev": "Alap",
@@ -70,12 +70,12 @@
     {
       "nev": "CSS I.",
       "suly": 9,
-      "kesz": 95
+      "kesz": 98
     },
     {
       "nev": "CSS II.",
       "suly": 7,
-      "kesz": 25
+      "kesz": 50
     },
     {
       "nev": "Hétköznapi használat I.",

@@ -138,6 +138,8 @@ pub enum RarePart {
     SnapPadding(usize, Calc),
     SnapMargin(usize, Calc),
     Tether(super::anchor::TetherPart),
+    /// A field is as large as the text in it.
+    Fitted(bool),
 }
 
 /// Where the contents may come to rest.
@@ -223,6 +225,8 @@ pub enum Size<T = Lp> {
     MinContent,
     MaxContent,
     FitContent,
+    /// On the way to `auto`: a length, and how much of the automatic size.
+    Mix(T, f32),
 }
 
 impl<T> Size<T> {
@@ -445,6 +449,8 @@ pub enum Property {
     Frame(frame::FramePart),
     Rare(RarePart),
     ListInside(bool),
+    /// `interpolate-size`
+    MixesAuto(bool),
     BarColors(Option<(Color, Color)>),
     Columns(ColumnPart),
     Accent(Option<Color>),
@@ -529,7 +535,7 @@ const GROUPS: &[(&str, &[&str])] = &[
            "border-spacing", "color", "letter-spacing", "text-align", "text-indent", "text-transform", "white-space",
            "vertical-align", "overflow-wrap", "order", "justify-content", "align-items", "align-self",
            "align-content", "content", "mask-image", "object-fit",
-           "box-shadow", "text-underline-offset", "accent-color", "-webkit-text-fill-color", "text-shadow", "outline", "cursor", "columns", "column-span", "break-before", "break-inside", "appearance", "-webkit-appearance", "container-type", "container-name", "scroll-behavior", "scrollbar-width", "scrollbar-color", "scroll-snap-type", "scroll-snap-align", "overscroll-behavior", "anchor-name", "border-image", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
+           "box-shadow", "text-underline-offset", "accent-color", "-webkit-text-fill-color", "text-shadow", "outline", "cursor", "columns", "column-span", "break-before", "break-inside", "appearance", "-webkit-appearance", "container-type", "container-name", "scroll-behavior", "scrollbar-width", "scrollbar-color", "scroll-snap-type", "scroll-snap-align", "overscroll-behavior", "anchor-name", "field-sizing", "border-image", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
 ];
 
 fn wide(name: &str, w: Wide, out: &mut Vec<Property>) {
@@ -1142,6 +1148,16 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             let y = of(first)?;
             Property::Rare(RarePart::SnapAlign([w.get(1).map_or(Some(y), |c| of(c))?, y]))
         }
+        "field-sizing" => Property::Rare(RarePart::Fitted(match k? {
+            "content" => true,
+            "fixed" => false,
+            _ => return None,
+        })),
+        "interpolate-size" => Property::MixesAuto(match k? {
+            "allow-keywords" => true,
+            "numeric-only" => false,
+            _ => return None,
+        }),
         "scroll-snap-stop" => Property::Rare(RarePart::SnapStop(k? == "always")),
         n if n.starts_with("scroll-margin") || n.starts_with("scroll-padding") => {
             let (kind, side) = n["scroll-".len()..].split_at(if n.contains("margin") { 6 } else { 7 });
@@ -1595,6 +1611,7 @@ impl Property {
             Size::MinContent => Size::MinContent,
             Size::MaxContent => Size::MaxContent,
             Size::FitContent => Size::FitContent,
+            Size::Mix(l, k) => Size::Mix(len(l), *k),
         };
         match self {
             Property::Display(v) => s.display = *v,
@@ -1708,6 +1725,7 @@ impl Property {
             Property::BreakWord(v) => s.break_word = *v,
             Property::ListStyle(v) => s.list_style = *v,
             Property::ListInside(v) => s.list_inside = *v,
+            Property::MixesAuto(v) => s.mixes_auto = *v,
             Property::BarColors(v) => s.bar_colors = *v,
             // Every `border` takes the picture away, but few boxes have one.
             Property::Frame(frame::FramePart::Source(background::Image::None)) => s.frame = None,
@@ -1722,6 +1740,7 @@ impl Property {
                     RarePart::Snap(v) => r.snap = *v,
                     RarePart::SnapAlign(v) => r.snap_align = *v,
                     RarePart::SnapStop(v) => r.snap_stop = *v,
+                    RarePart::Fitted(v) => r.fitted = *v,
                     RarePart::SnapPadding(i, v) => r.snap_padding[*i] = len(v),
                     RarePart::SnapMargin(i, v) => r.snap_margin[*i] = px(v),
                     RarePart::Tether(p) => Arc::make_mut(r.tether.get_or_insert_default()).apply(p),

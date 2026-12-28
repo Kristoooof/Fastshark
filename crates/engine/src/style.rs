@@ -99,6 +99,7 @@ pub struct Rare {
     pub snap_padding: [Lp; 4],
     pub snap_margin: [f32; 4],
     pub tether: Option<Arc<Tether>>,
+    pub fitted: bool,
 }
 
 impl Default for Rare {
@@ -112,6 +113,7 @@ impl Default for Rare {
             snap_padding: [Lp::ZERO; 4],
             snap_margin: [0.0; 4],
             tether: None,
+            fitted: false,
         }
     }
 }
@@ -185,6 +187,8 @@ pub struct ComputedStyle {
     pub list_style: ListStyle,
     /// The mark is a part of the first line.
     pub list_inside: bool,
+    /// Sizes may change bit by bit to `auto`.
+    pub mixes_auto: bool,
     /// Colours of the thumb and the groove of scroll bars.
     pub bar_colors: Option<(Color, Color)>,
     pub hidden: bool,
@@ -344,6 +348,7 @@ impl ComputedStyle {
                 balance: false,
                 list_style: ListStyle::Disc,
                 list_inside: false,
+                mixes_auto: false,
                 bar_colors: None,
                 hidden: false,
                 untouchable: false,
@@ -470,6 +475,7 @@ impl ComputedStyle {
             balance: self.balance,
             list_style: self.list_style,
             list_inside: self.list_inside,
+            mixes_auto: self.mixes_auto,
             bar_colors: self.bar_colors,
             hidden: self.hidden,
             untouchable: self.untouchable,
@@ -541,6 +547,7 @@ impl ComputedStyle {
                 | "overflow-wrap"
                 | "list-style-type"
                 | "list-style-position"
+                | "interpolate-size"
                 | "scrollbar-color"
                 | "visibility"
                 | "pointer-events"
@@ -583,10 +590,16 @@ impl ComputedStyle {
             "overflow-wrap" => copy!(break_word),
             "list-style-type" => copy!(list_style),
             "list-style-position" => copy!(list_inside),
+            "interpolate-size" => copy!(mixes_auto),
             "scrollbar-color" => copy!(bar_colors),
             "border-image" => copy!(frame),
             // Nobody takes over only some of these.
-            "scrollbar-width" | "scroll-snap-type" | "scroll-snap-align" | "overscroll-behavior" | "anchor-name" => {
+            "scrollbar-width"
+            | "scroll-snap-type"
+            | "scroll-snap-align"
+            | "overscroll-behavior"
+            | "anchor-name"
+            | "field-sizing" => {
                 copy!(rare)
             }
             "visibility" => copy!(hidden),

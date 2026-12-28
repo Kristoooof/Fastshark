@@ -144,6 +144,8 @@ eventClass('FormDataEvent', Event, { formData: null });
 eventClass('HashChangeEvent', Event, { oldURL: '', newURL: '' });
 eventClass('PopStateEvent', Event, { state: null });
 eventClass('PageTransitionEvent', Event, { persisted: false });
+eventClass('PageRevealEvent', Event, { viewTransition: null });
+eventClass('PageSwapEvent', Event, { activation: null, viewTransition: null });
 eventClass('BeforeUnloadEvent', Event, {});
 // Any other event would be stopped by an empty text.
 Object.defineProperty(BeforeUnloadEvent.prototype, 'returnValue', { get() { return this[S].text || ''; }, set(v) { this[S].text = String(v); }, enumerable: true, configurable: true });
@@ -795,7 +797,7 @@ class Element extends Node {
   scrollIntoView(o = undefined) { const up = scrollersOf(this, o ? o.behavior : undefined); $.tryScrolling(up.length > 0); $.scrollIntoView(this, o === false || o && o.block === 'end' ? 1 : o && (o.block === 'center') ? 0.5 : 0, !!(o && o.block === 'nearest')); if (!up.length) return; const to = up.map(([p]) => placeOf(p)); for (const [p, from] of up) $.scrollTo(p, ...from); $.tryScrolling(false); up.forEach(([p, from, slow], i) => slow ? glideFrom(p, from, to[i]) : $.scrollTo(p, ...to[i])); }
   scrollIntoViewIfNeeded() { $.scrollIntoView(this, 0.5, true); }
   scrollTo(x = undefined, y) { let b; if (typeof x === 'object' && x) ({ left: x, top: y, behavior: b } = x); glide(this, x, y, b); }
-  scrollBy(x = undefined, y) { let b; if (typeof x === 'object' && x) ({ left: x = 0, top: y = 0, behavior: b } = x); const [l, t] = goalOf(this); glide(this, l + (+x || 0), t + (+y || 0), b); }
+  scrollBy(x = undefined, y) { let b; if (typeof x === 'object' && x) ({ left: x = 0, top: y = 0, behavior: b } = x); const [l, t] = goalOf(this); glide(this, l + (+x || 0), t + (+y || 0), b, 2); }
   setPointerCapture() {} releasePointerCapture() {} hasPointerCapture() { return false; }
   requestPointerLock() {}
   requestFullscreen() { return enterFull(this); } webkitRequestFullscreen() { enterFull(this).catch(() => {}); } webkitRequestFullScreen() { this.webkitRequestFullscreen(); }
@@ -2633,7 +2635,8 @@ const settle = (o, tell) => {
 };
 // All ways to another place go through here. What `o` says: `type`, `url`, `n` and `h` for the new states, `isHash` or `isState` if the
 // page stays, `user`, `by`, `form`, `file`, `info`, `to` for an old entry, and `ask` with the promises. `leave` really goes there.
-const attempt = (o, leave) => { if (navigations.used()) navigations('begin')(o, leave); else if (o.isHash || o.isState) settle(o, () => {}); else leave(); };
+let LEAVING = null;
+const attempt = (o, go) => { const leave = () => { LEAVING = o.isHash || o.isState ? null : o; return go(); }; if (navigations.used()) navigations('begin')(o, leave); else if (o.isHash || o.isState) settle(o, () => {}); else leave(); };
 const stateFor = o => ['', '', $.pack([null, o.n], describer([]))];
 const goTo = (o, leave) => {
   o.replace = !!o.replace || o.url === $.address(); o.type = o.replace ? 'replace' : 'push'; o.isHash = byHash(o.url);
@@ -3736,13 +3739,15 @@ const farWindow = (id, inner = 0) => {
 $.remote = (id, _, w) => { const key = id + '/0'; if (w) { farWindows.set(key, w); return; } return farWindow(id); };
 $.posted = (id, inner, origin, b) => { receive(unpacked(b), origin, farWindow(id, inner)); };
 $.framed = name => { window.name = name; };
-$.leaves = () => { for (const t of ['pagehide', 'unload']) dispatch(window, trust(new Event(t)), true); };
+$.leaves = swaps => {
+  if (swaps) { const o = LEAVING; dispatch(window, trust(new PageSwapEvent('pageswap', { activation: o && $.url(o.url)[1] === location.origin ? navigations('swaps')(o) : null })), true); }
+  dispatch(window, trust(new PageTransitionEvent('pagehide', { bubbles: true, cancelable: true })), true); dispatch(window, trust(new Event('unload')), true); };
 
 // ---- The window ----
 
 class Window extends EventTarget { constructor() { super(); illegal(); } }
 $.named(Window.prototype); Object.defineProperty(Object.getPrototypeOf(Window.prototype), Symbol.toStringTag, { value: 'WindowProperties', configurable: true });
-handlers(window, GLOBAL_EVENTS + ' afterprint beforeprint beforeunload hashchange languagechange message messageerror offline online pagehide pageshow popstate rejectionhandled storage unhandledrejection unload');
+handlers(window, GLOBAL_EVENTS + ' afterprint beforeprint beforeunload hashchange languagechange message messageerror offline online pagehide pagereveal pageshow pageswap popstate rejectionhandled storage unhandledrejection unload');
 Object.setPrototypeOf(window, Window.prototype);
 expose(Window);
 tagged(Window);
@@ -3772,11 +3777,11 @@ for (const [k, f] of Object.entries({
 // Scrolling that takes a while: where each box is on its way to.
 const GLIDES = new Map(), placeOf = e => $.scrolled(e), goalOf = e => { const g = GLIDES.get(e); return g ? g.to : placeOf(e); };
 const glides = (e, how) => how === 'smooth' || how !== 'instant' && getComputedStyle(e || doc.documentElement).scrollBehavior === 'smooth';
-const glide = (e, x, y, how) => {
+const glide = (e, x, y, how, rest = 1) => {
   if (e && (e === doc.documentElement || e === doc.scrollingElement)) e = null;
   x = x === undefined ? undefined : +x || 0; y = y === undefined ? undefined : +y || 0; GLIDES.delete(e);
-  if (!glides(e, how)) { $.scrollTo(e, x, y); return; }
-  const from = placeOf(e); $.tryScrolling(true); $.scrollTo(e, x, y); const to = placeOf(e); $.scrollTo(e, ...from); $.tryScrolling(false); glideFrom(e, from, to);
+  if (!glides(e, how)) { $.scrollTo(e, x, y, rest); return; }
+  const from = placeOf(e); $.tryScrolling(true); $.scrollTo(e, x, y, rest); const to = placeOf(e); $.scrollTo(e, ...from); $.tryScrolling(false); glideFrom(e, from, to);
 };
 const glideFrom = (e, from, to) => {
   const [dx, dy] = [to[0] - from[0], to[1] - from[1]], far = Math.max(Math.abs(dx), Math.abs(dy)); if (!far) return;
@@ -3796,7 +3801,7 @@ const RESTING = new Map();
 $.scrolling = e => { clearTimeout(RESTING.get(e)); RESTING.set(e, setTimeout(() => { RESTING.delete(e); if (GLIDES.has(e === doc ? null : e)) $.scrolling(e); else dispatch(e, trust(new Event('scrollend', { bubbles: e === doc }))); }, 100)); };
 const scrollTo = (x = undefined, y) => { let b; if (typeof x === 'object' && x) ({ left: x, top: y, behavior: b } = x); glide(null, x, y, b); };
 define('scrollTo', scrollTo); define('scroll', (...a) => { scrollTo(...a); });
-define('scrollBy', (x = undefined, y) => { let b; if (typeof x === 'object' && x) ({ left: x = 0, top: y = 0, behavior: b } = x); const [l, t] = goalOf(null); glide(null, l + (+x || 0), t + (+y || 0), b); });
+define('scrollBy', (x = undefined, y) => { let b; if (typeof x === 'object' && x) ({ left: x = 0, top: y = 0, behavior: b } = x); const [l, t] = goalOf(null); glide(null, l + (+x || 0), t + (+y || 0), b, 2); });
 const monitor = () => $.screen() || [$.viewport()[0], $.viewport()[1] + 80], inFrame = () => !!(above || around.length);
 const screen = {}; getters(screen, { width: () => monitor()[0], height: () => monitor()[1], availWidth: () => monitor()[0], availHeight: () => monitor()[1], availLeft: () => 0, availTop: () => 0 });
 Object.assign(screen, { colorDepth: 24, pixelDepth: 24, orientation: Object.assign(new EventTarget(), { type: 'landscape-primary', angle: 0 }) });
@@ -4193,7 +4198,9 @@ $.focusMoved = (from, to) => {
 };
 $.error = report;
 $.rejection = (promise, reason) => { const e = trust(new PromiseRejectionEvent('unhandledrejection', { promise, reason, cancelable: true })); if (dispatch(window, e)) $.log('error', 'Uncaught (in promise) ' + inspect(reason)); };
+let isRevealed = false;
 $.runFrame = time => {
+  if (!isRevealed && doc.readyState !== 'loading') { isRevealed = true; dispatch(window, trust(new PageRevealEvent('pagereveal')), true); }
   if (frames.size) { const all = frames; frames = new Map(); for (const [id, f] of all) if (all.has(id)) { try { f(time); } catch (x) { report(x); } $.jobs(); } }
 };
 $.afterLayout = () => {
@@ -4289,7 +4296,7 @@ $.readyChanged = state => {
   if (state !== 'complete') return;
   PAGE_TIMES.loadEventStart = now(); dispatch(window, trust(new Event('load')), true); PAGE_TIMES.loadEventEnd = PAGE_TIMES.duration = now();
   if (NAVIGATION) measured(NAVIGATION);
-  dispatch(window, trust(new PageTransitionEvent('pageshow')), true);
+  dispatch(window, trust(new PageTransitionEvent('pageshow', { bubbles: true, cancelable: true })), true);
 };
 $.storageChanged = (area, key, oldValue, newValue, url) => dispatch(window, trust(new StorageEvent('storage', { key, oldValue, newValue, url, storageArea: area ? sessionStorage : localStorage })), true);
 const { localStorage, sessionStorage } = window;
@@ -6082,7 +6089,7 @@ const navigationKit = () => {
   handlers(Navigation.prototype, 'navigate navigatesuccess navigateerror currententrychange');
   [Navigation, NavigationHistoryEntry, NavigateEvent, NavigationCurrentEntryChangeEvent, NavigationPrecommitController].forEach(c => tagged(c));
   const navigation = new Navigation(S), before = CAME.kind === 1 ? CAME.old : CAME.from >= 0 ? PLACES[CAME.from] : null, activated = new NavigationActivation(S, { entry: faceOf(PLACES[HERE]), from: before && faceOf(before), navigationType: ['push', 'replace', 'traverse', 'reload'][CAME.kind] });
-  return { Navigation, NavigationHistoryEntry, NavigateEvent, NavigationCurrentEntryChangeEvent, NavigationPrecommitController, ...own, navigation, begin: (o, leave) => run(o, null, leave), arrives: (o, arrive, step) => { const more = o.to && ASKED.get(o.to.key); if (more) { ASKED.delete(o.to.key); Object.assign(o, more); } run(o, arrive, () => $.go(-step)); } };
+  return { Navigation, NavigationHistoryEntry, NavigateEvent, NavigationCurrentEntryChangeEvent, NavigationPrecommitController, ...own, navigation, begin: (o, leave) => run(o, null, leave), swaps: o => new NavigationActivation(S, { entry: faceOf(o.to || newPlace(o.url, null, o.n, o.type !== 'push')), from: faceOf(PLACES[HERE]), navigationType: o.type }), arrives: (o, arrive, step) => { const more = o.to && ASKED.get(o.to.key); if (more) { ASKED.delete(o.to.key); Object.assign(o, more); } run(o, arrive, () => $.go(-step)); } };
 };
 const navigations = onDemand(navigationKit, $.worker ? [] : ['Navigation', 'NavigationHistoryEntry', 'NavigateEvent', 'NavigationCurrentEntryChangeEvent', 'NavigationPrecommitController', 'NavigationDestination', 'NavigationTransition', 'NavigationActivation', 'navigation']);
 

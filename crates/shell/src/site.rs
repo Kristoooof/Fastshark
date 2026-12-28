@@ -48,6 +48,8 @@ const OTHER_MATCH: Color = Color(0x66FF_E01A);
 
 /// Decoded pixels kept for the tabs of the site.
 const IMAGE_BUDGET: usize = 64 << 20;
+/// So long after the last step of the wheel the user has finished.
+const REST_AFTER: Duration = Duration::from_millis(200);
 /// Background tabs give their layout back after this long.
 const HIBERNATE_AFTER: Duration = Duration::from_secs(30);
 
@@ -470,6 +472,8 @@ struct Tab {
     scrolls: Scrolls,
     /// Scrolling that is under way.
     glide: Option<Glide>,
+    /// The user has scrolled this, which has to come to rest somewhere.
+    rest_due: Option<(NodeId, Instant)>,
     session: Session,
     /// Runs the scripts of the page, if it has any.
     script: Option<Script>,
@@ -703,6 +707,16 @@ impl Site {
             if t.glide.is_some() {
                 self.moved = true;
                 t.glide_on(now).into_iter().for_each(&mut later);
+            }
+            match t.rest_due {
+                Some((_, due)) if due > now => later(due),
+                Some((n, _)) => {
+                    t.rest_due = None;
+                    self.moved = true;
+                    t.come_to_rest(n);
+                    t.glide_on(now).into_iter().for_each(&mut later);
+                }
+                None => {}
             }
             match t.images_due {
                 Some(due) if due <= now => {
@@ -1553,6 +1567,7 @@ impl Tab {
             scroll: 0.0,
             scrolls: Scrolls::default(),
             glide: None,
+            rest_due: None,
             session: Session::default(),
             script: None,
             selection: None,
@@ -1665,7 +1680,7 @@ impl Tab {
         let y = if v.layout.locked { old.1 } else { to.1.clamp(0.0, self.max_scroll()) };
         let to = (to.0.clamp(0.0, v.layout.room), y);
         if to != old {
-            self.go_to(Document::ROOT, to, smooth);
+            self.user_goes_to(Document::ROOT, to, smooth);
         }
         to != old
     }
@@ -1681,6 +1696,22 @@ impl Tab {
     /// Where it will be soon.
     fn goal(&self, node: NodeId) -> (f32, f32) {
         self.glide.as_ref().filter(|g| g.node == node).map_or_else(|| self.place(node), |g| g.to)
+    }
+
+    /// Goes on to a place where the page wants to be seen.
+    fn come_to_rest(&mut self, node: NodeId) {
+        let at = self.goal(node);
+        let to = self.view.as_ref().and_then(|v| v.layout.rest(node, at, None)).map_or(at, |r| r.at);
+        if to != at {
+            self.go_to(node, to, true);
+        }
+    }
+
+    /// The same for the user, who may not have finished yet.
+    fn user_goes_to(&mut self, node: NodeId, to: (f32, f32), smooth: bool) {
+        self.go_to(node, to, smooth);
+        let snaps = self.view.as_ref().is_some_and(|v| v.layout.snaps);
+        self.rest_due = snaps.then(|| (node, Instant::now() + REST_AFTER));
     }
 
     fn go_to(&mut self, node: NodeId, to: (f32, f32), smooth: bool) {
@@ -1825,7 +1856,7 @@ impl Tab {
             let go = |at: f32, by: f32, max: f32| if max > 0.0 { (at + by).clamp(0.0, max) } else { at };
             let new = (go(x, dx, max_x), go(y, dy, max_y));
             if new != (x, y) {
-                self.go_to(node, new, smooth);
+                self.user_goes_to(node, new, smooth);
                 return true;
             }
             // What moves already keeps the wheel until it has arrived.
@@ -1852,7 +1883,9 @@ impl Tab {
             "End" => (x, f32::MAX),
             _ => return,
         };
-        self.user_scrolls_to(to, true);
+        let to = (to.0, to.1.min(self.max_scroll()));
+        let rest = self.view.as_ref().and_then(|v| v.layout.rest(Document::ROOT, to, Some((x, y))));
+        self.user_scrolls_to(rest.map_or(to, |r| r.at), true);
     }
 
     /// Sends the mouse to the scripts of the page.

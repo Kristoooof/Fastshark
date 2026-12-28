@@ -34,6 +34,7 @@ use crate::dom::{Document, DomBuilder, NodeId};
 use crate::fast::{FastHasher, HashMap, HashSet};
 use crate::image::ImageData;
 use crate::layout::field::{self, Edited, Lines};
+use crate::layout::snap::Rest;
 use crate::layout::{Area, Kept, Scrolls, image_source};
 use crate::motion::Animator;
 use crate::net::Flow;
@@ -634,6 +635,8 @@ pub(crate) struct World {
     scrolls: Scrolls,
     /// Those that have moved because of the last layout.
     pulled: Vec<NodeId>,
+    /// What scrolled boxes have come to rest on.
+    rests: HashMap<NodeId, Rest>,
     url: Url,
     referrer: Option<Url>,
     history: usize,
@@ -880,6 +883,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         scroll: 0.0,
         scrolls: Scrolls::default(),
         pulled: Vec::new(),
+        rests: HashMap::default(),
         url: setup.url.clone(),
         referrer: setup.referrer.clone(),
         history: setup.history.length,
@@ -1444,6 +1448,7 @@ impl World {
             }
         }
         self.pull_back();
+        self.stay_on();
         v
     }
 
@@ -1459,6 +1464,53 @@ impl World {
                 self.scrolls.insert(n, new);
                 self.pulled.push(n);
                 self.scrolled(n);
+            }
+        }
+    }
+
+    /// Boxes stay on what they have come to rest on.
+    fn stay_on(&mut self) {
+        let Some(v) = self.view.clone().filter(|_| !self.rests.is_empty()) else { return };
+        for (n, r) in self.rests.clone() {
+            let Some(new) = v.layout.rest_on(n, &r).filter(|new| *new != r.at) else { continue };
+            self.rests.insert(n, Rest { at: new, ..r });
+            if n == Document::ROOT {
+                self.scroll_to(new.1);
+                self.slide_to(new.0);
+            } else {
+                self.scrolls.insert(n, new);
+                self.pulled.push(n);
+                self.scrolled(n);
+            }
+        }
+    }
+
+    /// Where a box really goes that is scrolled to `to`. `goes_on`: at least a
+    /// bit into that direction.
+    fn at_rest(&mut self, n: NodeId, to: (f32, f32), goes_on: bool) -> (f32, f32) {
+        let v = self.view();
+        if !v.layout.snaps {
+            return to;
+        }
+        let from = goes_on.then(|| self.place_of(n));
+        v.layout.rest(n, to, from).map_or(to, |r| r.at)
+    }
+
+    fn place_of(&self, n: NodeId) -> (f32, f32) {
+        if n == Document::ROOT {
+            return (-crate::layout::left_of(&self.scrolls), self.scroll);
+        }
+        self.scrolls.get(&n).copied().unwrap_or_default()
+    }
+
+    /// Keeps in mind what boxes have come to rest on.
+    fn note_rests(&mut self, moved: &[NodeId]) {
+        let Some(v) = self.view.clone().filter(|v| v.layout.snaps) else { return self.rests.clear() };
+        for n in moved {
+            let at = self.place_of(*n);
+            match v.layout.rest(*n, at, None).filter(|r| r.at == at && r.on != [None; 2]) {
+                Some(r) => drop(self.rests.insert(*n, r)),
+                None => drop(self.rests.remove(n)),
             }
         }
     }
@@ -2088,6 +2140,7 @@ fn frame(vm: &mut Vm) {
             let _ = hook(vm, "resized", &[]);
         }
         let moved = std::mem::take(&mut world(vm).loader.moved);
+        world(vm).note_rests(&moved);
         let (listens, ends) = ["scroll", "scrollend"].map(|n| world(vm).listened.contains(n)).into();
         for n in moved.into_iter().filter(|_| listens || ends) {
             if n != Document::ROOT && !world(vm).is_connected(n) {

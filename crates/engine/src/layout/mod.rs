@@ -15,6 +15,7 @@ mod float;
 mod grid;
 mod inline;
 pub mod restyle;
+pub mod snap;
 mod table;
 
 use crate::css::background::Layers;
@@ -83,6 +84,8 @@ pub struct Fragment {
     pub still: bool,
     /// Something inside may stay where it is while the page scrolls.
     pub sticks: bool,
+    /// Scrolling comes to rest at certain places in here.
+    snaps: bool,
     /// Boxes elsewhere have got its opacity.
     pub leaks: bool,
 }
@@ -132,11 +135,13 @@ impl Fragment {
         let mut content = (w, h);
         let is_text = matches!(kind, FragmentKind::Text { .. });
         let mut sticks = false;
+        let mut snaps = !is_text && style.rare.as_ref().is_some_and(|r| r.snap.is_some());
         let mut glass = style.backdrop.is_some() && !is_text;
         let fixed = |l: &Arc<Layers>| (0..l.images.len()).any(|i| l.is_fixed(i));
         let mut still = style.layers.as_ref().is_some_and(fixed) && !is_text;
         for c in &children {
             glass |= c.frag.glass;
+            snaps |= c.frag.snaps;
             still |= c.frag.still;
             sticks |= c.frag.sticks || c.frag.style.position == Position::Sticky && c.frag.is_box();
             let i = c.frag.outer_ink();
@@ -165,6 +170,7 @@ impl Fragment {
             glass,
             still,
             sticks,
+            snaps,
             leaks: false,
         }
     }
@@ -277,6 +283,8 @@ pub struct Layout {
     pub fonts: Option<Arc<FontSet>>,
     /// Boxes that lie elsewhere when something is scrolled.
     pub follows: Vec<NodeId>,
+    /// Scrolling comes to rest at certain places somewhere.
+    pub snaps: bool,
 }
 
 impl Layout {
@@ -1021,6 +1029,7 @@ pub fn layout_again(
     let (width, height) = wrap.content;
     let mut kept = ctx.kept.take();
     kept.boxes = boxes;
+    let snaps = wrap.snaps || fixed.iter().any(|c| c.frag.snaps);
     let layout = Layout {
         viewport,
         root: Arc::new(wrap),
@@ -1035,6 +1044,7 @@ pub fn layout_again(
         fonts: resources.fonts.clone(),
         lit: None,
         follows: ctx.follows.take(),
+        snaps,
     };
     (layout, kept)
 }
@@ -1090,7 +1100,7 @@ impl<'a> Ctx<'a> {
         let extra = if s.border_box { 0.0 } else { e.horizontal() };
         let get = |v: &Size| match v {
             Size::Len(l) => Some(l.resolve(base) + extra),
-            Size::Auto => None,
+            Size::Auto | Size::Mix(..) => None,
             Size::MinContent => Some(self.intrinsic(b).0 - e.margin_h()),
             Size::MaxContent | Size::FitContent => Some(self.intrinsic(b).1 - e.margin_h()),
         };
@@ -1117,6 +1127,12 @@ impl<'a> Ctx<'a> {
             Size::MinContent => Some(self.intrinsic(b).0 - e.margin_h()),
             Size::MaxContent => Some(self.intrinsic(b).1 - e.margin_h()),
             Size::FitContent => Some(self.fit_content(b, base, e)),
+            Size::Mix(l, share) => {
+                let fills = s.display == Display::Block && s.float == Float::None && !s.is_out_of_flow();
+                let full = if fills { base - e.margin_h() } else { self.fit_content(b, base, e) };
+                let around = if s.border_box { 0.0 } else { e.horizontal() * (1.0 - share) };
+                Some((l.resolve(base) + around + full * share).max(e.horizontal()))
+            }
         }
     }
 
@@ -1245,7 +1261,7 @@ impl<'a> Ctx<'a> {
             // Formatting contexts contain their floats.
             inner.height = inner.height.max(self.floats.borrow().bottom(Clear::Both));
         }
-        let auto_h = inner.height + e.vertical();
+        let mut auto_h = inner.height + e.vertical();
         let lowest = match &b.kind {
             BoxKind::Grid(_) | BoxKind::Flex(_) => {
                 let end = |c: &Child| c.y + c.frag.h + c.frag.style.margin[2].resolve(Some(cw)).unwrap_or(0.0);
@@ -1253,6 +1269,11 @@ impl<'a> Ctx<'a> {
             }
             _ => inner.height,
         };
+        if let Size::Mix(l, share) = &s.height {
+            // On its way from or to the automatic height.
+            let around = if s.border_box { 0.0 } else { e.vertical() * (1.0 - share) };
+            auto_h = (l.resolve(space.height.unwrap_or(0.0)) + around + auto_h * share).max(e.vertical());
+        }
         let h = match space.forced_h {
             Some(h) => h.max(e.vertical()),
             None => {

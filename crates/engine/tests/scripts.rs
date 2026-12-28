@@ -1042,3 +1042,13 @@ fn anchors() {
 fn nested_rules() {
     compare("nested_rules");
 }
+
+#[test]
+fn auto_sizes() {
+    compare("auto_sizes");
+}
+
+#[test]
+fn snapping() {
+    compare("snapping");
+}

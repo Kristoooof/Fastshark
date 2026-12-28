@@ -23,7 +23,7 @@ const NAMES: &str = "align-content align-items align-self all animation animatio
 animation-range animation-range-end animation-range-start animation-timeline scroll-timeline scroll-timeline-axis \
 scroll-timeline-name view-timeline view-timeline-axis view-timeline-inset view-timeline-name \
 animation-duration animation-fill-mode animation-iteration-count animation-name animation-play-state \
-anchor-name anchor-scope position-anchor position-area position-try position-try-fallbacks position-try-order \
+anchor-name anchor-scope field-sizing interpolate-size position-anchor position-area position-try position-try-fallbacks position-try-order \
 position-visibility animation-timing-function appearance aspect-ratio backdrop-filter backface-visibility background \
 background-attachment background-blend-mode background-clip background-color background-image background-origin \
 background-position background-position-x background-position-y background-repeat background-size block-size border \
@@ -615,6 +615,7 @@ fn size(s: &Size, none: &str) -> String {
         Size::MinContent => "min-content".into(),
         Size::MaxContent => "max-content".into(),
         Size::FitContent => "fit-content".into(),
+        Size::Mix(..) => "auto".into(),
     }
 }
 

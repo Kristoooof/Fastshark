@@ -677,6 +677,21 @@ A Shortsok azért mennek hibátlanul, mert rövidebbek annál a kb. 60 másodper
 - **Folyamok**: `canvas.captureStream`, `createMediaStreamDestination`/`Source`, `video.srcObject`. Kamera és mikrofon nincs.
 - **`ImageDecoder`**: képek kockánként a szkripteknek.
 
+### 9/w. Görgetéshez kötött mozgás, horgonyzás, beállás – 0.17.0
+- **Görgetéshez kötött animációk** (`css/timeline.rs`, `motion.rs`): `animation-timeline`, `scroll()`, `view()`, elnevezett idővonalak,
+  `animation-range`; szkriptből `ScrollTimeline` és `ViewTimeline`.
+- **Horgonyzott elhelyezés** (`css/anchor.rs`, `layout/anchor.rs`): `anchor-name`, `anchor()`, `anchor-size()`, `position-area`,
+  `@position-try` és az átfordulások. Ettől kerülnek a felugró menük és buborékok a gombjuk mellé. Ha a horgony görgethető részben van,
+  görgetéskor újra elrendezzük. A megjegyzett jó hely az utolsó kirajzolt képé, ahogy a Chromiumban.
+- **Beállás** (`layout/snap.rs`): `scroll-snap` egérrel, billentyűkkel és szkriptből; új elrendezés után is ugyanazon az elemen marad.
+- **Méretek**: `interpolate-size` (mozgás `height: auto`-ig), `field-sizing: content` (a mező a szövegével nő), `place-self` a helyhez
+  kötött dobozokon.
+- **Szabályok a szkripteknek**: deklarációk az egymásba ágyazott szabályok között (`CSSNestedDeclarations`), `@position-try`,
+  `@font-feature-values`, `@font-palette-values`, `@view-transition` (az utóbbi három még nem változtat a képen).
+- **Lapváltás**: `pagereveal` és `pageswap`.
+- **Nagy árnyékok**: a `box-shadow: 0 0 0 9999px` lekerekített saroknál 3,5 mp helyett 40 ms, és nem foglal több száz MB-ot. Egy
+  véletlenszerűen elrontott oldal vezetett rá.
+
 ### 9/j. Szkriptek gyorsítása: legfeljebb a Chromium idejének 1,5-szerese – folyamatban
 
 A felhasználó ötletei nyomán, a mostani futtatási munka után:
@@ -708,9 +723,7 @@ Web Audio (`AudioContext`, a gyakori csomópontok), felirat a `<track>` elemből
 **Feltétel:** a Web Audio próbák kimenete megegyezik a Chromiuméval; a felirat a jó pillanatban jelenik meg; a kis ablak a
 lapváltás után is játszik.
 
-### 13. CSS I.: ami a legtöbb oldalon számít – nagyrészt kész (0.12.0)
-Hátravan: `scroll-snap` (az értékeit már értjük, a görgetés még nem áll be hozzájuk).
-
+### 13. CSS I.: ami a legtöbb oldalon számít – kész (0.17.0)
 Egymásba ágyazott szabályok (`&`), `@container`, `@scope`, `:active`, `outline`, `text-shadow`, `cursor`, `user-select`,
 `mix-blend-mode`, `isolation`, `backdrop-filter`, egy képként áttetsző dobozok, `border-image`, `background-attachment`, `animation-play-state`,
 `scroll-behavior`, `scroll-snap`, vízszintes görgetés. A `CSS.supports` és az elrejtett elemek `getComputedStyle` válasza legyen igaz.
@@ -718,7 +731,7 @@ Egymásba ágyazott szabályok (`&`), `@container`, `@scope`, `:active`, `outlin
 
 ### 14. CSS II.: a ritkábbak – elkezdve (0.12.0)
 Többhasábos szöveg, függőleges írás, `subgrid`, 3D-s `transform`, `::first-letter`, `::first-line`, `::selection`, `::placeholder`,
-`accent-color`, változtatható betűk, automatikus elválasztás, görgetéshez kötött animáció.
+`accent-color`, változtatható betűk, automatikus elválasztás, görgetéshez kötött animáció ✔, horgonyzás ✔.
 **Feltétel:** mindegyikhez tartozik próbaoldal, amely 1%-on belül egyezik a Chromiummal.
 
 ### 15. Hétköznapi használat I.: űrlapok és lapok – nagyrészt kész (0.12.0)

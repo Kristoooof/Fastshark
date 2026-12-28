@@ -264,7 +264,7 @@ impl<'a> Ctx<'a> {
         let fit = |avail: f32| max.min(avail - e.margin_h()).max(min);
         let own = |v: &Size, avail: f32| match v {
             Size::Len(l) => Some((l.resolve(rw) + if s.border_box { 0.0 } else { e.horizontal() }).max(e.horizontal())),
-            Size::Auto => None,
+            Size::Auto | Size::Mix(..) => None,
             Size::MinContent => Some(min),
             Size::MaxContent => Some(max),
             Size::FitContent => Some(fit(avail)),
