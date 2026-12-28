@@ -98,10 +98,10 @@ pub enum Event {
     },
     /// A sample, `Drain` or `Reset` is dealt with.
     Done,
-    /// Nothing more will come.
-    Failed,
+    /// Nothing more will come, and why.
+    Failed(String),
 }
-wire!(enum Event { Ready { handle, name }, Refused(why), Picture { slot, pts, width, height }, Packet { pts, key, data }, Done, Failed });
+wire!(enum Event { Ready { handle, name }, Refused(why), Picture { slot, pts, width, height }, Packet { pts, key, data }, Done, Failed(why) });
 
 /// What a film is for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -204,8 +204,8 @@ struct State {
     process: Option<Process>,
     started: u32,
     failures: u32,
-    /// Codecs that the machine does not know.
-    unknown: Vec<(u8, bool)>,
+    /// What the machine does not know. It may still know smaller ones.
+    unknown: Vec<What>,
     /// Why the last one was refused.
     why: String,
     films: HashMap<u64, Film>,
@@ -286,7 +286,7 @@ impl Desk {
         };
         if !is_good || f.waiting > MAX_WAITING {
             self.close(&mut s, id);
-            (self.tell)(id, Event::Failed);
+            (self.tell)(id, Event::Failed(String::new()));
             return;
         }
         if let Some(p) = &s.process {
@@ -297,7 +297,11 @@ impl Desk {
     fn open(self: &Arc<Desk>, s: &mut State, id: u64, what: What) -> Option<()> {
         let What { codec, width, height, make } = what;
         self::codec(codec)?;
-        let is_unknown = s.unknown.contains(&(codec, make.is_some()));
+        let is_unknown = s.unknown.iter().any(|u| {
+            u.codec == codec
+                && u.make.is_some() == make.is_some()
+                && u64::from(u.width) * u64::from(u.height) <= u64::from(width) * u64::from(height)
+        });
         if !is_sane(width, height) || s.films.len() >= MAX_FILMS || s.failures >= MAX_FAILURES || is_unknown {
             return None;
         }
@@ -394,7 +398,7 @@ impl Desk {
                     (self.tell)(id, e);
                 } else {
                     self.close(&mut s, id);
-                    (self.tell)(id, Event::Failed);
+                    (self.tell)(id, Event::Failed(String::new()));
                 }
             }
             Event::Packet { .. } if is_made => (self.tell)(id, e),
@@ -403,9 +407,11 @@ impl Desk {
                 f.waiting = f.waiting.saturating_sub(1);
                 (self.tell)(id, e);
             }
-            Event::Refused(_) | Event::Failed => {
-                if let Event::Refused(why) = &e {
-                    let new = (f.what.codec, is_made);
+            Event::Refused(_) | Event::Failed(_) => {
+                if let Event::Failed(why) = &e {
+                    s.why = why.chars().take(200).collect();
+                } else if let Event::Refused(why) = &e {
+                    let new = f.what;
                     s.unknown.push(new);
                     s.why = why.chars().take(200).collect();
                 }
@@ -424,7 +430,7 @@ impl Desk {
         s.process = None;
         s.failures += 1;
         for id in std::mem::take(&mut s.films).into_keys() {
-            (self.tell)(id, Event::Failed);
+            (self.tell)(id, Event::Failed(String::new()));
         }
     }
 }
@@ -763,7 +769,7 @@ pub fn try_out(check: &mut impl FnMut(&str, bool)) -> String {
         match there_and_back(&trial, kind, size, 24) {
             Ok(n) => check(&format!("oda-vissza kódolva is jók ({name})"), n == 24),
             Err(why) => {
-                println!("[--]   {name}: ezen a rendszeren nem próbálható ({why})");
+                println!("[--]   {name}: ezen a rendszeren nem próbálható ({why}: {})", trial.desk.why());
                 // The same without the walls tells whether they are to blame.
                 let free = coding(kind, size, (4_000_000, 30), true).map(|c| c.name());
                 println!("[--]   {name}, elzárás nélkül: kódol: {free:?}");
@@ -846,9 +852,9 @@ pub type Show<'s> = dyn FnMut(i64, u32, u32, Raw) -> bool + 's;
 /// What decodes in there.
 pub trait Backend {
     fn name(&self) -> String;
-    fn push(&mut self, pts: i64, data: &[u8], show: &mut Show) -> Result<(), Broken>;
-    fn drain(&mut self, show: &mut Show) -> Result<(), Broken>;
-    fn reset(&mut self) -> Result<(), Broken>;
+    fn push(&mut self, pts: i64, data: &[u8], show: &mut Show) -> Result<(), String>;
+    fn drain(&mut self, show: &mut Show) -> Result<(), String>;
+    fn reset(&mut self) -> Result<(), String>;
 }
 
 /// Where an encoder leaves its packets: with the time, and whether it is a key.
@@ -857,8 +863,8 @@ pub type Give<'s> = dyn FnMut(i64, bool, Vec<u8>) + 's;
 /// The same for encoders. Pictures are planes without anything between them.
 pub trait Coding {
     fn name(&self) -> String;
-    fn push(&mut self, pts: i64, key: bool, planes: &[u8], give: &mut Give) -> Result<(), Broken>;
-    fn drain(&mut self, give: &mut Give) -> Result<(), Broken>;
+    fn push(&mut self, pts: i64, key: bool, planes: &[u8], give: &mut Give) -> Result<(), String>;
+    fn drain(&mut self, give: &mut Give) -> Result<(), String>;
 }
 
 /// Our own encoder, to try the way.
@@ -869,14 +875,14 @@ impl Coding for OwnCoding {
         "saját".into()
     }
 
-    fn push(&mut self, pts: i64, key: bool, planes: &[u8], give: &mut Give) -> Result<(), Broken> {
+    fn push(&mut self, pts: i64, key: bool, planes: &[u8], give: &mut Give) -> Result<(), String> {
         let (width, height) = self.1;
-        let all = self.0.encode(pts, &Planes { width, height, data: planes.to_vec() }, key)?;
+        let all = self.0.encode(pts, &Planes { width, height, data: planes.to_vec() }, key).map_err(|_| "hiba")?;
         all.into_iter().for_each(|p| give(p.pts, p.key, p.data));
         Ok(())
     }
 
-    fn drain(&mut self, _: &mut Give) -> Result<(), Broken> {
+    fn drain(&mut self, _: &mut Give) -> Result<(), String> {
         Ok(())
     }
 }
@@ -906,7 +912,7 @@ impl Backend for Own {
         "saját".into()
     }
 
-    fn push(&mut self, pts: i64, data: &[u8], show: &mut Show) -> Result<(), Broken> {
+    fn push(&mut self, pts: i64, data: &[u8], show: &mut Show) -> Result<(), String> {
         let s = fastshark_engine::media::Sample {
             track: 0,
             dts: pts,
@@ -915,18 +921,18 @@ impl Backend for Own {
             key: false,
             data: data.to_vec().into(),
         };
-        if let Some(p) = self.0.decode(&s)? {
+        if let Some(p) = self.0.decode(&s).map_err(|_| "hiba")? {
             let planes = p.planes.each_ref().map(|p| &p[..]);
             show(pts, p.width as u32, p.height as u32, Raw::Planes(planes, p.strides));
         }
         Ok(())
     }
 
-    fn drain(&mut self, _: &mut Show) -> Result<(), Broken> {
+    fn drain(&mut self, _: &mut Show) -> Result<(), String> {
         Ok(())
     }
 
-    fn reset(&mut self) -> Result<(), Broken> {
+    fn reset(&mut self) -> Result<(), String> {
         self.0.reset();
         Ok(())
     }
@@ -1051,10 +1057,10 @@ impl Work {
                     b.push(pts, key, &planes, &mut give)
                 }
                 Action::Drain => b.drain(&mut give),
-                _ => Err(Broken),
+                _ => Err("érthetetlen kérés".into()),
             };
-            if r.is_err() {
-                return self.say(Event::Failed);
+            if let Err(why) = r {
+                return self.say(Event::Failed(why));
             }
             self.say(Event::Done);
         }
@@ -1083,10 +1089,13 @@ impl Work {
                     self.free.push(s);
                     continue;
                 }
-                Action::Open { .. } | Action::Make { .. } | Action::Picture { .. } => Err(Broken),
+                Action::Open { .. } | Action::Make { .. } | Action::Picture { .. } => Err("érthetetlen kérés".into()),
             };
-            if r.is_err() || !ok {
-                return self.say(Event::Failed);
+            if let Err(why) = r {
+                return self.say(Event::Failed(why));
+            }
+            if !ok {
+                return self.say(Event::Failed("a kép nem adható át".into()));
             }
             self.say(Event::Done);
         }
@@ -1120,7 +1129,10 @@ pub fn main() -> ExitCode {
                             None => w.run(kind, soft),
                         });
                         if std::panic::catch_unwind(run).is_err() {
-                            let _ = wire::write(&mut *lock(&line), &FromFilm::Said(id, Event::Failed));
+                            let _ = wire::write(
+                                &mut *lock(&line),
+                                &FromFilm::Said(id, Event::Failed("összeomlott".into())),
+                            );
                         }
                     })
                     .is_err()

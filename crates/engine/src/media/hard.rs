@@ -121,11 +121,13 @@ pub fn can_encode(codec: Codec) -> bool {
     remember(&KNOWN, codec, || open(Wish { codec, size: (1280, 720), bits: 2_500_000, pictures: 30 }).is_some())
 }
 
-/// The same for a decoder, with the largest usual pictures.
-pub fn can_decode(codec: Codec) -> bool {
-    static KNOWN: Known = Mutex::new(Vec::new());
+/// The same for a decoder. Older ones only know films up to some size.
+pub fn can_decode(codec: Codec, is_large: bool) -> bool {
+    static USUAL: Known = Mutex::new(Vec::new());
+    static LARGE: Known = Mutex::new(Vec::new());
     let Some(open) = MACHINES.get() else { return false };
-    remember(&KNOWN, codec, || open(codec, (3840, 2160)).is_some())
+    let (known, size) = if is_large { (&LARGE, (3840, 2160)) } else { (&USUAL, (1920, 1080)) };
+    remember(known, codec, || open(codec, size).is_some())
 }
 
 type Known = Mutex<Vec<(Codec, bool)>>;

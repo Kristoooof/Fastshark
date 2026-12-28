@@ -5,7 +5,7 @@
 //! films alone: some editions of Windows do not have them.
 
 use crate::film::{Backend, Coding, Give, Raw, Show};
-use fastshark_engine::media::{Broken, Codec};
+use fastshark_engine::media::Codec;
 use std::ffi::c_void;
 use std::mem::{ManuallyDrop, transmute};
 use std::ptr::null_mut;
@@ -305,6 +305,8 @@ struct Decoder {
     /// size of the whole.
     seen: [u32; 4],
     whole: (u32, u32),
+    /// As the film itself says. Decoders like to count in blocks of sixteen.
+    wanted: (u32, u32),
     is_wide: bool,
     /// Without it the decoder wants a place for each picture.
     gives_samples: bool,
@@ -355,6 +357,7 @@ impl Decoder {
                 copy: None,
                 seen: [0; 4],
                 whole: (w, h),
+                wanted: (w, h),
                 is_wide: false,
                 gives_samples: false,
                 room: 0,
@@ -393,6 +396,11 @@ impl Decoder {
                     }
                     Err(_) => [0, 0, self.whole.0, self.whole.1],
                 };
+                for (own, wanted) in self.seen[2..].iter_mut().zip([self.wanted.0, self.wanted.1]) {
+                    if *own > wanted && *own - wanted < 32 {
+                        *own = wanted;
+                    }
+                }
                 let info = self.transform.GetOutputStreamInfo(0)?;
                 let gives = MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0;
                 self.gives_samples = info.dwFlags & gives as u32 != 0;
@@ -404,14 +412,14 @@ impl Decoder {
     }
 
     /// Everything that is ready.
-    fn pull(&mut self, show: &mut Show) -> std::result::Result<(), Broken> {
+    fn pull(&mut self, show: &mut Show) -> std::result::Result<(), String> {
         let mut changes = 0;
         loop {
             let own = if self.gives_samples {
                 None
             } else {
                 let room = vec![0; self.room.min(64 << 20) as usize];
-                Some(self.api.sample(0, &room).map_err(|_| Broken)?)
+                Some(at("hely", self.api.sample(0, &room))?)
             };
             let mut out = [MFT_OUTPUT_DATA_BUFFER { pSample: ManuallyDrop::new(own), ..Default::default() }];
             let mut status = 0;
@@ -429,24 +437,28 @@ impl Decoder {
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE && changes < 8 => {
                     changes += 1;
-                    self.choose_output().map_err(|_| Broken)?;
+                    at("új kimenet", self.choose_output())?;
                 }
-                Err(_) => return Err(Broken),
+                Err(e) => return at("kép kérése", Err(e)),
             }
         }
     }
 
-    fn hand_over(&mut self, s: &IMFSample, show: &mut Show) -> std::result::Result<(), Broken> {
+    fn hand_over(&mut self, s: &IMFSample, show: &mut Show) -> std::result::Result<(), String> {
         // SAFETY: a sample of the decoder.
         let (pts, buffer) = unsafe { (s.GetSampleTime().unwrap_or(0) / 10, s.GetBufferByIndex(0)) };
-        let buffer = buffer.map_err(|_| Broken)?;
+        let buffer = at("kép", buffer)?;
         let shown = match (buffer.cast::<IMFDXGIBuffer>(), self.card.clone()) {
             (Ok(b), Some(card)) => self.show_card(&card, &b, pts, show),
             _ if self.soft => self.show_memory(s, pts, show),
             // Then our own decoder is as good.
-            _ => return Err(Broken),
+            _ => return Err("a kép nem a videóegységtől jött".into()),
         };
-        if shown.map_err(|_| Broken)? { Ok(()) } else { Err(Broken) }
+        if at("kép olvasása", shown)? {
+            Ok(())
+        } else {
+            Err(format!("a kép mérete: {:?}, {:?}", self.whole, self.seen))
+        }
     }
 
     /// `rows`: of the whole, before the colours begin.
@@ -528,34 +540,34 @@ impl Backend for Decoder {
         self.name.clone()
     }
 
-    fn push(&mut self, pts: i64, data: &[u8], show: &mut Show) -> std::result::Result<(), Broken> {
+    fn push(&mut self, pts: i64, data: &[u8], show: &mut Show) -> std::result::Result<(), String> {
         if data.is_empty() {
             return Ok(());
         }
-        let s = self.api.sample(pts, data).map_err(|_| Broken)?;
+        let s = at("minta", self.api.sample(pts, data))?;
         // SAFETY: a whole sample for the only stream.
         let give = |t: &IMFTransform| unsafe { t.ProcessInput(0, &s, 0) };
         if let Err(e) = give(&self.transform) {
             if e.code() != MF_E_NOTACCEPTING {
-                return Err(Broken);
+                return at("minta átadása", Err(e));
             }
             self.pull(show)?;
-            give(&self.transform).map_err(|_| Broken)?;
+            at("minta átadása", give(&self.transform))?;
         }
         self.pull(show)
     }
 
-    fn drain(&mut self, show: &mut Show) -> std::result::Result<(), Broken> {
+    fn drain(&mut self, show: &mut Show) -> std::result::Result<(), String> {
         // SAFETY: messages without data.
-        unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }.map_err(|_| Broken)?;
+        at("vége", unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) })?;
         self.pull(show)?;
         // SAFETY: as above.
-        unsafe { self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) }.map_err(|_| Broken)
+        at("újrakezdés", unsafe { self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) })
     }
 
-    fn reset(&mut self) -> std::result::Result<(), Broken> {
+    fn reset(&mut self) -> std::result::Result<(), String> {
         // SAFETY: a message without data.
-        unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) }.map_err(|_| Broken)
+        at("ürítés", unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) })
     }
 }
 
@@ -684,13 +696,13 @@ impl Encoder {
     }
 
     /// One packet, if there is any.
-    fn take(&mut self, give: &mut Give) -> std::result::Result<bool, Broken> {
+    fn take(&mut self, give: &mut Give) -> std::result::Result<bool, String> {
         for _ in 0..4 {
             let own = if self.gives_samples {
                 None
             } else {
                 let room = vec![0; self.room.min(64 << 20) as usize];
-                Some(self.api.sample(0, &room).map_err(|_| Broken)?)
+                Some(at("hely", self.api.sample(0, &room))?)
             };
             let mut out = [MFT_OUTPUT_DATA_BUFFER { pSample: ManuallyDrop::new(own), ..Default::default() }];
             let mut status = 0;
@@ -702,7 +714,7 @@ impl Encoder {
             match r {
                 Ok(()) => {
                     if let Some(s) = sample {
-                        let (pts, key, data) = read(&s).map_err(|_| Broken)?;
+                        let (pts, key, data) = at("csomag", read(&s))?;
                         give(pts, key, data);
                     }
                     return Ok(true);
@@ -712,14 +724,14 @@ impl Encoder {
                     // It only wants to say more about the same thing.
                     // SAFETY: gives back what it has offered.
                     unsafe {
-                        let t = self.transform.GetOutputAvailableType(0, 0).map_err(|_| Broken)?;
-                        self.transform.SetOutputType(0, &t, 0).map_err(|_| Broken)?;
+                        let t = self.transform.GetOutputAvailableType(0, 0);
+                        at("új kimenet", t.and_then(|t| self.transform.SetOutputType(0, &t, 0)))?;
                     }
                 }
-                Err(_) => return Err(Broken),
+                Err(e) => return at("csomag kérése", Err(e)),
             }
         }
-        Err(Broken)
+        Err("csomag helyett csak változás jön".into())
     }
 
     /// Deals with what it says, until `done` says so. Without `wait` only with
@@ -729,22 +741,22 @@ impl Encoder {
         wait: bool,
         give: &mut Give,
         done: impl Fn(&Encoder, MF_EVENT_TYPE) -> bool,
-    ) -> std::result::Result<(), Broken> {
+    ) -> std::result::Result<(), String> {
         let Some(events) = self.events.clone() else { return Ok(()) };
         loop {
             let how = if wait { Default::default() } else { MF_EVENT_FLAG_NO_WAIT };
             // SAFETY: asks for the next event and for what it is.
             let kind = match unsafe { events.GetEvent(how) } {
-                Ok(e) => MF_EVENT_TYPE(unsafe { e.GetType() }.map_err(|_| Broken)? as i32),
+                Ok(e) => MF_EVENT_TYPE(at("esemény", unsafe { e.GetType() })? as i32),
                 Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
-                Err(_) => return Err(Broken),
+                Err(e) => return at("esemény", Err(e)),
             };
             if kind == METransformNeedInput {
                 self.wanted += 1;
             } else if kind == METransformHaveOutput {
                 self.take(give)?;
             } else if kind == MEError {
-                return Err(Broken);
+                return Err("a kódoló hibát jelez".into());
             }
             if done(self, kind) {
                 return Ok(());
@@ -773,10 +785,10 @@ impl Coding for Encoder {
         self.name.clone()
     }
 
-    fn push(&mut self, pts: i64, key: bool, planes: &[u8], give: &mut Give) -> std::result::Result<(), Broken> {
+    fn push(&mut self, pts: i64, key: bool, planes: &[u8], give: &mut Give) -> std::result::Result<(), String> {
         let (w, h) = self.size;
-        let (bright, colors) = planes.split_at_checked(w * h).ok_or(Broken)?;
-        let (us, vs) = colors.split_at_checked(w * h / 4).ok_or(Broken)?;
+        let (bright, colors) = planes.split_at_checked(w * h).ok_or("csonka kép")?;
+        let (us, vs) = colors.split_at_checked(w * h / 4).ok_or("csonka kép")?;
         self.pairs.clear();
         self.pairs.extend_from_slice(bright);
         self.pairs.extend(us.iter().zip(vs).flat_map(|(u, v)| [*u, *v]));
@@ -788,10 +800,10 @@ impl Coding for Encoder {
             // few seconds anyway.
             let _ = unsafe { s.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32)) };
         }
-        let s = self.api.sample(pts, &self.pairs).map_err(|_| Broken)?;
+        let s = at("minta", self.api.sample(pts, &self.pairs))?;
         // SAFETY: a whole picture for the only stream.
         let r = unsafe { s.SetSampleDuration(self.length).and_then(|()| self.transform.ProcessInput(0, &s, 0)) };
-        r.map_err(|_| Broken)?;
+        at("kép átadása", r)?;
         if self.events.is_some() {
             self.wanted -= 1;
             return self.listen(false, give, |_, _| false);
@@ -800,9 +812,9 @@ impl Coding for Encoder {
         Ok(())
     }
 
-    fn drain(&mut self, give: &mut Give) -> std::result::Result<(), Broken> {
+    fn drain(&mut self, give: &mut Give) -> std::result::Result<(), String> {
         // SAFETY: messages without data.
-        let tell = |t: &IMFTransform, m| unsafe { t.ProcessMessage(m, 0) }.map_err(|_| Broken);
+        let tell = |t: &IMFTransform, m| at("vége", unsafe { t.ProcessMessage(m, 0) });
         tell(&self.transform, MFT_MESSAGE_NOTIFY_END_OF_STREAM)?;
         tell(&self.transform, MFT_MESSAGE_COMMAND_DRAIN)?;
         if self.events.is_some() {

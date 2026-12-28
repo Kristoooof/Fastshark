@@ -446,6 +446,8 @@ const MAX_PIXELS: f64 = 1920.0 * 1080.0 * 62.0;
 /// `probably`.
 /// What the graphics card can take apart, if it knows the codec.
 const MOST_PIXELS: f64 = 4096.0 * 2304.0 * 60.0;
+/// In one picture, with some room for how codecs round.
+const USUAL_PIXELS: f64 = 1920.0 * 1088.0;
 
 /// The kind of pictures that a type speaks of.
 fn hard_codec(mime: &str) -> Option<Codec> {
@@ -458,9 +460,11 @@ fn hard_codec(mime: &str) -> Option<Codec> {
     }
 }
 
-/// Whether the graphics card takes films of this type apart.
+/// `(type, pixels)`: whether the machine has a part that takes such films
+/// apart.
 fn is_hard(vm: &mut Vm, c: Call) -> Res {
-    Ok(Value::Bool(hard_codec(&arg_text(vm, c, 0)?).is_some_and(hard::can_decode)))
+    let is_large = number(vm, c, 1) > USUAL_PIXELS;
+    Ok(Value::Bool(hard_codec(&arg_text(vm, c, 0)?).is_some_and(|c| hard::can_decode(c, is_large))))
 }
 
 pub fn can_play(mime: &str) -> &'static str {
@@ -478,7 +482,8 @@ pub fn can_play(mime: &str) -> &'static str {
     if many > MOST_PIXELS || width > 4096.0 || height > 4096.0 || rate > 120.0 {
         return "";
     }
-    if many > MAX_PIXELS && !hard_codec(mime).is_some_and(hard::can_decode) {
+    let is_large = width * height > USUAL_PIXELS;
+    if many > MAX_PIXELS && !hard_codec(mime).is_some_and(|c| hard::can_decode(c, is_large)) {
         return "";
     }
     let eotf = mime.split(';').filter_map(|p| p.split_once('=')).find(|(n, _)| n.trim().eq_ignore_ascii_case("eotf"));
@@ -605,7 +610,7 @@ pub const NATIVES: &[(&str, u32, Native)] = &[
     ("feedFull", 3, feed_full),
     ("feedStarted", 2, feed_started),
     ("canPlay", 1, can),
-    ("isHard", 1, is_hard),
+    ("isHard", 2, is_hard),
     ("active", 0, active),
     ("activeNow", 0, active_now),
     ("acting", 0, acting),
