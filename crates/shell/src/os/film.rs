@@ -11,6 +11,7 @@ use std::ffi::c_void;
 use std::mem::{ManuallyDrop, transmute};
 use std::ptr::null_mut;
 use std::rc::Rc;
+use std::sync::{Mutex, PoisonError};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -647,15 +648,62 @@ pub fn encoder(
     let (api, sub) = (ready()?, format_of(kind).ok_or("ismeretlen")?);
     let mut why = Vec::new();
     for (a, card) in encoders(&api, sub, &cards(&api).0, soft) {
-        match Encoder::new(api, &a, card, sub, size, how) {
+        let name = title(&a);
+        let first = trust(api, &a, card.clone(), kind, &name);
+        match first.and_then(|()| Encoder::new(api, &a, card, sub, size, how)) {
             Ok(e) => return Ok(Box::new(e)),
-            Err(e) => why.push(format!("{}: nem indul, {e}", title(&a))),
+            Err(e) => why.push(format!("{name}: {e}")),
         }
         // SAFETY: nobody uses it any more; the next try gets a new one.
         let _ = unsafe { a.ShutdownObject() };
     }
     why.dedup();
     Err(if why.is_empty() { "nincs hozzá kódoló".into() } else { why.join("; ") })
+}
+
+/// Lets an encoder make a few pictures, once in each process, before anybody
+/// relies on it.
+fn trust(
+    api: Api,
+    a: &IMFActivate,
+    card: Option<Rc<Card>>,
+    kind: Codec,
+    name: &str,
+) -> std::result::Result<(), String> {
+    static TRIED: Mutex<Vec<(String, std::result::Result<(), String>)>> = Mutex::new(Vec::new());
+    let mut tried = TRIED.lock().unwrap_or_else(PoisonError::into_inner);
+    let name = format!("{name}, {}", card.as_ref().map_or("", |c| &c.name));
+    if let Some(known) = tried.iter().find(|t| t.0 == name) {
+        return known.1.clone();
+    }
+    let new = make_some(api, a, card, kind, (640, 368), 8).map(drop);
+    // SAFETY: nobody uses it any more; the next one is a new one.
+    let _ = unsafe { a.ShutdownObject() };
+    tried.push((name, new.clone()));
+    new
+}
+
+/// Makes a film of so many pictures and looks at it. Milliseconds for each.
+fn make_some(
+    api: Api,
+    a: &IMFActivate,
+    card: Option<Rc<Card>>,
+    kind: Codec,
+    size: (u32, u32),
+    count: usize,
+) -> std::result::Result<f64, String> {
+    let sub = format_of(kind).ok_or("ismeretlen")?;
+    let mut e = Encoder::new(api, a, card, sub, size, (8_000_000, 30))?;
+    let film: Vec<_> = (0..count).map(|i| crate::film::picture(size, i).data).collect();
+    let (start, mut packets) = (std::time::Instant::now(), Vec::new());
+    let mut give = |pts, _, data: Vec<u8>| packets.push((pts, data));
+    for (i, p) in film.iter().enumerate() {
+        e.push(i as i64 * 1000, i == 0, p, &mut give).map_err(|e| format!("{i}. kép: {e}"))?;
+    }
+    e.drain(&mut give)?;
+    let each = start.elapsed().as_secs_f64() * 1000.0 / count as f64;
+    crate::film::is_well_made(kind, &packets, size, count)?;
+    Ok(each)
 }
 
 /// All that could do it, each with the card it belongs to.
@@ -717,18 +765,11 @@ pub fn report(all: bool) -> Vec<String> {
         }
         for (a, card) in found {
             let with = card.as_ref().map_or("kártya nélkül".into(), |c| c.name.clone());
-            let size = (1920, 1080);
-            let r = Encoder::new(api, &a, card, sub, size, (8_000_000, 30)).and_then(|mut e| {
-                let (start, mut packets, mut bytes) = (std::time::Instant::now(), 0, 0);
-                let mut give = |_, _, data: Vec<u8>| (packets, bytes) = (packets + 1, bytes + data.len());
-                for i in 0..30 {
-                    e.push(i * 33_333, i == 0, &crate::film::picture(size, i as usize).data, &mut give)?;
-                }
-                e.drain(&mut give)?;
-                let each = start.elapsed().as_secs_f64() * 1000.0 / 30.0;
-                Ok(format!("30 képből {packets} csomag, {bytes} bájt, {each:.1} ms képenként"))
-            });
-            out.push(format!("{name} kódoló, {}, {with}: {}", title(&a), r.unwrap_or_else(|e| e)));
+            let said = match make_some(api, &a, card, kind, (1920, 1080), 60) {
+                Ok(each) => format!("jó, 1080p: {each:.1} ms képenként"),
+                Err(e) => e,
+            };
+            out.push(format!("{name} kódoló, {}, {with}: {said}", title(&a)));
             // SAFETY: nobody uses it any more.
             let _ = unsafe { a.ShutdownObject() };
         }
@@ -856,6 +897,10 @@ impl Encoder {
                     unsafe {
                         let t = self.transform.GetOutputAvailableType(0, 0);
                         at("új kimenet", t.and_then(|t| self.transform.SetOutputType(0, &t, 0)))?;
+                    }
+                    // Then it says once more that it has something.
+                    if self.events.is_some() {
+                        return Ok(false);
                     }
                 }
                 Err(e) => return at("csomag kérése", Err(e)),

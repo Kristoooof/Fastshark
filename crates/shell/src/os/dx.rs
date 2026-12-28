@@ -3,14 +3,16 @@
 
 use super::film::{Card, at, code, nothing};
 use crate::dx::{self, Form, Front, Job, Step};
-use crate::film::{Backend, Show};
+use crate::film::{Backend, Raw, Show};
 use fastshark_engine::media::Codec;
+use std::collections::VecDeque;
 use std::ptr::null_mut;
 use std::rc::Rc;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 use windows::core::{GUID, HRESULT, Interface, Result};
 
 /// The driver is still at work on the pictures before.
@@ -40,8 +42,13 @@ struct Made {
     /// All places, one behind the other, and how the decoder reaches each.
     places: ID3D11Texture2D,
     views: Vec<ID3D11VideoDecoderOutputView>,
-    /// Where the processor can read one of them.
-    copy: ID3D11Texture2D,
+    /// Where the processor can read them. While it reads one, the machine is
+    /// at work on the next.
+    copies: [ID3D11Texture2D; 2],
+    /// Those that are on their way there, with the time and what is seen.
+    waiting: VecDeque<(usize, i64, [u32; 4])>,
+    /// Which one is next.
+    next: usize,
     rows: u32,
 }
 
@@ -79,24 +86,23 @@ pub fn measure(card: &Rc<Card>, size: (u32, u32)) -> String {
         let film = crate::film::film(size, COUNT).ok_or("nincs próbafilm")?;
         let mut d = Direct::open(card.clone(), Codec::Vp9, true)?;
         let mut memory = crate::os::Memory::both(crate::film::shared_size(size.0, size.1)).ok_or("nincs memória")?;
-        let (mut seen, mut copying) = (0, Duration::ZERO);
-        let mut start = Instant::now();
-        for (i, s) in film.iter().enumerate() {
-            // The first ones only make everything ready.
-            if i == 4 {
-                (seen, copying, start) = (0, Duration::ZERO, Instant::now());
-            }
-            d.push(i as i64, s, &mut |_, w, h, raw| {
+        // The first time only makes everything ready.
+        let mut round = |times: usize| -> Said<(Duration, Duration)> {
+            let (mut seen, mut copying, start) = (0, Duration::ZERO, Instant::now());
+            let mut keep = |_, w, h, raw: Raw| {
                 let from = Instant::now();
-                seen += 1;
                 let ok = crate::film::write_down(&mut memory, 0, w, h, &raw).is_some();
-                copying += from.elapsed();
+                (seen, copying) = (seen + 1, copying + from.elapsed());
                 ok
-            })?;
-        }
-        let each = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(seen.max(1));
-        let all = start.elapsed();
-        Ok(format!("{:.1} ms képenként, ebből másolás {:.1} ms", each(all), each(copying)))
+            };
+            film.iter().cycle().take(COUNT * times).try_for_each(|s| d.push(0, s, &mut keep))?;
+            d.drain(&mut keep)?;
+            Ok((start.elapsed() / seen.max(1), copying / seen.max(1)))
+        };
+        round(1)?;
+        let (all, copying) = round(5)?;
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        Ok(format!("{:.1} ms képenként, ebből másolás {:.1} ms", ms(all), ms(copying)))
     };
     go().unwrap_or_else(|e| e)
 }
@@ -181,7 +187,7 @@ impl Direct {
         // SAFETY: valid descriptions, and places for the results.
         unsafe {
             let decoder = self.device.CreateVideoDecoder(&about, &config)?;
-            let (mut places, mut copy) = (None, None);
+            let mut places = None;
             self.card.device.CreateTexture2D(&place, None, Some(&mut places))?;
             let places = places.ok_or_else(nothing)?;
             let mut views = Vec::new();
@@ -199,8 +205,13 @@ impl Direct {
             place.Usage = D3D11_USAGE_STAGING;
             place.BindFlags = 0;
             place.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            self.card.device.CreateTexture2D(&place, None, Some(&mut copy))?;
-            Ok(Made { form, decoder, places, views, copy: copy.ok_or_else(nothing)?, rows: h })
+            let copy = || {
+                let mut copy = None;
+                self.card.device.CreateTexture2D(&place, None, Some(&mut copy))?;
+                copy.ok_or_else(nothing)
+            };
+            let copies = [copy()?, copy()?];
+            Ok(Made { form, decoder, places, views, copies, waiting: VecDeque::new(), next: 0, rows: h })
         }
     }
 
@@ -274,22 +285,48 @@ impl Direct {
         done.and(at("befejezés", end))
     }
 
-    fn show(&self, place: u8, pts: i64, [left, top, w, h]: [u32; 4], show: &mut Show) -> Said<()> {
-        let m = self.made.as_ref().ok_or("hiányzó méret")?;
+    /// Sends a picture on its way to the processor.
+    fn show(&mut self, place: u8, pts: i64, seen: [u32; 4], show: &mut Show) -> Said<()> {
+        while self.made.as_ref().is_some_and(|m| m.waiting.len() == m.copies.len()) {
+            self.read(true, show)?;
+        }
+        let m = self.made.as_mut().ok_or("hiányzó méret")?;
+        // SAFETY: two textures of the same form.
+        unsafe {
+            let to = &m.copies[m.next];
+            self.card.context.CopySubresourceRegion(to, 0, 0, 0, 0, &m.places, place.into(), None);
+            // Begins at once, and not only when somebody waits for it.
+            self.card.context.Flush();
+        }
+        m.waiting.push_back((m.next, pts, seen));
+        m.next = (m.next + 1) % m.copies.len();
+        Ok(())
+    }
+
+    /// Hands over the first picture that is on its way. `false` if there is
+    /// none, or without `wait` if it has not arrived.
+    fn read(&mut self, wait: bool, show: &mut Show) -> Said<bool> {
+        let Some(m) = &mut self.made else { return Ok(false) };
+        let Some((at_copy, pts, seen)) = m.waiting.front().copied() else { return Ok(false) };
+        let copy = &m.copies[at_copy];
+        let flags = if wait { 0 } else { D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32 };
         // SAFETY: the mapped memory has as many rows as the format says and is
         // only read before it is given back.
         let ok = unsafe {
             let context = &self.card.context;
-            context.CopySubresourceRegion(&m.copy, 0, 0, 0, 0, &m.places, place.into(), None);
             let mut to = D3D11_MAPPED_SUBRESOURCE::default();
-            at("kép olvasása", context.Map(&m.copy, 0, D3D11_MAP_READ, 0, Some(&mut to)))?;
+            match context.Map(copy, 0, D3D11_MAP_READ, flags, Some(&mut to)) {
+                Err(e) if !wait && e.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(false),
+                r => at("kép olvasása", r)?,
+            }
             let (stride, rows) = (to.RowPitch as usize, m.rows as usize);
             let all = std::slice::from_raw_parts(to.pData.cast::<u8>().cast_const(), stride * (rows + rows / 2));
-            let ok = dx::give(all, stride, rows, [left, top, w, h], m.form.is_deep, pts, show);
-            context.Unmap(&m.copy, 0);
+            let ok = dx::give(all, stride, rows, seen, m.form.is_deep, pts, show);
+            context.Unmap(copy, 0);
             ok
         };
-        if ok { Ok(()) } else { Err(format!("a kép mérete: {:?}, {w}x{h}", m.form)) }
+        m.waiting.pop_front();
+        if ok { Ok(true) } else { Err(format!("a kép mérete: {:?}, {seen:?}", m.form)) }
     }
 
     fn go(&mut self, steps: Vec<Step>, show: &mut Show) -> Said<()> {
@@ -298,6 +335,7 @@ impl Direct {
             match s {
                 Step::Form(f) => {
                     self.trust(f.is_deep)?;
+                    self.settle(show)?;
                     self.made = None;
                     self.made = Some(self.make(f).map_err(|e| format!("{f:?}: {}", code(&e)))?);
                 }
@@ -316,16 +354,27 @@ impl Backend for Direct {
 
     fn push(&mut self, pts: i64, data: &[u8], show: &mut Show) -> Said<()> {
         let steps = self.front.feed(pts, data)?;
-        self.go(steps, show)
+        self.go(steps, show)?;
+        while self.read(false, show)? {}
+        Ok(())
+    }
+
+    fn settle(&mut self, show: &mut Show) -> Said<()> {
+        while self.read(true, show)? {}
+        Ok(())
     }
 
     fn drain(&mut self, show: &mut Show) -> Said<()> {
         let steps = self.front.finish();
-        self.go(steps, show)
+        self.go(steps, show)?;
+        self.settle(show)
     }
 
     fn reset(&mut self) -> Said<()> {
         self.front.reset();
+        if let Some(m) = &mut self.made {
+            m.waiting.clear();
+        }
         Ok(())
     }
 }

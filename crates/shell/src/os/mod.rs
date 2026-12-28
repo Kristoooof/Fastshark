@@ -75,9 +75,6 @@ pub fn film_encoder(
     }
 }
 
-/// The weakest walls that a site may cause.
-pub const LAST_WALL: u8 = if cfg!(windows) { 2 } else { 0 };
-
 /// What a process is started for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {

@@ -203,8 +203,8 @@ struct Film {
 
 struct Process {
     number: u32,
-    /// See [`Role::Maker`].
-    wall: u8,
+    /// Which of [`TRIES`].
+    way: u8,
     /// Who does the work, for the page about memory.
     name: String,
     child: os::Child,
@@ -226,8 +226,15 @@ struct State {
     ends: u64,
 }
 
-/// Behind which walls films could be made the last time.
-static WALL: AtomicU8 = AtomicU8::new(0);
+/// Ways to make a film, the best one first: behind which walls (see
+/// [`Role::Maker`]), and whether Windows may do it without a card.
+#[cfg(windows)]
+const TRIES: [(u8, bool); 4] = [(0, false), (1, false), (2, false), (0, true)];
+#[cfg(not(windows))]
+const TRIES: [(u8, bool); 1] = [(0, false)];
+
+/// The one that worked the last time.
+static WAY: AtomicU8 = AtomicU8::new(0);
 
 /// The films of one site.
 pub struct Desk {
@@ -323,8 +330,8 @@ impl Desk {
         let memory = os::Memory::both(slot_size(width, height) * SLOTS)?;
         s.films.insert(id, Film { what, memory, waiting: 0, full: [false; SLOTS], is_ready: false });
         let done = if make.is_some() {
-            let wall = s.processes[1].as_ref().map_or(WALL.load(Ordering::Relaxed), |p| p.wall);
-            (wall..=os::LAST_WALL).any(|w| self.hand_over(s, id, w).is_some())
+            let way = s.processes[1].as_ref().map_or(WAY.load(Ordering::Relaxed), |p| p.way);
+            (way..TRIES.len() as u8).any(|w| self.hand_over(s, id, w).is_some())
         } else {
             let done = self.hand_over(s, id, 0).is_some();
             s.failures += u32::from(!done);
@@ -336,27 +343,28 @@ impl Desk {
         done.then_some(())
     }
 
-    /// Gives a film to the process behind these walls.
-    fn hand_over(self: &Arc<Desk>, s: &mut State, id: u64, wall: u8) -> Option<()> {
+    /// Gives a film to the process that is for it.
+    fn hand_over(self: &Arc<Desk>, s: &mut State, id: u64, way: u8) -> Option<()> {
         let film = s.films.get(&id)?;
         let (what, is_made) = (film.what, film.what.make.is_some());
         let place = &mut s.processes[usize::from(is_made)];
-        if place.as_ref().is_none_or(|p| p.wall != wall) {
+        let (wall, soft) = *TRIES.get(usize::from(way))?;
+        if place.as_ref().is_none_or(|p| p.way != way) {
             s.started += 1;
             *place = None;
-            *place = self.start(s.started, if is_made { Role::Maker(wall) } else { Role::Film }, wall);
+            *place = self.start(s.started, if is_made { Role::Maker(wall) } else { Role::Film }, way);
         }
         let p = place.as_ref()?;
         let handle = p.child.share(&film.memory)?;
-        p.out.send(ToFilm::Open { id, what, soft: self.soft, handle }).ok()
+        p.out.send(ToFilm::Open { id, what, soft: self.soft || soft, handle }).ok()
     }
 
-    /// Tries to make a film behind walls that let a driver see a little more.
+    /// Tries to make a film in the next way.
     fn give_way(self: &Arc<Desk>, s: &mut State, id: u64) -> bool {
-        let Some(wall) = s.processes[1].as_ref().map(|p| p.wall) else { return false };
+        let Some(way) = s.processes[1].as_ref().map(|p| p.way) else { return false };
         // Others that are made there already would end.
         let is_alone = s.films.iter().all(|(i, f)| *i == id || f.what.make.is_none());
-        is_alone && (wall + 1..=os::LAST_WALL).any(|w| self.hand_over(s, id, w).is_some())
+        is_alone && (way + 1..TRIES.len() as u8).any(|w| self.hand_over(s, id, w).is_some())
     }
 
     fn close(self: &Arc<Desk>, s: &mut State, id: u64) {
@@ -381,7 +389,7 @@ impl Desk {
         let _ = std::thread::Builder::new().name("film-rest".into()).stack_size(64 << 10).spawn(wait);
     }
 
-    fn start(self: &Arc<Desk>, number: u32, role: Role, wall: u8) -> Option<Process> {
+    fn start(self: &Arc<Desk>, number: u32, role: Role, way: u8) -> Option<Process> {
         let program = crate::sites::program().ok()?;
         let (child, from, mut to) = os::spawn(&program, role)
             .inspect_err(|e| eprintln!("fastshark: a videók folyamata nem indítható el: {e}"))
@@ -413,7 +421,7 @@ impl Desk {
             }
         };
         thread("film-in").spawn(read).ok()?;
-        Some(Process { number, wall, name: String::new(), child, out })
+        Some(Process { number, way, name: String::new(), child, out })
     }
 
     /// Whether the walls around the process hold.
@@ -433,7 +441,7 @@ impl Desk {
                 p.name = name.chars().filter(|c| !c.is_control()).take(80).collect();
                 f.is_ready = true;
                 if is_made {
-                    WALL.store(p.wall, Ordering::Relaxed);
+                    WAY.store(p.way, Ordering::Relaxed);
                 }
             }
             Event::Picture { slot, width, height, .. } => {
@@ -759,6 +767,34 @@ fn are_right(all: &[(i64, Picture)], size: (u32, u32)) -> usize {
     all.iter().enumerate().filter(is_right).count()
 }
 
+/// Whether our own decoder sees in the packets of an encoder what went into it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_well_made(kind: Codec, packets: &[(i64, Vec<u8>)], size: (u32, u32), count: usize) -> Result<(), String> {
+    if packets.len() != count {
+        return Err(format!("{count} képből {} csomag lett", packets.len()));
+    }
+    // Only this one can be made and checked with what is here.
+    if kind != Codec::H264 {
+        return Ok(());
+    }
+    let mut d = None;
+    let mut seen = Vec::new();
+    for (pts, data) in packets {
+        let (data, setup) = hard::from_marks(data);
+        if d.is_none() && !setup.is_empty() {
+            let (setup, colors) = (setup.into(), Default::default());
+            let t = fastshark_engine::media::Track { id: 0, codec: kind, setup, size, shown: size, colors };
+            d = fastshark_engine::media::codec::VideoDecoder::new(&t).ok();
+        }
+        let (pts, key) = (*pts, seen.is_empty());
+        let s = fastshark_engine::media::Sample { track: 0, dts: pts, pts, duration: 0, key, data: data.into() };
+        let p = d.as_mut().ok_or("a kódolt film eleje hiányzik")?.decode(&s);
+        seen.extend(p.map_err(|_| "a kódolt film hibás")?.map(|p| (pts, p)));
+    }
+    let right = are_right(&seen, size);
+    if right == count { Ok(()) } else { Err(format!("{count} képből {right} jó")) }
+}
+
 /// Makes a film and takes it apart again. The pictures that are right, or
 /// where it ended.
 fn there_and_back(trial: &Trial, kind: Codec, size: (u32, u32), count: usize) -> Result<usize, String> {
@@ -835,9 +871,9 @@ pub fn try_out(check: &mut impl FnMut(&str, bool)) -> String {
         match there_and_back(&trial, kind, size, 24) {
             Ok(n) => check(&format!("oda-vissza kódolva is jók ({name})"), n == 24),
             Err(why) => {
-                let (took, walls) = (start.elapsed().as_millis(), WALL.load(Ordering::Relaxed));
+                let (took, way) = (start.elapsed().as_millis(), WAY.load(Ordering::Relaxed));
                 println!(
-                    "[--]   {name}: ezen a rendszeren nem próbálható ({why}: {}), {took} ms, {walls}. fal",
+                    "[--]   {name}: ezen a rendszeren nem próbálható ({why}: {}), {took} ms, {way}. módon",
                     trial.desk.why()
                 );
                 // The same without the walls tells whether they are to blame.
@@ -877,16 +913,31 @@ pub fn what_it_can() -> String {
         said.push(match line {
             None => format!("{codec} lejátszása: nem ({})", trial.desk.why()),
             Some(mut r) => {
-                let samples = if kind == Codec::Vp9 { film(size, 30).unwrap_or_default() } else { Vec::new() };
-                let (start, mut out) = (std::time::Instant::now(), Vec::new());
-                let ok = samples.iter().zip(0..).all(|(s, i)| r.decode(i, s.clone(), &mut out).is_ok());
-                if ok && r.finish(&mut out).is_ok() && !out.is_empty() {
-                    let each = start.elapsed().as_secs_f64() * 1000.0 / out.len() as f64;
-                    format!("{codec} lejátszása: igen (1080p: {each:.1} ms képenként)")
-                } else if samples.is_empty() {
-                    format!("{codec} lejátszása: igen")
+                let speed = |r: &mut Remote, size| {
+                    let samples = film(size, 20)?;
+                    let (mut start, mut out, mut count) = (std::time::Instant::now(), Vec::new(), 0);
+                    for round in 0..6 {
+                        // The first time only makes everything ready.
+                        if round == 1 {
+                            (count, start) = (0, std::time::Instant::now());
+                        }
+                        for s in &samples {
+                            r.decode(0, s.clone(), &mut out).ok()?;
+                            count += out.drain(..).count();
+                        }
+                    }
+                    r.finish(&mut out).ok()?;
+                    Some(start.elapsed().as_secs_f64() * 1000.0 / (count + out.len()).max(1) as f64)
+                };
+                if kind == Codec::Vp9 {
+                    let usual = speed(&mut r, size);
+                    drop(r);
+                    let large = (3840, 2160);
+                    let large = trial.open(id + 50, kind, large).and_then(|mut r| speed(&mut r, large));
+                    let text = |v: Option<f64>| v.map_or("hibázik".into(), |v| format!("{v:.1} ms képenként"));
+                    format!("{codec} lejátszása: igen (1080p: {}, 4K: {})", text(usual), text(large))
                 } else {
-                    format!("{codec} lejátszása: elindul, de hibázik")
+                    format!("{codec} lejátszása: igen")
                 }
             }
         });
@@ -895,8 +946,8 @@ pub fn what_it_can() -> String {
         let line = trial.make(id, kind, size);
         said.push(if line.is_some() {
             let by = trial.desk.at_work().pop().map(|w| w.1).unwrap_or_default();
-            let wall = ["", " (enyhébb elzárással)", " (gyenge elzárással)"];
-            format!("{codec} felvétele: igen, {by}{}", wall[usize::from(WALL.load(Ordering::Relaxed)).min(2)])
+            let how = ["", " (enyhébb elzárással)", " (gyenge elzárással)", " (szoftveresen)"];
+            format!("{codec} felvétele: igen, {by}{}", how[usize::from(WAY.load(Ordering::Relaxed)).min(3)])
         } else {
             format!("{codec} felvétele: nem ({})", trial.desk.why())
         });
@@ -966,7 +1017,12 @@ pub type Show<'s> = dyn FnMut(i64, u32, u32, Raw) -> bool + 's;
 /// What decodes in there.
 pub trait Backend {
     fn name(&self) -> String;
+    /// Pictures may be kept back as long as there is more to do.
     fn push(&mut self, pts: i64, data: &[u8], show: &mut Show) -> Result<(), String>;
+    /// Hands over what is ready.
+    fn settle(&mut self, _: &mut Show) -> Result<(), String> {
+        Ok(())
+    }
     fn drain(&mut self, show: &mut Show) -> Result<(), String>;
     fn reset(&mut self) -> Result<(), String>;
 }
@@ -1188,12 +1244,20 @@ impl Work {
         };
         self.say(Event::Ready { handle: 0, name: b.name() });
         loop {
-            let next = self.late.pop_front().or_else(|| self.jobs.recv().ok());
-            let Some(a) = next else { return };
+            let next = self.late.pop_front().or_else(|| self.jobs.try_recv().ok());
             let mut ok = true;
             let mut show = |pts, w, h, raw: Raw| {
                 ok = ok && self.show(pts, w, h, &raw);
                 ok
+            };
+            // While there is nothing to do, nothing is kept back.
+            let Some(a) = next else {
+                if let Err(why) = b.settle(&mut show) {
+                    return self.say(Event::Failed(why));
+                }
+                let Ok(a) = self.jobs.recv() else { return };
+                self.late.push_back(a);
+                continue;
             };
             let r = match a {
                 Action::Sample { pts, data } => b.push(pts, &data.0, &mut show),
