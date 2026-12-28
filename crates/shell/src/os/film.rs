@@ -133,6 +133,11 @@ impl Api {
     }
 }
 
+/// Says at which step something went wrong.
+fn at<T>(step: &str, r: Result<T>) -> std::result::Result<T, String> {
+    r.map_err(|e| format!("{step}: {}", code(&e)))
+}
+
 fn code(e: &windows::core::Error) -> String {
     format!("0x{:08X}", e.code().0)
 }
@@ -227,7 +232,7 @@ pub fn open(kind: Codec, size: (u32, u32), soft: bool) -> std::result::Result<Bo
     for a in &all {
         match Decoder::new(api, a, card.clone(), sub, size, soft) {
             Ok(d) => return Ok(Box::new(d)),
-            Err(e) => why = format!("a Windows dekódere nem indul: {}", code(&e)),
+            Err(e) => why = format!("a Windows dekódere nem indul, {e}"),
         }
     }
     Err(why)
@@ -263,25 +268,28 @@ impl Decoder {
         sub: GUID,
         (w, h): (u32, u32),
         soft: bool,
-    ) -> Result<Decoder> {
+    ) -> std::result::Result<Decoder, String> {
         // SAFETY: calls to objects of the system in the documented order, with
         // results that are checked.
         unsafe {
-            let transform: IMFTransform = a.ActivateObject()?;
+            let transform: IMFTransform = at("létrehozás", a.ActivateObject())?;
             let is_aware = transform.GetAttributes().and_then(|a| a.GetUINT32(&MF_SA_D3D11_AWARE)).unwrap_or(0) != 0;
             let card = card.filter(|_| is_aware);
             if let Some(c) = &card {
-                transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, c.manager.as_raw() as usize)?;
+                at("kártya", transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, c.manager.as_raw() as usize))?;
             } else if !soft {
-                return Err(nothing());
+                return Err("nem ismeri a videókártyát".into());
             }
-            let t = api.media_type()?;
-            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            t.SetGUID(&MF_MT_SUBTYPE, &sub)?;
-            t.SetUINT64(&MF_MT_FRAME_SIZE, both(w, h))?;
-            t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, both(1, 1))?;
-            t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_MixedInterlaceOrProgressive.0 as u32)?;
-            transform.SetInputType(0, &t, 0)?;
+            let describe = || {
+                let t = api.media_type()?;
+                t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                t.SetGUID(&MF_MT_SUBTYPE, &sub)?;
+                t.SetUINT64(&MF_MT_FRAME_SIZE, both(w, h))?;
+                t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, both(1, 1))?;
+                t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_MixedInterlaceOrProgressive.0 as u32)?;
+                Ok(t)
+            };
+            at("bemenet", describe().and_then(|t| transform.SetInputType(0, &t, 0)))?;
             let name = card.as_ref().map_or("Windows".into(), |c| c.name.clone());
             let mut d = Decoder {
                 api,
@@ -296,9 +304,9 @@ impl Decoder {
                 soft,
                 name,
             };
-            d.choose_output()?;
-            d.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            d.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            at("kimenet", d.choose_output())?;
+            at("indítás", d.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0))?;
+            at("kezdés", d.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))?;
             Ok(d)
         }
     }
@@ -512,7 +520,7 @@ pub fn encoder(
     for a in &all {
         match Encoder::new(api, a, card.clone(), sub, size, how) {
             Ok(e) => return Ok(Box::new(e)),
-            Err(e) => why = format!("a kódoló nem indul: {}", code(&e)),
+            Err(e) => why = format!("a kódoló nem indul, {e}"),
         }
     }
     Err(why)
@@ -546,20 +554,21 @@ impl Encoder {
         sub: GUID,
         (w, h): (u32, u32),
         (bits, pictures): (u32, u32),
-    ) -> Result<Encoder> {
+    ) -> std::result::Result<Encoder, String> {
         // SAFETY: calls to objects of the system in the documented order, with
         // results that are checked.
         unsafe {
-            let transform: IMFTransform = a.ActivateObject()?;
+            let transform: IMFTransform = at("létrehozás", a.ActivateObject())?;
             let about = transform.GetAttributes().ok();
             let is = |k: &GUID| about.as_ref().and_then(|a| a.GetUINT32(k).ok()).unwrap_or(0) != 0;
-            let events = is(&MF_TRANSFORM_ASYNC).then(|| transform.cast::<IMFMediaEventGenerator>()).transpose()?;
+            let events = is(&MF_TRANSFORM_ASYNC).then(|| transform.cast::<IMFMediaEventGenerator>()).transpose();
+            let events = at("események", events)?;
             if let (Some(_), Some(a)) = (&events, &about) {
-                a.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+                at("feloldás", a.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1))?;
             }
             let card = card.filter(|_| is(&MF_SA_D3D11_AWARE));
             if let Some(c) = &card {
-                transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, c.manager.as_raw() as usize)?;
+                at("kártya", transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, c.manager.as_raw() as usize))?;
             }
             // What is not known is left as it is.
             let settings = transform.cast::<ICodecAPI>().ok();
@@ -579,18 +588,20 @@ impl Encoder {
                 t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
                 Ok(t)
             };
-            let to = describe(&sub)?;
-            to.SetUINT32(&MF_MT_AVG_BITRATE, bits)?;
-            if sub == MFVideoFormat_H264 {
-                to.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
-            }
+            let to = describe(&sub).and_then(|to| {
+                to.SetUINT32(&MF_MT_AVG_BITRATE, bits)?;
+                if sub == MFVideoFormat_H264 {
+                    to.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
+                }
+                Ok(to)
+            });
             // First what comes out, then what goes in.
-            transform.SetOutputType(0, &to, 0)?;
-            transform.SetInputType(0, &describe(&MFVideoFormat_NV12)?, 0)?;
-            let info = transform.GetOutputStreamInfo(0)?;
+            at("kimenet", to.and_then(|to| transform.SetOutputType(0, &to, 0)))?;
+            at("bemenet", describe(&MFVideoFormat_NV12).and_then(|t| transform.SetInputType(0, &t, 0)))?;
+            let info = at("adatok", transform.GetOutputStreamInfo(0))?;
             let gives = MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0;
-            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            at("indítás", transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0))?;
+            at("kezdés", transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))?;
             let name = if events.is_some() { card.as_ref().map(|c| c.name.clone()) } else { None };
             Ok(Encoder {
                 api,

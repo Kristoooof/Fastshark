@@ -753,8 +753,18 @@ pub fn try_out(check: &mut impl FnMut(&str, bool)) -> String {
     for (kind, name) in [(Codec::Vp9, "VP9"), (Codec::H264, "H.264")] {
         match there_and_back(&trial, kind, size, 24) {
             Some(n) => check(&format!("oda-vissza kódolva is jók ({name})"), n == 24),
-            None => println!("[--]   {name}: ezen a rendszeren nem próbálható ({})", trial.desk.why()),
+            None => {
+                println!("[--]   {name}: ezen a rendszeren nem próbálható ({})", trial.desk.why());
+                // The same without the walls tells whether they are to blame.
+                let free = coding(kind, size, (4_000_000, 30), true).map(|c| c.name());
+                println!("[--]   {name}, elzárás nélkül: kódol: {free:?}");
+            }
         }
+    }
+    for (kind, name) in [(Codec::H264, "H.264"), (Codec::Vp9, "VP9"), (Codec::Av1, "AV1")] {
+        let inside = trial.open(40, kind, size).map(|_| trial.desk.at_work().map(|w| w.1).unwrap_or_default());
+        let free = backend(kind, size, true).map(|b| b.name());
+        println!("[--]   {name} dekódere: {:?} ({}), elzárás nélkül: {free:?}", inside, trial.desk.why());
     }
     if os::CONFINES {
         check("és az is el van zárva", trial.desk.is_confined());
