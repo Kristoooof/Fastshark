@@ -190,6 +190,10 @@ impl Browser {
                     }
                     TabEvent::Loaded => loaded = true,
                     TabEvent::Fullscreen(on) => tab.site.tab(tab.id, TabInput::Fullscreen(on)),
+                    // There are no windows here.
+                    TabEvent::Small(Some(_)) => {
+                        tab.site.tab(tab.id, TabInput::Small(fastshark_engine::script::Small::Closed(false)))
+                    }
                     TabEvent::Log { level, text } => println!("[{level}] {text}"),
                     TabEvent::Dialog { id, kind, text, value } => {
                         if o.console {

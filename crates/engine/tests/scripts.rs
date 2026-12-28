@@ -1052,3 +1052,9 @@ fn auto_sizes() {
 fn snapping() {
     compare("snapping");
 }
+
+/// A film in a small window of its own.
+#[test]
+fn small_film() {
+    compare("small_film");
+}

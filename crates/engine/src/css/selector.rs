@@ -956,10 +956,11 @@ impl<'a> Parser<'a> {
             }
             "target" | "visited" | "indeterminate" | "invalid" | "user-invalid" | "autofill" | "-webkit-autofill"
             | "default" | "playing" | "paused" => Simple::Never,
-            "fullscreen" | "-webkit-full-screen" | "modal" | "popover-open" => {
+            "fullscreen" | "-webkit-full-screen" | "modal" | "popover-open" | "picture-in-picture" => {
                 let name = match name.as_str() {
                     "modal" => "data-fastshark-modal",
                     "popover-open" => "data-fastshark-popover",
+                    "picture-in-picture" => "data-fastshark-small",
                     _ => "data-fastshark-fullscreen",
                 };
                 Simple::Attr { name: name.into(), op: AttrOp::Exists, value: "".into(), ignore_case: false }

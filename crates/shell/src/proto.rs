@@ -10,7 +10,7 @@ use crate::wire::Blob;
 use fastshark_engine::net::{Answered, CacheMode, Credentials, Manner, Post, Redirect, ReferrerPolicy};
 use fastshark_engine::script::frames::{Address, Around, Limits};
 use fastshark_engine::script::storage::{StoreAnswer, StoreCall};
-use fastshark_engine::script::{DialogKind, History, MouseKind, Past, Saved};
+use fastshark_engine::script::{DialogKind, History, MouseKind, Past, Saved, Small};
 use fastshark_engine::session::{Key, Modifiers};
 use fastshark_engine::speech::{self, Say, Voice};
 use fastshark_engine::text::Installed;
@@ -334,6 +334,7 @@ pub enum TabInput {
     /// The browser has taken over the last picture.
     Shown,
     /// The page has the whole screen now, or not.
+    Small(Small),
     Fullscreen(bool),
     /// Asks for `TabEvent::Frozen`.
     Freeze,
@@ -353,10 +354,18 @@ pub enum TabInput {
     FrameClear(u64, bool),
 }
 
+wire!(
+    enum Small {
+        Start,
+        Size(w, h),
+        Toggle,
+        Closed(pause),
+    }
+);
 wire!(enum TabInput {
     Viewport(v, s), Visible(v), Mouse { n, kind, x, y, button, modifiers }, Wheel { n, x, y, dx, dy, smooth, modifiers }, ScrollBy(y, s),
     Key(k), KeyUp(k), Paste(s), Copy { cut }, SelectAll, Went { url, key, scroll }, HistoryLength(n),
-    Stored { key, old, new, url }, Find(s), FindStep(s), FindEnd, Selected, Answer { id, value }, Chosen(f), Dropped(x, y, f), Shown, Fullscreen(on),
+    Stored { key, old, new, url }, Find(s), FindStep(s), FindEnd, Selected, Answer { id, value }, Chosen(f), Dropped(x, y, f), Shown, Small(s), Fullscreen(on),
     Freeze, Framed(n, l, a), Posted { to, from, origin, mail }, FrameFull(n, on), FrameClear(n, on),
 });
 
@@ -368,8 +377,10 @@ pub struct Under {
     pub editable: bool,
     /// Something is selected that can be copied.
     pub selected: bool,
+    /// The page shows a film.
+    pub film: bool,
 }
-wire!(struct Under { link, image, editable, selected });
+wire!(struct Under { link, image, editable, selected, film });
 
 /// A file that the user gives to a page.
 #[derive(Clone, Debug)]
@@ -677,6 +688,9 @@ pub enum TabEvent {
     /// The page has finished loading.
     Loaded,
     /// It wants the whole screen, or gives it back.
+    /// A film wants a small window of its own, with its size, or none does.
+    Small(Option<(u32, u32)>),
+    SmallPaused(bool),
     Fullscreen(bool),
     /// A film is playing.
     Awake(bool),
@@ -730,7 +744,7 @@ impl ToBrowser {
 wire!(enum TabEvent {
     Opened { scripted }, Refresh(s, u), Navigate { url, post, replace, new_tab, saved }, Reload,
     Entry { url, state, replace, saved }, Saved(s), Go(n), Copy(s), Selected(s), Message(s), Dialog { id, kind, text, value }, Choose { accept, many }, Menu(u),
-    Log { level, text }, Stored { key, old, new }, Loaded, Fullscreen(on), Awake(on),
+    Log { level, text }, Stored { key, old, new }, Loaded, Small(s), SmallPaused(on), Fullscreen(on), Awake(on),
     Frozen(f), Frame(w), FrameSize(n, w, h), FrameGone(n), Post { to, from, mail, origin }, Lead(n, u, p), Pass(n, f), Left(f),
     Unscrolled(d),
 });

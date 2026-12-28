@@ -10,11 +10,12 @@ use crate::picker;
 use crate::profile::Profile;
 use crate::proto::{Cursor, Frozen, Given, Look, Open, TabEvent, TabInput, ToBrowser, ToSite, Under};
 use crate::sites::{self, Screen, Settings, Site, Sites, What};
+use crate::small::{self, SmallWindow};
 use crate::tab::{Arrived, Dialog, Tab};
 use fastshark_engine::css::color::Color;
 use fastshark_engine::downloads::Download;
 use fastshark_engine::paint::{Canvas, Parts, Rect};
-use fastshark_engine::script::{DialogKind, MouseKind};
+use fastshark_engine::script::{DialogKind, MouseKind, Small};
 use fastshark_engine::session::{self, Modifiers, TextField};
 use fastshark_engine::{Engine, Error, Navigation, Url, Viewport, page};
 use std::cell::Cell;
@@ -100,6 +101,13 @@ struct App {
     proxy: EventLoopProxy<Event>,
     context: softbuffer::Context<OwnedDisplayHandle>,
     window: Option<(Arc<Window>, Surface)>,
+    /// A film in a window of its own, and one that wants it.
+    small: Option<SmallWindow>,
+    small_wanted: Option<(Arc<Site>, (u64, u64), u64, (u32, u32))>,
+    /// The user has just asked for it here.
+    small_asked: Option<Instant>,
+    /// The page or frame that the menu is about.
+    menu_from: u64,
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
@@ -202,6 +210,10 @@ pub fn run(
         proxy,
         context,
         window: None,
+        small: None,
+        small_wanted: None,
+        small_asked: None,
+        menu_from: 0,
         tabs: Vec::new(),
         active: 0,
         next_id: 0,
@@ -649,6 +661,16 @@ impl App {
 
     fn message(&mut self, site: u64, m: ToBrowser) {
         match m {
+            ToBrowser::Frame { tab: frames::SMALL, buffer, half, .. } => {
+                self.small.iter_mut().for_each(|s| s.frame(site, buffer, half));
+            }
+            ToBrowser::Event { tab, doc, event: TabEvent::Small(size) } => self.small_film(site, (tab, doc), size),
+            ToBrowser::Event { tab, doc, event: TabEvent::SmallPaused(on) } => {
+                if let Some(s) = self.small.as_mut().filter(|s| s.of == (tab, doc)) {
+                    s.paused = on;
+                    s.window.request_redraw();
+                }
+            }
             ToBrowser::Frame { tab, doc, buffer, half, holes, clear, .. } if tab >= frames::FIRST => {
                 let of = self.frames.frame(site, tab, doc, &Drawn { buffer, half, holes: &holes, clear });
                 if of == Some(self.tab().id) {
@@ -717,6 +739,45 @@ impl App {
         }
     }
 
+    /// A page wants to show a film in a small window, or no longer.
+    fn small_film(&mut self, site: u64, of: (u64, u64), size: Option<(u32, u32)>) {
+        let Some((tab, touched, from)) = self.frames.holder(site, of.0, of.1) else { return };
+        let Some(size) = size else {
+            // It knows already.
+            self.small.take_if(|s| s.of == of);
+            self.small_wanted.take_if(|w| w.1 == of);
+            return;
+        };
+        let asked = self.small_asked.take().is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+        let is_there = self.small.as_ref().is_some_and(|s| s.of == of);
+        if !(touched || asked || is_there) {
+            return from.tab(of.0, TabInput::Small(Small::Closed(false)));
+        }
+        self.end_small(false);
+        self.small_wanted = Some((from, of, tab, size));
+    }
+
+    /// Closes the small window and tells the page. `pause`: its film stops.
+    fn end_small(&mut self, pause: bool) {
+        if let Some(s) = self.small.take() {
+            s.tell(Small::Closed(pause));
+        }
+    }
+
+    /// Opens the window that a page may have, and closes that of a page that
+    /// is gone.
+    fn watch_small(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some((site, of, tab, size)) = self.small_wanted.take() {
+            self.small = SmallWindow::open(event_loop, &self.context, site.clone(), of, tab, size);
+            if self.small.is_none() {
+                site.tab(of.0, TabInput::Small(Small::Closed(false)));
+            }
+        }
+        if self.small.as_ref().is_some_and(|s| self.frames.holder(s.site(), s.of.0, s.of.1).is_none()) {
+            self.small = None;
+        }
+    }
+
     /// Does what a page wants, perhaps one in a frame.
     fn wanted(&mut self, site: u64, from: (u64, u64), w: Wanted) {
         let by_id = |tabs: &[Tab], id: u64| tabs.iter().position(|t| t.id == id);
@@ -753,8 +814,9 @@ impl App {
                     );
                 }
             }
-            Wanted::Menu(id, under) => {
+            Wanted::Menu(id, slot, under) => {
                 if id == self.tab().id {
+                    self.menu_from = slot;
                     self.page_menu(under);
                 }
             }
@@ -850,7 +912,10 @@ impl App {
                     self.go(step as isize);
                 }
             }
-            TabEvent::Menu(under) if active && asked => self.page_menu(under),
+            TabEvent::Menu(under) if active && asked => {
+                self.menu_from = tab.id;
+                self.page_menu(under);
+            }
             TabEvent::Choose { accept, many } => {
                 let page = (tab.id, tab.document);
                 if active && asked {
@@ -1028,6 +1093,7 @@ impl App {
         if self.full.is_some_and(is_other) {
             self.set_full(false, false);
         }
+        let awake = awake || self.small.as_ref().is_some_and(|s| !s.paused);
         if awake != std::mem::replace(&mut self.awake, awake) {
             os::keep_awake(awake);
         }
@@ -1656,6 +1722,10 @@ impl App {
             Some(Act::All) => self.select_all(),
             Some(Act::Go(by)) => self.go(by),
             Some(Act::Reload) => self.reload_or_stop(),
+            Some(Act::Small) => {
+                self.small_asked = Some(Instant::now());
+                self.frames.tell(self.menu_from, TabInput::Small(Small::Start));
+            }
             Some(Act::Bookmark) => self.toggle_bookmark(),
             Some(Act::CloseTab(id)) => {
                 if let Some(i) = index(id, &self.tabs) {
@@ -1970,7 +2040,9 @@ impl App {
             self.freezing = None;
             self.not_yet(id);
         }
-        let due = |t: &Tab| t.rest_at.filter(|_| t.may_rest());
+        // What is seen in the small window goes on.
+        let small = self.small.as_ref().map(|s| s.tab);
+        let due = |t: &Tab| t.rest_at.filter(|_| t.may_rest() && small != Some(t.id));
         if let Some(t) = self.tabs.iter().find(|t| due(t).is_some_and(|at| at <= now)) {
             t.tell(TabInput::Freeze);
             self.freezing = Some((t.id, t.document, now));
@@ -2154,6 +2226,7 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.watch_small(event_loop);
         self.watch_full();
         self.drop_files();
         if self.was_stuck && self.stuck().is_none() {
@@ -2180,7 +2253,26 @@ impl ApplicationHandler<Event> for App {
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.window.as_ref().is_none_or(|(w, _)| w.id() != id) {
+            let Some(s) = self.small.as_mut().filter(|s| s.window.id() == id) else { return };
+            let tab = s.tab;
+            match s.event(&event) {
+                Some(small::Wish::Close) => self.end_small(true),
+                Some(small::Wish::Back) => {
+                    self.end_small(false);
+                    if let Some(i) = self.tabs.iter().position(|t| t.id == tab) {
+                        self.activate(i);
+                    }
+                    if let Some((w, _)) = &self.window {
+                        w.set_minimized(false);
+                        w.focus_window();
+                    }
+                }
+                None => {}
+            }
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::RedrawRequested => {

@@ -18,6 +18,8 @@ pub enum Act {
     All,
     Go(isize),
     Reload,
+    /// The film of the page gets a small window of its own.
+    Small,
     Bookmark,
     CloseTab(u64),
     CloseOthers(u64),
@@ -70,7 +72,12 @@ pub fn for_page(u: Under, can_back: bool, can_forward: bool, can_paste: bool) ->
     } else if u.selected {
         out.push(line("Másolás", Act::Copy { cut: false }));
     }
-    if out.is_empty() {
+    let is_plain = out.is_empty();
+    if u.film {
+        out.push(line("Videó külön kis ablakban", Act::Small));
+        out.push(None);
+    }
+    if is_plain {
         out.push(Some(("Vissza", Act::Go(-1), can_back)));
         out.push(Some(("Előre", Act::Go(1), can_forward)));
         out.push(line("Újratöltés", Act::Reload));
@@ -169,6 +176,8 @@ mod tests {
             let l = page(Under { link: url(bad), image: url(bad), ..Default::default() });
             assert_eq!(names(&l)[0], "Vissza");
         }
+        let l = page(Under { film: true, ..Default::default() });
+        assert_eq!(names(&l)[..3], ["Videó külön kis ablakban", "-", "Vissza"]);
         let l = page(Under { editable: true, ..Default::default() });
         assert!(!l[0].as_ref().expect("a line").2 && l[2].as_ref().expect("a line").2);
     }

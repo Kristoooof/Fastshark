@@ -72,13 +72,22 @@ impl World {
         };
         let sink = self.sink.clone();
         let player = Player::new(&self.engine.mixer, surface.clone(), tell, move || sink(Output::Film));
-        player.set_visible(self.visible);
+        player.set_visible(self.visible || self.small == Some(id));
         if let Some(t) = self.sounds.taps.get(&id) {
             player.set_tap(t.clone());
         }
         self.drop_film(id);
         self.films.insert(id, Film { player, surface, number, foreign: false, live: None });
         self.film_controls(id);
+        if self.small == Some(id) {
+            self.show_small();
+        }
+    }
+
+    /// Lets the window for the small film show what this film shows now.
+    fn show_small(&self) {
+        let film = self.small.and_then(|id| self.films.get(&id));
+        (self.sink)(Output::Small(film.map(|f| (f.surface.clone(), f.player.snapshot().size))));
     }
 
     /// Its sound goes to a script from now on.
@@ -122,7 +131,8 @@ impl World {
 
     /// Films nobody sees only need their sound.
     pub(super) fn films_visible(&self) {
-        self.films.values().for_each(|f| f.player.set_visible(self.visible));
+        let is_small = |id: &NodeId| self.small == Some(*id);
+        self.films.iter().for_each(|(id, f)| f.player.set_visible(self.visible || is_small(id)));
     }
 
     /// What a film shows now, its size, and whether it is secret.
@@ -582,6 +592,22 @@ fn is_full(vm: &mut Vm, c: Call) -> Res {
     NOTHING
 }
 
+/// This film is shown in a small window of its own, or none is.
+fn small(vm: &mut Vm, c: Call) -> Res {
+    let id = node_of(vm, &vm.arg(c, 0));
+    let w = world(vm);
+    w.small = id;
+    w.films_visible();
+    w.show_small();
+    NOTHING
+}
+
+fn small_paused(vm: &mut Vm, c: Call) -> Res {
+    let on = vm.arg(c, 0).truthy();
+    (world(vm).sink)(Output::SmallPaused(on));
+    NOTHING
+}
+
 fn awake(vm: &mut Vm, c: Call) -> Res {
     let on = vm.arg(c, 0).truthy();
     (world(vm).sink)(Output::Awake(on));
@@ -623,6 +649,8 @@ pub const NATIVES: &[(&str, u32, Native)] = &[
     ("acting", 0, acting),
     ("filmBar", 8, film_bar),
     ("filmText", 2, film_text),
+    ("small", 1, small),
+    ("smallPaused", 1, small_paused),
     ("goFull", 1, go_full),
     ("isFull", 1, is_full),
     ("awake", 1, awake),

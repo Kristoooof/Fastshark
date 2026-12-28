@@ -89,6 +89,7 @@ pub enum Input {
         key: String,
     },
     /// The page has the whole screen now, or not.
+    Small(Small),
     Fullscreen(bool),
     HistoryLength(usize),
     /// Images or fonts arrived.
@@ -157,11 +158,27 @@ pub enum DialogKind {
     Prompt,
 }
 
+/// About a film in a small window of its own, from the browser.
+#[derive(Clone, Copy, Debug)]
+pub enum Small {
+    /// The user wants the film of this page there.
+    Start,
+    /// There is a window now, or it has another size.
+    Size(u32, u32),
+    /// Goes on, or stops.
+    Toggle,
+    /// There is none any more. `true`: and the film stops.
+    Closed(bool),
+}
+
 /// What the page wants from the window.
 pub enum Output {
     /// The page looks different, perhaps because of what was drawn on a
     /// canvas.
     View(View, bool),
+    /// A film wants a small window of its own, with its size, or none does.
+    Small(Option<(Arc<crate::media::player::Surface>, (u32, u32))>),
+    SmallPaused(bool),
     Scroll(f32),
     ScrollBox(NodeId, (f32, f32)),
     Navigate {
@@ -681,6 +698,8 @@ pub(crate) struct World {
     acted: Option<Instant>,
     /// An element covers the page.
     full: bool,
+    /// The film that is shown in a small window of its own.
+    small: Option<NodeId>,
 
     pressed: Option<NodeId>,
     over: Option<NodeId>,
@@ -915,6 +934,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         decoders: Default::default(),
         acted: None,
         full: false,
+        small: None,
         pressed: None,
         over: None,
         mouse: None,
@@ -2466,6 +2486,20 @@ fn input(vm: &mut Vm, i: Input) {
         Input::Fullscreen(on) => {
             vm.enter(|vm| hook(vm, "fullscreen", &[Value::Bool(on)]).map(drop)).unwrap_or_default();
         }
+        Input::Small(s) => {
+            let (name, args) = match s {
+                Small::Start => ("smallStart", vec![]),
+                Small::Size(w, h) => ("smallSized", vec![Value::Num(w.into()), Value::Num(h.into())]),
+                Small::Toggle => ("smallToggle", vec![]),
+                Small::Closed(pause) => {
+                    let w = world(vm);
+                    w.small = None;
+                    w.films_visible();
+                    ("smallClosed", vec![Value::Bool(pause)])
+                }
+            };
+            vm.enter(|vm| hook(vm, name, &args).map(drop)).unwrap_or_default();
+        }
         Input::HistoryLength(n) => world(vm).history = n,
         Input::Resources => images_arrived(vm),
         Input::Settled => {
@@ -2879,7 +2913,8 @@ fn mouse(vm: &mut Vm, m: Mouse) {
                     }
                 }
                 _ => {
-                    let may = !listens(vm, "contextmenu") || fire(vm, &e, "contextmenu", &init);
+                    // With this key the user insists on our menu.
+                    let may = m.modifiers.shift || !listens(vm, "contextmenu") || fire(vm, &e, "contextmenu", &init);
                     if may && m.button == 2 && still(vm) {
                         let w = world(vm);
                         let field = w.session.field.as_ref().filter(|f| f.node == t);

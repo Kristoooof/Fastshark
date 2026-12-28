@@ -3,6 +3,7 @@
 //! files of its own; see `proto` for how it asks for things.
 
 use crate::film;
+use crate::frames::SMALL;
 use crate::freeze;
 use crate::glide::{self, Glide};
 use crate::os;
@@ -22,7 +23,7 @@ use fastshark_engine::layout::changes::{difference, place_of, scrolled};
 use fastshark_engine::layout::{Scrolls, image_source, left_of};
 use fastshark_engine::media::file::Piece;
 use fastshark_engine::media::sound::{Device, Frame, Mixer, Speaker};
-use fastshark_engine::media::{Codec, hard};
+use fastshark_engine::media::{Codec, draw, hard, player};
 use fastshark_engine::net::{self, Fetch, Fetched, Flow, Request, Response, STOPPED};
 use fastshark_engine::page::Foreseen;
 use fastshark_engine::paint::{self, Canvas, Ground, Mark, Painter, Parts, Rect};
@@ -593,6 +594,14 @@ struct Inside {
 
 type Early = Arc<Mutex<Vec<Foreseen>>>;
 
+/// A film in a window of its own.
+struct SmallFilm {
+    tab: u64,
+    film: Arc<player::Surface>,
+    /// There is a picture that has not been drawn yet.
+    is_new: bool,
+}
+
 struct Site {
     engine: Arc<Engine>,
     client: Arc<Client>,
@@ -604,6 +613,9 @@ struct Site {
     early: HashMap<u64, (Url, Early)>,
     /// Where to draw the pages that can be seen.
     papers: HashMap<u64, Sheet>,
+    small: Option<SmallFilm>,
+    /// The page in which the menu was asked for.
+    menu_in: u64,
     next_dialog: u64,
     /// Something glides, which has to be drawn.
     moved: bool,
@@ -713,6 +725,8 @@ impl Site {
             opening: HashMap::new(),
             early: HashMap::new(),
             papers: HashMap::new(),
+            small: None,
+            menu_in: 0,
             next_dialog: 0,
             moved: false,
             console: hello.console,
@@ -818,6 +832,9 @@ impl Site {
         match m {
             ToSite::Buffer { tab, id, width, height, handle } => {
                 self.papers.remove(&tab);
+                if let Some(s) = self.small.as_mut().filter(|_| tab == SMALL) {
+                    s.is_new = true;
+                }
                 if let Some(paper) = Paper::new(id, width, height, handle) {
                     self.papers.insert(tab, Sheet { paper, unseen: false });
                 }
@@ -853,6 +870,18 @@ impl Site {
             }
             ToSite::Tab { tab, input: TabInput::Shown } => {
                 self.papers.get_mut(&tab).into_iter().for_each(|p| p.unseen = false);
+            }
+            ToSite::Tab { tab, input: TabInput::Small(what) } => {
+                // The browser does not know frames in here.
+                let tab = match what {
+                    script::Small::Start if self.tabs.contains_key(&self.menu_in) => self.menu_in,
+                    script::Small::Start => tab,
+                    _ => self.small.as_ref().map_or(tab, |s| s.tab),
+                };
+                if let script::Small::Closed(_) = what {
+                    self.small = None;
+                }
+                self.input(tab, TabInput::Small(what));
             }
             ToSite::Tab { tab, input } => self.input(tab, input),
             ToSite::Report { id } => self.client.send(&ToBrowser::Report { id, report: self.report() }),
@@ -987,6 +1016,7 @@ impl Site {
     fn drop_tab(&mut self, id: u64) {
         self.tabs.remove(&id);
         self.tabs.retain(|_, t| t.inside.as_ref().is_none_or(|i| i.root.0 != id));
+        self.small.take_if(|s| !self.tabs.contains_key(&s.tab));
     }
 
     /// Tells the browser what a page wants. For it, the pages in frames here
@@ -1238,6 +1268,7 @@ impl Site {
                 self.event(id, t, TabEvent::Frozen(frozen));
             }
             TabInput::Fullscreen(on) => t.tell(Input::Fullscreen(on)),
+            TabInput::Small(s) => t.tell(Input::Small(s)),
             TabInput::FrameClear(number, on) => t.tell(Input::FrameClear(number, on)),
             TabInput::FrameFull(number, on) => t.tell(Input::FrameFull(number, on)),
             TabInput::Framed(number, load, news) => t.tell(Input::Framed(
@@ -1301,6 +1332,7 @@ impl Site {
             (MouseKind::Up, 2) if !scripted => {
                 let on = t.link.as_ref().map(|l| l.0).or(t.session.state.hover).unwrap_or(Document::ROOT);
                 let under = t.under(on);
+                self.menu_in = id;
                 self.event(id, t, TabEvent::Menu(under));
             }
             (MouseKind::Up, 0) => {
@@ -1389,6 +1421,7 @@ impl Site {
             Output::Menu { on, selected } => {
                 let mut under = t.under(on);
                 under.selected |= selected;
+                self.menu_in = id;
                 Some(TabEvent::Menu(under))
             }
             Output::Choose { accept, many } => {
@@ -1450,6 +1483,17 @@ impl Site {
             }
             Output::Inner(..) | Output::Ended => None,
             Output::Fullscreen(on) => Some(TabEvent::Fullscreen(on)),
+            Output::Small(Some((film, size))) => {
+                // Another film in the same window, or in a new one.
+                let known = self.small.as_ref().is_some_and(|s| s.tab == id);
+                self.small = Some(SmallFilm { tab: id, film, is_new: true });
+                (!known).then_some(TabEvent::Small(Some(size)))
+            }
+            Output::Small(None) => {
+                let was = self.small.take_if(|s| s.tab == id).is_some();
+                was.then_some(TabEvent::Small(None))
+            }
+            Output::SmallPaused(on) => Some(TabEvent::SmallPaused(on)),
             Output::Awake(on) => Some(TabEvent::Awake(on)),
             Output::Frozen(v, film, kept) => {
                 (t.page, t.session.state) = (v.page.clone(), v.state.clone());
@@ -1458,6 +1502,9 @@ impl Site {
             }
             Output::Film => {
                 t.film = true;
+                if let Some(s) = self.small.as_mut().filter(|s| s.tab == id) {
+                    s.is_new = true;
+                }
                 None
             }
             Output::Log { level, text } => self.console.then_some(TabEvent::Log { level, text }),
@@ -1527,7 +1574,30 @@ impl Site {
     // ---- Pictures ----
 
     /// Draws the visible tab if needed, and tells the browser what changed.
+    /// Draws the film that has a window of its own.
+    fn show_small(&mut self) {
+        let Some(s) = self.small.as_mut().filter(|s| s.is_new) else { return };
+        let Some(sheet) = self.papers.get_mut(&SMALL).filter(|p| !p.unseen) else { return };
+        let Some(p) = s.film.picture() else { return };
+        s.is_new = false;
+        let paper = &mut sheet.paper;
+        let half = paper.draw(None, 0, |pixels, w, h, clip| {
+            pixels.fill(0xFF00_0000);
+            // As large as it fits, in the middle.
+            let (w, h) = (w as i32, h as i32);
+            let k = (w as f32 / p.width.max(1) as f32).min(h as f32 / p.height.max(1) as f32);
+            let size = |v: usize| (v as f32 * k).round() as i32;
+            let (a, b) = (size(p.width).min(w), size(p.height).min(h));
+            let to = Rect::new((w - a) / 2, (h - b) / 2, a, b);
+            draw::draw(&p, to, to.intersect(clip), (pixels, w as usize), 0xFF00_0000);
+        });
+        sheet.unseen = true;
+        let (buffer, holes) = (paper.id, Vec::new());
+        self.client.send(&ToBrowser::Frame { tab: SMALL, doc: 0, buffer, half, changed: None, holes, clear: false });
+    }
+
     fn show(&mut self) {
+        self.show_small();
         self.settle_frames();
         let looks: HashMap<u64, (Cursor, Option<String>, Option<u64>)> = self
             .tabs
@@ -1725,7 +1795,8 @@ impl Tab {
                 .filter(|n| doc.tag(*n) == Some("img"))
                 .and_then(|n| address(image_source(doc, n, self.viewport)?)),
             editable: field(on) || outward(doc, on).any(is_free),
-            selected: self.selection.is_some(),
+            selected: self.selection.is_some_and(|(a, b)| a != b),
+            film: self.session.state.drawings.keys().any(|n| doc.tag(*n) == Some("video")),
         }
     }
 

@@ -600,7 +600,7 @@ class ShadowRoot extends DocumentFragment {
   get slotAssignment() { return 'named'; } get clonable() { return false; } get serializable() { return false; }
   get styleSheets() { return sheetsIn(this); }
   get activeElement() { return seenFrom(this, $.focused()); }
-  get fullscreenElement() { return null; } get pointerLockElement() { return null; } get pictureInPictureElement() { return null; }
+  get fullscreenElement() { return null; } get pointerLockElement() { return null; } get pictureInPictureElement() { return smallElement(this); }
   elementFromPoint(x, y) { return seenFrom(this, $.elementAt(+x, +y)); }
   elementsFromPoint(x, y) { const all = []; for (let e = this.elementFromPoint(x, y); e; e = e.parentElement) all.push(e); return all; }
   getSelection() { return window.getSelection(); }
@@ -1924,7 +1924,7 @@ class Document extends Node {
   get styleSheets() { return sheetsIn(this); }
   get fonts() { return fonts; }
   get fullscreenElement() { return fullElement(); } get webkitFullscreenElement() { return fullElement(); } get webkitCurrentFullScreenElement() { return fullElement(); } get webkitIsFullScreen() { return !!fullElement(); }
-  get fullscreenEnabled() { return true; } get webkitFullscreenEnabled() { return true; } get fullscreen() { return !!fullElement(); } get pointerLockElement() { return null; } get pictureInPictureElement() { return null; }
+  get fullscreenEnabled() { return true; } get webkitFullscreenEnabled() { return true; } get fullscreen() { return !!fullElement(); } get pointerLockElement() { return null; } get pictureInPictureElement() { return smallElement(this); } get pictureInPictureEnabled() { return true; } exitPictureInPicture() { return SMALL.e ? new Promise(ok => { SMALL.leaving.push(ok); $.small(null); leaveSmall(); }) : Promise.reject(new DOMException("Failed to execute 'exitPictureInPicture' on 'Document': There is no Picture-in-Picture element in this document.", 'InvalidStateError')); }
   get designMode() { return 'off'; } set designMode(v) {} get dir() { return this.documentElement.dir; } set dir(v) { this.documentElement.dir = v; }
   get children() { return $.live(this, ''); }
   createEvent(kind) { const c = { event: Event, events: Event, htmlevents: Event, customevent: CustomEvent, mouseevent: MouseEvent, mouseevents: MouseEvent, uievent: UIEvent, uievents: UIEvent, keyboardevent: window.KeyboardEvent, focusevent: window.FocusEvent, messageevent: window.MessageEvent }[String(kind).toLowerCase()]; if (!c) throw new DOMException(`The provided event type ('${kind}') is invalid.`, 'NotSupportedError'); return new c(''); }
@@ -4799,7 +4799,7 @@ const ticking = (e, m) => {
   const on = !m.paused && m.film;
   if (on) { PLAYING.add(e); m.tick = setInterval(() => { if (m.ready >= 3 && !m.seeking) say(e, 'timeupdate'); if (m.bar) bar(e); }, 250); }
   else if (!m.seeking) PLAYING.delete(e);
-  bar(e); if (e[CACHE] && e[CACHE].textTracks) captions(e);
+  bar(e); if (e[CACHE] && e[CACHE].textTracks) captions(e); if (SMALL.e === e) $.smallPaused(m.paused);
   // Films, but not the small ones that decorate a page.
   stayAwake();
 };
@@ -5126,8 +5126,65 @@ Object.defineProperties(HTMLVideoElement.prototype, Object.getOwnPropertyDescrip
   get webkitDecodedFrameCount() { return this.getVideoPlaybackQuality().totalVideoFrames; }, get webkitDroppedFrameCount() { return this.getVideoPlaybackQuality().droppedVideoFrames; },
   requestVideoFrameCallback(f) { if (typeof f !== 'function') throw new TypeError("Failed to execute 'requestVideoFrameCallback' on 'HTMLVideoElement': parameter 1 is not of type 'Function'."); const m = mediaOf(this); m.frames.set(++frameNumber, f); watchFrames(this, m); return frameNumber; },
   cancelVideoFrameCallback(n) { mediaOf(this).frames.delete(n); },
-  get disablePictureInPicture() { return true; }, set disablePictureInPicture(v) {}, requestPictureInPicture() { return Promise.reject(new DOMException('Picture-in-Picture is not available.', 'NotSupportedError')); },
+  get disablePictureInPicture() { return this.hasAttribute('disablepictureinpicture'); }, set disablePictureInPicture(v) { this.toggleAttribute('disablepictureinpicture', !!v); },
+  requestPictureInPicture() { return enterSmall(this, false); },
 }));
+handlers(HTMLVideoElement.prototype, 'enterpictureinpicture leavepictureinpicture');
+
+// ---- A film in a small window of its own ----
+
+const SMALL = { e: null, window: null, asked: null, leaving: [] };
+class PictureInPictureWindow extends EventTarget {
+  constructor(key = undefined) { super(); if (key !== S) illegal(PictureInPictureWindow); hidden(this, S, [0, 0]); }
+  get width() { return this[S][0]; } get height() { return this[S][1]; }
+}
+handlers(PictureInPictureWindow.prototype, 'resize');
+class PictureInPictureEvent extends Event {
+  constructor(type, init) { if (arguments.length < 2) throw new TypeError(`Failed to construct 'PictureInPictureEvent': 2 arguments required, but only ${arguments.length} present.`); super(type, init); const w = init && init.pictureInPictureWindow; if (!(w instanceof PictureInPictureWindow)) throw new TypeError(`Failed to construct 'PictureInPictureEvent': Failed to read the 'pictureInPictureWindow' property from 'PictureInPictureEventInit': ${w === undefined ? 'Required member is undefined.' : "Failed to convert value to 'PictureInPictureWindow'."}`); this[S].small = init.pictureInPictureWindow; }
+  get pictureInPictureWindow() { return this[S].small; }
+}
+[PictureInPictureWindow, PictureInPictureEvent].forEach(c => { tagged(c); expose(c); });
+// From outside of a shadow tree only its host can be seen.
+const smallElement = scope => { let e = SMALL.e; for (let r; e && (r = e.getRootNode()) !== scope && r instanceof ShadowRoot;) e = r.host; return e && e.getRootNode() === scope ? e : null; };
+const smallEvent = (e, type, w) => $.task(() => dispatch(e, trust(new PictureInPictureEvent(type, { bubbles: true, pictureInPictureWindow: w })), true));
+const enterSmall = (e, byUser) => new Promise((ok, no) => {
+  const m = mediaOf(e), deny = (text, name) => no(new DOMException(`Failed to execute 'requestPictureInPicture' on 'HTMLVideoElement': ${text}`, name));
+  if (m.ready === 0) return deny('Metadata for the video element are not loaded yet.', 'InvalidStateError');
+  if (!m.size[0]) return deny('The video element has no video track.', 'InvalidStateError');
+  if (e.disablePictureInPicture && !byUser) return deny("'disablePictureInPicture' attribute is present.", 'InvalidStateError');
+  if (SMALL.e === e) return ok(SMALL.window);
+  if (!SMALL.e && !byUser && !$.acting()) return deny("Must be handling a user gesture if there isn't already an element in Picture-in-Picture.", 'NotAllowedError');
+  if (SMALL.asked) SMALL.asked[2]('The request was replaced.', 'NotAllowedError');
+  SMALL.asked = [e, ok, deny]; $.small(e);
+});
+const leaveSmall = () => {
+  const { e, window: w } = SMALL; if (!e) return;
+  SMALL.e = SMALL.window = null; e.removeAttribute('data-fastshark-small'); w[S][0] = w[S][1] = 0;
+  smallEvent(e, 'leavepictureinpicture', w); for (const ok of SMALL.leaving.splice(0)) ok();
+};
+// The browser has the last word here too: a size means that there is a window.
+$.smallSized = (w, h) => {
+  const a = SMALL.asked; SMALL.asked = null;
+  if (a) {
+    leaveSmall(); SMALL.e = a[0]; SMALL.window = new PictureInPictureWindow(S); SMALL.window[S][0] = w; SMALL.window[S][1] = h;
+    a[0].setAttribute('data-fastshark-small', ''); $.smallPaused(a[0].paused); smallEvent(a[0], 'enterpictureinpicture', SMALL.window); a[1](SMALL.window); return;
+  }
+  const s = SMALL.window && SMALL.window[S]; if (!s || s[0] === w && s[1] === h) return;
+  s[0] = w; s[1] = h; dispatch(SMALL.window, trust(new Event('resize')), true);
+};
+$.smallClosed = pause => {
+  const a = SMALL.asked, e = SMALL.e; SMALL.asked = null;
+  if (a) a[2]('The window could not be opened.', 'NotAllowedError');
+  if (pause && e) e.pause();
+  leaveSmall();
+};
+$.smallToggle = () => { const e = SMALL.e; if (e) e.paused ? e.play().catch(() => {}) : e.pause(); };
+// The user wants it: the largest film that has something to show.
+$.smallStart = () => {
+  let best = null, most = 0;
+  const look = root => { for (const e of root.querySelectorAll('*')) { if (e instanceof HTMLVideoElement && mediaOf(e).size[0]) { const r = e.getBoundingClientRect(), n = r.width * r.height * (e.paused ? 1 : 4); if (n > most) [best, most] = [e, n]; } const s = e.shadowRoot; if (s) look(s); } };
+  look(doc); if (best) enterSmall(best, true).catch(() => {});
+};
 // Told by nodes.rs: an address was set, it came to the page or left it.
 $.mediaChanged = (e, what) => {
   if (what === 'src') { if (!mediaOf(e).object) loadMedia(e); return; }
@@ -5135,6 +5192,7 @@ $.mediaChanged = (e, what) => {
   if (what === 'track') { findTracks(e); return; }
   if (what === 'source') { if (!e.hasAttribute('src') && mediaOf(e).network === 0) loadMedia(e); return; }
   if (what === 'in') { const m = mediaOf(e); if (e.querySelector('track')) findTracks(e); if (m.network === 0 && (e.hasAttribute('src') || e.querySelector('source'))) loadMedia(e); return; }
+  if (SMALL.e === e) { $.small(null); leaveSmall(); }
   $.task(() => { if (!e.isConnected && e[M] && !e[M].paused) e.pause(); });
 };
 

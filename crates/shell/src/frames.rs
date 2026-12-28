@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 /// Frames get larger numbers than tabs.
 pub const FIRST: u64 = 1 << 40;
+/// Stands for the small window with a film, which is no tab.
+pub const SMALL: u64 = FIRST - 1;
 /// Ports get numbers that no process gives itself.
 const FIRST_PORT: u64 = 1 << 52;
 /// Frames of one tab, and how deep they may lie in each other.
@@ -120,13 +122,9 @@ pub enum Wanted {
     /// The first is the frame that wants the whole screen, or gives it back.
     Full(u64, u64, bool),
     /// This frame with this document would like to have files.
-    Choose {
-        slot: u64,
-        doc: u64,
-        accept: String,
-        many: bool,
-    },
-    Menu(u64, Under),
+    Choose { slot: u64, doc: u64, accept: String, many: bool },
+    /// For the tab, from this page or frame.
+    Menu(u64, u64, Under),
 }
 
 pub struct Frames {
@@ -226,7 +224,7 @@ impl Frames {
         }
     }
 
-    fn tell(&self, slot: u64, i: TabInput) {
+    pub fn tell(&self, slot: u64, i: TabInput) {
         if let Some(s) = self.slot(slot) {
             s.site.tab(slot, i);
         }
@@ -410,7 +408,7 @@ impl Frames {
                 }
                 self.tell(slot, TabInput::Chosen(Vec::new()));
             }
-            TabEvent::Menu(u) if asked => return vec![Wanted::Menu(tab, u)],
+            TabEvent::Menu(u) if asked => return vec![Wanted::Menu(tab, slot, u)],
             TabEvent::Copy(_) if asked => return vec![Wanted::Event(tab, e)],
             TabEvent::Fullscreen(on) => {
                 if asked || !on {
@@ -431,6 +429,13 @@ impl Frames {
             None => self.roots.get(&slot).and_then(|r| r.touched),
         };
         t.is_some_and(|t| t.elapsed() < GRACE)
+    }
+
+    /// The tab in which this process shows this document, whether the user has
+    /// just done something there, and the process.
+    pub fn holder(&self, site: u64, slot: u64, doc: u64) -> Option<(u64, bool, Arc<Site>)> {
+        let tab = self.tab_of(site, slot, doc)?;
+        Some((tab, self.touched(slot), self.slot(slot)?.site.clone()))
     }
 
     fn child(&self, up: u64, number: u64) -> Option<u64> {

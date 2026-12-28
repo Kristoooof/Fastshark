@@ -21,6 +21,7 @@ mod proto;
 mod shared;
 mod site;
 mod sites;
+mod small;
 mod sound;
 #[cfg(any(windows, test))]
 mod speech;

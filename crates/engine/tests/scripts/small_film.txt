@@ -1,0 +1,11 @@
+van = ,true,function,,
+ures = InvalidStateError: Failed to execute 'requestPictureInPicture' on 'HTMLVideoElement': Metadata for the video element are not loaded yet.
+ki = InvalidStateError: Failed to execute 'exitPictureInPicture' on 'Document': There is no Picture-in-Picture element in this document.
+tiltva = false,<video disablepictureinpicture=""></video>,<video></video>
+szabaly = false,0,true
+ablak = TypeError: Failed to construct 'PictureInPictureWindow': Illegal constructor
+esemeny = TypeError: Failed to construct 'PictureInPictureEvent': 2 arguments required, but only 1 present.
+esemeny2 = TypeError: Failed to construct 'PictureInPictureEvent': Failed to read the 'pictureInPictureWindow' property from 'PictureInPictureEventInit': Failed to convert value to 'PictureInPictureWindow'.
+elodok = true,true,width,height,onresize
+arnyek = null
+vege = 1
