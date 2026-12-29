@@ -652,15 +652,21 @@ fn pads() -> Option<&'static Pads> {
         let (state, shake) = unsafe {
             (GetProcAddress(l, c"XInputGetState".as_ptr().cast()), GetProcAddress(l, c"XInputSetState".as_ptr().cast()))
         };
+        type Any = unsafe extern "system" fn() -> isize;
         // SAFETY: the functions look like this, says the system.
-        unsafe { Some(Pads { state: std::mem::transmute(state?), shake: std::mem::transmute(shake?) }) }
+        let (state, shake) =
+            unsafe { (std::mem::transmute::<Any, PadOf>(state?), std::mem::transmute::<Any, Shake>(shake?)) };
+        Some(Pads { state, shake })
     };
     PADS.get_or_init(load).as_ref()
 }
 
+type PadOf = unsafe extern "system" fn(u32, *mut PadState) -> u32;
+type Shake = unsafe extern "system" fn(u32, *const [u16; 2]) -> u32;
+
 struct Pads {
-    state: unsafe extern "system" fn(u32, *mut PadState) -> u32,
-    shake: unsafe extern "system" fn(u32, *const [u16; 2]) -> u32,
+    state: PadOf,
+    shake: Shake,
 }
 
 /// `XINPUT_STATE`
