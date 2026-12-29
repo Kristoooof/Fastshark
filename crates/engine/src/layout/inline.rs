@@ -8,7 +8,7 @@ use crate::css::property::{
 use crate::css::words::{Word as Rule, unquoted};
 use crate::dom::NodeId;
 use crate::style::ComputedStyle;
-use crate::text::{Metrics, Shaped, Shaper, is_mark};
+use crate::text::{Metrics, Shaped, Shaper, is_ideographic, is_mark};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -40,11 +40,6 @@ struct Token<'a> {
 
 fn wraps(s: &ComputedStyle) -> bool {
     !matches!(s.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre)
-}
-
-/// Scripts written without spaces break between any two characters.
-fn is_ideographic(c: char) -> bool {
-    matches!(c as u32, 0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFF60 | 0x20000..=0x3FFFF)
 }
 
 /// Punctuation that must not start a line.

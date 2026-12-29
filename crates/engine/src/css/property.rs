@@ -835,6 +835,17 @@ pub fn parse_declaration(name: &str, value: &str) -> Vec<Property> {
     if name == "marker" {
         return ["marker-start", "marker-mid", "marker-end"].iter().flat_map(|n| parse_declaration(n, value)).collect();
     }
+    // Another name for the same, or with other words.
+    match name {
+        "overflow-inline" => return parse_declaration("overflow-x", value),
+        "overflow-block" => return parse_declaration("overflow-y", value),
+        "page-break-before" | "page-break-after" => {
+            let known = ["auto", "always", "avoid", "left", "right", "inherit", "initial", "unset", "revert"];
+            let Some(v) = known.iter().find(|k| value.trim().eq_ignore_ascii_case(k)) else { return out };
+            return parse_declaration(&name[5..], if *v == "always" { "page" } else { v });
+        }
+        _ => {}
+    }
     if let Some(name) = crate::svg::property(name, value) {
         out.extend(crate::svg::value(name, value).map(|v| Property::Svg(name, v)));
         return out;

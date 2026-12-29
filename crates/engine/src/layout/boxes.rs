@@ -3,7 +3,7 @@
 use super::Resources;
 use super::field::Edited;
 use crate::css::property::LineHeight;
-use crate::css::property::{Clear, Display, Float, ListStyle, Size, TextAlign, WhiteSpace};
+use crate::css::property::{Clear, Display, Float, ListStyle, Position, Size, TextAlign, WhiteSpace};
 use crate::css::selector::Pseudo;
 use crate::css::values::Lp;
 use crate::css::words::Word;
@@ -13,6 +13,42 @@ use crate::image::ImageData;
 use crate::style::{ComputedStyle, StyleTree};
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
+
+/// How text that runs from top to bottom lies on the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// A quarter to the right, so that the first line is on the right.
+    Right,
+    /// The same with the first line on the left.
+    RightFlipped,
+    /// A quarter to the left.
+    Left,
+}
+
+impl Way {
+    /// The style for a box that is turned only after everything is in its place.
+    fn turn(self, s: &ComputedStyle) -> ComputedStyle {
+        let mut t = s.clone();
+        // Where the top, right, bottom and left side come from.
+        let from: [usize; 4] = match self {
+            Way::Right => [1, 2, 3, 0],
+            Way::RightFlipped => [3, 2, 1, 0],
+            Way::Left => [3, 0, 1, 2],
+        };
+        t.padding = from.map(|i| s.padding[i].clone());
+        t.border_width = from.map(|i| s.border_width[i]);
+        t.border_style = from.map(|i| s.border_style[i]);
+        t.border_color = from.map(|i| s.border_color[i]);
+        (t.width, t.height) = (s.height.clone(), s.width.clone());
+        (t.min_width, t.min_height) = (s.min_height.clone(), s.min_width.clone());
+        (t.max_width, t.max_height) = (s.max_height.clone(), s.max_width.clone());
+        t.margin = [const { Size::Len(Lp::ZERO) }; 4];
+        t.inset = [const { Size::Auto }; 4];
+        (t.position, t.float, t.z_index, t.layer) = (Position::Relative, Float::None, None, None);
+        (t.transform, t.opacity) = (None, 1.0);
+        t
+    }
+}
 
 pub type Islands = Vec<(Arc<BoxNode>, crate::svg::Island)>;
 
@@ -53,6 +89,8 @@ pub enum BoxKind {
         data: Option<Arc<ImageData>>,
         natural: (f32, f32),
     },
+    /// A box in which text runs from top to bottom.
+    Turned(Arc<BoxNode>, Way),
 }
 
 pub enum Item {
@@ -238,7 +276,37 @@ impl Builder<'_> {
         b
     }
 
+    /// Which way a box is turned, if the one around it is not already.
+    fn turned(&self, id: NodeId, style: &ComputedStyle) -> Option<Way> {
+        let of = |s: &ComputedStyle| match s.words.get(Word::WritingMode) {
+            "vertical-rl" | "sideways-rl" => Some(Way::Right),
+            "vertical-lr" => Some(Way::RightFlipped),
+            "sideways-lr" => Some(Way::Left),
+            _ => None,
+        };
+        let way = of(style)?;
+        let around = self.styles.flat.parent(self.doc, id).and_then(|p| self.styles.get(p));
+        around.is_none_or(|s| of(s).is_none()).then_some(way)
+    }
+
     fn new_element(&self, id: NodeId, style: &Arc<ComputedStyle>, display: Display) -> BoxNode {
+        let Some(way) = self.turned(id, style).filter(|_| !self.is_special(id)) else {
+            return self.straight(id, style, display);
+        };
+        let inner = self.straight(id, &Arc::new(way.turn(style)), display);
+        // What is seen of it belongs to the one inside.
+        let mut s = style.child();
+        (s.display, s.position, s.float, s.clear) = (style.display, style.position, style.float, style.clear);
+        (s.margin, s.inset, s.z_index) = (style.margin.clone(), style.inset.clone(), style.z_index);
+        (s.vertical_align, s.order) = (style.vertical_align, style.order);
+        (s.align_self, s.justify_self) = (style.align_self, style.justify_self);
+        (s.flex_grow, s.flex_shrink, s.flex_basis) = (style.flex_grow, style.flex_shrink, style.flex_basis.clone());
+        (s.transform, s.opacity, s.layer) = (style.transform.clone(), style.opacity, style.layer);
+        s.grid_place = style.grid_place.clone();
+        BoxNode { own: true, ..BoxNode::new(id, &Arc::new(s), BoxKind::Turned(Arc::new(inner), way)) }
+    }
+
+    fn straight(&self, id: NodeId, style: &Arc<ComputedStyle>, display: Display) -> BoxNode {
         if let Some(mut b) = self.special(id, style) {
             b.own = true;
             if let BoxKind::Image { natural, .. } = &mut b.kind {

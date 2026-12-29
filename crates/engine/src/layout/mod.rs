@@ -36,7 +36,7 @@ use crate::state::State;
 use crate::style::{ComputedStyle, StyleTree};
 use crate::svg::Vectors;
 use crate::text::{FontSet, Shaped, TextBackend};
-use boxes::{BoxKind, BoxNode};
+use boxes::{BoxKind, BoxNode, Way};
 use field::Lines;
 use float::Floats;
 use std::cell::{Cell, RefCell};
@@ -669,6 +669,15 @@ fn hit_flow(
     found
 }
 
+/// The same with the last line first.
+fn flipped(f: &Arc<Fragment>) -> Arc<Fragment> {
+    if matches!(f.kind, FragmentKind::Text { .. }) || f.children.is_empty() {
+        return f.clone();
+    }
+    let turn = |c: &Child| Child { x: c.x, y: f.h - c.y - c.frag.h, frag: flipped(&c.frag) };
+    Arc::new(f.with_children(f.children.iter().map(turn).collect()))
+}
+
 /// The corner and the size of a part of a box, whose size is that with the border.
 pub fn area_of(a: Option<Around>, s: &ComputedStyle, w: f32, h: f32) -> ((f32, f32), (f32, f32)) {
     let b = match a {
@@ -859,6 +868,8 @@ struct Ctx<'a> {
     /// Flex and table layout measure boxes repeatedly; without these caches
     /// nested containers would take exponential time.
     outs: RefCell<HashMap<SpaceKey, Out<'a>>>,
+    /// The height of the window.
+    high: f32,
     /// Tracks for the grids inside of others that are being laid out.
     lent: RefCell<HashMap<usize, grid::BothLent>>,
     intrinsic: RefCell<HashMap<usize, (f32, f32)>>,
@@ -1019,6 +1030,7 @@ pub fn layout_again(
         text,
         outs: RefCell::default(),
         lent: RefCell::default(),
+        high: viewport.height,
         intrinsic: RefCell::default(),
         floats: RefCell::default(),
         before,
@@ -1329,6 +1341,9 @@ impl<'a> Ctx<'a> {
         if let BoxKind::Image { natural, .. } = &b.kind {
             return self.replaced(b, *natural, space, &e);
         }
+        if let BoxKind::Turned(inner, way) = &b.kind {
+            return self.turned(b, inner, *way, space, &e);
+        }
         let is_table = matches!(b.kind, BoxKind::Table(_));
         let w = match space.forced_w {
             Some(w) => w.max(e.horizontal()),
@@ -1387,7 +1402,7 @@ impl<'a> Ctx<'a> {
             BoxKind::Grid(items) => self.grid(b, items, cw, ch, min_h),
             BoxKind::Flex(items) => self.flex(b, items, cw, ch, min_h),
             BoxKind::Table(t) => self.table(b, t, cw, ch),
-            BoxKind::Image { .. } => Inner::default(),
+            BoxKind::Image { .. } | BoxKind::Turned(..) => Inner::default(),
         };
         if root {
             // Formatting contexts contain their floats.
@@ -1533,6 +1548,30 @@ impl<'a> Ctx<'a> {
         match &b.kind {
             BoxKind::Table(t) if !t.captions.is_empty() => self.with_captions(t, out),
             _ => out,
+        }
+    }
+
+    /// A box with text from top to bottom is laid out like any other, and
+    /// turned afterwards.
+    fn turned(&self, b: &'a BoxNode, inner: &'a BoxNode, way: Way, space: Space, e: &Edges) -> Out<'a> {
+        let length = space.height.map_or(self.high, |h| (h - e.margin_v()).max(0.0));
+        let free = Space { shrink: true, alone: true, ..Space::new(length, Some(space.width)) };
+        let out = self.layout(inner, Space { forced_w: space.forced_h, forced_h: space.forced_w, ..free });
+        let (w, h) = (out.frag.h, out.frag.w);
+        let frag = if way == Way::RightFlipped { flipped(&out.frag) } else { out.frag };
+        let m = if way == Way::Left { [0.0, -1.0, 1.0, 0.0, 0.0, h] } else { [0.0, 1.0, -1.0, 0.0, w, 0.0] };
+        let mut s = ComputedStyle::clone(&frag.style);
+        s.transform = Some(Arc::new(effects::Transform::fixed(m)));
+        let frag = Fragment { style: Arc::new(s), ..Fragment::clone(&frag) };
+        let kids = vec![Child { x: 0.0, y: 0.0, frag: Arc::new(frag) }];
+        Out {
+            frag: Arc::new(Fragment::new(b.node, &b.style, w, h, FragmentKind::Box, kids)),
+            top: Margin::new(e.margin[0]),
+            bottom: Margin::new(e.margin[2]),
+            through: false,
+            first_baseline: None,
+            last_baseline: None,
+            pending: Vec::new(),
         }
     }
 
@@ -1740,6 +1779,10 @@ impl<'a> Ctx<'a> {
             BoxKind::Inline(items) => self.inline_intrinsic(b, items),
             BoxKind::Flex(items) => self.flex_intrinsic(b, items),
             BoxKind::Grid(items) => self.grid_intrinsic(b, items),
+            BoxKind::Turned(..) => {
+                let w = self.layout(b, Space { shrink: true, ..Space::new(0.0, None) }).frag.w;
+                (w, w)
+            }
             BoxKind::Table(t) => self.table_intrinsic(b, t),
             BoxKind::Image { natural, .. } => {
                 let w = match (s.height.resolve(None), natural) {

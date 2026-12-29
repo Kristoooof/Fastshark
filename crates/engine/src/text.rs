@@ -76,6 +76,11 @@ pub fn is_mark(c: char) -> bool {
     matches!(c as u32, 0x300..=0x36F | 0x200D | 0xFE00..=0xFE0F | 0x1F3FB..=0x1F3FF)
 }
 
+/// Scripts written without spaces break between any two characters.
+pub fn is_ideographic(c: char) -> bool {
+    matches!(c as u32, 0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFF60 | 0x20000..=0x3FFFF)
+}
+
 /// For whom there is nothing to read.
 pub struct NoText;
 

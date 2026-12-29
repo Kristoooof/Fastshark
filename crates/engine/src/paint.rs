@@ -2127,6 +2127,45 @@ impl Pass<'_> {
         canvas.bitmap(&l, area.x0, area.y0, None, 1.0);
     }
 
+    /// Letters that stay upright while their line is turned to the right.
+    fn upright(&self, canvas: &mut Canvas, f: &Fragment, w: &Shaped, (x, base): (f32, f32), c: Color) {
+        use resvg::tiny_skia::{FillRule, Paint, Pixmap, Transform};
+        let k = self.scale;
+        let m = PageFonts { context: self.fonts, set: self.layout.fonts.as_ref() }.metrics(&f.style);
+        let area = Rect::new(
+            x.floor().px() - 2,
+            (base - m.ascent * k).floor().px() - 2,
+            (w.width * k).ceil().px() + 4,
+            ((m.ascent + m.descent) * k).ceil().px() + 4,
+        );
+        let size = |a: i32, b: i32| (b - a).max(0) as u32;
+        if area.intersect(canvas.clip).is_empty() {
+            return;
+        }
+        let Some(mut map) = Pixmap::new(size(area.x0, area.x1), size(area.y0, area.y1)) else { return };
+        let mut paint = Paint::default();
+        let [r, g, b, a] = c.channels();
+        let Some(ink) = resvg::tiny_skia::Color::from_rgba(r, g, b, a) else { return };
+        paint.set_color(ink);
+        // Other letters among them lie on their side.
+        let is_own = |i: usize| {
+            let c = w.text.chars().nth(i).filter(|_| w.text.chars().count() == w.glyphs.len());
+            c.is_none_or(crate::text::is_ideographic)
+        };
+        for (i, g) in w.glyphs.iter().enumerate() {
+            let path = self.fonts.outline(g.font, g.id, w.size * k, false).and_then(|o| o.finish());
+            let Some(path) = path else { continue };
+            let end = w.glyphs.get(i + 1).map_or(w.width, |g| g.x);
+            // Around the middle of the letter.
+            let middle = ((g.x + end) / 2.0 * k, -(m.ascent - m.descent) / 2.0 * k);
+            let t = Transform::from_translate(x - area.x0 as f32 + middle.0, base - area.y0 as f32 + middle.1)
+                .pre_concat(Transform::from_rotate(if is_own(i) { -90.0 } else { 0.0 }))
+                .pre_translate(-(end - g.x) / 2.0 * k, -middle.1);
+            map.fill_path(&path, &paint, FillRule::Winding, t, None);
+        }
+        canvas.bitmap(&crate::image::from_pixmap(map), area.x0, area.y0, None, 1.0);
+    }
+
     /// A line around each letter: `-webkit-text-stroke`.
     fn stroke_text(
         &self,
@@ -2375,8 +2414,15 @@ impl Pass<'_> {
                         if stroke > 0.0 && below {
                             self.stroke_text(canvas, f, words, (x, y, base), opacity);
                         }
+                        let turned = s.words.get(Word::WritingMode).starts_with("vertical")
+                            && s.words.get(Word::Upright) != "sideways";
                         for (wx, shaped) in words {
-                            canvas.text(self.fonts, shaped, x + wx * self.scale, base, self.scale, c);
+                            let at = x + wx * self.scale;
+                            if turned && shaped.text.chars().any(crate::text::is_ideographic) {
+                                self.upright(canvas, f, shaped, (at, base), c);
+                                continue;
+                            }
+                            canvas.text(self.fonts, shaped, at, base, self.scale, c);
                         }
                         if stroke > 0.0 && !below {
                             self.stroke_text(canvas, f, words, (x, y, base), opacity);

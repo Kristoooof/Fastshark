@@ -58,36 +58,36 @@ list-style list-style-image list-style-position list-style-type margin margin-bl
 margin-block-start margin-bottom margin-inline margin-inline-end margin-inline-start margin-left margin-right \
 margin-top marker marker-end marker-mid marker-start mask mask-clip mask-composite mask-image mask-origin \
 mask-position mask-repeat mask-size mask-type max-block-size max-height max-inline-size max-width min-block-size \
-min-height min-inline-size min-width mix-blend-mode object-fit object-position offset opacity order orphans \
-outline outline-color outline-offset outline-style outline-width overflow overflow-anchor overflow-block \
-overflow-inline overflow-wrap overflow-x overflow-y overscroll-behavior overscroll-behavior-x \
-overscroll-behavior-y padding padding-block padding-block-end padding-block-start padding-bottom padding-inline \
-padding-inline-end padding-inline-start padding-left padding-right padding-top page page-break-after \
-page-break-before page-break-inside paint-order perspective perspective-origin place-content place-items \
-place-self pointer-events position position-anchor position-area position-try position-try-fallbacks \
-position-try-order position-visibility print-color-adjust quotes r resize right rotate row-gap rx ry scale \
-scroll-behavior scroll-margin scroll-margin-block scroll-margin-block-end scroll-margin-block-start \
-scroll-margin-bottom scroll-margin-inline scroll-margin-inline-end scroll-margin-inline-start scroll-margin-left \
-scroll-margin-right scroll-margin-top scroll-padding scroll-padding-block scroll-padding-block-end \
-scroll-padding-block-start scroll-padding-bottom scroll-padding-inline scroll-padding-inline-end \
-scroll-padding-inline-start scroll-padding-left scroll-padding-right scroll-padding-top scroll-snap-align \
-scroll-snap-stop scroll-snap-type scroll-timeline scroll-timeline-axis scroll-timeline-name scrollbar-color \
-scrollbar-gutter scrollbar-width shape-outside shape-rendering src stop-color stop-opacity stroke \
-stroke-dasharray stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity stroke-width \
-tab-size table-layout text-align text-align-last text-anchor text-decoration text-decoration-color \
-text-decoration-line text-decoration-skip-ink text-decoration-style text-decoration-thickness text-emphasis \
-text-emphasis-color text-emphasis-position text-emphasis-style text-indent text-justify text-orientation \
-text-overflow text-rendering text-shadow text-size-adjust text-transform text-underline-offset \
-text-underline-position text-wrap text-wrap-mode text-wrap-style top touch-action transform transform-box \
-transform-origin transform-style transition transition-delay transition-duration transition-property \
-transition-timing-function translate unicode-bidi user-select vector-effect vertical-align view-timeline \
-view-timeline-axis view-timeline-inset view-timeline-name view-transition-name visibility white-space \
-white-space-collapse widows width will-change word-break word-spacing word-wrap writing-mode x y z-index zoom \
--webkit-animation -webkit-appearance -webkit-box-orient -webkit-box-shadow -webkit-font-smoothing \
--webkit-line-clamp -webkit-mask-image -webkit-mask-position-x -webkit-mask-position-y -webkit-overflow-scrolling \
--webkit-tap-highlight-color -webkit-text-fill-color -webkit-text-security -webkit-text-size-adjust \
--webkit-text-stroke -webkit-text-stroke-color -webkit-text-stroke-width -webkit-transform -webkit-transition \
--webkit-user-select";
+min-height min-inline-size min-width mix-blend-mode object-fit object-position offset offset-anchor \
+offset-distance offset-path offset-position offset-rotate opacity order orphans outline outline-color \
+outline-offset outline-style outline-width overflow overflow-anchor overflow-block overflow-inline overflow-wrap \
+overflow-x overflow-y overscroll-behavior overscroll-behavior-x overscroll-behavior-y padding padding-block \
+padding-block-end padding-block-start padding-bottom padding-inline padding-inline-end padding-inline-start \
+padding-left padding-right padding-top page page-break-after page-break-before page-break-inside paint-order \
+perspective perspective-origin place-content place-items place-self pointer-events position position-anchor \
+position-area position-try position-try-fallbacks position-try-order position-visibility print-color-adjust \
+quotes r resize right rotate row-gap ruby-position rx ry scale scroll-behavior scroll-margin scroll-margin-block \
+scroll-margin-block-end scroll-margin-block-start scroll-margin-bottom scroll-margin-inline \
+scroll-margin-inline-end scroll-margin-inline-start scroll-margin-left scroll-margin-right scroll-margin-top \
+scroll-padding scroll-padding-block scroll-padding-block-end scroll-padding-block-start scroll-padding-bottom \
+scroll-padding-inline scroll-padding-inline-end scroll-padding-inline-start scroll-padding-left \
+scroll-padding-right scroll-padding-top scroll-snap-align scroll-snap-stop scroll-snap-type scroll-timeline \
+scroll-timeline-axis scroll-timeline-name scrollbar-color scrollbar-gutter scrollbar-width shape-margin \
+shape-outside shape-rendering src stop-color stop-opacity stroke stroke-dasharray stroke-dashoffset \
+stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity stroke-width tab-size table-layout text-align \
+text-align-last text-anchor text-decoration text-decoration-color text-decoration-line text-decoration-skip-ink \
+text-decoration-style text-decoration-thickness text-emphasis text-emphasis-color text-emphasis-position \
+text-emphasis-style text-indent text-justify text-orientation text-overflow text-rendering text-shadow \
+text-size-adjust text-transform text-underline-offset text-underline-position text-wrap text-wrap-mode \
+text-wrap-style top touch-action transform transform-box transform-origin transform-style transition \
+transition-delay transition-duration transition-property transition-timing-function translate unicode-bidi \
+user-select vector-effect vertical-align view-timeline view-timeline-axis view-timeline-inset view-timeline-name \
+view-transition-name visibility white-space white-space-collapse widows width will-change word-break \
+word-spacing word-wrap writing-mode x y z-index zoom -webkit-animation -webkit-appearance -webkit-box-orient \
+-webkit-box-shadow -webkit-font-smoothing -webkit-line-clamp -webkit-mask-image -webkit-mask-position-x \
+-webkit-mask-position-y -webkit-overflow-scrolling -webkit-tap-highlight-color -webkit-text-fill-color \
+-webkit-text-security -webkit-text-size-adjust -webkit-text-stroke -webkit-text-stroke-color \
+-webkit-text-stroke-width -webkit-transform -webkit-transition -webkit-user-select";
 
 pub fn is_property(name: &str) -> bool {
     static ALL: std::sync::OnceLock<std::collections::HashSet<&str>> = std::sync::OnceLock::new();

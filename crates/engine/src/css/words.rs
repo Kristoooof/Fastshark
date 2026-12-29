@@ -87,6 +87,8 @@ words! {
     VectorEffect = "vector-effect", false, "none", Of("none non-scaling-stroke");
     TransformBox = "transform-box", false, "view-box", Of("view-box fill-box border-box content-box stroke-box");
     RubyPlace = "ruby-position", true, "over", Of("over under");
+    WritingMode = "writing-mode", true, "horizontal-tb", Is(writing_mode);
+    Upright = "text-orientation", true, "mixed", Of("mixed sideways");
     ShapeMargin = "shape-margin", false, "0px", Px;
     ListImage = "-list-image-", true, "none", Is(|_| None);
     ListName = "-list-name-", true, "none", Is(|_| None);
@@ -478,6 +480,33 @@ fn scheme(w: &[&Cv]) -> Option<String> {
     let is_word = |k: &String| !matches!(k.as_str(), "initial" | "inherit" | "none" | "auto");
     (!all.is_empty() && all.iter().all(is_word) && (all.len() == 1 || !all.contains(&"normal".into())))
         .then(|| all.join(" "))
+}
+
+fn writing_mode(w: &[&Cv]) -> Option<String> {
+    let k = alone(
+        w,
+        &[
+            "horizontal-tb",
+            "vertical-rl",
+            "vertical-lr",
+            "sideways-rl",
+            "sideways-lr",
+            "lr",
+            "lr-tb",
+            "rl",
+            "rl-tb",
+            "tb",
+            "tb-rl",
+        ],
+    )?;
+    Some(
+        match k {
+            "lr" | "lr-tb" | "rl" | "rl-tb" => "horizontal-tb",
+            "tb" | "tb-rl" => "vertical-rl",
+            k => k,
+        }
+        .into(),
+    )
 }
 
 fn echo(w: &[&Cv]) -> Option<String> {
