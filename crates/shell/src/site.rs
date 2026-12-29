@@ -1983,6 +1983,19 @@ impl Tab {
 
     fn scroll_to_fragment(&mut self, engine: &Engine) {
         self.ensure_view(engine);
+        // Otherwise a script does this.
+        if self.script.is_none()
+            && let Some(v) = &self.view
+        {
+            let to = self.url.fragment().and_then(|n| v.page.anchor(n));
+            let mut state = self.session.state.clone();
+            Arc::make_mut(&mut state).aim(to);
+            if *state != *self.session.state {
+                self.session.state = state;
+                self.dirty = true;
+                self.ensure_view(engine);
+            }
+        }
         if let (Some(name), Some(v)) = (self.url.fragment(), &self.view)
             && let Some(y) = v.page.anchor(name).and_then(|n| v.layout.offset_of(n, &v.page.doc))
         {

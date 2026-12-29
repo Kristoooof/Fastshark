@@ -161,6 +161,11 @@ fn nearly(a: &str, b: &str) -> bool {
 }
 
 #[test]
+fn filled() {
+    compare("filled");
+}
+
+#[test]
 fn space() {
     compare("space");
 }

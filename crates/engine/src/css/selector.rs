@@ -4,7 +4,7 @@ use super::syntax::{is_name_char, scan_until};
 use crate::dom::{Document, Mark, NodeId, Odd};
 use crate::fast::FastHasher;
 use crate::fast::{HashMap, HashSet};
-use crate::state::State;
+use crate::state::{Filled, State};
 use std::hash::Hasher;
 use std::sync::{Mutex, PoisonError};
 
@@ -113,6 +113,8 @@ enum Simple {
     Scope,
     Empty,
     Link,
+    /// What was filled in is fine or not.
+    Filled(Filled),
     Checked,
     Disabled(bool),
     /// The element with the shadow tree that the rule is in, if it matches.
@@ -879,6 +881,12 @@ impl<'a> Parser<'a> {
     fn pseudo_class(&mut self, out: &mut Vec<Simple>, spec: &mut u32, pseudo: &mut Option<Pseudo>) -> Option<()> {
         let name = self.name()?.to_ascii_lowercase();
         let nth = |a, b, from_end, of_type| Simple::Nth { a, b, from_end, of_type };
+        if let Some(text) = in_other_words(&name) {
+            let s = Parser { src: text, pos: 0, depth: self.depth + 1, reach: Reach::Own }.selector()?;
+            out.push(Simple::Is(vec![s]));
+            *spec += CLASS;
+            return Some(());
+        }
         let simple = match name.as_str() {
             "before" | "after" | "first-line" | "first-letter" => {
                 *pseudo = Some(match name.as_str() {
@@ -954,8 +962,11 @@ impl<'a> Parser<'a> {
                 out.push(Simple::Has(inner));
                 return Some(());
             }
-            "target" | "visited" | "indeterminate" | "invalid" | "user-invalid" | "autofill" | "-webkit-autofill"
-            | "default" | "playing" | "paused" => Simple::Never,
+            "visited" | "autofill" | "-webkit-autofill" | "volume-locked" => Simple::Never,
+            "-fs-wrong" => Simple::Filled(Filled::Wrong),
+            "-fs-in-range" => Simple::Filled(Filled::InRange),
+            "-fs-out-of-range" => Simple::Filled(Filled::OutOfRange),
+            "-fs-submits" => Simple::Filled(Filled::Submits),
             "fullscreen" | "-webkit-full-screen" | "modal" | "popover-open" | "picture-in-picture" => {
                 let name = match name.as_str() {
                     "modal" => "data-fastshark-modal",
@@ -973,15 +984,10 @@ impl<'a> Parser<'a> {
             "required" => {
                 Simple::Attr { name: "required".into(), op: AttrOp::Exists, value: "".into(), ignore_case: false }
             }
-            "optional" => {
-                let name = "required".into();
-                let s = Simple::Attr { name, op: AttrOp::Exists, value: "".into(), ignore_case: false };
-                Simple::Not(vec![Selector::of(s)])
-            }
             "open" => Simple::Attr { name: "open".into(), op: AttrOp::Exists, value: "".into(), ignore_case: false },
             "placeholder-shown" => Simple::PlaceholderShown,
             "read-only" | "read-write" => Simple::ReadOnly(name == "read-only"),
-            "valid" | "defined" | "in-range" => Simple::Not(Vec::new()),
+            "defined" => Simple::Not(Vec::new()),
             "lang" => {
                 let all = self.argument()?;
                 let one = |l: &str| l.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
@@ -1002,6 +1008,31 @@ impl<'a> Parser<'a> {
         *spec += CLASS;
         Some(())
     }
+}
+
+/// Classes that follow from others.
+fn in_other_words(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "target" => "[data-fastshark-target]",
+        "invalid" => ":is(:-fs-wrong, :is(form, fieldset):has(:-fs-wrong))",
+        "valid" => {
+            ":is(input, select, textarea, button, output, object, form, fieldset):not(:disabled, :-fs-wrong, :is(form, fieldset):has(:-fs-wrong))"
+        }
+        "user-invalid" => "[data-fastshark-touched]:-fs-wrong",
+        "user-valid" => "[data-fastshark-touched]:not(:-fs-wrong)",
+        "optional" => ":is(input, select, textarea, button):not([required])",
+        "in-range" => ":-fs-in-range",
+        "out-of-range" => ":-fs-out-of-range",
+        "indeterminate" => ":is([data-fastshark-undecided], progress:not([value]))",
+        "default" => ":is(input[checked], option[selected], :-fs-submits)",
+        "playing" => ":is(audio, video)[data-fastshark-media~=playing]",
+        "paused" => ":is(audio, video):not([data-fastshark-media~=playing])",
+        "muted" => ":is(audio, video)[data-fastshark-media~=muted]",
+        "seeking" => ":is(audio, video)[data-fastshark-media~=seeking]",
+        "buffering" => ":is(audio, video)[data-fastshark-media~=buffering]",
+        "stalled" => ":is(audio, video)[data-fastshark-media~=stalled]",
+        _ => return None,
+    })
 }
 
 /// The character of an escape. Those that do not exist have a sign of their own.
@@ -1075,12 +1106,6 @@ impl Selector {
     fn compound(all: Vec<Simple>) -> Selector {
         let parts = vec![(Combinator::Descendant, all)];
         Selector { parts, specificity: 0, pseudo: None, reach: Reach::Own, needs: Needs::default() }
-    }
-
-    /// Something about the element alone.
-    fn of(s: Simple) -> Selector {
-        let parts = vec![(Combinator::Descendant, vec![s])];
-        Selector { parts, specificity: CLASS, pseudo: None, reach: Reach::Own, needs: Needs::default() }
     }
 
     /// `reach` is that of the rightmost part. Inside of a `:has()` everything
@@ -1325,6 +1350,7 @@ impl Simple {
             Simple::ReadOnly(_) => {
                 ["readonly", "disabled", "contenteditable", "type"].iter().for_each(|n| t.note(b'[', n, reach, inside));
             }
+            Simple::Filled(_) => crate::state::ABOUT_VALUES.iter().for_each(|n| t.note(b'[', n, reach, inside)),
             Simple::Checked => ["checked", "selected"].iter().for_each(|n| t.note(b'[', n, reach, inside)),
             Simple::Disabled(_) => t.note(b'[', "disabled", reach, inside),
             // Those that are not in a `:has()` are in `states`.
@@ -1444,6 +1470,7 @@ impl Simple {
             },
             Simple::Empty => doc.children(node).all(|c| doc.comment(c).is_some() || doc.text(c) == Some("")),
             Simple::Link => matches!(doc.tag(node), Some("a" | "area")) && doc.attr(node, "href").is_some(),
+            Simple::Filled(how) => how.is(doc, node, state),
             Simple::Checked => {
                 state.attr(doc, node, "checked").is_some() || state.attr(doc, node, "selected").is_some()
             }

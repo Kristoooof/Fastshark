@@ -1025,6 +1025,10 @@ class ValidityState {
 const PROBLEMS = ['customError', 'badInput', 'valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch'];
 tagged(ValidityState); define('ValidityState', ValidityState);
 const typed = new WeakSet();
+// What style sheets ask for and only scripts know. Pages do not see these attributes.
+const marked = (e, name, v) => { if (v === null ? e.hasAttribute(name) : e.getAttribute(name) !== v) v === null ? e.removeAttribute(name) : e.setAttribute(name, v); };
+const judged = e => { const v = e.validity; if (v) marked(e, 'data-fastshark-bad', v.customError || v.tooShort || v.tooLong || v.badInput ? '' : null); };
+const usedOnce = e => { judged(e); marked(e, 'data-fastshark-touched', ''); };
 const shownValue = (e, n) => { const v = e.getAttribute(n); return e.type === 'number' || e.type === 'range' ? v.replace('.', ',') : v; };
 const SAY = {
   badInput: e => e.type === 'number' ? 'Írj be egy számot.' : 'Írj be egy érvényes értéket.', typeMismatch: e => e.type === 'email' ? 'Írj be egy e-mail-címet.' : 'Írj be egy webcímet.', patternMismatch: e => `A formátum nem megfelelő.${e.title ? ` ${e.title}` : ''}`,
@@ -1039,7 +1043,7 @@ class Field {
   get willValidate() { const n = this.localName; return !(n === 'fieldset' || n === 'output' || n === 'object' || /^(hidden|reset|button)$/.test(this.type) || (n === 'input' || n === 'textarea') && this.hasAttribute('readonly') || offBy(this) || this.closest('datalist')); }
   get validity() { return cached(this, 'validity', () => new ValidityState(S, this)); }
   get validationMessage() { if (!this.willValidate) return ''; const v = this.validity; for (const p of PROBLEMS) if (v[p]) return p === 'customError' ? this[CACHE].invalid : SAY[p](this); return ''; }
-  setCustomValidity(m) { need(arguments, 1); cached(this, 'invalid', () => ''); this[CACHE].invalid = `${m}`.replace(/\r\n?/g, '\n'); }
+  setCustomValidity(m) { need(arguments, 1); cached(this, 'invalid', () => ''); this[CACHE].invalid = `${m}`.replace(/\r\n?/g, '\n'); judged(this); }
   checkValidity() { return !this.willValidate || this.validity.valid || (dispatch(this, trust(new Event('invalid', { cancelable: true })), true), false); }
   reportValidity() { if (!this.willValidate || this.validity.valid) return true; if (dispatch(this, trust(new Event('invalid', { cancelable: true })), true)) { this.focus(); $.say(this.validationMessage); } return false; }
 }
@@ -2686,7 +2690,7 @@ $.pop = (key, url) => {
   };
   const isTrip = TRIPS.delete(key); if (navigations.used()) navigations('arrives')({ isTrip, type: to ? 'traverse' : 'push', url, to, isHash: !to, user: activation.isActive }, arrive, i - HERE); else arrive(() => {});
 };
-$.hashChanged = (oldURL, newURL = $.address()) => { if (oldURL !== newURL && oldURL.split('#')[0] === newURL.split('#')[0]) dispatch(window, trust(new HashChangeEvent('hashchange', { oldURL, newURL })), true); };
+$.hashChanged = (oldURL, newURL = $.address()) => { $.aim(); if (oldURL !== newURL && oldURL.split('#')[0] === newURL.split('#')[0]) dispatch(window, trust(new HashChangeEvent('hashchange', { oldURL, newURL })), true); };
 const trust = e => { e[S].trusted = true; return e; };
 
 // ---- Copies, bytes and texts ----
@@ -4033,7 +4037,7 @@ const clickOn = (t, e) => {
 };
 // Leaving a field tells of what was typed since then.
 const known = e => { if (e[CACHE] && 'typed' in e[CACHE]) e[CACHE].typed = e.value; };
-const changed = (e, trusted) => { known(e); for (const t of ['input', 'change']) { const x = new Event(t, { bubbles: true, composed: t === 'input' }); x[S].trusted = trusted; dispatch(e, x, trusted); } };
+const changed = (e, trusted) => { known(e); if (trusted) usedOnce(e); for (const t of ['input', 'change']) { const x = new Event(t, { bubbles: true, composed: t === 'input' }); x[S].trusted = trusted; dispatch(e, x, trusted); } };
 $.chosen = e => changed(e, true);
 
 // ---- The list of a `<select>` ----
@@ -4101,7 +4105,7 @@ $.dropped = (e, x, y, list) => {
   send('dragenter'); if (send('dragover')) { send('drop'); return; } send('dragleave');
   const i = e.localName === 'label' ? e.control : e; if (i && i.localName === 'input' && i.type === 'file' && !i.disabled) { takeFiles(i, i.multiple ? files : files.slice(0, 1)); changed(i, true); }
 };
-const fireAt = (e, type) => { if (type === 'change') known(e); dispatch(e, trust(new Event(type, { bubbles: true, composed: type === 'input' })), true); };
+const fireAt = (e, type) => { if (type === 'change') { known(e); usedOnce(e); } dispatch(e, trust(new Event(type, { bubbles: true, composed: type === 'input' })), true); };
 const setBy = (e, v) => { const old = e.value; e.value = v; if (e.value === old) return false; typed.add(e); return true; };
 // Whether the mouse holds a slider now.
 $.slide = (e, x, kind) => {
@@ -4193,7 +4197,7 @@ const activate = (t, e) => {
   }
 };
 // Only what the user typed can be too long or too short.
-$.edited = e => { typed.add(e); };
+$.edited = e => { typed.add(e); judged(e); };
 const submitForm = (f, by) => {
   if (!f.isConnected) return;
   if (!f.noValidate && !(by && by.formNoValidate) && !f.reportValidity()) return;
@@ -4212,7 +4216,7 @@ $.enter = e => {
   const by = Array.prototype.find.call(f.elements, x => /^(submit|image)$/.test(x.type));
   if (by) { if (!by.disabled) by.click(); } else submitForm(f, null);
 };
-const changedText = e => { if (e[CACHE] && 'typed' in e[CACHE]) { const v = e[CACHE].typed; delete e[CACHE].typed; if (v !== e.value) dispatch(e, trust(new Event('change', { bubbles: true })), true); } };
+const changedText = e => { if (e[CACHE] && 'typed' in e[CACHE]) { const v = e[CACHE].typed; delete e[CACHE].typed; if (v !== e.value) usedOnce(e); if (v !== e.value) dispatch(e, trust(new Event('change', { bubbles: true })), true); } };
 $.focusMoved = (from, to) => {
   if (from && DRAFTS.has(from)) draft(from, '');
   if (from) changedText(from);
@@ -4662,7 +4666,7 @@ $.resized = () => {
   for (const q of queries) { const m = q.matches; if (m !== q[S].last) { q[S].last = m; dispatch(q, new MediaQueryListEvent('change', { media: q.media, matches: m }), true); } }
 };
 $.readyChanged = state => {
-  if (state === 'content') { PAGE_TIMES.domContentLoadedEventStart = now(); dispatch(doc, trust(new Event('DOMContentLoaded', { bubbles: true })), true); PAGE_TIMES.domContentLoadedEventEnd = now(); return; }
+  if (state === 'content') { $.aim(); PAGE_TIMES.domContentLoadedEventStart = now(); dispatch(doc, trust(new Event('DOMContentLoaded', { bubbles: true })), true); PAGE_TIMES.domContentLoadedEventEnd = now(); return; }
   PAGE_TIMES[state === 'complete' ? 'domComplete' : 'domInteractive'] = now();
   dispatch(doc, trust(new Event('readystatechange')), true);
   if (state !== 'complete') return;
@@ -5158,7 +5162,12 @@ const mediaOf = e => {
 };
 // Those that play are kept, even if no script knows them any more.
 const PLAYING = new Set(), SOURCES = new Map();
-const say = (e, type) => dispatch(e, trust(new Event(type)), true);
+const say = (e, type) => { if (e[M]) signs(e, e[M], type); dispatch(e, trust(new Event(type)), true); };
+const signs = (e, m, type) => {
+  if (type === 'waiting') m.waiting = true; else if (/^(playing|pause|seeked|canplay|emptied|ended)$/.test(type)) m.waiting = m.stuck = false; else if (type === 'stalled') m.stuck = true; else if (type === 'progress') m.stuck = false;
+  const all = [!m.paused && 'playing', m.muted && 'muted', m.seeking && 'seeking', m.waiting && !m.paused && 'buffering', m.waiting && m.stuck && !m.paused && 'stalled'].filter(Boolean).join(' ');
+  marked(e, 'data-fastshark-media', all || null);
+};
 const soon = (e, m, ...types) => { const turn = m.turn; $.task(() => { for (const t of types) if (m.turn === turn) say(e, t); }); };
 const giveUp = (m, name, message) => { const all = m.waits; m.waits = []; for (const w of all) w[1](new DOMException(message, name)); };
 const grant = m => { const all = m.waits; m.waits = []; for (const w of all) w[0](); };
@@ -7128,7 +7137,7 @@ if (!$.worker) {
   const onOff = (name, attr, yes, no) => accessor(HTMLElement.prototype, name, function () { for (let e = this; e; e = e.parentElement) { const v = (e.getAttribute(attr) || '').toLowerCase(); if (v === no) return false; if (v === yes || e.hasAttribute(attr) && v === '') return true; } return true; }, function (v) { this.setAttribute(attr, v ? yes : no); });
   onOff('spellcheck', 'spellcheck', 'true', 'false'); onOff('translate', 'translate', 'yes', 'no');
   reflect(HTMLElement.prototype, 'autocapitalize');
-  accessor(HTMLInputElement.prototype, 'indeterminate', function () { return !!(this[CACHE] && this[CACHE].undecided); }, function (v) { cached(this, 'undecided', () => false); this[CACHE].undecided = !!v; });
+  accessor(HTMLInputElement.prototype, 'indeterminate', function () { return !!(this[CACHE] && this[CACHE].undecided); }, function (v) { cached(this, 'undecided', () => false); this[CACHE].undecided = !!v; marked(this, 'data-fastshark-undecided', v ? '' : null); });
 
   // ---- Elements of the page's own ----
 

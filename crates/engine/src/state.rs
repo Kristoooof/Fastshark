@@ -128,6 +128,15 @@ impl State {
         }
     }
 
+    /// The place in the page that its address names.
+    pub fn aim(&mut self, id: Option<NodeId>) {
+        const NAME: &str = "data-fastshark-target";
+        self.attrs.retain(|(n, a), _| *a != NAME || Some(*n) == id);
+        if let Some(id) = id {
+            self.set(id, NAME, Some(String::new()));
+        }
+    }
+
     /// Current text of a field.
     pub fn value(&self, doc: &Document, id: NodeId) -> String {
         match self.attr(doc, id, "value") {
@@ -179,6 +188,153 @@ pub fn control(doc: &Document, id: NodeId) -> Option<Control> {
         },
         _ => return None,
     })
+}
+
+/// Attributes that decide whether a value is fine.
+pub const ABOUT_VALUES: [&str; 11] = [
+    "value",
+    "required",
+    "type",
+    "min",
+    "max",
+    "step",
+    "pattern",
+    "disabled",
+    "readonly",
+    "checked",
+    "data-fastshark-bad",
+];
+
+/// What there is to say about the value of a field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Filled {
+    Wrong,
+    InRange,
+    OutOfRange,
+    /// The button that the Enter key presses.
+    Submits,
+}
+
+impl Filled {
+    pub fn is(self, doc: &Document, id: NodeId, state: &State) -> bool {
+        let kind = || doc.attr(id, "type").unwrap_or_default().to_ascii_lowercase();
+        match self {
+            Filled::Submits => {
+                let is_submit = |n: NodeId| control(doc, n) == Some(Control::Submit);
+                let form = is_submit(id).then(|| doc.upwards(id).find(|n| doc.tag(*n) == Some("form"))).flatten();
+                form.is_some_and(|f| doc.descendants(f).find(|n| is_submit(*n)) == Some(id))
+            }
+            Filled::Wrong => is_wrong(doc, id, state, &kind()),
+            Filled::InRange | Filled::OutOfRange => {
+                let has = |n: &str| doc.attr(id, n).is_some();
+                doc.tag(id) == Some("input")
+                    && (has("min") || has("max"))
+                    && !has("disabled")
+                    && !has("readonly")
+                    && is_outside(doc, id, &state.value(doc, id), &kind()) == Some(self == Filled::OutOfRange)
+            }
+        }
+    }
+}
+
+/// Whether a value is below the smallest or above the largest one. `None` if
+/// this kind of field knows none.
+fn is_outside(doc: &Document, id: NodeId, value: &str, kind: &str) -> Option<bool> {
+    let limit = |n: &str| doc.attr(id, n).map(str::trim).filter(|v| !v.is_empty());
+    match kind {
+        "number" | "range" => {
+            let number = |v: &str| v.trim().parse::<f64>().ok();
+            let Some(v) = number(value) else { return Some(false) };
+            let (min, max) = (limit("min").and_then(number), limit("max").and_then(number));
+            Some(min.is_some_and(|m| v < m) || max.is_some_and(|m| v > m))
+        }
+        // They are written so that the order of the letters is that of time.
+        "date" | "month" | "week" | "time" | "datetime-local" => Some(
+            !value.is_empty() && (limit("min").is_some_and(|m| value < m) || limit("max").is_some_and(|m| value > m)),
+        ),
+        _ => None,
+    }
+}
+
+fn is_wrong(doc: &Document, id: NodeId, state: &State, kind: &str) -> bool {
+    let has = |n: &str| doc.attr(id, n).is_some();
+    let tag = doc.tag(id).unwrap_or_default();
+    if !matches!(tag, "input" | "select" | "textarea" | "button") || has("disabled") || has("readonly") {
+        return false;
+    }
+    if state.attr(doc, id, "data-fastshark-bad").is_some() {
+        return true;
+    }
+    let is_checked = |n: NodeId| state.attr(doc, n, "checked").is_some();
+    if tag == "select" {
+        let options = || doc.descendants(id).filter(|n| doc.tag(*n) == Some("option"));
+        let chosen = options().find(|n| state.attr(doc, *n, "selected").is_some()).or_else(|| options().next());
+        let value = chosen.map(|n| doc.attr(n, "value").map_or_else(|| doc.text_content(n), Into::into));
+        return has("required") && value.is_none_or(|v| v.trim().is_empty());
+    }
+    match kind {
+        "checkbox" => return has("required") && !is_checked(id),
+        "radio" => {
+            let name = doc.attr(id, "name").filter(|n| !n.is_empty());
+            let form = doc.upwards(id).find(|n| doc.tag(*n) == Some("form")).unwrap_or(Document::ROOT);
+            let is_mate = |n: &NodeId| {
+                doc.tag(*n) == Some("input") && doc.attr(*n, "type") == Some("radio") && doc.attr(*n, "name") == name
+            };
+            if name.is_none() {
+                return has("required") && !is_checked(id);
+            }
+            let all: Vec<NodeId> = doc.descendants(form).filter(is_mate).collect();
+            return all.iter().any(|n| doc.attr(*n, "required").is_some()) && !all.into_iter().any(is_checked);
+        }
+        "hidden" | "submit" | "button" | "reset" | "image" => return false,
+        _ if tag == "button" => return false,
+        _ => {}
+    }
+    let value = state.value(doc, id);
+    if value.is_empty() {
+        return has("required") && !matches!(kind, "range" | "color");
+    }
+    if matches!(kind, "" | "text" | "search" | "url" | "tel" | "email" | "password")
+        && let Some(p) = doc.attr(id, "pattern").filter(|_| tag == "input")
+    {
+        use fastshark_js::regex::{Options, Program};
+        let source: Vec<u16> = format!("^(?:{p})$").encode_utf16().collect();
+        let program = Options::parse("v").and_then(|o| Program::compile(&source, o).ok());
+        let text: Vec<u16> = value.encode_utf16().collect();
+        if program.is_some_and(|p| matches!(p.exec(&text, 0), Ok(None))) {
+            return true;
+        }
+    }
+    let is_mail = |v: &str| {
+        let ok = |c: char| c.is_ascii_alphanumeric() || ".!#$%&'*+/=?^_`{|}~-".contains(c);
+        v.trim().split_once('@').is_some_and(|(name, host)| {
+            let label = |l: &str| {
+                !l.is_empty()
+                    && l.len() < 64
+                    && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                    && !l.starts_with('-')
+                    && !l.ends_with('-')
+            };
+            !name.is_empty() && name.chars().all(ok) && host.split('.').all(label)
+        })
+    };
+    match kind {
+        "email" if has("multiple") => !value.split(',').all(is_mail),
+        "email" => !is_mail(&value),
+        "url" => Url::parse(value.trim()).is_err(),
+        "number" | "range" => {
+            let number = |n: &str| doc.attr(id, n).and_then(|v| v.trim().parse::<f64>().ok());
+            let step = match doc.attr(id, "step") {
+                Some(s) if s.eq_ignore_ascii_case("any") => None,
+                _ => Some(number("step").filter(|s| *s > 0.0).unwrap_or(1.0)),
+            };
+            let Ok(v) = value.trim().parse::<f64>() else { return false };
+            let from = number("min").or_else(|| number("value")).unwrap_or(0.0);
+            let is_between = |s: f64| ((v - from) / s - ((v - from) / s).round()).abs() > 1e-6;
+            is_outside(doc, id, &value, kind) == Some(true) || step.is_some_and(is_between)
+        }
+        _ => is_outside(doc, id, &value, kind) == Some(true),
+    }
 }
 
 /// The control that a click on `id` operates, looking through labels.

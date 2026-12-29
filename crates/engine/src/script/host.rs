@@ -217,6 +217,7 @@ fn go_to(vm: &mut Vm, url: Url, replace: bool, new_tab: bool, saved: Saved) {
         } else if name.is_empty() || name == "top" {
             w.scroll_to(0.0);
         }
+        take_aim(world(vm));
         // Handlers hear about it a little later.
         let hook = {
             let (dollar, key) = (world(vm).dollar, vm.heap.key("hashChanged"));
@@ -1336,6 +1337,30 @@ fn set_value(vm: &mut Vm, c: Call) -> Res {
     NOTHING
 }
 
+/// Finds what the address points to, for `:target`.
+fn aim(vm: &mut Vm, _: Call) -> Res {
+    take_aim(world(vm));
+    NOTHING
+}
+
+fn take_aim(w: &mut World) {
+    let to = w.url.fragment().filter(|f| !f.is_empty()).map(str::to_string).and_then(|name| {
+        let plain = String::from_utf8_lossy(&crate::net::percent_decode(&name)).into_owned();
+        let doc = &w.dom.doc;
+        let is = |n: &NodeId, name: &str| {
+            doc.attr(*n, "id") == Some(name) || doc.tag(*n) == Some("a") && doc.attr(*n, "name") == Some(name)
+        };
+        let find = |name: &str| doc.descendants(Document::ROOT).find(|n| is(n, name));
+        find(&name).or_else(|| find(&plain))
+    });
+    let mut state = w.session.state.clone();
+    Arc::make_mut(&mut state).aim(to);
+    if *state != *w.session.state {
+        w.session.state = state;
+        w.state_changed();
+    }
+}
+
 fn known_flag(name: &str) -> Option<&'static str> {
     ["checked", "selected", "open"].into_iter().find(|n| *n == name)
 }
@@ -2404,6 +2429,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("innerText", 1, inner_text),
         ("value", 1, value),
         ("setValue", 2, set_value),
+        ("aim", 0, aim),
         ("flag", 2, flag),
         ("setFlag", 3, set_flag),
         ("selected", 1, selected),
