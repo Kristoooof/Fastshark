@@ -64,6 +64,8 @@ pub struct BoxNode {
     pub center_content: bool,
     /// Holds floats that reach out of this box into its surroundings.
     pub has_floats: bool,
+    /// Something in it, or itself, is a part as high as what is around.
+    pub follows_height: bool,
     /// What is edited, in the focused field.
     pub caret: Option<Edited>,
     /// How wide a field is that does not say so, whatever it contains.
@@ -153,6 +155,16 @@ impl BoxNode {
     }
 
     pub fn new(node: NodeId, style: &Arc<ComputedStyle>, kind: BoxKind) -> Self {
+        let part = |v: &Size| matches!(v, Size::Len(l) if l.has_percent());
+        let inside = match &kind {
+            BoxKind::Block(v) | BoxKind::Flex(v) | BoxKind::Grid(v) => v.iter().any(|b| b.follows_height),
+            BoxKind::Inline(items) => items.iter().any(|i| match i {
+                Item::Atomic(b) | Item::Float(b) => b.follows_height,
+                _ => false,
+            }),
+            _ => false,
+        };
+        let follows_height = inside || part(&style.height) || part(&style.min_height) || part(&style.max_height);
         BoxNode {
             node,
             style: style.clone(),
@@ -162,6 +174,7 @@ impl BoxNode {
             marker: None,
             center_content: false,
             has_floats: false,
+            follows_height,
             caret: None,
             natural: None,
             bullet: None,

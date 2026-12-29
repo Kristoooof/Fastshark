@@ -757,13 +757,24 @@ struct Space {
     shrink: bool,
     /// Items of flexboxes and grids keep the margins of what is in them.
     alone: bool,
+    /// `forced_h` is only what came out: parts of it are parts of nothing.
+    loose: bool,
     /// Where the border box lies in the current formatting context.
     origin: (f32, f32),
 }
 
 impl Space {
     fn new(width: f32, height: Option<f32>) -> Self {
-        Space { width, height, forced_w: None, forced_h: None, shrink: false, alone: false, origin: (0.0, 0.0) }
+        Space {
+            width,
+            height,
+            forced_w: None,
+            forced_h: None,
+            shrink: false,
+            alone: false,
+            loose: false,
+            origin: (0.0, 0.0),
+        }
     }
 }
 
@@ -856,6 +867,8 @@ struct Out<'a> {
 struct Inner<'a> {
     children: Vec<Child>,
     height: f32,
+    /// As high as the lines of a flexbox would be by themselves.
+    least: f32,
     top: Margin,
     bottom: Margin,
     through: bool,
@@ -879,7 +892,9 @@ struct Ctx<'a> {
     high: f32,
     /// Tracks for the grids inside of others that are being laid out.
     lent: RefCell<HashMap<usize, grid::BothLent>>,
-    intrinsic: RefCell<HashMap<usize, (f32, f32)>>,
+    intrinsic: RefCell<HashMap<(usize, u32), (f32, f32)>>,
+    /// What percentages of a height refer to where the work is right now.
+    around: Cell<Option<f32>>,
     floats: RefCell<Floats>,
     /// Results of the last layout, and which elements they are wrong for.
     before: Option<(&'a Kept, &'a HashSet<NodeId>)>,
@@ -912,7 +927,7 @@ struct KeptOut {
 #[derive(Default)]
 pub struct Kept {
     outs: HashMap<KeptKey, KeptOut>,
-    intrinsic: HashMap<(NodeId, Display), (f32, f32)>,
+    intrinsic: HashMap<(NodeId, Display, u32), (f32, f32)>,
     /// Which of the places that a box may have is good, and which one was when
     /// the user saw it last.
     trying: Tried,
@@ -1041,6 +1056,7 @@ pub fn layout_again(
         lent: RefCell::default(),
         high: viewport.height,
         intrinsic: RefCell::default(),
+        around: Cell::new(None),
         floats: RefCell::default(),
         before,
         kept: RefCell::new(before.map_or_else(Kept::default, |(k, _)| Kept {
@@ -1228,9 +1244,32 @@ fn settle<'a>(p: Pending<'a>, out: Out<'a>, (x, y): (f32, f32)) -> (Child, Vec<P
     (Child { x, y, frag }, nested)
 }
 
+/// A box that is so many times wider than high, without what is `around` it.
+#[derive(Clone, Copy)]
+struct Shape {
+    ratio: f32,
+    around: (f32, f32),
+}
+
+impl Shape {
+    fn height(&self, w: f32) -> f32 {
+        (w - self.around.0).max(0.0) / self.ratio + self.around.1
+    }
+
+    fn width(&self, h: f32) -> f32 {
+        (h - self.around.1).max(0.0) * self.ratio + self.around.0
+    }
+}
+
 impl<'a> Ctx<'a> {
     /// Applies `min-width`/`max-width` to a border box width.
     fn clamp_width(&self, b: &'a BoxNode, w: f32, base: f32, e: &Edges) -> f32 {
+        let (min, max) = self.limits(b, base, e);
+        w.min(max).max(min)
+    }
+
+    /// The smallest and the largest width of a border box.
+    fn limits(&self, b: &'a BoxNode, base: f32, e: &Edges) -> (f32, f32) {
         let s = &b.style;
         let extra = if s.border_box { 0.0 } else { e.horizontal() };
         let get = |v: &Size| match v {
@@ -1240,15 +1279,18 @@ impl<'a> Ctx<'a> {
             Size::MaxContent | Size::FitContent => Some(self.intrinsic(b).1 - e.margin_h()),
         };
         let max = get(&s.max_width).unwrap_or(f32::INFINITY);
-        let min = get(&s.min_width).unwrap_or(0.0).max(e.horizontal());
-        w.min(max).max(min)
+        (get(&s.min_width).unwrap_or(0.0).max(e.horizontal()), max)
     }
 
     fn clamp_height(&self, s: &ComputedStyle, h: f32, base: Option<f32>, e: &Edges) -> f32 {
+        let (min, max) = self.limits_h(s, base, e);
+        h.min(max).max(min)
+    }
+
+    fn limits_h(&self, s: &ComputedStyle, base: Option<f32>, e: &Edges) -> (f32, f32) {
         let extra = if s.border_box { 0.0 } else { e.vertical() };
         let max = s.max_height.resolve(base).map_or(f32::INFINITY, |v| v + extra);
-        let min = s.min_height.resolve(base).map_or(0.0, |v| v + extra).max(e.vertical());
-        h.min(max).max(min)
+        (s.min_height.resolve(base).map_or(0.0, |v| v + extra).max(e.vertical()), max)
     }
 
     /// Border box width from the `width` property alone.
@@ -1295,7 +1337,7 @@ impl<'a> Ctx<'a> {
                 bits(space.height),
                 bits(space.forced_w),
                 bits(space.forced_h),
-                u32::from(space.shrink) | u32::from(space.alone) << 1,
+                u32::from(space.shrink) | u32::from(space.alone) << 1 | u32::from(space.loose) << 2,
             ],
         );
         if let Some(o) = self.outs.borrow().get(&key) {
@@ -1347,6 +1389,13 @@ impl<'a> Ctx<'a> {
     }
 
     fn layout_uncached(&self, b: &'a BoxNode, space: Space) -> Out<'a> {
+        let before = self.around.replace(space.height);
+        let out = self.layout_inside(b, space);
+        self.around.set(before);
+        out
+    }
+
+    fn layout_inside(&self, b: &'a BoxNode, space: Space) -> Out<'a> {
         let s = &b.style;
         let mut e = Edges::new(s, space.width);
         if let BoxKind::Image { natural, .. } = &b.kind {
@@ -1356,10 +1405,19 @@ impl<'a> Ctx<'a> {
             return self.turned(b, inner, *way, space, &e);
         }
         let is_table = matches!(b.kind, BoxKind::Table(_));
+        let shape = self.shape(b, &e).filter(|_| !is_table);
+        let given_h = space.forced_h.or_else(|| self.specified_height(s, space.height, &e));
         let w = match space.forced_w {
             Some(w) => w.max(e.horizontal()),
             None => {
-                let w = self.specified_width(b, space.width, &e).unwrap_or_else(|| {
+                let w = self.specified_width(b, space.width, &e);
+                let by_height = || {
+                    let h = self.clamp_height(s, given_h?, space.height, &e);
+                    // What is inside has to fit.
+                    let least = if s.min_width.is_auto() && !s.is_scroll_box() { self.content_width(b).0 } else { 0.0 };
+                    Some(shape?.width(h).max(least + e.horizontal()))
+                };
+                let w = w.or_else(by_height).unwrap_or_else(|| {
                     // Buttons are as wide as what is in them.
                     if space.shrink || is_table || b.center_content {
                         self.fit_content(b, space.width, &e)
@@ -1391,16 +1449,15 @@ impl<'a> Ctx<'a> {
             let gap = Box::new([((high - line) / 2.0).max(0.0), x, x + out.frag.w]);
             (Child { x, y, frag: out.frag }, gap)
         });
-        let mut definite = space.forced_h.or_else(|| self.specified_height(s, space.height, &e));
-        if definite.is_none()
-            && let Some(r) = s.aspect_ratio
-        {
-            definite = Some(w / r);
-        }
+        let by_width = shape.filter(|_| given_h.is_none()).map(|r| r.height(w));
+        let definite = given_h.or(by_width);
         let ch = definite.map(|h| (self.clamp_height(s, h, space.height, &e) - e.vertical()).max(0.0));
         let min_h = (self.clamp_height(s, 0.0, space.height, &e) - e.vertical()).max(0.0);
 
         let root = space.alone || b.is_formatting_root() || space.forced_h.is_some() || space.forced_w.is_some();
+        let simple = matches!(b.kind, BoxKind::Block(_) | BoxKind::Inline(_));
+        let ch = ch.filter(|_| !(space.loose && simple));
+        self.around.set(ch);
         let origin = if root { (0.0, 0.0) } else { (space.origin.0 + e.left(), space.origin.1 + e.top()) };
         let mut inner = match &b.kind {
             BoxKind::Block(_) | BoxKind::Inline(_) if s.columns.is_some() => self.in_columns(b, cw, ch),
@@ -1415,6 +1472,17 @@ impl<'a> Ctx<'a> {
             BoxKind::Table(t) => self.table(b, t, cw, ch),
             BoxKind::Image { .. } | BoxKind::Turned(..) => Inner::default(),
         };
+        let most = self.limits_h(s, space.height, &e).1 - e.vertical();
+        if definite.is_none() && inner.height > most + 0.01 {
+            // The items share what `max-height` leaves.
+            match &b.kind {
+                BoxKind::Grid(items) if grid::shares_height(s) => {
+                    inner = self.grid(b, items, cw, Some(most.max(0.0)), min_h);
+                }
+                BoxKind::Flex(items) => inner = self.flex(b, items, cw, Some(most.max(0.0)), min_h),
+                _ => {}
+            }
+        }
         if root {
             // Formatting contexts contain their floats.
             inner.height = inner.height.max(self.floats.borrow().bottom(Clear::Both));
@@ -1440,7 +1508,10 @@ impl<'a> Ctx<'a> {
         let h = match space.forced_h {
             Some(h) => h.max(e.vertical()),
             None => {
-                let h = self.clamp_height(s, definite.unwrap_or(auto_h), space.height, &e);
+                auto_h = auto_h.max(inner.least + e.vertical());
+                let least = by_width.is_some() && s.min_height.is_auto() && !s.is_scroll_box();
+                let h = definite.map_or(auto_h, |h| if least { h.max(auto_h) } else { h });
+                let h = self.clamp_height(s, h, space.height, &e);
                 if is_table { h.max(auto_h) } else { h }
             }
         };
@@ -1606,43 +1677,74 @@ impl<'a> Ctx<'a> {
         Child { x: at.0, y: at.1, frag: Arc::new(frag) }
     }
 
+    /// How the width of a box and its height depend on each other.
+    fn shape(&self, b: &BoxNode, e: &Edges) -> Option<Shape> {
+        let edges = (e.horizontal(), e.vertical());
+        let own = match &b.kind {
+            // The page in a frame takes any shape.
+            BoxKind::Image { natural: (w, h), .. } if *w > 0.0 && *h > 0.0 && !b.is_frame() => Some(w / h),
+            _ => None,
+        };
+        match (b.style.aspect_ratio, own) {
+            (Some(r), own) if !r.natural || own.is_none() => {
+                let around = if b.style.border_box && !r.natural { (0.0, 0.0) } else { edges };
+                Some(Shape { ratio: r.w / r.h, around })
+            }
+            (_, own) => own.map(|ratio| Shape { ratio, around: edges }),
+        }
+    }
+
+    /// Border box of something with a natural size. Without `space` nothing is
+    /// known about what is around it.
+    fn replaced_size(&self, b: &'a BoxNode, natural: (f32, f32), space: Option<Space>, e: &Edges) -> (f32, f32) {
+        let s = &b.style;
+        let shape = self.shape(b, e);
+        let alone = Space::new(0.0, self.around.get());
+        let part = |v: &Size| matches!(v, Size::Len(l) if l.has_percent()) && space.is_none();
+        let (known, space) = (space.is_some(), space.unwrap_or(alone));
+        let (mut x, y) = (self.limits(b, space.width, e), self.limits_h(s, space.height, e));
+        if part(&s.max_width) {
+            x.1 = f32::INFINITY;
+        }
+        let within = |v: f32, (min, max): (f32, f32)| v.min(max).max(min);
+        let wide = matches!(s.width, Size::Len(_)) && !part(&s.width) || known;
+        let own = || if wide { self.specified_width(b, space.width, e) } else { None };
+        let w = || own().map(|w| within(w, x));
+        let w = space.forced_w.or_else(w);
+        let h = space.forced_h.or_else(|| self.specified_height(s, space.height, e).map(|h| within(h, y)));
+        let edges = (e.horizontal(), e.vertical());
+        let (nw, nh) = (natural.0 + edges.0, natural.1 + edges.1);
+        match (w, h, shape) {
+            (Some(w), Some(h), _) => (w, h),
+            (Some(w), None, Some(r)) => (w, within(r.height(w), y)),
+            (None, Some(h), Some(r)) => (within(r.width(h), x), h),
+            (w, h, None) => (w.unwrap_or_else(|| within(nw, x)), h.unwrap_or_else(|| within(nh, y))),
+            (None, None, Some(r)) => {
+                let nh = if natural.0 > 0.0 { r.height(nw) } else { nh };
+                // As in the table of CSS 2.
+                let ((x0, x1), (y0, y1)) = (x, y);
+                match (nw < x0, nw > x1, nh < y0, nh > y1) {
+                    (_, true, _, true) if r.height(x1) <= y1 => (x1, r.height(x1).max(y0)),
+                    (_, true, _, true) => (r.width(y1).max(x0), y1),
+                    (true, _, true, _) if r.height(x0) >= y0 => (x0, r.height(x0).min(y1)),
+                    (true, _, true, _) => (r.width(y0).min(x1), y0),
+                    (true, _, _, true) => (x0, y1),
+                    (_, true, true, _) => (x1, y0),
+                    (_, true, ..) => (x1, r.height(x1).max(y0)),
+                    (true, ..) => (x0, r.height(x0).min(y1)),
+                    (.., true) => (r.width(y1).max(x0), y1),
+                    (_, _, true, _) => (r.width(y0).min(x1), y0),
+                    _ => (nw, nh),
+                }
+            }
+        }
+    }
+
     /// Images and other content with a natural size.
     fn replaced(&self, b: &'a BoxNode, natural: (f32, f32), space: Space, e: &Edges) -> Out<'a> {
         let s = &b.style;
-        let (nw, nh) = natural;
-        // The page in a frame takes any shape.
-        let ratio = if nw > 0.0 && nh > 0.0 && !b.is_frame() { Some(nw / nh) } else { None };
-        let ratio = s.aspect_ratio.filter(|_| ratio.is_none()).or(ratio);
-        let w = space.forced_w.or_else(|| self.specified_width(b, space.width, e)).map(|w| w - e.horizontal());
-        let h = space.forced_h.or_else(|| self.specified_height(s, space.height, e)).map(|h| h - e.vertical());
-        let (mut cw, mut ch) = match (w, h, ratio) {
-            (Some(w), Some(h), _) => (w, h),
-            (Some(w), None, Some(r)) => (w, w / r),
-            (Some(w), None, None) => (w, nh),
-            (None, Some(h), Some(r)) => (h * r, h),
-            (None, Some(h), None) => (nw, h),
-            (None, None, _) => natural,
-        };
-        if space.forced_w.is_none() {
-            let clamped = (self.clamp_width(b, cw + e.horizontal(), space.width, e) - e.horizontal()).max(0.0);
-            if h.is_none()
-                && clamped != cw
-                && let Some(r) = ratio
-            {
-                ch = clamped / r;
-            }
-            cw = clamped;
-        }
-        if space.forced_h.is_none() {
-            let clamped = (self.clamp_height(s, ch + e.vertical(), space.height, e) - e.vertical()).max(0.0);
-            if w.is_none()
-                && clamped != ch
-                && let Some(r) = ratio
-            {
-                cw = clamped * r;
-            }
-            ch = clamped;
-        }
+        let (w, h) = self.replaced_size(b, natural, Some(space), e);
+        let (cw, ch) = ((w - e.horizontal()).max(0.0), (h - e.vertical()).max(0.0));
         let kind = match &b.kind {
             BoxKind::Image { data: Some(i), .. } => FragmentKind::Image(i.clone(), [e.left(), e.top(), cw, ch]),
             _ => FragmentKind::Box,
@@ -1782,14 +1884,27 @@ impl<'a> Ctx<'a> {
 
     /// Min-content and max-content width, including margins.
     fn intrinsic(&self, b: &'a BoxNode) -> (f32, f32) {
-        let key = b as *const BoxNode as usize;
+        let bits = self.around.get().filter(|_| b.follows_height).map_or(u32::MAX, f32::to_bits);
+        let key = (b as *const BoxNode as usize, bits);
         if let Some(v) = self.intrinsic.borrow().get(&key) {
             return *v;
         }
-        let kept_key = (b.node, b.style.display);
+        let kept_key = (b.node, b.style.display, key.1);
         let before = self.before.filter(|(_, stale)| b.own && b.marker.is_none() && !stale.contains(&b.node));
         let v = before.and_then(|(k, _)| k.intrinsic.get(&kept_key).copied());
-        let v = v.unwrap_or_else(|| self.intrinsic_uncached(b));
+        let v = v.unwrap_or_else(|| {
+            // What is inside refers to this box.
+            let around = self.around.get();
+            let e = Edges::new(&b.style, 0.0);
+            let h = self.specified_height(&b.style, around, &e);
+            let h = h.map(|h| (self.clamp_height(&b.style, h, around, &e) - e.vertical()).max(0.0));
+            if !matches!(b.kind, BoxKind::Image { .. }) {
+                self.around.set(h.or(around.filter(|_| b.anonymous)));
+            }
+            let v = self.intrinsic_uncached(b);
+            self.around.set(around);
+            v
+        });
         if b.own {
             self.kept.borrow_mut().intrinsic.insert(kept_key, v);
         }
@@ -1802,6 +1917,14 @@ impl<'a> Ctx<'a> {
         // Percentages have no base here and count as zero.
         let e = Edges::new(s, 0.0);
         let extra = e.horizontal();
+        if let BoxKind::Image { natural, .. } = &b.kind {
+            let w = self.replaced_size(b, *natural, None, &e).0;
+            // `100%` lets it shrink to nothing.
+            let part = |v: &Size| matches!(v, Size::Len(l) if l.has_percent());
+            let shrinks = part(&s.max_width) || part(&s.width);
+            let least = if shrinks { self.limits(b, 0.0, &e).0 } else { w };
+            return (least + e.margin_h(), w.max(least) + e.margin_h());
+        }
         let fixed = |v: &Size| match v {
             Size::Len(l) if !l.has_percent() => Some(l.resolve(0.0) + if s.border_box { 0.0 } else { extra }),
             _ => None,
@@ -1866,12 +1989,11 @@ impl<'a> Ctx<'a> {
                 (w, w)
             }
             BoxKind::Table(t) => self.table_intrinsic(b, t),
-            BoxKind::Image { natural, .. } => {
-                let w = match (s.height.resolve(None), natural) {
-                    (Some(h), (nw, nh)) if *nh > 0.0 && !b.is_frame() => h * nw / nh,
-                    _ => natural.0,
-                };
-                (if can_shrink { 0.0 } else { w }, w)
+            BoxKind::Image { .. } => {
+                let e = Edges::new(s, 0.0);
+                let of = self.intrinsic(b);
+                let own = |v: f32| (v - e.margin_h() - e.horizontal()).max(0.0);
+                (own(of.0), own(of.1))
             }
         }
     }

@@ -646,7 +646,9 @@ fn rare(s: &ComputedStyle, name: &str) -> Option<String> {
         "contain-intrinsic-block-size" => s.words.get(Word::ContainHeight).into(),
         "break-inside" | "page-break-inside" => if s.unbroken { "avoid" } else { "auto" }.into(),
         "appearance" | "-webkit-appearance" => if s.plain { "none" } else { "auto" }.into(),
-        "aspect-ratio" => s.aspect_ratio.map_or("auto".into(), |r| format!("{} / 1", number(r))),
+        "aspect-ratio" => s.aspect_ratio.map_or("auto".into(), |r| {
+            format!("{}{} / {}", if r.natural { "auto " } else { "" }, number(r.w), number(r.h))
+        }),
         "accent-color" => s.accent.map_or("auto".into(), color),
         "-webkit-text-fill-color" => color(s.letters.unwrap_or(s.color)),
         "border-spacing" => match s.border_spacing {

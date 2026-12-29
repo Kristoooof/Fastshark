@@ -15,6 +15,15 @@ use crate::style::ComputedStyle;
 use crate::text::Axes;
 use std::sync::Arc;
 
+/// `aspect-ratio`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ratio {
+    pub w: f32,
+    pub h: f32,
+    /// Pictures keep their own.
+    pub natural: bool,
+}
+
 macro_rules! keywords {
     ($(#[$m:meta])* $name:ident { $($var:ident = $first:literal $(| $kw:literal)*),+ $(,)? }) => {
         $(#[$m])*
@@ -446,7 +455,7 @@ pub enum Property {
     MinHeight(Size<Calc>),
     MaxWidth(Size<Calc>),
     MaxHeight(Size<Calc>),
-    AspectRatio(Option<f32>),
+    AspectRatio(Option<Ratio>),
     Margin(usize, Size<Calc>),
     Padding(usize, Calc),
     Inset(usize, Size<Calc>),
@@ -1320,10 +1329,10 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         "max-height" | "max-block-size" => Property::MaxHeight(size(one?)?),
         "aspect-ratio" => {
             let n: Vec<f32> = w.iter().filter_map(|c| number(c)).collect();
+            let natural = w.iter().any(|c| keyword(c).is_some_and(|k| k == "auto"));
             Property::AspectRatio(match n.as_slice() {
-                [] => None,
-                [a] => Some(*a),
-                [a, b, ..] if *b > 0.0 => Some(a / b),
+                [a] => Some(Ratio { w: *a, h: 1.0, natural }),
+                [a, b] => Some(Ratio { w: *a, h: *b, natural }),
                 _ => None,
             })
         }
@@ -2034,7 +2043,7 @@ impl Property {
             Property::MinHeight(v) => s.min_height = size(v),
             Property::MaxWidth(v) => s.max_width = size(v),
             Property::MaxHeight(v) => s.max_height = size(v),
-            Property::AspectRatio(v) => s.aspect_ratio = v.filter(|r| *r > 0.0),
+            Property::AspectRatio(v) => s.aspect_ratio = v.filter(|r| r.w > 0.0 && r.h > 0.0),
             Property::Margin(i, v) => s.margin[*i] = size(v),
             Property::Padding(i, v) => s.padding[*i] = len(v),
             Property::Inset(i, v) => s.inset[*i] = size(v),

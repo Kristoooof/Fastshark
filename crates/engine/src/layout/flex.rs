@@ -4,6 +4,7 @@ use super::boxes::{BoxKind, BoxNode};
 use super::{Child, Ctx, Edges, Inner, Out, Pending, Space, relative_offset};
 use crate::css::property::{Align, FlexDirection, FlexWrap, Size};
 use crate::css::values::Lp;
+use crate::style::ComputedStyle;
 use std::sync::Arc;
 
 struct Item<'a> {
@@ -34,6 +35,11 @@ pub(super) fn distribute(align: Align, free: f32, count: usize) -> (f32, f32) {
         Align::SpaceEvenly if free > 0.0 => (free / (n + 1.0), free / (n + 1.0)),
         _ => (0.0, 0.0),
     }
+}
+
+/// Whether only its contents say how high it is.
+fn is_loose(s: &ComputedStyle) -> bool {
+    !matches!(s.height, Size::Len(_)) && s.aspect_ratio.is_none()
 }
 
 impl<'a> Ctx<'a> {
@@ -85,7 +91,7 @@ impl<'a> Ctx<'a> {
             if i.style.is_out_of_flow() {
                 continue;
             }
-            items.push(self.flex_item(i, row, width, height));
+            items.push(self.flex_item(b, i, row, width, height));
         }
 
         // Lines.
@@ -106,6 +112,7 @@ impl<'a> Ctx<'a> {
         }
 
         let mut line_cross = Vec::with_capacity(lines.len());
+        let mut leasts = Vec::new();
         for l in &lines {
             let line = &mut items[l.clone()];
             let gaps = main_gap * (line.len() - 1) as f32;
@@ -115,7 +122,7 @@ impl<'a> Ctx<'a> {
             let available = main_size.unwrap_or(hypothetical.max(if row { 0.0 } else { min_height }));
             resolve_flexible(line, available - gaps, hypothetical < available, &outer);
 
-            let mut tallest = 0.0f32;
+            let (mut tallest, mut least) = (0.0f32, 0.0f32);
             // Baseline alignment: room above and below the shared baseline.
             let (mut up, mut down) = (0.0f32, 0.0f32);
             for i in line.iter_mut() {
@@ -125,6 +132,7 @@ impl<'a> Ctx<'a> {
                     space.forced_w = Some(i.size);
                 } else {
                     space.forced_h = Some(i.size);
+                    space.loose = height.is_none() && is_loose(&i.b.style);
                     if self.stretches(i, align, row) {
                         space.shrink = false;
                     }
@@ -138,10 +146,26 @@ impl<'a> Ctx<'a> {
                     down = down.max(i.cross + margins - base);
                 }
                 tallest = tallest.max(i.cross + margins);
+                // Who fills the line asks for nothing.
+                let fills = row && s.flex_wrap == FlexWrap::NoWrap && self.stretches(i, align, row);
+                least = least.max(match height.filter(|_| fills) {
+                    Some(h) => self.clamp_height(&i.b.style, h - margins, height, &i.e) + margins,
+                    None => i.cross + margins,
+                });
                 i.out = Some(out);
             }
+            leasts.push(least.max(up + down));
             line_cross.push((tallest.max(up + down), up));
         }
+        r.least = if row {
+            leasts.iter().sum::<f32>() + cross_gap * lines.len().saturating_sub(1) as f32
+        } else {
+            let of = |l: &std::ops::Range<usize>| {
+                let gaps = main_gap * (l.len() - 1) as f32;
+                items[l.clone()].iter().map(|i| outer(i, i.base.min(i.max).max(i.min))).sum::<f32>() + gaps
+            };
+            lines.iter().map(of).fold(0.0, f32::max)
+        };
         let cross_size = if row { height } else { Some(width) };
         if let (1, Some(c), FlexWrap::NoWrap) = (lines.len(), cross_size, s.flex_wrap) {
             line_cross[0].0 = c;
@@ -204,8 +228,11 @@ impl<'a> Ctx<'a> {
                     } else {
                         self.clamp_width(i.b, target, width, &i.e)
                     };
-                    if (target - i.cross).abs() > 0.01 {
+                    // Now parts of its height are known as well.
+                    let settles = row && height.is_none() && i.b.follows_height;
+                    if settles || (target - i.cross).abs() > 0.01 {
                         let mut space = Space::new(width, height);
+                        space.loose = !row && height.is_none() && is_loose(&i.b.style);
                         (space.forced_w, space.forced_h) =
                             if row { (Some(i.size), Some(target)) } else { (Some(target), Some(i.size)) };
                         i.out = Some(self.layout(i.b, space));
@@ -279,26 +306,52 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn stretches(&self, i: &Item, align: Align, row: bool) -> bool {
-        let s = &i.b.style;
+    fn stretches_box(&self, b: &BoxNode, align: Align, row: bool) -> bool {
+        let s = &b.style;
         let auto_size = if row { s.height.is_auto() } else { s.width.is_auto() };
         let (a, z) = if row { (0, 2) } else { (3, 1) };
-        matches!(align, Align::Normal | Align::Stretch)
-            && auto_size
-            && s.aspect_ratio.is_none()
-            && !s.margin[a].is_auto()
-            && !s.margin[z].is_auto()
-            && !matches!(i.b.kind, BoxKind::Image { .. } if align == Align::Normal && s.width.is_auto())
+        matches!(align, Align::Normal | Align::Stretch) && auto_size && !s.margin[a].is_auto() && !s.margin[z].is_auto()
     }
 
-    fn flex_item(&self, b: &'a BoxNode, row: bool, width: f32, height: Option<f32>) -> Item<'a> {
+    fn stretches(&self, i: &Item, align: Align, row: bool) -> bool {
+        self.stretches_box(i.b, align, row)
+    }
+
+    /// How large an item is across, if that is known before its contents.
+    fn cross_of(
+        &self,
+        around: &BoxNode,
+        b: &'a BoxNode,
+        row: bool,
+        width: f32,
+        height: Option<f32>,
+        e: &Edges,
+    ) -> Option<f32> {
+        let s = &b.style;
+        let fills = around.style.flex_wrap == FlexWrap::NoWrap && self.stretches_box(b, self.align(b, around), row);
+        if row {
+            let h = self.specified_height(s, height, e).or_else(|| height.filter(|_| fills).map(|h| h - e.margin_v()));
+            h.map(|h| self.clamp_height(s, h, height, e))
+        } else {
+            let w = self.specified_width(b, width, e).or_else(|| fills.then(|| width - e.margin_h()));
+            w.map(|w| self.clamp_width(b, w, width, e))
+        }
+    }
+
+    fn flex_item(&self, around: &BoxNode, b: &'a BoxNode, row: bool, width: f32, height: Option<f32>) -> Item<'a> {
         let s = &b.style;
         let e = Edges::new(s, width);
         let edges = if row { e.horizontal() } else { e.vertical() };
         let main = if row { Some(width) } else { height };
         let extra = if s.border_box { 0.0 } else { edges };
+        let shape = self.shape(b, &e);
+        let cross = shape.and_then(|_| self.cross_of(around, b, row, width, height, &e));
+        // Along the line, by its size across and its proportions.
+        let carried = shape.zip(cross).map(|(r, c)| if row { r.width(c) } else { r.height(c) });
         let content = || {
-            if row {
+            if let Some(v) = carried {
+                v
+            } else if row {
                 self.intrinsic(b).1 - e.margin_h()
             } else {
                 self.layout(b, Space { alone: true, ..Space::new(width, height) }).frag.h
@@ -331,7 +384,8 @@ impl<'a> Ctx<'a> {
                 } else {
                     self.layout(b, Space { alone: true, ..Space::new(width, None) }).frag.h
                 };
-                specified(own).map_or(floor, |v| v.min(floor)).min(max)
+                let replaced = matches!(b.kind, BoxKind::Image { .. });
+                specified(own).or(carried.filter(|_| replaced)).map_or(floor, |v| v.min(floor)).min(max)
             }
             v => specified(v).unwrap_or(edges),
         };

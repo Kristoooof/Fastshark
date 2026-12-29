@@ -1035,3 +1035,8 @@ fn agreeing() {
 fn grabbing() {
     compare("grabbing");
 }
+
+#[test]
+fn picture_boxes() {
+    compare("picture_boxes");
+}

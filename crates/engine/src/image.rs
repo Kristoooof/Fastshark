@@ -59,11 +59,14 @@ fn reader(bytes: &[u8]) -> Option<ImageReader<Cursor<&[u8]>>> {
     Some(r)
 }
 
+/// Pixels in one picture.
+const MOST: u64 = 1 << 28;
+
 /// What a file may ask for.
 pub(crate) fn limited() -> Limits {
     let mut limits = Limits::default();
-    limits.max_image_width = Some(16_384);
-    limits.max_image_height = Some(16_384);
+    limits.max_image_width = Some(65_535);
+    limits.max_image_height = Some(65_535);
     limits.max_alloc = Some(256 << 20);
     limits
 }
@@ -98,7 +101,7 @@ impl ImageData {
             std::mem::swap(&mut width, &mut height);
         }
         drop(d);
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MOST {
             return None;
         }
         Some(ImageData::still(bytes, width, height))

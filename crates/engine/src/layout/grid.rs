@@ -3,8 +3,9 @@
 use super::boxes::{BoxKind, BoxNode};
 use super::{Child, Ctx, Edges, Inner, Pending, Space, relative_offset};
 use crate::css::grid::{Areas, Breadth, Count, Item, Line, Track, Tracks};
-use crate::css::property::Align;
+use crate::css::property::{Align, Size};
 use crate::fast::HashMap;
+use crate::style::ComputedStyle;
 use std::sync::Arc;
 
 /// Hostile styles must not allocate grids of any size.
@@ -373,6 +374,26 @@ fn area(starts: &[f32], sizes: &[f32], start: usize, span: usize) -> (f32, f32) 
     (starts[start], starts[last] + sizes[last] - starts[start])
 }
 
+/// Whether some of the rows take what is left.
+pub(super) fn shares_height(s: &ComputedStyle) -> bool {
+    fn any(l: &Tracks) -> bool {
+        l.iter().any(|i| match i {
+            Item::Track(t) => matches!(t.max, Breadth::Fr(_)),
+            Item::Repeat(_, l) => any(l),
+            _ => false,
+        })
+    }
+    s.grid.as_ref().is_some_and(|g| any(&g.rows) || any(&g.auto_rows))
+}
+
+/// Whether this size depends on what is inside or around.
+fn follows(v: &Size) -> bool {
+    match v {
+        Size::Len(l) => l.has_percent(),
+        v => v.is_auto(),
+    }
+}
+
 fn stretches(a: Align) -> bool {
     matches!(a, Align::Normal | Align::Stretch)
 }
@@ -524,8 +545,18 @@ impl<'a> Ctx<'a> {
                     return all.into_iter().map(|w| w.inside(p.column, p.columns, sides, gap - own)).collect();
                 }
                 let (min, max) = self.intrinsic(p.b);
-                // Scrollable items may be squeezed to nothing.
-                let min = if p.b.style.is_scroll_box() && p.b.style.width.is_auto() { 0.0 } else { min };
+                let s = &p.b.style;
+                // Scrollable items may be squeezed to nothing, others as far as they say.
+                let min = if !follows(&s.width) {
+                    min
+                } else if let Size::Len(_) = &s.min_width {
+                    let e = Edges::new(s, 0.0);
+                    self.clamp_width(p.b, 0.0, 0.0, &e) + e.margin_h()
+                } else if s.is_scroll_box() {
+                    0.0
+                } else {
+                    min
+                };
                 vec![Want { start: p.column, span: p.columns, min, max }]
             })
             .collect()
@@ -590,7 +621,17 @@ impl<'a> Ctx<'a> {
             });
             let out = self.lending(p.b, self.space_in(b, p.b, w, None), [columns, None]);
             let h = out.frag.h + Edges::new(&p.b.style, w).margin_v();
-            let min = if p.b.style.is_scroll_box() && p.b.style.height.is_auto() && p.rows > 1 { 0.0 } else { h };
+            let s = &p.b.style;
+            let e = Edges::new(s, w);
+            let min = if !follows(&s.height) {
+                h
+            } else if let Size::Len(_) = &s.min_height {
+                self.clamp_height(s, 0.0, None, &e) + e.margin_v()
+            } else if s.is_scroll_box() {
+                0.0
+            } else {
+                h
+            };
             row_wants.push(Want { start: p.row, span: p.rows, min, max: h });
         }
         Halfway { rows, placed, xs, widths, row_wants, gaps: (gap_x, gap_y) }

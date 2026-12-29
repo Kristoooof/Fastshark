@@ -288,7 +288,7 @@ pub struct ComputedStyle {
     pub min_height: Size,
     pub max_width: Size,
     pub max_height: Size,
-    pub aspect_ratio: Option<f32>,
+    pub aspect_ratio: Option<Ratio>,
     pub margin: [Size; 4],
     pub padding: [Lp; 4],
     pub inset: [Size; 4],

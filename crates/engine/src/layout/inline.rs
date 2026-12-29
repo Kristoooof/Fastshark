@@ -1120,6 +1120,8 @@ impl<'a> LineBuilder<'_, 'a> {
         let mut edge_height = 0.0f32;
 
         let mut placed: Vec<Option<(Child, Place)>> = Vec::new();
+        // What left the boxes in this line.
+        let mut nested: Vec<(usize, &[Pending<'a>])> = Vec::new();
         let mut spans: Vec<Span<'a>> = Vec::new();
         let mut run: Option<Run<'a>> = None;
         let mut blocks: Vec<(usize, bool)> = Vec::new();
@@ -1226,6 +1228,9 @@ impl<'a> LineBuilder<'_, 'a> {
                         frag: o.frag.clone(),
                     };
                     let c = if matches!(place, Place::Bottom) { Child { y: dy - e.margin[2], ..c } } else { c };
+                    if !o.pending.is_empty() {
+                        nested.push((placed.len(), &o.pending[..]));
+                    }
                     placed.push(Some((c, place)));
                     x += t.width;
                 }
@@ -1316,13 +1321,16 @@ impl<'a> LineBuilder<'_, 'a> {
         for (i, _) in blocks.into_iter().filter(|b| b.1) {
             self.out.pending[i].y += height;
         }
-        for (mut c, place) in placed.into_iter().flatten() {
+        for (i, (mut c, place)) in placed.into_iter().enumerate().filter_map(|(i, p)| Some((i, p?))) {
             c.y += self.y
                 + match place {
                     Place::Baseline(top) => above + top,
                     Place::Top => 0.0,
                     Place::Bottom => height - c.frag.h,
                 };
+            for (_, all) in nested.iter().filter(|n| n.0 == i) {
+                self.out.pending.extend(all.iter().map(|p| Pending { x: p.x + c.x, y: p.y + c.y, ..*p }));
+            }
             self.out.children.push(c);
         }
         if !empty {
