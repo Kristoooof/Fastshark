@@ -41,6 +41,8 @@ pub enum Hit {
     Frozen,
     /// The rest of the question; nothing below it can be used.
     Dialog,
+    /// One of the lines below a dialog.
+    Choice(usize),
     ScrollBar,
     Page,
     /// A page below the address that the user may mean.
@@ -129,6 +131,8 @@ pub struct Dialog<'a> {
     pub password: Option<&'a TextField>,
     /// The one that is suggested, and the other one.
     pub buttons: (&'a str, Option<&'a str>),
+    /// What there is to pick from, and what is picked.
+    pub choices: (&'a [String], usize),
 }
 
 /// The bar for searching in the page.
@@ -158,6 +162,8 @@ pub struct Overlays {
     pub suggested: usize,
     /// Whether there is a dialog, with a cancel button.
     pub dialog: Option<bool>,
+    /// Lines below it, of which the user picks one.
+    pub choices: usize,
     /// There is a message instead of the page.
     pub trouble: bool,
     /// There is a picture instead of the page.
@@ -310,6 +316,11 @@ impl Chrome {
         Rect::new((self.width - w) / 2, a.y0 + self.px(24.0), w, self.px(200.0))
     }
 
+    fn choice(&self, i: usize) -> Rect {
+        let d = self.dialog();
+        Rect::new(d.x0, d.y1 + self.px(8.0) + self.px(32.0) * i as i32, d.x1 - d.x0, self.px(32.0))
+    }
+
     /// The message instead of a page.
     fn trouble(&self) -> Rect {
         let a = self.page_area();
@@ -393,7 +404,7 @@ impl Chrome {
             return match () {
                 () if self.dialog_button(0).contains(x, y) => Hit::Accept,
                 () if can_cancel && self.dialog_button(1).contains(x, y) => Hit::Cancel,
-                () => Hit::Dialog,
+                () => (0..over.choices).find(|i| self.choice(*i).contains(x, y)).map_or(Hit::Dialog, Hit::Choice),
             };
         }
         if over.find && self.find_bar().contains(x, y) {
@@ -780,6 +791,21 @@ impl Chrome {
                 }
                 None => field(b, f, ""),
             }
+        }
+        let (all, picked) = d.choices;
+        if !all.is_empty() {
+            let (first, last) = (self.choice(0), self.choice(all.len() - 1));
+            self.panel(c, t, Rect { y0: first.y0 - self.px(4.0), y1: last.y1 + self.px(4.0), ..first });
+        }
+        for (i, text) in all.iter().enumerate() {
+            let r = self.choice(i);
+            if i == picked || hover == Hit::Choice(i) {
+                let color = if i == picked { t.accent } else { t.field };
+                let inside = Rect { x0: r.x0 + self.px(4.0), x1: r.x1 - self.px(4.0), ..r };
+                c.fill_round(inside, 6.0 * self.scale, color);
+            }
+            let color = if i == picked { Color::WHITE } else { t.text };
+            self.label(c, fonts, text, Rect { x0: r.x0 + self.px(16.0), x1: r.x1 - self.px(16.0), ..r }, color, false);
         }
         let (accept, cancel) = d.buttons;
         self.push_button(c, fonts, t, self.dialog_button(0), accept, true, hover == Hit::Accept);

@@ -12,9 +12,13 @@ use std::time::{Duration, Instant};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::core::{GUID, HRESULT, Interface, PWSTR, Result, s, w};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi;
+use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::core::BOOL;
 
 type Function = unsafe extern "system" fn() -> isize;
 type Startup = unsafe extern "system" fn(u32, u32) -> HRESULT;
@@ -293,56 +297,123 @@ impl Camera for Lens {
     }
 }
 
-// ---- The screen ----
+// ---- The screen, and windows ----
 
-struct Screen {
-    from: Gdi::HDC,
-    to: Gdi::HDC,
+/// Something to draw on, whose pixels can be read.
+struct Sheet {
+    dc: Gdi::HDC,
     map: Gdi::HBITMAP,
     before: Gdi::HGDIOBJ,
-    bits: *const u8,
-    whole: (i32, i32),
-    size: (usize, usize),
+    bits: *const u32,
+    size: (i32, i32),
+}
+
+impl Sheet {
+    fn new(size: (i32, i32)) -> Option<Sheet> {
+        if !(1..=16_384).contains(&size.0) || !(1..=16_384).contains(&size.1) {
+            return None;
+        }
+        // SAFETY: simple calls; what they make belongs to the sheet.
+        unsafe {
+            let dc = Gdi::CreateCompatibleDC(null_mut());
+            let mut about: Gdi::BITMAPINFO = std::mem::zeroed();
+            about.bmiHeader = Gdi::BITMAPINFOHEADER {
+                biSize: size_of::<Gdi::BITMAPINFOHEADER>() as u32,
+                biWidth: size.0,
+                // From above.
+                biHeight: -size.1,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..std::mem::zeroed()
+            };
+            let mut bits: *mut c_void = null_mut();
+            let map = Gdi::CreateDIBSection(dc, &about, Gdi::DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if dc.is_null() || map.is_null() || bits.is_null() {
+                Gdi::DeleteObject(map);
+                Gdi::DeleteDC(dc);
+                return None;
+            }
+            let before = Gdi::SelectObject(dc, map);
+            Gdi::SetStretchBltMode(dc, Gdi::HALFTONE);
+            Some(Sheet { dc, map, before, bits: bits.cast(), size })
+        }
+    }
+
+    /// Draws something else on it, as large as it is.
+    fn take(&self, from: Gdi::HDC, (w, h): (i32, i32)) {
+        // SAFETY: both can be drawn on and have at least that size.
+        unsafe {
+            Gdi::StretchBlt(self.dc, 0, 0, self.size.0, self.size.1, from, 0, 0, w, h, Gdi::SRCCOPY);
+        }
+    }
+
+    fn planes(&self) -> Option<Planes> {
+        let (w, h) = (self.size.0 as usize, self.size.1 as usize);
+        // SAFETY: the bitmap has exactly these many pixels, and the system has
+        // finished drawing after the flush.
+        let pixels = unsafe {
+            Gdi::GdiFlush();
+            std::slice::from_raw_parts(self.bits, w * h)
+        };
+        Planes::from_pixels(pixels, w, h)
+    }
+}
+
+impl Drop for Sheet {
+    fn drop(&mut self) {
+        // SAFETY: all of them were made by `new`.
+        unsafe {
+            Gdi::SelectObject(self.dc, self.before);
+            Gdi::DeleteObject(self.map);
+            Gdi::DeleteDC(self.dc);
+        }
+    }
+}
+
+/// How large a picture of something is, in the room that is asked for.
+fn fitting(whole: (i32, i32), eye: &Eye) -> (i32, i32) {
+    let k = (f64::from(eye.width) / f64::from(whole.0)).min(f64::from(eye.height) / f64::from(whole.1)).min(1.0);
+    let part = |v: i32| (((f64::from(v) * k) as i32) & !1).max(2);
+    (part(whole.0), part(whole.1))
+}
+
+/// Says when the next picture is due.
+struct Beat {
     pause: Duration,
     next: Instant,
 }
 
-pub fn screen(eye: &Eye) -> std::result::Result<Box<dyn Camera>, Why> {
-    // SAFETY: simple questions, and objects that `Drop` gives back.
-    unsafe {
-        let whole = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        if whole.0 <= 0 || whole.1 <= 0 {
-            return Err(Why::Missing);
-        }
-        let k = (f64::from(eye.width) / f64::from(whole.0)).min(f64::from(eye.height) / f64::from(whole.1)).min(1.0);
-        let part = |v: i32| (((f64::from(v) * k) as i32) & !1).max(2);
-        let size = (part(whole.0), part(whole.1));
-        let from = Gdi::GetDC(null_mut());
-        let to = Gdi::CreateCompatibleDC(from);
-        let mut about: Gdi::BITMAPINFO = std::mem::zeroed();
-        about.bmiHeader = Gdi::BITMAPINFOHEADER {
-            biSize: size_of::<Gdi::BITMAPINFOHEADER>() as u32,
-            biWidth: size.0,
-            // From above.
-            biHeight: -size.1,
-            biPlanes: 1,
-            biBitCount: 32,
-            ..std::mem::zeroed()
-        };
-        let mut bits: *mut c_void = null_mut();
-        let map = Gdi::CreateDIBSection(to, &about, Gdi::DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        if from.is_null() || to.is_null() || map.is_null() || bits.is_null() {
-            Gdi::DeleteDC(to);
-            Gdi::ReleaseDC(null_mut(), from);
-            return Err(Why::Busy);
-        }
-        let before = Gdi::SelectObject(to, map);
-        Gdi::SetStretchBltMode(to, Gdi::HALFTONE);
-        let pause = Duration::from_secs(1) / eye.rate.clamp(1, 30);
-        let size = (size.0 as usize, size.1 as usize);
-        let (bits, next) = (bits as *const u8, Instant::now());
-        Ok(Box::new(Screen { from, to, map, before, bits, whole, size, pause, next }))
+impl Beat {
+    fn new(eye: &Eye) -> Beat {
+        Beat { pause: Duration::from_secs(1) / eye.rate.clamp(1, 30), next: Instant::now() }
     }
+
+    fn wait(&mut self) {
+        std::thread::sleep(self.next.saturating_duration_since(Instant::now()));
+        self.next = self.next.max(Instant::now()) + self.pause;
+    }
+}
+
+struct Screen {
+    from: Gdi::HDC,
+    whole: (i32, i32),
+    sheet: Sheet,
+    beat: Beat,
+}
+
+pub fn screen(eye: &Eye) -> std::result::Result<Box<dyn Camera>, Why> {
+    // SAFETY: simple questions.
+    let whole = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    if whole.0 <= 0 || whole.1 <= 0 {
+        return Err(Why::Missing);
+    }
+    let sheet = Sheet::new(fitting(whole, eye)).ok_or(Why::Busy)?;
+    // SAFETY: `Drop` gives it back.
+    let from = unsafe { Gdi::GetDC(null_mut()) };
+    if from.is_null() {
+        return Err(Why::Busy);
+    }
+    Ok(Box::new(Screen { from, whole, sheet, beat: Beat::new(eye) }))
 }
 
 impl Camera for Screen {
@@ -351,31 +422,109 @@ impl Camera for Screen {
     }
 
     fn next(&mut self) -> Option<Planes> {
-        std::thread::sleep(self.next.saturating_duration_since(Instant::now()));
-        self.next = self.next.max(Instant::now()) + self.pause;
-        let (w, h) = self.size;
-        // SAFETY: the bitmap has exactly these many pixels, and the system has
-        // finished drawing after the flush.
-        let bytes = unsafe {
-            let (sw, sh) = self.whole;
-            Gdi::StretchBlt(self.to, 0, 0, w as i32, h as i32, self.from, 0, 0, sw, sh, Gdi::SRCCOPY);
-            Gdi::GdiFlush();
-            std::slice::from_raw_parts(self.bits.cast::<u32>(), w * h)
-        };
+        self.beat.wait();
         // While the computer is locked nothing can be seen, but it goes on.
-        Planes::from_pixels(bytes, w, h)
+        self.sheet.take(self.from, self.whole);
+        self.sheet.planes()
     }
 }
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        // SAFETY: all of them were made by `screen`.
+        // SAFETY: it comes from `GetDC`.
         unsafe {
-            Gdi::SelectObject(self.to, self.before);
-            Gdi::DeleteObject(self.map);
-            Gdi::DeleteDC(self.to);
             Gdi::ReleaseDC(null_mut(), self.from);
         }
+    }
+}
+
+fn title(w: HWND) -> String {
+    let mut b = [0; 512];
+    // SAFETY: as much room as is said.
+    let n = unsafe { GetWindowTextW(w, b.as_mut_ptr(), b.len() as i32) };
+    String::from_utf16_lossy(&b[..n.max(0) as usize])
+}
+
+pub fn windows() -> Vec<(String, String)> {
+    /// Those that the user would call a window.
+    unsafe extern "system" fn one(w: HWND, all: LPARAM) -> BOOL {
+        // SAFETY: simple questions about a window; the list is that of the
+        // caller, who waits.
+        unsafe {
+            let mut hidden = 0u32;
+            let size = size_of::<u32>() as u32;
+            DwmGetWindowAttribute(w, DWMWA_CLOAKED as u32, (&raw mut hidden).cast(), size);
+            let is_tool = GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0;
+            if IsWindowVisible(w) != 0 && IsIconic(w) == 0 && hidden == 0 && !is_tool {
+                let t = title(w);
+                if !t.is_empty() {
+                    (*(all as *mut Vec<(String, String)>)).push(((w as usize).to_string(), t));
+                }
+            }
+        }
+        1
+    }
+    let mut all = Vec::new();
+    // SAFETY: the function only runs until this call is over.
+    unsafe {
+        EnumWindows(Some(one), &raw mut all as LPARAM);
+    }
+    all
+}
+
+struct Window {
+    window: HWND,
+    eye: Eye,
+    name: String,
+    /// As large as the window, and as large as is asked for.
+    sheets: Option<(Sheet, Sheet)>,
+    beat: Beat,
+}
+
+// SAFETY: the number of a window may be used by every thread, and the sheets
+// belong to the one that has the window.
+unsafe impl Send for Window {}
+
+pub fn window(eye: &Eye) -> std::result::Result<Box<dyn Camera>, Why> {
+    let window = eye.device.parse::<usize>().map_err(|_| Why::Missing)? as HWND;
+    // SAFETY: a question that any number may be asked about.
+    if unsafe { IsWindow(window) } == 0 {
+        return Err(Why::Missing);
+    }
+    Ok(Box::new(Window { window, eye: eye.clone(), name: title(window), sheets: None, beat: Beat::new(eye) }))
+}
+
+impl Camera for Window {
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn next(&mut self) -> Option<Planes> {
+        /// Also what the graphics card has drawn.
+        const ALL: u32 = 2;
+        self.beat.wait();
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: questions about a window that may be gone; then they say no.
+        let is_there = unsafe { IsWindow(self.window) != 0 && GetWindowRect(self.window, &mut r) != 0 };
+        if !is_there {
+            return None;
+        }
+        // SAFETY: as before.
+        let is_small = unsafe { IsIconic(self.window) != 0 };
+        let whole = (r.right - r.left, r.bottom - r.top);
+        if !is_small && self.sheets.as_ref().is_none_or(|s| s.0.size != whole) {
+            self.sheets = Some((Sheet::new(whole)?, Sheet::new(fitting(whole, &self.eye))?));
+        }
+        let (large, small) = self.sheets.as_ref()?;
+        // Of one that is put away the last picture stays.
+        if !is_small {
+            // SAFETY: the sheet is as large as the window.
+            unsafe {
+                PrintWindow(self.window, large.dc, ALL);
+            }
+            small.take(large.dc, large.size);
+        }
+        small.planes()
     }
 }
 
@@ -395,5 +544,13 @@ mod tests {
             let p = s.next().expect("a picture");
             assert!(p.width <= 640 && p.height <= 480 && p.data.len() == Planes::size(p.width, p.height));
         }
+        for (device, name) in windows().into_iter().take(3) {
+            assert!(!name.is_empty());
+            // It may be closed meanwhile.
+            if let Ok(mut w) = window(&Eye { device, ..eye.clone() }) {
+                w.next();
+            }
+        }
+        assert!(window(&Eye { device: "x".into(), ..eye }).is_err());
     }
 }

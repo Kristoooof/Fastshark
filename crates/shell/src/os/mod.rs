@@ -59,6 +59,25 @@ pub fn camera(device: Option<&str>, eye: &Eye) -> Result<Box<dyn Camera>, Why> {
     }
 }
 
+/// Windows with something to see, by their numbers, with their titles.
+pub fn windows() -> Vec<(String, String)> {
+    #[cfg(windows)]
+    return eyes::windows();
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
+/// One of them, as `eye.device` says.
+pub fn window(eye: &Eye) -> Result<Box<dyn Camera>, Why> {
+    #[cfg(windows)]
+    return eyes::window(eye);
+    #[cfg(not(windows))]
+    {
+        let _ = eye;
+        Err(Why::Missing)
+    }
+}
+
 /// Everything that is on the screen.
 pub fn screen(eye: &Eye) -> Result<Box<dyn Camera>, Why> {
     #[cfg(windows)]

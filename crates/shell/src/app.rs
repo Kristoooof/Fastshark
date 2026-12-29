@@ -1075,13 +1075,23 @@ impl App {
         }
         let who = page.host_str().unwrap_or("Ez a fájl");
         let what = match (&wish.sound, &wish.picture) {
-            (_, Some(p)) if p.screen => "látni szeretné a teljes képernyődet. Amíg engeded, mindent lát, ami rajta van",
+            (_, Some(p)) if p.screen => {
+                "látni szeretné a képernyődet vagy egy ablakodat. Amíg engeded, mindent lát, ami azon van"
+            }
             (Some(_), Some(_)) => "használni szeretné a mikrofonodat és a kamerádat",
             (None, _) => "használni szeretné a kamerádat",
             (Some(_), None) => "használni szeretné a mikrofonodat",
         };
         let text = format!("{who} {what}.");
-        let grab = Some(Asked { site, id, origin, wish });
+        let (mut names, mut windows) = (Vec::new(), Vec::new());
+        if is_screen {
+            names.push("Teljes képernyő".to_string());
+            for (id, title) in crate::capture::windows().into_iter().take(12) {
+                names.push(short(&title, 200));
+                windows.push(id);
+            }
+        }
+        let grab = Some(Asked { site, id, origin, wish, choices: (names, 0), windows });
         let dialog = Dialog { id: 0, kind: DialogKind::Confirm, text, field: TextField::default(), login: None, grab };
         self.tabs[self.active].dialog = Some(dialog);
         self.look_again();
@@ -1308,6 +1318,7 @@ impl App {
             notice: self.notice.is_some(),
             suggested: if self.address.focused { self.suggested.1.len() } else { 0 },
             dialog,
+            choices: t.dialog.as_ref().and_then(|d| d.grab.as_ref()).map_or(0, |g| g.choices.0.len()),
             trouble: t.crashed,
             frozen: t.frozen.is_some(),
         }
@@ -1550,6 +1561,7 @@ impl App {
             field: None,
             password: None,
             buttons: ("Leállítás", Some("Várok")),
+            choices: (&[], 0),
         });
         let asked = tab.dialog.as_ref().map(|d| chrome::Dialog {
             title: &question,
@@ -1560,6 +1572,7 @@ impl App {
                 Some(_) => ("Engedem", Some("Tiltom")),
                 None => ("OK", (d.kind != DialogKind::Alert).then_some("Mégse")),
             },
+            choices: d.grab.as_ref().map_or((&[], 0), |g| (&g.choices.0, g.choices.1)),
         });
         let state = chrome::State { dialog: asked.or(stuck), ..state };
         let changed = std::mem::take(&mut self.changed);
@@ -1682,6 +1695,12 @@ impl App {
                 if let Some(d) = &mut self.tab().dialog {
                     d.focus_password(right);
                 }
+            }
+            (MouseButton::Left, Hit::Choice(i)) => {
+                if let Some(g) = self.tab().dialog.as_mut().and_then(|d| d.grab.as_mut()) {
+                    g.choices.1 = i;
+                }
+                self.look_again();
             }
             (MouseButton::Left, Hit::Accept) => self.answer_dialog(true),
             (MouseButton::Left, Hit::Cancel) => self.answer_dialog(false),
@@ -2069,6 +2088,13 @@ impl App {
             Key::Named(NamedKey::Enter) => return self.answer_dialog(true),
             Key::Named(NamedKey::Escape) => return self.answer_dialog(false),
             Key::Named(NamedKey::Space) if !prompt => return self.answer_dialog(true),
+            Key::Named(n @ (NamedKey::ArrowDown | NamedKey::ArrowUp)) if d.grab.is_some() => {
+                if let Some(g) = &mut d.grab {
+                    let last = g.choices.0.len().saturating_sub(1);
+                    let i = g.choices.1;
+                    g.choices.1 = if *n == NamedKey::ArrowDown { (i + 1).min(last) } else { i.saturating_sub(1) };
+                }
+            }
             k => {
                 let field = d.focused();
                 if !field.key(edit_key(k), held) {
@@ -2541,7 +2567,7 @@ impl ApplicationHandler<Event> for App {
                     self.set_zoom(self.zoom * if dy > 0.0 { 1.1 } else { 1.0 / 1.1 });
                 } else if self.menu.is_some() {
                     self.close_menu();
-                } else if self.hover != Hit::Dialog {
+                } else if !matches!(self.hover, Hit::Dialog | Hit::Choice(_)) {
                     let ((x, y), modifiers) = (self.page_point(), self.modifiers());
                     let id = self.tab().id;
                     self.frames.input(

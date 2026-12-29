@@ -84,6 +84,14 @@ pub fn devices() -> Vec<Device> {
     out
 }
 
+/// Windows that can be shown, by what the system calls them, with their titles.
+pub fn windows() -> Vec<(String, String)> {
+    if pretends() {
+        return vec![("1".into(), "Próbaablak".into()), ("2".into(), "Másik próbaablak".into())];
+    }
+    os::windows()
+}
+
 /// Pages do not have to know what the system calls it.
 fn number(name: &str) -> String {
     use std::hash::{BuildHasher, Hasher, RandomState};
@@ -249,7 +257,8 @@ where
 fn look(site: &Weak<Site>, id: u64, eye: &Eye, told: &Told, on: &AtomicBool) {
     let camera: Result<Box<dyn Camera>, Why> = match (pretends(), eye.screen) {
         (true, _) => Ok(Box::new(Fake { eye: eye.clone(), count: 0, start: Instant::now() })),
-        (_, true) => os::screen(eye),
+        (_, true) if eye.device.is_empty() => os::screen(eye),
+        (_, true) => os::window(eye),
         _ => {
             let wanted = os::cameras().into_iter().find(|c| number(&c.0) == eye.device).map(|c| c.0);
             os::camera(wanted.as_deref(), eye)

@@ -71,6 +71,9 @@ pub struct Asked {
     pub id: u64,
     pub origin: String,
     pub wish: Wanted,
+    /// Windows that may be shown instead of the whole screen, after that one.
+    pub choices: (Vec<String>, usize),
+    pub windows: Vec<String>,
 }
 
 impl Asked {
@@ -81,7 +84,13 @@ impl Asked {
                 self.site.allow(&self.origin, picture);
             }
         }
-        self.site.grab(std::mem::take(&mut self.id), self.wish.clone());
+        let mut wish = self.wish.clone();
+        if let Some(p) = wish.picture.as_mut().filter(|p| p.screen) {
+            // Only the user says which one.
+            let i = self.choices.1.checked_sub(1);
+            p.device = i.and_then(|i| self.windows.get(i)).cloned().unwrap_or_default();
+        }
+        self.site.grab(std::mem::take(&mut self.id), wish);
     }
 }
 
