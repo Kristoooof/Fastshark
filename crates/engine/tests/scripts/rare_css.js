@@ -32,10 +32,13 @@ for (const [p, v] of [['text-box-edge', 'cap'], ['text-box-edge', 'ex text'], ['
   show(p + ': ' + v, CSS.supports(p, v));
 d.style.cssText = 'font: 20px "Liberation Sans"; width: 300px';
 const high = (css, html) => { d.innerHTML = `<p style="margin: 0; ${css}">${html}</p>`; return Math.round(d.firstChild.getBoundingClientRect().height * 10) / 10; };
-show('trimmed', [high('', 'Hx'), high('text-box: trim-both cap alphabetic', 'Hx'), high('text-box: trim-end ex text; line-height: 2', 'Hx<br>y'), high('text-box: trim-both cap alphabetic; padding: 5px', 'Hx')]);
+// Fonts are not the same everywhere, so only what is true for all of them.
+const plain = high('', 'Hx'), letters = high('text-box: trim-both cap alphabetic', 'Hx');
+show('trimmed', [letters > 12 && letters < 15, letters < plain, Math.round(high('text-box: trim-both cap alphabetic; padding: 5px', 'Hx') - letters),
+  high('text-box: trim-end ex text; line-height: 2', 'Hx<br>y') < 80]);
 show('sizes', ['1', '2', 'add(3)', '-1'].map(v => { d.innerHTML = `<i style="font-size: math; math-depth: ${v}"></i>`; return Math.round(parseFloat(getComputedStyle(d.firstChild).fontSize) * 100) / 100; }));
 show('depth', (d.innerHTML = '<b style="math-style: compact"><i style="font-size: math; math-depth: auto-add"></i></b>', getComputedStyle(d.querySelector('i')).mathDepth));
 const wide = css => { d.innerHTML = `<span style="${css}">漢字abc漢字123</span>`; return Math.round(d.firstChild.getBoundingClientRect().width * 10) / 10; };
-show('autospace', wide('text-autospace: normal') - wide('text-autospace: no-autospace'));
+show('autospace', Math.round(10 * (wide('text-autospace: normal') - wide('text-autospace: no-autospace'))));
 show('ruby', high('', '<ruby>a<rt>b</rt></ruby>') === high('', 'a'));
 d.remove();
