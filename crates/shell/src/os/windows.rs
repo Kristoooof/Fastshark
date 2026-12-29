@@ -635,36 +635,65 @@ pub fn release_memory() {
     unsafe { HeapSetInformation(null_mut(), HeapOptimizeResources, (&raw const what).cast(), size_of_val(&what)) };
 }
 
+/// The library for game controllers. The program itself must not ask for it:
+/// it does not start behind the walls around a site, and then neither would
+/// the process of the site.
+fn pads() -> Option<&'static Pads> {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    static PADS: std::sync::OnceLock<Option<Pads>> = std::sync::OnceLock::new();
+    let load = || {
+        let name: Vec<u16> = "xinput1_4.dll\0".encode_utf16().collect();
+        // SAFETY: a library of the system, only from its own folder.
+        let l = unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if l.is_null() {
+            return None;
+        }
+        // SAFETY: both names end in zero.
+        let (state, shake) = unsafe {
+            (GetProcAddress(l, c"XInputGetState".as_ptr().cast()), GetProcAddress(l, c"XInputSetState".as_ptr().cast()))
+        };
+        // SAFETY: the functions look like this, says the system.
+        unsafe { Some(Pads { state: std::mem::transmute(state?), shake: std::mem::transmute(shake?) }) }
+    };
+    PADS.get_or_init(load).as_ref()
+}
+
+struct Pads {
+    state: unsafe extern "system" fn(u32, *mut PadState) -> u32,
+    shake: unsafe extern "system" fn(u32, *const [u16; 2]) -> u32,
+}
+
+/// `XINPUT_STATE`
+#[repr(C)]
+#[derive(Default)]
+struct PadState {
+    packet: u32,
+    buttons: u16,
+    triggers: [u8; 2],
+    axes: [i16; 4],
+}
+
 /// The state of a game controller, if it is there.
 pub fn pad(index: u8) -> Option<fastshark_engine::pads::Pad> {
-    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
-    // SAFETY: plain numbers, for which zero is fine.
-    let mut s: XINPUT_STATE = unsafe { std::mem::zeroed() };
+    let mut s = PadState::default();
     // SAFETY: the state belongs to this function.
-    if unsafe { XInputGetState(index.into(), &raw mut s) } != 0 {
+    if unsafe { (pads()?.state)(index.into(), &raw mut s) } != 0 {
         return None;
     }
-    let g = s.Gamepad;
-    Some(fastshark_engine::pads::Pad {
-        index,
-        buttons: g.wButtons,
-        triggers: [g.bLeftTrigger, g.bRightTrigger],
-        axes: [g.sThumbLX, g.sThumbLY, g.sThumbRX, g.sThumbRY],
-    })
+    let PadState { buttons, triggers, axes, .. } = s;
+    Some(fastshark_engine::pads::Pad { index, buttons, triggers, axes })
 }
 
 /// Lets a game controller shake for so many milliseconds.
 pub fn rumble(index: u8, time: u32, strong: f32, weak: f32) {
     use std::sync::atomic::{AtomicU32, Ordering};
-    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_VIBRATION, XInputSetState};
     static TURN: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
-    let Some(turn) = TURN.get(usize::from(index)) else { return };
+    let (Some(turn), Some(pads)) = (TURN.get(usize::from(index)), pads()) else { return };
     let mine = turn.fetch_add(1, Ordering::Relaxed) + 1;
     let set = move |strong: f32, weak: f32| {
-        let part = |v: f32| (v * 65535.0) as u16;
-        let v = XINPUT_VIBRATION { wLeftMotorSpeed: part(strong), wRightMotorSpeed: part(weak) };
+        let v = [strong, weak].map(|v| (v * 65535.0) as u16);
         // SAFETY: the numbers belong to this function.
-        unsafe { XInputSetState(index.into(), &raw const v) };
+        unsafe { (pads.shake)(index.into(), &raw const v) };
     };
     set(strong, weak);
     if time > 0 && strong + weak > 0.0 {

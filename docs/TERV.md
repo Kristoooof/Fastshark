@@ -808,6 +808,8 @@ A három nagy böngésző közös felületeiből 93 hiányzik. Üres vagy hamis 
   utáni cím ellenőrzése és a `sandbox` szabály.
 - **Hivatkozás egy szövegre** ✔: `#:~:text=…` a keresett részhez görget és kiemeli.
 - **Játékvezérlő** ✔ (`pads.rs`): az XInput-vezérlők Windowson, rezgéssel. Csak a látható lap kapja meg, és csak egy gombnyomás után.
+  A 0.21.0 emiatt igazi Windowson nem indult (a rendszerfájlt az elzárt folyamatok is kérték); a 0.21.1 javítja. Új
+  rendszerfájlt a program nem kérhet induláskor.
 - Hátravan, nagyság szerint: WebGL2, WebRTC, WebGPU (a hiány háromnegyede), `PublicKeyCredential` (Windows Hello), EME ClearKey, helymeghatározás.
 
 ### Ami nem fér bele
