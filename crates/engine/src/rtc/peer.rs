@@ -317,7 +317,8 @@ struct Work {
     asked: HashMap<stun::Id, Question>,
     /// Names that somebody looks for, and what for.
     finding: HashMap<String, Vec<Wanted>>,
-    own: Vec<Candidate>,
+    /// With their lines in descriptions, and who has told them.
+    own: Vec<(Candidate, String, String)>,
     theirs: Vec<Candidate>,
     rtc: Option<Box<Rtc>>,
     link: Option<Link>,
@@ -557,12 +558,18 @@ impl Work {
                 let line = c.to_sdp_string().replacen(&place.ip().to_string(), &name, 1);
                 self.add_own(c, line, String::new());
             }
-        } else {
-            for c in self.own.clone() {
+        } else if !self.own.is_empty() {
+            // It begins again, but we are still in the same places.
+            for (c, line, url) in self.own.clone() {
                 if let Some(r) = &mut self.rtc {
                     r.add_local_candidate(c);
                 }
+                self.say(Happened::Candidate(line, url));
             }
+            if let Some(g) = &mut self.gather {
+                g.open = 0;
+            }
+            return self.is_gathered();
         }
         for (i, h) in helpers.iter().enumerate() {
             match h.host.trim_matches(['[', ']']).parse::<IpAddr>() {
@@ -654,10 +661,10 @@ impl Work {
     }
 
     fn add_own(&mut self, c: Candidate, line: String, url: String) {
-        if self.own.iter().any(|o| o.addr() == c.addr() && o.kind() == c.kind()) {
+        if self.own.iter().any(|(o, ..)| o.addr() == c.addr() && o.kind() == c.kind()) {
             return;
         }
-        self.own.push(c.clone());
+        self.own.push((c.clone(), line.clone(), url.clone()));
         if let Some(r) = &mut self.rtc {
             r.add_local_candidate(c);
         }
@@ -728,7 +735,7 @@ impl Work {
                 .set_reordering_size_audio(0)
                 .set_sctp_max_buffered_amount(1 << 20)
                 .build(now);
-            for c in &self.own {
+            for (c, ..) in &self.own {
                 rtc.add_local_candidate(c.clone());
             }
             self.rtc = Some(Box::new(rtc));

@@ -1025,3 +1025,8 @@ fn rare_css() {
 fn calls() {
     compare("calls");
 }
+
+#[test]
+fn agreeing() {
+    compare("agreeing");
+}
