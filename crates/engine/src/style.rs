@@ -666,7 +666,7 @@ impl ComputedStyle {
             "opacity" => copy!(opacity),
             "z-index" => copy!(z_index),
             "isolation" => copy!(contexts),
-            "will-change" | "contain" => {
+            "will-change" | "contain" | "perspective" | "transform-style" => {
                 copy!(contexts);
                 if let Some(w) = crate::css::words::find(name) {
                     let v = src.words.get(w).to_string();
@@ -823,7 +823,7 @@ impl ComputedStyle {
         self.is_positioned() || self.contains_fixed()
     }
     pub fn contains_fixed(&self) -> bool {
-        self.transform.is_some() || self.filter.is_some() || self.contexts & 0b1010_1010_1010 != 0
+        self.transform.is_some() || self.filter.is_some() || self.contexts & 0b1010_1010_1010_1010 != 0
     }
 
     /// The order among overlapping boxes.
@@ -834,6 +834,17 @@ impl ComputedStyle {
     /// How a box of this size is moved, relative to its own corner.
     pub fn matrix(&self, w: f32, h: f32) -> Option<Matrix> {
         self.transform.as_ref()?.matrix(w, h)
+    }
+
+    /// Whether what is in it does not lie flat on it.
+    pub fn is_deep(&self) -> bool {
+        self.words.get(Word::TransformStyle) == "preserve-3d"
+            && self.overflow == [Overflow::Visible; 2]
+            && self.opacity >= 1.0
+            && self.filter.is_none()
+            && self.clip_path.is_none()
+            && self.mask.is_none()
+            && self.blend == Blend::Normal
     }
 
     /// How far shadows and blurs reach out of the box.
@@ -2198,7 +2209,7 @@ impl<'a> Cascade<'a> {
         if s.columns.as_ref().is_some_and(|c| c.width.is_none() && c.count.is_none_or(|n| n == 1)) {
             s.columns = None;
         }
-        if s.contexts & 0b0101_0101_0101 != 0 {
+        if s.contexts & 0b0101_0101_0101_0101 != 0 {
             s.layer = Some(0);
         }
         // Items of flexboxes and grids need no position for this.

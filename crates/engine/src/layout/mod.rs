@@ -9,6 +9,7 @@ mod boxes;
 pub mod changes;
 mod columns;
 mod controls;
+pub mod depth;
 pub mod field;
 mod flex;
 mod float;
@@ -89,6 +90,7 @@ pub struct Fragment {
     snaps: bool,
     /// Boxes elsewhere have got its opacity.
     pub leaks: bool,
+    pub depth: Option<Arc<depth::Depth>>,
 }
 
 /// Scroll offsets of boxes inside the page.
@@ -130,7 +132,28 @@ pub enum FragmentKind {
 }
 
 impl Fragment {
-    fn new(node: NodeId, style: &Arc<ComputedStyle>, w: f32, h: f32, kind: FragmentKind, children: Vec<Child>) -> Self {
+    fn new(
+        node: NodeId,
+        style: &Arc<ComputedStyle>,
+        w: f32,
+        h: f32,
+        kind: FragmentKind,
+        mut children: Vec<Child>,
+    ) -> Self {
+        if matches!(kind, FragmentKind::Box) {
+            depth::place(&mut children, style, w, h);
+        }
+        Fragment::flat(node, style, w, h, kind, children)
+    }
+
+    fn flat(
+        node: NodeId,
+        style: &Arc<ComputedStyle>,
+        w: f32,
+        h: f32,
+        kind: FragmentKind,
+        children: Vec<Child>,
+    ) -> Self {
         let glow = style.glow();
         let mut ink = [-glow, -glow, w + glow, h + glow];
         let mut content = (w, h);
@@ -173,7 +196,15 @@ impl Fragment {
             sticks,
             snaps,
             leaks: false,
+            depth: None,
         }
+    }
+
+    /// The same box with something else in it.
+    fn with_children(&self, children: Vec<Child>) -> Fragment {
+        let (fade, over, leaks, flow, depth) = (self.fade, self.over, self.leaks, self.flow, self.depth.clone());
+        let new = Fragment::flat(self.node, &self.style, self.w, self.h, self.kind.clone(), children);
+        Fragment { fade, over, leaks, flow, depth, ..new }
     }
 
     /// Text and anonymous boxes borrow the style of the element around them,
@@ -185,7 +216,7 @@ impl Fragment {
     /// The painted extent after this box's own transform.
     pub fn outer_ink(&self) -> [f32; 4] {
         let i = self.ink;
-        let Some(m) = self.style.matrix(self.w, self.h).filter(|_| self.is_box()) else { return i };
+        let Some(m) = self.matrix().filter(|_| self.is_box()) else { return i };
         let c = [(i[0], i[1]), (i[2], i[1]), (i[0], i[3]), (i[2], i[3])].map(|(x, y)| effects::map(m, x, y));
         let fold = |f: fn(f32, f32) -> f32, v: [f32; 4]| v.into_iter().reduce(f).unwrap_or(0.0);
         let (xs, ys) = (c.map(|p| p.0), c.map(|p| p.1));
@@ -195,7 +226,7 @@ impl Fragment {
     /// Right and bottom end as seen from the parent.
     fn end(&self) -> (f32, f32) {
         // Transformed boxes are scrolled to where they appear.
-        match self.style.matrix(self.w, self.h).filter(|_| self.is_box()) {
+        match self.matrix().filter(|_| self.is_box()) {
             Some(_) => {
                 let i = self.outer_ink();
                 (i[2], i[3])
@@ -297,7 +328,7 @@ impl Layout {
     /// those in the same place of the page.
     pub fn fixed_in_order(&self) -> Vec<&Child> {
         let mut all: Vec<_> = self.fixed.iter().collect();
-        all.sort_by_key(|c| c.frag.style.z());
+        all.sort_by_key(|c| c.frag.z());
         all
     }
 
@@ -310,14 +341,7 @@ impl Layout {
             .into_iter()
             .map(|c| {
                 let Child { x, y, frag } = c;
-                Over {
-                    z: frag.over.unwrap_or(frag.style.z()),
-                    frag,
-                    at: (*x, *y),
-                    port,
-                    flat: false,
-                    scrollers: Vec::new(),
-                }
+                Over { z: frag.over.unwrap_or(frag.z()), frag, at: (*x, *y), port, flat: false, scrollers: Vec::new() }
             })
             .collect();
         hit_context(&self.root, (left_of(scrolls), -scroll), (x, y), port, scrolls, fixed, &mut h);
@@ -329,7 +353,7 @@ impl Layout {
     pub fn boxes(&self, scroll: f32, scrolls: &Scrolls) -> Areas {
         let mut out = Areas::default();
         let port = (0.0, self.viewport.height);
-        let flat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let flat = effects::shift(0.0, 0.0);
         measure(&self.root, (left_of(scrolls), -scroll), flat, port, scrolls, None, None, &mut out);
         for c in &self.fixed {
             measure(&c.frag, (c.x, c.y), flat, port, scrolls, None, None, &mut out);
@@ -342,7 +366,7 @@ impl Layout {
     pub fn boxes_of(&self, nodes: &[NodeId], above: &[NodeId], scroll: f32, scrolls: &Scrolls) -> Areas {
         let mut out = Areas::default();
         let port = (0.0, self.viewport.height);
-        let flat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let flat = effects::shift(0.0, 0.0);
         measure(&self.root, (left_of(scrolls), -scroll), flat, port, scrolls, Some((nodes, above)), None, &mut out);
         for c in &self.fixed {
             measure(&c.frag, (c.x, c.y), flat, port, scrolls, Some((nodes, above)), None, &mut out);
@@ -407,11 +431,10 @@ fn measure(
         return;
     }
     let is_box = f.is_box();
-    let m = match f.style.matrix(f.w, f.h).filter(|_| is_box) {
+    let m = match f.matrix().filter(|_| is_box) {
         // The matrix refers to the corner of the box.
         Some(own) => {
-            let to = [1.0, 0.0, 0.0, 1.0, at.0, at.1];
-            let back = [1.0, 0.0, 0.0, 1.0, -at.0, -at.1];
+            let (to, back) = (effects::shift(at.0, at.1), effects::shift(-at.0, -at.1));
             effects::multiply(m, effects::multiply(to, effects::multiply(own, back)))
         }
         None => m,
@@ -515,8 +538,11 @@ fn hit_context(
     out: &mut Hit,
 ) -> bool {
     let mut p = p;
+    if f.is_away() {
+        return false;
+    }
     if f.is_box()
-        && let Some(m) = f.style.matrix(f.w, f.h)
+        && let Some(m) = f.matrix()
     {
         let Some(back) = effects::invert(m) else { return false };
         let (x, y) = effects::map(back, p.0 - at.0, p.1 - at.1);
@@ -586,7 +612,7 @@ fn collect_over<'f>(
         if clipped && !(s.position == Position::Absolute && !f.style.contains_absolute()) {
             continue;
         }
-        let z = s.z();
+        let z = c.frag.z();
         let flat = !crate::paint::is_context(&c.frag);
         out.push(Over { z, frag: &c.frag, at: to, port, flat, scrollers: scrollers.clone() });
         if flat {
@@ -608,6 +634,9 @@ fn hit_flow(
     own: bool,
     out: &mut Hit,
 ) -> bool {
+    if f.is_away() {
+        return false;
+    }
     let (x, y) = (p.0 - at.0, p.1 - at.1);
     if x < f.ink[0] || y < f.ink[1] || x >= f.ink[2] || y >= f.ink[3] {
         return false;

@@ -78,6 +78,10 @@ words! {
     CaptionSide = "caption-side", true, "top", Of("top bottom");
     EmptyCells = "empty-cells", true, "show", Of("show hide");
     TableLayout = "table-layout", false, "auto", Of("auto fixed");
+    Perspective = "perspective", false, "none", Px;
+    PerspectiveOrigin = "perspective-origin", false, "50% 50%", Is(place);
+    TransformStyle = "transform-style", false, "flat", Of("flat preserve-3d");
+    Backface = "backface-visibility", false, "visible", Of("visible hidden");
     WillChange = "will-change", false, "auto", Is(echo);
     Contain = "contain", false, "none", Is(echo);
     // Only for paper, for fingers, or a hint that nobody sees.
@@ -414,6 +418,16 @@ fn paint_order(w: &[&Cv]) -> Option<String> {
         all.pop();
     }
     Some(all.join(" "))
+}
+
+fn place(w: &[&Cv]) -> Option<String> {
+    let one = |c: &Calc| match c {
+        Calc::Px(v) => Some(format!("{v}px")),
+        Calc::Pct(v) => Some(format!("{v}%")),
+        _ => None,
+    };
+    let (x, y) = super::background::position(w)?;
+    Some(format!("{} {}", one(&x)?, one(&y)?))
 }
 
 fn echo(w: &[&Cv]) -> Option<String> {

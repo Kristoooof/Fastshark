@@ -797,9 +797,16 @@ fn computed(vm: &mut Vm, id: NodeId, part: Option<Pseudo>, name: &str) -> String
         "column-gap" | "grid-column-gap" => lp(&s.column_gap),
         "transform-origin" => {
             let (w, h) = used(vm).unwrap_or_default();
-            let half = (Lp::Linear { px: 0.0, pct: 50.0 }, Lp::Linear { px: 0.0, pct: 50.0 });
-            let (x, y) = s.transform.as_ref().map_or(&half, |t| t.origin());
-            format!("{} {}", px(x.resolve(w)), px(y.resolve(h)))
+            let half = || Lp::Linear { px: 0.0, pct: 50.0 };
+            let half = (half(), half(), Lp::ZERO);
+            let (x, y, z) = s.transform.as_ref().map_or(&half, |t| t.origin());
+            let deep = if *z == Lp::ZERO { String::new() } else { format!(" {}", px(z.resolve(0.0))) };
+            format!("{} {}{deep}", px(x.resolve(w)), px(y.resolve(h)))
+        }
+        "perspective-origin" => {
+            let (w, h) = used(vm).unwrap_or_default();
+            let (x, y) = crate::layout::depth::eye(&s, w, h);
+            format!("{} {}", px(x), px(y))
         }
         "translate" | "rotate" | "scale" => {
             s.transform.as_ref().and_then(|t| t.single(name)).unwrap_or_else(|| "none".into())
@@ -818,11 +825,10 @@ fn computed(vm: &mut Vm, id: NodeId, part: Option<Pseudo>, name: &str) -> String
         }
         "transform" => {
             let (w, h) = used(vm).unwrap_or_default();
-            s.transform
-                .as_ref()
-                .filter(|t| !t.is_empty())
-                .map(|t| t.own_matrix(w, h).unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]))
-                .map_or("none".into(), |m| format!("matrix({})", m.map(six).join(", ")))
+            s.transform.as_ref().filter(|t| !t.is_empty()).map(|t| t.numbers(w, h)).map_or("none".into(), |m| {
+                let all: Vec<String> = m.iter().map(|v| six(*v)).collect();
+                format!("matrix{}({})", if m.len() == 6 { "" } else { "3d" }, all.join(", "))
+            })
         }
         "content" => match text {
             Some(t) => format!("\"{}\"", t.replace('\\', "\\\\").replace('"', "\\\"")),
@@ -856,7 +862,7 @@ fn computed(vm: &mut Vm, id: NodeId, part: Option<Pseudo>, name: &str) -> String
         "border-bottom-left-radius" => lp(&s.radius[3]),
         "pointer-events" => if s.untouchable { "none" } else { "auto" }.into(),
         "user-select" | "-webkit-user-select" => if s.unselectable { "none" } else { "auto" }.into(),
-        "filter" | "box-shadow" | "perspective" | "text-shadow" | "clip-path" if s.clip_path.is_none() => "none".into(),
+        "filter" | "box-shadow" | "text-shadow" | "clip-path" if s.clip_path.is_none() => "none".into(),
         n if ["animation", "transition"].iter().any(|p| n.starts_with(p)) || n.contains("-timeline") => s
             .motion
             .as_deref()

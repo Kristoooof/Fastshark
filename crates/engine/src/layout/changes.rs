@@ -117,19 +117,20 @@ fn like(a: &Arc<ComputedStyle>, b: &Arc<ComputedStyle>) -> bool {
 /// Whether both paint the same themselves, without their children.
 fn alike(a: &Fragment, b: &Fragment, canvas: Option<NodeId>) -> bool {
     let same = (a.node, a.w, a.h, a.fade, a.over) == (b.node, b.w, b.h, b.fade, b.over);
-    same && match (&a.kind, &b.kind) {
-        (FragmentKind::Anonymous, FragmentKind::Anonymous) => true,
-        (FragmentKind::Box, FragmentKind::Box) => like(&a.style, &b.style) || canvas == Some(a.node),
-        (FragmentKind::Image(c, p), FragmentKind::Image(d, q)) => {
-            like(&a.style, &b.style) && Arc::ptr_eq(c, d) && p == q
+    same && a.depth == b.depth
+        && match (&a.kind, &b.kind) {
+            (FragmentKind::Anonymous, FragmentKind::Anonymous) => true,
+            (FragmentKind::Box, FragmentKind::Box) => like(&a.style, &b.style) || canvas == Some(a.node),
+            (FragmentKind::Image(c, p), FragmentKind::Image(d, q)) => {
+                like(&a.style, &b.style) && Arc::ptr_eq(c, d) && p == q
+            }
+            (FragmentKind::Text { words: c, baseline: p }, FragmentKind::Text { words: d, baseline: q }) => {
+                let equal =
+                    |(c, d): (&(f32, Arc<_>), &(f32, Arc<_>))| c.0 == d.0 && (Arc::ptr_eq(&c.1, &d.1) || c.1 == d.1);
+                like(&a.style, &b.style) && p == q && c.len() == d.len() && c.iter().zip(d).all(equal)
+            }
+            _ => false,
         }
-        (FragmentKind::Text { words: c, baseline: p }, FragmentKind::Text { words: d, baseline: q }) => {
-            let equal =
-                |(c, d): (&(f32, Arc<_>), &(f32, Arc<_>))| c.0 == d.0 && (Arc::ptr_eq(&c.1, &d.1) || c.1 == d.1);
-            like(&a.style, &b.style) && p == q && c.len() == d.len() && c.iter().zip(d).all(equal)
-        }
-        _ => false,
-    }
 }
 
 /// Whether both look the same with all that is in them, wherever they are.

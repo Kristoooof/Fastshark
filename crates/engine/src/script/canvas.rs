@@ -408,9 +408,9 @@ fn matrix_of(vm: &mut Vm, c: Call) -> Res {
     let initial = ComputedStyle::initial();
     let mut s = ComputedStyle::clone(initial);
     d.property.apply(&mut s, initial, &UnitContext::new(16.0, 16.0, 0.0, 0.0));
-    let m = s.matrix(0.0, 0.0).unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-    let all = m.map(|v| Value::Num(v.to_string().parse().unwrap_or(v.into())));
-    Ok(Value::Obj(vm.new_array(all.to_vec())))
+    let m = s.transform.as_ref().map_or_else(|| vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0], |t| t.numbers(0.0, 0.0));
+    let all = m.iter().map(|v| Value::Num(v.to_string().parse().unwrap_or((*v).into()))).collect();
+    Ok(Value::Obj(vm.new_array(all)))
 }
 
 pub const NATIVES: &[(&str, u32, Native)] = &[

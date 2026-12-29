@@ -56,7 +56,14 @@ impl Walk<'_> {
         let style = own.as_ref().map_or(&f.style, |o| &o.1);
         let children = children.unwrap_or_else(|| f.children.clone());
         let made = Fragment::new(f.node, style, f.w, f.h, f.kind.clone(), children);
-        Ok(Some(Arc::new(Fragment { fade: f.fade, over: f.over, leaks: f.leaks, flow: f.flow, ..made })))
+        Ok(Some(Arc::new(Fragment {
+            fade: f.fade,
+            over: f.over,
+            leaks: f.leaks,
+            flow: f.flow,
+            depth: f.depth.clone(),
+            ..made
+        })))
     }
 
     fn children(&mut self, all: &[Child]) -> Result<Option<Vec<Child>>, ()> {

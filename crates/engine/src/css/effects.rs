@@ -33,13 +33,18 @@ pub enum Filter<T = f32> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op<T = Lp> {
-    Translate(T, T),
-    Scale(f32, f32),
-    /// Degrees.
-    Rotate(f32),
+    Translate(T, T, T),
+    Scale(f32, f32, f32),
+    /// Around which axis, and by how many degrees.
+    Rotate([f32; 3], f32),
     Skew(f32, f32),
-    Matrix([f32; 6]),
+    Matrix(Space),
+    /// How far away the eye is. Nothing is infinitely far.
+    Perspective(Option<T>),
 }
+
+/// Around the axis that points to the eye.
+const FLAT: [f32; 3] = [0.0, 0.0, 1.0];
 
 /// The part of [`Transform`] a declaration sets.
 #[derive(Clone, Debug, PartialEq)]
@@ -48,7 +53,7 @@ pub enum TransformPart {
     Translate(Option<Op<Calc>>),
     Rotate(Option<Op<Calc>>),
     Scale(Option<Op<Calc>>),
-    Origin(Calc, Calc),
+    Origin(Calc, Calc, Calc),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -57,11 +62,11 @@ pub struct Transform {
     translate: Option<Op>,
     rotate: Option<Op>,
     scale: Option<Op>,
-    origin: (Lp, Lp),
+    origin: (Lp, Lp, Lp),
 }
 
 impl Transform {
-    pub fn origin(&self) -> &(Lp, Lp) {
+    pub fn origin(&self) -> &(Lp, Lp, Lp) {
         &self.origin
     }
 
@@ -75,11 +80,20 @@ impl Transform {
             other => format!("{}px", round(other.resolve(0.0))),
         };
         Some(match (name, &self.translate, &self.rotate, &self.scale) {
-            ("translate", Some(Op::Translate(x, y)), ..) if *y == Lp::ZERO => length(x),
-            ("translate", Some(Op::Translate(x, y)), ..) => format!("{} {}", length(x), length(y)),
-            ("rotate", _, Some(Op::Rotate(a)), _) => format!("{}deg", round(*a)),
-            ("scale", _, _, Some(Op::Scale(x, y))) if x == y => round(*x).to_string(),
-            ("scale", _, _, Some(Op::Scale(x, y))) => format!("{} {}", round(*x), round(*y)),
+            ("translate", Some(Op::Translate(x, y, z)), ..) => match (*y == Lp::ZERO, *z == Lp::ZERO) {
+                (true, true) => length(x),
+                (_, true) => format!("{} {}", length(x), length(y)),
+                _ => format!("{} {} {}", length(x), length(y), length(z)),
+            },
+            ("rotate", _, Some(Op::Rotate(FLAT, a)), _) => format!("{}deg", round(*a)),
+            ("rotate", _, Some(Op::Rotate([1.0, 0.0, 0.0], a)), _) => format!("x {}deg", round(*a)),
+            ("rotate", _, Some(Op::Rotate([0.0, 1.0, 0.0], a)), _) => format!("y {}deg", round(*a)),
+            ("rotate", _, Some(Op::Rotate([x, y, z], a)), _) => {
+                format!("{} {} {} {}deg", round(*x), round(*y), round(*z), round(*a))
+            }
+            ("scale", _, _, Some(Op::Scale(x, y, 1.0))) if x == y => round(*x).to_string(),
+            ("scale", _, _, Some(Op::Scale(x, y, 1.0))) => format!("{} {}", round(*x), round(*y)),
+            ("scale", _, _, Some(Op::Scale(x, y, z))) => format!("{} {} {}", round(*x), round(*y), round(*z)),
             _ => return None,
         })
     }
@@ -88,56 +102,143 @@ impl Transform {
 impl Default for Transform {
     fn default() -> Self {
         let half = Lp::Linear { px: 0.0, pct: 50.0 };
-        Transform { list: Vec::new(), translate: None, rotate: None, scale: None, origin: (half.clone(), half) }
+        Transform {
+            list: Vec::new(),
+            translate: None,
+            rotate: None,
+            scale: None,
+            origin: (half.clone(), half, Lp::ZERO),
+        }
     }
 }
 
-/// `a c e / b d f`, in the order of the CSS `matrix()` function.
-pub type Matrix = [f32; 6];
+/// `a b c d e f` as in the CSS `matrix()` function, then how fast things get
+/// smaller to the right and to the bottom, and how small they are at the corner.
+pub type Matrix = [f32; 9];
+
+/// Sixteen numbers in the order of `matrix3d()`.
+pub type Space = [f32; 16];
+
+pub const STILL: Space = affine([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+
+pub const fn shift(x: f32, y: f32) -> Matrix {
+    [1.0, 0.0, 0.0, 1.0, x, y, 0.0, 0.0, 1.0]
+}
+
+pub const fn affine(m: [f32; 6]) -> Space {
+    [m[0], m[1], 0.0, 0.0, m[2], m[3], 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, m[4], m[5], 0.0, 1.0]
+}
+
+pub fn shift3(x: f32, y: f32, z: f32) -> Space {
+    [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, z, 1.0]
+}
+
+/// What an eye sees that is `d` away from the page.
+pub fn seen_from(d: f32) -> Space {
+    let mut m = STILL;
+    m[11] = -1.0 / d.max(1.0);
+    m
+}
+
+pub fn multiply3(a: &Space, b: &Space) -> Space {
+    std::array::from_fn(|i| (0..4).map(|k| a[k * 4 + i % 4] * b[i / 4 * 4 + k]).sum())
+}
+
+/// What remains on the page.
+pub fn flatten(m: &Space) -> Matrix {
+    [m[0], m[1], m[4], m[5], m[12], m[13], m[3], m[7], m[15]]
+}
+
+/// Whether an area shows its back to the eye.
+pub fn shows_back(m: &Space) -> bool {
+    let of3 = |r: [usize; 3], c: [usize; 3]| {
+        let at = |i: usize, j: usize| f64::from(m[c[j] * 4 + r[i]]);
+        at(0, 0) * (at(1, 1) * at(2, 2) - at(1, 2) * at(2, 1)) - at(0, 1) * (at(1, 0) * at(2, 2) - at(1, 2) * at(2, 0))
+            + at(0, 2) * (at(1, 0) * at(2, 1) - at(1, 1) * at(2, 0))
+    };
+    let other = |i: usize| match i {
+        0 => [1, 2, 3],
+        1 => [0, 2, 3],
+        2 => [0, 1, 3],
+        _ => [0, 1, 2],
+    };
+    let sign = |c: usize| if c % 2 == 0 { 1.0 } else { -1.0 };
+    let all: f64 = (0..4).map(|c| sign(c) * f64::from(m[c * 4]) * of3([1, 2, 3], other(c))).sum();
+    of3([0, 1, 3], [0, 1, 3]) * all < 0.0
+}
 
 pub fn multiply(m: Matrix, n: Matrix) -> Matrix {
-    [
-        m[0] * n[0] + m[2] * n[1],
-        m[1] * n[0] + m[3] * n[1],
-        m[0] * n[2] + m[2] * n[3],
-        m[1] * n[2] + m[3] * n[3],
-        m[0] * n[4] + m[2] * n[5] + m[4],
-        m[1] * n[4] + m[3] * n[5] + m[5],
-    ]
+    let row = |i: usize| [m[i], m[i + 2], m[i + 4]];
+    let rows = [row(0), row(1), [m[6], m[7], m[8]]];
+    let columns = [[n[0], n[1], n[6]], [n[2], n[3], n[7]], [n[4], n[5], n[8]]];
+    let at = |r: usize, c: usize| (0..3).map(|k| rows[r][k] * columns[c][k]).sum();
+    [at(0, 0), at(1, 0), at(0, 1), at(1, 1), at(0, 2), at(1, 2), at(2, 0), at(2, 1), at(2, 2)]
+}
+
+/// Nothing gets smaller to one side, so everything can be as large as it is.
+pub fn tidy(m: Matrix) -> Matrix {
+    if m[6..8] == [0.0; 2] && m[8] != 1.0 && m[8] > 0.0 { m.map(|v| v / m[8]) } else { m }
 }
 
 pub fn invert(m: Matrix) -> Option<Matrix> {
-    let det = m[0] * m[3] - m[1] * m[2];
+    let [a, b, c, d, e, f, g, h, i] = m;
+    let det = a * (d * i - f * h) - c * (b * i - f * g) + e * (b * h - d * g);
     if det.abs() < 1e-6 || !det.is_finite() {
         return None;
     }
-    let (a, b, c, d) = (m[3] / det, -m[1] / det, -m[2] / det, m[0] / det);
-    Some([a, b, c, d, -(a * m[4] + c * m[5]), -(b * m[4] + d * m[5])])
+    let all = [
+        d * i - f * h,
+        f * g - b * i,
+        e * h - c * i,
+        a * i - e * g,
+        c * f - d * e,
+        b * e - a * f,
+        b * h - d * g,
+        c * g - a * h,
+        a * d - b * c,
+    ];
+    Some(all.map(|v| v / det))
 }
 
 pub fn map(m: Matrix, x: f32, y: f32) -> (f32, f32) {
-    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+    let (u, v) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+    let w = nearness(m, x, y);
+    if w == 1.0 { (u, v) } else { (u / w.max(1e-3), v / w.max(1e-3)) }
+}
+
+/// What a place is divided by. Nothing behind the eye is seen.
+pub fn nearness(m: Matrix, x: f32, y: f32) -> f32 {
+    m[6] * x + m[7] * y + m[8]
 }
 
 fn compute_op(o: &Op<Calc>, u: &UnitContext) -> Op {
     match o {
-        Op::Translate(x, y) => Op::Translate(x.compute(u), y.compute(u)),
-        Op::Scale(x, y) => Op::Scale(*x, *y),
-        Op::Rotate(a) => Op::Rotate(*a),
+        Op::Translate(x, y, z) => Op::Translate(x.compute(u), y.compute(u), z.compute(u)),
+        Op::Scale(x, y, z) => Op::Scale(*x, *y, *z),
+        Op::Rotate(axis, a) => Op::Rotate(*axis, *a),
         Op::Skew(x, y) => Op::Skew(*x, *y),
         Op::Matrix(m) => Op::Matrix(*m),
+        Op::Perspective(d) => Op::Perspective(d.as_ref().map(|d| d.compute(u))),
     }
+}
+
+fn is_flat(m: &Space) -> bool {
+    let of = |i: usize| m[i] == STILL[i];
+    [2, 3, 6, 7, 8, 9, 10, 11, 14, 15].into_iter().all(of)
 }
 
 /// Turns, stretches and moves separately, which looks more natural than
 /// mixing the numbers.
-fn mix_matrices(a: Matrix, b: Matrix, t: f32) -> Matrix {
-    let split = |m: Matrix| {
+fn mix_matrices(a: &Space, b: &Space, t: f32) -> Space {
+    if !is_flat(a) || !is_flat(b) {
+        return std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
+    }
+    let split = |m: &Space| {
         let sx = m[0].hypot(m[1]);
         let turn = m[1].atan2(m[0]);
         let (s, c) = turn.sin_cos();
-        let (skew, sy) = (m[2] * c + m[3] * s, m[3] * c - m[2] * s);
-        [sx, sy, turn, if sy == 0.0 { 0.0 } else { skew / sy }, m[4], m[5]]
+        let (skew, sy) = (m[4] * c + m[5] * s, m[5] * c - m[4] * s);
+        [sx, sy, turn, if sy == 0.0 { 0.0 } else { skew / sy }, m[12], m[13]]
     };
     let (a, mut b) = (split(a), split(b));
     // The shorter way round.
@@ -145,10 +246,36 @@ fn mix_matrices(a: Matrix, b: Matrix, t: f32) -> Matrix {
     b[2] -= ((b[2] - a[2]) / full).round() * full;
     let v: [f32; 6] = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
     let (s, c) = v[2].sin_cos();
-    multiply(
-        multiply([1.0, 0.0, 0.0, 1.0, v[4], v[5]], [c, s, -s, c, 0.0, 0.0]),
-        [v[0], 0.0, v[3] * v[1], v[1], 0.0, 0.0],
-    )
+    multiply3(&affine([c, s, -s, c, v[4], v[5]]), &affine([v[0], 0.0, v[3] * v[1], v[1], 0.0, 0.0]))
+}
+
+/// Turned by some degrees around an axis.
+fn turned([x, y, z]: [f32; 3], degrees: f32) -> Space {
+    let long = (x * x + y * y + z * z).sqrt();
+    if long == 0.0 {
+        return STILL;
+    }
+    let (x, y, z) = (x / long, y / long, z / long);
+    let (s, c) = degrees.to_radians().sin_cos();
+    let r = 1.0 - c;
+    [
+        x * x * r + c,
+        y * x * r + z * s,
+        x * z * r - y * s,
+        0.0,
+        x * y * r - z * s,
+        y * y * r + c,
+        y * z * r + x * s,
+        0.0,
+        x * z * r + y * s,
+        y * z * r - x * s,
+        z * z * r + c,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ]
 }
 
 impl Transform {
@@ -159,7 +286,7 @@ impl Transform {
             TransformPart::Translate(o) => self.translate = one(o),
             TransformPart::Rotate(o) => self.rotate = one(o),
             TransformPart::Scale(o) => self.scale = one(o),
-            TransformPart::Origin(x, y) => self.origin = (x.compute(u), y.compute(u)),
+            TransformPart::Origin(x, y, z) => self.origin = (x.compute(u), y.compute(u), z.compute(u)),
         }
     }
 
@@ -176,19 +303,29 @@ impl Transform {
         };
         let one = |a: &Op, b: &Op| {
             Some(match (a, b) {
-                (Op::Translate(x, y), Op::Translate(z, w)) => Op::Translate(len(x, z), len(y, w)),
-                (Op::Scale(x, y), Op::Scale(z, w)) => Op::Scale(n(*x, *z), n(*y, *w)),
-                (Op::Rotate(x), Op::Rotate(y)) => Op::Rotate(n(*x, *y)),
+                (Op::Translate(x, y, z), Op::Translate(u, v, w)) => Op::Translate(len(x, u), len(y, v), len(z, w)),
+                (Op::Scale(x, y, z), Op::Scale(u, v, w)) => Op::Scale(n(*x, *u), n(*y, *v), n(*z, *w)),
+                (Op::Rotate(p, x), Op::Rotate(q, y)) if p == q => Op::Rotate(*p, n(*x, *y)),
+                // Who is not turned at all has no axis of its own.
+                (Op::Rotate(_, 0.0), Op::Rotate(q, y)) => Op::Rotate(*q, n(0.0, *y)),
+                (Op::Rotate(p, x), Op::Rotate(_, 0.0)) => Op::Rotate(*p, n(*x, 0.0)),
+                (Op::Perspective(p), Op::Perspective(q)) => {
+                    let part = |d: &Option<Lp>| d.as_ref().map_or(0.0, |d| 1.0 / d.resolve(0.0).max(1.0));
+                    let d = n(part(p), part(q));
+                    Op::Perspective((d > 0.0).then_some(Lp::Linear { px: 1.0 / d, pct: 0.0 }))
+                }
+                (Op::Matrix(p), Op::Matrix(q)) => Op::Matrix(mix_matrices(p, q, t)),
                 (Op::Skew(x, y), Op::Skew(z, w)) => Op::Skew(n(*x, *z), n(*y, *w)),
                 _ => return None,
             })
         };
         let none = |o: &Op| match o {
-            Op::Translate(..) => Op::Translate(Lp::ZERO, Lp::ZERO),
-            Op::Scale(..) => Op::Scale(1.0, 1.0),
-            Op::Rotate(_) => Op::Rotate(0.0),
+            Op::Translate(..) => Op::Translate(Lp::ZERO, Lp::ZERO, Lp::ZERO),
+            Op::Scale(..) => Op::Scale(1.0, 1.0, 1.0),
+            Op::Rotate(axis, _) => Op::Rotate(*axis, 0.0),
+            Op::Perspective(_) => Op::Perspective(None),
             Op::Skew(..) => Op::Skew(0.0, 0.0),
-            Op::Matrix(_) => Op::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            Op::Matrix(_) => Op::Matrix(STILL),
         };
         let maybe = |a: &Option<Op>, b: &Option<Op>| match (a, b) {
             (None, None) => Some(None),
@@ -210,16 +347,19 @@ impl Transform {
                     None => {
                         let whole = |t: &Transform| {
                             let bare = Transform { list: t.list.clone(), ..Default::default() };
-                            bare.own_matrix(0.0, 0.0).unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+                            bare.own_space(0.0, 0.0)
                         };
-                        vec![Op::Matrix(mix_matrices(whole(a), whole(b), t))]
+                        vec![Op::Matrix(mix_matrices(&whole(a), &whole(b), t))]
                     }
                 };
             }
             1 => self.translate = maybe(&a.translate, &b.translate)?,
             2 => self.rotate = maybe(&a.rotate, &b.rotate)?,
             3 => self.scale = maybe(&a.scale, &b.scale)?,
-            _ => self.origin = (len(&a.origin.0, &b.origin.0), len(&a.origin.1, &b.origin.1)),
+            _ => {
+                let (p, q) = (&a.origin, &b.origin);
+                self.origin = (len(&p.0, &q.0), len(&p.1, &q.1), len(&p.2, &q.2));
+            }
         }
         Some(self)
     }
@@ -242,32 +382,50 @@ impl Transform {
     /// Matrix for a box of `w` × `h`, relative to its top left corner. `None`
     /// when nothing moves.
     pub fn matrix(&self, w: f32, h: f32) -> Option<Matrix> {
-        let m = self.own_matrix(w, h)?;
-        let (ox, oy) = (self.origin.0.resolve(w), self.origin.1.resolve(h));
-        Some(multiply(multiply([1.0, 0.0, 0.0, 1.0, ox, oy], m), [1.0, 0.0, 0.0, 1.0, -ox, -oy]))
+        Some(tidy(flatten(&self.space(w, h)?)))
+    }
+
+    /// The same with the third dimension.
+    pub fn space(&self, w: f32, h: f32) -> Option<Space> {
+        let m = self.own_space(w, h);
+        if m == STILL {
+            return None;
+        }
+        let (ox, oy, oz) = (self.origin.0.resolve(w), self.origin.1.resolve(h), self.origin.2.resolve(0.0));
+        Some(multiply3(&multiply3(&shift3(ox, oy, oz), &m), &shift3(-ox, -oy, -oz)))
     }
 
     /// The same relative to the origin of the transformation.
-    pub fn own_matrix(&self, w: f32, h: f32) -> Option<Matrix> {
-        const ID: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-        let mut m = ID;
+    pub fn own_space(&self, w: f32, h: f32) -> Space {
+        let mut m = STILL;
         for o in [&self.translate, &self.rotate, &self.scale].into_iter().flatten().chain(&self.list) {
             let n = match o {
-                Op::Translate(x, y) => [1.0, 0.0, 0.0, 1.0, x.resolve(w), y.resolve(h)],
-                Op::Scale(x, y) => [*x, 0.0, 0.0, *y, 0.0, 0.0],
-                Op::Rotate(a) => {
-                    let (s, c) = a.to_radians().sin_cos();
-                    [c, s, -s, c, 0.0, 0.0]
+                Op::Translate(x, y, z) => shift3(x.resolve(w), y.resolve(h), z.resolve(0.0)),
+                Op::Scale(x, y, z) => {
+                    let mut m = affine([*x, 0.0, 0.0, *y, 0.0, 0.0]);
+                    m[10] = *z;
+                    m
                 }
-                Op::Skew(x, y) => [1.0, y.to_radians().tan(), x.to_radians().tan(), 1.0, 0.0, 0.0],
+                Op::Rotate(FLAT, a) => {
+                    let (s, c) = a.to_radians().sin_cos();
+                    affine([c, s, -s, c, 0.0, 0.0])
+                }
+                Op::Rotate(axis, a) => turned(*axis, *a),
+                Op::Skew(x, y) => affine([1.0, y.to_radians().tan(), x.to_radians().tan(), 1.0, 0.0, 0.0]),
                 Op::Matrix(m) => *m,
+                Op::Perspective(None) => STILL,
+                Op::Perspective(Some(d)) => seen_from(d.resolve(0.0)),
             };
-            m = multiply(m, n);
+            m = multiply3(&m, &n);
         }
-        if m == ID || m.iter().any(|v| !v.is_finite()) {
-            return None;
-        }
-        Some(m)
+        if m.iter().any(|v| !v.is_finite()) { STILL } else { m }
+    }
+
+    /// The numbers of `matrix()` or `matrix3d()`.
+    pub fn numbers(&self, w: f32, h: f32) -> Vec<f32> {
+        // `translate` and the like are not a part of `transform`.
+        let m = Transform { list: self.list.clone(), ..Default::default() }.own_space(w, h);
+        if is_flat(&m) { vec![m[0], m[1], m[4], m[5], m[12], m[13]] } else { m.to_vec() }
     }
 }
 
@@ -383,19 +541,30 @@ pub fn transform(w: &[&Cv]) -> Option<Vec<Op<Calc>>> {
         let num = |i: usize| a.get(i).and_then(|c| factor(c));
         let ang = |i: usize| a.get(i).map_or(Some(0.0), |c| angle(c));
         out.push(match name.as_str() {
-            "translate" | "translate3d" => Op::Translate(len(0)?, len(1)?),
-            "translatex" => Op::Translate(len(0)?, zero()),
-            "translatey" => Op::Translate(zero(), len(0)?),
-            "scale" | "scale3d" => Op::Scale(num(0)?, num(1).or(num(0))?),
-            "scalex" => Op::Scale(num(0)?, 1.0),
-            "scaley" => Op::Scale(1.0, num(0)?),
-            "rotate" | "rotatez" => Op::Rotate(ang(0)?),
+            "translate" => Op::Translate(len(0)?, len(1)?, zero()),
+            "translate3d" => Op::Translate(len(0)?, len(1)?, len(2)?),
+            "translatex" => Op::Translate(len(0)?, zero(), zero()),
+            "translatey" => Op::Translate(zero(), len(0)?, zero()),
+            "translatez" => Op::Translate(zero(), zero(), len(0)?),
+            "scale" => Op::Scale(num(0)?, num(1).or(num(0))?, 1.0),
+            "scale3d" => Op::Scale(num(0)?, num(1)?, num(2)?),
+            "scalex" => Op::Scale(num(0)?, 1.0, 1.0),
+            "scaley" => Op::Scale(1.0, num(0)?, 1.0),
+            "scalez" => Op::Scale(1.0, 1.0, num(0)?),
+            "rotate" | "rotatez" => Op::Rotate(FLAT, ang(0)?),
+            "rotatex" => Op::Rotate([1.0, 0.0, 0.0], ang(0)?),
+            "rotatey" => Op::Rotate([0.0, 1.0, 0.0], ang(0)?),
+            "rotate3d" => Op::Rotate([num(0)?, num(1)?, num(2)?], ang(3)?),
             "skew" => Op::Skew(ang(0)?, ang(1)?),
             "skewx" => Op::Skew(ang(0)?, 0.0),
             "skewy" => Op::Skew(0.0, ang(0)?),
-            "matrix" => Op::Matrix([num(0)?, num(1)?, num(2)?, num(3)?, num(4)?, num(5)?]),
-            // The third dimension is flattened away.
-            "translatez" | "scalez" | "rotatex" | "rotatey" | "rotate3d" | "perspective" | "matrix3d" => continue,
+            "matrix" => Op::Matrix(affine([num(0)?, num(1)?, num(2)?, num(3)?, num(4)?, num(5)?])),
+            "matrix3d" => {
+                let all: Vec<f32> = (0..16).map(num).collect::<Option<_>>()?;
+                Op::Matrix(all.try_into().ok()?)
+            }
+            "perspective" if a.first().is_some_and(|c| c.is("none")) => Op::Perspective(None),
+            "perspective" => Op::Perspective(Some(length(a.first()?)?)),
             _ => return None,
         });
     }
@@ -406,17 +575,30 @@ pub fn transform(w: &[&Cv]) -> Option<Vec<Op<Calc>>> {
 pub fn single(name: &str, w: &[&Cv]) -> Option<TransformPart> {
     let first = w.first()?;
     let none = first.is("none");
+    let zero = Calc::Px(0.0);
     let op = match name {
-        "translate" => Op::Translate(
-            length(first).or(none.then_some(Calc::Px(0.0)))?,
-            w.get(1).map_or(Some(Calc::Px(0.0)), |c| length(c))?,
-        ),
-        "rotate" if none => Op::Rotate(0.0),
-        "rotate" => Op::Rotate(w.iter().find_map(|c| angle(c))?),
-        _ if none => Op::Scale(1.0, 1.0),
+        _ if none => Op::Scale(1.0, 1.0, 1.0),
+        "translate" => {
+            let more = |i: usize| w.get(i).map_or(Some(zero.clone()), |c| length(c));
+            Op::Translate(length(first)?, more(1)?, more(2)?)
+        }
+        "rotate" => {
+            let by = w.iter().find_map(|c| angle(c))?;
+            let n: Vec<f32> =
+                w.iter().filter(|c| angle(c).is_none() || **c == &Cv::Number(0.0)).filter_map(|c| number(c)).collect();
+            let axis = match (n[..].try_into(), w.iter().find_map(|c| c.ident())) {
+                (Ok(axis), _) => axis,
+                (_, Some("x")) => [1.0, 0.0, 0.0],
+                (_, Some("y")) => [0.0, 1.0, 0.0],
+                (_, Some("z") | None) => FLAT,
+                _ => return None,
+            };
+            Op::Rotate(axis, by)
+        }
         _ => {
             let x = factor(first)?;
-            Op::Scale(x, w.get(1).map_or(Some(x), |c| factor(c))?)
+            let y = w.get(1).map_or(Some(x), |c| factor(c))?;
+            Op::Scale(x, y, w.get(2).map_or(Some(1.0), |c| factor(c))?)
         }
     };
     let op = (!none).then_some(op);
@@ -471,8 +653,8 @@ mod tests {
             t.apply(&TransformPart::List(transform(&words(&parse_values(css))).expect("valid")), &u);
             t.matrix(100.0, 50.0)
         };
-        assert_eq!(matrix("translate(-50%, 10px)"), Some([1.0, 0.0, 0.0, 1.0, -50.0, 10.0]));
-        assert_eq!(matrix("scale(2)"), Some([2.0, 0.0, 0.0, 2.0, -50.0, -25.0]));
+        assert_eq!(matrix("translate(-50%, 10px)"), Some(shift(-50.0, 10.0)));
+        assert_eq!(matrix("scale(2)"), Some([2.0, 0.0, 0.0, 2.0, -50.0, -25.0, 0.0, 0.0, 1.0]));
         assert_eq!(matrix("rotate(0deg)"), None);
         let m = matrix("rotate(90deg) translateX(10px)").expect("moves");
         let (x, y) = map(m, 50.0, 25.0);

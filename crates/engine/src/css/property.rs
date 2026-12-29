@@ -585,7 +585,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("list-style", &["list-style-type", "list-style-position"]),
     ("text-decoration", &["text-decoration-line", "text-decoration-color", "text-decoration-style", "text-decoration-thickness"]),
     ("overflow", &["overflow-x", "overflow-y"]),
-    ("", &["display", "position", "box-sizing", "visibility", "pointer-events", "user-select", "-webkit-user-select", "counter-reset", "counter-increment", "counter-set", "opacity", "z-index", "isolation", "will-change", "contain", "mix-blend-mode", "backdrop-filter", "width", "height", "min-width",
+    ("", &["display", "position", "box-sizing", "visibility", "pointer-events", "user-select", "-webkit-user-select", "counter-reset", "counter-increment", "counter-set", "opacity", "z-index", "isolation", "will-change", "contain", "perspective", "transform-style", "mix-blend-mode", "backdrop-filter", "width", "height", "min-width",
            "min-height", "max-width", "max-height", "aspect-ratio", "border-radius", "border-collapse",
            "border-spacing", "color", "letter-spacing", "text-wrap", "text-align", "text-indent", "text-transform", "white-space",
            "vertical-align", "overflow-wrap", "order", "justify-content", "align-items", "align-self",
@@ -1673,7 +1673,24 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         "translate" | "rotate" | "scale" => Property::Transform(Box::new(effects::single(name, &w)?)),
         "transform-origin" | "-webkit-transform-origin" => {
             let (x, y) = background::position(&w[..w.len().min(2)])?;
-            Property::Transform(Box::new(effects::TransformPart::Origin(x, y)))
+            let z = w.get(2).map_or(Some(Calc::Px(0.0)), |c| length(c))?;
+            Property::Transform(Box::new(effects::TransformPart::Origin(x, y, z)))
+        }
+        "perspective" => {
+            let far =
+                if k == Some("none") { small::Raw::Text("none".into()) } else { small::Raw::Length(length(one?)?) };
+            let any = k != Some("none");
+            out.push(Property::Word(small::Word::Perspective, far));
+            Property::Context(5, any, any)
+        }
+        "transform-style" => {
+            let deep = match k? {
+                "preserve-3d" => true,
+                "flat" => false,
+                _ => return None,
+            };
+            out.push(Property::Word(small::Word::TransformStyle, small::Raw::Text(k?.into())));
+            Property::Context(6, deep, deep)
         }
         "clip-path" | "-webkit-clip-path" => Property::ClipPath(effects::clip_path(&w)?.map(Box::new)),
         // Only used for hiding text from everything but screen readers.

@@ -634,9 +634,14 @@ impl<'a> Canvas<'a> {
             }
         };
         let k = (opacity * 256.0) as u32;
+        let is_deep = m[6..] != [0.0, 0.0, 1.0];
         for y in r.y0..r.y1 {
             for x in r.x0..r.x1 {
-                let (u, v) = effects::map(back, x as f32 + 0.5, y as f32 + 0.5);
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                if is_deep && effects::nearness(back, px, py) <= 0.0 {
+                    continue;
+                }
+                let (u, v) = effects::map(back, px, py);
                 let (u, v) = (u - 0.5, v - 0.5);
                 let (iu, iv) = (u.floor(), v.floor());
                 let (fu, fv) = (u - iu, v - iv);
@@ -1323,7 +1328,7 @@ impl Painter<'_> {
             .into_iter()
             .map(|c| {
                 let Child { x: cx, y: cy, frag } = c;
-                let (z, clip) = (frag.over.unwrap_or(frag.style.z()), canvas.clip);
+                let (z, clip) = (frag.over.unwrap_or(frag.z()), canvas.clip);
                 let (x, y) = (x + cx * self.scale, y + cy * self.scale);
                 Raised { z, frag, x, y, opacity: frag.fade, clip, port: pass.port, flat: false, round: None }
             })
@@ -1501,7 +1506,7 @@ impl Pass<'_> {
 
     fn raise(&self, canvas: &mut Canvas, r: &Raised) {
         let s = &r.frag.style;
-        if r.opacity * s.opacity <= 0.0 {
+        if r.opacity * s.opacity <= 0.0 || r.frag.is_away() {
             return;
         }
         if !self.stencil && r.frag.is_box() {
@@ -1521,9 +1526,9 @@ impl Pass<'_> {
     fn glass(&self, canvas: &mut Canvas, r: &Raised) {
         let (f, k) = (r.frag, self.scale);
         // Only where it is easy to tell what lies below.
-        let moved = match f.style.matrix(f.w, f.h) {
+        let moved = match f.matrix() {
             None => (0.0, 0.0),
-            Some(m) if m[..4] == [1.0, 0.0, 0.0, 1.0] => (m[4] * k, m[5] * k),
+            Some(m) if m == effects::shift(m[4], m[5]) => (m[4] * k, m[5] * k),
             Some(_) => return,
         };
         let rect = self.rect(f, r.x + moved.0, r.y + moved.1);
@@ -1777,9 +1782,11 @@ impl Pass<'_> {
     fn with_effects(&self, canvas: &mut Canvas, r: &Raised) {
         let (f, k) = (r.frag, self.scale);
         let s = &f.style;
-        let matrix = s.matrix(f.w, f.h);
+        let matrix = f.matrix();
         let plain = s.filter.is_none() && s.clip_path.is_none() && !masks_content(f);
-        if let Some(m) = matrix.filter(|m| plain && m[1] == 0.0 && m[2] == 0.0 && m[0] == m[3] && m[0] > 0.0) {
+        if let Some(m) = matrix
+            .filter(|m| plain && m[1] == 0.0 && m[2] == 0.0 && m[0] == m[3] && m[0] > 0.0 && m[6..] == [0.0, 0.0, 1.0])
+        {
             // Moving and uniform scaling need no detour and stay sharp.
             let pass = Pass { scale: k * m[0], ..*self };
             let at = (r.x + m[4] * k, r.y + m[5] * k);
@@ -1789,7 +1796,7 @@ impl Pass<'_> {
             return pass.stacking_context(canvas, f, at.0, at.1, r.opacity, Vec::new());
         }
         // Neither does moving alone, whatever comes on top of it.
-        let moved = matrix.filter(|m| m[..4] == [1.0, 0.0, 0.0, 1.0]).map(|m| (m[4] * k, m[5] * k));
+        let moved = matrix.filter(|m| *m == effects::shift(m[4], m[5])).map(|m| (m[4] * k, m[5] * k));
         let matrix = matrix.filter(|_| moved.is_none());
         let (dx, dy) = moved.unwrap_or_default();
         let at = (r.x + dx, r.y + dy);
@@ -1812,9 +1819,9 @@ impl Pass<'_> {
         // Filters rarely carry pixels further than one screen.
         let slack = glow.min((c.x1 - c.x0).max(c.y1 - c.y0));
         let to_screen = |m: Matrix| {
-            let to_box = [1.0, 0.0, 0.0, 1.0, -at.0 / z, -at.1 / z];
-            let m = [m[0], m[1], m[2], m[3], m[4] * k, m[5] * k];
-            effects::multiply([z, 0.0, 0.0, z, at.0, at.1], effects::multiply(m, to_box))
+            let to_box = effects::shift(-at.0 / z, -at.1 / z);
+            let m = [m[0], m[1], m[2], m[3], m[4] * k, m[5] * k, m[6] / k, m[7] / k, m[8]];
+            effects::multiply([z, 0.0, 0.0, z, at.0, at.1, 0.0, 0.0, 1.0], effects::multiply(m, to_box))
         };
         // What can be seen after the transform, before it.
         let c = match matrix {
@@ -1823,11 +1830,17 @@ impl Pass<'_> {
                 let Some(back) = effects::invert(to_screen(m)) else { return };
                 let c = canvas.clip;
                 let corners = [(c.x0, c.y0), (c.x1, c.y0), (c.x0, c.y1), (c.x1, c.y1)];
+                let is_before = corners.iter().all(|p| effects::nearness(back, p.0 as f32, p.1 as f32) > 0.01);
                 let corners = corners.map(|(x, y)| effects::map(back, x as f32, y as f32));
                 let low = |f: fn(&(f32, f32)) -> f32| corners.iter().map(f).fold(f32::INFINITY, f32::min).floor().px();
                 let high =
                     |f: fn(&(f32, f32)) -> f32| corners.iter().map(f).fold(f32::NEG_INFINITY, f32::max).ceil().px();
-                Rect { x0: low(|p| p.0) - 1, y0: low(|p| p.1) - 1, x1: high(|p| p.0) + 1, y1: high(|p| p.1) + 1 }
+                // Beyond the horizon there is no such place.
+                if !is_before {
+                    area
+                } else {
+                    Rect { x0: low(|p| p.0) - 1, y0: low(|p| p.1) - 1, x1: high(|p| p.0) + 1, y1: high(|p| p.1) + 1 }
+                }
             }
         };
         area = area.intersect(Rect { x0: c.x0 - slack, y0: c.y0 - slack, x1: c.x1 + slack, y1: c.y1 + slack });
@@ -1913,7 +1926,7 @@ impl Pass<'_> {
             None if z == 1.0 => canvas.bitmap(&layer, area.x0, area.y0, None, r.opacity * s.opacity),
             m => {
                 // Layer pixels → box → transformed box → screen.
-                let m = m.unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                let m = m.unwrap_or(effects::shift(0.0, 0.0));
                 canvas.transformed(&layer, (area.x0, area.y0), to_screen(m), r.opacity * s.opacity);
             }
         }
@@ -1952,7 +1965,7 @@ impl Pass<'_> {
                 // that are not their containing block.
                 let escapes = s.position == Position::Absolute && !f.style.contains_absolute();
                 let (clip, round) = if escapes { (clip, round) } else { (inner, inner_round) };
-                let z = s.z();
+                let z = c.frag.z();
                 if self.visible(&c.frag, cx, cy, clip) {
                     let flat = !is_context(&c.frag);
                     let opacity = opacity * c.frag.fade;
@@ -2030,7 +2043,7 @@ impl Pass<'_> {
 
     /// Paints `f` and its descendants that are in normal paint order.
     fn flow(&self, canvas: &mut Canvas, f: &Fragment, x: f32, y: f32, opacity: f32, own: bool) {
-        if self.visible(f, x, y, canvas.clip) {
+        if !f.is_away() && self.visible(f, x, y, canvas.clip) {
             self.contents(canvas, f, x, y, opacity, own);
         }
     }
