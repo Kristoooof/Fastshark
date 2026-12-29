@@ -13,7 +13,7 @@ use crate::layout::Scrolls;
 use crate::layout::{Kept, Layout, Resources, image_source, layout, layout_again};
 use crate::media::sound::Mixer;
 use crate::motion::Animator;
-use crate::net::{Error, Fetch, Kind, Net, Peek, Post, Request, Response, Sink};
+use crate::net::{Credentials, Error, Fetch, Kind, Net, Peek, Post, Request, Response, Sink};
 use crate::rules::{Asker, Rules, What};
 use crate::script;
 use crate::script::{Preloaded, preload};
@@ -138,6 +138,10 @@ pub struct Page {
 struct Loaded {
     images: Arc<HashMap<Arc<str>, Arc<ImageData>>>,
     failed: HashSet<Arc<str>>,
+    /// Those of other sites that the page asks for openly, so that it may look
+    /// at them, and those that it got that way.
+    asked: HashSet<Arc<str>>,
+    open: HashSet<Arc<str>>,
     sprites: Arc<HashMap<Arc<str>, Arc<Document>>>,
     /// Font files by address, with the rule that asked for them.
     fonts: Vec<(FontFace, Arc<FontData>)>,
@@ -926,6 +930,29 @@ impl Page {
         self.parts.clone()
     }
 
+    /// Notes that an element has `crossorigin`, before its picture is loaded.
+    /// Returns whether it has to be loaded again because it was asked for
+    /// without that before.
+    pub fn ask_openly(&self, doc: &Document, n: NodeId, source: &str) -> bool {
+        if doc.attr(n, "crossorigin").is_some()
+            && let Some(u) = resolve(&self.base, &self.url, source)
+            && matches!(u.scheme(), "http" | "https")
+            && u.origin() != self.url.origin()
+        {
+            let mut l = lock(&self.loaded);
+            if l.asked.insert(source.into()) {
+                l.failed.remove(source);
+                return l.requested.remove(&Wanted::Image(source.into()));
+            }
+        }
+        false
+    }
+
+    /// Whether another site has allowed the page to look at this picture.
+    pub fn is_open(&self, source: &str) -> bool {
+        lock(&self.loaded).open.contains(source)
+    }
+
     pub fn image(&self, source: &str) -> Option<Arc<ImageData>> {
         lock(&self.loaded).images.get(source).cloned()
     }
@@ -1149,6 +1176,7 @@ impl Page {
             if matches!(self.doc.tag(n), Some("img" | "video"))
                 && let Some(src) = image_source(&self.doc, n, v)
             {
+                self.ask_openly(&self.doc, n, src);
                 image(src, !seen.insert(src));
             }
             // Parts of inline drawings that live in other files.
@@ -1172,6 +1200,26 @@ impl Page {
         let loaded = lock(&self.loaded);
         wanted.retain(|(w, _)| !loaded.requested.contains(w));
         wanted
+    }
+
+    /// Asks another site for a picture that scripts may look at.
+    fn fetch_openly(&self, engine: &Engine, url: &Url) -> Result<Fetched<()>, Error> {
+        let r = engine.net.fetch_whole(&Fetch {
+            url: url.clone(),
+            method: "GET".into(),
+            headers: Vec::new(),
+            body: None,
+            credentials: Credentials::SameOrigin,
+            cors: true,
+            page: &self.url,
+            partition: &self.site.partition,
+            manner: Default::default(),
+            brake: Default::default(),
+        })?;
+        if r.status >= 400 {
+            return Err(format!("{url}: {}", r.status).into());
+        }
+        Ok(Fetched { body: r.body, fresh_for: Duration::from_secs(60), meta: () })
     }
 
     /// Downloads the images and fonts that are visible at this viewport size.
@@ -1229,11 +1277,25 @@ impl Page {
                     let body = crate::svg::with_letters(body, &engine.fonts);
                     ImageData::new(body).ok_or_else(|| "ismeretlen képformátum".to_string().into())
                 };
-                let image = self.site.images.get(url.as_str(), counters, fetch(Kind::Image), build);
+                let openly = lock(&self.loaded).asked.contains(source);
+                let image = if openly {
+                    // The same address may be there without the permission.
+                    let key = format!("cors {url}");
+                    self.site.images.get(&key, counters, || self.fetch_openly(engine, url), build)
+                } else {
+                    self.site.images.get(url.as_str(), counters, fetch(Kind::Image), build)
+                };
                 self.site.loaded(&self.url, url, "img", start, got.get());
                 let mut l = lock(&self.loaded);
                 match image {
-                    Ok(i) => drop(Arc::make_mut(&mut l.images).insert(source.clone(), i)),
+                    Ok(i) => {
+                        Arc::make_mut(&mut l.images).insert(source.clone(), i);
+                        if openly {
+                            l.open.insert(source.clone());
+                        }
+                    }
+                    // It may still be there without the permission.
+                    Err(_) if openly && l.images.contains_key(source) => {}
                     Err(_) => drop(l.failed.insert(source.clone())),
                 }
                 l.version += 1;

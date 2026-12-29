@@ -279,7 +279,8 @@ pub struct Machine {
     black: [u32; 2],
     /// Pictures on their way: the buffer, when it is there, and its size.
     under_way: VecDeque<(u32, Fence, (i32, i32))>,
-    free: Vec<u32>,
+    /// Buffers for the next ones, with their size.
+    free: Vec<(u32, (i32, i32))>,
     /// Units that got the black picture for a moment: unit, target, place.
     undo: Vec<(usize, u32, usize)>,
     /// Whether each object for it is capturing, and whether it pauses.
@@ -851,9 +852,12 @@ impl Machine {
         gl.bind_framebuffer(DRAW_FB, self.screen.turned.0);
         self.copy_across((0, 0, w, h), (0, h, w, 0));
         gl.bind_framebuffer(READ_FB, self.screen.turned.0);
-        let b = self.free.pop().unwrap_or_else(|| gl.new_name(Kind::Buffer));
+        let known = self.free.pop();
+        let b = known.map_or_else(|| gl.new_name(Kind::Buffer), |k| k.0);
         gl.bind_buffer(PACK, b);
-        gl.buffer_data(PACK, &vec![0; w as usize * h as usize * 4], 0x88E1);
+        if known.is_none_or(|k| k.1 != (w, h)) {
+            gl.buffer_data(PACK, &vec![0; w as usize * h as usize * 4], 0x88E1);
+        }
         self.set_pack(&Store::TIGHT);
         // As the window wants it: blue first.
         gl.read_pixels_there([0, 0, w, h], 0x80E1, 0x8367, 0);
@@ -882,7 +886,7 @@ impl Machine {
         self.gl.bind_buffer(PACK, b);
         self.gl.read_buffer_part(PACK, 0, &mut out);
         self.gl.bind_buffer(PACK, self.bound_name(PACK));
-        self.free.push(b);
+        self.free.push((b, (w, h)));
         tell(w as u32, h as u32, out);
     }
 

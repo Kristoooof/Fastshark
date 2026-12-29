@@ -1910,7 +1910,8 @@ impl World {
         if !self.loose_images.contains(&id) {
             self.loose_images.push(id);
         }
-        if self.page.image(&src).is_some() || self.page.image_failed(&src) {
+        let again = self.page.ask_openly(self.doc(), id, &src);
+        if !again && (self.page.image(&src).is_some() || self.page.image_failed(&src)) {
             let _ = self.inbox.send(Msg::Images);
             self.loading_images += 1;
         } else if let Some(u) = resolve(&self.base(), &self.url, &src) {

@@ -996,6 +996,8 @@ pub fn report() -> String {
         out.push(format!("\n== {name}"));
         out.extend(ask(role).unwrap_or(vec!["nincs válasz".into()]));
     }
+    out.push("\n== rajzolás a videokártyával (WebGL)".into());
+    out.extend(crate::gpu::report());
     out.join("\n")
 }
 

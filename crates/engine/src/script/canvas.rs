@@ -256,7 +256,8 @@ pub(super) fn picture(w: &mut World, id: NodeId) -> Option<(Arc<Bitmap>, (f64, f
     let src = image_source(w.doc(), id, w.viewport)?.to_string();
     let image = w.page.image(&src)?;
     let foreign = resolve(&w.base(), &w.url, &src)
-        .is_none_or(|u| !matches!(u.scheme(), "data" | "blob") && u.origin() != w.url.origin());
+        .is_none_or(|u| !matches!(u.scheme(), "data" | "blob") && u.origin() != w.url.origin())
+        && !w.page.is_open(&src);
     let bitmap = w.engine.images.get_now(&image, image.width, image.height)?;
     Some((bitmap, (image.width.into(), image.height.into()), foreign))
 }

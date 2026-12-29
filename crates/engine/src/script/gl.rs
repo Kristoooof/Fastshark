@@ -27,6 +27,8 @@ fn number(vm: &Vm, c: Call, i: usize) -> f64 {
     match vm.arg(c, i) {
         Value::Num(n) => n,
         Value::Bool(b) => f64::from(u8::from(b)),
+        // Hardly anybody writes numbers like that.
+        v @ Value::Str(_) => vm.display(&v).trim().parse().unwrap_or(0.0),
         _ => 0.0,
     }
 }
@@ -100,9 +102,20 @@ fn data(vm: &Vm, c: Call, i: usize) -> Vec<u8> {
 /// `(context, what, bytes or text, numbers…)`
 fn call(vm: &mut Vm, c: Call) -> Res {
     let (n, Some(op)) = (number(vm, c, 0) as u64, op(vm, c, 1)) else { return NOTHING };
-    let (data, numbers) = (data(vm, c, 2), numbers(vm, c, 3));
+    let data = if let Value::Null = vm.arg(c, 2) { Vec::new() } else { data(vm, c, 2) };
+    // Most have only a few, which need no memory of their own.
+    let count = vm.args(c).len().saturating_sub(3);
+    let (mut few, many);
+    let numbers = if count <= 16 {
+        few = [0.0; 16];
+        few.iter_mut().take(count).enumerate().for_each(|(i, v)| *v = number(vm, c, i + 3));
+        &few[..count]
+    } else {
+        many = numbers(vm, c, 3);
+        &many
+    };
     if let Some(x) = world(vm).contexts.get_mut(&n) {
-        x.line.call(op, &numbers, &data);
+        x.line.call(op, numbers, &data);
     }
     NOTHING
 }

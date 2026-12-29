@@ -11,7 +11,7 @@ use fastshark_engine::gl::{self, Answer, Given, Info, Tell, Wish};
 use std::collections::{HashMap, VecDeque};
 use std::io::BufReader;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -144,6 +144,8 @@ struct State {
 const WAYS: u8 = if cfg!(windows) { 3 } else { 1 };
 /// Those that worked the last time.
 static WAY: AtomicU8 = AtomicU8::new(0);
+/// None has worked, so nobody tries again.
+static HOPELESS: AtomicBool = AtomicBool::new(false);
 
 /// The contexts of one site.
 pub struct Desk {
@@ -171,6 +173,7 @@ impl Desk {
         };
         if let Action::Open { second, given, width, height } = action {
             let is_fine = !s.contexts.contains_key(&id) && s.contexts.len() < MOST && s.failures < MAX_FAILURES;
+            let is_fine = is_fine && !HOPELESS.load(Ordering::Relaxed);
             if is_fine {
                 let open = (second, given, width, height);
                 s.contexts.insert(id, Context { open, is_ready: false, room: None, size: 0, full: [false; SLOTS] });
@@ -214,7 +217,11 @@ impl Desk {
     /// Tries the next walls if nothing has worked yet.
     fn again(self: &Arc<Desk>, s: &mut State, id: u64, way: u8) -> bool {
         let is_new = s.contexts.values().all(|c| !c.is_ready) && s.contexts.len() == 1;
-        is_new && way + 1 < WAYS && self.begin(s, id, way + 1)
+        let done = is_new && way + 1 < WAYS && self.begin(s, id, way + 1);
+        if is_new && !done && way + 1 >= WAYS {
+            HOPELESS.store(true, Ordering::Relaxed);
+        }
+        done
     }
 
     fn close(self: &Arc<Desk>, s: &mut State, id: u64) {
@@ -337,6 +344,43 @@ impl Desk {
             (self.say)(id, Event::Lost(String::new()));
         }
     }
+}
+
+/// Tries all walls and tells what draws behind them, for the page about videos.
+pub fn report() -> Vec<String> {
+    let one = |way: u8| -> Option<Result<Info, String>> {
+        let (mut child, mut from, mut to) = os::spawn(&crate::sites::program().ok()?, Role::Gpu(way)).ok()?;
+        let given = Given { alpha: true, depth: true, antialias: true, ..Given::default() };
+        wire::write(&mut to, &ToGpu::Do(1, Action::Open { second: true, given, width: 64, height: 64 })).ok()?;
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            while let Ok(m) = wire::read_up_to::<FromGpu>(&mut from, 1 << 20) {
+                match m {
+                    FromGpu::Said(_, Event::Ready(i)) => return tx.send(Ok(i)),
+                    FromGpu::Said(_, Event::Lost(why)) => return tx.send(Err(why)),
+                    _ => {}
+                }
+            }
+            tx.send(Err("a folyamat leállt".into()))
+        });
+        let r = rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| Err("nem válaszol".into()));
+        child.kill();
+        Some(r)
+    };
+    let names = ["elzárva", "enyhébben elzárva", "gyengébben elzárva"];
+    let mut out = Vec::new();
+    for way in 0..WAYS {
+        let name = names[usize::from(way)];
+        out.push(match one(way) {
+            Some(Ok(i)) => format!("  {name}: {} – {}", i.card[1], i.card[2]),
+            Some(Err(why)) => format!("  {name}: nem megy ({why})"),
+            None => format!("  {name}: a folyamat nem indul"),
+        });
+        if out.last().is_some_and(|l| l.contains('–')) {
+            break;
+        }
+    }
+    out
 }
 
 // ---- In the process of a site ----
