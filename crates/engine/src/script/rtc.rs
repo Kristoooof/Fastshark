@@ -357,8 +357,11 @@ pub(super) fn happened(vm: &mut Vm, id: u64, h: Happened) {
             Happened::Began(section) => ("began", vec![text_value(&section)]),
             Happened::Picture(section, p) => {
                 let data = super::codecs::halves(&p);
+                let known = |v: Option<u8>| num(v.map_or(2.0, f64::from));
                 let size = [num(p.width as f64), num(p.height as f64)];
-                ("picture", [text_value(&section), buffer(vm, data)].into_iter().chain(size).collect())
+                let colors = [known(p.colors.matrix), known(p.colors.transfer), Value::Bool(p.colors.full)];
+                let picture = [text_value(&section), buffer(vm, data)];
+                ("picture", picture.into_iter().chain(size).chain(colors).collect())
             }
         };
         let args: Vec<Value> = [num(id as f64), text_value(kind)].into_iter().chain(args).collect();

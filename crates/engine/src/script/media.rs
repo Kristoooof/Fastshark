@@ -11,7 +11,7 @@ use crate::media::encode::Planes;
 use crate::media::file::{self, Piece};
 use crate::media::graph::Tap;
 use crate::media::player::{Bar, Event, Line, Player, Refusal, Said, Snapshot, Surface};
-use crate::media::{Codec, hard};
+use crate::media::{Codec, Colors, hard};
 use crate::paint::Rect;
 use crate::rules::What;
 use crate::state::Drawing;
@@ -239,7 +239,14 @@ fn live(vm: &mut Vm, c: Call) -> Res {
     let Some(id) = node_of(vm, &vm.arg(c, 0)) else { return NOTHING };
     let picture = bytes_of(vm, &vm.arg(c, 1)).and_then(|data| {
         let side = |i| if let Value::Num(n) = vm.arg(c, i) { n as usize } else { 0 };
-        Planes { width: side(2), height: side(3), data }.picture()
+        let mut p = Planes { width: side(2), height: side(3), data }.picture()?;
+        // Of a call, where the other side says what its numbers mean.
+        if let Value::Num(matrix) = vm.arg(c, 4) {
+            let known = |v: usize| (v != 2).then_some(v as u8);
+            let full = vm.arg(c, 6).truthy();
+            p.colors = Colors { matrix: known(matrix as usize), transfer: known(side(5)), full };
+        }
+        Some(p)
     });
     let w = world(vm);
     let Some(f) = w.films.get_mut(&id) else { return NOTHING };
@@ -638,7 +645,7 @@ fn active(vm: &mut Vm, _: Call) -> Res {
 
 pub const NATIVES: &[(&str, u32, Native)] = &[
     ("newFilm", 1, new),
-    ("filmLive", 4, live),
+    ("filmLive", 7, live),
     ("endFilm", 1, end),
     ("openFilm", 2, open),
     ("film", 3, control),

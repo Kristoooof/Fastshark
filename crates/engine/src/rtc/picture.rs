@@ -219,6 +219,8 @@ pub struct Coded {
     pub key: bool,
     /// Whether nothing is missing in front of it.
     pub whole: bool,
+    /// What the numbers mean, if the other side has said it.
+    pub colors: Option<Colors>,
     pub data: Arc<[u8]>,
 }
 
@@ -255,8 +257,10 @@ fn view(codec: Codec, jobs: &Receiver<Coded>, waiting: &AtomicUsize, tell: &dyn 
         Track { id: 1, codec, setup: Default::default(), size: (0, 0), shown: (0, 0), colors: Colors::default() };
     let mut decoder: Option<VideoDecoder> = None;
     let mut asked: Option<Instant> = None;
+    let mut colors: Option<Colors> = None;
     while let Ok(c) = jobs.recv() {
         let behind = waiting.fetch_sub(1, Ordering::Relaxed);
+        colors = c.colors.or(colors);
         if !c.whole && !c.key || behind > MAX_BEHIND {
             decoder = None;
         }
@@ -269,8 +273,13 @@ fn view(codec: Codec, jobs: &Receiver<Coded>, waiting: &AtomicUsize, tell: &dyn 
         });
         match got {
             Some(Ok(None)) => {}
-            Some(Ok(Some(p))) => {
+            Some(Ok(Some(mut p))) => {
                 asked = None;
+                // Without a word it is what our own encoders write.
+                let usual = Colors { matrix: Some(6), transfer: Some(13), full: false };
+                if p.colors.matrix.is_none() || colors.is_some() {
+                    p.colors = colors.unwrap_or(usual);
+                }
                 if !tell(Seen::Picture(Box::new(p))) {
                     return;
                 }
@@ -314,7 +323,7 @@ mod tests {
                 if i == 3 {
                     continue;
                 }
-                v.put(Coded { key: p.key, whole: i != 4, data: p.data.into() });
+                v.put(Coded { key: p.key, whole: i != 4, colors: None, data: p.data.into() });
                 match seen.recv_timeout(Duration::from_secs(20)).expect("an answer") {
                     Seen::Picture(p) => assert!(i < 4 && p.planes[0][0].abs_diff(bright) < 12, "{codec:?} {i}"),
                     Seen::Lost => assert_eq!(i, 4, "{codec:?}"),
@@ -336,7 +345,12 @@ mod tests {
             let (tx, seen) = channel();
             let v = Viewer::new(codec, move |s| tx.send(matches!(s, Seen::Lost)).is_ok()).expect("a thread");
             for i in 0..20u8 {
-                v.put(Coded { key: i % 3 == 0, whole: true, data: vec![i.wrapping_mul(91); usize::from(i)].into() });
+                v.put(Coded {
+                    key: i % 3 == 0,
+                    whole: true,
+                    colors: None,
+                    data: vec![i.wrapping_mul(91); usize::from(i)].into(),
+                });
             }
             drop(v);
             assert!(seen.iter().count() < 20);

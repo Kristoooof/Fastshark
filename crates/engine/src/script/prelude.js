@@ -6690,7 +6690,7 @@ const streamKit = () => {
 
   class MediaStreamTrackEvent extends Event { constructor(t, o) { need(arguments, 2); if (!o || !(o.track instanceof MediaStreamTrack)) throw new TypeError("Failed to construct 'MediaStreamTrackEvent': Failed to read the 'track' property from 'MediaStreamTrackEventInit': Required member is undefined."); super(t, o); this[S].track = o.track; } get track() { return this[S].track; } }
   class MediaStream extends EventTarget {
-    constructor(from = undefined) { super(); hidden(this, S, { id: ids(), all: new Set(), wasActive: false }); hidden(this, HOME, () => { const s = this[S], is = this.active; if (is !== s.wasActive) { s.wasActive = is; $.task(() => dispatch(this, trust(new Event(is ? 'active' : 'inactive')), true)); } }); const l = from === undefined ? [] : from instanceof MediaStream ? from.getTracks() : from; for (const t of l) { if (!(t instanceof MediaStreamTrack)) throw new TypeError("Failed to construct 'MediaStream': Failed to convert value to 'MediaStreamTrack'."); joins(this, t); } this[S].wasActive = this.active; }
+    constructor(from = undefined) { super(); hidden(this, S, { id: ids(), all: new Set(), wasActive: false }); hidden(this, HOME, () => { const s = this[S], is = this.active; if (s.eyes) for (const f of [...s.eyes]) f(); if (is !== s.wasActive) { s.wasActive = is; $.task(() => dispatch(this, trust(new Event(is ? 'active' : 'inactive')), true)); } }); const l = from === undefined ? [] : from instanceof MediaStream ? from.getTracks() : from; for (const t of l) { if (!(t instanceof MediaStreamTrack)) throw new TypeError("Failed to construct 'MediaStream': Failed to convert value to 'MediaStreamTrack'."); joins(this, t); } this[S].wasActive = this.active; }
     get id() { return this[S].id; } get active() { return [...this[S].all].some(t => t[S].state === 'live'); } getTracks() { return [...this.getAudioTracks(), ...this.getVideoTracks()]; } getAudioTracks() { return [...this[S].all].filter(t => t.kind === 'audio'); } getVideoTracks() { return [...this[S].all].filter(t => t.kind === 'video'); } getTrackById(id) { need(arguments, 1); return this.getTracks().find(t => t.id === String(id)) || null; }
     addTrack(t) { need(arguments, 1); trackOnly(t, 'addTrack'); joins(this, t); this[HOME](); } removeTrack(t) { need(arguments, 1); trackOnly(t, 'removeTrack'); this[S].all.delete(t); t[S].homes.delete(this[HOME]); this[HOME](); } clone() { return new MediaStream(this.getTracks().map(t => t.clone())); }
   }
@@ -6761,10 +6761,14 @@ const streamKit = () => {
 
   // A stream in a `<video>` or `<audio>`.
   const shows = (e, m, stream) => {
-    const turn = m.turn, picture = e instanceof HTMLVideoElement && stream.getVideoTracks()[0], voice = stream.getAudioTracks()[0], ends = [], left = () => m.turn !== turn || !m.film; let any = false;
-    if (picture) { const off = picture[S].from.listen(([planes, w, h]) => { if (left()) { off_(); return; } if (any && m.paused) return; $.filmLive(e, planes, w, h); if (!any && !m.paused) $.film(e, 'play', 0); any = true; }), off_ = () => { off && off(); }; ends.push(off); } else { $.filmLive(e); if (!m.paused) $.film(e, 'play', 0); }
-    if (voice && voice[S].from.cable) { const c = new AudioContext(), n = new GainNode(c), src = c.createMediaStreamSource(stream); src.connect(n).connect(c.destination); const t = setInterval(() => { if (left()) { clearInterval(t); c.close(); return; } n.gain.value = m.muted || m.paused || !voice.enabled ? 0 : m.volume; }, 100); ends.push(() => { clearInterval(t); c.close(); }); }
-    const over = () => { if (stream.active) return; for (const f of ends.splice(0)) f(); }; for (const t of stream.getTracks()) t[S].homes.add(over);
+    const turn = m.turn, left = () => m.turn !== turn || !m.film; let any = false, begun = false, picture = null, voice = null, blind = null, deaf = null; const play = () => { begun = true; if (!m.paused) $.film(e, 'play', 0); };
+    const look = () => {
+      if (left()) { stream[S].eyes.delete(look); blind && blind(); deaf && deaf(); blind = deaf = null; return; } const live = l => l.find(t => t.readyState === 'live') || null, p = e instanceof HTMLVideoElement ? live(stream.getVideoTracks()) : null, v = live(stream.getAudioTracks());
+      if (p !== picture) { blind && blind(); picture = p; blind = p && p[S].from.listen(([planes, w, h, colors]) => { if (left()) { $.task(look); return; } if (any && m.paused || picture !== p) return; $.filmLive(e, planes, w, h, ...colors || []); if (!any) play(); any = true; }); }
+      if (!p && v && !begun) { $.filmLive(e); play(); }
+      if (v !== voice) { deaf && deaf(); deaf = null; voice = v; if (v && v[S].from.cable) { const c = new AudioContext(), n = new GainNode(c), src = c.createMediaStreamSource(new MediaStream([v])); src.connect(n).connect(c.destination); const t = setInterval(() => { if (left()) { look(); return; } n.gain.value = m.muted || m.paused || !v.enabled ? 0 : m.volume; }, 100); deaf = () => { clearInterval(t); c.close(); }; } }
+    };
+    (stream[S].eyes ||= new Set()).add(look); if (!stream.getTracks().length) { $.filmLive(e); } look();
   };
   [MediaStreamTrack, CanvasCaptureMediaStreamTrack, MediaStreamTrackEvent, MediaStream, BlobEvent, MediaRecorder].forEach(c => tagged(c));
   return { MediaStreamTrack, CanvasCaptureMediaStreamTrack, MediaStreamTrackEvent, MediaStream, BlobEvent, MediaRecorder, captured, audible, shows };

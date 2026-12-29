@@ -6,9 +6,9 @@ use super::stun::{self, Draft, Message, kind, new_id};
 use super::turn::{Came, Relay};
 use super::ways::{self, Act, News, Ways};
 use crate::fast::HashMap;
-use crate::media::Codec;
 use crate::media::codec::Picture;
 use crate::media::graph::{Cable, Tap};
+use crate::media::{Codec, Colors};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -20,6 +20,7 @@ use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::config::{CryptoProvider, DtlsCert};
 use str0m::media::{KeyframeRequestKind, MediaTime, Mid, Pt, TelephoneEvent};
 use str0m::net::{Protocol, Receive};
+use str0m::rtp::{Extension, VideoColorSpace};
 use str0m::{Candidate, Event, IceConnectionState, IceCreds, Input, Output, Rtc};
 
 /// Channels of one call, and bytes that wait in them.
@@ -721,6 +722,7 @@ impl Work {
                 .set_dtls_cert(self.paper.clone())
                 .set_local_ice_credentials(creds.clone())
                 .enable_h265(false)
+                .set_extension(8, Extension::ColorSpace)
                 .enable_bwe(Some(Bitrate::bps(self.estimate.into())))
                 .set_stats_interval(Some(Duration::from_secs(1)))
                 .set_reordering_size_audio(0)
@@ -1057,7 +1059,11 @@ impl Work {
             }
             return;
         };
-        if let Some(w) = rtc.writer(Mid::from(section)) {
+        if let Some(mut w) = rtc.writer(Mid::from(section)) {
+            if m.key {
+                let ours = VideoColorSpace { primaries: 1, transfer: 13, matrix: 6, range: 1, ..Default::default() };
+                w = w.color_space(ours);
+            }
             let time = m.at.duration_since(start).as_micros() as u64 * 9 / 100 + 90_000;
             let _ = w.write(Pt::from(pt), Instant::now(), MediaTime::from_90khz(time), m.data);
         }
@@ -1104,7 +1110,12 @@ impl Work {
         p.pictures += 1;
         p.keys += u64::from(is_key);
         if let Some((_, v)) = self.viewers.get(&section) {
-            v.put(Coded { key: is_key, whole: d.contiguous, data: d.data });
+            let colors = d.ext_vals.color_space.map(|c| Colors {
+                matrix: (c.matrix != 2).then_some(c.matrix),
+                transfer: (c.transfer != 2).then_some(c.transfer),
+                full: c.range == 2,
+            });
+            v.put(Coded { key: is_key, whole: d.contiguous, colors, data: d.data });
         }
     }
 
