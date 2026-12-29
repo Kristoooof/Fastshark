@@ -23,6 +23,7 @@ mod names;
 mod nodes;
 mod pack;
 mod ranges;
+mod rtc;
 pub mod service;
 pub mod storage;
 pub mod style;
@@ -475,6 +476,8 @@ pub(crate) enum Msg {
     Stop,
     /// A context has something new.
     Gl(u64),
+    /// Something has happened in a call.
+    Rtc(u64, Box<crate::rtc::peer::Happened>),
     Script {
         ticket: u64,
         result: load::Loaded,
@@ -725,6 +728,7 @@ pub(crate) struct World {
     canvases: HashMap<NodeId, crate::canvas::Canvas>,
     /// WebGL on them.
     contexts: HashMap<u64, gl::Context>,
+    talks: rtc::Talks,
     films: HashMap<NodeId, media::Film>,
     sounds: sound::Sounds,
     /// Styles inside of what is not shown, and the styles they belong to.
@@ -979,6 +983,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         loose_images: Vec::new(),
         canvases: HashMap::default(),
         contexts: HashMap::default(),
+        talks: Default::default(),
         films: HashMap::default(),
         sounds: Default::default(),
         trying: false,
@@ -2371,6 +2376,7 @@ fn receive(vm: &mut Vm, m: Msg) {
             }
         }),
         Msg::Gl(n) => gl::arrived(vm, n),
+        Msg::Rtc(n, h) => rtc::happened(vm, n, *h),
         Msg::Socket(id, e) => host::socket_event(vm, id, e),
         Msg::Speech(e) => host::speech_event(vm, e),
         Msg::Quantum(node, piece, answer) => {

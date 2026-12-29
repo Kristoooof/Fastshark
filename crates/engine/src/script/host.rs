@@ -2581,6 +2581,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
     vm.methods(o, all);
     vm.methods(o, super::canvas::NATIVES);
     vm.methods(o, super::gl::NATIVES);
+    vm.methods(o, super::rtc::NATIVES);
     vm.methods(o, super::codecs::NATIVES);
     vm.methods(o, super::motion::NATIVES);
     vm.methods(o, super::worker::NATIVES);

@@ -288,6 +288,25 @@ fn tight(p: &Picture) -> Vec<u8> {
     out
 }
 
+/// The same with colours for four pixels each, whatever it was before.
+pub(super) fn halves(p: &Picture) -> Vec<u8> {
+    if p.shared == (1, 1) {
+        return tight(p);
+    }
+    let (cw, ch) = (p.width.div_ceil(2), p.height.div_ceil(2));
+    let mut out = tight(p);
+    out.truncate(p.width * p.height);
+    let (kx, ky) = (1 - p.shared.0.min(1), 1 - p.shared.1.min(1));
+    for i in [1, 2] {
+        for y in 0..ch {
+            for x in 0..cw {
+                out.push(p.planes[i].get((y << ky) * p.strides[i] + (x << kx)).copied().unwrap_or(128));
+            }
+        }
+    }
+    out
+}
+
 /// Something came out of a decoder.
 pub fn decoded(vm: &mut Vm, id: u64, d: Done) {
     if !world(vm).codecs.contains_key(&id) {

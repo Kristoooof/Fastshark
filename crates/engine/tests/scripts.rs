@@ -1020,3 +1020,8 @@ fn composition() {
 fn rare_css() {
     compare("rare_css");
 }
+
+#[test]
+fn calls() {
+    compare("calls");
+}

@@ -31,7 +31,7 @@ const MOST: usize = 1 << 28;
 #[derive(Default)]
 pub struct Sounds {
     /// Ways out of the graphs, and who listens there.
-    cables: HashMap<u64, Arc<Cable>>,
+    pub(super) cables: HashMap<u64, Arc<Cable>>,
     ears: HashMap<u64, Arc<Tap>>,
     graphs: HashMap<u64, Arc<Live>>,
     clips: HashMap<u64, Arc<Clip>>,

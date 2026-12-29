@@ -449,7 +449,10 @@ impl Work {
             Order::Candidate(line) => self.candidate(&line),
             Order::Channel(c) => self.new_channel(c),
             Order::Say(number, binary, data) => {
-                if let Some(p) = self.channels.iter_mut().find(|p| p.number == number) {
+                // `sctp-proto` 0.10 loses empty messages, and everything in order
+                // behind them would wait for ever.
+                let pipe = self.channels.iter_mut().find(|p| p.number == number);
+                if let Some(p) = pipe.filter(|_| !data.is_empty()) {
                     p.told += data.len();
                     p.rest.push_back((binary, data));
                 }
@@ -704,7 +707,16 @@ impl Work {
         let is_new = self.rtc.is_none();
         let creds = IceCreds { ufrag: creds.0, pass: creds.1 };
         if is_new {
-            let mut rtc = Rtc::builder()
+            let mut config = Rtc::builder();
+            config.codec_config().add_config(
+                110.into(),
+                None,
+                str0m::format::Codec::Tele,
+                str0m::media::Frequency::FORTY_EIGHT_KHZ,
+                None,
+                Default::default(),
+            );
+            let mut rtc = config
                 .set_crypto_provider(provider().clone())
                 .set_dtls_cert(self.paper.clone())
                 .set_local_ice_credentials(creds.clone())
@@ -790,6 +802,8 @@ impl Work {
                     p.rest.pop_front();
                 }
                 let inside = rtc.channel(p.id).map_or(0, |mut c| c.buffered_amount());
+                // What is on its way does not wait any more.
+                let inside = inside.saturating_sub(64 << 10);
                 let waiting = inside + p.rest.iter().map(|r| r.1.len()).sum::<usize>();
                 if waiting < p.told {
                     p.told = waiting;

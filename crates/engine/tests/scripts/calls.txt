@@ -1,0 +1,38 @@
+new = ["stable","new","new","new",null,null,null]
+channel = ["talk",false,2,null,"p",false,null,"connecting","arraybuffer",0,0]
+too early = "InvalidStateError"
+offer = ["a=group:BUNDLE 0","m=application 9 UDP/DTLS/SCTP","a=setup:actpass","a=mid:0","a=sctp-port:5000","a=max-message-size:262144"]
+answer = ["a=group:BUNDLE 0","m=application 9 UDP/DTLS/SCTP","a=setup:active","a=mid:0","a=sctp-port:5000","a=max-message-size:262144"]
+other = ["talk",false,2,null,"p",false,1,"open"]
+open = [1,"open"]
+back = "all"
+got = ["1,2","1,2,3","szia 🎈"]
+states = ["stable","connected",true,"complete","connected","connected",262144,true]
+log = ["a needs","a have-local-offer","b have-remote-offer","b stable","a stable"]
+waits = 200000
+large = [200000,7]
+low = 0
+too large = "TypeError"
+closing = "closing"
+closed = "closed"
+closed both = "closed"
+agreed = ["direct",40,true]
+stats = [true,true,true,true,true]
+after = ["closed","closed","closed"]
+other end = ["closed","stable"]
+nothing more = ["InvalidStateError","InvalidStateError","InvalidStateError"]
+senders = [2,[[null,"sendrecv",null,"audio",true],[null,"sendrecv",null,"video",true]],null,true]
+tracks = [["audio",1,true,2,true,"recvonly",true],["video",1,true,2,true,"recvonly",true]]
+sections = ["a=group:BUNDLE 0 1","m=audio 9 UDP/TLS/RTP/SAVPF","a=setup:active","a=mid:0","a=recvonly","a=rtcp-mux","m=video 9 UDP/TLS/RTP/SAVPF","a=setup:active","a=mid:1","a=recvonly","a=rtcp-mux"]
+transceivers = [[["0","sendrecv","sendonly"],["1","sendrecv","sendonly"]],[["0","recvonly","recvonly"],["1","recvonly","recvonly"]]]
+unmuted = [true,true]
+size = [320,240]
+red = true
+heard = true
+numbers = [["audio","0","number",true],["video","1","number",true]]
+parameters = [[true,"audio/opus",1,true,"string"],[true,"video/VP8",1,true,"string"]]
+replaced = [true,0]
+needs = 1
+gone = [true,"live","inactive","inactive",null]
+stopped = [1,1,"ended",["a=group:BUNDLE 1","m=audio 0 UDP/TLS/RTP/SAVPF","a=setup:actpass","a=mid:0","a=inactive","a=rtcp-mux","m=video 9 UDP/TLS/RTP/SAVPF","a=setup:actpass","a=mid:1","a=recvonly","a=rtcp-mux"]]
+done = true
