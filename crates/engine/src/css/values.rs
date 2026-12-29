@@ -59,12 +59,14 @@ pub struct UnitContext {
     pub ch: f32,
     /// Width of a zero, as a part of the size of the letters.
     pub zero: f32,
+    /// How large everything is painted.
+    pub zoom: f32,
 }
 
 impl UnitContext {
     /// Where there is nothing around but the window, which has this size.
     pub fn new(em: f32, rem: f32, vw: f32, vh: f32) -> UnitContext {
-        UnitContext { em, rem, vw, vh, cw: vw, ch: vh, zero: 0.5 }
+        UnitContext { em, rem, vw, vh, cw: vw, ch: vh, zero: 0.5, zoom: 1.0 }
     }
 }
 
@@ -114,6 +116,7 @@ impl Calc {
     pub fn absolute(&self, u: &UnitContext) -> Calc {
         let all = |v: &[Calc]| v.iter().map(|c| c.absolute(u)).collect();
         match self {
+            Calc::Px(v) if u.zoom != 1.0 => Calc::Px(v * u.zoom),
             Calc::Unit(v, unit) => Calc::Px(
                 v * match unit {
                     Unit::Em => u.em,
@@ -121,10 +124,10 @@ impl Calc {
                     Unit::Ex => u.em * 0.5,
                     Unit::Ch => u.em * u.zero,
                     Unit::Lh => u.em * 1.2,
-                    Unit::Vw => u.vw / 100.0,
-                    Unit::Vh => u.vh / 100.0,
-                    Unit::Vmin => u.vw.min(u.vh) / 100.0,
-                    Unit::Vmax => u.vw.max(u.vh) / 100.0,
+                    Unit::Vw => u.vw / 100.0 * u.zoom,
+                    Unit::Vh => u.vh / 100.0 * u.zoom,
+                    Unit::Vmin => u.vw.min(u.vh) / 100.0 * u.zoom,
+                    Unit::Vmax => u.vw.max(u.vh) / 100.0 * u.zoom,
                     Unit::Cqw => u.cw / 100.0,
                     Unit::Cqh => u.ch / 100.0,
                     Unit::Cqmin => u.cw.min(u.ch) / 100.0,

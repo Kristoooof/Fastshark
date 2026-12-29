@@ -1161,6 +1161,7 @@ dependencies = [
  "fontdb",
  "getrandom 0.4.4",
  "hyper",
+ "hypher",
  "iana-time-zone",
  "image",
  "libmimalloc-sys",
@@ -1635,6 +1636,12 @@ dependencies = [
  "tracing",
  "windows-registry",
 ]
+
+[[package]]
+name = "hypher"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45f2b4f6b5da34d400d4c112eadcc14512cc5d04307a8eee182586d9bebd7ce6"
 
 [[package]]
 name = "iana-time-zone"

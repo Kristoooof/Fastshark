@@ -20,7 +20,7 @@ pub mod snap;
 mod table;
 
 use crate::css::background::Layers;
-use crate::css::color::Color;
+use crate::css::color::{self, Color};
 use crate::css::effects;
 use crate::css::property::Display;
 use crate::css::property::{BorderStyle, Clear, Float, ListStyle, Overflow, Pointer, Position, Size};
@@ -644,12 +644,32 @@ fn hit_flow(
     if f.style.clip && f.is_box() && !is_inside(f, at, p) {
         return false;
     }
+    if hit_grip(f, at, p, out) {
+        return true;
+    }
     let port = if f.style.moves && f.is_box() { (at.1, at.1 + f.h) } else { port };
     let mut children = f.children.iter().rev().filter(|c| !crate::paint::is_raised(&c.frag));
     let found = children.any(|c| hit_flow(&c.frag, f.place(c, at, 1.0, port, scrolls), p, port, scrolls, true, out))
         || own && hit_own(f, at, p, out);
     if found && f.style.scroll && f.is_box() {
         out.scrollers.push((f.node, f.user_range()));
+    }
+    found
+}
+
+/// How large the corner is where a box is held to change its size.
+pub const GRIP: f32 = 16.0;
+
+fn hit_grip(f: &Fragment, at: (f32, f32), p: (f32, f32), out: &mut Hit) -> bool {
+    let corner = (at.0 + f.w - GRIP, at.1 + f.h - GRIP);
+    let found = f.is_box() && p.0 >= corner.0 && p.1 >= corner.1 && f.style.has_grip() && is_inside(f, at, p);
+    if found {
+        out.node = Some(f.node);
+        out.pointer = match f.style.words.get(Rule::Resize) {
+            "horizontal" | "inline" => "ew-resize",
+            "vertical" | "block" => "ns-resize",
+            _ => "nwse-resize",
+        };
     }
     found
 }
@@ -1053,7 +1073,11 @@ pub fn layout_again(
         paints.then(|| (id, s.clone()))
     });
     let background =
-        canvas.as_ref().map(|(_, s)| s.background_color()).filter(|c| c.alpha() > 0).unwrap_or(Color::WHITE);
+        canvas.as_ref().map(|(_, s)| s.background_color()).filter(|c| c.alpha() > 0).unwrap_or_else(|| {
+            let root = doc.find("html").and_then(|n| styles.get(n));
+            let dark = root.is_some_and(|s| color::is_dark(s.words.get(Rule::Scheme)));
+            if dark { Color(0xFF12_1212) } else { Color::WHITE }
+        });
     let height = out.frag.h + offset + out.bottom.value();
     let wrap = Fragment::new(
         Document::ROOT,
@@ -1297,6 +1321,9 @@ impl<'a> Ctx<'a> {
         if root {
             // Formatting contexts contain their floats.
             inner.height = inner.height.max(self.floats.borrow().bottom(Clear::Both));
+        }
+        if let [_, Some(h)] = s.own_size() {
+            inner.height = h;
         }
         let mut auto_h = inner.height + e.vertical();
         let lowest = match &b.kind {
@@ -1613,6 +1640,9 @@ impl<'a> Ctx<'a> {
         // `100%` lets an image or a field shrink to nothing.
         let shrinks = |v: &Size| matches!(v, Size::Len(l) if l.has_percent());
         let can_shrink = shrinks(&s.max_width) || shrinks(&s.width);
+        if let [Some(w), _] = s.own_size() {
+            return (w, w);
+        }
         if let Some(w) = b.natural {
             return (if can_shrink { 0.0 } else { w }, w);
         }

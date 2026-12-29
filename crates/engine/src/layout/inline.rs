@@ -64,6 +64,7 @@ fn segments<'t>(word: &'t str, s: &ComputedStyle) -> Vec<&'t str> {
     // Marks belong to the character in front of them.
     let every = rule == "break-all" || strict == "anywhere";
     let (keeps, soft) = (rule == "keep-all", s.words.get(Rule::Hyphens) != "none");
+    let syllables = syllables(word, s);
     let mut out = Vec::new();
     let mut start = 0;
     let mut prev: Option<char> = None;
@@ -82,6 +83,7 @@ fn segments<'t>(word: &'t str, s: &ComputedStyle) -> Vec<&'t str> {
                 || cjk
                 || inner
                 || soft && p == SOFT_HYPHEN
+                || syllables.contains(&i)
                 || p == '\u{200B}'
                 || matches!(p, '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200A}')
             {
@@ -92,6 +94,36 @@ fn segments<'t>(word: &'t str, s: &ComputedStyle) -> Vec<&'t str> {
         prev = Some(c);
     }
     out.push(&word[start..]);
+    out
+}
+
+/// Where the parts of a word may be put apart if the page wants that.
+fn syllables(word: &str, s: &ComputedStyle) -> Vec<usize> {
+    if s.words.get(Rule::Hyphens) != "auto" || s.words.get(Rule::WordBreak) == "break-all" {
+        return Vec::new();
+    }
+    let code = s.words.get(Rule::Language).as_bytes().try_into().ok();
+    let Some(lang) = code.and_then(hypher::Lang::from_iso) else { return Vec::new() };
+    let mut limits = s.words.get(Rule::HyphenLimits).split(' ').map(|v| v.parse::<usize>().ok());
+    let mut limit = |usual: usize| limits.next().flatten().unwrap_or(usual);
+    let (least, before, after) = (limit(5), limit(2), limit(2));
+    let mut out = Vec::new();
+    let mut from = 0;
+    for part in word.split_inclusive(|c: char| !c.is_alphabetic()) {
+        let own = part.trim_end_matches(|c: char| !c.is_alphabetic());
+        if own.len() < 200 && own.chars().count() >= least.max(2) {
+            let (a, b) = lang.bounds();
+            let mut at = from;
+            let all = hypher::hyphenate_bounded(own, lang, a.max(before), b.max(after));
+            out.extend(all.map(|p| {
+                at += p.len();
+                at
+            }));
+            // The end is no place in the word.
+            out.pop();
+        }
+        from += part.len();
+    }
     out
 }
 
@@ -561,9 +593,23 @@ impl<'a> Ctx<'a> {
 
     /// A word that may be divided behind this token, with its hyphen, and how
     /// much longer that is.
-    fn hyphenated(&self, t: &Token<'a>) -> Option<(Arc<Shaped>, f32)> {
+    fn hyphenated(&self, t: &Token<'a>, next: Option<&Token<'a>>) -> Option<(Arc<Shaped>, f32)> {
         let Kind::Word(w) = &t.kind else { return None };
-        let head = w.text.strip_suffix(SOFT_HYPHEN)?;
+        let head = match w.text.strip_suffix(SOFT_HYPHEN) {
+            Some(h) => h,
+            None if t.style.words.get(Rule::Hyphens) == "auto" => {
+                let Some(Kind::Word(n)) = next.filter(|n| n.break_before).map(|n| &n.kind) else { return None };
+                let is_letter = |c: Option<char>| c.is_some_and(char::is_alphabetic);
+                let is_inside = is_letter(w.text.chars().next_back()) && is_letter(n.text.chars().next());
+                // Some scripts have no words to divide.
+                let has_words = !w.text.chars().next_back().is_some_and(is_ideographic);
+                if !is_inside || !has_words || t.style.words.get(Rule::WordBreak) == "break-all" {
+                    return None;
+                }
+                &w.text
+            }
+            None => return None,
+        };
         let own = unquoted(t.style.words.get(Rule::HyphenCharacter));
         let word = self.text.shape(&format!("{head}{}", own.as_deref().unwrap_or("-")), t.style);
         let more = word.width - w.width;
@@ -733,7 +779,7 @@ impl<'a> Ctx<'a> {
             }
             if t.break_before && i > start {
                 // A word may only end here if its hyphen fits as well.
-                let hyphen = i.checked_sub(1).and_then(|p| self.hyphenated(&tokens[p]));
+                let hyphen = i.checked_sub(1).and_then(|p| self.hyphenated(&tokens[p], tokens.get(i)));
                 let fits = hyphen.is_none_or(|(_, w)| x + w <= lines.width.min(balanced) + 0.02);
                 if fits || last_break <= start {
                     last_break = i;
@@ -778,7 +824,7 @@ impl<'a> Ctx<'a> {
                     start = tokens.len();
                     break;
                 }
-                if !last && let Some((word, more)) = self.hyphenated(&tokens[end - 1]) {
+                if !last && let Some((word, more)) = self.hyphenated(&tokens[end - 1], tokens.get(end)) {
                     let t = &mut tokens[end - 1];
                     (t.width, t.kind) = (t.width + more, Kind::Word(word));
                 }

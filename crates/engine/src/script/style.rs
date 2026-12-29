@@ -20,13 +20,13 @@ use fastshark_js::vm::{Call, Vm};
 
 /// Properties by the names of CSS. Those the engine does not show yet are here
 /// as well, because pages set them and read them back.
-const NAMES: &str = "accent-color align-content align-items align-self all anchor-name anchor-scope animation animation-delay \
-animation-direction animation-duration animation-fill-mode animation-iteration-count animation-name \
-animation-play-state animation-range animation-range-end animation-range-start animation-timeline \
+const NAMES: &str = "accent-color align-content align-items align-self alignment-baseline all anchor-name anchor-scope animation \
+animation-delay animation-direction animation-duration animation-fill-mode animation-iteration-count \
+animation-name animation-play-state animation-range animation-range-end animation-range-start animation-timeline \
 animation-timing-function appearance aspect-ratio backdrop-filter backface-visibility background \
 background-attachment background-blend-mode background-clip background-color background-image background-origin \
-background-position background-position-x background-position-y background-repeat background-size block-size \
-border border-block border-block-color border-block-end border-block-end-color border-block-end-style \
+background-position background-position-x background-position-y background-repeat background-size baseline-shift \
+block-size border border-block border-block-color border-block-end border-block-end-color border-block-end-style \
 border-block-end-width border-block-start border-block-start-color border-block-start-style \
 border-block-start-width border-block-style border-block-width border-bottom border-bottom-color \
 border-bottom-left-radius border-bottom-right-radius border-bottom-style border-bottom-width border-collapse \
@@ -38,52 +38,56 @@ border-inline-width border-left border-left-color border-left-style border-left-
 border-right-color border-right-style border-right-width border-spacing border-start-end-radius \
 border-start-start-radius border-style border-top border-top-color border-top-left-radius \
 border-top-right-radius border-top-style border-top-width border-width bottom box-shadow box-sizing break-after \
-break-before break-inside caption-side caret-color clear clip clip-path clip-rule color color-scheme \
-column-count column-fill column-gap column-rule column-rule-color column-rule-style column-rule-width \
-column-span column-width columns contain contain-intrinsic-size container container-name container-type content \
-content-visibility counter-increment counter-reset counter-set cursor direction display empty-cells field-sizing \
-fill fill-opacity fill-rule filter flex flex-basis flex-direction flex-flow flex-grow flex-shrink flex-wrap \
-float font font-family font-feature-settings font-kerning font-optical-sizing font-size font-stretch font-style \
+break-before break-inside caption-side caret-color clear clip clip-path clip-rule color color-interpolation \
+color-interpolation-filters color-scheme column-count column-fill column-gap column-rule column-rule-color \
+column-rule-style column-rule-width column-span column-width columns contain contain-intrinsic-block-size \
+contain-intrinsic-height contain-intrinsic-inline-size contain-intrinsic-size contain-intrinsic-width container \
+container-name container-type content content-visibility counter-increment counter-reset counter-set cursor cx \
+cy d direction display dominant-baseline empty-cells field-sizing fill fill-opacity fill-rule filter flex \
+flex-basis flex-direction flex-flow flex-grow flex-shrink flex-wrap float flood-color flood-opacity font \
+font-family font-feature-settings font-kerning font-optical-sizing font-size font-stretch font-style \
 font-synthesis font-synthesis-small-caps font-synthesis-style font-synthesis-weight font-variant \
 font-variant-alternates font-variant-caps font-variant-east-asian font-variant-ligatures font-variant-numeric \
 font-variant-position font-variation-settings font-weight gap grid grid-area grid-auto-columns grid-auto-flow \
 grid-auto-rows grid-column grid-column-end grid-column-gap grid-column-start grid-gap grid-row grid-row-end \
 grid-row-gap grid-row-start grid-template grid-template-areas grid-template-columns grid-template-rows height \
-hyphenate-character hyphens image-rendering inline-size inset inset-block inset-block-end inset-block-start \
-inset-inline inset-inline-end inset-inline-start interpolate-size isolation justify-content justify-items \
-justify-self left letter-spacing line-break line-height list-style list-style-image list-style-position \
-list-style-type margin margin-block margin-block-end margin-block-start margin-bottom margin-inline \
-margin-inline-end margin-inline-start margin-left margin-right margin-top mask mask-clip mask-composite \
-mask-image mask-origin mask-position mask-repeat mask-size max-block-size max-height max-inline-size max-width \
-min-block-size min-height min-inline-size min-width mix-blend-mode object-fit object-position offset opacity \
-order orphans outline outline-color outline-offset outline-style outline-width overflow overflow-anchor \
-overflow-block overflow-inline overflow-wrap overflow-x overflow-y overscroll-behavior overscroll-behavior-x \
+hyphenate-character hyphenate-limit-chars hyphens image-orientation image-rendering inline-size inset \
+inset-block inset-block-end inset-block-start inset-inline inset-inline-end inset-inline-start interpolate-size \
+isolation justify-content justify-items justify-self left letter-spacing lighting-color line-break line-height \
+list-style list-style-image list-style-position list-style-type margin margin-block margin-block-end \
+margin-block-start margin-bottom margin-inline margin-inline-end margin-inline-start margin-left margin-right \
+margin-top marker marker-end marker-mid marker-start mask mask-clip mask-composite mask-image mask-origin \
+mask-position mask-repeat mask-size mask-type max-block-size max-height max-inline-size max-width min-block-size \
+min-height min-inline-size min-width mix-blend-mode object-fit object-position offset opacity order orphans \
+outline outline-color outline-offset outline-style outline-width overflow overflow-anchor overflow-block \
+overflow-inline overflow-wrap overflow-x overflow-y overscroll-behavior overscroll-behavior-x \
 overscroll-behavior-y padding padding-block padding-block-end padding-block-start padding-bottom padding-inline \
 padding-inline-end padding-inline-start padding-left padding-right padding-top page page-break-after \
 page-break-before page-break-inside paint-order perspective perspective-origin place-content place-items \
 place-self pointer-events position position-anchor position-area position-try position-try-fallbacks \
-position-try-order position-visibility print-color-adjust quotes resize right rotate row-gap scale \
+position-try-order position-visibility print-color-adjust quotes r resize right rotate row-gap rx ry scale \
 scroll-behavior scroll-margin scroll-margin-block scroll-margin-block-end scroll-margin-block-start \
 scroll-margin-bottom scroll-margin-inline scroll-margin-inline-end scroll-margin-inline-start scroll-margin-left \
 scroll-margin-right scroll-margin-top scroll-padding scroll-padding-block scroll-padding-block-end \
 scroll-padding-block-start scroll-padding-bottom scroll-padding-inline scroll-padding-inline-end \
 scroll-padding-inline-start scroll-padding-left scroll-padding-right scroll-padding-top scroll-snap-align \
 scroll-snap-stop scroll-snap-type scroll-timeline scroll-timeline-axis scroll-timeline-name scrollbar-color \
-scrollbar-gutter scrollbar-width shape-outside src stop-color stop-opacity stroke stroke-dasharray \
-stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity stroke-width tab-size \
-table-layout text-align text-align-last text-anchor text-decoration text-decoration-color text-decoration-line \
-text-decoration-skip-ink text-decoration-style text-decoration-thickness text-emphasis text-emphasis-color \
-text-emphasis-position text-emphasis-style text-indent text-justify text-orientation text-overflow \
-text-rendering text-shadow text-size-adjust text-transform text-underline-offset text-underline-position \
-text-wrap text-wrap-mode text-wrap-style top touch-action transform transform-box transform-origin \
-transform-style transition transition-delay transition-duration transition-property transition-timing-function \
-translate unicode-bidi user-select vertical-align view-timeline view-timeline-axis view-timeline-inset \
-view-timeline-name view-transition-name visibility white-space white-space-collapse widows width will-change \
-word-break word-spacing word-wrap writing-mode z-index zoom -webkit-animation -webkit-appearance \
--webkit-box-orient -webkit-box-shadow -webkit-font-smoothing -webkit-line-clamp -webkit-mask-image \
--webkit-mask-position-x -webkit-mask-position-y -webkit-overflow-scrolling -webkit-tap-highlight-color \
--webkit-text-fill-color -webkit-text-security -webkit-text-size-adjust -webkit-text-stroke \
--webkit-text-stroke-color -webkit-text-stroke-width -webkit-transform -webkit-transition -webkit-user-select";
+scrollbar-gutter scrollbar-width shape-outside shape-rendering src stop-color stop-opacity stroke \
+stroke-dasharray stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity stroke-width \
+tab-size table-layout text-align text-align-last text-anchor text-decoration text-decoration-color \
+text-decoration-line text-decoration-skip-ink text-decoration-style text-decoration-thickness text-emphasis \
+text-emphasis-color text-emphasis-position text-emphasis-style text-indent text-justify text-orientation \
+text-overflow text-rendering text-shadow text-size-adjust text-transform text-underline-offset \
+text-underline-position text-wrap text-wrap-mode text-wrap-style top touch-action transform transform-box \
+transform-origin transform-style transition transition-delay transition-duration transition-property \
+transition-timing-function translate unicode-bidi user-select vector-effect vertical-align view-timeline \
+view-timeline-axis view-timeline-inset view-timeline-name view-transition-name visibility white-space \
+white-space-collapse widows width will-change word-break word-spacing word-wrap writing-mode x y z-index zoom \
+-webkit-animation -webkit-appearance -webkit-box-orient -webkit-box-shadow -webkit-font-smoothing \
+-webkit-line-clamp -webkit-mask-image -webkit-mask-position-x -webkit-mask-position-y -webkit-overflow-scrolling \
+-webkit-tap-highlight-color -webkit-text-fill-color -webkit-text-security -webkit-text-size-adjust \
+-webkit-text-stroke -webkit-text-stroke-color -webkit-text-stroke-width -webkit-transform -webkit-transition \
+-webkit-user-select";
 
 pub fn is_property(name: &str) -> bool {
     static ALL: std::sync::OnceLock<std::collections::HashSet<&str>> = std::sync::OnceLock::new();

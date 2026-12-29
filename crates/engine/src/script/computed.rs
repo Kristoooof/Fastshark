@@ -589,6 +589,11 @@ fn rare(s: &ComputedStyle, name: &str) -> Option<String> {
     let side = |i: usize| s.grid_place.as_ref().map_or("auto".into(), |p| line(&p[i]));
     Some(match name {
         "clip-path" => clip(s.clip_path.as_deref()?),
+        "zoom" => number(s.zoom),
+        "color-scheme" => s.words.get(Word::Scheme).into(),
+        "contain-intrinsic-size" => alike(&["contain-intrinsic-width", "contain-intrinsic-height"], &mut |n| {
+            words::find(n).map(|w| s.words.get(w).to_string()).unwrap_or_default()
+        }),
         "column-span" => if s.spans_columns { "all" } else { "none" }.into(),
         "break-before" => if s.starts_column { "column" } else { "auto" }.into(),
         "break-inside" | "page-break-inside" => if s.unbroken { "avoid" } else { "auto" }.into(),

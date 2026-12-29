@@ -42,6 +42,7 @@ url = "2.5.9"
 wuff = "0.2.10"
 libmimalloc-sys = "3.7.3"
 getrandom = "0.4.4"
+hypher = "0.1.8"
 
 [lints]
 workspace = true

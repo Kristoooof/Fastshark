@@ -2,7 +2,7 @@
 
 use crate::css::anchor::{self, Tether};
 use crate::css::background::Layers;
-use crate::css::color::Color;
+use crate::css::color::{self, Color};
 use crate::css::effects::{Clip, Filter, Matrix, Shadow, Transform};
 use crate::css::frame::BorderImage;
 use crate::css::grid::Line;
@@ -13,7 +13,7 @@ use crate::css::selector::{self, Names, Pseudo, Reach, Selector, has_class};
 use crate::css::sheet::{Rule, Stylesheet, Viewport, parse_declarations};
 use crate::css::syntax::scan_until;
 use crate::css::values::{Lp, UnitContext};
-use crate::css::words::{Word, Words, unquoted};
+use crate::css::words::{Raw, Word, Words, unquoted};
 use crate::dom::{Document, NodeId};
 use crate::fast::{HashMap, HashSet};
 use crate::flat::Flat;
@@ -170,6 +170,8 @@ pub struct ComputedStyle {
     pub font_size: f32,
     /// The size derives from the browser default, not from an author length.
     pub default_size: bool,
+    /// How large everything is painted, with what is around.
+    pub zoom: f32,
     pub font_weight: u16,
     /// In percent of the ordinary width.
     pub font_width: f32,
@@ -341,6 +343,7 @@ impl ComputedStyle {
                 font_family: "serif".into(),
                 font_size: 16.0,
                 default_size: true,
+                zoom: 1.0,
                 font_weight: 400,
                 font_width: 100.0,
                 font_axes: Axes::default(),
@@ -472,6 +475,7 @@ impl ComputedStyle {
             font_family: self.font_family.clone(),
             font_size: self.font_size,
             default_size: self.default_size,
+            zoom: self.zoom,
             font_weight: self.font_weight,
             font_width: self.font_width,
             font_axes: self.font_axes.clone(),
@@ -826,6 +830,24 @@ impl ComputedStyle {
         self.transform.is_some() || self.filter.is_some() || self.contexts & 0b1010_1010_1010_1010 != 0
     }
 
+    /// The width and height that count instead of those of the contents:
+    /// `contain: size`.
+    pub fn own_size(&self) -> [Option<f32>; 2] {
+        let how = self.words.get(Word::Contain);
+        if how == "none" {
+            return [None; 2];
+        }
+        let has = |k: &str| how.split(' ').any(|w| w == k);
+        let whole = has("size") || has("strict");
+        let of = |w: Word| Some(self.words.px(w));
+        [of(Word::ContainWidth).filter(|_| whole || has("inline-size")), of(Word::ContainHeight).filter(|_| whole)]
+    }
+
+    /// Whether the user may change its size.
+    pub fn has_grip(&self) -> bool {
+        self.clip && !self.hidden && self.words.get(Word::Resize) != "none"
+    }
+
     /// The order among overlapping boxes.
     pub fn z(&self) -> i32 {
         (if self.is_positioned() { self.z_index } else { self.layer }).unwrap_or(0)
@@ -1102,9 +1124,11 @@ impl StyleTree {
 /// Number of the layer `look` in that sheet, the first of them.
 const LOOK: u16 = 0;
 
-fn user_agent_sheet() -> &'static Stylesheet {
-    static SHEET: OnceLock<Stylesheet> = OnceLock::new();
-    SHEET.get_or_init(|| Stylesheet::parse(include_str!("css/html.css"), None))
+/// The rules are the same for light and for dark pages, but not the colours.
+fn user_agent_sheet(dark: bool) -> &'static Stylesheet {
+    static SHEETS: [OnceLock<Stylesheet>; 2] = [const { OnceLock::new() }; 2];
+    SHEETS[usize::from(dark)]
+        .get_or_init(|| Stylesheet::parse(&color::one_side(include_str!("css/html.css"), dark), None))
 }
 
 /// One matched rule. Field order is cascade order.
@@ -1948,7 +1972,7 @@ impl<'a> Cascade<'a> {
                 }
             });
         };
-        run(user_agent_sheet(), 0, u32::MAX);
+        run(user_agent_sheet(false), 0, u32::MAX);
         let tree = if doc.has_shadows() { doc.top(id) } else { Document::ROOT };
         for (i, s) in self.own.get(&tree).into_iter().flatten().enumerate() {
             run(&self.sheets[*s as usize], i, *s);
@@ -2079,14 +2103,27 @@ impl<'a> Cascade<'a> {
 
     fn cascade(
         &self,
-        mut s: ComputedStyle,
+        s: ComputedStyle,
         m: &Matches,
         hints: &[Property],
         inline: &[Declaration],
         parent: &ComputedStyle,
         room: (f32, f32),
     ) -> ComputedStyle {
-        let ua = user_agent_sheet();
+        self.cascade_as(s, m, (hints, inline), parent, room, color::is_dark(parent.words.get(Word::Scheme)))
+    }
+
+    /// `dark`: whether it is on a dark page, which only turns out in here.
+    fn cascade_as(
+        &self,
+        mut s: ComputedStyle,
+        m: &Matches,
+        (hints, inline): (&[Property], &[Declaration]),
+        parent: &ComputedStyle,
+        room: (f32, f32),
+        dark: bool,
+    ) -> ComputedStyle {
+        let ua = user_agent_sheet(dark);
         // The usual look of controls lies in a layer of its own.
         let is_plain = |d: &Declaration| match &d.property {
             Property::Plain(p) => Some(*p),
@@ -2142,6 +2179,13 @@ impl<'a> Cascade<'a> {
             props.extend(r.declarations.iter().filter(|d| d.important).map(|d| &d.property));
         }
 
+        let scheme = props.iter().rev().find_map(|p| match p {
+            Property::Word(Word::Scheme, Raw::Text(t)) => Some(color::is_dark(t)),
+            _ => None,
+        });
+        if scheme.is_some_and(|d| d != dark) {
+            return self.cascade_as(s, m, (hints, inline), parent, room, !dark);
+        }
         // Values of non-inherited properties end at the element that set them.
         if !self.private.is_empty() && !Arc::ptr_eq(&s.vars, &self.defaults) {
             let known = self.without_private.borrow().get(&(Arc::as_ptr(&s.vars) as usize)).map(|k| k[1].clone());
@@ -2164,17 +2208,37 @@ impl<'a> Cascade<'a> {
         }
         if props.iter().any(|p| matches!(p, Property::Unresolved(..))) {
             // What is left mixes with the current colour.
-            let color = props.iter().rev().find_map(|p| if let Property::Color(c) = p { Some(*c) } else { None });
+            let color = props.iter().rev().find_map(|p| match p {
+                Property::Color(c) => Some(*c),
+                Property::Unresolved(n, v) if &**n == "color" => {
+                    match parse_declaration(n, &color::for_scheme(v, dark)).first() {
+                        Some(Property::Color(c)) => Some(*c),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            });
             let color = color.flatten().unwrap_or(parent.color);
             let [r, g, b, a] = color.channels();
             let text = format!("rgb({} {} {} / {a})", r * 255.0, g * 255.0, b * 255.0);
             mixed = replaced(&props, |name, value| {
+                let value = color::for_scheme(value, dark);
                 parse_declaration(name, &value.replace("currentColor", &text).replace("currentcolor", &text))
             });
             props = mixed.iter().map(|p| &**p).collect();
         }
         let mut u = UnitContext::new(parent.font_size, self.rem, self.viewport.width, self.viewport.height);
         (u.cw, u.ch) = room;
+        if let Some(z) = props.iter().rev().find_map(|p| if let Property::Zoom(z) = p { Some(*z) } else { None }) {
+            s.zoom = (parent.zoom * z).clamp(0.01, 100.0);
+            // What comes from the parent grows as well.
+            let z = s.zoom / parent.zoom;
+            (s.font_size, s.letter_spacing) = (s.font_size * z, s.letter_spacing * z);
+            if let LineHeight::Px(p) = &mut s.line_height {
+                *p *= z;
+            }
+        }
+        u.zoom = s.zoom;
         // What the page takes back looks as it would without the page.
         let reverts = props[usual..].iter().any(|p| matches!(p, Property::Wide(_, Wide::Revert)));
         let base = reverts.then(|| {
@@ -2342,6 +2406,22 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<Property> {
         if bare_hex { format!("#{v}") } else { v.to_string() }
     };
     let is_cell = matches!(tag, "td" | "th");
+    if tag == "html" {
+        let metas = doc.descendants(id).take(200).filter(|n| doc.tag(*n) == Some("meta"));
+        let is_scheme = |n: &NodeId| doc.attr(*n, "name").is_some_and(|v| v.eq_ignore_ascii_case("color-scheme"));
+        if let Some(v) = metas.into_iter().find(is_scheme).and_then(|n| doc.attr(n, "content")) {
+            css("color-scheme", v);
+        }
+    }
+    if let Some(l) = doc.attr(id, "lang").or_else(|| doc.attr(id, "xml:lang")) {
+        let code = l.split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase();
+        let code = match code.as_str() {
+            "nb" | "nn" => "no",
+            c => c,
+        };
+        let is_known = code.as_bytes().try_into().is_ok_and(|c| hypher::Lang::from_iso(c).is_some());
+        css("-lang-", if is_known { code } else { "none" });
+    }
     let dir = doc.attr(id, "dir").map(str::to_ascii_lowercase).or_else(|| (tag == "bdi").then(|| "auto".to_string()));
     if let Some(d @ ("rtl" | "ltr" | "auto")) = dir.as_deref() {
         let text = || doc.descendants(id).filter_map(|n| doc.text(n)).flat_map(str::chars);

@@ -4108,7 +4108,15 @@ $.dropped = (e, x, y, list) => {
 const fireAt = (e, type) => { if (type === 'change') { known(e); usedOnce(e); } dispatch(e, trust(new Event(type, { bubbles: true, composed: type === 'input' })), true); };
 const setBy = (e, v) => { const old = e.value; e.value = v; if (e.value === old) return false; typed.add(e); return true; };
 // Whether the mouse holds a slider now.
-$.slide = (e, x, kind) => {
+$.slide = (e, x, kind, y) => {
+  if (kind === 'grip') {
+    const r = e.getBoundingClientRect(), c = getComputedStyle(e); if (x < r.right - 16 || y < r.bottom - 16) return false;
+    SLIDING = { e, x, y, w: parseFloat(c.width), h: parseFloat(c.height), grip: c.resize }; return true;
+  }
+  if (SLIDING && SLIDING.grip) {
+    const { w, h, grip } = SLIDING; e = SLIDING.e; if (kind === 'up') { SLIDING = null; return false; }
+    if (!/^(vertical|block)$/.test(grip)) e.style.width = Math.max(0, Math.round(w + x - SLIDING.x)) + 'px'; if (!/^(horizontal|inline)$/.test(grip)) e.style.height = Math.max(0, Math.round(h + y - SLIDING.y)) + 'px'; return true;
+  }
   if (kind === 'down') { if (e.type !== 'range' || e.disabled) return false; SLIDING = { e, from: e.value }; } if (!SLIDING) return false;
   const s = SLIDING; e = s.e;
   if (kind === 'up') { SLIDING = null; if (e.value !== s.from) fireAt(e, 'change'); return false; }

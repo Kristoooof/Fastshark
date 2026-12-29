@@ -52,7 +52,8 @@ fn candidates(mut s: &str) -> Vec<(&str, Option<f32>, Option<f32>)> {
 
 /// How wide the picture will be, as the page says it.
 fn slot(sizes: Option<&str>, v: Viewport) -> f32 {
-    let units = UnitContext { em: 16.0, rem: 16.0, zero: 0.5, vw: v.width, vh: v.height, cw: v.width, ch: v.height };
+    let units =
+        UnitContext { em: 16.0, rem: 16.0, zero: 0.5, zoom: 1.0, vw: v.width, vh: v.height, cw: v.width, ch: v.height };
     for part in sizes.unwrap_or_default().split(',').map(str::trim) {
         // The length comes last, after what has to be true for it.
         let values = parse_values(part);

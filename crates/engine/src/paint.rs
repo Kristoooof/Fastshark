@@ -2091,6 +2091,15 @@ impl Pass<'_> {
         if is_box && f.style.scroll && !self.stencil {
             self.scroll_bar(canvas, f, rect);
         }
+        if is_box && f.style.has_grip() && !self.stencil {
+            let inner = self.padding_rect(f, rect);
+            let (k, x, y) = (self.scale, inner.x1 as f32 - 3.0, inner.y1 as f32 - 3.0);
+            let dark = crate::css::color::is_dark(f.style.words.get(Word::Scheme));
+            let ink = if dark { Color(0xFFC0_C0C0) } else { Color(0xFF80_8080) };
+            for long in [8.0, 4.0] {
+                canvas.line((x - long * k, y), (x, y - long * k), k, ink.with_opacity(opacity));
+            }
+        }
         restore_corners(canvas, corners);
         canvas.clip = old;
     }

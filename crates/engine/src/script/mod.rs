@@ -2810,11 +2810,11 @@ fn mouse(vm: &mut Vm, m: Mouse) {
         hold_down(vm, None);
         world(vm).marking = None;
         if std::mem::take(&mut world(vm).sliding) {
-            let _ = hook(vm, "slide", &[Value::Null, Value::Num(m.x.into()), text_value("up")]);
+            let _ = hook(vm, "slide", &[Value::Null, Value::Num(m.x.into()), text_value("up"), Value::Num(m.y.into())]);
         }
     }
     if m.kind == MouseKind::Move && world(vm).sliding {
-        let _ = hook(vm, "slide", &[Value::Null, Value::Num(m.x.into()), text_value("move")]);
+        let _ = hook(vm, "slide", &[Value::Null, Value::Num(m.x.into()), text_value("move"), Value::Num(m.y.into())]);
     }
     if m.kind == MouseKind::Move && m.buttons & 1 != 0 && world(vm).marking.is_some() {
         mark(vm, &m, true);
@@ -2869,6 +2869,14 @@ fn mouse(vm: &mut Vm, m: Mouse) {
                 hold_down(vm, Some(t));
             }
             let e = wrap(vm, t);
+            if m.button == 0 && world(vm).style_of(t).is_some_and(|s| s.has_grip()) {
+                let args = [e.clone(), Value::Num(m.x.into()), text_value("grip"), Value::Num(m.y.into())];
+                if hook(vm, "slide", &args).is_ok_and(|v| v.truthy()) {
+                    world(vm).sliding = true;
+                    (world(vm).sink)(Output::NoSelecting);
+                    return;
+                }
+            }
             let place = [m.x, m.y].map(|v| Value::Num(v.into()));
             let _ = hook(vm, "dismiss", &[e.clone(), place[0].clone(), place[1].clone()]);
             let mut allowed = true;

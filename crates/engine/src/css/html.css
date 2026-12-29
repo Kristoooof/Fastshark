@@ -4,6 +4,7 @@ figure, footer, form, h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend, main, 
 pre, search, section, summary, ul, xmp, listing, plaintext { display: block }
 area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style, template, title,
 audio:not([controls]), [hidden], dialog:not([open]), input[type=hidden] { display: none }
+html { color: light-dark(#000, #fff) }
 body { margin: 8px }
 p, blockquote, figure, dl, ul, ol, menu, pre, listing, xmp { margin: 1em 0 }
 blockquote, figure { margin-left: 40px; margin-right: 40px }
@@ -35,7 +36,7 @@ pre, listing, xmp, plaintext { white-space: pre }
 nobr { white-space: nowrap }
 mark { background: #ff0; color: #000 }
 center { text-align: -webkit-center }
-a:link { color: #0000ee; text-decoration: underline }
+a:link { color: light-dark(#0000ee, #9e9eff); text-decoration: underline }
 hr { border: 1px inset; margin: .5em auto; color: #808080 }
 abbr[title] { text-decoration: underline }
 q::before { content: open-quote }
@@ -52,15 +53,15 @@ col, colgroup { display: table-column }
 fieldset { margin: 0 2px; border: 2px groove #efefef; padding: .35em .75em .625em; min-width: min-content }
 legend { padding: 0 2px }
 input, button, select, textarea { display: inline-block; font: 13.3333px Arial, sans-serif; letter-spacing: 0;
-  color: #000; text-align: start; text-indent: 0; text-transform: none; line-height: normal }
-input, textarea { background: #fff; border: 2px inset #767676;
+  color: light-dark(#000, #fff); text-align: start; text-indent: 0; text-transform: none; line-height: normal }
+input, textarea { background: light-dark(#fff, #3b3b3b); border: 2px inset light-dark(#767676, #858585);
   padding: 1px 2px; white-space: pre; cursor: text }
 [contenteditable]:not([contenteditable=false i]) { overflow-wrap: break-word }
 [contenteditable=plaintext-only i] { white-space: pre-wrap }
-textarea { font-family: monospace; border: 1px solid #767676; padding: 2px; white-space: pre-wrap;
+textarea { resize: both; font-family: monospace; border: 1px solid light-dark(#767676, #858585); padding: 2px; white-space: pre-wrap;
   overflow: auto }
 ::placeholder { color: #757575 }
-select { background: #efefef; border: 1px solid #767676; padding: 1px 4px; white-space: pre;
+select { background: light-dark(#efefef, #6b6b6b); border: 1px solid light-dark(#767676, #858585); padding: 1px 4px; white-space: pre;
   box-sizing: border-box }
 select::picker-icon { width: 10px; height: 10px; margin-left: 3px; background: currentColor; mask: center / contain no-repeat
   url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='M1.4 3.1L5 6.7l3.6-3.6' fill='none' stroke='%23000' stroke-width='2'/%3E%3C/svg%3E") }
@@ -68,12 +69,12 @@ input[type=range] { width: 129px; height: 16px; margin: 2px; padding: 0; border:
   cursor: default }
 input::-webkit-slider-runnable-track { display: block; flex: 1; min-width: 0; box-sizing: border-box }
 input::-webkit-slider-thumb { display: block; box-sizing: border-box }
-input[type=color] { width: 50px; height: 27px; box-sizing: border-box; padding: 5px 4px; background: #efefef;
+input[type=color] { width: 50px; height: 27px; box-sizing: border-box; padding: 5px 4px; background: light-dark(#efefef, #6b6b6b);
   border: 1px solid #000; cursor: default }
 input::-webkit-color-swatch { display: block; height: 100%; box-sizing: border-box; border: 1px solid #777 }
 input[type=file] { border: none; border-radius: 0; padding: 0; background: none; cursor: default; white-space: pre }
-input::file-selector-button { display: inline-block; background: #efefef; border: 2px outset #767676;
-  padding: 1px 6px; margin-right: 4px; color: #000; box-sizing: border-box; white-space: pre }
+input::file-selector-button { display: inline-block; background: light-dark(#efefef, #6b6b6b); border: 2px outset light-dark(#767676, #858585);
+  padding: 1px 6px; margin-right: 4px; color: light-dark(#000, #fff); box-sizing: border-box; white-space: pre }
 input:is([type=date], [type=month], [type=week], [type=time], [type=datetime-local]) { font-family: monospace;
   padding: 0 2px; cursor: default }
 input::-webkit-calendar-picker-indicator { display: block; width: 13px; height: 13px; margin-left: 20px; cursor: pointer;
@@ -86,32 +87,32 @@ progress { width: 10em }
 meter { width: 5em }
 :is(progress, meter)::-webkit-progress-bar { display: block; height: 100%; box-sizing: border-box; background: gray }
 :is(progress, meter)::-webkit-progress-value { display: block; height: 100%; box-sizing: border-box; background: green }
-button, input:is([type=submit], [type=button], [type=reset]) { background: #efefef; border: 2px outset #767676;
+button, input:is([type=submit], [type=button], [type=reset]) { background: light-dark(#efefef, #6b6b6b); border: 2px outset light-dark(#767676, #858585);
   padding: 1px 6px; text-align: center; white-space: pre; box-sizing: border-box }
 button { white-space: normal }
-input:disabled, textarea:disabled { color: #545454; background: #efefef4d; border-color: #7676764d }
+input:disabled, textarea:disabled { color: light-dark(#545454, #aaa); background: light-dark(#efefef4d, #3b3b3b4d); border-color: #7676764d }
 button:disabled, select:disabled, input:is([type=submit], [type=button], [type=reset]):disabled,
-input:disabled::file-selector-button { color: #1010104d; border-color: #7676764d }
+input:disabled::file-selector-button { color: light-dark(#1010104d, #ffffff4d); border-color: #7676764d }
 input:is([type=checkbox], [type=radio]) { width: 13px; height: 13px; margin: 3px 3px 3px 4px; padding: 0; border: none;
   border-radius: 0; background: none; box-sizing: border-box; cursor: default }
 input[type=radio] { margin: 3px 3px 0 5px }
 /* What a page takes away when it says anything about the background or the border. */
 @layer look {
-  input:not([type=range], [type=checkbox], [type=radio], [type=file], [type=image], [type=color]) { border: 1px solid #767676;
+  input:not([type=range], [type=checkbox], [type=radio], [type=file], [type=image], [type=color]) { border: 1px solid light-dark(#767676, #858585);
     border-radius: 2px; padding: 2px 3px }
   input:is([type=date], [type=month], [type=week], [type=time], [type=datetime-local]) { padding: 1px 3px }
-  input[type=color] { border-color: #767676; border-radius: 3px }
-  select { background: #fff; border-radius: 2px }
-  button, input:is([type=submit], [type=button], [type=reset]) { border: 1px solid #767676; border-radius: 3px;
+  input[type=color] { border-color: light-dark(#767676, #858585); border-radius: 3px }
+  select { background: light-dark(#fff, #3b3b3b); border-radius: 2px }
+  button, input:is([type=submit], [type=button], [type=reset]) { border: 1px solid light-dark(#767676, #858585); border-radius: 3px;
     padding: 2px 7px }
-  input::file-selector-button { border: 1px solid #767676; border-radius: 3px; padding: 2px 7px }
+  input::file-selector-button { border: 1px solid light-dark(#767676, #858585); border-radius: 3px; padding: 2px 7px }
   input:disabled, textarea:disabled { border-color: #7676764d }
   button:disabled, select:disabled, input:is([type=submit], [type=button], [type=reset]):disabled,
   input:disabled::file-selector-button { border-color: #7676764d }
 }
 /* What `appearance: none` takes away. */
 @layer native {
-  input:is([type=checkbox], [type=radio]) { border: 1px solid #767676; border-radius: 2px; background: #fff }
+  input:is([type=checkbox], [type=radio]) { border: 1px solid light-dark(#767676, #858585); border-radius: 2px; background: light-dark(#fff, #3b3b3b) }
   input[type=radio] { border-radius: 50% }
   input[type=checkbox]:checked { border-color: #0075ff; background: #0075ff center / contain
     url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 13 13'%3E%3Cpath d='M3 6.8l2.4 2.4L10 4.2' fill='none' stroke='%23fff' stroke-width='1.8'/%3E%3C/svg%3E") }

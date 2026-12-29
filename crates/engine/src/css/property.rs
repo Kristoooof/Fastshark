@@ -421,6 +421,7 @@ pub enum Property {
     /// Which of `CONTEXTS`, whether it makes a stacking context, and whether it
     /// contains even what is fixed.
     Context(u8, bool, bool),
+    Zoom(f32),
     Width(Size<Calc>),
     Height(Size<Calc>),
     MinWidth(Size<Calc>),
@@ -808,7 +809,7 @@ pub fn parse_declaration(name: &str, value: &str) -> Vec<Property> {
         return out;
     }
     // Mixing with `currentcolor` has to wait until that colour is known.
-    if value.contains("var(") || mixes_current_color(value) {
+    if value.contains("var(") || mixes_current_color(value) || color::depends_on_scheme(name, value) {
         out.push(Property::Unresolved(name.into(), value.into()));
         return out;
     }
@@ -1210,6 +1211,32 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             Cv::Percent(p) => p / 100.0,
             v => number(v)?,
         }),
+        "zoom" => Property::Zoom(match one? {
+            Cv::Percent(p) => p / 100.0,
+            v if v.is("normal") => 1.0,
+            v => number(v)?,
+        })
+        .filter_zoom()?,
+        "contain-intrinsic-width"
+        | "contain-intrinsic-height"
+        | "contain-intrinsic-inline-size"
+        | "contain-intrinsic-block-size"
+        | "contain-intrinsic-size" => {
+            // `auto` remembers a size, but nothing is ever left out here.
+            let all: Vec<&Cv> = w.iter().copied().filter(|c| !c.is("auto")).collect();
+            let raw = |c: &Cv| match c {
+                c if c.is("none") => Some(small::Raw::Text("none".into())),
+                c => length(c).map(small::Raw::Length),
+            };
+            let (a, b) = (raw(all.first()?)?, all.get(1).map_or_else(|| raw(all[0]), |c| raw(c))?);
+            if !matches!(name, "contain-intrinsic-height" | "contain-intrinsic-block-size") {
+                out.push(Property::Word(small::Word::ContainWidth, a.clone()));
+            }
+            if !matches!(name, "contain-intrinsic-width" | "contain-intrinsic-inline-size") {
+                out.push(Property::Word(small::Word::ContainHeight, if name.ends_with("-size") { b } else { a }));
+            }
+            return Some(());
+        }
         "isolation" => Property::Context(0, k? == "isolate", false),
         "will-change" => {
             out.extend(small::parse(name, &w)?.into_iter().map(|(w, r)| Property::Word(w, r)));
@@ -1854,6 +1881,10 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
 }
 
 impl Property {
+    fn filter_zoom(self) -> Option<Property> {
+        matches!(self, Property::Zoom(z) if z > 0.0 && z < 100.0).then_some(self)
+    }
+
     /// Properties other declarations of the same element depend on.
     /// Whether controls lose their usual frame by it.
     pub fn shapes_controls(&self) -> bool {
@@ -1929,6 +1960,8 @@ impl Property {
             Property::Plain(v) => s.plain = *v,
             Property::Opacity(v) => s.opacity = v.clamp(0.0, 1.0),
             Property::ZIndex(v) => s.z_index = *v,
+            // Has been looked at before all others.
+            Property::Zoom(_) => {}
             Property::Context(i, stacks, contains) => {
                 s.contexts = s.contexts & !(3 << (i * 2)) | (u16::from(*stacks) | u16::from(*contains) << 1) << (i * 2);
             }
@@ -1970,13 +2003,13 @@ impl Property {
             }
             Property::FontFamily(v) => s.font_family = v.clone(),
             Property::FontSize(v) => {
-                let u = UnitContext { em: parent.font_size, ..*u };
+                let u = UnitContext { em: parent.font_size * s.zoom / parent.zoom, ..*u };
                 s.font_size = v.compute(&u).resolve(parent.font_size).clamp(0.0, 2000.0);
                 s.default_size &= v.is_relative_to_font();
             }
             Property::FontSizeKeyword(v) => {
                 // As if inherited from a parent with the same kind of font.
-                s.font_size = if parent.is_monospace() { v * MONOSPACE_SCALE } else { *v };
+                s.font_size = if parent.is_monospace() { v * MONOSPACE_SCALE } else { *v } * s.zoom;
                 s.default_size = true;
             }
             Property::FontWidth(v) => s.font_width = *v,

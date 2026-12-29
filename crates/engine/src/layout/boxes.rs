@@ -208,6 +208,9 @@ impl Builder<'_> {
     fn new_element(&self, id: NodeId, style: &Arc<ComputedStyle>, display: Display) -> BoxNode {
         if let Some(mut b) = self.special(id, style) {
             b.own = true;
+            if let BoxKind::Image { natural, .. } = &mut b.kind {
+                *natural = (natural.0 * style.zoom, natural.1 * style.zoom);
+            }
             return b;
         }
         let mut b = match display {

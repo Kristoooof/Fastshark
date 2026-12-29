@@ -1,6 +1,6 @@
 //! Colours, stored as 0xAARRGGBB.
 
-use super::syntax::{Cv, split_commas, words};
+use super::syntax::{Cv, scan_until, split_commas, words};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct Color(pub u32);
@@ -154,15 +154,94 @@ pub fn parse(v: &Cv) -> Option<Option<Color>> {
     }
 }
 
+/// Colours of the system on light and on dark pages.
+const SYSTEM: [(&str, u32, u32); 14] = [
+    ("canvas", 0xFFFFFF, 0x121212),
+    ("canvastext", 0x000000, 0xFFFFFF),
+    ("field", 0xFFFFFF, 0x3B3B3B),
+    ("fieldtext", 0x000000, 0xFFFFFF),
+    ("buttonface", 0xEFEFEF, 0x6B6B6B),
+    ("buttontext", 0x000000, 0xFFFFFF),
+    ("buttonborder", 0x767676, 0x858585),
+    ("linktext", 0x0000EE, 0x9E9EFF),
+    ("visitedtext", 0x551A8B, 0xD0ADF0),
+    ("activetext", 0xFF0000, 0xFF9E9E),
+    ("graytext", 0x808080, 0x808080),
+    ("mark", 0xFFFF00, 0xFFFF00),
+    ("accentcolor", 0x0075FF, 0x99C8FF),
+    ("accentcolortext", 0xFFFFFF, 0x000000),
+];
+
+fn is_part_of_name(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '#')
+}
+
+/// Whether a value looks different on dark pages.
+pub fn depends_on_scheme(name: &str, value: &str) -> bool {
+    let is_system = |w: &str| SYSTEM.iter().any(|s| s.0.eq_ignore_ascii_case(w));
+    let has_color = ["color", "background", "border", "outline", "fill", "stroke", "shadow"];
+    has_color.iter().any(|n| name.contains(n))
+        && (value.contains("light-dark(") || value.split(|c| !is_part_of_name(c)).any(is_system))
+}
+
+/// With one of the two sides of every `light-dark()`.
+pub fn one_side(value: &str, dark: bool) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(i) = rest.find("light-dark(") {
+        let start = i + "light-dark(".len();
+        let end = scan_until(rest, start, b")");
+        let inner = &rest[start..end];
+        let comma = scan_until(inner, 0, b",");
+        out.push_str(&rest[..i]);
+        out.push_str(&one_side(if dark { inner.get(comma + 1..).unwrap_or("") } else { &inner[..comma] }, dark));
+        rest = rest.get(end + 1..).unwrap_or("");
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The same value for light or for dark pages alone.
+pub fn for_scheme(value: &str, dark: bool) -> String {
+    let out = one_side(value, dark);
+    let mut all = String::with_capacity(out.len());
+    let mut from = 0;
+    while from < out.len() {
+        let word = out[from..].find(|c| !is_part_of_name(c)).map_or(out.len(), |i| from + i);
+        match SYSTEM.iter().find(|s| s.0.eq_ignore_ascii_case(&out[from..word])) {
+            Some((_, light, night)) => all.push_str(&format!("#{:06x}", if dark { night } else { light })),
+            None => all.push_str(&out[from..word]),
+        }
+        let next = out[word..].chars().next().map_or(0, char::len_utf8);
+        all.push_str(&out[word..word + next]);
+        from = word + next;
+    }
+    all
+}
+
+/// Whether the user likes dark pages.
+static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn prefer_dark(yes: bool) {
+    DARK.store(yes, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn prefers_dark() -> bool {
+    DARK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether an element with this `color-scheme` is dark.
+pub fn is_dark(scheme: &str) -> bool {
+    let has = |k: &str| scheme.split(' ').any(|w| w == k);
+    has("dark") && (prefers_dark() || !has("light"))
+}
+
 pub fn named(name: &str) -> Option<Color> {
+    if let Some(s) = SYSTEM.iter().find(|s| s.0 == name) {
+        return Some(Color(0xFF00_0000 | s.1));
+    }
     match name {
         "transparent" => return Some(Color::TRANSPARENT),
-        "canvas" | "field" => return Some(Color::WHITE),
-        "canvastext" | "fieldtext" | "buttontext" => return Some(Color::BLACK),
-        "buttonface" => return Some(Color(0xFFEF_EFEF)),
-        "buttonborder" => return Some(Color(0xFF76_7676)),
-        "linktext" => return Some(Color(0xFF00_00EE)),
-        "graytext" => return Some(Color(0xFF80_8080)),
         "highlight" => return Some(Color(0xFF00_78D7)),
         "selecteditem" => return Some(Color(0xFF19_67D2)),
         "highlighttext" | "selecteditemtext" => return Some(Color::WHITE),

@@ -785,11 +785,16 @@ fn films_alone() {
     let sink = move |o| drop(tx.lock().expect("sink").send(o));
     let script = script::start(engine.clone(), page, setup, Arc::new(sink)).expect("thread");
     script.send(Input::Settled);
+    fn has_film(f: &fastshark_engine::layout::Fragment) -> bool {
+        matches!(&f.kind, fastshark_engine::layout::FragmentKind::Image(d, _) if d.surface().is_some())
+            || f.children.iter().any(|c| has_film(&c.frag))
+    }
+    // The film may be over before there was time to show the page with it.
     let (mut last, mut finished) = (None, false);
     while !finished || last.is_none() {
         match rx.recv_timeout(Duration::from_secs(20)).expect("in time") {
             Output::Log { text, .. } if text == "finished" => finished = true,
-            Output::View(v, _) => last = Some(v),
+            Output::View(v, _) if has_film(&v.layout.root) => last = Some(v),
             _ => {}
         }
     }

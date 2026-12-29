@@ -333,7 +333,7 @@ fn feature(v: &[Cv]) -> MediaQuery {
     }
     MediaQuery::Const(match name {
         "orientation" => return MediaQuery::Landscape(value.is("landscape")),
-        "prefers-color-scheme" => value.is("light"),
+        "prefers-color-scheme" => value.is(if super::color::prefers_dark() { "dark" } else { "light" }),
         "prefers-reduced-motion" | "prefers-contrast" | "prefers-reduced-transparency" | "prefers-reduced-data" => {
             value.is("no-preference")
         }

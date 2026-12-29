@@ -61,7 +61,15 @@ words! {
     TabSize = "tab-size", true, "8", Is(tab_size);
     WordBreak = "word-break", true, "normal", Of("normal break-all keep-all break-word");
     HyphenCharacter = "hyphenate-character", true, "auto", Is(hyphen);
-    Hyphens = "hyphens", true, "manual", Of("manual none");
+    Hyphens = "hyphens", true, "manual", Of("manual none auto");
+    HyphenLimits = "hyphenate-limit-chars", true, "auto", Is(limits);
+    // Two letters, if words of this language can be divided.
+    Language = "-lang-", true, "", Is(|w| w.first()?.ident().map(Into::into));
+    Scheme = "color-scheme", true, "normal", Is(scheme);
+    ScrollGutter = "scrollbar-gutter", false, "auto", Of("auto stable");
+    ContainWidth = "contain-intrinsic-width", false, "none", Px;
+    ContainHeight = "contain-intrinsic-height", false, "none", Px;
+    ImageTurn = "image-orientation", true, "from-image", Of("from-image");
     EmphasisStyle = "text-emphasis-style", true, "none", Is(emphasis);
     EmphasisColor = "text-emphasis-color", true, "currentcolor", Tint;
     EmphasisPlace = "text-emphasis-position", true, "over", Is(emphasis_place);
@@ -445,6 +453,22 @@ fn shift(w: &[&Cv]) -> Option<String> {
         [c] => number(c).map(|n| format!("{n}px")),
         _ => None,
     }
+}
+
+fn limits(w: &[&Cv]) -> Option<String> {
+    let one = |c: &&Cv| match c {
+        c if c.is("auto") => Some("auto".into()),
+        c => number(c).filter(|n| *n >= 1.0 && n.fract() == 0.0).map(|n| n.to_string()),
+    };
+    let all: Vec<String> = w.iter().map(one).collect::<Option<_>>()?;
+    (1..=3).contains(&all.len()).then(|| all.join(" "))
+}
+
+fn scheme(w: &[&Cv]) -> Option<String> {
+    let all: Vec<String> = w.iter().map(|c| c.ident().map(str::to_ascii_lowercase)).collect::<Option<_>>()?;
+    let is_word = |k: &String| !matches!(k.as_str(), "initial" | "inherit" | "none" | "auto");
+    (!all.is_empty() && all.iter().all(is_word) && (all.len() == 1 || !all.contains(&"normal".into())))
+        .then(|| all.join(" "))
 }
 
 fn echo(w: &[&Cv]) -> Option<String> {
