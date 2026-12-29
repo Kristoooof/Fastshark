@@ -37,19 +37,100 @@ fn format(is_deep: bool) -> DXGI_FORMAT {
 
 /// Everything that depends on the size of the pictures.
 struct Made {
-    form: Form,
     decoder: ID3D11VideoDecoder,
     /// All places, one behind the other, and how the decoder reaches each.
     places: ID3D11Texture2D,
     views: Vec<ID3D11VideoDecoderOutputView>,
-    /// Where the processor can read them. While it reads one, the machine is
-    /// at work on the next.
-    copies: [ID3D11Texture2D; 2],
+    copies: Copies,
+}
+
+/// Where the processor can read pictures. While it reads one, the machine is
+/// at work on the next.
+pub struct Copies {
+    context: ID3D11DeviceContext,
+    all: [ID3D11Texture2D; 2],
     /// Those that are on their way there, with the time and what is seen.
     waiting: VecDeque<(usize, i64, [u32; 4])>,
     /// Which one is next.
     next: usize,
-    rows: u32,
+    /// Width and height.
+    size: (u32, u32),
+    is_deep: bool,
+}
+
+impl Copies {
+    pub fn new(card: &Card, (w, h): (u32, u32), is_deep: bool) -> Result<Copies> {
+        let place = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format(is_deep),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let copy = || {
+            let mut copy = None;
+            // SAFETY: a valid description, and a place for the result.
+            unsafe { card.device.CreateTexture2D(&place, None, Some(&mut copy))? };
+            copy.ok_or_else(nothing)
+        };
+        let (all, context) = ([copy()?, copy()?], card.context.clone());
+        Ok(Copies { context, all, waiting: VecDeque::new(), next: 0, size: (w, h), is_deep })
+    }
+
+    pub fn fits(&self, size: (u32, u32), is_deep: bool) -> bool {
+        self.size == size && self.is_deep == is_deep
+    }
+
+    /// Sends a picture on its way: one of several in a texture of the same
+    /// form.
+    pub fn send(&mut self, from: &ID3D11Texture2D, index: u32, pts: i64, seen: [u32; 4], show: &mut Show) -> Said<()> {
+        while self.waiting.len() == self.all.len() {
+            self.read(true, show)?;
+        }
+        // SAFETY: two textures of the same form.
+        unsafe {
+            self.context.CopySubresourceRegion(&self.all[self.next], 0, 0, 0, 0, from, index, None);
+            // Begins at once, and not only when somebody waits for it.
+            self.context.Flush();
+        }
+        self.waiting.push_back((self.next, pts, seen));
+        self.next = (self.next + 1) % self.all.len();
+        Ok(())
+    }
+
+    /// Hands over the first picture that is on its way. `false` if there is
+    /// none, or without `wait` if it has not arrived.
+    pub fn read(&mut self, wait: bool, show: &mut Show) -> Said<bool> {
+        let Some((i, pts, seen)) = self.waiting.front().copied() else { return Ok(false) };
+        let copy = &self.all[i];
+        let flags = if wait { 0 } else { D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32 };
+        // SAFETY: the mapped memory has as many rows as the format says and is
+        // only read before it is given back.
+        let ok = unsafe {
+            let mut to = D3D11_MAPPED_SUBRESOURCE::default();
+            match self.context.Map(copy, 0, D3D11_MAP_READ, flags, Some(&mut to)) {
+                Err(e) if !wait && e.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(false),
+                r => at("kép olvasása", r)?,
+            }
+            let (stride, rows) = (to.RowPitch as usize, self.size.1 as usize);
+            let all = std::slice::from_raw_parts(to.pData.cast::<u8>().cast_const(), stride * (rows + rows / 2));
+            let ok = dx::give(all, stride, rows, seen, self.is_deep, pts, show);
+            self.context.Unmap(copy, 0);
+            ok
+        };
+        self.waiting.pop_front();
+        if ok { Ok(true) } else { Err(format!("a kép mérete: {:?}, {seen:?}", self.size)) }
+    }
+
+    /// Nobody wants those any more that are on their way.
+    pub fn clear(&mut self) {
+        self.waiting.clear();
+    }
 }
 
 pub struct Direct {
@@ -172,7 +253,7 @@ impl Direct {
         let (about, config) = self.config(&guid, form.width, form.height, form.is_deep)?;
         let whole = if self.kind == Codec::Vp9 { 64 } else { 128 };
         let (w, h) = (form.width.next_multiple_of(whole), form.height.next_multiple_of(whole));
-        let mut place = D3D11_TEXTURE2D_DESC {
+        let place = D3D11_TEXTURE2D_DESC {
             Width: w,
             Height: h,
             MipLevels: 1,
@@ -201,17 +282,8 @@ impl Direct {
                 self.device.CreateVideoDecoderOutputView(&places, &how, Some(&mut view))?;
                 views.push(view.ok_or_else(nothing)?);
             }
-            place.ArraySize = 1;
-            place.Usage = D3D11_USAGE_STAGING;
-            place.BindFlags = 0;
-            place.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            let copy = || {
-                let mut copy = None;
-                self.card.device.CreateTexture2D(&place, None, Some(&mut copy))?;
-                copy.ok_or_else(nothing)
-            };
-            let copies = [copy()?, copy()?];
-            Ok(Made { form, decoder, places, views, copies, waiting: VecDeque::new(), next: 0, rows: h })
+            let copies = Copies::new(&self.card, (w, h), form.is_deep)?;
+            Ok(Made { decoder, places, views, copies })
         }
     }
 
@@ -285,48 +357,11 @@ impl Direct {
         done.and(at("befejezés", end))
     }
 
-    /// Sends a picture on its way to the processor.
-    fn show(&mut self, place: u8, pts: i64, seen: [u32; 4], show: &mut Show) -> Said<()> {
-        while self.made.as_ref().is_some_and(|m| m.waiting.len() == m.copies.len()) {
-            self.read(true, show)?;
-        }
-        let m = self.made.as_mut().ok_or("hiányzó méret")?;
-        // SAFETY: two textures of the same form.
-        unsafe {
-            let to = &m.copies[m.next];
-            self.card.context.CopySubresourceRegion(to, 0, 0, 0, 0, &m.places, place.into(), None);
-            // Begins at once, and not only when somebody waits for it.
-            self.card.context.Flush();
-        }
-        m.waiting.push_back((m.next, pts, seen));
-        m.next = (m.next + 1) % m.copies.len();
+    fn read_all(&mut self, wait: bool, show: &mut Show) -> Said<()> {
+        while let Some(m) = &mut self.made
+            && m.copies.read(wait, show)?
+        {}
         Ok(())
-    }
-
-    /// Hands over the first picture that is on its way. `false` if there is
-    /// none, or without `wait` if it has not arrived.
-    fn read(&mut self, wait: bool, show: &mut Show) -> Said<bool> {
-        let Some(m) = &mut self.made else { return Ok(false) };
-        let Some((at_copy, pts, seen)) = m.waiting.front().copied() else { return Ok(false) };
-        let copy = &m.copies[at_copy];
-        let flags = if wait { 0 } else { D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32 };
-        // SAFETY: the mapped memory has as many rows as the format says and is
-        // only read before it is given back.
-        let ok = unsafe {
-            let context = &self.card.context;
-            let mut to = D3D11_MAPPED_SUBRESOURCE::default();
-            match context.Map(copy, 0, D3D11_MAP_READ, flags, Some(&mut to)) {
-                Err(e) if !wait && e.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(false),
-                r => at("kép olvasása", r)?,
-            }
-            let (stride, rows) = (to.RowPitch as usize, m.rows as usize);
-            let all = std::slice::from_raw_parts(to.pData.cast::<u8>().cast_const(), stride * (rows + rows / 2));
-            let ok = dx::give(all, stride, rows, seen, m.form.is_deep, pts, show);
-            context.Unmap(copy, 0);
-            ok
-        };
-        m.waiting.pop_front();
-        if ok { Ok(true) } else { Err(format!("a kép mérete: {:?}, {seen:?}", m.form)) }
     }
 
     fn go(&mut self, steps: Vec<Step>, show: &mut Show) -> Said<()> {
@@ -340,7 +375,10 @@ impl Direct {
                     self.made = Some(self.make(f).map_err(|e| format!("{f:?}: {}", code(&e)))?);
                 }
                 Step::Decode(j) => self.decode(*j).map_err(|e| format!("{e} ({}. lépés)", self.count))?,
-                Step::Show { place, pts, seen } => self.show(place, pts, seen, show)?,
+                Step::Show { place, pts, seen } => {
+                    let m = self.made.as_mut().ok_or("hiányzó méret")?;
+                    m.copies.send(&m.places, place.into(), pts, seen, show)?;
+                }
             }
         }
         Ok(())
@@ -355,13 +393,11 @@ impl Backend for Direct {
     fn push(&mut self, pts: i64, data: &[u8], show: &mut Show) -> Said<()> {
         let steps = self.front.feed(pts, data)?;
         self.go(steps, show)?;
-        while self.read(false, show)? {}
-        Ok(())
+        self.read_all(false, show)
     }
 
     fn settle(&mut self, show: &mut Show) -> Said<()> {
-        while self.read(true, show)? {}
-        Ok(())
+        self.read_all(true, show)
     }
 
     fn drain(&mut self, show: &mut Show) -> Said<()> {
@@ -373,7 +409,7 @@ impl Backend for Direct {
     fn reset(&mut self) -> Said<()> {
         self.front.reset();
         if let Some(m) = &mut self.made {
-            m.waiting.clear();
+            m.copies.clear();
         }
         Ok(())
     }

@@ -165,6 +165,9 @@ impl Child {
         Some(0)
     }
 
+    /// The system finds out by itself what is needed soon.
+    pub fn hurry(&self, _: bool) {}
+
     pub fn id(&self) -> u32 {
         self.process.id()
     }
@@ -258,6 +261,9 @@ pub fn release_memory() {
 
 /// Keeps the display on, or not any more. Only Windows has one way for all.
 pub fn keep_awake(_: bool) {}
+
+/// The clock is exact anyway.
+pub fn exact_clock() {}
 
 /// Nothing forbids that here yet.
 pub fn may_run_any_memory() -> bool {

@@ -42,6 +42,7 @@ pub mod style;
 pub mod svg;
 pub mod text;
 pub mod time;
+pub mod waiting;
 pub mod xml;
 
 pub use css::sheet::Viewport;

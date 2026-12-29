@@ -44,7 +44,7 @@ use crate::session::{Effect, Key, Modifiers, Session};
 use crate::socket;
 use crate::state::{self, Control};
 use crate::style::{ComputedStyle, Dirty, StyleTree};
-use crate::{STACK_SIZE, State, time};
+use crate::{STACK_SIZE, State, time, waiting};
 use fastshark_js::heap::Marker;
 use fastshark_js::object::Res;
 use fastshark_js::value::{Obj, Value};
@@ -1924,14 +1924,10 @@ fn event_loop(vm: &mut Vm, messages: &Receiver<(u64, Msg)>) {
         let first = match wait {
             _ if kept.is_some() => kept.take(),
             Some(d) if d.is_zero() => messages.try_recv().ok(),
-            Some(d) => match messages.recv_timeout(d) {
+            d => match waiting::receive(messages, d) {
                 Ok(m) => Some(m),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
-            },
-            None => match messages.recv() {
-                Ok(m) => Some(m),
-                Err(_) => return,
             },
         };
         let mut batch: VecDeque<(u64, Msg)> = first.into_iter().chain(messages.try_iter().take(200)).collect();

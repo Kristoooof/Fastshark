@@ -2339,7 +2339,21 @@ impl ApplicationHandler<Event> for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::RedrawRequested => {
-                if let Err(e) = self.draw() {
+                let mero = Instant::now();
+                let kesz = self.draw();
+                {
+                    static M: std::sync::Mutex<Option<(Instant, Instant, u32, f64, f64, f64)>> = std::sync::Mutex::new(None);
+                    let mut m = M.lock().unwrap();
+                    let d = mero.elapsed().as_secs_f64() * 1e3;
+                    let x = m.get_or_insert((mero, mero, 0, 0.0, 0.0, 0.0));
+                    x.5 = x.5.max((mero - x.1).as_secs_f64() * 1e3);
+                    (x.1, x.2, x.3, x.4) = (mero, x.2 + 1, x.3 + d, x.4.max(d));
+                    if x.0.elapsed().as_secs_f64() >= 1.0 {
+                        eprintln!("RAJZ {} kep, kozep {:.1} ms, max {:.1} ms, szunet {:.1} ms", x.2, x.3 / f64::from(x.2), x.4, x.5);
+                        *x = (mero, mero, 0, 0.0, 0.0, 0.0);
+                    }
+                }
+                if let Err(e) = kesz {
                     self.failure = Some(format!("a rajzolás nem sikerült: {e}"));
                     event_loop.exit();
                 }

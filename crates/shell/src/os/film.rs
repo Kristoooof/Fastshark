@@ -4,7 +4,7 @@
 //! The libraries are only loaded when they are needed, and by the process for
 //! films alone: some editions of Windows do not have them.
 
-use super::dx::Direct;
+use super::dx::{Copies, Direct};
 use crate::film::{Backend, Coding, Give, Show};
 use fastshark_engine::media::Codec;
 use std::ffi::c_void;
@@ -15,7 +15,7 @@ use std::sync::{Mutex, PoisonError};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
 use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory1};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
@@ -374,8 +374,8 @@ struct Decoder {
     api: Api,
     transform: IMFTransform,
     card: Option<Rc<Card>>,
-    /// A place that the processor can read, and what fits into it.
-    copy: Option<(ID3D11Texture2D, u32, u32, DXGI_FORMAT)>,
+    /// The way from the card to the processor.
+    copies: Option<Copies>,
     /// What comes out: left, top, width and height of what is seen, and the
     /// size of the whole.
     seen: [u32; 4],
@@ -433,7 +433,7 @@ impl Decoder {
                 api,
                 transform,
                 card,
-                copy: None,
+                copies: None,
                 seen: [0; 4],
                 whole: (w, h),
                 wanted: (w, h),
@@ -523,7 +523,7 @@ impl Decoder {
         let (pts, buffer) = unsafe { (s.GetSampleTime().unwrap_or(0) / 10, s.GetBufferByIndex(0)) };
         let buffer = at("kép", buffer)?;
         let shown = match (buffer.cast::<IMFDXGIBuffer>(), self.card.clone()) {
-            (Ok(b), Some(card)) => self.show_card(&card, &b, pts, show),
+            (Ok(b), Some(card)) => return self.show_card(&card, &b, pts, show),
             _ if self.soft => self.show_memory(s, pts, show),
             // Then our own decoder is as good.
             _ => return Err("a kép nem a videóegységtől jött".into()),
@@ -539,49 +539,41 @@ impl Decoder {
         crate::dx::give(all, stride, rows, self.seen, self.is_wide, pts, show)
     }
 
-    fn show_card(&mut self, card: &Card, b: &IMFDXGIBuffer, pts: i64, show: &mut Show) -> Result<bool> {
-        // SAFETY: calls to objects of the system whose results are checked; the
-        // mapped memory has as many rows as the format says and is only read
-        // before it is given back.
-        unsafe {
-            let mut at = null_mut();
-            b.GetResource(&ID3D11Texture2D::IID, &mut at)?;
-            let from = ID3D11Texture2D::from_raw(at);
-            let index = b.GetSubresourceIndex()?;
-            let mut about = D3D11_TEXTURE2D_DESC::default();
+    /// Sends a picture of the card on its way to the processor.
+    fn show_card(
+        &mut self,
+        card: &Card,
+        b: &IMFDXGIBuffer,
+        pts: i64,
+        show: &mut Show,
+    ) -> std::result::Result<(), String> {
+        let mut about = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: calls to objects of the system whose results are checked.
+        let (from, index) = unsafe {
+            let mut texture = null_mut();
+            at("kép olvasása", b.GetResource(&ID3D11Texture2D::IID, &mut texture))?;
+            let from = ID3D11Texture2D::from_raw(texture);
             from.GetDesc(&mut about);
-            if ![DXGI_FORMAT_NV12, DXGI_FORMAT_P010].contains(&about.Format) {
-                return Err(nothing());
-            }
-            self.is_wide = about.Format == DXGI_FORMAT_P010;
-            let wanted = (about.Width, about.Height, about.Format);
-            if self.copy.as_ref().is_none_or(|c| (c.1, c.2, c.3) != wanted) {
-                let place = D3D11_TEXTURE2D_DESC {
-                    Width: about.Width,
-                    Height: about.Height,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: about.Format,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Usage: D3D11_USAGE_STAGING,
-                    BindFlags: 0,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                    MiscFlags: 0,
-                };
-                let mut new = None;
-                card.device.CreateTexture2D(&place, None, Some(&mut new))?;
-                self.copy = Some((new.ok_or_else(nothing)?, wanted.0, wanted.1, wanted.2));
-            }
-            let Some((to, ..)) = &self.copy else { return Ok(false) };
-            card.context.CopySubresourceRegion(to, 0, 0, 0, 0, &from, index, None);
-            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-            card.context.Map(to, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
-            let (stride, rows) = (m.RowPitch as usize, about.Height as usize);
-            let all = std::slice::from_raw_parts(m.pData.cast::<u8>().cast_const(), stride * (rows + rows / 2));
-            let ok = self.give(all, stride, rows, pts, show);
-            card.context.Unmap(to, 0);
-            Ok(ok)
+            (from, at("kép olvasása", b.GetSubresourceIndex())?)
+        };
+        if ![DXGI_FORMAT_NV12, DXGI_FORMAT_P010].contains(&about.Format) {
+            return Err("ismeretlen képformátum".into());
         }
+        let (size, is_deep) = ((about.Width, about.Height), about.Format == DXGI_FORMAT_P010);
+        if self.copies.as_ref().is_none_or(|c| !c.fits(size, is_deep)) {
+            // Those of the old size come first.
+            self.read_all(true, show)?;
+            self.copies = Some(at("hely a képnek", Copies::new(card, size, is_deep))?);
+        }
+        let seen = self.seen;
+        self.copies.as_mut().map_or(Ok(()), |c| c.send(&from, index, pts, seen, show))
+    }
+
+    fn read_all(&mut self, wait: bool, show: &mut Show) -> std::result::Result<(), String> {
+        while let Some(c) = &mut self.copies
+            && c.read(wait, show)?
+        {}
+        Ok(())
     }
 
     fn show_memory(&self, s: &IMFSample, pts: i64, show: &mut Show) -> Result<bool> {
@@ -619,18 +611,25 @@ impl Backend for Decoder {
             self.pull(show)?;
             at("minta átadása", give(&self.transform))?;
         }
-        self.pull(show)
+        self.pull(show)?;
+        self.read_all(false, show)
+    }
+
+    fn settle(&mut self, show: &mut Show) -> std::result::Result<(), String> {
+        self.read_all(true, show)
     }
 
     fn drain(&mut self, show: &mut Show) -> std::result::Result<(), String> {
         // SAFETY: messages without data.
         at("vége", unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) })?;
         self.pull(show)?;
+        self.read_all(true, show)?;
         // SAFETY: as above.
         at("újrakezdés", unsafe { self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) })
     }
 
     fn reset(&mut self) -> std::result::Result<(), String> {
+        self.copies.iter_mut().for_each(Copies::clear);
         // SAFETY: a message without data.
         at("ürítés", unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) })
     }

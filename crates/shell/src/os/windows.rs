@@ -481,6 +481,7 @@ fn spawn_as(program: &Path, role: Role, token: Option<&OwnedHandle>) -> Result<(
         unsafe { AssignProcessToJobObject(raw(j), made.hProcess) != 0 }
     });
     let child = child(j);
+    child.hurry(true);
     // SAFETY: the first thread of the new process, waiting for this.
     if unsafe { ResumeThread(raw(&thread)) } == u32::MAX {
         return Err(Error::last_os_error());
@@ -504,6 +505,30 @@ impl Child {
             )
         };
         (ok != 0).then_some(h as u64)
+    }
+
+    /// Somebody waits for its work. The system cannot know that, as it has no
+    /// window, and may otherwise run it slowly to save power.
+    pub fn hurry(&self, on: bool) {
+        let how = |mask| PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: if on { mask } else { 0 },
+            // Controlled, but not on: never slowly.
+            StateMask: 0,
+        };
+        let tell = |mask| {
+            let how = how(mask);
+            let size = size_of_val(&how) as u32;
+            // SAFETY: a handle to a process that this one started, and a
+            // structure of the given size.
+            unsafe {
+                SetProcessInformation(raw(&self.process), ProcessPowerThrottling, (&raw const how).cast(), size) != 0
+            }
+        };
+        // Its clock is exact as well when it asks for that. Older systems only
+        // know the first, or nothing, and lose nothing.
+        let speed = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        let _ = tell(speed | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION) || tell(speed);
     }
 
     pub fn id(&self) -> u32 {
@@ -608,6 +633,16 @@ pub fn release_memory() {
     // SAFETY: the structure belongs to this class. Without a heap it means all
     // of them. Systems that do not know it do nothing.
     unsafe { HeapSetInformation(null_mut(), HeapOptimizeResources, (&raw const what).cast(), size_of_val(&what)) };
+}
+
+/// Lets waits for short times be exact.
+pub fn exact_clock() {
+    use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+    let _ = fastshark_engine::waiting::EXACT.set(|on| {
+        // SAFETY: the smallest step that every system knows; what is asked
+        // for is also given back.
+        unsafe { if on { timeBeginPeriod(1) } else { timeEndPeriod(1) } };
+    });
 }
 
 /// Keeps the display on, or not any more.

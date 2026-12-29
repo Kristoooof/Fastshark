@@ -15,7 +15,7 @@ foreach ($m in 'live=0','live=1') {
   $g = New-Object System.Drawing.Bitmap $b.Width,$b.Height; [System.Drawing.Graphics]::FromImage($g).CopyFromScreen(0,0,0,0,$g.Size); $g.Save("$PWD\kep-$($m[-1]).png")
   $p.WaitForExit(30000) | Out-Null
   Get-Process fastshark -ErrorAction SilentlyContinue | Stop-Process
-  Get-Content hiba.txt | select -First 5
+  Get-Content hiba.txt | select -First 40 | % { "[--] $_" }
 }
 Stop-Process $n
 Get-Content ki.txt | % { "[--] $_" }

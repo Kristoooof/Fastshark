@@ -37,6 +37,7 @@ use fastshark_engine::socket::{self, Action, Connect, Line, Listener};
 use fastshark_engine::speech;
 use fastshark_engine::state::{self, Control};
 use fastshark_engine::text::FontContext;
+use fastshark_engine::waiting;
 use fastshark_engine::{Engine, Error, Navigation, Page, STACK_SIZE, State, Url, View, Viewport, page, services};
 use std::collections::HashMap;
 use std::process::ExitCode;
@@ -628,6 +629,7 @@ struct Site {
 pub fn main() -> ExitCode {
     let Ok((mut from, to)) = os::pipes() else { return ExitCode::FAILURE };
     let confined = os::confine();
+    os::exact_clock();
     let Ok(ToSite::Hello(hello)) = wire::read(&mut from) else { return ExitCode::FAILURE };
     fastshark_engine::time::set_zone(hello.zone.clone());
     fastshark_engine::page::set_screen(hello.screen);
@@ -742,15 +744,11 @@ impl Site {
             if std::mem::take(&mut self.moved) {
                 self.show();
             }
-            let first = match next {
-                None => inbox.recv().ok(),
-                Some(at) => match inbox.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                    Ok(e) => Some(e),
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => None,
-                },
+            let first = match waiting::receive(inbox, next.map(|at| at.saturating_duration_since(Instant::now()))) {
+                Ok(e) => e,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return,
             };
-            let Some(first) = first else { return };
             self.handle(first);
             // All that is waiting goes into one picture.
             while let Ok(e) = inbox.try_recv() {

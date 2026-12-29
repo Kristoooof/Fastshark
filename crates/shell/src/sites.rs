@@ -116,12 +116,26 @@ pub struct Site {
     origins: Mutex<HashSet<String>>,
     /// Bytes from WebSockets that it has not read yet.
     queued: Arc<AtomicUsize>,
+    /// Tabs that somebody looks at.
+    seen: Mutex<HashSet<u64>>,
     films: OnceLock<Arc<Desk>>,
 }
 
 impl Site {
     pub fn send(&self, m: ToSite) {
+        if let ToSite::Close { tab } = m {
+            self.look(tab, false);
+        }
         let _ = self.out.send(m);
+    }
+
+    /// Somebody looks at a tab, or not any more. Without anybody the system
+    /// may run the process slowly.
+    fn look(&self, tab: u64, on: bool) {
+        let mut seen = lock(&self.seen);
+        if if on { seen.insert(tab) } else { seen.remove(&tab) } {
+            lock(&self.child).hurry(!seen.is_empty());
+        }
     }
 
     /// Shares memory and says so. Both have to be in the same order for all.
@@ -146,6 +160,9 @@ impl Site {
     }
 
     pub fn tab(&self, tab: u64, input: TabInput) {
+        if let TabInput::Visible(on) = input {
+            self.look(tab, on);
+        }
         self.send(ToSite::Tab { tab, input });
     }
 
@@ -359,6 +376,7 @@ impl Sites {
             served: Mutex::default(),
             origins: Mutex::default(),
             queued,
+            seen: Mutex::default(),
             films: OnceLock::new(),
         });
         let ear = Ear {
