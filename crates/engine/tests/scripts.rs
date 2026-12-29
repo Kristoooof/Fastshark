@@ -1071,6 +1071,11 @@ fn editing() {
 
 /// The text with the selection changes.
 #[test]
+fn revert() {
+    compare("revert");
+}
+
+#[test]
 fn moved_text() {
     compare("moved_text");
 }

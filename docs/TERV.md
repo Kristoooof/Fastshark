@@ -774,8 +774,7 @@ lapok visszaállítása, HTTP-jelszóablak, folytatható letöltés.
 A `contenteditable` és a `designMode` (a `prelude.js` „Text of the page that the user can change” része): kurzor, mozgás a billentyűkkel, írás, törlés,
 bekezdések és listák, beillesztés, kivágás, visszavonás, félkövér és társai, `beforeinput` és `input`, valamint az `execCommand` ezekhez tartozó parancsai.
 A próbák betűre egyeznek a Chromiummal (`tests/scripts/editing.js`), és valódi billentyűkkel ugyanazt adja a Quill, a ProseMirror, a Slate és a Lexical is.
-Hátravan: a `plaintext-only` mező üresen kezdve `<br>`-t és nem törhető szóközt tárol, a Chromium `\n`-t és sima szóközt (aki `textContent`-et
-olvas, annak elvesznek a sortörések); az árnyékfában (shadow DOM) lévő szerkesztők, húzás egérrel, egyes `execCommand`-parancsok (szín, igazítás, lista).
+Hátravan: az árnyékfában (shadow DOM) lévő szerkesztők, húzás egérrel, egyes `execCommand`-parancsok (szín, igazítás, lista).
 
 ### 16. Hétköznapi használat II.: ami egy böngészőtől elvárható – elkezdve (0.19.0)
 **Előzmények** ✔ (`history.rs`, Ctrl+H): kereshető, egyenként és egyben törölhető, legfeljebb 5000 oldal, csak a gépen; a címsor ezekből ajánl.

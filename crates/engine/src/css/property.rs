@@ -330,6 +330,8 @@ pub enum Wide {
     Inherit,
     Initial,
     Unset,
+    /// As if the page had said nothing.
+    Revert,
 }
 
 /// Browsers default to 13px for monospace text instead of 16px.
@@ -640,7 +642,8 @@ pub fn parse_declaration(name: &str, value: &str) -> Vec<Property> {
         let w = match k.to_ascii_lowercase().as_str() {
             "inherit" => Some(Wide::Inherit),
             "initial" => Some(Wide::Initial),
-            "unset" | "revert" | "revert-layer" => Some(Wide::Unset),
+            "unset" | "revert-layer" => Some(Wide::Unset),
+            "revert" => Some(Wide::Revert),
             _ => None,
         };
         if let Some(w) = w {

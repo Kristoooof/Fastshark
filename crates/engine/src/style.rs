@@ -565,9 +565,14 @@ impl ComputedStyle {
         self.asks_parent |= !inherited && matches!(wide, Wide::Inherit);
         let src: &ComputedStyle = match wide {
             Wide::Inherit => parent,
-            Wide::Unset if inherited => parent,
+            Wide::Unset | Wide::Revert if inherited => parent,
             _ => Self::initial(),
         };
+        self.take_from(name, src);
+    }
+
+    /// Takes over what one property says.
+    fn take_from(&mut self, name: &str, src: &ComputedStyle) {
         macro_rules! copy {
             ($($field:ident),+) => {{ $(self.$field = src.$field.clone();)+ }};
         }
@@ -1959,6 +1964,7 @@ impl<'a> Cascade<'a> {
             order.extend(r.declarations.iter().filter(|d| !d.important).map(|d| &d.property));
         };
         m.ua.iter().filter(is_wanted).for_each(|m| normal(ua, m, &mut order));
+        let usual = order.len();
         let mut props: Vec<&Property> = order;
         props.extend(hints);
         let mut author = Vec::new();
@@ -2011,12 +2017,25 @@ impl<'a> Cascade<'a> {
         }
         let mut u = UnitContext::new(parent.font_size, self.rem, self.viewport.width, self.viewport.height);
         (u.cw, u.ch) = room;
-        props.iter().filter(|p| p.comes_first()).for_each(|p| p.apply(&mut s, parent, &u));
+        // What the page takes back looks as it would without the page.
+        let reverts = props[usual..].iter().any(|p| matches!(p, Property::Wide(_, Wide::Revert)));
+        let base = reverts.then(|| {
+            let (mut b, mut u) = (s.clone(), u);
+            props[..usual].iter().filter(|p| p.comes_first()).for_each(|p| p.apply(&mut b, parent, &u));
+            (u.em, u.zero) = (b.font_size, b.zero_width());
+            props[..usual].iter().filter(|p| !p.comes_first()).for_each(|p| p.apply(&mut b, parent, &u));
+            b
+        });
+        let apply = |p: &Property, s: &mut ComputedStyle, u: &UnitContext| match (p, &base) {
+            (Property::Wide(name, Wide::Revert), Some(b)) => s.take_from(name, b),
+            _ => p.apply(s, parent, u),
+        };
+        props.iter().filter(|p| p.comes_first()).for_each(|p| apply(p, &mut s, &u));
         if s.default_size && s.is_monospace() != parent.is_monospace() {
             s.font_size *= if s.is_monospace() { MONOSPACE_SCALE } else { 1.0 / MONOSPACE_SCALE };
         }
         (u.em, u.zero) = (s.font_size, s.zero_width());
-        props.iter().filter(|p| !p.comes_first()).for_each(|p| p.apply(&mut s, parent, &u));
+        props.iter().filter(|p| !p.comes_first()).for_each(|p| apply(p, &mut s, &u));
         // `-webkit-line-clamp` comes with the flexbox of 2009, used as a block.
         if s.line_clamp.is_some() && matches!(s.display, Display::Flex | Display::InlineFlex) {
             s.display = Display::FlowRoot;
