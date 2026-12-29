@@ -12,7 +12,7 @@ use crate::profile::Profile;
 use crate::proto::{Cursor, Frozen, Given, Hold, Look, Open, TabEvent, TabInput, ToBrowser, ToSite, Under};
 use crate::sites::{self, Screen, Settings, Site, Sites, What};
 use crate::small::{self, SmallWindow};
-use crate::tab::{Arrived, Asked, Dialog, Tab};
+use crate::tab::{Arrived, Asked, Dialog, Tab, kinds};
 use fastshark_engine::capture::{self, Why};
 use fastshark_engine::css::color::Color;
 use fastshark_engine::downloads::Download;
@@ -1065,9 +1065,8 @@ impl App {
         };
         let origin = sites::origin(page);
         let is_screen = wish.picture.as_ref().is_some_and(|p| p.screen);
-        let known = |wanted: bool, picture| !wanted || site.is_allowed(&origin, picture);
         // For the screen it is a question each time.
-        if !is_screen && known(wish.sound.is_some(), false) && known(wish.picture.is_some(), true) {
+        if !is_screen && kinds(&wish).into_iter().all(|k| site.is_allowed(&origin, k)) {
             return site.grab(id, wish);
         }
         if t.dialog.is_some() {
@@ -1075,6 +1074,7 @@ impl App {
         }
         let who = page.host_str().unwrap_or("Ez a fájl");
         let what = match (&wish.sound, &wish.picture) {
+            _ if wish.place.is_some() => "tudni szeretné, hol vagy",
             (_, Some(p)) if p.screen => {
                 "látni szeretné a képernyődet vagy egy ablakodat. Amíg engeded, mindent lát, ami azon van"
             }

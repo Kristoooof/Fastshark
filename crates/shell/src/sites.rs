@@ -132,8 +132,8 @@ pub struct Site {
     gl: OnceLock<Arc<gpu::Desk>>,
     /// Microphones and cameras that it uses.
     holds: Mutex<HashMap<u64, crate::capture::Running>>,
-    /// What the user has allowed: origins, with sound, a camera or both.
-    allowed: Mutex<HashSet<(String, bool)>>,
+    /// What the user has allowed: origins, with the kind of device.
+    allowed: Mutex<HashSet<(String, u8)>>,
 }
 
 impl Site {
@@ -146,12 +146,12 @@ impl Site {
         lock(&self.origins).contains(origin)
     }
 
-    pub fn allow(&self, origin: &str, picture: bool) {
-        lock(&self.allowed).insert((origin.into(), picture));
+    pub fn allow(&self, origin: &str, what: capture::Kind) {
+        lock(&self.allowed).insert((origin.into(), what as u8));
     }
 
-    pub fn is_allowed(&self, origin: &str, picture: bool) -> bool {
-        lock(&self.allowed).contains(&(origin.into(), picture))
+    pub fn is_allowed(&self, origin: &str, what: capture::Kind) -> bool {
+        lock(&self.allowed).contains(&(origin.into(), what as u8))
     }
 
     /// Sends something that is only good if it arrives soon.
@@ -743,13 +743,19 @@ impl Ear {
                 let list = move || {
                     let all = crate::capture::devices();
                     let Some(site) = weak.upgrade() else { return };
-                    let (hears, sees) = (site.is_allowed(&from, false), site.is_allowed(&from, true));
+                    let (hears, sees) = (
+                        site.is_allowed(&from, capture::Kind::Microphone),
+                        site.is_allowed(&from, capture::Kind::Camera),
+                    );
+                    let place = site.is_allowed(&from, capture::Kind::Place);
+                    let place =
+                        place.then(|| Named { kind: capture::Kind::Place as u8, id: "1".into(), name: "1".into() });
                     let named = all.into_iter().map(|d| {
                         let is_known = if d.kind == capture::Kind::Camera { sees } else { hears };
                         let kind = d.kind as u8;
                         if is_known { Named { kind, id: d.id, name: d.name } } else { Named::unknown(kind) }
                     });
-                    site.send(ToSite::Reply { id, answer: Answer::Devices(named.collect()) });
+                    site.send(ToSite::Reply { id, answer: Answer::Devices(named.chain(place).collect()) });
                 };
                 match std::thread::Builder::new().name("devices".into()).spawn(list) {
                     Ok(_) => return,

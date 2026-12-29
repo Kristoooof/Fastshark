@@ -365,8 +365,8 @@ fn grab(site: &Arc<Site>, id: u64, page: &Url, wish: capture::Wanted) {
     if !crate::capture::pretends() {
         return site.refuse(id, Why::Denied);
     }
-    for picture in [false, true] {
-        site.allow(&crate::sites::origin(page), picture);
+    for kind in crate::tab::kinds(&wish) {
+        site.allow(&crate::sites::origin(page), kind);
     }
     site.grab(id, wish);
 }

@@ -46,6 +46,16 @@ fn open(vm: &mut Vm, c: Call) -> Res {
             rate: number(vm, c, 5).clamp(1.0, 60.0) as u32,
         })
     };
+    begin(vm, Wanted { sound, picture, place: None })
+}
+
+/// `(whether it has to be exact)`: the place of the computer, again and again.
+fn place(vm: &mut Vm, c: Call) -> Res {
+    let exact = vm.arg(c, 0).truthy();
+    begin(vm, Wanted { sound: None, picture: None, place: Some(exact) })
+}
+
+fn begin(vm: &mut Vm, wanted: Wanted) -> Res {
     let w = world(vm);
     let Some(host) = HOST.get().filter(|_| w.grabs.len() < MOST) else { return Ok(Value::Null) };
     let (id, inbox, pictures) = (next_id(), Mutex::new(w.inbox.clone()), Arc::new(AtomicUsize::new(0)));
@@ -63,7 +73,7 @@ fn open(vm: &mut Vm, c: Call) -> Res {
         }
         let _ = inbox.lock().unwrap_or_else(PoisonError::into_inner).send(Msg::Grab(id, Box::new(e)));
     };
-    let Some(open) = host(&w.url, Wanted { sound, picture }, Arc::new(tell)) else { return Ok(Value::Null) };
+    let Some(open) = host(&w.url, wanted, Arc::new(tell)) else { return Ok(Value::Null) };
     w.grabs.insert(id, Grab { open, pictures });
     let number = next_id();
     w.sounds.cables.insert(number, cable);
@@ -93,6 +103,7 @@ fn devices(vm: &mut Vm, _: Call) -> Res {
             Kind::Microphone => "audioinput",
             Kind::Camera => "videoinput",
             Kind::Speaker => "audiooutput",
+            Kind::Place => "geolocation",
         };
         out.extend([text_value(kind), text_value(&d.id), text_value(&d.name)]);
     }
@@ -122,6 +133,7 @@ pub(super) fn happened(vm: &mut Vm, id: u64, e: Event) {
             Event::Picture(w, h, data) => {
                 ("picture", vec![buffer(vm, data), Value::Num(w.into()), Value::Num(h.into())])
             }
+            Event::Place(p) => ("place", vec![text_value(&p)]),
             Event::Ended(picture) => ("ended", vec![Value::Bool(picture)]),
             Event::Sound(_) => return,
         };
@@ -132,4 +144,5 @@ pub(super) fn happened(vm: &mut Vm, id: u64, e: Event) {
     });
 }
 
-pub const NATIVES: &[(&str, u32, Native)] = &[("grab", 9, open), ("grabStop", 3, stop), ("grabDevices", 0, devices)];
+pub const NATIVES: &[(&str, u32, Native)] =
+    &[("grab", 9, open), ("grabPlace", 1, place), ("grabStop", 3, stop), ("grabDevices", 0, devices)];

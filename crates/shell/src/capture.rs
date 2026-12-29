@@ -118,6 +118,13 @@ pub fn open(site: &Weak<Site>, id: u64, wish: Wanted) -> Running {
         let site = site.clone();
         spawn("camera", move || look(&site, id, &eye, &told, &on));
     }
+    if let Some(exact) = wish.place {
+        let on = Arc::new(AtomicBool::new(true));
+        running.picture = Some(on.clone());
+        let site = site.clone();
+        spawn("place", move || locate(&site, id, exact, &on));
+        return running;
+    }
     let site = site.clone();
     spawn("devices", move || {
         let (mut sound, mut picture, mut why) = (None, None, None);
@@ -143,6 +150,31 @@ pub fn open(site: &Weak<Site>, id: u64, wish: Wanted) -> Running {
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().name(name.into()).stack_size(1 << 20).spawn(f);
+}
+
+fn locate(site: &Weak<Site>, id: u64, exact: bool, on: &AtomicBool) {
+    let mut finder = if pretends() { None } else { Some(os::finder(exact)) };
+    while on.load(Ordering::Relaxed) {
+        let found = match &mut finder {
+            None => Ok("47.4979,19.0402,20,,,,".to_string()),
+            Some(Ok(f)) => f(),
+            Some(Err(why)) => Err(*why),
+        };
+        let Some(site) = site.upgrade() else { return };
+        match found {
+            Ok(p) => site.send(ToSite::Grab { id, event: Held::Place(p) }),
+            Err(why) => {
+                site.release(id);
+                return site.refuse(id, why);
+            }
+        }
+        drop(site);
+        for _ in 0..30 {
+            if on.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
 }
 
 type Told = Sender<Result<(bool, String), Why>>;

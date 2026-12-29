@@ -196,7 +196,7 @@ wire!(
         Stop(p),
     }
 );
-wire!(struct Devices { sound, picture });
+wire!(struct Devices { sound, picture, place });
 wire!(struct Eye { device, screen, width, height, rate });
 wire!(struct Ear { device, no_echo, no_noise, even });
 
@@ -208,6 +208,7 @@ pub enum Held {
     Sound(Blob),
     Picture(u32, u32, Blob),
     Ended(bool),
+    Place(String),
 }
 wire!(
     enum Held {
@@ -216,6 +217,7 @@ wire!(
         Sound(b),
         Picture(w, h, b),
         Ended(p),
+        Place(p),
     }
 );
 

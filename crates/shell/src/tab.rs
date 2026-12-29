@@ -4,7 +4,7 @@ use crate::freeze::{self, Kept};
 use crate::proto::{Look, TabInput, ToSite};
 use crate::sites::Site;
 use crate::wire::Blob;
-use fastshark_engine::capture::{Wanted, Why};
+use fastshark_engine::capture::{Kind, Wanted, Why};
 use fastshark_engine::script::{DialogKind, History, Past, Saved};
 use fastshark_engine::session::TextField;
 use fastshark_engine::{Navigation, Url};
@@ -76,13 +76,22 @@ pub struct Asked {
     pub windows: Vec<String>,
 }
 
+/// What the user allows with that. For the screen it is a question each time.
+pub fn kinds(w: &Wanted) -> Vec<Kind> {
+    let is_screen = w.picture.as_ref().is_some_and(|p| p.screen);
+    let all = [
+        (w.sound.is_some() && !is_screen, Kind::Microphone),
+        (w.picture.is_some() && !is_screen, Kind::Camera),
+        (w.place.is_some(), Kind::Place),
+    ];
+    all.into_iter().filter(|a| a.0).map(|a| a.1).collect()
+}
+
 impl Asked {
     /// The user has said yes.
     pub fn allow(&mut self) {
-        for (wanted, picture) in [(self.wish.sound.is_some(), false), (self.wish.picture.is_some(), true)] {
-            if wanted && !self.wish.picture.as_ref().is_some_and(|p| p.screen) {
-                self.site.allow(&self.origin, picture);
-            }
+        for kind in kinds(&self.wish) {
+            self.site.allow(&self.origin, kind);
         }
         let mut wish = self.wish.clone();
         if let Some(p) = wish.picture.as_mut().filter(|p| p.screen) {

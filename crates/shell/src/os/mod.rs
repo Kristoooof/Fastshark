@@ -16,6 +16,8 @@ mod eyes;
 #[cfg(windows)]
 mod film;
 #[cfg(windows)]
+mod place;
+#[cfg(windows)]
 mod voice;
 #[cfg(all(windows, test))]
 pub use voice::quiet_mouth;
@@ -74,6 +76,19 @@ pub fn window(eye: &Eye) -> Result<Box<dyn Camera>, Why> {
     #[cfg(not(windows))]
     {
         let _ = eye;
+        Err(Why::Missing)
+    }
+}
+
+/// Says where the computer is, each time it is asked; see `Event::Place`.
+pub type Finder = Box<dyn FnMut() -> Result<String, Why>>;
+
+pub fn finder(exact: bool) -> Result<Finder, Why> {
+    #[cfg(windows)]
+    return place::finder(exact);
+    #[cfg(not(windows))]
+    {
+        let _ = exact;
         Err(Why::Missing)
     }
 }

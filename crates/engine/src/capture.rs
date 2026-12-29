@@ -1,4 +1,4 @@
-//! Microphones, cameras and the screen. A page only gets what the user has
+//! Microphones, cameras, the screen, and where the computer is. A page only gets what the user has
 //! allowed, and somebody else opens the devices.
 
 use crate::media::sound::Frame;
@@ -10,6 +10,8 @@ pub enum Kind {
     Microphone,
     Camera,
     Speaker,
+    /// No device: whether the page may know the place.
+    Place,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +49,8 @@ pub struct Eye {
 pub struct Wanted {
     pub sound: Option<Ear>,
     pub picture: Option<Eye>,
+    /// Where the computer is, and whether that has to be exact.
+    pub place: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +69,9 @@ pub enum Event {
         picture: Option<String>,
     },
     Refused(Why),
+    /// Latitude, longitude, how exact that is, height, how exact that is,
+    /// direction and speed, with commas; nothing where it is not known.
+    Place(String),
     /// Left and right, 48000 times a second.
     Sound(Vec<Frame>),
     /// Brightness and both colours one after the other, as in `Planes`.
