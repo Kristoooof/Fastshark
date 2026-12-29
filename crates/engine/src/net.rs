@@ -558,13 +558,36 @@ impl Net {
                 }
                 let name = file_name(&header("content-disposition"), &url);
                 let total = res.content_length();
+                // Only what surely is the same file can go on later.
+                let (tag, date) = (header("etag"), header("last-modified"));
+                let mark = if tag.is_empty() || tag.starts_with("W/") { date } else { tag };
+                let can = post.is_none() && total.is_some() && status == 200 && !mark.is_empty();
+                let again = (can && header("accept-ranges") != "none").then(|| {
+                    let mut more = res.headers().clone();
+                    more.clear();
+                    let cookies = self.cookies.header(&url, from).unwrap_or_default();
+                    let referrer = r.referrer.and_then(|f| referer(f, &url, Default::default())).unwrap_or_default();
+                    for (name, value) in [
+                        ("user-agent", user_agent_for(&url)),
+                        ("cookie", cookies),
+                        ("referer", referrer),
+                        ("if-range", mark),
+                    ] {
+                        if let Ok(v) = HeaderValue::from_bytes(value.as_bytes()).map_err(|_| ())
+                            && !value.is_empty()
+                        {
+                            more.insert(HeaderName::from_static(name), v);
+                        }
+                    }
+                    resuming(transport, url.clone(), more)
+                });
                 let body = Body {
                     response: res,
                     brake: Brake::default(),
                     handle: transport.runtime.handle().clone(),
                     rest: Default::default(),
                 };
-                return Err(Error::Download(self.downloads.start(url, &name, total, body)?));
+                return Err(Error::Download(self.downloads.start(url, &name, total, body, again)?));
             }
             let body = Body {
                 response: res,
@@ -689,6 +712,22 @@ impl Net {
         // Timers are created with the request, so that has to happen inside.
         t.runtime.block_on(async { request.headers(headers).send().await }).map_err(|e| explain(&e))
     }
+}
+
+/// Asks for the rest of a file, as long as it is still the same.
+fn resuming(t: &Transport, url: Url, headers: HeaderMap) -> crate::downloads::Again {
+    let (client, handle) = (t.client.clone(), t.runtime.handle().clone());
+    crate::downloads::Again::new(move |from| {
+        let request = client.get(url.clone()).headers(headers.clone()).header("range", format!("bytes={from}-"));
+        let response = handle.block_on(async { request.send().await }).map_err(|e| explain(&e))?;
+        let range = header_of(response.headers(), "content-range");
+        let is_rest = response.status() == 206 && range.starts_with(&format!("bytes {from}-"));
+        if !is_rest && response.status() != 200 {
+            return Err(format!("a kiszolgáló válasza: {}", response.status()));
+        }
+        let body = Body { response, brake: Brake::default(), handle: handle.clone(), rest: Default::default() };
+        Ok((Box::new(body), is_rest))
+    })
 }
 
 /// What a server learns about where a request comes from: `Sec-Fetch-Site`.

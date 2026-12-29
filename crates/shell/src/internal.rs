@@ -88,6 +88,8 @@ pub fn fetch(
                 let find = |d: &Arc<Download>| d.id.to_string() == v;
                 match (engine.net.downloads.list().into_iter().find(find), k.as_ref()) {
                     (Some(d), "cancel") => d.cancel.store(true, Ordering::Relaxed),
+                    (Some(d), "pause") => d.pause.store(true, Ordering::Relaxed),
+                    (Some(d), "resume") => engine.net.downloads.resume(d.id),
                     (Some(d), "show") => show_in_folder(&d.path),
                     _ => {}
                 }
@@ -208,6 +210,9 @@ pub fn progress(d: &Download) -> String {
     let done = size(d.done.load(Ordering::Relaxed));
     match (d.result(), d.total) {
         (Some(Ok(())), _) => format!("Kész, {done}"),
+        (Some(Err(_)), Some(t)) if d.can_resume() && d.pause.load(Ordering::Relaxed) => {
+            format!("Szünetel, {done} / {}", size(t))
+        }
         (Some(Err(why)), _) => format!("Nem sikerült: {why}"),
         (None, Some(t)) => format!("{done} / {}", size(t)),
         (None, None) => done,
@@ -234,7 +239,14 @@ fn downloads_page(engine: &Engine) -> String {
     for d in list.iter().rev() {
         let id = d.id.to_string();
         let link = match d.result() {
-            None => format!("<a href=\"{}\">Megszakítás</a>", command("downloads", "cancel", &id)),
+            None => {
+                let pause = format!("<a href=\"{}\">Szünet</a> · ", command("downloads", "pause", &id));
+                let pause = if d.can_pause() { pause } else { String::new() };
+                format!("{pause}<a href=\"{}\">Megszakítás</a>", command("downloads", "cancel", &id))
+            }
+            Some(Err(_)) if d.can_resume() => {
+                format!("<a href=\"{}\">Folytatás</a>", command("downloads", "resume", &id))
+            }
             Some(Ok(())) => format!("<a href=\"{}\">Megnyitás mappában</a>", command("downloads", "show", &id)),
             Some(Err(_)) => format!("<a href=\"{}\">Újra</a>", escape(d.url.as_str())),
         };

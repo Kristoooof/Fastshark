@@ -763,8 +763,7 @@ Többhasábos szöveg, függőleges írás, `subgrid`, 3D-s `transform`, `::firs
 `accent-color`, változtatható betűk, automatikus elválasztás, görgetéshez kötött animáció ✔, horgonyzás ✔.
 **Feltétel:** mindegyikhez tartozik próbaoldal, amely 1%-on belül egyezik a Chromiummal.
 
-### 15. Hétköznapi használat I.: űrlapok és lapok – nagyrészt kész (0.12.0)
-Hátravan: folytatható letöltés.
+### 15. Hétköznapi használat I.: űrlapok és lapok ✔ (0.12.0; letöltés: 0.20.0)
 
 Rendes lenyíló lista, kijelölés egérrel a mezőkben, fájlfeltöltés, dátum- és színválasztó, jobb gombos menü, lapok húzása, a legutóbbi
 lapok visszaállítása, HTTP-jelszóablak, folytatható letöltés.
@@ -778,6 +777,14 @@ Hátravan: az árnyékfában (shadow DOM) lévő szerkesztők, húzás egérrel,
 
 ### 16. Hétköznapi használat II.: ami egy böngészőtől elvárható – elkezdve (0.19.0)
 **Előzmények** ✔ (`history.rs`, Ctrl+H): kereshető, egyenként és egyben törölhető, legfeljebb 5000 oldal, csak a gépen; a címsor ezekből ajánl.
+
+**Beállítások** ✔ (0.20.0; `prefs.rs`, Ctrl+,): kereső, induláskori lapok, háttérlapok fagyasztása, előzmények. **Letöltés** (`downloads.rs`): ha megszakad,
+magától folytatja (`Range` és `If-Range`, tehát csak ugyanazt a fájlt), szüneteltethető; a böngésző bezárása után nem folytatható.
+
+**Felugró ablakok** ✔ (0.20.0): a `window.open` egy új lapot nyit és egy ablakot ad vissza: üzenetek mindkét irányban, `closed`, `close`, `focus`, cím
+(azonos eredetnél olvasható is), név szerinti célzás. A lapok közti ismeretséget a böngésző tartja (`frames.rs`: `Popup`), és csak ismerősök
+üzenhetnek; a `Cross-Origin-Opener-Policy: same-origin` megszünteti. Hátravan: azonos eredetű ablak dokumentumának és függvényeinek közvetlen elérése
+(minden lap külön szálon, külön memóriában fut), a `document.write` üres ablakba, a méret és a hely.
 
 Reklám- és követésszűrő, jelszavak titkosított mentése, előzmények keresése, nyomtatás PDF-be, önfrissítés, beállítások oldala. A
 szűrő a memórián és a sebességen is sokat segít, mert amit nem tölt le, azt nem is futtatja.
@@ -803,14 +810,14 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 
 **YouTube:** a videók kb. egy perc után leállhatnak; az eltérő böngészőnév javítása (0.12.4) nem volt elég, az ok nem biztos (9/l).
 
-**Megjelenítés:** nincs `border-image`, `scroll-snap`, függőleges írás és 3D-s átalakítás; az SVG-képekben a szöveg nem látszik. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
+**Megjelenítés:** nincs függőleges írás és 3D-s átalakítás; az SVG-képekben a szöveg nem látszik. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
 
 **Videó és hang:** hardveres dekóder nélküli gépen 4K-s és 60 képes 1440p-s filmet nem kér a YouTube-tól. Nincs
 hangeszköz-választás és másolásvédett tartalom. A képernyőt lejátszás közben csak Windowson tartja ébren.
 
-**Kezelés:** a letöltés nem folytatható megszakadás után; külön elindított második ablak nem menti a sütiket.
+**Kezelés:** a letöltés a böngésző újraindítása után nem folytatható; külön elindított második ablak nem menti a sütiket.
 
 **Szkriptek:** a WebGL lassú és csak 1-es, nincs WebGPU, WebRTC, `transferControlToOffscreen`, WasmGC, és a
-`window.open` nem ad vissza ablakot; más webhelyről engedéllyel (`crossorigin`) kért kép is lezárja a rajzvásznat; az `Intl`
+felugró ablak dokumentuma nem érhető el közvetlenül; más webhelyről engedéllyel (`crossorigin`) kért kép is lezárja a rajzvásznat; az `Intl`
 csak angolul és magyarul pontos. A nagyon nagy (10 MB feletti) WebAssembly-programok lassan
 indulnak: kell egy gyors első fordítási fokozat.

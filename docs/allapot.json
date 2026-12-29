@@ -1,6 +1,6 @@
 {
   "most": 15,
-  "dolog": "0.19.0: szerkeszthető oldalrészek, kép a képben, előzmények; utána a többi hiányzó felület",
+  "dolog": "0.20.0: felugró ablakok, beállítások, folytatható letöltés; utána reklám- és követésszűrő, jelszavak, a többi CSS",
   "lepesek": [
     {
       "nev": "Alap",
@@ -65,7 +65,7 @@
     {
       "nev": "Videó IV.: hang és kényelem",
       "suly": 6,
-      "kesz": 82
+      "kesz": 86
     },
     {
       "nev": "CSS I.",
@@ -80,12 +80,12 @@
     {
       "nev": "Hétköznapi használat I.",
       "suly": 7,
-      "kesz": 96
+      "kesz": 100
     },
     {
       "nev": "Hétköznapi használat II.",
       "suly": 7,
-      "kesz": 20
+      "kesz": 38
     }
   ]
 }

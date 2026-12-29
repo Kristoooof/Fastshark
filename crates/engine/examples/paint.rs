@@ -41,6 +41,7 @@ fn view(engine: &Arc<Engine>, address: &str, time: Duration) -> Result<View, Str
         files: Default::default(),
         kept: None,
         around: None,
+        opener: None,
     };
     let sink = move |o| drop(tx.lock().expect("sink").send(o));
     let script = script::start(engine.clone(), page, setup, Arc::new(sink)).ok_or("no thread")?;
