@@ -7,6 +7,7 @@
 
 use crate::film::{self, Desk};
 use crate::frames::Arrival;
+use crate::gpu;
 use crate::os;
 use crate::proto::{
     Answer, Call, FileJob, Hello, Kind, Open, Report, Served, SocketAction, SocketEvent, TabInput, ToBrowser, ToSite,
@@ -119,6 +120,7 @@ pub struct Site {
     /// Tabs that somebody looks at.
     seen: Mutex<HashSet<u64>>,
     films: OnceLock<Arc<Desk>>,
+    gl: OnceLock<Arc<gpu::Desk>>,
 }
 
 impl Site {
@@ -161,7 +163,9 @@ impl Site {
 
     /// The processes that help with films, and who does the work there.
     pub fn film(&self) -> Vec<(u32, String)> {
-        self.films.get().map(|f| f.at_work()).unwrap_or_default()
+        let mut all = self.films.get().map(|f| f.at_work()).unwrap_or_default();
+        all.extend(self.gl.get().and_then(|g| g.at_work()));
+        all
     }
 
     pub fn tab(&self, tab: u64, input: TabInput) {
@@ -377,6 +381,7 @@ impl Sites {
             patient: self.settings.patient,
             screen: fastshark_engine::page::screen(),
             films: self.has_films(),
+            gl: gpu::is_on(),
             dark: fastshark_engine::css::color::prefers_dark(),
         })));
         let site = Arc::new(Site {
@@ -394,6 +399,7 @@ impl Sites {
             queued,
             seen: Mutex::default(),
             films: OnceLock::new(),
+            gl: OnceLock::new(),
         });
         let ear = Ear {
             currents: Currents::default(),
@@ -410,6 +416,7 @@ impl Sites {
             isolated: self.settings.isolate,
             patient: self.settings.patient,
             films: self.has_films(),
+            gl: gpu::is_on(),
         };
         std::thread::Builder::new().name("site-in".into()).stack_size(1 << 20).spawn(move || ear.listen(from))?;
         Ok(site)
@@ -551,6 +558,7 @@ struct Ear {
     /// Each tab has its own process.
     isolated: bool,
     films: bool,
+    gl: bool,
 }
 
 impl Ear {
@@ -571,6 +579,8 @@ impl Ear {
                 ToBrowser::Speech { id, action } => self.speech(&site, id, action),
                 ToBrowser::Film { id, action } if self.films => self.film(&site).act(id, action),
                 ToBrowser::Film { .. } => {}
+                ToBrowser::Gl { id, action } if self.gl => self.gl(&site).act(id, action),
+                ToBrowser::Gl { .. } => {}
                 ToBrowser::Took { id, bytes } => {
                     let current = lock(&self.currents).get(&id).cloned();
                     match (current, bytes) {
@@ -801,6 +811,23 @@ impl Ear {
         if let Some(l) = all.get(&id) {
             l.act(act);
         }
+    }
+
+    fn gl<'s>(&self, site: &'s Arc<Site>) -> &'s Arc<gpu::Desk> {
+        site.gl.get_or_init(|| {
+            let (one, other) = (Arc::downgrade(site), Arc::downgrade(site));
+            let say = move |id, event| {
+                if let Some(s) = one.upgrade() {
+                    s.send(ToSite::Gl { id, event });
+                }
+            };
+            let share = move |m: &os::Memory, say: &mut dyn FnMut(u64)| {
+                if let Some(s) = other.upgrade() {
+                    s.share(m, say);
+                }
+            };
+            gpu::Desk::new(Box::new(say), Box::new(share))
+        })
     }
 
     fn film<'s>(&self, site: &'s Arc<Site>) -> &'s Arc<Desk> {

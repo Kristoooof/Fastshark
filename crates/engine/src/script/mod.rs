@@ -8,6 +8,7 @@ mod codecs;
 mod computed;
 mod database;
 pub mod frames;
+mod gl;
 pub mod habits;
 mod host;
 mod interfaces;
@@ -472,6 +473,8 @@ const SETTING_UP: (Duration, u32) = (Duration::from_secs(5), 5);
 pub(crate) enum Msg {
     Input(Input),
     Stop,
+    /// A context has something new.
+    Gl(u64),
     Script {
         ticket: u64,
         result: load::Loaded,
@@ -720,6 +723,8 @@ pub(crate) struct World {
     /// Pictures outside of the page, which scripts load ahead.
     loose_images: Vec<NodeId>,
     canvases: HashMap<NodeId, crate::canvas::Canvas>,
+    /// WebGL on them.
+    contexts: HashMap<u64, gl::Context>,
     films: HashMap<NodeId, media::Film>,
     sounds: sound::Sounds,
     /// Styles inside of what is not shown, and the styles they belong to.
@@ -973,6 +978,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         loading_images: 0,
         loose_images: Vec::new(),
         canvases: HashMap::default(),
+        contexts: HashMap::default(),
         films: HashMap::default(),
         sounds: Default::default(),
         trying: false,
@@ -1958,7 +1964,7 @@ impl World {
     }
 
     fn needs_frame(&self) -> bool {
-        if self.worker || self.ended {
+        if self.worker || self.ended || self.is_ahead() {
             return false;
         }
         self.visible && (self.wants_frame || self.changed || self.sheets_changed || !self.shown)
@@ -2107,6 +2113,7 @@ fn violated(vm: &mut Vm) {
 /// Reports promises that failed without anybody caring.
 fn settle(vm: &mut Vm) {
     violated(vm);
+    world(vm).send_drawings();
     if vm.rejected.is_empty() || world(vm).ended {
         return;
     }
@@ -2362,6 +2369,7 @@ fn receive(vm: &mut Vm, m: Msg) {
                 report(vm, e);
             }
         }),
+        Msg::Gl(n) => gl::arrived(vm, n),
         Msg::Socket(id, e) => host::socket_event(vm, id, e),
         Msg::Speech(e) => host::speech_event(vm, e),
         Msg::Quantum(node, piece, answer) => {

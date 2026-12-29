@@ -11,6 +11,7 @@ mod film;
 mod frames;
 mod freeze;
 mod glide;
+mod gpu;
 mod headless;
 mod history;
 mod internal;
@@ -213,6 +214,9 @@ fn main() -> ExitCode {
     }
     if is_for(os::Role::Film) {
         return film::main();
+    }
+    if is_for(os::Role::Gpu(0)) {
+        return gpu::main();
     }
     #[cfg(windows)]
     // SAFETY: plain system call without pointers. It fails harmlessly when the

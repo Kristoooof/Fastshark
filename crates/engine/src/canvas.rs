@@ -422,6 +422,14 @@ impl Canvas {
         Some(Arc::make_mut(&mut self.bitmap))
     }
 
+    /// Somebody else has drawn all of it.
+    pub fn set(&mut self, b: Arc<Bitmap>) {
+        if (b.width, b.height) == self.size {
+            self.bitmap = b;
+            self.changed = true;
+        }
+    }
+
     /// The current pixels, if anything was drawn.
     pub fn picture(&self) -> Option<&Arc<Bitmap>> {
         (self.bitmap.width > 0).then_some(&self.bitmap)

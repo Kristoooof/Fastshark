@@ -496,6 +496,7 @@ impl World {
         self.films.clear();
         self.sounds = Default::default();
         self.canvases.clear();
+        self.contexts.clear();
         self.kept = Default::default();
         self.engine.services.leave(&self.engine, self.number, &self.url);
         self.visible = false;

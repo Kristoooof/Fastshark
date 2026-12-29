@@ -972,12 +972,17 @@ fn screen(vm: &mut Vm, _: Call) -> Res {
 /// The part of the prelude that hardly any page needs.
 fn webgl(vm: &mut Vm, _: Call) -> Res {
     static CODE: OnceLock<Option<Arc<Code>>> = OnceLock::new();
+    kit(vm, "webgl", include_str!("webgl.js"), &CODE)
+}
+
+/// Runs such a part, which is only compiled once.
+pub fn kit(vm: &mut Vm, name: &str, text: &str, code: &OnceLock<Option<Arc<Code>>>) -> Res {
     let compile = || {
-        let source = Source::platform("webgl", include_str!("webgl.js"));
+        let source = Source::platform(name, text);
         let code = parser::parse(&source.text, false).and_then(|p| compiler::compile(&p, source.clone()));
-        code.map_err(|e| eprintln!("webgl.js, line {}: {}", source.place(e.pos).0, e.message)).ok()
+        code.map_err(|e| eprintln!("{name}.js, line {}: {}", source.place(e.pos).0, e.message)).ok()
     };
-    match CODE.get_or_init(compile) {
+    match code.get_or_init(compile) {
         Some(code) => vm.run_code(code),
         None => NOTHING,
     }
@@ -2575,6 +2580,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
     ];
     vm.methods(o, all);
     vm.methods(o, super::canvas::NATIVES);
+    vm.methods(o, super::gl::NATIVES);
     vm.methods(o, super::codecs::NATIVES);
     vm.methods(o, super::motion::NATIVES);
     vm.methods(o, super::worker::NATIVES);

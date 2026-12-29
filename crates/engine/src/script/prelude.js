@@ -1425,15 +1425,16 @@ const fileOf = (c, type, quality) => {
   if (r === null) throw new DOMException("Failed to export the canvas: Tainted canvases may not be exported.", 'SecurityError');
   return r ? { type: r[0], bytes: r[1] } : null;
 };
+const HAS_GL = $.hasGl();
 const contextOf = (c, node, kind, options) => {
   kind = String(kind); const old = c[CACHE] && c[CACHE].context;
   if (kind === 'bitmaprenderer') return old ? old instanceof ImageBitmapRenderingContext ? old : null : cached(c, 'context', () => { $.canvas(node); return new ImageBitmapRenderingContext(S, { c, node }); });
   if (old instanceof ImageBitmapRenderingContext) return null;
-  const solid = /^(experimental-)?webgl$/.test(kind);
-  if (kind !== '2d' && !solid || old && !old.flush2d === solid) return null;
+  const second = kind === 'webgl2' && HAS_GL, solid = second || /^(experimental-)?webgl$/.test(kind);
+  if (kind !== '2d' && !solid || old && !old.flush2d === solid || old && solid && (HAS_GL && old instanceof webgl('WebGL2RenderingContext')) !== second) return null;
   // Without a graphics card it is slow, which some pages would rather not have.
-  if (solid && !old && options && options.failIfMajorPerformanceCaveat) return null;
-  if (solid) return cached(c, 'context', () => { $.canvas(node); return webgl('make')(c, node, options); });
+  if (solid && !old && !HAS_GL && options && options.failIfMajorPerformanceCaveat) return null;
+  if (solid) { if (old) return old; $.canvas(node); const g = webgl(second ? 'make2' : 'make')(c, node, options); return g && cached(c, 'context', () => g); }
   return cached(c, 'context', () => { $.canvas(node); return new (c instanceof OffscreenCanvas ? OffscreenCanvasRenderingContext2D : CanvasRenderingContext2D)(S, c, node, options); });
 };
 const ImageBitmapRenderingContext = sealed('ImageBitmapRenderingContext', ''); getters(ImageBitmapRenderingContext.prototype, { canvas() { return this[S].c; } });
@@ -6160,7 +6161,8 @@ if (!$.worker) {
 // ---- Drawings with depth ----
 
 eventClass('WebGLContextEvent', Event, { statusMessage: '' });
-const webgl = onDemand(() => $.webgl()({ $, S, hidden, sealed, getters, constants, tagged, illegal, need, sizeOf, doc, WebGLContextEvent }), ['WebGLRenderingContext', ...'Object Buffer Framebuffer Program Renderbuffer Shader Texture UniformLocation ActiveInfo ShaderPrecisionFormat'.split(' ').map(n => 'WebGL' + n)]);
+const softGl = K => $.webgl()({ $, S, hidden, sealed, getters, constants, tagged, illegal, need, sizeOf, doc, WebGLContextEvent, K });
+const webgl = onDemand(() => HAS_GL ? $.glKit()({ $, S, hidden, sealed, getters, constants, tagged, illegal, need, sizeOf, nodeOf, doc, WebGLContextEvent, soft: K => softGl(K).make }) : softGl(null), ['WebGLRenderingContext', ...('Object Buffer Framebuffer Program Renderbuffer Shader Texture UniformLocation ActiveInfo ShaderPrecisionFormat' + (HAS_GL ? ' Query Sampler Sync TransformFeedback VertexArrayObject' : '')).split(' ').map(n => 'WebGL' + n), ...HAS_GL ? ['WebGL2RenderingContext'] : []]);
 
 // ---- Films and sound taken apart ----
 

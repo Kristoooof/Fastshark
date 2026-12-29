@@ -39,16 +39,13 @@ macro_rules! numbers {
 }
 numbers!(u8, u16, u32, u64, i16, i32, i64, f32);
 
-impl<T: Wire + Copy + Default, const N: usize> Wire for [T; N] {
+impl<T: Wire, const N: usize> Wire for [T; N] {
     fn put(&self, o: &mut Vec<u8>) {
         self.iter().for_each(|v| v.put(o));
     }
     fn take(i: &mut In) -> Option<Self> {
-        let mut out = [T::default(); N];
-        for v in &mut out {
-            *v = T::take(i)?;
-        }
-        Some(out)
+        let all: Option<Vec<T>> = (0..N).map(|_| T::take(i)).collect();
+        all?.try_into().ok()
     }
 }
 

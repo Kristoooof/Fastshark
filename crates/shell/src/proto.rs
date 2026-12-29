@@ -5,6 +5,7 @@
 //! decides by what it knows itself, not by what the process claims.
 
 use crate::film;
+use crate::gpu;
 use crate::wire;
 use crate::wire::Blob;
 use fastshark_engine::net::{Answered, CacheMode, Credentials, Manner, Post, Redirect, ReferrerPolicy};
@@ -21,6 +22,10 @@ use std::sync::Arc;
 /// From the browser to the process of a site.
 #[derive(Debug)]
 pub enum ToSite {
+    Gl {
+        id: u64,
+        event: gpu::Event,
+    },
     Film {
         id: u64,
         event: film::Event,
@@ -113,6 +118,7 @@ pub enum ToSite {
 }
 
 wire!(enum ToSite {
+    Gl { id, event },
     Film { id, event },
     Hello(h), Buffer { tab, id, width, height, handle }, NoBuffer { tab }, Port { port, parcel }, Sound { rate, handle }, Open(o), Early { tab, url, content_type, start }, Cancel { tab }, Tab { tab, input },
     Close { tab }, Reply { id, answer }, Socket { id, event }, Speech { id, event }, Report { id }, Serve { id, url }, Ping, Cookies, Cleared, Screen(size), Dark(yes), Pads(all), Crash, TryEscape { file, address, other },
@@ -197,10 +203,12 @@ pub struct Hello {
     pub screen: Option<(f32, f32)>,
     /// The graphics card may help with films.
     pub films: bool,
+    /// Pages may draw with it.
+    pub gl: bool,
     /// The user likes dark pages.
     pub dark: bool,
 }
-wire!(struct Hello { language, zone, fonts, console, patient, screen, films, dark });
+wire!(struct Hello { language, zone, fonts, console, patient, screen, films, gl, dark });
 wire!(struct Installed { path, index, families, name, style, weight, stretch, monospaced });
 
 /// A document for a tab.
@@ -414,6 +422,11 @@ pub type Corners = ((i32, i32), (i32, i32));
 /// From the process of a site to the browser.
 #[derive(Debug)]
 pub enum ToBrowser {
+    /// A page draws with the graphics card. Without an action it is over.
+    Gl {
+        id: u64,
+        action: Option<gpu::Action>,
+    },
     /// It wants to know about game controllers.
     Pads,
     Rumble {
@@ -499,6 +512,7 @@ pub enum ToBrowser {
 }
 
 wire!(enum ToBrowser {
+    Gl { id, action },
     Film { id, action },
     Frame { tab, doc, buffer, half, changed, holes, clear }, Port { port, parcel }, Look { tab, doc, look }, Event { tab, doc, event }, Call { id, call },
     Took { id, bytes }, Report { id, report }, Served { id, page }, Socket { id, action }, Speech { id, action }, Pong, Pads, Rumble { pad, time, strong, weak }, Sound(on), Confined(yes), Escaped(l), Broken(why),

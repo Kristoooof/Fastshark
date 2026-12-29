@@ -397,7 +397,7 @@ const fn mitigations(role: Role) -> u64 {
                 | (3 << 36) // no code made at runtime by threads that did not ask
                 | (ON << 44) // only libraries that Microsoft has signed
         }
-        Role::Film | Role::Maker(_) => all,
+        Role::Film | Role::Maker(_) | Role::Gpu(_) => all,
     }
 }
 
@@ -406,7 +406,7 @@ pub fn spawn(program: &Path, role: Role) -> Result<(Child, Reader, Writer)> {
     // and the browser the user.
     let token = match role {
         Role::Maker(3) => return spawn_as(program, role, None),
-        Role::Maker(n @ 1..) => limited_token(n == 1),
+        Role::Maker(n @ 1..) | Role::Gpu(n @ 1..) => limited_token(n == 1),
         _ => powerless_token(),
     };
     let confined = token.and_then(|t| spawn_as(program, role, Some(&t)));

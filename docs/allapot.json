@@ -1,6 +1,6 @@
 {
   "most": 18,
-  "dolog": "0.21.0: ritkább CSS, a lapok biztonsági szabályai, játékvezérlő; utána a hiányzó nagy felületek (WebGL2, WebRTC)",
+  "dolog": "WebGL 2 a videokártyával, utána a maradék 16 CSS-tulajdonság",
   "lepesek": [
     {
       "nev": "Alap",
@@ -90,7 +90,12 @@
     {
       "nev": "Webes felületek a maradékból",
       "suly": 9,
-      "kesz": 12
+      "kesz": 20
+    },
+    {
+      "nev": "A maradék CSS",
+      "suly": 3,
+      "kesz": 0
     }
   ]
 }

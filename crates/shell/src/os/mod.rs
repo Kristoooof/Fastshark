@@ -86,6 +86,9 @@ pub enum Role {
     /// without any form. 0 is as strong as the others, 3 is only there to
     /// look for mistakes.
     Maker(u8),
+    /// Draws with the graphics card for one site. The walls are as for the
+    /// makers.
+    Gpu(u8),
 }
 
 impl Role {
@@ -94,6 +97,7 @@ impl Role {
         match self {
             Role::Site => "--site-process",
             Role::Film | Role::Maker(_) => "--film-process",
+            Role::Gpu(_) => "--gpu-process",
         }
     }
 }

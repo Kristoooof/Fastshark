@@ -6,6 +6,7 @@ use crate::film;
 use crate::frames::SMALL;
 use crate::freeze;
 use crate::glide::{self, Glide};
+use crate::gpu;
 use crate::os;
 use crate::proto::{
     self, Answer, Call, Cursor, FileJob, Framed, Frozen, Given, Hello, Hole, Kind, Look, Mail, Open, Report, Served,
@@ -19,6 +20,7 @@ use fastshark_engine::depot::{Depot, FileAnswer, FileCall};
 use fastshark_engine::dom::{Document, NodeId};
 use fastshark_engine::flat::outward;
 use fastshark_engine::frame::{Shot, Shown, Surface};
+use fastshark_engine::gl;
 use fastshark_engine::layout::changes::{difference, place_of, scrolled};
 use fastshark_engine::layout::{Scrolls, image_source, left_of};
 use fastshark_engine::media::file::Piece;
@@ -80,6 +82,8 @@ struct Client {
     speakers: Mutex<HashMap<u64, speech::Tell>>,
     /// Films that the graphics card helps with, and how much memory each has.
     films: Mutex<HashMap<u64, (Sender<film::Heard>, usize)>>,
+    /// Pages that draw with it.
+    drawers: Mutex<HashMap<u64, Sender<gpu::Heard>>>,
     cookies: Mutex<Cookies>,
     /// What pages have stored, for good and by tab.
     stored: Mutex<HashMap<Option<u64>, Arc<Mirror>>>,
@@ -160,6 +164,43 @@ impl Client {
             client.send(&ToBrowser::Film { id, action });
         };
         (Box::new(send), rx)
+    }
+
+    fn drawn(&self, id: u64, e: gpu::Event) {
+        // On some systems it has to be taken, whoever wants it.
+        let h = match e {
+            gpu::Event::Room { handle, size } => gpu::Heard::Room(gpu::room(handle, size), size),
+            e => gpu::Heard::Event(e),
+        };
+        if let Some(d) = self.drawers.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
+            let _ = d.send(h);
+        }
+    }
+
+    /// A context for WebGL, for `gl::HOST`.
+    fn draw(self: &Arc<Self>, second: bool, given: gl::Given, size: (u32, u32), tell: gl::Tell) -> Option<gl::Send> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = channel();
+        let line = self.clone();
+        let free = move |s| line.send(&ToBrowser::Gl { id, action: Some(gpu::Action::Free(s)) });
+        let work = move || gpu::listen(&rx, &tell, &free);
+        std::thread::Builder::new().name("gl".into()).stack_size(256 << 10).spawn(work).ok()?;
+        self.drawers.lock().unwrap_or_else(PoisonError::into_inner).insert(id, tx);
+        let send = move |c: &Client, action| c.send(&ToBrowser::Gl { id, action });
+        send(self, Some(gpu::Action::Open { second, given, width: size.0, height: size.1 }));
+        /// Tells the browser when nobody wants it any more.
+        struct Open(Arc<Client>, u64);
+        impl Drop for Open {
+            fn drop(&mut self) {
+                self.0.drawers.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.1);
+                self.0.send(&ToBrowser::Gl { id: self.1, action: None });
+            }
+        }
+        let open = Open(self.clone(), id);
+        Some(Box::new(move |w| {
+            send(&open.0, Some(gpu::action(w)));
+            true
+        }))
     }
 
     fn film(self: &Arc<Self>, kind: Codec, size: (u32, u32)) -> Option<Box<dyn hard::Machine>> {
@@ -646,6 +687,7 @@ pub fn main() -> ExitCode {
         sockets: Mutex::default(),
         speakers: Mutex::default(),
         films: Mutex::default(),
+        drawers: Mutex::default(),
         cookies: Mutex::default(),
         stored: Mutex::default(),
         speaker: Speakers::default(),
@@ -660,6 +702,10 @@ pub fn main() -> ExitCode {
         let _ = hard::MACHINES.set(Box::new(move |kind, size| line.film(kind, size)));
         let line = client.clone();
         let _ = hard::CODERS.set(Box::new(move |wish| line.film_maker(wish)));
+    }
+    if hello.gl {
+        let line = client.clone();
+        let _ = gl::HOST.set(Box::new(move |second, given, size, tell| line.draw(second, given, size, tell)));
     }
     let line = client.clone();
     let before = std::panic::take_hook();
@@ -692,6 +738,9 @@ pub fn main() -> ExitCode {
             // Elsewhere memory has to be taken in the order in which it came.
             Ok(ToSite::Film { id, event }) if cfg!(windows) || !matches!(event, film::Event::Ready { .. }) => {
                 client.filmed(id, event);
+            }
+            Ok(ToSite::Gl { id, event }) if cfg!(windows) || !matches!(event, gpu::Event::Room { .. }) => {
+                client.drawn(id, event);
             }
             Ok(ToSite::Cookies) => client.cookies_changed(),
             Ok(ToSite::Screen(size)) => fastshark_engine::page::set_screen(size),
@@ -922,6 +971,7 @@ impl Site {
                 self.tabs.values_mut().for_each(|t| t.tell(Input::Scheme));
             }
             ToSite::Film { id, event } => self.client.filmed(id, event),
+            ToSite::Gl { id, event } => self.client.drawn(id, event),
             ToSite::Hello(_)
             | ToSite::Reply { .. }
             | ToSite::Socket { .. }

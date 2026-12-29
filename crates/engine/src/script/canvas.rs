@@ -244,7 +244,7 @@ fn draw_image(vm: &mut Vm, c: Call) -> Res {
 
 /// The pixels of an `<img>` or `<canvas>`, its size, and whether another site
 /// has made it.
-fn picture(w: &mut World, id: NodeId) -> Option<(Arc<Bitmap>, (f64, f64), bool)> {
+pub(super) fn picture(w: &mut World, id: NodeId) -> Option<(Arc<Bitmap>, (f64, f64), bool)> {
     if let Some(c) = w.canvases.get(&id) {
         let b = c.picture()?.clone();
         let size = (b.width.into(), b.height.into());
