@@ -4,7 +4,6 @@
 use crate::media::codec::AudioDecoder;
 use crate::media::encode::AudioEncoder;
 use crate::media::graph::{Cable, Tap};
-use crate::media::sound::Frame;
 use crate::media::{Codec, Colors, Sample, Track};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -28,9 +27,8 @@ pub struct Ear {
     /// When which frame is played.
     clock: Option<(Instant, u64)>,
     delay: Duration,
-    /// The next frame, and the last ones that were played.
+    /// The next frame.
     next: u64,
-    last: Vec<Frame>,
     /// How early packets are at least, since when.
     early: (Duration, Option<Instant>),
     /// How loud it is, and how much was made up because nothing came.
@@ -56,7 +54,6 @@ impl Ear {
             clock: None,
             delay: SHORTEST,
             next: 0,
-            last: Vec::new(),
             early: (LONGEST, None),
             level: 0.0,
             played: 0,
@@ -116,7 +113,7 @@ impl Ear {
             let Some((frame, data)) = self.waiting.pop_first() else { return };
             let gap = frame.saturating_sub(self.next);
             if (1..=u64::from(RATE) / 8).contains(&gap) {
-                self.conceal(gap as usize);
+                self.conceal(gap as usize, &data);
             }
             let s = Sample { track: 1, dts: 0, pts: 0, duration: 0, key: true, data: data.to_vec().into() };
             let sound = self.decoder.decode(&s).map(|s| s.samples).unwrap_or_default();
@@ -128,26 +125,14 @@ impl Ear {
             self.level = (sum / sound.len() as f32 / 2.0).sqrt().min(1.0);
             self.played += sound.len() as u64;
             self.cable.push(&sound);
-            self.last = sound;
         }
     }
 
-    /// Goes on with what was heard last, but quieter and quieter.
-    fn conceal(&mut self, count: usize) {
+    /// Something in place of what was lost before `next`.
+    fn conceal(&mut self, count: usize, next: &[u8]) {
         self.concealed += count as u64;
-        let n = self.last.len();
-        let made: Vec<Frame> = (0..count)
-            .map(|i| {
-                let k = 1.0 - i as f32 / 960.0;
-                // Back and forth, so that nothing jumps.
-                let at = if n == 0 {
-                    None
-                } else {
-                    Some(n - 1 - if (i / n).is_multiple_of(2) { i % n } else { n - 1 - i % n })
-                };
-                at.filter(|_| k > 0.0).map_or([0.0; 2], |at| self.last[at].map(|v| v * k))
-            })
-            .collect();
+        let mut made = self.decoder.make_up(next, count).unwrap_or_default();
+        made.resize(count, [0.0; 2]);
         self.cable.push(&made);
     }
 }
@@ -213,6 +198,7 @@ impl Mouth {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::sound::Frame;
 
     fn tone(from: usize) -> Vec<Frame> {
         (from..from + 960).map(|i| [(i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5; 2]).collect()

@@ -416,6 +416,16 @@ impl AudioDecoder {
         }
     }
 
+    /// Up to `frames` of what was lost, by what came before and by `next`, the
+    /// packet behind it, which may have a rough copy.
+    pub fn make_up(&mut self, next: &[u8], frames: usize) -> Result<Vec<super::sound::Frame>, Broken> {
+        let Sounds::Opus(d, out) = &mut self.inner else { return Err(Broken) };
+        careful(|| {
+            let n = d.decode_fec(next, frames.min(OPUS_FRAMES), out).map_err(|_| Broken)?;
+            Ok(out.get(..n * 2).ok_or(Broken)?.as_chunks::<2>().0.to_vec())
+        })
+    }
+
     pub fn decode(&mut self, s: &Sample) -> Result<Sound, Broken> {
         careful(|| match &mut self.inner {
             Sounds::Aac(d) => {

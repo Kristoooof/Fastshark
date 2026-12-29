@@ -183,6 +183,8 @@ pub struct Part {
     pub packets: u64,
     pub bytes: u64,
     pub lost: u64,
+    /// The first and the last packet, and how many of them came.
+    span: Option<(u64, u64, u64)>,
     pub plis: u64,
     pub nacks: u64,
     pub jitter: f64,
@@ -752,8 +754,12 @@ impl Work {
         }
         for s in streams {
             let mid = Mid::from(s.section.as_str());
-            if d.stream_tx_by_mid(mid, None).is_some_and(|t| *t.ssrc() != s.number) {
-                d.reset_stream_tx(mid, None, s.number.into(), s.again.map(Into::into));
+            // `reset_stream_tx` of `str0m` 0.26 would keep it under its old number:
+            // nobody could ask for lost packets then.
+            let old = d.stream_tx_by_mid(mid, None).map(|t| t.ssrc());
+            if let Some(old) = old.filter(|o| **o != s.number) {
+                d.remove_stream_tx(old);
+                d.declare_stream_tx(s.number.into(), s.again.map(Into::into), mid, None);
             }
         }
         if is_new {
@@ -1079,6 +1085,11 @@ impl Work {
 
     fn media(&mut self, d: str0m::media::MediaData) {
         let section = d.mid.to_string();
+        let (first, last) = (**d.seq_range.start(), **d.seq_range.end());
+        let p = self.count(&section, false);
+        let s = p.span.get_or_insert((first, last, 0));
+        *s = (s.0.min(first), s.1.max(last), s.2 + (last - first + 1));
+        p.lost = (s.1 - s.0 + 1).saturating_sub(s.2);
         let codec = match d.params.spec().codec {
             str0m::format::Codec::Opus => {
                 if !self.began.contains(&section) {
@@ -1209,7 +1220,29 @@ mod tests {
         print: String,
     }
 
+    /// A line that loses one packet out of so many.
+    struct Bad(Box<dyn Ways>, u32, std::cell::Cell<u32>);
+
+    impl Ways for Bad {
+        fn act(&self, a: Act) {
+            // In no regular order, but always the same.
+            let n = self.2.get().wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            self.2.set(n);
+            if self.1 == 0 || !matches!(a, Act::Send(..)) || !(n >> 8).is_multiple_of(self.1) {
+                self.0.act(a);
+            }
+        }
+    }
+
+    thread_local!(static LOSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+
     fn end() -> End {
+        ways::HOST.get_or_init(|| {
+            Box::new(|tell| {
+                let d = Box::new(ways::Direct::new(tell));
+                Some(Box::new(Bad(d, LOSES.get(), 7.into())))
+            })
+        });
         let paper = Paper::new().expect("a certificate");
         let (tx, news) = channel();
         let tx = Mutex::new(tx);
@@ -1242,6 +1275,47 @@ mod tests {
         );
         t + "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:2\r\na=sctp-port:5000\r\n\
              a=max-message-size:262144\r\n"
+    }
+
+    /// What was lost comes again, so that no picture is missing.
+    #[test]
+    fn a_bad_line() {
+        LOSES.set(20);
+        let (a, b) = (end(), end());
+        a.peer.order(Order::Gather(Vec::new(), false));
+        b.peer.order(Order::Gather(Vec::new(), false));
+        let streams = vec![Stream { section: "1".into(), number: 1001, again: Some(1002) }];
+        // As it is when each side tells its numbers.
+        let numbers = "a=mid:1\r\na=ssrc-group:FID 1001 1002\r\na=ssrc:1001 cname:x\r\na=ssrc:1002 cname:x\r\n";
+        let text = says(&a, "passive", true).replace("a=mid:1\r\n", numbers);
+        a.peer.order(Order::Agree { text: says(&b, "active", true), leads: true, streams, creds: a.name.clone() });
+        b.peer.order(Order::Agree { text, leads: false, streams: Vec::new(), creds: b.name.clone() });
+        a.peer.order(Order::Show("1".into(), 96, Some(Codec::Vp8)));
+        let (mut shown, mut pictures, mut since) = (0, 0, None);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(20) && shown < 150 {
+            for (one, other) in [(&a, &b), (&b, &a)] {
+                for h in one.news.try_iter() {
+                    match h {
+                        Happened::Candidate(line, _) => other.peer.order(Order::Candidate(line)),
+                        Happened::Picture(..) => {
+                            pictures += 1;
+                            since.get_or_insert(shown);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if a.peer.is_wanted("1") {
+                let noise =
+                    (0..320 * 240u32).flat_map(|i| [(i.wrapping_mul(2_654_435_761 + shown) >> 24) as u8, 90, 9, 255]);
+                a.peer.show("1", Planes::from_rgba(&noise.collect::<Vec<_>>(), 320, 240).expect("planes"));
+                shown += 1;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let all = shown - since.unwrap_or(shown);
+        assert!(all > 100 && pictures > all * 8 / 10, "{pictures} of {all}");
     }
 
     #[test]
