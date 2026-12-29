@@ -645,7 +645,7 @@ pub(super) fn gradient(g: &Gradient, own: Color) -> String {
     format!("{}{kind}-gradient({})", if g.repeating { "repeating-" } else { "" }, all.join(", "))
 }
 
-pub(super) fn lp(l: &Lp) -> String {
+pub fn lp(l: &Lp) -> String {
     match l {
         Lp::Linear { px: p, pct } if *pct == 0.0 => px(*p),
         Lp::Linear { px: p, pct } if *p == 0.0 => number(*pct) + "%",

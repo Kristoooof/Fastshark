@@ -36,10 +36,10 @@ impl<'a> Ctx<'a> {
                 let (fx, fy) = self.floats.borrow_mut().place(
                     c.style.float == Float::Left,
                     oy + y,
-                    out.frag.w + e.margin_h(),
-                    out.frag.h + e.margin_v(),
+                    (out.frag.w + e.margin_h(), out.frag.h + e.margin_v()),
                     ox,
                     ox + width,
+                    super::float::outside(c, out.frag.w, out.frag.h, &e),
                 );
                 let (dx, dy) = relative_offset(&c.style, width, height);
                 let (x, y) = (fx - ox + e.margin[3] + dx, fy - oy + e.margin[0] + dy);

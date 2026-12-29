@@ -36,6 +36,8 @@ pub enum Item<T = Lp> {
     Track(Track<T>),
     Names(Vec<Arc<str>>),
     Repeat(Count, Vec<Item<T>>),
+    /// The tracks of the grid around.
+    Sub,
 }
 
 pub type Tracks<T = Lp> = Vec<Item<T>>;
@@ -94,7 +96,8 @@ pub fn tracks(w: &[&Cv]) -> Option<Tracks<Calc>> {
     let mut out = Vec::new();
     for c in w {
         match c {
-            Cv::Ident(k) if k == "none" || k == "subgrid" || k == "masonry" => {}
+            Cv::Ident(k) if k == "none" => {}
+            Cv::Ident(k) if k == "subgrid" => out.push(Item::Sub),
             Cv::Bracket(names) => {
                 out.push(Item::Names(words(names).iter().filter_map(|c| c.ident()).map(Into::into).collect()));
             }
@@ -160,6 +163,7 @@ pub fn compute(t: &[Item<Calc>], u: &UnitContext) -> Tracks {
             Item::Track(t) => Item::Track(Track { min: compute_breadth(&t.min, u), max: compute_breadth(&t.max, u) }),
             Item::Names(n) => Item::Names(n.clone()),
             Item::Repeat(c, t) => Item::Repeat(*c, compute(t, u)),
+            Item::Sub => Item::Sub,
         })
         .collect()
 }

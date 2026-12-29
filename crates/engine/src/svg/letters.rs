@@ -2,12 +2,13 @@
 //! no fonts.
 
 use crate::css::property::WhiteSpace;
+use crate::css::shape::Line;
 use crate::css::words::Word;
 use crate::dom::{Document, NodeId};
 use crate::fast::HashMap;
 use crate::style::{ComputedStyle, StyleTree};
 use crate::text::TextBackend;
-use resvg::tiny_skia::{Path, PathSegment, Point, Transform};
+use resvg::tiny_skia::{Path, PathSegment, Transform};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -24,73 +25,6 @@ struct Letter {
     turn: Option<f32>,
     /// The line it stands on, among those of the text.
     line: Option<usize>,
-}
-
-/// A line to write on.
-struct Line {
-    /// Places, and how far they are from the start.
-    points: Vec<(f32, Point)>,
-    start: f32,
-}
-
-impl Line {
-    fn new(path: &Path, start: &str) -> Line {
-        let mut points: Vec<(f32, Point)> = Vec::new();
-        let mut first = Point::zero();
-        let mut add = |p: Point, jumps: bool| {
-            let far = points.last().map_or(0.0, |(d, q)| if jumps { *d } else { d + q.distance(p) });
-            points.push((far, p));
-        };
-        let mut from = Point::zero();
-        for s in path.segments() {
-            let curve = |add: &mut dyn FnMut(Point, bool), at: &dyn Fn(f32) -> Point| {
-                (1..=24).for_each(|i| add(at(i as f32 / 24.0), false));
-            };
-            let mix = |a: Point, b: Point, t: f32| Point::from_xy(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
-            from = match s {
-                PathSegment::MoveTo(p) => {
-                    first = p;
-                    add(p, true);
-                    p
-                }
-                PathSegment::LineTo(p) => {
-                    add(p, false);
-                    p
-                }
-                PathSegment::QuadTo(a, p) => {
-                    curve(&mut add, &|t| mix(mix(from, a, t), mix(a, p, t), t));
-                    p
-                }
-                PathSegment::CubicTo(a, b, p) => {
-                    let half = |a: Point, b: Point, c: Point, t: f32| mix(mix(a, b, t), mix(b, c, t), t);
-                    curve(&mut add, &|t| mix(half(from, a, b, t), half(a, b, p, t), t));
-                    p
-                }
-                PathSegment::Close => {
-                    add(first, false);
-                    first
-                }
-            };
-        }
-        let long = points.last().map_or(0.0, |p| p.0);
-        let start = match start.trim().strip_suffix('%') {
-            Some(p) => p.parse::<f32>().unwrap_or(0.0) / 100.0 * long,
-            None => length(start, 16.0, 0.0).unwrap_or(0.0),
-        };
-        Line { points, start }
-    }
-
-    /// The place so far from the start, and the direction there.
-    fn at(&self, far: f32) -> Option<(Point, f32)> {
-        let i = self.points.partition_point(|p| p.0 < far).max(1);
-        let (a, b) = (self.points.get(i - 1)?, self.points.get(i)?);
-        if far < 0.0 || b.0 <= a.0 {
-            return None;
-        }
-        let t = (far - a.0) / (b.0 - a.0);
-        let (dx, dy) = (b.1.x - a.1.x, b.1.y - a.1.y);
-        Some((Point::from_xy(a.1.x + dx * t, a.1.y + dy * t), dy.atan2(dx).to_degrees()))
-    }
 }
 
 /// `12`, `3px`, `1.5em` or `10%`, in the units of the drawing.
@@ -119,7 +53,8 @@ struct Walk<'a> {
     doc: &'a Document,
     styles: &'a StyleTree,
     letters: Vec<Letter>,
-    lines: Vec<Line>,
+    /// Those to write on, and where that begins.
+    lines: Vec<(Line, f32)>,
     /// For percentages.
     size: (f32, f32),
 }
@@ -168,7 +103,13 @@ impl Walk<'_> {
             Some(t) => path.transform(t)?,
             None => path,
         };
-        self.lines.push(Line::new(&path, doc.attr(id, "startoffset").unwrap_or("0")));
+        let line = Line::new(&path);
+        let start = doc.attr(id, "startoffset").unwrap_or("0").trim();
+        let start = match start.strip_suffix('%') {
+            Some(p) => p.parse::<f32>().unwrap_or(0.0) / 100.0 * line.length(),
+            None => length(start, 16.0, 0.0).unwrap_or(0.0),
+        };
+        self.lines.push((line, start));
         Some(self.lines.len() - 1)
     }
 
@@ -327,8 +268,8 @@ pub fn shapes(
             None if p.turn == 0.0 => Transform::from_translate(p.x, p.y),
             None => Transform::from_translate(p.x, p.y).pre_concat(Transform::from_rotate(p.turn)),
             Some(l) => {
-                let l = &w.lines[l];
-                let Some((at, turn)) = l.at(l.start + p.x + p.width / 2.0) else { continue };
+                let (line, start) = &w.lines[l];
+                let Some((at, turn)) = line.at(start + p.x + p.width / 2.0) else { continue };
                 Transform::from_translate(at.x, at.y)
                     .pre_concat(Transform::from_rotate(turn))
                     .pre_translate(-p.width / 2.0, p.y)

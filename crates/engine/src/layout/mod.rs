@@ -25,6 +25,7 @@ use crate::css::effects;
 use crate::css::property::Display;
 use crate::css::property::{BorderStyle, Clear, Float, ListStyle, Overflow, Pointer, Position, Size};
 use crate::css::selector::Pseudo;
+use crate::css::shape::Around;
 use crate::css::sheet::Viewport;
 use crate::css::values::Lp;
 use crate::css::words::Word as Rule;
@@ -668,6 +669,20 @@ fn hit_flow(
     found
 }
 
+/// The corner and the size of a part of a box, whose size is that with the border.
+pub fn area_of(a: Option<Around>, s: &ComputedStyle, w: f32, h: f32) -> ((f32, f32), (f32, f32)) {
+    let b = match a {
+        None | Some(Around::Border) => [0.0; 4],
+        Some(Around::Margin) => [0, 1, 2, 3].map(|i| -s.margin[i].resolve(Some(0.0)).unwrap_or(0.0)),
+        Some(Around::Padding) => s.borders(),
+        Some(Around::Content) => {
+            let b = s.borders();
+            std::array::from_fn(|i| b[i] + s.padding[i].resolve(0.0))
+        }
+    };
+    ((b[3], b[0]), ((w - b[1] - b[3]).max(0.0), (h - b[0] - b[2]).max(0.0)))
+}
+
 /// How large the corner is where a box is held to change its size.
 pub const GRIP: f32 = 16.0;
 
@@ -844,6 +859,8 @@ struct Ctx<'a> {
     /// Flex and table layout measure boxes repeatedly; without these caches
     /// nested containers would take exponential time.
     outs: RefCell<HashMap<SpaceKey, Out<'a>>>,
+    /// Tracks for the grids inside of others that are being laid out.
+    lent: RefCell<HashMap<usize, grid::BothLent>>,
     intrinsic: RefCell<HashMap<usize, (f32, f32)>>,
     floats: RefCell<Floats>,
     /// Results of the last layout, and which elements they are wrong for.
@@ -1001,6 +1018,7 @@ pub fn layout_again(
     let ctx = Ctx {
         text,
         outs: RefCell::default(),
+        lent: RefCell::default(),
         intrinsic: RefCell::default(),
         floats: RefCell::default(),
         before,

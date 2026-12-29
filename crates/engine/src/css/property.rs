@@ -7,6 +7,7 @@ use super::color::{self, Color};
 use super::effects;
 use super::frame;
 use super::grid;
+use super::shape::{self, Clip};
 use super::syntax::{Cv, parse_values, split_commas, trim, words};
 use super::values::{Calc, Lp, UnitContext, length, number};
 use super::words as small;
@@ -545,7 +546,8 @@ pub enum Property {
     Filters(Arc<[effects::Filter<Calc>]>),
     Transform(Box<effects::TransformPart>),
     Motion(super::motion::MotionPart),
-    ClipPath(Option<Box<effects::Clip<Calc>>>),
+    ClipPath(Option<Box<Clip<Calc>>>),
+    ShapeOutside(Option<Box<Clip<Calc>>>),
     ClipText(bool),
     HideContent(bool),
     Float(Float),
@@ -608,7 +610,7 @@ const GROUPS: &[(&str, &[&str])] = &[
            "border-spacing", "color", "letter-spacing", "text-wrap", "text-align", "text-indent", "text-transform", "white-space",
            "vertical-align", "overflow-wrap", "order", "justify-content", "align-items", "align-self",
            "align-content", "content", "mask-image", "object-fit",
-           "box-shadow", "text-underline-offset", "accent-color", "-webkit-text-fill-color", "text-shadow", "outline", "cursor", "columns", "column-span", "break-before", "break-inside", "appearance", "-webkit-appearance", "container-type", "container-name", "scroll-behavior", "scrollbar-width", "scrollbar-color", "scroll-snap-type", "scroll-snap-align", "overscroll-behavior", "anchor-name", "field-sizing", "border-image", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
+           "box-shadow", "text-underline-offset", "accent-color", "-webkit-text-fill-color", "text-shadow", "outline", "cursor", "columns", "column-span", "break-before", "break-inside", "appearance", "-webkit-appearance", "container-type", "container-name", "scroll-behavior", "scrollbar-width", "scrollbar-color", "scroll-snap-type", "scroll-snap-align", "overscroll-behavior", "anchor-name", "field-sizing", "border-image", "filter", "transform", "clip-path", "shape-outside", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
 ];
 
 /// The names under which `inherit` & co. find what only has another name or is
@@ -1753,16 +1755,16 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             out.push(Property::Word(small::Word::TransformStyle, small::Raw::Text(k?.into())));
             Property::Context(6, deep, deep)
         }
-        "clip-path" | "-webkit-clip-path" => Property::ClipPath(effects::clip_path(&w)?.map(Box::new)),
+        "clip-path" | "-webkit-clip-path" => Property::ClipPath(shape::parse(&w)?.map(Box::new)),
+        "shape-outside" => Property::ShapeOutside(shape::parse(&w)?.map(Box::new)),
+        n if n == "offset" || n.starts_with("offset-") => {
+            let all = effects::road(n, &w)?;
+            out.extend(all.into_iter().map(|p| Property::Transform(Box::new(p))));
+            return Some(());
+        }
         // Only used for hiding text from everything but screen readers.
         "clip" => match first {
-            Cv::Func(n, _) if n == "rect" => {
-                let half = || Calc::Pct(50.0);
-                Property::ClipPath(Some(Box::new(effects::Clip::Inset(
-                    [half(), half(), half(), half()],
-                    Calc::Px(0.0),
-                ))))
-            }
+            Cv::Func(n, _) if n == "rect" => Property::ClipPath(Some(Box::new(Clip::nothing()))),
             _ => Property::ClipPath(None),
         },
         "content-visibility" => Property::HideContent(k? == "hidden"),
@@ -2188,6 +2190,7 @@ impl Property {
             }
             Property::Transform(part) => Arc::make_mut(s.transform.get_or_insert_default()).apply(part, u),
             Property::ClipPath(v) => s.clip_path = v.as_ref().map(|c| Arc::new(c.compute(u))),
+            Property::ShapeOutside(v) => s.shape = v.as_ref().map(|c| Arc::new(c.compute(u))),
             Property::ClipText(v) => s.clip_text = *v,
             Property::HideContent(v) => s.hide_content = *v,
             Property::Float(v) => s.float = *v,

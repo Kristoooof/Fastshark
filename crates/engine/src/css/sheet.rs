@@ -501,7 +501,7 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
     if name.starts_with("--") && name.len() > 2 {
         return true;
     }
-    let is_new = |c: &Cv| c.is("subgrid") || c.is("masonry");
+    let is_new = |c: &Cv| c.is("masonry");
     if value.is_empty() || parse_values(value).iter().any(is_new) {
         return false;
     }

@@ -722,7 +722,7 @@ impl<'a> Ctx<'a> {
             if floats.is_empty() {
                 return (0.0, width);
             }
-            let (l, r) = floats.band(oy + y, strut, ox, ox + width);
+            let (l, r) = floats.text_band(oy + y, strut, ox, ox + width);
             (l - ox, (r - l).max(0.0))
         };
         let float = |f: &'a BoxNode, y: f32, r: &mut Inner<'a>| {
@@ -731,7 +731,8 @@ impl<'a> Ctx<'a> {
             let y = y.max(self.floats.borrow().bottom(f.style.clear) - oy);
             let (w, h) = (out.frag.w + e.margin_h(), out.frag.h + e.margin_v());
             let left = f.style.float == Float::Left;
-            let (fx, fy) = self.floats.borrow_mut().place(left, oy + y, w, h, ox, ox + width);
+            let shape = super::float::outside(f, out.frag.w, out.frag.h, &e);
+            let (fx, fy) = self.floats.borrow_mut().place(left, oy + y, (w, h), ox, ox + width, shape);
             let (dx, dy) = relative_offset(&f.style, width, height);
             let (x, y) = (fx - ox + e.margin[3] + dx, fy - oy + e.margin[0] + dy);
             r.pending.extend(out.pending.iter().map(|p| Pending { x: p.x + x, y: p.y + y, ..*p }));

@@ -2,8 +2,10 @@
 
 use super::background;
 use super::color::{self, Color};
+use super::shape::{Line, Shape};
 use super::syntax::{Cv, split_commas, words};
 use super::values::{Calc, Lp, UnitContext, length, number};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shadow<T = f32> {
@@ -54,6 +56,10 @@ pub enum TransformPart {
     Rotate(Option<Op<Calc>>),
     Scale(Option<Op<Calc>>),
     Origin(Calc, Calc, Calc),
+    Road(Option<Arc<Road>>),
+    Along(Calc),
+    Looks(Looks),
+    Hold(Option<(Calc, Calc)>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +70,12 @@ pub struct Transform {
     scale: Option<Op>,
     origin: (Lp, Lp, Lp),
     has_origin: bool,
+    road: Option<Arc<Road>>,
+    /// How far along the road, and which way it looks.
+    along: Lp,
+    looks: Looks,
+    /// The point that stays on the road, if it is not the origin.
+    hold: Option<(Lp, Lp)>,
 }
 
 impl Transform {
@@ -111,6 +123,22 @@ impl Transform {
     }
 }
 
+/// A line that a box moves along.
+#[derive(Debug, PartialEq)]
+pub struct Road {
+    pub line: Line,
+    /// As the page has written it.
+    pub text: Arc<str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Looks {
+    /// Along the road.
+    pub ahead: bool,
+    /// Turned by so many degrees.
+    pub turn: f32,
+}
+
 impl Default for Transform {
     fn default() -> Self {
         let half = Lp::Linear { px: 0.0, pct: 50.0 };
@@ -121,6 +149,10 @@ impl Default for Transform {
             scale: None,
             origin: (half.clone(), half, Lp::ZERO),
             has_origin: false,
+            road: None,
+            along: Lp::ZERO,
+            looks: Looks { ahead: true, turn: 0.0 },
+            hold: None,
         }
     }
 }
@@ -299,6 +331,10 @@ impl Transform {
             TransformPart::Translate(o) => self.translate = one(o),
             TransformPart::Rotate(o) => self.rotate = one(o),
             TransformPart::Scale(o) => self.scale = one(o),
+            TransformPart::Road(v) => self.road.clone_from(v),
+            TransformPart::Along(v) => self.along = v.compute(u),
+            TransformPart::Looks(v) => self.looks = *v,
+            TransformPart::Hold(v) => self.hold = v.as_ref().map(|(x, y)| (x.compute(u), y.compute(u))),
             TransformPart::Origin(x, y, z) => {
                 self.origin = (x.compute(u), y.compute(u), z.compute(u));
                 self.has_origin = true;
@@ -372,6 +408,7 @@ impl Transform {
             1 => self.translate = maybe(&a.translate, &b.translate)?,
             2 => self.rotate = maybe(&a.rotate, &b.rotate)?,
             3 => self.scale = maybe(&a.scale, &b.scale)?,
+            5 => self.along = len(&a.along, &b.along),
             _ => {
                 let (p, q) = (&a.origin, &b.origin);
                 self.origin = (len(&p.0, &q.0), len(&p.1, &q.1), len(&p.2, &q.2));
@@ -392,6 +429,7 @@ impl Transform {
             1 => self.translate == o.translate,
             2 => self.rotate == o.rotate,
             3 => self.scale == o.scale,
+            5 => self.along == o.along,
             _ => self.origin == o.origin,
         }
     }
@@ -415,7 +453,15 @@ impl Transform {
     /// The same relative to the origin of the transformation.
     pub fn own_space(&self, w: f32, h: f32) -> Space {
         let mut m = STILL;
-        for o in [&self.translate, &self.rotate, &self.scale].into_iter().flatten().chain(&self.list) {
+        let single = [&self.translate, &self.rotate, &self.scale];
+        let steps = single.into_iter().flatten().map(Some).chain([None]).chain(self.list.iter().map(Some));
+        for o in steps {
+            let Some(o) = o else {
+                if let Some(n) = self.on_road(w, h) {
+                    m = multiply3(&m, &n);
+                }
+                continue;
+            };
             let n = match o {
                 Op::Translate(x, y, z) => shift3(x.resolve(w), y.resolve(h), z.resolve(0.0)),
                 Op::Scale(x, y, z) => {
@@ -438,35 +484,39 @@ impl Transform {
         if m.iter().any(|v| !v.is_finite()) { STILL } else { m }
     }
 
+    /// `offset-path`, relative to the origin of the transformation.
+    fn on_road(&self, w: f32, h: f32) -> Option<Space> {
+        let line = &self.road.as_ref()?.line;
+        let (at, way) = line.along(self.along.resolve(line.length()))?;
+        let turn = self.looks.turn + if self.looks.ahead { way } else { 0.0 };
+        let (ox, oy) = (self.origin.0.resolve(w), self.origin.1.resolve(h));
+        let (hx, hy) = self.hold.as_ref().map_or((ox, oy), |(x, y)| (x.resolve(w), y.resolve(h)));
+        let (s, c) = turn.to_radians().sin_cos();
+        let there = multiply3(&shift3(at.x - ox, at.y - oy, 0.0), &affine([c, s, -s, c, 0.0, 0.0]));
+        Some(multiply3(&there, &shift3(ox - hx, oy - hy, 0.0)))
+    }
+
+    /// `offset-path` and the others as text.
+    pub fn road_text(&self, name: &str) -> Option<String> {
+        let lp = crate::script::style::lp;
+        Some(match name {
+            "offset-path" => self.road.as_ref().map_or("none".into(), |r| r.text.to_string()),
+            "offset-distance" => lp(&self.along),
+            "offset-rotate" => {
+                let turn = format!("{}deg", self.looks.turn);
+                if self.looks.ahead { format!("auto {turn}") } else { turn }
+            }
+            "offset-anchor" => self.hold.as_ref().map_or("auto".into(), |(x, y)| format!("{} {}", lp(x), lp(y))),
+            "offset-position" => "normal".into(),
+            _ => return None,
+        })
+    }
+
     /// The numbers of `matrix()` or `matrix3d()`.
     pub fn numbers(&self, w: f32, h: f32) -> Vec<f32> {
         // `translate` and the like are not a part of `transform`.
         let m = Transform { list: self.list.clone(), ..Default::default() }.own_space(w, h);
         if is_flat(&m) { vec![m[0], m[1], m[4], m[5], m[12], m[13]] } else { m.to_vec() }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Clip<T = Lp> {
-    /// Distances from the top, right, bottom and left edge, and a corner radius.
-    Inset([T; 4], T),
-    Circle {
-        radius: Option<T>,
-        center: (T, T),
-    },
-    Polygon(Vec<(T, T)>),
-}
-
-impl Clip<Calc> {
-    pub fn compute(&self, u: &UnitContext) -> Clip {
-        match self {
-            Clip::Inset(s, r) => Clip::Inset(std::array::from_fn(|i| s[i].compute(u)), r.compute(u)),
-            Clip::Circle { radius, center } => Clip::Circle {
-                radius: radius.as_ref().map(|r| r.compute(u)),
-                center: (center.0.compute(u), center.1.compute(u)),
-            },
-            Clip::Polygon(p) => Clip::Polygon(p.iter().map(|(x, y)| (x.compute(u), y.compute(u))).collect()),
-        }
     }
 }
 
@@ -626,35 +676,50 @@ pub fn single(name: &str, w: &[&Cv]) -> Option<TransformPart> {
     })
 }
 
-/// `Some(None)` is `none`.
-pub fn clip_path(w: &[&Cv]) -> Option<Option<Clip<Calc>>> {
-    let Cv::Func(name, args) = w.first()? else { return w[0].is("none").then_some(None) };
-    let a = words(args);
-    let at = a.iter().position(|c| c.is("at"));
-    Some(Some(match name.as_str() {
-        "inset" => {
-            let round = a.iter().position(|c| c.is("round"));
-            let v: Vec<Calc> = a[..round.unwrap_or(a.len())].iter().map(|c| length(c)).collect::<Option<_>>()?;
-            let get = |i: usize| v.get(i).cloned();
-            let t = get(0)?;
-            let r = get(1).unwrap_or(t.clone());
-            let sides = [t.clone(), r.clone(), get(2).unwrap_or(t), get(3).unwrap_or(r)];
-            let radius = round.and_then(|i| length(a.get(i + 1)?)).unwrap_or(Calc::Px(0.0));
-            Clip::Inset(sides, radius)
+/// `offset-path` and what belongs to it.
+pub fn road(name: &str, w: &[&Cv]) -> Option<Vec<TransformPart>> {
+    let path = |c: &Cv| match super::shape::parse(&[c])?? {
+        super::shape::Clip { shape: Shape::Path(_, text, _), .. } => {
+            let line = Line::new(&Shape::Path(false, text.clone(), 1.0).outline(0.0, 0.0)?);
+            Some(Arc::new(Road { line, text: format!("path(\"{text}\")").into() }))
         }
-        "circle" | "ellipse" => Clip::Circle {
-            radius: a[..at.unwrap_or(a.len())].first().and_then(|c| length(c)),
-            center: match at {
-                Some(i) => background::position(&a[i + 1..])?,
-                None => (Calc::Pct(50.0), Calc::Pct(50.0)),
-            },
-        },
-        "polygon" => {
-            let points = split_commas(args).map(words).filter(|p| p.len() == 2);
-            Clip::Polygon(points.map(|p| Some((length(p[0])?, length(p[1])?))).collect::<Option<_>>()?)
+        _ => None,
+    };
+    let looks = |w: &[&Cv]| {
+        let turn = w.iter().find_map(|c| angle(c));
+        let word = |k: &str| w.iter().any(|c| c.is(k));
+        let (ahead, back) = (word("auto"), word("reverse"));
+        let known = usize::from(turn.is_some()) + usize::from(ahead) + usize::from(back);
+        let turn = turn.unwrap_or(0.0) + if back { 180.0 } else { 0.0 };
+        (known == w.len() && known > 0 && !(ahead && back)).then_some(Looks { ahead: ahead || back, turn })
+    };
+    Some(match (name, w) {
+        ("offset-path", [c]) if c.is("none") => vec![TransformPart::Road(None)],
+        ("offset-path", [c]) => vec![TransformPart::Road(Some(path(c)?))],
+        ("offset-distance", [c]) => vec![TransformPart::Along(length(c)?)],
+        ("offset-rotate", w) => vec![TransformPart::Looks(looks(w)?)],
+        ("offset-anchor", [c]) if c.is("auto") => vec![TransformPart::Hold(None)],
+        ("offset-anchor", w) => vec![TransformPart::Hold(Some(background::position(w)?))],
+        // Only shapes without a place of their own ask for one.
+        ("offset-position", [c]) if c.is("normal") || c.is("auto") => Vec::new(),
+        ("offset", w) => {
+            let slash = w.iter().position(|c| **c == Cv::Slash);
+            let (first, hold) = (&w[..slash.unwrap_or(w.len())], slash.map(|i| &w[i + 1..]));
+            let (head, rest) = first.split_first()?;
+            let far = rest.first().and_then(|c| length(c).filter(|_| angle(c).is_none_or(|a| a == 0.0)));
+            let turn = &rest[usize::from(far.is_some())..];
+            vec![
+                TransformPart::Road(if head.is("none") { None } else { Some(path(head)?) }),
+                TransformPart::Along(far.unwrap_or(Calc::Px(0.0))),
+                TransformPart::Looks(if turn.is_empty() { Looks { ahead: true, turn: 0.0 } } else { looks(turn)? }),
+                TransformPart::Hold(match hold {
+                    Some(h) if !matches!(h, [c] if c.is("auto")) => Some(background::position(h)?),
+                    _ => None,
+                }),
+            ]
         }
         _ => return None,
-    }))
+    })
 }
 
 #[cfg(test)]

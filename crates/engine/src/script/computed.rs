@@ -4,10 +4,10 @@
 use super::style::{color, four, gradient, lp, number, px};
 use crate::css::anchor;
 use crate::css::background::{self, Area, Composite, Image, Layers};
-use crate::css::effects::Clip;
 use crate::css::frame::{self, BorderImage};
 use crate::css::grid::{Breadth, Count, Item, Line, Track, Tracks};
 use crate::css::property::{Bidi, BorderStyle, LineHeight, VerticalAlign, WhiteSpace, physical};
+use crate::css::shape::{Around, Clip, Reach, Shape};
 use crate::css::values::Lp;
 use crate::css::words::{self, Word};
 use crate::style::{Columns, ComputedStyle, CounterList, Rare};
@@ -127,6 +127,11 @@ fn parts(s: &ComputedStyle, name: &str, get: &mut dyn FnMut(&str) -> String) -> 
             v.join(" ")
         }
         "marker" => alike(&["marker-start", "marker-mid", "marker-end"], get),
+        "offset" => {
+            let v = all(&["offset-path", "offset-distance", "offset-rotate", "offset-anchor"]);
+            let hold = if v[3] == "auto" { String::new() } else { format!(" / {}", v[3]) };
+            format!("{}{hold}", v[..3].join(" "))
+        }
         "grid-row" => lines(&all(&["grid-row-start", "grid-row-end"])),
         "grid-column" => lines(&all(&["grid-column-start", "grid-column-end"])),
         "grid-area" => lines(&all(&["grid-row-start", "grid-column-start", "grid-row-end", "grid-column-end"])),
@@ -369,6 +374,7 @@ fn tracks(all: &Tracks, none: &str) -> String {
     let one = |i: &Item| match i {
         Item::Track(t) => track(t),
         Item::Names(n) => format!("[{}]", n.join(" ")),
+        Item::Sub => "subgrid".into(),
         Item::Repeat(n, inner) => {
             let n = match n {
                 Count::Times(n) => n.to_string(),
@@ -507,23 +513,38 @@ fn tied(r: &Rare, name: &str) -> Option<String> {
     })
 }
 
-/// The shape that is left of a box.
+/// A shape, and the box it refers to.
 fn clip(c: &Clip) -> String {
-    match c {
-        Clip::Inset(s, r) => {
-            let sides = four([0, 1, 2, 3].map(|i| lp(&s[i])));
-            let round = lp(r);
+    let point = |(x, y): &(Lp, Lp)| format!("{} {}", lp(x), lp(y));
+    let reach = |r: &Reach| match r {
+        Reach::Closest => "closest-side".into(),
+        Reach::Farthest => "farthest-side".into(),
+        Reach::Length(l) => lp(l),
+    };
+    let shape = match &c.shape {
+        Shape::Inset(s, r) => {
+            let (sides, round) = (four(s.each_ref().map(lp)), four(r.each_ref().map(lp)));
             if round == "0px" { format!("inset({sides})") } else { format!("inset({sides} round {round})") }
         }
-        Clip::Circle { radius, center } => {
-            let radius = radius.as_ref().map(|r| lp(r) + " ").unwrap_or_default();
-            format!("circle({radius}at {} {})", lp(&center.0), lp(&center.1))
+        Shape::Circle(Reach::Closest, c) => format!("circle(at {})", point(c)),
+        Shape::Circle(r, c) => format!("circle({} at {})", reach(r), point(c)),
+        Shape::Ellipse([Reach::Closest, Reach::Closest], c) => format!("ellipse(at {})", point(c)),
+        Shape::Ellipse([a, b], c) => format!("ellipse({} {} at {})", reach(a), reach(b), point(c)),
+        Shape::Polygon(odd, p) => {
+            let all = p.iter().map(point).collect::<Vec<_>>().join(", ");
+            format!("polygon({}{all})", if *odd { "evenodd, " } else { "" })
         }
-        Clip::Polygon(p) => {
-            let one = |(x, y): &(Lp, Lp)| format!("{} {}", lp(x), lp(y));
-            format!("polygon({})", p.iter().map(one).collect::<Vec<_>>().join(", "))
-        }
-    }
+        Shape::Path(odd, p, _) => format!("path({}\"{p}\")", if *odd { "evenodd, " } else { "" }),
+        Shape::Whole => String::new(),
+    };
+    let around = match c.around {
+        None => "",
+        Some(Around::Margin) => "margin-box",
+        Some(Around::Border) => "border-box",
+        Some(Around::Padding) => "padding-box",
+        Some(Around::Content) => "content-box",
+    };
+    [shape.as_str(), around].join(" ").trim().into()
 }
 
 /// What only pictures made of lines have, as it was written.
@@ -589,6 +610,11 @@ fn rare(s: &ComputedStyle, name: &str) -> Option<String> {
     let side = |i: usize| s.grid_place.as_ref().map_or("auto".into(), |p| line(&p[i]));
     Some(match name {
         "clip-path" => clip(s.clip_path.as_deref()?),
+        "shape-outside" => s.shape.as_deref().map_or("none".into(), clip),
+        n if n.starts_with("offset-") => {
+            let t = s.transform.as_deref().cloned().unwrap_or_default();
+            return t.road_text(n);
+        }
         "zoom" => number(s.zoom),
         "color-scheme" => s.words.get(Word::Scheme).into(),
         "contain-intrinsic-size" => alike(&["contain-intrinsic-width", "contain-intrinsic-height"], &mut |n| {

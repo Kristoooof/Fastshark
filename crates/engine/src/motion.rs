@@ -9,6 +9,7 @@ use crate::css::effects::{Filter, Shadow, Transform};
 use crate::css::motion::{By, Direction, Easing, Keyframes, Timing, covers};
 use crate::css::property::{LineHeight, Size, parse_declaration};
 use crate::css::selector::Pseudo;
+use crate::css::shape::Clip;
 use crate::css::timeline::{Axis, Edge, Inset};
 use crate::css::values::{Calc, Lp, UnitContext};
 use crate::dom::NodeId;
@@ -240,6 +241,12 @@ fn mix_svg(s: &mut Style, a: &Style, b: &Style, t: f32, name: &'static str) -> b
     smooth
 }
 
+fn mix_shape(a: &Option<Arc<Clip>>, b: &Option<Arc<Clip>>, t: f32) -> Option<Option<Arc<Clip>>> {
+    let (Some(a), Some(b)) = (a, b) else { return None };
+    let shape = a.shape.mix(&b.shape, &|a, b| lp(a, b, t)).filter(|_| a.around == b.around)?;
+    Some(Some(Arc::new(Clip { shape, around: a.around })))
+}
+
 macro_rules! plain {
     ($name:literal, $inherits:literal, $mix:expr, $($path:tt)+) => {
         Field {
@@ -307,6 +314,8 @@ static FIELDS: &[Field] = &[
     Field { name: "rotate", inherits: false, same: same_part::<2>, mix: part::<2> },
     Field { name: "scale", inherits: false, same: same_part::<3>, mix: part::<3> },
     Field { name: "transform-origin", inherits: false, same: same_part::<4>, mix: part::<4> },
+    Field { name: "offset-distance", inherits: false, same: same_part::<5>, mix: part::<5> },
+    plain!("clip-path", false, mix_shape, clip_path),
     plain!("color", true, |a: &Color, b: &Color, t| Some(color(*a, *b, t)), color),
     tint!("background-color", background),
     tint!("border-top-color", border_color[0]),

@@ -10,6 +10,7 @@ pub mod motion;
 pub mod numbers;
 pub mod property;
 pub mod selector;
+pub mod shape;
 pub mod sheet;
 pub mod syntax;
 pub mod timeline;

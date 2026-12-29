@@ -3,15 +3,27 @@
 use super::boxes::BoxNode;
 use super::{Ctx, Edges, Margin};
 use crate::css::property::{Clear, Float};
+use crate::css::shape::Line;
+use crate::css::words::Word;
+use std::rc::Rc;
 
 /// A placed float, in the coordinates of its block formatting context.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Placed {
     left: bool,
     x0: f32,
     x1: f32,
     y0: f32,
     y1: f32,
+    /// What text flows around, with its place and the room to keep.
+    shape: Option<Rc<Outside>>,
+}
+
+/// The line around a float, relative to its margin box.
+pub(super) struct Outside {
+    pub line: Line,
+    pub at: (f32, f32),
+    pub margin: f32,
 }
 
 /// The floats of the innermost formatting context.
@@ -32,6 +44,25 @@ impl Floats {
         (l, r)
     }
 
+    /// The same for text, which goes nearer to round things.
+    pub fn text_band(&self, y: f32, h: f32, x0: f32, x1: f32) -> (f32, f32) {
+        let (mut l, mut r) = (x0, x1);
+        for f in self.0.iter().filter(|f| f.y0 < y + h.max(0.01) && f.y1 > y + 0.001) {
+            let (from, to) = match &f.shape {
+                None => (f.x0, f.x1),
+                Some(s) => {
+                    let (x, top) = (f.x0 + s.at.0, y - f.y0 - s.at.1);
+                    match s.line.extent(top - s.margin, top + h + s.margin) {
+                        Some((a, b)) => ((x + a - s.margin).max(f.x0), (x + b + s.margin).min(f.x1)),
+                        None => continue,
+                    }
+                }
+            };
+            if f.left { l = l.max(to) } else { r = r.min(from) }
+        }
+        (l, r)
+    }
+
     /// Next height below `y` where a float ends.
     pub fn next_edge(&self, y: f32) -> Option<f32> {
         self.0.iter().map(|f| f.y1).filter(|b| *b > y + 0.001).min_by(f32::total_cmp)
@@ -48,7 +79,15 @@ impl Floats {
     }
 
     /// Finds room for a margin box of `w` × `h` at or below `y`.
-    pub fn place(&mut self, left: bool, y: f32, w: f32, h: f32, x0: f32, x1: f32) -> (f32, f32) {
+    pub fn place(
+        &mut self,
+        left: bool,
+        y: f32,
+        (w, h): (f32, f32),
+        x0: f32,
+        x1: f32,
+        shape: Option<Rc<Outside>>,
+    ) -> (f32, f32) {
         // A float never rises above an earlier one.
         let mut y = self.0.iter().map(|f| f.y0).fold(y, f32::max);
         let (l, r) = loop {
@@ -62,9 +101,25 @@ impl Floats {
             }
         };
         let x = if left { l } else { r - w };
-        self.0.push(Placed { left, x0: x, x1: x + w, y0: y, y1: y + h });
+        self.0.push(Placed { left, x0: x, x1: x + w, y0: y, y1: y + h, shape });
         (x, y)
     }
+}
+
+/// The shape of a float of this size, without its margins.
+pub(super) fn outside(b: &BoxNode, w: f32, h: f32, e: &Edges) -> Option<Rc<Outside>> {
+    let s = &b.style;
+    let clip = s.shape.as_ref()?;
+    let (from, (w, h)) = match clip.around {
+        // Without a word about it, the margins count.
+        None | Some(crate::css::shape::Around::Margin) => {
+            ((-e.margin[3], -e.margin[0]), (w + e.margin_h(), h + e.margin_v()))
+        }
+        a => super::area_of(a, s, w, h),
+    };
+    let line = Line::new(&clip.shape.outline(w, h)?);
+    let at = (from.0 + e.margin[3], from.1 + e.margin[0]);
+    Some(Rc::new(Outside { line, at, margin: s.words.px(Word::ShapeMargin) }))
 }
 
 impl<'a> Ctx<'a> {

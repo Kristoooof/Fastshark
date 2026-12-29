@@ -87,6 +87,7 @@ words! {
     VectorEffect = "vector-effect", false, "none", Of("none non-scaling-stroke");
     TransformBox = "transform-box", false, "view-box", Of("view-box fill-box border-box content-box stroke-box");
     RubyPlace = "ruby-position", true, "over", Of("over under");
+    ShapeMargin = "shape-margin", false, "0px", Px;
     ListImage = "-list-image-", true, "none", Is(|_| None);
     ListName = "-list-name-", true, "none", Is(|_| None);
     Quotes = "quotes", true, "auto", Is(quotes);

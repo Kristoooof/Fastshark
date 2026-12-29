@@ -3,13 +3,14 @@
 use crate::css::anchor::{self, Tether};
 use crate::css::background::Layers;
 use crate::css::color::{self, Color};
-use crate::css::effects::{Clip, Filter, Matrix, Shadow, Transform};
+use crate::css::effects::{Filter, Matrix, Shadow, Transform};
 use crate::css::frame::BorderImage;
 use crate::css::grid::Line;
 use crate::css::motion::{Keyframes, Motion};
 use crate::css::numbers::{self, Custom};
 use crate::css::property::*;
 use crate::css::selector::{self, Names, Pseudo, Reach, Selector, has_class};
+use crate::css::shape::Clip;
 use crate::css::sheet::{Rule, Stylesheet, Viewport, parse_declarations};
 use crate::css::syntax::scan_until;
 use crate::css::values::{Lp, UnitContext};
@@ -251,6 +252,8 @@ pub struct ComputedStyle {
     pub transform: Option<Arc<Transform>>,
     pub motion: Option<Arc<Motion>>,
     pub clip_path: Option<Arc<Clip>>,
+    /// What text flows around, instead of the box of a float.
+    pub shape: Option<Arc<Clip>>,
     /// Rules may ask for its width, and for its height if this is true.
     pub container: Option<bool>,
     /// It scrolls slowly when a script asks for it.
@@ -398,6 +401,7 @@ impl ComputedStyle {
                 transform: None,
                 motion: None,
                 clip_path: None,
+                shape: None,
                 container: None,
                 glides: false,
                 plain: false,
@@ -664,6 +668,7 @@ impl ComputedStyle {
             "filter" => copy!(filter),
             "transform" => copy!(transform),
             "clip-path" => copy!(clip_path),
+            "shape-outside" => copy!(shape),
             "container-type" => copy!(container),
             "scroll-behavior" => copy!(glides),
             "container-name" => copy!(container_names),

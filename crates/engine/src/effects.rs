@@ -241,29 +241,39 @@ pub fn scale_alpha(p: u32, k: u32) -> u32 {
     rb | ag
 }
 
-/// Keeps the inside of a polygon, with soft edges.
-pub fn clip_polygon(b: &mut Bitmap, points: &[(f32, f32)]) {
+type Place = (f32, f32);
+
+/// Keeps what lies in some closed lines, with soft edges. `odd`: what is
+/// surrounded twice lies outside.
+pub fn clip_polygon(b: &mut Bitmap, lines: &[Vec<Place>], odd: bool) {
     const SUB: usize = 4;
     let w = b.width as usize;
     let mut cover = vec![0f32; w];
+    // The ends of each piece, the upper one first, and which way it goes.
+    let mut edges: Vec<(Place, Place, i32)> = Vec::new();
+    for l in lines.iter().filter(|l| l.len() > 1) {
+        for (i, a) in l.iter().enumerate() {
+            let c = l[(i + 1) % l.len()];
+            if a.1 != c.1 {
+                edges.push(if a.1 < c.1 { (*a, c, 1) } else { (c, *a, -1) });
+            }
+        }
+    }
+    edges.sort_by(|a, b| a.0.1.total_cmp(&b.0.1));
+    let mut xs: Vec<(f32, i32)> = Vec::new();
     for y in 0..b.height as usize {
         cover.fill(0.0);
+        let below = edges.partition_point(|e| e.0.1 <= y as f32 + 1.0);
         for s in 0..SUB {
             let sy = y as f32 + (s as f32 + 0.5) / SUB as f32;
-            // Crossings with the winding direction of the edge.
-            let mut xs: Vec<(f32, i32)> = Vec::new();
-            for (i, a) in points.iter().enumerate() {
-                let c = points[(i + 1) % points.len()];
-                if (a.1 <= sy) != (c.1 <= sy) {
-                    let x = a.0 + (sy - a.1) / (c.1 - a.1) * (c.0 - a.0);
-                    xs.push((x, if c.1 > a.1 { 1 } else { -1 }));
-                }
-            }
+            xs.clear();
+            let here = edges[..below].iter().filter(|e| e.0.1 <= sy && e.1.1 > sy);
+            xs.extend(here.map(|(a, c, way)| (a.0 + (sy - a.1) / (c.1 - a.1) * (c.0 - a.0), *way)));
             xs.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut winding = 0;
             for p in xs.windows(2) {
                 winding += p[0].1;
-                if winding != 0 {
+                if if odd { winding % 2 != 0 } else { winding != 0 } {
                     let (x0, x1) = (p[0].0.clamp(0.0, w as f32), p[1].0.clamp(0.0, w as f32));
                     for (x, c) in cover.iter_mut().enumerate().take(x1.ceil() as usize).skip(x0 as usize) {
                         *c += ((x1.min(x as f32 + 1.0) - x0.max(x as f32)) / SUB as f32).max(0.0);
@@ -318,9 +328,16 @@ mod tests {
 
     #[test]
     fn polygons() {
-        let mut b = Bitmap { width: 4, height: 4, pixels: vec![0xFFFF_FFFF; 16], opaque: false };
-        clip_polygon(&mut b, &[(1.0, 1.0), (3.0, 1.0), (3.0, 3.0), (1.0, 3.0)]);
-        assert_eq!(b.pixels.iter().filter(|p| **p == 0xFFFF_FFFF).count(), 4);
-        assert_eq!(b.pixels.iter().filter(|p| **p == 0).count(), 12);
+        let square = |a: f32, b: f32| vec![(a, a), (b, a), (b, b), (a, b)];
+        let left = |lines: &[Vec<(f32, f32)>], odd| {
+            let mut b = Bitmap { width: 6, height: 6, pixels: vec![0xFFFF_FFFF; 36], opaque: false };
+            clip_polygon(&mut b, lines, odd);
+            let count = |v| b.pixels.iter().filter(|p| **p == v).count();
+            (count(0xFFFF_FFFF), count(0))
+        };
+        assert_eq!(left(&[square(1.0, 3.0)], false), (4, 32));
+        assert_eq!(left(&[square(1.0, 5.0), square(2.0, 4.0)], false), (16, 20));
+        assert_eq!(left(&[square(1.0, 5.0), square(2.0, 4.0)], true), (12, 24));
+        assert_eq!(left(&[], true), (0, 36));
     }
 }

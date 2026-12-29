@@ -6,9 +6,10 @@
 use crate::crew::Crew;
 use crate::css::background::{self, Composite, Extent, Gradient, Layers, Shape};
 use crate::css::color::Color;
-use crate::css::effects::{self, Clip, Filter, Matrix, Shadow};
+use crate::css::effects::{self, Filter, Matrix, Shadow};
 use crate::css::frame::{self, BorderImage};
 use crate::css::property::{Bars, Blend, BorderStyle, Float, LineStyle, ObjectFit, Position};
+use crate::css::shape::{Clip, Line as Curve, Shape as Basic};
 use crate::css::values::Lp;
 use crate::css::words::{Word, unquoted};
 use crate::dom::NodeId;
@@ -941,43 +942,30 @@ fn premultiplied(rgb: u32, alpha: u32) -> u32 {
     blend(0, rgb, alpha) | alpha << 24
 }
 
-fn clip_layer(b: &mut Bitmap, clip: &Clip, (x, y): (f32, f32), (w, h): (f32, f32), k: f32) {
-    match clip {
-        Clip::Inset(sides, radius) => {
-            let s: [f32; 4] = std::array::from_fn(|i| sides[i].resolve(if i % 2 == 0 { h } else { w }) * k);
-            let r = Rect {
-                x0: (x + s[3]).snap().px(),
-                y0: (y + s[0]).snap().px(),
-                x1: (x + w * k - s[1]).snap().px(),
-                y1: (y + h * k - s[2]).snap().px(),
-            };
-            let radii = [radius.resolve(w) * k; 4];
-            let width = b.width as usize;
-            for (y, row) in b.pixels.chunks_exact_mut(width.max(1)).enumerate() {
-                let (from, to) = whole_span(r, &radii, y as i32);
-                for (x, p) in (0..).zip(row).filter(|(x, _)| *x < from || *x >= to) {
-                    *p = pixels::scale_alpha(*p, (coverage(r, &radii, x, y as i32) * 255.0) as u32);
-                }
+fn clip_layer(b: &mut Bitmap, clip: &Clip, (x, y): (f32, f32), (w, h): (f32, f32), k: f32, s: &ComputedStyle) {
+    let (from, (w, h)) = crate::layout::area_of(clip.around, s, w, h);
+    let (x, y) = (x + from.0 * k, y + from.1 * k);
+    if let Basic::Inset(sides, radii) = &clip.shape {
+        let s: [f32; 4] = std::array::from_fn(|i| sides[i].resolve(if i % 2 == 0 { h } else { w }) * k);
+        let r = Rect {
+            x0: (x + s[3]).snap().px(),
+            y0: (y + s[0]).snap().px(),
+            x1: (x + w * k - s[1]).snap().px(),
+            y1: (y + h * k - s[2]).snap().px(),
+        };
+        let radii = radii.each_ref().map(|r| r.resolve(w) * k);
+        let width = b.width as usize;
+        for (y, row) in b.pixels.chunks_exact_mut(width.max(1)).enumerate() {
+            let (from, to) = whole_span(r, &radii, y as i32);
+            for (x, p) in (0..).zip(row).filter(|(x, _)| *x < from || *x >= to) {
+                *p = pixels::scale_alpha(*p, (coverage(r, &radii, x, y as i32) * 255.0) as u32);
             }
         }
-        Clip::Circle { radius, center } => {
-            let (cx, cy) = (center.0.resolve(w), center.1.resolve(h));
-            let nearest = cx.min(w - cx).min(cy).min(h - cy);
-            let base = ((w * w + h * h) / 2.0).sqrt();
-            let r = radius.as_ref().map_or(nearest, |r| r.resolve(base)) * k;
-            let (cx, cy) = (x + cx * k, y + cy * k);
-            let width = b.width as usize;
-            for (i, p) in b.pixels.iter_mut().enumerate() {
-                let (dx, dy) = ((i % width) as f32 + 0.5 - cx, (i / width) as f32 + 0.5 - cy);
-                let c = (r + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
-                *p = pixels::scale_alpha(*p, (c * 255.0) as u32);
-            }
-        }
-        Clip::Polygon(points) => {
-            let points: Vec<_> = points.iter().map(|(a, b)| (x + a.resolve(w) * k, y + b.resolve(h) * k)).collect();
-            pixels::clip_polygon(b, &points);
-        }
+        return;
     }
+    let line = clip.shape.outline(w, h).map(|p| Curve::new(&p));
+    let parts = line.iter().flat_map(|l| l.parts()).map(|part| part.map(|p| (x + p.x * k, y + p.y * k)).collect());
+    pixels::clip_polygon(b, &parts.collect::<Vec<_>>(), clip.shape.is_odd());
 }
 
 /// Everything a page needs to become pixels.
@@ -1906,7 +1894,7 @@ impl Pass<'_> {
             }
         }
         if let Some(clip) = &s.clip_path {
-            clip_layer(&mut layer, clip, (x, y), (f.w, f.h), k);
+            clip_layer(&mut layer, clip, (x, y), (f.w, f.h), k, s);
         }
         if masks_content(f)
             && let Some(mask) = &s.mask

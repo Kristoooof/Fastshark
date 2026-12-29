@@ -43,6 +43,8 @@ impl Axis {
             match i {
                 Item::Track(t) => a.push(t),
                 Item::Names(n) => a.name(n),
+                // The grid around has not said anything yet.
+                Item::Sub => {}
                 Item::Repeat(count, inner) => {
                     let start = a.tracks.len();
                     let times = match count {
@@ -61,7 +63,7 @@ impl Axis {
                             match i {
                                 Item::Track(t) => a.push(t),
                                 Item::Names(n) => a.name(n),
-                                Item::Repeat(..) => {}
+                                Item::Repeat(..) | Item::Sub => {}
                             }
                         }
                     }
@@ -160,11 +162,57 @@ fn name_areas(areas: &Areas, columns: &mut Axis, rows: &mut Axis) {
 }
 
 /// What an item wants from the tracks it covers.
+/// The gap a grid inside of another one has, which is `around` if it says nothing.
+fn gap_of(b: &BoxNode, sideways: bool, around: f32) -> f32 {
+    let s = &b.style;
+    let own = if sideways { &s.column_gap } else { &s.row_gap };
+    let is_said = s.has_gap || s.row_gap != crate::css::values::Lp::ZERO;
+    if is_said { own.resolve(0.0) } else { around }
+}
+
+/// What a grid inside gets of the tracks, without its own frame.
+/// Its own gap may be another one; the difference belongs to the tracks.
+fn lend(sizes: &[f32], start: usize, span: usize, gap: f32, b: &BoxNode, e: &Edges, sideways: bool) -> Lent {
+    let start = start.min(sizes.len());
+    let mut own: Vec<f32> = sizes[start..(start + span).min(sizes.len())].to_vec();
+    let (before, after) = if sideways {
+        (e.left() + e.margin[3], e.horizontal() + e.margin_h() - e.left() - e.margin[3])
+    } else {
+        (e.top() + e.margin[0], e.vertical() + e.margin_v() - e.top() - e.margin[0])
+    };
+    let own_gap = gap_of(b, sideways, gap);
+    let (more, last) = ((gap - own_gap) / 2.0, own.len().saturating_sub(1));
+    for (i, t) in own.iter_mut().enumerate() {
+        *t = (*t + if i > 0 { more } else { 0.0 } + if i < last { more } else { 0.0 }).max(0.0);
+    }
+    if let Some(f) = own.first_mut() {
+        *f = (*f - before).max(0.0);
+    }
+    if let Some(l) = own.last_mut() {
+        *l = (*l - after).max(0.0);
+    }
+    Lent { sizes: own.into_iter().map(Some).collect(), gap: own_gap }
+}
+
 struct Want {
     start: usize,
     span: usize,
     min: f32,
     max: f32,
+}
+
+impl Want {
+    /// The same for the grid around, in which these tracks start at `from`.
+    /// `sides`: the frame before the first and after the last one.
+    /// `wider`: by how much the gap there is wider.
+    fn inside(mut self, from: usize, count: usize, sides: (f32, f32), wider: f32) -> Want {
+        let first = if self.start == 0 { sides.0 } else { -wider / 2.0 };
+        let last = if self.start + self.span >= count { sides.1 } else { -wider / 2.0 };
+        let more = first + last;
+        (self.min, self.max) = (self.min + more, self.max + more);
+        self.start += from;
+        self
+    }
 }
 
 /// The track sizing algorithm. `available` is `None` while measuring, then
@@ -289,6 +337,46 @@ fn offsets(sizes: &[f32], gap: f32, align: Align, available: Option<f32>, collap
     (out, total)
 }
 
+/// Tracks that a grid gets from the one around it, and the gap between them.
+#[derive(Clone, Default)]
+pub(super) struct Lent {
+    sizes: Vec<Option<f32>>,
+    gap: f32,
+}
+
+/// By column and by row, for those that take them over.
+pub(super) type BothLent = [Option<Lent>; 2];
+
+/// Whether a box uses the columns and rows of the grid around it.
+fn takes_over(b: &BoxNode) -> [bool; 2] {
+    let of = |l: &Tracks| l.contains(&Item::Sub);
+    match (&b.kind, b.style.grid.as_deref()) {
+        (BoxKind::Grid(_), Some(g)) => [of(&g.columns), of(&g.rows)],
+        _ => [false; 2],
+    }
+}
+
+/// The columns of a grid are known, and what its rows need.
+struct Halfway<'a> {
+    rows: Axis,
+    placed: Vec<Placed<'a>>,
+    xs: Vec<f32>,
+    widths: Vec<f32>,
+    row_wants: Vec<Want>,
+    gaps: (f32, f32),
+}
+
+/// `(start, size)` of some tracks in a row.
+fn area(starts: &[f32], sizes: &[f32], start: usize, span: usize) -> (f32, f32) {
+    let last = (start + span).min(sizes.len()).max(1) - 1;
+    let start = start.min(last);
+    (starts[start], starts[last] + sizes[last] - starts[start])
+}
+
+fn stretches(a: Align) -> bool {
+    matches!(a, Align::Normal | Align::Stretch)
+}
+
 impl<'a> Ctx<'a> {
     fn place(
         &self,
@@ -296,6 +384,7 @@ impl<'a> Ctx<'a> {
         items: &'a [Arc<BoxNode>],
         width: Option<f32>,
         height: Option<f32>,
+        lent: &BothLent,
     ) -> (Axis, Axis, Vec<Placed<'a>>) {
         let s = &b.style;
         let grid = s.grid.as_deref();
@@ -303,6 +392,12 @@ impl<'a> Ctx<'a> {
         let gaps = (s.column_gap.resolve(width.unwrap_or(0.0)), s.row_gap.resolve(height.unwrap_or(0.0)));
         let mut columns = Axis::new(grid.map_or(&none, |g| &g.columns), width, gaps.0);
         let mut rows = Axis::new(grid.map_or(&none, |g| &g.rows), height, gaps.1);
+        for (axis, lent) in [&mut columns, &mut rows].into_iter().zip(lent) {
+            let Some(l) = lent else { continue };
+            let fixed = |v: f32| Breadth::Len(crate::css::values::Lp::Linear { px: v, pct: 0.0 });
+            let one = |v: &Option<f32>| v.map_or(Track::AUTO, |v| Track { min: fixed(v), max: fixed(v) });
+            axis.tracks = l.sizes.iter().map(one).collect();
+        }
         if let Some(g) = grid {
             name_areas(&g.areas, &mut columns, &mut rows);
         }
@@ -414,25 +509,120 @@ impl<'a> Ctx<'a> {
         (columns, rows, placed)
     }
 
-    fn column_wants(&self, placed: &[Placed<'a>]) -> Vec<Want> {
+    fn column_wants(&self, placed: &[Placed<'a>], gap: f32) -> Vec<Want> {
         placed
             .iter()
-            .map(|p| {
+            .flat_map(|p| {
+                if let (true, BoxKind::Grid(items)) = (takes_over(p.b)[0], &p.b.kind) {
+                    // What is inside has its own wishes for each of the columns.
+                    let own = gap_of(p.b, true, gap);
+                    let lent = [Some(Lent { sizes: vec![None; p.columns], gap: own }), None];
+                    let inner = self.place(p.b, items, None, None, &lent).2;
+                    let e = Edges::new(&p.b.style, 0.0);
+                    let sides = (e.left() + e.margin[3], e.horizontal() + e.margin_h() - e.left() - e.margin[3]);
+                    let all = self.column_wants(&inner, own);
+                    return all.into_iter().map(|w| w.inside(p.column, p.columns, sides, gap - own)).collect();
+                }
                 let (min, max) = self.intrinsic(p.b);
                 // Scrollable items may be squeezed to nothing.
                 let min = if p.b.style.is_scroll_box() && p.b.style.width.is_auto() { 0.0 } else { min };
-                Want { start: p.column, span: p.columns, min, max }
+                vec![Want { start: p.column, span: p.columns, min, max }]
             })
             .collect()
     }
 
     pub(super) fn grid_intrinsic(&self, b: &'a BoxNode, items: &'a [Arc<BoxNode>]) -> (f32, f32) {
-        let (columns, _, placed) = self.place(b, items, None, None);
+        let (columns, _, placed) = self.place(b, items, None, None, &Default::default());
         let gap = b.style.column_gap.resolve(0.0);
-        let wants = self.column_wants(&placed);
+        let wants = self.column_wants(&placed, gap);
         let gaps = gap * columns.tracks.len().saturating_sub(1) as f32;
         let total = |max| size_tracks(&columns.tracks, &wants, None, gap, false, max).iter().sum::<f32>() + gaps;
         (total(false), total(true))
+    }
+
+    /// The first half of the work, after which the widths are known.
+    fn halfway(
+        &self,
+        b: &'a BoxNode,
+        items: &'a [Arc<BoxNode>],
+        width: f32,
+        height: Option<f32>,
+        lent: &BothLent,
+    ) -> Halfway<'a> {
+        let s = &b.style;
+        let (columns, rows, placed) = self.place(b, items, Some(width), height, lent);
+        let gap_x = lent[0].as_ref().map_or_else(|| s.column_gap.resolve(width), |l| l.gap);
+        let gap_y = lent[1].as_ref().map_or_else(|| s.row_gap.resolve(height.unwrap_or(0.0)), |l| l.gap);
+        // Empty `auto-fit` tracks disappear together with their gap.
+        let collapsed: Vec<bool> = (0..columns.tracks.len())
+            .map(|i| columns.fit.contains(&i) && !placed.iter().any(|p| (p.column..p.column + p.columns).contains(&i)))
+            .collect();
+        let shown = collapsed.iter().filter(|c| !**c).count();
+        let zero =
+            Track { min: Breadth::Len(crate::css::values::Lp::ZERO), max: Breadth::Len(crate::css::values::Lp::ZERO) };
+        let tracks: Vec<Track> =
+            columns.tracks.iter().zip(&collapsed).map(|(t, c)| if *c { zero.clone() } else { t.clone() }).collect();
+        let hidden_gaps = gap_x * (collapsed.len() - shown) as f32;
+        let wants = self.column_wants(&placed, gap_x);
+        let grows = lent[0].is_none() && stretches(s.justify_content);
+        let widths = size_tracks(&tracks, &wants, Some(width + hidden_gaps), gap_x, grows, false);
+        let spread = if lent[0].is_some() { Align::Start } else { s.justify_content };
+        let (xs, _) = offsets(&widths, gap_x, spread, Some(width), &collapsed);
+
+        // Heights follow from laying the items out in their columns.
+        let mut row_wants = Vec::with_capacity(placed.len());
+        for p in &placed {
+            let (_, w) = area(&xs, &widths, p.column, p.columns);
+            if let (true, BoxKind::Grid(items)) = (takes_over(p.b)[1], &p.b.kind) {
+                let e = Edges::new(&p.b.style, w);
+                let inner_w = (w - e.margin_h() - e.horizontal()).max(0.0);
+                let columns = takes_over(p.b)[0].then(|| lend(&widths, p.column, p.columns, gap_x, p.b, &e, true));
+                let own = gap_of(p.b, false, gap_y);
+                let lent = [columns, Some(Lent { sizes: vec![None; p.rows], gap: own })];
+                let inner = self.halfway(p.b, items, inner_w, None, &lent);
+                let sides = (e.top() + e.margin[0], e.vertical() + e.margin_v() - e.top() - e.margin[0]);
+                row_wants.extend(inner.row_wants.into_iter().map(|w| w.inside(p.row, p.rows, sides, gap_y - own)));
+                continue;
+            }
+            let columns = takes_over(p.b)[0].then(|| {
+                let e = Edges::new(&p.b.style, w);
+                lend(&widths, p.column, p.columns, gap_x, p.b, &e, true)
+            });
+            let out = self.lending(p.b, self.space_in(b, p.b, w, None), [columns, None]);
+            let h = out.frag.h + Edges::new(&p.b.style, w).margin_v();
+            let min = if p.b.style.is_scroll_box() && p.b.style.height.is_auto() && p.rows > 1 { 0.0 } else { h };
+            row_wants.push(Want { start: p.row, span: p.rows, min, max: h });
+        }
+        Halfway { rows, placed, xs, widths, row_wants, gaps: (gap_x, gap_y) }
+    }
+
+    /// Lays out an item that may take over some of the tracks.
+    fn lending(&self, b: &'a BoxNode, space: Space, lent: BothLent) -> super::Out<'a> {
+        if lent.iter().all(Option::is_none) {
+            return self.layout(b, space);
+        }
+        let key = b as *const BoxNode as usize;
+        self.lent.borrow_mut().insert(key, lent);
+        let outer = self.floats.take();
+        let out = self.layout_uncached(b, space);
+        self.floats.replace(outer);
+        self.lent.borrow_mut().remove(&key);
+        out
+    }
+
+    fn justify(b: &BoxNode, i: &BoxNode) -> Align {
+        if i.style.justify_self == Align::Auto { b.style.justify_items } else { i.style.justify_self }
+    }
+
+    fn space_in(&self, b: &BoxNode, i: &'a BoxNode, w: f32, h: Option<f32>) -> Space {
+        let e = Edges::new(&i.style, w);
+        let auto_margin = i.style.margin[1].is_auto() || i.style.margin[3].is_auto();
+        let mut space = Space { shrink: true, alone: true, ..Space::new(w, h) };
+        let grows = stretches(Self::justify(b, i)) || takes_over(i)[0];
+        if grows && i.style.width.is_auto() && !auto_margin && !matches!(i.kind, BoxKind::Image { .. }) {
+            space.forced_w = Some(self.clamp_width(i, w - e.margin_h(), w, &e));
+        }
+        space
     }
 
     pub(super) fn grid(
@@ -444,54 +634,13 @@ impl<'a> Ctx<'a> {
         min_height: f32,
     ) -> Inner<'a> {
         let s = &b.style;
-        let (columns, rows, placed) = self.place(b, items, Some(width), height);
-        let gap_x = s.column_gap.resolve(width);
-        let gap_y = s.row_gap.resolve(height.unwrap_or(0.0));
+        let lent = self.lent.borrow().get(&(b as *const BoxNode as usize)).cloned().unwrap_or_default();
+        let half = self.halfway(b, items, width, height, &lent);
+        let Halfway { rows, placed, xs, widths, row_wants, gaps: (gap_x, gap_y) } = half;
+        let (height, min_height) = if lent[1].is_some() { (None, 0.0) } else { (height, min_height) };
         let mut r = Inner::default();
-
-        // Empty `auto-fit` tracks disappear together with their gap.
-        let collapsed: Vec<bool> = (0..columns.tracks.len())
-            .map(|i| columns.fit.contains(&i) && !placed.iter().any(|p| (p.column..p.column + p.columns).contains(&i)))
-            .collect();
-        let shown = collapsed.iter().filter(|c| !**c).count();
-        let zero =
-            Track { min: Breadth::Len(crate::css::values::Lp::ZERO), max: Breadth::Len(crate::css::values::Lp::ZERO) };
-        let tracks: Vec<Track> =
-            columns.tracks.iter().zip(&collapsed).map(|(t, c)| if *c { zero.clone() } else { t.clone() }).collect();
-        let hidden_gaps = gap_x * (collapsed.len() - shown) as f32;
-        let stretches = |a: Align| matches!(a, Align::Normal | Align::Stretch);
-        let wants = self.column_wants(&placed);
-        let widths =
-            size_tracks(&tracks, &wants, Some(width + hidden_gaps), gap_x, stretches(s.justify_content), false);
-        let (xs, _) = offsets(&widths, gap_x, s.justify_content, Some(width), &collapsed);
-        let area = |starts: &[f32], sizes: &[f32], start: usize, span: usize| {
-            let last = (start + span).min(sizes.len()).max(1) - 1;
-            let start = start.min(last);
-            (starts[start], starts[last] + sizes[last] - starts[start])
-        };
-
-        // Heights follow from laying the items out in their columns.
-        let justify =
-            |i: &BoxNode| if i.style.justify_self == Align::Auto { s.justify_items } else { i.style.justify_self };
         let align = |i: &BoxNode| if i.style.align_self == Align::Auto { s.align_items } else { i.style.align_self };
         let replaced = |i: &BoxNode| matches!(i.kind, BoxKind::Image { .. });
-        let space_in = |i: &'a BoxNode, w: f32, h: Option<f32>| {
-            let e = Edges::new(&i.style, w);
-            let auto_margin = i.style.margin[1].is_auto() || i.style.margin[3].is_auto();
-            let mut space = Space { shrink: true, alone: true, ..Space::new(w, h) };
-            if stretches(justify(i)) && i.style.width.is_auto() && !auto_margin && !replaced(i) {
-                space.forced_w = Some(self.clamp_width(i, w - e.margin_h(), w, &e));
-            }
-            space
-        };
-        let mut row_wants = Vec::with_capacity(placed.len());
-        for p in &placed {
-            let (_, w) = area(&xs, &widths, p.column, p.columns);
-            let out = self.layout(p.b, space_in(p.b, w, None));
-            let h = out.frag.h + Edges::new(&p.b.style, w).margin_v();
-            let min = if p.b.style.is_scroll_box() && p.b.style.height.is_auto() && p.rows > 1 { 0.0 } else { h };
-            row_wants.push(Want { start: p.row, span: p.rows, min, max: h });
-        }
         // A minimum height leaves room to share out as well.
         let mut heights = match height {
             Some(h) => size_tracks(&rows.tracks, &row_wants, Some(h), gap_y, stretches(s.align_content), false),
@@ -513,8 +662,9 @@ impl<'a> Ctx<'a> {
             let auto = |n: usize| i.style.margin[n].is_auto();
             // Columns are counted from where text starts.
             let x = if s.rtl { width - x - w } else { x };
-            let mut space = space_in(i, w, Some(h));
-            if stretches(align(i))
+            let mut space = self.space_in(b, i, w, Some(h));
+            let takes = takes_over(i);
+            if (stretches(align(i)) || takes[1])
                 && i.style.height.is_auto()
                 && !auto(0)
                 && !auto(2)
@@ -523,7 +673,11 @@ impl<'a> Ctx<'a> {
             {
                 space.forced_h = Some(self.clamp_height(&i.style, h - e.margin_v(), Some(h), &e));
             }
-            let out = self.layout(i, space);
+            let inner = [
+                takes[0].then(|| lend(&widths, p.column, p.columns, gap_x, p.b, &e, true)),
+                takes[1].then(|| lend(&heights, p.row, p.rows, gap_y, p.b, &e, false)),
+            ];
+            let out = self.lending(i, space, inner);
             let at = |free: f32, a: Align, start: bool, end: bool| match (start, end) {
                 (true, true) => (free / 2.0).max(0.0),
                 (true, false) => free.max(0.0),
@@ -535,7 +689,7 @@ impl<'a> Ctx<'a> {
                 },
             };
             let (dx, dy) = relative_offset(&i.style, w, Some(h));
-            let across = match justify(i) {
+            let across = match Self::justify(b, i) {
                 Align::Center => Align::Center,
                 a if s.rtl != (a == Align::End) => Align::End,
                 _ => Align::Start,
