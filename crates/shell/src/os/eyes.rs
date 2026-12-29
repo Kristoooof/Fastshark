@@ -378,3 +378,22 @@ impl Drop for Screen {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_there_is() {
+        // Most computers that run this have no camera, but asking must work.
+        for (id, name) in cameras() {
+            assert!(!id.is_empty() && !name.is_empty());
+        }
+        let eye = Eye { device: String::new(), screen: true, width: 640, height: 480, rate: 30 };
+        let Ok(mut s) = screen(&eye) else { panic!("no screen") };
+        for _ in 0..3 {
+            let p = s.next().expect("a picture");
+            assert!(p.width <= 640 && p.height <= 480 && p.data.len() == Planes::size(p.width, p.height));
+        }
+    }
+}

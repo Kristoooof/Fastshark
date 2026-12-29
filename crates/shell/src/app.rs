@@ -1540,7 +1540,10 @@ impl App {
             suggested: if self.address.focused { (&self.suggested.1, self.suggested.2) } else { (&[], None) },
         };
         let from = tab.url().and_then(|u| u.host_str()).unwrap_or_default();
-        let question = format!("{} üzenete", if from.is_empty() { "Az oldal" } else { from });
+        let question = match tab.dialog.as_ref().and_then(|d| d.grab.as_ref()) {
+            Some(_) => "A Fastshark kérdezi".to_string(),
+            None => format!("{} üzenete", if from.is_empty() { "Az oldal" } else { from }),
+        };
         let stuck = self.stuck().map(|_| chrome::Dialog {
             title: from,
             text: "Az oldal nem válaszol. Leállíthatod, vagy várhatsz még rá. A többi lapodat nem érinti.",

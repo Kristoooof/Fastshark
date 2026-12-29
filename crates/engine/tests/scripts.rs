@@ -1030,3 +1030,8 @@ fn calls() {
 fn agreeing() {
     compare("agreeing");
 }
+
+#[test]
+fn grabbing() {
+    compare("grabbing");
+}

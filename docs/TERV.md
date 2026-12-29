@@ -674,7 +674,7 @@ A Shortsok azért mennek hibátlanul, mert rövidebbek annál a kb. 60 másodper
 - **Kicsinyítés**: saját, gyorsabb szűrő (`image.rs`, `smaller`).
 - **Kódolók** (`media/encode.rs`): VP9 és Opus; rájuk épül a `VideoEncoder`, `AudioEncoder` és a `MediaRecorder` (saját WebM-író a
   preludéban). A VP9 egy szálon 640×360-nál kb. 25 ms képenként, 720p-nél kb. 78 ms: ott a felvétel kihagy képeket.
-- **Folyamok**: `canvas.captureStream`, `createMediaStreamDestination`/`Source`, `video.srcObject`. Kamera és mikrofon nincs.
+- **Folyamok**: `canvas.captureStream`, `createMediaStreamDestination`/`Source`, `video.srcObject`. Kamera és mikrofon: 17. lépés.
 - **`ImageDecoder`**: képek kockánként a szkripteknek.
 
 ### 9/w. Görgetéshez kötött mozgás, horgonyzás, beállás – 0.17.0
@@ -800,7 +800,7 @@ Reklám- és követésszűrő, jelszavak titkosított mentése, előzmények ker
 szűrő a memórián és a sebességen is sokat segít, mert amit nem tölt le, azt nem is futtatja.
 **Feltétel:** egy hétig fő böngészőként használható.
 
-### 17. Webes felületek a maradékból – elkezdve (0.21.0, 0.22.0)
+### 17. Webes felületek a maradékból – elkezdve (0.21.0, 0.22.0, 0.23.0)
 A három nagy böngésző közös felületeiből 93 hiányzik. Üres vagy hamis nevet nem veszünk fel.
 - **A lapok saját szabályai** ✔ (`rules.rs`): a `Content-Security-Policy` fejléc és `<meta>`. Amit a webhely megtilt magának (idegen szkript, `eval`, kép,
   kérés, keret, űrlap célja), azt nem töltjük be és nem futtatjuk; a lap értesül róla (`securitypolicyviolation`, `ReportingObserver`). A csak jelentést
@@ -813,7 +813,22 @@ A három nagy böngésző közös felületeiből 93 hiányzik. Üres vagy hamis 
 - **WebGL 2** ✔ (0.22.0; `gl/`, `script/gl.js`, `gpu.rs`): a videokártya OpenGL-jével, webhelyenként külön, elzárt folyamatban. A lap hívásai
   bájtsorként mennek oda, ahol a gép mindet ellenőrzi (méretek, indexek, formátumok), az árnyalókból pedig csak ismert szavak jutnak a meghajtóhoz.
   A WebGL 1 is ezt használja; OpenGL 4.3 nélkül marad a szoftveres út (9/r), ott WebGL 2 nincs. `FASTSHARK_GL=0` kikapcsolja.
-- Hátravan, nagyság szerint: WebRTC, WebGPU (a hiány nagy része), `PublicKeyCredential` (Windows Hello), EME ClearKey, helymeghatározás.
+- **WebRTC** ✔ (0.23.0; `rtc/`, `script/rtc.js`, `script/rtc.rs`): hívás két böngésző között, hanggal, képpel és üzenetekkel (`RTCDataChannel`).
+  - A megegyezés (SDP) saját; a titkosítást és a csomagokat a `str0m` könyvtár intézi. Hang: Opus; kép: VP8, VP9, H.264 (küldeni csak ott, ahol a
+    Windowsnak van kódolója), AV1 (csak fogadni). A kép mérete és minősége a vonalhoz igazodik.
+  - **Rossz vonalon** az elveszett képcsomagok újra jönnek, a hang hiányzó darabjait a dekóder pótolja. Chromiummal, 5% veszteségnél is
+    másodpercenként 25 kocka mindkét irányban.
+  - **Elzárás:** a webhely folyamata nem éri el a hálózatot; a csomagokat a böngésző folyamata viszi (`ways.rs`), és idegennek csak bemutatkozó
+    kérdést enged, amíg az nem válaszolt. A gép saját címe helyett a lap véletlen `.local` nevet lát.
+  - Közvetítő kiszolgálón (TURN) át is megy, de csak UDP-n.
+- **Kamera, mikrofon, képernyő** ✔ (0.23.0; `capture.rs`, `os/eyes.rs`): `getUserMedia`, `getDisplayMedia`, `enumerateDevices`. A böngésző kérdez
+  rá, a válasz a lap webhelyére és a böngésző bezárásáig szól; a képernyőre minden alkalommal külön. Amíg egy lap hall vagy lát, a fülén ● áll.
+  A hangból kiszűri a saját hangszóró visszhangját és a zajt (`echo.rs`, `sonora`). Kamera csak Windowson; igazi kamerával még nem próbáltuk.
+  Próbához: `--fake-devices`.
+- **Hátravan a hívásokból:** TURN TCP-n és TLS-en, a házon belüli többi gép `.local` nevének megválaszolása, több méret egyszerre küldése
+  (simulcast), üres üzenet küldése (a könyvtár elveszti), újraküldés, ha a lap letiltja az `rtx`-et, egyetlen ablak vagy lap megosztása,
+  `RTCRtpScriptTransform`.
+- Hátravan, nagyság szerint: WebGPU (a hiány nagy része), WebTransport, `PublicKeyCredential` (Windows Hello), EME ClearKey, helymeghatározás.
 
 ### 18. A maradék CSS – 14 kész a 16-ból (0.22.0)
 A három nagy böngésző közös tulajdonságaiból 16 volt ismeretlen. Csak az számít ismertnek, ami tényleg látszik.
@@ -853,7 +868,7 @@ hangeszköz-választás és másolásvédett tartalom. A képernyőt lejátszás
 
 **Kezelés:** a letöltés a böngésző újraindítása után nem folytatható; külön elindított második ablak nem menti a sütiket.
 
-**Szkriptek:** OpenGL 4.3 nélkül a WebGL lassú és csak 1-es, nincs WebGPU, WebRTC, `transferControlToOffscreen`, WasmGC, és a
+**Szkriptek:** OpenGL 4.3 nélkül a WebGL lassú és csak 1-es, nincs WebGPU, `transferControlToOffscreen`, WasmGC, és a
 felugró ablak dokumentuma nem érhető el közvetlenül; más webhelyről engedéllyel (`crossorigin`) kért kép is lezárja a rajzvásznat; az `Intl`
 csak angolul és magyarul pontos. A nagyon nagy (10 MB feletti) WebAssembly-programok lassan
 indulnak: kell egy gyors első fordítási fokozat.

@@ -1,6 +1,6 @@
 {
-  "most": 18,
-  "dolog": "A 0.22.0 kész; a következő lépésre vár",
+  "most": 17,
+  "dolog": "WebRTC: hívások, kamera, mikrofon (0.23.0) – utolsó ellenőrzések",
   "lepesek": [
     {
       "nev": "Alap",
@@ -90,7 +90,7 @@
     {
       "nev": "Webes felületek a maradékból",
       "suly": 9,
-      "kesz": 30
+      "kesz": 55
     },
     {
       "nev": "A maradék CSS",

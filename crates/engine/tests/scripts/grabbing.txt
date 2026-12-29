@@ -1,0 +1,8 @@
+nothing wanted = [["TypeError",true],["TypeError",true],["TypeError",true],["TypeError",true]]
+screen without a picture = ["TypeError",true]
+exact wishes for a screen = ["TypeError",true]
+known wishes = [true,true,true,true,true,true,true,true,"undefined"]
+devices = true
+named = ["[object MediaDevices]","[object MediaDeviceInfo]","[object InputDeviceInfo]"]
+not to be made = ["Failed to construct 'MediaDevices': Illegal constructor","Failed to construct 'MediaDeviceInfo': Illegal constructor","Failed to construct 'InputDeviceInfo': Illegal constructor"]
+old way = [3,"webkitGetUserMedia","TypeError"]
