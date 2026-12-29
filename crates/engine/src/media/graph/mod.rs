@@ -108,23 +108,33 @@ pub struct Wish {
 
 /// Sound of a film on its way through a page.
 #[derive(Default)]
-pub struct Tap(Mutex<VecDeque<Frame>>);
+pub struct Tap {
+    frames: Mutex<VecDeque<Frame>>,
+    /// Somebody always takes all of it, and does not need any time to spare.
+    whole: AtomicBool,
+}
 
 impl Tap {
     /// Everything that is there.
     pub fn take(&self) -> Vec<Frame> {
-        lock(&self.0).drain(..).collect()
+        self.whole.store(true, Ordering::Relaxed);
+        lock(&self.frames).drain(..).collect()
     }
 
     pub fn push(&self, frames: impl Iterator<Item = Frame>) {
-        let mut q = lock(&self.0);
-        if q.is_empty() {
-            // Blocks of the graph do not end where those of the speaker do.
-            q.extend([[0.0; 2]; QUANTUM]);
+        // Blocks of the graph do not end where those of the speaker do.
+        self.push_after(QUANTUM, 48_000, frames);
+    }
+
+    /// `lead`: frames of silence after a pause. More than `most` never wait.
+    fn push_after(&self, lead: usize, most: usize, frames: impl Iterator<Item = Frame>) {
+        let mut q = lock(&self.frames);
+        if q.is_empty() && !self.whole.load(Ordering::Relaxed) {
+            q.extend(std::iter::repeat_n([0.0; 2], lead));
         }
         q.extend(frames);
         // Nobody listens at the moment.
-        let more = q.len().saturating_sub(48_000);
+        let more = q.len().saturating_sub(most);
         q.drain(..more);
     }
 }
@@ -147,24 +157,32 @@ pub type Works = Box<dyn FnMut(Piece) -> Option<(Vec<Vec<Block>>, bool)> + Send>
 /// Takes sound out of a graph, to all that listen: each with its own rate.
 pub struct Cable {
     rate: u32,
+    /// See [`Tap::push_after`].
+    lead: usize,
+    most: usize,
     ears: Mutex<Vec<(Weak<Tap>, Resampler)>>,
 }
 
 impl Cable {
     pub fn new(rate: u32) -> Cable {
-        Cable { rate, ears: Mutex::default() }
+        Cable { rate, lead: QUANTUM, most: 48_000, ears: Mutex::default() }
+    }
+
+    /// For sound that comes in pieces, as from a microphone or a call.
+    pub fn live(rate: u32) -> Cable {
+        Cable { lead: rate as usize / 50, most: rate as usize / 5, ..Cable::new(rate) }
     }
 
     pub fn listen(&self, tap: &Arc<Tap>, rate: u32) {
         lock(&self.ears).push((Arc::downgrade(tap), Resampler::new(self.rate, rate)));
     }
 
-    fn push(&self, sound: &[Frame]) {
+    pub(crate) fn push(&self, sound: &[Frame]) {
         lock(&self.ears).retain_mut(|(tap, other)| {
             let Some(tap) = tap.upgrade() else { return false };
             let mut out = Vec::new();
             other.push(sound, &mut out);
-            tap.push(out.into_iter());
+            tap.push_after(self.lead, self.most, out.into_iter());
             true
         });
     }
@@ -1005,7 +1023,7 @@ impl Node {
                 return;
             }
             Kind::Film(tap) => {
-                let mut q = lock(&tap.0);
+                let mut q = lock(&tap.frames);
                 if q.len() >= QUANTUM {
                     let mut two = [SILENCE; 2];
                     for (i, f) in q.drain(..QUANTUM).enumerate() {

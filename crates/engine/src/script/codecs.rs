@@ -42,7 +42,7 @@ pub enum Done {
 }
 
 /// Samples with marks between their parts, as with a length before each.
-fn with_lengths(b: &[u8]) -> Vec<u8> {
+pub(crate) fn with_lengths(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len() + 8);
     let marks: Vec<usize> = (0..b.len().saturating_sub(2)).filter(|i| b[*i..*i + 3] == [0, 0, 1]).collect();
     for (i, at) in marks.iter().enumerate() {

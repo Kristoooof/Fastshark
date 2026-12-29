@@ -4,7 +4,7 @@
 
 mod affect;
 mod canvas;
-mod codecs;
+pub(crate) mod codecs;
 mod computed;
 mod database;
 pub mod frames;
