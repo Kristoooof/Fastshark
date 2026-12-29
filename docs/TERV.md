@@ -800,7 +800,7 @@ Reklám- és követésszűrő, jelszavak titkosított mentése, előzmények ker
 szűrő a memórián és a sebességen is sokat segít, mert amit nem tölt le, azt nem is futtatja.
 **Feltétel:** egy hétig fő böngészőként használható.
 
-### 17. Webes felületek a maradékból – elkezdve (0.21.0, 0.22.0, 0.23.0)
+### 17. Webes felületek a maradékból – elkezdve (0.21.0–0.24.0)
 A három nagy böngésző közös felületeiből 93 hiányzik. Üres vagy hamis nevet nem veszünk fel.
 - **A lapok saját szabályai** ✔ (`rules.rs`): a `Content-Security-Policy` fejléc és `<meta>`. Amit a webhely megtilt magának (idegen szkript, `eval`, kép,
   kérés, keret, űrlap célja), azt nem töltjük be és nem futtatjuk; a lap értesül róla (`securitypolicyviolation`, `ReportingObserver`). A csak jelentést
@@ -820,15 +820,29 @@ A három nagy böngésző közös felületeiből 93 hiányzik. Üres vagy hamis 
     másodpercenként 25 kocka mindkét irányban.
   - **Elzárás:** a webhely folyamata nem éri el a hálózatot; a csomagokat a böngésző folyamata viszi (`ways.rs`), és idegennek csak bemutatkozó
     kérdést enged, amíg az nem válaszolt. A gép saját címe helyett a lap véletlen `.local` nevet lát.
-  - Közvetítő kiszolgálón (TURN) át is megy, de csak UDP-n.
+  - Közvetítő kiszolgálón (TURN) át is megy: UDP-n, és ahol azt tiltják, TCP-n vagy titkosított vonalon (0.24.0; `line.rs`).
 - **Kamera, mikrofon, képernyő** ✔ (0.23.0; `capture.rs`, `os/eyes.rs`): `getUserMedia`, `getDisplayMedia`, `enumerateDevices`. A böngésző kérdez
-  rá, a válasz a lap webhelyére és a böngésző bezárásáig szól; a képernyőre minden alkalommal külön. Amíg egy lap hall vagy lát, a fülén ● áll.
+  rá, a válasz a lap webhelyére és a böngésző bezárásáig szól; a képernyőre minden alkalommal külön, és a teljes képernyő helyett egy
+  ablak is választható (0.24.0). Amíg egy lap hall vagy lát, a fülén ● áll.
   A hangból kiszűri a saját hangszóró visszhangját és a zajt (`echo.rs`, `sonora`). Kamera csak Windowson; igazi kamerával még nem próbáltuk.
   Próbához: `--fake-devices`.
-- **Hátravan a hívásokból:** TURN TCP-n és TLS-en, a házon belüli többi gép `.local` nevének megválaszolása, több méret egyszerre küldése
-  (simulcast), üres üzenet küldése (a könyvtár elveszti), újraküldés, ha a lap letiltja az `rtx`-et, egyetlen ablak vagy lap megosztása,
+- **Helymeghatározás** ✔ (0.24.0; `os/place.rs`): a Windows helyszolgáltatásával, ugyanazzal a kérdéssel, mint a kamera.
+- **Hátravan a hívásokból:** a mi `.local` nevünk megmondása a házon belüli többi gépnek (a Windows tűzfala rákérdezne), több méret egyszerre küldése
+  (simulcast), üres üzenet küldése (a könyvtár elveszti), újraküldés, ha a lap letiltja az `rtx`-et, egyetlen lap megosztása,
   `RTCRtpScriptTransform`.
-- Hátravan, nagyság szerint: WebGPU (a hiány nagy része), WebTransport, `PublicKeyCredential` (Windows Hello), EME ClearKey, helymeghatározás.
+- Hátravan, nagyság szerint: WebGPU (a hiány nagy része), WebTransport, `PublicKeyCredential` (Windows Hello), EME ClearKey.
+
+### 17/b. A 0.22.0 kipróbálása után – 0.24.0
+A Reddit a mi gépünket minden böngészővel kitiltja, ezért a leírt hibákat a korábban elmentett sablonjai és stíluslapja alapján, saját oldalakon kerestük.
+- **Nagy képek** ✔: a 16 384 képpontnál hosszabb kép nem látszott. Véletlen próbák (egymásba tett dobozok, mindkét böngészőben megmérve): 1500 képes
+  elrendezésből 677 tért el a Chromiumtól, most 145; 2000 szövegesből 493, most 313, a maradék nagy része `<span>`-ba tett doboz és úsztatás.
+- **Amit ez még megmutatott** ✔: soron belüli dobozból (`inline-block`) eltűnt a kiemelt helyzetű elem; a `max-height`-os rugalmas doboz nem
+  zsugorította a görgethető belsejét (legördülő listák, felugró ablakok); a gomb nem örökölte a `white-space`-t; `align-content` és `justify-items`
+  egyszerű dobozban; `aspect-ratio` a szabvány szerint.
+- **Kéretlen hang** ✔: ha egy videó kicsi vagy nem látszik, és a felhasználó nem kattintott rá, magától nem szólalhat meg (két másodperc
+  türelem után megáll); szigorúbb a Chromiumnál. A némítva magától induló videó csak akkor megy, amikor látszik.
+- **A Reddit keresője** – nem sikerült előidézni: 144 gépelési változat és a valódi ablak is egyezik a Chromiummal. Amit közben találtunk
+  (`selectionchange` a mezőkben, a lista helye), azt javítottuk; a kipróbálás dönti el.
 
 ### 18. A maradék CSS – 14 kész a 16-ból (0.22.0)
 A három nagy böngésző közös tulajdonságaiból 16 volt ismeretlen. Csak az számít ismertnek, ami tényleg látszik.

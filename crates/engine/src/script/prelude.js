@@ -7610,7 +7610,7 @@ if (!$.worker) {
     const waits = () => { clearTimeout(clock); if (limit < Infinity) clock = setTimeout(() => { if (!over) fails(3, 'Timeout expired'); }, limit); }, gives = () => { if (once) end(); ok(last); };
     watching.set(id, end);
     if (!window.isSecureContext) { $.task(() => { end(); fails(1, 'Only secure origins are allowed (see: https://goo.gl/Y0ZkNV).'); }); return id; }
-    if (last && Date.now() - last.timestamp <= most) { $.task(() => { if (!over) gives(); }); if (once) return id; }
+    if (last && most && Date.now() - last.timestamp <= most) { $.task(() => { if (!over) gives(); }); if (once) return id; }
     const got = $.grabPlace(!!o.enableHighAccuracy); if (!got) { $.task(() => { end(); fails(2, 'Position is not available.'); }); return id; }
     let first = true; n = got[0]; streams('GRABS').set(n, { ok() { waits(); }, bad(name) { streams('GRABS').delete(n); n = 0; end(); if (name === 'NotAllowedError') fails(1, 'User denied Geolocation'); else fails(2, 'Position is not available.'); }, picture() {}, ended() {}, place(p) {
       const [latitude, longitude, accuracy, altitude, altitudeAccuracy, heading, speed] = p.split(',').map(x => x === '' ? null : +x), c = { latitude, longitude, accuracy, altitude, altitudeAccuracy, heading, speed }; clearTimeout(clock);
