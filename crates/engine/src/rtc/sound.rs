@@ -16,7 +16,7 @@ const SHORTEST: Duration = Duration::from_millis(40);
 const LONGEST: Duration = Duration::from_millis(250);
 
 fn frames(n: u64) -> Duration {
-    Duration::from_micros(n * 1_000_000 / u64::from(RATE))
+    Duration::from_micros(n.saturating_mul(1_000_000) / u64::from(RATE))
 }
 
 /// What comes from the other side.
@@ -63,7 +63,7 @@ impl Ear {
 
     fn time_of(&self, frame: u64) -> Option<Instant> {
         let (at, first) = self.clock?;
-        if frame >= first { Some(at + frames(frame - first)) } else { at.checked_sub(frames(first - frame)) }
+        if frame >= first { at.checked_add(frames(frame - first)) } else { at.checked_sub(frames(first - frame)) }
     }
 
     /// `frame`: the number of the first one in the packet.
@@ -117,7 +117,7 @@ impl Ear {
             }
             let s = Sample { track: 1, dts: 0, pts: 0, duration: 0, key: true, data: data.to_vec().into() };
             let sound = self.decoder.decode(&s).map(|s| s.samples).unwrap_or_default();
-            self.next = frame + sound.len() as u64;
+            self.next = frame.saturating_add(sound.len() as u64);
             if sound.is_empty() {
                 continue;
             }
