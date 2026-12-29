@@ -57,7 +57,7 @@ col, colgroup { display: table-column }
 
 fieldset { margin: 0 2px; border: 2px groove #efefef; padding: .35em .75em .625em; min-width: min-content }
 legend { padding: 0 2px; width: fit-content }
-input, button, select, textarea { display: inline-block; font: 13.3333px Arial, sans-serif; letter-spacing: 0;
+input, button, select, textarea { display: inline-block; font: 13.3333px Arial, sans-serif; letter-spacing: 0; word-spacing: 0;
   color: light-dark(#000, #fff); text-align: start; text-indent: 0; text-transform: none; line-height: normal }
 input, textarea { background: light-dark(#fff, #3b3b3b); border: 2px inset light-dark(#767676, #858585);
   padding: 1px 2px; white-space: pre; cursor: text }
@@ -102,7 +102,7 @@ meter { width: 5em }
 :is(progress, meter)::-webkit-progress-value { display: block; height: 100%; box-sizing: border-box; background: green }
 button, input:is([type=submit], [type=button], [type=reset]) { background: light-dark(#efefef, #6b6b6b); border: 2px outset light-dark(#767676, #858585);
   padding: 1px 6px; text-align: center; white-space: pre; box-sizing: border-box }
-button { white-space: normal }
+button { white-space: inherit }
 button, input:is([type=submit], [type=button], [type=reset]) { cursor: default; user-select: none }
 input:disabled, textarea:disabled { color: light-dark(#545454, #aaa); background: light-dark(#efefef4d, #3b3b3b4d); border-color: #7676764d }
 button:disabled, select:disabled, input:is([type=submit], [type=button], [type=reset]):disabled,

@@ -2,7 +2,7 @@
 
 use super::boxes::{BoxKind, BoxNode};
 use super::{Child, Ctx, Edges, Inner, Margin, Pending, Space, relative_offset};
-use crate::css::property::{Float, TextAlign};
+use crate::css::property::{Align, Float, TextAlign};
 use std::sync::Arc;
 
 impl<'a> Ctx<'a> {
@@ -55,18 +55,21 @@ impl<'a> Ctx<'a> {
             let cleared = self.floats.borrow().bottom(c.style.clear) - oy;
             let is_cleared = cleared > start;
             start = start.max(cleared);
-            let mut beside = None;
+            let (mut beside, mut pushed) = (None, false);
             if c.is_formatting_root() && !self.floats.borrow().is_empty() {
                 // Such boxes do not flow around floats, they sit next to them.
                 let need = self.specified_width(c, width, &e).unwrap_or_else(|| self.intrinsic(c).0 - e.margin_h());
                 let floats = self.floats.borrow();
                 let (l, w) = loop {
                     let (l, r) = floats.band(oy + start, 1.0, ox, ox + width);
-                    if r - l + 0.01 >= need + e.margin_h() || r - l + 0.01 >= width {
-                        break (l - ox, r - l);
+                    // The margins may lie below the floats, but not the box.
+                    let from = (l - ox).max(e.margin[3]);
+                    let room = (r - ox).min(width - e.margin[1]) - from;
+                    if room + 0.01 >= need || r - l + 0.01 >= width {
+                        break (from - e.margin[3], room + e.margin_h());
                     }
                     match floats.next_edge(oy + start) {
-                        Some(n) => start = n - oy,
+                        Some(n) => (start, pushed) = (n - oy, true),
                         None => break (l - ox, r - l),
                     }
                 };
@@ -74,16 +77,26 @@ impl<'a> Ctx<'a> {
                 if w + 0.01 < width {
                     beside = Some((l, w));
                     let table = matches!(c.kind, BoxKind::Table(_));
-                    if c.style.width.is_auto() && !table {
+                    if c.style.width.is_auto() && !table && !c.center_content {
                         space.forced_w = Some(self.clamp_width(c, w - e.margin_h(), width, &e));
                     }
                 }
             }
+            // Boxes that go to one of the sides are only as wide as they need.
+            let side = match c.style.justify_self {
+                Align::Auto if !c.anonymous => parent.style.justify_items,
+                a => a,
+            };
+            let side = match side {
+                Align::Auto | Align::Normal | Align::Stretch => None,
+                a => Some(a),
+            };
+            space.shrink |= side.is_some();
             space.origin = (ox + e.margin[3], oy + start);
             let out = self.layout(c, space);
             gap = gap.join(out.top);
             let mut place = if at_top && collapse_top { y } else { y + gap.value() };
-            if is_cleared || beside.is_some() {
+            if is_cleared || pushed || beside.is_some() {
                 place = place.max(start);
             }
             // Notes above the first line keep away from the last one before.
@@ -103,6 +116,9 @@ impl<'a> Ctx<'a> {
                     (true, true) if free < 0.0 => free,
                     (true, true) => free / 2.0,
                     (true, false) => free,
+                    (false, false) if side == Some(Align::Center) => free / 2.0,
+                    (false, false) if side.is_some() && (side == Some(Align::End)) != rtl => free,
+                    (false, false) if side.is_some() => 0.0,
                     (false, false) if parent.style.text_align == TextAlign::BlockCenter && !c.anonymous => free / 2.0,
                     (false, false) if rtl => free,
                     (false, true) if rtl && free < 0.0 => free,

@@ -2,7 +2,9 @@
 
 use super::boxes::{BoxNode, Item};
 use super::{Child, Ctx, Edges, Fragment, FragmentKind, Inner, Out, Pending, Space, relative_offset};
-use crate::css::property::{Bidi, Clear, Float, LineHeight, TextAlign, TextTransform, VerticalAlign, WhiteSpace};
+use crate::css::property::{
+    Bidi, Clear, Display, Float, LineHeight, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
+};
 use crate::css::words::{Word as Rule, unquoted};
 use crate::dom::NodeId;
 use crate::style::ComputedStyle;
@@ -1191,10 +1193,12 @@ impl<'a> LineBuilder<'_, 'a> {
                     if matches!(t.style.words.get(Rule::Spread), "over" | "under") {
                         notes = (notes.0.max(o.notes.0), notes.1.max(o.notes.1));
                     }
-                    let ascent = match o
-                        .last_baseline
-                        .filter(|_| !t.style.clip || !matches!(o.frag.kind, FragmentKind::Box) || self.is_control(t))
-                    {
+                    let ascent = match o.last_baseline.filter(|_| {
+                        !t.style.clip
+                            || matches!(t.style.display, Display::InlineFlex | Display::InlineGrid)
+                            || !matches!(o.frag.kind, FragmentKind::Box)
+                            || self.is_control(t)
+                    }) {
                         Some(b) => b + e.margin[0],
                         None => h,
                     };

@@ -23,7 +23,7 @@ use crate::css::background::Layers;
 use crate::css::color::{self, Color};
 use crate::css::effects;
 use crate::css::property::Display;
-use crate::css::property::{BorderStyle, Clear, Float, ListStyle, Overflow, Pointer, Position, Size};
+use crate::css::property::{Align, BorderStyle, Clear, Float, ListStyle, Overflow, Pointer, Position, Size};
 use crate::css::selector::Pseudo;
 use crate::css::shape::Around;
 use crate::css::sheet::Viewport;
@@ -1515,6 +1515,18 @@ impl<'a> Ctx<'a> {
                 if is_table { h.max(auto_h) } else { h }
             }
         };
+        let down = match s.align_content {
+            Align::Center => 0.5,
+            Align::End => 1.0,
+            _ => 0.0,
+        };
+        if down > 0.0 && h > auto_h && matches!(b.kind, BoxKind::Block(_) | BoxKind::Inline(_)) {
+            let dy = (h - auto_h) * down;
+            inner.children.iter_mut().for_each(|c| c.y += dy);
+            inner.pending.iter_mut().for_each(|p| p.y += dy);
+            inner.first_baseline = inner.first_baseline.map(|v| v + dy);
+            inner.last_baseline = inner.last_baseline.map(|v| v + dy);
+        }
         // Fields do so even with lines that are too high for them.
         if b.center_content && (h > auto_h || h < auto_h && self.doc.tag(b.node) == Some("input")) {
             // Buttons centre their label vertically.
@@ -1565,7 +1577,11 @@ impl<'a> Ctx<'a> {
             gap
         });
         let baseline = |v: Option<f32>| v.map(|v| v + dy);
-        let (first, last) = (baseline(inner.first_baseline), baseline(inner.last_baseline));
+        let (mut first, mut last) = (baseline(inner.first_baseline), baseline(inner.last_baseline));
+        if b.center_content && last.is_none() {
+            // An empty button stands on the line as if there were text.
+            (first, last) = (Some(h - e.border[2] - e.padding[2]), Some(h - e.border[2] - e.padding[2]));
+        }
         if let Some(m) = b.marker.as_ref().filter(|_| !s.list_inside) {
             let mut c = self.marker(b, m, dx, dy, first);
             if b.style.rtl {
