@@ -1,6 +1,6 @@
 //! The samples of one track that are here, in the order they are decoded.
 
-use super::{Sample, Track};
+use super::{Codec, Sample, Track};
 use std::collections::BTreeMap;
 
 /// Samples this far apart still belong together.
@@ -122,6 +122,31 @@ impl TrackBuffer {
         self.samples.range(dts..).find(|(_, s)| s.key).map(|(k, s)| (*k, s))
     }
 
+    /// How many samples there are from one place up to another.
+    pub fn count(&self, from: i64, to: i64) -> usize {
+        self.samples.range(from..to).count()
+    }
+
+    /// Whether no other picture needs this one, so that it can be left out.
+    pub fn is_spare(&self, s: &Sample) -> bool {
+        let info = self.infos.get(s.track as usize).filter(|t| t.codec == Codec::H264);
+        let Some(size) = info.and_then(|t| t.setup.get(4)).map(|b| usize::from(b & 3) + 1) else { return false };
+        let (mut rest, mut seen) = (&s.data[..], false);
+        while rest.len() > size {
+            let n = rest[..size].iter().fold(0, |n, b| n << 8 | usize::from(*b));
+            let head = rest[size];
+            // Parts of the picture say how much others depend on them.
+            if (1..=5).contains(&(head & 31)) {
+                if head & 0x60 != 0 {
+                    return false;
+                }
+                seen = true;
+            }
+            rest = rest.get(size.saturating_add(n)..).unwrap_or_default();
+        }
+        seen
+    }
+
     fn range_at(&self, time: i64) -> Option<(i64, i64)> {
         if self.ranges.0 == self.version {
             return self.ranges.1.iter().find(|r| r.0 <= time && time < r.1).copied();
@@ -194,7 +219,7 @@ pub fn common(a: &[(i64, i64)], b: &[(i64, i64)]) -> Vec<(i64, i64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Codec, Colors};
+    use super::super::Colors;
     use super::*;
 
     fn track() -> TrackBuffer {
@@ -236,6 +261,21 @@ mod tests {
         fill(&mut t, 3, 5, 3);
         assert_eq!(t.ranges(), [(0, 6_000_000)]);
         assert_eq!(t.end_at(2_500_000), Some(6_000_000));
+    }
+
+    #[test]
+    fn pictures_that_nobody_needs() {
+        let mut t = track();
+        t.infos[0].setup = vec![1, 77, 0, 31, 0xFF].into();
+        let spare = |data: &[u8]| {
+            let data = data.to_vec().into();
+            t.is_spare(&Sample { track: 0, dts: 0, pts: 0, duration: 1, key: false, data })
+        };
+        assert!(spare(&[0, 0, 0, 2, 0x06, 9, 0, 0, 0, 2, 0x01, 9]));
+        assert!(!spare(&[0, 0, 0, 2, 0x01, 9, 0, 0, 0, 2, 0x41, 9]));
+        assert!(!spare(&[0, 0, 0, 2, 0x65, 9]) && !spare(&[0, 0, 0, 2, 0x06, 9]));
+        // What is broken does no harm.
+        assert!(!spare(&[]) && !spare(&[255; 3]) && spare(&[255, 255, 255, 255, 1]) && !spare(&[0; 40]));
     }
 
     #[test]

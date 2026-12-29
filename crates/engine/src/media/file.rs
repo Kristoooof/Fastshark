@@ -428,6 +428,20 @@ mod tests {
         all.into_iter().for_each(|t| t.join().expect("played"));
     }
 
+    /// Pages choose a smaller film if too many are left out.
+    #[test]
+    fn pictures_that_were_left_out_are_counted() {
+        for file in &FILES[..4] {
+            let (p, rx, _) = play(file, true);
+            until(&rx, |e| *e == Event::Loaded(true));
+            p.set_speed(16.0);
+            p.play();
+            until(&rx, |e| *e == Event::Ended);
+            let s = p.snapshot();
+            assert!(s.shown + s.dropped >= 48, "{s:?}");
+        }
+    }
+
     #[test]
     fn jumping() {
         for (i, file) in FILES.into_iter().enumerate() {

@@ -738,6 +738,12 @@ az 1080p-s, 30 képes AV1 kihagyott kép nélkül megy.
 ### 12. Videó IV.: hang és kényelem – részben kész (0.12.0)
 Hátravan: hangeszköz választása, `AudioWorklet`.
 
+**Egyenletes adás** ✔ (0.19.1): a Twitch 1080p60-as adása a felhasználó gépén akadt. Valódi Windowson mérve az oldal csak 40–45 képet kapott
+másodpercenként, mert a rendszer órája 15,6 ms-os lépésekben jár: rövid várakozás előtt most pontosabbat kérünk (`waiting.rs`), hosszú előtt
+elengedjük. A folyamatainknak nincs ablakuk, ezért a Windows takarékos magra tehette őket: amelyiknek látható lapja van, az gyorsat kér
+(`Child::hurry`). A H.264 képei is átlapolva jönnek a kártyáról (`Copies`). Ha a gép így sem bírja, a lejátszó azokat a képeket hagyja ki, amelyekre
+más nem épül, és jelenti is (`dropped`): a Twitch automatája ettől vált kisebb minőségre. Próbához a valódi Twitch-lejátszó helyi adással is megy.
+
 **Kép a képben** ✔ (0.19.0; `small.rs`): a videó külön, mindig felül lévő kis ablakban megy tovább, más lapra váltva is. A webhely folyamata rajzolja,
 ugyanazzal a közös memóriával, mint a lapokat; ablakot csak a felhasználó kattintása után kap. A jobbgombos menüből bármely oldalon indítható
 (Shift+jobb gomb akkor is a mi menünket hozza, ha az oldal a sajátját tenné ki).

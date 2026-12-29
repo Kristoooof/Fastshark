@@ -21,6 +21,9 @@ const SOUND: i64 = 300_000;
 const SHORT: i64 = 30_000;
 const RESUME: i64 = 400_000;
 const ENOUGH: i64 = 3_000_000;
+/// A picture that has to be shown so soon would come too late, together with
+/// those that wait for it. If no other needs it, it is left out.
+const SOON: i64 = 45_000;
 /// From so many bytes on, what was played half a minute ago is let go. Pages
 /// see that in `buffered` and load it again after a jump back.
 const PLENTY: [usize; 2] = [24 << 20, 3 << 20];
@@ -544,9 +547,10 @@ impl Work {
                 return j;
             }
         }
+        let running = s.running();
         if s.visible && s.frames.len() < PICTURES {
             let at = self.video_at;
-            let (mut job, mut again, mut is_over) = (None, false, false);
+            let (mut job, mut again, mut is_over, mut left_out) = (None, false, false, 0);
             if let Some(t) = s.video() {
                 let mut at = at;
                 if at.is_none() {
@@ -558,7 +562,19 @@ impl Work {
                     && now - dts > 700_000
                 {
                     let _ = x;
+                    left_out += t.count(dts, k);
                     at = Some((k, from.max(now)));
+                }
+                while running
+                    && let Some((dts, from)) = at
+                    && let Some((k, x)) = t.at_or_after(dts).filter(|(_, x)| x.pts < now + SOON && x.pts >= from)
+                    && t.is_spare(x)
+                {
+                    left_out += 1;
+                    at = Some((k + 1, from));
+                }
+                if left_out > 0 {
+                    self.video_at = at;
                 }
                 let found = at.and_then(|(dts, from)| t.at_or_after(dts).map(|(k, x)| (k, from, x.clone())));
                 match found {
@@ -578,6 +594,8 @@ impl Work {
                     }
                 }
             }
+            // Pages want to know, as they may choose a smaller film.
+            s.dropped += left_out as u64;
             if again {
                 s.begin_again();
                 return self.plan(p, s);
