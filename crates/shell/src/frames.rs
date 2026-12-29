@@ -1197,6 +1197,28 @@ mod tests {
         assert!(!may("", "frame-ancestors *, frame-ancestors 'self'", &["https://a.hu/"]));
     }
 
+    /// Only pages that have opened each other may reach each other, and only
+    /// the page that opened a window can name it.
+    #[test]
+    fn who_knows_whom() {
+        let settings = sites::Settings { isolate: false, console: false, patient: false };
+        let engine = Arc::new(fastshark_engine::Engine::new(0));
+        let mut f = Frames::new(Arc::new(Sites::new(engine, settings, Arc::new(|_| {}))));
+        f.is_popup(2, 1, 10, 0, 1, "a".into());
+        f.is_popup(3, 2, 20, 0, 1, String::new());
+        f.is_popup(5, 4, 40, 0, 1, String::new());
+        assert!(f.are_acquainted(1, 1) && f.are_acquainted(1, 3) && f.are_acquainted(3, 1));
+        assert!(!f.are_acquainted(1, 4) && !f.are_acquainted(3, 5) && !f.are_acquainted(6, 1));
+        assert_eq!((f.meant(1, 10, POPUP + 1), f.meant(2, 20, POPUP + 1)), (Some(2), Some(3)));
+        // Another document in the same tab, another tab, another number.
+        assert_eq!(
+            (f.meant(1, 11, POPUP + 1), f.meant(4, 10, POPUP + 1), f.meant(1, 10, POPUP + 2)),
+            (None, None, None)
+        );
+        assert_eq!((f.ended(2), f.has_opener(2), f.has_opener(3)), (Some(1), false, false));
+        assert!(!f.are_acquainted(1, 3) && f.are_acquainted(4, 5));
+    }
+
     #[test]
     fn pixels_between() {
         // Nothing above: an opaque frame hides the page, a clear one shows it.
