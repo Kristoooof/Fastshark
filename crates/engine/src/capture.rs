@@ -1,0 +1,78 @@
+//! Microphones, cameras and the screen. A page only gets what the user has
+//! allowed, and somebody else opens the devices.
+
+use crate::media::sound::Frame;
+use std::sync::{Arc, OnceLock};
+use url::Url;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Microphone,
+    Camera,
+    Speaker,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device {
+    pub kind: Kind,
+    /// Stays the same as long as the device does.
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Eye {
+    /// Empty: whichever is usual.
+    pub device: String,
+    /// The screen instead of a camera.
+    pub screen: bool,
+    pub width: u32,
+    pub height: u32,
+    pub rate: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wanted {
+    /// The device, or nothing for the usual one.
+    pub sound: Option<String>,
+    pub picture: Option<Eye>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// The user does not want it.
+    Denied,
+    Missing,
+    /// Another program has it, or it is broken.
+    Busy,
+}
+
+pub enum Event {
+    /// The names of the devices.
+    Allowed {
+        sound: Option<String>,
+        picture: Option<String>,
+    },
+    Refused(Why),
+    /// Left and right, 48000 times a second.
+    Sound(Vec<Frame>),
+    /// Brightness and both colours one after the other, as in `Planes`.
+    Picture(u32, u32, Vec<u8>),
+    /// The device is gone. `true`: the one for pictures.
+    Ended(bool),
+}
+
+pub type Tell = Arc<dyn Fn(Event) + Send + Sync>;
+
+/// Something that is open. Dropping it closes all.
+pub trait Open: Send {
+    /// One of both is not needed any more.
+    fn stop(&self, picture: bool);
+}
+
+pub type Opener = dyn Fn(&Url, Wanted, Tell) -> Option<Box<dyn Open>> + Send + Sync;
+/// The names are empty as long as the page was not allowed to use any.
+pub type Lister = dyn Fn(&Url) -> Vec<Device> + Send + Sync;
+
+pub static HOST: OnceLock<Box<Opener>> = OnceLock::new();
+pub static DEVICES: OnceLock<Box<Lister>> = OnceLock::new();

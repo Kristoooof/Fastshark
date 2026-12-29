@@ -140,7 +140,11 @@ impl Ear {
             .map(|i| {
                 let k = 1.0 - i as f32 / 960.0;
                 // Back and forth, so that nothing jumps.
-                let at = if n == 0 { None } else { Some(n - 1 - if i / n % 2 == 0 { i % n } else { n - 1 - i % n }) };
+                let at = if n == 0 {
+                    None
+                } else {
+                    Some(n - 1 - if (i / n).is_multiple_of(2) { i % n } else { n - 1 - i % n })
+                };
                 at.filter(|_| k > 0.0).map_or([0.0; 2], |at| self.last[at].map(|v| v * k))
             })
             .collect();

@@ -12,12 +12,16 @@ pub use windows::*;
 #[cfg(windows)]
 mod dx;
 #[cfg(windows)]
+mod eyes;
+#[cfg(windows)]
 mod film;
 #[cfg(windows)]
 mod voice;
 #[cfg(all(windows, test))]
 pub use voice::quiet_mouth;
 
+use crate::capture::Camera;
+use fastshark_engine::capture::{Eye, Why};
 use fastshark_engine::media::Codec;
 use fastshark_engine::speech::Speech;
 use std::io::{Read, Write};
@@ -35,6 +39,35 @@ pub fn speech() -> Option<Arc<dyn Speech>> {
     return Some(Arc::new(crate::speech::Voices::new(voice::mouth)));
     #[cfg(not(windows))]
     None
+}
+
+/// Cameras by what the system calls them, with their names.
+pub fn cameras() -> Vec<(String, String)> {
+    #[cfg(windows)]
+    return eyes::cameras();
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
+pub fn camera(device: Option<&str>, eye: &Eye) -> Result<Box<dyn Camera>, Why> {
+    #[cfg(windows)]
+    return eyes::camera(device, eye);
+    #[cfg(not(windows))]
+    {
+        let _ = (device, eye);
+        Err(Why::Missing)
+    }
+}
+
+/// Everything that is on the screen.
+pub fn screen(eye: &Eye) -> Result<Box<dyn Camera>, Why> {
+    #[cfg(windows)]
+    return eyes::screen(eye);
+    #[cfg(not(windows))]
+    {
+        let _ = eye;
+        Err(Why::Missing)
+    }
 }
 
 /// The decoder of the graphics card, or with `soft` that of the system.

@@ -10,13 +10,14 @@ use crate::frames::Arrival;
 use crate::gpu;
 use crate::os;
 use crate::proto::{
-    Answer, Call, FileJob, Hello, Kind, Open, Path, Report, Served, SocketAction, SocketEvent, Step, TabInput,
-    ToBrowser, ToSite,
+    Answer, Call, FileJob, Held, Hello, Hold, Kind, Named, Open, Path, Report, Served, SocketAction, SocketEvent, Step,
+    TabInput, ToBrowser, ToSite,
 };
 use crate::shared::Picture;
 use crate::sound::Output;
 use crate::tab::Arrived;
 use crate::wire::{self, Blob};
+use fastshark_engine::capture::{self, Why};
 use fastshark_engine::depot::{FileAnswer, FileCall};
 use fastshark_engine::net::{self, Brake, Fetch, Flow, Request};
 use fastshark_engine::rtc::ways::{Act, Direct, News, Ways};
@@ -40,6 +41,8 @@ const MAX_CALLS: usize = 256;
 const MAX_SOCKETS: usize = 256;
 /// Pages of one process that let something be read aloud.
 const MAX_SPEAKERS: usize = 64;
+/// Microphones and cameras of one process.
+const MAX_HOLDS: usize = 8;
 /// Calls of one process.
 const MAX_WAYS: usize = 128;
 /// Bytes of calls that may wait for a process. Too late, nobody wants them.
@@ -127,9 +130,38 @@ pub struct Site {
     seen: Mutex<HashSet<u64>>,
     films: OnceLock<Arc<Desk>>,
     gl: OnceLock<Arc<gpu::Desk>>,
+    /// Microphones and cameras that it uses.
+    holds: Mutex<HashMap<u64, crate::capture::Running>>,
+    /// What the user has allowed: origins, with sound, a camera or both.
+    allowed: Mutex<HashSet<(String, bool)>>,
 }
 
 impl Site {
+    pub fn holds(&self) -> MutexGuard<'_, HashMap<u64, crate::capture::Running>> {
+        lock(&self.holds)
+    }
+
+    /// Whether a page has shown that it comes from there.
+    pub fn has_origin(&self, origin: &str) -> bool {
+        lock(&self.origins).contains(origin)
+    }
+
+    pub fn allow(&self, origin: &str, picture: bool) {
+        lock(&self.allowed).insert((origin.into(), picture));
+    }
+
+    pub fn is_allowed(&self, origin: &str, picture: bool) -> bool {
+        lock(&self.allowed).contains(&(origin.into(), picture))
+    }
+
+    /// Sends something that is only good if it arrives soon.
+    pub fn send_late(&self, size: usize, most: usize, m: ToSite) {
+        if self.queued.load(Ordering::Relaxed) <= most {
+            self.queued.fetch_add(size, Ordering::Relaxed);
+            self.send(m);
+        }
+    }
+
     pub fn send(&self, m: ToSite) {
         if let ToSite::Close { tab } = m {
             self.look(tab, false);
@@ -377,7 +409,9 @@ impl Sites {
                 if let ToSite::Socket { event, .. } = &m {
                     written.fetch_sub(size_of_event(event), Ordering::Relaxed);
                 }
-                if let ToSite::Way { news: Path::Came(_, _, data), .. } = &m {
+                if let ToSite::Way { news: Path::Came(_, _, data), .. }
+                | ToSite::Grab { event: Held::Sound(data) | Held::Picture(_, _, data), .. } = &m
+                {
                     written.fetch_sub(data.0.len(), Ordering::Relaxed);
                 }
             }
@@ -409,6 +443,8 @@ impl Sites {
             seen: Mutex::default(),
             films: OnceLock::new(),
             gl: OnceLock::new(),
+            holds: Mutex::default(),
+            allowed: Mutex::default(),
         });
         let ear = Ear {
             currents: Currents::default(),
@@ -589,6 +625,19 @@ impl Ear {
                 ToBrowser::Socket { id, action } => self.socket(&site, id, action),
                 ToBrowser::Speech { id, action } => self.speech(&site, id, action),
                 ToBrowser::Way { id, action } => self.way(&site, id, action),
+                ToBrowser::Grab { id, action: None } => site.release(id),
+                ToBrowser::Grab { id, action: Some(Hold::Stop(picture)) } => {
+                    let mut all = site.holds();
+                    if all.get_mut(&id).is_some_and(|h| h.stop(picture)) {
+                        all.remove(&id);
+                    }
+                }
+                // The user has to be asked, so the window goes on with it.
+                ToBrowser::Grab { id, action: Some(Hold::Open(ref page, _)) }
+                    if site.holds().len() >= MAX_HOLDS || !site.has_origin(&origin(page)) =>
+                {
+                    site.refuse(id, Why::Denied);
+                }
                 ToBrowser::Film { id, action } if self.films => self.film(&site).act(id, action),
                 ToBrowser::Film { .. } => {}
                 ToBrowser::Gl { id, action } if self.gl => self.gl(&site).act(id, action),
@@ -688,6 +737,25 @@ impl Ear {
             }
             Call::Store { tab, call } if own(call.origin()) => Answer::Stored(self.store(tab, placed(call, site))),
             Call::File { origin: ref asked, .. } if !own(asked) => Answer::Refused,
+            Call::Devices { page } if own(&origin(&page)) => {
+                let (weak, from) = (Arc::downgrade(site), origin(&page));
+                // Asking the system for them takes a moment.
+                let list = move || {
+                    let all = crate::capture::devices();
+                    let Some(site) = weak.upgrade() else { return };
+                    let (hears, sees) = (site.is_allowed(&from, false), site.is_allowed(&from, true));
+                    let named = all.into_iter().map(|d| {
+                        let is_known = if d.kind == capture::Kind::Camera { sees } else { hears };
+                        let kind = d.kind as u8;
+                        if is_known { Named { kind, id: d.id, name: d.name } } else { Named::unknown(kind) }
+                    });
+                    site.send(ToSite::Reply { id, answer: Answer::Devices(named.collect()) });
+                };
+                match std::thread::Builder::new().name("devices".into()).spawn(list) {
+                    Ok(_) => return,
+                    Err(_) => Answer::Refused,
+                }
+            }
             Call::Get { ref page, .. } | Call::Fetch { ref page, .. } | Call::Part { ref page, .. }
                 if !own(&origin(page)) =>
             {
@@ -983,7 +1051,7 @@ fn without_origin(call: Call, own: impl Fn(&str) -> bool) -> Option<Call> {
 fn page_of(call: &Call) -> Option<&Url> {
     match call {
         Call::Get { page, .. } | Call::Fetch { page, .. } | Call::Part { page, .. } => Some(page),
-        Call::Cookies { page } | Call::SetCookie { page, .. } => Some(page),
+        Call::Cookies { page } | Call::SetCookie { page, .. } | Call::Devices { page } => Some(page),
         Call::File { .. } | Call::Store { .. } => None,
     }
 }

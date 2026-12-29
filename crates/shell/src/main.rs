@@ -4,6 +4,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod capture;
 mod chrome;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod dx;
@@ -58,6 +59,7 @@ Kapcsolók:
   --scale N                képpontsűrűség (1)
   --profile MAPPA          a sütik, könyvjelzők és a gyorsítótár helye; enélkül a program melletti
                            fastshark-adatok mappa, ha van ilyen
+  --fake-devices           próbához: kérdés nélkül sípoló mikrofon és mozgó kép
   --isolate                méréskor minden fül külön folyamat, és nem osztoznak semmin
   --console                kiírja, amit az oldal szkriptjei üzennek
   --dark                   sötét oldalakat kér, ahol van ilyen
@@ -117,6 +119,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--exit-after" => a.exit_after = Some(number(value()?)?),
             "--profile" => a.profile = Some(value()?.into()),
             "--isolate" => a.isolate = true,
+            "--fake-devices" => capture::pretend(),
             "--self-test" => a.self_test = true,
             "--video-report" => a.video_report = true,
             "--console" => a.console = true,

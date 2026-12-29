@@ -9,12 +9,13 @@ use crate::glide::{self, Glide};
 use crate::gpu;
 use crate::os;
 use crate::proto::{
-    self, Answer, Call, Cursor, FileJob, Framed, Frozen, Given, Hello, Hole, Kind, Look, Mail, Open, Path, Report,
-    Served, SocketAction, SocketEvent, Step, TabEvent, TabInput, ToBrowser, ToSite, Under,
+    self, Answer, Call, Cursor, FileJob, Framed, Frozen, Given, Held, Hello, Hold, Hole, Kind, Look, Mail, Open, Path,
+    Report, Served, SocketAction, SocketEvent, Step, TabEvent, TabInput, ToBrowser, ToSite, Under,
 };
 use crate::shared::Paper;
 use crate::sound::Ring;
 use crate::wire::{self, Blob};
+use fastshark_engine::capture::{self, Why};
 use fastshark_engine::css::color::Color;
 use fastshark_engine::depot::{Depot, FileAnswer, FileCall};
 use fastshark_engine::dom::{Document, NodeId};
@@ -82,6 +83,7 @@ struct Client {
     /// Pages that let something be read aloud.
     speakers: Mutex<HashMap<u64, speech::Tell>>,
     ways: Mutex<HashMap<u64, ways::Tell>>,
+    grabs: Mutex<HashMap<u64, capture::Tell>>,
     /// Films that the graphics card helps with, and how much memory each has.
     films: Mutex<HashMap<u64, (Sender<film::Heard>, usize)>>,
     /// Pages that draw with it.
@@ -137,6 +139,26 @@ impl Client {
         if let Some(l) = self.sockets.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
             (l.tell)(e);
         }
+    }
+
+    fn grabbed(&self, id: u64, e: Held) {
+        let tell = self.grabs.lock().unwrap_or_else(PoisonError::into_inner).get(&id).cloned();
+        let Some(tell) = tell else { return };
+        tell(match e {
+            Held::Allowed(sound, picture) => capture::Event::Allowed { sound, picture },
+            Held::Refused(w) => capture::Event::Refused(match w {
+                0 => Why::Denied,
+                1 => Why::Missing,
+                _ => Why::Busy,
+            }),
+            Held::Sound(b) => {
+                let one =
+                    |f: &[u8; 4]| [[f[0], f[1]], [f[2], f[3]]].map(|v| f32::from(i16::from_le_bytes(v)) / 32768.0);
+                capture::Event::Sound(b.0.as_chunks::<4>().0.iter().map(one).collect())
+            }
+            Held::Picture(w, h, b) => capture::Event::Picture(w, h, b.0),
+            Held::Ended(picture) => capture::Event::Ended(picture),
+        });
     }
 
     fn moved(&self, id: u64, news: Path) {
@@ -500,6 +522,25 @@ impl Drop for Voice {
     }
 }
 
+/// Devices that the browser has opened.
+struct Taken {
+    client: Arc<Client>,
+    id: u64,
+}
+
+impl capture::Open for Taken {
+    fn stop(&self, picture: bool) {
+        self.client.send(&ToBrowser::Grab { id: self.id, action: Some(Hold::Stop(picture)) });
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        self.client.grabs.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.id);
+        self.client.send(&ToBrowser::Grab { id: self.id, action: None });
+    }
+}
+
 /// The ways of a call, which only the browser may use.
 struct Road {
     client: Arc<Client>,
@@ -725,6 +766,7 @@ pub fn main() -> ExitCode {
         sockets: Mutex::default(),
         speakers: Mutex::default(),
         ways: Mutex::default(),
+        grabs: Mutex::default(),
         films: Mutex::default(),
         drawers: Mutex::default(),
         cookies: Mutex::default(),
@@ -747,6 +789,23 @@ pub fn main() -> ExitCode {
         let id = line.next.fetch_add(1, Ordering::Relaxed);
         line.ways.lock().unwrap_or_else(PoisonError::into_inner).insert(id, tell);
         Some(Box::new(Road { client: line.clone(), id }))
+    }));
+    let line = client.clone();
+    let _ = capture::HOST.set(Box::new(move |page, wish, tell| {
+        let id = line.next.fetch_add(1, Ordering::Relaxed);
+        line.grabs.lock().unwrap_or_else(PoisonError::into_inner).insert(id, tell);
+        line.send(&ToBrowser::Grab { id, action: Some(Hold::Open(page.clone(), wish)) });
+        Some(Box::new(Taken { client: line.clone(), id }))
+    }));
+    let line = client.clone();
+    let _ = capture::DEVICES.set(Box::new(move |page| {
+        let Answer::Devices(all) = line.call(Call::Devices { page: page.clone() }) else { return Vec::new() };
+        let kind = |k| match k {
+            0 => capture::Kind::Microphone,
+            1 => capture::Kind::Camera,
+            _ => capture::Kind::Speaker,
+        };
+        all.into_iter().map(|d| capture::Device { kind: kind(d.kind), id: d.id, name: d.name }).collect()
     }));
     if hello.gl {
         let line = client.clone();
@@ -781,6 +840,7 @@ pub fn main() -> ExitCode {
             Ok(ToSite::Socket { id, event }) => client.heard(id, event),
             Ok(ToSite::Speech { id, event }) => client.spoken(id, event),
             Ok(ToSite::Way { id, news }) => client.moved(id, news),
+            Ok(ToSite::Grab { id, event }) => client.grabbed(id, event),
             // Elsewhere memory has to be taken in the order in which it came.
             Ok(ToSite::Film { id, event }) if cfg!(windows) || !matches!(event, film::Event::Ready { .. }) => {
                 client.filmed(id, event);
@@ -1023,6 +1083,7 @@ impl Site {
             | ToSite::Socket { .. }
             | ToSite::Speech { .. }
             | ToSite::Way { .. }
+            | ToSite::Grab { .. }
             | ToSite::Cookies
             | ToSite::Cleared
             | ToSite::Screen(_) => {}

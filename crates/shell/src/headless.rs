@@ -5,8 +5,9 @@ use crate::frames::{Drawn, Frames, Wanted};
 use crate::internal;
 use crate::os;
 use crate::profile::Profile;
-use crate::proto::{Look, Open, TabEvent, TabInput, ToBrowser, ToSite};
+use crate::proto::{Hold, Look, Open, TabEvent, TabInput, ToBrowser, ToSite};
 use crate::sites::{Event, Screen, Settings, Site, Sites, What};
+use fastshark_engine::capture::{self, Why};
 use fastshark_engine::paint::Rect;
 use fastshark_engine::{Engine, Error, Url, Viewport, image, page};
 use std::io::{Read, Write};
@@ -138,6 +139,7 @@ impl Browser {
                 }
                 ToBrowser::Look { tab: id, look, .. } if id == tab.id => tab.look = look,
                 ToBrowser::Event { tab, doc, event } => drop(self.frames.event(e.site, tab, doc, event)),
+                ToBrowser::Grab { id, action: Some(Hold::Open(page, wish)) } => grab(&tab.site, id, &page, wish),
                 _ => {}
             },
         }
@@ -168,7 +170,13 @@ impl Browser {
                     continue;
                 }
                 What::Gone if e.site == tab.site.id => return Err("az oldal folyamata összeomlott".into()),
-                What::Message(m, _ticket) if e.site == tab.site.id => *m,
+                What::Message(m, _ticket) if e.site == tab.site.id => match *m {
+                    ToBrowser::Grab { id, action: Some(Hold::Open(page, wish)) } => {
+                        grab(&tab.site, id, &page, wish);
+                        continue;
+                    }
+                    m => m,
+                },
                 _ => continue,
             };
             match m {
@@ -288,14 +296,15 @@ fn serve() -> std::io::Result<u16> {
             let worker = "oninstall = e => e.waitUntil(caches.open('a').then(c => c.put('/halozat-nelkul', new Response(\
                 '<!doctype html><title>tárolt</title>', { headers: { 'content-type': 'text/html' } }))));\
                 onfetch = e => e.respondWith(caches.match(e.request).then(r => r || fetch(e.request)))";
-            let call = "<!doctype html><title>x</title><canvas id=c width=64 height=64></canvas><script>(async () => { \
-                const l = [0, 1].map(() => new RTCPeerConnection()), [a, b] = l, g = c.getContext('2d'), v = document.createElement('video'); let said = '';\
+            let call = "<!doctype html><title>x</title><script>(async () => { \
+                const l = [0, 1].map(() => new RTCPeerConnection()), [a, b] = l, v = document.createElement('video'); let said = '';\
                 l.forEach((p, i) => p.onicecandidate = e => e.candidate && l[1 - i].addIceCandidate(e.candidate));\
-                setInterval(() => { g.fillStyle = '#' + Math.random().toString(16).slice(2, 8); g.fillRect(0, 0, 64, 64); \
-                if (said && v.videoWidth) document.title = `vége: ${said} ${v.videoWidth}x${v.videoHeight}` }, 40);\
-                a.addTrack(c.captureStream().getTracks()[0]); const d = a.createDataChannel('x'); d.onopen = () => d.send('szia');\
+                setInterval(async () => { const n = [...(await b.getStats()).values()].filter(x => x.packetsReceived > 20);\
+                if (said && v.videoWidth && n.length === 2) document.title = `vége: ${said} ${v.videoWidth}x${v.videoHeight}` }, 40);\
+                const s = await navigator.mediaDevices.getUserMedia({ audio: true, video: { width: 64, height: 64 } });\
+                for (const t of s.getTracks()) a.addTrack(t, s); const d = a.createDataChannel('x'); d.onopen = () => d.send('szia');\
                 b.ondatachannel = e => e.channel.onmessage = m => said = m.data; v.muted = true;\
-                b.ontrack = e => { v.srcObject = new MediaStream([e.track]); v.play() };\
+                b.ontrack = e => { v.srcObject = e.streams[0]; v.play() };\
                 await a.setLocalDescription(); await b.setRemoteDescription(a.localDescription); await b.setLocalDescription();\
                 await a.setRemoteDescription(b.localDescription) })()</script>";
             let kind = if path == "/kisegito.js" { "text/javascript" } else { "text/html" };
@@ -351,6 +360,17 @@ fn frames_test(b: &mut Browser, o: &Options, port: u16, check: &mut impl FnMut(&
     Ok(())
 }
 
+/// Nobody is there to ask.
+fn grab(site: &Arc<Site>, id: u64, page: &Url, wish: capture::Wanted) {
+    if !crate::capture::pretends() {
+        return site.refuse(id, Why::Denied);
+    }
+    for picture in [false, true] {
+        site.allow(&crate::sites::origin(page), picture);
+    }
+    site.grab(id, wish);
+}
+
 /// A page that its service worker keeps, so that no server is needed.
 fn services_test(b: &mut Browser, o: &Options, port: u16, check: &mut impl FnMut(&str, bool)) -> Result<(), String> {
     let url = |s: &str| Url::parse(&format!("http://{s}")).map_err(|e| e.to_string());
@@ -379,6 +399,7 @@ fn services_test(b: &mut Browser, o: &Options, port: u16, check: &mut impl FnMut
 
 /// Two ends of a call in one page: their packets go through the browser.
 fn calls_test(b: &mut Browser, o: &Options, port: u16, check: &mut impl FnMut(&str, bool)) -> Result<(), String> {
+    crate::capture::pretend();
     let url = Url::parse(&format!("http://127.0.0.1:{port}/hivas")).map_err(|e| e.to_string())?;
     let mut tab = b.open(&url, o)?;
     let end = Instant::now() + Duration::from_secs(30);
@@ -386,7 +407,7 @@ fn calls_test(b: &mut Browser, o: &Options, port: u16, check: &mut impl FnMut(&s
         let Ok(e) = b.events.recv_timeout(Duration::from_millis(100)) else { continue };
         b.handle(e, &mut tab);
     }
-    check("hívás két végpont között, képpel és üzenettel", tab.look.title == "vége: szia 64x64");
+    check("hívás két végpont között, próbakamerával, hanggal és üzenettel", tab.look.title == "vége: szia 64x64");
     Ok(())
 }
 

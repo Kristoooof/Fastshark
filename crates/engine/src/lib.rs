@@ -7,6 +7,7 @@ pub mod avif;
 pub mod bidi;
 pub mod cache;
 pub mod canvas;
+pub mod capture;
 pub mod cookies;
 pub mod crew;
 pub mod crypto;

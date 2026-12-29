@@ -4,6 +4,7 @@ use crate::freeze::{self, Kept};
 use crate::proto::{Look, TabInput, ToSite};
 use crate::sites::Site;
 use crate::wire::Blob;
+use fastshark_engine::capture::{Wanted, Why};
 use fastshark_engine::script::{DialogKind, History, Past, Saved};
 use fastshark_engine::session::TextField;
 use fastshark_engine::{Navigation, Url};
@@ -64,6 +65,35 @@ fn checked(s: Saved) -> Saved {
     Saved { key: name(s.key), id: name(s.id), data }
 }
 
+/// Which process wants something, the number it has there, for whom, and what.
+pub struct Asked {
+    pub site: Arc<Site>,
+    pub id: u64,
+    pub origin: String,
+    pub wish: Wanted,
+}
+
+impl Asked {
+    /// The user has said yes.
+    pub fn allow(&mut self) {
+        for (wanted, picture) in [(self.wish.sound.is_some(), false), (self.wish.picture.is_some(), true)] {
+            if wanted && !self.wish.picture.as_ref().is_some_and(|p| p.screen) {
+                self.site.allow(&self.origin, picture);
+            }
+        }
+        self.site.grab(std::mem::take(&mut self.id), self.wish.clone());
+    }
+}
+
+impl Drop for Asked {
+    /// Without an answer it is a no.
+    fn drop(&mut self) {
+        if self.id != 0 {
+            self.site.refuse(self.id, Why::Denied);
+        }
+    }
+}
+
 /// A question of the page, waiting for the user.
 pub struct Dialog {
     pub id: u64,
@@ -72,6 +102,8 @@ pub struct Dialog {
     pub field: TextField,
     /// A server asks for a name and this password.
     pub login: Option<(Url, TextField)>,
+    /// A page wants to hear or see the user.
+    pub grab: Option<Asked>,
 }
 
 impl Dialog {

@@ -9,10 +9,11 @@ use crate::menu::{self, Act, Menu};
 use crate::os;
 use crate::picker;
 use crate::profile::Profile;
-use crate::proto::{Cursor, Frozen, Given, Look, Open, TabEvent, TabInput, ToBrowser, ToSite, Under};
+use crate::proto::{Cursor, Frozen, Given, Hold, Look, Open, TabEvent, TabInput, ToBrowser, ToSite, Under};
 use crate::sites::{self, Screen, Settings, Site, Sites, What};
 use crate::small::{self, SmallWindow};
-use crate::tab::{Arrived, Dialog, Tab};
+use crate::tab::{Arrived, Asked, Dialog, Tab};
+use fastshark_engine::capture::{self, Why};
 use fastshark_engine::css::color::Color;
 use fastshark_engine::downloads::Download;
 use fastshark_engine::paint::{Canvas, Parts, Rect};
@@ -723,6 +724,7 @@ impl App {
                 }
             }
             ToBrowser::Port { port, parcel } => self.frames.port(site, port, parcel),
+            ToBrowser::Grab { id, action: Some(Hold::Open(page, wish)) } => self.asks_to_grab(site, id, &page, wish),
             ToBrowser::Frame { tab, doc, buffer, half, changed, holes, .. } => {
                 if self.screen.frame(site, tab, doc, buffer, half) {
                     self.frames.holes(tab, &holes);
@@ -1017,7 +1019,7 @@ impl App {
                 let mut field = TextField::default();
                 field.set(&short(&value, 10_000));
                 field.focus();
-                tab.dialog = Some(Dialog { id, kind, text: short(&text, 2000), field, login: None });
+                tab.dialog = Some(Dialog { id, kind, text: short(&text, 2000), field, login: None, grab: None });
                 self.look_again();
             }
             TabEvent::Stored { key, old, new } => {
@@ -1051,12 +1053,50 @@ impl App {
         }
     }
 
+    /// A page wants to use a microphone, a camera or the screen. Only the one
+    /// that the user looks at may ask.
+    fn asks_to_grab(&mut self, site: u64, id: u64, page: &Url, wish: capture::Wanted) {
+        let t = &self.tabs[self.active];
+        let own = t.site.iter().cloned().chain(self.frames.sites_of(t.id)).find(|s| s.id == site);
+        let Some(site) = own else {
+            // Its process has another tab, which has to wait for its turn.
+            let other = self.tabs.iter().filter_map(|t| t.site.as_ref()).find(|s| s.id == site);
+            return other.into_iter().for_each(|s| s.refuse(id, Why::Denied));
+        };
+        let origin = sites::origin(page);
+        let is_screen = wish.picture.as_ref().is_some_and(|p| p.screen);
+        let known = |wanted: bool, picture| !wanted || site.is_allowed(&origin, picture);
+        // For the screen it is a question each time.
+        if !is_screen && known(wish.sound.is_some(), false) && known(wish.picture.is_some(), true) {
+            return site.grab(id, wish);
+        }
+        if t.dialog.is_some() {
+            return site.refuse(id, Why::Denied);
+        }
+        let who = page.host_str().unwrap_or("Ez a fájl");
+        let what = match (&wish.sound, &wish.picture) {
+            (_, Some(p)) if p.screen => "látni szeretné a teljes képernyődet. Amíg engeded, mindent lát, ami rajta van",
+            (Some(_), Some(_)) => "használni szeretné a mikrofonodat és a kamerádat",
+            (None, _) => "használni szeretné a kamerádat",
+            (Some(_), None) => "használni szeretné a mikrofonodat",
+        };
+        let text = format!("{who} {what}.");
+        let grab = Some(Asked { site, id, origin, wish });
+        let dialog = Dialog { id: 0, kind: DialogKind::Confirm, text, field: TextField::default(), login: None, grab };
+        self.tabs[self.active].dialog = Some(dialog);
+        self.look_again();
+    }
+
     fn answer_dialog(&mut self, accept: bool) {
         let t = &mut self.tabs[self.active];
         if let Some(d) = t.dialog.take_if(|d| d.login.is_some()) {
             if let Some((url, password)) = d.login.filter(|_| accept) {
                 self.engine.net.logins.set(&url, &d.field.text, &password.text);
                 self.load(self.active, true);
+            }
+        } else if let Some(mut d) = t.dialog.take_if(|d| d.grab.is_some()) {
+            if let Some(a) = d.grab.as_mut().filter(|_| accept) {
+                a.allow();
             }
         } else if let Some(d) = t.dialog.take() {
             t.tell(TabInput::Answer { id: d.id, value: accept.then_some(d.field.text) });
@@ -1453,7 +1493,13 @@ impl App {
                 (d.name(), internal::progress(d), part)
             }
         });
-        let titles: Vec<_> = self.tabs.iter().map(|t| (t.title(), t.loading.is_some())).collect();
+        let title = |t: &Tab| {
+            // Whoever listens or looks has to be seen at any time.
+            let watched = t.site.as_ref().is_some_and(|s| s.is_watching())
+                || self.frames.sites_of(t.id).iter().any(|s| s.is_watching());
+            if watched { format!("● {}", t.title()) } else { t.title() }
+        };
+        let titles: Vec<_> = self.tabs.iter().map(|t| (title(t), t.loading.is_some())).collect();
         let tab = &self.tabs[self.active];
         let why: Vec<char> = tab.why.chars().collect();
         let why: [String; 3] = std::array::from_fn(|i| why.iter().skip(i * 62).take(62).collect());
@@ -1507,7 +1553,10 @@ impl App {
             text: &d.text,
             field: (d.kind == DialogKind::Prompt).then_some(&d.field),
             password: d.login.as_ref().map(|l| &l.1),
-            buttons: ("OK", (d.kind != DialogKind::Alert).then_some("Mégse")),
+            buttons: match d.grab {
+                Some(_) => ("Engedem", Some("Tiltom")),
+                None => ("OK", (d.kind != DialogKind::Alert).then_some("Mégse")),
+            },
         });
         let state = chrome::State { dialog: asked.or(stuck), ..state };
         let changed = std::mem::take(&mut self.changed);
@@ -2516,7 +2565,7 @@ fn login_dialog(url: &Url, realm: &str) -> Dialog {
     let mut field = TextField::default();
     field.focus();
     let login = Some((url.clone(), TextField::default()));
-    Dialog { id: 0, kind: DialogKind::Prompt, text, field, login }
+    Dialog { id: 0, kind: DialogKind::Prompt, text, field, login, grab: None }
 }
 
 /// Keys that text fields know, by the names that scripts have for them.

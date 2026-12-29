@@ -8,6 +8,7 @@ use crate::film;
 use crate::gpu;
 use crate::wire;
 use crate::wire::Blob;
+use fastshark_engine::capture::{Eye, Wanted as Devices};
 use fastshark_engine::net::{Answered, CacheMode, Credentials, Manner, Post, Redirect, ReferrerPolicy};
 use fastshark_engine::pads::Pad;
 use fastshark_engine::script::frames::{Address, Around, Limits, Opener};
@@ -23,6 +24,11 @@ use std::sync::Arc;
 /// From the browser to the process of a site.
 #[derive(Debug)]
 pub enum ToSite {
+    /// From a microphone or a camera.
+    Grab {
+        id: u64,
+        event: Held,
+    },
     /// Something has come for a call.
     Way {
         id: u64,
@@ -124,6 +130,7 @@ pub enum ToSite {
 }
 
 wire!(enum ToSite {
+    Grab { id, event },
     Way { id, news },
     Gl { id, event },
     Film { id, event },
@@ -175,6 +182,56 @@ wire!(
         Failed(id),
     }
 );
+
+#[derive(Debug)]
+pub enum Hold {
+    /// For the page with this address.
+    Open(Url, Devices),
+    /// `true`: no pictures any more, `false`: no sound.
+    Stop(bool),
+}
+wire!(
+    enum Hold {
+        Open(u, w),
+        Stop(p),
+    }
+);
+wire!(struct Devices { sound, picture });
+wire!(struct Eye { device, screen, width, height, rate });
+
+/// See [`fastshark_engine::capture::Event`]. Sound has 16 bits.
+#[derive(Debug)]
+pub enum Held {
+    Allowed(Option<String>, Option<String>),
+    Refused(u8),
+    Sound(Blob),
+    Picture(u32, u32, Blob),
+    Ended(bool),
+}
+wire!(
+    enum Held {
+        Allowed(s, p),
+        Refused(w),
+        Sound(b),
+        Picture(w, h, b),
+        Ended(p),
+    }
+);
+
+/// Something that can be opened: what kind, its number and its name.
+#[derive(Debug)]
+pub struct Named {
+    pub kind: u8,
+    pub id: String,
+    pub name: String,
+}
+wire!(struct Named { kind, id, name });
+
+impl Named {
+    pub fn unknown(kind: u8) -> Named {
+        Named { kind, id: String::new(), name: String::new() }
+    }
+}
 
 /// See [`fastshark_engine::rtc::ways::Act`].
 #[derive(Debug)]
@@ -461,6 +518,12 @@ pub type Corners = ((i32, i32), (i32, i32));
 /// From the process of a site to the browser.
 #[derive(Debug)]
 pub enum ToBrowser {
+    /// A page wants to hear or see the user. Without an action it does not
+    /// any more.
+    Grab {
+        id: u64,
+        action: Option<Hold>,
+    },
     /// A page talks to another browser. Without an action it is over.
     Way {
         id: u64,
@@ -556,6 +619,7 @@ pub enum ToBrowser {
 }
 
 wire!(enum ToBrowser {
+    Grab { id, action },
     Way { id, action },
     Gl { id, action },
     Film { id, action },
@@ -857,6 +921,10 @@ wire!(enum TabEvent {
 /// the site of the process.
 #[derive(Debug)]
 pub enum Call {
+    /// The microphones and cameras of the computer.
+    Devices {
+        page: Url,
+    },
     /// Pictures, styles, fonts and scripts.
     Get {
         url: Url,
@@ -903,7 +971,7 @@ pub enum Call {
 wire!(enum Call {
     Get { url, kind, page, reload }, Fetch { url, method, headers, body, credentials, cors, page, manner },
     Cookies { page }, SetCookie { page, text }, Store { tab, call }, File { origin, job },
-    Part { url, page, from, length },
+    Part { url, page, from, length }, Devices { page },
 });
 
 /// The kinds a page may ask for; documents are up to the browser.
@@ -925,6 +993,7 @@ wire!(
 
 #[derive(Debug)]
 pub enum Answer {
+    Devices(Vec<Named>),
     Got {
         url: Url,
         status: u16,
@@ -960,7 +1029,7 @@ pub enum Answer {
 wire!(enum Answer {
     Got { url, status, content_type, body, fresh_for },
     Head { url, redirected, status, status_text, headers, kind }, Data(b), End, Failed(s), Text(s), Stored(a),
-    Names(n), Bytes(b), Number(n), Refused, Part { bytes, whole, total },
+    Names(n), Bytes(b), Number(n), Refused, Part { bytes, whole, total }, Devices(l),
 });
 
 /// A document that a service worker has made.

@@ -58,7 +58,7 @@ impl Aims {
 }
 
 enum Tool {
-    Vp8(vp8_encoder::Encoder),
+    Vp8(Box<vp8_encoder::Encoder>),
     Vp9(Box<VideoEncoder>, u32, Instant),
     /// The settings go in front of each whole picture.
     Hard(Box<dyn Coder>, Option<NalText>, u32, Instant),
@@ -69,7 +69,7 @@ impl Tool {
         Ok(match codec {
             Codec::Vp8 => {
                 let c = vp8_encoder::EncoderConfig::new(w as u32, h as u32, 30, bits);
-                Tool::Vp8(vp8_encoder::Encoder::new(c).map_err(|_| Broken)?)
+                Tool::Vp8(Box::new(vp8_encoder::Encoder::new(c).map_err(|_| Broken)?))
             }
             Codec::Vp9 => Tool::Vp9(Box::new(VideoEncoder::new(bits.into(), 30.0, true)?), bits, Instant::now()),
             Codec::H264 => {
