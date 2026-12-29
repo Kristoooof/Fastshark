@@ -2554,14 +2554,14 @@ fn input(vm: &mut Vm, i: Input) {
                 world(vm).acted_at = Some((m.x, m.y));
                 world(vm).used(true);
             }
-            vm.enter(|vm| mouse(vm, m));
+            vm.enter(|vm| telling_caret(vm, |vm| mouse(vm, m)));
         }
         Input::Key(k) => {
             world(vm).active = true;
             world(vm).acted = Some(Instant::now());
             world(vm).acted_at = None;
             world(vm).used(false);
-            vm.enter(|vm| key(vm, &k));
+            vm.enter(|vm| telling_caret(vm, |vm| key(vm, &k)));
         }
         Input::KeyUp(k) => {
             if listens(vm, "keyup") {
@@ -3160,6 +3160,21 @@ fn key_init(k: &Key) -> Vec<(&'static str, Value)> {
 fn open_choice(vm: &mut Vm, id: NodeId) {
     let e = wrap(vm, id);
     if let Err(e) = hook(vm, "openChoice", &[e]) {
+        report(vm, e);
+    }
+}
+
+/// Lets the page know if the cursor in a field has moved meanwhile.
+fn telling_caret(vm: &mut Vm, work: impl FnOnce(&mut Vm)) {
+    let at = |vm: &mut Vm| {
+        let w = world(vm);
+        w.session.field.as_ref().map(|f| (f.node, f.text.cursor, f.text.anchor))
+    };
+    let before = at(vm);
+    work(vm);
+    if at(vm).is_some_and(|a| Some(a) != before)
+        && let Err(e) = hook(vm, "caretMoved", &[])
+    {
         report(vm, e);
     }
 }

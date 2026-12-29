@@ -2334,8 +2334,9 @@ const chosen = { range: null, back: false, told: false, quiet: false };
 const chose = () => {
   if (!chosen.quiet) { const s = chosen.range && chosen.range[RANGE]; if (!s) $.select(); else if (chosen.back) $.select(s.b, s.j, s.a, s.i); else $.select(s.a, s.i, s.b, s.j); }
   if (EDIT.shown || hostOf(chosen.range && chosen.range[RANGE].b)) editMoved();
-  if (!chosen.told) { chosen.told = true; $.task(() => { chosen.told = false; dispatch(doc, trust(new Event('selectionchange')), true); }); }
+  choseLater();
 };
+const choseLater = $.caretMoved = () => { if (!chosen.told) { chosen.told = true; $.task(() => { chosen.told = false; dispatch(doc, trust(new Event('selectionchange')), true); }); } };
 const rangeMoved = s => { if (lights.used()) lights('later')(); if (chosen.range && chosen.range[RANGE] === s) { if (s.a.getRootNode() !== doc) chosen.range = null; chose(); } };
 const pick = (r, back = false) => { if (chosen.range === r && !r) return; chosen.range = r; chosen.back = back; chose(); };
 const inPage = n => n.getRootNode({ composed: true }) === doc;
@@ -4246,7 +4247,7 @@ $.focusMoved = (from, to) => {
   if (from) changedText(from);
   if (to && 'selectionStart' in to) { cached(to, 'typed', () => to.value); to[CACHE].typed = to.value; }
   const send = (t, type, related, bubbles) => { if (t) dispatch(t, trust(new FocusEvent(type, { relatedTarget: related, bubbles, composed: true })), true); };
-  send(from, 'blur', to, false); send(from, 'focusout', to, true); send(to, 'focus', from, false); send(to, 'focusin', from, true);
+  send(from, 'blur', to, false); send(from, 'focusout', to, true); send(to, 'focus', from, false); if ($.focused() === to) send(to, 'focusin', from, true);
   editFocus($.focused());
 };
 $.error = report;
