@@ -93,6 +93,7 @@ fn console(html: &str) -> Vec<String> {
         files: Default::default(),
         kept: None,
         around: None,
+        opener: None,
     };
     let sink = move |o| drop(tx.lock().expect("sink").send(o));
     let script = script::start(engine, page, setup, Arc::new(sink)).expect("thread");
@@ -406,6 +407,7 @@ fn draw_changes(root: &str, seed: u32) {
         files: Default::default(),
         kept: None,
         around: None,
+        opener: None,
     };
     let page = page::from_html(&engine, &url, &html);
     let sink = move |o| drop(tx.lock().expect("sink").send(o));
@@ -762,6 +764,7 @@ fn films_alone() {
         files: Default::default(),
         kept: None,
         around: None,
+        opener: None,
     };
     let page = page::from_html(&engine, &url, html);
     let sink = move |o| drop(tx.lock().expect("sink").send(o));
@@ -831,6 +834,7 @@ fn freezing() {
             files: Default::default(),
             kept,
             around: None,
+            opener: None,
         };
         let page = page::from_html(&engine, &url, html);
         let sink = move |o| drop(tx.lock().expect("sink").send(o));

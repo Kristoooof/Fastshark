@@ -104,6 +104,9 @@ pub enum Input {
     /// A message for a window: the number of its frame or 0, who sent it, and
     /// the origin of that.
     Posted(u64, frames::Address, String, worker::Parcel),
+    /// About a window that this page has opened, or that has opened it:
+    /// whether it is gone, and its address if the page may know it.
+    Window(u64, bool, Option<String>),
     /// The user went into the frame with this number.
     IntoFrame(u64),
     /// The page in the frame with this number has the whole screen, or not.
@@ -263,6 +266,16 @@ pub enum Output {
     },
     /// Another page for a window that is not here.
     Lead(u64, Navigation),
+    /// Another window, empty without an address. `from` is a frame or 0.
+    Popup {
+        number: u64,
+        from: u64,
+        to: Option<Url>,
+        name: String,
+    },
+    /// Close a window, or bring it to the front.
+    Shut(u64),
+    Front(u64),
     /// A film has another picture.
     Film,
     /// The page wants the whole screen, or not any more.
@@ -392,6 +405,8 @@ pub struct Setup {
     pub kept: Option<String>,
     /// Set if the page is in a frame of another one that is not here.
     pub around: Option<frames::Around>,
+    /// Set if a page has opened this window and wants to hear of it.
+    pub opener: Option<frames::Opener>,
 }
 
 /// Files that scripts made, with their type, by address. A page and its
@@ -546,6 +561,9 @@ pub(crate) struct World {
     above: Option<frames::Above>,
     /// The same if the browser looks after that.
     around: Option<frames::Around>,
+    opener: Option<frames::Opener>,
+    /// The names of the windows that the page has opened.
+    popups: Vec<String>,
     /// What the address looks like, for pages without one.
     alias: Option<&'static str>,
     /// A worker, and no page at all.
@@ -839,6 +857,8 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         frames: HashMap::default(),
         above: None,
         around: setup.around.clone(),
+        opener: setup.opener.clone(),
+        popups: Vec::new(),
         alias: None,
         worker: setup.worker.is_some(),
         ended: false,
@@ -2344,6 +2364,16 @@ fn input(vm: &mut Vm, i: Input) {
     match i {
         Input::Framed(number, load, answer) => frames::answered(vm, number, load, answer),
         Input::Posted(to, from, origin, parcel) => frames::posted(vm, to, from, &origin, parcel),
+        Input::Window(id, gone, url) => {
+            let url = url.map_or(Value::Null, |u| text_value(&u));
+            for r in frames::open_worlds(vm) {
+                vm.in_realm(r, |vm| {
+                    vm.enter(|vm| {
+                        drop(hook(vm, "windowTold", &[Value::Num(id as f64), Value::Bool(gone), url.clone()]))
+                    });
+                });
+            }
+        }
         Input::FrameClear(number, on) => frames::set_clear(vm, number, on),
         Input::FrameFull(number, on) => vm.enter(|vm| {
             let node = frames::element(vm, number);

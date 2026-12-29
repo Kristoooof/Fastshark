@@ -27,7 +27,7 @@ use fastshark_engine::media::{Codec, draw, hard, player};
 use fastshark_engine::net::{self, Fetch, Fetched, Flow, Request, Response, STOPPED};
 use fastshark_engine::page::Foreseen;
 use fastshark_engine::paint::{self, Canvas, Ground, Mark, Painter, Parts, Rect};
-use fastshark_engine::script::frames::{self as inner, Wish};
+use fastshark_engine::script::frames::{self as inner, NEWEST, Wish};
 use fastshark_engine::script::storage::{Mirror, Storage, StoreAnswer, StoreCall};
 use fastshark_engine::script::worker::{self, Parcel};
 use fastshark_engine::script::{self, Input, Mouse, MouseKind, Output, Script, Setup};
@@ -306,6 +306,7 @@ impl net::Remote for Outside {
                 body: body.0,
                 fresh_for,
                 framing: Default::default(),
+                apart: false,
             }),
             Answer::Failed(why) => Err(why.into()),
             _ => Err(REFUSED.to_string().into()),
@@ -940,6 +941,7 @@ impl Site {
             body: Arc::try_unwrap(body).unwrap_or_else(|b| Blob::clone(&b)).0,
             fresh_for: Duration::ZERO,
             framing: Default::default(),
+            apart: false,
         };
         let url = o.url.clone();
         self.opening.insert(tab, o);
@@ -992,6 +994,7 @@ impl Site {
                 files: Default::default(),
                 kept: freeze::for_script(&o.kept),
                 around: o.around,
+                opener: o.opener,
             };
             t.script = script::start(self.engine.clone(), page.clone(), setup, Arc::new(sink));
         }
@@ -1283,6 +1286,7 @@ impl Site {
                         body: Arc::try_unwrap(body).unwrap_or_else(|b| Blob::clone(&b)).0,
                         fresh_for: Duration::ZERO,
                         framing: Default::default(),
+                        apart: false,
                     }),
                     Framed::There(id) => inner::Answer::There(id),
                     Framed::Loaded => inner::Answer::Loaded,
@@ -1292,6 +1296,7 @@ impl Site {
             TabInput::Posted { to, from, origin, mail } => {
                 t.tell(Input::Posted(to, from, origin, parcel_of(mail)));
             }
+            TabInput::Window(id, gone, url) => t.tell(Input::Window(id, gone, url)),
         }
     }
 
@@ -1359,7 +1364,11 @@ impl Site {
         let doc = &t.page.doc;
         let target = doc.closest(node, "a").and_then(|a| doc.attr(a, "target"));
         let command = if cfg!(target_os = "macos") { t.modifiers.meta } else { t.modifiers.ctrl };
-        self.navigate(id, t, url.into(), false, new_tab || command || target == Some("_blank"));
+        let (behind, front) = (new_tab || command, target == Some("_blank"));
+        self.navigate(id, t, url.into(), false, behind || front);
+        if front && !behind {
+            self.event(id, t, TabEvent::Front(NEWEST));
+        }
     }
 
     /// Returns whether the click or key was for a form.
@@ -1513,7 +1522,10 @@ impl Site {
             }
             Output::Log { level, text } => self.console.then_some(TabEvent::Log { level, text }),
             // Only pages that a script opened may be closed by one; there are none.
-            Output::Close => None,
+            Output::Close => (!inner).then_some(TabEvent::Shut(0)),
+            Output::Popup { number, from, to, name } => Some(TabEvent::Popup { number, from, to, name }),
+            Output::Shut(id) => Some(TabEvent::Shut(id)),
+            Output::Front(id) => Some(TabEvent::Front(id)),
         };
         if let Some(e) = event {
             self.event(id, &t, e);

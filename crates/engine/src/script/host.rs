@@ -262,9 +262,12 @@ fn lead(vm: &mut Vm, by: NodeId, to: Navigation, new_tab: bool, saved: Saved) {
                 (world(vm).sink)(Output::Navigate { to, replace: false, new_tab: false });
             }
         }
-        "_blank" => (world(vm).sink)(Output::Navigate { to, replace: false, new_tab: true }),
-        _ if frames::go_by_name(vm, &target, to.clone()) => {}
-        _ => (world(vm).sink)(Output::Navigate { to, replace: false, new_tab: true }),
+        _ if frames::go_by_name(vm, &target, to.clone()) || frames::lead_popup(vm, &target, to.clone()) => {}
+        _ => {
+            let w = world(vm);
+            (w.sink)(Output::Navigate { to, replace: false, new_tab: true });
+            (w.sink)(Output::Front(frames::NEWEST));
+        }
     }
 }
 
@@ -290,6 +293,7 @@ fn open_tab(vm: &mut Vm, c: Call) -> Res {
     let u = arg_text(vm, c, 0)?;
     if let Ok(u) = Url::parse(&u) {
         go_to(vm, u, false, true, Saved::default());
+        (world(vm).sink)(Output::Front(frames::NEWEST));
     }
     NOTHING
 }

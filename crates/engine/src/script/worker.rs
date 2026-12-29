@@ -350,6 +350,7 @@ fn begin_worker(
         files: w.files.clone(),
         kept: None,
         around: None,
+        opener: None,
     };
     let sink = w.sink.clone();
     let quiet = move |o: Output| {

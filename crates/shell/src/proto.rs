@@ -8,7 +8,7 @@ use crate::film;
 use crate::wire;
 use crate::wire::Blob;
 use fastshark_engine::net::{Answered, CacheMode, Credentials, Manner, Post, Redirect, ReferrerPolicy};
-use fastshark_engine::script::frames::{Address, Around, Limits};
+use fastshark_engine::script::frames::{Address, Around, Limits, Opener};
 use fastshark_engine::script::storage::{StoreAnswer, StoreCall};
 use fastshark_engine::script::{DialogKind, History, MouseKind, Past, Saved, Small};
 use fastshark_engine::session::{Key, Modifiers};
@@ -217,16 +217,19 @@ pub struct Open {
     pub kept: Blob,
     /// Set for a page in a frame of another one.
     pub around: Option<Around>,
+    /// Set if another page has opened this window.
+    pub opener: Option<Opener>,
 }
 
 wire!(struct Open {
     tab, doc, url, posted, status, content_type, body, viewport, scale, visible, scroll, referrer, history, scripts,
-    kept, around,
+    kept, around, opener,
 });
 wire!(struct Saved { key, id, data });
 wire!(struct Past { url, saved, same });
 wire!(struct History { length, past, at, kind, from, replaced });
 wire!(struct Around { own, outer, name, alone });
+wire!(struct Opener { window, url, name });
 
 /// A frame that asks for a page.
 #[derive(Debug)]
@@ -348,6 +351,8 @@ pub enum TabInput {
         origin: String,
         mail: Mail,
     },
+    /// See [`fastshark_engine::script::Input::Window`].
+    Window(u64, bool, Option<String>),
     /// The page in the frame with this number has the whole screen, or not.
     FrameFull(u64, bool),
     /// The page in the frame with this number is transparent, or not.
@@ -366,7 +371,7 @@ wire!(enum TabInput {
     Viewport(v, s), Visible(v), Mouse { n, kind, x, y, button, modifiers }, Wheel { n, x, y, dx, dy, smooth, modifiers }, ScrollBy(y, s),
     Key(k), KeyUp(k), Paste(s), Copy { cut }, SelectAll, Went { url, key, scroll }, HistoryLength(n),
     Stored { key, old, new, url }, Find(s), FindStep(s), FindEnd, Selected, Answer { id, value }, Chosen(f), Dropped(x, y, f), Shown, Small(s), Fullscreen(on),
-    Freeze, Framed(n, l, a), Posted { to, from, origin, mail }, FrameFull(n, on), FrameClear(n, on),
+    Freeze, Framed(n, l, a), Posted { to, from, origin, mail }, Window(id, gone, url), FrameFull(n, on), FrameClear(n, on),
 });
 
 /// What the user clicked on with the right button.
@@ -709,6 +714,16 @@ pub enum TabEvent {
     },
     /// Another page for a window elsewhere.
     Lead(u64, Url, Option<Post>),
+    /// See [`fastshark_engine::script::Output::Popup`].
+    Popup {
+        number: u64,
+        from: u64,
+        to: Option<Url>,
+        name: String,
+    },
+    /// Close a window, or 0 for its own, or bring one to the front.
+    Shut(u64),
+    Front(u64),
     /// What the mouse did (its number) concerns this frame.
     Pass(u64, u64),
     /// The mouse has left this frame.
@@ -723,7 +738,17 @@ impl TabEvent {
         use TabEvent::*;
         matches!(
             self,
-            Frame(_) | FrameSize(..) | FrameGone(_) | Post { .. } | Lead(..) | Pass(..) | Left(_) | Unscrolled(_)
+            Frame(_)
+                | FrameSize(..)
+                | FrameGone(_)
+                | Post { .. }
+                | Lead(..)
+                | Pass(..)
+                | Left(_)
+                | Unscrolled(_)
+                | Popup { .. }
+                | Shut(_)
+                | Front(_)
         )
     }
 }
@@ -746,6 +771,7 @@ wire!(enum TabEvent {
     Entry { url, state, replace, saved }, Saved(s), Go(n), Copy(s), Selected(s), Message(s), Dialog { id, kind, text, value }, Choose { accept, many }, Menu(u),
     Log { level, text }, Stored { key, old, new }, Loaded, Small(s), SmallPaused(on), Fullscreen(on), Awake(on),
     Frozen(f), Frame(w), FrameSize(n, w, h), FrameGone(n), Post { to, from, mail, origin }, Lead(n, u, p), Pass(n, f), Left(f),
+    Popup { number, from, to, name }, Shut(n), Front(n),
     Unscrolled(d),
 });
 

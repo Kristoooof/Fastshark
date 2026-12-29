@@ -80,6 +80,22 @@ pub struct Around {
     pub alone: bool,
 }
 
+/// Windows that a page has opened have their number and this, everywhere in
+/// place of the number of a document. The browser knows which are meant.
+pub const POPUP: u64 = 1 << 48;
+/// The tab that the page has opened last.
+pub const NEWEST: u64 = POPUP;
+
+/// The window that has opened this one.
+#[derive(Clone, Debug, Default)]
+pub struct Opener {
+    pub window: Address,
+    /// Its address, if the page may know it.
+    pub url: Option<String>,
+    /// The name that it gave to this window.
+    pub name: String,
+}
+
 enum Inner {
     Nothing,
     Local(u32),
@@ -502,6 +518,7 @@ fn show(vm: &mut Vm, node: NodeId, page: Arc<Page>, alias: Option<&'static str>)
         files: w.files.clone(),
         kept: None,
         around: None,
+        opener: None,
     };
     let sink: super::Sink = Arc::new(move |o| up(Output::Inner(below.clone(), Box::new(o))));
     let engine = w.engine.clone();
@@ -852,6 +869,63 @@ fn frame_lead(vm: &mut Vm, c: Call) -> Res {
     NOTHING
 }
 
+/// `(name, address)`: opens another window. Returns its number, or 0 if the
+/// user has done nothing that could be the reason.
+fn popup(vm: &mut Vm, c: Call) -> Res {
+    let name = arg_text(vm, c, 0)?;
+    let to = match vm.arg(c, 1) {
+        Value::Null => None,
+        _ => match Url::parse(&arg_text(vm, c, 1)?) {
+            Ok(u) => Some(u),
+            Err(_) => return Ok(Value::Num(0.0)),
+        },
+    };
+    let w = world(vm);
+    if w.popups.len() >= MAX_FRAMES || !super::media::is_active_now(w) {
+        return Ok(Value::Num(0.0));
+    }
+    let number = w.popups.len() as u64 + 1;
+    w.popups.push(name.clone());
+    let from = w.number_for_others();
+    (w.sink)(Output::Popup { number, from, to, name });
+    Ok(Value::Num((POPUP + number) as f64))
+}
+
+/// Leads the newest window with this name elsewhere, if the page in use has
+/// opened one.
+pub fn lead_popup(vm: &mut Vm, name: &str, to: Navigation) -> bool {
+    let w = world(vm);
+    let Some(i) = w.popups.iter().rposition(|n| n == name && !n.is_empty()) else { return false };
+    (w.sink)(Output::Lead(POPUP + i as u64 + 1, to));
+    true
+}
+
+/// The window that opened this one: both parts of its number, its address or
+/// `null`, and the name that it gave.
+fn opener(vm: &mut Vm, _: Call) -> Res {
+    let Some(o) = world(vm).opener.clone() else { return Ok(Value::Null) };
+    let url = o.url.map_or(Value::Null, |u| text_value(&u));
+    let all = vec![Value::Num(o.window.0 as f64), Value::Num(o.window.1 as f64), url, text_value(&o.name)];
+    Ok(Value::Obj(vm.new_array(all)))
+}
+
+fn window_number(vm: &Vm, c: Call) -> u64 {
+    if let Value::Num(n) = vm.arg(c, 0) { n as u64 } else { 0 }
+}
+
+/// Closes a window that this page has opened.
+fn window_shut(vm: &mut Vm, c: Call) -> Res {
+    let n = window_number(vm, c);
+    (world(vm).sink)(Output::Shut(n));
+    NOTHING
+}
+
+fn window_front(vm: &mut Vm, c: Call) -> Res {
+    let n = window_number(vm, c);
+    (world(vm).sink)(Output::Front(n));
+    NOTHING
+}
+
 /// `(name, address)`: loads a page into the frame with this name. Returns
 /// whether there is one.
 fn frame_target(vm: &mut Vm, c: Call) -> Res {
@@ -908,4 +982,8 @@ pub const NATIVES: &[(&str, u32, Native)] = &[
     ("frameScreen", 2, frame_screen),
     ("frameLead", 2, frame_lead),
     ("frameTarget", 2, frame_target),
+    ("popup", 2, popup),
+    ("opener", 0, opener),
+    ("windowShut", 1, window_shut),
+    ("windowFront", 1, window_front),
 ];

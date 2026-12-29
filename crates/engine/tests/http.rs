@@ -177,6 +177,7 @@ fn console(e: &Arc<Engine>, page: Arc<Page>) -> (Vec<String>, Script) {
         files: Default::default(),
         kept: None,
         around: None,
+        opener: None,
     };
     let sink = move |o| drop(tx.lock().expect("sink").send(o));
     let script = script::start(e.clone(), page, setup, Arc::new(sink)).expect("thread");

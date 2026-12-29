@@ -622,7 +622,12 @@ fn acting(vm: &mut Vm, _: Call) -> Res {
 /// Whether the user has done anything on this page.
 /// Whether the user has just pressed something.
 fn active_now(vm: &mut Vm, _: Call) -> Res {
-    Ok(Value::Bool(world(vm).acted.is_some_and(|t| t.elapsed().as_secs() < 5)))
+    Ok(Value::Bool(is_active_now(world(vm))))
+}
+
+/// Whether the user has just done something here.
+pub fn is_active_now(w: &World) -> bool {
+    w.acted.is_some_and(|t| t.elapsed().as_secs() < 5)
 }
 
 fn active(vm: &mut Vm, _: Call) -> Res {

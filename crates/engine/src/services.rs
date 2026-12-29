@@ -234,6 +234,7 @@ impl Worker {
             files: Default::default(),
             kept: None,
             around: None,
+            opener: None,
         };
         let log = |o| {
             if let script::Output::Log { level, text } = o

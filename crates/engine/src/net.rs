@@ -82,6 +82,9 @@ pub struct Response {
     /// What a document says about pages that show it in a frame: the header
     /// `X-Frame-Options` and the rules of `Content-Security-Policy`.
     pub framing: (String, String),
+    /// A document that wants nothing to do with windows of other sites: the
+    /// header `Cross-Origin-Opener-Policy`.
+    pub apart: bool,
 }
 
 /// The network thread and its connections.
@@ -481,6 +484,7 @@ impl Net {
         let mut post = r.post;
         // Started by another site, or sent on by one along the way.
         let mut cross_site = r.referrer.is_some_and(|f| partition(f) != partition(&url));
+        let mut place = r.url.fragment().map(str::to_string);
         for _ in 0..20 {
             let own = partition(&url);
             let site = r.partition.unwrap_or(&own);
@@ -527,6 +531,10 @@ impl Net {
                 }
                 if r.kind != Kind::Document && url.scheme() == "https" {
                     let _ = next.set_scheme("https");
+                }
+                // The place in the page may come from the redirect.
+                if let Some(f) = next.fragment() {
+                    place = Some(f.to_string());
                 }
                 next.set_fragment(None);
                 if status < 307 {
@@ -585,11 +593,16 @@ impl Net {
             }
             let mut out = answer(r, url, status, e);
             out.posted = post.is_some();
+            if r.kind == Kind::Document {
+                out.url.set_fragment(place.as_deref());
+            }
             if framed {
                 let all = headers.get_all("content-security-policy");
                 let rules: Vec<_> = all.iter().map(|v| String::from_utf8_lossy(v.as_bytes())).collect();
                 out.framing = (header("x-frame-options"), rules.join(","));
             }
+            let policy = header("cross-origin-opener-policy");
+            out.apart = policy.split(';').next().is_some_and(|p| p.trim() == "same-origin");
             if p.fresh.is_none() {
                 out.fresh_for = DEFAULT_FRESH;
             }
@@ -1341,6 +1354,7 @@ fn answer(r: &Request, mut url: Url, status: u16, e: Entry) -> Response {
         body: e.body,
         fresh_for: Duration::from_secs(fresh),
         framing: Default::default(),
+        apart: false,
     }
 }
 
@@ -1452,6 +1466,7 @@ fn file(url: &Url) -> Result<Response, String> {
         body,
         fresh_for: Duration::ZERO,
         framing: Default::default(),
+        apart: false,
     })
 }
 
@@ -1530,6 +1545,7 @@ fn data(url: &Url) -> Option<Response> {
         body,
         fresh_for: DEFAULT_FRESH,
         framing: Default::default(),
+        apart: false,
     })
 }
 

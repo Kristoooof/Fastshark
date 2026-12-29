@@ -16,6 +16,7 @@ use crate::tab::{Arrived, Dialog, Tab};
 use fastshark_engine::css::color::Color;
 use fastshark_engine::downloads::Download;
 use fastshark_engine::paint::{Canvas, Parts, Rect};
+use fastshark_engine::script::frames::NEWEST;
 use fastshark_engine::script::{DialogKind, MouseKind, Small};
 use fastshark_engine::session::{self, Modifiers, TextField};
 use fastshark_engine::{Engine, Error, Navigation, Url, Viewport, page};
@@ -111,6 +112,8 @@ struct App {
     small_asked: Option<Instant>,
     /// The page or frame that the menu is about.
     menu_from: u64,
+    /// Tabs that their pages want to be closed.
+    shut: Vec<u64>,
     /// Pages that the user may mean by what is typed as address, how they are
     /// shown, and the one that was chosen with the keyboard.
     suggested: (Vec<Visit>, Vec<(String, String)>, Option<usize>),
@@ -220,6 +223,7 @@ pub fn run(
         small_wanted: None,
         small_asked: None,
         menu_from: 0,
+        shut: Vec::new(),
         suggested: Default::default(),
         tabs: Vec::new(),
         active: 0,
@@ -414,7 +418,7 @@ impl App {
             s.send(ToSite::Close { tab: tab.id });
         }
         self.sites.forget_tab(tab.id);
-        self.frames.close(tab.id);
+        let by = self.frames.ended(tab.id);
         if let Some(u) = tab.url().filter(|u| u.as_str() != internal::START) {
             self.closed.push(u.clone());
         }
@@ -422,10 +426,12 @@ impl App {
             event_loop.exit();
             return;
         }
+        // Back to the page that had opened it.
+        let by = by.filter(|_| index == self.active).and_then(|b| self.tabs.iter().position(|t| t.id == b));
         if index < self.active || self.active == self.tabs.len() {
             self.active -= 1;
         }
-        self.activate(self.active);
+        self.activate(by.unwrap_or(self.active));
     }
 
     fn navigate(&mut self, to: Navigation) {
@@ -563,7 +569,9 @@ impl App {
         };
         let entry = &tab.history[tab.position];
         let mut url = document.url.clone(); // after redirects
-        url.set_fragment(entry.to.url.fragment());
+        if url.fragment().is_none() {
+            url.set_fragment(entry.to.url.fragment());
+        }
         let kept = tab.frozen.as_ref().map(|k| k.done(entry.document, &url)).unwrap_or_default();
         let open = Open {
             tab: id,
@@ -582,6 +590,7 @@ impl App {
             scripts: true,
             kept,
             around: None,
+            opener: self.frames.opener(id, &document.url, document.apart),
         };
         // Only answers to forms are needed again.
         let kept = if document.posted { document } else { Arrived { body: Arc::default(), ..document } };
@@ -595,7 +604,7 @@ impl App {
         let tab = &mut self.tabs[index];
         let Some((new, document)) = tab.opening.take_if(|(s, _)| s.id == site) else { return };
         tab.loading = None;
-        self.frames.begin(id, &new, doc, &document.url);
+        self.frames.begin(id, &new, doc, &document.url, document.apart);
         self.frames.set_visible(id, index == self.active);
         if let Some(old) = tab.site.replace(new.clone()).filter(|old| !Arc::ptr_eq(old, &new)) {
             old.send(ToSite::Close { tab: id });
@@ -609,7 +618,10 @@ impl App {
         }
         let fragment = entry.to.url.fragment().map(str::to_string);
         entry.to.url = document.url.clone();
-        entry.to.url.set_fragment(fragment.as_deref());
+        if document.url.fragment().is_none() {
+            entry.to.url.set_fragment(fragment.as_deref());
+        }
+        self.frames.moved(id, &entry.to.url);
         if document.posted {
             entry.answer = Some(document);
         } else {
@@ -779,6 +791,11 @@ impl App {
     /// Opens the window that a page may have, and closes that of a page that
     /// is gone.
     fn watch_small(&mut self, event_loop: &ActiveEventLoop) {
+        for id in std::mem::take(&mut self.shut) {
+            if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                self.close_tab(i, event_loop);
+            }
+        }
         if let Some((site, of, tab, size)) = self.small_wanted.take() {
             self.small = SmallWindow::open(event_loop, &self.context, site.clone(), of, tab, size);
             if self.small.is_none() {
@@ -833,6 +850,31 @@ impl App {
                 }
             }
             Wanted::Choose { slot, doc, accept, many } => self.choose((slot, doc), accept, many),
+            Wanted::Popup { tab, by, doc, inner, number, to, name } => {
+                if tab != self.tab().id {
+                    return;
+                }
+                let blank = || Url::parse("about:blank").map(Navigation::from);
+                let Some(to) = to.or_else(|| blank().ok()) else { return };
+                // Known before its page comes.
+                let id = self.next_id + 1;
+                self.frames.is_popup(id, by, doc, inner, number, name);
+                self.open_tab(to, true);
+                debug_assert!(self.tab().id == id);
+            }
+            Wanted::Shut(id) => {
+                let may = self.frames.has_opener(id);
+                if by_id(&self.tabs, id).is_some_and(|i| may || self.tabs[i].history.len() <= 1) {
+                    self.shut.push(id);
+                }
+            }
+            Wanted::Front(id) => {
+                let newest = (id == NEWEST).then(|| self.tabs.len() - 1).filter(|i| self.tabs[*i].loading.is_some());
+                // Only the page in front may show another one.
+                if from.0 >= frames::FIRST || from.0 == self.tab().id {
+                    newest.or_else(|| by_id(&self.tabs, id)).into_iter().for_each(|i| self.activate(i));
+                }
+            }
             Wanted::Full(id, frame, on) => {
                 if on && id == self.tab().id && !self.tab().crashed {
                     if self.full.is_some() {

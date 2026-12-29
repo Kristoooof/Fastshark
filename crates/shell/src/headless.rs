@@ -95,6 +95,7 @@ impl Browser {
             scripts: !o.no_scripts,
             kept: Default::default(),
             around: None,
+            opener: None,
         };
         self.sites.open(&site, open);
         let mut tab = Tab { id, site, look: Look::default() };
@@ -184,7 +185,7 @@ impl Browser {
                 }
                 ToBrowser::Event { tab: id, event, .. } if id == tab.id => match event {
                     TabEvent::Opened { scripted: s } => {
-                        self.frames.begin(id, &tab.site, 1, url);
+                        self.frames.begin(id, &tab.site, 1, url, false);
                         self.frames.set_scale(id, o.scale);
                         scripted = s;
                     }

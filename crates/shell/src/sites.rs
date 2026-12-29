@@ -422,7 +422,14 @@ impl Sites {
         let mut at = if self::origin(&page.url) == origin { page.url } else { url.clone() };
         at.set_fragment(url.fragment());
         let body = Arc::new(page.body);
-        Some(Arrived { url: at, posted: false, status: page.status, content_type: page.content_type, body })
+        Some(Arrived {
+            url: at,
+            posted: false,
+            status: page.status,
+            content_type: page.content_type,
+            body,
+            apart: false,
+        })
     }
 
     /// Hands a document over to its process.

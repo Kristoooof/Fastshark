@@ -29,7 +29,8 @@ pub fn downloads_url() -> Url {
 /// A document that did not come from the network.
 pub fn written(url: &Url, html: String) -> Arrived {
     let content_type = "text/html; charset=utf-8".into();
-    Arrived { url: url.clone(), posted: false, status: 200, content_type, body: Arc::new(Blob(html.into_bytes())) }
+    let body = Arc::new(Blob(html.into_bytes()));
+    Arrived { url: url.clone(), posted: false, status: 200, content_type, body, apart: false }
 }
 
 /// Fetches any address, including the built-in ones. Web pages cannot open
@@ -44,6 +45,10 @@ pub fn fetch(
 ) -> Result<Arrived, Error> {
     let engine = &*sites.engine;
     let url = &to.url;
+    // A window that a page has opened without an address.
+    if url.as_str() == "about:blank" {
+        return Ok(written(url, String::new()));
+    }
     if url.scheme() != "fastshark" {
         if to.post.is_none()
             && let Some(d) = sites.serve(url, tab, None)
@@ -57,7 +62,8 @@ pub fn fetch(
         };
         let r = page::request_watched(&engine.net, to, &peek)?;
         let body = Arc::new(Blob(r.body));
-        return Ok(Arrived { url: r.url, posted: r.posted, status: r.status, content_type: r.content_type, body });
+        let (url, content_type) = (r.url, r.content_type);
+        return Ok(Arrived { url, posted: r.posted, status: r.status, content_type, body, apart: r.apart });
     }
     let name = url.host_str().unwrap_or_default();
     // The commands do not belong to the address of the page.

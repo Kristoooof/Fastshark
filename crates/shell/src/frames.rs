@@ -14,7 +14,7 @@ use crate::tab::Arrived;
 use crate::wire::Blob;
 use fastshark_engine::paint::Rect;
 use fastshark_engine::script::MouseKind;
-use fastshark_engine::script::frames::{Address, Around, Limits};
+use fastshark_engine::script::frames::{Address, Around, Limits, NEWEST, Opener, POPUP};
 use fastshark_engine::{Navigation, Url, Viewport, cookies, page};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -55,6 +55,19 @@ struct Slot {
     site: Arc<Site>,
     doc: u64,
     url: Url,
+    /// See `Response::apart`.
+    apart: bool,
+}
+
+/// A tab that a page has opened, as long as both know each other.
+struct Popup {
+    /// The page or frame that did it, its document then, the frame inside of
+    /// it, and how it calls the window.
+    by: u64,
+    doc: u64,
+    inner: u64,
+    number: u64,
+    name: String,
 }
 
 #[derive(Clone, Copy)]
@@ -122,9 +135,28 @@ pub enum Wanted {
     /// The first is the frame that wants the whole screen, or gives it back.
     Full(u64, u64, bool),
     /// This frame with this document would like to have files.
-    Choose { slot: u64, doc: u64, accept: String, many: bool },
+    Choose {
+        slot: u64,
+        doc: u64,
+        accept: String,
+        many: bool,
+    },
     /// For the tab, from this page or frame.
     Menu(u64, u64, Under),
+    /// A new tab in front, empty without an address. Its number goes to
+    /// `is_popup`.
+    Popup {
+        tab: u64,
+        by: u64,
+        doc: u64,
+        inner: u64,
+        number: u64,
+        to: Option<Navigation>,
+        name: String,
+    },
+    /// A page wants this tab to be closed, or to be in front.
+    Shut(u64),
+    Front(u64),
 }
 
 pub struct Frames {
@@ -137,6 +169,8 @@ pub struct Frames {
     pipes: HashMap<u64, Pipe>,
     /// The pipe by process and number.
     ends: HashMap<(u64, u64), u64>,
+    /// By the tab that was opened.
+    popups: HashMap<u64, Popup>,
 }
 
 fn rect(((x0, y0), (x1, y1)): ((i32, i32), (i32, i32))) -> Rect {
@@ -153,6 +187,7 @@ impl Frames {
             sent: VecDeque::new(),
             pipes: HashMap::new(),
             ends: HashMap::new(),
+            popups: HashMap::new(),
         }
     }
 
@@ -162,13 +197,14 @@ impl Frames {
     }
 
     /// A tab has another page, so nothing is left of its frames.
-    pub fn begin(&mut self, tab: u64, site: &Arc<Site>, doc: u64, url: &Url) {
+    pub fn begin(&mut self, tab: u64, site: &Arc<Site>, doc: u64, url: &Url, apart: bool) {
         let old = self.roots.get(&tab).map(|r| (r.scale, r.visible));
         self.close(tab);
         let (scale, visible) = old.unwrap_or((1.0, true));
-        let slot = Slot { site: site.clone(), doc, url: url.clone() };
+        let slot = Slot { site: site.clone(), doc, url: url.clone(), apart };
         let root = Root { slot, scale, visible, touched: None, focus: None, hover: None, awake: HashSet::new() };
         self.roots.insert(tab, root);
+        self.tell_opener(tab);
     }
 
     /// Another address for the same page.
@@ -176,6 +212,85 @@ impl Frames {
         if let Some(r) = self.roots.get_mut(&tab) {
             r.slot.url = url.clone();
         }
+        self.tell_opener(tab);
+    }
+
+    // ---- Windows that pages open ----
+
+    /// The window did what it wanted.
+    pub fn is_popup(&mut self, tab: u64, by: u64, doc: u64, inner: u64, number: u64, name: String) {
+        self.popups.insert(tab, Popup { by, doc, inner, number, name });
+    }
+
+    /// What a page that comes into this tab may know about the one that has
+    /// opened it. Pages that want to be apart end the acquaintance.
+    pub fn opener(&mut self, tab: u64, url: &Url, apart: bool) -> Option<Opener> {
+        let p = self.popups.get(&tab)?;
+        let by = self.slot(p.by)?;
+        let same = by.url.origin() == url.origin();
+        if (apart || by.apart) && !(apart && by.apart && same) {
+            self.forget_popup(tab);
+            return None;
+        }
+        let url = same.then(|| by.url.to_string());
+        Some(Opener { window: (p.by, p.inner), url, name: p.name.clone() })
+    }
+
+    /// The page that opened a window hears where that is, if it may know.
+    fn tell_opener(&self, tab: u64) {
+        let (Some(p), Some(r)) = (self.popups.get(&tab), self.roots.get(&tab)) else { return };
+        let Some(by) = self.slot(p.by).filter(|s| s.doc == p.doc) else { return };
+        let url = &r.slot.url;
+        let url = (by.url.origin() == url.origin() || url.scheme() == "about").then(|| url.to_string());
+        self.tell(p.by, TabInput::Window(POPUP + p.number, false, url));
+    }
+
+    fn forget_popup(&mut self, tab: u64) {
+        if let Some(p) = self.popups.remove(&tab)
+            && self.slot(p.by).is_some_and(|s| s.doc == p.doc)
+        {
+            self.tell(p.by, TabInput::Window(POPUP + p.number, true, None));
+        }
+    }
+
+    /// A tab is closed for good. Returns the one that has opened it.
+    pub fn ended(&mut self, tab: u64) -> Option<u64> {
+        let by = self.popups.get(&tab).map(|p| self.all.get(&p.by).map_or(p.by, |f| f.tab));
+        self.forget_popup(tab);
+        let own = |p: &Popup| p.by == tab || self.all.get(&p.by).is_some_and(|f| f.tab == tab);
+        let orphans: Vec<(u64, u64)> = self.popups.iter().filter(|(_, p)| own(p)).map(|(t, p)| (*t, p.by)).collect();
+        for (t, by) in orphans {
+            self.popups.remove(&t);
+            self.tell(t, TabInput::Window(by, true, None));
+        }
+        self.close(tab);
+        by
+    }
+
+    /// Whether a page has opened this tab.
+    pub fn has_opener(&self, tab: u64) -> bool {
+        self.popups.contains_key(&tab)
+    }
+
+    /// The window that a page means by a number.
+    fn meant(&self, slot: u64, doc: u64, id: u64) -> Option<u64> {
+        if id < POPUP {
+            return Some(id);
+        }
+        let is_it = |p: &Popup| (p.by, p.doc, p.number) == (slot, doc, id - POPUP);
+        self.popups.iter().find(|(_, p)| is_it(p)).map(|(t, _)| *t)
+    }
+
+    /// Whether one of these tabs has opened the other, perhaps by a third.
+    fn are_acquainted(&self, a: u64, b: u64) -> bool {
+        let first = |mut t: u64| {
+            // Nobody opens the one that has opened it.
+            while let Some(p) = self.popups.get(&t) {
+                t = self.all.get(&p.by).map_or(p.by, |f| f.tab);
+            }
+            t
+        };
+        a == b || first(a) == first(b)
     }
 
     pub fn close(&mut self, tab: u64) {
@@ -351,8 +466,36 @@ impl Frames {
                     self.drop_frame(id);
                 }
             }
-            TabEvent::Post { to, from, mail, origin } => self.post(tab, slot, to, from, mail, &origin),
-            TabEvent::Lead(id, url, post) => return self.lead(tab, slot, id, url, post, asked),
+            TabEvent::Post { to, from, mail, origin } => {
+                if let Some(id) = self.meant(slot, doc, to.0) {
+                    self.post(tab, slot, (id, to.1), from, mail, &origin);
+                }
+            }
+            TabEvent::Lead(id, url, post) => {
+                let Some(id) = self.meant(slot, doc, id) else { return Vec::new() };
+                return self.lead(tab, slot, id, url, post, asked);
+            }
+            TabEvent::Popup { number, from, to, name } => {
+                let sandboxed = self.all.get(&slot).is_some_and(|f| f.limits.alone);
+                let ok = to.as_ref().is_none_or(|u| matches!(u.scheme(), "http" | "https"));
+                if !asked || !ok || sandboxed || self.popups.len() >= MAX_FRAMES {
+                    self.tell(slot, TabInput::Window(POPUP.saturating_add(number), true, None));
+                    return Vec::new();
+                }
+                let referrer = self.slot(slot).map(|s| s.url.clone());
+                let to = to.map(|u| Navigation { referrer, ..u.into() });
+                let name = name.chars().take(1000).collect();
+                return vec![Wanted::Popup { tab, by: slot, doc, inner: from, number, to, name }];
+            }
+            TabEvent::Shut(0) if !inner => return vec![Wanted::Shut(slot)],
+            TabEvent::Shut(id) if id >= POPUP => {
+                return self.meant(slot, doc, id).map(Wanted::Shut).into_iter().collect();
+            }
+            TabEvent::Front(NEWEST) if asked => return vec![Wanted::Front(NEWEST)],
+            TabEvent::Front(id) if asked && id >= POPUP => {
+                return self.meant(slot, doc, id).map(Wanted::Front).into_iter().collect();
+            }
+            TabEvent::Shut(_) | TabEvent::Front(_) => {}
             TabEvent::Pass(n, id) => self.pass(slot, n, id),
             TabEvent::Left(id) => self.left(tab, slot, id),
             TabEvent::Unscrolled(dy) if inner => {
@@ -525,7 +668,7 @@ impl Frames {
         match a.what {
             Ok(Came::Here(d)) => {
                 self.drop_frame(a.frame);
-                let Arrived { url, posted, status, content_type, body } = d;
+                let Arrived { url, posted, status, content_type, body, .. } = d;
                 let here = Framed::Here { url, posted, status, content_type, body };
                 self.tell(up, TabInput::Framed(number, asked, here));
             }
@@ -557,8 +700,9 @@ impl Frames {
                     scripts: !a.limits.no_scripts,
                     kept: Blob::default(),
                     around: Some(around),
+                    opener: None,
                 };
-                f.opening = Some(Slot { site: site.clone(), doc, url: d.url });
+                f.opening = Some(Slot { site: site.clone(), doc, url: d.url, apart: false });
                 self.sites.open(&site, open);
                 self.tell(up, TabInput::Framed(number, asked, Framed::There(a.frame)));
             }
@@ -615,6 +759,15 @@ impl Frames {
         }
         let referrer = self.slot(from).map(|s| s.url.clone());
         let to = Navigation { post: post.map(Arc::new), referrer, ..url.into() };
+        // A window that this page has opened, or the one that has opened it:
+        // that only if the user did something, or if it is the same site.
+        let target = self.all.get(&id).map_or(id, |f| f.tab);
+        if target != tab {
+            let origin = |id: u64| self.slot(id).map(|s| s.url.origin());
+            let is_own = self.popups.get(&id).is_some_and(|p| p.by == from);
+            let may = is_own || self.are_acquainted(tab, target) && (asked || origin(from) == origin(id));
+            return if may && id == target { vec![Wanted::Leave(id, to)] } else { Vec::new() };
+        }
         if id == tab {
             let may = self.all.get(&from).is_none_or(|f| !f.limits.no_top) && asked;
             return if may { vec![Wanted::Leave(tab, to)] } else { Vec::new() };
@@ -633,13 +786,16 @@ impl Frames {
         let (Some(sender), Some(receiver)) = (self.slot(slot), self.slot(to.0)) else { return };
         let alone = |id: u64| self.all.get(&id).is_some_and(|f| f.limits.alone);
         let name = |id: u64, s: &Slot| if alone(id) { "null".into() } else { s.url.origin().ascii_serialization() };
-        if target != tab || origin != "*" && origin != name(to.0, receiver) {
+        if !self.are_acquainted(target, tab) || origin != "*" && origin != name(to.0, receiver) {
             return;
         }
         let own = name(slot, sender);
         let (a, b) = (sender.site.clone(), receiver.site.clone());
         let mail = Mail { ports: self.carry(&a, &b, &mail.ports), ..mail };
-        self.tell(to.0, TabInput::Posted { to: to.1, from: (slot, from), origin: own, mail });
+        // Whoever opened a window calls it in its own way.
+        let known = self.popups.get(&slot).filter(|p| p.by == to.0 && Some(p.doc) == self.slot(to.0).map(|s| s.doc));
+        let sender = known.map_or(slot, |p| POPUP + p.number);
+        self.tell(to.0, TabInput::Posted { to: to.1, from: (sender, from), origin: own, mail });
     }
 
     /// Ports go from one process to another. Returns their names there.
@@ -926,7 +1082,8 @@ fn fetch(
                 ),
                 Ok(r) => {
                     let body = Arc::new(Blob(r.body));
-                    Arrived { url: r.url, posted: r.posted, status: r.status, content_type: r.content_type, body }
+                    let (url, content_type) = (r.url, r.content_type);
+                    Arrived { url, posted: r.posted, status: r.status, content_type, body, apart: false }
                 }
                 Err(e) => internal::written(&to.url, page::error_html(&to.url, &e.to_string())),
             }

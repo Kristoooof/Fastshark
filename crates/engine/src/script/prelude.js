@@ -3723,8 +3723,11 @@ const FAR = $.shared('far'), farWindows = new Map();
 const keepOut = what => { throw new DOMException(`Failed to read a named property '${what}' from 'Window': Blocked a frame with origin "${$.frameOrigin()}" from accessing a cross-origin frame.`, 'SecurityError'); };
 const farMethods = {
   postMessage(m, target, transfer) { const [id, inner] = this[FAR]; $.framePost(id, inner, packed(m, target && typeof target === 'object' ? target : transfer), receiverOf(target, $.frameOrigin())); },
-  focus() {}, blur() {}, close() {},
+  focus() { if (this[FAR][0] >= POPUP) $.windowFront(this[FAR][0]); }, blur() {}, close() { if (this[FAR][0] >= POPUP) $.windowShut(this[FAR][0]); },
 };
+// Windows that this page has opened, or that have opened it: what is known of them.
+const POPUP = 2 ** 48, farStates = new Map(), byName = new Map();
+$.windowTold = (id, gone, url) => { const s = farStates.get(id); if (s) { s.closed ||= gone; if (!gone) s.url = url; } };
 const farWindow = (id, inner = 0) => {
   const key = id + '/' + inner; let w = farWindows.get(key);
   if (!w) {
@@ -3732,9 +3735,12 @@ const farWindow = (id, inner = 0) => {
     for (const k in farMethods) hidden(w, k, farMethods[k]);
     for (const k of ['window', 'self', 'frames']) Object.defineProperty(w, k, { get() { return this; }, configurable: true });
     const go = u => { const p = $.url(String(u), doc.baseURI); if (!p) throw new DOMException(`Failed to navigate: '${u}' is not a valid URL.`, 'SyntaxError'); $.frameLead(id, p[0]); };
-    const place = Object.create(null); hidden(place, 'replace', go); Object.defineProperty(place, 'href', { set: go, get: () => keepOut('href') });
+    const about = () => farStates.get(id), urlOf = what => { const s = about(); if (!s || s.url === null) keepOut(what); return s.url; };
+    const place = Object.create(null); hidden(place, 'replace', go); hidden(place, 'assign', go); hidden(place, 'reload', () => go(urlOf('reload'))); hidden(place, 'toString', () => urlOf('toString'));
+    Object.defineProperty(place, 'href', { set: go, get: () => urlOf('href') });
+    for (const k of ['origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) Object.defineProperty(place, k, { get: () => new URL(urlOf(k))[k], set: v => { if (k === 'origin') return; const u = new URL(urlOf(k)); u[k] = v; go(u.href); } });
     Object.defineProperty(w, 'location', { get: () => place, set: go });
-    getters(w, { closed: () => false, length: () => 0, opener: () => null, top: () => around.length ? farWindow(around[around.length - 2]) : window, parent: () => { const i = around.indexOf(id); return i >= 0 && i + 2 < around.length ? farWindow(around[i + 2]) : around.includes(id) ? farWindow(id) : window; } });
+    getters(w, { closed: () => !!about()?.closed, length: () => 0, opener: () => id >= POPUP ? window : null, top: () => about() ? w : around.length ? farWindow(around[around.length - 2]) : window, parent: () => { const i = around.indexOf(id); return about() ? w : i >= 0 && i + 2 < around.length ? farWindow(around[i + 2]) : around.includes(id) ? farWindow(id) : window; } });
     for (const k of ['document', 'name', 'localStorage', 'sessionStorage', 'history', 'navigator', 'frameElement', 'origin']) Object.defineProperty(w, k, { get: () => keepOut(k), set: () => keepOut(k) });
     Object.defineProperty(w, 'then', { value: undefined }); Object.defineProperty(w, Symbol.toStringTag, { value: 'Object' });
   }
@@ -3769,7 +3775,8 @@ fixed('document', doc, { get document() { return doc; } });
   let title = '', status = ''; const gone = above && above[2], origin = $.frameOrigin(), secure = $.secure, external = {};
   accessor(window, 'name', () => title, v => { title = String(v); }); accessor(window, 'status', () => status, v => { status = String(v); });
   getters(window, { closed: () => false, frameElement: () => gone, isSecureContext: () => secure, crossOriginIsolated: () => false });
-  replaceable('opener', () => null); replaceable('origin', () => origin); replaceable('external', () => external);
+  const by = $.opener(); if (by) { farStates.set(by[0], { closed: false, url: by[2] }); if (by[3]) title = by[3]; }
+  replaceable('opener', () => by ? farWindow(by[0], by[1]) : null); replaceable('origin', () => origin); replaceable('external', () => external);
   class BarProp { constructor() { illegal(); } get visible() { return true; } } tagged(BarProp); expose(BarProp);
   for (const k of ['locationbar', 'menubar', 'personalbar', 'scrollbars', 'statusbar', 'toolbar']) { const b = Object.create(BarProp.prototype); replaceable(k, () => b); }
 }
@@ -3832,7 +3839,20 @@ define('alert', (m = undefined) => { $.dialog('alert', m === undefined ? '' : St
 define('confirm', (m = undefined) => $.dialog('confirm', m === undefined ? '' : String(m), '') !== null);
 define('prompt', (m = undefined, v) => $.dialog('prompt', m === undefined ? '' : String(m), v === undefined ? '' : String(v)));
 define('print', () => {}); define('stop', () => {}); define('close', () => { $.close(); }); define('focus', () => {}); define('blur', () => {}); define('moveTo', () => {}); define('moveBy', () => {}); define('resizeTo', () => {}); define('resizeBy', () => {}); define('find', () => false);
-define('open', (u = undefined, target) => { const p = u ? $.url(String(u), doc.baseURI) : null; if (!p) return null; target = target === undefined ? '_blank' : String(target); if (target === '_self') { go(p[0]); return window; } if (target === '_top' || target === '_parent') { const w = target === '_top' ? window.top : window.parent; w.location = p[0]; return w; } if ($.frameTarget(target, p[0])) return window[target] || null; $.openTab(p[0]); return null; });
+define('open', (u = undefined, target = undefined, features = undefined) => {
+  const p = u === undefined || String(u) === '' ? null : $.url(String(u), doc.baseURI); target = target === undefined ? '_blank' : String(target);
+  if (!p && u !== undefined && String(u) !== '') throw new DOMException(`Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '${u}'.`, 'SyntaxError');
+  if (target === '_self') { if (p) go(p[0]); return window; }
+  if (target === '_top' || target === '_parent') { const w = target === '_top' ? window.top : window.parent; if (p) w.location = p[0]; return w; }
+  if (p && $.frameTarget(target, p[0])) return window[target] || null;
+  const name = target === '_blank' ? '' : target, old = name && byName.get(name);
+  if (old && !old.closed) { if (p) old.location = p[0]; old.focus(); return old; }
+  const alone = String(features ?? '').toLowerCase().split(/[\s,]+/).some(f => /^no(opener|referrer)(=(yes|true|[1-9]\d*))?$/.test(f));
+  const id = alone ? 0 : $.popup(name, p ? p[0] : null);
+  // Without a click the browser asks, or says that it has not opened anything.
+  if (!id) { if (p) $.openTab(p[0]); return null; }
+  farStates.set(id, { closed: false, url: 'about:blank' }); const w = farWindow(id); if (name) byName.set(name, w); return w;
+});
 const queries = new Set();
 class MediaQueryList extends EventTarget { constructor(k = undefined, q) { super(); if (k !== S) illegal(); hidden(this, S, { text: q.trim().replace(/\s+/g, ' ').replace(/ ?([:<>=]+) ?/g, (m, c) => c === ':' ? ': ' : ` ${c} `).replace(/ ?, ?/g, ', ').replace(/\( /g, '(').replace(/ \)/g, ')').toLowerCase(), last: $.media(q) }); } get media() { return this[S].text; } get matches() { return $.media(this.media); } addListener(f) { queries.add(this); super.addEventListener('change', f); } removeListener(f) { this.removeEventListener('change', f); } addEventListener(...a) { queries.add(this); super.addEventListener(...a); } }
 accessor(MediaQueryList.prototype, 'onchange', function () { return handlerOf(this, 'change'); }, function (f) { queries.add(this); if (!this[HANDLERS]) hidden(this, HANDLERS, {}); this[HANDLERS].onchange = f; });
@@ -4156,7 +4176,7 @@ const activate = (t, e) => {
       const u = $.url(n.getAttribute('href').trim(), doc.baseURI);
       if (!u) return;
       if (u[2] === 'javascript:') return runUrl(u[0]);
-      return follows(u[0], n.target === '_blank' || e.ctrlKey || e.metaKey || e.button === 1, n, e);
+      return follows(u[0], e.ctrlKey || e.metaKey || e.button === 1, n, e);
     }
     if (tag === 'button' || tag === 'input') {
       if (n.disabled) return;

@@ -382,6 +382,7 @@ pub fn made(url: Url, content_type: &str, body: Vec<u8>) -> Response {
         body,
         fresh_for: Duration::ZERO,
         framing: Default::default(),
+        apart: false,
     }
 }
 

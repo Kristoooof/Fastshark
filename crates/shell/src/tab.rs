@@ -18,6 +18,8 @@ pub struct Arrived {
     pub status: u16,
     pub content_type: String,
     pub body: Arc<Blob>,
+    /// See `Response::apart`.
+    pub apart: bool,
 }
 
 pub struct Entry {
