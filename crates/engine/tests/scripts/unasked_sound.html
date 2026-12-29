@@ -1,0 +1,15 @@
+<!doctype html><meta charset=utf-8><style>*{margin:0}</style><body style="height:3000px"><div id=r></div>
+<script>
+const out = t => console.log(t), wait = ms => new Promise(r => setTimeout(r, ms)), user = async w => { out('user ' + w); await wait(100); };
+const add = (w, top) => { const v = document.createElement('video'); v.src = 'media/clip.webm'; v.loop = true; v.style.cssText = `position:absolute;left:0;top:${top}px;width:${w}px`; document.body.append(v); return v; };
+const says = async v => { const r = await v.play().then(() => 'plays', e => e.name); await wait(2600); return [r, v.paused].join(' '); };
+onload = async () => {
+  let v = add(200, 0); out('nobody was here: ' + await says(v)); v.remove();
+  await user('click 700 500'); await wait(1200);
+  v = add(200, 0); out('small: ' + await says(v)); v.muted = true; out('small and silent: ' + await says(v)); v.muted = false; await wait(2600); out('later with sound: ' + v.paused); v.remove();
+  v = add(700, 0); out('large: ' + await says(v)); v.remove();
+  v = add(700, 2000); out('far away: ' + await says(v)); v.remove();
+  v = add(200, 0); v.onclick = () => v.play(); await user('click 100 50'); await wait(2600); out('clicked: ' + v.paused); v.pause(); await wait(1200); out('and once more: ' + await says(v)); v.remove();
+  out('finished');
+};
+</script>

@@ -1040,3 +1040,20 @@ fn grabbing() {
 fn picture_boxes() {
     compare("picture_boxes");
 }
+
+/// Films that are not what the page is about may not begin to speak.
+#[test]
+fn unasked_sound() {
+    let got = console(&std::fs::read_to_string(folder().join("scripts/unasked_sound.html")).expect("page"));
+    let want = [
+        "nobody was here: NotAllowedError true",
+        "small: plays true",
+        "small and silent: plays false",
+        "later with sound: true",
+        "large: plays false",
+        "far away: plays true",
+        "clicked: false",
+        "and once more: plays false",
+    ];
+    assert_eq!(got, want);
+}

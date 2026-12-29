@@ -5196,9 +5196,30 @@ const signs = (e, m, type) => {
 const soon = (e, m, ...types) => { const turn = m.turn; $.task(() => { for (const t of types) if (m.turn === turn) say(e, t); }); };
 const giveUp = (m, name, message) => { const all = m.waits; m.waits = []; for (const w of all) w[1](new DOMException(message, name)); };
 const grant = m => { const all = m.waits; m.waits = []; for (const w of all) w[0](); };
-const loud = (e, m) => { if (m.film) { $.film(e, 'volume', m.muted ? 0 : m.volume); bar(e); } };
+const loud = (e, m) => {
+  if (m.film) { $.film(e, 'volume', m.muted || m.trial ? 0 : m.volume); bar(e); }
+  if (m.paused || m.free || !audible(e, m)) return;
+  // Sound came later, as a film that began without it may not do by itself.
+  if (!$.active()) e.pause(); else tries(e, m);
+};
 // Sound that nobody asked for is not wanted.
-const allowed = m => m.muted || !m.volume || $.active();
+const audible = (e, m) => !m.muted && m.volume > 0, allowed = (e, m) => !audible(e, m) || $.active();
+// The user has clicked it, or it is what the page is about.
+const wanted = (e, m) => {
+  if (!(e instanceof HTMLVideoElement) || m.object && streams.used() && m.object instanceof streams('MediaStream') || FULL.e === e || SMALL.e === e) return true;
+  const [ago, x, y] = $.lastAct() || [Infinity]; if (ago < 1000) return true; if (!e.isConnected) return false;
+  const r = e.getBoundingClientRect(), [w, h] = [window.innerWidth, window.innerHeight]; if (ago < 10000 && x >= r.left && x < r.right && y >= r.top && y < r.bottom) return true;
+  return Math.max(0, Math.min(r.right, w) - Math.max(r.left, 0)) * Math.max(0, Math.min(r.bottom, h) - Math.max(r.top, 0)) > w * h * .3;
+};
+// Small films, such as those in advertisements, may not begin to speak by
+// themselves. As players often get their size late, there is some time first.
+const tries = (e, m) => {
+  if (m.free || m.trial || !audible(e, m)) return; if (wanted(e, m)) { m.free = true; return; }
+  let n = 0; const over = ok => { clearInterval(m.trial); m.trial = 0; if (ok) m.free = true; else if (!m.paused && audible(e, m)) e.pause(); loud(e, m); };
+  m.trial = setInterval(() => { if (m.paused || !audible(e, m)) over(false); else if (wanted(e, m)) over(true); else if (++n > 20) over(false); }, 100); loud(e, m);
+};
+// Films that begin by themselves only play where somebody sees them.
+let sight = null; const inSight = new WeakMap(), sighted = e => { sight ||= new IntersectionObserver(l => { for (const { target: e, isIntersecting: on } of l) { const m = mediaOf(e), was = inSight.get(e); inSight.set(e, on); if (on) begins(e, m); else if (was && m.auto && !m.paused && !audible(e, m)) { e.pause(); m.wants = m.auto = true; } } }); if (!inSight.has(e)) { inSight.set(e, false); sight.observe(e); } return inSight.get(e); };
 
 const ticking = (e, m) => {
   clearInterval(m.tick); m.tick = 0;
@@ -5300,7 +5321,7 @@ const unusable = (e, m, message) => {
 const nowPlaying = (e, m) => { say(e, 'playing'); grant(m); };
 const begins = (e, m) => {
   // By itself, as the page wished.
-  if (m.wants && m.paused && e.hasAttribute('autoplay') && allowed(m)) { m.paused = false; m.wants = false; $.film(e, 'play', 0); ticking(e, m); say(e, 'play'); nowPlaying(e, m); }
+  if (m.wants && m.paused && e.hasAttribute('autoplay') && m.ready >= 4 && allowed(e, m) && (audible(e, m) || sighted(e))) { m.paused = false; m.wants = false; m.auto = true; tries(e, m); $.film(e, 'play', 0); ticking(e, m); say(e, 'play'); nowPlaying(e, m); }
 };
 // In line with everything else, so that `playing` never comes before `play`.
 $.filmEvent = (e, kind, a, b) => { const m = mediaOf(e), turn = m.turn; $.task(() => { if (m.turn === turn) filmEvent(e, m, turn, kind, a, b); }); };
@@ -5469,8 +5490,8 @@ handlers(TrackList.prototype, 'change addtrack removetrack');
 
 accessor(Media.prototype, 'error', function () { return mediaOf(this).error; });
 Object.defineProperties(Media.prototype, Object.getOwnPropertyDescriptors({
-  get muted() { return mediaOf(this).muted; }, set muted(v) { const m = mediaOf(this); v = !!v; if (v === m.muted) return; m.muted = v; loud(this, m); soon(this, m, 'volumechange'); },
-  get volume() { return mediaOf(this).volume; }, set volume(v) { const m = mediaOf(this); v = +v; if (!isFinite(v)) throw new TypeError("Failed to set the 'volume' property on 'HTMLMediaElement': The provided double value is non-finite."); if (v < 0 || v > 1) throw new DOMException(`Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided (${v}) is outside the range [0, 1].`, 'IndexSizeError'); if (v === m.volume) return; m.volume = v; loud(this, m); soon(this, m, 'volumechange'); },
+  get muted() { return mediaOf(this).muted; }, set muted(v) { const m = mediaOf(this); v = !!v; if (v === m.muted) return; m.muted = v; soon(this, m, 'volumechange'); loud(this, m); },
+  get volume() { return mediaOf(this).volume; }, set volume(v) { const m = mediaOf(this); v = +v; if (!isFinite(v)) throw new TypeError("Failed to set the 'volume' property on 'HTMLMediaElement': The provided double value is non-finite."); if (v < 0 || v > 1) throw new DOMException(`Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided (${v}) is outside the range [0, 1].`, 'IndexSizeError'); if (v === m.volume) return; m.volume = v; soon(this, m, 'volumechange'); loud(this, m); },
   get paused() { return mediaOf(this).paused; }, get seeking() { return mediaOf(this).seeking; }, get readyState() { return mediaOf(this).ready; }, get networkState() { return mediaOf(this).network; },
   get ended() { const m = mediaOf(this); return m.film && m.ready > 0 && $.filmState(this)[6] && !this.loop; },
   get duration() { const m = mediaOf(this); if (m.source) return m.source.duration; if (m.ready < 1) return NaN; const d = $.filmState(this)[1]; return d === null ? Infinity : d; },
@@ -5498,15 +5519,16 @@ Object.defineProperties(Media.prototype, Object.getOwnPropertyDescriptors({
   load() { loadMedia(this); }, canPlayType(t) { need(arguments, 1); return $.canPlay(String(t)); },
   play() {
     const m = mediaOf(this);
-    if (!allowed(m) && m.paused) return Promise.reject(new DOMException("play() failed because the user didn't interact with the document first. https://goo.gl/xX8pDD", 'NotAllowedError'));
+    if (!allowed(this, m) && m.paused) return Promise.reject(new DOMException("play() failed because the user didn't interact with the document first. https://goo.gl/xX8pDD", 'NotAllowedError'));
     if (m.error && m.error.code === 4) return Promise.reject(new DOMException('The element has no supported sources.', 'NotSupportedError'));
     const p = new Promise((ok, no) => m.waits.push([ok, no]));
     if (m.network === 0 || m.network === 3 && !m.film) { const own = m.waits; m.waits = []; if (m.network === 0) loadMedia(this); m.waits = own; }
     else if (m.sleeps) { m.sleeps = false; m.network = 2; open(this, m); $.openFilm(this, m.src); }
     const over = m.film && m.ready > 0 && $.filmState(this)[6];
     if (over) this.currentTime = 0;
+    m.auto = false;
     if (m.paused) {
-      m.paused = false; m.wants = false; if (m.film && m.rate) $.film(this, 'play', 0); ticking(this, m);
+      m.paused = false; m.wants = false; tries(this, m); if (m.film && m.rate) $.film(this, 'play', 0); ticking(this, m);
       soon(this, m, 'play');
       const turn = m.turn;
       if (m.ready < 3) soon(this, m, 'waiting'); else $.task(() => { if (m.turn === turn && !m.paused) nowPlaying(this, m); });

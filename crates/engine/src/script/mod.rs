@@ -753,6 +753,8 @@ pub(crate) struct World {
     decoders: std::collections::BTreeMap<u64, encoding_rs::Decoder>,
     /// When the user did so last.
     acted: Option<Instant>,
+    /// Where that was, if it was the mouse.
+    acted_at: Option<(f32, f32)>,
     /// An element covers the page.
     full: bool,
     /// The film that is shown in a small window of its own.
@@ -1001,6 +1003,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         packers: Default::default(),
         decoders: Default::default(),
         acted: None,
+        acted_at: None,
         full: false,
         small: None,
         pressed: None,
@@ -2548,6 +2551,7 @@ fn input(vm: &mut Vm, i: Input) {
             if matches!(m.kind, MouseKind::Down | MouseKind::Up) {
                 world(vm).active = true;
                 world(vm).acted = Some(Instant::now());
+                world(vm).acted_at = Some((m.x, m.y));
                 world(vm).used(true);
             }
             vm.enter(|vm| mouse(vm, m));
@@ -2555,6 +2559,7 @@ fn input(vm: &mut Vm, i: Input) {
         Input::Key(k) => {
             world(vm).active = true;
             world(vm).acted = Some(Instant::now());
+            world(vm).acted_at = None;
             world(vm).used(false);
             vm.enter(|vm| key(vm, &k));
         }

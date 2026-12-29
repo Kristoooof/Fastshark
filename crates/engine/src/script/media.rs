@@ -628,7 +628,15 @@ fn acting(vm: &mut Vm, _: Call) -> Res {
     Ok(Value::Bool(world(vm).acted.is_some_and(|t| t.elapsed() < Duration::from_secs(5))))
 }
 
-/// Whether the user has done anything on this page.
+/// How many milliseconds ago the user did something, and where.
+fn last_act(vm: &mut Vm, _: Call) -> Res {
+    let w = world(vm);
+    let Some(t) = w.acted else { return NOTHING };
+    let mut all = vec![Value::Num(t.elapsed().as_secs_f64() * 1000.0)];
+    all.extend(w.acted_at.iter().flat_map(|(x, y)| [Value::Num(f64::from(*x)), Value::Num(f64::from(*y))]));
+    Ok(Value::Obj(vm.new_array(all)))
+}
+
 /// Whether the user has just pressed something.
 fn active_now(vm: &mut Vm, _: Call) -> Res {
     Ok(Value::Bool(is_active_now(world(vm))))
@@ -661,6 +669,7 @@ pub const NATIVES: &[(&str, u32, Native)] = &[
     ("active", 0, active),
     ("activeNow", 0, active_now),
     ("acting", 0, acting),
+    ("lastAct", 0, last_act),
     ("filmBar", 8, film_bar),
     ("filmText", 2, film_text),
     ("small", 1, small),
