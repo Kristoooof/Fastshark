@@ -1,0 +1,9 @@
+<!doctype html><meta charset=utf-8><script>
+const out = t => console.log(t);
+addEventListener('gamepadconnected', e => { const g = e.gamepad; out(`on ${g.index} ${g.mapping} ${g.buttons.length} ${g.axes.join()} ${g.buttons.map((b, i) => b.pressed ? i : '').join('')} ${e instanceof GamepadEvent} ${g.vibrationActuator.effects}`); });
+ongamepaddisconnected = e => { out(`off ${e.gamepad.index} ${e.gamepad.connected}`); out('finished'); };
+out(navigator.getGamepads().length + ' ' + navigator.getGamepads()[0]);
+out('ready');
+addEventListener('pad-look', () => 0);
+const look = setInterval(() => { const g = navigator.getGamepads()[1]; if (g && g.axes[0] === 1) { clearInterval(look); out(`${g.buttons[7].value.toFixed(2)} ${g.axes[1]} ${navigator.getGamepads()[1] === g}`); out('seen'); } }, 5);
+</script>

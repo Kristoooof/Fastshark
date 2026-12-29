@@ -173,6 +173,11 @@ impl Words {
         list.as_ref()?.iter().find(|x| x.0 == w).map(|x| &x.1)
     }
 
+    /// Whether nothing is said that matters for text.
+    pub fn is_plain(&self) -> bool {
+        self.inherited.as_ref().is_none_or(|l| l.iter().all(|x| x.0 == Word::Language))
+    }
+
     /// Whether everything is as usual.
     pub fn is_usual(&self) -> bool {
         self.inherited.is_none() && self.own.is_none()

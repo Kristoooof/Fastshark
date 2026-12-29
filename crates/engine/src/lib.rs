@@ -26,6 +26,7 @@ pub mod layout;
 pub mod media;
 pub mod motion;
 pub mod net;
+pub mod pads;
 pub mod page;
 pub mod paint;
 pub mod script;

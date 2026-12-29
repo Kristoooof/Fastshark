@@ -64,6 +64,11 @@ impl Pseudo {
         u16::try_from(i).map_or(Pseudo::Other, Pseudo::Highlight)
     }
 
+    /// One bit for each, so that a set of them is a number.
+    pub fn bit(self) -> u32 {
+        1 << self.number().min(31)
+    }
+
     /// A different number for each.
     pub fn number(self) -> u32 {
         match self {
@@ -800,6 +805,7 @@ impl<'a> Parser<'a> {
             "before" => Some(Pseudo::Before),
             "after" => Some(Pseudo::After),
             "details-content" => Some(Pseudo::DetailsContent),
+            "target-text" => Some(Pseudo::highlight(TARGET_TEXT)),
             "highlight" => Some(self.argument().map_or(Pseudo::Other, Pseudo::highlight)),
             "cue"
             | "view-transition-group"
@@ -1024,6 +1030,9 @@ impl<'a> Parser<'a> {
         Some(())
     }
 }
+
+/// The name under which the text is marked that an address points to.
+pub const TARGET_TEXT: &str = "-fastshark-target";
 
 /// Classes that follow from others.
 fn in_other_words(name: &str) -> Option<&'static str> {

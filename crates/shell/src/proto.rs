@@ -8,6 +8,7 @@ use crate::film;
 use crate::wire;
 use crate::wire::Blob;
 use fastshark_engine::net::{Answered, CacheMode, Credentials, Manner, Post, Redirect, ReferrerPolicy};
+use fastshark_engine::pads::Pad;
 use fastshark_engine::script::frames::{Address, Around, Limits, Opener};
 use fastshark_engine::script::storage::{StoreAnswer, StoreCall};
 use fastshark_engine::script::{DialogKind, History, MouseKind, Past, Saved, Small};
@@ -99,6 +100,8 @@ pub enum ToSite {
     Screen(Option<(f32, f32)>),
     /// Whether the user likes dark pages.
     Dark(bool),
+    /// All game controllers, for a site that has asked for them.
+    Pads(Vec<Pad>),
     /// Only for tests: end at once, as if by a grave error.
     Crash,
     /// Only for tests: try what must not be possible.
@@ -112,8 +115,10 @@ pub enum ToSite {
 wire!(enum ToSite {
     Film { id, event },
     Hello(h), Buffer { tab, id, width, height, handle }, NoBuffer { tab }, Port { port, parcel }, Sound { rate, handle }, Open(o), Early { tab, url, content_type, start }, Cancel { tab }, Tab { tab, input },
-    Close { tab }, Reply { id, answer }, Socket { id, event }, Speech { id, event }, Report { id }, Serve { id, url }, Ping, Cookies, Cleared, Screen(size), Dark(yes), Crash, TryEscape { file, address, other },
+    Close { tab }, Reply { id, answer }, Socket { id, event }, Speech { id, event }, Report { id }, Serve { id, url }, Ping, Cookies, Cleared, Screen(size), Dark(yes), Pads(all), Crash, TryEscape { file, address, other },
 });
+
+wire!(struct Pad { index, buttons, triggers, axes });
 
 /// A message of a script, with the numbers of the ports that go along.
 #[derive(Clone, Debug)]
@@ -407,6 +412,14 @@ pub type Corners = ((i32, i32), (i32, i32));
 /// From the process of a site to the browser.
 #[derive(Debug)]
 pub enum ToBrowser {
+    /// It wants to know about game controllers.
+    Pads,
+    Rumble {
+        pad: u8,
+        time: u32,
+        strong: f32,
+        weak: f32,
+    },
     /// A film that the graphics card may help with. Without an action it is
     /// over.
     Film {
@@ -486,7 +499,7 @@ pub enum ToBrowser {
 wire!(enum ToBrowser {
     Film { id, action },
     Frame { tab, doc, buffer, half, changed, holes, clear }, Port { port, parcel }, Look { tab, doc, look }, Event { tab, doc, event }, Call { id, call },
-    Took { id, bytes }, Report { id, report }, Served { id, page }, Socket { id, action }, Speech { id, action }, Pong, Sound(on), Confined(yes), Escaped(l), Broken(why),
+    Took { id, bytes }, Report { id, report }, Served { id, page }, Socket { id, action }, Speech { id, action }, Pong, Pads, Rumble { pad, time, strong, weak }, Sound(on), Confined(yes), Escaped(l), Broken(why),
 });
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

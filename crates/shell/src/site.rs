@@ -526,6 +526,8 @@ struct Tab {
     script: Option<Script>,
     /// Where selecting started and where it is now.
     selection: Option<(Spot, Spot)>,
+    /// It has asked for game controllers.
+    pads: bool,
     /// The cursor in a text of the page, from the corner of the page.
     caret: Option<([f32; 4], Color)>,
     /// Text to look for, and the current match.
@@ -903,6 +905,9 @@ impl Site {
             ToSite::TryEscape { file, address, other } => {
                 let worked = try_escape(&self.client, &file, &address, &other);
                 self.client.send(&ToBrowser::Escaped(worked));
+            }
+            ToSite::Pads(all) => {
+                self.tabs.values_mut().filter(|t| t.pads).for_each(|t| t.tell(Input::Pads(all.clone())));
             }
             ToSite::Dark(yes) => {
                 fastshark_engine::css::color::prefer_dark(yes);
@@ -1488,6 +1493,15 @@ impl Site {
                 (t.caret, t.dirty) = (c, true);
                 None
             }
+            Output::Pads => {
+                self.client.send(&ToBrowser::Pads);
+                t.pads = true;
+                None
+            }
+            Output::Rumble { pad, time, strong, weak } => {
+                self.client.send(&ToBrowser::Rumble { pad, time, strong, weak });
+                None
+            }
             Output::NoSelecting => {
                 if let Some(p) = &mut t.press {
                     // The mouse goes on without selecting.
@@ -1701,6 +1715,11 @@ impl Site {
     }
 }
 
+/// The name of a place in the page, without what is only for the browser.
+fn place_of_address(url: &Url) -> Option<&str> {
+    url.fragment().map(|f| f.split(":~:").next().unwrap_or_default()).filter(|f| !f.is_empty())
+}
+
 impl Tab {
     fn new(doc: u64, url: Url, page: Arc<Page>, viewport: Viewport, scale: f32, visible: bool) -> Tab {
         Tab {
@@ -1719,6 +1738,7 @@ impl Tab {
             session: Session::default(),
             script: None,
             selection: None,
+            pads: false,
             caret: None,
             find: None,
             found: 0,
@@ -1993,7 +2013,7 @@ impl Tab {
         if self.script.is_none()
             && let Some(v) = &self.view
         {
-            let to = self.url.fragment().and_then(|n| v.page.anchor(n));
+            let to = place_of_address(&self.url).and_then(|n| v.page.anchor(n));
             let mut state = self.session.state.clone();
             Arc::make_mut(&mut state).aim(to);
             if *state != *self.session.state {
@@ -2002,7 +2022,7 @@ impl Tab {
                 self.ensure_view(engine);
             }
         }
-        if let (Some(name), Some(v)) = (self.url.fragment(), &self.view)
+        if let (Some(name), Some(v)) = (place_of_address(&self.url), &self.view)
             && let Some(y) = v.page.anchor(name).and_then(|n| v.layout.offset_of(n, &v.page.doc))
         {
             self.scroll_to(y);

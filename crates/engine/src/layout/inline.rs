@@ -50,13 +50,41 @@ fn no_line_start(c: char) -> bool {
 /// A place where a word may end with a hyphen. Otherwise nobody sees it.
 const SOFT_HYPHEN: char = '\u{AD}';
 
+/// Where words may end besides the usual places.
+struct Breaks {
+    every: bool,
+    anywhere: bool,
+    keeps: bool,
+    soft: bool,
+    /// The language says where.
+    divides: bool,
+}
+
+impl Breaks {
+    fn new(s: &ComputedStyle) -> Breaks {
+        if s.words.is_plain() {
+            return Breaks { every: false, anywhere: false, keeps: false, soft: true, divides: false };
+        }
+        let anywhere = s.words.get(Rule::LineBreak) == "anywhere";
+        let (rule, hyphens) = (s.words.get(Rule::WordBreak), s.words.get(Rule::Hyphens));
+        Breaks {
+            every: rule == "break-all" || anywhere,
+            anywhere,
+            keeps: rule == "keep-all",
+            soft: hyphens != "none",
+            divides: hyphens == "auto",
+        }
+    }
+}
+
 /// Splits a word at its inner break opportunities.
-fn segments<'t>(word: &'t str, s: &ComputedStyle) -> Vec<&'t str> {
-    let (rule, strict) = (s.words.get(Rule::WordBreak), s.words.get(Rule::LineBreak));
-    // Marks belong to the character in front of them.
-    let every = rule == "break-all" || strict == "anywhere";
-    let (keeps, soft) = (rule == "keep-all", s.words.get(Rule::Hyphens) != "none");
-    let syllables = syllables(word, s);
+fn segments<'t>(word: &'t str, s: &ComputedStyle, b: &Breaks) -> Vec<&'t str> {
+    // Most words have no place inside where they could end.
+    if !b.every && !b.divides && word.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return vec![word];
+    }
+    let Breaks { every, anywhere, keeps, soft, divides } = *b;
+    let syllables = if divides { syllables(word, s) } else { Vec::new() };
     let mut out = Vec::new();
     let mut start = 0;
     let mut prev: Option<char> = None;
@@ -70,7 +98,7 @@ fn segments<'t>(word: &'t str, s: &ComputedStyle) -> Vec<&'t str> {
                 && (is_ideographic(p) || is_ideographic(c))
                 && !no_line_start(c)
                 && !matches!(p, '（' | '「' | '『' | '【' | '〈' | '《');
-            let inner = every && !is_mark(c) && (strict == "anywhere" || p.is_alphanumeric() && c.is_alphanumeric());
+            let inner = every && !is_mark(c) && (anywhere || p.is_alphanumeric() && c.is_alphanumeric());
             if hyphen
                 || cjk
                 || inner
@@ -150,7 +178,7 @@ fn extent(s: &ComputedStyle, m: &Metrics) -> (f32, f32) {
     };
     let above = m.ascent + ((line - content) / 2.0).floor();
     let mut both = (above, line - above);
-    if s.words.get(Rule::EmphasisStyle) != "none" {
+    if !s.words.is_plain() && s.words.get(Rule::EmphasisStyle) != "none" {
         // Room for the marks, which are half as large as the letters.
         let more = ((m.ascent + m.descent) / 2.0 - (line - content)).max(0.0).ceil();
         if s.words.get(Rule::EmphasisPlace).starts_with("under") { both.1 += more } else { both.0 += more }
@@ -317,7 +345,8 @@ pub struct Words {
 
 fn split(shape: &mut Shaper, text: &str, style: &ComputedStyle, levels: Option<&[u8]>, base: u8, out: &mut Words) {
     let text = transform(text, style.text_transform);
-    let text = match style.words.get(Rule::Secret) {
+    let is_plain = style.words.is_plain();
+    let text = match if is_plain { "none" } else { style.words.get(Rule::Secret) } {
         "none" => text,
         kind => {
             let signs = [("disc", '•'), ("circle", '◦'), ("square", '■')];
@@ -329,7 +358,7 @@ fn split(shape: &mut Shaper, text: &str, style: &ComputedStyle, levels: Option<&
     let newlines = preserve || style.white_space == WhiteSpace::PreLine;
     let wrap = wraps(style);
     let mut space = shape(" ");
-    let spacing = style.words.px(Rule::WordSpacing);
+    let spacing = if is_plain { 0.0 } else { style.words.px(Rule::WordSpacing) };
     if spacing != 0.0 {
         space = Arc::new(Shaped {
             text: space.text.clone(),
@@ -341,6 +370,7 @@ fn split(shape: &mut Shaper, text: &str, style: &ComputedStyle, levels: Option<&
     // Tabs end at the next of these places, counted in spaces.
     let tab = style.words.get(Rule::TabSize);
     let tab = match tab.strip_suffix("px") {
+        _ if is_plain => 8.0,
         Some(px) => (px.parse().unwrap_or(0.0) / space.width.max(0.1)).round(),
         None => tab.parse::<f32>().unwrap_or(8.0),
     }
@@ -353,6 +383,7 @@ fn split(shape: &mut Shaper, text: &str, style: &ComputedStyle, levels: Option<&
     let is_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C');
     // Fonts may tighten the space after a word, as in "1.2, 1.3".
     let mut kerned: Option<f32> = None;
+    let breaks = Breaks::new(style);
     let mut rest = &*text;
     while let Some(c) = rest.chars().next() {
         let at = text.len() - rest.len();
@@ -384,7 +415,7 @@ fn split(shape: &mut Shaper, text: &str, style: &ComputedStyle, levels: Option<&
         } else {
             let end = rest.find(is_space).unwrap_or(rest.len());
             let mut next = at;
-            for (i, whole) in segments(&rest[..end], style).into_iter().enumerate() {
+            for (i, whole) in segments(&rest[..end], style, &breaks).into_iter().enumerate() {
                 let seg = whole.trim_matches('\u{200B}');
                 let seg_at = next + (whole.len() - whole.trim_start_matches('\u{200B}').len());
                 next += whole.len();

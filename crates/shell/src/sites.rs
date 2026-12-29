@@ -129,6 +129,11 @@ impl Site {
         let _ = self.out.send(m);
     }
 
+    /// Whether somebody looks at one of its pages.
+    pub fn is_seen(&self) -> bool {
+        !lock(&self.seen).is_empty()
+    }
+
     /// Somebody looks at a tab, or not any more. Without anybody the system
     /// may run the process slowly.
     fn look(&self, tab: u64, on: bool) {
@@ -551,6 +556,7 @@ impl Ear {
     fn listen(self, from: os::Reader) {
         let mut from = BufReader::with_capacity(8 << 10, from);
         let (mut since, mut count) = (Instant::now(), 0);
+        let mut pads = false;
         let end = loop {
             let m = match wire::read_up_to::<ToBrowser>(&mut from, MAX_MESSAGE) {
                 Ok(m) => m,
@@ -582,6 +588,16 @@ impl Ear {
                     }
                 }
                 ToBrowser::Sound(on) => self.sound.get_or_init(|| Output::new(self.site.clone())).want(on),
+                ToBrowser::Pads => {
+                    if !std::mem::replace(&mut pads, true) {
+                        crate::pads::watch(self.site.clone());
+                    }
+                }
+                ToBrowser::Rumble { pad, time, strong, weak } if pads && site.is_seen() => {
+                    let good = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+                    os::rumble(pad.min(3), time.min(5000), good(strong), good(weak));
+                }
+                ToBrowser::Rumble { .. } => {}
                 ToBrowser::Pong => *lock(&site.asked) = None,
                 ToBrowser::Report { id, report } => {
                     if let Some(tx) = lock(&site.reports).remove(&id) {

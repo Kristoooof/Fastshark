@@ -1104,3 +1104,53 @@ fn revert() {
 fn moved_text() {
     compare("moved_text");
 }
+
+/// Pages hear about a game controller once a button on it has been pressed.
+#[test]
+fn game_controllers() {
+    use fastshark_engine::pads::Pad;
+    let engine = Engine::new(1 << 20).shared();
+    let url = Url::parse("https://localhost/pads.html").expect("address");
+    let html = std::fs::read_to_string(folder().join("scripts/pads.html")).expect("page");
+    let page = page::from_html(&engine, &url, &html);
+    let (tx, rx) = channel();
+    let tx = Mutex::new(tx);
+    let setup = Setup {
+        viewport: Viewport { width: 800.0, height: 600.0 },
+        scale: 1.0,
+        visible: true,
+        url,
+        referrer: None,
+        history: 1.into(),
+        storage: Default::default(),
+        verify: true,
+        worker: None,
+        files: Default::default(),
+        kept: None,
+        around: None,
+        opener: None,
+    };
+    let sink = move |o| drop(tx.lock().expect("sink").send(o));
+    let script = script::start(engine, page, setup, Arc::new(sink)).expect("thread");
+    script.send(Input::Settled);
+    let pad = Pad { index: 1, ..Pad::default() };
+    let (mut said, mut asked) = (Vec::new(), 0);
+    loop {
+        match rx.recv_timeout(Duration::from_secs(10)).expect("in time") {
+            Output::Pads => asked += 1,
+            Output::Log { text, .. } => match text.as_str() {
+                "ready" => {
+                    script.send(Input::Pads(vec![pad]));
+                    script.send(Input::Pads(vec![Pad { buttons: 0x1000, ..pad }]));
+                    script.send(Input::Pads(vec![Pad { triggers: [0, 51], axes: [32767, 32767, 0, 0], ..pad }]));
+                }
+                "seen" => script.send(Input::Pads(Vec::new())),
+                "finished" => break,
+                _ => said.push(text),
+            },
+            _ => {}
+        }
+    }
+    assert_eq!(asked, 1);
+    assert_eq!(said, ["4 null", "on 1 standard 17 0,0,0,0 0 true dual-rumble", "0.20 -1 true", "off 1 false"]);
+}

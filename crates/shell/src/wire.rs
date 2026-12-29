@@ -37,7 +37,20 @@ macro_rules! numbers {
         })*
     };
 }
-numbers!(u8, u16, u32, u64, i32, i64, f32);
+numbers!(u8, u16, u32, u64, i16, i32, i64, f32);
+
+impl<T: Wire + Copy + Default, const N: usize> Wire for [T; N] {
+    fn put(&self, o: &mut Vec<u8>) {
+        self.iter().for_each(|v| v.put(o));
+    }
+    fn take(i: &mut In) -> Option<Self> {
+        let mut out = [T::default(); N];
+        for v in &mut out {
+            *v = T::take(i)?;
+        }
+        Some(out)
+    }
+}
 
 impl Wire for usize {
     fn put(&self, o: &mut Vec<u8>) {

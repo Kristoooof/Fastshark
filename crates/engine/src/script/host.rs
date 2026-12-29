@@ -162,6 +162,34 @@ fn shared(vm: &mut Vm, c: Call) -> Res {
     Ok(Value::Sym(vm.shared_symbol(&name)))
 }
 
+/// `place:~:text=…` → (`place`, `text=…`): what follows is for the browser, and
+/// pages do not see it.
+pub fn directive_of(url: &mut Url) -> Option<String> {
+    let (place, rest) = url.fragment()?.split_once(":~:")?;
+    let (place, rest) = (place.to_string(), rest.to_string());
+    url.set_fragment(Some(&*place).filter(|p| !p.is_empty()));
+    Some(rest)
+}
+
+fn pads(vm: &mut Vm, _: Call) -> Res {
+    (world(vm).sink)(Output::Pads);
+    NOTHING
+}
+
+/// `(controller, milliseconds, strong, weak)`
+fn rumble(vm: &mut Vm, c: Call) -> Res {
+    let n = |i: usize| if let Value::Num(n) = vm.arg(c, i) { n } else { 0.0 };
+    let (pad, time) = (n(0).clamp(0.0, 3.0) as u8, n(1).clamp(0.0, 5000.0) as u32);
+    let (strong, weak) = (n(2).clamp(0.0, 1.0) as f32, n(3).clamp(0.0, 1.0) as f32);
+    (world(vm).sink)(Output::Rumble { pad, time, strong, weak });
+    NOTHING
+}
+
+/// What the address says besides the place, only once.
+fn directive(vm: &mut Vm, _: Call) -> Res {
+    Ok(world(vm).directive.take().map_or(Value::Null, |d| text_value(&d)))
+}
+
 fn address(vm: &mut Vm, _: Call) -> Res {
     let w = world(vm);
     Ok(text_value(w.alias.unwrap_or(w.url.as_str())))
@@ -201,8 +229,14 @@ fn past(vm: &mut Vm, _: Call) -> Res {
 /// Goes to an address, or only scrolls if it is a place in this page.
 fn go_to(vm: &mut Vm, url: Url, replace: bool, new_tab: bool, saved: Saved) {
     let w = world(vm);
+    let mut url = url;
+    let whole = url.clone();
+    let directive = directive_of(&mut url);
+    let has_place = url.fragment().is_some() || directive.is_some();
     let without = |u: &Url| u.as_str().split('#').next().unwrap_or_default().to_string();
-    if !new_tab && url.fragment().is_some() && without(&url) == without(&w.url) {
+    if !new_tab && has_place && without(&url) == without(&w.url) {
+        // An empty one takes away the marks of the last.
+        w.directive = Some(directive.unwrap_or_default());
         let old = std::mem::replace(&mut w.url, url.clone()).to_string();
         if old != url.as_str() {
             (w.sink)(Output::Entry { url: url.clone(), state: 0, replace, saved });
@@ -230,7 +264,7 @@ fn go_to(vm: &mut Vm, url: Url, replace: bool, new_tab: bool, saved: Saved) {
         }
         return;
     }
-    let mut to: Navigation = url.into();
+    let mut to: Navigation = whole.into();
     to.referrer = Some(w.url.clone());
     to.saved = saved.data;
     if new_tab || w.above.is_none() {
@@ -2334,6 +2368,9 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("parseQuery", 1, parse_query),
         ("formatQuery", 1, format_query),
         ("address", 0, address),
+        ("directive", 0, directive),
+        ("pads", 0, pads),
+        ("rumble", 4, rumble),
         ("navigate", 2, navigate),
         ("openTab", 1, open_tab),
         ("follow", 3, follow),

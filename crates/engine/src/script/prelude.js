@@ -102,6 +102,8 @@ const UIEvent = eventClass('UIEvent', Event, { view: null, detail: 0 }, {
   get which() { return 0; },
   initUIEvent(type, bubbles, cancelable, view = null, detail = 0) { this.initEvent(type, bubbles, cancelable); Object.assign(this[S], { view, detail }); },
 });
+// The oldest of those that tell about typing. Scripts only get it from `createEvent`.
+eventClass('TextEvent', UIEvent, { data: '' }, { initTextEvent(type, bubbles = undefined, cancelable, view = null, data = '') { this.initUIEvent(type, bubbles, cancelable, view, 0); this[S].data = String(data); } });
 const MouseEvent = eventClass('MouseEvent', UIEvent, { screenX: 0, screenY: 0, clientX: 0, clientY: 0, button: 0, buttons: 0, relatedTarget: null, movementX: 0, movementY: 0, ...keys }, {
   ...modifiers,
   get x() { return this.clientX; }, get y() { return this.clientY; },
@@ -1931,7 +1933,7 @@ class Document extends Node {
   get fullscreenEnabled() { return true; } get webkitFullscreenEnabled() { return true; } get fullscreen() { return !!fullElement(); } get pointerLockElement() { return null; } get pictureInPictureElement() { return smallElement(this); } get pictureInPictureEnabled() { return true; } exitPictureInPicture() { return SMALL.e ? new Promise(ok => { SMALL.leaving.push(ok); $.small(null); leaveSmall(); }) : Promise.reject(new DOMException("Failed to execute 'exitPictureInPicture' on 'Document': There is no Picture-in-Picture element in this document.", 'InvalidStateError')); }
   get designMode() { return this === doc && EDIT.design ? 'on' : 'off'; } set designMode(v) { if (this === doc) EDIT.design = /^on$/i.test(v); } get dir() { return this.documentElement.dir; } set dir(v) { this.documentElement.dir = v; }
   get children() { return $.live(this, ''); }
-  createEvent(kind) { const c = { event: Event, events: Event, htmlevents: Event, customevent: CustomEvent, mouseevent: MouseEvent, mouseevents: MouseEvent, uievent: UIEvent, uievents: UIEvent, keyboardevent: window.KeyboardEvent, focusevent: window.FocusEvent, messageevent: window.MessageEvent }[String(kind).toLowerCase()]; if (!c) throw new DOMException(`The provided event type ('${kind}') is invalid.`, 'NotSupportedError'); return new c(''); }
+  createEvent(kind) { const c = { event: Event, events: Event, htmlevents: Event, customevent: CustomEvent, mouseevent: MouseEvent, mouseevents: MouseEvent, uievent: UIEvent, uievents: UIEvent, keyboardevent: window.KeyboardEvent, focusevent: window.FocusEvent, messageevent: window.MessageEvent, textevent: window.TextEvent }[String(kind).toLowerCase()]; if (!c) throw new DOMException(`The provided event type ('${kind}') is invalid.`, 'NotSupportedError'); return new c(''); }
   createAttribute(n) { need(arguments, 1); n = String(n); $.checkName(n); return newAttr(null, $.isXml(this) ? n : n.toLowerCase(), null, '', this); }
   createAttributeNS(ns, n) { need(arguments, 2); ns = ns === null || ns === undefined || ns === '' ? null : String(ns); n = String(n); $.checkName(n, ns, true); return newAttr(null, n, ns, '', this); }
   createCDATASection(t) { need(arguments, 1); return $.make(this, 'cdata', t); }
@@ -2690,7 +2692,7 @@ $.pop = (key, url) => {
   };
   const isTrip = TRIPS.delete(key); if (navigations.used()) navigations('arrives')({ isTrip, type: to ? 'traverse' : 'push', url, to, isHash: !to, user: activation.isActive }, arrive, i - HERE); else arrive(() => {});
 };
-$.hashChanged = (oldURL, newURL = $.address()) => { $.aim(); if (oldURL !== newURL && oldURL.split('#')[0] === newURL.split('#')[0]) dispatch(window, trust(new HashChangeEvent('hashchange', { oldURL, newURL })), true); };
+$.hashChanged = (oldURL, newURL = $.address()) => { $.aim(); if ($.pointAt) $.pointAt(); if (oldURL !== newURL && oldURL.split('#')[0] === newURL.split('#')[0]) dispatch(window, trust(new HashChangeEvent('hashchange', { oldURL, newURL })), true); };
 const trust = e => { e[S].trusted = true; return e; };
 
 // ---- Copies, bytes and texts ----
@@ -4009,7 +4011,7 @@ define('Intl', Intl);
 
 // ---- What Rust calls ----
 
-const CLASSES = { click: PointerEvent, auxclick: PointerEvent, contextmenu: PointerEvent, dblclick: MouseEvent, wheel: window.WheelEvent, input: window.InputEvent, beforeinput: window.InputEvent, submit: window.SubmitEvent, paste: window.ClipboardEvent, copy: window.ClipboardEvent, cut: window.ClipboardEvent };
+const CLASSES = { textInput: window.TextEvent, click: PointerEvent, auxclick: PointerEvent, contextmenu: PointerEvent, dblclick: MouseEvent, wheel: window.WheelEvent, input: window.InputEvent, beforeinput: window.InputEvent, submit: window.SubmitEvent, paste: window.ClipboardEvent, copy: window.ClipboardEvent, cut: window.ClipboardEvent };
 const classOf = type => CLASSES[type] || (/^mouse/.test(type) ? MouseEvent : /^pointer/.test(type) ? PointerEvent : /^key/.test(type) ? window.KeyboardEvent : /^(focus|blur)/.test(type) ? window.FocusEvent : /^animation/.test(type) ? window.AnimationEvent : /^transition/.test(type) ? window.TransitionEvent : Event);
 // Sends an event and says whether the default action is allowed.
 $.fire = (target, type, init) => {
@@ -4684,10 +4686,11 @@ $.resized = () => {
   for (const q of queries) { const m = q.matches; if (m !== q[S].last) { q[S].last = m; dispatch(q, new MediaQueryListEvent('change', { media: q.media, matches: m }), true); } }
 };
 $.readyChanged = state => {
-  if (state === 'content') { $.aim(); PAGE_TIMES.domContentLoadedEventStart = now(); dispatch(doc, trust(new Event('DOMContentLoaded', { bubbles: true })), true); PAGE_TIMES.domContentLoadedEventEnd = now(); return; }
+  if (state === 'content') { $.aim(); if ($.pointAt) $.pointAt(); PAGE_TIMES.domContentLoadedEventStart = now(); dispatch(doc, trust(new Event('DOMContentLoaded', { bubbles: true })), true); PAGE_TIMES.domContentLoadedEventEnd = now(); return; }
   PAGE_TIMES[state === 'complete' ? 'domComplete' : 'domInteractive'] = now();
   dispatch(doc, trust(new Event('readystatechange')), true);
   if (state !== 'complete') return;
+  if ($.pointAt) $.task(() => $.pointAt(true));
   PAGE_TIMES.loadEventStart = now(); dispatch(window, trust(new Event('load')), true); PAGE_TIMES.loadEventEnd = PAGE_TIMES.duration = now();
   if (NAVIGATION) measured(NAVIGATION);
   dispatch(window, trust(new PageTransitionEvent('pageshow', { bubbles: true, cancelable: true })), true);
@@ -6432,10 +6435,10 @@ if ($.secure) Object.defineProperty(navigator.storage, 'getDirectory', { value: 
 // ---- Text that scripts mark ----
 
 const lightKit = () => {
-  const NAMES = new Map(); let waits = false, sent = 0;
+  const NAMES = new Map(); let waits = false, sent = 0, aim = null;
   // All that is marked, from the lowest to the topmost; ranges may have moved since.
   const layers = () => [...NAMES].map(([name, h], i) => [h[S].priority, i, name, h]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  const send = () => { const l = []; for (const [, , name, h] of layers()) for (const r of h[S].all) if (!r.collapsed && inPage(r.startContainer)) l.push(name, r.startContainer, r.startOffset, r.endContainer, r.endOffset); if (l.length || sent) $.mark(l); sent = l.length; };
+  const send = () => { const l = []; if (aim && !aim.collapsed && inPage(aim.startContainer)) l.push('-fastshark-target', aim.startContainer, aim.startOffset, aim.endContainer, aim.endOffset); for (const [, , name, h] of layers()) for (const r of h[S].all) if (!r.collapsed && inPage(r.startContainer)) l.push(name, r.startContainer, r.startOffset, r.endContainer, r.endOffset); if (l.length || sent) $.mark(l); sent = l.length; };
   const later = () => { if (waits) return; waits = true; Promise.resolve().then(() => { waits = false; send(); }); };
   const like = (C, of, names) => { for (const k of names) C.prototype[k] = { [k](...a) { return of(this)[k](...a); } }[k]; C.prototype.forEach = { forEach(f, self = undefined) { need(arguments, 1); of(this).forEach((v, k) => f.call(self, v, k, this)); } }.forEach; getters(C.prototype, { size() { return of(this).size; } }); };
   const rangeOnly = r => { if (!(r instanceof AbstractRange)) throw new TypeError("Failed to execute 'add' on 'Highlight': parameter 1 is not of type 'AbstractRange'."); return r; };
@@ -6453,10 +6456,84 @@ const lightKit = () => {
     highlightsFromPoint(x, y) { need(arguments, 2); const hits = r => { const q = r instanceof Range ? r : doc.createRange(); if (q !== r) { q.setStart(r.startContainer, r.startOffset); q.setEnd(r.endContainer, r.endOffset); } return [...q.getClientRects()].some(b => x >= b.left && x < b.right && y >= b.top && y < b.bottom); }; return layers().reverse().map(([, , , highlight]) => ({ highlight, ranges: [...highlight[S].all].filter(hits) })).filter(o => o.ranges.length); }
   }
   like(HighlightRegistry, () => NAMES, ['get', 'has', 'entries', 'keys', 'values']); hidden(HighlightRegistry.prototype, Symbol.iterator, HighlightRegistry.prototype.entries); tagged(HighlightRegistry);
-  return { Highlight, HighlightRegistry, highlights: new HighlightRegistry(S), later, send };
+  return { Highlight, HighlightRegistry, highlights: new HighlightRegistry(S), later, send, aim: r => { aim = r; later(); } };
 };
 const lights = onDemand(lightKit, ['Highlight', 'HighlightRegistry']);
 if (!$.worker) getters(CSS, { highlights: () => lights('highlights') });
+
+// ---- Game controllers ----
+
+if (!$.worker && $.secure) {
+  const Gamepad = sealed('Gamepad', 'id index connected timestamp mapping axes buttons vibrationActuator'), GamepadButton = sealed('GamepadButton', 'pressed touched value'), GamepadHapticActuator = sealed('GamepadHapticActuator', '');
+  const GamepadEvent = eventClass('GamepadEvent', Event, { gamepad: null });
+  // One is only told of once a button on it has been pressed.
+  const PADS = [null, null, null, null], KNOWN = [false, false, false, false], MOTORS = []; let asks = false, waits = [];
+  const ask = () => { if (!asks) { asks = true; $.pads(); } };
+  const motor = i => MOTORS[i] = MOTORS[i] || new GamepadHapticActuator(S, { i });
+  const done = why => { for (const w of waits.splice(0)) { clearTimeout(w.timer); w.ok(why); } };
+  Object.defineProperties(GamepadHapticActuator.prototype, Object.getOwnPropertyDescriptors({
+    get effects() { return ['dual-rumble']; },
+    playEffect(type, o = undefined) {
+      if (type !== 'dual-rumble') return Promise.reject(new TypeError(`Failed to execute 'playEffect' on 'GamepadHapticActuator': The provided value '${type}' is not a valid enum value of type GamepadHapticEffectType.`));
+      const { duration = 0, startDelay = 0, strongMagnitude = 0, weakMagnitude = 0 } = o || {}, { i } = this[S]; if (![strongMagnitude, weakMagnitude].every(v => v >= 0 && v <= 1) || duration + startDelay > 5000) return Promise.resolve('invalid-parameter');
+      done('preempted'); return new Promise(ok => { const w = { ok }; waits.push(w); w.timer = setTimeout(() => { $.rumble(i, +duration, +strongMagnitude, +weakMagnitude); w.timer = setTimeout(() => done('complete'), +duration); }, +startDelay); });
+    },
+    reset() { done('preempted'); $.rumble(this[S].i, 0, 0, 0); return Promise.resolve('complete'); },
+  }));
+  const make = ([index, buttons, axes], connected) => new Gamepad(S, { id: 'Xbox 360 Controller (XInput STANDARD GAMEPAD)', index, connected, timestamp: performance.now(), mapping: 'standard', axes: Object.freeze(axes), buttons: Object.freeze(buttons.map(v => new GamepadButton(S, { pressed: v > 0.117, touched: v > 0, value: v }))), vibrationActuator: motor(index) });
+  $.padsChanged = all => {
+    for (let i = 0; i < 4; i++) {
+      const raw = all.find(p => p[0] === i), was = PADS[i];
+      if (raw) { PADS[i] = make(raw, true); if (!KNOWN[i] && raw[1].some(v => v > 0.5)) { KNOWN[i] = true; dispatch(window, trust(new GamepadEvent('gamepadconnected', { gamepad: PADS[i] })), true); } }
+      else if (was) { PADS[i] = null; if (KNOWN[i]) { KNOWN[i] = false; dispatch(window, trust(new GamepadEvent('gamepaddisconnected', { gamepad: make([i, was.buttons.map(() => 0), was.axes.map(() => 0)], false) })), true); } }
+    }
+  };
+  Navigator.prototype.getGamepads = { getGamepads() { ask(); return PADS.map((p, i) => KNOWN[i] ? p : null); } }.getGamepads;
+  handlers(window, 'gamepadconnected gamepaddisconnected');
+  const listen = EventTarget.prototype.addEventListener; hidden(window, 'addEventListener', { addEventListener(t, ...a) { if (t === 'gamepadconnected') ask(); return listen.call(this ?? window, t, ...a); } }.addEventListener);
+}
+
+// ---- Text that an address points to: #:~:text=… ----
+
+if (!$.worker) {
+  const FragmentDirective = sealed('FragmentDirective', ''), directive = new FragmentDirective(S, {});
+  getters(Document.prototype, { fragmentDirective() { return directive; } });
+  // All that can be read, in small letters and with single spaces, and where each letter is.
+  const reading = () => {
+    const w = doc.createTreeWalker(doc.body, 4), all = [], at = [], blocks = new WeakMap(); let last = null, gap = true;
+    const block = e => { if (!e) return null; if (!blocks.has(e)) { const c = getComputedStyle(e); blocks.set(e, c.display === 'none' || c.visibility === 'hidden' ? null : c.display === 'inline' || c.display === 'contents' ? block(e.parentElement) : e); } return blocks.get(e); };
+    for (let n; (n = w.nextNode());) {
+      if (/^(script|style|noscript|textarea|select|title)$/.test(n.parentNode.localName)) continue; const b = block(n.parentElement); if (!b) continue;
+      if (b !== last && !gap) { all.push(' '); at.push([n, 0]); gap = true; } last = b;
+      for (let i = 0; i < n.data.length; i++) { const c = n.data[i]; if (/\s/.test(c)) { if (!gap) { all.push(' '); at.push([n, i]); gap = true; } continue; } const l = c.toLowerCase(); all.push(l.length === 1 ? l : c); at.push([n, i]); gap = false; }
+    }
+    return [all.join(''), at];
+  };
+  const plain = t => { try { t = decodeURIComponent(t); } catch {} return t.replace(/\s+/g, ' ').trim().toLowerCase(); }, inWord = (t, i) => i > 0 && i < t.length && /[\p{L}\p{N}]/u.test(t[i - 1]) && /[\p{L}\p{N}]/u.test(t[i]);
+  const search = (t, part) => {
+    let l = part.split(','), before = '', after = ''; if (l.length > 1 && l[0].endsWith('-')) before = plain(l.shift().slice(0, -1)); if (l.length > 1 && l[l.length - 1].startsWith('-')) after = plain(l.pop().slice(1));
+    const [from, to] = l.map(plain); if (!from || l.length > 2) return null;
+    const ends = i => !inWord(t, i) && (!after || t.slice(i).trimStart().startsWith(after));
+    for (let i = t.indexOf(from); i >= 0; i = t.indexOf(from, i + 1)) {
+      if (inWord(t, i) || before && !t.slice(0, i).trimEnd().endsWith(before)) continue; let e = i + from.length;
+      if (l.length === 1) { if (ends(e)) return [i, e]; continue; }
+      for (let j = t.indexOf(to, e); j >= 0; j = t.indexOf(to, j + 1)) if (!inWord(t, j) && ends(j + to.length)) return [i, j + to.length];
+    }
+    return null;
+  };
+  // The text may only come later.
+  let wish = '';
+  $.pointAt = over => {
+    const d = $.directive(); if (d !== null) { wish = d; if (!d && lights.used()) lights('aim')(null); } if (!wish || !doc.body) return;
+    const [t, at] = reading();
+    for (const p of wish.split('&')) {
+      const found = p.startsWith('text=') && search(t, p.slice(5)); if (!found) continue;
+      const r = doc.createRange(), [a, b] = [at[found[0]], at[found[1] - 1]]; r.setStart(a[0], a[1]); r.setEnd(b[0], b[1] + 1); lights('aim')(r);
+      const box = r.getBoundingClientRect(); window.scrollTo(window.scrollX, window.scrollY + box.top - Math.max(0, (window.innerHeight - box.height) / 2)); wish = ''; return;
+    }
+    if (over) wish = '';
+  };
+}
 
 // ---- Going from place to place ----
 
@@ -7465,7 +7542,7 @@ if (!$.worker) {
     },
     query() { const l = k => [...held].flatMap(([, h]) => h[k].map(x => ({ name: x.name, mode: x.mode, clientId: 'fastshark' }))); return Promise.resolve({ held: l('now'), pending: l('wait') }); },
   });
-  Object.assign(Navigator.prototype, { getGamepads: () => [null, null, null, null], registerProtocolHandler() {}, unregisterProtocolHandler() {} });
+  Object.assign(Navigator.prototype, { registerProtocolHandler() {}, unregisterProtocolHandler() {} });
   // Nobody has allowed them, as if the user had said no.
   class Notification extends EventTarget {
     constructor(title, o = {}) { need(arguments, 1); super(); Object.assign(this, { title: String(title), body: '', tag: '', icon: '', lang: '', dir: 'auto', data: null, silent: null, requireInteraction: false }, o); $.task(() => dispatch(this, trust(new Event('error')), true)); }

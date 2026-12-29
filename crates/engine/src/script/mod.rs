@@ -39,6 +39,7 @@ use crate::layout::snap::Rest;
 use crate::layout::{Area, Kept, Scrolls, image_source};
 use crate::motion::Animator;
 use crate::net::Flow;
+use crate::pads::Pad;
 use crate::page::{Engine, Navigation, Page, SheetSource, Sheets, View, Wanted, resolve};
 use crate::select::Spot;
 use crate::session::{Effect, Key, Modifiers, Session};
@@ -67,6 +68,8 @@ pub enum Input {
     Viewport(Viewport, f32),
     /// The user has begun to like dark pages, or light ones.
     Scheme,
+    /// All game controllers that there are, after `Output::Pads`.
+    Pads(Vec<Pad>),
     /// Only visible tabs are laid out, and hidden ones have slow timers.
     Visible(bool),
     Scroll(f32, Scrolls),
@@ -279,6 +282,16 @@ pub enum Output {
     /// Close a window, or bring it to the front.
     Shut(u64),
     Front(u64),
+    /// The page wants to know about game controllers.
+    Pads,
+    /// One is to shake for a while: which, for how many milliseconds, and how
+    /// strongly on both sides.
+    Rumble {
+        pad: u8,
+        time: u32,
+        strong: f32,
+        weak: f32,
+    },
     /// A film has another picture.
     Film,
     /// The page wants the whole screen, or not any more.
@@ -678,6 +691,8 @@ pub(crate) struct World {
     /// What scrolled boxes have come to rest on.
     rests: HashMap<NodeId, Rest>,
     url: Url,
+    /// What its address says about the text to show, see `host::directive_of`.
+    directive: Option<String>,
     referrer: Option<Url>,
     history: usize,
     /// Until the page has asked for it.
@@ -846,6 +861,8 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
     let number = inbox.world;
     let page_moves = page.moves();
     let is_visited = setup.history.length > 1;
+    let mut url = setup.url.clone();
+    let directive = host::directive_of(&mut url);
     let mut w = World {
         dom: DomBuilder::from(page.doc.clone()),
         parts: page
@@ -928,7 +945,8 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         scrolls: Scrolls::default(),
         pulled: Vec::new(),
         rests: HashMap::default(),
-        url: setup.url.clone(),
+        directive,
+        url,
         referrer: setup.referrer.clone(),
         history: setup.history.length,
         past: setup.history.clone(),
@@ -2403,6 +2421,16 @@ fn input(vm: &mut Vm, i: Input) {
             w.state_changed();
             vm.enter(|vm| hook(vm, "resized", &[]).map(drop)).unwrap_or_default();
         }
+        Input::Pads(all) => vm.enter(|vm| {
+            let one = |vm: &mut Vm, p: &Pad| {
+                let mut list = |v: &[f64]| Value::Obj(vm.new_array(v.iter().map(|n| Value::Num(*n)).collect()));
+                let (buttons, axes) = (list(&p.pressed()), list(&p.sticks()));
+                Value::Obj(vm.new_array(vec![Value::Num(p.index.into()), buttons, axes]))
+            };
+            let all: Vec<Value> = all.iter().map(|p| one(vm, p)).collect();
+            let all = Value::Obj(vm.new_array(all));
+            let _ = hook(vm, "padsChanged", &[all]);
+        }),
         Input::Scheme => {
             let w = world(vm);
             w.dirty.all = true;
@@ -3146,6 +3174,19 @@ fn key(vm: &mut Vm, k: &Key) {
             ("inputType", text_value(input_type(k))),
         ];
         if !fire(vm, &e, "beforeinput", &init) {
+            return;
+        }
+    }
+    if let Some(f) = focus
+        && types
+        && world(vm).session.field.is_some()
+        && listens(vm, "textInput")
+    {
+        let e = wrap(vm, f);
+        let yes = || Value::Bool(true);
+        let data = k.text.as_deref().map_or(Value::Null, text_value);
+        let init = [("bubbles", yes()), ("cancelable", yes()), ("composed", yes()), ("data", data)];
+        if !fire(vm, &e, "textInput", &init) {
             return;
         }
     }

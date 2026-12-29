@@ -635,6 +635,49 @@ pub fn release_memory() {
     unsafe { HeapSetInformation(null_mut(), HeapOptimizeResources, (&raw const what).cast(), size_of_val(&what)) };
 }
 
+/// The state of a game controller, if it is there.
+pub fn pad(index: u8) -> Option<fastshark_engine::pads::Pad> {
+    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+    // SAFETY: plain numbers, for which zero is fine.
+    let mut s: XINPUT_STATE = unsafe { std::mem::zeroed() };
+    // SAFETY: the state belongs to this function.
+    if unsafe { XInputGetState(index.into(), &raw mut s) } != 0 {
+        return None;
+    }
+    let g = s.Gamepad;
+    Some(fastshark_engine::pads::Pad {
+        index,
+        buttons: g.wButtons,
+        triggers: [g.bLeftTrigger, g.bRightTrigger],
+        axes: [g.sThumbLX, g.sThumbLY, g.sThumbRX, g.sThumbRY],
+    })
+}
+
+/// Lets a game controller shake for so many milliseconds.
+pub fn rumble(index: u8, time: u32, strong: f32, weak: f32) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_VIBRATION, XInputSetState};
+    static TURN: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+    let Some(turn) = TURN.get(usize::from(index)) else { return };
+    let mine = turn.fetch_add(1, Ordering::Relaxed) + 1;
+    let set = move |strong: f32, weak: f32| {
+        let part = |v: f32| (v * 65535.0) as u16;
+        let v = XINPUT_VIBRATION { wLeftMotorSpeed: part(strong), wRightMotorSpeed: part(weak) };
+        // SAFETY: the numbers belong to this function.
+        unsafe { XInputSetState(index.into(), &raw const v) };
+    };
+    set(strong, weak);
+    if time > 0 && strong + weak > 0.0 {
+        let _ = std::thread::Builder::new().name("rumble".into()).stack_size(64 << 10).spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(time.into()));
+            // Another one may have begun meanwhile.
+            if turn.load(Ordering::Relaxed) == mine {
+                set(0.0, 0.0);
+            }
+        });
+    }
+}
+
 /// Lets waits for short times be exact.
 pub fn exact_clock() {
     use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};

@@ -102,6 +102,8 @@ pub struct Stylesheet {
     layers: Vec<String>,
     index: Index,
     source_len: usize,
+    /// All pseudo-elements that its rules are for, see `Pseudo::bit`.
+    pub parts: u32,
     /// Selectors that reach out of their tree or into another one.
     pub crossing: Vec<(u32, u16)>,
     /// Selectors with `:hover` or `:focus`, as `(rule, selector)`.
@@ -961,6 +963,7 @@ impl Stylesheet {
             for (i, sel) in rule.selectors.iter().enumerate() {
                 let entry = (r as u32, i as u16);
                 sel.traits(&mut self.traits);
+                self.parts |= sel.pseudo.map_or(0, Pseudo::bit);
                 if sel.is_dynamic() {
                     self.dynamic.push(entry);
                 }

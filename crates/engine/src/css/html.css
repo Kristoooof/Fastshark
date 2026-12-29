@@ -35,6 +35,7 @@ pre, code, kbd, samp, tt, listing, xmp, plaintext { font-family: monospace }
 pre, listing, xmp, plaintext { white-space: pre }
 nobr { white-space: nowrap }
 mark { background: #ff0; color: #000 }
+::target-text { background: #e9d2fd; color: #000 }
 center { text-align: -webkit-center }
 a:link { color: light-dark(#0000ee, #9e9eff); text-decoration: underline }
 hr { overflow: hidden; border: 1px inset; margin: .5em auto; color: #808080 }

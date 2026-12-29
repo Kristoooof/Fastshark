@@ -262,6 +262,13 @@ pub fn release_memory() {
 /// Keeps the display on, or not any more. Only Windows has one way for all.
 pub fn keep_awake(_: bool) {}
 
+/// Game controllers are only known on Windows yet.
+pub fn pad(_: u8) -> Option<fastshark_engine::pads::Pad> {
+    None
+}
+
+pub fn rumble(_: u8, _: u32, _: f32, _: f32) {}
+
 /// The clock is exact anyway.
 pub fn exact_clock() {}
 

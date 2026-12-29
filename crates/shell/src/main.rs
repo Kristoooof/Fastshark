@@ -16,6 +16,7 @@ mod history;
 mod internal;
 mod menu;
 mod os;
+mod pads;
 mod picker;
 mod prefs;
 mod profile;

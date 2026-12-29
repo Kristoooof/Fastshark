@@ -912,6 +912,8 @@ pub struct StyleTree {
     /// By node index. `None` for text and for everything inside `display: none`.
     styles: Vec<Option<Arc<ComputedStyle>>>,
     pseudo: HashMap<(NodeId, Pseudo), Arc<ComputedStyle>>,
+    /// Those of them that there are at all, see `Pseudo::bit`.
+    kinds: u32,
     /// Text of the pseudo-elements, with counters filled in.
     generated: HashMap<(NodeId, Pseudo), Arc<str>>,
     /// Number of distinct style objects.
@@ -1069,7 +1071,10 @@ impl StyleTree {
     /// Puts another style in the place of one that was there.
     pub fn exchange(&mut self, (id, part): motion::Key, new: Arc<ComputedStyle>) {
         match part {
-            Some(p) => drop(self.pseudo.insert((id, p), new)),
+            Some(p) => {
+                self.kinds |= p.bit();
+                self.pseudo.insert((id, p), new);
+            }
             None => self.styles[id.0 as usize] = Some(new),
         }
     }
@@ -1106,6 +1111,9 @@ impl StyleTree {
         self.styles.get(id.0 as usize)?.as_ref()
     }
     pub fn pseudo(&self, id: NodeId, p: Pseudo) -> Option<&Arc<ComputedStyle>> {
+        if self.kinds & p.bit() == 0 {
+            return None;
+        }
         self.pseudo.get(&(id, p))
     }
     pub fn generated(&self, id: NodeId, p: Pseudo) -> &str {
@@ -1176,6 +1184,8 @@ struct Cascade<'a> {
     around: HashMap<NodeId, Names>,
     /// The element that was looked at last, and its rules.
     found: (Option<NodeId>, Vec<Found>),
+    /// All pseudo-elements that there are rules for.
+    asked: u32,
     viewport: Viewport,
     state: &'a State,
     rem: f32,
@@ -1237,6 +1247,7 @@ impl Sheets {
                 (vars, top)
             })
             .clone();
+        let asked = known.sheets.iter().fold(user_agent_sheet(false).parts, |a, s| a | s.parts);
         let c = Cascade {
             doc,
             shared: RefCell::new(std::mem::take(&mut known.shared)),
@@ -1246,6 +1257,7 @@ impl Sheets {
             flat,
             around: HashMap::default(),
             found: Default::default(),
+            asked,
             viewport,
             state,
             rem: 16.0,
@@ -1401,6 +1413,7 @@ pub fn compute_again(
                         changed.push(id);
                     }
                     tree.generated.insert((id, p), text.into());
+                    tree.kinds |= p.bit();
                     tree.pseudo.insert((id, p), s);
                 }
             }
@@ -1469,10 +1482,8 @@ pub fn reached_by_sheets(
 pub fn parts(doc: &Document, id: NodeId) -> &'static [Pseudo] {
     const USUAL: [Pseudo; 4] = [Pseudo::Before, Pseudo::After, Pseudo::Marker, Pseudo::FirstLetter];
     const ON_TOP: [Pseudo; 4] = [Pseudo::Before, Pseudo::After, Pseudo::FirstLetter, Pseudo::Backdrop];
-    if ["modal", "popover", "fullscreen"].iter().any(|n| {
-        let name = ["data-fastshark-", n].concat();
-        doc.attr(id, &name).is_some()
-    }) {
+    const TOP: [&str; 3] = ["data-fastshark-modal", "data-fastshark-popover", "data-fastshark-fullscreen"];
+    if doc.attrs(id).any(|a| TOP.contains(&a.0)) {
         return &ON_TOP;
     }
     match doc.tag(id) {
@@ -1638,6 +1649,7 @@ pub fn update(
                         changed.push(id);
                     }
                     tree.generated.insert((id, p), new.into());
+                    tree.kinds |= p.bit();
                     tree.pseudo.insert((id, p), s);
                 }
             }
@@ -2116,6 +2128,9 @@ impl<'a> Cascade<'a> {
     }
 
     fn pseudo(&mut self, id: NodeId, p: Pseudo, parent: &Arc<ComputedStyle>) -> Option<Arc<ComputedStyle>> {
+        if self.asked & p.bit() == 0 {
+            return None;
+        }
         // Not every box has all of them.
         let is_possible = match p {
             Pseudo::Marker => parent.display == Display::ListItem,
@@ -2229,10 +2244,16 @@ impl<'a> Cascade<'a> {
             props.extend(r.declarations.iter().filter(|d| d.important).map(|d| &d.property));
         }
 
-        let scheme = props.iter().rev().find_map(|p| match p {
-            Property::Word(Word::Scheme, Raw::Text(t)) => Some(color::is_dark(t)),
-            _ => None,
-        });
+        // What has to be known before all others.
+        let (mut scheme, mut zoom, mut is_open) = (None, None, false);
+        for p in &props {
+            match p {
+                Property::Word(Word::Scheme, Raw::Text(t)) => scheme = Some(color::is_dark(t)),
+                Property::Zoom(z) => zoom = Some(*z),
+                Property::Unresolved(..) => is_open = true,
+                _ => {}
+            }
+        }
         if scheme.is_some_and(|d| d != dark) {
             return self.cascade_as(s, m, (hints, inline), parent, room, !dark);
         }
@@ -2250,13 +2271,14 @@ impl<'a> Cascade<'a> {
         }
         self.set_vars(&mut s, &props);
         let (resolved, mixed): (Vec<Cow<Property>>, Vec<Cow<Property>>);
-        if props.iter().any(|p| matches!(p, Property::Unresolved(..))) {
+        if is_open {
             resolved = replaced(&props, |name, value| {
                 substitute(value, &s.vars, 0).map(|v| parse_declaration(name, &v)).unwrap_or_default()
             });
             props = resolved.iter().map(|p| &**p).collect();
+            zoom = props.iter().rev().find_map(|p| if let Property::Zoom(z) = p { Some(*z) } else { None });
         }
-        if props.iter().any(|p| matches!(p, Property::Unresolved(..))) {
+        if is_open && props.iter().any(|p| matches!(p, Property::Unresolved(..))) {
             // What is left mixes with the current colour.
             let color = props.iter().rev().find_map(|p| match p {
                 Property::Color(c) => Some(*c),
@@ -2279,7 +2301,7 @@ impl<'a> Cascade<'a> {
         }
         let mut u = UnitContext::new(parent.font_size, self.rem, self.viewport.width, self.viewport.height);
         (u.cw, u.ch) = room;
-        if let Some(z) = props.iter().rev().find_map(|p| if let Property::Zoom(z) = p { Some(*z) } else { None }) {
+        if let Some(z) = zoom {
             s.zoom = (parent.zoom * z).clamp(0.01, 100.0);
             // What comes from the parent grows as well.
             let z = s.zoom / parent.zoom;
