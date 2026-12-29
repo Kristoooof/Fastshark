@@ -15,10 +15,19 @@ impl TextBackend for Mono {
             glyphs: Box::default(),
             width: 10.0 * text.chars().count() as f32,
             size: s.font_size,
+            tall: None,
         })
     }
     fn metrics(&self, _: &ComputedStyle) -> Metrics {
-        Metrics { ascent: 8.0, descent: 2.0, line_gap: 0.0, x_height: 4.0, underline_offset: 1.0, underline_size: 1.0 }
+        Metrics {
+            ascent: 8.0,
+            descent: 2.0,
+            line_gap: 0.0,
+            x_height: 4.0,
+            cap_height: 7.0,
+            underline_offset: 1.0,
+            underline_size: 1.0,
+        }
     }
 }
 

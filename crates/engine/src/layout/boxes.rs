@@ -935,12 +935,20 @@ impl Builder<'_> {
             };
             let mut s = style.child();
             (s.display, s.text_align, s.white_space) = (Display::InlineBlock, TextAlign::Center, WhiteSpace::NoWrap);
+            let place = if style.words.get(Word::RubyPlace) == "under" { "under" } else { "over" };
+            s.words.set(Word::Spread, place);
             let s = Arc::new(s);
-            let note = self.element(c, note, Display::Block);
+            // Whichever is shorter spreads over the other one.
+            let spread = |s: &ComputedStyle| {
+                let mut new = s.clone();
+                new.words.set(Word::Spread, style.words.get(Word::RubyAlign));
+                Arc::new(new)
+            };
+            let note = self.element(c, &spread(note), Display::Block);
             let kind = self.wrap(id, &s, std::mem::take(&mut base));
-            let below = BoxNode { anonymous: true, ..BoxNode::new(id, &Arc::new(as_block(&s)), kind) };
+            let below = BoxNode { anonymous: true, ..BoxNode::new(id, &spread(&as_block(&s)), kind) };
             let mut both = vec![note, Arc::new(below)];
-            if style.words.get(Word::RubyPlace) == "under" {
+            if place == "under" {
                 both.reverse();
             }
             out.push(Piece::Inline(Item::Atomic(Arc::new(BoxNode::new(id, &s, BoxKind::Block(both))))));

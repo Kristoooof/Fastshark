@@ -6,7 +6,7 @@
 
 use crate::css::color::Color;
 use crate::css::effects::{Filter, Shadow, Transform};
-use crate::css::motion::{By, Direction, Easing, Keyframes, Timing, covers};
+use crate::css::motion::{By, Compose, Direction, Easing, Keyframes, Timing, covers};
 use crate::css::property::{LineHeight, Size, parse_declaration};
 use crate::css::selector::Pseudo;
 use crate::css::shape::Clip;
@@ -422,6 +422,92 @@ static FIELDS: &[Field] = &[
     svg!("fill"),
 ];
 
+fn sum_of(a: Color, b: Color) -> Color {
+    let ([r, g, b0, a0], [r1, g1, b1, a1]) = (a.channels(), b.channels());
+    let alpha = (a0 + a1).min(1.0);
+    let c = |x: f32, y: f32| ((x * a0 + y * a1) / alpha.max(1e-6)).min(1.0);
+    Color::rgba(c(r, r1), c(g, g1), c(b0, b1), alpha)
+}
+
+/// A style where everything that can be added up is nothing.
+fn nothing() -> &'static Style {
+    static NOTHING: std::sync::OnceLock<Style> = std::sync::OnceLock::new();
+    NOTHING.get_or_init(|| {
+        const NO: Size = Size::Len(Lp::ZERO);
+        let clear = Some(Color::TRANSPARENT);
+        let mut s = Style::clone(Style::initial());
+        (s.opacity, s.color, s.background, s.border_color) = (0.0, Color::TRANSPARENT, clear, [clear; 4]);
+        s.transform = Some(Arc::new(Transform::nothing()));
+        for v in [&mut s.width, &mut s.height, &mut s.min_width, &mut s.min_height] {
+            *v = NO;
+        }
+        (s.max_width, s.max_height, s.flex_basis) = (NO, NO, NO);
+        (s.inset, s.margin) = ([NO; 4], [NO; 4]);
+        s.padding = [const { Lp::ZERO }; 4];
+        s.radius = [const { Lp::ZERO }; 4];
+        (s.border_width, s.font_size, s.letter_spacing, s.font_weight) = ([0.0; 4], 0.0, 0.0, 0);
+        (s.flex_grow, s.flex_shrink, s.row_gap, s.column_gap) = (0.0, 0.0, Lp::ZERO, Lp::ZERO);
+        s.object_position = (Lp::ZERO, Lp::ZERO);
+        let numbers = ["stroke-dashoffset", "stroke-dasharray", "stroke-width", "stroke-opacity", "fill-opacity"];
+        let colors = ["stroke", "fill"].map(|n| (n, "rgba(0, 0, 0, 0)".into()));
+        s.svg = Some(Arc::new(numbers.map(|n| (n, "0".into())).into_iter().chain(colors).collect()));
+        s
+    })
+}
+
+/// Puts a value on top of the one below: `animation-composition`. `None` where
+/// that means nothing, so that the value itself counts.
+fn composed(f: &Field, below: &Style, value: &Style, how: Compose) -> Option<Style> {
+    if how == Compose::Replace {
+        return None;
+    }
+    let mut s = value.clone();
+    let list = how == Compose::Add;
+    match f.name {
+        "transform" | "scale" if list || f.name == "scale" => {
+            let own = value.transform.as_deref().cloned().unwrap_or_default();
+            let part = if f.name == "scale" { 3 } else { 0 };
+            s.transform = Some(Arc::new(own.after(part, below.transform.as_deref()?)));
+        }
+        "filter" if list => {
+            let all = [&below.filter, &value.filter].into_iter().flat_map(|l| l.iter().flat_map(|l| l.iter()));
+            s.filter = Some(all.cloned().collect());
+        }
+        "box-shadow" if list => {
+            let all = [&below.shadows, &value.shadows].into_iter().flat_map(|l| l.iter().flat_map(|l| l.iter()));
+            s.shadows = Some(all.cloned().collect());
+        }
+        "z-index" => s.z_index = Some(below.z_index?.saturating_add(value.z_index?)),
+        "visibility" | "clip-path" | "background-position" => return None,
+        "color" => s.color = sum_of(below.color, value.color),
+        "background-color" => {
+            s.background = Some(sum_of(below.background.unwrap_or(below.color), value.background?));
+        }
+        n if n.starts_with("border-") && n.ends_with("-color") => {
+            let i = ["top", "right", "bottom", "left"].iter().position(|side| n[7..].starts_with(side))?;
+            let of = |s: &Style| s.border_color[i].unwrap_or(s.color);
+            s.border_color[i] = Some(sum_of(of(below), of(value)));
+        }
+        _ => {
+            // Twice the middle between the two is their sum.
+            let mut half = value.clone();
+            if !(f.mix)(&mut half, below, value, 0.5) {
+                return None;
+            }
+            let mut zero = std::borrow::Cow::Borrowed(nothing());
+            if f.name == "line-height" && matches!(half.line_height, LineHeight::Px(_)) {
+                zero.to_mut().line_height = LineHeight::Px(0.0);
+            } else if f.name == "line-height" {
+                zero.to_mut().line_height = LineHeight::Factor(0.0);
+            }
+            if !(f.mix)(&mut s, &zero, &half, 2.0) {
+                return None;
+            }
+        }
+    }
+    Some(s)
+}
+
 pub type Key = (NodeId, Option<Pseudo>);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -443,6 +529,7 @@ enum Phase {
 struct Point {
     at: f32,
     easing: Option<Easing>,
+    how: Option<Compose>,
     /// Names of what it sets.
     names: Vec<Box<str>>,
     style: Arc<Style>,
@@ -455,6 +542,7 @@ struct Running {
     timing: Timing,
     /// Between keyframes that do not say it themselves.
     easing: Easing,
+    how: Compose,
     points: Vec<Point>,
     /// The properties that it changes little by little, with the points that
     /// say something about them, and whether there are others.
@@ -600,7 +688,7 @@ impl Running {
                 parse_declaration(name, text).iter().for_each(|p| p.apply(&mut s, parent, u));
             }
             let names = k.values.iter().map(|(n, _)| n.clone()).collect();
-            Point { at: k.at, easing: k.easing.clone(), names, style: Arc::new(s) }
+            Point { at: k.at, easing: k.easing.clone(), how: k.how, names, style: Arc::new(s) }
         };
         self.points = self.frames.iter().map(make).collect();
         let sets = |f: &Field, p: &Point| p.names.iter().any(|n| covers(n, f.name));
@@ -640,23 +728,34 @@ impl Running {
             let all: Vec<&Point> = all.iter().map(|i| &self.points[*i]).collect();
             let (Some(first), Some(last)) = (all.first(), all.last()) else { continue };
             inherits |= f.inherits;
-            let start = (0.0, &below, &self.easing);
-            let end = (1.0, &below, &self.easing);
-            let of = |p: &'_ Point| p.at;
+            let own = (&below, &self.easing, Compose::Replace);
             // Without a keyframe at the start or the end, the element itself
             // counts.
-            let mut list: Vec<(f32, &Style, &Easing)> = Vec::with_capacity(all.len() + 2);
-            if of(first) > 0.0 {
-                list.push(start);
+            let mut list: Vec<(f32, (&Style, &Easing, Compose))> = Vec::with_capacity(all.len() + 2);
+            if first.at > 0.0 {
+                list.push((0.0, own));
             }
-            list.extend(all.iter().map(|p| (p.at, &*p.style, p.easing.as_ref().unwrap_or(&self.easing))));
-            if of(last) < 1.0 {
-                list.push(end);
+            list.extend(
+                all.iter()
+                    .map(|p| (p.at, (&*p.style, p.easing.as_ref().unwrap_or(&self.easing), p.how.unwrap_or(self.how)))),
+            );
+            if last.at < 1.0 {
+                list.push((1.0, own));
             }
-            let i = list.iter().rposition(|(at, ..)| *at <= t).unwrap_or(0).min(list.len().saturating_sub(2));
-            let (a, b) = (list[i], list[(i + 1).min(list.len() - 1)]);
-            let part = if b.0 > a.0 { (t - a.0) / (b.0 - a.0) } else { 1.0 };
-            (f.mix)(out, a.1, b.1, a.2.at(part.clamp(0.0, 1.0)) + (part - part.clamp(0.0, 1.0)));
+            let i = list.iter().rposition(|(at, _)| *at <= t).unwrap_or(0).min(list.len().saturating_sub(2));
+            let ((from, a), (to, b)) = (list[i], list[(i + 1).min(list.len() - 1)]);
+            let part = if to > from { (t - from) / (to - from) } else { 1.0 };
+            let part = a.1.at(part.clamp(0.0, 1.0)) + (part - part.clamp(0.0, 1.0));
+            if a.2 == b.2 {
+                (f.mix)(out, a.0, b.0, part);
+                if let Some(sum) = composed(f, &below, out, a.2) {
+                    *out = sum;
+                }
+            } else {
+                // Only one of them is added to what is there.
+                let [x, y] = [a, b].map(|p| composed(f, &below, p.0, p.2));
+                (f.mix)(out, x.as_ref().unwrap_or(a.0), y.as_ref().unwrap_or(b.0), part);
+            }
         }
         // Everything else changes at once.
         let done = |n: &str| FIELDS.iter().any(|f| covers(n, f.name));
@@ -763,6 +862,7 @@ impl Animator {
                     frames: frames.clone(),
                     timing: timing.clone(),
                     easing: easing.clone(),
+                    how: Compose::Replace,
                     points: Vec::new(),
                     fields: Default::default(),
                     made_for: None,
@@ -786,6 +886,7 @@ impl Animator {
                 (r.frames, r.made_for) = (frames, None);
             }
             r.easing = easing;
+            r.how = motion.map_or(Compose::Replace, |m| m.compose(name));
             match (paused, r.hold) {
                 _ if r.by.is_some() => {}
                 (true, None) => r.hold = Some(r.local(self.now)),
@@ -859,14 +960,20 @@ impl Animator {
                 timing.duration *= way.clamp(0.0, 1.0);
                 timing.delay = timing.delay.min(0.0);
             }
-            let point =
-                |at: f32, style: &Arc<Style>| Point { at, easing: None, names: Vec::new(), style: style.clone() };
+            let point = |at: f32, style: &Arc<Style>| Point {
+                at,
+                easing: None,
+                how: None,
+                names: Vec::new(),
+                style: style.clone(),
+            };
             let r = Running {
                 id: self.next_id(),
                 origin: Origin::Transition(i),
                 frames: Arc::default(),
                 timing,
                 easing: Easing::Linear,
+                how: Compose::Replace,
                 points: vec![point(0.0, previous), point(1.0, base)],
                 fields: Default::default(),
                 made_for: None,
@@ -1026,7 +1133,7 @@ impl Animator {
 
     // ---- For scripts ----
 
-    pub fn start(&mut self, key: Key, frames: Keyframes, timing: Timing) -> u64 {
+    pub fn start(&mut self, key: Key, frames: Keyframes, timing: Timing, how: Compose) -> u64 {
         let id = self.next_id();
         let r = Running {
             id,
@@ -1034,6 +1141,7 @@ impl Animator {
             frames: Arc::new(frames),
             timing,
             easing: Easing::Linear,
+            how,
             points: Vec::new(),
             fields: Default::default(),
             made_for: None,

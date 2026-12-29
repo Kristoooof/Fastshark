@@ -2,7 +2,7 @@
 
 use super::nodes::{arg_text, node_of, text_value, wrap};
 use super::{World, world};
-use crate::css::motion::{Direction, Easing, Fill, Keyframe, Offer, Timing};
+use crate::css::motion::{Compose, Direction, Easing, Fill, Keyframe, Offer, Timing};
 use crate::css::property::Overflow;
 use crate::css::selector::Pseudo;
 use crate::css::syntax::parse_values;
@@ -59,13 +59,14 @@ fn animate(vm: &mut Vm, c: Call) -> Res {
     let mut frames = Vec::new();
     for f in vm.array_items(&vm.arg(c, 2)) {
         let parts = vm.array_items(&f);
-        let [at, how, values] = parts.as_slice() else { continue };
+        let [at, how, values, sum] = parts.as_slice() else { continue };
         let how = if how.is_nullish() { None } else { easing(&text(vm, how)?) };
         let mut all = Vec::new();
         for pair in vm.array_items(values).as_chunks::<2>().0 {
             all.push((text(vm, &pair[0])?.into(), text(vm, &pair[1])?.into()));
         }
-        frames.push(Keyframe { at: number(at) as f32, easing: how, values: all });
+        let sum = Compose::parse(&text(vm, sum)?);
+        frames.push(Keyframe { at: number(at) as f32, easing: how, how: sum, values: all });
     }
     let times: Vec<f32> = vm.array_items(&vm.arg(c, 3)).iter().map(|v| number(v) as f32).collect();
     let time = |i: usize| times.get(i).copied().filter(|t| !t.is_nan()).unwrap_or(0.0);
@@ -79,8 +80,9 @@ fn animate(vm: &mut Vm, c: Call) -> Res {
         fill: Fill::parse(&arg_text(vm, c, 5)?).unwrap_or_default(),
         easing: easing(&arg_text(vm, c, 6)?).unwrap_or(Easing::Linear),
     };
+    let how = Compose::parse(&arg_text(vm, c, 7)?).unwrap_or_default();
     let w = world(vm);
-    let number = w.animator.start((id, pseudo), frames, timing);
+    let number = w.animator.start((id, pseudo), frames, timing, how);
     w.moved((id, pseudo));
     Ok(Value::Num(number as f64))
 }
@@ -261,7 +263,27 @@ impl World {
                 let styles = self.styles.as_ref()?;
                 let up = std::iter::successors(Some(id), |n| styles.flat.parent(self.doc(), *n));
                 let offers = |n: NodeId| Some((n, styles.get(n)?.motion.as_ref()?.offer(name)?));
-                let (n, offer) = up.into_iter().find_map(offers)?;
+                let own = |n: &NodeId| styles.get(*n).and_then(|s| s.motion.as_ref());
+                let near =
+                    up.into_iter().find(|n| own(n).is_some_and(|m| m.offer(name).is_some() || m.is_scope(name)))?;
+                let (n, offer) = offers(near).or_else(|| {
+                    // Somebody inside has it, but it must be only one.
+                    let mut found = None;
+                    let mut all: Vec<NodeId> = styles.flat.children(self.doc(), near).collect();
+                    while let Some(n) = all.pop() {
+                        if own(&n).is_some_and(|m| m.is_scope(name)) {
+                            continue;
+                        }
+                        if let Some(o) = offers(n) {
+                            if found.is_some() {
+                                return None;
+                            }
+                            found = Some(o);
+                        }
+                        all.extend(styles.flat.children(self.doc(), n));
+                    }
+                    found
+                })?;
                 Some(match offer {
                     Offer::Scroll(a) => (if self.is_root(n) { Document::ROOT } else { n }, None, a),
                     Offer::View(a, i) => (n, Some(i), a),

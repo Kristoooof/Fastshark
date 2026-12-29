@@ -39,7 +39,7 @@ impl<'a> Ctx<'a> {
                     (out.frag.w + e.margin_h(), out.frag.h + e.margin_v()),
                     ox,
                     ox + width,
-                    super::float::outside(c, out.frag.w, out.frag.h, &e),
+                    super::float::outside(self.images, c, out.frag.w, out.frag.h, &e),
                 );
                 let (dx, dy) = relative_offset(&c.style, width, height);
                 let (x, y) = (fx - ox + e.margin[3] + dx, fy - oy + e.margin[0] + dy);
@@ -86,6 +86,12 @@ impl<'a> Ctx<'a> {
             if is_cleared || beside.is_some() {
                 place = place.max(start);
             }
+            // Notes above the first line keep away from the last one before.
+            if let (Some(last), Some(first)) = (r.last_baseline, out.first_baseline)
+                && out.notes.0 > 0.0
+            {
+                place = place.max(last + r.notes.1 + out.notes.0 - first);
+            }
             let (shift, room) = beside.unwrap_or((0.0, width));
             let free = room - out.frag.w - e.margin_h();
             let auto = |i: usize| c.style.margin[i].is_auto();
@@ -117,6 +123,12 @@ impl<'a> Ctx<'a> {
             }
             if at_top && collapse_top {
                 r.top = gap;
+            }
+            if r.first_baseline.is_none() {
+                r.notes.0 = out.notes.0;
+            }
+            if out.last_baseline.is_some() {
+                r.notes.1 = out.notes.1;
             }
             r.first_baseline = r.first_baseline.or(out.first_baseline.map(|b| b + place));
             r.last_baseline = out.last_baseline.map(|b| b + place).or(r.last_baseline);

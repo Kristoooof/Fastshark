@@ -25,7 +25,7 @@ struct Walk<'a> {
     arrived: Option<(&'a Pictures, &'a Pictures)>,
 }
 
-type Pictures = HashMap<Arc<str>, Arc<ImageData>>;
+pub(super) type Pictures = HashMap<Arc<str>, Arc<ImageData>>;
 
 /// Whether a background or mask is there now which was not before.
 fn gets(s: &ComputedStyle, (old, new): (&Pictures, &Pictures)) -> bool {

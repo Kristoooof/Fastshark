@@ -2166,6 +2166,39 @@ impl Pass<'_> {
         canvas.bitmap(&crate::image::from_pixmap(map), area.x0, area.y0, None, 1.0);
     }
 
+    /// A short text that stands upright in the place of one letter:
+    /// `text-combine-upright`.
+    fn combined(&self, canvas: &mut Canvas, f: &Fragment, w: &Shaped, (x, base): (f32, f32), c: Color) {
+        use resvg::tiny_skia::{FillRule, Paint, Pixmap, Transform};
+        let k = self.scale;
+        let m = PageFonts { context: self.fonts, set: self.layout.fonts.as_ref() }.metrics(&f.style);
+        let up = (m.ascent - m.descent) / 2.0 * k;
+        let (mx, my) = (x + w.size / 2.0 * k, base - up);
+        let half = ((m.ascent + m.descent).max(w.size) / 2.0 * k).ceil().px() + 2;
+        let (x0, y0) = (mx.floor().px() - half, my.floor().px() - half);
+        let area = Rect::new(x0, y0, 2 * half, 2 * half);
+        if area.intersect(canvas.clip).is_empty() {
+            return;
+        }
+        let Some(mut map) = Pixmap::new(2 * half as u32, 2 * half as u32) else { return };
+        let mut paint = Paint::default();
+        let [r, g, b, a] = c.channels();
+        let Some(ink) = resvg::tiny_skia::Color::from_rgba(r, g, b, a) else { return };
+        paint.set_color(ink);
+        let narrow = (w.size / w.width.max(0.01)).min(1.0);
+        for g in &w.glyphs {
+            let Some(path) = self.fonts.outline(g.font, g.id, w.size * k, false).and_then(|o| o.finish()) else {
+                continue;
+            };
+            let t = Transform::from_translate(mx - x0 as f32, my - y0 as f32)
+                .pre_concat(Transform::from_rotate(-90.0))
+                .pre_scale(narrow, 1.0)
+                .pre_translate((g.x - w.width / 2.0) * k, up);
+            map.fill_path(&path, &paint, FillRule::Winding, t, None);
+        }
+        canvas.bitmap(&crate::image::from_pixmap(map), x0, y0, None, 1.0);
+    }
+
     /// A line around each letter: `-webkit-text-stroke`.
     fn stroke_text(
         &self,
@@ -2416,8 +2449,13 @@ impl Pass<'_> {
                         }
                         let turned = s.words.get(Word::WritingMode).starts_with("vertical")
                             && s.words.get(Word::Upright) != "sideways";
+                        let combined = crate::css::words::is_combined(&s.words);
                         for (wx, shaped) in words {
                             let at = x + wx * self.scale;
+                            if combined {
+                                self.combined(canvas, f, shaped, (at, base), c);
+                                continue;
+                            }
                             if turned && shaped.text.chars().any(crate::text::is_ideographic) {
                                 self.upright(canvas, f, shaped, (at, base), c);
                                 continue;
@@ -2439,7 +2477,10 @@ impl Pass<'_> {
                     let skips = s.words.get(Word::SkipInk) != "none" && look != LineStyle::Wavy;
                     let mut line = |offset: f32, c: Color| {
                         let ly = (base + offset * self.scale).snap().px();
-                        let (x0, x1) = (x.snap().px(), (x + f.w * self.scale).snap().px());
+                        // It may begin and end inside of the text.
+                        let [from, to, _] = f.gap.as_deref().copied().unwrap_or_default();
+                        let x0 = (x + from * self.scale).snap().px();
+                        let x1 = (x + (f.w - to) * self.scale).snap().px();
                         let whole = Rect::new(x0, ly, x1 - x0, thick);
                         // Letters that reach below the text interrupt the line.
                         let lines = if look == LineStyle::Double { 3 } else { 1 };

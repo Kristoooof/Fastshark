@@ -1,11 +1,13 @@
 //! Floats: boxes pushed to one side with the rest flowing around them.
 
 use super::boxes::BoxNode;
+use super::changes::Pictures;
 use super::{Ctx, Edges, Margin};
 use crate::css::property::{Clear, Float};
-use crate::css::shape::Line;
+use crate::css::shape::{Line, Rows};
 use crate::css::words::Word;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// A placed float, in the coordinates of its block formatting context.
 #[derive(Clone)]
@@ -19,9 +21,23 @@ pub(super) struct Placed {
     shape: Option<Rc<Outside>>,
 }
 
+pub(super) enum Around {
+    Line(Line),
+    Picture(Arc<Rows>),
+}
+
+impl Around {
+    fn extent(&self, y0: f32, y1: f32) -> Option<(f32, f32)> {
+        match self {
+            Around::Line(l) => l.extent(y0, y1),
+            Around::Picture(r) => r.extent(y0, y1),
+        }
+    }
+}
+
 /// The line around a float, relative to its margin box.
 pub(super) struct Outside {
-    pub line: Line,
+    pub line: Around,
     pub at: (f32, f32),
     pub margin: f32,
 }
@@ -107,7 +123,7 @@ impl Floats {
 }
 
 /// The shape of a float of this size, without its margins.
-pub(super) fn outside(b: &BoxNode, w: f32, h: f32, e: &Edges) -> Option<Rc<Outside>> {
+pub(super) fn outside(images: &Pictures, b: &BoxNode, w: f32, h: f32, e: &Edges) -> Option<Rc<Outside>> {
     let s = &b.style;
     let clip = s.shape.as_ref()?;
     let (from, (w, h)) = match clip.around {
@@ -117,7 +133,13 @@ pub(super) fn outside(b: &BoxNode, w: f32, h: f32, e: &Edges) -> Option<Rc<Outsi
         }
         a => super::area_of(a, s, w, h),
     };
-    let line = Line::new(&clip.shape.outline(w, h)?);
+    let line = match s.words.own_text(Word::ShapeImage) {
+        Some(u) => {
+            let threshold = s.words.get(Word::ShapeThreshold).parse().unwrap_or(0.0);
+            Around::Picture(images.get(u)?.rows(w, h, threshold)?)
+        }
+        None => Around::Line(Line::new(&clip.shape.outline(w, h)?)),
+    };
     let at = (from.0 + e.margin[3], from.1 + e.margin[0]);
     Some(Rc::new(Outside { line, at, margin: s.words.px(Word::ShapeMargin) }))
 }

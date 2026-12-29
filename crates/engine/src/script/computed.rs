@@ -84,6 +84,17 @@ fn parts(s: &ComputedStyle, name: &str, get: &mut dyn FnMut(&str) -> String) -> 
             (n, t) => format!("{n} / {t}"),
         },
         "text-wrap" => return told(all(&["text-wrap-mode", "text-wrap-style"]), &["wrap", "auto"]),
+        "text-decoration-inset" => {
+            let of = |w: Word| if s.words.get(w) == "auto" { "auto".into() } else { px(s.words.px(w)) };
+            let (a, b) = (of(Word::InsetStart), of(Word::InsetEnd));
+            if a == b { a } else { format!("{a} {b}") }
+        }
+        "text-box" => match (get("text-box-trim"), get("text-box-edge")) {
+            (t, e) if t == "none" && e == "auto" => "normal".into(),
+            (t, e) if e == "auto" => t,
+            (t, e) if t == "trim-both" => e,
+            (t, e) => format!("{t} {e}"),
+        },
         "text-emphasis" => all(&["text-emphasis-style", "text-emphasis-color"]).join(" "),
         "-webkit-text-stroke" => all(&["-webkit-text-stroke-width", "-webkit-text-stroke-color"]).join(" "),
         "text-decoration" => {
@@ -610,7 +621,10 @@ fn rare(s: &ComputedStyle, name: &str) -> Option<String> {
     let side = |i: usize| s.grid_place.as_ref().map_or("auto".into(), |p| line(&p[i]));
     Some(match name {
         "clip-path" => clip(s.clip_path.as_deref()?),
-        "shape-outside" => s.shape.as_deref().map_or("none".into(), clip),
+        "shape-outside" => match s.words.own_text(Word::ShapeImage) {
+            Some(u) => format!("url(\"{}\")", u.strip_prefix(words::SHAPE).unwrap_or(u)),
+            None => s.shape.as_deref().map_or("none".into(), clip),
+        },
         n if n.starts_with("offset-") => {
             let t = s.transform.as_deref().cloned().unwrap_or_default();
             return t.road_text(n);

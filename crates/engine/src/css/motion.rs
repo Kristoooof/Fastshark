@@ -153,6 +153,27 @@ impl Direction {
     }
 }
 
+/// What happens to the value that is there without the animation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Compose {
+    #[default]
+    Replace,
+    Add,
+    /// Numbers are added, but lists do not become longer.
+    Accumulate,
+}
+
+impl Compose {
+    pub fn parse(k: &str) -> Option<Compose> {
+        Some(match k {
+            "replace" => Compose::Replace,
+            "add" => Compose::Add,
+            "accumulate" => Compose::Accumulate,
+            _ => return None,
+        })
+    }
+}
+
 /// Whether the effect lasts before the start and after the end.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Fill {
@@ -211,6 +232,7 @@ pub enum MotionPart {
     Directions(Vec<Direction>),
     Fills(Vec<Fill>),
     Paused(Vec<bool>),
+    Composes(Vec<Compose>),
     /// What a transition is for.
     Properties(Vec<Box<str>>),
     ChangeDurations(Vec<f32>),
@@ -223,6 +245,8 @@ pub enum MotionPart {
     Offered(bool, Vec<Box<str>>),
     OfferedAxes(bool, Vec<Axis>),
     OfferedInsets(Vec<Inset>),
+    /// Names of timelines that all inside may use, whoever has them there.
+    Scope(Vec<Box<str>>),
 }
 
 impl MotionPart {
@@ -272,6 +296,7 @@ pub struct Motion {
     directions: Vec<Direction>,
     fills: Vec<Fill>,
     paused: Vec<bool>,
+    composes: Vec<Compose>,
     properties: Vec<Box<str>>,
     change_durations: Vec<f32>,
     change_delays: Vec<f32>,
@@ -283,6 +308,7 @@ pub struct Motion {
     offered: [Vec<Box<str>>; 2],
     offered_axes: [Vec<Axis>; 2],
     offered_insets: Vec<Inset>,
+    scope: Vec<Box<str>>,
 }
 
 fn pick<T: Clone>(list: &[T], i: usize) -> Option<T> {
@@ -301,6 +327,8 @@ impl Motion {
             MotionPart::Directions(v) => self.directions = v,
             MotionPart::Fills(v) => self.fills = v,
             MotionPart::Paused(v) => self.paused = v,
+            MotionPart::Composes(v) => self.composes = v,
+            MotionPart::Scope(v) => self.scope = v,
             MotionPart::Properties(v) => self.properties = v,
             MotionPart::ChangeDurations(v) => self.change_durations = v,
             MotionPart::ChangeDelays(v) => self.change_delays = v,
@@ -355,6 +383,17 @@ impl Motion {
         pick(&self.easings, i).unwrap_or(Easing::EASE)
     }
 
+    /// What it does to the values below it.
+    pub fn compose(&self, name: &str) -> Compose {
+        let i = self.names.iter().position(|n| &**n == name).unwrap_or(0);
+        pick(&self.composes, i).unwrap_or_default()
+    }
+
+    /// Whether timelines with this name are the same for all inside.
+    pub fn is_scope(&self, name: &str) -> bool {
+        self.scope.iter().any(|n| &**n == name)
+    }
+
     pub fn has_transitions(&self) -> bool {
         self.change_durations.iter().chain(&self.change_delays).any(|d| *d > 0.0)
     }
@@ -403,6 +442,15 @@ impl Motion {
                 list(&self.counts, "1", |n| if n.is_finite() { n.to_string() } else { "infinite".into() })
             }
             "animation-play-state" => list(&self.paused, "running", |p| if *p { "paused" } else { "running" }.into()),
+            "animation-composition" => list(&self.composes, "replace", |c| {
+                match c {
+                    Compose::Replace => "replace",
+                    Compose::Add => "add",
+                    Compose::Accumulate => "accumulate",
+                }
+                .into()
+            }),
+            "timeline-scope" => list(&self.scope, "none", |n| n.to_string()),
             "animation-timeline" => list(&self.timelines, "auto", |t| match t {
                 Timeline::Auto => "auto".into(),
                 Timeline::None => "none".into(),
@@ -615,6 +663,14 @@ pub fn parse(property: &str, v: &[Cv]) -> Option<Vec<MotionPart>> {
         "animation-direction" => P::Directions(each(v, |v| Direction::parse(v.ident()?))?),
         "animation-fill-mode" => P::Fills(each(v, |v| Fill::parse(v.ident()?))?),
         "animation-play-state" => P::Paused(each(v, paused)?),
+        "animation-composition" => P::Composes(each(v, |v| Compose::parse(v.ident()?))?),
+        "timeline-scope" => {
+            let all = each(v, |v| name(v).filter(|n| n.starts_with("--") || &**n == "none"))?;
+            if all.len() > 1 && all.iter().any(|n| &**n == "none") {
+                return None;
+            }
+            P::Scope(all)
+        }
         "transition-property" => P::Properties(each(v, name)?.into_iter().map(|n| n.to_lowercase().into()).collect()),
         "transition-duration" => P::ChangeDurations(each(v, time)?),
         "transition-delay" => P::ChangeDelays(each(v, time)?),
@@ -685,6 +741,7 @@ pub fn parse(property: &str, v: &[Cv]) -> Option<Vec<MotionPart>> {
                 P::Directions(ways),
                 P::Fills(fills),
                 P::Paused(stops),
+                P::Composes(Vec::new()),
                 P::Timelines(Vec::new()),
                 P::Ranges(Some(Vec::new()), Some(Vec::new())),
             ]);
@@ -700,6 +757,8 @@ pub fn parse(property: &str, v: &[Cv]) -> Option<Vec<MotionPart>> {
 pub struct Keyframe {
     pub at: f32,
     pub easing: Option<Easing>,
+    /// If it says so itself.
+    pub how: Option<Compose>,
     pub values: Vec<(Box<str>, Box<str>)>,
 }
 

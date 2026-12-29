@@ -469,6 +469,8 @@ pub enum Property {
     FontFamily(Arc<str>),
     FontSize(Calc),
     FontSizeKeyword(f32),
+    /// Smaller with every step of `math-depth`.
+    FontSizeMath,
     FontWeight(Weight),
     FontWidth(f32),
     FontAxes(Axes),
@@ -735,6 +737,9 @@ fn wide(name: &str, w: Wide, out: &mut Vec<Property>) {
         "font-variant" => "font-variant-",
         "font-synthesis" => "font-synthesis-",
         "text-emphasis" => "text-emphasis-",
+        "text-box" => "text-box-",
+        "text-decoration-inset" => "-decoration-inset-",
+        "shape-outside" => "-shape-image-",
         "-webkit-text-stroke" => "-webkit-text-stroke-",
         _ => name,
     };
@@ -1021,6 +1026,7 @@ fn font_size(v: &Cv) -> Option<Property> {
         "x-large" => Property::FontSizeKeyword(24.0),
         "xx-large" => Property::FontSizeKeyword(32.0),
         "xxx-large" => Property::FontSizeKeyword(48.0),
+        "math" => Property::FontSizeMath,
         "smaller" => Property::FontSize(Calc::Unit(1.0 / 1.2, super::values::Unit::Em)),
         "larger" => Property::FontSize(Calc::Unit(1.2, super::values::Unit::Em)),
         _ => return None,
@@ -1240,7 +1246,7 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             let y = w.get(1).map_or(Some(x), |c| Overflow::parse(&keyword(c)?))?;
             Property::Overflow([(name != "overflow-y").then_some(x), (name != "overflow-x").then_some(y)])
         }
-        n if n.contains("animation") || n.contains("transition") || n.contains("-timeline") => {
+        n if n.contains("animation") || n.contains("transition") || n.contains("timeline") => {
             let parts = super::motion::parse(n.strip_prefix("-webkit-").unwrap_or(n), v)?;
             out.extend(parts.into_iter().map(Property::Motion));
             return Some(());
@@ -1767,7 +1773,18 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             Property::Context(6, deep, deep)
         }
         "clip-path" | "-webkit-clip-path" => Property::ClipPath(shape::parse(&w)?.map(Box::new)),
-        "shape-outside" => Property::ShapeOutside(shape::parse(&w)?.map(Box::new)),
+        "shape-outside" => {
+            let (shape, image) = match w[..] {
+                [Cv::Url(u)] => {
+                    // The place of the picture itself counts.
+                    let clip = shape::Clip { shape: shape::Shape::Whole, around: Some(shape::Around::Content) };
+                    (Some(clip), format!("{}{u}", small::SHAPE))
+                }
+                _ => (shape::parse(&w)?, "none".to_string()),
+            };
+            out.push(Property::Word(small::Word::ShapeImage, small::Raw::Text(image.into())));
+            Property::ShapeOutside(shape.map(Box::new))
+        }
         n if n == "offset" || n.starts_with("offset-") => {
             let all = effects::road(n, &w)?;
             out.extend(all.into_iter().map(|p| Property::Transform(Box::new(p))));
@@ -1946,6 +1963,8 @@ impl Property {
             self,
             Property::FontSize(_)
                 | Property::FontSizeKeyword(_)
+                | Property::FontSizeMath
+                | Property::Word(small::Word::MathDepth | small::Word::MathStyle, _)
                 | Property::FontFamily(_)
                 | Property::Rtl(_)
                 | Property::Wide("font-size" | "font-family" | "direction", _)
@@ -2056,6 +2075,8 @@ impl Property {
                 s.font_size = if parent.is_monospace() { v * MONOSPACE_SCALE } else { *v } * s.zoom;
                 s.default_size = true;
             }
+            // This waits for the depth, see `cascade_as`.
+            Property::FontSizeMath => {}
             Property::FontWidth(v) => s.font_width = *v,
             Property::FontAxes(v) => s.font_axes.clone_from(v),
             Property::FontWeight(v) => {
@@ -2143,7 +2164,7 @@ impl Property {
             Property::Balance(v) => s.balance = *v,
             Property::Spaces(v) => s.white_space = s.white_space.with(Some(*v), None),
             Property::Wraps(v) => s.white_space = s.white_space.with(None, Some(*v)),
-            Property::Word(w, raw) => s.words.apply(*w, raw, u),
+            Property::Word(w, raw) => s.words.apply(*w, raw, &parent.words, u),
             Property::PlainFont => s.words.reset_font(),
             Property::Ellipsis(v) => s.ellipsis = *v,
             Property::LineClamp(v) => s.line_clamp = *v,

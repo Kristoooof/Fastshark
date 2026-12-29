@@ -1010,3 +1010,13 @@ fn game_controllers() {
     assert_eq!(asked, 1);
     assert_eq!(said, ["4 null", "on 1 standard 17 0,0,0,0 0 true dual-rumble", "0.20 -1 true", "off 1 false"]);
 }
+
+#[test]
+fn composition() {
+    compare("composition");
+}
+
+#[test]
+fn rare_css() {
+    compare("rare_css");
+}

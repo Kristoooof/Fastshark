@@ -1996,10 +1996,12 @@ const framesOf = k => {
     for (const p in k) if (!['offset', 'easing', 'composite'].includes(p)) { const v = many(k[p]); v.forEach((x, i) => { const o = v.length === 1 ? 1 : i / (v.length - 1); let f = list.find(f => Math.abs(f.offset - o) < 1e-9); if (!f) list.push(f = { offset: o }); f[p] = x; }); }
     list.sort((a, b) => a.offset - b.offset);
     if (k.offset !== undefined) many(k.offset).forEach((o, i) => { if (list[i] && o !== null) list[i].offset = o; });
+    if (k.composite !== undefined) { const c = many(k.composite); list.forEach((f, i) => { f.composite = c[i % c.length]; }); }
     if (k.easing !== undefined) { const e = many(k.easing); list.forEach((f, i) => { f.easing = e[i % e.length]; }); }
   }
   let last = 0;
   list.forEach(f => { if (f.offset === null || f.offset === undefined) { f.offset = null; return; } f.offset = +f.offset; if (!(f.offset >= 0 && f.offset <= 1)) throw new TypeError('Offsets must be null or in the range [0,1].'); if (f.offset < last) throw new TypeError('Offsets must be monotonically non-decreasing.'); last = f.offset; });
+  list.forEach(f => { if (f.composite !== undefined && !['replace', 'add', 'accumulate', 'auto'].includes(String(f.composite))) throw new TypeError(`The provided value '${f.composite}' is not a valid enum value of type CompositeOperationOrAuto.`); });
   const n = list.length;
   if (n && list[n - 1].offset === null) list[n - 1].offset = 1;
   if (n > 1 && list[0].offset === null) list[0].offset = 0;
@@ -2037,8 +2039,8 @@ const moving = new Map();
 const again = a => { if (a && a[S].id && a.playState !== 'finished') { const t = a.currentTime, p = a.playState; $.motion(a[S].id, 'cancel', 0); moving.delete(a[S].id); a[S].id = 0; begin(a); if (t) a.currentTime = t; if (p === 'paused') a.pause(); } };
 const begin = a => {
   const s = a[S], e = s.effect; if (!e || !e.target) return;
-  const t = e[S].times, frames = e[S].frames.map(f => { const all = []; for (const k in f) if (!['offset', 'easing', 'composite', 'computedOffset'].includes(k) && f[k] !== null && f[k] !== undefined) all.push(kebab(k), String(f[k])); return [f.offset, f.easing ? String(f.easing) : null, all]; });
-  s.id = $.animate(e.target, e.pseudoElement, frames, [+t.delay, +t.endDelay, t.duration === 'auto' ? 0 : +t.duration, +t.iterations, +t.iterationStart], String(t.direction), String(t.fill), String(t.easing));
+  const t = e[S].times, frames = e[S].frames.map(f => { const all = []; for (const k in f) if (!['offset', 'easing', 'composite', 'computedOffset'].includes(k) && f[k] !== null && f[k] !== undefined) all.push(kebab(k), String(f[k])); return [f.offset, f.easing ? String(f.easing) : null, all, String(f.composite || '')]; });
+  s.id = $.animate(e.target, e.pseudoElement, frames, [+t.delay, +t.endDelay, t.duration === 'auto' ? 0 : +t.duration, +t.iterations, +t.iterationStart], String(t.direction), String(t.fill), String(t.easing), String(e.composite));
   moving.set(s.id, a); if (s.rate !== 1) $.motion(s.id, 'rate', s.rate); drives(a);
 };
 // What moves an animation instead of time.

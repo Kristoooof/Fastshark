@@ -2,9 +2,7 @@
 
 use super::boxes::{BoxNode, Item};
 use super::{Child, Ctx, Edges, Fragment, FragmentKind, Inner, Out, Pending, Space, relative_offset};
-use crate::css::property::{
-    Bidi, Clear, Display, Float, LineHeight, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
-};
+use crate::css::property::{Bidi, Clear, Float, LineHeight, TextAlign, TextTransform, VerticalAlign, WhiteSpace};
 use crate::css::words::{Word as Rule, unquoted};
 use crate::dom::NodeId;
 use crate::style::ComputedStyle;
@@ -377,18 +375,26 @@ fn split(shape: &mut Shaper, text: &str, style: &ComputedStyle, levels: Option<&
     .clamp(0.0, 1000.0) as usize;
     let (mut after_space, mut opportunity) = out.from;
     let level_at = |i: usize| levels.map_or(0, |l| l.get(i).copied().unwrap_or(base));
-    let mut push = |kind, shaped, width, break_before, level| {
-        out.all.push(Word { shaped, width, kind, break_before, level });
-    };
     let is_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C');
     // Fonts may tighten the space after a word, as in "1.2, 1.3".
     let mut kerned: Option<f32> = None;
     let breaks = Breaks::new(style);
+    if !is_plain && crate::css::words::is_combined(&style.words) {
+        let text = text.trim_matches(is_space);
+        if !text.is_empty() {
+            let shaped = Some(shape(text));
+            let width = style.font_size;
+            out.all.push(Word { kind: WordKind::Word, shaped, width, break_before: wrap, level: base });
+            (out.to.0, out.to.1) = (false, wrap);
+        }
+        return;
+    }
+    let airy = !is_plain && style.words.get(Rule::Autospace) == "normal";
     let mut rest = &*text;
     while let Some(c) = rest.chars().next() {
         let at = text.len() - rest.len();
         if c == '\n' && newlines {
-            push(WordKind::Break, None, 0.0, false, base);
+            out.all.push(Word { kind: WordKind::Break, shaped: None, width: 0.0, break_before: false, level: base });
             (after_space, opportunity) = (true, false);
             rest = &rest[1..];
         } else if is_space(c) {
@@ -398,7 +404,13 @@ fn split(shape: &mut Shaper, text: &str, style: &ComputedStyle, levels: Option<&
                     |t: &str| t.chars().fold(0, |x, c| if c == '\t' { x + tab - x % tab.max(1) } else { x + 1 });
                 let n = if c == '\t' { tab - column(&text[line..at]) % tab.max(1) } else { 1 };
                 for _ in 0..n {
-                    push(WordKind::PreservedSpace, Some(space.clone()), space.width, false, level_at(at));
+                    out.all.push(Word {
+                        kind: WordKind::PreservedSpace,
+                        shaped: Some(space.clone()),
+                        width: space.width,
+                        break_before: false,
+                        level: level_at(at),
+                    });
                 }
                 rest = &rest[1..];
                 after_space = false;
@@ -407,7 +419,13 @@ fn split(shape: &mut Shaper, text: &str, style: &ComputedStyle, levels: Option<&
                 rest = &rest[end..];
                 if !after_space {
                     let width = kerned.take().unwrap_or(space.width);
-                    push(WordKind::Space, Some(space.clone()), width, false, level_at(at));
+                    out.all.push(Word {
+                        kind: WordKind::Space,
+                        shaped: Some(space.clone()),
+                        width,
+                        break_before: false,
+                        level: level_at(at),
+                    });
                 }
                 after_space = true;
             }
@@ -415,6 +433,7 @@ fn split(shape: &mut Shaper, text: &str, style: &ComputedStyle, levels: Option<&
         } else {
             let end = rest.find(is_space).unwrap_or(rest.len());
             let mut next = at;
+            let mut before: Option<char> = None;
             for (i, whole) in segments(&rest[..end], style, &breaks).into_iter().enumerate() {
                 let seg = whole.trim_matches('\u{200B}');
                 let seg_at = next + (whole.len() - whole.trim_start_matches('\u{200B}').len());
@@ -430,7 +449,17 @@ fn split(shape: &mut Shaper, text: &str, style: &ComputedStyle, levels: Option<&
                     let brk = brk && part == 0;
                     let shaped = shape_piece(shape, seg, level);
                     let width = shaped.width;
-                    push(WordKind::Word, Some(shaped), width, brk, level);
+                    // A little room between letters of two kinds.
+                    if let Some(b) = before.filter(|_| airy)
+                        && let Some(f) = seg.chars().next()
+                        && (is_ideograph(b) && f.is_alphanumeric() && !is_ideograph(f)
+                            || is_ideograph(f) && b.is_alphanumeric() && !is_ideograph(b))
+                        && let Some(w) = out.all.last_mut()
+                    {
+                        w.width += style.font_size / 8.0;
+                    }
+                    before = seg.chars().next_back();
+                    out.all.push(Word { shaped: Some(shaped), width, kind: WordKind::Word, break_before: brk, level });
                 }
             }
             if rest[..end].ends_with('\u{200B}') {
@@ -757,7 +786,7 @@ impl<'a> Ctx<'a> {
             let y = y.max(self.floats.borrow().bottom(f.style.clear) - oy);
             let (w, h) = (out.frag.w + e.margin_h(), out.frag.h + e.margin_v());
             let left = f.style.float == Float::Left;
-            let shape = super::float::outside(f, out.frag.w, out.frag.h, &e);
+            let shape = super::float::outside(self.images, f, out.frag.w, out.frag.h, &e);
             let (fx, fy) = self.floats.borrow_mut().place(left, oy + y, (w, h), ox, ox + width, shape);
             let (dx, dy) = relative_offset(&f.style, width, height);
             let (x, y) = (fx - ox + e.margin[3] + dx, fy - oy + e.margin[0] + dy);
@@ -943,7 +972,35 @@ impl<'a> LineBuilder<'_, 'a> {
         true
     }
 
+    /// After which tokens a line may become longer.
+    fn gaps(&self, tokens: &[Token<'a>], visible: &dyn Fn(usize, &Token) -> bool) -> Vec<bool> {
+        let mut out = vec![false; tokens.len()];
+        // The word before, if nothing but edges of boxes lies between.
+        let mut before: Option<(usize, bool)> = None;
+        for (i, t) in tokens.iter().enumerate().filter(|(i, t)| visible(*i, t)) {
+            match &t.kind {
+                Kind::Space { .. } => {
+                    out[i] = true;
+                    before = None;
+                }
+                Kind::Word(w) => {
+                    let first = w.text.chars().next().is_some_and(is_ideograph);
+                    if let Some((k, last)) = before
+                        && (first || last)
+                    {
+                        out[k] = true;
+                    }
+                    before = Some((i, w.text.chars().next_back().is_some_and(is_ideograph)));
+                }
+                Kind::Open(_) | Kind::Close => {}
+                _ => before = None,
+            }
+        }
+        out
+    }
+
     fn finish(&mut self, tokens: &mut [Token<'a>], indent: f32, last: bool) {
+        let (is_first, is_last) = (self.out.first_baseline.is_none(), last);
         // Spaces at either end of a line disappear.
         let solid = |t: &Token| match &t.kind {
             Kind::Space { preserved, .. } => *preserved,
@@ -999,22 +1056,38 @@ impl<'a> LineBuilder<'_, 'a> {
             k => (TextAlign::parse(k).unwrap_or(TextAlign::Start), false),
         };
         let mut stretch = 0.0;
+        // Places where the line may become longer: spaces, and those between
+        // characters that stand for themselves.
+        let spread = self.b.style.words.get(Rule::Spread);
+        let is_wide = align == TextAlign::Justify && !last || !spread.is_empty() && free > 0.0;
+        let gaps: Vec<bool> = if is_wide { self.gaps(tokens, &visible) } else { Vec::new() };
+        let gap_after = |i: usize| gaps.get(i).copied().unwrap_or(false);
+        let count = gaps.iter().filter(|g| **g).count() as f32;
         let mut x = self.left
             + if rtl { 0.0 } else { indent }
             + match align {
+                _ if !spread.is_empty() => match spread {
+                    "start" => 0.0,
+                    "space-between" if count > 0.0 => {
+                        stretch = free / count;
+                        0.0
+                    }
+                    "space-around" => {
+                        // Not further from the ends than one letter is wide.
+                        let edge = (free / (count + 1.0) / 2.0).min(if count > 0.0 { style.font_size } else { free });
+                        stretch = if count > 0.0 { (free - 2.0 * edge) / count } else { 0.0 };
+                        edge
+                    }
+                    _ => free / 2.0,
+                },
                 TextAlign::Center | TextAlign::BlockCenter => free / 2.0,
                 TextAlign::End if rtl => 0.0,
                 TextAlign::Right | TextAlign::End => free,
                 TextAlign::Justify if !last => {
-                    let gaps = tokens
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, t)| matches!(t.kind, Kind::Space { .. }) && visible(*i, t))
-                        .count();
-                    if gaps > 0 {
-                        stretch = free / gaps as f32;
+                    if count > 0.0 {
+                        stretch = free / count;
                     }
-                    if rtl && gaps == 0 { room } else { 0.0 }
+                    if rtl && count == 0.0 { room } else { 0.0 }
                 }
                 // Too much text sticks out on the left.
                 TextAlign::Start | TextAlign::Justify if rtl => room,
@@ -1034,7 +1107,7 @@ impl<'a> LineBuilder<'_, 'a> {
             for i in crate::bidi::reorder(&levels) {
                 let t = &tokens[shown[i]];
                 places[shown[i]] = x;
-                x += t.width + if matches!(t.kind, Kind::Space { .. }) { stretch } else { 0.0 };
+                x += t.width + if gap_after(shown[i]) { stretch } else { 0.0 };
             }
             places
         });
@@ -1058,6 +1131,10 @@ impl<'a> LineBuilder<'_, 'a> {
             placed.push(None);
         }
         let mut end_of_text = None;
+        // Below: what the size of the letters says.
+        let em = block.font_size / (base.ascent + base.descent).max(0.01);
+        let small = (base.ascent * em, base.descent * em);
+        let mut notes = (0.0f32, small.1);
         for (i, t) in tokens.iter().enumerate() {
             if i == keep {
                 end_of_text = Some(x);
@@ -1076,7 +1153,7 @@ impl<'a> LineBuilder<'_, 'a> {
             match &t.kind {
                 Kind::Word(s) | Kind::Space { shaped: s, .. } => {
                     let is_space = matches!(t.kind, Kind::Space { .. });
-                    let advance = t.width + if is_space { stretch } else { 0.0 };
+                    let advance = t.width + if gap_after(i) { stretch } else { 0.0 };
                     let same = run.as_ref().is_some_and(|r| r.node == t.node && Arc::ptr_eq(r.style, t.style));
                     // In right-to-left text the next word is the one to the left.
                     let before = places.is_some() && run.as_ref().is_some_and(|r| (x + advance - r.x).abs() < 0.01);
@@ -1085,6 +1162,10 @@ impl<'a> LineBuilder<'_, 'a> {
                         self.flush(&mut run, &mut placed);
                         run = Some(Run { node: t.node, style: t.style, x, shift, words: Vec::new(), end: x });
                         let (a, d) = extent(t.style, &self.ctx.text.metrics(t.style));
+                        above = above.max(a - shift);
+                        below = below.max(d + shift);
+                    }
+                    if let Some((a, d)) = s.tall.filter(|_| matches!(t.style.line_height, LineHeight::Normal)) {
                         above = above.max(a - shift);
                         below = below.max(d + shift);
                     }
@@ -1105,10 +1186,11 @@ impl<'a> LineBuilder<'_, 'a> {
                     let e = Edges::new(t.style, self.full);
                     let h = o.frag.h + e.margin_v();
                     let parent = spans.last().map_or(block, |s| s.style);
-                    // A note below a text does not count.
-                    let is_over =
-                        t.style.display != Display::InlineBlock || t.style.words.get(Rule::RubyPlace) != "under";
-                    let ascent = match if is_over { o.last_baseline } else { o.first_baseline }
+                    if matches!(t.style.words.get(Rule::Spread), "over" | "under") {
+                        notes = (notes.0.max(o.notes.0), notes.1.max(o.notes.1));
+                    }
+                    let ascent = match o
+                        .last_baseline
                         .filter(|_| !t.style.clip || !matches!(o.frag.kind, FragmentKind::Box) || self.is_control(t))
                     {
                         Some(b) => b + e.margin[0],
@@ -1175,6 +1257,7 @@ impl<'a> LineBuilder<'_, 'a> {
                     self.flush(&mut run, &mut placed);
                     let e = Edges::new(t.style, self.full);
                     if let Some(mut s) = spans.pop() {
+                        inset(&mut placed, s.slot, s.style, (s.starts_here, true));
                         let end = if places.is_none() {
                             x + e.border[1] + e.padding[1]
                         } else if t.level % 2 == 1 {
@@ -1215,11 +1298,20 @@ impl<'a> LineBuilder<'_, 'a> {
             run = Some(Run { node: self.b.node, style: &self.b.style, x, shift: 0.0, words: vec![(0.0, e)], end });
             self.flush(&mut run, &mut placed);
         }
+        for s in spans.iter().filter(|s| s.starts_here) {
+            inset(&mut placed, s.slot, s.style, (true, false));
+        }
+        inset(&mut placed, 0, &self.b.style, (is_first, is_last));
         for s in spans.iter().rev() {
             self.span_box(s, if places.is_some() { s.end } else { x }, false, &mut placed);
         }
         self.open = spans.iter().map(|s| (s.node, s.style)).collect();
 
+        // Notes keep away from the line before, and from the one below.
+        if let Some(last) = self.out.last_baseline.filter(|_| notes.0 > 0.0 || self.out.notes.1 > small.1) {
+            let top = if notes.0 > 0.0 { notes.0 } else { small.0 };
+            self.y = self.y.max(last + self.out.notes.1 + top - above);
+        }
         let height = (above + below).max(edge_height);
         for (i, _) in blocks.into_iter().filter(|b| b.1) {
             self.out.pending[i].y += height;
@@ -1235,6 +1327,10 @@ impl<'a> LineBuilder<'_, 'a> {
         }
         if !empty {
             let baseline = self.y + above;
+            if self.out.first_baseline.is_none() {
+                self.out.notes.0 = notes.0;
+            }
+            self.out.notes.1 = notes.1;
             self.out.first_baseline.get_or_insert(baseline);
             self.out.last_baseline = Some(baseline);
         }
@@ -1285,6 +1381,36 @@ impl<'a> LineBuilder<'_, 'a> {
         placed[s.slot] = Some((Child { x: s.x, y: 0.0, frag: Arc::new(f) }, Place::Baseline(top)));
     }
 }
+
+/// Characters that stand for themselves, as in Chinese and Japanese.
+fn is_ideograph(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30FF}' | '\u{31C0}'..='\u{31FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}' | '\u{3005}'..='\u{3007}')
+}
+
+/// Lets the line below a text begin and end inside of it, or outside. `from`:
+/// where its element begins. `ends`: whether those two are here.
+fn inset(placed: &mut [Option<(Child, Place)>], from: usize, s: &ComputedStyle, ends: (bool, bool)) {
+    let of = |w: Rule| if s.words.get(w) == "auto" { AUTO_INSET } else { s.words.px(w) };
+    let (a, b) = (of(Rule::InsetStart), of(Rule::InsetEnd));
+    if a == 0.0 && b == 0.0 {
+        return;
+    }
+    let is_text =
+        |p: &Option<(Child, Place)>| p.as_ref().is_some_and(|p| matches!(p.0.frag.kind, FragmentKind::Text { .. }));
+    let part = &mut placed[from..];
+    let (first, last) = (part.iter().position(is_text), part.iter().rposition(is_text));
+    for (at, side, v) in [(first.filter(|_| ends.0), 0, a), (last.filter(|_| ends.1), 1, b)] {
+        if let Some(Some((c, _))) = at.map(|i| &mut part[i])
+            && let Some(f) = Arc::get_mut(&mut c.frag)
+        {
+            f.gap.get_or_insert_default()[side] = v;
+        }
+    }
+}
+
+/// So that the lines of two neighbours do not touch.
+const AUTO_INSET: f32 = 1.0;
 
 #[derive(Clone, Copy)]
 enum Place {

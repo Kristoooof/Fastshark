@@ -1,6 +1,7 @@
 //! Images. Pages keep only the compressed bytes; pixels exist at the size they
 //! are shown in, inside one cache with a fixed budget for the whole process.
 
+use crate::css::shape::Rows;
 use crate::flipbook::Motion;
 use crate::media::player::Surface;
 use crate::media::still;
@@ -244,6 +245,36 @@ impl ImageData {
             _ => "webp",
         };
         format!("data:image/{mime};base64,{}", crate::net::encode_base64(&self.bytes))
+    }
+
+    /// Which part of each row is less see-through than that, if the picture is
+    /// this large.
+    pub fn rows(&self, w: f32, h: f32, threshold: f32) -> Option<Arc<Rows>> {
+        type Known = Vec<((u64, u32, u32, u32), Arc<Rows>)>;
+        static KNOWN: Mutex<Known> = Mutex::new(Vec::new());
+        let size = |v: f32| v.round().clamp(0.0, 4096.0) as u32;
+        let (w, h) = (size(w), size(h));
+        if w == 0 || h == 0 || self.live.is_some() {
+            return None;
+        }
+        let key = (self.id, w, h, threshold.to_bits());
+        let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, r)) = known().iter().find(|k| k.0 == key) {
+            return Some(r.clone());
+        }
+        let b = self.decode(w, h, 1.0)?;
+        let is_in = |p: &u32| (p >> 24) as f32 > threshold * 255.0;
+        let row = |r: &[u32]| {
+            let from = r.iter().position(is_in)?;
+            Some((from as f32, r.iter().rposition(is_in)? as f32 + 1.0))
+        };
+        let rows = Arc::new(Rows(b.pixels.chunks_exact(b.width.max(1) as usize).map(row).collect()));
+        let mut all = known();
+        if all.len() >= 64 {
+            all.remove(0);
+        }
+        all.push((key, rows.clone()));
+        Some(rows)
     }
 
     fn decode(&self, w: u32, h: u32, scale: f32) -> Option<Bitmap> {
@@ -679,6 +710,21 @@ mod tests {
             .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
             .expect("encode");
         Arc::new(ImageData::new(out).expect("valid png"))
+    }
+
+    #[test]
+    fn rows_of_a_shape() {
+        let i = image::RgbaImage::from_fn(4, 3, |x, y| image::Rgba([0, 0, 0, if x > y { 255 } else { 0 }]));
+        let mut out = Vec::new();
+        i.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png).expect("encode");
+        let r = ImageData::new(out).expect("valid png").rows(4.0, 3.0, 0.5).expect("rows");
+        assert_eq!(r.0, [Some((1.0, 4.0)), Some((2.0, 4.0)), Some((3.0, 4.0))]);
+        assert_eq!((r.extent(1.0, 3.0), r.extent(-5.0, 0.5)), (Some((2.0, 4.0)), Some((1.0, 4.0))));
+        assert_eq!(
+            (r.extent(3.0, 9.0), r.extent(-9.0, -1.0), r.extent(f32::NAN, f32::MAX)),
+            (None, None, Some((1.0, 4.0)))
+        );
+        assert!(png(5, 5).rows(f32::NAN, 5.0, 0.5).is_none());
     }
 
     /// As the general way does it, only faster.

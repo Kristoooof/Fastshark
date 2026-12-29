@@ -845,6 +845,9 @@ struct Out<'a> {
     through: bool,
     first_baseline: Option<f32>,
     last_baseline: Option<f32>,
+    /// How far notes to a text (`ruby`) reach above the first baseline, and
+    /// how far they or the letters reach below the last one.
+    notes: (f32, f32),
     pending: Vec<Pending<'a>>,
 }
 
@@ -858,6 +861,9 @@ struct Inner<'a> {
     through: bool,
     first_baseline: Option<f32>,
     last_baseline: Option<f32>,
+    /// How far notes to a text (`ruby`) reach above the first baseline, and
+    /// how far they or the letters reach below the last one.
+    notes: (f32, f32),
     pending: Vec<Pending<'a>>,
 }
 
@@ -865,6 +871,7 @@ type SpaceKey = (usize, [u32; 5]);
 
 struct Ctx<'a> {
     text: &'a dyn TextBackend,
+    images: &'a changes::Pictures,
     /// Flex and table layout measure boxes repeatedly; without these caches
     /// nested containers would take exponential time.
     outs: RefCell<HashMap<SpaceKey, Out<'a>>>,
@@ -897,6 +904,7 @@ struct KeptOut {
     bottom: Margin,
     through: bool,
     baselines: (Option<f32>, Option<f32>),
+    notes: (f32, f32),
 }
 
 /// Boxes of the last layout. What did not change is used again, so a small
@@ -1028,6 +1036,7 @@ pub fn layout_again(
     let boxes = builder.boxes;
     let ctx = Ctx {
         text,
+        images: &resources.images,
         outs: RefCell::default(),
         lent: RefCell::default(),
         high: viewport.height,
@@ -1310,6 +1319,7 @@ impl<'a> Ctx<'a> {
                 bottom: out.bottom,
                 through: out.through,
                 baselines: (out.first_baseline, out.last_baseline),
+                notes: out.notes,
             };
             self.kept.borrow_mut().outs.insert(kept_key, kept);
         }
@@ -1328,6 +1338,7 @@ impl<'a> Ctx<'a> {
             through: k.through,
             first_baseline: k.baselines.0,
             last_baseline: k.baselines.1,
+            notes: k.notes,
             pending: Vec::new(),
         };
         let again = KeptOut { marker: b.marker.clone(), frag: k.frag.clone(), ..*k };
@@ -1411,6 +1422,8 @@ impl<'a> Ctx<'a> {
         if let [_, Some(h)] = s.own_size() {
             inner.height = h;
         }
+        self.trim_lines(s, b, &mut inner);
+        self.place_note(s, &mut inner);
         let mut auto_h = inner.height + e.vertical();
         let lowest = match &b.kind {
             BoxKind::Grid(_) | BoxKind::Flex(_) => {
@@ -1544,6 +1557,7 @@ impl<'a> Ctx<'a> {
             through,
             first_baseline: first,
             last_baseline: last,
+            notes: inner.notes,
             pending,
         };
         match &b.kind {
@@ -1572,6 +1586,7 @@ impl<'a> Ctx<'a> {
             through: false,
             first_baseline: None,
             last_baseline: None,
+            notes: (0.0, 0.0),
             pending: Vec::new(),
         }
     }
@@ -1642,8 +1657,74 @@ impl<'a> Ctx<'a> {
             through: false,
             first_baseline: None,
             last_baseline: b.center_content.then_some(ch + e.vertical()),
+            notes: (0.0, 0.0),
             pending: Vec::new(),
         }
+    }
+
+    /// The note of a ruby lies right above or below the letters. It takes no
+    /// room, but keeps away from other lines, see `Out::notes`.
+    fn place_note(&self, s: &ComputedStyle, inner: &mut Inner) {
+        let under = match s.words.get(Rule::Spread) {
+            "over" => false,
+            "under" => true,
+            _ => return,
+        };
+        let [a, b] = &mut inner.children[..] else { return };
+        let (note, base) = if under { (b, a) } else { (a, b) };
+        let Some(last) = inner.last_baseline.or(inner.first_baseline) else { return };
+        // Only as much as the size of the letters says, without what fonts add.
+        let ems = |m: &crate::text::Metrics, size: f32| {
+            let k = size / (m.ascent + m.descent).max(0.01);
+            (m.ascent * k, m.descent * k)
+        };
+        let (m, n) = (self.text.metrics(s), self.text.metrics(&note.frag.style));
+        let (own, small) = (ems(&m, s.font_size), ems(&n, note.frag.style.font_size));
+        let baseline = if under { inner.first_baseline.unwrap_or(last) } else { last - base.y };
+        base.y = 0.0;
+        inner.height = base.frag.h;
+        (inner.first_baseline, inner.last_baseline) = (Some(baseline), Some(baseline));
+        let h = note.frag.h;
+        if under {
+            note.y = baseline + own.1;
+            inner.notes = (0.0, own.1 + h - (n.descent - small.1));
+        } else {
+            note.y = baseline - own.0 - h;
+            inner.notes = (own.0 + h - (n.ascent - small.0), 0.0);
+        }
+    }
+
+    /// `text-box-trim`: takes away what is above the first line and below the
+    /// last one of a block, up to the edges of its letters.
+    fn trim_lines(&self, s: &ComputedStyle, b: &BoxNode, inner: &mut Inner) {
+        let trim = s.words.get(Rule::BoxTrim);
+        if trim == "none" || !matches!(b.kind, BoxKind::Block(_) | BoxKind::Inline(_)) {
+            return;
+        }
+        let m = self.text.metrics(s);
+        let (over, under) = s.words.get(Rule::BoxEdge).split_once(' ').unwrap_or(("text", "text"));
+        let over = match over {
+            "cap" => m.cap_height,
+            "ex" => m.x_height,
+            _ => m.ascent,
+        };
+        let under = if under == "alphabetic" { 0.0 } else { m.descent };
+        if trim != "trim-start"
+            && let Some(last) = inner.last_baseline
+        {
+            inner.height = last + under;
+        }
+        if trim != "trim-end"
+            && let Some(first) = inner.first_baseline
+        {
+            let up = first - over;
+            inner.height -= up;
+            inner.children.iter_mut().for_each(|c| c.y -= up);
+            inner.pending.iter_mut().for_each(|p| p.y -= up);
+            inner.first_baseline = Some(over);
+            inner.last_baseline = inner.last_baseline.map(|v| v - up);
+        }
+        inner.height = inner.height.max(0.0);
     }
 
     /// Lays out an absolutely positioned box in a padding box of `w` × `h`.

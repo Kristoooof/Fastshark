@@ -5,6 +5,7 @@
 //! process and used by all tabs.
 
 use crate::canvas::{Shape, op};
+use crate::css::sheet::{Base, Palette};
 use crate::css::words::Word;
 use crate::fast::HashMap;
 use crate::style::ComputedStyle;
@@ -16,7 +17,7 @@ use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::shape::{Direction, ShapeContext};
 use swash::text::Codepoint;
 use swash::zeno::{Angle, Format, Transform, Vector};
-use swash::{CacheKey, FontRef};
+use swash::{CacheKey, FontRef, Usability};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Metrics {
@@ -24,6 +25,7 @@ pub struct Metrics {
     pub descent: f32,
     pub line_gap: f32,
     pub x_height: f32,
+    pub cap_height: f32,
     pub underline_offset: f32,
     pub underline_size: f32,
 }
@@ -44,6 +46,9 @@ pub struct Shaped {
     pub glyphs: Box<[Glyph]>,
     pub width: f32,
     pub size: f32,
+    /// Above and below the baseline, if letters of other fonts want more room
+    /// than those of the first one.
+    pub tall: Option<(f32, f32)>,
 }
 
 /// What layout needs from fonts; tests use a fake with fixed metrics.
@@ -86,10 +91,18 @@ pub struct NoText;
 
 impl TextBackend for NoText {
     fn shape(&self, text: &str, style: &ComputedStyle) -> Arc<Shaped> {
-        Arc::new(Shaped { text: text.into(), glyphs: Box::default(), width: 0.0, size: style.font_size })
+        Arc::new(Shaped { text: text.into(), glyphs: Box::default(), width: 0.0, size: style.font_size, tall: None })
     }
     fn metrics(&self, _: &ComputedStyle) -> Metrics {
-        Metrics { ascent: 0.0, descent: 0.0, line_gap: 0.0, x_height: 0.0, underline_offset: 0.0, underline_size: 0.0 }
+        Metrics {
+            ascent: 0.0,
+            descent: 0.0,
+            line_gap: 0.0,
+            x_height: 0.0,
+            cap_height: 0.0,
+            underline_offset: 0.0,
+            underline_size: 0.0,
+        }
     }
 }
 
@@ -171,6 +184,29 @@ pub struct WebFont {
     pub data: Arc<FontData>,
 }
 
+/// A font whose first palette is another one of its own, with some changes.
+fn painted(font: &[u8], (base, changes): &Colors) -> Option<Vec<u8>> {
+    let two = |at: usize| Some(usize::from(u16::from_be_bytes(font.get(at..at + 2)?.try_into().ok()?)));
+    let four = |at: usize| Some(u32::from_be_bytes(font.get(at..at + 4)?.try_into().ok()?) as usize);
+    // For files with several fonts, of which only the first one is used.
+    let start = if font.starts_with(b"ttcf") { four(12)? } else { 0 };
+    let find = |i: usize| Some(start + 12 + i * 16).filter(|at| font.get(*at..at + 4) == Some(b"CPAL"));
+    let table = four((0..two(start + 4)?).find_map(find)? + 8)?;
+    let (entries, palettes, records) = (two(table + 2)?, two(table + 4)?, table.checked_add(four(table + 8)?)?);
+    if usize::from(*base) >= palettes {
+        return None;
+    }
+    let from = two(table + 12 + usize::from(*base) * 2)?;
+    let mut out = font.to_vec();
+    out[table + 12..table + 14].copy_from_slice(&(from as u16).to_be_bytes());
+    for (i, c) in changes.iter().filter(|c| usize::from(c.0) < entries) {
+        let at = records + (from + usize::from(*i)) * 4;
+        // Blue comes first, and the alpha value last.
+        out.get_mut(at..at + 4)?.copy_from_slice(&c.to_le_bytes());
+    }
+    Some(out)
+}
+
 /// What a face is made for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cut {
@@ -184,6 +220,7 @@ pub struct Cut {
 pub struct FontSet {
     id: u64,
     fonts: Vec<WebFont>,
+    palettes: Vec<Palette>,
 }
 
 impl std::fmt::Debug for FontSet {
@@ -223,9 +260,42 @@ fn face_distance(weight: (u16, u16), italic: bool, want: u16, want_italic: bool)
 }
 
 impl FontSet {
-    pub fn new(fonts: Vec<WebFont>) -> Arc<FontSet> {
+    pub fn new(fonts: Vec<WebFont>, palettes: Vec<Palette>) -> Arc<FontSet> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Arc::new(FontSet { id: NEXT.fetch_add(1, Ordering::Relaxed), fonts })
+        Arc::new(FontSet { id: NEXT.fetch_add(1, Ordering::Relaxed), fonts, palettes })
+    }
+
+    /// The colours that a font shall have, if not its usual ones.
+    fn colors(&self, f: &WebFont, s: &ComputedStyle) -> Option<Colors> {
+        let name = s.words.own_text(Word::Palette)?;
+        let font = FontRef::from_index(&f.data.bytes, 0)?;
+        let all = || font.color_palettes();
+        let find = |dark: bool| {
+            let fits = |u: Usability| u == Usability::Both || (u == Usability::Dark) == dark;
+            all().find(|p| p.usability().is_some_and(fits)).map_or(0, |p| p.index())
+        };
+        let (base, changes) = match &**name {
+            "light" => (find(false), Vec::new()),
+            "dark" => (find(true), Vec::new()),
+            name => {
+                let is_it = |p: &&Palette| *p.name == *name && p.families.iter().any(|n| **n == *f.family);
+                let p = self.palettes.iter().rfind(is_it)?;
+                let base = match p.base {
+                    Base::Light => find(false),
+                    Base::Dark => find(true),
+                    // One that is not there means the first one.
+                    Base::Number(n) => {
+                        if usize::from(n) < all().count() {
+                            n
+                        } else {
+                            0
+                        }
+                    }
+                };
+                (base, p.changes.iter().map(|(i, c)| (*i, c.0)).collect())
+            }
+        };
+        (all().count() > 0 && (base > 0 || !changes.is_empty())).then_some((base, changes))
     }
 
     /// All files of the best matching face; large fonts come in several parts.
@@ -363,7 +433,9 @@ fn features(s: &ComputedStyle) -> Vec<Feature> {
 }
 
 type FaceKey = (fontdb::ID, bool, bool, u16);
-type WebKey = (u64, bool, bool, u16, u8, u32, Axes);
+type WebKey = (u64, bool, bool, u16, u8, u32, Axes, Option<Colors>);
+/// Which set of colours of a font, and what is different in it.
+type Colors = (u16, Vec<(u16, u32)>);
 type GlyphKey = (u16, u16, u32, u8);
 
 struct Inner {
@@ -373,12 +445,14 @@ struct Inner {
     faces: Vec<Face>,
     face_index: HashMap<FaceKey, u16>,
     /// Font for characters the requested families lack.
-    fallback: HashMap<(char, bool, bool), Option<u16>>,
+    fallback: HashMap<(char, bool, bool, bool), Option<u16>>,
     /// Faces of downloaded fonts: `(data, bold, oblique, weight)`.
     web_index: HashMap<WebKey, u16>,
     free_faces: Vec<u16>,
     /// Faces for small capitals, by the usual ones.
     small: HashMap<u16, u16>,
+    /// The same fonts in other sizes, see [`Inner::adjusted`].
+    sized: HashMap<(u16, u32), u16>,
     sets: Vec<Weak<FontSet>>,
     specs: HashMap<SpecKey, u32>,
     spec_list: Vec<Spec>,
@@ -501,8 +575,13 @@ const FALLBACK: &[&str] = &[
     "freeserif",
 ];
 
+/// Characters that are coloured pictures even if nothing is said about it.
 fn is_emoji(c: char) -> bool {
-    matches!(c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2B50 | 0x2B55 | 0x231A | 0x231B | 0x23E9..=0x23F3)
+    matches!(c as u32,
+        0x1F000..=0x1FAFF | 0x231A | 0x231B | 0x23E9..=0x23EC | 0x23F0 | 0x23F3 | 0x25FD | 0x25FE | 0x2614 | 0x2615
+        | 0x2648..=0x2653 | 0x267F | 0x2693 | 0x26A1 | 0x26AA | 0x26AB | 0x26BD | 0x26BE | 0x26C4 | 0x26C5 | 0x26CE
+        | 0x26D4 | 0x26EA | 0x26F2 | 0x26F3 | 0x26F5 | 0x26FA | 0x26FD | 0x2705 | 0x270A | 0x270B | 0x2728 | 0x274C
+        | 0x274E | 0x2753..=0x2755 | 0x2757 | 0x2795..=0x2797 | 0x27B0 | 0x27BF | 0x2B1B | 0x2B1C | 0x2B50 | 0x2B55)
 }
 
 /// What is known about an installed font without opening its file.
@@ -603,6 +682,7 @@ impl FontContext {
             web_index: HashMap::default(),
             free_faces: Vec::new(),
             small: HashMap::default(),
+            sized: HashMap::default(),
             sets: Vec::new(),
             specs: HashMap::default(),
             spec_list: Vec::new(),
@@ -724,7 +804,7 @@ impl Inner {
         shaped
     }
 
-    fn web_face(&mut self, f: &WebFont, s: &ComputedStyle) -> Option<u16> {
+    fn web_face(&mut self, f: &WebFont, s: &ComputedStyle, colors: Option<Colors>) -> Option<u16> {
         let (weight, italic) = (s.font_weight, s.italic);
         let fakes = |w: Word| s.words.get(w) != "none";
         let bold = weight >= 600 && f.cut.weight.1 < 600 && fakes(Word::FakeBold);
@@ -734,7 +814,7 @@ impl Inner {
         let has_sizes = fakes(Word::OpticalSize) && font.variations().any(|v| v.tag() == SIZE);
         let size = if has_sizes { s.font_size.round().clamp(1.0, 200.0) as u8 } else { 0 };
         let oblique = italic && !f.cut.italic && fakes(Word::FakeItalic);
-        let key = (f.data.id, bold, oblique, weight, size, s.font_width.to_bits(), s.font_axes.clone());
+        let key = (f.data.id, bold, oblique, weight, size, s.font_width.to_bits(), s.font_axes.clone(), colors);
         if let Some(i) = self.web_index.get(&key) {
             return Some(*i);
         }
@@ -747,15 +827,15 @@ impl Inner {
         };
         let axis = |v: swash::Variation| Some((v.tag(), wanted(v.tag())?.clamp(v.min_value(), v.max_value())));
         let axes = font.variations().filter_map(axis).collect();
-        let face = Face {
-            offset: font.offset,
-            key: font.key,
-            embolden: bold,
-            oblique,
-            scale: 1.0,
-            axes,
-            data: f.data.clone(),
-        };
+        // Another file with these colours as the first ones.
+        let mut data: Arc<dyn AsRef<[u8]> + Send + Sync> = f.data.clone();
+        let mut font = font;
+        let painted = key.7.as_ref().and_then(|c| painted(&f.data.bytes, c)).map(Arc::new);
+        if let Some(p) = &painted {
+            font = FontRef::from_index(p, 0)?;
+            data = p.clone();
+        }
+        let face = Face { offset: font.offset, key: font.key, embolden: bold, oblique, scale: 1.0, axes, data };
         let i = match self.free_faces.pop() {
             Some(i) => {
                 self.faces[i as usize] = face;
@@ -788,6 +868,13 @@ impl Inner {
         }
         let mut gone: Vec<u16> = dead.iter().map(|d| d.1).collect();
         gone.extend(dead.iter().filter_map(|d| self.small.remove(&d.1)));
+        self.sized.retain(|k, i| {
+            let stays = dead.iter().all(|d| d.1 != k.0);
+            if !stays {
+                gone.push(*i);
+            }
+            stays
+        });
         for i in &gone {
             self.faces[*i as usize].data = Arc::new(Vec::new());
             self.free_faces.push(*i);
@@ -856,10 +943,57 @@ impl Inner {
             return *i;
         }
         let f = &self.faces[face as usize];
-        let new = Face { data: f.data.clone(), axes: f.axes.clone(), scale: 0.7, ..*f };
+        let new = Face { data: f.data.clone(), axes: f.axes.clone(), scale: 0.7 * f.scale, ..*f };
         let Ok(i) = u16::try_from(self.faces.len()) else { return face };
         self.faces.push(new);
         self.small.insert(face, i);
+        i
+    }
+
+    /// How much larger a font has to be so that its letters are as large as the
+    /// page wants with `font-size-adjust`. `first`: the font of the page.
+    fn adjusted(&self, face: u16, first: u16, s: &ComputedStyle) -> f32 {
+        let said = s.words.get(Word::SizeAdjust);
+        if said == "none" {
+            return 1.0;
+        }
+        let (what, v) = said.rsplit_once(' ').unwrap_or(("ex-height", said));
+        let part = |face: u16| {
+            let f = self.faces[face as usize].font();
+            let (m, g) = (f.metrics(&[]), f.glyph_metrics(&[]));
+            let em = f32::from(m.units_per_em).max(1.0);
+            let wide = |c: char| g.advance_width(f.charmap().map(c));
+            let v = match what {
+                "cap-height" => m.cap_height,
+                "ch-width" => wide('0'),
+                "ic-width" | "ic-height" => wide('水'),
+                _ => m.x_height,
+            };
+            v / em
+        };
+        let wanted = v.parse().unwrap_or_else(|_| part(first));
+        let own = part(face);
+        if own > 0.0 { (wanted / own).clamp(0.0, 100.0) } else { 1.0 }
+    }
+
+    /// The same font in another size.
+    fn sized_face(&mut self, face: u16, scale: f32) -> u16 {
+        if (scale - 1.0).abs() < 0.0005 {
+            return face;
+        }
+        let key = (face, scale.to_bits());
+        if let Some(i) = self.sized.get(&key) {
+            return *i;
+        }
+        // An animation could make new ones for ever.
+        if self.sized.len() > 2000 {
+            return face;
+        }
+        let f = &self.faces[face as usize];
+        let new = Face { data: f.data.clone(), axes: f.axes.clone(), scale: f.scale * scale, ..*f };
+        let Ok(i) = u16::try_from(self.faces.len()) else { return face };
+        self.faces.push(new);
+        self.sized.insert(key, i);
         i
     }
 
@@ -888,7 +1022,8 @@ impl Inner {
             let web = set.map(|s2| s2.matching(fam, s)).unwrap_or_default();
             if !web.is_empty() {
                 for f in web {
-                    faces.extend(self.web_face(f, s));
+                    let colors = set.and_then(|all| all.colors(f, s));
+                    faces.extend(self.web_face(f, s, colors));
                 }
                 continue;
             }
@@ -907,11 +1042,13 @@ impl Inner {
             let ids: Vec<_> = self.db.faces().map(|f| f.id).collect();
             faces.extend(ids.into_iter().find_map(|id| self.face(id, bold, s.italic, s.font_weight)));
         }
-        let metrics = faces.first().map(|f| self.face_metrics(*f, s.font_size)).unwrap_or(Metrics {
+        let sized = |f: &u16| self.face_metrics(*f, s.font_size * self.adjusted(*f, *f, s));
+        let metrics = faces.first().map(sized).unwrap_or(Metrics {
             ascent: s.font_size * 0.8,
             descent: s.font_size * 0.2,
             line_gap: 0.0,
             x_height: s.font_size * 0.5,
+            cap_height: s.font_size * 0.7,
             underline_offset: 1.0,
             underline_size: 1.0,
         });
@@ -951,6 +1088,7 @@ impl Inner {
             descent: m.descent.abs().round(),
             line_gap: m.leading.max(0.0).round(),
             x_height: if m.x_height > 0.0 { m.x_height } else { size * 0.5 },
+            cap_height: if m.cap_height > 0.0 { m.cap_height } else { m.ascent },
             underline_offset: (-m.underline_offset).max(1.0),
             underline_size: m.stroke_size.max(1.0),
         }
@@ -960,29 +1098,31 @@ impl Inner {
         self.faces[face as usize].font().charmap().map(c) != 0
     }
 
-    fn face_for(&mut self, c: char, faces: &[u16], bold: bool, italic: bool) -> u16 {
+    /// `picture`: whether it is to be a coloured one.
+    fn face_for(&mut self, c: char, picture: bool, faces: &[u16], bold: bool, italic: bool) -> u16 {
         let first = faces.first().copied().unwrap_or(0);
         // Private use characters mean something only in the page's own font.
         // The rare kinds of spaces are missing in many fonts.
-        if c.is_ascii_whitespace() || c == '\u{A0}' || c.is_control() || c.is_whitespace() && self.has(first, c) {
+        if matches!(c, ' ' | '\u{A0}') {
+            return faces.iter().find(|f| self.has(**f, ' ')).copied().unwrap_or(first);
+        }
+        if c.is_control() || c.is_whitespace() && self.has(first, c) {
             return first;
         }
         if matches!(c, '\u{E000}'..='\u{F8FF}') {
             return faces.iter().find(|f| self.has(**f, c)).copied().unwrap_or(first);
         }
-        if !is_emoji(c)
-            && let Some(f) = faces.iter().find(|f| self.has(**f, c))
-        {
+        if !picture && let Some(f) = faces.iter().find(|f| self.has(**f, c)) {
             return *f;
         }
-        let key = (c, bold, italic);
+        let key = (c, picture, bold, italic);
         if let Some(f) = self.fallback.get(&key) {
             return f.unwrap_or(first);
         }
         let weight = if bold { 700 } else { 400 };
         let emoji = FALLBACK.iter().filter(|f| f.contains("emoji"));
         let others = FALLBACK.iter().filter(|f| !f.contains("emoji"));
-        let order: Vec<&&str> = if is_emoji(c) { emoji.chain(others).collect() } else { others.chain(emoji).collect() };
+        let order: Vec<&&str> = if picture { emoji.chain(others).collect() } else { others.chain(emoji).collect() };
         let mut found = None;
         for name in order {
             if let Some(f) = self.find_family(name, (bold, italic), weight, (true, true)).filter(|f| self.has(*f, c)) {
@@ -1012,7 +1152,7 @@ impl Inner {
         let (faces, size) = (&how.0, style.font_size);
         let mut glyphs = Vec::with_capacity(text.len());
         if faces.is_empty() || size <= 0.0 {
-            return Shaped { text: source.clone(), glyphs: Box::default(), width: 0.0, size };
+            return Shaped { text: source.clone(), glyphs: Box::default(), width: 0.0, size, tall: None };
         }
         let mut width = 0.0;
         if crate::bidi::has_rtl(text) {
@@ -1023,7 +1163,18 @@ impl Inner {
         } else {
             width = self.shape_run(text, &how, style, false, 0.0, &mut glyphs);
         }
-        Shaped { text: source.clone(), glyphs: glyphs.into(), width, size }
+        let mut tall: Option<(f32, f32)> = None;
+        let mut last = faces.first().copied();
+        for g in &glyphs {
+            if last != Some(g.font) {
+                let m = self.face_metrics(g.font, size * self.faces[g.font as usize].scale);
+                let above = m.ascent + (m.line_gap / 2.0).floor();
+                let (a, b) = tall.unwrap_or_default();
+                tall = Some((a.max(above), b.max(m.ascent + m.descent + m.line_gap - above)));
+            }
+            last = Some(g.font);
+        }
+        Shaped { text: source.clone(), glyphs: glyphs.into(), width, size, tall }
     }
 
     /// Glyphs of text in one direction, starting at `x`. Returns its width.
@@ -1066,12 +1217,20 @@ impl Inner {
         // Split into runs of one font; marks and joiners stay with their base.
         let mut runs: Vec<(u16, usize)> = Vec::new();
         for (i, c) in text.char_indices() {
-            let attached =
-                matches!(c, '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{0300}'..='\u{036F}' | '\u{1F3FB}'..='\u{1F3FF}');
+            let attached = matches!(c, '\u{200D}' | '\u{20E3}' | '\u{FE00}'..='\u{FE0F}' | '\u{0300}'..='\u{036F}' | '\u{1F3FB}'..='\u{1F3FF}');
             if attached && !runs.is_empty() {
                 continue;
             }
-            let f = self.face_for(c, faces, bold, italic);
+            let picture = match text[i + c.len_utf8()..].chars().next() {
+                Some('\u{FE0E}') => false,
+                Some('\u{FE0F}') => !c.is_ascii() || text[i..].chars().nth(2) == Some('\u{20E3}'),
+                _ => is_emoji(c),
+            };
+            let f = self.face_for(c, picture, faces, bold, italic);
+            let f = match style.words.own_text(Word::SizeAdjust) {
+                Some(_) => self.sized_face(f, self.adjusted(f, faces.first().copied().unwrap_or(f), style)),
+                None => f,
+            };
             let f = if is_small.get(i) == Some(&true) { self.small_face(f) } else { f };
             if runs.last().is_none_or(|r| r.0 != f) {
                 runs.push((f, i));
@@ -1162,7 +1321,26 @@ impl Inner {
 
 #[cfg(test)]
 mod tests {
-    use super::face_distance;
+    use super::{face_distance, painted};
+
+    #[test]
+    fn colors_of_fonts() {
+        // One table with two palettes of two colours each.
+        let mut font = b"\0\x01\0\0\0\x01\0\0\0\0\0\0CPAL\0\0\0\0\0\0\0\x1C\0\0\0\x20".to_vec();
+        font.extend(b"\0\0\0\x02\0\x02\0\x04\0\0\0\x10\0\0\0\x02".iter().chain(&[1; 8]).chain(&[2; 8]));
+        let new = painted(&font, &(1, vec![(1, 0x4433_2211), (2, 0)])).expect("a font");
+        assert_eq!((&new[40..42], &new[52..]), (&[0, 2][..], &[2, 2, 2, 2, 0x11, 0x22, 0x33, 0x44][..]));
+        assert_eq!(painted(&font, &(2, Vec::new())), None);
+        // Whatever a file says, it must not lead outside of it.
+        for i in 0..font.len() {
+            painted(&font[..i], &(1, vec![(1, 0)]));
+            for v in [0, 1, 0x7F, 0xFF] {
+                let mut bad = font.clone();
+                bad[i] = v;
+                painted(&bad, &(1, vec![(1, 0), (0, 0)]));
+            }
+        }
+    }
 
     #[test]
     fn font_matching_order() {

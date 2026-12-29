@@ -5,7 +5,7 @@ use crate::css::property::Display;
 use crate::css::selector::Traits;
 use crate::css::sheet::FontFace;
 use crate::css::sheet::{MediaQuery, Room, Stylesheet, Viewport};
-use crate::css::words::Word;
+use crate::css::words::{SHAPE, Word};
 use crate::dom::{Document, DomBuilder, NodeId};
 use crate::fast::{HashMap, HashSet};
 use crate::image::{ImageCache, ImageData};
@@ -222,6 +222,7 @@ pub fn images_of(s: &style::ComputedStyle) -> impl Iterator<Item = &Arc<str>> {
         .flat_map(|l| l.urls())
         .chain(frame)
         .chain(s.words.own_text(Word::ListImage))
+        .chain(s.words.own_text(Word::ShapeImage))
 }
 
 /// What a tab shows.
@@ -1166,8 +1167,14 @@ impl Page {
             // Reading an address takes longer than looking.
             let w = Wanted::Image(source.into());
             if !lock(&self.loaded).requested.contains(&w)
-                && let Some(u) = resolve(&self.base, &self.url, source)
+                && let Some(u) = resolve(&self.base, &self.url, source.strip_prefix(SHAPE).unwrap_or(source))
             {
+                if source.starts_with(SHAPE)
+                    && matches!(u.scheme(), "http" | "https")
+                    && u.origin() != self.url.origin()
+                {
+                    lock(&self.loaded).asked.insert(source.into());
+                }
                 wanted.push((w, u));
             }
         };
@@ -1270,7 +1277,8 @@ impl Page {
                 l.fonts.extend(rules.map(|f| (f.clone(), data.clone())));
                 let fonts =
                     l.fonts.iter().map(|(f, d)| WebFont { family: f.family.clone(), cut: f.cut, data: d.clone() });
-                l.font_set = Some(FontSet::new(fonts.collect()));
+                let palettes = self.sheets.iter().flat_map(|(s, _)| &s.palettes).cloned().collect();
+                l.font_set = Some(FontSet::new(fonts.collect(), palettes));
                 l.version += 1;
             } else if let Wanted::Image(source) = what {
                 let build = |body, ()| {

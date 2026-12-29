@@ -342,6 +342,24 @@ impl Transform {
         }
     }
 
+    /// Without any effect, seen from the corner.
+    pub fn nothing() -> Transform {
+        Transform { origin: (Lp::ZERO, Lp::ZERO, Lp::ZERO), ..Default::default() }
+    }
+
+    /// One part after that of another one: the list, or `scale`.
+    pub fn after(mut self, part: usize, below: &Transform) -> Transform {
+        match (part, &below.scale, &self.scale) {
+            (0, ..) => self.list = below.list.iter().chain(&self.list).cloned().collect(),
+            (3, Some(Op::Scale(a, b, c)), Some(Op::Scale(x, y, z))) => {
+                self.scale = Some(Op::Scale(a * x, b * y, c * z));
+            }
+            (3, Some(s), None) => self.scale = Some(s.clone()),
+            _ => {}
+        }
+        self
+    }
+
     /// Replaces one part by what lies between two others: the list, `translate`,
     /// `rotate`, `scale` or the origin. `None` if they do not fit together.
     pub fn with_part(mut self, part: usize, a: &Transform, b: &Transform, t: f32) -> Option<Transform> {

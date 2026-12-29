@@ -2325,6 +2325,16 @@ impl<'a> Cascade<'a> {
             _ => p.apply(s, parent, u),
         };
         props.iter().filter(|p| p.comes_first()).for_each(|p| apply(p, &mut s, &u));
+        let is_size = |p: &&&Property| {
+            use Property::{FontSize, FontSizeKeyword, FontSizeMath, Wide};
+            matches!(p, FontSize(_) | FontSizeKeyword(_) | FontSizeMath | Wide("font-size", _))
+        };
+        if let Some(Property::FontSizeMath) = props.iter().rfind(is_size) {
+            let depth = |s: &ComputedStyle| s.words.get(Word::MathDepth).parse::<i32>().unwrap_or(0);
+            let steps = (depth(&s) - depth(parent)).clamp(-50, 50);
+            s.font_size = (parent.font_size * s.zoom / parent.zoom * 0.71f32.powi(steps)).clamp(0.0, 2000.0);
+            s.default_size = false;
+        }
         if s.default_size && s.is_monospace() != parent.is_monospace() {
             s.font_size *= if s.is_monospace() { MONOSPACE_SCALE } else { 1.0 / MONOSPACE_SCALE };
         }

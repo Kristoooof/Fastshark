@@ -113,6 +113,26 @@ words! {
     Page = "page", false, "auto", Is(echo);
     Orphans = "orphans", true, "2", Is(echo);
     Widows = "widows", true, "2", Is(echo);
+    // The size of letters by that of their small ones, for instance.
+    SizeAdjust = "font-size-adjust", true, "none", Is(adjust);
+    // The colours of fonts that have several sets of them.
+    Palette = "font-palette", true, "normal", Is(palette);
+    BoxTrim = "text-box-trim", false, "none", Of("none trim-both trim-start trim-end");
+    BoxEdge = "text-box-edge", true, "auto", Is(box_edge);
+    // The line below a text begins and ends this much inside of it.
+    InsetStart = "-decoration-inset-start", false, "0px", Distance;
+    InsetEnd = "-decoration-inset-end", false, "0px", Distance;
+    Autospace = "text-autospace", true, "no-autospace", Is(autospace);
+    // The same, for the two parts of a ruby themselves.
+    Spread = "-spread-", true, "", Is(|_| None);
+    RubyAlign = "ruby-align", true, "space-around", Of("start center space-between space-around");
+    Combine = "text-combine-upright", true, "none", Of("none all");
+    // `font-size: math` follows the depth.
+    MathDepth = "math-depth", true, "0", Is(math_depth);
+    MathStyle = "math-style", true, "normal", Of("normal compact");
+    // The address of a picture whose shape counts, after [`SHAPE`].
+    ShapeImage = "-shape-image-", false, "none", Is(|_| None);
+    ShapeThreshold = "shape-image-threshold", false, "0", Is(threshold);
     Resize = "resize", false, "none", Of("none both horizontal vertical block inline");
 }
 
@@ -130,7 +150,9 @@ pub fn names() -> impl Iterator<Item = &'static str> {
 }
 
 /// Parts of fonts that `font` sets back.
-const OF_FONTS: [Word; 9] = [
+const OF_FONTS: [Word; 11] = [
+    Word::Palette,
+    Word::SizeAdjust,
     Word::Kerning,
     Word::Ligatures,
     Word::Caps,
@@ -200,8 +222,19 @@ impl Words {
         }
     }
 
-    pub fn apply(&mut self, w: Word, raw: &Raw, u: &UnitContext) {
+    /// `parent`: those of the element around.
+    pub fn apply(&mut self, w: Word, raw: &Raw, parent: &Words, u: &UnitContext) {
         match raw {
+            Raw::Text(t) if w == Word::MathDepth => {
+                // Often one more than around it.
+                let around: i32 = parent.get(w).parse().unwrap_or(0);
+                let more = match t.strip_prefix("add ") {
+                    Some(n) => around.saturating_add(n.parse().unwrap_or(0)),
+                    None if &**t == "auto-add" => around + i32::from(parent.get(Word::MathStyle) == "compact"),
+                    None => t.parse().unwrap_or(0),
+                };
+                self.set(w, &more.to_string());
+            }
             Raw::Text(t) => self.set(w, t),
             Raw::Length(c) => {
                 let v = c.compute(u).resolve(0.0);
@@ -302,6 +335,33 @@ pub fn parse(name: &str, w: &[&Cv]) -> Option<Vec<(Word, Raw)>> {
                 if l.is_empty() { Some(text(p.0, "normal")) } else { parse(p.1, &l)?.into_iter().next() }
             });
             all.collect()
+        }
+        "text-box" => {
+            if matches!(w, [c] if c.is("normal")) {
+                return Some(vec![text(Word::BoxTrim, "none"), text(Word::BoxEdge, "auto")]);
+            }
+            let is_trim = |c: &&Cv| one(c, "text-box-trim").is_some() && !c.is("none") || c.is("none");
+            let trim: Vec<&Cv> = w.iter().copied().filter(is_trim).collect();
+            let edge: Vec<&Cv> = w.iter().copied().filter(|c| !is_trim(c)).collect();
+            let trim = match trim[..] {
+                [] => text(Word::BoxTrim, "trim-both"),
+                [c] => one(c, "text-box-trim")?,
+                _ => return None,
+            };
+            let edge =
+                if edge.is_empty() { text(Word::BoxEdge, "auto") } else { text(Word::BoxEdge, &box_edge(&edge)?) };
+            Some(vec![trim, edge])
+        }
+        "text-decoration-inset" => {
+            if matches!(w, [c] if c.is("auto")) {
+                return Some(vec![text(Word::InsetStart, "auto"), text(Word::InsetEnd, "auto")]);
+            }
+            let (a, b) = match w {
+                [a] => (*a, *a),
+                [a, b] => (*a, *b),
+                _ => return None,
+            };
+            Some(vec![(Word::InsetStart, Raw::Length(length(a)?)), (Word::InsetEnd, Raw::Length(length(b)?))])
         }
         "font-synthesis" => {
             let has = |k: &str| w.iter().any(|c| c.is(k));
@@ -411,6 +471,76 @@ fn features(w: &[&Cv]) -> Option<String> {
         out.push(if value == 1 { format!("\"{tag}\"") } else { format!("\"{tag}\" {value}") });
     }
     Some(out.join(", "))
+}
+
+/// `none`, or which size of the letters and how large it shall be.
+fn adjust(w: &[&Cv]) -> Option<String> {
+    let (what, v) = match w {
+        [c] if c.is("none") => return Some("none".into()),
+        [v] => ("", v),
+        [m, v] => (*["ex-height", "cap-height", "ch-width", "ic-width", "ic-height"].iter().find(|k| m.is(k))?, v),
+        _ => return None,
+    };
+    let what = if what.is_empty() || what == "ex-height" { String::new() } else { format!("{what} ") };
+    if v.is("from-font") {
+        return Some(what + "from-font");
+    }
+    let n = number(v).filter(|n| *n >= 0.0)?;
+    Some(format!("{what}{n}"))
+}
+
+fn palette(w: &[&Cv]) -> Option<String> {
+    let [Cv::Ident(name)] = w else { return None };
+    let known = ["normal", "light", "dark"].into_iter().find(|k| name.eq_ignore_ascii_case(k));
+    known.map(str::to_string).or_else(|| name.starts_with("--").then(|| name.clone()))
+}
+
+fn box_edge(w: &[&Cv]) -> Option<String> {
+    let word = |c: &Cv, all: &[&str]| all.iter().find(|k| c.is(k)).map(|k| k.to_string());
+    match w {
+        [c] if c.is("auto") => Some("auto".into()),
+        [c] => word(c, &["text"]),
+        [a, b] => {
+            let (a, b) = (word(a, &["text", "cap", "ex"])?, word(b, &["text", "alphabetic"])?);
+            Some(if a == "text" && b == "text" { a } else { format!("{a} {b}") })
+        }
+        _ => None,
+    }
+}
+
+fn autospace(w: &[&Cv]) -> Option<String> {
+    alone(w, &["normal", "no-autospace"]).map(str::to_string)
+}
+
+/// Whether a text stands as one letter among others from top to bottom.
+pub fn is_combined(w: &Words) -> bool {
+    w.get(Word::Combine) == "all" && w.get(Word::WritingMode).starts_with("vertical")
+}
+
+/// In front of the address of a picture that is there for its shape. The page
+/// may only know that if the site of the picture agrees, so it is not the same
+/// as one that is only shown.
+pub const SHAPE: &str = "shape:";
+
+fn math_depth(w: &[&Cv]) -> Option<String> {
+    let whole = |c: &Cv| number(c).filter(|n| n.fract() == 0.0 && n.abs() < 1e6).map(|n| n as i32);
+    match w {
+        [c] if c.is("auto-add") => Some("auto-add".into()),
+        [Cv::Func(name, args)] if name.eq_ignore_ascii_case("add") => {
+            let args: Vec<&Cv> = args.iter().filter(|c| !matches!(c, Cv::Space)).collect();
+            let [n] = args[..] else { return None };
+            whole(n).map(|n| format!("add {n}"))
+        }
+        [c] => whole(c).map(|n| n.to_string()),
+        _ => None,
+    }
+}
+
+fn threshold(w: &[&Cv]) -> Option<String> {
+    let [c] = w else { return None };
+    number(c)
+        .or_else(|| if let Cv::Percent(p) = c { Some(p / 100.0) } else { None })
+        .map(|n| n.clamp(0.0, 1.0).to_string())
 }
 
 fn emphasis(w: &[&Cv]) -> Option<String> {

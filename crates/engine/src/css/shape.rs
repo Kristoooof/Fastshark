@@ -272,6 +272,20 @@ pub struct Line {
     closed: bool,
 }
 
+/// For each row of a picture, where the part that is not see-through begins
+/// and ends.
+#[derive(Debug, PartialEq)]
+pub struct Rows(pub Vec<Option<(f32, f32)>>);
+
+impl Rows {
+    /// The left and right end between two heights.
+    pub fn extent(&self, y0: f32, y1: f32) -> Option<(f32, f32)> {
+        let from = (y0.max(0.0) as usize).min(self.0.len());
+        let to = (y1.max(0.0).ceil() as usize).clamp(from, self.0.len());
+        self.0[from..to].iter().flatten().copied().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    }
+}
+
 impl Line {
     pub fn new(path: &Path) -> Line {
         let mut points: Vec<(f32, Point)> = Vec::new();

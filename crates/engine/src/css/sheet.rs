@@ -1,8 +1,9 @@
 //! Style sheets: rules, media queries, cascade layers and the rule index.
 
 use super::background::{Image, Part};
+use super::color::{self, Color};
 use super::frame::FramePart;
-use super::motion::{Easing, Keyframe, Keyframes};
+use super::motion::{Compose, Easing, Keyframe, Keyframes};
 use super::property::font_width;
 use super::property::{ContentPart, Declaration, Property, parse_declaration};
 use super::selector::{Names, Needs, Pseudo, Reach, Selector, Traits, nested, parse_list, split};
@@ -112,6 +113,7 @@ pub struct Stylesheet {
     pub keyframes: Vec<(Box<str>, Arc<Keyframes>)>,
     /// `@position-try` rules with their declarations.
     pub tries: Vec<(Box<str>, Declarations)>,
+    pub palettes: Vec<Palette>,
     /// `@counter-style` rules: the name and what is inside.
     pub numbers: Vec<(Box<str>, Box<str>)>,
     /// Something in here moves by itself or when it changes.
@@ -545,6 +547,60 @@ pub fn parse_declarations(src: &str) -> Vec<Declaration> {
     out
 }
 
+/// Colours for fonts that bring some themselves: `@font-palette-values`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Palette {
+    pub name: Box<str>,
+    pub families: Vec<Box<str>>,
+    pub base: Base,
+    /// Other colours in some places.
+    pub changes: Vec<(u16, Color)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Base {
+    Light,
+    Dark,
+    Number(u16),
+}
+
+fn palette(name: &str, body: &str) -> Option<Palette> {
+    if !name.starts_with("--") {
+        return None;
+    }
+    let mut p = Palette { name: name.into(), families: Vec::new(), base: Base::Number(0), changes: Vec::new() };
+    for d in body.split(';') {
+        let Some((name, value)) = d.split_once(':') else { continue };
+        let v = parse_values(value);
+        match name.trim().to_ascii_lowercase().as_str() {
+            "font-family" => {
+                let name = |part: &[Cv]| match words(part)[..] {
+                    [Cv::Str(s)] => s.to_lowercase().into(),
+                    ref w => w.iter().filter_map(|c| c.ident()).collect::<Vec<_>>().join(" ").to_lowercase().into(),
+                };
+                p.families = split_commas(&v).map(name).collect();
+            }
+            "base-palette" => match words(&v)[..] {
+                [c] if c.is("light") => p.base = Base::Light,
+                [c] if c.is("dark") => p.base = Base::Dark,
+                [Cv::Number(n)] if *n >= 0.0 && n.fract() == 0.0 => p.base = Base::Number(*n as u16),
+                _ => {}
+            },
+            "override-colors" => {
+                let one = |part: &[Cv]| match words(part)[..] {
+                    [Cv::Number(n), c] if *n >= 0.0 && n.fract() == 0.0 => Some((*n as u16, color::parse(c)??)),
+                    _ => None,
+                };
+                if let Some(all) = split_commas(&v).map(one).collect() {
+                    p.changes = all;
+                }
+            }
+            _ => {}
+        }
+    }
+    (!p.families.is_empty()).then_some(p)
+}
+
 fn font_face(body: &str) -> Option<FontFace> {
     let mut f = FontFace { family: "".into(), cut: Cut::PLAIN, ranges: Vec::new(), sources: Vec::new() };
     let mut pos = 0;
@@ -634,7 +690,7 @@ fn keyframes(body: &str) -> Keyframes {
             p if p.eq_ignore_ascii_case("to") => Some(1.0),
             p => p.strip_suffix('%')?.trim().parse().ok().map(|v: f32| v / 100.0).filter(|v| (0.0..=1.0).contains(v)),
         });
-        let mut easing = None;
+        let (mut easing, mut how) = (None, None);
         let mut values: Vec<(Box<str>, Box<str>)> = Vec::new();
         let inner = &body[open + 1..close];
         let mut at = 0;
@@ -645,6 +701,8 @@ fn keyframes(body: &str) -> Keyframes {
                 let name = if name.starts_with("--") { name.to_string() } else { name.to_ascii_lowercase() };
                 if name.ends_with("animation-timing-function") {
                     easing = parse_values(value).first().and_then(Easing::parse);
+                } else if name == "animation-composition" {
+                    how = Compose::parse(value);
                 } else if !value.ends_with("!important") {
                     values.push((name.into(), value.into()));
                 }
@@ -656,8 +714,9 @@ fn keyframes(body: &str) -> Keyframes {
                 Some(k) => {
                     k.values.extend(values.iter().cloned());
                     k.easing = easing.clone().or(k.easing.take());
+                    k.how = how.or(k.how);
                 }
-                None => out.push(Keyframe { at, easing: easing.clone(), values: values.clone() }),
+                None => out.push(Keyframe { at, easing: easing.clone(), how, values: values.clone() }),
             }
         }
         pos = close + 1;
@@ -852,6 +911,7 @@ impl Stylesheet {
                 };
                 self.tries.push((args.trim().into(), body.split(';').filter_map(one).collect()));
             }
+            "font-palette-values" => self.palettes.extend(palette(args.trim(), body)),
             "counter-style" => self.numbers.push((args.trim().into(), body.trim().into())),
             "keyframes" | "-webkit-keyframes" => {
                 let name = args.trim().trim_matches(['"', '\'']);

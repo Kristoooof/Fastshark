@@ -21,6 +21,7 @@ use fastshark_js::vm::{Call, Vm};
 /// Properties by the names of CSS. Those the engine does not show yet are here
 /// as well, because pages set them and read them back.
 const NAMES: &str = "accent-color align-content align-items align-self alignment-baseline all anchor-name anchor-scope animation \
+animation-composition \
 animation-delay animation-direction animation-duration animation-fill-mode animation-iteration-count \
 animation-name animation-play-state animation-range animation-range-end animation-range-start animation-timeline \
 animation-timing-function appearance aspect-ratio backdrop-filter backface-visibility background \
@@ -75,7 +76,9 @@ scroll-padding-right scroll-padding-top scroll-snap-align scroll-snap-stop scrol
 scroll-timeline-axis scroll-timeline-name scrollbar-color scrollbar-gutter scrollbar-width shape-margin \
 shape-outside shape-rendering src stop-color stop-opacity stroke stroke-dasharray stroke-dashoffset \
 stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity stroke-width tab-size table-layout text-align \
-text-align-last text-anchor text-decoration text-decoration-color text-decoration-line text-decoration-skip-ink \
+text-align-last text-anchor text-autospace text-box text-box-edge text-box-trim text-combine-upright \
+font-palette font-size-adjust math-depth math-style ruby-align shape-image-threshold timeline-scope \
+text-decoration text-decoration-color text-decoration-inset text-decoration-line text-decoration-skip-ink \
 text-decoration-style text-decoration-thickness text-emphasis text-emphasis-color text-emphasis-position \
 text-emphasis-style text-indent text-justify text-orientation text-overflow text-rendering text-shadow \
 text-size-adjust text-transform text-underline-offset text-underline-position text-wrap text-wrap-mode \
@@ -878,7 +881,7 @@ fn computed(vm: &mut Vm, id: NodeId, part: Option<Pseudo>, name: &str) -> String
         "pointer-events" => if s.untouchable { "none" } else { "auto" }.into(),
         "user-select" | "-webkit-user-select" => if s.unselectable { "none" } else { "auto" }.into(),
         "filter" | "box-shadow" | "text-shadow" | "clip-path" if s.clip_path.is_none() => "none".into(),
-        n if ["animation", "transition"].iter().any(|p| n.starts_with(p)) || n.contains("-timeline") => s
+        n if ["animation", "transition"].iter().any(|p| n.starts_with(p)) || n.contains("timeline") => s
             .motion
             .as_deref()
             .and_then(|m| m.text(n))
