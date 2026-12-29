@@ -7,6 +7,7 @@ use super::nodes::{arg_text, text_value};
 use super::{Inbox, Msg, Output, Script, Setup, World, load, report, start, world};
 use crate::fast::HashMap;
 use crate::html;
+use crate::rules::What;
 use crate::services::Worker;
 use fastshark_js::clone;
 use fastshark_js::object::{Kind, Native, Res};
@@ -323,10 +324,15 @@ fn begin_worker(
     if url.scheme() == "blob" && file.is_none() {
         return None;
     }
+    if sound == 0.0 && !w.page.rules.allows(What::Worker, &url) {
+        return None;
+    }
     // Requests of a script without an address of its own count as the page's.
     let base = if own { w.url.clone() } else { url.clone() };
     let empty = Arc::new(html::parse(""));
-    let page = Arc::new(w.page.changed(empty, (Vec::new(), Vec::new()), base.clone(), base.clone()));
+    let mut page = w.page.changed(empty, (Vec::new(), Vec::new()), base.clone(), base.clone());
+    page.rules = Arc::new(if own { w.page.rules.handed_on() } else { Default::default() });
+    let page = Arc::new(page);
     let setup = Setup {
         viewport: w.viewport,
         scale: w.scale,

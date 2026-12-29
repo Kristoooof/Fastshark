@@ -1,6 +1,6 @@
 {
-  "most": 15,
-  "dolog": "0.20.0: felugró ablakok, beállítások, folytatható letöltés; utána reklám- és követésszűrő, jelszavak, a többi CSS",
+  "most": 18,
+  "dolog": "0.21.0: ritkább CSS, a lapok biztonsági szabályai, játékvezérlő; utána a hiányzó nagy felületek (WebGL2, WebRTC)",
   "lepesek": [
     {
       "nev": "Alap",
@@ -75,7 +75,7 @@
     {
       "nev": "CSS II.",
       "suly": 7,
-      "kesz": 50
+      "kesz": 95
     },
     {
       "nev": "Hétköznapi használat I.",
@@ -85,7 +85,12 @@
     {
       "nev": "Hétköznapi használat II.",
       "suly": 7,
-      "kesz": 38
+      "kesz": 42
+    },
+    {
+      "nev": "Webes felületek a maradékból",
+      "suly": 9,
+      "kesz": 12
     }
   ]
 }

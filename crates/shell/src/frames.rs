@@ -668,8 +668,8 @@ impl Frames {
         match a.what {
             Ok(Came::Here(d)) => {
                 self.drop_frame(a.frame);
-                let Arrived { url, posted, status, content_type, body, .. } = d;
-                let here = Framed::Here { url, posted, status, content_type, body };
+                let Arrived { url, posted, status, content_type, body, rules, .. } = d;
+                let here = Framed::Here { url, posted, status, content_type, body, rules };
                 self.tell(up, TabInput::Framed(number, asked, here));
             }
             Ok(Came::There(d, site)) => {
@@ -691,6 +691,7 @@ impl Frames {
                     status: d.status,
                     content_type: d.content_type,
                     body: d.body,
+                    rules: d.rules,
                     viewport: Viewport { width: f.size.0, height: f.size.1 },
                     scale,
                     visible,
@@ -1076,14 +1077,22 @@ fn fetch(
                 return place(sites, id, d, limits, up, top, partition);
             }
             match page::request_for(&sites.engine.net, to, Some(&partition)) {
-                Ok(r) if !may_be_framed(&r.framing, &r.url, around) => internal::written(
+                Ok(r) if !may_be_framed((&r.framing, &r.rules.0), &r.url, around) => internal::written(
                     &r.url,
                     page::error_html(&r.url, "Ez az oldal nem engedi, hogy más oldalak megmutassák."),
                 ),
                 Ok(r) => {
                     let body = Arc::new(Blob(r.body));
                     let (url, content_type) = (r.url, r.content_type);
-                    Arrived { url, posted: r.posted, status: r.status, content_type, body, apart: false }
+                    Arrived {
+                        url,
+                        posted: r.posted,
+                        status: r.status,
+                        content_type,
+                        body,
+                        rules: r.rules,
+                        apart: false,
+                    }
                 }
                 Err(e) => internal::written(&to.url, page::error_html(&to.url, &e.to_string())),
             }
@@ -1115,7 +1124,7 @@ fn place(
 
 /// Whether a page lets others show it in a frame: `X-Frame-Options`, and
 /// `frame-ancestors` in `Content-Security-Policy`, which goes first.
-fn may_be_framed((options, policies): &(String, String), url: &Url, around: &[Url]) -> bool {
+fn may_be_framed((options, policies): (&str, &str), url: &Url, around: &[Url]) -> bool {
     let mut ruled = false;
     for policy in policies.split(',') {
         let rule = policy.split(';').find_map(|d| {
@@ -1183,7 +1192,7 @@ mod tests {
         let u = |s: &str| Url::parse(s).expect("url");
         let may = |options: &str, policy: &str, around: &[&str]| {
             let around: Vec<Url> = around.iter().map(|a| u(a)).collect();
-            may_be_framed(&(options.into(), policy.into()), &u("https://video.hu/x"), &around)
+            may_be_framed((options, policy), &u("https://video.hu/x"), &around)
         };
         assert!(may("", "", &["https://a.hu/"]));
         assert!(!may("DENY", "", &["https://video.hu/"]));

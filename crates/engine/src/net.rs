@@ -80,8 +80,10 @@ pub struct Response {
     /// How long other tabs may use this copy without asking again.
     pub fresh_for: Duration,
     /// What a document says about pages that show it in a frame: the header
-    /// `X-Frame-Options` and the rules of `Content-Security-Policy`.
-    pub framing: (String, String),
+    /// `X-Frame-Options`.
+    pub framing: String,
+    /// `Content-Security-Policy`, and the one that only wants reports.
+    pub rules: (String, String),
     /// A document that wants nothing to do with windows of other sites: the
     /// header `Cross-Origin-Opener-Policy`.
     pub apart: bool,
@@ -604,7 +606,15 @@ impl Net {
             }?;
             let e =
                 Entry { fresh_until, etag: header("etag"), last_modified: header("last-modified"), content_type, body };
-            let useful = e.fresh_until > time::now() || !e.etag.is_empty() || !e.last_modified.is_empty();
+            let all = |name: &str| {
+                let all = headers.get_all(name).iter();
+                all.map(|v| String::from_utf8_lossy(v.as_bytes())).collect::<Vec<_>>().join(",")
+            };
+            let rules = (all("content-security-policy"), all("content-security-policy-report-only"));
+            // The store does not know what a document forbids itself.
+            let has_rules = r.kind == Kind::Document && rules != Default::default();
+            let useful =
+                !has_rules && (e.fresh_until > time::now() || !e.etag.is_empty() || !e.last_modified.is_empty());
             if let Some(cache) = &self.cache
                 && post.is_none()
                 && status == 200
@@ -619,10 +629,8 @@ impl Net {
             if r.kind == Kind::Document {
                 out.url.set_fragment(place.as_deref());
             }
-            if framed {
-                let all = headers.get_all("content-security-policy");
-                let rules: Vec<_> = all.iter().map(|v| String::from_utf8_lossy(v.as_bytes())).collect();
-                out.framing = (header("x-frame-options"), rules.join(","));
+            if r.kind == Kind::Document {
+                (out.framing, out.rules) = (header("x-frame-options"), rules);
             }
             let policy = header("cross-origin-opener-policy");
             out.apart = policy.split(';').next().is_some_and(|p| p.trim() == "same-origin");
@@ -1392,7 +1400,8 @@ fn answer(r: &Request, mut url: Url, status: u16, e: Entry) -> Response {
         content_type: e.content_type,
         body: e.body,
         fresh_for: Duration::from_secs(fresh),
-        framing: Default::default(),
+        framing: String::new(),
+        rules: Default::default(),
         apart: false,
     }
 }
@@ -1504,7 +1513,8 @@ fn file(url: &Url) -> Result<Response, String> {
         content_type: content_type.into(),
         body,
         fresh_for: Duration::ZERO,
-        framing: Default::default(),
+        framing: String::new(),
+        rules: Default::default(),
         apart: false,
     })
 }
@@ -1583,7 +1593,8 @@ fn data(url: &Url) -> Option<Response> {
         content_type,
         body,
         fresh_for: DEFAULT_FRESH,
-        framing: Default::default(),
+        framing: String::new(),
+        rules: Default::default(),
         apart: false,
     })
 }

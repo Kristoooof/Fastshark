@@ -272,8 +272,12 @@ fn scripts_and_requests() {
         "cookie shown=1; mine=1",
         "goes to /next false",
     ];
-    let mut got: Vec<&str> =
-        out.iter().map(|l| if l.starts_with("A szkript nem") { "A szkript nem töltődött be:" } else { l }).collect();
+    // What has failed is also told in the console, with an address.
+    let mut got: Vec<&str> = out
+        .iter()
+        .filter(|l| !l.starts_with("http:"))
+        .map(|l| if l.starts_with("A szkript nem") { "A szkript nem töltődött be:" } else { l })
+        .collect();
     // The page is complete while the module still waits for others.
     if let (Some(a), Some(b)) = (got.iter().position(|l| *l == "content"), got.iter().position(|l| *l == "lazy n")) {
         got.swap(a.min(b), a.min(b));

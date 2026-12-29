@@ -209,6 +209,9 @@ impl Default for Limits {
     }
 }
 
+/// See `Vm::guard`.
+pub type Guard = fn(&mut Vm, Option<&str>) -> Result<(), String>;
+
 pub struct Vm {
     pub heap: Heap,
     pub stack: Vec<Value>,
@@ -346,6 +349,8 @@ pub struct Vm {
     /// Whose property is being read, for objects of the embedding program
     /// that others inherit from.
     pub receiver: Value,
+    /// Asked before text becomes code, or bytes do. It says why they may not.
+    pub guard: Option<Guard>,
     /// Set from outside to stop whatever is running.
     pub interrupt: Option<Arc<AtomicBool>>,
 }
@@ -494,6 +499,7 @@ impl Vm {
             zone: "UTC".into(),
             language: "en-US".into(),
             receiver: Value::Undefined,
+            guard: None,
             interrupt: None,
         };
         crate::builtins::install(&mut vm);

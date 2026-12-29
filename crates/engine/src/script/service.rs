@@ -109,6 +109,10 @@ fn crypt(vm: &mut Vm, c: Call) -> Res {
 fn compile(vm: &mut Vm, c: Call) -> Res {
     let bytes = bytes_of(vm, &vm.arg(c, 0)).unwrap_or_default();
     let (what, f) = (arg_text(vm, c, 1)?, vm.arg(c, 2));
+    if let Err(why) = super::host::guard(vm, None) {
+        let e = vm.error(fastshark_js::realm::Proto::WasmCompileError, &format!("{what}: {why}"));
+        return vm.call(&f, Value::Undefined, &[Value::Null, e]);
+    }
     let callback = vm.hold(f);
     world(vm).later(callback, move || {
         let m = Module::shared(&bytes);

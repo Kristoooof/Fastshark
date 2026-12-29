@@ -758,10 +758,20 @@ Egymásba ágyazott szabályok (`&`), `@container`, `@scope`, `:active`, `outlin
 `scroll-behavior`, `scroll-snap`, vízszintes görgetés. A `CSS.supports` és az elrejtett elemek `getComputedStyle` válasza legyen igaz.
 **Feltétel:** a 2. lépés tíz oldala és tíz újabb, szkriptekkel együtt is 3%-on belül van a Chromiumhoz képest.
 
-### 14. CSS II.: a ritkábbak – elkezdve (0.12.0)
-Többhasábos szöveg, függőleges írás, `subgrid`, 3D-s `transform`, `::first-letter`, `::first-line`, `::selection`, `::placeholder`,
-`accent-color`, változtatható betűk, automatikus elválasztás, görgetéshez kötött animáció ✔, horgonyzás ✔.
-**Feltétel:** mindegyikhez tartozik próbaoldal, amely 1%-on belül egyezik a Chromiummal.
+### 14. CSS II.: a ritkábbak ✔ (0.21.0)
+A három nagy böngésző 450 közös tulajdonságából 120 volt ismeretlen, most 16; a `getComputedStyle` 310 helyett kb. 26-nál ad üres választ. Mindegyik
+rész képernyőképen egyezik a Chromiummal.
+- **Szöveg** (`css/words.rs`, `layout/inline.rs`): függőleges írás (`writing-mode`), `ruby`, automatikus elválasztás (`hyphens: auto`, magyarul is),
+  hangsúlyjelek, `text-stroke`, `paint-order`, `tab-size`, `word-spacing`, `text-align-last`, `quotes`, `@counter-style` és minden számozás (`css/numbers.rs`).
+- **Álelemek**: `::first-letter`, `::marker`, `::selection`, `::backdrop`, `::target-text`; az űrlapok állapotai (`:user-invalid`, `:in-range` és társai).
+- **Térbeli átalakítás** (`layout/depth.rs`): `perspective`, `preserve-3d`, hátlap elrejtése.
+- **Alakzatok** (`css/shape.rs`): `clip-path`, `shape-outside`, `offset-path`, mozgatva is.
+- **Elrendezés**: `subgrid`, `zoom`, `contain`, `resize`. A **sötét megjelenés** (`color-scheme`, `light-dark()`, `prefers-color-scheme`) a beállításokban
+  választható.
+- **SVG** (`svg/`): szöveg, CSS-átalakítások és -szűrők, jelölők, `foreignObject`.
+- **HTML-alapok**, amelyek teljesen hiányoztak: a `<dialog>` és a `<legend>` kinézete, a listadobozok.
+
+Hátravan: `::first-line`, `text-box-trim`, `font-size-adjust`, `font-palette`, `math-*`, `view-transition-*`, `animation-composition`.
 
 ### 15. Hétköznapi használat I.: űrlapok és lapok ✔ (0.12.0; letöltés: 0.20.0)
 
@@ -790,6 +800,16 @@ Reklám- és követésszűrő, jelszavak titkosított mentése, előzmények ker
 szűrő a memórián és a sebességen is sokat segít, mert amit nem tölt le, azt nem is futtatja.
 **Feltétel:** egy hétig fő böngészőként használható.
 
+### 17. Webes felületek a maradékból – elkezdve (0.21.0)
+A három nagy böngésző közös felületeiből 93 hiányzik. Üres vagy hamis nevet nem veszünk fel.
+- **A lapok saját szabályai** ✔ (`rules.rs`): a `Content-Security-Policy` fejléc és `<meta>`. Amit a webhely megtilt magának (idegen szkript, `eval`, kép,
+  kérés, keret, űrlap célja), azt nem töltjük be és nem futtatjuk; a lap értesül róla (`securitypolicyviolation`, `ReportingObserver`). A csak jelentést
+  kérő változat is működik, de a webhely kiszolgálójának (`report-uri`) nem küldünk jelentést. Hátravan: a `style` attribútum tiltása, az átirányítás
+  utáni cím ellenőrzése és a `sandbox` szabály.
+- **Hivatkozás egy szövegre** ✔: `#:~:text=…` a keresett részhez görget és kiemeli.
+- **Játékvezérlő** ✔ (`pads.rs`): az XInput-vezérlők Windowson, rezgéssel. Csak a látható lap kapja meg, és csak egy gombnyomás után.
+- Hátravan, nagyság szerint: WebGL2, WebRTC, WebGPU (a hiány háromnegyede), `PublicKeyCredential` (Windows Hello), EME ClearKey, helymeghatározás.
+
 ### Ami nem fér bele
 **Másolásvédett videó** (Netflix, Disney+): a Widevine engedélyhez kötött, független böngésző ritkán kapja meg, és kerülőutat nem
 építünk. **macOS és Linux:** a kód fordítható marad, de kiadás és rendszerfüggő rész csak kérésre készül.
@@ -810,7 +830,7 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 
 **YouTube:** a videók kb. egy perc után leállhatnak; az eltérő böngészőnév javítása (0.12.4) nem volt elég, az ok nem biztos (9/l).
 
-**Megjelenítés:** nincs függőleges írás és 3D-s átalakítás; az SVG-képekben a szöveg nem látszik. A nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
+**Megjelenítés:** a nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
 
 **Videó és hang:** hardveres dekóder nélküli gépen 4K-s és 60 képes 1440p-s filmet nem kér a YouTube-tól. Nincs
 hangeszköz-választás és másolásvédett tartalom. A képernyőt lejátszás közben csak Windowson tartja ébren.

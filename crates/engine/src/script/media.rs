@@ -13,6 +13,7 @@ use crate::media::graph::Tap;
 use crate::media::player::{Bar, Event, Line, Player, Refusal, Said, Snapshot, Surface};
 use crate::media::{Codec, hard};
 use crate::paint::Rect;
+use crate::rules::What;
 use crate::state::Drawing;
 
 use fastshark_js::object::{Native, Res};
@@ -158,6 +159,7 @@ impl World {
         let filler = f.player.filler();
         let (engine, page, partition) = (self.engine.clone(), self.url.clone(), self.page.site.partition.clone());
         let own = match url.scheme() {
+            _ if !self.page.rules.allows(What::Media, &url) => Some(None),
             "blob" => Some(self.file(&url).map(|(_, b)| b)),
             "data" => {
                 let r = crate::net::Request {

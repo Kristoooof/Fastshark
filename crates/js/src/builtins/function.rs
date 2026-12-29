@@ -71,6 +71,9 @@ fn construct(vm: &mut Vm, c: Call) -> Res {
         Kind::Native(n) => n.data.first().map_or("function".into(), |v| vm.display(v)),
         _ => "function".into(),
     };
+    if vm.guard.is_some() {
+        vm.may_run(&format!("({keyword} anonymous({}\n) {{\n{body}\n}})", params.join(",")))?;
+    }
     // Neither part may end the function on its own.
     for (a, b) in [("", &*body), (&*params.join(","), "")] {
         let part = format!("({keyword} anonymous({a}\n) {{\n{b}\n}})");

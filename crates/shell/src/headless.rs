@@ -86,6 +86,7 @@ impl Browser {
             status: document.status,
             content_type: document.content_type,
             body: document.body,
+            rules: document.rules,
             viewport: Viewport { width: o.width, height: o.height },
             scale: o.scale,
             visible: true,

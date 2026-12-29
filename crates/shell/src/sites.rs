@@ -444,6 +444,7 @@ impl Sites {
             status: page.status,
             content_type: page.content_type,
             body,
+            rules: page.rules,
             apart: false,
         })
     }

@@ -214,6 +214,8 @@ pub struct Open {
     pub status: u16,
     pub content_type: String,
     pub body: Arc<Blob>,
+    /// See `Response::rules`.
+    pub rules: (String, String),
     pub viewport: Viewport,
     pub scale: f32,
     pub visible: bool,
@@ -231,7 +233,7 @@ pub struct Open {
 }
 
 wire!(struct Open {
-    tab, doc, url, posted, status, content_type, body, viewport, scale, visible, scroll, referrer, history, scripts,
+    tab, doc, url, posted, status, content_type, body, rules, viewport, scale, visible, scroll, referrer, history, scripts,
     kept, around, opener,
 });
 wire!(struct Saved { key, id, data });
@@ -259,12 +261,12 @@ wire!(struct Limits { alone, no_scripts, no_top });
 /// See [`fastshark_engine::script::frames::Answer`].
 #[derive(Clone, Debug)]
 pub enum Framed {
-    Here { url: Url, posted: bool, status: u16, content_type: String, body: Arc<Blob> },
+    Here { url: Url, posted: bool, status: u16, content_type: String, body: Arc<Blob>, rules: (String, String) },
     There(u64),
     Loaded,
     Failed,
 }
-wire!(enum Framed { Here { url, posted, status, content_type, body }, There(id), Loaded, Failed });
+wire!(enum Framed { Here { url, posted, status, content_type, body, rules }, There(id), Loaded, Failed });
 
 /// The place of a frame in a picture, in pixels: left, top, right and bottom,
 /// and the same for the part that can be seen. A frame may have several.
@@ -909,8 +911,9 @@ pub struct Served {
     pub status: u16,
     pub content_type: String,
     pub body: Blob,
+    pub rules: (String, String),
 }
-wire!(struct Served { url, status, content_type, body });
+wire!(struct Served { url, status, content_type, body, rules });
 
 /// Memory of one process, in bytes.
 #[derive(Clone, Debug, Default, PartialEq)]

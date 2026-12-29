@@ -11,6 +11,7 @@ use crate::dom::{Document, NodeId};
 use crate::layout::{Area, image_density, image_source};
 use crate::net::{Answered, Brake, CacheMode, Credentials, Fetch, Fetched, Flow, Manner, Redirect, ReferrerPolicy};
 use crate::page::Navigation;
+use crate::rules::{Asker, What};
 use crate::services::Who;
 use crate::socket::{self, Action, Connect, Listener};
 use crate::speech;
@@ -169,6 +170,47 @@ pub fn directive_of(url: &mut Url) -> Option<String> {
     let (place, rest) = (place.to_string(), rest.to_string());
     url.set_fragment(Some(&*place).filter(|p| !p.is_empty()));
     Some(rest)
+}
+
+/// `(kind, text, element)`: whether a text of the page may run, which is then
+/// done right after. The kinds: 0 is an attribute such as `onclick`, 1 an
+/// address with `javascript:`, 2 any other text.
+fn may_run(vm: &mut Vm, c: Call) -> Res {
+    let (Value::Num(kind), text, n) = (vm.arg(c, 0), arg_text(vm, c, 1)?, node(vm, c, 2)) else { return NOTHING };
+    let w = world(vm);
+    let who = Asker { place: n.map(|n| (&*w.dom.doc, n)), written: true };
+    let allowed = match kind {
+        0.0 => w.page.rules.allows_text(What::Handler, who, &text),
+        1.0 => w.page.rules.allows_text(What::Script, who, &text),
+        _ => w.page.rules.allows_eval(false, &text),
+    };
+    w.checked = allowed;
+    Ok(Value::Bool(allowed))
+}
+
+/// The next text that becomes code is from this browser.
+fn free(vm: &mut Vm, _: Call) -> Res {
+    world(vm).checked = true;
+    NOTHING
+}
+
+/// For `Vm::guard`.
+pub fn guard(vm: &mut Vm, text: Option<&str>) -> Result<(), String> {
+    let w = world(vm);
+    if std::mem::take(&mut w.checked) || w.page.rules.allows_eval(text.is_none(), text.unwrap_or_default()) {
+        return Ok(());
+    }
+    let why = w.page.rules.about_eval();
+    Err(match text {
+        Some(_) => format!(
+            "Evaluating a string as JavaScript violates the following Content Security Policy directive because \
+             'unsafe-eval' is not an allowed source of script: {why}\"."
+        ),
+        None => format!(
+            "Compiling or instantiating WebAssembly module violates the following Content Security policy directive \
+             because neither 'wasm-eval' nor 'unsafe-eval' is an allowed source of script: {why}\""
+        ),
+    })
 }
 
 fn pads(vm: &mut Vm, _: Call) -> Res {
@@ -410,6 +452,9 @@ fn submit(vm: &mut Vm, c: Call) -> Res {
             Some((body, content_type)) => Some(crate::net::Post { content_type, body }),
             None => post,
         };
+        if !w.page.rules.allows_for(What::Form, Asker { place: Some((&w.dom.doc, form)), written: false }, &url) {
+            return NOTHING;
+        }
         let to = Navigation {
             url,
             post: post.map(Arc::new),
@@ -1684,6 +1729,7 @@ fn read_request(vm: &mut Vm, c: Call) -> Res<(Url, impl FnOnce(&Url, &str) -> Jo
         manner.cache = CacheMode::NoStore;
     }
     let target = url.clone();
+    let blocked = !world(vm).page.rules.allows(What::Connect, &url);
     Ok((url, move |page: &Url, partition: &str| Job {
         url: target,
         method,
@@ -1692,6 +1738,7 @@ fn read_request(vm: &mut Vm, c: Call) -> Res<(Url, impl FnOnce(&Url, &str) -> Jo
         credentials,
         cors: cors || same_origin,
         same_origin,
+        blocked,
         manner,
         page: page.clone(),
         partition: partition.into(),
@@ -1707,6 +1754,8 @@ struct Job {
     credentials: Credentials,
     cors: bool,
     same_origin: bool,
+    /// The page itself forbids it.
+    blocked: bool,
     manner: Manner,
     page: Url,
     partition: String,
@@ -1741,7 +1790,7 @@ const MAX_UNREAD: usize = 2 << 20;
 
 impl Job {
     fn is_refused(&self) -> bool {
-        self.same_origin && self.url.origin() != self.page.origin() && self.url.scheme() != "data"
+        self.blocked || self.same_origin && self.url.origin() != self.page.origin() && self.url.scheme() != "data"
     }
 
     fn fetch(&self, brake: Brake) -> Fetch<'_> {
@@ -1918,6 +1967,11 @@ fn socket(vm: &mut Vm, c: Call) -> Res {
     let tell = move |e| {
         let _ = inbox.lock().unwrap_or_else(PoisonError::into_inner).send(Msg::Socket(id, e));
     };
+    if !w.page.rules.allows(What::Connect, &url) {
+        w.barred.insert(id);
+        tell(crate::socket::Event::Closed { code: 1006, reason: String::new(), clean: false });
+        return Ok(num(id as f64));
+    }
     let on = Listener { tell: Box::new(tell), waiting: Box::new(|| 0) };
     let line = w.engine.net.connect(Connect { url, page: w.url.clone(), protocols }, &w.page.site.partition, on);
     w.sockets.insert(id, line);
@@ -1950,7 +2004,7 @@ fn socket_close(vm: &mut Vm, c: Call) -> Res {
 
 pub fn socket_event(vm: &mut Vm, id: u64, e: socket::Event) {
     use socket::Event as E;
-    if !world(vm).sockets.contains_key(&id) {
+    if !world(vm).sockets.contains_key(&id) && !world(vm).barred.remove(&id) {
         return;
     }
     vm.enter(|vm| {
@@ -2370,6 +2424,8 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("address", 0, address),
         ("directive", 0, directive),
         ("pads", 0, pads),
+        ("mayRun", 3, may_run),
+        ("free", 0, free),
         ("rumble", 4, rumble),
         ("navigate", 2, navigate),
         ("openTab", 1, open_tab),

@@ -737,6 +737,7 @@ fn now_connected(vm: &mut Vm, all: &[NodeId], gone: Vec<NodeId>) -> Res<()> {
                 Some("script") => scripts.push(n),
                 Some("video" | "audio") => films.push(n),
                 Some("iframe") => frames.push(n),
+                Some("meta") => w.page.rules.look_at(&w.dom.doc, n),
                 Some(t) if w.customs.contains_key(t) => custom.push(n),
                 _ => {}
             }

@@ -14,6 +14,7 @@ use crate::layout::{Kept, Layout, Resources, image_source, layout, layout_again}
 use crate::media::sound::Mixer;
 use crate::motion::Animator;
 use crate::net::{Error, Fetch, Kind, Net, Peek, Post, Request, Response, Sink};
+use crate::rules::{Asker, Rules, What};
 use crate::script;
 use crate::script::{Preloaded, preload};
 use crate::select::Text;
@@ -117,6 +118,8 @@ pub struct Page {
     /// The same for something else that is shown inside of a page.
     pub mime: Option<Box<str>>,
     pub base: Url,
+    /// What it forbids itself.
+    pub rules: Arc<Rules>,
     sheets: Sheets,
     /// Those of shadow trees, by their top.
     shadows: Vec<(NodeId, Sheets)>,
@@ -322,20 +325,21 @@ pub fn foresee(engine: &Engine, url: &Url, content_type: &str, start: &[u8]) -> 
     url.set_fragment(None);
     let site = engine.store.site(&url);
     let doc = html::parse(&decode(start, content_type).0);
-    let base = base_of(&doc, &url);
+    let base = base_of(&doc, &url, &Rules::default());
     let _scripts = preload(engine, &site, &url, &base, &doc);
     let all = doc.descendants(Document::ROOT);
     let sources: Vec<SheetSource> =
         all.filter_map(|n| sheet_source(&doc, n, &base, &url, None)).filter(|s| !s.is_inline()).collect();
-    let _sheets = parallel(&sources, |s| s.load(engine, &site, &url, &base));
+    let _sheets = parallel(&sources, |s| s.load(engine, &site, &url, &base, &Rules::default()));
     Some(Foreseen { _site: site, _sheets, _scripts })
 }
 
 /// What relative addresses in a page refer to.
-fn base_of(doc: &Document, url: &Url) -> Url {
+pub fn base_of(doc: &Document, url: &Url, rules: &Rules) -> Url {
     doc.descendants(Document::ROOT)
         .find(|n| doc.tag(*n) == Some("base"))
         .and_then(|n| url.join(doc.attr(n, "href")?).ok())
+        .filter(|u| rules.allows(What::Base, u))
         .unwrap_or_else(|| url.clone())
 }
 
@@ -354,25 +358,26 @@ pub fn open(engine: &Engine, mut r: Response) -> Result<Arc<Page>, Error> {
     let xml = xml_kind(&r);
     let mime = r.content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
     let mime = Some(mime).filter(|m| !matches!(&**m, "" | "text/html") && xml.is_none()).map(Into::into);
+    let rules = Rules::new(&r.url, &r.rules.0, &r.rules.1);
     if r.posted {
         // Answers to forms are personal: never shared, not even between tabs.
-        let mut page = build(engine, r.url, &source, encoding, site, xml);
+        let mut page = build(engine, r.url, &source, encoding, site, xml, rules.into());
         (page.posted, page.mime) = (true, mime);
         return Ok(Arc::new(page));
     }
-    let key = r.url.to_string();
+    let key = [r.url.as_str(), &r.rules.0, &r.rules.1].join("\0");
     site.clone().pages.get(
         &key,
         &engine.store.counters,
         || Ok(Fetched { body, fresh_for: Duration::ZERO, meta: r }),
-        |_, r| Ok(Page { mime, ..build(engine, r.url, &source, encoding, site, xml) }),
+        |_, r| Ok(Page { mime, ..build(engine, r.url, &source, encoding, site, xml, rules.into()) }),
     )
 }
 
 /// The same for something that a script made. `like` tells whose it is.
-pub fn open_at(engine: &Engine, r: Response, like: &Url) -> Arc<Page> {
+pub fn open_at(engine: &Engine, r: Response, like: &Url, rules: Arc<Rules>) -> Arc<Page> {
     let html = to_html(&r, &r.body).map(|h| h.0).unwrap_or_else(|e| error_html(&r.url, &e.to_string()));
-    let mut page = build(engine, like.clone(), &html, encoding_rs::UTF_8, engine.store.site(like), xml_kind(&r));
+    let mut page = build(engine, like.clone(), &html, encoding_rs::UTF_8, engine.store.site(like), xml_kind(&r), rules);
     page.url = r.url;
     Arc::new(page)
 }
@@ -387,14 +392,20 @@ pub fn made(url: Url, content_type: &str, body: Vec<u8>) -> Response {
         content_type,
         body,
         fresh_for: Duration::ZERO,
-        framing: Default::default(),
+        framing: String::new(),
+        rules: Default::default(),
         apart: false,
     }
 }
 
 /// A page from markup that did not come from the network.
 pub fn from_html(engine: &Engine, url: &Url, source: &str) -> Arc<Page> {
-    Arc::new(build(engine, url.clone(), source, encoding_rs::UTF_8, engine.store.site(url), None))
+    with_rules(engine, url, source, Rules::new(url, "", "").into())
+}
+
+/// The same for a page that has to keep to the rules of another one.
+pub fn with_rules(engine: &Engine, url: &Url, source: &str, rules: Arc<Rules>) -> Arc<Page> {
+    Arc::new(build(engine, url.clone(), source, encoding_rs::UTF_8, engine.store.site(url), None, rules))
 }
 
 fn escape(s: &str) -> String {
@@ -601,8 +612,17 @@ impl SheetSource {
         h.finish()
     }
 
-    pub fn load(&self, engine: &Engine, site: &Site, page: &Url, base: &Url) -> Sheets {
-        load_sheet(engine, site, page, base, self, 0)
+    /// What an element brings along, if the page allows it.
+    pub fn is_allowed(&self, rules: &Rules, doc: &Document, n: NodeId, written: bool) -> bool {
+        let who = Asker { place: Some((doc, n)), written };
+        match self {
+            SheetSource::Inline(text, _) => rules.allows_text(What::Style, who, text),
+            SheetSource::Link(url, _) => rules.allows_for(What::Style, who, url),
+        }
+    }
+
+    pub fn load(&self, engine: &Engine, site: &Site, page: &Url, base: &Url, rules: &Rules) -> Sheets {
+        load_sheet(engine, site, (page, rules), base, self, 0)
     }
 }
 
@@ -635,14 +655,18 @@ fn build(
     encoding: &'static Encoding,
     site: Arc<Site>,
     xml: Option<&'static str>,
+    rules: Arc<Rules>,
 ) -> Page {
     let doc = if xml.is_some() { read_xml(source) } else { html::parse(source) };
-    let base = base_of(&doc, &url);
+    doc.descendants(Document::ROOT).take(300).for_each(|n| rules.look_at(&doc, n));
+    let base = base_of(&doc, &url, &rules);
     let preloaded = preload(engine, &site, &url, &base, &doc);
     let all = doc.deep(Document::ROOT).into_iter();
     let sources: Vec<(NodeId, SheetSource)> =
         all.filter_map(|n| Some((n, sheet_source(&doc, n, &base, &url, None)?))).collect();
-    let loaded = parallel(&sources, |(_, s)| s.load(engine, &site, &url, &base));
+    let loaded = parallel(&sources, |(n, s)| {
+        if s.is_allowed(&rules, &doc, *n, true) { s.load(engine, &site, &url, &base, &rules) } else { Vec::new() }
+    });
     let parts: Vec<(NodeId, u64, Sheets)> = sources.iter().zip(loaded).map(|((n, s), l)| (*n, s.key(), l)).collect();
     let (sheets, shadows) = by_tree(&doc, parts.iter().map(|(n, _, l)| (*n, l)));
     Page {
@@ -655,6 +679,7 @@ fn build(
         doc: Arc::new(doc),
         url,
         base,
+        rules,
         sheets,
         shadows,
         parts,
@@ -678,7 +703,14 @@ fn subresource<'a>(url: &'a Url, kind: Kind, page: &'a Url, site: &'a Site) -> R
 }
 
 /// The sheet preceded by everything it imports.
-fn load_sheet(engine: &Engine, site: &Site, page: &Url, base: &Url, source: &SheetSource, depth: u32) -> Sheets {
+fn load_sheet(
+    engine: &Engine,
+    site: &Site,
+    (page, rules): (&Url, &Rules),
+    base: &Url,
+    source: &SheetSource,
+    depth: u32,
+) -> Sheets {
     let (SheetSource::Inline(_, query) | SheetSource::Link(_, query)) = source;
     // Print styles are never needed, so do not even download them.
     if *query == MediaQuery::parse("print") {
@@ -713,9 +745,11 @@ fn load_sheet(engine: &Engine, site: &Site, page: &Url, base: &Url, source: &She
     let mut out = Vec::new();
     if depth < 4 {
         for (href, q) in &sheet.imports {
-            if let Some(u) = resolve(&base, page, href) {
+            if let Some(u) = resolve(&base, page, href)
+                && rules.allows(What::Style, &u)
+            {
                 let q = MediaQuery::All(vec![query.clone(), q.clone()]);
-                out.extend(load_sheet(engine, site, page, &base, &SheetSource::Link(u, q), depth + 1));
+                out.extend(load_sheet(engine, site, (page, rules), &base, &SheetSource::Link(u, q), depth + 1));
             }
         }
     }
@@ -873,6 +907,7 @@ impl Page {
             xml: self.xml,
             mime: self.mime.clone(),
             base,
+            rules: self.rules.clone(),
             sheets,
             shadows,
             parts: Vec::new(),
@@ -1150,6 +1185,15 @@ impl Page {
         {
             let mut loaded = lock(&self.loaded);
             wanted.retain(|(w, _)| loaded.requested.insert(w.clone()));
+            wanted.retain(|(w, url)| {
+                let what = if let Wanted::Font(_) = w { What::Font } else { What::Image };
+                let allowed = self.rules.allows(what, url);
+                if let (false, Wanted::Image(source)) = (allowed, w) {
+                    loaded.failed.insert(source.clone());
+                    loaded.version += 1;
+                }
+                allowed
+            });
         }
         let new = AtomicUsize::new(0);
         parallel(&wanted, |(what, url)| {

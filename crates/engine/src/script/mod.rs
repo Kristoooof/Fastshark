@@ -41,6 +41,7 @@ use crate::motion::Animator;
 use crate::net::Flow;
 use crate::pads::Pad;
 use crate::page::{Engine, Navigation, Page, SheetSource, Sheets, View, Wanted, resolve};
+use crate::rules::What;
 use crate::select::Spot;
 use crate::session::{Effect, Key, Modifiers, Session};
 use crate::socket;
@@ -693,6 +694,10 @@ pub(crate) struct World {
     url: Url,
     /// What its address says about the text to show, see `host::directive_of`.
     directive: Option<String>,
+    /// The next text that becomes code is allowed already.
+    checked: bool,
+    /// Connections that the page itself forbids.
+    barred: HashSet<u64>,
     referrer: Option<Url>,
     history: usize,
     /// Until the page has asked for it.
@@ -828,6 +833,7 @@ fn run(
     let mut vm = Vm::new();
     vm.time_zone = time::zone_offset;
     vm.zone = time::zone().into();
+    vm.guard = Some(host::guard);
     vm.language = engine.net.language.as_deref().and_then(|l| l.split([',', ';']).next()).unwrap_or("en-US").into();
     vm.interrupt = Some(stop);
     vm.trace_host = Some(trace);
@@ -946,6 +952,8 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         pulled: Vec::new(),
         rests: HashMap::default(),
         directive,
+        checked: false,
+        barred: HashSet::default(),
         url,
         referrer: setup.referrer.clone(),
         history: setup.history.length,
@@ -1248,6 +1256,7 @@ impl World {
             .take(300)
             .find(|n| doc.tag(*n) == Some("base"))
             .and_then(|n| self.url.join(doc.attr(n, "href")?).ok())
+            .filter(|u| self.page.rules.allows(What::Base, u))
             .unwrap_or_else(|| self.url.clone())
     }
 
@@ -1301,7 +1310,12 @@ impl World {
                         b.pieces.swap_remove(i);
                         Some(b.sheets.swap_remove(i))
                     });
-                    let made = || source.load(&self.engine, &self.page.site, &self.url, &base).into_iter().next();
+                    let made = || {
+                        source
+                            .load(&self.engine, &self.page.site, &self.url, &base, &self.page.rules)
+                            .into_iter()
+                            .next()
+                    };
                     if let Some(sheet) = known.or_else(made) {
                         part.sheets.push(sheet);
                         part.pieces.push(key);
@@ -1317,20 +1331,29 @@ impl World {
             let key = source.key();
             let sheets = match old.iter_mut().find(|p| p.node == n && p.key == key) {
                 Some(p) => std::mem::take(&mut p.sheets),
+                // What a script has put in goes past this.
+                None if !self.rules.contains_key(&n) && !source.is_allowed(&self.page.rules, &doc, n, false) => {
+                    let _ = self.inbox.send(Msg::Sheet { node: n, key, sheets: None });
+                    self.loader.waiting += 1;
+                    Sheets::new()
+                }
                 None if source.is_inline() && doc.host(doc.top(n)).is_some() => {
                     if self.inline_sheets.len() > 1000 {
                         self.inline_sheets.clear();
                     }
-                    let load = || source.load(&self.engine, &self.page.site, &self.url, &base);
+                    let load = || source.load(&self.engine, &self.page.site, &self.url, &base, &self.page.rules);
                     self.inline_sheets.entry(key).or_insert_with(load).clone()
                 }
-                None if source.is_inline() => source.load(&self.engine, &self.page.site, &self.url, &base),
+                None if source.is_inline() => {
+                    source.load(&self.engine, &self.page.site, &self.url, &base, &self.page.rules)
+                }
                 None => {
                     let (engine, site, url, base) =
                         (self.engine.clone(), self.page.site.clone(), self.url.clone(), base.clone());
+                    let rules = self.page.rules.clone();
                     self.loader.waiting += 1;
                     self.background(move |tx| {
-                        let sheets = source.load(&engine, &site, &url, &base);
+                        let sheets = source.load(&engine, &site, &url, &base, &rules);
                         let sheets = (!sheets.is_empty()).then_some(sheets);
                         let _ = tx.send(Msg::Sheet { node: n, key, sheets });
                     });
@@ -1720,7 +1743,7 @@ impl World {
             if url.scheme() != "blob" {
                 return true;
             }
-            let file = self.file(url).map(|(_, bytes)| bytes);
+            let file = self.file(url).filter(|_| self.page.rules.allows(What::Image, url)).map(|(_, bytes)| bytes);
             self.page.put_image(source, file.and_then(ImageData::new));
             self.loading_images += 1;
             let _ = self.inbox.send(Msg::Images);
@@ -2055,8 +2078,35 @@ fn work(vm: &mut Vm) {
     }
 }
 
+/// Tells the page what its own rules have forbidden.
+fn violated(vm: &mut Vm) {
+    let w = world(vm);
+    // What came with the page is told once somebody can listen.
+    if w.ready == load::Ready::Loading && !w.worker {
+        return;
+    }
+    let rules = w.page.rules.clone();
+    for v in rules.news() {
+        let what = if v.harmless { "engedné" } else { "engedi" };
+        let text = format!("A lap szabályai nem {what} ({}): {}", v.directive, v.blocked);
+        (world(vm).sink)(Output::Log { level: "error".into(), text });
+        vm.enter(|vm| {
+            let node = match v.node.filter(|n| world(vm).is_connected(*n)) {
+                Some(n) => wrap(vm, n),
+                None => Value::Null,
+            };
+            let texts = [v.directive, &*v.blocked, &*v.policy, &*v.sample].map(text_value);
+            let args: Vec<_> = texts.into_iter().chain([Value::Bool(v.harmless), node]).collect();
+            if let Err(e) = hook(vm, "violated", &args) {
+                report(vm, e);
+            }
+        });
+    }
+}
+
 /// Reports promises that failed without anybody caring.
 fn settle(vm: &mut Vm) {
+    violated(vm);
     if vm.rejected.is_empty() || world(vm).ended {
         return;
     }

@@ -8,6 +8,7 @@ use crate::fast::{HashMap, HashSet};
 use crate::html;
 use crate::net::{Credentials, Fetch, Kind, Request};
 use crate::page::{Engine, decode, resolve};
+use crate::rules::{Asker, What};
 use crate::store::{self, Site};
 use fastshark_js::code::{Code, Source};
 use fastshark_js::module::request_parts;
@@ -307,18 +308,25 @@ enum Where {
 }
 
 /// Starts loading a script; it runs when its turn comes.
-fn enqueue(vm: &mut Vm, n: NodeId, t: Type, place: Where) {
+/// `written`: it stands in the markup.
+fn enqueue(vm: &mut Vm, n: NodeId, t: Type, place: Where, written: bool) {
     let w = world(vm);
     let ticket = w.id();
     let src = w.doc().attr(n, "src").map(str::to_string);
     let url = src.as_deref().map(|s| resolve(&w.base(), &w.url, s).filter(|_| !s.trim().is_empty()));
     let external_script = url.is_some();
     let mut state = State::Waiting;
+    // What a script puts in is trusted more than what stands in the markup.
+    let who = Asker { place: Some((&w.dom.doc, n)), written };
     match (t, url) {
+        (_, Some(Some(u))) if !w.page.rules.allows_for(What::Script, who, &u) => {
+            state = State::Ready(Err(format!("{u}: a lap szabályai nem engedik")));
+        }
+        (_, None) if !w.page.rules.allows_text(What::Script, who, &w.doc().text_content(n)) => return,
         (_, Some(None)) => state = State::Ready(Err("hibás cím".into())),
         (Type::Module, Some(Some(u))) => {
             w.loader.roots.push((u.to_string(), Then::Run(ticket)));
-            request_module(w, u.as_str());
+            request_module(w, u.as_str(), true);
         }
         (Type::Module, None) => {
             let text = w.doc().text_content(n);
@@ -391,7 +399,7 @@ pub fn begin(vm: &mut Vm) {
             Type::Classic if has("defer") && is_external => Where::Deferred,
             Type::Classic => Where::Queue,
         };
-        enqueue(vm, n, t, place);
+        enqueue(vm, n, t, place, true);
     }
     for n in doc.deep(Document::ROOT) {
         if doc.tag(n) == Some("iframe") && doc.closest(n, "template").is_none() {
@@ -413,6 +421,10 @@ pub fn script_connected(vm: &mut Vm, n: NodeId) {
     match t {
         Type::ImportMap => read_import_map(w, n),
         Type::Classic if !external => {
+            let who = Asker { place: Some((&doc, n)), written: w.loader.ordered.contains(&n) };
+            if !w.page.rules.allows_text(What::Script, who, &doc.text_content(n)) {
+                return;
+            }
             let code = inline(w, &doc.text_content(n), false);
             run_classic(vm, n, code, false);
         }
@@ -423,7 +435,8 @@ pub fn script_connected(vm: &mut Vm, n: NodeId) {
                 () if w.loader.ordered.contains(&n) => Where::Queue,
                 () => Where::Free,
             };
-            enqueue(vm, n, t, place);
+            let in_markup = w.loader.ordered.contains(&n);
+            enqueue(vm, n, t, place, in_markup);
         }
     }
 }
@@ -682,7 +695,8 @@ impl World {
 
 // ---- Modules ----
 
-fn request_module(w: &mut World, url: &str) {
+/// `trusted`: the page itself has asked for it.
+fn request_module(w: &mut World, url: &str, trusted: bool) {
     if w.loader.modules.contains_key(url) {
         return;
     }
@@ -694,6 +708,11 @@ fn request_module(w: &mut World, url: &str) {
         return;
     }
     let Ok(u) = Url::parse(address) else { return };
+    if !trusted && !w.page.rules.allows_import(&u) {
+        let result = Err(format!("{u}: a lap szabályai nem engedik"));
+        let _ = w.inbox.send(Msg::Module { url: url.into(), result });
+        return;
+    }
     if u.scheme() == "blob" && !json {
         let result = own_file(w, &u, true);
         let _ = w.inbox.send(Msg::Module { url: url.into(), result });
@@ -747,7 +766,7 @@ pub fn module_arrived(vm: &mut Vm, url: String, result: Loaded) {
                     for n in names {
                         let w = world(vm);
                         if let Some(u) = module_url(w, &n, &url) {
-                            request_module(w, &u);
+                            request_module(w, &u, false);
                             vm.modules[id as usize].requests.insert(n, u.clone());
                             needs.push(u);
                         }
@@ -831,6 +850,6 @@ pub fn import(vm: &mut Vm, name: String, from: Option<u32>, promise: Obj) {
             }
         }
     } else {
-        request_module(w, &url);
+        request_module(w, &url, false);
     }
 }

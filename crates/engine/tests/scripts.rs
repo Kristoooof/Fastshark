@@ -166,6 +166,11 @@ fn usual() {
 }
 
 #[test]
+fn policy() {
+    compare("policy");
+}
+
+#[test]
 fn filled() {
     compare("filled");
 }

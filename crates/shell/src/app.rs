@@ -597,6 +597,7 @@ impl App {
             status: document.status,
             content_type: document.content_type.clone(),
             body: document.body.clone(),
+            rules: document.rules.clone(),
             viewport,
             scale,
             visible,

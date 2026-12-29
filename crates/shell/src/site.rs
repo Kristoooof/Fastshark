@@ -305,7 +305,8 @@ impl net::Remote for Outside {
                 content_type,
                 body: body.0,
                 fresh_for,
-                framing: Default::default(),
+                framing: String::new(),
+                rules: Default::default(),
                 apart: false,
             }),
             Answer::Failed(why) => Err(why.into()),
@@ -894,7 +895,13 @@ impl Site {
                 let work = move || {
                     let page = engine.services.open(&engine, &url).map(|f| {
                         let r = services::document(&url, f);
-                        Served { url: r.url, status: r.status, content_type: r.content_type, body: Blob(r.body) }
+                        Served {
+                            url: r.url,
+                            status: r.status,
+                            content_type: r.content_type,
+                            body: Blob(r.body),
+                            rules: r.rules,
+                        }
                     });
                     client.send(&ToBrowser::Served { id, page });
                 };
@@ -951,7 +958,8 @@ impl Site {
             content_type: o.content_type.clone(),
             body: Arc::try_unwrap(body).unwrap_or_else(|b| Blob::clone(&b)).0,
             fresh_for: Duration::ZERO,
-            framing: Default::default(),
+            framing: String::new(),
+            rules: std::mem::take(&mut o.rules),
             apart: false,
         };
         let url = o.url.clone();
@@ -1289,16 +1297,19 @@ impl Site {
                 number,
                 load,
                 match news {
-                    Framed::Here { url, posted, status, content_type, body } => inner::Answer::Here(Response {
-                        url,
-                        posted,
-                        status,
-                        content_type,
-                        body: Arc::try_unwrap(body).unwrap_or_else(|b| Blob::clone(&b)).0,
-                        fresh_for: Duration::ZERO,
-                        framing: Default::default(),
-                        apart: false,
-                    }),
+                    Framed::Here { url, posted, status, content_type, body, rules } => {
+                        inner::Answer::Here(Box::new(Response {
+                            url,
+                            posted,
+                            status,
+                            content_type,
+                            body: Arc::try_unwrap(body).unwrap_or_else(|b| Blob::clone(&b)).0,
+                            fresh_for: Duration::ZERO,
+                            framing: String::new(),
+                            rules,
+                            apart: false,
+                        }))
+                    }
                     Framed::There(id) => inner::Answer::There(id),
                     Framed::Loaded => inner::Answer::Loaded,
                     Framed::Failed => inner::Answer::Failed,

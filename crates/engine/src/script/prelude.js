@@ -63,7 +63,7 @@ constants(Event, { NONE: 0, CAPTURING_PHASE: 1, AT_TARGET: 2, BUBBLING_PHASE: 3 
 
 // Classes of things that only the browser makes, with some fields to read.
 const sealed = (name, fields, Base) => {
-  const c = Base ? class extends Base {} : class { constructor(k = undefined, v) { if (k !== S) illegal(); hidden(this, S, v); } };
+  const c = Base ? class extends Base {} : class { constructor(k = undefined, v) { if (k !== S) illegal(new.target); hidden(this, S, v); } };
   Object.defineProperty(c, 'name', { value: name });
   for (const k of fields.split(' ')) if (k) getters(c.prototype, { [k]() { return this[S][k]; } });
   tagged(c, name); define(name, c);
@@ -317,6 +317,7 @@ const dispatch = (target, e, trusted, way) => {
 
 // `onclick` and the like, set by a script or written into the page.
 const compiled = (o, name, source) => cached(o, name + '\0' + source, () => {
+  if (!$.mayRun(0, source, $.isNode(o) ? o : null)) return null;
   try {
     const args = name === 'onerror' && o === window ? 'event,source,lineno,colno,error' : 'event';
     const f = new Function('form', `with(document)with(form||{})with(this){return function ${name}(${args}){${source}\n}}`);
@@ -2606,7 +2607,7 @@ class Location {
 }
 const ancestors = () => { const l = above ? [...above[0].location.ancestorOrigins] : around.filter((_, i) => i % 2); if (above) l.unshift(above[0].origin); return l; };
 const go = (u, replace) => { const p = $.url(String(u), doc.baseURI); if (!p) throw new DOMException(`Failed to navigate: '${u}' is not a valid URL.`, 'SyntaxError'); if (p[2] === 'javascript:') return runUrl(p[0]); goTo({ url: p[0], replace: !!replace }); };
-const runUrl = u => { try { (0, eval)(decodeURIComponent(u.slice(11))); } catch (x) { report(x); } };
+const runUrl = u => { if (!$.mayRun(1, u, null)) return; try { (0, eval)(decodeURIComponent(u.slice(11))); } catch (x) { report(x); } };
 PARTS.forEach((part, i) => /^(username|password)$/.test(part) || accessor(Location.prototype, part, () => $.url($.address())[i], part === 'origin' ? undefined : v => { const u = part === 'href' ? v : $.setUrl($.address(), part, String(v)); if (u && (part !== 'hash' || u !== $.address())) go(u); }));
 const location = Object.create(Location.prototype);
 {
@@ -3512,7 +3513,7 @@ const fetch = async (input, o) => {
     const id = $.request(f.url, f.method, Headers.all(f.headers).flat(), b, f.credentials, f.mode === 'cors', false, f.mode === 'same-origin' || f.mode === 'navigate', (kind, status, text, url, redirected, headers, how) => {
       if (kind === 'data') { told.size += status.byteLength; a.data(status); }
       else if (kind === 'end') { over(); if (a) a.end(); }
-      else if (kind === 'error') { over(); const e = new TypeError(a ? 'network error' : `Failed to fetch: ${status}`); if (a) a.fail(e); else no(e); }
+      else if (kind === 'error') { over(); const e = new TypeError(a ? 'network error' : 'Failed to fetch'); if (!a) $.log('error', `${f.url}: ${status}`); if (a) a.fail(e); else no(e); }
       else {
         const h = new Headers(); for (let i = 0; i < headers.length; i += 2) h.append(headers[i], headers[i + 1]);
         told.first = now(); told.status = status; told.encoded = +h.get('content-length') || 0; told.timing = h.get('server-timing') || '';
@@ -3823,7 +3824,7 @@ const monitor = () => $.screen() || [$.viewport()[0], $.viewport()[1] + 80], inF
 const screen = {}; getters(screen, { width: () => monitor()[0], height: () => monitor()[1], availWidth: () => monitor()[0], availHeight: () => monitor()[1], availLeft: () => 0, availTop: () => 0 });
 Object.assign(screen, { colorDepth: 24, pixelDepth: 24, orientation: Object.assign(new EventTarget(), { type: 'landscape-primary', angle: 0 }) });
 replaceable('screen', () => screen);
-const call = f => typeof f === 'function' ? f : (f = String(f), () => (0, eval)(f));
+const call = f => typeof f === 'function' ? f : (f = String(f), () => { if ($.mayRun(2, f, null)) (0, eval)(f); });
 define('setTimeout', (f, ms = undefined, ...a) => $.timer(call(f), +ms || 0, false, a));
 define('setInterval', (f, ms = undefined, ...a) => $.timer(call(f), +ms || 0, true, a));
 define('clearTimeout', (id = undefined) => { $.clear(+id); }); define('clearInterval', (id = undefined) => { $.clear(+id); });
@@ -6461,6 +6462,31 @@ const lightKit = () => {
 const lights = onDemand(lightKit, ['Highlight', 'HighlightRegistry']);
 if (!$.worker) getters(CSS, { highlights: () => lights('highlights') });
 
+// ---- What the page has forbidden itself, and other reports ----
+
+if (!$.worker) {
+  const like = (o, names) => { o.prototype.toJSON = { toJSON() { const out = {}; for (const k of names) { const v = this[k]; out[k] = v && typeof v.toJSON === 'function' ? v.toJSON() : v; } return out; } }.toJSON; };
+  const ReportBody = sealed('ReportBody', ''); like(ReportBody, []);
+  const FIELDS = 'documentURL referrer blockedURL effectiveDirective originalPolicy sourceFile sample disposition statusCode lineNumber columnNumber';
+  const CSPViolationReportBody = sealed('CSPViolationReportBody', FIELDS, ReportBody), Report = sealed('Report', 'type url body'); delete window.Report;
+  like(CSPViolationReportBody, FIELDS.split(' ').sort()); like(Report, ['body', 'type', 'url']);
+  const PAST = [], OBSERVERS = new Set(), wants = (o, r) => !o.types || o.types.includes(r.type);
+  const give = (o, r) => { if (!wants(o, r)) return; o.list.push(r); if (o.list.length === 1) $.task(() => { const all = o.list.splice(0); if (all.length) try { o.f.call(o.self, all, o.self); } catch (x) { report(x); } }); };
+  class ReportingObserver {
+    constructor(f, o = undefined) { need(arguments, 1, true); if (typeof f !== 'function') throw new TypeError("Failed to construct 'ReportingObserver': parameter 1 is not of type 'Function'."); const { types, buffered = false } = o || {}; hidden(this, S, { f, types: types === undefined ? null : [...types].map(String), buffered: !!buffered, list: [], self: this }); }
+    observe() { const s = this[S]; if (OBSERVERS.has(s)) return; OBSERVERS.add(s); if (s.buffered) { s.buffered = false; for (const r of PAST) give(s, r); } }
+    disconnect() { OBSERVERS.delete(this[S]); } takeRecords() { return this[S].list.splice(0); }
+  }
+  tagged(ReportingObserver); expose(ReportingObserver);
+  $.violated = (directive, blocked, policy, sample, harmless, node) => {
+    const disposition = harmless ? 'report' : 'enforce', place = doc.URL.split('#')[0];
+    const all = { documentURI: place, referrer: doc.referrer, blockedURI: blocked, violatedDirective: directive, effectiveDirective: directive, originalPolicy: policy, sourceFile: '', sample, disposition, statusCode: 200 };
+    dispatch(node || doc, trust(new window.SecurityPolicyViolationEvent('securitypolicyviolation', { ...all, bubbles: true, composed: true })), true);
+    const r = new Report(S, { type: 'csp-violation', url: place, body: new CSPViolationReportBody(S, { documentURL: place, referrer: doc.referrer, blockedURL: blocked, effectiveDirective: directive, originalPolicy: policy, sourceFile: null, sample, disposition, statusCode: 200, lineNumber: null, columnNumber: null }) });
+    PAST.push(r); if (PAST.length > 100) PAST.shift(); for (const o of OBSERVERS) give(o, r);
+  };
+} else $.violated = (directive, blocked, policy, sample, harmless) => { dispatch(window, trust(new SecurityPolicyViolationEvent('securitypolicyviolation', { documentURI: location.href, blockedURI: blocked, violatedDirective: directive, effectiveDirective: directive, originalPolicy: policy, sample, disposition: harmless ? 'report' : 'enforce', bubbles: true, composed: true })), true); };
+
 // ---- Game controllers ----
 
 if (!$.worker && $.secure) {
@@ -8098,7 +8124,7 @@ if ($.worker) {
     } };
     define('registerProcessor', own.registerProcessor); getters(window, { currentFrame: () => frame, currentTime: () => frame / rate, sampleRate: () => rate, renderQuantumSize: () => 128 });
     Object.setPrototypeOf(window, AudioWorkletGlobalScope.prototype); [WorkletGlobalScope, AudioWorkletGlobalScope, AudioWorkletProcessor].forEach(c => { tagged(c); expose(c); });
-    const load = (0, eval)('u => import(u)'), before = $.received;
+    $.free(); const load = (0, eval)('u => import(u)'), before = $.received;
     $.received = (kind, id, b) => {
       if (kind !== 'me') return before(kind, id, b); const [d] = unpacked(b); if (d.add) { load(d.add).then(() => tell({ n: d.n }), x => { const [, m] = /SyntaxError: (.*)/.exec(x && x.message) || []; tell({ n: d.n, why: m ? ['SyntaxError', m] : /^Failed to fetch/.test(x && x.message) ? ['AbortError', "Unable to load a worklet's module."] : [x && x.name || 'Error', String(x && x.message || x)] }); }); return; }
       making = d.port; try { MADE.set(d.node, { p: new (KNOWN.get(d.make))(d.own), names: LISTED.get(d.make) }); } catch (x) { report(x); tell({ broken: d.node }); } making = null;
@@ -8111,7 +8137,7 @@ if ($.worker) {
     };
   }
   const begin = () => { const all = early; early = null; for (const b of all) $.received($.worker[4] ? 'connect' : 'me', 0, b); };
-  $.importScript = u => { const f = (0, eval)('u => import(u)'); f(u).then(() => { $.moduleBegan(false); begin(); }, x => { $.moduleBegan(true); report(x); begin(); }); };
+  $.importScript = u => { $.free(); const f = (0, eval)('u => import(u)'); f(u).then(() => { $.moduleBegan(false); begin(); }, x => { $.moduleBegan(true); report(x); begin(); }); };
   $.begun = begin;
 }
 })

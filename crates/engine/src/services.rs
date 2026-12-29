@@ -727,7 +727,12 @@ impl Services {
 pub fn document(asked: &Url, f: Fetched) -> Response {
     let content_type = f.headers.iter().find(|h| h.0 == "content-type").map(|h| h.1.clone()).unwrap_or_default();
     let url = if f.url.origin() == asked.origin() { f.url } else { asked.clone() };
-    Response { status: f.status, ..crate::page::made(url, &content_type, f.body) }
+    let rules = |name: &str| {
+        let all = f.headers.iter().filter(|h| h.0 == name).map(|h| &*h.1);
+        all.collect::<Vec<_>>().join(",")
+    };
+    let rules = (rules("content-security-policy"), rules("content-security-policy-report-only"));
+    Response { status: f.status, rules, ..crate::page::made(url, &content_type, f.body) }
 }
 
 fn asked_file(engine: &Engine, name: &str) -> FileAnswer {

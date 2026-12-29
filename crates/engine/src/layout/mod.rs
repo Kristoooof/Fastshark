@@ -1431,9 +1431,10 @@ impl<'a> Ctx<'a> {
                 if is_table { h.max(auto_h) } else { h }
             }
         };
-        if b.center_content && h > auto_h {
+        // Fields do so even with lines that are too high for them.
+        if b.center_content && (h > auto_h || h < auto_h && self.doc.tag(b.node) == Some("input")) {
             // Buttons centre their label vertically.
-            let dy = ((h - auto_h) / 2.0).floor();
+            let dy = ((h - auto_h) / 2.0).trunc();
             inner.children.iter_mut().for_each(|c| c.y += dy);
             if matches!(b.kind, BoxKind::Block(_) | BoxKind::Inline(_)) {
                 inner.pending.iter_mut().for_each(|p| p.y += dy);

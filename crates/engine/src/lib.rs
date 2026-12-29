@@ -29,6 +29,7 @@ pub mod net;
 pub mod pads;
 pub mod page;
 pub mod paint;
+pub mod rules;
 pub mod script;
 pub mod select;
 pub mod services;

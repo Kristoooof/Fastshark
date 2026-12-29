@@ -16,6 +16,7 @@ use crate::frame::{Shown, Surface};
 use crate::image::ImageData;
 use crate::net::Response;
 use crate::page::{self, Navigation, Page};
+use crate::rules::{Asker, What};
 use crate::state::Drawing;
 use fastshark_js::object::{Native, Res};
 use fastshark_js::value::{Obj, Value};
@@ -61,7 +62,7 @@ pub struct Wish {
 #[derive(Clone, Debug)]
 pub enum Answer {
     /// The page has the same origin, so it belongs here.
-    Here(Response),
+    Here(Box<Response>),
     /// It runs elsewhere, under this number.
     There(u64),
     /// It has finished loading there.
@@ -245,8 +246,8 @@ fn begin(vm: &mut Vm, node: NodeId, new: bool) {
         if limits.alone {
             return ask(vm, node, to, Some(text));
         }
-        let (engine, url) = (w.engine.clone(), w.url.clone());
-        return prepare(vm, node, move || page::from_html(&engine, &url, &text), Some("about:srcdoc"));
+        let (engine, url, rules) = (w.engine.clone(), w.url.clone(), w.page.rules.handed_on().into());
+        return prepare(vm, node, move || page::with_rules(&engine, &url, &text, rules), Some("about:srcdoc"));
     }
     let src = address(w, node);
     let known = Url::parse(&src).ok();
@@ -262,6 +263,9 @@ fn begin(vm: &mut Vm, node: NodeId, new: bool) {
         if let Some(Inner::Local(r)) = world(vm).frames.get(&node).map(|f| &f.inner) {
             let code = String::from_utf8_lossy(&crate::net::percent_decode(&src[11..])).into_owned();
             let r = *r;
+            if !world(vm).page.rules.allows_text(What::Script, Asker { place: None, written: true }, &src) {
+                return finished(vm, node);
+            }
             vm.in_realm(r, |vm| {
                 if let Err(e) = vm.enter(|vm| vm.run_script("javascript:", &code)) {
                     vm.enter(|vm| report(vm, e));
@@ -302,12 +306,17 @@ pub fn go(vm: &mut Vm, node: NodeId, to: Navigation) {
         return finished(vm, node);
     }
     let w = world(vm);
+    let who = Asker { place: Some((&w.dom.doc, node)), written: false };
+    if !w.page.rules.allows_for(What::Frame, who, &to.url) {
+        blank(vm, node);
+        return finished(vm, node);
+    }
     if to.url.scheme() == "blob" {
         // Only this page knows the file.
         let Some((kind, bytes)) = w.file(&to.url) else { return finished(vm, node) };
         let r = page::made(to.url.clone(), &kind, bytes);
-        let (engine, url) = (w.engine.clone(), w.url.clone());
-        let text = move || page::open_at(&engine, r, &url);
+        let (engine, url, rules) = (w.engine.clone(), w.url.clone(), w.page.rules.handed_on().into());
+        let text = move || page::open_at(&engine, r, &url, rules);
         return prepare(vm, node, text, None);
     }
     ask(vm, node, to, None);
@@ -316,6 +325,7 @@ pub fn go(vm: &mut Vm, node: NodeId, to: Navigation) {
 /// Asks the browser for the page. Only it knows whose the page is.
 fn ask(vm: &mut Vm, node: NodeId, to: Navigation, text: Option<String>) {
     let w = world(vm);
+    let text = text.map(|t| w.page.rules.to_html() + &t);
     let (load, limits) = (w.id(), w.frame_limits(node));
     let name = w.doc().attr(node, "name").unwrap_or_default().to_string();
     let Some(f) = w.frames.get_mut(&node) else { return };
@@ -332,7 +342,7 @@ fn ask(vm: &mut Vm, node: NodeId, to: Navigation, text: Option<String>) {
         let (engine, sink) = (w.engine.clone(), w.sink.clone());
         return w.background(move |tx| match engine.services.open(&engine, &wish.to.url) {
             Some(f) => {
-                let answer = Answer::Here(crate::services::document(&wish.to.url, f));
+                let answer = Answer::Here(crate::services::document(&wish.to.url, f).into());
                 let _ = tx.send(Msg::Input(Input::Framed(number, load, answer)));
             }
             None => sink(Output::Frame(Box::new(wish))),
@@ -347,7 +357,8 @@ fn ask(vm: &mut Vm, node: NodeId, to: Navigation, text: Option<String>) {
             Some(f) => Some(crate::services::document(&to.url, f)),
             None => page::request(&engine.net, &to).ok().filter(|r| own(&r.url)),
         };
-        let _ = tx.send(Msg::Input(Input::Framed(number, load, answer.map_or(Answer::Failed, Answer::Here))));
+        let _ =
+            tx.send(Msg::Input(Input::Framed(number, load, answer.map_or(Answer::Failed, |r| Answer::Here(r.into())))));
     });
 }
 
@@ -375,7 +386,7 @@ pub fn answered(vm: &mut Vm, number: u64, load: u64, answer: Answer) {
             Answer::Here(r) => {
                 let make = move || {
                     let url = r.url.clone();
-                    page::open(&engine, r).unwrap_or_else(|e| page::error_page(&engine, &url, &e.to_string()))
+                    page::open(&engine, *r).unwrap_or_else(|e| page::error_page(&engine, &url, &e.to_string()))
                 };
                 prepare(vm, node, make, None);
             }
@@ -432,7 +443,7 @@ pub fn arrived(vm: &mut Vm, number: u64, load: u64, page: Arc<Page>, alias: Opti
 /// An empty page, which a script may fill.
 fn blank(vm: &mut Vm, node: NodeId) {
     let w = world(vm);
-    let page = page::from_html(&w.engine, &w.url, "");
+    let page = page::with_rules(&w.engine, &w.url, "", w.page.rules.handed_on().into());
     show(vm, node, page, Some("about:blank"));
 }
 

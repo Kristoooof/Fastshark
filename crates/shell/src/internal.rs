@@ -35,7 +35,15 @@ pub fn downloads_url() -> Url {
 pub fn written(url: &Url, html: String) -> Arrived {
     let content_type = "text/html; charset=utf-8".into();
     let body = Arc::new(Blob(html.into_bytes()));
-    Arrived { url: url.clone(), posted: false, status: 200, content_type, body, apart: false }
+    Arrived {
+        url: url.clone(),
+        posted: false,
+        status: 200,
+        content_type,
+        body,
+        rules: Default::default(),
+        apart: false,
+    }
 }
 
 /// Fetches any address, including the built-in ones. Web pages cannot open
@@ -68,7 +76,15 @@ pub fn fetch(
         let r = page::request_watched(&engine.net, to, &peek)?;
         let body = Arc::new(Blob(r.body));
         let (url, content_type) = (r.url, r.content_type);
-        return Ok(Arrived { url, posted: r.posted, status: r.status, content_type, body, apart: r.apart });
+        return Ok(Arrived {
+            url,
+            posted: r.posted,
+            status: r.status,
+            content_type,
+            body,
+            rules: r.rules,
+            apart: r.apart,
+        });
     }
     let name = url.host_str().unwrap_or_default();
     // The commands do not belong to the address of the page.

@@ -220,6 +220,9 @@ fn new_module(vm: &mut Vm, c: Call) -> Res {
     needs_new(vm, c, "Module")?;
     let v = vm.arg(c, 0);
     let b = bytes(vm, &v, "WebAssembly.Module()")?;
+    if let Some(Err(why)) = vm.guard.map(|g| g(vm, None)) {
+        return Err(vm.error(Proto::WasmCompileError, &format!("WebAssembly.Module(): {why}")));
+    }
     match Module::shared(&b) {
         Ok(m) => vm.new_for(c, Proto::WasmModule, Kind::Wasm(Thing::Module(m))).map(Value::Obj),
         Err(w) => Err(vm.module_error("WebAssembly.Module()", &w)),
