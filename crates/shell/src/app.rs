@@ -174,7 +174,7 @@ struct App {
     /// The screen is kept on.
     awake: bool,
     /// Tabs in the background are frozen after this time.
-    freeze_after: Duration,
+    freeze_after: Option<Duration>,
     /// Tab and document that are being frozen, and since when.
     freezing: Option<(u64, u64, Instant)>,
     /// The picture of the frozen tab that is shown.
@@ -191,7 +191,7 @@ pub fn run(
     settings: Settings,
     profile: Profile,
     urls: Vec<Url>,
-    freeze_after: Duration,
+    freeze_after: Option<Duration>,
     exit_after: Option<f32>,
 ) -> Result<(), String> {
     // Missing system libraries make this panic on Linux instead of returning an error.
@@ -267,11 +267,15 @@ pub fn run(
         tip: None,
         failure: None,
     };
-    let urls = if urls.is_empty() { vec![internal::start_url()] } else { urls };
-    for u in urls {
-        app.open_tab(u.into(), true);
+    if urls.is_empty() && app.profile.prefs().restores && app.profile.has_before() {
+        app.restore();
+    } else {
+        let urls = if urls.is_empty() { vec![internal::start_url()] } else { urls };
+        for u in urls {
+            app.open_tab(u.into(), true);
+        }
+        app.activate(0);
     }
-    app.activate(0);
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     app.save_all();
     app.engine.net.downloads.stop();
@@ -279,6 +283,18 @@ pub fn run(
 }
 
 impl App {
+    /// How long a tab in the background goes on.
+    fn freeze_after(&self) -> Duration {
+        self.freeze_after.unwrap_or_else(|| self.profile.prefs().rest_after())
+    }
+
+    /// The user has seen a page.
+    fn note_visit(&self, url: &Url) {
+        if self.profile.prefs().keeps_history {
+            self.profile.history().add(url, fastshark_engine::time::now());
+        }
+    }
+
     fn save_all(&self) {
         self.profile.save(&self.engine);
         self.profile.save_tabs(self.tabs.iter().filter_map(Tab::url).filter(|u| u.scheme() != "fastshark"));
@@ -345,7 +361,7 @@ impl App {
         let id = self.next();
         let mut tab = Tab::new(id);
         tab.push(to);
-        tab.rest_at = Some(Instant::now() + self.freeze_after);
+        tab.rest_at = Some(Instant::now() + self.freeze_after());
         self.tabs.push(tab);
         let index = self.tabs.len() - 1;
         self.load(index, false);
@@ -369,7 +385,7 @@ impl App {
     }
 
     fn activate(&mut self, index: usize) {
-        let rest = Instant::now() + self.freeze_after;
+        let rest = Instant::now() + self.freeze_after();
         if let Some(t) = self.tabs.get_mut(self.active).filter(|_| index != self.active) {
             t.tell_both(TabInput::Visible(false));
             t.rest_at = Some(rest);
@@ -632,8 +648,9 @@ impl App {
         tab.look = Look { scroll: entry.scroll, ..Look::default() };
         entry.state = 0;
         let start = entry.to.url.as_str() == internal::START;
-        self.profile.history().add(&entry.to.url, fastshark_engine::time::now());
+        let visited = entry.to.url.clone();
         tab.is_here(doc);
+        self.note_visit(&visited);
         if index == self.active {
             (self.pressed, self.since) = (false, Instant::now());
             if !self.address.focused || !start {
@@ -954,8 +971,9 @@ impl App {
                     return;
                 }
                 if !replace {
-                    self.profile.history().add(&url, fastshark_engine::time::now());
+                    self.note_visit(&url);
                 }
+                let tab = &mut self.tabs[index];
                 let to = Navigation { url, ..tab.history[tab.position].to.clone() };
                 tab.same_page(to, state, replace, saved);
                 tab.tell(TabInput::HistoryLength(tab.history.len()));
@@ -1952,6 +1970,7 @@ impl App {
                 "d" => self.toggle_bookmark(),
                 "j" => self.open_tab(internal::downloads_url().into(), true),
                 "h" => self.open_tab(internal::history_url().into(), true),
+                "," => self.open_tab(internal::settings_url().into(), true),
                 "t" => self.open_tab(internal::start_url().into(), true),
                 "w" => self.close_tab(self.active, event_loop),
                 "l" => {
@@ -2061,11 +2080,12 @@ impl App {
         if self.suggestion_key(&e.logical_key) {
             return self.look_again();
         }
+        let prefs = self.profile.prefs();
         if let Some(a) = self.bar() {
             match &e.logical_key {
                 Key::Named(NamedKey::Enter) if searching => return self.find_step(if shift { -1 } else { 1 }),
                 Key::Named(NamedKey::Enter) => {
-                    let url = internal::address_to_url(&a.text);
+                    let url = internal::address_to_url(&a.text, &prefs);
                     a.focused = false;
                     return self.navigate(url.into());
                 }
@@ -2158,7 +2178,7 @@ impl App {
 
     /// Asks this tab again later: something is playing there, for example.
     fn not_yet(&mut self, id: u64) {
-        let at = Instant::now() + self.freeze_after / 5;
+        let at = Instant::now() + self.freeze_after() / 5;
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id && t.rest_at.is_some()) {
             t.rest_at = Some(at);
         }

@@ -9,8 +9,6 @@ use fastshark_engine::state::State;
 use fastshark_engine::{Url, avif, dom::Document};
 use std::time::Duration;
 
-/// A tab in the background is frozen after this time.
-pub const AFTER: Duration = Duration::from_secs(600);
 /// A page that does not say how it looks in this time is left alone.
 pub const PATIENCE: Duration = Duration::from_secs(10);
 /// Larger pictures are made smaller; nobody can tell at this quality.

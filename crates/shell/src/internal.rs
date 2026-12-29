@@ -1,6 +1,7 @@
 //! Built-in pages and address bar parsing.
 
 use crate::os;
+use crate::prefs::{ENGINES, Prefs, RESTS};
 use crate::profile::Profile;
 use crate::sites::{Site, Sites};
 use crate::tab::Arrived;
@@ -16,6 +17,10 @@ pub const START: &str = "fastshark://start";
 
 pub fn start_url() -> Url {
     Url::parse(START).expect("constant address")
+}
+
+pub fn settings_url() -> Url {
+    Url::parse("fastshark://settings").expect("constant address")
 }
 
 pub fn history_url() -> Url {
@@ -128,6 +133,17 @@ pub fn fetch(
             }
             profile.save(engine);
             history_page(profile, &query)
+        }
+        "settings" => {
+            let (mut p, mut is_new) = (profile.prefs(), false);
+            for (k, v) in commands {
+                p.set(&k, &v);
+                is_new = true;
+            }
+            if is_new {
+                profile.set_prefs(p)?;
+            }
+            settings_page(&p, is_new)
         }
         "memory" => memory_page(sites),
         "video" => format!(
@@ -289,6 +305,61 @@ fn history_page(profile: &Profile, query: &str) -> String {
     out
 }
 
+fn settings_page(p: &Prefs, is_saved: bool) -> String {
+    let choice = |name: &str, all: &[(String, String)], now: &str| {
+        let mut out = format!("<select name={name} id={name}>");
+        for (value, text) in all {
+            let mark = if value == now { " selected" } else { "" };
+            let _ = write!(out, "<option value=\"{value}\"{mark}>{text}");
+        }
+        out + "</select>"
+    };
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+    let yes = |b: bool| if b { "igen" } else { "nem" };
+    let engines: Vec<_> = ENGINES.iter().map(|e| pair(e.0, e.1)).collect();
+    let time = |m: &u32| match m {
+        0 => "soha".into(),
+        120 => "2 óra után".into(),
+        m => format!("{m} perc után"),
+    };
+    let rests: Vec<_> = RESTS.iter().map(|m| (m.to_string(), time(m))).collect();
+    let rows = [
+        ("search", "Kereső", "Ezzel keres a címsor.", choice("search", &engines, ENGINES[p.search].0)),
+        (
+            "restores",
+            "Induláskor",
+            "Mivel kezdjen a böngésző.",
+            choice("restores", &[pair("nem", "új lap"), pair("igen", "a legutóbbi lapok")], yes(p.restores)),
+        ),
+        (
+            "rest",
+            "Háttérben lévő lapok lefagyasztása",
+            "A lefagyasztott lap nem fogyaszt memóriát, egy kattintásra visszajön.",
+            choice("rest", &rests, &p.rest.to_string()),
+        ),
+        (
+            "history",
+            "Előzmények megjegyzése",
+            "Csak a gépeden tárolja, a címsor ezekből ajánl.",
+            choice("history", &[pair("igen", "igen"), pair("nem", "nem")], yes(p.keeps_history)),
+        ),
+    ];
+    let mut out = format!(
+        "{LIST_STYLE}<style>select,button{{font:inherit;padding:6px 10px;border:1px solid #c3ced4;border-radius:6px;\
+         background:#fff;color:inherit}}button{{background:#00658a;border-color:#00658a;color:#fff;padding:8px 22px;\
+         margin-top:20px}}small{{color:#54666f}}label{{cursor:pointer}}</style>\
+         <title>Beállítások</title><h1>Beállítások</h1><form><table>"
+    );
+    for (name, title, more, field) in rows {
+        let _ = write!(out, "<tr><td><label for={name}>{title}</label><br><small>{more}</small><td>{field}");
+    }
+    out.push_str("</table><button>Mentés</button>");
+    out.push_str(if is_saved { " <span style='margin-left:12px'>Elmentve.</span>" } else { "" });
+    out + "</form><h2>További oldalak</h2><p><a href=\"fastshark://history\">Előzmények</a> · \
+           <a href=\"fastshark://data\">Webhelyek adatai</a> · <a href=\"fastshark://downloads\">Letöltések</a> · \
+           <a href=\"fastshark://memory\">Memória</a> · <a href=\"fastshark://video\">Videó</a></p>"
+}
+
 fn data_page(engine: &Engine) -> String {
     let mut out = format!("{LIST_STYLE}<title>Webhelyek adatai</title><h1>Webhelyek adatai</h1>");
     let sites = engine.net.cookies.sites();
@@ -348,7 +419,7 @@ fn show_in_folder(path: &Path) {
 }
 
 /// Turns what the user typed into an address or a web search.
-pub fn address_to_url(input: &str) -> Url {
+pub fn address_to_url(input: &str, prefs: &Prefs) -> Url {
     let s = input.trim();
     if s.is_empty() {
         return start_url();
@@ -374,10 +445,7 @@ pub fn address_to_url(input: &str) -> Url {
             return u;
         }
     }
-    // This search page works without scripts.
-    let mut u = Url::parse("https://html.duckduckgo.com/html/").expect("constant address");
-    u.query_pairs_mut().append_pair("q", s);
-    u
+    prefs.search_for(s)
 }
 
 fn mb(bytes: usize) -> String {
@@ -471,7 +539,7 @@ mod tests {
 
     #[test]
     fn addresses() {
-        let a = |s: &str| address_to_url(s).to_string();
+        let a = |s: &str| address_to_url(s, &Prefs::default()).to_string();
         assert_eq!(a("example.com/x?y"), "https://example.com/x?y");
         assert_eq!(a("localhost:3000"), "http://localhost:3000/");
         assert_eq!(a("http://a.hu"), "http://a.hu/");

@@ -1,6 +1,7 @@
 //! What survives a restart: cookies, bookmarks, history and the disk cache.
 
 use crate::history::History;
+use crate::prefs::Prefs;
 use fastshark_engine::cache::Cache;
 use fastshark_engine::depot::Depot;
 use fastshark_engine::{Engine, Url};
@@ -23,6 +24,7 @@ pub struct Profile {
     lock: Option<fs::File>,
     bookmarks: Mutex<Vec<Bookmark>>,
     history: Mutex<History>,
+    prefs: Mutex<Prefs>,
     /// The tabs of the last time.
     before: Mutex<Vec<Url>>,
     /// What was written about the tabs of this time.
@@ -57,6 +59,7 @@ fn parse_bookmarks(text: &str) -> Vec<Bookmark> {
 const CRASHES: &str = "osszeomlas.txt";
 const TABS: &str = "tabs.txt";
 const HISTORY: &str = "history.txt";
+const PREFS: &str = "settings.txt";
 const MOST_TABS: usize = 200;
 
 impl Profile {
@@ -78,6 +81,7 @@ impl Profile {
         engine.net.downloads.dir = dirs::download_dir().or_else(|| Some(dirs::home_dir()?.join("Downloads")));
         let bookmarks = Mutex::new(parse_bookmarks(&read("bookmarks.txt")));
         let history = Mutex::new(History::load(&read(HISTORY)));
+        let prefs = Mutex::new(Prefs::load(&read(PREFS)));
         let lock = lock.try_lock().is_ok().then_some(lock);
         // Two programs writing to the same files would destroy them.
         if lock.is_some() {
@@ -85,7 +89,7 @@ impl Profile {
         }
         let before = read(TABS).lines().filter_map(|l| Url::parse(l).ok()).take(MOST_TABS).collect();
         let before = Mutex::new(before);
-        Ok(Profile { dir: Some(dir), lock, bookmarks, history, before, tabs: Mutex::default() })
+        Ok(Profile { dir: Some(dir), lock, bookmarks, history, prefs, before, tabs: Mutex::default() })
     }
 
     /// Keeps the last crashes in a file next to the cookies, so that they can
@@ -146,6 +150,16 @@ impl Profile {
 
     pub fn history(&self) -> MutexGuard<'_, History> {
         self.history.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn prefs(&self) -> Prefs {
+        *self.prefs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set_prefs(&self, p: Prefs) -> Result<(), String> {
+        *self.prefs.lock().unwrap_or_else(PoisonError::into_inner) = p;
+        let Some(dir) = &self.dir else { return Ok(()) };
+        write(&dir.join(PREFS), &p.to_text()).map_err(|e| format!("A beállítások mentése nem sikerült: {e}"))
     }
 
     pub fn bookmarks(&self) -> MutexGuard<'_, Vec<Bookmark>> {

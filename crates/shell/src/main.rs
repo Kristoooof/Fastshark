@@ -17,6 +17,7 @@ mod internal;
 mod menu;
 mod os;
 mod picker;
+mod prefs;
 mod profile;
 mod proto;
 mod shared;
@@ -160,7 +161,7 @@ fn run() -> Result<(), String> {
     let mut engine = Engine::new(IMAGE_BUDGET);
     engine.net.language = sys_locale::get_locale().map(|l| accept_language(&l));
     engine.speech = os::speech();
-    let urls: Vec<Url> = args.urls.iter().map(|u| internal::address_to_url(u)).collect();
+    let urls: Vec<Url> = args.urls.iter().map(|u| internal::address_to_url(u, &Default::default())).collect();
     let page = headless::Options {
         width: args.width.unwrap_or(1280.0),
         height: args.height.unwrap_or(800.0),
@@ -196,7 +197,7 @@ fn run() -> Result<(), String> {
         Default::default()
     });
     let settings = sites::Settings { isolate: args.isolate, console: false, patient: false };
-    let freeze_after = args.freeze_after.map_or(freeze::AFTER, Duration::from_secs_f32);
+    let freeze_after = args.freeze_after.map(Duration::from_secs_f32);
     app::run(engine, settings, profile, urls, freeze_after, args.exit_after)
 }
 
