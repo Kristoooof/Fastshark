@@ -954,8 +954,15 @@ pub fn layout_again(
     before: Option<(&Kept, &HashSet<NodeId>)>,
 ) -> (Layout, Kept) {
     let kept = before.map_or_else(HashMap::default, |b| b.0.boxes.take());
-    let builder =
-        boxes::Builder { doc, styles, resources, viewport, boxes: RefCell::new(kept), stale: before.map(|b| b.1) };
+    let builder = boxes::Builder {
+        doc,
+        styles,
+        resources,
+        text,
+        viewport,
+        boxes: RefCell::new(kept),
+        stale: before.map(|b| b.1),
+    };
     let root = builder.root();
     let boxes = builder.boxes;
     let ctx = Ctx {
@@ -1427,6 +1434,21 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Boxes in a drawing, which move and grow with it.
+    fn island(&self, b: &'a BoxNode, i: &crate::svg::Island, at: (f32, f32), (w, h): (f32, f32)) -> Child {
+        let space =
+            Space { forced_w: Some(i.size.0), forced_h: Some(i.size.1), ..Space::new(i.size.0, Some(i.size.1)) };
+        let inner = self.layout(b, space);
+        let k = (w / i.view.0).min(h / i.view.1);
+        let room = ((w - i.view.0 * k) / 2.0, (h - i.view.1 * k) / 2.0);
+        let t = i.place.post_scale(k, k).post_translate(room.0, room.1);
+        let mut s = ComputedStyle::initial().child();
+        s.transform = Some(Arc::new(effects::Transform::fixed([t.sx, t.ky, t.kx, t.sy, t.tx, t.ty])));
+        let kids = vec![Child { x: 0.0, y: 0.0, frag: inner.frag }];
+        let frag = Fragment::new(b.node, &Arc::new(s), i.size.0, i.size.1, FragmentKind::Box, kids);
+        Child { x: at.0, y: at.1, frag: Arc::new(frag) }
+    }
+
     /// Images and other content with a natural size.
     fn replaced(&self, b: &'a BoxNode, natural: (f32, f32), space: Space, e: &Edges) -> Out<'a> {
         let s = &b.style;
@@ -1468,7 +1490,9 @@ impl<'a> Ctx<'a> {
             BoxKind::Image { data: Some(i), .. } => FragmentKind::Image(i.clone(), [e.left(), e.top(), cw, ch]),
             _ => FragmentKind::Box,
         };
-        let frag = Fragment::new(b.node, s, cw + e.horizontal(), ch + e.vertical(), kind, Vec::new());
+        let islands = b.islands.iter().flat_map(|l| l.iter());
+        let islands = islands.map(|(inner, i)| self.island(inner, i, (e.left(), e.top()), (cw, ch))).collect();
+        let frag = Fragment::new(b.node, s, cw + e.horizontal(), ch + e.vertical(), kind, islands);
         Out {
             frag: Arc::new(frag),
             top: Margin::new(e.margin[0]),

@@ -12,6 +12,8 @@ use crate::style::{ComputedStyle, StyleTree};
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
 
+pub type Islands = Vec<(Arc<BoxNode>, crate::svg::Island)>;
+
 pub struct BoxNode {
     pub node: NodeId,
     pub style: Arc<ComputedStyle>,
@@ -28,6 +30,8 @@ pub struct BoxNode {
     pub caret: Option<Edited>,
     /// How wide a field is that does not say so, whatever it contains.
     pub natural: Option<f32>,
+    /// Ordinary boxes in a drawing.
+    pub islands: Option<Box<Islands>>,
 }
 
 pub enum BoxKind {
@@ -114,6 +118,7 @@ impl BoxNode {
             has_floats: false,
             caret: None,
             natural: None,
+            islands: None,
         }
     }
 
@@ -143,6 +148,7 @@ pub struct Builder<'a> {
     pub doc: &'a Document,
     pub styles: &'a StyleTree,
     pub resources: &'a Resources<'a>,
+    pub text: &'a dyn crate::text::TextBackend,
     pub viewport: crate::Viewport,
     /// Boxes of the last layout. Those of elements in `stale`, or with one of
     /// those inside, are wrong now.
@@ -313,12 +319,18 @@ impl Builder<'_> {
                     let moves = |n: NodeId| self.styles.get(n).is_some_and(|s| s.motion.is_some());
                     let moves = moves(id) || self.doc.descendants(id).any(moves);
                     v.get(
-                        crate::svg::serialize(self.doc, self.styles, self.resources, id, size),
+                        crate::svg::serialize(self.doc, self.styles, self.resources, self.text, id, size),
                         moves,
                         view.len() != 4,
                     )
                 });
-                BoxNode::new(id, style, BoxKind::Image { data, natural })
+                let mut b = BoxNode::new(id, style, BoxKind::Image { data, natural });
+                let islands = crate::svg::islands(self.doc, self.styles, id, natural).into_iter().filter_map(|i| {
+                    let s = self.styles.get(i.node)?;
+                    Some((self.element(i.node, s, Display::Block), i))
+                });
+                b.islands = Some(islands.collect::<Vec<_>>()).filter(|l| !l.is_empty()).map(Box::new);
+                b
             }
             "canvas" => {
                 let (w, h) = super::canvas_size(self.doc, id);

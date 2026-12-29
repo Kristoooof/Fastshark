@@ -198,6 +198,16 @@ impl Shape {
 }
 
 /// The steps of an SVG path as `[number, arguments…]` one after the other.
+/// How many numbers belong to a step.
+pub fn arguments(op: u32) -> usize {
+    match op {
+        op::MOVE | op::LINE => 2,
+        op::QUAD => 4,
+        op::CUBIC => 6,
+        _ => 0,
+    }
+}
+
 pub fn svg_path(text: &str) -> Vec<f64> {
     use svgtypes::SimplePathSegment as S;
     let mut out = Vec::new();

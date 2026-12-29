@@ -9,6 +9,7 @@ use crate::css::words::Word;
 use crate::fast::HashMap;
 use crate::style::ComputedStyle;
 use fontdb::{Database, FaceInfo, Family, Language, Query, Stretch, Style as FaceStyle, Weight};
+use resvg::tiny_skia::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard, Weak};
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
@@ -63,6 +64,23 @@ pub trait TextBackend {
     }
 
     fn metrics(&self, style: &ComputedStyle) -> Metrics;
+
+    /// The shape of a letter, its origin at zero.
+    fn outline(&self, _font: u16, _glyph: u16, _size: f32) -> Option<Path> {
+        None
+    }
+}
+
+/// For whom there is nothing to read.
+pub struct NoText;
+
+impl TextBackend for NoText {
+    fn shape(&self, text: &str, style: &ComputedStyle) -> Arc<Shaped> {
+        Arc::new(Shaped { text: text.into(), glyphs: Box::default(), width: 0.0, size: style.font_size })
+    }
+    fn metrics(&self, _: &ComputedStyle) -> Metrics {
+        Metrics { ascent: 0.0, descent: 0.0, line_gap: 0.0, x_height: 0.0, underline_offset: 0.0, underline_size: 0.0 }
+    }
 }
 
 #[derive(Debug)]
@@ -226,6 +244,9 @@ impl TextBackend for PageFonts<'_> {
     }
     fn fonts(&self) -> u64 {
         self.set.map_or(0, |s| s.id)
+    }
+    fn outline(&self, font: u16, glyph: u16, size: f32) -> Option<Path> {
+        self.context.outline(font, glyph, size, false)?.finish()
     }
     fn metrics(&self, style: &ComputedStyle) -> Metrics {
         let mut i = self.context.lock();
@@ -651,6 +672,10 @@ impl FontContext {
 }
 
 impl TextBackend for FontContext {
+    fn outline(&self, font: u16, glyph: u16, size: f32) -> Option<Path> {
+        self.outline(font, glyph, size, false)?.finish()
+    }
+
     fn shape(&self, text: &str, style: &ComputedStyle) -> Arc<Shaped> {
         self.lock().shape_cached(text, style, None)
     }

@@ -63,9 +63,21 @@ pub struct Transform {
     rotate: Option<Op>,
     scale: Option<Op>,
     origin: (Lp, Lp, Lp),
+    has_origin: bool,
 }
 
 impl Transform {
+    /// This matrix, seen from the corner.
+    pub fn fixed(m: [f32; 6]) -> Transform {
+        let origin = (Lp::ZERO, Lp::ZERO, Lp::ZERO);
+        Transform { list: vec![Op::Matrix(affine(m))], origin, has_origin: true, ..Default::default() }
+    }
+
+    /// Whether anybody has said where it is.
+    pub fn has_origin(&self) -> bool {
+        self.has_origin
+    }
+
     pub fn origin(&self) -> &(Lp, Lp, Lp) {
         &self.origin
     }
@@ -108,6 +120,7 @@ impl Default for Transform {
             rotate: None,
             scale: None,
             origin: (half.clone(), half, Lp::ZERO),
+            has_origin: false,
         }
     }
 }
@@ -162,7 +175,7 @@ pub fn shows_back(m: &Space) -> bool {
         2 => [0, 1, 3],
         _ => [0, 1, 2],
     };
-    let sign = |c: usize| if c % 2 == 0 { 1.0 } else { -1.0 };
+    let sign = |c: usize| if c.is_multiple_of(2) { 1.0 } else { -1.0 };
     let all: f64 = (0..4).map(|c| sign(c) * f64::from(m[c * 4]) * of3([1, 2, 3], other(c))).sum();
     of3([0, 1, 3], [0, 1, 3]) * all < 0.0
 }
@@ -286,7 +299,10 @@ impl Transform {
             TransformPart::Translate(o) => self.translate = one(o),
             TransformPart::Rotate(o) => self.rotate = one(o),
             TransformPart::Scale(o) => self.scale = one(o),
-            TransformPart::Origin(x, y, z) => self.origin = (x.compute(u), y.compute(u), z.compute(u)),
+            TransformPart::Origin(x, y, z) => {
+                self.origin = (x.compute(u), y.compute(u), z.compute(u));
+                self.has_origin = true;
+            }
         }
     }
 
@@ -359,6 +375,7 @@ impl Transform {
             _ => {
                 let (p, q) = (&a.origin, &b.origin);
                 self.origin = (len(&p.0, &q.0), len(&p.1, &q.1), len(&p.2, &q.2));
+                self.has_origin = a.has_origin || b.has_origin;
             }
         }
         Some(self)

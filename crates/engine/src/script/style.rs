@@ -555,7 +555,7 @@ fn shadow(s: &Shadow, own: Color) -> String {
     all.join(" ")
 }
 
-fn filter(f: &Filter, own: Color) -> String {
+pub fn filter(f: &Filter, own: Color) -> String {
     match f {
         Filter::Blur(v) => format!("blur({})", px(*v)),
         Filter::Brightness(v) => format!("brightness({})", number(*v)),

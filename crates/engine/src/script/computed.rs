@@ -126,6 +126,7 @@ fn parts(s: &ComputedStyle, name: &str, get: &mut dyn FnMut(&str) -> String) -> 
             v.push(get("font-family"));
             v.join(" ")
         }
+        "marker" => alike(&["marker-start", "marker-mid", "marker-end"], get),
         "grid-row" => lines(&all(&["grid-row-start", "grid-row-end"])),
         "grid-column" => lines(&all(&["grid-column-start", "grid-column-end"])),
         "grid-area" => lines(&all(&["grid-row-start", "grid-column-start", "grid-row-end", "grid-column-end"])),
@@ -537,6 +538,17 @@ fn drawing(s: &ComputedStyle, name: &str) -> Option<String> {
         "stroke-miterlimit" => "4",
         "stroke-opacity" | "fill-opacity" | "stop-opacity" => "1",
         "fill-rule" | "clip-rule" => "nonzero",
+        "flood-color" => "rgb(0, 0, 0)",
+        "lighting-color" => "rgb(255, 255, 255)",
+        "flood-opacity" => "1",
+        "marker-start" | "marker-mid" | "marker-end" => "none",
+        "shape-rendering" => "auto",
+        "color-interpolation" => "srgb",
+        "color-interpolation-filters" => "linearrgb",
+        "mask-type" => "luminance",
+        "cx" | "cy" | "r" | "x" | "y" => "0px",
+        "rx" | "ry" => "auto",
+        "d" => "none",
         _ => return None,
     };
     let find = |l: &Option<std::sync::Arc<crate::svg::Props>>| {
@@ -547,12 +559,13 @@ fn drawing(s: &ComputedStyle, name: &str) -> Option<String> {
         return Some(color(s.color));
     }
     let v = crate::css::syntax::parse_values(&raw);
-    if let ([one], "fill" | "stroke" | "stop-color") = (&v[..], name)
+    if let ([one], "fill" | "stroke" | "stop-color" | "flood-color" | "lighting-color") = (&v[..], name)
         && let Some(c) = crate::css::color::parse(one)
     {
         return Some(color(c.unwrap_or(s.color)));
     }
-    let is_length = matches!(name, "stroke-width" | "stroke-dashoffset") && raw.parse::<f32>().is_ok();
+    let is_length = matches!(name, "stroke-width" | "stroke-dashoffset" | "cx" | "cy" | "r" | "x" | "y" | "rx" | "ry")
+        && raw.parse::<f32>().is_ok();
     Some(if is_length { raw + "px" } else { raw })
 }
 

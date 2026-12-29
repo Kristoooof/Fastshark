@@ -71,6 +71,13 @@ words! {
     StrokeColor = "-webkit-text-stroke-color", true, "currentcolor", Tint;
     Secret = "-webkit-text-security", true, "none", Of("none disc circle square");
     PaintOrder = "paint-order", true, "normal", Is(paint_order);
+    // For the letters of drawings.
+    TextAnchor = "text-anchor", true, "start", Of("start middle end");
+    Baseline = "dominant-baseline", true, "auto", Of("auto text-bottom alphabetic ideographic middle central mathematical hanging text-top text-before-edge text-after-edge");
+    BaselineOwn = "alignment-baseline", false, "auto", Of("auto baseline text-bottom alphabetic ideographic middle central mathematical text-top before-edge after-edge hanging text-before-edge text-after-edge");
+    BaselineShift = "baseline-shift", false, "0px", Is(shift);
+    VectorEffect = "vector-effect", false, "none", Of("none non-scaling-stroke");
+    TransformBox = "transform-box", false, "view-box", Of("view-box fill-box border-box content-box stroke-box");
     ListName = "-list-name-", true, "none", Is(|_| None);
     Quotes = "quotes", true, "auto", Is(quotes);
     Caret = "caret-color", true, "auto", Is(caret);
@@ -428,6 +435,16 @@ fn place(w: &[&Cv]) -> Option<String> {
     };
     let (x, y) = super::background::position(w)?;
     Some(format!("{} {}", one(&x)?, one(&y)?))
+}
+
+fn shift(w: &[&Cv]) -> Option<String> {
+    match w {
+        [c] if c.is("sub") || c.is("super") => alone(w, &["sub", "super"]).map(Into::into),
+        [Cv::Percent(p)] => Some(format!("{p}%")),
+        [Cv::Dim(n, u)] if matches!(u.as_str(), "px" | "em" | "ex" | "pt") => Some(format!("{n}{u}")),
+        [c] => number(c).map(|n| format!("{n}px")),
+        _ => None,
+    }
 }
 
 fn echo(w: &[&Cv]) -> Option<String> {

@@ -1804,6 +1804,9 @@ impl Pass<'_> {
         let blurs = s.filter.iter().flat_map(|l| l.iter()).map(|f| if let Filter::Blur(b) = f { *b } else { 0.0 });
         let sharp = s.clip_path.is_some() || masks_content(f);
         let z = if sharp { 1.0 } else { (blurs.fold(0.0, f32::max) * k / 4.0).floor().max(1.0) };
+        // What is enlarged is painted that large at once, to be sharp.
+        let grown = matrix.map_or(1.0, |m| m[0].hypot(m[1]).max(m[2].hypot(m[3])) / m[8].abs().max(1e-3));
+        let z = if z == 1.0 && grown > 1.05 && f.w * f.h < 4e6 { 1.0 / grown.min(4.0) } else { z };
         let k = k / z;
         // The part of the page this box covers before being transformed.
         let glow = (s.filter_reach() * k).ceil().px() + 1;

@@ -1175,7 +1175,10 @@ impl Page {
                 l.font_set = Some(FontSet::new(fonts.collect()));
                 l.version += 1;
             } else if let Wanted::Image(source) = what {
-                let build = |body, ()| ImageData::new(body).ok_or_else(|| "ismeretlen képformátum".to_string().into());
+                let build = |body, ()| {
+                    let body = crate::svg::with_letters(body, &engine.fonts);
+                    ImageData::new(body).ok_or_else(|| "ismeretlen képformátum".to_string().into())
+                };
                 let image = self.site.images.get(url.as_str(), counters, fetch(Kind::Image), build);
                 self.site.loaded(&self.url, url, "img", start, got.get());
                 let mut l = lock(&self.loaded);

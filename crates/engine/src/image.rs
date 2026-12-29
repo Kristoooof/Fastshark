@@ -248,7 +248,7 @@ impl ImageData {
 
     fn decode(&self, w: u32, h: u32, scale: f32) -> Option<Bitmap> {
         if self.vector {
-            return draw_svg(&self.bytes, w, h, self.free.then_some(scale));
+            return draw_svg(&self.bytes, w, h, self.free, scale);
         }
         Some(finished(self.straight()?, w, h))
     }
@@ -347,7 +347,7 @@ fn parse_svg(bytes: &[u8]) -> Option<usvg::Tree> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(parse)).ok()?
 }
 
-fn svg_size(bytes: &[u8]) -> Option<(f32, f32)> {
+pub(crate) fn svg_size(bytes: &[u8]) -> Option<(f32, f32)> {
     let s = parse_svg(bytes)?.size();
     Some((s.width(), s.height()))
 }
@@ -361,8 +361,10 @@ fn resized(bytes: &[u8], w: f32, h: f32) -> Vec<u8> {
     format!("{} width=\"{w}\" height=\"{h}\"{}", &text[..a], &text[end..]).into_bytes()
 }
 
-/// `scale`: how large one of its units is, if that does not depend on the size.
-fn draw_svg(bytes: &[u8], w: u32, h: u32, scale: Option<f32>) -> Option<Bitmap> {
+/// `free`: one of its units is as large as one of the page, which has `dots`
+/// pixels. Otherwise that follows from the size.
+fn draw_svg(bytes: &[u8], w: u32, h: u32, free: bool, dots: f32) -> Option<Bitmap> {
+    let scale = free.then_some(dots);
     let sized;
     let bytes = match scale {
         Some(k) => {
@@ -397,6 +399,8 @@ fn draw_svg(bytes: &[u8], w: u32, h: u32, scale: Option<f32>) -> Option<Bitmap> 
         );
         (sx, sy) = (k, k);
     }
+    let steady = crate::svg::with_steady_lines(&String::from_utf8_lossy(bytes), sx.min(sy) / dots.max(1e-6));
+    let tree = steady.and_then(|s| parse_svg(s.as_bytes())).unwrap_or(tree);
     resvg::render(&tree, tiny_skia::Transform::from_row(sx, 0.0, 0.0, sy, offset.0, offset.1), &mut map.as_mut());
     Some(from_pixmap(map))
 }

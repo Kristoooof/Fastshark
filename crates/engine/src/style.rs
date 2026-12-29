@@ -2351,6 +2351,15 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<Property> {
     }
     for (name, value) in doc.attrs(id) {
         match name {
+            // Letters of drawings, where numbers need no unit.
+            "font-size" | "font-family" | "font-weight" | "font-style" | "font-variant" | "letter-spacing"
+            | "word-spacing" | "text-anchor" | "dominant-baseline" | "alignment-baseline" | "baseline-shift"
+            | "text-decoration"
+                if std::iter::successors(Some(id), |n| doc.parent(*n)).any(|n| doc.tag(n) == Some("svg")) =>
+            {
+                let bare = value.trim().parse::<f32>().is_ok() && name != "font-weight";
+                css(name, &if bare { format!("{}px", value.trim()) } else { value.to_string() });
+            }
             "width" | "height"
                 if is_cell
                     || matches!(

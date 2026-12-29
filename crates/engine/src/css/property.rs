@@ -445,7 +445,7 @@ pub enum Property {
     },
     ObjectFit(ObjectFit),
     ObjectPosition(Box<(Calc, Calc)>),
-    /// One of [`crate::svg::PROPERTIES`].
+    /// One that [`crate::svg::property`] knows.
     Svg(&'static str, Arc<str>),
     FontFamily(Arc<str>),
     FontSize(Calc),
@@ -812,7 +812,10 @@ pub fn parse_declaration(name: &str, value: &str) -> Vec<Property> {
         out.push(Property::Unresolved(name.into(), value.into()));
         return out;
     }
-    if let Some(name) = crate::svg::PROPERTIES.iter().find(|p| **p == name) {
+    if name == "marker" {
+        return ["marker-start", "marker-mid", "marker-end"].iter().flat_map(|n| parse_declaration(n, value)).collect();
+    }
+    if let Some(name) = crate::svg::property(name, value) {
         out.extend(crate::svg::value(name, value).map(|v| Property::Svg(name, v)));
         return out;
     }
@@ -1957,7 +1960,8 @@ impl Property {
             Property::ObjectFit(v) => s.object_fit = *v,
             Property::ObjectPosition(p) => s.object_position = (len(&p.0), len(&p.1)),
             Property::Svg(name, v) => {
-                for list in [&mut s.svg, &mut s.svg_own] {
+                let all = crate::svg::is_inherited(name).then_some(&mut s.svg);
+                for list in all.into_iter().chain([&mut s.svg_own]) {
                     let mut props = list.as_deref().cloned().unwrap_or_default();
                     props.retain(|(n, _)| n != name);
                     props.push((name, v.clone()));
