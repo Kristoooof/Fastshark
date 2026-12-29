@@ -2,6 +2,7 @@
 //! other side of the walls, so it believes nothing: packets only go to who has
 //! shown that it wants them.
 
+use super::line::Line;
 use super::stun;
 use crate::fast::HashMap;
 use std::io::ErrorKind;
@@ -20,6 +21,9 @@ pub enum Act {
     Find(String),
     /// Gives a socket a name, for others who shall not see its address.
     Name(u8, String),
+    /// Opens a line to a server that takes packets one after the other, as this
+    /// way, for nets without UDP. The name if it shall be a safe one.
+    Line(u8, SocketAddr, Option<String>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -27,6 +31,8 @@ pub enum News {
     Open(Vec<SocketAddr>),
     Came(u8, SocketAddr, Vec<u8>),
     Found(String, Vec<IpAddr>),
+    /// This line is closed, or could not be opened.
+    Lost(u8),
 }
 
 pub type Tell = Arc<dyn Fn(News) + Send + Sync>;
@@ -52,6 +58,9 @@ const LONGEST: usize = 1500;
 const MAX_STRANGERS: usize = 200;
 /// Questions to strangers in a second.
 const MAX_QUESTIONS: u32 = 100;
+/// Lines open at the same time, and the number of the first one.
+const MAX_LINES: usize = 4;
+pub const LINES: u8 = 128;
 /// Names looked for at the same time.
 const MAX_SEARCHES: usize = 16;
 
@@ -137,6 +146,7 @@ struct Inner {
     gate: Mutex<Gate>,
     over: AtomicBool,
     searches: Mutex<usize>,
+    lines: Mutex<HashMap<u8, Arc<Line>>>,
 }
 
 /// Names that pages have for the sockets in here.
@@ -167,6 +177,7 @@ impl Direct {
             gate: Mutex::default(),
             over: AtomicBool::new(false),
             searches: Mutex::new(0),
+            lines: Mutex::default(),
         };
         Direct { inner: Arc::new(inner) }
     }
@@ -193,6 +204,31 @@ impl Direct {
         *all = Some(sockets);
         drop(all);
         (self.inner.tell)(News::Open(addresses));
+    }
+
+    fn line(&self, i: u8, to: SocketAddr, name: Option<String>) {
+        let inner = self.inner.clone();
+        let (mut lines, tell) = (lock(&inner.lines), inner.tell.clone());
+        if i < LINES || lines.len() >= MAX_LINES || lines.contains_key(&i) || !Gate::is_place(&to) {
+            return tell(News::Lost(i));
+        }
+        let line = Arc::new(Line::new(to));
+        lines.insert(i, line.clone());
+        drop(lines);
+        let work = move || {
+            line.run(name.as_deref(), &mut |b| {
+                if b.len() <= LONGEST && lock(&inner.gate).may_come(to, &b) {
+                    (inner.tell)(News::Came(i, to, b));
+                }
+            });
+            if !inner.over.load(Ordering::Relaxed) {
+                lock(&inner.lines).remove(&i);
+                (inner.tell)(News::Lost(i));
+            }
+        };
+        if std::thread::Builder::new().name("line".into()).stack_size(512 << 10).spawn(work).is_err() {
+            tell(News::Lost(i));
+        }
     }
 
     fn find(&self, name: String) {
@@ -241,6 +277,15 @@ impl Ways for Direct {
     fn act(&self, a: Act) {
         match a {
             Act::Open => self.open(),
+            Act::Line(i, to, name) => self.line(i, to, name),
+            Act::Send(i, to, data) if i >= LINES => {
+                let line = lock(&self.inner.lines).get(&i).cloned();
+                if let Some(l) = line.filter(|l| l.to == to)
+                    && lock(&self.inner.gate).may_go(to, &data, Instant::now())
+                {
+                    l.send(&data);
+                }
+            }
             Act::Send(i, to, data) => {
                 let all = lock(&self.inner.sockets);
                 let Some(s) = all.as_ref().and_then(|l| l.get(usize::from(i))) else { return };
@@ -267,6 +312,7 @@ impl Ways for Direct {
 impl Drop for Direct {
     fn drop(&mut self) {
         self.inner.over.store(true, Ordering::Relaxed);
+        lock(&self.inner.lines).drain().for_each(|(_, l)| l.close());
     }
 }
 

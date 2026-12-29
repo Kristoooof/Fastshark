@@ -911,6 +911,7 @@ impl Ear {
                 let news = match n {
                     News::Open(l) => Path::Open(l),
                     News::Found(n, l) => Path::Found(n, l),
+                    News::Lost(way) => Path::Lost(way),
                     News::Came(way, from, data) => {
                         if site.queued.load(Ordering::Relaxed) > MAX_LATE {
                             return;
@@ -929,6 +930,7 @@ impl Ear {
                 Step::Send(way, to, data) => Act::Send(way, to, data.0),
                 Step::Find(n) => Act::Find(n),
                 Step::Name(way, n) => Act::Name(way, n),
+                Step::Line(way, to, n) => Act::Line(way, to, n),
             });
         }
     }

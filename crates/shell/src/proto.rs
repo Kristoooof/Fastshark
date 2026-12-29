@@ -241,6 +241,7 @@ pub enum Step {
     Send(u8, SocketAddr, Blob),
     Find(String),
     Name(u8, String),
+    Line(u8, SocketAddr, Option<String>),
 }
 wire!(
     enum Step {
@@ -248,6 +249,7 @@ wire!(
         Send(way, to, data),
         Find(n),
         Name(way, n),
+        Line(way, to, n),
     }
 );
 
@@ -257,12 +259,14 @@ pub enum Path {
     Open(Vec<SocketAddr>),
     Came(u8, SocketAddr, Blob),
     Found(String, Vec<IpAddr>),
+    Lost(u8),
 }
 wire!(
     enum Path {
         Open(l),
         Came(way, from, data),
         Found(n, l),
+        Lost(way),
     }
 );
 

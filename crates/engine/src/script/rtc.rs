@@ -114,10 +114,11 @@ fn gather(vm: &mut Vm, c: Call) -> Res {
     let mut helpers = Vec::new();
     for s in vm.array_items(&v).into_iter().take(32) {
         let parts = vm.array_items(&s);
-        let [turn, host, Value::Num(port), user, password, url] = &parts[..] else { continue };
+        let [turn, host, Value::Num(port), user, password, url, line] = &parts[..] else { continue };
         let text = |v: &Value| vm.display(v);
         helpers.push(Helper {
             turn: turn.truthy(),
+            line: if let Value::Bool(safe) = line { Some(*safe) } else { None },
             host: text(host),
             port: *port as u16,
             user: text(user),

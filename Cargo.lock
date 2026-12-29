@@ -1430,6 +1430,7 @@ dependencies = [
  "reqwest",
  "resvg",
  "rustls",
+ "rustls-platform-verifier",
  "rusty_aac",
  "rusty_av1d",
  "rusty_flac",

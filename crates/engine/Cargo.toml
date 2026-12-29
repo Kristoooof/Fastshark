@@ -20,6 +20,7 @@ ravif = { version = "0.13", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls-no-provider", "gzip", "brotli", "system-proxy"] }
 resvg = { version = "0.51", default-features = false, features = ["raster-images"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
 rusty_aac = "2.3"
 rusty_flac = "0.7"
 rusty_mp3 = "1.8"

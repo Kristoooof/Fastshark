@@ -64,6 +64,8 @@ impl Paper {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Helper {
     pub turn: bool,
+    /// Over a line instead of packets, and whether that is a safe one.
+    pub line: Option<bool>,
     pub host: String,
     pub port: u16,
     pub user: String,
@@ -222,6 +224,7 @@ impl Peer {
             places: Vec::new(),
             gather: None,
             relays: Vec::new(),
+            lines: 0,
             asked: HashMap::default(),
             finding: HashMap::default(),
             own: Vec::new(),
@@ -316,6 +319,8 @@ struct Work {
     places: Vec<SocketAddr>,
     gather: Option<Gather>,
     relays: Vec<(Relay, String)>,
+    /// Lines opened so far.
+    lines: u8,
     asked: HashMap<stun::Id, Question>,
     /// Names that somebody looks for, and what for.
     finding: HashMap<String, Vec<Wanted>>,
@@ -523,6 +528,12 @@ impl Work {
                 self.collect(now);
             }
             News::Came(way, from, data) => self.came(way, from, &data, now),
+            News::Lost(way) => {
+                for (_, url) in self.relays.extract_if(.., |r| r.0.way == way).collect::<Vec<_>>() {
+                    self.say(Happened::CandidateFailed { url, code: 701 });
+                }
+                self.is_gathered();
+            }
             News::Found(name, ips) => {
                 for w in self.finding.remove(&name).unwrap_or_default() {
                     match w {
@@ -587,6 +598,18 @@ impl Work {
         g.open = g.open.saturating_sub(1);
         let Some(h) = g.helpers.get(i).cloned() else { return };
         let only_relays = g.only_relays;
+        if let Some(is_safe) = h.line {
+            let ip = ips.iter().find(|ip| self.places.iter().any(|p| p.is_ipv4() == ip.is_ipv4()));
+            if let Some(ip) = ip.filter(|_| h.turn) {
+                let (way, to) = (ways::LINES + self.lines, SocketAddr::new(*ip, h.port));
+                self.lines = (self.lines + 1) % 100;
+                self.ways.act(Act::Line(way, to, is_safe.then(|| h.host.trim_matches(['[', ']']).to_string())));
+                self.relays.push((Relay::new(way, to, &h.user, &h.password, now), h.url.clone()));
+            } else {
+                self.say(Happened::CandidateFailed { url: h.url, code: 701 });
+            }
+            return self.is_gathered();
+        }
         for (way, place) in self.places.clone().into_iter().enumerate() {
             let Some(ip) = ips.iter().find(|ip| ip.is_ipv4() == place.is_ipv4()) else { continue };
             let (way, to) = (way as u8, SocketAddr::new(*ip, h.port));
@@ -848,7 +871,7 @@ impl Work {
                     }
                 }
                 Came::Ready => {
-                    let local = self.places.get(usize::from(way)).copied();
+                    let local = self.places.get(usize::from(way)).or(self.places.first()).copied();
                     if let (Some((place, outside)), Some(local)) = (place, local) {
                         if self.gather.as_ref().is_some_and(|g| !g.only_relays) {
                             self.seen_from_outside(way, outside, url.clone());

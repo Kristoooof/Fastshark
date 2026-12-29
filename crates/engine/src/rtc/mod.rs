@@ -2,6 +2,7 @@
 //! business of scripts (`script/rtc.js`); here are the ways, the encryption, and
 //! what goes through.
 
+mod line;
 pub mod peer;
 pub mod picture;
 pub mod sound;

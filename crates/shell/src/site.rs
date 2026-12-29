@@ -168,6 +168,7 @@ impl Client {
                 Path::Open(l) => ways::News::Open(l),
                 Path::Came(way, from, data) => ways::News::Came(way, from, data.0),
                 Path::Found(n, l) => ways::News::Found(n, l),
+                Path::Lost(way) => ways::News::Lost(way),
             });
         }
     }
@@ -554,6 +555,7 @@ impl ways::Ways for Road {
             ways::Act::Send(way, to, data) => Step::Send(way, to, Blob(data)),
             ways::Act::Find(n) => Step::Find(n),
             ways::Act::Name(way, n) => Step::Name(way, n),
+            ways::Act::Line(way, to, n) => Step::Line(way, to, n),
         };
         self.client.send(&ToBrowser::Way { id: self.id, action: Some(step) });
     }
