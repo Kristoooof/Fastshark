@@ -161,6 +161,11 @@ fn nearly(a: &str, b: &str) -> bool {
 }
 
 #[test]
+fn computed() {
+    compare("computed");
+}
+
+#[test]
 fn sound() {
     compare("sound");
 }

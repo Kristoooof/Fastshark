@@ -181,6 +181,10 @@ impl Layers {
     pub fn position(&self, i: usize) -> (Lp, Lp) {
         pick(&self.positions, i).unwrap_or((Lp::ZERO, Lp::ZERO))
     }
+    /// Whether anybody has said where the pictures are.
+    pub fn is_placed(&self) -> bool {
+        !self.positions.is_empty()
+    }
     pub fn repeat(&self, i: usize) -> (bool, bool) {
         pick(&self.repeats, i).unwrap_or((true, true))
     }

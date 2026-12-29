@@ -383,8 +383,14 @@ impl Motion {
         let easing = |e: &Easing| match e {
             Easing::Linear => "linear".into(),
             e if *e == Easing::EASE => "ease".into(),
+            Easing::Bezier([0.42, 0.0, 1.0, 1.0]) => "ease-in".into(),
+            Easing::Bezier([0.0, 0.0, 0.58, 1.0]) => "ease-out".into(),
+            Easing::Bezier([0.42, 0.0, 0.58, 1.0]) => "ease-in-out".into(),
             Easing::Bezier([a, b, c, d]) => format!("cubic-bezier({a}, {b}, {c}, {d})"),
-            Easing::Steps(n, _) => format!("steps({n})"),
+            Easing::Steps(n, Jump::End) => format!("steps({n})"),
+            Easing::Steps(n, Jump::Start) => format!("steps({n}, start)"),
+            Easing::Steps(n, Jump::Both) => format!("steps({n}, jump-both)"),
+            Easing::Steps(n, Jump::None) => format!("steps({n}, jump-none)"),
             Easing::Points(_) => "linear".into(),
         };
         let name = name.strip_prefix("-webkit-").unwrap_or(name);
@@ -422,6 +428,70 @@ impl Motion {
             "transition-duration" => list(&self.change_durations, "0s", time),
             "transition-delay" => list(&self.change_delays, "0s", time),
             "transition-timing-function" => list(&self.change_easings, "ease", easing),
+            "animation-direction" => list(&self.directions, "normal", |d| {
+                match d {
+                    Direction::Normal => "normal",
+                    Direction::Reverse => "reverse",
+                    Direction::Alternate => "alternate",
+                    Direction::AlternateReverse => "alternate-reverse",
+                }
+                .into()
+            }),
+            "animation-fill-mode" => list(&self.fills, "none", |f| {
+                match (f.before, f.after) {
+                    (false, false) => "none",
+                    (false, true) => "forwards",
+                    (true, false) => "backwards",
+                    (true, true) => "both",
+                }
+                .into()
+            }),
+            "animation" | "transition" => {
+                // One line for each name, without what is as usual.
+                let parts: &[(&str, &str)] = if name == "animation" {
+                    &[
+                        ("animation-duration", "0s"),
+                        ("animation-timing-function", "ease"),
+                        ("animation-delay", "0s"),
+                        ("animation-iteration-count", "1"),
+                        ("animation-direction", "normal"),
+                        ("animation-fill-mode", "none"),
+                        ("animation-play-state", "running"),
+                        ("animation-name", "none"),
+                    ]
+                } else {
+                    &[
+                        ("transition-property", "all"),
+                        ("transition-duration", "0s"),
+                        ("transition-timing-function", "ease"),
+                        ("transition-delay", "0s"),
+                    ]
+                };
+                let split = |t: String| -> Vec<String> {
+                    // Commas also lie inside of brackets.
+                    let mut deep = 0;
+                    let cut = |c: char| {
+                        deep += i32::from(c == '(') - i32::from(c == ')');
+                        c == ',' && deep == 0
+                    };
+                    t.split(cut).map(|v| v.trim().to_string()).collect()
+                };
+                let lists: Vec<Vec<String>> = parts.iter().map(|p| split(self.text(p.0).unwrap_or_default())).collect();
+                let count = lists[if name == "animation" { 7 } else { 0 }].len();
+                let one = |i: usize| {
+                    let all: Vec<&str> = lists.iter().map(|l| &*l[i % l.len()]).collect();
+                    // A delay needs the time in front of it.
+                    let (time, delay) = if name == "animation" { (0, 2) } else { (1, 3) };
+                    let is_told = |(n, v): &(usize, &&str)| **v != parts[*n].1 || *n == time && all[delay] != "0s";
+                    let told: Vec<&str> = all.iter().enumerate().filter(is_told).map(|(_, v)| *v).collect();
+                    if told.is_empty() {
+                        parts[if name == "animation" { 7 } else { 0 }].1.into()
+                    } else {
+                        told.join(" ")
+                    }
+                };
+                (0..count).map(one).collect::<Vec<_>>().join(", ")
+            }
             _ => return None,
         })
     }

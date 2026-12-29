@@ -133,6 +133,7 @@ impl BoxNode {
     pub fn marker_style(&self) -> ComputedStyle {
         let mut s = self.style.child();
         s.underline_color = None;
+        s.overline_color = None;
         s.strike_color = None;
         s
     }
@@ -436,6 +437,7 @@ impl Builder<'_> {
             ListStyle::None => return None,
             // Drawn as shapes, see `Ctx::marker`.
             ListStyle::Disc | ListStyle::Circle | ListStyle::Square => String::new(),
+            ListStyle::Other => self.styles.mark(style, index()).replace(' ', "\u{A0}"),
             l => format!("{}.\u{A0}", l.format(index())),
         })
     }

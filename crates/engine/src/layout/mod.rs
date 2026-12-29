@@ -25,6 +25,7 @@ use crate::css::property::Display;
 use crate::css::property::{BorderStyle, Clear, Float, ListStyle, Overflow, Pointer, Position, Size};
 use crate::css::sheet::Viewport;
 use crate::css::values::Lp;
+use crate::css::words::Word as Rule;
 use crate::dom::{Document, NodeId};
 use crate::fast::{HashMap, HashSet};
 use crate::image::ImageData;
@@ -1307,7 +1308,11 @@ impl<'a> Ctx<'a> {
             let range = c.caret.min(c.anchor)..c.caret.max(c.anchor);
             // Below of the letters, or in front of all.
             let below: Vec<Child> = lines.areas(&range).into_iter().map(|a| bar(a, SELECTED)).collect();
-            let cursor = range.is_empty().then(|| bar([x, y, 1.0, m.ascent + m.descent], s.color));
+            let color = match s.words.get(Rule::Caret) {
+                "auto" => s.color,
+                _ => s.words.color(Rule::Caret, s.color),
+            };
+            let cursor = range.is_empty().then(|| bar([x, y, 1.0, m.ascent + m.descent], color));
             inner.children.iter_mut().for_each(|c| c.x -= slide);
             inner.children.splice(0..0, below);
             inner.children.extend(cursor);
@@ -1378,7 +1383,7 @@ impl<'a> Ctx<'a> {
         let flow = lowest + dy + e.padding[2];
         let through = inner.through && h == 0.0 && !b.is_formatting_root();
         let kind = if b.anonymous { FragmentKind::Anonymous } else { FragmentKind::Box };
-        Out {
+        let out = Out {
             frag: Arc::new(Fragment { leaks, flow, ..Fragment::new(b.node, s, w, h, kind, inner.children) }),
             top: Margin::new(e.margin[0]).join(inner.top),
             bottom: Margin::new(e.margin[2]).join(inner.bottom),
@@ -1386,6 +1391,10 @@ impl<'a> Ctx<'a> {
             first_baseline: first,
             last_baseline: last,
             pending,
+        };
+        match &b.kind {
+            BoxKind::Table(t) if !t.captions.is_empty() => self.with_captions(t, out),
+            _ => out,
         }
     }
 

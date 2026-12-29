@@ -1,8 +1,10 @@
 //! Table layout with automatic column widths, `colspan` and `rowspan`.
 
 use super::boxes::{BoxNode, Table};
-use super::{Child, Ctx, Edges, Fragment, FragmentKind, Inner, Pending, Space};
+use super::{Child, Ctx, Edges, Fragment, FragmentKind, Inner, Out, Pending, Space};
 use crate::css::property::{Size, VerticalAlign};
+use crate::css::words::Word;
+use crate::style::ComputedStyle;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Default)]
@@ -23,14 +25,17 @@ struct Slot<'a> {
 
 /// Room around and between cells.
 struct Spacing {
-    outer: f32,
+    /// At the left and right end, and at the top and bottom.
+    outer: [f32; 2],
     x: f32,
     y: f32,
 }
 
 impl Spacing {
-    fn total(&self, inner: f32, count: usize) -> f32 {
-        if count == 0 { 0.0 } else { 2.0 * self.outer + inner * (count - 1) as f32 }
+    /// Of all gaps: 0 sideways, 1 up and down.
+    fn total(&self, way: usize, count: usize) -> f32 {
+        let inner = if way == 0 { self.x } else { self.y };
+        if count == 0 { 0.0 } else { 2.0 * self.outer[way] + inner * (count - 1) as f32 }
     }
 }
 
@@ -62,15 +67,38 @@ fn grid(t: &Table) -> (Vec<Slot<'_>>, usize) {
     (slots, columns)
 }
 
+/// `table-layout: fixed`: the cells of the first row say how wide the columns
+/// are, and those without a word share what is left.
+fn fixed_widths(slots: &[Slot], count: usize, room: f32, gap: f32) -> Vec<f32> {
+    let mut known = vec![None; count];
+    for s in slots.iter().filter(|s| s.row == 0) {
+        let style = &s.b.style;
+        let Some(w) = style.width.resolve(Some(room)) else { continue };
+        let is_whole = style.border_box || matches!(&style.width, Size::Len(l) if l.has_percent());
+        let w = if is_whole { w } else { w + Edges::new(style, 0.0).horizontal() };
+        let each = ((w - gap * (s.colspan - 1) as f32) / s.colspan as f32).max(0.0);
+        known[s.column..s.column + s.colspan].fill(Some(each));
+    }
+    let used: f32 = known.iter().flatten().sum();
+    let open = known.iter().filter(|k| k.is_none()).count();
+    if open > 0 {
+        let share = ((room - used) / open as f32).max(0.0);
+        return known.into_iter().map(|k| k.unwrap_or(share)).collect();
+    }
+    // Nobody is left who could take the rest.
+    let k = if used > 0.0 && used < room { room / used } else { 1.0 };
+    known.into_iter().map(|w| w.unwrap_or(0.0) * k).collect()
+}
+
 impl<'a> Ctx<'a> {
     /// Collapsed borders are cells that overlap by one border width.
     fn spacing(&self, b: &BoxNode, slots: &[Slot<'a>]) -> Spacing {
         if !b.style.border_collapse {
             let s = b.style.border_spacing;
-            return Spacing { outer: s, x: s, y: s };
+            return Spacing { outer: s, x: s[0], y: s[1] };
         }
         let widest = |i: usize| slots.iter().map(|s| s.b.style.borders()[i]).fold(0.0, f32::max);
-        Spacing { outer: 0.0, x: -widest(3).min(widest(1)), y: -widest(0).min(widest(2)) }
+        Spacing { outer: [0.0; 2], x: -widest(3).min(widest(1)), y: -widest(0).min(widest(2)) }
     }
 
     fn columns(&self, gap: f32, slots: &[Slot<'a>], count: usize) -> Vec<Column> {
@@ -119,7 +147,7 @@ impl<'a> Ctx<'a> {
     pub(super) fn table_intrinsic(&self, b: &'a BoxNode, t: &'a Table) -> (f32, f32) {
         let (slots, n) = grid(t);
         let space = self.spacing(b, &slots);
-        let gaps = space.total(space.x, n);
+        let gaps = space.total(0, n);
         let cols = self.columns(space.x, &slots, n);
         let min = cols.iter().map(|c| c.min).sum::<f32>() + gaps;
         let mut max = cols.iter().map(|c| c.max).sum::<f32>() + gaps;
@@ -178,22 +206,68 @@ impl<'a> Ctx<'a> {
         w
     }
 
+    /// The captions stand above and below the table, outside of its frame.
+    pub(super) fn with_captions(&self, t: &'a Table, out: Out<'a>) -> Out<'a> {
+        let table = &out.frag;
+        let is_below = |c: &&Arc<BoxNode>| c.style.words.get(Word::CaptionSide) == "bottom";
+        let mut pending = Vec::new();
+        let mut y = 0.0;
+        let mut place = |c: &'a BoxNode, y: &mut f32| {
+            let o = self.layout(c, Space::new(table.w, None));
+            let top = *y + o.top.value();
+            pending.extend(o.pending.iter().map(|p| Pending { y: p.y + top, ..*p }));
+            *y = top + o.frag.h + o.bottom.value();
+            Child { x: 0.0, y: top, frag: o.frag }
+        };
+        let mut children: Vec<Child> = t.captions.iter().filter(|c| !is_below(c)).map(|c| place(c, &mut y)).collect();
+        let above = y;
+        y += table.h;
+        let below: Vec<Child> = t.captions.iter().filter(is_below).map(|c| place(c, &mut y)).collect();
+        // What the table looks like stays with it, and its place in the page
+        // belongs to all of them together.
+        let s = &table.style;
+        let mut own = s.child();
+        (own.display, own.border_box, own.background) = (s.display, s.border_box, s.background);
+        (own.layers, own.shadows) = (s.layers.clone(), s.shadows.clone());
+        (own.border_width, own.border_style, own.border_color) = (s.border_width, s.border_style, s.border_color);
+        (own.frame, own.outline) = (s.frame.clone(), s.outline.clone());
+        (own.radius, own.padding) = (s.radius.clone(), s.padding.clone());
+        let mut around = ComputedStyle::clone(s);
+        let nothing = ComputedStyle::initial();
+        (around.background, around.layers, around.shadows) = (nothing.background, None, None);
+        (around.frame, around.outline) = (None, None);
+        (around.border_style, around.padding) = (nothing.border_style, nothing.padding.clone());
+        around.radius = nothing.radius.clone();
+        let grid = Fragment { style: Arc::new(own), ..Fragment::clone(table) };
+        let w = table.w;
+        children.push(Child { x: 0.0, y: above, frag: Arc::new(grid) });
+        children.extend(below);
+        pending.extend(out.pending.iter().map(|p| Pending { y: p.y + above, ..*p }));
+        let frag = Fragment::new(table.node, &Arc::new(around), w, y, FragmentKind::Box, children);
+        Out {
+            frag: Arc::new(Fragment { leaks: table.leaks, flow: table.flow + above, ..frag }),
+            first_baseline: out.first_baseline.map(|v| v + above),
+            last_baseline: out.last_baseline.map(|v| v + above),
+            pending,
+            ..out
+        }
+    }
+
     pub(super) fn table(&self, b: &'a BoxNode, t: &'a Table, width: f32, height: Option<f32>) -> Inner<'a> {
         let mut r = Inner::default();
-        let mut y = 0.0;
-        for c in &t.captions {
-            let out = self.layout(c, Space::new(width, None));
-            y += out.top.value();
-            r.pending.extend(out.pending.iter().map(|p| Pending { y: p.y + y, ..*p }));
-            r.children.push(Child { x: 0.0, y, frag: out.frag.clone() });
-            y += out.frag.h + out.bottom.value();
-        }
+        let y = 0.0;
         let (slots, n) = grid(t);
         let gap = self.spacing(b, &slots);
-        let cols = self.columns(gap.x, &slots, n);
-        let widths = self.column_widths(&cols, width - gap.total(gap.x, n));
+        // The first row alone decides, if the table has a width of its own.
+        let is_fixed = b.style.words.get(Word::TableLayout) == "fixed" && !b.style.width.is_auto();
+        let room = width - gap.total(0, n);
+        let widths = if is_fixed {
+            fixed_widths(&slots, n, room, gap.x)
+        } else {
+            self.column_widths(&self.columns(gap.x, &slots, n), room)
+        };
         let mut xs = Vec::with_capacity(n + 1);
-        let mut x = gap.outer;
+        let mut x = gap.outer[0];
         for w in &widths {
             xs.push(x);
             x += w + gap.x;
@@ -218,7 +292,7 @@ impl<'a> Ctx<'a> {
                 heights[rows.end - 1] += (o.frag.h - have).max(0.0);
             }
         }
-        let gaps = gap.total(gap.y, t.rows.len());
+        let gaps = gap.total(1, t.rows.len());
         let natural: f32 = heights.iter().sum::<f32>() + gaps;
         if let Some(h) = height
             && h - y > natural
@@ -229,14 +303,14 @@ impl<'a> Ctx<'a> {
         }
 
         let mut ys = Vec::with_capacity(heights.len());
-        let mut cy = y + gap.outer;
+        let mut cy = y + gap.outer[1];
         for (h, row) in heights.iter().zip(&t.rows) {
             ys.push(cy);
             // The row itself only contributes its background.
             if row.style.background_color().alpha() > 0 {
-                let w = width - 2.0 * gap.outer;
+                let w = width - 2.0 * gap.outer[0];
                 let f = Fragment::new(row.node, &row.style, w, *h, FragmentKind::Box, Vec::new());
-                r.children.push(Child { x: gap.outer, y: cy, frag: Arc::new(f) });
+                r.children.push(Child { x: gap.outer[0], y: cy, frag: Arc::new(f) });
             }
             cy += h + gap.y;
         }
@@ -268,6 +342,13 @@ impl<'a> Ctx<'a> {
                 out.frag = Arc::new(Fragment { leaks: f.leaks, ..new });
                 out.pending.iter_mut().for_each(|p| p.y += dy);
             }
+            // Cells without anything in them can go without a frame.
+            if !b.style.border_collapse
+                && s.b.style.words.get(Word::EmptyCells) == "hide"
+                && out.frag.children.is_empty()
+            {
+                continue;
+            }
             let (x, y) = (xs[s.column], ys[s.row]);
             let x = if b.style.rtl { width - x - out.frag.w } else { x };
             r.first_baseline = r.first_baseline.or(out.first_baseline.map(|v| v + y));
@@ -275,7 +356,7 @@ impl<'a> Ctx<'a> {
             r.children.push(Child { x, y, frag: out.frag });
         }
         r.last_baseline = r.first_baseline;
-        r.height = if t.rows.is_empty() { y } else { cy - gap.y + gap.outer };
+        r.height = if t.rows.is_empty() { y } else { cy - gap.y + gap.outer[1] };
         r
     }
 }

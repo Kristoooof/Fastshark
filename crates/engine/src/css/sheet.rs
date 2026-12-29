@@ -110,6 +110,8 @@ pub struct Stylesheet {
     pub keyframes: Vec<(Box<str>, Arc<Keyframes>)>,
     /// `@position-try` rules with their declarations.
     pub tries: Vec<(Box<str>, Declarations)>,
+    /// `@counter-style` rules: the name and what is inside.
+    pub numbers: Vec<(Box<str>, Box<str>)>,
     /// Something in here moves by itself or when it changes.
     pub moves: bool,
     /// Registered custom properties.
@@ -490,15 +492,7 @@ fn supports(src: &str, depth: u32) -> bool {
 /// Whether a declaration would do something here.
 pub fn supports_declaration(name: &str, value: &str) -> bool {
     /// They change nothing that could be seen with a mouse on a screen.
-    const NEEDLESS: [&str; 7] = [
-        "touch-action",
-        "overflow-anchor",
-        "-webkit-tap-highlight-color",
-        "-webkit-font-smoothing",
-        "text-rendering",
-        "orphans",
-        "widows",
-    ];
+    const NEEDLESS: [&str; 2] = ["-webkit-tap-highlight-color", "-webkit-font-smoothing"];
     let name = name.to_ascii_lowercase();
     let value = value.rsplit_once('!').filter(|v| v.1.trim() == "important").map_or(value, |v| v.0).trim();
     if name.starts_with("--") && name.len() > 2 {
@@ -853,6 +847,7 @@ impl Stylesheet {
                 };
                 self.tries.push((args.trim().into(), body.split(';').filter_map(one).collect()));
             }
+            "counter-style" => self.numbers.push((args.trim().into(), body.trim().into())),
             "keyframes" | "-webkit-keyframes" => {
                 let name = args.trim().trim_matches(['"', '\'']);
                 self.keyframes.push((name.into(), Arc::new(keyframes(body))));

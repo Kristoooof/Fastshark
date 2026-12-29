@@ -7,12 +7,14 @@ pub mod effects;
 pub mod frame;
 pub mod grid;
 pub mod motion;
+pub mod numbers;
 pub mod property;
 pub mod selector;
 pub mod sheet;
 pub mod syntax;
 pub mod timeline;
 pub mod values;
+pub mod words;
 
 #[cfg(test)]
 mod tests;

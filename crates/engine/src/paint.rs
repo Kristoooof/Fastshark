@@ -10,6 +10,7 @@ use crate::css::effects::{self, Clip, Filter, Matrix, Shadow};
 use crate::css::frame::{self, BorderImage};
 use crate::css::property::{Bars, Blend, BorderStyle, Float, LineStyle, ObjectFit, Position};
 use crate::css::values::Lp;
+use crate::css::words::{Word, unquoted};
 use crate::dom::NodeId;
 use crate::effects as pixels;
 use crate::fast::HashMap;
@@ -658,6 +659,47 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draws shaped text with its baseline at `y`.
+    /// Where letters reach into some rows, from left to right.
+    fn ink(
+        &self,
+        fonts: &FontContext,
+        s: &Shaped,
+        (x, y): (f32, f32),
+        scale: f32,
+        rows: (i32, i32),
+    ) -> Vec<(i32, i32)> {
+        let y = y.snap().px();
+        let place = |g: &Glyph| {
+            let quarter = ((x + g.x * scale) * 4.0).snap();
+            let px = (quarter / 4.0).floor().px();
+            (px, (quarter - px as f32 * 4.0) as u8)
+        };
+        let images = fonts.glyphs(s.glyphs.iter().map(|g| (g.font, g.id, place(g).1)), s.size * scale);
+        let mut out = Vec::new();
+        for (g, img) in s.glyphs.iter().zip(images) {
+            let Some(img) = img.filter(|i| !i.color) else { continue };
+            let (left, top) = (place(g).0 + img.left, y - img.top - (g.y * scale).round().px());
+            let own = Rect::new(left, top, img.width as i32, img.height as i32);
+            let inked = |px: i32| {
+                (rows.0.max(own.y0)..rows.1.min(own.y1))
+                    .any(|py| img.data[(py - top) as usize * img.width as usize + (px - left) as usize] > 60)
+            };
+            let mut start = None;
+            for px in own.x0..=own.x1 {
+                match (px < own.x1 && inked(px), start) {
+                    (true, None) => start = Some(px),
+                    (false, Some(from)) => {
+                        out.push((from, px));
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
     pub fn text(&mut self, fonts: &FontContext, s: &Shaped, x: f32, y: f32, scale: f32, c: Color) {
         let alpha = c.alpha();
         if alpha == 0 {
@@ -2072,6 +2114,121 @@ impl Pass<'_> {
         canvas.bitmap(&l, area.x0, area.y0, None, 1.0);
     }
 
+    /// A line around each letter: `-webkit-text-stroke`.
+    fn stroke_text(
+        &self,
+        canvas: &mut Canvas,
+        f: &Fragment,
+        words: &[(f32, std::sync::Arc<Shaped>)],
+        (x, y, base): (f32, f32, f32),
+        opacity: f32,
+    ) {
+        use resvg::tiny_skia::{LineJoin, Paint, Pixmap, Stroke, Transform};
+        let (k, s) = (self.scale, &f.style);
+        let width = s.words.px(Word::StrokeWidth) * k;
+        let slack = (width + s.font_size * k * 0.5).ceil().px();
+        let whole = Rect::new(x.floor().px(), y.floor().px(), (f.w * k).ceil().px() + 1, (f.h * k).ceil().px() + 1);
+        let area = whole.grown(slack).intersect(canvas.clip);
+        let size = |a: i32, b: i32| (b - a).max(0) as u32;
+        let Some(mut map) = Pixmap::new(size(area.x0, area.x1), size(area.y0, area.y1)) else { return };
+        let color = if self.stencil { Color::BLACK } else { s.words.color(Word::StrokeColor, s.color) };
+        let [r, g, b, a] = color.with_opacity(opacity).channels();
+        let mut paint = Paint::default();
+        let Some(ink) = resvg::tiny_skia::Color::from_rgba(r, g, b, a) else { return };
+        paint.set_color(ink);
+        let stroke = Stroke { width, line_join: LineJoin::Miter, ..Stroke::default() };
+        for (wx, w) in words {
+            for g in w.glyphs.iter() {
+                let path = self.fonts.outline(g.font, g.id, w.size * k, false).and_then(|o| o.finish());
+                let Some(path) = path else { continue };
+                let at = (x + (wx + g.x) * k - area.x0 as f32, base.snap() - g.y * k - area.y0 as f32);
+                map.stroke_path(&path, &paint, &stroke, Transform::from_translate(at.0, at.1), None);
+            }
+        }
+        canvas.bitmap(&crate::image::from_pixmap(map), area.x0, area.y0, None, 1.0);
+    }
+
+    /// Marks above or below each letter: `text-emphasis`.
+    fn emphasis(
+        &self,
+        canvas: &mut Canvas,
+        f: &Fragment,
+        words: &[(f32, std::sync::Arc<Shaped>)],
+        (x, base): (f32, f32),
+        opacity: f32,
+    ) {
+        let s = &f.style;
+        let style = s.words.get(Word::EmphasisStyle);
+        if style == "none" {
+            return;
+        }
+        let own = unquoted(style).and_then(|t| t.chars().next());
+        let sign = own.unwrap_or(match style {
+            "dot" => '•',
+            "open dot" => '◦',
+            "open circle" => '○',
+            "double-circle" => '◉',
+            "open double-circle" => '◎',
+            "triangle" => '▲',
+            "open triangle" => '△',
+            "sesame" => '﹅',
+            "open sesame" => '﹆',
+            _ => '●',
+        });
+        let mut half = s.child();
+        half.font_size = s.font_size / 2.0;
+        half.letter_spacing = 0.0;
+        let fonts = PageFonts { context: self.fonts, set: self.layout.fonts.as_ref() };
+        let mark = fonts.shape(sign.encode_utf8(&mut [0; 4]), &half);
+        let (m, small) = (fonts.metrics(s), fonts.metrics(&half));
+        let y = if s.words.get(Word::EmphasisPlace).starts_with("under") {
+            base + (m.descent + small.ascent) * self.scale
+        } else {
+            base - (m.ascent + small.descent) * self.scale
+        };
+        let color = s.words.color(Word::EmphasisColor, s.color).with_opacity(opacity);
+        for (wx, w) in words {
+            let mut from = 0.0;
+            let ends = w.text.char_indices().skip(1).map(|c| c.0).chain([w.text.len()]);
+            for (c, end) in w.text.chars().zip(ends) {
+                let to = if end == w.text.len() { w.width } else { fonts.shape(&w.text[..end], s).width };
+                // Nobody stresses a comma.
+                if !c.is_whitespace() && !c.is_ascii_punctuation() && !"、。，．！？：；「」『』（）…".contains(c)
+                {
+                    let at = x + (wx + (from + to - mark.width) / 2.0) * self.scale;
+                    canvas.text(self.fonts, &mark, at, y, self.scale, color);
+                }
+                from = to;
+            }
+        }
+    }
+
+    /// A picture in this size, smooth or as large dots.
+    fn sized(
+        &self,
+        data: &std::sync::Arc<ImageData>,
+        w: u32,
+        h: u32,
+        s: &ComputedStyle,
+    ) -> Option<std::sync::Arc<Bitmap>> {
+        let as_dots =
+            matches!(s.words.get(Word::ImageRendering), "pixelated" | "crisp-edges" | "-webkit-optimize-contrast");
+        let (nw, nh) = (data.width, data.height);
+        if !as_dots || w <= nw && h <= nh || nw == 0 || nh == 0 || u64::from(w) * u64::from(h) > 16 << 20 {
+            return self.images.get(data, w, h);
+        }
+        let small = self.images.get(data, nw, nh)?;
+        let columns: Vec<usize> =
+            (0..w).map(|x| (u64::from(2 * x + 1) * u64::from(small.width) / u64::from(2 * w)) as usize).collect();
+        let mut pixels = Vec::with_capacity(w as usize * h as usize);
+        for y in 0..h {
+            let row = (u64::from(2 * y + 1) * u64::from(small.height) / u64::from(2 * h)) as usize;
+            let row = &small.pixels[row * small.width as usize..][..small.width as usize];
+            pixels.extend(columns.iter().map(|x| row[*x]));
+        }
+        Some(std::sync::Arc::new(Bitmap { width: w, height: h, pixels, opaque: small.opaque }))
+    }
+
     fn outline(&self, canvas: &mut Canvas, f: &Fragment, x: f32, y: f32, opacity: f32) {
         let s = &f.style;
         let Some(o) = s.outline.as_ref().filter(|o| o.style != BorderStyle::None && o.width > 0.0) else { return };
@@ -2174,7 +2331,8 @@ impl Pass<'_> {
                         self.bar(canvas, r, &b);
                         canvas.clip = old;
                     }
-                } else if let Some(b) = self.images.get(data, (t.x1 - t.x0).max(0) as u32, (t.y1 - t.y0).max(0) as u32)
+                } else if let Some(b) =
+                    self.sized(data, (t.x1 - t.x0).max(0) as u32, (t.y1 - t.y0).max(0) as u32, &f.style)
                 {
                     if data.moves() {
                         canvas.films.push(r.intersect(canvas.clip));
@@ -2198,25 +2356,65 @@ impl Pass<'_> {
                 match &self.layout.lit {
                     Some(l) if !self.stencil => self.lit(canvas, f, l, (x, y, base), c, opacity),
                     _ => {
+                        let stroke = s.words.px(Word::StrokeWidth);
+                        // The line lies above the letters unless they come later.
+                        let below = s.words.get(Word::PaintOrder).starts_with("stroke");
+                        if stroke > 0.0 && below {
+                            self.stroke_text(canvas, f, words, (x, y, base), opacity);
+                        }
                         for (wx, shaped) in words {
                             canvas.text(self.fonts, shaped, x + wx * self.scale, base, self.scale, c);
                         }
+                        if stroke > 0.0 && !below {
+                            self.stroke_text(canvas, f, words, (x, y, base), opacity);
+                        }
                     }
                 }
+                self.emphasis(canvas, f, words, (x, base), opacity);
                 let underline = s.underline_color;
-                if underline.is_some() || s.strike_color.is_some() {
+                if underline.is_some() || s.overline_color.is_some() || s.strike_color.is_some() {
                     let m = PageFonts { context: self.fonts, set: self.layout.fonts.as_ref() }.metrics(s);
                     let (look, width) = s.lines;
                     // Without a word about it, a tenth of the letters.
                     let thick = (width.unwrap_or(s.font_size / 10.0) * self.scale + 0.01).floor().max(1.0).px();
+                    let skips = s.words.get(Word::SkipInk) != "none" && look != LineStyle::Wavy;
                     let mut line = |offset: f32, c: Color| {
                         let ly = (base + offset * self.scale).snap().px();
                         let (x0, x1) = (x.snap().px(), (x + f.w * self.scale).snap().px());
-                        text_line(canvas, Rect::new(x0, ly, x1 - x0, thick), look, c.with_opacity(opacity));
+                        let whole = Rect::new(x0, ly, x1 - x0, thick);
+                        // Letters that reach below the text interrupt the line.
+                        let lines = if look == LineStyle::Double { 3 } else { 1 };
+                        let gaps: Vec<(i32, i32)> = if skips && offset > 0.0 {
+                            let of = |(wx, w): &(f32, std::sync::Arc<Shaped>)| {
+                                let at = (x + wx * self.scale, base);
+                                canvas.ink(self.fonts, w, at, self.scale, (ly, ly + thick * lines))
+                            };
+                            words.iter().flat_map(of).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let mut from = x0;
+                        for (a, b) in gaps.into_iter().chain([(x1 + thick, x1 + thick)]) {
+                            let to = (a - thick).min(x1);
+                            if to > from {
+                                let part = Rect { x0: from, x1: to, ..whole };
+                                let old = canvas.push_clip(part_of(canvas.clip, part));
+                                text_line(canvas, whole, look, c.with_opacity(opacity));
+                                canvas.clip = old;
+                            }
+                            from = from.max(b + thick);
+                        }
                     };
                     if let Some(c) = underline {
-                        // An offset is measured from the baseline.
-                        line(s.underline_offset.unwrap_or(m.underline_offset), c);
+                        // An offset is measured from the baseline, or from below the letters.
+                        let place = match s.words.get(Word::UnderlinePlace) {
+                            "under" => m.descent + s.underline_offset.unwrap_or(1.0),
+                            _ => s.underline_offset.unwrap_or(m.underline_offset),
+                        };
+                        line(place, c);
+                    }
+                    if let Some(c) = s.overline_color {
+                        line(-m.ascent, c);
                     }
                     if let Some(c) = s.strike_color {
                         line(-m.x_height / 2.0, c);
@@ -2810,6 +3008,11 @@ fn side(r: Rect, w: [i32; 4], x: i32, y: i32) -> usize {
 
 /// Where `object-fit` puts an image inside its box.
 /// A line below or through some text.
+/// What of an area lies between the left and right edge of another.
+fn part_of(all: Rect, part: Rect) -> Rect {
+    Rect { x0: part.x0, x1: part.x1, ..all }
+}
+
 fn text_line(canvas: &mut Canvas, r: Rect, look: LineStyle, c: Color) {
     let thick = r.y1 - r.y0;
     let mut pieces = |long: i32, gap: i32| {

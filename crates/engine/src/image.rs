@@ -398,14 +398,13 @@ fn draw_svg(bytes: &[u8], w: u32, h: u32, scale: Option<f32>) -> Option<Bitmap> 
         (sx, sy) = (k, k);
     }
     resvg::render(&tree, tiny_skia::Transform::from_row(sx, 0.0, 0.0, sy, offset.0, offset.1), &mut map.as_mut());
-    let pixels = map
-        .data()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|p| u32::from(p[3]) << 24 | u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]))
-        .collect();
-    Some(Bitmap { width: w, height: h, pixels, opaque: false })
+    Some(from_pixmap(map))
+}
+
+pub fn from_pixmap(map: tiny_skia::Pixmap) -> Bitmap {
+    let one = |p: &[u8; 4]| u32::from(p[3]) << 24 | u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]);
+    let pixels = map.data().as_chunks::<4>().0.iter().map(one).collect();
+    Bitmap { width: map.width(), height: map.height(), pixels, opaque: false }
 }
 
 /// Turns straight RGBA pixels into a file. Returns its type as well, which is

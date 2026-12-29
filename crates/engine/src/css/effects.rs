@@ -60,6 +60,31 @@ pub struct Transform {
     origin: (Lp, Lp),
 }
 
+impl Transform {
+    pub fn origin(&self) -> &(Lp, Lp) {
+        &self.origin
+    }
+
+    /// `translate`, `rotate` or `scale` as text.
+    pub fn single(&self, name: &str) -> Option<String> {
+        let round = |v: f32| (f64::from(v) * 1e4).round() / 1e4;
+        let length = |l: &Lp| match l {
+            Lp::Linear { px, pct } if *pct == 0.0 => format!("{}px", round(*px)),
+            Lp::Linear { px, pct } if *px == 0.0 => format!("{}%", round(*pct)),
+            Lp::Linear { px, pct } => format!("calc({}% + {}px)", round(*pct), round(*px)),
+            other => format!("{}px", round(other.resolve(0.0))),
+        };
+        Some(match (name, &self.translate, &self.rotate, &self.scale) {
+            ("translate", Some(Op::Translate(x, y)), ..) if *y == Lp::ZERO => length(x),
+            ("translate", Some(Op::Translate(x, y)), ..) => format!("{} {}", length(x), length(y)),
+            ("rotate", _, Some(Op::Rotate(a)), _) => format!("{}deg", round(*a)),
+            ("scale", _, _, Some(Op::Scale(x, y))) if x == y => round(*x).to_string(),
+            ("scale", _, _, Some(Op::Scale(x, y))) => format!("{} {}", round(*x), round(*y)),
+            _ => return None,
+        })
+    }
+}
+
 impl Default for Transform {
     fn default() -> Self {
         let half = Lp::Linear { px: 0.0, pct: 50.0 };

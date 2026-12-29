@@ -9,6 +9,7 @@ use super::frame;
 use super::grid;
 use super::syntax::{Cv, parse_values, split_commas, trim, words};
 use super::values::{Calc, Lp, UnitContext, length, number};
+use super::words as small;
 use crate::style::ComputedStyle;
 use crate::text::Axes;
 use std::sync::Arc;
@@ -168,6 +169,7 @@ keywords!(Bidi { Normal = "normal" | "embed" | "plaintext", Isolate = "isolate",
 keywords!(TextAlign { Start = "start", End = "end", Left = "left", Right = "right", Center = "center", /* `<center>`: also moves block children. */ BlockCenter = "-webkit-center", Justify = "justify" });
 keywords!(TextTransform { None = "none", Upper = "uppercase", Lower = "lowercase", Capitalize = "capitalize" });
 keywords!(WhiteSpace { Normal = "normal" | "wrap", NoWrap = "nowrap", Pre = "pre", PreWrap = "pre-wrap" | "break-spaces", PreLine = "pre-line" });
+keywords!(/** What becomes of spaces and line breaks. */ Spaces { Collapse = "collapse", Preserve = "preserve" | "break-spaces", Breaks = "preserve-breaks" });
 keywords!(FlexDirection { Row = "row", RowReverse = "row-reverse", Column = "column", ColumnReverse = "column-reverse" });
 keywords!(FlexWrap { NoWrap = "nowrap", Wrap = "wrap", WrapReverse = "wrap-reverse" });
 keywords!(Align {
@@ -187,7 +189,37 @@ keywords!(Align {
 keywords!(ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down" });
 keywords!(Float { None = "none", Left = "left" | "inline-start", Right = "right" | "inline-end" });
 keywords!(Clear { None = "none", Left = "left" | "inline-start", Right = "right" | "inline-end", Both = "both" });
-keywords!(ListStyle { None = "none", Disc = "disc", Circle = "circle", Square = "square", Decimal = "decimal" | "decimal-leading-zero", LowerAlpha = "lower-alpha" | "lower-latin", UpperAlpha = "upper-alpha" | "upper-latin", LowerRoman = "lower-roman", UpperRoman = "upper-roman" });
+keywords!(ListStyle { None = "none", Disc = "disc", Circle = "circle", Square = "square", Decimal = "decimal", LowerAlpha = "lower-alpha" | "lower-latin", UpperAlpha = "upper-alpha" | "upper-latin", LowerRoman = "lower-roman", UpperRoman = "upper-roman", /* A text, or one of `numbers`: see `Word::ListName`. */ Other = "-other-" });
+
+impl WhiteSpace {
+    /// The same with another half.
+    pub fn with(self, spaces: Option<Spaces>, wraps: Option<bool>) -> WhiteSpace {
+        use WhiteSpace::*;
+        let own = match self {
+            Normal | NoWrap => Spaces::Collapse,
+            Pre | PreWrap => Spaces::Preserve,
+            PreLine => Spaces::Breaks,
+        };
+        match (spaces.unwrap_or(own), wraps.unwrap_or(!matches!(self, NoWrap | Pre))) {
+            (Spaces::Collapse, true) => Normal,
+            (Spaces::Collapse, false) => NoWrap,
+            (Spaces::Preserve, true) => PreWrap,
+            (Spaces::Preserve, false) => Pre,
+            // Without wrapping there is no name for it here.
+            (Spaces::Breaks, _) => PreLine,
+        }
+    }
+
+    pub fn halves(self) -> (&'static str, &'static str) {
+        match self {
+            WhiteSpace::Normal => ("collapse", "wrap"),
+            WhiteSpace::NoWrap => ("collapse", "nowrap"),
+            WhiteSpace::Pre => ("preserve", "nowrap"),
+            WhiteSpace::PreWrap => ("preserve", "wrap"),
+            WhiteSpace::PreLine => ("preserve-breaks", "wrap"),
+        }
+    }
+}
 
 impl Display {
     pub fn is_inline_level(self) -> bool {
@@ -263,12 +295,23 @@ pub enum LineHeight {
     Px(f32),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Counting {
+    Reset,
+    Increment,
+    Set,
+}
+
 /// A piece of generated text.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ContentPart {
     Text(Box<str>),
     Attr(Box<str>),
-    Counter(Box<str>, ListStyle),
+    /// Its name, what stands between those of nested lists if all are meant,
+    /// and how it is written.
+    Counter(Box<str>, Option<Box<str>>, Box<str>),
+    /// The start or end of a quotation, and whether it can be seen.
+    Quote(bool, bool),
 }
 
 impl ListStyle {
@@ -285,7 +328,9 @@ impl ListStyle {
             s.iter().rev().map(|b| *b as char).collect::<String>()
         };
         match self {
-            ListStyle::None | ListStyle::Disc | ListStyle::Circle | ListStyle::Square => String::new(),
+            ListStyle::None | ListStyle::Disc | ListStyle::Circle | ListStyle::Square | ListStyle::Other => {
+                String::new()
+            }
             ListStyle::Decimal => n.to_string(),
             ListStyle::LowerAlpha => alpha(b'a'),
             ListStyle::UpperAlpha => alpha(b'A'),
@@ -391,7 +436,7 @@ pub enum Property {
     BorderColor(usize, Option<Color>),
     Radius(usize, Calc),
     BorderCollapse(bool),
-    BorderSpacing(Calc),
+    BorderSpacing(Box<[Calc; 2]>),
     Color(Option<Color>),
     Background(Option<Color>),
     Layers {
@@ -418,7 +463,8 @@ pub enum Property {
     Flow(Box<Property>),
     TextAlign(TextAlign),
     TextIndent(Calc),
-    Underline(bool, bool),
+    /// Below, above and through the letters.
+    Underline([bool; 3]),
     TextTransform(TextTransform),
     WhiteSpace(WhiteSpace),
     VerticalAlign(VerticalAlign),
@@ -439,10 +485,17 @@ pub enum Property {
     ColumnGap(Calc),
     Content(Option<Arc<[ContentPart]>>),
     Counters {
-        increment: bool,
+        kind: Counting,
         list: Arc<[(Box<str>, i32)]>,
     },
     Balance(bool),
+    /// The two halves of `white-space`.
+    Spaces(Spaces),
+    Wraps(bool),
+    /// See `super::words`.
+    Word(small::Word, small::Raw),
+    /// `font` sets back what it cannot say.
+    PlainFont,
     Ellipsis(bool),
     LineClamp(Option<u16>),
     Shadows(Arc<[effects::Shadow<Calc>]>),
@@ -532,15 +585,141 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("list-style", &["list-style-type", "list-style-position"]),
     ("text-decoration", &["text-decoration-line", "text-decoration-color", "text-decoration-style", "text-decoration-thickness"]),
     ("overflow", &["overflow-x", "overflow-y"]),
-    ("", &["display", "position", "box-sizing", "visibility", "pointer-events", "user-select", "-webkit-user-select", "opacity", "z-index", "isolation", "will-change", "contain", "mix-blend-mode", "backdrop-filter", "width", "height", "min-width",
+    ("", &["display", "position", "box-sizing", "visibility", "pointer-events", "user-select", "-webkit-user-select", "counter-reset", "counter-increment", "counter-set", "opacity", "z-index", "isolation", "will-change", "contain", "mix-blend-mode", "backdrop-filter", "width", "height", "min-width",
            "min-height", "max-width", "max-height", "aspect-ratio", "border-radius", "border-collapse",
-           "border-spacing", "color", "letter-spacing", "text-align", "text-indent", "text-transform", "white-space",
+           "border-spacing", "color", "letter-spacing", "text-wrap", "text-align", "text-indent", "text-transform", "white-space",
            "vertical-align", "overflow-wrap", "order", "justify-content", "align-items", "align-self",
            "align-content", "content", "mask-image", "object-fit",
            "box-shadow", "text-underline-offset", "accent-color", "-webkit-text-fill-color", "text-shadow", "outline", "cursor", "columns", "column-span", "break-before", "break-inside", "appearance", "-webkit-appearance", "container-type", "container-name", "scroll-behavior", "scrollbar-width", "scrollbar-color", "scroll-snap-type", "scroll-snap-align", "overscroll-behavior", "anchor-name", "field-sizing", "border-image", "filter", "transform", "clip-path", "float", "clear", "grid-template", "grid-area", "justify-items", "justify-self"]),
 ];
 
+/// The names under which `inherit` & co. find what only has another name or is
+/// a part of something here.
+pub fn physical(name: &str) -> &[&'static str] {
+    const SIDE: [&str; 4] = ["border-top", "border-right", "border-bottom", "border-left"];
+    let border = |what: &str| -> &'static [&'static str] {
+        match what {
+            "border-top" | "border-block-start" => &["border-top-width", "border-top-style", "border-top-color"],
+            "border-right" | "border-inline-end" => &["border-right-width", "border-right-style", "border-right-color"],
+            "border-bottom" | "border-block-end" => {
+                &["border-bottom-width", "border-bottom-style", "border-bottom-color"]
+            }
+            _ => &["border-left-width", "border-left-style", "border-left-color"],
+        }
+    };
+    match name {
+        "inset-inline-start" => &["left"],
+        "inset-inline-end" => &["right"],
+        "inset-block-start" => &["top"],
+        "inset-block-end" => &["bottom"],
+        "inset-inline" => &["left", "right"],
+        "inset-block" => &["top", "bottom"],
+        "margin-inline-start" => &["margin-left"],
+        "margin-inline-end" => &["margin-right"],
+        "margin-block-start" => &["margin-top"],
+        "margin-block-end" => &["margin-bottom"],
+        "margin-inline" => &["margin-left", "margin-right"],
+        "margin-block" => &["margin-top", "margin-bottom"],
+        "padding-inline-start" => &["padding-left"],
+        "padding-inline-end" => &["padding-right"],
+        "padding-block-start" => &["padding-top"],
+        "padding-block-end" => &["padding-bottom"],
+        "padding-inline" => &["padding-left", "padding-right"],
+        "padding-block" => &["padding-top", "padding-bottom"],
+        "inline-size" => &["width"],
+        "block-size" => &["height"],
+        "min-inline-size" => &["min-width"],
+        "min-block-size" => &["min-height"],
+        "max-inline-size" => &["max-width"],
+        "max-block-size" => &["max-height"],
+        "border-inline-start-width" => &["border-left-width"],
+        "border-inline-end-width" => &["border-right-width"],
+        "border-block-start-width" => &["border-top-width"],
+        "border-block-end-width" => &["border-bottom-width"],
+        "border-inline-start-style" => &["border-left-style"],
+        "border-inline-end-style" => &["border-right-style"],
+        "border-block-start-style" => &["border-top-style"],
+        "border-block-end-style" => &["border-bottom-style"],
+        "border-inline-start-color" => &["border-left-color"],
+        "border-inline-end-color" => &["border-right-color"],
+        "border-block-start-color" => &["border-top-color"],
+        "border-block-end-color" => &["border-bottom-color"],
+        "border-inline-width" => &["border-left-width", "border-right-width"],
+        "border-block-width" => &["border-top-width", "border-bottom-width"],
+        "border-inline-style" => &["border-left-style", "border-right-style"],
+        "border-block-style" => &["border-top-style", "border-bottom-style"],
+        "border-inline-color" => &["border-left-color", "border-right-color"],
+        "border-block-color" => &["border-top-color", "border-bottom-color"],
+        "border-inline" => &[
+            "border-left-width",
+            "border-left-style",
+            "border-left-color",
+            "border-right-width",
+            "border-right-style",
+            "border-right-color",
+        ],
+        "border-block" => &[
+            "border-top-width",
+            "border-top-style",
+            "border-top-color",
+            "border-bottom-width",
+            "border-bottom-style",
+            "border-bottom-color",
+        ],
+        "border-block-start" | "border-block-end" | "border-inline-start" | "border-inline-end" => border(name),
+        "border-start-start-radius" => &["border-top-left-radius"],
+        "border-start-end-radius" => &["border-top-right-radius"],
+        "border-end-end-radius" => &["border-bottom-right-radius"],
+        "border-end-start-radius" => &["border-bottom-left-radius"],
+        "word-wrap" => &["overflow-wrap"],
+        "font-width" => &["font-stretch"],
+        "grid-gap" => &["row-gap", "column-gap"],
+        "grid-row-gap" => &["row-gap"],
+        "grid-column-gap" => &["column-gap"],
+        "page-break-inside" => &["break-inside"],
+        "text-wrap-style" => &["text-wrap"],
+        n if SIDE.contains(&n) => border(n),
+        _ => &[],
+    }
+}
+
+/// Longhands that are copied on their own, though they are written together
+/// here most of the time.
+const ALONE: [&str; 16] = [
+    "border-top-width",
+    "border-right-width",
+    "border-bottom-width",
+    "border-left-width",
+    "border-top-style",
+    "border-right-style",
+    "border-bottom-style",
+    "border-left-style",
+    "border-top-color",
+    "border-right-color",
+    "border-bottom-color",
+    "border-left-color",
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "border-bottom-right-radius",
+    "border-bottom-left-radius",
+];
+
 fn wide(name: &str, w: Wide, out: &mut Vec<Property>) {
+    for n in physical(name) {
+        out.push(Property::Wide(n, w));
+    }
+    if let Some(n) = ALONE.iter().find(|n| **n == name) {
+        out.push(Property::Wide(n, w));
+    }
+    let short = match name {
+        "font-variant" => "font-variant-",
+        "font-synthesis" => "font-synthesis-",
+        "text-emphasis" => "text-emphasis-",
+        "-webkit-text-stroke" => "-webkit-text-stroke-",
+        _ => name,
+    };
+    let is_meant = |n: &str| name == "all" || n == name || short != name && n.starts_with(short);
+    out.extend(small::names().filter(|n| is_meant(n)).map(|n| Property::Wide(n, w)));
     if name == "all" {
         for (_, l) in GROUPS {
             out.extend(l.iter().map(|l| Property::Wide(l, w)));
@@ -772,6 +951,19 @@ fn family(v: &[Cv]) -> Option<Property> {
     Some(Property::FontFamily(list.into()))
 }
 
+/// A mark in front of a list item, which may be any text or have any name.
+fn list_style(v: &Cv) -> Option<[Property; 2]> {
+    let (style, name) = match v {
+        Cv::Str(s) => (ListStyle::Other, format!("\"{}\"", s.replace('"', "\\\""))),
+        v => match ListStyle::parse(&keyword(v)?) {
+            Some(ListStyle::Other) => return None,
+            Some(s) => (s, "none".into()),
+            None => (ListStyle::Other, v.ident()?.into()),
+        },
+    };
+    Some([Property::ListStyle(style), Property::Word(small::Word::ListName, small::Raw::Text(name.into()))])
+}
+
 fn font_size(v: &Cv) -> Option<Property> {
     let Some(k) = v.ident() else { return length(v).map(Property::FontSize) };
     Some(match k.to_ascii_lowercase().as_str() {
@@ -844,7 +1036,17 @@ fn font(v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
     let first_family = v.iter().position(|c| *c == Cv::Comma).unwrap_or(v.len());
     let head = &v[..first_family];
     let mut items = head.iter().enumerate().filter(|(_, c)| **c != Cv::Space);
-    let (mut weight, mut italic, mut width) = (Weight::Absolute(400), false, 100.0);
+    if let [c] = &*words(v)
+        && ["caption", "icon", "menu", "message-box", "small-caption", "status-bar"].iter().any(|k| c.is(k))
+    {
+        // What the system uses for its own windows.
+        let size = if cfg!(windows) { 12.0 } else { 13.333 };
+        out.extend([Property::PlainFont, Property::FontFamily("system-ui".into()), Property::FontSize(Calc::Px(size))]);
+        out.extend([Property::FontWeight(Weight::Absolute(400)), Property::Italic(false), Property::FontWidth(100.0)]);
+        out.push(Property::LineHeight(LineHeightValue::Normal));
+        return Some(());
+    }
+    let (mut weight, mut italic, mut width, mut caps) = (Weight::Absolute(400), false, 100.0, false);
     let (size_at, size_prop) = loop {
         let (i, c) = items.next()?;
         if matches!(c.ident(), Some("italic" | "oblique")) {
@@ -855,11 +1057,16 @@ fn font(v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             width = w;
         } else if let Some(s) = font_size(c) {
             break (i, s);
-        } else if !matches!(c.ident(), Some("small-caps")) {
+        } else if c.is("small-caps") {
+            caps = true;
+        } else {
             return None;
         }
     };
     let mut rest = trim(&v[size_at + 1..]);
+    let first = out.len();
+    out.push(Property::PlainFont);
+    out.extend(caps.then(|| Property::Word(small::Word::Caps, small::Raw::Text("small-caps".into()))));
     let mut lh = LineHeightValue::Normal;
     if let [Cv::Slash, tail @ ..] = rest {
         let tail = trim(tail);
@@ -873,6 +1080,8 @@ fn font(v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
     out.push(Property::FontWidth(width));
     out.push(Property::FontAxes(Axes::default()));
     out.push(Property::LineHeight(lh));
+    // The usual ones first.
+    out[first..].rotate_left(1 + usize::from(caps));
     Some(())
 }
 
@@ -1000,6 +1209,7 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         }),
         "isolation" => Property::Context(0, k? == "isolate", false),
         "will-change" => {
+            out.extend(small::parse(name, &w)?.into_iter().map(|(w, r)| Property::Word(w, r)));
             let any = |names: &[&str]| v.iter().any(|c| keyword(c).is_some_and(|k| names.contains(&&*k)));
             let contains =
                 any(&["transform", "translate", "rotate", "scale", "perspective", "filter", "backdrop-filter"]);
@@ -1007,6 +1217,7 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             Property::Context(1, contains || stacks, contains)
         }
         "contain" => {
+            out.extend(small::parse(name, &w)?.into_iter().map(|(w, r)| Property::Word(w, r)));
             let names = ["layout", "paint", "strict", "content"];
             let contains = v.iter().any(|c| keyword(c).is_some_and(|k| names.contains(&&*k)));
             Property::Context(2, contains, contains)
@@ -1186,7 +1397,11 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             return Some(());
         }
         "border-collapse" => Property::BorderCollapse(k? == "collapse"),
-        "border-spacing" => Property::BorderSpacing(length(first)?),
+        "border-spacing" => {
+            let x = length(first)?;
+            let y = w.get(1).map_or(Some(x.clone()), |c| length(c))?;
+            Property::BorderSpacing(Box::new([x, y]))
+        }
         "color" => Property::Color(color::parse(one?)?),
         "background-color" => Property::Background(color::parse(one?)?),
         "background" => return background::shorthand(v, false, out),
@@ -1230,7 +1445,7 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         "text-align" => Property::TextAlign(TextAlign::parse(k?)?),
         "text-indent" => Property::TextIndent(length(first)?),
         "text-decoration-line" => {
-            Property::Underline(w.iter().any(|c| c.is("underline")), w.iter().any(|c| c.is("line-through")))
+            Property::Underline(["underline", "overline", "line-through"].map(|k| w.iter().any(|c| c.is(k))))
         }
         "text-decoration" | "-webkit-text-decoration" => {
             let (mut color, mut look, mut width) = (None, LineStyle::Solid, None);
@@ -1243,8 +1458,8 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
                     width = Some(l);
                 }
             }
-            let lines = (w.iter().any(|c| c.is("underline")), w.iter().any(|c| c.is("line-through")));
-            out.extend([Property::Underline(lines.0, lines.1), Property::LineColor(color)]);
+            let lines = ["underline", "overline", "line-through"].map(|k| w.iter().any(|c| c.is(k)));
+            out.extend([Property::Underline(lines), Property::LineColor(color)]);
             out.extend([Property::LineLook(look), Property::LineWidth(width)]);
             return Some(());
         }
@@ -1253,12 +1468,45 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         "text-decoration-thickness" => Property::LineWidth(one.and_then(length)),
         "text-underline-offset" => Property::UnderlineOffset(one.and_then(length)),
         "text-transform" => Property::TextTransform(TextTransform::parse(k?)?),
-        "white-space" => Property::WhiteSpace(WhiteSpace::parse(k?)?),
-        "text-wrap" | "text-wrap-mode" | "text-wrap-style" => match k? {
-            "nowrap" => Property::WhiteSpace(WhiteSpace::NoWrap),
-            "balance" => Property::Balance(true),
-            _ => Property::Balance(false),
+        "white-space" => match WhiteSpace::parse(k?) {
+            Some(w) if one.is_some() => Property::WhiteSpace(w),
+            _ => {
+                let (mut spaces, mut wraps) = (Spaces::Collapse, true);
+                for c in &w {
+                    match keyword(c)?.as_str() {
+                        "wrap" => {}
+                        "nowrap" => wraps = false,
+                        k => spaces = Spaces::parse(k)?,
+                    }
+                }
+                out.push(Property::Spaces(spaces));
+                Property::Wraps(wraps)
+            }
         },
+        "white-space-collapse" => Property::Spaces(Spaces::parse(k?)?),
+        "text-wrap-mode" => Property::Wraps(match k? {
+            "wrap" => true,
+            "nowrap" => false,
+            _ => return None,
+        }),
+        "text-wrap-style" => Property::Balance(match k? {
+            "balance" => true,
+            "auto" | "stable" | "pretty" => false,
+            _ => return None,
+        }),
+        "text-wrap" => {
+            let (mut wraps, mut balance) = (true, false);
+            for c in &w {
+                match keyword(c)?.as_str() {
+                    "wrap" | "auto" | "stable" | "pretty" => {}
+                    "nowrap" => wraps = false,
+                    "balance" => balance = true,
+                    _ => return None,
+                }
+            }
+            out.push(Property::Wraps(wraps));
+            Property::Balance(balance)
+        }
         "vertical-align" => match k {
             Some("baseline") => Property::VerticalAlign(VerticalAlign::Baseline),
             Some("sub") => Property::VerticalAlign(VerticalAlign::Sub),
@@ -1270,21 +1518,29 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             None => Property::VerticalShift(length(one?)?),
         },
         "overflow-wrap" | "word-wrap" => Property::BreakWord(k? != "normal"),
-        "word-break" => Property::BreakWord(matches!(k?, "break-all" | "break-word")),
-        "list-style-type" => Property::ListStyle(ListStyle::parse(k?)?),
+        "list-style-type" => {
+            out.extend(list_style(one?)?);
+            return Some(());
+        }
+        "list-style-image" => return if k == Some("none") { Some(()) } else { None },
         "list-style-position" => Property::ListInside(match k? {
             "inside" => true,
             "outside" => false,
             _ => return None,
         }),
         "list-style" => {
-            let style = w.iter().filter_map(|c| ListStyle::parse(&keyword(c)?)).next_back();
-            let is_known = |c: &&Cv| !matches!(keyword(c).as_deref(), Some(k) if !matches!(k, "inside" | "outside") && ListStyle::parse(k).is_none());
-            if !w.iter().all(is_known) {
-                return None;
+            let (mut style, mut image) = (None, false);
+            for c in &w {
+                match c {
+                    Cv::Func(..) => image = true,
+                    c if c.is("inside") || c.is("outside") => {}
+                    c => style = Some(list_style(c)?),
+                }
             }
-            out.push(Property::ListInside(w.iter().any(|c| c.is("inside"))));
-            Property::ListStyle(style.unwrap_or(ListStyle::Disc))
+            // Pictures are not shown, but there is a mark in any case.
+            let style = style.filter(|_| !image).or_else(|| list_style(&Cv::Ident("disc".into())));
+            out.extend(style?);
+            Property::ListInside(w.iter().any(|c| c.is("inside")))
         }
         "flex-direction" => Property::FlexDirection(FlexDirection::parse(k?)?),
         "flex-wrap" => Property::FlexWrap(FlexWrap::parse(k?)?),
@@ -1531,10 +1787,20 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
                             ContentPart::Attr(words(a).first()?.ident()?.to_ascii_lowercase().into())
                         }
                         Cv::Func(n, a) if n == "counter" || n == "counters" => {
-                            let a = words(a);
-                            let style = a.last().and_then(|c| ListStyle::parse(c.ident()?));
-                            ContentPart::Counter(a.first()?.ident()?.into(), style.unwrap_or(ListStyle::Decimal))
+                            let all: Vec<_> = words(a).into_iter().filter(|c| **c != Cv::Comma).collect();
+                            let (name, rest) = all.split_first()?;
+                            let (between, rest) = match (n == "counters", rest) {
+                                (true, [Cv::Str(s), rest @ ..]) => (Some(s.as_str().into()), rest),
+                                (true, _) => return None,
+                                (false, rest) => (None, rest),
+                            };
+                            let style = rest.first().map_or(Some("decimal"), |c| c.ident())?;
+                            ContentPart::Counter(name.ident()?.into(), between, style.into())
                         }
+                        c if c.is("open-quote") => ContentPart::Quote(true, true),
+                        c if c.is("close-quote") => ContentPart::Quote(false, true),
+                        c if c.is("no-open-quote") => ContentPart::Quote(true, false),
+                        c if c.is("no-close-quote") => ContentPart::Quote(false, false),
                         _ => continue,
                     });
                 }
@@ -1551,9 +1817,17 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
                     _ => return None,
                 }
             }
-            Property::Counters { increment: name == "counter-increment", list: list.into() }
+            let kind = match name {
+                "counter-increment" => Counting::Increment,
+                "counter-set" => Counting::Set,
+                _ => Counting::Reset,
+            };
+            Property::Counters { kind, list: list.into() }
         }
-        _ => return None,
+        _ => {
+            out.extend(small::parse(name, &w)?.into_iter().map(|(w, r)| Property::Word(w, r)));
+            return Some(());
+        }
     };
     out.push(p);
     Some(())
@@ -1653,7 +1927,7 @@ impl Property {
             Property::BorderColor(i, v) => s.border_color[*i] = *v,
             Property::Radius(i, v) => s.radius[*i] = len(v),
             Property::BorderCollapse(v) => s.border_collapse = *v,
-            Property::BorderSpacing(v) => s.border_spacing = px(v),
+            Property::BorderSpacing(v) => s.border_spacing = [px(&v[0]), px(&v[1])],
             Property::Color(v) => s.color = v.unwrap_or(parent.color),
             Property::Background(v) => s.background = *v,
             Property::Layers { mask, part } => {
@@ -1716,9 +1990,7 @@ impl Property {
             Property::Flow(p) => p.apply(s, parent, u),
             Property::TextAlign(v) => s.text_align = *v,
             Property::TextIndent(v) => s.text_indent = len(v),
-            Property::Underline(under, through) => {
-                (s.underline, s.line_through) = (*under, *through);
-            }
+            Property::Underline(l) => [s.underline, s.overline, s.line_through] = *l,
             Property::TextTransform(v) => s.text_transform = *v,
             Property::WhiteSpace(v) => s.white_space = *v,
             Property::VerticalAlign(v) => s.vertical_align = *v,
@@ -1762,9 +2034,19 @@ impl Property {
             Property::RowGap(v) => s.row_gap = len(v),
             Property::ColumnGap(v) => (s.column_gap, s.has_gap) = (len(v), true),
             Property::Content(v) => s.content = v.clone(),
-            Property::Counters { increment: false, list } => s.counter_reset = Some(list.clone()),
-            Property::Counters { increment: true, list } => s.counter_increment = Some(list.clone()),
+            Property::Counters { kind, list } => {
+                let list = Some(list.clone()).filter(|l| !l.is_empty());
+                match kind {
+                    Counting::Reset => s.counter_reset = list,
+                    Counting::Increment => s.counter_increment = list,
+                    Counting::Set => s.counter_set = list,
+                }
+            }
             Property::Balance(v) => s.balance = *v,
+            Property::Spaces(v) => s.white_space = s.white_space.with(Some(*v), None),
+            Property::Wraps(v) => s.white_space = s.white_space.with(None, Some(*v)),
+            Property::Word(w, raw) => s.words.apply(*w, raw, u),
+            Property::PlainFont => s.words.reset_font(),
             Property::Ellipsis(v) => s.ellipsis = *v,
             Property::LineClamp(v) => s.line_clamp = *v,
             Property::Shadows(v) => {

@@ -38,8 +38,8 @@ center { text-align: -webkit-center }
 a:link { color: #0000ee; text-decoration: underline }
 hr { border: 1px inset; margin: .5em auto; color: #808080 }
 abbr[title] { text-decoration: underline }
-q::before { content: "\201C" }
-q::after { content: "\201D" }
+q::before { content: open-quote }
+q::after { content: close-quote }
 
 table { display: table; border-spacing: 2px; border-collapse: separate; box-sizing: border-box; text-indent: 0 }
 thead, tbody, tfoot { display: table-row-group; vertical-align: middle }

@@ -3,6 +3,7 @@
 use super::boxes::{BoxNode, Item};
 use super::{Child, Ctx, Edges, Fragment, FragmentKind, Inner, Out, Pending, Space, relative_offset};
 use crate::css::property::{Bidi, Clear, Float, LineHeight, TextAlign, TextTransform, VerticalAlign, WhiteSpace};
+use crate::css::words::{Word as Rule, unquoted};
 use crate::dom::NodeId;
 use crate::style::ComputedStyle;
 use crate::text::{Metrics, Shaped, Shaper};
@@ -49,8 +50,20 @@ fn no_line_start(c: char) -> bool {
     matches!(c, '、' | '。' | '，' | '．' | '！' | '？' | '）' | '」' | '』' | '】' | '〉' | '》' | 'ー' | '：' | '；')
 }
 
+/// A place where a word may end with a hyphen. Otherwise nobody sees it.
+const SOFT_HYPHEN: char = '\u{AD}';
+
+/// Marks belong to the character in front of them.
+fn is_mark(c: char) -> bool {
+    matches!(c as u32, 0x300..=0x36F | 0x200D | 0xFE00..=0xFE0F | 0x1F3FB..=0x1F3FF)
+}
+
 /// Splits a word at its inner break opportunities.
-fn segments(word: &str) -> Vec<&str> {
+fn segments<'t>(word: &'t str, s: &ComputedStyle) -> Vec<&'t str> {
+    let (rule, strict) = (s.words.get(Rule::WordBreak), s.words.get(Rule::LineBreak));
+    // Marks belong to the character in front of them.
+    let every = rule == "break-all" || strict == "anywhere";
+    let (keeps, soft) = (rule == "keep-all", s.words.get(Rule::Hyphens) != "none");
     let mut out = Vec::new();
     let mut start = 0;
     let mut prev: Option<char> = None;
@@ -60,10 +73,18 @@ fn segments(word: &str) -> Vec<&str> {
                 && c.is_alphanumeric()
                 && i > start + p.len_utf8()
                 && !(p == '-' && c.is_ascii_digit());
-            let cjk = (is_ideographic(p) || is_ideographic(c))
+            let cjk = !keeps
+                && (is_ideographic(p) || is_ideographic(c))
                 && !no_line_start(c)
                 && !matches!(p, '（' | '「' | '『' | '【' | '〈' | '《');
-            if hyphen || cjk || p == '\u{200B}' || matches!(p, '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200A}') {
+            let inner = every && !is_mark(c) && (strict == "anywhere" || p.is_alphanumeric() && c.is_alphanumeric());
+            if hyphen
+                || cjk
+                || inner
+                || soft && p == SOFT_HYPHEN
+                || p == '\u{200B}'
+                || matches!(p, '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200A}')
+            {
                 out.push(&word[start..i]);
                 start = i;
             }
@@ -104,7 +125,13 @@ fn extent(s: &ComputedStyle, m: &Metrics) -> (f32, f32) {
         LineHeight::Px(p) => p,
     };
     let above = m.ascent + ((line - content) / 2.0).floor();
-    (above, line - above)
+    let mut both = (above, line - above);
+    if s.words.get(Rule::EmphasisStyle) != "none" {
+        // Room for the marks, which are half as large as the letters.
+        let more = ((m.ascent + m.descent) / 2.0 - (line - content)).max(0.0).ceil();
+        if s.words.get(Rule::EmphasisPlace).starts_with("under") { both.1 += more } else { both.0 += more }
+    }
+    both
 }
 
 /// Number of lines at a given width; a word that does not fit counts double.
@@ -266,10 +293,34 @@ pub struct Words {
 
 fn split(shape: &mut Shaper, text: &str, style: &ComputedStyle, levels: Option<&[u8]>, base: u8, out: &mut Words) {
     let text = transform(text, style.text_transform);
+    let text = match style.words.get(Rule::Secret) {
+        "none" => text,
+        kind => {
+            let signs = [("disc", '•'), ("circle", '◦'), ("square", '■')];
+            let sign = signs.iter().find(|k| k.0 == kind).map_or('•', |k| k.1);
+            text.chars().map(|c| if c == '\n' { c } else { sign }).collect()
+        }
+    };
     let preserve = matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
     let newlines = preserve || style.white_space == WhiteSpace::PreLine;
     let wrap = wraps(style);
-    let space = shape(" ");
+    let mut space = shape(" ");
+    let spacing = style.words.px(Rule::WordSpacing);
+    if spacing != 0.0 {
+        space = Arc::new(Shaped {
+            text: space.text.clone(),
+            glyphs: space.glyphs.clone(),
+            width: space.width + spacing,
+            ..*space
+        });
+    }
+    // Tabs end at the next of these places, counted in spaces.
+    let tab = style.words.get(Rule::TabSize);
+    let tab = match tab.strip_suffix("px") {
+        Some(px) => (px.parse().unwrap_or(0.0) / space.width.max(0.1)).round(),
+        None => tab.parse::<f32>().unwrap_or(8.0),
+    }
+    .clamp(0.0, 1000.0) as usize;
     let (mut after_space, mut opportunity) = out.from;
     let level_at = |i: usize| levels.map_or(0, |l| l.get(i).copied().unwrap_or(base));
     let mut push = |kind, shaped, width, break_before, level| {
@@ -287,7 +338,10 @@ fn split(shape: &mut Shaper, text: &str, style: &ComputedStyle, levels: Option<&
             rest = &rest[1..];
         } else if is_space(c) {
             if preserve {
-                let n = if c == '\t' { 8 } else { 1 };
+                let line = text[..at].rfind('\n').map_or(0, |i| i + 1);
+                let column =
+                    |t: &str| t.chars().fold(0, |x, c| if c == '\t' { x + tab - x % tab.max(1) } else { x + 1 });
+                let n = if c == '\t' { tab - column(&text[line..at]) % tab.max(1) } else { 1 };
                 for _ in 0..n {
                     push(WordKind::PreservedSpace, Some(space.clone()), space.width, false, level_at(at));
                 }
@@ -306,7 +360,7 @@ fn split(shape: &mut Shaper, text: &str, style: &ComputedStyle, levels: Option<&
         } else {
             let end = rest.find(is_space).unwrap_or(rest.len());
             let mut next = at;
-            for (i, whole) in segments(&rest[..end]).into_iter().enumerate() {
+            for (i, whole) in segments(&rest[..end], style).into_iter().enumerate() {
                 let seg = whole.trim_matches('\u{200B}');
                 let seg_at = next + (whole.len() - whole.trim_start_matches('\u{200B}').len());
                 next += whole.len();
@@ -333,7 +387,7 @@ fn split(shape: &mut Shaper, text: &str, style: &ComputedStyle, levels: Option<&
             {
                 let one = last.to_string();
                 let pair = shape(&format!("{one} ")).width;
-                kerned = Some(pair - shape(&one).width);
+                kerned = Some(pair - shape(&one).width + spacing);
             } else {
                 kerned = None;
             }
@@ -398,7 +452,8 @@ impl<'a> Ctx<'a> {
                         }
                     };
                     (after_space, opportunity) = words.to;
-                    let breaks = style.break_word && wraps(style) && !measure;
+                    let may = style.break_word || style.words.get(Rule::WordBreak) == "break-word";
+                    let breaks = may && wraps(style) && !measure;
                     let mut push = |kind, width, break_before, level| {
                         out.push(Token { kind, width, node: *node, style, break_before, level });
                     };
@@ -502,6 +557,17 @@ impl<'a> Ctx<'a> {
             edge_levels(&mut out, base, width);
         }
         out
+    }
+
+    /// A word that may be divided behind this token, with its hyphen, and how
+    /// much longer that is.
+    fn hyphenated(&self, t: &Token<'a>) -> Option<(Arc<Shaped>, f32)> {
+        let Kind::Word(w) = &t.kind else { return None };
+        let head = w.text.strip_suffix(SOFT_HYPHEN)?;
+        let own = unquoted(t.style.words.get(Rule::HyphenCharacter));
+        let word = self.text.shape(&format!("{head}{}", own.as_deref().unwrap_or("-")), t.style);
+        let more = word.width - w.width;
+        Some((word, more))
     }
 
     /// Splits a text into words. `from` and the result's `to` say whether a
@@ -666,7 +732,12 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             if t.break_before && i > start {
-                last_break = i;
+                // A word may only end here if its hyphen fits as well.
+                let hyphen = i.checked_sub(1).and_then(|p| self.hyphenated(&tokens[p]));
+                let fits = hyphen.is_none_or(|(_, w)| x + w <= lines.width.min(balanced) + 0.02);
+                if fits || last_break <= start {
+                    last_break = i;
+                }
             }
             // Closing tags after a trailing space must not start a new line either.
             let hangs = matches!(t.kind, Kind::Space { .. }) || t.width <= 0.0;
@@ -706,6 +777,10 @@ impl<'a> Ctx<'a> {
                     lines.finish(&mut tokens[start..end], if start == 0 { indent } else { 0.0 }, true);
                     start = tokens.len();
                     break;
+                }
+                if !last && let Some((word, more)) = self.hyphenated(&tokens[end - 1]) {
+                    let t = &mut tokens[end - 1];
+                    (t.width, t.kind) = (t.width + more, Kind::Word(word));
                 }
                 lines.finish(&mut tokens[start..end], if start == 0 { indent } else { 0.0 }, last);
                 if let Kind::Break(clear) = tokens[end - 1].kind {
@@ -786,7 +861,6 @@ impl<'a> LineBuilder<'_, 'a> {
     fn cut_word(&self, t: &mut Token<'a>, room: f32, at_least_one: bool) -> bool {
         let Kind::Word(word) = &t.kind else { return false };
         // Marks belong to the character in front of them.
-        let is_mark = |c: char| matches!(c as u32, 0x300..=0x36F | 0x200D | 0xFE00..=0xFE0F | 0x1F3FB..=0x1F3FF);
         let ends: Vec<usize> = word.text.char_indices().filter(|c| c.0 > 0 && !is_mark(c.1)).map(|c| c.0).collect();
         let shape = |n: usize| self.ctx.text.shape(&word.text[..ends[n]], t.style);
         let n = ends.iter().enumerate().collect::<Vec<_>>().partition_point(|(n, _)| shape(*n).width <= room + 0.02);
@@ -848,7 +922,12 @@ impl<'a> LineBuilder<'_, 'a> {
         let room = self.width - used - indent;
         let free = room.max(0.0);
         let rtl = self.b.style.rtl;
-        let align = self.b.style.text_align;
+        // The last line may lie somewhere else.
+        let (align, last) = match self.b.style.words.get(Rule::AlignLast) {
+            "auto" => (self.b.style.text_align, last),
+            _ if !last => (self.b.style.text_align, last),
+            k => (TextAlign::parse(k).unwrap_or(TextAlign::Start), false),
+        };
         let mut stretch = 0.0;
         let mut x = self.left
             + if rtl { 0.0 } else { indent }

@@ -9,6 +9,7 @@ use crate::css::property::{Display, LineHeight, Size, parse_declaration};
 use crate::css::selector::Pseudo;
 use crate::css::syntax::scan_until;
 use crate::css::values::Lp;
+use crate::css::words::Word;
 use crate::dom::NodeId;
 use crate::style::ComputedStyle;
 
@@ -19,53 +20,70 @@ use fastshark_js::vm::{Call, Vm};
 
 /// Properties by the names of CSS. Those the engine does not show yet are here
 /// as well, because pages set them and read them back.
-const NAMES: &str = "align-content align-items align-self all animation animation-delay animation-direction \
-animation-range animation-range-end animation-range-start animation-timeline scroll-timeline scroll-timeline-axis \
-scroll-timeline-name view-timeline view-timeline-axis view-timeline-inset view-timeline-name \
-animation-duration animation-fill-mode animation-iteration-count animation-name animation-play-state \
-anchor-name anchor-scope field-sizing interpolate-size position-anchor position-area position-try position-try-fallbacks position-try-order \
-position-visibility animation-timing-function appearance aspect-ratio backdrop-filter backface-visibility background \
+const NAMES: &str = "accent-color align-content align-items align-self all anchor-name anchor-scope animation animation-delay \
+animation-direction animation-duration animation-fill-mode animation-iteration-count animation-name \
+animation-play-state animation-range animation-range-end animation-range-start animation-timeline \
+animation-timing-function appearance aspect-ratio backdrop-filter backface-visibility background \
 background-attachment background-blend-mode background-clip background-color background-image background-origin \
-background-position background-position-x background-position-y background-repeat background-size block-size border \
-border-block border-block-color border-block-end border-block-start border-block-style border-block-width \
-border-bottom border-bottom-color border-bottom-left-radius border-bottom-right-radius border-bottom-style \
-border-bottom-width border-collapse border-color border-image border-image-source border-inline border-inline-end \
-border-inline-end-color border-inline-end-width border-inline-start border-inline-start-color \
-border-inline-start-width border-left border-left-color border-left-style border-left-width border-radius \
-border-right border-right-color border-right-style border-right-width border-spacing border-style border-top \
-border-top-color border-top-left-radius border-top-right-radius border-top-style border-top-width border-width bottom \
-box-shadow box-sizing break-after break-before break-inside caption-side caret-color clear clip clip-path clip-rule \
-color color-scheme column-count column-fill column-gap column-rule column-span column-width columns contain \
-contain-intrinsic-size container container-name container-type content content-visibility counter-increment \
-counter-reset cursor direction display empty-cells fill fill-opacity fill-rule filter flex flex-basis flex-direction \
-flex-flow flex-grow flex-shrink flex-wrap float font font-family font-feature-settings font-kerning font-size \
-font-stretch font-style font-variant font-variant-numeric font-variation-settings font-weight gap grid grid-area \
-grid-auto-columns grid-auto-flow grid-auto-rows grid-column grid-column-end grid-column-gap grid-column-start \
-grid-gap grid-row grid-row-end grid-row-gap grid-row-start grid-template grid-template-areas grid-template-columns \
-grid-template-rows height hyphens image-rendering inline-size inset inset-block inset-block-end inset-block-start \
-inset-inline inset-inline-end inset-inline-start isolation justify-content justify-items justify-self left \
-letter-spacing line-break line-height list-style list-style-image list-style-position list-style-type margin \
-margin-block margin-block-end margin-block-start margin-bottom margin-inline margin-inline-end margin-inline-start \
-margin-left margin-right margin-top mask mask-image mask-position mask-repeat mask-size max-block-size max-height \
-max-inline-size max-width min-block-size min-height min-inline-size min-width mix-blend-mode object-fit \
-object-position offset opacity order orphans outline outline-color outline-offset outline-style outline-width \
-overflow overflow-anchor overflow-wrap overflow-x overflow-y overscroll-behavior overscroll-behavior-x \
+background-position background-position-x background-position-y background-repeat background-size block-size \
+border border-block border-block-color border-block-end border-block-end-color border-block-end-style \
+border-block-end-width border-block-start border-block-start-color border-block-start-style \
+border-block-start-width border-block-style border-block-width border-bottom border-bottom-color \
+border-bottom-left-radius border-bottom-right-radius border-bottom-style border-bottom-width border-collapse \
+border-color border-end-end-radius border-end-start-radius border-image border-image-outset border-image-repeat \
+border-image-slice border-image-source border-image-width border-inline border-inline-color border-inline-end \
+border-inline-end-color border-inline-end-style border-inline-end-width border-inline-start \
+border-inline-start-color border-inline-start-style border-inline-start-width border-inline-style \
+border-inline-width border-left border-left-color border-left-style border-left-width border-radius border-right \
+border-right-color border-right-style border-right-width border-spacing border-start-end-radius \
+border-start-start-radius border-style border-top border-top-color border-top-left-radius \
+border-top-right-radius border-top-style border-top-width border-width bottom box-shadow box-sizing break-after \
+break-before break-inside caption-side caret-color clear clip clip-path clip-rule color color-scheme \
+column-count column-fill column-gap column-rule column-rule-color column-rule-style column-rule-width \
+column-span column-width columns contain contain-intrinsic-size container container-name container-type content \
+content-visibility counter-increment counter-reset counter-set cursor direction display empty-cells field-sizing \
+fill fill-opacity fill-rule filter flex flex-basis flex-direction flex-flow flex-grow flex-shrink flex-wrap \
+float font font-family font-feature-settings font-kerning font-optical-sizing font-size font-stretch font-style \
+font-synthesis font-synthesis-small-caps font-synthesis-style font-synthesis-weight font-variant \
+font-variant-alternates font-variant-caps font-variant-east-asian font-variant-ligatures font-variant-numeric \
+font-variant-position font-variation-settings font-weight gap grid grid-area grid-auto-columns grid-auto-flow \
+grid-auto-rows grid-column grid-column-end grid-column-gap grid-column-start grid-gap grid-row grid-row-end \
+grid-row-gap grid-row-start grid-template grid-template-areas grid-template-columns grid-template-rows height \
+hyphenate-character hyphens image-rendering inline-size inset inset-block inset-block-end inset-block-start \
+inset-inline inset-inline-end inset-inline-start interpolate-size isolation justify-content justify-items \
+justify-self left letter-spacing line-break line-height list-style list-style-image list-style-position \
+list-style-type margin margin-block margin-block-end margin-block-start margin-bottom margin-inline \
+margin-inline-end margin-inline-start margin-left margin-right margin-top mask mask-clip mask-composite \
+mask-image mask-origin mask-position mask-repeat mask-size max-block-size max-height max-inline-size max-width \
+min-block-size min-height min-inline-size min-width mix-blend-mode object-fit object-position offset opacity \
+order orphans outline outline-color outline-offset outline-style outline-width overflow overflow-anchor \
+overflow-block overflow-inline overflow-wrap overflow-x overflow-y overscroll-behavior overscroll-behavior-x \
 overscroll-behavior-y padding padding-block padding-block-end padding-block-start padding-bottom padding-inline \
-padding-inline-end padding-inline-start padding-left padding-right padding-top page-break-after page-break-before \
-page-break-inside paint-order perspective perspective-origin place-content place-items place-self pointer-events \
-position quotes resize right rotate row-gap scale scroll-behavior scroll-margin scroll-margin-top scroll-padding \
-scroll-padding-top scroll-snap-align scroll-snap-stop scroll-snap-type scrollbar-color scrollbar-gutter \
-scrollbar-width shape-outside src stroke stroke-dasharray stroke-dashoffset stroke-linecap stroke-linejoin \
-stroke-opacity stroke-width tab-size table-layout text-align text-align-last text-anchor text-decoration \
-text-decoration-color text-decoration-line text-decoration-skip-ink text-decoration-style text-decoration-thickness \
-text-emphasis text-indent text-justify text-orientation text-overflow text-rendering text-shadow text-size-adjust \
-text-transform text-underline-offset text-wrap top touch-action transform transform-box transform-origin \
+padding-inline-end padding-inline-start padding-left padding-right padding-top page page-break-after \
+page-break-before page-break-inside paint-order perspective perspective-origin place-content place-items \
+place-self pointer-events position position-anchor position-area position-try position-try-fallbacks \
+position-try-order position-visibility print-color-adjust quotes resize right rotate row-gap scale \
+scroll-behavior scroll-margin scroll-margin-block scroll-margin-block-end scroll-margin-block-start \
+scroll-margin-bottom scroll-margin-inline scroll-margin-inline-end scroll-margin-inline-start scroll-margin-left \
+scroll-margin-right scroll-margin-top scroll-padding scroll-padding-block scroll-padding-block-end \
+scroll-padding-block-start scroll-padding-bottom scroll-padding-inline scroll-padding-inline-end \
+scroll-padding-inline-start scroll-padding-left scroll-padding-right scroll-padding-top scroll-snap-align \
+scroll-snap-stop scroll-snap-type scroll-timeline scroll-timeline-axis scroll-timeline-name scrollbar-color \
+scrollbar-gutter scrollbar-width shape-outside src stop-color stop-opacity stroke stroke-dasharray \
+stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity stroke-width tab-size \
+table-layout text-align text-align-last text-anchor text-decoration text-decoration-color text-decoration-line \
+text-decoration-skip-ink text-decoration-style text-decoration-thickness text-emphasis text-emphasis-color \
+text-emphasis-position text-emphasis-style text-indent text-justify text-orientation text-overflow \
+text-rendering text-shadow text-size-adjust text-transform text-underline-offset text-underline-position \
+text-wrap text-wrap-mode text-wrap-style top touch-action transform transform-box transform-origin \
 transform-style transition transition-delay transition-duration transition-property transition-timing-function \
-translate unicode-bidi user-select vertical-align view-transition-name visibility white-space widows width \
-will-change word-break word-spacing word-wrap writing-mode z-index zoom -webkit-appearance -webkit-box-orient \
--webkit-box-shadow -webkit-font-smoothing -webkit-line-clamp -webkit-mask-image -webkit-tap-highlight-color \
--webkit-text-fill-color -webkit-text-size-adjust -webkit-text-stroke -webkit-transform -webkit-transition \
--webkit-user-select -webkit-overflow-scrolling -webkit-animation";
+translate unicode-bidi user-select vertical-align view-timeline view-timeline-axis view-timeline-inset \
+view-timeline-name view-transition-name visibility white-space white-space-collapse widows width will-change \
+word-break word-spacing word-wrap writing-mode z-index zoom -webkit-animation -webkit-appearance \
+-webkit-box-orient -webkit-box-shadow -webkit-font-smoothing -webkit-line-clamp -webkit-mask-image \
+-webkit-mask-position-x -webkit-mask-position-y -webkit-overflow-scrolling -webkit-tap-highlight-color \
+-webkit-text-fill-color -webkit-text-security -webkit-text-size-adjust -webkit-text-stroke \
+-webkit-text-stroke-color -webkit-text-stroke-width -webkit-transform -webkit-transition -webkit-user-select";
 
 pub fn is_property(name: &str) -> bool {
     static ALL: std::sync::OnceLock<std::collections::HashSet<&str>> = std::sync::OnceLock::new();
@@ -505,7 +523,20 @@ pub fn install(vm: &mut Vm) -> Value {
 
 // ---- Computed values as text ----
 
-fn number(n: f32) -> String {
+/// Four sides, or fewer if some follow from others.
+pub(super) fn four(v: [String; 4]) -> String {
+    if v[1] != v[3] {
+        v.join(" ")
+    } else if v[0] != v[2] {
+        v[..3].join(" ")
+    } else if v[0] != v[1] {
+        v[..2].join(" ")
+    } else {
+        v[0].clone()
+    }
+}
+
+pub(super) fn number(n: f32) -> String {
     let r = (f64::from(n) * 1e4).round() / 1e4;
     if r == 0.0 { "0".into() } else { format!("{r}") }
 }
@@ -541,11 +572,11 @@ fn filter(f: &Filter, own: Color) -> String {
     }
 }
 
-fn px(n: f32) -> String {
+pub(super) fn px(n: f32) -> String {
     number(n) + "px"
 }
 
-fn color(c: Color) -> String {
+pub(super) fn color(c: Color) -> String {
     let v = c.0;
     let (a, r, g, b) = (v >> 24, v >> 16 & 255, v >> 8 & 255, v & 255);
     match a {
@@ -561,7 +592,7 @@ fn color(c: Color) -> String {
     }
 }
 
-fn gradient(g: &Gradient, own: Color) -> String {
+pub(super) fn gradient(g: &Gradient, own: Color) -> String {
     let middle = |c: &(Lp, Lp)| [&c.0, &c.1].iter().all(|l| matches!(l, Lp::Linear { px: 0.0, pct: 50.0 }));
     let at = |c: &(Lp, Lp)| if middle(c) { None } else { Some(format!("at {} {}", lp(&c.0), lp(&c.1))) };
     let (kind, head) = match &g.shape {
@@ -599,7 +630,7 @@ fn gradient(g: &Gradient, own: Color) -> String {
     format!("{}{kind}-gradient({})", if g.repeating { "repeating-" } else { "" }, all.join(", "))
 }
 
-fn lp(l: &Lp) -> String {
+pub(super) fn lp(l: &Lp) -> String {
     match l {
         Lp::Linear { px: p, pct } if *pct == 0.0 => px(*p),
         Lp::Linear { px: p, pct } if *p == 0.0 => number(*pct) + "%",
@@ -608,7 +639,7 @@ fn lp(l: &Lp) -> String {
     }
 }
 
-fn size(s: &Size, none: &str) -> String {
+pub(super) fn size(s: &Size, none: &str) -> String {
     match s {
         Size::Auto => none.into(),
         Size::Len(l) => lp(l),
@@ -642,17 +673,6 @@ fn computed(vm: &mut Vm, id: NodeId, part: Option<Pseudo>, name: &str) -> String
     }
     let used = |vm: &mut Vm| super::frames::laid_out(vm).measure(id).map(|b| (b.w, b.h));
     let side = |n: &str| ["top", "right", "bottom", "left"].iter().position(|s| *s == n);
-    let four = |v: [String; 4]| {
-        if v[1] != v[3] {
-            v.join(" ")
-        } else if v[0] != v[2] {
-            v[..3].join(" ")
-        } else if v[0] != v[1] {
-            v[..2].join(" ")
-        } else {
-            v[0].clone()
-        }
-    };
     let edges = |s: &ComputedStyle| {
         let b = s.borders();
         let p = |i: usize| s.padding[i].resolve(0.0);
@@ -664,6 +684,11 @@ fn computed(vm: &mut Vm, id: NodeId, part: Option<Pseudo>, name: &str) -> String
         let is_item = matches!(up, Some(Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid));
         if is_item && !pseudo { s.display.blockified() } else { s.display }
     };
+    let is_item = |vm: &mut Vm| {
+        let up = styles.flat.parent(world(vm).doc(), id).and_then(|p| world(vm).style_of(p));
+        let up = up.map(|p| p.display);
+        matches!(up, Some(Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid))
+    };
     match name {
         "display" => shown_as(vm).text().into(),
         "position" => s.position.text().into(),
@@ -672,7 +697,7 @@ fn computed(vm: &mut Vm, id: NodeId, part: Option<Pseudo>, name: &str) -> String
         "visibility" => if s.hidden { "hidden" } else { "visible" }.into(),
         "opacity" => number(s.opacity),
         "z-index" => s.z_index.map_or("auto".into(), |z| z.to_string()),
-        "color" | "fill" | "stroke" | "caret-color" => color(s.color),
+        "color" => color(s.color),
         "outline-color" => color(s.outline.as_ref().and_then(|o| o.color).unwrap_or(s.color)),
         "outline-style" => match &s.outline {
             Some(o) if o.is_auto => "auto",
@@ -708,7 +733,13 @@ fn computed(vm: &mut Vm, id: NodeId, part: Option<Pseudo>, name: &str) -> String
             if all.is_empty() { "none".into() } else { all.join(", ") }
         }
         "font-size" => px(s.font_size),
-        "font-family" => s.font_family.to_string(),
+        "font-family" => {
+            let quoted = |n: &str| {
+                let n = n.trim();
+                if n.contains(' ') && !n.starts_with(['"', '\'']) { format!("\"{n}\"") } else { n.into() }
+            };
+            s.font_family.split(',').map(quoted).collect::<Vec<_>>().join(", ")
+        }
         "font-weight" => s.font_weight.to_string(),
         "font-stretch" => format!("{}%", number(s.font_width)),
         "font-variation-settings" if s.font_axes.is_empty() => "normal".into(),
@@ -736,14 +767,11 @@ fn computed(vm: &mut Vm, id: NodeId, part: Option<Pseudo>, name: &str) -> String
         "text-indent" => lp(&s.text_indent),
         "white-space" => s.white_space.text().into(),
         "direction" => if s.rtl { "rtl" } else { "ltr" }.into(),
-        "text-decoration" | "text-decoration-line" => if s.underline {
-            "underline"
-        } else if s.line_through {
-            "line-through"
-        } else {
-            "none"
+        "text-decoration-line" => {
+            let all = [(s.underline, "underline"), (s.overline, "overline"), (s.line_through, "line-through")];
+            let all: Vec<&str> = all.into_iter().filter_map(|(on, n)| on.then_some(n)).collect();
+            if all.is_empty() { "none".into() } else { all.join(" ") }
         }
-        .into(),
         "box-sizing" => if s.border_box { "border-box" } else { "content-box" }.into(),
         "overflow-x" => s.used_overflow()[0].text().into(),
         "overflow-y" => s.used_overflow()[1].text().into(),
@@ -763,10 +791,23 @@ fn computed(vm: &mut Vm, id: NodeId, part: Option<Pseudo>, name: &str) -> String
         "justify-content" => s.justify_content.text().into(),
         "justify-items" => s.justify_items.text().into(),
         "justify-self" => s.justify_self.text().into(),
+        "row-gap" | "grid-row-gap" if s.row_gap == Lp::ZERO && !s.has_gap => "normal".into(),
         "row-gap" | "grid-row-gap" => lp(&s.row_gap),
+        "column-gap" | "grid-column-gap" if s.column_gap == Lp::ZERO && !s.has_gap => "normal".into(),
         "column-gap" | "grid-column-gap" => lp(&s.column_gap),
-        "gap" | "grid-gap" => format!("{} {}", lp(&s.row_gap), lp(&s.column_gap)),
+        "transform-origin" => {
+            let (w, h) = used(vm).unwrap_or_default();
+            let half = (Lp::Linear { px: 0.0, pct: 50.0 }, Lp::Linear { px: 0.0, pct: 50.0 });
+            let (x, y) = s.transform.as_ref().map_or(&half, |t| t.origin());
+            format!("{} {}", px(x.resolve(w)), px(y.resolve(h)))
+        }
+        "translate" | "rotate" | "scale" => {
+            s.transform.as_ref().and_then(|t| t.single(name)).unwrap_or_else(|| "none".into())
+        }
         "object-fit" => s.object_fit.text().into(),
+        "list-style-type" if s.list_style == crate::css::property::ListStyle::Other => {
+            s.words.get(Word::ListName).into()
+        }
         "list-style-type" => s.list_style.text().into(),
         "border-collapse" => if s.border_collapse { "collapse" } else { "separate" }.into(),
         "box-shadow" if s.shadows.is_some() => {
@@ -775,10 +816,6 @@ fn computed(vm: &mut Vm, id: NodeId, part: Option<Pseudo>, name: &str) -> String
         "filter" if s.filter.is_some() => {
             s.filter.iter().flat_map(|l| l.iter()).map(|f| filter(f, s.color)).collect::<Vec<_>>().join(" ")
         }
-        "background-position" => s.layers.as_ref().map_or("0% 0%".into(), |l| {
-            let one = |i: usize| format!("{} {}", lp(&l.position(i).0), lp(&l.position(i).1));
-            (0..l.images.len().max(1)).map(one).collect::<Vec<_>>().join(", ")
-        }),
         "transform" => {
             let (w, h) = used(vm).unwrap_or_default();
             s.transform
@@ -804,8 +841,9 @@ fn computed(vm: &mut Vm, id: NodeId, part: Option<Pseudo>, name: &str) -> String
                 None => size(own, "auto"),
             }
         }
-        "min-width" => size(&s.min_width, "auto"),
-        "min-height" => size(&s.min_height, "auto"),
+        // The automatic one only means something for the parts of a row or a grid.
+        "min-width" => size(&s.min_width, if is_item(vm) { "auto" } else { "0px" }),
+        "min-height" => size(&s.min_height, if is_item(vm) { "auto" } else { "0px" }),
         "max-width" => size(&s.max_width, "none"),
         "max-height" => size(&s.max_height, "none"),
         "margin" => four([0, 1, 2, 3].map(|i| size(&s.margin[i], "0px"))),
@@ -816,30 +854,19 @@ fn computed(vm: &mut Vm, id: NodeId, part: Option<Pseudo>, name: &str) -> String
         "border-top-right-radius" => lp(&s.radius[1]),
         "border-bottom-right-radius" => lp(&s.radius[2]),
         "border-bottom-left-radius" => lp(&s.radius[3]),
-        "table-layout" | "clip" => "auto".into(),
         "pointer-events" => if s.untouchable { "none" } else { "auto" }.into(),
         "user-select" | "-webkit-user-select" => if s.unselectable { "none" } else { "auto" }.into(),
-        "touch-action" => "auto".into(),
-        "filter" | "box-shadow" | "clip-path" | "perspective" | "resize" | "will-change" | "text-shadow"
-        | "mask-image" => "none".into(),
-        n if n.starts_with("animation-") || n.starts_with("transition-") || n.contains("-timeline-") => s
+        "filter" | "box-shadow" | "perspective" | "text-shadow" | "clip-path" if s.clip_path.is_none() => "none".into(),
+        n if ["animation", "transition"].iter().any(|p| n.starts_with(p)) || n.contains("-timeline") => s
             .motion
             .as_deref()
             .and_then(|m| m.text(n))
             .unwrap_or_else(|| crate::css::motion::Motion::default().text(n).unwrap_or_default()),
-        "transition" => "all 0s ease 0s".into(),
-        "animation" => "none 0s ease 0s 1 normal none running".into(),
         "mix-blend-mode" => s.blend.text().into(),
         "backdrop-filter" | "-webkit-backdrop-filter" if s.backdrop.is_none() => "none".into(),
         "backdrop-filter" | "-webkit-backdrop-filter" => {
             s.backdrop.iter().flat_map(|l| l.iter()).map(|f| filter(f, s.color)).collect::<Vec<_>>().join(" ")
         }
-        "background-attachment" => {
-            let fixed = |l: &std::sync::Arc<crate::css::background::Layers>| l.is_fixed(0);
-            if s.layers.as_ref().is_some_and(fixed) { "fixed" } else { "scroll" }.into()
-        }
-        "unicode-bidi" | "font-variant" | "word-spacing" | "text-overflow" => "normal".into(),
-        "vertical-align" => "baseline".into(),
         _ => {
             if let Some(i) = side(name) {
                 return size(&s.inset[i], "auto");
@@ -851,7 +878,7 @@ fn computed(vm: &mut Vm, id: NodeId, part: Option<Pseudo>, name: &str) -> String
                 (Some("border"), Some(i), Some("width")) => px(s.borders()[i]),
                 (Some("border"), Some(i), Some("style")) => s.border_style[i].text().into(),
                 (Some("border"), Some(i), Some("color")) => color(s.border_color[i].unwrap_or(s.color)),
-                _ => String::new(),
+                _ => super::computed::text(&s, name, &mut |n| computed(vm, id, part, n)).unwrap_or_default(),
             }
         }
     }

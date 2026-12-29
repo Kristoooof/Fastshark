@@ -5,6 +5,7 @@
 mod affect;
 mod canvas;
 mod codecs;
+mod computed;
 mod database;
 pub mod frames;
 pub mod habits;

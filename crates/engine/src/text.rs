@@ -5,6 +5,7 @@
 //! process and used by all tabs.
 
 use crate::canvas::{Shape, op};
+use crate::css::words::Word;
 use crate::fast::HashMap;
 use crate::style::ComputedStyle;
 use fontdb::{Database, FaceInfo, Family, Language, Query, Stretch, Style as FaceStyle, Weight};
@@ -81,6 +82,8 @@ struct Face {
     key: CacheKey,
     embolden: bool,
     oblique: bool,
+    /// Less than one for small capitals that the font does not have.
+    scale: f32,
     /// The settings of variable fonts.
     axes: Vec<(u32, f32)>,
 }
@@ -243,11 +246,89 @@ struct SpecKey {
     axes: Axes,
     italic: bool,
     spacing: u32,
+    /// See `Words::of_fonts`.
+    words: Arc<str>,
 }
 
 struct Spec {
     faces: Arc<[u16]>,
     metrics: Metrics,
+    features: Arc<[Feature]>,
+    /// Which letters become small capitals made from the large ones.
+    small: Small,
+}
+
+type Feature = swash::Setting<u16>;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Small {
+    None,
+    Lower,
+    All,
+}
+
+/// What the style asks of the font, apart from the letters themselves.
+fn features(s: &ComputedStyle) -> Vec<Feature> {
+    // Icons often only have this one.
+    let mut out: Vec<Feature> = vec![("rlig", 1u16).into()];
+    if s.letter_spacing != 0.0 {
+        out.extend([("liga", 0), ("clig", 0)].map(Feature::from));
+    }
+    if s.words.is_usual() {
+        return out;
+    }
+    let mut add = |all: &[(&str, u16)]| out.extend(all.iter().map(|f| Feature::from(*f)));
+    if s.words.get(Word::Kerning) == "none" {
+        add(&[("kern", 0)]);
+    }
+    for w in [Word::Ligatures, Word::Numeric, Word::EastAsian, Word::Raised, Word::Alternates, Word::Caps] {
+        for k in s.words.get(w).split(' ') {
+            add(match (w, k) {
+                (Word::Ligatures, "none") => &[("liga", 0), ("clig", 0), ("dlig", 0), ("hlig", 0), ("calt", 0)],
+                (_, "common-ligatures") => &[("liga", 1), ("clig", 1)],
+                (_, "no-common-ligatures") => &[("liga", 0), ("clig", 0)],
+                (_, "discretionary-ligatures") => &[("dlig", 1)],
+                (_, "no-discretionary-ligatures") => &[("dlig", 0)],
+                (_, "historical-ligatures") => &[("hlig", 1)],
+                (_, "no-historical-ligatures") => &[("hlig", 0)],
+                (_, "contextual") => &[("calt", 1)],
+                (_, "no-contextual") => &[("calt", 0)],
+                (_, "lining-nums") => &[("lnum", 1)],
+                (_, "oldstyle-nums") => &[("onum", 1)],
+                (_, "proportional-nums") => &[("pnum", 1)],
+                (_, "tabular-nums") => &[("tnum", 1)],
+                (_, "diagonal-fractions") => &[("frac", 1)],
+                (_, "stacked-fractions") => &[("afrc", 1)],
+                (_, "ordinal") => &[("ordn", 1)],
+                (_, "slashed-zero") => &[("zero", 1)],
+                (_, "jis78") => &[("jp78", 1)],
+                (_, "jis83") => &[("jp83", 1)],
+                (_, "jis90") => &[("jp90", 1)],
+                (_, "jis04") => &[("jp04", 1)],
+                (_, "simplified") => &[("smpl", 1)],
+                (_, "traditional") => &[("trad", 1)],
+                (_, "full-width") => &[("fwid", 1)],
+                (_, "proportional-width") => &[("pwid", 1)],
+                (_, "ruby") => &[("ruby", 1)],
+                (_, "sub") => &[("subs", 1)],
+                (_, "super") => &[("sups", 1)],
+                (_, "historical-forms") => &[("hist", 1)],
+                (_, "small-caps") => &[("smcp", 1)],
+                (_, "all-small-caps") => &[("smcp", 1), ("c2sc", 1)],
+                (_, "petite-caps") => &[("pcap", 1)],
+                (_, "all-petite-caps") => &[("pcap", 1), ("c2pc", 1)],
+                (_, "unicase") => &[("unic", 1)],
+                (_, "titling-caps") => &[("titl", 1)],
+                _ => &[],
+            });
+        }
+    }
+    // What is said in the language of fonts has the last word.
+    for f in s.words.get(Word::Features).split(", ").filter(|f| *f != "normal") {
+        let (tag, value) = f.rsplit_once("\" ").unwrap_or((f.trim_end_matches('"'), "1"));
+        out.push((tag.trim_start_matches('"'), value.parse().unwrap_or(1)).into());
+    }
+    out
 }
 
 type FaceKey = (fontdb::ID, bool, bool, u16);
@@ -265,6 +346,8 @@ struct Inner {
     /// Faces of downloaded fonts: `(data, bold, oblique, weight)`.
     web_index: HashMap<WebKey, u16>,
     free_faces: Vec<u16>,
+    /// Faces for small capitals, by the usual ones.
+    small: HashMap<u16, u16>,
     sets: Vec<Weak<FontSet>>,
     specs: HashMap<SpecKey, u32>,
     spec_list: Vec<Spec>,
@@ -488,6 +571,7 @@ impl FontContext {
             fallback: HashMap::default(),
             web_index: HashMap::default(),
             free_faces: Vec::new(),
+            small: HashMap::default(),
             sets: Vec::new(),
             specs: HashMap::default(),
             spec_list: Vec::new(),
@@ -534,6 +618,7 @@ impl FontContext {
         let i = &mut *i;
         let face = i.faces.get(font as usize)?;
         let size = size.clamp(0.0, 4000.0);
+        let size = size * face.scale;
         let mut scaler = i.scale.builder(face.font()).size(size).hint(hint).variations(face.variations()).build();
         let mut o = scaler.scale_outline(glyph)?;
         if face.embolden {
@@ -606,13 +691,15 @@ impl Inner {
 
     fn web_face(&mut self, f: &WebFont, s: &ComputedStyle) -> Option<u16> {
         let (weight, italic) = (s.font_weight, s.italic);
-        let bold = weight >= 600 && f.cut.weight.1 < 600;
+        let fakes = |w: Word| s.words.get(w) != "none";
+        let bold = weight >= 600 && f.cut.weight.1 < 600 && fakes(Word::FakeBold);
         let font = FontRef::from_index(&f.data.bytes, 0)?;
         // Some fonts have other shapes for small letters than for large ones.
         // Whole steps are enough, as each one is a face of its own.
-        let has_sizes = font.variations().any(|v| v.tag() == SIZE);
+        let has_sizes = fakes(Word::OpticalSize) && font.variations().any(|v| v.tag() == SIZE);
         let size = if has_sizes { s.font_size.round().clamp(1.0, 200.0) as u8 } else { 0 };
-        let key = (f.data.id, bold, italic && !f.cut.italic, weight, size, s.font_width.to_bits(), s.font_axes.clone());
+        let oblique = italic && !f.cut.italic && fakes(Word::FakeItalic);
+        let key = (f.data.id, bold, oblique, weight, size, s.font_width.to_bits(), s.font_axes.clone());
         if let Some(i) = self.web_index.get(&key) {
             return Some(*i);
         }
@@ -625,8 +712,15 @@ impl Inner {
         };
         let axis = |v: swash::Variation| Some((v.tag(), wanted(v.tag())?.clamp(v.min_value(), v.max_value())));
         let axes = font.variations().filter_map(axis).collect();
-        let face =
-            Face { offset: font.offset, key: font.key, embolden: bold, oblique: key.2, axes, data: f.data.clone() };
+        let face = Face {
+            offset: font.offset,
+            key: font.key,
+            embolden: bold,
+            oblique,
+            scale: 1.0,
+            axes,
+            data: f.data.clone(),
+        };
         let i = match self.free_faces.pop() {
             Some(i) => {
                 self.faces[i as usize] = face;
@@ -654,14 +748,18 @@ impl Inner {
         if dead.is_empty() {
             return;
         }
-        for (k, i) in &dead {
+        for (k, _) in &dead {
             self.web_index.remove(k);
+        }
+        let mut gone: Vec<u16> = dead.iter().map(|d| d.1).collect();
+        gone.extend(dead.iter().filter_map(|d| self.small.remove(&d.1)));
+        for i in &gone {
             self.faces[*i as usize].data = Arc::new(Vec::new());
             self.free_faces.push(*i);
         }
         // Slots are reused, so nothing may refer to the old contents.
         let mut g = write(&self.glyphs);
-        g.all.retain(|k, _| !dead.iter().any(|(_, i)| *i == k.0));
+        g.all.retain(|k, _| !gone.contains(&k.0));
         g.bytes = g.all.values().flatten().map(|g| g.data.len()).sum();
         drop(g);
         self.words.clear();
@@ -688,6 +786,7 @@ impl Inner {
             key: font.key,
             embolden: weight_axis.is_none() && bold && real_weight < 600,
             oblique: italic && !real_italic,
+            scale: 1.0,
             axes: weight_axis.map(|w| (WEIGHT, w)).into_iter().collect(),
             data,
         };
@@ -697,7 +796,14 @@ impl Inner {
         Some(i)
     }
 
-    fn find_family(&mut self, family: &str, bold: bool, italic: bool, weight: u16) -> Option<u16> {
+    /// `fakes`: whether letters may be made fat and slanted.
+    fn find_family(
+        &mut self,
+        family: &str,
+        (bold, italic): (bool, bool),
+        weight: u16,
+        fakes: (bool, bool),
+    ) -> Option<u16> {
         let name = self.names.get(family)?;
         let style = if italic { FaceStyle::Italic } else { FaceStyle::Normal };
         let id = self.db.query(&Query {
@@ -706,7 +812,20 @@ impl Inner {
             stretch: Stretch::Normal,
             style,
         })?;
-        self.face(id, bold, italic, weight)
+        self.face(id, bold && fakes.0, italic && fakes.1, weight)
+    }
+
+    /// The same font for small capitals.
+    fn small_face(&mut self, face: u16) -> u16 {
+        if let Some(i) = self.small.get(&face) {
+            return *i;
+        }
+        let f = &self.faces[face as usize];
+        let new = Face { data: f.data.clone(), axes: f.axes.clone(), scale: 0.7, ..*f };
+        let Ok(i) = u16::try_from(self.faces.len()) else { return face };
+        self.faces.push(new);
+        self.small.insert(face, i);
+        i
     }
 
     fn spec(&mut self, s: &ComputedStyle, set: Option<&Arc<FontSet>>) -> u32 {
@@ -719,6 +838,7 @@ impl Inner {
             axes: s.font_axes.clone(),
             italic: s.italic,
             spacing: s.letter_spacing.to_bits(),
+            words: s.words.of_fonts(),
         };
         if let Some(i) = self.specs.get(&key) {
             return *i;
@@ -727,6 +847,7 @@ impl Inner {
             self.register(set);
         }
         let bold = s.font_weight >= 600;
+        let fakes = [Word::FakeBold, Word::FakeItalic].map(|w| s.words.get(w) != "none").into();
         let mut faces: Vec<u16> = Vec::new();
         for fam in s.font_family.split(',').chain(["serif", "sans-serif"]) {
             let web = set.map(|s2| s2.matching(fam, s)).unwrap_or_default();
@@ -738,7 +859,7 @@ impl Inner {
             }
             let own = std::iter::once(fam).filter(|f| self.names.contains_key(*f)).collect::<Vec<_>>();
             for name in own.iter().chain(aliases(fam)) {
-                if let Some(f) = self.find_family(name, bold, s.italic, s.font_weight) {
+                if let Some(f) = self.find_family(name, (bold, s.italic), s.font_weight, fakes) {
                     if !faces.contains(&f) {
                         faces.push(f);
                     }
@@ -767,7 +888,22 @@ impl Inner {
             self.word_count = 0;
         }
         let i = self.spec_list.len() as u32;
-        self.spec_list.push(Spec { faces: faces.into(), metrics });
+        let small = match s.words.get(Word::Caps) {
+            "small-caps" | "petite-caps" => Small::Lower,
+            "all-small-caps" | "all-petite-caps" => Small::All,
+            _ => Small::None,
+        };
+        let has_own = |f: &u16| {
+            let tag = swash::tag_from_bytes(b"smcp");
+            self.faces[*f as usize].font().features().any(|x| x.tag() == tag)
+        };
+        let small =
+            if s.words.get(Word::FakeCaps) == "none" || small != Small::None && faces.first().is_some_and(has_own) {
+                Small::None
+            } else {
+                small
+            };
+        self.spec_list.push(Spec { faces: faces.into(), metrics, features: features(s).into(), small });
         self.specs.insert(key, i);
         i
     }
@@ -814,7 +950,7 @@ impl Inner {
         let order: Vec<&&str> = if is_emoji(c) { emoji.chain(others).collect() } else { others.chain(emoji).collect() };
         let mut found = None;
         for name in order {
-            if let Some(f) = self.find_family(name, bold, italic, weight).filter(|f| self.has(*f, c)) {
+            if let Some(f) = self.find_family(name, (bold, italic), weight, (true, true)).filter(|f| self.has(*f, c)) {
                 found = Some(f);
                 break;
             }
@@ -836,8 +972,9 @@ impl Inner {
 
     fn shape(&mut self, source: &Arc<str>, spec: u32, style: &ComputedStyle) -> Shaped {
         let text: &str = source;
-        let faces = self.spec_list[spec as usize].faces.clone();
-        let size = style.font_size;
+        let Spec { faces, features, small, .. } = &self.spec_list[spec as usize];
+        let how = (faces.clone(), features.clone(), *small);
+        let (faces, size) = (&how.0, style.font_size);
         let mut glyphs = Vec::with_capacity(text.len());
         if faces.is_empty() || size <= 0.0 {
             return Shaped { text: source.clone(), glyphs: Box::default(), width: 0.0, size };
@@ -845,11 +982,11 @@ impl Inner {
         let mut width = 0.0;
         if crate::bidi::has_rtl(text) {
             for (range, rtl) in crate::bidi::visual_runs(text) {
-                let part = self.shape_run(&text[range], &faces, style, rtl, width, &mut glyphs);
+                let part = self.shape_run(&text[range], &how, style, rtl, width, &mut glyphs);
                 width += part;
             }
         } else {
-            width = self.shape_run(text, &faces, style, false, 0.0, &mut glyphs);
+            width = self.shape_run(text, &how, style, false, 0.0, &mut glyphs);
         }
         Shaped { text: source.clone(), glyphs: glyphs.into(), width, size }
     }
@@ -858,7 +995,7 @@ impl Inner {
     fn shape_run(
         &mut self,
         text: &str,
-        faces: &Arc<[u16]>,
+        (faces, features, small): &(Arc<[u16]>, Arc<[Feature]>, Small),
         style: &ComputedStyle,
         rtl: bool,
         x: f32,
@@ -866,12 +1003,27 @@ impl Inner {
     ) -> f32 {
         let (bold, italic, size) = (style.font_weight >= 600, style.italic, style.font_size);
         let clean: String;
-        let text = if text.contains(crate::bidi::is_control) || rtl {
-            let c = text.chars().filter(|c| !crate::bidi::is_control(*c));
+        // Soft hyphens are only seen at the end of a line, as hyphens.
+        let is_unseen = |c: char| c == '\u{AD}' || crate::bidi::is_control(c);
+        let text = if text.contains(is_unseen) || rtl {
+            let c = text.chars().filter(|c| !is_unseen(*c));
             clean = c.map(|c| if rtl { crate::bidi::mirror(c) } else { c }).collect();
             &clean
         } else {
             text
+        };
+        // Small capitals are large letters in a smaller size.
+        let (mut capitals, mut is_small) = (String::new(), Vec::new());
+        let text = if *small == Small::None {
+            text
+        } else {
+            for c in text.chars() {
+                let at = capitals.len();
+                capitals.extend(c.to_uppercase());
+                let lower = c.is_lowercase() || *small == Small::All && (c.is_uppercase() || c.is_ascii_digit());
+                is_small.extend(std::iter::repeat_n(lower, capitals.len() - at));
+            }
+            &capitals
         };
         let from = glyphs.len();
         let start_x = x;
@@ -885,6 +1037,7 @@ impl Inner {
                 continue;
             }
             let f = self.face_for(c, faces, bold, italic);
+            let f = if is_small.get(i) == Some(&true) { self.small_face(f) } else { f };
             if runs.last().is_none_or(|r| r.0 != f) {
                 runs.push((f, i));
             }
@@ -909,10 +1062,9 @@ impl Inner {
                 .builder(face.font())
                 .script(script)
                 .direction(direction)
-                .size(size)
+                .size(size * face.scale)
                 .variations(face.variations())
-                // Icons often only have these.
-                .features([("rlig", 1u16)])
+                .features(features.iter().copied())
                 .build();
             shaper.add_str(run);
             shaper.shape_with(|cluster| {
@@ -941,7 +1093,7 @@ impl Inner {
         }
         let face = self.faces.get(font as usize)?;
         // Glyphs beyond this size would be one-off multi-megabyte bitmaps.
-        let size = size.clamp(0.0, 1000.0);
+        let size = size.clamp(0.0, 1000.0) * face.scale;
         let mut scaler = self.scale.builder(face.font()).size(size).hint(true).variations(face.variations()).build();
         let mut render =
             Render::new(&[Source::ColorOutline(0), Source::ColorBitmap(StrikeWith::BestFit), Source::Outline]);

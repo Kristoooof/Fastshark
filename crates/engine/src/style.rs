@@ -7,11 +7,13 @@ use crate::css::effects::{Clip, Filter, Matrix, Shadow, Transform};
 use crate::css::frame::BorderImage;
 use crate::css::grid::Line;
 use crate::css::motion::{Keyframes, Motion};
+use crate::css::numbers::{self, Custom};
 use crate::css::property::*;
 use crate::css::selector::{self, Names, Pseudo, Reach, Selector, has_class};
 use crate::css::sheet::{Rule, Stylesheet, Viewport, parse_declarations};
 use crate::css::syntax::scan_until;
 use crate::css::values::{Lp, UnitContext};
+use crate::css::words::{Word, Words, unquoted};
 use crate::dom::{Document, NodeId};
 use crate::fast::{HashMap, HashSet};
 use crate::flat::Flat;
@@ -184,6 +186,8 @@ pub struct ComputedStyle {
     pub break_word: bool,
     /// Lines of about equal length (`text-wrap: balance`).
     pub balance: bool,
+    /// What few elements say, inherited or not.
+    pub words: Words,
     pub list_style: ListStyle,
     /// The mark is a part of the first line.
     pub list_inside: bool,
@@ -197,7 +201,8 @@ pub struct ComputedStyle {
     /// Its text cannot be selected.
     pub unselectable: bool,
     pub border_collapse: bool,
-    pub border_spacing: f32,
+    /// Sideways, and up and down.
+    pub border_spacing: [f32; 2],
     pub text_shadows: Option<Arc<[Shadow]>>,
     pub pointer: Pointer,
     /// What letters have instead of `color`.
@@ -206,6 +211,7 @@ pub struct ComputedStyle {
     pub accent: Option<Color>,
     /// Colours of the lines drawn by this element and its ancestors.
     pub underline_color: Option<Color>,
+    pub overline_color: Option<Color>,
     pub strike_color: Option<Color>,
     /// How those lines look, and how thick they are.
     pub lines: (LineStyle, Option<f32>),
@@ -294,6 +300,7 @@ pub struct ComputedStyle {
     /// SVG properties set on this very element.
     pub svg_own: Option<Arc<crate::svg::Props>>,
     pub underline: bool,
+    pub overline: bool,
     pub line_through: bool,
     /// What this element says about its own lines.
     pub line_color: Option<Color>,
@@ -322,6 +329,7 @@ pub struct ComputedStyle {
     pub content: Option<Arc<[ContentPart]>>,
     pub counter_reset: Option<CounterList>,
     pub counter_increment: Option<CounterList>,
+    pub counter_set: Option<CounterList>,
 }
 
 impl ComputedStyle {
@@ -346,6 +354,7 @@ impl ComputedStyle {
                 white_space: WhiteSpace::Normal,
                 break_word: false,
                 balance: false,
+                words: Words::default(),
                 list_style: ListStyle::Disc,
                 list_inside: false,
                 mixes_auto: false,
@@ -354,12 +363,13 @@ impl ComputedStyle {
                 untouchable: false,
                 unselectable: false,
                 border_collapse: false,
-                border_spacing: 0.0,
+                border_spacing: [0.0; 2],
                 text_shadows: None,
                 pointer: "auto",
                 accent: None,
                 letters: None,
                 underline_color: None,
+                overline_color: None,
                 strike_color: None,
                 lines: (LineStyle::Solid, None),
                 underline_offset: None,
@@ -423,6 +433,7 @@ impl ComputedStyle {
                 object_position: (Lp::Linear { px: 0.0, pct: 50.0 }, Lp::Linear { px: 0.0, pct: 50.0 }),
                 svg_own: None,
                 underline: false,
+                overline: false,
                 line_through: false,
                 line_color: None,
                 line_look: LineStyle::Solid,
@@ -449,6 +460,7 @@ impl ComputedStyle {
                 content: None,
                 counter_reset: None,
                 counter_increment: None,
+                counter_set: None,
             })
         })
     }
@@ -473,6 +485,7 @@ impl ComputedStyle {
             white_space: self.white_space,
             break_word: self.break_word,
             balance: self.balance,
+            words: self.words.for_child(),
             list_style: self.list_style,
             list_inside: self.list_inside,
             mixes_auto: self.mixes_auto,
@@ -487,6 +500,7 @@ impl ComputedStyle {
             accent: self.accent,
             letters: self.letters,
             underline_color: self.underline_color,
+            overline_color: self.overline_color,
             strike_color: self.strike_color,
             lines: self.lines,
             underline_offset: self.underline_offset,
@@ -544,6 +558,7 @@ impl ComputedStyle {
                 | "text-indent"
                 | "text-transform"
                 | "white-space"
+                | "text-wrap"
                 | "overflow-wrap"
                 | "list-style-type"
                 | "list-style-position"
@@ -592,8 +607,16 @@ impl ComputedStyle {
             "text-indent" => copy!(text_indent),
             "text-transform" => copy!(text_transform),
             "white-space" => copy!(white_space),
+            "text-wrap" => copy!(balance),
             "overflow-wrap" => copy!(break_word),
-            "list-style-type" => copy!(list_style),
+            "list-style-type" => {
+                copy!(list_style);
+                let name = src.words.get(Word::ListName).to_string();
+                self.words.set(Word::ListName, &name);
+            }
+            "counter-reset" => copy!(counter_reset),
+            "counter-increment" => copy!(counter_increment),
+            "counter-set" => copy!(counter_set),
             "list-style-position" => copy!(list_inside),
             "interpolate-size" => copy!(mixes_auto),
             "scrollbar-color" => copy!(bar_colors),
@@ -642,7 +665,14 @@ impl ComputedStyle {
             "container-name" => copy!(container_names),
             "opacity" => copy!(opacity),
             "z-index" => copy!(z_index),
-            "isolation" | "will-change" | "contain" => copy!(contexts),
+            "isolation" => copy!(contexts),
+            "will-change" | "contain" => {
+                copy!(contexts);
+                if let Some(w) = crate::css::words::find(name) {
+                    let v = src.words.get(w).to_string();
+                    self.words.set(w, &v);
+                }
+            }
             "mix-blend-mode" => copy!(contexts, blend),
             "backdrop-filter" => copy!(contexts, backdrop),
             "width" => copy!(width),
@@ -660,7 +690,7 @@ impl ComputedStyle {
             "background-image" => copy!(layers),
             "mask-image" => copy!(mask),
             "object-fit" => copy!(object_fit),
-            "text-decoration-line" => copy!(underline, line_through),
+            "text-decoration-line" => copy!(underline, overline, line_through),
             "text-decoration-color" => copy!(line_color),
             "text-decoration-style" => copy!(line_look),
             "text-decoration-thickness" => copy!(line_width),
@@ -686,7 +716,27 @@ impl ComputedStyle {
             "column-gap" => copy!(column_gap),
             "content" => copy!(content),
             _ => {
-                if let Some(i) = name.strip_prefix("margin-").and_then(side) {
+                if let Some(w) = crate::css::words::find(name) {
+                    let value = src.words.get(w).to_string();
+                    self.words.set(w, &value);
+                } else if let Some((i, what)) = name.strip_prefix("border-").and_then(|n| n.split_once('-'))
+                    && let Some(i) = side(i)
+                {
+                    match what {
+                        "width" => self.border_width[i] = src.border_width[i],
+                        "style" => self.border_style[i] = src.border_style[i],
+                        "color" => self.border_color[i] = src.border_color[i],
+                        what => {
+                            let corner = match (i, what) {
+                                (0, "left-radius") => 0,
+                                (0, _) => 1,
+                                (_, "right-radius") => 2,
+                                _ => 3,
+                            };
+                            self.radius[corner] = src.radius[corner].clone();
+                        }
+                    }
+                } else if let Some(i) = name.strip_prefix("margin-").and_then(side) {
                     self.margin[i] = src.margin[i].clone();
                 } else if let Some(i) = name.strip_prefix("padding-").and_then(side) {
                     self.padding[i] = src.padding[i].clone();
@@ -832,6 +882,8 @@ pub struct StyleTree {
     pub flat: Flat,
     /// Some values depend on everything before them.
     has_counters: bool,
+    /// Ways of writing numbers that the page has made up.
+    pub numbers: Arc<Custom>,
     known: Known,
 }
 
@@ -889,11 +941,49 @@ impl ComputedStyle {
         let counts = |p: &ContentPart| matches!(p, ContentPart::Counter(..));
         self.counter_reset.is_some()
             || self.counter_increment.is_some()
+            || self.counter_set.is_some()
             || self.content.as_ref().is_some_and(|c| c.iter().any(counts))
     }
 }
 
+/// All `@counter-style` rules of a page.
+fn custom_numbers(scopes: &Scopes) -> Arc<Custom> {
+    static NOTHING: OnceLock<Arc<Custom>> = OnceLock::new();
+    let mut out = Custom::new();
+    for (name, body) in scopes.document.iter().flat_map(|s| &s.numbers) {
+        if let Some(n) = numbers::parse(name, body, &out) {
+            out.insert(name.clone(), Arc::new(n));
+        }
+    }
+    if out.is_empty() { NOTHING.get_or_init(Arc::default).clone() } else { Arc::new(out) }
+}
+
 impl StyleTree {
+    fn opens_quote(&self, id: NodeId) -> bool {
+        let opens = |p: &ContentPart| matches!(p, ContentPart::Quote(true, _));
+        let before = self.pseudo.get(&(id, Pseudo::Before));
+        before.and_then(|s| s.content.as_ref()).is_some_and(|c| c.iter().any(opens))
+    }
+
+    /// How many quotations an element is in.
+    fn quotes_around(&self, doc: &Document, id: NodeId) -> usize {
+        std::iter::successors(self.flat.parent(doc, id), |n| self.flat.parent(doc, *n))
+            .filter(|n| self.opens_quote(*n))
+            .count()
+    }
+
+    /// What stands in front of item number `n`: a text of its own, or the
+    /// number with what belongs to it.
+    pub fn mark(&self, s: &ComputedStyle, n: i32) -> String {
+        let name = s.words.get(Word::ListName);
+        unquoted(name).unwrap_or_else(|| {
+            let (before, text, after) = numbers::format(&self.numbers, name, n);
+            // Letters that run the other way must not take the rest with them.
+            let mark = if crate::bidi::has_rtl(&text) { "\u{200E}" } else { "" };
+            format!("{before}{mark}{text}{mark}{after}")
+        })
+    }
+
     /// For tests: both have to say the same.
     pub fn compare(&self, whole: &StyleTree, doc: &Document) {
         let name = |n: NodeId| format!("{n:?} {:?} {:?}", doc.tag(n), doc.attrs(n).collect::<Vec<_>>());
@@ -1177,7 +1267,8 @@ pub fn compute_again(
     let flat = Flat::new(doc);
     let mut sheets = Sheets::new(scopes, Known::default());
     let (mut c, root_parent) = sheets.cascade(scopes, doc, &flat, viewport, state);
-    let mut tree = StyleTree { styles: vec![None; doc.len()], ..Default::default() };
+    let numbers = custom_numbers(scopes);
+    let mut tree = StyleTree { styles: vec![None; doc.len()], numbers, ..Default::default() };
     let mut counters = Counters::default();
     for id in flat.walk(doc) {
         if !doc.is_element(id) {
@@ -1265,7 +1356,7 @@ pub fn compute_again(
                 }
                 if let Some(s) = s {
                     counters.visit(doc, &flat, id, id, &s);
-                    let text = counters.text(doc, id, &s);
+                    let text = counters.text(doc, id, &s, &tree);
                     if before.is_some_and(|(t, _)| is_same && t.generated(id, p) != text) {
                         changed.push(id);
                     }
@@ -1494,7 +1585,7 @@ pub fn update(
                     if s.uses_counters() {
                         return None;
                     }
-                    let new = Counters::default().text(doc, id, &s);
+                    let new = Counters::default().text(doc, id, &s, tree);
                     if is_same && text.as_deref() != Some(&*new) {
                         changed.push(id);
                     }
@@ -1600,6 +1691,36 @@ fn same(parent: &Arc<ComputedStyle>, m: &Matches, pseudo: Option<Pseudo>, room: 
     (Arc::as_ptr(parent) as usize, all)
 }
 
+/// The sign at the start or end of a quotation inside of `depth` others.
+fn quote(doc: &Document, id: NodeId, signs: &str, depth: usize, opens: bool) -> String {
+    let own;
+    let all: Vec<&str> = match signs {
+        "none" => return String::new(),
+        "auto" => {
+            let of = |n: NodeId| doc.attr(n, "lang");
+            let lang = std::iter::successors(Some(id), |n| doc.parent(*n)).find_map(of).unwrap_or_default();
+            let lang = lang.split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase();
+            match &*lang {
+                "hu" | "pl" | "ro" => vec!["„", "”", "»", "«"],
+                "de" | "cs" | "sk" | "bg" | "sl" | "is" | "et" | "lt" => vec!["„", "“", "‚", "‘"],
+                "hr" => vec!["„", "“", "‚", "‘"],
+                "fr" => vec!["«", "»", "«", "»"],
+                "es" | "it" | "pt" | "ca" | "el" | "no" | "nb" => vec!["«", "»", "“", "”"],
+                "ru" | "uk" => vec!["«", "»", "„", "“"],
+                "sv" | "fi" => vec!["”", "”", "’", "’"],
+                "ja" | "zh" if lang == "ja" => vec!["「", "」", "『", "』"],
+                _ => vec!["“", "”", "‘", "’"],
+            }
+        }
+        own_signs => {
+            own = own_signs.split("\" \"").map(|s| s.trim_matches('"').replace("\\\"", "\"")).collect::<Vec<_>>();
+            own.iter().map(|s| &**s).collect()
+        }
+    };
+    let pair = depth.min((all.len() / 2).saturating_sub(1));
+    all.get(pair * 2 + usize::from(!opens)).copied().unwrap_or_default().to_string()
+}
+
 /// CSS counters while walking the document in order.
 #[derive(Default)]
 struct Counters(Vec<Counter>);
@@ -1630,17 +1751,43 @@ impl Counters {
                 None => self.0.push(Counter { name: name.clone(), scope, value: *by }),
             }
         }
+        for (name, value) in s.counter_set.iter().flat_map(|l| l.iter()) {
+            match self.0.iter_mut().rev().find(|c| c.name == *name) {
+                Some(c) => c.value = *value,
+                None => self.0.push(Counter { name: name.clone(), scope, value: *value }),
+            }
+        }
     }
 
-    fn text(&self, doc: &Document, id: NodeId, s: &ComputedStyle) -> String {
+    fn text(&self, doc: &Document, id: NodeId, s: &ComputedStyle, tree: &StyleTree) -> String {
         let mut out = String::new();
+        let (mut depth, mut opened) = (None, 0);
         for p in s.content.iter().flat_map(|c| c.iter()) {
             match p {
                 ContentPart::Text(t) => out.push_str(t),
                 ContentPart::Attr(a) => out.push_str(doc.attr(id, a).unwrap_or_default()),
-                ContentPart::Counter(name, style) => {
-                    let value = self.0.iter().rev().find(|c| c.name == *name).map_or(0, |c| c.value);
-                    out.push_str(&style.format(value));
+                ContentPart::Counter(name, between, style) => {
+                    let mut all = self.0.iter().filter(|c| c.name == *name).map(|c| c.value);
+                    let write = |v: i32| numbers::format(&tree.numbers, style, v).1;
+                    match between {
+                        None => out.push_str(&write(all.next_back().unwrap_or(0))),
+                        Some(b) => {
+                            let all: Vec<String> = all.map(write).collect();
+                            out.push_str(&if all.is_empty() { write(0) } else { all.join(b) });
+                        }
+                    }
+                }
+                ContentPart::Quote(opens, shown) => {
+                    let d = depth.get_or_insert_with(|| tree.quotes_around(doc, id));
+                    if !opens && opened > 0 {
+                        (opened, *d) = (opened - 1, *d - 1);
+                    }
+                    if *shown {
+                        out.push_str(&quote(doc, id, s.words.get(Word::Quotes), *d, *opens));
+                    }
+                    if *opens {
+                        (opened, *d) = (opened + 1, *d + 1);
+                    }
                 }
             }
         }
@@ -2065,16 +2212,20 @@ impl<'a> Cascade<'a> {
         if s.underline {
             s.underline_color = Some(color);
         }
+        if s.overline {
+            s.overline_color = Some(color);
+        }
         if s.line_through {
             s.strike_color = Some(color);
         }
-        if s.underline || s.line_through {
+        if s.underline || s.overline || s.line_through {
             s.lines = (s.line_look, s.line_width);
         }
         // Lines are not drawn through atomic inline boxes or out of flow content.
         if s.is_out_of_flow() || matches!(s.display, Display::InlineBlock | Display::InlineFlex | Display::InlineTable)
         {
             s.underline_color = s.underline.then_some(color);
+            s.overline_color = s.overline.then_some(color);
             s.strike_color = s.line_through.then_some(color);
         }
         s
