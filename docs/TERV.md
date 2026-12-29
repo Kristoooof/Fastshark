@@ -800,7 +800,7 @@ Reklám- és követésszűrő, jelszavak titkosított mentése, előzmények ker
 szűrő a memórián és a sebességen is sokat segít, mert amit nem tölt le, azt nem is futtatja.
 **Feltétel:** egy hétig fő böngészőként használható.
 
-### 17. Webes felületek a maradékból – elkezdve (0.21.0)
+### 17. Webes felületek a maradékból – elkezdve (0.21.0, 0.22.0)
 A három nagy böngésző közös felületeiből 93 hiányzik. Üres vagy hamis nevet nem veszünk fel.
 - **A lapok saját szabályai** ✔ (`rules.rs`): a `Content-Security-Policy` fejléc és `<meta>`. Amit a webhely megtilt magának (idegen szkript, `eval`, kép,
   kérés, keret, űrlap célja), azt nem töltjük be és nem futtatjuk; a lap értesül róla (`securitypolicyviolation`, `ReportingObserver`). A csak jelentést
@@ -810,17 +810,21 @@ A három nagy böngésző közös felületeiből 93 hiányzik. Üres vagy hamis 
 - **Játékvezérlő** ✔ (`pads.rs`): az XInput-vezérlők Windowson, rezgéssel. Csak a látható lap kapja meg, és csak egy gombnyomás után.
   A 0.21.0 emiatt igazi Windowson nem indult (a rendszerfájlt az elzárt folyamatok is kérték); a 0.21.1 javítja. Új
   rendszerfájlt a program nem kérhet induláskor.
-- **WebGL 2** (a kód kész, a kiadás előtt áll; `gl/`, `script/gl.js`, `gpu.rs`): a videokártya OpenGL-jével, webhelyenként külön, elzárt folyamatban. A lap hívásai
+- **WebGL 2** ✔ (0.22.0; `gl/`, `script/gl.js`, `gpu.rs`): a videokártya OpenGL-jével, webhelyenként külön, elzárt folyamatban. A lap hívásai
   bájtsorként mennek oda, ahol a gép mindet ellenőrzi (méretek, indexek, formátumok), az árnyalókból pedig csak ismert szavak jutnak a meghajtóhoz.
   A WebGL 1 is ezt használja; OpenGL 4.3 nélkül marad a szoftveres út (9/r), ott WebGL 2 nincs. `FASTSHARK_GL=0` kikapcsolja.
 - Hátravan, nagyság szerint: WebRTC, WebGPU (a hiány nagy része), `PublicKeyCredential` (Windows Hello), EME ClearKey, helymeghatározás.
 
-### 18. A maradék CSS – a WebGL 2 után
-A három nagy böngésző közös tulajdonságaiból ez a 16 még ismeretlen: `animation-composition`, `font-palette`, `font-size-adjust`, `math-depth`,
-`math-shift`, `math-style`, `ruby-align`, `shape-image-threshold`, `text-autospace`, `text-box`, `text-box-edge`, `text-box-trim`,
-`text-combine-upright`, `text-decoration-inset`, `timeline-scope`, `view-transition-class`. Mellettük: `::first-line`, az `offset-path` dobozai,
-a `position-try` átfordulásai és a `:active-view-transition`.
-**Feltétel:** mindegyik képernyőképen egyezik a Chromiummal; csak az számít ismertnek, ami tényleg látszik.
+### 18. A maradék CSS – 14 kész a 16-ból (0.22.0)
+A három nagy böngésző közös tulajdonságaiból 16 volt ismeretlen. Csak az számít ismertnek, ami tényleg látszik.
+- **Szövegek** ✔: `font-size-adjust`, `text-box` (`-trim`, `-edge`), `text-decoration-inset`, `text-autospace`, `text-combine-upright`, `ruby-align`,
+  `math-depth` és `math-style` (a `font-size: math` mérete). A kis jegyzet (`ruby`) már nem emeli meg a sorát, csak a szomszéd soroktól tart távolságot.
+- **Színes betűk** ✔: `font-palette` és `@font-palette-values`, a letöltött COLR 0 készletekkel (a COLR 1 rajzai még hiányoznak).
+- **Kép köré folyó szöveg** ✔: `shape-outside: url()` és `shape-image-threshold`; más webhely képéhez annak engedélye kell.
+- **Mozgás** ✔: `animation-composition` (a szkriptek `composite` beállítása is) és `timeline-scope`.
+- **Mellékesen javítva**: a betűkészletből hiányzó szóköz, a más készletből pótolt betűk sormagassága, a színes és egyszínű jelek (❤, ☎, 1️⃣) választása.
+- **Hátravan:** `math-shift` (csak képletek kitevőin látszana, ahhoz MathML-elrendezés kell) és `view-transition-class` (ahhoz valódi nézetváltás
+  kell; most a váltás átmenet nélkül történik). Mellettük: `::first-line`, az `offset-path` dobozai, a `position-try` átfordulásai.
 
 ### Ami nem fér bele
 **Másolásvédett videó** (Netflix, Disney+): a Widevine engedélyhez kötött, független böngésző ritkán kapja meg, és kerülőutat nem
@@ -849,7 +853,7 @@ hangeszköz-választás és másolásvédett tartalom. A képernyőt lejátszás
 
 **Kezelés:** a letöltés a böngésző újraindítása után nem folytatható; külön elindított második ablak nem menti a sütiket.
 
-**Szkriptek:** a WebGL lassú és csak 1-es, nincs WebGPU, WebRTC, `transferControlToOffscreen`, WasmGC, és a
+**Szkriptek:** OpenGL 4.3 nélkül a WebGL lassú és csak 1-es, nincs WebGPU, WebRTC, `transferControlToOffscreen`, WasmGC, és a
 felugró ablak dokumentuma nem érhető el közvetlenül; más webhelyről engedéllyel (`crossorigin`) kért kép is lezárja a rajzvásznat; az `Intl`
 csak angolul és magyarul pontos. A nagyon nagy (10 MB feletti) WebAssembly-programok lassan
 indulnak: kell egy gyors első fordítási fokozat.

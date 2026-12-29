@@ -1,6 +1,6 @@
 {
   "most": 18,
-  "dolog": "WebGL 2 a videokártyával, utána a maradék 16 CSS-tulajdonság",
+  "dolog": "A 0.22.0 kiadása: WebGL 2 és a maradék CSS",
   "lepesek": [
     {
       "nev": "Alap",
@@ -90,12 +90,12 @@
     {
       "nev": "Webes felületek a maradékból",
       "suly": 9,
-      "kesz": 20
+      "kesz": 30
     },
     {
       "nev": "A maradék CSS",
       "suly": 3,
-      "kesz": 0
+      "kesz": 85
     }
   ]
 }

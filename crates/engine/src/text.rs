@@ -455,6 +455,8 @@ struct Inner {
     sized: HashMap<(u16, u32), u16>,
     sets: Vec<Weak<FontSet>>,
     specs: HashMap<SpecKey, u32>,
+    /// Those asked for last, as texts next to each other mostly look alike.
+    recent: [Option<(SpecKey, u32)>; 4],
     spec_list: Vec<Spec>,
     words: HashMap<u32, HashMap<Arc<str>, Arc<Shaped>>>,
     word_count: usize,
@@ -685,6 +687,7 @@ impl FontContext {
             sized: HashMap::default(),
             sets: Vec::new(),
             specs: HashMap::default(),
+            recent: Default::default(),
             spec_list: Vec::new(),
             words: HashMap::default(),
             word_count: 0,
@@ -887,6 +890,7 @@ impl Inner {
         self.words.clear();
         self.word_count = 0;
         self.specs.clear();
+        self.recent = Default::default();
         self.spec_list.clear();
     }
 
@@ -998,6 +1002,21 @@ impl Inner {
     }
 
     fn spec(&mut self, s: &ComputedStyle, set: Option<&Arc<FontSet>>) -> u32 {
+        let words = s.words.of_fonts();
+        let is_it = |k: &SpecKey| {
+            k.size == s.font_size.to_bits()
+                && k.weight == s.font_weight
+                && k.italic == s.italic
+                && k.set == set.map_or(0, |s| s.id)
+                && k.width == s.font_width.to_bits()
+                && k.spacing == s.letter_spacing.to_bits()
+                && (Arc::ptr_eq(&k.families, &s.font_family) || k.families == s.font_family)
+                && (Arc::ptr_eq(&k.axes, &s.font_axes) || k.axes == s.font_axes)
+                && (Arc::ptr_eq(&k.words, &words) || k.words == words)
+        };
+        if let Some(r) = self.recent.iter().flatten().find(|r| is_it(&r.0)) {
+            return r.1;
+        }
         let key = SpecKey {
             set: set.map_or(0, |s| s.id),
             families: s.font_family.clone(),
@@ -1007,9 +1026,16 @@ impl Inner {
             axes: s.font_axes.clone(),
             italic: s.italic,
             spacing: s.letter_spacing.to_bits(),
-            words: s.words.of_fonts(),
+            words,
         };
-        if let Some(i) = self.specs.get(&key) {
+        let i = self.find_spec(s, set, &key);
+        self.recent.rotate_right(1);
+        self.recent[0] = Some((key, i));
+        i
+    }
+
+    fn find_spec(&mut self, s: &ComputedStyle, set: Option<&Arc<FontSet>>, key: &SpecKey) -> u32 {
+        if let Some(i) = self.specs.get(key) {
             return *i;
         }
         if let Some(set) = set {
@@ -1055,6 +1081,7 @@ impl Inner {
         // Animated font sizes must not grow the tables forever.
         if self.spec_list.len() > 4096 {
             self.specs.clear();
+            self.recent = Default::default();
             self.spec_list.clear();
             self.words.clear();
             self.word_count = 0;
@@ -1076,7 +1103,7 @@ impl Inner {
                 small
             };
         self.spec_list.push(Spec { faces: faces.into(), metrics, features: features(s).into(), small });
-        self.specs.insert(key, i);
+        self.specs.insert(key.clone(), i);
         i
     }
 
