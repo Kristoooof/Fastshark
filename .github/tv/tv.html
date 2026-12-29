@@ -1,0 +1,14 @@
+<!doctype html><title>tv</title><style>body{margin:0;background:#111}video{width:1600px;height:900px}</style><video id=v muted autoplay></video><script>
+const L=(k,o)=>fetch('/log',{method:'POST',body:k+' '+JSON.stringify(o)});
+const ms=new MediaSource();v.src=URL.createObjectURL(ms);const net=[];let waits=0,over=0;
+v.onwaiting=()=>waits++;
+let rafs=0,maxraf=0,lr=0;requestAnimationFrame(function f(t){rafs++;if(lr)maxraf=Math.max(maxraf,t-lr);lr=t;requestAnimationFrame(f)});
+const seen=[];v.requestVideoFrameCallback(function f(t,m){seen.push([t,m.mediaTime,m.presentedFrames]);v.requestVideoFrameCallback(f)});
+ms.onsourceopen=()=>{const b=ms.addSourceBuffer('video/mp4; codecs="avc1.64002a,mp4a.40.2"');const q=[];const go=()=>{if(!b.updating&&q.length)b.appendBuffer(q.shift())};b.onupdateend=go;
+ const w=new Worker('/w.js'+location.search);let started=0;w.onmessage=e=>{const d=e.data;if(d.st){net.push(d.st);if(!started){started=1;v.play()}return}if(d.end){over=1;return}q.push(d);go()}};
+let lt=0,lq={totalVideoFrames:0,droppedVideoFrames:0};const T=setInterval(()=>{const q=v.getVideoPlaybackQuality();const b=v.buffered.length?v.buffered.end(v.buffered.length-1)-v.currentTime:0;
+ L('mp',{t:+v.currentTime.toFixed(2),halad:+(v.currentTime-lt).toFixed(2),puffer:+b.toFixed(2),kep:q.totalVideoFrames-lq.totalVideoFrames,eldobva:q.droppedVideoFrames-lq.droppedVideoFrames,raf:rafs,maxraf:+maxraf.toFixed(0),waits,rs:v.readyState});lt=v.currentTime;lq=q;rafs=0;maxraf=0;
+ if(over&&b<.3){clearInterval(T);const g=seen.slice(1).map((s,i)=>s[0]-seen[i][0]).sort((a,b)=>a-b);const sum=net.reduce((a,x)=>({n:a.n+x.n,ms:a.ms+x.ms}),{n:0,ms:0});
+  L('HALO',{mbit:+(sum.n*8/sum.ms/1000).toFixed(1),fej:net.map(x=>+x.head.toFixed(0)),ido:net.map(x=>+x.ms.toFixed(0)),darab:net.map(x=>x.parts),szunet:net.map(x=>+x.gap.toFixed(0))});
+  L('KEPKOZ',{db:g.length,kozep:+g[g.length>>1].toFixed(1),p95:+g[g.length*.95|0].toFixed(1),p99:+g[g.length*.99|0].toFixed(1),max:+g[g.length-1].toFixed(1)});L("VEGE",{})}},1000);
+</script>
