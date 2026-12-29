@@ -58,6 +58,7 @@ Kapcsolók:
                            fastshark-adatok mappa, ha van ilyen
   --isolate                méréskor minden fül külön folyamat, és nem osztoznak semmin
   --console                kiírja, amit az oldal szkriptjei üzennek
+  --dark                   sötét oldalakat kér, ahol van ilyen
   --no-js                  szkriptek nélkül
   --no-hardware            a videókat mindig a saját dekóderek játsszák le, nem a videókártya
   --compat                 ismert böngészőhöz hasonlóként mutatkozik be; akkor is, ha a program
@@ -117,6 +118,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--self-test" => a.self_test = true,
             "--video-report" => a.video_report = true,
             "--console" => a.console = true,
+            "--dark" => fastshark_engine::css::color::prefer_dark(true),
             "--no-hardware" => a.no_hardware = true,
             "--compat" => a.compatible = true,
             "--wait" => a.wait = Some(number(value()?)?),

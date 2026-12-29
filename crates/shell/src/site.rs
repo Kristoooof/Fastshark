@@ -634,6 +634,7 @@ pub fn main() -> ExitCode {
     let Ok(ToSite::Hello(hello)) = wire::read(&mut from) else { return ExitCode::FAILURE };
     fastshark_engine::time::set_zone(hello.zone.clone());
     fastshark_engine::page::set_screen(hello.screen);
+    fastshark_engine::css::color::prefer_dark(hello.dark);
     let client = Arc::new(Client {
         out: Mutex::new(to),
         waiting: Mutex::default(),
@@ -902,6 +903,11 @@ impl Site {
             ToSite::TryEscape { file, address, other } => {
                 let worked = try_escape(&self.client, &file, &address, &other);
                 self.client.send(&ToBrowser::Escaped(worked));
+            }
+            ToSite::Dark(yes) => {
+                fastshark_engine::css::color::prefer_dark(yes);
+                // Pages without scripts look different when they are loaded again.
+                self.tabs.values_mut().for_each(|t| t.tell(Input::Scheme));
             }
             ToSite::Film { id, event } => self.client.filmed(id, event),
             ToSite::Hello(_)
@@ -2317,6 +2323,8 @@ impl Tab {
         let Some(v) = self.view.clone() else { return marks };
         let text = v.text(self.scroll, &self.scrolls);
         let selected = self.selected(&text);
+        // Pages may say how that looks. The text below has to be seen.
+        let selection = v.layout.selection.map_or(SELECTION, |c| if c.alpha() > 128 { c.with_opacity(0.4) } else { c });
         let height = self.viewport.height;
         v.with_fonts(engine, |fonts| {
             if let Some((query, current)) = &mut self.find {
@@ -2332,7 +2340,7 @@ impl Tab {
                 }
             }
             if let Some((a, b)) = selected {
-                marks.extend(text.rects(a, b, fonts).into_iter().map(|r| (r, SELECTION)));
+                marks.extend(text.rects(a, b, fonts).into_iter().map(|r| (r, selection)));
             }
         });
         marks

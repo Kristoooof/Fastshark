@@ -3,8 +3,10 @@
 use super::Resources;
 use super::field::Edited;
 use crate::css::property::LineHeight;
-use crate::css::property::{Clear, Display, Float, ListStyle, WhiteSpace};
+use crate::css::property::{Clear, Display, Float, ListStyle, Size, TextAlign, WhiteSpace};
 use crate::css::selector::Pseudo;
+use crate::css::values::Lp;
+use crate::css::words::Word;
 use crate::dom::{Document, NodeId};
 use crate::fast::{HashMap, HashSet};
 use crate::image::ImageData;
@@ -30,6 +32,12 @@ pub struct BoxNode {
     pub caret: Option<Edited>,
     /// How wide a field is that does not say so, whatever it contains.
     pub natural: Option<f32>,
+    /// What the mark in front of it looks like, if the page has said so.
+    pub mark: Option<Arc<ComputedStyle>>,
+    /// The title in the frame of a `<fieldset>`.
+    pub legend: Option<Arc<BoxNode>>,
+    /// The picture in front of a list item.
+    pub bullet: Option<Arc<ImageData>>,
     /// Ordinary boxes in a drawing.
     pub islands: Option<Box<Islands>>,
 }
@@ -118,6 +126,9 @@ impl BoxNode {
             has_floats: false,
             caret: None,
             natural: None,
+            bullet: None,
+            legend: None,
+            mark: None,
             islands: None,
         }
     }
@@ -126,6 +137,7 @@ impl BoxNode {
     pub fn is_formatting_root(&self) -> bool {
         let s = &self.style;
         s.is_scroll_box()
+            || self.legend.is_some()
             || s.columns.is_some()
             || s.spans_columns
             || s.is_out_of_flow()
@@ -136,7 +148,8 @@ impl BoxNode {
     }
 
     pub fn marker_style(&self) -> ComputedStyle {
-        let mut s = self.style.child();
+        let mut s = self.mark.as_ref().map_or_else(|| self.style.child(), |m| m.child());
+        (s.list_style, s.display) = (self.style.list_style, Display::Block);
         s.underline_color = None;
         s.overline_color = None;
         s.strike_color = None;
@@ -154,6 +167,26 @@ pub struct Builder<'a> {
     /// those inside, are wrong now.
     pub boxes: RefCell<HashMap<NodeId, KeptBox>>,
     pub stale: Option<&'a HashSet<NodeId>>,
+    /// The one that is not among the others of its parent.
+    pub elsewhere: std::cell::Cell<Option<NodeId>>,
+    /// The style for the first letter, until that has been found.
+    pub first: RefCell<Option<Arc<ComputedStyle>>>,
+}
+
+fn as_block(s: &ComputedStyle) -> ComputedStyle {
+    let mut s = s.child();
+    s.display = Display::Block;
+    s
+}
+
+/// The first letter of a text with the signs around it, and what follows.
+fn first_letter(t: &str) -> Option<(&str, &str)> {
+    let start = t.find(|c: char| !c.is_whitespace())?;
+    let is_sign = |c: char| !c.is_alphanumeric() && !c.is_whitespace() && c != '<' && !matches!(c, '-' | '$' | '+');
+    let letter = start + t[start..].find(|c: char| !is_sign(c))?;
+    let end = letter + t[letter..].chars().next().filter(|c| !c.is_whitespace())?.len_utf8();
+    let more = t[end..].find(|c: char| !(is_sign(c) || crate::text::is_mark(c))).unwrap_or(t.len() - end);
+    Some((&t[start..end + more], &t[end + more..]))
 }
 
 fn is_blank(t: &str) -> bool {
@@ -217,6 +250,19 @@ impl Builder<'_> {
             Display::Flex | Display::InlineFlex => BoxNode::new(id, style, BoxKind::Flex(self.flex_items(id, style))),
             Display::Grid | Display::InlineGrid => BoxNode::new(id, style, BoxKind::Grid(self.flex_items(id, style))),
             Display::Table | Display::InlineTable => BoxNode::new(id, style, BoxKind::Table(self.table(id, style))),
+            _ if self.doc.tag(id) == Some("fieldset") => {
+                let is_title = |n: &NodeId| {
+                    let s = self.styles.get(*n).filter(|s| s.display != Display::None);
+                    self.doc.tag(*n) == Some("legend")
+                        && s.is_some_and(|s| !s.is_out_of_flow() && s.float == Float::None)
+                };
+                let legend = self.styles.flat.children(self.doc, id).find(is_title);
+                let before = self.elsewhere.replace(legend);
+                let kind = self.flow(id, style);
+                self.elsewhere.set(before);
+                let legend = legend.and_then(|n| Some(self.element(n, self.styles.get(n)?, Display::Block)));
+                BoxNode { legend, ..BoxNode::new(id, style, kind) }
+            }
             _ => BoxNode::new(id, style, self.flow(id, style)),
         };
         b.has_floats = match &b.kind {
@@ -230,6 +276,8 @@ impl Builder<'_> {
         b.center_content = self.doc.tag(id) == Some("button");
         if display == Display::ListItem && self.doc.tag(id) != Some("summary") {
             b.marker = self.marker(id, style);
+            b.mark = self.styles.pseudo(id, Pseudo::Marker).cloned();
+            b.bullet = self.bullet(style).cloned();
         }
         b
     }
@@ -428,26 +476,29 @@ impl Builder<'_> {
                 }
                 clip(b)
             }
+            "select" if crate::state::is_list_box(self.doc, id) => return None,
             "select" => self.list(id, style),
             "progress" | "meter" => self.gauge(id, style),
             _ => return None,
         })
     }
 
+    /// The picture that stands for the mark, once it is there.
+    fn bullet(&self, style: &ComputedStyle) -> Option<&Arc<ImageData>> {
+        match style.words.get(Word::ListImage) {
+            "none" => None,
+            u => self.resources.images.get(u),
+        }
+    }
+
     fn marker(&self, id: NodeId, style: &ComputedStyle) -> Option<String> {
-        let index = || {
-            let list = self.doc.parent_element(id);
-            let start = list.and_then(|l| self.number(l, "start")).unwrap_or(1.0) as i32;
-            let mut n = start - 1;
-            let siblings = list.into_iter().flat_map(|l| self.doc.children(l));
-            for c in siblings.filter(|c| self.doc.tag(*c) == Some("li")) {
-                n = self.number(c, "value").map_or(n.saturating_add(1), |v| v as i32);
-                if c == id {
-                    break;
-                }
-            }
-            n
-        };
+        let index = || crate::style::list_index(self.doc, id);
+        if self.styles.pseudo(id, Pseudo::Marker).is_some_and(|m| m.content.is_some()) {
+            return Some(self.styles.generated(id, Pseudo::Marker).to_string());
+        }
+        if self.bullet(style).is_some() {
+            return Some("\u{FFFC}".into());
+        }
         Some(match style.list_style {
             ListStyle::None => return None,
             // Drawn as shapes, see `Ctx::marker`.
@@ -471,22 +522,42 @@ impl Builder<'_> {
         }
         if style.list_inside
             && style.display == Display::ListItem
+            && let Some(i) = self.bullet(style)
+        {
+            let mut s = style.child();
+            s.display = Display::InlineBlock;
+            s.margin[if style.rtl { 3 } else { 1 }] = Size::Len(Lp::Linear { px: 7.0, pct: 0.0 });
+            let kind = BoxKind::Image { data: Some(i.clone()), natural: (i.width as f32, i.height as f32) };
+            out.push(Piece::Inline(Item::Atomic(Arc::new(BoxNode::new(id, &Arc::new(s), kind)))));
+        } else if style.list_inside
+            && style.display == Display::ListItem
             && let Some(mark) = self.marker(id, style)
         {
+            let has_own = self.styles.pseudo(id, Pseudo::Marker).is_some_and(|m| m.content.is_some());
             let text = match style.list_style {
+                _ if has_own => mark,
                 ListStyle::Disc => "•\u{A0}".into(),
                 ListStyle::Circle => "◦\u{A0}".into(),
                 ListStyle::Square => "▪\u{A0}".into(),
                 _ => mark,
             };
-            let mut mark = style.child();
-            if matches!(style.list_style, ListStyle::Disc | ListStyle::Circle | ListStyle::Square) {
+            let own = self.styles.pseudo(id, Pseudo::Marker);
+            let mut mark = own.map_or_else(|| style.child(), |m| m.child());
+            if own.is_none_or(|m| m.content.is_none())
+                && matches!(style.list_style, ListStyle::Disc | ListStyle::Circle | ListStyle::Square)
+            {
                 // As far from the text as in Chromium.
                 mark.letter_spacing = mark.font_size * 0.375;
             }
             out.push(Piece::Inline(Item::Text { text, node: id, style: Arc::new(mark), words: OnceLock::new() }));
         }
+        let first = self.styles.pseudo(id, Pseudo::FirstLetter).cloned();
+        let has_first = first.is_some();
+        let before = has_first.then(|| self.first.replace(first));
         self.content(id, style, &mut Vec::new(), &mut out);
+        if let Some(b) = before {
+            *self.first.borrow_mut() = b;
+        }
         self.wrap(id, style, out)
     }
 
@@ -553,6 +624,19 @@ impl Builder<'_> {
         self.push_box(Arc::new(b), open, out);
     }
 
+    /// The first letter of a block, which looks different.
+    fn initial(&self, node: NodeId, style: &Arc<ComputedStyle>, text: &str, out: &mut Vec<Piece>) {
+        let item = |style| Item::Text { text: text.to_string(), node, style, words: OnceLock::new() };
+        if style.float == Float::None {
+            out.push(Piece::Inline(Item::Open { node, style: style.clone() }));
+            out.push(Piece::Inline(item(style.clone())));
+            out.push(Piece::Inline(Item::Close { style: style.clone() }));
+        } else {
+            let kind = BoxKind::Inline(vec![item(Arc::new(style.child()))]);
+            out.push(Piece::Inline(Item::Float(Arc::new(BoxNode::new(node, style, kind)))));
+        }
+    }
+
     /// One node in a box with this style.
     fn child(
         &self,
@@ -562,11 +646,19 @@ impl Builder<'_> {
         out: &mut Vec<Piece>,
     ) {
         if let Some(t) = self.doc.text(c) {
-            let text = t.to_string();
+            let mut text = t.to_string();
+            let first = self.first.borrow().clone();
+            if let Some(first) = first
+                && let Some((head, rest)) = first_letter(&text)
+            {
+                *self.first.borrow_mut() = None;
+                self.initial(c, &first, head, out);
+                text = rest.to_string();
+            }
             out.push(Piece::Inline(Item::Text { text, node: c, style: style.clone(), words: OnceLock::new() }));
             return;
         }
-        let Some(s) = self.styles.get(c) else { return };
+        let Some(s) = self.styles.get(c).filter(|_| self.elsewhere.get() != Some(c)) else { return };
         match s.display {
             Display::None | Display::TableColumn => {}
             Display::Contents => self.content(c, s, open, out),
@@ -579,7 +671,12 @@ impl Builder<'_> {
                     words: OnceLock::new(),
                 }));
             }
-            Display::Inline if !self.is_special(c) => {
+            Display::Ruby => {
+                out.push(Piece::Inline(Item::Open { node: c, style: s.clone() }));
+                self.ruby(c, s, out);
+                out.push(Piece::Inline(Item::Close { style: s.clone() }));
+            }
+            Display::Inline | Display::RubyText if !self.is_special(c) => {
                 out.push(Piece::Inline(Item::Open { node: c, style: s.clone() }));
                 open.push((c, s.clone()));
                 self.content(c, s, open, out);
@@ -701,6 +798,7 @@ impl Builder<'_> {
     fn collect_rows_of(&self, id: NodeId, style: &Arc<ComputedStyle>, nodes: Vec<NodeId>, t: &mut Table) {
         // Cells directly inside a table share one anonymous row.
         let mut loose = false;
+        let (mut has_head, mut foot) = (false, Vec::new());
         let mut others = Vec::new();
         for c in nodes.into_iter().map(Some).chain([None]) {
             if let Some(c) = c.filter(|c| !self.is_table_part(*c)) {
@@ -721,6 +819,19 @@ impl Builder<'_> {
             let Some(s) = self.styles.get(c) else { continue };
             match s.display {
                 Display::None | Display::TableColumn => continue,
+                // Wherever they are written, the head comes first and the foot last.
+                Display::TableRowGroup if matches!(self.doc.tag(c), Some("thead" | "tfoot")) => {
+                    let mut own = Table { captions: Vec::new(), rows: Vec::new() };
+                    self.collect_rows(c, s, &mut own);
+                    match self.doc.tag(c) {
+                        Some("thead") if !has_head => {
+                            t.rows.splice(0..0, own.rows);
+                            has_head = true;
+                        }
+                        Some("tfoot") if foot.is_empty() => foot = own.rows,
+                        _ => t.rows.extend(own.rows),
+                    }
+                }
                 Display::TableRowGroup => self.collect_rows(c, s, t),
                 Display::TableCaption => t.captions.push(self.element(c, s, Display::Block)),
                 Display::TableRow => {
@@ -740,6 +851,36 @@ impl Builder<'_> {
                 }
             }
             loose = false;
+        }
+        t.rows.extend(foot);
+    }
+
+    /// Text with another one above or below of each of its parts.
+    fn ruby(&self, id: NodeId, style: &Arc<ComputedStyle>, out: &mut Vec<Piece>) {
+        let mut base: Vec<Piece> = Vec::new();
+        let mut boxes = 0;
+        for c in self.styles.flat.children(self.doc, id) {
+            let note = self.styles.get(c).filter(|s| s.display == Display::RubyText);
+            let Some(note) = note else {
+                self.child(c, style, &mut Vec::new(), &mut base);
+                continue;
+            };
+            let mut s = style.child();
+            (s.display, s.text_align, s.white_space) = (Display::InlineBlock, TextAlign::Center, WhiteSpace::NoWrap);
+            let s = Arc::new(s);
+            let note = self.element(c, note, Display::Block);
+            let kind = self.wrap(id, &s, std::mem::take(&mut base));
+            let below = BoxNode { anonymous: true, ..BoxNode::new(id, &Arc::new(as_block(&s)), kind) };
+            let mut both = vec![note, Arc::new(below)];
+            if style.words.get(Word::RubyPlace) == "under" {
+                both.reverse();
+            }
+            out.push(Piece::Inline(Item::Atomic(Arc::new(BoxNode::new(id, &s, BoxKind::Block(both))))));
+            boxes += 1;
+        }
+        // Without a note it is ordinary text.
+        if boxes == 0 || base.iter().any(|p| matches!(p, Piece::Inline(Item::Text { text, .. }) if !is_blank(text))) {
+            out.append(&mut base);
         }
     }
 

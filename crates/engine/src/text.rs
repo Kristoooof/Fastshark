@@ -71,6 +71,11 @@ pub trait TextBackend {
     }
 }
 
+/// Marks belong to the character in front of them.
+pub fn is_mark(c: char) -> bool {
+    matches!(c as u32, 0x300..=0x36F | 0x200D | 0xFE00..=0xFE0F | 0x1F3FB..=0x1F3FF)
+}
+
 /// For whom there is nothing to read.
 pub struct NoText;
 

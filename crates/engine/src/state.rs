@@ -337,6 +337,12 @@ fn is_wrong(doc: &Document, id: NodeId, state: &State, kind: &str) -> bool {
     }
 }
 
+/// Whether the options of a `<select>` are always there to be seen.
+pub fn is_list_box(doc: &Document, id: NodeId) -> bool {
+    let size = doc.attr(id, "size").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+    doc.tag(id) == Some("select") && (size > 1 || doc.attr(id, "multiple").is_some())
+}
+
 /// The control that a click on `id` operates, looking through labels.
 pub fn control_at(doc: &Document, id: NodeId) -> Option<(NodeId, Control)> {
     let mut n = Some(id);

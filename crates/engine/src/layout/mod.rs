@@ -24,6 +24,7 @@ use crate::css::color::{self, Color};
 use crate::css::effects;
 use crate::css::property::Display;
 use crate::css::property::{BorderStyle, Clear, Float, ListStyle, Overflow, Pointer, Position, Size};
+use crate::css::selector::Pseudo;
 use crate::css::sheet::Viewport;
 use crate::css::values::Lp;
 use crate::css::words::Word as Rule;
@@ -91,6 +92,11 @@ pub struct Fragment {
     /// Boxes elsewhere have got its opacity.
     pub leaks: bool,
     pub depth: Option<Arc<depth::Depth>>,
+    /// How far the frame lies below the top, and the part of the line there that
+    /// is left out for a title.
+    pub gap: Option<Box<[f32; 3]>>,
+    /// It only covers what is below, and is no part of the element.
+    pub covers: bool,
 }
 
 /// Scroll offsets of boxes inside the page.
@@ -197,14 +203,17 @@ impl Fragment {
             snaps,
             leaks: false,
             depth: None,
+            gap: None,
+            covers: false,
         }
     }
 
     /// The same box with something else in it.
     fn with_children(&self, children: Vec<Child>) -> Fragment {
         let (fade, over, leaks, flow, depth) = (self.fade, self.over, self.leaks, self.flow, self.depth.clone());
+        let gap = self.gap.clone();
         let new = Fragment::flat(self.node, &self.style, self.w, self.h, self.kind.clone(), children);
-        Fragment { fade, over, leaks, flow, depth, ..new }
+        Fragment { fade, over, leaks, flow, depth, gap, ..new }
     }
 
     /// Text and anonymous boxes borrow the style of the element around them,
@@ -306,6 +315,8 @@ pub struct Layout {
     pub locked: bool,
     /// Background of the whole canvas.
     pub background: Color,
+    /// Behind the text that the user marks, if the page has a wish.
+    pub selection: Option<Color>,
     /// The element whose background went to the canvas.
     pub canvas: Option<(NodeId, Arc<ComputedStyle>)>,
     pub images: Arc<HashMap<Arc<str>, Arc<ImageData>>>,
@@ -439,7 +450,7 @@ fn measure(
         }
         None => m,
     };
-    if !matches!(f.kind, FragmentKind::Anonymous) && is_asked {
+    if !matches!(f.kind, FragmentKind::Anonymous) && is_asked && !f.covers {
         let corners = [(at.0, at.1), (at.0 + f.w, at.1), (at.0, at.1 + f.h), (at.0 + f.w, at.1 + f.h)];
         let c = corners.map(|(x, y)| effects::map(m, x, y));
         let low = |v: [f32; 4]| v.into_iter().fold(f32::INFINITY, f32::min);
@@ -981,6 +992,8 @@ pub fn layout_again(
         text,
         viewport,
         boxes: RefCell::new(kept),
+        first: RefCell::default(),
+        elsewhere: Default::default(),
         stale: before.map(|b| b.1),
     };
     let root = builder.root();
@@ -1059,7 +1072,14 @@ pub fn layout_again(
         let list = if is_fixed { &mut fixed } else { &mut children };
         match place {
             Some(i) => list[i] = c,
-            None => list.push(c),
+            None => {
+                let (node, z) = (c.frag.node, c.frag.z());
+                list.push(c);
+                // They are turned round in the end, so this comes before it.
+                if is_fixed && let Some(b) = backdrop(styles, node, z, viewport) {
+                    list.push(b);
+                }
+            }
         }
     }
     fixed.reverse();
@@ -1100,6 +1120,10 @@ pub fn layout_again(
         room: room(doc, styles, width, viewport),
         locked: hides(doc, styles, 1),
         background,
+        selection: ["body", "html"].iter().find_map(|t| {
+            let s = styles.pseudo(doc.find(t)?, Pseudo::Selection)?;
+            Some(s.background_color()).filter(|c| c.alpha() > 0)
+        }),
         canvas,
         images: resources.images.clone(),
         fonts: resources.fonts.clone(),
@@ -1108,6 +1132,17 @@ pub fn layout_again(
         snaps,
     };
     (layout, kept)
+}
+
+/// What covers the page below a box on top of it.
+fn backdrop(styles: &StyleTree, node: NodeId, z: i32, v: Viewport) -> Option<Child> {
+    let mut s = ComputedStyle::clone(styles.pseudo(node, Pseudo::Backdrop)?);
+    if s.display == Display::None {
+        return None;
+    }
+    (s.position, s.z_index) = (Position::Fixed, Some(z));
+    let frag = Fragment::new(node, &Arc::new(s), v.width, v.height, FragmentKind::Box, Vec::new());
+    Some(Child { x: 0.0, y: 0.0, frag: Arc::new(Fragment { covers: true, ..frag }) })
 }
 
 /// Attributes that the scripts of the browser set.
@@ -1272,7 +1307,7 @@ impl<'a> Ctx<'a> {
 
     fn layout_uncached(&self, b: &'a BoxNode, space: Space) -> Out<'a> {
         let s = &b.style;
-        let e = Edges::new(s, space.width);
+        let mut e = Edges::new(s, space.width);
         if let BoxKind::Image { natural, .. } = &b.kind {
             return self.replaced(b, *natural, space, &e);
         }
@@ -1294,6 +1329,24 @@ impl<'a> Ctx<'a> {
             }
         };
         let cw = (w - e.horizontal()).max(0.0);
+        let legend = b.legend.as_ref().map(|l| {
+            let out = self.layout(l, Space { shrink: true, ..Space::new(cw, None) });
+            let m = Edges::new(&l.style, cw);
+            let (high, line) = (out.frag.h + m.margin_v(), e.border[0]);
+            e.padding[0] += (high - line).max(0.0);
+            let auto = |i: usize| l.style.margin[i].is_auto();
+            let room = (cw - out.frag.w - m.margin_h()).max(0.0);
+            let shift = match (auto(3), auto(1)) {
+                (true, true) => room / 2.0,
+                (true, false) => room,
+                _ if s.rtl && !auto(1) => room,
+                _ => 0.0,
+            };
+            let x = e.left() + m.margin[3] + shift;
+            let y = m.margin[0] + ((line - high) / 2.0).max(0.0);
+            let gap = Box::new([((high - line) / 2.0).max(0.0), x, x + out.frag.w]);
+            (Child { x, y, frag: out.frag }, gap)
+        });
         let mut definite = space.forced_h.or_else(|| self.specified_height(s, space.height, &e));
         if definite.is_none()
             && let Some(r) = s.aspect_ratio
@@ -1389,6 +1442,10 @@ impl<'a> Ctx<'a> {
             p.x += dx;
             p.y += dy;
         }
+        let gap = legend.map(|(c, gap)| {
+            inner.children.push(c);
+            gap
+        });
         let baseline = |v: Option<f32>| v.map(|v| v + dy);
         let (first, last) = (baseline(inner.first_baseline), baseline(inner.last_baseline));
         if let Some(m) = b.marker.as_ref().filter(|_| !s.list_inside) {
@@ -1447,7 +1504,7 @@ impl<'a> Ctx<'a> {
         let through = inner.through && h == 0.0 && !b.is_formatting_root();
         let kind = if b.anonymous { FragmentKind::Anonymous } else { FragmentKind::Box };
         let out = Out {
-            frag: Arc::new(Fragment { leaks, flow, ..Fragment::new(b.node, s, w, h, kind, inner.children) }),
+            frag: Arc::new(Fragment { leaks, flow, gap, ..Fragment::new(b.node, s, w, h, kind, inner.children) }),
             top: Margin::new(e.margin[0]).join(inner.top),
             bottom: Margin::new(e.margin[2]).join(inner.bottom),
             through,
@@ -1678,9 +1735,15 @@ impl<'a> Ctx<'a> {
 
     /// List marker, hanging to the left of the first line.
     fn marker(&self, b: &'a BoxNode, text: &str, x: f32, y: f32, baseline: Option<f32>) -> Child {
-        let m = self.text.metrics(&b.style);
-        let baseline = baseline.unwrap_or(y + m.ascent);
         let mut style = b.marker_style();
+        let m = self.text.metrics(&style);
+        let baseline = baseline.unwrap_or(y + m.ascent);
+        if let Some(i) = &b.bullet {
+            let (w, h) = (i.width as f32 * style.zoom, i.height as f32 * style.zoom);
+            let kind = FragmentKind::Image(i.clone(), [0.0, 0.0, w, h]);
+            let frag = Fragment::new(b.node, &Arc::new(style), w, h, kind, Vec::new());
+            return Child { x: x - w - 7.0, y: baseline - h, frag: Arc::new(frag) };
+        }
         if text.is_empty() {
             // Same proportions as in Chromium, which counts in whole numbers.
             let ascent = m.ascent.round() as i32;
@@ -1709,7 +1772,7 @@ impl<'a> Ctx<'a> {
         let mut w = 0.0;
         let mut words = Vec::new();
         for part in parts {
-            let shaped = self.text.shape(part, &b.style);
+            let shaped = self.text.shape(part, &style);
             let width = shaped.width;
             words.push((w, shaped));
             w += width;

@@ -716,13 +716,10 @@ fn style_of(vm: &mut Vm, c: Call) -> Res {
 fn computed(vm: &mut Vm, c: Call) -> Res {
     let id = element(vm, c)?;
     let pseudo = arg_text(vm, c, 1)?;
-    let part = match pseudo.trim_start_matches(':') {
-        "before" => 1,
-        "after" => 2,
-        _ => 0,
-    };
+    let name = pseudo.trim_start_matches(':');
+    let part = style::PSEUDO.iter().position(|p| p.0 == name).map_or(0, |i| i as u32 + 1);
     let proto = world(vm).style_proto;
-    let which = nodes::here(vm, id.0 << 2 | part);
+    let which = nodes::here(vm, id.0 << 3 | part);
     Ok(Value::Obj(vm.alloc(proto, Kind::Host(&style::COMPUTED, which))))
 }
 

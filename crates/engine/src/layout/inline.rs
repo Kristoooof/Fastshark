@@ -2,11 +2,13 @@
 
 use super::boxes::{BoxNode, Item};
 use super::{Child, Ctx, Edges, Fragment, FragmentKind, Inner, Out, Pending, Space, relative_offset};
-use crate::css::property::{Bidi, Clear, Float, LineHeight, TextAlign, TextTransform, VerticalAlign, WhiteSpace};
+use crate::css::property::{
+    Bidi, Clear, Display, Float, LineHeight, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
+};
 use crate::css::words::{Word as Rule, unquoted};
 use crate::dom::NodeId;
 use crate::style::ComputedStyle;
-use crate::text::{Metrics, Shaped, Shaper};
+use crate::text::{Metrics, Shaped, Shaper, is_mark};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -52,11 +54,6 @@ fn no_line_start(c: char) -> bool {
 
 /// A place where a word may end with a hyphen. Otherwise nobody sees it.
 const SOFT_HYPHEN: char = '\u{AD}';
-
-/// Marks belong to the character in front of them.
-fn is_mark(c: char) -> bool {
-    matches!(c as u32, 0x300..=0x36F | 0x200D | 0xFE00..=0xFE0F | 0x1F3FB..=0x1F3FF)
-}
 
 /// Splits a word at its inner break opportunities.
 fn segments<'t>(word: &'t str, s: &ComputedStyle) -> Vec<&'t str> {
@@ -1081,8 +1078,10 @@ impl<'a> LineBuilder<'_, 'a> {
                     let e = Edges::new(t.style, self.full);
                     let h = o.frag.h + e.margin_v();
                     let parent = spans.last().map_or(block, |s| s.style);
-                    let ascent = match o
-                        .last_baseline
+                    // A note below a text does not count.
+                    let is_over =
+                        t.style.display != Display::InlineBlock || t.style.words.get(Rule::RubyPlace) != "under";
+                    let ascent = match if is_over { o.last_baseline } else { o.first_baseline }
                         .filter(|_| !t.style.clip || !matches!(o.frag.kind, FragmentKind::Box) || self.is_control(t))
                     {
                         Some(b) => b + e.margin[0],
@@ -1091,6 +1090,8 @@ impl<'a> LineBuilder<'_, 'a> {
                     let place = match t.style.vertical_align {
                         VerticalAlign::Top => Place::Top,
                         VerticalAlign::Bottom => Place::Bottom,
+                        VerticalAlign::TextTop => Place::Baseline(shift - self.ctx.text.metrics(parent).ascent),
+                        VerticalAlign::TextBottom => Place::Baseline(shift + self.ctx.text.metrics(parent).descent - h),
                         VerticalAlign::Middle => {
                             let m = self.ctx.text.metrics(parent);
                             Place::Baseline(shift - m.x_height / 2.0 - h / 2.0)

@@ -636,7 +636,10 @@ fn rare(s: &ComputedStyle, name: &str) -> Option<String> {
         "grid-row-end" => side(3),
         "isolation" => if s.contexts & 1 != 0 { "isolate" } else { "auto" }.into(),
         "list-style-position" => if s.list_inside { "inside" } else { "outside" }.into(),
-        "list-style-image" => "none".into(),
+        "list-style-image" => match s.words.get(Word::ListImage) {
+            "none" => "none".into(),
+            u => format!("url(\"{u}\")"),
+        },
         "object-position" => format!("{} {}", lp(&s.object_position.0), lp(&s.object_position.1)),
         "overflow-wrap" | "word-wrap" => if s.break_word { "break-word" } else { "normal" }.into(),
         "text-overflow" => if s.ellipsis { "ellipsis" } else { "clip" }.into(),
@@ -668,6 +671,8 @@ fn rare(s: &ComputedStyle, name: &str) -> Option<String> {
             VerticalAlign::Middle => "middle".into(),
             VerticalAlign::Top => "top".into(),
             VerticalAlign::Bottom => "bottom".into(),
+            VerticalAlign::TextTop => "text-top".into(),
+            VerticalAlign::TextBottom => "text-bottom".into(),
             VerticalAlign::Shift(v) => px(v),
         },
         "scrollbar-color" => {

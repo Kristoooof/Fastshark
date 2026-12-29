@@ -1,18 +1,18 @@
 /* Default styles, following the "Rendering" chapter of the HTML standard. */
-html, body, address, article, aside, blockquote, center, dd, details, dialog, div, dl, dt, fieldset, figcaption,
+dir, html, body, address, article, aside, blockquote, center, dd, details, dialog, div, dl, dt, fieldset, figcaption,
 figure, footer, form, h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend, main, menu, nav, ol, optgroup, option, p,
-pre, search, section, summary, ul, xmp, listing, plaintext { display: block }
+pre, search, section, summary, ul, xmp, listing, plaintext { display: block; unicode-bidi: isolate }
 area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style, template, title,
 audio:not([controls]), [hidden], dialog:not([open]), input[type=hidden] { display: none }
 html { color: light-dark(#000, #fff) }
 body { margin: 8px }
-p, blockquote, figure, dl, ul, ol, menu, pre, listing, xmp { margin: 1em 0 }
+p, blockquote, figure, dl, ul, ol, menu, dir, pre, listing, xmp, plaintext { margin: 1em 0 }
 blockquote, figure { margin-left: 40px; margin-right: 40px }
 dd { margin-inline-start: 40px }
 :is(ul, ol, menu, dl) :is(ul, ol, menu, dl) { margin-top: 0; margin-bottom: 0 }
-ul, ol, menu { padding-inline-start: 40px }
+ul, ol, menu, dir { padding-inline-start: 40px }
 bdo { unicode-bidi: bidi-override }
-ul, menu { list-style-type: disc }
+ul, menu, dir { list-style-type: disc }
 ol { list-style-type: decimal }
 :is(ul, ol, menu) ul { list-style-type: circle }
 :is(ul, ol, menu) :is(ul, ol, menu) ul { list-style-type: square }
@@ -37,8 +37,12 @@ nobr { white-space: nowrap }
 mark { background: #ff0; color: #000 }
 center { text-align: -webkit-center }
 a:link { color: light-dark(#0000ee, #9e9eff); text-decoration: underline }
-hr { border: 1px inset; margin: .5em auto; color: #808080 }
-abbr[title] { text-decoration: underline }
+hr { overflow: hidden; border: 1px inset; margin: .5em auto; color: #808080 }
+abbr[title] { text-decoration: underline dotted }
+label { cursor: default }
+marquee { display: inline-block; overflow: hidden; white-space: nowrap }
+ruby { display: ruby }
+rt { display: ruby-text; font-size: 50%; line-height: normal; text-align: center }
 q::before { content: open-quote }
 q::after { content: close-quote }
 
@@ -51,7 +55,7 @@ caption { display: table-caption; text-align: center }
 col, colgroup { display: table-column }
 
 fieldset { margin: 0 2px; border: 2px groove #efefef; padding: .35em .75em .625em; min-width: min-content }
-legend { padding: 0 2px }
+legend { padding: 0 2px; width: fit-content }
 input, button, select, textarea { display: inline-block; font: 13.3333px Arial, sans-serif; letter-spacing: 0;
   color: light-dark(#000, #fff); text-align: start; text-indent: 0; text-transform: none; line-height: normal }
 input, textarea { background: light-dark(#fff, #3b3b3b); border: 2px inset light-dark(#767676, #858585);
@@ -62,7 +66,15 @@ textarea { resize: both; font-family: monospace; border: 1px solid light-dark(#7
   overflow: auto }
 ::placeholder { color: #757575 }
 select { background: light-dark(#efefef, #6b6b6b); border: 1px solid light-dark(#767676, #858585); padding: 1px 4px; white-space: pre;
-  box-sizing: border-box }
+  box-sizing: border-box; cursor: default }
+select:is([multiple], [size]:not([size="0"], [size="1"])) { padding: 0; overflow: hidden auto; white-space: nowrap;
+  vertical-align: text-bottom; background: light-dark(#fff, #3b3b3b) }
+select:is([multiple], [size]) :is(option, optgroup) { min-height: 1.2em; padding: 0 2px 1px; white-space: nowrap }
+select:is([multiple], [size]) option:checked { background: light-dark(#cecece, #6b6b6b) }
+select:is([multiple], [size]) option:disabled { color: gray }
+select:is([multiple], [size]) optgroup { font-weight: bold; padding: 0 }
+select:is([multiple], [size]) optgroup::before { content: attr(label); display: block; padding: 0 2px 1px }
+select:is([multiple], [size]) optgroup option { font-weight: normal; padding-left: 18px }
 select::picker-icon { width: 10px; height: 10px; margin-left: 3px; background: currentColor; mask: center / contain no-repeat
   url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='M1.4 3.1L5 6.7l3.6-3.6' fill='none' stroke='%23000' stroke-width='2'/%3E%3C/svg%3E") }
 input[type=range] { width: 129px; height: 16px; margin: 2px; padding: 0; border: none; border-radius: 0; background: none;
@@ -90,6 +102,7 @@ meter { width: 5em }
 button, input:is([type=submit], [type=button], [type=reset]) { background: light-dark(#efefef, #6b6b6b); border: 2px outset light-dark(#767676, #858585);
   padding: 1px 6px; text-align: center; white-space: pre; box-sizing: border-box }
 button { white-space: normal }
+button, input:is([type=submit], [type=button], [type=reset]) { cursor: default; user-select: none }
 input:disabled, textarea:disabled { color: light-dark(#545454, #aaa); background: light-dark(#efefef4d, #3b3b3b4d); border-color: #7676764d }
 button:disabled, select:disabled, input:is([type=submit], [type=button], [type=reset]):disabled,
 input:disabled::file-selector-button { color: light-dark(#1010104d, #ffffff4d); border-color: #7676764d }
@@ -127,6 +140,12 @@ video { object-fit: contain }
   min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important;
   width: 100% !important; height: 100% !important; transform: none !important; z-index: 2147483647 !important }
 video:fullscreen { background: black }
+dialog { position: absolute; inset-inline: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 1em;
+  background: light-dark(#fff, #121212); color: light-dark(#000, #fff) }
+dialog:modal { position: fixed; overflow: auto; inset-block: 0; max-width: calc(100% - 6px - 2em);
+  max-height: calc(100% - 6px - 2em); z-index: 2147483646 }
+dialog:modal::backdrop { background: rgb(0 0 0 / .1) }
+:not(:root):fullscreen::backdrop { background: black }
 details:not([open])::details-content { content-visibility: hidden }
 summary { display: list-item }
 *:focus-visible { outline: auto 1px -webkit-focus-ring-color }

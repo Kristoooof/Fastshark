@@ -37,7 +37,9 @@ keywords!(Display {
     FlowRoot = "flow-root",
     Grid = "grid",
     InlineGrid = "inline-grid",
-    Inline = "inline" | "ruby",
+    Inline = "inline",
+    Ruby = "ruby",
+    RubyText = "ruby-text",
     InlineBlock = "inline-block",
     ListItem = "list-item",
     Flex = "flex" | "-webkit-flex" | "-webkit-box" | "-ms-flexbox",
@@ -225,7 +227,13 @@ impl Display {
     pub fn is_inline_level(self) -> bool {
         matches!(
             self,
-            Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable
+            Display::Inline
+                | Display::Ruby
+                | Display::RubyText
+                | Display::InlineBlock
+                | Display::InlineFlex
+                | Display::InlineGrid
+                | Display::InlineTable
         )
     }
 
@@ -233,13 +241,19 @@ impl Display {
     pub fn is_inline(self) -> bool {
         matches!(
             self,
-            Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable
+            Display::Inline
+                | Display::Ruby
+                | Display::RubyText
+                | Display::InlineBlock
+                | Display::InlineFlex
+                | Display::InlineGrid
+                | Display::InlineTable
         )
     }
 
     pub fn blockified(self) -> Display {
         match self {
-            Display::Inline | Display::InlineBlock => Display::Block,
+            Display::Inline | Display::Ruby | Display::RubyText | Display::InlineBlock => Display::Block,
             Display::InlineFlex => Display::Flex,
             Display::InlineGrid => Display::Grid,
             Display::InlineTable => Display::Table,
@@ -285,6 +299,9 @@ pub enum VerticalAlign {
     Middle,
     Top,
     Bottom,
+    /// As high as the letters around.
+    TextTop,
+    TextBottom,
     Shift(f32),
 }
 
@@ -955,6 +972,18 @@ fn family(v: &[Cv]) -> Option<Property> {
     Some(Property::FontFamily(list.into()))
 }
 
+/// The address of a picture in front of a list item.
+fn list_image(v: &Cv) -> Option<Arc<str>> {
+    if v.is("none") {
+        return Some("none".into());
+    }
+    match background::image(v)? {
+        background::Image::Url(u) => Some(u),
+        // Painted by the browser itself, which is only done for boxes.
+        _ => Some("none".into()),
+    }
+}
+
 /// A mark in front of a list item, which may be any text or have any name.
 fn list_style(v: &Cv) -> Option<[Property; 2]> {
     let (style, name) = match v {
@@ -1542,8 +1571,10 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             Some("sub") => Property::VerticalAlign(VerticalAlign::Sub),
             Some("super") => Property::VerticalAlign(VerticalAlign::Super),
             Some("middle") => Property::VerticalAlign(VerticalAlign::Middle),
-            Some("top" | "text-top") => Property::VerticalAlign(VerticalAlign::Top),
-            Some("bottom" | "text-bottom") => Property::VerticalAlign(VerticalAlign::Bottom),
+            Some("text-top") => Property::VerticalAlign(VerticalAlign::TextTop),
+            Some("text-bottom") => Property::VerticalAlign(VerticalAlign::TextBottom),
+            Some("top") => Property::VerticalAlign(VerticalAlign::Top),
+            Some("bottom") => Property::VerticalAlign(VerticalAlign::Bottom),
             Some(_) => return None,
             None => Property::VerticalShift(length(one?)?),
         },
@@ -1552,23 +1583,23 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             out.extend(list_style(one?)?);
             return Some(());
         }
-        "list-style-image" => return if k == Some("none") { Some(()) } else { None },
+        "list-style-image" => Property::Word(small::Word::ListImage, small::Raw::Text(list_image(one?)?)),
         "list-style-position" => Property::ListInside(match k? {
             "inside" => true,
             "outside" => false,
             _ => return None,
         }),
         "list-style" => {
-            let (mut style, mut image) = (None, false);
+            let (mut style, mut image) = (None, "none".into());
             for c in &w {
                 match c {
-                    Cv::Func(..) => image = true,
+                    Cv::Func(..) | Cv::Url(_) => image = list_image(c)?,
                     c if c.is("inside") || c.is("outside") => {}
                     c => style = Some(list_style(c)?),
                 }
             }
-            // Pictures are not shown, but there is a mark in any case.
-            let style = style.filter(|_| !image).or_else(|| list_style(&Cv::Ident("disc".into())));
+            let style = style.or_else(|| list_style(&Cv::Ident("disc".into())));
+            out.push(Property::Word(small::Word::ListImage, small::Raw::Text(image)));
             out.extend(style?);
             Property::ListInside(w.iter().any(|c| c.is("inside")))
         }

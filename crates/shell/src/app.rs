@@ -1513,8 +1513,10 @@ impl App {
         // The system also asks when a part of the window has been covered.
         let whole = self.whole.replace(false) | !self.asked.replace(false);
         let Some((window, surface)) = &mut self.window else { return Ok(()) };
-        let theme = if window.theme() == Some(Theme::Dark) { chrome::DARK } else { chrome::LIGHT };
-        let looks = chrome.looks(&state, window.theme() == Some(Theme::Dark), (tab.id, tab.document));
+        let dark = self.profile.prefs().dark.unwrap_or(window.theme() == Some(Theme::Dark));
+        self.sites.set_dark(dark);
+        let theme = if dark { chrome::DARK } else { chrome::LIGHT };
+        let looks = chrome.looks(&state, dark, (tab.id, tab.document));
         let before = std::mem::replace(&mut self.looks, looks);
         surface.resize(w, h).map_err(|e| e.to_string())?;
         let mut buffer = surface.buffer_mut().map_err(|e| e.to_string())?;

@@ -300,6 +300,16 @@ impl Sites {
         }
     }
 
+    /// Tells everybody whether the user likes dark pages.
+    pub fn set_dark(&self, yes: bool) {
+        use fastshark_engine::css::color;
+        if yes != color::prefers_dark() {
+            color::prefer_dark(yes);
+            let live: Vec<_> = lock(&self.running).values().filter_map(Weak::upgrade).collect();
+            live.iter().for_each(|s| s.send(ToSite::Dark(yes)));
+        }
+    }
+
     fn has_films(&self) -> bool {
         let (on, soft) = film::mode();
         on && (soft || !self.settings.patient)
@@ -362,6 +372,7 @@ impl Sites {
             patient: self.settings.patient,
             screen: fastshark_engine::page::screen(),
             films: self.has_films(),
+            dark: fastshark_engine::css::color::prefers_dark(),
         })));
         let site = Arc::new(Site {
             id: self.next.fetch_add(1, Ordering::Relaxed),

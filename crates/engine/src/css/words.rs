@@ -86,6 +86,8 @@ words! {
     BaselineShift = "baseline-shift", false, "0px", Is(shift);
     VectorEffect = "vector-effect", false, "none", Of("none non-scaling-stroke");
     TransformBox = "transform-box", false, "view-box", Of("view-box fill-box border-box content-box stroke-box");
+    RubyPlace = "ruby-position", true, "over", Of("over under");
+    ListImage = "-list-image-", true, "none", Is(|_| None);
     ListName = "-list-name-", true, "none", Is(|_| None);
     Quotes = "quotes", true, "auto", Is(quotes);
     Caret = "caret-color", true, "auto", Is(caret);
@@ -160,6 +162,12 @@ impl Words {
         let d = def(w);
         let list = if d.inherited { &self.inherited } else { &self.own };
         list.as_ref().and_then(|l| l.iter().find(|x| x.0 == w)).map_or(d.initial, |x| &x.1)
+    }
+
+    /// The value if it is not the usual one.
+    pub fn own_text(&self, w: Word) -> Option<&Arc<str>> {
+        let list = if def(w).inherited { &self.inherited } else { &self.own };
+        list.as_ref()?.iter().find(|x| x.0 == w).map(|x| &x.1)
     }
 
     /// Whether everything is as usual.

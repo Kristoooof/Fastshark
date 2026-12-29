@@ -4072,6 +4072,16 @@ const point = (i, show) => {
   const c = CHOICE, old = c.items[c.now], it = c.items[i]; if (!it || i === c.now) return; if (old) old.e.classList.remove('o'); c.now = i; it.e.classList.add('o');
   if (show) { const { list } = c, y = it.e.offsetTop; if (y < list.scrollTop) $.scrollTo(list, undefined, y); else if (y + it.e.offsetHeight > list.scrollTop + list.clientHeight) $.scrollTo(list, undefined, y + it.e.offsetHeight - list.clientHeight); }
 };
+// A click into a list that is always open.
+const PICKED = new WeakMap();
+$.pickOption = (s, t, many, range) => {
+  const o = t.closest('option'); if (!o || o.disabled || s.disabled) return;
+  const all = [...s.options], was = all.map(x => x.selected), i = all.indexOf(o), from = all.indexOf(PICKED.get(s));
+  if (!s.multiple) o.selected = true;
+  else if (range && from >= 0) all.forEach((x, j) => { x.selected = j >= Math.min(i, from) && j <= Math.max(i, from) && !x.disabled; });
+  else if (many) o.selected = !o.selected; else all.forEach(x => { x.selected = x === o; });
+  if (!range) PICKED.set(s, o); if (all.some((x, j) => x.selected !== was[j])) changed(s, true);
+};
 const takeOption = () => { const { s, items, now } = CHOICE, it = items[now]; closeChoice(); if (!it || it.no) return; const i = Array.prototype.indexOf.call(s.options, it.o); if (i >= 0 && i !== s.selectedIndex) { pickOption.call(s, i); changed(s, true); } };
 // Whether the page must not see it.
 $.choiceMouse = (e, kind) => {

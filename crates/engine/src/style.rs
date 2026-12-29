@@ -1462,8 +1462,16 @@ pub fn reached_by_sheets(
 
 /// The pseudo-elements that an element may have.
 pub fn parts(doc: &Document, id: NodeId) -> &'static [Pseudo] {
-    const USUAL: [Pseudo; 2] = [Pseudo::Before, Pseudo::After];
+    const USUAL: [Pseudo; 4] = [Pseudo::Before, Pseudo::After, Pseudo::Marker, Pseudo::FirstLetter];
+    const ON_TOP: [Pseudo; 4] = [Pseudo::Before, Pseudo::After, Pseudo::FirstLetter, Pseudo::Backdrop];
+    if ["modal", "popover", "fullscreen"].iter().any(|n| {
+        let name = ["data-fastshark-", n].concat();
+        doc.attr(id, &name).is_some()
+    }) {
+        return &ON_TOP;
+    }
     match doc.tag(id) {
+        Some("html" | "body") => &[Pseudo::Before, Pseudo::After, Pseudo::Selection],
         Some("input") => match doc.attr(id, "type").unwrap_or_default().to_ascii_lowercase().as_str() {
             "range" => &[Pseudo::Track, Pseudo::Thumb, Pseudo::Bar, Pseudo::Filled],
             "file" => &[Pseudo::Button],
@@ -1726,6 +1734,27 @@ fn same(parent: &Arc<ComputedStyle>, m: &Matches, pseudo: Option<Pseudo>, room: 
     (Arc::as_ptr(parent) as usize, all)
 }
 
+/// The number of an item in its list.
+pub fn list_index(doc: &Document, id: NodeId) -> i32 {
+    let number = |n: NodeId, name: &str| doc.attr(n, name).and_then(|v| v.trim().parse::<i32>().ok());
+    let is_item = |n: &NodeId| doc.tag(*n) == Some("li");
+    let id = doc.upwards(id).find(is_item).unwrap_or(id);
+    let list = doc.parent_element(id);
+    let items = || list.into_iter().flat_map(|l| doc.children(l)).filter(is_item);
+    let is_reversed = list.is_some_and(|l| doc.attr(l, "reversed").is_some());
+    let step = if is_reversed { -1 } else { 1 };
+    let start = list.and_then(|l| number(l, "start"));
+    let start = start.unwrap_or_else(|| if is_reversed { items().count() as i32 } else { 1 });
+    let mut n = start.saturating_sub(step);
+    for c in items() {
+        n = number(c, "value").unwrap_or_else(|| n.saturating_add(step));
+        if c == id {
+            break;
+        }
+    }
+    n
+}
+
 /// The sign at the start or end of a quotation inside of `depth` others.
 fn quote(doc: &Document, id: NodeId, signs: &str, depth: usize, opens: bool) -> String {
     let own;
@@ -1801,6 +1830,10 @@ impl Counters {
             match p {
                 ContentPart::Text(t) => out.push_str(t),
                 ContentPart::Attr(a) => out.push_str(doc.attr(id, a).unwrap_or_default()),
+                // Every list item counts, without a word about it.
+                ContentPart::Counter(name, None, style) if &**name == "list-item" => {
+                    out.push_str(&numbers::format(&tree.numbers, style, list_index(doc, id)).1);
+                }
                 ContentPart::Counter(name, between, style) => {
                     let mut all = self.0.iter().filter(|c| c.name == *name).map(|c| c.value);
                     let write = |v: i32| numbers::format(&tree.numbers, style, v).1;
@@ -2078,6 +2111,18 @@ impl<'a> Cascade<'a> {
     }
 
     fn pseudo(&mut self, id: NodeId, p: Pseudo, parent: &Arc<ComputedStyle>) -> Option<Arc<ComputedStyle>> {
+        // Not every box has all of them.
+        let is_possible = match p {
+            Pseudo::Marker => parent.display == Display::ListItem,
+            Pseudo::FirstLetter => {
+                use Display::*;
+                matches!(parent.display, Block | ListItem | InlineBlock | TableCell | TableCaption | FlowRoot)
+            }
+            _ => true,
+        };
+        if !is_possible {
+            return None;
+        }
         let m = self.collect(id, Some(p));
         if m.ua.is_empty() && m.author.is_empty() {
             return None;
@@ -2470,6 +2515,30 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<Property> {
                 };
                 const SIZES: [&str; 7] = ["10px", "13px", "16px", "18px", "24px", "32px", "48px"];
                 css("font-size", SIZES[(n - 1).clamp(0, 6) as usize]);
+            }
+            "size" | "multiple" if tag == "select" && (name == "multiple" || doc.attr(id, "multiple").is_none()) => {
+                if crate::state::is_list_box(doc, id) {
+                    let rows = doc.attr(id, "size").and_then(|v| v.trim().parse().ok()).filter(|n| *n > 0);
+                    let rows: u32 = rows.unwrap_or(4);
+                    css("height", &format!("calc({rows} * (1.2em + 1px) + 2px)"));
+                }
+            }
+            "vspace" => {
+                if let Some(v) = dimension(value) {
+                    css("margin-block", &v);
+                }
+            }
+            "type" if matches!(tag, "ol" | "ul" | "li") => {
+                let style = match value.trim() {
+                    "1" => "decimal",
+                    "a" => "lower-alpha",
+                    "A" => "upper-alpha",
+                    "i" => "lower-roman",
+                    "I" => "upper-roman",
+                    v if ["disc", "circle", "square", "none"].iter().any(|k| v.eq_ignore_ascii_case(k)) => v,
+                    _ => continue,
+                };
+                css("list-style-type", style);
             }
             "align" if tag == "img" || tag == "table" && !value.eq_ignore_ascii_case("center") => {
                 match value.to_ascii_lowercase().as_str() {

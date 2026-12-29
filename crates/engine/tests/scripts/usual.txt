@@ -1,0 +1,10 @@
+type = lower-roman upper-alpha
+marker = rgb(255, 0, 0)
+list box = inline-block | default 1
+legend = 64 0 14 30
+dialog = fixed | block | 16px | 3px | auto 138,88
+centre = true
+backdrop = rgba(1, 2, 3, 0.5) i
+foot = true
+letter = 40px Abc
+old = 3px block | 40px | 16px

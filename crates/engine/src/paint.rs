@@ -2700,6 +2700,26 @@ impl Pass<'_> {
     }
 
     fn decoration(&self, canvas: &mut Canvas, f: &Fragment, x: f32, y: f32, opacity: f32) {
+        if let Some(gap) = &f.gap {
+            // The line is interrupted by a title.
+            let k = self.scale;
+            let [shift, from, to] = **gap;
+            let mut frame = Fragment::clone(f);
+            (frame.children, frame.gap) = (Vec::new(), None);
+            frame.h -= shift;
+            let y = y + shift * k;
+            let (a, b) = ((x + from * k).snap().px(), (x + to * k).snap().px());
+            let below = (y + f.style.borders()[0] * k).snap().px();
+            let old = canvas.clip;
+            for part in [Rect { x1: a, ..old }, Rect { x0: b, ..old }, Rect { x0: a, x1: b, y0: below, ..old }] {
+                canvas.clip = part.intersect(old);
+                if !canvas.clip.is_empty() {
+                    self.decoration(canvas, &frame, x, y, opacity);
+                }
+            }
+            canvas.clip = old;
+            return;
+        }
         let s = &f.style;
         let r = self.rect(f, x, y);
         let radii = self.radii(f);

@@ -65,6 +65,8 @@ use url::Url;
 #[derive(Clone, Debug)]
 pub enum Input {
     Viewport(Viewport, f32),
+    /// The user has begun to like dark pages, or light ones.
+    Scheme,
     /// Only visible tabs are laid out, and hidden ones have slow timers.
     Visible(bool),
     Scroll(f32, Scrolls),
@@ -2401,6 +2403,12 @@ fn input(vm: &mut Vm, i: Input) {
             w.state_changed();
             vm.enter(|vm| hook(vm, "resized", &[]).map(drop)).unwrap_or_default();
         }
+        Input::Scheme => {
+            let w = world(vm);
+            w.dirty.all = true;
+            w.state_changed();
+            vm.enter(|vm| hook(vm, "resized", &[]).map(drop)).unwrap_or_default();
+        }
         Input::Visible(on) => {
             let w = world(vm);
             if std::mem::replace(&mut w.visible, on) == on {
@@ -2877,6 +2885,8 @@ fn mouse(vm: &mut Vm, m: Mouse) {
                     return;
                 }
             }
+            let is_open = |vm: &mut Vm| world(vm).dom.doc.attr(t, "data-fastshark-modal").is_some();
+            let was_open = is_open(vm);
             let place = [m.x, m.y].map(|v| Value::Num(v.into()));
             let _ = hook(vm, "dismiss", &[e.clone(), place[0].clone(), place[1].clone()]);
             let mut allowed = true;
@@ -2900,12 +2910,20 @@ fn mouse(vm: &mut Vm, m: Mouse) {
                 on_film(vm, &m, t, "down");
                 let doc = world(vm).dom.doc.clone();
                 let to = crate::flat::outward(&doc, t).find(|n| is_focusable(&doc, *n) || delegate(&doc, *n).is_some());
+                // This very click may have closed it.
+                let to = to.filter(|_| !was_open || is_open(vm));
                 // A label hands the focus on when it is clicked.
                 if to.is_some() || doc.closest(t, "label").is_none() {
                     move_focus(vm, to);
                 }
                 let field = world(vm).session.field.as_ref().map(|f| f.node);
                 match state::control_at(&doc, t) {
+                    Some((n, Control::Select)) if state::is_list_box(&doc, n) => {
+                        (world(vm).sink)(Output::NoSelecting);
+                        let many = m.modifiers.ctrl || m.modifiers.meta;
+                        let args = [wrap(vm, n), e.clone(), Value::Bool(many), Value::Bool(m.modifiers.shift)];
+                        let _ = hook(vm, "pickOption", &args);
+                    }
                     Some((n, Control::Select)) => open_choice(vm, n),
                     Some((n, Control::Text { .. })) if field == Some(n) => {
                         (world(vm).sink)(Output::NoSelecting);

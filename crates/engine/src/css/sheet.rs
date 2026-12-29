@@ -173,6 +173,8 @@ pub enum MediaQuery {
     MinHeight(f32),
     MaxHeight(f32),
     Landscape(bool),
+    /// Whether the user likes dark pages.
+    Dark(bool),
     /// The width of the screen, or its height: from and to.
     Screen {
         tall: bool,
@@ -212,6 +214,7 @@ impl MediaQuery {
             MediaQuery::MinHeight(h) => v.height >= *h,
             MediaQuery::MaxHeight(h) => v.height <= *h,
             MediaQuery::Landscape(l) => (v.width >= v.height) == *l,
+            MediaQuery::Dark(d) => super::color::prefers_dark() == *d,
             MediaQuery::Screen { tall, from, to } => {
                 let (w, h) = crate::page::screen().unwrap_or((v.width, v.height + 80.0));
                 (*from..=*to).contains(&if *tall { h } else { w })
@@ -333,7 +336,7 @@ fn feature(v: &[Cv]) -> MediaQuery {
     }
     MediaQuery::Const(match name {
         "orientation" => return MediaQuery::Landscape(value.is("landscape")),
-        "prefers-color-scheme" => value.is(if super::color::prefers_dark() { "dark" } else { "light" }),
+        "prefers-color-scheme" if value.is("dark") || value.is("light") => return MediaQuery::Dark(value.is("dark")),
         "prefers-reduced-motion" | "prefers-contrast" | "prefers-reduced-transparency" | "prefers-reduced-data" => {
             value.is("no-preference")
         }

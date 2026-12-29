@@ -344,6 +344,16 @@ fn settings_page(p: &Prefs, is_saved: bool) -> String {
             choice("restores", &[pair("nem", "új lap"), pair("igen", "a legutóbbi lapok")], yes(p.restores)),
         ),
         (
+            "look",
+            "Megjelenés",
+            "Azoké az oldalaké, amelyeknek van sötét változatuk, és a böngésző ablakáé.",
+            choice(
+                "look",
+                &[pair("rendszer", "mint a rendszer"), pair("vilagos", "világos"), pair("sotet", "sötét")],
+                p.look(),
+            ),
+        ),
+        (
             "rest",
             "Háttérben lévő lapok lefagyasztása",
             "A lefagyasztott lap nem fogyaszt memóriát, egy kattintásra visszajön.",

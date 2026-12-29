@@ -97,6 +97,8 @@ pub enum ToSite {
     Cleared,
     /// The window is on a screen of this size now, in CSS pixels.
     Screen(Option<(f32, f32)>),
+    /// Whether the user likes dark pages.
+    Dark(bool),
     /// Only for tests: end at once, as if by a grave error.
     Crash,
     /// Only for tests: try what must not be possible.
@@ -110,7 +112,7 @@ pub enum ToSite {
 wire!(enum ToSite {
     Film { id, event },
     Hello(h), Buffer { tab, id, width, height, handle }, NoBuffer { tab }, Port { port, parcel }, Sound { rate, handle }, Open(o), Early { tab, url, content_type, start }, Cancel { tab }, Tab { tab, input },
-    Close { tab }, Reply { id, answer }, Socket { id, event }, Speech { id, event }, Report { id }, Serve { id, url }, Ping, Cookies, Cleared, Screen(size), Crash, TryEscape { file, address, other },
+    Close { tab }, Reply { id, answer }, Socket { id, event }, Speech { id, event }, Report { id }, Serve { id, url }, Ping, Cookies, Cleared, Screen(size), Dark(yes), Crash, TryEscape { file, address, other },
 });
 
 /// A message of a script, with the numbers of the ports that go along.
@@ -190,8 +192,10 @@ pub struct Hello {
     pub screen: Option<(f32, f32)>,
     /// The graphics card may help with films.
     pub films: bool,
+    /// The user likes dark pages.
+    pub dark: bool,
 }
-wire!(struct Hello { language, zone, fonts, console, patient, screen, films });
+wire!(struct Hello { language, zone, fonts, console, patient, screen, films, dark });
 wire!(struct Installed { path, index, families, name, style, weight, stretch, monospaced });
 
 /// A document for a tab.

@@ -24,11 +24,13 @@ pub struct Prefs {
     /// Begins with the tabs of the last time.
     pub restores: bool,
     pub keeps_history: bool,
+    /// Dark pages, or light ones, or as the system does.
+    pub dark: Option<bool>,
 }
 
 impl Default for Prefs {
     fn default() -> Prefs {
-        Prefs { search: 0, rest: 10, restores: false, keeps_history: true }
+        Prefs { search: 0, rest: 10, restores: false, keeps_history: true, dark: None }
     }
 }
 
@@ -43,6 +45,7 @@ impl Prefs {
         let yes = |b: bool| if b { "igen" } else { "nem" };
         let mut out = format!("search={}\nrest={}\n", ENGINES[self.search].0, self.rest);
         let _ = write!(out, "restores={}\nhistory={}\n", yes(self.restores), yes(self.keeps_history));
+        let _ = writeln!(out, "look={}", self.look());
         out
     }
 
@@ -57,8 +60,24 @@ impl Prefs {
             "search" => self.search = ENGINES.iter().position(|e| e.0 == value).unwrap_or(self.search),
             "rest" => self.rest = value.parse().ok().filter(|r| RESTS.contains(r)).unwrap_or(self.rest),
             "restores" => self.restores = yes.unwrap_or(self.restores),
+            "look" => {
+                self.dark = match value {
+                    "rendszer" => None,
+                    "sotet" => Some(true),
+                    "vilagos" => Some(false),
+                    _ => self.dark,
+                }
+            }
             "history" => self.keeps_history = yes.unwrap_or(self.keeps_history),
             _ => {}
+        }
+    }
+
+    pub fn look(&self) -> &'static str {
+        match self.dark {
+            None => "rendszer",
+            Some(true) => "sotet",
+            Some(false) => "vilagos",
         }
     }
 
@@ -82,13 +101,14 @@ mod tests {
     #[test]
     fn choices_survive() {
         let mut p = Prefs::default();
-        for (k, v) in [("search", "google"), ("rest", "0"), ("restores", "igen"), ("history", "nem")] {
+        for (k, v) in [("search", "google"), ("rest", "0"), ("restores", "igen"), ("history", "nem"), ("look", "sotet")]
+        {
             p.set(k, v);
         }
-        assert_eq!(p, Prefs { search: 1, rest: 0, restores: true, keeps_history: false });
+        assert_eq!(p, Prefs { search: 1, rest: 0, restores: true, keeps_history: false, dark: Some(true) });
         assert_eq!(Prefs::load(&p.to_text()), p);
         // What nobody can choose.
-        for (k, v) in [("search", "x"), ("rest", "7"), ("rest", "-1"), ("restores", ""), ("x", "igen")] {
+        for (k, v) in [("search", "x"), ("rest", "7"), ("rest", "-1"), ("restores", ""), ("look", "x"), ("x", "igen")] {
             p.set(k, v);
         }
         assert_eq!(Prefs::load(&(p.to_text() + "rossz\n=\nrest=9999999999999\n")), p);

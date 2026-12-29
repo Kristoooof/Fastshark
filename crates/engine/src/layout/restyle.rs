@@ -62,6 +62,8 @@ impl Walk<'_> {
             leaks: f.leaks,
             flow: f.flow,
             depth: f.depth.clone(),
+            gap: f.gap.clone(),
+            covers: f.covers,
             ..made
         })))
     }
@@ -110,6 +112,7 @@ impl Layout {
             room: room(doc, styles, width, self.viewport),
             locked: hides(doc, styles, 1),
             background: self.background,
+            selection: self.selection,
             canvas: self.canvas.clone(),
             images: self.images.clone(),
             fonts: self.fonts.clone(),

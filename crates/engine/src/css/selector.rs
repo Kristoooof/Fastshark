@@ -34,6 +34,13 @@ pub enum Pseudo {
     Swatch,
     /// The mark on a field that opens something.
     Opener,
+    /// The mark of a list item.
+    Marker,
+    /// What lies between the page and a box on top of it.
+    Backdrop,
+    /// What the user has marked, for the page as a whole.
+    Selection,
+    FirstLetter,
     /// Text that a script marks, by the number of its name, see `name_of_highlight`.
     Highlight(u16),
     /// Known to browsers but not rendered here. The selector stays valid, which
@@ -72,7 +79,11 @@ impl Pseudo {
             Pseudo::Swatch => 9,
             Pseudo::Opener => 10,
             Pseudo::Other => 11,
-            Pseudo::Highlight(n) => 12 + u32::from(n),
+            Pseudo::Marker => 12,
+            Pseudo::Backdrop => 13,
+            Pseudo::Selection => 14,
+            Pseudo::FirstLetter => 15,
+            Pseudo::Highlight(n) => 16 + u32::from(n),
         }
     }
 }
@@ -798,8 +809,11 @@ impl<'a> Parser<'a> {
                 self.argument();
                 Some(Pseudo::Other)
             }
-            "backdrop" | "marker" | "selection" | "first-line" | "first-letter" | "view-transition"
-            | "grammar-error" | "spelling-error" => Some(Pseudo::Other),
+            "marker" => Some(Pseudo::Marker),
+            "backdrop" => Some(Pseudo::Backdrop),
+            "selection" | "-moz-selection" => Some(Pseudo::Selection),
+            "first-letter" => Some(Pseudo::FirstLetter),
+            "first-line" | "view-transition" | "grammar-error" | "spelling-error" => Some(Pseudo::Other),
             "placeholder" | "-webkit-input-placeholder" => Some(Pseudo::Placeholder),
             "-webkit-slider-runnable-track" => Some(Pseudo::Track),
             "-webkit-slider-thumb" => Some(Pseudo::Thumb),
@@ -892,6 +906,7 @@ impl<'a> Parser<'a> {
                 *pseudo = Some(match name.as_str() {
                     "before" => Pseudo::Before,
                     "after" => Pseudo::After,
+                    "first-letter" => Pseudo::FirstLetter,
                     _ => Pseudo::Other,
                 });
                 *spec += TAG;
