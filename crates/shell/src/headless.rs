@@ -288,6 +288,16 @@ fn serve() -> std::io::Result<u16> {
             let worker = "oninstall = e => e.waitUntil(caches.open('a').then(c => c.put('/halozat-nelkul', new Response(\
                 '<!doctype html><title>tárolt</title>', { headers: { 'content-type': 'text/html' } }))));\
                 onfetch = e => e.respondWith(caches.match(e.request).then(r => r || fetch(e.request)))";
+            let call = "<!doctype html><title>x</title><canvas id=c width=64 height=64></canvas><script>(async () => { \
+                const l = [0, 1].map(() => new RTCPeerConnection()), [a, b] = l, g = c.getContext('2d'), v = document.createElement('video'); let said = '';\
+                l.forEach((p, i) => p.onicecandidate = e => e.candidate && l[1 - i].addIceCandidate(e.candidate));\
+                setInterval(() => { g.fillStyle = '#' + Math.random().toString(16).slice(2, 8); g.fillRect(0, 0, 64, 64); \
+                if (said && v.videoWidth) document.title = `vége: ${said} ${v.videoWidth}x${v.videoHeight}` }, 40);\
+                a.addTrack(c.captureStream().getTracks()[0]); const d = a.createDataChannel('x'); d.onopen = () => d.send('szia');\
+                b.ondatachannel = e => e.channel.onmessage = m => said = m.data; v.muted = true;\
+                b.ontrack = e => { v.srcObject = new MediaStream([e.track]); v.play() };\
+                await a.setLocalDescription(); await b.setRemoteDescription(a.localDescription); await b.setLocalDescription();\
+                await a.setRemoteDescription(b.localDescription) })()</script>";
             let kind = if path == "/kisegito.js" { "text/javascript" } else { "text/html" };
             let body = match path {
                 "/beallit" => register,
@@ -295,6 +305,7 @@ fn serve() -> std::io::Result<u16> {
                 "/kivul" => &around,
                 "/benn" => inside,
                 "/suti" => cookie,
+                "/hivas" => call,
                 _ => body,
             };
             let _ = write!(
@@ -363,6 +374,19 @@ fn services_test(b: &mut Browser, o: &Options, port: u16, check: &mut impl FnMut
     );
     let other = b.open(&url(&format!("localhost:{port}/halozat-nelkul"))?, o)?;
     check("más webhelynek ebből semmi sem jut", other.look.title == "Próba");
+    Ok(())
+}
+
+/// Two ends of a call in one page: their packets go through the browser.
+fn calls_test(b: &mut Browser, o: &Options, port: u16, check: &mut impl FnMut(&str, bool)) -> Result<(), String> {
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/hivas")).map_err(|e| e.to_string())?;
+    let mut tab = b.open(&url, o)?;
+    let end = Instant::now() + Duration::from_secs(30);
+    while !tab.look.title.starts_with("vége") && Instant::now() < end {
+        let Ok(e) = b.events.recv_timeout(Duration::from_millis(100)) else { continue };
+        b.handle(e, &mut tab);
+    }
+    check("hívás két végpont között, képpel és üzenettel", tab.look.title == "vége: szia 64x64");
     Ok(())
 }
 
@@ -461,6 +485,7 @@ pub fn self_test(engine: Engine, o: &Options) -> Result<(), String> {
     }
     crate::film::try_out(&mut check).lines().for_each(|l| println!("[--]   {l}"));
     // It ends the process of the first page.
+    calls_test(&mut b, o, port, &mut check)?;
     services_test(&mut b, o, port, &mut check)?;
     if failed == 0 { Ok(()) } else { Err(format!("{failed} próba nem sikerült")) }
 }

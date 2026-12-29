@@ -17,11 +17,17 @@ use fastshark_engine::session::{Key, Modifiers};
 use fastshark_engine::speech::{self, Say, Voice};
 use fastshark_engine::text::Installed;
 use fastshark_engine::{Navigation, Url, Viewport};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 /// From the browser to the process of a site.
 #[derive(Debug)]
 pub enum ToSite {
+    /// Something has come for a call.
+    Way {
+        id: u64,
+        news: Path,
+    },
     Gl {
         id: u64,
         event: gpu::Event,
@@ -118,6 +124,7 @@ pub enum ToSite {
 }
 
 wire!(enum ToSite {
+    Way { id, news },
     Gl { id, event },
     Film { id, event },
     Hello(h), Buffer { tab, id, width, height, handle }, NoBuffer { tab }, Port { port, parcel }, Sound { rate, handle }, Open(o), Early { tab, url, content_type, start }, Cancel { tab }, Tab { tab, input },
@@ -166,6 +173,38 @@ wire!(
         Word(id, at, n),
         Ended(id),
         Failed(id),
+    }
+);
+
+/// See [`fastshark_engine::rtc::ways::Act`].
+#[derive(Debug)]
+pub enum Step {
+    Open,
+    Send(u8, SocketAddr, Blob),
+    Find(String),
+    Name(u8, String),
+}
+wire!(
+    enum Step {
+        Open,
+        Send(way, to, data),
+        Find(n),
+        Name(way, n),
+    }
+);
+
+/// See [`fastshark_engine::rtc::ways::News`].
+#[derive(Debug)]
+pub enum Path {
+    Open(Vec<SocketAddr>),
+    Came(u8, SocketAddr, Blob),
+    Found(String, Vec<IpAddr>),
+}
+wire!(
+    enum Path {
+        Open(l),
+        Came(way, from, data),
+        Found(n, l),
     }
 );
 
@@ -422,6 +461,11 @@ pub type Corners = ((i32, i32), (i32, i32));
 /// From the process of a site to the browser.
 #[derive(Debug)]
 pub enum ToBrowser {
+    /// A page talks to another browser. Without an action it is over.
+    Way {
+        id: u64,
+        action: Option<Step>,
+    },
     /// A page draws with the graphics card. Without an action it is over.
     Gl {
         id: u64,
@@ -512,6 +556,7 @@ pub enum ToBrowser {
 }
 
 wire!(enum ToBrowser {
+    Way { id, action },
     Gl { id, action },
     Film { id, action },
     Frame { tab, doc, buffer, half, changed, holes, clear }, Port { port, parcel }, Look { tab, doc, look }, Event { tab, doc, event }, Call { id, call },

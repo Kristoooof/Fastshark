@@ -10,7 +10,8 @@ use crate::frames::Arrival;
 use crate::gpu;
 use crate::os;
 use crate::proto::{
-    Answer, Call, FileJob, Hello, Kind, Open, Report, Served, SocketAction, SocketEvent, TabInput, ToBrowser, ToSite,
+    Answer, Call, FileJob, Hello, Kind, Open, Path, Report, Served, SocketAction, SocketEvent, Step, TabInput,
+    ToBrowser, ToSite,
 };
 use crate::shared::Picture;
 use crate::sound::Output;
@@ -18,6 +19,7 @@ use crate::tab::Arrived;
 use crate::wire::{self, Blob};
 use fastshark_engine::depot::{FileAnswer, FileCall};
 use fastshark_engine::net::{self, Brake, Fetch, Flow, Request};
+use fastshark_engine::rtc::ways::{Act, Direct, News, Ways};
 use fastshark_engine::script::storage::{Storage, StoreAnswer, StoreCall};
 use fastshark_engine::socket::{self, Action, Connect, Line, Listener};
 use fastshark_engine::speech;
@@ -38,6 +40,10 @@ const MAX_CALLS: usize = 256;
 const MAX_SOCKETS: usize = 256;
 /// Pages of one process that let something be read aloud.
 const MAX_SPEAKERS: usize = 64;
+/// Calls of one process.
+const MAX_WAYS: usize = 128;
+/// Bytes of calls that may wait for a process. Too late, nobody wants them.
+const MAX_LATE: usize = 4 << 20;
 /// UTF-16 units in one piece, as in other browsers.
 const MAX_SPEECH: usize = 32767;
 /// Messages of one process that wait for the window.
@@ -371,6 +377,9 @@ impl Sites {
                 if let ToSite::Socket { event, .. } = &m {
                     written.fetch_sub(size_of_event(event), Ordering::Relaxed);
                 }
+                if let ToSite::Way { news: Path::Came(_, _, data), .. } = &m {
+                    written.fetch_sub(data.0.len(), Ordering::Relaxed);
+                }
             }
         })?;
         let _ = out.send(ToSite::Hello(Box::new(Hello {
@@ -412,6 +421,7 @@ impl Sites {
             sessions: self.sessions.clone(),
             sockets: Mutex::default(),
             speakers: Mutex::default(),
+            ways: Mutex::default(),
             sound: OnceLock::new(),
             isolated: self.settings.isolate,
             patient: self.settings.patient,
@@ -552,6 +562,7 @@ struct Ear {
     sessions: Sessions,
     sockets: Mutex<HashMap<u64, Box<dyn Line>>>,
     speakers: Mutex<HashMap<u64, Box<dyn speech::Speaker>>>,
+    ways: Mutex<HashMap<u64, Box<dyn Ways>>>,
     sound: OnceLock<Output>,
     /// Nobody listens.
     patient: bool,
@@ -577,6 +588,7 @@ impl Ear {
                 ToBrowser::Call { id, call } => self.call(&site, id, call),
                 ToBrowser::Socket { id, action } => self.socket(&site, id, action),
                 ToBrowser::Speech { id, action } => self.speech(&site, id, action),
+                ToBrowser::Way { id, action } => self.way(&site, id, action),
                 ToBrowser::Film { id, action } if self.films => self.film(&site).act(id, action),
                 ToBrowser::Film { .. } => {}
                 ToBrowser::Gl { id, action } if self.gl => self.gl(&site).act(id, action),
@@ -810,6 +822,46 @@ impl Ear {
         };
         if let Some(l) = all.get(&id) {
             l.act(act);
+        }
+    }
+
+    /// Packets of calls to other browsers. Where they may go is decided in
+    /// `rtc/ways.rs`, on this side.
+    fn way(&self, site: &Arc<Site>, id: u64, step: Option<Step>) {
+        let mut all = lock(&self.ways);
+        let Some(step) = step else {
+            all.remove(&id);
+            return;
+        };
+        if !all.contains_key(&id) {
+            if all.len() >= MAX_WAYS || lock(&site.origins).is_empty() {
+                return;
+            }
+            let weak = Arc::downgrade(site);
+            let tell = move |n: News| {
+                let Some(site) = weak.upgrade() else { return };
+                let news = match n {
+                    News::Open(l) => Path::Open(l),
+                    News::Found(n, l) => Path::Found(n, l),
+                    News::Came(way, from, data) => {
+                        if site.queued.load(Ordering::Relaxed) > MAX_LATE {
+                            return;
+                        }
+                        site.queued.fetch_add(data.len(), Ordering::Relaxed);
+                        Path::Came(way, from, Blob(data))
+                    }
+                };
+                site.send(ToSite::Way { id, news });
+            };
+            all.insert(id, Box::new(Direct::new(Arc::new(tell))));
+        }
+        if let Some(w) = all.get(&id) {
+            w.act(match step {
+                Step::Open => Act::Open,
+                Step::Send(way, to, data) => Act::Send(way, to, data.0),
+                Step::Find(n) => Act::Find(n),
+                Step::Name(way, n) => Act::Name(way, n),
+            });
         }
     }
 

@@ -4,6 +4,7 @@
 
 use fastshark_engine::Url;
 use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -104,6 +105,33 @@ impl Wire for Url {
     }
     fn take(i: &mut In) -> Option<Self> {
         Url::parse(&String::take(i)?).ok()
+    }
+}
+
+impl Wire for IpAddr {
+    fn put(&self, o: &mut Vec<u8>) {
+        o.push(if self.is_ipv4() { 4 } else { 6 });
+        match self {
+            IpAddr::V4(a) => o.extend(a.octets()),
+            IpAddr::V6(a) => o.extend(a.octets()),
+        }
+    }
+    fn take(i: &mut In) -> Option<Self> {
+        Some(match u8::take(i)? {
+            4 => <[u8; 4]>::try_from(i.bytes(4)?).ok()?.into(),
+            6 => <[u8; 16]>::try_from(i.bytes(16)?).ok()?.into(),
+            _ => return None,
+        })
+    }
+}
+
+impl Wire for SocketAddr {
+    fn put(&self, o: &mut Vec<u8>) {
+        self.ip().put(o);
+        self.port().put(o);
+    }
+    fn take(i: &mut In) -> Option<Self> {
+        Some(SocketAddr::new(IpAddr::take(i)?, u16::take(i)?))
     }
 }
 

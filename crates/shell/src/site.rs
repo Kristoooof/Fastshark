@@ -9,8 +9,8 @@ use crate::glide::{self, Glide};
 use crate::gpu;
 use crate::os;
 use crate::proto::{
-    self, Answer, Call, Cursor, FileJob, Framed, Frozen, Given, Hello, Hole, Kind, Look, Mail, Open, Report, Served,
-    SocketAction, SocketEvent, TabEvent, TabInput, ToBrowser, ToSite, Under,
+    self, Answer, Call, Cursor, FileJob, Framed, Frozen, Given, Hello, Hole, Kind, Look, Mail, Open, Path, Report,
+    Served, SocketAction, SocketEvent, Step, TabEvent, TabInput, ToBrowser, ToSite, Under,
 };
 use crate::shared::Paper;
 use crate::sound::Ring;
@@ -29,6 +29,7 @@ use fastshark_engine::media::{Codec, draw, hard, player};
 use fastshark_engine::net::{self, Fetch, Fetched, Flow, Request, Response, STOPPED};
 use fastshark_engine::page::Foreseen;
 use fastshark_engine::paint::{self, Canvas, Ground, Mark, Painter, Parts, Rect};
+use fastshark_engine::rtc::ways;
 use fastshark_engine::script::frames::{self as inner, NEWEST, Wish};
 use fastshark_engine::script::storage::{Mirror, Storage, StoreAnswer, StoreCall};
 use fastshark_engine::script::worker::{self, Parcel};
@@ -80,6 +81,7 @@ struct Client {
     sockets: Mutex<HashMap<u64, Listener>>,
     /// Pages that let something be read aloud.
     speakers: Mutex<HashMap<u64, speech::Tell>>,
+    ways: Mutex<HashMap<u64, ways::Tell>>,
     /// Films that the graphics card helps with, and how much memory each has.
     films: Mutex<HashMap<u64, (Sender<film::Heard>, usize)>>,
     /// Pages that draw with it.
@@ -134,6 +136,17 @@ impl Client {
         };
         if let Some(l) = self.sockets.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
             (l.tell)(e);
+        }
+    }
+
+    fn moved(&self, id: u64, news: Path) {
+        let tell = self.ways.lock().unwrap_or_else(PoisonError::into_inner).get(&id).cloned();
+        if let Some(tell) = tell {
+            tell(match news {
+                Path::Open(l) => ways::News::Open(l),
+                Path::Came(way, from, data) => ways::News::Came(way, from, data.0),
+                Path::Found(n, l) => ways::News::Found(n, l),
+            });
         }
     }
 
@@ -487,6 +500,31 @@ impl Drop for Voice {
     }
 }
 
+/// The ways of a call, which only the browser may use.
+struct Road {
+    client: Arc<Client>,
+    id: u64,
+}
+
+impl ways::Ways for Road {
+    fn act(&self, a: ways::Act) {
+        let step = match a {
+            ways::Act::Open => Step::Open,
+            ways::Act::Send(way, to, data) => Step::Send(way, to, Blob(data)),
+            ways::Act::Find(n) => Step::Find(n),
+            ways::Act::Name(way, n) => Step::Name(way, n),
+        };
+        self.client.send(&ToBrowser::Way { id: self.id, action: Some(step) });
+    }
+}
+
+impl Drop for Road {
+    fn drop(&mut self) {
+        self.client.ways.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.id);
+        self.client.send(&ToBrowser::Way { id: self.id, action: None });
+    }
+}
+
 /// A WebSocket that the browser holds.
 struct Wire {
     client: Arc<Client>,
@@ -686,6 +724,7 @@ pub fn main() -> ExitCode {
         next: AtomicU64::new(1),
         sockets: Mutex::default(),
         speakers: Mutex::default(),
+        ways: Mutex::default(),
         films: Mutex::default(),
         drawers: Mutex::default(),
         cookies: Mutex::default(),
@@ -703,6 +742,12 @@ pub fn main() -> ExitCode {
         let line = client.clone();
         let _ = hard::CODERS.set(Box::new(move |wish| line.film_maker(wish)));
     }
+    let line = client.clone();
+    let _ = ways::HOST.set(Box::new(move |tell| {
+        let id = line.next.fetch_add(1, Ordering::Relaxed);
+        line.ways.lock().unwrap_or_else(PoisonError::into_inner).insert(id, tell);
+        Some(Box::new(Road { client: line.clone(), id }))
+    }));
     if hello.gl {
         let line = client.clone();
         let _ = gl::HOST.set(Box::new(move |second, given, size, tell| line.draw(second, given, size, tell)));
@@ -735,6 +780,7 @@ pub fn main() -> ExitCode {
             Ok(ToSite::Reply { id, answer }) => client.answered(id, answer),
             Ok(ToSite::Socket { id, event }) => client.heard(id, event),
             Ok(ToSite::Speech { id, event }) => client.spoken(id, event),
+            Ok(ToSite::Way { id, news }) => client.moved(id, news),
             // Elsewhere memory has to be taken in the order in which it came.
             Ok(ToSite::Film { id, event }) if cfg!(windows) || !matches!(event, film::Event::Ready { .. }) => {
                 client.filmed(id, event);
@@ -976,6 +1022,7 @@ impl Site {
             | ToSite::Reply { .. }
             | ToSite::Socket { .. }
             | ToSite::Speech { .. }
+            | ToSite::Way { .. }
             | ToSite::Cookies
             | ToSite::Cleared
             | ToSite::Screen(_) => {}
