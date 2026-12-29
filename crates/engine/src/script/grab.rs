@@ -4,7 +4,7 @@ use super::host::buffer;
 use super::nodes::{arg_text, text_value};
 use super::worker::next_id;
 use super::{Msg, hook, world};
-use crate::capture::{DEVICES, Event, Eye, HOST, Kind, Open, Wanted, Why};
+use crate::capture::{DEVICES, Ear, Event, Eye, HOST, Kind, Open, Wanted, Why};
 use crate::media::graph::Cable;
 use crate::rtc::sound::RATE;
 use fastshark_js::object::{Native, Res};
@@ -26,10 +26,15 @@ fn number(vm: &Vm, c: Call, i: usize) -> f64 {
 }
 
 /// `(microphone, camera, whether that is the screen, width, height, pictures
-/// per second)`: the number, and the cable with the sound. Nothing if there
+/// per second, without echo, without noise, evenly loud)`: the number, and the cable with the sound. Nothing if there
 /// are no devices at all.
 fn open(vm: &mut Vm, c: Call) -> Res {
-    let sound = if vm.arg(c, 0).is_nullish() { None } else { Some(arg_text(vm, c, 0)?) };
+    let sound = if vm.arg(c, 0).is_nullish() {
+        None
+    } else {
+        let [no_echo, no_noise, even] = [6, 7, 8].map(|i| vm.arg(c, i).truthy());
+        Some(Ear { device: arg_text(vm, c, 0)?, no_echo, no_noise, even })
+    };
     let picture = if vm.arg(c, 1).is_nullish() {
         None
     } else {
@@ -127,4 +132,4 @@ pub(super) fn happened(vm: &mut Vm, id: u64, e: Event) {
     });
 }
 
-pub const NATIVES: &[(&str, u32, Native)] = &[("grab", 6, open), ("grabStop", 3, stop), ("grabDevices", 0, devices)];
+pub const NATIVES: &[(&str, u32, Native)] = &[("grab", 9, open), ("grabStop", 3, stop), ("grabDevices", 0, devices)];

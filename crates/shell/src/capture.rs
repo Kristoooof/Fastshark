@@ -1,12 +1,13 @@
 //! Opens microphones, cameras and the screen for sites, once the user has
 //! allowed it.
 
+use crate::echo::Cleaner;
 use crate::os;
 use crate::proto::{Held, ToSite};
 use crate::sites::Site;
 use crate::wire::Blob;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use fastshark_engine::capture::{Device, Eye, Kind, Wanted, Why};
+use fastshark_engine::capture::{Device, Ear, Eye, Kind, Wanted, Why};
 use fastshark_engine::media::encode::Planes;
 use fastshark_engine::media::sound::{Frame, Resampler};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -97,11 +98,11 @@ pub fn open(site: &Weak<Site>, id: u64, wish: Wanted) -> Running {
     let mut running = Running { sound: None, picture: None };
     let (told, answers) = channel::<Result<(bool, String), Why>>();
     let count = usize::from(wish.sound.is_some()) + usize::from(wish.picture.is_some());
-    if let Some(device) = wish.sound {
+    if let Some(ear) = wish.sound {
         let (stop, stopped) = channel();
         running.sound = Some(stop);
         let (site, told) = (site.clone(), told.clone());
-        spawn("microphone", move || listen(&site, id, &device, &told, &stopped));
+        spawn("microphone", move || listen(&site, id, &ear, &told, &stopped));
     }
     if let Some(eye) = wish.picture {
         let on = Arc::new(AtomicBool::new(true));
@@ -146,7 +147,7 @@ fn send_sound(site: &Weak<Site>, id: u64, frames: &[Frame]) {
     site.send_late(bytes.len(), MAX_LATE, ToSite::Grab { id, event: Held::Sound(Blob(bytes)) });
 }
 
-fn listen(site: &Weak<Site>, id: u64, device: &str, told: &Told, stop: &Receiver<()>) {
+fn listen(site: &Weak<Site>, id: u64, ear: &Ear, told: &Told, stop: &Receiver<()>) {
     if pretends() {
         let _ = told.send(Ok((false, "Próbamikrofon".into())));
         let start = Instant::now();
@@ -160,7 +161,7 @@ fn listen(site: &Weak<Site>, id: u64, device: &str, told: &Told, stop: &Receiver
         return;
     }
     let (tx, sound) = channel::<Option<Vec<Frame>>>();
-    let Some((stream, name, rate)) = microphone(device, tx) else {
+    let Some((stream, name, rate)) = microphone(&ear.device, tx) else {
         let is_there = cpal::default_host().default_input_device().is_some();
         let _ = told.send(Err(if is_there { Why::Busy } else { Why::Missing }));
         return;
@@ -168,14 +169,18 @@ fn listen(site: &Weak<Site>, id: u64, device: &str, told: &Told, stop: &Receiver
     let _ = told.send(Ok((false, name)));
     let mut other = Resampler::new(rate, RATE);
     let mut out = Vec::new();
+    let mut cleaner = Cleaner::new(ear);
     loop {
         match sound.recv_timeout(Duration::from_millis(100)) {
             Ok(Some(frames)) => {
                 other.push(&frames, &mut out);
                 // Ten milliseconds at a time, not each little piece.
                 if out.len() >= RATE as usize / 100 {
-                    send_sound(site, id, &out);
-                    out.clear();
+                    let clean = cleaner.as_mut().map(|c| c.clean(&mut out));
+                    send_sound(site, id, clean.as_ref().unwrap_or(&out));
+                    if clean.is_none() {
+                        out.clear();
+                    }
                 }
             }
             Ok(None) | Err(RecvTimeoutError::Disconnected) => {

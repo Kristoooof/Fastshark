@@ -3,6 +3,7 @@
 //! Nothing in the ring can do harm: positions are limited and samples are
 //! only numbers.
 
+use crate::echo;
 use crate::os;
 use crate::proto::ToSite;
 use crate::sites::Site;
@@ -198,10 +199,12 @@ fn start<T: cpal::SizedSample + cpal::FromSample<f32>>(
     let (rate, channels) = (config.sample_rate, usize::from(config.channels));
     let (ring, lost) = (memory.clone(), memory.clone());
     let (mut buffer, mut count) = (Vec::new(), 0);
+    let source = echo::new_source();
     let fill = move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
         let t = info.timestamp();
         buffer.resize(out.len(), 0.0);
         take(&ring, &mut count, &mut buffer, channels, rate, t.playback.duration_since(t.callback));
+        echo::played(source, rate, &buffer, channels);
         for (o, v) in out.iter_mut().zip(&buffer) {
             *o = T::from_sample_(*v);
         }

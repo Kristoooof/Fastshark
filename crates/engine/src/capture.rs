@@ -20,6 +20,18 @@ pub struct Device {
     pub name: String,
 }
 
+/// Which microphone, and what is done with its sound.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ear {
+    /// Empty: whichever is usual.
+    pub device: String,
+    /// Without what comes out of the speakers.
+    pub no_echo: bool,
+    pub no_noise: bool,
+    /// Always about as loud.
+    pub even: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Eye {
     /// Empty: whichever is usual.
@@ -33,8 +45,7 @@ pub struct Eye {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Wanted {
-    /// The device, or nothing for the usual one.
-    pub sound: Option<String>,
+    pub sound: Option<Ear>,
     pub picture: Option<Eye>,
 }
 

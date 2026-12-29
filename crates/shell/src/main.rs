@@ -8,6 +8,7 @@ mod capture;
 mod chrome;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod dx;
+mod echo;
 mod film;
 mod frames;
 mod freeze;

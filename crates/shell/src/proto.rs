@@ -8,7 +8,7 @@ use crate::film;
 use crate::gpu;
 use crate::wire;
 use crate::wire::Blob;
-use fastshark_engine::capture::{Eye, Wanted as Devices};
+use fastshark_engine::capture::{Ear, Eye, Wanted as Devices};
 use fastshark_engine::net::{Answered, CacheMode, Credentials, Manner, Post, Redirect, ReferrerPolicy};
 use fastshark_engine::pads::Pad;
 use fastshark_engine::script::frames::{Address, Around, Limits, Opener};
@@ -198,6 +198,7 @@ wire!(
 );
 wire!(struct Devices { sound, picture });
 wire!(struct Eye { device, screen, width, height, rate });
+wire!(struct Ear { device, no_echo, no_noise, even });
 
 /// See [`fastshark_engine::capture::Event`]. Sound has 16 bits.
 #[derive(Debug)]
