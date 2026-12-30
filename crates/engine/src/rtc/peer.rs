@@ -9,6 +9,7 @@ use crate::fast::HashMap;
 use crate::media::codec::Picture;
 use crate::media::graph::{Cable, Tap};
 use crate::media::{Codec, Colors};
+use std::cmp::Reverse;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -18,7 +19,7 @@ use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::SdpOffer;
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::config::{CryptoProvider, DtlsCert};
-use str0m::media::{KeyframeRequestKind, MediaTime, Mid, Pt, TelephoneEvent};
+use str0m::media::{KeyframeRequestKind, MediaTime, Mid, Pt, Rid, TelephoneEvent};
 use str0m::net::{Protocol, Receive};
 use str0m::rtp::{Extension, VideoColorSpace};
 use str0m::{Candidate, Event, IceConnectionState, IceCreds, Input, Output, Rtc};
@@ -81,6 +82,9 @@ pub struct Stream {
     pub number: u32,
     /// For packets that are sent again.
     pub again: Option<u32>,
+    /// The name of a size, if several are sent at once. Then the section is
+    /// called `section~name` wherever it is about only one of them.
+    pub size: Option<String>,
 }
 
 pub struct NewChannel {
@@ -496,7 +500,13 @@ impl Work {
                 });
                 let mut all = self.shots.lock().unwrap_or_else(PoisonError::into_inner);
                 match made {
-                    Some(m) => drop(all.insert(section, m)),
+                    Some(m) => {
+                        // The first ones know how large they are once the share is made.
+                        let is_one = section.contains('~');
+                        m.about.fixed.store(is_one, Ordering::Relaxed);
+                        m.about.rests.store(is_one, Ordering::Relaxed);
+                        all.insert(section, m);
+                    }
                     None => drop(all.remove(&section)),
                 }
                 drop(all);
@@ -779,10 +789,19 @@ impl Work {
             let mid = Mid::from(s.section.as_str());
             // `reset_stream_tx` of `str0m` 0.26 would keep it under its old number:
             // nobody could ask for lost packets then.
-            let old = d.stream_tx_by_mid(mid, None).map(|t| t.ssrc());
+            let size = s.size.as_deref().map(Rid::from);
+            if size.is_some()
+                && let Some(only) = d.stream_tx_by_mid(mid, None).filter(|t| t.rid().is_none()).map(|t| t.ssrc())
+            {
+                d.remove_stream_tx(only);
+            }
+            let old = d.stream_tx_by_mid(mid, size).map(|t| t.ssrc());
+            if old.is_none() && size.is_some() {
+                d.declare_stream_tx(s.number.into(), s.again.map(Into::into), mid, size);
+            }
             if let Some(old) = old.filter(|o| **o != s.number) {
                 d.remove_stream_tx(old);
-                d.declare_stream_tx(s.number.into(), s.again.map(Into::into), mid, None);
+                d.declare_stream_tx(s.number.into(), s.again.map(Into::into), mid, size);
             }
         }
         if is_new {
@@ -981,7 +1000,7 @@ impl Work {
             Event::MediaData(d) => self.media(d),
             Event::KeyframeRequest(r) => {
                 let all = self.shots.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(m) = all.get(&*r.mid) {
+                if let Some(m) = all.get(&named(&r.mid, r.rid)) {
                     m.about.key.store(true, Ordering::Relaxed);
                 }
             }
@@ -1014,7 +1033,7 @@ impl Work {
             }
             Event::MediaEgressStats(s) => {
                 let level = self.mouths.iter().find(|m| *m.0 == *s.mid).map_or(0.0, |m| m.2.level);
-                let p = self.count(&s.mid, true);
+                let p = self.count(&named(&s.mid, s.rid), true);
                 (p.packets, p.bytes, p.plis, p.nacks) = (s.packets, s.bytes, s.plis, s.nacks);
                 p.lost = s.remote.map_or(0, |r| r.packets_lost);
                 p.level = level;
@@ -1086,6 +1105,10 @@ impl Work {
         p.pictures += 1;
         p.keys += u64::from(m.key);
         p.size = m.size;
+        if p.pictures == 1 {
+            // Now it is known how large they are.
+            self.share();
+        }
         let start = self.start;
         let Some(rtc) = self.rtc.as_mut().filter(|r| r.is_connected()) else {
             // Nobody has seen it, so the next one must not need it.
@@ -1095,7 +1118,11 @@ impl Work {
             }
             return;
         };
-        if let Some(mut w) = rtc.writer(Mid::from(section)) {
+        let (mid, size) = section.split_once('~').map_or((section, None), |(m, s)| (m, Some(s)));
+        if let Some(mut w) = rtc.writer(Mid::from(mid)) {
+            if let Some(size) = size {
+                w = w.rid(size.into());
+            }
             if m.key {
                 let ours = VideoColorSpace { primaries: 1, transfer: 13, matrix: 6, range: 1, ..Default::default() };
                 w = w.color_space(ours);
@@ -1179,9 +1206,33 @@ impl Work {
         let count = all.len().max(1) as u32;
         let voices = 50_000 * self.mouths.len() as u32;
         let each = self.estimate.saturating_sub(voices) / count;
+        let limit = |section: &str| self.limits.get(section).copied().unwrap_or(4_000_000);
+        let mut sizes: HashMap<&str, Vec<(&String, &Maker)>> = HashMap::default();
         for (section, m) in all.iter() {
-            let most = self.limits.get(section).copied().unwrap_or(4_000_000);
-            m.about.bits.store(each.min(most), Ordering::Relaxed);
+            match section.split_once('~') {
+                Some((s, _)) => sizes.entry(s).or_default().push((section, m)),
+                None => m.about.bits.store(each.min(limit(section)), Ordering::Relaxed),
+            }
+        }
+        for mut group in sizes.into_values() {
+            // First the smallest one: everybody can use that.
+            group.sort_by_key(|(_, m)| Reverse(m.about.less.load(Ordering::Relaxed)));
+            let mut left = each * group.len() as u32;
+            let whole = group.iter().map(|(_, m)| m.about.pixels.load(Ordering::Relaxed)).max().unwrap_or(0);
+            for (i, (section, m)) in group.iter().enumerate() {
+                let less = m.about.less.load(Ordering::Relaxed).max(100) as usize;
+                let pixels = whole * 10_000 / (less * less);
+                let (least, most) = bits_for(pixels);
+                let most = most.min(limit(section));
+                // Until the first picture has come nobody knows.
+                let rests = i > 0 && (whole == 0 || left < least.min(most));
+                let bits = if rests { 0 } else { left.min(most) };
+                left -= bits;
+                m.about.bits.store(bits.max(30_000), Ordering::Relaxed);
+                if m.about.rests.swap(rests, Ordering::Relaxed) && !rests {
+                    m.about.key.store(true, Ordering::Relaxed);
+                }
+            }
         }
     }
 
@@ -1197,6 +1248,22 @@ impl Work {
             let _ = w.telephone_event(event).write(Pt::from(pt), now, time, Vec::new());
         }
         self.drain();
+    }
+}
+
+/// What a section is called where it is about one of several sizes.
+fn named(mid: &str, size: Option<Rid>) -> String {
+    size.map_or_else(|| mid.to_string(), |s| format!("{mid}~{s}"))
+}
+
+/// With how many bits a picture of this size begins to be worth something, and
+/// from where on more are of no use.
+fn bits_for(pixels: usize) -> (u32, u32) {
+    match pixels {
+        0..100_000 => (30_000, 200_000),
+        100_000..400_000 => (120_000, 700_000),
+        400_000..1_400_000 => (400_000, 2_500_000),
+        _ => (800_000, 5_000_000),
     }
 }
 
@@ -1307,7 +1374,7 @@ mod tests {
         let (a, b) = (end(), end());
         a.peer.order(Order::Gather(Vec::new(), false));
         b.peer.order(Order::Gather(Vec::new(), false));
-        let streams = vec![Stream { section: "1".into(), number: 1001, again: Some(1002) }];
+        let streams = vec![Stream { section: "1".into(), number: 1001, again: Some(1002), size: None }];
         // As it is when each side tells its numbers.
         let numbers = "a=mid:1\r\na=ssrc-group:FID 1001 1002\r\na=ssrc:1001 cname:x\r\na=ssrc:1002 cname:x\r\n";
         let text = says(&a, "passive", true).replace("a=mid:1\r\n", numbers);

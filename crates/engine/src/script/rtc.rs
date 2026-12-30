@@ -131,16 +131,18 @@ fn gather(vm: &mut Vm, c: Call) -> Res {
 }
 
 /// `(call, text, leads, name, password, streams)`: section, number and the
-/// number for what is sent again, one after the other.
+/// number for what is sent again, one after the other, and the name of the
+/// size.
 fn agree(vm: &mut Vm, c: Call) -> Res {
     let (text, leads) = (arg_text(vm, c, 1)?, vm.arg(c, 2).truthy());
     let creds = (arg_text(vm, c, 3)?, arg_text(vm, c, 4)?);
     let v = vm.arg(c, 5);
     let all = vm.array_items(&v);
-    let streams = all.as_chunks::<3>().0.iter().map(|[s, n, again]| Stream {
+    let streams = all.as_chunks::<4>().0.iter().map(|[s, n, again, size]| Stream {
         section: vm.display(s),
         number: if let Value::Num(n) = n { *n as u32 } else { 1 },
         again: if let Value::Num(n) = again { Some(*n as u32) } else { None },
+        size: if size.is_nullish() { None } else { Some(vm.display(size)) },
     });
     let streams = streams.collect();
     order(vm, c, Order::Agree { text, leads, streams, creds })

@@ -1,0 +1,7 @@
+asked = [["- true 0 1"],["- true 0 1"],"InvalidAccessError: Failed to execute 'addTransceiver' on 'RTCPeerConnection': RIDs must be provided for either all or none of the send encodings.",["0 true 0 2","1 true 0 1"],"TypeError: Failed to execute 'addTransceiver' on 'RTCPeerConnection': Illegal character in rid",["- true 0 1"],"TypeError: Failed to execute 'addTransceiver' on 'RTCPeerConnection': Illegal length of rid","RangeError: Failed to execute 'addTransceiver' on 'RTCPeerConnection': Attempted to set RtpParameters scale_resolution_down_by to an invalid value. scale_resolution_down_by must be >= 1.0",["- true 0 1"],["a true 0 4","b true 0 2","c true 0 1"],["a false 0 2","b true 500000 1"],["a true 0 3","b true 0 1"],["1 true 0 4","2 true 0 2","3 true 0 1"]]
+sound = ["- true 0 0"]
+offered = ["a=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id","a=extmap:11 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id","a=rid:h send","a=rid:m send","a=rid:l send","a=simulcast:send h;m;l"]
+not wanted = [1,1]
+two of three = ["h true 0 1","l true 0 4"]
+asked by the other = [["x true 0 0","y true 0 0"],["a=extmap:12 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id","a=rid:x send","a=rid:y send","a=simulcast:send x;y"]]
+changed = [["h false 0 1","m true 0 2","l true 90000 4"],"InvalidModificationError: Failed to execute 'setParameters' on 'RTCRtpSender': Read-only field modified in setParameters()."]

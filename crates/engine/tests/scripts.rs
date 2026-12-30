@@ -1162,6 +1162,11 @@ fn naming() {
 }
 
 #[test]
+fn sizes() {
+    compare("sizes");
+}
+
+#[test]
 fn passkeys() {
     compare("passkeys");
 }

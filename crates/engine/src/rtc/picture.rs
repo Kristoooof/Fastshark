@@ -44,6 +44,12 @@ pub struct Aims {
     pub less: AtomicU32,
     pub key: AtomicBool,
     pub waiting: AtomicUsize,
+    /// Pixels of the pictures that come in.
+    pub pixels: AtomicUsize,
+    /// There is no room on the line for this size at the moment.
+    pub rests: AtomicBool,
+    /// One of several sizes, which stays the same whatever the line can carry.
+    pub fixed: AtomicBool,
 }
 
 impl Aims {
@@ -53,6 +59,9 @@ impl Aims {
             less: AtomicU32::new(100),
             key: AtomicBool::new(true),
             waiting: AtomicUsize::new(0),
+            pixels: AtomicUsize::new(0),
+            rests: AtomicBool::new(false),
+            fixed: AtomicBool::new(false),
         })
     }
 }
@@ -154,11 +163,12 @@ impl Maker {
 
     /// Whether there is no time for this one.
     pub fn is_busy(aims: &Aims) -> bool {
-        aims.waiting.load(Ordering::Relaxed) >= 2
+        aims.waiting.load(Ordering::Relaxed) >= 2 || aims.rests.load(Ordering::Relaxed)
     }
 
     pub fn put(&self, s: Shot) {
         self.about.waiting.fetch_add(1, Ordering::Relaxed);
+        self.about.pixels.store(s.planes.width * s.planes.height, Ordering::Relaxed);
         let _ = self.send.send(s);
     }
 }
@@ -185,8 +195,8 @@ fn make(codec: Codec, jobs: &Receiver<Shot>, aims: &Aims, tell: &dyn Fn(Option<M
         let Some(s) = last.as_ref().filter(|_| is_new || aims.key.load(Ordering::Relaxed)) else { continue };
         let bits = aims.bits.load(Ordering::Relaxed).clamp(30_000, 20_000_000);
         // Not back and forth between two sizes.
-        let allowed = most_pixels(bits);
-        if allowed < most || most_pixels(bits / 5 * 4) > most {
+        let allowed = if aims.fixed.load(Ordering::Relaxed) { usize::MAX } else { most_pixels(bits) };
+        if allowed < most || allowed == usize::MAX || most_pixels(bits / 5 * 4) > most {
             most = allowed;
         }
         let (w, h) = (s.planes.width, s.planes.height);
