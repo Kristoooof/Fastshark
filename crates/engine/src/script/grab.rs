@@ -47,13 +47,18 @@ fn open(vm: &mut Vm, c: Call) -> Res {
             rate: number(vm, c, 5).clamp(1.0, 60.0) as u32,
         })
     };
-    begin(vm, Wanted { sound, picture, place: None, key: None })
+    begin(vm, Wanted { sound, picture, place: None, key: None, paste: false })
 }
 
 /// `(whether it has to be exact)`: the place of the computer, again and again.
 fn place(vm: &mut Vm, c: Call) -> Res {
     let exact = vm.arg(c, 0).truthy();
-    begin(vm, Wanted { sound: None, picture: None, place: Some(exact), key: None })
+    begin(vm, Wanted { sound: None, picture: None, place: Some(exact), key: None, paste: false })
+}
+
+/// What the user has copied last.
+fn paste(vm: &mut Vm, _: Call) -> Res {
+    begin(vm, Wanted { sound: None, picture: None, place: None, key: None, paste: true })
 }
 
 /// Whether the page may use passkeys of this domain.
@@ -101,7 +106,7 @@ fn key(vm: &mut Vm, c: Call) -> Res {
         known,
         new,
     };
-    begin(vm, Wanted { sound: None, picture: None, place: None, key: Some(Box::new(wish)) })
+    begin(vm, Wanted { sound: None, picture: None, place: None, key: Some(Box::new(wish)), paste: false })
 }
 
 /// What [`passkey::public`] says about the data of a new key.
@@ -161,6 +166,7 @@ fn devices(vm: &mut Vm, _: Call) -> Res {
             Kind::Camera => "videoinput",
             Kind::Speaker => "audiooutput",
             Kind::Place => "geolocation",
+            Kind::Clipboard => "clipboard",
         };
         out.extend([text_value(kind), text_value(&d.id), text_value(&d.name)]);
     }
@@ -193,6 +199,10 @@ pub(super) fn happened(vm: &mut Vm, id: u64, e: Event) {
                 ("picture", vec![buffer(vm, data), Value::Num(w.into()), Value::Num(h.into())])
             }
             Event::Place(p) => ("place", vec![text_value(&p)]),
+            Event::Clip(c) => {
+                let file = c.picture.and_then(|(size, data)| crate::image::png_of(size, data));
+                ("clip", vec![maybe(c.text), maybe(c.html), file.map_or(Value::Null, |f| buffer(vm, f))])
+            }
             Event::Key(p) => {
                 let ways = WAYS.iter().enumerate().filter(|(i, w)| p.ways >> i & 1 == 1 && !w.is_empty());
                 let ways = ways.map(|(_, w)| text_value(w)).collect();
@@ -226,6 +236,7 @@ fn key_attested(vm: &mut Vm, c: Call) -> Res {
 
 pub const NATIVES: &[(&str, u32, Native)] = &[
     ("grab", 9, open),
+    ("grabPaste", 0, paste),
     ("grabPlace", 1, place),
     ("grabStop", 3, stop),
     ("grabDevices", 0, devices),

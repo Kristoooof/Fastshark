@@ -4,6 +4,7 @@
 
 use crate::media::sound::Frame;
 use crate::passkey::{Proof, Wish};
+use crate::script::Clip;
 use std::sync::{Arc, OnceLock};
 use url::Url;
 
@@ -14,6 +15,8 @@ pub enum Kind {
     Speaker,
     /// No device: whether the page may know the place.
     Place,
+    /// Neither: whether it may know what the user has copied.
+    Clipboard,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +57,8 @@ pub struct Wanted {
     /// Where the computer is, and whether that has to be exact.
     pub place: Option<bool>,
     pub key: Option<Box<Wish>>,
+    /// What the user has copied last.
+    pub paste: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +85,7 @@ pub enum Event {
     /// direction and speed, with commas; nothing where it is not known.
     Place(String),
     Key(Box<Proof>),
+    Clip(Box<Clip>),
     /// Left and right, 48000 times a second.
     Sound(Vec<Frame>),
     /// Brightness and both colours one after the other, as in `Planes`.

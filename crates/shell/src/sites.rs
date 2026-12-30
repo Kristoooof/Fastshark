@@ -747,15 +747,15 @@ impl Ear {
                         site.is_allowed(&from, capture::Kind::Microphone),
                         site.is_allowed(&from, capture::Kind::Camera),
                     );
-                    let place = site.is_allowed(&from, capture::Kind::Place);
-                    let place =
-                        place.then(|| Named { kind: capture::Kind::Place as u8, id: "1".into(), name: "1".into() });
+                    let others = [capture::Kind::Place, capture::Kind::Clipboard];
+                    let others = others.into_iter().filter(|k| site.is_allowed(&from, *k));
+                    let others = others.map(|k| Named { kind: k as u8, id: "1".into(), name: "1".into() });
                     let named = all.into_iter().map(|d| {
                         let is_known = if d.kind == capture::Kind::Camera { sees } else { hears };
                         let kind = d.kind as u8;
                         if is_known { Named { kind, id: d.id, name: d.name } } else { Named::unknown(kind) }
                     });
-                    site.send(ToSite::Reply { id, answer: Answer::Devices(named.chain(place).collect()) });
+                    site.send(ToSite::Reply { id, answer: Answer::Devices(named.chain(others).collect()) });
                 };
                 match std::thread::Builder::new().name("devices".into()).spawn(list) {
                     Ok(_) => return,

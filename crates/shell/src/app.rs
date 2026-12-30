@@ -9,7 +9,7 @@ use crate::menu::{self, Act, Menu};
 use crate::os;
 use crate::picker;
 use crate::profile::Profile;
-use crate::proto::{Cursor, Frozen, Given, Hold, Look, Open, TabEvent, TabInput, ToBrowser, ToSite, Under};
+use crate::proto::{Cursor, Frozen, Given, Held, Hold, Look, Open, TabEvent, TabInput, ToBrowser, ToSite, Under};
 use crate::share::{self, Share};
 use crate::sites::{self, Screen, Settings, Site, Sites, What};
 use crate::small::{self, SmallWindow};
@@ -1132,7 +1132,7 @@ impl App {
         let is_screen = wish.picture.as_ref().is_some_and(|p| p.screen);
         // For the screen it is a question each time.
         if !is_screen && kinds(&wish).into_iter().all(|k| site.is_allowed(&origin, k)) {
-            return site.grab(id, wish);
+            return if wish.paste { self.give_clip(&site, id) } else { site.grab(id, wish) };
         }
         if t.dialog.is_some() {
             return site.refuse(id, Why::Denied);
@@ -1140,6 +1140,7 @@ impl App {
         let who = page.host_str().unwrap_or("Ez a fájl");
         let what = match (&wish.sound, &wish.picture) {
             _ if wish.place.is_some() => "tudni szeretné, hol vagy",
+            _ if wish.paste => "látni szeretné, mit másoltál ki legutóbb (a vágólapodat)",
             (_, Some(p)) if p.screen => {
                 "látni szeretné a képernyődet, egy másik lapodat vagy egy ablakodat. Amíg engeded, mindent lát, ami azon van"
             }
@@ -1189,6 +1190,10 @@ impl App {
             if let Some(a) = d.grab.as_mut().filter(|_| accept) {
                 match a.tab() {
                     Some(tab) => self.share(tab, a),
+                    None if a.wish.paste => {
+                        a.site.allow(&a.origin, capture::Kind::Clipboard);
+                        self.give_clip(&a.site.clone(), std::mem::take(&mut a.id));
+                    }
                     None => a.allow(),
                 }
             }
@@ -2165,13 +2170,29 @@ impl App {
             f.insert(text.as_deref().unwrap_or_default());
             return self.find_edited();
         }
+        let clip = self.clip(text);
+        self.page_input(TabInput::Paste(clip));
+    }
+
+    /// All that was copied last, beside this text.
+    fn clip(&mut self, text: Option<String>) -> Clip {
         let html = self.clipboard().and_then(|c| c.get().html().ok());
         // Programs also give a picture of a table, for example.
         let picture = self.clipboard().filter(|_| text.is_none()).and_then(|c| c.get_image().ok());
         let picture = picture.map(|p| ((p.width as u32, p.height as u32), p.bytes.into_owned()));
-        if picture.as_ref().is_none_or(|p| p.1.len() < sites::MAX_MESSAGE as usize - (16 << 20)) {
-            self.page_input(TabInput::Paste(Clip { text, html, picture }));
+        let picture = picture.filter(|p| p.1.len() < sites::MAX_MESSAGE as usize - (16 << 20));
+        Clip { text, html, picture }
+    }
+
+    /// Answers a page that may know what was copied, but only as long as the
+    /// user is there.
+    fn give_clip(&mut self, site: &Arc<Site>, id: u64) {
+        if !self.has_keyboard {
+            return site.refuse(id, Why::Denied);
         }
+        let text = self.clipboard().and_then(|c| c.get_text().ok());
+        let clip = Box::new(self.clip(text));
+        site.send(ToSite::Grab { id, event: Held::Clip(clip) });
     }
 
     fn select_all(&mut self) {

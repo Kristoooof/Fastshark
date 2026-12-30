@@ -83,6 +83,7 @@ pub fn kinds(w: &Wanted) -> Vec<Kind> {
         (w.sound.is_some() && !is_screen, Kind::Microphone),
         (w.picture.is_some() && !is_screen, Kind::Camera),
         (w.place.is_some(), Kind::Place),
+        (w.paste, Kind::Clipboard),
     ];
     all.into_iter().filter(|a| a.0).map(|a| a.1).collect()
 }

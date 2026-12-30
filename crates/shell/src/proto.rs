@@ -197,7 +197,7 @@ wire!(
         Stop(p),
     }
 );
-wire!(struct Devices { sound, picture, place, key });
+wire!(struct Devices { sound, picture, place, key, paste });
 wire!(struct Known { id, ways });
 wire!(struct New { site, user, name, shown, kinds, kept });
 wire!(struct KeyWish { domain, challenge, patience, place, sure, known, new });
@@ -215,6 +215,7 @@ pub enum Held {
     Ended(bool),
     Place(String),
     Key(Box<Proof>),
+    Clip(Box<Clip>),
 }
 wire!(
     enum Held {
@@ -225,6 +226,7 @@ wire!(
         Ended(p),
         Place(p),
         Key(p),
+        Clip(c),
     }
 );
 

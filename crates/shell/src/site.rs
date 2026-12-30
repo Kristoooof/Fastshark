@@ -162,6 +162,7 @@ impl Client {
             Held::Ended(picture) => capture::Event::Ended(picture),
             Held::Place(p) => capture::Event::Place(p),
             Held::Key(p) => capture::Event::Key(p),
+            Held::Clip(c) => capture::Event::Clip(c),
         });
     }
 
@@ -815,6 +816,7 @@ pub fn main() -> ExitCode {
             0 => capture::Kind::Microphone,
             1 => capture::Kind::Camera,
             3 => capture::Kind::Place,
+            4 => capture::Kind::Clipboard,
             _ => capture::Kind::Speaker,
         };
         all.into_iter().map(|d| capture::Device { kind: kind(d.kind), id: d.id, name: d.name }).collect()
