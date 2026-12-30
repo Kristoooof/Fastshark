@@ -349,8 +349,9 @@ impl Order {
         if over.is_empty() && fixed.is_empty() {
             return Order::default();
         }
-        let mut nodes = Vec::new();
+        let mut nodes = vec![0; doc.len()];
         let mut n = 0;
+        let is_leaf = |id| doc.first_child(id).is_none() && !doc.has_shadows();
         let mut open = vec![styles.flat.children(doc, Document::ROOT)];
         while let Some(top) = open.last_mut() {
             let Some(id) = top.next() else {
@@ -358,12 +359,10 @@ impl Order {
                 continue;
             };
             n += 1;
-            let i = id.0 as usize;
-            if nodes.len() <= i {
-                nodes.resize(i + 1, 0);
+            nodes[id.0 as usize] = n;
+            if !is_leaf(id) {
+                open.push(styles.flat.children(doc, id));
             }
-            nodes[i] = n;
-            open.push(styles.flat.children(doc, id));
         }
         let place = |c: &Child| {
             let mut id = c.frag.node;

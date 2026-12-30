@@ -49,7 +49,7 @@ ami itt még hiányzik. A Fastshark száma nőni fog; a cél, hogy a különbsé
 
 **Saját:** HTML- és CSS-elemző, stílusszámítás, elrendezés, rajzolás, JavaScript-motor, videólejátszó, közös tár, felület.
 
-**Kész könyvtár:** titkosítás (rustls, aws-lc), HTTP/1.1 és HTTP/2 (reqwest), írásirány (unicode-bidi), ablak (winit), betűk alakítása (swash) és kicsomagolása (wuff),
+**Kész könyvtár:** titkosítás (rustls, aws-lc), HTTP/1.1 és HTTP/2 (reqwest), HTTP/3 (quinn, h3), írásirány (unicode-bidi), ablak (winit), betűk alakítása (swash) és kicsomagolása (wuff),
 képformátumok (image), a tömörített videó és hang kibontása (rusty_h264, rusty_vp9, rusty_aac, opus-pure), hangeszköz (cpal), SVG-rajzolás (resvg), a kis memóriadarabok kiosztása (mimalloc), a szkriptfordító utolsó lépése (cranelift: a mi köztes kódunkból a processzor utasításai), nyilvános végződések listája (psl). Ezek egyike sem böngészőmotor. A titkosítást sajátként megírni veszélyes volna.
 
 ## Lépések
@@ -866,8 +866,21 @@ A Reddit a mi gépünket minden böngészővel kitiltja, ezért a leírt hibáka
   egyszerű dobozban; `aspect-ratio` a szabvány szerint.
 - **Kéretlen hang** ✔: ha egy videó kicsi vagy nem látszik, és a felhasználó nem kattintott rá, magától nem szólalhat meg (két másodperc
   türelem után megáll); szigorúbb a Chromiumnál. A némítva magától induló videó csak akkor megy, amikor látszik.
-- **A Reddit keresője** – nem sikerült előidézni: 144 gépelési változat és a valódi ablak is egyezik a Chromiummal. Amit közben találtunk
-  (`selectionchange` a mezőkben, a lista helye), azt javítottuk; a kipróbálás dönti el.
+- **A Reddit keresője** ✔ (0.27.0): a Lit könyvtár a figyelő függvényt adja át beállításként is, ezt „előbb szóljon” jelnek vettük, ezért a külső
+  elem mindig egy betűvel lemaradva kapta az értéket, és azt írta vissza. Egymásba ágyazott mezőkkel most egyezik a Chromiummal.
+
+### 19. HTTP/3 és a 0.25.0 hibái (0.27.0)
+- **HTTP/3** ✔ (`quick.rs`): a `quinn` és a `h3` könyvtárral. A kiszolgáló `Alt-Svc` ajánlatára váltunk, a következő indításkor (`http3.txt`)
+  már az első kérés is így megy. Ha a hálózat nem engedi (UDP), csendben marad a HTTP/2; kikapcsolva: `FASTSHARK_HTTP3=0`. Saját kiszolgálóval
+  (Caddy) ellenőrizve; a valódiakkal a Windows-ellenőrzés egy külön lépése próbálja, eredménye csak tájékoztat.
+- **TLS 1.3** eddig is volt; a lakat most megmondja, melyik változat és melyik HTTP van használatban.
+- **Videók a posztokban** ✔: a felsorolt bejegyzésekben (`article`, `role=article/feed`) lenémítva indulnak, és az oldal `volumechange` eseményt
+  kap róla. Hang attól lesz, hogy a felhasználó a filmre kattint.
+- **Elrendezés** ✔: a pozicionált, áttetsző vagy szűrt szövegközi elem dobozként tartja a tartalmát, és hozzá igazodnak a benne lévő `absolute`
+  részek; a rögzített és az oldalhoz tartozó dobozok a lapbeli helyük szerint fedik egymást; doctype nélküli oldalak szabályai (mezők mérete, képes
+  sorok magassága, ablakot kitöltő `body`, százalékos magasság). Ettől jó a menetrendek.hu és a Jellyfin belépő oldala.
+- **Hátravan:** a `nextHopProtocol` még találgat; több sorra tört elemnél az `absolute` rész a saját sorához igazodik; a doctype nélküli oldalakon a
+  mértékegység nélküli méretek és a kis- és nagybetűt nem különböztető osztálynevek; a `scrollTo` még nem ad ígéretet vissza.
 
 ### 18. A maradék CSS – 14 kész a 16-ból (0.22.0)
 A három nagy böngésző közös tulajdonságaiból 16 volt ismeretlen. Csak az számít ismertnek, ami tényleg látszik.

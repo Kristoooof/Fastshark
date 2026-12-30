@@ -1,0 +1,4 @@
+a function as options = "c,a,c"
+a function that says something = "a,c,c"
+other options = "ca,ca,ca,ac,ca,ac,ca,ca,ac,ca"
+across a shadow tree = "hostfirst2div,fieldfirst2input,field2input,root3input,host2div,body3div"

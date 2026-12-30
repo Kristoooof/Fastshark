@@ -781,7 +781,7 @@ fn last_index_of(vm: &mut Vm, c: Call) -> Res {
     Ok(Value::Num(-1.0))
 }
 
-pub fn join_items(vm: &mut Vm, o: Obj, n: usize, separator: &Str, locale: bool) -> Res {
+pub fn join_items(vm: &mut Vm, o: Obj, n: usize, separator: &Str, locale: Option<[Value; 2]>) -> Res {
     // A list that contains itself would never end.
     if vm.joining.contains(&o) || vm.joining.len() > 200 {
         return Ok(Value::str(""));
@@ -796,9 +796,9 @@ pub fn join_items(vm: &mut Vm, o: Obj, n: usize, separator: &Str, locale: bool) 
             }
             let v = vm.get_index(o, i)?;
             if !v.is_nullish() {
-                let v = if locale {
+                let v = if let Some(arguments) = &locale {
                     let key = vm.heap.key("toLocaleString");
-                    vm.call_method(&v, key, &[])?
+                    vm.call_method(&v, key, arguments)?
                 } else {
                     v
                 };
@@ -817,7 +817,7 @@ fn join(vm: &mut Vm, c: Call) -> Res {
     let n = vm.length(o)?;
     let s = vm.arg(c, 0);
     let s = if s.is_undefined() { Str::new(",") } else { vm.to_str(&s)? };
-    join_items(vm, o, n, &s, false)
+    join_items(vm, o, n, &s, None)
 }
 
 fn to_string(vm: &mut Vm, c: Call) -> Res {
@@ -829,7 +829,8 @@ fn to_string(vm: &mut Vm, c: Call) -> Res {
 fn to_locale_string(vm: &mut Vm, c: Call) -> Res {
     let o = vm.this_object(c)?;
     let n = vm.length(o)?;
-    join_items(vm, o, n, &Str::new(","), true)
+    let locale = [vm.arg(c, 0), vm.arg(c, 1)];
+    join_items(vm, o, n, &Str::new(","), Some(locale))
 }
 
 fn push(vm: &mut Vm, c: Call) -> Res {
