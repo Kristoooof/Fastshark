@@ -135,7 +135,6 @@ input[type=radio] { margin: 3px 3px 0 5px }
 }
 input[type=image] { padding: 0; border: none; background: none }
 iframe { border: 2px inset }
-img, svg, video, canvas, iframe, object, embed { display: inline-block }
 video { object-fit: contain }
 :not(:root):fullscreen { position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important;
   min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important;
