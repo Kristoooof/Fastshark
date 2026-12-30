@@ -2397,10 +2397,11 @@ class DataTransfer {
 expose(DataTransfer, DataTransferItem); tagged(DataTransfer); tagged(DataTransferItem);
 $.copying = cut => {
   const type = cut ? 'cut' : 'copy', n = $.focused() || selection.anchorNode, target = n ? n.nodeType === 1 ? n : n.parentElement : doc.body, data = new DataTransfer();
-  const e = trust(new window.ClipboardEvent(type, { bubbles: true, cancelable: true, composed: true })); e.clipboardData = data;
-  return dispatch(target || doc, e, true) ? undefined : data.getData('text/plain');
+  const e = trust(new window.ClipboardEvent(type, { bubbles: true, cancelable: true, composed: true })); e[S].clipboardData = data;
+  return dispatch(target || doc, e, true) ? undefined : ['text/plain', 'text/html'].map(t => data.types.includes(t) ? data.getData(t) : null);
 };
 $.chosenText = () => selection.toString();
+$.chosenHtml = () => { if (!chosen.range) return null; const d = doc.createElement('div'); d.append(chosen.range.cloneContents()); return d.innerHTML; };
 // The user has selected something with the mouse or the keyboard.
 $.userChose = (a, i, b, j) => {
   chosen.quiet = true;
@@ -3898,7 +3899,7 @@ class ClipboardItem {
 if ($.secure && !$.worker) { tagged(ClipboardItem); expose(ClipboardItem); }
 Object.assign(Navigator.prototype, {
   javaEnabled: () => false, sendBeacon(u, d = undefined) { const [b, t] = pack(d), p = $.url(String(u), doc.baseURI); if (!p) throw new TypeError('Invalid URL'); $.request(p[0], 'POST', t ? ['content-type', t] : [], b, 'include', false, false, false, () => {}); return true; }, vibrate: () => false,
-  clipboard: { writeText: t => { $.copy(String(t)); return Promise.resolve(); }, readText: () => Promise.reject(new DOMException('Read permission denied.', 'NotAllowedError')), async write(l) { need(arguments, 1); for (const i of l) { if (!(i instanceof ClipboardItem)) throw new TypeError("Failed to execute 'write' on 'Clipboard': The object is not a ClipboardItem."); if (i.types.includes('text/plain')) $.copy(await (await i.getType('text/plain')).text()); else throw new DOMException(`Type ${i.types[0]} not supported on write.`, 'NotAllowedError'); } } },
+  clipboard: { writeText: t => { $.copy(String(t)); return Promise.resolve(); }, readText: () => Promise.reject(new DOMException('Read permission denied.', 'NotAllowedError')), async write(l) { need(arguments, 1); for (const i of l) { if (!(i instanceof ClipboardItem)) throw new TypeError("Failed to execute 'write' on 'Clipboard': The object is not a ClipboardItem."); const get = async t => i.types.includes(t) ? i.getType(t) : null, text = await get('text/plain'), html = await get('text/html'), png = await get('image/png'); if (!text && !html && !png) throw new DOMException(`Type ${i.types[0]} not supported on write.`, 'NotAllowedError'); let picture = []; if (png) { const b = await createImageBitmap(png).catch(() => { throw new DOMException('Failed to decode the image.', 'DataError'); }), c = new OffscreenCanvas(b.width, b.height).getContext('2d'); c.drawImage(b, 0, 0); picture = [c.getImageData(0, 0, b.width, b.height).data, b.width, b.height]; } $.copy(text && await text.text(), html && await html.text(), ...picture); } } },
   permissions: { query: () => Promise.resolve(Object.assign(new EventTarget(), { state: 'denied', onchange: null })) },
   mediaDevices: Object.assign(new EventTarget(), { enumerateDevices: () => Promise.resolve([]), getUserMedia: () => Promise.reject(new DOMException('Permission denied', 'NotAllowedError')) }),
   storage: { estimate: () => Promise.resolve({ usage: 0, quota: 5 << 20 }), persist: () => Promise.resolve(false), persisted: () => Promise.resolve(false) },
@@ -4023,7 +4024,7 @@ $.fire = (target, type, init) => {
   const isCounted = COUNTS.has(type); if (isCounted) COUNTS.set(type, COUNTS.get(type) + 1); if (type === 'scroll' || /^(key|pointer)down$/.test(type)) touched = true;
   const e = trust(new (classOf(type))(type, init));
   if (init && 'clientX' in init) e[S].view = window;
-  if (init && init.pasted !== undefined) { const t = init.pasted; e.clipboardData = new DataTransfer(); e.clipboardData.setData('text/plain', t); }
+  if (init && init.pasted) { const [text, html, png] = init.pasted, d = e[S].clipboardData = new DataTransfer(); if (text !== null) d.setData('text/plain', text); if (html !== null) d.setData('text/html', html); if (png) d.items.add(new File([png], 'image.png', { type: 'image/png' })); }
   const from = isCounted ? now() : 0; try { return type === 'click' ? clickOn(target, e) : dispatch(target, e, true); } finally { if (isCounted && !$.worker) timed(e, from); }
 };
 // Boxes change before the handlers run, and back if one of them objects.

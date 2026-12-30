@@ -23,7 +23,7 @@ fn act(what: &str) -> impl Iterator<Item = Input> + use<> {
                 (modifiers.shift || held == "Shift", modifiers.ctrl || held == "Control");
             key = rest;
         }
-        let k = Key { key: key.into(), code: String::new(), text, repeat: false, modifiers };
+        let k = Key { key: key.into(), code: String::new(), text, repeat: false, modifiers, ask: 0 };
         [Input::Key(k.clone()), Input::KeyUp(k)]
     };
     let all: Vec<Input> = match how {

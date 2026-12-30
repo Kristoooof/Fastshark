@@ -208,6 +208,9 @@ pub struct Key {
     pub text: Option<String>,
     pub repeat: bool,
     pub modifiers: Modifiers,
+    /// The window does something with it unless the page does. It wants to hear
+    /// this number then.
+    pub ask: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

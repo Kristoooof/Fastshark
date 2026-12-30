@@ -20,11 +20,11 @@ use fastshark_engine::css::color::Color;
 use fastshark_engine::downloads::Download;
 use fastshark_engine::paint::{Canvas, Parts, Rect};
 use fastshark_engine::script::frames::NEWEST;
-use fastshark_engine::script::{DialogKind, MouseKind, Small};
+use fastshark_engine::script::{Clip, DialogKind, MouseKind, Small};
 use fastshark_engine::session::{self, Modifiers, TextField};
 use fastshark_engine::{Engine, Error, Navigation, Url, Viewport, page};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -182,6 +182,11 @@ struct App {
     awake: bool,
     /// The keyboard belongs to the window.
     has_keyboard: bool,
+    /// Keys that the page may use first, with their numbers.
+    keys: VecDeque<(u32, Instant, Key)>,
+    next_key: u32,
+    /// The one that is being pressed.
+    pressed_key: Option<session::Key>,
     /// Tabs in the background are frozen after this time.
     freeze_after: Option<Duration>,
     /// Tab and document that are being frozen, and since when.
@@ -272,6 +277,9 @@ pub fn run(
         looks: chrome::Looks::default(),
         awake: false,
         has_keyboard: true,
+        keys: VecDeque::new(),
+        next_key: 0,
+        pressed_key: None,
         freeze_after,
         freezing: None,
         still: None,
@@ -869,6 +877,18 @@ impl App {
                     self.event(index, e);
                 }
             }
+            Wanted::Ask(id, frame, e) => {
+                let TabEvent::Dialog { id: number, .. } = e else { return };
+                match by_id(&self.tabs, id).filter(|i| self.tabs[*i].dialog.is_none()) {
+                    Some(index) => {
+                        self.event(index, e);
+                        if let Some(d) = &mut self.tabs[index].dialog {
+                            d.frame = Some(frame);
+                        }
+                    }
+                    None => self.frames.tell_page(frame.0, frame.1, TabInput::Answer { id: number, value: None }),
+                }
+            }
             Wanted::Redraw(id) => {
                 if id == self.tab().id {
                     self.redraw();
@@ -1023,10 +1043,25 @@ impl App {
                     tab.tell(TabInput::Chosen(Vec::new()));
                 }
             }
-            TabEvent::Copy(text) => {
+            TabEvent::Copy(clip) => {
                 if asked && let Some(b) = self.clipboard() {
-                    let _ = b.set_text(text);
+                    let _ = match (clip.picture, clip.html) {
+                        (Some(((w, h), bytes)), _) if bytes.len() == w as usize * h as usize * 4 && w > 0 && h > 0 => b
+                            .set_image(arboard::ImageData {
+                                width: w as usize,
+                                height: h as usize,
+                                bytes: bytes.into(),
+                            }),
+                        (_, Some(html)) => b.set_html(html, clip.text),
+                        _ => b.set_text(clip.text.unwrap_or_default()),
+                    };
                 }
+            }
+            TabEvent::Unused(n) => {
+                let known = self.keys.iter().position(|k| k.0 == n && k.1.elapsed() < Duration::from_secs(5));
+                let Some((.., key)) = known.and_then(|i| self.keys.remove(i)).filter(|_| active) else { return };
+                self.page_shortcut(&key);
+                self.look_again();
             }
             TabEvent::Selected(text) => {
                 if let Some(f) = self.find.as_mut().filter(|_| active && !text.is_empty()) {
@@ -1040,7 +1075,8 @@ impl App {
                 let mut field = TextField::default();
                 field.set(&short(&value, 10_000));
                 field.focus();
-                tab.dialog = Some(Dialog { id, kind, text: short(&text, 2000), field, login: None, grab: None });
+                tab.dialog =
+                    Some(Dialog { id, kind, text: short(&text, 2000), field, login: None, grab: None, frame: None });
                 self.look_again();
             }
             TabEvent::Stored { key, old, new } => {
@@ -1129,7 +1165,15 @@ impl App {
             }
         }
         let grab = Some(Asked { site, id, origin, wish, choices: (names, 0), windows });
-        let dialog = Dialog { id: 0, kind: DialogKind::Confirm, text, field: TextField::default(), login: None, grab };
+        let dialog = Dialog {
+            id: 0,
+            kind: DialogKind::Confirm,
+            text,
+            field: TextField::default(),
+            login: None,
+            grab,
+            frame: None,
+        };
         self.tabs[self.active].dialog = Some(dialog);
         self.look_again();
     }
@@ -1149,7 +1193,11 @@ impl App {
                 }
             }
         } else if let Some(d) = t.dialog.take() {
-            t.tell(TabInput::Answer { id: d.id, value: accept.then_some(d.field.text) });
+            let answer = TabInput::Answer { id: d.id, value: accept.then_some(d.field.text) };
+            match d.frame {
+                Some((slot, doc, _)) => self.frames.tell_page(slot, doc, answer),
+                None => t.tell(answer),
+            }
         } else if let Some(s) = self.stuck() {
             if accept {
                 s.kill();
@@ -1371,7 +1419,8 @@ impl App {
         let kept = self.engine.net.certificate(&url);
         let text = seal_text(&url, good, kept.as_ref());
         let field = TextField::default();
-        self.tab().dialog = Some(Dialog { id: 0, kind: DialogKind::Alert, text, field, login: None, grab: None });
+        self.tab().dialog =
+            Some(Dialog { id: 0, kind: DialogKind::Alert, text, field, login: None, grab: None, frame: None });
         self.look_again();
     }
 
@@ -1721,13 +1770,14 @@ impl App {
             suggested: if self.address.focused { (&self.suggested.1, self.suggested.2) } else { (&[], None) },
         };
         let from = tab.url().and_then(|u| u.host_str()).unwrap_or_default();
+        let asker = tab.dialog.as_ref().and_then(|d| d.frame.as_ref()).map_or(from, |f| &f.2);
         let question = match tab.dialog.as_ref().and_then(|d| d.grab.as_ref()) {
             Some(_) => "A Fastshark kérdezi".to_string(),
             // Those of pages have a number.
             _ if tab.dialog.as_ref().is_some_and(|d| d.id == 0 && d.kind == DialogKind::Alert) => {
                 "A kapcsolat adatai".to_string()
             }
-            None => format!("{} üzenete", if from.is_empty() { "Az oldal" } else { from }),
+            None => format!("{} üzenete", if asker.is_empty() { "Az oldal" } else { asker }),
         };
         let stuck = self.stuck().map(|_| chrome::Dialog {
             title: from,
@@ -2110,13 +2160,17 @@ impl App {
     }
 
     fn paste(&mut self) {
-        let text = self.clipboard().and_then(|c| c.get_text().ok()).unwrap_or_default();
-        match self.own_field() {
-            Some(f) => {
-                f.insert(&text);
-                self.find_edited();
-            }
-            None => self.page_input(TabInput::Paste(text)),
+        let text = self.clipboard().and_then(|c| c.get_text().ok());
+        if let Some(f) = self.own_field() {
+            f.insert(text.as_deref().unwrap_or_default());
+            return self.find_edited();
+        }
+        let html = self.clipboard().and_then(|c| c.get().html().ok());
+        // Programs also give a picture of a table, for example.
+        let picture = self.clipboard().filter(|_| text.is_none()).and_then(|c| c.get_image().ok());
+        let picture = picture.map(|p| ((p.width as u32, p.height as u32), p.bytes.into_owned()));
+        if picture.as_ref().is_none_or(|p| p.1.len() < sites::MAX_MESSAGE as usize - (16 << 20)) {
+            self.page_input(TabInput::Paste(Clip { text, html, picture }));
         }
     }
 
@@ -2216,11 +2270,6 @@ impl App {
                     Some(u) => self.open_tab(u.into(), true),
                     None => self.restore(),
                 },
-                "f" => self.open_find(),
-                "d" => self.toggle_bookmark(),
-                "j" => self.open_tab(internal::downloads_url().into(), true),
-                "h" => self.open_tab(internal::history_url().into(), true),
-                "," => self.open_tab(internal::settings_url().into(), true),
                 "t" => self.open_tab(internal::start_url().into(), true),
                 "w" => self.close_tab(self.active, event_loop),
                 "l" => {
@@ -2237,15 +2286,52 @@ impl App {
                 "+" | "=" => self.set_zoom(self.zoom * 1.1),
                 "-" => self.set_zoom(self.zoom / 1.1),
                 "0" => self.set_zoom(1.0),
-                "v" => self.paste(),
-                "c" | "x" => self.copy(c.eq_ignore_ascii_case("x")),
-                "a" => self.select_all(),
                 d => match d.parse::<usize>() {
                     Ok(9) => self.activate(count - 1),
                     Ok(n) if n <= count => self.activate(n - 1),
-                    _ => return false,
+                    _ => return self.first_for_page(key) || self.page_shortcut(key),
                 },
             },
+            _ => return false,
+        }
+        true
+    }
+
+    /// Lets the page have a key before the window does something with it.
+    fn first_for_page(&mut self, key: &Key) -> bool {
+        const FOR_PAGES: [&str; 9] = ["f", "d", "j", "h", ",", "v", "c", "x", "a"];
+        let is_one = matches!(key, Key::Character(c) if FOR_PAGES.contains(&c.to_lowercase().as_str()));
+        let t = &self.tabs[self.active];
+        let reads = t.site.is_some() && !t.crashed && t.frozen.is_none() && t.dialog.is_none();
+        if !is_one || !reads || self.address.focused || self.find.as_ref().is_some_and(|f| f.field.focused) {
+            return false;
+        }
+        if self.stuck().is_some() {
+            return false;
+        }
+        let Some(mut k) = self.pressed_key.take() else { return false };
+        self.next_key = self.next_key.wrapping_add(1).max(1);
+        k.ask = self.next_key;
+        self.keys.push_back((k.ask, Instant::now(), key.clone()));
+        if self.keys.len() > 50 {
+            self.keys.pop_front();
+        }
+        self.page_input(TabInput::Key(k));
+        true
+    }
+
+    /// What the window does with a key that the page has not used.
+    fn page_shortcut(&mut self, key: &Key) -> bool {
+        let Key::Character(c) = key else { return false };
+        match c.to_lowercase().as_str() {
+            "f" => self.open_find(),
+            "d" => self.toggle_bookmark(),
+            "j" => self.open_tab(internal::downloads_url().into(), true),
+            "h" => self.open_tab(internal::history_url().into(), true),
+            "," => self.open_tab(internal::settings_url().into(), true),
+            "v" => self.paste(),
+            "c" | "x" => self.copy(c.eq_ignore_ascii_case("x")),
+            "a" => self.select_all(),
             _ => return false,
         }
         true
@@ -2303,7 +2389,7 @@ impl App {
         // With Ctrl it is a command, not a letter.
         let types = !self.command() || self.modifiers.alt_key();
         let text = e.text.as_ref().map(|t| t.to_string()).filter(|t| types && !t.chars().all(char::is_control));
-        session::Key { key, code, text, repeat: e.repeat, modifiers: self.modifiers() }
+        session::Key { key, code, text, repeat: e.repeat, modifiers: self.modifiers(), ask: 0 }
     }
 
     fn key(&mut self, e: &KeyEvent, event_loop: &ActiveEventLoop) {
@@ -2311,8 +2397,11 @@ impl App {
             return self.menu_key(&e.logical_key, event_loop);
         }
         // AltGr reports Ctrl+Alt on Windows and must keep typing characters.
-        if self.command() && !self.modifiers.alt_key() && self.shortcut(&e.logical_key, event_loop) {
-            return self.look_again();
+        if self.command() && !self.modifiers.alt_key() {
+            self.pressed_key = Some(self.named_key(e));
+            if self.shortcut(&e.logical_key, event_loop) {
+                return self.look_again();
+            }
         }
         if let Key::Named(k) = &e.logical_key {
             match k {
@@ -2798,7 +2887,7 @@ fn login_dialog(url: &Url, realm: &str) -> Dialog {
     let mut field = TextField::default();
     field.focus();
     let login = Some((url.clone(), TextField::default()));
-    Dialog { id: 0, kind: DialogKind::Prompt, text, field, login, grab: None }
+    Dialog { id: 0, kind: DialogKind::Prompt, text, field, login, grab: None, frame: None }
 }
 
 /// Keys that text fields know, by the names that scripts have for them.

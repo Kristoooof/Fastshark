@@ -465,6 +465,14 @@ pub fn encode(w: u32, h: u32, rgba: Vec<u8>, kind: &str, quality: f64) -> Option
     Some(("image/png", out))
 }
 
+/// A PNG file of red, green, blue and coverage.
+pub fn png_of((width, height): (u32, u32), rgba: Vec<u8>) -> Option<Vec<u8>> {
+    let img = image::RgbaImage::from_raw(width, height, rgba)?;
+    let mut out = Vec::new();
+    img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png).ok()?;
+    Some(out)
+}
+
 /// Encodes a canvas (0x00RRGGBB) as PNG.
 pub fn encode_png(width: u32, height: u32, pixels: &[u32]) -> Result<Vec<u8>, String> {
     let rgb = pixels.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();

@@ -136,6 +136,8 @@ pub struct Drawn<'a> {
 pub enum Wanted {
     /// Something that any page of the tab may ask for.
     Event(u64, TabEvent),
+    /// A question of a frame in this tab: its document, and where that is from.
+    Ask(u64, (u64, u64, String), TabEvent),
     /// The picture of a tab has changed.
     Redraw(u64),
     /// The page of the tab should make way for this one.
@@ -598,7 +600,11 @@ impl Frames {
                     s.url = url;
                 }
             }
-            TabEvent::Dialog { id, .. } => self.tell(slot, TabInput::Answer { id, value: None }),
+            TabEvent::Dialog { .. } => {
+                let host = self.slot(slot).and_then(|s| s.url.host_str()).unwrap_or_default().to_string();
+                return vec![Wanted::Ask(tab, (slot, doc, host), e)];
+            }
+            TabEvent::Unused(_) => return vec![Wanted::Event(tab, e)],
             TabEvent::Awake(on) => {
                 if let Some(r) = self.roots.get_mut(&tab) {
                     if on {

@@ -14,7 +14,7 @@ use fastshark_engine::pads::Pad;
 use fastshark_engine::passkey::{Known, New, Proof, Wish as KeyWish};
 use fastshark_engine::script::frames::{Address, Around, Limits, Opener};
 use fastshark_engine::script::storage::{StoreAnswer, StoreCall};
-use fastshark_engine::script::{DialogKind, History, MouseKind, Past, Saved, Small};
+use fastshark_engine::script::{Clip, DialogKind, History, MouseKind, Past, Saved, Small};
 use fastshark_engine::session::{Key, Modifiers};
 use fastshark_engine::speech::{self, Say, Voice};
 use fastshark_engine::text::Installed;
@@ -430,7 +430,7 @@ pub enum TabInput {
     ScrollBy(f32, bool),
     Key(Key),
     KeyUp(Key),
-    Paste(String),
+    Paste(Clip),
     Copy {
         cut: bool,
     },
@@ -822,7 +822,9 @@ pub enum TabEvent {
     /// See [`fastshark_engine::script::Output::Saved`].
     Saved(Saved),
     Go(i32),
-    Copy(String),
+    Copy(Clip),
+    /// The page has not used the key with this number.
+    Unused(u32),
     /// Text for the search bar.
     Selected(String),
     Message(String),
@@ -930,7 +932,7 @@ impl ToBrowser {
 
 wire!(enum TabEvent {
     Opened { scripted }, Refresh(s, u), Navigate { url, post, replace, new_tab, saved }, Reload,
-    Entry { url, state, replace, saved }, Saved(s), Go(n), Copy(s), Selected(s), Message(s), Dialog { id, kind, text, value }, Choose { accept, many }, Menu(u),
+    Entry { url, state, replace, saved }, Saved(s), Go(n), Copy(s), Unused(n), Selected(s), Message(s), Dialog { id, kind, text, value }, Choose { accept, many }, Menu(u),
     Log { level, text }, Stored { key, old, new }, Loaded, Small(s), SmallPaused(on), Fullscreen(on), Awake(on),
     Frozen(f), Frame(w), FrameSize(n, w, h), FrameGone(n), Post { to, from, mail, origin }, Lead(n, u, p), Pass(n, f), Left(f), Mine,
     Popup { number, from, to, name }, Shut(n), Front(n),
@@ -1089,7 +1091,23 @@ wire!(struct Report {
 
 wire!(struct Viewport { width, height });
 wire!(struct Modifiers { shift, ctrl, alt, meta });
-wire!(struct Key { key, code, text, repeat, modifiers });
+wire!(struct Key { key, code, text, repeat, modifiers, ask });
+impl crate::wire::Wire for Clip {
+    fn put(&self, o: &mut Vec<u8>) {
+        self.text.put(o);
+        self.html.put(o);
+        self.picture.as_ref().map(|p| (p.0, p.1.len())).put(o);
+        o.extend(self.picture.iter().flat_map(|p| &p.1));
+    }
+    fn take(i: &mut crate::wire::In) -> Option<Self> {
+        let (text, html) = (crate::wire::Wire::take(i)?, crate::wire::Wire::take(i)?);
+        let picture = match <Option<((u32, u32), usize)> as crate::wire::Wire>::take(i)? {
+            Some((size, n)) => Some((size, i.bytes(n)?.to_vec())),
+            None => None,
+        };
+        Some(Clip { text, html, picture })
+    }
+}
 wire!(struct Post { content_type, body });
 wire!(
     enum MouseKind {

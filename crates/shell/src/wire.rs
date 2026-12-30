@@ -14,7 +14,7 @@ const LIMIT: u32 = 512 << 20;
 pub struct In<'a>(pub &'a [u8]);
 
 impl<'a> In<'a> {
-    fn bytes(&mut self, n: usize) -> Option<&'a [u8]> {
+    pub fn bytes(&mut self, n: usize) -> Option<&'a [u8]> {
         let (a, b) = self.0.split_at_checked(n)?;
         self.0 = b;
         Some(a)

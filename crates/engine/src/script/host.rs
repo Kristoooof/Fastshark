@@ -2,7 +2,7 @@
 
 use super::frames;
 use super::nodes::{self, Watch, arg_text, node_of, text_value, wrap, wrap_or_null};
-use super::{DialogKind, Msg, Output, Saved, Timer, World, move_focus, style, world};
+use super::{Clip, DialogKind, Msg, Output, Saved, Timer, World, move_focus, style, world};
 use crate::css::property::Overflow;
 use crate::css::selector::Pseudo;
 use crate::css::sheet::{MediaQuery, Stylesheet, supports_text};
@@ -1619,8 +1619,11 @@ fn say(vm: &mut Vm, c: Call) -> Res {
 }
 
 fn copy(vm: &mut Vm, c: Call) -> Res {
-    let m = arg_text(vm, c, 0)?;
-    (world(vm).sink)(Output::Copy(m));
+    let words = |vm: &mut Vm, i| if vm.arg(c, i).is_nullish() { Ok(None) } else { arg_text(vm, c, i).map(Some) };
+    let (text, html) = (words(vm, 0)?, words(vm, 1)?);
+    let picture = bytes_of(vm, &vm.arg(c, 2));
+    let size = (number(vm, c, 3)? as u32, number(vm, c, 4)? as u32);
+    (world(vm).sink)(Output::Copy(Clip { text, html, picture: picture.map(|p| (size, p)) }));
     NOTHING
 }
 

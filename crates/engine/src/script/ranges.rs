@@ -1,7 +1,7 @@
 //! Ranges and what is selected, as far as the prelude cannot do it alone.
 
 use super::nodes::{self, arg_text, node_of, wrap};
-use super::{Output, frames, host, world};
+use super::{Clip, Output, frames, host, world};
 use crate::css::color::Color;
 use crate::dom::NodeId;
 use crate::select::{Place, Spot, Text};
@@ -237,28 +237,31 @@ pub fn text_changed(vm: &mut Vm, id: NodeId, (from, went, came): (usize, usize, 
 /// selected in the field with the focus, or what is selected in the page.
 /// Returns whether there was anything.
 pub fn copy(vm: &mut Vm, cut: bool) -> bool {
-    let instead = super::hook(vm, "copying", &[Value::Bool(cut)]);
-    if let Ok(Value::Str(s)) = &instead {
-        (world(vm).sink)(Output::Copy(s.to_text()));
+    let words = |v: Option<&Value>| if let Some(Value::Str(s)) = v { Some(s.to_text()) } else { None };
+    if let Ok(v @ Value::Obj(_)) = super::hook(vm, "copying", &[Value::Bool(cut)]) {
+        let all = vm.array_items(&v);
+        (world(vm).sink)(Output::Copy(Clip { text: words(all.first()), html: words(all.get(1)), picture: None }));
         return true;
     }
     let w = world(vm);
     let doc = w.dom.doc.clone();
     if let Some(Some(text)) = w.session.copy(&doc, cut) {
         w.state_changed();
-        (w.sink)(Output::Copy(text));
+        (w.sink)(Output::Copy(Clip::text(text)));
         if let Some(n) = w.session.state.focus.filter(|_| cut) {
             super::edited(vm, n, "deleteByCut", None);
         }
         return true;
     }
     let text = super::hook(vm, "chosenText", &[]);
+    let html = super::hook(vm, "chosenHtml", &[]).ok();
     if cut {
         let _ = super::hook(vm, "editCut", &[]);
     }
     match text {
         Ok(Value::Str(s)) if !s.is_empty() => {
-            (world(vm).sink)(Output::Copy(s.to_text()));
+            let html = words(html.as_ref());
+            (world(vm).sink)(Output::Copy(Clip { text: Some(s.to_text()), html, picture: None }));
             true
         }
         _ => false,

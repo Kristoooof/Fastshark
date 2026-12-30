@@ -2,7 +2,8 @@
 
 use fastshark_engine::layout::changes::{difference, scrolled};
 use fastshark_engine::paint::{self, Canvas, Ground, Painter, Rect};
-use fastshark_engine::script::{self, Input, Output, Setup};
+use fastshark_engine::script::{self, Clip, Input, Output, Setup};
+use fastshark_engine::session::{Key, Modifiers};
 use fastshark_engine::{Engine, Url, Viewport, page};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
@@ -731,6 +732,79 @@ fn in_the_background() {
     }
     let want = "true,true,false,focustrue,focusatrue,blurafalse,blurfalse,focustrue,focusatrue,bluratrue,blurfalse";
     assert_eq!(said, [want]);
+}
+
+/// What pages hear about copying, pasting and the keys for that.
+#[test]
+fn clipboard() {
+    let engine = Engine::new(1 << 20).shared();
+    let url = Url::parse("https://pelda.hu/").expect("url");
+    let (tx, rx) = channel();
+    let tx = Mutex::new(tx);
+    let setup = Setup {
+        viewport: Viewport { width: 800.0, height: 600.0 },
+        scale: 1.0,
+        visible: true,
+        url: url.clone(),
+        referrer: None,
+        history: 1.into(),
+        storage: Default::default(),
+        verify: false,
+        worker: None,
+        files: Default::default(),
+        kept: None,
+        around: None,
+        opener: None,
+    };
+    let html = "<p id=p>egy <b>két</b> há</p><input id=a><script>
+        onpaste = async e => { const d = e.clipboardData, f = d.files[0]; if (d.getData('text') === 'nem') e.preventDefault();
+            console.log([...d.types, d.getData('text'), d.getData('text/html'), f && f.name + f.type + (await createImageBitmap(f)).width].join('|')); };
+        oncopy = e => { if (window.own) { e.clipboardData.setData('text/html', '<i>x</i>'); e.clipboardData.setData('text/plain', 'x'); e.preventDefault(); } };
+        onkeydown = e => { console.log('key ' + e.key + e.ctrlKey); if (e.key === 'x') e.preventDefault(); window.own = true; };
+        oninput = () => console.log('input ' + a.value); getSelection().selectAllChildren(p); console.log('ready')</script>";
+    let page = page::from_html(&engine, &url, html);
+    let sink = move |o| drop(tx.lock().expect("sink").send(o));
+    let script = script::start(engine, page, setup, Arc::new(sink)).expect("thread");
+    script.send(Input::Settled);
+    let key = |k: &str, ask| {
+        let modifiers = Modifiers { ctrl: true, ..Default::default() };
+        Input::Key(Key { key: k.into(), modifiers, ask, ..Default::default() })
+    };
+    let clip = |text: &str, html: Option<&str>| Clip { html: html.map(str::to_string), ..Clip::text(text.into()) };
+    let picture = Some(((2, 1), vec![255, 0, 0, 255, 0, 0, 255, 128]));
+    let mut said = Vec::new();
+    while let Ok(o) = rx.recv_timeout(Duration::from_secs(3)) {
+        match o {
+            Output::Log { text, .. } if text == "ready" => {
+                let all = [
+                    Input::Copy { cut: false },
+                    key("c", 7),
+                    key("x", 8),
+                    Input::Copy { cut: false },
+                    Input::Paste(Clip { picture: picture.clone(), ..Default::default() }),
+                    Input::Paste(clip("nem", None)),
+                ];
+                all.into_iter().for_each(|i| script.send(i));
+            }
+            Output::Log { text, .. } => said.push(text),
+            Output::Unused(k) => said.push(format!("unused {}", k.ask)),
+            Output::Copy(c) => said.push(format!("{c:?}")),
+            _ => {}
+        }
+        if said.len() == 7 {
+            break;
+        }
+    }
+    let want = [
+        r#"Clip { text: Some("egy két há"), html: Some("egy <b>két</b> há"), picture: None }"#,
+        "key ctrue",
+        "unused 7",
+        "key xtrue",
+        r#"Clip { text: Some("x"), html: Some("<i>x</i>"), picture: None }"#,
+        "Files|||image.pngimage/png2",
+        "text/plain|nem||",
+    ];
+    assert_eq!(said, want);
 }
 
 /// A page that starts again gets back what the user had done.

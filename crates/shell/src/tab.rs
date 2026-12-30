@@ -130,6 +130,8 @@ pub struct Dialog {
     pub login: Option<(Url, TextField)>,
     /// A page wants to hear or see the user.
     pub grab: Option<Asked>,
+    /// The frame that asks, its document, and where that is from.
+    pub frame: Option<(u64, u64, String)>,
 }
 
 impl Dialog {

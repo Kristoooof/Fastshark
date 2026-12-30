@@ -66,6 +66,21 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use url::Url;
 
+/// What moves by copying and pasting.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Clip {
+    pub text: Option<String>,
+    pub html: Option<String>,
+    /// Width, height, and four bytes for each pixel: red, green, blue, coverage.
+    pub picture: Option<((u32, u32), Vec<u8>)>,
+}
+
+impl Clip {
+    pub fn text(text: String) -> Clip {
+        Clip { text: Some(text), ..Default::default() }
+    }
+}
+
 /// What happens in the window.
 #[derive(Clone, Debug)]
 pub enum Input {
@@ -80,7 +95,7 @@ pub enum Input {
     Mouse(Mouse),
     Key(Key),
     KeyUp(Key),
-    Paste(String),
+    Paste(Clip),
     /// Copies or cuts what is selected in the focused field.
     Copy {
         cut: bool,
@@ -217,7 +232,7 @@ pub enum Output {
     Go(isize),
     /// The page did not use this key; it may scroll.
     Unused(Key),
-    Copy(String),
+    Copy(Clip),
     /// This should look selected now, or nothing.
     Select(Option<(Spot, Spot)>),
     /// The page wants the mouse for itself, so it must not select anything.
@@ -2597,12 +2612,18 @@ fn input(vm: &mut Vm, i: Input) {
                 });
             }
         }
-        Input::Paste(text) => vm.enter(|vm| {
+        Input::Paste(Clip { text, html, picture }) => vm.enter(|vm| {
             let t = focused(vm);
+            let file = picture.and_then(|(size, data)| crate::image::png_of(size, data));
+            let file = file.map_or(Value::Null, |f| host::buffer(vm, f));
+            let words = |s: &Option<String>| s.as_deref().map_or(Value::Null, text_value);
+            let pasted = vec![words(&text), words(&html), file];
+            let pasted = Value::Obj(vm.new_array(pasted));
+            let text = text.unwrap_or_default();
             let yes = Value::Bool(true);
             let init = [("bubbles", yes.clone()), ("cancelable", yes.clone()), ("composed", yes)];
-            let init: Vec<_> = init.into_iter().chain([("pasted", text_value(&text))]).collect();
-            if listens(vm, "paste") && !fire(vm, &t, "paste", &init) {
+            let init: Vec<_> = init.into_iter().chain([("pasted", pasted)]).collect();
+            if listens(vm, "paste") && !fire(vm, &t, "paste", &init) || text.is_empty() {
                 return;
             }
             let w = world(vm);
@@ -3228,6 +3249,9 @@ fn key(vm: &mut Vm, k: &Key) {
     let init = key_init(k);
     if listens(vm, "keydown") && !fire(vm, &target, "keydown", &init) {
         return;
+    }
+    if k.ask != 0 {
+        return (world(vm).sink)(Output::Unused(k.clone()));
     }
     if k.key == "Escape" && hook(vm, "dismiss", &[Value::Null]).is_ok_and(|v| v.truthy()) {
         return;

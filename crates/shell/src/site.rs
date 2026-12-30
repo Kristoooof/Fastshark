@@ -1414,6 +1414,7 @@ impl Site {
                 t.user_scrolls_to((x, y + dy), smooth);
             }
             TabInput::Key(k) if t.script.is_some() => t.tell(Input::Key(k)),
+            TabInput::Key(k) if k.ask != 0 => self.event(id, t, TabEvent::Unused(k.ask)),
             TabInput::Key(k) => {
                 t.dirty |= t.session.used(false);
                 let effect = t.session.key(&t.page.doc, &k);
@@ -1422,11 +1423,11 @@ impl Site {
                 }
             }
             TabInput::KeyUp(k) => t.tell(Input::KeyUp(k)),
-            TabInput::Paste(text) => {
+            TabInput::Paste(clip) => {
                 if t.script.is_some() {
-                    t.tell(Input::Paste(text));
+                    t.tell(Input::Paste(clip));
                 } else if let Some(f) = &mut t.session.field {
-                    f.text.insert(&text);
+                    f.text.insert(clip.text.as_deref().unwrap_or_default());
                     t.session.edited();
                     t.dirty = true;
                 }
@@ -1443,7 +1444,7 @@ impl Site {
                     None => t.selected_text(&self.engine),
                 };
                 if let Some(text) = text {
-                    self.event(id, t, TabEvent::Copy(text));
+                    self.event(id, t, TabEvent::Copy(script::Clip::text(text)));
                 }
             }
             TabInput::SelectAll => {
@@ -1648,6 +1649,7 @@ impl Site {
                 t.box_scrolled(node, to);
                 None
             }
+            Output::Unused(key) if key.ask != 0 => Some(TabEvent::Unused(key.ask)),
             Output::Unused(key) => {
                 let up = t.inside.as_ref().map(|i| i.up);
                 match up.and_then(|u| self.tabs.get_mut(&u)).filter(|_| t.max_scroll() == 0.0) {
