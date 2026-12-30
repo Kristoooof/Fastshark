@@ -827,6 +827,40 @@ impl ComputedStyle {
         self.position != Position::Static
     }
 
+    /// Whether an element among text needs a box that holds all it contains.
+    pub fn is_lifted(&self) -> bool {
+        self.is_positioned()
+            || self.layer.is_some()
+            || self.opacity < 1.0
+            || self.filter.is_some()
+            || self.clip_path.is_some()
+            || self.mask.as_ref().is_some_and(|m| m.has_image())
+    }
+
+    /// Without what does not apply to inline elements.
+    pub fn in_text(&self) -> ComputedStyle {
+        ComputedStyle { transform: None, clip: false, scroll: false, moves: false, ..self.clone() }
+    }
+
+    /// For the box that an inline element becomes around blocks.
+    pub fn around_blocks(&self) -> ComputedStyle {
+        ComputedStyle {
+            display: Display::Block,
+            position: self.position,
+            inset: self.inset.clone(),
+            z_index: self.z_index,
+            layer: self.layer,
+            contexts: self.contexts,
+            opacity: self.opacity,
+            blend: self.blend,
+            filter: self.filter.clone(),
+            backdrop: self.backdrop.clone(),
+            clip_path: self.clip_path.clone(),
+            mask: self.mask.clone(),
+            ..self.child()
+        }
+    }
+
     /// Whether absolutely positioned descendants refer to this box.
     pub fn contains_absolute(&self) -> bool {
         self.is_positioned() || self.contains_fixed()
@@ -2493,6 +2527,18 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<Property> {
         let is_scheme = |n: &NodeId| doc.attr(*n, "name").is_some_and(|v| v.eq_ignore_ascii_case("color-scheme"));
         if let Some(v) = metas.into_iter().find(is_scheme).and_then(|n| doc.attr(n, "content")) {
             css("color-scheme", v);
+        }
+    }
+    // Pages from before the standards count on these.
+    if doc.quirks {
+        let is = |name: &str, v: &str| doc.attr(id, name).is_some_and(|a| a.eq_ignore_ascii_case(v));
+        match tag {
+            "input" if !is("type", "image") => css("box-sizing", "border-box"),
+            "textarea" => css("box-sizing", "border-box"),
+            "form" => css("margin-bottom", "1em"),
+            "img" if is("align", "left") => css("margin-right", "3px"),
+            "img" if is("align", "right") => css("margin-left", "3px"),
+            _ => {}
         }
     }
     if let Some(l) = doc.attr(id, "lang").or_else(|| doc.attr(id, "xml:lang")) {

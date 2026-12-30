@@ -36,10 +36,11 @@ use crate::state::State;
 use crate::style::{ComputedStyle, StyleTree};
 use crate::svg::Vectors;
 use crate::text::{FontSet, Shaped, TextBackend};
-use boxes::{BoxKind, BoxNode, Way};
+use boxes::{BoxKind, BoxNode, Item, Way};
 use field::Lines;
 use float::Floats;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// Everything a page has loaded besides its styles.
@@ -329,18 +330,87 @@ pub struct Layout {
     pub follows: Vec<NodeId>,
     /// Scrolling comes to rest at certain places somewhere.
     pub snaps: bool,
+    /// Where those boxes come in the page that belong to it as a whole.
+    order: Arc<Order>,
+}
+
+/// Which boxes come first in the page, as far as that decides who is on top.
+#[derive(Debug, Default)]
+struct Order {
+    /// By node.
+    nodes: Vec<u32>,
+    /// Of all boxes directly in the page but the first.
+    over: Vec<u32>,
+    fixed: Vec<u32>,
+}
+
+impl Order {
+    fn new(doc: &Document, styles: &StyleTree, over: &[Child], fixed: &[Child]) -> Order {
+        if over.is_empty() && fixed.is_empty() {
+            return Order::default();
+        }
+        let mut nodes = Vec::new();
+        let mut n = 0;
+        let mut open = vec![styles.flat.children(doc, Document::ROOT)];
+        while let Some(top) = open.last_mut() {
+            let Some(id) = top.next() else {
+                open.pop();
+                continue;
+            };
+            n += 1;
+            let i = id.0 as usize;
+            if nodes.len() <= i {
+                nodes.resize(i + 1, 0);
+            }
+            nodes[i] = n;
+            open.push(styles.flat.children(doc, id));
+        }
+        let place = |c: &Child| {
+            let mut id = c.frag.node;
+            // What is generated at the end comes after all the rest.
+            if styles.pseudo(id, Pseudo::After).is_some_and(|s| Arc::ptr_eq(s, &c.frag.style)) {
+                while let Some(last) = styles.flat.children(doc, id).last() {
+                    id = last;
+                }
+            }
+            nodes.get(id.0 as usize).copied().unwrap_or(u32::MAX)
+        };
+        let [over, fixed] = [over, fixed].map(|l| l.iter().map(place).collect());
+        Order { nodes, over, fixed }
+    }
 }
 
 impl Layout {
+    /// Puts some raised boxes, sorted by `z-index` and with their places in the
+    /// page, among others that are sorted, too.
+    pub fn weave<T>(&self, all: &mut Vec<T>, some: Vec<(u32, T)>, key: impl Fn(&T) -> (i32, NodeId)) {
+        let mut from = 0;
+        for (place, t) in some {
+            let z = key(&t).0;
+            let is_before = |o: &T| {
+                let (oz, node) = key(o);
+                oz < z || oz == z && self.order.nodes.get(node.0 as usize).is_none_or(|n| *n <= place)
+            };
+            from += all[from..].iter().position(|o| !is_before(o)).unwrap_or(all.len() - from);
+            all.insert(from, t);
+            from += 1;
+        }
+    }
+
+    /// The boxes directly in the page but the first, with their places in it.
+    pub fn over(&self) -> impl Iterator<Item = (&Child, u32)> {
+        self.root.children.iter().skip(1).zip(self.order.over.iter().copied())
+    }
+
     pub fn memory(&self) -> usize {
         self.root.memory() + self.fixed.iter().map(|c| c.frag.memory()).sum::<usize>()
     }
 
-    /// The boxes that stay where they are, from the lowest to the highest among
-    /// those in the same place of the page.
-    pub fn fixed_in_order(&self) -> Vec<&Child> {
-        let mut all: Vec<_> = self.fixed.iter().collect();
-        all.sort_by_key(|c| c.frag.z());
+    /// The boxes that stay where they are, from the lowest to the highest. Those
+    /// in the same place lie as `fixed` has them.
+    pub fn fixed_in_order(&self) -> Vec<(&Child, u32)> {
+        let mut all: Vec<_> = self.fixed.iter().zip(self.order.fixed.iter().copied()).collect();
+        all.sort_by_key(|(c, _)| c.frag.over.unwrap_or(c.frag.z()));
         all
     }
 
@@ -351,12 +421,28 @@ impl Layout {
         let fixed = self
             .fixed_in_order()
             .into_iter()
-            .map(|c| {
+            .map(|(c, place)| {
                 let Child { x, y, frag } = c;
-                Over { z: frag.over.unwrap_or(frag.z()), frag, at: (*x, *y), port, flat: false, scrollers: Vec::new() }
+                let z = frag.over.unwrap_or(frag.z());
+                (place, Over { z, frag, at: (*x, *y), port, flat: false, scrollers: Vec::new() })
             })
             .collect();
-        hit_context(&self.root, (left_of(scrolls), -scroll), (x, y), port, scrolls, fixed, &mut h);
+        let (at, p) = ((left_of(scrolls), -scroll), (x, y));
+        let mut over = Vec::new();
+        let key = |o: &Over| (o.z, o.frag.node);
+        let clip = Clipped { p, port, scrolls, clipped: false };
+        if let Some(first) = self.root.children.first() {
+            collect_child(&self.root, first, at, clip, &mut Vec::new(), &mut over);
+        }
+        over.sort_by_key(|o| o.z);
+        for (c, place) in self.over() {
+            let mut own = Vec::new();
+            collect_child(&self.root, c, at, clip, &mut Vec::new(), &mut own);
+            own.sort_by_key(|o| o.z);
+            self.weave(&mut over, own.into_iter().map(|o| (place, o)).collect(), key);
+        }
+        self.weave(&mut over, fixed, key);
+        hit_sorted(&self.root, at, p, port, scrolls, over, &mut h);
         h
     }
 
@@ -539,6 +625,25 @@ struct Over<'f> {
     scrollers: Vec<(NodeId, (f32, f32))>,
 }
 
+/// Puts boxes in order that stay where they are but belong to others with a
+/// place of their own. Such a one lies above whom it belongs to and below what
+/// is above that; its own `z-index` only counts among those inside.
+fn piled(doc: &Document, styles: &StyleTree, fixed: Vec<Child>) -> Vec<Child> {
+    let mut first: HashMap<NodeId, usize> = HashMap::default();
+    let mut all: Vec<(Vec<(i32, usize)>, Child)> = Vec::with_capacity(fixed.len());
+    for (i, c) in fixed.into_iter().enumerate() {
+        let around = doc.upwards(c.frag.node).skip(1);
+        let around = around.filter_map(|n| styles.get(n).filter(|s| is_context(s)).map(|s| (n, s.z())));
+        let mut path: Vec<_> = around.map(|(n, z)| (z, *first.entry(n).or_insert(i))).collect();
+        path.reverse();
+        let own = *first.entry(c.frag.node).or_insert(i);
+        path.push((c.frag.z(), own));
+        all.push((path, c));
+    }
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    all.into_iter().map(|a| a.1).collect()
+}
+
 /// What lies at `p` in a box that others cannot get into, from the top down.
 fn hit_context(
     f: &Fragment,
@@ -546,7 +651,6 @@ fn hit_context(
     p: (f32, f32),
     port: (f32, f32),
     scrolls: &Scrolls,
-    fixed: Vec<Over>,
     out: &mut Hit,
 ) -> bool {
     let mut p = p;
@@ -562,8 +666,20 @@ fn hit_context(
     }
     let mut over = Vec::new();
     collect_over(f, at, p, port, scrolls, &mut Vec::new(), true, &mut over);
-    over.extend(fixed);
     over.sort_by_key(|o| o.z);
+    hit_sorted(f, at, p, port, scrolls, over, out)
+}
+
+/// The same once the boxes in it are known that lie above or below the rest.
+fn hit_sorted(
+    f: &Fragment,
+    at: (f32, f32),
+    p: (f32, f32),
+    port: (f32, f32),
+    scrolls: &Scrolls,
+    mut over: Vec<Over>,
+    out: &mut Hit,
+) -> bool {
     let split = over.partition_point(|o| o.z < 0);
     let below = over.drain(..split).collect::<Vec<_>>();
     let top = |all: Vec<Over>, out: &mut Hit| {
@@ -571,7 +687,7 @@ fn hit_context(
             let found = if o.flat {
                 hit_flow(o.frag, o.at, p, o.port, scrolls, true, out)
             } else {
-                hit_context(o.frag, o.at, p, o.port, scrolls, Vec::new(), out)
+                hit_context(o.frag, o.at, p, o.port, scrolls, out)
             };
             if found {
                 out.scrollers.extend(o.scrollers.into_iter().rev());
@@ -611,28 +727,49 @@ fn collect_over<'f>(
         scrollers.push((f.node, f.scroll_range()));
     }
     for c in &f.children {
-        let to = f.place(c, at, 1.0, port, scrolls);
-        let s = &c.frag.style;
-        if !crate::paint::is_raised(&c.frag) {
-            if !clipped {
-                collect_over(&c.frag, to, p, port, scrolls, scrollers, false, out);
-            }
-            continue;
-        }
-        // Like in the painter: such boxes escape the clip of other ancestors
-        // than their containing block.
-        if clipped && !(s.position == Position::Absolute && !f.style.contains_absolute()) {
-            continue;
-        }
-        let z = c.frag.z();
-        let flat = !crate::paint::is_context(&c.frag);
-        out.push(Over { z, frag: &c.frag, at: to, port, flat, scrollers: scrollers.clone() });
-        if flat {
-            collect_over(&c.frag, to, p, port, scrolls, scrollers, false, out);
-        }
+        collect_child(f, c, at, Clipped { p, port, scrolls, clipped }, scrollers, out);
     }
     if scroll && !top {
         scrollers.pop();
+    }
+}
+
+/// Where somebody looks, and whether that is outside of what the box shows.
+#[derive(Clone, Copy)]
+struct Clipped<'s> {
+    p: (f32, f32),
+    port: (f32, f32),
+    scrolls: &'s Scrolls,
+    clipped: bool,
+}
+
+fn collect_child<'f>(
+    f: &'f Fragment,
+    c: &'f Child,
+    at: (f32, f32),
+    clip: Clipped,
+    scrollers: &mut Vec<(NodeId, (f32, f32))>,
+    out: &mut Vec<Over<'f>>,
+) {
+    let Clipped { p, port, scrolls, clipped } = clip;
+    let to = f.place(c, at, 1.0, port, scrolls);
+    let s = &c.frag.style;
+    if !crate::paint::is_raised(&c.frag) {
+        if !clipped {
+            collect_over(&c.frag, to, p, port, scrolls, scrollers, false, out);
+        }
+        return;
+    }
+    // Like in the painter: such boxes escape the clip of other ancestors
+    // than their containing block.
+    if clipped && !(s.position == Position::Absolute && !f.style.contains_absolute()) {
+        return;
+    }
+    let z = c.frag.z();
+    let flat = !crate::paint::is_context(&c.frag);
+    out.push(Over { z, frag: &c.frag, at: to, port, flat, scrollers: scrollers.clone() });
+    if flat {
+        collect_over(&c.frag, to, p, port, scrolls, scrollers, false, out);
     }
 }
 
@@ -778,10 +915,25 @@ impl Space {
     }
 }
 
-fn parts(b: &BoxNode) -> &[Arc<BoxNode>] {
+/// The boxes directly in `b`, and the inline elements that get one: node, style,
+/// and what it is made of.
+type Part<'a> = (NodeId, &'a Arc<ComputedStyle>, *const BoxNode);
+
+fn parts(b: &BoxNode) -> Vec<Part<'_>> {
+    let of = |b: &Arc<BoxNode>| Arc::as_ptr(b);
     match &b.kind {
-        BoxKind::Block(v) | BoxKind::Flex(v) | BoxKind::Grid(v) => v,
-        _ => &[],
+        BoxKind::Block(v) | BoxKind::Flex(v) | BoxKind::Grid(v) => {
+            v.iter().map(|b| (b.node, &b.style, of(b))).collect()
+        }
+        BoxKind::Inline(items) => {
+            let part = items.iter().filter_map(|i| match i {
+                Item::Atomic(b) | Item::OutOfFlow(b) | Item::Float(b) => Some((b.node, &b.style, of(b))),
+                Item::Open { node, style } if style.is_lifted() => Some((*node, style, std::ptr::null())),
+                _ => None,
+            });
+            part.collect()
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -791,8 +943,7 @@ fn ranks_of(b: &BoxNode, queue: &[Pending]) -> Vec<usize> {
     if queue.is_empty() {
         return Vec::new();
     }
-    let places: HashMap<*const BoxNode, usize> =
-        parts(b).iter().enumerate().map(|(i, c)| (Arc::as_ptr(c), i)).collect();
+    let places: HashMap<*const BoxNode, usize> = parts(b).into_iter().enumerate().map(|(i, c)| (c.2, i)).collect();
     let mut next = usize::MAX;
     let mut ranks: Vec<usize> = queue
         .iter()
@@ -814,7 +965,7 @@ fn mix(b: &BoxNode, children: &mut Vec<Child>, adopted: Vec<(usize, Child)>) {
         return;
     }
     let name = |node: NodeId, style: &Arc<ComputedStyle>| (node, Arc::as_ptr(style));
-    let places: HashMap<_, usize> = parts(b).iter().enumerate().map(|(i, c)| (name(c.node, &c.style), i)).collect();
+    let places: HashMap<_, usize> = parts(b).into_iter().enumerate().map(|(i, c)| (name(c.0, c.1), i)).collect();
     let mut adopted = adopted.into_iter().peekable();
     for c in std::mem::take(children) {
         if let Some(place) = places.get(&name(c.frag.node, &c.frag.style)) {
@@ -1085,14 +1236,16 @@ pub fn layout_again(
     // Whatever found no positioned ancestor refers to the initial containing block.
     let mut fixed = Vec::new();
     let mut queue = std::mem::take(&mut out.pending);
+    // Taken from the end: first the one that comes first in the page.
+    queue.reverse();
     // Those that lie next to others come after them.
-    let mut tied = Vec::new();
+    let mut tied = VecDeque::new();
     let (down, across) = (ctx.scrolls.0, left_of(&ctx.scrolls.1));
     loop {
         let (p, place) = match queue.pop() {
             Some(p) if anchor::is_tied(&p.b.style) => {
                 let list = if p.b.style.position == Position::Fixed { &mut fixed } else { &mut children };
-                tied.push((p, list.len()));
+                tied.push_back((p, list.len()));
                 list.push(Child {
                     x: 0.0,
                     y: 0.0,
@@ -1101,7 +1254,7 @@ pub fn layout_again(
                 continue;
             }
             Some(p) => (p, None),
-            None => match tied.pop() {
+            None => match tied.pop_front() {
                 Some((p, i)) => (p, Some(i)),
                 None => break,
             },
@@ -1123,22 +1276,23 @@ pub fn layout_again(
         } else {
             ctx.place_out_of_flow(p, viewport.width, viewport.height)
         };
-        queue.extend(nested);
+        queue.extend(nested.into_iter().rev());
         let list = if is_fixed { &mut fixed } else { &mut children };
         match place {
             Some(i) => list[i] = c,
             None => {
-                let (node, z) = (c.frag.node, c.frag.z());
-                list.push(c);
-                // They are turned round in the end, so this comes before it.
-                if is_fixed && let Some(b) = backdrop(styles, node, z, viewport) {
+                if is_fixed && let Some(b) = backdrop(styles, c.frag.node, c.frag.z(), viewport) {
                     list.push(b);
                 }
+                list.push(c);
             }
         }
     }
-    fixed.reverse();
-    children[1..].reverse();
+    if fixed.iter().any(|c| c.frag.over.is_some()) {
+        fixed = piled(doc, styles, fixed);
+    }
+
+    let order = Arc::new(Order::new(doc, styles, &children[1..], &fixed));
 
     // The background of the root, or else of the body, covers the whole canvas.
     let canvas = ["html", "body"].into_iter().find_map(|tag| {
@@ -1170,6 +1324,7 @@ pub fn layout_again(
         viewport,
         root: Arc::new(wrap),
         fixed,
+        order,
         width,
         height,
         room: room(doc, styles, width, viewport),
@@ -1457,6 +1612,14 @@ impl<'a> Ctx<'a> {
         let root = space.alone || b.is_formatting_root() || space.forced_h.is_some() || space.forced_w.is_some();
         let simple = matches!(b.kind, BoxKind::Block(_) | BoxKind::Inline(_));
         let ch = ch.filter(|_| !(space.loose && simple));
+        // An inline element around blocks has no height to which they could refer.
+        let ch = ch.or(space.height.filter(|_| b.thin));
+        // Neither has any in a page from before the standards, whose outermost
+        // boxes fill the window.
+        let old = self.doc.quirks && s.height.is_auto() && space.forced_h.is_none() && !s.is_out_of_flow();
+        let fills = old && b.own && matches!(self.doc.tag(b.node), Some("html" | "body"));
+        let least = space.height.filter(|_| fills).map(|h| (h - e.margin_v() - e.vertical()).max(0.0));
+        let ch = ch.or(least).or(space.height.filter(|_| old && simple && !space.shrink && !space.alone));
         self.around.set(ch);
         let origin = if root { (0.0, 0.0) } else { (space.origin.0 + e.left(), space.origin.1 + e.top()) };
         let mut inner = match &b.kind {
@@ -1508,7 +1671,7 @@ impl<'a> Ctx<'a> {
         let h = match space.forced_h {
             Some(h) => h.max(e.vertical()),
             None => {
-                auto_h = auto_h.max(inner.least + e.vertical());
+                auto_h = auto_h.max(inner.least.max(least.unwrap_or(0.0)) + e.vertical());
                 let least = by_width.is_some() && s.min_height.is_auto() && !s.is_scroll_box();
                 let h = definite.map_or(auto_h, |h| if least { h.max(auto_h) } else { h });
                 let h = self.clamp_height(s, h, space.height, &e);
@@ -1915,7 +2078,7 @@ impl<'a> Ctx<'a> {
             let h = self.specified_height(&b.style, around, &e);
             let h = h.map(|h| (self.clamp_height(&b.style, h, around, &e) - e.vertical()).max(0.0));
             if !matches!(b.kind, BoxKind::Image { .. }) {
-                self.around.set(h.or(around.filter(|_| b.anonymous)));
+                self.around.set(h.or(around.filter(|_| b.anonymous || b.thin)));
             }
             let v = self.intrinsic_uncached(b);
             self.around.set(around);

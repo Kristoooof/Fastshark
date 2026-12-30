@@ -807,7 +807,7 @@ class Element extends Node {
   insertAdjacentText(w, t) { place(this, w, () => doc.createTextNode(t)); }
   insertAdjacentHTML(w, html) { place(this, w, context => $.parse(context, String(html))); }
   getBoundingClientRect() { const r = $.box(this); return new DOMRect(r[0], r[1], r[2], r[3]); }
-  getClientRects() { const r = this.getBoundingClientRect(); return rectList($.isRendered(this) ? [r] : []); }
+  getClientRects() { const r = this.getBoundingClientRect(); return rectList(!$.isRendered(this) ? [] : linesOf(this) || [r]); }
   checkVisibility() { return $.isRendered(this); }
   scrollIntoView(o = undefined) { const up = scrollersOf(this, o ? o.behavior : undefined); $.tryScrolling(up.length > 0); $.scrollIntoView(this, o === false || o && o.block === 'end' ? 1 : o && (o.block === 'center') ? 0.5 : 0, !!(o && o.block === 'nearest')); if (!up.length) return; const to = up.map(([p]) => placeOf(p)); for (const [p, from] of up) $.scrollTo(p, ...from); $.tryScrolling(false); up.forEach(([p, from, slow], i) => slow ? glideFrom(p, from, to[i]) : $.scrollTo(p, ...to[i])); }
   scrollIntoViewIfNeeded() { $.scrollIntoView(this, 0.5, true); }
@@ -2240,6 +2240,23 @@ class StaticRange extends AbstractRange {
   }
 }
 const newRange = (a, i, b, j, proto = Range.prototype) => { const r = Object.create(proto), s = { a, i, b, j, of: null }; hidden(r, RANGE, s); s.of = r; enlist(s); return r; };
+// An inline element in several lines has a box in each. Its frame reaches around
+// them, but is only closed at both ends.
+const linesOf = e => {
+  const s = getComputedStyle(e);
+  if (s.display !== 'inline' || !e.firstChild) return null;
+  const all = doc.createRange(), lines = [];
+  all.selectNodeContents(e);
+  for (const r of all.getClientRects()) {
+    const l = lines[lines.length - 1];
+    if (!l || r.top >= l[3] || r.bottom <= l[1]) lines.push([r.left, r.top, r.right, r.bottom]);
+    else { l[0] = Math.min(l[0], r.left); l[1] = Math.min(l[1], r.top); l[2] = Math.max(l[2], r.right); l[3] = Math.max(l[3], r.bottom); }
+  }
+  if (lines.length < 2) return null;
+  const [top, right, bottom, left] = ['Top', 'Right', 'Bottom', 'Left'].map(k => parseFloat(s['padding' + k]) + parseFloat(s['border' + k + 'Width']));
+  lines[0][0] -= left; lines[lines.length - 1][2] += right;
+  return lines.map(([a, b, c, d]) => new DOMRect(a, b - top, c - a, d - b + top + bottom));
+};
 class Range extends AbstractRange {
   constructor() { return newRange(doc, 0, doc, 0, new.target.prototype); }
   get commonAncestorContainer() { const { a, b } = this[RANGE]; let n = a; while (n !== b && !(n.compareDocumentPosition(b) & 16)) n = n.parentNode; return n; }

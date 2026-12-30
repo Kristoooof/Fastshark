@@ -3,7 +3,7 @@
 use super::boxes::{BoxNode, Item};
 use super::{Child, Ctx, Edges, Fragment, FragmentKind, Inner, Out, Pending, Space, relative_offset};
 use crate::css::property::{
-    Bidi, Clear, Display, Float, LineHeight, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
+    Bidi, Clear, Display, Float, LineHeight, Position, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
 };
 use crate::css::words::{Word as Rule, unquoted};
 use crate::dom::NodeId;
@@ -934,6 +934,31 @@ struct Span<'a> {
     shift: f32,
     /// Right edge, where it does not follow from the order of the text.
     end: f32,
+    /// The innermost one that holds what it contains, itself or around it.
+    holder: Option<usize>,
+}
+
+impl Span<'_> {
+    fn own_holder(&self) -> Option<usize> {
+        self.holder.filter(|_| self.style.is_lifted())
+    }
+}
+
+/// An inline element whose box holds what is in it, in one line.
+struct Holder<'a> {
+    style: &'a Arc<ComputedStyle>,
+    /// The next one around it.
+    around: Option<usize>,
+    /// Its own place, and the first one after its contents.
+    slots: (usize, usize),
+}
+
+/// A box out of the flow that waits in an inline element: which one, in front
+/// of which place, and its number among all.
+struct Held {
+    holder: usize,
+    slot: usize,
+    i: usize,
 }
 
 /// Text collected until the style changes.
@@ -1117,21 +1142,28 @@ impl<'a> LineBuilder<'_, 'a> {
         // The strut: every line is at least as tall as the block's own font.
         let block = &self.b.style;
         let base = self.ctx.text.metrics(block);
-        let (mut above, mut below) = if empty { (0.0, 0.0) } else { extent(block, &base) };
+        // Only not in pages from before the standards, unless it has text.
+        let old = self.ctx.doc.quirks && !tokens.iter().any(|t| matches!(t.kind, Kind::Break(_)));
+        let (mut above, mut below) = if empty || old { (0.0, 0.0) } else { extent(block, &base) };
         // Boxes aligned to the line edges only grow the finished line.
         let mut edge_height = 0.0f32;
 
         let mut placed: Vec<Option<(Child, Place)>> = Vec::new();
         // What left the boxes in this line.
-        let mut nested: Vec<(usize, &[Pending<'a>])> = Vec::new();
+        let mut nested: Vec<(usize, &[Pending<'a>], Option<usize>)> = Vec::new();
         let mut spans: Vec<Span<'a>> = Vec::new();
         let mut run: Option<Run<'a>> = None;
         let mut blocks: Vec<(usize, bool)> = Vec::new();
+        let mut holders: Vec<Holder<'a>> = Vec::new();
+        let mut held: Vec<Held> = Vec::new();
+        // The holders from the inside out.
+        let mut closed: Vec<usize> = Vec::new();
         for (node, style) in std::mem::take(&mut self.open) {
             let parent = spans.last().map_or(block, |s| s.style);
             let shift = spans.last().map_or(0.0, |s| s.shift) + self.shift(style, parent);
             let (x, end) = if places.is_some() { (f32::INFINITY, f32::NEG_INFINITY) } else { (x, x) };
-            spans.push(Span { node, style, x, slot: placed.len(), starts_here: false, shift, end });
+            let holder = hold(&mut holders, style, spans.last(), placed.len());
+            spans.push(Span { node, style, x, slot: placed.len(), starts_here: false, shift, end, holder });
             placed.push(None);
         }
         let mut end_of_text = None;
@@ -1233,7 +1265,7 @@ impl<'a> LineBuilder<'_, 'a> {
                     };
                     let c = if matches!(place, Place::Bottom) { Child { y: dy - e.margin[2], ..c } } else { c };
                     if !o.pending.is_empty() {
-                        nested.push((placed.len(), &o.pending[..]));
+                        nested.push((placed.len(), &o.pending[..], spans.last().and_then(|s| s.holder)));
                     }
                     placed.push(Some((c, place)));
                     x += t.width;
@@ -1245,6 +1277,7 @@ impl<'a> LineBuilder<'_, 'a> {
                     let e = Edges::new(t.style, self.full);
                     let sx = if t.level % 2 == 1 { x } else { x + e.margin[3] };
                     let end = if t.level % 2 == 1 { x + t.width - e.margin[1] } else { x + t.width };
+                    let holder = hold(&mut holders, t.style, spans.last(), placed.len());
                     spans.push(Span {
                         node: *node,
                         style: t.style,
@@ -1253,10 +1286,11 @@ impl<'a> LineBuilder<'_, 'a> {
                         starts_here: true,
                         shift,
                         end,
+                        holder,
                     });
                     placed.push(None);
                     x += t.width;
-                    if !empty {
+                    if !empty && (!old || t.width != 0.0) {
                         let (a, d) = extent(t.style, &self.ctx.text.metrics(t.style));
                         above = above.max(a - shift);
                         below = below.max(d + shift);
@@ -1276,6 +1310,10 @@ impl<'a> LineBuilder<'_, 'a> {
                             s.end.max(x + e.border[1] + e.padding[1])
                         };
                         self.span_box(&s, end, true, &mut placed);
+                        if let Some(h) = s.own_holder() {
+                            holders[h].slots.1 = placed.len();
+                            closed.push(h);
+                        }
                         if places.is_some() {
                             let end = x + t.width;
                             spans.iter_mut().for_each(|o| (o.x, o.end) = (o.x.min(x), o.end.max(end)));
@@ -1284,6 +1322,9 @@ impl<'a> LineBuilder<'_, 'a> {
                     x += t.width;
                 }
                 Kind::OutOfFlow(b) => {
+                    if let Some(holder) = spans.last().and_then(|s| s.holder) {
+                        held.push(Held { holder, slot: placed.len(), i: self.out.pending.len() });
+                    }
                     if b.style.in_line {
                         self.out.pending.push(Pending { b, x, y: self.y, fade: 1.0, over: None });
                     } else {
@@ -1313,6 +1354,10 @@ impl<'a> LineBuilder<'_, 'a> {
         inset(&mut placed, 0, &self.b.style, (is_first, is_last));
         for s in spans.iter().rev() {
             self.span_box(s, if places.is_some() { s.end } else { x }, false, &mut placed);
+            if let Some(h) = s.own_holder() {
+                holders[h].slots.1 = placed.len();
+                closed.push(h);
+            }
         }
         self.open = spans.iter().map(|s| (s.node, s.style)).collect();
 
@@ -1325,18 +1370,28 @@ impl<'a> LineBuilder<'_, 'a> {
         for (i, _) in blocks.into_iter().filter(|b| b.1) {
             self.out.pending[i].y += height;
         }
-        for (i, (mut c, place)) in placed.into_iter().enumerate().filter_map(|(i, p)| Some((i, p?))) {
+        let mut done: Vec<Option<Child>> = Vec::with_capacity(placed.len());
+        for (i, p) in placed.into_iter().enumerate() {
+            let Some((mut c, place)) = p else {
+                done.push(None);
+                continue;
+            };
             c.y += self.y
                 + match place {
                     Place::Baseline(top) => above + top,
                     Place::Top => 0.0,
                     Place::Bottom => height - c.frag.h,
                 };
-            for (_, all) in nested.iter().filter(|n| n.0 == i) {
+            for (_, all, holder) in nested.iter().filter(|n| n.0 == i) {
+                let first = self.out.pending.len();
+                let own = holder.iter().flat_map(|h| (0..all.len()).map(|k| (*h, first + k)));
+                held.extend(own.map(|(holder, i_)| Held { holder, slot: i, i: i_ }));
                 self.out.pending.extend(all.iter().map(|p| Pending { x: p.x + c.x, y: p.y + c.y, ..*p }));
             }
-            self.out.children.push(c);
+            done.push(Some(c));
         }
+        self.fill(&holders, &closed, held, &mut done);
+        self.out.children.extend(done.into_iter().flatten());
         if !empty {
             let baseline = self.y + above;
             if self.out.first_baseline.is_none() {
@@ -1364,17 +1419,92 @@ impl<'a> LineBuilder<'_, 'a> {
         placed.push(Some((c, Place::Baseline(r.shift - m.ascent))));
     }
 
+    /// Puts what is in some inline elements of a line into their boxes, with the
+    /// boxes out of the flow that refer to them.
+    fn fill(&mut self, holders: &[Holder<'a>], closed: &[usize], mut held: Vec<Held>, done: &mut [Option<Child>]) {
+        let mut gone = Vec::new();
+        for n in closed {
+            let h = &holders[*n];
+            let s = h.style;
+            let Some(own) = done[h.slots.0].take() else { continue };
+            let (dx, dy) = relative_offset(s, self.full, self.height);
+            let (b, f) = (s.borders(), &own.frag);
+            // The corner to which boxes in it refer.
+            let corner = (own.x + b[3], own.y + b[0]);
+            let size = (f.w - b[1] - b[3], f.h - b[0] - b[2]);
+            let mut inside: Vec<(usize, Child)> = Vec::new();
+            for (i, c) in done.iter_mut().enumerate().take(h.slots.1).skip(h.slots.0) {
+                let c = c.take().map(|c| Child { x: c.x - own.x, y: c.y - own.y, ..c });
+                inside.extend(c.map(|c| (i, c)));
+            }
+            let (mine, others): (Vec<Held>, Vec<Held>) = held.into_iter().partition(|p| p.holder == *n);
+            held = others;
+            let mut leaks = false;
+            let mut leaves = |p: &mut Pending<'a>| {
+                (p.x, p.y) = (p.x + dx, p.y + dy);
+                if super::is_context(s) {
+                    leaks = true;
+                    (p.fade, p.over) = (p.fade * s.opacity, Some(s.z()));
+                }
+            };
+            for Held { slot, i, .. } in mine {
+                let p = self.out.pending[i];
+                let refers = match p.b.style.position {
+                    Position::Fixed => s.contains_fixed() && s.transform.is_none(),
+                    _ => s.contains_absolute(),
+                };
+                if !refers {
+                    leaves(&mut self.out.pending[i]);
+                    held.extend(h.around.map(|holder| Held { holder, slot, i }));
+                    continue;
+                }
+                gone.push(i);
+                let p = Pending { x: p.x - corner.0, y: p.y - corner.1, ..p };
+                let (mut c, nested) = if super::anchor::is_tied(&p.b.style) {
+                    let near: Vec<Child> = inside.iter().map(|c| c.1.clone()).collect();
+                    let at = (-b[3], -b[0]);
+                    let near = super::anchor::Near { boxes: &near, at, port: (f32::MIN, f32::MAX), moves: false };
+                    self.ctx.place_tied(p, size.0, size.1, &[near])
+                } else {
+                    self.ctx.place_out_of_flow(p, size.0, size.1)
+                };
+                (c.x, c.y) = (c.x + b[3], c.y + b[0]);
+                for n in nested {
+                    let mut n = Pending { x: n.x + corner.0, y: n.y + corner.1, ..n };
+                    leaves(&mut n);
+                    held.extend(h.around.map(|holder| Held { holder, slot, i: self.out.pending.len() }));
+                    self.out.pending.push(n);
+                }
+                // In front of what comes after it, which may lie above.
+                let at = inside.iter().position(|c| c.0 >= slot).unwrap_or(inside.len());
+                inside.insert(at, (slot.saturating_sub(1), c));
+            }
+            let all = inside.into_iter().map(|c| c.1).collect();
+            let made = Fragment::new(f.node, &f.style, f.w, f.h, FragmentKind::Box, all);
+            let frag = Arc::new(Fragment { leaks, ..made });
+            done[h.slots.0] = Some(Child { x: own.x + dx, y: own.y + dy, frag });
+        }
+        let mut i = 0;
+        self.out.pending.retain(|_| (!gone.contains(&i), i += 1).0);
+    }
+
     /// Background and border of an inline element, if it has any.
     fn span_box(&self, s: &Span<'a>, end: f32, ends_here: bool, placed: &mut [Option<(Child, Place)>]) {
         let e = Edges::new(s.style, self.full);
         let paints = s.style.background_color().alpha() > 0
             || s.style.layers.as_ref().is_some_and(|l| l.has_image())
             || e.border.iter().any(|b| *b > 0.0);
-        if !paints || end <= s.x {
+        let holds = s.own_holder().is_some();
+        if !holds && (!paints || end <= s.x) {
             return;
         }
+        // Without a letter it is at the edge of the line.
+        let (x, end) = if s.x.is_finite() { (s.x, end.max(s.x)) } else { (self.left, self.left) };
         let m = self.ctx.text.metrics(s.style);
         let mut style = s.style.clone();
+        if style.transform.is_some() || style.clip || style.scroll || style.moves {
+            style = Arc::new(style.in_text());
+        }
         if !(s.starts_here && ends_here) {
             // Broken over several lines: no border on the cut sides.
             let mut cut = ComputedStyle::clone(&style);
@@ -1388,9 +1518,9 @@ impl<'a> LineBuilder<'_, 'a> {
             style = Arc::new(cut);
         }
         let h = m.ascent + m.descent + e.vertical();
-        let f = Fragment::new(s.node, &style, end - s.x, h, FragmentKind::Box, Vec::new());
+        let f = Fragment::new(s.node, &style, end - x, h, FragmentKind::Box, Vec::new());
         let top = s.shift - m.ascent - e.top();
-        placed[s.slot] = Some((Child { x: s.x, y: 0.0, frag: Arc::new(f) }, Place::Baseline(top)));
+        placed[s.slot] = Some((Child { x, y: 0.0, frag: Arc::new(f) }, Place::Baseline(top)));
     }
 }
 
@@ -1398,6 +1528,21 @@ impl<'a> LineBuilder<'_, 'a> {
 fn is_ideograph(c: char) -> bool {
     matches!(c, '\u{3040}'..='\u{30FF}' | '\u{31C0}'..='\u{31FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
         | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}' | '\u{3005}'..='\u{3007}')
+}
+
+/// The innermost holder in an inline element that begins. `slot`: its own place.
+fn hold<'a>(
+    all: &mut Vec<Holder<'a>>,
+    style: &'a Arc<ComputedStyle>,
+    around: Option<&Span<'a>>,
+    slot: usize,
+) -> Option<usize> {
+    let around = around.and_then(|s| s.holder);
+    if !style.is_lifted() {
+        return around;
+    }
+    all.push(Holder { style, around, slots: (slot, slot) });
+    Some(all.len() - 1)
 }
 
 /// Lets the line below a text begin and end inside of it, or outside. `from`:

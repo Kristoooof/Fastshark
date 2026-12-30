@@ -1,0 +1,11 @@
+they say so = "BackCompat"
+a text field = "100,30 100,30"
+a line with only a picture = "8,8,384,10"
+a line with only a picture in a link = "8,8,384,10"
+a line with a picture and text = true
+an empty line = "8,8,384,72"
+the body fills the window = "8,8,384,284 300"
+with much in it = "8,8,384,500"
+a height in per cent of nothing = "8,8,384,142"
+of a height = "8,8,384,40"
+a form = "8,48,384,24"

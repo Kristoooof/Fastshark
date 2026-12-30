@@ -119,6 +119,7 @@ impl Layout {
             lit: None,
             follows: self.follows.clone(),
             snaps: self.snaps,
+            order: self.order.clone(),
         })
     }
 }

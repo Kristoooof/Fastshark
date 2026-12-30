@@ -1162,6 +1162,16 @@ fn naming() {
 }
 
 #[test]
+fn inline_boxes() {
+    compare("inline_boxes");
+}
+
+#[test]
+fn old_pages() {
+    compare("old_pages");
+}
+
+#[test]
 fn sizes() {
     compare("sizes");
 }

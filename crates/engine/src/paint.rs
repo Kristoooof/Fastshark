@@ -1319,14 +1319,29 @@ impl Painter<'_> {
         let fixed = layout
             .fixed_in_order()
             .into_iter()
-            .map(|c| {
+            .map(|(c, place)| {
                 let Child { x: cx, y: cy, frag } = c;
                 let (z, clip) = (frag.over.unwrap_or(frag.z()), canvas.clip);
                 let (x, y) = (x + cx * self.scale, y + cy * self.scale);
-                Raised { z, frag, x, y, opacity: frag.fade, clip, port: pass.port, flat: false, round: None }
+                let port = pass.port;
+                (place, Raised { z, frag, x, y, opacity: frag.fade, clip, port, flat: false, round: None })
             })
             .collect();
-        pass.stacking_context(canvas, &layout.root, left, top, 1.0, fixed);
+        let root = &layout.root;
+        let mut raised = Vec::new();
+        let key = |r: &Raised| (r.z, r.frag.node);
+        if let Some(first) = root.children.first() {
+            pass.collect_child(root, first, (left, top), 1.0, [(canvas.clip, None); 2], &mut raised);
+        }
+        raised.sort_by_key(|r| r.z);
+        for (c, place) in layout.over() {
+            let mut own = Vec::new();
+            pass.collect_child(root, c, (left, top), 1.0, [(canvas.clip, None); 2], &mut own);
+            own.sort_by_key(|r| r.z);
+            layout.weave(&mut raised, own.into_iter().map(|r| (place, r)).collect(), key);
+        }
+        layout.weave(&mut raised, fixed, key);
+        pass.stack(canvas, root, (left, top), 1.0, raised);
         canvas.clip = old;
     }
 }
@@ -1389,13 +1404,18 @@ fn masks_content(f: &Fragment) -> bool {
 }
 
 impl Pass<'_> {
-    fn stacking_context(&self, canvas: &mut Canvas, f: &Fragment, x: f32, y: f32, opacity: f32, fixed: Vec<Raised>) {
+    fn stacking_context(&self, canvas: &mut Canvas, f: &Fragment, x: f32, y: f32, opacity: f32) {
         let mut raised = Vec::new();
         let clip = canvas.clip;
         // First pass finds positioned descendants without painting anything.
         self.collect(f, x, y, opacity * f.style.opacity, clip, None, &mut raised, true);
-        raised.extend(fixed);
         raised.sort_by_key(|r| r.z);
+        self.stack(canvas, f, (x, y), opacity, raised);
+    }
+
+    /// The same with the boxes that lie above or below the rest, in their order.
+    fn stack(&self, canvas: &mut Canvas, f: &Fragment, (x, y): (f32, f32), opacity: f32, raised: Vec<Raised>) {
+        let clip = canvas.clip;
         let split = raised.partition_point(|r| r.z < 0);
         // Whatever lies below a film cannot be seen.
         let seen = |r: &Raised| {
@@ -1620,7 +1640,7 @@ impl Pass<'_> {
         } else if is_piled(r.frag) && !self.stencil {
             pass.faded(canvas, r.frag, (r.x, r.y), r.opacity);
         } else {
-            pass.stacking_context(canvas, r.frag, r.x, r.y, r.opacity, Vec::new());
+            pass.stacking_context(canvas, r.frag, r.x, r.y, r.opacity);
         }
         restore_corners(canvas, corners);
         canvas.clip = old;
@@ -1645,7 +1665,7 @@ impl Pass<'_> {
         let own = f.style.opacity;
         let l = layer(area, |c| {
             // What it would do to each part of it comes at the end instead.
-            pass.stacking_context(c, f, x - dx, y - dy, 1.0 / own, Vec::new());
+            pass.stacking_context(c, f, x - dx, y - dy, 1.0 / own);
             let films = std::mem::take(&mut c.films);
             seen = Seen { films, glass: std::mem::take(&mut c.glass), frames: std::mem::take(&mut c.frames) };
         });
@@ -1786,7 +1806,7 @@ impl Pass<'_> {
             if is_piled(f) {
                 return pass.faded(canvas, f, at, r.opacity);
             }
-            return pass.stacking_context(canvas, f, at.0, at.1, r.opacity, Vec::new());
+            return pass.stacking_context(canvas, f, at.0, at.1, r.opacity);
         }
         // Neither does moving alone, whatever comes on top of it.
         let moved = matrix.filter(|m| *m == effects::shift(m[4], m[5])).map(|m| (m[4] * k, m[5] * k));
@@ -1853,7 +1873,7 @@ impl Pass<'_> {
         };
         let (mut films, mut frames) = (false, Vec::new());
         let mut layer = layer(area, |c| {
-            pass.stacking_context(c, f, x, y, 1.0 / s.opacity.max(1e-4), Vec::new());
+            pass.stacking_context(c, f, x, y, 1.0 / s.opacity.max(1e-4));
             films = !c.films.is_empty();
             frames = std::mem::take(&mut c.frames);
         });
@@ -1954,36 +1974,39 @@ impl Pass<'_> {
         let inner_round = own.as_ref().or(round);
         let pass = self.inside(f, rect);
         for c in &f.children {
-            let (cx, cy) = f.place(c, (x, y), self.scale, pass.port, self.scrolls);
-            let s = &c.frag.style;
-            if is_raised(&c.frag) {
-                // Absolutely positioned boxes escape the clip of ancestors
-                // that are not their containing block.
-                let escapes = s.position == Position::Absolute && !f.style.contains_absolute();
-                let (clip, round) = if escapes { (clip, round) } else { (inner, inner_round) };
-                let z = c.frag.z();
-                if self.visible(&c.frag, cx, cy, clip) {
-                    let flat = !is_context(&c.frag);
-                    let opacity = opacity * c.frag.fade;
-                    let port = pass.port;
-                    out.push(Raised {
-                        z,
-                        frag: &c.frag,
-                        x: cx,
-                        y: cy,
-                        opacity,
-                        clip,
-                        port,
-                        flat,
-                        round: round.cloned(),
-                    });
-                    if flat {
-                        pass.collect(&c.frag, cx, cy, opacity, clip, round, out, false);
-                    }
-                }
-            } else {
-                pass.collect(&c.frag, cx, cy, opacity, inner, inner_round, out, false);
-            }
+            pass.collect_child(f, c, (x, y), opacity, [(clip, round), (inner, inner_round)], out);
+        }
+    }
+
+    /// `clips`: of the box `f` around it, and of what is in that box.
+    fn collect_child<'f>(
+        &self,
+        f: &'f Fragment,
+        c: &'f Child,
+        at: (f32, f32),
+        opacity: f32,
+        clips: [(Rect, Option<&Rc<Rounded>>); 2],
+        out: &mut Vec<Raised<'f>>,
+    ) {
+        let (cx, cy) = f.place(c, at, self.scale, self.port, self.scrolls);
+        let s = &c.frag.style;
+        if !is_raised(&c.frag) {
+            let (clip, round) = clips[1];
+            return self.collect(&c.frag, cx, cy, opacity, clip, round, out, false);
+        }
+        // Absolutely positioned boxes escape the clip of ancestors that are not
+        // their containing block.
+        let escapes = s.position == Position::Absolute && !f.style.contains_absolute();
+        let (clip, round) = clips[usize::from(!escapes)];
+        if !self.visible(&c.frag, cx, cy, clip) {
+            return;
+        }
+        let flat = !is_context(&c.frag);
+        let opacity = opacity * c.frag.fade;
+        let (z, port, round_) = (c.frag.z(), self.port, round.cloned());
+        out.push(Raised { z, frag: &c.frag, x: cx, y: cy, opacity, clip, port, flat, round: round_ });
+        if flat {
+            self.collect(&c.frag, cx, cy, opacity, clip, round, out, false);
         }
     }
 

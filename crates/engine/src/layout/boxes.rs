@@ -57,6 +57,8 @@ pub struct BoxNode {
     pub style: Arc<ComputedStyle>,
     pub kind: BoxKind,
     pub anonymous: bool,
+    /// An inline element around blocks, which has no size of its own.
+    pub thin: bool,
     /// Stands for the element itself, not for a part or something generated.
     pub own: bool,
     /// Text of a list marker, including its trailing gap. Empty for bullets.
@@ -170,6 +172,7 @@ impl BoxNode {
             style: style.clone(),
             kind,
             anonymous: false,
+            thin: false,
             own: false,
             marker: None,
             center_content: false,
@@ -757,6 +760,7 @@ impl Builder<'_> {
                 self.ruby(c, s, out);
                 out.push(Piece::Inline(Item::Close { style: s.clone() }));
             }
+            Display::Inline | Display::RubyText if !self.is_special(c) && s.is_lifted() => self.lifted(c, s, open, out),
             Display::Inline | Display::RubyText if !self.is_special(c) => {
                 out.push(Piece::Inline(Item::Open { node: c, style: s.clone() }));
                 open.push((c, s.clone()));
@@ -766,6 +770,48 @@ impl Builder<'_> {
             }
             d => self.push_box(self.element(c, s, d), open, out),
         }
+    }
+
+    /// An inline element that is a unit for others. Around nothing but blocks it
+    /// becomes one itself.
+    fn lifted(
+        &self,
+        c: NodeId,
+        s: &Arc<ComputedStyle>,
+        open: &mut Vec<(NodeId, Arc<ComputedStyle>)>,
+        out: &mut Vec<Piece>,
+    ) {
+        let mut inside = Vec::new();
+        self.content(c, s, &mut vec![(c, s.clone())], &mut inside);
+        let is_block = |p: &Piece| matches!(p, Piece::Block(_));
+        // Without the end before each block and the beginning after it.
+        let kept = |i: usize| {
+            is_block(&inside[i])
+                || !(inside.get(i + 1).is_some_and(is_block) || i.checked_sub(1).is_some_and(|i| is_block(&inside[i])))
+        };
+        let kept: Vec<bool> = (0..inside.len()).map(kept).collect();
+        let mut inside: Vec<Piece> = inside.into_iter().zip(kept).filter(|p| p.1).map(|p| p.0).collect();
+        let is_solid = |p: &&Piece| match p {
+            Piece::Inline(i) => has_content(i),
+            Piece::Block(_) => true,
+        };
+        let ends = [inside.iter().find(is_solid), inside.iter().rev().find(is_solid)];
+        if ends.iter().all(|p| p.is_some_and(is_block)) {
+            let whole = Arc::new(s.around_blocks());
+            let kind = self.wrap(c, &whole, inside);
+            self.push_box(Arc::new(BoxNode { thin: true, ..BoxNode::new(c, &whole, kind) }), open, out);
+            return;
+        }
+        out.push(Piece::Inline(Item::Open { node: c, style: s.clone() }));
+        open.push((c, s.clone()));
+        for p in inside.drain(..) {
+            match p {
+                Piece::Block(b) => self.push_box(b, open, out),
+                p => out.push(p),
+            }
+        }
+        open.pop();
+        out.push(Piece::Inline(Item::Close { style: s.clone() }));
     }
 
     fn push_box(&self, b: Arc<BoxNode>, open: &[(NodeId, Arc<ComputedStyle>)], out: &mut Vec<Piece>) {
@@ -807,7 +853,7 @@ impl Builder<'_> {
         let mut run: Vec<Item> = Vec::new();
         let flush = |run: &mut Vec<Item>, blocks: &mut Vec<Arc<BoxNode>>| {
             let items = std::mem::take(run);
-            if items.iter().any(has_content) {
+            if items.iter().any(has_content) || holds_boxes(&items) {
                 blocks.push(self.anonymous(id, style, items));
             } else {
                 blocks.extend(
@@ -1048,6 +1094,12 @@ fn clip(mut b: BoxNode) -> BoxNode {
     s.clip = true;
     b.style = Arc::new(s);
     b
+}
+
+/// Whether an inline element has to be there because of boxes that refer to it.
+fn holds_boxes(items: &[Item]) -> bool {
+    items.iter().any(|i| matches!(i, Item::OutOfFlow(_)))
+        && items.iter().any(|i| matches!(i, Item::Open { style, .. } if style.is_lifted()))
 }
 
 fn has_content(i: &Item) -> bool {

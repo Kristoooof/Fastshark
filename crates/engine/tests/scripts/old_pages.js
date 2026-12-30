@@ -1,0 +1,13 @@
+const old = (html, rest) => { document.body.innerHTML = '<iframe style="width:400px;height:300px;border:0"></iframe>'; const d = document.body.firstChild.contentDocument; d.open(); d.write('<html><head><style>body{font:16px/24px monospace}</style></head><body>' + html + '</body></html>'); d.close(); return rest(d); };
+const box = (d, id) => { const e = id ? d.getElementById(id) : d.body, r = e.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(v => Math.round(v)).join(); };
+check('they say so', () => old('', d => d.compatMode));
+check('a text field', () => old('<input id=a style="width:100px;height:30px;padding:7px;border:1px solid"><textarea id=b style="width:100px;height:30px;padding:7px;border:1px solid"></textarea>', d => box(d, 'a').split(',').slice(2) + ' ' + box(d, 'b').split(',').slice(2)));
+check('a line with only a picture', () => old('<div id=a><img width=10 height=10></div>', d => box(d, 'a')));
+check('a line with only a picture in a link', () => old('<div id=a><a href=x><img width=10 height=10></a></div>', d => box(d, 'a')));
+check('a line with a picture and text', () => old('<div id=a><img width=10 height=10>x</div>', d => box(d, 'a').split(',')[3] >= 24));
+check('an empty line', () => old('<div id=a>x<br><br>x</div>', d => box(d, 'a')));
+check('the body fills the window', () => old('<div>x</div>', d => box(d) + ' ' + Math.round(d.documentElement.getBoundingClientRect().height)));
+check('with much in it', () => old('<div style="height:500px"></div>', d => box(d)));
+check('a height in per cent of nothing', () => old('<div><div id=a style="height:50%"></div></div>', d => box(d, 'a')));
+check('of a height', () => old('<div style="height:80px"><p style="margin:0"><b id=a style="display:block;height:50%"></b></p></div>', d => box(d, 'a')));
+check('a form', () => old('<form id=a>x</form><p id=b style="margin:0">y</p>', d => box(d, 'b')));
