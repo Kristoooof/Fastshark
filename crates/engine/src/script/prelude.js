@@ -7062,7 +7062,7 @@ const patternKit = () => {
   // Fills in from the base address what comes before the first part that is given.
   const complete = (init, isPattern) => {
     const r = {}, given = k => init[k] !== undefined, keep = v => isPattern ? escaped(v) : v; let base = null;
-    if (denies('baseURL')) {
+    if (given('baseURL')) {
       try { base = new URL(String(init.baseURL)); } catch (e) { wrong(`Invalid baseURL '${init.baseURL}'.`); }
       const missing = (...k) => !k.some(given);
       if (missing('protocol')) r.protocol = keep(base.protocol.slice(0, -1));
@@ -7074,8 +7074,8 @@ const patternKit = () => {
       if (missing('protocol', 'hostname', 'port', 'pathname', 'search', 'hash')) r.hash = keep(base.hash.slice(1));
     }
     for (const k of PARTS) if (given(k)) r[k] = String(init[k]);
-    if (denies('protocol')) r.protocol = r.protocol.replace(/:$/, ''); if (denies('search')) r.search = r.search.replace(/^\?/, ''); if (denies('hash')) r.hash = r.hash.replace(/^#/, '');
-    if (denies('pathname') && base && !(r.pathname[0] === '/' || isPattern && /^(\\\/|\{\/)/.test(r.pathname))) { const p = keep(base.pathname), at = p.lastIndexOf('/'); if (at >= 0) r.pathname = p.slice(0, at + 1) + r.pathname; }
+    if (given('protocol')) r.protocol = r.protocol.replace(/:$/, ''); if (given('search')) r.search = r.search.replace(/^\?/, ''); if (given('hash')) r.hash = r.hash.replace(/^#/, '');
+    if (given('pathname') && base && !(r.pathname[0] === '/' || isPattern && /^(\\\/|\{\/)/.test(r.pathname))) { const p = keep(base.pathname), at = p.lastIndexOf('/'); if (at >= 0) r.pathname = p.slice(0, at + 1) + r.pathname; }
     if (!isPattern) for (const k in r) if (given(k)) r[k] = ENCODE[k === 'pathname' && r.protocol && !(r.protocol in PORTS) ? 'opaque' : k](r[k]);
     return r;
   };
