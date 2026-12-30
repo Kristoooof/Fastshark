@@ -6794,7 +6794,7 @@ const streamKit = () => {
       if (picture !== null) { const ears = new Set(), from = { ...part('v', true), label: picture, ears, last: null, wishes: typeof video === 'object' ? video : {}, settings: () => { const [, x, y] = from.last || [0, w, h]; return { aspectRatio: x / y, frameRate: rate, height: y, width: x, resizeMode: 'none', ...screen ? { displaySurface: picture === 'Képernyő' ? 'monitor' : 'window', cursor: 'always', logicalSurface: true, deviceId: 'screen:0:0' } : { deviceId: id(places().find(d => d.label === picture)) || 'default' } }; }, listen(f) { ears.add(f); if (from.last) f(from.last); return () => ears.delete(f); } }; this_.from = from; l.push(new MediaStreamTrack(S, { kind: 'video', from })); } ok(new MediaStream(l));
     }, bad: name => { GRABS.delete(n); bad(no({ NotAllowedError: 'Permission denied', NotFoundError: 'Requested device not found', NotReadableError: 'Could not start video source' }[name], name)); }, picture: l => { const f = this_.from; if (!f) return; f.last = l; for (const e of [...f.ears]) e(l); }, ended: p => { for (const t of [...live[p ? 'v' : 'a']]) { t.stop(); $.task(() => dispatch(t, trust(new Event('ended')), true)); } } }); const this_ = { from: null };
   });
-  $.grabEvent = (n, kind, a, b, c) => { const g = GRABS.get(n); if (!g) return; if (kind === 'allowed') g.ok(a, b); else if (kind === 'refused') g.bad(a); else if (kind === 'place') g.place(a); else if (kind === 'picture') g.picture([a, b, c]); else g.ended(a); };
+  $.grabEvent = (n, kind, a, b, c) => { const g = GRABS.get(n); if (!g) return; if (kind === 'allowed') g.ok(a, b); else if (kind === 'refused') g.bad(a); else if (kind === 'place') g.place(a); else if (kind === 'key') { GRABS.delete(n); $.grabStop(n, true, true); g.key(a); } else if (kind === 'picture') g.picture([a, b, c]); else g.ended(a); };
   const MediaDeviceInfo = sealed('MediaDeviceInfo', 'deviceId kind label groupId'), InputDeviceInfo = sealed('InputDeviceInfo', '', MediaDeviceInfo); MediaDeviceInfo.prototype.toJSON = { toJSON() { const { deviceId, kind, label, groupId } = this; return { deviceId, kind, label, groupId }; } }.toJSON; InputDeviceInfo.prototype.getCapabilities = { getCapabilities() { return {}; } }.getCapabilities; delete window.MediaDeviceInfo; delete window.InputDeviceInfo;
   // Without a permission a page only learns that there is something.
   const places = () => { const l = $.grabDevices(), out = [], seen = new Set(); for (let i = 0; i < l.length; i += 3) { if (l[i] === 'geolocation') continue; const known = allowed || l[i + 2]; if (!known && seen.has(l[i])) continue; seen.add(l[i]); out.push(new (l[i] === 'audiooutput' ? MediaDeviceInfo : InputDeviceInfo)(S, { deviceId: known ? l[i + 1] : '', kind: l[i], label: l[i + 2], groupId: '' })); } return out; };
@@ -7032,6 +7032,81 @@ const cookieKit = () => {
   tagged(CookieChangeEvent); return { CookieChangeEvent, CookieStore, cookieStore: store };
 };
 if ($.secure && !$.worker) onDemand(cookieKit, ['CookieChangeEvent', 'CookieStore', 'cookieStore']);
+
+// ---- Passkeys ----
+
+const passKit = () => {
+  const Credential = sealed('Credential', 'id type'), PublicKeyCredential = sealed('PublicKeyCredential', 'rawId response authenticatorAttachment', Credential);
+  const AuthenticatorResponse = sealed('AuthenticatorResponse', 'clientDataJSON'), AuthenticatorAttestationResponse = sealed('AuthenticatorAttestationResponse', 'attestationObject', AuthenticatorResponse), AuthenticatorAssertionResponse = sealed('AuthenticatorAssertionResponse', 'authenticatorData signature userHandle', AuthenticatorResponse);
+  const no = (m, name) => new DOMException(m, name), DENIED = 'The operation either timed out or was not allowed. See: https://www.w3.org/TR/webauthn-2/#sctn-privacy-considerations-client.';
+  const to64 = b => $.toBase64(new Uint8Array(b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  // Objects with options: what is read, how, and what it is if it is missing. The place of a mistake is in the message.
+  const MUST = Symbol(), of = (name, all, from) => (o, at) => {
+    if (o === undefined || o === null) o = {}; else if (typeof o !== 'object' && typeof o !== 'function') throw new TypeError(`${at}The provided value is not of type '${name}'.`);
+    const out = from ? from(o, at) : {}; for (const k in all) { const [to, usual] = all[k], v = o[k], here = `${at}Failed to read the '${k}' property from '${name}': `; if (v !== undefined) out[k] = to(v, here); else if (usual === MUST) throw new TypeError(here + 'Required member is undefined.'); else if (usual !== undefined) out[k] = typeof usual === 'function' ? usual() : usual; } return out;
+  };
+  const text = v => String(v), yes = v => !!v, long = v => v | 0, time = v => v >>> 0, any = v => v, list = to => (v, at) => { if (v === null || typeof v !== 'object' || typeof v[Symbol.iterator] !== 'function') throw new TypeError(at + 'The provided value cannot be converted to a sequence.'); return Array.from(v, x => to(x, at)); };
+  const bytes = (v, at) => { if (!(v instanceof ArrayBuffer) && !ArrayBuffer.isView(v)) throw new TypeError(at + "The provided value is not of type '(ArrayBuffer or ArrayBufferView)'."); return (v instanceof ArrayBuffer ? new Uint8Array(v) : new Uint8Array(v.buffer, v.byteOffset, v.byteLength)).slice().buffer; };
+  const signal = (v, at) => { if (!(v instanceof AbortSignal)) throw new TypeError(at + "Failed to convert value to 'AbortSignal'."); return v; };
+  const mediation = (v, at) => { if (!['silent', 'optional', 'conditional', 'required'].includes(v = String(v))) throw new TypeError(`${at}The provided value '${v}' is not a valid enum value of type CredentialMediationRequirement.`); return v; };
+  const known = data => of('PublicKeyCredentialDescriptor' + (data === bytes ? '' : 'JSON'), { id: [data, MUST], transports: [list(text)], type: [text, MUST] });
+  const entity = of('PublicKeyCredentialEntity', { name: [text, MUST] }), chosen = of('AuthenticatorSelectionCriteria', { authenticatorAttachment: [text], requireResidentKey: [yes, false], residentKey: [text], userVerification: [text, 'preferred'] }), kinds = list(of('PublicKeyCredentialParameters', { alg: [long, MUST], type: [text, MUST] })), site = of('PublicKeyCredentialRpEntity', { id: [text] }, entity);
+  const none = () => [], making = (json, data, extensions) => of('PublicKeyCredentialCreationOptions' + json, { attestation: [text, 'none'], authenticatorSelection: [chosen], challenge: [data, MUST], excludeCredentials: [list(known(data)), none], extensions: [extensions], hints: [list(text), none], pubKeyCredParams: [kinds, MUST], rp: [site, MUST], timeout: [time], user: [of('PublicKeyCredentialUserEntity' + json, { displayName: [text, MUST], id: [data, MUST] }, entity), MUST] });
+  const asking = (json, data, extensions) => of('PublicKeyCredentialRequestOptions' + json, { allowCredentials: [list(known(data)), none], challenge: [data, MUST], extensions: [extensions], hints: [list(text), none], rpId: [text], timeout: [time], userVerification: [text, 'preferred'] });
+  const making_ = making('', bytes, any), asking_ = asking('', bytes, any);
+  const how = { mediation: [mediation, 'optional'] }, MAKE = of('CredentialCreationOptions', { federated: [any], ...how, password: [any], publicKey: [making_], signal: [signal] }), ASK = of('CredentialRequestOptions', { federated: [any], ...how, password: [any], publicKey: [asking_], signal: [signal] });
+  const WAYS = ['usb', 'nfc', 'ble', '', 'internal', 'hybrid', 'smart-card'], numbered = l => l.filter(k => k.type === 'public-key').flatMap(k => [k.id, (k.transports || []).reduce((n, t) => t && WAYS.includes(t) ? n | 1 << WAYS.indexOf(t) : n, 0)]), level = v => ({ discouraged: 0, required: 2 })[v] ?? 1;
+  let busy = false;
+  const ask = (what, o, domain, args) => new Promise((ok, bad) => {
+    if (busy) throw no('A request is already pending.', 'OperationError');
+    if (location.ancestorOrigins.some(x => x !== location.origin)) throw no(`The 'publickey-credentials-${what}' feature is not enabled in this document. Permissions Policy may be used to delegate Web Authentication capabilities to cross-origin child frames.`, 'NotAllowedError');
+    if (!$.keyMay(domain)) throw no('The relying party ID is not a registrable domain suffix of, nor equal to the current domain. Subsequently, an attempt to fetch the .well-known/webauthn resource of the claimed RP ID failed.', 'SecurityError');
+    const s = o.signal, end = () => { busy = false; if (s) s.removeEventListener('abort', stop); }, got = o.mediation === 'conditional' ? [] : $.grabKey(domain, ...args); let n = 0;
+    const stop = () => { end(); if (n) { $.grabStop(n, true, true); streams('GRABS').delete(n); } bad(s.reason); }; if (s) s.addEventListener('abort', stop);
+    // It would offer keys while the user writes a name. We have none to offer, so it waits, as others do then.
+    if (o.mediation === 'conditional') return;
+    if (!got) { end(); throw no(DENIED, 'NotAllowedError'); }
+    busy = true; n = got[0]; streams('GRABS').set(n, { key(l) { end(); ok(l); }, bad(name) { streams('GRABS').delete(n); end(); bad(name === 'InvalidStateError' ? no('The user attempted to register an authenticator that contains one of the credentials already registered with the relying party.', name) : name === 'NotSupportedError' ? no('None of the algorithms specified in `pubKeyCredParams` are supported by this device.', name) : no(DENIED, 'NotAllowedError')); } });
+  });
+  const result = (id, inside, response, extensions) => new PublicKeyCredential(S, { id: to64(id), type: 'public-key', rawId: id, response, authenticatorAttachment: inside ? 'platform' : 'cross-platform', extensions });
+  const container = new (sealed('CredentialsContainer', ''))(S, {}), before = o => { if (o.signal && o.signal.aborted) throw o.signal.reason; }, other = o => o.password !== undefined || o.federated !== undefined;
+  Object.assign(CredentialsContainer.prototype, {
+    async create(o = undefined) {
+      o = MAKE(o, "Failed to execute 'create' on 'CredentialsContainer': "); const k = o.publicKey; if (!k || other(o)) throw no("Only exactly one of 'password', 'federated', and 'publicKey' credential types are currently supported.", 'NotSupportedError'); before(o);
+      if (k.user.id.byteLength > 64) throw new TypeError('User handle exceeds 64 bytes.'); const l = k.pubKeyCredParams.filter(p => p.type === 'public-key').map(p => p.alg); if (k.pubKeyCredParams.length && !l.length) throw no('Required parameters missing in `options.publicKey`.', 'NotSupportedError');
+      const c = k.authenticatorSelection || { requireResidentKey: false }, kept = { discouraged: 0, preferred: 1, required: 2 }[c.residentKey] ?? (c.requireResidentKey ? 2 : 0), domain = k.rp.id ?? location.hostname;
+      const [id, client, data, , , ways, inside, resident] = await ask('create', o, domain, [k.challenge, k.timeout ?? 3e5, { platform: 1, 'cross-platform': 2 }[c.authenticatorAttachment] ?? 0, level(c.userVerification), numbered(k.excludeCredentials), k.rp.name, k.user.id, k.user.name, k.user.displayName, l.length ? l : [-7, -257], kept]);
+      const [alg, key] = $.keyPublic(data) || [0, null]; return result(id, inside, new AuthenticatorAttestationResponse(S, { clientDataJSON: client, attestationObject: $.keyAttested(data), data, ways, alg, key }), k.extensions && k.extensions.credProps ? { credProps: resident === null ? {} : { rk: resident } } : {});
+    },
+    async get(o = undefined) {
+      o = ASK(o, "Failed to execute 'get' on 'CredentialsContainer': "); const k = o.publicKey; if (!k && !other(o)) throw no('No credential type was specified in the request.', 'NotSupportedError'); before(o); if (!k) return null;
+      const [id, client, authenticatorData, signature, userHandle, , inside] = await ask('get', o, k.rpId ?? location.hostname, [k.challenge, k.timeout ?? 3e5, 0, level(k.userVerification), numbered(k.allowCredentials)]);
+      return result(id, inside, new AuthenticatorAssertionResponse(S, { clientDataJSON: client, authenticatorData, signature, userHandle }), {});
+    },
+    async store(c) { if (!arguments.length) throw new TypeError("Failed to execute 'store' on 'CredentialsContainer': 1 argument required, but only 0 present."); if (!(c instanceof Credential)) throw new TypeError("Failed to execute 'store' on 'CredentialsContainer': parameter 1 is not of type 'Credential'."); throw no('Store operation not permitted for PublicKey credentials.', 'NotSupportedError'); },
+    async preventSilentAccess() {},
+  });
+  Object.assign(AuthenticatorAttestationResponse.prototype, { getAuthenticatorData() { return this[S].data; }, getPublicKey() { return this[S].key; }, getPublicKeyAlgorithm() { return this[S].alg; }, getTransports() { return [...this[S].ways]; } });
+  Object.assign(PublicKeyCredential.prototype, {
+    getClientExtensionResults() { return structuredClone(this[S].extensions); },
+    toJSON() {
+      const r = this.response, made = r instanceof AuthenticatorAttestationResponse, response = { clientDataJSON: to64(r.clientDataJSON) }, out = { authenticatorAttachment: this.authenticatorAttachment, clientExtensionResults: this.getClientExtensionResults(), id: this.id, rawId: this.id, response, type: this.type };
+      if (made) { Object.assign(response, { attestationObject: to64(r.attestationObject), authenticatorData: to64(r.getAuthenticatorData()), publicKeyAlgorithm: r.getPublicKeyAlgorithm(), transports: r.getTransports() }); if (r.getPublicKey()) response.publicKey = to64(r.getPublicKey()); } else { Object.assign(response, { authenticatorData: to64(r.authenticatorData), signature: to64(r.signature) }); if (r.userHandle) response.userHandle = to64(r.userHandle); } return out;
+    },
+  });
+  // Texts instead of bytes, as servers send them.
+  const from64 = name => v => { v = String(v); if (!/^[\w-]*$/.test(v) || v.length % 4 === 1) throw name; return Uint8Array.from(atob(v.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0)).buffer; };
+  const NOTHING = {}, extensions = e => ({ ...e, enforceCredentialProtectionPolicy: !!Object(e).enforceCredentialProtectionPolicy });
+  const parsed = (own, make) => { const f = { [own](o) { const at = `Failed to execute '${own}' on 'PublicKeyCredential': `; if (!arguments.length) throw new TypeError(at + '1 argument required, but only 0 present.'); try { return make(o, at); } catch (x) { if (x !== NOTHING) throw x; for (const k of ['challenge', 'user', 'excludeCredentials', 'allowCredentials']) { const v = Object(o)[k], bad = v => { try { from64(NOTHING)(v); } catch { return true; } }; if (k === 'challenge' && bad(v)) throw no(`${at}'challenge' contains invalid base64url data`, 'EncodingError'); if (k === 'user' && v && bad(v.id)) throw no(`${at}'user' contains PublicKeyCredentialUserEntityJSON with invalid base64url data in 'id'`, 'EncodingError'); if (Array.isArray(v) && v.some(d => bad(d.id))) throw no(`${at}'${k}' contains PublicKeyCredentialDescriptorJSON with invalid base64url data in 'id'`, 'EncodingError'); } throw no(at + 'invalid base64url data', 'EncodingError'); } } }[own]; return f; };
+  const kept = () => $.keyKept();
+  Object.assign(PublicKeyCredential, {
+    async getClientCapabilities() { const here = kept(); return { conditionalCreate: false, conditionalGet: false, 'extension:credProps': true, passkeyPlatformAuthenticator: here, relatedOrigins: false, signalAllAcceptedCredentials: false, signalCurrentUserDetails: false, signalUnknownCredential: false, userVerifyingPlatformAuthenticator: here }; },
+    async isConditionalMediationAvailable() { return false; }, async isUserVerifyingPlatformAuthenticatorAvailable() { return kept(); },
+    parseCreationOptionsFromJSON: parsed('parseCreationOptionsFromJSON', making('JSON', from64(NOTHING), extensions)), parseRequestOptionsFromJSON: parsed('parseRequestOptionsFromJSON', asking('JSON', from64(NOTHING), extensions)),
+  });
+  return { Credential, PublicKeyCredential, AuthenticatorResponse, AuthenticatorAttestationResponse, AuthenticatorAssertionResponse, CredentialsContainer, container };
+};
+if ($.secure && !$.worker) { const keys = onDemand(passKit, ['Credential', 'PublicKeyCredential', 'AuthenticatorResponse', 'AuthenticatorAttestationResponse', 'AuthenticatorAssertionResponse', 'CredentialsContainer']); getters(Navigator.prototype, { credentials: () => keys('container') }); }
 
 // ---- Values of styles as objects ----
 

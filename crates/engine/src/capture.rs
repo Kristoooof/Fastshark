@@ -1,7 +1,9 @@
-//! Microphones, cameras, the screen, and where the computer is. A page only gets what the user has
-//! allowed, and somebody else opens the devices.
+//! Microphones, cameras, the screen, passkeys, and where the computer is. A
+//! page only gets what the user has allowed, and somebody else opens the
+//! devices.
 
 use crate::media::sound::Frame;
+use crate::passkey::{Proof, Wish};
 use std::sync::{Arc, OnceLock};
 use url::Url;
 
@@ -51,6 +53,7 @@ pub struct Wanted {
     pub picture: Option<Eye>,
     /// Where the computer is, and whether that has to be exact.
     pub place: Option<bool>,
+    pub key: Option<Box<Wish>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +63,10 @@ pub enum Why {
     Missing,
     /// Another program has it, or it is broken.
     Busy,
+    /// Such a passkey is there already.
+    Known,
+    /// No device can do that.
+    Unable,
 }
 
 pub enum Event {
@@ -72,6 +79,7 @@ pub enum Event {
     /// Latitude, longitude, how exact that is, height, how exact that is,
     /// direction and speed, with commas; nothing where it is not known.
     Place(String),
+    Key(Box<Proof>),
     /// Left and right, 48000 times a second.
     Sound(Vec<Frame>),
     /// Brightness and both colours one after the other, as in `Planes`.
@@ -91,6 +99,9 @@ pub trait Open: Send {
 pub type Opener = dyn Fn(&Url, Wanted, Tell) -> Option<Box<dyn Open>> + Send + Sync;
 /// The names are empty as long as the page was not allowed to use any.
 pub type Lister = dyn Fn(&Url) -> Vec<Device> + Send + Sync;
+pub type Keeps = dyn Fn(&Url) -> bool + Send + Sync;
 
 pub static HOST: OnceLock<Box<Opener>> = OnceLock::new();
 pub static DEVICES: OnceLock<Box<Lister>> = OnceLock::new();
+/// Whether the computer itself can keep passkeys and knows its user.
+pub static KEEPS: OnceLock<Box<Keeps>> = OnceLock::new();

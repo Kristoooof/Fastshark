@@ -17,6 +17,7 @@ mod gpu;
 mod headless;
 mod history;
 mod internal;
+mod keys;
 mod menu;
 mod os;
 mod pads;

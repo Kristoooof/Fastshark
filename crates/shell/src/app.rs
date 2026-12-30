@@ -14,6 +14,7 @@ use crate::sites::{self, Screen, Settings, Site, Sites, What};
 use crate::small::{self, SmallWindow};
 use crate::tab::{Arrived, Asked, Dialog, Tab, kinds};
 use fastshark_engine::capture::{self, Why};
+use fastshark_engine::certificate::Certificate;
 use fastshark_engine::css::color::Color;
 use fastshark_engine::downloads::Download;
 use fastshark_engine::paint::{Canvas, Parts, Rect};
@@ -627,6 +628,7 @@ impl App {
         if let Some(old) = tab.site.replace(new.clone()).filter(|old| !Arc::ptr_eq(old, &new)) {
             old.send(ToSite::Close { tab: id });
         }
+        tab.written = document.status == 0;
         let asks = (document.status == 401).then(|| self.engine.net.logins.take_question(&document.url)).flatten();
         let login = asks.map(|realm| login_dialog(&document.url, &realm));
         let entry = &mut tab.history[tab.position];
@@ -1064,6 +1066,14 @@ impl App {
             return other.into_iter().for_each(|s| s.refuse(id, Why::Denied));
         };
         let origin = sites::origin(page);
+        if let Some(key) = wish.key {
+            // Only for the address that the user sees: a frame in the page may
+            // be from somebody else.
+            if t.url().map(sites::origin).as_ref() != Some(&origin) || t.dialog.is_some() {
+                return site.refuse(id, Why::Denied);
+            }
+            return site.use_key(id, page, key, self.handle());
+        }
         let is_screen = wish.picture.as_ref().is_some_and(|p| p.screen);
         // For the screen it is a question each time.
         if !is_screen && kinds(&wish).into_iter().all(|k| site.is_allowed(&origin, k)) {
@@ -1248,17 +1258,21 @@ impl App {
         self.tabs.iter().filter(|t| t.loading.is_none()).filter_map(|t| t.refresh.as_ref().map(|r| r.0)).min()
     }
 
+    /// The number that Windows has for our window.
+    fn handle(&self) -> isize {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        match self.window.as_ref().and_then(|(w, _)| Some(w.window_handle().ok()?.as_raw())) {
+            Some(RawWindowHandle::Win32(w)) => w.hwnd.get(),
+            _ => 0,
+        }
+    }
+
     /// Lets the user choose files for a page, without waiting for that here.
     fn choose(&mut self, page: (u64, u64), accept: String, many: bool) {
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
         if std::mem::replace(&mut self.choosing, true) {
             return self.give(page, Vec::new());
         }
-        let handle = self.window.as_ref().and_then(|(w, _)| Some(w.window_handle().ok()?.as_raw()));
-        let window = match handle {
-            Some(RawWindowHandle::Win32(w)) => w.hwnd.get(),
-            _ => 0,
-        };
+        let window = self.handle();
         let proxy = self.proxy.clone();
         let work = move || {
             let files = picker::choose(&accept, many, window);
@@ -1307,6 +1321,30 @@ impl App {
 
     // ---- Page view ----
 
+    /// Whether nobody else can read what goes to the site that is shown.
+    fn sealed(&self) -> Option<bool> {
+        let t = &self.tabs[self.active];
+        let u = t.url().filter(|_| !t.written)?;
+        match u.scheme() {
+            "https" => Some(true),
+            "http" if !matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Tells who the site is, as far as that is known.
+    fn show_seal(&mut self) {
+        let (Some(good), Some(url)) = (self.sealed(), self.tab().url().cloned()) else { return };
+        if self.tab().dialog.is_some() {
+            return;
+        }
+        let kept = self.engine.net.certificate(&url);
+        let text = seal_text(&url, good, kept.as_ref());
+        let field = TextField::default();
+        self.tab().dialog = Some(Dialog { id: 0, kind: DialogKind::Alert, text, field, login: None, grab: None });
+        self.look_again();
+    }
+
     fn overlays(&self) -> Overlays {
         let t = &self.tabs[self.active];
         let dialog = match &t.dialog {
@@ -1317,6 +1355,7 @@ impl App {
             find: self.find.is_some(),
             notice: self.notice.is_some(),
             suggested: if self.address.focused { self.suggested.1.len() } else { 0 },
+            seal: self.sealed().is_some(),
             dialog,
             choices: t.dialog.as_ref().and_then(|d| d.grab.as_ref()).map_or(0, |g| g.choices.0.len()),
             trouble: t.crashed,
@@ -1530,6 +1569,7 @@ impl App {
             across: if tab.crashed { (0.0, 0.0) } else { tab.look.across },
             link: self.frames.look(tab.id).unwrap_or(&tab.look).link.as_deref().filter(|_| self.hover == Hit::Page),
             bookmarked: tab.url().is_some_and(|u| self.profile.is_bookmarked(u)),
+            sealed: self.sealed(),
             find: self.find.as_ref().map(|f| {
                 let (current, count) = tab.look.found;
                 chrome::Find { field: &f.field, current: current.min(count.saturating_sub(1)), count }
@@ -1553,6 +1593,10 @@ impl App {
         let from = tab.url().and_then(|u| u.host_str()).unwrap_or_default();
         let question = match tab.dialog.as_ref().and_then(|d| d.grab.as_ref()) {
             Some(_) => "A Fastshark kérdezi".to_string(),
+            // Those of pages have a number.
+            _ if tab.dialog.as_ref().is_some_and(|d| d.id == 0 && d.kind == DialogKind::Alert) => {
+                "A kapcsolat adatai".to_string()
+            }
             None => format!("{} üzenete", if from.is_empty() { "Az oldal" } else { from }),
         };
         let stuck = self.stuck().map(|_| chrome::Dialog {
@@ -1722,6 +1766,7 @@ impl App {
             (MouseButton::Left, Hit::FindNext) => self.find_step(1),
             (MouseButton::Left, Hit::FindClose) => self.close_find(),
             (MouseButton::Left, Hit::Bookmark) => self.toggle_bookmark(),
+            (MouseButton::Left, Hit::Seal) => self.show_seal(),
             (MouseButton::Left, Hit::CloseNotice) => self.notice = None,
             (MouseButton::Left, Hit::Notice) => {
                 if let Some(Notice::Download(_)) = self.notice.take() {
@@ -1800,7 +1845,7 @@ impl App {
     /// The place in the address under the mouse.
     fn address_place(&self) -> usize {
         let Some(chrome) = self.chrome() else { return self.address.text.len() };
-        chrome.address_at(&self.engine.fonts, &self.address, self.mouse.x as i32)
+        chrome.address_at(&self.engine.fonts, &self.address, self.sealed().is_some(), self.mouse.x as i32)
     }
 
     /// Puts a tab where the mouse is.
@@ -2582,6 +2627,25 @@ impl ApplicationHandler<Event> for App {
             _ => {}
         }
     }
+}
+
+fn seal_text(url: &Url, good: bool, c: Option<&Certificate>) -> String {
+    let host = url.host_str().unwrap_or_default();
+    if !good {
+        return format!(
+            "{host}\nA kapcsolat nem titkosított: amit itt beírsz, azt más is elolvashatja vagy átírhatja. Jelszót és \
+             bankkártyaszámot ne adj meg."
+        );
+    }
+    let Some(c) = c else {
+        return format!(
+            "{host}\nA kapcsolat titkosított. Az oldal a gépen tárolt másolatból jött; a részletekhez töltsd újra."
+        );
+    };
+    let day = |d: (u16, u8, u8)| format!("{}. {:02}. {:02}.", d.0, d.1, d.2);
+    let owner = c.owner.as_ref().map_or(String::new(), |o| format!("Tulajdonos: {o}\n"));
+    let (from, until) = (day(c.from), day(c.until));
+    format!("{host}\nA kapcsolat titkosított.\n{owner}Igazolta: {}\nÉrvényes: {from} – {until}", c.issuer)
 }
 
 /// Asks for a name and a password, and says who wants to have them.

@@ -1,6 +1,7 @@
 //! Fetching: HTTP(S), local files and `data:` URLs.
 
 use crate::cache::{Cache, Entry, policy};
+use crate::certificate::Certificate;
 use crate::cookies::{Jar, Origin, partition};
 use crate::downloads::{Download, Downloads, file_name};
 use crate::media::file::Piece;
@@ -183,6 +184,8 @@ pub struct Net {
     pub requests: AtomicU64,
     pub bytes: AtomicU64,
     permissions: Mutex<std::collections::HashMap<String, Permission>>,
+    /// What the servers of pages have shown, by host and port.
+    certificates: Mutex<std::collections::HashMap<(String, u16), Certificate>>,
 }
 
 /// What arrives for a request of a script, one after the other.
@@ -718,7 +721,24 @@ impl Net {
             set("cache-control", "max-age=0");
         }
         // Timers are created with the request, so that has to happen inside.
-        t.runtime.block_on(async { request.headers(headers).send().await }).map_err(|e| explain(&e))
+        let answer = t.runtime.block_on(async { request.headers(headers).send().await }).map_err(|e| explain(&e))?;
+        if r.kind == Kind::Document
+            && let Some(seen) = answer.extensions().get::<reqwest::tls::TlsInfo>()
+            && let Some(c) = seen.peer_certificate().and_then(Certificate::read)
+            && let Some(at) = server_of(url)
+        {
+            let mut all = self.certificates.lock().unwrap_or_else(PoisonError::into_inner);
+            if all.len() >= 200 {
+                all.clear();
+            }
+            all.insert(at, c);
+        }
+        Ok(answer)
+    }
+
+    /// Who the server of a page is, if it was asked since the start.
+    pub fn certificate(&self, page: &Url) -> Option<Certificate> {
+        self.certificates.lock().unwrap_or_else(PoisonError::into_inner).get(&server_of(page)?).cloned()
     }
 }
 
@@ -1277,6 +1297,10 @@ impl Net {
     }
 }
 
+fn server_of(url: &Url) -> Option<(String, u16)> {
+    Some((url.host_str()?.into(), url.port_or_known_default()?))
+}
+
 fn header_text(v: &HeaderValue) -> String {
     String::from_utf8_lossy(v.as_bytes()).into_owned()
 }
@@ -1354,6 +1378,7 @@ fn start() -> Result<Transport, String> {
         // As everybody writes them; not all servers take them otherwise.
         .http1_title_case_headers()
         .connect_timeout(Duration::from_secs(15))
+        .tls_info(true)
         .read_timeout(Duration::from_secs(45))
         // Some sites send tens of kilobytes about what their page may do.
         .http2_max_header_list_size(256 << 10)

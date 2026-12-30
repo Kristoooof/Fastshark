@@ -149,6 +149,8 @@ impl Client {
             Held::Refused(w) => capture::Event::Refused(match w {
                 0 => Why::Denied,
                 1 => Why::Missing,
+                3 => Why::Known,
+                4 => Why::Unable,
                 _ => Why::Busy,
             }),
             Held::Sound(b) => {
@@ -159,6 +161,7 @@ impl Client {
             Held::Picture(w, h, b) => capture::Event::Picture(w, h, b.0),
             Held::Ended(picture) => capture::Event::Ended(picture),
             Held::Place(p) => capture::Event::Place(p),
+            Held::Key(p) => capture::Event::Key(p),
         });
     }
 
@@ -800,6 +803,9 @@ pub fn main() -> ExitCode {
         line.send(&ToBrowser::Grab { id, action: Some(Hold::Open(page.clone(), wish)) });
         Some(Box::new(Taken { client: line.clone(), id }))
     }));
+    let line = client.clone();
+    let _ = capture::KEEPS
+        .set(Box::new(move |page| matches!(line.call(Call::Keeps { page: page.clone() }), Answer::Number(1))));
     let line = client.clone();
     let _ = capture::DEVICES.set(Box::new(move |page| {
         let Answer::Devices(all) = line.call(Call::Devices { page: page.clone() }) else { return Vec::new() };

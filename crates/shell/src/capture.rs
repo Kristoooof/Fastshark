@@ -39,9 +39,12 @@ pub trait Camera {
 }
 
 /// What a site uses. Dropping it closes all.
+#[derive(Default)]
 pub struct Running {
     sound: Option<Sender<()>>,
     picture: Option<Arc<AtomicBool>>,
+    /// A question about a passkey, which ends with this.
+    pub key: Option<crate::keys::Question>,
 }
 
 impl Running {
@@ -103,7 +106,7 @@ fn number(name: &str) -> String {
 
 /// Opens what the site wants. It hears of it when that is done.
 pub fn open(site: &Weak<Site>, id: u64, wish: Wanted) -> Running {
-    let mut running = Running { sound: None, picture: None };
+    let mut running = Running::default();
     let (told, answers) = channel::<Result<(bool, String), Why>>();
     let count = usize::from(wish.sound.is_some()) + usize::from(wish.picture.is_some());
     if let Some(ear) = wish.sound {
@@ -365,6 +368,6 @@ impl Site {
 
     /// Whether it hears or sees something at the moment.
     pub fn is_watching(&self) -> bool {
-        !self.holds().is_empty()
+        self.holds().values().any(|h| h.key.is_none())
     }
 }

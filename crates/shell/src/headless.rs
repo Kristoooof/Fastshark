@@ -39,6 +39,7 @@ impl Options {
 
 struct Tab {
     id: u64,
+    url: Url,
     site: Arc<Site>,
     look: Look,
 }
@@ -100,7 +101,7 @@ impl Browser {
             opener: None,
         };
         self.sites.open(&site, open);
-        let mut tab = Tab { id, site, look: Look::default() };
+        let mut tab = Tab { id, url: address.clone(), site, look: Look::default() };
         self.wait(&mut tab, o, &address)?;
         Ok(tab)
     }
@@ -139,7 +140,7 @@ impl Browser {
                 }
                 ToBrowser::Look { tab: id, look, .. } if id == tab.id => tab.look = look,
                 ToBrowser::Event { tab, doc, event } => drop(self.frames.event(e.site, tab, doc, event)),
-                ToBrowser::Grab { id, action: Some(Hold::Open(page, wish)) } => grab(&tab.site, id, &page, wish),
+                ToBrowser::Grab { id, action: Some(Hold::Open(page, wish)) } => grab(tab, id, &page, wish),
                 _ => {}
             },
         }
@@ -172,7 +173,7 @@ impl Browser {
                 What::Gone if e.site == tab.site.id => return Err("az oldal folyamata összeomlott".into()),
                 What::Message(m, _ticket) if e.site == tab.site.id => match *m {
                     ToBrowser::Grab { id, action: Some(Hold::Open(page, wish)) } => {
-                        grab(&tab.site, id, &page, wish);
+                        grab(tab, id, &page, wish);
                         continue;
                     }
                     m => m,
@@ -307,6 +308,17 @@ fn serve() -> std::io::Result<u16> {
                 b.ontrack = e => { v.srcObject = e.streams[0]; v.play() };\
                 await a.setLocalDescription(); await b.setRemoteDescription(a.localDescription); await b.setLocalDescription();\
                 await a.setRemoteDescription(b.localDescription) })()</script>";
+            let keys = format!(
+                "<!doctype html><title>x</title><script>(async () => {{ const c = navigator.credentials, b = new Uint8Array(9), \
+                 fails = f => f().then(() => 'jó', e => e.name), user = {{ id: b, name: 'n', displayName: 'n' }}, rp = {{ name: 'r' }}, \
+                 pubKeyCredParams = [{{ type: 'public-key', alg: -7 }}]; if (parent !== window) return parent.postMessage(\
+                 await fails(() => c.get({{ publicKey: {{ challenge: b, rpId: 'localhost' }} }})), '*'); \
+                 const k = await c.create({{ publicKey: {{ rp, user, pubKeyCredParams, challenge: b }} }}), \
+                 a = await c.get({{ publicKey: {{ challenge: b }} }}), other = await fails(() => c.get({{ publicKey: {{ challenge: b, \
+                 rpId: 'example.com' }} }})); onmessage = e => document.title = `vége: ${{a.id === k.id}} ${{other}} ${{e.data}}`; \
+                 const f = document.createElement('iframe'); f.src = 'http://127.0.0.1:{port}/kulcs'; \
+                 document.documentElement.append(f) }})()</script>"
+            );
             let kind = if path == "/kisegito.js" { "text/javascript" } else { "text/html" };
             let body = match path {
                 "/beallit" => register,
@@ -315,6 +327,7 @@ fn serve() -> std::io::Result<u16> {
                 "/benn" => inside,
                 "/suti" => cookie,
                 "/hivas" => call,
+                "/kulcs" => &keys,
                 _ => body,
             };
             let _ = write!(
@@ -361,9 +374,14 @@ fn frames_test(b: &mut Browser, o: &Options, port: u16, check: &mut impl FnMut(&
 }
 
 /// Nobody is there to ask.
-fn grab(site: &Arc<Site>, id: u64, page: &Url, wish: capture::Wanted) {
+fn grab(tab: &Tab, id: u64, page: &Url, wish: capture::Wanted) {
+    let site = &tab.site;
     if !crate::capture::pretends() {
         return site.refuse(id, Why::Denied);
+    }
+    if let Some(key) = wish.key {
+        let is_shown = crate::sites::origin(&tab.url) == crate::sites::origin(page);
+        return if is_shown { site.use_key(id, page, key, 0) } else { site.refuse(id, Why::Denied) };
     }
     for kind in crate::tab::kinds(&wish) {
         site.allow(&crate::sites::origin(page), kind);
@@ -408,6 +426,20 @@ fn calls_test(b: &mut Browser, o: &Options, port: u16, check: &mut impl FnMut(&s
         b.handle(e, &mut tab);
     }
     check("hívás két végpont között, próbakamerával, hanggal és üzenettel", tab.look.title == "vége: szia 64x64");
+    Ok(())
+}
+
+/// A page makes a passkey and signs in with it; one in a frame must not.
+fn keys_test(b: &mut Browser, o: &Options, port: u16, check: &mut impl FnMut(&str, bool)) -> Result<(), String> {
+    let url = Url::parse(&format!("http://localhost:{port}/kulcs")).map_err(|e| e.to_string())?;
+    let mut tab = b.open(&url, o)?;
+    let end = Instant::now() + Duration::from_secs(20);
+    while !tab.look.title.starts_with("vége") && Instant::now() < end {
+        let Ok(e) = b.events.recv_timeout(Duration::from_millis(100)) else { continue };
+        b.handle(e, &mut tab);
+    }
+    let good = tab.look.title == "vége: true SecurityError NotAllowedError";
+    check("belépés jelkulccsal; más webhely nevében és idegen keretből nem lehet", good);
     Ok(())
 }
 
@@ -507,6 +539,7 @@ pub fn self_test(engine: Engine, o: &Options) -> Result<(), String> {
     crate::film::try_out(&mut check).lines().for_each(|l| println!("[--]   {l}"));
     // It ends the process of the first page.
     calls_test(&mut b, o, port, &mut check)?;
+    keys_test(&mut b, o, port, &mut check)?;
     services_test(&mut b, o, port, &mut check)?;
     if failed == 0 { Ok(()) } else { Err(format!("{failed} próba nem sikerült")) }
 }

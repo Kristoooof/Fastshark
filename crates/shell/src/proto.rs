@@ -11,6 +11,7 @@ use crate::wire::Blob;
 use fastshark_engine::capture::{Ear, Eye, Wanted as Devices};
 use fastshark_engine::net::{Answered, CacheMode, Credentials, Manner, Post, Redirect, ReferrerPolicy};
 use fastshark_engine::pads::Pad;
+use fastshark_engine::passkey::{Known, New, Proof, Wish as KeyWish};
 use fastshark_engine::script::frames::{Address, Around, Limits, Opener};
 use fastshark_engine::script::storage::{StoreAnswer, StoreCall};
 use fastshark_engine::script::{DialogKind, History, MouseKind, Past, Saved, Small};
@@ -196,7 +197,11 @@ wire!(
         Stop(p),
     }
 );
-wire!(struct Devices { sound, picture, place });
+wire!(struct Devices { sound, picture, place, key });
+wire!(struct Known { id, ways });
+wire!(struct New { site, user, name, shown, kinds, kept });
+wire!(struct KeyWish { domain, challenge, patience, place, sure, known, new });
+wire!(struct Proof { id, client, data, signature, user, ways, kept });
 wire!(struct Eye { device, screen, width, height, rate });
 wire!(struct Ear { device, no_echo, no_noise, even });
 
@@ -209,6 +214,7 @@ pub enum Held {
     Picture(u32, u32, Blob),
     Ended(bool),
     Place(String),
+    Key(Box<Proof>),
 }
 wire!(
     enum Held {
@@ -218,6 +224,7 @@ wire!(
         Picture(w, h, b),
         Ended(p),
         Place(p),
+        Key(p),
     }
 );
 
@@ -932,6 +939,10 @@ pub enum Call {
     Devices {
         page: Url,
     },
+    /// Whether the computer can keep passkeys.
+    Keeps {
+        page: Url,
+    },
     /// Pictures, styles, fonts and scripts.
     Get {
         url: Url,
@@ -978,7 +989,7 @@ pub enum Call {
 wire!(enum Call {
     Get { url, kind, page, reload }, Fetch { url, method, headers, body, credentials, cors, page, manner },
     Cookies { page }, SetCookie { page, text }, Store { tab, call }, File { origin, job },
-    Part { url, page, from, length }, Devices { page },
+    Part { url, page, from, length }, Devices { page }, Keeps { page },
 });
 
 /// The kinds a page may ask for; documents are up to the browser.

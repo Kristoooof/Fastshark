@@ -1,11 +1,12 @@
-//! `getUserMedia` for scripts.
+//! `getUserMedia` and passkeys for scripts.
 
-use super::host::buffer;
+use super::host::{buffer, bytes_of};
 use super::nodes::{arg_text, text_value};
 use super::worker::next_id;
 use super::{Msg, hook, world};
-use crate::capture::{DEVICES, Ear, Event, Eye, HOST, Kind, Open, Wanted, Why};
+use crate::capture::{DEVICES, Ear, Event, Eye, HOST, KEEPS, Kind, Open, Wanted, Why};
 use crate::media::graph::Cable;
+use crate::passkey::{self, INSIDE, Known, New, WAYS, Wish};
 use crate::rtc::sound::RATE;
 use fastshark_js::object::{Native, Res};
 use fastshark_js::value::Value;
@@ -46,13 +47,69 @@ fn open(vm: &mut Vm, c: Call) -> Res {
             rate: number(vm, c, 5).clamp(1.0, 60.0) as u32,
         })
     };
-    begin(vm, Wanted { sound, picture, place: None })
+    begin(vm, Wanted { sound, picture, place: None, key: None })
 }
 
 /// `(whether it has to be exact)`: the place of the computer, again and again.
 fn place(vm: &mut Vm, c: Call) -> Res {
     let exact = vm.arg(c, 0).truthy();
-    begin(vm, Wanted { sound: None, picture: None, place: Some(exact) })
+    begin(vm, Wanted { sound: None, picture: None, place: Some(exact), key: None })
+}
+
+/// Whether the page may use passkeys of this domain.
+fn key_may(vm: &mut Vm, c: Call) -> Res {
+    let domain = arg_text(vm, c, 0)?;
+    Ok(Value::Bool(passkey::belongs(&world(vm).url, &domain)))
+}
+
+fn key_kept(vm: &mut Vm, _: Call) -> Res {
+    let url = world(vm).url.clone();
+    Ok(Value::Bool(KEEPS.get().is_some_and(|k| k(&url))))
+}
+
+/// `(domain, challenge, milliseconds, where, how sure, numbers and ways of
+/// known keys)`, and for a new one `(name of the site, number and names of the
+/// user, kinds, whether it is found without its number)`.
+fn key(vm: &mut Vm, c: Call) -> Res {
+    let bytes = |vm: &Vm, i| bytes_of(vm, &vm.arg(c, i)).unwrap_or_default();
+    let list = |vm: &Vm, i| {
+        let v = vm.arg(c, i);
+        vm.array_items(&v)
+    };
+    let int = |v: &Value| if let Value::Num(n) = v { *n } else { 0.0 };
+    let known = list(vm, 5);
+    let known = known.as_chunks::<2>().0.iter();
+    let known = known.map(|[id, w]| Known { id: bytes_of(vm, id).unwrap_or_default(), ways: int(w) as u32 }).collect();
+    let new = if vm.arg(c, 6).is_nullish() {
+        None
+    } else {
+        Some(New {
+            site: arg_text(vm, c, 6)?,
+            user: bytes(vm, 7),
+            name: arg_text(vm, c, 8)?,
+            shown: arg_text(vm, c, 9)?,
+            kinds: list(vm, 10).iter().map(|v| int(v) as i32).collect(),
+            kept: number(vm, c, 11) as u8,
+        })
+    };
+    let wish = Wish {
+        domain: arg_text(vm, c, 0)?,
+        challenge: bytes(vm, 1),
+        patience: number(vm, c, 2).clamp(0.0, 3.6e6) as u32,
+        place: number(vm, c, 3) as u8,
+        sure: number(vm, c, 4) as u8,
+        known,
+        new,
+    };
+    begin(vm, Wanted { sound: None, picture: None, place: None, key: Some(Box::new(wish)) })
+}
+
+/// What [`passkey::public`] says about the data of a new key.
+fn key_public(vm: &mut Vm, c: Call) -> Res {
+    let found = bytes_of(vm, &vm.arg(c, 0)).and_then(|b| passkey::public(&b));
+    let Some((kind, key)) = found else { return Ok(Value::Null) };
+    let key = key.map_or(Value::Null, |k| buffer(vm, k));
+    Ok(Value::Obj(vm.new_array(vec![Value::Num(kind.into()), key])))
 }
 
 fn begin(vm: &mut Vm, wanted: Wanted) -> Res {
@@ -127,6 +184,8 @@ pub(super) fn happened(vm: &mut Vm, id: u64, e: Event) {
                     Why::Denied => "NotAllowedError",
                     Why::Missing => "NotFoundError",
                     Why::Busy => "NotReadableError",
+                    Why::Known => "InvalidStateError",
+                    Why::Unable => "NotSupportedError",
                 };
                 ("refused", vec![text_value(why)])
             }
@@ -134,6 +193,21 @@ pub(super) fn happened(vm: &mut Vm, id: u64, e: Event) {
                 ("picture", vec![buffer(vm, data), Value::Num(w.into()), Value::Num(h.into())])
             }
             Event::Place(p) => ("place", vec![text_value(&p)]),
+            Event::Key(p) => {
+                let ways = WAYS.iter().enumerate().filter(|(i, w)| p.ways >> i & 1 == 1 && !w.is_empty());
+                let ways = ways.map(|(_, w)| text_value(w)).collect();
+                let all = vec![
+                    buffer(vm, p.id),
+                    buffer(vm, p.client),
+                    buffer(vm, p.data),
+                    buffer(vm, p.signature),
+                    p.user.map_or(Value::Null, |u| buffer(vm, u)),
+                    Value::Obj(vm.new_array(ways)),
+                    Value::Bool(p.ways & INSIDE != 0),
+                    p.kept.map_or(Value::Null, Value::Bool),
+                ];
+                ("key", vec![Value::Obj(vm.new_array(all))])
+            }
             Event::Ended(picture) => ("ended", vec![Value::Bool(picture)]),
             Event::Sound(_) => return,
         };
@@ -144,5 +218,20 @@ pub(super) fn happened(vm: &mut Vm, id: u64, e: Event) {
     });
 }
 
-pub const NATIVES: &[(&str, u32, Native)] =
-    &[("grab", 9, open), ("grabPlace", 1, place), ("grabStop", 3, stop), ("grabDevices", 0, devices)];
+/// The data of a new key as pages get it.
+fn key_attested(vm: &mut Vm, c: Call) -> Res {
+    let b = bytes_of(vm, &vm.arg(c, 0)).unwrap_or_default();
+    Ok(buffer(vm, passkey::attested(&b)))
+}
+
+pub const NATIVES: &[(&str, u32, Native)] = &[
+    ("grab", 9, open),
+    ("grabPlace", 1, place),
+    ("grabStop", 3, stop),
+    ("grabDevices", 0, devices),
+    ("grabKey", 12, key),
+    ("keyMay", 1, key_may),
+    ("keyKept", 0, key_kept),
+    ("keyPublic", 1, key_public),
+    ("keyAttested", 1, key_attested),
+];

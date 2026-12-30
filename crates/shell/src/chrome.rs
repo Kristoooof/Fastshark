@@ -23,6 +23,8 @@ pub enum Hit {
     Forward,
     Reload,
     Address,
+    /// Whether others can read what goes to the site.
+    Seal,
     Bookmark,
     FindField,
     FindPrevious,
@@ -98,6 +100,8 @@ pub struct State<'a> {
     pub across: (f32, f32),
     pub link: Option<&'a str>,
     pub bookmarked: bool,
+    /// Whether the page came safely. Nothing for our own ones.
+    pub sealed: Option<bool>,
     pub find: Option<Find<'a>>,
     pub notice: Option<Notice<'a>>,
     pub dialog: Option<Dialog<'a>>,
@@ -160,6 +164,8 @@ pub struct Overlays {
     pub notice: bool,
     /// Lines below the address.
     pub suggested: usize,
+    /// The address has a mark in front of it.
+    pub seal: bool,
     /// Whether there is a dialog, with a cancel button.
     pub dialog: Option<bool>,
     /// Lines below it, of which the user picks one.
@@ -216,8 +222,8 @@ impl Chrome {
             && !s.frozen;
         let menu = s.menu.map(|m| (m.at, m.lines.len()));
         let above = (s.link, s.find, s.notice, s.dialog, s.trouble, s.tip, s.frozen, dark, menu, s.suggested);
-        let bars =
-            (s.tabs, s.active, s.address, s.can_back, s.can_forward, s.loading, s.bookmarked, s.hover, dark, self.full);
+        let marks = (s.bookmarked, s.sealed);
+        let bars = (s.tabs, s.active, s.address, s.can_back, s.can_forward, s.loading, marks, s.hover, dark, self.full);
         Looks {
             size: (self.width, self.height, self.page_area().y0),
             page,
@@ -442,6 +448,9 @@ impl Chrome {
         }
         if self.bookmark().contains(x, y) {
             return Hit::Bookmark;
+        }
+        if over.seal && self.seal().contains(x, y) {
+            return Hit::Seal;
         }
         if self.field().contains(x, y) { Hit::Address } else { Hit::Nothing }
     }
@@ -885,18 +894,59 @@ impl Chrome {
         if a.focused {
             c.stroke_round(field, 7.0 * k, self.px(2.0).max(1), t.accent);
         }
-        self.edit(c, fonts, t, a, self.address_text(), "Keresés vagy webcím");
+        self.edit(c, fonts, t, a, self.address_text(s.sealed.is_some()), "Keresés vagy webcím");
+        if let Some(good) = s.sealed {
+            self.seal_icon(c, t, good, s.hover == Hit::Seal);
+        }
         self.bookmark_icon(c, t, s.bookmarked, s.hover == Hit::Bookmark);
     }
 
-    fn address_text(&self) -> Rect {
+    /// The mark in front of the address.
+    fn seal(&self) -> Rect {
         let field = self.field();
-        Rect { x0: field.x0 + self.px(12.0), x1: self.bookmark().x0, ..field }
+        Rect { x1: field.x0 + self.px(30.0), ..field }
+    }
+
+    /// A lock, or one that is crossed out.
+    fn seal_icon(&self, c: &mut Canvas, t: &Theme, good: bool, hovered: bool) {
+        let k = self.scale;
+        let (x, y) = center(self.seal());
+        let (x, y) = (x + 1.5 * k, y + 2.0 * k);
+        let color = match good {
+            true if hovered => t.text,
+            true => t.faint,
+            false => Color(0xFFD9_3025),
+        };
+        let body = Rect {
+            x0: (x - 5.0 * k) as i32,
+            y0: (y - 1.5 * k) as i32,
+            x1: (x + 5.0 * k) as i32,
+            y1: (y + 5.5 * k) as i32,
+        };
+        c.fill_round(body, 1.5 * k, color);
+        for (a, b) in [
+            ((-3.0, -1.5), (-3.0, -4.5)),
+            ((-3.0, -4.5), (-1.5, -6.5)),
+            ((-1.5, -6.5), (1.5, -6.5)),
+            ((1.5, -6.5), (3.0, -4.5)),
+            ((3.0, -4.5), (3.0, -1.5)),
+        ] {
+            c.line((x + a.0 * k, y + a.1 * k), (x + b.0 * k, y + b.1 * k), 1.4 * k, color);
+        }
+        if !good {
+            c.line((x - 7.0 * k, y - 6.5 * k), (x + 7.0 * k, y + 6.0 * k), 3.4 * k, t.field);
+            c.line((x - 7.0 * k, y - 6.5 * k), (x + 7.0 * k, y + 6.0 * k), 1.5 * k, color);
+        }
+    }
+
+    fn address_text(&self, sealed: bool) -> Rect {
+        let field = self.field();
+        Rect { x0: field.x0 + self.px(if sealed { 32.0 } else { 12.0 }), x1: self.bookmark().x0, ..field }
     }
 
     /// The place in the address that is nearest to a point.
-    pub fn address_at(&self, fonts: &FontContext, a: &TextField, x: i32) -> usize {
-        let (inner, style) = (self.address_text(), self.font(false));
+    pub fn address_at(&self, fonts: &FontContext, a: &TextField, sealed: bool, x: i32) -> usize {
+        let (inner, style) = (self.address_text(sealed), self.font(false));
         let to = |at: usize| (fonts.shape(&a.text[..at], &style).width * self.scale) as i32;
         let shift = if a.focused { (to(a.cursor) - (inner.x1 - inner.x0) + 2).max(0) } else { 0 };
         let places = a.text.char_indices().map(|c| c.0).chain([a.text.len()]);
@@ -972,6 +1022,8 @@ mod tests {
         assert_eq!(c.hit(995, 300, 2, (0.0, 5000.0, 620.0), over), Hit::ScrollBar);
         assert_eq!(c.hit(975, 58, 2, no, over), Hit::Bookmark);
         assert_eq!(c.hit(960, 100, 2, no, over), Hit::Page);
+        assert_eq!(c.hit(130, 58, 2, no, over), Hit::Address);
+        assert_eq!(c.hit(130, 58, 2, no, Overlays { seal: true, ..over }), Hit::Seal);
         let over = Overlays { dialog: Some(true), ..Default::default() };
         assert_eq!(c.hit(690, 280, 2, no, over), Hit::Accept);
         assert_eq!(c.hit(580, 280, 2, no, over), Hit::Cancel);

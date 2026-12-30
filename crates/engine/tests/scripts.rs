@@ -1032,6 +1032,11 @@ fn agreeing() {
 }
 
 #[test]
+fn passkeys() {
+    compare("passkeys");
+}
+
+#[test]
 fn grabbing() {
     compare("grabbing");
 }

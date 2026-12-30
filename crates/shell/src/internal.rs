@@ -38,7 +38,8 @@ pub fn written(url: &Url, html: String) -> Arrived {
     Arrived {
         url: url.clone(),
         posted: false,
-        status: 200,
+        // No server has said this.
+        status: 0,
         content_type,
         body,
         rules: Default::default(),

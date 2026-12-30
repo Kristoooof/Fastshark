@@ -568,7 +568,7 @@ fn algorithm(kind: &str) -> Result<Vec<u8>, Failed> {
     KINDS.iter().find(|k| k.0 == kind).map(|k| item(0x30, k.1)).ok_or(UNKNOWN)
 }
 
-fn item(tag: u8, inside: &[u8]) -> Vec<u8> {
+pub(crate) fn item(tag: u8, inside: &[u8]) -> Vec<u8> {
     let n = inside.len();
     let mut out = vec![tag];
     if n < 128 {
@@ -583,14 +583,14 @@ fn item(tag: u8, inside: &[u8]) -> Vec<u8> {
     out
 }
 
-fn integer(n: &[u8]) -> Vec<u8> {
+pub(crate) fn integer(n: &[u8]) -> Vec<u8> {
     let n = &n[n.iter().take_while(|b| **b == 0).count()..];
     let zero: &[u8] = if n.first().is_none_or(|b| *b >= 128) { &[0] } else { &[] };
     item(2, &[zero, n].concat())
 }
 
 /// What is inside of the next item, if it is of this kind.
-fn enter<'a>(at: &mut &'a [u8], tag: u8) -> Option<&'a [u8]> {
+pub(crate) fn enter<'a>(at: &mut &'a [u8], tag: u8) -> Option<&'a [u8]> {
     let (head, rest) = at.split_first_chunk::<2>()?;
     if head[0] != tag {
         return None;
@@ -662,7 +662,7 @@ fn seal_private(kind: &str, key: &[u8], public: &[u8]) -> Result<Vec<u8>, Failed
     Ok(item(0x30, &[&[2, 1, 0][..], &algorithm(kind)?, &item(4, &key)].concat()))
 }
 
-fn seal_public(kind: &str, key: &[u8]) -> Result<Vec<u8>, Failed> {
+pub(crate) fn seal_public(kind: &str, key: &[u8]) -> Result<Vec<u8>, Failed> {
     Ok(item(0x30, &[algorithm(kind)?, item(3, &[&[0], key].concat())].concat()))
 }
 

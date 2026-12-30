@@ -1,6 +1,6 @@
 {
   "most": 17,
-  "dolog": "0.24.0 elkészült",
+  "dolog": "0.25.0: utolsó ellenőrzések",
   "lepesek": [
     {
       "nev": "Alap",
@@ -90,7 +90,7 @@
     {
       "nev": "Webes felületek a maradékból",
       "suly": 9,
-      "kesz": 62
+      "kesz": 66
     },
     {
       "nev": "A maradék CSS",

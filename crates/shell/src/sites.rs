@@ -762,6 +762,19 @@ impl Ear {
                     Err(_) => Answer::Refused,
                 }
             }
+            Call::Keeps { page } if own(&origin(&page)) => {
+                let weak = Arc::downgrade(site);
+                let look = move || {
+                    let answer = Answer::Number(crate::keys::are_kept().into());
+                    if let Some(site) = weak.upgrade() {
+                        site.send(ToSite::Reply { id, answer });
+                    }
+                };
+                match std::thread::Builder::new().name("keys".into()).spawn(look) {
+                    Ok(_) => return,
+                    Err(_) => Answer::Refused,
+                }
+            }
             Call::Get { ref page, .. } | Call::Fetch { ref page, .. } | Call::Part { ref page, .. }
                 if !own(&origin(page)) =>
             {
@@ -1059,7 +1072,9 @@ fn without_origin(call: Call, own: impl Fn(&str) -> bool) -> Option<Call> {
 fn page_of(call: &Call) -> Option<&Url> {
     match call {
         Call::Get { page, .. } | Call::Fetch { page, .. } | Call::Part { page, .. } => Some(page),
-        Call::Cookies { page } | Call::SetCookie { page, .. } | Call::Devices { page } => Some(page),
+        Call::Cookies { page } | Call::SetCookie { page, .. } | Call::Devices { page } | Call::Keeps { page } => {
+            Some(page)
+        }
         Call::File { .. } | Call::Store { .. } => None,
     }
 }

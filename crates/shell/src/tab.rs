@@ -171,6 +171,9 @@ pub struct Tab {
     pub look: Look,
     /// The page has scripts.
     pub scripted: bool,
+    /// We have written it ourselves, for example because the server cannot be
+    /// reached.
+    pub written: bool,
     /// Number of the load that brought the page.
     pub document: u64,
     /// The scripts have finished loading the page.
@@ -205,6 +208,7 @@ impl Tab {
             awake: false,
             look: Look::default(),
             scripted: false,
+            written: false,
             document: 0,
             complete: true,
             dialog: None,

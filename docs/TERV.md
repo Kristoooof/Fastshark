@@ -800,7 +800,7 @@ Reklám- és követésszűrő, jelszavak titkosított mentése, előzmények ker
 szűrő a memórián és a sebességen is sokat segít, mert amit nem tölt le, azt nem is futtatja.
 **Feltétel:** egy hétig fő böngészőként használható.
 
-### 17. Webes felületek a maradékból – elkezdve (0.21.0–0.24.0)
+### 17. Webes felületek a maradékból – elkezdve (0.21.0–0.25.0)
 A három nagy böngésző közös felületeiből 93 hiányzik. Üres vagy hamis nevet nem veszünk fel.
 - **A lapok saját szabályai** ✔ (`rules.rs`): a `Content-Security-Policy` fejléc és `<meta>`. Amit a webhely megtilt magának (idegen szkript, `eval`, kép,
   kérés, keret, űrlap célja), azt nem töltjük be és nem futtatjuk; a lap értesül róla (`securitypolicyviolation`, `ReportingObserver`). A csak jelentést
@@ -826,11 +826,18 @@ A három nagy böngésző közös felületeiből 93 hiányzik. Üres vagy hamis 
   ablak is választható (0.24.0). Amíg egy lap hall vagy lát, a fülén ● áll.
   A hangból kiszűri a saját hangszóró visszhangját és a zajt (`echo.rs`, `sonora`). Kamera csak Windowson; igazi kamerával még nem próbáltuk.
   Próbához: `--fake-devices`.
+- **Jelkulcsok** ✔ (0.25.0; `passkey.rs`, `keys.rs`, `os/keys.rs`): belépés a Windows Hellóval, biztonsági kulccsal vagy telefonnal
+  (`navigator.credentials`). A kérdést a Windows teszi fel, a kulcs nála marad. Hogy melyik webhelynek szól, azt a böngésző folyamata
+  dönti el: csak a címsorban látható oldal kérhet, és csak a saját tartományára. A készülék adatait az oldal nem kapja meg (`none`).
+  Nincs még: ajánlás a névmező alatt (conditional), rokon tartományok, PRF és largeBlob. Igazi Windows Hellóval még nem próbáltuk; a
+  `--fake-devices` és az önellenőrzés próba-hitelesítőt használ.
+- **A kapcsolat adatai** ✔ (0.25.0; `certificate.rs`): lakat a cím előtt, titkosítatlan oldalnál áthúzva, pirosan. Rákattintva látszik, ki
+  igazolta a kiszolgálót, és meddig. A Google szabályzata is elvárja, hogy ezt meg lehessen nézni; a belépés elutasításának ez nem oka.
 - **Helymeghatározás** ✔ (0.24.0; `os/place.rs`): a Windows helyszolgáltatásával, ugyanazzal a kérdéssel, mint a kamera.
 - **Hátravan a hívásokból:** a mi `.local` nevünk megmondása a házon belüli többi gépnek (a Windows tűzfala rákérdezne), több méret egyszerre küldése
   (simulcast), üres üzenet küldése (a könyvtár elveszti), újraküldés, ha a lap letiltja az `rtx`-et, egyetlen lap megosztása,
   `RTCRtpScriptTransform`.
-- Hátravan, nagyság szerint: WebGPU (a hiány nagy része), WebTransport, `PublicKeyCredential` (Windows Hello), EME ClearKey.
+- Hátravan, nagyság szerint: WebGPU (a hiány nagy része), WebTransport, EME ClearKey.
 
 ### 17/b. A 0.22.0 kipróbálása után – 0.24.0
 A Reddit a mi gépünket minden böngészővel kitiltja, ezért a leírt hibákat a korábban elmentett sablonjai és stíluslapja alapján, saját oldalakon kerestük.

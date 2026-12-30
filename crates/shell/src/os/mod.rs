@@ -16,6 +16,8 @@ mod eyes;
 #[cfg(windows)]
 mod film;
 #[cfg(windows)]
+mod keys;
+#[cfg(windows)]
 mod place;
 #[cfg(windows)]
 mod voice;
@@ -25,6 +27,7 @@ pub use voice::quiet_mouth;
 use crate::capture::Camera;
 use fastshark_engine::capture::{Eye, Why};
 use fastshark_engine::media::Codec;
+use fastshark_engine::passkey::{Proof, Wish};
 use fastshark_engine::speech::Speech;
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -77,6 +80,29 @@ pub fn window(eye: &Eye) -> Result<Box<dyn Camera>, Why> {
     {
         let _ = eye;
         Err(Why::Missing)
+    }
+}
+
+/// What stops a question about a passkey.
+pub type Stop = Box<dyn FnOnce() + Send>;
+
+/// Whether the computer itself keeps passkeys and knows its user.
+pub fn keeps_keys() -> bool {
+    #[cfg(windows)]
+    return keys::is_there();
+    #[cfg(not(windows))]
+    false
+}
+
+/// Asks the system for a passkey, which asks the user. Returns when that is
+/// over. `stops` gets what ends it earlier.
+pub fn use_key(w: &Wish, client: Vec<u8>, window: isize, stops: impl FnOnce(Stop)) -> Result<Proof, Why> {
+    #[cfg(windows)]
+    return keys::ask(w, client, window, stops);
+    #[cfg(not(windows))]
+    {
+        let _ = (w, client, window, stops);
+        Err(Why::Denied)
     }
 }
 
