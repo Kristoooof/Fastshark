@@ -168,10 +168,21 @@ fn run() -> Result<(), String> {
         // SAFETY: as above.
         unsafe { std::env::set_var("FASTSHARK_FILM", "0") };
     }
+    let is_window = !args.video_report && !args.self_test && args.screenshot.is_none() && args.bench.is_none();
+    let dir = args.profile.clone().or_else(profile::Profile::default_dir).filter(|_| is_window);
+    let urls: Vec<Url> = args.urls.iter().map(|u| internal::address_to_url(u, &Default::default())).collect();
+    // Another one that works alone is only for tests.
+    if let Some(d) =
+        dir.as_ref().filter(|d| !args.isolate && args.exit_after.is_none() && profile::Profile::is_taken(d))
+    {
+        let all: Vec<&str> = urls.iter().map(Url::as_str).collect();
+        if os::ring(d, &all.join("\n")) {
+            return Ok(());
+        }
+    }
     let mut engine = Engine::new(IMAGE_BUDGET);
     engine.net.language = sys_locale::get_locale().map(|l| accept_language(&l));
     engine.speech = os::speech();
-    let urls: Vec<Url> = args.urls.iter().map(|u| internal::address_to_url(u, &Default::default())).collect();
     let page = headless::Options {
         width: args.width.unwrap_or(1280.0),
         height: args.height.unwrap_or(800.0),
@@ -199,7 +210,6 @@ fn run() -> Result<(), String> {
             (_, n) => headless::bench(engine, &urls, n.unwrap_or(1).max(1), &page),
         };
     }
-    let dir = args.profile.or_else(profile::Profile::default_dir);
     let opened = dir.map(|d| profile::Profile::open(d, &mut engine));
     let profile = opened.unwrap_or_else(|| Ok(Default::default())).unwrap_or_else(|e| {
         // Browsing still works, it just will not be remembered.

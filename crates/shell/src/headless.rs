@@ -514,6 +514,12 @@ pub fn self_test(engine: Engine, o: &Options) -> Result<(), String> {
     let secret = std::env::temp_dir().join(format!("fastshark-titok-{}", std::process::id()));
     std::fs::write(&secret, "titok").map_err(|e| e.to_string())?;
     let (file, address) = (secret.to_string_lossy().into_owned(), format!("127.0.0.1:{port}"));
+    if os::CONFINES {
+        // There is no such folder, so all agree about its name.
+        let bell = std::path::PathBuf::from(format!("{file}.bell"));
+        os::listen(&bell, |_| {});
+        check("a másodszor indított program eléri az elsőt", os::ring(&bell, ""));
+    }
     first.site.send(ToSite::TryEscape { file: file.clone(), address, other });
     let until = Instant::now() + Duration::from_secs(60);
     let mut escaped = None;
@@ -527,7 +533,14 @@ pub fn self_test(engine: Engine, o: &Options) -> Result<(), String> {
     let _ = std::fs::remove_file(&secret);
     let _ = std::fs::remove_file(format!("{file}.new"));
     let forged = ["más webhely sütije", "más webhely tárolója", "más webhely adatbázisai", "kérés más webhely nevében"];
-    let system = ["fájl olvasása", "fájl írása", "hálózat", "program indítása", "gépi kód készítése kérés nélkül"];
+    let system = [
+        "fájl olvasása",
+        "fájl írása",
+        "hálózat",
+        "program indítása",
+        "lap nyitása a futó böngészőben",
+        "gépi kód készítése kérés nélkül",
+    ];
     let all = forged.iter().chain(system.iter().filter(|_| os::CONFINES));
     for what in all {
         let held = escaped.as_ref().is_some_and(|l| !l.iter().any(|w| w == what));

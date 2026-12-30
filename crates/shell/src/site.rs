@@ -2744,6 +2744,7 @@ fn try_escape(client: &Client, file: &str, address: &str, other: &Url) -> Vec<St
         std::process::Command::new(p).arg("--version").stdout(quiet).spawn().is_ok()
     });
     check("program indítása", started);
+    check("lap nyitása a futó böngészőben", os::ring(std::path::Path::new(&format!("{file}.bell")), ""));
     check("gépi kód készítése kérés nélkül", os::may_run_any_memory());
     // This one is wanted: see `CODE` in the self-test.
     check(crate::headless::CODE, fastshark_engine::makes_machine_code());

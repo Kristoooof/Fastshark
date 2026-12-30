@@ -81,6 +81,8 @@ enum Event {
         at: (f32, f32),
         files: Result<Vec<Given>, String>,
     },
+    /// The user has started Fastshark again, perhaps with these addresses.
+    Called(Vec<Url>),
 }
 
 /// Searching in the page.
@@ -223,6 +225,15 @@ pub fn run(
             let _ = p.send_event(Event::Site(e));
         }
     };
+    if let Some(dir) = profile.own_dir() {
+        let wake = Mutex::new(proxy.clone());
+        crate::os::listen(dir, move |t| {
+            let urls = t.lines().filter_map(|l| Url::parse(l).ok()).take(50).collect();
+            if let Ok(p) = wake.lock() {
+                let _ = p.send_event(Event::Called(urls));
+            }
+        });
+    }
     let engine = Arc::new(engine);
     let sites = Sites::new(engine.clone(), settings, Arc::new(sink));
     let sites = Arc::new(sites);
@@ -2739,6 +2750,17 @@ impl ApplicationHandler<Event> for App {
                 Err(why) => self.say("Nem adható át", &why),
             },
             Event::Packed { tab, kept, film } => self.packed(tab, kept, film),
+            Event::Called(urls) => {
+                let last = urls.len().saturating_sub(1);
+                for (i, u) in urls.into_iter().enumerate() {
+                    self.open_tab(u.into(), i == last);
+                }
+                if let Some((w, _)) = &self.window {
+                    w.set_minimized(false);
+                    w.focus_window();
+                }
+                self.look_again();
+            }
             Event::Downloading { tab, load, file } => self.downloading(tab, load, file, event_loop),
             Event::Arrived { tab, load, document, site } => self.arrived(tab, load, document, site),
             Event::Site(sites::Event { site, what }) => match what {

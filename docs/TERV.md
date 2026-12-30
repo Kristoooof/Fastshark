@@ -891,6 +891,8 @@ A Reddit a mi gépünket minden böngészővel kitiltja, ezért a leírt hibáka
 - **Háttérszálon rajzolt vászon** ✔ (`transferControlToOffscreen`): a szál közvetlenül abba a képbe rajzol, amelyet a lap mutat, másolás nélkül;
   2D-ben és WebGL-lel is, 60 kocka másodpercenként, akkor is, ha a lap fő szála dolgozik. A háttérszálaknak van `requestAnimationFrame`-jük, és
   elrejtett lapnak nem rajzolnak.
+- **Egy futó példány** ✔ (`os/bell.rs`): a másodszor indított program (vagy egy másik programból megnyitott hivatkozás) a futó ablakban nyit
+  lapot, és kilép. Eddig külön példány indult, amely nem mentette a sütiket. A webhelyek folyamatai ezt az utat nem érik el (önellenőrzés).
 - **A figyelést jelző pont** ✔ eltűnik a fülről, amint a lap már nem hall és nem lát, vagy ha nem is volt mikrofon.
 
 ### 18. A maradék CSS – 14 kész a 16-ból (0.22.0)
@@ -929,7 +931,7 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 **Videó és hang:** hardveres dekóder nélküli gépen 4K-s és 60 képes 1440p-s filmet nem kér a YouTube-tól. Nincs
 másolásvédett tartalom. A képernyőt lejátszás közben csak Windowson tartja ébren.
 
-**Kezelés:** a letöltés a böngésző újraindítása után nem folytatható; külön elindított második ablak nem menti a sütiket.
+**Kezelés:** a letöltés a böngésző újraindítása után nem folytatható.
 
 **Szkriptek:** OpenGL 4.3 nélkül a WebGL lassú és csak 1-es, nincs WebGPU, WasmGC, és a
 felugró ablak dokumentuma nem érhető el közvetlenül; más webhelyről engedéllyel (`crossorigin`) kért kép is lezárja a rajzvásznat; az `Intl`

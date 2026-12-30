@@ -24,6 +24,9 @@ mod voice;
 #[cfg(all(windows, test))]
 pub use voice::quiet_mouth;
 
+mod bell;
+pub use bell::{listen, ring};
+
 use crate::capture::Camera;
 use fastshark_engine::capture::{Eye, Why};
 use fastshark_engine::media::Codec;

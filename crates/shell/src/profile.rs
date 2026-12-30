@@ -70,6 +70,17 @@ impl Profile {
         beside.filter(|d| d.is_dir()).or_else(|| Some(dirs::data_local_dir()?.join("Fastshark")))
     }
 
+    /// Whether another Fastshark works with this folder.
+    pub fn is_taken(dir: &Path) -> bool {
+        let lock = fs::File::options().write(true).open(dir.join("lock"));
+        lock.is_ok_and(|l| matches!(l.try_lock(), Err(fs::TryLockError::WouldBlock)))
+    }
+
+    /// Its folder, if no other one has it.
+    pub fn own_dir(&self) -> Option<&Path> {
+        self.dir.as_deref().filter(|_| self.lock.is_some())
+    }
+
     pub fn open(dir: PathBuf, engine: &mut Engine) -> Result<Profile, String> {
         let fail = |e: std::io::Error| format!("{}: {e}", dir.display());
         fs::create_dir_all(&dir).map_err(fail)?;
