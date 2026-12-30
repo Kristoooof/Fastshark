@@ -5229,7 +5229,7 @@ constants(MediaError, { MEDIA_ERR_ABORTED: 1, MEDIA_ERR_NETWORK: 2, MEDIA_ERR_DE
 
 const mediaOf = e => {
   let m = e[M];
-  if (!m) hidden(e, M, m = { network: 0, ready: 0, film: false, paused: true, wants: true, error: null, src: '', at: 0, rate: 1, usual: 1, muted: e.hasAttribute('muted'), volume: 1, seeking: false, waits: [], source: null, object: null, size: [0, 0], first: false, turn: 0, tick: 0, frames: new Map(), pitch: true, told: 0 });
+  if (!m) hidden(e, M, m = { network: 0, ready: 0, film: false, paused: true, wants: true, error: null, src: '', at: 0, rate: 1, usual: 1, since: now(), muted: e.hasAttribute('muted'), volume: 1, seeking: false, waits: [], source: null, object: null, size: [0, 0], first: false, turn: 0, tick: 0, frames: new Map(), pitch: true, told: 0 });
   return m;
 };
 // Those that play are kept, even if no script knows them any more.
@@ -5251,17 +5251,23 @@ const loud = (e, m) => {
 };
 // Sound that nobody asked for is not wanted.
 const audible = (e, m) => !m.muted && m.volume > 0, allowed = (e, m) => !audible(e, m) || $.active();
+// One among others that the page lists, such as a post. Once such a film had to
+// be silent, so are all in this page that nobody asks for.
+let hushed = false;
+const isEntry = e => { for (let n = e; n && !hushed; n = n.parentElement || $.host(n.getRootNode())) if (n.localName === 'article' || /^(article|feed)$/.test(n.getAttribute('role'))) return true; return hushed; };
 // The user has clicked it, or it is what the page is about.
 const wanted = (e, m) => {
   if (!(e instanceof HTMLVideoElement) || m.object && streams.used() && m.object instanceof streams('MediaStream') || FULL.e === e || SMALL.e === e) return true;
-  const [ago, x, y] = $.lastAct() || [Infinity]; if (ago < 1000) return true; if (!e.isConnected) return false;
-  const r = e.getBoundingClientRect(), [w, h] = [window.innerWidth, window.innerHeight]; if (ago < 10000 && x >= r.left && x < r.right && y >= r.top && y < r.bottom) return true;
+  const [ago, x, y] = $.lastAct() || [Infinity], entry = isEntry(e); if (!entry && ago < 1000) return true; if (!e.isConnected) return false;
+  const r = e.getBoundingClientRect(), [w, h] = [window.innerWidth, window.innerHeight]; if (ago < 10000 && x >= r.left && x < r.right && y >= r.top && y < r.bottom && (!entry || now() - ago > m.since)) return true;
+  if (entry) return ago < 1000 && x === undefined;
   return Math.max(0, Math.min(r.right, w) - Math.max(r.left, 0)) * Math.max(0, Math.min(r.bottom, h) - Math.max(r.top, 0)) > w * h * .3;
 };
 // Small films, such as those in advertisements, may not begin to speak by
 // themselves. As players often get their size late, there is some time first.
 const tries = (e, m) => {
   if (m.free || m.trial || !audible(e, m)) return; if (wanted(e, m)) { m.free = true; return; }
+  if (isEntry(e)) { hushed = true; e.muted = true; return; }
   let n = 0; const over = ok => { clearInterval(m.trial); m.trial = 0; if (ok) m.free = true; else if (!m.paused && audible(e, m)) e.pause(); loud(e, m); };
   m.trial = setInterval(() => { if (m.paused || !audible(e, m)) over(false); else if (wanted(e, m)) over(true); else if (++n > 20) over(false); }, 100); loud(e, m);
 };

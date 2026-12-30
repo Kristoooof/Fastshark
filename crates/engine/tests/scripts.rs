@@ -198,6 +198,29 @@ fn no_sound_unasked() {
     assert_eq!(out, ["NotAllowedError true false"]);
 }
 
+/// Films in posts begin without sound, and the page knows. Whoever turns it on
+/// hears it.
+#[test]
+fn films_in_posts_are_muted() {
+    let out = console(
+        "<!doctype html><button style='position:fixed;left:0;top:0;width:50px;height:30px'></button><div id=o style='margin-top:40px'></div>
+         <script>const wait = t => new Promise(r => setTimeout(r, t)), user = async w => { console.log('user ' + w); await wait(150); };
+         const film = async (tag, how) => { const p = document.createElement(tag), s = p.attachShadow({ mode: 'open' }), v = document.createElement('video'); v.style = 'display:block;width:600px;height:400px'; v.loop = true;
+           v.src = 'media/clip.webm'; let n = 0; v.onvolumechange = () => n++; s.append(v); o.append(p); if (how === 'auto') v.autoplay = true; else await v.play(); await wait(300); return [p, v, () => [v.muted, v.paused, n].join()]; };
+         onload = async () => {
+           await user('click 10 10');
+           const [a, , sa] = await film('div'); console.log('main', sa()); a.remove(); await wait(1200);
+           const [b, v, sb] = await film('article'); console.log('post', sb());
+           v.muted = false; await wait(100); console.log('by itself', sb());
+           v.onclick = () => v.muted = false; await user('click 300 200'); console.log('clicked', sb()); b.remove();
+           const [c, , sc] = await film('article', 'auto'); console.log('the next', sc()); c.remove();
+           const [, , sd] = await film('div'); console.log('without a post', sd()); console.log('finished'); };</script>",
+    );
+    let want = ["main false,false,0", "post true,false,1", "by itself true,false,3", "clicked false,false,4"];
+    assert_eq!(out[..4], want);
+    assert_eq!(out[4..], ["the next true,false,1", "without a post true,false,1"]);
+}
+
 /// A page that changes itself at random.
 const CHANGES: &str = r#"<!doctype html><style>
         .a{display:flex;gap:5px}.b{float:left;width:30%}.c{position:absolute;left:5px}.d{display:none}
