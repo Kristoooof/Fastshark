@@ -15,9 +15,9 @@ use crate::sites::{self, Screen, Settings, Site, Sites, What};
 use crate::small::{self, SmallWindow};
 use crate::tab::{Arrived, Asked, Dialog, TAB, Tab, kinds};
 use fastshark_engine::capture::{self, Why};
-use fastshark_engine::certificate::Certificate;
 use fastshark_engine::css::color::Color;
 use fastshark_engine::downloads::Download;
+use fastshark_engine::net::Seal;
 use fastshark_engine::paint::{Canvas, Parts, Rect};
 use fastshark_engine::script::frames::NEWEST;
 use fastshark_engine::script::{Clip, DialogKind, MouseKind, Small};
@@ -2390,7 +2390,7 @@ impl App {
             k => {
                 let field = d.focused();
                 if !field.key(edit_key(k), held) {
-                    field.insert(e.text.as_deref().unwrap_or_default());
+                    type_into(field, e);
                 }
             }
         }
@@ -2471,7 +2471,7 @@ impl App {
                 }
                 k => {
                     if !a.key(edit_key(k), held) {
-                        a.insert(e.text.as_deref().unwrap_or_default());
+                        type_into(a, e);
                     }
                     self.find_edited();
                 }
@@ -2888,7 +2888,7 @@ impl ApplicationHandler<Event> for App {
     }
 }
 
-fn seal_text(url: &Url, good: bool, c: Option<&Certificate>) -> String {
+fn seal_text(url: &Url, good: bool, seal: Option<&Seal>) -> String {
     let host = url.host_str().unwrap_or_default();
     if !good {
         return format!(
@@ -2896,7 +2896,7 @@ fn seal_text(url: &Url, good: bool, c: Option<&Certificate>) -> String {
              bankkártyaszámot ne adj meg."
         );
     }
-    let Some(c) = c else {
+    let Some(Seal { certificate: c, http, tls }) = seal else {
         return format!(
             "{host}\nA kapcsolat titkosított. Az oldal a gépen tárolt másolatból jött; a részletekhez töltsd újra."
         );
@@ -2904,7 +2904,10 @@ fn seal_text(url: &Url, good: bool, c: Option<&Certificate>) -> String {
     let day = |d: (u16, u8, u8)| format!("{}. {:02}. {:02}.", d.0, d.1, d.2);
     let owner = c.owner.as_ref().map_or(String::new(), |o| format!("Tulajdonos: {o}\n"));
     let (from, until) = (day(c.from), day(c.until));
-    format!("{host}\nA kapcsolat titkosított.\n{owner}Igazolta: {}\nÉrvényes: {from} – {until}", c.issuer)
+    let tls = tls.map_or(String::new(), |v| format!("TLS 1.{}, ", v % 10));
+    let http = if *http == 1 { "1.1".to_string() } else { http.to_string() };
+    let how = format!("A kapcsolat titkosított ({tls}HTTP/{http}).");
+    format!("{host}\n{how}\n{owner}Igazolta: {}\nÉrvényes: {from} – {until}", c.issuer)
 }
 
 /// Asks for a name and a password, and says who wants to have them.
@@ -2921,6 +2924,15 @@ fn login_dialog(url: &Url, realm: &str) -> Dialog {
 }
 
 /// Keys that text fields know, by the names that scripts have for them.
+/// Puts what a key types into a field. Keys like Ctrl type nothing, and must not
+/// replace what is selected with that.
+fn type_into(field: &mut TextField, e: &KeyEvent) {
+    let text: String = e.text.iter().flat_map(|t| t.chars()).filter(|c| !c.is_control()).collect();
+    if !text.is_empty() {
+        field.insert(&text);
+    }
+}
+
 fn edit_key(k: &Key) -> &str {
     match k {
         Key::Named(NamedKey::ArrowLeft) => "ArrowLeft",

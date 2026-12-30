@@ -74,6 +74,11 @@ jobs:
           cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Tests
         run: cargo test --workspace --locked
+      # Only to see it: other servers must not decide about ours.
+      - name: HTTP/3 with real servers
+        if: matrix.name == 'windows'
+        continue-on-error: true
+        run: cargo test -p fastshark-engine --lib --locked real_servers -- --ignored --nocapture
 
       - name: Build (Windows, Linux)
         if: matrix.name != 'macos'

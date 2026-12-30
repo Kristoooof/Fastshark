@@ -38,14 +38,24 @@ str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 svgtypes = "0.16"
 swash = "0.2.11"
 flate2 = "1"
+brotli = "9"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+http = "1"
+http-body = "1"
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy", "client-proxy-system"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 hyper = { version = "1", default-features = false, features = ["http1"] }
-tokio = { version = "1.55.0", default-features = false, features = ["io-util", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.55.0", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 unicode-bidi = "0.3"
 url = "2.5.9"
 wuff = "0.2.10"
 libmimalloc-sys = "3.7.3"
 getrandom = "0.4.4"
 hypher = "0.1.8"
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 
 [lints]
 workspace = true

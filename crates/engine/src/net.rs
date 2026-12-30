@@ -5,9 +5,13 @@ use crate::certificate::Certificate;
 use crate::cookies::{Jar, Origin, partition};
 use crate::downloads::{Download, Downloads, file_name};
 use crate::media::file::Piece;
+use crate::quick::{Offers, Peer, Quick};
 use crate::socket::{Connect, Line, Listener};
 use crate::time;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use rustls::DigitallySignedStruct;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use std::io::Read;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -90,14 +94,118 @@ pub struct Response {
     pub apart: bool,
 }
 
+/// How a connection is protected.
+#[derive(Clone, Debug)]
+pub struct Seal {
+    pub certificate: Certificate,
+    /// 1, 2 or 3.
+    pub http: u8,
+    /// 12 or 13, if it is known.
+    pub tls: Option<u8>,
+}
+
+/// Checks servers as the system does it, and remembers with which version of
+/// TLS each one has shown its certificate.
+#[derive(Debug)]
+struct Witness {
+    inner: rustls_platform_verifier::Verifier,
+    seen: Mutex<std::collections::HashMap<Vec<u8>, u8>>,
+}
+
+impl Witness {
+    fn new() -> Option<Witness> {
+        let provider = rustls::crypto::CryptoProvider::get_default()?.clone();
+        Some(Witness { inner: rustls_platform_verifier::Verifier::new(provider).ok()?, seen: Mutex::default() })
+    }
+
+    fn version(&self, der: &[u8]) -> Option<u8> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner).get(der).copied()
+    }
+
+    fn note(&self, der: &[u8], version: u8) {
+        let mut all = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if all.len() >= 500 {
+            all.clear();
+        }
+        all.insert(der.to_vec(), version);
+    }
+}
+
+impl ServerCertVerifier for Witness {
+    fn verify_server_cert(
+        &self,
+        own: &CertificateDer<'_>,
+        others: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        self.inner.verify_server_cert(own, others, name, ocsp, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.note(cert, 12);
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.note(cert, 13);
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 /// The network thread and its connections.
 pub(crate) struct Transport {
     pub runtime: tokio::runtime::Runtime,
     client: reqwest::Client,
+    quick: Arc<Quick>,
+    witness: Option<Arc<Witness>>,
     upgrades: OnceLock<reqwest::Client>,
 }
 
 impl Transport {
+    /// Which way a request goes depends on the server.
+    fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
+        self.runtime.block_on(self.quick.send(&self.client, request))
+    }
+
+    /// Which version a server answers with, and how much it sends.
+    #[cfg(test)]
+    pub fn try_out(&self, url: &Url) -> Result<(reqwest::Version, usize), String> {
+        let r = self.send(self.client.get(url.clone()))?;
+        let version = r.version();
+        let body = self.runtime.block_on(r.bytes()).map_err(|e| explain(&e))?;
+        Ok((version, body.len()))
+    }
+
+    /// How the connection is protected on which this has come.
+    fn seal(&self, answer: &reqwest::Response) -> Option<Seal> {
+        let info = answer.extensions().get::<reqwest::tls::TlsInfo>().and_then(|i| i.peer_certificate());
+        let peer = answer.extensions().get::<Peer>();
+        let der = info.or(peer.map(|p| &p.0[..]))?;
+        let tls = if peer.is_some() { Some(13) } else { self.witness.as_ref().and_then(|w| w.version(der)) };
+        let http = match answer.version() {
+            reqwest::Version::HTTP_3 => 3,
+            reqwest::Version::HTTP_2 => 2,
+            _ => 1,
+        };
+        Some(Seal { certificate: Certificate::read(der)?, http, tls })
+    }
+
     /// For connections that become something else, which only HTTP/1.1 can do.
     pub fn upgrades(&self) -> &reqwest::Client {
         self.upgrades.get_or_init(|| {
@@ -176,6 +284,8 @@ pub struct Net {
     /// Started by the first request.
     transport: OnceLock<Result<Transport, String>>,
     pub cookies: Jar,
+    /// Servers that can do HTTP/3.
+    pub offers: Arc<Offers>,
     /// Absent without a profile, as in headless mode.
     pub cache: Option<Cache>,
     pub downloads: Downloads,
@@ -185,7 +295,7 @@ pub struct Net {
     pub bytes: AtomicU64,
     permissions: Mutex<std::collections::HashMap<String, Permission>>,
     /// What the servers of pages have shown, by host and port.
-    certificates: Mutex<std::collections::HashMap<(String, u16), Certificate>>,
+    certificates: Mutex<std::collections::HashMap<(String, u16), Seal>>,
 }
 
 /// What arrives for a request of a script, one after the other.
@@ -429,7 +539,7 @@ impl Permission {
 
 impl Net {
     pub(crate) fn transport(&self) -> Result<&Transport, String> {
-        self.transport.get_or_init(start).as_ref().map_err(Clone::clone)
+        self.transport.get_or_init(|| start(self.offers.clone())).as_ref().map_err(Clone::clone)
     }
 
     /// What `document.cookie` shows.
@@ -721,10 +831,9 @@ impl Net {
             set("cache-control", "max-age=0");
         }
         // Timers are created with the request, so that has to happen inside.
-        let answer = t.runtime.block_on(async { request.headers(headers).send().await }).map_err(|e| explain(&e))?;
+        let answer = t.send(request.headers(headers))?;
         if r.kind == Kind::Document
-            && let Some(seen) = answer.extensions().get::<reqwest::tls::TlsInfo>()
-            && let Some(c) = seen.peer_certificate().and_then(Certificate::read)
+            && let Some(c) = t.seal(&answer)
             && let Some(at) = server_of(url)
         {
             let mut all = self.certificates.lock().unwrap_or_else(PoisonError::into_inner);
@@ -737,17 +846,17 @@ impl Net {
     }
 
     /// Who the server of a page is, if it was asked since the start.
-    pub fn certificate(&self, page: &Url) -> Option<Certificate> {
+    pub fn certificate(&self, page: &Url) -> Option<Seal> {
         self.certificates.lock().unwrap_or_else(PoisonError::into_inner).get(&server_of(page)?).cloned()
     }
 }
 
 /// Asks for the rest of a file, as long as it is still the same.
 fn resuming(t: &Transport, url: Url, headers: HeaderMap) -> crate::downloads::Again {
-    let (client, handle) = (t.client.clone(), t.runtime.handle().clone());
+    let (client, handle, quick) = (t.client.clone(), t.runtime.handle().clone(), t.quick.clone());
     crate::downloads::Again::new(move |from| {
         let request = client.get(url.clone()).headers(headers.clone()).header("range", format!("bytes={from}-"));
-        let response = handle.block_on(async { request.send().await }).map_err(|e| explain(&e))?;
+        let response = handle.block_on(quick.send(&client, request))?;
         let range = header_of(response.headers(), "content-range");
         let is_rest = response.status() == 206 && range.starts_with(&format!("bytes {from}-"));
         if !is_rest && response.status() != 200 {
@@ -898,8 +1007,7 @@ impl Net {
                 }
             }
             let t = self.transport()?;
-            let request = t.client.get(url.clone()).headers(headers);
-            let res = t.runtime.block_on(async { request.send().await }).map_err(|e| explain(&e))?;
+            let res = t.send(t.client.get(url.clone()).headers(headers))?;
             let status = res.status().as_u16();
             let head = res.headers().clone();
             for c in head.get_all("set-cookie") {
@@ -1094,8 +1202,8 @@ impl Net {
             } else if matches!(method.as_str(), "POST" | "PUT") {
                 request = request.header("content-length", "0");
             }
-            let res = t.runtime.block_on(async { f.brake.or(request.send()).await });
-            let res = res.ok_or(STOPPED)?.map_err(|e| explain(&e))?;
+            let res = t.runtime.block_on(async { f.brake.or(t.quick.send(&t.client, request)).await });
+            let res = res.ok_or(STOPPED)??;
             self.requests.fetch_add(1, Ordering::Relaxed);
             let status = res.status();
             let head = res.headers().clone();
@@ -1272,7 +1380,7 @@ impl Net {
         }
         let t = self.transport()?;
         let request = t.client.request(reqwest::Method::OPTIONS, url.clone()).headers(all);
-        let res = t.runtime.block_on(async { request.send().await }).map_err(|e| explain(&e))?;
+        let res = t.send(request)?;
         let h = res.headers();
         // A list with something odd in it means nothing.
         let list = |name: &str| -> Option<Vec<String>> {
@@ -1355,7 +1463,7 @@ pub fn user_agent_for(url: &Url) -> String {
     if is_choosy(url) && !own.ends_with(LIKE) { like_known() } else { own }
 }
 
-fn start() -> Result<Transport, String> {
+fn start(offers: Arc<Offers>) -> Result<Transport, String> {
     // Fails only if one is installed already, which is just as good.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // The first random number costs some 50 ms, for which the first connection
@@ -1370,7 +1478,19 @@ fn start() -> Result<Transport, String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let client = reqwest::Client::builder()
+    let witness = Witness::new().map(Arc::new);
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    // The newest version that both know is taken: TLS 1.3 nearly always.
+    let tls = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().ok();
+    let tls = tls.zip(witness.clone());
+    let tls = tls.map(|(b, w)| b.dangerous().with_custom_certificate_verifier(w).with_no_client_auth());
+    let quick = Quick::new(tls.clone(), user_agent(), offers);
+    let mut client = reqwest::Client::builder();
+    if let Some(mut tls) = tls {
+        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        client = client.tls_backend_preconfigured(tls);
+    }
+    let client = client
         .user_agent(user_agent())
         // Redirects are followed here, because each step has its own cookies.
         .redirect(reqwest::redirect::Policy::none())
@@ -1387,7 +1507,7 @@ fn start() -> Result<Transport, String> {
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| explain(&e))?;
-    Ok(Transport { runtime, client, upgrades: OnceLock::new() })
+    Ok(Transport { runtime, client, quick, witness, upgrades: OnceLock::new() })
 }
 
 /// Shows what has arrived each time that it has doubled.

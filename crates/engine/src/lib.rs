@@ -33,6 +33,7 @@ pub mod pads;
 pub mod page;
 pub mod paint;
 pub mod passkey;
+pub mod quick;
 pub mod rtc;
 pub mod rules;
 pub mod script;

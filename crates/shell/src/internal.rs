@@ -126,6 +126,7 @@ pub fn fetch(
                     }
                     ("all", "cookies") => {
                         engine.net.cookies.clear(None);
+                        engine.net.offers.clear();
                         engine.storage.clear_site(None);
                         engine.depot.clear(|_| true);
                     }

@@ -76,6 +76,7 @@ impl Profile {
         let lock = fs::File::options().write(true).create(true).truncate(false).open(dir.join("lock")).map_err(fail)?;
         let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_default();
         engine.net.cookies.load(&read("cookies.txt"));
+        engine.net.offers.load(&read("http3.txt"));
         engine.storage.load(&read("storage.txt"));
         engine.net.cache = Cache::new(dir.join("cache"));
         engine.net.downloads.dir = dirs::download_dir().or_else(|| Some(dirs::home_dir()?.join("Downloads")));
@@ -112,6 +113,7 @@ impl Profile {
         let (Some(dir), Some(_)) = (&self.dir, &self.lock) else { return };
         let all = [
             ("cookies.txt", engine.net.cookies.to_save()),
+            ("http3.txt", engine.net.offers.to_save()),
             ("storage.txt", engine.storage.to_save()),
             (HISTORY, self.history().unsaved()),
         ];
