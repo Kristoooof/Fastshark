@@ -174,8 +174,7 @@ class EventTarget {
   addEventListener(type, callback, options = undefined) {
     if (this && this[LEADERS] && !this.aborted) strong.set(this, true);
     if (callback === null || callback === undefined) return;
-    const t = this || window, capture = typeof options === 'object' && options ? !!options.capture : !!options;
-    const o = typeof options === 'object' && options ? options : {};
+    const t = this || window, o = Object(options) === options ? options : { capture: options }, capture = !!o.capture;
     if (o.signal && o.signal.aborted) return;
     type = String(type);
     const all = t[LISTENERS] || (hidden(t, LISTENERS, {}), t[LISTENERS]);
@@ -188,7 +187,7 @@ class EventTarget {
   }
   removeEventListener(type, callback, options = undefined) {
     const t = this || window, list = t[LISTENERS] && t[LISTENERS][type];
-    const capture = typeof options === 'object' && options ? !!options.capture : !!options;
+    const capture = !!(Object(options) === options ? options.capture : options);
     const l = list && list.find(l => l.callback === callback && l.capture === capture);
     if (l) { l.removed = true; t[LISTENERS][type] = list.filter(x => x !== l); }
   }

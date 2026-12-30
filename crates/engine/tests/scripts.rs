@@ -1167,6 +1167,11 @@ fn inline_boxes() {
 }
 
 #[test]
+fn listeners() {
+    compare("listeners");
+}
+
+#[test]
 fn old_pages() {
     compare("old_pages");
 }
