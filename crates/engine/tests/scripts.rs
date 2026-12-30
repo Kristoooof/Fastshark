@@ -1195,6 +1195,11 @@ fn listeners() {
 }
 
 #[test]
+fn jelly() {
+    compare("jelly");
+}
+
+#[test]
 fn old_pages() {
     compare("old_pages");
 }

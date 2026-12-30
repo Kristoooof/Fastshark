@@ -38,8 +38,8 @@ pub fn install(vm: &mut Vm) {
             ("startsWith", 1, starts_with),
             ("substr", 2, substr),
             ("substring", 2, substring),
-            ("toLocaleLowerCase", 0, to_lower),
-            ("toLocaleUpperCase", 0, to_upper),
+            ("toLocaleLowerCase", 0, |vm, c| in_language(vm, c, to_lower)),
+            ("toLocaleUpperCase", 0, |vm, c| in_language(vm, c, to_upper)),
             ("toLowerCase", 0, to_lower),
             ("toString", 0, value_of),
             ("toUpperCase", 0, to_upper),
@@ -239,6 +239,8 @@ pub fn compare_locale(a: &Str, b: &Str) -> std::cmp::Ordering {
 }
 
 fn locale_compare(vm: &mut Vm, c: Call) -> Res {
+    let locale = vm.arg(c, 1);
+    vm.language_of(&locale)?;
     let (mut a, mut b, _) = search(vm, c, false)?;
     // The same letter may be written in several ways.
     for s in [&mut a, &mut b] {
@@ -367,6 +369,13 @@ fn change_case(s: &Str, upper: bool) -> Str {
 fn to_lower(vm: &mut Vm, c: Call) -> Res {
     Ok(Value::Str(change_case(&this_text(vm, c)?, false)))
 }
+/// The letters are the same everywhere here, but the language has to be one.
+fn in_language(vm: &mut Vm, c: Call, f: fn(&mut Vm, Call) -> Res) -> Res {
+    let locale = vm.arg(c, 0);
+    vm.language_of(&locale)?;
+    f(vm, c)
+}
+
 fn to_upper(vm: &mut Vm, c: Call) -> Res {
     Ok(Value::Str(change_case(&this_text(vm, c)?, true)))
 }

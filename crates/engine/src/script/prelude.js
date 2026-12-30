@@ -3990,7 +3990,8 @@ define('console', {
 
 // Only as much as pages commonly use; numbers and dates come from the engine.
 const { toLocaleString: showNumber } = Number.prototype, { toLocaleString: showDate, toLocaleDateString: showDay } = Date.prototype;
-const localeOf = l => { const v = l === undefined || l === null ? languages[0] : Array.isArray(l) ? l.length ? String(l[0]) : languages[0] : String(l); if (!/^[a-z]{2,8}([-_][\da-z]{1,8})*$/i.test(v)) throw new RangeError(`Incorrect locale information provided`); return v.replace(/_/g, '-'); };
+const TAG = /^([a-z]{2,3}|[a-z]{5,8})(-[a-z]{4})?(-([a-z]{2}|\d{3}))?(-([\da-z]{5,8}|\d[\da-z]{3}))*(-[\da-wy-z](-[\da-z]{2,8})+)*(-x(-[\da-z]{1,8})+)?$/i;
+const localeOf = l => { const all = l === undefined || l === null ? [] : Array.isArray(l) ? l.map(String) : [String(l)]; for (const v of all) if (!TAG.test(v)) throw new RangeError(`Invalid language tag: ${v}`); return all.length ? all[0] : languages[0]; };
 const DATE_PARTS = ['weekday', 'era', 'year', 'month', 'day', 'dayPeriod', 'hour', 'minute', 'second'];
 const intl = (name, methods, defaults = () => ({})) => {
   const c = called(function Formatter(locale, options) {

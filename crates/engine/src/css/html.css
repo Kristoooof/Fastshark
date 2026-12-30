@@ -105,8 +105,9 @@ button, input:is([type=submit], [type=button], [type=reset]) { background: light
 button { white-space: inherit }
 button, input:is([type=submit], [type=button], [type=reset]) { cursor: default; user-select: none }
 input:disabled, textarea:disabled { color: light-dark(#545454, #aaa); background: light-dark(#efefef4d, #3b3b3b4d); border-color: #7676764d }
-button:disabled, select:disabled, input:is([type=submit], [type=button], [type=reset]):disabled,
-input:disabled::file-selector-button { color: light-dark(#1010104d, #ffffff4d); border-color: #7676764d }
+button:disabled, input:is([type=submit], [type=button], [type=reset]):disabled,
+input:disabled::file-selector-button { color: light-dark(#1010104d, #ffffff4d); background: light-dark(#efefef4d, #3b3b3b4d); border-color: #7676764d }
+select:disabled { color: gray; border-color: #7676764d; opacity: .7 }
 input:is([type=checkbox], [type=radio]) { width: 13px; height: 13px; margin: 3px 3px 3px 4px; padding: 0; border: none;
   border-radius: 0; background: none; box-sizing: border-box; cursor: default }
 input[type=radio] { margin: 3px 3px 0 5px }
@@ -121,6 +122,7 @@ input[type=radio] { margin: 3px 3px 0 5px }
     padding: 2px 7px }
   input::file-selector-button { border: 1px solid light-dark(#767676, #858585); border-radius: 3px; padding: 2px 7px }
   input:disabled, textarea:disabled { border-color: #7676764d }
+  select:disabled:not([multiple], [size]) { background: light-dark(#efefef, #3b3b3b) }
   button:disabled, select:disabled, input:is([type=submit], [type=button], [type=reset]):disabled,
   input:disabled::file-selector-button { border-color: #7676764d }
 }

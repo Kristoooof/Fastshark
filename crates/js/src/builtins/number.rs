@@ -326,7 +326,9 @@ impl Vm {
             Value::Obj(o) => self.get_index(*o, 0)?,
             v => v.clone(),
         };
-        Ok(if let Value::Str(s) = v { s.to_text() } else { self.language.clone() })
+        let Value::Str(s) = v else { return Ok(self.language.clone()) };
+        let s = s.to_text();
+        if is_language(&s) { Ok(s) } else { Err(self.range_error(&format!("Invalid language tag: {s}"))) }
     }
 
     pub fn format_number(&mut self, n: f64, locale: &Value, options: &Value) -> Res {
@@ -783,6 +785,33 @@ fn sum_precise(vm: &mut Vm, c: Call) -> Res {
     } else {
         sum.finish()
     }))
+}
+
+/// Whether this is the name of a language, such as `hu` or `en-GB`.
+fn is_language(tag: &str) -> bool {
+    let letters = |s: &str| s.bytes().all(|b| b.is_ascii_alphabetic());
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = tag.split('-').peekable();
+    let first = parts.next().unwrap_or_default();
+    if !letters(first)
+        || !matches!(first.len(), 2 | 3 | 5..=8)
+        || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return false;
+    }
+    parts.next_if(|p| p.len() == 4 && letters(p));
+    parts.next_if(|p| p.len() == 2 && letters(p) || p.len() == 3 && digits(p));
+    while parts.next_if(|p| (5..=8).contains(&p.len()) || p.len() == 4 && digits(&p[..1])).is_some() {}
+    // Extensions: a single character, and at least one thing about it.
+    while let Some(p) = parts.next() {
+        let least = if p.eq_ignore_ascii_case("x") { 1 } else { 2 };
+        let is_value = |p: &&str| (least..=8).contains(&p.len());
+        if p.len() != 1 || parts.next_if(is_value).is_none() {
+            return false;
+        }
+        while parts.next_if(is_value).is_some() {}
+    }
+    true
 }
 
 #[cfg(test)]
