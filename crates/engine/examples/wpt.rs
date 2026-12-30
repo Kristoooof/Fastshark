@@ -26,6 +26,7 @@ fn run(address: &str) -> Result<Vec<(bool, String)>, String> {
     let (tx, rx) = channel();
     let tx = Mutex::new(tx);
     let setup = Setup {
+        tab: 0,
         viewport: Viewport { width: 800.0, height: 600.0 },
         scale: 1.0,
         visible: true,

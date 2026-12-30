@@ -518,6 +518,7 @@ fn show(vm: &mut Vm, node: NodeId, page: Arc<Page>, alias: Option<&'static str>)
     let viewport = crate::Viewport { width: size.0, height: size.1 };
     let url = if alias.is_some() { w.url.clone() } else { page.url.clone() };
     let setup = Setup {
+        tab: w.tab,
         viewport,
         scale: w.scale,
         visible,

@@ -1156,7 +1156,9 @@ impl super::sound::Instrument for Live {
                 (self.tell)(ended, wishes);
             }
         }
-        for (o, f) in out.iter_mut().zip(left.drain(..)) {
+        // The rest of the last block comes next time.
+        let now = left.drain(..out.len());
+        for (o, f) in out.iter_mut().zip(now) {
             *o = [o[0] + f[0], o[1] + f[1]];
         }
         true

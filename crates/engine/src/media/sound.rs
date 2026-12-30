@@ -3,9 +3,9 @@
 //! that pictures follow.
 
 use super::graph::Tap;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 pub type Frame = [f32; 2];
@@ -99,14 +99,22 @@ pub trait Instrument: Send + Sync {
 
 #[derive(Default)]
 struct Room {
-    voices: Vec<Weak<Voice>>,
-    instruments: Vec<Weak<dyn Instrument>>,
+    /// With the tab that they belong to.
+    voices: Vec<(u64, Weak<Voice>)>,
+    instruments: Vec<(u64, Weak<dyn Instrument>)>,
+    /// Tabs whose sound somebody else gets as well.
+    copied: Vec<u64>,
     device: Option<Arc<dyn Device>>,
     /// The thread is there.
     working: bool,
 }
 
+/// Gets the sound of a tab, 48000 frames per second.
+pub type Copier = Box<dyn Fn(u64, &[Frame]) + Send + Sync>;
+
 pub struct Mixer {
+    /// Who gets the sound of tabs that others may hear.
+    pub copier: OnceLock<Copier>,
     speaker: Option<Box<dyn Speaker>>,
     room: Mutex<Room>,
     wake: Condvar,
@@ -116,19 +124,30 @@ pub struct Mixer {
 
 impl Mixer {
     pub fn new(speaker: Option<Box<dyn Speaker>>) -> Arc<Mixer> {
-        Arc::new(Mixer { speaker, room: Mutex::default(), wake: Condvar::new(), rate: AtomicU32::new(0) })
+        Arc::new(Mixer {
+            copier: OnceLock::new(),
+            speaker,
+            room: Mutex::default(),
+            wake: Condvar::new(),
+            rate: AtomicU32::new(0),
+        })
     }
 
-    pub fn voice(self: &Arc<Self>) -> Arc<Voice> {
+    pub fn voice(self: &Arc<Self>, tab: u64) -> Arc<Voice> {
         let queue = Queue { speed: 1.0, volume: 1.0, ..Queue::default() };
         let v = Arc::new(Voice { queue: Mutex::new(queue), mixer: self.clone() });
-        lock(&self.room).voices.push(Arc::downgrade(&v));
+        lock(&self.room).voices.push((tab, Arc::downgrade(&v)));
         v
     }
 
     /// From now on this plays along whenever it runs.
-    pub fn join(self: &Arc<Self>, i: Weak<dyn Instrument>) {
-        lock(&self.room).instruments.push(i);
+    pub fn join(self: &Arc<Self>, tab: u64, i: Weak<dyn Instrument>) {
+        lock(&self.room).instruments.push((tab, i));
+    }
+
+    /// From now on the sound of these tabs, and only of these, is copied.
+    pub fn copy(&self, tabs: Vec<u64>) {
+        lock(&self.room).copied = tabs;
     }
 
     /// Something may have begun to play.
@@ -178,6 +197,7 @@ impl Mixer {
         let mut out: Vec<Frame> = Vec::new();
         let (mut at, mut last) = (0u64, Instant::now());
         let mut known: Option<Arc<dyn Device>> = None;
+        let mut rates: HashMap<u64, Resampler> = HashMap::new();
         loop {
             let d = self.device();
             if known.as_ref().is_none_or(|k| !Arc::ptr_eq(k, &d)) {
@@ -185,7 +205,8 @@ impl Mixer {
                 if known.replace(d.clone()).is_some() {
                     // Its positions mean something else.
                     let room = lock(&self.room);
-                    room.voices.iter().filter_map(Weak::upgrade).for_each(|v| v.forget_marks());
+                    room.voices.iter().filter_map(|v| v.1.upgrade()).for_each(|v| v.forget_marks());
+                    rates.clear();
                 }
             }
             let taken = d.taken();
@@ -193,24 +214,40 @@ impl Mixer {
             let until = taken + ahead.max(3 * d.chunk()).min(16 << 10);
             at = at.max(taken);
             let instruments: Vec<_>;
+            let copied: Vec<u64>;
             let voices: Vec<_> = {
                 let mut room = lock(&self.room);
-                room.instruments.retain(|v| v.strong_count() > 0);
-                instruments = room.instruments.iter().filter_map(Weak::upgrade).collect();
-                room.voices.retain(|v| v.strong_count() > 0);
-                room.voices.iter().filter_map(Weak::upgrade).collect()
+                room.instruments.retain(|v| v.1.strong_count() > 0);
+                instruments = room.instruments.iter().filter_map(|(t, i)| Some((*t, i.upgrade()?))).collect();
+                room.voices.retain(|v| v.1.strong_count() > 0);
+                copied = room.copied.clone();
+                room.voices.iter().filter_map(|(t, v)| Some((*t, v.upgrade()?))).collect()
             };
             out.clear();
             out.resize(until.saturating_sub(at) as usize, [0.0; 2]);
+            // What others may hear is mixed apart from the rest.
+            let mut parts: Vec<(u64, Vec<Frame>)> = copied.iter().map(|t| (*t, vec![[0.0; 2]; out.len()])).collect();
+            let place = |tab: u64| parts.iter().position(|p| p.0 == tab);
+            let places: Vec<_> = voices.iter().map(|v| v.0).chain(instruments.iter().map(|i| i.0)).map(place).collect();
             let mut any = false;
-            for v in &voices {
-                any |= v.add(at, &mut out, d.rate());
-            }
-            for i in &instruments {
-                any |= i.play(&mut out, d.rate());
+            for (n, place) in places.into_iter().enumerate() {
+                let to = place.map_or(&mut out, |p| &mut parts[p].1);
+                any |= match voices.get(n) {
+                    Some((_, v)) => v.add(at, to, d.rate()),
+                    None => instruments[n - voices.len()].1.play(to, d.rate()),
+                };
             }
             if any {
                 last = Instant::now();
+            }
+            rates.retain(|t, _| copied.contains(t));
+            for (tab, part) in &parts {
+                out.iter_mut().zip(part).for_each(|(o, f)| *o = [o[0] + f[0], o[1] + f[1]]);
+                if let Some(tell) = self.copier.get() {
+                    let mut copy = Vec::new();
+                    rates.entry(*tab).or_insert_with(|| Resampler::new(d.rate(), 48_000)).push(part, &mut copy);
+                    tell(*tab, &copy);
+                }
             }
             for f in &mut out {
                 *f = f.map(soft);
@@ -533,7 +570,7 @@ mod tests {
     fn what_is_heard_is_the_clock() {
         let tape = Arc::new(Tape(AtomicU64::new(0), Mutex::default()));
         let m = Mixer::new(Some(Box::new(Shop(tape.clone()))));
-        let (a, b) = (m.voice(), m.voice());
+        let (a, b) = (m.voice(1), m.voice(2));
         a.restart(5_000_000, 1.0);
         a.push(&[[0.25, 0.5]; 48_000]);
         assert_eq!(a.time(), None);
@@ -556,6 +593,63 @@ mod tests {
     }
 
     #[test]
+    fn others_hear_one_tab_only() {
+        let tape = Arc::new(Tape(AtomicU64::new(0), Mutex::default()));
+        let m = Mixer::new(Some(Box::new(Shop(tape.clone()))));
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let to = heard.clone();
+        assert!(m.copier.set(Box::new(move |tab, f| lock(&to).push((tab, f.to_vec())))).is_ok());
+        m.copy(vec![7]);
+        let (a, b) = (m.voice(7), m.voice(8));
+        for (v, frame) in [(&a, [0.25, 0.5]), (&b, [0.125, 0.0])] {
+            v.restart(0, 1.0);
+            v.push(&[frame; 48_000]);
+        }
+        lock(&a.queue).running = true;
+        b.run(true);
+        std::thread::sleep(Duration::from_millis(100));
+        // The loudspeaker gets both, the others only what they may have.
+        assert_eq!(lock(&tape.1)[2300], [0.375, 0.5]);
+        let all: Vec<Frame> =
+            lock(&heard).drain(..).inspect(|(tab, _)| assert_eq!(*tab, 7)).flat_map(|h| h.1).collect();
+        assert_eq!((all.len(), all[2300]), (lock(&tape.1).len(), [0.25, 0.5]));
+        m.copy(Vec::new());
+        std::thread::sleep(Duration::from_millis(60));
+        lock(&heard).clear();
+        tape.0.store(4000, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(lock(&heard).is_empty());
+        assert_eq!(lock(&tape.1)[6000], [0.375, 0.5]);
+    }
+
+    #[test]
+    fn blocks_of_a_graph_go_on() {
+        use crate::media::graph::param::{Event, What};
+        use crate::media::graph::{Graph, Live, OUTPUT};
+        let live = Live::new(Graph::new(48_000.0, 2), |_, _| {});
+        {
+            let mut g = live.lock();
+            // Louder by the same amount with each frame.
+            let ramp = g.add("constant", 0, 0, 0.0).expect("node");
+            let p = &mut g.node(ramp).expect("node").params[0];
+            p.set(0.0, 0.0);
+            p.plan(Event { time: 1.0, value: 1.0, what: What::Linear }, 0.0);
+            g.connect(ramp, 0, OUTPUT, 0, false);
+            g.start(ramp, 0.0, 0.0, None);
+        }
+        live.run(true);
+        let mut all: Vec<Frame> = Vec::new();
+        for n in [1200, 1, 127, 128, 129, 1222, 500] {
+            let mut out = vec![[0.0; 2]; n];
+            assert!(live.play(&mut out, 48_000));
+            all.extend(out);
+        }
+        for (i, f) in all.iter().enumerate() {
+            assert!((f[0] - i as f32 / 48_000.0).abs() < 1e-5, "{i}: {}", f[0]);
+        }
+    }
+
+    #[test]
     fn scripts_play_along() {
         use crate::media::graph::{Graph, Kind, LISTENER, Live, OUTPUT};
         let tape = Arc::new(Tape(AtomicU64::new(0), Mutex::default()));
@@ -574,9 +668,9 @@ mod tests {
             (t.clone(), film)
         };
         let weak = Arc::downgrade(&live);
-        m.join(weak);
+        m.join(0, weak);
         // The sound of a film goes through the graph, and only there.
-        let v = m.voice();
+        let v = m.voice(0);
         v.set_tap(tap);
         v.restart(0, 1.0);
         v.push(&[[0.5, 0.125]; 48_000]);

@@ -365,7 +365,7 @@ mod tests {
         let tell = move |e| {
             let _ = tx.lock().expect("lock").send(e);
         };
-        let p = Player::new(&Mixer::new(None), surface.clone(), tell, || {});
+        let p = Player::new((&Mixer::new(None), 0), surface.clone(), tell, || {});
         let filler = p.filler();
         let fetch = move |from: u64, length: u64| {
             let from = if ranges { (from as usize).min(file.len()) } else { 0 };

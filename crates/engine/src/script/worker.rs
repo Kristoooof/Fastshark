@@ -334,6 +334,7 @@ fn begin_worker(
     page.rules = Arc::new(if own { w.page.rules.handed_on() } else { Default::default() });
     let page = Arc::new(page);
     let setup = Setup {
+        tab: w.tab,
         viewport: w.viewport,
         scale: w.scale,
         visible: true,

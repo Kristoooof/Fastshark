@@ -5,6 +5,7 @@
 //! process says about itself: which site it is for was decided when it was
 //! started, and every request is held against that.
 
+use crate::capture::unpacked;
 use crate::film::{self, Desk};
 use crate::frames::Arrival;
 use crate::gpu;
@@ -13,6 +14,7 @@ use crate::proto::{
     Answer, Call, FileJob, Held, Hello, Hold, Kind, Named, Open, Path, Report, Served, SocketAction, SocketEvent, Step,
     TabInput, ToBrowser, ToSite,
 };
+use crate::share::Mix;
 use crate::shared::Picture;
 use crate::sound::Output;
 use crate::tab::Arrived;
@@ -128,6 +130,8 @@ pub struct Site {
     queued: Arc<AtomicUsize>,
     /// Tabs that somebody looks at.
     seen: Mutex<HashSet<u64>>,
+    /// Tabs and frames whose sound is wanted, and by whom.
+    heard: Mutex<HashMap<u64, Vec<Weak<Mix>>>>,
     films: OnceLock<Arc<Desk>>,
     gl: OnceLock<Arc<gpu::Desk>>,
     /// Microphones and cameras that it uses.
@@ -152,6 +156,16 @@ impl Site {
 
     pub fn is_allowed(&self, origin: &str, what: capture::Kind) -> bool {
         lock(&self.allowed).contains(&(origin.into(), what as u8))
+    }
+
+    /// Lets others have the sound of these tabs and frames, and of no others.
+    pub fn listen(&self, to: HashMap<u64, Vec<Weak<Mix>>>) {
+        let mut heard = lock(&self.heard);
+        let is_new = heard.len() != to.len() || !to.keys().all(|t| heard.contains_key(t));
+        if is_new {
+            self.send(ToSite::Listen(to.keys().copied().collect()));
+        }
+        *heard = to;
     }
 
     /// Sends something that is only good if it arrives soon.
@@ -441,6 +455,7 @@ impl Sites {
             origins: Mutex::default(),
             queued,
             seen: Mutex::default(),
+            heard: Mutex::default(),
             films: OnceLock::new(),
             gl: OnceLock::new(),
             holds: Mutex::default(),
@@ -625,11 +640,19 @@ impl Ear {
                 ToBrowser::Socket { id, action } => self.socket(&site, id, action),
                 ToBrowser::Speech { id, action } => self.speech(&site, id, action),
                 ToBrowser::Way { id, action } => self.way(&site, id, action),
-                ToBrowser::Grab { id, action: None } => site.release(id),
-                ToBrowser::Grab { id, action: Some(Hold::Stop(picture)) } => {
+                ToBrowser::Grab { id, action: action @ (None | Some(Hold::Stop(_))) } => {
                     let mut all = site.holds();
-                    if all.get_mut(&id).is_some_and(|h| h.stop(picture)) {
-                        all.remove(&id);
+                    let is_over = match action {
+                        Some(Hold::Stop(picture)) => all.get_mut(&id).is_some_and(|h| h.stop(picture)),
+                        _ => true,
+                    };
+                    let old = if is_over { all.remove(&id) } else { None };
+                    drop((all, old));
+                    // The tab does not say any more that it hears or sees.
+                    if is_over {
+                        let m = Box::new(ToBrowser::Grab { id, action: None });
+                        let ticket = self.waiting.enter(MAX_WAITING);
+                        (self.sink)(Event { site: self.id, what: What::Message(m, ticket) });
                     }
                 }
                 // The user has to be asked, so the window goes on with it.
@@ -660,6 +683,11 @@ impl Ear {
                     }
                 }
                 ToBrowser::Sound(on) => self.sound.get_or_init(|| Output::new(self.site.clone())).want(on),
+                ToBrowser::Heard { tab, sound } => {
+                    let to = lock(&site.heard).get(&tab).cloned().unwrap_or_default();
+                    let frames = if to.is_empty() { Vec::new() } else { unpacked(&sound.0) };
+                    to.iter().filter_map(Weak::upgrade).for_each(|m| m.push((self.id, tab), &frames));
+                }
                 ToBrowser::Pads => {
                     if !std::mem::replace(&mut pads, true) {
                         crate::pads::watch(self.site.clone());

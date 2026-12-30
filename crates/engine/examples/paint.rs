@@ -29,6 +29,7 @@ fn view(engine: &Arc<Engine>, address: &str, time: Duration) -> Result<View, Str
     let tx = Mutex::new(tx);
     let viewport = Viewport { width: SIZE.0 as f32, height: SIZE.1 as f32 };
     let setup = Setup {
+        tab: 0,
         viewport,
         scale: 1.0,
         visible: true,

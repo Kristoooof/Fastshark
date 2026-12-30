@@ -15,7 +15,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-const RATE: u32 = 48_000;
+pub const RATE: u32 = 48_000;
 /// Bytes that may wait for a site. What comes too late is of no use.
 pub const MAX_LATE: usize = 8 << 20;
 
@@ -41,17 +41,19 @@ pub trait Camera {
 /// What a site uses. Dropping it closes all.
 #[derive(Default)]
 pub struct Running {
-    sound: Option<Sender<()>>,
+    /// Whatever ends the sound when it is dropped.
+    sound: Option<Box<dyn Send>>,
     picture: Option<Arc<AtomicBool>>,
     /// A question about a passkey, which ends with this.
     pub key: Option<crate::keys::Question>,
 }
 
 impl Running {
-    /// Pictures that somebody else sends as long as this is on.
-    pub fn seeing(on: Arc<AtomicBool>) -> Running {
+    /// Pictures that somebody else sends as long as this is on, and sound as
+    /// long as that is there.
+    pub fn of_tab(on: Arc<AtomicBool>, sound: Option<Box<dyn Send>>) -> Running {
         let mut r = Running::default();
-        r.picture = Some(on);
+        (r.picture, r.sound) = (Some(on), sound);
         r
     }
 
@@ -118,7 +120,7 @@ pub fn open(site: &Weak<Site>, id: u64, wish: Wanted) -> Running {
     let count = usize::from(wish.sound.is_some()) + usize::from(wish.picture.is_some());
     if let Some(ear) = wish.sound {
         let (stop, stopped) = channel();
-        running.sound = Some(stop);
+        running.sound = Some(Box::new(stop));
         let (site, told) = (site.clone(), told.clone());
         spawn("microphone", move || listen(&site, id, &ear, &told, &stopped));
     }
@@ -189,11 +191,19 @@ fn locate(site: &Weak<Site>, id: u64, exact: bool, on: &AtomicBool) {
 
 type Told = Sender<Result<(bool, String), Why>>;
 
-fn send_sound(site: &Weak<Site>, id: u64, frames: &[Frame]) {
+/// With 16 bits, as it goes from one process to another.
+pub fn packed(frames: &[Frame]) -> Vec<u8> {
+    frames.iter().flatten().flat_map(|v| ((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).collect()
+}
+
+pub fn unpacked(bytes: &[u8]) -> Vec<Frame> {
+    let one = |b: &[u8; 4]| [[b[0], b[1]], [b[2], b[3]]].map(|v| f32::from(i16::from_le_bytes(v)) / 32768.0);
+    bytes.as_chunks::<4>().0.iter().map(one).collect()
+}
+
+pub fn send_sound(site: &Weak<Site>, id: u64, frames: &[Frame]) {
     let Some(site) = site.upgrade() else { return };
-    // Both sides are nearly always the same.
-    let bytes: Vec<u8> =
-        frames.iter().flatten().flat_map(|v| ((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).collect();
+    let bytes = packed(frames);
     site.send_late(bytes.len(), MAX_LATE, ToSite::Grab { id, event: Held::Sound(Blob(bytes)) });
 }
 
@@ -360,7 +370,9 @@ impl Camera for Fake {
 
 impl Site {
     /// Lets the site use devices, which the user has allowed.
-    pub fn grab(self: &Arc<Site>, id: u64, wish: Wanted) {
+    pub fn grab(self: &Arc<Site>, id: u64, mut wish: Wanted) {
+        // Only tabs can be heard, and `Share` looks after them.
+        wish.sound.take_if(|_| wish.picture.as_ref().is_some_and(|p| p.screen));
         let running = open(&Arc::downgrade(self), id, wish);
         self.holds().insert(id, running);
     }

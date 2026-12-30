@@ -72,7 +72,7 @@ impl World {
             let _ = inbox.lock().unwrap_or_else(PoisonError::into_inner).send(Msg::Film(id, number, e));
         };
         let sink = self.sink.clone();
-        let player = Player::new(&self.engine.mixer, surface.clone(), tell, move || sink(Output::Film));
+        let player = Player::new((&self.engine.mixer, self.tab), surface.clone(), tell, move || sink(Output::Film));
         player.set_visible(self.visible || self.small == Some(id));
         if let Some(t) = self.sounds.taps.get(&id) {
             player.set_tap(t.clone());

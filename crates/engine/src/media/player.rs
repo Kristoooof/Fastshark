@@ -736,7 +736,7 @@ impl Work {
 
 impl Player {
     pub fn new(
-        mixer: &Arc<Mixer>,
+        (mixer, tab): (&Arc<Mixer>, u64),
         surface: Arc<Surface>,
         tell: impl Fn(Event) + Send + Sync + 'static,
         show: impl Fn() + Send + Sync + 'static,
@@ -773,7 +773,7 @@ impl Player {
         let shared = Arc::new(Shared {
             state: Mutex::new(state),
             wake: Condvar::new(),
-            voice: mixer.voice(),
+            voice: mixer.voice(tab),
             mixer: mixer.clone(),
             surface,
             tell: Box::new(tell),

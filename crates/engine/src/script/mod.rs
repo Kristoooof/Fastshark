@@ -427,6 +427,8 @@ impl From<usize> for History {
 }
 
 pub struct Setup {
+    /// The tab that is heard when something here plays, see [`crate::media::sound::Mixer::copy`].
+    pub tab: u64,
     pub viewport: Viewport,
     pub scale: f32,
     pub visible: bool,
@@ -598,6 +600,8 @@ struct Last {
 /// One page as its scripts see it.
 pub(crate) struct World {
     engine: Arc<Engine>,
+    /// See `Setup::tab`.
+    tab: u64,
     /// As it was laid out last.
     page: Arc<Page>,
     sink: Sink,
@@ -916,6 +920,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
             .collect(),
         page,
         engine,
+        tab: setup.tab,
         sink,
         inbox,
         frames: HashMap::default(),

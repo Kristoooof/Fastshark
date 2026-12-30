@@ -222,6 +222,7 @@ impl Worker {
     fn start(self: &Arc<Self>, engine: &Arc<Engine>) -> Option<Script> {
         let page = crate::page::from_html(engine, &self.script, "");
         let setup = Setup {
+            tab: 0,
             viewport: crate::Viewport { width: 0.0, height: 0.0 },
             scale: 1.0,
             visible: true,

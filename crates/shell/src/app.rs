@@ -106,6 +106,8 @@ struct App {
     /// The same for tabs that somebody sees who is not at this window.
     seats: HashMap<u64, Screen>,
     shares: Vec<Share>,
+    /// The processes of those with sound.
+    heard: Vec<Arc<Site>>,
     /// Pages in frames that other processes make.
     frames: Frames,
     profile: Arc<Profile>,
@@ -231,6 +233,7 @@ pub fn run(
         screen: Screen::default(),
         seats: HashMap::new(),
         shares: Vec::new(),
+        heard: Vec::new(),
         profile: Arc::new(profile),
         proxy,
         context,
@@ -751,6 +754,7 @@ impl App {
             }
             ToBrowser::Port { port, parcel } => self.frames.port(site, port, parcel),
             ToBrowser::Grab { id, action: Some(Hold::Open(page, wish)) } => self.asks_to_grab(site, id, &page, wish),
+            ToBrowser::Grab { .. } => self.look_again(),
             ToBrowser::Frame { tab, doc, buffer, half, changed, holes, .. } => {
                 if self.screen.frame(site, tab, doc, buffer, half) {
                     self.frames.holes(tab, &holes);
@@ -1142,6 +1146,9 @@ impl App {
         let what = match (&wish.sound, &wish.picture) {
             _ if wish.place.is_some() => "tudni szeretné, hol vagy",
             _ if wish.paste => "látni szeretné, mit másoltál ki legutóbb (a vágólapodat)",
+            (Some(_), Some(p)) if p.screen => {
+                "látni szeretné a képernyődet, egy másik lapodat vagy egy ablakodat. Amíg engeded, mindent lát, ami azon van, és ha egy lapot választasz, a hangját is hallja"
+            }
             (_, Some(p)) if p.screen => {
                 "látni szeretné a képernyődet, egy másik lapodat vagy egy ablakodat. Amíg engeded, mindent lát, ami azon van"
             }
@@ -1618,8 +1625,9 @@ impl App {
     /// Shows a tab to a page, which the user has allowed.
     fn share(&mut self, tab: u64, a: &mut Asked) {
         let index = self.tabs.iter().position(|t| t.id == tab && t.site.is_some());
-        let (Some(index), Some(eye)) = (index, &a.wish.picture) else { return };
-        let share = Share::new(&a.site, std::mem::take(&mut a.id), tab, eye);
+        let Some(index) = index else { return };
+        let Some(share) = Share::new(&a.site, a.id, tab, &a.wish) else { return };
+        a.id = 0;
         let is_first = !self.is_shared(tab);
         self.shares.push(share);
         if is_first && index != self.active {
@@ -1659,7 +1667,29 @@ impl App {
         });
     }
 
+    /// Tells the processes of tabs that others hear, and those that were heard.
+    fn pass_sound(&mut self) {
+        let mut wanted: HashMap<u64, HashMap<u64, Vec<_>>> = HashMap::new();
+        let mut sites = std::mem::take(&mut self.heard);
+        for s in self.shares.iter().filter(|s| s.sound.strong_count() > 0) {
+            for (slot, site) in self.frames.slots_of(s.tab) {
+                wanted.entry(site.id).or_default().entry(slot).or_default().push(s.sound.clone());
+                if !sites.iter().any(|o| o.id == site.id) {
+                    sites.push(site);
+                }
+            }
+        }
+        for s in sites {
+            let to = wanted.remove(&s.id);
+            s.listen(to.clone().unwrap_or_default());
+            if to.is_some() {
+                self.heard.push(s);
+            }
+        }
+    }
+
     fn watch_shares(&mut self) -> Option<Instant> {
+        self.pass_sound();
         if self.shares.is_empty() {
             return None;
         }

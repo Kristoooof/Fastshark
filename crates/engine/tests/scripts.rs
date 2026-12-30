@@ -295,6 +295,7 @@ fn draw_changes(root: &str, seed: u32) {
     let tx = Mutex::new(tx);
     let (width, height, scale) = (400u32, 300u32, 1.25);
     let setup = Setup {
+        tab: 0,
         viewport: Viewport { width: 320.0, height: 240.0 },
         scale,
         visible: true,
@@ -652,6 +653,7 @@ fn films_alone() {
     let (tx, rx) = channel();
     let tx = Mutex::new(tx);
     let setup = Setup {
+        tab: 0,
         viewport: Viewport { width: 400.0, height: 300.0 },
         scale: 1.0,
         visible: true,
@@ -719,6 +721,7 @@ fn in_the_background() {
     let (tx, rx) = channel();
     let tx = Mutex::new(tx);
     let setup = Setup {
+        tab: 0,
         viewport: Viewport { width: 800.0, height: 600.0 },
         scale: 1.0,
         visible: false,
@@ -765,6 +768,7 @@ fn clipboard() {
     let (tx, rx) = channel();
     let tx = Mutex::new(tx);
     let setup = Setup {
+        tab: 0,
         viewport: Viewport { width: 800.0, height: 600.0 },
         scale: 1.0,
         visible: true,
@@ -846,6 +850,7 @@ fn freezing() {
         let (tx, rx) = channel();
         let tx = Mutex::new(tx);
         let setup = Setup {
+            tab: 0,
             viewport: Viewport { width: 800.0, height: 600.0 },
             scale: 1.0,
             visible: true,
@@ -1115,6 +1120,7 @@ fn game_controllers() {
     let (tx, rx) = channel();
     let tx = Mutex::new(tx);
     let setup = Setup {
+        tab: 0,
         viewport: Viewport { width: 800.0, height: 600.0 },
         scale: 1.0,
         visible: true,

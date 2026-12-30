@@ -840,7 +840,8 @@ A három nagy böngésző közös felületeiből 93 hiányzik. Üres vagy hamis 
   sorrendjével. Ha a lap a `blur` közben máshová teszi a fókuszt, az marad (felugró ablakok használják).
 - **Időzítők háttérben nyitott lapon** ✔ (0.26.0): a háttérben indított ismétlődő időzítő akkor is másodpercenként egyszer járt, amikor a lapot már nézték.
 - **Egyetlen lap megosztása** ✔ (0.26.0; `share.rs`): hívásban a képernyő helyett egy másik lap is választható, a kereteivel és az egérnyíllal. A
-  megosztott lap háttérben is rajzolja magát, a fülén „Megosztva” áll, és a menüjéből le lehet állítani. A hangja még nem megy át.
+  megosztott lap háttérben is rajzolja magát, a fülén „Megosztva” áll, és a menüjéből le lehet állítani. A hangja is átmegy (0.28.0),
+  a benne lévő idegen keretekével együtt, de a webhely többi lapjáé nem: a lapok hangját külön keverjük (`Mixer::copy`).
 - **Másolás és beillesztés** ✔ (0.26.0): a lapok megkapják a `copy`, `cut` és `paste` eseményt (egy korábbi szigorítás óta egyik sem érkezett meg),
   formázott szöveggel; képet is lehet beilleszteni (képernyőkép a csevegőbe) és `navigator.clipboard.write`-tal másolni.
 - **Billentyűk előbb a lapnak** ✔ (0.26.0): `Ctrl+C`, `V`, `X`, `A`, `F`, `D`… először a lapé, és csak akkor az ablaké, ha a lap nem kérte magának. A
@@ -854,7 +855,7 @@ A három nagy böngésző közös felületeiből 93 hiányzik. Üres vagy hamis 
 - **Beillesztés gomb** ✔ (0.26.0): `navigator.clipboard.readText` és `read`; a böngésző rákérdez, a válasz a webhelyre és a bezárásig szól.
 - **Helymeghatározás** ✔ (0.24.0; `os/place.rs`): a Windows helyszolgáltatásával, ugyanazzal a kérdéssel, mint a kamera.
 - **Hátravan a hívásokból:** a mi `.local` nevünk megmondása a házon belüli többi gépnek (a Windows tűzfala rákérdezne), üres üzenet küldése, újraküldés, ha a lap letiltja az `rtx`-et (ezt a kettőt a `str0m` könyvtár
-  nem tudja), a megosztott lap hangja.
+  nem tudja), a teljes képernyővel a gép hangja.
 - Hátravan, nagyság szerint: WebGPU (a hiány nagy része), WebTransport, EME ClearKey.
 
 ### 17/b. A 0.22.0 kipróbálása után – 0.24.0
@@ -881,6 +882,11 @@ A Reddit a mi gépünket minden böngészővel kitiltja, ezért a leírt hibáka
   sorok magassága, ablakot kitöltő `body`, százalékos magasság). Ettől jó a menetrendek.hu és a Jellyfin belépő oldala.
 - **Hátravan:** a `nextHopProtocol` még találgat; több sorra tört elemnél az `absolute` rész a saját sorához igazodik; a doctype nélküli oldalakon a
   mértékegység nélküli méretek és a kis- és nagybetűt nem különböztető osztálynevek; a `scrollTo` még nem ad ígéretet vissza.
+
+### 20. A hiányzók folytatása (0.28.0)
+- **Szkriptek hangja** ✔: a Web Audio hangja 25 ezredmásodpercenként kihagyott pár mintát, mert a megkezdett blokk maradékát eldobtuk. Ez minden
+  így előállított vagy átvezetett hangot rontott. Mérve: hívásban 5 másodperc alatt 188 törés helyett 0.
+- **A figyelést jelző pont** ✔ eltűnik a fülről, amint a lap már nem hall és nem lát, vagy ha nem is volt mikrofon.
 
 ### 18. A maradék CSS – 14 kész a 16-ból (0.22.0)
 A három nagy böngésző közös tulajdonságaiból 16 volt ismeretlen. Csak az számít ismertnek, ami tényleg látszik.

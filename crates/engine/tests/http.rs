@@ -165,6 +165,7 @@ fn console(e: &Arc<Engine>, page: Arc<Page>) -> (Vec<String>, Script) {
     let (tx, rx) = std::sync::mpsc::channel();
     let tx = Mutex::new(tx);
     let setup = Setup {
+        tab: 0,
         viewport: fastshark_engine::Viewport { width: 800.0, height: 600.0 },
         scale: 1.0,
         visible: true,

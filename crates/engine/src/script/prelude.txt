@@ -1,4 +1,4 @@
-5331997388131865568 80
+5065438544980345841 80
 494 581 0 2 2 Object
 598 695 0 3 3 Object
 712 843 0 2 2 called hidden window
@@ -1313,73 +1313,73 @@
 682251 683076 0 2 2 plain inWord
 683144 683807 0 1 1 $ wish lights doc reading search window Math
 683874 698267 0 0 0 DOMException quiet S undefined structuredClone EventTarget illegal hidden PLACES stateOf handlers sealed window Event need TypeError getters AbortSignal location dictionary Object $ String doc Map dispatch trust decodeURIComponent ErrorEvent AbortController HERE keepOf settle Promise promise travel runUrl goTo reloads tagged CAME newPlace
-698609 726440 0 0 0 DOMException crypto EventTarget undefined S illegal hidden Set String dictionary Promise handlers $ setInterval Math clearInterval isFinite TypeError Event need dispatch trust Symbol Blob Uint8Array DataView Float64Array codecs Boolean TELLS now ErrorEvent promise Float32Array performance Map Array Object sealed window HTMLVideoElement AudioContext GainNode tagged
-726847 731111 0 0 0 undefined S hidden need TypeError getters accessor ArrayBuffer tagged ReadableStream WritableStream $ Worker MessageChannel TURNING illegal String Event Map promise DOMException
-731404 731557 0 0 0 $ turns accessor S hidden getters tagged illegal need handlers trust dispatch promise dictionary streams sealed now
-732058 732151 0 1 0 undefined streams
-732224 736004 0 0 0 DOMException sealed window undefined S illegal hidden need TypeError String ReadableStream view promise $ Infinity Response Uint8Array RangeError Promise codecs tagged
-736149 750294 0 0 0 TypeError String Set RegExp URL Object undefined hidden S getters tagged
-750386 753802 0 0 0 Event getters sealed Object EventTarget handlers S hidden LISTENERS doc Boolean undefined TypeError $ String Date dispatch trust need tagged
-753945 766954 0 0 0 sealed DOMException $ Uint8Array Symbol undefined TypeError String Array ArrayBuffer AbortSignal Promise location streams S Object CredentialsContainer structuredClone atob
-767309 796060 0 0 0 Math DOMException TypeError String illegal S need Object hidden isFinite sealed getters Symbol Array Map RangeError undefined CSS DOMMatrix accessor called $ tagged
-796575 796727 0 0 0 cached values getComputedStyle
-796800 796934 0 0 0 cached values
-796975 797091 0 0 0 cached values
-797567 805247 0 1 1 handlers Object window $ Event hidden need DOMException Promise dictionary Request TypeError undefined dispatch trust Response FACTS BODY isTaken consume Headers GUARD Uint8Array String quiet S illegal packed oneOf unpacked location service getters define tagged expose
-805419 805986 0 2 2 $ Object window hidden undefined FACES Reflect
-806683 806782 0 1 1 undefined a
-806803 807145 0 4 4 accessor HTMLElement
-807421 807563 0 1 1 cached CACHE marked
-807702 807799 0 2 0 undefined S illegal hidden Set
-807848 807970 0 0 0 S STATES
-807975 808076 0 1 1 String S #show
-808081 808172 0 1 1 S String #show
-809102 809338 0 1 1 S DOMException
-809371 809555 0 2 0 undefined S illegal hidden OwnValidity NO_FAULTS CustomStateSet
-809718 809927 0 0 0 inForms listOf NodeList Array
-809932 810103 0 1 1 inForms need S FormData File undefined String
-810108 810597 0 3 0 inForms NO_FAULTS Object Boolean TypeError S OwnValidity String
-810791 810949 0 0 0 dispatch S trust Event
-810954 811051 0 0 0 $ S
-811064 811278 0 0 0 ARIA accessor ElementInternals S undefined
-811406 812047 0 0 0 DOMException Array own ElementInternals S
-812153 812480 0 1 1 own S formOf offBy FormData
-812621 844566 0 0 0 sealed accessor S undefined getters Number isFinite illegal hidden Math constants DOMRect DOMPoint DOMMatrix parseFloat String DOMException Object Symbol WeakMap SVGGraphicsElement getComputedStyle doc SVGElement cached DOMMatrixReadOnly tags window define tagged Boolean SVGAElement need SVGMarkerElement SVGSVGElement CSS isNaN TypeError FUNC FILTERS PLAIN_PART RegExp SVGFEImageElement SVGMPathElement expose
-846129 846369 0 1 1 having window PLAIN_PART Boolean
-846419 846825 0 4 4 sealed Object EventTarget handlers S hidden LISTENERS getters
-846845 846949 0 3 2 called Promise DOMException
-847182 847279 0 0 0 doc window
-847330 847574 0 1 1 EventTarget S window dispatch trust Event
-848658 848761 0 1 1 $
-848817 849725 0 1 1 undefined Promise TypeError PERMISSIONS String PermissionStatus S mayGrab hidden LISTENERS
-849847 849944 0 1 0 undefined promised streams
-849946 850048 0 1 0 undefined promised streams
-850075 850271 0 0 0 
-850409 850633 0 3 3 TypeError k navigator
-850845 850988 0 1 1 
-851333 851413 0 0 0 
-851580 853883 0 5 5 TypeError undefined watches Math Infinity clearTimeout watching $ streams GeolocationPositionError S setTimeout last window Date JSON numbers GeolocationPosition GeolocationCoordinates
-853939 854063 0 3 1 undefined need locate
-854065 854187 0 3 1 undefined need locate
-854189 854269 0 1 1 need watching
-854348 854802 0 1 1 DOMException doc $ Promise streams
-854927 855281 0 0 0 copied Blob Object ClipboardItem
-855450 855723 0 1 1 held
-855821 857773 0 3 2 undefined String Promise DOMException TypeError held Lock S turn $
-857779 857971 0 0 0 held Promise
-858188 858465 0 2 1 need Object String $ dispatch trust Event
-858579 858705 0 1 0 undefined $ Promise
-859542 860100 0 2 2 sealed PLUGINS TypeError Object need hidden Symbol Array
-860416 873626 0 0 0 DOMException Array String NaN isNaN Set Math Boolean undefined Object S illegal hidden TypeError constants need Document tagged expose
-873820 922461 0 0 0 Map Float32Array DOMException Number TypeError Math FinalizationRegistry $ S hidden need undefined Array illegal RangeError EventTarget getters Object accessor String handlers Infinity Event WeakMap streams HTMLMediaElement WeakRef ArrayBuffer Promise report say Set window performance dispatch trust doc promise packed WORKERS ErrorEvent Symbol dictionary MessageChannel tagged expose
-924452 924592 0 0 0 BRAND is TypeError get
-927867 928020 0 2 2 Object where place
-928356 928735 0 0 0 module TypeError $ String address doc DOMException
-929425 929536 0 2 2 DOMException
-930402 930483 0 0 0 making illegal hidden S
-930535 931340 0 1 1 Set undefined TypeError String no
-931360 932138 0 2 2 need String TypeError no KNOWN wants LISTED tell
-932607 933227 0 3 3 before unpacked load tell String making MADE KNOWN LISTED report
-933245 934063 0 7 7 frame MADE Float32Array Object Array ArrayBuffer report tell
-934085 934198 0 0 0 early $
-934219 934380 0 1 1 $ eval begin report
+698609 726461 0 0 0 DOMException crypto EventTarget undefined S illegal hidden Set String dictionary Promise handlers $ setInterval Math clearInterval isFinite TypeError Event need dispatch trust Symbol Blob Uint8Array DataView Float64Array codecs Boolean TELLS now ErrorEvent promise Float32Array performance Map Array Object sealed window HTMLVideoElement AudioContext GainNode tagged
+726868 731132 0 0 0 undefined S hidden need TypeError getters accessor ArrayBuffer tagged ReadableStream WritableStream $ Worker MessageChannel TURNING illegal String Event Map promise DOMException
+731425 731578 0 0 0 $ turns accessor S hidden getters tagged illegal need handlers trust dispatch promise dictionary streams sealed now
+732079 732172 0 1 0 undefined streams
+732245 736025 0 0 0 DOMException sealed window undefined S illegal hidden need TypeError String ReadableStream view promise $ Infinity Response Uint8Array RangeError Promise codecs tagged
+736170 750315 0 0 0 TypeError String Set RegExp URL Object undefined hidden S getters tagged
+750407 753823 0 0 0 Event getters sealed Object EventTarget handlers S hidden LISTENERS doc Boolean undefined TypeError $ String Date dispatch trust need tagged
+753966 766975 0 0 0 sealed DOMException $ Uint8Array Symbol undefined TypeError String Array ArrayBuffer AbortSignal Promise location streams S Object CredentialsContainer structuredClone atob
+767330 796081 0 0 0 Math DOMException TypeError String illegal S need Object hidden isFinite sealed getters Symbol Array Map RangeError undefined CSS DOMMatrix accessor called $ tagged
+796596 796748 0 0 0 cached values getComputedStyle
+796821 796955 0 0 0 cached values
+796996 797112 0 0 0 cached values
+797588 805268 0 1 1 handlers Object window $ Event hidden need DOMException Promise dictionary Request TypeError undefined dispatch trust Response FACTS BODY isTaken consume Headers GUARD Uint8Array String quiet S illegal packed oneOf unpacked location service getters define tagged expose
+805440 806007 0 2 2 $ Object window hidden undefined FACES Reflect
+806704 806803 0 1 1 undefined a
+806824 807166 0 4 4 accessor HTMLElement
+807442 807584 0 1 1 cached CACHE marked
+807723 807820 0 2 0 undefined S illegal hidden Set
+807869 807991 0 0 0 S STATES
+807996 808097 0 1 1 String S #show
+808102 808193 0 1 1 S String #show
+809123 809359 0 1 1 S DOMException
+809392 809576 0 2 0 undefined S illegal hidden OwnValidity NO_FAULTS CustomStateSet
+809739 809948 0 0 0 inForms listOf NodeList Array
+809953 810124 0 1 1 inForms need S FormData File undefined String
+810129 810618 0 3 0 inForms NO_FAULTS Object Boolean TypeError S OwnValidity String
+810812 810970 0 0 0 dispatch S trust Event
+810975 811072 0 0 0 $ S
+811085 811299 0 0 0 ARIA accessor ElementInternals S undefined
+811427 812068 0 0 0 DOMException Array own ElementInternals S
+812174 812501 0 1 1 own S formOf offBy FormData
+812642 844587 0 0 0 sealed accessor S undefined getters Number isFinite illegal hidden Math constants DOMRect DOMPoint DOMMatrix parseFloat String DOMException Object Symbol WeakMap SVGGraphicsElement getComputedStyle doc SVGElement cached DOMMatrixReadOnly tags window define tagged Boolean SVGAElement need SVGMarkerElement SVGSVGElement CSS isNaN TypeError FUNC FILTERS PLAIN_PART RegExp SVGFEImageElement SVGMPathElement expose
+846150 846390 0 1 1 having window PLAIN_PART Boolean
+846440 846846 0 4 4 sealed Object EventTarget handlers S hidden LISTENERS getters
+846866 846970 0 3 2 called Promise DOMException
+847203 847300 0 0 0 doc window
+847351 847595 0 1 1 EventTarget S window dispatch trust Event
+848679 848782 0 1 1 $
+848838 849746 0 1 1 undefined Promise TypeError PERMISSIONS String PermissionStatus S mayGrab hidden LISTENERS
+849868 849965 0 1 0 undefined promised streams
+849967 850069 0 1 0 undefined promised streams
+850096 850292 0 0 0 
+850430 850654 0 3 3 TypeError k navigator
+850866 851009 0 1 1 
+851354 851434 0 0 0 
+851601 853904 0 5 5 TypeError undefined watches Math Infinity clearTimeout watching $ streams GeolocationPositionError S setTimeout last window Date JSON numbers GeolocationPosition GeolocationCoordinates
+853960 854084 0 3 1 undefined need locate
+854086 854208 0 3 1 undefined need locate
+854210 854290 0 1 1 need watching
+854369 854823 0 1 1 DOMException doc $ Promise streams
+854948 855302 0 0 0 copied Blob Object ClipboardItem
+855471 855744 0 1 1 held
+855842 857794 0 3 2 undefined String Promise DOMException TypeError held Lock S turn $
+857800 857992 0 0 0 held Promise
+858209 858486 0 2 1 need Object String $ dispatch trust Event
+858600 858726 0 1 0 undefined $ Promise
+859563 860121 0 2 2 sealed PLUGINS TypeError Object need hidden Symbol Array
+860437 873647 0 0 0 DOMException Array String NaN isNaN Set Math Boolean undefined Object S illegal hidden TypeError constants need Document tagged expose
+873841 922482 0 0 0 Map Float32Array DOMException Number TypeError Math FinalizationRegistry $ S hidden need undefined Array illegal RangeError EventTarget getters Object accessor String handlers Infinity Event WeakMap streams HTMLMediaElement WeakRef ArrayBuffer Promise report say Set window performance dispatch trust doc promise packed WORKERS ErrorEvent Symbol dictionary MessageChannel tagged expose
+924473 924613 0 0 0 BRAND is TypeError get
+927888 928041 0 2 2 Object where place
+928377 928756 0 0 0 module TypeError $ String address doc DOMException
+929446 929557 0 2 2 DOMException
+930423 930504 0 0 0 making illegal hidden S
+930556 931361 0 1 1 Set undefined TypeError String no
+931381 932159 0 2 2 need String TypeError no KNOWN wants LISTED tell
+932628 933248 0 3 3 before unpacked load tell String making MADE KNOWN LISTED report
+933266 934084 0 7 7 frame MADE Float32Array Object Array ArrayBuffer report tell
+934106 934219 0 0 0 early $
+934240 934401 0 1 1 $ eval begin report

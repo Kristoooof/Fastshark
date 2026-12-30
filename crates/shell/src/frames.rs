@@ -501,6 +501,14 @@ impl Frames {
     }
 
     /// The processes that make pages in frames of a tab.
+    /// The page of a tab and all in frames there, by what their process calls
+    /// them.
+    pub fn slots_of(&self, tab: u64) -> Vec<(u64, Arc<Site>)> {
+        let root = self.roots.get(&tab).map(|r| (tab, r.slot.site.clone()));
+        let of = |(id, f): (u64, &Frame)| f.shown.as_ref().map(|s| (id, s.site.clone()));
+        root.into_iter().chain(self.of_tab(tab).filter_map(of)).collect()
+    }
+
     pub fn sites_of(&self, tab: u64) -> Vec<Arc<Site>> {
         let mut out: Vec<Arc<Site>> = Vec::new();
         for (_, f) in self.of_tab(tab) {

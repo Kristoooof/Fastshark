@@ -153,11 +153,7 @@ impl Client {
                 4 => Why::Unable,
                 _ => Why::Busy,
             }),
-            Held::Sound(b) => {
-                let one =
-                    |f: &[u8; 4]| [[f[0], f[1]], [f[2], f[3]]].map(|v| f32::from(i16::from_le_bytes(v)) / 32768.0);
-                capture::Event::Sound(b.0.as_chunks::<4>().0.iter().map(one).collect())
-            }
+            Held::Sound(b) => capture::Event::Sound(crate::capture::unpacked(&b.0)),
             Held::Picture(w, h, b) => capture::Event::Picture(w, h, b.0),
             Held::Ended(picture) => capture::Event::Ended(picture),
             Held::Place(p) => capture::Event::Place(p),
@@ -885,6 +881,11 @@ impl Site {
         engine.depot = Arc::new(Depot::remote(move |origin, c| line.file(origin, c)));
         engine.speech = Some(Arc::new(Outside(client.clone())));
         engine.mixer = Mixer::new(Some(Box::new(Outside(client.clone()))));
+        let line = client.clone();
+        let copier = move |tab, f: &[Frame]| {
+            line.send(&ToBrowser::Heard { tab, sound: Blob(crate::capture::packed(f)) });
+        };
+        let _ = engine.mixer.copier.set(Box::new(copier));
         if !hello.patient {
             let wake = Mutex::new(events.clone());
             engine.images.decode_in_background(move || {
@@ -1022,6 +1023,7 @@ impl Site {
                 self.client.speaker.0.lock().unwrap_or_else(PoisonError::into_inner).replace(ring);
                 self.client.speaker.1.notify_all();
             }
+            ToSite::Listen(tabs) => self.engine.mixer.copy(tabs),
             ToSite::NoBuffer { tab } => {
                 self.papers.remove(&tab);
                 if self.papers.is_empty() {
@@ -1176,6 +1178,7 @@ impl Site {
                 let _ = events.send(Event::Script { tab: id, doc, output: Box::new(output) });
             };
             let setup = Setup {
+                tab: id,
                 viewport: o.viewport,
                 scale: o.scale,
                 visible: o.visible,

@@ -89,7 +89,7 @@ fn new(vm: &mut Vm, c: Call) -> Res {
     let g = Arc::new(Live::new(Graph::new(rate, channels), tell));
     if live {
         let weak = Arc::downgrade(&g);
-        w.engine.mixer.join(weak);
+        w.engine.mixer.join(w.tab, weak);
     }
     w.sounds.graphs.insert(id, g);
     Ok(Value::Obj(vm.new_array(vec![Value::Num(id as f64), Value::Num(rate.into())])))

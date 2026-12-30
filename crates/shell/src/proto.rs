@@ -66,6 +66,8 @@ pub enum ToSite {
         rate: u32,
         handle: u64,
     },
+    /// What these tabs play is wanted as `Heard`, and nothing else.
+    Listen(Vec<u64>),
     Open(Box<Open>),
     /// The beginning of a page that will come with `Open`, so that its files can
     /// be loaded already.
@@ -135,7 +137,7 @@ wire!(enum ToSite {
     Way { id, news },
     Gl { id, event },
     Film { id, event },
-    Hello(h), Buffer { tab, id, width, height, handle }, NoBuffer { tab }, Port { port, parcel }, Sound { rate, handle }, Open(o), Early { tab, url, content_type, start }, Cancel { tab }, Tab { tab, input },
+    Hello(h), Buffer { tab, id, width, height, handle }, NoBuffer { tab }, Port { port, parcel }, Sound { rate, handle }, Listen(tabs), Open(o), Early { tab, url, content_type, start }, Cancel { tab }, Tab { tab, input },
     Close { tab }, Reply { id, answer }, Socket { id, event }, Speech { id, event }, Report { id }, Serve { id, url }, Ping, Cookies, Cleared, Screen(size), Dark(yes), Pads(all), Crash, TryEscape { file, address, other },
 });
 
@@ -631,6 +633,11 @@ pub enum ToBrowser {
     Pong,
     /// Something will be heard, or nothing any more.
     Sound(bool),
+    /// What a tab plays that others may hear: 48000 frames per second of 16 bits.
+    Heard {
+        tab: u64,
+        sound: Blob,
+    },
     /// Whether the system enforces the limits of the process.
     Confined(bool),
     /// What a test found out about the walls around the process.
@@ -645,7 +652,7 @@ wire!(enum ToBrowser {
     Gl { id, action },
     Film { id, action },
     Frame { tab, doc, buffer, half, changed, holes, clear }, Port { port, parcel }, Look { tab, doc, look }, Event { tab, doc, event }, Call { id, call },
-    Took { id, bytes }, Report { id, report }, Served { id, page }, Socket { id, action }, Speech { id, action }, Pong, Pads, Rumble { pad, time, strong, weak }, Sound(on), Confined(yes), Escaped(l), Broken(why),
+    Took { id, bytes }, Report { id, report }, Served { id, page }, Socket { id, action }, Speech { id, action }, Pong, Pads, Rumble { pad, time, strong, weak }, Sound(on), Heard { tab, sound }, Confined(yes), Escaped(l), Broken(why),
 });
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

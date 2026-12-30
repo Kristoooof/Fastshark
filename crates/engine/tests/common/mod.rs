@@ -79,6 +79,7 @@ pub fn console(html: &str) -> Vec<String> {
     let past = vec![Past { url: url.clone(), saved, same: true }];
     let history = History { length: 1, past, ..History::default() };
     let setup = Setup {
+        tab: 0,
         viewport: Viewport { width: 800.0, height: 600.0 },
         scale: 1.0,
         visible: true,
