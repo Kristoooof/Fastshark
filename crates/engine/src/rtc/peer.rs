@@ -10,6 +10,7 @@ use crate::media::codec::Picture;
 use crate::media::graph::{Cable, Tap};
 use crate::media::{Codec, Colors};
 use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -126,6 +127,13 @@ pub enum Order {
     /// The page wants pictures of this section again from the beginning.
     Lost(String),
     Limit(String, Option<u32>, u32),
+    /// A script sees the frames of a section on their way, or no longer. `true`:
+    /// those that we send.
+    Turn(String, bool, bool),
+    /// It is done with the one with this number.
+    Turned(u64, Vec<u8>),
+    /// The other side shall get a whole picture.
+    Whole(String),
     /// A key of a telephone, and how long it is held, in milliseconds.
     Tone(String, u8, char, u32),
     End,
@@ -167,7 +175,33 @@ pub enum Happened {
     /// The first sound or picture of a section has come.
     Began(String),
     Picture(String, Box<Picture>),
+    /// Goes on with [`Order::Turned`].
+    Moving(Box<Moving>),
 }
+
+/// A frame that a script may change.
+pub struct Moving {
+    pub section: String,
+    pub ours: bool,
+    pub number: u64,
+    pub key: bool,
+    pub pt: u8,
+    pub time: u32,
+    pub sequence: u64,
+    pub size: (usize, usize),
+    pub data: Vec<u8>,
+}
+
+/// What else is known about such a frame.
+enum Kept {
+    Said(u8, u64),
+    Made(u8, Made),
+    Heard(u64, Instant),
+    Seen(Codec, Coded),
+}
+
+/// So many may be on their way through a script.
+const MOST_KEPT: usize = 500;
 
 pub type Tell = Arc<dyn Fn(Happened) + Send + Sync>;
 
@@ -250,6 +284,8 @@ impl Peer {
             limits: HashMap::default(),
             estimate: 1_000_000,
             start: Instant::now(),
+            turned: Vec::new(),
+            kept: BTreeMap::new(),
         };
         let run = move || {
             let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.run(&rx)));
@@ -351,6 +387,9 @@ struct Work {
     limits: HashMap<String, u32>,
     estimate: u32,
     start: Instant,
+    /// Sections whose frames a script sees, and the frames that are there.
+    turned: Vec<(String, bool)>,
+    kept: BTreeMap<u64, (String, Kept)>,
 }
 
 enum Wanted {
@@ -523,6 +562,27 @@ impl Work {
                     m.about.less.store(less, Ordering::Relaxed);
                 }
                 self.share();
+            }
+            Order::Turn(section, ours, on) => {
+                self.turned.retain(|t| (&t.0, t.1) != (&section, ours));
+                if on {
+                    self.turned.push((section, ours));
+                }
+            }
+            Order::Turned(number, data) => {
+                let Some((section, k)) = self.kept.remove(&number) else { return };
+                match k {
+                    Kept::Said(pt, at) => self.speak(&section, pt, at, data, now),
+                    Kept::Made(pt, m) => self.show(&section, pt, Made { data, ..m }),
+                    Kept::Heard(at, came) => self.hear(&section, at, data.into(), came),
+                    Kept::Seen(codec, c) => self.see(&section, codec, Coded { data: data.into(), ..c }),
+                }
+            }
+            Order::Whole(section) => {
+                let all = self.shots.lock().unwrap_or_else(PoisonError::into_inner);
+                for (_, m) in all.iter().filter(|(s, _)| **s == section || s.split('~').next() == Some(&section)) {
+                    m.about.key.store(true, Ordering::Relaxed);
+                }
             }
             Order::Tone(section, pt, key, long) => self.tone(&section, pt, key, long, now),
             Order::End => {}
@@ -1087,13 +1147,48 @@ impl Work {
             out.extend(m.speak(now).into_iter().map(|(at, data)| (section.clone(), *pt, at, data)));
         }
         for (section, pt, at, data) in out {
-            let Some(rtc) = self.rtc.as_mut().filter(|r| r.is_connected()) else { return };
-            if let Some(w) = rtc.writer(Mid::from(section.as_str())) {
-                let time = MediaTime::new(at, str0m::media::Frequency::FORTY_EIGHT_KHZ);
-                let _ = w.write(Pt::from(pt), now, time, data);
+            if self.rtc.as_ref().is_none_or(|r| !r.is_connected()) {
+                return;
             }
-            self.drain();
+            if self.is_turned(&section, true) {
+                let about = (false, pt, at as u32, 0, (0, 0));
+                self.keep(section, true, about, data, Kept::Said(pt, at));
+            } else {
+                self.speak(&section, pt, at, data, now);
+            }
         }
+    }
+
+    fn speak(&mut self, section: &str, pt: u8, at: u64, data: Vec<u8>, now: Instant) {
+        let Some(rtc) = self.rtc.as_mut().filter(|r| r.is_connected()) else { return };
+        if let Some(w) = rtc.writer(Mid::from(section)) {
+            let time = MediaTime::new(at, str0m::media::Frequency::FORTY_EIGHT_KHZ);
+            let _ = w.write(Pt::from(pt), now, time, data);
+        }
+        self.drain();
+    }
+
+    fn is_turned(&self, section: &str, ours: bool) -> bool {
+        let base = section.split('~').next().unwrap_or(section);
+        self.turned.iter().any(|t| t.0 == base && t.1 == ours)
+    }
+
+    /// Lets a script have a frame. What it does not give back is lost.
+    fn keep(
+        &mut self,
+        section: String,
+        ours: bool,
+        (key, pt, time, sequence, size): (bool, u8, u32, u64, (usize, usize)),
+        data: Vec<u8>,
+        k: Kept,
+    ) {
+        self.next += 1;
+        let number = self.next;
+        self.kept.insert(number, (section.clone(), k));
+        while self.kept.len() > MOST_KEPT {
+            self.kept.pop_first();
+        }
+        self.say(Happened::Moving(Box::new(Moving { section, ours, number, key, pt, time, sequence, size, data })));
     }
 
     fn made(&mut self, section: &str, pt: u8, made: Option<Made>) {
@@ -1109,8 +1204,7 @@ impl Work {
             // Now it is known how large they are.
             self.share();
         }
-        let start = self.start;
-        let Some(rtc) = self.rtc.as_mut().filter(|r| r.is_connected()) else {
+        if self.rtc.as_ref().is_none_or(|r| !r.is_connected()) {
             // Nobody has seen it, so the next one must not need it.
             let all = self.shots.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(m) = all.get(section) {
@@ -1118,6 +1212,22 @@ impl Work {
             }
             return;
         };
+        if self.is_turned(section, true) {
+            let mut m = m;
+            let (time, data) = (self.time_of(&m) as u32, std::mem::take(&mut m.data));
+            let about = (m.key, pt, time, 0, m.size);
+            return self.keep(section.into(), true, about, data, Kept::Made(pt, m));
+        }
+        self.show(section, pt, m);
+    }
+
+    fn time_of(&self, m: &Made) -> u64 {
+        m.at.duration_since(self.start).as_micros() as u64 * 9 / 100 + 90_000
+    }
+
+    fn show(&mut self, section: &str, pt: u8, m: Made) {
+        let time = self.time_of(&m);
+        let Some(rtc) = self.rtc.as_mut().filter(|r| r.is_connected()) else { return };
         let (mid, size) = section.split_once('~').map_or((section, None), |(m, s)| (m, Some(s)));
         if let Some(mut w) = rtc.writer(Mid::from(mid)) {
             if let Some(size) = size {
@@ -1127,7 +1237,6 @@ impl Work {
                 let ours = VideoColorSpace { primaries: 1, transfer: 13, matrix: 6, range: 1, ..Default::default() };
                 w = w.color_space(ours);
             }
-            let time = m.at.duration_since(start).as_micros() as u64 * 9 / 100 + 90_000;
             let _ = w.write(Pt::from(pt), Instant::now(), MediaTime::from_90khz(time), m.data);
         }
         self.drain();
@@ -1146,10 +1255,12 @@ impl Work {
                     self.began.push(section.clone());
                     self.say(Happened::Began(section.clone()));
                 }
-                if let Some(e) = self.ears.get_mut(&section) {
-                    e.put(d.time.numer(), d.data, d.network_time);
+                let at = d.time.numer();
+                if self.is_turned(&section, false) {
+                    let about = (false, *d.pt, at as u32, last, (0, 0));
+                    return self.keep(section, false, about, d.data.to_vec(), Kept::Heard(at, d.network_time));
                 }
-                return;
+                return self.hear(&section, at, d.data, d.network_time);
             }
             str0m::format::Codec::Vp8 => Codec::Vp8,
             str0m::format::Codec::Vp9 => Codec::Vp9,
@@ -1158,6 +1269,35 @@ impl Work {
             _ => return,
         };
         let is_key = d.is_keyframe();
+        if !self.began.contains(&section) {
+            self.began.push(section.clone());
+            self.say(Happened::Began(section.clone()));
+        }
+        let p = self.count(&section, false);
+        p.pictures += 1;
+        p.keys += u64::from(is_key);
+        let colors = d.ext_vals.color_space.map(|c| Colors {
+            matrix: (c.matrix != 2).then_some(c.matrix),
+            transfer: (c.transfer != 2).then_some(c.transfer),
+            full: c.range == 2,
+        });
+        let mut c = Coded { key: is_key, whole: d.contiguous, colors, data: d.data };
+        if self.is_turned(&section, false) {
+            let data = std::mem::replace(&mut c.data, Arc::from([])).to_vec();
+            let about = (is_key, *d.pt, d.time.numer() as u32, last, (0, 0));
+            return self.keep(section, false, about, data, Kept::Seen(codec, c));
+        }
+        self.see(&section, codec, c);
+    }
+
+    fn hear(&mut self, section: &str, at: u64, data: Arc<[u8]>, came: Instant) {
+        if let Some(e) = self.ears.get_mut(section) {
+            e.put(at, data, came);
+        }
+    }
+
+    fn see(&mut self, section: &str, codec: Codec, c: Coded) {
+        let section = section.to_string();
         if self.viewers.get(&section).is_none_or(|v| v.0 != codec) {
             let (tell, back, name) = (self.tell.clone(), self.back.clone(), section.clone());
             let made = Viewer::new(codec, move |s| match s {
@@ -1170,20 +1310,8 @@ impl Work {
             let Some(v) = made else { return };
             self.viewers.insert(section.clone(), (codec, v));
         }
-        if !self.began.contains(&section) {
-            self.began.push(section.clone());
-            self.say(Happened::Began(section.clone()));
-        }
-        let p = self.count(&section, false);
-        p.pictures += 1;
-        p.keys += u64::from(is_key);
         if let Some((_, v)) = self.viewers.get(&section) {
-            let colors = d.ext_vals.color_space.map(|c| Colors {
-                matrix: (c.matrix != 2).then_some(c.matrix),
-                transfer: (c.transfer != 2).then_some(c.transfer),
-                full: c.range == 2,
-            });
-            v.put(Coded { key: is_key, whole: d.contiguous, colors, data: d.data });
+            v.put(c);
         }
     }
 
@@ -1417,6 +1545,7 @@ mod tests {
                     section: s.into(),
                     number: k + s.len() as u32 * again.map_or(5, |_| 1),
                     again,
+                    size: None,
                 })
                 .to_vec()
         };

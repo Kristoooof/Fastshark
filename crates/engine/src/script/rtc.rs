@@ -280,6 +280,25 @@ fn limit(vm: &mut Vm, c: Call) -> Res {
     order(vm, c, Order::Limit(section, bits, less))
 }
 
+/// `(call, section, whether ours, on)`: a script sees the frames of it.
+fn turn(vm: &mut Vm, c: Call) -> Res {
+    let (section, ours, on) = (arg_text(vm, c, 1)?, vm.arg(c, 2).truthy(), vm.arg(c, 3).truthy());
+    order(vm, c, Order::Turn(section, ours, on))
+}
+
+/// `(call, number of the frame, its bytes)`
+fn turned(vm: &mut Vm, c: Call) -> Res {
+    let Some(data) = bytes_of(vm, &vm.arg(c, 2)) else { return NOTHING };
+    let n = number(vm, c, 1) as u64;
+    order(vm, c, Order::Turned(n, data))
+}
+
+/// `(call, section, whether ours)`: a whole picture is wanted.
+fn whole(vm: &mut Vm, c: Call) -> Res {
+    let (section, ours) = (arg_text(vm, c, 1)?, vm.arg(c, 2).truthy());
+    order(vm, c, if ours { Order::Whole(section) } else { Order::Lost(section) })
+}
+
 /// `(call, section, kind of packet, key, milliseconds)`
 fn tone(vm: &mut Vm, c: Call) -> Res {
     let (section, pt, long) = (arg_text(vm, c, 1)?, number(vm, c, 2) as u8, number(vm, c, 4) as u32);
@@ -358,6 +377,14 @@ pub(super) fn happened(vm: &mut Vm, id: u64, h: Happened) {
             Happened::Waiting(n, count) => ("waiting", vec![num(n as f64), num(count as f64)]),
             Happened::Hung(n) => ("hung", vec![num(n as f64)]),
             Happened::Began(section) => ("began", vec![text_value(&section)]),
+            Happened::Moving(m) => {
+                let named = [text_value(&m.section), Value::Bool(m.ours), num(m.number as f64), Value::Bool(m.key)];
+                let about = [num(m.pt.into()), num(m.time.into()), num(m.sequence as f64)];
+                let size = [num(m.size.0 as f64), num(m.size.1 as f64)];
+                let about = list(vm, about.into_iter().chain(size));
+                let data = buffer(vm, m.data);
+                ("moving", named.into_iter().chain([data, about]).collect())
+            }
             Happened::Picture(section, p) => {
                 let data = super::codecs::halves(&p);
                 let known = |v: Option<u8>| num(v.map_or(2.0, f64::from));
@@ -400,5 +427,8 @@ pub const NATIVES: &[(&str, u32, Native)] = &[
     ("rtcPicture", 5, picture),
     ("rtcLimit", 4, limit),
     ("rtcTone", 5, tone),
+    ("rtcTurn", 4, turn),
+    ("rtcTurned", 3, turned),
+    ("rtcWhole", 3, whole),
     ("rtcNumbers", 1, numbers),
 ];

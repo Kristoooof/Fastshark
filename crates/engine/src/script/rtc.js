@@ -1,7 +1,7 @@
 // Calls between browsers (WebRTC). Here is what both sides agree on, written
 // down in descriptions (SDP); what goes through the line is made elsewhere (see
 // `rtc/peer.rs`), which hears of it once both have agreed.
-({ $, S, hidden, getters, tagged, illegal, need, handlers, trust, dispatch, promise, dictionary, streams, sealed, now }) => {
+({ turns, accessor, $, S, hidden, getters, tagged, illegal, need, handlers, trust, dispatch, promise, dictionary, streams, sealed, now }) => {
 const no = (m, name) => new DOMException(m, name), PC = 'RTCPeerConnection', CALLS = new Map(), NEXT = Symbol(), GIVE = Symbol(), ERROR = Symbol(), Track = streams('MediaStreamTrack'), Stream = streams('MediaStream');
 const tell = (o, e) => $.task(() => dispatch(o, trust(e), true)), simple = (o, type) => dispatch(o, trust(new Event(type)), true), uuid = () => crypto.randomUUID(), random = () => crypto.getRandomValues(new Uint32Array(1))[0] >>> 1 || 1;
 const sends = d => d === 'sendrecv' || d === 'sendonly', takes = d => d === 'sendrecv' || d === 'recvonly', way = (s, r) => s ? r ? 'sendrecv' : 'sendonly' : r ? 'recvonly' : 'inactive', turned = d => way(takes(d), sends(d)), both = (a, b) => way(sends(a) && sends(b), takes(a) && takes(b));
@@ -142,6 +142,22 @@ class RTCRtpReceiver {
   getParameters() { return { codecs: (this[S].transceiver[S].agreed || []).map(c => ({ ...c.channels ? { channels: c.channels } : {}, clockRate: c.clock, mimeType: `${this[S].kind}/${c.name}`, payloadType: c.pt, ...c.fmtp ? { sdpFmtpLine: c.fmtp } : {} })), headerExtensions: [], rtcp: { cname: '', reducedSize: true } }; }
   getContributingSources() { return []; } getSynchronizationSources() { const s = this[S]; if (!s.number || !s.pc[S].n) return []; const p = ($.rtcNumbers(s.pc[S].n) || [0, 0, 0, 0, []])[4].find(p => p[0] === s.transceiver[S].mid && !p[1]); return p ? [{ source: s.number, timestamp: performance.timeOrigin + now(), rtpTimestamp: 0, ...s.kind === 'audio' ? { audioLevel: p[8] } : {} }] : []; } getStats() { return stats(this[S].pc, this); } static getCapabilities(kind) { need(arguments, 1); return capable(kind, false); }
 }
+// Frames go through a script of the page.
+for (const [C, name, ours] of [[RTCRtpSender, 'RTCRtpSender', true], [RTCRtpReceiver, 'RTCRtpReceiver', false]]) {
+  const direct = s => { let on = null; const e = turns('ends')((id, data) => on([id, data])); return [{ used: true, post: m => e.take(m), get on() { return on; }, set on(f) { on = f; } }, { readable: e.readable, writable: e.writable }]; };
+  accessor(C.prototype, 'transform', function () { const s = this[S]; return !s.direct && s.turn || null; }, function (v) {
+    const to = `Failed to set the 'transform' property on '${name}': `, s = this[S]; if (v === undefined) v = null; if (v !== null && !(v instanceof turns('RTCRtpScriptTransform'))) throw new TypeError(to + "Failed to convert value to 'RTCRtpScriptTransform'."); if (v === s.turn) return;
+    if (v && v[S].used) throw no(to + 'Transform cannot be reused', 'InvalidStateError'); s.direct = false; if (s.turn) s.turn[S].on = null; s.turn = v; if (v) { v[S].used = true; v[S].on = m => through(this, ours, m); } turning(this, ours);
+  });
+  C.prototype.createEncodedStreams = { createEncodedStreams() { const to = `Failed to execute 'createEncodedStreams' on '${name}': `, s = this[S]; if (s.direct) throw no(to + 'Encoded streams already created', 'InvalidStateError'); const [turn, both] = direct(s); if (s.turn) s.turn[S].on = null; s.direct = true; s.turn = { [S]: turn }; turn.on = m => through(this, ours, m); turning(this, ours); return both; } }.createEncodedStreams;
+}
+const turning = (r, ours) => { const s = r[S], t = s.transceiver[S]; if (t.line && t.mid !== null) $.rtcTurn(s.pc[S].n, t.mid, ours, !!s.turn); };
+// What the script gives back, or asks for.
+const through = (r, ours, m) => {
+  const s = r[S], t = s.transceiver[S], n = s.pc[S].n; if (typeof m[0] === 'number') { $.rtcTurned(n, m[0], m[1]); return; } const [what, ticket, rid] = m, say = (...a) => { if (s.turn) s.turn[S].post([a[0], ticket, a[1]]); };
+  if (what === 'key' !== ours || s.kind !== 'video') { say('failed', what === 'key' ? 'Not a video sender.' : 'Not a video receiver.'); return; } if (ours && rid !== null && !(t.sizes || []).includes(rid)) { say('failed', 'There is no such encoding.'); return; }
+  $.rtcWhole(n, rid ? `${t.mid}~${rid}` : t.mid, ours); say('done');
+};
 const loud = (r, on) => { const from = r[S].from, t = r[S].track; if (from.muted === !on || t.readyState !== 'live') return; from.muted = !on; tell(t, new Event(on ? 'unmute' : 'mute')); };
 class RTCRtpTransceiver {
   constructor(k = undefined, pc, kind, o) { if (k !== S) illegal(); hidden(this, S, { pc, kind, mid: null, wish: o.direction || 'sendrecv', current: null, stopped: false, stopping: false, goes: false, comes: false, line: false, agreed: [], prefers: null, by: o.by }); this[S].sender = new RTCRtpSender(S, { pc, kind, transceiver: this, streams: o.streams || [], ...o.encodings ? { encodings: o.encodings } : {} }); this[S].receiver = new RTCRtpReceiver(S, { pc, kind, transceiver: this }); if (o.track) { this[S].sender[S].name = o.track.id; follow(this[S].sender, o.track); } }
@@ -330,7 +346,7 @@ const agree = (pc, offered, final) => {
     if (got && l.kind === 'audio' && !t[S].heard) { t[S].heard = true; $.rtcHear(s.n, l.mid, t.receiver[S].from.cable); }
   }
   if (live.length) { $.rtcAgree(s.n, text.join('\r\n') + '\r\n', s.leads, s.own.ufrag, s.own.pwd, streams_); s.line = true; for (const m of remote.media) for (const c of m.candidates) { if (!s.theirs.some(o => o.candidate === c)) { s.theirs.push(new RTCIceCandidate({ candidate: c, sdpMid: m.mid })); $.rtcCandidate(s.n, c); } } }
-  for (const t of s.transceivers) if (t[S].line) sending(t.sender);
+  for (const t of s.transceivers) if (t[S].line) { for (const [r, ours] of [[t.sender, true], [t.receiver, false]]) if (r[S].turn) turning(r, ours); sending(t.sender); }
   if (final) { for (const t of s.transceivers) { const x = t[S]; x.by0 = null; x.by1 = false; if (x.stopping && !x.stopped) stopped(t); } s.agreedLocal = local; s.agreedRemote = remote; s.before = null; signals(pc, 'stable'); s.needs = false; if (s.sctp) for (const c of s.channels.values()) make(pc, c); wants(pc); }
 };
 
@@ -352,6 +368,12 @@ $.rtcEvent = (n, kind, a, b, c, d, e, f, g, h) => {
     case 'waiting': { const x = s.channels.get(a); if (!x) break; const old = x[S].waits; x[S].waits = Math.min(old, b); if (old > x[S].low && x[S].waits <= x[S].low) simple(x, 'bufferedamountlow'); break; }
     case 'hung': { const x = s.channels.get(a); if (x) gone(x); break; }
     case 'began': { const t = s.transceivers.find(t => t[S].mid === a); if (t) loud(t.receiver, true); break; }
+    case 'moving': {
+      const [mid, rid] = a.split('~'), t = s.transceivers.find(t => t[S].mid === mid), r = t && (b ? t.sender : t.receiver)[S]; if (!r || !r.turn) { $.rtcTurned(n, c, e); break; } const video = r.kind === 'video', codec = t[S].agreed.find(c => c.pt === f[0]); let [pt, time, sequence, w, h] = f;
+      if (video && !b) { const v = new Uint8Array(e); if (d && codec && codec.name === 'VP8' && v[3] === 157 && v[4] === 1 && v[5] === 42) [w, h] = [v[6] | (v[7] & 63) << 8, v[8] | (v[9] & 63) << 8]; else if (r.from.last) [, w, h] = r.from.last; }
+      const id = r.frames = (r.frames || 0) + 1, meta = { contributingSources: [], mimeType: codec ? `${r.kind}/${codec.name}` : '', payloadType: pt, ...b ? {} : { receiveTime: now() }, rtpTimestamp: time, synchronizationSource: b ? rid ? (r.numbers.get(rid) || [0])[0] : r.number : r.number || 0, ...video ? { ...b ? { dependencies: d ? [] : [id - 1], frameId: id } : {}, height: h, spatialIndex: 0, temporalIndex: 0, width: w } : b ? {} : { sequenceNumber: sequence & 65535 } };
+      r.turn[S].post([c, video, video ? d ? 'key' : 'delta' : '', e, meta], [e]); break;
+    }
     case 'picture': { const t = s.transceivers.find(t => t[S].mid === a); if (!t) break; const r = t.receiver[S]; r.seen = (r.seen || 0) + 1; r.from.last = [b, c, d, [e, f, g]]; if (r.track.enabled) for (const f of [...r.from.ears]) f(r.from.last); break; }
   }
 };

@@ -140,6 +140,7 @@ pub fn compare_without(name: &str, but: &[&str]) {
     let got = console(&html).into_iter().map(|l| drive.as_ref().map_or(l.clone(), |d| l.replace(d, "/")));
     let got: Vec<String> = got.collect();
     let want = std::fs::read_to_string(folder().join(format!("scripts/{name}.txt"))).expect("expectation");
+    assert!(want.contains(" = "), "nothing to compare with");
     let mut wrong = String::new();
     for w in want.lines() {
         let title = w.split(" = ").next().unwrap_or_default();

@@ -3715,7 +3715,9 @@ const sharedKit = () => {
   handlers(SharedWorker.prototype, 'error'); tagged(SharedWorker); return { SharedWorker };
 };
 let early = $.worker ? [] : null;
-const arrived = (target, b) => { const [data, ports] = unpacked(b); return new MessageEvent('message', { data, ports }); };
+// So a worker knows what is for a call and not from the page.
+const TURNING = '\0turning';
+const arrived = (target, b) => { const [data, ports] = unpacked(b); if ($.worker && data && typeof data === 'object' && TURNING in data) return new (turns('RTCTransformEvent'))('rtctransform', { transformer: turns('begin')(data.port, data[TURNING]) }); return new MessageEvent('message', { data, ports }); };
 $.received = (kind, id, b) => {
   if (kind === 'me') { if (early) early.push(b); else dispatch(window, trust(arrived(window, b)), true); return; }
   if (kind === 'connect') { if (early) return void early.push(b); const port = MessagePort.receive(b[1][0]); dispatch(window, trust(new MessageEvent('connect', { data: null, ports: [port], source: port })), true); return; }
@@ -6842,7 +6844,37 @@ const streamKit = () => {
   return { MediaStreamTrack, CanvasCaptureMediaStreamTrack, MediaStreamTrackEvent, MediaStream, BlobEvent, MediaRecorder, MediaDeviceInfo, InputDeviceInfo, captured, audible, shows, grab, places, GRABS };
 };
 const TELLS = Symbol(), streams = onDemand(streamKit, $.worker ? [] : ['MediaStreamTrack', 'CanvasCaptureMediaStreamTrack', 'MediaStreamTrackEvent', 'MediaStream', 'BlobEvent', 'MediaRecorder', ...$.secure ? ['MediaDeviceInfo', 'InputDeviceInfo'] : []]);
-if (!$.worker) onDemand(() => $.rtcKit()({ $, S, hidden, getters, tagged, illegal, need, handlers, trust, dispatch, promise, dictionary, streams, sealed, now }), ['RTCSessionDescription', 'RTCIceCandidate', 'RTCCertificate', 'RTCIceTransport', 'RTCDtlsTransport', 'RTCSctpTransport', 'RTCDataChannel', 'RTCRtpSender', 'RTCRtpReceiver', 'RTCRtpTransceiver', 'RTCDTMFSender', 'RTCTrackEvent', 'RTCDataChannelEvent', 'RTCPeerConnectionIceEvent', 'RTCPeerConnectionIceErrorEvent', 'RTCError', 'RTCErrorEvent', 'RTCDTMFToneChangeEvent', 'RTCStatsReport', 'RTCPeerConnection', 'webkitRTCPeerConnection']);
+// Frames of a call that a script may change on their way, mostly to encrypt
+// them. The page passes them on to the worker and back.
+const turnKit = () => {
+  const coded = (name, isVideo) => { const C = { [name]: class {
+    constructor(k, s = undefined) { if (k === S) { hidden(this, S, s); return; } need(arguments, 1); if (!(k instanceof C)) throw new TypeError(`Failed to construct '${name}': parameter 1 is not of type '${name}'.`); const o = k[S], m = s && s.metadata; hidden(this, S, { ...o, id: 0, data: o.data.slice(0), meta: { ...o.meta, ...m } }); }
+    getMetadata() { const m = this[S].meta; return { ...m, contributingSources: [...m.contributingSources], ...m.dependencies ? { dependencies: [...m.dependencies] } : {} }; }
+    toString() { const { data, meta } = this[S]; return `${name}{rtpTimestamp: ${meta.rtpTimestamp}, size: ${data.byteLength} bytes${isVideo ? `, type: ${this[S].type}` : ''}}`; }
+  } }[name]; getters(C.prototype, { ...isVideo ? { type() { return this[S].type; } } : {}, timestamp() { return this[S].meta.rtpTimestamp; } }); accessor(C.prototype, 'data', function () { return this[S].data; }, function (v) { if (!(v instanceof ArrayBuffer)) throw new TypeError(`Failed to set the 'data' property on '${name}': Failed to convert value to 'ArrayBuffer'.`); this[S].data = v; }); return tagged(C), C; };
+  const RTCEncodedVideoFrame = coded('RTCEncodedVideoFrame', true), RTCEncodedAudioFrame = coded('RTCEncodedAudioFrame', false);
+  // Both ends of the way through a script. `give` gets what comes out of it.
+  const ends = give => {
+    let c = null; const readable = new ReadableStream({ start(x) { c = x; } }, { highWaterMark: 0 });
+    const writable = new WritableStream({ write(f) { if (!(f instanceof RTCEncodedVideoFrame || f instanceof RTCEncodedAudioFrame)) throw new TypeError('Invalid frame'); const s = f[S]; if (s.id) { const { id, data } = s; s.id = 0; give(id, data); } } });
+    // Nobody reads: what is too old is of no use.
+    return { readable, writable, take([id, video, type, data, meta]) { if (c.desiredSize > -300) c.enqueue(new (video ? RTCEncodedVideoFrame : RTCEncodedAudioFrame)(S, { id, type, data, meta })); } };
+  };
+  const kit = { RTCEncodedVideoFrame, RTCEncodedAudioFrame, ends };
+  if (!$.worker) { class RTCRtpScriptTransform { constructor(worker, options = undefined, transfer = undefined) { const to = "Failed to construct 'RTCRtpScriptTransform': "; need(arguments, 1); if (!(worker instanceof Worker)) throw new TypeError(to + "parameter 1 is not of type 'Worker'."); const { port1, port2 } = new MessageChannel(); Worker.prototype.postMessage.call(worker, { [TURNING]: options, port: port2 }, [port2, ...transfer || []]); hidden(this, S, { used: false, post: (m, l) => port1.postMessage(m, l), on: null }); port1.onmessage = e => { if (this[S].on) this[S].on(e.data); }; } } tagged(RTCRtpScriptTransform); return { ...kit, RTCRtpScriptTransform }; }
+  class RTCRtpScriptTransformer { constructor(k = undefined, s) { if (k !== S) illegal(); hidden(this, S, s); }
+    generateKeyFrame(rid = undefined) { return this[S].asks('key', rid === undefined ? null : String(rid)); } sendKeyFrameRequest() { return this[S].asks('whole'); } }
+  getters(RTCRtpScriptTransformer.prototype, { readable() { return this[S].readable; }, writable() { return this[S].writable; }, options() { return this[S].options; } });
+  class RTCTransformEvent extends Event { constructor(...a) { if (!a[1] || !(a[1].transformer instanceof RTCRtpScriptTransformer)) illegal(); super(a[0]); this[S].transformer = a[1].transformer; } } getters(RTCTransformEvent.prototype, { transformer() { return this[S].transformer; } });
+  const begin = (port, options) => {
+    const waits = new Map(); let count = 0; const { readable, writable, take } = ends((id, data) => port.postMessage([id, data], [data])), asks = (what, x) => { const p = promise(); waits.set(++count, p); port.postMessage([what, count, x]); return p.promise; };
+    port.onmessage = ({ data: m }) => { if (typeof m[0] === 'number') return take(m); const p = waits.get(m[1]); waits.delete(m[1]); if (m[0] === 'done') p.ok(m[2]); else p.no(new DOMException(m[2], 'InvalidStateError')); };
+    return new RTCRtpScriptTransformer(S, { readable, writable, options, asks });
+  };
+  tagged(RTCRtpScriptTransformer); tagged(RTCTransformEvent); return { ...kit, RTCRtpScriptTransformer, RTCTransformEvent, begin };
+};
+const turns = onDemand(turnKit, $.worker ? $.worker[3] || $.worker[4] || $.worker[5] ? [] : ['RTCEncodedVideoFrame', 'RTCEncodedAudioFrame', 'RTCRtpScriptTransformer', 'RTCTransformEvent'] : ['RTCEncodedVideoFrame', 'RTCEncodedAudioFrame', 'RTCRtpScriptTransform']);
+if (!$.worker) onDemand(() => $.rtcKit()({ turns, accessor, $, S, hidden, getters, tagged, illegal, need, handlers, trust, dispatch, promise, dictionary, streams, sealed, now }), ['RTCSessionDescription', 'RTCIceCandidate', 'RTCCertificate', 'RTCIceTransport', 'RTCDtlsTransport', 'RTCSctpTransport', 'RTCDataChannel', 'RTCRtpSender', 'RTCRtpReceiver', 'RTCRtpTransceiver', 'RTCDTMFSender', 'RTCTrackEvent', 'RTCDataChannelEvent', 'RTCPeerConnectionIceEvent', 'RTCPeerConnectionIceErrorEvent', 'RTCError', 'RTCErrorEvent', 'RTCDTMFToneChangeEvent', 'RTCStatsReport', 'RTCPeerConnection', 'webkitRTCPeerConnection']);
 if (!$.worker) HTMLCanvasElement.prototype.captureStream = { captureStream(rate = undefined) { return streams('captured')(this, rate, arguments.length); } }.captureStream;
 
 // ---- Pictures taken apart ----
@@ -8263,14 +8295,14 @@ for (const o of [navigator, screen]) {
 }
 if ($.worker) {
   // A worker has no document. What scripts may see of the rest is listed here.
-  const keep = new Set('ImageDecoder ImageTrack ImageTrackList VideoEncoder AudioEncoder FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream FileSystemSyncAccessHandle EncodedVideoChunk EncodedAudioChunk VideoColorSpace VideoFrame AudioData VideoDecoder AudioDecoder WebGLRenderingContext WebGLObject WebGLBuffer WebGLFramebuffer WebGLProgram WebGLRenderbuffer WebGLShader WebGLTexture WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory trustedTypes URLPattern Intl CryptoKey SubtleCrypto Cache CacheStorage caches ServiceWorker NavigationPreloadManager ServiceWorkerRegistration ServiceWorkerContainer AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' '));
+  const keep = new Set('RTCEncodedVideoFrame RTCEncodedAudioFrame RTCRtpScriptTransformer RTCTransformEvent ImageDecoder ImageTrack ImageTrackList VideoEncoder AudioEncoder FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream FileSystemSyncAccessHandle EncodedVideoChunk EncodedAudioChunk VideoColorSpace VideoFrame AudioData VideoDecoder AudioDecoder WebGLRenderingContext WebGLObject WebGLBuffer WebGLFramebuffer WebGLProgram WebGLRenderbuffer WebGLShader WebGLTexture WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory trustedTypes URLPattern Intl CryptoKey SubtleCrypto Cache CacheStorage caches ServiceWorker NavigationPreloadManager ServiceWorkerRegistration ServiceWorkerContainer AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' '));
   for (const k of Object.getOwnPropertyNames(window)) if (!$.before.has(k) && !keep.has(k) && !k.startsWith('IDB')) delete window[k];
   class WorkerGlobalScope extends EventTarget { constructor() { super(); illegal(); } }
   class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}
   class WorkerLocation { toString() { return this.href; } }
   class WorkerNavigator {}
   handlers(WorkerGlobalScope.prototype, 'error languagechange offline online rejectionhandled unhandledrejection');
-  handlers(DedicatedWorkerGlobalScope.prototype, 'message messageerror');
+  handlers(DedicatedWorkerGlobalScope.prototype, 'message messageerror rtctransform');
   if (!$.worker[3]) Object.setPrototypeOf(window, DedicatedWorkerGlobalScope.prototype);
   Object.setPrototypeOf(Navigator.prototype, WorkerNavigator.prototype);
   const [address, name, module] = $.worker, place = $.url(address, 'about:blank') || [address, '', '', '', '', '', '', '', '', ''];
