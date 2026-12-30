@@ -841,6 +841,11 @@ A három nagy böngésző közös felületeiből 93 hiányzik. Üres vagy hamis 
 - **Időzítők háttérben nyitott lapon** ✔ (0.26.0): a háttérben indított ismétlődő időzítő akkor is másodpercenként egyszer járt, amikor a lapot már nézték.
 - **Egyetlen lap megosztása** ✔ (0.26.0; `share.rs`): hívásban a képernyő helyett egy másik lap is választható, a kereteivel és az egérnyíllal. A
   megosztott lap háttérben is rajzolja magát, a fülén „Megosztva” áll, és a menüjéből le lehet állítani. A hangja még nem megy át.
+- **Másolás és beillesztés** ✔ (0.26.0): a lapok megkapják a `copy`, `cut` és `paste` eseményt (egy korábbi szigorítás óta egyik sem érkezett meg),
+  formázott szöveggel; képet is lehet beilleszteni (képernyőkép a csevegőbe) és `navigator.clipboard.write`-tal másolni.
+- **Billentyűk előbb a lapnak** ✔ (0.26.0): `Ctrl+C`, `V`, `X`, `A`, `F`, `D`… először a lapé, és csak akkor az ablaké, ha a lap nem kérte magának. A
+  böngésző csak olyan billentyűt hajt végre, amelyet a felhasználó az imént tényleg lenyomott.
+- **Kérdés keretből** ✔ (0.26.0): az `alert`, `confirm` és `prompt` a keret webhelyének nevével jelenik meg. A keresés (`Ctrl+F`) még nem néz a keretekbe.
 - **Helymeghatározás** ✔ (0.24.0; `os/place.rs`): a Windows helyszolgáltatásával, ugyanazzal a kérdéssel, mint a kamera.
 - **Hátravan a hívásokból:** a mi `.local` nevünk megmondása a házon belüli többi gépnek (a Windows tűzfala rákérdezne), több méret egyszerre küldése
   (simulcast), üres üzenet küldése, újraküldés, ha a lap letiltja az `rtx`-et (ezt a kettőt a `str0m` könyvtár

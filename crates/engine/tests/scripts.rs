@@ -1157,6 +1157,11 @@ fn focusing() {
 }
 
 #[test]
+fn naming() {
+    compare("naming");
+}
+
+#[test]
 fn passkeys() {
     compare("passkeys");
 }

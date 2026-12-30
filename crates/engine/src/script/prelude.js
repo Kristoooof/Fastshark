@@ -183,7 +183,7 @@ class EventTarget {
     if (list.some(l => l.callback === callback && l.capture === capture)) return;
     const entry = { callback, capture, once: !!o.once, passive: !!o.passive, removed: false, n: ++added };
     all[type] = [...list, entry]; // whoever goes through the old list is not disturbed
-    $.listens(type);
+    listens(type);
     if (o.signal) o.signal.addEventListener('abort', () => t.removeEventListener(type, callback, capture), { once: true });
   }
   removeEventListener(type, callback, options = undefined) {
@@ -208,6 +208,15 @@ const report = error => {
   if (dispatch(window, e)) { if ($.worker) return $.toParent([$.pack([message, e.filename, e.lineno, e.colno]), []], true); $.log('error', error instanceof Error ? 'Uncaught ' + (error.stack || message) : message); }
 };
 
+// Who does not know the name of an event may know the one that it had before.
+const FORMER = { animationstart: 'webkitAnimationStart', animationiteration: 'webkitAnimationIteration', animationend: 'webkitAnimationEnd', transitionend: 'webkitTransitionEnd', wheel: 'mousewheel' }, former = new Set();
+const listens = type => { $.listens(type); for (const k in FORMER) if (FORMER[k].toLowerCase() === type.toLowerCase()) { former.add(k); $.listens(k); } };
+const byFormer = (path, e, type, state) => {
+  const name = FORMER[type], knows = t => t[LISTENERS] && t[LISTENERS][type] && t[LISTENERS][type].length || handlerOf(t, type);
+  state.type = name;
+  for (let i = 0; i < path.length && !state.stop && (e.bubbles || !i); i++) if (!knows(path[i])) for (const capture of [true, false]) { state.phase = i ? 3 : 2; if (!state.stop) invoke(path[i], e, name, state, capture, true); }
+  state.type = type;
+};
 // Whoever was registered first is called first.
 let added = 0;
 // Counts what listeners threw.
@@ -281,6 +290,7 @@ const shadyDispatch = (target, e, trusted) => {
   const go = (p, capture) => { state.target = p.seen; if (own) state.relatedTarget = p.related; state.phase = p.t === p.seen ? 2 : capture ? 1 : 3; invoke(p.t, e, type, state, capture, trusted); };
   for (let i = path.length - 1; i >= 0 && !state.stop; i--) go(path[i], true);
   for (let i = 0; i < path.length && !state.stop; i++) if (e.bubbles || path[i].t === path[i].seen) go(path[i], false);
+  if (trusted && former.has(type)) byFormer(path.map(p => p.t), e, type, state);
   if (path.length) { state.target = path[path.length - 1].seen; if (own) state.relatedTarget = path[path.length - 1].related; }
   state.phase = 0;
   state.current = state.path = null;
@@ -309,6 +319,7 @@ const dispatch = (target, e, trusted, way) => {
     const t = path[i], all = t[LISTENERS];
     if (all && all[type] || state.inline || t[HANDLERS]) { state.phase = 3; invoke(t, e, type, state, false, trusted); }
   }
+  if (trusted && former.has(type)) byFormer(path, e, type, state);
   state.phase = 0;
   state.current = state.path = null;
   state.busy = state.stop = state.now = false;
@@ -325,6 +336,7 @@ const compiled = (o, name, source) => cached(o, name + '\0' + source, () => {
   } catch (x) { report(x); return null; }
 });
 const handlerOf = (t, type) => {
+  type = type.toLowerCase();
   const own = t[HANDLERS] && t[HANDLERS]['on' + type];
   if (own !== undefined) return own;
   const source = $.inline(t, 'on' + type);
@@ -337,11 +349,11 @@ const handlers = (proto, names) => {
       const all = this[HANDLERS] || (hidden(this, HANDLERS, {}), this[HANDLERS]);
       if (f && !all[name]) all[n] = $.isNode(this) && all[name] === undefined && $.inline(this, name) ? 0 : ++added;
       all[name] = typeof f === 'function' || typeof f === 'object' && f ? f : null;
-      $.listens(n);
+      listens(n);
     });
   }
 };
-const GLOBAL_EVENTS = 'abort beforematch beforetoggle command contextlost contextrestored cuechange slotchange animationcancel animationend animationiteration animationstart auxclick beforeinput blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata gotpointercapture input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange selectstart stalled submit suspend timeupdate toggle transitioncancel transitionend transitionrun transitionstart volumechange waiting wheel';
+const GLOBAL_EVENTS = 'mousewheel webkitanimationstart webkitanimationiteration webkitanimationend webkittransitionend abort beforematch beforetoggle command contextlost contextrestored cuechange slotchange animationcancel animationend animationiteration animationstart auxclick beforeinput blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata gotpointercapture input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange selectstart stalled submit suspend timeupdate toggle transitioncancel transitionend transitionrun transitionstart volumechange waiting wheel';
 expose(DOMException, Event, EventTarget);
 tagged(DOMException); tagged(Event); tagged(EventTarget);
 
@@ -1877,7 +1889,9 @@ element('HTMLTimeElement', 'time', 'dateTime'); element('HTMLDataElement', 'data
 element('HTMLProgressElement', 'progress', '', class extends HTMLElement { get value() { return +this.getAttribute('value') || 0; } set value(v) { this.setAttribute('value', v); } get max() { return +this.getAttribute('max') || 1; } set max(v) { this.setAttribute('max', v); } get position() { return this.hasAttribute('value') ? this.value / this.max : -1; } });
 element('HTMLMeterElement', 'meter', 'low high optimum min', class extends HTMLElement { get value() { return +this.getAttribute('value') || 0; } set value(v) { this.setAttribute('value', v); } get max() { return +this.getAttribute('max') || 1; } set max(v) { this.setAttribute('max', v); } });
 element('HTMLPictureElement', 'picture'); element('HTMLMapElement', 'map', 'name'); element('HTMLObjectElement', 'object', 'data:u type name width height'); element('HTMLEmbedElement', 'embed', 'src:u type width height'); element('HTMLParamElement', 'param', 'name value'); element('HTMLFontElement', 'font', 'color face size'); element('HTMLMarqueeElement', 'marquee');
-element('HTMLDirectoryElement', 'dir', 'compact:b'); element('HTMLFrameSetElement', 'frameset', 'cols rows'); element('HTMLFrameElement', 'frame', 'name scrolling src:u frameBorder longDesc:u noResize:b marginHeight marginWidth');
+element('HTMLDirectoryElement', 'dir', 'compact:b'); element('HTMLFrameSetElement', 'frameset', 'cols rows');
+// What happens to the window can also be written there.
+for (const C of [HTMLBodyElement, HTMLFrameSetElement]) for (const n of 'blur error focus load resize scroll afterprint beforeprint beforeunload hashchange languagechange message messageerror offline online pagehide pageshow popstate rejectionhandled storage unhandledrejection unload'.split(' ')) accessor(C.prototype, 'on' + n, function () { return window['on' + n]; }, function (f) { window['on' + n] = f; }); element('HTMLFrameElement', 'frame', 'name scrolling src:u frameBorder longDesc:u noResize:b marginHeight marginWidth');
 const Unknown = element('HTMLUnknownElement', '');
 for (const n of 'Path:path Circle:circle Rect:rect Line:line Polygon:polygon Polyline:polyline Ellipse:ellipse G:g Defs:defs Use:use Text:text TSpan:tspan Image:image Symbol:symbol LinearGradient:lineargradient RadialGradient:radialgradient Stop:stop ClipPath:clippath Mask:mask Pattern:pattern Filter:filter ForeignObject:foreignobject A:a View:view Marker:marker TextPath:textpath Title:title Desc:desc Style:style Script:script Animate:animate AnimateTransform:animatetransform Metadata:metadata'.split(' ')) { const [a, b] = n.split(':'); element(`SVG${a}Element`, 'svg:' + b, '', null, SVGGraphicsElement); }
 // The parts of filters, with the types of their attributes: a name, the kind,

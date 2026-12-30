@@ -1,0 +1,5 @@
+one = [true,"function",false,false]
+load = [false,false]
+markup = ["function","function"]
+nothing = [null,null,null]
+log = ["hash","mousewheel 2 Event","new only","old outside","webkitAnimationEnd 2 AnimationEvent","webkitAnimationEnd 3 AnimationEvent","yes"]
