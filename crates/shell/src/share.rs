@@ -23,6 +23,8 @@ const SOUND: &str = "Lap hangja";
 /// how many may wait at most.
 const EARLY: usize = RATE as usize * 6 / 100;
 const LATE: usize = RATE as usize / 4;
+/// Parts of one tab. Processes choose the last number themselves.
+const PARTS: usize = 64;
 
 /// What a tab plays. Its page and the frames in it may be in several processes,
 /// and each sends its own part.
@@ -39,6 +41,9 @@ struct Part {
 impl Mix {
     pub fn push(&self, from: (u64, u64, u32), frames: &[Frame]) {
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if all.len() >= PARTS && !all.contains_key(&from) {
+            return;
+        }
         let p = all.entry(from).or_default();
         p.frames.extend(frames);
         let more = p.frames.len().saturating_sub(LATE);
@@ -244,6 +249,9 @@ mod tests {
         assert_eq!((out[0], out[rest - 1], out[rest], out[LATE - 1]), ([0.5; 2], [0.5; 2], [0.25, 0.5], [0.25, 0.5]));
         assert_eq!(m.take(10), vec![[0.0; 2]; 10]);
         assert!(m.0.lock().is_ok_and(|all| all.is_empty()));
+        // Nobody can fill the memory with it.
+        (0..5000).for_each(|n| m.push((1, 1, n), &[[1.0; 2]; 10]));
+        assert!(m.0.lock().is_ok_and(|all| all.len() == PARTS));
     }
 
     #[test]
