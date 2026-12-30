@@ -9,7 +9,7 @@ use crate::media::codec::AudioDecoder;
 use crate::media::graph::effects::{Clip, Echo, Filter, Wave, response};
 use crate::media::graph::param::{Event, Param, What};
 use crate::media::graph::{Block, Cable, Graph, Kind, Live, Mode, Piece, QUANTUM, Tap, Wish, Works, basic};
-use crate::media::sound::Resampler;
+use crate::media::sound::{Instrument, Mixer, Resampler};
 use crate::media::{Part, Reader};
 
 use fastshark_js::object::{Native, Res};
@@ -17,7 +17,7 @@ use fastshark_js::value::Value;
 use fastshark_js::vm::{Call, Vm};
 use std::collections::HashMap;
 use std::sync::mpsc::{RecvTimeoutError, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 const NOTHING: Res = Ok(Value::Undefined);
@@ -37,6 +37,9 @@ pub struct Sounds {
     clips: HashMap<u64, Arc<Clip>>,
     /// Where the sound of films goes instead of the loudspeaker.
     pub taps: HashMap<NodeId, Arc<Tap>>,
+    /// Films and graphs that are not played by the usual loudspeaker.
+    pub speakers: HashMap<NodeId, Arc<Mixer>>,
+    outs: HashMap<u64, Arc<Mixer>>,
 }
 
 fn number(vm: &Vm, c: Call, i: usize) -> f64 {
@@ -379,7 +382,9 @@ fn run(vm: &mut Vm, c: Call) -> Res {
     if let Some(g) = graph(vm, c) {
         g.run(on);
         if on {
-            world(vm).engine.mixer.wake();
+            let id = number(vm, c, 0) as u64;
+            let w = world(vm);
+            w.sounds.outs.get(&id).unwrap_or(&w.engine.mixer).wake();
         }
     }
     NOTHING
@@ -399,7 +404,9 @@ fn lose(vm: &mut Vm, c: Call) -> Res {
         }
         None => {
             let id = number(vm, c, 0) as u64;
-            world(vm).sounds.graphs.remove(&id);
+            let s = &mut world(vm).sounds;
+            s.graphs.remove(&id);
+            s.outs.remove(&id);
         }
     }
     NOTHING
@@ -551,6 +558,25 @@ fn film(vm: &mut Vm, c: Call) -> Res {
     NOTHING
 }
 
+/// `(graph, or an element with a film, name)`: which loudspeaker plays it.
+fn speaker(vm: &mut Vm, c: Call) -> Res {
+    let (g, film, name) = (graph(vm, c), node_of(vm, &vm.arg(c, 0)), arg_text(vm, c, 1)?);
+    let id = number(vm, c, 0) as u64;
+    let w = world(vm);
+    let to = w.engine.mixer.on(&name);
+    if let Some(node) = film {
+        w.film_speaker(node, &to);
+        w.sounds.speakers.insert(node, to);
+    } else if let Some(g) = g {
+        let weak: Weak<dyn Instrument> = Arc::downgrade(&g) as _;
+        let old = w.sounds.outs.insert(id, to.clone());
+        old.as_ref().unwrap_or(&w.engine.mixer).leave(&weak);
+        to.join(w.tab, weak);
+        to.wake();
+    }
+    NOTHING
+}
+
 /// `(graph, sink)`: the number of what comes out there.
 fn cable(vm: &mut Vm, c: Call) -> Res {
     let Some(g) = graph(vm, c) else { return Ok(Value::Num(0.0)) };
@@ -617,4 +643,5 @@ pub const NATIVES: &[(&str, u32, Native)] = &[
     ("soundRender", 3, render),
     ("soundDecode", 3, decode),
     ("soundFilm", 3, film),
+    ("soundSpeaker", 2, speaker),
 ];

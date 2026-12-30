@@ -5377,6 +5377,9 @@ const begins = (e, m) => {
   // By itself, as the page wished.
   if (m.wants && m.paused && e.hasAttribute('autoplay') && m.ready >= 4 && allowed(e, m) && (audible(e, m) || sighted(e))) { m.paused = false; m.wants = false; m.auto = true; tries(e, m); $.film(e, 'play', 0); ticking(e, m); say(e, 'play'); nowPlaying(e, m); }
 };
+// What the browser calls a loudspeaker that the page knows; the usual one has no name.
+const speakerOf = (id, why) => { if (id === '' || id === 'default') return ''; const l = streams('places')().filter(d => d.kind === 'audiooutput'); if (!l.some(d => d.deviceId === id)) { if (why === undefined) return ''; if (!why.startsWith('A') && !l.some(d => d.deviceId)) throw new DOMException('No permission to use requested device', 'SecurityError'); throw new DOMException(why, 'NotFoundError'); } return id; };
+if (!$.secure) { delete HTMLMediaElement.prototype.sinkId; delete HTMLMediaElement.prototype.setSinkId; }
 // In line with everything else, so that `playing` never comes before `play`.
 $.filmEvent = (e, kind, a, b) => { const m = mediaOf(e), turn = m.turn; $.task(() => { if (m.turn === turn) filmEvent(e, m, turn, kind, a, b); }); };
 const filmEvent = (e, m, turn, kind, a, b) => { filmTells(e, m, turn, kind, a, b); if (m.bar || e.hasAttribute('controls')) bar(e); };
@@ -5568,7 +5571,7 @@ Object.defineProperties(Media.prototype, Object.getOwnPropertyDescriptors({
   get textTracks() { return cached(this, 'textTracks', () => new TextTrackList()); }, get audioTracks() { return cached(this, 'audioTracks', () => new TrackList()); }, get videoTracks() { return cached(this, 'videoTracks', () => new TrackList()); },
   addTextTrack(kind, label = '', language = '') { if (!['subtitles', 'captions', 'descriptions', 'chapters', 'metadata'].includes(kind)) throw new TypeError(`Failed to execute 'addTextTrack' on 'HTMLMediaElement': The provided value '${kind}' is not a valid enum value of type TextTrackKind.`); const t = new TextTrack(S, kind, String(label), String(language)), l = this.textTracks; t[S].e = this; l[l.length++] = t; $.task(() => dispatch(l, trust(new TrackEvent('addtrack', { track: t })), true)); return t; },
   get mediaKeys() { return null; }, setMediaKeys() { return Promise.reject(new DOMException('Encrypted media is not supported.', 'NotSupportedError')); },
-  get disableRemotePlayback() { return true; }, set disableRemotePlayback(v) {}, get sinkId() { return ''; }, setSinkId() { return Promise.reject(new DOMException('Requested device not found', 'NotFoundError')); },
+  get disableRemotePlayback() { return true; }, set disableRemotePlayback(v) {}, get sinkId() { return mediaOf(this).sink || ''; }, setSinkId(sinkId) { return promised(() => { need(arguments, 1); sinkId = String(sinkId); const m = mediaOf(this); if (sinkId === (m.sink || '')) return; $.soundSpeaker(this, speakerOf(sinkId, 'Requested device not found')); m.sink = sinkId; if (m.moved) m.moved(); }); },
   get controlsList() { return cached(this, 'controlsList', () => new DOMTokenList(this, 'controlslist')); },
   load() { loadMedia(this); }, canPlayType(t) { need(arguments, 1); return $.canPlay(String(t)); },
   play() {
@@ -6859,7 +6862,7 @@ const streamKit = () => {
       if (left()) { stream[S].eyes.delete(look); blind && blind(); deaf && deaf(); blind = deaf = null; return; } const live = l => l.find(t => t.readyState === 'live') || null, p = e instanceof HTMLVideoElement ? live(stream.getVideoTracks()) : null, v = live(stream.getAudioTracks());
       if (p !== picture) { blind && blind(); picture = p; blind = p && p[S].from.listen(([planes, w, h, colors]) => { if (left()) { $.task(look); return; } if (any && m.paused || picture !== p) return; $.filmLive(e, planes, w, h, ...colors || []); if (!any) play(); any = true; }); }
       if (!p && v && !begun) { $.filmLive(e); play(); }
-      if (v !== voice) { deaf && deaf(); deaf = null; voice = v; if (v && v[S].from.cable) { const c = new AudioContext(), n = new GainNode(c), src = c.createMediaStreamSource(new MediaStream([v])); src.connect(n).connect(c.destination); const t = setInterval(() => { if (left()) { look(); return; } n.gain.value = m.muted || m.paused || !v.enabled ? 0 : m.volume; }, 100); deaf = () => { clearInterval(t); c.close(); }; } }
+      if (v !== voice) { deaf && deaf(); deaf = null; voice = v; if (v && v[S].from.cable) { const c = new AudioContext(), n = new GainNode(c), moved = m.moved = () => { if (m.sink !== undefined) $.soundSpeaker(c[S].id, speakerOf(m.sink)); }; moved(); const src = c.createMediaStreamSource(new MediaStream([v])); src.connect(n).connect(c.destination); const t = setInterval(() => { if (left()) { look(); return; } n.gain.value = m.muted || m.paused || !v.enabled ? 0 : m.volume; }, 100); deaf = () => { clearInterval(t); c.close(); }; } }
     };
     (stream[S].eyes ||= new Set()).add(look); if (!stream.getTracks().length) { $.filmLive(e); } look();
   };
@@ -8226,14 +8229,16 @@ if (!$.worker) {
   // A page that nobody has touched must be quiet.
   const WAITING = new Set(); let watched = false;
   const listen = () => { if (watched) return; watched = true; for (const t of ['click', 'keydown', 'mousedown', 'pointerup']) window.addEventListener(t, () => { if (WAITING.size && $.active()) for (const c of [...WAITING]) c[S].wake(); }, true); };
+  class AudioSinkInfo { constructor(k) { if (k !== S) illegal(); } get type() { return 'none'; } }
   class AudioContext extends BaseAudioContext {
     constructor(o = {}) {
       const rate = o && o.sampleRate; if (rate !== undefined && !(rate >= 3000 && rate <= 768000)) throw no('NotSupportedError', `Failed to construct 'AudioContext': The hardware sample rate provided (${rate}) is outside the range [3000, 768000].`);
       super(S, rate === undefined ? 0 : +rate, 2, true); const s = this[S]; s.wants = true;
       s.wake = () => { if (s.state === 'closed' || s.state === 'running' && s.on || !s.wants) return; if (!$.active()) { WAITING.add(this); listen(); return; } WAITING.delete(this); s.on = true; $.soundRun(s.id, true); $.task(() => { if (!s.on || s.state === 'closed') return; const l = s.wished.splice(0); for (const f of l) f(); turn(this, 'running'); }); };
-      s.wake();
+      if ($.secure && o && o.sinkId !== undefined) this.setSinkId(o.sinkId).catch(() => say(this, 'error')); s.wake();
     }
-    get baseLatency() { return 0.01; } get outputLatency() { return this[S].state === 'running' ? 0.09 : 0; } get sinkId() { return ''; }
+    get baseLatency() { return 0.01; } get outputLatency() { return this[S].state === 'running' ? 0.09 : 0; } get sinkId() { return this[S].sink || ''; }
+    setSinkId(sinkId) { return promised(() => { need(arguments, 1); const s = this[S], none = sinkId !== null && typeof sinkId === 'object', to = "Failed to execute 'setSinkId' on 'AudioContext': "; if (none && sinkId.type !== 'none') throw new TypeError(to + `Failed to read the 'type' property from 'AudioSinkOptions': The provided value '${sinkId.type}' is not a valid enum value of type AudioSinkType.`); if (s.state === 'closed') throw no('InvalidStateError', to + 'Cannot set sink on a closed AudioContext.'); if (none) { if (s.sink instanceof AudioSinkInfo) return; } else { sinkId = String(sinkId); if (sinkId === (s.sink || '')) return; } $.soundSpeaker(s.id, none ? 'none' : speakerOf(sinkId, `AudioContext.setSinkId(): failed: the device ${sinkId} is not found.`)); s.sink = none ? new AudioSinkInfo(S) : sinkId; $.task(() => say(this, 'sinkchange')); }); }
     getOutputTimestamp() { const t = this.currentTime; return { contextTime: Math.max(0, t - this.outputLatency), performanceTime: performance.now() }; }
     resume() { const s = this[S]; if (s.state === 'closed') return Promise.reject(no('InvalidStateError', "Failed to execute 'resume' on 'AudioContext': Cannot resume a closed AudioContext.")); s.wants = true; if (s.state === 'running') return Promise.resolve(); return new Promise(ok => { s.wished.push(ok); s.on = false; s.wake(); }); }
     suspend() { const s = this[S]; if (s.state === 'closed') return Promise.reject(no('InvalidStateError', "Failed to execute 'suspend' on 'AudioContext': Cannot suspend a closed AudioContext.")); s.wants = s.on = false; WAITING.delete(this); $.soundRun(s.id, false); return new Promise(ok => $.task(() => { ok(); if (!s.on) turn(this, 'suspended'); })); }
@@ -8304,11 +8309,11 @@ if (!$.worker) {
     dispatch(node, trust(new AudioProcessingEvent('audioprocess', { playbackTime: time, inputBuffer: buffer(sound), outputBuffer: out })), true);
     $.soundData(id, n, 'answer', all.slice(0, x.given));
   };
-  [AudioBuffer, AudioParam, AudioNode, AudioDestinationNode, AudioListener, GainNode, DelayNode, AudioScheduledSourceNode, OscillatorNode, PeriodicWave, ConstantSourceNode, AudioBufferSourceNode, BiquadFilterNode, IIRFilterNode, WaveShaperNode, DynamicsCompressorNode, ConvolverNode, StereoPannerNode, PannerNode, AnalyserNode, ChannelSplitterNode, ChannelMergerNode, ScriptProcessorNode, AudioProcessingEvent, OfflineAudioCompletionEvent, MediaElementAudioSourceNode, MediaStreamAudioDestinationNode, MediaStreamAudioSourceNode, BaseAudioContext, AudioContext, OfflineAudioContext, ...Object.values(worklets)].forEach(c => {
+  [AudioBuffer, AudioParam, AudioNode, AudioDestinationNode, AudioListener, GainNode, DelayNode, AudioScheduledSourceNode, OscillatorNode, PeriodicWave, ConstantSourceNode, AudioBufferSourceNode, BiquadFilterNode, IIRFilterNode, WaveShaperNode, DynamicsCompressorNode, ConvolverNode, StereoPannerNode, PannerNode, AnalyserNode, ChannelSplitterNode, ChannelMergerNode, ScriptProcessorNode, AudioProcessingEvent, OfflineAudioCompletionEvent, MediaElementAudioSourceNode, MediaStreamAudioDestinationNode, MediaStreamAudioSourceNode, BaseAudioContext, AudioContext, OfflineAudioContext, ...$.secure ? [AudioSinkInfo] : [], ...Object.values(worklets)].forEach(c => {
     const all = Object.getOwnPropertyDescriptors(c.prototype); delete all.constructor; for (const k in all) all[k].enumerable = true;
     Object.defineProperties(c.prototype, all); tagged(c); expose(c);
   });
-  }, [[window, 'AudioBuffer AudioParam AudioNode AudioDestinationNode AudioListener GainNode DelayNode AudioScheduledSourceNode OscillatorNode PeriodicWave ConstantSourceNode AudioBufferSourceNode BiquadFilterNode IIRFilterNode WaveShaperNode DynamicsCompressorNode ConvolverNode StereoPannerNode PannerNode AnalyserNode ChannelSplitterNode ChannelMergerNode ScriptProcessorNode AudioProcessingEvent OfflineAudioCompletionEvent MediaElementAudioSourceNode MediaStreamAudioDestinationNode MediaStreamAudioSourceNode BaseAudioContext AudioContext OfflineAudioContext'.split(' ').concat($.secure ? ['Worklet', 'AudioWorklet', 'AudioParamMap', 'AudioWorkletNode'] : [])]]);
+  }, [[window, 'AudioBuffer AudioParam AudioNode AudioDestinationNode AudioListener GainNode DelayNode AudioScheduledSourceNode OscillatorNode PeriodicWave ConstantSourceNode AudioBufferSourceNode BiquadFilterNode IIRFilterNode WaveShaperNode DynamicsCompressorNode ConvolverNode StereoPannerNode PannerNode AnalyserNode ChannelSplitterNode ChannelMergerNode ScriptProcessorNode AudioProcessingEvent OfflineAudioCompletionEvent MediaElementAudioSourceNode MediaStreamAudioDestinationNode MediaStreamAudioSourceNode BaseAudioContext AudioContext OfflineAudioContext'.split(' ').concat($.secure ? ['AudioSinkInfo', 'Worklet', 'AudioWorklet', 'AudioParamMap', 'AudioWorkletNode'] : [])]]);
 }
 
 for (const c of [URLSearchParams, FormData, Headers]) hidden(c.prototype, Symbol.iterator, c.prototype.entries);

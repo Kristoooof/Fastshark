@@ -27,7 +27,7 @@ const LATE: usize = RATE as usize / 4;
 /// What a tab plays. Its page and the frames in it may be in several processes,
 /// and each sends its own part.
 #[derive(Default)]
-pub struct Mix(Mutex<HashMap<(u64, u64), Part>>);
+pub struct Mix(Mutex<HashMap<(u64, u64, u32), Part>>);
 
 #[derive(Default)]
 struct Part {
@@ -37,7 +37,7 @@ struct Part {
 }
 
 impl Mix {
-    pub fn push(&self, from: (u64, u64), frames: &[Frame]) {
+    pub fn push(&self, from: (u64, u64, u32), frames: &[Frame]) {
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let p = all.entry(from).or_default();
         p.frames.extend(frames);
@@ -231,14 +231,14 @@ mod tests {
     #[test]
     fn parts_of_a_tab_together() {
         let m = Mix::default();
-        m.push((1, 1), &[[0.25, 0.0]; 1000]);
+        m.push((1, 1, 0), &[[0.25, 0.0]; 1000]);
         // Too little to begin.
         assert_eq!(m.take(960), vec![[0.0; 2]; 960]);
-        m.push((1, 1), &[[0.25, 0.0]; EARLY]);
-        m.push((2, 5), &[[0.25, 0.5]; EARLY]);
+        m.push((1, 1, 0), &[[0.25, 0.0]; EARLY]);
+        m.push((2, 5, 0), &[[0.25, 0.5]; EARLY]);
         assert_eq!(m.take(960), vec![[0.5, 0.5]; 960]);
         // One has ended.
-        m.push((2, 5), &[[0.25, 0.5]; LATE * 3]);
+        m.push((2, 5, 0), &[[0.25, 0.5]; LATE * 3]);
         let rest = 1000 + EARLY - 960;
         let out = m.take(LATE);
         assert_eq!((out[0], out[rest - 1], out[rest], out[LATE - 1]), ([0.5; 2], [0.5; 2], [0.25, 0.5], [0.25, 0.5]));

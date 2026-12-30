@@ -27,9 +27,13 @@ pub trait Device: Send + Sync {
 }
 
 pub trait Speaker: Send + Sync {
-    /// `None` if there is nothing to listen with.
-    fn open(&self) -> Option<Arc<dyn Device>>;
+    /// `None` if there is nothing to listen with. Without a name it is
+    /// whichever is usual.
+    fn open(&self, device: &str) -> Option<Arc<dyn Device>>;
 }
+
+/// The name of a loudspeaker that nobody hears.
+pub const NOWHERE: &str = "none";
 
 /// Nobody hears anything, but time passes.
 struct Silence(Instant);
@@ -82,7 +86,7 @@ struct Queue {
 /// The sound of one film.
 pub struct Voice {
     queue: Mutex<Queue>,
-    mixer: Arc<Mixer>,
+    mixer: Mutex<Arc<Mixer>>,
 }
 
 /// Frames that are written ahead.
@@ -102,20 +106,31 @@ struct Room {
     /// With the tab that they belong to.
     voices: Vec<(u64, Weak<Voice>)>,
     instruments: Vec<(u64, Weak<dyn Instrument>)>,
-    /// Tabs whose sound somebody else gets as well.
-    copied: Vec<u64>,
     device: Option<Arc<dyn Device>>,
     /// The thread is there.
     working: bool,
 }
 
-/// Gets the sound of a tab, 48000 frames per second.
-pub type Copier = Box<dyn Fn(u64, &[Frame]) + Send + Sync>;
+/// Gets the sound of a tab, 48000 frames per second. Each loudspeaker has a
+/// number and sends its part.
+pub type Copier = Box<dyn Fn(u64, u32, &[Frame]) + Send + Sync>;
 
-pub struct Mixer {
-    /// Who gets the sound of tabs that others may hear.
-    pub copier: OnceLock<Copier>,
+/// What the mixers of all loudspeakers have in common.
+struct Common {
     speaker: Option<Box<dyn Speaker>>,
+    copier: OnceLock<Copier>,
+    /// Tabs whose sound somebody else gets as well.
+    copied: Mutex<Vec<u64>>,
+    /// By the name of the loudspeaker, but not the usual one.
+    others: Mutex<HashMap<String, Weak<Mixer>>>,
+    count: AtomicU32,
+}
+
+/// All sound for one loudspeaker.
+pub struct Mixer {
+    common: Arc<Common>,
+    name: String,
+    number: u32,
     room: Mutex<Room>,
     wake: Condvar,
     /// Of the device that was opened last.
@@ -124,18 +139,34 @@ pub struct Mixer {
 
 impl Mixer {
     pub fn new(speaker: Option<Box<dyn Speaker>>) -> Arc<Mixer> {
-        Arc::new(Mixer {
-            copier: OnceLock::new(),
-            speaker,
-            room: Mutex::default(),
-            wake: Condvar::new(),
-            rate: AtomicU32::new(0),
-        })
+        let (copier, copied) = (OnceLock::new(), Mutex::default());
+        let common = Common { speaker, copier, copied, others: Mutex::default(), count: AtomicU32::new(1) };
+        Mixer::of(Arc::new(common), String::new(), 0)
+    }
+
+    fn of(common: Arc<Common>, name: String, number: u32) -> Arc<Mixer> {
+        let (room, wake, rate) = (Mutex::default(), Condvar::new(), AtomicU32::new(0));
+        Arc::new(Mixer { common, name, number, room, wake, rate })
+    }
+
+    /// The one for another loudspeaker. Only the usual one is asked.
+    pub fn on(self: &Arc<Self>, name: &str) -> Arc<Mixer> {
+        if name.is_empty() {
+            return self.clone();
+        }
+        let mut others = lock(&self.common.others);
+        others.retain(|_, m| m.strong_count() > 0);
+        if let Some(m) = others.get(name).and_then(Weak::upgrade) {
+            return m;
+        }
+        let m = Mixer::of(self.common.clone(), name.into(), self.common.count.fetch_add(1, Ordering::Relaxed));
+        others.insert(name.into(), Arc::downgrade(&m));
+        m
     }
 
     pub fn voice(self: &Arc<Self>, tab: u64) -> Arc<Voice> {
         let queue = Queue { speed: 1.0, volume: 1.0, ..Queue::default() };
-        let v = Arc::new(Voice { queue: Mutex::new(queue), mixer: self.clone() });
+        let v = Arc::new(Voice { queue: Mutex::new(queue), mixer: Mutex::new(self.clone()) });
         lock(&self.room).voices.push((tab, Arc::downgrade(&v)));
         v
     }
@@ -145,9 +176,18 @@ impl Mixer {
         lock(&self.room).instruments.push((tab, i));
     }
 
+    pub fn leave(&self, i: &Weak<dyn Instrument>) {
+        lock(&self.room).instruments.retain(|o| !o.1.ptr_eq(i));
+    }
+
+    /// Who gets the sound of tabs that others may hear.
+    pub fn set_copier(&self, c: Copier) {
+        let _ = self.common.copier.set(c);
+    }
+
     /// From now on the sound of these tabs, and only of these, is copied.
     pub fn copy(&self, tabs: Vec<u64>) {
-        lock(&self.room).copied = tabs;
+        *lock(&self.common.copied) = tabs;
     }
 
     /// Something may have begun to play.
@@ -162,7 +202,8 @@ impl Mixer {
         }
         drop(room);
         // Opening may take a while and asks another process.
-        let new = self.speaker.as_ref().and_then(|s| s.open()).unwrap_or_else(|| Arc::new(Silence(Instant::now())));
+        let speaker = self.common.speaker.as_ref().filter(|_| self.name != NOWHERE);
+        let new = speaker.and_then(|s| s.open(&self.name)).unwrap_or_else(|| Arc::new(Silence(Instant::now())));
         self.rate.store(new.rate().clamp(8_000, 192_000), Ordering::Relaxed);
         room = lock(&self.room);
         room.device = Some(new.clone());
@@ -214,13 +255,12 @@ impl Mixer {
             let until = taken + ahead.max(3 * d.chunk()).min(16 << 10);
             at = at.max(taken);
             let instruments: Vec<_>;
-            let copied: Vec<u64>;
+            let copied: Vec<u64> = lock(&self.common.copied).clone();
             let voices: Vec<_> = {
                 let mut room = lock(&self.room);
                 room.instruments.retain(|v| v.1.strong_count() > 0);
                 instruments = room.instruments.iter().filter_map(|(t, i)| Some((*t, i.upgrade()?))).collect();
                 room.voices.retain(|v| v.1.strong_count() > 0);
-                copied = room.copied.clone();
                 room.voices.iter().filter_map(|(t, v)| Some((*t, v.upgrade()?))).collect()
             };
             out.clear();
@@ -243,10 +283,10 @@ impl Mixer {
             rates.retain(|t, _| copied.contains(t));
             for (tab, part) in &parts {
                 out.iter_mut().zip(part).for_each(|(o, f)| *o = [o[0] + f[0], o[1] + f[1]]);
-                if let Some(tell) = self.copier.get() {
+                if let Some(tell) = self.common.copier.get() {
                     let mut copy = Vec::new();
                     rates.entry(*tab).or_insert_with(|| Resampler::new(d.rate(), 48_000)).push(part, &mut copy);
-                    tell(*tab, &copy);
+                    tell(*tab, self.number, &copy);
                 }
             }
             for f in &mut out {
@@ -308,7 +348,7 @@ impl Voice {
         let running = q.running;
         drop(q);
         if running {
-            self.mixer.work();
+            self.mixer().work();
         }
     }
 
@@ -319,6 +359,32 @@ impl Voice {
         q.marks.clear();
         q.last = None;
         (q.time, q.speed) = (time, speed);
+    }
+
+    fn mixer(&self) -> Arc<Mixer> {
+        lock(&self.mixer).clone()
+    }
+
+    /// See [`Mixer::rate`].
+    pub fn rate(&self) -> u32 {
+        self.mixer().rate()
+    }
+
+    /// From now on another loudspeaker plays this.
+    pub fn move_to(self: &Arc<Self>, to: &Arc<Mixer>) {
+        let from = std::mem::replace(&mut *lock(&self.mixer), to.clone());
+        if Arc::ptr_eq(&from, to) {
+            return;
+        }
+        let mut all = lock(&from.room);
+        let at = all.voices.iter().position(|v| v.1.as_ptr() == Arc::as_ptr(self));
+        let entry = at.map(|i| all.voices.swap_remove(i));
+        drop(all);
+        self.forget_marks();
+        lock(&to.room).voices.extend(entry);
+        if lock(&self.queue).running {
+            to.work();
+        }
     }
 
     fn forget_marks(&self) {
@@ -332,7 +398,7 @@ impl Voice {
     pub fn run(&self, on: bool) {
         lock(&self.queue).running = on;
         if on {
-            self.mixer.work();
+            self.mixer().work();
         }
     }
 
@@ -357,7 +423,7 @@ impl Voice {
 
     /// The moment of the film that is heard now. `None` before the first sound.
     pub fn time(&self) -> Option<i64> {
-        let d = lock(&self.mixer.room).device.clone()?;
+        let d = lock(&self.mixer().room).device.clone()?;
         let (heard, rate) = (d.heard(), f64::from(d.rate()));
         let q = lock(&self.queue);
         let Some(m) = q.marks.iter().rev().find(|m| m.at <= heard).or(q.marks.front()) else { return q.last };
@@ -561,9 +627,48 @@ mod tests {
     struct Shop(Arc<Tape>);
 
     impl Speaker for Shop {
-        fn open(&self) -> Option<Arc<dyn Device>> {
+        fn open(&self, _: &str) -> Option<Arc<dyn Device>> {
             Some(Arc::new(self.0.clone()))
         }
+    }
+
+    /// Two loudspeakers.
+    struct Two([Arc<Tape>; 2]);
+
+    impl Speaker for Two {
+        fn open(&self, device: &str) -> Option<Arc<dyn Device>> {
+            Some(Arc::new(self.0[usize::from(device == "other")].clone()))
+        }
+    }
+
+    #[test]
+    fn another_loudspeaker() {
+        let tapes = [0; 2].map(|_| Arc::new(Tape(AtomicU64::new(0), Mutex::default())));
+        let m = Mixer::new(Some(Box::new(Two(tapes.clone()))));
+        let (a, b) = (m.voice(1), m.voice(1));
+        for v in [&a, &b] {
+            v.restart(0, 1.0);
+            v.push(&[[0.25, 0.25]; 96_000]);
+        }
+        let other = m.on("other");
+        assert!(Arc::ptr_eq(&other, &m.on("other")) && Arc::ptr_eq(&m, &m.on("")));
+        a.move_to(&other);
+        a.run(true);
+        b.run(true);
+        std::thread::sleep(Duration::from_millis(100));
+        let at = |n: usize, i: usize| lock(&tapes[n].1)[i][0];
+        assert_eq!((at(0, 2300), at(1, 2300)), (0.25, 0.25));
+        // Back while it plays: the clock goes on, and now both are heard.
+        a.move_to(&m);
+        tapes.iter().for_each(|t| t.0.store(4000, Ordering::SeqCst));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!((at(0, 8000), at(1, 8000)), (0.5, 0.0));
+        assert!(a.time().is_some());
+        // Nobody hears this one.
+        let quiet = m.on(NOWHERE);
+        b.move_to(&quiet);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(b.time().is_some_and(|t| t > 0));
     }
 
     #[test]
@@ -598,7 +703,7 @@ mod tests {
         let m = Mixer::new(Some(Box::new(Shop(tape.clone()))));
         let heard = Arc::new(Mutex::new(Vec::new()));
         let to = heard.clone();
-        assert!(m.copier.set(Box::new(move |tab, f| lock(&to).push((tab, f.to_vec())))).is_ok());
+        m.set_copier(Box::new(move |tab, _, f| lock(&to).push((tab, f.to_vec()))));
         m.copy(vec![7]);
         let (a, b) = (m.voice(7), m.voice(8));
         for (v, frame) in [(&a, [0.25, 0.5]), (&b, [0.125, 0.0])] {

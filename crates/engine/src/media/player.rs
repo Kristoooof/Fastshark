@@ -192,7 +192,6 @@ struct Shared {
     state: Mutex<State>,
     wake: Condvar,
     voice: Arc<Voice>,
-    mixer: Arc<Mixer>,
     surface: Arc<Surface>,
     tell: Box<dyn Fn(Event) + Send + Sync>,
     /// There is a new picture.
@@ -502,7 +501,7 @@ struct Work {
 impl Work {
     fn plan(&mut self, p: &Shared, s: &mut State) -> Job {
         let now = p.now(s);
-        if self.chain.is_some() && self.rate != p.mixer.rate() {
+        if self.chain.is_some() && self.rate != p.voice.rate() {
             s.audio_turn += 1;
         }
         if self.audio_turn != s.audio_turn {
@@ -519,7 +518,7 @@ impl Work {
             return Job::Rest;
         }
         let finished = s.finished;
-        let ahead = p.voice.waiting() as f64 * 1e6 / f64::from(p.mixer.rate()) * s.speed;
+        let ahead = p.voice.waiting() as f64 * 1e6 / f64::from(p.voice.rate()) * s.speed;
         if (ahead as i64) < SOUND {
             let started = self.audio_at;
             let mut job = None;
@@ -709,7 +708,7 @@ impl Work {
             return;
         }
         if self.chain.is_none() {
-            self.rate = p.mixer.rate();
+            self.rate = p.voice.rate();
         }
         let rate = self.rate;
         if self.chain.as_ref().is_none_or(|c| c.0 != sound.rate) {
@@ -774,7 +773,6 @@ impl Player {
             state: Mutex::new(state),
             wake: Condvar::new(),
             voice: mixer.voice(tab),
-            mixer: mixer.clone(),
             surface,
             tell: Box::new(tell),
             show: Box::new(show),
@@ -840,6 +838,11 @@ impl Player {
 
     pub fn set_tap(&self, t: Arc<super::graph::Tap>) {
         self.0.voice.set_tap(t);
+    }
+
+    /// Another loudspeaker for it.
+    pub fn set_speaker(&self, m: &Arc<Mixer>) {
+        self.0.voice.move_to(m);
     }
 
     pub fn set_volume(&self, v: f32) {

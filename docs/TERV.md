@@ -886,6 +886,8 @@ A Reddit a mi gépünket minden böngészővel kitiltja, ezért a leírt hibáka
 ### 20. A hiányzók folytatása (0.28.0)
 - **Szkriptek hangja** ✔: a Web Audio hangja 25 ezredmásodpercenként kihagyott pár mintát, mert a megkezdett blokk maradékát eldobtuk. Ez minden
   így előállított vagy átvezetett hangot rontott. Mérve: hívásban 5 másodperc alatt 188 törés helyett 0.
+- **Hangszóró választása** ✔ (`setSinkId`): videó, hangfelvétel, hívás és Web Audio is szólhat a megszokottól eltérő eszközön, és közben váltható.
+  Két próbahangszóróval mérve mindegyik hang csak a saját helyén szólt. Hátravan: szólni a lapnak, ha eszközt dugnak be (`devicechange`).
 - **A figyelést jelző pont** ✔ eltűnik a fülről, amint a lap már nem hall és nem lát, vagy ha nem is volt mikrofon.
 
 ### 18. A maradék CSS – 14 kész a 16-ból (0.22.0)
@@ -922,7 +924,7 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 **Megjelenítés:** a nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
 
 **Videó és hang:** hardveres dekóder nélküli gépen 4K-s és 60 képes 1440p-s filmet nem kér a YouTube-tól. Nincs
-hangeszköz-választás és másolásvédett tartalom. A képernyőt lejátszás közben csak Windowson tartja ébren.
+másolásvédett tartalom. A képernyőt lejátszás közben csak Windowson tartja ébren.
 
 **Kezelés:** a letöltés a böngésző újraindítása után nem folytatható; külön elindított második ablak nem menti a sütiket.
 

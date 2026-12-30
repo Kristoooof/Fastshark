@@ -63,6 +63,7 @@ pub enum ToSite {
     },
     /// Where to put sound: a ring in shared memory. No rate means no device.
     Sound {
+        device: String,
         rate: u32,
         handle: u64,
     },
@@ -137,7 +138,7 @@ wire!(enum ToSite {
     Way { id, news },
     Gl { id, event },
     Film { id, event },
-    Hello(h), Buffer { tab, id, width, height, handle }, NoBuffer { tab }, Port { port, parcel }, Sound { rate, handle }, Listen(tabs), Open(o), Early { tab, url, content_type, start }, Cancel { tab }, Tab { tab, input },
+    Hello(h), Buffer { tab, id, width, height, handle }, NoBuffer { tab }, Port { port, parcel }, Sound { device, rate, handle }, Listen(tabs), Open(o), Early { tab, url, content_type, start }, Cancel { tab }, Tab { tab, input },
     Close { tab }, Reply { id, answer }, Socket { id, event }, Speech { id, event }, Report { id }, Serve { id, url }, Ping, Cookies, Cleared, Screen(size), Dark(yes), Pads(all), Crash, TryEscape { file, address, other },
 });
 
@@ -631,11 +632,17 @@ pub enum ToBrowser {
         page: Option<Served>,
     },
     Pong,
-    /// Something will be heard, or nothing any more.
-    Sound(bool),
+    /// Something will be heard, or nothing any more. The usual loudspeaker has
+    /// no name.
+    Sound {
+        device: String,
+        on: bool,
+    },
     /// What a tab plays that others may hear: 48000 frames per second of 16 bits.
     Heard {
         tab: u64,
+        /// One for each loudspeaker.
+        part: u32,
         sound: Blob,
     },
     /// Whether the system enforces the limits of the process.
@@ -652,7 +659,7 @@ wire!(enum ToBrowser {
     Gl { id, action },
     Film { id, action },
     Frame { tab, doc, buffer, half, changed, holes, clear }, Port { port, parcel }, Look { tab, doc, look }, Event { tab, doc, event }, Call { id, call },
-    Took { id, bytes }, Report { id, report }, Served { id, page }, Socket { id, action }, Speech { id, action }, Pong, Pads, Rumble { pad, time, strong, weak }, Sound(on), Heard { tab, sound }, Confined(yes), Escaped(l), Broken(why),
+    Took { id, bytes }, Report { id, report }, Served { id, page }, Socket { id, action }, Speech { id, action }, Pong, Pads, Rumble { pad, time, strong, weak }, Sound { device, on }, Heard { tab, part, sound }, Confined(yes), Escaped(l), Broken(why),
 });
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

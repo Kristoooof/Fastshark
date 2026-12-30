@@ -105,7 +105,7 @@ pub fn windows() -> Vec<(String, String)> {
 }
 
 /// Pages do not have to know what the system calls it.
-fn number(name: &str) -> String {
+pub fn number(name: &str) -> String {
     use std::hash::{BuildHasher, Hasher, RandomState};
     static KEY: OnceLock<RandomState> = OnceLock::new();
     let mut h = KEY.get_or_init(RandomState::new).build_hasher();

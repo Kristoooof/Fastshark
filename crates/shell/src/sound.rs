@@ -3,12 +3,14 @@
 //! Nothing in the ring can do harm: positions are limited and samples are
 //! only numbers.
 
+use crate::capture::number;
 use crate::echo;
 use crate::os;
 use crate::proto::ToSite;
 use crate::sites::Site;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use fastshark_engine::media::sound::{Device, Frame};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Weak};
@@ -124,56 +126,62 @@ fn take(ring: &os::Memory, count: &mut u64, out: &mut [f32], channels: usize, ra
     n[TAKEN].store(*count, Ordering::Release);
 }
 
-/// The browser's end for one site. Dropping it closes the device.
-pub struct Output(SyncSender<bool>);
+/// So many loudspeakers at the same time for one site.
+const MOST: usize = 4;
+
+/// The browser's end for one site. Dropping it closes the devices.
+pub struct Output(SyncSender<(String, bool)>);
 
 impl Output {
     pub fn new(site: Weak<Site>) -> Output {
-        let (tx, rx) = sync_channel(4);
+        let (tx, rx) = sync_channel(16);
         let t = std::thread::Builder::new().name("sound".into()).stack_size(1 << 20);
         let _ = t.spawn(move || serve(&site, &rx));
         Output(tx)
     }
 
-    /// Opens or closes the device. The site gets an answer when it opens.
-    pub fn want(&self, on: bool) {
+    /// Opens or closes a device. The site gets an answer when it opens.
+    pub fn want(&self, device: String, on: bool) {
         // More than a few are not asked by honest sites.
-        let _ = self.0.try_send(on);
+        let _ = self.0.try_send((device, on));
     }
 }
 
-fn serve(site: &Weak<Site>, wanted: &Receiver<bool>) {
-    let mut stream: Option<(cpal::Stream, Arc<os::Memory>)> = None;
+fn serve(site: &Weak<Site>, wanted: &Receiver<(String, bool)>) {
+    let mut streams: HashMap<String, (cpal::Stream, Arc<os::Memory>)> = HashMap::new();
     loop {
-        let on = match wanted.recv_timeout(Duration::from_secs(1)) {
-            Ok(on) => on,
+        let (device, on) = match wanted.recv_timeout(Duration::from_secs(1)) {
+            Ok(w) => w,
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {
-                if stream.as_ref().is_some_and(|(_, m)| m.numbers()[GONE].load(Ordering::Relaxed) != 0) {
-                    stream = None;
-                }
+                streams.retain(|_, (_, m)| m.numbers()[GONE].load(Ordering::Relaxed) == 0);
                 continue;
             }
         };
-        drop(stream.take());
+        streams.remove(&device);
         if !on {
             continue;
         }
-        let new = open();
+        let new = if streams.len() < MOST { open(&device) } else { None };
         let Some(site) = site.upgrade() else { return };
         let given = new.is_some_and(|(s, m, rate)| {
-            let ok = site.hand_over(&m, |handle| ToSite::Sound { rate, handle });
-            stream = ok.then_some((s, m));
+            let ok = site.hand_over(&m, |handle| ToSite::Sound { device: device.clone(), rate, handle });
+            if ok {
+                streams.insert(device.clone(), (s, m));
+            }
             ok
         });
         if !given {
-            site.send(ToSite::Sound { rate: 0, handle: 0 });
+            site.send(ToSite::Sound { device, rate: 0, handle: 0 });
         }
     }
 }
 
-fn open() -> Option<(cpal::Stream, Arc<os::Memory>, u32)> {
-    let device = cpal::default_host().default_output_device()?;
+/// The usual one has no name; the others are called as in `capture::devices`.
+fn open(name: &str) -> Option<(cpal::Stream, Arc<os::Memory>, u32)> {
+    let host = cpal::default_host();
+    let is_it = |d: &cpal::Device| d.description().is_ok_and(|d| number(d.name()) == name);
+    let device = if name.is_empty() { host.default_output_device() } else { host.output_devices().ok()?.find(is_it) }?;
     let config = device.default_output_config().ok()?;
     let (format, config) = (config.sample_format(), config.config());
     let (rate, channels) = (config.sample_rate, usize::from(config.channels));

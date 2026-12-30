@@ -1,0 +1,11 @@
+the usual one = ["","",1]
+the same again = ["undefined"]
+unknown = [["SecurityError","No permission to use requested device"],["SecurityError","No permission to use requested device"],""]
+nothing given = "TypeError"
+context = ["",1,true]
+context unknown = ["NotFoundError",""]
+context to nowhere = ["undefined","sinkchange",true,false,true,"none","[object AudioSinkInfo]"]
+wrong kind = "TypeError"
+from the start = "none"
+closed = "InvalidStateError"
+info is not made = "TypeError"

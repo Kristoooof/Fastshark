@@ -77,6 +77,9 @@ impl World {
         if let Some(t) = self.sounds.taps.get(&id) {
             player.set_tap(t.clone());
         }
+        if let Some(m) = self.sounds.speakers.get(&id) {
+            player.set_speaker(m);
+        }
         self.drop_film(id);
         self.films.insert(id, Film { player, surface, number, foreign: false, live: None });
         self.film_controls(id);
@@ -97,6 +100,12 @@ impl World {
             f.player.set_tap(if f.foreign { Arc::default() } else { tap.clone() });
         }
         self.sounds.taps.insert(id, tap);
+    }
+
+    pub(super) fn film_speaker(&self, id: NodeId, to: &Arc<crate::media::sound::Mixer>) {
+        if let Some(f) = self.films.get(&id) {
+            f.player.set_speaker(to);
+        }
     }
 
     pub(super) fn drop_film(&mut self, id: NodeId) {

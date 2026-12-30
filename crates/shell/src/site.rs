@@ -92,8 +92,6 @@ struct Client {
     /// What pages have stored, for good and by tab.
     stored: Mutex<HashMap<Option<u64>, Arc<Mirror>>>,
     speaker: Speakers,
-    /// Number of the last wish for one.
-    wishes: AtomicU64,
 }
 
 impl Client {
@@ -308,10 +306,17 @@ impl Client {
 struct Outside(Arc<Client>);
 
 /// The answer to the last wish for a loudspeaker.
-type Speakers = (Mutex<Option<Option<Ring>>>, Condvar);
+type Speakers = (Mutex<HashMap<String, Wished>>, Condvar);
+
+/// The last wish for one loudspeaker, and the answer.
+#[derive(Default)]
+struct Wished {
+    number: u64,
+    answer: Option<Option<Ring>>,
+}
 
 /// A loudspeaker that is closed when nobody needs it any more.
-struct Loud(Ring, Arc<Client>, u64);
+struct Loud(Ring, Arc<Client>, String, u64);
 
 impl Device for Loud {
     fn rate(&self) -> u32 {
@@ -337,22 +342,25 @@ impl Device for Loud {
 impl Drop for Loud {
     fn drop(&mut self) {
         // Perhaps there is a new one already.
-        if self.1.wishes.load(Ordering::SeqCst) == self.2 {
-            self.1.send(&ToBrowser::Sound(false));
+        let mut all = self.1.speaker.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if all.get(&self.2).is_some_and(|w| w.number == self.3) {
+            all.remove(&self.2);
+            self.1.send(&ToBrowser::Sound { device: std::mem::take(&mut self.2), on: false });
         }
     }
 }
 
 impl Speaker for Outside {
-    fn open(&self) -> Option<Arc<dyn Device>> {
+    fn open(&self, device: &str) -> Option<Arc<dyn Device>> {
         let (slot, news) = &self.0.speaker;
-        let mut s = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        *s = None;
-        let wish = self.0.wishes.fetch_add(1, Ordering::SeqCst) + 1;
-        self.0.send(&ToBrowser::Sound(true));
-        let wait = news.wait_timeout_while(s, Duration::from_secs(3), |s| s.is_none());
-        let ring = wait.unwrap_or_else(PoisonError::into_inner).0.take()??;
-        Some(Arc::new(Loud(ring, self.0.clone(), wish)))
+        let mut all = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let number = self.0.next.fetch_add(1, Ordering::Relaxed);
+        all.insert(device.into(), Wished { number, answer: None });
+        self.0.send(&ToBrowser::Sound { device: device.into(), on: true });
+        let is_open = |all: &mut HashMap<String, Wished>| all.get(device).is_some_and(|w| w.answer.is_none());
+        let wait = news.wait_timeout_while(all, Duration::from_secs(3), is_open);
+        let ring = wait.unwrap_or_else(PoisonError::into_inner).0.get_mut(device)?.answer.take()??;
+        Some(Arc::new(Loud(ring, self.0.clone(), device.into(), number)))
     }
 }
 
@@ -777,7 +785,6 @@ pub fn main() -> ExitCode {
         cookies: Mutex::default(),
         stored: Mutex::default(),
         speaker: Speakers::default(),
-        wishes: AtomicU64::new(0),
     });
     client.send(&ToBrowser::Confined(confined));
     let line = client.clone();
@@ -882,10 +889,10 @@ impl Site {
         engine.speech = Some(Arc::new(Outside(client.clone())));
         engine.mixer = Mixer::new(Some(Box::new(Outside(client.clone()))));
         let line = client.clone();
-        let copier = move |tab, f: &[Frame]| {
-            line.send(&ToBrowser::Heard { tab, sound: Blob(crate::capture::packed(f)) });
+        let copier = move |tab, part, f: &[Frame]| {
+            line.send(&ToBrowser::Heard { tab, part, sound: Blob(crate::capture::packed(f)) });
         };
-        let _ = engine.mixer.copier.set(Box::new(copier));
+        engine.mixer.set_copier(Box::new(copier));
         if !hello.patient {
             let wake = Mutex::new(events.clone());
             engine.images.decode_in_background(move || {
@@ -1018,9 +1025,13 @@ impl Site {
                 }
             }
             ToSite::Port { port, parcel } => worker::from_outside(port, parcel_of(parcel)),
-            ToSite::Sound { rate, handle } => {
+            ToSite::Sound { device, rate, handle } => {
                 let ring = if rate > 0 { Ring::open(rate, handle) } else { None };
-                self.client.speaker.0.lock().unwrap_or_else(PoisonError::into_inner).replace(ring);
+                let mut all = self.client.speaker.0.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(w) = all.get_mut(&device) {
+                    w.answer = Some(ring);
+                }
+                drop(all);
                 self.client.speaker.1.notify_all();
             }
             ToSite::Listen(tabs) => self.engine.mixer.copy(tabs),

@@ -1228,6 +1228,7 @@ impl World {
             self.canvases.remove(n);
             self.films.remove(n);
             self.sounds.taps.remove(n);
+            self.sounds.speakers.remove(n);
             self.documents.remove(n);
             self.xml.remove(n);
             self.owners.remove(n);

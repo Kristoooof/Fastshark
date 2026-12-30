@@ -677,16 +677,18 @@ impl Ear {
                         _ => {}
                     }
                 }
-                ToBrowser::Sound(on) if self.patient => {
+                ToBrowser::Sound { device, on } if self.patient => {
                     if on {
-                        site.send(ToSite::Sound { rate: 0, handle: 0 });
+                        site.send(ToSite::Sound { device, rate: 0, handle: 0 });
                     }
                 }
-                ToBrowser::Sound(on) => self.sound.get_or_init(|| Output::new(self.site.clone())).want(on),
-                ToBrowser::Heard { tab, sound } => {
+                ToBrowser::Sound { device, on } => {
+                    self.sound.get_or_init(|| Output::new(self.site.clone())).want(device, on);
+                }
+                ToBrowser::Heard { tab, part, sound } => {
                     let to = lock(&site.heard).get(&tab).cloned().unwrap_or_default();
                     let frames = if to.is_empty() { Vec::new() } else { unpacked(&sound.0) };
-                    to.iter().filter_map(Weak::upgrade).for_each(|m| m.push((self.id, tab), &frames));
+                    to.iter().filter_map(Weak::upgrade).for_each(|m| m.push((self.id, tab, part), &frames));
                 }
                 ToBrowser::Pads => {
                     if !std::mem::replace(&mut pads, true) {

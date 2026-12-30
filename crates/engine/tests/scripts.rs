@@ -1201,6 +1201,11 @@ fn listeners() {
 }
 
 #[test]
+fn loudspeakers() {
+    compare("loudspeakers");
+}
+
+#[test]
 fn jelly() {
     compare("jelly");
 }
