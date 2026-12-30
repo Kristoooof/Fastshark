@@ -9,8 +9,8 @@ use crate::glide::{self, Glide};
 use crate::gpu;
 use crate::os;
 use crate::proto::{
-    self, Answer, Call, Cursor, FileJob, Framed, Frozen, Given, Held, Hello, Hold, Hole, Kind, Look, Mail, Open, Path,
-    Report, Served, SocketAction, SocketEvent, Step, TabEvent, TabInput, ToBrowser, ToSite, Under,
+    self, Answer, Call, Cursor, FileJob, Framed, Frozen, Given, Held, Hello, Hold, Hole, Kind, Look, Mail, NOT_HERE,
+    Open, Path, Report, Served, SocketAction, SocketEvent, Step, TabEvent, TabInput, ToBrowser, ToSite, Under,
 };
 use crate::shared::Paper;
 use crate::sound::Ring;
@@ -659,7 +659,7 @@ struct Tab {
     /// The cursor in a text of the page, from the corner of the page.
     caret: Option<([f32; 4], Color)>,
     /// Text to look for, and the current match.
-    find: Option<(String, usize)>,
+    find: Option<(String, Option<usize>)>,
     found: usize,
     /// Position in CSS pixels; `None` outside of the page.
     mouse: Option<(f32, f32)>,
@@ -1245,6 +1245,9 @@ impl Site {
         if let (TabInput::Visible(v), Some(o)) = (&i, self.opening.get_mut(&id)) {
             o.visible = *v;
         }
+        if let TabInput::Find(_) | TabInput::FindAt(_) | TabInput::FindEnd = i {
+            return self.seek(id, i);
+        }
         // The keyboard belongs to the frame that was clicked last.
         let mut id = id;
         if matches!(
@@ -1261,6 +1264,55 @@ impl Site {
             }
         }
         self.look_after(id, |s, t| s.tab_input(id, t, i));
+    }
+
+    /// A page and those in its frames that this process makes, as they are gone
+    /// through when something is looked for.
+    fn parts(&self, id: u64) -> Vec<u64> {
+        let is_in = |t: &Tab| t.inside.as_ref().is_some_and(|i| i.root.0 == id);
+        let mut inner: Vec<u64> = self.tabs.iter().filter(|(_, t)| is_in(t)).map(|(id, _)| *id).collect();
+        inner.sort_unstable();
+        [id].into_iter().filter(|id| self.tabs.contains_key(id)).chain(inner).collect()
+    }
+
+    /// Looks for something in a page and its frames.
+    fn seek(&mut self, id: u64, i: TabInput) {
+        let parts = self.parts(id);
+        match i {
+            TabInput::Find(query) => {
+                let mut first = None;
+                for (at, part) in parts.into_iter().enumerate() {
+                    let found = self.look_after(part, |s, t| t.find_changed(&s.engine, query.clone())).flatten();
+                    let before: usize = self.parts(id)[..at].iter().map(|p| self.tabs[p].found).sum();
+                    first = first.or(found.map(|i| before + i));
+                }
+                // For frames of other processes the window says when it is their turn.
+                if first.is_some() && self.tabs.get(&id).is_some_and(|t| !t.framed) {
+                    self.seek(id, TabInput::FindAt(first));
+                }
+            }
+            TabInput::FindAt(mut to) => {
+                for part in parts {
+                    let count = self.tabs.get(&part).map_or(0, |t| t.found);
+                    let here = to.filter(|i| *i < count);
+                    to = if here.is_some() { None } else { to.map(|i| i - count) };
+                    self.look_after(part, |s, t| t.find_go(&s.engine, here));
+                    let mut at = here.map(|_| part);
+                    while let Some(i) = at.and_then(|p| self.tabs.get(&p)).and_then(|t| t.inside.as_ref()) {
+                        let (up, number) = (i.up, i.surface.number);
+                        if let Some(t) = self.tabs.get(&up) {
+                            t.tell(Input::ToFrame(number));
+                        }
+                        at = Some(up);
+                    }
+                }
+            }
+            _ => {
+                for part in parts {
+                    self.look_after(part, |s, t| t.find_end(&s.engine));
+                }
+            }
+        }
     }
 
     /// Hands what the mouse does on to the frame under it. Returns whether
@@ -1471,9 +1523,9 @@ impl Site {
             }
             TabInput::HistoryLength(n) => t.tell(Input::HistoryLength(n)),
             TabInput::Stored { key, old, new, url } => t.tell(Input::Stored { key, old, new, url }),
-            TabInput::Find(text) => t.find_changed(&self.engine, text),
-            TabInput::FindStep(step) => t.find_step(&self.engine, step as isize),
-            TabInput::FindEnd => t.find_end(&self.engine),
+            // See `seek`.
+            TabInput::Find(_) | TabInput::FindAt(_) | TabInput::FindEnd => {}
+            TabInput::ToFrame(number) => t.tell(Input::ToFrame(number)),
             TabInput::Selected => {
                 let text = t.selected_text(&self.engine).filter(|s| s.len() < 100 && !s.contains('\n'));
                 self.event(id, t, TabEvent::Selected(text.unwrap_or_default()));
@@ -1854,9 +1906,27 @@ impl Site {
         self.client.send(&ToBrowser::Frame { tab: SMALL, doc: 0, buffer, half, changed: None, holes, clear: false });
     }
 
+    /// Which match is the current one, and how many there are, with those in
+    /// the frames that this process makes.
+    fn found(&self) -> HashMap<u64, (usize, usize)> {
+        let roots = self.tabs.iter().filter(|(_, t)| t.inside.is_none() && t.find.is_some());
+        let sum = |id: &u64| {
+            let (mut current, mut count) = (NOT_HERE, 0);
+            for t in self.parts(*id).iter().map(|p| &self.tabs[p]) {
+                if let Some((_, Some(i))) = t.find {
+                    current = count + i;
+                }
+                count += t.found;
+            }
+            (current, count)
+        };
+        roots.map(|(id, _)| (*id, sum(id))).collect()
+    }
+
     fn show(&mut self) {
         self.show_small();
         self.settle_frames();
+        let found = self.found();
         let looks: HashMap<u64, (Cursor, Option<String>, Option<u64>)> = self
             .tabs
             .iter()
@@ -1904,7 +1974,7 @@ impl Site {
                 scroll: t.scroll,
                 height: t.view.as_ref().map_or(t.look.height, |v| v.layout.height),
                 across: (-left_of(&t.scrolls), t.view.as_ref().map_or(0.0, |v| v.layout.room)),
-                found: (t.find.as_ref().map_or(0, |f| f.1), t.found),
+                found: found.get(&id).copied().unwrap_or((NOT_HERE, 0)),
             };
             if look != t.look {
                 t.look = look.clone();
@@ -2460,36 +2530,34 @@ impl Tab {
     }
 
     /// Goes `step` matches further and scrolls there.
-    fn find_step(&mut self, engine: &Engine, step: isize) {
+    fn find_go(&mut self, engine: &Engine, to: Option<usize>) {
         let Some((text, _)) = self.text(engine) else { return };
         let Some((query, current)) = &mut self.find else { return };
-        self.dirty = true;
         let found = text.find(query);
-        self.found = found.len();
-        if found.is_empty() {
-            return;
-        }
-        *current = (*current as isize + step).rem_euclid(found.len() as isize) as usize;
-        let w = &text.words[found[*current].0.word];
+        (self.found, self.dirty) = (found.len(), true);
+        *current = to.filter(|_| !found.is_empty()).map(|i| i.min(found.len() - 1));
+        let Some(i) = *current else { return };
+        let w = &text.words[found[i].0.word];
         let (y, h, height) = (w.y, w.h, self.viewport.height);
         if y < 50.0 || y + h > height - 20.0 {
             self.scroll_to(self.scroll + y - height / 3.0);
         }
     }
 
-    /// A new search starts at what is on the screen.
-    fn find_changed(&mut self, engine: &Engine, query: String) {
-        let Some((text, _)) = self.text(engine) else { return };
+    /// Returns the first match that is on the screen, or else the first one.
+    fn find_changed(&mut self, engine: &Engine, query: String) -> Option<usize> {
+        let (text, _) = self.text(engine)?;
         let found = text.find(&query);
-        let current = found.iter().position(|(a, _)| text.words[a.word].y >= 0.0).unwrap_or(0);
-        self.find = Some((query, current));
-        self.find_step(engine, 0);
+        (self.found, self.dirty) = (found.len(), true);
+        self.find = Some((query, None));
+        let first = found.iter().position(|(a, _)| text.words[a.word].y >= 0.0);
+        first.or((!found.is_empty()).then_some(0))
     }
 
     fn find_end(&mut self, engine: &Engine) {
         let Some((text, _)) = self.text(engine) else { return };
         if let Some((query, current)) = self.find.take()
-            && let Some(m) = text.find(&query).get(current)
+            && let Some(m) = current.and_then(|i| text.find(&query).get(i).copied())
         {
             let doc = self.page.doc.clone();
             self.select(Some((text.spot(m.0, &doc), text.spot(m.1, &doc))));
@@ -2557,6 +2625,7 @@ impl Tab {
             self.dirty |= !seen.frames.iter().all(same);
         }
         let marks = self.marks(engine);
+        canvas.count(self.framed || self.counted);
         paint::draw_marks(&mut canvas, &marks, (0, 0), self.scale);
     }
 
@@ -2579,11 +2648,11 @@ impl Tab {
             if let Some((query, current)) = &mut self.find {
                 let found = text.find(query);
                 self.found = found.len();
-                *current = (*current).min(found.len().saturating_sub(1));
+                *current = current.filter(|_| !found.is_empty()).map(|i| i.min(found.len() - 1));
                 for (i, (a, b)) in found.into_iter().enumerate() {
                     let w = &text.words[a.word];
                     if w.y < height && w.y + w.h > 0.0 {
-                        let color = if i == *current { MATCH } else { OTHER_MATCH };
+                        let color = if Some(i) == *current { MATCH } else { OTHER_MATCH };
                         marks.extend(text.rects(a, b, fonts).into_iter().map(|r| (r, color)));
                     }
                 }

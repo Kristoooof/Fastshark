@@ -117,6 +117,8 @@ struct Root {
     /// The keyboard belongs to the page of this tab.
     active: bool,
     told: Option<(bool, bool)>,
+    /// What is being looked for.
+    query: Option<String>,
 }
 
 /// The two processes that have an end of a pipe, and how they call it.
@@ -222,6 +224,7 @@ impl Frames {
             awake: HashSet::new(),
             active: visible,
             told: None,
+            query: None,
         };
         self.roots.insert(tab, root);
         self.tell_opener(tab);
@@ -396,6 +399,55 @@ impl Frames {
         if on {
             let all: Vec<u64> = self.of_tab(tab).map(|f| f.0).collect();
             all.into_iter().for_each(|id| self.fit(id));
+        }
+    }
+
+    /// Looks for something in a tab and its frames, or no longer.
+    pub fn find(&mut self, tab: u64, query: Option<String>) {
+        let Some(r) = self.roots.get_mut(&tab) else { return };
+        r.query.clone_from(&query);
+        let i = query.map_or(TabInput::FindEnd, TabInput::Find);
+        for slot in [tab].into_iter().chain(self.seen_frames(tab)) {
+            self.tell(slot, i.clone());
+        }
+    }
+
+    /// Those that the user can see, always in the same order.
+    fn seen_frames(&self, tab: u64) -> Vec<u64> {
+        let is_large = |f: &Frame| f.shown.is_some() && f.size.0 >= 16.0 && f.size.1 >= 16.0;
+        let mut all: Vec<u64> = self.of_tab(tab).filter(|(_, f)| is_large(f)).map(|f| f.0).collect();
+        all.sort_unstable();
+        all
+    }
+
+    /// The number of the current match, and how many there are. `own`: those of
+    /// the page of the tab itself.
+    pub fn found(&self, tab: u64, own: (usize, usize)) -> (Option<usize>, usize) {
+        let frames = self.seen_frames(tab).into_iter().filter_map(|id| Some(self.all.get(&id)?.look.found));
+        [own].into_iter().chain(frames).fold((None, 0), |(at, sum), (i, n)| {
+            let n = n.min(1 << 24);
+            (at.or((i < n).then_some(sum + i)), sum + n)
+        })
+    }
+
+    /// Makes this match the current one, wherever it is.
+    pub fn find_go(&self, tab: u64, own: usize, mut to: usize) {
+        let mut goal = (to < own).then_some(tab);
+        self.tell(tab, TabInput::FindAt(goal.map(|_| to)));
+        to = to.saturating_sub(own);
+        for id in self.seen_frames(tab) {
+            let count = self.all.get(&id).map_or(0, |f| f.look.found.1.min(1 << 24));
+            let here = goal.is_none() && to < count;
+            self.tell(id, TabInput::FindAt(here.then_some(to)));
+            if here {
+                goal = Some(id);
+                let mut at = id;
+                while let Some(f) = self.all.get(&at) {
+                    self.tell(f.up, TabInput::ToFrame(f.number));
+                    at = f.up;
+                }
+            }
+            to = to.saturating_sub(count);
         }
     }
 
@@ -797,6 +849,9 @@ impl Frames {
         self.drop_inside(id);
         self.fit(id);
         self.refocus(tab);
+        if let Some(q) = self.roots.get(&tab).and_then(|r| r.query.clone()) {
+            self.tell(id, TabInput::Find(q));
+        }
         vec![Wanted::Redraw(tab)]
     }
 

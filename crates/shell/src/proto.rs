@@ -452,7 +452,10 @@ pub enum TabInput {
     },
     /// A new text to search for.
     Find(String),
-    FindStep(i32),
+    /// Which of the matches is the current one. The others only look like it.
+    FindAt(Option<usize>),
+    /// See [`fastshark_engine::script::Input::ToFrame`].
+    ToFrame(u64),
     /// Leaves the current match selected.
     FindEnd,
     /// Asks for the selected text, to search for it.
@@ -503,7 +506,7 @@ wire!(
 wire!(enum TabInput {
     Viewport(v, s), Visible(v), Focused(h, o, a), Mouse { n, kind, x, y, button, modifiers }, Wheel { n, x, y, dx, dy, smooth, modifiers }, ScrollBy(y, s),
     Key(k), KeyUp(k), Paste(s), Copy { cut }, SelectAll, Went { url, key, scroll }, HistoryLength(n),
-    Stored { key, old, new, url }, Find(s), FindStep(s), FindEnd, Selected, Answer { id, value }, Chosen(f), Dropped(x, y, f), Shown, Small(s), Fullscreen(on),
+    Stored { key, old, new, url }, Find(s), FindAt(i), ToFrame(n), FindEnd, Selected, Answer { id, value }, Chosen(f), Dropped(x, y, f), Shown, Small(s), Fullscreen(on),
     Freeze, Framed(n, l, a), Posted { to, from, origin, mail }, Window(id, gone, url), FrameFull(n, on), FrameClear(n, on),
 });
 
@@ -779,9 +782,12 @@ pub struct Look {
     pub height: f32,
     /// How far it has moved sideways, and how far it can.
     pub across: (f32, f32),
-    /// Number of the current match and of all.
+    /// Number of the current match, or [`NOT_HERE`], and of all.
     pub found: (usize, usize),
 }
+/// None of the matches is the current one.
+pub const NOT_HERE: usize = usize::MAX;
+
 wire!(struct Look { title, link, cursor, scroll, height, across, found });
 
 /// What is left of a page that is frozen.

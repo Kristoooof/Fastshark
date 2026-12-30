@@ -684,7 +684,8 @@ impl App {
             }
             if let Some(f) = &self.find {
                 let query = f.field.text.clone();
-                self.tab().tell(TabInput::Find(query));
+                let id = self.tab().id;
+                self.frames.find(id, Some(query));
             }
         }
         self.look_again();
@@ -1469,13 +1470,19 @@ impl App {
     }
 
     fn find_step(&mut self, step: i32) {
-        self.tab().tell(TabInput::FindStep(step));
+        let (id, own) = (self.tab().id, self.tab().look.found);
+        let (at, count) = self.frames.found(id, own);
+        if count > 0 {
+            let to = at.map_or(0, |i| (i as i64 + i64::from(step)).rem_euclid(count as i64) as usize);
+            self.frames.find_go(id, own.1.min(1 << 24), to);
+        }
     }
 
     fn find_changed(&mut self) {
         if let Some(f) = &self.find {
             let query = f.field.text.clone();
-            self.tab().tell(TabInput::Find(query));
+            let id = self.tab().id;
+            self.frames.find(id, Some(query));
         }
         self.look_again();
     }
@@ -1491,7 +1498,8 @@ impl App {
     /// Leaves the current match selected.
     fn close_find(&mut self) {
         self.find = None;
-        self.tab().tell(TabInput::FindEnd);
+        let id = self.tab().id;
+        self.frames.find(id, None);
         self.look_again();
     }
 
@@ -1755,7 +1763,8 @@ impl App {
             bookmarked: tab.url().is_some_and(|u| self.profile.is_bookmarked(u)),
             sealed: self.sealed(),
             find: self.find.as_ref().map(|f| {
-                let (current, count) = tab.look.found;
+                let (current, count) = self.frames.found(tab.id, tab.look.found);
+                let current = current.unwrap_or(0);
                 chrome::Find { field: &f.field, current: current.min(count.saturating_sub(1)), count }
             }),
             notice: notice.as_ref().map(|(title, detail, progress)| chrome::Notice {

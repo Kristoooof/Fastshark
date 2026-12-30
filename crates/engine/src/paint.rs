@@ -350,6 +350,11 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Whether the pixels say how much they cover; see [`Ground`].
+    pub fn count(&mut self, on: bool) {
+        self.layer = on;
+    }
+
     /// Narrows the clip and returns the old one, to be restored by the caller.
     pub fn push_clip(&mut self, r: Rect) -> Rect {
         let clip = self.clip.intersect(r);

@@ -1225,7 +1225,7 @@ fn scroll_to(vm: &mut Vm, c: Call) -> Res {
     NOTHING
 }
 
-fn into_view(w: &mut World, id: NodeId, place: f32, nearest: bool) {
+pub(super) fn into_view(w: &mut World, id: NodeId, place: f32, nearest: bool) {
     // Boxes around it first, from the inside out.
     let doc = w.dom.doc.clone();
     for p in std::iter::successors(doc.parent_element(id), |n| doc.parent_element(*n)) {

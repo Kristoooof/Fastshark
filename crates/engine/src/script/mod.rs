@@ -134,6 +134,8 @@ pub enum Input {
     Window(u64, bool, Option<String>),
     /// The user went into the frame with this number.
     IntoFrame(u64),
+    /// Something in the frame with this number shall be seen.
+    ToFrame(u64),
     /// Whether the keyboard belongs to the page or a frame in it, whether to
     /// the page itself, and whether another page of the same tab has it.
     Focused(bool, bool, bool),
@@ -2501,6 +2503,11 @@ fn input(vm: &mut Vm, i: Input) {
             let node = frames::element(vm, number);
             move_focus(vm, node);
         }),
+        Input::ToFrame(number) => {
+            if let Some(node) = frames::element(vm, number) {
+                host::into_view(world(vm), node, 0.3, true);
+            }
+        }
         Input::Focused(has, own, other) => {
             if other && !has {
                 // Another page has it now, so nothing here gets it back later.

@@ -800,7 +800,7 @@ Reklám- és követésszűrő, jelszavak titkosított mentése, előzmények ker
 szűrő a memórián és a sebességen is sokat segít, mert amit nem tölt le, azt nem is futtatja.
 **Feltétel:** egy hétig fő böngészőként használható.
 
-### 17. Webes felületek a maradékból – elkezdve (0.21.0–0.27.0)
+### 17. Webes felületek a maradékból – elkezdve (0.21.0–0.26.0)
 A három nagy böngésző közös felületeiből 93 hiányzik. Üres vagy hamis nevet nem veszünk fel.
 - **A lapok saját szabályai** ✔ (`rules.rs`): a `Content-Security-Policy` fejléc és `<meta>`. Amit a webhely megtilt magának (idegen szkript, `eval`, kép,
   kérés, keret, űrlap célja), azt nem töltjük be és nem futtatjuk; a lap értesül róla (`securitypolicyviolation`, `ReportingObserver`). A csak jelentést
@@ -845,12 +845,13 @@ A három nagy böngésző közös felületeiből 93 hiányzik. Üres vagy hamis 
   formázott szöveggel; képet is lehet beilleszteni (képernyőkép a csevegőbe) és `navigator.clipboard.write`-tal másolni.
 - **Billentyűk előbb a lapnak** ✔ (0.26.0): `Ctrl+C`, `V`, `X`, `A`, `F`, `D`… először a lapé, és csak akkor az ablaké, ha a lap nem kérte magának. A
   böngésző csak olyan billentyűt hajt végre, amelyet a felhasználó az imént tényleg lenyomott.
-- **Kérdés keretből** ✔ (0.26.0): az `alert`, `confirm` és `prompt` a keret webhelyének nevével jelenik meg. A keresés (`Ctrl+F`) még nem néz a keretekbe.
-- **Több képméret egyszerre** ✔ (0.27.0; simulcast): csoportos hívásban a kép három méretben megy, és a kiszolgáló mindenkinek azt adja, amelyik a
+- **Kérdés keretből** ✔ (0.26.0): az `alert`, `confirm` és `prompt` a keret webhelyének nevével jelenik meg.
+  A keresés (`Ctrl+F`) a keretekben is talál, és odagörget.
+- **Több képméret egyszerre** ✔ (0.26.0; simulcast): csoportos hívásban a kép három méretben megy, és a kiszolgáló mindenkinek azt adja, amelyik a
   vonalára való. Ha szűk a vonal, a legkisebb megy el elsőként. A lap a megszokott módon kéri (`sendEncodings`, `rid`).
-- **Végponttól végpontig titkosított hívás** ✔ (0.27.0; `RTCRtpScriptTransform`, `createEncodedStreams`): a lap szkriptje a kódolt képet és hangot
+- **Végponttól végpontig titkosított hívás** ✔ (0.26.0; `RTCRtpScriptTransform`, `createEncodedStreams`): a lap szkriptje a kódolt képet és hangot
   útközben titkosíthatja, így a hívás kiszolgálója sem látja.
-- **Beillesztés gomb** ✔ (0.27.0): `navigator.clipboard.readText` és `read`; a böngésző rákérdez, a válasz a webhelyre és a bezárásig szól.
+- **Beillesztés gomb** ✔ (0.26.0): `navigator.clipboard.readText` és `read`; a böngésző rákérdez, a válasz a webhelyre és a bezárásig szól.
 - **Helymeghatározás** ✔ (0.24.0; `os/place.rs`): a Windows helyszolgáltatásával, ugyanazzal a kérdéssel, mint a kamera.
 - **Hátravan a hívásokból:** a mi `.local` nevünk megmondása a házon belüli többi gépnek (a Windows tűzfala rákérdezne), üres üzenet küldése, újraküldés, ha a lap letiltja az `rtx`-et (ezt a kettőt a `str0m` könyvtár
   nem tudja), a megosztott lap hangja.
