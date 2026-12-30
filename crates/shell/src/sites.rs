@@ -28,7 +28,7 @@ use fastshark_engine::{Engine, STACK_SIZE, Url, cookies, services, store};
 use std::collections::{HashMap, HashSet};
 use std::io::BufReader;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -1142,14 +1142,13 @@ fn ask_network(engine: &Engine, call: Call, partition: &str) -> Answer {
 #[derive(Default)]
 pub struct Screen {
     /// Whose picture it is.
-    tab: u64,
+    pub tab: u64,
     site: Option<Arc<Site>>,
     picture: Option<Picture>,
     /// Tab, document and half of what was drawn last.
     front: Option<(u64, u64, u8)>,
     /// Shown until the first picture in a new size is ready.
     old: Option<(Picture, (u64, u64, u8))>,
-    next: u32,
 }
 
 impl Screen {
@@ -1176,8 +1175,10 @@ impl Screen {
         self.front = None;
         (self.tab, self.site) = (tab, site.cloned());
         let Some(site) = site else { return };
-        self.next += 1;
-        let Some(p) = Picture::new(self.next, width, height) else { return };
+        // A page may go from one of these to another one, so all count together.
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let Some(p) = Picture::new(id, width, height) else { return };
         if site.hand_over(p.memory(), |handle| ToSite::Buffer { tab, id: p.id, width, height, handle }) {
             self.picture = Some(p);
         }

@@ -687,6 +687,52 @@ fn films_alone() {
     assert_eq!(one.iter().zip(&again).position(|(a, b)| a != b).map(|i| (i % 400, i / 400)), None, "{parts:?}");
 }
 
+/// A page that nobody looks at is slow, and quick again once somebody does.
+#[test]
+fn in_the_background() {
+    let engine = Engine::new(1 << 20).shared();
+    let url = Url::parse("https://pelda.hu/").expect("url");
+    let (tx, rx) = channel();
+    let tx = Mutex::new(tx);
+    let setup = Setup {
+        viewport: Viewport { width: 800.0, height: 600.0 },
+        scale: 1.0,
+        visible: false,
+        url: url.clone(),
+        referrer: None,
+        history: 1.into(),
+        storage: Default::default(),
+        verify: false,
+        worker: None,
+        files: Default::default(),
+        kept: None,
+        around: None,
+        opener: None,
+    };
+    let html = "<input id=a autofocus><script>let n = 0; setInterval(() => n++, 20); const l = [document.hasFocus()];
+        for (const t of ['focus', 'blur']) addEventListener(t, e => l.push(t + (e.target === window ? '' : e.target.id) + document.hasFocus()), true);
+        document.onvisibilitychange = () => { const was = n; setTimeout(() => console.log([was < 3, n > 15, ...l].join()), 1700); };
+        a.focus(); console.log('ready')</script>";
+    let page = page::from_html(&engine, &url, html);
+    let sink = move |o| drop(tx.lock().expect("sink").send(o));
+    let script = script::start(engine, page, setup, Arc::new(sink)).expect("thread");
+    script.send(Input::Settled);
+    let mut said = Vec::new();
+    while let Ok(o) = rx.recv_timeout(Duration::from_secs(5)) {
+        let Output::Log { text, .. } = o else { continue };
+        if text == "ready" {
+            let all = [(true, true, false), (false, false, false), (true, true, false), (false, false, true)];
+            all.into_iter().for_each(|(has, own, other)| script.send(Input::Focused(has, own, other)));
+            script.send(Input::Visible(true));
+        } else {
+            said.push(text);
+            break;
+        }
+    }
+    let want = "true,true,false,focustrue,focusatrue,blurafalse,blurfalse,focustrue,focusatrue,bluratrue,blurfalse";
+    assert_eq!(said, [want]);
+}
+
 /// A page that starts again gets back what the user had done.
 #[test]
 fn freezing() {
@@ -1029,6 +1075,11 @@ fn calls() {
 #[test]
 fn agreeing() {
     compare("agreeing");
+}
+
+#[test]
+fn focusing() {
+    compare("focusing");
 }
 
 #[test]

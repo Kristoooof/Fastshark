@@ -87,7 +87,15 @@ pub fn kinds(w: &Wanted) -> Vec<Kind> {
     all.into_iter().filter(|a| a.0).map(|a| a.1).collect()
 }
 
+/// In the list of windows a tab has its number behind this.
+pub const TAB: &str = "tab:";
+
 impl Asked {
+    /// The tab that the user has chosen instead of the screen.
+    pub fn tab(&self) -> Option<u64> {
+        self.windows.get(self.choices.1.checked_sub(1)?)?.strip_prefix(TAB)?.parse().ok()
+    }
+
     /// The user has said yes.
     pub fn allow(&mut self) {
         for kind in kinds(&self.wish) {

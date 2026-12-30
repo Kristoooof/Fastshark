@@ -693,6 +693,8 @@ struct Tab {
     look: Look,
     /// Set for a page in a frame.
     inside: Option<Inside>,
+    /// What the script was told about the keyboard.
+    focused: (bool, bool),
     /// The browser puts this page into a frame of another process.
     framed: bool,
     /// Where all frames were in the last picture.
@@ -1158,6 +1160,9 @@ impl Site {
         fastshark_engine::page::set_density(o.scale);
         let mut t = Tab::new(doc, o.url.clone(), page.clone(), o.viewport, o.scale, o.visible);
         (t.view, t.scroll, t.framed) = (Some(view), o.scroll, o.around.is_some());
+        if t.framed {
+            t.focused = (false, false);
+        }
         t.mouse = self.tabs.get(&id).and_then(|t| t.mouse);
         freeze::to_state(&o.kept, Arc::make_mut(&mut t.session.state), &page.doc);
         // The scripts of the page before end here.
@@ -1285,6 +1290,9 @@ impl Site {
         if kind == MouseKind::Down {
             t.focus = None;
         }
+        if hit.is_none() && kind == MouseKind::Down {
+            self.mine(id, t);
+        }
         let (surface, at) = hit?;
         if is_new {
             // The page around hears that the mouse is over the element.
@@ -1313,6 +1321,7 @@ impl Site {
         let key = surface.number | INNER;
         if kind == MouseKind::Down {
             t.focus = Some(key);
+            t.set_focused(true, false, true);
         }
         match i {
             TabInput::Wheel { .. } => self.look_after(key, |s, t| s.wheel(key, t, i)),
@@ -1321,6 +1330,25 @@ impl Site {
                 Some(true)
             }
         }
+    }
+
+    /// The user has clicked on this page itself, so it gets the keyboard. The
+    /// others learn of it.
+    fn mine(&mut self, id: u64, t: &mut Tab) {
+        if t.focused.1 {
+            return;
+        }
+        t.set_focused(true, true, false);
+        let (root, doc) = t.inside.as_ref().map_or((id, t.doc), |i| i.root);
+        self.leave_inside(root, true);
+        self.client.event(root, doc, TabEvent::Mine);
+    }
+
+    /// No page in a frame of this one has the keyboard any more, except for
+    /// those that are being asked at the moment.
+    fn leave_inside(&mut self, root: u64, other: bool) {
+        let inner = self.tabs.values_mut().filter(|t| t.inside.as_ref().is_some_and(|i| i.root.0 == root));
+        inner.for_each(|t| t.set_focused(false, false, other));
     }
 
     /// Returns whether something has scrolled.
@@ -1357,6 +1385,17 @@ impl Site {
                         inner.hidden_since = Instant::now();
                     }
                     inner.visible = v;
+                }
+            }
+            // The frame that was clicked last gets it back.
+            TabInput::Focused(true, true, _) if t.focus.is_some_and(|f| self.tabs.contains_key(&f)) => {
+                t.set_focused(true, false, true);
+                self.input(t.focus.unwrap_or_default(), i);
+            }
+            TabInput::Focused(has, own, other) => {
+                t.set_focused(has, own, other);
+                if !own {
+                    self.leave_inside(id, other);
                 }
             }
             i @ TabInput::Mouse { .. } if self.pass_into(id, t, &i).is_some() => {}
@@ -1750,7 +1789,7 @@ impl Site {
             let (url, page) = (around.url.clone(), around.page.clone());
             let mut t = Tab::new(0, url, page, Viewport { width: 0.0, height: 0.0 }, around.scale, around.visible);
             t.script = around.script.as_ref().map(|s| s.inside(surface.number));
-            t.inside = Some(Inside { root, up, surface });
+            (t.inside, t.focused) = (Some(Inside { root, up, surface }), (false, false));
             self.tabs.insert(id, t);
         }
         self.output(id, output);
@@ -1941,6 +1980,7 @@ impl Tab {
             shift: 0,
             look: Look::default(),
             inside: None,
+            focused: (visible, visible),
             framed: false,
             places: Vec::new(),
             counted: false,
@@ -2291,6 +2331,12 @@ impl Tab {
             _ => Cursor::Arrow,
         };
         self.link = link;
+    }
+
+    fn set_focused(&mut self, has: bool, own: bool, other: bool) {
+        if std::mem::replace(&mut self.focused, (has, own)) != (has, own) {
+            self.tell(Input::Focused(has, own, other));
+        }
     }
 
     fn focus(&mut self, node: Option<NodeId>) {

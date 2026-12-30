@@ -129,7 +129,8 @@ fn most_pixels(bits: u32) -> usize {
     }
 }
 
-fn smaller(p: &Planes, (w, h): (usize, usize)) -> Option<Planes> {
+/// The same picture in another size.
+pub fn smaller(p: &Planes, (w, h): (usize, usize)) -> Option<Planes> {
     let picture = vp8_encoder::Picture::from_i420(&p.data, p.width as u32, p.height as u32)?;
     let mut data = Vec::new();
     vp8_encoder::scale_i420(&picture, w as u32, h as u32, &mut data);

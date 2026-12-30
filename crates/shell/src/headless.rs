@@ -285,7 +285,8 @@ fn serve() -> std::io::Result<u16> {
             let around = format!(
                 "<!doctype html><title>Kívül</title><body style='margin:0'><script>onmessage = e => document.title += \
                  e.data + (e.origin === 'http://localhost:{port}')</script><iframe src='http://localhost:{port}/benn' \
-                 style='display:block;border:0;width:300px;height:200px'></iframe>"
+                 style='display:block;border:0;width:300px;height:200px'></iframe><iframe src='http://localhost:{port}/' \
+                 style='position:absolute;left:0;top:0;border:0;width:300px;height:200px;z-index:-1'></iframe>"
             );
             let inside = "<!doctype html><title>Benn</title><body style='background:#a00'><script>\
                 document.cookie = 'titok=1'; parent.postMessage(' belülről ' + document.cookie + ' ', '*'); \
@@ -358,7 +359,7 @@ fn frames_test(b: &mut Browser, o: &Options, port: u16, check: &mut impl FnMut(&
         done(b, tab)
     };
     let seen = until(b, &mut tab, &|b, t| color(b, t) == 0xAA_0000 && t.look.title.contains("titok=1 true"));
-    check("a másik webhely kerete látszik, és üzenni tud", seen);
+    check("a másik webhely felső kerete látszik, és üzenni tud", seen);
     let own = tab.site.process();
     let inside = b.frames.sites_of(tab.id);
     check("és külön folyamatban fut", !inside.is_empty() && inside.iter().all(|s| s.process() != own));

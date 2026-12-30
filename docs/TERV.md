@@ -800,7 +800,7 @@ Reklám- és követésszűrő, jelszavak titkosított mentése, előzmények ker
 szűrő a memórián és a sebességen is sokat segít, mert amit nem tölt le, azt nem is futtatja.
 **Feltétel:** egy hétig fő böngészőként használható.
 
-### 17. Webes felületek a maradékból – elkezdve (0.21.0–0.25.0)
+### 17. Webes felületek a maradékból – elkezdve (0.21.0–0.26.0)
 A három nagy böngésző közös felületeiből 93 hiányzik. Üres vagy hamis nevet nem veszünk fel.
 - **A lapok saját szabályai** ✔ (`rules.rs`): a `Content-Security-Policy` fejléc és `<meta>`. Amit a webhely megtilt magának (idegen szkript, `eval`, kép,
   kérés, keret, űrlap célja), azt nem töltjük be és nem futtatjuk; a lap értesül róla (`securitypolicyviolation`, `ReportingObserver`). A csak jelentést
@@ -833,10 +833,18 @@ A három nagy böngésző közös felületeiből 93 hiányzik. Üres vagy hamis 
   `--fake-devices` és az önellenőrzés próba-hitelesítőt használ.
 - **A kapcsolat adatai** ✔ (0.25.0; `certificate.rs`): lakat a cím előtt, titkosítatlan oldalnál áthúzva, pirosan. Rákattintva látszik, ki
   igazolta a kiszolgálót, és meddig. A Google szabályzata is elvárja, hogy ezt meg lehessen nézni; a belépés elutasításának ez nem oka.
+- **Beágyazott keretek a valódi ablakban** ✔ (0.26.0): egy másik webhelyről beágyazott oldal (YouTube-lejátszó, reklám, belépő ablak) az ablakban
+  eddig **mindig üres maradt**: az ablak elnyelte a keret „megnyíltam” üzenetét. Az ablak nélküli próbák ezt máshogy kapják, ezért nem látszott.
+  Az egymást fedő keretek sorrendje is a lapé (véletlen volt). Tanulság: ami az ablakon múlik, azt az ablakban is ki kell próbálni.
+- **Fókusz** ✔ (0.26.0): az ablak `focus` és `blur` eseménye és a `document.hasFocus()`: más programra, más lapra vagy keretbe lépéskor, a Chromium
+  sorrendjével. Ha a lap a `blur` közben máshová teszi a fókuszt, az marad (felugró ablakok használják).
+- **Időzítők háttérben nyitott lapon** ✔ (0.26.0): a háttérben indított ismétlődő időzítő akkor is másodpercenként egyszer járt, amikor a lapot már nézték.
+- **Egyetlen lap megosztása** ✔ (0.26.0; `share.rs`): hívásban a képernyő helyett egy másik lap is választható, a kereteivel és az egérnyíllal. A
+  megosztott lap háttérben is rajzolja magát, a fülén „Megosztva” áll, és a menüjéből le lehet állítani. A hangja még nem megy át.
 - **Helymeghatározás** ✔ (0.24.0; `os/place.rs`): a Windows helyszolgáltatásával, ugyanazzal a kérdéssel, mint a kamera.
 - **Hátravan a hívásokból:** a mi `.local` nevünk megmondása a házon belüli többi gépnek (a Windows tűzfala rákérdezne), több méret egyszerre küldése
-  (simulcast), üres üzenet küldése (a könyvtár elveszti), újraküldés, ha a lap letiltja az `rtx`-et, egyetlen lap megosztása,
-  `RTCRtpScriptTransform`.
+  (simulcast), üres üzenet küldése, újraküldés, ha a lap letiltja az `rtx`-et (ezt a kettőt a `str0m` könyvtár
+  nem tudja), a megosztott lap hangja, `RTCRtpScriptTransform`.
 - Hátravan, nagyság szerint: WebGPU (a hiány nagy része), WebTransport, EME ClearKey.
 
 ### 17/b. A 0.22.0 kipróbálása után – 0.24.0

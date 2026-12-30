@@ -484,11 +484,11 @@ fn timer(vm: &mut Vm, c: Call) -> Res {
     if w.depth > 5 || repeat {
         wait = wait.max(Duration::from_millis(4));
     }
+    let id = w.id();
+    w.timers.insert(id, Timer { f, args, repeat: repeat.then_some(wait), depth: w.depth });
     if !w.visible {
         wait = wait.max(Duration::from_secs(1));
     }
-    let id = w.id();
-    w.timers.insert(id, Timer { f, args, repeat: repeat.then_some(wait), depth: w.depth });
     w.due.push(Reverse((Instant::now() + wait, id)));
     Ok(num(id as f64))
 }
@@ -1670,6 +1670,10 @@ fn dialog(vm: &mut Vm, c: Call) -> Res {
     Ok(result.map_or(Value::Null, |s| text_value(&s)))
 }
 
+fn has_focus(vm: &mut Vm, _: Call) -> Res {
+    Ok(Value::Bool(world(vm).focused.0))
+}
+
 fn visible(vm: &mut Vm, _: Call) -> Res {
     Ok(Value::Bool(world(vm).visible))
 }
@@ -2548,6 +2552,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("submitTo", 2, submit_to),
         ("dialog", 3, dialog),
         ("visible", 0, visible),
+        ("hasFocus", 0, has_focus),
         ("historyLength", 0, history_length),
         ("cookie", 0, cookie),
         ("setCookie", 1, set_cookie),

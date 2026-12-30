@@ -10,9 +10,10 @@ use crate::os;
 use crate::picker;
 use crate::profile::Profile;
 use crate::proto::{Cursor, Frozen, Given, Hold, Look, Open, TabEvent, TabInput, ToBrowser, ToSite, Under};
+use crate::share::{self, Share};
 use crate::sites::{self, Screen, Settings, Site, Sites, What};
 use crate::small::{self, SmallWindow};
-use crate::tab::{Arrived, Asked, Dialog, Tab, kinds};
+use crate::tab::{Arrived, Asked, Dialog, TAB, Tab, kinds};
 use fastshark_engine::capture::{self, Why};
 use fastshark_engine::certificate::Certificate;
 use fastshark_engine::css::color::Color;
@@ -23,6 +24,7 @@ use fastshark_engine::script::{DialogKind, MouseKind, Small};
 use fastshark_engine::session::{self, Modifiers, TextField};
 use fastshark_engine::{Engine, Error, Navigation, Url, Viewport, page};
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -101,6 +103,9 @@ struct App {
     engine: Arc<Engine>,
     sites: Arc<Sites>,
     screen: Screen,
+    /// The same for tabs that somebody sees who is not at this window.
+    seats: HashMap<u64, Screen>,
+    shares: Vec<Share>,
     /// Pages in frames that other processes make.
     frames: Frames,
     profile: Arc<Profile>,
@@ -175,6 +180,8 @@ struct App {
     looks: chrome::Looks,
     /// The screen is kept on.
     awake: bool,
+    /// The keyboard belongs to the window.
+    has_keyboard: bool,
     /// Tabs in the background are frozen after this time.
     freeze_after: Option<Duration>,
     /// Tab and document that are being frozen, and since when.
@@ -217,6 +224,8 @@ pub fn run(
         frames: Frames::new(sites.clone()),
         sites,
         screen: Screen::default(),
+        seats: HashMap::new(),
+        shares: Vec::new(),
         profile: Arc::new(profile),
         proxy,
         context,
@@ -262,6 +271,7 @@ pub fn run(
         asked: Cell::new(false),
         looks: chrome::Looks::default(),
         awake: false,
+        has_keyboard: true,
         freeze_after,
         freezing: None,
         still: None,
@@ -389,9 +399,11 @@ impl App {
     fn activate(&mut self, index: usize) {
         let rest = Instant::now() + self.freeze_after();
         if let Some(t) = self.tabs.get_mut(self.active).filter(|_| index != self.active) {
-            t.tell_both(TabInput::Visible(false));
             t.rest_at = Some(rest);
-            self.frames.set_visible(t.id, false);
+            if !self.shares.iter().any(|s| s.tab == t.id) {
+                t.tell_both(TabInput::Visible(false));
+                self.frames.set_visible(t.id, false);
+            }
         }
         self.active = index.min(self.tabs.len() - 1);
         self.menu = None;
@@ -436,6 +448,7 @@ impl App {
             s.send(ToSite::Close { tab: tab.id });
         }
         self.sites.forget_tab(tab.id);
+        self.unshare(tab.id);
         let by = self.frames.ended(tab.id);
         if let Some(u) = tab.url().filter(|u| u.as_str() != internal::START) {
             self.closed.push(u.clone());
@@ -572,7 +585,7 @@ impl App {
     fn arrived(&mut self, id: u64, load: u64, document: Arrived, site: Result<Arc<Site>, String>) {
         let Some(index) = self.waiting_tab(id, load) else { return };
         let (viewport, scale) = (self.viewport(), self.page_scale());
-        let visible = index == self.active;
+        let visible = index == self.active || self.is_shared(id);
         let tab = &mut self.tabs[index];
         let site = match site {
             Ok(s) if !s.is_gone() => s,
@@ -620,11 +633,12 @@ impl App {
     /// The page is there and takes the place of the one before.
     fn opened(&mut self, site: u64, id: u64, doc: u64, scripted: bool) {
         let Some(index) = self.waiting_tab(id, doc) else { return };
+        let shared = self.is_shared(id);
         let tab = &mut self.tabs[index];
         let Some((new, document)) = tab.opening.take_if(|(s, _)| s.id == site) else { return };
         tab.loading = None;
         self.frames.begin(id, &new, doc, &document.url, document.apart);
-        self.frames.set_visible(id, index == self.active);
+        self.frames.set_visible(id, index == self.active || shared);
         if let Some(old) = tab.site.replace(new.clone()).filter(|old| !Arc::ptr_eq(old, &new)) {
             old.send(ToSite::Close { tab: id });
         }
@@ -718,6 +732,7 @@ impl App {
                 if of == Some(self.tab().id) {
                     self.redraw();
                 }
+                self.shares.iter_mut().filter(|s| Some(s.tab) == of).for_each(Share::changed);
             }
             ToBrowser::Look { tab, doc, look } if tab >= frames::FIRST => {
                 if self.frames.set_look(site, tab, doc, look) == Some(self.tab().id) {
@@ -740,7 +755,10 @@ impl App {
                         None => self.changed.add(Rect::new(0, 0, 1 << 16, 1 << 16)),
                     }
                     self.request_redraw();
+                } else if self.seats.get_mut(&tab).is_some_and(|s| s.frame(site, tab, doc, buffer, half)) {
+                    self.frames.holes(tab, &holes);
                 }
+                self.shares.iter_mut().filter(|s| s.tab == tab).for_each(Share::changed);
             }
             ToBrowser::Look { tab, doc, look } => {
                 let Some(index) = self.tab_of(site, tab, doc) else { return };
@@ -769,7 +787,8 @@ impl App {
                     self.look_again();
                 }
             }
-            ToBrowser::Event { tab, doc, event: TabEvent::Opened { scripted } } => {
+            // Those in frames are not tabs: `frames` waits for them.
+            ToBrowser::Event { tab, doc, event: TabEvent::Opened { scripted } } if tab < frames::FIRST => {
                 self.opened(site, tab, doc, scripted);
             }
             ToBrowser::Event { tab, doc, event } => {
@@ -1086,7 +1105,7 @@ impl App {
         let what = match (&wish.sound, &wish.picture) {
             _ if wish.place.is_some() => "tudni szeretné, hol vagy",
             (_, Some(p)) if p.screen => {
-                "látni szeretné a képernyődet vagy egy ablakodat. Amíg engeded, mindent lát, ami azon van"
+                "látni szeretné a képernyődet, egy másik lapodat vagy egy ablakodat. Amíg engeded, mindent lát, ami azon van"
             }
             (Some(_), Some(_)) => "használni szeretné a mikrofonodat és a kamerádat",
             (None, _) => "használni szeretné a kamerádat",
@@ -1096,7 +1115,15 @@ impl App {
         let (mut names, mut windows) = (Vec::new(), Vec::new());
         if is_screen {
             names.push("Teljes képernyő".to_string());
-            for (id, title) in crate::capture::windows().into_iter().take(12) {
+            let tabs = self.tabs.iter().filter(|o| o.id != t.id && o.site.is_some() && o.document != 0);
+            let tabs: Vec<_> = tabs.map(|t| (format!("{TAB}{}", t.id), format!("Lap: {}", t.title()))).collect();
+            let others: Vec<_> =
+                crate::capture::windows().into_iter().map(|(id, t)| (id, format!("Ablak: {t}"))).collect();
+            // As many as there is room for in the window.
+            let room = (self.viewport().height * self.zoom / 32.0 - 7.0).clamp(4.0, 24.0) as usize;
+            let first = room.saturating_sub(others.len()).max(room / 2);
+            let first = first.min(tabs.len());
+            for (id, title) in tabs.into_iter().take(first).chain(others.into_iter().take(room - first)) {
                 names.push(short(&title, 200));
                 windows.push(id);
             }
@@ -1116,7 +1143,10 @@ impl App {
             }
         } else if let Some(mut d) = t.dialog.take_if(|d| d.grab.is_some()) {
             if let Some(a) = d.grab.as_mut().filter(|_| accept) {
-                a.allow();
+                match a.tab() {
+                    Some(tab) => self.share(tab, a),
+                    None => a.allow(),
+                }
             }
         } else if let Some(d) = t.dialog.take() {
             t.tell(TabInput::Answer { id: d.id, value: accept.then_some(d.field.text) });
@@ -1504,6 +1534,7 @@ impl App {
     fn fit(&mut self, chrome: &Chrome) {
         let a = chrome.page_area();
         let (w, h) = ((a.x1 - a.x0).max(1) as u32, (a.y1 - a.y0).max(1) as u32);
+        self.sit(w, h);
         let t = &self.tabs[self.active];
         self.screen.give_to(t.id, t.site.as_ref(), w, h);
         let (viewport, scale) = (self.viewport(), self.page_scale());
@@ -1514,6 +1545,102 @@ impl App {
             self.tab().tell_both(TabInput::Viewport(viewport, scale));
         }
         self.frames.set_scale(id, scale);
+    }
+
+    // ---- Tabs that others see ----
+
+    fn is_shared(&self, tab: u64) -> bool {
+        self.shares.iter().any(|s| s.tab == tab)
+    }
+
+    /// Shows a tab to a page, which the user has allowed.
+    fn share(&mut self, tab: u64, a: &mut Asked) {
+        let index = self.tabs.iter().position(|t| t.id == tab && t.site.is_some());
+        let (Some(index), Some(eye)) = (index, &a.wish.picture) else { return };
+        let share = Share::new(&a.site, std::mem::take(&mut a.id), tab, eye);
+        let is_first = !self.is_shared(tab);
+        self.shares.push(share);
+        if is_first && index != self.active {
+            let (viewport, scale) = (self.viewport(), self.page_scale());
+            self.tabs[index].tell_both(TabInput::Viewport(viewport, scale));
+            self.tabs[index].tell_both(TabInput::Visible(true));
+            self.frames.set_scale(tab, scale);
+            self.frames.set_visible(tab, true);
+        }
+    }
+
+    /// Nobody shall see this tab any more.
+    fn unshare(&mut self, tab: u64) {
+        self.shares.iter().filter(|s| s.tab == tab).for_each(Share::stop);
+    }
+
+    /// Each tab that is seen somewhere has something of its own to draw on.
+    fn sit(&mut self, w: u32, h: u32) {
+        let id = self.tabs[self.active].id;
+        if self.screen.tab != id {
+            let next = self.seats.remove(&id).unwrap_or_default();
+            let old = std::mem::replace(&mut self.screen, next);
+            self.seats.insert(old.tab, old);
+        }
+        for t in &self.tabs {
+            if t.id != id && self.shares.iter().any(|s| s.tab == t.id) {
+                self.seats.entry(t.id).or_default().give_to(t.id, t.site.as_ref(), w, h);
+            }
+        }
+        let shares = &self.shares;
+        self.seats.retain(|id, s| {
+            let is_used = shares.iter().any(|s| s.tab == *id);
+            if !is_used {
+                s.give_to(0, None, w, h);
+            }
+            is_used
+        });
+    }
+
+    fn watch_shares(&mut self) -> Option<Instant> {
+        if self.shares.is_empty() {
+            return None;
+        }
+        let over: Vec<Share> = self.shares.extract_if(.., |s| s.is_over()).collect();
+        for tab in over.iter().map(|s| s.tab) {
+            let rest = Instant::now() + self.freeze_after();
+            let is_seen = self.is_shared(tab) || self.tabs[self.active].id == tab;
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab && !is_seen) {
+                t.rest_at = Some(rest);
+                t.tell_both(TabInput::Visible(false));
+                self.frames.set_visible(tab, false);
+            }
+            self.look_again();
+        }
+        let chrome = self.chrome()?;
+        let a = chrome.page_area();
+        self.sit((a.x1 - a.x0).max(1) as u32, (a.y1 - a.y0).max(1) as u32);
+        let mouse = (self.mouse.x as i32 - a.x0, self.mouse.y as i32 - a.y0);
+        let pointed = (self.hover == Hit::Page).then_some(self.tabs[self.active].id);
+        let (tabs, frames, screen, seats) = (&self.tabs, &self.frames, &self.screen, &self.seats);
+        let draw = |tab: u64, to: &mut Vec<u32>| {
+            let t = tabs.iter().find(|t| t.id == tab)?;
+            let from = if screen.tab == tab { screen } else { seats.get(&tab)? };
+            let (p, half) = from.of(tab, t.document)?;
+            let (w, h) = (p.width as usize, p.height as usize);
+            let all = Rect::new(0, 0, w as i32, h as i32);
+            to.resize(w * h, 0);
+            p.copy(half, to, w, all);
+            if frames.has_places(tab) {
+                frames.compose(tab, to, w as i32, (0, 0), all, true);
+            }
+            if pointed == Some(tab) {
+                share::mark_mouse(to, (w, h), mouse, chrome.scale);
+            }
+            Some((w, h))
+        };
+        self.shares
+            .iter_mut()
+            .filter_map(|s| {
+                let tab = s.tab;
+                s.work(|to| draw(tab, to))
+            })
+            .min()
     }
 
     fn draw(&mut self) -> Result<(), String> {
@@ -1547,7 +1674,10 @@ impl App {
             // Whoever listens or looks has to be seen at any time.
             let watched = t.site.as_ref().is_some_and(|s| s.is_watching())
                 || self.frames.sites_of(t.id).iter().any(|s| s.is_watching());
-            if watched { format!("● {}", t.title()) } else { t.title() }
+            let mark = if watched { "● " } else { "" };
+            // So does whatever is seen elsewhere.
+            let seen = if self.is_shared(t.id) { "Megosztva: " } else { "" };
+            format!("{mark}{seen}{}", t.title())
         };
         let titles: Vec<_> = self.tabs.iter().map(|t| (title(t), t.loading.is_some())).collect();
         let tab = &self.tabs[self.active];
@@ -1718,7 +1848,7 @@ impl App {
         match (button, self.hover) {
             (MouseButton::Right, Hit::Tab(i) | Hit::CloseTab(i)) => {
                 let (id, others, closed) = (self.tabs[i].id, self.tabs.len() > 1, !self.closed.is_empty());
-                self.show_menu(menu::for_tab(id, others, closed, self.profile.has_before()));
+                self.show_menu(menu::for_tab(id, others, closed, self.profile.has_before(), self.is_shared(id)));
             }
             (MouseButton::Right, Hit::Address | Hit::FindField) => {
                 self.press_field();
@@ -1945,6 +2075,7 @@ impl App {
                 }
             }
             Some(Act::Restore) => self.restore(),
+            Some(Act::Unshare(id)) => self.unshare(id),
             None => {}
         }
         self.update_hover();
@@ -2293,7 +2424,9 @@ impl App {
         }
         // What is seen in the small window goes on.
         let small = self.small.as_ref().map(|s| s.tab);
-        let due = |t: &Tab| t.rest_at.filter(|_| t.may_rest() && small != Some(t.id));
+        let shares = &self.shares;
+        let is_seen = |id| small == Some(id) || shares.iter().any(|s| s.tab == id);
+        let due = |t: &Tab| t.rest_at.filter(|_| t.may_rest() && !is_seen(t.id));
         if let Some(t) = self.tabs.iter().find(|t| due(t).is_some_and(|at| at <= now)) {
             t.tell(TabInput::Freeze);
             self.freezing = Some((t.id, t.document, now));
@@ -2479,6 +2612,9 @@ impl ApplicationHandler<Event> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.watch_small(event_loop);
         self.watch_full();
+        let id = self.tabs[self.active].id;
+        let is_for_page = self.has_keyboard && self.bar().is_none();
+        self.frames.set_active(is_for_page.then_some(id));
         self.drop_files();
         if self.was_stuck && self.stuck().is_none() {
             self.was_stuck = false;
@@ -2496,6 +2632,7 @@ impl ApplicationHandler<Event> for App {
             self.end_of_grace(),
             self.exit_at,
             self.watch_tabs(),
+            self.watch_shares(),
             self.watch_tip(),
         ]
         .into_iter()
@@ -2535,6 +2672,7 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::ThemeChanged(_) => {
                 self.redraw();
             }
+            WindowEvent::Focused(on) => self.has_keyboard = on,
             WindowEvent::DroppedFile(path) => self.dropped.push(path),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state == ElementState::Pressed => {
@@ -2549,6 +2687,8 @@ impl ApplicationHandler<Event> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let old = std::mem::replace(&mut self.mouse, position);
+                let id = self.tabs[self.active].id;
+                self.shares.iter_mut().filter(|s| s.tab == id).for_each(Share::changed);
                 if self.dragging
                     && let Some(c) = self.chrome()
                 {

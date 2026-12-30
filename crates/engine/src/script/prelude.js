@@ -1921,7 +1921,7 @@ class Document extends Node {
   get webkitVisibilityState() { return this.visibilityState; } get webkitHidden() { return this.hidden; }
   get prerendering() { return false; } get wasDiscarded() { return false; }
   get activeElement() { const e = $.focused(); return e && $.hasShadows() ? seenFrom(this, e) || this.body : e || this.body; }
-  hasFocus() { return $.visible(); }
+  hasFocus() { return $.hasFocus(); }
   get currentScript() { return $.current(); }
   get scrollingElement() { return this.documentElement; }
   get images() { return this.getElementsByTagName('img'); } get forms() { return this.getElementsByTagName('form'); }
@@ -4242,13 +4242,26 @@ $.enter = e => {
   if (by) { if (!by.disabled) by.click(); } else submitForm(f, null);
 };
 const changedText = e => { if (e[CACHE] && 'typed' in e[CACHE]) { const v = e[CACHE].typed; delete e[CACHE].typed; if (v !== e.value) usedOnce(e); if (v !== e.value) dispatch(e, trust(new Event('change', { bubbles: true })), true); } };
-$.focusMoved = (from, to) => {
-  if (from && DRAFTS.has(from)) draft(from, '');
-  if (from) changedText(from);
-  if (to && 'selectionStart' in to) { cached(to, 'typed', () => to.value); to[CACHE].typed = to.value; }
-  const send = (t, type, related, bubbles) => { if (t) dispatch(t, trust(new FocusEvent(type, { relatedTarget: related, bubbles, composed: true })), true); };
-  send(from, 'blur', to, false); send(from, 'focusout', to, true); send(to, 'focus', from, false); if ($.focused() === to) send(to, 'focusin', from, true);
+// Who goes into a frame leaves the window, which hears of it below.
+$.focusLeft = (from, to) => {
+  if (DRAFTS.has(from)) draft(from, '');
+  changedText(from);
+  if (isFrame(to)) to = null;
+  if (!isFrame(from) && !isAway()) { sendFocus(from, 'blur', to, false); sendFocus(from, 'focusout', $.focused() ? null : to, true); }
+  if (!$.focused()) editFocus(null);
+};
+$.focusCame = (from, to) => {
+  if ('selectionStart' in to) { cached(to, 'typed', () => to.value); to[CACHE].typed = to.value; }
+  if (isFrame(from)) from = null;
+  if (!isFrame(to) && !isAway()) { sendFocus(to, 'focus', from, false); if ($.focused() === to) sendFocus(to, 'focusin', from, true); }
   editFocus($.focused());
+};
+const sendFocus = (t, type, related, bubbles) => { if (t) dispatch(t, trust(new FocusEvent(type, { relatedTarget: related, bubbles, composed: true })), true); }, isFrame = e => e && /^i?frame$/.test(e.localName),
+  // Without the keyboard elements only learn of it once the window has it again.
+  isAway = () => !$.hasFocus() && window.top === window;
+$.windowFocus = on => {
+  const e = $.focused(), t = isFrame(e) ? null : e, all = on ? [[window, 'focus'], [t, 'focus'], [t, 'focusin', true]] : [[t, 'blur'], [t, 'focusout', true], [window, 'blur']];
+  for (const [o, type, bubbles = false] of all) sendFocus(o, type, null, bubbles);
 };
 $.error = report;
 $.rejection = (promise, reason) => { const e = trust(new PromiseRejectionEvent('unhandledrejection', { promise, reason, cancelable: true })); if (dispatch(window, e)) $.log('error', 'Uncaught (in promise) ' + inspect(reason)); };
@@ -6791,7 +6804,7 @@ const streamKit = () => {
     if (!got) throw no(screen ? 'Not supported' : 'Requested device not found', screen ? 'NotSupportedError' : 'NotFoundError'); const [n, cable] = got, live = { a: new Set(), v: new Set() }, over = p => { if (!live.a.size && !live.v.size) { $.grabStop(n, p, true); GRABS.delete(n); } else $.grabStop(n, p, false); }, part = (k, p) => ({ joins: t => live[k].add(t), leaves: t => { live[k].delete(t); if (!live[k].size) over(p); } });
     GRABS.set(n, { ok(sound, picture) {
       allowed = true; const l = [], id = s => s && s.id; if (sound !== null) l.push(new MediaStreamTrack(S, { kind: 'audio', from: { ...part('a', false), label: sound, cable, wishes: typeof audio === 'object' ? audio : {}, settings: () => ({ autoGainControl: clean[2], channelCount: 1, deviceId: id(places().find(d => d.label === sound)) || 'default', echoCancellation: clean[0], latency: .01, noiseSuppression: clean[1], sampleRate: 48000, sampleSize: 16 }) } }));
-      if (picture !== null) { const ears = new Set(), from = { ...part('v', true), label: picture, ears, last: null, wishes: typeof video === 'object' ? video : {}, settings: () => { const [, x, y] = from.last || [0, w, h]; return { aspectRatio: x / y, frameRate: rate, height: y, width: x, resizeMode: 'none', ...screen ? { displaySurface: picture === 'Képernyő' ? 'monitor' : 'window', cursor: 'always', logicalSurface: true, deviceId: 'screen:0:0' } : { deviceId: id(places().find(d => d.label === picture)) || 'default' } }; }, listen(f) { ears.add(f); if (from.last) f(from.last); return () => ears.delete(f); } }; this_.from = from; l.push(new MediaStreamTrack(S, { kind: 'video', from })); } ok(new MediaStream(l));
+      if (picture !== null) { const ears = new Set(), from = { ...part('v', true), label: picture, ears, last: null, wishes: typeof video === 'object' ? video : {}, settings: () => { const [, x, y] = from.last || [0, w, h]; return { aspectRatio: x / y, frameRate: rate, height: y, width: x, resizeMode: 'none', ...screen ? { displaySurface: picture === 'Képernyő' ? 'monitor' : picture === 'Lap' ? 'browser' : 'window', cursor: 'always', logicalSurface: true, deviceId: 'screen:0:0' } : { deviceId: id(places().find(d => d.label === picture)) || 'default' } }; }, listen(f) { ears.add(f); if (from.last) f(from.last); return () => ears.delete(f); } }; this_.from = from; l.push(new MediaStreamTrack(S, { kind: 'video', from })); } ok(new MediaStream(l));
     }, bad: name => { GRABS.delete(n); bad(no({ NotAllowedError: 'Permission denied', NotFoundError: 'Requested device not found', NotReadableError: 'Could not start video source' }[name], name)); }, picture: l => { const f = this_.from; if (!f) return; f.last = l; for (const e of [...f.ears]) e(l); }, ended: p => { for (const t of [...live[p ? 'v' : 'a']]) { t.stop(); $.task(() => dispatch(t, trust(new Event('ended')), true)); } } }); const this_ = { from: null };
   });
   $.grabEvent = (n, kind, a, b, c) => { const g = GRABS.get(n); if (!g) return; if (kind === 'allowed') g.ok(a, b); else if (kind === 'refused') g.bad(a); else if (kind === 'place') g.place(a); else if (kind === 'key') { GRABS.delete(n); $.grabStop(n, true, true); g.key(a); } else if (kind === 'picture') g.picture([a, b, c]); else g.ended(a); };

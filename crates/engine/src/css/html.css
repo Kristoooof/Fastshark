@@ -141,6 +141,7 @@ video { object-fit: contain }
   min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important;
   width: 100% !important; height: 100% !important; transform: none !important; z-index: 2147483647 !important }
 video:fullscreen { background: black }
+iframe:fullscreen { border: none !important; padding: 0 !important }
 dialog { position: absolute; inset-inline: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 1em;
   background: light-dark(#fff, #121212); color: light-dark(#000, #fff) }
 dialog:modal { position: fixed; overflow: auto; inset-block: 0; max-width: calc(100% - 6px - 2em);

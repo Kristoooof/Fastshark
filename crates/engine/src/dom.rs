@@ -156,6 +156,11 @@ impl Document {
         matches!(self.node(id).kind, Kind::Element { .. })
     }
 
+    /// Whether there is another page in it.
+    pub fn is_frame(&self, id: NodeId) -> bool {
+        matches!(self.tag(id), Some("iframe" | "frame"))
+    }
+
     /// Lower-case tag name, or `None` for text and the document node.
     pub fn tag(&self, id: NodeId) -> Option<&str> {
         match self.node(id).kind {

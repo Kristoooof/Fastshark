@@ -119,6 +119,9 @@ pub enum Input {
     Window(u64, bool, Option<String>),
     /// The user went into the frame with this number.
     IntoFrame(u64),
+    /// Whether the keyboard belongs to the page or a frame in it, whether to
+    /// the page itself, and whether another page of the same tab has it.
+    Focused(bool, bool, bool),
     /// The page in the frame with this number has the whole screen, or not.
     FrameFull(u64, bool),
     /// The page in the frame with this number is transparent, or not.
@@ -693,6 +696,8 @@ pub(crate) struct World {
 
     viewport: Viewport,
     scale: f32,
+    /// See [`Input::Focused`].
+    focused: (bool, bool),
     visible: bool,
     scroll: f32,
     scrolls: Scrolls,
@@ -963,6 +968,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         viewport: setup.viewport,
         scale: setup.scale,
         visible: setup.visible,
+        focused: (setup.visible && setup.around.is_none(), setup.visible && setup.around.is_none()),
         scroll: 0.0,
         scrolls: Scrolls::default(),
         pulled: Vec::new(),
@@ -2480,6 +2486,25 @@ fn input(vm: &mut Vm, i: Input) {
             let node = frames::element(vm, number);
             move_focus(vm, node);
         }),
+        Input::Focused(has, own, other) => {
+            if other && !has {
+                // Another page has it now, so nothing here gets it back later.
+                vm.enter(|vm| move_focus(vm, None));
+            }
+            let w = world(vm);
+            let old = std::mem::replace(&mut w.focused, (has, own));
+            if old.1 == own {
+                return;
+            }
+            vm.enter(|vm| {
+                // Out of a frame, back to the page itself.
+                let w = world(vm);
+                if own && w.session.state.focus.is_some_and(|n| w.doc().is_frame(n)) {
+                    move_focus(vm, None);
+                }
+                let _ = hook(vm, "windowFocus", &[Value::Bool(own)]);
+            });
+        }
         Input::Viewport(v, scale) => {
             let w = world(vm);
             if w.viewport == v && w.scale == scale {
@@ -2734,13 +2759,26 @@ fn move_focus(vm: &mut Vm, to: Option<NodeId>) {
         d => d.or(Some(n)),
     });
     let to = to.filter(|n| is_focusable(&doc, *n) && w.is_connected(*n));
-    if !w.session.focus(&doc, to) {
+    if from == to {
         return;
     }
-    w.state_changed();
     let args = [nodes::wrap_or_null(vm, from), nodes::wrap_or_null(vm, to)];
-    if let Err(e) = hook(vm, "focusMoved", &args) {
-        report(vm, e);
+    let tell = |vm: &mut Vm, now: Option<NodeId>, name: &str| {
+        let w = world(vm);
+        let doc = w.dom.doc.clone();
+        w.session.focus(&doc, now);
+        w.state_changed();
+        if let Err(e) = hook(vm, name, &args) {
+            report(vm, e);
+        }
+    };
+    if from.is_some() {
+        tell(vm, None, "focusLeft");
+    }
+    // The old one may have sent it elsewhere, or have taken the new one away.
+    let w = world(vm);
+    if let Some(n) = to.filter(|n| w.session.state.focus.is_none() && w.is_connected(*n)) {
+        tell(vm, Some(n), "focusCame");
     }
 }
 

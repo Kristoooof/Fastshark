@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 const RATE: u32 = 48_000;
 /// Bytes that may wait for a site. What comes too late is of no use.
-const MAX_LATE: usize = 8 << 20;
+pub const MAX_LATE: usize = 8 << 20;
 
 /// Instead of real devices there are a tone and a picture that moves, and
 /// nobody is asked. Only for tests.
@@ -48,6 +48,13 @@ pub struct Running {
 }
 
 impl Running {
+    /// Pictures that somebody else sends as long as this is on.
+    pub fn seeing(on: Arc<AtomicBool>) -> Running {
+        let mut r = Running::default();
+        r.picture = Some(on);
+        r
+    }
+
     /// Returns whether nothing is open any more.
     pub fn stop(&mut self, picture: bool) -> bool {
         if !picture {

@@ -402,6 +402,8 @@ wire!(struct Hole { frame, below, area, clip });
 pub enum TabInput {
     Viewport(Viewport, f32),
     Visible(bool),
+    /// See [`fastshark_engine::script::Input::Focused`].
+    Focused(bool, bool, bool),
     /// Position in CSS pixels.
     Mouse {
         /// Tells it apart, for `TabEvent::Pass`.
@@ -497,7 +499,7 @@ wire!(
     }
 );
 wire!(enum TabInput {
-    Viewport(v, s), Visible(v), Mouse { n, kind, x, y, button, modifiers }, Wheel { n, x, y, dx, dy, smooth, modifiers }, ScrollBy(y, s),
+    Viewport(v, s), Visible(v), Focused(h, o, a), Mouse { n, kind, x, y, button, modifiers }, Wheel { n, x, y, dx, dy, smooth, modifiers }, ScrollBy(y, s),
     Key(k), KeyUp(k), Paste(s), Copy { cut }, SelectAll, Went { url, key, scroll }, HistoryLength(n),
     Stored { key, old, new, url }, Find(s), FindStep(s), FindEnd, Selected, Answer { id, value }, Chosen(f), Dropped(x, y, f), Shown, Small(s), Fullscreen(on),
     Freeze, Framed(n, l, a), Posted { to, from, origin, mail }, Window(id, gone, url), FrameFull(n, on), FrameClear(n, on),
@@ -884,6 +886,9 @@ pub enum TabEvent {
     Pass(u64, u64),
     /// The mouse has left this frame.
     Left(u64),
+    /// The user has clicked on this page itself, which did not have the
+    /// keyboard.
+    Mine,
     /// The page did not need the wheel; the one around it may.
     Unscrolled(f32),
 }
@@ -901,6 +906,7 @@ impl TabEvent {
                 | Lead(..)
                 | Pass(..)
                 | Left(_)
+                | Mine
                 | Unscrolled(_)
                 | Popup { .. }
                 | Shut(_)
@@ -926,7 +932,7 @@ wire!(enum TabEvent {
     Opened { scripted }, Refresh(s, u), Navigate { url, post, replace, new_tab, saved }, Reload,
     Entry { url, state, replace, saved }, Saved(s), Go(n), Copy(s), Selected(s), Message(s), Dialog { id, kind, text, value }, Choose { accept, many }, Menu(u),
     Log { level, text }, Stored { key, old, new }, Loaded, Small(s), SmallPaused(on), Fullscreen(on), Awake(on),
-    Frozen(f), Frame(w), FrameSize(n, w, h), FrameGone(n), Post { to, from, mail, origin }, Lead(n, u, p), Pass(n, f), Left(f),
+    Frozen(f), Frame(w), FrameSize(n, w, h), FrameGone(n), Post { to, from, mail, origin }, Lead(n, u, p), Pass(n, f), Left(f), Mine,
     Popup { number, from, to, name }, Shut(n), Front(n),
     Unscrolled(d),
 });

@@ -1,0 +1,9 @@
+has = true
+first = ["a"]
+second = ["blur a b body","focusout a b body","focus b a b","focusin b a b","b"]
+same = ["b"]
+text = ["blur b p body","focusout b p body","focus p b p","focusin p b p","p"]
+back while it leaves = ["blur p b body","focus a - a","focusin a - a","focusout p - a","a"]
+blur = ["blur a - body","focusout a - body","body"]
+gone = ["body"]
+match = []

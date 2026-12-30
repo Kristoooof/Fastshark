@@ -1505,10 +1505,11 @@ impl Simple {
             }
             Simple::Hover => contains(doc, node, state.hover),
             Simple::Active => contains(doc, node, state.active),
-            Simple::Focus => state.focus == Some(node),
+            // That of a page in a frame is there, and not around it.
+            Simple::Focus => state.focus == Some(node) && !doc.is_frame(node),
             Simple::FocusVisible => {
                 let is_text = || matches!(crate::state::control(doc, node), Some(crate::state::Control::Text { .. }));
-                state.focus == Some(node) && (!state.by_mouse || is_text())
+                state.focus == Some(node) && (!state.by_mouse || is_text()) && !doc.is_frame(node)
             }
             Simple::FocusWithin => contains(doc, node, state.focus),
             // Seen from the outside a host is like any other element.

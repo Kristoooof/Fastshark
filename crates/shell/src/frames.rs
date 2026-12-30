@@ -16,6 +16,7 @@ use fastshark_engine::paint::Rect;
 use fastshark_engine::script::MouseKind;
 use fastshark_engine::script::frames::{Address, Around, Limits, NEWEST, Opener, POPUP};
 use fastshark_engine::{Navigation, Url, Viewport, cookies, page};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -75,6 +76,8 @@ struct Place {
     area: Rect,
     clip: Rect,
     below: Option<u32>,
+    /// Those with a higher number lie above the others.
+    order: usize,
 }
 
 struct Frame {
@@ -98,6 +101,8 @@ struct Frame {
     look: Look,
     touched: Option<Instant>,
     wheel: Option<Instant>,
+    /// What it was told about the keyboard.
+    told: Option<(bool, bool)>,
 }
 
 struct Root {
@@ -109,6 +114,9 @@ struct Root {
     focus: Option<u64>,
     hover: Option<u64>,
     awake: HashSet<u64>,
+    /// The keyboard belongs to the page of this tab.
+    active: bool,
+    told: Option<(bool, bool)>,
 }
 
 /// The two processes that have an end of a pipe, and how they call it.
@@ -202,9 +210,20 @@ impl Frames {
         self.close(tab);
         let (scale, visible) = old.unwrap_or((1.0, true));
         let slot = Slot { site: site.clone(), doc, url: url.clone(), apart };
-        let root = Root { slot, scale, visible, touched: None, focus: None, hover: None, awake: HashSet::new() };
+        let root = Root {
+            slot,
+            scale,
+            visible,
+            touched: None,
+            focus: None,
+            hover: None,
+            awake: HashSet::new(),
+            active: visible,
+            told: None,
+        };
         self.roots.insert(tab, root);
         self.tell_opener(tab);
+        self.refocus(tab);
     }
 
     /// Another address for the same page.
@@ -378,6 +397,45 @@ impl Frames {
         }
     }
 
+    /// The keyboard belongs to the page of this tab, or to none.
+    pub fn set_active(&mut self, tab: Option<u64>) {
+        let new = |id: &u64| Some(*id) == tab;
+        let changed: Vec<u64> = self.roots.iter().filter(|(id, r)| r.active != new(id)).map(|r| *r.0).collect();
+        for id in changed {
+            if let Some(r) = self.roots.get_mut(&id) {
+                r.active = !r.active;
+            }
+            self.refocus(id);
+        }
+    }
+
+    /// Tells the pages of a tab who of them has the keyboard now.
+    fn refocus(&mut self, tab: u64) {
+        let Some(r) = self.roots.get(&tab) else { return };
+        let own = r.focus.filter(|f| self.all.contains_key(f)).unwrap_or(tab);
+        let mut has = Vec::new();
+        let mut at = r.active.then_some(own);
+        while let Some(id) = at {
+            has.push(id);
+            at = self.all.get(&id).map(|f| f.up);
+        }
+        let of = |id: u64| (has.contains(&id), has.first() == Some(&id));
+        let mut news = Vec::new();
+        for (id, f) in self.all.iter_mut().filter(|(_, f)| f.tab == tab && f.shown.is_some()) {
+            if f.told.replace(of(*id)) != Some(of(*id)) {
+                news.push(*id);
+            }
+        }
+        if let Some(r) = self.roots.get_mut(&tab)
+            && r.told.replace(of(tab)) != Some(of(tab))
+        {
+            news.push(tab);
+        }
+        for id in news {
+            self.tell(id, TabInput::Focused(of(id).0, of(id).1, !has.is_empty() && !of(id).1));
+        }
+    }
+
     /// Whether something plays in one of the frames.
     pub fn is_awake(&self, tab: u64) -> bool {
         self.roots.get(&tab).is_some_and(|r| !r.awake.is_empty())
@@ -498,6 +556,12 @@ impl Frames {
             TabEvent::Shut(_) | TabEvent::Front(_) => {}
             TabEvent::Pass(n, id) => self.pass(slot, n, id),
             TabEvent::Left(id) => self.left(tab, slot, id),
+            TabEvent::Mine => {
+                if let Some(r) = self.roots.get_mut(&tab) {
+                    r.focus = inner.then_some(slot);
+                }
+                self.refocus(tab);
+            }
             TabEvent::Unscrolled(dy) if inner => {
                 let Some(f) = self.all.get_mut(&slot) else { return Vec::new() };
                 let recent = f.wheel.take().is_some_and(|t| t.elapsed() < Duration::from_secs(1));
@@ -623,6 +687,7 @@ impl Frames {
                     look: Look::default(),
                     touched: None,
                     wheel: None,
+                    told: None,
                 };
                 self.all.insert(id, f);
                 id
@@ -721,10 +786,11 @@ impl Frames {
         if !same {
             (f.picture, f.front) = (None, None);
         }
-        f.look = Look::default();
+        (f.look, f.told) = (Look::default(), None);
         let tab = f.tab;
         self.drop_inside(id);
         self.fit(id);
+        self.refocus(tab);
         vec![Wanted::Redraw(tab)]
     }
 
@@ -842,8 +908,7 @@ impl Frames {
         if let TabInput::Mouse { kind: MouseKind::Down, .. } = i
             && let Some(r) = self.roots.get_mut(&tab)
         {
-            // The page around says if this is for a frame.
-            (r.focus, r.touched) = (None, Some(now));
+            r.touched = Some(now);
         }
         if let TabInput::Mouse { kind: MouseKind::Leave, .. } = i {
             self.leave(tab);
@@ -888,7 +953,6 @@ impl Frames {
             TabInput::Mouse { kind, x, y, .. } => {
                 (*x, *y) = (*x - dx, *y - dy);
                 if *kind == MouseKind::Down {
-                    r.focus = Some(id);
                     f.touched = Some(Instant::now());
                 }
             }
@@ -946,8 +1010,10 @@ impl Frames {
                 let all = [p.area.x0, p.area.y0, p.area.x1, p.area.y1];
                 all.iter().all(|v| v.abs() < 1 << 24) && !p.area.is_empty()
             };
-            let place = |h: &Hole| Place { area: rect(h.area), clip: rect(h.clip), below: h.below };
-            let new: Vec<Place> = holes.iter().filter(|h| h.frame == *id).map(place).filter(sane).take(16).collect();
+            let place =
+                |(order, h): (usize, &Hole)| Place { area: rect(h.area), clip: rect(h.clip), below: h.below, order };
+            let own = holes.iter().enumerate().filter(|(_, h)| h.frame == *id);
+            let new: Vec<Place> = own.map(place).filter(sane).take(16).collect();
             let size = |p: &[Place]| p.first().map(|p| (p.area.x1 - p.area.x0, p.area.y1 - p.area.y0));
             if size(&new) != size(&f.places) || !new.is_empty() && f.picture.is_none() {
                 fit.push(*id);
@@ -992,7 +1058,10 @@ impl Frames {
     /// `width` wide, and the page begins at `at`.
     pub fn compose(&self, slot: u64, to: &mut [u32], width: i32, at: (i32, i32), clip: Rect, clear: bool) {
         let all = self.all.iter().filter(|(_, f)| f.up == slot);
-        for (id, f, p) in all.flat_map(|(id, f)| f.places.iter().map(move |p| (id, f, p))) {
+        let mut all: Vec<_> = all.flat_map(|(id, f)| f.places.iter().map(move |p| (id, f, p))).collect();
+        // The uppermost first: where it is, nothing below can be seen any more.
+        all.sort_by_key(|a| Reverse(a.2.order));
+        for (id, f, p) in all {
             let clip = p.clip.moved(at.0, at.1).intersect(clip).intersect(p.area.moved(at.0, at.1));
             let clip = clip.intersect(Rect { x0: 0, y0: 0, x1: width, y1: to.len() as i32 / width.max(1) });
             if clip.is_empty() {

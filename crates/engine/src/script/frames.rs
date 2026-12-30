@@ -550,6 +550,7 @@ fn show(vm: &mut Vm, node: NodeId, page: Arc<Page>, alias: Option<&'static str>)
         super::set_up(vm, engine.clone(), page.clone(), &setup, sink, inbox);
         let w = world(vm);
         (w.above, w.alias) = (Some(above), alias);
+        w.focused = (false, false);
         // Nobody has seen anything of it so far.
         w.shown = false;
         if !super::run_prelude(vm, None) {

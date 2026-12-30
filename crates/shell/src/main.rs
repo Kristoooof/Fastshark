@@ -25,6 +25,7 @@ mod picker;
 mod prefs;
 mod profile;
 mod proto;
+mod share;
 mod shared;
 mod site;
 mod sites;
