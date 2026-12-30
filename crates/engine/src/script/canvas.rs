@@ -1,15 +1,15 @@
 //! What `<canvas>` asks for. The prelude checks and remembers the settings;
 //! the drawing itself is in [`crate::canvas`].
 
-use super::nodes::{arg_text, node_of, text_value};
-use super::{World, world};
+use super::nodes::{arg_text, node_of, text_value, wrap};
+use super::{Inbox, Msg, World, hook, world};
 use crate::canvas::{self, Canvas, Ink, TextBox, Tiles};
 use crate::css::color::Color;
 use crate::css::property::Property;
 use crate::css::sheet::parse_declarations;
 use crate::css::values::UnitContext;
 use crate::dom::NodeId;
-use crate::image::Bitmap;
+use crate::image::{Bitmap, ImageData};
 use crate::layout::image_source;
 use crate::media::encode::Planes;
 use crate::page::resolve;
@@ -22,7 +22,8 @@ use fastshark_js::realm::Proto;
 use fastshark_js::value::Value;
 use fastshark_js::vm::{Call, Vm};
 use resvg::tiny_skia::Transform;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 const NOTHING: Res = Ok(Value::Undefined);
 
@@ -57,9 +58,82 @@ impl World {
     /// Lets the window see what was drawn.
     /// Returns whether there is anything new.
     pub(super) fn publish_canvases(&mut self) -> bool {
+        for (id, p) in &mut self.places {
+            let Some(c) = self.canvases.get(id) else { continue };
+            // A canvas of another size is another picture.
+            p.news |= c.is_changed() || !Arc::ptr_eq(&p.shown, &c.shown);
+        }
         // All of them, not only the first.
-        self.canvases.values_mut().filter_map(|c| c.publish().then_some(())).count() > 0
+        let any = self.canvases.values_mut().filter_map(|c| c.publish().then_some(())).count() > 0;
+        for (id, p) in &mut self.places {
+            let Some(c) = self.canvases.get(id).filter(|_| std::mem::take(&mut p.news)) else { continue };
+            p.shown = c.shown.clone();
+            let _ = p.to.send(Msg::Placed(p.node, p.shown.clone(), c.tainted));
+        }
+        any | std::mem::take(&mut self.placed)
     }
+
+    /// Whether something was drawn that a page elsewhere has to show.
+    pub(super) fn has_placed(&self) -> bool {
+        let is_new =
+            |id, p: &Place| self.canvases.get(id).is_some_and(|c| c.is_changed() || !Arc::ptr_eq(&p.shown, &c.shown));
+        self.places.iter().any(|(id, p)| is_new(id, p))
+    }
+}
+
+// ---- Canvases that another thread draws on ----
+
+/// The element that shows what is drawn on a canvas here.
+pub(super) struct Place {
+    to: Inbox,
+    node: NodeId,
+    shown: Arc<ImageData>,
+    news: bool,
+}
+
+/// Elements that have given their canvas away, by number, until somebody draws.
+static GIVEN: LazyLock<Mutex<HashMap<u64, (Inbox, NodeId)>>> = LazyLock::new(Mutex::default);
+
+/// `(element)`: a number for whoever wants to draw on it.
+fn give(vm: &mut Vm, c: Call) -> Res {
+    let Some(node) = node_of(vm, &vm.arg(c, 0)) else { return NOTHING };
+    let (n, w) = (super::worker::next_id(), world(vm));
+    // One that is drawn here for somebody else goes on to a third.
+    let to = w.places.remove(&node).map_or_else(|| (w.inbox.clone(), node), |p| (p.to, p.node));
+    GIVEN.lock().unwrap_or_else(PoisonError::into_inner).insert(n, to);
+    Ok(Value::Num(n as f64))
+}
+
+/// `(canvas, number)`: what is drawn on it is shown there.
+fn place(vm: &mut Vm, c: Call) -> Res {
+    let (id, n) = (node_of(vm, &vm.arg(c, 0)), number(vm, c, 1) as u64);
+    let given = GIVEN.lock().unwrap_or_else(PoisonError::into_inner).remove(&n);
+    if let (Some(id), Some((to, node))) = (id, given) {
+        let shown = Arc::new(ImageData::live(0, 0));
+        world(vm).places.insert(id, Place { to, node, shown, news: false });
+    }
+    NOTHING
+}
+
+/// Another thread has drawn on the canvas of this element.
+pub(super) fn arrived(vm: &mut Vm, id: NodeId, shown: Arc<ImageData>, tainted: bool) {
+    if world(vm).canvas_size(id) != (shown.width, shown.height) {
+        vm.enter(|vm| {
+            let args = [wrap(vm, id), Value::Num(shown.width.into()), Value::Num(shown.height.into())];
+            if let Err(e) = hook(vm, "canvasSized", &args) {
+                super::report(vm, e);
+            }
+        });
+    }
+    let w = world(vm);
+    let old = w.session.state.drawings.get(&id);
+    if old.is_none_or(|d| !Arc::ptr_eq(&d.0, &shown)) {
+        Arc::make_mut(&mut w.session.state).drawings.insert(id, Drawing(shown.clone()));
+        w.touched.insert(id);
+        w.changed = true;
+    }
+    w.canvases.insert(id, Canvas::placed(shown, tainted));
+    (w.placed, w.shown) = (true, false);
 }
 
 /// The canvas of a call, whose first argument is its element.
@@ -417,6 +491,8 @@ fn matrix_of(vm: &mut Vm, c: Call) -> Res {
 pub const NATIVES: &[(&str, u32, Native)] = &[
     ("canvasTake", 2, take),
     ("canvas", 1, start),
+    ("canvasGive", 1, give),
+    ("canvasPlace", 2, place),
     ("paint", 2, paint),
     ("dash", 2, set_dash),
     ("drawPath", 4, draw_path),

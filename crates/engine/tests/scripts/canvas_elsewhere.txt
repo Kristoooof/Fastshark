@@ -1,0 +1,11 @@
+given away = ["[object OffscreenCanvas]",20,10,20]
+only once = [["InvalidStateError","Failed to execute 'transferControlToOffscreen' on 'HTMLCanvasElement': Cannot transfer control from a canvas for more than one time."],["InvalidStateError","Failed to execute 'getContext' on 'HTMLCanvasElement': Cannot get context from a canvas that has transferred its control to offscreen."],["InvalidStateError","Failed to set the 'width' property on 'HTMLCanvasElement': Cannot resize canvas after call to transferControlToOffscreen()."],["InvalidStateError","Failed to set the 'height' property on 'HTMLCanvasElement': Cannot resize canvas after call to transferControlToOffscreen()."],20]
+not after drawing = ["InvalidStateError","Failed to execute 'transferControlToOffscreen' on 'HTMLCanvasElement': Cannot transfer control from a canvas that has a rendering context."]
+drawn here = [[255,0,0,255],[0,0,0,0]]
+another size = [30,40,30,40,[[0,255,0,255],[0,0,0,0]]]
+without giving it = [["DataCloneError","An OffscreenCanvas could not be cloned because it was not transferred."],["DataCloneError","An OffscreenCanvas could not be cloned because it was not transferred."]]
+with a context = "InvalidStateError"
+to a worker = [["[object OffscreenCanvas]",8,"function","function"],0,0,"InvalidStateError"]
+drawn there = [[0,0,255,255]]
+smaller there = [4,8,[[255,255,255,255],[0,0,0,0]]]
+no page behind it = [3,4,0,true]

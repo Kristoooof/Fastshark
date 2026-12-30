@@ -888,6 +888,9 @@ A Reddit a mi gépünket minden böngészővel kitiltja, ezért a leírt hibáka
   így előállított vagy átvezetett hangot rontott. Mérve: hívásban 5 másodperc alatt 188 törés helyett 0.
 - **Hangszóró választása** ✔ (`setSinkId`): videó, hangfelvétel, hívás és Web Audio is szólhat a megszokottól eltérő eszközön, és közben váltható.
   Két próbahangszóróval mérve mindegyik hang csak a saját helyén szólt. Hátravan: szólni a lapnak, ha eszközt dugnak be (`devicechange`).
+- **Háttérszálon rajzolt vászon** ✔ (`transferControlToOffscreen`): a szál közvetlenül abba a képbe rajzol, amelyet a lap mutat, másolás nélkül;
+  2D-ben és WebGL-lel is, 60 kocka másodpercenként, akkor is, ha a lap fő szála dolgozik. A háttérszálaknak van `requestAnimationFrame`-jük, és
+  elrejtett lapnak nem rajzolnak.
 - **A figyelést jelző pont** ✔ eltűnik a fülről, amint a lap már nem hall és nem lát, vagy ha nem is volt mikrofon.
 
 ### 18. A maradék CSS – 14 kész a 16-ból (0.22.0)
@@ -928,7 +931,7 @@ másolásvédett tartalom. A képernyőt lejátszás közben csak Windowson tart
 
 **Kezelés:** a letöltés a böngésző újraindítása után nem folytatható; külön elindított második ablak nem menti a sütiket.
 
-**Szkriptek:** OpenGL 4.3 nélkül a WebGL lassú és csak 1-es, nincs WebGPU, `transferControlToOffscreen`, WasmGC, és a
+**Szkriptek:** OpenGL 4.3 nélkül a WebGL lassú és csak 1-es, nincs WebGPU, WasmGC, és a
 felugró ablak dokumentuma nem érhető el közvetlenül; más webhelyről engedéllyel (`crossorigin`) kért kép is lezárja a rajzvásznat; az `Intl`
 csak angolul és magyarul pontos. A nagyon nagy (10 MB feletti) WebAssembly-programok lassan
 indulnak: kell egy gyors első fordítási fokozat.

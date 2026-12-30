@@ -1437,6 +1437,10 @@ const fileOf = (c, type, quality) => {
   return r ? { type: r[0], bytes: r[1] } : null;
 };
 const HAS_GL = $.hasGl();
+// Canvases that somebody else draws on, and those that have gone elsewhere.
+const GIVEN = new WeakSet(), PLACE = Symbol(), denies = (m, what) => { throw new DOMException(m, what || 'InvalidStateError'); };
+$.canvasSized = (c, w, h) => { $.setExact(c, 'width', String(w)); $.setExact(c, 'height', String(h)); };
+const placed = (w, h, n) => { const o = new OffscreenCanvas(w, h); if (n) { hidden(o, PLACE, true); $.canvasPlace(o[CTX], n); } return o; };
 const contextOf = (c, node, kind, options) => {
   kind = String(kind); const old = c[CACHE] && c[CACHE].context;
   if (kind === 'bitmaprenderer') return old ? old instanceof ImageBitmapRenderingContext ? old : null : cached(c, 'context', () => { $.canvas(node); return new ImageBitmapRenderingContext(S, { c, node }); });
@@ -1453,11 +1457,15 @@ ImageBitmapRenderingContext.prototype.transferFromImageBitmap = { transferFromIm
 // Another size, even the same again, resets everything.
 const emptied = c => { const g = c[CACHE] && c[CACHE].context; if (g && !(g instanceof ImageBitmapRenderingContext)) g.resized ? g.resized() : freshLook(g); };
 const HTMLCanvasElement = element('HTMLCanvasElement', 'canvas', '', class extends HTMLElement {
-  get width() { const v = parseInt(this.getAttribute('width')); return v >= 0 ? v : 300; } set width(v) { this.setAttribute('width', v >>> 0); }
-  get height() { const v = parseInt(this.getAttribute('height')); return v >= 0 ? v : 150; } set height(v) { this.setAttribute('height', v >>> 0); }
+  get width() { const v = parseInt(this.getAttribute('width')); return v >= 0 ? v : 300; } set width(v) { if (GIVEN.has(this)) denies("Failed to set the 'width' property on 'HTMLCanvasElement': Cannot resize canvas after call to transferControlToOffscreen()."); this.setAttribute('width', v >>> 0); }
+  get height() { const v = parseInt(this.getAttribute('height')); return v >= 0 ? v : 150; } set height(v) { if (GIVEN.has(this)) denies("Failed to set the 'height' property on 'HTMLCanvasElement': Cannot resize canvas after call to transferControlToOffscreen()."); this.setAttribute('height', v >>> 0); }
   setAttribute(k, v) { super.setAttribute(k, v); if (/^(width|height)$/i.test(k)) emptied(this); }
   removeAttribute(k) { super.removeAttribute(k); if (/^(width|height)$/i.test(k)) emptied(this); }
-  getContext(kind, options) { return contextOf(this, this, kind, options); }
+  getContext(kind, options) { if (GIVEN.has(this)) denies("Failed to execute 'getContext' on 'HTMLCanvasElement': Cannot get context from a canvas that has transferred its control to offscreen."); return contextOf(this, this, kind, options); }
+  transferControlToOffscreen() {
+    const to = "Failed to execute 'transferControlToOffscreen' on 'HTMLCanvasElement': "; if (this[CACHE] && this[CACHE].context) denies(to + 'Cannot transfer control from a canvas that has a rendering context.'); if (GIVEN.has(this)) denies(to + 'Cannot transfer control from a canvas for more than one time.');
+    const { width, height } = this, n = $.canvasGive(this); GIVEN.add(this); return placed(width, height, n);
+  }
   toDataURL(type, quality) { const f = fileOf(this, type, quality); return f ? `data:${f.type};base64,${$.toBase64(f.bytes)}` : 'data:,'; }
   toBlob(done, type, quality) { const f = fileOf(this, type, quality); $.task(() => done(f && new Blob([f.bytes], { type: f.type }))); }
 });
@@ -1465,7 +1473,7 @@ class OffscreenCanvas extends EventTarget {
   constructor(w, h) { super(); const c = this[CTX] = doc.createElement('canvas'); c.width = w; c.height = h; }
   get width() { return this[CTX].width; } set width(v) { this[CTX].width = v; }
   get height() { return this[CTX].height; } set height(v) { this[CTX].height = v; }
-  getContext(kind, options = undefined) { return contextOf(this, this[CTX], kind, options); }
+  getContext(kind, options = undefined) { if (GIVEN.has(this)) denies("Failed to execute 'getContext' on 'OffscreenCanvas': OffscreenCanvas object is detached"); return contextOf(this, this[CTX], kind, options); }
   async convertToBlob(o = {}) { const f = fileOf(this, o.type, o.quality); if (!f) throw new DOMException('The canvas is empty.', 'IndexSizeError'); return new Blob([f.bytes], { type: f.type }); }
   transferToImageBitmap() { const b = new ImageBitmap(S, this, 0, 0, this.width, this.height); this.width = this.width; return b; }
 }
@@ -2739,7 +2747,7 @@ const NOT_CLONED = [Promise, WeakMap, WeakSet, WeakRef];
 const refuse = v => { throw new DOMException(`${typeof v === 'object' ? Object.prototype.toString.call(v) : typeof v === 'symbol' ? String(v) : v} could not be cloned.`, 'DataCloneError'); };
 // Says how to describe objects that are not part of the language. `ports` are
 // those that go along; `kept` collects what stays in this thread.
-const describer = (ports, kept) => v => {
+const describer = (ports, kept, list = []) => v => {
   if (typeof v !== 'object' || $.isNode(v) || NOT_CLONED.some(c => v instanceof c)) refuse(v);
   if (isPort(v)) { const i = ports.indexOf(v); if (i < 0) throw new DOMException('A MessagePort could not be cloned because it was not transferred.', 'DataCloneError'); return ['port', i]; }
   if (kept && (v instanceof Blob || v instanceof DOMException || v instanceof ImageBitmap)) return ['#', kept.push(v) - 1];
@@ -2749,6 +2757,10 @@ const describer = (ports, kept) => v => {
   if (files.used()) { const k = files('pack')(v); if (k) return ['FileHandle', k]; }
   if (keyRing && keyRing.used()) { const k = keyRing('pack')(v); if (k) return ['CryptoKey', k]; }
   if (hasWasm) { const b = $.moduleBytes(v); if (b) return ['Module', b]; if (b === null) refuse(v); }
+  if (v instanceof OffscreenCanvas) {
+    if (!list.includes(v)) denies('An OffscreenCanvas could not be cloned because it was not transferred.', 'DataCloneError'); if (GIVEN.has(v)) denies('An OffscreenCanvas could not be cloned because it was detached.', 'DataCloneError'); if (v[CACHE] && v[CACHE].context) denies('An OffscreenCanvas could not be cloned because it had a rendering context.');
+    return ['OffscreenCanvas', [v.width, v.height, v[PLACE] ? $.canvasGive(v[CTX]) : 0]];
+  }
   if (v instanceof ImageData) return ['ImageData', [v.data, v.width, v.height]];
   if (v instanceof ImageBitmap) return ['ImageBitmap', v.width && v.height ? v[CTX].getContext('2d').getImageData(0, 0, v.width, v.height) : null];
   if (v instanceof DOMMatrixReadOnly) return ['DOMMatrix', [...v.toFloat64Array()]];
@@ -2766,24 +2778,25 @@ const reviver = (ports, kept) => (name, d) => {
     case 'Module': return $.moduleFrom(d);
     case 'FileHandle': return files('unpack')(d);
     case 'CryptoKey': return keyRing ? keyRing('unpack')(d) : null;
+    case 'OffscreenCanvas': return placed(...d);
     case 'ImageData': return new ImageData(...d);
     case 'ImageBitmap': return d ? new ImageBitmap(S, d, 0, 0, d.width, d.height) : null;
     case 'DOMMatrix': return new DOMMatrix(d); case 'DOMRect': return new DOMRect(...d); case 'DOMPoint': return new DOMPoint(...d);
   }
 };
 const transferOf = o => { const list = Array.isArray(o) ? o : o && typeof o === 'object' && o.transfer !== undefined ? [...o.transfer] : []; if (new Set(list).size !== list.length) throw new DOMException('An ArrayBuffer is duplicated in the transfer list.', 'DataCloneError'); if (list.some(o => !(o instanceof ArrayBuffer || isPort(o) || o instanceof ImageBitmap || Object.prototype.toString.call(o) === '[object ArrayBuffer]' || o instanceof OffscreenCanvas || o instanceof ReadableStream || o instanceof WritableStream || o instanceof TransformStream))) throw new DOMException('Value at index 0 does not have a transferable type.', 'DataCloneError'); return list; };
-const giveAway = list => { for (const o of list) if (o instanceof ArrayBuffer) $.detach(o); else if (o instanceof ImageBitmap) o.close(); };
+const giveAway = list => { for (const o of list) if (o instanceof ArrayBuffer) $.detach(o); else if (o instanceof ImageBitmap) o.close(); else if (o instanceof OffscreenCanvas) { GIVEN.add(o); o.width = o.height = 0; } };
 const structuredClone = (v, options) => {
   if (typeof v !== 'object' && typeof v !== 'function' && typeof v !== 'symbol' || v === null) return v;
   const kept = [], list = transferOf(options);
-  const b = $.pack(v, describer([], kept)); giveAway(list);
+  const b = $.pack(v, describer([], kept, list)); giveAway(list);
   return $.unpack(b, reviver([], kept));
 };
 define('structuredClone', structuredClone);
 // A message for another thread: the value, and the numbers of its ports.
 const packed = $.packed = (v, transfer) => {
   const list = transferOf(transfer), ports = list.filter(isPort);
-  const body = $.pack(v, describer(ports)); giveAway(list);
+  const body = $.pack(v, describer(ports, undefined, list)); giveAway(list);
   return [body, ports.map(p => p[PORT]())];
 };
 const unpacked = ([body, ids]) => { const ports = ids.map(id => MessagePort.receive(id)); return [$.unpack(body, reviver(ports)), ports]; };
@@ -7049,7 +7062,7 @@ const patternKit = () => {
   // Fills in from the base address what comes before the first part that is given.
   const complete = (init, isPattern) => {
     const r = {}, given = k => init[k] !== undefined, keep = v => isPattern ? escaped(v) : v; let base = null;
-    if (given('baseURL')) {
+    if (denies('baseURL')) {
       try { base = new URL(String(init.baseURL)); } catch (e) { wrong(`Invalid baseURL '${init.baseURL}'.`); }
       const missing = (...k) => !k.some(given);
       if (missing('protocol')) r.protocol = keep(base.protocol.slice(0, -1));
@@ -7061,8 +7074,8 @@ const patternKit = () => {
       if (missing('protocol', 'hostname', 'port', 'pathname', 'search', 'hash')) r.hash = keep(base.hash.slice(1));
     }
     for (const k of PARTS) if (given(k)) r[k] = String(init[k]);
-    if (given('protocol')) r.protocol = r.protocol.replace(/:$/, ''); if (given('search')) r.search = r.search.replace(/^\?/, ''); if (given('hash')) r.hash = r.hash.replace(/^#/, '');
-    if (given('pathname') && base && !(r.pathname[0] === '/' || isPattern && /^(\\\/|\{\/)/.test(r.pathname))) { const p = keep(base.pathname), at = p.lastIndexOf('/'); if (at >= 0) r.pathname = p.slice(0, at + 1) + r.pathname; }
+    if (denies('protocol')) r.protocol = r.protocol.replace(/:$/, ''); if (denies('search')) r.search = r.search.replace(/^\?/, ''); if (denies('hash')) r.hash = r.hash.replace(/^#/, '');
+    if (denies('pathname') && base && !(r.pathname[0] === '/' || isPattern && /^(\\\/|\{\/)/.test(r.pathname))) { const p = keep(base.pathname), at = p.lastIndexOf('/'); if (at >= 0) r.pathname = p.slice(0, at + 1) + r.pathname; }
     if (!isPattern) for (const k in r) if (given(k)) r[k] = ENCODE[k === 'pathname' && r.protocol && !(r.protocol in PORTS) ? 'opaque' : k](r[k]);
     return r;
   };
@@ -8327,7 +8340,7 @@ for (const o of [navigator, screen]) {
 }
 if ($.worker) {
   // A worker has no document. What scripts may see of the rest is listed here.
-  const keep = new Set('RTCEncodedVideoFrame RTCEncodedAudioFrame RTCRtpScriptTransformer RTCTransformEvent ImageDecoder ImageTrack ImageTrackList VideoEncoder AudioEncoder FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream FileSystemSyncAccessHandle EncodedVideoChunk EncodedAudioChunk VideoColorSpace VideoFrame AudioData VideoDecoder AudioDecoder WebGLRenderingContext WebGLObject WebGLBuffer WebGLFramebuffer WebGLProgram WebGLRenderbuffer WebGLShader WebGLTexture WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory trustedTypes URLPattern Intl CryptoKey SubtleCrypto Cache CacheStorage caches ServiceWorker NavigationPreloadManager ServiceWorkerRegistration ServiceWorkerContainer AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' '));
+  const keep = new Set('RTCEncodedVideoFrame RTCEncodedAudioFrame RTCRtpScriptTransformer RTCTransformEvent ImageDecoder ImageTrack ImageTrackList VideoEncoder AudioEncoder FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream FileSystemSyncAccessHandle EncodedVideoChunk EncodedAudioChunk VideoColorSpace VideoFrame AudioData VideoDecoder AudioDecoder WebGLRenderingContext WebGLObject WebGLBuffer WebGLFramebuffer WebGLProgram WebGLRenderbuffer WebGLShader WebGLTexture WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory trustedTypes URLPattern Intl CryptoKey SubtleCrypto Cache CacheStorage caches ServiceWorker NavigationPreloadManager ServiceWorkerRegistration ServiceWorkerContainer AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' ').concat($.worker[3] || $.worker[4] ? [] : ['requestAnimationFrame', 'cancelAnimationFrame']));
   for (const k of Object.getOwnPropertyNames(window)) if (!$.before.has(k) && !keep.has(k) && !k.startsWith('IDB')) delete window[k];
   class WorkerGlobalScope extends EventTarget { constructor() { super(); illegal(); } }
   class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}

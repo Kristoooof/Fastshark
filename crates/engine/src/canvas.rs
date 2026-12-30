@@ -435,6 +435,13 @@ impl Canvas {
         (self.bitmap.width > 0).then_some(&self.bitmap)
     }
 
+    /// One that somebody else draws on. Here it can only be looked at.
+    pub fn placed(shown: Arc<ImageData>, tainted: bool) -> Canvas {
+        let mut c = Canvas::new(shown.width, shown.height);
+        (c.bitmap, c.shown, c.tainted) = (shown.current().unwrap_or_else(empty), shown, tainted);
+        c
+    }
+
     /// Lets the window have what was drawn since the last time.
     pub fn publish(&mut self) -> bool {
         if !std::mem::take(&mut self.changed) {

@@ -760,6 +760,53 @@ fn in_the_background() {
     assert_eq!(said, [want]);
 }
 
+/// Workers do not draw for a page that nobody sees, but go on with the rest.
+#[test]
+fn workers_rest_with_their_page() {
+    let url = Url::parse("http://test.example/").expect("url");
+    let engine = Arc::new(Engine::new(0));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let setup = script::Setup {
+        tab: 0,
+        viewport: Viewport { width: 400.0, height: 300.0 },
+        scale: 1.0,
+        visible: true,
+        url: url.clone(),
+        referrer: None,
+        history: 1.into(),
+        storage: Default::default(),
+        verify: false,
+        worker: None,
+        files: Default::default(),
+        kept: None,
+        around: None,
+        opener: None,
+    };
+    let html =
+        "<script>const code = `let f = 0, t = 0; const step = () => { f++; requestAnimationFrame(step); }; step();
+        setInterval(() => t++, 10); onmessage = () => { postMessage([f, t]); f = t = 0; }`;
+        const w = new Worker(URL.createObjectURL(new Blob([code]))); w.onmessage = e => console.log(e.data.join());
+        setInterval(() => w.postMessage(0), 1000)</script>";
+    let page = page::from_html(&engine, &url, html);
+    let sink = move |o| drop(tx.lock().expect("sink").send(o));
+    let script = script::start(engine, page, setup, Arc::new(sink)).expect("thread");
+    script.send(Input::Settled);
+    let mut all = Vec::new();
+    while all.len() < 5 {
+        let Ok(o) = rx.recv_timeout(Duration::from_secs(5)) else { break };
+        let Output::Log { text, .. } = o else { continue };
+        all.push(text.split(',').map(|n| n.parse::<u32>().expect("a number")).collect::<Vec<_>>());
+        match all.len() {
+            1 => script.send(Input::Visible(false)),
+            3 => script.send(Input::Visible(true)),
+            _ => {}
+        }
+    }
+    let [_, _, hidden, _, seen] = &all[..] else { panic!("{all:?}") };
+    assert!(hidden[0] == 0 && hidden[1] > 20 && seen[0] > 20 && seen[1] > 20, "{all:?}");
+}
+
 /// What pages hear about copying, pasting and the keys for that.
 #[test]
 fn clipboard() {
@@ -1203,6 +1250,11 @@ fn listeners() {
 #[test]
 fn loudspeakers() {
     compare("loudspeakers");
+}
+
+#[test]
+fn canvas_elsewhere() {
+    compare("canvas_elsewhere");
 }
 
 #[test]

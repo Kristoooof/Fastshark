@@ -486,7 +486,7 @@ fn timer(vm: &mut Vm, c: Call) -> Res {
     }
     let id = w.id();
     w.timers.insert(id, Timer { f, args, repeat: repeat.then_some(wait), depth: w.depth });
-    if !w.visible {
+    if !w.visible && !w.worker {
         wait = wait.max(Duration::from_secs(1));
     }
     w.due.push(Reverse((Instant::now() + wait, id)));

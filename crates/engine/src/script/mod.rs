@@ -497,6 +497,8 @@ const SETTING_UP: (Duration, u32) = (Duration::from_secs(5), 5);
 pub(crate) enum Msg {
     Input(Input),
     Stop,
+    /// A canvas that this element has given away looks different.
+    Placed(NodeId, Arc<crate::image::ImageData>, bool),
     /// A context has something new.
     Gl(u64),
     /// From a microphone or a camera.
@@ -755,6 +757,10 @@ pub(crate) struct World {
     /// Pictures outside of the page, which scripts load ahead.
     loose_images: Vec<NodeId>,
     canvases: HashMap<NodeId, crate::canvas::Canvas>,
+    /// Those of them that an element elsewhere shows.
+    places: HashMap<NodeId, canvas::Place>,
+    /// Such an element here has something new.
+    placed: bool,
     /// WebGL on them.
     contexts: HashMap<u64, gl::Context>,
     talks: rtc::Talks,
@@ -1017,6 +1023,8 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         loading_images: 0,
         loose_images: Vec::new(),
         canvases: HashMap::default(),
+        places: HashMap::default(),
+        placed: false,
         contexts: HashMap::default(),
         talks: Default::default(),
         grabs: HashMap::default(),
@@ -1226,6 +1234,7 @@ impl World {
             self.rule_styles.remove(n);
             self.images.remove(n);
             self.canvases.remove(n);
+            self.places.remove(n);
             self.films.remove(n);
             self.sounds.taps.remove(n);
             self.sounds.speakers.remove(n);
@@ -2008,8 +2017,11 @@ impl World {
     }
 
     fn needs_frame(&self) -> bool {
-        if self.worker || self.ended || self.is_ahead() {
+        if self.ended || self.is_ahead() {
             return false;
+        }
+        if self.worker {
+            return self.visible && (self.wants_frame || self.has_placed());
         }
         self.visible && (self.wants_frame || self.changed || self.sheets_changed || !self.shown)
             || self.motion_due().is_some_and(|t| t <= Instant::now())
@@ -2211,7 +2223,7 @@ fn run_timers(vm: &mut Vm) {
         let Some(t) = w.timers.get(&id) else { continue };
         let (f, args, repeat, depth) = (t.f, t.args.clone(), t.repeat, t.depth);
         if let Some(every) = repeat {
-            let every = if w.visible { every } else { every.max(Duration::from_secs(1)) };
+            let every = if w.visible || w.worker { every } else { every.max(Duration::from_secs(1)) };
             // Missed rounds are not made up for.
             let next = (at + every).max(now + Duration::from_millis(1));
             w.due.push(Reverse((next, id)));
@@ -2292,6 +2304,15 @@ fn frame(vm: &mut Vm) {
     w.wants_frame = false;
     w.next_frame = Instant::now() + FRAME;
     let time = w.started.elapsed().as_secs_f64() * 1000.0;
+    if w.worker {
+        vm.enter(|vm| {
+            if let Err(e) = hook(vm, "runFrame", &[Value::Num(time)]) {
+                report(vm, e);
+            }
+        });
+        world(vm).publish_canvases();
+        return;
+    }
     let scrolled = std::mem::take(&mut w.loader.scrolled);
     let resized = std::mem::take(&mut w.resized);
     animate(vm, time);
@@ -2416,6 +2437,7 @@ fn receive(vm: &mut Vm, m: Msg) {
         Msg::Gl(n) => gl::arrived(vm, n),
         Msg::Rtc(n, h) => rtc::happened(vm, n, *h),
         Msg::Grab(n, e) => grab::happened(vm, n, *e),
+        Msg::Placed(id, shown, tainted) => canvas::arrived(vm, id, shown, tainted),
         Msg::Socket(id, e) => host::socket_event(vm, id, e),
         Msg::Speech(e) => host::speech_event(vm, e),
         Msg::Quantum(node, piece, answer) => {
@@ -2568,6 +2590,11 @@ fn input(vm: &mut Vm, i: Input) {
         Input::Visible(on) => {
             let w = world(vm);
             if std::mem::replace(&mut w.visible, on) == on {
+                return;
+            }
+            // They do not draw for a page that nobody sees.
+            w.workers.values().for_each(|s| s.send(Input::Visible(on)));
+            if w.worker {
                 return;
             }
             if !on {

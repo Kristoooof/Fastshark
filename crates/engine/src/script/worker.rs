@@ -337,7 +337,8 @@ fn begin_worker(
         tab: w.tab,
         viewport: w.viewport,
         scale: w.scale,
-        visible: true,
+        // A shared one has other pages as well.
+        visible: w.visible || shared.is_some(),
         url: base,
         referrer: None,
         history: 1.into(),
