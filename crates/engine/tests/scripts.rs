@@ -1283,6 +1283,11 @@ fn speech_recognition() {
 }
 
 #[test]
+fn first_line() {
+    compare("first_line");
+}
+
+#[test]
 fn own_objects() {
     compare("own_objects");
 }

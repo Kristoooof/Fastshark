@@ -694,7 +694,17 @@ impl<'a> Ctx<'a> {
         // The part of `unit` that disappears at the end of a line.
         let mut hanging = 0.0f32;
         let can_wrap = wraps(&b.style);
-        for t in self.tokenize(b, items, f32::INFINITY, None, true) {
+        let mut tokens = self.tokenize(b, items, f32::INFINITY, None, true);
+        if let Some(f) = &b.first_line {
+            // Only as far as that line goes for sure.
+            let mut own = self.tokenize(b, &f.items, f32::INFINITY, None, true);
+            if own.len() == tokens.len() {
+                let end = own.iter().position(|t| matches!(t.kind, Kind::Break(_))).map_or(own.len(), |i| i + 1);
+                own.truncate(end);
+                tokens.splice(..end, own);
+            }
+        }
+        for t in tokens {
             let (lo, hi) = match &t.kind {
                 Kind::Atomic(_, b) => self.intrinsic(b),
                 Kind::Float(b) => {
@@ -755,6 +765,17 @@ impl<'a> Ctx<'a> {
         (ox, oy): (f32, f32),
     ) -> Inner<'a> {
         let mut tokens = self.tokenize(b, items, width, height, false);
+        // The first line may look different; what comes after it does not.
+        let mut others = None;
+        let (mut look, mut open) = (None, Vec::new());
+        if let Some(f) = &b.first_line {
+            let own = self.tokenize(b, &f.items, width, height, false);
+            if own.len() == tokens.len() {
+                others = Some(std::mem::replace(&mut tokens, own));
+                look = Some(&f.style);
+                open.push((b.node, &f.under));
+            }
+        }
         let mut r = Inner::default();
         let indent = b.style.text_indent.resolve(width);
         // Balanced text breaks as if the box were just wide enough for the same
@@ -803,7 +824,8 @@ impl<'a> Ctx<'a> {
             full: width,
             height,
             cut: false,
-            open: Vec::new(),
+            look,
+            open,
             y: 0.0,
             out: &mut r,
         };
@@ -893,6 +915,12 @@ impl<'a> Ctx<'a> {
                 }
                 (lines.left, lines.width) = band(lines.y);
                 (start, i, last_break, x, filled) = (end, end, end, 0.0, false);
+                lines.look = None;
+                if let Some(o) = others.take() {
+                    tokens = o;
+                    // Those that are open look like that as well.
+                    lines.open = open_at(&tokens[..end]);
+                }
             }
         }
         if start < tokens.len() {
@@ -906,6 +934,19 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// Inline elements that have begun but not ended in there.
+fn open_at<'a>(tokens: &[Token<'a>]) -> Vec<(NodeId, &'a Arc<ComputedStyle>)> {
+    let mut open = Vec::new();
+    for t in tokens {
+        match t.kind {
+            Kind::Open(n) => open.push((n, t.style)),
+            Kind::Close => drop(open.pop()),
+            _ => {}
+        }
+    }
+    open
+}
+
 struct LineBuilder<'c, 'a> {
     ctx: &'c Ctx<'a>,
     b: &'a BoxNode,
@@ -917,6 +958,8 @@ struct LineBuilder<'c, 'a> {
     height: Option<f32>,
     /// The line has to end in an ellipsis.
     cut: bool,
+    /// The style of this line, if it has its own.
+    look: Option<&'a Arc<ComputedStyle>>,
     /// Inline elements that continue from the previous line.
     open: Vec<(NodeId, &'a Arc<ComputedStyle>)>,
     y: f32,
@@ -1140,7 +1183,7 @@ impl<'a> LineBuilder<'_, 'a> {
         });
 
         // The strut: every line is at least as tall as the block's own font.
-        let block = &self.b.style;
+        let block = self.look.unwrap_or(&self.b.style);
         let base = self.ctx.text.metrics(block);
         // Only not in pages from before the standards, unless it has text.
         let old = self.ctx.doc.quirks && !tokens.iter().any(|t| matches!(t.kind, Kind::Break(_)));

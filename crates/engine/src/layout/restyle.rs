@@ -4,6 +4,7 @@
 
 use super::boxes::blockify;
 use super::{Child, Fragment, Layout, hides, room};
+use crate::css::selector::Pseudo;
 use crate::dom::{Document, NodeId};
 use crate::fast::HashSet;
 use crate::motion::Key;
@@ -91,6 +92,10 @@ impl Layout {
                 return None;
             }
             for up in std::iter::successors(Some(c.key.0), |n| styles.flat.parent(doc, *n)) {
+                // What is in such a line has other styles than its elements.
+                if styles.pseudo(up, Pseudo::FirstLine).is_some() {
+                    return None;
+                }
                 if !above.insert(up) {
                     break;
                 }

@@ -2,8 +2,8 @@
 
 use super::Resources;
 use super::field::Edited;
-use crate::css::property::LineHeight;
 use crate::css::property::{Clear, Display, Float, ListStyle, Position, Size, TextAlign, WhiteSpace};
+use crate::css::property::{LineHeight, Wide};
 use crate::css::selector::Pseudo;
 use crate::css::values::Lp;
 use crate::css::words::Word;
@@ -52,6 +52,15 @@ impl Way {
 
 pub type Islands = Vec<(Arc<BoxNode>, crate::svg::Island)>;
 
+/// What the first line of a box looks like.
+pub struct FirstLine {
+    pub style: Arc<ComputedStyle>,
+    /// Its background.
+    pub under: Arc<ComputedStyle>,
+    /// The same contents as those of the box, as they look there.
+    pub items: Vec<Item>,
+}
+
 pub struct BoxNode {
     pub node: NodeId,
     pub style: Arc<ComputedStyle>,
@@ -76,6 +85,7 @@ pub struct BoxNode {
     pub mark: Option<Arc<ComputedStyle>>,
     /// The title in the frame of a `<fieldset>`.
     pub legend: Option<Arc<BoxNode>>,
+    pub first_line: Option<Box<FirstLine>>,
     /// The picture in front of a list item.
     pub bullet: Option<Arc<ImageData>>,
     /// Ordinary boxes in a drawing.
@@ -147,7 +157,30 @@ pub struct KeptBox {
     style: Arc<ComputedStyle>,
     display: Display,
     is_item: bool,
+    /// What it had to give to its first line and letter, and whether it did.
+    first: First,
+    took: (bool, bool),
     b: Arc<BoxNode>,
+}
+
+/// Both are for the first text there is, wherever that is.
+#[derive(Default)]
+struct First {
+    line: Option<(Arc<ComputedStyle>, Arc<ComputedStyle>)>,
+    letter: Option<Arc<ComputedStyle>>,
+}
+
+impl First {
+    fn is_same(&self, o: &First) -> bool {
+        let line = match (&self.line, &o.line) {
+            (Some(a), Some(b)) => Arc::ptr_eq(&a.0, &b.0) && Arc::ptr_eq(&a.1, &b.1),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        line && match (&self.letter, &o.letter) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        }
+    }
 }
 
 impl BoxNode {
@@ -181,6 +214,7 @@ impl BoxNode {
             caret: None,
             natural: None,
             bullet: None,
+            first_line: None,
             legend: None,
             mark: None,
             islands: None,
@@ -221,10 +255,17 @@ pub struct Builder<'a> {
     /// those inside, are wrong now.
     pub boxes: RefCell<HashMap<NodeId, KeptBox>>,
     pub stale: Option<&'a HashSet<NodeId>>,
+    /// The ones that are different only because of what is around them.
+    pub renewed: RefCell<HashSet<NodeId>>,
     /// The one that is not among the others of its parent.
     pub elsewhere: std::cell::Cell<Option<NodeId>>,
     /// The style for the first letter, until that has been found.
     pub first: RefCell<Option<Arc<ComputedStyle>>>,
+    /// The style of the first line and of the block it was made for, until that
+    /// line has been found.
+    pub line: RefCell<Option<(Arc<ComputedStyle>, Arc<ComputedStyle>)>>,
+    /// The one that was found, for the box that is made next.
+    pub ready: RefCell<Option<Box<FirstLine>>>,
 }
 
 fn as_block(s: &ComputedStyle) -> ComputedStyle {
@@ -272,14 +313,25 @@ impl Builder<'_> {
     /// The items of a flexbox or grid are blocks also by their style.
     fn element_or_item(&self, id: NodeId, style: &Arc<ComputedStyle>, display: Display, is_item: bool) -> Arc<BoxNode> {
         let numbered = display == Display::ListItem && self.doc.tag(id) != Some("summary");
+        let first = First { line: self.line.borrow().clone(), letter: self.first.borrow().clone() };
         if let Some(k) = self.boxes.borrow().get(&id)
             && self.stale.is_some_and(|s| !s.contains(&id))
             && Arc::ptr_eq(&k.style, style)
             && k.display == display
             && k.is_item == is_item
         {
+            let is_same = k.first.is_same(&first);
+            if !is_same {
+                self.renewed.borrow_mut().insert(id);
+            }
             // The number depends on the neighbours.
-            if !numbered || k.b.marker == self.marker(id, style) {
+            if is_same && (!numbered || k.b.marker == self.marker(id, style)) {
+                if k.took.0 {
+                    self.line.take();
+                }
+                if k.took.1 {
+                    self.first.take();
+                }
                 return k.b.clone();
             }
         }
@@ -288,7 +340,12 @@ impl Builder<'_> {
             b.style = blockify(&b.style);
         }
         let b = Arc::new(b);
-        self.boxes.borrow_mut().insert(id, KeptBox { style: style.clone(), display, is_item, b: b.clone() });
+        let took = (
+            first.line.is_some() && self.line.borrow().is_none(),
+            first.letter.is_some() && self.first.borrow().is_none(),
+        );
+        let kept = KeptBox { style: style.clone(), display, is_item, first, took, b: b.clone() };
+        self.boxes.borrow_mut().insert(id, kept);
         b
     }
 
@@ -347,7 +404,10 @@ impl Builder<'_> {
                 let legend = legend.and_then(|n| Some(self.element(n, self.styles.get(n)?, Display::Block)));
                 BoxNode { legend, ..BoxNode::new(id, style, kind) }
             }
-            _ => BoxNode::new(id, style, self.flow(id, style)),
+            _ => {
+                let kind = self.flow(id, style);
+                BoxNode { first_line: self.ready.take(), ..BoxNode::new(id, style, kind) }
+            }
         };
         b.has_floats = match &b.kind {
             BoxKind::Block(c) => {
@@ -641,11 +701,19 @@ impl Builder<'_> {
         let first = self.styles.pseudo(id, Pseudo::FirstLetter).cloned();
         let has_first = first.is_some();
         let before = has_first.then(|| self.first.replace(first));
+        // The own one counts more than one from outside.
+        let line = self.styles.pseudo(id, Pseudo::FirstLine).map(|l| (l.clone(), style.clone()));
+        let around = line.is_some().then(|| self.line.replace(line));
         self.content(id, style, &mut Vec::new(), &mut out);
         if let Some(b) = before {
             *self.first.borrow_mut() = b;
         }
-        self.wrap(id, style, out)
+        let kind = self.wrap(id, style, out);
+        if let Some(a) = around {
+            // There may be no line at all.
+            *self.line.borrow_mut() = a.filter(|_| self.line.borrow().is_some());
+        }
+        kind
     }
 
     fn pseudo(&self, id: NodeId, p: Pseudo, open: &[(NodeId, Arc<ComputedStyle>)], out: &mut Vec<Piece>) {
@@ -771,8 +839,60 @@ impl Builder<'_> {
                 open.pop();
                 out.push(Piece::Inline(Item::Close { style: s.clone() }));
             }
-            d => self.push_box(self.element(c, s, d), open, out),
+            d => {
+                // The first line is where the first text is, but never in a box
+                // that goes another way.
+                let is_line =
+                    |p: &Piece| matches!(p, Piece::Inline(i) if has_content(i)) || matches!(p, Piece::Block(_));
+                let is_aside = s.is_out_of_flow() || s.float != Float::None || d.is_inline_level();
+                let is_other = self.line.borrow().is_some() && (is_aside || out.iter().any(is_line));
+                let kept = is_other.then(|| self.line.take());
+                let b = self.element(c, s, d);
+                if let Some(k) = kept {
+                    *self.line.borrow_mut() = k;
+                }
+                self.push_box(b, open, out);
+            }
         }
+    }
+
+    /// The first line of these contents, if it looks different.
+    fn first_line(&self, items: &[Item]) -> Option<Box<FirstLine>> {
+        if self.line.borrow().is_none() || !items.iter().any(has_content) {
+            return None;
+        }
+        let (style, block) = self.line.take()?;
+        // Most of them have the same one.
+        let mut last: Option<(Arc<ComputedStyle>, Arc<ComputedStyle>)> = None;
+        let mut other = |s: &Arc<ComputedStyle>| {
+            if let Some((_, n)) = last.as_ref().filter(|(o, _)| Arc::ptr_eq(o, s)) {
+                return n.clone();
+            }
+            let new = s.in_first_line(&style, &block);
+            last = Some((s.clone(), new.clone()));
+            new
+        };
+        let items = items.iter().map(|i| match i {
+            Item::Text { text, node, style, .. } => {
+                Item::Text { text: text.clone(), node: *node, style: other(style), words: OnceLock::new() }
+            }
+            Item::Open { node, style } => Item::Open { node: *node, style: other(style) },
+            Item::Close { style } => Item::Close { style: other(style) },
+            Item::Atomic(b) => Item::Atomic(b.clone()),
+            Item::OutOfFlow(b) => Item::OutOfFlow(b.clone()),
+            Item::Float(b) => Item::Float(b.clone()),
+            Item::Break(c) => Item::Break(*c),
+        });
+        let items = items.collect();
+        // As a whole it is like an inline element with nothing but a background.
+        let whole = block.in_first_line(&style, &block);
+        let mut under = whole.child();
+        under.display = Display::Inline;
+        for name in ["background-color", "background-image"] {
+            under.copy_from(name, Wide::Inherit, &style);
+        }
+        let under = Arc::new(under);
+        Some(Box::new(FirstLine { style: whole, under, items }))
     }
 
     /// An inline element that is a unit for others. Around nothing but blocks it
@@ -840,7 +960,13 @@ impl Builder<'_> {
         let mut s = parent.child();
         s.display = Display::Block;
         let has_floats = items.iter().any(|i| matches!(i, Item::Float(_)));
-        Arc::new(BoxNode { anonymous: true, has_floats, ..BoxNode::new(node, &Arc::new(s), BoxKind::Inline(items)) })
+        let first_line = self.first_line(&items);
+        Arc::new(BoxNode {
+            anonymous: true,
+            has_floats,
+            first_line,
+            ..BoxNode::new(node, &Arc::new(s), BoxKind::Inline(items))
+        })
     }
 
     fn wrap(&self, id: NodeId, style: &Arc<ComputedStyle>, pieces: Vec<Piece>) -> BoxKind {
@@ -848,10 +974,12 @@ impl Builder<'_> {
             let items: Vec<Item> =
                 pieces.into_iter().filter_map(|p| if let Piece::Inline(i) = p { Some(i) } else { None }).collect();
             if items.iter().any(has_content) || items.iter().any(|i| matches!(i, Item::OutOfFlow(_) | Item::Float(_))) {
+                *self.ready.borrow_mut() = self.first_line(&items);
                 return BoxKind::Inline(items);
             }
             return BoxKind::Block(Vec::new());
         }
+        *self.ready.borrow_mut() = None;
         let mut blocks = Vec::new();
         let mut run: Vec<Item> = Vec::new();
         let flush = |run: &mut Vec<Item>, blocks: &mut Vec<Arc<BoxNode>>| {

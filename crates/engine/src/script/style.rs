@@ -395,7 +395,7 @@ fn names(vm: &mut Vm, _: Obj) -> Vec<Key> {
 }
 
 /// The parts of an element that `getComputedStyle` knows, by their place.
-pub const PSEUDO: [(&str, Pseudo); 7] = [
+pub const PSEUDO: [(&str, Pseudo); 8] = [
     ("before", Pseudo::Before),
     ("after", Pseudo::After),
     ("marker", Pseudo::Marker),
@@ -403,6 +403,7 @@ pub const PSEUDO: [(&str, Pseudo); 7] = [
     ("backdrop", Pseudo::Backdrop),
     ("placeholder", Pseudo::Placeholder),
     ("selection", Pseudo::Selection),
+    ("first-line", Pseudo::FirstLine),
 ];
 
 enum Of {
@@ -414,8 +415,8 @@ fn target(vm: &Vm, v: &Value) -> Option<Of> {
     match vm.heap.kind(v.as_obj()?) {
         Kind::Host(c, id) if std::ptr::eq(*c, &STYLE) => Some(Of::Inline(NodeId(*id as u32))),
         Kind::Host(c, id) if std::ptr::eq(*c, &COMPUTED) => Some(Of::Computed(
-            NodeId(*id as u32 >> 3),
-            (*id as usize & 7).checked_sub(1).and_then(|i| PSEUDO.get(i)).map(|p| p.1),
+            NodeId(*id as u32 >> 4),
+            (*id as usize & 15).checked_sub(1).and_then(|i| PSEUDO.get(i)).map(|p| p.1),
         )),
         _ => None,
     }

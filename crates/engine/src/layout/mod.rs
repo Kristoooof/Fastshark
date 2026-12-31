@@ -1194,11 +1194,20 @@ pub fn layout_again(
         viewport,
         boxes: RefCell::new(kept),
         first: RefCell::default(),
+        line: RefCell::default(),
+        ready: RefCell::default(),
         elsewhere: Default::default(),
+        renewed: RefCell::default(),
         stale: before.map(|b| b.1),
     };
     let root = builder.root();
     let boxes = builder.boxes;
+    // Those that got or lost the first line of a block around them.
+    let mut stale = builder.renewed.take();
+    if let Some((_, s)) = before.filter(|_| !stale.is_empty()) {
+        stale.extend(s.iter().copied());
+    }
+    let before = before.map(|(k, s)| (k, if stale.is_empty() { s } else { &stale }));
     let ctx = Ctx {
         text,
         images: &resources.images,

@@ -41,6 +41,7 @@ pub enum Pseudo {
     /// What the user has marked, for the page as a whole.
     Selection,
     FirstLetter,
+    FirstLine,
     /// Text that a script marks, by the number of its name, see `name_of_highlight`.
     Highlight(u16),
     /// Known to browsers but not rendered here. The selector stays valid, which
@@ -88,7 +89,8 @@ impl Pseudo {
             Pseudo::Backdrop => 13,
             Pseudo::Selection => 14,
             Pseudo::FirstLetter => 15,
-            Pseudo::Highlight(n) => 16 + u32::from(n),
+            Pseudo::FirstLine => 16,
+            Pseudo::Highlight(n) => 17 + u32::from(n),
         }
     }
 }
@@ -819,7 +821,8 @@ impl<'a> Parser<'a> {
             "backdrop" => Some(Pseudo::Backdrop),
             "selection" | "-moz-selection" => Some(Pseudo::Selection),
             "first-letter" => Some(Pseudo::FirstLetter),
-            "first-line" | "view-transition" | "grammar-error" | "spelling-error" => Some(Pseudo::Other),
+            "first-line" => Some(Pseudo::FirstLine),
+            "view-transition" | "grammar-error" | "spelling-error" => Some(Pseudo::Other),
             "placeholder" | "-webkit-input-placeholder" => Some(Pseudo::Placeholder),
             "-webkit-slider-runnable-track" => Some(Pseudo::Track),
             "-webkit-slider-thumb" => Some(Pseudo::Thumb),
@@ -913,7 +916,7 @@ impl<'a> Parser<'a> {
                     "before" => Pseudo::Before,
                     "after" => Pseudo::After,
                     "first-letter" => Pseudo::FirstLetter,
-                    _ => Pseudo::Other,
+                    _ => Pseudo::FirstLine,
                 });
                 *spec += TAG;
                 return Some(());

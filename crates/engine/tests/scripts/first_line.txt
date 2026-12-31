@@ -1,0 +1,12 @@
+lines = [90,40]
+in a child = [90]
+both = [110]
+text before a block = [90]
+not in boxes of their own = [54,0]
+nothing in it = [0,20]
+no inline element = [31]
+own style counts = [110]
+inherited by elements = [70]
+computed = ["rgb(1, 2, 3)","50px","12px","rgb(9, 8, 7)","rgb(0, 0, 0)"]
+later changes = [90,90,110,40,90,70,110,60,90]
+wide enough = 20

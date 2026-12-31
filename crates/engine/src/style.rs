@@ -550,6 +550,39 @@ impl ComputedStyle {
         is_shown(self) && is_shown(o) && self.child() == o.child()
     }
 
+    /// How this text looks in the first line of a block. That has a style of its
+    /// own, which goes for everything that has not said something else.
+    pub fn in_first_line(self: &Arc<Self>, line: &ComputedStyle, block: &ComputedStyle) -> Arc<ComputedStyle> {
+        const THERE: [&str; 13] = [
+            "color",
+            "font-family",
+            "font-size",
+            "font-weight",
+            "font-stretch",
+            "font-variation-settings",
+            "font-style",
+            "font-variant-caps",
+            "line-height",
+            "letter-spacing",
+            "word-spacing",
+            "text-transform",
+            "text-shadow",
+        ];
+        let mut new = ComputedStyle::clone(self);
+        for name in THERE {
+            let mut same = ComputedStyle::clone(self);
+            same.copy_from(name, Wide::Inherit, block);
+            if same == **self {
+                new.copy_from(name, Wide::Inherit, line);
+            }
+        }
+        // What is drawn along the line goes for everything in it.
+        new.underline_color = new.underline_color.or(line.underline_color);
+        new.overline_color = new.overline_color.or(line.overline_color);
+        new.strike_color = new.strike_color.or(line.strike_color);
+        Arc::new(new)
+    }
+
     pub fn copy_from(&mut self, name: &str, wide: Wide, parent: &ComputedStyle) {
         let inherited = matches!(
             name,
@@ -1514,8 +1547,9 @@ pub fn reached_by_sheets(
 
 /// The pseudo-elements that an element may have.
 pub fn parts(doc: &Document, id: NodeId) -> &'static [Pseudo] {
-    const USUAL: [Pseudo; 4] = [Pseudo::Before, Pseudo::After, Pseudo::Marker, Pseudo::FirstLetter];
-    const ON_TOP: [Pseudo; 4] = [Pseudo::Before, Pseudo::After, Pseudo::FirstLetter, Pseudo::Backdrop];
+    const USUAL: [Pseudo; 5] = [Pseudo::Before, Pseudo::After, Pseudo::Marker, Pseudo::FirstLetter, Pseudo::FirstLine];
+    const ON_TOP: [Pseudo; 5] =
+        [Pseudo::Before, Pseudo::After, Pseudo::FirstLetter, Pseudo::FirstLine, Pseudo::Backdrop];
     const TOP: [&str; 3] = ["data-fastshark-modal", "data-fastshark-popover", "data-fastshark-fullscreen"];
     if doc.attrs(id).any(|a| TOP.contains(&a.0)) {
         return &ON_TOP;
@@ -2168,7 +2202,7 @@ impl<'a> Cascade<'a> {
         // Not every box has all of them.
         let is_possible = match p {
             Pseudo::Marker => parent.display == Display::ListItem,
-            Pseudo::FirstLetter => {
+            Pseudo::FirstLetter | Pseudo::FirstLine => {
                 use Display::*;
                 matches!(parent.display, Block | ListItem | InlineBlock | TableCell | TableCaption | FlowRoot)
             }
