@@ -1072,7 +1072,9 @@ fn size_of_event(e: &SocketEvent) -> usize {
     match e {
         SocketEvent::Text(t) => t.len(),
         SocketEvent::Data(d) => d.0.len(),
-        SocketEvent::News(transport::News::Data { data, .. } | transport::News::Packet(data)) => data.len(),
+        SocketEvent::News(
+            transport::News::Data { data, .. } | transport::News::Packet(data) | transport::News::Exported(_, data),
+        ) => data.len(),
         _ => 0,
     }
 }

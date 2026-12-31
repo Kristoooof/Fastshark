@@ -237,7 +237,7 @@ impl Net {
         };
         let (orders, from_page) = unbounded_channel();
         let waiting = Arc::new(AtomicUsize::new(0));
-        let (quick, w) = (t.quick.clone(), waiting.clone());
+        let (quick, w, on) = (t.quick.clone(), waiting.clone(), Arc::new(on));
         t.runtime.spawn(async move {
             let end = run(&quick, &c, &way, from_page, &w, &on).await;
             (on.tell)(match end {
@@ -582,6 +582,13 @@ async fn read(n: u64, mut from: RecvStream, mut orders: UnboundedReceiver<Back>,
             }
             return;
         };
+        // Whoever asks for more without taking what is there has to wait.
+        while (on.waiting)() > MAX_UNREAD {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if orders.is_closed() {
+                return;
+            }
+        }
         let got = tokio::select! {
             r = from.read_chunk(PIECE, true) => r,
             Some(Back::Stop(code)) = orders.recv() => {
@@ -608,7 +615,7 @@ async fn run(
     way: &Way,
     mut orders: UnboundedReceiver<Deed>,
     waiting: &Arc<AtomicUsize>,
-    on: &Listener,
+    on: &Arc<Listener>,
 ) -> Result<(u32, String), String> {
     let begin = async {
         let line = quick.own_line(&c.url, way).await?;
@@ -661,7 +668,9 @@ async fn run(
     (on.tell)(Event::News(News::Ready(most, chosen, said)));
 
     let (news, mut to_tell) = unbounded_channel::<Event>();
-    let on_stream = Listener { tell: Box::new(move |e| drop(news.send(e))), waiting: Box::new(|| 0) };
+    let page = on.clone();
+    let on_stream =
+        Listener { tell: Box::new(move |e| drop(news.send(e))), waiting: Box::new(move || (page.waiting)()) };
     let (done, mut from_done) = unbounded_channel();
     let shared = Shared { on: Arc::new(on_stream), waiting: waiting.clone(), done };
     let (opened, mut from_open) = unbounded_channel::<(u64, i32, Option<(SendStream, Option<RecvStream>)>)>();
@@ -701,7 +710,8 @@ async fn run(
                     let mut out = vec![0; length.min(4096) as usize];
                     let (Ok(l), Ok(c)) = (u8::try_from(label.len()), u8::try_from(context.len())) else { continue };
                     let context = [&session.to_be_bytes()[..], &[l], &label, &[c], &context].concat();
-                    if line.export_keying_material(&mut out, b"EXPORTER-WebTransport", &context).is_ok() {
+                    if (on.waiting)() < MAX_UNREAD
+                        && line.export_keying_material(&mut out, b"EXPORTER-WebTransport", &context).is_ok() {
                         (on.tell)(Event::News(News::Exported(number, out)));
                     }
                 }
@@ -910,6 +920,8 @@ mod tests {
     struct Page {
         line: Box<dyn Line>,
         news: Receiver<Event>,
+        /// Bytes that it has not taken yet.
+        unread: Arc<AtomicUsize>,
     }
 
     impl Page {
@@ -961,12 +973,16 @@ mod tests {
         };
         let (tell, news) = channel();
         let tell = Mutex::new(tell);
-        let on =
-            Listener { tell: Box::new(move |e| drop(tell.lock().expect("lock").send(e))), waiting: Box::new(|| 0) };
+        let unread = Arc::new(AtomicUsize::new(0));
+        let left = unread.clone();
+        let on = Listener {
+            tell: Box::new(move |e| drop(tell.lock().expect("lock").send(e))),
+            waiting: Box::new(move || left.load(Ordering::Relaxed)),
+        };
         let line = net.connect(c, "a.hu", on);
         // The network goes on without the page.
         std::mem::forget(net);
-        Page { line, news }
+        Page { line, news, unread }
     }
 
     fn settings(all: &[(u64, u64)]) -> Vec<u8> {
@@ -1022,6 +1038,18 @@ mod tests {
             assert_eq!(p.next(), Event::News(News::Wrote(2)));
             wrote += 1;
         }
+        // Nothing comes to a page that takes nothing, however often it asks.
+        act(Deed::Open { stream: 4, both: true, order: 0 });
+        assert_eq!(p.next(), Event::News(News::Opened(4)));
+        p.unread.store(MAX_UNREAD + 1, Ordering::Relaxed);
+        act(Deed::Write { stream: 4, data: vec![5; 10], last: false });
+        assert_eq!(p.next(), Event::News(News::Wrote(4)));
+        (0..50).for_each(|_| act(Deed::Want(4)));
+        act(Deed::Packet(b"lost".to_vec()));
+        act(Deed::Export { number: 8, label: vec![1], context: vec![2], length: 20 });
+        assert!(p.news.recv_timeout(Duration::from_millis(400)).is_err());
+        p.unread.store(0, Ordering::Relaxed);
+        assert!(matches!(p.next(), Event::News(News::Data { stream: 4, last: false, .. })));
         act(Deed::Packet(b"abc".to_vec()));
         assert_eq!(p.next(), Event::News(News::Packet(b"abc".to_vec())));
         act(Deed::Export { number: 9, label: vec![1], context: vec![2], length: 20 });
