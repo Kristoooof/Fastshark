@@ -8,7 +8,7 @@ use crate::film;
 use crate::gpu;
 use crate::wire;
 use crate::wire::Blob;
-use fastshark_engine::capture::{Ear, Eye, Note, Wanted as Devices};
+use fastshark_engine::capture::{Ear, Eye, Listen, Note, Wanted as Devices};
 use fastshark_engine::net::{Answered, CacheMode, Credentials, Manner, Post, Redirect, ReferrerPolicy};
 use fastshark_engine::pads::Pad;
 use fastshark_engine::passkey::{Known, New, Proof, Wish as KeyWish};
@@ -201,7 +201,8 @@ wire!(
         Stop(p),
     }
 );
-wire!(struct Devices { sound, picture, place, key, paste, note });
+wire!(struct Devices { sound, picture, place, key, paste, note, listen });
+wire!(struct Listen { language, goes_on, guesses });
 wire!(struct Note { ask, title, body, silent, stays, icon });
 wire!(struct Known { id, ways });
 wire!(struct New { site, user, name, shown, kinds, kept });
@@ -223,6 +224,9 @@ pub enum Held {
     Clip(Box<Clip>),
     /// The user has chosen a notification.
     Clicked,
+    Words(Vec<(String, f32)>, bool),
+    Voice(bool),
+    Nothing,
 }
 wire!(
     enum Held {
@@ -235,6 +239,9 @@ wire!(
         Key(p),
         Clip(c),
         Clicked,
+        Words(l, last),
+        Voice(on),
+        Nothing,
     }
 );
 

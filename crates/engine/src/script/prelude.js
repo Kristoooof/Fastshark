@@ -6382,6 +6382,54 @@ const speechKit = () => {
   });
   tagged(SpeechSynthesisUtterance); return { SpeechSynthesis, SpeechSynthesisUtterance, SpeechSynthesisVoice, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, speechSynthesis: all };
 };
+// What somebody says becomes a text. The system does that, not a server.
+const hearingKit = () => {
+  class SpeechGrammar { constructor() { hidden(this, S, { src: '', weight: 1 }); } get src() { return this[S].src; } set src(v) { this[S].src = String(v); } get weight() { return this[S].weight; } set weight(v) { this[S].weight = Math.fround(+v); } }
+  class SpeechGrammarList {
+    constructor() { hidden(this, S, []); }
+    get length() { return this[S].length; }
+    item(i) { need(arguments, 1); return this[S][i >>> 0] || null; }
+    addFromUri(src, weight = 1) { need(arguments, 1); const g = new SpeechGrammar(); g.src = $.url(String(src), doc.baseURI)?.[0] ?? src; g.weight = weight; this[S].push(g); Object.defineProperty(this, this[S].length - 1, { value: g, enumerable: true, configurable: true }); }
+    addFromString(text, weight = 1) { need(arguments, 1); this.addFromUri('data:application/xml,' + encodeURIComponent(String(text)), weight); }
+    [Symbol.iterator]() { return this[S][Symbol.iterator](); }
+  }
+  const list = (name, more = {}) => { const c = sealed(name, ''); getters(c.prototype, { length() { return this[S].all.length; } }); c.prototype.item = { item(i) { need(arguments, 1); return this[S].all[i >>> 0] || null; } }.item; hidden(c.prototype, Symbol.iterator, function () { return this[S].all[Symbol.iterator](); }); getters(c.prototype, more); return all => { const o = new c(S, all); all.all.forEach((v, i) => Object.defineProperty(o, i, { value: v, enumerable: true, configurable: true })); return o; }; };
+  const SpeechRecognitionAlternative = sealed('SpeechRecognitionAlternative', 'transcript confidence'), result = list('SpeechRecognitionResult', { isFinal() { return this[S].isFinal; } }), results = list('SpeechRecognitionResultList');
+  class SpeechRecognitionEvent extends Event { constructor(type, o = {}) { super(type, o); const { resultIndex = 0, results = null } = o || {}; Object.assign(this[S], { resultIndex: resultIndex >>> 0, results }); } }
+  class SpeechRecognitionErrorEvent extends Event { constructor(type, o = {}) { super(type, o); const { error = 'no-speech', message = '' } = o || {}; Object.assign(this[S], { error: String(error), message: String(message) }); } }
+  fields(SpeechRecognitionEvent, 'resultIndex results'); fields(SpeechRecognitionErrorEvent, 'error message');
+  const say = (o, type) => dispatch(o, trust(new Event(type)), true), SILENCE = 8000;
+  class SpeechRecognition extends EventTarget {
+    constructor() { super(); hidden(this, S, { grammars: new SpeechGrammarList(), lang: '', continuous: false, interimResults: false, maxAlternatives: 1, n: 0, state: 0, all: [] }); }
+    get grammars() { return this[S].grammars; } set grammars(v) { if (!(v instanceof SpeechGrammarList)) throw new TypeError("Failed to set the 'grammars' property on 'SpeechRecognition': Failed to convert value to 'SpeechGrammarList'."); this[S].grammars = v; }
+    start() {
+      const s = this[S]; if (s.state) throw new DOMException("Failed to execute 'start' on 'SpeechRecognition': recognition has already started.", 'InvalidStateError');
+      s.state = 1; s.all = []; s.sound = s.live = false; let clock = 0; const later = f => $.task(() => { if (s.state) f(); });
+      const fails = (error, message = '') => dispatch(this, trust(new SpeechRecognitionErrorEvent('error', { error, message })), true);
+      const quiet = () => { if (s.sound) { s.sound = false; say(this, 'speechend'); say(this, 'soundend'); } }, end = () => { clearTimeout(clock); if (!s.state) return; const n = s.n; quiet(); if (s.live) say(this, 'audioend'); s.state = s.n = 0; if (n) { streams('GRABS').delete(n); $.grabStop(n, true, true); } say(this, 'end'); };
+      s.end = end; s.fails = fails;
+      const got = window.isSecureContext ? $.grabListen(s.lang || doc.documentElement && doc.documentElement.lang || navigator.language, s.continuous, s.interimResults) : null; if (!got) { later(() => { fails(window.isSecureContext ? 'audio-capture' : 'not-allowed'); end(); }); return; }
+      s.n = got[0]; streams('GRABS').set(s.n, {
+        ok: () => { s.live = true; say(this, 'start'); say(this, 'audiostart'); clock = setTimeout(() => { if (!s.all.length && !s.sound) { fails('no-speech'); end(); } }, SILENCE); },
+        bad: why => { fails({ NotAllowedError: 'not-allowed', NotSupportedError: 'language-not-supported' }[why] || 'audio-capture'); end(); },
+        voice: on => { if (!on) quiet(); else if (!s.sound) { s.sound = true; say(this, 'soundstart'); say(this, 'speechstart'); } },
+        nothing: () => say(this, 'nomatch'),
+        words: (l, isFinal) => {
+          const all = []; for (let i = 0; i < l.length && all.length < s.maxAlternatives; i += 2) all.push(new SpeechRecognitionAlternative(S, { transcript: (s.all.length && s.all.at(-1).isFinal ? ' ' : '') + l[i], confidence: l[i + 1] }));
+          if (s.all.length && !s.all.at(-1).isFinal) s.all.pop(); s.all.push(result({ all, isFinal })); dispatch(this, trust(new SpeechRecognitionEvent('result', { resultIndex: s.all.length - 1, results: results({ all: [...s.all] }) })), true);
+        },
+        ended: () => end(),
+      });
+    }
+    // The last words may still come.
+    stop() { const s = this[S]; if (s.state !== 1) return; s.state = 2; if (s.n) $.grabStop(s.n, true, false); }
+    abort() { const s = this[S]; if (!s.state) return; $.task(() => { if (!s.state) return; s.fails('aborted'); s.end(); }); }
+  }
+  fields(SpeechRecognition, '', 'lang', String); fields(SpeechRecognition, '', 'continuous interimResults', Boolean); fields(SpeechRecognition, '', 'maxAlternatives', v => v >>> 0);
+  handlers(SpeechRecognition.prototype, 'audiostart audioend end error nomatch result soundstart soundend speechstart speechend start');
+  const all = { SpeechGrammar, SpeechGrammarList, SpeechRecognition, SpeechRecognitionEvent, SpeechRecognitionErrorEvent }; for (const k in all) tagged(all[k]); for (const k in all) all['webkit' + (k === 'SpeechRecognitionErrorEvent' ? 'SpeechRecognitionError' : k)] = all[k]; return all;
+};
+if (!$.worker) onDemand(hearingKit, ['SpeechGrammar', 'SpeechGrammarList', 'SpeechRecognition', 'SpeechRecognitionEvent', 'SpeechRecognitionErrorEvent', 'webkitSpeechGrammar', 'webkitSpeechGrammarList', 'webkitSpeechRecognition', 'webkitSpeechRecognitionEvent', 'webkitSpeechRecognitionError']);
 if (!$.worker) onDemand(speechKit, ['SpeechSynthesis', 'SpeechSynthesisUtterance', 'SpeechSynthesisVoice', 'SpeechSynthesisEvent', 'SpeechSynthesisErrorEvent', 'speechSynthesis']);
 
 if (!$.worker) onDemand(sharedKit, ['SharedWorker']);
@@ -7028,7 +7076,7 @@ const streamKit = () => {
       if (picture !== null) { const ears = new Set(), from = { ...part('v', true), label: picture, ears, last: null, wishes: typeof video === 'object' ? video : {}, settings: () => { const [, x, y] = from.last || [0, w, h]; return { aspectRatio: x / y, frameRate: rate, height: y, width: x, resizeMode: 'none', ...screen ? { displaySurface: picture === 'Képernyő' ? 'monitor' : picture === 'Lap' ? 'browser' : 'window', cursor: 'always', logicalSurface: true, deviceId: 'screen:0:0' } : { deviceId: id(places().find(d => d.label === picture)) || 'default' } }; }, listen(f) { ears.add(f); if (from.last) f(from.last); return () => ears.delete(f); } }; this_.from = from; l.push(new MediaStreamTrack(S, { kind: 'video', from })); } ok(new MediaStream(l));
     }, bad: name => { GRABS.delete(n); bad(no({ NotAllowedError: 'Permission denied', NotFoundError: 'Requested device not found', NotReadableError: 'Could not start video source' }[name], name)); }, picture: l => { const f = this_.from; if (!f) return; f.last = l; for (const e of [...f.ears]) e(l); }, ended: p => { for (const t of [...live[p ? 'v' : 'a']]) { t.stop(); $.task(() => dispatch(t, trust(new Event('ended')), true)); } } }); const this_ = { from: null };
   });
-  $.grabEvent = (n, kind, a, b, c) => { const g = GRABS.get(n); if (!g) return; if (kind === 'allowed') g.ok(a, b); else if (kind === 'refused') g.bad(a); else if (kind === 'place') g.place(a); else if (kind === 'clip') { GRABS.delete(n); $.grabStop(n, true, true); g.clip(a, b, c); } else if (kind === 'key') { GRABS.delete(n); $.grabStop(n, true, true); g.key(a); } else if (kind === 'picture') g.picture([a, b, c]); else g.ended(a); };
+  $.grabEvent = (n, kind, a, b, c) => { const g = GRABS.get(n); if (!g) return; if (kind === 'allowed') g.ok(a, b); else if (kind === 'refused') g.bad(a); else if (kind === 'place') g.place(a); else if (kind === 'clip') { GRABS.delete(n); $.grabStop(n, true, true); g.clip(a, b, c); } else if (kind === 'key') { GRABS.delete(n); $.grabStop(n, true, true); g.key(a); } else if (kind === 'picture') g.picture([a, b, c]); else if (g[kind]) g[kind](a, b); };
   const MediaDeviceInfo = sealed('MediaDeviceInfo', 'deviceId kind label groupId'), InputDeviceInfo = sealed('InputDeviceInfo', '', MediaDeviceInfo); MediaDeviceInfo.prototype.toJSON = { toJSON() { const { deviceId, kind, label, groupId } = this; return { deviceId, kind, label, groupId }; } }.toJSON; InputDeviceInfo.prototype.getCapabilities = { getCapabilities() { return {}; } }.getCapabilities; delete window.MediaDeviceInfo; delete window.InputDeviceInfo;
   // Without a permission a page only learns that there is something.
   const places = () => { const l = $.grabDevices(), out = [], seen = new Set(); for (let i = 0; i < l.length; i += 3) { if (l[i] === 'geolocation' || l[i] === 'clipboard') continue; const known = allowed || l[i + 2]; if (!known && seen.has(l[i])) continue; seen.add(l[i]); out.push(new (l[i] === 'audiooutput' ? MediaDeviceInfo : InputDeviceInfo)(S, { deviceId: known ? l[i + 1] : '', kind: l[i], label: l[i + 2], groupId: '' })); } return out; };

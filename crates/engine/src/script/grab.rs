@@ -56,6 +56,14 @@ fn place(vm: &mut Vm, c: Call) -> Res {
     begin(vm, Wanted { place: Some(exact), ..Default::default() })
 }
 
+/// `(language, whether it goes on, whether guesses are wanted)`
+fn listen(vm: &mut Vm, c: Call) -> Res {
+    let language = arg_text(vm, c, 0)?;
+    let (goes_on, guesses) = (vm.arg(c, 1).truthy(), vm.arg(c, 2).truthy());
+    let listen = crate::capture::Listen { language, goes_on, guesses };
+    begin(vm, Wanted { listen: Some(Box::new(listen)), ..Default::default() })
+}
+
 /// What the user has copied last.
 fn paste(vm: &mut Vm, _: Call) -> Res {
     begin(vm, Wanted { paste: true, ..Default::default() })
@@ -220,6 +228,12 @@ pub(super) fn happened(vm: &mut Vm, id: u64, e: Event) {
                 ("key", vec![Value::Obj(vm.new_array(all))])
             }
             Event::Ended(picture) => ("ended", vec![Value::Bool(picture)]),
+            Event::Words(all, is_final) => {
+                let all = all.iter().flat_map(|(t, sure)| [text_value(t), Value::Num(f64::from(*sure))]).collect();
+                ("words", vec![Value::Obj(vm.new_array(all)), Value::Bool(is_final)])
+            }
+            Event::Voice(on) => ("voice", vec![Value::Bool(on)]),
+            Event::Nothing => ("nothing", vec![]),
             Event::Sound(_) | Event::Clicked => return,
         };
         let args: Vec<Value> = [Value::Num(id as f64), text_value(kind)].into_iter().chain(args).collect();
@@ -239,6 +253,7 @@ pub const NATIVES: &[(&str, u32, Native)] = &[
     ("grab", 9, open),
     ("grabPaste", 0, paste),
     ("grabPlace", 1, place),
+    ("grabListen", 3, listen),
     ("grabStop", 3, stop),
     ("grabDevices", 0, devices),
     ("grabKey", 12, key),

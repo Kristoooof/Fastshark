@@ -1185,6 +1185,9 @@ impl App {
         let who = page.host_str().unwrap_or("Ez a fájl");
         let what = match (&wish.sound, &wish.picture) {
             _ if wish.place.is_some() => "tudni szeretné, hol vagy",
+            _ if wish.listen.is_some() => {
+                "hallani szeretné a mikrofonodon, mit mondasz, hogy szöveggé alakítsa. A felismerést a Windows végzi, a gépeden"
+            }
             _ if wish.note.is_some() => {
                 "értesítéseket szeretne küldeni neked. Ezek akkor is megjelennek, amikor épp más programot használsz"
             }

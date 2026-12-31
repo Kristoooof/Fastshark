@@ -53,6 +53,17 @@ pub struct Eye {
     pub rate: u32,
 }
 
+/// What somebody says, as a text.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listen {
+    /// Empty: whichever is usual.
+    pub language: String,
+    /// Not only one sentence.
+    pub goes_on: bool,
+    /// Also what is only a guess so far.
+    pub guesses: bool,
+}
+
 /// A notification of the system.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Note {
@@ -78,6 +89,7 @@ pub struct Wanted {
     /// What the user has copied last.
     pub paste: bool,
     pub note: Option<Box<Note>>,
+    pub listen: Option<Box<Listen>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +125,12 @@ pub enum Event {
     Ended(bool),
     /// The user has chosen a notification.
     Clicked,
+    /// What was said, with how sure that is, and whether it stays like that.
+    Words(Vec<(String, f32)>, bool),
+    /// Somebody begins to make a sound, or is quiet again.
+    Voice(bool),
+    /// That was no language.
+    Nothing,
 }
 
 pub type Tell = Arc<dyn Fn(Event) + Send + Sync>;

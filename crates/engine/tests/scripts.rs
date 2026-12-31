@@ -1278,6 +1278,11 @@ fn notifications() {
 }
 
 #[test]
+fn speech_recognition() {
+    compare("speech_recognition");
+}
+
+#[test]
 fn own_objects() {
     compare("own_objects");
 }

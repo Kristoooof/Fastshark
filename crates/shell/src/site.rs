@@ -159,6 +159,9 @@ impl Client {
             Held::Key(p) => capture::Event::Key(p),
             Held::Clip(c) => capture::Event::Clip(c),
             Held::Clicked => capture::Event::Clicked,
+            Held::Words(l, last) => capture::Event::Words(l, last),
+            Held::Voice(on) => capture::Event::Voice(on),
+            Held::Nothing => capture::Event::Nothing,
         });
     }
 

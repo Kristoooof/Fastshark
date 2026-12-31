@@ -7,7 +7,7 @@ use crate::proto::{Held, ToSite};
 use crate::sites::Site;
 use crate::wire::Blob;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use fastshark_engine::capture::{Device, Ear, Eye, Kind, Wanted, Why};
+use fastshark_engine::capture::{Device, Ear, Eye, Kind, Listen, Wanted, Why};
 use fastshark_engine::media::encode::Planes;
 use fastshark_engine::media::sound::{Frame, Resampler};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -137,6 +137,13 @@ pub fn open(site: &Weak<Site>, id: u64, wish: Wanted) -> Running {
         spawn("place", move || locate(&site, id, exact, &on));
         return running;
     }
+    if let Some(wish) = wish.listen {
+        let on = Arc::new(AtomicBool::new(true));
+        running.picture = Some(on.clone());
+        let site = site.clone();
+        spawn("hearing", move || understand(&site, id, &wish, &on));
+        return running;
+    }
     let site = site.clone();
     spawn("devices", move || {
         let (mut sound, mut picture, mut why) = (None, None, None);
@@ -186,6 +193,50 @@ fn locate(site: &Weak<Site>, id: u64, exact: bool, on: &AtomicBool) {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
+    }
+}
+
+/// What somebody says, while it becomes a text.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Heard {
+    Ready,
+    Sound(bool),
+    Words(Vec<(String, f32)>, bool),
+    #[cfg_attr(not(windows), expect(dead_code, reason = "only that system says it"))]
+    Nothing,
+}
+
+fn understand(site: &Weak<Site>, id: u64, wish: &Listen, on: &AtomicBool) {
+    let tell = |h: Heard| {
+        let event = match h {
+            Heard::Ready => Held::Allowed(Some(String::new()), None),
+            Heard::Sound(on) => Held::Voice(on),
+            Heard::Words(all, last) => Held::Words(all, last),
+            Heard::Nothing => Held::Nothing,
+        };
+        if let Some(s) = site.upgrade() {
+            s.send(ToSite::Grab { id, event });
+        }
+    };
+    let end = if pretends() {
+        let guess = |t: &str, last| Heard::Words(vec![(t.into(), 0.9)], last);
+        [Heard::Ready, Heard::Sound(true)].into_iter().for_each(tell);
+        if wish.guesses {
+            tell(guess("szia", false));
+        }
+        [guess("szia világ", true), Heard::Sound(false)].into_iter().for_each(tell);
+        while wish.goes_on && on.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    } else {
+        os::understand(wish, on, &tell)
+    };
+    let Some(site) = site.upgrade() else { return };
+    site.release(id);
+    match end {
+        Ok(()) => site.send(ToSite::Grab { id, event: Held::Ended(true) }),
+        Err(why) => site.refuse(id, why),
     }
 }
 

@@ -1,0 +1,6 @@
+usual values = ["",false,false,1,0,null,"[object SpeechRecognition]","SpeechRecognition",0]
+setting = ["5",true,true,3]
+twice = ["InvalidStateError","undefined","undefined","undefined"]
+grammars = [1,true,0.5,null,true]
+events = ["network","m","error",0,null]
+members = true

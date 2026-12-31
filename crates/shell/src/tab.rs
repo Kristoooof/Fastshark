@@ -80,7 +80,7 @@ pub struct Asked {
 pub fn kinds(w: &Wanted) -> Vec<Kind> {
     let is_screen = w.picture.as_ref().is_some_and(|p| p.screen);
     let all = [
-        (w.sound.is_some() && !is_screen, Kind::Microphone),
+        (w.sound.is_some() && !is_screen || w.listen.is_some(), Kind::Microphone),
         (w.picture.is_some() && !is_screen, Kind::Camera),
         (w.place.is_some(), Kind::Place),
         (w.paste, Kind::Clipboard),

@@ -324,7 +324,9 @@ fn serve() -> std::io::Result<u16> {
             let notes = "<!doctype html><title>x</title><script>(async () => { const l = []; \
                 const n = new Notification('a', { body: 'b' }); await new Promise(ok => { n.onshow = () => l.push('van'); \
                 n.onerror = n.onclick = e => { l.push(e.type); if (e.type === 'error') ok(); }; n.onclose = ok; }); \
-                if (Notification.permission === 'granted') { const m = new Promise(ok => navigator.serviceWorker.onmessage = e => ok(e.data)); \
+                if (Notification.permission === 'granted') { const h = new webkitSpeechRecognition(); h.interimResults = true; \
+                h.lang = 'hu'; const t = await new Promise(ok => { let a = []; h.onresult = e => a.push(e.results[0][0].transcript + e.results[0].isFinal); \
+                h.onend = () => ok(a); h.onerror = e => a.push(e.error); h.start(); }); l.push(t.join('+')); const m = new Promise(ok => navigator.serviceWorker.onmessage = e => ok(e.data)); \
                 await navigator.serviceWorker.register('/ertesito.js', { scope: '/ert' }); const r = await navigator.serviceWorker.ready; \
                 await r.showNotification('c', { data: { d: [1, 2] }, tag: 't' }); l.push((await r.getNotifications({ tag: 't' })).length, await m); } \
                 document.title = `vége: ${Notification.permission} ${l}`; })()</script>";
@@ -458,11 +460,14 @@ fn notes_test(b: &mut Browser, o: &Options, port: u16, check: &mut impl FnMut(&s
         }
         titles.push(tab.look.title.clone());
     }
-    if titles[0] != "vége: granted van,click,1,c,2,nyit,InvalidAccessError" || titles[1] != "vége: default error" {
+    if titles[0] != "vége: granted van,click,sziafalse+szia világtrue,1,c,2,nyit,InvalidAccessError"
+        || titles[1] != "vége: default error"
+    {
         println!("       {titles:?}");
         check("értesítés csak engedéllyel, kattintásra egy lap nyitható", false);
     } else {
         check("értesítés csak engedéllyel, kattintásra egy lap nyitható", true);
+        check("beszédből szöveg, próbamikrofonnal", true);
     }
     Ok(())
 }

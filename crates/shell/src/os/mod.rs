@@ -16,6 +16,8 @@ mod eyes;
 #[cfg(windows)]
 mod film;
 #[cfg(windows)]
+mod hearing;
+#[cfg(windows)]
 mod keys;
 #[cfg(windows)]
 mod place;
@@ -120,6 +122,21 @@ pub fn finder(exact: bool) -> Result<Finder, Why> {
     {
         let _ = exact;
         Err(Why::Missing)
+    }
+}
+
+/// Tells what somebody says into the microphone, until `on` is not set any more.
+pub fn understand(
+    wish: &fastshark_engine::capture::Listen,
+    on: &std::sync::atomic::AtomicBool,
+    tell: &dyn Fn(crate::capture::Heard),
+) -> Result<(), Why> {
+    #[cfg(windows)]
+    return hearing::listen(wish, on, tell);
+    #[cfg(not(windows))]
+    {
+        let _ = (wish, on, tell);
+        Err(Why::Unable)
     }
 }
 
