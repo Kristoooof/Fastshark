@@ -160,3 +160,26 @@ slot { display: contents }
 [popover]:not(:popover-open) { display: none }
 [popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: .25em;
   overflow: auto; color: black; background: white; z-index: 2147483646 }
+
+/* Formulas */
+math { display: inline math; direction: ltr; text-indent: 0; letter-spacing: normal; word-spacing: normal; line-height: normal; font-family: math; font-size: inherit; font-style: normal; font-weight: normal; math-style: compact; math-shift: normal; math-depth: 0; white-space: normal }
+math[display="block" i] { display: block math; math-style: normal }
+mrow, mstyle, merror, mphantom, semantics, maction, mpadded, mi, mn, mo, ms, mtext, mspace, mfrac, msqrt, mroot, msub, msup, msubsup, munder, mover, munderover, mmultiscripts, mprescripts, math none, annotation, annotation-xml { display: block math; font-size: math }
+mtable, mtr, mtd { font-size: math }
+mi { text-transform: math-auto }
+mi[mathvariant="normal" i] { text-transform: none }
+semantics > :not(:first-child), maction > :not(:first-child) { display: none }
+merror { border: 1px solid red; background-color: lightyellow }
+mphantom { visibility: hidden }
+mfrac { padding-left: 1px; padding-right: 1px }
+mfrac > * { math-depth: auto-add; math-style: compact }
+mfrac > :nth-child(2) { math-shift: compact }
+mroot > :not(:first-child) { math-depth: add(2); math-style: compact }
+mroot, msqrt { math-shift: compact }
+msub > :not(:first-child), msup > :not(:first-child), msubsup > :not(:first-child), mmultiscripts > :not(:first-child), munder > :not(:first-child), mover > :not(:first-child), munderover > :not(:first-child) { math-depth: add(1); math-style: compact }
+munder[accentunder="true" i] > :nth-child(2), mover[accent="true" i] > :nth-child(2), munderover[accentunder="true" i] > :nth-child(2), munderover[accent="true" i] > :nth-child(3) { font-size: inherit }
+msub > :nth-child(2), msubsup > :nth-child(2), mmultiscripts > :nth-child(even), mmultiscripts > mprescripts ~ :nth-child(odd), mover[accent="true" i] > :first-child, munderover[accent="true" i] > :first-child { math-shift: compact }
+mmultiscripts > mprescripts ~ :nth-child(even) { math-shift: inherit }
+mtable { display: table; math-style: compact; border-collapse: separate; border-spacing: 0 }
+mtr { display: table-row }
+mtd { display: table-cell; text-align: center; padding: .5ex .4em }

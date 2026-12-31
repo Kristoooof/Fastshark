@@ -77,7 +77,7 @@ scroll-timeline-axis scroll-timeline-name scrollbar-color scrollbar-gutter scrol
 shape-outside shape-rendering src stop-color stop-opacity stroke stroke-dasharray stroke-dashoffset \
 stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity stroke-width tab-size table-layout text-align \
 text-align-last text-anchor text-autospace text-box text-box-edge text-box-trim text-combine-upright \
-font-palette font-size-adjust math-depth math-style ruby-align shape-image-threshold timeline-scope \
+font-palette font-size-adjust math-depth math-shift math-style ruby-align shape-image-threshold timeline-scope \
 text-decoration text-decoration-color text-decoration-inset text-decoration-line text-decoration-skip-ink \
 text-decoration-style text-decoration-thickness text-emphasis text-emphasis-color text-emphasis-position \
 text-emphasis-style text-indent text-justify text-orientation text-overflow text-rendering text-shadow \

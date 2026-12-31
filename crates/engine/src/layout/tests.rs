@@ -636,3 +636,59 @@ fn other_looks_without_layout() {
     // Whoever leaves the box takes its opacity along.
     assert!(!restyles("#q{position:absolute}", "opacity:.2", "opacity:.7"));
 }
+
+#[test]
+fn strange_formulas() {
+    let v = Viewport { width: 200.0, height: 100.0 };
+    let run = |html: &str| {
+        let doc = html::parse(html);
+        let styles = style::compute(&doc, &[], v, &Default::default());
+        layout(&doc, &styles, &Resources::default(), v, &Mono)
+    };
+    let parts = [
+        "mrow",
+        "mfrac",
+        "msqrt",
+        "mroot",
+        "msub",
+        "msup",
+        "msubsup",
+        "munder",
+        "mover",
+        "munderover",
+        "mmultiscripts",
+        "mprescripts",
+        "mtable",
+        "mtr",
+        "mtd",
+        "mo",
+        "mi",
+        "mspace",
+        "mpadded",
+        "semantics",
+        "math",
+        "none",
+    ];
+    // Too few, too many and the wrong ones inside.
+    for a in parts {
+        for b in parts {
+            for n in 0..4 {
+                let inside = format!("<{b}>x</{b}>").repeat(n);
+                run(&format!(
+                    "<math display=block><{a} width=1e30px lspace=-1e30em>{inside}<mo>(</mo></{a}><mo>)</mo></math>"
+                ));
+            }
+        }
+    }
+    // Signs that grow, in each other: this must not take twice as long each time.
+    for a in ["msub", "munder", "mrow", "mfrac", "mover"] {
+        let deep = format!("<{a}>").repeat(200) + "<mo>(</mo>" + &format!("<mi>x</mi></{a}>").repeat(200);
+        run(&format!("<math><mi>a</mi>{deep}</math>"));
+    }
+    for size in ["0", "-5em", "1e9em", "9e99px", "x", ""] {
+        run(&format!(
+            "<math mathsize='{size}' scriptlevel='{size}'><mo minsize='{size}' maxsize='{size}'>(</mo><mfrac \
+            linethickness='{size}'><mi>a</mi><mi>b</mi></mfrac><mspace width='{size}' height='{size}' depth='{size}'/></math>"
+        ));
+    }
+}

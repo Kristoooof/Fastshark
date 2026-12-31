@@ -178,7 +178,8 @@ impl World {
                 Odd::Doctype { .. } => return get("#doctype"),
                 Odd::Instruction { .. } => return get("#instruction"),
                 Odd::Cdata => return get("#cdata"),
-                Odd::Element { ns: Ns::None | Ns::Other(_) | Ns::Math, .. } => return get("#element"),
+                Odd::Element { ns: Ns::Math, .. } => return get("math:*"),
+                Odd::Element { ns: Ns::None | Ns::Other(_), .. } => return get("#element"),
                 Odd::Element { ns: Ns::Html, local, .. } => {
                     let known = self.protos.contains_key(&**local) && local.bytes().all(|b| !b.is_ascii_uppercase());
                     return get(if known { local } else { "#unknown" });

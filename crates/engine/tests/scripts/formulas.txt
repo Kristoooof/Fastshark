@@ -1,0 +1,8 @@
+row = [[0,0,10,20],[10,16,5,12],[15,11,7,9],[15,11,7,9]]
+alone in a line = [400,20,150]
+padded = [[0,0,50,35],[3,16,10,10]]
+displays = ["math","block math","table","table-row","table-cell","block math","block math","block math","block math"]
+styles = [["1","compact","normal","math-auto"],["compact","none"],["1","compact","compact"],["normal","2","rgb(255, 0, 0)","rgb(0, 0, 255)","30px","rtl"]]
+supports = [true,true,true,true,true,false,true,true]
+hidden parts = [[0,0,10,10],[0,0,10,10],[-8,-16,0,0],[10,5,5,5],[10,5,5,5],[-8,-16,0,0]]
+interface = ["[object MathMLElement]",true,true,true,-1]

@@ -21,6 +21,7 @@ mod effects;
 pub mod fast;
 pub mod flat;
 mod flipbook;
+pub mod formula;
 pub mod frame;
 pub mod gl;
 pub mod html;

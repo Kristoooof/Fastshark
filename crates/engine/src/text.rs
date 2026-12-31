@@ -8,6 +8,7 @@ use crate::canvas::{Shape, op};
 use crate::css::sheet::{Base, Palette};
 use crate::css::words::Word;
 use crate::fast::HashMap;
+use crate::formula::Sizes;
 use crate::style::ComputedStyle;
 use fontdb::{Database, FaceInfo, Family, Language, Query, Stretch, Style as FaceStyle, Weight};
 use resvg::tiny_skia::Path;
@@ -18,6 +19,7 @@ use swash::shape::{Direction, ShapeContext};
 use swash::text::Codepoint;
 use swash::zeno::{Angle, Format, Transform, Vector};
 use swash::{CacheKey, FontRef, Usability};
+use ttf_parser::math::Table;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Metrics {
@@ -51,6 +53,10 @@ pub struct Shaped {
     pub tall: Option<(f32, f32)>,
 }
 
+fn empty(size: f32) -> Shaped {
+    Shaped { text: "".into(), glyphs: Box::default(), width: 0.0, size, tall: None }
+}
+
 /// What layout needs from fonts; tests use a fake with fixed metrics.
 /// Shapes one text after the other in the same style.
 pub type Shaper<'a> = dyn FnMut(&str) -> Arc<Shaped> + 'a;
@@ -69,6 +75,27 @@ pub trait TextBackend {
     }
 
     fn metrics(&self, style: &ComputedStyle) -> Metrics;
+
+    /// The distances in formulas.
+    fn formula(&self, style: &ComputedStyle) -> Sizes {
+        Sizes::plain(&self.metrics(style), style.font_size)
+    }
+
+    /// How far the letters themselves reach above and below the baseline.
+    fn ink(&self, s: &Shaped) -> (f32, f32) {
+        (s.size * 0.8, s.size * 0.2)
+    }
+
+    /// A sign that is at least `size` high, or wide, if there is a larger form.
+    /// Its `y` begins at the baseline.
+    fn grown(&self, _c: char, _style: &ComputedStyle, _size: f32, _upright: bool) -> Option<Arc<Shaped>> {
+        None
+    }
+
+    /// How much it leans over at the top right.
+    fn lean(&self, _s: &Shaped) -> f32 {
+        0.0
+    }
 
     /// The shape of a letter, its origin at zero.
     fn outline(&self, _font: u16, _glyph: u16, _size: f32) -> Option<Path> {
@@ -333,6 +360,18 @@ impl TextBackend for PageFonts<'_> {
         let spec = i.spec(style, self.set);
         i.spec_list[spec as usize].metrics
     }
+    fn formula(&self, style: &ComputedStyle) -> Sizes {
+        self.context.lock().formula(style, self.set)
+    }
+    fn ink(&self, s: &Shaped) -> (f32, f32) {
+        self.context.lock().ink(s)
+    }
+    fn grown(&self, c: char, style: &ComputedStyle, size: f32, upright: bool) -> Option<Arc<Shaped>> {
+        self.context.lock().grown(c, style, self.set, size, upright)
+    }
+    fn lean(&self, s: &Shaped) -> f32 {
+        self.context.lock().lean(s)
+    }
 }
 
 /// A font request: everything that influences shaping.
@@ -460,6 +499,8 @@ struct Inner {
     spec_list: Vec<Spec>,
     words: HashMap<u32, HashMap<Arc<str>, Arc<Shaped>>>,
     word_count: usize,
+    /// How far glyphs reach above and below the baseline, by font and size.
+    inks: HashMap<(u16, u16, u32), Option<(f32, f32)>>,
     glyphs: Arc<RwLock<Glyphs>>,
     shape: ShapeContext,
     scale: ScaleContext,
@@ -531,6 +572,14 @@ fn aliases(family: &str) -> &'static [&'static str] {
                 &["cantarell", "ubuntu", "noto sans", "liberation sans", "dejavu sans"]
             }
         }
+        "math" => &[
+            "cambria math",
+            "stix two math",
+            "latin modern math",
+            "noto sans math",
+            "times new roman",
+            "liberation serif",
+        ],
         "georgia" => &["georgia", "gelasio"],
         "cambria" => &["cambria", "caladea"],
         "calibri" => &["calibri", "carlito"],
@@ -691,6 +740,7 @@ impl FontContext {
             spec_list: Vec::new(),
             words: HashMap::default(),
             word_count: 0,
+            inks: HashMap::default(),
             glyphs: glyphs.clone(),
             shape: ShapeContext::new(),
             scale: ScaleContext::new(),
@@ -784,9 +834,111 @@ impl TextBackend for FontContext {
         let spec = i.spec(style, None);
         i.spec_list[spec as usize].metrics
     }
+
+    fn formula(&self, style: &ComputedStyle) -> Sizes {
+        self.lock().formula(style, None)
+    }
+
+    fn ink(&self, s: &Shaped) -> (f32, f32) {
+        self.lock().ink(s)
+    }
+
+    fn grown(&self, c: char, style: &ComputedStyle, size: f32, upright: bool) -> Option<Arc<Shaped>> {
+        self.lock().grown(c, style, None, size, upright)
+    }
+
+    fn lean(&self, s: &Shaped) -> f32 {
+        self.lock().lean(s)
+    }
+}
+
+impl Face {
+    /// The table for formulas, and pixels per unit.
+    fn math(&self, size: f32) -> Option<(Table<'_>, f32)> {
+        let font = self.font();
+        let t = Table::parse(font.table(swash::tag_from_bytes(b"MATH"))?)?;
+        Some((t, size * self.scale / f32::from(font.metrics(&[]).units_per_em).max(1.0)))
+    }
 }
 
 impl Inner {
+    fn formula(&mut self, s: &ComputedStyle, set: Option<&Arc<FontSet>>) -> Sizes {
+        let spec = self.spec(s, set);
+        let spec = &self.spec_list[spec as usize];
+        let own = spec.faces.first().and_then(|f| self.faces.get(*f as usize)).and_then(|f| f.math(s.font_size));
+        own.and_then(|(t, k)| Sizes::of(&t, k)).unwrap_or_else(|| Sizes::plain(&spec.metrics, s.font_size))
+    }
+
+    fn ink(&mut self, s: &Shaped) -> (f32, f32) {
+        let mut out: Option<(f32, f32)> = None;
+        for g in &s.glyphs {
+            let Some(face) = self.faces.get(g.font as usize) else { continue };
+            let key = (g.font, g.id, s.size.to_bits());
+            let own = match self.inks.get(&key) {
+                Some(i) => *i,
+                None => {
+                    let size = s.size.clamp(0.0, 4000.0) * face.scale;
+                    let scaler = self.scale.builder(face.font()).size(size).variations(face.variations());
+                    let own = scaler.build().scale_outline(g.id).map(|o| o.bounds()).filter(|b| b.max.y > b.min.y);
+                    if self.inks.len() > 5000 {
+                        self.inks.clear();
+                    }
+                    let own = own.map(|b| (b.max.y, -b.min.y));
+                    self.inks.insert(key, own);
+                    own
+                }
+            };
+            if let Some((a, b)) = own {
+                let (a, b) = (a + g.y, b - g.y);
+                out = Some(out.map_or((a, b), |o| (o.0.max(a), o.1.max(b))));
+            }
+        }
+        out.unwrap_or_default()
+    }
+
+    fn grown(
+        &mut self,
+        c: char,
+        s: &ComputedStyle,
+        set: Option<&Arc<FontSet>>,
+        size: f32,
+        upright: bool,
+    ) -> Option<Arc<Shaped>> {
+        let spec = self.spec(s, set);
+        let faces = self.spec_list[spec as usize].faces.clone();
+        let f = self.face_for(c, false, &faces, s.font_weight >= 600, s.italic);
+        let face = self.faces.get(f as usize)?;
+        let font = face.font();
+        let (t, k) = face.math(s.font_size)?;
+        let g = crate::formula::grown(&t, font.charmap().map(c), size, upright, k)?;
+        let wide = font.glyph_metrics(&[]).scale(s.font_size * face.scale);
+        let mut width = if upright { 0.0 } else { g.size };
+        let one = |(id, at): (u16, f32)| {
+            let at = if upright { (0.0, at) } else { (at, 0.0) };
+            Glyph { id, font: f, x: at.0, y: at.1 }
+        };
+        if upright {
+            width = g.parts.iter().map(|p| wide.advance_width(p.0)).fold(0.0, f32::max);
+        }
+        let mut glyphs: Vec<Glyph> = g.parts.into_iter().map(one).collect();
+        if upright && glyphs.len() > 1 {
+            // Pieces begin at different heights; what counts is their lower end.
+            for g in &mut glyphs {
+                let alone = Shaped { glyphs: [Glyph { y: 0.0, ..*g }].into(), ..empty(s.font_size) };
+                g.y += self.ink(&alone).1;
+            }
+        }
+        Some(Arc::new(Shaped { text: c.to_string().into(), glyphs: glyphs.into(), width, ..empty(s.font_size) }))
+    }
+
+    fn lean(&self, s: &Shaped) -> f32 {
+        let own = |g: &Glyph| {
+            let (t, k) = self.faces.get(g.font as usize)?.math(s.size)?;
+            Some(crate::formula::lean(&t, g.id, k))
+        };
+        s.glyphs.last().and_then(own).unwrap_or(0.0)
+    }
+
     fn shape_cached(&mut self, text: &str, style: &ComputedStyle, set: Option<&Arc<FontSet>>) -> Arc<Shaped> {
         let spec = self.spec(style, set);
         self.shape_as(text, spec, style)
@@ -887,6 +1039,7 @@ impl Inner {
         g.all.retain(|k, _| !gone.contains(&k.0));
         g.bytes = g.all.values().flatten().map(|g| g.data.len()).sum();
         drop(g);
+        self.inks.clear();
         self.words.clear();
         self.word_count = 0;
         self.specs.clear();

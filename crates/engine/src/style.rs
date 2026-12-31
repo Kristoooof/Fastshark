@@ -2575,6 +2575,24 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<Property> {
         let bare_hex = v.len() == 6 && v.bytes().all(|b| b.is_ascii_hexdigit());
         if bare_hex { format!("#{v}") } else { v.to_string() }
     };
+    if matches!(tag.as_bytes(), [b'm', ..]) || matches!(tag, "semantics" | "none") {
+        for (name, value) in doc.attrs(id) {
+            let is = |v: &str| value.trim().eq_ignore_ascii_case(v);
+            match name {
+                "mathcolor" => css("color", value),
+                "mathbackground" => css("background-color", value),
+                "mathsize" => css("font-size", value),
+                "dir" if is("rtl") || is("ltr") => css("direction", value),
+                "displaystyle" if is("true") => css("math-style", "normal"),
+                "displaystyle" if is("false") => css("math-style", "compact"),
+                "scriptlevel" => match value.trim() {
+                    v if v.starts_with(['+', '-']) => css("math-depth", &format!("add({})", v.trim_start_matches('+'))),
+                    v => css("math-depth", v),
+                },
+                _ => {}
+            }
+        }
+    }
     let is_cell = matches!(tag, "td" | "th");
     if tag == "html" {
         let metas = doc.descendants(id).take(200).filter(|n| doc.tag(*n) == Some("meta"));

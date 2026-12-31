@@ -147,11 +147,42 @@ fn syllables(word: &str, s: &ComputedStyle) -> Vec<usize> {
     out
 }
 
-fn transform(text: &str, t: TextTransform) -> Cow<'_, str> {
+/// The letter for a variable in a formula.
+fn slanted(c: char) -> char {
+    let from = |first: char, to: u32| char::from_u32(to + c as u32 - first as u32).unwrap_or(c);
+    match c {
+        'h' => 'ℎ',
+        'A'..='Z' => from('A', 0x1D434),
+        'a'..='z' => from('a', 0x1D44E),
+        'Α'..='Ρ' | 'Σ'..='Ω' => from('Α', 0x1D6E2),
+        'α'..='ω' => from('α', 0x1D6FC),
+        'ϴ' => '\u{1D6F3}',
+        '∇' => '\u{1D6FB}',
+        '∂' => '\u{1D715}',
+        'ϵ' => '\u{1D716}',
+        'ϑ' => '\u{1D717}',
+        'ϰ' => '\u{1D718}',
+        'ϕ' => '\u{1D719}',
+        'ϱ' => '\u{1D71A}',
+        'ϖ' => '\u{1D71B}',
+        'ı' => '\u{1D6A4}',
+        'ȷ' => '\u{1D6A5}',
+        c => c,
+    }
+}
+
+pub(super) fn transform(text: &str, t: TextTransform) -> Cow<'_, str> {
     match t {
         TextTransform::None => text.into(),
         TextTransform::Upper => text.to_uppercase().into(),
         TextTransform::Lower => text.to_lowercase().into(),
+        TextTransform::Math => {
+            let mut all = text.chars();
+            match (all.next(), all.next()) {
+                (Some(c), None) => slanted(c).to_string().into(),
+                _ => text.into(),
+            }
+        }
         TextTransform::Capitalize => {
             let mut start = true;
             let mut out = String::with_capacity(text.len());

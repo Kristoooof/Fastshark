@@ -15,6 +15,8 @@ mod flex;
 mod float;
 mod grid;
 mod inline;
+mod math;
+mod operators;
 pub mod restyle;
 pub mod snap;
 mod table;
@@ -1658,6 +1660,7 @@ impl<'a> Ctx<'a> {
             BoxKind::Grid(items) => self.grid(b, items, cw, ch, min_h),
             BoxKind::Flex(items) => self.flex(b, items, cw, ch, min_h),
             BoxKind::Table(t) => self.table(b, t, cw, ch),
+            BoxKind::Math(m) => self.formula(b, m, cw),
             BoxKind::Image { .. } | BoxKind::Turned(..) => Inner::default(),
         };
         let most = self.limits_h(s, space.height, &e).1 - e.vertical();
@@ -2186,6 +2189,10 @@ impl<'a> Ctx<'a> {
                 (min, max)
             }
             BoxKind::Inline(items) => self.inline_intrinsic(b, items),
+            BoxKind::Math(m) => {
+                let w = self.formula_width(b, m);
+                (w, w)
+            }
             BoxKind::Flex(items) => self.flex_intrinsic(b, items),
             BoxKind::Grid(items) => self.grid_intrinsic(b, items),
             BoxKind::Turned(..) => {

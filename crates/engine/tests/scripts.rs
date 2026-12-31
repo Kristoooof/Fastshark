@@ -1293,6 +1293,11 @@ fn view_transitions() {
 }
 
 #[test]
+fn formulas() {
+    compare("formulas");
+}
+
+#[test]
 fn own_objects() {
     compare("own_objects");
 }

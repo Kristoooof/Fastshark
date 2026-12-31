@@ -50,6 +50,8 @@ keywords!(Display {
     Inline = "inline",
     Ruby = "ruby",
     RubyText = "ruby-text",
+    Math = "math",
+    BlockMath = "block math",
     InlineBlock = "inline-block",
     ListItem = "list-item",
     Flex = "flex" | "-webkit-flex" | "-webkit-box" | "-ms-flexbox",
@@ -179,7 +181,7 @@ keywords!(LineStyle { Solid = "solid", Double = "double", Dotted = "dotted", Das
 keywords!(BorderStyle { None = "none" | "hidden", Solid = "solid", Dashed = "dashed", Dotted = "dotted", Double = "double", Inset = "inset", Outset = "outset", Groove = "groove", Ridge = "ridge" });
 keywords!(Bidi { Normal = "normal" | "embed" | "plaintext", Isolate = "isolate", Override = "bidi-override" | "isolate-override" });
 keywords!(TextAlign { Start = "start", End = "end", Left = "left", Right = "right", Center = "center", /* `<center>`: also moves block children. */ BlockCenter = "-webkit-center", Justify = "justify" });
-keywords!(TextTransform { None = "none", Upper = "uppercase", Lower = "lowercase", Capitalize = "capitalize" });
+keywords!(TextTransform { None = "none", Upper = "uppercase", Lower = "lowercase", Capitalize = "capitalize", /* Single letters are variables. */ Math = "math-auto" });
 keywords!(WhiteSpace { Normal = "normal" | "wrap", NoWrap = "nowrap", Pre = "pre", PreWrap = "pre-wrap" | "break-spaces", PreLine = "pre-line" });
 keywords!(/** What becomes of spaces and line breaks. */ Spaces { Collapse = "collapse", Preserve = "preserve" | "break-spaces", Breaks = "preserve-breaks" });
 keywords!(FlexDirection { Row = "row", RowReverse = "row-reverse", Column = "column", ColumnReverse = "column-reverse" });
@@ -238,6 +240,7 @@ impl Display {
         matches!(
             self,
             Display::Inline
+                | Display::Math
                 | Display::Ruby
                 | Display::RubyText
                 | Display::InlineBlock
@@ -264,6 +267,7 @@ impl Display {
     pub fn blockified(self) -> Display {
         match self {
             Display::Inline | Display::Ruby | Display::RubyText | Display::InlineBlock => Display::Block,
+            Display::Math => Display::BlockMath,
             Display::InlineFlex => Display::Flex,
             Display::InlineGrid => Display::Grid,
             Display::InlineTable => Display::Table,
@@ -1251,6 +1255,13 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         "inset-inline-end" => Property::Inset(1, size(one?)?),
         "inset-block-start" => Property::Inset(0, size(one?)?),
         "inset-block-end" => Property::Inset(2, size(one?)?),
+        "display" if w.len() == 2 && w.iter().any(|c| c.is("math")) => {
+            let is_line = w.iter().any(|c| c.is("inline"));
+            if !is_line && !w.iter().any(|c| c.is("block")) {
+                return None;
+            }
+            Property::Display(if is_line { Display::Math } else { Display::BlockMath })
+        }
         "display" => Property::Display(Display::parse(k?)?),
         "position" => Property::Position(Position::parse(k?)?),
         "box-sizing" => Property::BorderBox(k? == "border-box"),

@@ -130,6 +130,7 @@ words! {
     // `font-size: math` follows the depth.
     MathDepth = "math-depth", true, "0", Is(math_depth);
     MathStyle = "math-style", true, "normal", Of("normal compact");
+    MathShift = "math-shift", true, "normal", Of("normal compact");
     // The address of a picture whose shape counts, after [`SHAPE`].
     ShapeImage = "-shape-image-", false, "none", Is(|_| None);
     ShapeThreshold = "shape-image-threshold", false, "0", Is(threshold);

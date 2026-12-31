@@ -103,6 +103,8 @@ pub enum BoxKind {
         data: Option<Arc<ImageData>>,
         natural: (f32, f32),
     },
+    /// A part of a formula.
+    Math(super::math::Math),
     /// A box in which text runs from top to bottom.
     Turned(Arc<BoxNode>, Way),
 }
@@ -306,7 +308,7 @@ impl Builder<'_> {
     }
 
     /// Box for an element whose outer display is already decided.
-    fn element(&self, id: NodeId, style: &Arc<ComputedStyle>, display: Display) -> Arc<BoxNode> {
+    pub(super) fn element(&self, id: NodeId, style: &Arc<ComputedStyle>, display: Display) -> Arc<BoxNode> {
         self.element_or_item(id, style, display, false)
     }
 
@@ -388,6 +390,11 @@ impl Builder<'_> {
             return b;
         }
         let mut b = match display {
+            _ if super::math::is_part(self.doc.tag(id))
+                && matches!(display, Display::Math | Display::BlockMath | Display::TableCell) =>
+            {
+                self.math(id, style)
+            }
             Display::Flex | Display::InlineFlex => BoxNode::new(id, style, BoxKind::Flex(self.flex_items(id, style))),
             Display::Grid | Display::InlineGrid => BoxNode::new(id, style, BoxKind::Grid(self.flex_items(id, style))),
             Display::Table | Display::InlineTable => BoxNode::new(id, style, BoxKind::Table(self.table(id, style))),
@@ -661,7 +668,7 @@ impl Builder<'_> {
         })
     }
 
-    fn flow(&self, id: NodeId, style: &Arc<ComputedStyle>) -> BoxKind {
+    pub(super) fn flow(&self, id: NodeId, style: &Arc<ComputedStyle>) -> BoxKind {
         let mut out = Vec::new();
         if style.display == Display::ListItem
             && self.doc.tag(id) == Some("summary")
@@ -1204,7 +1211,12 @@ impl Builder<'_> {
 
     fn cell(&self, id: NodeId, s: &Arc<ComputedStyle>) -> Cell {
         let span = |name: &str, max: f32| self.number(id, name).unwrap_or(1.0).clamp(1.0, max) as usize;
-        let display = if s.display == Display::TableCell { Display::Block } else { s.display.blockified() };
+        let is_math = self.doc.tag(id) == Some("mtd");
+        let display = match s.display {
+            Display::TableCell if !is_math => Display::Block,
+            Display::TableCell => Display::BlockMath,
+            d => d.blockified(),
+        };
         Cell { b: self.element(id, s, display), colspan: span("colspan", 1000.0), rowspan: span("rowspan", 1000.0) }
     }
 }

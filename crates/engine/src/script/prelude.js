@@ -948,7 +948,7 @@ class SVGElement extends Element {
 handlers(SVGElement.prototype, GLOBAL_EVENTS);
 class SVGGraphicsElement extends SVGElement {}
 class SVGSVGElement extends SVGGraphicsElement {}
-class MathMLElement extends Element { }
+class MathMLElement extends Element { } handlers(MathMLElement.prototype, GLOBAL_EVENTS);
 
 mix(CharacterData, childMethods); mix(DocumentType, childMethods);
 mix(Element, childMethods, parentMethods);
