@@ -888,6 +888,56 @@ fn made_changed(w: &mut World, root: NodeId) {
 }
 
 /// The text of a sheet that a script made.
+/// `(object, symbol, names)`: getters for what objects of a class keep behind
+/// the symbol. `a:b` if it has another name there.
+fn fields(vm: &mut Vm, c: Call) -> Res {
+    let (o, names) = (vm.arg(c, 0).as_obj(), arg_text(vm, c, 2)?);
+    if let (Some(o), Value::Sym(place)) = (o, vm.arg(c, 1)) {
+        for n in names.split_ascii_whitespace() {
+            let (name, inner) = n.split_once(':').unwrap_or((n, n));
+            vm.field(o, place, name, inner);
+        }
+    }
+    NOTHING
+}
+
+/// All rules for fonts, one after the other: name, slant, both weights, both
+/// widths, letters, `font-display`, address, and how far it is. From now on
+/// `fontsCame` is called.
+fn font_faces(vm: &mut Vm, _: Call) -> Res {
+    let w = world(vm);
+    w.fonts_watched = true;
+    // What the page shows now asks for its fonts first.
+    w.view();
+    w.ask_for_missing();
+    let mut out = Vec::new();
+    for (f, state) in w.page.font_faces() {
+        let ranges: Vec<String> = f.ranges.iter().map(|(a, b)| format!("U+{a:X}-{b:X}")).collect();
+        let slant = if f.cut.italic { "italic" } else { "normal" };
+        out.extend([text_value(&f.name), text_value(slant)]);
+        out.extend([f.cut.weight.0, f.cut.weight.1].map(|n| Value::Num(n.into())));
+        out.extend([f.cut.width.0, f.cut.width.1].map(|n| Value::Num(n.into())));
+        out.extend([&ranges.join(", "), &*f.display, &f.sources[0], state].map(text_value));
+    }
+    Ok(Value::Obj(vm.new_array(out)))
+}
+
+/// `(address)`: loads the font for the rules with it.
+fn want_font(vm: &mut Vm, c: Call) -> Res {
+    let source = arg_text(vm, c, 0)?;
+    let w = world(vm);
+    if let Some(u) = crate::page::resolve(&w.base(), &w.url, &source) {
+        w.load(vec![(crate::page::Wanted::Font(source), u)]);
+    }
+    NOTHING
+}
+
+/// `(bytes)`: whether this is a font.
+fn is_font(vm: &mut Vm, c: Call) -> Res {
+    let bytes = bytes_of(vm, &vm.arg(c, 0)).unwrap_or_default();
+    Ok(Value::Bool(crate::text::FontData::new(bytes).is_some()))
+}
+
 fn make_sheet(vm: &mut Vm, c: Call) -> Res {
     let (n, text) = (number(vm, c, 0)? as u32, arg_text(vm, c, 1)?);
     let w = world(vm);
@@ -2481,6 +2531,10 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("computed", 2, computed),
         ("sheetText", 2, sheet_text),
         ("adopt", 2, adopt),
+        ("fields", 3, fields),
+        ("fontFaces", 0, font_faces),
+        ("wantFont", 1, want_font),
+        ("isFont", 1, is_font),
         ("openDocument", 0, open_document),
         ("closeDocument", 0, close_document),
         ("shared", 1, shared),

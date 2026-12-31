@@ -145,6 +145,7 @@ struct Loaded {
     sprites: Arc<HashMap<Arc<str>, Arc<Document>>>,
     /// Font files by address, with the rule that asked for them.
     fonts: Vec<(FontFace, Arc<FontData>)>,
+    fonts_failed: HashSet<String>,
     font_set: Option<Arc<FontSet>>,
     requested: HashSet<Wanted>,
     /// Grows with every loaded resource, which makes older layouts outdated.
@@ -969,6 +970,41 @@ impl Page {
         l.version += 1;
     }
 
+    /// The file for the rules with this address; `None` if it is broken.
+    pub fn put_font(&self, source: &str, data: Option<Arc<FontData>>) {
+        let mut l = lock(&self.loaded);
+        l.requested.insert(Wanted::Font(source.into()));
+        let Some(data) = data else {
+            l.fonts_failed.insert(source.into());
+            return;
+        };
+        let rules = self.all_sheets().flat_map(|(s, _)| &s.fonts).filter(|f| f.sources[0] == *source);
+        l.fonts.extend(rules.map(|f| (f.clone(), data.clone())));
+        let fonts = l.fonts.iter().map(|(f, d)| WebFont { family: f.family.clone(), cut: f.cut, data: d.clone() });
+        let palettes = self.all_sheets().flat_map(|(s, _)| &s.palettes).cloned().collect();
+        l.font_set = Some(FontSet::new(fonts.collect(), palettes));
+        l.version += 1;
+    }
+
+    /// All rules for fonts, and how far each is: not wanted yet, on its way,
+    /// here, or broken.
+    pub fn font_faces(&self) -> Vec<(FontFace, &'static str)> {
+        let l = lock(&self.loaded);
+        let state = |f: &FontFace| {
+            let source = &f.sources[0];
+            if l.fonts_failed.contains(source) {
+                "error"
+            } else if l.fonts.iter().any(|(o, _)| o.sources[0] == *source) {
+                "loaded"
+            } else if l.requested.contains(&Wanted::Font(source.clone())) {
+                "loading"
+            } else {
+                "unloaded"
+            }
+        };
+        self.all_sheets().flat_map(|(s, _)| &s.fonts).map(|f| (f.clone(), state(f))).collect()
+    }
+
     pub fn fonts(&self) -> Option<Arc<FontSet>> {
         lock(&self.loaded).font_set.clone()
     }
@@ -1243,9 +1279,13 @@ impl Page {
             wanted.retain(|(w, url)| {
                 let what = if let Wanted::Font(_) = w { What::Font } else { What::Image };
                 let allowed = self.rules.allows(what, url);
-                if let (false, Wanted::Image(source)) = (allowed, w) {
-                    loaded.failed.insert(source.clone());
-                    loaded.version += 1;
+                match w {
+                    Wanted::Image(source) if !allowed => {
+                        loaded.failed.insert(source.clone());
+                        loaded.version += 1;
+                    }
+                    Wanted::Font(source) if !allowed => drop(loaded.fonts_failed.insert(source.clone())),
+                    _ => {}
                 }
                 allowed
             });
@@ -1271,15 +1311,7 @@ impl Page {
                 let build = |body, ()| FontData::new(body).ok_or_else(|| "ismeretlen betűformátum".to_string().into());
                 let result = self.site.fonts.get(url.as_str(), counters, fetch(Kind::Font), build);
                 self.site.loaded(&self.url, url, "css", start, got.get());
-                let Ok(data) = result else { return };
-                let rules = self.sheets.iter().flat_map(|(s, _)| &s.fonts).filter(|f| f.sources[0] == *source);
-                let mut l = lock(&self.loaded);
-                l.fonts.extend(rules.map(|f| (f.clone(), data.clone())));
-                let fonts =
-                    l.fonts.iter().map(|(f, d)| WebFont { family: f.family.clone(), cut: f.cut, data: d.clone() });
-                let palettes = self.sheets.iter().flat_map(|(s, _)| &s.palettes).cloned().collect();
-                l.font_set = Some(FontSet::new(fonts.collect(), palettes));
-                l.version += 1;
+                self.put_font(source, result.ok());
             } else if let Wanted::Image(source) = what {
                 let build = |body, ()| {
                     let body = crate::svg::with_letters(body, &engine.fonts);

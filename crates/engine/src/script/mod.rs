@@ -43,6 +43,7 @@ use crate::layout::{Area, Kept, Scrolls, image_source};
 use crate::motion::Animator;
 use crate::net::Flow;
 use crate::pads::Pad;
+use crate::text::FontData;
 use crate::page::{Engine, Navigation, Page, SheetSource, Sheets, View, Wanted, resolve};
 use crate::rules::What;
 use crate::select::Spot;
@@ -754,6 +755,8 @@ pub(crate) struct World {
     /// Pictures whose `load` event was sent, with their address.
     images: HashMap<NodeId, Arc<str>>,
     loading_images: usize,
+    /// Scripts want to know when fonts have come.
+    fonts_watched: bool,
     /// Pictures outside of the page, which scripts load ahead.
     loose_images: Vec<NodeId>,
     canvases: HashMap<NodeId, crate::canvas::Canvas>,
@@ -1021,6 +1024,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         requests: HashMap::default(),
         images: HashMap::default(),
         loading_images: 0,
+        fonts_watched: false,
         loose_images: Vec::new(),
         canvases: HashMap::default(),
         places: HashMap::default(),
@@ -1797,10 +1801,17 @@ impl World {
     fn load(&mut self, mut wanted: Vec<(Wanted, Url)>) {
         // Files that scripts have made are here already.
         wanted.retain(|(what, url)| {
-            let Wanted::Image(source) = what else { return true };
             if url.scheme() != "blob" {
                 return true;
             }
+            if let Wanted::Font(source) = what {
+                let file = self.file(url).filter(|_| self.page.rules.allows(What::Font, url)).map(|(_, bytes)| bytes);
+                self.page.put_font(source, file.and_then(FontData::new).map(Arc::new));
+                self.loading_images += 1;
+                let _ = self.inbox.send(Msg::Images);
+                return false;
+            }
+            let Wanted::Image(source) = what else { return true };
             let file = self.file(url).filter(|_| self.page.rules.allows(What::Image, url)).map(|(_, bytes)| bytes);
             self.page.put_image(source, file.and_then(ImageData::new));
             self.loading_images += 1;
@@ -2468,6 +2479,14 @@ fn receive(vm: &mut Vm, m: Msg) {
 
 /// Sends `load` or `error` to the pictures that are ready now.
 fn images_arrived(vm: &mut Vm) {
+    let w = world(vm);
+    if w.fonts_watched {
+        vm.enter(|vm| {
+            if let Err(e) = hook(vm, "fontsCame", &[]) {
+                report(vm, e);
+            }
+        });
+    }
     let w = world(vm);
     // Without a view, the first picture of the page is still shown, which was
     // made without all these.

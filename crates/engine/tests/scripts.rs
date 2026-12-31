@@ -1258,6 +1258,16 @@ fn canvas_elsewhere() {
 }
 
 #[test]
+fn members() {
+    compare("members");
+}
+
+#[test]
+fn inline_parts() {
+    compare("inline_parts");
+}
+
+#[test]
 fn jelly() {
     compare("jelly");
 }

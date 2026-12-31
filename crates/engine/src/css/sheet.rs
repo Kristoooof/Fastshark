@@ -139,6 +139,9 @@ pub struct Registered {
 pub struct FontFace {
     /// Lower case.
     pub family: Arc<str>,
+    /// As it was written, and `font-display`.
+    pub name: Arc<str>,
+    pub display: Arc<str>,
     pub cut: Cut,
     /// Characters the file is good for; empty means all.
     pub ranges: Vec<(u32, u32)>,
@@ -602,7 +605,8 @@ fn palette(name: &str, body: &str) -> Option<Palette> {
 }
 
 fn font_face(body: &str) -> Option<FontFace> {
-    let mut f = FontFace { family: "".into(), cut: Cut::PLAIN, ranges: Vec::new(), sources: Vec::new() };
+    let (family, name, display) = ("".into(), "".into(), "auto".into());
+    let mut f = FontFace { family, name, display, cut: Cut::PLAIN, ranges: Vec::new(), sources: Vec::new() };
     let mut pos = 0;
     while pos < body.len() {
         let end = scan_until(body, pos, b";");
@@ -617,7 +621,9 @@ fn font_face(body: &str) -> Option<FontFace> {
                     _ => words(&v).iter().filter_map(|c| c.ident()).collect::<Vec<_>>().join(" "),
                 };
                 f.family = name.to_lowercase().into();
+                f.name = name.as_str().into();
             }
+            "font-display" => f.display = value.trim().to_ascii_lowercase().into(),
             "font-weight" => {
                 let one = |c: &Cv| match c {
                     Cv::Number(n) => Some(n.clamp(1.0, 1000.0) as u16),

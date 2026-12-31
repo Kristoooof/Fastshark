@@ -1564,10 +1564,15 @@ impl<'a, 'b> Builder<'a, 'b> {
         };
         self.check_shape(at, site.shape, slow);
         let current = (site.holder != u32::MAX && site.slot != MISSING).then(|| self.vm.heap.get(Obj(site.holder)));
-        let mut quick = None;
+        let (mut quick, mut field) = (None, None);
         let getter = match current.and_then(|o| o.slots.get(site.slot as usize)) {
             Some(v @ Js::Accessor(Some(f), _)) if self.quick(f.obj()).is_some() => {
                 quick = self.quick(f.obj());
+                self.objects_used.push(f.obj());
+                Some(super::words::<Js, 2>(v)[0])
+            }
+            Some(v @ Js::Accessor(Some(f), _)) if self.field(f.obj(), site.shape).is_some() => {
+                field = self.field(f.obj(), site.shape);
                 self.objects_used.push(f.obj());
                 Some(super::words::<Js, 2>(v)[0])
             }
@@ -1597,6 +1602,25 @@ impl<'a, 'b> Builder<'a, 'b> {
         if let Some(want) = getter {
             let ok = self.b.ins().icmp_imm(IntCC::Equal, a, want as i64);
             self.or_else(ok, slow);
+            if let Some((slot, key)) = field {
+                // First the object that has it, then the value there.
+                let slots = self.slots_of(at);
+                let a = self.b.ins().load(I64, mem(), slots, slot * 16);
+                let tag = self.tag_of(a);
+                let ok = self.b.ins().icmp_imm(IntCC::Equal, tag, i64::from(l.obj));
+                self.or_else(ok, slow);
+                let inner = self.high(a);
+                let inner = self.b.ins().uextend(I64, inner);
+                let vm = self.b.use_var(self.vm_ptr);
+                let key = self.b.ins().iconst(I64, i64::from(key.number()));
+                let at = self.call(Helper::Place, &[vm, inner, key]);
+                self.or_else(at, slow);
+                let (a, b) = (self.b.ins().load(I64, mem(), at, 0), self.b.ins().load(I64, mem(), at, 8));
+                let tag = self.tag_of(a);
+                let ok = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThan, tag, 1);
+                self.or_else(ok, slow);
+                return (a, b);
+            }
             if let Some(q) = quick {
                 let vm = self.b.use_var(self.vm_ptr);
                 let o = self.b.ins().uextend(I64, o);
@@ -1771,6 +1795,13 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
     }
 
+    /// Where an object of this shape has what such a getter shows.
+    fn field(&self, f: Obj, shape: u32) -> Option<(i32, crate::value::Key)> {
+        let Kind::Native(n) = self.vm.heap.kind(f) else { return None };
+        let f = n.field.filter(|_| n.realm == self.vm.realm)?;
+        self.vm.heap.slot_in_shape(shape, f.0).map(|(i, _)| (i as i32, f.1))
+    }
+
     /// Whether a place is about a property with a function behind it, which is
     /// none that is known here.
     fn is_getter(&self, i: u32) -> bool {
@@ -1780,6 +1811,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         match holder.slots.get(site.slot as usize) {
             Some(Js::Accessor(Some(f), _)) => {
                 !matches!(self.vm.known.get(&f.obj()), Some(Known::TypedLen)) && self.quick(f.obj()).is_none()
+                    && self.field(f.obj(), site.shape).is_none()
             }
             _ => false,
         }

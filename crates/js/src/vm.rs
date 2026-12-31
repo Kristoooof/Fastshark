@@ -2000,7 +2000,24 @@ impl Vm {
     }
 
     /// Calls the function behind a property of `o`. Most of them are built in.
+    /// What a field shows, or null if that is no such object, or a function has
+    /// to be asked.
+    pub(crate) fn field_at(&mut self, o: Obj, f: Field) -> *const Value {
+        // SAFETY: what is in the heap stays there as long as nothing happens.
+        let Some(Value::Obj(inner)) = (unsafe { self.private_at(o, f.0).as_ref() }) else { return std::ptr::null() };
+        let at = self.private_at(*inner, f.1);
+        // SAFETY: as above.
+        if matches!(unsafe { at.as_ref() }, Some(Value::Accessor(..))) { std::ptr::null() } else { at }
+    }
+
     pub(crate) fn ask_function(&mut self, g: Obj, o: Obj) -> Res {
+        if let Kind::Native(n) = self.heap.kind(g)
+            && let Some(f) = n.field
+            // SAFETY: as in `field_at`.
+            && let Some(v) = unsafe { self.field_at(o, f).as_ref() }
+        {
+            return Ok(v.clone());
+        }
         let run = match self.heap.kind(g) {
             Kind::Native(n) if self.nested <= self.limits.native && n.realm == self.realm && !self.is_abroad(o) => {
                 if let Some(v) = n.quick.and_then(|q| q(self, o)) {

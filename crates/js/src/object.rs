@@ -18,9 +18,15 @@ pub type Native = fn(&mut Vm, Call) -> Res;
 /// the long one has to be taken.
 pub type Quick = fn(&mut Vm, Obj) -> Option<Value>;
 
+/// A getter that shows something an object keeps to itself: the property with
+/// the first name holds another object, and that has the value with the second.
+#[derive(Clone, Copy, Debug)]
+pub struct Field(pub Key, pub Key);
+
 pub struct NativeFunction {
     pub f: Native,
     pub quick: Option<Quick>,
+    pub field: Option<Field>,
     pub is_constructor: bool,
     /// The world it belongs to, see `Vm::in_realm`.
     pub realm: u32,

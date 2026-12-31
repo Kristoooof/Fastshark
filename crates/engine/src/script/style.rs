@@ -318,10 +318,47 @@ fn write(vm: &mut Vm, id: NodeId, name: &str, value: &str, important: bool) {
     }
 }
 
+/// What a shorthand says about one of its longhands.
+fn part_of(short: &str, value: &str, name: &str) -> Option<String> {
+    let words: Vec<&str> = value.split_ascii_whitespace().collect();
+    match (short, name) {
+        ("overflow", "overflow-x") => words.first().map(|w| w.to_string()),
+        ("overflow", "overflow-y") => words.last().map(|w| w.to_string()),
+        ("font", _) => {
+            let is_size = |w: &&str| {
+                w.starts_with(|c: char| c.is_ascii_digit() || c == '.') && !w.bytes().all(|b| b.is_ascii_digit())
+                    || matches!(*w, "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large")
+                    || matches!(*w, "xxx-large" | "smaller" | "larger" | "math")
+                    || ["calc(", "min(", "max(", "clamp(", "var("].iter().any(|f| w.starts_with(f))
+            };
+            let at = words.iter().position(|w| is_size(&w.split('/').next().unwrap_or_default()))?;
+            let (before, size) = (&words[..at], words[at]);
+            let (size, line) = size.split_once('/').unwrap_or((size, "normal"));
+            let one = |all: &dyn Fn(&str) -> bool| before.iter().find(|w| all(w)).map_or("normal", |w| w).to_string();
+            Some(match name {
+                "font-size" => size.into(),
+                "line-height" => line.into(),
+                "font-family" => value.split_once(words[at]).map(|v| v.1.trim().to_string())?,
+                "font-style" => one(&|w| matches!(w, "italic" | "oblique")),
+                "font-weight" => one(&|w| {
+                    matches!(w, "bold" | "bolder" | "lighter") || w.bytes().all(|b| b.is_ascii_digit())
+                }),
+                "font-variant" => one(&|w| w == "small-caps"),
+                "font-stretch" => one(&|w| w.ends_with("condensed") || w.ends_with("expanded")),
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn read(text: &str, name: &str) -> String {
     let all = entries(text);
     if let Some(e) = all.iter().find(|e| e.name == name) {
         return e.value.clone();
+    }
+    if let Some(v) = all.iter().find_map(|e| part_of(&e.name, &e.value, name)) {
+        return v;
     }
     // Taken out of the shorthand around it.
     let sides = ["top", "right", "bottom", "left"];

@@ -17,7 +17,7 @@ use std::rc::Rc;
 pub static LIST: HostClass = HostClass {
     name: "List",
     get: Some(|vm, o, key| vm.at_home(o, |vm| get(vm, o, key))),
-    set: None,
+    set: Some(|vm, o, key, v| vm.at_home(o, |vm| set(vm, o, key, v))),
     delete: None,
     keys: Some(|vm, o| vm.at_home(o, |vm| keys(vm, o))),
     list: Some(HostList {
@@ -237,6 +237,15 @@ fn keys(vm: &mut Vm, o: Obj) -> Vec<Key> {
     let at = place(vm, o);
     let n = world(vm).listed(at).len();
     (0..n).map(|i| vm.index_key(i)).collect()
+}
+
+/// Only the options of a field can be made more or fewer.
+fn set(vm: &mut Vm, o: Obj, key: Key, v: &Value) -> Res<bool> {
+    if key != fastshark_js::realm::k::LENGTH {
+        return Ok(false);
+    }
+    super::hook(vm, "listSized", &[Value::Obj(o), v.clone()])?;
+    Ok(true)
 }
 
 fn get(vm: &mut Vm, o: Obj, key: Key) -> Res<Option<Value>> {

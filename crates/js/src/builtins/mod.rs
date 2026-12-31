@@ -106,6 +106,16 @@ pub fn install(vm: &mut Vm) {
     });
 }
 
+fn show_field(vm: &mut Vm, c: Call) -> Res {
+    let Kind::Native(f) = vm.heap.kind(c.callee) else { return Ok(Value::Undefined) };
+    let Some(Field(place, key)) = f.field else { return Ok(Value::Undefined) };
+    let inner = vm.this(c).as_obj().and_then(|o| vm.heap.find(o, place)).and_then(|s| s.value.as_obj());
+    match inner {
+        Some(o) => vm.get(o, key),
+        None => Err(vm.type_error("Illegal invocation")),
+    }
+}
+
 impl Vm {
     pub fn native(&mut self, name: &str, length: u32, f: Native) -> Obj {
         self.native_with(name, length, f, Vec::new())
@@ -153,6 +163,18 @@ impl Vm {
     pub fn getter(&mut self, o: Obj, name: &str, get: Native) {
         let key = self.heap.key(name);
         self.accessor(o, key, name, get, None);
+    }
+
+    /// A getter for something that objects of a class keep to themselves, see
+    /// [`Field`].
+    pub fn field(&mut self, o: Obj, place: Key, name: &str, inner: &str) {
+        let (key, inner) = (self.heap.key(name), self.heap.key(inner));
+        self.heap.atoms.pin(inner);
+        let g = self.native(&format!("get {name}"), 0, show_field);
+        if let Kind::Native(n) = self.heap.kind_mut(g) {
+            n.field = Some(Field(place, inner));
+        }
+        self.heap.put(o, key, Value::accessor(Some(g), None), Flags::CONFIGURABLE.set(Flags::ENUMERABLE, true));
     }
 
     /// Gives the getter that is there already a short way.

@@ -11,6 +11,7 @@ pub fn install(vm: &mut Vm) {
     *vm.heap.kind_mut(p) = Kind::Native(Box::new(NativeFunction {
         f: nothing,
         quick: None,
+        field: None,
         is_constructor: false,
         realm: vm.realm,
         data: Vec::new(),
