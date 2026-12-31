@@ -3,11 +3,13 @@
 
 use super::codec::{AudioDecoder, Picture};
 use super::hard::Decoder;
+use super::locks::Keys;
 use super::sound::{Mixer, Resampler, Stretcher, Voice};
 use super::track::{TrackBuffer, common};
 use super::{Broken, Part, Reader, Sample};
 
 use crate::image::ImageData;
+use bytes::Bytes;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -41,6 +43,10 @@ pub enum Event {
     /// The file on the net has arrived a bit more, or completely.
     Loaded(bool),
     Duration,
+    /// The film says something about keys, see `take_notes`.
+    Locked,
+    /// It cannot go on without a key.
+    NeedsKey,
 }
 
 /// What the controls over a film show, all times in seconds.
@@ -184,6 +190,11 @@ struct State {
     shown: u64,
     dropped: u64,
     pool: Vec<Picture>,
+    keys: Arc<Keys>,
+    /// What the film said about keys.
+    notes: Vec<(&'static str, Bytes)>,
+    /// Pictures and sound wait for a key.
+    thirsty: (bool, bool),
     quit: bool,
     next_feed: u64,
 }
@@ -338,8 +349,10 @@ impl Shared {
         let first = !has_video || !s.visible || s.on_page.is_some() || s.video_done && s.frames.is_empty();
         let ears = !has_audio || s.audio_done || self.voice.waiting() > 0;
         let primed = first && ears;
+        let dry = s.thirsty.0 && s.frames.len() < 2 || s.thirsty.1 && self.voice.waiting() == 0;
         let ready = match end {
             None => 1,
+            Some(_) if dry => 1 + u8::from(primed),
             Some(_) if !primed && s.seeking => 1,
             Some(e) if e == i64::MAX || e - now >= ENOUGH || s.duration.is_some_and(|d| e + 50_000 >= d) => 4,
             Some(e) if e - now >= if s.ready >= 3 && !s.stalled { SHORT } else { RESUME } => 3,
@@ -361,6 +374,7 @@ impl Shared {
         }
         let is_short = match end {
             None => true,
+            Some(_) if dry => true,
             Some(e) => e != i64::MAX && e - now < if s.stalled { RESUME } else { SHORT },
         };
         if is_short != s.stalled && !s.seeking && !s.ended {
@@ -379,7 +393,15 @@ impl Shared {
                 return;
             }
             self.judge(&mut s);
+            let was = s.thirsty;
             let job = w.plan(&self, &mut s);
+            if s.thirsty != was {
+                if s.thirsty != (false, false) && was == (false, false) {
+                    (self.tell)(Event::NeedsKey);
+                }
+                self.judge(&mut s);
+            }
+            let keys = s.keys.clone();
             match job {
                 Job::Rest => {
                     if s.paused {
@@ -388,7 +410,8 @@ impl Shared {
                     let wait = Duration::from_millis(if s.running() { 40 } else { 250 });
                     drop(self.wake.wait_timeout(s, wait).unwrap_or_else(PoisonError::into_inner));
                 }
-                Job::Video(sample, info, from) => {
+                Job::Video(mut sample, info, from) => {
+                    unlock(&mut sample, &keys);
                     let pool = std::mem::take(&mut s.pool);
                     drop(s);
                     w.video(&self, sample, info, from, pool);
@@ -397,8 +420,9 @@ impl Shared {
                     drop(s);
                     w.finish(&self, from);
                 }
-                Job::Audio(sample, info, from) => {
+                Job::Audio(mut sample, info, from) => {
                     drop(s);
+                    unlock(&mut sample, &keys);
                     w.audio(&self, sample, info, from);
                 }
             }
@@ -464,6 +488,12 @@ impl Shared {
     }
 }
 
+/// Without the right key it stays as it is, and decoders see that it is broken.
+fn unlock(s: &mut Sample, keys: &Keys) {
+    let Some(l) = s.lock.take() else { return };
+    s.data = keys.get(&l.key).and_then(|k| l.open(k, &s.data)).unwrap_or_default();
+}
+
 enum Job {
     Rest,
     /// A sample, what its decoder needs if it is another one, and the time
@@ -518,10 +548,13 @@ impl Work {
             return Job::Rest;
         }
         let finished = s.finished;
+        let keys = s.keys.clone();
+        let is_shut = |x: &Sample| x.lock.as_ref().is_some_and(|l| !keys.contains_key(&l.key));
         let ahead = p.voice.waiting() as f64 * 1e6 / f64::from(p.voice.rate()) * s.speed;
         if (ahead as i64) < SOUND {
             let started = self.audio_at;
             let mut job = None;
+            let mut shut = false;
             if let Some(t) = s.audio() {
                 let found = match started {
                     Some((dts, _)) => t.at_or_after(dts).map(|(k, x)| (k, x.clone())),
@@ -529,7 +562,9 @@ impl Work {
                     None => t.at_or_after(now - 40_000).map(|(k, x)| (k, x.clone())),
                 };
                 let from = started.map_or(now, |a| a.1);
+                shut = found.as_ref().is_some_and(|f| is_shut(&f.1));
                 match found {
+                    Some((_, x)) if shut => drop(x),
                     Some((k, x)) if x.pts <= from + 200_000 => {
                         self.audio_at = Some((k + 1, x.pts + x.duration));
                         let info = self.audio.as_ref().is_none_or(|d| d.0 != x.track);
@@ -541,6 +576,7 @@ impl Work {
                     }
                 }
             }
+            s.thirsty.1 = shut;
             if let Some(j) = job {
                 s.audio_done = false;
                 return j;
@@ -550,6 +586,7 @@ impl Work {
         if s.visible && s.frames.len() < PICTURES {
             let at = self.video_at;
             let (mut job, mut again, mut is_over, mut left_out) = (None, false, false, 0);
+            let mut shut = false;
             if let Some(t) = s.video() {
                 let mut at = at;
                 if at.is_none() {
@@ -576,9 +613,11 @@ impl Work {
                     self.video_at = at;
                 }
                 let found = at.and_then(|(dts, from)| t.at_or_after(dts).map(|(k, x)| (k, from, x.clone())));
+                shut = found.as_ref().is_some_and(|f| is_shut(&f.2));
                 match found {
                     // A hole: wait until it is filled.
                     Some((_, from, x)) if x.dts > from.max(now) + 1_500_000 => {}
+                    Some(_) if shut => {}
                     // It has to begin again at a key.
                     Some(_) if self.is_drained => again = true,
                     Some((k, from, x)) => {
@@ -593,6 +632,7 @@ impl Work {
                     }
                 }
             }
+            s.thirsty.0 = shut;
             // Pages want to know, as they may choose a smaller film.
             s.dropped += left_out as u64;
             if again {
@@ -766,6 +806,9 @@ impl Player {
             shown: 0,
             dropped: 0,
             pool: Vec::new(),
+            keys: Arc::default(),
+            notes: Vec::new(),
+            thirsty: (false, false),
             quit: false,
             next_feed: 1,
         };
@@ -859,6 +902,18 @@ impl Player {
             s.sure = i64::MIN;
             self.0.wake.notify_all();
         }
+    }
+
+    /// Opens what is locked with these keys. Has to be called again when there
+    /// are others.
+    pub fn set_keys(&self, keys: Arc<Keys>) {
+        lock(&self.0.state).keys = keys;
+        self.0.wake.notify_all();
+    }
+
+    /// What the film said about its keys since the last time.
+    pub fn take_notes(&self) -> Vec<(&'static str, Bytes)> {
+        std::mem::take(&mut lock(&self.0.state).notes)
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -1131,9 +1186,10 @@ fn append(shared: &Arc<Shared>, id: u64, bytes: &[u8]) -> Result<(), Refusal> {
 
 /// Puts what a reader found where it belongs.
 fn take_in(shared: &Arc<Shared>, s: &mut State, id: u64, parts: Vec<Part>) {
-    let mut length = None;
+    let (mut length, mut notes) = (None, Vec::new());
     let mut first = false;
     let was = (s.video().is_some(), s.audio().is_some());
+    let (now, keys, mut shut) = (shared.now(s), s.keys.clone(), s.thirsty);
     let Some(f) = s.feed(id) else { return };
     for p in parts {
         match p {
@@ -1158,6 +1214,11 @@ fn take_in(shared: &Arc<Shared>, s: &mut State, id: u64, parts: Vec<Part>) {
                 }
                 f.video.iter_mut().chain(&mut f.audio).for_each(TrackBuffer::new_group);
             }
+            Part::Locked(kind, about) => {
+                if notes.len() < 64 {
+                    notes.push((kind, about));
+                }
+            }
             Part::Sample(mut x) => {
                 let Some((_, is_video, number)) = f.tracks.iter().find(|t| t.0 == x.track).copied() else { continue };
                 x.track = number;
@@ -1171,6 +1232,13 @@ fn take_in(shared: &Arc<Shared>, s: &mut State, id: u64, parts: Vec<Part>) {
                 if x.pts < f.window.0 && x.pts + x.duration <= f.window.0 || x.pts >= f.window.1 {
                     continue;
                 }
+                // It would come next, but nobody can open it.
+                if x.pts <= now
+                    && now < x.pts + x.duration
+                    && x.lock.as_ref().is_some_and(|l| !keys.contains_key(&l.key))
+                {
+                    if is_video { shut.0 = true } else { shut.1 = true }
+                }
                 if let Some(t) = if is_video { &mut f.video } else { &mut f.audio } {
                     t.insert(x);
                 }
@@ -1178,6 +1246,11 @@ fn take_in(shared: &Arc<Shared>, s: &mut State, id: u64, parts: Vec<Part>) {
         }
     }
     let size = f.video.as_ref().and_then(|v| v.infos.last()).map(|i| i.shown);
+    let has_notes = !notes.is_empty();
+    let is_new = s.thirsty == (false, false) && shut != s.thirsty;
+    s.thirsty = shut;
+    s.notes.append(&mut notes);
+    s.notes.truncate(64);
     if first && s.duration.is_none() && length.is_some() {
         s.duration = length;
         (shared.tell)(Event::Duration);
@@ -1201,6 +1274,12 @@ fn take_in(shared: &Arc<Shared>, s: &mut State, id: u64, parts: Vec<Part>) {
         s.ready = 1;
         (shared.tell)(Event::Ready(1));
         Player::work(shared);
+    }
+    if has_notes {
+        (shared.tell)(Event::Locked);
+    }
+    if is_new {
+        (shared.tell)(Event::NeedsKey);
     }
     shared.wake.notify_all();
 }

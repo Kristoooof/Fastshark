@@ -12,6 +12,7 @@ pub mod graph;
 pub mod h265;
 pub mod hard;
 pub mod hdr;
+pub mod locks;
 pub mod mp4;
 pub mod music;
 pub mod player;
@@ -21,6 +22,8 @@ pub mod track;
 pub mod webm;
 
 use bytes::Bytes;
+use locks::Lock;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Codec {
@@ -79,6 +82,8 @@ pub struct Sample {
     /// Can be decoded without those before it.
     pub key: bool,
     pub data: Bytes,
+    /// Needs a key first.
+    pub lock: Option<Arc<Lock>>,
 }
 
 /// What comes out of a file while it is read.
@@ -90,6 +95,9 @@ pub enum Part {
         duration: Option<i64>,
     },
     Sample(Sample),
+    /// Something is locked. For the page: which kind of note that is, and what
+    /// the file says about the keys.
+    Locked(&'static str, Bytes),
 }
 
 /// The bytes make no sense, or nothing here can play them.

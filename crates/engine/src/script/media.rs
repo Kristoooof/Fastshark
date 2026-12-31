@@ -1,7 +1,7 @@
 //! `<video>` and `<audio>` as scripts see them. The prelude has the rules and
 //! the events; playing is up to [`crate::media`].
 
-use super::host::bytes_of;
+use super::host::{buffer, bytes_of};
 use super::nodes::{arg_text, node_of, text_value};
 use super::{Msg, Output, World, world};
 use crate::dom::NodeId;
@@ -10,16 +10,18 @@ use crate::media::draw::draw;
 use crate::media::encode::Planes;
 use crate::media::file::{self, Piece};
 use crate::media::graph::Tap;
+use crate::media::locks::Keys;
 use crate::media::player::{Bar, Event, Line, Player, Refusal, Said, Snapshot, Surface};
 use crate::media::{Codec, Colors, hard};
 use crate::paint::Rect;
 use crate::rules::What;
 use crate::state::Drawing;
 
+use fastshark_js::code::Code;
 use fastshark_js::object::{Native, Res};
 use fastshark_js::value::Value;
 use fastshark_js::vm::{Call, Vm};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -214,6 +216,8 @@ pub fn happened(vm: &mut Vm, id: NodeId, number: u64, e: Event) {
         Event::Failed => ("failed", vec![]),
         Event::Loaded(all) => ("loaded", vec![Value::Bool(all)]),
         Event::Duration => ("duration", vec![]),
+        Event::Locked => ("locked", vec![]),
+        Event::NeedsKey => ("thirsty", vec![]),
     };
     vm.enter(|vm| {
         let node = super::nodes::wrap(vm, id);
@@ -660,7 +664,38 @@ fn active(vm: &mut Vm, _: Call) -> Res {
     Ok(Value::Bool(world(vm).active))
 }
 
+fn keys_kit(vm: &mut Vm, _: Call) -> Res {
+    static CODE: OnceLock<Option<Arc<Code>>> = OnceLock::new();
+    super::host::kit(vm, "keys", include_str!("keys.js"), &CODE)
+}
+
+/// `(element, [name, key, …])`: opens what is locked with them.
+fn film_keys(vm: &mut Vm, c: Call) -> Res {
+    let list = vm.arg(c, 1);
+    let all: Vec<Vec<u8>> = vm.array_items(&list).iter().filter_map(|v| bytes_of(vm, v)).collect();
+    let pairs = all.as_chunks::<2>().0.iter();
+    let keys: Keys = pairs.filter_map(|[name, key]| Some((name.clone(), key[..].try_into().ok()?))).collect();
+    film(vm, c, |p| p.set_keys(Arc::new(keys)));
+    NOTHING
+}
+
+/// `(element)`: what the film says about its keys, each with its kind.
+fn film_notes(vm: &mut Vm, c: Call) -> Res {
+    let notes = film(vm, c, Player::take_notes).unwrap_or_default();
+    let foreign = node_of(vm, &vm.arg(c, 0)).and_then(|id| world(vm).films.get(&id)).is_some_and(|f| f.foreign);
+    let mut all = Vec::new();
+    for (kind, about) in notes {
+        // Films of others say nothing about themselves.
+        let (kind, about) = if foreign { ("", Value::Null) } else { (kind, buffer(vm, about.to_vec())) };
+        all.push(Value::Obj(vm.new_array(vec![text_value(kind), about])));
+    }
+    Ok(Value::Obj(vm.new_array(all)))
+}
+
 pub const NATIVES: &[(&str, u32, Native)] = &[
+    ("keysKit", 0, keys_kit),
+    ("filmKeys", 2, film_keys),
+    ("filmNotes", 1, film_notes),
     ("newFilm", 1, new),
     ("filmLive", 7, live),
     ("endFilm", 1, end),

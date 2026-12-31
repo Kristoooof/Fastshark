@@ -1,7 +1,9 @@
 //! WebM, the part of Matroska that pages use.
 
+use super::locks::{Lock, Scheme};
 use super::{Broken, Codec, Colors, Part, Sample, Track};
 use bytes::{Bytes, BytesMut};
+use std::sync::Arc;
 
 const MAX_ELEMENT: u64 = 64 << 20;
 
@@ -37,6 +39,10 @@ mod id {
     pub const BLOCK: u32 = 0xA1;
     pub const BLOCK_DURATION: u32 = 0x9B;
     pub const REFERENCE: u32 = 0xFB;
+    pub const ENCODINGS: u32 = 0x6D80;
+    pub const ENCODING: u32 = 0x6240;
+    pub const ENCRYPTION: u32 = 0x5035;
+    pub const KEY: u32 = 0x47E2;
 }
 
 /// A number of variable length. With `whole` its length bits belong to it.
@@ -100,6 +106,8 @@ struct Info {
     usual: i64,
     /// Waits until the time of the next one is known.
     held: Option<Sample>,
+    /// The name of the key, if it is locked.
+    key: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -211,7 +219,7 @@ impl Reader {
     }
 
     fn beginning(&mut self, b: &[u8], out: &mut Vec<Part>) -> Result<(), Broken> {
-        let mut tracks = Vec::new();
+        let (mut tracks, mut locked) = (Vec::new(), Vec::new());
         self.tracks.clear();
         for (_, b) in children(b).filter(|(id, _)| *id == id::ENTRY) {
             let find = |b: &'_ [u8], id: u32| children(b).find(|(i, _)| *i == id).map(|(_, b)| b.to_vec());
@@ -247,7 +255,12 @@ impl Reader {
                 size = (rate as u32, side(number(&a, id::CHANNELS)).max(1));
             }
             let usual = number(b, id::USUAL_DURATION).map_or(0, |n| (n / 1000).min(10_000_000) as i64);
-            self.tracks.push(Info { id, codec, usual, held: None });
+            let key = [id::ENCODINGS, id::ENCODING, id::ENCRYPTION, id::KEY];
+            let key = key.into_iter().try_fold(b.to_vec(), |b, id| find(&b, id));
+            if let Some(k) = &key {
+                locked.push(Part::Locked("webm", k.clone().into()));
+            }
+            self.tracks.push(Info { id, codec, usual, held: None, key });
             let mut setup: Bytes = find(b, id::PRIVATE).unwrap_or_default().into();
             // Only the part that describes the sound or the pictures.
             match codec {
@@ -263,6 +276,7 @@ impl Reader {
         let duration = self.duration.filter(|d| *d > 0.0 && *d < 1e15);
         let duration = duration.map(|d| (d * self.scale.max(1) as f64 / 1000.0) as i64);
         out.push(Part::Start { tracks, duration });
+        out.append(&mut locked);
         Ok(())
     }
 
@@ -329,9 +343,13 @@ impl Reader {
         let key = !t.codec.is_video() || key.unwrap_or(flags & 0x80 != 0);
         let count = pieces.len() as i64;
         let mut time = time;
-        for data in pieces {
+        for mut data in pieces {
+            let lock = match &t.key {
+                Some(k) => lock(k, &mut data)?.map(Arc::new),
+                None => None,
+            };
             let own = match t.codec {
-                Codec::Opus => opus_duration(&data),
+                Codec::Opus if lock.is_none() => opus_duration(&data),
                 _ => duration.map(|d| d / count),
             };
             if let Some(mut old) = t.held.take() {
@@ -342,7 +360,7 @@ impl Reader {
                 }
                 out.push(Part::Sample(old));
             }
-            let s = Sample { track, dts: time, pts: time, duration: own.unwrap_or(t.usual).max(1), key, data };
+            let s = Sample { track, dts: time, pts: time, duration: own.unwrap_or(t.usual).max(1), key, data, lock };
             time += s.duration;
             // Only those that do not know how long they last have to wait.
             if own.is_some() { out.push(Part::Sample(s)) } else { t.held = Some(s) }
@@ -360,6 +378,36 @@ impl Reader {
             }
         }
     }
+}
+
+/// Before the bytes of a sample it says how it is locked, if it is.
+fn lock(key: &[u8], data: &mut Bytes) -> Result<Option<Lock>, Broken> {
+    let mut take = |n: usize| if n <= data.len() { Ok(data.split_to(n)) } else { Err(Broken) };
+    let signs = take(1)?[0];
+    if signs & 1 == 0 {
+        return Ok(None);
+    }
+    let mut iv = [0; 16];
+    iv[..8].copy_from_slice(&take(8)?);
+    let mut parts = Vec::new();
+    if signs & 2 != 0 {
+        // The places where it changes, first from open to locked.
+        let n = usize::from(take(1)?[0]);
+        let places = take(n * 4)?;
+        let mut all: Vec<u32> = places.as_chunks::<4>().0.iter().map(|c| u32::from_be_bytes(*c)).collect();
+        all.push(u32::try_from(data.len()).map_err(|_| Broken)?);
+        let mut last = 0;
+        for two in all.chunks(2) {
+            let mut size = |to: u32| {
+                let n = to.checked_sub(last).ok_or(Broken);
+                last = to;
+                n
+            };
+            let open = size(two[0])?;
+            parts.push((open, two.get(1).map_or(Ok(0), |to| size(*to))?));
+        }
+    }
+    Ok(Some(Lock { key: key.to_vec(), scheme: Scheme::default(), iv, parts }))
 }
 
 /// How long a packet of Opus lasts, from its first two bytes.

@@ -235,7 +235,7 @@ impl<'a> File<'a> {
             colors: colors.unwrap_or_default(),
         };
         let data = self.data(i)?.into();
-        let s = Sample { track: 0, dts: 0, pts: 0, duration: 0, key: true, data };
+        let s = Sample { track: 0, dts: 0, pts: 0, duration: 0, key: true, data, lock: None };
         VideoDecoder::new(&t)?.decode(&s)?.ok_or(Broken)
     }
 

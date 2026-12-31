@@ -214,7 +214,7 @@ fn own(kind: Codec, clip: &[u8]) -> Option<Vec<(i64, Picture)>> {
     let (setup, colors, size) = Default::default();
     let mut d = VideoDecoder::new(&Track { id: 0, codec: kind, setup, size, shown: size, colors }).ok()?;
     for (pts, s) in samples(clip) {
-        let s = Sample { track: 0, dts: pts, pts, duration: 0, key: pts == 0, data: s.to_vec().into() };
+        let s = Sample { track: 0, dts: pts, pts, duration: 0, key: pts == 0, data: s.to_vec().into(), lock: None };
         out.extend(d.decode(&s).ok()?.map(|p| (pts, p)));
     }
     Some(out)

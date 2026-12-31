@@ -115,7 +115,7 @@ impl Ear {
             if (1..=u64::from(RATE) / 8).contains(&gap) {
                 self.conceal(gap as usize, &data);
             }
-            let s = Sample { track: 1, dts: 0, pts: 0, duration: 0, key: true, data: data.to_vec().into() };
+            let s = Sample { track: 1, dts: 0, pts: 0, duration: 0, key: true, data: data.to_vec().into(), lock: None };
             let sound = self.decoder.decode(&s).map(|s| s.samples).unwrap_or_default();
             self.next = frame.saturating_add(sound.len() as u64);
             if sound.is_empty() {

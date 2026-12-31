@@ -787,7 +787,15 @@ pub fn is_well_made(kind: Codec, packets: &[(i64, Vec<u8>)], size: (u32, u32), c
             d = fastshark_engine::media::codec::VideoDecoder::new(&t).ok();
         }
         let (pts, key) = (*pts, seen.is_empty());
-        let s = fastshark_engine::media::Sample { track: 0, dts: pts, pts, duration: 0, key, data: data.into() };
+        let s = fastshark_engine::media::Sample {
+            track: 0,
+            dts: pts,
+            pts,
+            duration: 0,
+            key,
+            data: data.into(),
+            lock: None,
+        };
         let p = d.as_mut().ok_or("a kódolt film eleje hiányzik")?.decode(&s);
         seen.extend(p.map_err(|_| "a kódolt film hibás")?.map(|p| (pts, p)));
     }
@@ -1092,6 +1100,7 @@ impl Backend for Own {
             duration: 0,
             key: false,
             data: data.to_vec().into(),
+            lock: None,
         };
         if let Some(p) = self.0.decode(&s).map_err(|_| "hiba")? {
             let planes = p.planes.each_ref().map(|p| &p[..]);

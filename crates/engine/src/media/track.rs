@@ -129,6 +129,9 @@ impl TrackBuffer {
 
     /// Whether no other picture needs this one, so that it can be left out.
     pub fn is_spare(&self, s: &Sample) -> bool {
+        if s.lock.is_some() {
+            return false;
+        }
         let info = self.infos.get(s.track as usize).filter(|t| t.codec == Codec::H264);
         let Some(size) = info.and_then(|t| t.setup.get(4)).map(|b| usize::from(b & 3) + 1) else { return false };
         let (mut rest, mut seen) = (&s.data[..], false);
@@ -245,6 +248,7 @@ mod tests {
                 duration: 100_000,
                 key: i % 10 == 0,
                 data: vec![mark; 10].into(),
+                lock: None,
             });
         }
     }
@@ -269,7 +273,7 @@ mod tests {
         t.infos[0].setup = vec![1, 77, 0, 31, 0xFF].into();
         let spare = |data: &[u8]| {
             let data = data.to_vec().into();
-            t.is_spare(&Sample { track: 0, dts: 0, pts: 0, duration: 1, key: false, data })
+            t.is_spare(&Sample { track: 0, dts: 0, pts: 0, duration: 1, key: false, data, lock: None })
         };
         assert!(spare(&[0, 0, 0, 2, 0x06, 9, 0, 0, 0, 2, 0x01, 9]));
         assert!(!spare(&[0, 0, 0, 2, 0x01, 9, 0, 0, 0, 2, 0x41, 9]));

@@ -524,6 +524,7 @@ impl Reader {
             duration: at(from + samples) - pts,
             key: true,
             data,
+            lock: None,
         }));
     }
 

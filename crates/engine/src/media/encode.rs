@@ -208,7 +208,7 @@ mod tests {
     }
 
     fn sample(p: Packet) -> Sample {
-        Sample { track: 1, dts: p.pts, pts: p.pts, duration: 0, key: p.key, data: p.data.into() }
+        Sample { track: 1, dts: p.pts, pts: p.pts, duration: 0, key: p.key, data: p.data.into(), lock: None }
     }
 
     /// What was put in comes out again, nearly.

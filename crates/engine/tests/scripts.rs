@@ -1263,6 +1263,11 @@ fn web_transport() {
 }
 
 #[test]
+fn clear_key() {
+    compare("clear_key");
+}
+
+#[test]
 fn own_objects() {
     compare("own_objects");
 }

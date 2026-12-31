@@ -280,7 +280,7 @@ fn view(codec: Codec, jobs: &Receiver<Coded>, waiting: &AtomicUsize, tell: &dyn 
         }
         let got = decoder.as_mut().map(|d| {
             let data = if codec == Codec::H264 { with_lengths(&c.data) } else { c.data.to_vec() };
-            d.decode(&Sample { track: 1, dts: 0, pts: 0, duration: 0, key: c.key, data: data.into() })
+            d.decode(&Sample { track: 1, dts: 0, pts: 0, duration: 0, key: c.key, data: data.into(), lock: None })
         });
         match got {
             Some(Ok(None)) => {}

@@ -538,6 +538,7 @@ mod tests {
         let (mut tracks, mut samples, mut length) = (Vec::new(), Vec::new(), None);
         for p in out {
             match p {
+                Part::Locked(..) => {}
                 Part::Start { tracks: t, duration } => (tracks, length) = (t, duration),
                 Part::Sample(s) => samples.push(s),
             }
@@ -673,6 +674,7 @@ mod tests {
                 let mut ears: Vec<(u64, AudioDecoder)> = Vec::new();
                 for p in out.into_iter().take(40) {
                     match p {
+                        Part::Locked(..) => {}
                         Part::Start { tracks, .. } => {
                             for t in tracks {
                                 decoders.extend(Decoder::new(&t, false).ok().map(|d| (t.id, d)));

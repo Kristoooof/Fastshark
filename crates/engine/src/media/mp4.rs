@@ -1,8 +1,10 @@
 //! MP4, whole or in fragments.
 
+use super::locks::{Lock, Scheme};
 use super::{Broken, Codec, Colors, Part, Sample, Track, micros};
 use bytes::{Bytes, BytesMut};
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// Boxes other than the pictures themselves are never this large.
 const MAX_BOX: u64 = 64 << 20;
@@ -84,6 +86,22 @@ struct Info {
     flags: u32,
     /// Where the next fragment begins if it does not say so.
     next: i64,
+    /// How samples of each description are locked, and the usual description.
+    locks: Vec<Option<Tenc>>,
+    entry: u32,
+    /// Other rules for some of them.
+    groups: Vec<Option<Tenc>>,
+}
+
+/// How a track is locked.
+#[derive(Clone, Debug, PartialEq)]
+struct Tenc {
+    scheme: Scheme,
+    key: Vec<u8>,
+    /// Bytes that each sample has for itself.
+    own: usize,
+    /// The same for all.
+    same: Option<[u8; 16]>,
 }
 
 /// Where a sample lies in the file.
@@ -96,6 +114,7 @@ pub struct Place {
     pub pts: i64,
     pub duration: i64,
     pub key: bool,
+    pub lock: Option<Arc<Lock>>,
 }
 
 #[derive(Default)]
@@ -184,7 +203,7 @@ impl Reader {
                         self.beginning(inside, out)?;
                     } else {
                         self.fragment = start;
-                        self.fragment(inside)?;
+                        self.fragment(inside, &whole, out)?;
                     }
                 }
                 _ if size == 0 => return Ok(()),
@@ -267,6 +286,12 @@ impl Reader {
             let length = b.long(v)?;
             let table = t.path(&[b"mdia", b"minf", b"stbl"]).ok_or(Broken)?;
             let track = table.find(b"stsd").and_then(|b| entry(b, id).ok().flatten());
+            let locks = table.find(b"stsd").map(locks).unwrap_or_default();
+            // Nothing says how each sample is locked.
+            let track = track.filter(|_| {
+                let is_open = |l: &Option<Tenc>| l.as_ref().is_none_or(|l| l.same.is_some());
+                locks.iter().all(is_open) || moov.find(b"mvex").is_some()
+            });
             let mut info = Info {
                 id,
                 scale: own_scale,
@@ -276,11 +301,14 @@ impl Reader {
                 size: 0,
                 flags: 0,
                 next: 0,
+                locks,
+                entry: 1,
+                groups: groups(table),
             };
             for (_, mut b) in moov.find(b"mvex").into_iter().flat_map(Bits::boxes).filter(|(n, _)| n == b"trex") {
                 b.version()?;
                 if b.u32()? == id {
-                    b.u32()?;
+                    info.entry = b.u32()?;
                     (info.duration, info.size, info.flags) = (b.u32()?, b.u32()?, b.u32()?);
                 }
             }
@@ -302,10 +330,12 @@ impl Reader {
         all.sort_by_key(|p| p.at);
         self.waiting = all.into();
         out.push(Part::Start { tracks, duration });
+        about_keys(moov, out);
         Ok(())
     }
 
-    fn fragment(&mut self, moof: Bits) -> Result<(), Broken> {
+    fn fragment(&mut self, moof: Bits, whole: &[u8], out: &mut Vec<Part>) -> Result<(), Broken> {
+        about_keys(moof, out);
         let mut new: Vec<Place> = Vec::new();
         for (_, traf) in moof.boxes().filter(|(n, _)| n == b"traf") {
             let mut b = traf.find(b"tfhd").ok_or(Broken)?;
@@ -313,9 +343,7 @@ impl Reader {
             let id = b.u32()?;
             let Some(info) = self.tracks.iter_mut().find(|t| t.id == id) else { continue };
             let base = if flags & 1 != 0 { b.u64()? } else { self.fragment };
-            if flags & 2 != 0 {
-                b.u32()?;
-            }
+            let entry = if flags & 2 != 0 { b.u32()? } else { info.entry };
             let duration = if flags & 8 != 0 { b.u32()? } else { info.duration };
             let size = if flags & 0x10 != 0 { b.u32()? } else { info.size };
             let usual = if flags & 0x20 != 0 { b.u32()? } else { info.flags };
@@ -326,6 +354,9 @@ impl Reader {
                 }
                 None => info.next,
             };
+            let usual_lock = info.locks.get((entry as usize).wrapping_sub(1)).or(info.locks.first()).cloned().flatten();
+            let ahead = base.checked_sub(self.fragment).and_then(|n| usize::try_from(n).ok());
+            let mut locks = Locks::new(usual_lock, &info.groups, traf, whole, ahead);
             let mut at = base;
             for (_, mut b) in traf.boxes().filter(|(n, _)| n == b"trun") {
                 let (version, flags) = b.version()?;
@@ -347,8 +378,10 @@ impl Reader {
                         (true, 0) => b.u32()?.into(),
                         (true, _) => i64::from(b.u32()? as i32),
                     };
+                    let lock = locks.next()?;
                     if info.known {
                         new.push(Place {
+                            lock,
                             track: id,
                             at,
                             size,
@@ -376,8 +409,8 @@ impl Reader {
 
 impl Place {
     pub fn with(self, data: Bytes) -> Sample {
-        let Place { track, dts, pts, duration, key, .. } = self;
-        Sample { track: track.into(), dts, pts, duration, key, data }
+        let Place { track, dts, pts, duration, key, lock, .. } = self;
+        Sample { track: track.into(), dts, pts, duration, key, data, lock }
     }
 }
 
@@ -397,11 +430,231 @@ fn edit(mut b: Bits, movie: u32, own: u32) -> Result<i64, Broken> {
     Ok(wait)
 }
 
+/// What the file says to those who have the keys.
+fn about_keys(b: Bits, out: &mut Vec<Part>) {
+    let mut all = Vec::new();
+    for (_, b) in b.boxes().filter(|(n, _)| n == b"pssh") {
+        all.extend((b.0.len() as u32 + 8).to_be_bytes());
+        all.extend(b"pssh");
+        all.extend(b.0);
+    }
+    if !all.is_empty() {
+        out.push(Part::Locked("cenc", all.into()));
+    }
+}
+
+/// Where the locks are described in the description of a track.
+fn inside(name: [u8; 4], mut b: Bits) -> Result<Bits, Broken> {
+    b.take(8)?;
+    if &name == b"encv" {
+        b.take(70)?;
+        return Ok(b);
+    }
+    let version = b.u16()?;
+    b.take(match version {
+        1 => 34,
+        2 => 54,
+        _ => 18,
+    })?;
+    Ok(b)
+}
+
+/// How samples of each description are locked.
+fn locks(mut b: Bits) -> Vec<Option<Tenc>> {
+    let one = |(name, b): ([u8; 4], Bits)| {
+        let sinf = matches!(&name, b"encv" | b"enca").then(|| inside(name, b).ok()?.find(b"sinf"))??;
+        let mut kind = sinf.find(b"schm")?;
+        kind.version().ok()?;
+        let kind: [u8; 4] = kind.take(4).ok()?.try_into().ok()?;
+        let mut t = sinf.path(&[b"schi", b"tenc"])?;
+        let version = t.version().ok()?.0;
+        t.u8().ok()?;
+        let pattern = t.u8().ok()?;
+        let scheme = Scheme {
+            chained: matches!(&kind, b"cbc1" | b"cbcs"),
+            pattern: if version == 0 { (0, 0) } else { (pattern >> 4, pattern & 15) },
+            fresh: &kind == b"cbcs",
+        };
+        tenc(&mut t, scheme).ok().flatten()
+    };
+    if b.take(8).is_err() {
+        return Vec::new();
+    }
+    b.boxes().take(64).map(one).collect()
+}
+
+/// `None` if samples with this rule are not locked.
+fn tenc(b: &mut Bits, scheme: Scheme) -> Result<Option<Tenc>, Broken> {
+    let (is_locked, own, key) = (b.u8()? != 0, usize::from(b.u8()?), b.take(16)?.to_vec());
+    if !is_locked {
+        return Ok(None);
+    }
+    if !matches!(own, 0 | 8 | 16) {
+        return Err(Broken);
+    }
+    let same = if own == 0 {
+        let n = usize::from(b.u8()?);
+        Some(start_number(b.take(n)?)?)
+    } else {
+        None
+    };
+    Ok(Some(Tenc { scheme, key, own, same }))
+}
+
+fn start_number(b: &[u8]) -> Result<[u8; 16], Broken> {
+    let mut iv = [0; 16];
+    iv.get_mut(..b.len()).ok_or(Broken)?.copy_from_slice(b);
+    Ok(iv)
+}
+
+/// Rules for groups of samples, of a track or of a fragment. The kind of lock is
+/// that of the track.
+fn groups(b: Bits) -> Vec<Option<Tenc>> {
+    let read = |mut b: Bits| -> Result<Vec<Option<Tenc>>, Broken> {
+        let version = b.version()?.0;
+        b.u32()?;
+        let same = if version >= 1 { b.u32()? as usize } else { 0 };
+        if version >= 2 {
+            b.u32()?;
+        }
+        let mut all = Vec::new();
+        for _ in 0..b.u32()?.min(1000) {
+            let n = if version >= 1 && same == 0 { b.u32()? as usize } else { same };
+            let mut one = if n > 0 { Bits(b.take(n)?) } else { b };
+            one.u8()?;
+            let pattern = one.u8()?;
+            all.push(tenc(&mut one, Scheme { pattern: (pattern >> 4, pattern & 15), ..Default::default() })?);
+        }
+        Ok(all)
+    };
+    let is_ours = |b: &Bits| b.0.get(4..8) == Some(b"seig");
+    let found = b.boxes().find(|(n, b)| n == b"sgpd" && is_ours(b));
+    found.and_then(|(_, b)| read(b).ok()).unwrap_or_default()
+}
+
+/// The locks of the samples of a fragment, one after the other.
+struct Locks<'a> {
+    usual: Option<Tenc>,
+    /// Which rule holds for how many samples.
+    runs: Vec<(u32, u32)>,
+    of_track: &'a [Option<Tenc>],
+    own: Vec<Option<Tenc>>,
+    notes: Bits<'a>,
+    /// Each note says which parts are open.
+    has_parts: bool,
+    /// How long the notes are, if they are kept apart.
+    sizes: Option<(u8, Bits<'a>)>,
+}
+
+impl<'a> Locks<'a> {
+    fn new(
+        usual: Option<Tenc>,
+        of_track: &'a [Option<Tenc>],
+        traf: Bits<'a>,
+        whole: &'a [u8],
+        ahead: Option<usize>,
+    ) -> Locks<'a> {
+        let mut l = Locks {
+            usual,
+            runs: Vec::new(),
+            of_track,
+            own: Vec::new(),
+            notes: Bits(&[]),
+            has_parts: false,
+            sizes: None,
+        };
+        if l.usual.is_none() && of_track.is_empty() {
+            return l;
+        }
+        l.own = groups(traf);
+        let runs = traf.boxes().find(|(n, b)| n == b"sbgp" && b.0.get(4..8) == Some(b"seig"));
+        if let Some(b) = runs.and_then(|(_, b)| b.0.get(if b.0[0] == 1 { 16 } else { 12 }..)) {
+            let read = |c: &[u8; 8]| {
+                let [a, b, c, d, e, f, g, h] = *c;
+                (u32::from_be_bytes([a, b, c, d]), u32::from_be_bytes([e, f, g, h]))
+            };
+            l.runs = b.as_chunks::<8>().0.iter().map(read).collect();
+            l.runs.reverse();
+        }
+        if let Some(mut b) = traf.find(b"senc") {
+            if let Ok((_, flags)) = b.version()
+                && b.u32().is_ok()
+            {
+                (l.notes, l.has_parts) = (b, flags & 2 != 0);
+            }
+            return l;
+        }
+        let kept_apart = || {
+            let (mut sizes, mut place) = (traf.find(b"saiz")?, traf.find(b"saio")?);
+            if sizes.version().ok()?.1 & 1 != 0 {
+                sizes.take(8).ok()?;
+            }
+            let same = sizes.u8().ok()?;
+            sizes.u32().ok()?;
+            let (version, flags) = place.version().ok()?;
+            if flags & 1 != 0 {
+                place.take(8).ok()?;
+            }
+            place.u32().ok()?;
+            let at = ahead?.checked_add(usize::try_from(place.long(version).ok()?).ok()?)?;
+            Some((Bits(whole.get(at..)?), (same, sizes)))
+        };
+        if let Some((notes, sizes)) = kept_apart() {
+            (l.notes, l.sizes) = (notes, Some(sizes));
+        }
+        l
+    }
+
+    fn next(&mut self) -> Result<Option<Arc<Lock>>, Broken> {
+        let mut rule = self.usual.as_ref();
+        while self.runs.last().is_some_and(|r| r.0 == 0) {
+            self.runs.pop();
+        }
+        if let Some((left, n)) = self.runs.last_mut() {
+            *left -= 1;
+            let other = match *n {
+                0 => None,
+                n if n > 0x1_0000 => self.own.get(n as usize - 0x1_0001),
+                n => self.of_track.get(n as usize - 1),
+            };
+            if let Some(o) = other {
+                rule = o.as_ref();
+            }
+        }
+        let size = match &mut self.sizes {
+            Some((0, all)) => Some(usize::from(all.u8()?)),
+            Some((n, _)) => Some(usize::from(*n)),
+            None => None,
+        };
+        let Some(t) = rule else {
+            self.notes.take(size.unwrap_or(0).min(self.notes.0.len()))?;
+            return Ok(None);
+        };
+        let iv = match t.same {
+            Some(iv) => iv,
+            None => start_number(self.notes.take(t.own)?)?,
+        };
+        let mut parts = Vec::new();
+        if size.map_or(self.has_parts, |s| s > t.own) {
+            for _ in 0..self.notes.u16()? {
+                parts.push((self.notes.u16()?.into(), self.notes.u32()?));
+            }
+        }
+        let scheme = self.usual.as_ref().map_or(t.scheme, |u| Scheme { pattern: t.scheme.pattern, ..u.scheme });
+        Ok(Some(Arc::new(Lock { key: t.key.clone(), scheme, iv, parts })))
+    }
+}
+
 /// Codec and format of a track; `None` if it cannot be played.
 fn entry(mut b: Bits, id: u32) -> Result<Option<Track>, Broken> {
     b.version()?;
     b.u32()?;
-    let Some((name, mut b)) = b.next() else { return Err(Broken) };
+    let Some((mut name, mut b)) = b.next() else { return Err(Broken) };
+    if matches!(&name, b"encv" | b"enca") {
+        // Its real name is with the lock.
+        let real = inside(name, b)?.path(&[b"sinf", b"frma"]).ok_or(Broken)?;
+        name = real.0.try_into().map_err(|_| Broken)?;
+    }
     b.take(8)?;
     let (mut codec, size, setup_name): (Codec, (u32, u32), &[u8; 4]) = match &name {
         b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"vp08" | b"vp09" | b"av01" => {
@@ -550,6 +803,11 @@ fn list(table: Bits, t: &Info) -> Result<Vec<Place>, Broken> {
         let version = b.version().ok()?.0;
         Some((version, b))
     };
+    // Only those that are all locked in the same way.
+    let lock =
+        t.locks.first().and_then(Option::as_ref).and_then(|l| {
+            Some(Arc::new(Lock { key: l.key.clone(), scheme: l.scheme, iv: l.same?, parts: Vec::new() }))
+        });
     let Some((_, mut sizes)) = open(b"stsz") else { return Ok(Vec::new()) };
     let (same, count) = (sizes.u32()?, sizes.u32()? as usize);
     if count == 0 {
@@ -612,6 +870,7 @@ fn list(table: Bits, t: &Info) -> Result<Vec<Place>, Broken> {
                 pts: micros(dts + offset + t.shift, t.scale),
                 duration: micros(step.into(), t.scale),
                 key: keys.is_none() || key.peek() == Some(&&number),
+                lock: lock.clone(),
             });
             at = at.saturating_add(size.into());
             dts += i64::from(step);

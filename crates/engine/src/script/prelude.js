@@ -5483,7 +5483,7 @@ const beginMedia = (e, m) => {
   $.openFilm(e, m.src);
 };
 const open = (e, m) => {
-  $.newFilm(e); m.film = true; loud(e, m);
+  $.newFilm(e); m.film = true; if (m.keys) keyKeeper('hand')(e, m.keys); loud(e, m);
   if (m.rate !== 1) $.film(e, 'speed', m.rate);
   if (!m.paused) $.film(e, 'play', 0);
   ticking(e, m);
@@ -5511,6 +5511,8 @@ const filmTells = (e, m, turn, kind, a, b) => {
   const gone = () => m.turn !== turn;
   if (!m.film) return;
   if (kind === 'size') { const old = m.size; m.size = [a, b]; if ((old[0] !== a || old[1] !== b) && m.first) say(e, 'resize'); return; }
+  if (kind === 'locked') { for (const [initDataType, initData] of $.filmNotes(e)) if (keyKeeper) { dispatch(e, trust(new (keyKeeper('MediaEncryptedEvent'))('encrypted', { initDataType, initData })), true); if (gone()) return; } return; }
+  if (kind === 'thirsty') { say(e, 'waitingforkey'); return; }
   if (kind === 'duration') { if (m.ready > 0) say(e, 'durationchange'); return; }
   if (kind === 'loaded') {
     if (a) { m.network = 1; say(e, 'progress'); if (!gone()) say(e, 'suspend'); }
@@ -5694,7 +5696,7 @@ Object.defineProperties(Media.prototype, Object.getOwnPropertyDescriptors({
   get srcObject() { return mediaOf(this).object; }, set srcObject(v) { if (v !== null && !(v instanceof MediaSource) && !(streams.used() && v instanceof streams('MediaStream'))) throw new TypeError("Failed to set the 'srcObject' property on 'HTMLMediaElement': The provided value is not of type '(MediaSourceHandle or MediaStream)'."); mediaOf(this).object = v; loadMedia(this); },
   get textTracks() { return cached(this, 'textTracks', () => new TextTrackList()); }, get audioTracks() { return cached(this, 'audioTracks', () => new TrackList()); }, get videoTracks() { return cached(this, 'videoTracks', () => new TrackList()); },
   addTextTrack(kind, label = '', language = '') { if (!['subtitles', 'captions', 'descriptions', 'chapters', 'metadata'].includes(kind)) throw new TypeError(`Failed to execute 'addTextTrack' on 'HTMLMediaElement': The provided value '${kind}' is not a valid enum value of type TextTrackKind.`); const t = new TextTrack(S, kind, String(label), String(language)), l = this.textTracks; t[S].e = this; l[l.length] = t; l[S].length++; $.task(() => dispatch(l, trust(new TrackEvent('addtrack', { track: t })), true)); return t; },
-  get mediaKeys() { return null; }, setMediaKeys() { return Promise.reject(new DOMException('Encrypted media is not supported.', 'NotSupportedError')); },
+  get mediaKeys() { return mediaOf(this).keys || null; }, setMediaKeys(mediaKeys) { if (!arguments.length) return Promise.reject(new TypeError("Failed to execute 'setMediaKeys' on 'HTMLMediaElement': 1 argument required, but only 0 present.")); if (!keyKeeper) return Promise.reject(new DOMException('Encrypted media needs a secure page.', 'NotSupportedError')); return keyKeeper('give')(this, mediaKeys); },
   get disableRemotePlayback() { return true; }, set disableRemotePlayback(v) {}, get sinkId() { return mediaOf(this).sink || ''; }, setSinkId(sinkId) { return promised(() => { need(arguments, 1); sinkId = String(sinkId); const m = mediaOf(this); if (sinkId === (m.sink || '')) return; $.soundSpeaker(this, speakerOf(sinkId, 'Requested device not found')); m.sink = sinkId; if (m.moved) m.moved(); }); },
   get controlsList() { return cached(this, 'controlsList', () => new DOMTokenList(this, 'controlslist')); },
   load() { loadMedia(this); }, canPlayType(t) { need(arguments, 1); return $.canPlay(String(t)); },
@@ -5938,7 +5940,7 @@ class MediaSession { constructor(k = undefined) { if (k !== S) illegal(); hidden
   setActionHandler() {} setPositionState() {} setMicrophoneActive() {} setCameraActive() {} }
 const capabilities = new MediaCapabilities(), session = new MediaSession(S);
 getters(Navigator.prototype, { mediaCapabilities: () => capabilities, mediaSession: () => session });
-Navigator.prototype.requestMediaKeySystemAccess = { requestMediaKeySystemAccess: () => Promise.reject(new DOMException('Unsupported keySystem or supportedConfigurations.', 'NotSupportedError')) }.requestMediaKeySystemAccess;
+let keyKeeper = null;
 [TimeRanges, MediaError, TextTrackCue, VTTCue, TextTrackCueList, TextTrack, TextTrackList, TrackEvent, VideoPlaybackQuality, SourceBufferList, MediaSource, SourceBuffer, MediaCapabilities, MediaMetadata, MediaSession].forEach(c => { tagged(c); expose(c); });
 
 // ---- Modules in machine code ----
@@ -6261,6 +6263,7 @@ const serviceKit = () => {
 let service = null;
 if ($.secure) {
   onDemand(() => $.wayKit()({ $, S, hidden, tagged, illegal, view, quiet, fields }), ['WebTransport', 'WebTransportBidirectionalStream', 'WebTransportDatagramDuplexStream', 'WebTransportDatagramsWritable', 'WebTransportError', 'WebTransportReceiveStream', 'WebTransportSendGroup', 'WebTransportSendStream']);
+  if (!$.worker) { keyKeeper = onDemand(() => $.keysKit()({ $, S, hidden, tagged, illegal, need, view, trust, dispatch, handlers, fields, mediaOf, eventClass, quiet }), ['MediaKeys', 'MediaKeySession', 'MediaKeyStatusMap', 'MediaKeySystemAccess', 'MediaKeyMessageEvent', 'MediaEncryptedEvent']); Navigator.prototype.requestMediaKeySystemAccess = { requestMediaKeySystemAccess(keySystem, supportedConfigurations) { return keyKeeper('access')(arguments, keySystem, supportedConfigurations); } }.requestMediaKeySystemAccess; }
   keyRing = onDemand(keyKit, ['CryptoKey', 'SubtleCrypto']); getters(Crypto.prototype, { subtle: () => keyRing('subtle') });
   onDemand(cacheKit, ['Cache', 'CacheStorage', 'caches']); service = onDemand(serviceKit, ['ServiceWorker', 'NavigationPreloadManager', 'ServiceWorkerRegistration', 'ServiceWorkerContainer']);
   if (!$.worker) getters(Navigator.prototype, { serviceWorker: () => service('serviceWorker')() });

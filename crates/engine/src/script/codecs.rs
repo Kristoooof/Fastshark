@@ -79,7 +79,7 @@ fn work(t: &Track, jobs: &Receiver<Job>, tell: &dyn Fn(Done) -> bool) {
             Job::Picture(..) | Job::Sound(..) => Done::Broken,
             Job::Data(pts, data) => {
                 let data = if is_marked { with_lengths(&data).into() } else { data };
-                let s = Sample { track: t.id, dts: pts, pts, duration: 0, key: false, data };
+                let s = Sample { track: t.id, dts: pts, pts, duration: 0, key: false, data, lock: None };
                 let result = match &mut decoder {
                     Either::Pictures(d) => d.decode(&s).map(|p| p.map_or(Done::Nothing, |p| Done::Picture(pts, p))),
                     Either::Sounds(d) => d.decode(&s).map(|s| Done::Sound(pts, s)),
