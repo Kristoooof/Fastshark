@@ -30,6 +30,7 @@ pub mod storage;
 pub mod style;
 #[cfg(test)]
 mod tests;
+mod way;
 pub mod worker;
 
 use crate::css::selector::{Cause, Pseudo, Selector, Traits};
@@ -537,6 +538,7 @@ pub(crate) enum Msg {
     /// A message of a script in another thread.
     Packed(worker::To, worker::Parcel),
     Socket(u64, socket::Event),
+    Way(u64, socket::Event),
     Speech(crate::speech::Event),
     /// From a decoder of the page, by its number.
     Decoded(u64, Box<codecs::Done>),
@@ -2453,6 +2455,7 @@ fn receive(vm: &mut Vm, m: Msg) {
         Msg::Grab(n, e) => grab::happened(vm, n, *e),
         Msg::Placed(id, shown, tainted) => canvas::arrived(vm, id, shown, tainted),
         Msg::Socket(id, e) => host::socket_event(vm, id, e),
+        Msg::Way(id, e) => way::event(vm, id, e),
         Msg::Speech(e) => host::speech_event(vm, e),
         Msg::Quantum(node, piece, answer) => {
             let made = sound::quantum(vm, node, *piece);

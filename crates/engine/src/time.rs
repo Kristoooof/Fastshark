@@ -49,7 +49,7 @@ fn zone_like(minutes: i32) -> String {
 }
 
 /// Days since 1970 of a calendar date.
-fn days(year: i64, month: i64, day: i64) -> i64 {
+pub(crate) fn days(year: i64, month: i64, day: i64) -> i64 {
     // Counting from March puts the leap day at the end of the year.
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);

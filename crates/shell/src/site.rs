@@ -129,6 +129,7 @@ impl Client {
     fn heard(&self, id: u64, e: SocketEvent) {
         let e = match e {
             SocketEvent::Open(protocol) => socket::Event::Open { protocol },
+            SocketEvent::News(n) => socket::Event::News(n),
             SocketEvent::Text(t) => socket::Event::Text(t),
             SocketEvent::Data(d) => socket::Event::Data(d.0),
             SocketEvent::Sent(n) => socket::Event::Sent(n),
@@ -499,7 +500,12 @@ impl net::Remote for Outside {
     fn connect(&self, c: Connect, on: Listener) -> Box<dyn Line> {
         let id = self.0.next.fetch_add(1, Ordering::Relaxed);
         self.0.sockets.lock().unwrap_or_else(PoisonError::into_inner).insert(id, on);
-        let action = SocketAction::Connect { url: c.url, page: c.page, protocols: c.protocols };
+        let action = SocketAction::Connect {
+            url: c.url,
+            page: c.page,
+            protocols: c.protocols,
+            way: c.way.map(|w| w.hashes.into_iter().map(Blob).collect()),
+        };
         self.0.send(&ToBrowser::Socket { id, action });
         Box::new(Wire { client: self.0.clone(), id })
     }
@@ -586,6 +592,7 @@ struct Wire {
 impl Line for Wire {
     fn act(&self, a: Action) {
         let action = match a {
+            Action::Deed(d) => SocketAction::Deed(d),
             Action::Text(t) => SocketAction::Text(t),
             Action::Data(d) => SocketAction::Data(Blob(d)),
             Action::Close(c, r) => SocketAction::Close(c, r),

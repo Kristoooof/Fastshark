@@ -26,6 +26,7 @@ use fastshark_engine::rtc::ways::{Act, Direct, News, Ways};
 use fastshark_engine::script::storage::{Storage, StoreAnswer, StoreCall};
 use fastshark_engine::socket::{self, Action, Connect, Line, Listener};
 use fastshark_engine::speech;
+use fastshark_engine::transport::{self, Way};
 use fastshark_engine::{Engine, STACK_SIZE, Url, cookies, services, store};
 use std::collections::{HashMap, HashSet};
 use std::io::BufReader;
@@ -901,9 +902,13 @@ impl Ear {
     fn socket(&self, site: &Arc<Site>, id: u64, action: SocketAction) {
         let mut all = lock(&self.sockets);
         let act = match action {
-            SocketAction::Connect { url, page, protocols } => {
+            SocketAction::Connect { url, page, protocols, way } => {
                 let own = lock(&site.origins).contains(&origin(&page));
-                let known = matches!(url.scheme(), "ws" | "wss" | "http" | "https");
+                let known = match way {
+                    Some(_) => url.scheme() == "https",
+                    None => matches!(url.scheme(), "ws" | "wss" | "http" | "https"),
+                };
+                let way = way.map(|w| Way { hashes: w.into_iter().map(|b| b.0).collect() });
                 if !own || !known || all.len() >= MAX_SOCKETS || all.contains_key(&id) {
                     let event = SocketEvent::Closed { code: 1006, reason: String::new(), clean: false };
                     site.send(ToSite::Socket { id, event });
@@ -914,6 +919,7 @@ impl Ear {
                     let Some(site) = weak.upgrade() else { return };
                     let event = match e {
                         socket::Event::Open { protocol } => SocketEvent::Open(protocol),
+                        socket::Event::News(n) => SocketEvent::News(n),
                         socket::Event::Text(t) => SocketEvent::Text(t),
                         socket::Event::Data(d) => SocketEvent::Data(Blob(d)),
                         socket::Event::Sent(n) => SocketEvent::Sent(n),
@@ -926,13 +932,14 @@ impl Ear {
                 let on = Listener { tell: Box::new(tell), waiting: Box::new(waiting) };
                 let partition = site.partition(&page);
                 let page = if site.is_alone() { nowhere() } else { page };
-                all.insert(id, self.engine.net.connect(Connect { url, page, protocols }, &partition, on));
+                all.insert(id, self.engine.net.connect(Connect { url, page, protocols, way }, &partition, on));
                 return;
             }
             SocketAction::HangUp => {
                 all.remove(&id);
                 return;
             }
+            SocketAction::Deed(d) => Action::Deed(d),
             SocketAction::Text(t) => Action::Text(t),
             SocketAction::Data(d) => Action::Data(d.0),
             SocketAction::Close(c, r) => Action::Close(c, r),
@@ -1065,6 +1072,7 @@ fn size_of_event(e: &SocketEvent) -> usize {
     match e {
         SocketEvent::Text(t) => t.len(),
         SocketEvent::Data(d) => d.0.len(),
+        SocketEvent::News(transport::News::Data { data, .. } | transport::News::Packet(data)) => data.len(),
         _ => 0,
     }
 }

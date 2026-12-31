@@ -32,7 +32,7 @@ use url::{Url, quirks};
 
 const NOTHING: Res = Ok(Value::Undefined);
 
-fn num(v: impl Into<f64>) -> Value {
+pub fn num(v: impl Into<f64>) -> Value {
     Value::Num(v.into())
 }
 
@@ -51,7 +51,7 @@ fn element(vm: &mut Vm, c: Call) -> Res<NodeId> {
     node(vm, c, 0).ok_or_else(|| vm.type_error("Illegal invocation"))
 }
 
-fn number(vm: &mut Vm, c: Call, i: usize) -> Res<f64> {
+pub fn number(vm: &mut Vm, c: Call, i: usize) -> Res<f64> {
     let v = vm.arg(c, i);
     vm.to_number(&v)
 }
@@ -2041,7 +2041,8 @@ fn socket(vm: &mut Vm, c: Call) -> Res {
         return Ok(num(id as f64));
     }
     let on = Listener { tell: Box::new(tell), waiting: Box::new(|| 0) };
-    let line = w.engine.net.connect(Connect { url, page: w.url.clone(), protocols }, &w.page.site.partition, on);
+    let line =
+        w.engine.net.connect(Connect { url, page: w.url.clone(), protocols, way: None }, &w.page.site.partition, on);
     w.sockets.insert(id, line);
     Ok(num(id as f64))
 }
@@ -2085,6 +2086,7 @@ pub fn socket_event(vm: &mut Vm, id: u64, e: socket::Event) {
                 world(vm).sockets.remove(&id);
                 ("close", vec![num(f64::from(code)), text_value(&reason), Value::Bool(clean)])
             }
+            E::News(_) => return,
         };
         let args: Vec<Value> = [num(id as f64), text_value(kind)].into_iter().chain(args).collect();
         if let Err(e) = super::hook(vm, "socketEvent", &args) {
@@ -2651,6 +2653,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
     vm.methods(o, super::canvas::NATIVES);
     vm.methods(o, super::gl::NATIVES);
     vm.methods(o, super::rtc::NATIVES);
+    vm.methods(o, super::way::NATIVES);
     vm.methods(o, super::grab::NATIVES);
     vm.methods(o, super::codecs::NATIVES);
     vm.methods(o, super::motion::NATIVES);

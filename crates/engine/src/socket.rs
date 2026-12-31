@@ -2,6 +2,7 @@
 
 use crate::cookies::Origin;
 use crate::net::{Net, encode_base64, explain, header_of};
+use crate::transport::{Deed, News, Way};
 use aws_lc_rs::digest;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -16,6 +17,8 @@ pub struct Connect {
     pub url: Url,
     pub page: Url,
     pub protocols: Vec<String>,
+    /// For WebTransport instead of a WebSocket.
+    pub way: Option<Way>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -32,6 +35,7 @@ pub enum Event {
         reason: String,
         clean: bool,
     },
+    News(News),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -39,6 +43,7 @@ pub enum Action {
     Text(String),
     Data(Vec<u8>),
     Close(Option<u16>, String),
+    Deed(Deed),
 }
 
 pub struct Listener {
@@ -83,6 +88,9 @@ impl Net {
     pub fn connect(&self, c: Connect, partition: &str, on: Listener) -> Box<dyn Line> {
         if let Some(r) = &self.remote {
             return r.connect(c, on);
+        }
+        if let Some(way) = c.way.clone() {
+            return self.connect_way(c, way, on);
         }
         let (tx, rx) = unbounded_channel();
         let failed = |on: &Listener, why: String| {
@@ -196,6 +204,7 @@ async fn write(mut to: impl AsyncWrite + Unpin, mut orders: UnboundedReceiver<Or
     while let Some(o) = orders.recv().await {
         let (op, body, counts) = match o {
             Order::HangUp => break,
+            Order::Act(Action::Deed(_)) => continue,
             _ if said_goodbye => continue,
             Order::Act(Action::Text(t)) => (1, t.into_bytes(), true),
             Order::Act(Action::Data(d)) => (2, d, true),

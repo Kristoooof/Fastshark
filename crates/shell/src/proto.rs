@@ -18,6 +18,7 @@ use fastshark_engine::script::{Clip, DialogKind, History, MouseKind, Past, Saved
 use fastshark_engine::session::{Key, Modifiers};
 use fastshark_engine::speech::{self, Say, Voice};
 use fastshark_engine::text::Installed;
+use fastshark_engine::transport::{Deed, News};
 use fastshark_engine::{Navigation, Url, Viewport};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -287,13 +288,20 @@ wire!(
 /// What a script does with a WebSocket.
 #[derive(Debug)]
 pub enum SocketAction {
-    Connect { url: Url, page: Url, protocols: Vec<String> },
+    /// With the certificates that the page knows, if it is a WebTransport.
+    Connect {
+        url: Url,
+        page: Url,
+        protocols: Vec<String>,
+        way: Option<Vec<Blob>>,
+    },
+    Deed(Deed),
     Text(String),
     Data(Blob),
     Close(Option<u16>, String),
     HangUp,
 }
-wire!(enum SocketAction { Connect { url, page, protocols }, Text(t), Data(d), Close(c, r), HangUp });
+wire!(enum SocketAction { Connect { url, page, protocols, way }, Deed(d), Text(t), Data(d), Close(c, r), HangUp });
 
 #[derive(Debug)]
 pub enum SocketEvent {
@@ -302,8 +310,17 @@ pub enum SocketEvent {
     Data(Blob),
     Sent(u64),
     Closed { code: u16, reason: String, clean: bool },
+    News(News),
 }
-wire!(enum SocketEvent { Open(p), Text(t), Data(d), Sent(n), Closed { code, reason, clean } });
+wire!(enum Deed {
+    Open { stream, both, order }, Order(n, o), Write { stream, data, last }, Want(n), Reset(n, code), Stop(n, code), Packet(d),
+    Export { number, label, context, length }, Close(code, reason),
+});
+wire!(enum News {
+    Ready(most, protocol, said), Opened(n), Came(n, both), Wrote(n), Data { stream, data, last }, Reset(n, code),
+    Stopped(n, code), Packet(d), Exported(n, d), Draining, Closed(code, reason),
+});
+wire!(enum SocketEvent { News(n), Open(p), Text(t), Data(d), Sent(n), Closed { code, reason, clean } });
 
 #[derive(Debug)]
 pub struct Hello {

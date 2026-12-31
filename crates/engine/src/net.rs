@@ -172,7 +172,7 @@ impl ServerCertVerifier for Witness {
 pub(crate) struct Transport {
     pub runtime: tokio::runtime::Runtime,
     client: reqwest::Client,
-    quick: Arc<Quick>,
+    pub quick: Arc<Quick>,
     witness: Option<Arc<Witness>>,
     upgrades: OnceLock<reqwest::Client>,
 }

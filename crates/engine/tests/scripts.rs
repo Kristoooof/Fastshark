@@ -1258,6 +1258,11 @@ fn canvas_elsewhere() {
 }
 
 #[test]
+fn web_transport() {
+    compare("web_transport");
+}
+
+#[test]
 fn own_objects() {
     compare("own_objects");
 }

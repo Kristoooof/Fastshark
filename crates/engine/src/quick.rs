@@ -4,6 +4,7 @@
 //! does not work, everything goes the usual way.
 
 use crate::fast::HashMap;
+use crate::transport::Way;
 use bytes::{Buf, Bytes};
 use h3::client::SendRequest;
 use h3_quinn::OpenStreams;
@@ -343,7 +344,8 @@ impl Quick {
         self.endpoint.get_or_init(make).await.clone()
     }
 
-    async fn open(&self, (host, port): &Key) -> Option<Line> {
+    /// The first address that answers.
+    async fn reach(&self, (host, port): &Key, config: Option<quinn::ClientConfig>) -> Option<quinn::Connection> {
         let endpoint = self.endpoint().await?;
         let only_v4 = endpoint.local_addr().is_ok_and(|a| a.is_ipv4());
         let all = tokio::net::lookup_host((host.as_str(), *port)).await.ok()?;
@@ -352,10 +354,14 @@ impl Quick {
         let first = *all.first()?;
         let second = all.iter().copied().find(|a| a.is_ipv4() != first.is_ipv4());
         let one = |to: SocketAddr, after: Duration| {
-            let endpoint = endpoint.clone();
+            let (endpoint, config) = (endpoint.clone(), config.clone());
             async move {
                 tokio::time::sleep(after).await;
-                endpoint.connect(to, host).ok()?.await.ok()
+                let c = match config {
+                    Some(c) => endpoint.connect_with(c, to, host),
+                    None => endpoint.connect(to, host),
+                };
+                c.ok()?.await.ok()
             }
         };
         let (a, b) = (one(first, Duration::ZERO), async {
@@ -365,10 +371,14 @@ impl Quick {
             }
         });
         tokio::pin!(a, b);
-        let connection = tokio::select! {
+        tokio::select! {
             c = &mut a => match c { Some(c) => Some(c), None => (&mut b).await },
             c = &mut b => match c { Some(c) => Some(c), None => (&mut a).await },
-        }?;
+        }
+    }
+
+    async fn open(&self, key: &Key) -> Option<Line> {
+        let connection = self.reach(key, None).await?;
         let (mut driver, send) = h3::client::builder()
             .max_field_section_size(MAX_HEADERS)
             .build(h3_quinn::Connection::new(connection.clone()))
@@ -376,6 +386,25 @@ impl Quick {
             .ok()?;
         tokio::spawn(async move { driver.wait_idle().await });
         Some(Line { send, connection, busy: Arc::new(Mutex::new(Instant::now())) })
+    }
+
+    /// A connection for a single page, without help from requests before it.
+    pub async fn own_line(&self, url: &url::Url, way: &Way) -> Result<quinn::Connection, String> {
+        let tls = self.tls.clone().ok_or("a HTTP/3 ki van kapcsolva")?;
+        if self.proxies.intercept(&url.as_str().parse().map_err(|_| "hibás cím")?).is_some() {
+            return Err("proxyn keresztül nem megy".into());
+        }
+        let tls = if way.hashes.is_empty() {
+            tls
+        } else {
+            Arc::new(crate::transport::only_these(way.hashes.clone()).ok_or("nincs titkosítás")?)
+        };
+        let tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|e| e.to_string())?;
+        let mut config = quinn::ClientConfig::new(Arc::new(tls));
+        config.transport_config(Arc::new(crate::transport::transport()));
+        let host = url.host_str().ok_or("hibás cím")?.trim_matches(['[', ']']).to_string();
+        let port = url.port_or_known_default().ok_or("hibás cím")?;
+        self.reach(&(host, port), Some(config)).await.ok_or_else(|| "nem érhető el".into())
     }
 
     async fn ask(&self, mut line: Line, r: &reqwest::Request) -> Result<reqwest::Response, Trouble> {
