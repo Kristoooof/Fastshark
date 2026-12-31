@@ -102,7 +102,7 @@ pub fn move_here(vm: &mut Vm, o: Obj) {
     }
 }
 
-fn arg_node(vm: &mut Vm, c: Call, i: usize) -> Res<NodeId> {
+pub fn arg_node(vm: &mut Vm, c: Call, i: usize) -> Res<NodeId> {
     let v = vm.arg(c, i);
     node_of(vm, &v).ok_or_else(|| vm.type_error(&format!("parameter {} is not of type 'Node'.", i + 1)))
 }

@@ -32,6 +32,7 @@ pub mod style;
 #[cfg(test)]
 mod tests;
 mod timed;
+mod views;
 mod way;
 pub mod worker;
 
@@ -725,6 +726,7 @@ pub(crate) struct World {
     notes: HashMap<u64, Box<dyn crate::capture::Open>>,
     /// Animations that are written into drawings.
     timed: crate::svg::timed::Timed,
+    views: views::Views,
     /// Pictures with animations so far, and whether nobody sees them.
     ticks: (u32, bool),
     verify: bool,
@@ -1008,6 +1010,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         animator: Animator::default(),
         notes: HashMap::default(),
         timed: Default::default(),
+        views: Default::default(),
         ticks: (0, false),
         verify: setup.verify,
         viewport: setup.viewport,
@@ -1710,6 +1713,7 @@ impl World {
         if self.verify {
             self.compare(&v);
         }
+        self.veil(&mut v);
         self.boxes = None;
         self.shown = false;
         self.laid += 1;
@@ -1969,7 +1973,9 @@ impl World {
             if !std::mem::replace(&mut self.shown, true) {
                 let drawn = self.publish_canvases();
                 self.moved = true;
-                (self.sink)(Output::View(v, drawn));
+                if let Some(v) = self.staged(v) {
+                    (self.sink)(Output::View(v, drawn));
+                }
                 for n in std::mem::take(&mut self.pulled) {
                     (self.sink)(Output::ScrollBox(n, self.scrolls.get(&n).copied().unwrap_or_default()));
                 }
@@ -2313,15 +2319,17 @@ fn animate(vm: &mut Vm, time: f64) {
             let target = wrap(vm, n.key.0);
             let what = if n.kind.starts_with("animation") { "animationName" } else { "propertyName" };
             let pseudo = match n.key.1 {
-                Some(Pseudo::Before) => "::before",
-                Some(Pseudo::After) => "::after",
-                _ => "",
+                Some(Pseudo::Before) => "::before".into(),
+                Some(Pseudo::After) => "::after".into(),
+                _ => world(vm).view_part(n.key.0).unwrap_or_default(),
             };
+            let html = world(vm).doc().find("html").filter(|_| pseudo.starts_with("::view"));
+            let target = html.map_or(target, |h| wrap(vm, h));
             let init = [
                 ("bubbles", Value::Bool(true)),
                 (what, text_value(&n.name)),
                 ("elapsedTime", Value::Num(n.elapsed.to_string().parse().unwrap_or_default())),
-                ("pseudoElement", text_value(pseudo)),
+                ("pseudoElement", text_value(&pseudo)),
             ];
             fire(vm, &target, n.kind, &init);
         });

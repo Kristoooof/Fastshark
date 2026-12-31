@@ -227,42 +227,58 @@ fn compose(d: u32, s: u32, k: u32, layer: bool) -> u32 {
 /// `compose` for a whole row. Large pictures and layers are mostly transparent
 /// or mostly opaque, and the rest is done in parts of several pixels.
 fn compose_row(to: &mut [u32], from: &[u32], k: u32, layer: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor can do it.
+        return unsafe { compose_wide(to, from, k, layer) };
+    }
+    compose_any(to, from, k, layer);
+}
+
+/// The same, but compiled for processors of the last ten years.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn compose_wide(to: &mut [u32], from: &[u32], k: u32, layer: bool) {
+    compose_any(to, from, k, layer);
+}
+
+#[inline(always)]
+fn compose_any(to: &mut [u32], from: &[u32], k: u32, layer: bool) {
     const N: usize = 8;
+    const HALF: u32 = 0x00FF_00FF;
     let (mut to, mut from) = (to.chunks_exact_mut(N), from.chunks_exact(N));
     let keep = if layer { u32::MAX } else { 0x00FF_FFFF };
     for (d, s) in (&mut to).zip(&mut from) {
-        if s.iter().all(|s| *s == 0) {
+        let (any, all) = s.iter().fold((0, u32::MAX), |(any, all), s| (any | s, all & s));
+        if any == 0 {
             if !layer {
                 d.iter_mut().for_each(|d| *d &= keep);
             }
             continue;
         }
-        if k == 256 && s.iter().all(|s| s >> 24 == 255) {
+        if k == 256 && all >> 24 == 255 {
             d.iter_mut().zip(s).for_each(|(d, s)| *d = s & keep);
             continue;
         }
-        let (mut a, mut over, mut under) = ([0u16; N * 4], [0u16; N * 4], [0u16; N * 4]);
         for i in 0..N {
-            let (s, d) = (s[i].to_le_bytes(), d[i].to_le_bytes());
-            for c in 0..4 {
-                a[i * 4 + c] = u16::from(s[3]);
-                over[i * 4 + c] = u16::from(s[c]);
-                under[i * 4 + c] = u16::from(d[c]);
-            }
-        }
-        for i in 0..N * 4 {
-            let k = k as u16;
-            let (a, over) = ((a[i] * k) >> 8, (over[i] * k) >> 8);
-            let v = under[i] * (255 - a);
-            // The same as `v / 255`.
-            under[i] = (over + ((v + 1 + (v >> 8)) >> 8)).min(255);
-        }
-        for (d, p) in d.iter_mut().zip(under.as_chunks::<4>().0) {
-            *d = u32::from_le_bytes(p.map(|v| v as u8)) & keep;
+            let (s, below) = (s[i], d[i]);
+            // Two channels at a time.
+            let over = [((s & HALF) * k) >> 8 & HALF, ((s >> 8 & HALF) * k) >> 8 & HALF];
+            let rest = 255 - (over[1] >> 16);
+            let mix = |below: u32, over: u32| {
+                let v = below * rest;
+                // The same as `v / 255`.
+                let sum = over + ((v + 0x0001_0001 + (v >> 8 & HALF)) >> 8 & HALF);
+                // No more than 255 of anything.
+                let much = sum & 0x0100_0100;
+                (sum | (much - (much >> 8))) & HALF
+            };
+            d[i] = (mix(below & HALF, over[0]) | mix(below >> 8 & HALF, over[1]) << 8) & keep;
         }
     }
-    let rest = to.into_remainder().iter_mut().zip(from.remainder());
-    rest.for_each(|(d, s)| *d = compose(*d, *s, k, layer));
+    for (d, s) in to.into_remainder().iter_mut().zip(from.remainder()) {
+        *d = compose(*d, *s, k, layer);
+    }
 }
 
 pub struct Canvas<'a> {
@@ -832,11 +848,64 @@ fn coverage_at(r: [f32; 4], radii: &[f32; 4], px: f32, py: f32) -> f32 {
 /// Paints into a transparent bitmap that covers `area`.
 fn layer(area: Rect, paint: impl FnOnce(&mut Canvas)) -> Bitmap {
     let (w, h) = ((area.x1 - area.x0).max(0) as u32, (area.y1 - area.y0).max(0) as u32);
-    let mut pixels = vec![0u32; w as usize * h as usize];
+    let mut pixels = spare::take(w as usize * h as usize);
     let mut canvas = Canvas::new(&mut pixels, w, h);
     canvas.layer = true;
     paint(&mut canvas);
     Bitmap { width: w, height: h, pixels, opaque: false }
+}
+
+/// Whatever moves over the page needs the same large layers for each picture,
+/// and getting them from the system takes longer than painting on them.
+pub mod spare {
+    use std::sync::{Mutex, PoisonError};
+    use std::time::{Duration, Instant};
+
+    /// Kept for so long.
+    const REST: Duration = Duration::from_millis(500);
+    /// All of them together, in pixels.
+    const MOST: usize = 8 << 20;
+    /// Smaller ones are quick to get.
+    const LEAST: usize = 16 << 10;
+
+    static ALL: Mutex<(Vec<Vec<u32>>, Option<Instant>)> = Mutex::new((Vec::new(), None));
+
+    pub(super) fn take(n: usize) -> Vec<u32> {
+        if n >= LEAST {
+            let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
+            let fits = |v: &Vec<u32>| v.capacity() >= n && v.capacity() <= n + n / 2;
+            if let Some(i) = all.0.iter().position(fits) {
+                let mut v = all.0.swap_remove(i);
+                drop(all);
+                v.clear();
+                v.resize(n, 0);
+                return v;
+            }
+        }
+        vec![0; n]
+    }
+
+    pub(super) fn give(v: Vec<u32>) {
+        if v.capacity() < LEAST {
+            return;
+        }
+        let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
+        all.1 = Some(Instant::now());
+        if all.0.iter().map(Vec::capacity).sum::<usize>() + v.capacity() <= MOST {
+            all.0.push(v);
+        }
+    }
+
+    /// Gives them back once nobody needs them. Returns when to ask again.
+    pub fn tidy(now: Instant) -> Option<Instant> {
+        let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
+        let due = all.1? + REST;
+        if due > now {
+            return Some(due);
+        }
+        *all = (Vec::new(), None);
+        None
+    }
 }
 
 /// Puts a pixel on another one whose colours it changes. Both are layers.
@@ -852,6 +921,20 @@ fn mixed(below: u32, above: u32, how: Blend) -> u32 {
 fn mix_row(row: &mut [u32], from: &[u32], solid: u32, mask: u32, mix: impl Fn(u32, u32) -> u32) {
     for (to, s) in row.iter_mut().zip(from).filter(|(_, s)| **s != 0) {
         *to = mix(*to | solid, *s) & mask;
+    }
+}
+
+/// Light on light, two channels at a time.
+fn add_row(row: &mut [u32], from: &[u32], solid: u32, mask: u32) {
+    const HALF: u32 = 0x00FF_00FF;
+    let add = |a: u32, b: u32| {
+        let sum = a + b;
+        let much = sum & 0x0100_0100;
+        (sum | (much - (much >> 8))) & HALF
+    };
+    for (to, s) in row.iter_mut().zip(from) {
+        let below = *to | solid;
+        *to = (add(below & HALF, s & HALF) | add(below >> 8 & HALF, s >> 8 & HALF) << 8) & mask;
     }
 }
 
@@ -1369,6 +1452,10 @@ pub fn has_effects(f: &Fragment) -> bool {
 /// can only become translucent as a whole.
 fn is_piled(f: &Fragment) -> bool {
     fn look(f: &Fragment, boxes: &mut u32, texts: &mut bool) -> bool {
+        if f.lasts {
+            *boxes += 1;
+            return *boxes > 1 || *texts;
+        }
         match f.kind {
             FragmentKind::Text { .. } => *texts = true,
             FragmentKind::Image(..) => *boxes += 1,
@@ -1377,7 +1464,7 @@ fn is_piled(f: &Fragment) -> bool {
         }
         *boxes > 1 || *boxes == 1 && *texts || f.children.iter().any(|c| look(&c.frag, boxes, texts))
     }
-    f.style.opacity < 1.0 && look(f, &mut 0, &mut false)
+    f.mixes && is_context(f) || f.style.opacity < 1.0 && look(f, &mut 0, &mut false)
 }
 
 /// Whether the box itself can be seen.
@@ -1622,11 +1709,13 @@ impl Pass<'_> {
                 Blend::Lighten => mix_row(row, from, solid, mask, |a, b| mixed(a, b, Blend::Lighten)),
                 Blend::Multiply => mix_row(row, from, solid, mask, |a, b| mixed(a, b, Blend::Multiply)),
                 Blend::Screen => mix_row(row, from, solid, mask, |a, b| mixed(a, b, Blend::Screen)),
+                Blend::Plus => add_row(row, from, solid, mask),
                 Blend::Overlay => mix_row(row, from, solid, mask, |a, b| mixed(a, b, Blend::Overlay)),
                 Blend::Color => mix_row(row, from, solid, mask, |a, b| mixed(a, b, Blend::Color)),
                 how => mix_row(row, from, solid, mask, |a, b| mixed(a, b, how)),
             }
         }
+        spare::give(l.pixels);
     }
 
     fn raise_plainly(&self, canvas: &mut Canvas, r: &Raised) {
@@ -1635,7 +1724,7 @@ impl Pass<'_> {
         let corners = if self.stencil { Vec::new() } else { keep_corners(canvas, r.round.as_ref()) };
         if r.flat {
             pass.flow(canvas, r.frag, r.x, r.y, r.opacity, true);
-        } else if has_effects(r.frag) && !self.stencil {
+        } else if (has_effects(r.frag) || r.frag.lasts) && !self.stencil {
             pass.kept_effects(canvas, r);
         } else if is_piled(r.frag) && !self.stencil {
             pass.faded(canvas, r.frag, (r.x, r.y), r.opacity);
@@ -1670,6 +1759,7 @@ impl Pass<'_> {
             seen = Seen { films, glass: std::mem::take(&mut c.glass), frames: std::mem::take(&mut c.frames) };
         });
         canvas.bitmap(&l, area.x0, area.y0, None, opacity * own);
+        spare::give(l.pixels);
         canvas.films.extend(seen.films.into_iter().map(|r| r.moved(area.x0, area.y0)));
         canvas.glass.extend(seen.glass.into_iter().map(|g| Glass { area: g.area.moved(area.x0, area.y0), ..g }));
         for p in seen.frames {
@@ -1732,7 +1822,10 @@ impl Pass<'_> {
         };
         let size = i64::from(area.x1 - area.x0) * i64::from(area.y1 - area.y0);
         let settled = self.images.settled();
-        if is_new || settled.is_none() || size > 2 * i64::from(canvas.width) * i64::from(canvas.height) {
+        // The canvas may only be a small part of the window.
+        let v = self.layout.viewport;
+        let most = 2.0 * v.width * v.height * k * k;
+        if is_new || settled.is_none() || size as f32 > most {
             return self.with_effects(canvas, r);
         }
         let made = bitmap.get_or_init(|| {
@@ -1946,6 +2039,7 @@ impl Pass<'_> {
                 canvas.transformed(&layer, (area.x0, area.y0), to_screen(m), r.opacity * s.opacity);
             }
         }
+        spare::give(layer.pixels);
         for p in frames {
             // What is above of it in here is lost, but not the page inside.
             let below = canvas.open(p.clip, true);
@@ -3188,7 +3282,7 @@ fn text_line(canvas: &mut Canvas, r: Rect, look: LineStyle, c: Color) {
     }
 }
 
-fn fit_object(s: &ComputedStyle, natural: (f32, f32), r: Rect, scale: f32) -> Rect {
+pub fn fit_object(s: &ComputedStyle, natural: (f32, f32), r: Rect, scale: f32) -> Rect {
     let (w, h) = ((r.x1 - r.x0) as f32, (r.y1 - r.y0) as f32);
     let (nw, nh) = natural;
     let (contain, cover) = ((w / nw).min(h / nh), (w / nw).max(h / nh));
@@ -3734,6 +3828,38 @@ mod tests {
         Canvas::new(&mut px, 4, 1).bitmap(&b, 0, 0, None, 1.0);
         assert_eq!((px[0], px[2]), (0x0000_00FF, 0x00FF_FFFF));
         assert!((px[1] >> 16).abs_diff(0x80) <= 1 && (px[1] & 0xFF).abs_diff(0x7F) <= 1);
+    }
+
+    #[test]
+    fn rows_are_composed_like_pixels() {
+        let mut n = 12345u32;
+        let mut next = || {
+            n ^= n << 13;
+            n ^= n >> 17;
+            n ^= n << 5;
+            n
+        };
+        for round in 0..400 {
+            // Also some that are not possible, brighter than their alpha.
+            let below: Vec<u32> = (0..37).map(|_| next()).collect();
+            let above: Vec<u32> = (0..37).map(|_| if round % 3 == 0 { next() & 0x00FF_FFFF } else { next() }).collect();
+            let k = [0, 1, 77, 128, 255, 256][round % 6];
+            for layer in [false, true] {
+                let one: Vec<u32> = below.iter().zip(&above).map(|(d, s)| compose(*d, *s, k, layer)).collect();
+                let mut all = below.clone();
+                compose_any(&mut all, &above, k, layer);
+                assert_eq!(all, one, "{k} {layer}");
+                all.clone_from(&below);
+                compose_row(&mut all, &above, k, layer);
+                assert_eq!(all, one, "{k} {layer}");
+            }
+            let mut all = below.clone();
+            add_row(&mut all, &above, 0, u32::MAX);
+            let sum = |a: u32, b: u32| {
+                (0..4).map(|i| ((a >> (i * 8) & 255) + (b >> (i * 8) & 255)).min(255) << (i * 8)).sum::<u32>()
+            };
+            assert!(all.iter().zip(&below).zip(&above).all(|((c, a), b)| *c == sum(*a, *b)));
+        }
     }
 
     #[test]

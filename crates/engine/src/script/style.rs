@@ -85,7 +85,7 @@ text-size-adjust text-transform text-underline-offset text-underline-position te
 text-wrap-style top touch-action transform transform-box transform-origin transform-style transition \
 transition-delay transition-duration transition-property transition-timing-function translate unicode-bidi \
 user-select vector-effect vertical-align view-timeline view-timeline-axis view-timeline-inset view-timeline-name \
-view-transition-name visibility white-space white-space-collapse widows width will-change word-break \
+view-transition-class view-transition-name visibility white-space white-space-collapse widows width will-change word-break \
 word-spacing word-wrap writing-mode x y z-index zoom -webkit-animation -webkit-appearance -webkit-box-orient \
 -webkit-box-shadow -webkit-font-smoothing -webkit-line-clamp -webkit-mask-image -webkit-mask-position-x \
 -webkit-mask-position-y -webkit-overflow-scrolling -webkit-tap-highlight-color -webkit-text-fill-color \

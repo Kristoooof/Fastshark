@@ -2084,7 +2084,7 @@ const again = a => { if (a && a[S].id && a.playState !== 'finished') { const t =
 const begin = a => {
   const s = a[S], e = s.effect; if (!e || !e.target) return;
   const t = e[S].times, frames = e[S].frames.map(f => { const all = []; for (const k in f) if (!['offset', 'easing', 'composite', 'computedOffset'].includes(k) && f[k] !== null && f[k] !== undefined) all.push(kebab(k), String(f[k])); return [f.offset, f.easing ? String(f.easing) : null, all, String(f.composite || '')]; });
-  s.id = $.animate(e.target, e.pseudoElement, frames, [+t.delay, +t.endDelay, t.duration === 'auto' ? 0 : +t.duration, +t.iterations, +t.iterationStart], String(t.direction), String(t.fill), String(t.easing), String(e.composite));
+  const part = viewPart(e.target, e.pseudoElement); s.id = $.animate(part || e.target, part ? null : e.pseudoElement, frames, [+t.delay, +t.endDelay, t.duration === 'auto' ? 0 : +t.duration, +t.iterations, +t.iterationStart], String(t.direction), String(t.fill), String(t.easing), String(e.composite));
   moving.set(s.id, a); if (s.rate !== 1) $.motion(s.id, 'rate', s.rate); drives(a);
 };
 // What moves an animation instead of time.
@@ -2144,6 +2144,7 @@ const wrapMotion = (e, [id, kind, name]) => {
   a = new (kind === 'animation' ? CSSAnimation : CSSTransition)(null); Object.assign(a[S], { id, state: 'running', styled: kind === 'animation' });
   a[S].called = name;
   const effect = Object.create(KeyframeEffect.prototype); effect[S] = { frames: [], times: { ...TIMES }, of: a, target: e, pseudoElement: null, composite: 'replace' }; a[S].effect = effect;
+  const text = views.used() ? views('textOf')(e) : null; if (text) { effect[S].target = doc.documentElement; effect[S].pseudoElement = text; }
   moving.set(id, a); return a;
 };
 hidden(Element.prototype, 'animate', { animate(frames, options) { const o = options && typeof options === 'object' ? options : {}, a = new Animation(new KeyframeEffect(this, frames, options), o.timeline); if (o.rangeStart !== undefined) a[S].from = rangeText(o.rangeStart, 'rangeStart'); if (o.rangeEnd !== undefined) a[S].to = rangeText(o.rangeEnd, 'rangeEnd'); if (options && options.id) a.id = String(options.id); a.play(); return a; } }.animate);
@@ -4001,7 +4002,7 @@ Object.assign(IdleDeadline.prototype, { timeRemaining() { return Math.max(0, thi
 define('requestIdleCallback', f => setTimeout(() => f(new IdleDeadline(S, { didTimeout: false, end: now() + 40 })), 1));
 define('cancelIdleCallback', id => { $.clear(+id); });
 { const all = { postTask: (f, o = {}) => new Promise((ok, no) => setTimeout(() => { try { ok(f()); } catch (x) { no(x); } }, o.delay || 0)), yield: () => new Promise(ok => $.task(ok)) }; replaceable('scheduler', () => all); }
-define('getComputedStyle', (e, pseudo = undefined) => { if (!$.isNode(e)) throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'."); return $.computed(e, pseudo ? String(pseudo) : ''); });
+define('getComputedStyle', (e, pseudo = undefined) => { if (!$.isNode(e)) throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'."); const part = viewPart(e, pseudo); return $.computed(part || e, pseudo && !part ? String(pseudo) : ''); });
 define('getSelection', () => selection);
 define('alert', (m = undefined) => { $.dialog('alert', m === undefined ? '' : String(m), ''); });
 define('confirm', (m = undefined) => $.dialog('confirm', m === undefined ? '' : String(m), '') !== null);
@@ -6429,6 +6430,9 @@ const hearingKit = () => {
   handlers(SpeechRecognition.prototype, 'audiostart audioend end error nomatch result soundstart soundend speechstart speechend start');
   const all = { SpeechGrammar, SpeechGrammarList, SpeechRecognition, SpeechRecognitionEvent, SpeechRecognitionErrorEvent }; for (const k in all) tagged(all[k]); for (const k in all) all['webkit' + (k === 'SpeechRecognitionErrorEvent' ? 'SpeechRecognitionError' : k)] = all[k]; return all;
 };
+const views = $.worker ? Object.assign(() => {}, { used: () => false }) : onDemand(() => $.viewKit()({ $, S, doc, need, sealed, getters, hidden, marked, inner: r => { (r[CACHE] || (r[CACHE] = {})).mode = 'closed'; } }), ['ViewTransition', 'ViewTransitionTypeSet']);
+// The parts of a page that turns into another one, which are elements here.
+const viewPart = (e, pseudo) => pseudo && views.used() && e === doc.documentElement && String(pseudo).startsWith('::view-transition') ? views('find')(String(pseudo)) : null;
 if (!$.worker) onDemand(hearingKit, ['SpeechGrammar', 'SpeechGrammarList', 'SpeechRecognition', 'SpeechRecognitionEvent', 'SpeechRecognitionErrorEvent', 'webkitSpeechGrammar', 'webkitSpeechGrammarList', 'webkitSpeechRecognition', 'webkitSpeechRecognitionEvent', 'webkitSpeechRecognitionError']);
 if (!$.worker) onDemand(speechKit, ['SpeechSynthesis', 'SpeechSynthesisUtterance', 'SpeechSynthesisVoice', 'SpeechSynthesisEvent', 'SpeechSynthesisErrorEvent', 'speechSynthesis']);
 
@@ -6455,14 +6459,8 @@ if ($.secure && !$.worker) {
 if (!$.worker) {
   const HTMLAllCollection = sealed('HTMLAllCollection', ''), every = () => doc.getElementsByTagName('*'), named = n => { const l = [...every()].filter(e => e.id === n || /^(a|button|embed|form|frame|frameset|iframe|img|input|map|meta|object|select|textarea)$/.test(e.localName) && e.getAttribute('name') === n); return l.length < 2 ? l[0] || null : l; };
   getters(HTMLAllCollection.prototype, { length: () => every().length }); Object.assign(HTMLAllCollection.prototype, { item: (k = undefined) => k === undefined ? null : /^\d+$/.test(k) ? every()[k] || null : named(String(k)), namedItem: n => named(String(n)) }); hidden(HTMLAllCollection.prototype, Symbol.iterator, () => every()[Symbol.iterator]()); Object.setPrototypeOf(Object($.all), HTMLAllCollection.prototype);
-  // Another state of the page, at once: moving pictures in between may always be left out.
-  const ViewTransition = sealed('ViewTransition', 'updateCallbackDone ready finished types'), ViewTransitionTypeSet = sealed('ViewTransitionTypeSet', ''); let running = null;
-  getters(ViewTransitionTypeSet.prototype, { size() { return this[S].size; } }); for (const k of ['add', 'delete', 'has', 'clear', 'forEach', 'entries', 'keys', 'values']) ViewTransitionTypeSet.prototype[k] = { [k](...a) { if (/^(add|delete|has)$/.test(k)) { need(a, 1); a[0] = String(a[0]); } const v = this[S][k](...a); return k === 'add' ? this : v; } }[k]; hidden(ViewTransitionTypeSet.prototype, Symbol.iterator, ViewTransitionTypeSet.prototype.values);
-  ViewTransition.prototype.skipTransition = { skipTransition() {} }.skipTransition;
-  hidden(Document.prototype, 'startViewTransition', { startViewTransition(o = undefined) {
-    const update = typeof o === 'function' ? o : o && o.update, types = new ViewTransitionTypeSet(S, new Set(o && o.types || [])), done = new Promise(go => $.task(go)).then(() => update ? update() : undefined).then(() => {});
-    const ready = done.then(() => { throw new DOMException('Transition was skipped', 'AbortError'); }), finished = done.then(() => { if (running === t) running = null; }), t = new ViewTransition(S, { updateCallbackDone: done, ready, finished, types }); ready.catch(() => {}); running = t; return t;
-  } }.startViewTransition); getters(Document.prototype, { activeViewTransition: () => running });
+  hidden(Document.prototype, 'startViewTransition', { startViewTransition(callbackOptions = undefined) { return views('start')(callbackOptions); } }.startViewTransition);
+  getters(Document.prototype, { activeViewTransition: () => views.used() ? views('active')() : null });
 }
 
 // ---- Drawings with depth ----

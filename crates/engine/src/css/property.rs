@@ -614,6 +614,10 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("flex-flow", &["flex-direction", "flex-wrap"]),
     ("gap", &["row-gap", "column-gap"]),
     ("list-style", &["list-style-type", "list-style-position"]),
+    ("animation", &["animation-name", "animation-duration", "animation-delay", "animation-timing-function",
+                   "animation-iteration-count", "animation-direction", "animation-fill-mode", "animation-play-state",
+                   "animation-composition", "animation-timeline", "animation-range"]),
+    ("transition", &["transition-property", "transition-duration", "transition-delay", "transition-timing-function"]),
     ("text-decoration", &["text-decoration-line", "text-decoration-color", "text-decoration-style", "text-decoration-thickness"]),
     ("overflow", &["overflow-x", "overflow-y"]),
     ("", &["display", "position", "box-sizing", "visibility", "pointer-events", "user-select", "-webkit-user-select", "counter-reset", "counter-increment", "counter-set", "opacity", "z-index", "isolation", "will-change", "contain", "perspective", "transform-style", "mix-blend-mode", "backdrop-filter", "width", "height", "min-width",
@@ -1255,7 +1259,9 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             let y = w.get(1).map_or(Some(x), |c| Overflow::parse(&keyword(c)?))?;
             Property::Overflow([(name != "overflow-y").then_some(x), (name != "overflow-x").then_some(y)])
         }
-        n if n.contains("animation") || n.contains("transition") || n.contains("timeline") => {
+        n if (n.contains("animation") || n.contains("transition") || n.contains("timeline"))
+            && !n.starts_with("view-transition") =>
+        {
             let parts = super::motion::parse(n.strip_prefix("-webkit-").unwrap_or(n), v)?;
             out.extend(parts.into_iter().map(Property::Motion));
             return Some(());
@@ -1293,6 +1299,11 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
                 out.push(Property::Word(small::Word::ContainHeight, if name.ends_with("-size") { b } else { a }));
             }
             return Some(());
+        }
+        "view-transition-name" => {
+            out.extend(small::parse(name, &w)?.into_iter().map(|(w, r)| Property::Word(w, r)));
+            // The document has this name, and needs nothing of the sort.
+            Property::Context(7, k.is_none_or(|k| k != "none" && k != "root"), false)
         }
         "isolation" => Property::Context(0, k? == "isolate", false),
         "will-change" => {

@@ -515,6 +515,11 @@ fn need<const N: usize>(all: &mut [u16; N], feature: u64) {
     }
 }
 
+/// The elements that such a change is shown with, see `views.js`.
+pub const VIEW: &str = "fsview";
+pub const VIEW_OLD: &str = "fsviewold";
+pub const VIEW_NEW: &str = "fsviewnew";
+
 /// Rules may reach across the border of a shadow tree.
 #[derive(Clone, Debug, Default)]
 pub enum Reach {
@@ -526,6 +531,19 @@ pub enum Reach {
     Slotted(Vec<Selector>),
     /// Into the shadow tree of an element, to its parts of these names.
     Part(Vec<Box<str>>),
+    /// To what is shown while the page turns into another one.
+    View(ViewPart),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewPart {
+    /// The element that it is here, see `views.js`.
+    pub tag: &'static str,
+    /// `None`: all of them.
+    pub name: Option<Box<str>>,
+    pub classes: Vec<Box<str>>,
+    /// There is no other one beside it.
+    pub alone: bool,
 }
 
 /// Parses a selector list. Invalid lists yield `None`, as the whole rule is dropped.
@@ -776,9 +794,22 @@ impl<'a> Parser<'a> {
                     out.push(self.attribute()?);
                     *spec += CLASS;
                 }
+                Some(':') if self.src[self.pos..].starts_with("::view-transition") => {
+                    self.pos += 2;
+                    self.reach = Reach::View(self.view_part(spec)?);
+                }
                 Some(':') => {
                     self.pos += 1;
-                    if self.eat(':') {
+                    if matches!(self.reach, Reach::View(_)) {
+                        // The only thing that may be asked there.
+                        let is_alone = self.name()?.eq_ignore_ascii_case("only-child");
+                        let Reach::View(v) = &mut self.reach else { return None };
+                        v.alone = is_alone;
+                        *spec += CLASS;
+                        if !is_alone {
+                            return None;
+                        }
+                    } else if self.eat(':') {
                         *spec += TAG;
                         if self.src[self.pos..].starts_with("slotted(") {
                             self.pos += "slotted".len();
@@ -802,6 +833,33 @@ impl<'a> Parser<'a> {
         (self.pos > start).then_some(out)
     }
 
+    fn view_part(&mut self, spec: &mut u32) -> Option<ViewPart> {
+        let tag = match self.name()?.to_ascii_lowercase().as_str() {
+            "view-transition" => {
+                *spec += TAG;
+                return Some(ViewPart { tag: VIEW, name: None, classes: Vec::new(), alone: false });
+            }
+            "view-transition-group" => "fsviewgroup",
+            "view-transition-image-pair" => "fsviewpair",
+            "view-transition-old" => VIEW_OLD,
+            "view-transition-new" => VIEW_NEW,
+            _ => return None,
+        };
+        let all = self.argument()?.trim();
+        let mut parts = all.split('.');
+        let name = parts.next()?;
+        let classes: Vec<Box<str>> = parts.map(Into::into).collect();
+        let is_name = |n: &str| !n.is_empty() && !n.contains(|c: char| c.is_whitespace() || "*,:()[]".contains(c));
+        if !(name == "*" || name.is_empty() && !classes.is_empty() || is_name(name))
+            || !classes.iter().all(|c| is_name(c))
+        {
+            return None;
+        }
+        let name = Some(name).filter(|n| !matches!(*n, "" | "*")).map(Into::into);
+        *spec += if name.is_some() { TAG } else { 0 } + CLASS * classes.len() as u32;
+        Some(ViewPart { tag, name, classes, alone: false })
+    }
+
     fn pseudo_element(&mut self) -> Option<Pseudo> {
         match self.name()?.to_ascii_lowercase().as_str() {
             "before" => Some(Pseudo::Before),
@@ -809,11 +867,7 @@ impl<'a> Parser<'a> {
             "details-content" => Some(Pseudo::DetailsContent),
             "target-text" => Some(Pseudo::highlight(TARGET_TEXT)),
             "highlight" => Some(self.argument().map_or(Pseudo::Other, Pseudo::highlight)),
-            "cue"
-            | "view-transition-group"
-            | "view-transition-old"
-            | "view-transition-new"
-            | "view-transition-image-pair" => {
+            "cue" => {
                 self.argument();
                 Some(Pseudo::Other)
             }
@@ -822,7 +876,7 @@ impl<'a> Parser<'a> {
             "selection" | "-moz-selection" => Some(Pseudo::Selection),
             "first-letter" => Some(Pseudo::FirstLetter),
             "first-line" => Some(Pseudo::FirstLine),
-            "view-transition" | "grammar-error" | "spelling-error" => Some(Pseudo::Other),
+            "grammar-error" | "spelling-error" => Some(Pseudo::Other),
             "placeholder" | "-webkit-input-placeholder" => Some(Pseudo::Placeholder),
             "-webkit-slider-runnable-track" => Some(Pseudo::Track),
             "-webkit-slider-thumb" => Some(Pseudo::Thumb),
@@ -1000,6 +1054,20 @@ impl<'a> Parser<'a> {
                 };
                 Simple::Attr { name: name.into(), op: AttrOp::Exists, value: "".into(), ignore_case: false }
             }
+            "active-view-transition" => {
+                let name = "data-fastshark-view".into();
+                Simple::Attr { name, op: AttrOp::Exists, value: "".into(), ignore_case: false }
+            }
+            "active-view-transition-type" => {
+                let is_name =
+                    |t: &str| !t.is_empty() && !t.contains(|c: char| c.is_whitespace() || "\"'\\,()".contains(c));
+                let all: Vec<&str> = self.argument()?.split(',').map(str::trim).collect();
+                if !all.iter().all(|t| is_name(t)) {
+                    return None;
+                }
+                let all: Vec<String> = all.iter().map(|t| format!("[data-fastshark-view~=\"{t}\"]")).collect();
+                Simple::Is(list(&all.join(","), self.depth + 1, false)?)
+            }
             "state" => {
                 let value = self.argument()?.trim().into();
                 let name = "data-fastshark-states".into();
@@ -1106,7 +1174,7 @@ impl Selector {
         let reach = match &self.reach {
             Reach::Own | Reach::Host => SELF,
             // These mean something else than the element they look at.
-            Reach::Slotted(_) | Reach::Part(_) => SELF | BELOW,
+            Reach::Slotted(_) | Reach::Part(_) | Reach::View(_) => SELF | BELOW,
         };
         let name = |s: &Simple| match s {
             Simple::Id(c) => Some((0, feature(b'#', c))),

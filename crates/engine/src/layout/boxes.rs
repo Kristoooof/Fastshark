@@ -4,7 +4,7 @@ use super::Resources;
 use super::field::Edited;
 use crate::css::property::{Clear, Display, Float, ListStyle, Position, Size, TextAlign, WhiteSpace};
 use crate::css::property::{LineHeight, Wide};
-use crate::css::selector::Pseudo;
+use crate::css::selector::{Pseudo, VIEW_NEW, VIEW_OLD};
 use crate::css::values::Lp;
 use crate::css::words::Word;
 use crate::dom::{Document, NodeId};
@@ -430,7 +430,9 @@ impl Builder<'_> {
         matches!(
             self.doc.tag(id),
             Some(
-                "img"
+                VIEW_OLD
+                    | VIEW_NEW
+                    | "img"
                     | "svg"
                     | "canvas"
                     | "video"
@@ -474,6 +476,10 @@ impl Builder<'_> {
             b
         };
         Some(match self.doc.tag(id)? {
+            VIEW_OLD | VIEW_NEW if self.doc.host(self.doc.top(id)).is_some_and(|h| self.doc.adds_to(h)) => {
+                let natural = (self.number(id, "width")?, self.number(id, "height")?);
+                BoxNode::new(id, style, BoxKind::Image { data: Some(super::views::holder().clone()), natural })
+            }
             "img" => {
                 match super::image_source(self.doc, id, self.viewport).and_then(|s| self.resources.images.get(s)) {
                     Some(i) => {

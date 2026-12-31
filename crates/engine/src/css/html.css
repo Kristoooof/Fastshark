@@ -5,6 +5,7 @@ pre, search, section, summary, ul, xmp, listing, plaintext { display: block; uni
 area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style, template, title,
 audio:not([controls]), [hidden], dialog:not([open]), input[type=hidden] { display: none }
 html { color: light-dark(#000, #fff) }
+:root { view-transition-name: root }
 body { margin: 8px }
 p, blockquote, figure, dl, ul, ol, menu, dir, pre, listing, xmp, plaintext { margin: 1em 0 }
 blockquote, figure { margin-left: 40px; margin-right: 40px }

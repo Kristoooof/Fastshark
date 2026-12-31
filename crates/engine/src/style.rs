@@ -655,6 +655,13 @@ impl ComputedStyle {
                 let name = src.words.get(Word::ListName).to_string();
                 self.words.set(Word::ListName, &name);
             }
+            n if n.starts_with("animation") || n.starts_with("transition") => {
+                if self.motion.is_some() || src.motion.is_some() {
+                    let mut m = self.motion.as_deref().cloned().unwrap_or_default();
+                    m.copy_from(n, src.motion.as_deref().unwrap_or(&Motion::default()));
+                    self.motion = Some(m).filter(|m| *m != Motion::default()).map(Arc::new);
+                }
+            }
             "counter-reset" => copy!(counter_reset),
             "counter-increment" => copy!(counter_increment),
             "counter-set" => copy!(counter_set),
@@ -2146,6 +2153,19 @@ impl<'a> Cascade<'a> {
         for slot in std::iter::successors(self.flat.slot_of(id), |s| self.flat.slot_of(*s)).take(64) {
             run(doc.top(slot), 0, &|s| match &s.reach {
                 Reach::Slotted(l) => l.iter().any(|s| s.matches(doc, id, state)) && s.matches(doc, slot, state),
+                _ => false,
+            });
+        }
+        if let Some(host) = doc.host(tree).filter(|h| doc.adds_to(*h)) {
+            let is_alone = || doc.parent(id).is_some_and(|p| doc.children(p).count() == 1);
+            run(doc.top(host), 2, &|s| match &s.reach {
+                Reach::View(v) => {
+                    doc.tag(id) == Some(v.tag)
+                        && v.name.as_ref().is_none_or(|n| doc.attr(id, "name") == Some(n))
+                        && v.classes.iter().all(|c| has_class(doc.attr(id, "class").unwrap_or_default(), c))
+                        && (!v.alone || is_alone())
+                        && s.matches(doc, host, state)
+                }
                 _ => false,
             });
         }

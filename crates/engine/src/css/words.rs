@@ -133,6 +133,9 @@ words! {
     // The address of a picture whose shape counts, after [`SHAPE`].
     ShapeImage = "-shape-image-", false, "none", Is(|_| None);
     ShapeThreshold = "shape-image-threshold", false, "0", Is(threshold);
+    // What becomes a part of its own while the page turns into another one.
+    ViewName = "view-transition-name", false, "none", Is(view_name);
+    ViewClass = "view-transition-class", false, "none", Is(view_class);
     Resize = "resize", false, "none", Of("none both horizontal vertical block inline");
 }
 
@@ -654,6 +657,19 @@ fn echo(w: &[&Cv]) -> Option<String> {
     };
     let all: Option<Vec<String>> = w.iter().map(one).collect();
     all.map(|l| l.join(" ").replace(" ,", ",")).filter(|t| !t.is_empty())
+}
+
+fn view_name(w: &[&Cv]) -> Option<String> {
+    let [Cv::Ident(name)] = w else { return None };
+    let known = ["none", "auto", "match-element"].into_iter().find(|k| name.eq_ignore_ascii_case(k));
+    Some(known.map_or_else(|| name.clone(), str::to_string))
+}
+
+fn view_class(w: &[&Cv]) -> Option<String> {
+    let names: Option<Vec<&str>> = w.iter().map(|c| if let Cv::Ident(n) = c { Some(&**n) } else { None }).collect();
+    let names =
+        names.filter(|l| !l.is_empty() && (l.len() == 1 || !l.iter().any(|n| n.eq_ignore_ascii_case("none"))))?;
+    Some(if names[0].eq_ignore_ascii_case("none") { "none".into() } else { names.join(" ") })
 }
 
 fn quotes(w: &[&Cv]) -> Option<String> {

@@ -124,6 +124,7 @@ impl Layout {
             lit: None,
             follows: self.follows.clone(),
             snaps: self.snaps,
+            veil: self.veil,
             order: self.order.clone(),
         })
     }

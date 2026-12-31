@@ -344,6 +344,31 @@ impl Motion {
         }
     }
 
+    /// Takes one property over from another element.
+    pub fn copy_from(&mut self, name: &str, o: &Motion) {
+        macro_rules! copy {
+            ($($field:ident),*) => {{ $(self.$field = o.$field.clone();)* }};
+        }
+        match name {
+            "animation-name" => copy!(names),
+            "animation-duration" => copy!(durations),
+            "animation-delay" => copy!(delays),
+            "animation-timing-function" => copy!(easings),
+            "animation-iteration-count" => copy!(counts),
+            "animation-direction" => copy!(directions),
+            "animation-fill-mode" => copy!(fills),
+            "animation-play-state" => copy!(paused),
+            "animation-composition" => copy!(composes),
+            "animation-timeline" => copy!(timelines),
+            "animation-range" => copy!(starts, ends),
+            "transition-property" => copy!(properties),
+            "transition-duration" => copy!(change_durations),
+            "transition-delay" => copy!(change_delays),
+            "transition-timing-function" => copy!(change_easings),
+            _ => {}
+        }
+    }
+
     /// Animations with their name, and whether they are paused.
     pub fn animations(&self) -> impl Iterator<Item = (&str, Timing, bool)> {
         self.names.iter().enumerate().filter(|(_, n)| &***n != "none").map(|(i, n)| {

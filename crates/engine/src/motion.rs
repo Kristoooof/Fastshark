@@ -561,6 +561,9 @@ struct Running {
     by: Option<Driver>,
     /// Its timeline does not go anywhere at the moment.
     idle: bool,
+    /// What the style said last about standing still. A script may have changed
+    /// it since.
+    stopped: bool,
 }
 
 /// What moves an animation instead of time.
@@ -873,6 +876,7 @@ impl Animator {
                     done: false,
                     by: None,
                     idle: false,
+                    stopped: false,
                 },
             };
             let by = motion.and_then(|m| m.by(name)).map(Driver::Css);
@@ -887,8 +891,9 @@ impl Animator {
             }
             r.easing = easing;
             r.how = motion.map_or(Compose::Replace, |m| m.compose(name));
+            let is_new = std::mem::replace(&mut r.stopped, *paused) != *paused;
             match (paused, r.hold) {
-                _ if r.by.is_some() => {}
+                _ if r.by.is_some() || !is_new => {}
                 (true, None) => r.hold = Some(r.local(self.now)),
                 (false, Some(at)) => {
                     r.hold = None;
@@ -984,6 +989,7 @@ impl Animator {
                 done: false,
                 by: None,
                 idle: false,
+                stopped: false,
             };
             self.notice(key, "transitionrun", &r);
             list.push(r);
@@ -1152,6 +1158,7 @@ impl Animator {
             done: false,
             by: None,
             idle: false,
+            stopped: false,
         };
         let list = self.all.entry(key).or_default();
         let at = list.iter().position(|r| matches!(r.origin, Origin::Transition(_))).unwrap_or(list.len());
@@ -1213,6 +1220,20 @@ impl Animator {
             "finish" if end.is_finite() => {
                 let at = if r.rate < 0.0 { 0.0 } else { end };
                 (r.hold, r.start, r.done) = (None, Some(now - at / r.rate), true);
+                // It has come to its end, whoever brought it there.
+                let kinds: &[&'static str] = match (&r.origin, r.seen.0) {
+                    (Origin::Css(_), Phase::Before) => &["animationstart", "animationend"],
+                    (Origin::Css(_), Phase::Active) => &["animationend"],
+                    (Origin::Transition(_), Phase::Before) => &["transitionstart", "transitionend"],
+                    (Origin::Transition(_), Phase::Active) => &["transitionend"],
+                    _ => &[],
+                };
+                r.seen.0 = Phase::After;
+                let (name, length) = (r.name(), r.length() as f32 / 1000.0);
+                self.notices.extend(kinds.iter().map(|kind| {
+                    let elapsed = if kind.ends_with("start") { 0.0 } else { length };
+                    Notice { key, kind, name: name.clone(), elapsed, id }
+                }));
             }
             "cancel" => {
                 if let Some(l) = self.all.get_mut(&key) {

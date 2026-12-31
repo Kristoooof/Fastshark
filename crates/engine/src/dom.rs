@@ -95,6 +95,8 @@ pub struct Document {
     /// Shadow trees by their host, and the other way round. Their top is a
     /// fragment without a parent, so nobody gets in by accident.
     shadows: BTreeMap<NodeId, NodeId>,
+    /// A host that shows its own children in front of its shadow tree.
+    adds: Option<NodeId>,
     hosts: BTreeMap<NodeId, NodeId>,
     /// Shadow trees that take the focus for their hosts.
     pub delegates: HashSet<NodeId>,
@@ -222,6 +224,11 @@ impl Document {
 
     pub fn has_shadows(&self) -> bool {
         !self.shadows.is_empty()
+    }
+
+    /// Whether the shadow tree of this element comes after what it has itself.
+    pub fn adds_to(&self, host: NodeId) -> bool {
+        self.adds == Some(host)
     }
 
     /// Hosts with the top of their shadow tree.
@@ -445,6 +452,7 @@ impl DomBuilder {
                 quirks: false,
                 free: NONE,
                 shadows: BTreeMap::new(),
+                adds: None,
                 hosts: BTreeMap::new(),
                 delegates: HashSet::default(),
                 odds: Arc::default(),
@@ -735,6 +743,20 @@ impl DomBuilder {
         root
     }
 
+    /// A shadow tree for what the browser itself shows on top of an element.
+    pub fn add_layer(&mut self, host: NodeId) -> NodeId {
+        let root = self.attach_shadow(host);
+        self.edit().adds = Some(host);
+        root
+    }
+
+    pub fn drop_layer(&mut self) {
+        let doc = self.edit();
+        if let Some(root) = doc.adds.take().and_then(|h| doc.shadows.remove(&h)) {
+            doc.hosts.remove(&root);
+        }
+    }
+
     /// Turns `<template shadowrootmode>` into shadow trees.
     pub fn declared_shadows(&mut self, inside: NodeId) {
         let doc = &self.doc;
@@ -879,6 +901,7 @@ impl DomBuilder {
             quirks: old.quirks,
             free: old.free,
             shadows: old.shadows.clone(),
+            adds: old.adds,
             hosts: old.hosts.clone(),
             delegates: old.delegates.clone(),
             odds: old.odds.clone(),

@@ -18,12 +18,13 @@ mod inline;
 pub mod restyle;
 pub mod snap;
 mod table;
+pub mod views;
 
 use crate::css::background::Layers;
 use crate::css::color::{self, Color};
 use crate::css::effects;
 use crate::css::property::Display;
-use crate::css::property::{Align, BorderStyle, Clear, Float, ListStyle, Overflow, Pointer, Position, Size};
+use crate::css::property::{Align, Blend, BorderStyle, Clear, Float, ListStyle, Overflow, Pointer, Position, Size};
 use crate::css::selector::Pseudo;
 use crate::css::shape::Around;
 use crate::css::sheet::Viewport;
@@ -87,6 +88,9 @@ pub struct Fragment {
     pub glass: bool,
     /// Something in it looks different wherever the page is scrolled to.
     pub still: bool,
+    /// Colours of something in it are mixed with what lies below that, but not
+    /// with what is below the box.
+    pub mixes: bool,
     /// Something inside may stay where it is while the page scrolls.
     pub sticks: bool,
     /// Scrolling comes to rest at certain places in here.
@@ -99,6 +103,8 @@ pub struct Fragment {
     pub gap: Option<Box<[f32; 3]>>,
     /// It only covers what is below, and is no part of the element.
     pub covers: bool,
+    /// It will be painted many times and stay the same.
+    pub lasts: bool,
 }
 
 /// Scroll offsets of boxes inside the page.
@@ -171,7 +177,10 @@ impl Fragment {
         let mut glass = style.backdrop.is_some() && !is_text;
         let fixed = |l: &Arc<Layers>| (0..l.images.len()).any(|i| l.is_fixed(i));
         let mut still = style.layers.as_ref().is_some_and(fixed) && !is_text;
+        let mut mixes = false;
         for c in &children {
+            let f = &*c.frag;
+            mixes |= f.is_box() && f.style.blend != Blend::Normal || f.mixes && !crate::paint::is_context(f);
             glass |= c.frag.glass;
             snaps |= c.frag.snaps;
             still |= c.frag.still;
@@ -201,12 +210,14 @@ impl Fragment {
             flow: 0.0,
             glass,
             still,
+            mixes,
             sticks,
             snaps,
             leaks: false,
             depth: None,
             gap: None,
             covers: false,
+            lasts: false,
         }
     }
 
@@ -330,6 +341,8 @@ pub struct Layout {
     pub follows: Vec<NodeId>,
     /// Scrolling comes to rest at certain places somewhere.
     pub snaps: bool,
+    /// The mouse only finds this one.
+    pub veil: Option<NodeId>,
     /// Where those boxes come in the page that belong to it as a whole.
     order: Arc<Order>,
 }
@@ -416,6 +429,9 @@ impl Layout {
     /// What is at a position of the visible area.
     pub fn hit(&self, x: f32, y: f32, scroll: f32, scrolls: &Scrolls) -> Hit {
         let mut h = Hit::default();
+        if self.veil.is_some() {
+            return Hit { node: self.veil, ..h };
+        }
         let port = (0.0, self.viewport.height);
         let fixed = self
             .fixed_in_order()
@@ -1348,6 +1364,7 @@ pub fn layout_again(
         lit: None,
         follows: ctx.follows.take(),
         snaps,
+        veil: None,
     };
     (layout, kept)
 }

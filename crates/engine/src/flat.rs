@@ -48,6 +48,10 @@ impl Flat {
     pub fn new(doc: &Document) -> Flat {
         let mut f = Flat::default();
         for (host, root) in doc.shadows() {
+            if doc.adds_to(host) {
+                f.slots.insert(host, doc.children(host).chain(doc.children(root)).collect());
+                continue;
+            }
             let slots = slots_in(doc, root);
             if slots.is_empty() {
                 continue;
@@ -75,6 +79,9 @@ impl Flat {
         if let Some(host) = doc.host(p) {
             return Some(host);
         }
+        if doc.adds_to(p) {
+            return Some(p);
+        }
         if doc.shadow_root(p).is_some() {
             return self.slot_of(id);
         }
@@ -84,11 +91,11 @@ impl Flat {
 
     pub fn children<'a>(&'a self, doc: &'a Document, id: NodeId) -> Children<'a> {
         if doc.has_shadows() {
-            if let Some(root) = doc.shadow_root(id) {
-                return Children::Linked(doc, doc.first_child(root));
-            }
             if let Some(all) = self.slots.get(&id) {
                 return Children::Listed(all.iter());
+            }
+            if let Some(root) = doc.shadow_root(id) {
+                return Children::Linked(doc, doc.first_child(root));
             }
         }
         Children::Linked(doc, doc.first_child(id))

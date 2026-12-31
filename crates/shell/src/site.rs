@@ -996,6 +996,7 @@ impl Site {
                 None => {}
             }
         }
+        paint::spare::tidy(now).into_iter().for_each(&mut later);
         next
     }
 

@@ -1288,6 +1288,11 @@ fn first_line() {
 }
 
 #[test]
+fn view_transitions() {
+    compare("view_transitions");
+}
+
+#[test]
 fn own_objects() {
     compare("own_objects");
 }
