@@ -130,6 +130,7 @@ pub fn fetch(
                         engine.storage.clear_site(None);
                         engine.depot.clear(|_| true);
                     }
+                    ("note", o) => crate::notes::choose(o, None),
                     ("all", "cache") => engine.net.cache.iter().for_each(|c| c.clear()),
                     _ => {}
                 }
@@ -424,6 +425,17 @@ fn data_page(engine: &Engine) -> String {
             "</table><p style='margin-top:16px'><a href=\"{}\">Minden süti törlése</a></p>",
             command("data", "all", "cookies")
         );
+    }
+    let notes = crate::notes::choices();
+    if !notes.is_empty() {
+        out.push_str(
+            "<h2>Értesítések</h2><p>Ezeknél a webhelyeknél döntöttél már. Törlés után újra megkérdezhetik.</p><table>",
+        );
+        for (origin, may) in &notes {
+            let (link, word) = (command("data", "note", origin), if *may { "küldhet" } else { "nem küldhet" });
+            let _ = write!(out, "<tr><td>{}<td>{word}<td><a href=\"{link}\">Törlés</a>", escape(origin));
+        }
+        out.push_str("</table>");
     }
     if let Some(c) = &engine.net.cache {
         let _ = write!(

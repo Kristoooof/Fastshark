@@ -19,6 +19,7 @@ mod history;
 mod internal;
 mod keys;
 mod menu;
+mod notes;
 mod os;
 mod pads;
 mod picker;
@@ -213,6 +214,9 @@ fn run() -> Result<(), String> {
             (Some(path), _) => headless::screenshot(engine, &urls[0], &path, &page),
             (_, n) => headless::bench(engine, &urls, n.unwrap_or(1).max(1), &page),
         };
+    }
+    if let Some(d) = &dir {
+        notes::open(d);
     }
     let opened = dir.map(|d| profile::Profile::open(d, &mut engine));
     let profile = opened.unwrap_or_else(|| Ok(Default::default())).unwrap_or_else(|e| {

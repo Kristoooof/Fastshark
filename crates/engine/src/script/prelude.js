@@ -6131,6 +6131,42 @@ const keyKit = () => {
 };
 let keyRing = null;
 
+// ---- Notifications ----
+
+const NOTES = new Map(), write64 = b => btoa(Array.from(b, c => String.fromCharCode(c)).join('')), read64 = t => Uint8Array.from(atob(t), c => c.charCodeAt(0));
+const noteWith = (title, o) => {
+  if (o !== undefined && o !== null && typeof o !== 'object') throw new TypeError("The provided value is not of type 'NotificationOptions'."); o = o || {};
+  const s = { title: String(title), dir: 'auto', lang: '', body: '', tag: '', icon: '', badge: '', data: null, silent: false, requireInteraction: false };
+  for (const k in s) if (k !== 'title' && o[k] !== undefined) s[k] = k === 'data' ? structuredClone(o[k]) : k === 'silent' ? !!o[k] : k === 'requireInteraction' ? !!o[k] : String(o[k]);
+  if (!['auto', 'ltr', 'rtl'].includes(s.dir)) throw new TypeError(`The provided value '${s.dir}' is not a valid enum value of type NotificationDirection.`);
+  for (const k of ['icon', 'badge']) if (s[k]) { const u = $.url(s[k], $.worker ? location.href : document.baseURI); s[k] = u ? u[0] : ''; } return s;
+};
+// Nobody waits long for the picture.
+const noteIcon = url => !url ? Promise.resolve(null) : Promise.race([fetch(url).then(r => r.ok ? r.arrayBuffer() : null).then(b => b && $.noteIcon(b)), new Promise(ok => setTimeout(ok, 2000, null))]).catch(() => null);
+class Notification extends EventTarget {
+  constructor(title, options = {}) {
+    if (!arguments.length) throw new TypeError("Failed to construct 'Notification': 1 argument required, but only 0 present."); super();
+    if (title === S) { hidden(this, S, options); return; }
+    if ($.worker && $.worker[3]) throw new TypeError("Failed to construct 'Notification': Illegal constructor. Use ServiceWorkerRegistration.showNotification() instead.");
+    const s = noteWith(title, options); hidden(this, S, s); const bad = () => $.task(() => dispatch(this, trust(new Event('error')), true));
+    if ($.noteMay() !== 'granted') { bad(); return; }
+    void noteIcon(s.icon).then(icon => { if (s.over) return; if (s.tag) for (const n of NOTES.values()) if (n[S].tag === s.tag) n.close(); const id = $.noteShow(s.title, s.body, !!s.silent, s.requireInteraction, icon); if (id === null) bad(); else { s.id = id; NOTES.set(id, this); } });
+  }
+  close() { const s = this[S]; if (s.over) return; s.over = true; if (s.kept) $.noteCloseKept(s.kept); else if (s.id) { $.noteClose(s.id); NOTES.delete(s.id); $.task(() => dispatch(this, trust(new Event('close')), true)); } }
+  static get permission() { return $.noteMay(); } static get maxActions() { return 2; }
+  static requestPermission(f = undefined) {
+    // As in Firefox and Safari, only while the user does something.
+    const p = new Promise(ok => { const id = $.noteMay() === 'default' && navigator.userActivation && navigator.userActivation.isActive ? $.noteAsk() : null; if (id === null) $.task(() => ok($.noteMay())); else NOTES.set(id, { told: () => { NOTES.delete(id); $.noteClose(id); ok($.noteMay()); } }); });
+    if (typeof f === 'function') p.then(f); return p;
+  }
+}
+handlers(Notification.prototype, 'click show error close'); tagged(Notification); define('Notification', Notification); fields(Notification, 'title dir lang body tag icon badge data silent requireInteraction');
+const noteOf = (about, kept) => { const s = JSON.parse(about); s.data = unpacked([read64(s.data).buffer, []])[0]; s.kept = kept; return new Notification(S, s); };
+$.noteEvent = (id, kind) => {
+  const n = NOTES.get(id); if (!n) return; if (n.told) { n.told(); return; } const s = n[S]; if (kind === 'closed' || kind === 'failed') { NOTES.delete(id); s.over = true; }
+  dispatch(n, trust(new Event({ shown: 'show', clicked: 'click', closed: 'close', failed: 'error' }[kind], { cancelable: kind === 'clicked' })), true);
+};
+
 // ---- Service workers and their store ----
 
 // Most pages need nothing of this, so it is only made when somebody asks.
@@ -6219,7 +6255,14 @@ const serviceKit = () => {
     get updateViaCache() { return 'imports'; } get navigationPreload() { return this.#preload || (this.#preload = new NavigationPreloadManager()); }
     async unregister() { return $.unregister(this[OF].id); }
     update() { return new Promise((ok, no) => $.updateService(this[OF].id, (name, why) => { look(); if (name) no(failed(name, why)); else ok(this); })); }
-    getNotifications() { return Promise.resolve([]); } showNotification() { return Promise.reject(new TypeError("Failed to execute 'showNotification' on 'ServiceWorkerRegistration': No notification permission has been granted for this origin.")); }
+    async getNotifications(o = undefined) { const { tag = '' } = o || {}; const l = $.noteList(this[OF].id), out = []; for (let i = 0; i < l.length; i += 2) { const n = noteOf(l[i + 1], l[i]); if (!tag || n.tag === String(tag)) out.push(n); } return out; }
+    showNotification(title, options = {}) {
+      return promised(() => {
+        need(arguments, 1); const to = "Failed to execute 'showNotification' on 'ServiceWorkerRegistration': "; if ($.noteMay() !== 'granted') throw new TypeError(`${to}No notification permission has been granted for this origin.`); if (!this.active) throw new TypeError(`${to}No active registration available on the ServiceWorkerRegistration.`);
+        const n = noteWith(title, options), about = JSON.stringify({ ...n, data: write64(view(packed(n.data)[0])) });
+        return noteIcon(n.icon).then(icon => new Promise((ok, no) => $.noteKeep(shown => shown ? ok() : no(new TypeError(`${to}It could not be shown.`)), this[OF].id, n.tag, about, n.title, n.body, !!n.silent, n.requireInteraction, icon)));
+      });
+    }
   }
   handlers(ServiceWorkerRegistration.prototype, 'updatefound');
   const failed = (name, why) => name === 'TypeError' ? new TypeError(why) : new DOMException(why, name);
@@ -7553,6 +7596,8 @@ const serveOthers = WorkerGlobalScope => {
     respondWith(p) { need(arguments, 1); if (!life(this).busy) throw new DOMException("Failed to execute 'respondWith' on 'FetchEvent': The event has already been responded to or dispatched.", 'InvalidStateError'); if (this.#answer) throw new DOMException("Failed to execute 'respondWith' on 'FetchEvent': The event has already been responded to.", 'InvalidStateError'); this.stopImmediatePropagation(); this.#answer = Promise.resolve(p); this.waitUntil(this.#answer); }
   }
   class ExtendableMessageEvent extends ExtendableEvent { constructor(type, o) { super(type, o); o = dictionary(o, 'eventInitDict'); const { data = null, origin = '', lastEventId = '', source = null, ports = [] } = o; for (const [k, v] of Object.entries({ data, origin, lastEventId, source, ports: Object.freeze([...ports]) })) Object.defineProperty(this, k, { value: v, enumerable: true, configurable: true }); } }
+  class NotificationEvent extends ExtendableEvent { constructor(type, o) { super(type, o); o = dictionary(o, 'eventInitDict'); if (!(o.notification instanceof Notification)) throw new TypeError("Failed to construct 'NotificationEvent': Failed to read the 'notification' property from 'NotificationEventInit': Required member is undefined."); Object.assign(this[S], { notification: o.notification, action: String(o.action ?? ''), reply: null }); } }
+  fields(NotificationEvent, 'notification action reply'); let chosen = false;
   // Tells the event to everybody, and what came out of it once it is over.
   const run = e => new Promise(ok => { const l = life(e); l.done = ok; l.live = l.busy = true; $.busy(true); dispatch(window, trust(e), true); $.jobs(); l.busy = false; if (!l.open) ok(!l.bad); }).then(ok => { life(e).live = false; $.busy(false); return ok; });
   const whole = async (r, q) => {
@@ -7561,6 +7606,7 @@ const serveOthers = WorkerGlobalScope => {
     const b = r[BODY] === null ? null : await consume(r, Response, x => x); return [status, statusText, url || q.url, redirected, Headers.raw(headers).flat(), type, b];
   };
   $.serve = async (ticket, kind, url, method, headers, body, mode, destination, client, referrer) => {
+    if (kind.startsWith('note')) { chosen = kind === 'noteclick'; await run(new NotificationEvent(chosen ? 'notificationclick' : 'notificationclose', { notification: noteOf(url, 0) })); chosen = false; $.served(ticket, 'done'); return; }
     if (kind !== 'fetch') { const ok = await run(kind === 'install' ? new InstallEvent('install') : new ExtendableEvent('activate')); $.served(ticket, ok ? [200, '', 'about:blank', false, [], '', null] : 'failed'); return; }
     let handled, not; const h = new Headers(); for (let i = 0; i < headers.length; i += 2) h.append(headers[i], headers[i + 1]); h[GUARD] = 'immutable';
     const request = new Request(url, { method, ...body && !/^(GET|HEAD)$/.test(method) ? { body: new Uint8Array(body) } : {} }); Object.assign(request[FACTS], { mode, destination, referrer, headers: h, redirect: mode === 'navigate' ? 'manual' : 'follow', credentials: mode === 'navigate' || mode === 'no-cors' ? 'include' : 'same-origin' });
@@ -7572,20 +7618,20 @@ const serveOthers = WorkerGlobalScope => {
   };
   const CLIENT = $.shared('client');
   class Client { constructor(k, id, url, type) { if (k !== S) illegal(); hidden(this, CLIENT, id); Object.assign(this, { id: String(id), url, type, frameType: type === 'window' ? 'top-level' : 'none' }); } postMessage(m, transfer) { need(arguments, 1); $.toClient(this[CLIENT], packed(m, transfer)); } }
-  class WindowClient extends Client { get visibilityState() { return 'visible'; } get focused() { return false; } focus() { return Promise.reject(new DOMException('Not allowed to focus a window.', 'InvalidAccessError')); } navigate() { return Promise.reject(new TypeError('Cannot navigate this client.')); } }
+  class WindowClient extends Client { get visibilityState() { return 'visible'; } get focused() { return false; } focus() { return chosen && $.visit(this.url) ? Promise.resolve(this) : Promise.reject(new DOMException('Not allowed to focus a window.', 'InvalidAccessError')); } navigate() { return Promise.reject(new TypeError('Cannot navigate this client.')); } }
   const clientOf = ([id, url, , page]) => page ? new WindowClient(S, id, url, 'window') : new Client(S, id, url, 'worker');
   class Clients {
     constructor(k) { if (k !== S) illegal(); }
     async get(id) { const c = $.clients().find(c => String(c[0]) === String(id)); return c && clientOf(c); }
     async matchAll(o) { const { includeUncontrolled = false, type = 'window' } = dictionary(o, 'options'); oneOf(type, 'type', ['window', 'worker', 'sharedworker', 'all']); return Object.freeze($.clients().filter(c => (includeUncontrolled || c[2]) && (type === 'all' || type === (c[3] ? 'window' : 'worker'))).map(clientOf)); }
     async claim() { $.claim(); }
-    openWindow() { return Promise.reject(new DOMException('Not allowed to open a window.', 'InvalidAccessError')); }
+    openWindow(url) { return promised(() => { need(arguments, 1); const u = $.url(String(url), location.href); if (!u) throw new TypeError(`Failed to execute 'openWindow' on 'Clients': '${url}' is not a valid URL.`); if (!chosen || !$.visit(u[0])) throw new DOMException('Not allowed to open a window.', 'InvalidAccessError'); return null; }); }
   }
   $.fromClient = (id, b) => { const [data, ports] = unpacked(b), c = $.clients().find(c => c[0] === id); void run(new ExtendableMessageEvent('message', { data, ports, origin: location.origin, source: c ? clientOf(c) : null })); };
   const others = new Clients(S), own = () => { const [all, , id] = service('look')(); return [all.find(g => [g.installing, g.waiting, g.active].some(w => w && w === service('workerById')(id))), service('workerById')(id)]; };
   getters(ServiceWorkerGlobalScope.prototype, { clients: () => others, registration: () => own()[0], serviceWorker: () => own()[1] });
   define('skipWaiting', async () => { $.skipWaiting(); });
-  [ServiceWorkerGlobalScope, ExtendableEvent, InstallEvent, FetchEvent, ExtendableMessageEvent, Client, WindowClient, Clients].forEach(c => { tagged(c); expose(c); });
+  [ServiceWorkerGlobalScope, ExtendableEvent, NotificationEvent, InstallEvent, FetchEvent, ExtendableMessageEvent, Client, WindowClient, Clients].forEach(c => { tagged(c); expose(c); });
 };
 
 // ---- What else pages expect ----
@@ -7949,7 +7995,7 @@ if (!$.worker) {
   const PERMISSIONS = 'accelerometer ambient-light-sensor background-fetch background-sync bluetooth camera captured-surface-control clipboard-read clipboard-sanitized-write clipboard-write display-capture fullscreen geolocation gyroscope idle-detection keyboard-lock local-fonts local-network-access magnetometer microphone midi nfc notifications payment-handler periodic-background-sync persistent-storage pointer-lock push screen-wake-lock speaker-selection storage-access top-level-storage-access window-management'.split(' ');
   // Devices have names once the user has allowed them.
   const mayGrab = kind => $.grabDevices().some((k, i, l) => i % 3 === 0 && k === kind && l[i + 2]) ? 'granted' : 'prompt';
-  holder('Permissions', [Navigator, 'permissions'], { query(d) { if (!d || typeof d !== 'object' || d.name === undefined) return Promise.reject(new TypeError("Failed to execute 'query' on 'Permissions': The provided value is not of type 'PermissionDescriptor'.")); if (!PERMISSIONS.includes(String(d.name))) return Promise.reject(new TypeError(`Failed to execute 'query' on 'Permissions': Failed to read the 'name' property from 'PermissionDescriptor': The provided value '${d.name}' is not a valid enum value of type PermissionName.`)); const s = new PermissionStatus(S, { name: String(d.name), state: /^(clipboard-write|clipboard-sanitized-write|accelerometer|gyroscope|background-sync)$/.test(d.name) ? 'granted' : /^(camera|microphone|geolocation|clipboard-read)$/.test(d.name) ? mayGrab({ camera: 'videoinput', microphone: 'audioinput', 'clipboard-read': 'clipboard' }[d.name] || d.name) : 'denied' }); hidden(s, LISTENERS, {}); return Promise.resolve(s); } });
+  holder('Permissions', [Navigator, 'permissions'], { query(d) { if (!d || typeof d !== 'object' || d.name === undefined) return Promise.reject(new TypeError("Failed to execute 'query' on 'Permissions': The provided value is not of type 'PermissionDescriptor'.")); if (!PERMISSIONS.includes(String(d.name))) return Promise.reject(new TypeError(`Failed to execute 'query' on 'Permissions': Failed to read the 'name' property from 'PermissionDescriptor': The provided value '${d.name}' is not a valid enum value of type PermissionName.`)); const s = new PermissionStatus(S, { name: String(d.name), state: /^(clipboard-write|clipboard-sanitized-write|accelerometer|gyroscope|background-sync)$/.test(d.name) ? 'granted' : /^(camera|microphone|geolocation|clipboard-read)$/.test(d.name) ? mayGrab({ camera: 'videoinput', microphone: 'audioinput', 'clipboard-read': 'clipboard' }[d.name] || d.name) : d.name === 'notifications' ? { default: 'prompt' }[$.noteMay()] || $.noteMay() : 'denied' }); hidden(s, LISTENERS, {}); return Promise.resolve(s); } });
   holder('MediaDevices', [Navigator, 'mediaDevices'], { enumerateDevices: () => promised(() => streams('places')()), getUserMedia(o = undefined) { return promised(() => streams('grab')('getUserMedia', o, false)); }, getDisplayMedia(o = undefined) { return promised(() => streams('grab')('getDisplayMedia', o, true)); }, getSupportedConstraints: () => ({ aspectRatio: true, deviceId: true, facingMode: true, frameRate: true, height: true, width: true, autoGainControl: true, echoCancellation: true, noiseSuppression: true, sampleRate: true }) }, 'devicechange');
   // As it was before promises.
   for (const k of ['getUserMedia', 'webkitGetUserMedia']) Navigator.prototype[k] = { [k](o, ok, bad) { if (arguments.length < 3) throw new TypeError(`Failed to execute '${k}' on 'Navigator': 3 arguments required, but only ${arguments.length} present.`); navigator.mediaDevices.getUserMedia(o).then(ok, bad); } }[k];
@@ -8001,13 +8047,6 @@ if (!$.worker) {
   });
   Object.assign(Navigator.prototype, { registerProtocolHandler() {}, unregisterProtocolHandler() {} });
   // Nobody has allowed them, as if the user had said no.
-  class Notification extends EventTarget {
-    constructor(title, o = {}) { need(arguments, 1); super(); const s = { title: String(title), dir: 'auto', lang: '', body: '', tag: '', icon: '', badge: '', data: null, silent: null, requireInteraction: false }; for (const k in s) if (k !== 'title' && o && o[k] !== undefined) s[k] = o[k]; hidden(this, S, s); $.task(() => dispatch(this, trust(new Event('error')), true)); }
-    close() {}
-    static get permission() { return 'denied'; } static get maxActions() { return 2; }
-    static requestPermission(f = undefined) { if (typeof f === 'function') $.task(() => f('denied')); return Promise.resolve('denied'); }
-  }
-  handlers(Notification.prototype, 'click show error close'); tagged(Notification); expose(Notification); fields(Notification, 'title dir lang body tag icon badge data silent requireInteraction');
   for (const [name, o] of [['Screen', screen], ['ScreenOrientation', screen.orientation], ['Scheduler', window.scheduler]]) {
     const c = sealed(name, ''); if (o !== window.scheduler) { Object.setPrototypeOf(c.prototype, EventTarget.prototype); handlers(c.prototype, 'change'); }
     { for (const k of Object.getOwnPropertyNames(o)) { const d = Object.getOwnPropertyDescriptor(o, k); if (!d.configurable) continue; delete o[k]; Object.defineProperty(c.prototype, k, 'value' in d && typeof d.value !== 'function' ? { get: called(function () { return d.value; }, 'get ' + k), enumerable: true, configurable: true } : d); } Object.setPrototypeOf(o, c.prototype); }
@@ -8522,7 +8561,7 @@ for (const o of [navigator, screen]) {
 }
 if ($.worker) {
   // A worker has no document. What scripts may see of the rest is listed here.
-  const keep = new Set('WebTransport WebTransportBidirectionalStream WebTransportDatagramDuplexStream WebTransportDatagramsWritable WebTransportError WebTransportReceiveStream WebTransportSendGroup WebTransportSendStream RTCEncodedVideoFrame RTCEncodedAudioFrame RTCRtpScriptTransformer RTCTransformEvent ImageDecoder ImageTrack ImageTrackList VideoEncoder AudioEncoder FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream FileSystemSyncAccessHandle EncodedVideoChunk EncodedAudioChunk VideoColorSpace VideoFrame AudioData VideoDecoder AudioDecoder WebGLRenderingContext WebGLObject WebGLBuffer WebGLFramebuffer WebGLProgram WebGLRenderbuffer WebGLShader WebGLTexture WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory trustedTypes URLPattern Intl CryptoKey SubtleCrypto Cache CacheStorage caches ServiceWorker NavigationPreloadManager ServiceWorkerRegistration ServiceWorkerContainer AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' ').concat($.worker[3] || $.worker[4] ? [] : ['requestAnimationFrame', 'cancelAnimationFrame']));
+  const keep = new Set('Notification WebTransport WebTransportBidirectionalStream WebTransportDatagramDuplexStream WebTransportDatagramsWritable WebTransportError WebTransportReceiveStream WebTransportSendGroup WebTransportSendStream RTCEncodedVideoFrame RTCEncodedAudioFrame RTCRtpScriptTransformer RTCTransformEvent ImageDecoder ImageTrack ImageTrackList VideoEncoder AudioEncoder FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream FileSystemSyncAccessHandle EncodedVideoChunk EncodedAudioChunk VideoColorSpace VideoFrame AudioData VideoDecoder AudioDecoder WebGLRenderingContext WebGLObject WebGLBuffer WebGLFramebuffer WebGLProgram WebGLRenderbuffer WebGLShader WebGLTexture WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory trustedTypes URLPattern Intl CryptoKey SubtleCrypto Cache CacheStorage caches ServiceWorker NavigationPreloadManager ServiceWorkerRegistration ServiceWorkerContainer AbortController AbortSignal Blob BroadcastChannel CanvasGradient CanvasPattern CloseEvent CompressionStream Crypto CSSNumericValue CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMRect DOMRectReadOnly DecompressionStream ErrorEvent Event EventSource EventTarget File FileList FileReader FormData Headers ImageBitmap ImageData MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D Performance PerformanceEntry PerformanceObserver ProgressEvent PromiseRejectionEvent ByteLengthQueuingStrategy CountQueuingStrategy ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader Request Response TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLSearchParams WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa clearInterval clearTimeout console createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone'.split(' ').concat($.worker[3] || $.worker[4] ? [] : ['requestAnimationFrame', 'cancelAnimationFrame']));
   for (const k of Object.getOwnPropertyNames(window)) if (!$.before.has(k) && !keep.has(k) && !k.startsWith('IDB')) delete window[k];
   class WorkerGlobalScope extends EventTarget { constructor() { super(); illegal(); } }
   class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}

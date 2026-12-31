@@ -320,7 +320,18 @@ fn serve() -> std::io::Result<u16> {
                  const f = document.createElement('iframe'); f.src = 'http://127.0.0.1:{port}/kulcs'; \
                  document.documentElement.append(f) }})()</script>"
             );
-            let kind = if path == "/kisegito.js" { "text/javascript" } else { "text/html" };
+            // Asks the system to show one, and a worker to show another one.
+            let notes = "<!doctype html><title>x</title><script>(async () => { const l = []; \
+                const n = new Notification('a', { body: 'b' }); await new Promise(ok => { n.onshow = () => l.push('van'); \
+                n.onerror = n.onclick = e => { l.push(e.type); if (e.type === 'error') ok(); }; n.onclose = ok; }); \
+                if (Notification.permission === 'granted') { const m = new Promise(ok => navigator.serviceWorker.onmessage = e => ok(e.data)); \
+                await navigator.serviceWorker.register('/ertesito.js', { scope: '/ert' }); const r = await navigator.serviceWorker.ready; \
+                await r.showNotification('c', { data: { d: [1, 2] }, tag: 't' }); l.push((await r.getNotifications({ tag: 't' })).length, await m); } \
+                document.title = `vége: ${Notification.permission} ${l}`; })()</script>";
+            let teller = "onnotificationclick = e => e.waitUntil((async () => { const o = () => clients.openWindow('/').then(() => 'nyit', x => x.name), \
+                m = [e.notification.title, e.notification.data.d[1], await o(), await o()]; \
+                for (const c of await clients.matchAll({ includeUncontrolled: true })) c.postMessage(m); })())";
+            let kind = if path.ends_with(".js") { "text/javascript" } else { "text/html" };
             let body = match path {
                 "/beallit" => register,
                 "/kisegito.js" => worker,
@@ -328,6 +339,8 @@ fn serve() -> std::io::Result<u16> {
                 "/benn" => inside,
                 "/suti" => cookie,
                 "/hivas" => call,
+                "/ertesites" => notes,
+                "/ertesito.js" => teller,
                 "/kulcs" => &keys,
                 _ => body,
             };
@@ -427,6 +440,30 @@ fn calls_test(b: &mut Browser, o: &Options, port: u16, check: &mut impl FnMut(&s
         b.handle(e, &mut tab);
     }
     check("hívás két végpont között, próbakamerával, hanggal és üzenettel", tab.look.title == "vége: szia 64x64");
+    Ok(())
+}
+
+/// Notifications of a page and of its worker, with somebody who clicks on each,
+/// and of a page that may not show any.
+fn notes_test(b: &mut Browser, o: &Options, port: u16, check: &mut impl FnMut(&str, bool)) -> Result<(), String> {
+    crate::notes::choose(&format!("http://127.0.0.1:{port}"), Some(true));
+    let mut titles = Vec::new();
+    for host in ["127.0.0.1", "localhost"] {
+        let url = Url::parse(&format!("http://{host}:{port}/ertesites")).map_err(|e| e.to_string())?;
+        let mut tab = b.open(&url, o)?;
+        let end = Instant::now() + Duration::from_secs(20);
+        while !tab.look.title.starts_with("vége") && Instant::now() < end {
+            let Ok(e) = b.events.recv_timeout(Duration::from_millis(100)) else { continue };
+            b.handle(e, &mut tab);
+        }
+        titles.push(tab.look.title.clone());
+    }
+    if titles[0] != "vége: granted van,click,1,c,2,nyit,InvalidAccessError" || titles[1] != "vége: default error" {
+        println!("       {titles:?}");
+        check("értesítés csak engedéllyel, kattintásra egy lap nyitható", false);
+    } else {
+        check("értesítés csak engedéllyel, kattintásra egy lap nyitható", true);
+    }
     Ok(())
 }
 
@@ -551,8 +588,10 @@ pub fn self_test(engine: Engine, o: &Options) -> Result<(), String> {
         println!("[--]   a fájlokat, a hálózatot és a programokat ezen a rendszeren még semmi sem védi");
     }
     crate::film::try_out(&mut check).lines().for_each(|l| println!("[--]   {l}"));
+    println!("[--]   {}", crate::notes::try_out());
     // It ends the process of the first page.
     calls_test(&mut b, o, port, &mut check)?;
+    notes_test(&mut b, o, port, &mut check)?;
     keys_test(&mut b, o, port, &mut check)?;
     services_test(&mut b, o, port, &mut check)?;
     if failed == 0 { Ok(()) } else { Err(format!("{failed} próba nem sikerült")) }

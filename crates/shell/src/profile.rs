@@ -32,7 +32,7 @@ pub struct Profile {
 }
 
 /// Replaces the file in one step, so a crash cannot leave half of it.
-fn write(path: &Path, text: &str) -> std::io::Result<()> {
+pub fn write(path: &Path, text: &str) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     let mut options = fs::File::options();
     options.write(true).create(true).truncate(true);

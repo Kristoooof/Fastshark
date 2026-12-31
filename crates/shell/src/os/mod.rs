@@ -25,6 +25,7 @@ mod voice;
 pub use voice::quiet_mouth;
 
 mod bell;
+pub mod notes;
 pub use bell::{listen, ring};
 
 use crate::capture::Camera;

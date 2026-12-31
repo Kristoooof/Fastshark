@@ -226,6 +226,9 @@ pub fn event(vm: &mut Vm, ticket: u64, e: Event) {
             Event::Start => {}
             Event::Install => args.push(text_value("install")),
             Event::Activate => args.push(text_value("activate")),
+            Event::Note(is_click, about) => {
+                args.extend([text_value(if is_click { "noteclick" } else { "noteclose" }), text_value(&about)]);
+            }
             Event::Fetch(a) => {
                 args.push(text_value("fetch"));
                 let headers = a.headers.iter().flat_map(|(k, v)| [text_value(k), text_value(v)]).collect();

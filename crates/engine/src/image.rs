@@ -180,6 +180,25 @@ impl ImageData {
         Some(img.into_rgba8())
     }
 
+    /// Its pixels in a square of this size, straight RGBA.
+    pub fn small(&self, side: u32) -> Option<Vec<u8>> {
+        let k = (side as f32 / self.width.max(1) as f32).min(side as f32 / self.height.max(1) as f32);
+        let of = |n: u32| ((n as f32 * k).round() as u32).clamp(1, side);
+        let b = self.decode(of(self.width), of(self.height), 1.0)?;
+        let mut out = vec![0; (side * side * 4) as usize];
+        let (x0, y0) = ((side - b.width.min(side)) / 2, (side - b.height.min(side)) / 2);
+        for (i, p) in b.pixels.iter().enumerate() {
+            let (x, y) = (i as u32 % b.width + x0, i as u32 / b.width + y0);
+            if x < side && y < side && p >> 24 > 0 {
+                let a = p >> 24;
+                let c = |s: u32| ((p >> s & 255) * 255 / a).min(255) as u8;
+                let at = ((y * side + x) * 4) as usize;
+                out[at..at + 4].copy_from_slice(&[c(16), c(8), c(0), a as u8]);
+            }
+        }
+        Some(out)
+    }
+
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes
     }

@@ -8,7 +8,7 @@ use crate::film;
 use crate::gpu;
 use crate::wire;
 use crate::wire::Blob;
-use fastshark_engine::capture::{Ear, Eye, Wanted as Devices};
+use fastshark_engine::capture::{Ear, Eye, Note, Wanted as Devices};
 use fastshark_engine::net::{Answered, CacheMode, Credentials, Manner, Post, Redirect, ReferrerPolicy};
 use fastshark_engine::pads::Pad;
 use fastshark_engine::passkey::{Known, New, Proof, Wish as KeyWish};
@@ -201,7 +201,8 @@ wire!(
         Stop(p),
     }
 );
-wire!(struct Devices { sound, picture, place, key, paste });
+wire!(struct Devices { sound, picture, place, key, paste, note });
+wire!(struct Note { ask, title, body, silent, stays, icon });
 wire!(struct Known { id, ways });
 wire!(struct New { site, user, name, shown, kinds, kept });
 wire!(struct KeyWish { domain, challenge, patience, place, sure, known, new });
@@ -220,6 +221,8 @@ pub enum Held {
     Place(String),
     Key(Box<Proof>),
     Clip(Box<Clip>),
+    /// The user has chosen a notification.
+    Clicked,
 }
 wire!(
     enum Held {
@@ -231,6 +234,7 @@ wire!(
         Place(p),
         Key(p),
         Clip(c),
+        Clicked,
     }
 );
 
@@ -668,6 +672,9 @@ pub enum ToBrowser {
     Escaped(Vec<String>),
     /// Something in here is broken: what, and where in the program.
     Broken(String),
+    /// Only from the browser to itself: a tab of this site has to be seen, or a
+    /// tab with this address if `true`.
+    Seek(Url, bool),
 }
 
 wire!(enum ToBrowser {
@@ -676,7 +683,7 @@ wire!(enum ToBrowser {
     Gl { id, action },
     Film { id, action },
     Frame { tab, doc, buffer, half, changed, holes, clear }, Port { port, parcel }, Look { tab, doc, look }, Event { tab, doc, event }, Call { id, call },
-    Took { id, bytes }, Report { id, report }, Served { id, page }, Socket { id, action }, Speech { id, action }, Pong, Pads, Rumble { pad, time, strong, weak }, Sound { device, on }, Heard { tab, part, sound }, Confined(yes), Escaped(l), Broken(why),
+    Took { id, bytes }, Report { id, report }, Served { id, page }, Socket { id, action }, Speech { id, action }, Pong, Pads, Rumble { pad, time, strong, weak }, Sound { device, on }, Heard { tab, part, sound }, Confined(yes), Escaped(l), Broken(why), Seek(url, exact),
 });
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -990,6 +997,11 @@ pub enum Call {
     Keeps {
         page: Url,
     },
+    /// Opens a tab, right after a notification of this page was chosen.
+    Visit {
+        page: Url,
+        to: Url,
+    },
     /// Pictures, styles, fonts and scripts.
     Get {
         url: Url,
@@ -1036,7 +1048,7 @@ pub enum Call {
 wire!(enum Call {
     Get { url, kind, page, reload }, Fetch { url, method, headers, body, credentials, cors, page, manner },
     Cookies { page }, SetCookie { page, text }, Store { tab, call }, File { origin, job },
-    Part { url, page, from, length }, Devices { page }, Keeps { page },
+    Part { url, page, from, length }, Devices { page }, Keeps { page }, Visit { page, to },
 });
 
 /// The kinds a page may ask for; documents are up to the browser.

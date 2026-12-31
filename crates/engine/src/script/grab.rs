@@ -47,18 +47,18 @@ fn open(vm: &mut Vm, c: Call) -> Res {
             rate: number(vm, c, 5).clamp(1.0, 60.0) as u32,
         })
     };
-    begin(vm, Wanted { sound, picture, place: None, key: None, paste: false })
+    begin(vm, Wanted { sound, picture, ..Default::default() })
 }
 
 /// `(whether it has to be exact)`: the place of the computer, again and again.
 fn place(vm: &mut Vm, c: Call) -> Res {
     let exact = vm.arg(c, 0).truthy();
-    begin(vm, Wanted { sound: None, picture: None, place: Some(exact), key: None, paste: false })
+    begin(vm, Wanted { place: Some(exact), ..Default::default() })
 }
 
 /// What the user has copied last.
 fn paste(vm: &mut Vm, _: Call) -> Res {
-    begin(vm, Wanted { sound: None, picture: None, place: None, key: None, paste: true })
+    begin(vm, Wanted { paste: true, ..Default::default() })
 }
 
 /// Whether the page may use passkeys of this domain.
@@ -106,7 +106,7 @@ fn key(vm: &mut Vm, c: Call) -> Res {
         known,
         new,
     };
-    begin(vm, Wanted { sound: None, picture: None, place: None, key: Some(Box::new(wish)), paste: false })
+    begin(vm, Wanted { key: Some(Box::new(wish)), ..Default::default() })
 }
 
 /// What [`passkey::public`] says about the data of a new key.
@@ -167,6 +167,7 @@ fn devices(vm: &mut Vm, _: Call) -> Res {
             Kind::Speaker => "audiooutput",
             Kind::Place => "geolocation",
             Kind::Clipboard => "clipboard",
+            Kind::Notes => continue,
         };
         out.extend([text_value(kind), text_value(&d.id), text_value(&d.name)]);
     }
@@ -219,7 +220,7 @@ pub(super) fn happened(vm: &mut Vm, id: u64, e: Event) {
                 ("key", vec![Value::Obj(vm.new_array(all))])
             }
             Event::Ended(picture) => ("ended", vec![Value::Bool(picture)]),
-            Event::Sound(_) => return,
+            Event::Sound(_) | Event::Clicked => return,
         };
         let args: Vec<Value> = [Value::Num(id as f64), text_value(kind)].into_iter().chain(args).collect();
         if let Err(e) = hook(vm, "grabEvent", &args) {

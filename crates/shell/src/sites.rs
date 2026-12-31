@@ -647,6 +647,9 @@ impl Ear {
                         Some(Hold::Stop(picture)) => all.get_mut(&id).is_some_and(|h| h.stop(picture)),
                         _ => true,
                     };
+                    if is_over {
+                        crate::notes::end(self.id, id);
+                    }
                     let old = if is_over { all.remove(&id) } else { None };
                     drop((all, old));
                     // The tab does not say any more that it hears or sees.
@@ -662,6 +665,18 @@ impl Ear {
                 {
                     site.refuse(id, Why::Denied);
                 }
+                // Whoever may show it does not need the window for it.
+                ToBrowser::Grab { id, action: Some(Hold::Open(page, capture::Wanted { note: Some(n), .. })) }
+                    if !n.ask =>
+                {
+                    let (sink, from, to) = (self.sink.clone(), self.id, page.clone());
+                    let waiting = self.waiting.clone();
+                    crate::notes::show(&site, id, &page, &n, move || {
+                        let m = Box::new(ToBrowser::Seek(to.clone(), false));
+                        sink(Event { site: from, what: What::Message(m, waiting.enter(MAX_WAITING)) });
+                    });
+                }
+                ToBrowser::Seek(..) => {}
                 ToBrowser::Film { id, action } if self.films => self.film(&site).act(id, action),
                 ToBrowser::Film { .. } => {}
                 ToBrowser::Gl { id, action } if self.gl => self.gl(&site).act(id, action),
@@ -781,6 +796,11 @@ impl Ear {
                     let others = [capture::Kind::Place, capture::Kind::Clipboard];
                     let others = others.into_iter().filter(|k| site.is_allowed(&from, *k));
                     let others = others.map(|k| Named { kind: k as u8, id: "1".into(), name: "1".into() });
+                    let notes = crate::notes::choice(&from).map(|y| {
+                        let id = if y { "1" } else { "0" }.to_string();
+                        Named { kind: capture::Kind::Notes as u8, name: id.clone(), id }
+                    });
+                    let others = others.chain(notes);
                     let named = all.into_iter().map(|d| {
                         let is_known = if d.kind == capture::Kind::Camera { sees } else { hears };
                         let kind = d.kind as u8;
@@ -792,6 +812,15 @@ impl Ear {
                     Ok(_) => return,
                     Err(_) => Answer::Refused,
                 }
+            }
+            Call::Visit { page, to } if own(&origin(&page)) => {
+                let ok = matches!(to.scheme(), "http" | "https") && crate::notes::may_visit(&page);
+                if ok {
+                    let m = Box::new(ToBrowser::Seek(to, true));
+                    let ticket = self.waiting.enter(MAX_WAITING);
+                    (self.sink)(Event { site: self.id, what: What::Message(m, ticket) });
+                }
+                Answer::Number(ok.into())
             }
             Call::Keeps { page } if own(&origin(&page)) => {
                 let weak = Arc::downgrade(site);
@@ -1115,6 +1144,7 @@ fn page_of(call: &Call) -> Option<&Url> {
         Call::Cookies { page } | Call::SetCookie { page, .. } | Call::Devices { page } | Call::Keeps { page } => {
             Some(page)
         }
+        Call::Visit { page, .. } => Some(page),
         Call::File { .. } | Call::Store { .. } => None,
     }
 }

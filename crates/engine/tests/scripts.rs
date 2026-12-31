@@ -1273,6 +1273,11 @@ fn drawings_move() {
 }
 
 #[test]
+fn notifications() {
+    compare("notifications");
+}
+
+#[test]
 fn own_objects() {
     compare("own_objects");
 }

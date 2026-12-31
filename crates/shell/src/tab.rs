@@ -84,6 +84,7 @@ pub fn kinds(w: &Wanted) -> Vec<Kind> {
         (w.picture.is_some() && !is_screen, Kind::Camera),
         (w.place.is_some(), Kind::Place),
         (w.paste, Kind::Clipboard),
+        (w.note.is_some(), Kind::Notes),
     ];
     all.into_iter().filter(|a| a.0).map(|a| a.1).collect()
 }

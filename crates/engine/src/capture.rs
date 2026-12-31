@@ -17,6 +17,9 @@ pub enum Kind {
     Place,
     /// Neither: whether it may know what the user has copied.
     Clipboard,
+    /// Nor this: whether it may show notifications. Its number is `1` for yes
+    /// and `0` for no.
+    Notes,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -50,7 +53,22 @@ pub struct Eye {
     pub rate: u32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// A notification of the system.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Note {
+    /// Nothing is shown: the user is only asked whether that is all right.
+    pub ask: bool,
+    pub title: String,
+    pub body: String,
+    pub silent: bool,
+    /// Until the user does something with it.
+    pub stays: bool,
+    /// Red, green, blue and coverage, of [`crate::script::notes::ICON`] pixels on
+    /// each side.
+    pub icon: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Wanted {
     pub sound: Option<Ear>,
     pub picture: Option<Eye>,
@@ -59,6 +77,7 @@ pub struct Wanted {
     pub key: Option<Box<Wish>>,
     /// What the user has copied last.
     pub paste: bool,
+    pub note: Option<Box<Note>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +111,8 @@ pub enum Event {
     Picture(u32, u32, Vec<u8>),
     /// The device is gone. `true`: the one for pictures.
     Ended(bool),
+    /// The user has chosen a notification.
+    Clicked,
 }
 
 pub type Tell = Arc<dyn Fn(Event) + Send + Sync>;
@@ -107,6 +128,10 @@ pub type Opener = dyn Fn(&Url, Wanted, Tell) -> Option<Box<dyn Open>> + Send + S
 pub type Lister = dyn Fn(&Url) -> Vec<Device> + Send + Sync;
 pub type Keeps = dyn Fn(&Url) -> bool + Send + Sync;
 
+/// Opens a tab for a page, whose notification has just been chosen.
+pub type Visitor = dyn Fn(&Url, &Url) -> bool + Send + Sync;
+
+pub static VISIT: OnceLock<Box<Visitor>> = OnceLock::new();
 pub static HOST: OnceLock<Box<Opener>> = OnceLock::new();
 pub static DEVICES: OnceLock<Box<Lister>> = OnceLock::new();
 /// Whether the computer itself can keep passkeys and knows its user.

@@ -136,6 +136,8 @@ pub enum Event {
     Start,
     Install,
     Activate,
+    /// A notification was chosen, or put away. With what the script said about it.
+    Note(bool, String),
     Fetch(Box<Asked>),
 }
 
@@ -388,6 +390,14 @@ impl Services {
             let all = o.all.iter().flat_map(|r| [&r.installing, &r.waiting, &r.active]).flatten();
             all.into_iter().find(|w| w.id == id).cloned()
         })
+    }
+
+    /// Tells the worker of a registration about one of its notifications.
+    pub fn note(&self, engine: &Arc<Engine>, page: &Url, registration: u64, is_click: bool, about: String) {
+        let w = self.with(engine, page, |o| o.all.iter().find(|r| r.id == registration).and_then(|r| r.active.clone()));
+        if let Some(w) = w {
+            self.ask(engine, &w, Event::Note(is_click, about));
+        }
     }
 
     /// Asks a worker and waits for what it says.

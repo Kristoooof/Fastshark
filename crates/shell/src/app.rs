@@ -766,6 +766,7 @@ impl App {
             ToBrowser::Port { port, parcel } => self.frames.port(site, port, parcel),
             ToBrowser::Grab { id, action: Some(Hold::Open(page, wish)) } => self.asks_to_grab(site, id, &page, wish),
             ToBrowser::Grab { .. } => self.look_again(),
+            ToBrowser::Seek(url, exact) => self.seek(url, exact),
             ToBrowser::Frame { tab, doc, buffer, half, changed, holes, .. } => {
                 if self.screen.frame(site, tab, doc, buffer, half) {
                     self.frames.holes(tab, &holes);
@@ -1126,6 +1127,25 @@ impl App {
         }
     }
 
+    /// Shows a tab: with this address, or of this site. Opens one if there is
+    /// none.
+    fn seek(&mut self, url: Url, exact: bool) {
+        let is_it = |t: &Tab, exact: bool| {
+            t.url().is_some_and(|u| if exact { *u == url } else { sites::origin(u) == sites::origin(&url) })
+        };
+        let found = self.tabs.iter().position(|t| is_it(t, true));
+        match found.or_else(|| self.tabs.iter().position(|t| !exact && is_it(t, false))) {
+            Some(i) => self.activate(i),
+            None if exact => self.open_tab(url.into(), true),
+            None => {}
+        }
+        if let Some((w, _)) = &self.window {
+            w.set_minimized(false);
+            w.focus_window();
+        }
+        self.look_again();
+    }
+
     /// A page wants to use a microphone, a camera or the screen. Only the one
     /// that the user looks at may ask.
     fn asks_to_grab(&mut self, site: u64, id: u64, page: &Url, wish: capture::Wanted) {
@@ -1137,6 +1157,15 @@ impl App {
             return other.into_iter().for_each(|s| s.refuse(id, Why::Denied));
         };
         let origin = sites::origin(page);
+        if wish.note.is_some() {
+            // Only for the address that the user sees, and only once.
+            let is_seen = t.url().map(sites::origin).as_ref() == Some(&origin) && t.dialog.is_none();
+            match crate::notes::choice(&origin) {
+                Some(true) => return site.send(ToSite::Grab { id, event: Held::Allowed(None, None) }),
+                None if is_seen => {}
+                _ => return site.refuse(id, Why::Denied),
+            }
+        }
         if let Some(key) = wish.key {
             // Only for the address that the user sees: a frame in the page may
             // be from somebody else.
@@ -1156,6 +1185,9 @@ impl App {
         let who = page.host_str().unwrap_or("Ez a fájl");
         let what = match (&wish.sound, &wish.picture) {
             _ if wish.place.is_some() => "tudni szeretné, hol vagy",
+            _ if wish.note.is_some() => {
+                "értesítéseket szeretne küldeni neked. Ezek akkor is megjelennek, amikor épp más programot használsz"
+            }
             _ if wish.paste => "látni szeretné, mit másoltál ki legutóbb (a vágólapodat)",
             (Some(_), Some(p)) if p.screen => {
                 "látni szeretné a képernyődet, egy másik lapodat vagy egy ablakodat. Amíg engeded, mindent lát, ami azon van, és ha egy lapot választasz, a hangját is hallja"
@@ -1206,7 +1238,13 @@ impl App {
                 self.load(self.active, true);
             }
         } else if let Some(mut d) = t.dialog.take_if(|d| d.grab.is_some()) {
-            if let Some(a) = d.grab.as_mut().filter(|_| accept) {
+            if let Some(a) = d.grab.as_mut().filter(|a| a.wish.note.is_some()) {
+                crate::notes::choose(&a.origin, Some(accept));
+                if accept {
+                    let id = std::mem::take(&mut a.id);
+                    a.site.send(ToSite::Grab { id, event: Held::Allowed(None, None) });
+                }
+            } else if let Some(a) = d.grab.as_mut().filter(|_| accept) {
                 match a.tab() {
                     Some(tab) => self.share(tab, a),
                     None if a.wish.paste => {

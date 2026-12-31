@@ -22,6 +22,7 @@ pub(crate) use media::can_play;
 mod motion;
 mod names;
 mod nodes;
+pub mod notes;
 mod pack;
 mod ranges;
 mod rtc;
@@ -541,6 +542,7 @@ pub(crate) enum Msg {
     Packed(worker::To, worker::Parcel),
     Socket(u64, socket::Event),
     Way(u64, socket::Event),
+    Note(u64, &'static str),
     Speech(crate::speech::Event),
     /// From a decoder of the page, by its number.
     Decoded(u64, Box<codecs::Done>),
@@ -719,6 +721,8 @@ pub(crate) struct World {
     /// When to forget what is only kept to be quick.
     quiet: Option<Instant>,
     animator: Animator,
+    /// Notifications that are shown, and questions about them.
+    notes: HashMap<u64, Box<dyn crate::capture::Open>>,
     /// Animations that are written into drawings.
     timed: crate::svg::timed::Timed,
     /// Pictures with animations so far, and whether nobody sees them.
@@ -1002,6 +1006,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         unasked: false,
         quiet: None,
         animator: Animator::default(),
+        notes: HashMap::default(),
         timed: Default::default(),
         ticks: (0, false),
         verify: setup.verify,
@@ -2465,6 +2470,7 @@ fn receive(vm: &mut Vm, m: Msg) {
         Msg::Placed(id, shown, tainted) => canvas::arrived(vm, id, shown, tainted),
         Msg::Socket(id, e) => host::socket_event(vm, id, e),
         Msg::Way(id, e) => way::event(vm, id, e),
+        Msg::Note(id, kind) => notes::happened(vm, id, kind),
         Msg::Speech(e) => host::speech_event(vm, e),
         Msg::Quantum(node, piece, answer) => {
             let made = sound::quantum(vm, node, *piece);

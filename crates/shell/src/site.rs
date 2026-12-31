@@ -158,6 +158,7 @@ impl Client {
             Held::Place(p) => capture::Event::Place(p),
             Held::Key(p) => capture::Event::Key(p),
             Held::Clip(c) => capture::Event::Clip(c),
+            Held::Clicked => capture::Event::Clicked,
         });
     }
 
@@ -820,6 +821,10 @@ pub fn main() -> ExitCode {
     let _ = capture::KEEPS
         .set(Box::new(move |page| matches!(line.call(Call::Keeps { page: page.clone() }), Answer::Number(1))));
     let line = client.clone();
+    let _ = capture::VISIT.set(Box::new(move |page, to| {
+        matches!(line.call(Call::Visit { page: page.clone(), to: to.clone() }), Answer::Number(1))
+    }));
+    let line = client.clone();
     let _ = capture::DEVICES.set(Box::new(move |page| {
         let Answer::Devices(all) = line.call(Call::Devices { page: page.clone() }) else { return Vec::new() };
         let kind = |k| match k {
@@ -827,6 +832,7 @@ pub fn main() -> ExitCode {
             1 => capture::Kind::Camera,
             3 => capture::Kind::Place,
             4 => capture::Kind::Clipboard,
+            5 => capture::Kind::Notes,
             _ => capture::Kind::Speaker,
         };
         all.into_iter().map(|d| capture::Device { kind: kind(d.kind), id: d.id, name: d.name }).collect()
