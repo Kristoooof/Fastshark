@@ -154,6 +154,8 @@ struct Face {
     scale: f32,
     /// The settings of variable fonts.
     axes: Vec<(u32, f32)>,
+    /// See [`crate::colored`].
+    pictures: bool,
 }
 
 /// Names of axes of variable fonts, and the bits of their values.
@@ -169,6 +171,10 @@ impl Face {
     }
     fn variations(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
         self.axes.iter().copied()
+    }
+    fn is_colored(&self) -> bool {
+        let font = self.font();
+        [b"COLR", b"CBDT", b"sbix"].iter().any(|t| font.table(swash::tag_from_bytes(t)).is_some())
     }
 }
 
@@ -990,7 +996,9 @@ impl Inner {
             font = FontRef::from_index(p, 0)?;
             data = p.clone();
         }
-        let face = Face { offset: font.offset, key: font.key, embolden: bold, oblique, scale: 1.0, axes, data };
+        let pictures = crate::colored::has_pictures(&font);
+        let face =
+            Face { offset: font.offset, key: font.key, embolden: bold, oblique, scale: 1.0, axes, data, pictures };
         let i = match self.free_faces.pop() {
             Some(i) => {
                 self.faces[i as usize] = face;
@@ -1067,6 +1075,7 @@ impl Inner {
             oblique: italic && !real_italic,
             scale: 1.0,
             axes: weight_axis.map(|w| (WEIGHT, w)).into_iter().collect(),
+            pictures: font.offset == 0 && crate::colored::has_pictures(&font),
             data,
         };
         let i = u16::try_from(self.faces.len()).ok()?;
@@ -1292,7 +1301,9 @@ impl Inner {
         if matches!(c, '\u{E000}'..='\u{F8FF}') {
             return faces.iter().find(|f| self.has(**f, c)).copied().unwrap_or(first);
         }
-        if !picture && let Some(f) = faces.iter().find(|f| self.has(**f, c)) {
+        // For pictures only fonts count that have some.
+        let fits = |f: &&u16| (!picture || self.faces[**f as usize].is_colored()) && self.has(**f, c);
+        if let Some(f) = faces.iter().find(fits) {
             return *f;
         }
         let key = (c, picture, bold, italic);
@@ -1468,6 +1479,13 @@ impl Inner {
         let face = self.faces.get(font as usize)?;
         // Glyphs beyond this size would be one-off multi-megabyte bitmaps.
         let size = size.clamp(0.0, 1000.0) * face.scale;
+        // The newer kind is unknown to the other crate.
+        let picture = if face.pictures {
+            let lean = if face.oblique { 14f32.to_radians().tan() } else { 0.0 };
+            crate::colored::paint((*face.data).as_ref(), glyph, size, &face.axes, (f32::from(sub) / 4.0, lean))
+        } else {
+            None
+        };
         let mut scaler = self.scale.builder(face.font()).size(size).hint(true).variations(face.variations()).build();
         let mut render =
             Render::new(&[Source::ColorOutline(0), Source::ColorBitmap(StrikeWith::BestFit), Source::Outline]);
@@ -1478,8 +1496,8 @@ impl Inner {
         if face.oblique {
             render.transform(Some(Transform::skew(Angle::from_degrees(14.0), Angle::ZERO)));
         }
-        let image = render.render(&mut scaler, glyph).map(|i| {
-            Arc::new(GlyphImage {
+        let usual = || {
+            render.render(&mut scaler, glyph).map(|i| GlyphImage {
                 left: i.placement.left,
                 top: i.placement.top,
                 width: i.placement.width,
@@ -1487,7 +1505,8 @@ impl Inner {
                 color: i.content == swash::scale::image::Content::Color,
                 data: i.data,
             })
-        });
+        };
+        let image = picture.or_else(usual).map(Arc::new);
         let bytes = image.as_ref().map_or(0, |i| i.data.len());
         let mut g = write(&self.glyphs);
         if g.bytes + bytes > MAX_GLYPH_BYTES {

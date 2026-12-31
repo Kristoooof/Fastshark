@@ -9,6 +9,7 @@ pub mod cache;
 pub mod canvas;
 pub mod capture;
 pub mod certificate;
+mod colored;
 pub mod cookies;
 pub mod crew;
 pub mod crypto;

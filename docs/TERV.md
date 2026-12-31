@@ -922,18 +922,20 @@ A Chromiummal elemenként összevetve (név, hely, hibaüzenet), nem becsléssel
 - **Képletek** ✔ (MathML Core, `layout/math.rs`, `formula.rs`): törtek, gyökök, kitevők, összegek, mátrixok, nyújtott zárójelek a betűkészlet matematikai
   táblájából (Windowson Cambria Math), 1000 képlet kb. 0,1 s.
 - **Első sor** ✔ (`::first-line`), **útvonal-alakzatok** ✔ (`offset-path`: `rect()`, `circle()`, `ray()`, dobozok), **futó szöveg** ✔ (`<marquee>`).
+- **Színes betűk II.** ✔ (`colored.rs`): a COLR 1 rajzai színátmenetekkel, rétegekkel (a Windows 11 emojijai is ilyenek), és az oldal saját
+  emoji-betűkészlete is számít.
 - **Gyorsabb festés**: az áttetsző rétegek kb. négyszer gyorsabbak (AVX2, újrahasznált rétegek), ezt minden elhalványulás megérzi.
 - **Mellékesen javított régi hibák**: szöveg kijelölése eltolt dobozokban (pl. középre tolt ablakokban) rossz helyre számolt; a szkriptből megállított
   CSS-animáció újraindult; az `animation-*: inherit` nem működött; a keverés (`mix-blend-mode`) kiszivárgott a saját dobozából; a
   `stroke-dasharray: 5 5` nem működött.
 - **Hátravan:** a háttérből küldött (push) értesítés: ehhez közvetítő kiszolgáló kell, a döntés a felhasználóé. `ariaNotify` (képernyőolvasó-kapcsolat nélkül
-  értelmetlen), az oldalak közötti (`@view-transition`) váltás, a COLR 1 betűk.
+  értelmetlen), az oldalak közötti (`@view-transition`) váltás.
 
 ### 18. A maradék CSS – 14 kész a 16-ból (0.22.0)
 A három nagy böngésző közös tulajdonságaiból 16 volt ismeretlen. Csak az számít ismertnek, ami tényleg látszik.
 - **Szövegek** ✔: `font-size-adjust`, `text-box` (`-trim`, `-edge`), `text-decoration-inset`, `text-autospace`, `text-combine-upright`, `ruby-align`,
   `math-depth` és `math-style` (a `font-size: math` mérete). A kis jegyzet (`ruby`) már nem emeli meg a sorát, csak a szomszéd soroktól tart távolságot.
-- **Színes betűk** ✔: `font-palette` és `@font-palette-values`, a letöltött COLR 0 készletekkel (a COLR 1 rajzai még hiányoznak).
+- **Színes betűk** ✔: `font-palette` és `@font-palette-values`, a letöltött COLR 0 készletekkel (a COLR 1 a 22. pontban).
 - **Kép köré folyó szöveg** ✔: `shape-outside: url()` és `shape-image-threshold`; más webhely képéhez annak engedélye kell.
 - **Mozgás** ✔: `animation-composition` (a szkriptek `composite` beállítása is) és `timeline-scope`.
 - **Mellékesen javítva**: a betűkészletből hiányzó szóköz, a más készletből pótolt betűk sormagassága, a színes és egyszínű jelek (❤, ☎, 1️⃣) választása.
