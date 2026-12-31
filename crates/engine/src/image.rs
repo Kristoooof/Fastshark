@@ -29,6 +29,8 @@ pub struct ImageData {
     pub(crate) motion: Option<Motion>,
     /// A picture of something that moves: there is no time to wait for it.
     hurry: bool,
+    /// What makes the frames, if it is a drawing that moves.
+    drawing: Option<Moving>,
     /// One of its units is always a CSS pixel, however large the box is.
     free: bool,
 }
@@ -42,6 +44,14 @@ struct Live {
     now: Mutex<Option<Arc<Bitmap>>>,
     /// The same in the size it was last shown in.
     scaled: Mutex<Option<(Arc<Bitmap>, Arc<Bitmap>)>>,
+}
+
+struct Moving(Mutex<Option<crate::svg::Moving>>);
+
+impl std::fmt::Debug for Moving {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Moving")
+    }
 }
 
 /// Decoded pixels, premultiplied 0xAARRGGBB.
@@ -87,6 +97,7 @@ impl ImageData {
                 live: None,
                 motion: None,
                 hurry: false,
+                drawing: None,
                 free: false,
             });
         }
@@ -120,12 +131,27 @@ impl ImageData {
             live: None,
             motion,
             hurry: false,
+            drawing: None,
             free: false,
         }
     }
 
     pub fn free(self, free: bool) -> ImageData {
         ImageData { free, ..self }
+    }
+
+    pub(crate) fn is_drawing(&self) -> bool {
+        self.drawing.is_some()
+    }
+
+    /// Lends what makes its frames, or takes it back.
+    pub(crate) fn drawing(&self, back: Option<crate::svg::Moving>) -> Option<crate::svg::Moving> {
+        let mut l = self.drawing.as_ref()?.0.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut l, back)
+    }
+
+    pub fn moving(self, m: crate::svg::Moving) -> ImageData {
+        ImageData { drawing: Some(Moving(Mutex::new(Some(m)))), motion: Some(Motion::default()), ..self }
     }
 
     pub fn hurried(self, hurry: bool) -> ImageData {
@@ -170,6 +196,7 @@ impl ImageData {
             live,
             motion: None,
             hurry: false,
+            drawing: None,
             free: false,
         }
     }
@@ -397,7 +424,7 @@ fn resized(bytes: &[u8], w: f32, h: f32) -> Vec<u8> {
 
 /// `free`: one of its units is as large as one of the page, which has `dots`
 /// pixels. Otherwise that follows from the size.
-fn draw_svg(bytes: &[u8], w: u32, h: u32, free: bool, dots: f32) -> Option<Bitmap> {
+pub(crate) fn draw_svg(bytes: &[u8], w: u32, h: u32, free: bool, dots: f32) -> Option<Bitmap> {
     let scale = free.then_some(dots);
     let sized;
     let bytes = match scale {

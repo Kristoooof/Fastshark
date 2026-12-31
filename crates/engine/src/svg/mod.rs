@@ -117,13 +117,7 @@ pub fn written<'a>(doc: &'a Document, id: NodeId, name: &str) -> Option<&'a str>
 
 /// The style with what an attribute says or an animation shows instead of this
 /// property.
-pub fn with_shown(
-    s: Arc<ComputedStyle>,
-    doc: &Document,
-    shown: &Shown,
-    id: NodeId,
-    name: &str,
-) -> Arc<ComputedStyle> {
+pub fn with_shown(s: Arc<ComputedStyle>, doc: &Document, shown: &Shown, id: NodeId, name: &str) -> Arc<ComputedStyle> {
     if !is_style(name) {
         return s;
     }
@@ -370,16 +364,12 @@ struct Writer<'a> {
     /// The part of the drawing that is shown, for percentages.
     view: (f32, f32),
     shown: Arc<Shown>,
+    /// The letters of all texts, if they have been turned into shapes before.
+    fixed: Option<&'a HashMap<NodeId, String>>,
 }
 
 /// The shape of an element, in its own units.
-fn outline_of(
-    doc: &Document,
-    shown: &Shown,
-    id: NodeId,
-    s: Option<&ComputedStyle>,
-    view: (f32, f32),
-) -> Option<Path> {
+fn outline_of(doc: &Document, shown: &Shown, id: NodeId, s: Option<&ComputedStyle>, view: (f32, f32)) -> Option<Path> {
     let own = |n: &str| s.and_then(|s| s.svg_own.as_ref()?.iter().find(|p| p.0 == n)).map(|p| p.1.clone());
     let get = |n: &str| match shown.get(id, n) {
         Some(v) => Some(v.into()),
@@ -422,9 +412,8 @@ fn outline_of(
             b.line_to(at("x2"), at("y2"));
         }
         tag @ ("polyline" | "polygon") => {
-            let all: Vec<f32> = svgtypes::NumberListParser::from(&*get("points")?)
-                .map_while(|n| n.ok().map(|n| n as f32))
-                .collect();
+            let all: Vec<f32> =
+                svgtypes::NumberListParser::from(&*get("points")?).map_while(|n| n.ok().map(|n| n as f32)).collect();
             for (i, p) in all.as_chunks::<2>().0.iter().enumerate() {
                 if i == 0 { b.move_to(p[0], p[1]) } else { b.line_to(p[0], p[1]) }
             }
@@ -459,6 +448,18 @@ pub fn serialize(
     id: NodeId,
     size: (f32, f32),
 ) -> String {
+    write_all(doc, styles, resources, text, None, id, size)
+}
+
+fn write_all(
+    doc: &Document,
+    styles: &StyleTree,
+    resources: &Resources,
+    text: &dyn TextBackend,
+    fixed: Option<&HashMap<NodeId, String>>,
+    id: NodeId,
+    size: (f32, f32),
+) -> String {
     let mut w = Writer {
         styles,
         resources,
@@ -469,6 +470,7 @@ pub fn serialize(
         shapes: HashMap::default(),
         view: view_of(doc, &resources.state.shown, id).map_or(size, |v| (v[2], v[3])),
         shown: resources.state.shown.clone(),
+        fixed,
     };
     let page = Source { doc, file: "" };
     let _ = write!(
@@ -509,7 +511,11 @@ pub fn split_reference(href: &str) -> Option<(&str, &str)> {
 
 /// The numbers of `viewBox`, if they mean something.
 pub fn view_of(doc: &Document, shown: &Shown, id: NodeId) -> Option<[f32; 4]> {
-    let all = shown.get(id, "viewbox").or_else(|| doc.attr(id, "viewbox"))?.split([' ', ',', '\n', '\t']).filter(|v| !v.is_empty());
+    let all = shown
+        .get(id, "viewbox")
+        .or_else(|| doc.attr(id, "viewbox"))?
+        .split([' ', ',', '\n', '\t'])
+        .filter(|v| !v.is_empty());
     let all: Vec<f32> = all.map_while(|v| v.parse().ok()).collect();
     <[f32; 4]>::try_from(all).ok().filter(|v| v[2] > 0.0 && v[3] > 0.0)
 }
@@ -528,6 +534,90 @@ pub fn with_letters(file: Vec<u8>, text: &dyn TextBackend) -> Vec<u8> {
     serialize(&doc, &styles, &Resources::default(), text, id, size).into_bytes()
 }
 
+/// Whether something in a file moves.
+fn is_moving(file: &[u8]) -> bool {
+    let has = |what: &[u8]| file.windows(what.len()).any(|w| w == what);
+    has(b"<animate") || has(b"<set") || has(b"@keyframes") || has(b"@-webkit-keyframes")
+}
+
+/// A file with a picture; drawings may move.
+pub fn picture(file: Vec<u8>, text: &dyn TextBackend) -> Option<ImageData> {
+    let moving = is_moving(&file).then(|| Moving::new(&file, text)).flatten();
+    let data = ImageData::new(with_letters(file, text))?;
+    Some(match moving {
+        Some(m) => data.moving(m),
+        None => data,
+    })
+}
+
+/// A drawing of its own that moves.
+pub struct Moving {
+    doc: Document,
+    sheets: [Arc<crate::css::sheet::Stylesheet>; 1],
+    styles: StyleTree,
+    animator: crate::motion::Animator,
+    timed: timed::Timed,
+    letters: HashMap<NodeId, String>,
+    id: NodeId,
+    size: (f32, f32),
+    state: Arc<crate::state::State>,
+    /// When it was seen first.
+    pub began: Option<std::time::Instant>,
+}
+
+impl Moving {
+    fn new(file: &[u8], text: &dyn TextBackend) -> Option<Moving> {
+        let size = crate::image::svg_size(file)?;
+        let doc = crate::html::parse(&String::from_utf8_lossy(file));
+        let id = doc.find("svg")?;
+        let styles = doc.descendants(id).filter(|n| doc.tag(*n) == Some("style"));
+        let css: String = styles.flat_map(|n| doc.children(n)).filter_map(|n| doc.text(n)).collect();
+        let sheets = [Arc::new(crate::css::sheet::Stylesheet::parse(&css, None))];
+        let state = Arc::default();
+        let mut animator = crate::motion::Animator::default();
+        let styles = Self::styles(&doc, &sheets, size, &state, &mut animator);
+        let texts = doc.descendants(id).filter(|n| doc.tag(*n) == Some("text"));
+        let view = view_of(&doc, &Shown::default(), id).map_or(size, |v| (v[2], v[3]));
+        let letters = texts.flat_map(|n| letters::shapes(&doc, &Shown::default(), &styles, text, n, view)).collect();
+        Some(Moving { sheets, styles, animator, timed: Default::default(), letters, id, size, state, began: None, doc })
+    }
+
+    fn styles(
+        doc: &Document,
+        sheets: &[Arc<crate::css::sheet::Stylesheet>],
+        size: (f32, f32),
+        state: &crate::state::State,
+        animator: &mut crate::motion::Animator,
+    ) -> StyleTree {
+        let v = crate::Viewport { width: size.0, height: size.1 };
+        let scopes = crate::style::Scopes { document: sheets.to_vec(), shadows: Default::default() };
+        crate::style::compute_again(doc, &scopes, v, state, None, Some(animator)).0
+    }
+
+    /// The picture at a time in seconds, and when there is another one.
+    pub fn at(&mut self, now: f64) -> (Vec<u8>, Option<f64>) {
+        let moved = self.animator.tick(now * 1000.0);
+        if !moved.is_empty() {
+            match self.styles.advance(&self.doc, &mut self.animator, &moved) {
+                Some(all) => all.into_iter().for_each(|c| self.styles.exchange(c.key, c.new)),
+                None => {
+                    self.styles = Self::styles(&self.doc, &self.sheets, self.size, &self.state, &mut self.animator);
+                }
+            }
+        }
+        self.animator.take_notices();
+        let base = |id: NodeId, name: &str| written(&self.doc, id, name).map(str::to_string);
+        let shown = self.timed.step(&self.doc, 1, now, &base);
+        self.timed.notices.clear();
+        Arc::make_mut(&mut self.state).shown = Arc::new(shown);
+        let resources = Resources { state: self.state.clone(), ..Default::default() };
+        let text = &crate::text::NoText;
+        let file = write_all(&self.doc, &self.styles, &resources, text, Some(&self.letters), self.id, self.size);
+        let next = self.animator.next().map(|t| t / 1000.0).into_iter().chain(self.timed.next(now));
+        (file.into_bytes(), next.min_by(f64::total_cmp))
+    }
+}
+
 /// A place for ordinary boxes in a drawing.
 pub struct Island {
     pub node: NodeId,
@@ -539,13 +629,7 @@ pub struct Island {
 }
 
 /// All `<foreignObject>`s that can be seen.
-pub fn islands(
-    doc: &Document,
-    shown: &Arc<Shown>,
-    styles: &StyleTree,
-    id: NodeId,
-    size: (f32, f32),
-) -> Vec<Island> {
+pub fn islands(doc: &Document, shown: &Arc<Shown>, styles: &StyleTree, id: NodeId, size: (f32, f32)) -> Vec<Island> {
     if !doc.descendants(id).any(|n| doc.tag(n) == Some("foreignobject")) {
         return Vec::new();
     }
@@ -562,6 +646,7 @@ pub fn islands(
         shapes: HashMap::default(),
         view: (view[2], view[3]),
         shown: shown.clone(),
+        fixed: None,
     };
     let mut out = Vec::new();
     let mut open = vec![(id, Transform::from_translate(-view[0], -view[1]), 0)];
@@ -652,7 +737,9 @@ impl Writer<'_> {
         let box_size = style.as_ref().filter(|_| matches!(tag, "rect" | "image" | "foreignobject"));
         let sides = [("width", box_size.map(|s| &s.width)), ("height", box_size.map(|s| &s.height))];
         let sides = sides.map(|(n, l)| match l {
-            Some(Size::Len(l)) if !is_shown(n) => Some((n, l.resolve(if n == "width" { self.view.0 } else { self.view.1 }))),
+            Some(Size::Len(l)) if !is_shown(n) => {
+                Some((n, l.resolve(if n == "width" { self.view.0 } else { self.view.1 })))
+            }
             _ => None,
         });
         let fixed = doc.attrs(id).filter(|(n, _)| !is_shown(n));
@@ -784,14 +871,15 @@ impl Writer<'_> {
             return;
         };
         let style = self.styles.get(id).filter(|_| from.file.is_empty());
-        let shown = Some(&self.shown).filter(|_| from.file.is_empty()).and_then(|s| s.get(id, "display"));
+        let shown = if from.file.is_empty() { self.shown.get(id, "display") } else { None };
         let hidden = match shown {
             Some(d) => d.trim() == "none",
             None => style.is_some_and(|s| s.display == crate::css::property::Display::None),
         };
         let shape = tag.bytes().all(|b| b.is_ascii_alphanumeric());
         // `<symbol>` content counts as hidden in HTML terms, but is used by reference.
-        let skip = matches!(tag, "style" | "script" | "title" | "desc" | "metadata" | "foreignobject") || timed::is_timed(tag);
+        let skip =
+            matches!(tag, "style" | "script" | "title" | "desc" | "metadata" | "foreignobject") || timed::is_timed(tag);
         if depth > 64 || !shape || skip || hidden && !matches!(tag, "symbol" | "defs") {
             return;
         }
@@ -799,7 +887,12 @@ impl Writer<'_> {
             "text" | "tspan" | "textpath" if from.file.is_empty() => "g",
             t => tag_name(t),
         };
-        if tag == "text" && from.file.is_empty() {
+        if tag == "text"
+            && let Some(l) = self.fixed
+        {
+            let own = from.doc.descendants(id).filter_map(|n| Some((n, l.get(&n)?.clone())));
+            self.shapes.extend(own);
+        } else if tag == "text" && from.file.is_empty() {
             self.shapes.extend(letters::shapes(from.doc, &self.shown, self.styles, self.text, id, self.view));
         }
         let _ = write!(self.out, "<{name}");

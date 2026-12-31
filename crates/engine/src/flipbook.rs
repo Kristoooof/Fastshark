@@ -179,6 +179,50 @@ struct Book {
     at: Option<usize>,
 }
 
+/// A drawing that moves, and since when.
+struct Play {
+    image: Weak<ImageData>,
+    drawing: Option<crate::svg::Moving>,
+    began: Instant,
+    due: Instant,
+}
+
+impl Play {
+    /// Draws it as it is now. Returns false if it stands still from now on, or
+    /// nobody looks at it.
+    fn turn(&mut self, now: Instant) -> bool {
+        let Some(image) = self.image.upgrade() else { return false };
+        let (Some(motion), Some(drawing)) = (&image.motion, &mut self.drawing) else { return false };
+        let is_seen = {
+            let mut l = motion.lock();
+            l.0.retain(|s| now.duration_since(s.asked) < PATIENCE);
+            l.1 = !l.0.is_empty();
+            l.1
+        };
+        if !is_seen {
+            image.drawing(self.drawing.take());
+            return false;
+        }
+        let sizes: Vec<(u32, u32)> = motion.lock().0.iter().map(|s| (s.width, s.height)).collect();
+        let time = now.duration_since(self.began).as_secs_f64();
+        let Ok((file, next)) = catch_unwind(AssertUnwindSafe(|| drawing.at(time))) else { return false };
+        for (w, h) in &sizes {
+            let draw = || crate::image::draw_svg(&file, *w, *h, false, 1.0);
+            let Some(b) = catch_unwind(AssertUnwindSafe(draw)).ok().flatten() else { return false };
+            if let Some(s) = motion.lock().0.iter_mut().find(|s| (s.width, s.height) == (*w, *h)) {
+                s.now = Some(Arc::new(b));
+            }
+        }
+        // Large ones take a while; half as many pictures are enough then.
+        let pixels: u64 = sizes.iter().map(|(w, h)| u64::from(*w) * u64::from(*h)).sum();
+        let pause = Duration::from_millis(if pixels > 256 * 256 { 33 } else { 16 });
+        let wait = next.map(|n| Duration::from_secs_f64((n - time).clamp(0.0, 1e6)));
+        // At its end it still has to notice when nobody looks any more.
+        self.due = now + wait.map_or(PATIENCE, |w| w.max(pause));
+        true
+    }
+}
+
 /// Pages of a picture up to this size are kept, so that they are decoded once.
 const MOST_KEPT: usize = 512 << 10;
 
@@ -266,14 +310,22 @@ impl Book {
 /// after each round with something new.
 pub fn read(new: &Receiver<Arc<ImageData>>, tell: &dyn Fn()) {
     let mut books: Vec<Book> = Vec::new();
+    let mut plays: Vec<Play> = Vec::new();
     let mut last = Instant::now();
     loop {
         let now = Instant::now();
-        let next = books.iter().map(|b| b.due).min();
+        let next = books.iter().map(|b| b.due).chain(plays.iter().map(|p| p.due)).min();
         // With many of them, more are turned at once: each round is painted.
         let round = ROUND * (1 + books.len() as u32 / 20).min(3);
         let wait = next.map_or(Duration::from_secs(5), |d| d.max(last + round).saturating_duration_since(now));
         match new.recv_timeout(wait) {
+            Ok(image) if image.is_drawing() => {
+                if let Some(mut d) = image.drawing(None) {
+                    let now = Instant::now();
+                    let began = *d.began.get_or_insert(now);
+                    plays.push(Play { image: Arc::downgrade(&image), drawing: Some(d), began, due: now });
+                }
+            }
             Ok(image) => {
                 let file = Bytes::copy_from_slice(image.bytes());
                 match catch_unwind(AssertUnwindSafe(|| open(file.clone()))).ok().flatten() {
@@ -294,7 +346,7 @@ pub fn read(new: &Receiver<Arc<ImageData>>, tell: &dyn Fn()) {
                     None => continue,
                 }
             }
-            Err(RecvTimeoutError::Timeout) if books.is_empty() => return,
+            Err(RecvTimeoutError::Timeout) if books.is_empty() && plays.is_empty() => return,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -310,6 +362,13 @@ pub fn read(new: &Receiver<Arc<ImageData>>, tell: &dyn Fn()) {
             }
             any = true;
             b.turn(now)
+        });
+        plays.retain_mut(|p| {
+            if p.due > now + round / 2 {
+                return true;
+            }
+            any = true;
+            p.turn(now)
         });
         if any {
             last = now;

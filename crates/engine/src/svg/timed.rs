@@ -15,7 +15,10 @@ pub const WAY: &str = "\0way";
 
 /// Values that are shown instead of those in the document.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Shown(HashMap<NodeId, Vec<(Box<str>, Box<str>)>>);
+pub struct Shown(HashMap<NodeId, Values>);
+
+/// Names of attributes, each with its value.
+type Values = Vec<(Box<str>, Box<str>)>;
 
 impl Shown {
     pub fn of(&self, id: NodeId) -> &[(Box<str>, Box<str>)] {
@@ -464,6 +467,8 @@ impl Plan {
         };
         let own = |n: &str| doc.attr(id, n).map(|v| v.trim().to_string());
         let (from, to, by) = (own("from"), own("to"), own("by"));
+        // Changes nothing.
+        let none = if matches!(plan.what, What::Transform("scale")) { 1.0 } else { 0.0 };
         plan.values = match (own("values"), from, to, by) {
             _ if is_set => own("to").into_iter().collect(),
             (Some(v), ..) => {
@@ -474,6 +479,9 @@ impl Plan {
                 all
             }
             (None, Some(a), Some(b), _) => vec![a, b],
+            (None, None, Some(b), _) if matches!(plan.what, What::Transform(_)) => {
+                vec![join(&plan.name, &b, &b, &|_, _| none)?, b]
+            }
             (None, None, Some(b), _) => {
                 plan.from_below = true;
                 vec![String::new(), b]
@@ -484,8 +492,7 @@ impl Plan {
             }
             (None, None, None, Some(by)) => {
                 plan.adds = true;
-                let zero = if matches!(plan.what, What::Transform("scale")) { 1.0 } else { 0.0 };
-                match join(&plan.name, &by, &by, &|_, _| zero) {
+                match join(&plan.name, &by, &by, &|_, _| none) {
                     Some(z) if paint(&by).is_none() => vec![z, by],
                     _ => vec!["#000".into(), by],
                 }
@@ -513,7 +520,9 @@ impl Plan {
         // Such mistakes make all of it wrong.
         if n == 0 && !is_way
             || !plan.points.is_empty() && plan.points.len() != plan.times.len()
-            || plan.pace != Pace::Even && !plan.times.is_empty() && (n > 0 && plan.times.len() != n || plan.times[0] != 0.0)
+            || plan.pace != Pace::Even
+                && !plan.times.is_empty()
+                && (n > 0 && plan.times.len() != n || plan.times[0] != 0.0)
             || plan.times.windows(2).any(|w| w[1] < w[0])
             || plan.times.iter().any(|t| !(0.0..=1.0).contains(t))
             || plan.pace == Pace::Curved && n > 0 && plan.curves.len() + 1 != n
@@ -550,11 +559,12 @@ impl Plan {
         let times = match self.pace {
             Pace::Even => {
                 let steps = self.values.windows(2).map(|w| distance(&self.name, &w[0], &w[1]));
-                let sums: Vec<f64> = steps.scan(0.0, |all, d| {
-                    *all += d;
-                    Some(*all)
-                })
-                .collect();
+                let sums: Vec<f64> = steps
+                    .scan(0.0, |all, d| {
+                        *all += d;
+                        Some(*all)
+                    })
+                    .collect();
                 let whole = sums.last().copied().filter(|w| *w > 0.0 && w.is_finite());
                 let Some(whole) = whole else { return (((t * (n - 1) as f64) as usize).min(n - 2), 0.0) };
                 even = std::iter::once(0.0).chain(sums.iter().map(|s| s / whole)).collect();
@@ -644,7 +654,8 @@ fn find(doc: &Document, id: &str) -> Option<NodeId> {
 impl Track {
     fn reset(&mut self) {
         let at = |l: &[When]| {
-            let mut all: Vec<f64> = l.iter().filter_map(|w| if let When::At(t) = w { Some(*t) } else { None }).collect();
+            let mut all: Vec<f64> =
+                l.iter().filter_map(|w| if let When::At(t) = w { Some(*t) } else { None }).collect();
             all.sort_by(f64::total_cmp);
             all
         };
@@ -663,7 +674,11 @@ impl Track {
         let own = begin + self.plan.length();
         match self.ends.iter().find(|e| **e > begin) {
             Some(e) => Some(own.min(*e)),
-            None if self.ends.is_empty() || self.plan.end.iter().any(|w| matches!(w, When::Event(..) | When::Script)) => Some(own),
+            None if self.ends.is_empty()
+                || self.plan.end.iter().any(|w| matches!(w, When::Event(..) | When::Script)) =>
+            {
+                Some(own)
+            }
             // It would be over before.
             None => None,
         }
@@ -944,7 +959,9 @@ impl Timed {
         let at = self.time(root, now);
         let Some(t) = self.tracks.iter_mut().find(|t| t.node == node) else { return };
         let is_it = |w: &When| match w {
-            When::Event(i, n, late) if n == name && (i.is_none() && t.plan.target == Some(who) || i.is_some() && i.as_deref() == id) => {
+            When::Event(i, n, late)
+                if n == name && (i.is_none() && t.plan.target == Some(who) || i.is_some() && i.as_deref() == id) =>
+            {
                 Some(at + late)
             }
             _ => None,
@@ -1039,5 +1056,111 @@ fn initial(name: &str) -> &'static str {
         "transform" | "gradienttransform" | "patterntransform" | WAY => "",
         "width" | "height" => "100%",
         _ => "0",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::svg::{Moving, picture};
+    use crate::text::NoText;
+
+    fn at(inside: &str, times: &[f64]) -> Vec<String> {
+        let doc = crate::html::parse(&format!("<svg><rect id=r x=1 fill=red>{inside}</rect><g id=g></g></svg>"));
+        let r = find(&doc, "r").expect("the element");
+        let mut t = Timed::default();
+        let base = |id: NodeId, n: &str| doc.attr(id, n).map(str::to_string);
+        let mut one = |now: &f64| {
+            let s = t.step(&doc, 1, *now, &base);
+            s.of(r).iter().map(|(n, v)| format!("{}={v}", n.trim_start_matches('\0'))).collect::<Vec<_>>().join(" ")
+        };
+        one(&0.0);
+        times.iter().map(one).collect()
+    }
+
+    #[test]
+    fn clock_values() {
+        for (text, want) in
+            [("2", 2.0), ("1.5s", 1.5), ("20ms", 0.02), ("01:30", 90.0), ("1:00:01.5", 3601.5), ("2min", 120.0)]
+        {
+            assert_eq!(clock(text), Some(want), "{text}");
+        }
+        for text in ["", "x", "1:2:3:4", "-1:2", "inf", "NaN", "1e999", "s", ":"] {
+            assert_eq!(clock(text), None, "{text}");
+        }
+        assert_eq!(when("a.end-1.5s"), Some(When::With("a".into(), true, -1.5)));
+        assert_eq!(when("a\\-b.click"), Some(When::Event(Some("a-b".into()), "click".into(), 0.0)));
+        assert_eq!(when("repeat(2) + 1"), Some(When::Round(None, 2, 1.0)));
+    }
+
+    #[test]
+    fn values_between() {
+        assert_eq!(mix("d", "M0 0h10", "M0 0L20 4", 0.5).as_deref(), Some("M0 0 L15 2 "));
+        assert_eq!(mix("x", "10px", "20px", 0.5).as_deref(), Some("15px"));
+        assert_eq!(mix("x", "10px", "20%", 0.5), None);
+        assert_eq!(mix("points", "0,0 -5-5", "2,2 5 5", 0.5).as_deref(), Some("1,1 0 0"));
+        assert_eq!(mix("fill", "#000", "white", 0.5).as_deref(), Some("#808080"));
+        assert_eq!(mix("href", "#a", "#b", 0.5), None);
+        assert_eq!(sum("x", "10", "5", 3.0).as_deref(), Some("25"));
+    }
+
+    #[test]
+    fn chains_and_rounds() {
+        // One waits for the other, for ever.
+        let chain = "<animate id=a attributename=x values='0;8' dur=1s begin='0s;b.end' />\
+                     <animate id=b attributename=x values='8;0' dur=1s begin=a.end />";
+        assert_eq!(at(chain, &[0.5, 1.5, 2.25, 100.5, 101.25]), ["x=4", "x=4", "x=2", "x=4", "x=6"]);
+        let piles =
+            "<animate attributename=x from=0 to=10 dur=1s repeatcount=3 accumulate=sum additive=sum fill=freeze />";
+        assert_eq!(at(piles, &[0.5, 1.5, 9.0]), ["x=6", "x=16", "x=31"]);
+        assert_eq!(
+            at("<set attributename=fill to=blue begin=1s end=2s />", &[0.5, 1.0, 1.9, 2.0]),
+            ["", "fill=blue", "fill=blue", ""]
+        );
+    }
+
+    /// It must neither crash nor take for ever.
+    #[test]
+    fn nonsense() {
+        let all = [
+            "<animate attributename=x values='0;1' dur=0.000001s repeatcount=indefinite />",
+            "<animate id=a attributename=x values='0;1' dur=1ms begin='0s;a.begin;a.end;a.begin-1s' restart=always />",
+            "<animate attributename=x values=';;;' dur=1e300s keytimes='0;1;NaN' />",
+            "<animate attributename=x values='1;2' keytimes='0;0' dur=1s />",
+            "<animate attributename=x values='1;2;3' calcmode=spline keysplines='9 9 9 9;0 0 0 0' dur=1s />",
+            "<animatetransform attributename=transform type=rotate values='1e308;-1e308' dur=1s additive=sum />",
+            "<animatemotion path='M0 0' rotate=auto dur=1s /><animatemotion path='' dur=1s />",
+            "<animatemotion path='M0 0L1 1' keypoints='5;-5' keytimes='0;1' calcmode=linear dur=1s />",
+            "<animatemotion values='1,1;x' dur=1s /><animate attributename=d to='M' dur=1s />",
+            "<animate attributename=x by='' dur=1s /><animate attributename=x from='é' to='é1' dur=1s />",
+            "<animate attributename=x href='#r' begin='r.click;.;..;a.;.b;+;-;repeat(;repeat(9999999999)' dur=-1s min=5s max=1s />",
+        ];
+        for a in all {
+            at(a, &[0.0, 0.5, 1.0, 0.2, 1e9]);
+            for n in (0..a.len()).filter(|n| a.is_char_boundary(*n)) {
+                at(&a[..n], &[0.0, 0.7]);
+            }
+        }
+    }
+
+    #[test]
+    fn files_that_move() {
+        let file = |inside: &str| {
+            format!("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='10'>{inside}</svg>").into_bytes()
+        };
+        let spins = file(
+            "<rect width='5' height='5'><animateTransform attributeName='transform' type='rotate' to='90' dur='1s'/></rect>",
+        );
+        let p = picture(spins, &NoText).expect("a picture");
+        let mut m: Moving = p.drawing(None).expect("it moves");
+        let text = |m: &mut Moving, t| String::from_utf8(m.at(t).0).expect("text");
+        assert!(text(&mut m, 0.0).contains("rotate(0)"));
+        assert!(text(&mut m, 0.5).contains("rotate(45)") && m.at(0.6).1.is_some());
+        assert!(!text(&mut m, 2.0).contains("rotate(") && m.at(2.1).1.is_none());
+        let css = "<style>@keyframes a{to{opacity:0}}rect{animation:a 1s linear}</style><rect width='5' height='5'/>";
+        let mut m = picture(file(css), &NoText).and_then(|p| p.drawing(None)).expect("it moves");
+        m.at(0.0);
+        assert!(text(&mut m, 0.5).contains("opacity:0.5"));
+        assert!(!picture(file("<rect width='5' height='5'/>"), &NoText).expect("a picture").is_drawing());
     }
 }

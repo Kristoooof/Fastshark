@@ -1268,6 +1268,11 @@ fn clear_key() {
 }
 
 #[test]
+fn drawings_move() {
+    compare("drawings_move");
+}
+
+#[test]
 fn own_objects() {
     compare("own_objects");
 }

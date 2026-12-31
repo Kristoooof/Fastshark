@@ -27,10 +27,10 @@ mod ranges;
 mod rtc;
 pub mod service;
 pub mod storage;
-mod timed;
 pub mod style;
 #[cfg(test)]
 mod tests;
+mod timed;
 mod way;
 pub mod worker;
 
@@ -465,6 +465,7 @@ pub fn is_needed(page: &Page) -> bool {
     page.moves()
         || doc.descendants(Document::ROOT).any(|n| {
             matches!(doc.tag(n), Some("script" | "video" | "audio" | "iframe" | "select" | "input" | "textarea"))
+                || doc.tag(n).is_some_and(crate::svg::timed::is_timed)
                 || doc.attrs(n).any(|(k, _)| k.starts_with("on") && k.len() > 3)
         })
 }
@@ -2028,7 +2029,8 @@ impl World {
 
     /// Whether all that moves does so for ever, and out of sight.
     fn is_motion_unseen(&mut self) -> bool {
-        let Some(all) = self.animator.endless() else { return false };
+        let Some(mut all) = self.animator.endless() else { return false };
+        all.extend(self.timed.roots());
         let (w, h) = (self.viewport.width, self.viewport.height);
         all.into_iter().take(200).all(|n| {
             self.measure(n).is_none_or(|a| {
@@ -2282,7 +2284,7 @@ fn clear_timer(vm: &mut Vm, id: u64) {
 fn animate(vm: &mut Vm, time: f64) {
     timed::step(vm, time);
     let w = world(vm);
-    if w.animator.is_empty() {
+    if w.animator.is_empty() && !w.dom.has_timed() {
         return;
     }
     let moved = w.animator.tick(time);

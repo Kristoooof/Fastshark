@@ -1314,8 +1314,7 @@ impl Page {
                 self.put_font(source, result.ok());
             } else if let Wanted::Image(source) = what {
                 let build = |body, ()| {
-                    let body = crate::svg::with_letters(body, &engine.fonts);
-                    ImageData::new(body).ok_or_else(|| "ismeretlen képformátum".to_string().into())
+                    crate::svg::picture(body, &engine.fonts).ok_or_else(|| "ismeretlen képformátum".to_string().into())
                 };
                 let openly = lock(&self.loaded).asked.contains(source);
                 let image = if openly {

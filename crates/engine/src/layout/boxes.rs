@@ -452,9 +452,8 @@ impl Builder<'_> {
                 // displayed size share one source.
                 let data = self.resources.vectors.and_then(|v| {
                     let size = if vw > 0.0 && vh > 0.0 { (vw, vh) } else { natural };
-                    let moves = |n: NodeId| {
-                        !shown.of(n).is_empty() || self.styles.get(n).is_some_and(|s| s.motion.is_some())
-                    };
+                    let moves =
+                        |n: NodeId| !shown.of(n).is_empty() || self.styles.get(n).is_some_and(|s| s.motion.is_some());
                     let moves = moves(id) || self.doc.descendants(id).any(moves);
                     v.get(
                         crate::svg::serialize(self.doc, self.styles, self.resources, self.text, id, size),
@@ -463,10 +462,11 @@ impl Builder<'_> {
                     )
                 });
                 let mut b = BoxNode::new(id, style, BoxKind::Image { data, natural });
-                let islands = crate::svg::islands(self.doc, shown, self.styles, id, natural).into_iter().filter_map(|i| {
-                    let s = self.styles.get(i.node)?;
-                    Some((self.element(i.node, s, Display::Block), i))
-                });
+                let islands =
+                    crate::svg::islands(self.doc, shown, self.styles, id, natural).into_iter().filter_map(|i| {
+                        let s = self.styles.get(i.node)?;
+                        Some((self.element(i.node, s, Display::Block), i))
+                    });
                 b.islands = Some(islands.collect::<Vec<_>>()).filter(|l| !l.is_empty()).map(Box::new);
                 b
             }

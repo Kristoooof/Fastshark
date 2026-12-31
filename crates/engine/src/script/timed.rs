@@ -2,8 +2,8 @@
 //! they move is in [`crate::svg::timed`].
 
 use super::host::{num, number};
-use super::nodes::{arg_text, node_of, text_value, wrap};
 use super::load::Ready;
+use super::nodes::{arg_text, node_of, text_value, wrap};
 use super::{World, fire, hook, world};
 use crate::dom::NodeId;
 use fastshark_js::object::{Native, Res};
@@ -143,4 +143,5 @@ fn shown(vm: &mut Vm, c: Call) -> Res {
     Ok(world(vm).session.state.shown.get(id, &name).map_or(Value::Null, text_value))
 }
 
-pub const NATIVES: &[(&str, u32, Native)] = &[("timed", 3, control), ("timedEvent", 3, event), ("timedValue", 2, shown)];
+pub const NATIVES: &[(&str, u32, Native)] =
+    &[("timed", 3, control), ("timedEvent", 3, event), ("timedValue", 2, shown)];
