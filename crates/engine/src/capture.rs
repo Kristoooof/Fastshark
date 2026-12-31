@@ -92,6 +92,17 @@ pub struct Wanted {
     pub listen: Option<Box<Listen>>,
 }
 
+impl Wanted {
+    /// Whether it is a wish that one question can name. A page never asks for
+    /// more at once.
+    pub fn is_one(&self) -> bool {
+        let seen = self.sound.is_some() || self.picture.is_some();
+        let all =
+            [seen, self.place.is_some(), self.key.is_some(), self.paste, self.note.is_some(), self.listen.is_some()];
+        all.iter().filter(|a| **a).count() == 1
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
     /// The user does not want it.
@@ -154,3 +165,18 @@ pub static HOST: OnceLock<Box<Opener>> = OnceLock::new();
 pub static DEVICES: OnceLock<Box<Lister>> = OnceLock::new();
 /// Whether the computer itself can keep passkeys and knows its user.
 pub static KEEPS: OnceLock<Box<Keeps>> = OnceLock::new();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_wish_at_a_time() {
+        let place = Wanted { place: Some(true), ..Default::default() };
+        let hears = Wanted { listen: Some(Box::default()), ..Default::default() };
+        assert!(place.is_one() && hears.is_one());
+        assert!(!Wanted::default().is_one());
+        assert!(!Wanted { paste: true, ..place.clone() }.is_one());
+        assert!(!Wanted { listen: hears.listen, ..place }.is_one());
+    }
+}

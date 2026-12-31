@@ -660,8 +660,9 @@ impl Ear {
                     }
                 }
                 // The user has to be asked, so the window goes on with it.
-                ToBrowser::Grab { id, action: Some(Hold::Open(ref page, _)) }
-                    if site.holds().len() >= MAX_HOLDS || !site.has_origin(&origin(page)) =>
+                // The question to the user has to name everything.
+                ToBrowser::Grab { id, action: Some(Hold::Open(ref page, ref wish)) }
+                    if site.holds().len() >= MAX_HOLDS || !site.has_origin(&origin(page)) || !wish.is_one() =>
                 {
                     site.refuse(id, Why::Denied);
                 }
