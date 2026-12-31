@@ -1,6 +1,6 @@
 {
   "most": 17,
-  "dolog": "0.28.0 elküldve; jönnek a további hiányzók",
+  "dolog": "0.29.0: teljes felület, szigorú ellenőrzések, WebTransport, kulccsal nyíló videók",
   "lepesek": [
     {
       "nev": "Alap",
@@ -90,7 +90,7 @@
     {
       "nev": "Webes felületek a maradékból",
       "suly": 9,
-      "kesz": 71
+      "kesz": 82
     },
     {
       "nev": "A maradék CSS",

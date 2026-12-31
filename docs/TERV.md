@@ -895,6 +895,20 @@ A Reddit a mi gépünket minden böngészővel kitiltja, ezért a leírt hibáka
   lapot, és kilép. Eddig külön példány indult, amely nem mentette a sütiket. A webhelyek folyamatai ezt az utat nem érik el (önellenőrzés).
 - **A figyelést jelző pont** ✔ eltűnik a fülről, amint a lap már nem hall és nem lát, vagy ha nem is volt mikrofon.
 
+### 21. A felület teljessége (0.29.0)
+A Chromiummal elemenként összevetve (név, hely, hibaüzenet), nem becsléssel.
+- **Elemek a helyükön** ✔: a mindhárom nagy böngészőben meglévő tagokból 485 hiányzott vagy rossz helyen volt, 13 maradt. Azok mögé működés
+  kellene, ezért üresen nem kerültek be: SVG-animációk (`<animate>`), WebGPU, a `marquee` mozgása, `ariaNotify`, `pushManager`.
+- **Szkriptből adott betűkészletek** ✔ (`FontFace`, `document.fonts`): valódi betöltéssel, állapotokkal és eseményekkel.
+- **Belső ellenőrzések** ✔: egy osztály lekérdezői és műveletei idegen objektumon `TypeError`-t dobnak. 1103 helyen nem tették, most a mérésben
+  egy sem. A motor végzi (`Op::Own`, `Vm::belongs`), kb. 5 ns alatt; az egyszerű mezőket hívás nélkül olvassa (`Vm::field`).
+- **WebTransport** ✔ (`transport.rs`, `script/way.js`): adatfolyamok és csomagok saját HTTP/3-kapcsolaton, a böngésző folyamatán át. Idegen
+  kiszolgálóval (aioquic) próbálva; az eltérések a Chromiumtól: nagyobb a bejövő csomagok sora, és a leállítás kódja 32 bites.
+- **Kulccsal nyíló videó** ✔ (EME, `media/locks.rs`, `script/keys.js`): a szabvány által minden böngészőtől elvárt „Clear Key”, MP4-ben mind a
+  négy móddal (cenc, cbcs, cens, cbc1) és WebM-ben, változó kulcsokkal. Más cég zárt védelme (Widevine) nincs, és nem is tettetjük.
+- **Bemutatkozás Firefoxként** ✔ próbaként, alapból kikapcsolva (`fastshark://settings`): az `user-agent` és a vele összefüggő `navigator`-értékek.
+- **Hátravan:** a `Node` közös lekérdezői az `Attr` objektumain hibát dobnak, ha a prototípusról hívják őket.
+
 ### 18. A maradék CSS – 14 kész a 16-ból (0.22.0)
 A három nagy böngésző közös tulajdonságaiból 16 volt ismeretlen. Csak az számít ismertnek, ami tényleg látszik.
 - **Szövegek** ✔: `font-size-adjust`, `text-box` (`-trim`, `-edge`), `text-decoration-inset`, `text-autospace`, `text-combine-upright`, `ruby-align`,
@@ -928,8 +942,8 @@ memóriamérés: ha egy módosítás érezhetően többet fogyaszt, az hiba.
 
 **Megjelenítés:** a nagyon hosszú, szkript nélküli oldalak a `:hover`-t nem követik.
 
-**Videó és hang:** hardveres dekóder nélküli gépen 4K-s és 60 képes 1440p-s filmet nem kér a YouTube-tól. Nincs
-másolásvédett tartalom. A képernyőt lejátszás közben csak Windowson tartja ébren.
+**Videó és hang:** hardveres dekóder nélküli gépen 4K-s és 60 képes 1440p-s filmet nem kér a YouTube-tól. Zárt
+védelmű (Widevine) tartalmat nem játszik le. A képernyőt lejátszás közben csak Windowson tartja ébren.
 
 **Kezelés:** a letöltés a böngésző újraindítása után nem folytatható.
 
