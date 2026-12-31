@@ -11,7 +11,7 @@ const called = (f, name) => f && Object.defineProperty(f, 'name', { value: name,
 const hidden = (o, name, value) => Object.defineProperty(o, name, { value, writable: true, configurable: true });
 const define = (name, value) => { if (typeof value === 'function' && value.name === '') called(value, name); return hidden(window, name, value); };
 const expose = (...classes) => classes.forEach(c => define(c.name, c));
-const getters = (proto, all) => { for (const k in all) Object.defineProperty(proto, k, { get: called(all[k], 'get ' + k), configurable: true, enumerable: true }); };
+const getters = (proto, all) => { for (const k in all) Object.defineProperty(proto, k, { get: called($.isArrow(all[k]) ? function () { return all[k](); } : all[k], 'get ' + k), configurable: true, enumerable: true }); };
 const accessor = (proto, name, get, set) => Object.defineProperty(proto, name, { get: called(get, 'get ' + name), set: called(set, 'set ' + name), configurable: true, enumerable: true });
 const cached = (o, name, make) => { const c = o[CACHE] || (o[CACHE] = {}); return name in c ? c[name] : (c[name] = make()); };
 const tagged = (c, name = c.name) => Object.defineProperty(c.prototype, Symbol.toStringTag, { value: name, configurable: true });
@@ -7590,7 +7590,7 @@ if (!$.worker) {
   const later = (make, all) => {
     let made = false;
     const run = () => { if (made) return; made = true; for (const [o, names] of all) for (const n of names) delete o[n]; make(); for (const [o, names] of all) $.finished(o, ...names); };
-    for (const [o, names] of all) for (const n of names) Object.defineProperty(o, n, { configurable: true, enumerable: o !== window, get: hidden(function () { run(); return o === window ? window[n] : this === o ? undefined : this[n]; }, FACES, true), set(v) { run(); const t = o === window ? window : this; Reflect.set(t, n, v, t); } });
+    for (const [o, names] of all) for (const n of names) Object.defineProperty(o, n, { configurable: true, enumerable: o !== window, get: hidden(function () { run(); if (o === window) return window[n]; const d = Object.getOwnPropertyDescriptor(o, n); return d ? d.get ? d.get.call(this) : d.value : this === o ? undefined : this[n]; }, FACES, true), set(v) { run(); const t = o === window ? window : this; Reflect.set(t, n, v, t); } });
   };
   // An attribute that is not there is `null` here.
   const ARIA = 'Atomic AutoComplete BrailleLabel BrailleRoleDescription Busy Checked ColCount ColIndex ColIndexText ColSpan Current Description Disabled Expanded HasPopup Hidden Invalid KeyShortcuts Label Level Live Modal MultiLine MultiSelectable Orientation Placeholder PosInSet Pressed ReadOnly Relevant Required RoleDescription RowCount RowIndex RowIndexText RowSpan Selected SetSize Sort ValueMax ValueMin ValueNow ValueText'.split(' ');
@@ -7996,7 +7996,7 @@ if (!$.worker) {
   handlers(Notification.prototype, 'click show error close'); tagged(Notification); expose(Notification); fields(Notification, 'title dir lang body tag icon badge data silent requireInteraction');
   for (const [name, o] of [['Screen', screen], ['ScreenOrientation', screen.orientation], ['Scheduler', window.scheduler]]) {
     const c = sealed(name, ''); if (o !== window.scheduler) { Object.setPrototypeOf(c.prototype, EventTarget.prototype); handlers(c.prototype, 'change'); }
-    { for (const k of Object.getOwnPropertyNames(o)) { const d = Object.getOwnPropertyDescriptor(o, k); if (!d.configurable) continue; delete o[k]; Object.defineProperty(c.prototype, k, 'value' in d && typeof d.value !== 'function' ? { get: () => d.value, enumerable: true, configurable: true } : d); } Object.setPrototypeOf(o, c.prototype); }
+    { for (const k of Object.getOwnPropertyNames(o)) { const d = Object.getOwnPropertyDescriptor(o, k); if (!d.configurable) continue; delete o[k]; Object.defineProperty(c.prototype, k, 'value' in d && typeof d.value !== 'function' ? { get: called(function () { return d.value; }, 'get ' + k), enumerable: true, configurable: true } : d); } Object.setPrototypeOf(o, c.prototype); }
   }
   // There are none: what they were for is built in.
   ['PluginArray', 'MimeTypeArray'].forEach((name, i) => {

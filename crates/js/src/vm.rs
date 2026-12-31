@@ -173,6 +173,7 @@ struct Maker {
     last: Obj,
 }
 
+const OWNED: usize = 256;
 const MAKERS: usize = 32;
 
 pub struct Limits {
@@ -280,6 +281,10 @@ pub struct Vm {
     /// Some properties never change but have to look like getters. Reading them
     /// stays as fast as it can be; the getters are in an object of this name.
     pub faces: Option<Key>,
+    /// Whether an object really is what its prototypes say, for some of them.
+    pub is_real: Option<fn(&Vm, Obj, Obj) -> bool>,
+    /// Shapes of objects that come from the home of a built-in function.
+    owned: Box<[(u32, u32); OWNED]>,
     /// Where objects that stand for the text of a script keep it, for `eval`.
     pub code_like: Option<Key>,
     pub(crate) deadline: Option<Instant>,
@@ -461,6 +466,8 @@ impl Vm {
             rejected: Vec::new(),
             limits: Limits::default(),
             faces: None,
+            is_real: None,
+            owned: Box::new([(u32::MAX, u32::MAX); OWNED]),
             code_like: None,
             platform: None,
             deadline: None,
@@ -1109,7 +1116,7 @@ impl Vm {
             self.stack[at] = parent;
             let this = self.call_super(at, argc, target)?;
             if let Kind::Function(c) = self.heap.kind(f)
-                && let Some(init) = c.fields
+                && let Some(init) = c.fields()
             {
                 self.scoped(std::slice::from_ref(&this), |vm| vm.call(&Value::Obj(init), this.clone(), &[]))?;
             }
@@ -2010,6 +2017,63 @@ impl Vm {
         if matches!(unsafe { at.as_ref() }, Some(Value::Accessor(..))) { std::ptr::null() } else { at }
     }
 
+    /// Whether it is known already that this object comes from there.
+    #[inline(always)]
+    pub(crate) fn has_owned(&self, home: Option<Obj>, this: &Value) -> bool {
+        let (Some(home), Value::Obj(o)) = (home, this) else { return false };
+        let shape = self.heap.get(*o).shape;
+        shape != NO_SHAPE && self.owned[(shape ^ home.0) as usize % OWNED] == (shape, home.0)
+    }
+
+    /// A built-in function that somebody has taken away from its object may not
+    /// work with others.
+    pub(crate) fn check_own(&mut self) -> Res<()> {
+        let this = self.stack[self.base - 1].clone();
+        let Some(f) = self.frames.last().map(|f| f.function) else { return Ok(()) };
+        let Kind::Function(c) = self.heap.kind(f) else { return Ok(()) };
+        let Some(home) = c.home.filter(|_| c.extra == Extra::Own) else { return Ok(()) };
+        if self.has_owned(Some(home), &this) {
+            return Ok(());
+        }
+        let o = match this {
+            Value::Obj(o) => o,
+            // The window is meant.
+            Value::Undefined | Value::Null => self.global,
+            _ => return Err(self.type_error("Illegal invocation")),
+        };
+        if !self.comes_from(o, home) {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        let shape = self.heap.get(o).shape;
+        if shape != NO_SHAPE {
+            self.owned[(shape ^ home.0) as usize % OWNED] = (shape, home.0);
+        }
+        Ok(())
+    }
+
+    fn comes_from(&self, mut o: Obj, home: Obj) -> bool {
+        while let Kind::Proxy(parts, _) = self.heap.kind(o) {
+            let Some((target, _)) = parts else { return false };
+            o = *target;
+        }
+        // The class itself is no such object.
+        if let Some(Value::Obj(c)) = self.heap.find(o, k::CONSTRUCTOR).map(|s| s.value)
+            && self.heap.find(c, k::PROTOTYPE).is_some_and(|s| s.value.as_obj() == Some(o))
+        {
+            return false;
+        }
+        let mut last = o;
+        while let Some(p) = self.heap.proto(last) {
+            if p == home {
+                return self.is_real.is_none_or(|f| f(self, o, home));
+            }
+            last = p;
+        }
+        // Objects of another window are as good.
+        let top = std::iter::successors(Some(home), |o| self.heap.proto(*o)).last();
+        last != o && Some(last) != top
+    }
+
     pub(crate) fn ask_function(&mut self, g: Obj, o: Obj) -> Res {
         if let Kind::Native(n) = self.heap.kind(g)
             && let Some(f) = n.field
@@ -2779,6 +2843,7 @@ impl Vm {
                     let n = self.stack.len();
                     self.stack[n - 4..].rotate_right(1);
                 }
+                Op::Own => self.check_own()?,
                 Op::Prologue => {
                     if linked.prepares {
                         self.prologue(&linked.code);
@@ -3881,7 +3946,7 @@ impl Vm {
                     };
                     if let Value::Obj(f) = f
                         && let Kind::Function(c) = self.heap.kind(f)
-                        && let Some(init) = c.fields
+                        && let Some(init) = c.fields()
                     {
                         self.scoped(&[], |vm| vm.call(&Value::Obj(init), this, &[]))?;
                     }
@@ -3915,7 +3980,7 @@ impl Vm {
                     if let (Value::Obj(c), Value::Obj(p)) = (self.stack[n - 2].clone(), self.stack[n - 1].clone()) {
                         self.make_method(&f, p);
                         if let Kind::Function(c) = self.heap.kind_mut(c) {
-                            c.fields = f.as_obj();
+                            c.extra = f.as_obj().map_or(Extra::None, Extra::Fields);
                         }
                     }
                 }

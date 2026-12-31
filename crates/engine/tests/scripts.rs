@@ -1258,6 +1258,11 @@ fn canvas_elsewhere() {
 }
 
 #[test]
+fn own_objects() {
+    compare("own_objects");
+}
+
+#[test]
 fn members() {
     compare("members");
 }

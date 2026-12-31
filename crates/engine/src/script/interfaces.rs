@@ -3,7 +3,7 @@
 //! they need, and classes come from each other.
 
 use crate::fast::{HashMap, HashSet};
-use fastshark_js::object::Res;
+use fastshark_js::object::{Kind, Res};
 use fastshark_js::realm::k;
 use fastshark_js::value::{Key, Obj, Value};
 use fastshark_js::vm::{Call, Vm};
@@ -29,6 +29,16 @@ pub fn finish(vm: &mut Vm, global: Obj, before: &HashSet<Key>) {
     vm.heap.list_members(global, |_, key| own.contains(&key));
 }
 
+/// Functions of a class only work with its objects.
+fn belongs(vm: &mut Vm, proto: Obj, key: Key) {
+    let Some(s) = vm.heap.find(proto, key).filter(|_| key != k::CONSTRUCTOR) else { return };
+    let all = match s.value {
+        Value::Accessor(g, s) => [g.map(|f| f.obj()), s.map(|f| f.obj())],
+        v => [v.as_obj(), None],
+    };
+    all.into_iter().flatten().for_each(|f| vm.belongs(f, proto));
+}
+
 /// Finishes one property. Returns false if that is not an interface.
 fn one(vm: &mut Vm, o: Obj, key: Key) -> bool {
     let name = vm.heap.atoms.text(key).to_text();
@@ -45,6 +55,9 @@ fn one(vm: &mut Vm, o: Obj, key: Key) -> bool {
     let Some(proto) = own_object(vm, class, k::PROTOTYPE) else { return true };
     vm.list_members(class);
     for (key, _) in vm.heap.keys(proto) {
+        if !vm.is_symbol(key) {
+            belongs(vm, proto, key);
+        }
         if !vm.is_symbol(key)
             && let Some(f) = own_object(vm, proto, key)
             && vm.heap.find(f, k::NAME).is_some_and(|s| matches!(&s.value, Value::Str(s) if s.is_empty()))
@@ -86,6 +99,16 @@ fn arity(all: &str, name: &str) -> Option<u32> {
     all.split(' ').find_map(|w| w.strip_prefix(name).filter(|n| n.len() == 1)?.parse().ok())
 }
 
+/// Whether something that has the prototypes of a node is one.
+pub fn is_real(vm: &Vm, o: Obj, home: Obj) -> bool {
+    let node = super::world_ref(vm).and_then(|w| w.node_proto);
+    let mut above = std::iter::successors(Some(home), |o| vm.heap.proto(*o));
+    // An attribute is no node here, but has something that others don't have.
+    !above.any(|p| Some(p) == node)
+        || matches!(vm.heap.kind(o), Kind::Host(..))
+        || vm.heap.keys(o).iter().any(|(key, _)| vm.is_symbol(*key))
+}
+
 /// `finished(object, ...names)`: these were only made now, because somebody has
 /// asked for one of them.
 pub fn finished(vm: &mut Vm, c: Call) -> Res {
@@ -94,7 +117,10 @@ pub fn finished(vm: &mut Vm, c: Call) -> Res {
     for i in 1..c.argc {
         if let Value::Str(name) = vm.arg(c, i) {
             let key = vm.heap.atoms.key(&name);
-            if o != vm.global || !one(vm, o, key) {
+            if o != vm.global {
+                belongs(vm, o, key);
+                own.insert(key);
+            } else if !one(vm, o, key) {
                 own.insert(key);
             }
         }

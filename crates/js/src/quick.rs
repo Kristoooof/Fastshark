@@ -125,7 +125,7 @@ macro_rules! instructions {
             Op::SuperBase => super_base, Op::BindThisLocal(0) => bind_this, Op::TakeItems(0, 0) => take_items,
             Op::ToList => list_made, Op::Concat(0) => join, Op::Instanceof => instance_of,
             Op::WithFind(0) => with_find, Op::GetWith(0) => get_with, Op::Iterate => iterate,
-            Op::IterClose => iter_close, Op::Choose(0) => choose;
+            Op::IterClose => iter_close, Op::Choose(0) => choose, Op::Own => own;
             prepare, finish, finish_with, miss_prop, miss_local_prop, miss_this_prop, miss_method, other_index, set_other_index, miss_set_prop, add_other, call_rest, end_new, end_new_with, call_native, call_through, call_machine, call_bound, call_apply, ask_private, end_args, end_args_with
         }
     };
@@ -636,6 +636,19 @@ impl Now {
     #[inline(always)]
     unsafe fn prologue(&mut self) -> Then {
         if unsafe { self.code().prepares } { Go(by_op::prepare) } else { Next }
+    }
+
+    /// Whether a built-in function may work with its `this`.
+    unsafe fn own(&mut self) -> Then {
+        unsafe {
+            let Value::Obj(f) = &*self.base.sub(2) else { return Leave };
+            let Kind::Function(c) = self.vm().heap.kind(*f) else { return Leave };
+            if c.extra != crate::object::Extra::Own || self.vm().has_owned(c.home, &*self.base.sub(1)) {
+                Next
+            } else {
+                Leave
+            }
+        }
     }
 
     unsafe fn prepare(&mut self) -> Then {
@@ -1762,7 +1775,7 @@ impl Now {
     unsafe fn init(&mut self, this: Obj, class: Obj, n: usize) -> Then {
         unsafe {
             let Kind::Function(c) = self.vm().heap.kind(class) else { return Leave };
-            match c.fields {
+            match c.fields() {
                 Some(f) => self.ask(f, this, n),
                 None if self.is_at_end() => Leave,
                 None => self.instead(n, Value::Undefined),
@@ -1792,7 +1805,7 @@ impl Now {
                 let Kind::Function(c) = vm.heap.kind(f) else { return Leave };
                 let Some(l) = c.linked() else { return Leave };
                 // One that nobody has written only calls its parent.
-                if !l.code.forwards || c.fields.is_some() {
+                if !l.code.forwards || c.fields().is_some() {
                     break (c, l);
                 }
                 let Some(parent) = vm.heap.proto(f) else { return Leave };

@@ -1705,7 +1705,8 @@ fn create_fragment(vm: &mut Vm, c: Call) -> Res {
     made(vm, id, owner)
 }
 
-fn base_uri(vm: &mut Vm, _: Call) -> Res {
+fn base_uri(vm: &mut Vm, c: Call) -> Res {
+    this(vm, c)?;
     let w = world(vm);
     let s = w.base().to_string();
     Ok(text_value(&s))
@@ -1785,6 +1786,7 @@ pub fn install(vm: &mut Vm, c: Call) -> Res {
         ("createComment", 1, create_comment),
         ("createDocumentFragment", 0, create_fragment),
     ];
+    world(vm).node_proto = vm.arg(c, 0).as_obj();
     let proto = |vm: &mut Vm, i: usize, entries: &[&[Entry]], methods: &[&[(&str, u32, Native)]]| {
         let Value::Obj(o) = vm.arg(c, i) else { return };
         for (name, get, set) in entries.iter().copied().flatten() {

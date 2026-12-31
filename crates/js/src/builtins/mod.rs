@@ -165,6 +165,30 @@ impl Vm {
         self.accessor(o, key, name, get, None);
     }
 
+    /// A function of a built-in class only works with objects that come from
+    /// there, or from what several of its owners have in common.
+    pub fn belongs(&mut self, f: Obj, home: Obj) {
+        let Kind::Function(c) = self.heap.kind(f) else { return };
+        use crate::ast::FunctionKind::{Getter, Method, Setter};
+        if !c.code.code.source.is_platform || !matches!(c.code.code.kind, Method | Getter | Setter) {
+            return;
+        }
+        // It stands for something that is only made when it is asked for.
+        if self.faces.is_some_and(|k| self.heap.has(f, k)) {
+            return;
+        }
+        let old = c.home.filter(|_| c.extra == Extra::Own);
+        let above = |vm: &Vm, o: Obj| std::iter::successors(Some(o), |o| vm.heap.proto(*o)).collect::<Vec<_>>();
+        let all = above(self, home);
+        let home = match old {
+            Some(o) => above(self, o).into_iter().find(|o| all.contains(o)).unwrap_or(home),
+            None => home,
+        };
+        if let Kind::Function(c) = self.heap.kind_mut(f) {
+            (c.home, c.extra) = (Some(home), Extra::Own);
+        }
+    }
+
     /// A getter for something that objects of a class keep to themselves, see
     /// [`Field`].
     pub fn field(&mut self, o: Obj, place: Key, name: &str, inner: &str) {

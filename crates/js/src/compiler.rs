@@ -3257,6 +3257,11 @@ impl Compiler {
         function.capture_info = preset;
         function.code.capture_names = names;
         self.emit(Op::Prologue);
+        if self.source.is_platform
+            && matches!(self.f().code.kind, FunctionKind::Method | FunctionKind::Getter | FunctionKind::Setter)
+        {
+            self.emit(Op::Own);
+        }
         if f.kind == FunctionKind::Constructor && self.has_fields.last() != Some(&false) {
             self.emit(Op::InitThis);
             self.emit(Op::Pop);

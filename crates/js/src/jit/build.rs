@@ -1810,7 +1810,8 @@ impl<'a, 'b> Builder<'a, 'b> {
         let Some(holder) = (site.holder != u32::MAX).then(|| self.vm.heap.get(Obj(site.holder))) else { return false };
         match holder.slots.get(site.slot as usize) {
             Some(Js::Accessor(Some(f), _)) => {
-                !matches!(self.vm.known.get(&f.obj()), Some(Known::TypedLen)) && self.quick(f.obj()).is_none()
+                !matches!(self.vm.known.get(&f.obj()), Some(Known::TypedLen))
+                    && self.quick(f.obj()).is_none()
                     && self.field(f.obj(), site.shape).is_none()
             }
             _ => false,
@@ -2541,6 +2542,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let changed: Vec<u32> = code.specials.iter().map(|s| s.1).chain(code.boxed.iter().copied()).collect();
                 changed.into_iter().for_each(|i| self.forget(i));
             }
+            Op::Own => self.heavy(Helper::Own, 0),
             Op::GetLocal(i) => self.local(i),
             Op::GetLocals(a, b) => {
                 self.local(u32::from(a));

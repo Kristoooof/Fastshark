@@ -340,9 +340,9 @@ fn part_of(short: &str, value: &str, name: &str) -> Option<String> {
                 "line-height" => line.into(),
                 "font-family" => value.split_once(words[at]).map(|v| v.1.trim().to_string())?,
                 "font-style" => one(&|w| matches!(w, "italic" | "oblique")),
-                "font-weight" => one(&|w| {
-                    matches!(w, "bold" | "bolder" | "lighter") || w.bytes().all(|b| b.is_ascii_digit())
-                }),
+                "font-weight" => {
+                    one(&|w| matches!(w, "bold" | "bolder" | "lighter") || w.bytes().all(|b| b.is_ascii_digit()))
+                }
                 "font-variant" => one(&|w| w == "small-caps"),
                 "font-stretch" => one(&|w| w.ends_with("condensed") || w.ends_with("expanded")),
                 _ => return None,

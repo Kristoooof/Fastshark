@@ -888,6 +888,12 @@ fn made_changed(w: &mut World, root: NodeId) {
 }
 
 /// The text of a sheet that a script made.
+/// Such a function does not know what it is called for.
+fn is_arrow(vm: &mut Vm, c: Call) -> Res {
+    let f = vm.arg(c, 0).as_obj().map(|f| vm.heap.kind(f));
+    Ok(Value::Bool(matches!(f, Some(Kind::Function(c)) if c.code.code.kind == fastshark_js::ast::FunctionKind::Arrow)))
+}
+
 /// `(object, symbol, names)`: getters for what objects of a class keep behind
 /// the symbol. `a:b` if it has another name there.
 fn fields(vm: &mut Vm, c: Call) -> Res {
@@ -2532,6 +2538,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("sheetText", 2, sheet_text),
         ("adopt", 2, adopt),
         ("fields", 3, fields),
+        ("isArrow", 1, is_arrow),
         ("fontFaces", 0, font_faces),
         ("wantFont", 1, want_font),
         ("isFont", 1, is_font),

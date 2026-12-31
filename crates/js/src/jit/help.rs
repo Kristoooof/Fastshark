@@ -72,6 +72,8 @@ pub enum Helper {
     /// The short way of a built-in getter. Whether it gave something that
     /// needs no counting; that is in `Vm::result`.
     Quick,
+    /// Whether a built-in function may work with its `this`.
+    Own,
     /// Something old has been changed.
     Changed,
 }
@@ -107,6 +109,7 @@ impl Helper {
             | Helper::MakeObject
             | Helper::TakeItems
             | Helper::Prologue
+            | Helper::Own
             | Helper::Add
             | Helper::AddTo
             | Helper::Spread
@@ -144,6 +147,7 @@ impl Helper {
             Helper::Closure => closure as *const () as usize,
             Helper::MakeThis => make_this as *const () as usize,
             Helper::Prologue => prologue as *const () as usize,
+            Helper::Own => own as *const () as usize,
             Helper::Add => add as *const () as usize,
             Helper::AddTo => add_to as *const () as usize,
             Helper::Spread => spread as *const () as usize,
@@ -465,6 +469,10 @@ extern "C" fn plain(vm: *mut Vm) -> i64 {
     // SAFETY: as in `guarded`; nothing here can panic.
     let vm = unsafe { &mut *vm };
     vm.lists_are_plain().into()
+}
+
+extern "C" fn own(vm: *mut Vm, _: usize, _: usize) -> i64 {
+    guarded(vm, |vm| vm.check_own().map(|()| true))
 }
 
 extern "C" fn return_this(vm: *mut Vm, _: usize, _: usize) -> i64 {

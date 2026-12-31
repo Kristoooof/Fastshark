@@ -122,6 +122,8 @@ pub enum Op {
     SetHome,
     /// Like `Yield`, with the object that another generator gave.
     YieldResult,
+    /// Only goes on if `this` is an object that the function belongs to.
+    Own,
     /// Asks the function for the prototype of its generator again.
     FindProto,
     /// Everything before it runs when the module is connected.

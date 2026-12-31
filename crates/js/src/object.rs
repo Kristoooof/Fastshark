@@ -180,8 +180,24 @@ pub struct Closure {
     pub code: Rc<Unlinked>,
     pub captures: Captures,
     pub home: Option<Obj>,
+    pub extra: Extra,
+}
+
+/// What only a few functions have.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Extra {
+    None,
     /// Initializes the fields of new objects of this class.
-    pub fields: Option<Obj>,
+    Fields(Obj),
+    /// Built in, and only for objects that come from its home.
+    Own,
+}
+
+impl Closure {
+    #[inline(always)]
+    pub fn fields(&self) -> Option<Obj> {
+        if let Extra::Fields(f) = self.extra { Some(f) } else { None }
+    }
 }
 
 /// A closure, and before it what every call needs. That way nobody has to wait
@@ -251,7 +267,7 @@ impl Closure {
         unsafe {
             (&raw mut (*to).code).write(code);
             (&raw mut (*to).home).write(None);
-            (&raw mut (*to).fields).write(None);
+            (&raw mut (*to).extra).write(Extra::None);
             let l = &raw mut (*to).captures;
             (&raw mut (*l).count).write(count as u32);
             let few = (&raw mut (*l).few).cast::<CellId>();
@@ -790,7 +806,7 @@ impl Kind {
             Kind::Array(v) | Kind::Arguments(v) | Kind::Slots(_, v) => m.values(v),
             Kind::Function(c) => {
                 c.captures.iter().for_each(|c| m.cell(*c));
-                c.home.iter().chain(&c.fields).for_each(|o| m.object(*o));
+                c.home.into_iter().chain(c.fields()).for_each(|o| m.object(o));
                 trace_code(&c.code, m);
             }
             Kind::Native(n) => m.values(&n.data),

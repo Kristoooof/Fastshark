@@ -43,7 +43,6 @@ use crate::layout::{Area, Kept, Scrolls, image_source};
 use crate::motion::Animator;
 use crate::net::Flow;
 use crate::pads::Pad;
-use crate::text::FontData;
 use crate::page::{Engine, Navigation, Page, SheetSource, Sheets, View, Wanted, resolve};
 use crate::rules::What;
 use crate::select::Spot;
@@ -51,6 +50,7 @@ use crate::session::{Effect, Key, Modifiers, Session};
 use crate::socket;
 use crate::state::{self, Control};
 use crate::style::{ComputedStyle, Dirty, StyleTree};
+use crate::text::FontData;
 use crate::{STACK_SIZE, State, time, waiting};
 use fastshark_js::heap::Marker;
 use fastshark_js::object::Res;
@@ -643,6 +643,7 @@ pub(crate) struct World {
     lists: [Option<Obj>; 3],
     live: lists::Lists,
     style_proto: Option<Obj>,
+    node_proto: Option<Obj>,
     /// Custom elements with their prototype and the attributes they watch.
     customs: HashMap<String, (Obj, Vec<String>)>,
     dollar: Obj,
@@ -952,6 +953,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         lists: [None; 3],
         live: Default::default(),
         style_proto: None,
+        node_proto: None,
         customs: HashMap::default(),
         dollar,
         ids: HashMap::default(),
@@ -1101,6 +1103,7 @@ fn run_prelude(vm: &mut Vm, worker: Option<&worker::Origin>) -> bool {
         }
         let Some(code) = prelude() else { return Ok(Value::Undefined) };
         vm.platform = Some(code.source.clone());
+        vm.is_real = Some(interfaces::is_real);
         let global = vm.global;
         let before = interfaces::known(vm, global);
         let f = vm.run_code(code)?;
