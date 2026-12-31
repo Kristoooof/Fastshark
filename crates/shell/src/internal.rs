@@ -383,6 +383,13 @@ fn settings_page(p: &Prefs, is_saved: bool) -> String {
             "Csak a gépeden tárolja, a címsor ezekből ajánl.",
             choice("history", &[pair("igen", "igen"), pair("nem", "nem")], yes(p.keeps_history)),
         ),
+        (
+            "name",
+            "Bemutatkozás a webhelyeknek (próba)",
+            "Firefoxként csak a név változik, a működés nem. Van webhely, amelyik ezt gyanúsnak veszi, vagy hibás oldalt \
+             ad rá. A váltás a böngésző újraindítása után él.",
+            choice("name", &[pair("fastshark", "Fastshark"), pair("firefox", "Firefox")], p.name()),
+        ),
     ];
     let mut out = format!(
         "{LIST_STYLE}<style>select,button{{font:inherit;padding:6px 10px;border:1px solid #c3ced4;border-radius:6px;\

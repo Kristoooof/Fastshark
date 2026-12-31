@@ -180,6 +180,10 @@ fn run() -> Result<(), String> {
             return Ok(());
         }
     }
+    if dir.as_ref().is_some_and(|d| profile::Profile::prefs_in(d).borrowed) {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(fastshark_engine::net::COMPATIBLE, fastshark_engine::net::OTHER) };
+    }
     let mut engine = Engine::new(IMAGE_BUDGET);
     engine.net.language = sys_locale::get_locale().map(|l| accept_language(&l));
     engine.speech = os::speech();

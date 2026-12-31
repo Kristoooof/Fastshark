@@ -76,6 +76,11 @@ impl Profile {
         lock.is_ok_and(|l| matches!(l.try_lock(), Err(fs::TryLockError::WouldBlock)))
     }
 
+    /// What the user has chosen, before anything else is there.
+    pub fn prefs_in(dir: &Path) -> Prefs {
+        Prefs::load(&fs::read_to_string(dir.join(PREFS)).unwrap_or_default())
+    }
+
     /// Its folder, if no other one has it.
     pub fn own_dir(&self) -> Option<&Path> {
         self.dir.as_deref().filter(|_| self.lock.is_some())

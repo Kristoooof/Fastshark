@@ -26,11 +26,13 @@ pub struct Prefs {
     pub keeps_history: bool,
     /// Dark pages, or light ones, or as the system does.
     pub dark: Option<bool>,
+    /// Says to sites that it is Firefox. Only to try whether that helps.
+    pub borrowed: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Prefs {
-        Prefs { search: 0, rest: 10, restores: false, keeps_history: true, dark: None }
+        Prefs { search: 0, rest: 10, restores: false, keeps_history: true, dark: None, borrowed: false }
     }
 }
 
@@ -45,7 +47,7 @@ impl Prefs {
         let yes = |b: bool| if b { "igen" } else { "nem" };
         let mut out = format!("search={}\nrest={}\n", ENGINES[self.search].0, self.rest);
         let _ = write!(out, "restores={}\nhistory={}\n", yes(self.restores), yes(self.keeps_history));
-        let _ = writeln!(out, "look={}", self.look());
+        let _ = writeln!(out, "look={}\nname={}", self.look(), self.name());
         out
     }
 
@@ -68,9 +70,20 @@ impl Prefs {
                     _ => self.dark,
                 }
             }
+            "name" => {
+                self.borrowed = match value {
+                    "fastshark" => false,
+                    "firefox" => true,
+                    _ => self.borrowed,
+                }
+            }
             "history" => self.keeps_history = yes.unwrap_or(self.keeps_history),
             _ => {}
         }
+    }
+
+    pub fn name(&self) -> &'static str {
+        if self.borrowed { "firefox" } else { "fastshark" }
     }
 
     pub fn look(&self) -> &'static str {
@@ -101,14 +114,31 @@ mod tests {
     #[test]
     fn choices_survive() {
         let mut p = Prefs::default();
-        for (k, v) in [("search", "google"), ("rest", "0"), ("restores", "igen"), ("history", "nem"), ("look", "sotet")]
-        {
+        for (k, v) in [
+            ("search", "google"),
+            ("rest", "0"),
+            ("restores", "igen"),
+            ("history", "nem"),
+            ("look", "sotet"),
+            ("name", "firefox"),
+        ] {
             p.set(k, v);
         }
-        assert_eq!(p, Prefs { search: 1, rest: 0, restores: true, keeps_history: false, dark: Some(true) });
+        assert_eq!(
+            p,
+            Prefs { search: 1, rest: 0, restores: true, keeps_history: false, dark: Some(true), borrowed: true }
+        );
         assert_eq!(Prefs::load(&p.to_text()), p);
         // What nobody can choose.
-        for (k, v) in [("search", "x"), ("rest", "7"), ("rest", "-1"), ("restores", ""), ("look", "x"), ("x", "igen")] {
+        for (k, v) in [
+            ("search", "x"),
+            ("rest", "7"),
+            ("rest", "-1"),
+            ("restores", ""),
+            ("look", "x"),
+            ("name", "chrome"),
+            ("x", "igen"),
+        ] {
             p.set(k, v);
         }
         assert_eq!(Prefs::load(&(p.to_text() + "rossz\n=\nrest=9999999999999\n")), p);

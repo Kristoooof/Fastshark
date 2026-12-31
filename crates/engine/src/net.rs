@@ -1428,12 +1428,19 @@ pub const COMPATIBLE: &str = "FASTSHARK_COMPAT";
 const LIKE: &str = "Firefox/140.0";
 
 pub fn user_agent() -> String {
-    static LIKE_KNOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *LIKE_KNOWN.get_or_init(|| std::env::var_os(COMPATIBLE).is_some()) {
-        return like_known();
-    }
-    format!("Mozilla/5.0 ({OS}) {OWN}")
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let name = || match std::env::var(COMPATIBLE).as_deref() {
+        Ok(OTHER) => format!("Mozilla/5.0 ({OS}; rv:{FIREFOX}) Gecko/20100101 Firefox/{FIREFOX}"),
+        Ok(_) => like_known(),
+        Err(_) => format!("Mozilla/5.0 ({OS}) {OWN}"),
+    };
+    NAME.get_or_init(name).clone()
 }
+
+/// The value of [`COMPATIBLE`] if the user wants to try another name: that of
+/// Firefox, without ours. Nothing else about us changes with it.
+pub const OTHER: &str = "firefox";
+const FIREFOX: &str = "162.0";
 
 fn like_known() -> String {
     format!("Mozilla/5.0 ({OS}; rv:140.0) {OWN} {LIKE}")
@@ -1460,7 +1467,7 @@ fn is_choosy(url: &Url) -> bool {
 /// What a site, and the scripts of its pages, get to see.
 pub fn user_agent_for(url: &Url) -> String {
     let own = user_agent();
-    if is_choosy(url) && !own.ends_with(LIKE) { like_known() } else { own }
+    if is_choosy(url) && own.ends_with(OWN) { like_known() } else { own }
 }
 
 fn start(offers: Arc<Offers>) -> Result<Transport, String> {

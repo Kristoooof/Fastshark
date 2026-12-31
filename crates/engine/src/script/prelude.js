@@ -3924,14 +3924,14 @@ getters(Storage.prototype, { length() { return $.storage(this, 'length'); } });
 expose(Storage);
 { const l = $.newStorage(Storage.prototype, false), s = $.newStorage(Storage.prototype, true); getters(window, { localStorage: () => l, sessionStorage: () => s }); }
 
-const agent = $.agent, languages = Object.freeze($.languages);
+const agent = $.agent, borrowed = agent.includes('Fastshark') ? null : /\((.*); rv/.exec(agent)[1], languages = Object.freeze($.languages);
 class Navigator {}
 const navigator = new Navigator(), PLUGINS = [{}, {}];
 class UserActivation { constructor() { illegal(); } get hasBeenActive() { return $.active(); } get isActive() { return $.activeNow(); } }
 tagged(UserActivation); expose(UserActivation);
 const activation = Object.create(UserActivation.prototype); getters(Navigator.prototype, { userActivation: () => activation });
 getters(Navigator.prototype, {
-  userAgent: () => agent, appVersion: () => agent.replace(/^Mozilla\//, ''), appName: () => 'Netscape', appCodeName: () => 'Mozilla', product: () => 'Gecko', productSub: () => '20030107', vendor: () => '', vendorSub: () => '', platform: () => $.platform, oscpu: () => undefined,
+  userAgent: () => agent, appVersion: () => borrowed ? `5.0 (${borrowed.split(/[ ;]/)[0]})` : agent.replace(/^Mozilla\//, ''), appName: () => 'Netscape', appCodeName: () => 'Mozilla', product: () => 'Gecko', productSub: () => borrowed ? '20100101' : '20030107', vendor: () => '', vendorSub: () => '', platform: () => $.platform, oscpu: () => borrowed ? borrowed.replace(/^X11; /, '') : undefined,
   language: () => languages[0], languages: () => languages, onLine: () => true, cookieEnabled: () => true, doNotTrack: () => null, webdriver: () => false, pdfViewerEnabled: () => false,
   hardwareConcurrency: () => 4, deviceMemory: () => 4, maxTouchPoints: () => 0, plugins: () => PLUGINS[0], mimeTypes: () => PLUGINS[1],
 });
