@@ -404,6 +404,8 @@ impl<'a> Finder<'a> {
 /// Mutable side of the DOM, for the parser and for scripts. Whoever else holds
 /// the document keeps the state it had.
 pub struct DomBuilder {
+    /// There is, or was, an animation of a drawing in it.
+    timed: bool,
     pub doc: Arc<Document>,
     interned: HashMap<Box<str>, Span>,
     /// Grows with every change.
@@ -435,6 +437,7 @@ impl DomBuilder {
         let mut nodes = Pieces::default();
         nodes.push(root);
         Self {
+            timed: false,
             doc: Arc::new(Document {
                 strings: Runs::default(),
                 nodes,
@@ -458,7 +461,9 @@ impl DomBuilder {
     }
 
     pub fn from(doc: Arc<Document>) -> Self {
+        let timed = (0..doc.len() as u32).any(|n| doc.tag(NodeId(n)).is_some_and(crate::svg::timed::is_timed));
         Self {
+            timed,
             doc,
             interned: HashMap::default(),
             changes: 0,
@@ -493,6 +498,11 @@ impl DomBuilder {
             (0..doc.len() as u32).filter_map(|n| doc.attr(NodeId(n), "id")).for_each(|i| self.id_given(i));
         }
         self.ids.as_ref().and_then(|l| l.get(id)).copied().unwrap_or(0)
+    }
+
+    /// Whether there may be animations of drawings in it.
+    pub fn has_timed(&self) -> bool {
+        self.timed
     }
 
     /// The same number as before means the same document as before.
@@ -549,6 +559,7 @@ impl DomBuilder {
 
     pub fn create_element(&mut self, name: &str, attrs: &[(String, String)]) -> NodeId {
         attrs.iter().filter(|a| a.0 == "id").for_each(|a| self.id_given(&a.1));
+        self.timed |= crate::svg::timed::is_timed(name);
         let name = self.intern(name);
         let count = attrs.len().min(u16::MAX as usize);
         let list: Vec<Attr> =

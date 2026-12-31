@@ -596,6 +596,10 @@ fn drawing(s: &ComputedStyle, name: &str) -> Option<String> {
     {
         return Some(color(c.unwrap_or(s.color)));
     }
+    if name == "stroke-dasharray" && raw != "none" {
+        let one = |n: &str| if n.parse::<f32>().is_ok() { format!("{n}px") } else { n.to_string() };
+        return Some(raw.split(',').map(one).collect::<Vec<_>>().join(", "));
+    }
     let is_length = matches!(name, "stroke-width" | "stroke-dashoffset" | "cx" | "cy" | "r" | "x" | "y" | "rx" | "ry")
         && raw.parse::<f32>().is_ok();
     Some(if is_length { raw + "px" } else { raw })

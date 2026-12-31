@@ -27,6 +27,7 @@ mod ranges;
 mod rtc;
 pub mod service;
 pub mod storage;
+mod timed;
 pub mod style;
 #[cfg(test)]
 mod tests;
@@ -717,6 +718,8 @@ pub(crate) struct World {
     /// When to forget what is only kept to be quick.
     quiet: Option<Instant>,
     animator: Animator,
+    /// Animations that are written into drawings.
+    timed: crate::svg::timed::Timed,
     /// Pictures with animations so far, and whether nobody sees them.
     ticks: (u32, bool),
     verify: bool,
@@ -998,6 +1001,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         unasked: false,
         quiet: None,
         animator: Animator::default(),
+        timed: Default::default(),
         ticks: (0, false),
         verify: setup.verify,
         viewport: setup.viewport,
@@ -2010,7 +2014,9 @@ impl World {
 
     /// When animations have something new to show.
     fn motion_due(&self) -> Option<Instant> {
-        let due = self.started + Duration::from_secs_f64(self.animator.next()?.clamp(0.0, 1e11) / 1000.0);
+        let timed = self.timed_next().map(|t| t * 1000.0);
+        let next = self.animator.next().into_iter().chain(timed).min_by(f64::total_cmp)?;
+        let due = self.started + Duration::from_secs_f64(next.clamp(0.0, 1e11) / 1000.0);
         // Hidden pages only need to know when it is over.
         let rest = match (self.visible, self.ticks.1) {
             (true, false) => Duration::ZERO,
@@ -2274,6 +2280,7 @@ fn clear_timer(vm: &mut Vm, id: u64) {
 
 /// Moves everything that is animated on, and tells scripts about it.
 fn animate(vm: &mut Vm, time: f64) {
+    timed::step(vm, time);
     let w = world(vm);
     if w.animator.is_empty() {
         return;

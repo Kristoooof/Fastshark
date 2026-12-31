@@ -720,6 +720,12 @@ fn computed(vm: &mut Vm, id: NodeId, part: Option<Pseudo>, name: &str) -> String
         Some(if pseudo { std::sync::Arc::new(s.child()) } else { s })
     });
     let s = s.unwrap_or_else(|| ComputedStyle::initial().clone());
+    let s = if pseudo {
+        s
+    } else {
+        let w = world(vm);
+        crate::svg::with_shown(s, w.doc(), &w.session.state.shown, id, name)
+    };
     if hidden && pseudo && name == "display" {
         return "block".into();
     }

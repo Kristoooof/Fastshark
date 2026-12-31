@@ -595,7 +595,10 @@ fn is_inline(vm: &mut Vm, c: Call) -> Res {
         return Ok(Value::Bool(false));
     }
     let kind = arg_text(vm, c, 0)?;
-    Ok(Value::Bool(world(vm).inline.contains(&kind)))
+    let inline = &world(vm).inline;
+    // Those of drawings have a longer name than their handlers.
+    let short = kind.strip_suffix("Event").is_some_and(|k| inline.contains(k));
+    Ok(Value::Bool(short || inline.contains(&kind)))
 }
 
 /// A node with all above it, and the window behind the document if asked for.
@@ -2654,6 +2657,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
     vm.methods(o, super::gl::NATIVES);
     vm.methods(o, super::rtc::NATIVES);
     vm.methods(o, super::way::NATIVES);
+    vm.methods(o, super::timed::NATIVES);
     vm.methods(o, super::grab::NATIVES);
     vm.methods(o, super::codecs::NATIVES);
     vm.methods(o, super::motion::NATIVES);

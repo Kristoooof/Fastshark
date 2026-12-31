@@ -2,6 +2,7 @@
 //! can be drawn like any other image, with the page's CSS applied.
 
 mod letters;
+pub mod timed;
 
 use crate::css::color;
 use crate::css::property::Size;
@@ -17,6 +18,7 @@ use resvg::tiny_skia::{Path, PathBuilder, Transform};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use timed::Shown;
 
 /// CSS properties that only matter inside SVG and are passed on as text.
 /// Elements inside take these over.
@@ -97,6 +99,56 @@ fn is_geometry(name: &str) -> bool {
     matches!(name, "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" | "d")
 }
 
+/// Whether an animation of it works like a rule for the style.
+fn is_style(name: &str) -> bool {
+    INHERITED.contains(&name)
+        || OWN.contains(&name) && !is_geometry(name)
+        || LINKS.contains(&name)
+        || matches!(name, "opacity" | "visibility" | "color" | "mix-blend-mode")
+}
+
+/// What an attribute says about a property, also one further outside if that
+/// goes for what is inside of it.
+pub fn written<'a>(doc: &'a Document, id: NodeId, name: &str) -> Option<&'a str> {
+    let up = std::iter::successors(Some(id), |n| doc.parent_element(*n));
+    let mut up = up.take(if is_inherited(name) { 64 } else { 1 });
+    up.find_map(|n| doc.attr(n, name))
+}
+
+/// The style with what an attribute says or an animation shows instead of this
+/// property.
+pub fn with_shown(
+    s: Arc<ComputedStyle>,
+    doc: &Document,
+    shown: &Shown,
+    id: NodeId,
+    name: &str,
+) -> Arc<ComputedStyle> {
+    if !is_style(name) {
+        return s;
+    }
+    let is_said = [&s.svg_own, &s.svg].iter().any(|l| l.iter().any(|l| l.iter().any(|(n, _)| *n == name)));
+    let attribute = || {
+        let up = std::iter::successors(Some(id), |n| doc.parent_element(*n));
+        let is_drawing = up.take(64).any(|n| doc.tag(n) == Some("svg"));
+        written(doc, id, name).filter(|_| is_drawing && !is_said && !LINKS.contains(&name))
+    };
+    let Some(v) = shown.get(id, name).or_else(attribute) else { return s };
+    let mut new = ComputedStyle::clone(&s);
+    match name {
+        "opacity" => new.opacity = v.trim().parse().map_or(s.opacity, |o: f32| o.clamp(0.0, 1.0)),
+        "visibility" => new.hidden = v.trim() != "visible",
+        _ => {
+            let own = property(name, v).and_then(|n| Some((n, value(n, v)?)));
+            let Some(own) = own else { return s };
+            let mut all = s.svg_own.as_deref().cloned().unwrap_or_default();
+            all.insert(0, own);
+            new.svg_own = Some(Arc::new(all));
+        }
+    }
+    Arc::new(new)
+}
+
 /// Rewrites colours the SVG renderer does not know (`oklch()`…).
 pub fn value(name: &str, raw: &str) -> Option<Arc<str>> {
     let raw = raw.trim();
@@ -155,7 +207,7 @@ pub fn value(name: &str, raw: &str) -> Option<Arc<str>> {
             _ => word(&["none"]),
         },
         "stroke-dasharray" => word(&["none"]).or_else(|| {
-            let all: Option<Vec<String>> = v.iter().filter(|c| **c != Cv::Comma).map(one).collect();
+            let all: Option<Vec<String>> = v.iter().filter(|c| !matches!(c, Cv::Comma | Cv::Space)).map(one).collect();
             all.filter(|l| !l.is_empty()).map(|l| l.join(",").into())
         }),
         _ => number(),
@@ -317,12 +369,22 @@ struct Writer<'a> {
     shapes: HashMap<NodeId, String>,
     /// The part of the drawing that is shown, for percentages.
     view: (f32, f32),
+    shown: Arc<Shown>,
 }
 
 /// The shape of an element, in its own units.
-fn outline_of(doc: &Document, id: NodeId, s: Option<&ComputedStyle>, view: (f32, f32)) -> Option<Path> {
+fn outline_of(
+    doc: &Document,
+    shown: &Shown,
+    id: NodeId,
+    s: Option<&ComputedStyle>,
+    view: (f32, f32),
+) -> Option<Path> {
     let own = |n: &str| s.and_then(|s| s.svg_own.as_ref()?.iter().find(|p| p.0 == n)).map(|p| p.1.clone());
-    let get = |n: &str| own(n).or_else(|| doc.attr(id, n).map(Into::into));
+    let get = |n: &str| match shown.get(id, n) {
+        Some(v) => Some(v.into()),
+        None => own(n).or_else(|| doc.attr(id, n).map(Into::into)),
+    };
     let whole = |n: &str| match n {
         "x" | "cx" | "width" | "rx" | "x1" | "x2" => view.0,
         "r" => ((view.0 * view.0 + view.1 * view.1) / 2.0).sqrt(),
@@ -331,7 +393,7 @@ fn outline_of(doc: &Document, id: NodeId, s: Option<&ComputedStyle>, view: (f32,
     let num = |n: &str| get(n).and_then(|v| letters::length(&v, 16.0, whole(n)));
     let at = |n: &str| num(n).unwrap_or(0.0);
     let side = |n: &str, css: Option<&Size>| match css {
-        Some(Size::Len(l)) => l.resolve(whole(n)),
+        Some(Size::Len(l)) if shown.get(id, n).is_none() => l.resolve(whole(n)),
         _ => at(n),
     };
     let mut b = PathBuilder::new();
@@ -360,7 +422,7 @@ fn outline_of(doc: &Document, id: NodeId, s: Option<&ComputedStyle>, view: (f32,
             b.line_to(at("x2"), at("y2"));
         }
         tag @ ("polyline" | "polygon") => {
-            let all: Vec<f32> = svgtypes::NumberListParser::from(doc.attr(id, "points")?)
+            let all: Vec<f32> = svgtypes::NumberListParser::from(&*get("points")?)
                 .map_while(|n| n.ok().map(|n| n as f32))
                 .collect();
             for (i, p) in all.as_chunks::<2>().0.iter().enumerate() {
@@ -405,7 +467,8 @@ pub fn serialize(
         wanted: Vec::new(),
         text,
         shapes: HashMap::default(),
-        view: view_of(doc, id).map_or(size, |v| (v[2], v[3])),
+        view: view_of(doc, &resources.state.shown, id).map_or(size, |v| (v[2], v[3])),
+        shown: resources.state.shown.clone(),
     };
     let page = Source { doc, file: "" };
     let _ = write!(
@@ -445,8 +508,8 @@ pub fn split_reference(href: &str) -> Option<(&str, &str)> {
 }
 
 /// The numbers of `viewBox`, if they mean something.
-fn view_of(doc: &Document, id: NodeId) -> Option<[f32; 4]> {
-    let all = doc.attr(id, "viewbox")?.split([' ', ',', '\n', '\t']).filter(|v| !v.is_empty());
+pub fn view_of(doc: &Document, shown: &Shown, id: NodeId) -> Option<[f32; 4]> {
+    let all = shown.get(id, "viewbox").or_else(|| doc.attr(id, "viewbox"))?.split([' ', ',', '\n', '\t']).filter(|v| !v.is_empty());
     let all: Vec<f32> = all.map_while(|v| v.parse().ok()).collect();
     <[f32; 4]>::try_from(all).ok().filter(|v| v[2] > 0.0 && v[3] > 0.0)
 }
@@ -476,11 +539,17 @@ pub struct Island {
 }
 
 /// All `<foreignObject>`s that can be seen.
-pub fn islands(doc: &Document, styles: &StyleTree, id: NodeId, size: (f32, f32)) -> Vec<Island> {
+pub fn islands(
+    doc: &Document,
+    shown: &Arc<Shown>,
+    styles: &StyleTree,
+    id: NodeId,
+    size: (f32, f32),
+) -> Vec<Island> {
     if !doc.descendants(id).any(|n| doc.tag(n) == Some("foreignobject")) {
         return Vec::new();
     }
-    let view = view_of(doc, id).unwrap_or([0.0, 0.0, size.0, size.1]);
+    let view = view_of(doc, shown, id).unwrap_or([0.0, 0.0, size.0, size.1]);
     let resources = Resources::default();
     let text = &crate::text::NoText;
     let w = Writer {
@@ -492,17 +561,18 @@ pub fn islands(doc: &Document, styles: &StyleTree, id: NodeId, size: (f32, f32))
         text,
         shapes: HashMap::default(),
         view: (view[2], view[3]),
+        shown: shown.clone(),
     };
     let mut out = Vec::new();
     let mut open = vec![(id, Transform::from_translate(-view[0], -view[1]), 0)];
     while let Some((n, t, depth)) = open.pop() {
         for c in doc.children(n).filter(|c| doc.is_element(*c)) {
             let Some(s) = styles.get(c).filter(|s| s.display != crate::css::property::Display::None) else { continue };
-            let own = w.transform(doc, c, s).or_else(|| doc.attr(c, "transform").and_then(transform_of));
+            let own = w.moved(doc, c, Some(s));
             let t = own.map_or(t, |o| t.pre_concat(o));
             match doc.tag(c).unwrap_or_default() {
                 "foreignobject" => {
-                    let Some(r) = outline_of(doc, c, Some(s), w.view).map(|p| p.bounds()) else { continue };
+                    let Some(r) = outline_of(doc, shown, c, Some(s), w.view).map(|p| p.bounds()) else { continue };
                     let place = t.pre_translate(r.x(), r.y());
                     out.push(Island { node: c, size: (r.width(), r.height()), place, view: w.view });
                 }
@@ -515,6 +585,16 @@ pub fn islands(doc: &Document, styles: &StyleTree, id: NodeId, size: (f32, f32))
 }
 
 impl Writer<'_> {
+    /// How an element is moved, whoever says so.
+    fn moved(&self, doc: &Document, id: NodeId, s: Option<&ComputedStyle>) -> Option<Transform> {
+        let attribute = || self.shown.get(id, "transform").or_else(|| doc.attr(id, "transform")).and_then(transform_of);
+        let own = s.and_then(|s| self.transform(doc, id, s)).or_else(attribute);
+        match self.shown.get(id, timed::WAY).and_then(transform_of) {
+            Some(way) => Some(own.map_or(way, |o| way.pre_concat(o))),
+            None => own,
+        }
+    }
+
     /// What CSS says about how it is moved.
     fn transform(&self, doc: &Document, id: NodeId, s: &ComputedStyle) -> Option<Transform> {
         let t = s.transform.as_ref()?;
@@ -532,15 +612,14 @@ impl Writer<'_> {
     /// Left, top, width and height of what an element draws.
     fn bounds(&self, doc: &Document, id: NodeId, depth: u32) -> Option<[f32; 4]> {
         let s = self.styles.get(id).map(|s| &**s);
-        let r = match outline_of(doc, id, s, self.view) {
+        let r = match outline_of(doc, &self.shown, id, s, self.view) {
             Some(p) => p.bounds(),
             None if depth < 32 => {
                 let mut all: Option<resvg::tiny_skia::Rect> = None;
                 for c in doc.children(id).filter(|c| doc.is_element(*c)) {
                     let Some([x, y, w, h]) = self.bounds(doc, c, depth + 1) else { continue };
                     let r = resvg::tiny_skia::Rect::from_xywh(x, y, w, h)?;
-                    let own = self.styles.get(c).and_then(|s| self.transform(doc, c, s));
-                    let t = own.or_else(|| doc.attr(c, "transform").and_then(transform_of));
+                    let t = self.moved(doc, c, self.styles.get(c).map(|s| &**s));
                     let r = t.map_or(Some(r), |t| r.transform(t))?;
                     all = Some(all.map_or(r, |a| {
                         let (l, t) = (a.left().min(r.left()), a.top().min(r.top()));
@@ -562,14 +641,23 @@ impl Writer<'_> {
         let is_text = matches!(tag, "text" | "tspan" | "textpath");
         let own: &[(&str, Arc<str>)] = style.as_ref().and_then(|s| s.svg_own.as_deref()).map_or(&[], |l| l);
         let is_said = |n: &str| (is_geometry(n) || LINKS.contains(&n)) && own.iter().any(|o| o.0 == n);
-        let transform = style.as_ref().filter(|_| !root).and_then(|s| self.transform(doc, id, s));
+        let shown = self.shown.clone();
+        let shown = if from.file.is_empty() { shown.of(id) } else { &[] };
+        let is_shown = |n: &str| shown.iter().any(|(s, _)| **s == *n);
+        let transform = if is_shown(timed::WAY) && !root {
+            self.moved(doc, id, style.as_deref())
+        } else {
+            style.as_ref().filter(|_| !root).and_then(|s| self.transform(doc, id, s))
+        };
         let box_size = style.as_ref().filter(|_| matches!(tag, "rect" | "image" | "foreignobject"));
         let sides = [("width", box_size.map(|s| &s.width)), ("height", box_size.map(|s| &s.height))];
         let sides = sides.map(|(n, l)| match l {
-            Some(Size::Len(l)) => Some((n, l.resolve(if n == "width" { self.view.0 } else { self.view.1 }))),
+            Some(Size::Len(l)) if !is_shown(n) => Some((n, l.resolve(if n == "width" { self.view.0 } else { self.view.1 }))),
             _ => None,
         });
-        for (n, v) in doc.attrs(id) {
+        let fixed = doc.attrs(id).filter(|(n, _)| !is_shown(n));
+        let moving = shown.iter().filter(|(n, _)| **n != *timed::WAY).map(|(n, v)| (&**n, &**v));
+        for (n, v) in fixed.chain(moving) {
             let plain = n.starts_with(|c: char| c.is_ascii_alphabetic())
                 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
             let skip = matches!(n, "class" | "xmlns" | "color")
@@ -578,7 +666,7 @@ impl Writer<'_> {
                 || n.starts_with("data-")
                 || n.starts_with("aria-")
                 || n.starts_with("on")
-                || is_said(n)
+                || is_said(n) && !is_shown(n)
                 || n == "transform" && transform.is_some()
                 || sides.iter().flatten().any(|s| s.0 == n)
                 || is_text
@@ -630,7 +718,7 @@ impl Writer<'_> {
         for (n, v) in sides.into_iter().flatten() {
             let _ = write!(self.out, " {n}=\"{v}\"");
         }
-        for (n, v) in own.iter().filter(|o| is_geometry(o.0) && !is_text && !root) {
+        for (n, v) in own.iter().filter(|o| is_geometry(o.0) && !is_text && !root && !is_shown(o.0)) {
             let _ = write!(self.out, " {n}=\"");
             escape(v, &mut self.out);
             self.out.push('"');
@@ -675,6 +763,10 @@ impl Writer<'_> {
             let width = width.and_then(|v| letters::length(&v, 16.0, 0.0)).unwrap_or(1.0);
             let _ = write!(css, "stroke-width:{width}{STEADY}");
         }
+        // It counts more than all styles.
+        for (n, v) in shown.iter().filter(|(n, _)| is_style(n)) {
+            let _ = write!(css, "{n}:{};", v.replace([';', '{', '}'], ""));
+        }
         if !css.is_empty() {
             self.out.push_str(" style=\"");
             escape(&css, &mut self.out);
@@ -692,10 +784,14 @@ impl Writer<'_> {
             return;
         };
         let style = self.styles.get(id).filter(|_| from.file.is_empty());
-        let hidden = style.is_some_and(|s| s.display == crate::css::property::Display::None);
+        let shown = Some(&self.shown).filter(|_| from.file.is_empty()).and_then(|s| s.get(id, "display"));
+        let hidden = match shown {
+            Some(d) => d.trim() == "none",
+            None => style.is_some_and(|s| s.display == crate::css::property::Display::None),
+        };
         let shape = tag.bytes().all(|b| b.is_ascii_alphanumeric());
         // `<symbol>` content counts as hidden in HTML terms, but is used by reference.
-        let skip = matches!(tag, "style" | "script" | "title" | "desc" | "metadata" | "foreignobject" | "animate");
+        let skip = matches!(tag, "style" | "script" | "title" | "desc" | "metadata" | "foreignobject") || timed::is_timed(tag);
         if depth > 64 || !shape || skip || hidden && !matches!(tag, "symbol" | "defs") {
             return;
         }
@@ -704,7 +800,7 @@ impl Writer<'_> {
             t => tag_name(t),
         };
         if tag == "text" && from.file.is_empty() {
-            self.shapes.extend(letters::shapes(from.doc, self.styles, self.text, id, self.view));
+            self.shapes.extend(letters::shapes(from.doc, &self.shown, self.styles, self.text, id, self.view));
         }
         let _ = write!(self.out, "<{name}");
         self.attributes(from, id, false);

@@ -1,6 +1,7 @@
 //! Text in drawings. The letters become shapes, so what draws the rest needs
 //! no fonts.
 
+use super::timed::Shown;
 use crate::css::property::WhiteSpace;
 use crate::css::shape::Line;
 use crate::css::words::Word;
@@ -51,6 +52,7 @@ pub fn length(v: &str, em: f32, whole: f32) -> Option<f32> {
 
 struct Walk<'a> {
     doc: &'a Document,
+    shown: &'a Shown,
     styles: &'a StyleTree,
     letters: Vec<Letter>,
     /// Those to write on, and where that begins.
@@ -79,7 +81,8 @@ impl Walk<'_> {
         }
         let mine = &mut self.letters[first..];
         let list = |name: &str, whole: f32| -> Vec<f32> {
-            let all = self.doc.attr(id, name).unwrap_or_default().split([' ', ',', '\n', '\t']);
+            let all = self.shown.get(id, name).or_else(|| self.doc.attr(id, name)).unwrap_or_default();
+            let all = all.split([' ', ',', '\n', '\t']);
             all.filter(|v| !v.is_empty()).map_while(|v| length(v, style.font_size, whole)).collect()
         };
         // What is said further inside counts more.
@@ -98,13 +101,13 @@ impl Walk<'_> {
         let doc = self.doc;
         let href = doc.attr(id, "href").or_else(|| doc.attr(id, "xlink:href"))?.trim().strip_prefix('#')?;
         let to = doc.descendants(Document::ROOT).find(|n| doc.attr(*n, "id") == Some(href))?;
-        let path = super::outline_of(doc, to, self.styles.get(to).map(|s| &**s), self.size)?;
+        let path = super::outline_of(doc, self.shown, to, self.styles.get(to).map(|s| &**s), self.size)?;
         let path = match doc.attr(to, "transform").and_then(super::transform_of) {
             Some(t) => path.transform(t)?,
             None => path,
         };
         let line = Line::new(&path);
-        let start = doc.attr(id, "startoffset").unwrap_or("0").trim();
+        let start = self.shown.get(id, "startoffset").or_else(|| doc.attr(id, "startoffset")).unwrap_or("0").trim();
         let start = match start.strip_suffix('%') {
             Some(p) => p.parse::<f32>().unwrap_or(0.0) / 100.0 * line.length(),
             None => length(start, 16.0, 0.0).unwrap_or(0.0),
@@ -189,12 +192,13 @@ pub fn write(path: &Path, out: &mut String) {
 /// The shapes of a `<text>`, for each piece of text in it.
 pub fn shapes(
     doc: &Document,
+    shown: &Shown,
     styles: &StyleTree,
     text: &dyn TextBackend,
     id: NodeId,
     size: (f32, f32),
 ) -> HashMap<NodeId, String> {
-    let mut w = Walk { doc, styles, letters: Vec::new(), lines: Vec::new(), size };
+    let mut w = Walk { doc, shown, styles, letters: Vec::new(), lines: Vec::new(), size };
     w.element(id, None, 0);
     if w.letters.last().is_some_and(|l| l.c == ' ') {
         w.letters.pop();

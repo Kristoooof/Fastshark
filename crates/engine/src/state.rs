@@ -43,6 +43,8 @@ pub struct State {
     /// Attributes that differ from the document; `None` means removed.
     attrs: HashMap<(NodeId, &'static str), Option<String>>,
     pub drawings: HashMap<NodeId, Drawing>,
+    /// What animations inside of drawings show instead of their attributes.
+    pub shown: Arc<crate::svg::timed::Shown>,
 }
 
 /// Attributes that change when the user fills in a form.
@@ -54,6 +56,7 @@ impl State {
             && self.focus.is_none()
             && self.attrs.is_empty()
             && self.drawings.is_empty()
+            && self.shown.is_empty()
             && self.rooms.is_empty()
     }
 
