@@ -42,7 +42,8 @@ a:link { color: light-dark(#0000ee, #9e9eff); text-decoration: underline }
 hr { overflow: hidden; border: 1px inset; margin: .5em auto; color: #808080 }
 abbr[title] { text-decoration: underline dotted }
 label { cursor: default }
-marquee { display: inline-block; overflow: hidden; white-space: nowrap }
+marquee { display: inline-block; width: 100%; overflow: hidden; text-align: initial; white-space: nowrap }
+marquee:is([direction="up" i], [direction="down" i]) { height: 200px; white-space: normal }
 ruby { display: ruby }
 rt { display: ruby-text; font-size: 50%; line-height: normal; text-align: center }
 q::before { content: open-quote }

@@ -686,11 +686,17 @@ pub(super) fn gradient(g: &Gradient, own: Color) -> String {
     format!("{}{kind}-gradient({})", if g.repeating { "repeating-" } else { "" }, all.join(", "))
 }
 
+pub fn shape_text(c: &crate::css::shape::Clip) -> String {
+    super::computed::clip(c)
+}
+
 pub fn lp(l: &Lp) -> String {
     match l {
         Lp::Linear { px: p, pct } if *pct == 0.0 => px(*p),
         Lp::Linear { px: p, pct } if *p == 0.0 => number(*pct) + "%",
-        Lp::Linear { px: p, pct } => format!("calc({}% + {}px)", number(*pct), number(*p)),
+        Lp::Linear { px: p, pct } => {
+            format!("calc({}% {} {}px)", number(*pct), if *p < 0.0 { '-' } else { '+' }, number(p.abs()))
+        }
         other => px(other.resolve(0.0)),
     }
 }

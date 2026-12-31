@@ -168,8 +168,11 @@ impl Fragment {
         w: f32,
         h: f32,
         kind: FragmentKind,
-        children: Vec<Child>,
+        mut children: Vec<Child>,
     ) -> Self {
+        if matches!(kind, FragmentKind::Box) {
+            children.iter_mut().for_each(|c| follow(c, style, (w, h)));
+        }
         let glow = style.glow();
         let mut ink = [-glow, -glow, w + glow, h + glow];
         let mut content = (w, h);
@@ -313,6 +316,30 @@ impl Fragment {
             + self.children.capacity() * size_of::<Child>()
             + self.children.iter().map(|c| c.frag.memory()).sum::<usize>()
     }
+}
+
+/// Finds the line that a box moves along, if that lies in the box around it.
+fn follow(c: &mut Child, around: &ComputedStyle, (w, h): (f32, f32)) {
+    let Some(t) = c.frag.style.transform.as_deref().filter(|_| c.frag.is_box()) else { return };
+    let Some(area) = t.follows() else { return };
+    let (from, size) = area_of(area, around, w, h);
+    let Some(t) = t.settled(size, (from.0 - c.x, from.1 - c.y)) else { return };
+    let mut s = ComputedStyle::clone(&c.frag.style);
+    s.transform = Some(Arc::new(t));
+    let f = &c.frag;
+    let made = Fragment::flat(f.node, &Arc::new(s), f.w, f.h, f.kind.clone(), f.children.clone());
+    let (depth, gap) = (f.depth.clone(), f.gap.clone());
+    let same = (f.fade, f.over, f.leaks, f.flow, f.covers);
+    c.frag = Arc::new(Fragment {
+        fade: same.0,
+        over: same.1,
+        leaks: same.2,
+        flow: same.3,
+        covers: same.4,
+        depth,
+        gap,
+        ..made
+    });
 }
 
 /// A finished layout for one viewport.

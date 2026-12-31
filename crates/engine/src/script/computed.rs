@@ -525,7 +525,7 @@ fn tied(r: &Rare, name: &str) -> Option<String> {
 }
 
 /// A shape, and the box it refers to.
-fn clip(c: &Clip) -> String {
+pub(super) fn clip(c: &Clip) -> String {
     let point = |(x, y): &(Lp, Lp)| format!("{} {}", lp(x), lp(y));
     let reach = |r: &Reach| match r {
         Reach::Closest => "closest-side".into(),

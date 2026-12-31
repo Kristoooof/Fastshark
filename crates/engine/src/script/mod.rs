@@ -466,8 +466,10 @@ pub fn is_needed(page: &Page) -> bool {
     // Animations need the event loop as well.
     page.moves()
         || doc.descendants(Document::ROOT).any(|n| {
-            matches!(doc.tag(n), Some("script" | "video" | "audio" | "iframe" | "select" | "input" | "textarea"))
-                || doc.tag(n).is_some_and(crate::svg::timed::is_timed)
+            matches!(
+                doc.tag(n),
+                Some("script" | "video" | "audio" | "iframe" | "select" | "input" | "textarea" | "marquee")
+            ) || doc.tag(n).is_some_and(crate::svg::timed::is_timed)
                 || doc.attrs(n).any(|(k, _)| k.starts_with("on") && k.len() > 3)
         })
 }

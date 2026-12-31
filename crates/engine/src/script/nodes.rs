@@ -724,7 +724,7 @@ pub fn media_changed(vm: &mut Vm, id: NodeId, what: &str) {
 fn now_connected(vm: &mut Vm, all: &[NodeId], gone: Vec<NodeId>) -> Res<()> {
     let w = world(vm);
     let (mut custom, mut scripts, mut films, mut styles) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut frames = Vec::new();
+    let (mut frames, mut marquees) = (Vec::new(), Vec::new());
     for root in all {
         for n in std::iter::once(*root).chain(w.dom.doc.deep(*root)) {
             match w.dom.doc.tag(n) {
@@ -737,6 +737,7 @@ fn now_connected(vm: &mut Vm, all: &[NodeId], gone: Vec<NodeId>) -> Res<()> {
                 Some("slot") => w.slot_moved(n),
                 Some("script") => scripts.push(n),
                 Some("video" | "audio") => films.push(n),
+                Some("marquee") => marquees.push(n),
                 Some("iframe") => frames.push(n),
                 Some("meta") => w.page.rules.look_at(&w.dom.doc, n),
                 Some(t) if w.customs.contains_key(t) => custom.push(n),
@@ -751,6 +752,10 @@ fn now_connected(vm: &mut Vm, all: &[NodeId], gone: Vec<NodeId>) -> Res<()> {
     }
     for n in films {
         media_changed(vm, n, "in");
+    }
+    for n in marquees {
+        let e = wrap(vm, n);
+        hook(vm, "marquee", &[e])?;
     }
     frames.into_iter().for_each(|n| super::frames::connected(vm, n));
     for n in scripts {

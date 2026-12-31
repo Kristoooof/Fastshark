@@ -1298,6 +1298,11 @@ fn formulas() {
 }
 
 #[test]
+fn leftovers() {
+    compare("leftovers");
+}
+
+#[test]
 fn own_objects() {
     compare("own_objects");
 }

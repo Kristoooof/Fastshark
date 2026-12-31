@@ -2,7 +2,7 @@
 
 use super::background;
 use super::color::{self, Color};
-use super::shape::{Line, Shape};
+use super::shape::{Around, Clip, Line, Shape};
 use super::syntax::{Cv, split_commas, words};
 use super::values::{Calc, Lp, UnitContext, length, number};
 use std::sync::Arc;
@@ -57,6 +57,7 @@ pub enum TransformPart {
     Scale(Option<Op<Calc>>),
     Origin(Calc, Calc, Calc),
     Road(Option<Arc<Road>>),
+    Course(Box<Course<Calc>>),
     Along(Calc),
     Looks(Looks),
     Hold(Option<(Calc, Calc)>),
@@ -129,6 +130,109 @@ pub struct Road {
     pub line: Line,
     /// As the page has written it.
     pub text: Arc<str>,
+    /// Set as long as the line is not known, because it depends on the box
+    /// around.
+    pub around: Option<Course<Lp>>,
+}
+
+/// A line in the box around the one that moves.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Course<T> {
+    Shape(Clip<T>),
+    /// From a point in this direction, as far as an edge or a corner.
+    Ray {
+        angle: f32,
+        to: Far,
+        at: Option<(T, T)>,
+        around: Option<Around>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Far {
+    ClosestSide,
+    ClosestCorner,
+    FarthestSide,
+    FarthestCorner,
+    /// Wherever it meets the edge.
+    Sides,
+}
+
+impl Far {
+    const ALL: [(&'static str, Far); 5] = [
+        ("closest-side", Far::ClosestSide),
+        ("closest-corner", Far::ClosestCorner),
+        ("farthest-side", Far::FarthestSide),
+        ("farthest-corner", Far::FarthestCorner),
+        ("sides", Far::Sides),
+    ];
+}
+
+impl Course<Lp> {
+    pub fn area(&self) -> Option<Around> {
+        match self {
+            Course::Shape(c) => c.around,
+            Course::Ray { around, .. } => *around,
+        }
+    }
+
+    /// The line in a box of this size, moved by so much.
+    fn line(&self, (w, h): (f32, f32), (dx, dy): (f32, f32)) -> Option<Line> {
+        let path = match self {
+            Course::Shape(c) => c.shape.outline(w, h)?,
+            Course::Ray { angle, to, at, .. } => {
+                let (x, y) = at.as_ref().map_or((w / 2.0, h / 2.0), |(x, y)| (x.resolve(w), y.resolve(h)));
+                let (s, c) = angle.to_radians().sin_cos();
+                let sides = [x, w - x, y, h - y].map(f32::abs);
+                let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|p| (p.0 - x).hypot(p.1 - y));
+                let least = |l: [f32; 4]| l.into_iter().fold(f32::INFINITY, f32::min);
+                let most = |l: [f32; 4]| l.into_iter().fold(0.0, f32::max);
+                let far = match to {
+                    Far::ClosestSide => least(sides),
+                    Far::ClosestCorner => least(corners),
+                    Far::FarthestSide => most(sides),
+                    Far::FarthestCorner => most(corners),
+                    Far::Sides => {
+                        let one = |at: f32, size: f32, way: f32| match way {
+                            v if v > 1e-6 => (size - at) / v,
+                            v if v < -1e-6 => -at / v,
+                            _ => f32::INFINITY,
+                        };
+                        let far = one(x, w, s).min(one(y, h, -c));
+                        if far.is_finite() { far.max(0.0) } else { 0.0 }
+                    }
+                };
+                let mut b = resvg::tiny_skia::PathBuilder::new();
+                b.move_to(x, y);
+                // The direction also counts if it goes nowhere.
+                b.line_to(x + s * far.max(0.001), y - c * far.max(0.001));
+                b.finish()?
+            }
+        };
+        Some(Line::new(&path.transform(resvg::tiny_skia::Transform::from_translate(dx, dy))?))
+    }
+}
+
+/// `ray(45deg closest-side at 10px 20px)`
+fn ray(args: &[Cv], around: Option<Around>) -> Option<Course<Calc>> {
+    let w: Vec<&Cv> = super::syntax::words(args);
+    let split = w.iter().position(|c| c.is("at"));
+    let (first, at) = (&w[..split.unwrap_or(w.len())], split.map(|i| &w[i + 1..]));
+    let (mut way, mut to, mut inside) = (None, None, false);
+    for c in first {
+        let word = Far::ALL.iter().find(|(k, _)| c.is(k)).map(|k| k.1);
+        match (angle(c), word) {
+            (Some(a), _) if way.is_none() => way = Some(a),
+            (_, Some(f)) if to.is_none() => to = Some(f),
+            _ if c.is("contain") && !inside => inside = true,
+            _ => return None,
+        }
+    }
+    let at = match at {
+        Some(w) => Some(background::position(w)?),
+        None => None,
+    };
+    Some(Course::Ray { angle: way?, to: to.unwrap_or(Far::ClosestSide), at, around })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -332,6 +436,27 @@ impl Transform {
             TransformPart::Rotate(o) => self.rotate = one(o),
             TransformPart::Scale(o) => self.scale = one(o),
             TransformPart::Road(v) => self.road.clone_from(v),
+            TransformPart::Course(c) => {
+                let c = match &**c {
+                    Course::Shape(c) => Course::Shape(c.compute(u)),
+                    Course::Ray { angle, to, at, around } => {
+                        let at = at.as_ref().map(|(x, y)| (x.compute(u), y.compute(u)));
+                        Course::Ray { angle: *angle, to: *to, at, around: *around }
+                    }
+                };
+                let text = match &c {
+                    Course::Shape(c) => crate::script::style::shape_text(c),
+                    Course::Ray { angle, to, at, around } => {
+                        let word = Far::ALL.iter().find(|(_, f)| f == to).map_or("", |f| f.0);
+                        let word = if *to == Far::ClosestSide { String::new() } else { format!(" {word}") };
+                        let lp = crate::script::style::lp;
+                        let at = at.as_ref().map_or(String::new(), |(x, y)| format!(" at {} {}", lp(x), lp(y)));
+                        let area = crate::script::style::shape_text(&Clip { shape: Shape::Whole, around: *around });
+                        format!("ray({angle}deg{word}{at}) {area}").trim().to_string()
+                    }
+                };
+                self.road = Some(Arc::new(Road { line: Line::default(), text: text.into(), around: Some(c) }));
+            }
             TransformPart::Along(v) => self.along = v.compute(u),
             TransformPart::Looks(v) => self.looks = *v,
             TransformPart::Hold(v) => self.hold = v.as_ref().map(|(x, y)| (x.compute(u), y.compute(u))),
@@ -502,9 +627,22 @@ impl Transform {
         if m.iter().any(|v| !v.is_finite()) { STILL } else { m }
     }
 
+    /// Which part of the box around decides where this one is, if any does.
+    pub fn follows(&self) -> Option<Option<Around>> {
+        Some(self.road.as_ref()?.around.as_ref()?.area())
+    }
+
+    /// The same with the line in a box of this size, which begins at `at` seen
+    /// from the corner of this one.
+    pub fn settled(&self, size: (f32, f32), at: (f32, f32)) -> Option<Transform> {
+        let road = self.road.as_ref()?;
+        let line = road.around.as_ref()?.line(size, at)?;
+        Some(Transform { road: Some(Arc::new(Road { line, text: road.text.clone(), around: None })), ..self.clone() })
+    }
+
     /// `offset-path`, relative to the origin of the transformation.
     fn on_road(&self, w: f32, h: f32) -> Option<Space> {
-        let line = &self.road.as_ref()?.line;
+        let line = &self.road.as_ref().filter(|r| r.around.is_none())?.line;
         let (at, way) = line.along(self.along.resolve(line.length()))?;
         let turn = self.looks.turn + if self.looks.ahead { way } else { 0.0 };
         let (ox, oy) = (self.origin.0.resolve(w), self.origin.1.resolve(h));
@@ -699,9 +837,30 @@ pub fn road(name: &str, w: &[&Cv]) -> Option<Vec<TransformPart>> {
     let path = |c: &Cv| match super::shape::parse(&[c])?? {
         super::shape::Clip { shape: Shape::Path(_, text, _), .. } => {
             let line = Line::new(&Shape::Path(false, text.clone(), 1.0).outline(0.0, 0.0)?);
-            Some(Arc::new(Road { line, text: format!("path(\"{text}\")").into() }))
+            let road = Road { line, text: format!("path(\"{text}\")").into(), around: None };
+            Some(TransformPart::Road(Some(Arc::new(road))))
         }
-        _ => None,
+        clip => Some(TransformPart::Course(Box::new(Course::Shape(clip)))),
+    };
+    // A shape, a box, or both.
+    let any = |w: &[&Cv]| {
+        if let Some(i) = w.iter().position(|c| matches!(c, Cv::Func(n, _) if n == "ray")) {
+            let Cv::Func(_, args) = w[i] else { return None };
+            let rest: Vec<&Cv> = w.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| *c).collect();
+            let around = match rest[..] {
+                [] => None,
+                [c] => super::shape::parse(&[c])??.around,
+                _ => return None,
+            };
+            return Some(TransformPart::Course(Box::new(ray(args, around)?)));
+        }
+        if w.iter().any(|c| c.is("margin-box")) {
+            return None;
+        }
+        match w {
+            [c] => path(c),
+            w => Some(TransformPart::Course(Box::new(Course::Shape(super::shape::parse(w)??)))),
+        }
     };
     let looks = |w: &[&Cv]| {
         let turn = w.iter().find_map(|c| angle(c));
@@ -713,7 +872,7 @@ pub fn road(name: &str, w: &[&Cv]) -> Option<Vec<TransformPart>> {
     };
     Some(match (name, w) {
         ("offset-path", [c]) if c.is("none") => vec![TransformPart::Road(None)],
-        ("offset-path", [c]) => vec![TransformPart::Road(Some(path(c)?))],
+        ("offset-path", w) => vec![any(w)?],
         ("offset-distance", [c]) => vec![TransformPart::Along(length(c)?)],
         ("offset-rotate", w) => vec![TransformPart::Looks(looks(w)?)],
         ("offset-anchor", [c]) if c.is("auto") => vec![TransformPart::Hold(None)],
@@ -723,11 +882,13 @@ pub fn road(name: &str, w: &[&Cv]) -> Option<Vec<TransformPart>> {
         ("offset", w) => {
             let slash = w.iter().position(|c| **c == Cv::Slash);
             let (first, hold) = (&w[..slash.unwrap_or(w.len())], slash.map(|i| &w[i + 1..]));
-            let (head, rest) = first.split_first()?;
+            let is_place = |c: &&Cv| length(c).is_some() || angle(c).is_some() || c.is("auto") || c.is("reverse");
+            let split = first.iter().position(is_place).unwrap_or(first.len());
+            let (head, rest) = first.split_at(split);
             let far = rest.first().and_then(|c| length(c).filter(|_| angle(c).is_none_or(|a| a == 0.0)));
             let turn = &rest[usize::from(far.is_some())..];
             vec![
-                TransformPart::Road(if head.is("none") { None } else { Some(path(head)?) }),
+                if matches!(head, [c] if c.is("none")) { TransformPart::Road(None) } else { any(head)? },
                 TransformPart::Along(far.unwrap_or(Calc::Px(0.0))),
                 TransformPart::Looks(if turn.is_empty() { Looks { ahead: true, turn: 0.0 } } else { looks(turn)? }),
                 TransformPart::Hold(match hold {

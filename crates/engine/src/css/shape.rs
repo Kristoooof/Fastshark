@@ -130,7 +130,13 @@ fn shape(name: &str, args: &[Cv]) -> Option<Shape<Calc>> {
         "inset" => Shape::Inset(four(edges)?, corners()?),
         // Left, top, width and height; or all four edges from the top left.
         "xywh" | "rect" => {
-            let v: Vec<Calc> = edges.iter().map(|c| length(c)).collect::<Option<_>>()?;
+            let is_rect = name == "rect";
+            // `auto`: the edge of the box.
+            let one = |(i, c): (usize, &&Cv)| match c.is("auto") && is_rect {
+                true => Some(if i == 1 || i == 2 { Calc::Pct(100.0) } else { Calc::Px(0.0) }),
+                false => length(c),
+            };
+            let v: Vec<Calc> = edges.iter().enumerate().map(one).collect::<Option<_>>()?;
             let [a, b, c, d] = <[Calc; 4]>::try_from(v).ok()?;
             let from_end = |l: Vec<Calc>| {
                 let less = l.into_iter().map(|c| Calc::Mul(Box::new(c), -1.0));
@@ -264,7 +270,7 @@ impl Shape {
 }
 
 /// A line as many short straight ones.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Line {
     /// Places, and how far they are from the start. Where the line is
     /// interrupted, two have the same distance.

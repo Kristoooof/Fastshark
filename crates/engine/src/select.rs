@@ -1,5 +1,6 @@
 //! The text of a laid out page: selecting, copying and searching.
 
+use crate::css::effects;
 use crate::css::property::{Display, WhiteSpace};
 use crate::css::selector::Pseudo;
 use crate::dom::{Document, NodeId};
@@ -98,17 +99,32 @@ fn is_paragraph(f: &Fragment) -> bool {
 }
 
 impl<'a> Walk<'a> {
-    fn visit(&mut self, f: &'a Fragment, at: (f32, f32), port: (f32, f32), block: Option<&'a Fragment>) {
+    fn visit(
+        &mut self,
+        f: &'a Fragment,
+        at: (f32, f32),
+        port: (f32, f32),
+        block: Option<&'a Fragment>,
+        m: effects::Matrix,
+    ) {
+        let m = match f.matrix().filter(|_| f.is_box()) {
+            Some(own) => {
+                let (to, back) = (effects::shift(at.0, at.1), effects::shift(-at.0, -at.1));
+                effects::multiply(m, effects::multiply(to, effects::multiply(own, back)))
+            }
+            None => m,
+        };
         if f.style.hidden {
             // Descendants may be visible again.
         } else if let FragmentKind::Text { words, .. } = &f.kind {
             for (i, (x, shaped)) in words.iter().enumerate() {
-                let x = at.0 + x;
+                // Where it is seen. Turned letters are only found by their corner.
+                let (x, y) = effects::map(m, at.0 + x, at.1);
                 let home = (std::ptr::from_ref(f) as usize, i);
                 let gap = match self.out.last() {
                     None => "",
                     Some(p) => {
-                        let same_line = (p.y + p.h / 2.0 - (at.1 + f.h / 2.0)).abs() < (p.h.min(f.h) / 2.0).max(1.0);
+                        let same_line = (p.y + p.h / 2.0 - (y + f.h / 2.0)).abs() < (p.h.min(f.h) / 2.0).max(1.0);
                         // To the right of the last word, or to the left of it.
                         let apart = (x - p.x - p.shaped.width).abs().min((p.x - x - shaped.width).abs());
                         match (same_line, same(self.block, block)) {
@@ -123,14 +139,14 @@ impl<'a> Walk<'a> {
                 };
                 self.block = block;
                 let style = f.style.clone();
-                self.out.push(Word { node: f.node, x, y: at.1, h: f.h, shaped: shaped.clone(), style, gap, home });
+                self.out.push(Word { node: f.node, x, y, h: f.h, shaped: shaped.clone(), style, gap, home });
             }
         }
         let port = if f.style.moves && f.is_box() { (at.1, at.1 + f.h) } else { port };
         for c in &f.children {
             let is_text = matches!(c.frag.kind, FragmentKind::Text { .. });
             let block = if is_text { f } else { &*c.frag };
-            self.visit(&c.frag, f.place(c, at, 1.0, port, self.scrolls), port, Some(block));
+            self.visit(&c.frag, f.place(c, at, 1.0, port, self.scrolls), port, Some(block), m);
         }
     }
 }
@@ -247,9 +263,9 @@ impl Text {
     pub fn new(layout: &Layout, scroll: (f32, f32), scrolls: &Scrolls) -> Text {
         let mut w = Walk { scrolls, out: Vec::new(), block: None };
         let port = (0.0, layout.viewport.height);
-        w.visit(&layout.root, (-scroll.0, -scroll.1), port, None);
+        w.visit(&layout.root, (-scroll.0, -scroll.1), port, None, effects::shift(0.0, 0.0));
         for c in &layout.fixed {
-            w.visit(&c.frag, (c.x, c.y), port, None);
+            w.visit(&c.frag, (c.x, c.y), port, None, effects::shift(0.0, 0.0));
         }
         Text { words: w.out }
     }

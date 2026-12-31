@@ -6438,6 +6438,46 @@ if (!$.worker) onDemand(speechKit, ['SpeechSynthesis', 'SpeechSynthesisUtterance
 
 if (!$.worker) onDemand(sharedKit, ['SharedWorker']);
 
+// ---- Text that runs ----
+
+if (!$.worker) {
+  const RUNS = new WeakMap(), way = e => { const d = (e.getAttribute('direction') || 'left').toLowerCase(); return ['left', 'right', 'up', 'down'].includes(d) ? d : 'left'; }, how = e => { const b = (e.getAttribute('behavior') || '').toLowerCase(); return b === 'slide' || b === 'alternate' ? b : 'scroll'; };
+  const size = (e, name) => { const v = e.getAttribute(name); if (v === null) return null; const m = /^\s*(\d+(?:\.\d+)?)(%?)/.exec(v); return m ? m[1] + (m[2] || 'px') : null; };
+  // What is in it lies in a box of its own, which is moved.
+  $.marquee = e => {
+    let r = RUNS.get(e);
+    if (!r) {
+      const root = $.attachShadow(e, false), css = doc.createElement('style'), box = doc.createElement('div'); (root[CACHE] || (root[CACHE] = {})).mode = 'closed';
+      box.append(doc.createElement('slot')); root.append(css, box); RUNS.set(e, r = { css, box, id: 0, turns: 0, on: true });
+      new MutationObserver(() => { look(e, r); go(e, r); }).observe(e, { attributes: true, attributeFilter: ['behavior', 'direction', 'loop', 'scrollamount', 'scrolldelay', 'truespeed', 'width', 'height', 'bgcolor', 'hspace', 'vspace'] });
+    }
+    look(e, r); r.turns = 0; if (r.on) requestAnimationFrame(() => go(e, r));
+  };
+  const look = (e, r) => {
+    const upright = /up|down/.test(way(e)), w = size(e, 'width'), h = size(e, 'height'), x = size(e, 'hspace'), y = size(e, 'vspace'), c = e.getAttribute('bgcolor');
+    r.css.textContent = `:host { ${w ? `width: ${w};` : ''} ${h ? `height: ${h};` : ''} ${x ? `margin-left: ${x}; margin-right: ${x};` : ''} ${y ? `margin-top: ${y}; margin-bottom: ${y};` : ''} ${c && CSS.supports('color', c) ? `background-color: ${c};` : ''} } div { will-change: transform; ${upright ? '' : 'width: max-content; min-width: 100%;'} }`;
+  };
+  // One way from one end to the other; `finish` begins the next one.
+  const go = (e, r) => {
+    if (r.id) { $.motion(r.id, 'cancel', 0); r.id = 0; r.now = null; } if (!r.on || !e.isConnected) return;
+    const d = way(e), b = how(e), upright = /up|down/.test(d), loop = e.loop, count = b === 'slide' && loop < 0 ? 1 : loop; if (count > 0 && r.turns >= count) return;
+    const outer = upright ? e.clientHeight : e.clientWidth, inner = upright ? r.box.scrollHeight : Math.max(r.box.firstChild.scrollWidth || 0, (range => { range.selectNodeContents(e); return range.getBoundingClientRect().width; })(doc.createRange()));
+    const speed = e.scrollAmount, delay = Math.max(e.trueSpeed ? 1 : 60, e.scrollDelay); if (!speed || !e.clientWidth) return;
+    // From where to where, for a movement to the left or up.
+    const room = outer - inner; let from = outer, to = b === 'scroll' ? -inner : b === 'slide' ? Math.min(0, 0) : 0; if (b === 'alternate') { from = Math.max(room, 0); to = Math.min(room, 0); }
+    let back = d === 'right' || d === 'down'; if (b === 'alternate' && r.turns % 2) back = !back;
+    if (back) { if (b === 'scroll') [from, to] = [to, from]; else if (b === 'slide') [from, to] = [-inner, room]; else[from, to] = [to, from]; }
+    const at = v => ({ transform: `translate${upright ? 'Y' : 'X'}(${v}px)` }), time = Math.abs(to - from) / speed * delay, last = count > 0 && r.turns + 1 >= count;
+    if (!time) return; r.turns++;
+    const a = r.box.animate([at(from), at(to)], { duration: time, fill: last && b === 'slide' ? 'forwards' : 'none' }); r.now = a; r.id = a[S].id;
+    a.onfinish = () => { if (r.now !== a) return; if (last && b === 'slide') return; r.id = 0; r.now = null; go(e, r); };
+  };
+  Object.defineProperties(HTMLMarqueeElement.prototype, Object.getOwnPropertyDescriptors({
+    start() { const r = RUNS.get(this); if (!r || r.on) return; r.on = true; if (r.now && r.now.playState === 'paused') r.now.play(); else { r.turns = 0; go(this, r); } },
+    stop() { const r = RUNS.get(this); if (!r || !r.on) return; r.on = false; if (r.now) r.now.pause(); },
+  }));
+}
+
 // ---- Keeping the screen on ----
 
 if ($.secure && !$.worker) {

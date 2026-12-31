@@ -1,6 +1,6 @@
 {
   "most": 17,
-  "dolog": "0.29.0 elküldve; jönnek a további hiányzók",
+  "dolog": "0.30.0 kiadása: próbák és csomag",
   "lepesek": [
     {
       "nev": "Alap",
@@ -75,7 +75,7 @@
     {
       "nev": "CSS II.",
       "suly": 7,
-      "kesz": 95
+      "kesz": 99
     },
     {
       "nev": "Hétköznapi használat I.",
@@ -90,12 +90,12 @@
     {
       "nev": "Webes felületek a maradékból",
       "suly": 9,
-      "kesz": 82
+      "kesz": 95
     },
     {
       "nev": "A maradék CSS",
       "suly": 3,
-      "kesz": 85
+      "kesz": 100
     }
   ]
 }
