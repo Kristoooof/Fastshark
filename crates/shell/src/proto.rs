@@ -375,6 +375,8 @@ pub struct Open {
     pub referrer: Option<Url>,
     pub history: History,
     pub scripts: bool,
+    /// Somebody inspects it, for which it needs the thread of its scripts.
+    pub tools: bool,
     /// What the user had done before the page was frozen.
     pub kept: Blob,
     /// Set for a page in a frame of another one.
@@ -385,7 +387,7 @@ pub struct Open {
 
 wire!(struct Open {
     tab, doc, url, posted, status, content_type, body, rules, viewport, scale, visible, scroll, referrer, history, scripts,
-    kept, around, opener,
+    tools, kept, around, opener,
 });
 wire!(struct Saved { key, id, data });
 wire!(struct Past { url, saved, same });
@@ -485,6 +487,8 @@ pub enum TabInput {
     Find(String),
     /// Which of the matches is the current one. The others only look like it.
     FindAt(Option<usize>),
+    /// See [`fastshark_engine::script::Input::Tools`].
+    Tools(String),
     /// See [`fastshark_engine::script::Input::ToFrame`].
     ToFrame(u64),
     /// Leaves the current match selected.
@@ -538,7 +542,7 @@ wire!(enum TabInput {
     Viewport(v, s), Visible(v), Focused(h, o, a), Mouse { n, kind, x, y, button, modifiers }, Wheel { n, x, y, dx, dy, smooth, modifiers }, ScrollBy(y, s),
     Key(k), KeyUp(k), Paste(s), Copy { cut }, SelectAll, Went { url, key, scroll }, HistoryLength(n),
     Stored { key, old, new, url }, Find(s), FindAt(i), ToFrame(n), FindEnd, Selected, Answer { id, value }, Chosen(f), Dropped(x, y, f), Shown, Small(s), Fullscreen(on),
-    Freeze, Framed(n, l, a), Posted { to, from, origin, mail }, Window(id, gone, url), FrameFull(n, on), FrameClear(n, on),
+    Freeze, Framed(n, l, a), Posted { to, from, origin, mail }, Window(id, gone, url), FrameFull(n, on), FrameClear(n, on), Tools(t),
 });
 
 /// What the user clicked on with the right button.
@@ -903,6 +907,8 @@ pub enum TabEvent {
         old: Option<String>,
         new: Option<String>,
     },
+    /// To the other end of the inspector.
+    Tools(String),
     /// The page has finished loading.
     Loaded,
     /// It wants the whole screen, or gives it back.
@@ -989,7 +995,7 @@ wire!(enum TabEvent {
     Log { level, text }, Stored { key, old, new }, Loaded, Small(s), SmallPaused(on), Fullscreen(on), Awake(on),
     Frozen(f), Frame(w), FrameSize(n, w, h), FrameGone(n), Post { to, from, mail, origin }, Lead(n, u, p), Pass(n, f), Left(f), Mine,
     Popup { number, from, to, name }, Shut(n), Front(n),
-    Unscrolled(d),
+    Unscrolled(d), Tools(t),
 });
 
 /// Something only the browser can do. `page` is checked: it has to belong to

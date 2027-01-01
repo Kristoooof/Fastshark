@@ -32,6 +32,7 @@ pub mod style;
 #[cfg(test)]
 mod tests;
 mod timed;
+mod tools;
 mod views;
 mod way;
 pub mod worker;
@@ -148,6 +149,8 @@ pub enum Input {
     FrameFull(u64, bool),
     /// The page in the frame with this number is transparent, or not.
     FrameClear(u64, bool),
+    /// From the inspector, or for the page that it is. Empty: it was closed.
+    Tools(String),
     /// Another tab of the site changed the storage.
     Stored {
         key: Option<String>,
@@ -323,6 +326,12 @@ pub enum Output {
     },
     /// A film has another picture.
     Film,
+    /// To the other end of the inspector.
+    Tools(String),
+    /// The inspector wants to see where this element is, with its margins.
+    Light(Option<(NodeId, [f32; 4])>),
+    /// The mouse chooses an element for the inspector.
+    Picking(bool),
     /// The page wants the whole screen, or not any more.
     Fullscreen(bool),
     /// A film is playing, so the screen should stay on.
@@ -729,6 +738,8 @@ pub(crate) struct World {
     /// Animations that are written into drawings.
     timed: crate::svg::timed::Timed,
     views: views::Views,
+    /// See `Output::Picking`.
+    picking: bool,
     /// Pictures with animations so far, and whether nobody sees them.
     ticks: (u32, bool),
     verify: bool,
@@ -1013,6 +1024,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         notes: HashMap::default(),
         timed: Default::default(),
         views: Default::default(),
+        picking: false,
         ticks: (0, false),
         verify: setup.verify,
         viewport: setup.viewport,
@@ -2666,6 +2678,7 @@ fn input(vm: &mut Vm, i: Input) {
                 });
             }
         }
+        Input::Tools(text) => tools::heard(vm, &text),
         Input::Scroll(y, scrolls) => {
             let w = world(vm);
             let moved: Vec<NodeId> =
@@ -2677,6 +2690,7 @@ fn input(vm: &mut Vm, i: Input) {
                 w.scrolled(n);
             }
         }
+        Input::Mouse(m) if world(vm).picking => vm.enter(|vm| tools::mouse(vm, &m)),
         Input::Mouse(m) => {
             if matches!(m.kind, MouseKind::Down | MouseKind::Up) {
                 world(vm).active = true;

@@ -47,6 +47,9 @@ pub enum Hit {
     Choice(usize),
     ScrollBar,
     Page,
+    /// The inspector, and its upper edge, which can be moved.
+    Tools,
+    ToolsEdge,
     /// A page below the address that the user may mean.
     Suggestion(usize),
     /// The open menu has the mouse, wherever that is.
@@ -62,7 +65,7 @@ pub struct Theme {
     text: Color,
     faint: Color,
     accent: Color,
-    line: Color,
+    pub line: Color,
 }
 
 pub const LIGHT: Theme = Theme {
@@ -183,13 +186,15 @@ pub struct Chrome {
     pub scale: f32,
     /// Only the page is there.
     pub full: bool,
+    /// Height of the inspector below the page.
+    pub below: i32,
 }
 
 /// What a picture of the window shows, to find out what is new in the next
 /// one. The numbers stand for everything that they were made of.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Looks {
-    pub size: (i32, i32, i32),
+    pub size: (i32, i32, i32, i32),
     /// Tab and document.
     pub page: (u64, u64),
     /// Tabs, buttons and the address.
@@ -225,7 +230,7 @@ impl Chrome {
         let marks = (s.bookmarked, s.sealed);
         let bars = (s.tabs, s.active, s.address, s.can_back, s.can_forward, s.loading, marks, s.hover, dark, self.full);
         Looks {
-            size: (self.width, self.height, self.page_area().y0),
+            size: (self.width, self.height, self.page_area().y0, self.below),
             page,
             bars: number_of(&bars),
             thumb: number_of(&(thumb, s.hover == Hit::ScrollBar, self.across(s.across))),
@@ -241,7 +246,13 @@ impl Chrome {
 
     pub fn page_area(&self) -> Rect {
         let top = if self.full { 0 } else { self.px(HEIGHT) };
-        Rect { x0: 0, y0: top.min(self.height), x1: self.width, y1: self.height }
+        let bottom = self.height - self.below;
+        Rect { x0: 0, y0: top.min(bottom), x1: self.width, y1: bottom }
+    }
+
+    /// Where the inspector is.
+    pub fn tools_area(&self) -> Rect {
+        Rect { x0: 0, y0: self.height - self.below, x1: self.width, y1: self.height }
     }
 
     fn tab(&self, i: usize, count: usize) -> Rect {
@@ -405,6 +416,10 @@ impl Chrome {
     pub fn hit(&self, x: i32, y: i32, tabs: usize, scroll: (f32, f32, f32), over: Overlays) -> Hit {
         if let Some(i) = (0..over.suggested).find(|i| self.suggestion(*i).contains(x, y)) {
             return Hit::Suggestion(i);
+        }
+        let tools = self.tools_area();
+        if self.below > 0 && y >= tools.y0 && !(over.notice && self.notice().contains(x, y)) {
+            return if y < tools.y0 + self.px(5.0) { Hit::ToolsEdge } else { Hit::Tools };
         }
         if let Some(can_cancel) = over.dialog.filter(|_| y >= self.page_area().y0) {
             return match () {
@@ -1011,7 +1026,7 @@ mod tests {
 
     #[test]
     fn hit_testing() {
-        let c = Chrome { width: 1000, height: 700, scale: 1.0, full: false };
+        let c = Chrome { width: 1000, height: 700, scale: 1.0, full: false, below: 0 };
         let (no, over) = ((0.0, 0.0, 0.0), Overlays::default());
         assert_eq!(c.hit(20, 20, 2, no, over), Hit::Tab(0));
         assert_eq!(c.hit(8 + 230 - 17, 20, 2, no, over), Hit::CloseTab(0));
@@ -1033,6 +1048,13 @@ mod tests {
         assert_eq!(c.hit(960, 100, 2, no, over), Hit::FindClose);
         assert_eq!(c.hit(700, 100, 2, no, over), Hit::FindField);
         assert_eq!(c.hit(900, 660, 2, no, over), Hit::Notice);
+        let t = Chrome { below: 200, ..c };
+        let over = Overlays::default();
+        assert_eq!(
+            [450, 502, 510, 699].map(|y| t.hit(100, y, 2, no, over)),
+            [Hit::Page, Hit::ToolsEdge, Hit::Tools, Hit::Tools]
+        );
+        let c = Chrome { below: 0, ..t };
         // Dragging over the free track covers the whole page.
         let s = (0.0, 6200.0, 620.0);
         assert!((c.drag_to_scroll(558.0, s) - 5580.0).abs() < 15.0);

@@ -96,6 +96,7 @@ impl Browser {
             referrer: None,
             history: 1.into(),
             scripts: !o.no_scripts,
+            tools: false,
             kept: Default::default(),
             around: None,
             opener: None,

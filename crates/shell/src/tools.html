@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="hu">
+<title>Vizsgáló</title>
+<style>
+  :root { color-scheme: light dark; --back: #fff; --bar: #f0f4f6; --line: #cfd9de; --text: #1d2b33; --faint: #6a7b84; --accent: #007fa8; --tag: #8a1a6b; --name: #994500; --value: #1a3fae; --over: #e6f1f6; --chosen: #cfe6f0; --bad: #c0281c; --badback: #fdeceb; --warn: #7a5600; --warnback: #fff7e0 }
+  @media (prefers-color-scheme: dark) { :root { --back: #161d21; --bar: #1f292f; --line: #334149; --text: #dfe7eb; --faint: #8fa1ab; --accent: #3fb8de; --tag: #e78ad0; --name: #e8a86a; --value: #8fb4ff; --over: #202c33; --chosen: #24404d; --bad: #ff8a80; --badback: #3a2020; --warn: #f2cf7a; --warnback: #352c14 } }
+  * { box-sizing: border-box }
+  html, body { height: 100%; margin: 0 }
+  body { display: flex; flex-direction: column; background: var(--back); color: var(--text); font: 12px/1.5 system-ui, sans-serif; overflow: hidden }
+  button, input, select, textarea { font: inherit; color: inherit }
+  #bar { flex: none; display: flex; align-items: center; gap: 2px; height: 33px; padding: 0 6px; background: var(--bar); border-bottom: 1px solid var(--line) }
+  #bar button { border: 0; background: none; height: 32px; padding: 0 11px; cursor: default; border-bottom: 2px solid transparent; border-radius: 0 }
+  #bar button:hover { background: var(--over) }
+  #bar button.on { border-bottom-color: var(--accent); color: var(--accent) }
+  #bar .gap { flex: 1 }
+  main { flex: 1; min-height: 0; display: none }
+  main.on { display: flex }
+  .code { font: 12px/1.55 ui-monospace, Consolas, "Liberation Mono", Menlo, monospace }
+  input { background: var(--back); border: 1px solid var(--line); border-radius: 3px; padding: 2px 6px; outline: none }
+  input:focus { border-color: var(--accent) }
+
+  #left { flex: 1 1 58%; min-width: 0; display: flex; flex-direction: column }
+  #tree { flex: 1; overflow: auto; padding: 4px 0; outline: none }
+  #tree .row { white-space: pre; padding-right: 12px; min-width: 100%; width: max-content; cursor: default }
+  #tree .row:hover { background: var(--over) }
+  #tree .row.chosen { background: var(--chosen) }
+  #tree .arrow { display: inline-block; width: 14px; text-align: center; color: var(--faint); font-family: system-ui }
+  .tag { color: var(--tag) } .name { color: var(--name) } .value { color: var(--value) } .faint { color: var(--faint) }
+  #tree .text { white-space: pre-wrap }
+  #tree input { padding: 0 3px; border-radius: 2px }
+  .tools { flex: none; display: flex; gap: 6px; align-items: center; padding: 4px 8px; border-top: 1px solid var(--line); background: var(--bar) }
+  .tools input { flex: 0 1 230px; min-width: 90px }
+  #path { flex: 1 1 60%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--faint) }
+  #path span { cursor: default } #path span:hover { color: var(--accent) }
+
+  #right { flex: 1 1 42%; min-width: 0; border-left: 1px solid var(--line); display: flex; flex-direction: column }
+  #sides { flex: none; display: flex; border-bottom: 1px solid var(--line) }
+  #sides button { border: 0; background: none; padding: 4px 11px; cursor: default } #sides button.on { color: var(--accent); box-shadow: inset 0 -2px var(--accent) }
+  #side { flex: 1; overflow: auto }
+  .rule { padding: 5px 10px 6px; border-bottom: 1px solid var(--line) }
+  .rule .from { float: right; color: var(--faint); max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: 8px }
+  .rule .sel { overflow-wrap: anywhere }
+  .decl { padding-left: 18px; overflow-wrap: anywhere } .decl.off { text-decoration: line-through; opacity: .6 } .decl.bad { text-decoration: line-through; color: var(--bad) }
+  #own { width: 100%; border: 0; background: none; resize: none; outline: none; padding: 0 0 0 18px; display: block }
+  #own:focus { background: var(--over) }
+  #box { padding: 14px; display: grid; place-items: center }
+  .box { border: 1px solid #0004; text-align: center; color: #222; padding: 0 8px 2px; min-width: 70px }
+  .box > span { display: block } .box .mid { display: flex; align-items: center; gap: 8px; justify-content: center }
+  table { border-collapse: collapse; width: 100% } td, th { text-align: left; padding: 2px 8px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere }
+  th { position: sticky; top: 0; background: var(--bar); font-weight: 600 }
+
+  #konzol { flex-direction: column }
+  #log { flex: 1; overflow: auto }
+  .line { padding: 2px 10px 2px 24px; border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent); white-space: pre-wrap; overflow-wrap: anywhere; position: relative }
+  .line::before { content: attr(data-sign); position: absolute; left: 8px; color: var(--faint) }
+  .line.error { color: var(--bad); background: var(--badback) } .line.warn { color: var(--warn); background: var(--warnback) } .line.info, .line.debug { color: var(--faint) }
+  .line.answer { color: var(--value) } .line.answer.string { color: var(--name) } .line.node { cursor: pointer }
+  #clear { border: 0; background: none; padding: 0 4px } #clear:hover { background: var(--over) }
+  .count { float: right; color: var(--faint) }
+  #entry { flex: none; display: flex; border-top: 1px solid var(--line); padding: 3px 8px }
+  #entry b { color: var(--accent); width: 16px } #code { flex: 1; border: 0; outline: none; background: none; resize: none; padding: 0; height: 19px }
+
+  #net { flex-direction: column } #net > div:first-child, #keep > div { flex: 1; overflow: auto }
+  #net table { table-layout: fixed } #net th:nth-child(n+2) { width: 78px } #net td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+  #net tr:hover td { background: var(--over) } #net tr.failed td { color: var(--bad) } #net td.num { text-align: right; white-space: nowrap } #net th.num { text-align: right }
+  #head { flex: none; max-height: 45%; overflow: auto; border-top: 1px solid var(--line); padding: 6px 10px; white-space: pre-wrap; overflow-wrap: anywhere } #head:empty { display: none }
+  #keep h3 { margin: 10px 8px 4px; font-size: 12px } #keep td:last-child { width: 30px } #keep button { border: 0; background: none; color: var(--faint) } #keep button:hover { color: var(--bad) }
+  .none { padding: 14px; color: var(--faint) }
+</style>
+<div id="bar">
+  <button id="pick" title="Elem kiválasztása az oldalon (Ctrl+Shift+C)">↖ Kiválasztás</button>
+  <button data-page="elements" class="on">Elemek</button><button data-page="konzol">Konzol</button><button data-page="net">Hálózat</button><button data-page="keep">Tárolás</button>
+  <span class="gap"></span><button id="close" title="Bezárás (F12)">✕</button>
+</div>
+<main id="elements" class="on">
+  <div id="left"><div id="tree" class="code" tabindex="0"></div><div class="tools"><span id="path" class="code"></span><input id="find" placeholder="Keresés: szöveg vagy szelektor"><span id="found" class="faint"></span></div></div>
+  <div id="right"><div id="sides"><button data-side="rules" class="on">Stílusok</button><button data-side="computed">Számított</button><button data-side="box">Méret</button></div><div id="side" class="code"></div></div>
+</main>
+<main id="konzol"><div id="log" class="code"></div><div id="entry" class="code"><b>›</b><textarea id="code" class="code" rows="1" spellcheck="false"></textarea><button id="clear" title="A konzol ürítése">🗑</button></div></main>
+<main id="net"><div><table><thead><tr><th>Cím<th>Mód<th>Állapot<th>Fajta<th class="num">Méret<th class="num">Idő<th class="num">Kezdés</thead><tbody id="loads"></tbody></table></div><div id="head" class="code"></div></main>
+<main id="keep"><div id="kept"></div></main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id), make = (tag, cls = '', text = '') => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== '') e.textContent = text; return e; };
+
+// ---- The other end ----
+let number = 0; const waiting = new Map();
+const ask = (what, more = {}) => new Promise((ok, no) => { const n = ++number; waiting.set(n, { ok, no }); tools.say(JSON.stringify({ n, do: what, ...more })); });
+const quiet = p => p.catch(() => null);
+const HEARD = {
+  page() { begin(); }, log: m => write(m.level, String(m.text)), changed: m => changed(m.list),
+  open(m) { if (m.what === 'console') { turn('konzol'); $('code').focus(); } else { wish = m.what; if (root) grant(); } },
+  picked(m) { if (!m.over) return; picking(false); turn('elements'); reveal(m.id); },
+};
+tools.heard = text => { let m; try { m = JSON.parse(text); } catch { return; } if (!m || typeof m !== 'object') return; if (m.n) { const w = waiting.get(m.n); waiting.delete(m.n); if (w) 'error' in m ? w.no(new Error(String(m.error))) : w.ok(m.ok); } else if (Object.hasOwn(HEARD, m.on)) HEARD[m.on](m); };
+
+// ---- Pages of the inspector ----
+let shown = 'elements';
+const turn = name => { shown = name; for (const m of document.querySelectorAll('main')) m.classList.toggle('on', m.id === name); for (const b of document.querySelectorAll('[data-page]')) b.classList.toggle('on', b.dataset.page === name); if (name === 'net') loads(); if (name === 'keep') keep(); if (name === 'konzol') $('log').scrollTop = 1e9; };
+for (const b of document.querySelectorAll('[data-page]')) b.onclick = () => { turn(b.dataset.page); if (shown === 'konzol') $('code').focus(); };
+$('close').onclick = () => tools.say('!close');
+
+// ---- Elements ----
+const known = new Map(); let root = null, chosen = 0, wish = '', open = new Set();
+const learn = (up, l) => { for (const n of l.list) { const old = known.get(n.id); known.set(n.id, Object.assign(n, { up, list: old && old.list || null })); } const p = known.get(up); if (p) { p.list = l.list.map(n => n.id); p.more = l.more; p.k = l.list.length + l.more; } };
+let turnNow = 0;
+const begin = async () => {
+  const mine = ++turnNow; for (const w of waiting.values()) w.no(new Error('Az oldal eltűnt.')); waiting.clear(); known.clear(); open.clear(); root = null; chosen = 0; seen = 0; $('loads').textContent = ''; $('head').textContent = ''; $('side').textContent = ''; $('tree').textContent = ''; $('path').textContent = '';
+  const s = await quiet(ask('start')); if (!s || mine !== turnNow) return;
+  root = s.root.id; known.set(root, { ...s.root, up: 0 }); learn(root, s.open); open.add(root);
+  const html = s.open.list.find(n => n.t === 1); if (html) { await expand(html.id); const body = (known.get(html.id).list || []).map(i => known.get(i)).find(n => n.n === 'body'); if (body) { await expand(body.id); choose(body.id, false); } }
+  draw(); grant(); if (shown === 'net') loads(); if (shown === 'keep') keep();
+};
+const grant = async () => { const w = wish; wish = ''; if (w === 'pick') { turn('elements'); picking(true); } else if (w === 'clicked') { turn('elements'); const id = await quiet(ask('clicked')); if (id) reveal(id); } };
+const expand = async id => { const l = await quiet(ask('open', { id })); if (l && known.has(id)) { learn(id, l); open.add(id); } };
+const reveal = async id => { const l = await quiet(ask('path', { id })); if (!l) return; for (const p of l) { if (known.has(p.id)) { learn(p.id, p); open.add(p.id); } } draw(); choose(id); };
+
+const attrs = (to, n) => { for (const [k, v] of n.a || []) { to.append(' '); const a = make('span', 'attr'); a.dataset.name = k; a.append(make('span', 'name', k)); if (v !== '') a.append('="', make('span', 'value', v.length > 300 ? v.slice(0, 300) + '…' : v), '"'); to.append(a); } };
+const EMPTY = new Set('area base br col embed hr img input link meta source track wbr'.split(' '));
+const rowOf = (n, depth, end) => {
+  const r = make('div', 'row'); r.dataset.id = n.id; r.style.paddingLeft = depth * 14 + 4 + 'px'; if (n.id === chosen && !end) r.classList.add('chosen');
+  const inline = n.one, arrow = make('span', 'arrow', !end && n.k && !inline ? open.has(n.id) ? '▾' : '▸' : ''); r.append(arrow);
+  if (end) { r.append(make('span', 'tag', `</${n.n}>`)); return r; }
+  if (n.t === 1) {
+    const t = make('span'); t.append(make('span', 'tag', `<${n.n}`)); attrs(t, n); t.append(make('span', 'tag', '>')); r.append(t);
+    if (inline) { const x = make('span', 'text', n.one[1]); x.dataset.text = n.one[0]; r.append(x); } else if (n.k && !open.has(n.id)) r.append(make('span', 'faint', '…'));
+    if ((inline || !open.has(n.id) || !n.k) && !EMPTY.has(n.n)) r.append(make('span', 'tag', `</${n.n}>`));
+  } else if (n.t === 3) { const x = make('span', 'text', `"${n.x}"`); x.dataset.text = n.id; r.append(x); }
+  else if (n.t === 8) r.append(make('span', 'faint', `<!--${n.x}-->`)); else if (n.t === 10) r.append(make('span', 'faint', `<!doctype ${n.n}>`)); else r.append(make('span', 'faint', n.n));
+  return r;
+};
+// The whole tree as far as it is open. Rows that stay the same stay.
+const draw = () => {
+  const out = document.createDocumentFragment(); if (!root) return; let count = 0;
+  const walk = (id, depth) => { const n = known.get(id); if (!n || count > 20000) return; count++; if (id !== root) out.append(rowOf(n, depth, false)); if (!open.has(id) || !n.list || n.one) return; for (const c of n.list) walk(c, id === root ? depth : depth + 1); if (n.more) { const m = make('div', 'row faint', `… és még ${n.more}`); m.style.paddingLeft = (depth + 1) * 14 + 18 + 'px'; out.append(m); } if (n.t === 1 && n.k) out.append(rowOf(n, depth, true)); };
+  walk(root, 0); const t = $('tree'), at = [t.scrollLeft, t.scrollTop]; t.replaceChildren(out); [t.scrollLeft, t.scrollTop] = at;
+};
+const choose = (id, show = true) => { chosen = id; for (const r of $('tree').querySelectorAll('.chosen')) r.classList.remove('chosen'); const r = $('tree').querySelector(`[data-id="${id}"]`); if (r) { r.classList.add('chosen'); if (show) r.scrollIntoView({ block: 'nearest' }); } quiet(ask('choose', { id })); trail(); side(); };
+const trail = () => { const p = $('path'); p.textContent = ''; const l = []; for (let n = known.get(chosen); n && n.id !== root; n = known.get(n.up)) l.unshift(n); l.slice(-7).forEach((n, i) => { if (i) p.append(' › '); const get = k => (n.a || []).find(a => a[0] === k), s = make('span', '', n.n + (get('id') ? '#' + get('id')[1] : '') + (get('class') ? '.' + get('class')[1].trim().split(/\s+/).slice(0, 2).join('.') : '')); s.onclick = () => choose(n.id); p.append(s); }); };
+let again = 0;
+const changed = async list => {
+  // What nobody sees can wait until it is opened.
+  const isSeen = n => n.id === root || open.has(n.up) && isSeen(known.get(n.up) || { id: 0 }), want = list.filter(id => known.has(id) && isSeen(known.get(id))); if (!want.length) return;
+  for (const [o, l] of await quiet(ask('news', { list: want.map(id => [id, open.has(id)]) })) || []) { const n = known.get(o.id); if (!n) continue; if (l) learn(o.id, l); if (o.id === root) continue; const up = n.up, kept = n.list; delete n.one; Object.assign(n, o, { up, list: kept }); if (n.one || !n.k) open.delete(o.id); }
+  if (!document.querySelector('#tree input')) draw(); if (list.includes(chosen)) { clearTimeout(again); again = setTimeout(() => side(true), 300); }
+};
+const rowAt = e => { const r = e.target.closest && e.target.closest('.row[data-id]'); return r ? +r.dataset.id : 0; };
+const toggle = async id => { const n = known.get(id); if (!n || n.one || !n.k) return; if (open.has(id)) open.delete(id); else await expand(id); draw(); };
+$('tree').addEventListener('mousedown', e => { if (e.target.tagName === 'INPUT') return; const id = rowAt(e); if (!id) return; if (e.target.className === 'arrow') toggle(id); choose(id, false); });
+let lit = 0; const light = id => { if (id !== lit) { lit = id; quiet(ask('light', { id })); } };
+$('tree').addEventListener('mousemove', e => light(rowAt(e))); $('tree').addEventListener('mouseleave', () => light(0));
+// A double click changes what is under the mouse.
+$('tree').addEventListener('dblclick', e => {
+  const id = rowAt(e), a = e.target.closest('.attr'), x = e.target.closest('[data-text]'); if (!id) return; if (!a && !x) { if (e.target.closest('.tag')) edit(e.target, '', v => { const m = /^\s*([^\s=]+)\s*(?:=\s*"?([^]*?)"?\s*)?$/.exec(v); if (m) ask('attr', { id, old: '', name: m[1], value: m[2] || '' }).catch(tellError); }, 'név="érték"'); else toggle(id); return; }
+  const n = known.get(id);
+  if (a) { const name = a.dataset.name, old = n.a.find(p => p[0] === name); edit(a, `${name}="${old[1]}"`, v => { const m = /^\s*([^\s=]+)\s*(?:=\s*"?([^]*?)"?\s*)?$/.exec(v); ask('attr', { id, old: name, name: m ? m[1] : '', value: m && m[2] || '' }).catch(tellError); }); }
+  else { const text = +x.dataset.text; edit(x, text === id ? n.x : n.one[1], v => ask('text', { id: text, value: v }).catch(tellError)); }
+});
+const edit = (at, value, done, hint = '') => { const i = make('input', 'code'); i.value = value; i.placeholder = hint; i.style.width = Math.min(Math.max(value.length, hint.length) + 4, 70) + 'ch'; let over = false; const end = ok => { if (over) return; over = true; if (ok && i.value !== value) done(i.value); draw(); }; i.onkeydown = e => { e.stopPropagation(); if (e.key === 'Enter') end(true); if (e.key === 'Escape') end(false); }; i.onblur = () => end(true); if (hint) at.after(i); else at.replaceWith(i); i.focus(); i.select(); };
+const tellError = e => write('error', e.message);
+$('tree').addEventListener('keydown', e => {
+  const rows = [...$('tree').querySelectorAll('.row[data-id]')].map(r => +r.dataset.id).filter((id, i, a) => a.indexOf(id) === i), i = rows.indexOf(chosen), n = known.get(chosen); let used = true;
+  if (e.key === 'ArrowDown' && i + 1 < rows.length) choose(rows[i + 1]); else if (e.key === 'ArrowUp' && i > 0) choose(rows[i - 1]); else if (e.key === 'ArrowRight' && n && !open.has(chosen)) toggle(chosen);
+  else if (e.key === 'ArrowLeft' && n) { if (open.has(chosen)) toggle(chosen); else if (n.up && n.up !== root) choose(n.up); } else if (e.key === 'Delete' && chosen) { const up = n && n.up; ask('drop', { id: chosen }).then(() => up && up !== root && choose(up)).catch(tellError); }
+  else used = false; if (used) e.preventDefault();
+});
+const picking = on => { $('pick').classList.toggle('on', on); quiet(ask('pick', { on })); };
+$('pick').onclick = () => picking(!$('pick').classList.contains('on'));
+// Searching: Enter goes to the next one.
+let hits = [], at = 0, searched = null;
+$('find').onkeydown = async e => { if (e.key === 'Escape') { $('find').value = ''; $('found').textContent = ''; return; } if (e.key !== 'Enter') return; const text = $('find').value.trim(); if (text !== searched) { hits = await quiet(ask('find', { text })) || []; searched = text; at = 0; } else if (hits.length) at = (at + (e.shiftKey ? hits.length - 1 : 1)) % hits.length; $('found').textContent = hits.length ? `${at + 1}/${hits.length}` : 'nincs'; if (hits.length) reveal(hits[at]); };
+addEventListener('keydown', e => { if (e.ctrlKey && e.key.toLowerCase() === 'f') { e.preventDefault(); turn('elements'); $('find').focus(); $('find').select(); searched = null; } });
+
+// ---- Styles ----
+let which = 'rules', asked = 0;
+for (const b of document.querySelectorAll('[data-side]')) b.onclick = () => { which = b.dataset.side; for (const x of document.querySelectorAll('[data-side]')) x.classList.toggle('on', x === b); side(); };
+const side = async (soft = false) => {
+  const id = chosen, n = ++asked, to = $('side'); if (!id) return; if (soft && to.contains(document.activeElement)) return;
+  const r = await quiet(ask(which === 'computed' ? 'computed' : 'styles', { id })); if (n !== asked || !r) return; const at = to.scrollTop, out = document.createDocumentFragment();
+  if (which === 'computed') { const filter = make('input'); filter.placeholder = 'Szűrés'; filter.style.cssText = 'margin:6px;width:calc(100% - 12px)'; filter.value = side.filter || ''; const t = make('table'), fill = () => { side.filter = filter.value; t.replaceChildren(...r.filter(p => p[0].includes(filter.value.toLowerCase())).map(([k, v]) => { const tr = make('tr'); tr.append(make('td', 'name', k), make('td', '', v)); return tr; })); }; filter.oninput = fill; fill(); out.append(filter, t); }
+  else if (which === 'box') {
+    const b = r.box, f = v => String(Math.round(v * 100) / 100), wrap = (name, color, s, inner) => { const d = make('div', 'box'); d.style.background = color; d.append(make('span', '', `${name}  ${f(s[0])}`)); const m = make('div', 'mid'); m.append(make('span', '', f(s[3])), inner, make('span', '', f(s[1]))); d.append(m, make('span', '', f(s[2]))); return d; };
+    const w = b.w - b.border[1] - b.border[3] - b.padding[1] - b.padding[3], h = b.h - b.border[0] - b.border[2] - b.padding[0] - b.padding[2], c = make('div', 'box', b.shown ? `${f(w)} × ${f(h)}` : 'nem látszik'); c.style.cssText = 'background:#a6c8e6;padding:6px 14px';
+    const all = make('div'); all.id = 'box'; all.append(wrap('margó', '#f8cb9c', b.margin, wrap('keret', '#ffe9a8', b.border, wrap('belső', '#bcd9a9', b.padding, c)))); out.append(all);
+    const t = make('table'); for (const [k, v] of [['helye', `${f(b.x)}, ${f(b.y)}`], ['mérete', `${f(b.w)} × ${f(b.h)}`], ['display', b.display], ['position', b.position]]) { const tr = make('tr'); tr.append(make('td', 'name', k), make('td', '', v)); t.append(tr); } out.append(t);
+  } else for (const q of r.rules) {
+    const d = make('div', 'rule'); if (q.f) { const where = make('span', 'from', q.f.replace(/^.*\/(?=[^/])/, '').replace(/[?#].*$/, '')); where.title = q.f; d.append(where); } for (const o of q.o) d.append(make('div', 'faint', o)); d.append(make('div', 'sel', q.s + ' {'));
+    if (q.own) { const t = make('textarea', 'code'); t.id = 'own'; t.spellcheck = false; t.value = q.d.map(p => `${p.n}: ${p.v}${p.i ? ' !important' : ''};`).join('\n'); t.rows = Math.max(q.d.length, 1); t.placeholder = 'tulajdonság: érték;'; t.oninput = () => { t.rows = Math.max(t.value.split('\n').length, 1); ask('attr', { id, old: '', name: 'style', value: t.value.replace(/\n/g, ' ') }).catch(tellError); }; t.onblur = () => side(); d.append(t); }
+    else for (const p of q.d) { const l = make('div', 'decl' + (p.bad ? ' bad' : p.off ? ' off' : '')); l.append(make('span', p.bad ? '' : 'name', p.n), ': ', make('span', '', p.v + (p.i ? ' !important' : '')), ';'); d.append(l); } d.append('}'); out.append(d);
+  }
+  to.replaceChildren(out); to.scrollTop = at;
+};
+
+// ---- The console ----
+const SIGN = { error: '✕', warn: '!', asked: '›', answer: '‹' }; let lines = [], due = false, lastLine = null;
+const write = (level, text, node = 0) => { lines.push([level, text, node]); if (lines.length > 1000) lines.splice(0, lines.length - 1000); if (!due) { due = true; requestAnimationFrame(flush); } };
+const flush = () => {
+  due = false; const box = $('log'), low = box.scrollTop + box.clientHeight > box.scrollHeight - 30;
+  for (const [level, text, node] of lines.splice(0)) {
+    if (lastLine && lastLine.text === text && lastLine.level === level && !/^a/.test(level)) { lastLine.n++; let c = lastLine.e.querySelector('.count'); if (!c) lastLine.e.prepend(c = make('span', 'count')); c.textContent = `×${lastLine.n}`; continue; }
+    const e = make('div', 'line ' + level.replace(/[^a-z ]/g, ''), text); e.dataset.sign = SIGN[level.split(' ')[0]] || ''; if (node) { e.classList.add('node'); e.onclick = () => { turn('elements'); reveal(node); }; } box.append(e); lastLine = { text, level, e, n: 1 };
+  }
+  while (box.childElementCount > 1000) box.firstChild.remove(); if (low) box.scrollTop = 1e9;
+};
+$('clear').onclick = () => { $('log').textContent = ''; lastLine = null; };
+const past = []; let back = 0; const code = $('code'), fitCode = () => { code.style.height = Math.min(code.value.split('\n').length, 12) * 19 + 'px'; };
+code.oninput = fitCode;
+code.onkeydown = async e => {
+  const go = by => { const i = back + by; if (i < 0 || i > past.length) return; back = i; code.value = i ? past[past.length - i] : ''; fitCode(); e.preventDefault(); };
+  if (e.key === 'ArrowUp' && !code.value.slice(0, code.selectionStart).includes('\n')) return go(1); if (e.key === 'ArrowDown' && !code.value.slice(code.selectionEnd).includes('\n')) return go(-1);
+  if (e.ctrlKey && e.key.toLowerCase() === 'l') { e.preventDefault(); return $('clear').onclick(); }
+  if (e.key !== 'Enter' || e.shiftKey) return; e.preventDefault(); const text = code.value; if (!text.trim()) return; code.value = ''; fitCode(); back = 0; if (past.at(-1) !== text) past.push(text);
+  write('asked', text); const r = await ask('run', { code: text }).catch(x => ({ text: x.message, kind: 'error' })); if (r) write(r.kind === 'error' ? 'error' : `answer ${r.kind}`, String(r.text), r.node);
+};
+
+// ---- The network ----
+let seen = 0, clock = 0;
+const size = n => n < 1000 ? `${n} B` : n < 1e6 ? `${(n / 1000).toFixed(1)} kB` : `${(n / 1e6).toFixed(1)} MB`, KINDS = { xmlhttprequest: 'xhr', link: 'stílus', css: 'stílusból', img: 'kép', script: 'szkript', fetch: 'fetch', font: 'betű' };
+const loads = async () => {
+  clearTimeout(clock); const from = seen, r = await quiet(ask('loads', { from })); if (r && from === seen) {
+    seen = from + r.list.length; const out = document.createDocumentFragment();
+    for (const [url, kind, start, end, status, bytes, method, head] of r.list) { if (/^(data|blob):/.test(url)) continue; const tr = make('tr', status === 0 || status >= 400 ? 'failed' : ''), name = make('td', '', url.replace(/^https?:\/\//, '').slice(0, 160)); name.title = url; tr.append(name, make('td', '', method), make('td', '', status || 'hiba'), make('td', '', KINDS[kind] || kind), make('td', 'num', size(bytes || 0)), make('td', 'num', `${Math.round(end - start)} ms`), make('td', 'num', `${(start / 1000).toFixed(2)} s`)); tr.onclick = () => { let t = `${method} ${url}\n`; if (head) for (let i = 0; i + 1 < head.length; i += 2) t += `\n${head[i]}: ${head[i + 1]}`; else t += '\nA fejlécek csak az olyan kérésekhez látszanak, amelyeket szkript küldött, amíg a vizsgáló nyitva volt.'; $('head').textContent = t; }; out.append(tr); }
+    $('loads').append(out);
+  }
+  if (shown === 'net') clock = setTimeout(loads, 700);
+};
+
+// ---- What the page keeps ----
+const keep = async () => {
+  const r = await quiet(ask('store')); if (!r) return; const out = document.createDocumentFragment();
+  for (const [where, title] of [['local', 'localStorage'], ['session', 'sessionStorage'], ['cookies', 'Sütik, amelyeket a szkriptek is látnak']]) {
+    out.append(make('h3', '', title)); const t = make('table', 'code'); if (!r[where].length) out.append(make('div', 'none', 'üres'));
+    for (const [k, v] of r[where]) { const tr = make('tr'), value = make('td', '', v), last = make('td'), x = make('button', '', '✕'); value.ondblclick = () => { const i = make('input', 'code'); i.value = v; i.style.width = '100%'; i.onkeydown = e => { if (e.key === 'Enter') ask('keep', { where, name: k, value: i.value }).then(keep, tellError); if (e.key === 'Escape') keep(); }; value.replaceChildren(i); i.focus(); }; x.onclick = () => ask('keep', { where, name: k, value: null }).then(keep, tellError); last.append(x); tr.append(make('td', 'name', k), value, last); t.append(tr); } out.append(t);
+  }
+  $('kept').replaceChildren(out);
+};
+tools.say('!ready'); begin();
+</script>

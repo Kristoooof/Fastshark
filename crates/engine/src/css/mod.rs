@@ -16,6 +16,7 @@ pub mod syntax;
 pub mod timeline;
 pub mod values;
 pub mod words;
+pub mod written;
 
 #[cfg(test)]
 mod tests;

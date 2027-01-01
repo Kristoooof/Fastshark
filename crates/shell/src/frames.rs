@@ -830,6 +830,7 @@ impl Frames {
                     referrer: a.referrer,
                     history: 1.into(),
                     scripts: !a.limits.no_scripts,
+                    tools: false,
                     kept: Blob::default(),
                     around: Some(around),
                     opener: None,

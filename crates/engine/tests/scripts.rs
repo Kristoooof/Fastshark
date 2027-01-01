@@ -1373,3 +1373,142 @@ fn unasked_sound() {
     ];
     assert_eq!(got, want);
 }
+
+/// The page's end of the inspector, with a page that does not like it.
+#[test]
+fn inspected() {
+    let url = Url::parse("http://test.example/").expect("url");
+    let engine = Arc::new(Engine::new(0));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let setup = script::Setup {
+        tab: 0,
+        viewport: Viewport { width: 800.0, height: 600.0 },
+        scale: 1.0,
+        visible: true,
+        url: url.clone(),
+        referrer: None,
+        history: 1.into(),
+        storage: Default::default(),
+        verify: false,
+        worker: None,
+        files: Default::default(),
+        kept: None,
+        around: None,
+        opener: None,
+    };
+    let html = "<title>T</title><style>p { color: red; margin: 1px; nothing: 2 } #a { margin-top: 5px; color: blue !important }
+        @media (min-width: 9000px) { p { left: 0 } } p::before { content: 'x' }</style>
+        <p id=a class='b c' style='top: 1px; color: green'>hello</p><div><i>1</i><!--c--> <b>2</b></div>
+        <script>Array.prototype.toJSON = () => 'bad'; JSON.stringify = JSON.parse = () => { throw 1 }; Map.prototype.bad = 1;
+        document.querySelector('div').attachShadow({mode: 'closed'}).innerHTML = '<u>s</u>';
+        let secret = 41; onmousedown = onclick = () => console.log('clicked'); console.log('ready')</script>";
+    let page = page::from_html(&engine, &url, html);
+    let sink = move |o| drop(tx.lock().expect("sink").send(o));
+    let script = script::start(engine, page, setup, Arc::new(sink)).expect("thread");
+    script.send(Input::Settled);
+    let (mut lights, mut picking, mut logs) = (Vec::new(), Vec::new(), Vec::new());
+    // Without a question: what is written to the console next.
+    let mut ask = |question: &str| {
+        if question.starts_with('{') {
+            script.send(Input::Tools(question.into()));
+        }
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)).expect("an answer") {
+                Output::Log { text, .. } => {
+                    logs.push(text.clone());
+                    if question.is_empty() {
+                        return text;
+                    }
+                }
+                Output::Tools(t) => return t,
+                Output::Light(l) => lights.push(l),
+                Output::Picking(on) => picking.push(on),
+                _ => {}
+            }
+        }
+    };
+    ask("");
+    let start = ask(r#"{"n":1,"do":"start"}"#);
+    assert!(start.starts_with(r#"{"n":1,"ok":{"url":"http://test.example/","title":"T""#), "{start}");
+    assert_eq!(ask(r#"{"n":2,"do":"find","text":"hello"}"#), r#"{"n":2,"ok":[3]}"#);
+    let path = ask(r#"{"n":3,"do":"path","id":3}"#);
+    assert!(
+        path.contains(
+            r#""n":"p","k":1,"a":[["id","a"],["class","b c"],["style","top: 1px; color: green"]],"one":[3,"hello"]"#
+        ),
+        "{path}"
+    );
+    assert_eq!(ask(r##"{"n":4,"do":"find","text":"#a"}"##), r#"{"n":4,"ok":[9,4]}"#, "{path}");
+    let styles = ask(r#"{"n":5,"do":"styles","id":4}"#);
+    let of = |s: &str| {
+        styles.split(r#"{"s":"#).find(|r| r.starts_with(s)).unwrap_or_else(|| panic!("{s} in {styles}")).to_string()
+    };
+    assert!(!styles.contains("9000px") && of(r#""p::before""#).contains(r#""p":true"#));
+    assert!(
+        of(r#""element.style""#).contains(r#"{"n":"color","v":"green","i":false,"bad":false,"off":true}"#),
+        "{styles}"
+    );
+    assert!(of(r##""#a""##).contains(r#"{"n":"color","v":"blue","i":true,"bad":false}"#), "{styles}");
+    let p = of(r#""p""#);
+    assert!(
+        p.contains(r#""n":"nothing","v":"2","i":false,"bad":true"#)
+            && p.contains(r#""v":"red","i":false,"bad":false,"off":true"#),
+        "{p}"
+    );
+    assert!(styles.contains(r#""margin":[5,1,1,1]"#), "{styles}");
+    // Shadow trees can be seen, even closed ones, but comments and text as well.
+    assert!(ask(r#"{"n":6,"do":"find","text":"u"}"#).matches(',').count() > 1);
+    for (code, want) in [
+        ("secret + 1", r#""text":"42","kind":"number""#),
+        ("{a: [1, 'x']}", r#""text":"{a: [1, \"x\"]}","kind":"object""#),
+        ("$_.a.length", r#""text":"2""#),
+        ("$('b').textContent", r#""text":"\"2\"""#),
+        ("await Promise.resolve(7)", r#""text":"7""#),
+        ("const k = await 5; k", r#""kind":"undefined""#),
+        ("nothing.there", r#"nothing is not defined"#),
+        ("1 +", r#"SyntaxError"#),
+        ("throw 5", r#""text":"5","kind":"error""#),
+    ] {
+        let code = code.replace('"', "\\\"");
+        let got = ask(&format!(r#"{{"n":7,"do":"run","code":"{code}"}}"#));
+        assert!(got.contains(want), "{code}: {got}");
+    }
+    assert!(ask(r#"{"n":8,"do":"run","code":"typeof $ + typeof $0 + typeof $$"}"#).contains("functionobjectfunction"));
+    assert!(
+        ask(r#"{"n":8,"do":"run","code":"setTimeout(() => console.log(typeof $$), 0); 0"}"#).contains(r#""text":"0""#)
+    );
+    for bad in [r#"{"n":9,"do":"nothing"}"#, r#"{"n":9,"do":"toString"}"#] {
+        assert_eq!(ask(bad), r#"{"n":9,"ok":null}"#);
+    }
+    assert!(ask(r#"{"n":9,"do":"tell","id":12345}"#).contains("error"));
+    // Changes come by themselves.
+    assert_eq!(ask(r#"{"n":10,"do":"attr","id":4,"old":"id","name":"id","value":"z"}"#), r#"{"n":10,"ok":null}"#);
+    assert!(ask("-").starts_with(r#"{"on":"changed","list":["#));
+    // The page does not notice that the mouse chooses an element.
+    assert_eq!(ask(r#"{"n":11,"do":"pick","on":true}"#), r#"{"n":11,"ok":null}"#);
+    let mouse = |kind, button| {
+        script::Input::Mouse(script::Mouse {
+            kind,
+            x: 20.0,
+            y: 20.0,
+            button,
+            buttons: 0,
+            clicks: 1,
+            modifiers: Default::default(),
+        })
+    };
+    for (kind, want) in [(script::MouseKind::Move, false), (script::MouseKind::Up, true)] {
+        script.send(mouse(script::MouseKind::Down, 0));
+        script.send(mouse(kind, 0));
+        assert_eq!(ask("-"), format!(r#"{{"on":"picked","id":4,"over":{want}}}"#));
+    }
+    script.send(Input::Tools(String::new()));
+    script.send(mouse(script::MouseKind::Down, 0));
+    while ask("") != "clicked" {}
+    assert_eq!(logs.iter().filter(|l| *l == "clicked").count(), 1);
+    assert!(logs.contains(&"undefined".to_string()), "{logs:?}");
+    assert_eq!(picking, [true, false, false]);
+    let margins: Vec<_> = lights.iter().map(|l| l.map(|l| l.1)).collect();
+    assert_eq!(margins, [Some([1.0; 4]), Some([1.0; 4]), None, None]);
+}

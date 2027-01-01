@@ -23,7 +23,7 @@ use fastshark_engine::flat::outward;
 use fastshark_engine::frame::{Shot, Shown, Surface};
 use fastshark_engine::gl;
 use fastshark_engine::layout::changes::{difference, place_of, scrolled};
-use fastshark_engine::layout::{Scrolls, image_source, left_of};
+use fastshark_engine::layout::{Area, Scrolls, image_source, left_of};
 use fastshark_engine::media::file::Piece;
 use fastshark_engine::media::sound::{Device, Frame, Mixer, Speaker};
 use fastshark_engine::media::{Codec, draw, hard, player};
@@ -43,12 +43,15 @@ use fastshark_engine::state::{self, Control};
 use fastshark_engine::text::FontContext;
 use fastshark_engine::waiting;
 use fastshark_engine::{Engine, Error, Navigation, Page, STACK_SIZE, State, Url, View, Viewport, page, services};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+
+/// A box, where it came from, and when it shall come to rest.
+type Resting = (NodeId, Option<(f32, f32)>, Instant);
 
 const SELECTION: Color = Color(0x552F_8FD8);
 const MATCH: Color = Color(0x88FF_8C1A);
@@ -664,7 +667,14 @@ struct Tab {
     glide: Option<Glide>,
     /// The user has scrolled this, which has to come to rest somewhere.
     /// With where it came from, if it should go on in that direction.
-    rest_due: Option<(NodeId, Option<(f32, f32)>, Instant)>,
+    rest_due: Option<Resting>,
+    /// What scripts have written to the console last, for the inspector.
+    said: VecDeque<(String, String)>,
+    /// The inspector is open, the mouse chooses an element for it, and it
+    /// wants to show this one, with these margins.
+    inspected: bool,
+    picking: bool,
+    light: Option<(NodeId, [f32; 4])>,
     /// What the wheel is doing, where pages are turned.
     turn: Option<Turn>,
     session: Session,
@@ -1202,7 +1212,7 @@ impl Site {
         freeze::to_state(&o.kept, Arc::make_mut(&mut t.session.state), &page.doc);
         // The scripts of the page before end here.
         self.drop_tab(id);
-        if o.scripts && script::is_needed(&page) {
+        if o.scripts && (o.tools || script::is_needed(&page)) {
             let (client, events) = (self.client.clone(), Mutex::new(self.events.clone()));
             let sink = move |output| {
                 let events = events.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1357,6 +1367,9 @@ impl Site {
             TabInput::Wheel { n, x, y, .. } => (n, MouseKind::Move, x, y),
             _ => return None,
         };
+        if t.picking {
+            return None;
+        }
         t.ensure_view(&self.engine);
         let hit = match &t.held {
             Some((s, at)) => Some((s.clone(), (x - at.0, y - at.1))),
@@ -1587,6 +1600,18 @@ impl Site {
             }
             TabInput::Fullscreen(on) => t.tell(Input::Fullscreen(on)),
             TabInput::Small(s) => t.tell(Input::Small(s)),
+            TabInput::Tools(text) => {
+                if !std::mem::replace(&mut t.inspected, !text.is_empty()) {
+                    // What was written before counts as well.
+                    for (level, text) in t.said.clone() {
+                        self.event(id, t, TabEvent::Log { level, text });
+                    }
+                }
+                if text.is_empty() {
+                    (t.picking, t.light, t.dirty) = (false, None, true);
+                }
+                t.tell(Input::Tools(text));
+            }
             TabInput::FrameClear(number, on) => t.tell(Input::FrameClear(number, on)),
             TabInput::FrameFull(number, on) => t.tell(Input::FrameFull(number, on)),
             TabInput::Framed(number, load, news) => t.tell(Input::Framed(
@@ -1848,7 +1873,17 @@ impl Site {
                 }
                 None
             }
-            Output::Log { level, text } => self.console.then_some(TabEvent::Log { level, text }),
+            Output::Log { level, text } => t.note(level, text, self.console),
+            // The inspector itself speaks first.
+            Output::Tools(text) => (t.inspected || t.url.scheme() == "fastshark").then_some(TabEvent::Tools(text)),
+            Output::Light(l) => {
+                (t.light, t.dirty) = (l, true);
+                None
+            }
+            Output::Picking(on) => {
+                t.picking = on;
+                None
+            }
             // Only pages that a script opened may be closed by one; there are none.
             Output::Close => (!inner).then_some(TabEvent::Shut(0)),
             Output::Popup { number, from, to, name } => Some(TabEvent::Popup { number, from, to, name }),
@@ -2067,6 +2102,10 @@ impl Tab {
             selection: None,
             pads: false,
             caret: None,
+            said: VecDeque::new(),
+            inspected: false,
+            picking: false,
+            light: None,
             find: None,
             found: 0,
             mouse: None,
@@ -2696,11 +2735,68 @@ impl Tab {
         paint::draw_marks(&mut canvas, &marks, (0, 0), self.scale);
     }
 
+    /// A message for the console. The last ones are kept.
+    fn note(&mut self, level: String, text: String, asked: bool) -> Option<TabEvent> {
+        let cut = |s: &str, n: usize| match s.char_indices().nth(n) {
+            Some((i, _)) => format!("{}…", &s[..i]),
+            None => s.to_string(),
+        };
+        if self.said.len() >= 200 {
+            self.said.pop_front();
+        }
+        self.said.push_back((cut(&level, 10), cut(&text, 1000)));
+        let text = if asked { text } else { cut(&text, 20_000) };
+        (asked || self.inspected).then_some(TabEvent::Log { level, text })
+    }
+
+    /// Shows an element for the inspector: its contents, and around it the
+    /// padding, border and margin in other colours.
+    fn lit(&self, v: &View, n: NodeId, margins: [f32; 4]) -> Vec<Mark> {
+        let doc = &v.page.doc;
+        // Also out of shadow trees.
+        let up = |n: &NodeId| doc.parent(*n).or_else(|| doc.host(*n));
+        let mut around: Vec<NodeId> = std::iter::successors(up(&n), up).collect();
+        let own = v.layout.boxes_of(&[n], &around, self.scroll, &self.scrolls).remove(&n);
+        let a = own.or_else(|| {
+            // An element in a line may only consist of its contents.
+            let inside = doc.deep(n);
+            around.push(n);
+            let found = v.layout.boxes_of(&inside, &around, self.scroll, &self.scrolls);
+            let mut all = inside.iter().filter_map(|n| found.get(n));
+            let first = all.next()?;
+            let mut a = Area { borders: [0.0; 4], padding: [0.0; 4], ..first.clone() };
+            all.for_each(|b| a.join(b.rect));
+            Some(a)
+        });
+        let Some(a) = a else { return Vec::new() };
+        let [x0, y0, x1, y1] = a.rect;
+        let (b, p) = (a.borders, a.padding);
+        let out = |by: [f32; 4]| [x0 - by[3], y0 - by[0], x1 + by[1], y1 + by[2]];
+        let edge = [x0, y0, x1, y1];
+        let pad = out(b.map(|b| -b));
+        let inner = out(std::array::from_fn(|i| -b[i] - p[i]));
+        let mut marks = vec![(inner, Color(0x776F_A8DC))];
+        for (o, i, color) in [(out(margins), edge, 0x77F6_B26B), (edge, pad, 0x77FF_E599), (pad, inner, 0x7793_C47D)] {
+            let parts = [
+                [o[0], o[1], o[2], i[1]],
+                [o[0], i[3], o[2], o[3]],
+                [o[0], i[1], i[0], i[3]],
+                [i[2], i[1], o[2], i[3]],
+            ];
+            marks.extend(parts.map(|p| (p, Color(color))));
+        }
+        let marks = marks.into_iter().filter(|(r, _)| r[2] > r[0] && r[3] > r[1]);
+        marks.map(|([x0, y0, x1, y1], c)| ([x0, y0, x1 - x0, y1 - y0], c)).collect()
+    }
+
     /// Coloured areas over the text: what is selected or found.
     fn marks(&mut self, engine: &Engine) -> Vec<Mark> {
         let mut marks: Vec<Mark> = Vec::new();
         if let Some(([x, y, w, h], color)) = self.caret {
             marks.push(([x + left_of(&self.scrolls), y - self.scroll, w, h], color));
+        }
+        if let (Some((n, margins)), Some(v)) = (self.light, &self.view) {
+            marks.extend(self.lit(v, n, margins));
         }
         if self.selection.is_none() && self.find.is_none() {
             return marks;

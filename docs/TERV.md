@@ -931,6 +931,21 @@ A Chromiummal elemenként összevetve (név, hely, hibaüzenet), nem becsléssel
 - **Hátravan:** a háttérből küldött (push) értesítés: ehhez közvetítő kiszolgáló kell, a döntés a felhasználóé. `ariaNotify` (képernyőolvasó-kapcsolat nélkül
   értelmetlen), az oldalak közötti (`@view-transition`) váltás.
 
+### 23. Lapozás és vizsgáló (0.31.0)
+- **Lapozós oldalak** ✔ (YouTube Shorts; `layout/snap.rs`, `shell/glide.rs`: `Turn`): a `scroll-snap-stop: always` számít, tehát egy mozdulat egy lapot
+  visz, akármilyen gyors a görgő. A touchpad kifutása nem új mozdulat, egy újabb húzás igen. Korábban egy lépés visszacsúszott, sok lépés videókat ugrott át,
+  és a YouTube a köztes videókat is betöltötte.
+- **Vizsgáló** ✔ (F12, Ctrl+Shift+I, J, C, vagy jobb gomb: „Vizsgálat”): az oldal alatt, állítható magassággal.
+  - Elemek: a teljes fa (zárt árnyékfák is), élő változásokkal; kettős kattintásra átírható szöveg és tulajdonság, törlés, keresés szövegre vagy
+    szelektorra, kiválasztás egérrel, kiemelés az oldalon.
+  - Stílusok: az elemre illő szabályok az eredeti szövegükkel és erősségük sorrendjében (`css/written.rs`; a YouTube 3,8 MB-os stíluslapjában 43 ms),
+    áthúzva az, ami nem érvényesül vagy ismeretlen; az elem saját stílusa szerkeszthető; számított értékek, méretek.
+  - Konzol: üzenetek (a megnyitás előttiek is), parancsok `await`, `$0`, `$_`, `$()`, `$$()` segítségével. Hálózat: cím, mód, állapot, méret, idő; a szkriptek
+    kéréseinek fejlécei. Tárolás: `localStorage`, `sessionStorage`, sütik.
+  - Felépítés: a felület egy saját lap (`fastshark://tools`, `tools.html`) a maga folyamatában; a vizsgált oldal folyamatában csak a megnyitás után töltődik be a
+    válaszoló rész (`script/tools.js`). A kettő között szöveg megy át a böngészőn (`app/tools.rs`), amelyből a felület semmit nem futtat.
+  - Hátravan: töréspontok és lépésenkénti futtatás, a keretek (`iframe`) belseje, a szabályok szerkesztése, teljesítménymérés, válaszok tartalma.
+
 ### 18. A maradék CSS – 14 kész a 16-ból (0.22.0)
 A három nagy böngésző közös tulajdonságaiból 16 volt ismeretlen. Csak az számít ismertnek, ami tényleg látszik.
 - **Szövegek** ✔: `font-size-adjust`, `text-box` (`-trim`, `-edge`), `text-decoration-inset`, `text-autospace`, `text-combine-upright`, `ruby-align`,

@@ -407,7 +407,10 @@ const LOADED = []; let lastLoad = 0, mostLoads = 250;
 const PerformanceServerTiming = sealed('PerformanceServerTiming', 'name duration description'); Object.assign(PerformanceServerTiming.prototype, { toJSON() { return picked(this, 'name duration description'); } });
 // What a server says about its own work: `name;dur=1.5;desc="…", name…`.
 const serverTimes = text => Object.freeze(text ? (text.match(/(?:"(?:[^"\\]|\\.)*"|[^,"])+/g) || []).map(t => { const [name, ...rest] = (t.match(/(?:"(?:[^"\\]|\\.)*"|[^;"])+/g) || []).map(trimmed), of = {}; for (const r of rest) { const at = r.indexOf('='), k = trimmed(at < 0 ? r : r.slice(0, at)).toLowerCase(), v = at < 0 ? '' : trimmed(r.slice(at + 1)); if (!(k in of)) of[k] = v[0] === '"' ? v.slice(1, -1).replace(/\\(.)/g, '$1') : v; } return new PerformanceServerTiming(S, { name, duration: parseFloat(of.dur) || 0, description: of.desc || '' }); }).filter(t => t.name) : []);
-const addLoad = (name, initiatorType, start, first, end, status, encoded, decoded, told = '') => {
+// The same for the inspector, which may know everything.
+const SEEN = []; let inspected = false;
+const addLoad = (name, initiatorType, start, first, end, status, encoded, decoded, told = '', method = 'GET', head = null) => {
+  if (SEEN.length < 250 || inspected && SEEN.length < 5000) SEEN.push([name, initiatorType, start, end, status, encoded, method, inspected && head ? [...head] : null]);
   if (!/^https?:/.test(name)) return; const own = ($.url(name) || [])[1] === ($.url($.address()) || [])[1], times = own ? start : 0;
   const e = new PerformanceResourceTiming(S, {
     name, entryType: 'resource', startTime: start, duration: end - start, initiatorType, nextHopProtocol: own ? protocolOf(name) : '', deliveryType: '', firstInterimResponseStart: 0, finalResponseHeadersStart: times, workerStart: 0, redirectStart: 0, redirectEnd: 0, fetchStart: start, domainLookupStart: times, domainLookupEnd: times, connectStart: times, connectEnd: times,
@@ -1390,6 +1393,8 @@ class CSSStyleSheet extends StyleSheet {
     if (partsOrigin(o.href) !== location.origin && !/^data:/i.test(o.href)) throw new DOMException("Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules", 'SecurityError');
     const [error, status, , , , , , data] = $.requestNow(o.href, 'GET', [], null, 'same-origin', true, false, false); return o.text = error !== null || status >= 400 ? '' : $.decode(data, 'utf-8', false, true);
   }
+  // For the inspector; null if it has to be looked up elsewhere.
+  static textOf(s) { const o = s[SHEET]; return o.list && (o.told || o.made) ? CSSStyleSheet.whole(s).join('\n') : o.text !== null ? o.text : o.href ? null : CSSStyleSheet.whole(s).join('\n'); }
   static told(s) { const o = s[SHEET]; if (o.made) { if (o.number) $.makeSheet(o.number, CSSStyleSheet.whole(s).join('\n')); } else if (o.node && o.node[CACHE] && o.node[CACHE].sheet === s) $.sheetText(o.node, CSSStyleSheet.whole(s)); }
   static changed(s) { if (s[SHEET].rule) return; CSSStyleSheet.told(s); }
   static number(s) { if (!(s instanceof CSSStyleSheet)) throw new TypeError("Failed to convert value to 'CSSStyleSheet'."); const o = s[SHEET]; if (!o.made) throw new DOMException("Can't adopt non-constructed stylesheets.", 'NotAllowedError'); if (!o.number) { o.number = ++sheetCount; $.makeSheet(o.number, CSSStyleSheet.whole(s).join('\n')); } return o.number; }
@@ -3669,14 +3674,14 @@ const fetch = async (input, o) => {
   let b = r[BODY]; if (b !== null && !(b instanceof Uint8Array)) b = await consume(r, Request, x => x); if (s.aborted) throw s.reason;
   return new Promise((ok, no) => {
     let a = null; const start = now(), told = { first: 0, status: 0, size: 0, encoded: 0 };
-    const over = () => { s.removeEventListener('abort', stop); addLoad(f.url, 'fetch', start, told.first, now(), told.status, told.encoded || told.size, told.size, told.timing); };
+    const over = () => { s.removeEventListener('abort', stop); addLoad(f.url, 'fetch', start, told.first, now(), told.status, told.encoded || told.size, told.size, told.timing, f.method, told.head); };
     const id = $.request(f.url, f.method, Headers.all(f.headers).flat(), b, f.credentials, f.mode === 'cors', false, f.mode === 'same-origin' || f.mode === 'navigate', (kind, status, text, url, redirected, headers, how) => {
       if (kind === 'data') { told.size += status.byteLength; a.data(status); }
       else if (kind === 'end') { over(); if (a) a.end(); }
       else if (kind === 'error') { over(); const e = new TypeError(a ? 'network error' : 'Failed to fetch'); if (!a) $.log('error', `${f.url}: ${status}`); if (a) a.fail(e); else no(e); }
       else {
         const h = new Headers(); for (let i = 0; i < headers.length; i += 2) h.append(headers[i], headers[i + 1]);
-        told.first = now(); told.status = status; told.encoded = +h.get('content-length') || 0; told.timing = h.get('server-timing') || '';
+        told.first = now(); told.status = status; told.encoded = +h.get('content-length') || 0; if (inspected) told.head = headers; told.timing = h.get('server-timing') || '';
         const seen = how === 'basic' || how === 'cors', none = !seen || f.method === 'HEAD' || NULL_STATUS.includes(status); a = new Arriving(id);
         const x = newResponse({ status, statusText: how === 'opaque' ? '' : text, headers: h, url: how === 'opaque' ? '' : url, redirected: seen && redirected, type: how }, none ? null : a, 'immutable');
         if (!f.integrity || !seen) ok(x); else Arriving.whole(a).then(b => { if (!proven(f.integrity, b)) throw new TypeError('Failed to fetch: the content does not match its integrity'); if (!none) x[BODY] = b; ok(x); }).catch(no);
@@ -3743,7 +3748,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     // Every part as it arrives.
     let parts = [], n = 0, total = 0, told = 0;
     const join = () => { const a = this.#answer; if (parts.length) { a.data = joinBytes([a.data, ...parts.splice(0)]); a.words = undefined; } };
-    this.#began = $.now(); let first = 0; const start = this.#began, name = this.#r.url, over = () => { const a = this.#answer; addLoad(name, 'xmlhttprequest', start, first, now(), a.status, +this.getResponseHeader('content-length') || n, n, this.getResponseHeader('server-timing')); };
+    this.#began = $.now(); let first = 0; const start = this.#began, name = this.#r.url, over = () => { const a = this.#answer; addLoad(name, 'xmlhttprequest', start, first, now(), a.status, +this.getResponseHeader('content-length') || n, n, this.getResponseHeader('server-timing'), this.#r.method, a.headers); };
     this.#id = $.request(...args, (kind, a, text, url, redirected, headers) => {
       const id = this.#id, going = () => this.#id === id && id !== 0;
       if (kind === 'head') {
@@ -4074,8 +4079,9 @@ expose(Crypto);
 
 const counts = {}, timers = {};
 let indent = '';
+const quotedText = JSON.stringify;
 const inspect = (v, depth = 0, seen = []) => {
-  if (typeof v === 'string') return depth ? JSON.stringify(v) : v;
+  if (typeof v === 'string') return depth ? quotedText(v) : v;
   if (typeof v === 'function') return depth ? `ƒ ${v.name}` : String(v);
   if (typeof v !== 'object' || v === null) return typeof v === 'bigint' ? v + 'n' : Object.is(v, -0) ? '-0' : String(v);
   if (v instanceof Error) return String(v.stack || v);
@@ -4090,7 +4096,7 @@ const inspect = (v, depth = 0, seen = []) => {
     if (v instanceof Map) return `Map(${v.size}) {` + [...v].slice(0, 50).map(([k, x]) => `${inner(k)} => ${inner(x)}`).join(', ') + '}';
     if (v instanceof Set) return `Set(${v.size}) {` + [...v].slice(0, 50).map(inner).join(', ') + '}';
     const name = v.constructor && v.constructor !== Object ? v.constructor.name + ' ' : '';
-    return name + '{' + Object.keys(v).slice(0, 50).map(k => `${/^[\w$]+$/.test(k) ? k : JSON.stringify(k)}: ${inner(v[k])}`).join(', ') + '}';
+    return name + '{' + Object.keys(v).slice(0, 50).map(k => `${/^[\w$]+$/.test(k) ? k : quotedText(k)}: ${inner(v[k])}`).join(', ') + '}';
   } catch { return Object.prototype.toString.call(v); }
 };
 const format = a => {
@@ -6431,6 +6437,12 @@ const hearingKit = () => {
   const all = { SpeechGrammar, SpeechGrammarList, SpeechRecognition, SpeechRecognitionEvent, SpeechRecognitionErrorEvent }; for (const k in all) tagged(all[k]); for (const k in all) all['webkit' + (k === 'SpeechRecognitionErrorEvent' ? 'SpeechRecognitionError' : k)] = all[k]; return all;
 };
 const views = $.worker ? Object.assign(() => {}, { used: () => false }) : onDemand(() => $.viewKit()({ $, S, doc, need, sealed, getters, hidden, marked, inner: r => { (r[CACHE] || (r[CACHE] = {})).mode = 'closed'; } }), ['ViewTransition', 'ViewTransitionTypeSet']);
+// The inspector: of a page this answers, in its own window this is how it asks.
+if (!$.worker) { const { parse } = JSON, quote = JSON.stringify, later = setTimeout; let end = null;
+  const isWindow = $.address().startsWith('fastshark://tools'), tools = isWindow ? { say: t => $.toolSay(String(t)), heard: null } : null; if (tools) hidden(window, 'tools', tools);
+  const loads = () => { freshLoads(); return SEEN; }, listen = on => { inspected = on; if (!on) SEEN.length = Math.min(SEEN.length, 250); };
+  $.tools = text => { if (tools) { if (typeof tools.heard === 'function') tools.heard(text); return; } if (!text) { if (end) end.end(); end = null; return; } if (!end) end = $.toolKit()({ $, S, doc, parse, quote, sheetsIn, sheetText: CSSStyleSheet.textOf, styleOf: getComputedStyle, inspect, MutationObserver, later, loads, listen }); end.heard(text); };
+}
 // The parts of a page that turns into another one, which are elements here.
 const viewPart = (e, pseudo) => pseudo && views.used() && e === doc.documentElement && String(pseudo).startsWith('::view-transition') ? views('find')(String(pseudo)) : null;
 if (!$.worker) onDemand(hearingKit, ['SpeechGrammar', 'SpeechGrammarList', 'SpeechRecognition', 'SpeechRecognitionEvent', 'SpeechRecognitionErrorEvent', 'webkitSpeechGrammar', 'webkitSpeechGrammarList', 'webkitSpeechRecognition', 'webkitSpeechRecognitionEvent', 'webkitSpeechRecognitionError']);

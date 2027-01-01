@@ -2660,6 +2660,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
     vm.methods(o, super::timed::NATIVES);
     vm.methods(o, super::views::NATIVES);
     vm.methods(o, super::notes::NATIVES);
+    vm.methods(o, super::tools::NATIVES);
     vm.methods(o, super::grab::NATIVES);
     vm.methods(o, super::codecs::NATIVES);
     vm.methods(o, super::motion::NATIVES);

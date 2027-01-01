@@ -696,6 +696,14 @@ fn build(
     }
 }
 
+impl Page {
+    /// The text of a sheet that the page has loaded.
+    pub fn sheet_text(&self, engine: &Engine, url: &Url) -> Option<String> {
+        let r = engine.get(&subresource(url, Kind::Style, &self.url, &self.site)).ok()?;
+        (r.status < 400).then(|| decode(&r.body, &r.content_type).0)
+    }
+}
+
 fn subresource<'a>(url: &'a Url, kind: Kind, page: &'a Url, site: &'a Site) -> Request<'a> {
     Request {
         url,

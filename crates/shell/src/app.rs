@@ -1,5 +1,7 @@
 //! The window: events in, pixels out. Sleeps whenever nothing happens.
 
+pub mod tools;
+
 use crate::chrome::{self, Chrome, Hit, Overlays};
 use crate::frames::{self, Drawn, Frames, Wanted};
 use crate::freeze::{self, Still};
@@ -102,6 +104,8 @@ type SmallWish = (Arc<Site>, (u64, u64), u64, (u32, u32));
 type Surface = softbuffer::Surface<OwnedDisplayHandle, Arc<Window>>;
 
 struct App {
+    /// The inspector, if it is open.
+    tools: Option<tools::Tools>,
     engine: Arc<Engine>,
     sites: Arc<Sites>,
     screen: Screen,
@@ -300,6 +304,7 @@ pub fn run(
         resting: None,
         tip: None,
         failure: None,
+        tools: None,
     };
     if urls.is_empty() && app.profile.prefs().restores && app.profile.has_before() {
         app.restore();
@@ -347,6 +352,7 @@ impl App {
             height: size.height as i32,
             scale: w.scale_factor() as f32,
             full: self.full.is_some(),
+            below: self.tools_height(size.height as f32, w.scale_factor() as f32, chrome::HEIGHT),
         })
     }
 
@@ -470,6 +476,9 @@ impl App {
             s.send(ToSite::Close { tab: tab.id });
         }
         self.sites.forget_tab(tab.id);
+        if self.tools.as_ref().is_some_and(|t| t.of == tab.id) {
+            self.close_tools();
+        }
         self.unshare(tab.id);
         let by = self.frames.ended(tab.id);
         if let Some(u) = tab.url().filter(|u| u.as_str() != internal::START) {
@@ -605,6 +614,9 @@ impl App {
 
     /// Hands the document to the process that makes a page of it.
     fn arrived(&mut self, id: u64, load: u64, document: Arrived, site: Result<Arc<Site>, String>) {
+        if id == tools::TAB {
+            return self.tools_arrived(load, document, site);
+        }
         let Some(index) = self.waiting_tab(id, load) else { return };
         let (viewport, scale) = (self.viewport(), self.page_scale());
         let visible = index == self.active || self.is_shared(id);
@@ -642,6 +654,7 @@ impl App {
             referrer: entry.to.referrer.clone(),
             history: tab.past(&document.url),
             scripts: true,
+            tools: self.tools.as_ref().is_some_and(|t| t.of == id),
             kept,
             around: None,
             opener: self.frames.opener(id, &document.url, document.apart),
@@ -691,6 +704,7 @@ impl App {
         let visited = entry.to.url.clone();
         tab.is_here(doc);
         self.note_visit(&visited);
+        self.tools_follow(id);
         if index == self.active {
             (self.pressed, self.since) = (false, Instant::now());
             if !self.address.focused || !start {
@@ -735,11 +749,15 @@ impl App {
             }
         }
         self.frames.gone(site);
+        self.tools_gone(site);
         self.look_again();
     }
 
     fn message(&mut self, site: u64, m: ToBrowser) {
         match m {
+            m @ (ToBrowser::Frame { tab: tools::TAB, .. }
+            | ToBrowser::Look { tab: tools::TAB, .. }
+            | ToBrowser::Event { tab: tools::TAB, .. }) => self.tools_message(site, m),
             ToBrowser::Frame { tab: frames::SMALL, buffer, half, .. } => {
                 self.small.iter_mut().for_each(|s| s.frame(site, buffer, half));
             }
@@ -1106,6 +1124,14 @@ impl App {
                 }
             }
             TabEvent::Loaded => tab.complete = true,
+            TabEvent::Log { level, text } => {
+                let id = tab.id;
+                self.tools_logged(id, &level, &text);
+            }
+            TabEvent::Tools(text) => {
+                let id = tab.id;
+                self.tell_tools_of(id, || text);
+            }
             TabEvent::Awake(on) => tab.awake = on,
             TabEvent::Frozen(f) => self.pack(index, f),
             TabEvent::Fullscreen(true) => {
@@ -1283,6 +1309,12 @@ impl App {
     fn look(&self) -> &Look {
         let t = &self.tabs[self.active];
         self.frames.look(t.id).unwrap_or(&t.look)
+    }
+
+    /// The one that the mouse is over.
+    fn look_at(&self, hit: Hit) -> &Look {
+        let tools = self.tools.as_ref().filter(|_| hit == Hit::Tools);
+        tools.map_or_else(|| self.look(), |t| &t.look)
     }
 
     /// The user does something with the page.
@@ -1526,6 +1558,12 @@ impl App {
         if std::mem::take(&mut self.pressed) {
             self.page_mouse(MouseKind::Up, 0);
         }
+        if let Some(t) = &mut self.tools {
+            t.dragging = false;
+            if std::mem::take(&mut t.pressed) {
+                self.tools_mouse(MouseKind::Up, 0);
+            }
+        }
     }
 
     fn find_step(&mut self, step: i32) {
@@ -1585,7 +1623,8 @@ impl App {
         };
         let shape = match hit {
             Hit::Address | Hit::FindField => CursorIcon::Text,
-            Hit::Page => match self.look().cursor {
+            Hit::ToolsEdge => CursorIcon::RowResize,
+            Hit::Page | Hit::Tools => match self.look_at(hit).cursor {
                 // Nothing at all would confuse more than it helps.
                 Cursor::Arrow | Cursor::None => CursorIcon::Default,
                 Cursor::Hand => CursorIcon::Pointer,
@@ -1793,6 +1832,7 @@ impl App {
             return Ok(()); // minimized
         };
         self.fit(&chrome);
+        self.fit_tools();
         let scroll = self.scroll_state();
         let t = &self.tabs[self.active];
         let shown = self.screen.of(t.id, t.document).is_some();
@@ -1896,6 +1936,8 @@ impl App {
         });
         let state = chrome::State { dialog: asked.or(stuck), ..state };
         let changed = std::mem::take(&mut self.changed);
+        let tools_new = self.tools.as_mut().is_some_and(|t| std::mem::take(&mut t.is_new));
+        let tools = self.tools.as_ref().filter(|_| chrome.below > 0);
         // The system also asks when a part of the window has been covered.
         let whole = self.whole.replace(false) | !self.asked.replace(false);
         let Some((window, surface)) = &mut self.window else { return Ok(()) };
@@ -1928,6 +1970,9 @@ impl App {
                 parts.push(Rect { y0: area.y1 - chrome.bar_width((0.0, 2.0, 0.0)), ..area });
             }
             parts.extend(changed.iter().map(|p| p.moved(area.x0, area.y0).intersect(area)));
+            if tools_new {
+                parts.push(chrome.tools_area());
+            }
             parts.retain(|p| !p.is_empty());
         }
         if parts.is_empty() {
@@ -1949,6 +1994,9 @@ impl App {
                 if let Some(s) = self.still.as_ref().filter(|_| !tab.crashed) {
                     s.draw(canvas.pixels, w.get() as usize, area);
                 }
+            }
+            if let Some(t) = tools {
+                t.draw(&mut canvas, chrome.tools_area(), *part, chrome.width as usize, theme.line);
             }
             // Most often only the page itself has changed.
             let edge = Rect { x1: area.x1 - chrome.bar_width(scroll), ..area };
@@ -2006,6 +2054,21 @@ impl App {
             (MouseButton::Middle, Hit::Tab(i) | Hit::CloseTab(i)) | (MouseButton::Left, Hit::CloseTab(i)) => {
                 self.close_tab(i, event_loop);
             }
+            (MouseButton::Left, Hit::ToolsEdge) => {
+                if let Some(t) = &mut self.tools {
+                    t.dragging = true;
+                }
+            }
+            (MouseButton::Left | MouseButton::Right, Hit::Tools) => {
+                self.address.focused = false;
+                if let Some(f) = &mut self.find {
+                    f.field.focused = false;
+                }
+                if let Some(t) = &mut self.tools {
+                    (t.focused, t.pressed) = (true, button == MouseButton::Left);
+                }
+                self.tools_mouse(MouseKind::Down, if button == MouseButton::Left { 0 } else { 2 });
+            }
             (MouseButton::Middle, Hit::Page) => self.page_mouse(MouseKind::Down, 1),
             (MouseButton::Right, Hit::Page) => self.page_mouse(MouseKind::Down, 2),
             (MouseButton::Left, Hit::Thaw | Hit::Frozen) => self.thaw(),
@@ -2028,6 +2091,9 @@ impl App {
                 self.address.focused = false;
                 if let Some(f) = &mut self.find {
                     f.field.focused = false;
+                }
+                if let Some(t) = &mut self.tools {
+                    t.focused = false;
                 }
                 self.pressed = true;
                 self.page_mouse(MouseKind::Down, 0);
@@ -2200,6 +2266,7 @@ impl App {
                 self.frames.tell(self.menu_from, TabInput::Small(Small::Start));
             }
             Some(Act::Bookmark) => self.toggle_bookmark(),
+            Some(Act::Inspect) => self.open_tools("clicked"),
             Some(Act::CloseTab(id)) => {
                 if let Some(i) = index(id, &self.tabs) {
                     self.close_tab(i, event_loop);
@@ -2241,7 +2308,7 @@ impl App {
         if self.tab().dialog.as_ref().and_then(|d| d.login.as_ref()).is_some_and(|l| l.1.focused) {
             return;
         }
-        let Some(f) = self.own_field() else { return self.page_input(TabInput::Copy { cut }) };
+        let Some(f) = self.own_field() else { return self.typed(TabInput::Copy { cut }) };
         if f.selection().is_empty() {
             return;
         }
@@ -2262,7 +2329,7 @@ impl App {
             return self.find_edited();
         }
         let clip = self.clip(text);
-        self.page_input(TabInput::Paste(clip));
+        self.typed(TabInput::Paste(clip));
     }
 
     /// All that was copied last, beside this text.
@@ -2289,7 +2356,7 @@ impl App {
     fn select_all(&mut self) {
         match self.own_field() {
             Some(f) => f.focus(),
-            None => self.page_input(TabInput::SelectAll),
+            None => self.typed(TabInput::SelectAll),
         }
     }
 
@@ -2382,6 +2449,9 @@ impl App {
                     Some(u) => self.open_tab(u.into(), true),
                     None => self.restore(),
                 },
+                "i" if self.modifiers.shift_key() => self.toggle_tools(),
+                "j" if self.modifiers.shift_key() => self.open_tools("console"),
+                "c" if self.modifiers.shift_key() => self.open_tools("pick"),
                 "t" => self.open_tab(internal::start_url().into(), true),
                 "w" => self.close_tab(self.active, event_loop),
                 "l" => {
@@ -2411,6 +2481,14 @@ impl App {
 
     /// Lets the page have a key before the window does something with it.
     fn first_for_page(&mut self, key: &Key) -> bool {
+        if self.uses_tools() {
+            // It has its own search.
+            let is_find = matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("f"));
+            if let Some(k) = self.pressed_key.take().filter(|_| is_find) {
+                self.tools_input(TabInput::Key(k));
+            }
+            return is_find;
+        }
         const FOR_PAGES: [&str; 9] = ["f", "d", "j", "h", ",", "v", "c", "x", "a"];
         let is_one = matches!(key, Key::Character(c) if FOR_PAGES.contains(&c.to_lowercase().as_str()));
         let t = &self.tabs[self.active];
@@ -2522,6 +2600,7 @@ impl App {
                 }
                 NamedKey::F3 => return self.open_find(),
                 NamedKey::Escape if !self.address.focused && self.find.is_some() => return self.close_find(),
+                NamedKey::F12 => return self.toggle_tools(),
                 NamedKey::F11 => return self.set_full(self.full.is_none(), false),
                 NamedKey::Escape if self.full.is_some_and(|f| f.2) => return self.set_full(false, false),
                 NamedKey::F5 => return self.reload_or_stop(),
@@ -2562,6 +2641,9 @@ impl App {
             return;
         }
         let k = self.named_key(e);
+        if self.uses_tools() {
+            return self.tools_input(TabInput::Key(k));
+        }
         if self.tab().dialog.is_some() {
             return self.dialog_key(e);
         }
@@ -2825,7 +2907,8 @@ impl ApplicationHandler<Event> for App {
         self.watch_small(event_loop);
         self.watch_full();
         let id = self.tabs[self.active].id;
-        let is_for_page = self.has_keyboard && self.bar().is_none();
+        let is_for_page = self.has_keyboard && self.bar().is_none() && !self.uses_tools();
+        self.fit_tools();
         self.frames.set_active(is_for_page.then_some(id));
         self.drop_files();
         if self.was_stuck && self.stuck().is_none() {
@@ -2894,14 +2977,20 @@ impl ApplicationHandler<Event> for App {
                 if self.bar().is_none() && self.tab().dialog.is_none() {
                     let k = self.named_key(&event);
                     let id = self.tab().id;
-                    self.frames.input(id, TabInput::KeyUp(k));
+                    if self.uses_tools() {
+                        self.tools_input(TabInput::KeyUp(k));
+                    } else {
+                        self.frames.input(id, TabInput::KeyUp(k));
+                    }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let old = std::mem::replace(&mut self.mouse, position);
                 let id = self.tabs[self.active].id;
                 self.shares.iter_mut().filter(|s| s.tab == id).for_each(Share::changed);
-                if self.dragging
+                if self.tools.as_ref().is_some_and(|t| t.dragging) {
+                    self.drag_tools();
+                } else if self.dragging
                     && let Some(c) = self.chrome()
                 {
                     let dy = c.drag_to_scroll((position.y - old.y) as f32, self.scroll_state());
@@ -2923,8 +3012,16 @@ impl ApplicationHandler<Event> for App {
                     if self.hover == Hit::Thaw && before != Hit::Thaw {
                         self.thaw();
                     }
+                    let held = self.tools.as_ref().is_some_and(|t| t.pressed);
+                    if (self.hover == Hit::Tools || held) && !self.pressed {
+                        self.tools_mouse(MouseKind::Move, 0);
+                    } else if before == Hit::Tools {
+                        self.tools_mouse(MouseKind::Leave, 0);
+                    }
                     // While the button is held, the page also hears of moves outside.
-                    if self.hover == Hit::Page || self.pressed {
+                    if held {
+                        // Only the inspector does.
+                    } else if self.hover == Hit::Page || self.pressed {
                         self.page_mouse(MouseKind::Move, 0);
                     } else if before == Hit::Page {
                         self.page_mouse(MouseKind::Leave, 0);
@@ -2935,6 +3032,7 @@ impl ApplicationHandler<Event> for App {
                 self.mouse = PhysicalPosition::new(-1.0, -1.0);
                 self.update_hover();
                 self.page_mouse(MouseKind::Leave, 0);
+                self.tools_mouse(MouseKind::Leave, 0);
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => self.press(button, event_loop),
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
@@ -2948,6 +3046,8 @@ impl ApplicationHandler<Event> for App {
                 };
                 if self.hover == Hit::Page && self.menu.is_none() {
                     self.page_mouse(MouseKind::Up, b);
+                } else if self.hover == Hit::Tools && self.menu.is_none() {
+                    self.tools_mouse(MouseKind::Up, b);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -2964,6 +3064,8 @@ impl ApplicationHandler<Event> for App {
                     self.set_zoom(self.zoom * if dy > 0.0 { 1.1 } else { 1.0 / 1.1 });
                 } else if self.menu.is_some() {
                     self.close_menu();
+                } else if self.hover == Hit::Tools {
+                    self.tools_wheel(delta);
                 } else if !matches!(self.hover, Hit::Dialog | Hit::Choice(_)) {
                     let ((x, y), modifiers) = (self.page_point(), self.modifiers());
                     let id = self.tab().id;

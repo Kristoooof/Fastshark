@@ -1,6 +1,6 @@
 {
   "most": 17,
-  "dolog": "0.30.0 elküldve",
+  "dolog": "0.31.0: lapozás és vizsgáló, próbák",
   "lepesek": [
     {
       "nev": "Alap",
@@ -85,7 +85,7 @@
     {
       "nev": "Hétköznapi használat II.",
       "suly": 7,
-      "kesz": 48
+      "kesz": 52
     },
     {
       "nev": "Webes felületek a maradékból",

@@ -100,6 +100,7 @@ pub fn fetch(
             }
             include_str!("start.html").replace("{bookmarks}", &bookmarks(profile))
         }
+        "tools" => crate::app::tools::document(),
         "downloads" => {
             for (k, v) in commands {
                 let find = |d: &Arc<Download>| d.id.to_string() == v;

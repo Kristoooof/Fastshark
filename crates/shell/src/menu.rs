@@ -21,6 +21,8 @@ pub enum Act {
     /// The film of the page gets a small window of its own.
     Small,
     Bookmark,
+    /// Shows the element under the mouse in the inspector.
+    Inspect,
     CloseTab(u64),
     CloseOthers(u64),
     Double(u64),
@@ -87,9 +89,10 @@ pub fn for_page(u: Under, can_back: bool, can_forward: bool, can_paste: bool) ->
         out.push(line("Könyvjelző", Act::Bookmark));
         out.push(line("Az összes kijelölése", Act::All));
     }
-    if out.last().is_some_and(Option::is_none) {
-        out.pop();
+    if out.last().is_some_and(Option::is_some) {
+        out.push(None);
     }
+    out.push(line("Vizsgálat", Act::Inspect));
     out
 }
 
@@ -174,7 +177,7 @@ mod tests {
         let page = |u| for_page(u, true, false, true);
         assert_eq!(names(&page(Under::default()))[..3], ["Vissza", "Előre", "Újratöltés"]);
         let l = page(Under { link: url("https://a.hu/"), selected: true, ..Default::default() });
-        assert_eq!((l.len(), names(&l)[3], names(&l)[4]), (5, "-", "Másolás"));
+        assert_eq!(names(&l)[3..], ["-", "Másolás", "-", "Vizsgálat"]);
         // A page must not lead the user to files or to pages of the browser.
         for bad in ["file:///etc/passwd", "fastshark://letoltesek", "javascript:1"] {
             let l = page(Under { link: url(bad), image: url(bad), ..Default::default() });
