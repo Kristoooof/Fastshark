@@ -17,6 +17,8 @@ struct Stop {
     from: [f32; 2],
     to: [f32; 2],
     align: [Option<f32>; 2],
+    /// Nothing goes past it in one go.
+    holds: bool,
 }
 
 /// A box that is scrolled, as far as this is about it.
@@ -36,7 +38,7 @@ fn collect(f: &Fragment, at: (f32, f32), out: &mut Vec<Stop>) {
         if let Some(r) = r.filter(|r| r.snap_align != [None; 2]) {
             let m = r.snap_margin;
             let (from, to) = ([x - m[3], y - m[0]], [x + g.w + m[1], y + g.h + m[2]]);
-            out.push(Stop { node: g.node, from, to, align: r.snap_align });
+            out.push(Stop { node: g.node, from, to, align: r.snap_align, holds: r.snap_stop });
         }
         // What is in a box that scrolls itself belongs to that.
         if !(g.style.moves && g.is_box()) {
@@ -51,6 +53,18 @@ impl Way {
         let (a, [p, q]) = (s.align[axis]?, self.port[axis]);
         let at = s.from[axis] - p + (s.to[axis] - s.from[axis] - (q - p)) * a;
         Some(at.min(self.room[axis]).max(0.0))
+    }
+
+    /// How far it gets on the way from one place to another.
+    fn held(&self, axis: usize, from: f32, to: f32, across: f32) -> f32 {
+        let other = self.port[1 - axis];
+        let seen = |s: &&Stop| s.from[1 - axis] < across + other[1] && s.to[1 - axis] > across + other[0];
+        let places = self.stops.iter().filter(|s| s.holds).filter(seen).filter_map(|s| self.place(s, axis));
+        if to > from {
+            places.filter(|v| *v > from + 0.5).fold(to, f32::min)
+        } else {
+            places.filter(|v| *v < from - 0.5).fold(to, f32::max)
+        }
     }
 
     fn settle(&self, axis: usize, at: f32, across: f32, from: Option<f32>) -> (f32, Option<NodeId>) {
@@ -79,7 +93,7 @@ impl Way {
             self.place(s, axis).into_iter().for_each(&mut try_one);
         }
         match best {
-            Some((v, n)) if self.how.always || (v - at).abs() < (q - p) / 3.0 => (v, Some(n)),
+            Some((v, n)) if self.how.always || (v - at).abs() <= (q - p) / 3.0 => (v, Some(n)),
             None if ahead.is_some() && self.how.always => self.settle(axis, at, across, None),
             _ => (at, None),
         }
@@ -119,10 +133,14 @@ impl Layout {
     }
 
     /// Where a box comes to rest that is scrolled to `at`. With `from`, it goes
-    /// on in that direction if it can.
+    /// on in that direction if it can, but not past what holds it.
     pub fn rest(&self, scroller: NodeId, at: (f32, f32), from: Option<(f32, f32)>) -> Option<Rest> {
         let way = self.way(scroller)?;
         let at = (at.0.min(way.room[0]).max(0.0), at.1.min(way.room[1]).max(0.0));
+        let held = |axis: usize, to: f32, from: f32, across: f32| {
+            if way.how.always && way.how.axes[axis] { way.held(axis, from, to, across) } else { to }
+        };
+        let at = from.map_or(at, |f| (held(0, at.0, f.0, at.1), held(1, at.1, f.1, at.0)));
         let mut out = Rest { at, on: [None; 2] };
         if way.how.axes[0] {
             (out.at.0, out.on[0]) = way.settle(0, at.0, at.1, from.map(|f| f.0));
@@ -131,6 +149,21 @@ impl Layout {
             (out.at.1, out.on[1]) = way.settle(1, at.1, out.at.0, from.map(|f| f.1));
         }
         Some(out)
+    }
+
+    /// Whether a box comes to rest somewhere that moves into this direction.
+    pub fn snaps_along(&self, scroller: NodeId, by: (f32, f32)) -> bool {
+        let is_along = |w: &Way, axis: usize, by: f32| by != 0.0 && w.how.axes[axis] && w.room[axis] > 0.0;
+        self.way(scroller).is_some_and(|w| is_along(&w, 0, by.0) || is_along(&w, 1, by.1))
+    }
+
+    /// Whether a box is turned like pages: it always rests on something, and
+    /// nothing may be skipped. Then the next one from `from` towards `to`.
+    pub fn page(&self, scroller: NodeId, from: (f32, f32), to: (f32, f32)) -> Option<(f32, f32)> {
+        let way = self.way(scroller).filter(|w| w.how.always)?;
+        let r = self.rest(scroller, to, Some(from)).filter(|r| r.at != from)?;
+        let holds = |axis: usize| way.stops.iter().any(|s| s.holds && Some(s.node) == r.on[axis]);
+        (holds(0) || holds(1)).then_some(r.at)
     }
 
     /// Where the same things are now that a box rested on.

@@ -1133,6 +1133,11 @@ fn snapping() {
     compare("snapping");
 }
 
+#[test]
+fn snap_stops() {
+    compare("snap_stops");
+}
+
 /// A film in a small window of its own.
 #[test]
 fn small_film() {

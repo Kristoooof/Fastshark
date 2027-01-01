@@ -7,7 +7,70 @@ use std::time::{Duration, Instant};
 /// Time between two pictures.
 pub const STEP: Duration = Duration::from_millis(16);
 
+/// How long it takes to turn a page, in seconds.
+const PAGE: f32 = 0.28;
+
+/// After such a time without a step, the next one is a new movement.
+const PAUSE: Duration = Duration::from_millis(180);
+/// A wheel that keeps turning turns one page after the other.
+const NEXT: Duration = Duration::from_millis(800);
+/// What fingers do on a pad counts as a new swipe after this time.
+const SWIPE: Duration = Duration::from_millis(250);
+
 type Place = (f32, f32);
+
+/// One movement of the wheel, or one swipe on a pad with everything that
+/// follows by itself. It turns one page at most.
+pub struct Turn {
+    pub node: NodeId,
+    /// Where the box was at the start.
+    pub from: Place,
+    /// How far the movement has come.
+    pub way: Place,
+    last: Instant,
+    /// When a page was turned, and into which direction.
+    turned: Option<(Instant, Place)>,
+    /// The smallest step since then: a pad runs out.
+    low: f32,
+}
+
+impl Turn {
+    /// The movement that a step belongs to. Returns nothing if the step only
+    /// belongs to a page that has been turned already.
+    pub fn step(old: Option<Turn>, node: NodeId, at: Place, by: Place, whole: bool, now: Instant) -> (Turn, bool) {
+        let size = by.0.abs().max(by.1.abs());
+        let since = |t: Instant| now.saturating_duration_since(t);
+        let old = old.filter(|o| o.node == node && since(o.last) < PAUSE);
+        let Some(o) = old else {
+            return (Turn { node, from: at, way: by, last: now, turned: None, low: size }, true);
+        };
+        let Some((when, way)) = o.turned else {
+            return (Turn { way: (o.way.0 + by.0, o.way.1 + by.1), last: now, ..o }, true);
+        };
+        let back = way.0 * by.0 + way.1 * by.1 < 0.0;
+        let again = if whole { since(when) >= NEXT } else { since(when) >= SWIPE && size > o.low * 3.0 + 10.0 };
+        if back || again {
+            return (Turn { node, from: at, way: by, last: now, turned: None, low: size }, true);
+        }
+        (Turn { last: now, low: o.low.min(size), ..o }, false)
+    }
+
+    /// Whether it means the page by now that is so far away.
+    pub fn is_page(&self, whole: bool, far: Place) -> bool {
+        let is_enough = |way: f32, far: f32| far != 0.0 && way.abs() > far.abs() * 0.12;
+        whole || is_enough(self.way.0, far.0) || is_enough(self.way.1, far.1)
+    }
+
+    /// The box whose page was turned, while the movement still goes on.
+    pub fn holds(&self, now: Instant) -> Option<NodeId> {
+        let goes_on = self.turned.is_some() && now.saturating_duration_since(self.last) < PAUSE;
+        goes_on.then_some(self.node)
+    }
+
+    pub fn has_turned(&mut self, now: Instant) {
+        (self.turned, self.low) = (Some((now, self.way)), f32::MAX);
+    }
+}
 
 pub struct Glide {
     pub node: NodeId,
@@ -62,6 +125,11 @@ impl Glide {
         (of(self.from.0, self.to.0, self.speed.0), of(self.from.1, self.to.1, self.speed.1))
     }
 
+    /// Turning a page is further than a step, and may take longer.
+    pub fn page(self) -> Glide {
+        Glide { time: PAGE, ..self }
+    }
+
     /// The place now, and whether it has arrived.
     pub fn at(&self, now: Instant) -> (Place, bool) {
         let p = self.part(now);
@@ -88,6 +156,37 @@ mod tests {
         assert!(all[0] > 0.0, "it answers at once");
         assert!(all.windows(2).all(|w| w[0] <= w[1]), "never back");
         assert_eq!(g.at(now + Duration::from_millis(200)), ((0.0, 100.0), true));
+    }
+
+    /// Counts the pages for steps of a size at a time.
+    fn pages(steps: &[(u64, f32)], whole: bool) -> i32 {
+        let (start, mut turn, mut pages) = (Instant::now(), None, 0);
+        for (ms, by) in steps {
+            let now = start + Duration::from_millis(*ms);
+            let (mut t, counts) = Turn::step(turn, Document::ROOT, (0.0, 0.0), (0.0, *by), whole, now);
+            if counts && t.is_page(whole, (0.0, 700.0)) {
+                pages += t.way.1.signum() as i32;
+                t.has_turned(now);
+            }
+            turn = Some(t);
+        }
+        pages
+    }
+
+    #[test]
+    fn one_page_at_a_time() {
+        let wheel = |n: u64, gap: u64| (0..n).map(|i| (i * gap, 100.0)).collect::<Vec<_>>();
+        assert_eq!(pages(&wheel(1, 0), true), 1);
+        assert_eq!(pages(&wheel(12, 20), true), 1, "turned quickly");
+        assert_eq!(pages(&wheel(5, 300), true), 5, "turned slowly");
+        assert_eq!(pages(&wheel(30, 50), true), 2, "turned on and on");
+        assert_eq!(pages(&[(0, 100.0), (60, -100.0)], true), 0, "and back");
+        // A swipe that runs out for more than a second.
+        let swipe = |at: u64| (0..90).map(move |i| (at + i * 14, 90.0 * 0.95f32.powi(i as i32))).collect::<Vec<_>>();
+        assert_eq!(pages(&swipe(0), false), 1);
+        let two: Vec<_> = swipe(0).into_iter().take(40).chain(swipe(560)).collect();
+        assert_eq!(pages(&two, false), 2, "the second one comes while the first one runs out");
+        assert_eq!(pages(&[(0, 2.0), (14, 3.0), (28, 2.0)], false), 0, "a finger that only rests there");
     }
 
     #[test]

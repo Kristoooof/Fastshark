@@ -5,7 +5,7 @@
 use crate::film;
 use crate::frames::SMALL;
 use crate::freeze;
-use crate::glide::{self, Glide};
+use crate::glide::{self, Glide, Turn};
 use crate::gpu;
 use crate::os;
 use crate::proto::{
@@ -663,7 +663,10 @@ struct Tab {
     /// Scrolling that is under way.
     glide: Option<Glide>,
     /// The user has scrolled this, which has to come to rest somewhere.
-    rest_due: Option<(NodeId, Instant)>,
+    /// With where it came from, if it should go on in that direction.
+    rest_due: Option<(NodeId, Option<(f32, f32)>, Instant)>,
+    /// What the wheel is doing, where pages are turned.
+    turn: Option<Turn>,
     session: Session,
     /// Runs the scripts of the page, if it has any.
     script: Option<Script>,
@@ -976,11 +979,11 @@ impl Site {
                 t.glide_on(now).into_iter().for_each(&mut later);
             }
             match t.rest_due {
-                Some((_, due)) if due > now => later(due),
-                Some((n, _)) => {
+                Some((_, _, due)) if due > now => later(due),
+                Some((n, from, _)) => {
                     t.rest_due = None;
                     self.moved = true;
-                    t.come_to_rest(n);
+                    t.come_to_rest(n, from);
                     t.glide_on(now).into_iter().for_each(&mut later);
                 }
                 None => {}
@@ -1446,7 +1449,7 @@ impl Site {
         let (dx, dy) = if modifiers.shift && dx == 0.0 { (dy, 0.0) } else { (dx, dy) };
         (t.mouse, t.modifiers) = (Some((x, y)), modifiers);
         t.send_mouse(MouseKind::Wheel(dx as i32, dy as i32), 0);
-        t.scroll_inner(dx, dy, smooth) || {
+        t.scroll_inner(dx, dy, smooth) || t.turns_page(Document::ROOT, (dx, dy), smooth) || {
             let old = t.goal(Document::ROOT);
             t.user_scrolls_to((old.0 + dx, old.1 + dy), smooth)
         }
@@ -2058,6 +2061,7 @@ impl Tab {
             scrolls: Scrolls::default(),
             glide: None,
             rest_due: None,
+            turn: None,
             session: Session::default(),
             script: None,
             selection: None,
@@ -2193,29 +2197,52 @@ impl Tab {
     }
 
     /// Goes on to a place where the page wants to be seen.
-    fn come_to_rest(&mut self, node: NodeId) {
+    fn come_to_rest(&mut self, node: NodeId, from: Option<(f32, f32)>) {
         let at = self.goal(node);
-        let to = self.view.as_ref().and_then(|v| v.layout.rest(node, at, None)).map_or(at, |r| r.at);
+        let to = self.view.as_ref().and_then(|v| v.layout.rest(node, at, from)).map_or(at, |r| r.at);
         if to != at {
-            self.go_to(node, to, true);
+            let far = (to.0 - at.0).abs().max((to.1 - at.1).abs());
+            self.go_to(node, to, true, far > 240.0);
         }
+    }
+
+    /// Turns the page of a box that shows one after the other. Returns
+    /// whether this was all there is to do for a step of the wheel.
+    fn turns_page(&mut self, node: NodeId, by: (f32, f32), whole: bool) -> bool {
+        let is_locked = |v: &View| v.layout.locked && node == Document::ROOT;
+        let v = self.view.as_ref().filter(|v| v.layout.snaps_along(node, by) && !is_locked(v));
+        let Some(v) = v.cloned() else { return false };
+        let now = Instant::now();
+        let (mut t, counts) = Turn::step(self.turn.take(), node, self.goal(node), by, whole, now);
+        let page = v.layout.page(node, t.from, (t.from.0 + t.way.0, t.from.1 + t.way.1)).filter(|_| counts);
+        let page = page.filter(|p| t.is_page(whole, (p.0 - t.from.0, p.1 - t.from.1)));
+        if let Some(p) = page {
+            t.has_turned(now);
+            self.rest_due = None;
+            self.go_to(node, p, true, true);
+        }
+        self.turn = Some(t);
+        page.is_some() || !counts
     }
 
     /// The same for the user, who may not have finished yet.
     fn user_goes_to(&mut self, node: NodeId, to: (f32, f32), smooth: bool) {
-        self.go_to(node, to, smooth);
+        self.go_to(node, to, smooth, false);
         let snaps = self.view.as_ref().is_some_and(|v| v.layout.snaps);
-        self.rest_due = snaps.then(|| (node, Instant::now() + REST_AFTER));
+        // A step of the wheel means a direction, fingers mean a place.
+        let from = self.turn.as_ref().filter(|t| smooth && t.node == node).map(|t| t.from);
+        self.rest_due = snaps.then(|| (node, from, Instant::now() + REST_AFTER));
     }
 
-    fn go_to(&mut self, node: NodeId, to: (f32, f32), smooth: bool) {
+    fn go_to(&mut self, node: NodeId, to: (f32, f32), smooth: bool, is_page: bool) {
         let old = self.glide.take();
         if !smooth || !self.visible {
             self.put(node, to);
             return self.update_hover();
         }
         let now = Instant::now();
-        self.glide = Some(Glide::new(node, self.place(node), to, old.as_ref().filter(|g| g.node == node), now));
+        let g = Glide::new(node, self.place(node), to, old.as_ref().filter(|g| g.node == node), now);
+        self.glide = Some(if is_page { g.page() } else { g });
         self.glide_on(now);
     }
 
@@ -2356,8 +2383,17 @@ impl Tab {
     /// Scrolls the box under the mouse. Returns false if there is none that
     /// can move in this direction.
     fn scroll_inner(&mut self, dx: f32, dy: f32, smooth: bool) -> bool {
+        // What is left of a movement does not go to the box around.
+        if let Some(n) = self.turn.as_ref().and_then(|t| t.holds(Instant::now()))
+            && self.turns_page(n, (dx, dy), smooth)
+        {
+            return true;
+        }
         let (Some(v), Some((x, y))) = (&self.view, self.mouse) else { return false };
         for (node, (max_x, max_y)) in v.layout.hit(x, y, self.scroll, &self.scrolls).scrollers {
+            if self.turns_page(node, (dx, dy), smooth) {
+                return true;
+            }
             let (x, y) = self.goal(node);
             // Scripts may have scrolled in a direction that the user cannot.
             let go = |at: f32, by: f32, max: f32| if max > 0.0 { (at + by).clamp(0.0, max) } else { at };
