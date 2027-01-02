@@ -218,11 +218,16 @@ impl Role {
 
 #[cfg(test)]
 mod tests {
-    use super::memory_of;
+    use super::{memory_of, release_memory, save_memory};
+    use std::sync::{Mutex, PoisonError};
+
+    /// Only one of them may take memory at a time.
+    static ALONE: Mutex<()> = Mutex::new(());
 
     /// What is set aside but was never touched is not in use.
     #[test]
     fn only_used_memory_counts() {
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         const SIZE: usize = 256 << 20;
         let now = || memory_of(std::process::id()).expect("measured");
         let before = now();
@@ -231,5 +236,34 @@ mod tests {
         large.iter_mut().step_by(4096).for_each(|b| *b = 1);
         assert!(now() > before + SIZE * 3 / 4);
         assert_eq!(std::hint::black_box(&large)[4096], 1);
+    }
+
+    /// Pages leave many blocks behind, and here and there one stays.
+    #[test]
+    fn free_memory_goes_back() {
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        save_memory();
+        fastshark_engine::media::blocks::save_memory();
+        let now = || memory_of(std::process::id()).expect("measured") >> 20;
+        for (kind, sizes, one_of) in
+            [("small", 16..1000, 10_000), ("medium", 1100..16_000, 100), ("large", 20_000..200_000, 50)]
+        {
+            let before = now();
+            let size = |i: usize| sizes.start + i.wrapping_mul(7919) % sizes.len();
+            let mut all = Vec::new();
+            let mut bytes = 0;
+            while bytes < 100 << 20 {
+                all.push(vec![1u8; size(all.len())]);
+                bytes += all[all.len() - 1].len();
+            }
+            let most = now();
+            let left: Vec<_> = all.into_iter().step_by(one_of).collect();
+            fastshark_engine::media::blocks::tidy();
+            release_memory();
+            let after = now();
+            println!("{kind}: {before} MB, {most} MB, then {after} MB");
+            assert!(most > before + 90 && after < before + 40, "{kind}: {before} MB, {most} MB, then {after} MB");
+            assert_eq!(left[0][0], 1);
+        }
     }
 }
