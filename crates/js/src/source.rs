@@ -1,5 +1,5 @@
 //! The text of a script. It is needed to read functions when they are called
-//! for the first time, and for what they look like; a minute later hardly
+//! for the first time, and for what they look like; soon after that hardly
 //! anybody asks for it any more. So large ones are packed then, and only the
 //! part that somebody wants is unpacked again.
 
@@ -16,7 +16,7 @@ const LARGE: usize = 128 << 10;
 const PIECE: usize = 64 << 10;
 /// Something after the end of a function may be looked at as well.
 const MORE: usize = 4 << 10;
-const REST: Duration = Duration::from_secs(60);
+const REST: Duration = Duration::from_secs(30);
 /// Whoever asks so often gets all of it back.
 const OFTEN: u32 = 40;
 const MARK: usize = 4096;

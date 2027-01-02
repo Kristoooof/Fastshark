@@ -3,8 +3,14 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Objects of scripts, and what belongs to them.
+/// Objects of scripts and what belongs to them, without the next three.
 pub static OBJECTS: AtomicUsize = AtomicUsize::new(0);
+/// What `ArrayBuffer`s hold.
+pub static BUFFERS: AtomicUsize = AtomicUsize::new(0);
+/// Long texts.
+pub static TEXTS: AtomicUsize = AtomicUsize::new(0);
+/// What was made since the collector looked for the last time.
+pub static GARBAGE: AtomicUsize = AtomicUsize::new(0);
 /// The text of scripts.
 pub static SOURCES: AtomicUsize = AtomicUsize::new(0);
 

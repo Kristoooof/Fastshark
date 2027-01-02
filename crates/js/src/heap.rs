@@ -4,7 +4,7 @@
 //! marks everything reachable from the roots and frees the rest. A mistake in
 //! the engine can thus at worst confuse a page, never corrupt memory.
 
-use crate::gauge::Gauge;
+use crate::gauge::{self, Gauge};
 use crate::object::{Family, Kind};
 use crate::objects::Objects;
 use crate::region::Region;
@@ -310,7 +310,10 @@ impl Marker {
 
 pub struct Heap {
     objects: Objects,
-    gauge: Gauge,
+    /// What there is, what of it are buffers, and what may be garbage.
+    gauges: [Gauge; 4],
+    /// Bytes of buffers after the last full collection.
+    buffers: usize,
     /// Free places, without and with room for properties.
     free: [Vec<u32>; 2],
     cells: Region<Option<Cell>>,
@@ -540,7 +543,8 @@ impl Heap {
             thrifty: false,
             live: 0,
             texts: TEXT_ROOM,
-            gauge: Gauge::new(&crate::gauge::OBJECTS),
+            gauges: [&gauge::OBJECTS, &gauge::BUFFERS, &gauge::TEXTS, &gauge::GARBAGE].map(Gauge::new),
+            buffers: 0,
             live_texts: 0,
         }
     }
@@ -694,7 +698,13 @@ impl Heap {
 
     /// Says how much there is now, with what nobody needs any more.
     pub fn tell(&self) {
-        self.gauge.set(self.live + self.grown + long_texts());
+        // Most that came since then goes again.
+        // Variables, shapes and names, of which only the last is a guess.
+        let more = self.cells.len() * size_of::<Option<Cell>>()
+            + self.shapes.len() * size_of::<Option<Shape>>()
+            + self.atoms.len() * 120;
+        let all = [self.live - self.buffers + more, self.buffers, long_texts(), self.grown + self.debt];
+        self.gauges.iter().zip(all).for_each(|(g, n)| g.set(n));
     }
 
     /// Whether enough has happened that looking for garbage pays off.
@@ -709,11 +719,14 @@ impl Heap {
         let objects = &self.objects;
         for free in &mut self.free {
             free.retain(|i| objects.is_there(*i));
+            // The lowest first, so that the end gets empty some day.
+            free.sort_unstable_by(|a, b| b.cmp(a));
             free.shrink_to_fit();
         }
         self.cells.shrink_to_fit();
         self.shapes.shrink_to_fit();
         self.objects.iter_mut().for_each(|o| o.slots.shrink_to_fit());
+        self.free_cells.sort_unstable_by(|a, b| b.cmp(a));
         self.free_cells.shrink_to_fit();
         for s in self.shapes.iter_mut().flatten() {
             if let Next::Many(all) = &mut s.next {
@@ -1466,6 +1479,7 @@ impl Heap {
     pub fn collect(&mut self, mut m: Marker) -> Vec<u32> {
         // Entries of weak maps live only as long as their keys.
         let mut weak: Vec<Obj> = Vec::new();
+        self.buffers = 0;
         let mut open = (Open::all(self.objects.bits()), Open::all(self.cells.len()));
         // Nothing is there.
         for i in self.free.iter().flatten() {
@@ -1511,6 +1525,9 @@ impl Heap {
                 let size = self.objects.size(o.0);
                 let Some(object) = self.objects.get(o.0) else { continue };
                 live += size + object.kind.size() + object.slots.far();
+                if let Kind::Buffer(b) = &object.kind {
+                    self.buffers += b.size();
+                }
                 m.values(object.slots.iter());
                 object.kind.trace(m);
                 match &object.kind {

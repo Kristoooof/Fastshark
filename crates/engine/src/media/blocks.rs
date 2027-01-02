@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SMALLEST: usize = 256 << 10;
 const LARGEST: usize = 16 << 20;
-/// All kept blocks together.
-const LIMIT: usize = 32 << 20;
+/// All kept blocks together, or two if they are larger.
+const LIMIT: usize = 12 << 20;
 
 /// The allocator of the program.
 pub struct Blocks;
@@ -76,7 +76,7 @@ fn take(size: usize) -> Option<*mut u8> {
 
 fn keep(at: *mut u8, size: usize) -> bool {
     let Ok(mut k) = KEPT.try_lock() else { return false };
-    if k.bytes + size > LIMIT {
+    if k.bytes + size > LIMIT.max(size * 2) {
         return false;
     }
     let Some(free) = k.all.iter_mut().find(|b| b.1 == 0) else { return false };

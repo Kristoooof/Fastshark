@@ -21,6 +21,7 @@ use fastshark_engine::depot::{Depot, FileAnswer, FileCall};
 use fastshark_engine::dom::{Document, NodeId};
 use fastshark_engine::flat::outward;
 use fastshark_engine::frame::{Shot, Shown, Surface};
+use fastshark_engine::gauge;
 use fastshark_engine::gl;
 use fastshark_engine::layout::changes::{difference, place_of, scrolled};
 use fastshark_engine::layout::{Area, Scrolls, image_source, left_of};
@@ -2067,6 +2068,7 @@ impl Site {
 
     fn report(&self) -> Report {
         let mut r = Report { confined: self.confined, ..Report::default() };
+        let mut code = 0;
         // Scripts have a document of their own. Several tabs may show the same.
         let (mut pages, mut layouts) = (HashMap::new(), HashMap::new());
         for t in self.tabs.values() {
@@ -2085,12 +2087,20 @@ impl Site {
             r.styles += site.sheets.live().iter().map(|s| s.memory()).sum::<usize>();
             r.images += site.images.live().iter().map(|i| i.memory()).sum::<usize>() + site.vectors.memory();
             r.fonts += site.fonts.live().iter().map(|f| f.memory()).sum::<usize>();
-            r.scripts += site.scripts.live().iter().map(|c| c.memory()).sum::<usize>();
+            code += site.scripts.live().iter().map(|c| c.memory()).sum::<usize>();
         }
         r.fonts += self.engine.fonts.stats().2;
         r.bitmaps = self.engine.images.stats().1 + self.tabs.values().map(|t| t.stash.memory()).sum::<usize>();
         let sum = |a: &std::sync::atomic::AtomicUsize| a.load(Ordering::Relaxed);
-        r.scripts += sum(&fastshark_engine::gauge::OBJECTS) + sum(&fastshark_engine::gauge::SOURCES);
+        let g = |a: &'static std::sync::atomic::AtomicUsize| sum(a);
+        r.scripts = vec![
+            g(&gauge::OBJECTS),
+            g(&gauge::BUFFERS),
+            g(&gauge::TEXTS),
+            g(&gauge::GARBAGE),
+            code,
+            g(&gauge::SOURCES),
+        ];
         r.films = sum(&fastshark_engine::media::track::FILMS);
         let c = &self.engine.store.counters;
         let n = |a: &AtomicU64| a.load(Ordering::Relaxed);

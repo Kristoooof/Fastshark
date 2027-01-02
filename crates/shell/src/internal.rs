@@ -516,7 +516,7 @@ fn memory_page(sites: &Sites) -> String {
     let engine = &sites.engine;
     let of = |id| os::memory_of(id).unwrap_or(0);
     let own = of(std::process::id());
-    let (mut total, mut rows, mut free) = (own, String::new(), false);
+    let (mut total, mut rows, mut scripts, mut free) = (own, String::new(), String::new(), false);
     let mut shared = [0; 3];
     for (site, r) in sites.reports() {
         let used = of(site.process());
@@ -531,10 +531,16 @@ fn memory_page(sites: &Sites) -> String {
             key => key,
         };
         let _ = write!(rows, "<tr><td>{}<td>{}<td>{}", escape(name), r.pages, mb(used));
-        let parts = [r.scripts, r.documents + r.styles, r.layouts, r.images + r.bitmaps, r.films, r.fonts];
+        let parts = [r.scripts.iter().sum(), r.documents + r.styles, r.layouts, r.images + r.bitmaps, r.films, r.fonts];
         let rest = used.saturating_sub(parts.iter().sum());
         for v in parts.into_iter().chain([rest]) {
             let _ = write!(rows, "<td>{}", mb(v));
+        }
+        if r.scripts.iter().sum::<usize>() > 1 << 20 {
+            let _ = write!(scripts, "<tr><td>{}", escape(name));
+            for v in r.scripts.iter().take(6) {
+                let _ = write!(scripts, "<td>{}", mb(*v));
+            }
         }
         for (id, by) in site.film() {
             let used = of(id);
@@ -555,6 +561,7 @@ fn memory_page(sites: &Sites) -> String {
         walls = walls,
         own = mb(own),
         rows = rows,
+        scripts = scripts,
         hits = shared[0],
         same = shared[1],
         misses = shared[2],

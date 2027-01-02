@@ -973,6 +973,28 @@ A Chromiummal elemenként összevetve (név, hely, hibaüzenet), nem becsléssel
 - **YouTube-előnézet** ✔: az egér alatti videó elindul. A csak magassággal és képaránnyal megadott, abszolút helyzetű doboz eddig 0 széles volt.
 - Kipróbálva és elvetve: 4 helyett 2–3 beépített mező az objektumokban (3% memória, de a kis objektumok készítése 55%-kal lassabb).
 
+### 25. Még kevesebb memória, és elveszett elemek (0.33.0)
+- **Mérések** (Linux, 1180 × 800, 0.32.0 → 0.33.0):
+
+  | | előtte | utána |
+  | --- | ---: | ---: |
+  | Valódi YouTube-lejátszóoldal, a videó robotellenőrzés miatt nem indult | 302 MB (félkész 0.32.0) | 262 MB |
+  | Három YouTube-fül egy folyamatban, egy-egy mérés | 587 MB | 553 MB |
+  | Még egy azonos nehéz lap (a YouTube szkriptjei helyben) | 45,7 MB | 36,9 MB |
+  | Twitch kezdőlap | 215 MB | 197 MB |
+
+  A processzoridő nem változott. Tisztán objektumokat gyártó ciklusok kb. 5–10%-kal lassabbak, a függvények készítése kb. 10–15%-kal gyorsabb.
+- **Mi van külön laponként:** a kód és a forrás közös, de a futó állapot nem lehet az. Egy YouTube-fülön ez félmillió objektum, köztük 200 ezer függvény.
+- **Objektumok** ✔ (`js/src/objects.rs`, `slots.rs`): a fej 64 bájt, és csak az kap mellé helyet a mezőinek, aki használja; korábban mindenki 128-at kapott.
+- **Függvények** ✔ (`object.rs`: `Family`): ami egy függvényről futás nélkül is kell, 240 helyett 120 bájt.
+- **Alakok** ✔ (`heap.rs`: `Next`): a köztes lépcsők hasítótábla nélkül.
+- **Kétszer felszabadított elemek** ✔: ha a szemétgyűjtő egy `innerHTML` vagy beszúrás közben futott, egy levett elem helye kétszer került a szabadok közé. Ettől
+  az oldal fája körbe érhetett: fagyás, vagy gigabájtokig növő memória. Most futó művelet közben csak feljegyzi őket (`clean_up`).
+- **Elveszett várakozók** ✔: a sehol el nem tárolt, még töltődő képek és filmek eseményei elmaradhattak, és a lap örökké várt rájuk.
+- **Próba:** `FASTSHARK_GC_ALWAYS=N` minden adandó alkalommal gyűjt, minden N-edik alkalommal mindent; `tests/scripts/collected.js` így is lefut.
+- **`fastshark://memory`** ✔: a szkriptek részletesen (objektum, puffer, hosszú szöveg, szemét, kód, forrás).
+- Hátravan: a foglaló hézagai (a kis darabok kb. 20%-a), a nevek laponkénti másolata, 16 helyett 8 bájtos értékek.
+
 ### 18. A maradék CSS – 14 kész a 16-ból (0.22.0)
 A három nagy böngésző közös tulajdonságaiból 16 volt ismeretlen. Csak az számít ismertnek, ami tényleg látszik.
 - **Szövegek** ✔: `font-size-adjust`, `text-box` (`-trim`, `-edge`), `text-decoration-inset`, `text-autospace`, `text-combine-upright`, `ruby-align`,

@@ -863,8 +863,8 @@ pub mod spare {
 
     /// Kept for so long.
     const REST: Duration = Duration::from_millis(500);
-    /// All of them together, in pixels.
-    const MOST: usize = 8 << 20;
+    /// All of them together, in pixels, or two if they are larger.
+    const MOST: usize = 3 << 20;
     /// Smaller ones are quick to get.
     const LEAST: usize = 16 << 10;
 
@@ -892,7 +892,7 @@ pub mod spare {
             return;
         }
         let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
-        if all.iter().map(|v| v.0.capacity()).sum::<usize>() + v.capacity() <= MOST {
+        if all.iter().map(|v| v.0.capacity()).sum::<usize>() + v.capacity() <= MOST.max(v.capacity() * 2) {
             all.push((v, Instant::now()));
         }
     }

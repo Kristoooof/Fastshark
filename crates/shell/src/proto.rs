@@ -1146,8 +1146,8 @@ pub struct Report {
     pub images: usize,
     pub fonts: usize,
     pub bitmaps: usize,
-    /// Objects, code and text of scripts.
-    pub scripts: usize,
+    /// Of scripts: objects, buffers, long texts, garbage, code and source.
+    pub scripts: Vec<usize>,
     /// What is loaded of films.
     pub films: usize,
     /// How often something was there already, had the same content, or was new.
