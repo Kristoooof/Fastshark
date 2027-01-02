@@ -240,7 +240,7 @@ pub enum MotionPart {
     ChangeEasings(Vec<Easing>),
     Timelines(Vec<Timeline>),
     /// Where they begin on the timeline, and where they end.
-    Ranges(Option<Vec<Edge>>, Option<Vec<Edge>>),
+    Ranges(Box<[Option<Vec<Edge>>; 2]>),
     /// Names of timelines for others: by scrolling, or by being in view.
     Offered(bool, Vec<Box<str>>),
     OfferedAxes(bool, Vec<Axis>),
@@ -258,7 +258,7 @@ impl MotionPart {
         };
         let inset = |i: Inset| i.map(|c| c.map(|c| c.absolute(u)));
         match self {
-            MotionPart::Ranges(a, b) => MotionPart::Ranges(edges(a), edges(b)),
+            MotionPart::Ranges(r) => MotionPart::Ranges(Box::new(r.map(edges))),
             MotionPart::OfferedInsets(l) => MotionPart::OfferedInsets(l.into_iter().map(inset).collect()),
             MotionPart::Timelines(l) => MotionPart::Timelines(
                 l.into_iter()
@@ -334,7 +334,8 @@ impl Motion {
             MotionPart::ChangeDelays(v) => self.change_delays = v,
             MotionPart::ChangeEasings(v) => self.change_easings = v,
             MotionPart::Timelines(v) => self.timelines = v,
-            MotionPart::Ranges(a, b) => {
+            MotionPart::Ranges(r) => {
+                let [a, b] = *r;
                 self.starts = a.unwrap_or_else(|| std::mem::take(&mut self.starts));
                 self.ends = b.unwrap_or_else(|| std::mem::take(&mut self.ends));
             }
@@ -651,11 +652,11 @@ pub fn parse(property: &str, v: &[Cv]) -> Option<Vec<MotionPart>> {
     let is_view = property.starts_with("view-");
     let one = match property {
         "animation-timeline" => P::Timelines(timeline::timelines(v)?),
-        "animation-range-start" => P::Ranges(Some(timeline::edges(v, false)?), None),
-        "animation-range-end" => P::Ranges(None, Some(timeline::edges(v, true)?)),
+        "animation-range-start" => P::Ranges(Box::new([Some(timeline::edges(v, false)?), None])),
+        "animation-range-end" => P::Ranges(Box::new([None, Some(timeline::edges(v, true)?)])),
         "animation-range" => {
             let (a, b) = timeline::ranges(v)?;
-            P::Ranges(Some(a), Some(b))
+            P::Ranges(Box::new([Some(a), Some(b)]))
         }
         "scroll-timeline-name" | "view-timeline-name" => P::Offered(is_view, each(v, dashed)?),
         "scroll-timeline-axis" | "view-timeline-axis" => P::OfferedAxes(is_view, each(v, axis)?),
@@ -768,7 +769,7 @@ pub fn parse(property: &str, v: &[Cv]) -> Option<Vec<MotionPart>> {
                 P::Paused(stops),
                 P::Composes(Vec::new()),
                 P::Timelines(Vec::new()),
-                P::Ranges(Some(Vec::new()), Some(Vec::new())),
+                P::Ranges(Box::new([Some(Vec::new()), Some(Vec::new())])),
             ]);
         }
         _ => return None,

@@ -57,8 +57,9 @@ const SELECTION: Color = Color(0x552F_8FD8);
 const MATCH: Color = Color(0x88FF_8C1A);
 const OTHER_MATCH: Color = Color(0x66FF_E01A);
 
-/// Decoded pixels kept for the tabs of the site.
-const IMAGE_BUDGET: usize = 64 << 20;
+/// Decoded pixels kept for the tabs of the site: at first, and at most. In
+/// between they fill the page that is shown a few times.
+const IMAGE_BUDGET: [usize; 2] = [24 << 20, 64 << 20];
 /// So long after the last step of the wheel the user has finished.
 const REST_AFTER: Duration = Duration::from_millis(200);
 /// Background tabs give their layout back after this long.
@@ -908,7 +909,7 @@ pub fn main() -> ExitCode {
 
 impl Site {
     fn new(hello: Hello, client: Arc<Client>, events: Sender<Event>, confined: bool) -> Site {
-        let mut engine = Engine::with_fonts(IMAGE_BUDGET, FontContext::from_installed(hello.fonts));
+        let mut engine = Engine::with_fonts(IMAGE_BUDGET[0], FontContext::from_installed(hello.fonts));
         engine.net.language = hello.language;
         engine.net.remote = Some(Arc::new(Outside(client.clone())));
         let line = client.clone();
@@ -1203,6 +1204,7 @@ impl Site {
         let Some(o) = self.opening.remove(&id) else { return };
         self.early.remove(&id);
         fastshark_engine::page::set_density(o.scale);
+        self.fit_images(id, o.viewport, o.scale);
         let mut t = Tab::new(doc, o.url.clone(), page.clone(), o.viewport, o.scale, o.visible);
         (t.view, t.scroll, t.framed) = (Some(view), o.scroll, o.around.is_some());
         if t.framed {
@@ -1279,9 +1281,18 @@ impl Site {
 // ---- Input and scripts ----
 
 impl Site {
+    /// As many pictures as this page has room for.
+    fn fit_images(&self, id: u64, v: Viewport, scale: f32) {
+        if id < crate::frames::FIRST {
+            let screen = (v.width * v.height * scale * scale) as usize * 4;
+            self.engine.images.set_budget((screen * 4).clamp(IMAGE_BUDGET[0], IMAGE_BUDGET[1]));
+        }
+    }
+
     fn input(&mut self, id: u64, i: TabInput) {
-        if let TabInput::Viewport(_, scale) = &i {
+        if let TabInput::Viewport(v, scale) = &i {
             fastshark_engine::page::set_density(*scale);
+            self.fit_images(id, *v, *scale);
         }
         if let (TabInput::Viewport(v, scale), Some(o)) = (&i, self.opening.get_mut(&id)) {
             (o.viewport, o.scale) = (*v, *scale);

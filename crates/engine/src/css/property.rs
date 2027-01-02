@@ -535,7 +535,7 @@ pub enum Property {
     Shadows(Arc<[effects::Shadow<Calc>]>),
     TextShadows(Arc<[effects::Shadow<Calc>]>),
     Outline(OutlinePart),
-    Frame(frame::FramePart),
+    Frame(Box<frame::FramePart>),
     Rare(RarePart),
     ListInside(bool),
     /// `interpolate-size`
@@ -1394,7 +1394,7 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
         "padding-block-start" => Property::Padding(0, length(one?)?),
         "padding-block-end" => Property::Padding(2, length(one?)?),
         "border" => {
-            out.push(Property::Frame(frame::FramePart::Source(background::Image::None)));
+            out.push(Property::Frame(Box::new(frame::FramePart::Source(background::Image::None))));
             return border(&w, 0..4, out);
         }
         "border-width" => {
@@ -1419,10 +1419,12 @@ fn parse_into(name: &str, v: &[Cv], out: &mut Vec<Property>) -> Option<()> {
             return Some(());
         }
         "border-image" => {
-            out.extend(frame::shorthand(v)?.into_iter().map(Property::Frame));
+            out.extend(frame::shorthand(v)?.into_iter().map(|p| Property::Frame(Box::new(p))));
             return Some(());
         }
-        n if n.starts_with("border-image-") => Property::Frame(frame::longhand(&n["border-image-".len()..], v)?),
+        n if n.starts_with("border-image-") => {
+            Property::Frame(Box::new(frame::longhand(&n["border-image-".len()..], v)?))
+        }
         "scrollbar-width" => Property::Rare(RarePart::Bars(Bars::parse(k?)?)),
         "scrollbar-color" if k == Some("auto") => Property::BarColors(None),
         "scrollbar-color" => {
@@ -2153,7 +2155,7 @@ impl Property {
             Property::MixesAuto(v) => s.mixes_auto = *v,
             Property::BarColors(v) => s.bar_colors = *v,
             // Every `border` takes the picture away, but few boxes have one.
-            Property::Frame(frame::FramePart::Source(background::Image::None)) => s.frame = None,
+            Property::Frame(p) if matches!(**p, frame::FramePart::Source(background::Image::None)) => s.frame = None,
             Property::Frame(part) => Arc::make_mut(s.frame.get_or_insert_default()).apply(part, u),
             Property::Rare(part) => {
                 let r = Arc::make_mut(s.rare.get_or_insert_default());

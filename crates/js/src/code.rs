@@ -2,6 +2,7 @@
 //! so tabs can share it.
 
 use crate::ast::{FunctionKind, Name, Units};
+pub use crate::source::Source;
 use crate::value::{HashMap as Quick, Str, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -579,64 +580,6 @@ pub struct Handler {
     pub depth: u32,
 }
 
-#[derive(Debug, Default)]
-pub struct Source {
-    pub name: String,
-    pub text: Arc<str>,
-    /// It belongs to the browser and not to a page. Its functions cannot be
-    /// constructed, like native ones, unless their names begin like a class.
-    pub is_platform: bool,
-    /// Where lines start, once somebody asked.
-    lines: OnceLock<Vec<u32>>,
-    /// The number of characters before every so many bytes. All of a program
-    /// can be on one line.
-    marks: OnceLock<Vec<u32>>,
-}
-
-const MARK: usize = 4096;
-
-impl Source {
-    pub fn new(name: &str, text: &str) -> Arc<Source> {
-        Arc::new(Source {
-            name: name.into(),
-            text: text.into(),
-            is_platform: false,
-            lines: OnceLock::new(),
-            marks: OnceLock::new(),
-        })
-    }
-
-    /// Source of the browser itself.
-    pub fn platform(name: &str, text: &str) -> Arc<Source> {
-        let mut s = Source::new(name, text);
-        Arc::get_mut(&mut s).into_iter().for_each(|s| s.is_platform = true);
-        s
-    }
-
-    /// Line and column, from 1.
-    pub fn place(&self, pos: u32) -> (usize, usize) {
-        let lines = self.lines.get_or_init(|| {
-            let ends = memchr::memchr_iter(b'\n', self.text.as_bytes()).map(|i| i as u32 + 1);
-            std::iter::once(0).chain(ends).collect()
-        });
-        let line = lines.partition_point(|l| *l <= pos);
-        let start = lines[line - 1] as usize;
-        (line, self.characters(pos as usize) - self.characters(start) + 1)
-    }
-
-    /// How many characters begin before this byte.
-    fn characters(&self, at: usize) -> usize {
-        let text = self.text.as_bytes();
-        let count = |b: &[u8]| b.iter().filter(|b| **b & 0xC0 != 0x80).count();
-        let marks = self.marks.get_or_init(|| {
-            let before = |n: &mut u32, b| Some(std::mem::replace(n, *n + count(b) as u32));
-            text.chunks(MARK).scan(0, before).collect()
-        });
-        let at = at.min(text.len());
-        marks.get(at / MARK).map_or_else(|| count(text), |n| *n as usize + count(&text[at / MARK * MARK..at]))
-    }
-}
-
 /// How a program declares a global name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlobalKind {
@@ -687,7 +630,8 @@ pub struct Code {
     pub body: Option<Box<Body>>,
 }
 
-/// What it takes to run a function.
+/// What it takes to run a function. A page has tens of thousands of them, and
+/// most are small, so what few need is elsewhere.
 #[derive(Debug, Default)]
 pub struct Body {
     pub ops: Vec<Op>,
@@ -695,19 +639,15 @@ pub struct Body {
     /// Names of properties and globals, one entry per place that uses one.
     pub names: Vec<Name>,
     pub children: Vec<Arc<Code>>,
-    pub handlers: Vec<Handler>,
-    /// Targets of `EndFinally`.
-    pub exits: Vec<Vec<u32>>,
-    pub choices: Vec<Choice>,
-    pub templates: Vec<Vec<(Option<Units>, Units)>>,
-    pub regexes: Vec<(Name, Name)>,
+    /// The positions once the function is finished: the differences to the
+    /// entry before, in as few bytes as they need.
+    places: Box<[u8]>,
     /// Variables including parameters.
     pub locals: u32,
     /// Values on the stack above them at most.
     pub height: u32,
     /// Gets all further arguments as an array.
     pub rest: Option<u32>,
-    pub local_names: Vec<Name>,
     /// Wants to see its arguments as an object.
     pub wants_arguments: bool,
     /// Something about the parameters is newer than `arguments`, which then
@@ -716,14 +656,25 @@ pub struct Body {
     /// The constructor of a derived class that has none: it hands everything
     /// on to the parent.
     pub forwards: bool,
+    more: Option<Box<More>>,
+}
+
+/// What most functions have nothing of.
+#[derive(Debug, Default)]
+pub struct More {
+    pub handlers: Vec<Handler>,
+    /// Targets of `EndFinally`.
+    pub exits: Vec<Vec<u32>>,
+    pub choices: Vec<Choice>,
+    pub templates: Vec<Vec<(Option<Units>, Units)>>,
+    pub regexes: Vec<(Name, Name)>,
+    pub local_names: Vec<Name>,
     /// Parameters and `var` variables used by inner functions.
     pub boxed: Vec<u32>,
     pub specials: Vec<(Special, u32)>,
-    /// Instruction and position in the source, ascending.
+    /// Instruction and position in the source, ascending. Gone once the
+    /// function is finished.
     pub positions: Vec<(u32, u32)>,
-    /// The same once the function is finished: the differences to the entry
-    /// before, in as few bytes as they need.
-    places: Box<[u8]>,
     /// Outside of functions: `var` and function names, and lexical names with
     /// whether they are constant.
     pub global_vars: Vec<(Name, GlobalKind)>,
@@ -731,6 +682,23 @@ pub struct Body {
     pub module: Option<Box<ModuleInfo>>,
     /// Parameters that `arguments` has in common with the variables.
     pub mapped: Vec<u32>,
+}
+
+impl std::ops::Deref for Body {
+    type Target = More;
+    fn deref(&self) -> &More {
+        static EMPTY: OnceLock<More> = OnceLock::new();
+        match &self.more {
+            Some(m) => m,
+            None => EMPTY.get_or_init(More::default),
+        }
+    }
+}
+
+impl std::ops::DerefMut for Body {
+    fn deref_mut(&mut self) -> &mut More {
+        self.more.get_or_insert_default()
+    }
 }
 
 impl std::ops::Deref for Code {
@@ -757,11 +725,99 @@ impl Body {
         fit(&mut self.consts);
         fit(&mut self.names);
         fit(&mut self.children);
-        fit(&mut self.handlers);
-        fit(&mut self.local_names);
-        if !self.positions.is_empty() {
-            self.places = pack(&std::mem::take(&mut self.positions));
+        let Some(mut m) = self.more.take() else { return };
+        self.places = pack(&std::mem::take(&mut m.positions));
+        let is_empty = m.handlers.is_empty()
+            && m.exits.is_empty()
+            && m.choices.is_empty()
+            && m.templates.is_empty()
+            && m.regexes.is_empty()
+            && m.local_names.is_empty()
+            && m.boxed.is_empty()
+            && m.specials.is_empty()
+            && m.global_vars.is_empty()
+            && m.global_lexicals.is_empty()
+            && m.module.is_none()
+            && m.mapped.is_empty();
+        if !is_empty {
+            fit(&mut m.handlers);
+            fit(&mut m.exits);
+            fit(&mut m.choices);
+            fit(&mut m.regexes);
+            fit(&mut m.local_names);
+            fit(&mut m.boxed);
+            fit(&mut m.specials);
+            fit(&mut m.mapped);
+            self.more = Some(m);
         }
+    }
+}
+
+/// Moves finished code to new places.
+///
+/// While a script is read, what stays and the syntax tree, which does not,
+/// come to lie next to each other, and afterwards holes are everywhere: for a
+/// large script they take as much memory as the code. On a thread that has done
+/// nothing else before, everything lies side by side again.
+#[derive(Default)]
+struct Mover {
+    /// The old one and the new one, by the address of the old one, which
+    /// therefore has to stay until the end.
+    names: HashMap<*const u8, (Name, Name)>,
+}
+
+impl Mover {
+    fn name(&mut self, n: &mut Name) {
+        *n = self.names.entry(n.as_ptr()).or_insert_with(|| (n.clone(), Name::from(&**n))).1.clone();
+    }
+
+    fn list<T>(v: &mut Vec<T>) {
+        let mut new = Vec::with_capacity(v.len());
+        new.append(v);
+        *v = new;
+    }
+
+    fn names(&mut self, v: &mut Vec<Name>) {
+        v.iter_mut().for_each(|n| self.name(n));
+        Self::list(v);
+    }
+
+    fn code(&mut self, c: Arc<Code>) -> Arc<Code> {
+        // Somebody uses it already.
+        let mut c = match Arc::try_unwrap(c) {
+            Ok(c) => c,
+            Err(c) => return c,
+        };
+        self.name(&mut c.name);
+        Self::list(&mut c.captures);
+        self.names(&mut c.capture_names);
+        if let Some(mut l) = c.lazy.take() {
+            self.names(&mut l.skipped.free);
+            l.skipped.inner = l.skipped.inner.map(|i| Arc::from(&*i));
+            Self::list(&mut l.kinds);
+            c.lazy = Some(Box::new(*l));
+        }
+        if let Some(mut b) = c.body.take() {
+            Self::list(&mut b.ops);
+            for k in &mut b.consts {
+                match k {
+                    Const::Str(n) | Const::BigInt(n) => self.name(n),
+                    Const::Units(u) => *u = Units::from(&**u),
+                    Const::Num(_) => {}
+                }
+            }
+            Self::list(&mut b.consts);
+            self.names(&mut b.names);
+            let children = std::mem::take(&mut b.children);
+            b.children = Vec::with_capacity(children.len());
+            for child in children {
+                let child = self.code(child);
+                b.children.push(child);
+            }
+            b.places = Box::from(&*b.places);
+            c.body = Some(Box::new(*b));
+        }
+        Arc::new(c)
     }
 }
 
@@ -890,10 +946,30 @@ impl FunctionShape {
 
 impl Code {
     pub(crate) fn finished(mut self) -> Code {
+        if let Some(b) = &mut self.body {
+            // Names of variables are only for saying that one has no value yet.
+            let has = |f: fn(&Op) -> bool| b.ops.iter().any(f);
+            let own = has(|o| {
+                matches!(o, Op::GetLocalCheck(_) | Op::SetLocalCheck(_) | Op::GetCellCheck(_) | Op::SetCellCheck(_))
+            });
+            let outer = self.scope.is_some() || has(|o| matches!(o, Op::GetUpCheck(_) | Op::SetUpCheck(_)));
+            if !own && b.more.is_some() {
+                b.local_names = Vec::new();
+            }
+            if !outer {
+                self.capture_names = Vec::new();
+            }
+            b.shrink();
+        }
         self.captures.shrink_to_fit();
         self.capture_names.shrink_to_fit();
-        self.body.iter_mut().for_each(|b| b.shrink());
         self
+    }
+
+    /// The same code without holes in between, see [`Mover`]. To be called on a
+    /// new thread, before the code is used.
+    pub fn moved(self: Arc<Code>) -> Arc<Code> {
+        Mover::default().code(self)
     }
 
     /// Position in the source of the instruction at `pc`.
@@ -976,6 +1052,23 @@ impl Code {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Everything is there again, and only once.
+    #[test]
+    fn moving() {
+        let text = "let a = 1n, b = 'x'; class C { m(p) { return p.long_name + b } static long_name = /r/g }
+            switch (b) { case 'x': case 'y': try { f`t${a}` } finally { g(long_name) } }
+            (function () { var big = [1.5, '\\ud800', () => eval('big')]; return big })()";
+        let source = Source::new("t", text);
+        let parsed = crate::parser::parse(&source.text(), false).expect("script");
+        let code = crate::compiler::compile(&parsed, source).expect("code");
+        let before = format!("{code:?}");
+        let moved = std::thread::spawn(move || code.moved()).join().expect("thread");
+        assert_eq!(format!("{moved:?}"), before);
+        // Somebody else has it: it stays.
+        let other = moved.clone();
+        assert!(Arc::ptr_eq(&other, &moved.moved()));
+    }
 
     #[test]
     fn positions() {

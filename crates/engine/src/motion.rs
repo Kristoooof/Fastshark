@@ -52,7 +52,7 @@ fn lp(a: &Lp, b: &Lp, t: f32) -> Option<Lp> {
         return Some(Lp::Linear { px: p + (r - p) * t, pct: q + (s - q) * t });
     }
     let calc = |l: &Lp| match l {
-        Lp::Linear { px, pct } => Calc::Sum(vec![Calc::Px(*px), Calc::Pct(*pct)]),
+        Lp::Linear { px, pct } => Calc::Sum(Box::new(vec![Calc::Px(*px), Calc::Pct(*pct)])),
         Lp::Calc(c) => Calc::clone(c),
     };
     let (a, b) = (calc(a), calc(b));
@@ -60,7 +60,7 @@ fn lp(a: &Lp, b: &Lp, t: f32) -> Option<Lp> {
     if depth(&a).max(depth(&b)) > 12 {
         return None;
     }
-    Some(Lp::Calc(Arc::new(Calc::Sum(vec![Calc::Mul(Box::new(a), 1.0 - t), Calc::Mul(Box::new(b), t)]))))
+    Some(Lp::Calc(Arc::new(Calc::Sum(Box::new(vec![Calc::Mul(Box::new(a), 1.0 - t), Calc::Mul(Box::new(b), t)])))))
 }
 
 fn size(a: &Size, b: &Size, t: f32) -> Option<Size> {

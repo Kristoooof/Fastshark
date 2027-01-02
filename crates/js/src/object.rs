@@ -96,7 +96,8 @@ pub struct Linked {
     pub strict: bool,
     pub code: Arc<Code>,
     pub children: Box<[OnceCell<Rc<Unlinked>>]>,
-    pub templates: RefCell<HashMap<u32, Obj>>,
+    /// The objects of tagged templates, which few functions have.
+    pub templates: RefCell<Vec<(u32, Obj)>>,
     /// The regular expressions in the source, compiled.
     pub regexes: Box<[OnceCell<RegExp>]>,
     /// Which script or module the code belongs to.
@@ -107,6 +108,7 @@ pub struct Linked {
 
 /// All that a call looks at comes at once.
 const _: () = assert!(std::mem::offset_of!(Linked, prepares) <= 64);
+const _: () = assert!(size_of::<Linked>() <= 256);
 
 /// The code of a function that is running. The function is on the stack or in
 /// its frame all the time, and keeps the code alive.
@@ -866,7 +868,7 @@ pub fn trace_linked(c: &Linked, m: &mut Marker) {
     if c.heat.traced.replace(m.generation) == m.generation {
         return;
     }
-    c.templates.borrow().values().for_each(|o| m.object(*o));
+    c.templates.borrow().iter().for_each(|(_, o)| m.object(*o));
     // Machine code of inner functions waits for the next time one is made.
     c.children.iter().filter_map(OnceCell::get).for_each(|c| trace_code(c, m));
     if !c.is_warm.get() {

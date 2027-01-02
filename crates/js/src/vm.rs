@@ -1350,7 +1350,7 @@ impl Vm {
         self.error(Proto::SyntaxError, m)
     }
 
-    pub(crate) fn not_syntax(&mut self, e: &SyntaxError, source: &Source) -> Value {
+    pub(crate) fn not_syntax(&mut self, e: &SyntaxError, source: &Arc<Source>) -> Value {
         let (line, column) = source.place(e.pos);
         self.syntax_error(&format!("{} ({}:{line}:{column})", e.message, source.name))
     }
@@ -1439,9 +1439,9 @@ impl Vm {
     }
 
     pub fn compile(&mut self, source: &Arc<Source>, module: bool) -> Res<Arc<Code>> {
-        let compiled = crate::parser::parse_lazily(&source.text, module, self.limits.lazy_from).and_then(|p| {
+        let compiled = crate::parser::parse_lazily(&source.text(), module, self.limits.lazy_from).and_then(|p| {
             let code = crate::compiler::compile(&p, source.clone());
-            if source.text.len() > crate::pieces::LONG {
+            if source.len() > crate::pieces::LONG {
                 // Taking a big tree apart is work for somebody else.
                 let _ = std::thread::Builder::new().stack_size(32 << 20).spawn(move || drop(p));
             }
@@ -4429,7 +4429,7 @@ impl Vm {
     }
 
     fn template(&mut self, linked: &Linked, i: u32) -> Obj {
-        if let Some(o) = linked.templates.borrow().get(&i) {
+        if let Some((_, o)) = linked.templates.borrow().iter().find(|t| t.0 == i) {
             return *o;
         }
         let quasis = &linked.code.templates[i as usize];
@@ -4444,7 +4444,7 @@ impl Vm {
             vm.heap.restrict(o, true);
             o
         });
-        linked.templates.borrow_mut().insert(i, o);
+        linked.templates.borrow_mut().push((i, o));
         self.heap.keep(o);
         o
     }
@@ -4453,7 +4453,8 @@ impl Vm {
     fn callee_name(&mut self, linked: &Linked, v: &Value) -> String {
         let code = &linked.code;
         let pos = code.position(self.pc.saturating_sub(1)) as usize;
-        let before = code.source.text.get(..pos).unwrap_or_default();
+        let text = code.source.around(pos.saturating_sub(400), pos);
+        let before = text.get(..pos).unwrap_or_default();
         let is_part = |c: char| crate::unicode::is_name_part(c) || c == '.' || c == '#';
         let word: String = before.chars().rev().take_while(|c| is_part(*c)).take(80).collect();
         let word: String = word.chars().rev().collect();

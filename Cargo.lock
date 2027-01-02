@@ -1477,6 +1477,7 @@ dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
  "cranelift-native",
+ "flate2",
  "icu_casemap",
  "icu_properties",
  "libc",

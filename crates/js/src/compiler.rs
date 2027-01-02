@@ -162,7 +162,7 @@ enum Bind {
 
 pub fn compile(p: &Program, source: Arc<Source>) -> Result<Arc<Code>> {
     let mut c = Compiler::new(source, p.module);
-    let end = c.source.text.len() as u32;
+    let end = c.source.len() as u32;
     let mut code = new_code("".into(), FunctionKind::Normal, p.strict, c.source.clone(), (0, end));
     code.is_async = p.module;
     c.begin(code);
@@ -197,7 +197,7 @@ pub fn compile_function(f: &Function, source: Arc<Source>) -> Result<Arc<Code>> 
 /// A program for `eval`, which sees the variables in `scope`.
 pub fn compile_eval(p: &Program, source: Arc<Source>, scope: &EvalScope, count: usize) -> Result<Arc<Code>> {
     let mut c = Compiler::new(source, false);
-    let end = c.source.text.len() as u32;
+    let end = c.source.len() as u32;
     // Stands for everything around: its variables are those of the closure.
     c.begin(new_code("".into(), FunctionKind::Arrow, scope.strict, c.source.clone(), (0, end)));
     let level = |l: &Level| Scope {
@@ -232,7 +232,9 @@ pub fn compile_eval(p: &Program, source: Arc<Source>, scope: &EvalScope, count: 
 /// have the places that its closures already use.
 pub fn compile_skipped(outer: &Code, l: &Lazy) -> Arc<Code> {
     let source = outer.source.clone();
-    let parsed = crate::parser::parse_skipped(&source.text, &l.skipped, outer.kind, outer.strict, l.start);
+    let read = |text: &str| crate::parser::parse_skipped(text, &l.skipped, outer.kind, outer.strict, l.start);
+    // What comes behind the function may be cut off in the middle.
+    let parsed = read(&source.around(l.start as usize, outer.range.1 as usize)).or_else(|_| read(&source.text()));
     let made = parsed.and_then(|f| {
         let mut c = Compiler::new(source.clone(), false);
         // Stands for everything around the function.
@@ -3246,7 +3248,7 @@ impl Compiler {
             // What its names mean is only known here.
             let all = Skipped { lazy_from: u32::MAX, ..Skipped::clone(l) };
             let source = self.source.clone();
-            let full = crate::parser::parse_skipped(&source.text, &all, f.kind, f.strict, f.source.0)?;
+            let full = crate::parser::parse_skipped(&source.text(), &all, f.kind, f.strict, f.source.0)?;
             return self.function_code(&full, Some(&code.name), own);
         }
         self.begin(code);

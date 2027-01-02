@@ -140,7 +140,7 @@ fn shape(name: &str, args: &[Cv]) -> Option<Shape<Calc>> {
             let [a, b, c, d] = <[Calc; 4]>::try_from(v).ok()?;
             let from_end = |l: Vec<Calc>| {
                 let less = l.into_iter().map(|c| Calc::Mul(Box::new(c), -1.0));
-                Calc::Sum(std::iter::once(Calc::Pct(100.0)).chain(less).collect())
+                Calc::Sum(Box::new(std::iter::once(Calc::Pct(100.0)).chain(less).collect()))
             };
             let sides = if name == "xywh" {
                 [b.clone(), from_end(vec![a.clone(), c]), from_end(vec![b, d]), a]

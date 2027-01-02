@@ -44,14 +44,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Only the same script has its functions at the same places.
 fn number_of(code: &Code) -> u64 {
-    let mut h = FastHasher::default();
-    h.write(code.source.name.as_bytes());
-    h.write(code.source.text.as_bytes());
-    h.finish()
+    code.source.number(|text| {
+        let mut h = FastHasher::default();
+        h.write(code.source.name.as_bytes());
+        h.write(text.as_bytes());
+        h.finish()
+    })
 }
 
 fn is_large(code: &Code) -> bool {
-    code.source.text.len() >= MIN_LENGTH
+    code.source.len() >= MIN_LENGTH
 }
 
 impl Habits {

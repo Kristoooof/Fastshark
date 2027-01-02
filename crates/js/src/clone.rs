@@ -545,7 +545,7 @@ mod tests {
 
     fn eval(vm: &mut Vm, text: &str) -> Value {
         let source = crate::code::Source::new("test", text);
-        let ast = crate::parser::parse(&source.text, false).unwrap_or_else(|e| panic!("{}", e.message));
+        let ast = crate::parser::parse(&source.text(), false).unwrap_or_else(|e| panic!("{}", e.message));
         let code = crate::compiler::compile(&ast, source).unwrap_or_else(|e| panic!("{}", e.message));
         let r = vm.enter(|vm| vm.run_code(&code));
         let v = r.unwrap_or_else(|e| panic!("{}", vm.display(&e)));

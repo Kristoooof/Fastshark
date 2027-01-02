@@ -9,7 +9,7 @@ use image::{DynamicImage, ImageDecoder, ImageReader, Limits, imageops};
 use resvg::{tiny_skia, usvg};
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -555,7 +555,7 @@ type Moved = (Option<Wake>, Option<Sender<Arc<ImageData>>>);
 pub struct ImageCache {
     state: Mutex<State>,
     ready: Condvar,
-    budget: usize,
+    budget: AtomicUsize,
     /// Called on a worker thread after a background decode.
     wake: Mutex<Option<Wake>>,
     /// Called when pictures that move have another frame, and the way to the
@@ -570,7 +570,7 @@ impl ImageCache {
         Arc::new(ImageCache {
             state: Mutex::default(),
             ready: Condvar::new(),
-            budget,
+            budget: AtomicUsize::new(budget),
             wake: Mutex::new(None),
             moved: Mutex::default(),
             scale: AtomicU32::new(1f32.to_bits()),
@@ -579,6 +579,11 @@ impl ImageCache {
 
     fn scale(&self) -> f32 {
         f32::from_bits(self.scale.load(Ordering::Relaxed))
+    }
+
+    /// How many bytes of bitmaps are kept.
+    pub fn set_budget(&self, bytes: usize) {
+        self.budget.store(bytes, Ordering::Relaxed);
     }
 
     pub fn set_scale(&self, scale: f32) {
@@ -745,7 +750,8 @@ impl ImageCache {
         if let Some(old) = s.entries.insert(key, Entry { image, bitmap, last_used }) {
             s.bytes -= old.bitmap.map_or(0, |b| b.pixels.len() * 4);
         }
-        while s.bytes > self.budget && s.entries.len() > 1 {
+        let budget = self.budget.load(Ordering::Relaxed);
+        while s.bytes > budget && s.entries.len() > 1 {
             let Some(oldest) = s.entries.iter().filter(|(k, _)| **k != key).min_by_key(|(_, e)| e.last_used) else {
                 break;
             };

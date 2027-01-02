@@ -26,11 +26,12 @@ const ENOUGH: i64 = 3_000_000;
 /// A picture that has to be shown so soon would come too late, together with
 /// those that wait for it. If no other needs it, it is left out.
 const SOON: i64 = 45_000;
-/// From so many bytes on, what was played half a minute ago is let go. Pages
+/// From so many bytes on, what was played some time ago is let go. Pages
 /// see that in `buffered` and load it again after a jump back.
-const PLENTY: [usize; 2] = [24 << 20, 3 << 20];
-/// Compressed bytes of one film. More is refused, as in other browsers.
-pub const MAX_BYTES: [usize; 2] = [120 << 20, 12 << 20];
+const PLENTY: [usize; 2] = [12 << 20, 2 << 20];
+/// Compressed bytes of one film. More is refused, as in other browsers, and
+/// players then load less ahead. Two minutes of 1080p, or 20 seconds of 4K.
+pub const MAX_BYTES: [usize; 2] = [64 << 20, 8 << 20];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event {
@@ -1151,7 +1152,7 @@ fn finish(shared: &Arc<Shared>, on: bool, about: bool) {
 fn make_room(f: &mut Feed, now: i64, bytes: usize) -> bool {
     [&mut f.video, &mut f.audio].into_iter().zip(MAX_BYTES.into_iter().zip(PLENTY)).all(|(t, (limit, plenty))| {
         let Some(t) = t else { return true };
-        t.evict(now - 25_000_000, plenty);
+        t.evict(now - 15_000_000, plenty);
         let room = limit.saturating_sub(bytes);
         if t.bytes() > room {
             t.evict(now, room);

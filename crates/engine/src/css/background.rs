@@ -356,7 +356,7 @@ pub fn position(w: &[&Cv]) -> Option<(Calc, Calc)> {
         let offset = w.get(i + 1).and_then(|c| length(c));
         // An offset belongs to the keyword only in the three and four value forms.
         let long = w.len() > 2;
-        let from_end = |o: Calc| Calc::Sum(vec![Calc::Pct(100.0), Calc::Mul(Box::new(o), -1.0)]);
+        let from_end = |o: Calc| Calc::Sum(Box::new(vec![Calc::Pct(100.0), Calc::Mul(Box::new(o), -1.0)]));
         let mut used = false;
         let mut side = |end: bool| match &offset {
             Some(o) if long => {

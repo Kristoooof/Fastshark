@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -146,14 +146,35 @@ fn type_of(doc: &Document, n: NodeId) -> Option<Type> {
 
 pub fn compile(name: &str, text: &str, module: bool) -> Loaded {
     let source = Source::new(name, text);
-    let code = parser::parse(&source.text, module).and_then(|p| compiler::compile(&p, source.clone()));
-    if source.text.len() > 1 << 20 {
+    let code = parser::parse(&source.text(), module).and_then(|p| compiler::compile(&p, source.clone()));
+    let code = if source.len() > 128 << 10 { code.map(without_holes) } else { code };
+    if source.len() > 1 << 20 {
         crate::release_memory();
     }
     code.map_err(|e| {
         let (line, column) = source.place(e.pos);
         format!("SyntaxError: {} ({name}:{line}:{column})", e.message)
     })
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// See [`Code::moved`].
+fn without_holes(code: Arc<Code>) -> Arc<Code> {
+    let (from, to) = (Mutex::new(Some(code)), Mutex::new(None));
+    let work = || {
+        let code = lock(&from).take();
+        *lock(&to) = code.map(Code::moved);
+    };
+    std::thread::scope(|s| {
+        let thread = std::thread::Builder::new().name("move".into()).stack_size(STACK_SIZE);
+        // Without a thread it stays as it is.
+        let _ = thread.spawn_scoped(s, work).map(|t| t.join());
+    });
+    let old = lock(&from).take();
+    lock(&to).take().or(old).unwrap_or_else(|| unreachable!("code is in one of them"))
 }
 
 /// Compiled code, shared between the tabs of the site.
@@ -761,7 +782,7 @@ pub fn module_arrived(vm: &mut Vm, url: String, result: Loaded) {
         Ok(code) => {
             world(vm).loader.codes.push(code.clone());
             let is_data = request_parts(&url).1.is_some();
-            let text = code.source.text.clone();
+            let text = code.source.text();
             let added = |vm: &mut Vm| {
                 if is_data {
                     return vm.add_json_module(&url, &text).map(|m| (m, Vec::new()));

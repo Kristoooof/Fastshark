@@ -135,7 +135,7 @@ impl Machine {
 pub struct Heat {
     seen: OnceCell<Box<[Cell<u8>]>>,
     pub machine: RefCell<Option<Rc<Machine>>>,
-    draft: RefCell<Option<Draft>>,
+    draft: RefCell<Option<Box<Draft>>>,
     /// How often it was translated, and how often a guess was wrong since.
     tries: Cell<u8>,
     wrong: Cell<u32>,
@@ -456,7 +456,7 @@ impl Vm {
                         return Left::Refused;
                     };
                     d.pins.objects.iter().for_each(|o| self.heap.keep(*o));
-                    *heat.draft.borrow_mut() = Some(d);
+                    *heat.draft.borrow_mut() = Some(Box::new(d));
                 }
                 if heat.draft.borrow().as_ref().is_none_or(|d| d.text.get().is_none()) {
                     // Another thread is still at work.

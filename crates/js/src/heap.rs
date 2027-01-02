@@ -291,10 +291,14 @@ pub struct Heap {
     /// New objects that something refers to which only full collections see.
     kept: Vec<Obj>,
     limit: usize,
+    /// Rather look for garbage more often than let it pile up.
+    thrifty: bool,
     /// What was alive after the last collection.
     live: usize,
-    /// Collect when long strings take more than this.
+    /// Collect when long strings take more than this, and how much those did
+    /// that stayed.
     texts: usize,
+    live_texts: usize,
 }
 
 /// The world that an object of the embedding program belongs to: its number
@@ -462,8 +466,10 @@ impl Heap {
             open: Default::default(),
             kept: Vec::new(),
             limit: MIN_LIMIT,
+            thrifty: false,
             live: 0,
             texts: TEXT_ROOM,
+            live_texts: 0,
         }
     }
 
@@ -587,9 +593,26 @@ impl Heap {
         Obj(i)
     }
 
+    /// A page that is set up makes less than one that is being built, and it
+    /// may stay open for hours.
+    pub fn be_thrifty(&mut self) {
+        self.thrifty = true;
+        self.limit = self.limit_now();
+        self.texts = self.texts_now();
+    }
+
+    fn texts_now(&self) -> usize {
+        if self.thrifty { self.live_texts * 3 / 2 + TEXT_ROOM / 4 } else { self.live_texts * 2 + TEXT_ROOM }
+    }
+
+    fn limit_now(&self) -> usize {
+        if self.thrifty { (self.live / 2).max(MIN_LIMIT / 4) } else { self.live.max(MIN_LIMIT) }
+    }
+
     /// Whether enough has happened that looking for garbage pays off.
     pub fn is_worn(&self) -> bool {
         self.grown + self.debt > (self.live / 8).max(2 << 20)
+            || long_texts() > self.live_texts + self.live_texts / 8 + (2 << 20)
     }
 
     /// Gives back what the tables have in reserve, once a page is set up.
@@ -1499,9 +1522,10 @@ impl Heap {
         self.generation = self.generation.wrapping_add(1);
         self.kept.clear();
         (self.debt, self.grown, self.soon) = (0, 0, NURSERY);
-        self.limit = live.max(MIN_LIMIT);
         self.live = live;
-        self.texts = long_texts() * 2 + TEXT_ROOM;
+        self.limit = self.limit_now();
+        self.live_texts = long_texts();
+        self.texts = self.texts_now();
     }
 }
 

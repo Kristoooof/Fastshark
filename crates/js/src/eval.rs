@@ -131,8 +131,8 @@ impl Vm {
         let hidden = |n: &Name| n.strip_prefix('#').map(Name::from);
         let secrets: Vec<Name> = s.levels.iter().flat_map(|l| &l.names).filter_map(|n| hidden(&n.0)).collect();
         let source = Source::new("eval", &text.to_source());
-        self.may_run(&source.text)?;
-        let made = crate::parser::parse_eval(&source.text, s.strict, s.around, &secrets)
+        self.may_run(&source.text())?;
+        let made = crate::parser::parse_eval(&source.text(), s.strict, s.around, &secrets)
             .and_then(|p| crate::compiler::compile_eval(&p, source.clone(), s, around.captures.len()));
         let code: Arc<Code> = made.map_err(|e| self.not_syntax(&e, &source))?;
         self.declare_globals(&code, true)?;
@@ -148,10 +148,10 @@ impl Vm {
 
     /// Runs a program outside of all functions.
     pub(crate) fn indirect_eval(&mut self, source: &Arc<Source>) -> Res {
-        self.may_run(&source.text)?;
+        self.may_run(&source.text())?;
         let outside = crate::code::Level { is_function: true, ..Default::default() };
         let scope = crate::code::EvalScope { levels: vec![outside], ..Default::default() };
-        let made = crate::parser::parse_eval(&source.text, false, scope.around, &[])
+        let made = crate::parser::parse_eval(&source.text(), false, scope.around, &[])
             .and_then(|p| crate::compiler::compile_eval(&p, source.clone(), &scope, 0));
         let code = made.map_err(|e| self.not_syntax(&e, source))?;
         self.declare_globals(&code, true)?;

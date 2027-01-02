@@ -11,10 +11,12 @@ pub enum Calc {
     Px(f32),
     Pct(f32),
     Unit(f32, Unit),
-    Sum(Vec<Calc>),
+    /// Lists lie elsewhere: style sheets have a hundred thousand lengths, and
+    /// hardly any is one.
+    Sum(Box<Vec<Calc>>),
     Mul(Box<Calc>, f32),
-    Min(Vec<Calc>),
-    Max(Vec<Calc>),
+    Min(Box<Vec<Calc>>),
+    Max(Box<Vec<Calc>>),
     /// To a multiple of the second.
     Round(Rounding, Box<[Calc; 2]>),
     /// Only the layout knows.
@@ -134,10 +136,10 @@ impl Calc {
                     Unit::Cqmax => u.cw.max(u.ch) / 100.0,
                 },
             ),
-            Calc::Sum(v) => Calc::Sum(all(v)),
+            Calc::Sum(v) => Calc::Sum(Box::new(all(v))),
             Calc::Mul(a, k) => Calc::Mul(Box::new(a.absolute(u)), *k),
-            Calc::Min(v) => Calc::Min(all(v)),
-            Calc::Max(v) => Calc::Max(all(v)),
+            Calc::Min(v) => Calc::Min(Box::new(all(v))),
+            Calc::Max(v) => Calc::Max(Box::new(all(v))),
             Calc::Round(how, v) => Calc::Round(*how, Box::new(v.each_ref().map(|c| c.absolute(u)))),
             Calc::Anchor(a) => Calc::Anchor(Arc::new(super::anchor::Anchor {
                 or: a.or.as_ref().map(|c| c.absolute(u)),
@@ -162,9 +164,9 @@ impl Calc {
         let all = |v: &[Calc]| v.iter().map(|c| c.with_anchors(f)).collect::<Option<Vec<_>>>();
         Some(match self {
             Calc::Anchor(a) => f(a)?,
-            Calc::Sum(v) => Calc::Sum(all(v)?),
-            Calc::Min(v) => Calc::Min(all(v)?),
-            Calc::Max(v) => Calc::Max(all(v)?),
+            Calc::Sum(v) => Calc::Sum(Box::new(all(v)?)),
+            Calc::Min(v) => Calc::Min(Box::new(all(v)?)),
+            Calc::Max(v) => Calc::Max(Box::new(all(v)?)),
             Calc::Mul(a, k) => Calc::Mul(Box::new(a.with_anchors(f)?), *k),
             Calc::Round(how, v) => Calc::Round(*how, Box::new([v[0].with_anchors(f)?, v[1].with_anchors(f)?])),
             other => other.clone(),
@@ -179,7 +181,7 @@ impl Calc {
             Calc::Unit(..) | Calc::Anchor(_) => return None,
             Calc::Sum(v) => {
                 let mut acc = (0.0, 0.0);
-                for c in v {
+                for c in &**v {
                     let (a, b) = c.linear()?;
                     acc = (acc.0 + a, acc.1 + b);
                 }
@@ -300,12 +302,12 @@ fn term(v: &Cv) -> Option<Calc> {
             let list = || split_commas(args).map(sum).collect::<Option<Vec<_>>>().filter(|l| !l.is_empty());
             match name.as_str() {
                 "calc" | "-webkit-calc" => sum(args),
-                "min" => Some(Calc::Min(list()?)),
-                "max" => Some(Calc::Max(list()?)),
+                "min" => Some(Calc::Min(Box::new(list()?))),
+                "max" => Some(Calc::Max(Box::new(list()?))),
                 "clamp" => {
                     let l = list()?;
                     let [lo, val, hi] = <[Calc; 3]>::try_from(l).ok()?;
-                    Some(Calc::Max(vec![lo, Calc::Min(vec![val, hi])]))
+                    Some(Calc::Max(Box::new(vec![lo, Calc::Min(Box::new(vec![val, hi]))])))
                 }
                 "round" => {
                     let parts: Vec<&[Cv]> = split_commas(args).collect();
@@ -379,5 +381,5 @@ fn sum(v: &[Cv]) -> Option<Calc> {
         }
         i += 1;
     }
-    Some(if terms.len() == 1 { terms.remove(0) } else { Calc::Sum(terms) })
+    Some(if terms.len() == 1 { terms.remove(0) } else { Calc::Sum(Box::new(terms)) })
 }

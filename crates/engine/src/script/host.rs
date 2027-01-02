@@ -1038,7 +1038,7 @@ fn webgl(vm: &mut Vm, _: Call) -> Res {
 pub fn kit(vm: &mut Vm, name: &str, text: &str, code: &OnceLock<Option<Arc<Code>>>) -> Res {
     let compile = || {
         let source = Source::platform(name, text);
-        let code = parser::parse(&source.text, false).and_then(|p| compiler::compile(&p, source.clone()));
+        let code = parser::parse(&source.text(), false).and_then(|p| compiler::compile(&p, source.clone()));
         code.map_err(|e| eprintln!("{name}.js, line {}: {}", source.place(e.pos).0, e.message)).ok()
     };
     match code.get_or_init(compile) {

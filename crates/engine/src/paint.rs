@@ -868,14 +868,16 @@ pub mod spare {
     /// Smaller ones are quick to get.
     const LEAST: usize = 16 << 10;
 
-    static ALL: Mutex<(Vec<Vec<u32>>, Option<Instant>)> = Mutex::new((Vec::new(), None));
+    /// With when each was used last, the latest at the end.
+    static ALL: Mutex<Vec<(Vec<u32>, Instant)>> = Mutex::new(Vec::new());
 
     pub(super) fn take(n: usize) -> Vec<u32> {
         if n >= LEAST {
             let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
             let fits = |v: &Vec<u32>| v.capacity() >= n && v.capacity() <= n + n / 2;
-            if let Some(i) = all.0.iter().position(fits) {
-                let mut v = all.0.swap_remove(i);
+            // The latest, so that those nobody needs grow old.
+            if let Some(i) = all.iter().rposition(|v| fits(&v.0)) {
+                let mut v = all.remove(i).0;
                 drop(all);
                 v.clear();
                 v.resize(n, 0);
@@ -890,21 +892,16 @@ pub mod spare {
             return;
         }
         let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
-        all.1 = Some(Instant::now());
-        if all.0.iter().map(Vec::capacity).sum::<usize>() + v.capacity() <= MOST {
-            all.0.push(v);
+        if all.iter().map(|v| v.0.capacity()).sum::<usize>() + v.capacity() <= MOST {
+            all.push((v, Instant::now()));
         }
     }
 
     /// Gives them back once nobody needs them. Returns when to ask again.
     pub fn tidy(now: Instant) -> Option<Instant> {
         let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
-        let due = all.1? + REST;
-        if due > now {
-            return Some(due);
-        }
-        *all = (Vec::new(), None);
-        None
+        all.retain(|v| v.1 + REST > now);
+        all.first().map(|v| v.1 + REST)
     }
 }
 

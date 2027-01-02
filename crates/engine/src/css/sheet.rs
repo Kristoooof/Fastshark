@@ -6,7 +6,7 @@ use super::frame::FramePart;
 use super::motion::{Compose, Easing, Keyframe, Keyframes};
 use super::property::font_width;
 use super::property::{ContentPart, Declaration, Property, parse_declaration};
-use super::selector::{Names, Needs, Pseudo, Reach, Selector, Traits, nested, parse_list, split};
+use super::selector::{Names, Needs, Pseudo, Reach, Selector, Sharing, Traits, nested, parse_list, split};
 use super::syntax::{Cv, parse_values, scan_until, split_commas, strip_comments, words};
 use super::values::{Calc, UnitContext, length};
 use crate::fast::HashMap;
@@ -17,7 +17,8 @@ use url::Url;
 #[derive(Debug)]
 pub struct Rule {
     pub selectors: Vec<Selector>,
-    pub declarations: Vec<Declaration>,
+    /// Shared with all rules that say the same, which are many.
+    pub declarations: Arc<[Declaration]>,
     /// Index into [`Stylesheet::media`].
     media: Option<u32>,
     /// Index into [`Stylesheet::containers`].
@@ -121,6 +122,9 @@ pub struct Stylesheet {
     /// Registered custom properties.
     pub registered: Vec<Registered>,
     pub traits: Traits,
+    /// Only while it is read: where addresses begin, and what was read already.
+    base: Option<Url>,
+    known: HashMap<Box<str>, Arc<[Declaration]>>,
 }
 
 /// Names and values as they are written.
@@ -766,12 +770,20 @@ impl Stylesheet {
     /// `base` is what relative addresses inside the sheet refer to.
     pub fn parse(src: &str, base: Option<&Url>) -> Stylesheet {
         let src = strip_comments(src.trim_start_matches('\u{feff}'));
-        let mut s = Stylesheet { source_len: src.len(), measures: measures(&src), ..Default::default() };
+        let mut s =
+            Stylesheet { source_len: src.len(), measures: measures(&src), base: base.cloned(), ..Default::default() };
+        let sharing = Sharing::new();
         s.block(&src, &Place::default(), 0);
+        drop(sharing);
         s.rules.shrink_to_fit();
-        if let Some(base) = base {
-            s.resolve_urls(base);
+        if let Some(base) = s.base.take() {
+            for f in s.fonts.iter_mut().flat_map(|f| &mut f.sources) {
+                if let Ok(full) = base.join(f) {
+                    *f = full.into();
+                }
+            }
         }
+        s.known = HashMap::default();
         s.build_index();
         s
     }
@@ -927,8 +939,23 @@ impl Stylesheet {
         }
     }
 
-    fn resolve_urls(&mut self, base: &Url) {
-        for d in self.rules.iter_mut().flat_map(|r| &mut r.declarations) {
+    /// What is between the brackets of a rule.
+    fn block_of(&mut self, body: &str) -> Arc<[Declaration]> {
+        let body = body.trim();
+        if let Some(d) = self.known.get(body) {
+            return d.clone();
+        }
+        let mut all = parse_declarations(body);
+        if let Some(base) = &self.base {
+            Self::resolve_urls(&mut all, base);
+        }
+        let all: Arc<[Declaration]> = all.into();
+        self.known.insert(body.into(), all.clone());
+        all
+    }
+
+    fn resolve_urls(all: &mut [Declaration], base: &Url) {
+        for d in all {
             // Nobody will know later where these came from.
             if let Property::Custom(_, v) = &mut d.property
                 && let Some(new) = with_whole_urls(v, base)
@@ -942,7 +969,10 @@ impl Stylesheet {
             }
             let images = match &mut d.property {
                 Property::Layers { part: Part::Images(images), .. } => &mut images[..],
-                Property::Frame(FramePart::Source(image)) => std::slice::from_mut(image),
+                Property::Frame(p) => match &mut **p {
+                    FramePart::Source(image) => std::slice::from_mut(image),
+                    _ => &mut [],
+                },
                 _ => &mut [],
             };
             for i in images {
@@ -952,11 +982,6 @@ impl Stylesheet {
                 {
                     *i = Image::Url(full.as_str().into());
                 }
-            }
-        }
-        for s in self.fonts.iter_mut().flat_map(|f| &mut f.sources) {
-            if let Ok(full) = base.join(s) {
-                *s = full.into();
             }
         }
     }
@@ -1005,12 +1030,12 @@ impl Stylesheet {
     }
 
     fn declare(&mut self, selectors: Vec<Selector>, body: &str, place: &Place) {
-        let declarations = parse_declarations(body);
+        let declarations = self.block_of(body);
         if declarations.is_empty() {
             return;
         }
         self.moves |= declarations.iter().any(|d| matches!(d.property, Property::Motion(_)));
-        for d in &declarations {
+        for d in declarations.iter() {
             if let Property::Content(Some(parts)) = &d.property {
                 for p in parts.iter() {
                     if let ContentPart::Attr(a) = p {
@@ -1048,6 +1073,8 @@ impl Stylesheet {
                 }
             }
         }
+        self.index.named.values_mut().for_each(Vec::shrink_to_fit);
+        self.index.named.shrink_to_fit();
     }
 
     pub fn dynamic_selectors(&self) -> impl Iterator<Item = &Selector> {

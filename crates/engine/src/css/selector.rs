@@ -5,8 +5,9 @@ use crate::dom::{Document, Mark, NodeId, Odd};
 use crate::fast::FastHasher;
 use crate::fast::{HashMap, HashSet};
 use crate::state::{Filled, State};
+use std::cell::RefCell;
 use std::hash::Hasher;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Combinator {
@@ -108,9 +109,9 @@ enum AttrOp {
 
 #[derive(Clone, Debug)]
 enum Simple {
-    Tag(Box<str>),
-    Id(Box<str>),
-    Class(Box<str>),
+    Tag(Arc<str>),
+    Id(Arc<str>),
+    Class(Arc<str>),
     Attr {
         name: Box<str>,
         op: AttrOp,
@@ -628,6 +629,41 @@ fn list(src: &str, depth: u32, forgiving: bool) -> Option<Vec<Selector>> {
     }
 }
 
+thread_local! {
+    static NAMES: RefCell<Option<HashSet<Arc<str>>>> = const { RefCell::new(None) };
+}
+
+/// While it lives, selectors share their names: a style sheet says the same
+/// ones again and again.
+pub struct Sharing;
+
+impl Sharing {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Sharing {
+        NAMES.with(|n| *n.borrow_mut() = Some(HashSet::default()));
+        Sharing
+    }
+}
+
+impl Drop for Sharing {
+    fn drop(&mut self) {
+        NAMES.with(|n| *n.borrow_mut() = None);
+    }
+}
+
+fn shared(name: &str) -> Arc<str> {
+    NAMES.with(|n| {
+        let mut n = n.borrow_mut();
+        let Some(all) = n.as_mut() else { return name.into() };
+        if let Some(s) = all.get(name) {
+            return s.clone();
+        }
+        let s: Arc<str> = name.into();
+        all.insert(s.clone());
+        s
+    })
+}
+
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
@@ -767,7 +803,7 @@ impl<'a> Parser<'a> {
         if !self.eat('*')
             && let Some(n) = self.ident()
         {
-            out.push(Simple::Tag(n.to_ascii_lowercase().into()));
+            out.push(Simple::Tag(shared(&n.to_ascii_lowercase())));
             *spec += TAG;
         }
         // Namespaced type selectors are treated as their local name.
@@ -775,19 +811,19 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             out.clear();
             if !self.eat('*') {
-                out.push(Simple::Tag(self.name()?.to_ascii_lowercase().into()));
+                out.push(Simple::Tag(shared(&self.name()?.to_ascii_lowercase())));
             }
         }
         loop {
             match self.peek() {
                 Some('#') => {
                     self.pos += 1;
-                    out.push(Simple::Id(self.ident()?.into()));
+                    out.push(Simple::Id(shared(&self.ident()?)));
                     *spec += ID;
                 }
                 Some('.') => {
                     self.pos += 1;
-                    out.push(Simple::Class(self.ident()?.into()));
+                    out.push(Simple::Class(shared(&self.ident()?)));
                     *spec += CLASS;
                 }
                 Some('[') => {

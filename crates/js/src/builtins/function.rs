@@ -150,8 +150,9 @@ fn to_string(vm: &mut Vm, c: Call) -> Res {
             let name = vm.name_of(f);
             return Ok(native_text(vm, &name.to_text()));
         }
-        let text = code.source.text.get(code.range.0 as usize..code.range.1 as usize).unwrap_or_default();
-        return Ok(Value::Str(Str::from_source(text)));
+        let range = code.range.0 as usize..code.range.1 as usize;
+        let text = code.source.around(range.start, range.end);
+        return Ok(Value::Str(Str::from_source(text.get(range).unwrap_or_default())));
     }
     let name = match vm.heap.find(f, k::NAME).map(|s| s.value) {
         Some(Value::Str(s)) => s.to_text(),

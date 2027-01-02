@@ -889,7 +889,7 @@ fn prelude() -> Option<&'static Arc<fastshark_js::code::Code>> {
         let source = fastshark_js::code::Source::platform("fastshark", include_str!("prelude.js"));
         // Written by `cargo run -p fastshark-js --example contents`; a test
         // notices if that was forgotten.
-        let ast = fastshark_js::parser::parse_with(&source.text, include_str!("prelude.txt"));
+        let ast = fastshark_js::parser::parse_with(&source.text(), include_str!("prelude.txt"));
         match ast.and_then(|p| fastshark_js::compiler::compile(&p, source.clone())) {
             Ok(c) => Some(c),
             Err(e) => unreachable!("prelude, line {}: {}", source.place(e.pos).0, e.message),
@@ -2082,6 +2082,9 @@ impl World {
 const FRAME: Duration = Duration::from_millis(16);
 /// A page that has not changed for this long gives back some memory.
 const REST_AFTER: Duration = Duration::from_secs(5);
+/// A page that never rests, because a film or an animation goes on, is tidied
+/// up this often. It takes some 30 ms for a large one.
+const TIDY_EVERY: Duration = Duration::from_secs(10);
 
 fn event_loop(vm: &mut Vm, messages: &Receiver<(u64, Msg)>) {
     let due = |vm: &Vm| {
@@ -2093,6 +2096,7 @@ fn event_loop(vm: &mut Vm, messages: &Receiver<(u64, Msg)>) {
     };
     // Something that came while a service worker was about to go.
     let mut kept = None;
+    let mut tidy_at = Instant::now() + TIDY_EVERY;
     loop {
         let rest = world_ref(vm).and_then(|w| w.duty.as_ref()?.until());
         let wait = due(vm).into_iter().chain(rest).min().map(|t| t.saturating_duration_since(Instant::now()));
@@ -2144,7 +2148,21 @@ fn event_loop(vm: &mut Vm, messages: &Receiver<(u64, Msg)>) {
         if world(vm).leaving {
             return;
         }
-        if let Some(d) = &world(vm).duty
+        if tidy_at <= Instant::now() {
+            // Not while something waits, but not never either.
+            kept = kept.or_else(|| messages.try_recv().ok());
+            let late = tidy_at.elapsed() > TIDY_EVERY;
+            if kept.is_none() || late {
+                tidy_at = Instant::now() + TIDY_EVERY;
+                if vm.heap.is_worn() {
+                    vm.collect(&[]);
+                    vm.heap.shrink();
+                    crate::release_memory();
+                }
+            }
+        }
+        if kept.is_none()
+            && let Some(d) = &world(vm).duty
             && d.until().is_some_and(|t| t <= Instant::now())
             && d.worker.clone().rests(|| {
                 kept = messages.try_recv().ok();
@@ -2171,6 +2189,7 @@ fn work(vm: &mut Vm) {
     let w = world(vm);
     if w.setting_up && w.started.elapsed() > SETTING_UP.0 {
         w.setting_up = false;
+        vm.heap.be_thrifty();
         vm.limits.hot = fastshark_js::vm::Limits::default().hot;
     }
     let w = world(vm);
