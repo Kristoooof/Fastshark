@@ -13,6 +13,7 @@ pub mod convert;
 mod early;
 mod eval;
 mod free;
+pub mod gauge;
 pub mod heap;
 mod iterate;
 pub mod jit;

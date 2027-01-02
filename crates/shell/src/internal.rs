@@ -531,14 +531,16 @@ fn memory_page(sites: &Sites) -> String {
             key => key,
         };
         let _ = write!(rows, "<tr><td>{}<td>{}<td>{}", escape(name), r.pages, mb(used));
-        for v in [r.documents + r.styles, r.layouts, r.images + r.bitmaps, r.fonts] {
+        let parts = [r.scripts, r.documents + r.styles, r.layouts, r.images + r.bitmaps, r.films, r.fonts];
+        let rest = used.saturating_sub(parts.iter().sum());
+        for v in parts.into_iter().chain([rest]) {
             let _ = write!(rows, "<td>{}", mb(v));
         }
         for (id, by) in site.film() {
             let used = of(id);
             total += used;
             let by = if by.is_empty() { String::new() } else { format!(" – {}", escape(&by)) };
-            let _ = write!(rows, "<tr><td>&nbsp;&nbsp;↳ videó{by}<td><td>{}<td><td><td><td>", mb(used));
+            let _ = write!(rows, "<tr><td>&nbsp;&nbsp;↳ videó{by}<td><td>{}<td><td><td><td><td><td><td>", mb(used));
         }
     }
     let n = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);

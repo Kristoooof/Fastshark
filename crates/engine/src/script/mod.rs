@@ -2160,6 +2160,7 @@ fn event_loop(vm: &mut Vm, messages: &Receiver<(u64, Msg)>) {
             let late = tidy_at.elapsed() > TIDY_EVERY;
             if kept.is_none() || late {
                 tidy_at = Instant::now() + TIDY_EVERY;
+                vm.heap.tell();
                 if vm.heap.is_worn() {
                     vm.collect(&[]);
                     vm.heap.shrink();

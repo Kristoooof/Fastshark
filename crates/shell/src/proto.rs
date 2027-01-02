@@ -1146,6 +1146,10 @@ pub struct Report {
     pub images: usize,
     pub fonts: usize,
     pub bitmaps: usize,
+    /// Objects, code and text of scripts.
+    pub scripts: usize,
+    /// What is loaded of films.
+    pub films: usize,
     /// How often something was there already, had the same content, or was new.
     pub shared: (u64, u64),
     pub new: u64,
@@ -1153,7 +1157,7 @@ pub struct Report {
     pub confined: bool,
 }
 wire!(struct Report {
-    pages, documents, styles, layouts, images, fonts, bitmaps, shared, new, confined,
+    pages, documents, styles, layouts, images, fonts, bitmaps, scripts, films, shared, new, confined,
 });
 
 wire!(struct Viewport { width, height });

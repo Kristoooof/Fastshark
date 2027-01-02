@@ -1040,6 +1040,8 @@ impl Code {
 
     pub fn memory(&self) -> usize {
         size_of::<Code>()
+            + size_of_val(&*self.captures)
+            + self.body.as_ref().map_or(0, |_| size_of::<Body>())
             + self.ops.len() * size_of::<Op>()
             + self.names.len() * 16
             + self.consts.len() * size_of::<Const>()

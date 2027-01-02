@@ -4,6 +4,7 @@
 //! marks everything reachable from the roots and frees the rest. A mistake in
 //! the engine can thus at worst confuse a page, never corrupt memory.
 
+use crate::gauge::Gauge;
 use crate::object::Kind;
 use crate::region::Region;
 use crate::slots::Slots;
@@ -258,6 +259,7 @@ impl Marker {
 
 pub struct Heap {
     objects: Region<Option<Object>>,
+    gauge: Gauge,
     free: Vec<u32>,
     cells: Region<Option<Cell>>,
     free_cells: Vec<u32>,
@@ -469,6 +471,7 @@ impl Heap {
             thrifty: false,
             live: 0,
             texts: TEXT_ROOM,
+            gauge: Gauge::new(&crate::gauge::OBJECTS),
             live_texts: 0,
         }
     }
@@ -607,6 +610,11 @@ impl Heap {
 
     fn limit_now(&self) -> usize {
         if self.thrifty { (self.live / 2).max(MIN_LIMIT / 4) } else { self.live.max(MIN_LIMIT) }
+    }
+
+    /// Says how much there is now, with what nobody needs any more.
+    pub fn tell(&self) {
+        self.gauge.set(self.live + self.grown + long_texts());
     }
 
     /// Whether enough has happened that looking for garbage pays off.
@@ -1526,6 +1534,7 @@ impl Heap {
         self.limit = self.limit_now();
         self.live_texts = long_texts();
         self.texts = self.texts_now();
+        self.tell();
     }
 }
 

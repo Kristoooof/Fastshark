@@ -928,8 +928,8 @@ A Chromiummal elemenként összevetve (név, hely, hibaüzenet), nem becsléssel
 - **Mellékesen javított régi hibák**: szöveg kijelölése eltolt dobozokban (pl. középre tolt ablakokban) rossz helyre számolt; a szkriptből megállított
   CSS-animáció újraindult; az `animation-*: inherit` nem működött; a keverés (`mix-blend-mode`) kiszivárgott a saját dobozából; a
   `stroke-dasharray: 5 5` nem működött.
-- **Hátravan:** a háttérből küldött (push) értesítés: ehhez közvetítő kiszolgáló kell, a döntés a felhasználóé. `ariaNotify` (képernyőolvasó-kapcsolat nélkül
-  értelmetlen), az oldalak közötti (`@view-transition`) váltás.
+- **Hátravan:** a háttérből küldött (push) értesítés: ehhez közvetítő kiszolgáló kell, a döntés a felhasználóé. Az oldalak közötti
+  (`@view-transition`) váltás.
 
 ### 23. Lapozás és vizsgáló (0.31.0)
 - **Lapozós oldalak** ✔ (YouTube Shorts; `layout/snap.rs`, `shell/glide.rs`: `Turn`): a `scroll-snap-stop: always` számít, tehát egy mozdulat egy lapot
@@ -945,6 +945,33 @@ A Chromiummal elemenként összevetve (név, hely, hibaüzenet), nem becsléssel
   - Felépítés: a felület egy saját lap (`fastshark://tools`, `tools.html`) a maga folyamatában; a vizsgált oldal folyamatában csak a megnyitás után töltődik be a
     válaszoló rész (`script/tools.js`). A kettő között szöveg megy át a böngészőn (`app/tools.rs`), amelyből a felület semmit nem futtat.
   - Hátravan: töréspontok és lépésenkénti futtatás, a keretek (`iframe`) belseje, a szabályok szerkesztése, teljesítménymérés, válaszok tartalma.
+
+### 24. Kevesebb memória (0.32.0)
+- **Mérések** (Linux, 1180 × 800, a webhely folyamatának saját memóriája, 0.31.0 → 0.32.0):
+
+  | | előtte | utána |
+  | --- | ---: | ---: |
+  | A YouTube három nagy szkriptje és stíluslapja egy helyi lapon, a teljes folyamat | 190 MB | 147 MB, egy perc után kb. 137 MB |
+  | 1080p60 film 70 MB-os adattal, lejátszás közben | 159–162 MB | 113–123 MB |
+  | Twitch kezdőlap | 252 MB | 216 MB |
+  | Steam kezdőlap | 163 MB | 146 MB |
+  | Reddit | 152 MB | 146 MB |
+
+  Az élő YouTube-lejátszást innen nem lehet végigmérni (robotellenőrzés); a lejátszóoldal videó nélkül 90 másodperc alatt
+  342-ről 369 MB-ra nőtt, egy félkész változattal 302 MB körül megállt. A sebesség nem változott.
+- **Szemét lejátszás közben** ✔: eddig csak 5 másodperc teljes nyugalom után takarított, ami futó videónál sosem jön el. Most legfeljebb 10
+  másodpercenként megnézi, megéri-e, és a felszabadult helyet vissza is adja. Az oldal felépülése után a szemét is kevesebb lehet (`heap.rs`: `be_thrifty`).
+- **Szkriptek** ✔: a kód egy új szálon, hézagok nélkül áll össze (`Code::moved`), a ritka adatok külön helyre kerültek, a forrásszöveg egy perc után
+  tömörítve marad, és csak a kért darabja bomlik ki (`js/src/source.rs`).
+- **Stíluslapok** ✔: az egyforma szabályok és nevek közösek, egy tulajdonság 144 helyett 48 bájt. A YouTube lapja 33-ról 15 MB-ra csökkent, és a
+  feldolgozása is gyorsabb (250 → 134 ms).
+- **Videó, képek, rétegek** ✔: kisebb előretöltés (videóból 64, hangból 8 MB) és a lejátszott rész hamarabb mehet; a kibontott képek kerete az ablakhoz
+  igazodik; a rétegek helyét egyenként öregíti.
+- **`fastshark://memory`** ✔: külön oszlopban a szkriptek, a videó és az egyéb; a szkriptes lapokat is számolja.
+- **`ariaNotify`** ✔: a szöveg a Windows akadálymentességi rendszerén (UI Automation) át jut a képernyőolvasóhoz (`os/reader.rs`); más rendszeren a
+  lapok nem is látják a függvényt.
+- **YouTube-előnézet** ✔: az egér alatti videó elindul. A csak magassággal és képaránnyal megadott, abszolút helyzetű doboz eddig 0 széles volt.
+- Kipróbálva és elvetve: 4 helyett 2–3 beépített mező az objektumokban (3% memória, de a kis objektumok készítése 55%-kal lassabb).
 
 ### 18. A maradék CSS – 14 kész a 16-ból (0.22.0)
 A három nagy böngésző közös tulajdonságaiból 16 volt ismeretlen. Csak az számít ismertnek, ami tényleg látszik.

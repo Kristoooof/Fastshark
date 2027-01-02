@@ -2067,21 +2067,31 @@ impl Site {
 
     fn report(&self) -> Report {
         let mut r = Report { confined: self.confined, ..Report::default() };
+        // Scripts have a document of their own. Several tabs may show the same.
+        let (mut pages, mut layouts) = (HashMap::new(), HashMap::new());
+        for t in self.tabs.values() {
+            r.pages += usize::from(t.inside.is_none());
+            let page = t.view.as_ref().map_or(&t.page, |v| &v.page);
+            pages.insert(Arc::as_ptr(page), page);
+            layouts.extend(t.view.as_ref().map(|v| (Arc::as_ptr(&v.layout), &v.layout)));
+        }
+        for p in pages.values() {
+            let (document, css, _) = p.memory();
+            r.documents += document;
+            r.styles += css;
+        }
+        r.layouts = layouts.values().map(|l| l.memory()).sum();
         for site in self.engine.store.live() {
-            let pages = site.pages.live();
-            r.pages += pages.len();
-            for p in &pages {
-                let (docs, css, layouts) = p.memory();
-                r.documents += docs;
-                r.styles += css;
-                r.layouts += layouts;
-            }
             r.styles += site.sheets.live().iter().map(|s| s.memory()).sum::<usize>();
             r.images += site.images.live().iter().map(|i| i.memory()).sum::<usize>() + site.vectors.memory();
             r.fonts += site.fonts.live().iter().map(|f| f.memory()).sum::<usize>();
+            r.scripts += site.scripts.live().iter().map(|c| c.memory()).sum::<usize>();
         }
         r.fonts += self.engine.fonts.stats().2;
         r.bitmaps = self.engine.images.stats().1 + self.tabs.values().map(|t| t.stash.memory()).sum::<usize>();
+        let sum = |a: &std::sync::atomic::AtomicUsize| a.load(Ordering::Relaxed);
+        r.scripts += sum(&fastshark_engine::gauge::OBJECTS) + sum(&fastshark_engine::gauge::SOURCES);
+        r.films = sum(&fastshark_engine::media::track::FILMS);
         let c = &self.engine.store.counters;
         let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
         (r.shared, r.new) = ((n(&c.hits), n(&c.same_bytes)), n(&c.misses));

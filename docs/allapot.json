@@ -1,6 +1,6 @@
 {
   "most": 17,
-  "dolog": "0.31.0 elküldve",
+  "dolog": "0.32.0: ellenőrzés Windowson",
   "lepesek": [
     {
       "nev": "Alap",
@@ -49,7 +49,7 @@
     },
     {
       "nev": "Teljesítmény II.",
-      "kesz": 93,
+      "kesz": 96,
       "suly": 12
     },
     {
@@ -90,7 +90,7 @@
     {
       "nev": "Webes felületek a maradékból",
       "suly": 9,
-      "kesz": 95
+      "kesz": 96
     },
     {
       "nev": "A maradék CSS",

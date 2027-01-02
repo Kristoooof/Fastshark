@@ -1,10 +1,15 @@
 //! The samples of one track that are here, in the order they are decoded.
 
 use super::{Codec, Sample, Track};
+use fastshark_js::gauge::Gauge;
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicUsize;
 
 /// Samples this far apart still belong together.
 const GAP: i64 = 120_000;
+
+/// What is loaded of all films of the process, in bytes.
+pub static FILMS: AtomicUsize = AtomicUsize::new(0);
 
 pub struct TrackBuffer {
     /// What decoders need, for each quality that was added. Samples have the
@@ -13,6 +18,7 @@ pub struct TrackBuffer {
     is_video: bool,
     samples: BTreeMap<i64, Sample>,
     bytes: usize,
+    gauge: Gauge,
     /// Changes with everything that is added or taken away.
     pub version: u64,
     ranges: (u64, Vec<(i64, i64)>),
@@ -28,6 +34,7 @@ impl TrackBuffer {
             is_video,
             samples: BTreeMap::new(),
             bytes: 0,
+            gauge: Gauge::new(&FILMS),
             version: 1,
             ranges: (0, Vec::new()),
             group: None,
@@ -75,6 +82,7 @@ impl TrackBuffer {
         if let Some(old) = self.samples.insert(dts, s) {
             self.bytes -= old.data.len() + size_of::<Sample>();
         }
+        self.gauge.set(self.bytes);
         self.version += 1;
     }
 
@@ -101,6 +109,7 @@ impl TrackBuffer {
                 self.version += 1;
             }
         }
+        self.gauge.set(self.bytes);
     }
 
     /// Where a decoder has to begin to show this moment.

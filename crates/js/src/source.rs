@@ -3,6 +3,7 @@
 //! anybody asks for it any more. So large ones are packed then, and only the
 //! part that somebody wants is unpacked again.
 
+use crate::gauge::{self, Gauge};
 use flate2::{Compression, Decompress, FlushDecompress, write::DeflateEncoder};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -20,7 +21,7 @@ const REST: Duration = Duration::from_secs(60);
 const OFTEN: u32 = 40;
 const MARK: usize = 4096;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Source {
     pub name: String,
     /// It belongs to the browser and not to a page. Its functions cannot be
@@ -34,6 +35,7 @@ pub struct Source {
     /// packed.
     used: AtomicU32,
     asked: AtomicU32,
+    gauge: Gauge,
     /// See `number`.
     number: OnceLock<u64>,
     /// Where lines start, once somebody asked.
@@ -168,9 +170,15 @@ impl Source {
             is_platform,
             len: text.len(),
             text: Mutex::new(Some(text.into())),
+            packed: OnceLock::new(),
             used: AtomicU32::new(now()),
-            ..Source::default()
+            asked: AtomicU32::new(0),
+            gauge: Gauge::new(&gauge::SOURCES),
+            number: OnceLock::new(),
+            lines: OnceLock::new(),
+            marks: OnceLock::new(),
         });
+        s.gauge.set(text.len());
         if text.len() >= LARGE {
             watch(&s);
         }
@@ -199,6 +207,7 @@ impl Source {
         let all: Arc<str> = self.unpacked(0, self.len).into();
         self.asked.store(0, Ordering::Relaxed);
         *lock(&self.text) = Some(all.clone());
+        self.gauge.set(self.len + self.packed_bytes());
         watch(self);
         all
     }
@@ -226,6 +235,10 @@ impl Source {
         if done.is_some() { unsafe { String::from_utf8_unchecked(out) } } else { String::new() }
     }
 
+    fn packed_bytes(&self) -> usize {
+        self.packed.get().map_or(0, |p| p.pieces.iter().map(|p| p.len()).sum())
+    }
+
     /// Returns whether only the packed text is left.
     fn pack(&self) -> bool {
         let Some(text) = lock(&self.text).clone() else { return true };
@@ -238,6 +251,7 @@ impl Source {
         }
         self.asked.store(0, Ordering::Relaxed);
         *lock(&self.text) = None;
+        self.gauge.set(self.packed_bytes());
         true
     }
 
