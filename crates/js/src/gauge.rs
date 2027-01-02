@@ -9,7 +9,6 @@ pub static OBJECTS: AtomicUsize = AtomicUsize::new(0);
 pub static SOURCES: AtomicUsize = AtomicUsize::new(0);
 
 /// The part that one thing has in such a sum.
-#[derive(Debug)]
 pub struct Gauge {
     sum: &'static AtomicUsize,
     own: AtomicUsize,
@@ -24,6 +23,13 @@ impl Gauge {
         let old = self.own.swap(bytes, Ordering::Relaxed);
         // Numbers go around, so the order does not matter.
         self.sum.fetch_add(bytes.wrapping_sub(old), Ordering::Relaxed);
+    }
+}
+
+/// Only its own part: others change the sum at any time.
+impl std::fmt::Debug for Gauge {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Gauge({})", self.own.load(Ordering::Relaxed))
     }
 }
 

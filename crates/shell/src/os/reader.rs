@@ -195,8 +195,9 @@ mod tests {
         }
         // SAFETY: it is ours.
         unsafe { DestroyWindow(w) };
-        // Wine has no such reader.
+        // Wine has no such reader, but real Windows does.
         if let Err(e) = listens {
+            assert!(std::env::var_os("CI").is_none(), "no reader: {e}");
             return eprintln!("no reader here: {e}");
         }
         got.sort();
