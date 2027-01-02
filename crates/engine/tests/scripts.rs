@@ -1557,3 +1557,23 @@ fn announcements() {
     }
     assert_eq!(said, [("Két levél".to_owned(), false), ("Elfogyott".to_owned(), true)]);
 }
+
+#[test]
+fn collected() {
+    compare("collected");
+}
+
+/// The same while garbage is looked for all the time, which has found mistakes
+/// that otherwise happen once in hours.
+#[test]
+fn collected_all_the_time() {
+    let me = std::env::current_exe().expect("this program");
+    let run = |every: &str| {
+        let names = ["--exact", "collected", "inline_boxes", "drawings_move", "editing", "moved_text"];
+        std::process::Command::new(&me).args(names).env("FASTSHARK_GC_ALWAYS", every).output().expect("started")
+    };
+    for every in ["2", "5"] {
+        let o = run(every);
+        assert!(o.status.success(), "every {every}: {}", String::from_utf8_lossy(&o.stdout));
+    }
+}

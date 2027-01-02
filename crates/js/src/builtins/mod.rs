@@ -170,14 +170,14 @@ impl Vm {
     pub fn belongs(&mut self, f: Obj, home: Obj) {
         let Kind::Function(c) = self.heap.kind(f) else { return };
         use crate::ast::FunctionKind::{Getter, Method, Setter};
-        if !c.code.code.source.is_platform || !matches!(c.code.code.kind, Method | Getter | Setter) {
+        if !c.code().source.is_platform || !matches!(c.code().kind, Method | Getter | Setter) {
             return;
         }
         // It stands for something that is only made when it is asked for.
         if self.faces.is_some_and(|k| self.heap.has(f, k)) {
             return;
         }
-        let old = c.home.filter(|_| c.extra == Extra::Own);
+        let old = c.home().filter(|_| c.is_own());
         let above = |vm: &Vm, o: Obj| std::iter::successors(Some(o), |o| vm.heap.proto(*o)).collect::<Vec<_>>();
         let all = above(self, home);
         let home = match old {
@@ -185,7 +185,8 @@ impl Vm {
             None => home,
         };
         if let Kind::Function(c) = self.heap.kind_mut(f) {
-            (c.home, c.extra) = (Some(home), Extra::Own);
+            c.set_home(home);
+            c.set_extra(Extra::Own);
         }
     }
 

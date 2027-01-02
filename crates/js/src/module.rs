@@ -7,7 +7,6 @@ use crate::object::*;
 use crate::realm::{Proto, k};
 use crate::value::{CellId, HashMap, Key, Obj, Str, Value};
 use crate::vm::{Call, Vm};
-use std::rc::Rc;
 use std::sync::Arc;
 
 pub struct Module {
@@ -15,7 +14,7 @@ pub struct Module {
     /// See `Vm::in_realm`.
     pub(crate) realm: u32,
     /// Missing for modules that only are data.
-    pub code: Option<Rc<Unlinked>>,
+    pub code: Option<Unlinked>,
     pub cells: HashMap<u32, CellId>,
     pub namespace: Option<Obj>,
     pub meta: Option<Obj>,
@@ -68,7 +67,7 @@ impl Module {
     }
 
     fn info(&self) -> Option<&ModuleInfo> {
-        self.code.as_ref()?.code.module.as_deref()
+        self.code.as_ref()?.code().module.as_deref()
     }
 
     fn waits(&self) -> bool {
@@ -126,7 +125,7 @@ impl Vm {
         Ok(self.add_value_module(url, v))
     }
 
-    fn push_module(&mut self, url: &str, code: Option<Rc<Unlinked>>, status: Status) {
+    fn push_module(&mut self, url: &str, code: Option<Unlinked>, status: Status) {
         let root = self.modules.len() as u32;
         self.modules.push(Module {
             url: url.into(),
@@ -185,7 +184,7 @@ impl Vm {
         for m in &order {
             let m = *m;
             let Some(code) = self.modules[m as usize].code.clone() else { continue };
-            let Some(info) = &code.code.module else { continue };
+            let Some(info) = &code.code().module else { continue };
             for (name, source, imported) in &info.indirect {
                 if imported.is_some()
                     && self.find_export(m, name, &mut Vec::new())?.is_none_or(|f| f == Found::Ambiguous)
@@ -248,10 +247,10 @@ impl Vm {
 
     fn make_variables(&mut self, m: u32) {
         let Some(code) = self.modules[m as usize].code.clone() else { return };
-        let Some(info) = &code.code.module else { return };
+        let Some(info) = &code.code().module else { return };
         for slot in info.exports.iter().map(|e| e.1).chain(info.lexicals.iter().copied()) {
             let known = self.modules[m as usize].cells.contains_key(&slot);
-            if known || !code.code.boxed.contains(&slot) || info.imports.iter().any(|i| i.2 == slot) {
+            if known || !code.code().boxed.contains(&slot) || info.imports.iter().any(|i| i.2 == slot) {
                 continue;
             }
             let v = if info.lexicals.contains(&slot) { Value::Empty } else { Value::Undefined };
@@ -269,7 +268,7 @@ impl Vm {
         let Some(code) = self.modules[m as usize].code.clone() else {
             return Ok((name == "default").then_some(Found::Slot(m, 0)));
         };
-        let Some(info) = &code.code.module else { return Ok(None) };
+        let Some(info) = &code.code().module else { return Ok(None) };
         if let Some((_, slot)) = info.exports.iter().find(|e| &*e.0 == name) {
             // An import that is exported again leads further.
             if let Some((source, imported, _)) = info.imports.iter().find(|i| i.2 == *slot) {
@@ -313,7 +312,7 @@ impl Vm {
             out.push("default".into());
             return Ok(());
         };
-        let Some(info) = &code.code.module else { return Ok(()) };
+        let Some(info) = &code.code().module else { return Ok(()) };
         out.extend(info.exports.iter().map(|e| e.0.to_string()));
         out.extend(info.indirect.iter().map(|e| e.0.to_string()));
         for s in &info.stars {

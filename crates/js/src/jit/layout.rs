@@ -54,7 +54,7 @@ pub struct Layout {
     // A function: its code, and the variables it took along.
     pub function: u8,
     pub boxed: i32,
-    pub code: i32,
+    pub linked: i32,
     pub captures: i32,
     pub frame_size: i64,
     pub frame_code: i32,
@@ -132,8 +132,7 @@ fn find() -> Option<Layout> {
     let w = words::<Kind, 4>(&array);
     let start = place(&w, at)? - vec_ptr;
     let first = |k: &Kind| words::<Kind, 4>(k)[0] as u8;
-    let (function, boxed) = Closure::in_kind()?;
-    let captures = Closure::CAPTURES as i32;
+    let (function, [linked, captures]) = Closure::in_kind()?;
     if size_of::<Frame>() != 64 || !Frame::is_plain_when_zero() {
         return None;
     }
@@ -149,7 +148,8 @@ fn find() -> Option<Layout> {
     let at = std::ptr::from_ref(&*view) as u64;
     let view = Kind::Typed(view);
     let typed = first(&view);
-    if !same_place || place(&words::<Kind, 4>(&view), at) != Some(boxed) || size_of::<Element>() != 1 {
+    let boxed = place(&words::<Kind, 4>(&view), at)?;
+    if !same_place || size_of::<Element>() != 1 {
         return None;
     }
     let heap = |o: usize| (std::mem::offset_of!(Vm, heap) + o) as i32;
@@ -195,7 +195,7 @@ fn find() -> Option<Layout> {
         stack_limit: Vm::STACK_LIMIT as i32,
         function,
         boxed,
-        code: std::mem::offset_of!(Closure, code) as i32,
+        linked,
         captures,
         frame_size: size_of::<Frame>() as i64,
         frame_code: std::mem::offset_of!(Frame, code) as i32,

@@ -5368,6 +5368,8 @@ const mediaOf = e => {
 };
 // Those that play are kept, even if no script knows them any more.
 const PLAYING = new Set(), SOURCES = new Map();
+// Those that load a file: somebody may wait for that without having them any more.
+const LOADING = new Set();
 const say = (e, type) => { if (e[M]) signs(e, e[M], type); dispatch(e, trust(new Event(type)), true); };
 const signs = (e, m, type) => {
   if (type === 'waiting') m.waiting = true; else if (/^(playing|pause|seeked|canplay|emptied|ended)$/.test(type)) m.waiting = m.stuck = false; else if (type === 'stalled') m.stuck = true; else if (type === 'progress') m.stuck = false;
@@ -5444,6 +5446,7 @@ $.mediaMouse = (e, what, x, y, clicks, buttons) => {
   bar(e);
 };
 const close = (e, m) => {
+  LOADING.delete(e);
   if (m.film) $.endFilm(e);
   if (m.source) detach(m.source);
   Object.assign(m, { film: false, source: null, ready: 0, at: 0, seeking: false, size: [0, 0], first: false, shown: false, error: null });
@@ -5488,7 +5491,7 @@ const beginMedia = (e, m) => {
   const source = SOURCES.get(m.src.split('#')[0]);
   if (source) { attach(e, m, source); return; }
   if (e.preload === 'none' && m.paused && !e.autoplay) { m.network = 1; m.sleeps = true; if (e.hasAttribute('controls')) open(e, m); soon(e, m, 'suspend'); return; }
-  m.sleeps = false; open(e, m);
+  m.sleeps = false; LOADING.add(e); open(e, m);
   $.openFilm(e, m.src);
 };
 const open = (e, m) => {
@@ -5498,6 +5501,7 @@ const open = (e, m) => {
   ticking(e, m);
 };
 const unusable = (e, m, message) => {
+  LOADING.delete(e);
   if (m.list) { const s = m.child; $.endFilm(e); m.film = false; $.task(() => say(s, 'error')); nextSource(e, m); return; }
   if (m.film) $.endFilm(e);
   if (m.source) { detach(m.source); m.source = null; }
@@ -5533,7 +5537,7 @@ const filmTells = (e, m, turn, kind, a, b) => {
     m.error = new MediaError(S, 3, 'PIPELINE_ERROR_DECODE'); m.network = 1; say(e, 'error'); giveUp(m, 'AbortError', 'The play() request was interrupted.'); return;
   }
   if (kind === 'ready') {
-    const old = m.ready; m.ready = a;
+    const old = m.ready; m.ready = a; if (a >= (e.preload === 'metadata' ? 1 : 3)) LOADING.delete(e);
     if (old < 1 && a >= 1) {
       if (m.at) { const t = m.at; m.at = 0; $.film(e, 'seek', t); m.seeking = true; }
       say(e, 'durationchange'); if (gone()) return;

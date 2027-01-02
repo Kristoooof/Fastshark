@@ -112,7 +112,7 @@ impl Vm {
             return;
         }
         let Kind::Function(c) = self.heap.kind(o) else { return crate::builtins::temporal::fill(self, o) };
-        let (code, realm) = (c.code.code.clone(), c.code.realm);
+        let (code, realm) = (c.code().clone(), c.realm());
         self.heap.put(o, k::LENGTH, Value::Num(f64::from(code.length)), Flags::CONFIGURABLE);
         self.heap.put(o, k::NAME, Value::str(&code.name), Flags::CONFIGURABLE);
         let shape = FunctionShape::of(&code);
@@ -1565,7 +1565,7 @@ impl Vm {
     /// An object with the values on top and the names from `i` on.
     pub(crate) fn make_object(&mut self, linked: &Linked, n: usize, i: u32) {
         let site = linked.places[i as usize].site.get();
-        let o = self.make_with_room(crate::realm::Proto::Object, n, || Kind::Ordinary);
+        let o = self.make_with_room(crate::realm::Proto::Object, n.max(1), || Kind::Ordinary);
         let root = self.heap.get(o).shape;
         if site.shape == root && self.heap.is_shape(site.holder) {
             // Everything is written right where it stays: to move it takes

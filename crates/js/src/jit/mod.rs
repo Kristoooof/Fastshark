@@ -278,7 +278,7 @@ impl Linked {
 /// Two functions made at the same place in the source.
 fn same_code(heap: &Heap, a: Obj, b: Obj) -> bool {
     match (heap.kind(a), heap.kind(b)) {
-        (Kind::Function(a), Kind::Function(b)) => Rc::ptr_eq(&a.code, &b.code),
+        (Kind::Function(a), Kind::Function(b)) => a.unlinked().is(&b.unlinked()),
         _ => false,
     }
 }

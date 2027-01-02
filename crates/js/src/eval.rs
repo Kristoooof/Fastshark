@@ -125,8 +125,8 @@ impl Vm {
     /// Runs a program as part of a function. `scope` holds its variables.
     pub(crate) fn direct_eval(&mut self, scope: Obj, text: &Str) -> Res {
         let Kind::Function(c) = self.heap.kind(scope) else { return Ok(Value::Undefined) };
-        let around = c.code.code.clone();
-        let module = c.code.module;
+        let around = c.code().clone();
+        let module = c.module();
         let Some(s) = &around.scope else { return Ok(Value::Undefined) };
         let hidden = |n: &Name| n.strip_prefix('#').map(Name::from);
         let secrets: Vec<Name> = s.levels.iter().flat_map(|l| &l.names).filter_map(|n| hidden(&n.0)).collect();

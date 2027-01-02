@@ -663,7 +663,7 @@ impl Vm {
     #[cold]
     fn counterpart(&mut self, f: Obj, at: usize) -> Option<Obj> {
         let code = |vm: &Vm, f: Obj| match vm.heap.kind(f) {
-            Kind::Function(c) => Some((c.code.code.clone(), c.code.realm)),
+            Kind::Function(c) => Some((c.code().clone(), c.realm())),
             _ => None,
         };
         let (wanted, realm) = code(self, f)?;
@@ -749,7 +749,7 @@ impl Vm {
     pub(crate) fn function_realm(&mut self, mut f: Obj) -> Res<u32> {
         loop {
             f = match self.heap.kind(f) {
-                Kind::Function(c) => return Ok(c.code.realm),
+                Kind::Function(c) => return Ok(c.realm()),
                 Kind::Native(n) => return Ok(n.realm),
                 Kind::Bound(b) => b.target,
                 Kind::Proxy(Some((target, _)), _) => *target,
@@ -881,7 +881,7 @@ impl Vm {
         let at = self.stack.len() - argc - 2 + usize::from(is_new);
         if let Value::Obj(f) = self.stack[at]
             && let Kind::Function(c) = self.heap.kind(f)
-            && let Some(l) = c.code.linked.get()
+            && let Some(l) = c.when_linked().get()
             && l.realm == self.realm
             && l.heat.is_ready()
             && if is_new { l.makes } else { l.simple }
@@ -1020,7 +1020,8 @@ impl Vm {
             && matches!(object.slots[known.slot as usize], Value::Obj(p) if p == known.proto)
         {
             // As much as the last one has needed.
-            let room = if self.heap.is_live(known.last) { self.heap.get(known.last).slots.len().min(64) } else { 0 };
+            let room =
+                if self.heap.is_live(known.last) { self.heap.get(known.last).slots.len().clamp(1, 64) } else { 1 };
             let o = self.heap.alloc_with(known.root, room, || Kind::Ordinary);
             self.makers[f.0 as usize % MAKERS].last = o;
             return Ok(o);
@@ -1139,8 +1140,7 @@ impl Vm {
         let ready = match &self.stack[at] {
             Value::Obj(f) => match self.heap.kind(*f) {
                 Kind::Function(c) => c
-                    .code
-                    .linked
+                    .when_linked()
                     .get()
                     .filter(|l| l.makes && l.realm == self.realm && l.heat.is_ready())
                     .map(|l| (*f, CodeRef::of(l))),
@@ -1207,9 +1207,15 @@ impl Vm {
         o
     }
 
+    /// Whether a built-in function is waiting for a script that it called.
+    pub fn is_in_native(&self) -> bool {
+        // The first call comes from the embedding program.
+        self.native_depth > 0 || self.nested > 1
+    }
+
     /// An object that the caller puts where the collector sees it.
     pub(crate) fn make(&mut self, p: Proto, kind: Kind) -> Obj {
-        self.make_with(p, || kind)
+        self.make_with_room(p, Heap::room_for(&kind), || kind)
     }
 
     #[inline(always)]
@@ -1305,7 +1311,7 @@ impl Vm {
         match self.heap.kind(*o) {
             Kind::Function(c) => {
                 use FunctionKind::{Constructor, DerivedConstructor, Normal};
-                let c = &c.code.code;
+                let c = c.code();
                 matches!(c.kind, Normal | Constructor | DerivedConstructor) && !c.is_async && !c.is_generator
             }
             Kind::Native(n) => n.is_constructor,
@@ -1358,16 +1364,16 @@ impl Vm {
     // ---- Scripts ----
 
     /// Prepares shared code for this page.
-    pub fn link(&mut self, code: &Arc<Code>, module: Option<u32>) -> Rc<Unlinked> {
-        Rc::new(Unlinked { code: code.clone(), realm: self.realm, module, linked: OnceCell::new() })
+    pub fn link(&mut self, code: &Arc<Code>, module: Option<u32>) -> Unlinked {
+        Unlinked::alone(code.clone(), self.realm, module)
     }
 
-    fn linked(&mut self, c: &Rc<Unlinked>) -> CodeRef {
-        if let Some(l) = c.linked.get() {
+    fn linked(&mut self, c: &Unlinked) -> CodeRef {
+        if let Some(l) = c.linked().get() {
             return CodeRef::of(l);
         }
-        let l = self.link_now(&c.code, c.module);
-        CodeRef::of(c.linked.get_or_init(|| l))
+        let l = self.link_now(c.code(), c.module());
+        CodeRef::of(c.linked().get_or_init(|| l))
     }
 
     fn link_now(&mut self, code: &Arc<Code>, module: Option<u32>) -> Rc<Linked> {
@@ -1430,7 +1436,7 @@ impl Vm {
             is_warm: Cell::new(false),
             is_ready: Cell::new(false),
             code: code.clone(),
-            children: code.children.iter().map(|_| OnceCell::new()).collect(),
+            children: OnceCell::new(),
             templates: Default::default(),
             regexes: code.regexes.iter().map(|_| OnceCell::new()).collect(),
             module,
@@ -1465,14 +1471,14 @@ impl Vm {
         self.call(&Value::Obj(f), this, &[])
     }
 
-    pub fn closure_from(&mut self, code: Rc<Unlinked>) -> Obj {
+    pub fn closure_from(&mut self, code: Unlinked) -> Obj {
         let c = Closure::new(code, 0, |_| CellId(0));
         self.function_of(c)
     }
 
     #[inline(always)]
     pub(crate) fn function_of(&mut self, f: Box<Closure>) -> Obj {
-        let c = &f.code.code;
+        let c = f.code();
         let p = match (c.is_async, c.is_generator) {
             (false, false) => Proto::Function,
             (true, false) => Proto::AsyncFunction,
@@ -1738,7 +1744,7 @@ impl Vm {
         if c.frame.is_none() {
             let Value::Obj(o) = c.f else { return self.call(&c.f, c.this.clone(), args) };
             let ready = match self.heap.kind(o) {
-                Kind::Function(f) => f.code.linked.get().filter(|l| {
+                Kind::Function(f) => f.when_linked().get().filter(|l| {
                     l.simple
                         && l.realm == self.realm
                         && l.heat.entry.get() != 0
@@ -2031,7 +2037,7 @@ impl Vm {
         let this = self.stack[self.base - 1].clone();
         let Some(f) = self.frames.last().map(|f| f.function) else { return Ok(()) };
         let Kind::Function(c) = self.heap.kind(f) else { return Ok(()) };
-        let Some(home) = c.home.filter(|_| c.extra == Extra::Own) else { return Ok(()) };
+        let Some(home) = c.home().filter(|_| c.is_own()) else { return Ok(()) };
         if self.has_owned(Some(home), &this) {
             return Ok(());
         }
@@ -2183,9 +2189,9 @@ impl Vm {
         let at = self.stack.len() - argc - 2;
         self.tick()?;
         let Kind::Function(c) = self.heap.kind(f) else { return Ok(None) };
-        let linked = c.code.clone();
-        let code = &linked.code;
-        let is_abroad = linked.realm != self.realm;
+        let linked = c.unlinked();
+        let code = linked.code();
+        let (realm, is_abroad) = (c.realm(), c.realm() != self.realm);
         let problem = match (new_target, code.kind) {
             (None, Constructor | DerivedConstructor) if !is_abroad => {
                 Some("Class constructor cannot be invoked without 'new'")
@@ -2207,7 +2213,7 @@ impl Vm {
             return self.begin_function(own, argc, None);
         }
         if is_abroad {
-            return self.call_abroad(linked.realm, argc, new_target);
+            return self.call_abroad(realm, argc, new_target);
         }
         if self.frames.len() >= self.limits.frames || self.stack.len() > self.limits.stack {
             self.stack.truncate(at);
@@ -3490,8 +3496,7 @@ impl Vm {
 
                 // ---- Literals ----
                 Op::NewObject(n) => {
-                    let o = self.make_with(Proto::Object, || Kind::Ordinary);
-                    self.heap.get_mut(o).slots.reserve_exact(n as usize);
+                    let o = self.make_with_room(Proto::Object, (n as usize).max(1), || Kind::Ordinary);
                     self.push(Value::Obj(o));
                 }
                 Op::MakeObject(n, i) => self.make_object(&linked, n as usize, i),
@@ -3980,7 +3985,7 @@ impl Vm {
                     if let (Value::Obj(c), Value::Obj(p)) = (self.stack[n - 2].clone(), self.stack[n - 1].clone()) {
                         self.make_method(&f, p);
                         if let Kind::Function(c) = self.heap.kind_mut(c) {
-                            c.extra = f.as_obj().map_or(Extra::None, Extra::Fields);
+                            c.set_extra(f.as_obj().map_or(Extra::None, Extra::Fields));
                         }
                     }
                 }
@@ -4231,7 +4236,7 @@ impl Vm {
             Special::Function => Value::Obj(f.function),
             Special::NewTarget => f.new_target.map_or(Value::Undefined, Value::Obj),
             Special::Home => match self.heap.kind(f.function) {
-                Kind::Function(c) => c.home.map_or(Value::Undefined, Value::Obj),
+                Kind::Function(c) => c.home().map_or(Value::Undefined, Value::Obj),
                 _ => Value::Undefined,
             },
             Special::Arguments => {
@@ -4337,16 +4342,8 @@ impl Vm {
     }
 
     pub(crate) fn make_closure(&mut self, linked: &Linked, i: u32) -> Obj {
-        let i = i as usize;
-        let child = match linked.children[i].get() {
-            Some(c) => c,
-            None => {
-                let c = self.link(&linked.code.children[i], linked.module);
-                linked.children[i].get_or_init(|| c)
-            }
-        };
-        let code = &child.code;
-        let f = Closure::new(child.clone(), code.captures.len(), |i| match code.captures[i] {
+        let code = &linked.code.children[i as usize];
+        let f = Closure::new(linked.family().clone().member(i), code.captures.len(), |i| match code.captures[i] {
             Capture::Local(s) => self.local_cell(s),
             Capture::Up(u) => self.upper_cell(u),
         });
@@ -4381,7 +4378,7 @@ impl Vm {
         self.heap.make_unique(proto);
         self.heap.set_proto(c, Some(from));
         let code = match self.heap.kind(c) {
-            Kind::Function(f) => f.code.code.clone(),
+            Kind::Function(f) => f.code().clone(),
             _ => return Err(self.type_error("not a class")),
         };
         self.heap.put(c, k::LENGTH, Value::Num(f64::from(code.length)), Flags::CONFIGURABLE);
@@ -4398,7 +4395,7 @@ impl Vm {
         if let Value::Obj(f) = f
             && let Kind::Function(c) = self.heap.kind_mut(*f)
         {
-            c.home = Some(home);
+            c.set_home(home);
         }
     }
 

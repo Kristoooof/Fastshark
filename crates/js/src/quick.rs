@@ -643,11 +643,7 @@ impl Now {
         unsafe {
             let Value::Obj(f) = &*self.base.sub(2) else { return Leave };
             let Kind::Function(c) = self.vm().heap.kind(*f) else { return Leave };
-            if c.extra != crate::object::Extra::Own || self.vm().has_owned(c.home, &*self.base.sub(1)) {
-                Next
-            } else {
-                Leave
-            }
+            if !c.is_own() || self.vm().has_owned(c.home(), &*self.base.sub(1)) { Next } else { Leave }
         }
     }
 
@@ -667,8 +663,7 @@ impl Now {
                 return Leave;
             }
             self.store();
-            let o = self.vm().make_with(Proto::Object, || Kind::Ordinary);
-            self.vm().heap.get_mut(o).slots.reserve_exact(n as usize);
+            let o = self.vm().make_with_room(Proto::Object, (n as usize).max(1), || Kind::Ordinary);
             self.push(Value::Obj(o))
         }
     }

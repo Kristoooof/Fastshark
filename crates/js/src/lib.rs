@@ -20,6 +20,7 @@ pub mod jit;
 pub mod lexer;
 pub mod module;
 pub mod object;
+mod objects;
 pub mod parser;
 pub mod pieces;
 mod promise;

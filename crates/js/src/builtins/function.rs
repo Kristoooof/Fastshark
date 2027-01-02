@@ -24,9 +24,9 @@ pub fn install(vm: &mut Vm) {
     let refuse = vm.native("", 0, |vm, c| {
         if let Value::Obj(f) = vm.this(c)
             && let Kind::Function(f) = vm.heap.kind(f)
-            && !f.code.code.strict
-            && !(f.code.code.is_async || f.code.code.is_generator)
-            && f.code.code.kind == crate::ast::FunctionKind::Normal
+            && !f.code().strict
+            && !(f.code().is_async || f.code().is_generator)
+            && f.code().kind == crate::ast::FunctionKind::Normal
         {
             return Ok(Value::Undefined);
         }
@@ -144,7 +144,7 @@ fn to_string(vm: &mut Vm, c: Call) -> Res {
     }
     let Value::Obj(f) = this else { return Ok(Value::Undefined) };
     if let Kind::Function(closure) = vm.heap.kind(f) {
-        let code = &closure.code.code;
+        let code = closure.code();
         // What the embedding program brings along is built in for the page.
         if vm.platform.as_ref().is_some_and(|p| std::sync::Arc::ptr_eq(p, &code.source)) {
             let name = vm.name_of(f);

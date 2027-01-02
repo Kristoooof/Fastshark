@@ -17,6 +17,8 @@ pub struct Region<T> {
     /// Bytes that have memory, and bytes of address space.
     ready: usize,
     space: usize,
+    /// What is given back at the end, which may be more than that.
+    whole: Option<(NonNull<u8>, usize)>,
 }
 
 impl<T> Region<T> {
@@ -24,9 +26,26 @@ impl<T> Region<T> {
         let mut space = SPACE;
         loop {
             if let Some(start) = os::reserve(space) {
-                return Region { start: start.cast(), len: 0, ready: 0, space };
+                return Region { start: start.cast(), len: 0, ready: 0, space, whole: Some((start, space)) };
             }
             // Somebody has set a limit.
+            space /= 2;
+            assert!(space >= STEP, "no address space left");
+        }
+    }
+
+    /// Two of them in the same part of the address space, and how many bytes
+    /// are between them. The first one has to live longer than the second.
+    pub fn pair<B>() -> (Region<T>, Region<B>, usize) {
+        let mut space = SPACE;
+        loop {
+            if let Some(start) = os::reserve(space * 2) {
+                // SAFETY: both halves are in there.
+                let middle = unsafe { start.add(space) };
+                let second = Region { start: middle.cast(), len: 0, ready: 0, space, whole: None };
+                let whole = Some((start, space * 2));
+                return (Region { start: start.cast(), len: 0, ready: 0, space, whole }, second, space);
+            }
             space /= 2;
             assert!(space >= STEP, "no address space left");
         }
@@ -102,7 +121,9 @@ impl<T> DerefMut for Region<T> {
 impl<T> Drop for Region<T> {
     fn drop(&mut self) {
         while self.pop().is_some() {}
-        os::release(self.start.cast(), self.space);
+        if let Some((start, space)) = self.whole {
+            os::release(start, space);
+        }
     }
 }
 

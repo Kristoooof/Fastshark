@@ -5,13 +5,15 @@
 //! the engine can thus at worst confuse a page, never corrupt memory.
 
 use crate::gauge::Gauge;
-use crate::object::Kind;
+use crate::object::{Family, Kind};
+use crate::objects::Objects;
 use crate::region::Region;
-use crate::slots::Slots;
+use crate::slots::{MOST, NEAR, Slots};
 use crate::value::{AtomKind, Atoms, CellId, Key, Obj, Str, Value, long_texts};
 use std::cell::RefCell;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// A quick hash for keys and numbers, which nobody outside can choose.
 #[derive(Default, Clone, Copy)]
@@ -97,6 +99,53 @@ impl Table {
     }
 }
 
+/// The shapes with one more property. Most have a single one, as an object
+/// with many properties leaves a long row of shapes behind.
+#[derive(Default)]
+enum Next {
+    #[default]
+    None,
+    One(Key, Flags, u32),
+    Many(Box<HashMap<(Key, Flags), u32>>),
+}
+
+impl Next {
+    #[inline]
+    fn get(&self, key: Key, flags: Flags) -> Option<u32> {
+        match self {
+            Next::One(k, f, n) if *k == key && *f == flags => Some(*n),
+            Next::Many(all) => all.get(&(key, flags)).copied(),
+            _ => None,
+        }
+    }
+
+    fn insert(&mut self, key: Key, flags: Flags, id: u32) {
+        match self {
+            Next::None => *self = Next::One(key, flags, id),
+            Next::One(k, f, n) => {
+                let both = [((*k, *f), *n), ((key, flags), id)];
+                *self = Next::Many(Box::new(both.into_iter().collect()));
+            }
+            Next::Many(all) => drop(all.insert((key, flags), id)),
+        }
+    }
+
+    fn retain(&mut self, mut is_alive: impl FnMut(u32) -> bool) {
+        match self {
+            Next::One(.., n) if !is_alive(*n) => *self = Next::None,
+            Next::Many(all) => {
+                all.retain(|_, n| is_alive(*n));
+                if let (Some(((k, f), n)), true) = (all.iter().next(), all.len() < 2) {
+                    *self = Next::One(*k, *f, *n);
+                } else if all.is_empty() {
+                    *self = Next::None;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The layout of all objects that got the same properties in the same order.
 struct Shape {
     /// Its number, by which objects and caches know it: the lower bits are its
@@ -107,7 +156,7 @@ struct Shape {
     table: Rc<RefCell<Table>>,
     len: u32,
     parent: u32,
-    next: HashMap<(Key, Flags), u32>,
+    next: Next,
     /// Belongs to a single object, such as a prototype, and grows with it.
     unique: bool,
     /// All properties are listed, can be changed, and have ordinary names.
@@ -135,11 +184,13 @@ fn shape_place(id: u32) -> usize {
 pub const NO_SHAPE: u32 = u32::MAX;
 const MAX_SHAPED: usize = 512;
 
-/// What is needed most, and the first properties, fit into the first of two
-/// lines of memory.
+/// As large as a line of memory. Some have another one behind it for their
+/// first properties, see `objects`.
 #[repr(C, align(64))]
 pub struct Object {
     pub shape: u32,
+    /// Values in the order of the shape.
+    pub slots: Slots,
     pub extensible: bool,
     /// Elements of arrays: cannot be deleted, and cannot be changed.
     pub sealed: bool,
@@ -153,8 +204,6 @@ pub struct Object {
     /// A list underneath, but `Array.isArray` must not say so.
     pub disguised: bool,
     age: Age,
-    /// Values in the order of the shape.
-    pub slots: Slots,
     dictionary: Option<Box<Dictionary>>,
     pub kind: Kind,
 }
@@ -197,6 +246,8 @@ pub struct Marker {
     /// What belongs to worlds that are only there for what still uses them,
     /// by their number.
     dormant: HashMap<u32, Marker>,
+    /// Whose code ran, for `forget_code`.
+    pub families: Vec<Rc<Family>>,
     /// `Heap::generation` while this is at work.
     pub generation: u32,
     /// Whether this is only about new objects.
@@ -258,9 +309,10 @@ impl Marker {
 }
 
 pub struct Heap {
-    objects: Region<Option<Object>>,
+    objects: Objects,
     gauge: Gauge,
-    free: Vec<u32>,
+    /// Free places, without and with room for properties.
+    free: [Vec<u32>; 2],
     cells: Region<Option<Cell>>,
     free_cells: Vec<u32>,
     shapes: Vec<Option<Shape>>,
@@ -326,9 +378,9 @@ impl Open {
     }
 
     /// Opens these among `n`.
-    fn open(&mut self, all: &[u32], n: usize) {
+    fn open(&mut self, all: impl Iterator<Item = u32>, n: usize) {
         self.0.resize(n.div_ceil(64).max(self.0.len()), 0);
-        all.iter().for_each(|i| self.0[*i as usize / 64] |= 1 << (i % 64));
+        all.for_each(|i| self.0[i as usize / 64] |= 1 << (i % 64));
     }
 
     fn has(&self, i: u32) -> bool {
@@ -368,17 +420,34 @@ struct Soon {
 
 impl Soon {
     #[inline]
-    fn pop<X>(&mut self, mut next: impl FnMut() -> Option<u32>, open: &mut Open, places: &[X]) -> Option<u32> {
+    fn object(&mut self, all: &mut Vec<Obj>, open: &mut Open, places: &Objects) -> Option<Obj> {
+        let next = || all.pop().map(|o| (o.0, places.bit(o)));
+        self.pop(next, open, |i| places.address(i)).map(Obj)
+    }
+
+    #[inline]
+    fn cell(&mut self, all: &mut Vec<CellId>, open: &mut Open, places: &[Option<Cell>]) -> Option<u32> {
+        self.pop(|| all.pop().map(|c| (c.0, c.0)), open, |i| places.as_ptr().wrapping_add(i as usize).cast())
+    }
+
+    /// `next` gives numbers and their bits.
+    #[inline]
+    fn pop(
+        &mut self,
+        mut next: impl FnMut() -> Option<(u32, u32)>,
+        open: &mut Open,
+        address: impl Fn(u32) -> *const u8,
+    ) -> Option<u32> {
         // Once around, and the first one that went in.
         for _ in 0..=self.all.len() {
             let new = loop {
                 match next() {
-                    Some(i) if !open.close(i) => {}
-                    n => break n,
+                    Some((_, bit)) if !open.close(bit) => {}
+                    n => break n.map(|n| n.0),
                 }
             };
-            if let Some(x) = new.and_then(|i| places.get(i as usize)) {
-                ask_for(x);
+            if let Some(i) = new {
+                ask_for(address(i));
             }
             let old = std::mem::replace(&mut self.all[self.at], new);
             self.at = (self.at + 1) % self.all.len();
@@ -392,17 +461,17 @@ impl Soon {
 
 /// Tells the processor that this will be needed.
 #[inline(always)]
-fn ask_for<X>(x: &X) {
+fn ask_for(at: *const u8) {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: this only is a hint.
     unsafe {
         use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-        let at = std::ptr::from_ref(x).cast::<i8>();
+        let at = at.cast::<i8>();
         _mm_prefetch::<_MM_HINT_T0>(at);
         _mm_prefetch::<_MM_HINT_T0>(at.wrapping_add(64));
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = x;
+    let _ = at;
 }
 
 impl Heap {
@@ -414,7 +483,7 @@ impl Heap {
 
     /// Where the objects and the shared variables are.
     pub(crate) fn places(&self) -> (usize, usize) {
-        (self.objects.as_ptr() as usize, self.cells.as_ptr() as usize)
+        (self.objects.start(), self.cells.as_ptr() as usize)
     }
 
     /// Where the dictionary of an object is, where its entries are in there, and
@@ -446,8 +515,8 @@ impl Heap {
 
     pub fn new(atoms: Atoms) -> Heap {
         Heap {
-            objects: Region::new(),
-            free: Vec::new(),
+            objects: Objects::new(),
+            free: Default::default(),
             cells: Region::new(),
             free_cells: Vec::new(),
             shapes: Vec::new(),
@@ -480,12 +549,12 @@ impl Heap {
 
     #[inline(always)]
     pub fn get(&self, o: Obj) -> &Object {
-        self.objects[o.0 as usize].as_ref().expect("object is alive")
+        self.objects.get(o.0).expect("object is alive")
     }
 
     #[inline(always)]
     pub fn get_mut(&mut self, o: Obj) -> &mut Object {
-        let object = self.objects[o.0 as usize].as_mut().expect("object is alive");
+        let object = self.objects.get_mut(o.0).expect("object is alive");
         if object.age == Age::Old {
             object.age = Age::Changed;
             self.changed.push(o.0);
@@ -529,11 +598,18 @@ impl Heap {
         let (x, y) = (std::ptr::from_mut(self.get_mut(a)), std::ptr::from_mut(self.get_mut(b)));
         // SAFETY: they are different objects, and nothing moves the list of
         // objects in between.
-        unsafe { std::ptr::swap(x, y) };
-        // How old they are goes with the place.
-        let (x, y) = (self.get(a).age, self.get(b).age);
-        self.objects[a.0 as usize].as_mut().into_iter().for_each(|o| o.age = y);
-        self.objects[b.0 as usize].as_mut().into_iter().for_each(|o| o.age = x);
+        // How old they are goes with the place, and so does the room for
+        // properties.
+        unsafe {
+            (*x).slots.leave();
+            (*y).slots.leave();
+            std::ptr::swap(x, y);
+            std::mem::swap(&mut (*x).age, &mut (*y).age);
+            [(a, x), (b, y)]
+                .into_iter()
+                .filter(|(o, _)| self.objects.is_roomy(o.0))
+                .for_each(|(_, o)| (*o).slots.come_near());
+        }
         self.kept.extend([a, b]);
         self.next_epoch();
     }
@@ -555,24 +631,27 @@ impl Heap {
 
     /// `shape` belongs to a prototype and has no properties.
     pub fn alloc_shaped(&mut self, shape: u32, kind: Kind) -> Obj {
-        self.alloc_with(shape, 0, || kind)
+        self.alloc_with(shape, Heap::room_for(&kind), || kind)
+    }
+
+    /// For how many properties there should be room. Others than these mostly
+    /// have none of their own.
+    pub fn room_for(kind: &Kind) -> usize {
+        usize::from(matches!(kind, Kind::Ordinary | Kind::Error | Kind::Host(..) | Kind::Arguments(_)))
     }
 
     /// The same where the caller makes the kind only when its place is known,
-    /// so that it is written right there.
+    /// so that it is written right there. `room` is for how many properties.
     #[inline(always)]
     pub fn alloc_with(&mut self, shape: u32, room: usize, kind: impl FnOnce() -> Kind) -> Obj {
-        let i = match self.free.pop() {
+        let is_near = (1..=NEAR).contains(&room);
+        let i = match self.free[usize::from(is_near)].pop() {
             Some(i) => i,
-            None => {
-                self.objects.push(None);
-                self.objects.len() as u32 - 1
-            }
+            None => self.objects.add(is_near),
         };
         self.new.push(i);
-        let place = &raw mut self.objects[i as usize];
         const { assert!(size_of::<Option<Object>>() == size_of::<Object>()) };
-        let to = place.cast::<Object>();
+        let to = self.objects.place(i).cast::<Object>();
         // SAFETY: there is nothing in it that would have to be dropped, and
         // every field is written. An object that is there looks the same with
         // and without the `Option`, as the sizes are the same. One by one,
@@ -580,7 +659,7 @@ impl Heap {
         // written in parts.
         unsafe {
             (&raw mut (*to).shape).write(shape);
-            Slots::begin(&raw mut (*to).slots, room);
+            Slots::begin(&raw mut (*to).slots, is_near, room);
             (&raw mut (*to).dictionary).write(None);
             (&raw mut (*to).kind).write(kind());
             (&raw mut (*to).extensible).write(true);
@@ -591,7 +670,8 @@ impl Heap {
             (&raw mut (*to).lazy).write(false);
             (&raw mut (*to).disguised).write(false);
             (&raw mut (*to).age).write(Age::New);
-            self.debt += size_of::<Object>() + (*to).slots.far() + (*to).kind.size();
+            let size = if is_near { 2 * size_of::<Object>() } else { size_of::<Object>() + (*to).slots.far() };
+            self.debt += size + (*to).kind.size();
         }
         Obj(i)
     }
@@ -625,24 +705,25 @@ impl Heap {
 
     /// Gives back what the tables have in reserve, once a page is set up.
     pub fn shrink(&mut self) {
-        while matches!(self.objects.last(), Some(None)) {
-            self.objects.pop();
-        }
-        let n = self.objects.len() as u32;
-        self.free.retain(|i| *i < n);
         self.objects.shrink_to_fit();
+        let objects = &self.objects;
+        for free in &mut self.free {
+            free.retain(|i| objects.is_there(*i));
+            free.shrink_to_fit();
+        }
         self.cells.shrink_to_fit();
         self.shapes.shrink_to_fit();
-        self.objects.iter_mut().flatten().for_each(|o| o.slots.shrink_to_fit());
-        self.free.shrink_to_fit();
+        self.objects.iter_mut().for_each(|o| o.slots.shrink_to_fit());
         self.free_cells.shrink_to_fit();
         for s in self.shapes.iter_mut().flatten() {
-            s.next.shrink_to_fit();
+            if let Next::Many(all) = &mut s.next {
+                all.shrink_to_fit();
+            }
             let mut t = s.table.borrow_mut();
             t.keys.shrink_to_fit();
             t.index.shrink_to_fit();
         }
-        for o in self.objects.iter_mut().flatten() {
+        for o in self.objects.iter_mut() {
             match &mut o.kind {
                 Kind::Array(v) | Kind::Arguments(v) => v.shrink_to_fit(),
                 _ => {}
@@ -651,7 +732,7 @@ impl Heap {
     }
 
     pub fn is_live(&self, o: Obj) -> bool {
-        self.objects.get(o.0 as usize).is_some_and(Option::is_some)
+        self.objects.get(o.0).is_some()
     }
 
     pub fn object_size(&self) -> usize {
@@ -659,7 +740,7 @@ impl Heap {
     }
 
     pub fn object_count(&self) -> usize {
-        self.objects.len() - self.free.len()
+        self.objects.len() - self.free.iter().map(Vec::len).sum::<usize>()
     }
 
     // ---- Shared variables ----
@@ -740,7 +821,7 @@ impl Heap {
             table: Rc::default(),
             len: 0,
             parent: NO_SHAPE,
-            next: HashMap::default(),
+            next: Next::None,
             unique: false,
             plain: true,
             marked: false,
@@ -801,14 +882,13 @@ impl Heap {
     fn give_shape(&mut self, o: Obj, proto: Option<Obj>, t: Table) {
         let len = t.keys.len() as u32;
         let table = Rc::new(RefCell::new(t));
-        let next = HashMap::default();
         let shape = self.add_shape(Shape {
             id: 0,
             proto,
             table,
             len,
             parent: NO_SHAPE,
-            next,
+            next: Next::None,
             unique: true,
             plain: false,
             marked: false,
@@ -824,8 +904,8 @@ impl Heap {
             self.shape_mut(id).len += 1;
             return id;
         }
-        if let Some(n) = s.next.get(&(key, flags)) {
-            return *n;
+        if let Some(n) = s.next.get(key, flags) {
+            return n;
         }
         let (proto, len, was_plain) = (s.proto, s.len as usize, s.plain);
         let table = if s.table.borrow().keys.len() == len {
@@ -837,7 +917,7 @@ impl Heap {
             Rc::new(RefCell::new(t))
         };
         table.borrow_mut().push(key, flags);
-        let next = HashMap::default();
+        let next = Next::None;
         let plain = was_plain
             && flags == Flags::ALL
             && key.as_index().is_none()
@@ -845,7 +925,7 @@ impl Heap {
         let new =
             Shape { id: 0, proto, table, len: len as u32 + 1, parent: id, next, unique: false, plain, marked: false };
         let new = self.add_shape(new);
-        self.shape_mut(id).next.insert((key, flags), new);
+        self.shape_mut(id).next.insert(key, flags, new);
         new
     }
 
@@ -934,8 +1014,8 @@ impl Heap {
         let proto = self.proto(o);
         let keys = self.shaped_keys(o);
         let object = self.get_mut(o);
-        let slots = std::mem::take(&mut object.slots);
-        let entries: Vec<_> = keys.into_iter().zip(slots.into_vec()).map(|((k, f), v)| Some((k, f, v))).collect();
+        let values = object.slots.take();
+        let entries: Vec<_> = keys.into_iter().zip(values).map(|((k, f), v)| Some((k, f, v))).collect();
         let index = entries.iter().flatten().enumerate().map(|(i, e)| (e.0, i as u32)).collect();
         object.dictionary = Some(Box::new(Dictionary { index, entries, proto }));
         object.shape = NO_SHAPE;
@@ -1063,10 +1143,17 @@ impl Heap {
         if !is_plain || a.slots.iter().any(|v| matches!(v, Value::Accessor(..))) {
             return false;
         }
-        let (shape, slots) = (a.shape, a.slots.clone());
-        self.debt += slots.len() * size_of::<Value>();
+        if from == to {
+            return true;
+        }
+        let a = std::ptr::from_ref(a);
         let object = self.get_mut(to);
-        (object.shape, object.slots) = (shape, slots);
+        // SAFETY: another object, and nothing moves it.
+        unsafe {
+            object.shape = (*a).shape;
+            object.slots.copy_all(&(*a).slots);
+        }
+        self.debt += object.slots.len() * size_of::<Value>();
         true
     }
 
@@ -1104,7 +1191,7 @@ impl Heap {
                     object.slots[i] = value;
                     return;
                 }
-                None if object.slots.len() < MAX_SHAPED || matches!(object.kind, Kind::Global) => {
+                None if object.slots.len() < if matches!(object.kind, Kind::Global) { MOST } else { MAX_SHAPED } => {
                     let (old, is_core) = (object.shape, object.is_core);
                     let is_shared = object.is_proto || self.shape(old).unique;
                     // Pages add thousands of methods to their prototypes. That
@@ -1148,9 +1235,10 @@ impl Heap {
             let (proto, mut t) = (self.proto(o), Table::default());
             let keys = self.shaped_keys(o).into_iter().filter(|(k, _)| *k != key);
             keys.for_each(|(k, f)| t.push(k, f));
-            let mut values = std::mem::take(&mut self.get_mut(o).slots).into_vec();
+            let slots = &mut self.get_mut(o).slots;
+            let mut values = slots.take();
             values.remove(i);
-            values.into_iter().for_each(|v| self.get_mut(o).slots.push(v));
+            values.into_iter().for_each(|v| slots.push(v));
             self.give_shape(o, proto, t);
             return self.changed(o);
         }
@@ -1238,7 +1326,7 @@ impl Heap {
     }
 
     pub fn is_due(&self) -> bool {
-        self.debt > if always() { 200 } else { self.soon } || long_texts() > self.texts
+        self.debt > if always().is_some() { 200 } else { self.soon } || long_texts() > self.texts
     }
 
     /// The same without looking at long texts.
@@ -1251,7 +1339,7 @@ impl Heap {
     pub fn is_full(&self) -> bool {
         self.grown + self.debt > self.limit
             || long_texts() > self.texts
-            || always() && (self.grown + self.debt).is_multiple_of(5)
+            || always().is_some_and(|n| TURN.fetch_add(1, Ordering::Relaxed).is_multiple_of(n))
     }
 
     /// Machine code has changed the object or variable at this address, which
@@ -1261,8 +1349,7 @@ impl Heap {
             let i = at.wrapping_sub(start) / size;
             (at >= start && i < len).then_some(i as u32)
         };
-        let objects = (self.objects.as_ptr() as usize, self.objects.len());
-        if let Some(i) = place(objects.0, objects.1, size_of::<Option<Object>>()) {
+        if let Some(i) = self.objects.number_at(at) {
             self.get_mut(Obj(i));
         } else if let Some(i) = place(self.cells.as_ptr() as usize, self.cells.len(), size_of::<Option<Cell>>())
             && let Some(c) = &mut self.cells[i as usize]
@@ -1279,7 +1366,7 @@ impl Heap {
         m.objects.append(&mut self.kept);
         let mut seen = m.objects.len() + m.cells.len();
         for i in std::mem::take(&mut self.changed) {
-            if let Some(o) = &mut self.objects[i as usize] {
+            if let Some(o) = self.objects.get_mut(i) {
                 o.age = Age::Old;
                 seen += o.slots.len() + o.kind.size() / size_of::<Value>();
                 Self::look_into(&self.shapes, o, &mut m);
@@ -1293,15 +1380,15 @@ impl Heap {
             }
         }
         let (mut open, mut open_cells) = std::mem::take(&mut self.open);
-        open.open(&self.new, self.objects.len());
-        open_cells.open(&self.new_cells, self.cells.len());
+        open.open(self.new.iter().map(|i| self.objects.bit(Obj(*i))), self.objects.bits());
+        open_cells.open(self.new_cells.iter().copied(), self.cells.len());
         let (mut next, mut next_cells) = (Soon::default(), Soon::default());
         loop {
-            if let Some(i) = next.pop(|| m.objects.pop().map(|o| o.0), &mut open, &self.objects) {
-                let Some(Some(o)) = self.objects.get(i as usize) else { continue };
+            if let Some(o) = next.object(&mut m.objects, &mut open, &self.objects) {
+                let Some(o) = self.objects.get(o.0) else { continue };
                 seen += 1;
                 Self::look_into(&self.shapes, o, &mut m);
-            } else if let Some(i) = next_cells.pop(|| m.cells.pop().map(|c| c.0), &mut open_cells, &self.cells) {
+            } else if let Some(i) = next_cells.cell(&mut m.cells, &mut open_cells, &self.cells) {
                 let Some(Some(c)) = self.cells.get(i as usize) else { continue };
                 m.value(&c.value);
             } else {
@@ -1313,14 +1400,17 @@ impl Heap {
         let mut stays = 0;
         // Backwards, so that places are used again in the order they lie.
         for i in self.new.drain(..).rev() {
-            let slot = &mut self.objects[i as usize];
-            let Some(o) = slot else { continue };
-            if !open.close(i) {
+            let (bit, is_roomy) = (self.objects.bit(Obj(i)), self.objects.is_roomy(i));
+            // SAFETY: all new ones have a place, and nobody else refers to them
+            // now.
+            let place = unsafe { &mut *self.objects.place(i) };
+            let Some(o) = place else { continue };
+            if !open.close(bit) {
                 o.age = Age::Old;
-                stays += size_of::<Object>() + o.kind.size() + o.slots.far();
+                stays += self.objects.size(i) + o.kind.size() + o.slots.far();
             } else {
-                *slot = None;
-                self.free.push(i);
+                *place = None;
+                self.free[usize::from(is_roomy)].push(i);
             }
         }
         for i in self.new_cells.drain(..).rev() {
@@ -1340,6 +1430,13 @@ impl Heap {
         self.debt = 0;
         // The work has to be worth it.
         self.soon = (seen * 32).clamp(NURSERY, 32 << 20);
+    }
+
+    /// Frees an object.
+    #[inline(always)]
+    fn clear(&mut self, i: u32) {
+        self.objects.clear(i);
+        self.free[usize::from(self.objects.is_roomy(i))].push(i);
     }
 
     fn look_into(shapes: &[Option<Shape>], o: &Object, m: &mut Marker) {
@@ -1369,10 +1466,10 @@ impl Heap {
     pub fn collect(&mut self, mut m: Marker) -> Vec<u32> {
         // Entries of weak maps live only as long as their keys.
         let mut weak: Vec<Obj> = Vec::new();
-        let mut open = (Open::all(self.objects.len()), Open::all(self.cells.len()));
+        let mut open = (Open::all(self.objects.bits()), Open::all(self.cells.len()));
         // Nothing is there.
-        for i in &self.free {
-            open.0.close(*i);
+        for i in self.free.iter().flatten() {
+            open.0.close(self.objects.bit(Obj(*i)));
         }
         for i in &self.free_cells {
             open.1.close(*i);
@@ -1381,10 +1478,10 @@ impl Heap {
         loop {
             live += self.trace(&mut m, &mut weak, &mut open);
             for w in &weak {
-                if let Some(Some(o)) = self.objects.get(w.0 as usize)
+                if let Some(o) = self.objects.get(w.0)
                     && let Kind::WeakMap(map) = &o.kind
                 {
-                    let alive = |k: &Obj| !open.0.has(k.0);
+                    let alive = |k: &Obj| !open.0.has(self.objects.bit(*k));
                     map.iter().filter(|(k, _)| alive(k)).for_each(|(_, v)| {
                         let new = match v {
                             Value::Obj(v) => !alive(v),
@@ -1401,6 +1498,7 @@ impl Heap {
                 break;
             }
         }
+        crate::object::forget_code(&mut m.families, m.generation);
         self.sweep(&weak, open, live);
         m.dormant.into_keys().collect()
     }
@@ -1409,14 +1507,14 @@ impl Heap {
         let (mut next, mut next_cells) = (Soon::default(), Soon::default());
         let mut live = 0;
         loop {
-            if let Some(i) = next.pop(|| m.objects.pop().map(|o| o.0), open, &self.objects) {
-                let o = Obj(i);
-                let Some(Some(object)) = self.objects.get_mut(i as usize) else { continue };
-                live += size_of::<Object>() + object.kind.size() + object.slots.far();
+            if let Some(o) = next.object(&mut m.objects, open, &self.objects) {
+                let size = self.objects.size(o.0);
+                let Some(object) = self.objects.get(o.0) else { continue };
+                live += size + object.kind.size() + object.slots.far();
                 m.values(object.slots.iter());
                 object.kind.trace(m);
                 match &object.kind {
-                    Kind::Function(c) => m.world(c.code.realm),
+                    Kind::Function(c) => m.world(c.realm()),
                     Kind::Native(n) => m.world(n.realm),
                     Kind::Host(_, id) => m.world(world_of(*id)),
                     _ => {}
@@ -1455,7 +1553,7 @@ impl Heap {
                     }
                     shape = s.parent;
                 }
-            } else if let Some(i) = next_cells.pop(|| m.cells.pop().map(|c| c.0), open_cells, &self.cells) {
+            } else if let Some(i) = next_cells.cell(&mut m.cells, open_cells, &self.cells) {
                 let Some(Some(cell)) = self.cells.get_mut(i as usize) else { continue };
                 m.value(&cell.value);
             } else {
@@ -1467,10 +1565,10 @@ impl Heap {
 
     fn sweep(&mut self, weak: &[Obj], (open, open_cells): (Open, Open), live: usize) {
         for w in weak {
-            let Some(mut kind) = self.objects[w.0 as usize].as_mut().map(|o| std::mem::take(&mut o.kind)) else {
+            let Some(mut kind) = self.objects.get_mut(w.0).map(|o| std::mem::take(&mut o.kind)) else {
                 continue;
             };
-            let alive = |k: &Obj| !open.has(k.0);
+            let alive = |k: &Obj| !open.has(self.objects.bit(*k));
             match &mut kind {
                 Kind::WeakMap(m) => m.retain(|k, _| alive(k)),
                 Kind::WeakSet(s) => s.retain(alive),
@@ -1480,16 +1578,18 @@ impl Heap {
             self.get_mut(*w).kind = kind;
         }
         // Looking at all that stays would take longer than all the rest.
-        for i in open.rest(self.objects.len()) {
-            self.objects[i as usize] = None;
-            self.free.push(i);
+        for bit in open.rest(self.objects.bits()) {
+            // Numbers without a place are open as well.
+            if let Some(i) = self.objects.of_bit(bit) {
+                self.clear(i);
+            }
         }
         for i in open_cells.rest(self.cells.len()) {
             self.cells[i as usize] = None;
             self.free_cells.push(i);
         }
         for i in self.new.drain(..).chain(self.changed.drain(..)) {
-            if let Some(o) = &mut self.objects[i as usize] {
+            if let Some(o) = self.objects.get_mut(i) {
                 o.age = Age::Old;
             }
         }
@@ -1506,19 +1606,12 @@ impl Heap {
                 }
             }
         }
-        let shapes = &self.shapes;
-        let alive = |i: &u32| shapes[shape_place(*i)].as_ref().is_some_and(|s| s.id == *i);
-        self.roots.retain(|_, s| alive(s));
-        let stale: Vec<(u32, (Key, Flags))> = shapes
-            .iter()
-            .flatten()
-            .flat_map(|s| s.next.iter().filter(|(_, n)| !alive(n)).map(move |(k, _)| (s.id, *k)))
-            .collect();
-        for (i, k) in stale {
-            self.shape_mut(i).next.remove(&k);
-        }
+        let all = &self.alive_shapes;
+        let alive = |i: u32| all[shape_place(i)] == i;
+        self.roots.retain(|_, s| alive(*s));
         for s in self.shapes.iter_mut().flatten() {
             s.marked = false;
+            s.next.retain(alive);
             // Names only dead shapes used may be gone.
             let (mut t, len) = (s.table.borrow_mut(), s.len as usize);
             if Rc::strong_count(&s.table) == 1 {
@@ -1538,10 +1631,16 @@ impl Heap {
     }
 }
 
-/// For tests: everything that can go goes as early as possible.
-fn always() -> bool {
-    static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ALWAYS.get_or_init(|| std::env::var_os("FASTSHARK_GC_ALWAYS").is_some())
+/// Every fifth time.
+static TURN: AtomicU32 = AtomicU32::new(0);
+
+/// For tests: everything that can go at any time goes at once. Every so many
+/// times, as the variable says, by looking through everything; mistakes often
+/// show only with some of these numbers.
+fn always() -> Option<u32> {
+    static ALWAYS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let read = || Some(std::env::var("FASTSHARK_GC_ALWAYS").ok()?.parse().unwrap_or(5).max(1));
+    *ALWAYS.get_or_init(read)
 }
 
 #[cfg(test)]

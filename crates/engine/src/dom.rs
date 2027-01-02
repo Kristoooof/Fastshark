@@ -208,6 +208,11 @@ impl Document {
         self.odds.attrs.get(&(id, name.into())).map(|n| &**n)
     }
 
+    /// There was one, and its number waits for another.
+    pub fn is_free(&self, id: NodeId) -> bool {
+        matches!(self.node(id).kind, Kind::Free)
+    }
+
     pub fn is_fragment(&self, id: NodeId) -> bool {
         matches!(self.node(id).kind, Kind::Fragment)
     }
@@ -857,6 +862,10 @@ impl DomBuilder {
 
     /// Gives the room of a detached tree to new nodes.
     pub fn free(&mut self, id: NodeId) {
+        // Twice would put it twice where new nodes come from.
+        if matches!(self.doc.node(id).kind, Kind::Free) {
+            return;
+        }
         self.detach(id);
         let all: Vec<NodeId> = std::iter::once(id).chain(self.doc.descendants(id)).collect();
         for n in all {

@@ -95,7 +95,8 @@ pub struct Linked {
     pub sees_args: bool,
     pub strict: bool,
     pub code: Arc<Code>,
-    pub children: Box<[OnceCell<Rc<Unlinked>>]>,
+    /// See `family`.
+    pub children: OnceCell<Rc<Family>>,
     /// The objects of tagged templates, which few functions have.
     pub templates: RefCell<Vec<(u32, Obj)>>,
     /// The regular expressions in the source, compiled.
@@ -137,20 +138,91 @@ impl std::ops::Deref for CodeRef {
     }
 }
 
-/// Code that this page may run. Most functions of a library never are, so the
-/// rest is made at the first call.
-pub struct Unlinked {
-    pub code: Arc<Code>,
+/// The functions that are written directly inside of another one, or a program
+/// on its own. Most functions of a library never run, so what is needed for
+/// that is made at the first call, and until then a function costs nothing here
+/// but a place.
+pub struct Family {
+    code: Arc<Code>,
+    /// It is about the code itself and not about the functions inside of it.
+    is_alone: bool,
     /// The world of the functions made of it, see `Vm::in_realm`.
     pub realm: u32,
     pub module: Option<u32>,
-    pub linked: OnceCell<Rc<Linked>>,
+    linked: Box<[OnceCell<Rc<Linked>>]>,
+    /// The last collection that came by.
+    seen: Cell<u32>,
+}
+
+impl Family {
+    fn code(&self, i: u32) -> &Arc<Code> {
+        if self.is_alone { &self.code } else { &self.code.children[i as usize] }
+    }
+
+    pub fn member(self: Rc<Family>, i: u32) -> Unlinked {
+        Unlinked { family: self, place: i }
+    }
+
+    /// Forgets about those that no function has any more, see
+    /// `Marker::families`.
+    fn forget(&self, generation: u32) {
+        for l in &self.linked {
+            if l.get().is_some_and(|l| l.heat.traced.get() != generation) {
+                // SAFETY: nobody refers to it: whoever runs it has a function
+                // on the stack, and so would have seen it.
+                drop(unsafe { (*std::ptr::from_ref(l).cast_mut()).take() });
+            }
+        }
+    }
+}
+
+/// Code that this page may run.
+#[derive(Clone)]
+pub struct Unlinked {
+    family: Rc<Family>,
+    place: u32,
+}
+
+impl Unlinked {
+    pub fn is(&self, o: &Unlinked) -> bool {
+        Rc::ptr_eq(&self.family, &o.family) && self.place == o.place
+    }
+
+    /// A program, which belongs to no function.
+    pub fn alone(code: Arc<Code>, realm: u32, module: Option<u32>) -> Unlinked {
+        let linked = Box::new([OnceCell::new()]);
+        Rc::new(Family { code, is_alone: true, realm, module, linked, seen: Cell::new(0) }).member(0)
+    }
+
+    pub fn code(&self) -> &Arc<Code> {
+        self.family.code(self.place)
+    }
+
+    pub fn linked(&self) -> &OnceCell<Rc<Linked>> {
+        &self.family.linked[self.place as usize]
+    }
+
+    pub fn module(&self) -> Option<u32> {
+        self.family.module
+    }
+}
+
+impl Linked {
+    /// The functions inside of it.
+    pub fn family(&self) -> &Rc<Family> {
+        self.children.get_or_init(|| {
+            let linked = self.code.children.iter().map(|_| OnceCell::new()).collect();
+            let (code, realm, module) = (self.code.clone(), self.realm, self.module);
+            Rc::new(Family { code, is_alone: false, realm, module, linked, seen: Cell::new(0) })
+        })
+    }
 }
 
 const NEAR: usize = 4;
 
 /// The variables that a function has taken along. A few of them need no memory
 /// of their own.
+#[repr(C, packed(4))]
 pub struct Captures {
     /// The first one, either in `few` or in a `Box`. The function never leaves
     /// its own box.
@@ -178,12 +250,22 @@ impl std::ops::Deref for Captures {
     }
 }
 
+/// A page has hundreds of thousands of them, so this is as small as possible.
 pub struct Closure {
-    pub code: Rc<Unlinked>,
+    family: Rc<Family>,
+    /// Which one of the family.
+    place: u32,
+    /// The object of a method, or `NOBODY`.
+    home: u32,
+    /// `NOBODY`, `OWN`, or the object of `Extra::Fields`.
+    extra: u32,
     pub captures: Captures,
-    pub home: Option<Obj>,
-    pub extra: Extra,
 }
+
+const _: () = assert!(size_of::<Closure>() == 48);
+
+const NOBODY: u32 = u32::MAX;
+const OWN: u32 = NOBODY - 1;
 
 /// What only a few functions have.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -198,12 +280,58 @@ pub enum Extra {
 impl Closure {
     #[inline(always)]
     pub fn fields(&self) -> Option<Obj> {
-        if let Extra::Fields(f) = self.extra { Some(f) } else { None }
+        (self.extra < OWN).then_some(Obj(self.extra))
+    }
+
+    /// Whether it only works with objects that come from its home.
+    #[inline(always)]
+    pub fn is_own(&self) -> bool {
+        self.extra == OWN
+    }
+
+    pub fn set_extra(&mut self, e: Extra) {
+        self.extra = match e {
+            Extra::None => NOBODY,
+            Extra::Own => OWN,
+            Extra::Fields(o) => o.0,
+        };
+    }
+
+    #[inline(always)]
+    pub fn home(&self) -> Option<Obj> {
+        (self.home != NOBODY).then_some(Obj(self.home))
+    }
+
+    pub fn set_home(&mut self, o: Obj) {
+        self.home = o.0;
+    }
+
+    pub fn code(&self) -> &Arc<Code> {
+        self.family.code(self.place)
+    }
+
+    pub fn realm(&self) -> u32 {
+        self.family.realm
+    }
+
+    pub fn module(&self) -> Option<u32> {
+        self.family.module
+    }
+
+    /// What is there once it ran.
+    #[inline(always)]
+    pub fn when_linked(&self) -> &OnceCell<Rc<Linked>> {
+        &self.family.linked[self.place as usize]
+    }
+
+    pub fn unlinked(&self) -> Unlinked {
+        self.family.clone().member(self.place)
     }
 }
 
 /// A closure, and before it what every call needs. That way nobody has to wait
-/// for the closure itself.
+/// for the closure itself. Machine code reads it as well.
+#[repr(C)]
 pub struct Function {
     /// The way to `code.linked` for calls, null before the first one.
     linked: Cell<*const Linked>,
@@ -229,7 +357,7 @@ impl std::ops::DerefMut for Function {
 impl From<Box<Closure>> for Function {
     #[inline(always)]
     fn from(closure: Box<Closure>) -> Function {
-        let linked = Cell::new(closure.code.linked.get().map_or(std::ptr::null(), Rc::as_ptr));
+        let linked = Cell::new(closure.when_linked().get().map_or(std::ptr::null(), Rc::as_ptr));
         Function { linked, first: closure.captures.first, closure }
     }
 }
@@ -252,7 +380,7 @@ impl Function {
 
     fn find_linked(&self) -> Option<CodeRef> {
         // `code` keeps it, and never takes another one.
-        let l = self.code.linked.get()?;
+        let l = self.when_linked().get()?;
         self.linked.set(Rc::as_ptr(l));
         Some(CodeRef::of(l))
     }
@@ -261,15 +389,16 @@ impl Function {
 impl Closure {
     /// A function with `count` variables, each of which `get` finds.
     #[inline(always)]
-    pub fn new(code: Rc<Unlinked>, count: usize, mut get: impl FnMut(usize) -> CellId) -> Box<Closure> {
+    pub fn new(code: Unlinked, count: usize, mut get: impl FnMut(usize) -> CellId) -> Box<Closure> {
         let mut c = Box::<Closure>::new_uninit();
         let to = c.as_mut_ptr();
         // SAFETY: every field is written, right where it stays. Copying parts
         // of it around would take longer than all the rest.
         unsafe {
-            (&raw mut (*to).code).write(code);
-            (&raw mut (*to).home).write(None);
-            (&raw mut (*to).extra).write(Extra::None);
+            (&raw mut (*to).family).write(code.family);
+            (&raw mut (*to).place).write(code.place);
+            (&raw mut (*to).home).write(NOBODY);
+            (&raw mut (*to).extra).write(NOBODY);
             let l = &raw mut (*to).captures;
             (&raw mut (*l).count).write(count as u32);
             let few = (&raw mut (*l).few).cast::<CellId>();
@@ -285,20 +414,20 @@ impl Closure {
         }
     }
 
-    /// Where the address of the first captured variable is.
-    pub(crate) const CAPTURES: usize = std::mem::offset_of!(Closure, captures) + std::mem::offset_of!(Captures, first);
-
-    /// First byte of a `Kind` with a function, and where it has its address.
-    pub(crate) fn in_kind() -> Option<(u8, i32)> {
+    /// First byte of a `Kind` with a function, and where it has the addresses
+    /// of its code and of its variables.
+    pub(crate) fn in_kind() -> Option<(u8, [i32; 2])> {
         let source = crate::code::Source::new("", "");
         let empty = crate::parser::parse("", false).and_then(|p| crate::compiler::compile(&p, source)).ok()?;
-        let code = Rc::new(Unlinked { code: empty, realm: 0, module: None, linked: OnceCell::new() });
-        let c = Closure::new(code, 0, |_| CellId(0));
+        let c = Closure::new(Unlinked::alone(empty, 0, None), 0, |_| CellId(0));
         let address = std::ptr::from_ref(&*c) as u64;
         let kind = Kind::Function(c.into());
         let words = crate::jit::words::<Kind, 4>(&kind);
         let at = words.iter().position(|w| *w == address)?;
-        Some((words[0] as u8, at as i32 * 8))
+        let (at, first) = (at as i32 * 8, std::mem::offset_of!(Function, closure) as i32);
+        let of = |o: usize| at - first + o as i32;
+        let places = [std::mem::offset_of!(Function, linked), std::mem::offset_of!(Function, first)];
+        Some((words[0] as u8, places.map(of)))
     }
 }
 
@@ -808,8 +937,8 @@ impl Kind {
             Kind::Array(v) | Kind::Arguments(v) | Kind::Slots(_, v) => m.values(v),
             Kind::Function(c) => {
                 c.captures.iter().for_each(|c| m.cell(*c));
-                c.home.into_iter().chain(c.fields()).for_each(|o| m.object(o));
-                trace_code(&c.code, m);
+                c.home().into_iter().chain(c.fields()).for_each(|o| m.object(o));
+                trace_family(&c.family, c.place, m);
             }
             Kind::Native(n) => m.values(&n.data),
             Kind::Wasm(t) => t.trace(m),
@@ -855,9 +984,22 @@ impl Kind {
 }
 
 pub fn trace_code(c: &Unlinked, m: &mut Marker) {
-    if let Some(l) = c.linked.get() {
+    trace_family(&c.family, c.place, m);
+}
+
+fn trace_family(f: &Rc<Family>, place: u32, m: &mut Marker) {
+    if let Some(l) = f.linked[place as usize].get() {
         trace_linked(l, m);
+        if !m.only_new && f.seen.replace(m.generation) != m.generation {
+            m.families.push(f.clone());
+        }
     }
+}
+
+/// After everything was traced: code that was only run by functions that are
+/// gone goes as well, although others of its family are still there.
+pub fn forget_code(families: &mut Vec<Rc<Family>>, generation: u32) {
+    families.drain(..).for_each(|f| f.forget(generation));
 }
 
 pub fn trace_linked(c: &Linked, m: &mut Marker) {
@@ -870,7 +1012,9 @@ pub fn trace_linked(c: &Linked, m: &mut Marker) {
     }
     c.templates.borrow().iter().for_each(|(_, o)| m.object(*o));
     // Machine code of inner functions waits for the next time one is made.
-    c.children.iter().filter_map(OnceCell::get).for_each(|c| trace_code(c, m));
+    if let Some(f) = c.children.get() {
+        (0..f.linked.len() as u32).for_each(|i| trace_family(f, i, m));
+    }
     if !c.is_warm.get() {
         return;
     }

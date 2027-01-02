@@ -14,7 +14,7 @@ use crate::code::{Op, Special};
 use crate::object::{Element, Kind, Linked, Site};
 use crate::props::{DICTIONARY, MISSING};
 use crate::realm::k;
-use crate::slots::{NEAR, Slots};
+use crate::slots::Slots;
 use crate::value::{Obj, Value as Js};
 use crate::vm::{LEXICAL, Vm};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -1721,11 +1721,9 @@ impl<'a, 'b> Builder<'a, 'b> {
 
     /// Where the properties of the object at `at` are.
     fn slots_of(&mut self, at: Value) -> Value {
-        let from = self.l.slots;
-        let room = self.b.ins().load(I32, mem(), at, from + Slots::ROOM as i32);
-        let is_near = self.b.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, room, NEAR as i64);
-        let near = self.b.ins().iadd_imm(at, i64::from(from) + Slots::DATA as i64);
-        let far = self.b.ins().load(I64, mem(), at, from + Slots::DATA as i32);
+        let far = self.b.ins().load(I64, mem(), at, self.l.slots + Slots::FAR as i32);
+        let is_near = self.b.ins().icmp_imm(IntCC::Equal, far, 0);
+        let near = self.b.ins().iadd_imm(at, self.l.object_size);
         self.b.ins().select(is_near, near, far)
     }
 
@@ -1745,8 +1743,8 @@ impl<'a, 'b> Builder<'a, 'b> {
             let extensible = self.b.ins().uload8(I32, mem(), at, l.extensible);
             let ok = self.b.ins().icmp_imm(IntCC::NotEqual, extensible, 0);
             self.or_else(ok, more);
-            let n = self.b.ins().load(I32, mem(), at, l.slots + Slots::LEN as i32);
-            let room = self.b.ins().load(I32, mem(), at, l.slots + Slots::ROOM as i32);
+            let n = self.b.ins().uload16(I32, mem(), at, l.slots + Slots::LEN as i32);
+            let room = self.b.ins().uload16(I32, mem(), at, l.slots + Slots::ROOM as i32);
             let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, n, room);
             self.or_else(ok, more);
             if let (Ty::Any, Some(b)) = (v.ty(), b) {
@@ -1761,7 +1759,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 self.b.ins().store(mem(), b, to, 8);
             }
             let n = self.b.ins().iadd_imm(n, 1);
-            self.b.ins().store(mem(), n, at, l.slots + Slots::LEN as i32);
+            self.b.ins().istore16(mem(), n, at, l.slots + Slots::LEN as i32);
             let shape = self.b.ins().iconst(I32, i64::from(site.holder));
             self.b.ins().store(mem(), shape, at, l.shape);
             self.tell_changed(v, at, l.age);
@@ -2980,12 +2978,12 @@ impl<'a, 'b> Builder<'a, 'b> {
         let callee = self.linked.heat.callee(self.pc).filter(|f| self.vm.heap.is_live(*f));
         if let Some(f) = callee
             && let Kind::Function(c) = self.vm.heap.kind(f)
-            && let Some(l) = c.code.linked.get()
+            && let Some(l) = c.when_linked().get()
             && l.simple
             && l.realm == self.vm.realm
             && l.code.rest.is_none()
         {
-            let code = super::words::<_, 1>(&c.code)[0];
+            let code = std::rc::Rc::as_ptr(l) as u64;
             self.objects_used.push(f);
             return self.direct_call(argc, code, l, false);
         }
@@ -3005,12 +3003,12 @@ impl<'a, 'b> Builder<'a, 'b> {
         let callee = self.linked.heat.callee(self.pc).filter(|f| self.vm.heap.is_live(*f));
         if let Some(f) = callee
             && let Kind::Function(c) = self.vm.heap.kind(f)
-            && let Some(l) = c.code.linked.get()
+            && let Some(l) = c.when_linked().get()
             && l.makes
             && l.realm == self.vm.realm
             && l.code.rest.is_none()
         {
-            let code = super::words::<_, 1>(&c.code)[0];
+            let code = std::rc::Rc::as_ptr(l) as u64;
             self.objects_used.push(f);
             return self.direct_call(argc, code, l, true);
         }
@@ -3247,8 +3245,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let kind = self.b.ins().uload8(I32, mem(), object, l.kind);
         let ok = self.b.ins().icmp_imm(IntCC::Equal, kind, i64::from(l.function));
         self.or_else(ok, slow);
-        let closure = self.b.ins().load(I64, mem(), object, l.kind + l.boxed);
-        let have = self.b.ins().load(I64, mem(), closure, l.code);
+        let have = self.b.ins().load(I64, mem(), object, l.kind + l.linked);
         let ok = self.b.ins().icmp_imm(IntCC::Equal, have, code as i64);
         self.or_else(ok, slow);
         let entry = std::ptr::from_ref(&callee.heat.entry) as i64;
@@ -3356,7 +3353,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.b.ins().store(mem(), zero, vm, l.pc);
         let height = self.b.ins().iadd_imm(base, locals as i64);
         self.b.ins().store(mem(), height, vm, l.stack + l.vec_len);
-        let captures = self.b.ins().load(I64, mem(), closure, l.captures);
+        let captures = self.b.ins().load(I64, mem(), object, l.kind + l.captures);
 
         let sig = self.entry_signature();
         let call = self.b.ins().call_indirect(sig, entry, &[vm, offset, zero, captures]);

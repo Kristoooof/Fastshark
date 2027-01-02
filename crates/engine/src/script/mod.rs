@@ -678,6 +678,9 @@ pub(crate) struct World {
     watches: Vec<(NodeId, Rc<nodes::Watch>)>,
     /// The same for what was just taken out, until everybody has heard of it.
     passing: HashMap<NodeId, Vec<Rc<nodes::Watch>>>,
+    /// Nodes that no script knows any more, and that can go unless their tree
+    /// is still in use.
+    unused: Vec<NodeId>,
     /// Scripts have ranges, which change with the document.
     ranging: bool,
     /// Scripts have attributes as objects.
@@ -992,6 +995,7 @@ fn set_up(vm: &mut Vm, engine: Arc<Engine>, page: Arc<Page>, setup: &Setup, sink
         observing: false,
         watches: Vec::new(),
         passing: HashMap::default(),
+        unused: Vec::new(),
         ranging: false,
         attr_nodes: false,
         listened: HashSet::default(),
@@ -1167,6 +1171,8 @@ fn trace(vm: &Vm, realm: u32, m: &mut Marker) {
         // `wrap` has told about them.
         return;
     }
+    // Somebody waits for these, although nothing else may know them.
+    w.loose_images.iter().filter_map(|n| w.wrappers.get(n.0)).for_each(|o| m.object(o));
     let mut groups: HashMap<NodeId, Vec<Obj>> = HashMap::default();
     for (n, o) in w.wrappers.iter() {
         groups.entry(w.owner(NodeId(n))).or_default().push(o);
@@ -1228,8 +1234,16 @@ fn clean_up(vm: &mut Vm) {
         live.clean(|o| vm.heap.is_live(o));
         world(vm).live = live;
     }
+    // A function that changes the page may have nodes in its hands that are
+    // not part of it at the moment.
+    let waits = vm.is_in_native();
     let w = world(vm);
-    let tops: HashSet<NodeId> = dead.iter().map(|n| w.owner(NodeId(*n))).filter(|t| *t != Document::ROOT).collect();
+    w.unused.extend(dead.iter().map(|n| NodeId(*n)));
+    if waits {
+        return;
+    }
+    let dead = std::mem::take(&mut w.unused);
+    let tops: HashSet<NodeId> = dead.iter().map(|n| w.owner(*n)).filter(|t| *t != Document::ROOT).collect();
     let watched = w.watches.iter().map(|x| x.0).chain(w.passing.keys().copied());
     let alive: HashSet<NodeId> = w.wrappers.iter().map(|(n, _)| NodeId(n)).chain(watched).map(|n| w.owner(n)).collect();
     for t in tops.difference(&alive) {
@@ -1285,8 +1299,16 @@ impl World {
             self.owners.remove(n);
             self.inert = self.inert.filter(|i| i != n);
             self.loader.started.remove(n);
+            self.scrolls.remove(n);
+            self.rests.remove(n);
+            self.unseen.1.remove(n);
         }
+        // The next one with that number has nothing to do with it.
+        self.timed.forget(&all);
+        self.pulled.retain(|n| !all.contains(n));
+        self.choice = self.choice.filter(|n| !all.contains(n));
         self.loose_images.retain(|n| !all.contains(n));
+        self.unused.retain(|n| !all.contains(n));
         self.pressed = self.pressed.filter(|n| !all.contains(n));
         self.over = self.over.filter(|n| !all.contains(n));
         self.dom.free(top);
@@ -2578,15 +2600,17 @@ fn images_arrived(vm: &mut Vm) {
             ready.push((n, ok));
         }
     }
-    let done = |n: &NodeId| !ready.iter().any(|r| r.0 == *n);
-    w.loose_images = loose.into_iter().filter(done).collect();
+    // Until their turn comes, they are kept here: a script that hears of the
+    // first one may be all that stands between the others and the collector.
+    w.loose_images = loose;
     let wanted = listens(vm, "load") || listens(vm, "error");
-    if !wanted || ready.is_empty() {
-        return;
+    if !wanted {
+        return world(vm).loose_images.retain(|n| !ready.iter().any(|r| r.0 == *n));
     }
     vm.enter(|vm| {
         for (n, ok) in ready {
             let e = wrap(vm, n);
+            world(vm).loose_images.retain(|l| *l != n);
             fire(vm, &e, if ok { "load" } else { "error" }, &[]);
         }
     });

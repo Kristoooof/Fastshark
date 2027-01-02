@@ -903,7 +903,7 @@ fn made_changed(w: &mut World, root: NodeId) {
 /// Such a function does not know what it is called for.
 fn is_arrow(vm: &mut Vm, c: Call) -> Res {
     let f = vm.arg(c, 0).as_obj().map(|f| vm.heap.kind(f));
-    Ok(Value::Bool(matches!(f, Some(Kind::Function(c)) if c.code.code.kind == fastshark_js::ast::FunctionKind::Arrow)))
+    Ok(Value::Bool(matches!(f, Some(Kind::Function(c)) if c.code().kind == fastshark_js::ast::FunctionKind::Arrow)))
 }
 
 /// `(object, symbol, names)`: getters for what objects of a class keep behind

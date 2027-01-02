@@ -251,8 +251,7 @@ extern "C" fn add_slot(vm: *mut Vm, o: u64, shape: u64, a: u64, b: u64) -> i64 {
 extern "C" fn new_object(vm: *mut Vm, room: u64) -> i64 {
     // SAFETY: as in `guarded`; nothing here can panic.
     let vm = unsafe { &mut *vm };
-    let o = vm.make_with(Proto::Object, || Kind::Ordinary);
-    vm.heap.get_mut(o).slots.reserve_exact(room as usize);
+    let o = vm.make_with_room(Proto::Object, (room as usize).max(1), || Kind::Ordinary);
     i64::from(o.0)
 }
 

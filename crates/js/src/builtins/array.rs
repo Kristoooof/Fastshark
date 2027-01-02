@@ -1082,7 +1082,7 @@ fn with(vm: &mut Vm, c: Call) -> Res {
 fn numbers_in_order(vm: &Vm, items: &[Value], f: &Value) -> Option<bool> {
     use crate::code::Op;
     let Kind::Function(c) = vm.heap.kind(f.as_obj()?) else { return None };
-    let code = &c.code.linked.get()?.code;
+    let code = &c.when_linked().get()?.code;
     let plain = code.params == 2 && code.locals == 2 && code.rest.is_none() && !code.is_async && !code.is_generator;
     let ops: Vec<Op> = code.ops.iter().copied().filter(|o| !matches!(o, Op::Prologue | Op::Nop)).collect();
     let down = match ops[..] {

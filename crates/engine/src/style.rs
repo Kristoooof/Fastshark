@@ -1101,7 +1101,7 @@ impl StyleTree {
     /// For tests: both have to say the same.
     pub fn compare(&self, whole: &StyleTree, doc: &Document) {
         let name = |n: NodeId| format!("{n:?} {:?} {:?}", doc.tag(n), doc.attrs(n).collect::<Vec<_>>());
-        for n in (0..doc.len() as u32).map(NodeId) {
+        for n in (0..doc.len() as u32).map(NodeId).filter(|n| !doc.is_free(*n)) {
             if self.get(n) != whole.get(n) {
                 let (a, b) = (format!("{:?}", self.get(n)), format!("{:?}", whole.get(n)));
                 let at = a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count().saturating_sub(40);

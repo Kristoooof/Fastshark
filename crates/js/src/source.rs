@@ -331,7 +331,7 @@ mod tests {
         let f = vm.run_script("x", &text).unwrap_or_else(|_| panic!("script"));
         let kind = vm.heap.kind(f.as_obj().expect("a function"));
         let crate::object::Kind::Function(c) = kind else { panic!("no function") };
-        let source = c.code.code.source.clone();
+        let source = c.code().source.clone();
         assert!(source.pack());
         let args = [crate::value::Value::Num(1.0)];
         let got = vm.call(&f, crate::value::Value::Undefined, &args).unwrap_or_else(|_| panic!("call"));

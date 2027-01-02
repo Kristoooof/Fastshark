@@ -925,6 +925,17 @@ impl Timed {
         all.min_by(f64::total_cmp).filter(|t| t.is_finite())
     }
 
+    /// These elements are gone for good.
+    pub fn forget(&mut self, gone: &[NodeId]) {
+        if self.clocks.is_empty() && self.tracks.is_empty() && self.heard.is_empty() {
+            return;
+        }
+        self.clocks.retain(|c| !gone.contains(&c.root));
+        self.tracks.retain(|t| !gone.contains(&t.node));
+        self.heard.retain(|(a, b, _)| !gone.contains(a) && !gone.contains(b));
+        self.notices.retain(|n| !gone.contains(&n.0));
+    }
+
     /// The drawings in which something moves.
     pub fn roots(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.tracks.iter().filter(|t| t.now.is_some()).map(|t| t.root)

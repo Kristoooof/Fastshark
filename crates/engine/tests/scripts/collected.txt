@@ -1,0 +1,6 @@
+pictures = 20
+pictures that fail = 20
+pictures to draw = 20
+films that fail = 20
+content that changes all the time = 400
+where a box was scrolled = "0"
