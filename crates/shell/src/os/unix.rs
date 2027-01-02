@@ -269,6 +269,12 @@ pub fn pad(_: u8) -> Option<fastshark_engine::pads::Pad> {
 
 pub fn rumble(_: u8, _: u32, _: f32, _: f32) {}
 
+/// Programs that read the screen are only told on Windows yet, and pages know
+/// that.
+pub fn announce(_: isize, _: &str, _: bool) -> bool {
+    false
+}
+
 /// The clock is exact anyway.
 pub fn exact_clock() {}
 

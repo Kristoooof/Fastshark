@@ -1106,6 +1106,12 @@ impl App {
                 }
             }
             TabEvent::Message(text) => self.say("Az oldal üzeni", &short(&text, 500)),
+            TabEvent::Announce(text, urgent) => {
+                // Only what the user has in front of them speaks.
+                if active {
+                    os::announce(self.handle(), &short(&text, 4000), urgent);
+                }
+            }
             TabEvent::Dialog { id, kind, text, value } => {
                 let mut field = TextField::default();
                 field.set(&short(&value, 10_000));

@@ -6511,6 +6511,18 @@ if ($.secure && !$.worker) {
 if (!$.worker) {
   const HTMLAllCollection = sealed('HTMLAllCollection', ''), every = () => doc.getElementsByTagName('*'), named = n => { const l = [...every()].filter(e => e.id === n || /^(a|button|embed|form|frame|frameset|iframe|img|input|map|meta|object|select|textarea)$/.test(e.localName) && e.getAttribute('name') === n); return l.length < 2 ? l[0] || null : l; };
   getters(HTMLAllCollection.prototype, { length: () => every().length }); Object.assign(HTMLAllCollection.prototype, { item: (k = undefined) => k === undefined ? null : /^\d+$/.test(k) ? every()[k] || null : named(String(k)), namedItem: n => named(String(n)) }); hidden(HTMLAllCollection.prototype, Symbol.iterator, () => every()[Symbol.iterator]()); Object.setPrototypeOf(Object($.all), HTMLAllCollection.prototype);
+  // Only where programs that read the screen can be told something.
+  if ($.announce()) for (const C of [Document, Element]) {
+    const to = `Failed to execute 'ariaNotify' on '${C.name}': `;
+    C.prototype.ariaNotify = { ariaNotify(announcement, options = undefined) {
+      if (!arguments.length) throw new TypeError(to + '1 argument required, but only 0 present.'); const text = String(announcement);
+      if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError(to + "The provided value is not of type 'AriaNotificationOptions'.");
+      const p = options?.priority, how = p === undefined ? 'normal' : String(p);
+      if (how !== 'normal' && how !== 'high') throw new TypeError(to + `Failed to read the 'priority' property from 'AriaNotificationOptions': The provided value '${how}' is not a valid enum value of type AriaNotifyPriority.`);
+      // A page that nobody is at says nothing.
+      if ((C === Document ? this : this.ownerDocument).defaultView && text.trim()) $.announce(text, how === 'high');
+    } }.ariaNotify;
+  }
   hidden(Document.prototype, 'startViewTransition', { startViewTransition(callbackOptions = undefined) { return views('start')(callbackOptions); } }.startViewTransition);
   getters(Document.prototype, { activeViewTransition: () => views.used() ? views('active')() : null });
 }

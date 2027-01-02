@@ -1517,3 +1517,43 @@ fn inspected() {
 fn shape_of_placed() {
     compare("shape_of_placed");
 }
+
+/// What programs that read the screen are told.
+#[test]
+fn announcements() {
+    compare("announcements");
+    let (tx, rx) = channel();
+    let engine = Engine::new(1 << 20).shared();
+    let url = Url::parse("http://localhost/").expect("url");
+    let setup = Setup {
+        tab: 0,
+        viewport: Viewport { width: 800.0, height: 600.0 },
+        scale: 1.0,
+        visible: true,
+        url: url.clone(),
+        referrer: None,
+        history: 1.into(),
+        storage: Default::default(),
+        verify: false,
+        worker: None,
+        files: Default::default(),
+        kept: None,
+        around: None,
+        opener: None,
+    };
+    let html = "<p id=a><script>document.ariaNotify('Két levél'); a.ariaNotify('Elfogyott', { priority: 'high' });
+        a.ariaNotify('  '); document.implementation.createHTMLDocument().ariaNotify('nobody'); console.log('end')</script>";
+    let page = page::from_html(&engine, &url, html);
+    let tx = Mutex::new(tx);
+    let sink = move |o| drop(tx.lock().expect("sink").send(o));
+    let _script = script::start(engine, page, setup, Arc::new(sink));
+    let mut said = Vec::new();
+    while let Ok(o) = rx.recv_timeout(Duration::from_secs(5)) {
+        match o {
+            Output::Announce(text, urgent) => said.push((text, urgent)),
+            Output::Log { text, .. } if text == "end" => break,
+            _ => {}
+        }
+    }
+    assert_eq!(said, [("Két levél".to_owned(), false), ("Elfogyott".to_owned(), true)]);
+}

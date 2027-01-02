@@ -22,6 +22,10 @@ mod keys;
 #[cfg(windows)]
 mod place;
 #[cfg(windows)]
+mod reader;
+#[cfg(windows)]
+pub use reader::announce;
+#[cfg(windows)]
 mod voice;
 #[cfg(all(windows, test))]
 pub use voice::quiet_mouth;

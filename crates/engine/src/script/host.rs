@@ -218,6 +218,15 @@ fn pads(vm: &mut Vm, _: Call) -> Res {
     NOTHING
 }
 
+/// `(text, urgent)`; without a text it says whether that is possible.
+fn announce(vm: &mut Vm, c: Call) -> Res {
+    if let Value::Str(text) = vm.arg(c, 0) {
+        let urgent = matches!(vm.arg(c, 1), Value::Bool(true));
+        (world(vm).sink)(Output::Announce(text.to_text(), urgent));
+    }
+    Ok(Value::Bool(super::ANNOUNCES.load(super::Ordering::Relaxed)))
+}
+
 /// `(controller, milliseconds, strong, weak)`
 fn rumble(vm: &mut Vm, c: Call) -> Res {
     let n = |i: usize| if let Value::Num(n) = vm.arg(c, i) { n } else { 0.0 };
@@ -2500,6 +2509,7 @@ pub fn install(vm: &mut Vm, o: Obj) -> Res<()> {
         ("mayRun", 3, may_run),
         ("free", 0, free),
         ("rumble", 4, rumble),
+        ("announce", 2, announce),
         ("navigate", 2, navigate),
         ("openTab", 1, open_tab),
         ("follow", 3, follow),

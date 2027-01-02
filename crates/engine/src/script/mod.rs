@@ -212,6 +212,10 @@ pub enum Small {
     Closed(bool),
 }
 
+/// Whether somebody can read aloud what a page announces. Otherwise pages do
+/// not find `ariaNotify`, and may look for another way.
+pub static ANNOUNCES: AtomicBool = AtomicBool::new(true);
+
 /// What the page wants from the window.
 pub enum Output {
     /// The page looks different, perhaps because of what was drawn on a
@@ -324,6 +328,8 @@ pub enum Output {
         strong: f32,
         weak: f32,
     },
+    /// For those who do not see the page, and whether it is urgent.
+    Announce(String, bool),
     /// A film has another picture.
     Film,
     /// To the other end of the inspector.

@@ -1,0 +1,10 @@
+places = true 1 ariaNotify,true 1 ariaNotify
+enumerable = true
+says nothing back = undefined,undefined,undefined,undefined
+without text = TypeError: Failed to execute 'ariaNotify' on 'Document': 1 argument required, but only 0 present.
+without text on an element = TypeError: Failed to execute 'ariaNotify' on 'Element': 1 argument required, but only 0 present.
+unknown priority = TypeError: Failed to execute 'ariaNotify' on 'Element': Failed to read the 'priority' property from 'AriaNotificationOptions': The provided value 'urgent' is not a valid enum value of type AriaNotifyPriority.
+priority null = TypeError: Failed to execute 'ariaNotify' on 'Element': Failed to read the 'priority' property from 'AriaNotificationOptions': The provided value 'null' is not a valid enum value of type AriaNotifyPriority.
+no options = TypeError: Failed to execute 'ariaNotify' on 'Document': The provided value is not of type 'AriaNotificationOptions'.
+text of an object = RangeError: asked
+outside = undefined

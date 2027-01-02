@@ -1,0 +1,12 @@
+const out = (n, f) => { let v; try { v = f(); } catch (e) { v = e.name + ': ' + e.message; } console.log(n + ' = ' + v); };
+const d = document.createElement('div'); document.body.append(d);
+out('places', () => [Document, Element].map(C => Object.getOwnPropertyNames(C.prototype).includes('ariaNotify') + ' ' + C.prototype.ariaNotify.length + ' ' + C.prototype.ariaNotify.name));
+out('enumerable', () => Object.getOwnPropertyDescriptor(Element.prototype, 'ariaNotify').enumerable);
+out('says nothing back', () => [document.ariaNotify('one'), d.ariaNotify('two', { priority: 'high' }), d.ariaNotify('', null), d.ariaNotify(5, {})].map(String));
+out('without text', () => document.ariaNotify());
+out('without text on an element', () => d.ariaNotify());
+out('unknown priority', () => d.ariaNotify('x', { priority: 'urgent' }));
+out('priority null', () => d.ariaNotify('x', { priority: null }));
+out('no options', () => document.ariaNotify('x', 5));
+out('text of an object', () => d.ariaNotify({ toString() { throw new RangeError('asked'); } }));
+out('outside', () => String(document.createElement('p').ariaNotify('x')));

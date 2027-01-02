@@ -952,6 +952,9 @@ pub enum TabEvent {
     Mine,
     /// The page did not need the wheel; the one around it may.
     Unscrolled(f32),
+    /// What is to be read aloud to those who do not see the page, and whether
+    /// it is urgent.
+    Announce(String, bool),
 }
 
 impl TabEvent {
@@ -995,7 +998,7 @@ wire!(enum TabEvent {
     Log { level, text }, Stored { key, old, new }, Loaded, Small(s), SmallPaused(on), Fullscreen(on), Awake(on),
     Frozen(f), Frame(w), FrameSize(n, w, h), FrameGone(n), Post { to, from, mail, origin }, Lead(n, u, p), Pass(n, f), Left(f), Mine,
     Popup { number, from, to, name }, Shut(n), Front(n),
-    Unscrolled(d), Tools(t),
+    Unscrolled(d), Tools(t), Announce(t, on),
 });
 
 /// Something only the browser can do. `page` is checked: it has to belong to

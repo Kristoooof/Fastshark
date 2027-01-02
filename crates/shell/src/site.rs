@@ -815,6 +815,7 @@ pub fn main() -> ExitCode {
     let line = client.clone();
     let _ = worker::OUTSIDE.set(Box::new(move |port, p| line.send(&ToBrowser::Port { port, parcel: mail_of(p) })));
     let _ = fastshark_engine::RELEASE.set(os::release_memory);
+    fastshark_engine::script::ANNOUNCES.store(cfg!(windows), std::sync::atomic::Ordering::Relaxed);
     if hello.films {
         let line = client.clone();
         let _ = hard::MACHINES.set(Box::new(move |kind, size| line.film(kind, size)));
@@ -1900,6 +1901,7 @@ impl Site {
             Output::Popup { number, from, to, name } => Some(TabEvent::Popup { number, from, to, name }),
             Output::Shut(id) => Some(TabEvent::Shut(id)),
             Output::Front(id) => Some(TabEvent::Front(id)),
+            Output::Announce(text, urgent) => Some(TabEvent::Announce(text, urgent)),
         };
         if let Some(e) = event {
             self.event(id, &t, e);
