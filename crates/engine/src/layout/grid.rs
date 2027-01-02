@@ -660,7 +660,9 @@ impl<'a> Ctx<'a> {
         let auto_margin = i.style.margin[1].is_auto() || i.style.margin[3].is_auto();
         let mut space = Space { shrink: true, alone: true, ..Space::new(w, h) };
         let grows = stretches(Self::justify(b, i)) || takes_over(i)[0];
-        if grows && i.style.width.is_auto() && !auto_margin && !matches!(i.kind, BoxKind::Image { .. }) {
+        // With a shape and a height there is nothing to stretch.
+        let is_shaped = i.style.aspect_ratio.is_some() && self.specified_height(&i.style, h, &e).is_some();
+        if grows && !is_shaped && i.style.width.is_auto() && !auto_margin && !matches!(i.kind, BoxKind::Image { .. }) {
             space.forced_w = Some(self.clamp_width(i, w - e.margin_h(), w, &e));
         }
         space

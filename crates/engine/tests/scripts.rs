@@ -1512,3 +1512,8 @@ fn inspected() {
     let margins: Vec<_> = lights.iter().map(|l| l.map(|l| l.1)).collect();
     assert_eq!(margins, [Some([1.0; 4]), Some([1.0; 4]), None, None]);
 }
+
+#[test]
+fn shape_of_placed() {
+    compare("shape_of_placed");
+}

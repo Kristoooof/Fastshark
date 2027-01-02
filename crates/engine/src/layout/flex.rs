@@ -352,7 +352,7 @@ impl<'a> Ctx<'a> {
             if let Some(v) = carried {
                 v
             } else if row {
-                self.intrinsic(b).1 - e.margin_h()
+                self.width_by_shape(b, s, self.intrinsic(b).1 - e.margin_h(), None, height, &e)
             } else {
                 self.layout(b, Space { alone: true, ..Space::new(width, height) }).frag.h
             }

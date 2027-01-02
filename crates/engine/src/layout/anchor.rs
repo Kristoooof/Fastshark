@@ -273,19 +273,23 @@ impl<'a> Ctx<'a> {
             (false, false) => rw - (p.x - room[0]).clamp(0.0, rw),
             _ => rw - inset[1] - inset[3],
         };
-        if !(replaced && s.width.is_auto()) {
-            let fills = is_fixed(0) == (true, true) && is_plain(align[0]);
-            let free = if fills { avail - e.margin_h() } else { fit(avail) };
-            let width = own(&s.width, avail).unwrap_or(free);
-            let max = own(&s.max_width, avail).unwrap_or(f32::INFINITY);
-            space.forced_w = Some(width.min(max).max(own(&s.min_width, avail).unwrap_or(0.0)).max(e.horizontal()));
-        }
         let tall = rh - inset[0] - inset[2];
         let clamp = |v: f32| self.clamp_height(&s, v, Some(rh), &e);
-        if let Some(v) = self.specified_height(&s, Some(rh), &e) {
-            space.forced_h = Some(clamp(v));
-        } else if is_fixed(1) == (true, true) && is_plain(align[1]) && s.aspect_ratio.is_none() && !replaced {
-            space.forced_h = Some(clamp(tall - e.margin_v()));
+        let fills = [0, 1].map(|i| is_fixed(i) == (true, true) && is_plain(align[i]));
+        // With a shape the width comes from the height, if that is known.
+        let shaped = self.shape(b, &e).is_some();
+        let specified = self.specified_height(&s, Some(rh), &e);
+        let filled =
+            (fills[1] && !replaced && (!shaped || !fills[0] && s.width.is_auto())).then(|| tall - e.margin_v());
+        space.forced_h = specified.or(filled).map(clamp);
+        if !(replaced && s.width.is_auto()) {
+            let free = if fills[0] { avail - e.margin_h() } else { fit(avail) };
+            let mut width = own(&s.width, avail).unwrap_or(free);
+            if !matches!(s.width, Size::Len(_)) {
+                width = self.width_by_shape(b, &s, width, space.forced_h, Some(rh), &e);
+            }
+            let max = own(&s.max_width, avail).unwrap_or(f32::INFINITY);
+            space.forced_w = Some(width.min(max).max(own(&s.min_width, avail).unwrap_or(0.0)).max(e.horizontal()));
         }
         let mut out = self.layout(b, space);
         // The limits of the box itself know nothing of the anchor.

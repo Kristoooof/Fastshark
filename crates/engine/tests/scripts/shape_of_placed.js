@@ -1,0 +1,16 @@
+// `aspect-ratio` of boxes that are placed in another one.
+{
+const at = css => { const o = document.createElement('div'); o.style.cssText = 'position:relative;width:400px;height:200px;margin:0'; const e = document.createElement('div'); e.style.cssText = 'position:absolute;' + css; e.innerHTML = '<p style="margin:0;width:30px;height:10px"></p>'; o.append(e); document.body.append(o); const a = o.getBoundingClientRect(), b = e.getBoundingClientRect(), r = [b.x - a.x, b.y - a.y, b.width, b.height].map(v => Math.round(v * 10) / 10).join(); o.remove(); return r; };
+for (const css of [
+  'height:calc(100% + 2px);width:auto;aspect-ratio:1.75;top:-1px;left:calc(-1px*1.75)', 'height:100px;aspect-ratio:2', 'height:100px;aspect-ratio:2;right:0', 'width:100px;aspect-ratio:2', 'width:100px;aspect-ratio:2;bottom:0',
+  'aspect-ratio:2', 'aspect-ratio:2;left:10px;right:30px', 'aspect-ratio:2;top:10px;bottom:30px', 'aspect-ratio:2;inset:0', 'aspect-ratio:2;inset:10px;width:auto;height:50px', 'aspect-ratio:2;top:0;bottom:0;right:0', 'aspect-ratio:2;left:0;right:0;bottom:0',
+  'height:100px;aspect-ratio:2;padding:10px', 'height:100px;aspect-ratio:2;padding:10px;box-sizing:border-box', 'height:100px;aspect-ratio:2;max-width:120px', 'height:10px;aspect-ratio:2;min-width:70px', 'height:100%;aspect-ratio:1/3', 'height:10px;aspect-ratio:1', 'height:10px;aspect-ratio:1;min-width:0',
+  'aspect-ratio:2;min-height:50px', 'aspect-ratio:2;max-height:40px;width:200px', 'aspect-ratio:auto 2;height:50px', 'height:50px;aspect-ratio:2;margin:auto;inset:0', 'height:50px;aspect-ratio:2;margin:auto;left:0;right:0', 'width:fit-content;height:50px;aspect-ratio:2', 'width:min-content;height:50px;aspect-ratio:2', 'width:max-content;aspect-ratio:2',
+  'position:fixed;left:0;top:0;height:60px;aspect-ratio:3', 'height:60px;aspect-ratio:2;overflow:hidden;width:auto', 'height:5px;aspect-ratio:2;overflow:hidden', 'height:60px;aspect-ratio:2;display:flex', 'height:60px;aspect-ratio:2;display:grid', 'min-height:60px;height:20px;aspect-ratio:2', 'max-height:60px;height:100px;aspect-ratio:2',
+]) check(css, () => at(css).replace(/^-?[\d.]+,-?[\d.]+,/, m => css.includes('fixed') ? '' : m));
+// The same for boxes that are not taken out.
+const inside = (around, css) => { const o = document.createElement('div'); o.style.cssText = 'width:400px;margin:0;' + around; const e = document.createElement('div'); e.style.cssText = css; e.innerHTML = '<p style="margin:0;width:30px;height:10px"></p>'; o.append(e); document.body.append(o); const b = e.getBoundingClientRect(), r = [b.width, b.height].map(v => Math.round(v * 10) / 10).join(); o.remove(); return r; };
+for (const around of ['', 'display:flex', 'display:flex;align-items:start', 'display:grid', 'display:grid;justify-items:start', 'display:flex;flex-direction:column', 'height:80px;display:flex']) for (const css of [
+  'height:100px;aspect-ratio:2', 'height:100px;aspect-ratio:2;float:left', 'height:100px;aspect-ratio:2;display:inline-block', 'width:100px;aspect-ratio:2', 'aspect-ratio:4', 'aspect-ratio:2;min-height:50px;display:inline-block', 'height:10px;aspect-ratio:1', 'height:100px;aspect-ratio:2;padding:5px', 'height:100%;aspect-ratio:1',
+]) if (!(around.includes('justify') && css === 'aspect-ratio:4')) check(`${around} | ${css}`, () => inside(around, css));
+}

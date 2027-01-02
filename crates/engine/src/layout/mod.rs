@@ -1626,10 +1626,13 @@ impl<'a> Ctx<'a> {
                     let least = if s.min_width.is_auto() && !s.is_scroll_box() { self.content_width(b).0 } else { 0.0 };
                     Some(shape?.width(h).max(least + e.horizontal()))
                 };
-                let w = w.or_else(by_height).unwrap_or_else(|| {
+                // As wide as its contents would be: here the height says that.
+                let by_content = matches!(s.width, Size::MinContent | Size::MaxContent | Size::FitContent);
+                let w = w.filter(|_| !by_content).or_else(by_height).or(w).unwrap_or_else(|| {
                     // Buttons are as wide as what is in them.
                     if space.shrink || is_table || b.center_content {
-                        self.fit_content(b, space.width, &e)
+                        let w = self.fit_content(b, space.width, &e);
+                        if is_table { w } else { self.width_by_shape(b, s, w, None, space.height, &e) }
                     } else {
                         space.width - e.margin_h()
                     }
@@ -1928,6 +1931,32 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// The width of a border box that would be `width` wide, if it has a shape
+    /// and its height is known, or at least its limits. `s` is its style.
+    fn width_by_shape(
+        &self,
+        b: &'a BoxNode,
+        s: &ComputedStyle,
+        width: f32,
+        height: Option<f32>,
+        base: Option<f32>,
+        e: &Edges,
+    ) -> f32 {
+        if matches!(b.kind, BoxKind::Image { .. }) {
+            return width;
+        }
+        let Some(r) = self.shape(b, e) else { return width };
+        match height {
+            // What is inside has room, unless the page says something else.
+            Some(h) if s.min_width.is_auto() && !s.moves => r.width(h).max(self.intrinsic(b).0 - e.margin_h()),
+            Some(h) => r.width(h),
+            None => {
+                let (low, high) = self.limits_h(s, base, e);
+                width.min(r.width(high)).max(if low > e.vertical() { r.width(low) } else { 0.0 })
+            }
+        }
+    }
+
     /// Border box of something with a natural size. Without `space` nothing is
     /// known about what is around it.
     fn replaced_size(&self, b: &'a BoxNode, natural: (f32, f32), space: Option<Space>, e: &Edges) -> (f32, f32) {
@@ -2074,22 +2103,24 @@ impl<'a> Ctx<'a> {
         let left = s.inset[3].resolve(left);
         let replaced = matches!(p.b.kind, BoxKind::Image { .. });
         let mut space = Space { shrink: true, ..Space::new(w, Some(h)) };
-        if let (Some(l), Some(r)) = (left, right)
-            && s.width.is_auto()
-            && !replaced
-        {
-            space.forced_w = Some(self.clamp_width(p.b, w - l - r - e.margin_h(), w, &e));
-        } else if s.width.is_auto() && !replaced {
-            let room = w - left.or(right).unwrap_or(p.x.clamp(0.0, w));
-            let fit = self.fit_content(p.b, room, &e);
-            space.forced_w = Some(self.clamp_width(p.b, fit, w, &e));
+        let tall = top.zip(bottom).map(|(t, b)| h - t - b - e.margin_v());
+        let wide = left.zip(right).map(|(l, r)| w - l - r - e.margin_h());
+        // With a shape the width comes from the height, if that is known.
+        let shaped = self.shape(p.b, &e).is_some() && !replaced;
+        let specified = self.specified_height(s, Some(h), &e);
+        let filled =
+            tall.filter(|_| s.height.is_auto() && !replaced && (!shaped || wide.is_none() && s.width.is_auto()));
+        let height = specified.or(filled).map(|v| self.clamp_height(s, v, Some(h), &e));
+        if filled.is_some() {
+            space.forced_h = height;
         }
-        if let (Some(t), Some(b)) = (top, bottom)
-            && s.height.is_auto()
-            && s.aspect_ratio.is_none()
-            && !replaced
-        {
-            space.forced_h = Some(self.clamp_height(s, h - t - b - e.margin_v(), Some(h), &e));
+        if s.width.is_auto() && !replaced {
+            let own = wide.unwrap_or_else(|| {
+                let room = w - left.or(right).unwrap_or(p.x.clamp(0.0, w));
+                self.fit_content(p.b, room, &e)
+            });
+            let own = self.width_by_shape(p.b, s, own, height, Some(h), &e);
+            space.forced_w = Some(self.clamp_width(p.b, own, w, &e));
         }
         let out = self.layout(p.b, space);
         let (fw, fh) = (out.frag.w, out.frag.h);
